@@ -14,6 +14,7 @@ from atom.kv_transfer.disaggregation.pd_admission import (
 )
 from atom.kv_transfer.disaggregation.pd_producer import (
     pd_roles,
+    receives_remote_prefill,
 )
 from atom.kv_transfer.disaggregation.types import KVConnectorOutput
 from atom.model_engine.blocked_head_walk import BlockedHeadWalk
@@ -1195,41 +1196,52 @@ def test_local_prefill_still_waits_for_the_delayer(build, monkeypatch, seq_facto
     assert batch.total_seqs_num_prefill == 1
 
 
-def _role_scheduler(transfer_config):
-    """A scheduler whose role comes from ``transfer_config`` the way
-    `Scheduler.__init__` reads it (`pd_roles`)."""
-    sched = Scheduler.__new__(Scheduler)
-    sched.kv_connector = object()
-    sched._pd_consumer = pd_roles(
-        SimpleNamespace(kv_transfer_config=transfer_config)
-    ).consumer
-    return sched
-
-
 @pytest.mark.parametrize(
-    "transfer_config, bypasses",
-    [
-        ({"kv_connector": "mooncake", "kv_role": "kv_consumer"}, True),
-        ({"kv_connector": "mooncake", "kv_role": "kv_producer"}, False),
-        ({"kv_connector": "mooncake", "kv_role": "kv_both"}, True),
-        ({"kv_connector": "Mooncake", "kv_role": "kv_consumer"}, True),
-        # Offload-only, even in its load-only role: no P/D receives at all.
-        ({"kv_connector": "mooncake_store", "kv_role": "kv_consumer"}, False),
-    ],
+    "role, bypasses",
+    [("kv_consumer", True), ("kv_both", True), ("kv_producer", False)],
 )
-def test_only_a_pd_consumer_lets_receives_bypass(transfer_config, bypasses):
-    assert _role_scheduler(transfer_config)._receive_bypasses_delayer() is bypasses
+def test_only_a_pd_decode_connector_admits_without_prefill(
+    build, seq_factory, role, bypasses
+):
+    """The P/D transport, not the Scheduler, says which requests run no
+    prefill forward (`runs_no_prefill`): a decode instance's receives
+    (`kv_both` builds a consumer), never a prefill server's requests."""
+    sched, request = build(role=role, options={"enabled": False})
+    hook = sched.kv_connector.runs_no_prefill
+    assert (hook is not None) is bypasses
+    if bypasses:
+        assert hook(request()) and not hook(seq_factory(list(range(8))))
+
+
+def test_a_connector_without_receives_admits_nothing_while_held():
+    """Every other connector (an offload tier among them) keeps the default:
+    every request prefills here, so a held tick admits nothing, as on main."""
+    from atom.kv_transfer.disaggregation.base import KVConnectorSchedulerBase
+
+    assert KVConnectorSchedulerBase.runs_no_prefill is None
+
+
+def test_a_multi_connector_asks_the_subs_that_have_receives():
+    from atom.kv_transfer.disaggregation.multi.multi_connector import (
+        MultiConnectorScheduler,
+    )
+
+    multi = MultiConnectorScheduler.__new__(MultiConnectorScheduler)
+    multi._connectors = [SimpleNamespace(runs_no_prefill=None)]
+    assert multi.runs_no_prefill is None
+    multi._connectors.append(SimpleNamespace(runs_no_prefill=lambda seq: seq == 1))
+    assert multi.runs_no_prefill(1) and not multi.runs_no_prefill(2)
 
 
 def test_the_scheduler_picks_its_pd_admission_parts_from_its_role(build):
     """Built from the config: a P/D decode lets receives pass the delayer and
     keeps FIFO admission; a P/D prefill server walks past blocked heads."""
     consumer, _ = build()
-    assert consumer._pd_consumer and consumer.blocked_heads is None
+    assert consumer.kv_connector.runs_no_prefill is not None
+    assert consumer.blocked_heads is None
     producer, _ = build(
         kv_transfer_config={"kv_connector": "mooncake", "kv_role": "kv_producer"}
     )
-    assert not producer._pd_consumer
     assert isinstance(producer.blocked_heads, BlockedHeadWalk)
 
 
@@ -1243,8 +1255,7 @@ def test_the_scheduler_picks_its_pd_admission_parts_from_its_role(build):
     ],
 )
 def test_a_pd_prefill_server_is_told_by_its_transport(transfer_config, prefill_server):
-    """A P/D prefill server (blocked-head walk, PP coalescing, the late
-    anchor) is the P/D role by connector name (`pd_roles`), not any
+    """A P/D prefill server (blocked-head walk, the late anchor) is the P/D role by connector name (`pd_roles`), not any
     kv_producer role."""
     roles = pd_roles(SimpleNamespace(kv_transfer_config=transfer_config))
     assert roles.producer is prefill_server
@@ -1254,12 +1265,12 @@ def test_a_receive_is_told_by_its_pd_key(seq_factory):
     receive = seq_factory(
         list(range(8)), kv_transfer_params={"do_remote_prefill": True}
     )
-    assert Scheduler._is_remote_receive(receive)
+    assert receives_remote_prefill(receive)
     receive.kv_transfer_params["do_remote_prefill"] = False  # queued
     receive.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
-    assert Scheduler._is_remote_receive(receive)
+    assert receives_remote_prefill(receive)
     # A local prefill carries no P/D key.
-    assert not Scheduler._is_remote_receive(seq_factory(list(range(8))))
+    assert not receives_remote_prefill(seq_factory(list(range(8))))
 
 
 def test_a_pd_consumer_beside_an_offload_tier_is_refused():
@@ -1329,11 +1340,11 @@ def test_a_held_tick_walks_past_at_most_the_bypass_bound_of_local_prefills(
         lambda seq: seq.id in pending or shared_prefix_pending(seq),
     )
     looked_at = []
-    is_remote_receive = sched._is_remote_receive
+    runs_no_prefill = sched.kv_connector.runs_no_prefill
     monkeypatch.setattr(
-        sched,
-        "_is_remote_receive",
-        lambda seq: looked_at.append(seq) or is_remote_receive(seq),
+        sched.kv_connector,
+        "runs_no_prefill",
+        lambda seq: looked_at.append(seq) or runs_no_prefill(seq),
     )
     # `bound` walked past; without a parked receive ahead, the next one is
     # looked at and left in place, behind one the loop head stops first.

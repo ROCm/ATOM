@@ -65,6 +65,7 @@ from atom.kv_transfer.disaggregation.mooncake.rail_engine_pool import RailEngine
 from atom.kv_transfer.disaggregation.pd_producer import (
     STAGING_SLOT_BYTES,
     producer_chunked_transfer,
+    receives_remote_prefill,
     send_worker_count,
     staging_slot_count,
 )
@@ -445,6 +446,10 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         self.is_producer = (
             kv_transfer_config.get("kv_role", "kv_producer") == "kv_producer"
         )
+        if not self.is_producer:
+            # A decode instance (`kv_both` included): its receives run no
+            # prefill forward here.
+            self.runs_no_prefill = receives_remote_prefill
         self.handshake_port = get_open_port()
         self.base_handshake_port = kv_transfer_config.get(
             "handshake_port", DEFAULT_HANDSHAKE_PORT

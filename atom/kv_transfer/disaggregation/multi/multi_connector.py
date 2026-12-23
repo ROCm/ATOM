@@ -465,6 +465,15 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
         return 0 if tier is None else tier.chunk_size
 
     @property
+    def runs_no_prefill(self):
+        """Any sub's answer; None when no sub has one."""
+        hooks = [c.runs_no_prefill for c in self._connectors]
+        hooks = [hook for hook in hooks if hook is not None]
+        if not hooks:
+            return None
+        return lambda seq: any(hook(seq) for hook in hooks)
+
+    @property
     def supports_early_load(self):
         tier = self._prefetch_tier()
         return tier is not None and tier.supports_early_load

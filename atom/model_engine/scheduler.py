@@ -1165,13 +1165,9 @@ class Scheduler:
         is_pd_producer = kv_config_has_producer(
             getattr(config, "kv_transfer_config", {}) or {}
         )
-        # The P/D transport roles (`pd_roles`; an offload tier's kv_producer /
-        # kv_consumer is not one). A decode (consumer) lets its receives pass a
-        # holding prefill delayer (`_receive_bypasses_delayer`); a prefill
-        # server (producer) walks past a blocked head.
-        roles = pd_roles(config)
-        self._pd_consumer = roles.consumer
-        self.blocked_heads = BlockedHeadWalk() if roles.producer else None
+        # A P/D prefill server (`pd_roles`; an offload tier's kv_producer is
+        # not one) walks past a blocked head.
+        self.blocked_heads = BlockedHeadWalk() if pd_roles(config).producer else None
         has_spec = config.speculative_config is not None
         self.use_spec = has_spec and not is_pd_producer
         self.mtp_k: int = (
@@ -1426,29 +1422,6 @@ class Scheduler:
             and decision.allow
             and decision.prefillable_ranks > 0
             and not self.prefill_delayer.is_local
-        )
-
-    def _receive_bypasses_delayer(self) -> bool:
-        """Whether this scheduler admits remote KV receives while the prefill
-        delayer holds prefill: a P/D decode instance (`_is_remote_receive`
-        picks the receives); never an offload-only server, which has none. A
-        P/D consumer beside an offload tier is refused at config time
-        (`validate_multi_config`). Admitting a receive allocates and parks; a
-        landed receive goes to its first decode. Neither runs a prefill
-        forward, so the delayer's cross-DP prefill lockstep is untouched."""
-        return self.kv_connector is not None and self._pd_consumer
-
-    @staticmethod
-    def _is_remote_receive(seq: Sequence) -> bool:
-        """A P/D consumer request whose prompt was prefilled remotely: it
-        carries the P/D `do_remote_prefill` key (cleared, not removed, once its
-        receive is queued). A request without it (a local prefill fallback)
-        is not one."""
-        params = seq.kv_transfer_params or {}
-        if "do_remote_prefill" not in params:
-            return False
-        return bool(params["do_remote_prefill"]) or (
-            seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
         )
 
     def set_prefill_delayer(self, delayer: PrefillDelayer | None) -> None:
@@ -3245,10 +3218,16 @@ class Scheduler:
             prefill_cost = 0.0
         self._arrived_requests = 0
         delayer_allows = decision.allow
-        # Held by the delayer, a P/D decode instance still admits remote KV
-        # receives and their first decodes (`_receive_bypasses_delayer`); a
-        # local prefill waits as before.
-        receives_only = not delayer_allows and self._receive_bypasses_delayer()
+        # Held by the delayer, the requests whose admission runs no prefill
+        # forward here are still admitted (the connector's `runs_no_prefill`:
+        # a P/D decode's remote KV receives and their first decodes); a local
+        # prefill waits as before.
+        runs_no_prefill = (
+            None
+            if delayer_allows or self.kv_connector is None
+            else self.kv_connector.runs_no_prefill
+        )
+        receives_only = runs_no_prefill is not None
 
         yield_decode = self._should_yield_decode_to_group_prefill(decision)
 
@@ -3266,10 +3245,10 @@ class Scheduler:
 
         # ---- Phase 1: resume partial prefills from running ----
         # Gated by `delayer_allows` so cross-DP alignment still holds when one
-        # rank is mid-chunked-prefill: a delayer veto skips Phase 1 and, on a
-        # P/D decode, limits Phase 2 to remote KV receives (allocate and park,
-        # no prefill forward; `_receive_bypasses_delayer`); elsewhere it skips
-        # Phase 2 too, so prefills stay in lockstep. Inside that, skip the running-queue scan entirely
+        # rank is mid-chunked-prefill: a delayer veto skips Phase 1 and limits
+        # Phase 2 to the requests that run no prefill forward
+        # (`runs_no_prefill`); without any, it skips Phase 2 too, so prefills
+        # stay in lockstep. Inside that, skip the running-queue scan entirely
         # when no seq is mid-prefill — the common steady-state decode case —
         # using the counter maintained by postprocess / preempt / finished-removal.
         # Which of them, and in what order, is the prefill order's.
@@ -3359,7 +3338,7 @@ class Scheduler:
                 )
                 continue
 
-            if receives_only and not self._is_remote_receive(seq):
+            if receives_only and not runs_no_prefill(seq):
                 # A local prefill: it keeps its place until the delayer allows.
                 # Walking past one spends a bypass credit, once (here unless
                 # the loop head already did), so a held tick looks at most

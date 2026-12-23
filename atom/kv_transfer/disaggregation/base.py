@@ -19,6 +19,7 @@ Two roles are defined:
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from atom.kv_transfer.disaggregation.types import ConnectorMetadata, KVConnectorOutput
@@ -131,6 +132,11 @@ class KVConnectorSchedulerBase(ABC):
     chunk_size: int = 0
     lowers_hbm_hit_to_chunk: bool = False
     supports_early_load: bool = False
+    # Which requests admitting runs no prefill forward on this engine (their
+    # prompt's KV is computed elsewhere and received), so the scheduler admits
+    # them while the prefill delayer holds prefill. None: every request
+    # prefills here.
+    runs_no_prefill: Callable[[Any], bool] | None = None
 
     def lookup_ready(self, seq: Any) -> bool:
         """Whether `seq`'s tier answer can be consumed without a round trip."""
