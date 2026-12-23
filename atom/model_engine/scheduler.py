@@ -1641,6 +1641,15 @@ class Scheduler:
                 bypass_left -= 1
             if not self._is_admittable_prefill(seq):
                 continue
+            if walked and (
+                self.block_manager.shared_prefix_pending(seq)
+                or self._head_waits_on_tier_lookup(seq)
+            ):
+                # Past a walk Phase 2 parks it among the prefix waiters (its
+                # prefix is still copying in, or its tier lookup is in
+                # flight), so it runs nothing this tick; the bound was spent
+                # above.
+                continue
             tier_waiter = self._tier_waiter_resume(seq)
             offload_resume = tier_waiter is not None
             if tier_waiter is not None:

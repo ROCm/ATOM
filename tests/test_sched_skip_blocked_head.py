@@ -487,6 +487,42 @@ def test_a_shared_prefix_waiter_past_a_walk_is_charged_once(monkeypatch):
     assert small.id in _scheduled_ids(sched)
 
 
+@pytest.mark.parametrize("kind", ["tier_lookup", "shared_prefix"])
+def test_past_a_walk_the_local_probe_does_not_count_a_parked_waiter(monkeypatch, kind):
+    """Past a walked blocked head, Phase 2 parks a request whose tier lookup
+    is in flight or whose prefix is still copying in from another rank's pool,
+    so the local probe does not count its rows: behind an HBM-short head, a
+    parked 4-token waiter and a ready 4-token request leave 4 tokens of
+    pending work, the ready request's."""
+    from atom.model_engine.scheduler import PrefillLimits
+
+    monkeypatch.setattr(blocked_head_walk, "MAX_S", 10.0)
+    sched = Scheduler(MockConfig(num_kvcache_blocks=10, max_num_seqs=64))
+    _producer(monkeypatch, sched, True)
+    sched.add(_seq(32))  # holds 8 of the 10 blocks
+    assert sched.schedule() is not None
+    big, waiter, small = _seq(16), _seq(4), _seq(4)
+    for seq in (big, waiter, small):
+        sched.add(seq)
+    if kind == "tier_lookup":
+        monkeypatch.setattr(
+            sched, "_head_waits_on_tier_lookup", lambda seq: seq is waiter
+        )
+    else:
+        monkeypatch.setattr(
+            sched.block_manager, "shared_prefix_pending", lambda seq: seq is waiter
+        )
+    prefillable, pending, fresh, _ = sched._probe_local_prefill_work(
+        PrefillLimits(sched.max_num_batched_tokens)
+    )
+    assert (prefillable, pending, fresh) == (True, 4, 1)
+    if kind == "shared_prefix":
+        # A tier lookup is parked through the connector, which this stand-in
+        # does not have, so only the shared-prefix case reaches admission.
+        admitted = _scheduled_ids(sched)
+        assert small.id in admitted and waiter.id not in admitted
+
+
 def test_past_a_walk_the_head_probe_is_bounded_by_the_bypass_not_four_entries(
     monkeypatch,
 ):
