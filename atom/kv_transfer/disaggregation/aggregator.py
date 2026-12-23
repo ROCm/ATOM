@@ -139,6 +139,8 @@ class KVOutputAggregator:
             raise ValueError("terminal_tombstone_limit must be positive")
         self._world_size = world_size
         self._received_handoffs: dict[ReqId, dict[int, object]] = {}
+        # Each worker's unread source prefix; the smallest once all reported.
+        self._unread_prefix: dict[ReqId, dict[int, int]] = {}
         self._sending = _TPCompletionGroup[ReqId](
             world_size,
             terminal_tombstone_limit,
@@ -186,6 +188,8 @@ class KVOutputAggregator:
         for worker_idx, output in enumerate(worker_outputs):
             for req_id, handoff in output.received_handoffs.items():
                 self._received_handoffs.setdefault(req_id, {})[worker_idx] = handoff
+            for req_id, blocks in output.unread_prefix.items():
+                self._unread_prefix.setdefault(req_id, {})[worker_idx] = blocks
             self._sending.report_many(
                 worker_idx,
                 output.finished_sending,
@@ -224,6 +228,11 @@ class KVOutputAggregator:
                 )
 
         done_sending, _ = self._sending.drain()
+        unread_prefix = {
+            req_id: min(self._unread_prefix.pop(req_id).values())
+            for req_id, workers in list(self._unread_prefix.items())
+            if len(workers) == self._world_size
+        }
         done_recving, failed_recving = self._receiving.drain()
         done_saving, _ = self._saving.drain()
         done_loading, failed_loading = self._loading.drain()
@@ -263,11 +272,13 @@ class KVOutputAggregator:
             finished_loading=done_loading,
             failed_loading=failed_loading,
             connector_completions=connector_completions,
+            unread_prefix=unread_prefix,
         )
 
     def reset(self) -> None:
         """Clear all internal tracking state."""
         self._received_handoffs.clear()
+        self._unread_prefix.clear()
         self._sending.reset()
         self._receiving.reset()
         self._saving.reset()

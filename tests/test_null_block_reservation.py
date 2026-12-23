@@ -96,7 +96,7 @@ def test_exported_metrics_keep_physical_id_bounds_and_usable_totals():
     pool = scheduler.block_manager.kv
     pool.allocate(7)
     scheduler.deferred_free_blocks["held"] = SimpleNamespace(
-        block_table=array("i", [7])
+        block_table=array("i", [7]), released_prefix_blocks=0
     )
     handler = object.__new__(EngineUtilityHandler)
     handler.scheduler = scheduler

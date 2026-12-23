@@ -4634,6 +4634,13 @@ class BlockManager:
 
         return keep
 
+    def release_unread_prefix(self, seq: Sequence, blocks: int) -> None:
+        """Free a finished P/D source's first ``blocks`` blocks, which no decode
+        reads, and drop them from its table so `deallocate` frees only the
+        rest; they stay hashed."""
+        self.kv.free_many(reversed(seq.block_table[:blocks]))
+        del seq.block_table[:blocks]
+
     def deallocate(self, seq: Sequence):
         if self.swa is not None:
             table = seq.block_table
