@@ -571,6 +571,18 @@ def test_a_second_merge_into_the_same_output_is_refused(checkpoints):
     assert not (out / tool.LOCK).exists()
 
 
+def test_reserve_refuses_an_output_filled_before_its_lock(tmp_path):
+    """A merge that wins the lock after another one finished into the same
+    `out` refuses it and leaves the finished output as it was."""
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "c.safetensors").write_text("finished")
+    with pytest.raises(ValueError, match="must be new or empty"):
+        tool._reserve(str(out))
+    assert os.listdir(out) == ["c.safetensors"]
+    assert (out / "c.safetensors").read_text() == "finished"
+
+
 def test_merge_of_a_base_config_without_text_config(checkpoints):
     """A flat config gains the dtype at the top level only."""
     base, src, out, _, _ = checkpoints
