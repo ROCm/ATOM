@@ -10,8 +10,9 @@ pins SGLang v0.5.23. The plugin's full-attention backend imports the 0.5.23
 kernel layout (`sglang.kernels.ops.attention.kv_indices` and friends), so this
 integration requires SGLang 0.5.23; upstream recognizes `qwen4_exp`, and the recognition patch adds only
 the MTP draft-arch and HC-width adapters.
-The bundled AITER must include [ROCm/aiter#8083](https://github.com/ROCm/aiter/pull/8083)
-(`db870a851` or later), which provides the QSA support queries used by ATOM.
+The bundled AITER must include [ROCm/aiter#8792](https://github.com/ROCm/aiter/pull/8792)
+(`baf1b6dd4` or later), which provides the fused GDN decode and verify that the
+plugin imports.
 
 `Qwen4ExpForConditionalGeneration` is 48 layers: 36 Gated-DeltaNet and 12 QSA
 (query-sparse, 2048-token budget) attention layers, 4-stream
@@ -310,6 +311,24 @@ gated behind environment variables:
 The MTP drafter's single layer keeps separate HC `mix`/`combine` operations.
 For the MI308X pure TP2/TP4 configuration above, its BF16 shared expert is
 fused into the MoE; other MTP layouts retain the standalone shared expert.
+
+## Optional: fused GDN decode and MTP verify
+
+`ATOM_ENABLE_GDN_FUSED_DECODE=1` runs each GDN layer's decode in one aiter
+FlyDSL launch (causal conv, gating, q/k L2 norm and recurrence) instead of a
+Triton conv launch and the FlyDSL decode. It serves gfx942 at TP1, TP2 and TP4
+with `--mamba-ssm-dtype float32`, inside decode graphs, and with SGLang's radix
+cache on or off: the cache snapshots the same state slots after the step.
+
+Under MTP, target verification uses ReplaySSM by default, which the fused verify
+cannot serve; also set `ATOM_ENABLE_REPLAYSSM=0` to run it. Without that the
+flag has no effect under MTP, and the server logs a warning that says so.
+aiter's verify takes at most 8 draft tokens and raises on more.
+
+To check a run, look for `GDN decode (fused conv + recurrence)` or
+`GDN MTP verify (fused conv + recurrence)` in the server log. Replayed graphs
+log nothing; a GPU profile of them shows 36 `gdn_decode_fused_*` or
+`gdn_verify_fused_*` kernels per step and rank.
 
 ## Optional: quantized prefill all-reduce (lossy)
 
