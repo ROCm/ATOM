@@ -4632,13 +4632,10 @@ class ModelRunner:
         and a late prompt-end anchor, which only a P/D producer files
         (`StateRebuild.late_anchor_tokens`, as `BlockManager` reads it)."""
         runtime = self.state_runtime
+        if runtime is None or runtime.checkpoint_spec is None:
+            return
         rebuild = self.config.state_rebuild
-        if (
-            runtime is None
-            or runtime.checkpoint_spec is None
-            or rebuild is None
-            or not rebuild.late_anchor_tokens
-        ):
+        if rebuild is None or not rebuild.late_anchor_tokens:
             return
         self.state_builder.reserve_checkpoint_descriptors(
             self._post_forward_descriptor_slots()
