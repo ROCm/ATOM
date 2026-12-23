@@ -168,6 +168,7 @@ def test_ring_transfers_bit_exact(tmp_path):
         text=True,
         timeout=600 + n // 500,
         check=False,
+        env=dict(os.environ, ROCPROFILER_REGISTER_ENABLED="0"),
     )
     assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-3000:]
     lines = result.read_text().splitlines()
@@ -182,7 +183,7 @@ def test_ring_orders_slow_copies(tmp_path):
     """See SLOW: the ordering half the default sizes cannot see."""
     n = int(os.environ.get("PP_IPC_RING_SLOW_TRANSFERS", "120"))
     result = tmp_path / "result.txt"
-    env = dict(os.environ, PP_IPC_RING_MODE="slow")
+    env = dict(os.environ, PP_IPC_RING_MODE="slow", ROCPROFILER_REGISTER_ENABLED="0")
     proc = subprocess.run(
         [sys.executable, __file__, str(tmp_path / "store"), str(n), str(result)],
         capture_output=True,

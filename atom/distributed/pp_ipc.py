@@ -123,7 +123,8 @@ def _hip():
 class _Counters:
     """Per-slot 64-bit counters: ``local`` in this side's uncached memory (its
     streams wait on them), ``remote`` the peer's (this side's streams write
-    them). Slot k's counter holds the number of its transfers done so far.
+    them). A counter holds the sequence number of the last transfer of its
+    slot that wrote it (`aux_ready` only those that carry aux).
 
     HIP documents hipStreamWaitValue64 on hipMallocSignalMemory; on this plain
     memory it takes HIP's default wait, a polling kernel. With
