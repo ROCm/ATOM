@@ -76,6 +76,7 @@ class _Engine:
 
     _report_backlog = False
     _idle_when_blocked = False
+    _idle_sync_wait_s = 0.0  # the loop reads it; 0 keeps the unpaced idle sync
     _dp_group_hidden_work = False
 
     def __init__(self, schedule, interval_steps=INTERVAL_STEPS):
