@@ -293,6 +293,8 @@ def test_forward_selects_into_the_kernel_buffer(modules, flydsl, monkeypatch, sh
         kv_size=kv_size,
         # One raw row a token, as `compressed_key_cache`'s pages hold 64.
         raw_key_cache=torch.zeros(1, 64, 1, 128, dtype=torch.bfloat16),
+        cache_page_size=64,
+        raw_key_windowed=False,
         rope_position_cache=None,
         compressed_key_scale=None,
         rotary_emb=None,

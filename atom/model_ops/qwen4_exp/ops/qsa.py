@@ -938,7 +938,6 @@ def _qsa_compress_groups_kernel(
         for offset in tl.range(0, COMPRESS_RATIO):
             position = end_position - (COMPRESS_RATIO - 1 - offset)
             logical_page = position // PAGE_SIZE
-            page_offset = position % PAGE_SIZE
             valid = logical_page < PAGE_TABLE_WIDTH
             physical_page = tl.load(
                 page_table_ptr

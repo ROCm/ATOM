@@ -135,7 +135,7 @@ def test_qwen38_runs_without_transfer_and_on_every_page_image_tier(kv_transfer_c
     _check(kv_transfer_config)
 
 
-_MTP = SimpleNamespace(method="mtp")
+_MTP = SimpleNamespace(method="mtp", num_speculative_tokens=3)
 
 
 @pytest.mark.parametrize(
@@ -146,7 +146,13 @@ _MTP = SimpleNamespace(method="mtp")
         ("fp8", "fp8", "0", _MTP, False),
         ("bf16", None, "1", _MTP, False),  # nothing to keep in BF16
         ("auto", "bfloat16", "1", _MTP, False),
-        ("fp8", "fp8", "1", SimpleNamespace(method="eagle3"), False),
+        (
+            "fp8",
+            "fp8",
+            "1",
+            SimpleNamespace(method="eagle3", num_speculative_tokens=3),
+            False,
+        ),
         ("fp8", "fp8", "1", None, False),
     ],
 )
@@ -247,7 +253,7 @@ def test_the_page_namespace_tells_raw_windows_apart(monkeypatch, window, raw_row
     assert qsa_page_segments(config).get("raw_rows") == raw_rows
 
 
-@pytest.mark.parametrize("window", ["8", "24", "48"])
+@pytest.mark.parametrize("window", ["8", "24", "48", "-16"])
 def test_the_raw_key_window_must_be_a_power_of_two_of_at_least_16(monkeypatch, window):
     monkeypatch.setenv("ATOM_QSA_RAW_WINDOW", window)
     with pytest.raises(ValueError, match="ATOM_QSA_RAW_WINDOW"):

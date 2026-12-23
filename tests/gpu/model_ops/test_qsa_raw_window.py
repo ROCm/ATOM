@@ -253,6 +253,9 @@ def test_indexer_selection_with_a_window_matches_whole_pages(monkeypatch, is_dra
             indexer=indexer,
             raw_key_cache=_keys(pages, rows),
             compressed_key_cache=_keys(pages, PAGE_SIZE // COMPRESS_RATIO),
+            # What `bind_caches` fixes for these caches.
+            cache_page_size=PAGE_SIZE,
+            raw_key_windowed=rows != PAGE_SIZE,
             compressed_key_scale=None,
             rope_position_cache=None,
         )

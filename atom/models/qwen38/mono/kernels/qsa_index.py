@@ -51,7 +51,7 @@ def _compress(
     PAGES: tl.constexpr,
     REQUESTS: tl.constexpr,
     FORWARD_CURRENT: tl.constexpr,
-    RW: tl.constexpr,
+    RAW_ROWS_PER_PAGE: tl.constexpr,
 ):
     d = tl.arange(0, 128)
     slot = tl.load(SLOT + row).to(tl.int64)
@@ -72,7 +72,13 @@ def _compress(
             lp = end - 3 + i
             page = tl.load(TABLE + req * TBS + lp // BS, lp // BS < TBS, -1)
             val = tl.load(
-                RAW + (tl.maximum(page, 0).to(tl.int64) * RW + lp % RW) * 128 + d,
+                RAW
+                + (
+                    tl.maximum(page, 0).to(tl.int64) * RAW_ROWS_PER_PAGE
+                    + lp % RAW_ROWS_PER_PAGE
+                )
+                * 128
+                + d,
                 (page >= 0) & (page < PAGES),
                 0,
             ).to(tl.float32)
@@ -80,9 +86,11 @@ def _compress(
         if FORWARD_CURRENT:
             last = raw.to(tl.float32)
         else:
-            last = tl.load(RAW + ((slot // BS) * RW + end % RW) * 128 + d).to(
-                tl.float32
-            )
+            last = tl.load(
+                RAW
+                + ((slot // BS) * RAW_ROWS_PER_PAGE + end % RAW_ROWS_PER_PAGE) * 128
+                + d
+            ).to(tl.float32)
         accum = accum + last
         pooled = (accum / 4).to(tl.bfloat16).to(tl.float32)
         first = end - 3
@@ -124,7 +132,7 @@ def _index_front(
     PAGES: tl.constexpr,
     REQUESTS: tl.constexpr,
     VERIFY: tl.constexpr,
-    RW: tl.constexpr,
+    RAW_ROWS_PER_PAGE: tl.constexpr,
 ):
     row = tl.program_id(0)
     d = tl.arange(0, 128)
@@ -140,7 +148,15 @@ def _index_front(
     raw = tl.load(QK + row * STRIDE + 512 + d)
     valid = (slot >= 0) & (slot < PAGES * BS)
     tl.store(
-        RAW + ((slot // BS) * RW + tl.load(LOGICAL + row) % RW) * 128 + d, raw, valid
+        RAW
+        + (
+            (slot // BS) * RAW_ROWS_PER_PAGE
+            + tl.load(LOGICAL + row) % RAW_ROWS_PER_PAGE
+        )
+        * 128
+        + d,
+        raw,
+        valid,
     )
     tl.store(PC + slot * 3, p0, valid)
     tl.store(PC + slot * 3 + 1, p1, valid)
@@ -165,7 +181,7 @@ def _index_front(
             PAGES,
             REQUESTS,
             True,
-            RW,
+            RAW_ROWS_PER_PAGE,
         )
 
 
@@ -186,7 +202,7 @@ def _index_compress(
     TBS: tl.constexpr,
     PAGES: tl.constexpr,
     REQUESTS: tl.constexpr,
-    RW: tl.constexpr,
+    RAW_ROWS_PER_PAGE: tl.constexpr,
 ):
     _compress(
         KW,
@@ -207,7 +223,7 @@ def _index_compress(
         PAGES,
         REQUESTS,
         False,
-        RW,
+        RAW_ROWS_PER_PAGE,
     )
 
 
@@ -243,7 +259,7 @@ def prepare(module, hidden, positions, meta, *, query_length=1):
         module.raw_key_cache.shape[0],
         meta.block_tables.shape[0],
         query_length == 4,
-        RW=module.raw_key_cache.shape[1],
+        RAW_ROWS_PER_PAGE=module.raw_key_cache.shape[1],
         num_warps=4,
         enable_fp_fusion=False,
     )
@@ -266,7 +282,7 @@ def prepare(module, hidden, positions, meta, *, query_length=1):
             meta.block_tables.stride(0),
             module.raw_key_cache.shape[0],
             meta.block_tables.shape[0],
-            RW=module.raw_key_cache.shape[1],
+            RAW_ROWS_PER_PAGE=module.raw_key_cache.shape[1],
             num_warps=4,
             enable_fp_fusion=False,
         )
