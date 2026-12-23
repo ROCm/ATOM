@@ -70,12 +70,14 @@ def build(mods, monkeypatch):
 @pytest.fixture
 def aiter_ops(mods, monkeypatch):
     """aiter's three entry points; `supported` is what its query answers."""
-    ops = SimpleNamespace(supported=True, decode=[], verify=[], error=None)
+    ops = SimpleNamespace(supported=True, decode=[], verify=[], records=[], error=None)
 
-    def record(calls):
-        def launch(*args, **kwargs):
-            assert kwargs == {"qkvz_layout": "flat"}
-            calls.append(args)
+    def record(kind):
+        def launch(*args, qkvz_layout, **kwargs):
+            assert qkvz_layout == "flat"
+            assert kwargs.keys() <= ({"replay_records"} if kind == "verify" else set())
+            getattr(ops, kind).append(args)
+            ops.records.extend(kwargs.values())
             if ops.error is not None:
                 raise ops.error
 
@@ -88,7 +90,7 @@ def aiter_ops(mods, monkeypatch):
     )
     for kind in ("decode", "verify"):
         name = f"fused_qkvzba_conv1d_gated_delta_rule_{kind}_flydsl"
-        monkeypatch.setattr(fused, name, record(getattr(ops, kind)))
+        monkeypatch.setattr(fused, name, record(kind))
     return ops
 
 
@@ -239,7 +241,11 @@ def test_a_failed_launch_is_not_retried_unfused(build, aiter_ops, decode):
     "case,route",
     [
         ("fused", "fused"),
-        ("replayssm", "replayssm"),
+        ("replay-fused", "fused"),
+        # Admitted when the pool was laid out: aiter raises, no other verify reads VK.
+        ("replay-rejected", "fused"),
+        ("replay-kv-pool", "replayssm"),
+        ("replay-flag-off", "replayssm"),
         ("flag-off", "batched"),
         ("rejected", "batched"),
         ("kv-pool", "batched"),
@@ -247,10 +253,20 @@ def test_a_failed_launch_is_not_retried_unfused(build, aiter_ops, decode):
 )
 def test_verify_route(mods, monkeypatch, build, aiter_ops, current, case, route):
     draft = 4
-    layer = build(flag="0" if case == "flag-off" else "1")
-    aiter_ops.supported = case != "rejected"
-    layer.gdn_flydsl_policy = SimpleNamespace(decode=case != "kv-pool")
-    monkeypatch.setattr(mods.plugin, "replayssm_enabled", lambda: case == "replayssm")
+    replay = case.startswith("replay")
+    layer = build(flag="0" if case.endswith("flag-off") else "1")
+    aiter_ops.supported = not case.endswith("rejected")
+    # aiter's fused verify can replay only a VK checkpoint, the Triton one only KV.
+    vk_pool = not case.endswith("kv-pool") and case != "replay-flag-off"
+    layer.gdn_flydsl_policy = SimpleNamespace(decode=vk_pool)
+    monkeypatch.setattr(mods.plugin, "replayssm_enabled", lambda: replay)
+    ring = [object() for _ in range(6)]
+    prepared = []
+    monkeypatch.setattr(
+        mods.plugin,
+        "prepare_layer",
+        lambda layer_num, pool, **kw: prepared.append((layer_num, pool, kw)) or ring,
+    )
     unfused = []
     monkeypatch.setattr(
         layer, "_verify_replayssm", lambda **kw: unfused.append("replayssm")
@@ -286,11 +302,89 @@ def test_verify_route(mods, monkeypatch, build, aiter_ops, current, case, route)
     assert conv is cache.conv[0] and ssm is cache.temporal
     assert out is rows.inputs[3] and used.tolist() == [3, 1]
     states, step_rows, windows, heads, num_draft_tokens = steps
-    assert states is cache.intermediate_ssm
+    if replay:
+        k, u, g, _, write_pos, _ = ring
+        assert states is None and aiter_ops.records == [(k, u, g, write_pos)]
+        ((layer_num, pool, kwargs),) = prepared
+        assert layer_num == LAYER
+        assert pool is current.batch.attn_backend.req_to_token_pool
+        assert kwargs["vk_checkpoint"] and kwargs["max_query_len"] == draft
+    else:
+        assert states is cache.intermediate_ssm and not aiter_ops.records
     assert windows is cache.intermediate_conv_window[0]
     assert step_rows.tolist() == [0, 1] and step_rows.dtype == torch.int32
     assert (heads, num_draft_tokens) == (HK // TP, draft)
     assert z_out.shape == out.shape and z_out.data_ptr() != out.data_ptr()
+
+
+@pytest.mark.parametrize(
+    "case,vk",
+    [
+        ("admitted", True),
+        ("flag-off", False),
+        ("explicit-route", False),
+        ("no-draft-window", False),
+        ("rejected", False),
+    ],
+)
+def test_replayssm_pool_is_vk_only_for_an_admitted_fused_verify(
+    mods, monkeypatch, build, aiter_ops, case, vk
+):
+    """The Triton ReplaySSM verify reads the same bytes as KV: layout and verify are
+    chosen together."""
+    layer = build(flag="0" if case == "flag-off" else "1")
+    layer.gdn_flydsl_policy = None
+    if case == "explicit-route":
+        monkeypatch.setenv("ATOM_REPLAYSSM_ROUTE", "serial")
+    monkeypatch.setenv("ATOM_REPLAYSSM_CACHE_LEN", "16")
+    plugin = mods.plugin
+    # What SGLang resolved: the launch command may leave the draft tokens out.
+    context = ModuleType("sglang.srt.runtime_context")
+    window = None if case == "no-draft-window" else 4
+    context.max_speculative_num_draft_tokens = lambda: window
+    for name in ("sglang", "sglang.srt"):
+        monkeypatch.setitem(sys.modules, name, ModuleType(name))
+    monkeypatch.setitem(sys.modules, context.__name__, context)
+    monkeypatch.setattr(plugin, "replayssm_enabled", lambda: True)
+    monkeypatch.setattr(plugin, "_flydsl_linear_impls", lambda: [layer])
+    asked, seen = [], []
+
+    def supported(*inputs, qkvz_layout, replay_records, num_draft_tokens):
+        asked.append((inputs, replay_records, num_draft_tokens))
+        return case != "rejected"
+
+    def select(**kwargs):
+        seen.append(kwargs["replayssm"])
+        return SimpleNamespace(prefill=False, decode=not kwargs["replayssm"])
+
+    monkeypatch.setattr(mods.fused, "gdn_fused_decode_supported", supported)
+    monkeypatch.setattr("atom.model_ops.fla_ops.gdn_flydsl.select_policy", select)
+    state = torch.zeros(1, SLOTS, HV // TP, DIM, DIM)
+    conv = torch.zeros(1, SLOTS, CONV_DIM, WIDTH - 1, dtype=BF16)
+    pool = SimpleNamespace(
+        mamba_map={LAYER: 0},
+        get_mamba_indices=None,
+        mamba2_layer_index=lambda _: 0,
+        mamba_pool=SimpleNamespace(
+            mamba_cache=SimpleNamespace(conv=[conv], temporal=state)
+        ),
+    )
+    batch = SimpleNamespace(req_to_token_pool=pool)
+    plugin.SGLangGDNForwardContext._build_kv_cache_tensors(batch, batch)
+    assert layer.gdn_flydsl_policy.decode is vk
+    assert seen == [not vk]
+    if case not in ("admitted", "rejected"):
+        assert not asked
+        return
+    (((qkvz, ba, *_, heads), records, draft),) = asked
+    assert qkvz.shape == (0, CONV_DIM + V_DIM) and ba.shape == (0, 2 * HV // TP)
+    assert [tuple(r.shape) for r in records] == [
+        (1, HV // TP, 16, DIM),
+        (1, HV // TP, 16, DIM),
+        (1, HV // TP, 16),
+        (1,),
+    ]
+    assert (heads, draft) == (HK // TP, 4)
 
 
 class _Projection(torch.nn.Module):
@@ -381,7 +475,7 @@ def test_copied_projections_are_refused(mods, copied):
 
 
 @pytest.mark.parametrize(
-    "replayssm,reason", [(True, "ATOM_ENABLE_REPLAYSSM=0"), (False, "is off for")]
+    "replayssm,reason", [(True, "ATOM_REPLAYSSM_CACHE_LEN"), (False, "is off for")]
 )
 def test_an_enabled_flag_without_effect_is_reported_once(
     mods, monkeypatch, caplog, build, aiter_ops, decode, replayssm, reason

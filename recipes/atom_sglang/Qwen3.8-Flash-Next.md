@@ -320,12 +320,21 @@ Triton conv launch and the FlyDSL decode. It serves gfx942 at TP1, TP2 and TP4
 with `--mamba-ssm-dtype float32`, inside decode graphs, and with SGLang's radix
 cache on or off: the cache snapshots the same state slots after the step.
 
-Under MTP, target verification uses ReplaySSM by default, which the fused verify
-cannot serve; also set `ATOM_ENABLE_REPLAYSSM=0` to run it. Without that the
-flag has no effect under MTP, and the server logs a warning that says so.
-aiter's verify takes at most 8 draft tokens and raises on more.
+Under MTP, target verification runs aiter's fused verify, on ReplaySSM (the
+default) or with `ATOM_ENABLE_REPLAYSSM=0` on full per-step states. On ReplaySSM
+the records must fit aiter's kernel: at most 8 draft tokens,
+`ATOM_REPLAYSSM_ROUTE` left at `auto`, and an `ATOM_REPLAYSSM_CACHE_LEN` of at
+most 27 with 4 draft tokens (the default is 16; a longer one makes aiter's verify
+the slower one). Otherwise the server logs a warning and keeps the Triton verify. It
+needs an AITER whose fused verify takes `replay_records`.
 
-To check a run, look for `GDN decode (fused conv + recurrence)` or
+The fused verify keeps the ReplaySSM checkpoint as [V, K], the Triton one as
+[K, V], and nothing checks that two servers agree. PD workers therefore need the
+same value of every setting that decides it; `docs/environment_variables.md` lists
+them under `ATOM_ENABLE_GDN_FUSED_DECODE`.
+
+To check a run, look for `GDN decode (fused conv + recurrence)`,
+`GDN MTP verify (fused conv + recurrence on ReplaySSM)` or
 `GDN MTP verify (fused conv + recurrence)` in the server log. Replayed graphs
 log nothing; a GPU profile of them shows 36 `gdn_decode_fused_*` or
 `gdn_verify_fused_*` kernels per step and rank.

@@ -34,12 +34,14 @@ def _warn_once(message):
 def warn_unused(*, replayssm):
     """Say once why a layer that asked for the fused kernels keeps another path."""
     _warn_once(
-        "ATOM_ENABLE_GDN_FUSED_DECODE=1 has no effect: "
+        "ATOM_ENABLE_GDN_FUSED_DECODE=1 has no effect: FlyDSL GDN decode is off for "
+        "this arch, state or configuration"
         + (
-            "ReplaySSM (the default under speculative decoding) keeps the GDN state "
-            "in another layout; set ATOM_ENABLE_REPLAYSSM=0 to run aiter's fused verify"
+            ", or aiter's fused verify cannot replay this server's ReplaySSM records "
+            "(an explicit ATOM_REPLAYSSM_ROUTE, a long ATOM_REPLAYSSM_CACHE_LEN, more "
+            "than 8 draft tokens, or heads or dtypes it does not serve)"
             if replayssm
-            else "FlyDSL GDN decode is off for this arch, state or configuration"
+            else ""
         )
     )
 
@@ -63,6 +65,28 @@ def _supported(inputs, num_k_heads):
         "tensors); ATOM_ENABLE_GDN_FUSED_DECODE keeps the unfused path"
     )
     return False
+
+
+def can_replay(inputs, num_k_heads, capacity, num_draft_tokens):
+    """Whether aiter's verify serves ReplaySSM records of this shape.
+
+    `inputs` is as in `try_fused_decode`, with state pools of one slot. Asked before
+    the pool's layout is chosen: a VK checkpoint has no unfused ReplaySSM verify.
+    """
+    ssm_state = inputs[-1]
+    records = (*ssm_state.shape[:2], capacity)
+    return gdn_fused_decode_supported(
+        *inputs,
+        num_k_heads,
+        qkvz_layout="flat",
+        replay_records=(
+            ssm_state.new_empty((*records, ssm_state.shape[-1]), dtype=torch.bfloat16),
+            ssm_state.new_empty((*records, ssm_state.shape[-2]), dtype=torch.bfloat16),
+            ssm_state.new_empty(records, dtype=torch.float32),
+            ssm_state.new_empty(1, dtype=torch.int32),
+        ),
+        num_draft_tokens=num_draft_tokens,
+    )
 
 
 def try_fused_decode(inputs, out, slots, num_k_heads):
@@ -89,15 +113,20 @@ def try_fused_verify(
     step_conv_windows,
     num_k_heads,
     num_draft_tokens,
+    replay_records=None,
 ):
     """A chain of draft tokens per request into `out`; False when unsupported.
 
     `inputs` and `slots` are as in `try_fused_decode`. Step t of request i writes its
-    state and conv window to row `step_rows[i]`, step t. The SSM pool is only read,
-    but the live conv state is shifted past every draft token: the caller must
-    rewrite it from the window of the last accepted step.
+    state and conv window to row `step_rows[i]`, step t, and the SSM pool is only read.
+    The live conv state is shifted past every draft token: the caller must rewrite it
+    from the window of the last accepted step.
+
+    With ReplaySSM's `replay_records` (k, u, g, write_pos) `step_states` is None: the
+    pool holds the checkpoint, which a flush rewrites, and each step appends a record.
+    `can_replay` admitted them, so aiter raises rather than this returning False.
     """
-    if not _supported(inputs, num_k_heads):
+    if replay_records is None and not _supported(inputs, num_k_heads):
         return False
     fused_qkvzba_conv1d_gated_delta_rule_verify_flydsl(
         *inputs,
@@ -111,6 +140,11 @@ def try_fused_verify(
         # The kernel always writes a contiguous z; ATOM's gated norm reads its own.
         torch.empty_like(out),
         qkvz_layout="flat",
+        # Left out for full states, which ROCm/aiter#8792 alone can serve.
+        **({} if replay_records is None else {"replay_records": replay_records}),
     )
-    _log_dispatch("MTP verify (fused conv + recurrence)")
+    _log_dispatch(
+        "MTP verify (fused conv + recurrence"
+        + (")" if replay_records is None else " on ReplaySSM)")
+    )
     return True

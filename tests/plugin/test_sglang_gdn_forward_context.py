@@ -431,6 +431,7 @@ def _qwen4_flydsl_atom_config():
         allow_aiter_flydsl=True,
         dt_bias=torch.zeros(1, dtype=torch.bfloat16),
         gdn_flydsl_policy=None,
+        fused_verify=None,
     )
     return (
         SimpleNamespace(
@@ -631,8 +632,8 @@ def test_ensure_flydsl_policy_binds_qwen4_impls_once(monkeypatch):
         "atom.model_ops.fla_ops.gdn_flydsl._validated_on_gfx942", lambda: True
     )
     state = torch.zeros(2, 24, 128, 128)
-    first = attention_gdn._ensure_flydsl_policy(state)
-    second = attention_gdn._ensure_flydsl_policy(state)
+    first = attention_gdn._ensure_flydsl_policy(state, None)
+    second = attention_gdn._ensure_flydsl_policy(state, None)
     assert first.decode and first.prefill
     assert second is first
     assert impl.gdn_flydsl_policy is first
@@ -652,7 +653,7 @@ def test_gfx950_keeps_flydsl_prefill_off(monkeypatch):
         "atom.model_ops.fla_ops.gdn_flydsl._validated_on_gfx942", lambda: False
     )
     state = torch.zeros(2, 24, 128, 128)
-    policy = attention_gdn._ensure_flydsl_policy(state)
+    policy = attention_gdn._ensure_flydsl_policy(state, None)
     assert policy.prefill is False
     assert policy.decode is False
     assert impl.gdn_flydsl_policy is policy
@@ -666,7 +667,7 @@ def test_kv_cache_uses_zero_copy_kv_view_when_flydsl_decode(monkeypatch):
     monkeypatch.setattr(
         attention_gdn,
         "_ensure_flydsl_policy",
-        lambda state: GDNFlyDSLPolicy(prefill=True, decode=True),
+        lambda state, conv: GDNFlyDSLPolicy(prefill=True, decode=True),
     )
     impl.gdn_flydsl_policy = GDNFlyDSLPolicy(prefill=True, decode=True)
     raw = torch.zeros(4, 24, 128, 128)

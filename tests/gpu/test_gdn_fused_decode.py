@@ -17,7 +17,9 @@ import torch
 from atom.model_ops import attention_gdn as native
 from atom.model_ops.fla_ops import gdn_fused_decode as fused
 from atom.model_ops.fla_ops.gdn_flydsl import GDNFlyDSLPolicy
+from atom.model_ops.fla_ops.replayssm import replayssm_commit
 from atom.plugin.sglang.attention_backend import attention_gdn as plugin
+from atom.plugin.sglang.attention_backend import gdn_replayssm as ring
 
 pytestmark = pytest.mark.arch("gfx942")
 
@@ -78,6 +80,16 @@ class _Model:
             (SLOTS, draft, self.conv_dim, 3),
             (rows.stride(0), rows.stride(2), rows.stride(1), rows.stride(2)),
         )
+
+    def use_replayssm(self, monkeypatch, capacity):
+        """What the server does before its first forward: choose the pool layout."""
+        monkeypatch.setenv("ATOM_ENABLE_REPLAYSSM", "1")
+        monkeypatch.setenv("ATOM_REPLAYSSM_CACHE_LEN", str(capacity))
+        monkeypatch.setattr(plugin, "server_draft_tokens", lambda: self.draft)
+        monkeypatch.setattr(plugin, "_flydsl_linear_impls", lambda: [self.layer])
+        self.layer.gdn_flydsl_policy = None
+        self.layer.fused_decode, self.layer.fused_verify = self.fused
+        assert plugin._ensure_flydsl_policy(self.ssm, self.conv).decode
 
     def save(self):
         return self.conv.clone(), self.ssm.clone()
@@ -154,10 +166,20 @@ class _Model:
             spec_info=SimpleNamespace(draft_token_num=self.draft),
             attn_backend=SimpleNamespace(
                 forward_metadata=SimpleNamespace(mamba_cache_indices=slots),
-                req_to_token_pool=SimpleNamespace(mamba2_layer_cache=lambda _: cache),
+                req_to_token_pool=self.pool(cache),
             ),
         )
         return self._forward(rows, use_fused)
+
+    def pool(self, cache=None):
+        """SGLang's mamba pool of this one layer."""
+        state = SimpleNamespace(temporal=self.ssm[None])
+        return SimpleNamespace(
+            mamba_map={0: 0},
+            mamba2_layer_cache=lambda _: cache,
+            mamba2_layer_index=lambda _: 0,
+            mamba_pool=SimpleNamespace(mamba_cache=state),
+        )
 
     def commit(self, slots, last_accepted, track_row, track_step):
         """SGLang's scatter_mamba_states_after_mtp_verify: the live slot takes its
@@ -246,9 +268,74 @@ def test_verify_commits_the_unfused_states(monkeypatch, launches, tp, draft):
     _close(ssm, expected_ssm, 0.015, 0.015)
 
 
-@pytest.mark.parametrize("kind,draft", [("decode", 1), ("verify", 4)])
-def test_graph_replay_follows_new_slots_and_inputs(monkeypatch, launches, kind, draft):
+@pytest.fixture
+def fresh_ring():
+    ring.reset_replay_runtime_for_tests()
+    yield
+    ring.reset_replay_runtime_for_tests()
+
+
+@pytest.mark.parametrize("tp", [1, 2, 4])
+def test_replayssm_verify_rebuilds_the_unfused_states(
+    monkeypatch, launches, fresh_ring, tp
+):
+    """Rounds of verify, radix materialize and commit on a VK checkpoint, against the
+    batched verify's full states. Two of the requests flush in the fourth round."""
+    draft, capacity = 4, 16
+    model = _Model(monkeypatch, tp, draft)
+    slots = _slots(5, -1, 2, 9)
+    live = slots >= 0
+    accepted = (3, 0, 0, 2)  # last accepted step of each request
+    # Where each request's accepted state is materialized: a track slot each.
+    tracks = _slots(TRACK, -1, 7, 8)
+    rounds = [model.projections(slots.numel() * draft) for _ in range(5)]
+    start = model.save()
+
+    expected = []
+    for rows in rounds:
+        out = model.verify(rows, slots, False).unflatten(0, (-1, draft)).clone()
+        states = model.states[torch.arange(4), list(accepted)]
+        expected.append((out, states.clone()))
+        model.commit(slots, accepted, 0, accepted[0])
+    expected_conv = model.conv.clone()
+
+    model.restore(start)
+    model.states.fill_(float("nan"))  # ReplaySSM keeps no per-step state
+    model.use_replayssm(monkeypatch, capacity)
+    steps = torch.tensor(accepted, device="cuda", dtype=torch.int32)
+    for n, (rows, (expected_out, expected_states)) in enumerate(zip(rounds, expected)):
+        before = model.ssm[slots[live]].clone()
+        out = model.verify(rows, slots, True).unflatten(0, (-1, draft))
+        assert not out[~live].any()
+        _close(out[live], expected_out[live], 0.015, 0.015)
+        flushed = [
+            not torch.equal(a, b) for a, b in zip(before, model.ssm[slots[live]])
+        ]
+        assert flushed == [n == 3, False, n == 3]
+        ring._materialize_track_states(
+            SimpleNamespace(req_to_token_pool=model.pool()), slots, tracks, steps
+        )
+        _close(model.ssm[tracks[live]], expected_states[live], 0.015, 0.015)
+        runtime = ring.replay_runtime()
+        replayssm_commit(runtime.write_pos, slots, steps + 1, draft, capacity)
+        for row, (slot, step) in enumerate(zip(slots.tolist(), accepted)):
+            if slot >= 0:
+                model.conv[slot] = model.windows[row, step]
+        model.conv[TRACK] = model.windows[0, accepted[0]]
+    assert launches["verify"].call_count == len(rounds)
+    assert torch.equal(model.conv, expected_conv)
+
+
+@pytest.mark.parametrize(
+    "kind,draft,replayssm",
+    [("decode", 1, False), ("verify", 4, False), ("verify", 4, True)],
+)
+def test_graph_replay_follows_new_slots_and_inputs(
+    monkeypatch, launches, fresh_ring, kind, draft, replayssm
+):
     model = _Model(monkeypatch, 2, draft)
+    if replayssm:
+        model.use_replayssm(monkeypatch, 16)
     run = getattr(model, kind)
     slots = _slots(5, 2, 9)
     rows = model.projections(slots.numel() * draft)
@@ -259,17 +346,28 @@ def test_graph_replay_follows_new_slots_and_inputs(monkeypatch, launches, kind, 
         out = run(rows, slots, True)
     assert launches[kind].call_count == 2
 
+    runtime = ring.replay_runtime()
+    records = runtime.layer_major_bufs[:3] if replayssm else ()
+    held = [records_.clone() for records_ in records]
+
+    def restore():
+        model.restore(start)
+        for buffer, values in zip(records, held):
+            buffer.copy_(values)
+        if replayssm:  # by slot: some append, some flush
+            runtime.write_pos.copy_(torch.arange(SLOTS, device="cuda") % 3 * 6)
+
     for new_slots in ((1, -1, 7), (0, 3, 5)):
         slots.copy_(_slots(*new_slots))
         for buffer, values in zip(rows, model.projections(slots.numel() * draft)):
             buffer.copy_(values)
-        model.restore(start)
+        restore()
         expected = run(rows, slots, True).clone()
-        expected_pools = (*model.save(), model.states.clone(), model.windows.clone())
-        model.restore(start)
+        pools = (model.conv, model.ssm, model.states, model.windows, *records)
+        expected_pools = [pool.clone() for pool in pools]
+        restore()
         graph.replay()
         torch.cuda.synchronize()
         assert torch.equal(out, expected)
-        replayed = (model.conv, model.ssm, model.states, model.windows)
-        for actual, reference in zip(replayed, expected_pools):
+        for actual, reference in zip(pools, expected_pools):
             assert torch.equal(actual, reference)
