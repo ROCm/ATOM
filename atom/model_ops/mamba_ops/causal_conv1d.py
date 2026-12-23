@@ -1618,7 +1618,8 @@ def causal_conv1d_update(
             "stride_a_token": gating.a.stride(0),
             "stride_b_token": gating.b.stride(0),
             "NUM_GATE_HEADS": heads,
-            "BLOCK_GATE_HEADS": triton.next_power_of_2(heads),
+            # The next power of two, without `triton.next_power_of_2`'s cost.
+            "BLOCK_GATE_HEADS": 1 << (heads - 1).bit_length(),
             "GATE_BETA": gating.beta,
             "GATE_THRESHOLD": gating.threshold,
         }

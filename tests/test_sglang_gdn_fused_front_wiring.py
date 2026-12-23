@@ -8,7 +8,7 @@ what; that the gating kernel takes and passes on every argument of the conv kern
 which launches the SGLang plugin's verify front asks for; and where a layer's choice
 comes from. The kernels themselves run in the GPU tests
 (tests/plugin/test_sglang_gdn_replayssm_fused_front.py and
-tests/model_ops/test_causal_conv1d_gating_gpu.py).
+tests/gpu/model_ops/test_causal_conv1d_gating_gpu.py).
 """
 
 import ast

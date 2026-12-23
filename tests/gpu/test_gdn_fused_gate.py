@@ -3,15 +3,16 @@
 # Copyright (c) 2026 ATOM Project Contributors
 
 """Native GDN layer: a pure speculative-decode step under ReplaySSM takes its
-gates from the conv launch (ATOM_GDN_FUSED_GATE, on by default).
+gates from the conv launch (ATOM_GDN_FUSED_GATE, on by default, read into
+`GatedDeltaNet.gdn_fused_gate` when the layer is built).
 
 The layer runs the real conv and gating kernels at Qwen3.8-Flash-Next's TP1
 shape (16 k-heads, 48 v-heads, head dim 128, conv width 4, MTP 3 windows of 4
 tokens); only the recurrences are stand-ins that record their inputs. With
 the fused gate the ReplaySSM recurrence gets bit-identical q / k / v / g /
 beta, the conv state is bit-identical, and `fused_gdn_gating` is not
-launched. A step that also carries non-speculative decode rows keeps the
-separate launch.
+launched. A step that also carries non-speculative decode rows, a step
+without ReplaySSM, or the switch off keeps the separate launch.
 """
 
 from types import SimpleNamespace
@@ -25,7 +26,7 @@ HK, HV, D = 16, 48, 128
 WIDTH = 4
 WINDOW = 4
 NUM_SPEC_SEQS = 9
-NUM_SLOTS = 16
+NUM_SLOTS = 48
 CONV_DIM = 2 * HK * D + HV * D
 DEV = "cuda"
 
@@ -52,15 +53,16 @@ def _gdn_layer():
             bias=None,
         ),
         "gdn_flydsl_policy": None,
+        "gdn_fused_gate": True,
     }.items():
         setattr(layer, name, value)
     return layer
 
 
-def _step(monkeypatch, layer, fused, num_decodes=0):
+def _step(monkeypatch, layer, fused, num_decodes=0, replayssm=True):
     """One GDN forward of NUM_SPEC_SEQS verify windows, then `num_decodes`
     non-speculative decode rows."""
-    monkeypatch.setenv("ATOM_GDN_FUSED_GATE", "1" if fused else "0")
+    layer.gdn_fused_gate = fused
     torch.manual_seed(1)
     num_spec_tokens = NUM_SPEC_SEQS * WINDOW
     num_tokens = num_spec_tokens + num_decodes
@@ -74,16 +76,20 @@ def _step(monkeypatch, layer, fused, num_decodes=0):
     conv_state = torch.randn(
         NUM_SLOTS, CONV_DIM, state_len, device=DEV, dtype=torch.bfloat16
     )
-    spec_slots = torch.arange(2, NUM_SPEC_SEQS + 2, device=DEV, dtype=torch.int32)
+    # ReplaySSM keeps one slot a sequence; without it the table has one
+    # column per window token.
+    spec_columns = 1 if replayssm else WINDOW
+    num_spec_slots = NUM_SPEC_SEQS * spec_columns
+    spec_slots = torch.arange(2, num_spec_slots + 2, device=DEV, dtype=torch.int32)
     decode_slots = torch.arange(
-        NUM_SPEC_SEQS + 2,
-        NUM_SPEC_SEQS + 2 + num_decodes,
+        num_spec_slots + 2,
+        num_spec_slots + 2 + num_decodes,
         device=DEV,
         dtype=torch.int32,
     )
     token_ids = torch.arange(num_tokens, device=DEV)
     metadata = SimpleNamespace(
-        replayssm=True,
+        replayssm=replayssm,
         has_initial_state=None,
         spec_query_start_loc=torch.arange(
             0, (NUM_SPEC_SEQS + 1) * WINDOW, WINDOW, device=DEV, dtype=torch.int32
@@ -94,7 +100,7 @@ def _step(monkeypatch, layer, fused, num_decodes=0):
         spec_sequence_masks=torch.ones(NUM_SPEC_SEQS, device=DEV, dtype=torch.bool),
         spec_token_indx=token_ids[:num_spec_tokens],
         non_spec_token_indx=token_ids[num_spec_tokens:],
-        spec_state_indices_tensor=spec_slots[:, None],
+        spec_state_indices_tensor=spec_slots.view(NUM_SPEC_SEQS, spec_columns),
         spec_state_indices_in_tensor=None,
         non_spec_state_indices_tensor=decode_slots,
         non_spec_state_indices_in_tensor=decode_slots,
@@ -109,7 +115,7 @@ def _step(monkeypatch, layer, fused, num_decodes=0):
         replayssm_route="serial",
         replayssm_fork_slots=None,
         write_pos=torch.zeros(NUM_SLOTS, device=DEV, dtype=torch.int32),
-        slot_idx=spec_slots,
+        slot_idx=spec_slots[::spec_columns],
     )
     cache = SimpleNamespace(
         k_cache=conv_state,
@@ -169,12 +175,31 @@ def test_fused_gate_is_bit_identical_to_the_separate_launch(monkeypatch):
         assert torch.equal(got, want), name
 
 
+def _hook_without_gates(layer):
+    """Replace the conv update with a hook that refuses gates, as RTP-LLM's
+    Qwen4Exp MTP target hook does on its block-mapped verify step."""
+    plain = layer._spec_conv1d_update
+
+    def hook(*args, gating=None):
+        assert gating is None, "an unfused step passed gates to the conv update"
+        return plain(*args)
+
+    layer._spec_conv1d_update = hook
+
+
 @pytest.mark.parametrize("fused, num_decodes", [(False, 0), (False, 3), (True, 3)])
 def test_an_unfused_step_keeps_the_separate_launch(monkeypatch, fused, num_decodes):
     layer = _gdn_layer()
-    plain = layer._spec_conv1d_update
-    # A model hook may replace the conv update with one that takes no
-    # `gating` (RTP-LLM's Qwen4Exp MTP target): an unfused step never passes it.
-    layer._spec_conv1d_update = lambda *args: plain(*args)
+    _hook_without_gates(layer)
     _, _, launches = _step(monkeypatch, layer, fused, num_decodes=num_decodes)
     assert launches == 1
+
+
+def test_a_pure_spec_step_without_replayssm_keeps_the_separate_launch(monkeypatch):
+    # The switch on, every GDN row speculative, but no ReplaySSM (RTP-LLM's
+    # verify step): the conv update gets no gates.
+    layer = _gdn_layer()
+    _hook_without_gates(layer)
+    recorded, _, launches = _step(monkeypatch, layer, True, replayssm=False)
+    assert launches == 1
+    assert not recorded  # the ReplaySSM recurrence never ran
