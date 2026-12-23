@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798028501402,
+  "lastUpdate": 1798045288801,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
@@ -8096,6 +8096,46 @@ window.BENCHMARK_DATA = {
             "value": 0.8946,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51321904239 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612221444 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.185 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "honglie",
+            "username": "yhl-amd",
+            "email": "hyi@amd.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "9e843695d78c075f532bb11a1c11ca13c4661b20",
+          "message": "[kv_transfer] lmcache_mp: support client_chunk_hashes and bump LMCache to v0.6.0rc1 (#4771)\n\n## Summary\n\nSupersedes and consolidates #3100 and #3125 together with the LMCache\nrelease image bump so `lmcache_mp` can name prompts by rolling chunk\nhashes (`LMCache/LMCache#6347`) end-to-end.\n\n### Changes\n\n1. **LMCache MP caller-supplied chunk hashes\n(`lmcache.mp.client_chunk_hashes`)**\n- Pass `lmcache.mp.client_chunk_hashes` (default `false`) from\n`kv_connector_extra_config` to `AtomMPSchedulerAdapter` and\n`AtomMPWorkerAdapter`.\n- Add `atom/kv_transfer/offload/mp/chunk_hashes.py` (`HashedPrompt`,\n`prompt_chunk_hashes`, `chunk_hashes_enabled`), calling\n`lmcache.integration.atom.lmcache_chunk_hashes` once per sequence on the\nscheduler with incremental caching.\n- Use `HashedPrompt` across synchronous/asynchronous lookups,\n`free_lookup_locks`, saves, and loads (including\n`NativeStateLMCacheMPConnector`) so step metadata and workers pass\n`chunk_hashes` without shipping or re-hashing prompt tokens.\n- Unify `LMCacheMPConnectorScheduler._lookup_token_ids` on\n`self._lookup_len(seq)` and drop the duplicate override in\n`NativeStateLMCacheMPConnectorScheduler`.\n- Document `lmcache.mp.client_chunk_hashes` and the server-side\n`--kv-event-log-size 0` requirement in\n`atom/kv_transfer/offload/README.md`.\n\n2. **LMCache >= 0.5.9 / 0.6.0 compatibility & Dockerfile bump**\n- Bump `docker/atom_release.dockerfile` from `LMCACHE_TAG=v0.5.6` to\n`v0.6.0rc1` alongside `LMCACHE_INPROCESS_TAG=v0.1.0rc4` (non-editable\ninstalls so `lmcache` and `lmcache.inprocess` share the package\nnamespace cleanly), and update the build-time import smoke check.\n- Add `atom/kv_transfer/offload/_lmcache_compat.py` so in-process\noffload imports work with both legacy (`lmcache.v1.*` / `lmcache.utils`)\nand split (`lmcache.inprocess.*`) LMCache layouts.\n- Update `mp/lookup.py` to handle token-unit hits returned by\n`query_prefetch_status` on adapters declaring\n`ACCEPTS_CALLER_CHUNK_HASHES` (`LMCache#5886`).\n- Update `mp/deployment.py`, `mp/worker.py`, and\n`mp/native_state_layout.py` to pass `tp_replicas`/`dcp_shards` via\n`EngineGroupInfo` when `IPCCacheServerKey.num_kv_readers` is absent\n(`LMCache#6125`), fall back to `lmcache_chunk_tokens` when\n`lmcache.v1.config` is absent, and reuse `AtomMPTransferSpec` directly\nwhen it already defines `cache_salt`.\n\n## Verification\n\n- `ruff check` and `black --check` pass on all modified files.\n- Release-image smoke check (`lmcache 0.6.0rc1` HIP `cuda_ops` +\n`lmcache.integration.atom` + `lmcache.inprocess.v1.*`) and `pip check`\npass.\n- Offload and LMCache CPU unit test suites pass\n(`tests/test_lmcache_*.py`, `tests/test_offload_*.py`,\n`tests/test_dense_offload_*.py`, `tests/test_dsv4_checkpoint_store.py`,\n`tests/test_block_manager.py`: 1,424 passed), including new tests in\n`tests/test_lmcache_mp_chunk_hashes.py`.\n- End-to-end TP2+EP native-state serving verified against an LMCache\n`v0.6.0rc1`/`v0.6.0rc2` MP server with\n`lmcache.mp.client_chunk_hashes=true` (lookup, store, and post-restart\nretrieve all carrying chunk hashes with zero token-prefix keys, full\nKV+state hit recovery) and `lmcache.mp.client_chunk_hashes=false`\n(backward-compatible token-prefix path).",
+          "timestamp": "2026-12-23T14:08:35Z",
+          "url": "https://github.com/ROCm/ATOM/commit/9e843695d78c075f532bb11a1c11ca13c4661b20"
+        },
+        "date": 1798045288025,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOMesh::DeepSeek-R1-0528 accuracy (GSM8K)",
+            "value": 0.9522,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51378209849 | Threshold: 0.94 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (GSM8K 3-shot flexible-extract) | Docker: rocm/atom-dev:nightly_202612221444 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9484 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b accuracy (GSM8K)",
+            "value": 0.8939,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51378209849 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612221444 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.1918 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b-1p1d accuracy (GSM8K)",
+            "value": 0.8901,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51378209849 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612221444 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.1539 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
           }
         ]
       }
