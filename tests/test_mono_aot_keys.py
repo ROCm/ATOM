@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""A mono runner's build keys in the AOT cache (``aot_keys``) and the V4.1
-runners' (``runner_aot``), on the host: the entry key, the spec crossing to a
-build process, the keys a plan's widths take, the widths a plan runs, the
-variables the cache's sources read, and the switch. Every V4.1 key type
-having a builder among ``runner_aot.BUILDERS`` needs FlyDSL:
-tests/compile_only/test_deepseek_v41_mono_runner_aot.py."""
+"""A mono runner's build keys in the AOT cache (``aot_keys``) and the
+runners' (the V4.1, Kimi-K3, MiniMax-M3 and DSA indexer ``runner_aot``), on
+the host: the entry key, the spec crossing to a build process, the keys a
+plan's widths take, the widths and steps a runner's graphs run, the
+variables the caches' sources read, and the switch. Every key type having
+a builder among its ``BUILDERS`` needs FlyDSL:
+tests/compile_only/test_deepseek_v41_mono_runner_aot.py and
+tests/compile_only/test_mono_runner_aot_builders.py."""
 
 import dataclasses
 import enum
@@ -19,9 +21,13 @@ import pytest
 
 from atom.models.deepseek_v41.mono import runner_aot
 from atom.models.deepseek_v41.mono.sources import SOURCE_PATHS
+from atom.models.kimi_k3.mono import runner_aot as k3_aot
+from atom.models.minimax_m3.mono import runner_aot as m3_aot
 from atom.mono import polling_env
+from atom.mono.dsa_indexer import runner_aot as dsa_aot
 from atom.mono.runtime import aot_keys, kernels
 from atom.mono.runtime.abi import KernelAbi
+from atom.mono.runtime.consensus import MonoUnsupported
 
 ATOM = Path(aot_keys.__file__).resolve().parents[2]
 
@@ -193,18 +199,22 @@ def test_started_on_the_widths_the_plan_runs(monkeypatch):
     assert seen == [[6, 12]]
 
 
-def test_the_v41_runner_cache_declares_every_variable_its_sources_read():
+RUNNER_CACHES = [runner_aot.KERNELS, k3_aot.KERNELS, m3_aot.KERNELS, dsa_aot.KERNELS]
+
+
+@pytest.mark.parametrize("cache", RUNNER_CACHES, ids=lambda cache: cache.name)
+def test_a_runner_cache_declares_every_variable_its_sources_read(cache):
     """aiter's cache refuses to build an entry whose sources read a variable
-    it neither declares nor fingerprints (every V4.1 build would fall back to
-    the trace, logged): a new read under the sources is declared in
+    it neither declares nor fingerprints (every build would fall back to the
+    trace, logged): a new read under a runner's sources is declared in its
     ``runner_aot.ENV``."""
     aot_cache = pytest.importorskip("aiter.aot.flydsl.aot_cache")
     files = []
-    for source in runner_aot.KERNELS.sources:
+    for source in cache.sources:
         root = Path(source)
         files += [root] if root.is_file() else sorted(root.rglob("*.py"))
     files = [str(f) for f in files]
-    assert aot_cache._undeclared_env(files, runner_aot.KERNELS.env) == []
+    assert aot_cache._undeclared_env(files, cache.env) == []
 
 
 def test_the_draft_graphs_are_its_blocks(monkeypatch):
@@ -256,3 +266,74 @@ def test_preload_keys_take_the_peer_embedding_either_way():
     assert runner_aot.preload_keys(PeerPlan(tp=8, dp=2), [5]) == [
         ("k1", 5, False), ("k2", 5),
     ]  # fmt: skip
+
+
+def test_any_runners_graph_rows_are_the_v41_targets():
+    """``aot_keys.graph_rows``, a runner's whatever its model: the V4.1
+    target's (``runner_aot.graph_rows``)."""
+    for config in (
+        _config([1, 2, 4], 5),
+        _config([1, 2], None),
+        _config([1, 12], 5, [1, 12]),
+    ):
+        assert aot_keys.graph_rows(config) == runner_aot.graph_rows(config)
+
+
+@dataclasses.dataclass
+class FakePreloader:
+    spec: object
+    keys: list
+
+    def start(self):
+        return self
+
+
+def test_a_runner_preloads_the_keys_of_the_steps_it_serves(monkeypatch):
+    """``aot_keys.start``: each key once, the widest step's first; a step the
+    plan refuses (``MonoUnsupported``) or a None (a step the DSA indexer does
+    not serve) names none."""
+    monkeypatch.setattr(aot_keys.envs, "ATOM_MONO_AOT_PRELOAD", True, raising=False)
+    monkeypatch.setattr(aot_keys, "AotPreloader", FakePreloader)
+
+    def kernels_of(step):
+        if step == 3:
+            raise MonoUnsupported("LDS")
+        return [("k", step), None, "shared"]
+
+    got = aot_keys.start("spec", kernels_of, lambda: [1, 3, 2])
+    assert got.spec == "spec" and got.keys == [("k", 2), "shared", ("k", 1)]
+
+
+def test_a_runner_preloads_nothing_off_keyless_or_failing(monkeypatch):
+    spec = types.SimpleNamespace(what="t")
+    monkeypatch.setattr(aot_keys, "AotPreloader", FakePreloader)
+    monkeypatch.setattr(aot_keys.envs, "ATOM_MONO_AOT_PRELOAD", False, raising=False)
+    assert aot_keys.start(spec, lambda step: ["k"], lambda: [1]) is None
+    monkeypatch.setattr(aot_keys.envs, "ATOM_MONO_AOT_PRELOAD", True, raising=False)
+    assert aot_keys.start(spec, lambda step: [None], lambda: [1]) is None
+    # a config without the graphs' fields, a plan failing otherwise: logged
+    no_graphs = types.SimpleNamespace()
+    assert aot_keys.start(spec, list, lambda: aot_keys.graph_rows(no_graphs)) is None
+    assert aot_keys.start(spec, lambda step: 1 / 0, lambda: [1]) is None
+
+
+def test_the_k3_steps_are_its_graphs_rows_at_one_query_length():
+    # a 3-draft verify: 4 rows a request, within the runner's rows
+    config = _config([1, 2, 16, 32], 3)
+    assert k3_aot.graph_steps(config, 64) == [(4, 4), (8, 4), (64, 4)]
+    # a plain decode: a token a request
+    config = _config([1, 2, 64, 128], None)
+    assert k3_aot.graph_steps(config, 64) == [(1, 1), (2, 1), (64, 1)]
+    # a query K1 does not take (past ``MAX_QLEN``): none
+    assert k3_aot.graph_steps(_config([1], 16), 64) == []
+
+
+def test_the_m3_widths_stop_where_the_dispatch_routes_mono():
+    assert m3_aot.graph_rows(_config([1, 2, 3, 4], 3), 12) == [4, 8, 12]
+    config = _config([*range(1, 9), 16], None)
+    assert m3_aot.graph_rows(config, 12) == list(range(1, 9))
+
+
+def test_the_dsa_indexer_steps_are_its_graphs_rows():
+    assert dsa_aot.graph_steps(_config([1, 2], 1)) == [(2, 2), (4, 2)]
+    assert dsa_aot.graph_steps(_config([1, 2], None)) == [(1, 1), (2, 1)]

@@ -26,21 +26,28 @@ sources its builds are keyed on (``build_key.source_digest``). So one
   (``polling_env.ENV``), and any the runner adds.
 
 ``step_keys`` is a runner's keys at the widths its graphs take, widest first:
-the ones a cold start waits on longest come first.
+the ones a cold start waits on longest come first. ``start`` starts a
+runner's preloader on them, at the steps of its decode graphs
+(``graph_rows``), where a plan bound with the runner names its keys only
+there (Kimi-K3's, MiniMax-M3's, the DSA indexer's).
 """
 
 import dataclasses
 import functools
 import importlib
+import logging
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
 from atom.mono import polling_env
 from atom.mono.plan.build_key import source_digest
 from atom.mono.runtime import kernels
-from atom.mono.runtime.aot_preload import AotKernels
+from atom.mono.runtime.aot_preload import AotKernels, AotPreloader
+from atom.utils import envs
 
 _ATOM = Path(__file__).resolve().parents[2]
+
+logger = logging.getLogger("atom")
 
 
 def _import(modules: tuple) -> None:
@@ -101,3 +108,55 @@ def step_keys(kernels_of: Callable[[int], Iterable], widths) -> list:
         for key in kernels_of(width):
             keys.setdefault(key, None)
     return list(keys)
+
+
+def request_rows(config) -> int:
+    """A decode request's rows: its draft tokens and one, one without a
+    speculative config."""
+    spec = getattr(config, "speculative_config", None)
+    return 1 + ((spec.num_speculative_tokens or 0) if spec is not None else 0)
+
+
+def graph_rows(config) -> list[int]:
+    """The rows of the decode graphs: each batch size of the capture ladder
+    (``Config.capture_sizes``: the declared list, else the default one) times
+    a request's rows (``request_rows``), and a declared list taken as rows
+    too where it is whole requests (as ``indexer_dispatch.graph_widths``)."""
+    per = request_rows(config)
+    sizes = getattr(config, "capture_sizes", None) or []
+    declared = config.compilation_config.cudagraph_capture_sizes or []
+    return sorted(
+        {int(s) * per for s in sizes} | {int(s) for s in declared if s % per == 0}
+    )
+
+
+def _served(kernels_of: Callable) -> Callable:
+    """``kernels_of`` naming no None, and nothing at a step it refuses
+    (``MonoUnsupported``): the runner refuses that step at its prepare."""
+    from atom.mono.runtime.consensus import MonoUnsupported
+
+    def served(step) -> list:
+        try:
+            return [key for key in kernels_of(step) if key is not None]
+        except MonoUnsupported:
+            return []
+
+    return served
+
+
+def start(
+    spec: AotKernels, kernels_of: Callable, steps: Callable[[], Iterable]
+) -> AotPreloader | None:
+    """A runner's preloader (``StepKernels``'s): ``kernels_of``'s keys at
+    ``steps()`` (``step_keys``), built and loaded in the background, started.
+    None where switched off (``ATOM_MONO_AOT_PRELOAD=0``), at no key, or where
+    it cannot start (logged): the runner then builds each step at its
+    prepare, as without it."""
+    if not envs.ATOM_MONO_AOT_PRELOAD:
+        return None
+    try:
+        keys = step_keys(_served(kernels_of), steps())
+        return AotPreloader(spec, keys).start() if keys else None
+    except Exception:
+        logger.exception("%s: AOT preload not started; built at prepare", spec.what)
+        return None

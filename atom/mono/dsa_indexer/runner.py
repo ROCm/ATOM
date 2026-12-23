@@ -20,6 +20,7 @@ from aiter.dist.parallel_state import (
 
 from atom.config import get_current_atom_config
 from atom.mono.dsa_indexer import kernel as kix
+from atom.mono.dsa_indexer import runner_aot
 from atom.mono.dsa_indexer.bind import IndexerHook, bind_indexers, logits_plane
 from atom.mono.runtime.code_objects import COMPILED_CODE
 from atom.mono.runtime.consensus import MonoUnsupported, bind_agreed
@@ -157,8 +158,14 @@ class IndexerRunner:
         """This rank's own step on its peer buffer: its mailboxes, the step
         kernels and the indexers hooked."""
         self.mailboxes = StepMailboxes(self.peers, self.scratch)
+        # every decode graph's build made in the background from here
+        # (``runner_aot``), each step's taken at its prepare
         self.kernels = StepKernels(
-            lambda step: [self.key(*step)], group, "DSA indexer mono", COMPILED_CODE
+            lambda step: [self.key(*step)],
+            group,
+            "DSA indexer mono",
+            COMPILED_CODE,
+            runner_aot.start(self),
         )
         self.attach(self.scratch, self.peers.plain, self.peers, TAG0)
 
