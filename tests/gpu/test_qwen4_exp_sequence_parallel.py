@@ -57,7 +57,7 @@ def _indexer_layer(qsa_attention, device, pages, block, ratio):
             pages, block // ratio, 1, 128, device=device, dtype=torch.bfloat16
         ),
         cache_page_size=block,
-        raw_key_windowed=False,
+        is_raw_key_windowed=False,
         compressed_key_scale=None,
         rope_position_cache=None,
     )

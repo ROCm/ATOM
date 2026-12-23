@@ -295,7 +295,7 @@ def test_forward_selects_into_the_kernel_buffer(modules, flydsl, monkeypatch, sh
         # One raw row a token, as `compressed_key_cache`'s pages hold 64.
         raw_key_cache=torch.zeros(1, 64, 1, 128, dtype=torch.bfloat16),
         cache_page_size=64,
-        raw_key_windowed=False,
+        is_raw_key_windowed=False,
         rope_position_cache=None,
         compressed_key_scale=None,
         rotary_emb=None,
@@ -416,4 +416,4 @@ def test_bind_caches_decides_the_raw_window_once(modules, raw_rows, windowed):
         )
     modules.qsa_attention.Qwen4ExpAttention.bind_caches(layer, *caches)
     assert layer.cache_page_size == (0 if raw_rows is None else 64)
-    assert layer.raw_key_windowed is windowed
+    assert layer.is_raw_key_windowed is windowed
