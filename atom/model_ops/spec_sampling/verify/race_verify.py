@@ -175,10 +175,11 @@ def _weight(px_ptr, qx_ptr, slot0, i, BLOCK_RULE: tl.constexpr):
 def _philox_word(step, purpose_key, c0, c1, stream):
     """The first Philox4x32-10 word under the key (``step``'s low word, the
     purpose: ``purpose_key`` = purpose << 32) at the counter (``c0``,
-    ``c1``, the noise stream id's low word, its high word), as
-    `chain_speculative_sampling_from_renorm.philox_uniform` keys and counts:
-    distinct (step, purpose, c0, c1, id) never share a key and counter. ``c0`` and
-    ``c1``: non-negative int32 tensors of one shape."""
+    ``c1``, the noise stream id's low word, its high word): keyed as
+    `chain_speculative_sampling_from_renorm.philox_uniform` keys, the id whole
+    in the counter's last two words as it keeps it. Distinct (step, purpose,
+    c0, c1, id) never share a key and counter. ``c0`` and ``c1``:
+    non-negative int32 tensors of one shape."""
     zero = tl.zeros_like(c0).to(tl.uint32)
     stream = stream.to(tl.int64)
     id_low = zero + (stream & 0xFFFFFFFF).to(tl.uint32)
