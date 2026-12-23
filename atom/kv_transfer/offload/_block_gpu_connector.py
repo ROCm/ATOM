@@ -450,7 +450,9 @@ class BlockGPUConnector:
 
     @staticmethod
     def _wait_for_save_source(state, producer_event) -> None:
-        """Order the actual pack stream after the KV producer stream.
+        """Order the actual pack stream after the KV producer stream (a save),
+        or after the forwards that may still use the destination blocks (a
+        load's fence, `batched_to_gpu`).
 
         Must run before this call enqueues anything on ``state.pack_stream``:
         the block-ID upload and every stage-A pack are ordered behind the

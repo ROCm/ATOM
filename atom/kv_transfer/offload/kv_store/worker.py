@@ -499,7 +499,12 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             event = torch.cuda.Event()
             event.record(self._load_fence_stream)
         except Exception:  # noqa: BLE001  # the loads report the failure
-            logger.exception("%s: the load fence could not be recorded", self.LABEL)
+            self._warn_rate_limited(
+                "load:fence",
+                "%s: the load fence could not be recorded; the step's loads fail",
+                self.LABEL,
+                exc_info=True,
+            )
             return _LOAD_FENCE_FAILED
         return event
 

@@ -4919,8 +4919,11 @@ def test_a_load_whose_fence_cannot_be_recorded_fails_unread(
         def record(self, stream=None):
             raise RuntimeError("hipErrorLaunchFailure")
 
-    monkeypatch.setattr(store_worker_mod.torch.cuda, "Event", _BrokenEvent)
     worker, gpu = make_worker()
+    # Stored first: an unfenced load would succeed and unpack.
+    worker._do_save_req(_save_req(5, 16))
+    gpu.calls.clear()
+    monkeypatch.setattr(store_worker_mod.torch.cuda, "Event", _BrokenEvent)
     worker.STAGES_ON_FORWARD_STREAM = False
     worker.set_forward_stream(FakeStream())
     load = _load_req(5, hbm=0, lmc=16, block_ids=[0, 1, 2, 3])
