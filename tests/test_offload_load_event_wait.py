@@ -185,6 +185,9 @@ class _Mgr:
     def _delay(self, seq_id):
         return self.delay.get(seq_id) if isinstance(self.delay, dict) else self.delay
 
+    def kv_aggregation_asked_at(self):
+        return None if self.pending is None else self.pending[0]
+
     def land(self, seq_id):
         with self.lock:
             if seq_id not in self.inflight:
@@ -487,6 +490,9 @@ def test_hold_off_fresh_answer_runs_while_a_decode_is_running(
     assert seq.status == WAITING_LOAD
     allocs = list(sched.kv_connector.allocs)
     sched.running = deque([_decode()])
+    # After the query the step's poll sent, on the clock too: a ring dated
+    # with that query would read as answered by it.
+    sim.advance(0.001)
     mgr.land(seq.id)  # rings
 
     (hook,) = engine.step_hooks
@@ -502,7 +508,9 @@ def _bare_hook(tick_s, collect, sim):
         scheduler=SimpleNamespace(
             waiting=[], kv_connector=SimpleNamespace(build_connector_meta=lambda: None)
         ),
-        runner_mgr=SimpleNamespace(call_func=Mock()),
+        runner_mgr=SimpleNamespace(
+            call_func=Mock(), kv_aggregation_asked_at=lambda: None
+        ),
         _collect_kv_transfer_progress=collect,
         _wake_event=sim.event(),
         label="test",
@@ -1296,8 +1304,9 @@ def _hold_for_a_renewal(engine_core, clock, monkeypatch, *, sim):
         _install_future(connector, clock, monkeypatch, future, [])
 
     event = threading.Event() if sim is None else sim.event()
+    clock_now = time.monotonic if sim is None else sim.monotonic
     shipped, worker_landed, reported = [], set(), set()
-    pending = []
+    pending, asked = [], []
 
     def land():
         worker_landed.add(seq.id)
@@ -1316,6 +1325,7 @@ def _hold_for_a_renewal(engine_core, clock, monkeypatch, *, sim):
         if pending:
             answer = pending.pop()
             reported.update(answer)
+        asked.append(clock_now())  # before the snapshot, as the manager stamps
         pending.append(set(worker_landed))
         event.set()
         return answer
@@ -1328,7 +1338,10 @@ def _hold_for_a_renewal(engine_core, clock, monkeypatch, *, sim):
     )
     engine = SimpleNamespace(
         scheduler=scheduler,
-        runner_mgr=SimpleNamespace(call_func=call_func),
+        runner_mgr=SimpleNamespace(
+            call_func=call_func,
+            kv_aggregation_asked_at=lambda: asked[-1] if pending else None,
+        ),
         _collect_kv_transfer_progress=collect,
         _wake_event=event,
         label="test",

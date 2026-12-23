@@ -88,6 +88,7 @@ class _Worker:
 
     def enqueue(self, msg):
         self.asked += 1
+        self.enqueued_at = time.monotonic()
         if not self.answering:
             return
         out = KVConnectorOutput(
@@ -249,6 +250,69 @@ def test_kv_aggregation_asked_at_follows_the_outstanding_query():
     manager.kv_outputs_queues[0].put(KVConnectorOutput())
     assert manager.call_func_with_aggregation("async_proc_aggregation") is not None
     assert manager.kv_aggregation_asked_at() >= asked  # the next one is out
+
+
+def test_the_load_wait_takes_the_query_the_fresh_poll_restarted(monkeypatch):
+    """Both hooks on. A tier load rang before the fresh poll ran; the fresh
+    poll's last apply restarted the query, after that ring, so its answer
+    holds the load: the load wait takes it as fresh instead of asking again
+    (its query time comes from the manager, its ring time from the ring)."""
+    from atom.kv_transfer import progress_doorbell
+    from atom.kv_transfer.offload import load_wait
+
+    sched, seq = _deferred()
+    sched.kv_connector.build_connector_meta = lambda: None
+    engine, worker = _engine(sched, delay=0.02)
+    monkeypatch.setattr(load_wait, "prestart_tier_loads", lambda scheduler: [])
+    loads = load_wait.OffloadLoadWait(engine, 1, hold=False)
+    try:
+        loads.state.tick_s = 0.5
+        fresh = _hook(engine)
+        EngineCore._collect_kv_transfer_progress(engine)  # out before forward N
+        time.sleep(0.05)
+        _forward(engine, fresh, worker, seq)
+        loads.on_forward_done(1.0)
+        progress_doorbell.ring()  # a tier load landed
+
+        fresh.before_schedule()
+        assert seq.id not in sched.deferred_free_blocks
+        asked = worker.asked
+        loads.before_schedule()
+
+        assert loads.state.fresh == 1
+        # It applied the fresh poll's restarted query, which asked the next.
+        assert worker.asked == asked + 1
+    finally:
+        progress_doorbell.install(None)
+
+
+def test_a_query_is_dated_no_later_than_its_broadcast():
+    """A ring noted after the broadcast but before the stamp must not make an
+    answer that misses its completion read as fresh."""
+    sched, _ = _deferred()
+    engine, worker = _engine(sched)
+    worker.answering = False
+    EngineCore._collect_kv_transfer_progress(engine)
+    assert engine.runner_mgr.kv_aggregation_asked_at() <= worker.enqueued_at
+
+
+def test_a_ring_not_yet_dated_reads_as_taken_now(monkeypatch):
+    from atom.kv_transfer import progress_doorbell
+    from atom.kv_transfer.offload import load_wait
+
+    engine = SimpleNamespace(_wake_event=threading.Event())
+    loads = load_wait.OffloadLoadWait(engine, 1, hold=False)
+    try:
+        progress_doorbell.ring()
+        noted, rung_at = loads._last_ring
+        assert noted == progress_doorbell.rings()
+        assert loads._take_doorbell() == rung_at  # dated on arrival
+        # A ring counted but not dated yet (its callback still running).
+        monkeypatch.setattr(progress_doorbell, "rings", lambda: noted + 1)
+        t0 = time.monotonic()
+        assert loads._take_doorbell() >= t0
+    finally:
+        progress_doorbell.install(None)
 
 
 # -- the engine step ------------------------------------------------------------

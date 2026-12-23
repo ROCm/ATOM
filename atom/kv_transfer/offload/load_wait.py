@@ -278,11 +278,11 @@ class OffloadLoadWait:
         # renewal that finished or timed out (`AsyncStoreLookup.renew_async`).
         # Either sets the engine's KV progress event; the ring count tells a
         # ring from the event's other wakes (an answer's arrival, a request).
-        progress_doorbell.install(engine._wake_event.set, coalesce=False)
+        progress_doorbell.install(self._rang, coalesce=False)
         self._seen_rings = progress_doorbell.rings()
-        # When the completion query now outstanding was requested; -inf when
-        # it was requested outside this hook (taken as before any doorbell).
-        self._asked_at = float("-inf")
+        # (rings counted, engine clock) when the last ring arrived: an answer
+        # requested after it holds that ring's completion.
+        self._last_ring = (self._seen_rings, float("-inf"))
         # Requests whose loads the last forward's passes started.
         self._midforward: list = []
 
@@ -295,7 +295,6 @@ class OffloadLoadWait:
         engine = self._engine
         scheduler = engine.scheduler
         state = self.state
-        self._asked_at = float("-inf")
         own = prestart_tier_loads(scheduler)
         # Loads started while the last forward ran and still in flight are
         # held for like this step's own.
@@ -395,30 +394,36 @@ class OffloadLoadWait:
         if connector_metadata_has_work(meta):
             engine.runner_mgr.call_func("process_kvconnector_output", meta)
 
+    def _rang(self) -> None:
+        """The doorbell, on the ringing thread: note when, wake the engine."""
+        self._last_ring = (progress_doorbell.rings(), time.monotonic())
+        self._engine._wake_event.set()
+
     def _unread_doorbell(self) -> bool:
         return progress_doorbell.rings() != self._seen_rings
 
     def _take_doorbell(self) -> float:
-        """Mark every ring so far read; returns when (engine clock)."""
-        self._seen_rings = progress_doorbell.rings()
-        return time.monotonic()
+        """Mark every ring so far read; returns when the last of them arrived
+        (engine clock), or now while that ring's time is not noted yet."""
+        rings = progress_doorbell.rings()
+        noted, rung_at = self._last_ring
+        self._seen_rings = rings
+        return rung_at if noted >= rings else time.monotonic()
 
     def _collect_answer_after(self, rung_at: float) -> tuple[bool, bool]:
         """Apply the outstanding completion answer if it is in (which requests
         the next) and ship what it released. Returns `(answered, fresh)`:
         an answer was applied, and it was requested after `rung_at`, so it
         holds the completion that rang. An older answer can still have landed
-        loads (it may hold completions that rang before or with this ring)."""
+        loads (it may hold completions that rang before or with this ring).
+        When the query was requested comes from the manager, so one asked by
+        another hook (`completion_poll.FreshCompletionPoll`) counts too."""
         engine = self._engine
-        asked_at = self._asked_at
-        now = time.monotonic()
+        asked_at = engine.runner_mgr.kv_aggregation_asked_at()
         answered = engine._collect_kv_transfer_progress() is not None
-        if answered:
-            # The next query went out inside that call, so not before `now`.
-            self._asked_at = now
         # A load parked on its lease renewal leaves as soon as it is free.
         self._ship_connector_meta()
-        return answered, answered and asked_at >= rung_at
+        return answered, answered and asked_at is not None and asked_at >= rung_at
 
     def _fetch_fresh_answer(self) -> None:
         """A load ended since the last answer (an unread doorbell): fetch one
@@ -429,7 +434,7 @@ class OffloadLoadWait:
             return
         event = self._engine._wake_event
         rung_at = self._take_doorbell()
-        deadline = rung_at + self.state.tick_s
+        deadline = time.monotonic() + self.state.tick_s
         self.state.fresh += 1
         while True:
             # Cleared before the poll: an answer arriving after it wakes the wait.
@@ -449,7 +454,7 @@ class OffloadLoadWait:
         engine = self._engine
         scheduler = engine.scheduler
         event = engine._wake_event
-        # When the last unread doorbell was taken: an answer requested after it
+        # When the last ring taken arrived: an answer requested after it
         # holds the completion that rang it. None: no unread doorbell.
         rung_at = None
         while True:

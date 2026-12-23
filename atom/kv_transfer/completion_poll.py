@@ -92,7 +92,7 @@ def fresh_completion_poll_hook(engine, config) -> FreshCompletionPoll | None:
     if not kv_config_has_producer(config.kv_transfer_config):
         why = "not a P/D producer"
     elif dp_lockstep(config):
-        why = "the DP ranks step in lockstep (DP attention without DWDP)"
+        why = "lockstep DP (DP > 1 without DWDP)"
     else:
         logger.info(
             "%s: ATOM_KV_FRESH_POLL_MS=%g: completions answered after a forward "

@@ -1054,10 +1054,12 @@ class AsyncIOProcManager:
         self, func_name: str, args: tuple[object, ...]
     ) -> _PendingKvAggregation:
         """Broadcast one KV aggregation RPC and record its empty result slots."""
+        # Stamped before the broadcast: no worker answers it earlier.
+        started_at = time.monotonic()
         self.rpc_broadcast_mq.enqueue((func_name, *args))
         pending = _PendingKvAggregation(
             worker_outputs=[None] * self.proc_num,
-            started_at=time.monotonic(),
+            started_at=started_at,
         )
         self._pending_kv_aggregation = pending
         return pending
