@@ -13,6 +13,7 @@ from conftest import MockConfig, _MockHFConfig
 from test_umbp_l1_pool import make_pool
 
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+from atom.kv_transfer.offload.tier import PoolSharing
 from atom.kv_transfer.pool.umbp import pool as umbp_pool
 from atom.kv_transfer.pool.umbp.connector import UmbpPoolConnectorScheduler
 from atom.kv_transfer.pool.umbp.pool import UmbpBlockPool
@@ -81,7 +82,7 @@ class TestRegistry:
         sharing = KVConnectorFactory.pool_sharing(
             config_with(transfer(session_migrate_margin=0.1))
         )
-        assert sharing == {"loads": True, "session_migrate_margin": 0.1}
+        assert sharing == PoolSharing("umbp_pool", True, 0.1)
 
     def test_no_fetching_means_no_loads_and_no_moves(self, caplog):
         from atom.kv_transfer.pool.umbp import connector
@@ -91,7 +92,7 @@ class TestRegistry:
             sharing = KVConnectorFactory.pool_sharing(
                 config_with(transfer(fetch=False, session_migrate_margin=0.1))
             )
-        assert sharing == {"loads": False, "session_migrate_margin": None}
+        assert sharing == PoolSharing("umbp_pool", False, None)
         # The margin set is ignored, and says so.
         assert any(
             "session_migrate_margin is ignored" in r.getMessage()
@@ -106,7 +107,7 @@ class TestRegistry:
                 transfer(),
             ],
         }
-        assert KVConnectorFactory.pool_sharing(config_with(cfg))["loads"]
+        assert KVConnectorFactory.pool_sharing(config_with(cfg)).copies
 
     def test_a_store_without_a_margin_leaves_routing_to_the_pool(self):
         """A Store's hook answers None with no margin; the pool beside it in
@@ -121,19 +122,21 @@ class TestRegistry:
         }
         pool = transfer(session_migrate_margin=0.1)
         config = config_with({"kv_connector": "multi", "connectors": [store, pool]})
-        assert KVConnectorFactory.pool_sharing(config) == {
-            "loads": True,
-            "session_migrate_margin": 0.1,
-        }
-        assert KVConnectorFactory.pool_sharing_source(config) == "umbp_pool"
+        # Copied between ranks: no tier to load the history from.
+        assert KVConnectorFactory.pool_sharing(config) == PoolSharing(
+            "umbp_pool", True, 0.1
+        )
         # The margin may sit on the Store instead: the pool's own answer
-        # (no margin) does not compete with it.
+        # (no margin) does not compete with it, and the history loads from
+        # the Store's offload tier.
         moving_store = {**store, "mooncake_store.session_migrate_margin": 0.2}
         config = config_with(
             {"kv_connector": "multi", "connectors": [transfer(), moving_store]}
         )
-        assert KVConnectorFactory.pool_sharing(config)["session_migrate_margin"] == 0.2
-        assert KVConnectorFactory.pool_sharing_source(config) == "mooncake_store"
+        sharing = KVConnectorFactory.pool_sharing(config)
+        assert sharing.source == "mooncake_store"
+        assert sharing.session_migrate_margin == 0.2
+        assert sharing.tier == KVConnectorFactory.offload_tier(config)
         both = {"kv_connector": "multi", "connectors": [moving_store, pool]}
         with pytest.raises(ValueError, match="both set session_migrate_margin"):
             KVConnectorFactory.pool_sharing(config_with(both))

@@ -11,8 +11,6 @@ same dict, so both sides agree on the chunk size and on the Store they address.
 
 from __future__ import annotations
 
-import functools
-import logging
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
@@ -23,8 +21,6 @@ from atom.kv_transfer.offload import config as offcfg
 from atom.kv_transfer.offload.kv_store.layouts import check_store_engine
 from atom.kv_transfer.offload.mooncake_store.layouts import require_mooncake_layout
 from atom.kv_transfer.offload.mooncake_store.nic import parse_device_list
-
-logger = logging.getLogger("atom")
 
 KEY_PREFIX = "mooncake_store."
 _MIB = 1 << 20
@@ -59,9 +55,10 @@ class MooncakeStoreOffloadConfig:
     load_pool_mib: int
     save_pool_mib: int
     save_abandon_timeout_s: float
-    # How crowded (a fraction of the mean) a session-affinity owner may get
-    # before a session moves off it and loads its history from the Store;
-    # None keeps sessions pinned.
+    # With DP session affinity, a session moves off its owner once the owner
+    # holds max(1, margin x mean) requests above the per-rank mean and another
+    # rank is as far below it, and loads its history from the Store; None
+    # keeps sessions pinned.
     session_migrate_margin: float | None = None
 
     @property
@@ -201,37 +198,16 @@ def parse_mooncake_store_config(
 def pool_sharing(kv_transfer_config: Mapping[str, Any] | None) -> dict[str, Any] | None:
     """What DP routing may count on (`KVConnectorFactory.pool_sharing`): every
     rank loads from the one Store, so a session may move off a crowded owner
-    once a margin is set. None without one, or when the role does not both
-    save and load (as `offload_tier`), which leaves routing as it was.
-
-    Raises:
-        ValueError: A margin with per-NIC pools on distinct masters, where a
-            moved session could not find its history (as `offload_tier`).
-    """
-    cfg = parse_mooncake_store_config(kv_transfer_config)
-    margin = cfg.session_migrate_margin
-    role = (kv_transfer_config or {}).get("kv_role", "offload")
+    once a margin is set. None without one, which leaves routing as it was.
+    The role and the shared pool are the factory's to check, as for any
+    offload tier it loads from (`KVConnectorFactory.offload_tier`)."""
+    margin = parse_mooncake_store_config(kv_transfer_config).session_migrate_margin
     if margin is None:
         return None
-    if role not in ("offload", "kv_both"):
-        _warn_unused_margin(role)
-        return None
-    if len(cfg.store_masters()) > 1:
-        raise ValueError(
-            "mooncake_store.session_migrate_margin needs one shared Mooncake "
-            "Store pool; mooncake_store.pools addresses distinct master/metadata "
-            "pairs"
-        )
-    return {"loads": True, "session_migrate_margin": margin}
-
-
-@functools.cache
-def _warn_unused_margin(role: str) -> None:
-    logger.warning(
-        "mooncake_store.session_migrate_margin is ignored with kv_role=%s: "
-        "sessions move only where a rank both saves and loads (offload, kv_both)",
-        role,
-    )
+    return {
+        "session_migrate_margin": margin,
+        "margin_key": "mooncake_store.session_migrate_margin",
+    }
 
 
 def store_state_tier(config: Any) -> bool:

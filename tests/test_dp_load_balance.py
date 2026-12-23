@@ -1650,11 +1650,12 @@ def test_session_moves_warn_at_startup_when_no_store_load_can_restore_the_state(
 ):
     mgr = _make_mgr(2, session_affinity=True)
     mgr._session_migrate_margin = 0.25
-    mgr._prefix_credit = PrefixCredit(move_tier=_store_tier())
+    key = "mooncake_store.session_migrate_margin"
+    mgr._prefix_credit = PrefixCredit(move_tier=_store_tier(), move_key=key)
     with caplog.at_level("WARNING", logger="atom"):
         mgr._record_ready_payload({"prefix_resume": resume})
     lines = [r.getMessage() for r in caplog.records]
-    assert sum("Session moves" in line for line in lines) == int(warns)
+    assert sum(f"Session moves ({key})" in line for line in lines) == int(warns)
 
 
 def test_a_replayed_store_hit_at_the_minimum_load_is_loaded_as_the_scheduler_does():
@@ -3019,7 +3020,8 @@ def test_a_moved_session_is_charged_the_prefill_its_new_rank_runs(
     mgr = _make_mgr(4, session_affinity=True)
     mgr._session_migrate_margin = 0.25
     if tier:
-        # As `session_move_tier` reads it for a Store that set the margin.
+        # As `KVConnectorFactory.pool_sharing` reads it for a Store that set
+        # the margin.
         mgr._prefix_credit = PrefixCredit(move_tier=_MOVE_STORE)
     (owner,) = _route(mgr, [_FakeSeq("s-0", history, dp_session_id="s")])
     emptiest = (owner + 1) % 4

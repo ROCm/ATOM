@@ -330,7 +330,8 @@ def test_a_session_is_not_sent_to_a_rank_its_next_turn_would_leave(
     assert counters["follows"] == int(not migrate)
 
 
-# A Store tier as `session_move_tier` reads one: 512-token floor, 256 chunks.
+# A Store tier as `KVConnectorFactory.pool_sharing` reads one: 512-token
+# floor, 256 chunks.
 _STORE = OffloadTierProfile(
     loads=True,
     min_load_tokens=512,

@@ -78,33 +78,13 @@ def chain_overlap_tokens(old: Any, new: Any) -> int | None:
     return lo * int(new.hash_block_size)
 
 
-def session_move_tier(config: Any, margin: float | None) -> OffloadTierProfile | None:
-    """The offload tier a moved session's history loads from, for a manager
-    whose sessions may move (`margin` set), or None to credit the matched
-    history as a rank's own prefix. A pool copied between ranks (umbp_pool) is
-    credited so, a routing estimate: only blocks in the pool's shared part
-    copy; an offload Store that set the margin loads what its tier serves. A
-    Store offers a margin only for a role that loads, so its tier loads
-    (`mooncake_store.config.pool_sharing`). The manager keeps it as
-    `PrefixCredit.move_tier`, narrowed by the engines' READY
-    (`narrowed_move_tier`)."""
-    if margin is None:
-        return None
-    from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
-
-    source = KVConnectorFactory.pool_sharing_source(config)
-    if not KVConnectorFactory.is_offload_backend(source):
-        return None
-    return KVConnectorFactory.offload_tier(config)
-
-
 def narrowed_move_tier(
-    tier: OffloadTierProfile, resume: PrefixResume
+    tier: OffloadTierProfile, resume: PrefixResume, key: str
 ) -> OffloadTierProfile:
     """`tier` under the engines' `resume` (`with_prefix_resume`), saying at
-    startup when that leaves a moved session no Store load to be credited
+    startup when that leaves a moved session no tier load to be credited
     while a rank's own prefix still is (with no prefix credited at all,
-    `PrefixCredit.narrowed` already says so)."""
+    `PrefixCredit.narrowed` already says so); `key` names the margin set."""
     narrowed = tier.with_prefix_resume(resume)
     if (
         tier.restores_state
@@ -113,9 +93,10 @@ def narrowed_move_tier(
         and narrowed.credits_local
     ):
         logger.warning(
-            "Session moves (mooncake_store.session_migrate_margin) credit no "
-            "Store load: the tier keeps state images on its chunk grid only, "
-            "and no checkpoint interval places one there"
+            "Session moves (%s) credit no offload tier load: the tier keeps "
+            "state images on its chunk grid only, and no checkpoint interval "
+            "places one there",
+            key,
         )
     return narrowed
 
@@ -125,8 +106,9 @@ class SessionPolicy(LoadPolicy):
 
     With `rank_reqs` -- given only when the ranks share their KV pools, so a
     session's history follows it -- a session whose rank is crowded moves to
-    the emptiest one: its owner runs at least `margin` (a fraction of the mean)
-    more requests than the mean while that one runs at least as many fewer.
+    the emptiest one: its owner runs at least `max(1, margin * mean)` more
+    requests than the per-rank mean while that one runs at least as many
+    fewer.
     Under DP-attention every rank waits for the busiest one's step, and the
     move costs only obtaining its history from the shared pool: a copy from
     the old rank's pool (umbp_pool), or a load of the saved chunks a Store
@@ -338,12 +320,14 @@ class PrefixCredit:
     """The engines' `PrefixResume` and a tier-less profile narrowed by it, which
     a session's history is credited through (`resumable_local`). The prefix
     router credits through its own tier, narrowed by `narrowed` too, and so
-    does a session moved off a crowded owner, through `move_tier`: the Store
-    tier its history loads from (`session_move_tier`), None without one."""
+    does a session moved off a crowded owner, through `move_tier`: the offload
+    tier its history loads from (`PoolSharing.tier`), None without one;
+    `move_key` names the margin that moves it."""
 
     resume: PrefixResume | None = None
     profile: OffloadTierProfile = field(default_factory=OffloadTierProfile)
     move_tier: OffloadTierProfile | None = None
+    move_key: str = "session_migrate_margin"
 
     def resumable_local(self, tokens: int) -> int:
         """The part of `tokens` of a rank's own history a resume restores."""
@@ -367,9 +351,12 @@ class PrefixCredit:
         still does (`KEEPS_PREFIX_RANK`)."""
         move_tier = self.move_tier
         if move_tier is not None:
-            move_tier = narrowed_move_tier(move_tier, resume)
+            move_tier = narrowed_move_tier(move_tier, resume, self.move_key)
         credit = PrefixCredit(
-            resume, self.profile.with_prefix_resume(resume), move_tier
+            resume,
+            self.profile.with_prefix_resume(resume),
+            move_tier,
+            self.move_key,
         )
         if router is None:
             if session_affinity and not credit.profile.credits_local:

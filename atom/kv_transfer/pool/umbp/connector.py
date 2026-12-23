@@ -74,7 +74,7 @@ def pool_sharing(kv_transfer_config) -> dict[str, Any]:
     if settings.session_migrate_margin is not None and not settings.fetch:
         _warn_unused_margin()
     return {
-        "loads": settings.fetch,
+        "copies": settings.fetch,
         "session_migrate_margin": (
             settings.session_migrate_margin if settings.fetch else None
         ),

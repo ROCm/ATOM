@@ -50,7 +50,6 @@ from atom.model_engine.dp_routing.policies import (
     PrefixPolicy,
     SessionPolicy,
     ShareCachePolicy,
-    session_move_tier,
 )
 from atom.model_engine.dp_routing.prefix_owner import session_policy
 from atom.model_engine.dp_routing.prefix_spread import PrefixSpreadRouter
@@ -500,14 +499,14 @@ class CoreManager:
         self._prefix_router = self._build_prefix_router(config)
         sharing = KVConnectorFactory.pool_sharing(config)
         self._session_migrate_margin = (
-            sharing.get("session_migrate_margin") if sharing else None
+            sharing.session_migrate_margin if sharing else None
         )
-        # A Store's move tier, narrowed by READY with the rest of the credit;
-        # sessions move only under session affinity.
-        margin = self._session_migrate_margin
-        if not self._dp_session_affinity_enabled:
-            margin = None
-        self._prefix_credit = PrefixCredit(move_tier=session_move_tier(config, margin))
+        if sharing is not None and self._dp_session_affinity_enabled:
+            # An offload Store's move tier (None for a copied pool), narrowed
+            # by READY with the rest of the credit.
+            self._prefix_credit = PrefixCredit(
+                move_tier=sharing.tier, move_key=sharing.margin_key
+            )
         self._session_policy = session_policy(
             config,
             session_affinity=self._dp_session_affinity_enabled,
@@ -1376,7 +1375,7 @@ class CoreManager:
             # away from its prefix copies it from another rank's pool instead
             # of recomputing it.
             sharing = KVConnectorFactory.pool_sharing(config)
-            if sharing and sharing.get("loads"):
+            if sharing and sharing.copies:
                 tier = OffloadTierProfile(
                     loads=True, min_load_tokens=0, load_chunk_tokens=1
                 )
