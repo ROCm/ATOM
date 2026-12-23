@@ -259,7 +259,7 @@ def test_indexer_selection_with_a_window_matches_whole_pages(monkeypatch, is_dra
             _keys(pages, rows),
             _keys(pages, PAGE_SIZE // COMPRESS_RATIO),
         )
-    assert [layer.raw_key_windowed for layer in layers] == [False, True]
+    assert [layer.is_raw_key_windowed for layer in layers] == [False, True]
     table = torch.randperm(pages, device="cuda").to(torch.int32)[None]
     start = 0
     for count in (15, 2, 1, 4075, 4, 1, 1, 4, 37):
