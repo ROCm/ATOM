@@ -217,3 +217,21 @@ def test_the_built_in_fsdp2_actor_is_not_asked_for_a_mesh() -> None:
     trainer._actor_wg = _ActorGroup([])
     trainer._set_actor_mesh(SimpleNamespace(mesh_mapping=None))
     assert (trainer._actor_wg.calls, trainer._actor_mp) == ([], 1)
+
+
+@pytest.mark.parametrize("backend", ["megatron_native", "megatron"])
+def test_the_built_in_megatron_actor_takes_its_mesh_from_its_workers(backend) -> None:
+    """With tensor parallelism, both members of a DP shard get its rows, by the
+    DP ranks its workers report, and the loss is normalized by the DP size."""
+    cfg = AtomRLConfig()
+    cfg.policy.training_backend = backend
+    cfg.policy.training.megatron_cfg.tensor_model_parallel_size = 2
+    trainer = RLTrainer(cfg)
+    trainer._actor_wg = _ActorGroup(
+        [{"dp_rank": rank, "dp_size": 2} for rank in (0, 1, 0, 1)]
+    )
+    role = SimpleNamespace(mesh_mapping=None)
+    trainer._set_actor_mesh(role)
+    assert trainer._actor_wg.calls == ["get_mp_info"]
+    assert (trainer._actor_mp, trainer._actor_dp_size) == (2, 2)
+    assert role.mesh_mapping == [0, 1, 0, 1]
