@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""Send processes `test_pd_send_process.py` spawns in place of `child_main`."""
+"""Send processes the send-process tests spawn in place of `child_main`."""
 
 import os
+import sys
+import threading
 import time
 
 BOUND, DONE, FATAL, STOP = "bound", "done", "fatal", "stop"
@@ -64,3 +66,40 @@ def stage_with_blocked_child(spec):
 
     send_process.child_main = blocked_in_setup
     send_process.StageLink(spec)
+
+
+class _NotifierFails:
+    """A served connector: its listener stays up, its notifier's first send raises,
+    naming the GIL switch interval the process runs at."""
+
+    engine_id = "engine"
+    _listener_error = None
+
+    @classmethod
+    def create(cls, state, views, done, slots=(), num_slots=0):
+        return cls()
+
+    def serve(self):
+        from atom.kv_transfer.disaggregation.mooncake.send_process import Notifier
+
+        def gone(addr, parts, repeat=1):
+            raise ConnectionError(f"gone at switch interval {sys.getswitchinterval()}")
+
+        self._notifier = Notifier(gone)
+        self._notifier.put("tcp://decode:1", [b"write_ack"])
+        listener = threading.Thread(target=time.sleep, args=(600,), daemon=True)
+        listener.start()
+        return listener
+
+
+def with_a_failing_notifier(spec, from_stage, to_stage):
+    """The real `child_main`, serving `_NotifierFails`."""
+    import torch
+
+    from atom.kv_transfer.disaggregation.mooncake import send_process
+
+    torch.cuda.set_device = lambda device: None
+    send_process._open_views = lambda spec, opened=None: {}
+    send_process._open_slot_regions = lambda spec, opened: []
+    send_process._connector_class = lambda: _NotifierFails
+    send_process.child_main(spec, from_stage, to_stage)

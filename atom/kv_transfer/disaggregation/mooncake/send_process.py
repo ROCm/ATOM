@@ -13,6 +13,7 @@ import logging
 import math
 import os
 import queue
+import sys
 import threading
 import time
 from collections import OrderedDict
@@ -40,6 +41,9 @@ BOUND_TIMEOUT_S = 300.0
 # The child's HIP context, allocator and kernels: 298-386 MiB measured on MI355X;
 # every GPU run used this 1 GiB. Its staging is in the staging reserve.
 SEND_PROCESS_RESERVE_BYTES = 1 << 30
+# The child's GIL switch interval: a thread an RDMA write or a socket woke takes the
+# GIL from a busy holder after this long, not CPython's 5 ms.
+SWITCH_INTERVAL_S = 0.001
 # What the stage's config and registration set for the send path; the rest is
 # `_init_transfer_state`'s, as in the stage.
 STATE_KEYS = (
@@ -367,13 +371,39 @@ class ReadyTable:
             self._ready.pop(transfer_id, None)
 
 
+class Notifier:
+    """One thread makes the sends handed to `put`, in the order they came; the
+    first send that raises ends it, leaving its exception in `error`."""
+
+    def __init__(self, send) -> None:
+        self._send = send
+        self._queue: queue.SimpleQueue = queue.SimpleQueue()
+        self.error: BaseException | None = None
+        self.thread = threading.Thread(
+            target=self._run, name="pd-send-notifier", daemon=True
+        )
+        self.thread.start()
+
+    def put(self, addr: str, parts: list, repeat: int = 1) -> None:
+        self._queue.put((addr, parts, repeat))
+
+    def _run(self) -> None:
+        try:
+            while True:
+                self._send(*self._queue.get())
+        except BaseException as exc:
+            self.error = exc
+            logger.exception("notifier failed: no further notification goes out")
+
+
 def _connector_class():
     """`SendProcessConnector`, built on first use: the connector needs AITER."""
     from atom.kv_transfer.disaggregation.mooncake import mooncake_connector as mc
 
     class SendProcessConnector(mc.MooncakeConnector):
         """The producer half of `MooncakeConnector`, unchanged, in the send
-        process: its own engine and staging, the stage's KV through views."""
+        process: its own engine, staging and notifier, the stage's KV through
+        views."""
 
         @classmethod
         def create(
@@ -402,7 +432,7 @@ def _connector_class():
 
         def serve(self) -> threading.Thread:
             """Engine, staging and slot regions (its only registered memory), warm
-            gathers, listener."""
+            gathers, notifier, listener."""
             self._init_transfer_engine(",".join(self.ib_devices))
             device = next(iter(self._kv_source_views.values())).device
             staging = self._alloc_kv_staging(STAGING_SLOT_BYTES, device)
@@ -420,6 +450,7 @@ def _connector_class():
             # Recorded behind the warm-up gathers, so they ran before this serves.
             self._ready_event = _completed_event(device)
             self._send_executor = self._make_send_executor()
+            self._notifier = Notifier(super()._send_on_socket)
             listener = threading.Thread(
                 target=self._write_listener, daemon=True, name="mooncake-write-listener"
             )
@@ -493,6 +524,10 @@ def _connector_class():
             super()._drop_completed_prefill(transfer_id)
             self._ready.drop(transfer_id)
 
+        def _send_on_socket(self, addr: str, parts: list, repeat: int = 1) -> None:
+            # Queued: no send worker or listener waits on a socket or its lock.
+            self._notifier.put(addr, parts, repeat)
+
         def _mark_done_sending(self, transfer_id) -> None:
             self._done(transfer_id)
 
@@ -555,17 +590,23 @@ class _LogPrefix(logging.Filter):
 
 def child_main(spec: SendProcessSpec, from_stage, to_stage) -> None:
     """The send process: serve the stage's transfers until STOP, EOF or a fault."""
+    from atom.process_env import setup_pd_send_process
     from atom.utils import enable_orphan_reaping, set_process_title
 
     enable_orphan_reaping()  # first: a dead stage takes this process with it
+    # Before `serve` builds Mooncake's engine, which reads MC_* then.
+    child_env = setup_pd_send_process(envs.ATOM_PD_SEND_CHILD_ENV)
     set_process_title(spec.label)
     logger.addFilter(_LogPrefix(f"[pd-send pp{spec.state['pp_rank']}]"))
+    if child_env:
+        logger.info("ATOM_PD_SEND_CHILD_ENV set %s", child_env)
     lock = threading.Lock()
 
     def report(kind: str, payload) -> None:
         with lock:
             to_stage.send((kind, payload))
 
+    sys.setswitchinterval(SWITCH_INTERVAL_S)
     started = time.monotonic()
     try:
         torch.cuda.set_device(spec.state["_cuda_device"])
@@ -592,7 +633,12 @@ def child_main(spec: SendProcessSpec, from_stage, to_stage) -> None:
         listener.join()
         report(FATAL, f"write listener exited: {connector._listener_error!r}")
 
-    threading.Thread(target=watch_listener, name="pd-send-watch", daemon=True).start()
+    def watch_notifier() -> None:
+        connector._notifier.thread.join()
+        report(FATAL, f"notifier exited: {connector._notifier.error!r}")
+
+    for watch in (watch_listener, watch_notifier):
+        threading.Thread(target=watch, name="pd-send-watch", daemon=True).start()
     _follow_stage(connector, from_stage)
     os._exit(0)
 

@@ -283,6 +283,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # P->D sends of a MiniMax page-staging Mooncake producer from a process of
     # their own per stage (`send_process.py`); 0 keeps them in the stage process.
     "ATOM_PD_SEND_PROCESS": lambda: _flag_env("ATOM_PD_SEND_PROCESS", "0"),
+    # `KEY=VALUE,...` set in each P/D send process only, e.g. MC_WORKERS_PER_CTX=1.
+    "ATOM_PD_SEND_CHILD_ENV": lambda: os.getenv("ATOM_PD_SEND_CHILD_ENV", ""),
     # Mooncake and MoRIIO P/D: how long a failed transfer may still land. A
     # decode holds a failed receive's KV pages this long before reporting the
     # failure, unless every failed producer rank reported it never started
