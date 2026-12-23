@@ -89,7 +89,8 @@ def admission_refusal(
 
 def step_objects_refusal(manifest, tp: int, kv_fp4: bool, props) -> str | None:
     """Why this device cannot run the target and draft objects of one deployment, every width, or None: an object
-    that addresses scratch (``build_gate.elf_refusal``, on its own metadata), then ``admission_refusal`` of each."""
+    that addresses scratch (``build_gate.elf_refusal``, on its own metadata), then ``admission_refusal`` of each.
+    """
     binaries = []
     for entry in manifest.objects:
         key, launch = entry["build_key"], entry["launch"]
