@@ -149,13 +149,20 @@ def _conforming(**extra):
 
 
 def test_a_declared_capability_brings_in_its_calls() -> None:
-    actor = _conforming(capabilities=frozenset({"weight_sync:shared_folder"}))
-    assert actor_contract_gaps(actor) == ["export_state_dict_safetensors: missing"]
+    actor = _conforming(capabilities=frozenset({"weight_sync:generic"}))
+    assert actor_contract_gaps(actor) == [
+        f"{name}: missing" for name in CAPABILITY_CALLS["weight_sync:generic"]
+    ]
 
-    actor = _conforming(
-        capabilities=frozenset({"weight_sync:shared_folder"}),
-        export_state_dict_safetensors=lambda self, sync_dir: {},
-    )
+    def send(self, version):
+        return {}
+
+    sender = {name: send for name in CAPABILITY_CALLS["weight_sync:generic"]} | {
+        "weight_sync_setup": lambda self, backend, replicas, options=None: [],
+        "weight_sync_connect": lambda self: True,
+        "weight_sync_close": lambda self: True,
+    }
+    actor = _conforming(capabilities=frozenset({"weight_sync:generic"}), **sender)
     assert actor_contract_gaps(actor) == []
 
 

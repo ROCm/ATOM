@@ -1163,8 +1163,15 @@ class WeightSyncConfig:
 
     enabled: bool = True
     # auto preserves the legacy selection; production choices are
-    # shared_folder and rdma.
-    backend: str = "auto"  # auto | shared_folder | rdma
+    # shared_folder and rdma. Any other name is a generic backend
+    # (architecture/abc/weight_sync.py): vllm_nccl, or one another package
+    # declares under the atomrl.weight_sync entry-point group.
+    backend: str = "auto"  # auto | shared_folder | rdma | vllm_nccl | <registered>
+    # Settings passed untouched to a generic backend's sender.
+    options: dict[str, Any] = field(default_factory=dict)
+    # Bring-up check for a generic backend: after its first sync, reload the
+    # same weights from files and compare every rollout parameter by hash.
+    verify_with_files: bool = False
     shared_folder: str = "/volumes/oss1/atomrl_weight_sync"
     bucket_size_mb: int = 1024
     timeout_s: int = 600

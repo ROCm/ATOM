@@ -5,10 +5,11 @@
 """Components that other packages add to AtomRL's registries.
 
 A package declares an implementation under an entry-point group, such as
-``atomrl.worker_roles`` for a worker class, and a config selects it by name, so
-AtomRL carries no code for it and imports it only for a run that names it. A
-name may also be written ``package.module:attribute``, which imports that
-attribute directly, for a package that is on the path without being installed.
+``atomrl.worker_roles`` for a worker class or ``atomrl.weight_sync`` for a
+weight-sync backend, and a config selects it by name, so AtomRL carries no code
+for it and imports it only for a run that names it. A name may also be written
+``package.module:attribute``, which imports that attribute directly, for a
+package that is on the path without being installed.
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ from typing import Any
 from atomrl.core.registry import Registry
 
 WORKER_ROLES = "atomrl.worker_roles"
+WEIGHT_SYNC = "atomrl.weight_sync"
 
 
 def declared(group: str) -> list[str]:

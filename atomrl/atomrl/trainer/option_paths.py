@@ -7,8 +7,9 @@
 Every trainer (RLTrainer, AsyncRLTrainer, OPDTrainer, SpecDistillTrainer)
 calls ``check_setup`` before any model loads: an option set on a path that
 would ignore it, or apply it wrongly, is refused, and so is a reference-KL
-estimator the loss cannot form. So is an option the configured actor class
-does not declare it serves (``ACTOR_NEEDS``).
+estimator the loss cannot form. So are an option the configured actor class
+does not declare it serves (``ACTOR_NEEDS``), and a run a generic weight-sync
+backend cannot serve.
 """
 
 from __future__ import annotations
@@ -287,7 +288,9 @@ def _weight_sync_senders(cfg: AtomRLConfig) -> set[str]:
     if backend == "auto":
         # CUDA IPC to a replica on each actor's GPU, or else files.
         return {"weight_sync:ipc", "weight_sync:shared_folder"}
-    return {f"weight_sync:{backend}"}
+    from atomrl.architecture.abc.weight_sync import resolve_weight_sync
+
+    return {resolve_weight_sync(backend).actor_capability}
 
 
 def refuse_actor_gaps(cfg: AtomRLConfig, path: TrainerPath) -> None:
@@ -324,6 +327,60 @@ def refuse_actor_gaps(cfg: AtomRLConfig, path: TrainerPath) -> None:
         )
 
 
+def refuse_weight_sync_gaps(cfg: AtomRLConfig, path: TrainerPath) -> None:
+    """Raise when ``weight_sync.backend`` names a generic backend that cannot
+    serve this run, from what the backend declares."""
+    backend = str(cfg.weight_sync.backend)
+    if backend in ("auto", "shared_folder", "rdma"):
+        return
+    from atomrl.architecture.abc import weight_sync
+
+    spec = weight_sync.resolve_weight_sync(backend)
+    if not spec.generic:
+        return
+    engine = str(cfg.policy.generation_backend).lower()
+    separated = cfg.controller.ray.rollout.num_workers > 0
+    gaps = []
+    if path.trainer != "rl" or path.rollout != "ray_http":
+        gaps.append(
+            "RLTrainer's Ray rollout with policy.generation.<engine>_cfg."
+            "transport=ray_http, where the generic weight-sync entry runs"
+        )
+    if engine not in spec.engines:
+        gaps.append(
+            f"a rollout engine it receives on, {sorted(spec.engines)}; "
+            f"policy.generation_backend={engine!r}"
+        )
+    placement = weight_sync.SEPARATED if separated else weight_sync.COLOCATED
+    if placement not in spec.capabilities:
+        gaps.append(
+            f"the {placement} placement (controller.ray.rollout.num_workers="
+            f"{cfg.controller.ray.rollout.num_workers})"
+        )
+    if (
+        cfg.controller.ray.fully_async.partial_rollout
+        and weight_sync.PAUSED_SYNC not in spec.capabilities
+    ):
+        gaps.append(
+            "a sync into a paused engine (controller.ray.fully_async.partial_rollout)"
+        )
+    fp8 = cfg.weight_sync.resolve_fp8_quantize() or bool(
+        cfg.policy.generation.vllm_cfg.quantization
+    )
+    if fp8 and weight_sync.FP8_ROLLOUT not in spec.capabilities:
+        gaps.append(
+            "an FP8 rollout (weight_sync.fp8_quantize or vllm_cfg.quantization)"
+        )
+    if path.actor_capabilities is None:
+        gaps.append("an actor with its sender, which the built-in torch actor is not")
+    if gaps:
+        raise ValueError(
+            f"weight_sync.backend={backend!r} cannot serve this run; it would need "
+            + "; ".join(gaps)
+            + f". It serves {sorted(spec.capabilities)}."
+        )
+
+
 def refuse_unhonoured(cfg: AtomRLConfig, path: TrainerPath) -> None:
     """Raise for every option set in ``cfg`` that ``path`` does not honour."""
     refused = [
@@ -340,10 +397,12 @@ def refuse_unhonoured(cfg: AtomRLConfig, path: TrainerPath) -> None:
 def check_setup(cfg: AtomRLConfig, path: TrainerPath) -> None:
     """What every trainer refuses before a model loads: an option ``path``
     does not honour (``OPTIONS``), one its actor class does not declare it
-    serves (``ACTOR_NEEDS``), and, where the algorithm adds the reference KL to
-    its loss (``kl_coeff`` above 0), a ``kl_penalty`` that loss cannot form."""
+    serves (``ACTOR_NEEDS``), a run its generic weight-sync backend cannot
+    serve, and, where the algorithm adds the reference KL to its loss
+    (``kl_coeff`` above 0), a ``kl_penalty`` that loss cannot form."""
     refuse_unhonoured(cfg, path)
     refuse_actor_gaps(cfg, path)
+    refuse_weight_sync_gaps(cfg, path)
     if cfg.algorithm.reference_kl_coeff > 0.0:
         from atomrl.algorithms.loss_functions import reference_kl_kind
 

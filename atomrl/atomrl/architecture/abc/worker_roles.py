@@ -94,6 +94,14 @@ CAPABILITY_CALLS: dict[str, dict[str, tuple[tuple[Any, ...], dict[str, Any]]]] =
         ),
         "destroy_rdma_weight_group": ((), {}),
     },
+    # The sender half of a generic weight-sync backend (abc/weight_sync.py).
+    "weight_sync:generic": {
+        "weight_sync_setup": (("<backend>", [{"ranks": 1}], {}), {}),
+        "weight_sync_connect": ((), {}),
+        "weight_sync_prepare": ((1,), {}),
+        "weight_sync_send": ((1,), {}),
+        "weight_sync_close": ((), {}),
+    },
 }
 # What the built-in torch actor serves. It declares no capabilities; the trainer
 # checks its options from the training backend.
