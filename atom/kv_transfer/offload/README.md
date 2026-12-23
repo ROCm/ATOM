@@ -748,7 +748,7 @@ settings. The same keys work in `kv_connector_extra_config` of
 | `mooncake_store.protocol` | `rdma` | Worker transfer protocol (`rdma` or `tcp`). Lookups always use tcp. |
 | `mooncake_store.local_hostname` | `ATOM_HOST_IP` / route IP | This host's reachable address for the Store clients. |
 | `mooncake_store.chunk_tokens` | 256 | Tokens per Store object; a multiple of the KV block size. |
-| `mooncake_store.load_pool_mib` | 1024 (8192 under `--enable-dwdp`) | Load region per worker, MiB. |
+| `mooncake_store.load_pool_mib` | 1024 (8192 under `--enable-dwdp`, tuned on MiniMax-M3.1-Flash DWDP4) | Load region per worker, MiB. |
 | `mooncake_store.save_pool_mib` | 256 | Save region per worker, MiB. |
 | `mooncake_store.save_abandon_timeout_s` | 300 | Seconds before the engine reclaims an unreported save's source; must be > 0. |
 | `max_pending_saves` | unbounded | Optional cap on saves in flight across requests (one per request at most either way). |
@@ -761,12 +761,16 @@ pre-load lease renewal off the scheduler thread; see the lease paragraph above.
 
 Under `--enable-dwdp` a Store worker defaults to `OFFLOAD_COPY_WORKERS=2`,
 `OFFLOAD_LOAD_WORKERS=4` and `mooncake_store.load_pool_mib` 8192 (each only
-where unset; the save width stays 1 with `ATOM_STORE_SAVE_BATCH_CHUNKS`), and
-stages its packs and unpacks on per-thread side streams instead of the
+where unset; the save width stays 1 with `ATOM_STORE_SAVE_BATCH_CHUNKS`).
+These were tuned on MiniMax-M3.1-Flash DWDP4, one model and one workload; the
+region and the extra staging buffers take about 7.2 GiB more HBM from the KV
+cache per worker. On a DWDP P/D prefill instance (`kv_producer`) the worker
+also stages its packs and unpacks on per-thread side streams instead of the
 forward's (`ATOM_STORE_SIDE_STREAM_COPY=0` keeps them on the forward's). A
 DWDP prefill forward is long, and a copy queued behind it on the forward's
 stream waits for all of it; on a side stream it waits only for its own kernels.
-Side streams are refused everywhere else (UMBP included): a forward kernel
+Side streams are refused everywhere else (aggregated DWDP, which also decodes
+and was not validated, and UMBP included): a forward kernel
 that needs every CU co-resident can hang against a copy running beside it
 (`STAGES_ON_FORWARD_STREAM`), and DWDP keeps mono, such a kernel, off. A copy
 on a side stream is no longer ordered after the forwards before it, so it also

@@ -209,8 +209,8 @@ class BlockGPUConnector:
         compute_stream_provider: Callable[[], Any] | None = None,
     ) -> None:
         self.codec = codec
-        # Set by a connector that stages on the forward's stream (a KV store
-        # outside DWDP); every other user keeps side streams.
+        # Set by a KV store whose copies stage on the forward's stream
+        # (`STAGES_ON_FORWARD_STREAM`); every other user keeps side streams.
         self._compute_stream_provider = compute_stream_provider
         self.physical_block_size = int(block_size)
         if self.physical_block_size <= 0:

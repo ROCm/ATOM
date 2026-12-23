@@ -114,8 +114,9 @@ def _config(*, dwdp=False):
         model=f"mooncake-store-e2e-{uuid.uuid4().hex}",
         kv_cache_dtype="fp8",
         speculative_config=None,
-        # Under DWDP the copies stage on side streams.
+        # On a DWDP P/D prefill instance the copies stage on side streams.
         enable_dwdp=dwdp,
+        dwdp_prefill=dwdp,
     )
 
 

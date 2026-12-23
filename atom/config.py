@@ -2690,6 +2690,9 @@ class Config:
     # every step on their own, with no cross-rank collective in the forward.
     # See `_init_dwdp`.
     enable_dwdp: bool = False
+    # Set by `_init_dwdp`: a DWDP P/D prefill instance (`kv_producer`), not
+    # an aggregated one (`capabilities.forward_shares_cus`).
+    dwdp_prefill: bool = field(default=False, init=False)
     # DP request-routing strategy used by CoreManager to pick an engine rank:
     # "round_robin" | "least_requests" (default) | "least_tokens" |
     # "prefix_spread". Only has an effect when more than one DP engine rank is
@@ -3109,6 +3112,8 @@ class Config:
                 "--enable-dwdp: HSA_ENABLE_SDMA_RECOMMENDED_ENG is set; expert "
                 "pulls from several peers may share an SDMA engine."
             )
+        # Read off the whole transfer config here: a `multi` sub sees only its own.
+        self.dwdp_prefill = role == "kv_producer"
         # The Store offload's DWDP defaults, bound before any process reads them.
         apply_dwdp_defaults(self)
 

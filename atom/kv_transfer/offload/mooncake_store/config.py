@@ -25,9 +25,10 @@ from atom.utils import envs
 KEY_PREFIX = "mooncake_store."
 _MIB = 1 << 20
 _PROTOCOLS = ("rdma", "tcp")
-# Under --enable-dwdp, where the operator set none (measured on
-# MiniMax-M3.1-Flash DWDP4 over one shared Store): save and load threads per
-# worker, and the load region per worker, MiB.
+# Under --enable-dwdp, where the operator set none (tuned on
+# MiniMax-M3.1-Flash DWDP4 over one shared Store, one model and one
+# workload): save and load threads per worker, and the load region per
+# worker, MiB.
 DWDP_SAVE_WORKERS = 2
 DWDP_LOAD_WORKERS = 4
 DWDP_LOAD_POOL_MIB = 8192

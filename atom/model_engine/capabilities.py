@@ -75,9 +75,10 @@ def forward_pulls_peer_weights(config) -> bool:
 
 def forward_shares_cus(config) -> bool:
     """Whether no forward kernel needs every CU co-resident, so kernels on
-    another stream may run beside it (DWDP: mono, a persistent kernel, needs
-    DP = 1 and stays off)."""
-    return config.enable_dwdp
+    another stream may run beside it: a DWDP P/D prefill instance, whose
+    forwards are prefills and which keeps mono, a persistent kernel, off (it
+    needs DP = 1). Aggregated DWDP, which also decodes, is not validated."""
+    return config.dwdp_prefill
 
 
 @dataclass(frozen=True)

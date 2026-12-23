@@ -261,21 +261,21 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
 
     def _side_stream_copy(self, config: Any) -> bool:
         """Whether the copies stage on side streams: only for a backend that
-        opts in, where the forward shares its CUs (DWDP), unless
-        ATOM_STORE_SIDE_STREAM_COPY=0."""
+        opts in, where the forward shares its CUs (a DWDP P/D prefill
+        instance), unless ATOM_STORE_SIDE_STREAM_COPY=0."""
         asked = envs.ATOM_STORE_SIDE_STREAM_COPY
         if not (self.SIDE_STREAM_COPY_ALLOWED and forward_shares_cus(config)):
             if asked:
                 logger.warning(
                     "%s: ATOM_STORE_SIDE_STREAM_COPY=1 ignored; copies stage on "
-                    "the forward's stream (side streams: Mooncake Store under "
-                    "--enable-dwdp only)",
+                    "the forward's stream (side streams: Mooncake Store on a "
+                    "--enable-dwdp P/D prefill instance only)",
                     self.LABEL,
                 )
             return False
         if asked is False:
             return False
-        logger.info("%s: copies stage on side streams (DWDP)", self.LABEL)
+        logger.info("%s: copies stage on side streams (DWDP prefill)", self.LABEL)
         return True
 
     # -- the backend ------------------------------------------------------

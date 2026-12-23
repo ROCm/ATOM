@@ -54,8 +54,21 @@ def _store_extra(**overrides):
     return extra
 
 
-def _store_config(*, dwdp: bool):
-    return engine_config("mooncake_store", _store_extra(), enable_dwdp=dwdp)
+# Deployment -> (enable_dwdp, dwdp_prefill) as `Config._init_dwdp` sets them.
+_DEPLOYMENTS = {
+    "dwdp_prefill": (True, True),
+    "dwdp_aggregated": (True, False),
+    "no_dwdp": (False, False),
+}
+
+
+def _store_config(*, dwdp: bool, prefill: bool | None = None):
+    return engine_config(
+        "mooncake_store",
+        _store_extra(),
+        enable_dwdp=dwdp,
+        dwdp_prefill=dwdp if prefill is None else prefill,
+    )
 
 
 def _umbp_config(*, dwdp: bool):
@@ -64,7 +77,7 @@ def _umbp_config(*, dwdp: bool):
         "share_ratio": 0,
         "chunk_tokens": CHUNK,
     }
-    return engine_config("umbp_pool", extra, enable_dwdp=dwdp)
+    return engine_config("umbp_pool", extra, enable_dwdp=dwdp, dwdp_prefill=dwdp)
 
 
 def _build(cls, config, caplog):
@@ -94,21 +107,25 @@ def _in_place_stream_on(worker, forward):
 
 
 @pytest.mark.parametrize(
-    "dwdp,env,side",
+    "deployment,env,side",
     [
-        (True, None, True),  # the DWDP default
-        (True, "1", True),
-        (True, "0", False),  # an explicit 0 wins
-        (False, None, False),  # main's default
-        (False, "1", False),  # refused outside DWDP
+        ("dwdp_prefill", None, True),  # the DWDP P/D prefill default
+        ("dwdp_prefill", "1", True),
+        ("dwdp_prefill", "0", False),  # an explicit 0 wins
+        ("dwdp_aggregated", None, False),  # aggregated DWDP is not validated
+        ("dwdp_aggregated", "1", False),  # refused there too
+        ("no_dwdp", None, False),  # main's default
+        ("no_dwdp", "1", False),  # refused outside DWDP
     ],
 )
-def test_in_place_copies_stage_on_side_streams_only_under_dwdp(
-    monkeypatch, caplog, side_streams, dwdp, env, side
+def test_in_place_copies_stage_on_side_streams_only_on_a_dwdp_prefill(
+    monkeypatch, caplog, side_streams, deployment, env, side
 ):
     if env is not None:
         monkeypatch.setenv("ATOM_STORE_SIDE_STREAM_COPY", env)
-    worker = _build(MooncakeStoreOffloadConnector, _store_config(dwdp=dwdp), caplog)
+    dwdp, prefill = _DEPLOYMENTS[deployment]
+    config = _store_config(dwdp=dwdp, prefill=prefill)
+    worker = _build(MooncakeStoreOffloadConnector, config, caplog)
     try:
         worker._codec = SimpleNamespace(device=torch.device("cpu"))
         forward = object()
@@ -132,7 +149,8 @@ def test_in_place_copies_stage_on_side_streams_only_under_dwdp(
             assert worker._forward_stream is forward
         # Bound per instance; the class and its other users keep their default.
         assert MooncakeStoreOffloadConnector.STAGES_ON_FORWARD_STREAM is True
-        assert (_IGNORED in caplog.text) is (env == "1" and not dwdp)
+        refused = deployment != "dwdp_prefill"
+        assert (_IGNORED in caplog.text) is (env == "1" and refused)
     finally:
         worker.close()
 

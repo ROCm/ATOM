@@ -19,7 +19,11 @@ from aiter_stub import atom_without_aiter, stubbed_aiter
 from conftest import MockConfig, atom_config_double
 
 from atom.config import Config
-from atom.model_engine.capabilities import dp_lockstep, forward_dp_size
+from atom.model_engine.capabilities import (
+    dp_lockstep,
+    forward_dp_size,
+    forward_shares_cus,
+)
 from atom.utils.forward_context import (
     Context,
     get_forward_context,
@@ -112,6 +116,19 @@ def test_a_store_offload_gets_the_dwdp_load_region():
     Config._init_dwdp(config)
     extra = config.kv_transfer_config["connectors"][1]["kv_connector_extra_config"]
     assert extra["mooncake_store.load_pool_mib"] == 8192
+
+
+def test_only_a_dwdp_prefill_instance_shares_its_cus(monkeypatch):
+    """Side-stream copies (`forward_shares_cus`) are validated on a DWDP P/D
+    prefill instance only; aggregated DWDP also decodes."""
+    prefill = _dwdp()
+    Config._init_dwdp(prefill)
+    assert prefill.dwdp_prefill and forward_shares_cus(prefill)
+    monkeypatch.setenv("ATOM_DWDP_AGGREGATED", "1")
+    aggregated = _dwdp(kv_transfer_config=None)
+    Config._init_dwdp(aggregated)
+    assert not aggregated.dwdp_prefill and not forward_shares_cus(aggregated)
+    assert not forward_shares_cus(atom_config_double())
 
 
 def test_aggregated_serving_needs_its_opt_in(monkeypatch):
