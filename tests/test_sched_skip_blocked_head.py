@@ -641,3 +641,33 @@ def test_the_cost_estimate_counts_what_phase_2_admits(monkeypatch, trial):
     )
     cost = sched._estimate_prefill_chunk_cost(sched._prefill_limits())
     assert round(cost / sched._chunk_cost(0, 4)) == len(_scheduled_ids(sched))
+
+
+@pytest.mark.parametrize("on", [False, True])
+@pytest.mark.parametrize("chunked", [False, True])
+def test_the_cost_estimate_counts_no_part_of_a_whole_prompt_over_the_budget(
+    monkeypatch, on, chunked
+):
+    """A 40-token budget and prompts of 20, 24 and 8 tokens, the 24-token one
+    prefilling whole (chunked prefill off, or a prompt that must go whole):
+    Phase 2 admits 20 and, walking past the 24 on a P/D prefill server, 8;
+    elsewhere it stops on the 24. The estimate counts the same rows, never a
+    part of the 24."""
+    sched = Scheduler(
+        MockConfig(
+            num_kvcache_blocks=64,
+            max_num_batched_tokens=40,
+            enable_chunked_prefill=chunked,
+        )
+    )
+    _producer(monkeypatch, sched, on)
+    first, big, small = _seq(20), _seq(24), _seq(8)
+    if chunked:
+        monkeypatch.setattr(sched, "_requires_atomic_prefill", lambda seq: seq is big)
+    for seq in (first, big, small):
+        sched.add(seq)
+    cost = sched._estimate_prefill_chunk_cost(sched._prefill_limits())
+    admitted = _scheduled_ids(sched)
+    assert admitted == ({first.id, small.id} if on else {first.id})
+    want = sched._chunk_cost(0, 20) + (sched._chunk_cost(0, 8) if on else 0)
+    assert cost == pytest.approx(want)

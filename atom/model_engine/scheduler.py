@@ -1954,8 +1954,29 @@ class Scheduler:
                 # budgets it: a replayed hit starts below itself.
                 resume = cached_blocks * self.block_manager.hash_block_size
                 start = self.block_manager.replay_start(seq, resume, hit=True)
+            new_tokens = self._new_prefill_tokens(seq, start, resume)
+            whole = not self.enable_chunked_prefill or self._requires_atomic_prefill(
+                seq
+            )
+            if whole:
+                # It prefills whole or not at all, as admission sizes it.
+                k = self._prefill_chunk_for_budget(
+                    new_tokens,
+                    token_cap - tokens,
+                    tokens,
+                    history_len=start,
+                    kind=ChunkKind.WHOLE,
+                )
+                if k is None or k < new_tokens:
+                    # No part of it runs this step: Phase 2 walks past it on a
+                    # P/D prefill server and stops on it elsewhere.
+                    if self._blocked_head_skippable(seq, time.monotonic()):
+                        walked = True
+                        continue
+                    break
+            else:
+                k = min(new_tokens, token_cap - tokens)
             seats -= 1
-            k = min(self._new_prefill_tokens(seq, start, resume), token_cap - tokens)
             if k > 0:
                 cost += self._chunk_cost(start, k)
                 tokens += k
