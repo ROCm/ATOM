@@ -2746,9 +2746,29 @@ async def configure_chat_structured_output(
         )
 
 
+def _release_parsed_body(raw_request: Request | None) -> None:
+    """Drop the parsed JSON body Starlette caches on ``raw_request``.
+
+    FastAPI validates a route's pydantic body from ``await request.json()``,
+    and Starlette keeps that dict as ``Request._json`` for as long as the
+    request lives -- for a stream, the whole decode. A pre-tokenized prompt is
+    a JSON list there, one boxed int per prompt token (and a second one when
+    the router echoes the prefill's ids in ``kv_transfer_params``). The
+    validated model holds its own copy (``prompt_token_ids`` as ``array("i")``),
+    so the dict only gave every gen-2 pass in this process one more element
+    per prompt token to visit. Nothing reads it again; a later
+    ``request.json()`` would parse the still-cached raw body anew. Frees it
+    for a stream only: FastAPI holds the dict itself until a non-streaming
+    handler returns.
+    """
+    if raw_request is not None:
+        raw_request.__dict__.pop("_json", None)
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(request: ChatCompletionRequest, raw_request: Request):
     """Handle chat completion requests (OpenAI-compatible)."""
+    _release_parsed_body(raw_request)
     return await _chat_completions(request, raw_request)
 
 
@@ -2757,6 +2777,7 @@ async def beta_chat_completions(
     request: BetaChatCompletionRequest, raw_request: Request
 ):
     """Chat completions plus DeepSeek's beta assistant-prefix completion."""
+    _release_parsed_body(raw_request)
     return await _chat_completions(request, raw_request)
 
 
@@ -3326,12 +3347,14 @@ async def _encoder_only_response(
 @app.post("/v1/completions")
 async def completions(request: CompletionRequest, raw_request: Request):
     """Handle text completion requests (OpenAI-compatible)."""
+    _release_parsed_body(raw_request)
     return await _completions(request, raw_request)
 
 
 @app.post("/beta/completions")
 async def beta_completions(request: BetaCompletionRequest, raw_request: Request):
     """Text completions plus DeepSeek's beta fill-in-the-middle (``suffix``)."""
+    _release_parsed_body(raw_request)
     return await _completions(request, raw_request)
 
 
@@ -3620,6 +3643,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
     and returns Anthropic-formatted responses. Enables Claude Code and other
     Anthropic-compatible tools to use ATOM as a backend.
     """
+    _release_parsed_body(raw_request)
     _validate_kv_transfer_params(request.kv_transfer_params)
     # One validator over the shape both endpoints share: this path already
     # converts, so validating the conversion leaves a single rule rather than
@@ -4036,6 +4060,7 @@ async def responses_create(raw_request: Request):
                 }
             },
         )
+    _release_parsed_body(raw_request)  # `body` is this handler's own now
     if not isinstance(body, dict):
         return JSONResponse(
             status_code=400,
