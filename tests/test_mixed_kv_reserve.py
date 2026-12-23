@@ -15,6 +15,7 @@ import pytest
 import torch
 from aiter_stub import atom_without_aiter
 
+from atom.model_engine.collective_rpc import RpcResult
 from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.mixed_profile import (
@@ -694,46 +695,58 @@ def test_release_eager_cache_restores_nested_scope_on_error(monkeypatch, runner_
     assert empty.call_count == 3
 
 
+def _startup_runners(monkeypatch, core, eager):
+    calls = []
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(control_address="unused", data_parallel_size=1),
+        tp_world_size=2,
+        pipeline_parallel_size=1,
+        pcp_group_size=1,
+        runner_qualname="unused",
+        is_multinode_tp=False,
+        enable_dynamic_chunking=False,
+        enforce_eager=eager,
+        disagg_is_decode=False,
+        weight_sync_runner=True,
+        kv_transfer_config=None,
+        prefill_admit_policy="interval",
+        enable_dwdp=False,
+    )
+
+    def call(name, *args, **kwargs):
+        calls.append(name)
+        assert kwargs == {"wait_out": True}
+        if name == "get_num_blocks":
+            return {"num_kvcache_blocks": 16, "state_runtime": {}}
+        if name == "capture_cudagraph":
+            return 0, [1], 0
+        return name != "warmup_kv_cache"  # False still completes the RPC.
+
+    runners = SimpleNamespace(call_func=call)
+    monkeypatch.setattr(core, "AsyncIOProcManager", lambda *a, **kw: runners)
+    monkeypatch.setattr(core.threading, "Thread", Mock())
+    monkeypatch.setattr(
+        core, "init_exit_handler", lambda obj: setattr(obj, "_finalizer", Mock())
+    )
+    monkeypatch.setattr(core, "StateRuntime", SimpleNamespace(from_wire=lambda _: None))
+    for name in (
+        "_init_data_parallel",
+        "_post_model_load_hook",
+        "_freeze_after_startup",
+    ):
+        monkeypatch.setattr(core.EngineCore, name, lambda *args: None)
+    monkeypatch.setattr(core, "Scheduler", Mock())
+    monkeypatch.setattr(core.tracing, "initialize", Mock())
+    return config, runners, calls
+
+
 @pytest.mark.parametrize("eager", [False, True])
 def test_engine_startup_runs_cache_hook_without_graphs(monkeypatch, caplog, eager):
     # Set, the torch cap warns where no capture will apply it.
     monkeypatch.setenv("ATOM_TORCH_CAP_HEADROOM_GIB", "6")
     with atom_without_aiter() as load:
         core = load("atom.model_engine.engine_core")
-        calls = []
-        config = SimpleNamespace(
-            parallel_config=SimpleNamespace(control_address="unused"),
-            tp_world_size=1,
-            pcp_group_size=1,
-            runner_qualname="unused",
-            is_multinode_tp=False,
-            enable_dynamic_chunking=False,
-            enforce_eager=eager,
-            disagg_is_decode=False,
-            weight_sync_runner=True,
-        )
-
-        def call(name, *args, **kwargs):
-            calls.append(name)
-            assert kwargs == {"wait_out": True}
-            if name == "get_num_blocks":
-                return {"num_kvcache_blocks": 16, "state_runtime": {}}
-            if name == "capture_cudagraph":
-                return 0, [1], 0
-            return name != "warmup_kv_cache"  # False still completes the RPC.
-
-        monkeypatch.setattr(
-            core, "AsyncIOProcManager", lambda *a, **kw: SimpleNamespace(call_func=call)
-        )
-        monkeypatch.setattr(core.threading, "Thread", Mock())
-        monkeypatch.setattr(
-            core, "init_exit_handler", lambda obj: setattr(obj, "_finalizer", Mock())
-        )
-        monkeypatch.setattr(
-            core, "StateRuntime", SimpleNamespace(from_wire=lambda _: None)
-        )
-        for name in ("_init_data_parallel", "_post_model_load_hook"):
-            monkeypatch.setattr(core.EngineCore, name, lambda *args: None)
+        config, _, calls = _startup_runners(monkeypatch, core, eager)
 
         class Initialized(Exception):
             pass
@@ -750,6 +763,34 @@ def test_engine_startup_runs_cache_hook_without_graphs(monkeypatch, caplog, eage
             "allocate_kv_cache",
             "warmup_kv_cache" if eager else "capture_cudagraph",
         ]
+
+
+def test_engine_startup_reports_a_weight_release_refusal(monkeypatch):
+    with atom_without_aiter() as load:
+        core = load("atom.model_engine.engine_core")
+        config, runners, _ = _startup_runners(monkeypatch, core, eager=False)
+        refusal = {"weight_release": "cannot rebuild these weights"}
+
+        def capabilities(method, payload, timeout):
+            assert method == "get_worker_capabilities"
+            return [
+                RpcResult(
+                    payload.request_id,
+                    0,
+                    value={"features": [], "unavailable": refusal},
+                ),
+                RpcResult(
+                    payload.request_id,
+                    1,
+                    value={"features": ["weight_release"], "unavailable": {}},
+                ),
+            ]
+
+        runners.utility_rpc = capabilities
+        engine = core.EngineCore(config, "unused", "unused")
+        kind, ready = engine.output_queue.get_nowait()
+        assert kind == "READY"
+        assert ready["weight_syncs_unavailable"] == refusal
 
 
 @pytest.mark.parametrize(

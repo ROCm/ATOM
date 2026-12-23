@@ -70,7 +70,7 @@ skipped after a failed prefill adds none.
 | `mesh_session_affinity_evicted_total` | Counter, bindings | `scope` | A sweep finds its table over `--session-affinity-max-entries`. |
 | `mesh_worker_decode_kv_tokens` | Gauge, tokens | `worker` (`url@rank`) | PD routers, whatever the decode policy: a decode worker's charge rises by the prompt tokens when the request is placed and falls when its decode response ends. Only requests the router tokenized add to it. gRPC PD tokenizes every request; HTTP PD tokenizes only when the prefill or the decode policy uses tokens (`least_load` does), so on HTTP with `round_robin` on both pools it stays 0. `least_load` ranks decode workers by it, first under `--least-load-order tokens` and among equal in-flight counts under `requests`, unless a request without a token count is in play (see [Branches](#branches)). |
 | `mesh_session_worker_change_total` | Counter, requests | `pool`, `reason`: `rebind`, `expired`, `rebalance`, `rank_mapping` | A `dp_sticky` session request is sent to a different worker (URL and DP rank) than the session's previous request (see [below](#worker-changes)). |
-| `mesh_session_rebalance_prompt_tokens_total` | Counter, tokens | `pool` | HTTP routers (like `mesh_session_worker_change_total`, it is counted at the policy's dispatch hook). Prompt tokens of `dp_sticky` session requests a load rebalance moved to another worker (`--dp-sticky-migrate-gap` in a decode or regular pool): the prefix the old worker's cache held, sent or recomputed again. Counted when the session's first request on its new worker is sent: a move whose request is never sent counts nothing only when the session is placed again first (a failure reported on its new worker, or under idx2idx a failed prefill); otherwise it counts, with that request's prompt tokens, when the session's next request is sent to its new worker. Only when the request carries tokens or routing text. |
+| `mesh_session_rebalance_prompt_tokens_total` | Counter, tokens | `pool` | HTTP routers (like `mesh_session_worker_change_total`, it is counted at the policy's dispatch hook). Prompt tokens of `dp_sticky` session requests a load rebalance moved to another worker (`--dp-sticky-migrate-gap` in a decode or regular pool): the moved request's prompt tokens, which can be fewer than the prefix left behind. Counted when the session's first request on its new worker is sent: a move whose request is never sent counts nothing only when the session is placed again first (a failure reported on its new worker, or under idx2idx a failed prefill); otherwise it counts, with that request's prompt tokens, when the session's next request is sent to its new worker. Only when the request carries tokens or routing text. |
 | `mesh_selected_dp_rank_total` | Counter, dispatches | `pool`, `worker` (base URL), `dp_rank` (rank or `none`) | The HTTP and gRPC routers send a request to a worker, after DP rank mapping (see [below](#dp-ranks)). |
 | `mesh_route_cache_tokens_total` | Counter, tokens | `pool` (`regular` or `prefill`), `kind`: `prompt`, `cached` | HTTP routers: the response reported cached tokens. gRPC routers: an ATOM worker's answer, which always reports them. Any policy (see [below](#router-estimate-and-engine-reported-cached-tokens)). |
 | `mesh_route_cache_estimate_tokens_total` | Counter, tokens | `pool`, `kind`: `prompt`, `estimated`, `actual` | The same, when the policy also estimated a hit on the worker the prompt ran on: `cache_aware` and `agentic`. |
@@ -216,9 +216,22 @@ the least-loaded worker (`no_session`). Its branches:
   In a decode or regular pool, only with `--dp-sticky-migrate-gap` N (unset:
   off): the pinned worker carries at least N in-flight requests more than the
   least-loaded usable worker, so the session (`inherit` ones too) moves there.
-  `mesh_session_rebalance_prompt_tokens_total` counts the prompt tokens of the
-  moved requests, the prefix their old worker's cache held, when the moved
-  request is sent. A move whose request is never sent counts nothing only when
+  With `--dp-sticky-migrate-prefix-tokens` T, a session's N grows by one for
+  every T tokens of the prefix its worker caches, taken to be the longest
+  prompt the session has sent to that worker since it was placed there (a
+  shorter request does not lower it; a session placed again starts from the
+  request that is placed; a prompt that comes without tokens is sized from the
+  routing text at 4 bytes a token): the longer the prefix a move leaves
+  behind, the larger the difference the session stays through. The routing
+  text of `/v1/messages` and `/v1/responses` is the request's JSON with inline
+  media as it was sent, so base64 media is sized at 4 bytes a token too: an
+  inline image of 3 MB of base64 counts as about 750,000 tokens and adds 45 to
+  the gap at T = 16384 until the session is placed again. A chat completion
+  carries a short digest in place of each image or video.
+  `mesh_session_rebalance_prompt_tokens_total` counts the moved request's
+  prompt tokens when it is sent, which can be fewer than the prefix left
+  behind: a session that sent 8,000 tokens and moves on a 2,000-token request
+  adds 2,000. A move whose request is never sent counts nothing only when
   the session is placed again first: a failure reported on its new worker
   releases the binding as any failure does (and the session can go back to its
   old worker), as does a failed prefill under idx2idx. Otherwise (a failed

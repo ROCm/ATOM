@@ -322,6 +322,27 @@ fence and the prefix cache as they were when the sync began. Weights a sleep
 discards are not whole either: the engine stays fenced until a sync that
 rewrites every parameter.
 
+The runners also report which resources sleep can free. Before preemption,
+each engine rejects a release during a weight sync or one that would free KV
+storage held by a connector or a builder such as DeepSeek-V4.1. Level 2 checks
+all stages and replicas before sending the joint release. If any would discard
+weights it cannot reload, neither resource is released. Resident sleep keeps
+the allocations and invalidates cached prefixes. It resets the shared KV
+buffer and DeepSeek-V4 pools in place. The DeepSeek-V4.1 backend retains
+its arena and initializes slots as they are reused.
+
+Requests wait for the resources to return, for every pipeline stage to confirm
+wake and for any required full weight reload to commit. A lost release reply
+requires a reload only if weights might have been discarded. If the workers
+agree that restoration failed, they drop rebuilt pools and retain their sizes
+for retry. During token graph capture, the ranks use the minimum free memory
+across their data, tensor and prefill context parallel groups to decide which
+buckets fit. Restart the engine if a pipeline wake misses a stage or its
+workers, the distributed vote fails or distributed graph recapture fails.
+A single worker can discard partial recordings, reset the cache and continue eagerly
+after an ordinary capture error. If host-to-device publication failed or
+remains unfinished, even eager execution requires an engine restart.
+
 An RDMA stream is decided by the runners. Each waits for every broadcast for
 at most its weight group's ``timeout_s``, and the group is built to abort its
 communicator on a timeout rather than end the process. So a trainer that dies

@@ -314,12 +314,14 @@ These buffers are persistent execution memory, allocated in builder
 initialization before warmup and KV sizing. `ModelRunner.get_num_blocks()`
 subtracts peak/current PyTorch allocated bytes from the GPU budget, which
 already includes the device buffers and indptrs; pinned CPU memory is host
-memory. There is no second TBO-specific reservation. `release_kv_pools()`
-releases PAGE/STATE cache views, while these execution buffers remain resident
-across rollout sleep/wake, like the parent forward buffers and score workspace.
-Consequently sleep does not reclaim their VRAM; wake reuses the same buffers
-and allocates the saved KV pool size. Full execution-buffer reclamation would
-also require rebinding the runner's H2D publication and graph references.
+memory. There is no second TBO-specific reservation.
+
+DeepSeek-V4.1 refuses a rollout sleep that would free KV memory. Dropping
+the PAGE/STATE views with `release_kv_pools()` leaves the arena and the
+runner's execution buffers allocated. For KV-only sleep with CUDA graphs,
+set `Config.sleep_keeps_memory_resident=True` and keep `enforce_eager=False`.
+The pools stay allocated at the same addresses across sleep and wake, so
+this mode returns no KV memory to a colocated trainer.
 
 When the private Engram TP collective is unavailable, the TBO parent
 materializes one fallback gather per layer before launching workers; child
