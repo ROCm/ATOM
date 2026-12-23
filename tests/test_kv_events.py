@@ -1047,6 +1047,7 @@ class TestPPLoopPublication:
             is_finished=lambda: work != "forward",
             shutdown_kv_events=lambda: None,
             close_kv_connector=lambda: None,
+            stage_memory=SimpleNamespace(close=lambda: None),
             publish_kv_events=publish_kv_events,
         )
         proc = SimpleNamespace(

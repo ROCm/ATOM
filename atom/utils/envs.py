@@ -225,6 +225,14 @@ def _finite_float_env(name: str, default: float, *, allow_zero: bool) -> float:
     return value
 
 
+def _stage_memory_slack_gib() -> float:
+    """``ATOM_STAGE_MEMORY_SLACK_GIB``: a finite number in [0, 32], default 1."""
+    value = _finite_float_env("ATOM_STAGE_MEMORY_SLACK_GIB", 1.0, allow_zero=True)
+    if value > 32:
+        raise ValueError(f"ATOM_STAGE_MEMORY_SLACK_GIB must be at most 32, got {value}")
+    return value
+
+
 def _dp_sync_interval_env() -> int | None:
     """None for a non-integer, so every DP rank can reject it together; 0 and
     negative values mean 1."""
@@ -809,6 +817,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SPARSE_INDEXER_LOGITS_BUDGET_MB": lambda: int(
         os.getenv("ATOM_SPARSE_INDEXER_LOGITS_BUDGET_MB", "2048")
     ),
+    # 1: size the KV pool from a measured memory plan (`memory_plan.MemoryPlan`)
+    # instead of the fixed 2% safety formula, check at startup's end that the worst
+    # step keeps the plan's margin free, and on a PP head gate admission on every
+    # stage's live bytes (`stage_memory`). 0 (default): the formula, no gate.
+    "ATOM_KV_MEMORY_PLAN": lambda: _flag_env("ATOM_KV_MEMORY_PLAN", "0"),
+    # GiB a stage's memory plan keeps above its idle next-step peak once startup
+    # is over (`ModelRunner._settle_memory_plan`), so live bytes that move a
+    # little between steps do not close the `stage_memory` gate; 0 <= value <= 32.
+    "ATOM_STAGE_MEMORY_SLACK_GIB": lambda: _stage_memory_slack_gib(),
     # Once the engine is built (after graph capture), cap torch's caching
     # allocator so the device keeps this many GiB free beside what lives
     # outside torch (RCCL, ROCr scratch, HIP graphs): past the cap the

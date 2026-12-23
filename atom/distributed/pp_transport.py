@@ -19,6 +19,10 @@
 #                                                each downstream stage's poll,
 #                                                and where stages push, every
 #                                                stage's load terminals.
+#   stage_memory (every stage rank -> head):   each rank's latest memory report
+#                                                against its plan, for the head's
+#                                                `stage_memory` admission gate
+#                                                (`ATOM_KV_MEMORY_PLAN`).
 #
 # The objects moved here (ScheduledBatch, ScheduledBatchOutput, KVConnectorOutput)
 # are the same ones already pickled to broadcast to workers, so no bespoke wire
@@ -30,6 +34,7 @@
 import logging
 import pickle
 import threading
+import time
 from typing import Any
 
 import zmq
@@ -211,3 +216,48 @@ class PPKVStatusPusher:
     def close(self) -> None:
         with self._lock:
             self._sock.close(linger=1000)
+
+
+class PPStageMemoryPusher:
+    """A stage rank's memory report (`StageMemoryReport`) for the PP head's
+    ``stage_memory`` gate, sent on each metrics push. Conflated: a newer report
+    replaces one the head has not taken, so a send never queues or blocks."""
+
+    def __init__(self, addr: str) -> None:
+        self._sock = zmq.Context.instance().socket(zmq.PUSH)
+        self._sock.setsockopt(zmq.CONFLATE, 1)
+        self._sock.setsockopt(zmq.LINGER, 0)
+        self._sock.connect(addr)
+
+    def push(self, report) -> None:
+        """Send `report` stamped with this host's monotonic clock."""
+        try:
+            self._sock.send_pyobj((time.monotonic(), report.to_wire()), zmq.NOBLOCK)
+        except zmq.Again:
+            pass  # the next push supersedes it
+
+    def close(self) -> None:
+        self._sock.close(linger=0)
+
+
+class PPStageMemoryReceiver:
+    """The PP head's end of the stage memory channel: each pusher's latest
+    ``(sent_at, report wire)``, at most one a pusher (`zmq.CONFLATE`)."""
+
+    def __init__(self, addr: str) -> None:
+        self._sock = zmq.Context.instance().socket(zmq.PULL)
+        self._sock.setsockopt(zmq.CONFLATE, 1)
+        self._sock.setsockopt(zmq.LINGER, 0)
+        self._sock.bind(addr)
+
+    def take(self) -> list[tuple[float, dict]]:
+        """Every report waiting, without blocking."""
+        reports = []
+        while True:
+            try:
+                reports.append(self._sock.recv_pyobj(zmq.NOBLOCK))
+            except zmq.Again:
+                return reports
+
+    def close(self) -> None:
+        self._sock.close(linger=0)

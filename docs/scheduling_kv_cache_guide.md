@@ -1111,3 +1111,38 @@ The workspace probes' cache high-water mark is reported separately: that history
 is discarded, while the measured priming cache is included in the budget. The
 largest-first ordering is a warmup policy, not a guarantee that every possible
 request history will run without cache growth or allocation retries.
+
+## Memory plan
+
+Off by default (`ATOM_KV_MEMORY_PLAN=0`): the KV budget is the profiled peak plus
+a 2% safety share. With it on, the budget (`atom/model_engine/memory_plan.py`,
+`MemoryPlan`) is `min(utilization x total, total - margin)` less the measured
+non-KV peak (weights and the profiled step's torch high-water, non-PyTorch bytes)
+and the reserves made after the pool, by name (graph estimate, subclass reserve,
+connector buffers). The margin is 1% of HBM, or the non-PyTorch bytes the profiled
+steps allocated on first use if more; no fixed share is kept back under the
+utilization cap. Free HBM must hold the pool plus the worst step's workspace, the
+reserves and the margin; the group agreement and the connector headroom check run
+on those numbers in the same order as without the plan.
+
+After the last startup allocation (graph capture, or the eager cache warmup) a
+stage whose worst step would leave less than the margin free refuses to start. A
+stage already past its plan while idle (bytes allocated after the plan) takes its
+idle next-step peak plus `ATOM_STAGE_MEMORY_SLACK_GIB` as its planned peak. The
+torch allocator cap (`ATOM_TORCH_CAP_HEADROOM_GIB`, `atom/utils/torch_reserved_cap.py`)
+keeps at least the plan's margin free: one cap, not two.
+`ModelRunner.memory_report` gives a stage's live bytes against its plan.
+
+On a PP head the plan also feeds the `stage_memory` admission gate
+(`atom/model_engine/stage_memory.py`). Every stage rank, the head's own included,
+sends the head its report on each metrics push (`pp_stage_memory_addr`, one
+conflated message a rank, so only the latest waits). While a rank's next step
+(allocated + non-torch + workspace bytes) exceeds its planned peak and work in
+flight can drain it, the head admits no new request, early loads included; it
+reopens as that work drains. With nothing in flight the stage cannot drain: an
+error names it, and one request is admitted whenever the pipeline is empty while
+the stage's next step leaves its margin free. Past the margin the head raises, on
+a report sent after the pipeline emptied, or on none within the stale bound (five
+metrics pushes, within 5 to 10 s). A rank that has not reported yet never closes
+the gate.
+
