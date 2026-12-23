@@ -530,11 +530,24 @@ def test_merge_into_a_subdirectory_of_the_base_does_not_copy_itself(checkpoints)
 @pytest.mark.parametrize(
     "entry", ["../outside.safetensors", "..", "w/../..", "/abs.safetensors"]
 )
-def test_merge_refuses_an_index_entry_outside_the_checkpoint(checkpoints, entry):
+@pytest.mark.parametrize("side", ["base", "fp8_source"])
+def test_merge_refuses_an_index_entry_outside_the_checkpoint(checkpoints, entry, side):
     base, src, out, _, _ = checkpoints
-    index = json.loads((base / tool.INDEX).read_text())
-    index["weight_map"]["mtp.fc.weight"] = entry
-    (base / tool.INDEX).write_text(json.dumps(index))
+    root, name = (base, "mtp.fc.weight") if side == "base" else (src, SCALE)
+    index = json.loads((root / tool.INDEX).read_text())
+    index["weight_map"][name] = entry
+    (root / tool.INDEX).write_text(json.dumps(index))
     with pytest.raises(ValueError, match="outside the checkpoint"):
         tool.merge(str(base), str(src), str(out))
     assert not out.exists()
+
+
+def test_merge_of_a_base_config_without_text_config(checkpoints):
+    """A flat config gains the dtype at the top level only."""
+    base, src, out, _, _ = checkpoints
+    (base / "config.json").write_text(json.dumps({"model_type": "qwen4_exp"}))
+    tool.merge(str(base), str(src), str(out))
+    assert json.loads((out / "config.json").read_text()) == {
+        "model_type": "qwen4_exp",
+        "ple_embedding_dtype": "float8_e4m3fn",
+    }
