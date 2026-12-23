@@ -22,6 +22,7 @@ import time
 from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, astuple, dataclass, field
+from functools import cached_property
 from typing import Any
 
 import msgpack
@@ -169,6 +170,74 @@ KV_CACHE_READY_EXPIRED_MAX = 1 << 16
 # How often the consumer's write-request thread polls the compute-stream events
 # its queued write requests wait for (`_wait_write_fences`).
 WRITE_FENCE_POLL_S = 0.0002
+# A producer stage's `[PD-SEND]` line comes at most this often.
+SEND_STATS_INTERVAL_S = 30.0
+# `_SendStats` descriptor kinds by `_rdma_write` label; any other label is "pages".
+_WRITE_KINDS = {"landed-kv": "landed", "staged-kv": "staged", "slot": "slot"}
+
+
+class _SendStats:
+    """A producer stage's sends since its last ``[PD-SEND]`` line: transfers and
+    those that wrote pages direct from the KV pool, staging slots landed or
+    staged-direct and why, descriptors and bytes by kind; locked."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._since = time.monotonic()
+        self._reset()
+
+    def _reset(self) -> None:
+        self.transfers = self.failed = self.direct = self.bytes = 0
+        # Landed, or staged-direct after a credit miss, for a transfer of too
+        # few slots to land, or with no landing offer.
+        self.slots = dict.fromkeys(("landed", "credit", "small", "unoffered"), 0)
+        self.descriptors = dict.fromkeys(("landed", "staged", "slot", "pages"), 0)
+
+    def transfer(self, ok: bool, direct: bool) -> None:
+        with self._lock:
+            self.transfers += 1
+            self.failed += not ok
+            self.direct += direct
+
+    def slot(self, staged_reason: str | None) -> None:
+        """One staging slot written: landed (None), else why it went direct."""
+        with self._lock:
+            self.slots[staged_reason or "landed"] += 1
+
+    def wrote(self, label: str, descriptors: int, nbytes: int) -> None:
+        with self._lock:
+            self.descriptors[_WRITE_KINDS.get(label, "pages")] += descriptors
+            self.bytes += nbytes
+
+    def maybe_log(self, pp_rank: int) -> None:
+        """Log and restart the counts once ``SEND_STATS_INTERVAL_S`` passed."""
+        now = time.monotonic()
+        with self._lock:
+            elapsed = now - self._since
+            if elapsed < SEND_STATS_INTERVAL_S:
+                return
+            transfers, failed, direct = self.transfers, self.failed, self.direct
+            slots, descriptors, nbytes = self.slots, self.descriptors, self.bytes
+            self._since = now
+            self._reset()
+        logger.info(
+            "[PD-SEND] pp%d %.1fs: %d transfers (%d failed, %d direct); slots %d "
+            "landed, %d staged (%d credit miss, %d small, %d unoffered); "
+            "descriptors/s %.0f landed, %.0f staged, %.0f slot, %.0f pages; "
+            "%.2f GB/s",
+            pp_rank,
+            elapsed,
+            transfers,
+            failed,
+            direct,
+            slots["landed"],
+            slots["credit"] + slots["small"] + slots["unoffered"],
+            slots["credit"],
+            slots["small"],
+            slots["unoffered"],
+            *(n / elapsed for n in descriptors.values()),
+            nbytes / 1e9 / elapsed,
+        )
 
 
 class SlotPool:
@@ -1361,9 +1430,11 @@ class _RdmaBatch:
 class _SendTransfer(threading.local):
     """Per send-worker thread: whether its current transfer posted an RDMA
     write. The class default (True: it may have) is what a read outside a
-    transfer sees, on every thread."""
+    transfer sees, on every thread. ``direct``: whether it wrote KV pages
+    straight from the KV pool (no staging slot), for `_SendStats`."""
 
     posted = True
+    direct = False
 
 
 class MooncakeConnector(KVConnectorBase):
@@ -1754,6 +1825,11 @@ class MooncakeConnector(KVConnectorBase):
     # paths; register_kv_caches sets the instance values.
     _kv_staging: torch.Tensor | None = None
     _landing: LandingReceiver | None = None
+
+    @cached_property
+    def _send_stats(self) -> _SendStats:
+        # Built on first use, by a connector made without `__init__` (tests) too.
+        return _SendStats()
 
     def _rdma_chunk_units(self, unit_bytes: int) -> int:
         """Units per MR chunk of a region registered by ``_rdma_chunk_sizes``.
@@ -3151,6 +3227,7 @@ class MooncakeConnector(KVConnectorBase):
     def _execute_transfer(self, request_data: dict) -> None:
         """Compute offsets and perform RDMA write for a single request."""
         self._send_transfer.posted = False
+        self._send_transfer.direct = False
         try:
             req_id = request_data["request_id"]
             transfer_id = request_data.get("transfer_id", req_id)
@@ -3499,6 +3576,7 @@ class MooncakeConnector(KVConnectorBase):
     ) -> None:
         """Send an already-claimed source; only the dispatcher admits readers."""
         self._send_transfer.posted = False
+        self._send_transfer.direct = False
         try:
             # The admission deadline covers waiting for P capacity. Start the
             # write window only once a send worker actually starts this reader.
@@ -4224,6 +4302,8 @@ class MooncakeConnector(KVConnectorBase):
             with torch.cuda.stream(stream):
                 index = host.to(device, non_blocking=True)
             land = landing is not None and len(slots) >= LANDING_MIN_SLOTS
+            # Why a slot of this transfer goes staged-direct, for `_SendStats`.
+            reason = "unoffered" if landing is None else "credit" if land else "small"
             if land:
                 epoch = int(landing["epoch"])
                 notify = make_zmq_path(
@@ -4293,6 +4373,7 @@ class MooncakeConnector(KVConnectorBase):
                         "[PRODUCER] %s transfer failed for req %s", label, req_id
                     )
                     return False
+                self._send_stats.slot(None if credit is not None else reason)
         finally:
             stream.synchronize()
         return True
@@ -4964,6 +5045,9 @@ class MooncakeConnector(KVConnectorBase):
                     ),
                 )
                 return False
+        self._send_stats.wrote(label, total_entries, sum(sizes))
+        if label == "block":
+            self._send_transfer.direct = True
         return True
 
     def _send_on_socket(self, addr: str, parts: list, repeat: int = 1) -> None:
@@ -5004,6 +5088,8 @@ class MooncakeConnector(KVConnectorBase):
         RDMA write; outside a transfer, that it may have."""
         if started_writes is None:
             started_writes = success or self._send_transfer.posted
+        self._send_stats.transfer(success, success and self._send_transfer.direct)
+        self._send_stats.maybe_log(self.pp_rank)
         host = request_data.get("notify_host")
         port = request_data.get("notify_port")
         req_id = request_data.get("request_id")

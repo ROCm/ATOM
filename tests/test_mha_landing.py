@@ -9,6 +9,7 @@ that the original recipes used is not on this branch.
 
 import ctypes
 import os
+import re
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -267,6 +268,60 @@ def test_full_transfer_matches_the_consumers_head(stage, rank, offer):
         assert [x["seq"] for x in h.ready] == list(range(len(h.ready)))
         h.recv.stage_done(21, h.pp_rank, 3, True, h.req["_landed_slots"])
         assert h.finished == [(21, False)]
+
+
+@pytest.mark.parametrize("offer", [True, False])
+def test_the_send_stats_count_slots_and_descriptors(offer, caplog):
+    """Each staging slot counts as landed, or staged with no landing offer; each
+    write counts its descriptors and bytes; then a [PD-SEND] line restarts them."""
+    h = Harness(SINGLE, 0, offer=offer)
+    assert h.send([3, 1, 2], [2, 0, 3])
+    stats = h.c._send_stats
+    landed, slots = len(h.ready), len(h.writes)
+    assert (landed > 0) == offer
+    assert stats.slots == {
+        "landed": landed,
+        "credit": 0,
+        "small": 0,
+        "unoffered": slots - landed,
+    }
+    # A landed slot is one descriptor; a staged one, one a destination page run.
+    descriptors = sum(len(srcs) for srcs, _, _ in h.writes)
+    assert stats.descriptors == {
+        "landed": landed,
+        "staged": descriptors - landed,
+        "slot": 0,
+        "pages": 0,
+    }
+    assert stats.bytes == sum(sum(sizes) for _, _, sizes in h.writes)
+    stats.transfer(True, False)
+    stats._since -= mc.SEND_STATS_INTERVAL_S
+    with caplog.at_level("INFO", logger="atom"):
+        stats.maybe_log(h.pp_rank)
+    assert re.search(
+        r"\[PD-SEND\] pp0 3\d\.\ds: 1 transfers \(0 failed, 0 direct\); "
+        rf"slots {landed} landed, {slots - landed} staged \(0 credit miss, 0 small, "
+        rf"{slots - landed} unoffered\); descriptors/s \d+ landed, \d+ staged, "
+        r"0 slot, 0 pages; \d+\.\d\d GB/s",
+        caplog.text,
+    ), caplog.text
+    assert stats.transfers == stats.bytes == 0  # counts restart after the line
+
+
+def test_the_send_stats_count_a_transfer_that_wrote_pages_direct():
+    """A write labelled "block" leaves the KV pool unstaged: its transfer's
+    write-done counts it direct, and the next transfer starts uncounted."""
+    c = object.__new__(mc.MooncakeConnector)
+    c.pp_rank = 0
+    c.transfer_engine = SimpleNamespace(batch_transfer_sync_write=lambda *a: 0)
+    c._send_transfer.direct = False
+    assert c._rdma_write("cpu:1", [16, 32], [64, 96], [8, 8], 21, "block")
+    c._notify_transfer_result({}, success=True)
+    c._send_transfer.direct = False
+    c._notify_transfer_result({}, success=False)
+    stats = c._send_stats
+    assert (stats.transfers, stats.failed, stats.direct) == (2, 1, 1)
+    assert stats.descriptors["pages"] == 2 and stats.bytes == 16
 
 
 def check_chunks_use_receive_global_page_offsets_and_sequences(rank, cached, device):
