@@ -32,7 +32,7 @@ from atom.model_ops.dsa_row_parallel import DsaRowParallel
 from atom.model_ops.sparse_indexer_fp4 import FP4_QUANT_BLOCK_SIZE, fp4_q_scale_shape
 from atom.utils.custom_register import direct_register_custom_op
 from atom.utils.forward_context import get_forward_context
-from atom.utils.region_graph import eager_region, live_prefill_rows
+from atom.utils.region_graph import eager_region, is_recording, live_prefill_rows
 from atom.utils.tbo.ubatching import tbo_active
 
 from .layout import MFMA, PRESHUFFLE
@@ -132,76 +132,40 @@ def sparse_attn_indexer(
     stable_topk: bool,
     kv_cache_scale: torch.Tensor | None = None,
 ) -> None:
-    """The DSA indexer op: a prefill recording breaks at `_indexer_region`
-    (a decode one keeps the work inline); every other call runs
-    `_sparse_attn_indexer_body` directly."""
-    forward_context = get_forward_context()
-    run = (
-        _indexer_region
-        if forward_context.tr_graph == "record" and forward_context.context.is_prefill
-        else _sparse_attn_indexer_body
-    )
-    run(
-        hidden_states,
-        k_cache_prefix,
-        kv_cache,
-        q_input,
-        k,
-        weights,
-        quant_block_size,
-        scale_fmt,
-        topk_tokens,
-        head_dim,
-        max_model_len,
-        total_seq_lens,
-        sparse_kv_indices_buffer,
-        dcp_sparse_kv_indptr_buffer,
-        dcp_owned_counts_buffer,
-        k_norm_weight,
-        k_norm_bias,
-        k_norm_eps,
-        positions,
-        cos_cache,
-        sin_cache,
-        weights_scale,
-        is_neox_style,
-        use_qk_rope_cache_fusion,
-        stable_topk,
-        kv_cache_scale,
-    )
-
-
-def _sparse_attn_indexer_body(
-    hidden_states: torch.Tensor,
-    k_cache_prefix: str,
-    kv_cache: torch.Tensor,
-    q_input: torch.Tensor,
-    k: torch.Tensor,
-    weights: torch.Tensor,
-    quant_block_size: int,
-    scale_fmt: str | None,
-    topk_tokens: int,
-    head_dim: int,
-    max_model_len: int,
-    total_seq_lens: int,
-    sparse_kv_indices_buffer: torch.Tensor,
-    dcp_sparse_kv_indptr_buffer: torch.Tensor,
-    dcp_owned_counts_buffer: torch.Tensor,
-    k_norm_weight: torch.Tensor,
-    k_norm_bias: torch.Tensor,
-    k_norm_eps: float,
-    positions: torch.Tensor,
-    cos_cache: torch.Tensor,
-    sin_cache: torch.Tensor,
-    weights_scale: float,
-    is_neox_style: bool,
-    use_qk_rope_cache_fusion: bool,
-    stable_topk: bool,
-    kv_cache_scale: torch.Tensor | None,
-) -> None:
-    """One indexer layer's work, which the op and its region both call."""
+    """The DSA indexer op. A prefill recording breaks at `_indexer_region`,
+    which runs this op again with the recorder cleared, so the work happens
+    on that inner call; a decode recording keeps the work inline."""
     forward_context = get_forward_context()
     context = forward_context.context
+    if forward_context.tr_graph == "record" and context.is_prefill and is_recording():
+        return _indexer_region(
+            hidden_states,
+            k_cache_prefix,
+            kv_cache,
+            q_input,
+            k,
+            weights,
+            quant_block_size,
+            scale_fmt,
+            topk_tokens,
+            head_dim,
+            max_model_len,
+            total_seq_lens,
+            sparse_kv_indices_buffer,
+            dcp_sparse_kv_indptr_buffer,
+            dcp_owned_counts_buffer,
+            k_norm_weight,
+            k_norm_bias,
+            k_norm_eps,
+            positions,
+            cos_cache,
+            sin_cache,
+            weights_scale,
+            is_neox_style,
+            use_qk_rope_cache_fusion,
+            stable_topk,
+            kv_cache_scale,
+        )
     attn_metadata = forward_context.attn_metadata
     slot_mapping = attn_metadata.slot_mapping
     if (
@@ -679,7 +643,7 @@ def _index_cache(indexer, kv_cache, attn_metadata, is_prefill) -> IndexCache:
 
 
 # The indexer as a prefill recording's break.
-_indexer_region = eager_region()(_sparse_attn_indexer_body)
+_indexer_region = eager_region()(sparse_attn_indexer)
 
 # The selection buffers are declared mutated so a compiled graph orders the
 # write before every sparse MLA layer's read; the op writes the forward's own

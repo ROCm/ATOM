@@ -52,6 +52,7 @@ __all__ = [
     "eager_region",
     "forks",
     "graph_pool",
+    "is_recording",
     "join_stream",
     "live_prefill_rows",
     "on_scheduled_rows",
@@ -71,6 +72,11 @@ _recordings = 0
 
 def _recorder() -> "_Recorder | None":
     return getattr(_local, "recorder", None)
+
+
+def is_recording() -> bool:
+    """Whether a region recording is under way on this thread."""
+    return _recorder() is not None
 
 
 def live_prefill_rows(rows: int) -> int | None:

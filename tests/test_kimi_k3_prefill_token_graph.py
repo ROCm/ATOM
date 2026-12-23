@@ -340,8 +340,8 @@ def test_one_test_decides_a_regions_live_rows(
 
 
 def test_an_eager_indexer_call_runs_the_body_directly(monkeypatch, step):
-    """An eager call runs `_sparse_attn_indexer_body` straight from the op:
-    no region wrapper and no re-entry into the op."""
+    """An eager call does the work in the op's own frame: no region wrapper
+    and no body it forwards its arguments to."""
     import sys
 
     with atom_without_aiter() as load:
@@ -368,7 +368,9 @@ def test_an_eager_indexer_call_runs_the_body_directly(monkeypatch, step):
     monkeypatch.setattr(ix, "indexer_nope_quant_and_cache", write)
     step.tr_graph = None
     ix.sparse_attn_indexer(**_indexer_args())
-    assert callers == [("_sparse_attn_indexer_body", "sparse_attn_indexer")]
+    assert callers == [
+        ("sparse_attn_indexer", "test_an_eager_indexer_call_runs_the_body_directly")
+    ]
 
 
 @pytest.mark.parametrize(
@@ -385,8 +387,18 @@ def test_the_indexer_breaks_a_prefill_recording_alone(
     with atom_without_aiter() as load:
         ix = load("atom.model_ops.indexer.indexer_forward")
     breaks = []
-    fake = SimpleNamespace(eager=lambda fn, *a: breaks.append(fn.__name__))
     local = ix.eager_region.__globals__["_local"]
+
+    def eager(fn, args, kwargs, *rest):
+        # As `_Recorder.eager`: the region runs with the recorder cleared.
+        breaks.append(fn.__name__)
+        local.recorder = None
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            local.recorder = fake
+
+    fake = SimpleNamespace(eager=eager)
     monkeypatch.setattr(local, "recorder", fake if recorder else None, raising=False)
     monkeypatch.setattr(ix, "get_dcp_world_size", lambda: 1)
     # The recording's dummy step: run inline, the indexer returns at once.
@@ -400,9 +412,9 @@ def test_the_indexer_breaks_a_prefill_recording_alone(
     )
     step.attn_metadata = SimpleNamespace(slot_mapping=None)
     assert ix.sparse_attn_indexer(**_indexer_args()) is None
-    # The region runs the body, which has no way back into the break, and the
-    # op's schema carries no flag for it.
-    assert breaks == (["_sparse_attn_indexer_body"] if broken else [])
+    # The region runs the op itself once: the inner call, with no recorder,
+    # does the work. The op's schema carries no flag for it.
+    assert breaks == (["sparse_attn_indexer"] if broken else [])
     assert "breaks" not in inspect.signature(ix.sparse_attn_indexer).parameters
 
 
