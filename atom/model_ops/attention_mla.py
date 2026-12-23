@@ -4045,9 +4045,11 @@ class MLAAttention(nn.Module):
                     prefill_q, k_nope, k_rope, kv_cache, attn_metadata
                 )
         else:
+            # QREP first: row-parallel needs it (`layer_blocker`), and it is
+            # off without DCP, so a non-DCP prefill pays one attribute read.
             if (
-                context.is_prefill
-                and self.dcp_world_size > 1
+                self.qrep_enabled
+                and context.is_prefill
                 and isinstance(
                     attn_metadata.dcp_sparse_prefill_kv, dsa_row_parallel.DsaRowParallel
                 )

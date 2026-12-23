@@ -390,8 +390,11 @@ def sparse_attn_indexer(
             cache_layout=indexer_module._index_cache_layout,
         )
         return
-    if context.is_prefill and isinstance(
-        attn_metadata.dcp_sparse_prefill_kv, DsaRowParallel
+    # The None test first: it is the cheap answer on a step with no DCP.
+    if (
+        context.is_prefill
+        and attn_metadata.dcp_sparse_prefill_kv is not None
+        and isinstance(attn_metadata.dcp_sparse_prefill_kv, DsaRowParallel)
     ):
         return _row_parallel_select(
             indexer_module,

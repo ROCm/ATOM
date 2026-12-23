@@ -771,6 +771,15 @@ def test_an_indexer_without_a_plan_runs_the_exchange(monkeypatch):
     assert [c[0] for c in called] == ["_dcp_prefill_exchange"]
 
 
+def test_an_indexer_without_a_transport_never_checks_it(monkeypatch):
+    """A prefill with no DCP transport (every non-DCP one) skips the
+    row-parallel isinstance check."""
+    _count_checks(monkeypatch, indexer_forward)
+    called, *_ = _indexer_call(monkeypatch, None, _plan()[1])
+    assert [c[0] for c in called] == ["_dcp_prefill_exchange"]
+    assert _CountedCheck.checks == 0
+
+
 def test_a_decode_indexer_ignores_a_plan(monkeypatch):
     """Only a prefill reads the transport: a decode keeps its own path."""
     plan, split = _plan()
@@ -850,17 +859,41 @@ def _forward(monkeypatch, a, plan, *, is_prefill=True):
 
 
 def _layer(**kw):
+    kw = {"qrep_enabled": True, **kw}
     a = _sparse_impl(**kw)
     a.use_seg_mla = False
-    a.qrep_enabled = False
     a.dcp_prefill_qrep = False
     a.kv_format = None
     return a
 
 
+class _CountedCheck(type):
+    """A stand-in `DsaRowParallel` that counts the isinstance checks."""
+
+    checks = 0
+
+    def __instancecheck__(cls, obj):
+        _CountedCheck.checks += 1
+        return False
+
+
+def _count_checks(monkeypatch, module):
+    monkeypatch.setattr(_CountedCheck, "checks", 0)
+    monkeypatch.setattr(module, "DsaRowParallel", _CountedCheck("D", (), {}))
+
+
 def test_a_sparse_prefill_without_a_plan_runs_the_default_path(monkeypatch):
-    seen, *_ = _forward(monkeypatch, _layer(), None)
+    seen, *_ = _forward(monkeypatch, _layer(qrep_enabled=False), None)
     assert [s[0] for s in seen] == ["default"]
+
+
+def test_a_layer_without_qrep_never_checks_the_transport(monkeypatch):
+    """A non-QREP layer (every layer without DCP) skips the row-parallel
+    check, even under DCP."""
+    _count_checks(monkeypatch, rp)
+    seen, *_ = _forward(monkeypatch, _layer(qrep_enabled=False), None)
+    assert [s[0] for s in seen] == ["default"]
+    assert _CountedCheck.checks == 0
 
 
 def test_a_sparse_prefill_with_a_plan_runs_row_parallel(monkeypatch):
@@ -876,7 +909,7 @@ def test_a_sparse_prefill_with_a_plan_runs_row_parallel(monkeypatch):
     "layer_kw,is_prefill,path",
     [
         ({}, False, "decode"),  # only a prefill reads the transport
-        ({"dcp_world_size": 1}, True, "default"),  # only under DCP
+        ({"qrep_enabled": False}, True, "default"),  # only with QREP (DCP-only)
     ],
 )
 def test_a_plan_outside_a_dcp_sparse_prefill_is_not_read(
