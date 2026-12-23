@@ -37,18 +37,20 @@ Native ATOM path for the original Kimi-K3.1 checkpoint
 
 ## AITER requirements
 
-Needs AITER `main` with [ROCm/aiter#7171](https://github.com/ROCm/aiter/pull/7171)
-(the MLA absorb op ATOM imports) and, for the FP8-KV DCP decode switches under
-Launch, [ROCm/aiter#7458](https://github.com/ROCm/aiter/pull/7458); those
-switches were measured at `4891e69e1`. The results under Validated scope
-before them were taken at `dbaffe23ed` plus
+Needs AITER `main` with [ROCm/aiter#9375](https://github.com/ROCm/aiter/pull/9375)
+(`0832c584e`) or later (the KDA prefill below). The results under Validated
+scope were taken at `dbaffe23ed` plus
 [ROCm/aiter#7067](https://github.com/ROCm/aiter/pull/7067). K3.1 relies on:
 
-- With FP8 KV under DCP (see Launch), the fused BF16 BMM, RoPE and KV-cache
-  MLA decode op of ROCm/aiter#7458.
 - Custom all-reduce summing ranks in a fixed order on every reduce path
   (#6954), so a token's sum does not depend on its row offset or the receiving
   rank.
+- The MLA absorb op ATOM imports:
+  [ROCm/aiter#7171](https://github.com/ROCm/aiter/pull/7171).
+- With FP8 KV under DCP (see Launch), the fused BF16 BMM, RoPE and KV-cache
+  MLA decode op of [ROCm/aiter#7458](https://github.com/ROCm/aiter/pull/7458).
+  The FP8-KV DCP decode switches under Launch were measured at aiter
+  `4891e69e1`.
 - The D192/V128 OPUS attention scanning KV forward on both passes, so batch
   composition does not change BF16 attention order.
 - The gfx950 BF16 MLA prefill code objects waiting for the first KV/index
@@ -58,11 +60,6 @@ before them were taken at `dbaffe23ed` plus
   mode (bit-reproducible routed-expert output). Use AITER's normal merged
   tuning tables; pointing `AITER_CONFIG_FMOE` at a single CSV drops required
   shared entries.
-- The KDA prefill: the token x channel tile conv
-  (`causal_conv1d_split_qkv_triton_tile_fn`, ROCm/aiter#3803) and FlashKDA on a
-  paged `state_cache`/`out` (`chunk_kimi_delta_attn`,
-  [ROCm/aiter#9375](https://github.com/ROCm/aiter/pull/9375), `0832c584e` or
-  later).
 - The DSpark block read over an FP8 KV cache: aiter's Gluon gate
   `unified_attention_gluon_supported`
   ([ROCm/aiter#8478](https://github.com/ROCm/aiter/pull/8478), in aiter main
@@ -73,6 +70,11 @@ before them were taken at `dbaffe23ed` plus
   each expert of a stacked MXFP4 MoE weight larger than 4 GiB; K3.1's w1 is
   9.9 GB at TP1 and 4.9 GB at TP2. Without it, experts that start past 4 GiB
   read the wrong weights.
+- The KDA prefill: aiter's `causal_conv1d_split_qkv_triton_tile_fn`, and
+  `chunk_kimi_delta_attn` taking `out`, `state_cache`, `state_indices`,
+  `has_initial_state` and `cu_seqlens_cpu` on FlashKDA and off it:
+  [ROCm/aiter#9375](https://github.com/ROCm/aiter/pull/9375) (`0832c584e`) or
+  later.
 
 After updating AITER, rebuild its JIT modules before starting the server: an
 existing `aiter/jit/module_*.so` is loaded without being compared to its
@@ -118,8 +120,8 @@ python -m atom.entrypoints.openai_server \
   (bit-identical). Also set `ATOM_MLA_DCP_DECODE_HEAD_SPLIT=1`: their decode
   attention plans small batches as 16-head rows (changes rounding). On MI355X
   at DCP8 with 4 draft tokens the split saved a further 0.12 to 0.46 ms a step
-  at 4 to 8 requests and nothing measurable elsewhere. Neither variable has
-  been run in the P/D topology below.
+  at 4 to 8 requests and nothing measurable elsewhere (at c33f244b7). Neither
+  variable has been run in the P/D topology below.
   With that FP8 KV cache, also set
   `ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8=1`: a decode step of fewer than
   16 rows (B=1 with 4-7 draft tokens) then takes the whole-row template instead
@@ -161,7 +163,7 @@ topology in the next section. Also run: TP8 with DCP8, `--kv_cache_dtype fp8`,
 `--index-cache-dtype fp4 --index-cache-layout mfma`, mono on, the released DSpark drafter at 4 draft tokens, with
 `ATOM_MLA_ABSORB_BF16=1` and `ATOM_MLA_DCP_DECODE_HEAD_SPLIT=1`: GSM8K 5-shot
 strict-match 97.12% (1319 questions, 8 concurrent), against 97.88% and 97.04%
-on two runs of main.
+on two runs of main (at c33f244b7).
 PCP is rejected while the model is built (the indexer's projections live in
 the fused q_a projection, and the PCP indexer projects k itself). At startup,
 TBO is rejected, PP rejects any speculative method but DSpark, and P/D rejects
