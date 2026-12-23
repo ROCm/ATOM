@@ -39,8 +39,9 @@ verdict: exact match, and the ratio verify of a top-n q. The choice is a
 request's, never the verify batch's: one verify can hold requests drafted by
 blocks of either kind. The host skips both launches where no request of the
 verify was raced (`DSparkLossless.after_ratio_verify`). Coins and races are
-Philox words keyed by the step, the request's noise stream, the slot and
-(races) the global id, so every rank decides alike.
+Philox words keyed by (the step, their purpose: `ACCEPT_PURPOSE` /
+`RESIDUAL_PURPOSE`) and counted by the position or slot, (races) the global
+id and the request's noise stream id, so every rank decides alike.
 """
 
 from __future__ import annotations
@@ -58,18 +59,21 @@ from atom.sampling_params import SAMPLER_EPS
 
 BLOCK = 1024
 _EPS = tl.constexpr(SAMPLER_EPS)
-#: Philox purposes, in the counter's second word above the slot.
+#: Philox key words of the race verify's draws: (the step, the purpose), the
+#: purposes beside the ratio verify's (`chain_speculative_sampling_from_renorm`
+#: ``ACCEPT_TEST_PURPOSE`` 1, ``RESIDUAL_SAMPLE_PURPOSE`` 2) and the drafts'
+#: noise (purpose 0), so no two consumers of a step share a key.
 ACCEPT_PURPOSE = 3
 RESIDUAL_PURPOSE = 4
-_ACCEPT = tl.constexpr(ACCEPT_PURPOSE << 16)
-_RESIDUAL = tl.constexpr(RESIDUAL_PURPOSE << 16)
+_ACCEPT_KEY = tl.constexpr(ACCEPT_PURPOSE << 32)
+_RESIDUAL_KEY = tl.constexpr(RESIDUAL_PURPOSE << 32)
 #: a slot's record: R partial, best (lo, hi), fallback best (lo, hi), pad
 REC = 6
 _REC = tl.constexpr(REC)
 _LOG2E = tl.constexpr(1.4426950408889634)
 MAX_RANKS = 8
 #: A request's slots (drafts + bonus), each its own value of the Philox
-#: counter's second word (below the purpose bits).
+#: counter's second word.
 SLOTS = 64
 
 
@@ -171,33 +175,37 @@ def _weight(px_ptr, qx_ptr, slot0, i, BLOCK_RULE: tl.constexpr):
 
 
 @triton.jit
-def _philox_word(step, c0, c1, stream):
-    """The first Philox4x32 word under the key ``step`` at the counter
-    (``c0``, ``c1``, the noise stream id's low word, its high word), as
-    `chain_speculative_sampling_from_renorm.philox_uniform` keeps the id:
-    whole, so distinct (id, c0, c1, step) never share a word. ``c0`` and
+def _philox_word(step, purpose_key, c0, c1, stream):
+    """The first Philox4x32-10 word under the key (``step``'s low word, the
+    purpose: ``purpose_key`` = purpose << 32) at the counter (``c0``,
+    ``c1``, the noise stream id's low word, its high word), as
+    `chain_speculative_sampling_from_renorm.philox_uniform` keys and counts:
+    distinct (step, purpose, c0, c1, id) never share a key and counter. ``c0`` and
     ``c1``: non-negative int32 tensors of one shape."""
     zero = tl.zeros_like(c0).to(tl.uint32)
     stream = stream.to(tl.int64)
     id_low = zero + (stream & 0xFFFFFFFF).to(tl.uint32)
     id_high = zero + ((stream >> 32) & 0xFFFFFFFF).to(tl.uint32)
-    word, _, _, _ = tl.philox(step, c0.to(tl.uint32), c1.to(tl.uint32), id_low, id_high)
+    key = (step.to(tl.int64) & 0xFFFFFFFF) | purpose_key
+    word, _, _, _ = tl.philox(key, c0.to(tl.uint32), c1.to(tl.uint32), id_low, id_high)
     return word
 
 
 @triton.jit
 def _residual_noise(step, stream, slot, gid):
     """The residual race's Philox words of a request's ``slot`` at the global
-    ids ``gid``: counter (gid, slot | residual purpose, id low, id high)."""
-    return _philox_word(step, gid, tl.zeros_like(gid) + (slot | _RESIDUAL), stream)
+    ids ``gid``: key (step, `RESIDUAL_PURPOSE`), counter (gid, slot, id low,
+    id high)."""
+    return _philox_word(step, _RESIDUAL_KEY, gid, tl.zeros_like(gid) + slot, stream)
 
 
 @triton.jit
 def _accept_coins(step, stream, offs):
     """The accept coins of a request's draft positions ``offs``, uniform in
-    [0, 1): counter (0, position | accept purpose, id low, id high)."""
+    [0, 1): key (step, `ACCEPT_PURPOSE`), counter (0, position, id low, id
+    high)."""
     return tl.uint_to_uniform_float(
-        _philox_word(step, offs * 0, offs | _ACCEPT, stream)
+        _philox_word(step, _ACCEPT_KEY, offs * 0, offs, stream)
     )
 
 
