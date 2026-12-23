@@ -87,8 +87,9 @@ class Kernels:
         self.served: set[tuple] = set()
         # shapes a step asked for that were not built (warned once)
         self._unbuilt: set[tuple] = set()
-        # rows a page of the raw index-key cache keeps (``qsa_cache_rules.qsa_raw_rows``): the programs address it,
-        # and ATOM sized the caches with it, so it is read once here, not on every step (``QSAPools``)
+        # rows a page of the raw index-key cache keeps (``qsa_cache_rules.qsa_raw_rows``, as ATOM's KV spec sized the
+        # caches): decided once here; the programs are built with it (``compose_layer``) and ``QSAPools`` checks the
+        # bound caches against it, so no step reads the environment
         self.raw_rows = qsa_raw_rows(KV_BLOCK, geo.index_compress, SPEC - 1)
 
     def kernel(self, kind: str, batch: int, spec: int, width: int):
@@ -106,6 +107,7 @@ class Kernels:
                 table_width=width,
                 family=self.family,
                 replay=self.replay,
+                raw_rows=self.raw_rows,
             )
             lk = LayerKernel(program, blocks)
             self.kernels[key] = (lk, lk.kernel.buffers(self.device))
@@ -461,9 +463,17 @@ class TargetRunner:
             return GDNPools(self.geo.gdn, c.k_cache, c.v_cache, rec, gdn.write_pos)
         q = self._qsa_layers.get(i)
         if q is not None:
-            return QSAPools(self.geo, q.k_cache, q.v_cache, q.raw_key_cache, q.compressed_key_cache,
-                            q.k_scale_cache, q.v_scale_cache, rope_positions=q.rope_position_cache,
-                            raw_rows=self.kernels.raw_rows)  # fmt: skip
+            return QSAPools(
+                self.geo,
+                q.k_cache,
+                q.v_cache,
+                q.raw_key_cache,
+                q.compressed_key_cache,
+                q.k_scale_cache,
+                q.v_scale_cache,
+                rope_positions=q.rope_position_cache,
+                raw_rows=self.kernels.raw_rows,
+            )
         raise NotImplementedError(
             f"Qwen mono: layer {i} pools (GDN and QSA layers are wired)"
         )
