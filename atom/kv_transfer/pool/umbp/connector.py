@@ -78,6 +78,7 @@ def pool_sharing(kv_transfer_config) -> dict[str, Any]:
         "session_migrate_margin": (
             settings.session_migrate_margin if settings.fetch else None
         ),
+        "margin_key": "session_migrate_margin",
     }
 
 

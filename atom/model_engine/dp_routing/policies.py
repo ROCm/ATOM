@@ -10,10 +10,14 @@ from __future__ import annotations
 import logging
 from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
-from atom.kv_transfer.offload.tier import OffloadTierProfile, PrefixResume
+from atom.kv_transfer.offload.tier import (
+    OffloadTierProfile,
+    PoolSharing,
+    PrefixResume,
+)
 from atom.model_engine.dp_routing.route import Route
 
 logger = logging.getLogger("atom")
@@ -320,14 +324,17 @@ class PrefixCredit:
     """The engines' `PrefixResume` and a tier-less profile narrowed by it, which
     a session's history is credited through (`resumable_local`). The prefix
     router credits through its own tier, narrowed by `narrowed` too, and so
-    does a session moved off a crowded owner, through `move_tier`: the offload
-    tier its history loads from (`PoolSharing.tier`), None without one;
-    `move_key` names the margin that moves it."""
+    does a session moved off a crowded owner, through `move`'s tier: the
+    `PoolSharing` that moves it, None where sessions stay."""
 
     resume: PrefixResume | None = None
     profile: OffloadTierProfile = field(default_factory=OffloadTierProfile)
-    move_tier: OffloadTierProfile | None = None
-    move_key: str = "session_migrate_margin"
+    move: PoolSharing | None = None
+
+    @property
+    def move_tier(self) -> OffloadTierProfile | None:
+        """The offload tier a moved session's history loads from, or None."""
+        return None if self.move is None else self.move.tier
 
     def resumable_local(self, tokens: int) -> int:
         """The part of `tokens` of a rank's own history a resume restores."""
@@ -349,15 +356,12 @@ class PrefixCredit:
         `router`'s tier in place when there is a prefix router, and says at
         startup what the narrowing turns off, and what the router's placement
         still does (`KEEPS_PREFIX_RANK`)."""
-        move_tier = self.move_tier
-        if move_tier is not None:
-            move_tier = narrowed_move_tier(move_tier, resume, self.move_key)
-        credit = PrefixCredit(
-            resume,
-            self.profile.with_prefix_resume(resume),
-            move_tier,
-            self.move_key,
-        )
+        move = self.move
+        if move is not None and move.tier is not None:
+            move = replace(
+                move, tier=narrowed_move_tier(move.tier, resume, move.margin_key)
+            )
+        credit = PrefixCredit(resume, self.profile.with_prefix_resume(resume), move)
         if router is None:
             if session_affinity and not credit.profile.credits_local:
                 owner = (

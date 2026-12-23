@@ -238,17 +238,16 @@ class PoolSharing:
     (`KVConnectorFactory.pool_sharing`), read once at startup from the leaf
     that answers.
 
-    `source`: that leaf's canonical name. `copies`: a rank copies a prefix it
-    lacks from another rank's pool (umbp_pool), which shared-prefix routing
-    credits like a tier load. `session_migrate_margin`: how crowded a
-    session's owner may get before the session moves (`SessionPolicy.
-    _relieve`); None keeps sessions pinned. `margin_key`: that setting's name,
-    for messages. `tier`: the offload tier a moved session's history loads
-    from, for an offload Store that set the margin; None where it is copied.
+    `session_migrate_margin`: how crowded a session's owner may get before the
+    session moves (`SessionPolicy._relieve`); None keeps sessions pinned.
+    `margin_key`: that setting's name, for messages. `copies`: a rank copies a
+    prefix it lacks from another rank's pool (umbp_pool), which shared-prefix
+    routing credits like a tier load. `tier`: the offload tier a moved
+    session's history loads from, for an offload Store that set the margin;
+    None where it is copied.
     """
 
-    source: str
+    session_migrate_margin: float | None
+    margin_key: str
     copies: bool = False
-    session_migrate_margin: float | None = None
-    margin_key: str = "session_migrate_margin"
     tier: OffloadTierProfile | None = None

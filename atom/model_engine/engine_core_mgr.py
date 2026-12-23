@@ -504,9 +504,7 @@ class CoreManager:
         if sharing is not None and self._dp_session_affinity_enabled:
             # An offload Store's move tier (None for a copied pool), narrowed
             # by READY with the rest of the credit.
-            self._prefix_credit = PrefixCredit(
-                move_tier=sharing.tier, move_key=sharing.margin_key
-            )
+            self._prefix_credit = PrefixCredit(move=sharing)
         self._session_policy = session_policy(
             config,
             session_affinity=self._dp_session_affinity_enabled,

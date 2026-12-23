@@ -24,7 +24,7 @@ import pytest
 
 from atom.config import KVEventsConfig
 from atom.kv_transfer.disaggregation.factory import OffloadTierProfile
-from atom.kv_transfer.offload.tier import PrefixResume
+from atom.kv_transfer.offload.tier import PoolSharing, PrefixResume
 from atom.model_engine.dp_routing.policies import PrefixCredit, SessionPolicy
 from atom.model_engine.dp_routing.prefix_owner import (
     PrefixOwnerSessionPolicy,
@@ -338,6 +338,7 @@ _STORE = OffloadTierProfile(
     load_chunk_tokens=256,
     lowers_hbm_hit_to_chunk=True,
 )
+_KEY = "mooncake_store.session_migrate_margin"
 
 
 @pytest.mark.parametrize("warm, charged", [(False, 300), (True, 300 - 256)])
@@ -350,7 +351,7 @@ def test_a_moved_session_keeps_the_prefix_its_new_rank_holds(
     charged the whole prompt."""
     mgr = _mgr(monkeypatch)
     mgr._session_migrate_margin = 0.1
-    mgr._prefix_credit = PrefixCredit(move_tier=_STORE)
+    mgr._prefix_credit = PrefixCredit(move=PoolSharing(0.1, _KEY, tier=_STORE))
     first = _Seq(1, 256, session="s")
     assert _route(mgr, first, explicit_rank=0) == 0
     _finish(mgr, first)
@@ -539,7 +540,7 @@ def test_a_moved_session_is_credited_what_a_resume_restores_of_its_new_ranks_pre
     mgr = _mgr(monkeypatch)
     mgr._session_migrate_margin = 0.1
     if store:
-        mgr._prefix_credit = PrefixCredit(move_tier=_STORE)
+        mgr._prefix_credit = PrefixCredit(move=PoolSharing(0.1, _KEY, tier=_STORE))
     first = _Seq(1, 256, session="s")
     assert _route(mgr, first, explicit_rank=0) == 0
     _finish(mgr, first)

@@ -506,7 +506,6 @@ def test_a_session_migrate_margin_is_what_routing_may_move_sessions_on():
         )
     )
     sharing = KVConnectorFactory.pool_sharing(config)
-    assert sharing.source == "mooncake_store"
     assert sharing.session_migrate_margin == 0.2
     assert sharing.margin_key == "mooncake_store.session_migrate_margin"
     assert not sharing.copies
@@ -553,7 +552,7 @@ def test_a_moved_session_is_credited_through_the_store_tier(
         if margin is None or not affinity:
             assert mgr._prefix_credit.move_tier is None
         else:
-            assert mgr._prefix_credit.move_key == (
+            assert mgr._prefix_credit.move.margin_key == (
                 "mooncake_store.session_migrate_margin"
             )
             credit = mgr._move_credit

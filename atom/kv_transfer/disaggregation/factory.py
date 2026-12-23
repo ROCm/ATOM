@@ -37,20 +37,21 @@ PD_TRANSFER_BACKENDS = frozenset({"moriio", "mooncake"})
 
 # An offload tier's roles that both save and load, so the DP ranks load from
 # it what another rank saved.
-LOADING_ROLES = ("offload", "kv_both")
+SAVE_AND_LOAD_ROLES = ("offload", "kv_both")
 
 
 def _leaf_role(sub: Any) -> str:
-    return (getattr(sub, "kv_transfer_config", None) or {}).get("kv_role", "offload")
+    return sub.kv_transfer_config.get("kv_role", "offload")
 
 
 @functools.cache
 def _warn_unused_margin(key: str, role: str) -> None:
     logger.warning(
         "%s is ignored with kv_role=%s: sessions move only where a rank both "
-        "saves and loads (offload, kv_both)",
+        "saves and loads (%s)",
         key,
         role,
+        ", ".join(SAVE_AND_LOAD_ROLES),
     )
 
 
@@ -414,10 +415,9 @@ class KVConnectorFactory:
         if margin is not None and cls.is_offload_backend(name):
             tier = cls.offload_tier(config)
         return PoolSharing(
-            source=name,
-            copies=bool(answer.get("copies")),
             session_migrate_margin=margin,
-            margin_key=answer.get("margin_key", "session_migrate_margin"),
+            margin_key=answer["margin_key"],
+            copies=bool(answer.get("copies")),
             tier=tier,
         )
 
@@ -425,7 +425,7 @@ class KVConnectorFactory:
     def _pool_sharing_leaf(cls, config: Any) -> tuple[str, dict[str, Any]] | None:
         """The leaf whose `shares_pool` answer routing takes. A hook may
         answer None (a Store with no margin set); an offload tier's answer
-        counts only where its role both saves and loads (`_loads_from_tier`),
+        counts only where its role both saves and loads (`_saves_and_loads`),
         a margin set elsewhere being ignored with a warning.
 
         Raises:
@@ -442,12 +442,9 @@ class KVConnectorFactory:
             )
             if sharing is None:
                 continue
-            if cls.is_offload_backend(name) and not cls._loads_from_tier(name, sub):
+            if cls.is_offload_backend(name) and not cls._saves_and_loads(name, sub):
                 if sharing.get("session_migrate_margin") is not None:
-                    _warn_unused_margin(
-                        sharing.get("margin_key", "session_migrate_margin"),
-                        _leaf_role(sub),
-                    )
+                    _warn_unused_margin(sharing["margin_key"], _leaf_role(sub))
                 continue
             offers.append((name, sharing))
         moving = [o for o in offers if o[1].get("session_migrate_margin") is not None]
@@ -461,10 +458,10 @@ class KVConnectorFactory:
         return offers[0] if offers else None
 
     @classmethod
-    def _loads_from_tier(cls, name: str, sub: Any) -> bool:
+    def _saves_and_loads(cls, name: str, sub: Any) -> bool:
         """Whether leaf ``name`` is an offload tier whose role both saves and
         loads, so the DP ranks load from it what another rank saved."""
-        return cls.is_offload_backend(name) and _leaf_role(sub) in LOADING_ROLES
+        return cls.is_offload_backend(name) and _leaf_role(sub) in SAVE_AND_LOAD_ROLES
 
     @classmethod
     def is_offload_backend(cls, name: str) -> bool:
@@ -530,7 +527,7 @@ class KVConnectorFactory:
         lowers_hbm_hit_to_chunk = False
         loading: set[str] = set()
         for name, sub in cls.leaf_connectors(config) or ():
-            if cls._loads_from_tier(name, sub):
+            if cls._saves_and_loads(name, sub):
                 if name == "mooncake_store":
                     from atom.kv_transfer.offload.mooncake_store.config import (
                         parse_mooncake_store_config,

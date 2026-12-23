@@ -82,7 +82,7 @@ class TestRegistry:
         sharing = KVConnectorFactory.pool_sharing(
             config_with(transfer(session_migrate_margin=0.1))
         )
-        assert sharing == PoolSharing("umbp_pool", True, 0.1)
+        assert sharing == PoolSharing(0.1, "session_migrate_margin", copies=True)
 
     def test_no_fetching_means_no_loads_and_no_moves(self, caplog):
         from atom.kv_transfer.pool.umbp import connector
@@ -92,7 +92,7 @@ class TestRegistry:
             sharing = KVConnectorFactory.pool_sharing(
                 config_with(transfer(fetch=False, session_migrate_margin=0.1))
             )
-        assert sharing == PoolSharing("umbp_pool", False, None)
+        assert sharing == PoolSharing(None, "session_migrate_margin", copies=False)
         # The margin set is ignored, and says so.
         assert any(
             "session_migrate_margin is ignored" in r.getMessage()
@@ -124,7 +124,7 @@ class TestRegistry:
         config = config_with({"kv_connector": "multi", "connectors": [store, pool]})
         # Copied between ranks: no tier to load the history from.
         assert KVConnectorFactory.pool_sharing(config) == PoolSharing(
-            "umbp_pool", True, 0.1
+            0.1, "session_migrate_margin", copies=True
         )
         # The margin may sit on the Store instead: the pool's own answer
         # (no margin) does not compete with it, and the history loads from
@@ -134,9 +134,11 @@ class TestRegistry:
             {"kv_connector": "multi", "connectors": [transfer(), moving_store]}
         )
         sharing = KVConnectorFactory.pool_sharing(config)
-        assert sharing.source == "mooncake_store"
-        assert sharing.session_migrate_margin == 0.2
-        assert sharing.tier == KVConnectorFactory.offload_tier(config)
+        assert sharing == PoolSharing(
+            0.2,
+            "mooncake_store.session_migrate_margin",
+            tier=KVConnectorFactory.offload_tier(config),
+        )
         both = {"kv_connector": "multi", "connectors": [moving_store, pool]}
         with pytest.raises(ValueError, match="both set session_migrate_margin"):
             KVConnectorFactory.pool_sharing(config_with(both))
