@@ -4918,7 +4918,8 @@ def test_a_fenced_load_waits_for_its_fence_on_every_unpack_stream(
     assert len(unpacks) == 2 and stream.waited == [fence, fence]
     assert worker.get_finished().finished_loading == {load.load_operation}
 
-    staged, staged_gpu = make_worker(load_slots=4)
+    # Its own namespace: the chunk hashes repeat, and the sizes differ.
+    staged, staged_gpu = make_worker(load_slots=4, namespace=f"{NAMESPACE}-staged")
     staged._do_save_req(_save_req(43, 32))
     load = _load_req(43, hbm=0, lmc=32, block_ids=list(range(100, 108)))
     load._kv_store_load_after = fence
