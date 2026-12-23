@@ -156,8 +156,8 @@ def gpu_worker_env(*, dwdp: bool = False) -> dict[str, str]:
     for pinned allocations, and under DWDP the SDMA engine choice below.
 
     GTT avoids queue eviction when the kernel migrates process pages and
-    lets Engram share a node's DP table through ROCr IPC. Each host memory
-    switch defaults to ``0`` unless the launcher sets it.
+    supports Engram's opt-in DP table sharing through ROCr IPC. Each host
+    memory switch defaults to ``0`` unless the launcher sets it.
 
     Under DWDP (``dwdp``), ``HSA_ENABLE_SDMA_RECOMMENDED_ENG=0`` unless the
     launcher set it: with the driver's per-pair recommended engine, a GPU
