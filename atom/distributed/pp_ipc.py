@@ -123,7 +123,12 @@ def _hip():
 class _Counters:
     """Per-slot 64-bit counters: ``local`` in this side's uncached memory (its
     streams wait on them), ``remote`` the peer's (this side's streams write
-    them). Slot k's counter holds the number of its transfers done so far."""
+    them). Slot k's counter holds the number of its transfers done so far.
+
+    HIP documents hipStreamWaitValue64 on hipMallocSignalMemory; on this plain
+    memory it takes HIP's default wait, a polling kernel. With
+    GPU_STREAMOPS_CP_WAIT=1 the wait returns hipErrorInvalidValue and `wait`
+    raises."""
 
     def __init__(self, n: int):
         from atom.mono.runtime.hip_ipc import allocate_uncached
