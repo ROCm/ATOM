@@ -1626,6 +1626,7 @@ def test_request_proposal_and_support_ignore_unrelated_staging_steps(monkeypatch
             Group(),
             drafts_verifiable=drafts,
             verifies=False,
+            running_bs=len(req_ids),
         )
         for buffer in (state.request_seeds, state.q_row_base):
             buffer.gpu[: len(req_ids)].copy_(
@@ -1706,6 +1707,7 @@ def test_sampled_dflash_ratio_path_logs_first_runtime_hit(caplog):
         Group(),
         drafts_verifiable=True,
         verifies=True,
+        running_bs=1,
     )
     with caplog.at_level("INFO"):
         from atom.model_ops.rejection_sampler import VerifySampling

@@ -10,7 +10,7 @@ import torch
 from aiter_stub import atom_under_stubs
 
 
-def _state(*, max_num_seqs=3, top_k=16):
+def _state(*, max_num_seqs=3, top_k=16, metadata_buffers=None):
     with atom_under_stubs() as load:
         lossless = load("atom.spec_decode.dflash2_lossless")
     proposer = SimpleNamespace(
@@ -18,7 +18,7 @@ def _state(*, max_num_seqs=3, top_k=16):
         draft_tokens_per_seq=7,
         model=SimpleNamespace(candidate_selector=SimpleNamespace(top_k=top_k)),
         device=torch.device("cpu"),
-        metadata_buffers={},
+        metadata_buffers={} if metadata_buffers is None else metadata_buffers,
     )
     return lossless.DFlash2Lossless(proposer)
 
@@ -54,6 +54,7 @@ def test_q_rows_follow_request_identity_across_batch_churn():
             SimpleNamespace(set_counts=lambda _counts: None),
             drafts_verifiable=True,
             verifies=verifies,
+            running_bs=len(req_ids),
         )
         current = state.q_row_base.np[: len(req_ids)].copy()
         previous = (
@@ -72,3 +73,38 @@ def test_q_rows_follow_request_identity_across_batch_churn():
     assert int(churned[0]) == int(first[1])
     assert int(churned[1]) >= 0
     assert int(churned[1]) not in {int(first[0]), int(first[1])}
+
+
+def test_inherited_race_state_stays_unarmed():
+    """DSpark's race draft never arms for DFlash2, but the inherited step
+    publishes its row bases and reads its state: each name a member of the
+    publication (`PublicationGroup.set_counts` raises on any other), nothing raced."""
+    buffers = {}
+    state = _state(max_num_seqs=2, metadata_buffers=buffers)
+    staged = {}
+
+    def set_counts(counts):
+        assert counts.keys() <= buffers.keys(), counts.keys() - buffers.keys()
+        staged.update(counts)
+
+    state.stage(
+        SimpleNamespace(
+            req_ids=[3, 5],
+            temperatures=np.full(2, 0.8, dtype=np.float32),
+            is_final_chunk=None,
+        ),
+        2,
+        SimpleNamespace(set_counts=set_counts),
+        drafts_verifiable=True,
+        verifies=True,
+        running_bs=2,
+    )
+    assert staged["draft_race_row_base"] is None
+    assert staged["draft_verify_race_row_base"] is None
+    assert staged["dflash_request_seeds"] == 2
+    assert state.race_work is None and not state.staging.verify_races
+    # A no-op where the race is not armed: it reads none of its arguments.
+    state.after_ratio_verify(None, None, None, None, None, None, None)
+    state.clear_destinations()
+    assert state.q_row_base.np.tolist() == [-1, -1]
+    assert state.race_row_base.gpu.tolist() == [-1, -1]
