@@ -2,9 +2,10 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""An actor class from another package declares what it serves; setup refuses,
-before a model loads, any option it does not declare, and the driver reads
-none of the built-in actor's settings for it."""
+"""An actor class from another package declares what it serves, and a generic
+weight-sync backend what it supports; setup refuses, before a model loads, any
+option or combination they do not declare, and the driver reads none of the
+built-in actor's settings for such an actor."""
 
 from __future__ import annotations
 
@@ -36,6 +37,7 @@ DECLARED = frozenset(
         "loss:dapo",
         "ref_in_actor",
         "weight_sync:shared_folder",
+        "weight_sync:generic",
     }
 )
 
@@ -61,6 +63,7 @@ algorithm:
   grpo: {kl_coeff: 0.01}
 weight_sync:
   backend: {backend}
+  options: {device_index: 0, library: /opt/rocm/lib/librccl.so}
 """
 
 
@@ -94,9 +97,13 @@ def test_the_schema_takes_the_new_sections(tmp_path) -> None:
         "scan_layers": True,
         "remat_policy": "full",
     }
+    assert cfg.weight_sync.options == {
+        "device_index": 0,
+        "library": "/opt/rocm/lib/librccl.so",
+    }
 
 
-@pytest.mark.parametrize("backend", ["shared_folder", "auto"])
+@pytest.mark.parametrize("backend", ["shared_folder", "auto", "vllm_nccl"])
 def test_an_actor_that_declares_what_the_run_needs_passes(tmp_path, backend) -> None:
     check_setup(_config(tmp_path, backend), _path())
 
@@ -218,6 +225,7 @@ def test_holding_the_reference_is_a_declared_capability(tmp_path) -> None:
         ("auto", 0, "['weight_sync:ipc', 'weight_sync:shared_folder']"),
         ("auto", 4, "['weight_sync:shared_folder']"),
         ("rdma", 4, "['weight_sync:rdma']"),
+        ("vllm_nccl", 4, "['weight_sync:generic']"),
     ],
 )
 def test_the_weight_sync_needs_the_actors_sender(
@@ -506,3 +514,42 @@ def test_the_built_in_megatron_actor_takes_its_mesh_from_its_workers(backend) ->
     assert trainer._actor_wg.calls == ["get_mp_info"]
     assert (trainer._actor_mp, trainer._actor_dp_size) == (2, 2)
     assert role.mesh_mapping == [0, 1, 0, 1]
+
+
+@pytest.mark.parametrize(
+    ("edits", "named"),
+    [
+        ({"policy.generation_backend": "atom"}, "a rollout engine it receives on"),
+        ({"controller.ray.rollout.num_workers": 0}, "the colocated placement"),
+        ({"controller.ray.fully_async.partial_rollout": True}, "a paused engine"),
+        (
+            {"policy.generation.vllm_cfg.quantization": "fp8_per_block"},
+            "an FP8 rollout",
+        ),
+    ],
+)
+def test_a_generic_backend_refuses_what_it_does_not_support(
+    tmp_path, edits, named
+) -> None:
+    cfg = _config(tmp_path, "vllm_nccl", **edits)
+    with pytest.raises(ValueError, match=f"'vllm_nccl' cannot serve this run.*{named}"):
+        check_setup(cfg, _path(DECLARED | {"sampled_logprob_vocab_size"}))
+
+
+def test_a_generic_backend_needs_an_actor_with_its_sender(tmp_path) -> None:
+    cfg = _config(tmp_path, "vllm_nccl")
+    cfg.assembly.role_impl_keys = {}
+    with pytest.raises(ValueError, match="the built-in torch actor is not"):
+        check_setup(cfg, TrainerPath("rl", rollout="ray_http"))
+
+
+def test_a_generic_backend_runs_only_in_rl_trainers_ray_rollout(tmp_path) -> None:
+    cfg = _config(tmp_path, "vllm_nccl")
+    cfg.assembly.role_impl_keys = {}
+    with pytest.raises(ValueError, match="transport=ray_http"):
+        check_setup(cfg, TrainerPath("async"))
+
+
+def test_an_unknown_backend_is_refused_by_name(tmp_path) -> None:
+    with pytest.raises(KeyError, match="Unknown weight_sync 'carrier_pigeon'"):
+        check_setup(_config(tmp_path, "carrier_pigeon"), _path())

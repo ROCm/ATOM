@@ -2,8 +2,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""Other packages add worker roles through entry points, and a config selects
-them by name with no change in AtomRL."""
+"""Other packages add worker roles and weight-sync backends through entry points,
+and a config selects them by name with no change in AtomRL."""
 
 from __future__ import annotations
 
@@ -11,13 +11,23 @@ import collections
 from importlib.metadata import EntryPoint
 
 import pytest
+from atomrl.architecture.abc import weight_sync
 from atomrl.architecture.assembly.runtime_assembler import RuntimeAssembler
 from atomrl.architecture.registry import entry_points
-from atomrl.architecture.registry.component_registries import worker_role_registry
+from atomrl.architecture.registry.component_registries import (
+    weight_sync_registry,
+    worker_role_registry,
+)
 from atomrl.controller import worker_group_factory
 from atomrl.controller.worker_group_factory import resolve_worker_class
 from atomrl.core.config import AtomRLConfig
 from atomrl.core.registry import Registry
+
+EXTERNAL_BACKEND = weight_sync.WeightSyncBackend(
+    "unit_wire",
+    vllm_backend="unit_wire",
+    capabilities=frozenset({weight_sync.SEPARATED}),
+)
 
 
 class ExternalActor:
@@ -39,8 +49,9 @@ def declared(monkeypatch):
 @pytest.fixture
 def clean_registries():
     yield
-    for key in [k for k in worker_role_registry._registry if k.startswith("unit")]:
-        del worker_role_registry._registry[key]
+    for registry in (worker_role_registry, weight_sync_registry):
+        for key in [k for k in registry._registry if k.startswith("unit")]:
+            del registry._registry[key]
 
 
 def test_a_declared_name_registers_when_first_asked_for(declared) -> None:
@@ -110,3 +121,23 @@ def test_the_trainer_runs_the_actor_class_the_assembler_resolved(
 
     monkeypatch.setattr(worker_group_factory, "resolve_worker_class", resolved_again)
     assert trainer._actor_cls is ExternalActor
+
+
+def test_the_builtin_weight_sync_backends() -> None:
+    for name in ("auto", "shared_folder", "rdma"):
+        backend = weight_sync.resolve_weight_sync(name)
+        assert not backend.generic
+        assert backend.engines == {"vllm", "atom"}
+        assert backend.actor_capability == f"weight_sync:{name}"
+    nccl = weight_sync.resolve_weight_sync("vllm_nccl")
+    assert nccl.generic and nccl.vllm_backend == "nccl" and nccl.engines == {"vllm"}
+    assert nccl.actor_capability == "weight_sync:generic"
+
+
+def test_a_weight_sync_backend_from_another_package(declared, clean_registries) -> None:
+    declared(entry_points.WEIGHT_SYNC, "unit_wire", f"{__name__}:EXTERNAL_BACKEND")
+    assert weight_sync.resolve_weight_sync("unit_wire") is EXTERNAL_BACKEND
+
+    declared(entry_points.WEIGHT_SYNC, "unit_bad", f"{__name__}:ExternalActor")
+    with pytest.raises(TypeError, match="not a WeightSyncBackend"):
+        weight_sync.resolve_weight_sync("unit_bad")
