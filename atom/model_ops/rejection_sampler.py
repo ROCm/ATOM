@@ -225,7 +225,11 @@ class RejectionSampler(nn.Module):
         head all-gathers its vocab shards) and the q rows every rank stored
         alike (`dspark_markov_sample_tp`), with the same Philox step and noise
         streams, and the verify's kernels count in integers and sum floats in
-        a fixed order -- the reason the spec status is never broadcast. Only
+        a fixed order: the race verify's per-shard residual mass too (each
+        block stores its partial and a slot's last block sums them in block
+        order, `race_verify`), whose per-shard sums the ranks exchange, so
+        every rank decides on the same sums -- the reason the spec status is
+        never broadcast. Only
         where the draft says its ranks agree (`DSparkLossless.ids_agree`: the
         sharded op); a draft over gathered logits keeps the broadcast."""
         return RejectionSampler.verifies_by_ratio(all_greedy, lossless) and bool(
@@ -292,6 +296,18 @@ class RejectionSampler(nn.Module):
                 synthetic_rates=self._ratio_synthetic_rates,
             ),
             metadata.num_spec_steps,
+        )
+        # The drafter's own pass over the verify's verdicts (its race draft's
+        # re-decision, `DSparkLossless.after_ratio_verify`; a no-op where it
+        # drafts top-n only), on the same inputs and this sampler's regions.
+        lossless.after_ratio_verify(
+            metadata,
+            logits,
+            ratio,
+            self._ratio_scratch,
+            self._ratio_synthetic_rates,
+            output_token_ids,
+            verify_outcome,
         )
         return output_token_ids, verify_outcome
 

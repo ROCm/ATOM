@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""DeepSeek-V4.1 on the ATOM plugin, SGLang 0.5.22: an all-greedy sampling
+"""DeepSeek-V4.1 on the ATOM plugin, SGLang 0.5.23: an all-greedy sampling
 step picks its tokens with aiter's exact top-1, the kernel native ATOM's
 sampler runs, instead of ``torch.argmax``.
 
@@ -32,7 +32,7 @@ keeps SGLang's sampler, which every other call runs anyway, so no code stays
 alive for the switch alone. Shape guard: ``Sampler.forward(self,
 logits_output, sampling_info, return_logprob, top_logprobs_nums,
 token_ids_logprobs, positions, *, logprob_logits)``; anything else keeps
-SGLang's sampler and logs why. The plugin runs on SGLang 0.5.22 only
+SGLang's sampler and logs why. The plugin runs on SGLang 0.5.23 only
 (`sglang_version_guard` refuses any other at launch, before this installs).
 """
 

@@ -38,7 +38,7 @@
 
 ## Observability
 
-- **Runtime profiling:** `curl -X POST http://127.0.0.1:8000/start_profile` / `stop_profile`. Traces saved to `ATOM_TORCH_PROFILER_DIR`
+- **Runtime profiling:** `curl -X POST http://127.0.0.1:8000/start_profile` / `stop_profile`. Traces saved to `ATOM_TORCH_PROFILER_DIR`. On ROCm 10.3 the `rocm/atom-dev` images set `ROCPROFILER_REGISTER_ENABLED=0`, under which a torch profiler trace has no GPU kernels: start the server with `ROCPROFILER_REGISTER_ENABLED=1` to profile.
 - **Detailed profiling:** Set `ATOM_PROFILER_MORE=1` for `record_shapes`, `with_stack`, `profile_memory`
 - **Offline profiling:** `python -m atom.examples.profile_offline --model <model> --kv_cache_dtype fp8`
 - **Accuracy validation:** Always run `lm_eval` with gsm8k after inference or MTP changes

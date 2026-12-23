@@ -789,6 +789,8 @@ mod e_engine_dispatch {
         DispatchContext {
             tokenizer: &*TOKENIZER,
             headers: None,
+            model_id: None,
+            policies: None,
         }
     }
 
@@ -1067,5 +1069,439 @@ mod f_drop_propagation {
             !mark_completed_observed.load(Ordering::SeqCst),
             "prefill must NOT be mark_completed() on error path"
         );
+    }
+}
+
+/// A vLLM or SGLang worker that fails a request before it answers: through the gRPC
+/// router with `dp_sticky` placing, and at the engine for a pair's legs.
+mod g_worker_failures {
+    use std::collections::VecDeque;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use http::StatusCode;
+    use mesh_grpc::sglang_proto::{self as sglang, sglang_scheduler_server as sglang_server};
+    use mesh_grpc::vllm_proto::{self as vllm, vllm_engine_server as vllm_server};
+    use serde_json::json;
+    use tonic::transport::{server::TcpIncoming, Server};
+    use tonic::{Code, Request, Response, Status};
+
+    use crate::core::placement::types::PlacementPlan;
+    use crate::core::worker::{ConnectionMode, RuntimeType, Worker, WorkerType};
+    use crate::core::BasicWorkerBuilder;
+    use crate::protocols::generate::GenerateRequest as GenerateBody;
+    use crate::routers::grpc::engine::{DispatchContext, GrpcEngine, PlanLoads};
+    use crate::routers::grpc::router::GrpcRouter;
+    use crate::routers::prepare::build_generate_payload;
+    use crate::routers::test_mocks::sticky_grpc_router;
+    use crate::routers::token_handle::engine_error::EngineError;
+    use crate::routers::RouterTrait;
+    use crate::tokenizer::MockTokenizer;
+
+    type Answers<T> = Pin<Box<dyn futures::Stream<Item = Result<T, Status>> + Send>>;
+
+    /// How a worker answers one Generate call.
+    #[derive(Clone, Copy, Debug)]
+    enum Answer {
+        /// The call does not open: its status comes in place of the response.
+        Refused(Code),
+        /// The call opens and ends with its status, no message before it.
+        Failed(Code),
+        /// The call opens and ends with no message.
+        Silent,
+        /// SGLang's error message, with the HTTP status it names.
+        Error(&'static str),
+        Complete,
+    }
+
+    /// A vLLM or SGLang worker that answers its Generate calls in turn, and completes
+    /// those past the last one scripted.
+    #[derive(Default)]
+    struct Fake {
+        answers: Mutex<VecDeque<Answer>>,
+        calls: Mutex<usize>,
+    }
+
+    impl Fake {
+        fn answering(answers: &[Answer]) -> Arc<Self> {
+            Arc::new(Self {
+                answers: Mutex::new(answers.iter().copied().collect()),
+                calls: Mutex::default(),
+            })
+        }
+
+        fn calls(&self) -> usize {
+            *self.calls.lock().unwrap()
+        }
+
+        /// The next call's answer as a stream of a runtime's messages: `complete`, and
+        /// `error` for the HTTP status an error message names.
+        fn answer<T: Send + 'static>(
+            &self,
+            complete: T,
+            error: impl Fn(&str) -> T,
+        ) -> Result<Response<Answers<T>>, Status> {
+            *self.calls.lock().unwrap() += 1;
+            let scripted = self.answers.lock().unwrap().pop_front();
+            let messages = match scripted.unwrap_or(Answer::Complete) {
+                Answer::Refused(code) => return Err(Status::new(code, "refused")),
+                Answer::Failed(code) => vec![Err(Status::new(code, "failed"))],
+                Answer::Silent => Vec::new(),
+                Answer::Error(http_status) => vec![Ok(error(http_status))],
+                Answer::Complete => vec![Ok(complete)],
+            };
+            Ok(Response::new(Box::pin(futures::stream::iter(messages))))
+        }
+    }
+
+    fn unserved<T>(what: &'static str) -> Result<Response<T>, Status> {
+        Err(Status::unimplemented(what))
+    }
+
+    #[tonic::async_trait]
+    impl vllm_server::VllmEngine for Fake {
+        type GenerateStream = Answers<vllm::GenerateResponse>;
+
+        async fn generate(
+            &self,
+            _: Request<vllm::GenerateRequest>,
+        ) -> Result<Response<Self::GenerateStream>, Status> {
+            let message = |response| vllm::GenerateResponse {
+                response: Some(response),
+            };
+            let complete = vllm::GenerateComplete {
+                output_ids: vec![4],
+                finish_reason: "stop".into(),
+                ..Default::default()
+            };
+            let complete = message(vllm::generate_response::Response::Complete(complete));
+            // vLLM has no error message: a call of its fails by its status.
+            self.answer(complete, |_| unreachable!("vLLM sends no error message"))
+        }
+
+        async fn embed(
+            &self,
+            _: Request<vllm::EmbedRequest>,
+        ) -> Result<Response<vllm::EmbedResponse>, Status> {
+            unserved("embed")
+        }
+
+        async fn health_check(
+            &self,
+            _: Request<vllm::HealthCheckRequest>,
+        ) -> Result<Response<vllm::HealthCheckResponse>, Status> {
+            unserved("health_check")
+        }
+
+        async fn abort(
+            &self,
+            _: Request<vllm::AbortRequest>,
+        ) -> Result<Response<vllm::AbortResponse>, Status> {
+            unserved("abort")
+        }
+
+        async fn get_model_info(
+            &self,
+            _: Request<vllm::GetModelInfoRequest>,
+        ) -> Result<Response<vllm::GetModelInfoResponse>, Status> {
+            unserved("get_model_info")
+        }
+
+        async fn get_server_info(
+            &self,
+            _: Request<vllm::GetServerInfoRequest>,
+        ) -> Result<Response<vllm::GetServerInfoResponse>, Status> {
+            unserved("get_server_info")
+        }
+    }
+
+    #[tonic::async_trait]
+    impl sglang_server::SglangScheduler for Fake {
+        type GenerateStream = Answers<sglang::GenerateResponse>;
+
+        async fn generate(
+            &self,
+            _: Request<sglang::GenerateRequest>,
+        ) -> Result<Response<Self::GenerateStream>, Status> {
+            let message = |response| sglang::GenerateResponse {
+                request_id: "r".into(),
+                response: Some(response),
+            };
+            let complete = sglang::GenerateComplete {
+                output_ids: vec![4],
+                finish_reason: "stop".into(),
+                ..Default::default()
+            };
+            let complete = message(sglang::generate_response::Response::Complete(complete));
+            self.answer(complete, |http_status| {
+                let error = sglang::GenerateError {
+                    message: "the engine's error".into(),
+                    http_status_code: http_status.into(),
+                    details: String::new(),
+                };
+                message(sglang::generate_response::Response::Error(error))
+            })
+        }
+
+        async fn embed(
+            &self,
+            _: Request<sglang::EmbedRequest>,
+        ) -> Result<Response<sglang::EmbedResponse>, Status> {
+            unserved("embed")
+        }
+
+        async fn health_check(
+            &self,
+            _: Request<sglang::HealthCheckRequest>,
+        ) -> Result<Response<sglang::HealthCheckResponse>, Status> {
+            unserved("health_check")
+        }
+
+        async fn abort(
+            &self,
+            _: Request<sglang::AbortRequest>,
+        ) -> Result<Response<sglang::AbortResponse>, Status> {
+            unserved("abort")
+        }
+
+        async fn get_model_info(
+            &self,
+            _: Request<sglang::GetModelInfoRequest>,
+        ) -> Result<Response<sglang::GetModelInfoResponse>, Status> {
+            unserved("get_model_info")
+        }
+
+        async fn get_server_info(
+            &self,
+            _: Request<sglang::GetServerInfoRequest>,
+        ) -> Result<Response<sglang::GetServerInfoResponse>, Status> {
+            unserved("get_server_info")
+        }
+
+        async fn get_loads(
+            &self,
+            _: Request<sglang::GetLoadsRequest>,
+        ) -> Result<Response<sglang::GetLoadsResponse>, Status> {
+            unserved("get_loads")
+        }
+    }
+
+    /// `fake` served on a free local port as a `runtime` worker of model "m" and `kind`.
+    async fn serve(fake: &Arc<Fake>, runtime: RuntimeType, kind: WorkerType) -> Arc<dyn Worker> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("grpc://{}", listener.local_addr().unwrap());
+        let mut server = Server::builder();
+        let router = match runtime {
+            RuntimeType::Vllm => {
+                server.add_service(vllm_server::VllmEngineServer::from_arc(fake.clone()))
+            }
+            _ => server.add_service(sglang_server::SglangSchedulerServer::from_arc(fake.clone())),
+        };
+        tokio::spawn(router.serve_with_incoming(TcpIncoming::from(listener)));
+        let worker = BasicWorkerBuilder::new(url)
+            .worker_type(kind)
+            .connection_mode(ConnectionMode::Grpc { port: None })
+            .runtime_type(runtime)
+            .model_id("m")
+            .build();
+        Arc::new(worker)
+    }
+
+    /// Two `runtime` workers behind the sticky router. A new session goes to the worker
+    /// with the least load: the first, which answers by `script`; the other completes.
+    async fn pair_of(runtime: RuntimeType, script: &[Answer]) -> (GrpcRouter, [Arc<Fake>; 2]) {
+        let fakes = [Fake::answering(script), Fake::answering(&[])];
+        let workers = [
+            serve(&fakes[0], runtime.clone(), WorkerType::Regular).await,
+            serve(&fakes[1], runtime, WorkerType::Regular).await,
+        ];
+        workers[1].increment_load();
+        (sticky_grpc_router(&workers).await, fakes)
+    }
+
+    /// A /generate request of session "s" through `router`, to its response's status.
+    async fn generate(router: &GrpcRouter, stream: bool) -> StatusCode {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-session-id", "s".parse().unwrap());
+        let body = json!({
+            "rid": "r", "input_ids": [7, 8, 9], "stream": stream,
+            "sampling_params": {"max_new_tokens": 8},
+        });
+        let body: GenerateBody = serde_json::from_value(body).unwrap();
+        let request = router.route_generate(Some(&headers), &body, Some("m"));
+        let answered = tokio::time::timeout(Duration::from_secs(60), request).await;
+        let response = answered.expect("the request hung");
+        let status = response.status();
+        // A streamed answer is read to its end, so each call it makes has been made.
+        let read = axum::body::to_bytes(response.into_body(), usize::MAX);
+        tokio::time::timeout(Duration::from_secs(60), read)
+            .await
+            .expect("the answer hung")
+            .unwrap();
+        status
+    }
+
+    fn calls(fakes: &[Arc<Fake>; 2]) -> [usize; 2] {
+        [fakes[0].calls(), fakes[1].calls()]
+    }
+
+    const MOVED: &str = r#"mesh_session_worker_change_total{pool="regular",reason="rebind"} 1"#;
+
+    /// A server's status is one that gRPC's HTTP mapping answers with a 5xx; any other
+    /// is the request's own.
+    #[test]
+    fn the_statuses_of_a_server_error_are_the_worker_s() {
+        let servers = [
+            Code::Unknown,
+            Code::DeadlineExceeded,
+            Code::Unimplemented,
+            Code::Internal,
+            Code::Unavailable,
+            Code::DataLoss,
+        ];
+        for value in 0..=16 {
+            let code = Code::from(value);
+            let server = super::super::is_server_status(code);
+            assert_eq!(server, servers.contains(&code), "{code:?}");
+        }
+    }
+
+    /// The worker's failure before its first answer, however the call carries it: the
+    /// request is retried on the other worker and the session moves there, streamed or
+    /// not.
+    #[tokio::test]
+    async fn a_session_leaves_the_worker_that_fails_before_its_first_answer() {
+        use Answer::{Error, Failed, Refused, Silent};
+        use RuntimeType::{Sglang, Vllm};
+        for (runtime, failure) in [
+            (Vllm, Refused(Code::Unavailable)),
+            (Vllm, Refused(Code::Internal)),
+            (Vllm, Refused(Code::DeadlineExceeded)),
+            (Vllm, Failed(Code::Internal)),
+            (Vllm, Silent),
+            (Sglang, Refused(Code::Unavailable)),
+            (Sglang, Error("500")),
+            (Sglang, Error("")),
+        ] {
+            for stream in [false, true] {
+                let recorder =
+                    metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+                let handle = recorder.handle();
+                let _recorder = metrics::set_default_local_recorder(&recorder);
+                let (router, fakes) = pair_of(runtime.clone(), &[failure]).await;
+                let named = format!("{runtime} worker, {failure:?}, stream {stream}");
+                assert_eq!(generate(&router, stream).await, StatusCode::OK, "{named}");
+                assert_eq!(calls(&fakes), [1, 1], "{named}");
+                let rendered = handle.render();
+                assert!(rendered.contains(MOVED), "{named}: {rendered}");
+            }
+        }
+    }
+
+    /// A request the worker refuses as the request's own, here a 400 or 422, is answered
+    /// with that status and not retried, and the session's next request is the worker's
+    /// still.
+    #[tokio::test]
+    async fn a_request_s_own_error_keeps_its_status_and_its_session() {
+        use Answer::{Error, Failed, Refused};
+        use RuntimeType::{Sglang, Vllm};
+        for (runtime, refusal, status) in [
+            (
+                Vllm,
+                Refused(Code::InvalidArgument),
+                StatusCode::BAD_REQUEST,
+            ),
+            (Vllm, Failed(Code::InvalidArgument), StatusCode::BAD_REQUEST),
+            (
+                Sglang,
+                Refused(Code::InvalidArgument),
+                StatusCode::BAD_REQUEST,
+            ),
+            (Sglang, Error("400"), StatusCode::BAD_REQUEST),
+            (Sglang, Error("422"), StatusCode::UNPROCESSABLE_ENTITY),
+        ] {
+            let (router, fakes) = pair_of(runtime.clone(), &[refusal]).await;
+            let named = format!("{runtime} worker, {refusal:?}");
+            assert_eq!(generate(&router, false).await, status, "{named}");
+            assert_eq!(generate(&router, false).await, StatusCode::OK, "{named}");
+            assert_eq!(calls(&fakes), [2, 0], "{named}");
+        }
+    }
+
+    /// A 408 or 429 that SGLang's error message names is the request's own as well: the
+    /// policy is not told, so the session's next request is the worker's still. Of the
+    /// request's own answers these alone are retried, as over HTTP, and the retry is the
+    /// worker's too.
+    #[tokio::test]
+    async fn a_request_s_own_408_or_429_is_retried_on_its_worker() {
+        for http_status in ["408", "429"] {
+            let script = [Answer::Error(http_status)];
+            let (router, fakes) = pair_of(RuntimeType::Sglang, &script).await;
+            let named = format!("an error message naming a {http_status}");
+            assert_eq!(generate(&router, false).await, StatusCode::OK, "{named}");
+            assert_eq!(calls(&fakes), [2, 0], "{named}");
+            assert_eq!(generate(&router, false).await, StatusCode::OK, "{named}");
+            assert_eq!(calls(&fakes), [3, 0], "{named}");
+        }
+    }
+
+    /// A pair's leg that does not open for its worker's reason fails as that leg's error
+    /// is typed in its stream; for the request's own reason, as a request that could
+    /// not be built.
+    #[tokio::test]
+    async fn a_pair_s_leg_that_does_not_open_fails_as_its_leg() {
+        let prefill = WorkerType::Prefill {
+            bootstrap_port: None,
+        };
+        for (failing_prefill, code) in [
+            (true, Code::Unavailable),
+            (false, Code::Unavailable),
+            (true, Code::InvalidArgument),
+            (false, Code::InvalidArgument),
+        ] {
+            let (refusing, serving) = (
+                Fake::answering(&[Answer::Refused(code)]),
+                Fake::answering(&[]),
+            );
+            let (p, d) = if failing_prefill {
+                (&refusing, &serving)
+            } else {
+                (&serving, &refusing)
+            };
+            let plan = PlacementPlan::Pair {
+                prefill: serve(p, RuntimeType::Vllm, prefill.clone()).await,
+                decode: serve(d, RuntimeType::Vllm, WorkerType::Decode).await,
+                prefill_policy: "rr",
+                decode_policy: "rr",
+                prefill_tokens: 0,
+                decode_tokens: None,
+            };
+            let body: GenerateBody = serde_json::from_value(json!({"input_ids": [7]})).unwrap();
+            let mut payload = build_generate_payload("r".into(), &body, None, vec![7]);
+            let tokenizer = MockTokenizer::new();
+            let context = DispatchContext {
+                tokenizer: &tokenizer,
+                headers: None,
+                model_id: None,
+                policies: None,
+            };
+            let loads = PlanLoads::reserve(&plan, None);
+            let engine = GrpcEngine::new();
+            let dispatched = engine.dispatch(&plan, loads, &mut payload, context);
+            let dispatched = tokio::time::timeout(Duration::from_secs(60), dispatched).await;
+            let Err(error) = dispatched.expect("the dispatch hung") else {
+                panic!("the pair opened: prefill failing {failing_prefill}, {code:?}");
+            };
+            let as_expected = match (code, failing_prefill) {
+                (Code::InvalidArgument, _) => matches!(error, EngineError::RequestBuildFailed(_)),
+                (_, true) => matches!(error, EngineError::Prefill(_)),
+                (_, false) => matches!(error, EngineError::DecodeError(_)),
+            };
+            assert!(
+                as_expected,
+                "prefill failing {failing_prefill}, {code:?}: {error}"
+            );
+        }
     }
 }

@@ -176,16 +176,19 @@ def dcp_all_gather_prefill_query_heads(cp_group, q: torch.Tensor, padded_heads: 
 
 
 class CPTritonContext:
-    """Cache compiled Triton kernel to avoid recompilation on every call."""
+    """Reuse one layer's compiled correction kernel across decode steps."""
 
     def __init__(self):
         self.inner_kernel = None
 
-    def call_kernel(self, kernel, grid, *regular_args, **const_args):
+    def call_kernel(self, kernel, grid, *args):
+        # Both launchers take the full signature, constexpr slots included:
+        # the launcher of Triton 3.6 parses a compiled kernel's constexpr
+        # arguments too, and raises without them.
         if self.inner_kernel is None:
-            self.inner_kernel = kernel[grid](*regular_args, **const_args)
+            self.inner_kernel = kernel[grid](*args)
         else:
-            self.inner_kernel[grid](*regular_args)
+            self.inner_kernel[grid](*args)
 
 
 @triton.jit
@@ -292,7 +295,8 @@ def correct_attn_out(out, lses, cp_rank, ctx=None):
     )
 
     grid = (B, H, 1)
-    regular_args = (
+    # In the kernel's signature order, HEAD_DIM and N_ROUNDED last.
+    args = (
         out,
         out,
         lses,
@@ -304,13 +308,14 @@ def correct_attn_out(out, lses, cp_rank, ctx=None):
         lses.stride(1),
         lses.stride(2),
         cp_rank,
+        D,
+        N,
     )
-    const_args = {"HEAD_DIM": D, "N_ROUNDED": N}
 
     if ctx is not None:
-        ctx.call_kernel(_correct_attn_cp_out_kernel, grid, *regular_args, **const_args)
+        ctx.call_kernel(_correct_attn_cp_out_kernel, grid, *args)
     else:
-        _correct_attn_cp_out_kernel[grid](*regular_args, **const_args)
+        _correct_attn_cp_out_kernel[grid](*args)
 
     return out, lse
 
