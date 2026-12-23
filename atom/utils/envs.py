@@ -283,6 +283,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # P->D sends of a MiniMax page-staging Mooncake producer from a process of
     # their own per stage (`send_process.py`); 0 keeps them in the stage process.
     "ATOM_PD_SEND_PROCESS": lambda: _flag_env("ATOM_PD_SEND_PROCESS", "0"),
+    # P/D producer: before each schedule(), wait up to this many ms for the
+    # workers' completion answer asked after the last forward, so a send or
+    # save that finished during it frees its request one forward earlier
+    # (`atom/kv_transfer/completion_poll.py`). 0 = off.
+    "ATOM_KV_FRESH_POLL_MS": lambda: _finite_float_env(
+        "ATOM_KV_FRESH_POLL_MS", 0.0, allow_zero=True
+    ),
     # Mooncake and MoRIIO P/D: how long a failed transfer may still land. A
     # decode holds a failed receive's KV pages this long before reporting the
     # failure, unless every failed producer rank reported it never started

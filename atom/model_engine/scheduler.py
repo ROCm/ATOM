@@ -6643,6 +6643,9 @@ class Scheduler:
                         # can reclaim it if the completion report never
                         # arrives.
                         seq._deferred_save_at = time.monotonic()
+                        # Unlike the reclaim clock, never refreshed: the
+                        # `[KV-COMPLETION]` hold (`completion_poll`).
+                        seq._deferred_free_at = seq._deferred_save_at
                         self.deferred_free_blocks[seq.id] = seq
                 else:
                     self.block_manager.deallocate(seq)

@@ -137,7 +137,7 @@ This ensures:
 - **All ranks run a step together**: when any rank has unfinished work, every rank steps, an idle one with a dummy batch. The step's phase and padded shape are agreed per step by `ForwardMode.decide`.
 - **Graceful shutdown**: all ranks must agree before exiting.
 - **One hold holds the group**: a rank paused, offloaded or fenced for a weight sync holds every rank, so their forwards stay paired.
-- **The group's decodes are visible to every rank**: `dp_group_decoding` is set when any rank has a running decode, so a rank that would delay its next forward (the offload load-wait hold, `ATOM_OFFLOAD_LOAD_WAIT_HOLD`) does not add to a peer's ITL.
+- **The group's decodes are visible to every rank**: `dp_group_decoding` is set when any rank has a running decode, so a rank that would delay its next forward (the offload load-wait hold, `ATOM_OFFLOAD_LOAD_WAIT_HOLD`) does not add to a peer's ITL. For the same reason a prefill's wait for its completions before `schedule()` (`ATOM_KV_FRESH_POLL_MS`) stays off under lockstep DP; DWDP engines, which step alone, keep it.
 
 ### Dummy batch execution
 

@@ -13,8 +13,14 @@ from __future__ import annotations
 
 
 def kv_transfer_step_hooks(engine, config) -> tuple:
-    """The step hooks for an engine with KV transfer configured."""
+    """The step hooks for an engine with KV transfer configured. The fresh
+    completion poll goes first: the load wait's tier loads then see the
+    blocks it freed."""
+    from atom.kv_transfer.completion_poll import fresh_completion_poll_hook
     from atom.kv_transfer.offload.load_wait import load_wait_hook
 
-    hooks = (load_wait_hook(engine, config),)
+    hooks = (
+        fresh_completion_poll_hook(engine, config),
+        load_wait_hook(engine, config),
+    )
     return tuple(hook for hook in hooks if hook is not None)

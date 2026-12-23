@@ -1062,6 +1062,12 @@ class AsyncIOProcManager:
         self._pending_kv_aggregation = pending
         return pending
 
+    def kv_aggregation_asked_at(self) -> float | None:
+        """When the outstanding KV aggregation was requested (monotonic), or
+        None when none is out."""
+        pending = self._pending_kv_aggregation
+        return None if pending is None else pending.started_at
+
     def call_func_with_aggregation(self, func_name: str, *args, timeout: float = 10.0):
         """RPC call with KV output aggregation across all workers.
 
