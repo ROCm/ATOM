@@ -119,8 +119,12 @@ is refused (409): no graph is dropped and the state stays as it was. The one exc
 recapture that failed while only the weights were released (e.g. after `sleep(level=2)` and
 `wake_up(tags=["kv_cache"])`): the wake that brings the weights back captures, and if it captures
 on every rank, it clears `"failed"` and its `atom:cudagraph_degraded_engines` count. A wake whose
-capture fails sets `enforce_eager` on that runner, which this state does not show and a recapture
-does not undo (ranks that all run eager answer `"eager"`; ranks that disagree refuse, 409).
+capture fails with an ordinary error sets `enforce_eager` on that runner, which this state does not
+show and a recapture does not undo (ranks that all run eager answer `"eager"`; ranks that disagree
+refuse, 409), but only if the runner's torch.distributed world has one rank. With data parallelism,
+each replica's world is its tensor-parallel ranks; without it, the world spans every pipeline stage
+with its tensor and prefill context parallel ranks. In a larger world, or if host-to-device
+publication failed or is unfinished, the engine must be restarted instead.
 
 One outcome cannot be recovered in process, and the report says `restart_required: true`:
 
@@ -616,6 +620,10 @@ Server-specific CLI arguments:
 | `--tool-call-parser` | `auto` | Tool-call wire format. `auto` reads it from the model's chat template at startup (Jinja, or a model-side `encoding/encoding_*.py`); a name — `dsml`, `glm`, `kimi`, `kimi_k3`, `minimax`, `qwen` — overrides. When neither resolves, tool calls are delivered as plain text and the startup log says so; the format is never guessed from output. On the OpenAI server an unknown name is refused at startup, before the weights load, rather than silently disabling tool parsing. The atomesh entrypoint deliberately does not refuse: it shares the flag with the mesh router, which declares its own vocabulary for it, so a name ATOM does not recognise is logged at INFO, forwarded to the router, and ATOM falls back to reading the chat template. Check the log for `is not one of ATOM's formats` if a format you specified is not taking effect |
 
 All `EngineArgs` arguments are also accepted (see Section 7 for the full list).
+
+On ROCm 10.3, serve or benchmark with `ROCPROFILER_REGISTER_ENABLED=0` for performance
+(8-12% of MI355X decode), and leave it unset when profiling; see
+[Environment variables](environment_variables.md).
 
 ### Example: curl
 
