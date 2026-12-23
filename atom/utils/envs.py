@@ -1635,6 +1635,54 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_REPLICATE_VOCAB_EMBED": lambda: (
         os.getenv("ATOM_REPLICATE_VOCAB_EMBED", "1") == "1"
     ),
+    # MiniMax-M3 TP: every rank keeps the whole embedding table (2.29 GiB at 200064 x 6144) beside its shard, so
+    # the target's and the DSpark block's embeddings are local lookups without an all-reduce. The table comes out of the
+    # KV cache: MI455X TP4 at --gpu-memory-utilization 0.9 has 161969 KV blocks instead of 164141 (-1.3 %).
+    "ATOM_M3_EMBED_FULL": lambda: _flag_env("ATOM_M3_EMBED_FULL"),
+    # With ATOM_M3_EMBED_FULL (and, for the target, ATOM_M3_L0_AQ): the lookup, the first layer's Gemma RMSNorm and the
+    # MXFP8 quantize of its QKV input in one launch, for the DSpark block (1: the bytes of its two
+    # launches) and also the target (2: aiter's norm sums in another order, so a rare last bit may move);
+    # model_ops/embed_norm_mxfp8.py.
+    "ATOM_M3_EMBED_NORM": lambda: _int_env("ATOM_M3_EMBED_NORM", 0),
+    # With ATOM_DSPARK_CTX_FC_SHARD, 8 context rows: the fc columns' all-gather, the norm + MXFP8, the K/V GEMM and
+    # every context layer's k_norm + RoPE + cache write in one launch (model_ops/ctx_kv_tail.py).
+    "ATOM_DSPARK_CTX_KV_TAIL": lambda: _flag_env("ATOM_DSPARK_CTX_KV_TAIL"),
+    # The dense layers' one launch (ATOM_M3_DMF) also runs the next layer's input all-reduce + norm + MXFP8 (its ``ar2``).
+    "ATOM_M3_DMF_AR2": lambda: _flag_env("ATOM_M3_DMF_AR2"),
+    # The forward's last all-reduce + final norm writes the runner's outputs and the last DSpark tap itself, no copy
+    # launches (model_ops/last_ar.py).
+    "ATOM_M3_LAST_AR": lambda: _flag_env("ATOM_M3_LAST_AR"),
+    # The DSpark draft layer's pre launch and its paged attention in one launch (model_ops/dspark_draft_mono.py).
+    "ATOM_DSPARK_DRAFT_PREPA": lambda: _flag_env("ATOM_DSPARK_DRAFT_PREPA"),
+    # With ATOM_DSPARK_CTX_KV_OVERLAP and ATOM_M3_EMBED_NORM, one request a step: the draft block's metadata and first
+    # launch run beside the context K/V write; the forward's stream waits for that write behind them.
+    "ATOM_DSPARK_LATE_JOIN": lambda: _flag_env("ATOM_DSPARK_LATE_JOIN"),
+    # DSpark on the device verdict (ATOM_M3_DEVICE_VERDICT), one request a step: the deferred ids' fill, the metadata
+    # shift and the sparse rows' valid-column map in one launch (model_ops/step_prologue.py).
+    "ATOM_M3_STEP_PROLOGUE": lambda: _flag_env("ATOM_M3_STEP_PROLOGUE"),
+    # MiniMax-M3 TP, gfx1250: an all-greedy verify step takes the LM head and its rows' greedy ids over every rank in
+    # one launch (model_ops/lm_head_pick.py), no logits.
+    "ATOM_M3_LM_HEAD_PICK": lambda: _flag_env("ATOM_M3_LM_HEAD_PICK"),
+    # DSpark on gfx1250, one request a step: the draft's LM head and the whole greedy Markov block in one resident
+    # launch a TP rank (model_ops/lm_head_markov.py).
+    "ATOM_DSPARK_HEAD_MARKOV": lambda: _flag_env("ATOM_DSPARK_HEAD_MARKOV"),
+    # With ATOM_DSPARK_CTX_KV_OVERLAP: the context FC (377 MB) runs in order ahead of the LM head instead of beside it
+    # (both are bandwidth bound), only the short rest of the context write on the side stream.
+    "ATOM_DSPARK_CTX_FC_FIRST": lambda: _flag_env("ATOM_DSPARK_CTX_FC_FIRST"),
+    # With ATOM_DSPARK_DRAFT_LAUNCHES, a 7-row draft block: everything after a draft layer's attention (o_proj, both
+    # all-reduces + norms, the MLP) in the one resident launch an extension provides (dspark_draft_mono.layer_launch).
+    "ATOM_DSPARK_DRAFT_LAYER": lambda: _flag_env("ATOM_DSPARK_DRAFT_LAYER"),
+    # The five draft layers of one request's 7-row block in one resident launch (dspark_draft_mono.block_launch).
+    "ATOM_DSPARK_DRAFT_BLOCK": lambda: _flag_env("ATOM_DSPARK_DRAFT_BLOCK"),
+    # MiniMax-M3 dense layers at one request x 8 rows (gfx1250 TP4): o_proj, all-reduce + norm and the MLP in the one
+    # launch an extension provides (models/minimax_m3/dense_mf.py).
+    "ATOM_M3_DMF": lambda: _flag_env("ATOM_M3_DMF"),
+    # MiniMax-M3's first layer at one request x 8 rows: QKV, norm / RoPE / inserts and index scores in the AQ launch of
+    # the later layers, its QKV summed in the K order of the GEMM that serves the layer otherwise (the same bytes).
+    "ATOM_M3_L0_AQ": lambda: _flag_env("ATOM_M3_L0_AQ"),
+    # The context fc of one verified block (8 rows): each TP rank a quarter of the output columns, then gathered; the
+    # replicated fc's bytes (model_ops/ctx_fc_shard.py).
+    "ATOM_DSPARK_CTX_FC_SHARD": lambda: _flag_env("ATOM_DSPARK_CTX_FC_SHARD"),
     "ATOM_ENABLE_GDN_DECODE_LOSSY_FAST": lambda: (
         os.getenv("ATOM_ENABLE_GDN_DECODE_LOSSY_FAST", "0").lower() == "1"
     ),

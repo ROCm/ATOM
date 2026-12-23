@@ -2791,6 +2791,20 @@ class MiniMaxM3DecoderLayer(nn.Module):
         # DMF (C4 decode, gfx1250 TP4): a dense layer's post-attention op
         # (`dense_mf.minimax_m3_dense_tail`: o_proj + AR + norm + MLP as one launch), or None.
         self.dense_seam = None if self.is_moe_layer else dense_mf.bind(self, prefix)
+        # ATOM_M3_L0_AQ: the first layer's QKV input is quantized here, so its decode step
+        # takes the AQ launch the later layers take, in the plain GEMM's K order.
+        self.first_norm_mxfp8 = (
+            envs.ATOM_M3_L0_AQ
+            and layer_num == 0
+            and not _enable_tbo()
+            and bool(getattr(self.self_attn, "fused_qkv_chain", False))
+            and _linear_consumes_mxfp8(self.self_attn.qkv_proj)
+        )
+        if self.first_norm_mxfp8:
+            self.self_attn.attn.impl.aq_split8 = True
+        # ATOM_M3_EMBED_NORM: MiniMaxM3Model.forward runs the lookup, this norm and the quantize in one launch and
+        # hands the layer ``(values, scales)`` with the embedding as the residual.
+        self.embed_norm = self.first_norm_mxfp8 and envs.ATOM_M3_EMBED_NORM == 2
 
     def _attn_tail(
         self,
@@ -2975,9 +2989,15 @@ class MiniMaxM3DecoderLayer(nn.Module):
             and get_tensor_model_parallel_world_size() == 1
             and self.block_sparse_moe.takes_shared_mxfp8_input()
         )
-        if residual is None:
+        if isinstance(hidden_states, tuple):  # ATOM_M3_EMBED_NORM (layer 0)
+            hidden_states, hidden_states_scale = hidden_states
+        elif residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
+            if self.first_norm_mxfp8:
+                from atom.model_ops.blockscale import quantize_fp8
+
+                hidden_states, hidden_states_scale = quantize_fp8(hidden_states)
         elif input_ar_quant == _MXFP8_QUANT and self.prev_tp_small_block is not None:
             # After a TP MegaMoE block whose decode-size steps are TP-partial:
             # the same add + norm + MXFP8, its all-reduce decided per step.
@@ -3559,7 +3579,25 @@ class MiniMaxM3Model(nn.Module):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
-        if get_pp_group().is_first_rank:
+        first = self.layers[0] if self.start_layer == 0 else None
+        if (
+            inputs_embeds is None
+            and first is not None
+            and getattr(first, "embed_norm", False)
+            and self.embed_tokens.full_weight is not None
+            and not (self.sp_ar and not self.aux_hidden_state_layers)
+        ):
+            from atom.model_ops.embed_norm_mxfp8 import embed_norm_mxfp8
+
+            norm = first.input_layernorm
+            xq, xs, residual = embed_norm_mxfp8(
+                input_ids,
+                self.embed_tokens.full_weight,
+                norm.weight,
+                norm.variance_epsilon,
+            )
+            hidden_states = (xq, xs)
+        elif get_pp_group().is_first_rank:
             hidden_states = (
                 inputs_embeds
                 if inputs_embeds is not None

@@ -1361,6 +1361,9 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         self._device_verdict_step = consumes
         return consumes
 
+    # the valid-column map `_shift_to_device_verdict`'s launch wrote (ATOM_M3_STEP_PROLOGUE), taken once
+    _n_valid_ready = None
+
     def _shift_to_device_verdict(
         self, attn_metadata, scheduled_bs: int, running_bs: int, max_seqlen_q: int
     ) -> None:
@@ -1370,9 +1373,36 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         locs = tp._status_locs
         if not tp.spec_status_owed or locs is None or len(locs.deferred_curr) == 0:
             return
+        var = self.model_runner.forward_vars
+        fill = tp.pending_fill
+        if (
+            fill is not None
+            and scheduled_bs == running_bs == 1
+            and self._has_sparse_attention
+        ):
+            # ATOM_M3_STEP_PROLOGUE: the ids' fill, this shift and the valid-column map in one launch
+            from atom.model_ops.minimax_m3.index_topk import SPARSE_BLOCK_SIZE
+            from atom.model_ops.step_prologue import step_prologue
+
+            tp.pending_fill = None
+            self._n_valid_ready = step_prologue(
+                fill=fill,
+                rejected=tp.prev_spec_counts_gpu[1],
+                block_tables=attn_metadata.block_tables,
+                context_lens=attn_metadata.context_lens,
+                positions=var["positions"].gpu,
+                slot_mapping=attn_metadata.slot_mapping,
+                kv_indptr=attn_metadata.kv_indptr,
+                n_valid=self._n_valid_column_per_row_buffer(),
+                num_q=max_seqlen_q,
+                num_idx_heads=self._num_idx_heads,
+                page_size=self.model_runner.block_size,
+                kv_block_size=self.block_size,
+                sparse_block=SPARSE_BLOCK_SIZE,
+            )
+            return
         from atom.model_ops.spec_decode_shift import shift_decode_metadata
 
-        var = self.model_runner.forward_vars
         shift_decode_metadata(
             decode_src=tp.decode_src.gpu,
             rejected=tp.prev_spec_counts_gpu[1],
@@ -1442,6 +1472,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                     f"query tokens do not cover the {batch.total_seqs_num_decode} "
                     "scheduled requests"
                 )
+            n_valid_ready, self._n_valid_ready = self._n_valid_ready, None
             sparse_block_tables = self._get_sparse_attention_block_tables(
                 attn_metadata.block_tables[:index_bs],
                 attn_metadata.context_lens[:index_bs],
@@ -1464,6 +1495,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                     else self._index_scorers.get("")
                 ),
                 index_local=self.index_local,
+                n_valid_ready=n_valid_ready,
             )
             self._shard_index(
                 attn_metadata.sparse_attention_metadata, sparse_block_tables

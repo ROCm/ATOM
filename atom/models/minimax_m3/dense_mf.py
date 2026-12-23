@@ -93,9 +93,7 @@ def bind(layer, prefix: str) -> str | None:
 
     attn = layer.self_attn
     mlp = getattr(layer, "mlp", None)
-    if not available():
-        # before any other test: without its kernel nothing below matters (and the
-        # rebase has no ATOM_MINIMAX_M3_GLUON_AR_MXFP8 for the test below to read)
+    if not envs.ATOM_M3_DMF or not available():
         return None
     if not (
         not getattr(layer, "is_moe_layer", True)
@@ -103,7 +101,7 @@ def bind(layer, prefix: str) -> str | None:
         and callable(getattr(attn, "attend_mxfp8", None))
         and getattr(attn, "sparse_pa_mxfp8_out", False)
         and getattr(attn, "fast_oproj", False)
-        and envs.ATOM_MINIMAX_M3_GLUON_AR_MXFP8
+        and layer.post_attention_ar_mxfp8
         and getattr(mlp, "fuse_swiglu_mxfp8", False)
         and get_tensor_model_parallel_world_size() == 4
         and get_sp_world_size() == 1
@@ -181,7 +179,7 @@ def _mlp_takes(mlp) -> bool:
         m3._linear_consumes_mxfp8(gu)
         and not m3._linear_consumes_per_token_fp8(gu)
         and getattr(gu, "native_a8_group_rows", None) == 1
-        and m3._linear_consumes_native_mxfp8(dn)
+        and m3._linear_consumes_mxfp8(dn)
         and mlp.fuse_swiglu_mxfp8
         and not reduces_partials
         and getattr(gu, "bias", None) is None
@@ -201,7 +199,6 @@ def _next_input_norm(seam):
     """The next layer's input Gemma RMSNorm when that layer's input all-reduce is production's MXFP8 one (what
     the launch's ``ar2`` computes), with this layer's eps; else None."""
     from atom.models.minimax_m3 import model as m3
-    from atom.utils import envs
 
     layer = seam.layer()
     ref = getattr(layer, "_next_layer", None) if layer is not None else None
@@ -214,7 +211,7 @@ def _next_input_norm(seam):
         isinstance(nxt, m3.MiniMaxM3DecoderLayer)
         and qkv is not None
         and isinstance(norm, m3.GemmaRMSNorm)
-        and envs.ATOM_MINIMAX_M3_GLUON_AR_MXFP8
+        and nxt.input_ar_mxfp8
         and m3._linear_consumes_mxfp8(qkv)
         and not m3._linear_consumes_per_token_fp8(qkv)
         and w is not None
@@ -306,7 +303,9 @@ def _run(seam, x, x_scale, residual, norm_w, eps, mode):
 
     tab, outs, _, nxt = got
     mlp = seam.mlp
-    ar2 = nxt is not None and AR2 and _install_ar_hook()
+    from atom.utils import envs
+
+    ar2 = nxt is not None and (AR2 or envs.ATOM_M3_DMF_AR2) and _install_ar_hook()
     _, res_out = flydsl_dmf(
         x2,
         s2,
@@ -407,27 +406,24 @@ def minimax_m3_dense_tail(
     # production: the calls of the layer's traced path, in its order
     from atom.model_ops.layernorm import (
         fused_allreduce_gemma_rms_norm,
-        fused_allreduce_gemma_rms_norm_mxfp8_quant,
         fused_allreduce_gemma_rms_norm_quant,
         sp_fused_allreduce_gemma_rms_norm,
         sp_fused_allreduce_gemma_rms_norm_mxfp8_quant,
     )
     from atom.models.minimax_m3 import model as m3
-    from atom.utils import envs
 
     mlp = seam.mlp
+    ar_mxfp8 = seam.layer().post_attention_ar_mxfp8
     h = m3._o_proj_mxfp8(seam.o_proj, x, x_scale)
     if mode == TAIL_SP_AR_NORM:
-        if envs.ATOM_MINIMAX_M3_GLUON_AR_MXFP8 and m3._linear_consumes_mxfp8(mlp.gate_up_proj):
+        if ar_mxfp8:
             h, h_scale, residual = sp_fused_allreduce_gemma_rms_norm_mxfp8_quant(h, residual, seam.norm)
             return mlp(h, x_scale=h_scale), residual
         h, residual = sp_fused_allreduce_gemma_rms_norm(h, residual, seam.norm)
         return mlp(h), residual
-    if m3._linear_consumes_per_token_fp8(mlp.gate_up_proj):
-        h, h_scale, residual = fused_allreduce_gemma_rms_norm_quant(h, residual, seam.norm)
-        return mlp(h, x_scale=h_scale), residual
-    if envs.ATOM_MINIMAX_M3_GLUON_AR_MXFP8 and m3._linear_consumes_mxfp8(mlp.gate_up_proj):
-        h, h_scale, residual = fused_allreduce_gemma_rms_norm_mxfp8_quant(h, residual, seam.norm)
+    quant = m3._fused_ar_rms_quant(mlp.gate_up_proj, ar_mxfp8)
+    if quant is not None:
+        h, h_scale, residual = fused_allreduce_gemma_rms_norm_quant(h, residual, seam.norm, *quant)
         return mlp(h, x_scale=h_scale), residual
     h, residual = fused_allreduce_gemma_rms_norm(h, residual, seam.norm)
     return mlp(h), residual

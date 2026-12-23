@@ -81,6 +81,7 @@ from atom.model_ops.dspark_markov_argmax import (
     markov_weights_unsupported,
 )
 from atom.model_ops.dspark_markov_persistent import MarkovPersistent
+from atom.model_ops.embed_norm_mxfp8 import embed_norm_into, embed_norm_mxfp8
 from atom.model_ops.gemma_rmsnorm_mxfp8 import gemma_rmsnorm_mxfp8
 from atom.model_ops.layernorm import (
     GemmaRMSNorm,
@@ -670,26 +671,35 @@ class M3DSparkDecoderLayer(DSparkGQADecoderLayer):
         attn = self.self_attn
         rows = x.shape[0]
         cache = attn._bound_cache()
-        q = None
+        q = o = None
         if x_scale is not None and dspark_draft_mono.usable(self, rows, cache):
             md = get_forward_context().attn_metadata
-            q = dspark_draft_mono.pre_launch(
-                attn, x, x_scale, positions, md.slot_mapping, cache
+            o = dspark_draft_mono.pre_attend_launch(
+                attn, x, x_scale, positions, md, cache
             )
-        if q is None:
+            if o is None:
+                q = dspark_draft_mono.pre_launch(
+                    attn, x, x_scale, positions, md.slot_mapping, cache
+                )
+        if q is None and o is None:
             h = (
                 attn(positions, x)
                 if x_scale is None
                 else attn(positions, x, x_scale=x_scale)
             )
         else:
-            o = attn._block_attention_paged(
-                q.view(rows, -1), get_forward_context().attn_metadata, cache
-            )
+            if o is None:
+                o = attn._block_attention_paged(q.view(rows, -1), md, cache)
+            out = dspark_draft_mono.layer_launch(
+                o, attn.o_proj, self.mlp, residual, self.post_attention_layernorm,
+                next_norm, next_mxfp8,
+            )  # fmt: skip
+            if out is not None:
+                return None, out[2], out
             h = linear_out(attn.o_proj(o))
         x, x_scale, residual = _pre_norm(self.post_attention_layernorm, h, residual)
         out = None
-        if q is not None and x_scale is not None:
+        if o is not None and x_scale is not None:
             out = dspark_draft_mono.mlp_launch(
                 x, x_scale, self.mlp, residual, next_norm, next_mxfp8
             )
@@ -816,6 +826,10 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         # the whole block in one launch (`_alloc_markov_block`, which keeps
         # one per block length), or None
         self._mk_persistent = None
+        # the context fc of one block split over the TP ranks (`_alloc_markov_block`), or None
+        self._ctx_fc_shard = None
+        # the gather .. cache write of that block in one launch (`write_context_kv`), or None
+        self._ctx_kv_tail = None
 
     def block_backbone(self, input_ids, positions, num_draft):
         """The base block (embed, the layers, ``final_norm``); on a folded
@@ -829,10 +843,29 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             and 0 < input_ids.shape[0] * num_draft <= dspark_draft_mono.max_rows()
         ):
             return super().block_backbone(input_ids, positions, num_draft)
-        hidden = self.embed_block(input_ids, num_draft)
+        full = getattr(self.embed_tokens, "full_weight", None)
+        norm = self.layers[0].input_layernorm
+        hidden = residual = normed = None
+        if self._block_in is not None and self.block_input_early(
+            input_ids.shape[0] * num_draft
+        ):
+            normed = self._block_in  # `prepare_block_input` wrote it, outside this pass
+        elif envs.ATOM_M3_EMBED_NORM and full is not None and norm.mxfp8_quant:
+            # the lookup and the first layer's norm + MXFP8 in one launch, the same bytes
+            normed = embed_norm_mxfp8(
+                input_ids, full, norm.weight, norm.variance_epsilon,
+                num_draft, self.noise_token_id,
+            )  # fmt: skip
+        else:
+            hidden = self.embed_block(input_ids, num_draft)
         positions = self.rope_positions(positions)
-        residual = normed = None
         n = len(self.layers)
+        if normed is not None:
+            out = dspark_draft_mono.block_launch(
+                self.layers, normed, positions, self.final_norm
+            )
+            if out is not None:
+                return out
         for i, layer in enumerate(self.layers):
             last = i + 1 == n
             next_norm = self.final_norm if last else self.layers[i + 1].input_layernorm
@@ -845,6 +878,44 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             return normed[0]
         hidden, _ = self.final_norm(hidden, residual)
         return hidden
+
+    _block_in = None
+
+    def block_input_early(self, rows: int) -> bool:
+        """ATOM_DSPARK_LATE_JOIN: a one-request block's lookup + first norm run ahead of the captured pass, beside the
+        context K/V write (they read none of it)."""
+        return (
+            envs.ATOM_DSPARK_LATE_JOIN
+            and envs.ATOM_M3_EMBED_NORM
+            and 0 < rows <= dspark_draft_mono.MAX_ROWS
+            and getattr(self.embed_tokens, "full_weight", None) is not None
+            and self.final_norm.fused_allreduce
+            and bool(envs.ATOM_DSPARK_DRAFT_LAUNCHES)
+            and self.layers[0].input_layernorm.mxfp8_quant
+        )
+
+    def prepare_block_input(self, anchor_ids, num_draft) -> None:
+        """The first layer's input for `block_backbone`, into buffers of its own (made on the first, eager call)."""
+        rows = anchor_ids.shape[0] * num_draft
+        if not self.block_input_early(rows):
+            return
+        table, norm = self.embed_tokens.full_weight, self.layers[0].input_layernorm
+        if self._block_in is None or self._block_in[0].shape[0] != rows:
+            assert (
+                not torch.cuda.is_current_stream_capturing() and self._block_in is None
+            )
+            k = table.shape[1]
+            self._block_in = (
+                torch.empty(rows, k, dtype=torch.float8_e4m3fn, device=table.device),
+                torch.empty(
+                    rows, k // 32, dtype=torch.float8_e8m0fnu, device=table.device
+                ),
+                torch.empty(rows, k, dtype=table.dtype, device=table.device),
+            )
+        embed_norm_into(
+            self._block_in, anchor_ids, table, norm.weight, norm.variance_epsilon,
+            num_draft, self.noise_token_id,
+        )  # fmt: skip
 
     def _context_kv_weight(self):
         """The K/V rows of every context layer's qkv_proj as one MXFP8 weight
@@ -941,8 +1012,25 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             )
         weight, scale, group_rows, _ = kv_weight
         norm = self.hidden_norm
+        main = getattr(self, "ctx_fc_stream", None)
+        if (
+            self._ctx_kv_tail is not None
+            and main is None
+            and self._context_kv_tail(kv_weight, taps, positions, slot_mapping)
+        ):
+            return
+        if main is None:
+            ctx_rows = self._fc_rows(taps)
+        else:
+            # ATOM_DSPARK_CTX_FC_FIRST: the FC in order on the forward's stream, ahead of the LM head; the rest
+            # of the write stays on this side stream
+            side = torch.cuda.current_stream()
+            with torch.cuda.stream(main):
+                ctx_rows = self._fc_rows(taps)
+            side.wait_stream(main)
+            ctx_rows.record_stream(side)
         xq, xs, _ = gemma_rmsnorm_mxfp8(
-            self._fc_rows(taps),
+            ctx_rows,
             norm.weight,
             norm.variance_epsilon,
         )
@@ -968,6 +1056,24 @@ class MiniMaxM3DSpark(DSparkDraftModel):
                 k, k, v, 0, positions, slot_mapping, attn._bound_cache()
             )
 
+    def _context_kv_tail(self, kv_weight, taps, positions, slot_mapping) -> bool:
+        """ATOM_DSPARK_CTX_KV_TAIL: one block's write as the fc shard and one launch (`CtxKvTail`), the bytes of the
+        launches in `write_context_kv`. False: another row count, or context layers it does not take.
+        """
+        tail, write = self._ctx_kv_tail, self._context_kv_write()
+        if write is None or positions.shape[0] != self._ctx_fc_shard.rows:
+            return False
+        if tail.args is None:
+            if torch.cuda.is_current_stream_capturing():
+                return False  # its buffers are made eagerly
+            if not tail.bind(kv_weight, self.hidden_norm, write):
+                self._ctx_kv_tail = (
+                    None  # every rank alike: the layers and the shapes are the same
+                )
+                return False
+        tail(self.concat_taps(taps), positions, slot_mapping)
+        return True
+
     # ---- drafting entry points (called by the proposer) --------------------
 
     def _fc_rows(self, taps) -> torch.Tensor:
@@ -976,7 +1082,10 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         order (the loader gives rank r rows r * hidden / TP on of the weight).
         RCCL: a prefill chunk's rows exceed the custom all-gather's buffer, and
         this runs eagerly after the target forward, never under capture."""
-        ctx = linear_out(self.fc(self.concat_taps(taps)))
+        x = self.concat_taps(taps)
+        if self._ctx_fc_shard is not None and x.shape[0] == self._ctx_fc_shard.rows:
+            return self._ctx_fc_shard(x)
+        ctx = linear_out(self.fc(x))
         if self.fc_column_parallel:
             ctx = tensor_model_parallel_all_gather(ctx, use_custom=False, dim=-1)
         return ctx
@@ -1043,6 +1152,42 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         ):
             by_t[num_draft] = MarkovPersistent.build(num_draft, get_tp_group(), device)
         self._mk_persistent = by_t.get(num_draft)
+        # ATOM_DSPARK_HEAD_MARKOV: the draft head and the block in one launch at one request (`lm_head_markov`);
+        # collective as above, once a block length
+        one_by_t = self.__dict__.setdefault("_head_markov_by_t", {})
+        if (
+            envs.ATOM_DSPARK_HEAD_MARKOV
+            and num_draft not in one_by_t
+            and num_draft >= 2
+            and getattr(self, "lm_head", None) is not None
+            and self._sharded_markov_sample()
+        ):
+            from atom.model_ops.lm_head_markov import LmHeadMarkov
+
+            tp = get_tp_group()
+            one_by_t[num_draft] = LmHeadMarkov(
+                num_draft, tp.rank_in_group, tp.world_size, tp.cpu_group, device
+            )
+        self._head_markov = one_by_t.get(num_draft)
+        # ATOM_DSPARK_CTX_FC_SHARD: collective as above, once
+        if (
+            envs.ATOM_DSPARK_CTX_FC_SHARD
+            and self._ctx_fc_shard is None
+            and not self.fc_column_parallel
+        ):
+            from atom.model_ops import ctx_fc_shard
+
+            tp = get_tp_group()
+            if ctx_fc_shard.serves(self.fc.weight, tp.world_size):
+                self.__dict__["_ctx_fc_shard"] = ctx_fc_shard.CtxFcShard(
+                    self.fc.weight, tp.rank_in_group, tp.world_size, tp.cpu_group
+                )
+                if envs.ATOM_DSPARK_CTX_KV_TAIL:
+                    from atom.model_ops.ctx_kv_tail import CtxKvTail
+
+                    self.__dict__["_ctx_kv_tail"] = CtxKvTail(
+                        self._ctx_fc_shard, tp.cpu_group
+                    )
 
     def prepare_paged_block(
         self,
@@ -1119,17 +1264,20 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         (the anchor at column 0, MASK past it); the same masked lookup and
         all-reduce as the target's ``VocabParallelEmbedding``."""
         embed = self.embed_tokens  # the target's `VocabParallelEmbedding`
-        weight = embed.weight
+        weight, start = embed.weight, embed.vocab_start_idx
+        full = getattr(embed, "full_weight", None)
+        if full is not None:  # ATOM_M3_EMBED_FULL: the whole table is here
+            weight, start = full, 0
         assert weight.stride(1) == 1
         rows, dim = input_ids.shape[0] * num_draft, weight.shape[1]
         out = torch.empty(rows, dim, dtype=weight.dtype, device=weight.device)
         block_d = 1024
         _block_embed_kernel[(rows, -(-dim // block_d))](
-            input_ids, weight, out, embed.vocab_start_idx,
-            embed.vocab_start_idx + weight.shape[0], self.noise_token_id,
+            input_ids, weight, out, start,
+            start + weight.shape[0], self.noise_token_id,
             weight.stride(0), dim, T=num_draft, BLOCK_D=block_d,
         )  # fmt: skip
-        if embed.tp_size > 1:
+        if embed.tp_size > 1 and full is None:
             out = get_tp_group().all_reduce(out, ca_fp8_quant=False)
         return out
 
@@ -1248,6 +1396,14 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         (`dspark_markov_block_argmax_tp`); the same ids as the whole-vocab op."""
         bs = anchor_ids.shape[0]
         head, markov = self.lm_head, self.markov_head
+        one = getattr(self, "_head_markov", None)
+        if one is not None and bs == 1:
+            out_ids = anchor_ids.new_empty(1, num_draft)
+            if one.launch(
+                hidden, head.weight, head.vocab_start_idx,
+                markov.markov_w1.weight, markov.markov_w2.weight, anchor_ids, out_ids,
+            ):  # fmt: skip
+                return out_ids, None
         base_logits = tgemm.mm(hidden, head.weight).view(bs, num_draft, -1)
         # Sized with the block buffers ahead of graph capture; a forward that
         # runs before them (the profile pass) sizes it on first use.

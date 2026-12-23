@@ -26,7 +26,10 @@ The names the hooks ask for:
 * ``minimax_m3.gfx1250.moe_router``: the fused router GEMM + top-k, a module with
   aiter's ``flydsl_moe_router_topk`` (``moe``, ATOM_M3_EXT_ROUTER);
 * ``dspark_draft.pre`` / ``dspark_draft.post`` / ``dspark_draft.pa``: the DSpark draft
-  layer's launches (``dspark_draft_mono``).
+  layer's launches (``dspark_draft_mono``);
+* ``dspark_draft.layer`` / ``dspark_draft.prepa`` / ``dspark_draft.block``: optional
+  larger draft launches: a layer after its attention, a layer's attention, all five
+  layers of a block (``dspark_draft_mono``, ATOM_DSPARK_DRAFT_LAYER / _PREPA / _BLOCK).
 """
 
 from __future__ import annotations

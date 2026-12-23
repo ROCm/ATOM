@@ -231,6 +231,7 @@ def make_sparse_decode_metadata(
     index_scorer: IndexScoreBuffers | None = None,
     qkv_chain: bool = True,
     index_local: bool = False,
+    n_valid_ready: torch.Tensor | None = None,
 ) -> MiniMaxM3SparseMetadata:
     """``index_scorer`` is the builder's FP4 (MXFP4 or NVFP4) index scorer record (None
     for any other index cache): the step's work map is built into its capacity buffer here, once, at
@@ -270,14 +271,19 @@ def make_sparse_decode_metadata(
         decode=decode,
         # Dense rows: `max_query_len` per request, so both index arrays collapse
         # to seq_lens and each request's tail token ends at its full length.
-        n_valid_column_per_row=build_n_valid_column_per_row(
-            seq_lens,
-            seq_lens,
-            batch=batch,
-            total_q=batch * max_query_len,
-            num_idx_heads=num_idx_heads,
-            decode_max_q=max_query_len,
-            out=n_valid_column_per_row_out,
+        # (``n_valid_ready``: the step's launch before this one already wrote it, `step_prologue`)
+        n_valid_column_per_row=(
+            n_valid_ready
+            if n_valid_ready is not None
+            else build_n_valid_column_per_row(
+                seq_lens,
+                seq_lens,
+                batch=batch,
+                total_q=batch * max_query_len,
+                num_idx_heads=num_idx_heads,
+                decode_max_q=max_query_len,
+                out=n_valid_column_per_row_out,
+            )
         ),
         index_scorer=step_scorer,
         qkv_chain=qkv_chain,

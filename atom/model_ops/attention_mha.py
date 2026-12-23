@@ -1693,6 +1693,8 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
         # model), and the MXFP8 activation's scales between forward_impl and
         # rope_cache of one call.
         self.fused_qkv_linear: tuple | None = None
+        # ATOM_M3_L0_AQ: this layer's chain sums its QKV in the plain GEMM's K order (8 splits)
+        self.aq_split8 = False
         self._fused_x_scale: torch.Tensor | None = None
 
     def forward_impl(self, q, k, v, position=None, q_scale=None, qkv=None, **kwargs):
@@ -1986,6 +1988,11 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             (num_tokens, self.index_q_size), dtype=torch.bfloat16, device=x.device
         )
         aq1 = self._aq1_decode(num_tokens)
+        aq_split8 = getattr(self, "aq_split8", False)
+        if aq_split8 and (
+            aq1 is None or num_tokens > 16 or aq1[0].seq_lens.numel() > 1
+        ):
+            return None  # the plain GEMM: no other chain has its K order
         exchange = None
         if aq1 is not None and aq1[2]:
             # a local step: the launch's local mode, or production's chain and
@@ -2059,6 +2066,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                 # only on a local step, so an extension without it still serves
                 # the CP steps
                 **({"local": True} if aq_local else {}),
+                **({"split8": True} if aq_split8 else {}),
             )
             self._aq1_scores = (
                 index_q.data_ptr(),

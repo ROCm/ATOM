@@ -138,6 +138,7 @@ from atom.model_ops.eplb import (
     with_eplb_forward_monitor,
 )
 from atom.model_ops.indexer.schedule import skips_index_topk
+from atom.model_ops.last_ar import forward_into
 from atom.model_ops.minimax_m3.decode_score_policy import (
     INDEX_LOCAL_PHASE,
     index_local_capture_sizes,
@@ -935,19 +936,33 @@ class tokenIDProcessor:
             )
             if gbs is not None:
                 fill_to = max(fill_to, int(gbs) * tokens_per_seq)
-        fill_deferred_decode_ids(
-            (
+        fill = dict(
+            out=(
                 self.input_ids.gpu[total_tokens_prefill:]
                 if total_tokens_prefill
                 else self.input_ids.gpu
             ),
-            self.runner.forward_vars["cu_seqlens_q"].gpu[: bs + 1],
-            self.decode_src.gpu[:bs],
-            self.prev_token_ids,
-            self.draft_token_ids if self.pre_num_decode_token_per_seq > 1 else None,
+            cu=self.runner.forward_vars["cu_seqlens_q"].gpu[: bs + 1],
+            src=self.decode_src.gpu[:bs],
+            prev_token_ids=self.prev_token_ids,
+            draft_token_ids=(
+                self.draft_token_ids if self.pre_num_decode_token_per_seq > 1 else None
+            ),
             max_tokens_per_seq=int(lens.max()) if bs else 1,
             width=fill_to,
         )
+        if (
+            envs.ATOM_M3_STEP_PROLOGUE
+            and bs == 1
+            and not total_tokens_prefill
+            and fill_to <= 64
+            and fill["draft_token_ids"] is not None
+        ):
+            # ATOM_M3_STEP_PROLOGUE: the metadata's device shift takes the fill into its launch
+            # (`_shift_to_device_verdict`); `flush_fill` runs it alone where no shift does.
+            self.pending_fill = fill
+        else:
+            fill_deferred_decode_ids(**fill)
 
         # Status remapping addresses the whole batch, while the shared gather
         # above addresses only its decode region.
@@ -958,6 +973,14 @@ class tokenIDProcessor:
                 locs.new_curr + total_reqs_prefill,
             )
         return self.input_ids.gpu[:total_tokens], locs
+
+    # ATOM_M3_STEP_PROLOGUE: this step's deferred fill, until a launch takes it
+    pending_fill: dict | None = None
+
+    def flush_fill(self) -> None:
+        fill, self.pending_fill = self.pending_fill, None
+        if fill is not None:
+            fill_deferred_decode_ids(**fill)
 
     def prepare_draft_ids(
         self, batch: ScheduledBatch, draft_token_ids: torch.Tensor
@@ -3762,6 +3785,7 @@ class ModelRunner:
             forward_mode=forward_mode,
             spec_decode_indices=spec_decode_indices,
         )
+        self.tokenID_processor.flush_fill()
         if not self.spec_status_deferred:
             # Whatever the builder left owed is taken before the launch, last:
             # the preparation above overlaps the wait.
@@ -4290,6 +4314,10 @@ class ModelRunner:
             lambda: self.forward_vars["input_ids"].gpu,
             max_rows,
         )
+        if envs.ATOM_M3_LM_HEAD_PICK:
+            tp = get_tp_group()
+            bound = picks.bind_pick(tp.cpu_group, tp.rank_in_group)
+            logger.info("LM head pick (ATOM_M3_LM_HEAD_PICK): bound %s", bound)
         # the launch's kernels (FlyDSL) loaded only where the deployment takes
         # it: the same answer on every rank, so none enters the bind's
         # collective alone
@@ -4997,8 +5025,12 @@ class ModelRunner:
         for t in (positions, hidden_states):
             if isinstance(t, torch.Tensor) and t.is_cuda:
                 t.record_stream(side)
+        if envs.ATOM_DSPARK_CTX_FC_FIRST:
+            drafter.model.ctx_fc_stream = main
         with torch.cuda.stream(side):
             drafter.compute_draft_kv(positions, hidden_states, batch.next_token_ids)
+        if envs.ATOM_DSPARK_CTX_FC_FIRST:
+            drafter.model.ctx_fc_stream = None
         done = torch.cuda.Event()
         done.record(side)
         self._draft_kv_pending = (main, done)
@@ -5431,11 +5463,12 @@ class ModelRunner:
             anchors,
         )
 
-    def _commit_target_step(self, batch: ScheduledBatch, anchors):
+    def _commit_target_step(self, batch: ScheduledBatch, anchors, join: bool = True):
         """Commit the target's tentative step at each request's anchor row and
         return those rows; a producer that skips propose still owes this."""
         # Its context K/V is the draft's state the commit stands behind.
-        self._join_draft_kv()
+        if join:
+            self._join_draft_kv()
         last_token_indices = (
             self.drafter.prepare_inputs(batch.total_seqs_num)
             if anchors is None
@@ -5466,9 +5499,15 @@ class ModelRunner:
         wholesale, so the zeros it passes are never read. The ids are dropped --
         the scheduler is not expecting a draft for a seq that produced no token.
         """
-        # The draft pass reads the context K/V `_compute_draft_kv` wrote.
-        self._join_draft_kv()
         forward_context = get_forward_context()
+        late = getattr(self.drafter, "late_join", None)
+        late = late is not None and late(forward_context.context.running_bs)
+        if late:
+            # ATOM_DSPARK_LATE_JOIN: the drafter joins, right before its pass
+            self.drafter.join_context = self._join_draft_kv
+        else:
+            # The draft pass reads the context K/V `_compute_draft_kv` wrote.
+            self._join_draft_kv()
 
         # A sequence still mid-prompt samples nothing usable, so its anchor is
         # the scheduler's successor token instead. Per SEQUENCE, not per batch:
@@ -5490,7 +5529,7 @@ class ModelRunner:
 
         assert isinstance(self.drafter, Drafter)
 
-        last_token_indices = self._commit_target_step(batch, anchors)
+        last_token_indices = self._commit_target_step(batch, anchors, join=not late)
         if batch.is_mixed:
             self.attn_metadata_builder.publish_draft_state(
                 forward_context.attn_metadata
@@ -5987,10 +6026,12 @@ class ModelRunner:
                         if self.use_mrope
                         else positions[:running_tokens]
                     )
-                    model_output = self.model(
-                        input_ids[:running_tokens], model_positions
+                    forward_into(
+                        self.model,
+                        outputs[:running_tokens],
+                        input_ids[:running_tokens],
+                        model_positions,
                     )
-                    outputs[:running_tokens] = model_output
                     if self.verify_head is not None:
                         # the head a step runs after this forward, warmed
                         # with it: its kernels compile here, not mid-serving
@@ -6031,7 +6072,7 @@ class ModelRunner:
                         # The drafter's aux capture hook runs inside the
                         # forward and writes its own buffers (in-graph).
                         def full_forward(n=running_tokens, pos=model_positions):
-                            outputs[:n] = self.model(input_ids[:n], pos)
+                            forward_into(self.model, outputs[:n], input_ids[:n], pos)
 
                         self.h2d_owner.check_sealed()
                         self.req_graph.record(

@@ -219,12 +219,41 @@ class ArgmaxVerifyHead(ShardedPicks, VerifyHead):
     ):  # fmt: skip
         super().__init__(verifiers, input_ids, max_rows, lm_head.weight.device)
         self.lm_head = lm_head
+        # ATOM_M3_LM_HEAD_PICK: the all-greedy step's head and picks in one launch (`lm_head_pick`)
+        self.pick, self.greedy = None, False
+
+    def bind_pick(self, group, rank: int) -> bool:
+        """Collective over the TP group (``LmHeadPick``): the same answer on every rank."""
+        from atom.model_ops.lm_head_pick import LmHeadPick
+
+        head = self.lm_head
+        if not LmHeadPick.serves(head):
+            return False
+        self.pick = LmHeadPick(
+            head.weight, head.vocab_start_idx, rank, head.tp_size, group
+        )
+        return True
+
+    def samples_step(self, batch, spec, rows: int) -> bool:
+        ok = super().samples_step(batch, spec, rows)
+        # the picks launch has no draws: only a step whose every row is greedy
+        self.greedy = ok and not batch.temperatures[: batch.total_seqs_num].any()
+        return ok
 
     def sample_token_ids(self, hidden: torch.Tensor):
         rows = hidden.shape[0]
         context = get_forward_context().context
         if context is None or context.is_prefill or not self.picks(rows):
             return None
+        greedy, self.greedy = self.greedy, False
+        if greedy and self.pick is not None:
+            # one request: its verify is in the launch too
+            one = self.verifiers.of(rows) if rows == self.verifiers.rq else None
+            ids = self.row_ids[:rows]
+            if self.pick.launch(hidden, ids, None, one, self.input_ids()):
+                if one is None:
+                    return self.verify(rows)
+                return VerifyOutput(one.out, one.spec_status)
         self.lm_head.argmax_of_logits(
             self.lm_head.local_logits(hidden),
             out=self.row_ids[:rows],

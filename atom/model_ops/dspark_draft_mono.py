@@ -54,6 +54,7 @@ PA_LAUNCH = False
 _state: dict = (
     {}
 )  # device index -> (post scratch, counters, pre partials, PA scratch, PA counters)
+_prepa_state: dict = {}  # device index -> (rows, call counts, words, pre partials)
 _info = None
 _max_rows = None
 _calls = 0
@@ -200,6 +201,123 @@ def _scratch(device):
     return st
 
 
+def pre_attend_launch(attn, x, x_scale, positions, md, cache):
+    """The pre launch and the block's paged attention (`M3DSparkAttention._block_attention_paged`: the same tile, plan,
+    masks and merge) as one launch: the attended output bf16 [rows, 2048], or None for the two launches
+    (ATOM_DSPARK_DRAFT_PREPA, the extension's ``dspark_draft.prepa``). One request's block; its K/V rows are written
+    into ``cache`` as `pre_launch` does. The attention's plan stays a launch of its own, once a pass.
+    """
+    if not envs.ATOM_DSPARK_DRAFT_PREPA or not ext_kernels.registered(
+        "dspark_draft.prepa"
+    ):
+        return None
+    import flydsl.expr as fx
+    from aiter.ops.flydsl.kernels import pa_decode_kernel as pk
+    from aiter.ops.flydsl.kernels.tensor_shim import (
+        _run_compiled,
+        current_stream_arg,
+        ptr_arg,
+        torch_to_fx_dtype,
+    )
+    from aiter.ops.triton.gluon.pa_decode_gluon import get_recommended_splits
+
+    from atom.model_ops.base_attention import (
+        _flydsl_plan_scratch,
+        _flydsl_prepare_explicit_plan,
+    )
+    from atom.model_ops.minimax_m3.sparse_attn import ASM_PAGE_SIZE
+
+    k = _kernel("prepa")
+    m, dev = x.shape[0], x.device
+    k16, v16, ks16, vs16 = cache
+    cos = attn.rotary_emb.cos_cache.reshape(-1, 32)
+    sin = attn.rotary_emb.sin_cache.reshape(-1, 32)
+    table, lengths = md.dspark_bt16_rows, md.dspark_ctx_rows
+    window, slots = attn.sliding_window, md.slot_mapping
+    cus = torch.cuda.get_device_properties(dev).multi_processor_count
+    if not (
+        window
+        and md.max_seqlen_q == m  # one request's block
+        and k.grid(m) <= cus
+        and cos.dtype in (torch.float32, torch.bfloat16)
+        and positions.dtype == slots.dtype == torch.int64
+        and table.shape[0] == lengths.shape[0] == m
+        and table.dtype == lengths.dtype == torch.int32
+        and table.is_contiguous()
+        and table.shape[1] * ASM_PAGE_SIZE
+        > 4096  # else aiter splits rows into fixed steps
+    ):
+        return None
+    out = torch.empty((m, 16, 128), dtype=torch.bfloat16, device=dev)
+    # `sparse_pa_per_row` and `run_pa_decode`'s plan and scratch of the same rows
+    parts = get_recommended_splits(
+        m, 1, max_context_length=window + ASM_PAGE_SIZE + int(md.max_seqlen_q)
+    )
+    bound = int(table.shape[1]) * ASM_PAGE_SIZE
+    plan = _flydsl_prepare_explicit_plan(
+        q=out,
+        k_cache=k16,
+        context_lens=lengths,
+        num_seqs=m,
+        query_length=1,
+        plan_partition_cap=parts,
+        context_bound=bound,
+        existing_plan=None,
+        plan_step_owner=md,
+    )
+    psum, pmax, pout = _flydsl_plan_scratch(plan, 1, 16, 128, out.dtype, dev)
+    # aiter's choice of the cluster merge (`pa_decode`): a cluster of 16 a row
+    most = min(plan.max_partitions, plan.capacity, -(-bound // 256))
+    if not (
+        most >= k.PARTS
+        and plan.capacity != m
+        and m * k.PARTS <= max(plan.capacity, 2 * cus)
+        and m <= cus * 15 // 16
+    ):
+        return None
+    tile = pk.gfx1250_tile_traits(
+        head_dim=128, query_group_size=16, block_size=16, num_seqs=m, num_kv_heads=1, num_compute_units=cus,
+        num_partitions=plan.max_partitions, softmax_scale=attn.scaling, query_dtype=out.dtype, kv_dtype=k16.dtype,
+        per_token_kv=True, query_length=1, trans_v=True, work_capacity=plan.capacity, max_context_length=bound,
+        sliding_window=0, direct_output=False, cluster_merge=k.PARTS, cluster_seqs=1, cluster_steps=False,
+    )  # fmt: skip
+    if not k.fits(tile):
+        return None
+    st = _prepa_state.get(dev.index)
+    if st is None:
+        if torch.cuda.is_current_stream_capturing():
+            return None  # first seen inside a capture: two launches this time
+        # the call counts and the words' tags are never reset: zeroed once
+        st = (
+            m,
+            torch.zeros(k.EPOCH + k.grid(m), dtype=torch.int32, device=dev),
+            torch.zeros(k.mail_words(m), dtype=torch.int32, device=dev),
+            torch.zeros(_kernel("pre").PART_BYTES, dtype=torch.uint8, device=dev),
+        )
+        _prepa_state[dev.index] = st
+    if st[0] != m:
+        return None  # another grid would leave the workgroups' call counts apart
+    w = attn.qkv_proj
+    u8 = lambda t: t.view(torch.uint8)
+    fxt = torch_to_fx_dtype
+    i32 = lambda t: ptr_arg(t, fx.Int32)
+    f32 = lambda t: ptr_arg(t, fx.Float32)
+    bf = int(cos.dtype == torch.bfloat16)
+    exe = k.build(tile, m, int(window), bf)
+    _run_compiled(
+        exe,
+        ptr_arg(x), ptr_arg(u8(x_scale)), ptr_arg(w.weight), ptr_arg(u8(w.weight_scale)),
+        ptr_arg(attn.q_norm.weight), ptr_arg(attn.k_norm.weight), ptr_arg(cos), ptr_arg(sin),
+        ptr_arg(positions), ptr_arg(slots), ptr_arg(k16, fxt(k16.dtype)), ptr_arg(v16, fxt(v16.dtype)),
+        f32(ks16), f32(vs16), ptr_arg(st[3]), i32(st[1]), ptr_arg(st[2]), i32(lengths), i32(table),
+        f32(pmax), f32(psum), ptr_arg(pout, fxt(pout.dtype)), i32(plan.reduce_info), ptr_arg(out, fxt(out.dtype)),
+        int(x.stride(0)), int(cos.stride(0)), int(table.shape[1]), 16, 16, 2048, 128, int(plan.capacity),
+        float(attn.q_norm.variance_epsilon), current_stream_arg(),
+        specialization_key=("dspark_draft_prepa", dev.index, tile, m, int(window), bf),
+    )  # fmt: skip
+    return out.view(m, -1)
+
+
 def pre_launch(attn, x, x_scale, positions, slots, cache):
     """q bf16 [rows, 16, 128] (normed, roped); the block's K / V rows written into ``cache``. None: production."""
     import flydsl.expr as fx
@@ -310,11 +428,175 @@ def post_launch(attn_out, o_proj, mlp, residual, post_norm, next_norm, fp8_out: 
     return out, out_scale, res_out
 
 
+_layer_state: dict = (
+    {}
+)  # device index -> (the layer module's State, SwiGLU / eps it was built for) or None
+
+
+def layer_launch(attn_out, o_proj, mlp, residual, post_norm, next_norm, fp8_out: bool):
+    """ATOM_DSPARK_DRAFT_LAYER: the bf16 attention output's MXFP8 quantize, o_proj -> all-reduce + residual +
+    ``post_norm`` -> the MLP -> all-reduce + residual + ``next_norm`` as one resident launch, their bytes. Returns
+    (out, out_scale | None, residual_out), or None (the caller runs the separate launches).
+    """
+    if not envs.ATOM_DSPARK_DRAFT_LAYER or not ext_kernels.registered(
+        "dspark_draft.layer"
+    ):
+        return None
+    k = _kernel("layer")
+    dev = attn_out.device
+    build = (
+        float(mlp.swiglu_alpha),
+        float(mlp.swiglu_beta),
+        float(mlp.swiglu_limit),
+        float(next_norm.variance_epsilon),
+    )
+    if (
+        attn_out.shape != (k.M, k.KO)
+        or attn_out.dtype != torch.bfloat16
+        or not attn_out.is_contiguous()
+        or float(post_norm.variance_epsilon) != build[3]
+    ):
+        return None
+    if dev.index not in _layer_state:
+        if torch.cuda.is_current_stream_capturing():
+            return None  # first seen inside a capture: the separate launches this time
+        st = k.State(dev, _k5_info(), sw=build[:3], eps=build[3])
+        for bf16 in (False, True):  # both builds, ahead of any capture
+            st.run([0] * len(k.FIELDS), bf16, check_only=True)
+        _layer_state[dev.index] = (st, build)
+    st, built = _layer_state[dev.index]
+    if built != build:
+        return None
+    m = k.M
+    x = torch.empty((m, HIDDEN), dtype=torch.float8_e4m3fn, device=dev)
+    xs = torch.empty((m, HIDDEN // 32), dtype=torch.float8_e8m0fnu, device=dev)
+    out, out_scale = torch.empty((m, HIDDEN), dtype=torch.bfloat16, device=dev), None
+    if fp8_out:
+        out, out_scale = torch.empty_like(x), torch.empty_like(xs)
+    residual = residual.contiguous()
+    res_mid, res_out = torch.empty_like(residual), torch.empty_like(residual)
+    w0, w1, w2 = o_proj, mlp.gate_up_proj, mlp.down_proj
+    # k.FIELDS; the last two are the offline test's
+    tensors = (
+        w0.weight, w0.weight_scale, w1.weight, w1.weight_scale, w2.weight, w2.weight_scale,
+        post_norm.weight, next_norm.weight, attn_out, residual, res_mid, res_out,
+        x, out, xs, out_scale if fp8_out else xs,
+    )  # fmt: skip
+    st.run([t.data_ptr() for t in tensors] + [0, 0], not fp8_out)
+    return out, out_scale, res_out
+
+
+_block_seen: set = set()  # logged once: (device, inside a capture)
+_block_counts: dict = {}  # State -> the launch count last logged
+_block_old: list = (
+    []
+)  # States a rebuild outside a capture left: graphs may still hold their buffers
+_block_state: dict = (
+    {}
+)  # device index -> (the block module's State, the addresses and constants it was built for)
+
+
+def block_launch(layers, normed, pos, final_norm):
+    """ATOM_DSPARK_DRAFT_BLOCK: every layer of one request's block in one resident launch: the final norm's bf16 output
+    [rows, hidden], or None (the per-layer launches). ``normed``: the first layer's (MXFP8 input, scales, residual).
+    The sums run in another order than the per-layer launches', so last bits differ; every rank gets the same bytes.
+    """
+    from atom.utils.forward_context import get_forward_context
+
+    if not envs.ATOM_DSPARK_DRAFT_BLOCK or not ext_kernels.registered(
+        "dspark_draft.block"
+    ):
+        return None
+    k = _kernel("block")
+    md = get_forward_context().attn_metadata
+    x, xs, res = normed
+    m, dev = x.shape[0], x.device
+    caches = [l.self_attn._bound_cache() for l in layers]
+    if m != k.M or xs is None or md.max_seqlen_q != m or any(c is None for c in caches):
+        return None  # another block size, or the warmup pass ahead of the K/V pool
+    if not all(usable(l, m, c) for l, c in zip(layers, caches)):
+        raise RuntimeError(
+            "ATOM_DSPARK_DRAFT_BLOCK: the draft launches do not serve this draft (dspark_draft_mono.usable)"
+        )
+    bt, ctx, slots = md.dspark_bt16_rows, md.dspark_ctx_rows, md.slot_mapping
+    a0 = layers[0].self_attn
+    norms = [l.input_layernorm for l in layers[1:]] + [final_norm]
+    eps = {
+        float(n.variance_epsilon)
+        for l in layers
+        for n in (l.self_attn.q_norm, l.self_attn.k_norm, l.post_attention_layernorm)
+    }
+    eps |= {float(n.variance_epsilon) for n in norms}
+    sw = {
+        (float(l.mlp.swiglu_alpha), float(l.mlp.swiglu_beta), float(l.mlp.swiglu_limit))
+        for l in layers
+    }
+    cs = a0.rotary_emb.cos_cache.dtype
+    ok = (
+        len(eps) == len(sw) == 1
+        and cs in (torch.float32, torch.bfloat16)
+        and all(l.self_attn.sliding_window and l.self_attn.sliding_window + 16 + m <= k.N_CH * k.KC for l in layers)
+        and all(l.self_attn.scaling == a0.scaling and l.self_attn.rotary_emb.cos_cache.dtype == cs for l in layers)
+        and tuple(x.shape) == (m, HIDDEN) and tuple(xs.shape) == (m, HIDDEN // 32) and tuple(res.shape) == (m, HIDDEN)
+        and res.dtype == torch.bfloat16 and pos.dtype == slots.dtype == torch.int64 and pos.numel() == slots.numel() == m
+        and bt.shape[0] == ctx.shape[0] == m and bt.dtype == ctx.dtype == torch.int32
+        and all(t.is_contiguous() for t in (x, xs, res, pos, slots, bt, ctx))
+    )  # fmt: skip
+    if not ok:
+        raise RuntimeError(
+            "ATOM_DSPARK_DRAFT_BLOCK: this draft's shapes, dtypes or constants are not the block kernel's"
+        )
+    tables = []
+    for l, n1, c in zip(layers, norms, caches):
+        a, p = l.self_attn, l.mlp
+        ts = (a.qkv_proj.weight, a.qkv_proj.weight_scale, a.o_proj.weight, a.o_proj.weight_scale, p.gate_up_proj.weight,
+              p.gate_up_proj.weight_scale, p.down_proj.weight, p.down_proj.weight_scale, l.post_attention_layernorm.weight, n1.weight,
+              a.q_norm.weight, a.k_norm.weight, a.rotary_emb.cos_cache, a.rotary_emb.sin_cache, *c)  # fmt: skip
+        tables.append({f: t.data_ptr() for f, t in zip(k.FIELDS[:18], ts, strict=True)})
+    key = (tables, eps, sw, float(a0.scaling), cs)
+    have = _block_state.get(dev.index)
+    if have is None or have[1] != key:
+        if torch.cuda.is_current_stream_capturing():
+            if have is None:
+                logger.warning(
+                    "DSpark draft block: first seen inside a capture, this graph keeps the per-layer launches"
+                )
+                return None
+            raise RuntimeError(
+                "DSpark draft block: weights or caches moved since the launch was built"
+            )
+        if have is not None:
+            _block_old.append(have)
+        st = k.State(
+            dev,
+            _k5_info(),
+            tables,
+            sw=next(iter(sw)),
+            eps=next(iter(eps)),
+            scale=float(a0.scaling),
+            cs_bf16=cs == torch.bfloat16,
+        )
+        have = _block_state[dev.index] = (st, key)
+        logger.info(
+            "DSpark draft block: %d layers x %d rows in one launch", len(layers), m
+        )
+    out = torch.empty((m, HIDDEN), dtype=torch.bfloat16, device=dev)
+    args = dict(x=x, xs=xs, res=res, pos=pos, slot=slots, bt=bt, ctx=ctx, out=out)
+    have[0].run({n: t.data_ptr() for n, t in args.items()}, int(bt.shape[1]))
+    seen = (dev.index, torch.cuda.is_current_stream_capturing())
+    if seen not in _block_seen:
+        _block_seen.add(seen)
+        logger.info(
+            "DSpark draft block: launched on cuda:%s, inside a capture %s", *seen
+        )
+    return out
+
+
 def poll_errors(every: int = 512) -> None:
     """Report a bounded wait that gave up (read every ``every`` calls: a sync)."""
     global _calls
     _calls += 1
-    if _calls % every or not _state:
+    if _calls % every or not (_state or _block_state):
         return
     pa = _kernel("pa")
     k = _kernel("post")
@@ -325,6 +607,19 @@ def poll_errors(every: int = 512) -> None:
         for blk in range(post_ctl.shape[0]):
             _report(post_ctl[blk, k.ERR : k.ERR + 1])
         _report(st[4][4 * pa.ERR : 4 * pa.ERR + 4].view(torch.int32))
+    for st, _ in _layer_state.values():
+        _report(st.ctl[:1])
+    for st, _ in _block_state.values():
+        for w in range(3):
+            _report(st.ctl[st.err + w : st.err + w + 1])
+        n = int(st.ctl[0].item())  # the launches so far, counted by the kernel (EPOCH)
+        if n >= 2 * _block_counts.get(id(st), 0) + 1:
+            _block_counts[id(st)] = n
+            logger.info(
+                "DSpark draft block: %d launches so far (counted by the kernel)", n
+            )
+    for st in _prepa_state.values():
+        _report(st[1][:1])
 
 
 def _report(err) -> None:

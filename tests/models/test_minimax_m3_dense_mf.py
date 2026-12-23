@@ -70,6 +70,9 @@ def env(monkeypatch):
         _fast_oproj_resolved=lambda o_proj: True,
         _linear_consumes_per_token_fp8=lambda lin: state["pt"],
         _linear_consumes_mxfp8=lambda lin: state["mx"],
+        _fused_ar_rms_quant=lambda lin, mxfp8: (
+            ("per_token", None) if state["pt"] else ("per_1x32", torch.float8_e4m3fn) if mxfp8 else None
+        ),
         _o_proj_mxfp8=lambda o_proj, x, s: calls.append(("o_proj",)) or torch.ones(x.shape[0], 6144),
     )
 
@@ -80,10 +83,13 @@ def env(monkeypatch):
 
         return f
 
+    def ar_quant(h, residual, norm, quant_type, quant_dtype):
+        calls.append(("ar_mxfp8" if quant_type == "per_1x32" else "ar_fp8",))
+        return h, "scale", residual
+
     ln = types.SimpleNamespace(
         fused_allreduce_gemma_rms_norm=ar("ar", False),
-        fused_allreduce_gemma_rms_norm_mxfp8_quant=ar("ar_mxfp8", True),
-        fused_allreduce_gemma_rms_norm_quant=ar("ar_fp8", True),
+        fused_allreduce_gemma_rms_norm_quant=ar_quant,
         sp_fused_allreduce_gemma_rms_norm=ar("sp_ar", False),
         sp_fused_allreduce_gemma_rms_norm_mxfp8_quant=ar("sp_ar_mxfp8", True),
     )
@@ -99,7 +105,7 @@ def env(monkeypatch):
     monkeypatch.setitem(sys.modules, "atom.models.minimax_m3.model", m3)
     monkeypatch.setitem(sys.modules, "atom.model_ops.layernorm", ln)
     monkeypatch.setitem(
-        sys.modules, "atom.utils.envs", types.SimpleNamespace(ATOM_MINIMAX_M3_GLUON_AR_MXFP8=True)
+        sys.modules, "atom.utils.envs", types.SimpleNamespace(ATOM_M3_DMF_AR2=False)
     )
     import atom.models.minimax_m3 as pkg
     import atom.utils as utils_pkg
@@ -117,7 +123,8 @@ def env(monkeypatch):
                                             "ar2_missed": 0})
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: state["capturing"])
     mlp = _Mlp(calls)
-    layer = _Layer()
+    layer = fake.layer = _Layer()  # the seam's reference is weak
+    layer.state = state
     layer.self_attn = types.SimpleNamespace(
         layer_num=1, o_proj=types.SimpleNamespace(weight=torch.zeros(6144, 2048), weight_scale=None)
     )
@@ -130,7 +137,9 @@ def env(monkeypatch):
 
 
 class _Layer:  # weakly referenced, as an nn.Module is
-    pass
+    @property
+    def post_attention_ar_mxfp8(self):  # decided when the layer is built
+        return self.state["mx"]
 
 
 def _op(rows=8, mode=0):

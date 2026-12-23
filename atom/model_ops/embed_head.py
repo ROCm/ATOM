@@ -162,11 +162,25 @@ class VocabParallelEmbedding(nn.Module):
             torch.empty(self.num_embeddings_per_partition, embedding_dim),
         )
         self.weight.weight_loader = self.weight_loader
+        # ATOM_M3_EMBED_FULL: the whole table on every rank beside the shard (the shard stays the
+        # LM head's / the checkpoint's view): the lookup is local, no all-reduce.
+        if envs.ATOM_M3_EMBED_FULL and self.tp_size > 1:
+            self.register_buffer(
+                "full_weight",
+                torch.empty(num_embeddings, embedding_dim),
+                persistent=False,
+            )
+        else:
+            self.full_weight = None
 
     def weight_loader(self, param: nn.Parameter, loaded_weight: torch.Tensor):
         param_data = param.data
         shard_size = param_data.size(0)
         start_idx = self.tp_rank * shard_size
+        if self.full_weight is not None:
+            assert self.full_weight.size() == loaded_weight.size()
+            # + 0.0: the all-reduce this replaces adds the other ranks' zeros (-0.0 -> +0.0)
+            self.full_weight.copy_(loaded_weight).add_(0.0)
         loaded_weight = loaded_weight.narrow(0, start_idx, shard_size)
         assert param_data.size() == loaded_weight.size()
         param_data.copy_(loaded_weight)
@@ -174,7 +188,9 @@ class VocabParallelEmbedding(nn.Module):
     @mark_trace
     def forward(self, x: torch.Tensor):
         # Torch compile will make logical_and, mask, embedding in a fused triton kernel, but make accuracy issue in MTP.
-        if self.tp_size > 1:
+        if self.full_weight is not None:
+            y = replicated_embedding(x, self.full_weight)
+        elif self.tp_size > 1:
             y = masked_embedding(
                 x, self.weight, self.vocab_start_idx, self.vocab_end_idx
             )

@@ -249,6 +249,8 @@ class DSparkProposer(Drafter):
             ids = torch.zeros(running_bs, dtype=torch.int32, device=self.device)
             positions = torch.zeros(1, dtype=torch.int64, device=self.device)
             stage = (ids, positions, ids, anchor_ids)
+            if hasattr(self.model, "prepare_block_input"):
+                self.model.prepare_block_input(anchor_ids, self.draft_tokens_per_seq)
         self._build_paged_block_metadata(
             fc,
             fc.attn_metadata,
@@ -1487,6 +1489,18 @@ class DSparkProposer(Drafter):
         in_table = page_idx < block_tables.shape[1]
         return page_idx.clamp_(max=block_tables.shape[1] - 1), in_table
 
+    def late_join(self, running_bs: int) -> bool:
+        """Whether `_propose_with_draft` itself waits for the forked context K/V write (`join_context`, the runner's),
+        behind the block's metadata and first launch, which read none of it."""
+        return (
+            envs.ATOM_DSPARK_LATE_JOIN
+            and running_bs == 1
+            and self._with_draft
+            and self._fused_block(get_forward_context())
+        )
+
+    join_context = staticmethod(lambda: None)
+
     def _propose_with_draft(
         self,
         pass_: DraftGraph,  # `_block_pass`'s choice for this step
@@ -1537,6 +1551,10 @@ class DSparkProposer(Drafter):
         )
 
         # ---- 3. Block pass + Markov sampling ---------------------------------
+        if stage is not None and hasattr(self.model, "prepare_block_input"):
+            self.model.prepare_block_input(staged["anchor_ids"], T)
+        # ATOM_DSPARK_LATE_JOIN: the block reads the context K/V (and writes over its rejected rows) from here on
+        self.join_context()
         label = pass_.label(scheduled_bs, running_bs)
         with record_function(f"propose_dspark[{label} T={T}]"):
             draft_token_ids, confidence = pass_.run(running_bs, **staged)
