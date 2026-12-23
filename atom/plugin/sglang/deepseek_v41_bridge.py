@@ -339,25 +339,12 @@ def _radix_refusals(memory, schedule) -> tuple:
     )
 
 
-def _sglang_dp_attention_on(parallel: Any) -> bool:
-    """True when SGLang runs attention-DP paths this bridge cannot serve.
-
-    0.5.x: ``enable_dp_attention``. 1.0.0: ``attn_dp_size > 1``, or
-    ``attn_dp_enabled`` (also true for elastic EP scale joiners whose own
-    ``attn_dp_size`` stays 1 while ``require_mlp_tp_gather`` still gathers).
-    """
-    if bool(getattr(parallel, "enable_dp_attention", False)):
-        return True
-    if int(getattr(parallel, "attn_dp_size", 1) or 1) > 1:
-        return True
-    return bool(getattr(parallel, "attn_dp_enabled", False))
-
-
 def refuse_unsupported_sglang_features() -> None:
     """Fail before weights load on SGLang features this bridge cannot serve."""
     from sglang.srt import runtime_context as sglang_config
     from sglang.srt.environ import envs as sglang_envs
 
+    from atom.plugin.config import _sglang_enable_dp_attention
     from atom.utils import envs as atom_envs
 
     memory = sglang_config.get_memory()
@@ -398,7 +385,7 @@ def refuse_unsupported_sglang_features() -> None:
         ("PD disaggregation", str(disagg.disaggregation_mode) != "null"),
         # 0.5.x: parallel.enable_dp_attention; 1.0.0: attn_dp_size (>1) /
         # attn_dp_enabled (also true for EP scale joiners).
-        ("DP attention", _sglang_dp_attention_on(parallel)),
+        ("DP attention", _sglang_enable_dp_attention(parallel)),
         # Either makes SGLang gather attention inputs across attention-TP
         # ranks (`require_attn_tp_gather`), which the ATOM model does not
         # read, and round its decode-graph buckets up to the attention-TP

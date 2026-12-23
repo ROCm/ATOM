@@ -37,9 +37,15 @@ def _sglang_enable_dp_attention(server_args: Any) -> bool:
     Through 0.5.23 this was ``ServerArgs.enable_dp_attention``. On 1.0.0 the
     field was removed; the width lives on ``attn_dp_size`` (and
     ``resolved_dict`` still exposes the old name as ``attn_dp_size > 1``).
+    ``attn_dp_enabled`` is also true for elastic EP scale joiners whose own
+    ``attn_dp_size`` stays 1 while gather paths still run.
     """
-    if hasattr(server_args, "enable_dp_attention"):
-        return bool(server_args.enable_dp_attention)
+    if bool(getattr(server_args, "attn_dp_enabled", False)):
+        return True
+    if hasattr(server_args, "enable_dp_attention") and bool(
+        server_args.enable_dp_attention
+    ):
+        return True
     try:
         from sglang.srt.server_args import resolving_view
 

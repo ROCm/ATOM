@@ -20,3 +20,10 @@ def test_sglang_enable_dp_attention_reads_attn_dp_size():
     # Legacy field still wins when present.
     legacy = SimpleNamespace(enable_dp_attention=True, attn_dp_size=1)
     assert plugin_config._sglang_enable_dp_attention(legacy) is True
+    # Scale joiner: attn_dp_enabled with attn_dp_size still 1.
+    assert (
+        plugin_config._sglang_enable_dp_attention(
+            SimpleNamespace(attn_dp_enabled=True, attn_dp_size=1)
+        )
+        is True
+    )
