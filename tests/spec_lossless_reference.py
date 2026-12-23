@@ -18,6 +18,8 @@ guards.
 from typing import NamedTuple
 
 import torch
+from philox_reference import philox
+from philox_reference import uniform_of_word as _unit
 from sharded_logits import all2all_logits, peer_logits
 
 from atom.model_ops.spec_sampling.draft.dspark_markov_sample import (
@@ -548,15 +550,7 @@ def tied_logits(num_tokens, vocab_size, low, high):
     return logits
 
 
-# Triton's Philox4x32-10 (`triton.language.random.philox_impl`): the round
-# multipliers, and the constants the key advances by after each round.
-_PHILOX_ROUND = (0xD2511F53, 0xCD9E8D57)
-_PHILOX_BUMP = (0x9E3779B9, 0xBB67AE85)
-_PHILOX_ROUNDS = 10
 _U32 = 0xFFFFFFFF
-# `uint_to_uniform_float`'s scale for a 32-bit word, applied in fp32 (the
-# draft's `tl.rand`).
-_RAND_SCALE = 4.6566127342e-10
 
 # A decision of the verify is compared only where it clears its threshold by
 # this much: the verify's p is fp32 (GPU exp2, 1/Z summed in its own order),
@@ -567,38 +561,6 @@ _RAND_SCALE = 4.6566127342e-10
 _P_RTOL = 1e-5
 _MASS_ATOL = 2**-20
 _CUM_RTOL = 2**-20
-
-
-def _mul_hi_lo(a, b):
-    """``(hi, lo)`` 32-bit words of ``a * b``: ``a`` an int64 tensor of uint32
-    words, ``b`` a uint32 constant, multiplied by the 16-bit halves of ``b`` so
-    no product leaves int64."""
-    low = a * (b & 0xFFFF)
-    high = a * (b >> 16) + (low >> 16)
-    return high >> 16, ((high & 0xFFFF) << 16) | (low & 0xFFFF)
-
-
-def philox(counter, key):
-    """Philox4x32-10 as Triton runs it: four counter and two key words, int64
-    tensors holding uint32 values; the four output words."""
-    c0, c1, c2, c3 = counter
-    k0, k1 = key
-    a, b = _PHILOX_ROUND
-    for _ in range(_PHILOX_ROUNDS):
-        hi_a, lo_a = _mul_hi_lo(c0, a)
-        hi_b, lo_b = _mul_hi_lo(c2, b)
-        c0, c1, c2, c3 = hi_b ^ c1 ^ k0, lo_b, hi_a ^ c3 ^ k1, lo_a
-        k0 = (k0 + _PHILOX_BUMP[0]) & _U32
-        k1 = (k1 + _PHILOX_BUMP[1]) & _U32
-    return c0, c1, c2, c3
-
-
-def _unit(word):
-    """A Philox word as `tl.rand` reads it: as int32, complemented if
-    negative, scaled in fp32."""
-    word = torch.where(word >= 1 << 31, _U32 - word, word)
-    scale = torch.tensor(_RAND_SCALE, dtype=torch.float32, device=word.device)
-    return word.to(torch.int32).float() * scale
 
 
 def philox_uniform(seed: int, offsets: torch.Tensor):
