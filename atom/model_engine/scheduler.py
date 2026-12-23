@@ -2182,11 +2182,10 @@ class Scheduler:
 
     def _spends_bypass(self, seq: Sequence) -> bool:
         """Whether Phase 2 spends the lookup bypass bound on reaching `seq`
-        once a head waits among `prefix_waiters` (a waiter parked on a tier
-        lookup or a shared-prefix copy, or a walked-past blocked head): every
-        waiting entry, admittable or not,
-        except an early load still loading. The probes charge by the same
-        rule (`_can_admit_head_prefill`, `_probe_local_prefill_work`)."""
+        once a request waits in `prefix_waiters` that `early_waiting` does not
+        count: every waiting entry, admittable or not, except an early load
+        still loading. The probes charge by the same rule
+        (`_can_admit_head_prefill`, `_probe_local_prefill_work`)."""
         return not (seq.id in self._early_load.entries and self._still_loading(seq))
 
     def _blocked_head_skippable(self, seq: Sequence, now: float) -> bool:
@@ -2204,10 +2203,9 @@ class Scheduler:
         return walk is not None and walk.walk_past(seq.id, time.monotonic())
 
     def _prefix_bypass_limit(self) -> int:
-        """How many heads Phase 2 walks past while one is parked: behind a
-        waiter parked on a tier lookup or a shared-prefix copy, or a
-        walked-past blocked head, and, on a held P/D
-        decode tick, the local prefills it passes to reach receives. The
+        """How many heads Phase 2 walks past once a request waits in
+        `prefix_waiters` that `early_waiting` does not count, and, on a held
+        P/D decode tick, the local prefills it passes to reach receives. The
         prefillable-work probes must reach as far as Phase 2 does."""
         return min(16, self.max_num_seqs)
 
@@ -2216,7 +2214,8 @@ class Scheduler:
         its prefix is still copying in from another rank's pool
         (`shared_prefix_pending`; asking starts that copy, as Phase 2 would),
         or its tier lookup is in flight (`_head_waits_on_tier_lookup`). Both
-        probes ask it, so a park one sees the other sees too."""
+        probes ask it (the local one only past a walk), so a kind of park
+        added here reaches both."""
         return self.block_manager.shared_prefix_pending(
             seq
         ) or self._head_waits_on_tier_lookup(seq)
@@ -3280,11 +3279,10 @@ class Scheduler:
             and num_batched_tokens < prefill_budget
             and self._tick_cost < self._tick_cost_limit
         ):
-            # A waiter parked on a tier lookup or a shared-prefix copy, or a
-            # walked-past blocked head, is parked, so each further
-            # head spends the bypass budget -- except an early load in flight,
-            # which is walked past for free (`_spends_bypass`, which the
-            # probes charge by too).
+            # Once a request waits in `prefix_waiters` that `early_waiting`
+            # does not count, each further head spends the bypass budget --
+            # except an early load in flight, which is walked past for free
+            # (`_spends_bypass`, which the probes charge by too).
             parked = len(prefix_waiters) > early_waiting
             charged_at_head = parked and self._spends_bypass(self.waiting[0])
             if charged_at_head:
