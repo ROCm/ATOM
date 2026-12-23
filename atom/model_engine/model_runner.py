@@ -60,7 +60,10 @@ from atom.kv_transfer.disaggregation import (
     KVConnectorOutput,
     kv_config_has_producer,
 )
-from atom.kv_transfer.disaggregation.factory import warn_unsized_state_transfer_slots
+from atom.kv_transfer.disaggregation.factory import (
+    pd_park_ahead,
+    warn_unsized_state_transfer_slots,
+)
 from atom.metrics.gpu import GPUForwardMetrics, record_gpu_forward
 from atom.model_engine.capabilities import dp_lockstep, forward_dp_size
 from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
@@ -2603,13 +2606,16 @@ class ModelRunner:
         # resets allocator peaks. Mixed workspace does not belong to graph pools.
         cudagraph_overhead = self._estimate_cudagraph_overhead()
         specs = self._sub_pool_specs()
+        # Every request holding per-request state: the receives parked past
+        # `max_num_seqs` own a slot from their allocation on.
+        state_requests = config.max_num_seqs + pd_park_ahead(config)
         if config.enable_mixed_prefill_decode:
             torch.set_default_device(None)
             old_plan = self.pool_plan
             old_state = self.state_runtime
             try:
                 # Geometry only; the profiler backs a bounded scratch pool.
-                self.pool_plan = plan_pools(specs, total, config.max_num_seqs)
+                self.pool_plan = plan_pools(specs, total, state_requests)
                 self.state_runtime = self._state_runtime_for_plan(self.pool_plan)
                 mixed_peak, mixed_non_torch = profile_mixed_memory(self)
             finally:
@@ -2670,7 +2676,7 @@ class ModelRunner:
         # publishes the counts, then every consumer looks up the class it
         # declared itself.
         try:
-            plan = plan_pools(specs, available_for_kv, config.max_num_seqs)
+            plan = plan_pools(specs, available_for_kv, state_requests)
         except InsufficientPoolBudget as exc:
             # Minimum gpu_memory_utilization that makes the budget just cover the
             # per-request pools. Rounded UP to the next 0.01 so the printed value
@@ -2686,6 +2692,8 @@ class ModelRunner:
                 f"({available_for_kv / (1 << 30):.2f}GB) at "
                 f"--gpu-memory-utilization {config.gpu_memory_utilization:.2f}."
             )
+            ahead = state_requests - config.max_num_seqs
+            ahead_note = f", plus ATOM_PD_PARK_AHEAD {ahead}" if ahead else ""
             if (
                 available_for_kv_budget > free_for_kv
                 or free_for_kv <= exc.reserved_bytes
@@ -2702,20 +2710,20 @@ class ModelRunner:
                     f" Only {free / (1 << 30):.2f}GB is physically free on the GPU "
                     f"({connector_note}other processes may be holding memory); "
                     f"raising --gpu-memory-utilization will NOT help. Free GPU memory "
-                    f"or reduce --max-num-seqs (currently {config.max_num_seqs})."
+                    f"or reduce --max-num-seqs (currently {config.max_num_seqs}{ahead_note})."
                 )
             elif min_util_hint <= 1.0:
                 fix_msg = (
                     f" Set --gpu-memory-utilization >= {min_util_hint:.2f} "
                     f"(this only zeroes out the deficit; use a higher value for "
                     f"actual KV capacity) or reduce --max-num-seqs "
-                    f"(currently {config.max_num_seqs})."
+                    f"(currently {config.max_num_seqs}{ahead_note})."
                 )
             else:
                 fix_msg = (
                     f" Even --gpu-memory-utilization 1.0 is insufficient "
                     f"(would need {min_util:.2f}); reduce --max-num-seqs "
-                    f"(currently {config.max_num_seqs}) or free GPU memory."
+                    f"(currently {config.max_num_seqs}{ahead_note}) or free GPU memory."
                 )
             raise RuntimeError(base_msg + fix_msg) from exc
 

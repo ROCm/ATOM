@@ -1945,3 +1945,34 @@ def test_the_torch_cap_gets_the_profiled_activation_peak(monkeypatch, runner_mod
     monkeypatch.setenv("ATOM_TORCH_CAP_HEADROOM_GIB", "6")
     runner._cap_torch_allocator(5 << 30)
     assert seen == [(6.0, 12 << 30, 5 << 30)]
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("ahead", [0, 2])
+def test_get_num_blocks_sizes_a_state_slot_for_every_receive_parked_ahead(
+    monkeypatch, runner_module, mixed, ahead
+):
+    """ATOM_PD_PARK_AHEAD: a receive parked past `max_num_seqs` owns a slot."""
+    from atom.model_engine.kv_block import STATE_SLOT_CLASS
+
+    monkeypatch.setenv("ATOM_PD_PARK_AHEAD", str(ahead))
+    counts = []
+    plan_pools = runner_module.plan_pools
+    monkeypatch.setattr(
+        runner_module,
+        "plan_pools",
+        lambda specs, total, n: counts.append(n) or plan_pools(specs, total, n),
+    )
+    runner, _ = _budgeted_runner(
+        monkeypatch,
+        runner_module,
+        paged_state=True,
+        daemon_extra_gib=0,
+        keeps_request_state=False,
+        kv_transfer_config=_CONSUMER,
+        state_transfer_slots=0,
+    )
+    runner.config.enable_mixed_prefill_decode = mixed
+    result = runner.get_num_blocks()
+    assert counts == [runner.config.max_num_seqs + ahead] * (1 + mixed)
+    assert result["pool_entries"][STATE_SLOT_CLASS] == 4 + ahead
