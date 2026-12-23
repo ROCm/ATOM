@@ -1250,6 +1250,7 @@ def cfg():
         tp_refusal=lambda tp=None: None,
         available=lambda: True,
         unavailable_reason=lambda: "",
+        format_widths=lambda kv_fp4: frozenset({6}),
     )
     stub(
         "atom.mono.runtime.deployment",
@@ -1337,6 +1338,17 @@ def test_tp_with_objects_is_served(cfg, monkeypatch):
     monkeypatch.setattr(cfg._abi, "tp_refusal", lambda tp=None: None)
     monkeypatch.setattr(cfg, "device_refusal", lambda: None)
     assert cfg.config_refusal(_deployment(8), None) is None
+
+
+def test_a_kv_format_without_objects_at_the_tp_is_refused(cfg, monkeypatch):
+    """TP8 ships BF16 KV objects only: FP4 KV is refused at load, for the native path, not by the runner at startup."""
+    abi = _rr_abi(monkeypatch, 8, os.path.join(GFX_DIR, "prebuilt"))
+    monkeypatch.setattr(cfg._abi, "format_widths", abi.format_widths)
+    monkeypatch.setattr(cfg, "device_refusal", lambda: None)
+    config = _deployment(8)
+    assert "no step widths for KV fp4" in cfg.config_refusal(config, None)
+    config.kv_cache_dtype = "bf16"
+    assert cfg.config_refusal(config, None) is None
 
 
 @pytest.mark.parametrize("seqs", [1, 16, 64])

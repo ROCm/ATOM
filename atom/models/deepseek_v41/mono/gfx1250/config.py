@@ -165,5 +165,10 @@ def config_refusal(atom_config, dims) -> str | None:
         ]
     )
     why = first_refusal(checks)
+    if why is None:
+        try:  # the TP has objects, but maybe none in this KV format (TP8 has none for FP4)
+            _abi.format_widths(atom_config.kv_cache_dtype == "fp4")
+        except MonoUnsupported as no_widths:
+            return str(no_widths)
     # the device last: the deployment's own refusals name the configuration, this one the hardware it is asked to run on
     return why if why is not None else device_refusal()

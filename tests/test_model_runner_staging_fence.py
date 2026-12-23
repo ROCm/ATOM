@@ -202,6 +202,14 @@ def test_the_model_startup_hook_runs_after_capture_with_the_first_decode_batch()
         method, "attn_metadata_builder", "reset_cache_after_capture"
     )
     assert reset < startup.lineno
+    # what it allocates is not counted as the graphs' memory
+    (measured,) = (
+        node
+        for node in ast.walk(method)
+        if isinstance(node, ast.Assign)
+        and ast.unparse(node.targets[0]) == "_alloc_bytes"
+    )
+    assert measured.lineno < startup.lineno
     # guarded by an override being set and a decode batch having been captured
     guard = next(
         node
