@@ -35,7 +35,8 @@ def test_compact_moves_weights_out_of_segments_with_gaps():
 
     # A pool of its own, so the segments earlier tests left cached can't
     # take these allocations.
-    with torch.cuda.use_mem_pool(torch.cuda.MemPool()):
+    own = torch.cuda.MemPool()
+    with torch.cuda.use_mem_pool(own):
         torch.empty(
             100 << 20, dtype=torch.uint8, device="cuda"
         )  # freed; its segment stays cached
@@ -52,7 +53,7 @@ def test_compact_moves_weights_out_of_segments_with_gaps():
     assert all(torch.equal(views[k].cpu(), expected[k]) for k in views)
     assert kept.untyped_storage().nbytes() == 0  # moved out of the 70 MiB gap
     assert small.untyped_storage().nbytes() > 0  # no gap worth moving it for
-    del views, pool
+    del views, pool, kept, small, own
 
 
 def test_daemon_leaves_out_what_attaching_replaces():
