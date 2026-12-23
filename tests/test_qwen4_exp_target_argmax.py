@@ -391,8 +391,21 @@ def _assert_eagle_source_is_audited(path):
         if isinstance(value, CodeType) and value.co_name == "eagle_sample"
     )
     # Compile-only audit: no dependency module or model code executes.
-    original = FunctionType(code, {"torch": torch}, "eagle_sample", (None, None))
-    original.__kwdefaults__ = {"watermark_state": None, "watermark_full_mask": True}
+    # Globals only need names the specialize gate inspects; the body is not run.
+    original = FunctionType(
+        code,
+        {"torch": torch, "sampling_argmax": torch.argmax},
+        "eagle_sample",
+        (None, None),
+    )
+    original.__kwdefaults__ = {
+        "watermark_state": None,
+        "watermark_full_mask": True,
+        "simulated_acc_len": None,
+        "simulated_acc_len_rng": None,
+        "sparse_bonus_argmax": False,
+        "local_keys": None,
+    }
     assert patch._specialize_eagle_sample(original) is not None
 
 

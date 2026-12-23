@@ -947,10 +947,18 @@ def _patch_sglang_eagle3_draft_extend_compat() -> None:
         next_token_ids,
         mm_input_embeds=None,
         kv_loc_plan=None,
+        iteration_ids=None,
+        **extra,
     ):
+        # 0.5.x: optional kv_loc_plan; 1.0.0: iteration_ids (and drops kv_loc_plan).
         prefill_kwargs = {"mm_input_embeds": mm_input_embeds}
         if "kv_loc_plan" in prefill_params:
             prefill_kwargs["kv_loc_plan"] = kv_loc_plan
+        if "iteration_ids" in prefill_params:
+            prefill_kwargs["iteration_ids"] = iteration_ids
+        for name, value in extra.items():
+            if name in prefill_params:
+                prefill_kwargs[name] = value
         ret = original_draft_extend_for_prefill(
             self,
             batch,
@@ -966,7 +974,9 @@ def _patch_sglang_eagle3_draft_extend_compat() -> None:
         )
         return ret
 
-    def _draft_extend_for_decode(self, batch, batch_result, *, kv_loc_plan=None):
+    def _draft_extend_for_decode(
+        self, batch, batch_result, *, kv_loc_plan=None, iteration_ids=None, **extra
+    ):
         is_eagle3 = bool(
             getattr(
                 getattr(self, "speculative_algorithm", None),
@@ -977,6 +987,11 @@ def _patch_sglang_eagle3_draft_extend_compat() -> None:
         decode_kwargs = {}
         if "kv_loc_plan" in decode_params:
             decode_kwargs["kv_loc_plan"] = kv_loc_plan
+        if "iteration_ids" in decode_params:
+            decode_kwargs["iteration_ids"] = iteration_ids
+        for name, value in extra.items():
+            if name in decode_params:
+                decode_kwargs[name] = value
         if not is_eagle3:
             return original_draft_extend_for_decode(
                 self, batch, batch_result, **decode_kwargs

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""DeepSeek-V4.1 DSpark on the ATOM plugin, SGLang 0.5.23: a sampled verify of
+"""DeepSeek-V4.1 DSpark on the ATOM plugin, SGLang 1.0.0: a sampled verify of
 a greedy draft (``SGLANG_DSPARK_USE_GREEDY_DRAFT=1``) accepts by the target's
 own top-p sample, as native ATOM's DSpark verify does.
 
@@ -45,7 +45,7 @@ runs SGLang's function.
 Shape guard: the source shape of ``accept_draft_tokens`` and of ``_draft_probs``
 (the one-hot draft distribution of a greedy draft) this reads, and of the
 greedy accept rule; where it differs, SGLang's function stays and one line
-logs why. The plugin runs on SGLang 0.5.23 only (`sglang_version_guard` refuses
+logs why. The plugin runs on SGLang 1.0.0 only (`sglang_version_guard` refuses
 any other at launch, before this installs).
 """
 
@@ -72,7 +72,7 @@ _ACCEPT_NEEDLES = (
     "AcceptSampling.execute(",
     "SelectMixedAccept.execute(",
 )
-# SGLang 0.5.23 builds the one-hot draft distribution in ``_draft_probs``, which
+# SGLang 1.0.0 builds the one-hot draft distribution in ``_draft_probs``, which
 # ``accept_draft_tokens`` calls for the sampling accept.
 _DRAFT_PROBS_NEEDLES = (
     "if draft_block.greedy_draft:",
@@ -228,7 +228,7 @@ def make_sample_and_match_accept(original, dspark_accept):
             )
         # Sample-and-match draws from the default CUDA generator
         # (``sample_target_tokens``), same as native ATOM. Do not forward
-        # ``rejection_noise``: on v0.5.23 only ``BlockwiseRejection`` reads it,
+        # ``rejection_noise``: on v1.0.0 only ``BlockwiseRejection`` reads it,
         # and that path requires no top-k and no top-p
         # (``_blockwise_rejection_applies``). This branch runs only with
         # ``need_top_p_sampling``, so upstream would ignore the noise on every

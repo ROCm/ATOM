@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Run DeepSeek-V4.1 (CSA2) on SGLang's plugin path against an ATOM-owned pool.
 
-SGLang 0.5.22 and 0.5.23 rename V4.1 to ``DeepseekV4ForCausalLM`` (``model_type`` stays
+SGLang 0.5.23 and 1.0.0 rename V4.1 to ``DeepseekV4ForCausalLM`` (``model_type`` stays
 ``deepseek_v41``), forces ``page_size=256`` and builds a DSV4 pool.
 
 SGLang owns scheduling, page allocation and sampling; ATOM owns the model and
@@ -43,7 +43,7 @@ schedule):
   tentative step staged outside the graph per replay, its accepted prefix
   committed eagerly after it. Prefill stays eager.
 
-DSpark under the overlap schedule (SGLang 0.5.22 and 0.5.23 ``event_loop_overlap``):
+DSpark under the overlap schedule (SGLang 0.5.23 and 1.0.0 ``event_loop_overlap``):
 
 - Overlap does not split a round. ``DSparkWorkerV2._forward_decode`` runs the
   whole round -- draft block, verify, accept, ``on_publish``, the commit hook,
@@ -382,7 +382,15 @@ def refuse_unsupported_sglang_features() -> None:
         # The ATOM arena is allocated outside SGLang's memory-saver region.
         ("--enable-memory-saver", exec_.features.enable_memory_saver),
         ("PD disaggregation", str(disagg.disaggregation_mode) != "null"),
-        ("DP attention", parallel.enable_dp_attention),
+        # 0.5.x: parallel.enable_dp_attention; 1.0.0: attn_dp_size (>1) /
+        # attn_dp_enabled_of (also true for EP scale joiners).
+        (
+            "DP attention",
+            (
+                bool(getattr(parallel, "enable_dp_attention", False))
+                or int(getattr(parallel, "attn_dp_size", 1) or 1) > 1
+            ),
+        ),
         # Either makes SGLang gather attention inputs across attention-TP
         # ranks (`require_attn_tp_gather`), which the ATOM model does not
         # read, and round its decode-graph buckets up to the attention-TP
@@ -3032,8 +3040,8 @@ def install_deepseek_v41_dspark_commit_patch() -> None:
             commit_lens=commit_lens,
         )
         # ScheduleBatch's own CPU mirror of the request rows (every writer
-        # of the rows sets it, filter/merge keep it in step); SGLang 0.5.22
-        # and 0.5.23 Req has no req_pool_idx of its own (it lives under req.kv).
+        # of the rows sets it, filter/merge keep it in step); SGLang 0.5.23
+        # and 1.0.0 Req has no req_pool_idx of its own (it lives under req.kv).
         commit_deepseek_v41_dspark_verify(
             self.target_worker.model_runner.token_to_kv_pool,
             req_slots=batch.req_pool_indices_cpu.tolist(),

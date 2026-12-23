@@ -238,7 +238,7 @@ def _track_mamba_radix_slots(forward_batch: Any, layer_id: int) -> None:
     if pool is None:
         return
     try:
-        layer_cache = pool.mamba2_layer_cache(layer_id)
+        layer_cache = _mamba2_layer_cache(pool, layer_id)
     except Exception:  # noqa: BLE001
         return
     cache_indices = getattr(fm, "mamba_cache_indices", None)
@@ -394,11 +394,37 @@ class _MambaLayerViews:
 _LAYER_VIEWS: _MambaLayerViews | None = None
 
 
+def _mamba2_layer_cache(pool: Any, layer_id: int) -> Any:
+    """Per-layer mamba cache view on the hybrid req→token pool.
+
+    0.5.x exposed ``HybridReqToTokenPool.mamba2_layer_cache(model_layer_id)``.
+    1.0.0 keeps ``mamba2_layer_cache`` on ``MambaPool`` only, and that helper
+    indexes the dense mamba axis (``mamba_map[layer_id]``), not the model
+    layer id.
+    """
+    cache = getattr(pool, "mamba2_layer_cache", None)
+    if cache is not None:
+        return cache(layer_id)
+    return pool.mamba_pool.mamba2_layer_cache(pool.mamba_map[layer_id])
+
+
+def _mamba2_layer_index(pool: Any, layer_id: int) -> int:
+    """Dense mamba-layer index for ``layer_id``.
+
+    0.5.x: ``mamba2_layer_index`` also held the layer's HiCache transfer wait.
+    1.0.0 dropped that helper; ``mamba_map`` is the layer→dense index and
+    HiCache waits elsewhere when hierarchical cache is on.
+    """
+    index_fn = getattr(pool, "mamba2_layer_index", None)
+    if index_fn is not None:
+        return index_fn(layer_id)
+    return pool.mamba_map[layer_id]
+
+
 def _layer_states(pool: Any, layer_id: int) -> tuple[torch.Tensor, torch.Tensor]:
     """`conv[0]` and `temporal` of `pool.mamba2_layer_cache(layer_id)`."""
     global _LAYER_VIEWS
-    # `mamba2_layer_index` also holds the layer's HiCache transfer wait.
-    index = pool.mamba2_layer_index(layer_id)
+    index = _mamba2_layer_index(pool, layer_id)
     views = _LAYER_VIEWS
     if (
         views is None
@@ -528,7 +554,7 @@ class SGLangGatedDeltaNet(GatedDeltaNet):
         req_to_token_pool = getattr(linear_backend, "req_to_token_pool", None)
         if req_to_token_pool is None:
             raise RuntimeError("ATOM GDN TARGET_VERIFY requires the SGLang mamba pool.")
-        layer_cache = req_to_token_pool.mamba2_layer_cache(self.layer_num)
+        layer_cache = _mamba2_layer_cache(req_to_token_pool, self.layer_num)
         if not hasattr(layer_cache, "intermediate_ssm") or not hasattr(
             layer_cache, "intermediate_conv_window"
         ):

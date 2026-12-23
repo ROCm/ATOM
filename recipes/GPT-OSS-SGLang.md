@@ -5,7 +5,7 @@ It uses SGLang's GPT-OSS implementation: GPT-OSS is not registered as an ATOM
 external model in the plugin's [model registry](../atom/plugin/register.py).
 For the native ATOM server, use the separate [GPT-OSS recipe](GPT-OSS.md).
 
-The backend selection and EP restrictions below follow SGLang `v0.5.23`
+The backend selection and EP restrictions below follow SGLang `v1.0.0`
 (the pin selected by the [release workflow](../.github/workflows/docker-release.yaml)).
 This recipe has not yet been validated with a complete model run; startup,
 graph capture, GSM8K accuracy, and performance remain unverified. The older
@@ -61,7 +61,7 @@ python3 -c 'import torch; print("Torch:", torch.__version__, "HIP:", torch.versi
 Use the SGLang and Triton-kernels versions selected together by the
 [release workflow](../.github/workflows/docker-release.yaml) and
 [base image](../docker/atom_release.dockerfile). If the installed SGLang version
-differs from `v0.5.23`, check the corresponding release's arguments and backend
+differs from `v1.0.0`, check the corresponding release's arguments and backend
 support before treating this as the same configuration. Do not replace just
 one package to reproduce an old import result.
 
@@ -69,7 +69,7 @@ one package to reproduce an old import result.
 
 For the official MXFP4 checkpoint on ROCm, SGLang selects AITER attention and
 its AITER-aware automatic MoE path when `SGLANG_USE_AITER=1`; see the pinned
-[GPT-OSS backend selection](https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/srt/arg_groups/model_overrides/gpt_oss.py).
+[GPT-OSS backend selection](https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/srt/arg_groups/model_overrides/gpt_oss.py).
 Start with that configuration:
 
 ```bash
@@ -98,12 +98,13 @@ configuration, not a tuned performance result. Do not set
 `SGLANG_EXTERNAL_MODEL_PACKAGE=atom.plugin.sglang.models` or `--model-impl atom`
 for this recipe; neither establishes an ATOM GPT-OSS plugin implementation.
 
-### Explicit `triton_kernel` MoE variant
+### Explicit `triton` MoE variant
 
 To test the runner discussed in [#2065](https://github.com/ROCm/ATOM/issues/2065),
 stop the server and replace `--moe-runner-backend auto` with
-`--moe-runner-backend triton_kernel`, keeping `--ep-size 1`.
-[SGLang validates this restriction before startup](https://github.com/sgl-project/sglang/blob/v0.5.23/python/sglang/srt/arg_groups/model_hook.py#L568).
+`--moe-runner-backend triton`, keeping `--ep-size 1`. On SGLang `v1.0.0` the
+former `triton_kernel` choice is just `triton`
+([GPT-OSS override](https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/srt/arg_groups/model_overrides/gpt_oss.py#L104)).
 Adding `--ep-size 8` is rejected even with `--dp-size 8 --enable-dp-attention`.
 This restriction belongs to that explicit runner; the native ATOM DP + EP
 example does not establish EP support for it or for other SGLang MoE backends.

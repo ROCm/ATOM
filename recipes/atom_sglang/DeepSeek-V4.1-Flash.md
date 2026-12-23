@@ -2,7 +2,7 @@
 
 This recipe serves DeepSeek-V4.1-Flash (FP4 PTPC checkpoint) through the ATOM SGLang plugin, without speculative
 decoding or with DSpark (below), with SGLang's radix cache and decode CUDA graphs (SGLang's overlap scheduler stays
-on, its default). The configuration below is TP4 on MI308X with SGLang 0.5.23.
+on, its default). The configuration below is TP4 on MI308X with SGLang 1.0.0.
 
 SGLang keeps the server, scheduler, page allocation and sampling. ATOM owns the model, its weights, the CSA2 KV pool
 (which replaces SGLang's DeepSeek-V4 pool) and the attention kernels; the plugin translates each SGLang batch into
@@ -37,18 +37,18 @@ python3 -m sglang.launch_server \
     --model-loader-extra-config '{"online_quant_config": {"layer_quant_config": {"*.ffn.experts*": "ptpc_fp8"}}}'
 ```
 
-Serving needs the `deepseek-recipe` package: SGLang 0.5.23 imports it for the DeepSeek-V4 / V4.1 chat encoding and
+Serving needs the `deepseek-recipe` package: SGLang 1.0.0 imports it for the DeepSeek-V4 / V4.1 chat encoding and
 pins `deepseek-recipe==0.2.0` in the `runtime_base` extras. The ATOM SGLang images install it, because the image build
 installs the `runtime_common` extras and `runtime_common` includes `sglang[runtime_base]`. If you install SGLang with
 `--no-deps` and skip the extras, run `pip install deepseek-recipe==0.2.0`.
 
 The plugin refuses, before loading weights:
 
-- an SGLang other than 0.5.23 (an exact match on `sglang.__version__`, so `0.5.23.post1` is refused too),
+- an SGLang other than 1.0.0 (an exact match on `sglang.__version__`, so `1.0.0.post1` is refused too),
   before the plugin's DeepSeek-V4.1 rewiring of SGLang: that rewiring has no fallback for another SGLang. The
-  no-speculation recipe above was run on 0.5.23 (GSM8K 3-shot 0.9151 on MI308X). The DSpark patches are written
-  against 0.5.23's source; each one checks the source shape it replaces and degrades to SGLang's own path with one
-  WARNING line when that shape differs;
+  no-speculation recipe above previously measured GSM8K 3-shot 0.9151 on MI308X under the 0.5.23 pin; re-validate
+  on 1.0.0. The DSpark patches are written against 1.0.0's source; each one checks the source shape it replaces
+  and degrades to SGLang's own path with one WARNING line when that shape differs;
 - the FP4PTPC checkpoint without the `--model-loader-extra-config` above;
 - `--chunked-prefill-size -1` (unchunked prefill): SGLang would admit a first prompt whole, past the step size the
   plugin's metadata buffers hold;

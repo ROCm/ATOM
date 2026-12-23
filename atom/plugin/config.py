@@ -31,6 +31,23 @@ def get_sglang_server_args():
     return get_server_args()
 
 
+def _sglang_enable_dp_attention(server_args: Any) -> bool:
+    """Whether SGLang is running attention DP.
+
+    Through 0.5.23 this was ``ServerArgs.enable_dp_attention``. On 1.0.0 the
+    field was removed; the width lives on ``attn_dp_size`` (and
+    ``resolved_dict`` still exposes the old name as ``attn_dp_size > 1``).
+    """
+    if hasattr(server_args, "enable_dp_attention"):
+        return bool(server_args.enable_dp_attention)
+    try:
+        from sglang.srt.server_args import resolving_view
+
+        return int(resolving_view(server_args).attn_dp_size) > 1
+    except Exception:  # noqa: BLE001 - resolving_view / attr layout varies by pin
+        return int(getattr(server_args, "attn_dp_size", 1) or 1) > 1
+
+
 def _get_sglang_tbo_flags(enable_two_batch_overlap: bool) -> tuple[bool, bool]:
     """Translate SGLang's TBO switch and ATOM mode into ATOM config flags."""
     if not enable_two_batch_overlap:
@@ -742,7 +759,7 @@ def _generate_atom_config_from_sglang_config(config: Any):
         tp_size=server_args.tp_size,
         dp_size=server_args.dp_size,
         tp_rank=tp_rank,
-        enable_dp_attention=server_args.enable_dp_attention,
+        enable_dp_attention=_sglang_enable_dp_attention(server_args),
         enable_nsa_prefill_context_parallel=enable_prefill_cp,
         nsa_prefill_cp_mode=prefill_cp_mode,
         attn_cp_size=attn_cp_size,
@@ -786,9 +803,10 @@ def _generate_atom_config_from_sglang_config(config: Any):
     # should be treated as a compatibility/fallback hint rather than a
     # guaranteed representation of the runtime default torch.distributed world
     # rendezvous endpoint.
+    sglang_enable_dp_attention = _sglang_enable_dp_attention(server_args)
     if (
         sglang_dist_init_addr is None
-        and server_args.enable_dp_attention
+        and sglang_enable_dp_attention
         and server_args.nnodes == 1
     ):
         sglang_dist_init_addr = f"127.0.0.1:{server_args.port + ZMQ_TCP_PORT_DELTA}"
@@ -810,7 +828,7 @@ def _generate_atom_config_from_sglang_config(config: Any):
         sglang_load_config=sgl_load_config,
         sglang_enable_torch_compile=server_args.enable_torch_compile,
         sglang_disable_cuda_graph=server_args.disable_cuda_graph,
-        sglang_enable_dp_attention=server_args.enable_dp_attention,
+        sglang_enable_dp_attention=sglang_enable_dp_attention,
         sglang_enable_nsa_prefill_cp=enable_prefill_cp,
         sglang_nsa_prefill_cp_mode=prefill_cp_mode,
         sglang_aiter_rank_id=sglang_aiter_rank_id,
@@ -828,7 +846,7 @@ def _generate_atom_config_from_sglang_config(config: Any):
     # true DP-attention + PCP remains unsupported; dp_size > 1 is rejected in
     # _normalize_sglang_parallel_config().
     if enable_prefill_cp:
-        if server_args.enable_dp_attention:
+        if sglang_enable_dp_attention:
             logger.warning(
                 "SGLang enabled DP attention as part of prefill context "
                 "parallel setup. ATOM plugin maps this layout to aiter PCP "
@@ -837,7 +855,7 @@ def _generate_atom_config_from_sglang_config(config: Any):
             )
         atom_enable_dp_attention = False
     else:
-        atom_enable_dp_attention = server_args.enable_dp_attention
+        atom_enable_dp_attention = sglang_enable_dp_attention
 
     atom_enable_tbo, atom_enable_tbo_decode = _get_sglang_tbo_flags(
         server_args.enable_two_batch_overlap

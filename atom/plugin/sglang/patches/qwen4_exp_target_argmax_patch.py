@@ -4,8 +4,14 @@
 """Use AITER for Qwen4Exp's greedy EAGLE target selection on gfx942.
 
 SGLang exposes a function hook, not an inner argmax hook. Run its unchanged
-EAGLE body with a private torch view; keep all other globals live so later
+EAGLE body with a private globals view; keep all other globals live so later
 verify-kernel hooks remain effective. No process-global torch binding changes.
+
+On SGLang 1.0.0 the greedy path calls ``sampling_argmax`` (module global from
+``sglang.kernels.ops.sampling.argmax``), which falls back to ``torch.argmax``
+on HIP. The private view redirects that name to AITER ``topk_select`` on
+gfx942. Older fixture callers that still load ``torch.argmax`` keep working
+through the same private torch view.
 """
 
 import dis
@@ -23,22 +29,23 @@ from atom.plugin.sglang.patches import qwen4_exp_rocm_patch
 
 logger = logging.getLogger(__name__)
 _TARGET = "sglang.srt.speculative.eagle_utils.eagle_sample"
-# Audited eagle_sample from SGLang v0.5.23. Against v0.5.22 the signature,
-# defaults and both greedy `torch.argmax(next_token_logits, dim=-1)` sites are
-# unchanged; the only difference is that the in-function imports of
-# chain_speculative_sampling_triton, tree_speculative_sampling_target_only and
-# top_k/top_p_renorm_prob moved to module-level globals, which the private
-# globals forward read-only (no STORE_GLOBAL).
-# On SGLang upgrades, manually review the function body, globals and hook contract
-# before updating this pin; changing only the hash is not a compatibility check.
-# Unknown bodies fall back to upstream. For the optional local source test, point
-# ATOM_TEST_SGLANG_EAGLE_SOURCE at that version's eagle_utils.py and run
-# test_supported_sglang_eagle_body_matches_pin.
+# Audited eagle_sample from SGLang v1.0.0. Against v0.5.23 the greedy target
+# selection moved from in-body ``torch.argmax(next_token_logits, dim=-1)`` to
+# the module-global ``sampling_argmax(next_token_logits)`` (HIP falls through
+# to ``torch.argmax``). Signature gained optional kw-only args
+# (``simulated_acc_len``, ``simulated_acc_len_rng``, ``sparse_bonus_argmax``,
+# ``local_keys``); positional defaults ``(None, None)`` and the watermark
+# kwdefaults stay. The private globals forward reads only (no STORE_GLOBAL).
+# On SGLang upgrades, manually review the function body, globals and hook
+# contract before updating this pin; changing only the hash is not a
+# compatibility check. Unknown bodies fall back to upstream. For the optional
+# local source test, point ATOM_TEST_SGLANG_EAGLE_SOURCE at that version's
+# eagle_utils.py and run test_supported_sglang_eagle_body_matches_pin.
 # TODO(ROCm/ATOM#4030): replace this bridge with a HIP route in
 # sglang.kernels.ops.sampling.argmax once SGLANG_REF includes it.
 # Upstream route: https://github.com/sgl-project/sglang/pull/52766
 _EAGLE_SOURCE_SHA256 = (
-    "b497c62acadc5e7105795ba587b99276fecbb8cbe79e4a79ed975e1e1123147b"
+    "b0e34ca6fbc3fb19a659030d07e551dacee03d695539e8062ad748cf2ba3d7e5"
 )
 _registered = False
 
@@ -59,6 +66,17 @@ def greedy_target_ids(logits, dim=-1, *, _topk_select):
     return _topk_select(logits, 1, tie="low")[1].view(-1).to(torch.int64)
 
 
+def _aiter_sampling_argmax(logits, out=None, workspace=None, index_dtype=torch.int64, *, _topk_select):
+    """Match ``sglang.kernels.ops.sampling.argmax``'s call shape on the AITER path."""
+    ids = greedy_target_ids(logits, dim=-1, _topk_select=_topk_select)
+    if ids.dtype != index_dtype:
+        ids = ids.to(index_dtype)
+    if out is not None:
+        out.copy_(ids)
+        return out
+    return ids
+
+
 class _EagleTorch:
     def __getattr__(self, name):
         return getattr(torch, name)
@@ -71,10 +89,13 @@ class _EagleGlobals(dict):
         super().__init__(__builtins__=original.__builtins__)
         self.source = original.__globals__
         self.torch_view = _EagleTorch()
+        self.sampling_argmax_override = None
 
     def __getitem__(self, name):
         if name == "torch":
             return self.torch_view
+        if name == "sampling_argmax" and self.sampling_argmax_override is not None:
+            return self.sampling_argmax_override
         return self.source[name]
 
 
@@ -90,6 +111,36 @@ def _writes_module_globals(code):
     )
 
 
+def _kwdefaults_compatible(kwdefaults: dict | None) -> bool:
+    """Accept 0.5.x watermark-only kwdefaults and 1.0.0's extra optional keys."""
+    if not kwdefaults:
+        return False
+    if kwdefaults.get("watermark_state") is not None:
+        return False
+    if kwdefaults.get("watermark_full_mask") is not True:
+        return False
+    allowed = {
+        "watermark_state",
+        "watermark_full_mask",
+        "simulated_acc_len",
+        "simulated_acc_len_rng",
+        "sparse_bonus_argmax",
+        "local_keys",
+    }
+    if set(kwdefaults) - allowed:
+        return False
+    if "simulated_acc_len" in kwdefaults and kwdefaults["simulated_acc_len"] is not None:
+        return False
+    if (
+        "simulated_acc_len_rng" in kwdefaults
+        and kwdefaults["simulated_acc_len_rng"] is not None
+    ):
+        return False
+    if "sparse_bonus_argmax" in kwdefaults and kwdefaults["sparse_bonus_argmax"] is not False:
+        return False
+    return not ("local_keys" in kwdefaults and kwdefaults["local_keys"] is not None)
+
+
 def _specialize_eagle_sample(original):
     """Bind the audited original code once, without copying the verify algorithm."""
     if (
@@ -98,8 +149,7 @@ def _specialize_eagle_sample(original):
         or "__wrapped__" in original.__dict__
         or "__signature__" in original.__dict__
         or original.__defaults__ != (None, None)
-        or original.__kwdefaults__
-        != {"watermark_state": None, "watermark_full_mask": True}
+        or not _kwdefaults_compatible(original.__kwdefaults__)
         or original.__globals__.get("torch") is not torch
     ):
         return None
@@ -190,6 +240,9 @@ def register_qwen4_exp_target_argmax():
 
                 private.__globals__.torch_view.argmax = partial(
                     greedy_target_ids, _topk_select=topk_select
+                )
+                private.__globals__.sampling_argmax_override = partial(
+                    _aiter_sampling_argmax, _topk_select=topk_select
                 )
             resolved = True
             logger.info(

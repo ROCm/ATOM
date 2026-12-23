@@ -96,8 +96,8 @@ jobs:
       AITER_COMMIT: "HEAD"
       GPU_ARCH: "gfx942;gfx950"
       SGLANG_REPO: "https://github.com/sgl-project/sglang.git"
-      SGLANG_REF: "v0.5.23"
-      SGLANG_VERSION: "0.5.23"
+      SGLANG_REF: "v1.0.0"
+      SGLANG_VERSION: "1.0.0"
 
     steps:
       - name: Set HF_TOKEN

@@ -337,7 +337,7 @@ def register_plugin() -> None:
     # HC hidden-width adapters that upstream still does not provide.
     apply_qwen4_exp_recognition_patch()
     # gfx950 BF16 hipBLASLt bypass only (the HIP topk=1 tree/verify divert
-    # is gone on 0.5.23). Plugin-only; keeps Ling's Flash MTP adapter off
+    # is gone on 1.0.0). Plugin-only; keeps Ling's Flash MTP adapter off
     # atom/model_ops and eagle3_llama.
     apply_qwen4_exp_rocm_patch()
     from atom.plugin.sglang.patches.qwen4_exp_target_argmax_patch import (

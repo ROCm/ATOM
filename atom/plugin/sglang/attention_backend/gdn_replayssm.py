@@ -492,9 +492,12 @@ def _materialize_track_states(
     if ring is None or slot_idx.numel() == 0:
         return
     pool = linear.req_to_token_pool
-    # Keep each live accessor's HiCache wait before reading the shared storage.
-    for layer_num in pool.mamba_map:
-        pool.mamba2_layer_index(layer_num)
+    # Keep each live accessor's HiCache wait before reading the shared storage
+    # (0.5.x). 1.0.0 dropped mamba2_layer_index; skip when absent.
+    index_fn = getattr(pool, "mamba2_layer_index", None)
+    if index_fn is not None:
+        for layer_num in pool.mamba_map:
+            index_fn(layer_num)
     temporal = pool.mamba_pool.mamba_cache.temporal
     layers, slots = temporal.shape[:2]
     if temporal.shape[:2] != ring[0].shape[:2]:

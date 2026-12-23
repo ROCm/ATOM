@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import inspect
 
-SUPPORTED_SGLANG_VERSIONS = ("0.5.23",)
+SUPPORTED_SGLANG_VERSIONS = ("1.0.0",)
 
 
 def sglang_version() -> str:
