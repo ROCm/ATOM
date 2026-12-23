@@ -194,7 +194,14 @@ examples:
       checks:
         step: 8
         metrics:
-          - {name: perf/throughput, ref: 2800, rtol: 0.10}
+          # Step 8 on the 261209b image with one 200G NIC per host, three runs: 3,408,
+          # 3,399 and 3,402 tokens/s/GPU (measured/runs.csv, b2-12p4-261209b-*). ATOM
+          # must include #3534: from #4336 until then its model runners started with
+          # HSA_USERPTR_FOR_PAGED_MEM=0, and RCCL could not register its buffers for the
+          # RDMA weight sync (the first two runs set the variable to 1). Results' 2,800
+          # is the 261125 run (b2-aligned), averaged over steps 3-8, with older AtomRL
+          # training code.
+          - {name: perf/throughput, ref: 3400, rtol: 0.10}
           - {name: rollout_corr/token_mult_prob_error, info: true}
     full:
       config: configs/grpo_qwen3_30b_a3b_1stepoff_2node.yaml
