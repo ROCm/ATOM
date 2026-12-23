@@ -3143,10 +3143,7 @@ class ModelRunner:
                     f"diff={diff_pct:.1%}"
                 )
 
-        # Skip on single-rank: a world_size==1 barrier is a no-op but still
-        # forces lazy NCCL communicator creation (CUDA-allocs its buffers),
-        # which can OOM/fail on single-card runs. The process group stays
-        # initialized so get_tp_group() and friends keep working.
+        # Skip on single-rank: there is no other rank to wait for.
         if (
             barrier
             and torch.distributed.is_initialized()
