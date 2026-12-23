@@ -29,7 +29,7 @@ count in the index catches a truncated checkout.
 - ``Manifest.code_object(entry)``: the ``.co``'s bytes, its size / sha256 checked against the entry;
 - ``Manifest.load(entry)``: the entry's abi block exists in the index, then the code object loaded on the current device: a
   ``Launcher``, called with the kernel's arguments and the stream;
-- ``Manifest.gate(entry)``: the build gate's verdict, recorded at export (refused unless it passed or the exporter marked it allowed);
+- ``Manifest.gate(entry)``: the build gate's verdict, recorded at export (refused unless it passed);
 """
 
 from __future__ import annotations

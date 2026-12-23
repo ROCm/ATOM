@@ -168,8 +168,8 @@ Key entry points:
   `local_step`, the NUMA probe -- are not gated, nothing in them can spill; a
   build key's verdict `code_objects.gate_refusal(key)`, taken by
   `StepKernels`, which also gates the mono LM head as a drafted model's
-  verify head and V4.1's launches beside the layers, not the prebuilt gfx1250
-  step (its exception, below): a kernel refused on any
+  verify head and V4.1's launches beside the layers; the prebuilt gfx1250
+  step objects are held to the same rule when they load: a kernel refused on any
   rank sends its whole step to the original path, nothing rebuilt or left
   out; `code_objects.compile_gated` in GLM-5.2's op), check-mode
   comparison (`compare`), the dual-copy scratch's calibration (`numa`: which

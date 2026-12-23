@@ -62,7 +62,8 @@ def test_runner_model_height_and_sampling_rows(
     monkeypatch.setattr(modules.parallel_state, "get_pcp_group", lambda: group)
     runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
     runner.use_mrope = mrope
-    runner._step_override = None
+    # Offered every decode step it may serve; here it declines, so the model runs.
+    runner._step_override = Mock(return_value=None)
     runner.sp_mega_moe = Mock()
     runner.config = SimpleNamespace(prefill_context_parallel_size=1)
     runner._detailed_label_suffix = lambda batch: ""
@@ -180,7 +181,18 @@ def test_runner_model_height_and_sampling_rows(
         monkeypatch.setattr(sp_wrapper, "get_forward_context", lambda: ctx)
 
     runner.model = Model() if sp_rank is None else sp_wrapper.SPModelWrapper(Model())
-    hidden = runner.run_model(ids[:scheduled])
+    batch = SimpleNamespace(
+        is_dummy_run=dummy,
+        total_tokens_num=scheduled,
+        total_seqs_num_prefill=seqs if prefill else 0,
+        total_seqs_num_decode=0 if prefill else seqs,
+        context_lens=np.full(seqs, 8),
+        num_spec_step=0,
+        produces_output=lambda: True,
+    )
+    hidden = runner.run_model(ids[:scheduled], batch)
+    offered = not (prefill or dummy or token_graph)
+    assert runner._step_override.call_count == int(offered)
     logits = runner.compute_logits(hidden)
     # MegaMoE epochs advance on graph replays as well as eager steps, by this
     # rank's share of the step's padded rows.
