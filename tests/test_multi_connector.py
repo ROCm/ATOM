@@ -38,6 +38,8 @@ class FakeSchedSub:
     """Scheduler-side sub-connector mock."""
 
     cancels_undispatched_loads = False
+    blocked_head_walk = None  # FIFO admission, as `KVConnectorSchedulerBase`
+    runs_no_prefill = None
 
     def make_block_pool(self, config, num_blocks, **kwargs):
         return None  # keeps ATOM's own pool, as `KVConnectorSchedulerBase` does

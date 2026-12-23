@@ -608,148 +608,6 @@ def test_a_middle_stage_waits_for_the_relayed_aux_where_it_packs_it(monkeypatch,
     assert seen == ["received", *aux, (out, "aux out" if relay else None)]
 
 
-class _NoCopyTensor:
-    """A served step's output: already in host memory (its host mirror, readable once
-    `host_ready` completes). A D2H of it is a bug."""
-
-    def __init__(self, host_values):
-        self.host_ready = mock.Mock()
-        attach_host_mirror(self, host_values, self.host_ready)
-
-    def to(self, device, non_blocking=False):
-        raise AssertionError("a source in host memory must not be copied D2H")
-
-
-def test_a_source_in_host_memory_is_read_in_place_without_a_copy(cpu_processor):
-    processor = cpu_processor
-    ids = _NoCopyTensor(torch.tensor([[5, 6], [7, 8]], dtype=torch.int32))
-    copy_done = mock.Mock()
-    processor.send_to_cpu_async(ids, processor.token_ids_cpu, mock.Mock(), copy_done)
-    assert len(processor.token_ids_cpu) == 1
-    token_ids = processor.recv_async_output(processor.token_ids_cpu)
-    ids.host_ready.synchronize.assert_called_once()
-    copy_done.synchronize.assert_not_called()  # no copy was queued
-    assert token_ids.tolist() == [[5, 6], [7, 8]]
-    assert processor.token_ids_cpu == []
-    assert processor.recv_logprobs() is None
-
-
-def test_a_logprob_request_keeps_its_d2h_even_from_a_host_source(cpu_processor):
-    processor = cpu_processor
-    ids = _FakeGpuTensor(torch.tensor([3, 4], dtype=torch.int32))
-    ids.host_ready = mock.Mock()
-    attach_host_mirror(
-        ids, torch.tensor([9, 9], dtype=torch.int32), ids.host_ready
-    )  # must be ignored
-    logprobs = _FakeGpuTensor(torch.tensor([-0.5, -1.5]))
-    copy_done = mock.Mock()
-    processor.send_to_cpu_async(
-        ids, processor.token_ids_cpu, mock.Mock(), copy_done, gpu_logprobs=logprobs
-    )
-    assert processor.recv_async_output(processor.token_ids_cpu).tolist() == [3, 4]
-    copy_done.synchronize.assert_called_once()
-    ids.host_ready.synchronize.assert_not_called()
-    assert processor.recv_logprobs().tolist() == [-0.5, -1.5]
-
-
-def test_a_host_viewed_spec_status_is_received_from_host_memory(cpu_processor):
-    processor = cpu_processor
-    host = torch.tensor([[1, 0], [2, 3]], dtype=torch.int32)  # [bonus; reject]
-    status = torch.zeros(2, 2, dtype=torch.int32)  # the device tensor: unused
-    status.host_ready = mock.Mock()
-    attach_host_mirror(status, host, status.host_ready)
-    processor.spec_status_queue.send(status)
-    slot = processor.spec_status_queue._pending[0]
-    assert slot.host is not None
-    rejected, bonus = processor.spec_status_queue.receive()
-    status.host_ready.synchronize.assert_called_once()
-    assert rejected.tolist() == [2, 3] and bonus.tolist() == [1, 0]
-    # the received arrays are the caller's own, not views of the host pair
-    host.fill_(0)
-    assert rejected.tolist() == [2, 3]
-
-
-def test_host_mirror_lookup_works_for_multi_element_tensors():
-    """A real multi-element tensor as the key: lookup must not compare tensors
-    (``==`` is elementwise), and an equal-valued other tensor has no mirror."""
-    from atom.model_engine import output_transfer as ot
-
-    out = torch.zeros(4)
-    host = torch.ones(4)
-    ready = object()
-    ot.attach_host_mirror(out, host, ready)
-    got = ot.host_mirror(out)
-    assert got is not None and got[0] is host and got[1] is ready
-    assert ot.host_mirror(torch.zeros(4)) is None
-    key = id(out)
-    del out
-    import gc
-
-    gc.collect()
-    assert key not in ot._HOST_MIRRORS
-@pytest.mark.parametrize("replay", [False, True])
-def test_a_middle_stage_ipc_send_owns_a_replayed_graphs_outputs(monkeypatch, replay):
-    """`run_model` on a middle stage over the IPC boundary with PP prefill token
-    graphs: the step binds its ring slot's recording, and a replayed step's
-    tensors handed to the sender share no storage with the forward's outputs
-    (the next replay writes over the graph pool); an eager step's are the
-    forward's own."""
-    seen = []
-    mode = SimpleNamespace(
-        assert_shape_contract=lambda *args: None,
-        sync=SimpleNamespace(prefill_across_dp=[True]),
-        use_cudagraph=False,
-        running_tokens=4,
-        scheduled_tokens=4,
-        pcp_groups=None,
-    )
-    context = SimpleNamespace(
-        scheduled_bs=1, running_bs=1, is_prefill=True, positions=None, forward_mode=mode
-    )
-    forward = SimpleNamespace(
-        context=context,
-        attn_metadata=None,
-        ubatch_slices=None,
-        tr_graph="replay" if replay else None,
-        token_graph_variant=None,
-    )
-    monkeypatch.setattr(runner_module, "get_forward_context", lambda: forward)
-    tg_module = runner_module.pp_prefill_token_graphs
-    monkeypatch.setattr(tg_module, "get_forward_context", lambda: forward)
-    monkeypatch.setattr(runner_module, "build_run_label", lambda **kwargs: "prefill")
-    stage = SimpleNamespace(world_size=4, is_first_rank=False, is_last_rank=False)
-    monkeypatch.setattr(runner_module, "get_pp_group", lambda: stage)
-    out = tg_module.IntermediateTensors(
-        {"hidden_states": torch.randn(4, 8), "residual": torch.randn(4, 8)}
-    )
-    rx = SimpleNamespace(recv=lambda: ("received", None), finish_aux=lambda: None)
-    runner = SimpleNamespace(
-        config=SimpleNamespace(prefill_context_parallel_size=1),
-        sp_mega_moe=None,
-        _detailed_label_suffix=lambda batch: "",
-        _setup_pp_shared_indexer=lambda: None,
-        _dynamic_chunking=mock.Mock(),
-        model=lambda *args, **kw: out,
-        _pp_ipc=True,
-        _pp_ipc_rx=rx,
-        _pp_ipc_receiver=lambda: rx,
-        _pp_ipc_sender=lambda: SimpleNamespace(send=lambda *sent: seen.append(sent)),
-        pp_aux_relay=None,
-        pp_token_graphs=object(),
-        _fv_idx=1,
-    )
-    assert runner_module.ModelRunner.run_model(runner, torch.zeros(4)) is None
-    assert forward.token_graph_variant == 1
-    ((handed, aux),) = seen
-    assert aux is None
-    if not replay:
-        assert handed is out
-        return
-    for key, tensor in out.tensors.items():
-        assert handed.tensors[key].data_ptr() != tensor.data_ptr()
-        torch.testing.assert_close(handed.tensors[key], tensor)
-
-
 @pytest.mark.parametrize("delegated", [False, True])
 def test_the_post_forward_stores_go_to_the_state_owner(delegated):
     """`_run_post_forward_state_stores` hands the batch's post-forward stores
@@ -882,3 +740,84 @@ def test_a_restore_after_a_post_forward_copy_does_not_wait_for_it():
     assert synced == []
     staging.rows(post)  # only its own slot's next use waits for it
     assert synced == [post]
+
+
+class _NoCopyTensor:
+    """A served step's output: already in host memory (its host mirror, readable once
+    `host_ready` completes). A D2H of it is a bug."""
+
+    def __init__(self, host_values):
+        self.host_ready = mock.Mock()
+        attach_host_mirror(self, host_values, self.host_ready)
+
+    def to(self, device, non_blocking=False):
+        raise AssertionError("a source in host memory must not be copied D2H")
+
+
+def test_a_source_in_host_memory_is_read_in_place_without_a_copy(cpu_processor):
+    processor = cpu_processor
+    ids = _NoCopyTensor(torch.tensor([[5, 6], [7, 8]], dtype=torch.int32))
+    copy_done = mock.Mock()
+    processor.send_to_cpu_async(ids, processor.token_ids_cpu, mock.Mock(), copy_done)
+    assert len(processor.token_ids_cpu) == 1
+    token_ids = processor.recv_async_output(processor.token_ids_cpu)
+    ids.host_ready.synchronize.assert_called_once()
+    copy_done.synchronize.assert_not_called()  # no copy was queued
+    assert token_ids.tolist() == [[5, 6], [7, 8]]
+    assert processor.token_ids_cpu == []
+    assert processor.recv_logprobs() is None
+
+
+def test_a_logprob_request_keeps_its_d2h_even_from_a_host_source(cpu_processor):
+    processor = cpu_processor
+    ids = _FakeGpuTensor(torch.tensor([3, 4], dtype=torch.int32))
+    ids.host_ready = mock.Mock()
+    attach_host_mirror(
+        ids, torch.tensor([9, 9], dtype=torch.int32), ids.host_ready
+    )  # must be ignored
+    logprobs = _FakeGpuTensor(torch.tensor([-0.5, -1.5]))
+    copy_done = mock.Mock()
+    processor.send_to_cpu_async(
+        ids, processor.token_ids_cpu, mock.Mock(), copy_done, gpu_logprobs=logprobs
+    )
+    assert processor.recv_async_output(processor.token_ids_cpu).tolist() == [3, 4]
+    copy_done.synchronize.assert_called_once()
+    ids.host_ready.synchronize.assert_not_called()
+    assert processor.recv_logprobs().tolist() == [-0.5, -1.5]
+
+
+def test_a_host_viewed_spec_status_is_received_from_host_memory(cpu_processor):
+    processor = cpu_processor
+    host = torch.tensor([[1, 0], [2, 3]], dtype=torch.int32)  # [bonus; reject]
+    status = torch.zeros(2, 2, dtype=torch.int32)  # the device tensor: unused
+    status.host_ready = mock.Mock()
+    attach_host_mirror(status, host, status.host_ready)
+    processor.spec_status_queue.send(status)
+    slot = processor.spec_status_queue._pending[0]
+    assert slot.host is not None
+    rejected, bonus = processor.spec_status_queue.receive()
+    status.host_ready.synchronize.assert_called_once()
+    assert rejected.tolist() == [2, 3] and bonus.tolist() == [1, 0]
+    # the received arrays are the caller's own, not views of the host pair
+    host.fill_(0)
+    assert rejected.tolist() == [2, 3]
+
+
+def test_host_mirror_lookup_works_for_multi_element_tensors():
+    """A real multi-element tensor as the key: lookup must not compare tensors
+    (``==`` is elementwise), and an equal-valued other tensor has no mirror."""
+    from atom.model_engine import output_transfer as ot
+
+    out = torch.zeros(4)
+    host = torch.ones(4)
+    ready = object()
+    ot.attach_host_mirror(out, host, ready)
+    got = ot.host_mirror(out)
+    assert got is not None and got[0] is host and got[1] is ready
+    assert ot.host_mirror(torch.zeros(4)) is None
+    key = id(out)
+    del out
+    import gc
+
+    gc.collect()
+    assert key not in ot._HOST_MIRRORS

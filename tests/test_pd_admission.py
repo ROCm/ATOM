@@ -12,10 +12,10 @@ from atom.kv_transfer.disaggregation.chunked_prefill import PrefillHandoff
 from atom.kv_transfer.disaggregation.pd_admission import (
     PdAdmissionController,
     ReceivePlan,
+    receives_remote_prefill,
 )
 from atom.kv_transfer.disaggregation.pd_producer import (
     pd_roles,
-    receives_remote_prefill,
 )
 from atom.kv_transfer.disaggregation.types import KVConnectorOutput
 from atom.model_engine.prefill_delayer import PrefillDecision
@@ -1238,11 +1238,11 @@ def test_the_scheduler_picks_its_pd_admission_parts_from_its_role(build):
     keeps FIFO admission; a P/D prefill server walks past blocked heads."""
     consumer, _ = build()
     assert consumer.kv_connector.runs_no_prefill is not None
-    assert consumer._head_walk() is None
+    assert consumer.blocked_heads is None
     producer, _ = build(
         kv_transfer_config={"kv_connector": "mooncake", "kv_role": "kv_producer"}
     )
-    assert isinstance(producer._head_walk(), BlockedHeadWalk)
+    assert isinstance(producer.blocked_heads, BlockedHeadWalk)
 
 
 @pytest.mark.parametrize(
@@ -1255,8 +1255,8 @@ def test_the_scheduler_picks_its_pd_admission_parts_from_its_role(build):
     ],
 )
 def test_a_pd_prefill_server_is_told_by_its_transport(transfer_config, prefill_server):
-    """A P/D prefill server (blocked-head walk, the late anchor) is the P/D role by connector name (`pd_roles`), not any
-    kv_producer role."""
+    """A P/D prefill server, as the late anchor reads it, is the P/D role by
+    connector name (`pd_roles`), not any kv_producer role."""
     roles = pd_roles(SimpleNamespace(kv_transfer_config=transfer_config))
     assert roles.producer is prefill_server
 

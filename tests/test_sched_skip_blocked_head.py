@@ -21,8 +21,8 @@ def _seq(n):
 
 
 def _producer(monkeypatch, sched, on):
-    """`on`: the role that walks past (a P/D prefill server), which holds the
-    walk `Scheduler.__init__` builds for it."""
+    """`on`: the role that walks past (a P/D prefill server), whose connector
+    supplies the walk (`blocked_head_walk`)."""
     monkeypatch.setattr(sched, "blocked_heads", BlockedHeadWalk() if on else None)
 
 

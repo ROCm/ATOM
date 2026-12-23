@@ -136,23 +136,6 @@ def pd_roles(config) -> PDRoles:
     return PDRoles(producer, consumer)
 
 
-def receives_remote_prefill(seq) -> bool:
-    """A P/D decode request whose prompt was prefilled remotely: it carries
-    the P/D `do_remote_prefill` key (cleared, not removed, once its receive is
-    queued). A request without it (a local prefill fallback) is not one.
-    Admitting one allocates and parks, and a landed one goes to its first
-    decode: neither runs a prefill forward (a P/D consumer's
-    `runs_no_prefill`)."""
-    from atom.model_engine.sequence import SequenceStatus
-
-    params = seq.kv_transfer_params or {}
-    if "do_remote_prefill" not in params:
-        return False
-    return bool(params["do_remote_prefill"]) or (
-        seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
-    )
-
-
 def pd_producer_configured(config) -> bool:
     """Whether any configured transport makes this a prefill-only producer."""
     return pd_roles(config).producer

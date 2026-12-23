@@ -40,7 +40,7 @@ from atom.kv_transfer.disaggregation.moriio.moriio_common import (
     get_port_offset,
 )
 from atom.kv_transfer.disaggregation.moriio.moriio_engine import MoRIIOWrapper
-from atom.kv_transfer.disaggregation.pd_producer import receives_remote_prefill
+from atom.kv_transfer.disaggregation.pd_admission import receives_remote_prefill
 from atom.kv_transfer.disaggregation.types import (
     ConnectorMetadata,
     EngineId,

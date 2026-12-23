@@ -63,10 +63,10 @@ from atom.kv_transfer.disaggregation.mooncake.landing import (
     LandingReceiver,
 )
 from atom.kv_transfer.disaggregation.mooncake.rail_engine_pool import RailEnginePool
+from atom.kv_transfer.disaggregation.pd_admission import receives_remote_prefill
 from atom.kv_transfer.disaggregation.pd_producer import (
     STAGING_SLOT_BYTES,
     producer_chunked_transfer,
-    receives_remote_prefill,
     send_worker_count,
     staging_slot_count,
 )

@@ -1029,10 +1029,8 @@ class Scheduler:
     # seqs and an engine that flushes owed output when idle.
     holds_inflight_budget: bool = True
     # Admission past a head it cannot admit yet, as the KV connector supplies
-    # it (`blocked_head_walk`, asked when a head first blocks: `_head_walk`);
-    # None: FIFO admission.
+    # it (`blocked_head_walk`); None: FIFO admission.
     blocked_heads: Any = None
-    _head_walk_asked = False
 
     def __init__(
         self,
@@ -1165,6 +1163,10 @@ class Scheduler:
         is_pd_producer = kv_config_has_producer(
             getattr(config, "kv_transfer_config", {}) or {}
         )
+        # Whether admission walks past a head it cannot admit yet is the KV
+        # connector's to say (a P/D prefill server's does); FIFO without one.
+        if self.kv_connector is not None:
+            self.blocked_heads = self.kv_connector.blocked_head_walk
         has_spec = config.speculative_config is not None
         self.use_spec = has_spec and not is_pd_producer
         self.mtp_k: int = (
@@ -2185,28 +2187,16 @@ class Scheduler:
     def _blocked_head_skippable(self, seq: Sequence, now: float) -> bool:
         """Whether a waiting request Phase 2 cannot admit this pass (short of
         HBM or of the step's budget) may still be walked past: on a P/D
-        prefill server, within its window (`_head_walk`)."""
-        walk = self._head_walk()
+        prefill server, within its window (`blocked_heads`)."""
+        walk = self.blocked_heads
         return walk is not None and walk.skippable(seq.id, now)
 
     def _walk_past_blocked_head(self, seq: Sequence) -> bool:
         """Phase 2's answer for a request it cannot admit this pass: True to
         keep its place among `prefix_waiters` and admit what follows (the
         lookup bypass bound applies), False to block the queue on it."""
-        walk = self._head_walk()
+        walk = self.blocked_heads
         return walk is not None and walk.walk_past(seq.id, time.monotonic())
-
-    def _head_walk(self):
-        """The KV connector's walk past a head admission cannot take yet
-        (`blocked_head_walk`: a P/D prefill server's), asked the first time a
-        head blocks; None keeps FIFO admission. Until then nothing was walked
-        past, so the exits that forget a walked head find `blocked_heads`
-        None."""
-        if not self._head_walk_asked:
-            self._head_walk_asked = True
-            if self.blocked_heads is None and self.kv_connector is not None:
-                self.blocked_heads = self.kv_connector.blocked_head_walk
-        return self.blocked_heads
 
     def _prefix_bypass_limit(self) -> int:
         """How many heads Phase 2 walks past once a request waits in
