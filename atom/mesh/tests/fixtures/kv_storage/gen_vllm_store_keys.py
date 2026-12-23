@@ -32,6 +32,7 @@ would have to follow before this script writes that revision's vectors.
 import ast
 import dataclasses
 import hashlib
+import importlib.abc
 import importlib.util
 import json
 import os
@@ -75,6 +76,30 @@ def defs(path, names):
             found.add(name)
     assert found == set(names), (path, set(names) - found)
     return "\n\n".join(picked)
+
+
+class Excerpt(importlib.abc.InspectLoader):
+    """Loads the named top-level definitions of a file as the source of a module."""
+
+    def __init__(self, path, names):
+        self.path, self.names = path, names
+
+    def is_package(self, fullname):
+        return False
+
+    def get_source(self, fullname):
+        return defs(self.path, self.names)
+
+
+def excerpt(name, path, names, scope):
+    """The namespace of a module made of the named definitions of `path`, which find
+    `scope` in it."""
+    spec = importlib.util.spec_from_loader(name, Excerpt(path, names))
+    mod = importlib.util.module_from_spec(spec)
+    vars(mod).update(scope)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return vars(mod)
 
 
 hashing = load("vllm_hashing", f"{src}/utils/hashing.py")
@@ -154,26 +179,25 @@ kv = {
     "get_mm_features_in_window": None,
     "tensor_data": None,
 }
-exec(  # noqa: S102
-    defs(
-        f"{src}/v1/core/kv_cache_utils.py",
-        {
-            "DEFAULT_NONE_HASH_SEED",
-            "_NON_CRYPTO_HASH_FUNCTIONS",
-            "_NONE_HASH_SEED",
-            "resolve_none_hash_seed",
-            "init_none_hash",
-            "maybe_convert_block_hash",
-            "_gen_mm_extra_hash_keys",
-            "_gen_lora_extra_hash_keys",
-            "_gen_prompt_embeds_extra_hash_keys",
-            "generate_block_hash_extra_keys",
-            "hash_block_tokens",
-            "get_request_block_hasher",
-            "generate_lookahead_block_hash_extra_keys",
-            "BlockHashListWithBlockSize",
-        },
-    ),
+kv = excerpt(
+    "vllm_kv_cache_utils",
+    f"{src}/v1/core/kv_cache_utils.py",
+    {
+        "DEFAULT_NONE_HASH_SEED",
+        "_NON_CRYPTO_HASH_FUNCTIONS",
+        "_NONE_HASH_SEED",
+        "resolve_none_hash_seed",
+        "init_none_hash",
+        "maybe_convert_block_hash",
+        "_gen_mm_extra_hash_keys",
+        "_gen_lora_extra_hash_keys",
+        "_gen_prompt_embeds_extra_hash_keys",
+        "generate_block_hash_extra_keys",
+        "hash_block_tokens",
+        "get_request_block_hasher",
+        "generate_lookahead_block_hash_extra_keys",
+        "BlockHashListWithBlockSize",
+    },
     kv,
 )
 lay = {
@@ -192,7 +216,7 @@ names = {
     "StoreLayout",
     "RankLocalStoreLayout",
 }
-exec(defs(f"{STORE}/layout.py", names), lay)  # noqa: S102
+lay = excerpt("vllm_store_layout", f"{STORE}/layout.py", names, lay)
 KeyMetadata, PoolKey = lay["KeyMetadata"], lay["PoolKey"]
 dat = {
     "Sequence": Sequence,
@@ -206,15 +230,14 @@ dat = {
     "RankLocalStoreLayout": lay["RankLocalStoreLayout"],
     "cdiv": lambda a, b: -(a // -b),
 }
-exec(  # noqa: S102
-    defs(
-        f"{STORE}/data.py",
-        {
-            "_CompactChunkHashList",
-            "chunk_hashes_for_block_size",
-            "ChunkedTokenDatabase",
-        },
-    ),
+dat = excerpt(
+    "vllm_store_data",
+    f"{STORE}/data.py",
+    {
+        "_CompactChunkHashList",
+        "chunk_hashes_for_block_size",
+        "ChunkedTokenDatabase",
+    },
     dat,
 )
 ChunkedTokenDatabase = dat["ChunkedTokenDatabase"]
