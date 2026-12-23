@@ -388,7 +388,9 @@ DSpark proposer of a served step
   selection-level buffer is the largest, then ~20 MB for the MoE histogram), or
   ~223 MB (213 MiB) at TP8 (sized for 48 rows, a 1M index bound), a peer receive
   buffer of ~154 MiB (161 MB) at TP4 for 96 rows or 50 MiB (52 MB) at TP8, and the
-  shared experts' FP8 planes (~0.4 GB).
+  shared experts' FP8 planes (~0.4 GB). With the full embedding table and the LM
+  head copies, the tensors derived from the weights take 4.43 GiB at TP4 with BF16
+  KV. All of it is allocated after the KV cache is sized, outside its budget.
 - **Host memory.** On a ROCm runtime older than 10.3, start ATOM with
   `HSA_USERPTR_FOR_PAGED_MEM=0 HSA_SVM_FOR_PAGED_MEM=0`: without them,
   migrations of paged host memory evicted the GPU queues on gfx1250 (stalls,

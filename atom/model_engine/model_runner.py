@@ -5607,12 +5607,6 @@ class ModelRunner:
 
             check_dcp_mailbox_launches()
 
-        # A model that serves whole decode steps through a step override (e.g. the gfx1250
-        # single-launch step) prepares its launches here, once, outside any graph capture.
-        if self._step_override is not None and startup_batch is not None:
-            startup_md, startup_tokens = startup_batch
-            self.model.startup(input_ids[:startup_tokens], startup_md)
-
         # How much GPU memory the CUDA graph capture consumed (pool = reserved
         # delta; the allocated delta is what the graphs pin live).
         _pool_bytes = max(torch.cuda.memory_reserved() - _rsv_before_capture, 0)
@@ -5625,6 +5619,13 @@ class ModelRunner:
                 _pool_bytes / (1 << 30),
                 _alloc_bytes / (1 << 30),
             )
+
+        # A model that serves whole decode steps through a step override (e.g. the gfx1250
+        # single-launch step) prepares its launches here, once, outside any graph capture
+        # and after the graphs' memory is counted: what it allocates is not theirs.
+        if self._step_override is not None and startup_batch is not None:
+            startup_md, startup_tokens = startup_batch
+            self.model.startup(input_ids[:startup_tokens], startup_md)
 
         sp_mega_moe = getattr(self, "sp_mega_moe", None)
         if sp_mega_moe is not None:

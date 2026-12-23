@@ -116,7 +116,7 @@ def _checked(hip, status: int, what: str) -> None:
 class Launcher:
     """A code object loaded on the current device, launched with ``launch`` (the entry's block: ``symbol``, ``grid``, ``block``,
     ``smem_dynamic``, ``params``, and ``cluster`` for a kernel of block clusters). Called with the kernel's arguments in
-    order, then the stream (a ``torch.cuda.Stream``, a raw handle, or None: the default stream). The module stays loaded for
+    order, then the ``torch.cuda.Stream`` it runs on. The module stays loaded for
     the process's life: an unload inside a graph capture would abort the capture."""
 
     def __init__(self, elf: bytes, launch: dict) -> None:
