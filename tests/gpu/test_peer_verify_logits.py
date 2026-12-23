@@ -439,7 +439,8 @@ def test_each_ranks_own_statistics_pushed_verify_what_a_gather_verifies(
 ):
     """Real TP ranks, each taking its own shard's tile statistics and pushing
     them into every rank's (`logits.StatsPush`), fixed seeds, every filter
-    variant, the token and the block rule, greedy rows among sampled: the
+    variant, the token rule and (from verify 100 on, so at TP8 alone) the
+    block rule, greedy rows among sampled: the
     statistics, renormed rows, tokens and outcome of every verify are those
     of the strided gathered view, bit for bit, on every rank."""
     with tempfile.TemporaryDirectory() as tmp:
