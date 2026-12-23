@@ -10,7 +10,8 @@ group, the `transport`, the rank's `share_ratio` and `fetch`, and the backing
 the `ipc` transport, the ranks of one node whose pools are in one group of one
 UMBP server copy the prefix they miss from each other's pools, then from that
 store, before they compute it. With `fabric`, the group spans the trays whose
-L1 services peer: their ranks report one group and each tray its own address.
+L1 services peer: their ranks report one group and each tray its own address,
+and no store (the connector refuses the setting there).
 """
 
 from __future__ import annotations

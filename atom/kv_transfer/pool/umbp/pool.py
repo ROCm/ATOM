@@ -546,6 +546,10 @@ class UmbpL1Pool(KVBlockPool):
             return False
         keys = [_key(h) for h in hashes]
         *_, available = self._client.fetch(self.pool_id, keys, probe_only=True)
+        # One UMBP server (`ipc`; the settings refuse a store with `fabric`)
+        # counts the leading run of keys that a pool of the group or its
+        # backing store holds (mori's `PoolManager::Fetch`, probe only): the
+        # first key it does not count is in neither.
         if self.reports_misses and available < len(hashes):
             self._fetch_misses.append(hashes[available])
         room = self.num_free - len(self._stash) - len(self._granted)
