@@ -253,6 +253,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Optional standalone OpenTelemetry tracing (read once per process).
     "ATOM_ENABLE_OTEL_TRACE": lambda: os.getenv("ATOM_ENABLE_OTEL_TRACE", "0").lower()
     in {"1", "true"},
+    # Opt-in gate for in-place CUDA graph recapture: exposes HTTP POST /recapture
+    # (404 when off) and switches custom all-reduce to copy-in before first capture.
+    "ATOM_ENABLE_RECAPTURE": lambda: os.getenv("ATOM_ENABLE_RECAPTURE", "0").lower()
+    in {"1", "true"},
     "ATOM_TRACE_VERSION": lambda: os.getenv("ATOM_TRACE_VERSION", "unknown"),
     # Opt-in single-HCA engine pool: "auto" or explicit comma-separated HCAs.
     "ATOM_MOONCAKE_MATCHED_RAILS": lambda: os.getenv("ATOM_MOONCAKE_MATCHED_RAILS", ""),
@@ -640,14 +644,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # fp8/fp4 MEGA_DISPATCH_WIRE; otherwise it is ignored and dispatch runs on
     # mori.
     "ATOM_MEGA_STAGE1_FUSED": lambda: (os.getenv("ATOM_MEGA_STAGE1_FUSED", "1") == "1"),
-    # Reuse a small MegaMoEV2 instance for native DP-unified small decode/
-    # verify/draft forwards on the supported EP8, 48-experts-per-rank layout. Set to 0
-    # to keep the configured max_num_batched_tokens capacity for every graph.
-    "ATOM_MEGA_DECODE_FAST_PATH": lambda: (
-        os.getenv("ATOM_MEGA_DECODE_FAST_PATH", "1") == "1"
-    ),
-    # Rows per rank of that small instance: 128, 256, 512 or 1024 (see docs).
-    "ATOM_MEGA_DECODE_MTPR": lambda: _int_env("ATOM_MEGA_DECODE_MTPR", 128),
     # Activation x weight format of the MegaMoE (--moe-backend mega) routed
     # experts: auto (the checkpoint's declared expert activation quant: a4w4
     # for MXFP4 activations, else a8w4), a8w4 (MXFP8 activations)
@@ -1118,6 +1114,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # default; needs an aiter with ROCm/aiter#6954 under TP; where it arms,
     # ATOM_ENABLE_RELAXED_MTP is refused. See docs/model_ops_guide.md.
     "ATOM_SPEC_LOSSLESS_SAMPLING": lambda: _flag_env("ATOM_SPEC_LOSSLESS_SAMPLING"),
+    # The most tokens a lossless TP draft position samples on every rank (the
+    # replicated launch); unset: `REPLICATED_MAX_TOKENS` on gfx950, where it was
+    # measured, 0 on any other GPU; 0: owner launches only.
+    "ATOM_SPEC_LOSSLESS_REPLICATED_TOKENS": lambda: _optional_int_env(
+        "ATOM_SPEC_LOSSLESS_REPLICATED_TOKENS", min_value=0
+    ),
     # Replicate the vocab embedding on every TP rank (full table per rank, purely
     # local lookup) instead of TP-sharding it — eliminates the post-embedding
     # all-reduce. Applies to BOTH the main/target model and the speculative draft

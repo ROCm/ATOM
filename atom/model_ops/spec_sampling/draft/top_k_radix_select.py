@@ -17,7 +17,8 @@ lane of the wave has work in is skipped by the whole wave:
    is not above it.
 2. `low_pass`: each key of the cut's high digit (and in the token's reach)
    into bin ``key & 255``; `low_byte_cut` the cut within it, or every key
-   in reach.
+   in reach. `select_top_n` skips it where the first pass counted at most
+   ``cap`` keys and takes every key in reach (`TAKE_ALL_AT_CUT`).
 3. `write_selected_slots`: each thread's keys above the cut and at it
    (`counts_above_and_at_cut`: two packed sums, of ``key_weights`` and of ``key_weights^2``, ``key_weights = min(key +
    1 - cut, 2)``), one block scan, then one walk writing the taken keys at
@@ -45,7 +46,8 @@ in), the CTA that stages the token's last unit zeroing them
 by integer adds (any order), the histograms give the token's cut, and each
 unit's counts above and at the cut give its first slot (`unit_first`). Over
 TP ranks no histogram is handed over: the owner rank selects from the
-candidates every rank sends (`markov_sample_across_ranks`). A sum over the
+candidates every rank sends, or, for a batch the launch replicates, every
+rank selects from them itself (`markov_sample_across_ranks`). A sum over the
 units or the waves is a word a lane and one scan (`_lanes_before`,
 `_wave_offset`).
 
@@ -434,7 +436,7 @@ def radix_digit_of_rank(hist, copies: int, need, lane):
     return Int32(lane_max(fx.Uint32(pick))), uniform(readlane(inclusive, last))
 
 
-def high_byte_cut(hist, copies: int, reach, cap, lane):
+def high_byte_cut(hist, copies: int, reach, cap, lane, with_total: bool = False):
     """(high_digit, high_need): the high digit of the token's cut and the keys
     still to take within it, from the first pass's bins at ``hist``
     (`radix_digit_of_rank`'s), whose keys are those at or above each wave's
@@ -442,7 +444,9 @@ def high_byte_cut(hist, copies: int, reach, cap, lane):
     token's ``reach``: exact above reach's digit ``reach_digit``,
     ``reach_digit``'s bin possibly holding more. Where the ``cap``-th largest
     key lies above ``reach_digit``, its digit; else ``reach_digit``, which
-    the second pass (from ``reach``) counts exactly."""
+    the second pass (from ``reach``) counts exactly. ``with_total``: then
+    the bins' total too (uniform), the keys counted, every key in reach
+    among them."""
     bin_counts = _lane_bins(hist, copies, lane)
     num_lane_bins = len(bin_counts)
     total = _tree_sum(bin_counts)
@@ -461,7 +465,11 @@ def high_byte_cut(hist, copies: int, reach, cap, lane):
     over = uniform(butterfly(over, wave_offsets()))
     beyond = cap < over
     high_digit = beyond.select((got >> 16) & 255, reach_digit)
-    return high_digit, beyond.select(got & 0xFFFF, cap - over)
+    high_need = beyond.select(got & 0xFFFF, cap - over)
+    if const_expr(with_total):
+        last = wave_of(None) - 1
+        return high_digit, high_need, uniform(readlane(inclusive, last))
+    return high_digit, high_need
 
 
 def low_byte_cut(high_digit, high_need, low_got, low_total, reach, cap):
@@ -674,16 +682,28 @@ def select_top_n(words, reach, cap, hist, selection_context):
     (`write_selected_slots`; a token's `PlaneSegments` a segment at a time,
     `_write_selected_segments`), the first pass already counted into
     ``hist`` (a `RadixHist`; `high_pass`, under each wave's reach, at most
-    ``reach``). -> n."""
+    ``reach``). -> n.
+
+    Where the first pass counted at most ``cap`` keys (every key in reach
+    among them), every key in reach is taken (the cut ``reach``,
+    `TAKE_ALL_AT_CUT`) with no second pass: the keys, and so the slots, the
+    second pass's cut would take."""
     lane = selection_context[0]
     tid = (selection_context[1] << _wave_shift()) + lane
-    high_digit, high_need = high_byte_cut(hist.partial_hists, PARTS, reach, cap, lane)
-    low_bound, span = low_span(high_digit, reach)
-    low_pass(words, low_bound, span, hist, lane, tid)
-    low_got, low_total = radix_digit_of_rank(hist.partial_hists, PARTS, high_need, lane)
-    cut, need, _, _ = low_byte_cut(
-        high_digit, high_need, low_got, low_total, reach, cap
+    high_digit, high_need, counted = high_byte_cut(
+        hist.partial_hists, PARTS, reach, cap, lane, with_total=True
     )
+    cut = reach
+    need = Int32(TAKE_ALL_AT_CUT)
+    if counted > cap:
+        low_bound, span = low_span(high_digit, reach)
+        low_pass(words, low_bound, span, hist, lane, tid)
+        low_got, low_total = radix_digit_of_rank(
+            hist.partial_hists, PARTS, high_need, lane
+        )
+        cut, need, _, _ = low_byte_cut(
+            high_digit, high_need, low_got, low_total, reach, cap
+        )
     if const_expr(isinstance(words, PlaneSegments)):
         taken = _write_selected_segments(words, cut, need, selection_context)
     else:
