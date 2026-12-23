@@ -6,6 +6,8 @@
 or whose chunk does not fit the rest of the step's budget, keeps its place at
 the head while requests behind it that fit are admitted."""
 
+from types import SimpleNamespace
+
 import pytest
 from conftest import MockConfig
 
@@ -671,3 +673,39 @@ def test_the_cost_estimate_counts_no_part_of_a_whole_prompt_over_the_budget(
     assert admitted == ({first.id, small.id} if on else {first.id})
     want = sched._chunk_cost(0, 20) + (sched._chunk_cost(0, 8) if on else 0)
     assert cost == pytest.approx(want)
+
+
+def test_past_a_walk_no_probe_counts_a_request_the_connector_is_not_ready_for(
+    monkeypatch,
+):
+    """Behind an HBM-short head, a 12-token request the KV connector is not
+    ready to admit (`admission_ready`, which Phase 2 parks) and a ready
+    4-token one: the local probe, the head probe and the DP cost estimate
+    count only the ready request."""
+    from atom.model_engine.scheduler import PrefillLimits
+
+    monkeypatch.setattr(blocked_head_walk, "MAX_S", 10.0)
+    sched = Scheduler(MockConfig(num_kvcache_blocks=20, max_num_seqs=64))
+    _producer(monkeypatch, sched, True)
+    sched.add(_seq(32))  # holds 8 of the 20 blocks
+    assert sched.schedule() is not None
+    big, unready, ready = _seq(60), _seq(12), _seq(4)
+    for seq in (big, unready, ready):
+        sched.add(seq)
+    monkeypatch.setattr(sched, "_held_at_admission_gate", lambda seq: seq is unready)
+    prefillable, pending, fresh, _ = sched._probe_local_prefill_work(
+        PrefillLimits(sched.max_num_batched_tokens)
+    )
+    assert (prefillable, pending, fresh) == (True, 4, 1)
+    assert sched._can_admit_head_prefill()
+    cost = sched._estimate_prefill_chunk_cost(sched._prefill_limits())
+    assert cost == pytest.approx(sched._chunk_cost(0, 4))
+
+
+def test_the_admission_gate_is_the_connectors_answer():
+    sched = Scheduler(MockConfig())
+    assert not sched._held_at_admission_gate(_seq(4))  # no connector: no gate
+    held = _seq(4)
+    sched.kv_connector = SimpleNamespace(admission_ready=lambda seq: seq is not held)
+    assert sched._held_at_admission_gate(held)
+    assert not sched._held_at_admission_gate(_seq(4))

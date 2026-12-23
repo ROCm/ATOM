@@ -1613,11 +1613,10 @@ class Scheduler:
                 bypass_left -= 1
             if not self._is_admittable_prefill(seq):
                 continue
-            if walked and self._waits_on_prefix(seq):
-                # Phase 2 parks it among the prefix waiters (walked or not), so
-                # it runs nothing this tick; the bound was spent above. Only
-                # this skip needs the walk: before one, the probe counts it,
-                # as on main.
+            if walked and self._parked_before_admission(seq):
+                # Phase 2 parks it (walked or not), so it runs nothing this
+                # tick; the bound was spent above. Only this skip needs the
+                # walk: before one, the probe counts it, as on main.
                 continue
             tier_waiter = self._tier_waiter_resume(seq)
             offload_resume = tier_waiter is not None
@@ -1931,9 +1930,9 @@ class Scheduler:
                     break
             if not self._is_admittable_prefill(seq):
                 continue
-            if walked and self._waits_on_prefix(seq):
-                # Parked among the prefix waiters; the bound was spent above
-                # (as in `_probe_local_prefill_work`).
+            if walked and self._parked_before_admission(seq):
+                # Parked by Phase 2; the bound was spent above (as in
+                # `_probe_local_prefill_work`).
                 continue
             tier_waiter = self._tier_waiter_resume(seq)
             if tier_waiter is not None:
@@ -2171,6 +2170,9 @@ class Scheduler:
                     if lookup_skips < 0:
                         break
                 continue
+            if walked and self._held_at_admission_gate(seq):
+                # Phase 2 parks it too; past a walk it was charged above.
+                continue
             examined += 1
             num_new_tokens = seq.num_tokens - seq.num_cached_tokens
             if (
@@ -2225,6 +2227,19 @@ class Scheduler:
         P/D decode tick, the local prefills it passes to reach receives. The
         prefillable-work probes must reach as far as Phase 2 does."""
         return min(16, self.max_num_seqs)
+
+    def _held_at_admission_gate(self, seq: Sequence) -> bool:
+        """Whether the KV connector is not ready to admit `seq` yet
+        (`admission_ready`, as Phase 2 and the idle vote ask it): Phase 2
+        parks it in its place."""
+        admission_ready = getattr(self.kv_connector, "admission_ready", None)
+        return callable(admission_ready) and not admission_ready(seq)
+
+    def _parked_before_admission(self, seq: Sequence) -> bool:
+        """Whether Phase 2 parks `seq` before sizing it: a prefix wait a probe
+        can see (`_waits_on_prefix`) or the connector's admission gate
+        (`_held_at_admission_gate`)."""
+        return self._waits_on_prefix(seq) or self._held_at_admission_gate(seq)
 
     def _waits_on_prefix(self, seq: Sequence) -> bool:
         """Whether Phase 2 parks `seq` among `prefix_waiters` on a prefix wait a
