@@ -69,7 +69,10 @@ class PdAdmissionController:
         if unknown:
             raise ValueError(f"Unknown pd_admission options: {sorted(unknown)}")
         if connector is None or not connector.supports_pd_admission:
-            raise ValueError("pd_admission requires a Mooncake consumer")
+            raise ValueError(
+                "pd_admission requires a supported P/D consumer "
+                "(Mooncake or MoRIIO)"
+            )
         if (
             config.pipeline_parallel_size != 1
             or config.decode_context_parallel_size != 1

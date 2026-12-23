@@ -220,6 +220,9 @@ class KVConnectorSchedulerBase(ABC):
     def close(self) -> None:
         """Release threads or sockets the connector holds at engine shutdown."""
 
+    # A consumer may opt in when it supplies its real receive write range and
+    # reports a terminal only after remote writes can no longer touch the KV.
+    # Admission credits do not replace the connector's PAGE/STATE ownership.
     supports_pd_admission = False
 
     def stage_state_for_send(self, seq: Any, src_slot: int, dst_slot: int) -> None:

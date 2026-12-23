@@ -361,6 +361,7 @@ def consumer_scheduler(stack, hash_block_size=128):
         request_id_to_transfer_id={},
         transfer_id_to_request_id={},
         _block_manager=None,
+        _push_skips_held=True,
     )
     return sched
 
