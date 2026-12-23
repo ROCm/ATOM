@@ -31,7 +31,7 @@ from aiter.dist.parallel_state import (
 from torch.profiler import record_function
 
 from atom import extensions, structured_output
-from atom.config import Config, pp_prefill_token_graphs_on, set_current_atom_config
+from atom.config import Config, set_current_atom_config
 from atom.distributed.group_agreement import agree_kv_budget, group_agree
 from atom.distributed.pcp_utils import (
     PcpBalGroup,
@@ -62,7 +62,6 @@ from atom.kv_transfer.disaggregation import (
 )
 from atom.kv_transfer.disaggregation.factory import warn_unsized_state_transfer_slots
 from atom.metrics.gpu import GPUForwardMetrics, record_gpu_forward
-from atom.model_engine import pp_prefill_token_graphs
 from atom.model_engine.capabilities import dp_lockstep, forward_dp_size
 from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
@@ -92,7 +91,6 @@ from atom.model_engine.page_unit_checkpoint import (
     PagedStateCheckpointSpec,
     published_page_unit_bytes,
 )
-from atom.model_engine.pp_prefill_token_graphs import PPPrefillTokenGraphs
 from atom.model_engine.recapture import RunnerRecapture
 from atom.model_engine.run_labels import build_run_label
 from atom.model_engine.scheduler import (
@@ -1020,9 +1018,6 @@ def _any_greedy(batch: ScheduledBatch, all_greedy: bool) -> bool:
 
 
 class ModelRunner:
-    # PP prefill token graphs under enforce_eager (`pp_prefill_token_graphs`),
-    # None where they do not apply.
-    pp_token_graphs: PPPrefillTokenGraphs | None = None
     # Post-forward state stores issued so far: picks their descriptor slot.
     _post_forward_steps = 0
     # The verify head (`_bind_verify_head`), None where the logits are the
@@ -1078,8 +1073,6 @@ class ModelRunner:
         self._recapture = RunnerRecapture()
         self.kv_cache = None
         self.enforce_eager = config.enforce_eager
-        if pp_prefill_token_graphs_on(config):
-            self.pp_token_graphs = PPPrefillTokenGraphs(self)
         # world_size: the logical TP width, i.e. how many shards each weight is
         # cut into -- what the KV-head math below divides by.
         # tp_world_size: how many of those shards have a process.
@@ -1259,10 +1252,6 @@ class ModelRunner:
         if drafter is not None:
             drafter.arm_aux_capture(self.model)
         self.pp_aux_relay = PPAuxRelay.build(self.config, self.model)
-        if self.pp_aux_relay is not None and self.pp_token_graphs is not None:
-            # Before the warmup compiles the forward: the relay's buffer choice
-            # is frozen into it (`PPAuxRelay.reserve`).
-            self.pp_token_graphs.reserve_relay(self.pp_aux_relay)
         self._refuse_unrelayed_pp_taps(drafter)
         installer = mono_decode_installers.get(hf_config.architectures[0])
         if installer is not None:
@@ -2176,13 +2165,9 @@ class ModelRunner:
         """
         if len(self._fv_ring) == 1:
             return
+        self._fv_idx = (self._fv_idx + 1) % len(self._fv_ring)
         # Select the slot now; _gate_staging_reuse waits on its existing event
         # before any producer writes. Avoid waiting twice on the same event.
-        self._select_forward_vars((self._fv_idx + 1) % len(self._fv_ring))
-
-    def _select_forward_vars(self, idx: int) -> None:
-        """Make ring slot ``idx`` the one the next forward stages into."""
-        self._fv_idx = idx
         self.forward_vars = self._fv_ring[self._fv_idx]
         self.h2d_owner = self._h2d_owners[self._fv_idx]
         self.h2d_groups = self._h2d_groups[self._fv_idx]
@@ -3574,7 +3559,6 @@ class ModelRunner:
             dp_size=dp_size,
             dp_group=get_dp_group().cpu_group if dp_size > 1 else None,
             enforce_eager=self.graphs_off,
-            eager_prefill_token_graphs=self.pp_token_graphs is not None,
             step_needs_eager=self.attn_metadata_builder.step_needs_eager(batch),
             capture_sizes=self.capture_sizes_np,
             is_block_drafter=(
@@ -3990,9 +3974,6 @@ class ModelRunner:
                 pp_enabled = pp_group.world_size > 1
                 if pp_enabled:
                     self._setup_pp_shared_indexer()
-                if self.pp_token_graphs is not None:
-                    # The recording of this step's ring slot.
-                    forward_context.token_graph_variant = self._fv_idx
 
                 intermediate_tensors = recv_aux = None
                 if pp_enabled and not pp_group.is_first_rank:
@@ -4040,8 +4021,7 @@ class ModelRunner:
                             model_output.tensors["hidden_states"].shape[0],
                         )
                     # The forward's own outputs go straight into the next
-                    # stage's ring: nothing is cloned unless a graph owns them.
-                    model_output = pp_prefill_token_graphs.owned_output(model_output)
+                    # stage's ring: nothing is cloned.
                     self._pp_ipc_sender().send(model_output, aux)
                     hidden_states = None
                 elif pp_enabled and not pp_group.is_last_rank:
@@ -4176,8 +4156,7 @@ class ModelRunner:
             from atom.distributed.pp_ipc import PPIpcSender
 
             # The sender copies the forward's outputs without a clone, safe
-            # only while no graph owns them: a replayed prefill token graph's
-            # are cloned first (`pp_prefill_token_graphs.owned_output`).
+            # only while no graph owns them (the NCCL path clones for that).
             assert self._enforce_eager, "PP IPC sends uncloned outputs: eager only"
             self._pp_ipc_tx = PPIpcSender()
         return self._pp_ipc_tx
@@ -5777,24 +5756,17 @@ class ModelRunner:
         # graphs' pool; nothing holds them now.
         release_eager_cache()
 
-    def record_pp_prefill_token_graphs(self) -> int:
-        """Record PP prefill token graphs where they apply
-        (`PPPrefillTokenGraphs.record`); 0 when off."""
-        graphs = self.pp_token_graphs
-        return graphs.record() if graphs is not None else 0
-
-    def _record_tr_graphs(self, buckets=None) -> None:
+    def _record_tr_graphs(self) -> None:
         """Record the model's token graphs (`atom/utils/region_graph.py`) at
-        each prefill bucket of ``buckets`` (default `ATOM_TOKEN_GRAPH_SIZES`),
-        on the builder's synthetic prompt: one warmup forward, then one
-        recording forward."""
+        each prefill bucket of `ATOM_TOKEN_GRAPH_SIZES`, on the builder's
+        synthetic prompt: one warmup forward, then one recording forward."""
         builder = self.attn_metadata_builder
         limit = self.warmup_max_tokens()
-        if buckets is None:
-            buckets = envs.ATOM_TOKEN_GRAPH_SIZES
         # Largest first: each module's buckets share one pool and one input
         # buffer, which the first recording sizes (`TokenGraph`).
-        sizes = sorted({n for n in buckets if 0 < n <= limit}, reverse=True)
+        sizes = sorted(
+            {n for n in envs.ATOM_TOKEN_GRAPH_SIZES if 0 < n <= limit}, reverse=True
+        )
         for running_tokens in sizes:
             # Every rank records this bucket at once and replays it only
             # together, a decoding rank included (`ForwardMode.
@@ -5888,23 +5860,11 @@ class ModelRunner:
             in_hipgraph=True,
         )
         get_forward_context().tr_graph = mode
-        graphs = self.pp_token_graphs
-        get_forward_context().token_graph_variant = (
-            graphs.recording_slot if graphs is not None else None
-        )
         if mode is not None:
             self.h2d_owner.check_sealed()
-        kwargs = {}
-        pp = get_pp_group()
-        if pp.world_size > 1 and not pp.is_first_rank:
-            # What a received step hands the stage, at the bucket's height.
-            kwargs["intermediate_tensors"] = self.model.make_empty_intermediate_tensors(
-                context.scheduled_tokens, self.config.torch_dtype, self.device
-            )
         self.model(
             self.forward_vars["input_ids"].gpu[: context.scheduled_tokens],
             context.positions,
-            **kwargs,
         )
 
     def _verify_step_lm_head(self, hidden_states: torch.Tensor) -> None:

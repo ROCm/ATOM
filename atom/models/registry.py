@@ -96,15 +96,3 @@ def serves_pp_speculation(atom_config) -> bool:
     return method is not None and any(
         method in pp_speculative_methods.get(a, ()) for a in archs
     )
-
-
-# Architectures whose PP prefill token graphs under --enforce-eager
-# (ATOM_PP_PREFILL_TOKEN_GRAPH) a serving run has covered; every other one
-# keeps its prefills eager (`PPPrefillTokenGraphs.record`).
-pp_prefill_token_graph_archs = frozenset({"MiniMaxM3SparseForConditionalGeneration"})
-
-
-def records_pp_prefill_token_graphs(atom_config) -> bool:
-    """Whether the architecture is one PP prefill token graphs cover."""
-    archs = getattr(atom_config.hf_config, "architectures", None) or ()
-    return any(a in pp_prefill_token_graph_archs for a in archs)

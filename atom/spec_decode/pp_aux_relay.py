@@ -65,14 +65,11 @@ class PPAuxRelay:
         # tap, which fires first; every own tap captures into its columns and
         # pack() copies the received taps into the leading ones. The last
         # stage's hooks write into the drafter's own buffers instead.
-        # The write reads no per-step bookkeeping: inside the compiled forward
-        # Dynamo freezes it to the warmup trace. The one choice it makes,
-        # `_resident`, is settled before that warmup (`reserve`): with PP
-        # prefill token graphs (`ATOM_PP_PREFILL_TOKEN_GRAPH`) every step's
-        # captures, recorded, replayed (which runs no hook) or eager, write the
-        # same resident rows, and `pack` hands over a copy of them.
+        # The write reads no bookkeeping: inside the compiled forward Dynamo
+        # freezes it to the warmup trace.
+        # shortcut: a recorded graph would bake the capture-time buffer, so
+        # this holds only while PP stages run their target eagerly.
         self._send: torch.Tensor | None = None
-        self._resident: torch.Tensor | None = None
         self._col = {lid: col for col, lid in enumerate(self.outgoing_ids)}
 
     @classmethod
@@ -119,15 +116,9 @@ class PPAuxRelay:
         def write(tensor, _tokens):
             # TBO is refused under PP, so a forward is never split into ubatches.
             if opens:
-                if self._resident is not None:  # fixed before the warmup
-                    self._send = self._resident[: tensor.shape[0]]
-                else:
-                    self._send = torch.empty(
-                        tensor.shape[0],
-                        width,
-                        device=tensor.device,
-                        dtype=tensor.dtype,
-                    )
+                self._send = torch.empty(
+                    tensor.shape[0], width, device=tensor.device, dtype=tensor.dtype
+                )
             self._send[:, col * h : (col + 1) * h].copy_(tensor)
 
         return write
@@ -140,41 +131,14 @@ class PPAuxRelay:
             self._check_received(received)
             if not self.own_ids:
                 return received[:num_tokens]
-        # Hand the step's buffer over: the send path owns it from here. The
-        # resident rows (`reserve`) are written over by the next step while the
-        # send may still read them: they are copied.
+        # Hand the step's buffer over: the send path owns it from here.
         send, self._send = self._send, None
-        if self._resident is not None:
-            send = self._resident_rows(num_tokens).clone()
         assert (
             send is not None and send.shape[0] == num_tokens
         ), f"PPAuxRelay: no capture of {num_tokens} rows to send"
         if self.incoming_ids:
             send[:, : received.shape[-1]].copy_(received[:num_tokens])
         return send
-
-    def reserve(self, rows: int, device, dtype) -> None:
-        """With PP prefill token graphs, before the model's warmup compiles
-        the forward: the buffer every step's captures write into, ``rows``
-        (the step's token budget) by this stage's send width. None to allocate
-        when this stage captures no tap of its own."""
-        if self.own_ids:
-            width = len(self.outgoing_ids) * self.spec.hidden_size
-            self._resident = torch.empty(rows, width, device=device, dtype=dtype)
-
-    def discard(self) -> None:
-        """Drop a capture no send took (a recording's forwards send nothing)."""
-        self._send = None
-
-    def _resident_rows(self, rows: int) -> torch.Tensor:
-        resident = self._resident
-        if resident is None or resident.shape[0] < rows:
-            raise RuntimeError(
-                f"PPAuxRelay: a token graph of {rows} rows captures target "
-                f"layers {list(self.own_ids)} without a reserved buffer that "
-                "holds them (`reserve`)"
-            )
-        return resident[:rows]
 
     def _check_received(self, received: torch.Tensor | None) -> None:
         if received is None:
