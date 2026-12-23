@@ -491,9 +491,9 @@ class TestGroupPrefillTick:
         from aiter_stub import atom_without_aiter
 
         from atom.model_engine import prefill_delayer
-        from atom.model_engine.engine_core import EngineCore
 
         with atom_without_aiter():
+            from atom.model_engine.engine_core import EngineCore
             from atom.model_ops.attentions.deepseek_v41.backend import (
                 decode_yields_to_group_prefill,
             )
