@@ -29,8 +29,9 @@ created. The save method delegates through a small implementation wrapper.
 Every submitted save has its own context, passed as an executor argument.
 Its identity remains independent when two submissions use the same request
 object. `save_id` and `put_id` are process-local monotonically increasing
-integers. Readers qualify them by the capture, host and process lifetime,
-then `pid`. A PID alone cannot identify a process across restarts.
+integers. Readers qualify them by the capture, host, PID namespace and
+process lifetime, then `pid`. A PID alone cannot identify a process across
+containers or restarts.
 
 Every record includes `req`, `save_generation`, Store `rank`, `dp_rank`,
 `pid`, `native_tid`, `path=save_thread` and `clock=CLOCK_MONOTONIC`.
@@ -118,8 +119,10 @@ check this boundary. Logging exceptions from the new record writer are
 contained.
 
 A native call that remains blocked has no completed record. It must not be
-counted as a zero-duration call. Native phase tracing may supply additional
-in-progress evidence. For completed cross-layer attribution, match the same
+counted as a zero-duration call. The accompanying native phase instrumentation
+also emits its final record on scope exit. Diagnosing a call that remains
+blocked requires thread stacks or other live measurements. For completed
+cross-layer attribution, match the same
 process and `native_tid` and require exactly one native operation fully
 contained in the Python interval. Reject ambiguous matches. Native phase
 durations, successful bytes and transport traffic retain their own units
@@ -134,6 +137,7 @@ returns, native exceptions, preflight refusals, shutdown, missing timing,
 disabled profiling and buffer-safety timing isolation.
 
 Profiling adds host work and log output. The new timestamps isolate native
-call duration and entry preparation from that output, while the save's total
-elapsed time can still include instrumentation overhead. CPU tests do not
+call duration and entry preparation from that output. Legacy `put_ms`, the
+new save service interval and the save's total elapsed time can include
+instrumentation output overhead. CPU tests do not
 measure GPU byte correctness, native throughput or performance improvement.
