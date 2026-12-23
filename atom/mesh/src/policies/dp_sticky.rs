@@ -1,11 +1,11 @@
 //! Data-parallel worker routing with session affinity.
 //!
 //! `dp_sticky` is the session table in [`super::session_affinity`] around
-//! [`LeastInFlightPolicy`]. Requests with a session key (the first non-empty
+//! [`DpStickyPlacement`]. Requests with a session key (the first non-empty
 //! header of `--session-id-headers`, `x-session-id` when that list is empty)
 //! are pinned to the worker picked for the session's first request: the
-//! healthy worker with the fewest in-flight requests, then the fewest session
-//! bindings (idle ones included until the sweeper drops them). Requests without a session key
+//! healthy worker with the least load, then the fewest session bindings (idle
+//! ones included until the sweeper drops them). Requests without a session key
 //! use minimum-load balancing. A stale mapping is replaced when its worker is
 //! no longer healthy or a candidate (another DP rank under idx2idx), the
 //! session has been idle for too long, or a request of the session failed with
@@ -15,26 +15,39 @@
 //! prefix cache, while that worker is within the binding-count bound described
 //! in [`super::session_affinity`].
 //!
-//! In a PD prefill pool (`PolicyFactory::create_from_config` with the prefill
-//! scope) the session table wraps [`LeastPrefillLoadPolicy`] instead: a new
-//! session goes to the healthy worker with the least prefill load, then the
-//! fewest session bindings. A worker's prefill load is the prompt tokens charged to it whose
-//! prefill has not finished ([`Worker::prefill_tokens`]) plus
-//! `request_token_equivalent` per request it is prefilling ([`Worker::load`]).
-//! Sessions differ hugely in size, so the count of sessions a worker holds says
-//! little about the prefill queued on it. The table charges a placement (`new`,
-//! `inherit`, `rebind`, `expired` or `rebalance`) its whole prompt (its tokens,
-//! or its text at [`TEXT_BYTES_PER_TOKEN`] bytes a token), and a hit only what
-//! its prompt grew by since the session's previous request, which the worker's
-//! prefix cache does not hold; a hit whose prompt shrank is charged whole. The
-//! PD routers charge these tokens to the prefill worker and release them when
-//! the prefill leg ends.
-//! With a rebalance factor, an established prefill session that was not
-//! inherited moves at its next request to the least-loaded worker when its
-//! worker's prefill load exceeds `least load * factor + slack`; the move costs
-//! its prefix cache, so it is off by default.
+//! A pool's load is one [`LoadSignal`], read where a session is placed and
+//! where an established session may move:
+//!
+//! - In a regular, decode or encode pool, a worker's in-flight requests
+//!   ([`Worker::load`]). Sessions differ widely in size, so a worker's live
+//!   requests say more about its load than the sessions bound to it. With a
+//!   migrate gap (`--dp-sticky-migrate-gap`, decode and regular pools) an
+//!   established session, inherited ones included, moves at its next request
+//!   to the least-loaded worker when its worker carries at least that many
+//!   in-flight requests more. With `--dp-sticky-migrate-prefix-tokens` T the
+//!   gap of a session grows by one for every T tokens of the prefix its
+//!   worker caches ([`DpStickyMigration`]).
+//! - In a PD prefill pool (`PolicyFactory::create_from_config` with the
+//!   prefill scope), a worker's prefill load: the prompt tokens charged to it
+//!   whose prefill has not finished ([`Worker::prefill_tokens`]) plus
+//!   `request_token_equivalent` per request it is prefilling
+//!   ([`Worker::load`]). The table charges a placement (`new`, `inherit`,
+//!   `rebind`, `expired` or `rebalance`) its whole prompt (its tokens, or its
+//!   text at [`TEXT_BYTES_PER_TOKEN`] bytes a token), and a hit only what its
+//!   prompt grew by since the session's previous request, which the worker's
+//!   prefix cache does not hold; a hit whose prompt shrank is charged whole.
+//!   The PD routers charge these tokens to the prefill worker and release
+//!   them when the prefill leg ends. With a rebalance factor
+//!   (`--dp-sticky-rebalance-factor`), an established session that was not
+//!   inherited moves at its next request to the least-loaded worker when its
+//!   worker's prefill load exceeds `least load * factor + slack`.
+//!
+//! Both moves are one [`MoveRule`],
+//! `load > least * factor + slack + cached prefix / prefix tokens`, which the
+//! session table applies; a move costs the session the prefix its old worker's
+//! cache held, so both are off by default.
 
-use std::sync::Arc;
+use std::{num::NonZeroU32, sync::Arc};
 
 use async_trait::async_trait;
 
@@ -42,7 +55,7 @@ use super::{
     agentic::{AgenticCost, Candidate},
     get_healthy_worker_indices,
     session_affinity::{
-        DecodeProfile, PrefillProfile, SessionAffinityPolicy, SessionAffinityScope, SessionProfile,
+        LoadSignal, MoveRule, SessionAffinityPolicy, SessionAffinityScope, SessionProfile,
     },
     LoadBalancingPolicy, RouteDecision, SelectWorkerInfo, DEFAULT_REQUEST_TOKEN_EQUIVALENT,
     NO_HEALTHY_WORKERS, TEXT_BYTES_PER_TOKEN,
@@ -55,8 +68,8 @@ const DP_STICKY: SessionProfile = SessionProfile {
     name: "dp_sticky",
     result_as_branch: true,
     inherit_parent: true,
-    prefill: None,
-    decode: None,
+    load: LoadSignal::Requests,
+    moves: None,
 };
 
 /// How `dp_sticky` weighs prefill load in a prefill pool, and when it moves an
@@ -81,6 +94,52 @@ impl Default for DpStickyConfig {
             request_token_equivalent: DEFAULT_REQUEST_TOKEN_EQUIVALENT,
             rebalance_factor: None,
             rebalance_slack: 0,
+        }
+    }
+}
+
+impl DpStickyConfig {
+    /// A prefill pool's move rule: with a rebalance factor, a session whose
+    /// worker's prefill load exceeds `least * factor + rebalance_slack`.
+    fn move_rule(&self) -> Option<MoveRule> {
+        self.rebalance_factor.map(|factor| MoveRule {
+            factor,
+            slack: self.rebalance_slack,
+            prefix_tokens: None,
+            // An inherited session is where its parent's prefix is.
+            moves_inherited: false,
+            counts_moved_tokens: false,
+        })
+    }
+}
+
+/// When `dp_sticky` moves an established session in a decode or regular pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DpStickyMigration {
+    /// Move a session at its next request when its worker carries at least
+    /// this many in-flight requests more than the least-loaded worker a move
+    /// may pick (`--dp-sticky-migrate-gap`). At least 1.
+    pub gap: usize,
+    /// Every this many tokens of the prefix the session's worker caches, taken
+    /// to be the longest prompt the session has sent to that worker, raise the
+    /// session's gap by one (`--dp-sticky-migrate-prefix-tokens`): a move
+    /// costs a long session more than a short one. `None`: one gap for every
+    /// session.
+    pub prefix_tokens: Option<NonZeroU32>,
+}
+
+impl DpStickyMigration {
+    /// Over whole requests the gap is `load > least + (gap - 1)`, and the
+    /// prefix adds `cached / prefix_tokens` to what the worker may carry.
+    fn move_rule(&self) -> MoveRule {
+        MoveRule {
+            factor: 1.0,
+            slack: self.gap.saturating_sub(1) as u64,
+            prefix_tokens: self.prefix_tokens,
+            // Inherited sessions too: a parent's fan-out lands its subagents
+            // on one worker, which is where decode load piles up.
+            moves_inherited: true,
+            counts_moved_tokens: true,
         }
     }
 }
@@ -116,27 +175,26 @@ impl SessionAffinityPolicy {
     }
 
     /// `dp_sticky`: sessions placed by fewest in-flight requests, then fewest
-    /// session bindings ([`LeastInFlightPolicy`]), and a placement reported as
-    /// `new`, `rebind` or `expired`. A new session whose parent session is bound
-    /// to a usable candidate goes to the parent's worker (`inherit`) while that
-    /// worker is within the binding-count bound (see the `session_affinity`
-    /// module docs). With `migrate_gap` (`--dp-sticky-migrate-gap`) an
-    /// established session moves (`rebalance`) at its next request when its
-    /// worker carries at least `migrate_gap` in-flight requests more than the
-    /// least-loaded one; the move costs it the prefix its worker's cache held.
+    /// session bindings ([`DpStickyPlacement`] over [`LoadSignal::Requests`]),
+    /// and a placement reported as `new`, `rebind` or `expired`. A new session
+    /// whose parent session is bound to a usable candidate goes to the parent's
+    /// worker (`inherit`) while that worker is within the binding-count bound
+    /// (see the `session_affinity` module docs). With a `migration`
+    /// (`--dp-sticky-migrate-gap`) an established session moves (`rebalance`)
+    /// at its next request when its worker carries at least the gap in
+    /// in-flight requests more than the least-loaded one; the move costs it the
+    /// prefix its worker's cache held, which
+    /// [`DpStickyMigration::prefix_tokens`] weighs.
     pub(crate) fn dp_sticky_scoped(
         settings: SessionSettings,
         scope: SessionAffinityScope,
-        migrate_gap: Option<usize>,
+        migration: Option<DpStickyMigration>,
     ) -> Self {
-        Self::new(
+        Self::dp_sticky_over(
             settings,
-            Arc::new(LeastInFlightPolicy),
             scope,
-            SessionProfile {
-                decode: migrate_gap.map(|gap| DecodeProfile { gap }),
-                ..DP_STICKY
-            },
+            LoadSignal::Requests,
+            migration.map(|migration| migration.move_rule()),
         )
     }
 
@@ -147,43 +205,59 @@ impl SessionAffinityPolicy {
     }
 
     /// `dp_sticky` for a PD prefill pool: as [`Self::dp_sticky_scoped`], but a
-    /// new session goes to the least prefill load ([`LeastPrefillLoadPolicy`]),
-    /// the table charges each request its prompt (a hit only its growth), and
-    /// with a rebalance factor an overloaded session moves (`rebalance`).
+    /// new session goes to the least prefill load ([`DpStickyPlacement`] over
+    /// [`LoadSignal::PrefillTokens`]), the table charges each request its
+    /// prompt (a hit only its growth), and with a rebalance factor an
+    /// overloaded session moves (`rebalance`).
     pub(crate) fn dp_sticky_prefill_with(
         affinity: SessionSettings,
         config: DpStickyConfig,
     ) -> Self {
-        Self::new(
+        let load = LoadSignal::PrefillTokens {
+            request_token_equivalent: config.request_token_equivalent,
+        };
+        Self::dp_sticky_over(
             affinity,
-            Arc::new(LeastPrefillLoadPolicy {
-                request_token_equivalent: config.request_token_equivalent,
-            }),
             SessionAffinityScope::Prefill,
+            load,
+            config.move_rule(),
+        )
+    }
+
+    /// The `dp_sticky` composition over one load: the placement and the move
+    /// rule read the same [`LoadSignal`].
+    fn dp_sticky_over(
+        settings: SessionSettings,
+        scope: SessionAffinityScope,
+        load: LoadSignal,
+        moves: Option<MoveRule>,
+    ) -> Self {
+        Self::new(
+            settings,
+            Arc::new(DpStickyPlacement { load }),
+            scope,
             SessionProfile {
-                prefill: Some(PrefillProfile {
-                    request_token_equivalent: config.request_token_equivalent,
-                    rebalance_factor: config.rebalance_factor,
-                    rebalance_slack: config.rebalance_slack,
-                }),
+                load,
+                moves,
                 ..DP_STICKY
             },
         )
     }
 }
 
-/// `dp_sticky`'s placement in a prefill pool: the healthy worker with the least
-/// prefill load, then the fewest session bindings (the session table passes the
-/// counts when it places a session). A request without a session key goes to
-/// the least prefill load and is reported as `no_session`. Either way the
-/// decision charges the request's prompt.
+/// `dp_sticky`'s placement: the healthy worker with the least load, as `load`
+/// reads it, then the fewest session bindings (the session table passes the
+/// counts when it places a session; without them, a request without a session
+/// key, the least load alone, reported as `no_session`). A placement's branch
+/// is the session layer's. In a prefill pool the decision charges the
+/// request's prompt.
 #[derive(Debug)]
-pub(crate) struct LeastPrefillLoadPolicy {
-    pub request_token_equivalent: u64,
+pub(crate) struct DpStickyPlacement {
+    pub load: LoadSignal,
 }
 
 #[async_trait]
-impl LoadBalancingPolicy for LeastPrefillLoadPolicy {
+impl LoadBalancingPolicy for DpStickyPlacement {
     async fn select_with_decision(
         &self,
         workers: &[Arc<dyn Worker>],
@@ -195,7 +269,7 @@ impl LoadBalancingPolicy for LeastPrefillLoadPolicy {
             .into_iter()
             .min_by_key(|&index| {
                 (
-                    prefill_load(workers[index].as_ref(), self.request_token_equivalent),
+                    self.load.of(workers[index].as_ref()),
                     sessions(index).unwrap_or(0),
                 )
             });
@@ -205,59 +279,24 @@ impl LoadBalancingPolicy for LeastPrefillLoadPolicy {
             NO_HEALTHY_WORKERS
         };
         let mut decision = RouteDecision::branch(branch);
-        decision.prefill_tokens = prompt_tokens(info);
+        if self.load.charges_prompts() {
+            decision.prefill_tokens = prompt_tokens(info);
+        }
         (selected, decision)
     }
 
     fn name(&self) -> &'static str {
-        "least_prefill_load"
+        match self.load {
+            LoadSignal::Requests => "least_in_flight",
+            LoadSignal::PrefillTokens { .. } => "least_prefill_load",
+        }
     }
 
     /// The routing text sizes a prompt that comes without tokens; extracting it
-    /// costs a copy of the messages' text, so only this prefill policy and a
-    /// `dp_sticky` with a migrate gap (which sizes the moved prompt from it)
-    /// ask.
+    /// costs a copy of the messages' text, so only a prefill pool's placement
+    /// asks (and the session layer for a move rule that sizes prompts).
     fn needs_request_text(&self) -> bool {
-        true
-    }
-
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-}
-
-/// `dp_sticky`'s placement: the healthy worker with the fewest in-flight
-/// requests ([`Worker::load`]), then the fewest session bindings. Session
-/// sizes differ widely, so a worker's live request count says more about its
-/// decode load than the sessions bound to it. Without session counts, which
-/// the session table passes only when it places a session, the lowest load: a
-/// request without a session key, reported as `no_session`. A placement's
-/// branch is the session layer's.
-#[derive(Debug, Default)]
-pub(crate) struct LeastInFlightPolicy;
-
-#[async_trait]
-impl LoadBalancingPolicy for LeastInFlightPolicy {
-    async fn select_with_decision(
-        &self,
-        workers: &[Arc<dyn Worker>],
-        info: &SelectWorkerInfo<'_>,
-    ) -> (Option<usize>, RouteDecision) {
-        let counts = info.session_counts;
-        let sessions = |index: usize| counts.and_then(|counts| counts.get(index).copied());
-        let selected = get_healthy_worker_indices(workers)
-            .into_iter()
-            .min_by_key(|&index| (workers[index].load(), sessions(index).unwrap_or(0)));
-        let branch = if selected.is_some() {
-            NO_SESSION
-        } else {
-            NO_HEALTHY_WORKERS
-        };
-        (selected, RouteDecision::branch(branch))
-    }
-
-    fn name(&self) -> &'static str {
-        "least_in_flight"
+        self.load.charges_prompts()
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -317,8 +356,41 @@ mod tests {
         SessionAffinityPolicy::dp_sticky_scoped(
             SessionSettings::default(),
             SessionAffinityScope::Regular,
-            migrate_gap,
+            migrate_gap.map(|gap| DpStickyMigration {
+                gap,
+                prefix_tokens: None,
+            }),
         )
+    }
+
+    /// A gap that grows by one for every `prefix_tokens` cached tokens.
+    fn with_prefix(gap: usize, prefix_tokens: u32) -> SessionAffinityPolicy {
+        SessionAffinityPolicy::dp_sticky_scoped(
+            SessionSettings::default(),
+            SessionAffinityScope::Regular,
+            Some(DpStickyMigration {
+                gap,
+                prefix_tokens: Some(NonZeroU32::new(prefix_tokens).expect("at least 1")),
+            }),
+        )
+    }
+
+    /// Selects a worker for `headers` with a prompt of `tokens` tokens,
+    /// returning the worker and the branch.
+    async fn send(
+        policy: &SessionAffinityPolicy,
+        workers: &[Arc<dyn Worker>],
+        headers: &http::HeaderMap,
+        tokens: usize,
+    ) -> (Option<usize>, &'static str) {
+        let prompt = vec![1u32; tokens];
+        let info = SelectWorkerInfo {
+            headers: Some(headers),
+            tokens: Some(&prompt),
+            ..Default::default()
+        };
+        let (selected, decision) = policy.select_with_decision(workers, &info).await;
+        (selected, decision.branch)
     }
 
     #[test]
@@ -405,6 +477,27 @@ mod tests {
         assert_eq!(
             place(&policy, &ranks, &s, "").await,
             (Some(0), "rebalance", None)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_migration_moves_away_from_the_workers_the_session_failed_on() {
+        let policy = with_gap(Some(3));
+        let ranks = dp_ranks(3);
+        let s = headers("s");
+        assert_eq!(place(&policy, &ranks, &s, "").await.0, Some(0));
+        // s fails on rank 0 and is placed again on rank 1, still avoiding rank 0.
+        policy.on_dispatch_failed(Some(&s), &ranks[0]);
+        assert_eq!(
+            place(&policy, &ranks, &s, "").await,
+            (Some(1), "rebind", None)
+        );
+        // Three above idle rank 2: s moves there, not back to idle rank 0,
+        // which comes first among the least loaded.
+        add_load(&ranks[1], 3);
+        assert_eq!(
+            place(&policy, &ranks, &s, "").await,
+            (Some(2), "rebalance", None)
         );
     }
 
@@ -523,6 +616,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_migrate_gap_sizes_prompts_and_charges_none() {
+        // A gap sizes each prompt, to report what a move carries; only a
+        // prefill pool charges it. A hit and an inherited session carry none.
+        let policy = with_gap(Some(2));
+        let ranks = dp_ranks(2);
+        let text = "x".repeat(80);
+        let parent = headers("p");
+        assert_eq!(
+            place(&policy, &ranks, &parent, &text).await,
+            (Some(0), "new", None)
+        );
+        assert_eq!(
+            place(&policy, &ranks, &parent, &text).await,
+            (Some(0), "hit", None)
+        );
+        assert_eq!(
+            place(&policy, &ranks, &child_headers("c", "p"), &text).await,
+            (Some(0), "inherit", None)
+        );
+    }
+
+    #[tokio::test]
     async fn migrate_gap_moves_a_session_only_at_the_gap() {
         let policy = with_gap(Some(3));
         let workers = dp_workers();
@@ -586,6 +701,179 @@ mod tests {
             workers[0].increment_load();
         }
         assert_eq!(policy.select_worker(&workers, &info).await, Some(0));
+    }
+
+    #[tokio::test]
+    async fn a_cached_prefix_raises_its_sessions_gap() {
+        let policy = with_prefix(2, 1_000);
+        let ranks = dp_ranks(2);
+        let long = headers("long");
+        assert_eq!(send(&policy, &ranks, &long, 3_500).await, (Some(0), "new"));
+        // Four above the least is past the gap of 2, but rank 0 caches the
+        // session's 3,500-token prompt: three full thousands make its gap 5.
+        add_load(&ranks[0], 4);
+        assert_eq!(send(&policy, &ranks, &long, 3_600).await, (Some(0), "hit"));
+        // Five above: it moves.
+        add_load(&ranks[0], 1);
+        assert_eq!(
+            send(&policy, &ranks, &long, 3_700).await,
+            (Some(1), "rebalance")
+        );
+        // Its prompt went with it: rank 1 three above rank 0 is past the plain
+        // gap, not past the 5 that its 3,700 tokens there make.
+        add_load(&ranks[1], 8);
+        assert_eq!(send(&policy, &ranks, &long, 3_800).await, (Some(1), "hit"));
+    }
+
+    #[tokio::test]
+    async fn the_cached_prefix_grows_with_the_sessions_prompts() {
+        let policy = with_prefix(2, 1_000);
+        let ranks = dp_ranks(2);
+        let session = headers("session");
+        // Placed with a prompt below one unit: the plain gap so far.
+        assert_eq!(send(&policy, &ranks, &session, 500).await, (Some(0), "new"));
+        // Its next turn is 3,500 tokens, which rank 0 caches from then on.
+        assert_eq!(
+            send(&policy, &ranks, &session, 3_500).await,
+            (Some(0), "hit")
+        );
+        // Four above the least: past the gap of 2, within the 5 that three
+        // full thousands make.
+        add_load(&ranks[0], 4);
+        assert_eq!(
+            send(&policy, &ranks, &session, 3_600).await,
+            (Some(0), "hit")
+        );
+        add_load(&ranks[0], 1);
+        assert_eq!(
+            send(&policy, &ranks, &session, 3_700).await,
+            (Some(1), "rebalance")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_prefix_below_the_unit_leaves_the_gap_as_it_is() {
+        let policy = with_prefix(2, 1_000);
+        let ranks = dp_ranks(2);
+        let short = headers("short");
+        assert_eq!(send(&policy, &ranks, &short, 900).await, (Some(0), "new"));
+        add_load(&ranks[0], 1);
+        assert_eq!(send(&policy, &ranks, &short, 950).await, (Some(0), "hit"));
+        add_load(&ranks[0], 1);
+        assert_eq!(
+            send(&policy, &ranks, &short, 990).await,
+            (Some(1), "rebalance")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_shorter_request_does_not_lower_the_sessions_prefix() {
+        let policy = with_prefix(2, 1_000);
+        let ranks = dp_ranks(2);
+        let session = headers("session");
+        assert_eq!(
+            send(&policy, &ranks, &session, 8_000).await,
+            (Some(0), "new")
+        );
+        // Nine above the least: past the plain gap, within the 10 that 8,000
+        // cached tokens make. A short request of the session (a side call, a
+        // subagent that shares the binding) still finds that prefix on rank 0.
+        add_load(&ranks[0], 9);
+        assert_eq!(
+            send(&policy, &ranks, &session, 2_000).await,
+            (Some(0), "hit")
+        );
+        // The session's next long turn is weighed by it too, not by the 2,000.
+        assert_eq!(
+            send(&policy, &ranks, &session, 8_100).await,
+            (Some(0), "hit")
+        );
+        add_load(&ranks[0], 1);
+        assert_eq!(
+            send(&policy, &ranks, &session, 8_200).await,
+            (Some(1), "rebalance")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_cached_prefix_is_sized_from_the_routing_text_too() {
+        let policy = with_prefix(2, 1_000);
+        let ranks = dp_ranks(2);
+        let session = headers("session");
+        // 16,000 bytes are 4,000 tokens: the gap is 6.
+        let text = "x".repeat(16_000);
+        assert_eq!(place(&policy, &ranks, &session, &text).await.0, Some(0));
+        add_load(&ranks[0], 5);
+        assert_eq!(
+            place(&policy, &ranks, &session, &text).await,
+            (Some(0), "hit", None)
+        );
+        add_load(&ranks[0], 1);
+        assert_eq!(
+            place(&policy, &ranks, &session, &text).await,
+            (Some(1), "rebalance", None)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_without_a_prompt_keeps_the_sessions_prefix() {
+        let policy = with_prefix(2, 1_000);
+        let ranks = dp_ranks(2);
+        let session = headers("session");
+        assert_eq!(
+            send(&policy, &ranks, &session, 8_000).await,
+            (Some(0), "new")
+        );
+        add_load(&ranks[0], 9);
+        assert_eq!(
+            place(&policy, &ranks, &session, "").await,
+            (Some(0), "hit", None)
+        );
+        // That request lowered nothing: the next sized one is still weighed
+        // by the 8,000 tokens.
+        assert_eq!(
+            send(&policy, &ranks, &session, 8_000).await,
+            (Some(0), "hit")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_placed_again_starts_from_the_request_that_is_placed() {
+        let policy = with_prefix(2, 1_000);
+        let ranks = dp_ranks(3);
+        let session = headers("session");
+        assert_eq!(
+            send(&policy, &ranks, &session, 8_000).await,
+            (Some(0), "new")
+        );
+        // The session fails on rank 0 and is placed again with a short prompt:
+        // rank 1 caches those 500 tokens, not the 8,000 that rank 0 held.
+        policy.on_dispatch_failed(Some(&session), &ranks[0]);
+        assert_eq!(
+            send(&policy, &ranks, &session, 500).await,
+            (Some(1), "rebind")
+        );
+        add_load(&ranks[1], 2);
+        assert_eq!(
+            send(&policy, &ranks, &session, 600).await,
+            (Some(2), "rebalance")
+        );
+    }
+
+    #[tokio::test]
+    async fn without_prefix_tokens_every_session_has_the_same_gap() {
+        let policy = with_gap(Some(2));
+        let ranks = dp_ranks(2);
+        let long = headers("long");
+        assert_eq!(
+            send(&policy, &ranks, &long, 100_000).await,
+            (Some(0), "new")
+        );
+        add_load(&ranks[0], 2);
+        assert_eq!(
+            send(&policy, &ranks, &long, 100_000).await,
+            (Some(1), "rebalance")
+        );
     }
 
     #[tokio::test]
@@ -1089,6 +1377,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_factor_that_is_not_a_number_moves_no_session() {
+        // Startup rejects such a factor; a policy built with one keeps every
+        // session, as `load > NaN` never holds.
+        let policy = rebalancing(f64::NAN, 0);
+        let ranks = prefill_ranks(2);
+        let session = headers("s");
+        assert_eq!(place(&policy, &ranks, &session, "").await.0, Some(0));
+        let _busy = prefilling(&ranks[0], 100_000);
+        assert_eq!(
+            place(&policy, &ranks, &session, "").await,
+            (Some(0), "hit", None)
+        );
+    }
+
+    #[tokio::test]
     async fn rebalancing_measures_against_usable_workers_only() {
         let policy = rebalancing(2.0, 1000);
         let ranks = prefill_ranks(3);
@@ -1159,7 +1462,8 @@ mod tests {
             "rebalance"
         );
 
-        // A decode pool's dp_sticky has no prefill profile, so it never moves.
+        // A decode pool's dp_sticky without a migrate gap has no move rule, so
+        // it never moves.
         let decode_policy = SessionAffinityPolicy::dp_sticky();
         let decode = dp_workers();
         assert_eq!(
@@ -1705,5 +2009,100 @@ mod tests {
             .select_worker(&workers, &SelectWorkerInfo::default())
             .await;
         assert_eq!(selected, Some(1));
+    }
+
+    /// The keyed request path, per request, for sessions that keep their
+    /// worker: `cargo test --release --lib policies::dp_sticky::tests::bench --
+    /// --ignored --nocapture --test-threads=1`. `DP_STICKY_BENCH_REQUESTS`
+    /// (400k) requests over 2,000 established sessions on 8, 16 and 64 ranks.
+    #[test]
+    #[ignore]
+    fn bench_established_sessions() {
+        fn size(name: &str, default: usize) -> usize {
+            std::env::var(name)
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(default)
+        }
+        let requests = size("DP_STICKY_BENCH_REQUESTS", 400_000);
+        let sessions: Vec<http::HeaderMap> = (0..2_000)
+            .map(|id| headers(&format!("session-{id}")))
+            .collect();
+        let tokens = vec![7u32; 1_000];
+        type Case = (&'static str, fn() -> SessionAffinityPolicy, usize, usize);
+        let rebalancing = || {
+            SessionAffinityPolicy::dp_sticky_prefill(DpStickyConfig {
+                rebalance_factor: Some(1.5),
+                ..DpStickyConfig::default()
+            })
+        };
+        // (case, policy, in-flight requests a rank, prefill tokens a rank)
+        let cases: [Case; 6] = [
+            ("decode, no gap", || with_gap(None), 20, 0),
+            ("decode, gap 4, idle ranks", || with_gap(Some(4)), 0, 0),
+            (
+                "decode, gap 4, 20 in flight a rank",
+                || with_gap(Some(4)),
+                20,
+                0,
+            ),
+            (
+                "decode, gap 4, prefix tokens 16384",
+                || with_prefix(4, 16_384),
+                20,
+                0,
+            ),
+            (
+                "prefill, no factor",
+                || SessionAffinityPolicy::dp_sticky_prefill(DpStickyConfig::default()),
+                4,
+                50_000,
+            ),
+            ("prefill, factor 1.5", rebalancing, 4, 50_000),
+        ];
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        for ranks in [8usize, 16, 64] {
+            for (case, policy, in_flight, prefill_tokens) in &cases {
+                let policy = policy();
+                let workers: Vec<Arc<dyn Worker>> = (0..ranks)
+                    .map(|rank| {
+                        Arc::new(
+                            DPAwareWorkerBuilder::new("http://worker:8000", rank, ranks).build(),
+                        ) as Arc<dyn Worker>
+                    })
+                    .collect();
+                for worker in &workers {
+                    (0..*in_flight).for_each(|_| worker.increment_load());
+                    worker.charge_prefill_tokens(*prefill_tokens);
+                }
+                // The first round places the sessions; the others are hits.
+                let mut samples: Vec<f64> = (0..6)
+                    .map(|_| {
+                        let started = Instant::now();
+                        runtime.block_on(async {
+                            for request in 0..requests {
+                                let info = SelectWorkerInfo {
+                                    headers: Some(&sessions[request % sessions.len()]),
+                                    tokens: Some(&tokens),
+                                    ..Default::default()
+                                };
+                                let picked = policy.select_with_decision(&workers, &info).await;
+                                std::hint::black_box(picked);
+                            }
+                        });
+                        started.elapsed().as_nanos() as f64 / requests as f64
+                    })
+                    .skip(1)
+                    .collect();
+                samples.sort_by(|a, b| a.total_cmp(b));
+                println!(
+                    "BENCH dp_sticky ranks={ranks:<2} {case:<36} {:>7.1} ns/request (median of 5; min {:.1})",
+                    samples[samples.len() / 2],
+                    samples[0]
+                );
+            }
+        }
     }
 }

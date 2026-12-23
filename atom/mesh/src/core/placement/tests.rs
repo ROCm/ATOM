@@ -821,7 +821,7 @@ mod d_pd_planning {
     }
 
     /// Picks the worker with the fewest prompt tokens in flight, as
-    /// `LeastPrefillLoadPolicy` weighs them.
+    /// `dp_sticky`'s prefill placement (`DpStickyPlacement`) weighs them.
     #[derive(Debug)]
     struct LeastPrefillTokens;
     #[async_trait::async_trait]
