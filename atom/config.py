@@ -2649,8 +2649,8 @@ class Config:
     # Sleep (`release_memory`) normally frees the weights and the KV pool and
     # recaptures the decode CUDA graphs on wake. Set this to keep both
     # allocated instead, so the addresses the graphs captured stay valid and
-    # nothing is recaptured -- recapture is what faults under
-    # PYTORCH_CUDA_ALLOC_CONF=expandable_segments.
+    # nothing is recaptured -- recapture is what faults under expandable
+    # segments.
     #
     # The cost is that sleep no longer returns that memory to the allocator, so
     # a colocated trainer that sleeps the rollout engine to get its memory back
@@ -3602,6 +3602,11 @@ class Config:
         if not is_plugin_mode():
             if self.torch_profiler_dir is not None:
                 os.makedirs(self.torch_profiler_dir, exist_ok=True)
+                if os.environ.get("ROCPROFILER_REGISTER_ENABLED") == "0":
+                    logger.warning(
+                        "ROCPROFILER_REGISTER_ENABLED=0: the torch profiler "
+                        "trace will have no GPU kernels; set it to 1 to profile"
+                    )
             assert self.torch_profiler_dir is None or os.path.isdir(
                 self.torch_profiler_dir
             ), f"torch_profiler_dir {self.torch_profiler_dir} is not a valid directory"
