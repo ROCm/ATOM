@@ -6,13 +6,19 @@
 class StepOverrideModel:
     """Base of a mono routing wrapper whose runner serves whole decode steps.
 
-    ``ModelRunner.run_model`` offers it each decode step (``step_override``). It returns None and the production path
+    ``ModelRunner.run_model`` offers it each decode step (``step_override``), replayed by a graph or run eagerly; a
+    prefill, a dummy step and a graph capture are never offered. It returns None and the production path
     runs, or the step's served outputs: ``verify_outputs(bs)``, the rejection sampler's ``(output_token_ids [bs, k + 1],
     verdict [3, bs])``, and ``output_stream``, the stream those outputs are ready on (the output copy waits for it, not
     for whatever the model queued after them)."""
 
     def step_override(self, input_ids, running_bs: int, batch):
         raise NotImplementedError
+
+    def startup(self, input_ids, attn_metadata) -> None:
+        """``ModelRunner.capture_cudagraph`` hook, run after the captures: prepare the steps this model serves.
+        ``attn_metadata``: a decode capture batch's metadata; ``input_ids``: the input-id buffer. Default: nothing.
+        """
 
     def settle_outputs(self, deferred: bool) -> None:
         """``ModelRunner.postprocess``, just before it hands token ids out (every forward, served by this model or

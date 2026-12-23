@@ -284,7 +284,9 @@ def server(monkeypatch):
         "engine",
         SimpleNamespace(
             config=SimpleNamespace(
-                generation_config=SimpleNamespace(), max_model_len=8192
+                generation_config=SimpleNamespace(),
+                max_model_len=8192,
+                hf_config=SimpleNamespace(architectures=None),
             ),
             io_processor=SimpleNamespace(encode_prompt=lambda *_a, **_kw: [0, 0]),
         ),
