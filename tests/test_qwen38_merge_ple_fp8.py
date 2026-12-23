@@ -542,6 +542,35 @@ def test_merge_refuses_an_index_entry_outside_the_checkpoint(checkpoints, entry,
     assert not out.exists()
 
 
+def test_link_never_copies_over_an_existing_file(tmp_path):
+    """A destination that already exists (another merge's hard link) is not
+    rewritten through its link."""
+    scratch = tmp_path / "scratch"
+    scratch.write_text("theirs")
+    dst = tmp_path / "dst"
+    os.link(scratch, dst)
+    src = tmp_path / "src"
+    src.write_text("ours")
+    with pytest.raises(FileExistsError):
+        tool._link(str(src), str(dst))
+    assert scratch.read_text() == "theirs"
+
+
+def test_a_second_merge_into_the_same_output_is_refused(checkpoints):
+    """The lock file of a merge in progress refuses another one; it neither
+    links over the first one's files nor clears them."""
+    base, src, out, _, _ = checkpoints
+    out.mkdir()
+    (out / tool.LOCK).write_text("")
+    with pytest.raises(ValueError, match="another merge is writing it"):
+        tool._reserve(str(out))
+    assert os.listdir(out) == [tool.LOCK]
+    # a finished merge leaves no lock behind
+    (out / tool.LOCK).unlink()
+    tool.merge(str(base), str(src), str(out))
+    assert not (out / tool.LOCK).exists()
+
+
 def test_merge_of_a_base_config_without_text_config(checkpoints):
     """A flat config gains the dtype at the top level only."""
     base, src, out, _, _ = checkpoints

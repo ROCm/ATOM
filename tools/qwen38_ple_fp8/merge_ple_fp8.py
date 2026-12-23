@@ -33,7 +33,8 @@ copy or a hub cache snapshot directory), not hub ids:
 
 Both checkpoints must have the same n-gram shard names, ``--base``'s weight
 files must sit in its top directory (the only place ATOM loads them from), and
-``--out`` must be new or empty. Everything is checked (index entries, files,
+``--out`` must be new or empty (a lock file in it refuses a second merge
+writing it at the same time). Everything is checked (index entries, files,
 tensor names, the FP8 rows' dtype and their shape against ``--base``'s, the
 scale's shape, read from the headers, and ``--base``'s ``config.json``) before
 ``--out`` is created; if writing fails anyway, what was written is removed, so
@@ -52,6 +53,7 @@ import sys
 NGRAM = "ngram_embedding"
 SHARDS_PER_FILE = 16
 INDEX = "model.safetensors.index.json"
+LOCK = ".merge_ple_fp8.lock"
 
 
 def _relative(root: str, file: str) -> str:
@@ -85,8 +87,28 @@ def _link(src: str, dst: str) -> None:
     a hub cache snapshot holds only relative ones); copy it across filesystems."""
     try:
         os.link(os.path.realpath(src), dst)
+    except FileExistsError:
+        # copying over `dst` would rewrite whatever file it is a link to
+        raise
     except OSError:
         shutil.copy2(src, dst)
+
+
+def _reserve(out: str) -> bool:
+    """Make `out` this merge's alone: a second merge into it cannot create the
+    lock file, so it never links over or clears this one's files. Returns
+    whether `out` was created."""
+    created = not os.path.exists(out)
+    os.makedirs(out, exist_ok=True)
+    lock = os.path.join(out, LOCK)
+    try:
+        os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    except FileExistsError:
+        raise ValueError(f"{out}: another merge is writing it") from None
+    if os.listdir(out) != [LOCK]:
+        os.unlink(lock)
+        raise ValueError(f"{out}: the output directory must be new or empty")
+    return created
 
 
 def _nople(file: str) -> str:
@@ -265,14 +287,15 @@ def merge(base: str, fp8_source: str, out: str) -> dict:
                     shutil.copy2(os.path.join(root, file), os.path.join(out, rel))
         return out_map
 
-    created = not os.path.exists(out)
-    os.makedirs(out, exist_ok=True)
+    created = _reserve(out)
     try:
-        return write()
+        out_map = write()
     except BaseException:
-        # a retry needs `out` new or empty again
+        # a retry needs `out` new or empty again (the lock goes too)
         _clear(out, created)
         raise
+    os.unlink(os.path.join(out, LOCK))
+    return out_map
 
 
 def main(argv=None) -> int:
