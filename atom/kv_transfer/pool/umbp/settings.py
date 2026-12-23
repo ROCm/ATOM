@@ -26,7 +26,13 @@ Example::
                  then reports the store in `/kv_event_sources`, and reports a
                  block its group and the store could not supply as removed
                  from the `CPU` medium, so that a router can count what the
-                 store still holds. Empty (default): no store.
+                 store still holds. Empty (default): no store. Refused with
+                 `transport` "fabric": that report reads a probe's count as
+                 "a pool of the group or the store holds it", which is
+                 checked against one UMBP server only; a probe across peered
+                 services is put together from several trays. The setting
+                 changes what the rank reports, not what its server stores
+                 or a fetch loads.
 `share_ratio`    fraction of the paged blocks UMBP manages and shares, in
                  [0, 1]. This process always allocates the pool; UMBP adopts
                  that fraction of its blocks and the rest stays private. 1
@@ -188,6 +194,19 @@ class UmbpPoolSettings:
         transport = str(extra.get("transport", "ipc")).strip().lower()
         if transport not in ("ipc", "fabric"):
             raise ValueError("umbp_pool transport must be 'ipc' or 'fabric'")
+        if store and transport == "fabric":
+            # The miss report (`UmbpL1Pool.fetch_async`) reads the probe's
+            # count as "a pool of the group or the store holds it", which is
+            # checked against one UMBP server. Across peered services the
+            # count is put together from several trays.
+            raise ValueError(
+                f"umbp_pool store={store!r} is refused with transport 'fabric': "
+                "the rank would report blocks as gone from the store by a "
+                "probe's count, and what that count covers is checked for one "
+                "UMBP server ('ipc') only. Leave 'store' unset with fabric: the "
+                "setting changes what the rank reports, not what the server "
+                "stores"
+            )
         node_id = str(extra.get("node_id", "") or "").strip()
         group = str(extra.get("group", "") or "").strip()
         if transport == "fabric" and (not node_id or not group):
