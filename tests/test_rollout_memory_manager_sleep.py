@@ -763,6 +763,7 @@ def test_allocate_kv_cache_takes_its_barrier_only_when_asked(
         ),
         _kv_pool_memory=lambda: pool_memory,
         pool_plan=SimpleNamespace(total_reserved_bytes=0),
+        _return_routed_experts=False,
     )
     barriers = []
     monkeypatch.setattr(model_runner, "kv_cache_bindings", lambda runner: [])
