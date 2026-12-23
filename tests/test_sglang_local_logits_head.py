@@ -4,8 +4,8 @@
 """Who projects the Qwen4Exp hidden states to logits under SGLang, on CPU.
 
 SGLang multiplies a plain ``lm_head`` itself. ``sglang_logits_head`` makes it call
-ATOM's ``ParallelLMHead.local_logits`` instead, for the target and for the MTP draft, in
-every step but a prefill and on gfx942 only.
+ATOM's ``ParallelLMHead.local_logits`` instead, for the target and for the MTP draft, while
+a decode, verify or draft graph is captured and on 80-CU gfx942 only.
 """
 
 import importlib
@@ -62,8 +62,9 @@ def plugin():
 
 
 @pytest.fixture(autouse=True)
-def on_gfx942(plugin, monkeypatch):
+def capturing_on_mi308x(plugin, monkeypatch):
     monkeypatch.setattr(plugin.base, "_aiter_projects_lm_head", lambda: True)
+    monkeypatch.setattr(plugin.base, "get_is_capture_mode", lambda: True)
 
 
 def _batch(prefill=False, **attributes):
@@ -141,16 +142,26 @@ def test_a_prefill_keeps_sglangs_projection(plugin):
     assert plugin.base.sglang_logits_head(head, _LogitsProcessor(), prefill) is head
 
 
-@pytest.mark.parametrize("gfx", ["gfx942", "gfx950", "gfx1250"])
-def test_only_gfx942_leaves_sglangs_projection(plugin, monkeypatch, gfx):
-    monkeypatch.undo()  # the real check, against AITER's answer below
+def test_an_eager_decode_keeps_sglangs_projection(plugin, monkeypatch):
+    monkeypatch.setattr(plugin.base, "get_is_capture_mode", lambda: False)
+    head = _Head()
+    assert plugin.base.sglang_logits_head(head, _LogitsProcessor(), _batch()) is head
+
+
+@pytest.mark.parametrize(
+    "gfx, cus", [("gfx942", 80), ("gfx942", 304), ("gfx950", 80), ("gfx1250", 80)]
+)
+def test_only_mi308x_leaves_sglangs_projection(plugin, monkeypatch, gfx, cus):
+    monkeypatch.undo()  # the real check, against AITER's answers below
+    monkeypatch.setattr(plugin.base, "get_is_capture_mode", lambda: True)
     chip_info = importlib.import_module("aiter.jit.utils.chip_info")
     monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: gfx, raising=False)
+    monkeypatch.setattr(chip_info, "get_cu_num", lambda: cus, raising=False)
     plugin.base._aiter_projects_lm_head.cache_clear()
     try:
         head = _Head()
         picked = plugin.base.sglang_logits_head(head, _LogitsProcessor(), _batch())
-        assert (picked is not head) == (gfx == "gfx942")
+        assert (picked is not head) == ((gfx, cus) == ("gfx942", 80))
     finally:
         plugin.base._aiter_projects_lm_head.cache_clear()
 

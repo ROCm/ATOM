@@ -20,6 +20,7 @@ import torch
 from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.runtime_context import get_parallel
 from torch import nn
 
@@ -98,10 +99,10 @@ class LocalLogitsHead:
 
 @functools.cache
 def _aiter_projects_lm_head() -> bool:
-    """SGLang has run with AITER's LM head kernels on gfx942 only."""
-    from aiter.jit.utils.chip_info import get_gfx_runtime
+    """SGLang has run with AITER's LM head kernels on 80-CU gfx942 (MI308X) only."""
+    from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
 
-    return get_gfx_runtime() == "gfx942"
+    return get_gfx_runtime() == "gfx942" and get_cu_num() == 80
 
 
 def sglang_logits_head(
@@ -109,18 +110,20 @@ def sglang_logits_head(
 ) -> Any:
     """The head to pass to ``logits_processor`` for ATOM's ``lm_head``.
 
-    ``LocalLogitsHead`` on gfx942 for the steps that SGLang replays from CUDA graphs:
-    decode, verify and draft. SGLang keeps its own ``hidden @ weight.T``
+    ``LocalLogitsHead`` on 80-CU gfx942 while SGLang warms up and records the CUDA graph
+    of a decode, verify or draft step. SGLang keeps its own ``hidden @ weight.T``
 
-    - for a prefill: it runs eagerly, where ``tgemm``'s dispatch takes more host time
+    - for an eager step, such as a prefill: ``tgemm``'s dispatch takes more host time
       than ``torch.matmul``;
     - on other GPUs, where SGLang has not run with AITER's kernels for the head;
     - for FP32 logits, an RL on-policy target and a head with a bias, which it leaves
       out.
     """
     if (
-        # Not is_extend(), which is also true for a verify.
-        forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
+        not get_is_capture_mode()
+        # Not is_extend(), which is also true for a verify. A breakable prefill graph
+        # projects eagerly, and is in capture mode when it is replayed.
+        or forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
         or logits_processor.use_fp32_lm_head
         or logits_processor.rl_on_policy_target is not None
         or lm_head.bias is not None
