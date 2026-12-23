@@ -64,8 +64,9 @@ def quantization_format(config) -> Literal["native", "fp4ptpc"]:
     Native: FP8 32x32 dense linears and FP4 routed experts, both scaled by
     e8m0. FP4PTPC (`w8a8_fp8`): the native checkpoint with the linears
     `layers.converted_linear_config` covers stored as per-channel FP8 (an F32
-    `[N, 1]` `weight_scale`); its routed experts, `wo_a`, engram tables and
-    draft stay native.
+    `[N, 1]` `weight_scale`); its routed experts, `wo_a` and engram tables
+    stay native, and so does the draft unless the checkpoint converted the
+    draft's linears too (`fp4ptpc_draft`).
     """
     method = config.get("quant_method")
     if method not in ("fp8", FP4PTPC_METHOD):
@@ -256,11 +257,13 @@ class DeepseekV41Config(PretrainedConfig):
     model_type = "deepseek_v41"
 
 
-def normalize_hf_config(raw: dict) -> DeepseekV41TextConfig:
+def normalize_hf_config(raw: dict, model=None) -> DeepseekV41TextConfig:
     """Keep ATOM's flat text interface and an independent full multimodal config.
 
     The full config uses separate objects, avoiding a text->root->text cycle in
     HF serialization. GPU topology objects are not stored inside the HF config.
+    With `model`, the checkpoint `raw` was read from, an FP4PTPC config also
+    records whether its draft's linears are converted (`fp4ptpc_draft`).
     """
     if raw.get("model_type") != "deepseek_v41":
         raise ValueError("Expected model_type=deepseek_v41")
@@ -355,6 +358,12 @@ def normalize_hf_config(raw: dict) -> DeepseekV41TextConfig:
     root_data["text_config"] = DeepseekV41TextConfig(**deepcopy(text))
     root_data["vision_config"] = DeepseekV41VisionConfig(**vision)
     config._multimodal_config = DeepseekV41Config(**root_data)
+    if fp4ptpc and model is not None:
+        # Whether the checkpoint converted the draft's linears too: only its
+        # weights tell, None while they are not there yet.
+        from .weights import draft_linears_converted
+
+        config.fp4ptpc_draft = draft_linears_converted(model)
     return config
 
 

@@ -4,7 +4,8 @@
 """The V4.1 DSpark draft takes its linears' format when it is built, on the
 GPU-less CI (through `tests/aiter_stub.py`). A config read before the weights
 were downloaded does not know it yet (`fp4ptpc_draft` None), so the draft asks
-the checkpoint then; a known format asks nothing."""
+the checkpoint then; a known format asks nothing. A per-channel draft's
+context projection quantizes its own input."""
 
 from types import SimpleNamespace
 
@@ -21,9 +22,16 @@ def dspark():
         yield load("atom.models.deepseek_v41.dspark")
 
 
+@pytest.fixture(scope="module")
+def layers(dspark):
+    import sys
+
+    return sys.modules["atom.models.deepseek_v41.layers"]
+
+
 def _build(dspark, monkeypatch, fp4ptpc_draft, **engine):
-    """Build the draft with its layers stubbed out; its config, and whether
-    the draft it quantizes has per-channel linears."""
+    """Build the draft with its layers stubbed out; its config, and the
+    config stage 0 (which builds `main_proj`) is given."""
     from atom.config import DSparkConfig
 
     args = SimpleNamespace(
@@ -49,20 +57,27 @@ def _build(dspark, monkeypatch, fp4ptpc_draft, **engine):
     )
     # An FP4PTPC draft is refused unless its routed experts are converted.
     monkeypatch.setattr(dspark, "routed_experts_are_ptpc", lambda *a: True)
-    monkeypatch.setattr(dspark, "DraftBlock", lambda *a, **kw: nn.Identity())
+    stages = {}
+
+    def block(config, spec, stage, **kw):
+        stages[stage] = config
+        return nn.Identity()
+
+    monkeypatch.setattr(dspark, "DraftBlock", block)
     monkeypatch.setattr(dspark, "RotaryEmbedding", lambda *a, **kw: nn.Identity())
     config = SimpleNamespace(
         hf_config=args, dspark=DSparkConfig(), max_num_seqs=4, **engine
     )
     dspark.DeepseekV41DSpark(config)
-    return args, seen[0].fp4ptpc
+    assert stages[0] is seen[0]
+    return args, stages[0]
 
 
 @pytest.mark.parametrize("known", [False, True])
 def test_a_known_format_asks_no_checkpoint(dspark, monkeypatch, known):
     # This engine config names no checkpoint (`model`), as test builds do.
-    _, fp4ptpc = _build(dspark, monkeypatch, known)
-    assert fp4ptpc is known
+    _, draft = _build(dspark, monkeypatch, known)
+    assert draft.fp4ptpc is known
 
 
 @pytest.mark.parametrize("scale, converted", [("scale", False), ("weight_scale", True)])
@@ -72,7 +87,71 @@ def test_a_deferred_format_is_read_from_the_downloaded_checkpoint(
     save_file(
         {f"mtp.0.attn.wkv.{scale}": torch.ones(1, 1)}, tmp_path / "shard0.safetensors"
     )
-    args, fp4ptpc = _build(dspark, monkeypatch, None, model=str(tmp_path))
-    assert fp4ptpc is converted
+    args, draft = _build(dspark, monkeypatch, None, model=str(tmp_path))
+    assert draft.fp4ptpc is converted
     # Recorded, so later readers of the config need not ask again.
     assert args.fp4ptpc_draft is converted
+
+
+@pytest.mark.parametrize("converted", [False, True])
+def test_main_proj_follows_the_drafts_format(dspark, layers, monkeypatch, converted):
+    # Stage 0 builds `main_proj` with `converted_linear_config` of its config.
+    _, draft = _build(dspark, monkeypatch, converted)
+    spec = layers.converted_linear_spec(draft)
+    native = layers.converted_linear_spec(SimpleNamespace(fp4ptpc=False))
+    per_token = spec.quant_type == layers.QuantType.per_Token
+    assert per_token is converted
+    assert (spec == native) is not converted
+
+
+class _Draft:
+    """The part of `DeepseekV41DSpark` the context projection reads."""
+
+    def __init__(self, dspark, main_proj):
+        self.mtp = [SimpleNamespace(main_proj=main_proj)]
+        self.concat_taps = dspark.DeepseekV41DSpark.concat_taps
+
+    def project(self, dspark, taps):
+        return dspark.DeepseekV41DSpark._project_taps(self, taps)
+
+
+def _main_proj(calls, group_rows):
+    def main_proj(x, **kw):
+        calls.append((x, kw))
+        return x
+
+    main_proj.runs_bf16 = False
+    main_proj.native_a8_group_rows = group_rows
+    return main_proj
+
+
+def test_a_per_channel_main_proj_takes_the_joined_taps(dspark, monkeypatch):
+    def quantize_fp8_taps(taps):
+        raise AssertionError("a per-channel main_proj quantizes its own input")
+
+    monkeypatch.setattr(dspark, "quantize_fp8_taps", quantize_fp8_taps)
+    calls = []
+    taps = [torch.full((4, 8), float(i)) for i in range(3)]
+    _Draft(dspark, _main_proj(calls, None)).project(dspark, taps)
+    ((x, kw),) = calls
+    assert kw == {}
+    assert torch.equal(x, torch.cat(taps, dim=-1).unsqueeze(0))
+
+
+def test_a_group_fp8_main_proj_takes_the_quantized_taps(dspark, monkeypatch):
+    rows, scales = torch.zeros(4, 24), torch.ones(4, 1)
+    monkeypatch.setattr(dspark, "quantize_fp8_taps", lambda taps: (rows, scales))
+    calls = []
+    taps = [torch.ones(4, 8) for _ in range(3)]
+    _Draft(dspark, _main_proj(calls, 32)).project(dspark, taps)
+    ((x, kw),) = calls
+    assert torch.equal(x, rows.unsqueeze(0))
+    assert torch.equal(kw["x_scale"], scales.unsqueeze(0))
+
+
+def test_the_draft_loads_with_its_own_routed_experts(dspark):
+    # `Drafter.load_weights` reads the draft's checkpoint with this config.
+    config = SimpleNamespace(n_routed_experts=384, dspark_n_routed_experts=128)
+    loaded = dspark.DeepseekV41DSpark.weight_load_config(None, config)
+    assert loaded.n_routed_experts == 128
+    assert config.n_routed_experts == 384

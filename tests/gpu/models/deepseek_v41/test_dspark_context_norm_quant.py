@@ -44,6 +44,7 @@ def _main_proj(x, x_scale):
 
 
 _main_proj.runs_bf16 = False  # an FP8 `main_proj`
+_main_proj.native_a8_group_rows = 32  # its group-32 GEMM, which takes the scales
 
 
 @pytest.mark.parametrize("width", [1, 37, 384])

@@ -38,9 +38,16 @@ class _CpuTorch:
 
 
 @pytest.fixture(scope="module")
-def topK_module():
+def modules():
     with atom_under_stubs() as load:
-        yield load("atom.model_ops.topK")
+        # `moe` reads its buffers through this same `topK`.
+        moe = load("atom.model_ops.moe")
+        yield SimpleNamespace(moe=moe, topK=load("atom.model_ops.topK"))
+
+
+@pytest.fixture(scope="module")
+def topK_module(modules):
+    return modules.topK
 
 
 @pytest.fixture
@@ -146,3 +153,84 @@ def test_gathered_rows_take_their_layers_shared_ids(topK):
     topk_ids[:, 6] = -7
     topK.reassign_gathered_shared_ids(layer, topk_ids)
     assert (topk_ids[:, 6] == 384).all()
+
+
+def _routed_ids(weights, ids):
+    """Stands in for a routing kernel: the routed columns it is handed get
+    ids 0..top_k-1, in place."""
+    ids.copy_(torch.arange(ids.shape[1], dtype=torch.int32))
+
+
+@pytest.mark.parametrize("scoring", ["sigmoid", "sqrtsoftplus"])
+def test_select_experts_routes_each_layout_into_its_own_buffer(
+    modules, topK, monkeypatch, scoring
+):
+    """The route a DeepSeek-V4.1 target takes on text steps (sqrtsoftplus,
+    one fused shared expert): its layout comes from the logits' width."""
+    moe = modules.moe
+    monkeypatch.setattr(
+        moe, "topk_gating", lambda weights, ids, *a, **kw: _routed_ids(weights, ids)
+    )
+    monkeypatch.setattr(moe, "pass_scheduled_tokens_gpu", lambda rows: None)
+    build(topK, TARGET)
+    build(topK, DRAFT)
+    for layout in (TARGET, DRAFT):
+        n_routed, top_k = layout["n_routed_experts"], layout["top_k"]
+        weights, ids = moe.FusedMoE.select_experts(
+            hidden_states=None,
+            router_logits=torch.randn(5, n_routed),
+            top_k=top_k,
+            use_grouped_topk=False,
+            renormalize=True,
+            scoring_func=scoring,
+            num_routing_experts=n_routed,
+            num_fused_shared_experts=1,
+        )
+        assert ids.shape == (5, top_k + 1) and (ids[:, top_k] == n_routed).all()
+        assert (ids[:, :top_k] == torch.arange(top_k)).all()
+        assert weights.shape == ids.shape
+
+
+@pytest.mark.parametrize("biased", [False, True])
+def test_grouped_topk_routes_each_layout_into_its_own_buffer(topK, monkeypatch, biased):
+    aiter = sys.modules["aiter"]
+    if biased:
+        kernel, impl = "biased_grouped_topk", topK.rocm_aiter_biased_grouped_topk_impl
+        args = lambda n: (torch.randn(5, n), torch.zeros(n))
+        monkeypatch.setattr(
+            aiter, kernel, lambda g, b, w, i, *a: _routed_ids(w, i), raising=False
+        )
+    else:
+        kernel, impl = "grouped_topk", topK.rocm_aiter_grouped_topk_impl
+        args = lambda n: (torch.randn(5, n),)
+        monkeypatch.setattr(
+            aiter, kernel, lambda g, w, i, *a: _routed_ids(w, i), raising=False
+        )
+    build(topK, TARGET)
+    build(topK, DRAFT)
+    for layout in (TARGET, DRAFT):
+        n_routed, top_k = layout["n_routed_experts"], layout["top_k"]
+        weights, ids = impl(
+            *args(n_routed), 1, 1, True, top_k, num_fused_shared_experts=1
+        )
+        assert ids.shape == (5, top_k + 1) and (ids[:, top_k] == n_routed).all()
+        assert (ids[:, :top_k] == torch.arange(top_k)).all()
+        assert weights.shape == ids.shape
+
+
+@pytest.mark.parametrize("biased", [False, True])
+def test_grouped_topk_fakes_take_each_layouts_shape(topK, biased):
+    """A fake returns fresh tensors, so only its layout's shape can show."""
+    build(topK, TARGET)
+    build(topK, DRAFT)
+    for layout in (TARGET, DRAFT):
+        n_routed, top_k = layout["n_routed_experts"], layout["top_k"]
+        gating = torch.randn(5, n_routed)
+        if biased:
+            fake = topK.rocm_aiter_biased_grouped_topk_fake
+            weights, ids = fake(gating, torch.zeros(n_routed), 1, 1, True, top_k,
+                                num_fused_shared_experts=1)  # fmt: skip
+        else:
+            fake = topK.rocm_aiter_grouped_topk_fake
+            weights, ids = fake(gating, 1, 1, True, top_k, num_fused_shared_experts=1)
+        assert ids.shape == weights.shape == (5, top_k + 1)

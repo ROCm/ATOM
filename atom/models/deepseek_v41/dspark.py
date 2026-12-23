@@ -65,7 +65,7 @@ from atom.spec_decode.drafter import AuxCaptureSpec
 from atom.utils import envs
 
 from .attention import Attention
-from .config import FP4PTPC_RECIPE, build_attention_topology
+from .config import FP4PTPC_RECIPE, build_attention_topology, draft_load_config
 from .layers import (
     converted_linear_config,
     converted_linear_spec,
@@ -385,6 +385,11 @@ class DeepseekV41DSpark(DSparkDraftModel):
         else rather than that it failed to route.
         """
         return name if name.startswith("mtp.") else None
+
+    def weight_load_config(self, hf_config):
+        """The HF config the weight loader reads (`Drafter.load_weights`): the
+        checkpoint's, with the draft's own routed experts (`draft_load_config`)."""
+        return draft_load_config(hf_config)
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         """Same mapping as the backbone, over the draft's smaller expert set.
