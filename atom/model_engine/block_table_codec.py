@@ -51,11 +51,15 @@ class BlockTableDelta:
     ``tail_values[tail_offsets[i] : tail_offsets[i + 1]]``. A `base_lengths` of
     0 makes the row self-contained, which is how a request's first step, and
     every step after a table was disturbed, travel.
+
+    `seq` numbers the encoder's deltas. The rows are relative to the delta
+    before, so a decoder that missed one raises instead of reading stale ids.
     """
 
     base_lengths: np.ndarray  # int32[num_rows]
     tail_offsets: np.ndarray  # int32[num_rows + 1]
     tail_values: np.ndarray  # int32[tail_offsets[-1]]
+    seq: int
 
 
 class BlockTableDeltaEncoder:
@@ -69,6 +73,7 @@ class BlockTableDeltaEncoder:
         # req_id -> (version, length) as last published to the workers.
         self._published: dict[int, tuple[int, int]] = {}
         self._full_send_reason: str | None = None
+        self._seq = 0  # of the last delta sent
 
     def encode_rpc(self, func_name: str, args: tuple) -> tuple:
         """Encode `args` if this is a forward, otherwise pass them through."""
@@ -134,10 +139,12 @@ class BlockTableDeltaEncoder:
                 if tail_offsets[-1]
                 else np.empty(0, dtype=_I32)
             ),
+            seq=self._seq + 1,
         )
         # Published only once the encoded batch exists: if building it raises,
         # the workers were told nothing and the cache must not claim otherwise.
         self._published = published
+        self._seq += 1
         self._full_send_reason = None
         return wire_batch
 
@@ -161,6 +168,8 @@ class BlockTableDeltaDecoder:
 
     def __init__(self):
         self._rows: dict[int, BlockTable] = {}
+        # The `seq` of the delta `_rows` came from; None after whole tables.
+        self._seq: int | None = None
 
     def decode_rpc(self, func_name: str, args: list) -> list:
         """Decode `args[0]` in place if this is an encoded forward."""
@@ -174,8 +183,16 @@ class BlockTableDeltaDecoder:
             # Whole tables arrived, so whatever was cached is superseded --
             # the encoder cleared its side for the same step.
             self._rows.clear()
+            self._seq = None
             return batch
 
+        if self._seq is not None and delta.seq != self._seq + 1:
+            # A same-length row rewritten in the missed delta would pass the
+            # length check below with the ids it replaced.
+            raise RuntimeError(
+                f"block-table delta {delta.seq} follows delta {self._seq}: "
+                f"this channel missed a batch"
+            )
         req_ids = batch.req_ids
         if len(req_ids) != len(delta.base_lengths):
             raise RuntimeError(
@@ -217,4 +234,5 @@ class BlockTableDeltaDecoder:
 
         batch.block_tables = rows
         self._rows = cached
+        self._seq = delta.seq
         return batch
