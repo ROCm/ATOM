@@ -662,6 +662,13 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
     def warmup_per_req_cache(self):
         self.copies.warmup()
 
+    @property
+    def kv_release_refusal(self) -> str | None:
+        return (
+            "DeepSeek-V4.1's arena and runner-held buffers sit outside what "
+            "a release frees"
+        )
+
     def release_kv_pools(self):
         # Release PAGE/STATE views only. Runner-owned forward buffers and
         # ubatch indptrs are persistent, already counted in the KV budget.
