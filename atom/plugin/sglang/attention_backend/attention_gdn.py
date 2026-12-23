@@ -238,7 +238,11 @@ def _track_mamba_radix_slots(forward_batch: Any, layer_id: int) -> None:
     if pool is None:
         return
     try:
-        layer_cache = _mamba2_layer_cache(pool, layer_id)
+        layer_cache = _mamba2_layer_cache(
+            pool,
+            layer_id,
+            token_to_kv_pool=getattr(linear, "token_to_kv_pool", None),
+        )
     except Exception:  # noqa: BLE001
         return
     cache_indices = getattr(fm, "mamba_cache_indices", None)
@@ -394,37 +398,72 @@ class _MambaLayerViews:
 _LAYER_VIEWS: _MambaLayerViews | None = None
 
 
-def _mamba2_layer_cache(pool: Any, layer_id: int) -> Any:
+def _wait_hicache_mamba_layer(
+    pool: Any, layer_id: int, *, token_to_kv_pool: Any = None
+) -> None:
+    """Block until HiCache has brought ``layer_id``'s mamba state in.
+
+    0.5.x waited inside ``HybridReqToTokenPool.mamba2_layer_index``. 1.0.0
+    waits in ``token_to_kv_pool.layer_router.read(layer_id, STATE_PART)``.
+    When the router is absent, mirror the old counter wait if the hybrid
+    pool still exposes ``layer_transfer_counter`` (CPU stand-ins).
+    """
+    kv = token_to_kv_pool
+    if kv is None:
+        kv = getattr(pool, "token_to_kv_pool", None)
+    router = getattr(kv, "layer_router", None) if kv is not None else None
+    if router is not None and hasattr(router, "read"):
+        try:
+            from sglang.srt.mem_cache.kv.decl import STATE_PART
+        except ImportError:
+            pass
+        else:
+            router.read(layer_id, STATE_PART)
+            return
+    counter = getattr(pool, "layer_transfer_counter", None)
+    if counter is not None:
+        counter.wait_until(layer_id - getattr(pool, "start_layer", 0))
+
+
+def _mamba2_layer_cache(
+    pool: Any, layer_id: int, *, token_to_kv_pool: Any = None
+) -> Any:
     """Per-layer mamba cache view on the hybrid req→token pool.
 
     0.5.x exposed ``HybridReqToTokenPool.mamba2_layer_cache(model_layer_id)``.
     1.0.0 keeps ``mamba2_layer_cache`` on ``MambaPool`` only, and that helper
     indexes the dense mamba axis (``mamba_map[layer_id]``), not the model
-    layer id.
+    layer id. Wait for HiCache before either path returns state.
     """
     cache = getattr(pool, "mamba2_layer_cache", None)
     if cache is not None:
         return cache(layer_id)
+    _wait_hicache_mamba_layer(pool, layer_id, token_to_kv_pool=token_to_kv_pool)
     return pool.mamba_pool.mamba2_layer_cache(pool.mamba_map[layer_id])
 
 
-def _mamba2_layer_index(pool: Any, layer_id: int) -> int:
+def _mamba2_layer_index(
+    pool: Any, layer_id: int, *, token_to_kv_pool: Any = None
+) -> int:
     """Dense mamba-layer index for ``layer_id``.
 
     0.5.x: ``mamba2_layer_index`` also held the layer's HiCache transfer wait.
-    1.0.0 dropped that helper; ``mamba_map`` is the layer→dense index and
-    HiCache waits elsewhere when hierarchical cache is on.
+    1.0.0 dropped that helper; wait via ``layer_router`` / counter, then
+    index through ``mamba_map``.
     """
     index_fn = getattr(pool, "mamba2_layer_index", None)
     if index_fn is not None:
         return index_fn(layer_id)
+    _wait_hicache_mamba_layer(pool, layer_id, token_to_kv_pool=token_to_kv_pool)
     return pool.mamba_map[layer_id]
 
 
-def _layer_states(pool: Any, layer_id: int) -> tuple[torch.Tensor, torch.Tensor]:
+def _layer_states(
+    pool: Any, layer_id: int, *, token_to_kv_pool: Any = None
+) -> tuple[torch.Tensor, torch.Tensor]:
     """`conv[0]` and `temporal` of `pool.mamba2_layer_cache(layer_id)`."""
     global _LAYER_VIEWS
-    index = _mamba2_layer_index(pool, layer_id)
+    index = _mamba2_layer_index(pool, layer_id, token_to_kv_pool=token_to_kv_pool)
     views = _LAYER_VIEWS
     if (
         views is None
@@ -554,7 +593,11 @@ class SGLangGatedDeltaNet(GatedDeltaNet):
         req_to_token_pool = getattr(linear_backend, "req_to_token_pool", None)
         if req_to_token_pool is None:
             raise RuntimeError("ATOM GDN TARGET_VERIFY requires the SGLang mamba pool.")
-        layer_cache = _mamba2_layer_cache(req_to_token_pool, self.layer_num)
+        layer_cache = _mamba2_layer_cache(
+            req_to_token_pool,
+            self.layer_num,
+            token_to_kv_pool=getattr(linear_backend, "token_to_kv_pool", None),
+        )
         if not hasattr(layer_cache, "intermediate_ssm") or not hasattr(
             layer_cache, "intermediate_conv_window"
         ):
@@ -657,7 +700,9 @@ class SGLangGatedDeltaNet(GatedDeltaNet):
         if metadata is None:
             return
         conv_states, ssm_states = _layer_states(
-            step.linear_backend.req_to_token_pool, self.layer_num
+            step.linear_backend.req_to_token_pool,
+            self.layer_num,
+            token_to_kv_pool=getattr(step.linear_backend, "token_to_kv_pool", None),
         )
         # `h` is in the logical [K, V] layout; FlyDSL decode stores VK.
         policy = getattr(self, "gdn_flydsl_policy", None)
@@ -1112,7 +1157,16 @@ class SGLangGDNForwardContext:
         if not mamba_map:
             return {}
 
-        states = [(layer_id, *_layer_states(pool, layer_id)) for layer_id in mamba_map]
+        token_to_kv_pool = getattr(forward_batch, "token_to_kv_pool", None)
+        if token_to_kv_pool is None:
+            token_to_kv_pool = getattr(attn_backend, "token_to_kv_pool", None)
+        states = [
+            (
+                layer_id,
+                *_layer_states(pool, layer_id, token_to_kv_pool=token_to_kv_pool),
+            )
+            for layer_id in mamba_map
+        ]
         policy = _ensure_flydsl_policy(states[0][2])
         use_kv_view = bool(policy is not None and policy.decode)
         out: dict[str, KVCacheTensor] = {}

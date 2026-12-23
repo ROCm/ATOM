@@ -44,7 +44,7 @@ def _sglang_enable_dp_attention(server_args: Any) -> bool:
         from sglang.srt.server_args import resolving_view
 
         return int(resolving_view(server_args).attn_dp_size) > 1
-    except Exception:  # noqa: BLE001 - resolving_view / attr layout varies by pin
+    except (ImportError, AttributeError, TypeError, ValueError):
         return int(getattr(server_args, "attn_dp_size", 1) or 1) > 1
 
 

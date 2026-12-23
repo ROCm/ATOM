@@ -123,6 +123,58 @@ def test_every_lookup_waits_for_the_layer_transfer(gdn):
     assert waits == [3, 3, 5]
 
 
+def test_lookup_waits_without_mamba2_layer_index(gdn):
+    """1.0.0 dropped ``mamba2_layer_index``; the fallback must still wait."""
+    waits = []
+
+    class _PoolV100(_Pool):
+        def __getattribute__(self, name):
+            if name == "mamba2_layer_index":
+                raise AttributeError(name)
+            return object.__getattribute__(self, name)
+
+    pool = _PoolV100()
+    pool.start_layer = 1
+    pool.layer_transfer_counter = SimpleNamespace(wait_until=waits.append)
+    for layer in (4, 4, 6):
+        gdn.attention_gdn._layer_states(pool, layer)
+    assert waits == [3, 3, 5]
+
+
+def test_lookup_waits_via_layer_router(gdn, monkeypatch):
+    """1.0.0 production wait is ``token_to_kv_pool.layer_router.read``."""
+    import types
+
+    reads = []
+
+    class _PoolV100(_Pool):
+        def __getattribute__(self, name):
+            if name == "mamba2_layer_index":
+                raise AttributeError(name)
+            return object.__getattribute__(self, name)
+
+    decl = types.ModuleType("sglang.srt.mem_cache.kv.decl")
+    decl.STATE_PART = "state"
+    monkeypatch.setitem(sys.modules, "sglang.srt.mem_cache.kv.decl", decl)
+    # Parent packages so ``from sglang.srt.mem_cache.kv.decl`` resolves.
+    for name in (
+        "sglang",
+        "sglang.srt",
+        "sglang.srt.mem_cache",
+        "sglang.srt.mem_cache.kv",
+    ):
+        monkeypatch.setitem(
+            sys.modules, name, sys.modules.get(name) or types.ModuleType(name)
+        )
+
+    pool = _PoolV100()
+    router = SimpleNamespace(read=lambda layer_id, part: reads.append((layer_id, part)))
+    kv = SimpleNamespace(layer_router=router)
+    for layer in (4, 6):
+        gdn.attention_gdn._layer_states(pool, layer, token_to_kv_pool=kv)
+    assert reads == [(4, "state"), (6, "state")]
+
+
 def _same_view(a, b):
     return (
         a.data_ptr() == b.data_ptr()

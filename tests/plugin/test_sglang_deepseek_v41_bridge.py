@@ -10,7 +10,7 @@ scheduled-batch protocol (block tables read off ``req_to_token`` at
 256-token pages, STATE slot == ``req_pool_idx``), and SGLang's KV pool is
 replaced by a proxy whose bytes are ATOM's CSA2 arena and whose size is priced
 from the V4.1 geometry. All of it runs here on CPU against a real
-``V41PoolGeometry`` and SGLang 0.5.23's own classes; the module skips without
+``V41PoolGeometry`` and SGLang 1.0.0's own classes; the module skips without
 SGLang (the bridge imports it). No checkpoint is read.
 """
 

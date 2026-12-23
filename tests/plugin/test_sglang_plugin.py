@@ -349,6 +349,17 @@ def test_sglang_config_dp_attention_disabled(monkeypatch):
     assert cfg.plugin_config.sglang_enable_dp_attention is False
 
 
+def test_sglang_enable_dp_attention_reads_attn_dp_size():
+    """1.0.0 dropped enable_dp_attention; width is attn_dp_size."""
+    on = _Obj(attn_dp_size=2)
+    off = _Obj(attn_dp_size=1)
+    assert plugin_config._sglang_enable_dp_attention(on) is True
+    assert plugin_config._sglang_enable_dp_attention(off) is False
+    # Legacy field still wins when present.
+    legacy = _Obj(enable_dp_attention=True, attn_dp_size=1)
+    assert plugin_config._sglang_enable_dp_attention(legacy) is True
+
+
 def test_sglang_config_derives_data_parallel_rank(monkeypatch):
     """dp_size > 1 should derive ATOM's data_parallel_rank from TP-local rank."""
     cfg = _run_sglang_config_test(

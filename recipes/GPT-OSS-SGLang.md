@@ -157,7 +157,7 @@ recipe does not yet claim a passing score or a performance improvement.
 
 ## Troubleshooting
 
-- **`triton_kernel` rejects EP8:** keep EP1 for that runner. Adding DP flags
+- **`triton` rejects EP8:** keep EP1 for that runner. Adding DP flags
   does not bypass its startup check.
 - **`routing` is undefined:** inspect the earlier optional `triton_kernels`
   import error and the actual package versions before adding a routing shim.
