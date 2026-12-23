@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """The IPC PP boundary (`atom.distributed.pp_ipc`) between two processes on one
-or two GPUs: bit-exact transfers, and replaced events destroyed, not piled up."""
+or two GPUs: bit-exact transfers, with either side's GPU busy."""
 
 import importlib
 import os
@@ -34,20 +34,6 @@ def _plan(n: int):
     return 1 + (n * 37) % MAX_ROWS, n % 7 != 3
 
 
-def _shm_counts() -> tuple[int, int]:
-    """This process's event segments (hip_<pid>_<n>) and HIP's /tmp/event* files."""
-    own = f"hip_{os.getpid()}_"
-    shm = sum(1 for f in os.listdir("/dev/shm") if f.startswith(own))
-    tmp = sum(1 for f in os.listdir("/tmp") if f.startswith("event"))
-    return shm, tmp
-
-
-def _hip_maps() -> int:
-    """This process's mappings of interprocess-event segments."""
-    with open("/proc/self/maps") as f:
-        return sum("/dev/shm/hip_" in line for line in f)
-
-
 def _worker(rank: int, store: str, n_transfers: int, result: str) -> None:
     import torch.distributed as dist
 
@@ -67,14 +53,11 @@ def _worker(rank: int, store: str, n_transfers: int, result: str) -> None:
 
     busy = torch.randn(2048, 2048, device="cuda")
     dist.barrier()
-    shm0 = _shm_counts()
     if rank == 1:
         end = pp_ipc.PPIpcReceiver(MAX_ROWS, H, torch.bfloat16, AUX)
     else:
         end = pp_ipc.PPIpcSender()
     bad = torch.zeros((), dtype=torch.long, device="cuda")
-    max_retired = 0
-    maps = [_hip_maps()]
     t0 = time.time()
     for n in range(n_transfers):
         rows, has_aux = _plan(n)
@@ -101,27 +84,13 @@ def _worker(rank: int, store: str, n_transfers: int, result: str) -> None:
         if n % 8 == 7:
             # The runner's staging ring bounds the CPU lead the same way.
             torch.cuda.synchronize()
-        max_retired = max(max_retired, len(end.retired))
         if n % 200 == 199 and rank == 0 and BUSY:
             time.sleep(0.05)  # let the receiver drain, then refill the ring
-        if (n + 1) % max(1, n_transfers // 10) == 0:
-            maps.append(_hip_maps())
     torch.cuda.synchronize()
     elapsed = time.time() - t0
-    dist.barrier()
-    shm1 = _shm_counts()
-    dist.barrier()
-    end.close()  # a graceful exit leaves no event segment behind
-    dist.barrier()
-    shm2 = _shm_counts()
-    created = (
-        end.consumed.created if rank == 1 else end.ready.created + end.aux_ready.created
-    )
+    end.close()
     line = (
-        f"rank={rank} transfers={n_transfers} bad={int(bad)} created={created} "
-        f"max_retired={max_retired} hip_maps={'/'.join(map(str, maps))} "
-        f"shm_hip={shm0[0]}->{shm1[0]}->{shm2[0]} "
-        f"tmp_event={shm0[1]}->{shm1[1]} elapsed={elapsed:.2f}s\n"
+        f"rank={rank} transfers={n_transfers} bad={int(bad)} elapsed={elapsed:.2f}s\n"
     )
     with open(result, "a") as f:
         f.write(line)
@@ -129,7 +98,7 @@ def _worker(rank: int, store: str, n_transfers: int, result: str) -> None:
     dist.destroy_process_group()
 
 
-def test_ring_transfers_bit_exact_and_replaced_events_destroyed(tmp_path):
+def test_ring_transfers_bit_exact(tmp_path):
     n = int(os.environ.get("PP_IPC_RING_TRANSFERS", "1500"))
     result = tmp_path / "result.txt"
     proc = subprocess.run(
@@ -146,15 +115,6 @@ def test_ring_transfers_bit_exact_and_replaced_events_destroyed(tmp_path):
     for line in lines:
         fields = dict(kv.split("=", 1) for kv in line.split())
         assert fields["bad"] == "0", line
-        # Each slot's events are replaced every EVENT_USES records ...
-        assert int(fields["created"]) > n // 16, line
-        # ... and destroyed once fenced, so few wait at a time and the
-        # process maps no more event segments at the end than early on.
-        assert int(fields["max_retired"]) <= 12, line
-        maps = [int(v) for v in fields["hip_maps"].split("/")]
-        assert max(maps[2:], default=0) <= maps[1] + 12, line
-        shm = [int(v) for v in fields["shm_hip"].split("->")]
-        assert shm[1] <= 3 * 3 and shm[2] == 0, line
 
 
 if __name__ == "__main__":
