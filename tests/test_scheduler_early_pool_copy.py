@@ -545,6 +545,28 @@ def test_no_budget_copies_as_before(monkeypatch, seq_factory):
     assert sched._early_copy_shared_prefixes() == 5
 
 
+def test_budget_adds_only_what_an_ask_again_takes(monkeypatch, seq_factory):
+    """A request asking again for an image keeps its first copy in its size
+    (`BlockManager._ask_again_for_image`), which the backlog counts already:
+    the budget adds the second ask's blocks alone."""
+    sched, _, _, seqs = _budgeted(monkeypatch, seq_factory, 3, 10, 25)
+    bm = sched.block_manager
+    again = seqs[0]
+    bm._shared_prefix_blocks[again] = 10  # its first copy, waiting
+    start = bm.start_shared_prefix_copy
+
+    def ask_again(seq):
+        if seq is not again:
+            return start(seq)
+        bm._shared_prefix_blocks[seq] = 10 + 3  # and an image's units
+        return True
+
+    monkeypatch.setattr(bm, "start_shared_prefix_copy", ask_again)
+
+    # 10 + 3, then 10 and 10: the third takes it past 25.
+    assert sched._early_copy_shared_prefixes() == 3
+
+
 def test_budget_keeps_the_ordering_probe_from_starting_copies(monkeypatch, seq_factory):
     monkeypatch.setenv("ATOM_POOL_COPY_BUDGET", "0.25")
     sched, _, _, _ = _budgeted(monkeypatch, seq_factory, 3, 10, 25)

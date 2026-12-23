@@ -130,7 +130,7 @@ Four rules carry the module:
 | `kv_store/scheduler.py`, `kv_store/worker.py` | The scheduler (digest-carrying requests, paced save retries, lookup helpers) and worker (windowed put/get through the pool, completion protocol) every KV-store backend extends. |
 | `mooncake_store/config.py` | The `mooncake_store.*` settings (per-NIC Store pools included), the startup refusals (layouts other than dense, M3 PAGE, V4.1 PAGE and Kimi-K3, DCP > 1, odd chunks), and the worker and scheduler classes for a layout (`store_worker_class`, `store_scheduler_class`). |
 | `mooncake_store/layouts.py` | Which layouts this connector moves (dense, M3 PAGE, V4.1 replay PAGE, Kimi-K3's dense KV). |
-| `mooncake_store/state_tier.py` | The per-request state tier on the Store: `StoreStateCodec` (checkpoint images over HBM lanes, GPUDirect), `StoreImageProbe` (image keys asked in the KV lookup), and the K3 tier's scheduler and worker over the Store's connector. |
+| `mooncake_store/state_tier.py` | The per-request state tier on the Store: `StoreStateCodec` (checkpoint images over HBM lanes, GPUDirect; a load's scatter queued on the forward's stream), `StoreImageProbe` (image keys asked in the KV lookup and renewed with a joint load's chunks), and the K3 tier's scheduler and worker over the Store's connector. |
 | `mooncake_store/keys.py` | The `atomkv1-` namespace prefix, Mooncake groups, and the taint marker key. |
 | `mooncake_store/nic.py` | One PCI-local RDMA device per worker. |
 | `mooncake_store/client.py` | Pure zero-copy `MooncakeDistributedStore` client, result codes, per-call counters. |
@@ -163,6 +163,25 @@ its KV saves stop at, counted from the scheduler's stamp (`state_dispatched_at`)
 past it the engine may have handed the store's units, or an aborted request's
 load slot, to another request. A joint park waits the Store's
 `save_abandon_timeout_s`, past every load's deadline.
+
+A store packs its image into the codec's store lane and puts it from there. A
+load gets its image into one of `STATE_LOAD_LANES` (4) load lanes and queues
+the scatter into the request's slot on the forward's stream (the KV worker's
+`_forward_stream`), with no host wait: it reports once queued, and the
+request's next forward is enqueued behind it on that stream, after the report.
+A lane comes back once an event behind its scatter completed; a load that
+finds none free polls the oldest queued scatter's event (at most
+`LANE_WAIT_S`, then it fails into a recompute). A runner that moves the
+forwards to another stream (`set_forward_stream`) has the new stream wait for
+every scatter still queued; without a forward stream (a backend staging on
+side streams) a load waits for its own scatter, as before. Failures fail
+closed, with nothing written into the slot: a get that is not the whole image,
+a taint mark before or during the get, the deadline. A raising get retires its
+lane; a raising scatter frees it once the device is idle. The gather a store
+takes and the scatter a load takes are built and loaded when the tier is built
+(`StagedTransfer.warm`), not at their first use on a tier thread. Under
+`ATOM_STATE_IMAGE_VERIFY` a draft window's Store load is compared, behind its
+scatter, with the sums its ring had when the runner stored it.
 
 ## LMCache Multiprocess (`lmcache_mp`)
 
@@ -458,12 +477,17 @@ load: owners --batch_get_into--> run of slots of the registered pool --unpack (T
 
 A window whose slots are one run of the HBM pool is one chunk-major buffer, and
 the dense codec packs or unpacks it in place with one kernel and one stream
-sync. The DSV4/M3 PAGE codec also restores (load only) a run of padded slots in
-place, reading each slot at the pool's slot stride and skipping the padding;
-saves into padded slots still go through staging. A window whose slots are
-scattered (quarantined slots broke the region up) goes through the block GPU
+sync. The DSV4/M3 PAGE codec also restores a run of padded slots in place,
+reading each slot at the pool's slot stride and skipping the padding, and with
+`ATOM_STORE_STRIDED_PACK=1` packs one in place the same way
+(`supports_strided_pack`); off, saves into padded slots go through staging. A
+load window whose slots are scattered (other windows or quarantined slots broke
+the region up) is unpacked in place a run at a time: one upload of its block
+ids, one launch per run of slots, one fence or event after the last, which
+alone returns the window's slots. A save's scattered window, and a load where
+the codec cannot restore padded slots in place, go through the block GPU
 connector's staging buffer instead: pack, then a copy into each slot (and the
-reverse).
+reverse), fenced on the host.
 
 - One Store object is one (PP/TP rank, 256-token chunk): the dense codec's
   opaque bytes of that rank's layers, 16 blocks in one contiguous range
@@ -483,6 +507,20 @@ reverse).
   0-64 raises at connector init, and so, with the flag at 1-64, does
   `OFFLOAD_COPY_WORKERS` > 1: the sender's one preparing flag serves a
   single save thread.
+- With `ATOM_STORE_SAVE_BEHIND_FORWARD=1`, where the codec packs Store slots
+  in place (contiguous, or padded with `ATOM_STORE_STRIDED_PACK=1`), a save is
+  packed on the forward's stream when its metadata arrives (`start_load_kv`),
+  behind the forward that computed it and ahead of the next, a window at a
+  time: each piece one run of free slots taken without waiting, highest chunks
+  first. A put thread waits for each pack's event alone, reports its chunks
+  source-safe, looks up which the Store holds and puts the rest; the last
+  piece reports the save's one terminal. A piece short of slots waits, with
+  the saves behind it, for the forward thread's next metadata or KV poll; past
+  its source read deadline the rest is never read. A failed piece ends the
+  save in one failed terminal after the last one, quiescent unless a pack
+  could not be fenced. Off (the default), the save thread packs each window at
+  the end of the stream and host-fences it, behind every forward already
+  queued.
 
 ### Keys and lookup
 
@@ -555,10 +593,15 @@ reverse).
   blocks after its lookup outlives it, so for a hit more than a second old
   the chunks its load reads, `[hbm, transfer_end)` of every rank, are asked
   for again when the load is dispatched (`_ensure_lookup_pin`): that renews
-  their leases right before the get. The load goes ahead whatever that
+  their leases right before the get. Beside the state tier the same call
+  also asks for a joint load's state image, every holder's key
+  (`MooncakeStoreStateScheduler._renew_before_load`), so the image's lease
+  is renewed with its chunks; an image found gone is counted
+  (`renew_images_lost`, warned once a minute). The load goes ahead whatever that
   answers -- the engine parked the request when it admitted it, and only the
   load's report wakes it -- so a prefix evicted meanwhile fails the get like
-  any other miss. With `ATOM_STORE_ASYNC_RENEW=1` (opt-in, default off) the
+  any other miss (a lost image fails its state get, and the joint park the
+  pair). With `ATOM_STORE_ASYNC_RENEW=1` (opt-in, default off) the
   renewal runs on the renewal executor instead of blocking the scheduler
   (which otherwise waits up to 1 s) and the load stays parked, retried each
   step, until the renewal finishes or 1 s after its submission (a renewal
@@ -587,6 +630,15 @@ reverse).
 
 ### Completion protocol and failure handling
 
+- A request has one save in flight at a time: its next goes out once that
+  one reported. With `ATOM_STORE_UNCAPPED_SAVES=1` the KV-store scheduler
+  emits one save per dispatched batch, however many of the request's earlier
+  ones are in flight (`_overlapping_saves`): each covers chunks no earlier
+  one does and completes on its own operation id, the request's blocks stay
+  deferred until its last one reports, and an abandon drops them all. A save
+  from below the newest one's end -- a retry, or a range a failed load
+  reopened -- waits until none of the request's saves is in flight, so no
+  two overlap.
 - Every save ends in exactly one store terminal per worker. A failure after
   all of its GPU reads have finished (a failed put, no usable slot, the source
   read deadline below) also reports the source quiescent and every chunk it
@@ -603,6 +655,15 @@ reverse).
 - Every load ends in exactly one done or failed, all-or-nothing: any key whose
   result is not exactly the chunk's size (missing, unready, lease expired, an
   object of another size) fails the whole load.
+- Under PP with one rank a stage (`stages_push_kv_reports`), a stage's
+  load terminals and its save reports go straight to the PP head's kv_status
+  socket as they land (`PPKVStatusPusher`), instead of waiting for the
+  stage's next KV poll (after its next forward, or 100 ms idle); a report the
+  head's pipe does not take goes to the poll. What a save files at once is one
+  message: a window's source-safe chunks, or a failure with its unread chunks
+  and its quiescent claim. `ATOM_STORE_PUSH_SAVE_REPORTS=0` keeps save reports
+  on the poll. Without early block release (a state tier) a worker reports no
+  per-chunk source-safe groups: nothing reads them.
 - A slot returns to the pool only when no GPU or NIC access can still reach
   it. Mooncake leaves RDMA work posted only when a batch runs out its
   hard-coded 60 s wait: any result of a call that returned sooner -- a
@@ -640,8 +701,9 @@ reverse).
   in the others). The worker retries a mark the Store does not take, with
   backoff up to 30 s, logging each failure as an error, while its own loads
   stay off. Every worker looks for the mark at startup, right before every
-  get and again after a load's last get (a mark placed while a get ran fails
-  that load), never trusting an earlier look, and every scheduler lookup asks
+  get (with `ATOM_STORE_LOAD_PIPELINE` 1 or 2, before a load's first get
+  only) and again after a load's last get (a mark placed while a get ran
+  fails that load), never trusting an earlier look, and every scheduler lookup asks
   for it with the chunks; a process that has seen it loads nothing from that
   Store for the rest of its life, and a look that gets no answer refuses that
   load or lookup. What no look can catch is a late write that lands, and is
@@ -732,6 +794,18 @@ settings. The same keys work in `kv_connector_extra_config` of
 path, except that `ATOM_STORE_SAVE_BATCH_CHUNKS` 1-64 needs
 `OFFLOAD_COPY_WORKERS=1`. `ATOM_STORE_ASYNC_RENEW=1` (default off) moves the
 pre-load lease renewal off the scheduler thread; see the lease paragraph above.
+`ATOM_STORE_LOAD_PIPELINE` (default 0, serial windows) pipelines a load's
+in-place windows: `1` starts the next get while the unpacks it queued on the
+forward stream run, waits for the stream only when the load region has no
+slots for its next window, and waits once before it reports the load; `2`
+reports it once the last unpack is queued (forward-stream backends only, one
+forward stream). Under `2` a load thread keeps at most its share of the load
+region queued, since those slots outlive the load: with 3 or more load
+threads, or under 2 usable slots per thread, it queues none; the worker warns
+at registration. `ATOM_STORE_DEFER_UNPACK=1` (default off, refused beside
+the pipeline) also reports a load once its unpacks are queued, and any load
+thread returns a window's slots once its event completed. See
+`docs/environment_variables.md` for both and the profile fields.
 
 ```bash
 # Store: one master, owners on NICs no prefill worker uses (here NUMA1's).
@@ -775,8 +849,8 @@ this worker config.
   a get that completes later returns `LEASE_EXPIRED` and fails its load. Every
   transfer batch waits at most 60 s, hard-coded in Mooncake.
 - **HBM.** The pool (1.25 GiB per worker by default, plus 2 MiB to align it)
-  is allocated after the KV cache, and so are the staging buffers scattered
-  windows go through: one per save and load thread, each at most
+  is allocated after the KV cache, and so are the staging buffers the windows
+  not copied in place go through: one per save and load thread, each at most
   `OFFLOAD_GPU_STAGING_MAX_BYTES` (48 MiB unset; a chunk larger than that
   refuses to start). The model runner holds both back from the KV budget
   (`kv_budget_reserve_bytes`).
@@ -787,7 +861,11 @@ this worker config.
   path, or any other setting that rearranges the KV bytes without being named
   above. A Store whose log or workers report the taint marker needs a
   restart, not `remove_all` (see above).
-- **Logs.** `OFFLOAD_PROFILE=1` emits `[OFFLOAD-SAVE-PROF]` (`held_chunks` and
+- **Logs.** `OFFLOAD_PROFILE=1` emits `[OFFLOAD-SAVE-PROF]` (`path=save_thread`
+  or `path=behind_forward`; behind the forward `windows`, `segments` and
+  `in_place_segments` count its `pieces`, `pack_ms` is the put thread's wait for
+  them and `pack_gpu_ms` their GPU time; `wall_ms` runs from the save's
+  hand-over to its terminal; `held_chunks` and
   `put_chunks`; `windows`, the windows the save reached, each looked up once,
   and `segments`, the runs of missing chunks it packed and put, of which
   `in_place_segments` in place; `put_bytes`, the bytes of the chunks it
@@ -797,8 +875,10 @@ this worker config.
   each lookup, which includes the time it queues behind this save's earlier
   puts on the sender thread and building the next window's keys)
   and `[OFFLOAD-LOAD-PROF]` (`get_ms`, `unpack_ms`, `retrieve_ms`,
-  `effective_gbps`) per operation, with `status=ok` or the failure that ended
-  it, whose rate-limited warning names the first Mooncake result code.
+  `effective_gbps`, `in_place_windows` and `unpack_runs`, the launches its
+  in-place windows took, one per run of slots) per operation, with
+  `status=ok` or the failure that ended it, whose rate-limited warning names
+  the first Mooncake result code.
   Every worker logs `[OFFLOAD-STORE-STATS]` (calls, keys, bytes, the saves'
   lookups and the chunks they put or found held (`save_exists`,
   `save_put_chunks`, `save_held_chunks`, `save_held_bytes`), failures by
@@ -1701,7 +1781,7 @@ Connector-specific tuning (env):
 | `OFFLOAD_MIN_LOAD_TOKENS` | 8192 | Don't reload a hit smaller than this; recompute is cheaper. |
 | `OFFLOAD_COPY_WORKERS` | 1 | SAVE daemon threads. |
 | `OFFLOAD_LOAD_WORKERS` | 1 | LOAD daemon threads. One is enough until the CPU tier serves real traffic; past that, requests park inside `retrieve` and the scheduler admits fewer of them. Each thread costs one more `gpu_staging_buffer_bytes` per rank. |
-| `OFFLOAD_MAX_PENDING_SAVES` | `max(2, 2 × OFFLOAD_COPY_WORKERS)`, × `pipeline_parallel_size` on Kimi-K3's connector | Positive integer bound on total admitted worker saves (running + queued), acquired before SLOT snapshot or executor submission. |
+| `OFFLOAD_MAX_PENDING_SAVES` | `max(2, 2 × OFFLOAD_COPY_WORKERS)`; a state tier's stores take it × `pipeline_parallel_size` where the tier spans the pipeline, and its KV saves share that bound unless `ATOM_STORE_UNCAPPED_SAVES` lifts it on the Mooncake Store | Positive integer bound on total admitted worker saves (running + queued), acquired before SLOT snapshot or executor submission. |
 | `OFFLOAD_MAX_FAILED_SAVE_RETRIES` | 3 | Retries of one request's failed chunked save since its last stored save before the save is dropped and the request's blocks are released without it; 0 drops at the first failure. |
 | `OFFLOAD_GPU_STAGING_CHUNKS` | 48 MiB worth, clamped to `[2, 64]` | Chunks per bounded GPU staging buffer. Unset, the count is derived from a byte target so geometries with different bytes-per-chunk get the same buffer size. Sizes **each** buffer — load and save own separate ones, so resident HBM ≈ `(OFFLOAD_LOAD_WORKERS + OFFLOAD_COPY_WORKERS) × chunks × chunk_bytes`. |
 | `OFFLOAD_GPU_STAGING_MAX_BYTES` | — (48 MiB for `mooncake_store`) | Hard cap on staging bytes (clamps the chunk count). |

@@ -25,6 +25,7 @@ from atom.kv_transfer.offload._offload_common import (
     _SAVE_ABANDON_MARGIN_S,
     StateOffloadFace,
     max_pending_saves,
+    max_pending_saves_configured,
     offload_save_abandon_timeout_s,
     pp_aware_rank_and_world,
     record_save_fence,
@@ -245,6 +246,9 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
         codec = self._make_state_codec(
             backend, spec, entry_bytes, layout_id, rank, world
         )
+        if codec is None:  # refused, and said why
+            return
+        self._warm_state_transfers(codec, backend, spec, entry_bytes)
         # No index here: StateOffloadIndex lives in the engine process; both
         # directions report and the engine applies.
         self._state_tier = StateOffloadTier(codec)
@@ -256,6 +260,24 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
             codec._max_entries,
             layout_id,
         )
+
+    @staticmethod
+    def _warm_state_transfers(codec, backend, spec, entry_bytes) -> None:
+        """Build and load the state tier's gather and scatter now, before the
+        first store or load (`StagedTransfer.warm`): built at first use, each
+        held the GIL on a tier thread against the forward thread. A failure is
+        logged and the tier comes up; its transfers then build at first use."""
+        staged = getattr(codec, "_staged", None)
+        if staged is None or staged.device.type != "cuda":
+            return
+        try:
+            staged.warm(backend, range(spec.units_per_checkpoint), entry_bytes)
+        except Exception:  # serving builds them, at first use
+            logger.warning(
+                "kimi_k3 offload: the state transfer kernels could not be "
+                "warmed; each builds at its first transfer",
+                exc_info=True,
+            )
 
     def _state_transfer_deadline(self, metadata) -> float | None:
         """When this step's state stores must stop reading their units and its
@@ -427,8 +449,10 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
         """Hand this step's state loads to the tier's executor.
 
         No producer fence, unlike the save path: a load writes the entry, the
-        owning request is parked so no forward touches it, and unpack
-        synchronizes the producing stream before it returns.
+        owning request is parked so no forward touches it, and the codec's
+        write lands before the forward that resumes it (an unpack that
+        synchronizes, or a scatter queued on the forward's stream before the
+        load reports: `StoreStateCodec.get`).
         """
         loads = getattr(metadata, "state_loads", None)
         if not loads:
@@ -730,19 +754,33 @@ class KimiK3StateScheduling(StateOffloadFace):
         self._touch_generation = 0
         self._state_touch_verdicts: dict[int, bool] = {}
         self._state_touches_unrefreshed = 0
-        # A finished request whose save is queued keeps its blocks pinned
-        # (`should_defer_free`), so the queue depth is also how much of the pool
-        # a slow backend can hold. Same knob and default the DSV4 layout bounds
-        # its worker queue with, read from the other end. The default scales
-        # with the pipeline depth only for a layout whose state tier spans the
-        # stages; only that one has been run with the scaled default under PP.
+        # A state store pins its units from hand-over until stored; the default
+        # bound scales with PP only where the state tier spans the stages.
+        kvc = getattr(config, "kv_transfer_config", None) or {}
         pp_size = int(getattr(config, "pipeline_parallel_size", 1) or 1)
         if not state_tier_spans_pipeline(offcfg.select_offload_layout(config)):
             pp_size = 1
-        self._max_pending_saves = max_pending_saves(
-            getattr(config, "kv_transfer_config", None) or {},
-            envs.OFFLOAD_COPY_WORKERS,
-            pp_size=pp_size,
+        self._max_pending_state_stores = max_pending_saves(
+            kvc, envs.OFFLOAD_COPY_WORKERS, pp_size=pp_size
+        )
+        # Without early release a finished request keeps its blocks until its
+        # last KV save reports, sent or not (`should_defer_free`), so the cap on
+        # KV saves holds finished requests' blocks, and their prefixes in HBM,
+        # for longer. Lifting it frees the blocks sooner and loses that
+        # retention: the next turn's prefix then comes from the tier, whose
+        # load path must keep up (`_kv_saves_uncapped`). Kept with early
+        # release or an operator's cap.
+        capped = (
+            self._early_release
+            or max_pending_saves_configured(kvc)
+            or not self._kv_saves_uncapped()
+        )
+        self._max_pending_saves = self._max_pending_state_stores if capped else None
+        logger.info(
+            "%s: KV saves capped at %s, state stores at %d",
+            type(self).__name__,
+            self._max_pending_saves,
+            self._max_pending_state_stores,
         )
         self._save_inflight_since: dict[object, float] = {}
         self._save_stalled = False
@@ -798,6 +836,7 @@ class KimiK3StateScheduling(StateOffloadFace):
     def build_connector_meta(self) -> LMCacheOffloadMetadata:
         self._refresh_save_stall()
         meta = super().build_connector_meta()
+        self._take_state_loads_of_kv_legs(meta)
         # Drained, not copied: a second submission would write the same entry
         # into a group the first transfer is already filling.
         meta.state_loads = self._pending_state_loads
@@ -811,12 +850,52 @@ class KimiK3StateScheduling(StateOffloadFace):
         self._pending_state_touches = []
         return meta
 
+    def _take_state_loads_of_kv_legs(self, meta) -> None:
+        """Every KV leg ``meta`` carries leaves with its state load, if any.
+
+        The scheduler hands a pass's state loads over right before it builds
+        (`Scheduler._publish_state_loads`). A build without that hand-over (a
+        drain that publishes nothing new, a dispatch outside a batch) would
+        ship a joint load's KV leg alone: the workers arm no joint park for it
+        (`KimiK3OffloadConnector._arm_joint_loads` pairs the legs of one
+        metadata), its completion resumes the request, and the state load,
+        sent later, writes a slot that is already running. So the state loads
+        of this metadata's KV legs still queued in the block manager are taken
+        here."""
+        take = getattr(
+            getattr(self, "_block_manager", None), "take_state_loads_of", None
+        )
+        if take is None:
+            return
+        kv_legs = [
+            request.req_id
+            for request in meta.requests
+            if getattr(request, "load_spec", None) is not None
+        ]
+        loads = take(kv_legs) if kv_legs else []
+        if loads:
+            self.enqueue_state_loads(loads)
+
+    @property
+    def max_pending_saves(self) -> int:
+        """The state stores' bound (`_max_pending_state_stores`), read by
+        `Scheduler._state_store_pending_cap`; the KV saves' own cap is
+        `_max_pending_saves`, the same number unless lifted (None)."""
+        return self._max_pending_state_stores
+
+    def _kv_saves_uncapped(self) -> bool:
+        """Whether this tier's KV saves go without a count bound when no
+        operator sets one. LMCache's keep the state stores' bound; the
+        Mooncake Store's lift it under ATOM_STORE_UNCAPPED_SAVES."""
+        return False
+
     def _may_emit_save(self) -> bool:
-        """Nothing new goes out while the backend is stalled, and never more
-        than `OFFLOAD_MAX_PENDING_SAVES` requests pinned at once."""
+        """Nothing new goes out while the backend is stalled, nor past the cap
+        on KV saves in flight (when there is one)."""
+        cap = self._max_pending_saves
         return (
             not self._save_stalled
-            and len(self._save_inflight) < self._max_pending_saves
+            and (cap is None or self._saves_in_flight_count() < cap)
             and super()._may_emit_save()
         )
 
@@ -846,13 +925,18 @@ class KimiK3StateScheduling(StateOffloadFace):
     def _refresh_save_stall(self) -> None:
         """Decide whether the save path has stopped draining.
 
-        Ages are tracked off `_save_inflight` rather than stamped at emission,
-        so this needs no hook inside the base class's save loop.
+        Ages are tracked off the saves in flight (`_save_inflight` and its
+        `_save_followers`) rather than stamped at emission, so this needs no
+        hook inside the base class's save loop. Stalled is the oldest save in
+        flight older than `_save_stall_s`, whatever later ones completed.
         """
         now = time.monotonic()
-        # A long prefill can emit many consecutive saves for the same request.
-        # Age the exact operation, not the request across completed generations.
+        # A long prefill can emit many consecutive saves for the same request,
+        # several of them in flight at once on a store keyed per chunk. Age
+        # each exact operation, not the request across completed generations.
         inflight = set(self._save_inflight.values())
+        for followers in self._save_followers.values():
+            inflight.update(followers)
         for operation in inflight - set(self._save_inflight_since):
             self._save_inflight_since[operation] = now
         for operation in set(self._save_inflight_since) - inflight:
@@ -868,18 +952,19 @@ class KimiK3StateScheduling(StateOffloadFace):
         if self._save_stalled and not self._warned_save_stalled:
             self._warned_save_stalled = True
             logger.warning(
-                "kimi_k3 offload: no save completed in %.0fs (%d in flight); "
-                "releasing the blocks of requests whose save was never sent.",
+                "kimi_k3 offload: the oldest of %d saves in flight is %.0fs "
+                "old; no new save goes out, and requests whose save was never "
+                "sent release their blocks.",
+                self._saves_in_flight_count(),
                 now - oldest,
-                len(self._save_inflight),
             )
 
     def abandon_save(self, req_id) -> None:
         """Drop a reclaimed save, then recompute the stall latch.
 
         K3 ages saves off `_save_inflight` (`_refresh_save_stall`). Once the
-        base drops the inflight entry, re-run the refresh so the age index sheds
-        the abandoned sid (its `_save_inflight_since` sweep) and the stall latch
+        base drops the request's saves in flight, re-run the refresh so the age
+        index sheds them (its `_save_inflight_since` sweep) and the stall latch
         clears -- otherwise `_save_stalled` stays stuck True on a save that is
         already gone.
         """
@@ -953,12 +1038,31 @@ class KimiK3StateScheduling(StateOffloadFace):
         """
         if not getattr(seq, "has_per_req_cache", False):
             return super()._decide_load_after_alloc(seq, ls)
+        decision = self._load_decision(
+            seq, ls, int(seq.num_cached_tokens), seq.offload_joint
+        )
+        loads, _, start, kv_target, _, _ = decision
+        if loads:
+            # Both ends of the transfer, together: the base class writes the
+            # start back on its own path and the worker reads
+            # `[hbm_cached_tokens, lmcache_cached_tokens)`, so leaving the start
+            # at the value the lookup recorded would fetch from token 0 every
+            # time.
+            ls.hbm_cached_tokens = start
+            ls.lmcache_cached_tokens = kv_target
+        return decision
 
-        hbm = int(seq.num_cached_tokens)
+    def _load_decision(self, seq, ls, hbm: int, joint):
+        """The joint rule of `_decide_load_after_alloc` on its inputs -- the
+        HBM prefix `hbm` the request keeps and the boundary `joint` its two
+        legs are aimed at -- changing nothing, so `load_takes_lane` asks the
+        same rule before `allocate`."""
+        if not getattr(seq, "has_per_req_cache", False):
+            return super()._load_decision(seq, ls, hbm, joint)
         lmc = int(ls.lmcache_cached_tokens)
         chunk = self.chunk_size or 256
-        joint = int(seq.offload_joint.boundary_tokens or 0)
-        if joint <= hbm:
+        boundary = int(getattr(joint, "boundary_tokens", 0) or 0)
+        if boundary <= hbm:
             return False, "per_req_cache_state_boundary", hbm, lmc, lmc - hbm, chunk
         # Where the transfer starts -- not where the request may call itself
         # cached. After allocate, `claim_tokens` is at or above
@@ -968,14 +1072,14 @@ class KimiK3StateScheduling(StateOffloadFace):
         # unaligned hit has already lowered `num_cached_tokens` to the chunk
         # floor, and the partial chunk `[floor, hbm)` is private and sits at
         # `start`, which is what this leg writes.
-        start = max(hbm, int(seq.offload_joint.claim_tokens or 0))
+        start = max(hbm, int(getattr(joint, "claim_tokens", 0) or 0))
         # Whole chunks only. Blocks below `start` are shared, so an unaligned
         # start cannot be rounded down onto them.
         if start % chunk != 0:
             return False, "joint_unaligned_hbm_prefill", start, lmc, lmc - start, chunk
         # Transfer the chunk covering the boundary, claim only the boundary.
-        kv_target = int(seq.offload_joint.kv_tokens or 0) or joint
-        if joint > lmc or kv_target > lmc:
+        kv_target = int(getattr(joint, "kv_tokens", 0) or 0) or boundary
+        if boundary > lmc or kv_target > lmc:
             return False, "joint_boundary_above_lookup", start, lmc, lmc - start, chunk
         if kv_target <= start:
             # The whole boundary is already resident. Unreachable while
@@ -983,12 +1087,6 @@ class KimiK3StateScheduling(StateOffloadFace):
             # the compressed hit would have been the plain hit -- but a state
             # leg with no KV leg is a shape this must not emit silently.
             return False, "joint_kv_already_resident", start, lmc, 0, chunk
-        # Both ends of the transfer, together: the base class writes the start
-        # back on its own path and the worker reads `[hbm_cached_tokens,
-        # lmcache_cached_tokens)`, so leaving the start at the value the lookup
-        # recorded would fetch from token 0 every time.
-        ls.hbm_cached_tokens = start
-        ls.lmcache_cached_tokens = kv_target
         # Deliberately past the min-load floor: the boundary was chosen for both
         # legs, and refusing on size would leave the state leg claiming a prefix
         # whose KV never came.

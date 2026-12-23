@@ -20,6 +20,7 @@ from atom.kv_transfer.disaggregation import KVOutputAggregator
 from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
 from atom.kv_transfer.disaggregation.types import connector_metadata_has_work
 from atom.kv_transfer.engine_step_hooks import kv_transfer_step_hooks
+from atom.metrics.gc_pause import install_gc_pause_metrics
 from atom.metrics.scheduler import SchedulerMetrics
 from atom.model_engine.async_proc import AsyncIOProcManager
 from atom.model_engine.disagg_types import BlockAssignment, DisaggMsgType, PrefillDone
@@ -133,6 +134,18 @@ def publish_idle_state_work(scheduler) -> None:
     """Publish the state loads and stores `scheduler` holds while no batch runs."""
     scheduler._publish_state_loads()
     scheduler._publish_state_stores()
+
+
+def builds_idle_connector_metadata(connector) -> bool:
+    """Whether the idle drain builds and dispatches ``connector``'s metadata:
+    an offload tier's or a P/D producer's always; any other's while it holds
+    something only a build hands to the workers (`has_pending_work`: a P/D
+    consumer's releases of receives it ended unallocated), which a rank that
+    runs no further step would otherwise never send."""
+    if connector.is_offload or getattr(connector, "is_producer", False):
+        return True
+    pending = getattr(connector, "has_pending_work", None)
+    return callable(pending) and bool(pending())
 
 
 class EngineCore:
@@ -400,7 +413,8 @@ class EngineCore:
 
     @staticmethod
     def _setup_engine_process(name: str):
-        """Identity, orphan reaping and GC policy, for every `run_engine`.
+        """Identity, orphan reaping, GC policy and GC pause metrics, for every
+        `run_engine`.
 
         The disaggregated overrides do not call the base one, and each omission
         is silent: an unreaped orphan pins VRAM, an untitled process is
@@ -413,6 +427,7 @@ class EngineCore:
         enable_orphan_reaping()  # orphans pin VRAM + IPC handles; see its docs
         tune_gc()
         maybe_attach_gc_debug_callback(name)
+        install_gc_pause_metrics(name)
 
     def _send_ready_signal(self):
         self.output_queue.put_nowait(("READY", self._ready_payload()))
@@ -652,6 +667,7 @@ class EngineCore:
         """End every request that waits as ``reason``; how many. Answered
         from here: a held engine runs no step to hand them out."""
         ended = self.scheduler.abort_waiting(reason)
+        self.scheduler.stop_charging_admission_gates()
         rejected = self.scheduler.take_rejected()
         if rejected:
             self._release_request_resources(rejected)
@@ -677,6 +693,7 @@ class EngineCore:
                     # An RL rollout parks the weights for minutes. No forward
                     # can run meanwhile, so the window must not be charged.
                     self.scheduler.engine_stats.note_idle(now)
+                    self.scheduler.stop_charging_admission_gates()
                     self._report_held_kv_work()
                     time.sleep(HELD_POLL_S)
                     continue
@@ -694,6 +711,7 @@ class EngineCore:
                         yield_gil()
                 else:
                     self.scheduler.engine_stats.note_idle(now)
+                    self.scheduler.stop_charging_admission_gates()
                     self._advance_pool_before_idle()
                     if self.has_pending_kv_work():
                         self._advance_idle_kv_transfer()
@@ -1045,9 +1063,7 @@ class EngineCore:
         if not self.kv_transfer_enabled:
             return
         connector = getattr(self.scheduler, "kv_connector", None)
-        if connector is None or not (
-            connector.is_offload or getattr(connector, "is_producer", False)
-        ):
+        if connector is None or not builds_idle_connector_metadata(connector):
             return
         # `dispatch_new=False` on the shutdown drain: publishing new state
         # loads/stores there hands the connector work whose bytes nothing will
@@ -1603,6 +1619,7 @@ class DPEngineCoreProc(EngineCore):
                 if global_held:
                     # Already engine-wide, which is what `note_idle` wants.
                     self.scheduler.engine_stats.note_idle(now)
+                    self.scheduler.stop_charging_admission_gates()
                     self._report_held_kv_work()
                     time.sleep(0.01)
                     continue

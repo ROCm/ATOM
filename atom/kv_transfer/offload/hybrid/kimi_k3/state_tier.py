@@ -17,13 +17,21 @@ from concurrent.futures import ThreadPoolExecutor
 from time import monotonic
 from typing import Any
 
-from atom.kv_transfer.offload._offload_common import SaveLifecycle, wait_save_fence
+from atom.kv_transfer.offload._offload_common import (
+    SaveLifecycle,
+    _ring_kv_progress,
+    wait_save_fence,
+)
 
 logger = logging.getLogger(__name__)
 
-#: A load waiting longer than this for its lane is worth a line: it is time
-#: added straight to TTFT, and the in-flight *count* cannot show it.
+#: A load taking longer than this from submission to its report is worth a
+#: line: it is time added straight to TTFT, and the in-flight *count* cannot
+#: show it.
 _LOAD_WAIT_WARN_MS = 50.0
+#: At most one such line per this many seconds, with how many loads were that
+#: slow since the last one: on a busy producer most loads are.
+_LOAD_WAIT_WARN_INTERVAL_S = 10.0
 
 
 class StateOffloadTier:
@@ -85,6 +93,10 @@ class StateOffloadTier:
         self._index_failed: set = set()
         # op -> monotonic at submission, for `oldest_store_age_s`.
         self._store_submitted_at: dict = {}
+        # Loads past `_LOAD_WAIT_WARN_MS` since the last line, and the longest.
+        self._slow_loads = 0
+        self._slowest_load_ms = 0.0
+        self._next_slow_load_line_at = 0.0
 
     def _register(self, fut) -> None:
         """Add *fut* to the inflight set and attach a callback that removes it
@@ -141,7 +153,7 @@ class StateOffloadTier:
 
         Its own lane, so a load is never behind a backlog of stores. What the
         two lanes still share is the staging-memory budget; see `__init__`.
-        `_do_load` warns when that remaining wait crosses `_LOAD_WAIT_WARN_MS`.
+        `_do_load` warns when a load takes `_LOAD_WAIT_WARN_MS` to its report.
         Past `deadline` (monotonic) the codec writes nothing into the slot: the
         engine may have handed an aborted request's slot to another request.
         """
@@ -156,6 +168,12 @@ class StateOffloadTier:
                 self._loads_unreported.discard(req_id)
             raise
         self._register(future)
+        # Rings the engine's KV progress doorbell once the load has reported,
+        # as a KV load job does (`LoadExecutor`): a joint load's park resolves
+        # on whichever leg lands last, and an engine holding its step for the
+        # load (`load_wait.OffloadLoadWait`) then wakes for it. A no-op where
+        # the engine serves no doorbell (a PP head, or no early-loading tier).
+        future.add_done_callback(_ring_kv_progress)
 
     def loads_unreported(self) -> set[str]:
         """The requests whose state load is still to report: not lost."""
@@ -250,6 +268,39 @@ class StateOffloadTier:
             self._index_failed.clear()
         return indexed, index_failed
 
+    def _note_slow_load(self, took_ms: float) -> None:
+        """Count a load past `_LOAD_WAIT_WARN_MS`; a line at most once per
+        `_LOAD_WAIT_WARN_INTERVAL_S`, with the count and the longest since the
+        last one, and this load's own waits where the codec times them (a
+        Store load: for a lane, and in its get)."""
+        with self._lock:
+            self._slow_loads += 1
+            self._slowest_load_ms = max(self._slowest_load_ms, took_ms)
+            now = monotonic()
+            if now < self._next_slow_load_line_at:
+                return
+            self._next_slow_load_line_at = now + _LOAD_WAIT_WARN_INTERVAL_S
+            count, slowest = self._slow_loads, self._slowest_load_ms
+            self._slow_loads, self._slowest_load_ms = 0, 0.0
+        timing = getattr(self.codec, "last_load_ms", None)
+        timing = timing() if callable(timing) else None
+        waits = (
+            ""
+            if timing is None
+            else f" (a lane {timing[0]:.0f}ms, the get {timing[1]:.0f}ms)"
+        )
+        logger.warning(
+            "state offload: a state load took %.0fms from submission to its "
+            "report%s; %d took %.0fms or more since the last such line, the "
+            "longest %.0fms (oldest store outstanding %.1fs). This is TTFT.",
+            took_ms,
+            waits,
+            count,
+            _LOAD_WAIT_WARN_MS,
+            slowest,
+            self.oldest_store_age_s(),
+        )
+
     def take_source_releases(self) -> set:
         """Operations whose PAGE units the GPU has finished reading.
 
@@ -275,28 +326,19 @@ class StateOffloadTier:
         ok = False
         try:
             with self._staging_budget:
-                # Measure the wait *after* acquiring the lane, not before. The
-                # semaphore acquire is the lane contention this metric exists to
-                # surface: under `staging_lanes=1` a load blocks here for a full
-                # ~55 MiB gather+D2H behind an in-flight store. Sampling
-                # `submitted_at` above the `with` timed only the executor-queue
-                # wait and was structurally blind to the acquire -- the one thing
-                # it was added to see. Now `waited_ms` spans both.
-                if submitted_at is not None:
-                    waited_ms = max(0.0, monotonic() - submitted_at) * 1000.0
-                    if waited_ms >= _LOAD_WAIT_WARN_MS:
-                        logger.warning(
-                            "state offload: a state load waited %.0fms for its "
-                            "lane (oldest store outstanding %.1fs). This is TTFT.",
-                            waited_ms,
-                            self.oldest_store_age_s(),
-                        )
                 ok = bool(self.codec.get(h, slot, deadline=deadline))
         except Exception:  # a failed load is a normal path
             # Same reasoning as `_do_store`, and here a miss is expected:
             # LMCache's LRU can drop bytes under a hash the index still
             # advertises. The report below is what retracts the claim.
             logger.warning("state offload: load of hash %d failed", h, exc_info=True)
+        if submitted_at is not None:
+            # Up to its report: the executor's queue, the staging semaphore
+            # (under `staging_lanes=1` a whole store's gather) and the codec's
+            # own waits -- a Store load's for a lane and its get -- all count.
+            took_ms = max(0.0, monotonic() - submitted_at) * 1000.0
+            if took_ms >= _LOAD_WAIT_WARN_MS:
+                self._note_slow_load(took_ms)
         with self._lock:
             if ok:
                 self._done.add(req_id)

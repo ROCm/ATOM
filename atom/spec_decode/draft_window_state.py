@@ -8,7 +8,10 @@ checkpoints in the target's PAGE units; a P/D transfer moves a ring as a slot.""
 from __future__ import annotations
 
 import logging
+import threading
+from collections import OrderedDict
 from collections.abc import Sequence
+from contextlib import nullcontext
 
 import numpy as np
 import torch
@@ -32,13 +35,18 @@ from atom.model_ops.attentions.pool_layout.sub_pool_spec import (
 )
 from atom.spec_decode.draft_kv import DRAFT_KV_ROWS, DraftKvBuilder
 from atom.spec_decode.draft_window import DraftWindow
-from atom.utils import CpuGpuBuffer
+from atom.utils import CpuGpuBuffer, envs
 
 logger = logging.getLogger("atom")
 
 # The step buffers this builder publishes, as one H2D group of its own: the
 # target's metadata group is already up by the time a step's slots are known.
 DRAFT_STATE_GROUP = "draft_state"
+
+# ATOM_STATE_IMAGE_VERIFY: the images whose sums are kept, and how many copy
+# batches pass between two reports.
+_VERIFY_IMAGES = 4096
+_VERIFY_REPORT_BATCHES = 256
 
 
 class DraftWindowStateBuilder(DraftKvBuilder):
@@ -48,6 +56,13 @@ class DraftWindowStateBuilder(DraftKvBuilder):
     # Copy checkpoints of this state may span PP stages: a stage holding none
     # of it takes part with no image of its own.
     paged_checkpoints_span_pipeline = True
+    # And may run over a pool other ranks read and fill
+    # (`kv_block_pool.shared_pool_state_refusal`). A block another rank hands
+    # over carries no ring, but no hit resumes without one: the gate keeps a
+    # hit only up to a boundary whose image this rank holds, and the ring holds
+    # trailing positions alone, so a prefill from a fresh slot far enough
+    # before the prompt's end writes all of it (`StateRebuild`).
+    checkpoints_ride_shared_pool = True
 
     def __init__(
         self,
@@ -71,6 +86,23 @@ class DraftWindowStateBuilder(DraftKvBuilder):
         self._copy_plan_cache = None
         self._staging = None
         self._ring_columns = None  # j % ring_blocks for each table column j
+        # ATOM_STATE_IMAGE_VERIFY (`_verify_copies`): each image's sums by
+        # (region, entry) as stored, by prefix hash; on the device, the
+        # restores whose ring disagreed; restores of an image never summed
+        # here; and copy batches since the last report.
+        self._verify = envs.ATOM_STATE_IMAGE_VERIFY
+        self._image_sums: OrderedDict[int, torch.Tensor] = OrderedDict()
+        self._verify_mismatches = None
+        self.images_unverified = 0
+        self._verify_batches = 0
+        # The same for images a state tier loads straight into a slot
+        # (`verify_loaded_image`, on the tier's load thread): loads checked,
+        # on the device those whose ring disagreed, loads of an image never
+        # summed here.
+        self._load_verify_lock = threading.Lock()
+        self.loads_verified = 0
+        self._load_mismatches = None
+        self.loads_unverified = 0
 
     @property
     def has_pool(self) -> bool:
@@ -365,7 +397,103 @@ class DraftWindowStateBuilder(DraftKvBuilder):
             end = at + len(ops) * per_op
             plan.write_descriptor(rows[at:end], slot_bases, unit_bases, forward=storing)
             at = end
+        if self._verify:
+            # The slots a store reads hold the image now, and still once the
+            # launch below has read them: same stream.
+            for op in store_ops:
+                self._remember_image(op.prefix_hash, op.src_slot)
         launch_copy_descriptor(staging.upload(descriptor_slot, total), plan)
+        if self._verify:
+            self._check_restores(restore_ops)
+
+    # ----------------------- ATOM_STATE_IMAGE_VERIFY ------------------------ #
+    def _image_sums_of(self, slot: int) -> torch.Tensor:
+        """A ring's bytes summed by (region, entry), int64, on its device."""
+        ring = self.window.ring_blocks
+        return torch.stack(
+            [
+                torch.sum(view.view(ring, -1), dim=1, dtype=torch.int64)
+                for view in self.state_entry_views(slot)
+            ]
+        )
+
+    def _remember_image(self, prefix_hash: int, slot: int) -> None:
+        if prefix_hash < 0:
+            return
+        self._image_sums.pop(prefix_hash, None)
+        self._image_sums[prefix_hash] = self._image_sums_of(slot)
+        while len(self._image_sums) > _VERIFY_IMAGES:
+            self._image_sums.popitem(last=False)
+
+    def _check_restores(self, restore_ops) -> None:
+        """Compare each restored ring with its image's sums as stored, on the
+        device; report every `_VERIFY_REPORT_BATCHES` copy batches."""
+        for op in restore_ops:
+            want = self._image_sums.get(op.prefix_hash)
+            if want is None:
+                self.images_unverified += 1
+                continue
+            self._image_sums.move_to_end(op.prefix_hash)
+            if self._verify_mismatches is None:
+                self._verify_mismatches = torch.zeros(
+                    (), dtype=torch.int64, device=want.device
+                )
+            self._verify_mismatches += torch.ne(
+                self._image_sums_of(op.dst_slot), want
+            ).any()
+        self._verify_batches += 1
+        if self._verify_batches % _VERIFY_REPORT_BATCHES == 0:
+            logger.info(
+                "draft window images: %d restores disagreed with their image, "
+                "%d restored without sums here; %d of %d state tier loads "
+                "disagreed, %d loaded without sums here",
+                self.image_mismatches,
+                self.images_unverified,
+                self.load_mismatches,
+                self.loads_verified,
+                self.loads_unverified,
+            )
+
+    def verify_loaded_image(self, prefix_hash: int, slot: int, stream) -> None:
+        """ATOM_STATE_IMAGE_VERIFY: compare a ring a state tier loaded into
+        `slot` with its image's sums as stored, on the device, behind the
+        load's scatter: on `stream`, where the tier queued it (None: the
+        thread's current stream, after a load that waited for its scatter).
+        Called on the tier's load thread; a no-op without the flag."""
+        if not self._verify or not self.has_pool:
+            return
+        want = self._image_sums.get(int(prefix_hash))
+        if want is None:
+            with self._load_verify_lock:
+                self.loads_unverified += 1
+            return
+        with nullcontext() if stream is None else torch.cuda.stream(stream):
+            if stream is not None and want.is_cuda:
+                # Summed on the forwards' stream: kept from reuse until read.
+                want.record_stream(stream)
+            disagrees = torch.ne(self._image_sums_of(slot), want).any()
+            with self._load_verify_lock:
+                if self._load_mismatches is None:
+                    self._load_mismatches = torch.zeros(
+                        (), dtype=torch.int64, device=want.device
+                    )
+                self._load_mismatches += disagrees
+                self.loads_verified += 1
+
+    @property
+    def load_mismatches(self) -> int:
+        """State tier loads whose ring disagreed with its image (reads the
+        device)."""
+        with self._load_verify_lock:
+            mismatches = self._load_mismatches
+        return 0 if mismatches is None else int(mismatches.item())
+
+    @property
+    def image_mismatches(self) -> int:
+        """Restores whose ring disagreed with its image (reads the device)."""
+        if self._verify_mismatches is None:
+            return 0
+        return int(self._verify_mismatches.item())
 
     def get_kv_transfer_tensors(self):
         from atom.kv_transfer.disaggregation.types import KVTransferTensors

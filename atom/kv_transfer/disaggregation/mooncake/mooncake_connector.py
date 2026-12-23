@@ -110,10 +110,18 @@ from atom.kv_transfer.disaggregation.types import (
     pair_units,
     produced_no_handoff,
 )
+from atom.metrics.pd_transfer import PDSendMetrics, SendTimer
 from atom.model_engine.sequence import Sequence, SequenceStatus
 from atom.model_engine.state_runtime import NONE as NO_STATE_TRANSFER
 from atom.models.utils import get_pp_indices
-from atom.utils import envs, get_open_port, make_zmq_path, mooncake_hca, zmq_socket_ctx
+from atom.utils import (
+    envs,
+    get_open_port,
+    make_zmq_path,
+    mooncake_hca,
+    tracepoints,
+    zmq_socket_ctx,
+)
 from atom.utils.network import get_ip
 from atom.utils.pci_topology import gpu_pci_bdf
 
@@ -781,6 +789,13 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         if not self.is_producer:
             transfer_id = params.get("transfer_id")
             if transfer_id is not None:
+                if tracepoints.ON:
+                    xfer_key = tracepoints.key(
+                        params.get("remote_host"),
+                        params.get("remote_handshake_port"),
+                        transfer_id,
+                    )
+                    tracepoints.note(tracepoints.D_RECV, xfer_key, seq.id)
                 self.transfer_id_to_request_id[transfer_id] = seq.id
                 self.request_id_to_transfer_id[seq.id] = transfer_id
 
@@ -941,6 +956,9 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             "remote_slot_index": final_state_slot,
             "prefix_cache_hit_tokens": getattr(seq, "prefix_cache_hit_tokens", 0),
         }
+        if tracepoints.ON and self.is_producer:
+            xfer_key = tracepoints.key(self.host_ip, self.base_handshake_port, seq.id)
+            tracepoints.note(tracepoints.PD_HANDOFF, seq.id, xfer_key)
         logger.debug(
             "[PD-STATE-SLOT] producer-finished transfer_id=%s final_src_slot=%d",
             seq.id,
@@ -1377,6 +1395,9 @@ class MooncakeConnector(KVConnectorBase):
     # ``__init__`` aborted before the matched-rail block; both must fall back to
     # the single shared ``transfer_engine`` instead of raising AttributeError.
     _rail_pool: RailEnginePool | None = None
+    # Bound where a producer's ranks are known (`__init__`, the send process);
+    # an instance built without either records no send phases.
+    _send_phase_metrics: PDSendMetrics | None = None
 
     def __init__(self, config: Config) -> None:
         self.tp_rank = get_tp_group().rank_in_group
@@ -1512,6 +1533,7 @@ class MooncakeConnector(KVConnectorBase):
         )
         if self.is_producer:
             self._send_executor = self._make_send_executor()
+            self._bind_send_phase_metrics()
         else:
             # Consumer: write requests queue here and one daemon worker posts
             # them, in issue order, once the GPU work queued ahead of each
@@ -1717,6 +1739,11 @@ class MooncakeConnector(KVConnectorBase):
             self.protocol,
             ib_device,
             self.rpc_port,
+        )
+
+    def _bind_send_phase_metrics(self) -> None:
+        self._send_phase_metrics = PDSendMetrics(
+            dp_rank=self.dp_rank, pp_rank=self.pp_rank, tp_rank=self.tp_rank
         )
 
     def _make_send_executor(self) -> ThreadPoolExecutor:
@@ -3003,9 +3030,17 @@ class MooncakeConnector(KVConnectorBase):
 
                     elif msg_type == MSG_WRITE_REQUEST:
                         request_data = msgpack.loads(parts[2])
+                        if tracepoints.ON:
+                            self._write_note(
+                                tracepoints.PD_SUBMIT,
+                                request_data,
+                                len(request_data.get("dst_block_ids") or ()),
+                            )
                         if not request_data.get("chunked_transfer"):
+                            received_at = time.monotonic()
+                            request_data["_received_at"] = received_at
                             request_data["_deadline"] = (
-                                time.monotonic() + PD_TRANSFER_DEADLINE_S
+                                received_at + PD_TRANSFER_DEADLINE_S
                             )
                             if request_data.get("write_ack"):
                                 self._ack_write_request(request_data)
@@ -3130,6 +3165,14 @@ class MooncakeConnector(KVConnectorBase):
     def _execute_transfer(self, request_data: dict) -> None:
         """Compute offsets and perform RDMA write for a single request."""
         self._send_transfer.posted = False
+        notified = False
+        if tracepoints.ON:
+            self._write_note(
+                tracepoints.PD_EXEC,
+                request_data,
+                len(request_data.get("dst_block_ids") or ()),
+            )
+        timer = SendTimer(request_data.get("_received_at"))
         try:
             req_id = request_data["request_id"]
             transfer_id = request_data.get("transfer_id", req_id)
@@ -3276,6 +3319,7 @@ class MooncakeConnector(KVConnectorBase):
                         target,
                     )
 
+            timer.mark()  # lookup ends at the first write
             if has_slot_data:
                 transfer_ok = self._execute_block_slot_transfer(
                     request_data,
@@ -3297,6 +3341,7 @@ class MooncakeConnector(KVConnectorBase):
                     kv_cache_ready_event,
                     engine=engine,
                 )
+            timer.mark()
 
             if not transfer_ok:
                 logger.error(
@@ -3310,6 +3355,8 @@ class MooncakeConnector(KVConnectorBase):
 
             # Notify consumer — all data (blocks + slot state) is written.
             self._notify_transfer_result(request_data, success=True)
+            notified = True
+            timer.mark()
 
             # Track refcount for multi-consumer TP fan-out.
             all_done = False
@@ -3361,6 +3408,22 @@ class MooncakeConnector(KVConnectorBase):
                 )
         finally:
             self._send_transfer.posted = True
+            if self._send_phase_metrics is not None:
+                self._send_phase_metrics.record(timer, ok=notified)
+            if tracepoints.ON:
+                self._write_note(tracepoints.PD_DONE, request_data, notified)
+
+    def _xfer_key(self, request_data: dict) -> int:
+        """The tracepoint key of a write request's P->D transfer."""
+        return tracepoints.key(
+            self.local_ip, self.base_handshake_port, request_data.get("transfer_id")
+        )
+
+    def _write_note(self, kind: int, request_data: dict, value: int) -> None:
+        """A write request's note: its xfer key, consumer TP rank << 32 | value
+        (the consumer TP ranks writing one transfer each send their own)."""
+        rank = request_data.get("consumer_tp_rank") or 0
+        tracepoints.note(kind, self._xfer_key(request_data), rank << 32 | int(value))
 
     def _acquire_chunked_reader(
         self, state: ChunkedPrefill, request_data: dict

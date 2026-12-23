@@ -96,6 +96,7 @@ class _Engine:
             block_manager=SimpleNamespace(
                 complete_previous_checkpoint_batch=lambda: None
             ),
+            stop_charging_admission_gates=lambda: None,
             publish_kv_events=lambda: None,
             shutdown_kv_events=lambda: None,
             close_kv_connector=lambda: None,

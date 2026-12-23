@@ -73,6 +73,18 @@ class KVBlockPool(ABC):
     #: Latest metadata Apply that needs an owner device event at or after it.
     owner_progress_stamp: int = 0
 
+    #: Whether every pipeline stage must cap the progress it reports at the
+    #: stamp the head flushed with the newest batch it issued
+    #: (`ScheduledBatch.pool_progress_stamp`): raw units another process may
+    #: read or fill are written and read by copies those batches carry.
+    fences_pipeline_progress: bool = False
+
+    #: Whether a checkpoint image leaving HBM may stay in this pool, its raw
+    #: units published under keys of their own (`spill_units`), to be claimed
+    #: back (`claim_image_units`) or copied in with a prefix (`fetch_async`'s
+    #: `image`). `PoolStateImages` keeps the catalogue.
+    carries_unit_images: bool = False
+
     # ------------------------------- counts -------------------------------- #
     @property
     @abstractmethod
@@ -179,6 +191,28 @@ class KVBlockPool(ABC):
         self, unit_ids: Iterable[int], old_owner: Hashable, new_owner: Hashable
     ) -> None: ...
 
+    def spill_units(
+        self, unit_ids: Iterable[int], owner: Hashable, keys: Sequence[int]
+    ) -> bool:
+        """Release `owner`'s raw units as an image kept under `keys`, one a
+        unit (`carries_unit_images`); False, releasing nothing, where the pool
+        cannot keep them."""
+        return False
+
+    def image_unit_slots(self, keys: Sequence[int]) -> list[int | None]:
+        """The free block holding each image unit key here, or None."""
+        return [None] * len(keys)
+
+    def claim_image_units(
+        self,
+        keys: Sequence[int],
+        owner: Hashable,
+        pieces: Sequence[int] | None = None,
+    ) -> list[int] | None:
+        """Take an image's units still cached here back as raw units of
+        `owner`, all or none; None where none are."""
+        return None
+
     # ------------------------------ resizing ------------------------------- #
     @abstractmethod
     def extend(self, count: int) -> int:
@@ -207,10 +241,13 @@ class KVBlockPool(ABC):
         owner: Hashable,
         hashes: Sequence[int],
         tokens_of: Callable[[int], array.array],
+        image=None,
     ) -> bool:
         """Start making the leading run of `hashes` resident in the background,
         for `owner`. True while that copy is in flight (`fetch_pending`); its
-        blocks are indexed by `poll_fetches` once it lands."""
+        blocks are indexed by `poll_fetches` once it lands. `image`: images
+        the copy may bring along (`carries_unit_images`), passed only where
+        there are some."""
         return False
 
     def fetch_pending(self, owner: Hashable) -> bool:
@@ -221,6 +258,12 @@ class KVBlockPool(ABC):
         """How many blocks `owner`'s background copy in flight was given;
         while its ask of other pools is still out (ATOM_POOL_ASK_ASYNC), the
         most it may be given."""
+        return 0
+
+    def fetch_image_units(self, owner: Hashable) -> int:
+        """Of `fetch_size(owner)`, the blocks given to the units of an image
+        the copy brings along (`fetch_async`'s `image`), which hold no KV;
+        while its ask is still out, the most they may take."""
         return 0
 
     def ask_pending(self, owner: Hashable) -> bool:
@@ -319,7 +362,7 @@ class KVPoolMemory(ABC):
             num_blocks,
         )
 
-    def writes_issued(self) -> int | None:
+    def writes_issued(self, cap: int | None = None) -> int | None:
         """Every write of one forward into the pool has been issued.
 
         Called by the runner on the thread and stream it issues them on, once
@@ -329,10 +372,41 @@ class KVPoolMemory(ABC):
         (a device event recorded here completes after every earlier write).
         Also called before idle, after the scheduler's final metadata Apply.
         Return the recorded event's progress stamp, or None for a local pool.
+
+        `cap`, passed only where the scheduler's pool fences pipeline progress
+        (`KVBlockPool.fences_pipeline_progress`): the stamp the head flushed
+        with the batch just issued, past which this stage may not report.
         """
 
     def close(self) -> None:
         """Release the buffer."""
+
+
+def shared_pool_state_refusal(
+    memory: KVPoolMemory, transfer: Any, state_builder: Any
+) -> str | None:
+    """Why per-request state moved by `transfer` cannot run over `memory`, a
+    pool other ranks read and fill, or None.
+
+    Another rank's block carries PAGE regions only. A state with nothing to
+    hand over (MiniMax-M3's paged KV and index cache) needs none of it, and a
+    bounded replay rebuilds the state below a hit. A copy-checkpointed state
+    that holds only trailing positions (a DSpark draft window,
+    `checkpoints_ride_shared_pool`) needs no more: every hit resumes at a
+    boundary whose image this rank holds (`BlockManager._gated_hit`) or
+    rebuilds the state from far enough back. Any other state would resume a
+    block another rank handed over without the state behind it.
+    """
+    if not memory.shares_blocks or transfer.replays or transfer.kind == "none":
+        return None
+    if transfer.copies and getattr(
+        state_builder, "checkpoints_ride_shared_pool", False
+    ):
+        return None
+    return (
+        "a pool shared across ranks needs encoder SWA bounded replay "
+        "(--enable-encoder-swa-bounded-replay)"
+    )
 
 
 class LocalPoolMemory(KVPoolMemory):

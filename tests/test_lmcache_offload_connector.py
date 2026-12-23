@@ -6212,19 +6212,53 @@ def _k3_scheduler() -> KimiK3OffloadScheduler:
     s._state_index_failed = set()
     s._active_load_operations = {}
     s._do_save = True
-    s._max_pending_saves = 4
+    s._max_pending_saves = None
+    s._max_pending_state_stores = 4
     return s
+
+
+def _built_k3(monkeypatch, cls=KimiK3OffloadScheduler, *, layout="kimi_k3", extra=None):
+    """`cls` through its own `__init__` at PP8, over a stubbed dense transport."""
+
+    def dense_init(self, config):
+        self._early_release = bool(self._supports_early_block_release)
+        self._save_inflight = {}
+
+    monkeypatch.setattr(DenseOffloadScheduler, "__init__", dense_init)
+    monkeypatch.setattr(offcfg, "select_offload_layout", lambda _config: layout)
+    kvc = {} if extra is None else {"kv_connector_extra_config": extra}
+    return cls(SimpleNamespace(kv_transfer_config=kvc, pipeline_parallel_size=8))
 
 
 def test_only_k3_scales_the_default_pending_saves_with_pp(monkeypatch):
     monkeypatch.delenv("OFFLOAD_MAX_PENDING_SAVES", raising=False)
     monkeypatch.setenv("OFFLOAD_COPY_WORKERS", "1")
-    monkeypatch.setattr(DenseOffloadScheduler, "__init__", lambda self, config: None)
-    config = SimpleNamespace(kv_transfer_config={}, pipeline_parallel_size=8)
-    monkeypatch.setattr(offcfg, "select_offload_layout", lambda _config: "kimi_k3")
-    assert KimiK3OffloadScheduler(config)._max_pending_saves == 16
-    monkeypatch.setattr(offcfg, "select_offload_layout", lambda _config: "qwen")
-    assert QwenOffloadScheduler(config)._max_pending_saves == 2
+    assert _built_k3(monkeypatch).max_pending_saves == 16
+    qwen = _built_k3(monkeypatch, QwenOffloadScheduler, layout="qwen")
+    assert qwen.max_pending_saves == 2
+
+
+@pytest.mark.parametrize(
+    "env, extra, want",
+    [(None, None, 16), ("5", None, 5), ("5", {"max_pending_saves": 3}, 3)],
+)
+def test_the_state_leg_keeps_its_bound(monkeypatch, env, extra, want):
+    """16 at PP8 with one copy worker, else the operator's bound, through the shell."""
+    from atom.kv_transfer.offload.connector import (
+        LMCacheOffloadConnectorScheduler as Shell,
+    )
+
+    monkeypatch.setenv("OFFLOAD_COPY_WORKERS", "1")
+    if env is None:
+        monkeypatch.delenv("OFFLOAD_MAX_PENDING_SAVES", raising=False)
+    else:
+        monkeypatch.setenv("OFFLOAD_MAX_PENDING_SAVES", env)
+    shell = Shell.__new__(Shell)
+    shell._impl = _built_k3(monkeypatch, extra=extra)
+    scheduler = object.__new__(Scheduler)
+    scheduler.kv_connector = shell
+    assert shell.max_pending_saves == want
+    assert scheduler._state_store_pending_cap() == want
 
 
 def _pp2_stage_tier(monkeypatch, cls, layout, stage, spec):
@@ -6328,7 +6362,7 @@ def _k3_seq(*, hbm: int, joint: int = 0, kv: int = 0, claimed: int = 0):
 
 
 def test_bounded_saves_are_shared_round_robin_not_head_first():
-    """With a bounded ``_may_emit_save`` (kimi_k3 caps outstanding saves), the
+    """With a bounded ``_may_emit_save`` (an operator's cap on saves), the
     save scan must rotate over ``_save_tracker`` so a long multi-chunk request
     at the insertion-ordered head cannot re-win the freed slot every step and
     starve later requests -- whose blocks stay pinned by ``should_defer_free``
@@ -6620,20 +6654,46 @@ def test_the_two_state_channels_are_routed_and_drained():
     assert s.take_state_reports() == (set(), set())
 
 
-def test_no_more_saves_go_out_than_the_pool_can_afford_to_pin():
-    """A queued save pins its request's blocks until it drains, so the queue
-    depth is also how much of the pool a slow backend can hold. Dense has no
-    such bound because it does not pin; K3 does."""
-    s = _k3_scheduler()
-    s._max_pending_saves = 2
-    assert s._may_emit_save() is True
-
-    s._save_inflight = {"1": object(), "2": object()}
-    assert s._may_emit_save() is False
-
-    s._save_inflight = {"1": object()}
+@pytest.mark.parametrize("uncapped", [None, "1"])
+def test_k3_on_lmcache_caps_its_kv_saves_at_the_state_stores_bound(
+    monkeypatch, uncapped
+):
+    """LMCache's K3 tier keeps its KV-save cap (16 at PP8) whatever
+    ATOM_STORE_UNCAPPED_SAVES says (a Mooncake Store switch), and the stall
+    gate holds below it; an early-release layout and an operator's cap too."""
+    monkeypatch.delenv("OFFLOAD_MAX_PENDING_SAVES", raising=False)
+    monkeypatch.setenv("OFFLOAD_COPY_WORKERS", "1")
+    if uncapped is None:
+        monkeypatch.delenv("ATOM_STORE_UNCAPPED_SAVES", raising=False)
+    else:
+        monkeypatch.setenv("ATOM_STORE_UNCAPPED_SAVES", uncapped)
+    s = _built_k3(monkeypatch)
+    assert s._max_pending_saves == 16 == s.max_pending_saves
+    s._save_inflight = dict.fromkeys(map(str, range(15)))
     assert s._may_emit_save() is True
     s._save_stalled = True
+    assert s._may_emit_save() is False
+    s._save_stalled = False
+    s._save_inflight["15"] = None
+    assert s._may_emit_save() is False
+
+    class EarlyRelease(KimiK3OffloadScheduler):
+        _supports_early_block_release = True
+
+    s = _built_k3(monkeypatch, EarlyRelease)
+    s._save_inflight = dict.fromkeys(map(str, range(15)))
+    assert s._may_emit_save() is True
+    s._save_inflight["15"] = None
+    assert s._may_emit_save() is False
+
+    s = _built_k3(monkeypatch, extra={"max_pending_saves": 2})
+    s._save_inflight = {"1": None}
+    assert s._may_emit_save() is True
+    s._save_inflight["2"] = None
+    assert s._may_emit_save() is False
+    monkeypatch.setenv("OFFLOAD_MAX_PENDING_SAVES", "3")
+    s = _built_k3(monkeypatch)
+    s._save_inflight = dict.fromkeys(map(str, range(3)))
     assert s._may_emit_save() is False
 
 

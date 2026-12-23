@@ -275,8 +275,23 @@ def test_keeps_draft_window_state_may_be_a_predicate_of_the_leaf(monkeypatch):
 def test_the_draft_window_verdict_names_each_leaf_that_would_lose_it(monkeypatch):
     """MoRIIO keeps the window with protocol fabric in write mode only, and a
     pool provider counts beside the transports and the tiers: each leaf that
-    would lose the window is named, in the order the topology runs it."""
+    would lose the window is named, in the order the topology runs it. The
+    UMBP pool keeps it, as the Mooncake Store's state tier does; a pool that
+    declares nothing is named."""
     monkeypatch.delenv("ATOM_MORIIO_MODE", raising=False)
+    # Register into copies of the registries, which the teardown puts back.
+    for attr, value in list(vars(KVConnectorFactory).items()):
+        if attr.startswith("_") and isinstance(value, dict):
+            monkeypatch.setattr(KVConnectorFactory, attr, dict(value))
+    KVConnectorFactory.register(
+        "pool_window_probe",
+        worker_module=__name__,
+        worker_class="_PoolBackend",
+        scheduler_module=__name__,
+        scheduler_class="_PoolBackend",
+        shares_pool="atom.kv_transfer.pool.umbp.connector:pool_sharing",
+    )
+    silent_pool = {"kv_connector": "pool_window_probe"}
     push = {"kv_connector": "moriio", "protocol": "fabric", "moriio_mode": "write"}
     pull = {"kv_connector": "moriio", "protocol": "fabric"}  # read by default
     pool, lmcache = {"kv_connector": "umbp_pool"}, {"kv_connector": "lmcache_offload"}
@@ -293,17 +308,19 @@ def test_the_draft_window_verdict_names_each_leaf_that_would_lose_it(monkeypatch
     assert blockers({"kv_connector": "moriio"}) == ["moriio"]  # RDMA
     assert blockers(pull) == ["moriio"]
     assert blockers(multi(push, {"kv_connector": "mooncake_store"})) == []
-    assert blockers(multi(push, pool)) == ["umbp_pool"]
+    assert blockers(multi(push, pool)) == []
+    assert blockers(multi(push, silent_pool)) == ["pool_window_probe"]
     assert blockers(multi(lmcache, pull)) == ["lmcache_offload", "moriio"]
     assert blockers(multi()) is None
     assert KVConnectorFactory.topology_keeps_draft_window_state(_config({}))
     assert not KVConnectorFactory.topology_keeps_draft_window_state(_config(multi()))
     # MoRIIO declares it by a predicate: listed, though it keeps it in some
-    # configs only. The pool declares nothing.
+    # configs only. The UMBP pool declares it outright.
     assert KVConnectorFactory.draft_window_state_connectors() == (
         "mooncake",
         "mooncake_store",
         "moriio",
+        "umbp_pool",
     )
     monkeypatch.setenv("ATOM_MORIIO_MODE", "read")
     assert blockers(push) == ["moriio"]

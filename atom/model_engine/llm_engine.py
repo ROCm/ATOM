@@ -655,11 +655,33 @@ class LLMEngine:
             "lazy_dups_reclaimed",
             # Tier tokens pinned by lookups whose load is not dispatched yet.
             "lookup_pinned_tokens",
+            # The load lanes under a bound on parked loads (`load_lanes_*`,
+            # only where one is bound), summed: the lanes and their blocks now,
+            # the bound, and the cumulative timings over every rank's own clock.
+            "load_lanes_in_flight",
+            "load_lanes_limit",
+            "load_lanes_blocks",
+            "load_lanes_sampled_ms",
+            "load_lanes_held_ms",
+            "load_lanes_full_ms",
+            "load_lanes_blocks_ms",
+            "load_lanes_hold_n",
+            "load_lanes_hold_ms",
+            "load_lanes_stale",
+            "load_lanes_stale_ended",
         )
         offload_totals = {
             key: sum(int(stats.get(key, 0)) for stats in offload_rank_stats)
             for key in offload_keys
         }
+        # The longest hold of any rank, not a sum.
+        offload_totals["load_lanes_hold_max_ms"] = max(
+            (
+                int(stats.get("load_lanes_hold_max_ms", 0))
+                for stats in offload_rank_stats
+            ),
+            default=0,
+        )
 
         return {
             "enabled": bool(rank_stats),

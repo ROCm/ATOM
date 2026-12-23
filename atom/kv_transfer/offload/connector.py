@@ -278,6 +278,22 @@ class LMCacheOffloadConnectorScheduler(KVConnectorSchedulerBase):
         if callable(callback):
             callback(report)
 
+    def load_lanes(self):
+        # None from an impl that does not count them (DSV4's).
+        callback = getattr(self._impl, "load_lanes", None)
+        return callback() if callable(callback) else None
+
+    def bind_parked_load_limit(self, limit: int) -> None:
+        callback = getattr(self._impl, "bind_parked_load_limit", None)
+        if callable(callback):
+            callback(limit)
+
+    def load_takes_lane(self, seq, num_hbm_tokens: int, joint=None) -> bool:
+        callback = getattr(self._impl, "load_takes_lane", None)
+        return (
+            bool(callback(seq, num_hbm_tokens, joint)) if callable(callback) else True
+        )
+
     def prefetch_lookups(self, seqs) -> None:
         callback = getattr(self._impl, "prefetch_lookups", None)
         if callable(callback):
@@ -500,8 +516,7 @@ class LMCacheOffloadConnectorScheduler(KVConnectorSchedulerBase):
 
         `Scheduler._state_store_pending_cap` reads this off `self.kv_connector`
         -- which is this shell -- so it must appear here rather than only on the
-        `_impl`, or the scheduler falls back to the bare env default of 2 and
-        the two legs pin different amounts of the same pool.
+        `_impl`, or the scheduler falls back to the bare env default of 2.
         """
         return getattr(self._impl, "max_pending_saves", None)
 

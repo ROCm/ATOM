@@ -22,7 +22,15 @@ def register_backends(factory) -> None:
         # ... and so does a DSpark draft's own pool, whose regions are merged
         # into the block's: its dtype does not enter either.
         moves_own_dtype_draft=True,
-        # No `keeps_draft_window_state`: a draft window kept as per-request
-        # state is no PAGE region, so a block another rank hands over comes
-        # without its ring, and `draft_window_refusal` names this pool.
+        # Keeps a DSpark draft window held as per-request state as the Mooncake
+        # Store's state tier does. The ring is no PAGE region, so a block
+        # another rank hands over comes without it, but a hit never resumes
+        # without one: the state gate keeps a hit only up to a boundary whose
+        # checkpoint image this rank holds (raw PAGE units, in this pool's
+        # UMBP part at a share ratio of 1), and past it a copied prefix
+        # resumes on a ring its prefill rebuilds (`BlockManager._pool_rebuild`).
+        # An image that leaves HBM stays in the pool under keys of its own and
+        # comes back before admission (`PoolStateImages`), as the Store's
+        # state tier keeps its images beyond HBM.
+        keeps_draft_window_state=True,
     )

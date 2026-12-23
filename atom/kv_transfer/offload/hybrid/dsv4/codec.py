@@ -83,6 +83,11 @@ class DSV4CopyPlan:
     required_buffer_bytes: int
 
 
+# Int64 IDs a prepared group's start is a multiple of in the upload: 16 bytes,
+# the pointer alignment Triton specializes a launch on.
+_PREPARED_ID_GROUP_ALIGN = 2
+
+
 @dataclass(frozen=True)
 class _PreparedBlockIdGroups:
     """Caller-retained PAGE plans and one ID upload for a single pack stream."""
@@ -90,6 +95,7 @@ class _PreparedBlockIdGroups:
     _codec: DSV4PageSlotCodec
     _stream: torch.cuda.Stream
     _plans: tuple[DSV4CopyPlan, ...]
+    # Where each group's IDs start in the upload, then the upload's length.
     _offsets: tuple[int, ...]
     _device_ids: torch.Tensor | None
     _region_plan: object | None
@@ -610,8 +616,13 @@ class DSV4PageSlotCodec:
         *,
         device: torch.device | str,
         stream: torch.cuda.Stream,
+        pinned_upload: bool = False,
     ) -> _PreparedBlockIdGroups:
         """Validate all PAGE groups, then upload their IDs once before staging.
+
+        ``pinned_upload``: copy the IDs from pinned host memory, an enqueue
+        that never waits on the host for ``stream`` (a pageable upload may);
+        the caching host allocator keeps the pinned block until the copy ran.
 
         The caller must retain the returned owner through the pipeline fence,
         including recovery, and use the same explicit stream for every launch.
@@ -637,12 +648,21 @@ class DSV4PageSlotCodec:
         if triton_page_slot is None:
             raise RuntimeError("DSV4 PAGE/SLOT Triton staging is unavailable")
 
+        # Each group's IDs start on a 16-byte boundary of the one upload (the
+        # padding between groups is never read): Triton specializes a launch
+        # on the 16-byte alignment of its pointer arguments, so a group behind
+        # one of odd length would otherwise read its IDs at another alignment
+        # than the first group does, and build another kernel variant at its
+        # first launch -- in serving, on a load or save thread.
         ids: list[int] = []
-        offsets = [0]
+        offsets = []
         for plan in plans:
-            if plan.sections:
-                ids.extend(plan.sections[0].item_ids)
+            group_ids = plan.sections[0].item_ids if plan.sections else ()
+            if group_ids:
+                ids.extend([0] * (-len(ids) % _PREPARED_ID_GROUP_ALIGN))
             offsets.append(len(ids))
+            ids.extend(group_ids)
+        offsets.append(len(ids))
         device_ids = None
         region_plan = None
         if ids:
@@ -653,12 +673,24 @@ class DSV4PageSlotCodec:
             ):
                 region_plan = self._region_plan(DSV4PayloadKind.PAGE, stream=stream)
                 with torch.cuda.stream(stream):
-                    device_ids = upload_numpy(np.asarray(ids, np.int64), target)
+                    host_ids = np.asarray(ids, np.int64)
+                    device_ids = (
+                        torch.from_numpy(host_ids)
+                        .pin_memory()
+                        .to(target, non_blocking=True)
+                        if pinned_upload
+                        else upload_numpy(host_ids, target)
+                    )
         return _PreparedBlockIdGroups(
             self, stream, plans, tuple(offsets), device_ids, region_plan
         )
 
+    # A run of padded Store slots is restored and packed in place: chunk-major
+    # at the slot stride, the padding between chunks left as it is.
     supports_strided_restore = True
+    supports_strided_pack = True
+    # `prepare_block_id_groups(..., pinned_upload=True)` is available.
+    supports_pinned_id_upload = True
 
     def _copy_prepared_block_id_group(
         self,
@@ -699,8 +731,6 @@ class DSV4PageSlotCodec:
         _, item_ids, buffer_offset = sections[0]
         stride_kwargs = {}
         if chunk_stride_bytes is not None:
-            if gather:
-                raise ValueError("strided prepared buffers support restore only")
             count = _integer("items_per_chunk", items_per_chunk)
             stride = _integer("chunk_stride_bytes", chunk_stride_bytes)
             chunk_bytes = count * self.bytes_per_block
@@ -729,7 +759,7 @@ class DSV4PageSlotCodec:
                 stream=stream,
                 **stride_kwargs,
                 prepared_item_ids=ids[
-                    owner._offsets[index] : owner._offsets[index + 1]
+                    owner._offsets[index] : owner._offsets[index] + len(item_ids)
                 ],
             )
 
@@ -743,6 +773,27 @@ class DSV4PageSlotCodec:
     ) -> None:
         self._copy_prepared_block_id_group(
             device_buf, owner, group_index, gather=True, stream=stream
+        )
+
+    def gpu_to_chunk_major_strided_buffer_prepared(
+        self,
+        device_buf: torch.Tensor,
+        owner: _PreparedBlockIdGroups,
+        group_index: int,
+        *,
+        items_per_chunk: int,
+        chunk_stride_bytes: int,
+        stream: torch.cuda.Stream | None = None,
+    ) -> None:
+        """Pack into aligned Store slots in place, leaving their padding unwritten."""
+        self._copy_prepared_block_id_group(
+            device_buf,
+            owner,
+            group_index,
+            gather=True,
+            stream=stream,
+            items_per_chunk=items_per_chunk,
+            chunk_stride_bytes=chunk_stride_bytes,
         )
 
     def chunk_major_device_buffer_to_gpu_prepared(
@@ -777,6 +828,35 @@ class DSV4PageSlotCodec:
             items_per_chunk=items_per_chunk,
             chunk_stride_bytes=chunk_stride_bytes,
         )
+
+    def warm_page_copies(
+        self,
+        buffer: torch.Tensor,
+        *,
+        items_per_chunk: int = 1,
+        chunk_stride_bytes: int | None = None,
+    ) -> bool:
+        """Build and load the PAGE gather and scatter a copy through ``buffer``
+        of this chunk geometry takes, without running either; False where this
+        codec has none to build."""
+        triton_page_slot = self._triton_page_slot
+        if triton_page_slot is None or self._page is None:
+            return False
+        with (
+            torch.cuda.device(self.device)
+            if self.device.index is not None
+            else _NullCtx()
+        ):
+            plan = self._region_plan(DSV4PayloadKind.PAGE, stream=None)
+            for gather in (True, False):
+                triton_page_slot.warm_region_items(
+                    plan,
+                    buffer,
+                    gather=gather,
+                    items_per_chunk=items_per_chunk,
+                    chunk_stride_bytes=chunk_stride_bytes,
+                )
+        return True
 
     def gather_slot(
         self,

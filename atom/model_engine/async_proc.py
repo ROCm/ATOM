@@ -35,6 +35,7 @@ from aiter.dist.shm_broadcast import MessageQueue
 
 from atom.config import fly_ar_pull_default, local_device_index, quick_reduce_int4
 from atom.kv_transfer.disaggregation import KVConnectorOutput, KVOutputAggregator
+from atom.metrics.gc_pause import install_gc_pause_metrics
 from atom.model_engine.block_table_codec import (
     FORWARD_RPC,
     BlockTableDeltaDecoder,
@@ -51,6 +52,7 @@ from atom.model_engine.collective_rpc import (
 )
 from atom.process_env import setup_model_runner_process
 from atom.utils import (
+    engine_process_name,
     envs,
     get_engine_inbound_addr,
     get_mp_context,
@@ -63,7 +65,8 @@ from atom.utils import (
     worker_process_name,
 )
 from atom.utils.gc_utils import maybe_attach_gc_debug_callback, tune_gc
-from atom.utils.numa_utils import numa_bind_to_node
+from atom.utils.host_wait import setup_worker_host_waits
+from atom.utils.numa_utils import cap_worker_threads, numa_bind_to_node
 from atom.utils.zmq_push import PushSender
 
 logger = logging.getLogger("atom")
@@ -183,6 +186,7 @@ class AsyncIOProc:
         # happens later, via the EngineCore's `freeze_gc_heap` RPC.
         tune_gc()
         maybe_attach_gc_debug_callback(name)
+        install_gc_pause_metrics(f"{engine_process_name(args[0])}/{name}")
 
         # NUMA-local CPU/memory pinning (see atom.utils.numa_utils): the node
         # of the GPU ModelRunner picks (`local_device_index`), gated by
@@ -190,6 +194,13 @@ class AsyncIOProc:
         # memory locally. A failure warns and leaves the worker unbound
         # (numa_bind_to_node's own handling).
         numa_bind_to_node(local_device_index(args[0], rank), label)
+        config = args[0]
+        # Before the worker's first ATen call (cap_worker_threads' docstring).
+        cap_worker_threads(config)
+        # Before the runner's first GPU queue: under ATOM_HIP_BLOCKING_SYNC its
+        # waits then sleep. Reads the host-wait knobs once, so a malformed one
+        # fails here rather than at a serving worker's first wait.
+        setup_worker_host_waits()
         self.label = f"AsyncIOProc({label})"
         self.rank = rank
 
@@ -217,7 +228,6 @@ class AsyncIOProc:
         self.all_ranks_barrier = all_ranks_barrier
         self._block_table_decoder = BlockTableDeltaDecoder()
 
-        config = args[0]
         setup_model_runner_process(
             master_addr=config.master_addr,
             master_port=str(config.port),

@@ -351,6 +351,7 @@ def test_runner_builds_the_banks_before_warmup(monkeypatch, mixed):
         enforce_eager=True,
         tensor_parallel_size=1,
         tp_world_size=1,
+        pipeline_parallel_size=1,
         torch_dtype=torch.bfloat16,
         parallel_config=SimpleNamespace(
             data_parallel_rank_local=0, data_parallel_size=1

@@ -158,6 +158,16 @@ def _int_env(name: str, default: int) -> int:
     return default if value is None else value
 
 
+def _max_parked_loads_env() -> int | str:
+    """ATOM_MAX_PARKED_LOADS: "auto", a bound N > 0, or 0 for none (unset,
+    empty, "0" or "-1"). Anything else raises."""
+    raw = (os.getenv("ATOM_MAX_PARKED_LOADS") or "").strip().lower()
+    if raw == "auto":
+        return "auto"
+    value = _optional_int_env("ATOM_MAX_PARKED_LOADS", min_value=-1)
+    return max(0, value or 0)
+
+
 def _pp_layer_partition_mode() -> str:
     """ATOM_PP_LAYER_PARTITION, refused when it names no mode."""
     from atom.models.pp_partition import PARTITION_MODES
@@ -229,6 +239,14 @@ def _finite_float_env(name: str, default: float, *, allow_zero: bool) -> float:
     if not allow_zero and value <= 0:
         raise ValueError(f"{name} must be positive")
     return value
+
+
+def _optional_finite_float_env(name: str, *, allow_zero: bool) -> float | None:
+    """Unset or empty reads as None (the caller picks the default); a set value
+    is read as by `_finite_float_env`."""
+    if os.getenv(name, "").strip() == "":
+        return None
+    return _finite_float_env(name, 0.0, allow_zero=allow_zero)
 
 
 def _dp_sync_interval_env() -> int | None:
@@ -316,6 +334,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_MORIIO_WRITE_TIMEOUT_S": lambda: float(
         os.getenv("ATOM_MORIIO_WRITE_TIMEOUT_S", "600")
     ),
+    # MoRIIO P/D, prefill side, whatever its own mode (each decode picks its
+    # mode): how long a finished prefill's KV (and its per-request state slot)
+    # waits for its decode to take it, from the prefill's handoff (its answer)
+    # rather than its forward. A later push request is refused, a read
+    # starts no later than the deadline the handoff names, and the prefill
+    # releases the source a write timeout plus ATOM_PD_FAILED_WRITE_HOLD_S
+    # later. Bounds only the wait for the first ask: under PP, or when one
+    # prefill rank feeds several decode ranks, a decode that dies between
+    # asking and releasing still holds the source until the prefill restarts.
+    # Unset = MoRIIOConstants.ABORT_REQUEST_TIMEOUT (3600); 0 = wait forever.
+    "ATOM_MORIIO_ABORT_REQUEST_TIMEOUT_S": lambda: _optional_finite_float_env(
+        "ATOM_MORIIO_ABORT_REQUEST_TIMEOUT_S", allow_zero=True
+    ),
     # MoRIIO P/D: log the layers a receive left unchanged (debugging). With
     # protocol fabric: compare a digest of every PAGE region's blocks
     # between the producer's source and the consumer's destination, and of
@@ -374,6 +405,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "ATOM_KV_OFFLOAD_EXTRA_CONFIG", ""
     ),
     "ATOM_STORE_SAVE_BATCH_CHUNKS": lambda: _int_env("ATOM_STORE_SAVE_BATCH_CHUNKS", 0),
+    # Opt-in (default off): a KV-store save into padded Store slots (a chunk
+    # that is no page multiple) packs them in place with the PAGE codec's
+    # strided pack, instead of through the block GPU connector's staging buffer.
+    "ATOM_STORE_STRIDED_PACK": lambda: _flag_env("ATOM_STORE_STRIDED_PACK"),
+    # Opt-in (default off): KV-store saves pack on the forward's stream right
+    # behind the forward that computed them, a window at a time, and a put
+    # thread puts each once its pack ran; off, the save thread packs and puts.
+    "ATOM_STORE_SAVE_BEHIND_FORWARD": lambda: _flag_env(
+        "ATOM_STORE_SAVE_BEHIND_FORWARD"
+    ),
+    # On by default: where PP stages push their load terminals to the head
+    # (one rank a stage, `stages_push_kv_reports`), a KV-store worker's save
+    # reports go there too instead of waiting for the stage's next KV poll.
+    "ATOM_STORE_PUSH_SAVE_REPORTS": lambda: _flag_env(
+        "ATOM_STORE_PUSH_SAVE_REPORTS", "1"
+    ),
+    # KV-store loads: 0 waits for each window's unpack before the next get;
+    # 1 overlaps them and waits once per load; 2 reports the load at enqueue.
+    "ATOM_STORE_LOAD_PIPELINE": lambda: _int_env("ATOM_STORE_LOAD_PIPELINE", 0),
     # --- Data Parallelism ---
     "ATOM_DP_RANK": lambda: int(os.getenv("ATOM_DP_RANK", "0")),
     "ATOM_DP_RANK_LOCAL": lambda: int(os.getenv("ATOM_DP_RANK_LOCAL", "0")),
@@ -2275,6 +2325,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PREFILL_SHORT_LANE": lambda: _finite_float_env(
         "ATOM_PREFILL_SHORT_LANE", 0.0, allow_zero=True
     ),
+    # Opt-in. Bound on the requests an engine admits with an offload tier load
+    # not yet terminal (`Scheduler._parked_load_limit`): "auto" derives it on a
+    # P/D producer from the tier's load lanes (2 x load threads x PP stages);
+    # N > 0 bounds at N on any engine whose tier counts its lanes; unset, 0 or
+    # -1: seats alone.
+    "ATOM_MAX_PARKED_LOADS": _max_parked_loads_env,
     # Memoise a waiting request's prefix walk across the per-tick probes (the
     # delayer, the DP chunk-cost estimate; `BlockManager.can_allocate_memoized`).
     # "0" re-walks every tick.
@@ -2354,6 +2410,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # overriding the detected node, e.g. ATOM_NUMA_NODE="0,0,0,0,1,1,1,1". A
     # single value applies to every GPU; an index past the list takes its last.
     "ATOM_NUMA_NODE": lambda: os.getenv("ATOM_NUMA_NODE", ""),
+    # Torch intra-op threads of each model-runner worker (`torch.set_num_threads`,
+    # `numa_utils.cap_worker_threads`). "" or 0 leaves the count to the cap (4
+    # when the deployment runs more than one worker, unless OMP_NUM_THREADS /
+    # MKL_NUM_THREADS set one); a positive integer wins over both. Not a
+    # positive integer: logged and ignored.
+    "ATOM_WORKER_TORCH_THREADS": lambda: os.getenv(
+        "ATOM_WORKER_TORCH_THREADS", ""
+    ).strip(),
+    # Host waits on GPU work (atom/utils/host_wait.py), all off by default. 1:
+    # model-runner workers and P/D send processes take
+    # hipDeviceScheduleBlockingSync before their first queue.
+    "ATOM_HIP_BLOCKING_SYNC": lambda: _flag_env("ATOM_HIP_BLOCKING_SYNC", "0"),
+    # > 0: the background waits (Store save / load fences, the state tier's
+    # staged copies, the last PP stage's sampled ids, the P/D send relay) poll
+    # query() with this many us of sleep in between; 0 = synchronize().
+    "ATOM_HOST_WAIT_POLL_US": lambda: _int_env("ATOM_HOST_WAIT_POLL_US", 0),
+    # > 0: the same for a PP stage's forward thread waiting at its
+    # forward_vars slot gate (`ModelRunner._gate_staging_reuse`).
+    "ATOM_GATE_WAIT_POLL_US": lambda: _int_env("ATOM_GATE_WAIT_POLL_US", 0),
     # PP-boundary hidden_states/residual are TP-replicated; when on, each rank
     # sends only its 1/tp_size slice and the receiver all-gathers, cutting PP
     # link traffic by tp_size. Default on; set "0" for full-tensor sends.
@@ -2366,9 +2441,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PP_MAX_INFLIGHT": lambda: (
         _optional_int_env("ATOM_PP_MAX_INFLIGHT", min_value=0) or 0
     ),
+    # The PP head's GIL switch interval in seconds; unset or 0 keeps CPython's 5 ms.
+    "ATOM_HEAD_SWITCH_INTERVAL": lambda: _finite_float_env(
+        "ATOM_HEAD_SWITCH_INTERVAL", 0.0, allow_zero=True
+    ),
     # PP stage boundary over HIP IPC (`pp_ipc.py`) on a MiniMax-M3 P/D prefill
     # producer at PP4 with one rank a stage on gfx950; 0 keeps NCCL everywhere.
     "ATOM_PP_IPC": lambda: os.getenv("ATOM_PP_IPC", "1") == "1",
+    # Over the NCCL stage boundary, a prefill-only P/D producer's last stage
+    # with one rank a stage reports a batch's sampled ids after launching the
+    # next forward, as the IPC boundary's always does
+    # (`pp_engine_core.pp_last_async_out_over_nccl`). Opt-in: unmeasured.
+    "ATOM_PP_LAST_ASYNC_OUT": lambda: _flag_env("ATOM_PP_LAST_ASYNC_OUT"),
     # How the layers split across PP stages when VLLM_PP_LAYER_PARTITION (an
     # explicit list, which always wins) is unset: "even" (default) by count;
     # "kv_balanced" for the split whose largest per-stage KV bytes per token is
@@ -2420,9 +2504,50 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Opt-in (default off). Mooncake Store only: renew a load's lease keys on
     # the bounded renewal executor instead of blocking the scheduler thread.
     "ATOM_STORE_ASYNC_RENEW": lambda: _flag_env("ATOM_STORE_ASYNC_RENEW"),
+    # Opt-in (default off). Mooncake Store only: a request's KV saves go out
+    # batch by batch, several in flight at once, and next to a state tier its
+    # KV saves take no count bound unless one is set. Off: one save of a
+    # request in flight, and a state tier's KV saves share its stores' bound.
+    "ATOM_STORE_UNCAPPED_SAVES": lambda: _flag_env("ATOM_STORE_UNCAPPED_SAVES"),
+    # On by default. A draft window on the Mooncake Store may have one image
+    # store in flight per state slot; 0: its image stores take the state
+    # stores' bound alone.
+    "ATOM_STORE_WINDOW_STORES_PER_SLOT": lambda: _flag_env(
+        "ATOM_STORE_WINDOW_STORES_PER_SLOT", "1"
+    ),
+    # Opt-in (default off). Mooncake Store only: a load's in-place unpacks are
+    # enqueued on the forward's stream without a host fence; their slots come
+    # back once each window's event completed.
+    "ATOM_STORE_DEFER_UNPACK": lambda: _flag_env("ATOM_STORE_DEFER_UNPACK"),
+    # With it: the share (0-1) of the usable load region deferred windows may
+    # hold; a window past it is unpacked with a fence.
+    "ATOM_STORE_DEFER_UNPACK_MAX_FRAC": lambda: min(
+        1.0,
+        _finite_float_env("ATOM_STORE_DEFER_UNPACK_MAX_FRAC", 0.75, allow_zero=True),
+    ),
+    # With OFFLOAD_PROFILE or the deferred unpack: time every Nth in-place
+    # unpack kernel with a pair of GPU timing events ([UNPACK-PROF]); 0: none.
+    "ATOM_STORE_UNPACK_GPU_TIMING_EVERY": lambda: _nonnegative_int_env(
+        "ATOM_STORE_UNPACK_GPU_TIMING_EVERY", 8
+    ),
+    # Opt-in (default off), experimental. Mooncake Store only: stage packs and
+    # unpacks on side streams instead of the forward's stream. Risk of an
+    # engine hang with persistent kernels (`STAGES_ON_FORWARD_STREAM`).
+    "ATOM_STORE_SIDE_STREAM_COPY": lambda: _flag_env("ATOM_STORE_SIDE_STREAM_COPY"),
+    # Opt-in (default off). Offload promotion: publish a loaded prefix into
+    # the HBM cache index with the prompt's block-hash chain (the one admission
+    # built, or the frontend's when adopted) instead of rehashing every loaded
+    # block on the scheduler thread. Used only when the chain continues from
+    # the same parent; otherwise the blocks are rehashed as before.
+    "ATOM_OFFLOAD_PUBLISH_PROMPT_CHAIN": lambda: _flag_env(
+        "ATOM_OFFLOAD_PUBLISH_PROMPT_CHAIN"
+    ),
     # Running-plus-queued save bound. None means unset: the connector then
-    # derives max(2, 2 * OFFLOAD_COPY_WORKERS) and the scheduler's state tier
-    # uses 2. A kv_connector_extra_config "max_pending_saves" takes precedence.
+    # derives max(2, 2 * OFFLOAD_COPY_WORKERS) (a state tier's stores x PP where
+    # the tier spans the stages, which its KV saves share unless
+    # ATOM_STORE_UNCAPPED_SAVES lifts it), and the scheduler's state tier
+    # behind a connector that sets none uses 2. A kv_connector_extra_config
+    # "max_pending_saves" takes precedence.
     "OFFLOAD_MAX_PENDING_SAVES": lambda: _optional_int_env("OFFLOAD_MAX_PENDING_SAVES"),
     # Retries of one request's failed chunked (dense / KV-store) save, counted
     # since its last stored save, before the save is dropped and the request's
@@ -2455,6 +2580,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # also committed while the pipeline is full. 0 (default): the ask runs on
     # the scheduler's thread.
     "ATOM_POOL_ASK_ASYNC": lambda: _flag_env("ATOM_POOL_ASK_ASYNC"),
+    # PAGE checkpoint images of a draft window kept as per-request state: the
+    # stage holding the ring sums each image's bytes by (region, entry) as it
+    # stores it and checks a restore against those sums, counting mismatches
+    # and restores of images it never summed (logged every 256 copy batches).
+    # A diagnostic for images that leave HBM and come back (a UMBP pool's
+    # image layer); costs a reduction over each image on the device, and the
+    # sums of up to 4096 images. 0 (default): off, and ops carry no hash.
+    "ATOM_STATE_IMAGE_VERIFY": lambda: _flag_env("ATOM_STATE_IMAGE_VERIFY"),
     # With the early copy: a rank whose waiting requests are all mid-copy has
     # the group hold its prefill for it (within the delayer's bounds). 0 counts
     # that rank as blocked, so the group fires and it runs a dummy prefill.
@@ -2509,8 +2642,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # A pool the DP ranks share: seconds a copy that landed stays held for the
     # request it was made for, so other requests' grants cannot evict it before
     # that request is admitted (its `allocate` then claims the blocks and the
-    # hold is let go; so does its deallocation, a new ask for it, or the
-    # deadline). 0 (default): landed blocks are released at once.
+    # hold is let go; so does its deallocation, or the deadline). What a later
+    # ask for the same request copies (ATOM_POOL_COPY_REASK_S, or one for an
+    # image another request's copy did not bring) is held with it.
+    # 0 (default): landed blocks are released at once.
     "ATOM_POOL_COPY_KEEP_LANDED_S": lambda: _finite_float_env(
         "ATOM_POOL_COPY_KEEP_LANDED_S", 0.0, allow_zero=True
     ),

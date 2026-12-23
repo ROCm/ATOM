@@ -165,6 +165,8 @@ class EngineArgs:
     scheduler_delay_factor: float = 0.0
     prefill_admit_policy: str = "interval"
     max_num_seqs: int = 512
+    # Per-request STATE pool slots sized as if for this many sequences; None = max_num_seqs.
+    max_num_state_seqs: int | None = None
     gpu_memory_utilization: float = 0.9
     cudagraph_capture_sizes: str = "[1,2,3,4,5,6,7,8,16,32,48,64,128,256,512]"
     level: int = 3
@@ -793,6 +795,17 @@ class EngineArgs:
             type=int,
             default=512,
             help="Maximum number of sequences to batch together",
+        )
+        parser.add_argument(
+            "--max-num-state-seqs",
+            type=int,
+            default=None,
+            help="Size the per-request STATE pools (draft window rings, state "
+            "checkpoints) as if for this many sequences instead of "
+            "--max-num-seqs, so the admission seat cap and the state slots "
+            "can be set apart. Default: --max-num-seqs. On the Mooncake Store "
+            "a draft window's image stores take at least one in flight per "
+            "state slot (see OFFLOAD_MAX_PENDING_SAVES).",
         )
         parser.add_argument(
             "--gpu-memory-utilization",

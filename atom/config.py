@@ -2656,6 +2656,11 @@ class Config:
     # them while every rank can fill one (prefill_delayer.py, "Initial ramp").
     prefill_admit_policy: str = "interval"
     max_num_seqs: int = 512
+    # `--max-num-state-seqs`: the per-request STATE pools (draft window rings,
+    # state checkpoints) are sized for this many sequences instead of
+    # `max_num_seqs` (`state_pool_seqs`), so the admission seat cap can be
+    # lowered without shrinking them. None keeps them at `max_num_seqs`.
+    max_num_state_seqs: int | None = None
     max_model_len: int | None = None
     gpu_memory_utilization: float = 0.9
     tensor_parallel_size: int = 1

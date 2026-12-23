@@ -24,7 +24,13 @@ l1 = umbp_tests.l1
 
 
 def make_split(
-    client, name, private_blocks, shared_blocks, evicted=None, placement="private"
+    client,
+    name,
+    private_blocks,
+    shared_blocks,
+    evicted=None,
+    placement="private",
+    reserve_null_block=False,
 ):
     """A pool built the way `make_umbp_block_pool` builds one."""
     original = umbp_pool.make_umbp_l1_pool
@@ -44,6 +50,7 @@ def make_split(
             settings,
             private_blocks + shared_blocks,
             on_evict=None if evicted is None else evicted.append,
+            reserve_null_block=reserve_null_block,
         )
     finally:
         umbp_pool.make_umbp_l1_pool = original
@@ -279,14 +286,35 @@ def test_a_move_issued_before_a_clear_publishes_nothing(l1):
     assert pool.lookup(11) == -1 and pool.umbp.lookup(11) == -1
 
 
-def test_a_reserved_null_block_needs_a_private_part():
-    settings = UmbpPoolSettings(address="unix:///unused", share_ratio=1.0)
-    try:
-        make_umbp_block_pool(None, settings, 8, reserve_null_block=True)
-    except ValueError as e:
-        assert "block 0" in str(e)
-    else:
-        raise AssertionError("a share ratio of 1 must refuse a reserved block 0")
+def test_at_a_share_ratio_of_one_umbp_holds_the_null_block(l1):
+    """Paged state checkpoints reserve block 0 as the null page. With no
+    private part UMBP's part holds its slot 0 for good, and the raw units of
+    the checkpoint images come from that part."""
+    pool = make_split(l1, "null", 0, 8, reserve_null_block=True)
+    assert pool.offset == 0 and pool.private.num_blocks == 0
+    assert pool.umbp._null_slot and pool.umbp._raw_units
+    assert pool.num_usable_blocks == pool.num_free == 7
+    units = pool.reserve_units(5, ("state-checkpoint", 0))
+    assert sorted(units) == [1, 2, 3, 4, 5]
+    pool.release_units(units, ("state-checkpoint", 0))
+    taken = []
+    for _ in range(7):
+        taken.append(pool.pop())
+        pool.allocate(taken[-1])
+    assert 0 not in taken
+
+
+def test_with_a_private_part_the_private_block_0_is_the_null_page(l1):
+    pool = make_split(l1, "null-private", 2, 6, reserve_null_block=True)
+    assert not pool.umbp._null_slot and pool.umbp._raw_units
+    assert pool.num_usable_blocks == 7
+    # Private first, then the UMBP part once the private one has no room.
+    assert pool.reserve_units(1, "first") == [1]
+    units = pool.reserve_units(3, "second")
+    assert all(u >= 2 for u in units)
+    pool.release_units(units, "second")
+    pool.release_units([1], "first")
+    assert pool.num_used == 0
 
 
 class _ShortGrant:
@@ -324,13 +352,17 @@ def test_a_short_umbp_grant_drops_the_write_through_copy(l1):
     assert pool.lookup(11) == block_id  # still served from the private part
 
 
-def test_page_checkpoints_keep_the_old_order_without_release_times(l1):
-    """No release times here, so past the vacant blocks cached ones still go first."""
+def test_page_checkpoints_compete_with_the_cached_blocks_of_both_parts(l1):
+    """Both parts keep release times once the checkpoint store asks: an image
+    stored after the cached block was released is the warmer of the two, so
+    past the vacant blocks the cached block goes first."""
     pool = make_split(l1, "a", 8, 2)
     store = PageUnitCheckpointStore(
         pool, PagedStateCheckpointSpec(10, 25, "layout-v1", image_bytes=25)
     )
     fill(pool, 11)
+    assert pool.private.stamp_release and pool.umbp.stamp_release
+    assert pool.next_reusable_release() is not None
     assert store.begin_store(101, src_slot=0) is not None
     store.complete_inflight()
     for _ in range(4):  # the private vacant blocks; the 2 UMBP-managed ones stay

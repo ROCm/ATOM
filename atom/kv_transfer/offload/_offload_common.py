@@ -40,6 +40,7 @@ from atom.kv_transfer.offload.load_math import (
     tier_load_tokens,
 )
 from atom.utils import envs
+from atom.utils.host_wait import wait_event
 
 logger = logging.getLogger("atom")
 _VALID_KV_ROLES = {"offload", "kv_both", "kv_producer", "kv_consumer"}
@@ -152,14 +153,15 @@ def record_save_fence() -> torch.cuda.Event:
 
 
 def wait_save_fence(event) -> None:
-    """Block the save thread until the writes behind `event` have run.
+    """Block the save thread until the writes behind `event` have run; a
+    sleeping poll under ATOM_HOST_WAIT_POLL_US (`wait_event`).
 
     Fails closed on ``None``: a save without its fence must fail rather than read
     a source nothing ordered.
     """
     if event is None:
         raise ValueError("a save was handed no producer fence")
-    event.synchronize()
+    wait_event(event)
 
 
 class SaveLifecycle:
@@ -607,8 +609,9 @@ class OffloadSchedulerMixin(ABC):
     # shell -- the failure mode that let DSV4 ship without abandon_save, and
     # later without the `source_blocks_released` terminal that is its only exit
     # for a request whose save completed normally. The
-    # bodies differ by layout (dense keeps one save per request; DSV4 keeps a
-    # set plus a SLOT sidecar), so each impl supplies its own; the contract
+    # bodies differ by layout (the chunked base keeps a request's oldest save
+    # in flight, and its later ones where saves may overlap; DSV4 keeps a set
+    # plus a SLOT sidecar), so each impl supplies its own; the contract
     # detail lives on those concrete overrides.
     @abstractmethod
     def save_finished(self, req_id) -> None: ...
@@ -808,8 +811,9 @@ class OffloadSchedulerMixin(ABC):
         a `kv_connector_extra_config` `"max_pending_saves"` override, else the
         `OFFLOAD_MAX_PENDING_SAVES` setting, else the default derived from
         `OFFLOAD_COPY_WORKERS`. The state leg
-        (`Scheduler._state_store_pending_cap`) shares this exact number with the
-        KV leg's `_may_emit_save` so both legs pin the same slice of the pool.
+        (`Scheduler._state_store_pending_cap`) reads it; a state tier answers
+        its stores' own bound instead (`KimiK3StateScheduling`, whose
+        `_max_pending_saves` is its KV saves' cap).
         None when the connector does not bound its save queue (`_may_emit_save`
         always True, as on dense) -- the scheduler then falls back to the env
         reader. Exposed so the scheduler never reaches through the delegating
@@ -1040,6 +1044,16 @@ class OffloadSchedulerMixin(ABC):
             self._save_tracker[sid][0] = seq
             self._save_tracker[sid][1] = saved
 
+    def _unaligned_handoff_applies(self, hbm: int, lmc: int, chunk: int) -> bool:
+        """Whether an HBM prefix `hbm` off the chunk grid hands off to the
+        tier's load (`_maybe_start_unaligned_handoff`): a prefill to the next
+        chunk boundary, then the load from there, when what the tier holds
+        clears the minimum load."""
+        boundary = ((hbm + chunk - 1) // chunk) * chunk
+        return boundary > hbm and bool(
+            tier_load_tokens(hbm, lmc, chunk, int(self._min_load_tokens))
+        )
+
     def _maybe_start_unaligned_handoff(
         self,
         seq,
@@ -1051,7 +1065,7 @@ class OffloadSchedulerMixin(ABC):
         boundary = ((hbm + chunk - 1) // chunk) * chunk
         remaining_after_boundary = lmc - boundary
         min_load = int(self._min_load_tokens)
-        if boundary <= hbm or not tier_load_tokens(hbm, lmc, chunk, min_load):
+        if not self._unaligned_handoff_applies(hbm, lmc, chunk):
             return False
 
         sid = str(seq.id)
@@ -1263,6 +1277,18 @@ def max_pending_saves(kvc, save_workers: int, pp_size: int = 1) -> int:
     if capacity <= 0:
         raise ValueError("max pending saves must be a positive integer")
     return capacity
+
+
+def max_pending_saves_configured(kvc) -> bool:
+    """Whether the connector config or `OFFLOAD_MAX_PENDING_SAVES` sets the bound.
+
+    A `"max_pending_saves": null` sets nothing, as `max_pending_saves` reads it.
+    """
+    extra = (kvc or {}).get("kv_connector_extra_config", kvc or {}) or {}
+    return (
+        extra.get("max_pending_saves") is not None
+        or envs.OFFLOAD_MAX_PENDING_SAVES is not None
+    )
 
 
 # Seconds added on top of LMCache's own pin timeout before the engine reclaims a

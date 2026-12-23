@@ -465,6 +465,22 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
         tier = self._prefetch_tier()
         return 0 if tier is None else int(tier.held_tier_hit(seq))
 
+    def load_lanes(self):
+        """The offload sub's load lanes; None without one. A P/D producer leg
+        loads nothing, and no P/D consumer sits beside an offload tier."""
+        lanes = getattr(self._prefetch_tier(), "load_lanes", None)
+        return lanes() if callable(lanes) else None
+
+    def bind_parked_load_limit(self, limit: int) -> None:
+        bind = getattr(self._prefetch_tier(), "bind_parked_load_limit", None)
+        if callable(bind):
+            bind(limit)
+
+    def load_takes_lane(self, seq, num_hbm_tokens: int, joint=None) -> bool:
+        """The offload sub's answer: it armed the load and owns the lanes."""
+        ask = getattr(self._prefetch_tier(), "load_takes_lane", None)
+        return bool(ask(seq, num_hbm_tokens, joint)) if callable(ask) else True
+
     def make_block_pool(
         self, config: Any, num_blocks: int, **kwargs: Any
     ) -> KVBlockPool | None:
@@ -940,6 +956,10 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
             hasattr(c, "should_defer_free") and c.should_defer_free(seq)
             for c in self._connectors
         )
+
+    def deferring_legs(self, seq: Any) -> tuple[str, ...]:
+        """Every sub's legs still holding `seq`'s blocks, in sub order."""
+        return tuple(leg for c in self._connectors for leg in c.deferring_legs(seq))
 
     def protected_block_ids(self, seq: Any):
         """Union exact protections only when every deferring sub can narrow."""

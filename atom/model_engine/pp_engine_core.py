@@ -8,6 +8,7 @@
 
 import logging
 import queue
+import sys
 import time
 from collections import deque
 
@@ -22,15 +23,17 @@ from atom.kv_transfer.disaggregation.types import (
     KVConnectorOutput,
     connector_metadata_has_work,
 )
+from atom.metrics.pp_stage import PPLoopMetrics, worker_engine_role
 from atom.model_engine.engine_core import (
     HELD_POLL_S,
     EngineCore,
+    builds_idle_connector_metadata,
     publish_idle_state_work,
     yield_gil,
 )
 from atom.model_engine.scheduler import ScheduledBatch
 from atom.observability import tracing
-from atom.utils import envs
+from atom.utils import envs, tracepoints
 
 logger = logging.getLogger("atom")
 
@@ -43,6 +46,55 @@ def pp_max_inflight(pp_size: int, ipc_boundary: bool = False) -> int:
     """ATOM_PP_MAX_INFLIGHT, else the stage count, or twice it over the IPC
     stage boundary (`pp_ipc`), whose transfers overlap compute."""
     return envs.ATOM_PP_MAX_INFLIGHT or (2 * pp_size if ipc_boundary else pp_size)
+
+
+def _nccl_async_out_refusal(config) -> str | None:
+    """Why a last stage over the NCCL boundary keeps synchronous output under
+    ATOM_PP_LAST_ASYNC_OUT (None: it may defer)."""
+    from atom.kv_transfer.disaggregation.pd_producer import pd_producer_configured
+
+    if not pd_producer_configured(config):
+        return "not a prefill-only P/D producer (a mooncake or moriio kv_producer)"
+    sizes = {
+        "TP": config.tensor_parallel_size,
+        "PCP": config.prefill_context_parallel_size,
+        "DCP": config.decode_context_parallel_size,
+        "SP": config.sequence_parallel_size,
+        "DP": config.parallel_config.data_parallel_size,
+    }
+    wide = [f"{name}={size}" for name, size in sizes.items() if size != 1]
+    if wide:
+        return f"more than one rank a stage ({', '.join(wide)})"
+    return None
+
+
+def pp_last_async_out_over_nccl(config) -> bool:
+    """ATOM_PP_LAST_ASYNC_OUT: over the NCCL stage boundary, the last stage of a
+    prefill-only P/D producer with one rank a stage (TP, PCP, DCP, SP and DP
+    all 1, as the IPC boundary asks) reports a batch's sampled ids after
+    launching the next forward (`_downstream_busy_loop`), as the IPC
+    boundary's last stage always does.
+
+    Nothing of the boundary changes: the next forward's receive lands in the
+    resident buffer the deferred forward read, but NCCL orders it behind
+    every kernel already queued on the stage's stream, and the deferred ids'
+    copy is queued there before the next forward's work. The forward_vars
+    ring keeps a slot per stage: the loop collects a batch right after
+    launching the next, so at most two forwards are uncollected, and the
+    ring's slot event holds a third back in any case. Set on anything else,
+    the flag is refused with a warning and the stage reports synchronously.
+    """
+    if not envs.ATOM_PP_LAST_ASYNC_OUT or config.pipeline_parallel_size <= 1:
+        return False
+    refusal = _nccl_async_out_refusal(config)
+    if refusal is not None:
+        logger.warning(
+            "ATOM_PP_LAST_ASYNC_OUT is set, but this server is %s: its last PP "
+            "stage reports each batch's sampled ids synchronously",
+            refusal,
+        )
+        return False
+    return True
 
 
 class PPEngineCoreProc(EngineCore):
@@ -61,9 +113,21 @@ class PPEngineCoreProc(EngineCore):
         ipc = pp_ipc_enabled(config)
         self.pp_max_inflight = pp_max_inflight(self.pp_size, ipc)
         self._asks_in_wait = self.is_head and envs.ATOM_POOL_ASK_ASYNC
-        # Over the IPC boundary the last stage collects a batch's sampled ids
-        # after launching the next forward (`_downstream_busy_loop`).
-        self.pp_last_async_out = self.is_last and ipc
+        # Over the IPC boundary, or over NCCL where ATOM_PP_LAST_ASYNC_OUT
+        # asks, the last stage collects a batch's sampled ids after launching
+        # the next forward (`_downstream_busy_loop`).
+        self.pp_last_async_out = self.is_last and (
+            ipc or pp_last_async_out_over_nccl(config)
+        )
+        if self.pp_last_async_out and not ipc:
+            logger.info(
+                "PP stage %d/%d: the last stage reports sampled ids after "
+                "launching the next forward over NCCL (ATOM_PP_LAST_ASYNC_OUT), "
+                "for steps without logprobs, constraints or a drafter that "
+                "proposes",
+                self.pp_rank,
+                self.pp_size,
+            )
         super().__init__(config, input_address, output_address)
         # Every stage's manager has a rank 0, so its stall warnings name the stage.
         self.runner_mgr.label = f"{self.runner_mgr.label}[PP{self.pp_rank}]"
@@ -96,6 +160,16 @@ class PPEngineCoreProc(EngineCore):
         bind = getattr(self.scheduler.kv_connector, "bind_save_abandoned", None)
         if callable(bind):
             bind(self._forget_pp_save_quorum)
+        # Where a downstream stage's engine loop time goes (`_downstream_busy_loop`).
+        self.pp_loop_metrics = (
+            None
+            if self.is_head
+            else PPLoopMetrics(
+                self.pp_rank,
+                dp_rank=pc.data_parallel_rank,
+                engine_role=worker_engine_role(config),
+            )
+        )
         logger.info(
             f"{self.label}: PP stage {self.pp_rank}/{self.pp_size} "
             f"(head={self.is_head}, last={self.is_last}, "
@@ -112,6 +186,14 @@ class PPEngineCoreProc(EngineCore):
             tracing.shutdown()
 
     def _head_busy_loop(self):
+        # ATOM_HEAD_SWITCH_INTERVAL (off by default): a shorter GIL switch
+        # interval, so a thread of the head (a Store lookup answering
+        # admissions, the input and KV output threads) waits less than
+        # CPython's 5 ms for each GIL hand-back while the head loop is busy.
+        switch_interval = envs.ATOM_HEAD_SWITCH_INTERVAL
+        if switch_interval > 0:
+            sys.setswitchinterval(switch_interval)
+            logger.info(f"{self.label}: GIL switch interval {switch_interval} s")
         shutdown = False
         metrics_interval = envs.ATOM_METRICS_UPDATE_INTERVAL_S
         next_metrics_push = 0.0
@@ -127,6 +209,7 @@ class PPEngineCoreProc(EngineCore):
                 if shutdown:
                     break
                 if self._is_engine_held():
+                    self.scheduler.stop_charging_admission_gates()
                     self._report_held_kv_work()
                     time.sleep(HELD_POLL_S)
                     continue
@@ -218,6 +301,9 @@ class PPEngineCoreProc(EngineCore):
 
     def _pp_head_step(self):
         launched = 0
+        if len(self._in_flight) >= self.pp_max_inflight:
+            # The admission pass a full pipeline skips; a pass that runs counts its own.
+            self.scheduler.count_pp_inflight_stop()
         while len(self._in_flight) < self.pp_max_inflight:
             result = self.scheduler.schedule()
 
@@ -402,9 +488,7 @@ class PPEngineCoreProc(EngineCore):
         if not self.kv_transfer_enabled:
             return
         connector = getattr(self.scheduler, "kv_connector", None)
-        if connector is None or not (
-            connector.is_offload or getattr(connector, "is_producer", False)
-        ):
+        if connector is None or not builds_idle_connector_metadata(connector):
             return
         if dispatch_new:
             publish_idle_state_work(self.scheduler)
@@ -448,6 +532,9 @@ class PPEngineCoreProc(EngineCore):
         """
         if not self.kv_transfer_enabled:
             return
+
+        # A held head runs no `schedule()`: sample the deferred-free legs here too.
+        self.scheduler.sample_deferred_legs()
 
         # Reclaim any offload save whose completion report never came (worker
         # crash, dropped completion, LMCache force-unpin). This override fully
@@ -543,12 +630,16 @@ class PPEngineCoreProc(EngineCore):
         shutdown = False
         metrics_interval = envs.ATOM_METRICS_UPDATE_INTERVAL_S
         next_metrics_push = 0.0
-        # (batch, forward output) not reported yet, oldest first: over the IPC
-        # boundary the last stage reports a batch after launching the next one.
+        # (batch, forward output) not reported yet, oldest first: a deferring
+        # last stage (`pp_last_async_out`: the IPC boundary, or
+        # ATOM_PP_LAST_ASYNC_OUT over NCCL) reports a batch after launching
+        # the next one.
         async_last = getattr(self, "pp_last_async_out", False)
         if async_last:
             self.runner_mgr.call_func("set_pp_async_out", wait_out=True)
         unreported: deque = deque()
+        laps = self.pp_loop_metrics
+        laps.start()
         try:
             while True:
                 self.utility_handler.process_queue(self.utility_queue, self)
@@ -559,7 +650,9 @@ class PPEngineCoreProc(EngineCore):
                 shutdown = shutdown or self.pull_and_process_input_queue()
                 if shutdown:
                     break
-                if self._is_engine_held():
+                held = self._is_engine_held()
+                laps.lap("loop_util")
+                if held:
                     if unreported:
                         self._report_last_stage(unreported)
                     # The head waits for every stage's report before a KV
@@ -568,18 +661,22 @@ class PPEngineCoreProc(EngineCore):
                     if self.kv_transfer_enabled and not self._is_rl_weights_offloaded:
                         self._poll_and_send_kv_status()
                     time.sleep(HELD_POLL_S)
+                    laps.lap("loop_held")
                     continue
                 batch = self.pp_transport.recv_metadata(
                     timeout_ms=0 if unreported else metadata_poll_ms
                 )
                 if batch is None and unreported:
                     self._report_last_stage(unreported)
+                    laps.lap("loop_report")
                     continue
                 if batch is None:
                     if self.kv_transfer_enabled:
                         self._poll_and_send_kv_status()
                     self.runner_mgr.call_func("flush_pp_send", wait_out=True)
+                    laps.lap("loop_idle")
                     continue
+                laps.lap("loop_meta")
 
                 if isinstance(batch, PPPoolProgress):
                     recorded = self.runner_mgr.call_func(
@@ -597,16 +694,22 @@ class PPEngineCoreProc(EngineCore):
                         "process_kvconnector_output",
                         batch.connector_meta_output,
                     )
+                laps.lap("loop_connector")
 
                 if len(batch.req_ids) == 0:
                     if self.kv_transfer_enabled:
                         self._poll_and_send_kv_status()
+                        laps.lap("loop_kv")
                     continue
 
                 fwd_out = self.runner_mgr.call_func("forward", batch, wait_out=True)
+                if tracepoints.ON:
+                    tracepoints.note(tracepoints.PP_STAGE_DONE, batch.trace_seq)
+                laps.lap("loop_rpc")
 
                 if self.kv_transfer_enabled:
                     self._poll_and_send_kv_status()
+                    laps.lap("loop_kv")
 
                 if async_last:
                     # Older batches first (FIFO), now that this one is launched.
@@ -614,11 +717,13 @@ class PPEngineCoreProc(EngineCore):
                     unreported.append((batch, fwd_out))
                     if not isinstance(fwd_out, str):
                         self._report_last_stage(unreported)
+                    laps.lap("loop_report")
                 elif self.is_last:
                     if batch.produces_output():
                         self.pp_transport.send_completion(batch.req_ids, fwd_out)
                     elif batch.pp_completion_ack:
                         self.pp_transport.send_completion(batch.req_ids)
+                    laps.lap("loop_report")
         finally:
             try:
                 if unreported:

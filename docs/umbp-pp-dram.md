@@ -37,6 +37,78 @@ by a DRAM writer, even if the replacement was later evicted. Publication history
 therefore survives index remapping and is reset on explicit clear or recycling.
 The native read-pin and in-flight-copy protections remain enforced.
 
+## DSpark draft window kept as per-request state
+
+MiniMax-M3.1's DSpark draft may keep its sliding window as one ring per
+request (`--dspark-config '{"draft_window_state": true}'`), copy-checkpointed
+into raw PAGE units (`PageUnitCheckpointStore`). The pool keeps it the way the
+Mooncake Store's state tier does, without a worker half of its own:
+
+- The ring is no PAGE region, so a prefix another pool hands over comes
+  without it. No hit resumes without one: `BlockManager._gated_hit` keeps a hit
+  only up to a boundary whose image this rank holds. The runner accepts the
+  copy state over a pool other ranks read because its builder says so
+  (`checkpoints_ride_shared_pool`, `kv_block_pool.shared_pool_state_refusal`);
+  every other copy state is still refused.
+- At a share ratio of 1 the UMBP part holds its slot 0 for good as the null
+  page of zero-padded block tables (`UmbpL1Pool(null_slot=True)`), and the
+  images live in raw units of that part: blocks UMBP granted, held and never
+  published as KV (`reserve_units`). Below a share ratio of 1 the private part
+  reserves block 0, and a reservation takes the private part first.
+- Under PP a raw unit is written and read by copies the batches carry, while
+  the head stamps what it decided for the batch it is building. The head then
+  stamps each batch with its flush stamp (`ScheduledBatch.pool_progress_stamp`)
+  and every stage caps the progress it reports at the newest stamp it has
+  issued (`UmbpPoolMemory.writes_issued`, `fences_pipeline_progress`): what the
+  head decided in pass P takes effect outside only once every stage has issued
+  batch P, at any pipeline depth.
+- A copied prefix past the last image resumes on a rebuilt ring, the rebuild
+  rung of the Mooncake Store's joint load: the furthest hash-block boundary
+  `StateRebuild.tokens` (4,224 for M3.1) or more before the prompt's end and
+  past the blocks held before the copy, on a fresh slot, with no checkpoint
+  below the floor `StateRebuild.resume_read_tokens` past it
+  (`BlockManager._pool_rebuild`). The ask stops at that rung, or at an image
+  held past it (`_pool_ask_bounds`): a linear conversation copies no decode tail
+  the decode published, and its demand rung counts only the blocks held before
+  the copy, as the Store's counts only the HBM walk.
+- An image that leaves HBM (evicted for room, or orphaned with its boundary
+  block) stays in the pool, as the Store's state tier keeps its images beyond
+  HBM (`pool_state_images.PoolStateImages`). Its raw units are published under
+  keys of their own (`state_offload.pool_image_unit_hashes`, a BLAKE2b of the
+  Store's image key per unit) and released: cached like any block, written to
+  the DRAM store as the pool writes blocks, never in the KV index. A demoted
+  image (a successor took over) or one shorter than a ring is not kept. Before
+  a request's admission an image past the rung it already has is claimed back
+  while its units are still cached here (no copy, no RPC), or copied in with
+  the prefix's copy: its units' keys are probed first, a short image leaves
+  the catalogue, the KV the copy takes stops at the chosen image's boundary,
+  and the image's units still cached here are held through the grant. It is
+  adopted as a READY HBM checkpoint, held for the request until its admission
+  (`ADMISSION_HOLD_S` at most), and restored as any other. A copy brings one
+  image at most and lets every other candidate go as it is asked (or, with
+  `ATOM_POOL_ASK_ASYNC`, as its answer comes in). A second request for an
+  image a copy is bringing waits for that copy, and asks for the image itself
+  once the copy is over without it (`image_reasks`). A copy that stops in its
+  KV, before the image's units, says nothing of the image: it stays in the
+  catalogue (`image_fetches_untried`); the pool's `blocks_fetched` count KV
+  blocks only, and an image's units count apart (`image_units_fetched`).
+- What differs from the Store: an image goes into the pool when it leaves HBM,
+  not when it is READY; the pool moves whole units (under PP2 a unit spans
+  both stages' parts, so an image costs `units_per_checkpoint` blocks of both,
+  and stage 0's half travels with it); and only the process that kept an image
+  finds it again, since the keys carry a random incarnation: another rank, or
+  a restarted P, rebuilds the ring instead. Finding another process's images
+  needs a per-key probe in MORI's L1 (`Fetch` with `probe_only` counts a
+  leading run only).
+- `ATOM_STATE_IMAGE_VERIFY=1` checks every restored ring against its image's
+  sums as stored, on the stage holding the ring (a diagnostic).
+- The checkpoint store weighs its images against the cached blocks of both
+  parts (`next_reusable_release`): the UMBP part answers with its least
+  recently released cached block, which is UMBP's eviction order
+  (`UMBP_L1_KEEP_COPIES` aside).
+- Set the window on both sides of a P/D pair: the canonical PAGE schema
+  differs without it, and peers refuse the other.
+
 ## Canonical configuration
 
 Set the following extras on both engines, together with their distinct local

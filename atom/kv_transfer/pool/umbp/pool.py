@@ -39,6 +39,28 @@ updates carries a timestamp, the runner records a device event after each
 forward, and when the event completes it tells UMBP that everything stamped up
 to then has landed. UMBP reads or fills a block from outside only after that.
 
+Under pipeline parallelism every stage reports for its own part, and a slot is
+readable or fillable once the slowest part has caught up. The head stamps what
+it decided for the batch it is building, while a downstream stage may still be
+some batches behind it. Raw PAGE units (state checkpoint images, below) are
+written and read by copies those batches carry, so with them the reports are
+capped (`fences_pipeline_progress`): a stage never reports past the stamp the
+head flushed with the newest batch that stage has issued
+(`ScheduledBatch.pool_progress_stamp`, `UmbpPoolMemory.writes_issued`). What
+the head decided in pass P touches units of batches up to P, so it takes effect
+outside only once every stage has issued batch P, however deep the pipeline.
+
+Under paged state checkpoints (a DSpark draft window kept as per-request
+state) the checkpoint images live in raw PAGE units, and at a share ratio of 1
+in UMBP's part: blocks UMBP granted, held and never published as KV
+(`reserve_units`). Block 0 is then the null page a zero-padded block table
+reads, held for good and never granted (`null_slot`). An image that leaves HBM
+may stay: its units published under keys of their own and released
+(`spill_units`), never in the KV index and never reported to the KV
+callbacks, then claimed back while cached here (`claim_image_units`) or copied
+into fresh units with a prefix's copy (`fetch_async`'s `image`), as
+`pool_state_images.PoolStateImages` decides.
+
 Built by the `umbp_pool` KV connector (`connector.py`), which reads its settings
 off `kv_transfer_config` (`settings.py`). Needs the `mori_umbp_l1` client
 module and a running UMBP L1 service.
@@ -53,7 +75,7 @@ import logging
 import os
 import threading
 import time
-from collections import Counter, deque
+from collections import Counter, OrderedDict, deque
 from collections.abc import Callable, Hashable, Iterable, Sequence
 from itertools import islice, pairwise
 from typing import Any
@@ -210,9 +232,11 @@ class _Ask:
 
     __slots__ = (
         "abandoned",
+        "candidates",
         "future",
         "generation",
         "hashes",
+        "image",
         "keys",
         "reserved",
         "submit_seconds",
@@ -220,16 +244,63 @@ class _Ask:
         "touched",
     )
 
-    def __init__(self, *, keys, hashes, tokens_of, reserved, generation, touched):
+    def __init__(
+        self,
+        *,
+        keys,
+        hashes,
+        tokens_of,
+        reserved,
+        generation,
+        touched,
+        image=None,
+        candidates=(),
+    ):
         self.keys = keys
         self.hashes = hashes
         self.tokens_of = tokens_of
         self.reserved = reserved
         self.generation = generation
         self.touched = touched
+        # The images the copy may bring along (`fetch_async`'s `image`) and
+        # their candidates as this pool saw them when asked; None and none.
+        self.image = image
+        self.candidates = candidates
         self.future = None
         self.abandoned = False
         self.submit_seconds = 0.0
+
+
+class _ImageCandidate:
+    """One image a copy may bring along (`fetch_async`'s `image`): `blocks`
+    of the asked chain its boundary needs, its prefix hash, its unit keys in
+    unit order, the pieces cached here, claimed when it was asked so the
+    grant cannot evict them (`claimed`, piece -> slot), and those to copy in
+    (`missing`, (piece, key) pairs)."""
+
+    __slots__ = ("blocks", "claimed", "keys", "missing", "prefix_hash")
+
+    def __init__(self, blocks: int, prefix_hash: int, keys) -> None:
+        self.blocks = blocks
+        self.prefix_hash = prefix_hash
+        self.keys = list(keys)
+        self.claimed: dict[int, int] = {}
+        self.missing = list(enumerate(self.keys))
+
+
+class _ImageLeg:
+    """The image a copy brings along: the image ask it answers, the candidate
+    chosen, the KV blocks of the copy ahead of it and the pieces claimed here
+    (piece -> slot). Its fetched units follow the KV blocks in the copy's
+    destinations, in `candidate.missing` order."""
+
+    __slots__ = ("ask", "candidate", "claimed", "kv_blocks")
+
+    def __init__(self, ask, candidate: _ImageCandidate, kv_blocks: int) -> None:
+        self.ask = ask
+        self.candidate = candidate
+        self.kv_blocks = kv_blocks
+        self.claimed: dict[int, int] = {}
 
 
 class UmbpL1Pool(KVBlockPool):
@@ -259,6 +330,8 @@ class UmbpL1Pool(KVBlockPool):
         grant_batch: int = 32,
         transport: str = "ipc",
         parts: int = 1,
+        null_slot: bool = False,
+        raw_units: bool = False,
     ):
         self._client = client
         self._fabric = transport == "fabric"
@@ -343,21 +416,66 @@ class UmbpL1Pool(KVBlockPool):
         # out already, so they are not free here until the answer is in.
         self._reserving = 0
         self.asks_abandoned = 0
-        # owner -> blocks its committed ask copied into (`fetch_size`), until
+        # owner -> (blocks its committed ask copied into, of them the units of
+        # the image it brings along) (`fetch_size`, `fetch_image_units`), until
         # `release_landed`.
         self._given: dict = {}
         # The probe and grant time of those asks, on the ask threads.
         self.offthread_probe_seconds = 0.0
         self.offthread_grant_seconds = 0.0
+        # Raw PAGE units (`reserve_units`): block id -> (owner, piece). Only
+        # with `raw_units`, which also caps the stages' progress reports under
+        # PP (`fences_pipeline_progress`, the module doc).
+        self._raw_units = bool(raw_units)
+        self._raw_unit_owner: dict[int, tuple[Hashable, int]] = {}
+        self.fences_pipeline_progress = self._raw_units and parts > 1
+        # Release times of the free blocks whose content is still indexed, in
+        # release order, for the checkpoint store to weigh against its images
+        # (`next_reusable_release`). Kept once the store asks for them
+        # (`stamp_release`), as `BlockPool` keeps them.
+        self.stamp_release = False
+        self._released: OrderedDict[int, float] = OrderedDict()
+        # Checkpoint images kept in this pool's slots under keys of their own
+        # (`spill_units`), with raw units: slot -> image unit key, and back.
+        # Never in the KV index and never reported to the KV callbacks; UMBP
+        # evicts them like any cached slot, which `_forget` mirrors.
+        self.carries_unit_images = self._raw_units
+        self._image_units: dict[int, int] = {}
+        self._image_index: dict[int, int] = {}
+        self.image_units_spilled = 0
+        self.image_units_claimed = 0
+        self.image_units_evicted = 0
+        # What copies brought in for images (`fetch_async`'s image leg),
+        # landed whole or not: units, not KV blocks, so not among
+        # `blocks_fetched` and `bytes_fetched`.
+        self.image_units_fetched = 0
+        self.image_bytes_fetched = 0
+        # Block 0 as the null page a zero-padded block table reads, when paged
+        # state checkpoints reserve it and this part has every block (a share
+        # ratio of 1). Held from here on and never granted, so neither a raw
+        # checkpoint image nor any pool's content lands in it; `clear` leaves a
+        # held slot held.
+        self._null_slot = bool(null_slot)
+        if self._null_slot:
+            self._defer(self._op_hold, 0)
+            self.flush()
+            logger.info(
+                "UMBP pool %s: block 0 held as the null page of zero-padded "
+                "block tables (paged state checkpoints)",
+                pool_id,
+            )
 
     # ------------------------------- counts -------------------------------- #
     @property
     def num_usable_blocks(self) -> int:
-        return self.num_blocks  # UMBP's part reserves no block
+        # UMBP's part reserves no block but the null page.
+        return self.num_blocks - self._null_slot
 
     @property
     def num_free(self) -> int:
-        return max(0, self.num_blocks - len(self._used) - self._reserving)
+        return max(
+            0, self.num_blocks - self._null_slot - len(self._used) - self._reserving
+        )
 
     @property
     def num_used(self) -> int:
@@ -381,16 +499,23 @@ class UmbpL1Pool(KVBlockPool):
         return self.blocks[block_id]
 
     def eviction_stats(self) -> dict[str, int]:
-        return {
+        stats = {
             "blocks_evicted": self.blocks_evicted,
             "blocks_retired": self.blocks_retired,
-            "blocks_total": self.num_blocks,
+            "blocks_total": self.num_usable_blocks,
             "blocks_used": self.num_used,
             "blocks_free": self.num_free,
             "blocks_free_reusable": self.num_reusable_free,
             "blocks_indexed": self.num_indexed,
             "blocks_fetched": self.blocks_fetched,
         }
+        if self.carries_unit_images:
+            stats["image_units_cached"] = len(self._image_units)
+            stats["image_units_spilled"] = self.image_units_spilled
+            stats["image_units_claimed"] = self.image_units_claimed
+            stats["image_units_fetched"] = self.image_units_fetched
+            stats["image_units_evicted"] = self.image_units_evicted
+        return stats
 
     def copy_ask_stats(self) -> dict[str, float]:
         stats = {
@@ -424,15 +549,23 @@ class UmbpL1Pool(KVBlockPool):
         """The hash `block_id` is indexed under here, or -1."""
         return self.blocks[block_id].hash if self._indexed(block_id) else -1
 
+    def _content_hash(self, block_id: int) -> int:
+        """The key `block_id`'s content is known by here: the hash it is
+        indexed under, or the image unit key it holds, or -1."""
+        image = self._image_units.get(block_id)
+        return image if image is not None else self._indexed_hash(block_id)
+
     def _note_touch(self, block_id: int) -> None:
         """A change to `block_id` that the grants of the asks in flight did not
         see (ATOM_POOL_ASK_ASYNC): recorded for each, with what the block was
         indexed under before it, for `_commit_ask`."""
-        h = self._indexed_hash(block_id)
+        h = self._content_hash(block_id)
         for ask in self._asks.values():
             ask.touched.setdefault(block_id, h)
 
     def publish(self, block_id: int, h: int, token_ids: array.array) -> None:
+        if self._null_slot and not block_id:
+            raise AssertionError("the null page (block 0) is never published")
         if self._asks:
             self._note_touch(block_id)
         block = self.blocks[block_id]
@@ -457,6 +590,7 @@ class UmbpL1Pool(KVBlockPool):
             # The older copy stops being reachable; UMBP frees it likewise.
             if prev not in self._used:
                 self._cached_free -= 1
+                self._released.pop(prev, None)
             self.index_version += 1
             if self._on_remap is not None:
                 self._on_remap(h)
@@ -475,12 +609,22 @@ class UmbpL1Pool(KVBlockPool):
                 block.hash = -1
                 block.token_ids = array.array("i")
         self._cached_free = 0
+        self._released.clear()
+        # UMBP's clear unindexes every slot, held ones too.
+        self._image_units.clear()
+        self._image_index.clear()
 
     def _forget(self, block_id: int) -> int:
         """UMBP handed out free block `block_id`: drop what it held.
 
         Returns the hash whose content that destroyed, or -1.
         """
+        image = self._image_units.pop(block_id, None)
+        if image is not None:
+            # An image unit (`spill_units`): no KV left the index.
+            del self._image_index[image]
+            self.image_units_evicted += 1
+            return image
         block = self.blocks[block_id]
         gone = -1
         if self._indexed(block_id):
@@ -491,6 +635,7 @@ class UmbpL1Pool(KVBlockPool):
             self.index_version += 1
             self.blocks_evicted += 1
             self._cached_free -= 1
+            self._released.pop(block_id, None)
             if self._on_evict is not None:
                 self._on_evict(gone)
         block.hash = -1
@@ -580,6 +725,7 @@ class UmbpL1Pool(KVBlockPool):
         self._used.add(block_id)
         if self._indexed(block_id):
             self._cached_free -= 1
+            self._released.pop(block_id, None)
         self._defer(self._op_hold, block_id)
         return block
 
@@ -588,6 +734,10 @@ class UmbpL1Pool(KVBlockPool):
             self.claim(block_id)
 
     def free(self, block_id: int) -> None:
+        if block_id in self._raw_unit_owner:
+            raise AssertionError(
+                f"block {block_id} is a reserved raw unit; use release_units"
+            )
         if self._asks:
             self._note_touch(block_id)
         block = self.blocks[block_id]
@@ -597,19 +747,164 @@ class UmbpL1Pool(KVBlockPool):
         self._used.remove(block_id)
         if self._indexed(block_id):
             self._cached_free += 1
+            if self.stamp_release:
+                self._released.pop(block_id, None)
+                self._released[block_id] = time.monotonic()
         self._defer(self._op_release, block_id)
 
+    def next_reusable_release(self) -> float | None:
+        """Release time of the cached block a grant would evict next, or None.
+
+        UMBP evicts its cached slots least recently released first, and every
+        release it applies is one this view made, in this order, so the front
+        of `_released` is what the next grant past the vacant slots destroys.
+        An approximation where UMBP keeps the last copy of shared content
+        longer (`UMBP_L1_KEEP_COPIES`): there a block other pools also hold may
+        go before an older one only this pool holds.
+        """
+        for block_id, released in self._released.items():
+            if block_id not in self._used and self._indexed(block_id):
+                return released
+        return None
+
     # ------------------------------ raw units ------------------------------ #
+    # A paged state checkpoint's image (`PageUnitCheckpointStore`) lives in
+    # raw PAGE units: blocks UMBP granted and this pool holds, never published
+    # as KV, so no index names them and no other pool reads them. Released,
+    # an unpublished unit is vacant at UMBP again. Only with `raw_units`, which
+    # also turns the pipeline progress fence on.
+
+    def _check_raw_units(self) -> None:
+        if not self._raw_units:
+            raise NotImplementedError(
+                f"UMBP pool {self.pool_id} was built without raw PAGE units"
+            )
+
     def reserve_units(self, count: int, owner: Hashable) -> list[int] | None:
-        raise NotImplementedError("raw PAGE units are not supported by the UMBP pool")
+        """`count` raw units for `owner`, or None when this part cannot give
+        them: fewer free here, or UMBP grants fewer (a slot pinned past its
+        wait), in which case what it granted stays granted for the next
+        allocation and nothing is taken."""
+        self._check_raw_units()
+        if count < 0:
+            raise ValueError(f"unit count must be non-negative, got {count}")
+        if owner is None:
+            raise ValueError("a raw-unit reservation needs an owner")
+        if not self.has_free(count):
+            return None
+        self.prepare(count)
+        if len(self._stash) < count:
+            return None
+        unit_ids: list[int] = []
+        for piece_index in range(count):
+            block_id = self.pop()
+            # Held at UMBP since it granted it; nothing to tell it.
+            self.allocate(block_id)
+            self._raw_unit_owner[block_id] = (owner, piece_index)
+            unit_ids.append(block_id)
+        return unit_ids
+
+    def _check_unit_owner(self, ids: list[int], owner: Hashable, verb: str) -> None:
+        if len(ids) != len(set(ids)):
+            raise ValueError(f"a raw-unit {verb} contains duplicate ids")
+        for piece_index, block_id in enumerate(ids):
+            actual = self._raw_unit_owner.get(block_id)
+            expected = (owner, piece_index)
+            if actual != expected:
+                raise AssertionError(
+                    f"raw unit {block_id} belongs to {actual!r}, not {expected!r}"
+                )
 
     def release_units(self, unit_ids: Iterable[int], owner: Hashable) -> None:
-        raise NotImplementedError("raw PAGE units are not supported by the UMBP pool")
+        """Give a whole reservation back: vacant at UMBP again."""
+        ids = list(unit_ids)
+        self._check_unit_owner(ids, owner, "release")
+        for block_id in ids:
+            del self._raw_unit_owner[block_id]
+            self.free(block_id)
 
     def rekey_units(
         self, unit_ids: Iterable[int], old_owner: Hashable, new_owner: Hashable
     ) -> None:
-        raise NotImplementedError("raw PAGE units are not supported by the UMBP pool")
+        """Hand a reservation to another owner without releasing it."""
+        ids = list(unit_ids)
+        if old_owner is None or new_owner is None:
+            raise ValueError("raw-unit ownership transfer needs both owners")
+        self._check_unit_owner(ids, old_owner, "ownership transfer")
+        for piece_index, block_id in enumerate(ids):
+            self._raw_unit_owner[block_id] = (new_owner, piece_index)
+
+    # ---------------------------- image units ------------------------------ #
+    # A checkpoint image that leaves HBM may stay in the pool: its raw units
+    # published under keys of their own (`state_offload.pool_image_unit_hashes`)
+    # and released, cached like any slot UMBP may evict or write to its store.
+    # Claimed back whole while they are still here, or copied into fresh
+    # units from wherever they went (`fetch_async`'s image leg).
+
+    def spill_units(
+        self, unit_ids: Iterable[int], owner: Hashable, keys: Sequence[int]
+    ) -> bool:
+        """Release `owner`'s reservation as an image: each unit published
+        under its key, then released, in one batch. False (nothing done) for a
+        pool without raw units."""
+        if not self._raw_units:
+            return False
+        ids, keys = list(unit_ids), list(keys)
+        if len(ids) != len(keys):
+            raise ValueError("an image needs one key a unit")
+        self._check_unit_owner(ids, owner, "spill")
+        for block_id, key in zip(ids, keys, strict=True):
+            if self._asks:
+                self._note_touch(block_id)
+            old = self._image_index.get(key)
+            if old is not None and old != block_id:
+                # UMBP moves the key to this slot: the older copy loses it.
+                if self._asks:
+                    self._note_touch(old)
+                del self._image_units[old]
+            self._image_units[block_id] = key
+            self._image_index[key] = block_id
+            self._defer(self._op_publish, block_id, _key(key))
+            del self._raw_unit_owner[block_id]
+            self.free(block_id)
+        self.image_units_spilled += len(ids)
+        return True
+
+    def image_unit_slots(self, keys: Sequence[int]) -> list[int | None]:
+        """The free slot holding each image unit key here, or None."""
+        get = self._image_index.get
+        return [
+            None if (slot := get(key)) is None or slot in self._used else slot
+            for key in keys
+        ]
+
+    def claim_image_units(
+        self,
+        keys: Sequence[int],
+        owner: Hashable,
+        pieces: Sequence[int] | None = None,
+    ) -> list[int] | None:
+        """Take the units cached here under `keys` back as raw units of
+        `owner`, piece `pieces[i]` (default `i`) for `keys[i]`, with their
+        bytes and keys as they are; None (nothing taken) unless every one is
+        here and free."""
+        if not self._raw_units:
+            return None
+        slots = self.image_unit_slots(keys)
+        if not slots or None in slots or len(set(slots)) != len(slots):
+            return None
+        pieces = range(len(slots)) if pieces is None else pieces
+        for slot, piece in zip(slots, pieces, strict=True):
+            if self._asks:
+                self._note_touch(slot)
+            block = self.blocks[slot]
+            assert block.ref_count == 0
+            block.ref_count = 1
+            self._used.add(slot)
+            self._defer(self._op_hold, slot)
+            self._raw_unit_owner[slot] = (owner, piece)
+        self.image_units_claimed += len(slots)
+        return slots
 
     # ------------------------------ resizing ------------------------------- #
     def extend(self, count: int) -> int:
@@ -638,6 +933,8 @@ class UmbpL1Pool(KVBlockPool):
         # destinations it then did not fill, so they are not among `slots`.
         for key in evicted:
             block_id = index.get(_hash(key))
+            if block_id is None:
+                block_id = self._image_index.get(_hash(key))
             if block_id is None or block_id in self._used:
                 raise RuntimeError(
                     f"UMBP pool {self.pool_id}: local view diverged "
@@ -659,6 +956,8 @@ class UmbpL1Pool(KVBlockPool):
             self._published_hashes[block_id] = h
             index[h] = block_id
             self._cached_free += 1
+            if self.stamp_release:
+                self._released[block_id] = time.monotonic()
         elapsed = time.perf_counter() - started
         self.blocks_fetched += copied
         self.bytes_fetched += copied_bytes
@@ -688,6 +987,7 @@ class UmbpL1Pool(KVBlockPool):
         owner: Hashable,
         hashes: Sequence[int],
         tokens_of: Callable[[int], array.array],
+        image=None,
     ) -> bool:
         """Start copying in the leading run of `hashes` other pools hold.
 
@@ -695,36 +995,63 @@ class UmbpL1Pool(KVBlockPool):
         blocks are indexed by `poll_fetches` once it lands. With
         ATOM_POOL_ASK_ASYNC, True from the ask on: the probe and the grant run
         off this thread and `advance_asks` starts the copy (`_submit_ask`).
+
+        `image`, with raw units: checkpoint images the same copy may bring
+        along (`pool_state_images.PoolImageAsk`). The rightmost candidate whose
+        KV the leading run reaches and whose missing units some pool or the
+        store holds whole (`_choose_image`) rides the copy into fresh units,
+        with the units still cached here claimed; the KV copied is then what
+        that image or `image.kv_blocks` asks for, not the whole run. Every
+        candidate is reported once: a landed one handed over as raw units of
+        `image.unit_owner` (`image.landed`), any other as lost (`image.lost`),
+        found short, without room, or not chosen (the copy does not bring it).
         """
         self._check_fetch_state()
         if owner in self._fetches or owner in self._asks:
             return True
-        # A new ask for the owner: what an earlier copy kept for it goes back to
-        # the cache (the walk that follows still finds what is indexed).
-        self.release_landed(owner)
-        if not hashes:
+        # A new ask for the owner: what an earlier ask was given is not this
+        # one's (`fetch_size`). What an earlier copy kept held for it stays
+        # held, with this copy's once it lands (`poll_fetches`), until the
+        # owner's admission, its end or the deadline (`release_landed`).
+        self._given.pop(owner, None)
+        if image is not None and not self._raw_units:
+            image = None
+        if not hashes and image is None:
             return False
+        candidates = self._image_candidates(image)
         if self._ask_async:
-            self._submit_ask(owner, hashes, tokens_of)
+            self._submit_ask(owner, hashes, tokens_of, image, candidates)
             return True
         asked = time.perf_counter()
         keys = [_key(h) for h in hashes]
         try:
-            *_, available = self._client.fetch(self.pool_id, keys, probe_only=True)
+            available = self._probe(keys)
         except RuntimeError as exc:
+            self._take_image_leg(image, candidates, None, 0, 0)
             self._note_probe_failure(owner, exc)
             return False
+        chosen, stale = self._choose_image(candidates, available)
         probed = time.perf_counter()
+        for h in stale:
+            image.lost(h, "stale")
         room = self.num_free - len(self._stash) - len(self._granted)
-        n = min(available, room)
-        if n > 0:
-            self.prepare(n)
-            n = min(n, len(self._stash))
+        n, units = self._copy_size(image, chosen, available, room)
+        if n + units > 0:
+            self.prepare(n + units)
+            if units and len(self._stash) < n + units:
+                units = 0  # no room for the image's units: the KV alone
+                n = self._copy_size(image, None, available, room)[0]
+            n = min(n, len(self._stash) - units)
+        leg = self._take_image_leg(image, candidates, chosen, n, units, stale)
+        if leg is None:
+            units = 0
         self._log_ask(owner, len(keys), available, room, n)
-        if n <= 0:
+        if n <= 0 and not units:
             self._count_copy_ask(asked, probed, time.perf_counter(), copies=False)
+            if leg is not None:
+                self._land_image(leg, [], whole=True)
             return False
-        ids = [self.pop() for _ in range(n)]
+        ids = [self.pop() for _ in range(n + units)]
         for block_id in ids:
             # Held at UMBP since it granted them; nothing to tell it.
             self.allocate(block_id)
@@ -736,14 +1063,148 @@ class UmbpL1Pool(KVBlockPool):
         self._start_copy(
             owner,
             ids,
-            keys,
+            self._copy_keys(keys, n, leg),
             hashes,
             tokens_of,
             submitted,
             (submitted - asked, submitted - probed),
+            leg,
         )
         self._count_copy_ask(asked, probed, submitted, copies=True)
         return True
+
+    def _probe(self, keys: list[bytes]) -> int:
+        """The leading run of `keys` some pool or the store holds."""
+        if not keys:
+            return 0
+        *_, available = self._client.fetch(self.pool_id, keys, probe_only=True)
+        return available
+
+    def _image_candidates(self, image) -> list[_ImageCandidate]:
+        """`image`'s candidates, each with its units cached here claimed for
+        `image.unit_owner` (before any grant could evict them) and the rest
+        to copy in. On the scheduler's thread."""
+        if image is None:
+            return []
+        candidates = []
+        for blocks, h, keys in image.candidates:
+            candidate = _ImageCandidate(blocks, h, keys)
+            slots = self.image_unit_slots(keys)
+            pieces = [i for i, slot in enumerate(slots) if slot is not None]
+            claimed = self.claim_image_units(
+                [keys[i] for i in pieces], image.unit_owner, pieces
+            )
+            if pieces and claimed is not None:
+                candidate.claimed = dict(zip(pieces, claimed, strict=True))
+                candidate.missing = [
+                    (i, k) for i, k in enumerate(candidate.keys) if slots[i] is None
+                ]
+            candidates.append(candidate)
+        return candidates
+
+    def _unclaim(self, candidates, keep=None) -> None:
+        """Let the pieces claimed for `candidates` go, but `keep`'s: cached
+        under their keys again."""
+        for candidate in candidates:
+            if candidate is keep:
+                continue
+            for slot in candidate.claimed.values():
+                del self._raw_unit_owner[slot]
+                self.free(slot)
+            candidate.claimed = {}
+
+    def _choose_image(
+        self, candidates: list[_ImageCandidate], available: int
+    ) -> tuple[_ImageCandidate | None, list[int]]:
+        """The rightmost candidate whose KV the copy's leading run reaches and
+        whose missing units some pool or the store holds whole, and the
+        prefix hashes of those found short before it. One probe a candidate;
+        touches nothing of the local view, so it may run on the ask threads.
+        A probe that fails says nothing of the image: skipped, not short."""
+        stale: list[int] = []
+        for candidate in candidates:
+            if candidate.blocks > available:
+                continue
+            keys = [_key(k) for _, k in candidate.missing]
+            try:
+                held = self._probe(keys)
+            except RuntimeError:
+                continue
+            if held == len(keys):
+                return candidate, stale
+            stale.append(candidate.prefix_hash)
+        return None, stale
+
+    @staticmethod
+    def _copy_size(image, chosen, available: int, room: int) -> tuple[int, int]:
+        """`(KV blocks, image units)` a copy takes: without an image ask the
+        leading run, within `room`; with one, as far as the chosen image's
+        boundary or `image.kv_blocks` reaches, and the image's missing units
+        only if both fit."""
+        if image is None:
+            return min(available, room), 0
+        kv = max(0, min(image.kv_blocks, available))
+        if chosen is None:
+            return min(kv, room), 0
+        kv = max(kv, chosen.blocks)
+        units = len(chosen.missing)
+        if kv + units > room:
+            return min(max(0, min(image.kv_blocks, available)), room), 0
+        return kv, units
+
+    def _take_image_leg(
+        self, image, candidates, chosen, kv_blocks: int, units: int, reported=()
+    ):
+        """The chosen image's leg of a copy of `kv_blocks` KV blocks and
+        `units` fresh units, with the pieces claimed for it; None (and the
+        image reported lost) when there is no room for its units. Every other
+        candidate not reported yet (`reported`, their prefix hashes) is
+        reported unchosen: this copy does not bring it, so a request waiting
+        for it asks for it itself. The pieces claimed for them go back either
+        way."""
+        leg = None
+        if chosen is not None:
+            if units < len(chosen.missing):
+                image.lost(chosen.prefix_hash, "room")
+            else:
+                leg = _ImageLeg(image, chosen, kv_blocks)
+                leg.claimed = dict(chosen.claimed)
+        for candidate in candidates:
+            if candidate is not chosen and candidate.prefix_hash not in reported:
+                image.lost(candidate.prefix_hash, "unchosen")
+        self._unclaim(candidates, keep=None if leg is None else chosen)
+        return leg
+
+    @staticmethod
+    def _copy_keys(keys: list[bytes], kv_blocks: int, leg) -> list[bytes]:
+        """The keys a copy fetches: its KV blocks, then its image's units."""
+        if leg is None:
+            return keys
+        return keys[:kv_blocks] + [_key(k) for _, k in leg.candidate.missing]
+
+    def _land_image(
+        self, leg: _ImageLeg, unit_ids: list[int], *, whole: bool, why="failed"
+    ) -> None:
+        """Hand the image a copy brought over, or let it go: its fetched units
+        (`unit_ids`, in `candidate.missing` order) and the pieces claimed here
+        become raw units of the ask's owner, in unit order, when the copy
+        landed whole; otherwise what was fetched is vacant again, what was
+        claimed cached again under its keys, and the image is reported lost
+        (`why`)."""
+        candidate, owner = leg.candidate, leg.ask.unit_owner
+        if not whole:
+            for slot in unit_ids:
+                self.free(slot)
+            for slot in leg.claimed.values():
+                del self._raw_unit_owner[slot]
+                self.free(slot)
+            leg.ask.lost(candidate.prefix_hash, why)
+            return
+        pieces = dict(leg.claimed)
+        for (piece, _), slot in zip(candidate.missing, unit_ids, strict=True):
+            self._raw_unit_owner[slot] = (owner, piece)
+            pieces[piece] = slot
+        leg.ask.landed(candidate.prefix_hash, [pieces[i] for i in range(len(pieces))])
 
     def _note_probe_failure(self, owner: Hashable, exc: Exception) -> None:
         # The probe reads the index and moves no data, so a failed one (an RPC
@@ -787,23 +1248,27 @@ class UmbpL1Pool(KVBlockPool):
         tokens_of: Callable[[int], array.array],
         started: float,
         asking: tuple[float, float],
+        leg: _ImageLeg | None = None,
     ) -> None:
         """Copy the leading `len(ids)` of `keys` into `ids`, blocks this pool
         holds; `poll_fetches` indexes them once the copy lands. `asking`: the
-        seconds the ask took, and of them the grant's."""
+        seconds the ask took, and of them the grant's. With an image `leg`,
+        `ids` and `keys` end with its units, past its `kv_blocks`."""
         n = len(ids)
         future = self._fetch_executor().submit(
             self._client.fetch, self.pool_id, keys[:n], dst_slots=ids
         )
+        kv = n if leg is None else leg.kv_blocks
         self._fetches[owner] = (
             future,
             ids,
-            list(hashes[:n]),
+            list(hashes[:kv]),
             tokens_of,
             started,
             self._clear_generation,
             self._pass,
             asking,
+            leg,
         )
 
     # -- ATOM_POOL_ASK_ASYNC: the ask off the scheduler's thread ------------ #
@@ -824,11 +1289,15 @@ class UmbpL1Pool(KVBlockPool):
         owner: Hashable,
         hashes: Sequence[int],
         tokens_of: Callable[[int], array.array],
+        image=None,
+        candidates=(),
     ) -> None:
         asked = time.perf_counter()
         keys = [_key(h) for h in hashes]
         room = max(0, self.num_free - len(self._stash) - len(self._granted))
-        reserved = min(len(keys), room)
+        # An image's units come on top of the KV, the most any candidate needs.
+        units = max((len(c.missing) for c in candidates), default=0)
+        reserved = min(len(keys) + units, room)
         self._reserving += reserved
         ask = _Ask(
             keys=keys,
@@ -838,27 +1307,38 @@ class UmbpL1Pool(KVBlockPool):
             generation=self._clear_generation,
             # Deferred and not yet sent: UMBP may apply them on either side
             # of the grant, as it may whatever changes here from now on.
-            touched={s: self._indexed_hash(s) for s in set(self._op_slots)},
+            touched={s: self._content_hash(s) for s in set(self._op_slots)},
+            image=image,
+            candidates=candidates,
         )
         self._asks[owner] = ask
-        ask.future = self._ask_executor_pool().submit(self._ask_job, keys, reserved)
+        if image is None:
+            ask.future = self._ask_executor_pool().submit(self._ask_job, keys, reserved)
+        else:
+            ask.future = self._ask_executor_pool().submit(
+                self._ask_job, keys, reserved, image, candidates
+            )
         ask.submit_seconds = time.perf_counter() - asked
 
-    def _ask_job(self, keys: list[bytes], room: int):
+    def _ask_job(self, keys: list[bytes], room: int, image=None, candidates=()):
         """On the ask executor: the probe, then the grant of up to `room`
-        blocks for the leading run other pools hold. Touches nothing of this
-        pool's local view. Returns (available or None, probe error, granted
-        slots, evicted keys, probe seconds, grant seconds)."""
+        blocks for the leading run other pools hold, and for an image's units
+        when one is chosen (`_choose_image`, `_copy_size`). Touches nothing of
+        this pool's local view. Returns (available or None, probe error,
+        granted slots, evicted keys, probe seconds, grant seconds, and with an
+        image ask (chosen candidate, short candidates' hashes, KV blocks,
+        image units))."""
         started = time.perf_counter()
         try:
-            *_, available = self._client.fetch(self.pool_id, keys, probe_only=True)
+            available = self._probe(keys)
         except RuntimeError as exc:
-            return None, exc, [], [], time.perf_counter() - started, 0.0
+            return None, exc, [], [], time.perf_counter() - started, 0.0, None
+        chosen, stale = self._choose_image(candidates, available)
         probed = time.perf_counter()
-        n = min(available, room)
+        n, units = self._copy_size(image, chosen, available, room)
         slots, evicted = ([], [])
-        if n > 0:
-            slots, evicted = self._client.allocate(self.pool_id, n, n)
+        if n + units > 0:
+            slots, evicted = self._client.allocate(self.pool_id, n + units, n + units)
         return (
             available,
             None,
@@ -866,6 +1346,7 @@ class UmbpL1Pool(KVBlockPool):
             list(evicted),
             probed - started,
             time.perf_counter() - probed,
+            None if image is None else (chosen, stale, n, units),
         )
 
     def advance_asks(self) -> None:
@@ -881,7 +1362,7 @@ class UmbpL1Pool(KVBlockPool):
         committing = time.perf_counter()
         self._reserving -= ask.reserved
         try:
-            available, probe_error, slots, evicted, probe_s, grant_s = (
+            available, probe_error, slots, evicted, probe_s, grant_s, plan = (
                 ask.future.result()
             )
         except Exception as exc:
@@ -893,6 +1374,7 @@ class UmbpL1Pool(KVBlockPool):
                 "the local view may have diverged"
             ) from exc
         if probe_error is not None:
+            self._take_image_leg(ask.image, ask.candidates, None, 0, 0)
             self._note_probe_failure(owner, probe_error)
             return
         stale = ask.generation != self._clear_generation
@@ -907,6 +1389,11 @@ class UmbpL1Pool(KVBlockPool):
                 # bytes; a free one goes back.
                 if (h := ask.touched[slot]) != -1:
                     possible.append(h)
+                # Published as an image unit meanwhile (`spill_units`): UMBP
+                # may have evicted that key instead.
+                image_key = self._image_units.get(slot)
+                if image_key is not None and image_key != h:
+                    possible.append(image_key)
                 if slot in self._used:
                     self._unindex_held(slot)
                 else:
@@ -924,11 +1411,21 @@ class UmbpL1Pool(KVBlockPool):
             self._check_granted(certain, possible, evicted)
         if stale or ask.abandoned:
             dests = []
-        else:
-            self._log_ask(owner, len(ask.keys), available, ask.reserved, len(dests))
+        leg = None
+        if plan is not None:
+            dests, leg = self._commit_image(ask, plan, available, dests)
+        # The units of the image the copy brings, past its KV blocks.
+        units = 0 if leg is None else len(dests) - leg.kv_blocks
+        if not (stale or ask.abandoned):
+            self._log_ask(
+                owner, len(ask.keys), available, ask.reserved, len(dests) - units
+            )
         # Kept for `fetch_size` until its request is admitted or gone
         # (`release_landed`): the copy may land before the budget looks again.
-        self._given[owner] = len(dests)
+        self._given[owner] = (len(dests), units)
+        if leg is not None and not dests:
+            # Its units were all here and its KV too: nothing to copy.
+            self._land_image(leg, [], whole=True)
         if dests:
             for block_id in dests:
                 # Held at UMBP since it granted them; nothing to tell it.
@@ -937,11 +1434,12 @@ class UmbpL1Pool(KVBlockPool):
             self._start_copy(
                 owner,
                 dests,
-                ask.keys,
+                self._copy_keys(ask.keys, leg.kv_blocks if leg else 0, leg),
                 ask.hashes,
                 ask.tokens_of,
                 time.perf_counter(),
                 (probe_s + grant_s, grant_s),
+                leg,
             )
         self._count_async_ask(
             ask.submit_seconds,
@@ -973,9 +1471,46 @@ class UmbpL1Pool(KVBlockPool):
             self.copy_asks_empty += 1
             self.ask_empty_seconds += submit_s + commit_s
 
+    def _commit_image(
+        self, ask: _Ask, plan, available: int, dests: list[int]
+    ) -> tuple[list[int], _ImageLeg | None]:
+        """An image ask's answer, on this thread: every candidate reported
+        but the chosen one, whose leg it is when every destination it needs
+        survived the grant and its pieces cached here are still here.
+        Returns the destinations to copy into (the KV blocks, then the
+        image's units) and the leg; destinations past them go back."""
+        chosen, stale, kv, units = plan
+        image = ask.image
+        reported = set(stale)
+        for h in stale:
+            image.lost(h, "stale")
+        if chosen is not None:
+            dropped = None
+            if ask.abandoned or ask.generation != self._clear_generation:
+                dropped = "abandoned"
+            elif len(dests) < kv + units:
+                dropped = "touched"
+            if dropped is not None:
+                image.lost(chosen.prefix_hash, dropped)
+                reported.add(chosen.prefix_hash)
+                chosen = None
+        leg = self._take_image_leg(image, ask.candidates, chosen, kv, units, reported)
+        if leg is None:
+            # The KV a hit can use with no image of this copy's.
+            kv = max(0, min(image.kv_blocks, available))
+            units = 0
+        keep = min(len(dests), kv + units)
+        for slot in dests[keep:]:
+            self._return_granted(slot)
+        return dests[:keep], leg
+
     def _unindex_held(self, block_id: int) -> None:
         """UMBP evicted what `block_id` held, which a request here holds: no
         longer indexed, its bytes left as they are for that request."""
+        image = self._image_units.pop(block_id, None)
+        if image is not None:
+            del self._image_index[image]
+            self.image_units_evicted += 1
         if self._indexed(block_id):
             gone = self.blocks[block_id].hash
             del self._hash_to_block_id[gone]
@@ -1049,7 +1584,19 @@ class UmbpL1Pool(KVBlockPool):
         if ask is not None:
             # Not answered yet: the most its grant may take.
             return ask.reserved
-        return self._given.get(owner, 0)
+        return self._given.get(owner, (0, 0))[0]
+
+    def fetch_image_units(self, owner: Hashable) -> int:
+        entry = self._fetches.get(owner)
+        if entry is not None:
+            leg = entry[8]
+            # The image's units follow the KV blocks of the copy.
+            return 0 if leg is None else len(entry[1]) - leg.kv_blocks
+        ask = self._asks.get(owner)
+        if ask is not None:
+            # Not answered yet: what its grant may take past the KV asked for.
+            return max(0, ask.reserved - len(ask.keys))
+        return self._given.get(owner, (0, 0))[1]
 
     def _check_fetch_state(self) -> None:
         if self._fetch_error is not None:
@@ -1083,9 +1630,10 @@ class UmbpL1Pool(KVBlockPool):
             return
         done = [o for o, entry in self._fetches.items() if entry[0].done()]
         for owner in done:
-            future, ids, hashes, tokens_of, started, generation, issued, asking = (
+            future, ids, hashes, tokens_of, started, generation, issued, asking, leg = (
                 self._fetches[owner]
             )
+            raised = False
             try:
                 slots, _, copied, copied_bytes, *_ = future.result()
                 if self._fabric and list(slots) != ids[: len(slots)]:
@@ -1107,12 +1655,32 @@ class UmbpL1Pool(KVBlockPool):
                     raise self._fetch_error from exc
                 logger.exception("UMBP pool %s: background fetch failed", self.pool_id)
                 slots, copied, copied_bytes = [], 0, 0
+                raised = True
             del self._fetches[owner]
             # Content from before a clear is not indexed again.
             landed = len(slots) if generation == self._clear_generation else 0
             index = self._hash_to_block_id
             published = 0
             kept: list[int] = []
+            # The image units this copy brought in, which are no KV blocks.
+            units = 0
+            if leg is not None:
+                units = min(copied, max(0, len(slots) - leg.kv_blocks))
+                # The image's units follow the KV blocks: whole only if the
+                # copy landed through its last one, and not across a clear.
+                # A copy stops at its first key it cannot bring, so one that
+                # stopped short of the units (or raised, saying nothing of
+                # where) never tried them: no word on the image.
+                if generation != self._clear_generation:
+                    why = "abandoned"
+                elif raised or landed < leg.kv_blocks:
+                    why = "untried"
+                else:
+                    why = "failed"
+                self._land_image(
+                    leg, ids[leg.kv_blocks :], whole=landed >= len(ids), why=why
+                )
+                ids = ids[: leg.kv_blocks]
             for i, block_id in enumerate(ids):
                 h = hashes[i]
                 # Computed here meanwhile: keep that copy, drop this one.
@@ -1126,8 +1694,10 @@ class UmbpL1Pool(KVBlockPool):
                 # Held for `owner` until its admission claims them
                 # (`release_landed`) or the deadline: other requests' grants
                 # cannot evict a prefix that has just been copied in for it.
+                # What an earlier copy kept for it is held on with them.
+                earlier = self._landed.pop(owner, ((), 0.0))[0]
                 self._landed[owner] = (
-                    kept,
+                    [*earlier, *kept],
                     time.monotonic() + self._keep_landed_s,
                 )
             else:
@@ -1136,8 +1706,12 @@ class UmbpL1Pool(KVBlockPool):
                 # A memoised walk stops at a miss it rereads; make it reread.
                 self.index_version += 1
             elapsed = time.perf_counter() - started
-            self.blocks_fetched += copied
-            self.bytes_fetched += copied_bytes
+            # Every slot holds as many bytes, a KV block or an image's unit.
+            unit_bytes = copied_bytes * units // copied if units else 0
+            self.blocks_fetched += copied - units
+            self.bytes_fetched += copied_bytes - unit_bytes
+            self.image_units_fetched += units
+            self.image_bytes_fetched += unit_bytes
             self.fetch_seconds += elapsed
             # 0: the pass that started the copy also indexed it (it waited).
             # 1: the next pass's top did, a step later. More: the copy was
@@ -1156,12 +1730,13 @@ class UmbpL1Pool(KVBlockPool):
             )
             if copied:
                 logger.info(
-                    "UMBP pool %s: fetched %d of %d blocks from peer pools in the "
-                    "background (%.1f MiB, %.1f ms until indexed), %s, "
+                    "UMBP pool %s: fetched %d of %d blocks%s from peer pools in "
+                    "the background (%.1f MiB, %.1f ms until indexed), %s, "
                     "%.1f ms to ask (%.1f ms for the blocks)",
                     self.pool_id,
-                    copied,
+                    copied - units,
                     len(ids),
+                    f" and {units} image units" if units else "",
                     copied_bytes / (1 << 20),
                     elapsed * 1e3,
                     when,
@@ -1274,8 +1849,26 @@ class UmbpPoolMemory(KVPoolMemory):
         self._stopping = threading.Event()
         self._watcher: threading.Thread | None = None
         self._closed = False
+        # The head's flush stamp carried by the newest batch issued here, once
+        # the scheduler fences pipeline progress (`writes_issued`); None until
+        # a batch carries one.
+        self._progress_cap: int | None = None
 
-    def writes_issued(self) -> int | None:
+    @property
+    def caps_progress(self) -> bool:
+        """Whether this part reports progress capped at the head's stamps."""
+        return self._progress_cap is not None
+
+    def writes_issued(self, cap: int | None = None) -> int | None:
+        """See `KVPoolMemory.writes_issued`. `cap`: the stamp the head flushed
+        with the batch just issued (`ScheduledBatch.pool_progress_stamp`).
+        From the first one on, this part never reports past the newest cap it
+        was given: under pipeline parallelism the head stamps the batch it is
+        building while this stage may not have issued the batches before it,
+        whose copies read and write the raw units that stamp releases or
+        publishes (the module doc)."""
+        if cap is not None:
+            self._progress_cap = cap
         if self._closed or self._stopping.is_set():
             if self._native_memory is not None:
                 raise RuntimeError(f"UMBP pool {self.pool_id}: memory is closing")
@@ -1288,6 +1881,8 @@ class UmbpPoolMemory(KVPoolMemory):
         # instant was decided before the event below was recorded, so the
         # event completing proves those writes landed.
         stamp = time.monotonic_ns()
+        if self._progress_cap is not None:
+            stamp = min(stamp, self._progress_cap)
         event = torch.cuda.Event()
         event.record()
         self._issued.append((stamp, event))
@@ -1498,6 +2093,8 @@ def make_umbp_l1_pool(
     *,
     on_evict: Callable[[int], None] | None = None,
     on_remap: Callable[[int], None] | None = None,
+    null_slot: bool = False,
+    raw_units: bool = False,
 ) -> UmbpL1Pool:
     module, client = _connect(settings)
     pool = UmbpL1Pool(
@@ -1509,6 +2106,8 @@ def make_umbp_l1_pool(
         on_remap=on_remap,
         transport=settings.transport,
         parts=_pipeline_parts(config),
+        null_slot=null_slot,
+        raw_units=raw_units,
     )
     pool.shares_content = settings.fetch
     return pool
@@ -1591,6 +2190,10 @@ class UmbpBlockPool(KVBlockPool):
         self.blocks_demoted = 0
         self.demotions_dropped = 0
         self._logged_demoted = 0
+        # Raw units the UMBP part first, where images are kept beyond HBM
+        # (`pool_state_images.PoolStateImages`): a unit of the private part
+        # cannot be kept there.
+        self.units_ride_pool = False
 
     # --------------------------- routing helpers --------------------------- #
     def _is_umbp(self, block_id: int) -> bool:
@@ -1629,6 +2232,38 @@ class UmbpBlockPool(KVBlockPool):
     @property
     def owner_progress_stamp(self) -> int:
         return self.umbp.owner_progress_stamp
+
+    @property
+    def fences_pipeline_progress(self) -> bool:
+        return self.umbp.fences_pipeline_progress
+
+    @property
+    def carries_unit_images(self) -> bool:
+        return self.umbp.carries_unit_images
+
+    @property
+    def stamp_release(self) -> bool:
+        return self.private.stamp_release
+
+    @stamp_release.setter
+    def stamp_release(self, on: bool) -> None:
+        # Both parts keep release times once the checkpoint store asks.
+        self.private.stamp_release = on
+        self.umbp.stamp_release = on
+
+    def next_reusable_release(self) -> float | None:
+        """The earlier of the two parts' next cached victims: which part a
+        take spends depends on the placement, and the colder one is the safe
+        side for the checkpoint store's comparison."""
+        times = [
+            t
+            for t in (
+                self.private.next_reusable_release(),
+                self.umbp.next_reusable_release(),
+            )
+            if t is not None
+        ]
+        return min(times) if times else None
 
     # ------------------------------- counts -------------------------------- #
     @property
@@ -1901,18 +2536,66 @@ class UmbpBlockPool(KVBlockPool):
             self.private.free(block_id)
 
     # ------------------------------ raw units ------------------------------ #
-    # PAGE checkpoints stay in the private part; the UMBP part holds only
-    # blocks a prefix hit can reuse.
+    # A reservation lies in one part: the private part first, then UMBP's
+    # (the only one at a share ratio of 1). Ids route back by range.
+    def _parts_for_units(self) -> tuple[Any, ...]:
+        if self.units_ride_pool:
+            return (self.umbp, self.private)
+        return (self.private, self.umbp)
+
     def reserve_units(self, count: int, owner: Hashable) -> list[int] | None:
-        return self.private.reserve_units(count, owner)
+        for part in self._parts_for_units():
+            if part is self.umbp and not self.umbp._raw_units:
+                continue
+            ids = part.reserve_units(count, owner)
+            if ids is not None:
+                shift = self.offset if part is self.umbp else 0
+                return [block_id + shift for block_id in ids]
+        return None
+
+    def _unit_part(self, ids: list[int]) -> tuple[Any, list[int]]:
+        umbp = [self._is_umbp(block_id) for block_id in ids]
+        if any(umbp) and not all(umbp):
+            raise AssertionError("a raw-unit reservation spans both pool parts")
+        if ids and umbp[0]:
+            return self.umbp, [block_id - self.offset for block_id in ids]
+        return self.private, ids
 
     def release_units(self, unit_ids: Iterable[int], owner: Hashable) -> None:
-        self.private.release_units(unit_ids, owner)
+        part, ids = self._unit_part(list(unit_ids))
+        part.release_units(ids, owner)
+
+    def spill_units(
+        self, unit_ids: Iterable[int], owner: Hashable, keys: Sequence[int]
+    ) -> bool:
+        """See `UmbpL1Pool.spill_units`; False for units of the private part,
+        which no other pool reads."""
+        part, ids = self._unit_part(list(unit_ids))
+        if part is not self.umbp:
+            return False
+        return self.umbp.spill_units(ids, owner, keys)
+
+    def image_unit_slots(self, keys: Sequence[int]) -> list[int | None]:
+        offset = self.offset
+        return [
+            None if slot is None else slot + offset
+            for slot in self.umbp.image_unit_slots(keys)
+        ]
+
+    def claim_image_units(
+        self,
+        keys: Sequence[int],
+        owner: Hashable,
+        pieces: Sequence[int] | None = None,
+    ) -> list[int] | None:
+        slots = self.umbp.claim_image_units(keys, owner, pieces)
+        return None if slots is None else [slot + self.offset for slot in slots]
 
     def rekey_units(
         self, unit_ids: Iterable[int], old_owner: Hashable, new_owner: Hashable
     ) -> None:
-        self.private.rekey_units(unit_ids, old_owner, new_owner)
+        part, ids = self._unit_part(list(unit_ids))
+        part.rekey_units(ids, old_owner, new_owner)
 
     # ------------------------------ resizing ------------------------------- #
     def extend(self, count: int) -> int:
@@ -1927,14 +2610,21 @@ class UmbpBlockPool(KVBlockPool):
     ) -> int:
         return self.umbp.fetch(hashes, tokens_of)
 
-    def fetch_async(self, owner: Hashable, hashes, tokens_of) -> bool:
-        return self.umbp.fetch_async(owner, hashes, tokens_of)
+    def fetch_async(self, owner: Hashable, hashes, tokens_of, image=None) -> bool:
+        if image is None:
+            return self.umbp.fetch_async(owner, hashes, tokens_of)
+        return self.umbp.fetch_async(
+            owner, hashes, tokens_of, image=_ShiftedImageAsk(image, self.offset)
+        )
 
     def fetch_pending(self, owner: Hashable) -> bool:
         return self.umbp.fetch_pending(owner)
 
     def fetch_size(self, owner: Hashable) -> int:
         return self.umbp.fetch_size(owner)
+
+    def fetch_image_units(self, owner: Hashable) -> int:
+        return self.umbp.fetch_image_units(owner)
 
     def copy_ask_stats(self) -> dict[str, float]:
         return self.umbp.copy_ask_stats()
@@ -1964,6 +2654,21 @@ class UmbpBlockPool(KVBlockPool):
         self.umbp.close()
 
 
+class _ShiftedImageAsk:
+    """An image ask as the UMBP part answers it inside a split pool: landed
+    unit ids reach the asker in the whole pool's ids."""
+
+    def __init__(self, image, offset: int) -> None:
+        self._image = image
+        self._offset = offset
+
+    def __getattr__(self, name):
+        return getattr(self._image, name)
+
+    def landed(self, prefix_hash: int, unit_ids: list[int]) -> None:
+        self._image.landed(prefix_hash, [u + self._offset for u in unit_ids])
+
+
 def make_umbp_block_pool(
     config,
     settings: UmbpPoolSettings,
@@ -1983,11 +2688,6 @@ def make_umbp_block_pool(
             cache_policy,
         )
     offset = split_point(num_blocks, ratio)
-    if reserve_null_block and offset == 0:
-        raise ValueError(
-            "paged state checkpoints reserve block 0, which a share ratio of 1 "
-            "gives to UMBP: use a share ratio below 1 or turn the checkpoints off"
-        )
     pool: UmbpBlockPool | None = None
 
     # A hash leaves the pool only when neither part still holds it: a
@@ -1996,13 +2696,19 @@ def make_umbp_block_pool(
         if on_evict is not None and (pool is None or not pool.holds(h)):
             on_evict(h)
 
+    # Paged state checkpoints reserve block 0 as the null page: the private
+    # part's, or with no private part UMBP's slot 0, which the UMBP part then
+    # holds for good. Their images are raw units, in either part.
     private = BlockPool(
         offset,
         on_evict=evicted,
         cache_policy=cache_policy,
         protected_ratio=protected_ratio,
         on_remap=on_remap,
-        reserve_null_block=reserve_null_block,
+        reserve_null_block=reserve_null_block and offset > 0,
+    )
+    checkpoints = (
+        {"raw_units": True, "null_slot": offset == 0} if reserve_null_block else {}
     )
     umbp = make_umbp_l1_pool(
         config,
@@ -2010,6 +2716,7 @@ def make_umbp_block_pool(
         num_blocks - offset,
         on_evict=evicted,
         on_remap=on_remap,
+        **checkpoints,
     )
     pool = UmbpBlockPool(private, umbp, offset, settings.placement)
     logger.info(

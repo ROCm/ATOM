@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import os
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -382,16 +384,15 @@ def test_triton_wrapper_only_enqueues_on_the_supplied_stream(
         "tile-valid-bytes",
         5,
         10,
+        # The chunk stride is a runtime argument, so no new specialization.
+        10,
     )
     expected_kwargs = {
+        "ITEMS_PER_CHUNK": 1,
         "REVERSE": True,
         "TILE": triton_page_slot.TILE_BYTES,
         "num_warps": 8,
     }
-    if wrapper_name == "scatter_region_items":
-        # The chunk stride is a runtime argument, so no new specialization.
-        expected_args += (10,)
-        expected_kwargs.update(ITEMS_PER_CHUNK=1)
     assert kernel_args == expected_args
     assert kernel_kwargs == expected_kwargs
 
@@ -661,3 +662,103 @@ def test_strided_restore_matches_the_staged_path_byte_for_byte_on_gpu(
     )
     assert any(not torch.equal(a, b) for a, b in zip(staged, tensors))
     assert all(torch.equal(a, b) for a, b in zip(strided, staged))
+
+
+@pytest.mark.parametrize(
+    ("units", "items_per_chunk", "padding", "start"),
+    [
+        ([1024, 1024, 64], 2, 1536, 0),  # K/V/scale-like regions, padded slots
+        ([1023, 515, 33], 3, 7, 13),  # partial tiles, odd padding, odd start
+        ([584, 64, 128, 1152], 4, 0, 1),  # unpadded stride, mixed widths
+        ([2048, 1024], 1, 2048, 0),  # one block a chunk, as a 128-token block
+    ],
+)
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not _REAL_TRITON_AVAILABLE,
+    reason="requires a real CUDA/HIP device and Triton",
+)
+def test_strided_pack_matches_the_staged_path_byte_for_byte_on_gpu(
+    units, items_per_chunk, padding, start
+):
+    device = torch.device("cuda", torch.cuda.current_device())
+    num_blocks, chunks = 64, 5
+    generator = torch.Generator().manual_seed(11)
+    tensors = [
+        torch.randint(
+            0, 256, (num_blocks * unit,), dtype=torch.uint8, generator=generator
+        ).to(device)
+        for unit in units
+    ]
+    codec = DSV4PageSlotCodec(
+        [_gpu_region(t, u, reverse_indexed=False) for t, u in zip(tensors, units)],
+        [],
+        num_blocks=num_blocks,
+        num_slots=0,
+        device=device,
+    )
+    chunk_bytes = items_per_chunk * sum(units)
+    stride = chunk_bytes + padding
+    ids = torch.randperm(num_blocks, generator=generator)[: chunks * items_per_chunk]
+    groups = [
+        [
+            ids[c * items_per_chunk : (c + 1) * items_per_chunk].tolist()
+            for c in range(chunks)
+        ]
+    ]
+    stream = torch.cuda.Stream(device=device)
+    owner = codec.prepare_block_id_groups(groups, device=device, stream=stream)
+    packed = torch.zeros(chunks * chunk_bytes, dtype=torch.uint8, device=device)
+    codec.gpu_to_chunk_major_device_buffer_prepared(packed, owner, 0, stream=stream)
+    # The padding holds random bytes the pack must leave as they are.
+    slots = torch.randint(
+        0,
+        256,
+        (start + (chunks - 1) * stride + chunk_bytes,),
+        dtype=torch.uint8,
+        generator=generator,
+    ).to(device)
+    before = slots.clone()
+    run = slots[start:]
+    codec.gpu_to_chunk_major_strided_buffer_prepared(
+        run,
+        owner,
+        0,
+        stream=stream,
+        items_per_chunk=items_per_chunk,
+        chunk_stride_bytes=stride,
+    )
+    stream.synchronize()
+    for c in range(chunks):
+        assert torch.equal(
+            run[c * stride : c * stride + chunk_bytes],
+            packed[c * chunk_bytes : (c + 1) * chunk_bytes],
+        )
+        gap = slice(start + c * stride + chunk_bytes, start + (c + 1) * stride)
+        if c + 1 < chunks:
+            assert torch.equal(slots[gap], before[gap])
+    assert torch.equal(slots[:start], before[:start])
+
+
+@pytest.mark.skipif(not _REAL_TRITON_AVAILABLE, reason="requires Triton")
+def test_strided_pack_matches_the_staged_path_byte_for_byte_in_the_interpreter():
+    """The kernels themselves, run by the Triton interpreter on the CPU: the
+    gather's unstrided bytes are the old gather's, a strided pack lands each
+    chunk where the staged pack's copy would and leaves the padding, and the
+    strided restore reads it back (`dsv4_page_slot_interpret.py`)."""
+    script = Path(__file__).with_name("dsv4_page_slot_interpret.py")
+    root = str(Path(__file__).parents[1])
+    env = {**os.environ, "TRITON_INTERPRET": "1"}
+    env["PYTHONPATH"] = os.pathsep.join(
+        path for path in (root, env.get("PYTHONPATH", "")) if path
+    )
+    done = subprocess.run(
+        [sys.executable, str(script)],
+        check=False,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    if done.returncode == 77:
+        pytest.skip("the Triton interpreter is not usable here")
+    assert done.returncode == 0, done.stdout + done.stderr

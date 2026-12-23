@@ -24,6 +24,89 @@ from atom.model_engine.dp_routing.share_cache import ShareCacheRouter
 Snapshot = dict[str, Any]
 SnapshotState = tuple[Snapshot, int, float]
 
+# The offload tiers' load lanes under a bound on parked loads
+# (`ChunkedOffloadSchedulerBase.get_statistics`, keys `load_lanes_*`): the
+# metric, its type and its key in the snapshot's offload statistics. The
+# cumulative ones are milliseconds or counts since start; difference two
+# scrapes for a window.
+LOAD_LANE_SERIES = (
+    (
+        GaugeMetricFamily,
+        (
+            "Requests holding a load lane now, counted against the bound on parked "
+            "loads (ATOM_MAX_PARKED_LOADS); holds presumed lost are not counted."
+        ),
+        "load_lanes_in_flight",
+    ),
+    (
+        GaugeMetricFamily,
+        "The bound on parked loads the scheduler admits to; 0 when none is bound.",
+        "load_lanes_limit",
+    ),
+    (
+        GaugeMetricFamily,
+        "KV blocks owned by the requests holding a load lane now.",
+        "load_lanes_blocks",
+    ),
+    (
+        GaugeMetricFamily,
+        "Longest load-lane hold that ended, in milliseconds.",
+        "load_lanes_hold_max_ms",
+    ),
+    (
+        CounterMetricFamily,
+        (
+            "Milliseconds the load lanes were sampled over: the denominator of "
+            "held_ms, full_ms and blocks_ms."
+        ),
+        "load_lanes_sampled_ms",
+    ),
+    (
+        CounterMetricFamily,
+        "Lane-milliseconds held; over sampled_ms, the lanes held on average.",
+        "load_lanes_held_ms",
+    ),
+    (
+        CounterMetricFamily,
+        "Milliseconds the held lanes were at the bound (the gate closed).",
+        "load_lanes_full_ms",
+    ),
+    (
+        CounterMetricFamily,
+        (
+            "Block-milliseconds owned by the lanes' holders; over sampled_ms, "
+            "their KV blocks on average."
+        ),
+        "load_lanes_blocks_ms",
+    ),
+    (
+        CounterMetricFamily,
+        "Load-lane holds that ended.",
+        "load_lanes_hold_n",
+    ),
+    (
+        CounterMetricFamily,
+        "Milliseconds of the load-lane holds that ended; over hold_n, the mean hold.",
+        "load_lanes_hold_ms",
+    ),
+    (
+        CounterMetricFamily,
+        (
+            "Load-lane holds presumed lost: held past the stale mark without a "
+            "terminal report from every PP stage, then no longer counted."
+        ),
+        "load_lanes_stale",
+    ),
+    (
+        CounterMetricFamily,
+        (
+            "Of those, holds that ended after all (a late report or a cancel): "
+            "stale minus stale_ended were never seen to end."
+        ),
+        "load_lanes_stale_ended",
+    ),
+)
+
 
 class _AtomMetricsCollector:
     def __init__(self, exporter: AtomMetricsExporter):
@@ -506,6 +589,13 @@ class _AtomMetricsCollector:
         ):
             metric = GaugeMetricFamily(name, documentation)
             metric.add_metric([], float(value))
+            yield metric
+
+        # The load lanes a bound on parked loads counts (`ATOM_MAX_PARKED_LOADS`),
+        # under the names `[OFFLOAD-PERF]` prints; all 0 where none is bound.
+        for family, documentation, key in LOAD_LANE_SERIES:
+            metric = family(f"atom:{key}", documentation)
+            metric.add_metric([], float(offload.get(key, 0)))
             yield metric
 
         mtp = snapshot.get("mtp", {})

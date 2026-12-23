@@ -29,6 +29,7 @@ from atom.kv_transfer.disaggregation.pd_producer import (
 )
 from atom.kv_transfer.disaggregation.staging_config import minimax_page_staging
 from atom.utils import envs
+from atom.utils.host_wait import maybe_set_hip_blocking_sync, wait_event
 
 logger = logging.getLogger("atom")
 
@@ -45,6 +46,7 @@ SEND_PROCESS_RESERVE_BYTES = 1 << 30
 STATE_KEYS = (
     "tp_rank", "tp_size", "dp_rank", "pp_rank", "pp_size", "num_hidden_layers",
     "block_size", "dcp_size", "_start_layer", "_num_local_layers", "local_ip",
+    "base_handshake_port",
     "protocol", "ib_devices", "_side_channel_port", "num_blocks", "block_len",
     "_per_block_bytes_list", "_block_region_roles", "_block_head_major_runs",
     "_block_unit_specs", "_block_region_consumer_indices", "_fp4_index_layout",
@@ -228,8 +230,9 @@ class StageLink:
                 kind, payload = self._queue.get()
                 if kind == READY:
                     event, payload = payload
-                    # The forward that wrote these pages has completed.
-                    event.synchronize()
+                    # The forward that wrote these pages has completed; a
+                    # sleeping poll under ATOM_HOST_WAIT_POLL_US.
+                    wait_event(event)
                 self._to_child.send((kind, payload))
                 if kind == STOP:
                     return
@@ -383,6 +386,7 @@ def _connector_class():
             self.is_producer, self.is_consumer = True, False
             self._init_transfer_state()
             self.__dict__.update(state)
+            self._bind_send_phase_metrics()  # under the stage's ranks
             self._done, self._transfer = done, threading.local()
             self._ready = ReadyTable(mc.KV_CACHE_READY_EXPIRED_MAX)
             if sorted(views) != list(range(len(self._per_block_bytes_list))):
@@ -568,6 +572,8 @@ def child_main(spec: SendProcessSpec, from_stage, to_stage) -> None:
 
     started = time.monotonic()
     try:
+        # Before the process's first GPU queue (ATOM_HIP_BLOCKING_SYNC).
+        maybe_set_hip_blocking_sync()
         torch.cuda.set_device(spec.state["_cuda_device"])
         opened: dict[bytes, int] = {}
         views = _open_views(spec, opened)

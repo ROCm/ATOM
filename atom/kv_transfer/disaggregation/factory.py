@@ -309,10 +309,36 @@ class KVConnectorFactory:
             if target is None:
                 continue
             module, attr = target.split(":", 1)
-            return getattr(importlib.import_module(module), attr)(
+            sharing = getattr(importlib.import_module(module), attr)(
                 sub.kv_transfer_config
             )
+            cls._warn_migrating_draft_windows(config, name, sharing)
+            return sharing
         return None
+
+    _warned_window_migration: ClassVar[bool] = False
+
+    @classmethod
+    def _warn_migrating_draft_windows(cls, config: Any, name: str, sharing) -> None:
+        """A session moved off a crowded rank (`session_migrate_margin`) finds
+        no checkpoint image of its window there: a pool keeps the images for
+        the process that wrote them (`pool_state_images`), so its next turn
+        resumes on a rebuilt window. Said once; the margin stays as set."""
+        if (
+            cls._warned_window_migration
+            or not sharing
+            or sharing.get("session_migrate_margin") is None
+            or not getattr(getattr(config, "dspark", None), "draft_window_state", False)
+        ):
+            return
+        cls._warned_window_migration = True
+        logger.warning(
+            "%s: session_migrate_margin with a DSpark draft window kept as "
+            "state: a session moved to another rank resumes its next turn on "
+            "a rebuilt window, without the checkpoint image the rank it left "
+            "holds.",
+            name,
+        )
 
     @classmethod
     def is_offload_backend(cls, name: str) -> bool:

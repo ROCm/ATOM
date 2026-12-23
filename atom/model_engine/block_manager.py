@@ -157,6 +157,11 @@ class AdmissionProbe:
     num_cached_blocks: int = -1
     block_hashes: list[int] = field(default_factory=list)
     num_new_blocks: int | None = None
+    # Non-zero when the hit is a rebuild rung past what the state gate keeps
+    # (`BlockManager._pool_rebuild`): the request resumes there on a fresh
+    # state slot, and this is the first position its state is whole for a
+    # resume. `record_allocation` puts it on the seq.
+    rebuild_floor: int = 0
 
 
 # Evicted or remapped hashes kept for `_CachedWalk` revalidation; a memo
@@ -292,6 +297,7 @@ class BlockManager:
         self.walk_memo: bool = envs.ATOM_PREFIX_WALK_MEMO
         # `_hit_walk`, whose ids `allocate` claims; off = per-block walks.
         self.fast_prefix_walk: bool = envs.ATOM_PREFIX_FAST_WALK
+        self.prompt_chain_publish: bool = envs.ATOM_OFFLOAD_PUBLISH_PROMPT_CHAIN
         # Each seq's last fast walk, for its `allocate` to claim.
         self._admission_walks: WeakKeyDictionary[Sequence, _PrefixWalk] = (
             WeakKeyDictionary()
@@ -350,6 +356,26 @@ class BlockManager:
         # Those whose ask was still out when recorded (ATOM_POOL_ASK_ASYNC):
         # counted at the most it may be given until the pool has the answer.
         self._shared_prefix_asking: WeakSet[Sequence] = WeakSet()
+        # Of those blocks, the units of an image the copy brings along
+        # (`fetch_image_units`): no KV, so never a copied block admission
+        # leaves unclaimed (`_count_unclaimed_copy`). Only where nonzero.
+        self._shared_prefix_units: WeakKeyDictionary[Sequence, int] = (
+            WeakKeyDictionary()
+        )
+        # Blocks, and of them image units, the earlier copies of a request
+        # that asked again for an image were given (`_ask_again_for_image`):
+        # waiting for its admission beside the last copy, so counted with it.
+        self._shared_prefix_earlier: WeakKeyDictionary[Sequence, tuple[int, int]] = (
+            WeakKeyDictionary()
+        )
+        # Blocks each sequence held here before it asked other pools, for a
+        # state its prefill rebuilds (`_pool_rebuild`): what a copy brings in
+        # past them is to it what an offload tier's KV leg is to a joint load.
+        self._shared_prefix_local: WeakKeyDictionary[Sequence, int] = (
+            WeakKeyDictionary()
+        )
+        # Sequences whose copy's unclaimed blocks were counted.
+        self._pool_copy_counted: WeakSet[Sequence] = WeakSet()
         self._shared_copy_budget = min(1.0, max(0.0, envs.ATOM_POOL_COPY_BUDGET))
         # Per-request cache slot pool. Used by attention types with a
         # stateful per-request buffer (GDN recurrent state, V4 compressor
@@ -567,6 +593,14 @@ class BlockManager:
         self.state_gate_lost_boundary = 0
         # Why the rest got none, keyed by the gate that stopped them.
         self.joint_skips: dict[str, int] = {}
+        # A prefix another pool copied in, past the last image the gate keeps,
+        # resumed on a rebuilt state (`_pool_rebuild`), the pool's twin of
+        # `state_rebuilt_boundaries`; the blocks its ask left out because
+        # nothing could resume past them; and the copied blocks admission did
+        # not claim. Reported only where a pool rebuild can happen.
+        self.state_pool_rebuilt = 0
+        self.pool_ask_capped_blocks = 0
+        self.pool_copy_blocks_unclaimed = 0
         # The LMCache chunk size in tokens, read where the config is rather than
         # off the connector object.
         self._joint_chunk_tokens = 0
@@ -631,6 +665,27 @@ class BlockManager:
                     self.state_offload,
                     sink=self.state_tier_capability.can_store_state,
                 )
+        # Checkpoint images that leave HBM, kept in a pool that copies
+        # prefixes in from other ranks' pools (`umbp_pool` with `fetch`): the
+        # pool's counterpart of the offload state tier, for a state a prefill
+        # rebuilds (`PoolStateImages`). None without one.
+        self.state_images = None
+        if (
+            self.paged_state_checkpoints is not None
+            and self.paged_state_checkpoints.enabled
+            and self.state_offload is None
+            and self.state_rebuild is not None
+            and getattr(self.kv, "carries_unit_images", False)
+            and self.kv.shares_content
+        ):
+            from atom.model_engine.pool_state_images import PoolStateImages
+
+            self.state_images = PoolStateImages(
+                self.paged_state_checkpoints,
+                self.kv,
+                rebuild=self.state_rebuild,
+                hash_block_size=self.hash_block_size,
+            )
         # The demand funnel: recorded at admission, cut for when a prefill
         # chunk is shortened to land on it, kept when the state pool files it.
         # Counted at all three because a gap between any two is a different
@@ -660,6 +715,8 @@ class BlockManager:
         """Complete state reads and copies issued by the previous batch."""
         self.state.release_pins()
         self.complete_previous_checkpoint_batch()
+        if self.state_images is not None:
+            self.state_images.expire()
 
     def complete_previous_checkpoint_batch(self) -> None:
         """Complete the PAGE checkpoint copies and restores the previous batch
@@ -1179,7 +1236,7 @@ class BlockManager:
         candidate = self._gated_hit(seq, cap, chain)
         # A state that holds only trailing positions needs no rung, when the
         # forward from the boundary writes all of them.
-        rebuilt = self._rebuild_boundary(seq, cap, len(block_hashes))
+        rebuilt = self._rebuild_boundary(seq, cap, len(block_hashes), chunk)
         state_rebuilt = rebuilt > candidate
         if state_rebuilt:
             candidate = rebuilt
@@ -1242,23 +1299,70 @@ class BlockManager:
             ),
         )
 
-    def _rebuild_boundary(self, seq: Sequence, cap: int, resident: int) -> int:
+    def _rebuild_boundary(
+        self, seq: Sequence, cap: int, resident: int, grid: int
+    ) -> int:
         """The furthest boundary, in hash blocks and at most `cap`, that a
         prefill can resume at on a fresh state slot, or 0 when there is none.
 
-        On the joint chunk grid, `StateRebuild.tokens` or more before the
-        sequence's end, so the forward writes every position the state holds;
-        and past the `resident` blocks the HBM hit still holds, so every block
-        that forward writes is this request's own rather than a shared one.
+        On the `grid` (tokens: the joint chunk, or the hash block for a pool's
+        copy), `StateRebuild.tokens` or more before the sequence's end, so the
+        forward writes every position the state holds; and past the `resident`
+        blocks the HBM hit held before any load or copy, as an offload tier's
+        joint load takes its KV past them.
         """
-        if self.state_rebuild is None:
+        if self.state_rebuild is None or grid <= 0:
             return 0
-        hbs, chunk = self.hash_block_size, self._joint_chunk_tokens
+        hbs = self.hash_block_size
         tokens = min(cap * hbs, len(seq) - self.state_rebuild.tokens)
-        tokens -= tokens % chunk
+        tokens -= tokens % grid
         if tokens <= resident * hbs or tokens % hbs:
             return 0
         return tokens // hbs
+
+    def _pool_rebuilds(self, seq: Sequence) -> bool:
+        """Whether a prefix another pool copies in for `seq` may resume on a
+        rebuilt state, the pool's counterpart of the offload joint load's
+        rebuild (`_joint_kv_boundary`).
+
+        A copied block carries no state, so the gate keeps a hit only up to an
+        image; a state that holds only trailing positions (`StateRebuild`)
+        needs none past a rung `StateRebuild.tokens` before the prompt's end.
+        Only for a pool that copies prefixes in, with no state tier (whose
+        joint load already takes this rung), and for a request whose state
+        this node resumes (not a P/D receive).
+        """
+        return bool(
+            self.state_rebuild is not None
+            and self.paged_state_checkpoints is not None
+            and self.state_offload is None
+            and self.enable_prefix_caching
+            and self.kv.shares_content
+            and self.paged_state_checkpoints.applies(seq)
+            and not self.receives_state_whole(seq)
+        )
+
+    def _pool_rebuild(
+        self, seq: Sequence, compressed_hit: int, gated: int
+    ) -> tuple[int, int]:
+        """`(hit, state floor)` for `seq` once the gate kept `gated` of the
+        `compressed_hit` its walk found: past what the gate keeps, the
+        furthest rung a prefill rebuilds the state from (`_rebuild_boundary`,
+        on the hash-block grid, past the blocks held here before the copy),
+        with the floor no checkpoint is cut or kept below; else `(gated, 0)`.
+
+        Taken only where something was copied in for `seq`
+        (`_shared_prefix_local`): a hit within what this node held keeps the
+        gate's answer, as an HBM hit does beside an offload tier.
+        """
+        local = self._shared_prefix_local.get(seq)
+        if local is None or not self._pool_rebuilds(seq):
+            return gated, 0
+        hbs = self.hash_block_size
+        rebuilt = self._rebuild_boundary(seq, compressed_hit, local, hbs)
+        if rebuilt <= gated:
+            return gated, 0
+        return rebuilt, rebuilt * hbs + self.state_rebuild.resume_read_tokens
 
     @staticmethod
     def _no_joint(reason: str) -> JointBoundaryDecision:
@@ -1435,6 +1539,9 @@ class BlockManager:
             if self.receives_state_whole(seq)
             else self._gated_hit(seq, compressed_hit, block_hashes)
         )
+        # Past what the gate keeps, a prefix another pool copied in may resume
+        # on a rebuilt state, as an offload tier's joint load does.
+        resumable, rebuild_floor = self._pool_rebuild(seq, compressed_hit, resumable)
         # A checkpoint far below the compressed hit loses to a bounded replay,
         # which keeps the whole hit and rebuilds the state at its end.
         num_cached_blocks = self._replay_hit(seq, compressed_hit, resumable)
@@ -1475,13 +1582,19 @@ class BlockManager:
         # walking the hit again.
         if probe is not None:
             probe.num_new_blocks = num_new_blocks
+            probe.rebuild_floor = rebuild_floor
         # A direct admission commits its joint boundary here. The scheduler
         # probes first and calls record_allocation only after dependency and
         # budget checks; refused probes avoid the extra LMCache hash walk.
         if record:
             self.record_allocation(
                 seq,
-                AdmissionProbe(num_cached_blocks, block_hashes, num_new_blocks),
+                AdmissionProbe(
+                    num_cached_blocks,
+                    block_hashes,
+                    num_new_blocks,
+                    rebuild_floor=rebuild_floor,
+                ),
             )
         # After the refusal, not before it. The chain is O(prompt) xxhash plus
         # two temporaries per block, and a refused admission discards it — a
@@ -1648,8 +1761,29 @@ class BlockManager:
             # oldest copy of it here, so it would be the first to go, and the
             # walk would then miss at block 0 with the rest just copied in.
             self._refresh_cached_blocks([get(h) for h in chain[:local]])
-        if local == n:
+        end, image = n, None
+        if self._pool_rebuilds(seq):
+            # What was held here before any copy for `seq`: an ask again
+            # (ATOM_POOL_COPY_REASK_S, or `_ask_again_for_image`) finds the
+            # blocks an earlier copy brought among `local`, and those are
+            # copied blocks still (`_pool_rebuild`).
+            first = seq not in self._shared_prefix_local
+            held = min(local, self._shared_prefix_local.get(seq, local))
+            self._shared_prefix_local[seq] = held
+            # A copied block carries no state: ask only as far as a hit can
+            # resume (`_pool_ask_bounds`), not for blocks the gate would cut
+            # off.
+            rung, end = self._pool_ask_bounds(seq, chain, local, n, held)
+            if self.state_images is not None:
+                # Past that rung, as far as an image the pool kept for this
+                # state, which a copy may bring along (`PoolStateImages.plan`).
+                end, image = self.state_images.plan(seq, chain, local, n, rung, end)
+            if first:
+                # Once a request: an ask again leaves out no other tail.
+                self.pool_ask_capped_blocks += n - max(end, local)
+        if local >= end and image is None:
             return
+        hashes = chain[local:end]
 
         def tokens_of(i: int):
             return self._hash_block_tokens(seq, local + i)
@@ -1657,12 +1791,38 @@ class BlockManager:
         if self.kv.async_fetch:
             # Copied in the background; the scheduler holds the sequence back
             # while it is in flight (`shared_prefix_pending`).
-            if self.kv.fetch_async(seq.id, chain[local:], tokens_of):
-                self._shared_prefix_blocks[seq] = self.kv.fetch_size(seq.id)
+            if (
+                self.kv.fetch_async(seq.id, hashes, tokens_of)
+                if image is None
+                else self.kv.fetch_async(seq.id, hashes, tokens_of, image=image)
+            ):
+                self._note_copy_size(seq)
                 if self.kv.ask_pending(seq.id):
                     self._shared_prefix_asking.add(seq)
             return
-        self.kv.fetch(chain[local:], tokens_of)
+        if hashes:
+            self.kv.fetch(hashes, tokens_of)
+
+    def _pool_ask_bounds(
+        self, seq: Sequence, chain: list[int], local: int, n: int, held: int
+    ) -> tuple[int, int]:
+        """`(rung, end)` for a request whose state a copied prefix cannot
+        bring (`_pool_rebuilds`): the furthest boundary, at most `n`, a hit can
+        resume at with what is copied, the rebuild rung (when it lies past the
+        `held` blocks held here before any copy for `seq`, as
+        `_pool_rebuild` takes it) or the rightmost image HBM holds, 0 for
+        none; and how far into `chain` to ask other pools, that rung but never
+        below the `local` blocks held now. At or below `local`, nothing is
+        asked."""
+        hbs = self.hash_block_size
+        rebuild = min(n, (len(seq) - self.state_rebuild.tokens) // hbs)
+        rung = rebuild if rebuild > held else 0
+        images = self.paged_state_checkpoints
+        for b in range(n, rung, -1):
+            if images.contains(chain[b - 1]):
+                rung = b
+                break
+        return rung, max(local, rung)
 
     def _refresh_cached_blocks(self, block_ids: list[int]) -> None:
         """Tell the pool these cached blocks were just used: a hold and a
@@ -1680,7 +1840,9 @@ class BlockManager:
         """Whether `seq` should wait for its prefix to arrive from other pools.
 
         Starts the copy on the first ask (`_fetch_shared_prefix`, which a
-        walk would otherwise start), so the scheduler can ask before probing.
+        walk would otherwise start), so the scheduler can ask before probing;
+        and the second of a request whose wait for an image another request's
+        copy was bringing in ended without it (`_ask_again_for_image`).
         """
         if not (
             self.kv.shares_content
@@ -1689,7 +1851,34 @@ class BlockManager:
         ):
             return False
         self._fetch_shared_prefix(seq)
+        self._ask_again_for_image(seq)
+        if self.state_images is not None and self.state_images.waits(seq):
+            return True  # for an image another request's copy brings in
         return self.kv.fetch_pending(seq.id)
+
+    def _ask_again_for_image(self, seq: Sequence) -> bool:
+        """Ask other pools for `seq`'s prefix again, its image included, when
+        it waited for an image another request's copy was bringing in and
+        that copy is over without it (`PoolStateImages.take_reask`): the copy
+        took another candidate or none, or lost it. Held back for this copy
+        as for the first; ATOM_POOL_COPY_REASK_S would ask only that long
+        after. Only admission and the early copy ask (`shared_prefix_pending`,
+        `start_shared_prefix_copy`). What the first copy brought waits for
+        the admission beside the second: still held for it
+        (ATOM_POOL_COPY_KEEP_LANDED_S), counted with it by the copy budget and
+        `_count_unclaimed_copy` (`_shared_prefix_earlier`), and copied blocks
+        to the rebuild still (`_fetch_shared_prefix`). True when it asked."""
+        images = self.state_images
+        if images is None or seq.block_table or not images.take_reask(seq):
+            return False
+        self._shared_prefix_earlier[seq] = (
+            self.shared_copy_blocks(seq),
+            self._shared_prefix_units.get(seq, 0),
+        )
+        self._shared_prefix_asked.pop(seq, None)
+        self._shared_prefix_asking.discard(seq)
+        self._fetch_shared_prefix(seq)
+        return True
 
     def rearm_shared_prefix(self, seq: Sequence) -> bool:
         """Let admission ask for `seq`'s prefix again (ATOM_POOL_COPY_REASK_S).
@@ -1714,7 +1903,12 @@ class BlockManager:
             return False
         del self._shared_prefix_asked[seq]
         self._shared_prefix_blocks.pop(seq, None)
+        self._shared_prefix_units.pop(seq, None)
+        self._shared_prefix_earlier.pop(seq, None)
         self._shared_prefix_asking.discard(seq)
+        # What a landed copy kept held for it (ATOM_POOL_COPY_KEEP_LANDED_S)
+        # is still here: held blocks are not evicted. It stays held, with what
+        # this ask copies, until the admission (`allocate`).
         self.shared_prefix_reasks += 1
         logger.info(
             "Request %s: prefix asked for again at admission, %.1f s after the "
@@ -1751,8 +1945,21 @@ class BlockManager:
         if seq in self._shared_prefix_asking and not self.kv.ask_pending(seq.id):
             # Answered since: what the copy was given, or 0.
             self._shared_prefix_asking.discard(seq)
-            self._shared_prefix_blocks[seq] = self.kv.fetch_size(seq.id)
+            self._note_copy_size(seq)
         return self._shared_prefix_blocks.get(seq, 0)
+
+    def _note_copy_size(self, seq: Sequence) -> None:
+        """What `seq`'s copy was given, or may be while its ask is out
+        (`fetch_size`), and of it the units of an image the copy brings
+        along (`fetch_image_units`); with what earlier copies of an ask again
+        were given (`_shared_prefix_earlier`)."""
+        blocks, units = self._shared_prefix_earlier.get(seq, (0, 0))
+        self._shared_prefix_blocks[seq] = blocks + self.kv.fetch_size(seq.id)
+        units += self.kv.fetch_image_units(seq.id)
+        if units:
+            self._shared_prefix_units[seq] = units
+        else:
+            self._shared_prefix_units.pop(seq, None)
 
     @property
     def copies_shared_prefixes(self) -> bool:
@@ -1765,10 +1972,11 @@ class BlockManager:
 
     def start_shared_prefix_copy(self, seq: Sequence) -> bool:
         """Ask for `seq`'s prefix now unless it was asked for already
-        (`_fetch_shared_prefix`). True when this call asked. Only with
+        (`_fetch_shared_prefix`), or again for an image it waited for and did
+        not get (`_ask_again_for_image`). True when this call asked. Only with
         `copies_shared_prefixes`."""
         if self._shared_prefix_asked.get(seq) == seq.cache_seed:
-            return False
+            return self._ask_again_for_image(seq)
         self._fetch_shared_prefix(seq)
         # A request that asks for nothing (`_lands_whole_in_shared_pool`) is
         # not counted against the caller's copies per tick.
@@ -1776,7 +1984,15 @@ class BlockManager:
 
     def shared_prefix_in_flight(self, seq: Sequence) -> bool:
         """Whether a copy of `seq`'s prefix is in flight. A probe: it starts
-        none (`shared_prefix_pending` does). Only with `copies_shared_prefixes`."""
+        none (`shared_prefix_pending` and the early copy do). A request whose
+        wait for another request's image ended without it counts as in flight
+        until it asks again (`_ask_again_for_image`): it is never taken for
+        ready between its two copies. Only with `copies_shared_prefixes`."""
+        images = self.state_images
+        if images is not None and (
+            images.waits(seq) or (not seq.block_table and images.reask_due(seq))
+        ):
+            return True
         return self.kv.fetch_pending(seq.id)
 
     def _admission_walk(self, seq: Sequence) -> _PrefixWalk:
@@ -1957,7 +2173,43 @@ class BlockManager:
             ):
                 return False
             self._commit_joint_boundary(seq, decision)
+            if probe.rebuild_floor and decision.skip_reason is not None:
+                # A pool's rebuild rung (`_pool_rebuild`): no joint (there is
+                # no state tier), the forward from the hit writes the state on
+                # a fresh slot, whole for a resume from the floor on.
+                seq.offload_joint.state_floor = probe.rebuild_floor
+                self.state_pool_rebuilt += 1
         return True
+
+    def preview_allocation(
+        self, seq: Sequence, probe: AdmissionProbe
+    ) -> tuple[int, JointBoundaryDecision]:
+        """What admitting `seq` on `probe` would leave an offload tier's load
+        decision, committing nothing: the HBM prefix `allocate` keeps, in
+        tokens (`num_cached_tokens` after it), and the joint boundary
+        `record_allocation` would commit.
+
+        Both are pure: `_joint_kv_boundary` and `_fit_joint` write nothing on
+        the seq and move no counter, and the prefix is the probe's hit, which
+        `allocate` stops at the chunk floor where a joint's claim sits below an
+        unaligned hit (the partial chunk is reloaded privately). The pool may
+        still move before `allocate` (an eviction inside the claim, a state
+        restore that does not hold), so this is the decision on the probe's
+        pool, as `can_allocate`'s fit is."""
+        hbm_tokens = max(0, probe.num_cached_blocks) * self._hash_block_size()
+        if not self.enable_prefix_caching or probe.num_cached_blocks < 0:
+            return hbm_tokens, self._no_joint("off")
+        decision = self._fit_joint(
+            self._joint_kv_boundary(seq, probe.num_cached_blocks, probe.block_hashes),
+            probe,
+        )
+        if (
+            decision.skip_reason is None
+            and decision.boundary_tokens > hbm_tokens
+            and decision.claim_tokens < hbm_tokens
+        ):
+            hbm_tokens = decision.claim_tokens
+        return hbm_tokens, decision
 
     def _resume_hash_off_hbm(
         self,
@@ -2005,13 +2257,16 @@ class BlockManager:
         The joint boundary when there is one (above the HBM hit by
         construction), else the HBM hit's last block. A replay rebuilds the
         state instead of restoring it, so it resumes from none, as does a
-        boundary whose forward writes the whole state; and a P/D receive takes
-        it from its producer.
+        boundary whose forward writes the whole state (a joint's, or a pool's
+        rebuild rung past the HBM hit); and a P/D receive takes it from its
+        producer.
         """
         if self.receives_state_whole(seq):
             return -1
         if joint_hash != -1:
             return -1 if seq.offload_joint.rebuilds_state else joint_hash
+        if seq.offload_joint.rebuilds_state:
+            return -1  # a pool's rebuild rung (`_pool_rebuild`): a fresh slot
         return -1 if self.tier_resume_replays(seq) else hit_hash
 
     def lower_hit_to_chunk(
@@ -2335,7 +2590,11 @@ class BlockManager:
         # The hit is claimed: what a landed copy kept held for this request
         # (ATOM_POOL_COPY_KEEP_LANDED_S) goes back to the cache before the
         # fresh blocks are granted.
+        self._count_unclaimed_copy(seq, num_cached_blocks)
         self.kv.release_landed(seq.id)
+        if self.state_images is not None:
+            # Its restore holds what it resumes from now.
+            self.state_images.release_admission(seq.id)
         self.kv.prepare(self.num_pool_blocks(len(seq)) - len(seq.block_table))
         for _ in range(len(seq.block_table), self.num_pool_blocks(len(seq))):
             seq.block_table.append(self._fresh_block())
@@ -2402,6 +2661,20 @@ class BlockManager:
             seq.offload_joint.drop_boundary()
             seq.offload_joint.hbm_hit_tokens = 0
         return True
+
+    def _count_unclaimed_copy(self, seq: Sequence, num_cached_blocks: int) -> None:
+        """Count the blocks another pool's copy brought in for `seq` past the
+        blocks held here that its admission does not claim: copied for
+        nothing. Once a sequence, for a request a pool rebuild applies to."""
+        local = self._shared_prefix_local.get(seq)
+        if local is None or seq in self._pool_copy_counted:
+            return
+        self._pool_copy_counted.add(seq)
+        given = self.shared_copy_blocks(seq)
+        # The units of an image the copy brought along hold no KV.
+        given -= self._shared_prefix_units.get(seq, 0)
+        claimed = min(given, max(0, num_cached_blocks - local))
+        self.pool_copy_blocks_unclaimed += given - claimed
 
     def tier_resume_replays(self, seq: Sequence) -> bool:
         """Whether a prefill resuming after an offload load replays below it.
@@ -2853,6 +3126,18 @@ class BlockManager:
         out, self._state_loads = self._state_loads, []
         return out
 
+    def take_state_loads_of(self, req_ids) -> list[tuple]:
+        """`take_state_loads` for the requests ``req_ids`` alone: the state
+        loads of the KV legs a metadata is about to carry, which must leave
+        with them (`KimiK3StateScheduling.build_connector_meta`)."""
+        if self.state_offload is None or not self._state_loads:
+            return []
+        wanted = set(req_ids)
+        out = [entry for entry in self._state_loads if entry[0] in wanted]
+        if out:
+            self._state_loads = [e for e in self._state_loads if e[0] not in wanted]
+        return out
+
     def _chain_parent_hash(self, seq: Sequence, start: int) -> int | None:
         """Return the chained hash of block ``start - 1``, or ``None`` on a gap.
 
@@ -3000,9 +3285,10 @@ class BlockManager:
             return False
         seq.scheduled_checkpoint_pos = max(seq.scheduled_checkpoint_pos, pos)
         if kept:
-            chain = self._chain_to(seq, [], pos // self.hash_block_size)
+            blocks = pos // self.hash_block_size
+            chain = self._chain_to(seq, [], blocks)
             h = chain[-1] if chain else seq.cache_seed
-            self.paged_state_checkpoints.checkpoint_when_scheduled(seq, h)
+            self.paged_state_checkpoints.checkpoint_when_scheduled(seq, h, blocks)
             seq.last_checkpoint_pos = pos
         return True
 
@@ -3173,6 +3459,14 @@ class BlockManager:
             if hit < compressed_hit
             else hit
         )
+        # What another pool copied in counts as an offload tier's KV does: the
+        # reuse a checkpoint here could have bought is of the blocks held here
+        # before the copy, and past them a hit resumes rebuilt
+        # (`_pool_rebuild`). The cache stats count the rest of such a hit as
+        # loaded, as they count a joint load's.
+        local = self._shared_prefix_local.get(seq)
+        if local is not None and self._pool_rebuilds(seq):
+            wanted = min(wanted, local)
         seq.num_wanted_hit_blocks = wanted
         # Zero switches checkpointing off entirely — `checkpointers_at` keeps
         # nothing then, so a cut for a demand would buy nothing either. -1 is
@@ -3688,20 +3982,39 @@ class BlockManager:
         a second state class is automatically included — calling
         ``self.state.checkpoint_fates()`` directly would miss it.
         """
+        return (
+            {
+                "demands_recorded": self.demands_recorded,
+                "demands_declined_no_room": self.demands_declined_no_room,
+                "demands_dropped_at_grid_hit": self.demands_dropped_at_grid_hit,
+                "chunks_cut_for_demand": self.chunks_cut_for_demand,
+                "chunks_cut_for_end": self.chunks_cut_for_end,
+                "midstep_positions_unreadable": self.midstep_positions_unreadable,
+                "joint_boundaries": self.joint_boundaries,
+                "state_hbm": self.state_hbm_boundaries,
+                "state_tier": self.state_tier_boundaries,
+                "state_rebuilt": self.state_rebuilt_boundaries,
+                "state_gate_lost_boundary": self.state_gate_lost_boundary,
+                "orphan_load_slots_reclaimed": self._orphan_load_slots_reclaimed,
+            }
+            | self._pool_rebuild_funnel()
+            | self.state_checkpoint_fates()
+        )
+
+    def _pool_rebuild_funnel(self) -> dict[str, int]:
+        """The pool rebuild's counters (`_pool_rebuild`), where one can happen."""
+        if not (
+            self.state_rebuild is not None
+            and self.paged_state_checkpoints is not None
+            and self.state_offload is None
+            and self.kv.shares_content
+        ):
+            return {}
         return {
-            "demands_recorded": self.demands_recorded,
-            "demands_declined_no_room": self.demands_declined_no_room,
-            "demands_dropped_at_grid_hit": self.demands_dropped_at_grid_hit,
-            "chunks_cut_for_demand": self.chunks_cut_for_demand,
-            "chunks_cut_for_end": self.chunks_cut_for_end,
-            "midstep_positions_unreadable": self.midstep_positions_unreadable,
-            "joint_boundaries": self.joint_boundaries,
-            "state_hbm": self.state_hbm_boundaries,
-            "state_tier": self.state_tier_boundaries,
-            "state_rebuilt": self.state_rebuilt_boundaries,
-            "state_gate_lost_boundary": self.state_gate_lost_boundary,
-            "orphan_load_slots_reclaimed": self._orphan_load_slots_reclaimed,
-        } | self.state_checkpoint_fates()
+            "state_pool_rebuilt": self.state_pool_rebuilt,
+            "pool_ask_capped_blocks": self.pool_ask_capped_blocks,
+            "pool_copy_blocks_unclaimed": self.pool_copy_blocks_unclaimed,
+        }
 
     def pool_pressure(self) -> dict[str, int]:
         """Both pools' eviction counts and occupancy, side by side.
@@ -3926,6 +4239,18 @@ class BlockManager:
         if parent_hash is None:
             return 0
 
+        # ATOM_OFFLOAD_PUBLISH_PROMPT_CHAIN: take each block's hash from the
+        # prompt's chain (`_prompt_hashes`, the frontend's when adopted) instead
+        # of rehashing every loaded block here, on the step's critical path.
+        # The chain is a function of the prompt alone, so its entries are the
+        # hashes this loop would compute -- provided it continues from the same
+        # parent, which is checked once before it is used.
+        chain = None
+        if self.prompt_chain_publish:
+            chain = self._prompt_hashes(seq)
+            anchor = chain[start_block - 1] if 0 < start_block <= len(chain) else None
+            if start_block > 0 and anchor != parent_hash:
+                chain = None
         indexed_tokens = 0
         log = self._event_log
         # The BlockStored the blocks indexed in a row join, as `hash_blocks`
@@ -3938,7 +4263,10 @@ class BlockManager:
             token_ids = self._hash_block_tokens(seq, i)
             block_id = seq.block_table[i]
             block = self.kv.block(block_id)
-            block_hash = self.compute_hash(token_ids, parent_hash)
+            if chain is not None and i < len(chain):
+                block_hash = chain[i]
+            else:
+                block_hash = self.compute_hash(token_ids, parent_hash)
             canonical_id = self.kv.lookup(block_hash)
 
             if block.hash not in (-1, block_hash):
@@ -4162,6 +4490,8 @@ class BlockManager:
         self.kv.release_landed(seq.id)
         # Aborted or preempted while asking other pools: no copy for it.
         self.kv.cancel_fetch(seq.id)
+        if self.state_images is not None:
+            self.state_images.release_admission(seq.id)
         for block_id in reversed(seq.block_table):
             self.kv.free(block_id)
         seq.num_cached_tokens = 0
@@ -4344,6 +4674,8 @@ class BlockManager:
         future requests."""
         self.kv.clear_index()
         self._state_checkpoint_cache.clear_index()
+        if self.state_images is not None:
+            self.state_images.clear()
         self._index_clears += 1
         if self._event_log is not None:
             self._event_log.append(_make_all_cleared())

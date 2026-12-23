@@ -209,6 +209,7 @@ def test_profile_budgets_reserved_peak_and_releases_scratch(
 
     def forward(batch):
         assert runner.gpu_forward_metrics is None
+        assert runner.pp_stage_metrics is None
         assert max(page for table in batch.block_tables for page in table) < pool_pages
         observed.append(memory["reserved"])
         pure_decode = not batch.has_prefill
@@ -262,6 +263,7 @@ def test_profile_budgets_reserved_peak_and_releases_scratch(
     runner = SimpleNamespace(
         config=config,
         gpu_forward_metrics=object(),
+        pp_stage_metrics=object(),
         max_bs=4,
         block_size=1,
         warmup_max_tokens=lambda: token_budget,
@@ -289,6 +291,7 @@ def test_profile_budgets_reserved_peak_and_releases_scratch(
     )
 
     original_metrics = runner.gpu_forward_metrics
+    original_stage_metrics = runner.pp_stage_metrics
     if fail_unsplit:
         with pytest.raises(RuntimeError, match="unsplit forward failed"):
             mixed_profile.profile_mixed_memory(runner)
@@ -304,6 +307,7 @@ def test_profile_budgets_reserved_peak_and_releases_scratch(
         assert decode_contexts == ([8192, max_context] if dp_size > 1 else [])
     assert not pool_open
     assert runner.gpu_forward_metrics is original_metrics
+    assert runner.pp_stage_metrics is original_stage_metrics
     assert observed
     assert verify._ell_pending == []
     assert verify.ell_by_req == {}

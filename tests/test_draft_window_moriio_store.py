@@ -38,11 +38,12 @@ from test_draft_window_state import _builder
 from test_mooncake_store_offload import (  # noqa: F401  # fixtures
     MASTER,
     METADATA,
+    FakeStream,
     _config,
     aiter_arch,
     cluster,
 )
-from test_mooncake_store_state_tier import CpuStaged
+from test_mooncake_store_state_tier import CpuStaged, QueuedDone
 
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.disaggregation.multi.multi_connector import (
@@ -68,6 +69,7 @@ from atom.model_engine.block_manager import BlockManager
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.page_unit_checkpoint import PagedStateCheckpointSpec
 from atom.model_engine.per_request_state import StateRebuild
+from atom.model_engine.scheduler import Scheduler
 from atom.model_engine.sequence import Sequence
 from atom.model_engine.state_runtime import StateRuntime, StateTransfer
 from atom.spec_decode import draft_window as dw
@@ -308,14 +310,17 @@ def stage_worker(cluster, monkeypatch):
         worker.close()
 
 
-def _head_scheduler(spec):
-    """The PP head's Store scheduler, bound as its engine binds it."""
+def _head_scheduler(spec, *, slots=0):
+    """The PP head's Store scheduler, bound as its engine binds it: the
+    window's rebuild as `Config` derives it, ``slots`` live state slots."""
     scheduler = store_tier.MooncakeStoreStateScheduler(_leaf(_p(), "mooncake_store"))
     scheduler.bind_block_manager(
         SimpleNamespace(
             paged_state_checkpoints=SimpleNamespace(store=SimpleNamespace(spec=spec)),
             state_offload=state_offload.StateOffloadIndex(can_load=True),
             hash_block_size=BLOCK,
+            state_rebuild=dw.state_rebuild(_p()),
+            num_state_slots=slots,
         )
     )
     return scheduler
@@ -375,6 +380,270 @@ def test_a_ring_image_goes_out_of_the_target_units_and_into_another_slot(
     ):
         assert torch.equal(got, want)
     assert not any(view.any() for view in ring.state_entry_views(1))
+
+
+def _store_image(ring, units, *, prefix_hash=-1):
+    """Slot 0's ring, random, copied into the target's PAGE `units` as the
+    runner's store copy does (`execute_paged_state_copies`); returns it."""
+    import atom.spec_decode.draft_window_state as dws
+
+    spec = ring.model_runner.state_runtime.checkpoint_spec
+    generator = torch.Generator().manual_seed(0)
+    for view in ring.state_entry_views(0):
+        view.copy_(torch.randint(0, 256, view.shape, generator=generator).byte())
+
+    def launch(descriptor, plan):
+        for src, dst, size in descriptor.tolist():
+            ctypes.memmove(dst, src, size)
+
+    original = dws.launch_copy_descriptor
+    dws.launch_copy_descriptor = launch
+    try:
+        ring.execute_paged_state_copies(
+            [
+                SimpleNamespace(
+                    src_slot=0,
+                    unit_ids=tuple(units),
+                    total_bytes=spec.op_bytes,
+                    layout_id=spec.layout_id,
+                    prefix_hash=prefix_hash,
+                )
+            ],
+            [],
+        )
+    finally:
+        dws.launch_copy_descriptor = original
+    return torch.cat([v.clone() for v in ring.state_entry_views(0)])
+
+
+def _scatter_queued(worker, monkeypatch, *, ran=True):
+    """The forward's stream for `worker`'s state loads, and their events."""
+    worker._forward_stream = FakeStream()
+    monkeypatch.setattr(
+        store_tier.StoreStateCodec,
+        "_record_done",
+        staticmethod(lambda _s: QueuedDone(ran)),
+    )
+    return worker._forward_stream
+
+
+def test_a_ring_image_loads_through_a_scatter_queued_on_the_forward_stream(
+    stage_worker, cluster, monkeypatch
+):
+    """The last stage's load as it runs on P: the image gets into a load lane
+    and its scatter is queued on the forward's stream; the ring it writes is
+    the source slot's byte for byte, and no other slot's."""
+    ring, _memory = _ring_stage()
+    _store_image(ring, [4, 7])
+    worker = stage_worker(1, ring, "atomkv1-m31")
+    stream = _scatter_queued(worker, monkeypatch, ran=False)
+    codec = worker._state_tier.codec
+    assert codec.put(0xABC, [4, 7])
+    assert codec.get(0xABC, 2)
+    assert codec._staged.scattered == [stream] and stream.synchronized == 0
+    for got, want in zip(
+        ring.state_entry_views(2), ring.state_entry_views(0), strict=True
+    ):
+        assert torch.equal(got, want)
+    assert not any(view.any() for view in ring.state_entry_views(1))
+    assert codec.queued_scatters() == 1
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_the_image_check_covers_a_store_load(
+    stage_worker, cluster, monkeypatch, corrupt
+):
+    """`ATOM_STATE_IMAGE_VERIFY` sums a ring as the runner stores it; a Store
+    load queued on the forward's stream is compared with those sums behind
+    its scatter, and an image the Store returned changed is counted."""
+    monkeypatch.setenv("ATOM_STATE_IMAGE_VERIFY", "1")
+    ring, _memory = _ring_stage()
+    assert ring._verify
+    _store_image(ring, [4, 7], prefix_hash=0xABC)
+    worker = stage_worker(1, ring, "atomkv1-m31")
+    _scatter_queued(worker, monkeypatch)
+    codec = worker._state_tier.codec
+    assert codec.put(0xABC, [4, 7])
+    if corrupt:
+        objects = cluster.objects[MASTER]
+        image = bytearray(objects[codec.key(0xABC)])
+        image[-1] ^= 0xFF
+        objects[codec.key(0xABC)] = bytes(image)
+    assert codec.get(0xABC, 2)
+    assert ring.loads_verified == 1 and ring.load_mismatches == int(corrupt)
+    # An image this process never summed is counted apart.
+    assert codec.put(0xDEF, [4, 7]) and codec.get(0xDEF, 1)
+    assert ring.loads_verified == 1 and ring.loads_unverified == 1
+
+
+def test_without_the_image_check_a_store_load_is_not_summed(
+    stage_worker, cluster, monkeypatch
+):
+    monkeypatch.delenv("ATOM_STATE_IMAGE_VERIFY", raising=False)
+    ring, _memory = _ring_stage()
+    _store_image(ring, [4, 7], prefix_hash=0xABC)
+    worker = stage_worker(1, ring, "atomkv1-m31")
+    _scatter_queued(worker, monkeypatch)
+    codec = worker._state_tier.codec
+    assert codec.put(0xABC, [4, 7]) and codec.get(0xABC, 2)
+    assert ring.loads_verified == ring.loads_unverified == 0
+
+
+# --- P's saves -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("uncapped", [False, True])
+@pytest.mark.parametrize("env", [None, "4"])
+def test_p_heads_kv_saves_and_its_windows_image_stores(
+    cluster, monkeypatch, env, uncapped
+):
+    """P's PP head as its engine builds it: `multi` over the fabric producer and
+    the Store's scheduler connector, PP2, the window kept on the Store, no early
+    release. The window's image stores take PP2's bound of 4 until the head
+    binds its block manager, then one a state slot (512), unless an operator's
+    OFFLOAD_MAX_PENDING_SAVES=4 holds both at 4. KV saves: one a request in
+    flight, under that same bound of 4, unless ATOM_STORE_UNCAPPED_SAVES lifts
+    it and sends a save every batch, each held until its own report (an
+    operator's 4 then counts saves)."""
+    from atom.kv_transfer.disaggregation.multi import multi_connector
+    from atom.kv_transfer.disaggregation.types import KVConnectorOutput
+
+    monkeypatch.setenv("OFFLOAD_COPY_WORKERS", "1")
+    monkeypatch.setenv("ATOM_STORE_UNCAPPED_SAVES", "1" if uncapped else "0")
+    monkeypatch.delenv("ATOM_STORE_WINDOW_STORES_PER_SLOT", raising=False)
+    if env is None:
+        monkeypatch.delenv("OFFLOAD_MAX_PENDING_SAVES", raising=False)
+    else:
+        monkeypatch.setenv("OFFLOAD_MAX_PENDING_SAVES", env)
+    scheduler = KVConnectorFactory.create_connector(
+        _leaf(_p(), "mooncake_store"), role="scheduler"
+    )
+    fabric = SimpleNamespace(
+        is_offload=False, is_producer=True, cancels_undispatched_loads=False
+    )
+    monkeypatch.setattr(
+        multi_connector,
+        "_build_subconnectors",
+        lambda config, role: [fabric, scheduler],
+    )
+    multi = multi_connector.MultiConnectorScheduler(SimpleNamespace())
+    try:
+        assert isinstance(scheduler, store_tier.MooncakeStoreStateScheduler)
+        assert not scheduler._early_release
+        assert scheduler._overlapping_saves is uncapped
+        kv_cap = None if uncapped and env is None else 4
+        assert scheduler._max_pending_saves == kv_cap
+        engine = object.__new__(Scheduler)
+        engine.kv_connector = multi
+        assert engine._state_store_pending_cap() == 4  # before the bind
+        multi.bind_block_manager(
+            SimpleNamespace(
+                paged_state_checkpoints=SimpleNamespace(
+                    store=SimpleNamespace(
+                        spec=SimpleNamespace(layout_id=JOINT, pipeline_holders=(1,))
+                    )
+                ),
+                state_offload=state_offload.StateOffloadIndex(can_load=True),
+                hash_block_size=BLOCK,
+                state_rebuild=dw.state_rebuild(_p()),
+                num_state_slots=512,
+            )
+        )
+        assert engine._state_store_pending_cap() == (512 if env is None else 4)
+        assert scheduler._max_pending_saves == kv_cap, "KV saves keep their own"
+        # A 3-block prompt prefilled a block a batch.
+        seq = SimpleNamespace(
+            id=7,
+            token_ids=list(range(3 * BLOCK)),
+            num_prompt_tokens=3 * BLOCK,
+            num_cached_tokens=0,
+            block_table=[0, 1, 2],
+            offload_loaded=False,
+            offload_load_failed=False,
+        )
+        scheduler.update_state_after_alloc(seq)
+        sent = []
+        for end in (BLOCK, 2 * BLOCK, 3 * BLOCK):
+            seq.num_cached_tokens = end
+            meta = scheduler.build_connector_meta()
+            sent += [r.save_operation for r in meta.requests]
+        assert len(sent) == (3 if uncapped else 1)
+        assert scheduler._saves_in_flight(str(seq.id)) == sent
+        scheduler.request_finished(seq)
+        for operation in reversed(sent):  # each completes on its own report
+            assert scheduler.should_defer_free(seq)
+            scheduler.process_completions(
+                KVConnectorOutput(finished_saving={operation})
+            )
+        if not uncapped:  # the rest of the prompt goes out once the first reported
+            [rest] = scheduler.build_connector_meta().requests
+            assert rest.save_spec.skip_leading_tokens == BLOCK
+            assert scheduler.should_defer_free(seq)
+            scheduler.process_completions(
+                KVConnectorOutput(finished_saving={rest.save_operation})
+            )
+        assert not scheduler.should_defer_free(seq)
+    finally:
+        scheduler.close()
+
+
+def _p_window_block_manager(slots=8):
+    """P's block manager over a draft window: PAGE checkpoints of the ring,
+    and the state index its Store tier attaches."""
+    spec = PagedStateCheckpointSpec(10, 25, JOINT, image_bytes=25)
+    manager = BlockManager(
+        MockConfig(
+            kv_cache_block_size=4,
+            num_kvcache_blocks=64,
+            enable_prefix_caching=True,
+            pool_entries={"state": slots},
+            state_checkpoint_interval_tokens=-1,
+            state_rebuild=StateRebuild(tokens=48, resume_read_tokens=40),
+        ),
+        state_runtime=StateRuntime(
+            transfer=StateTransfer.copy(spec.layout_id), checkpoint_spec=spec
+        ),
+    )
+    index = state_offload.StateOffloadIndex()
+    manager.state_offload = index
+    manager.paged_state_checkpoints.attach_offload(index)
+    return manager, index
+
+
+def test_a_passes_window_images_all_go_out_at_once_pinned(cluster, monkeypatch):
+    """Every READY image a pass nominates is handed out in that pass, each
+    pinned until its report, with none left waiting for HBM to evict it
+    (as in the P/D fork)."""
+    monkeypatch.delenv("OFFLOAD_MAX_PENDING_SAVES", raising=False)
+    monkeypatch.setenv("OFFLOAD_COPY_WORKERS", "1")
+    manager, index = _p_window_block_manager()
+    store = manager.paged_state_checkpoints.store
+    for h in range(6):
+        assert store.begin_store(1000 + h, src_slot=h) is not None
+    store.complete_inflight()
+    assert len(store.store_backlog) == 6
+    scheduler = store_tier.MooncakeStoreStateScheduler(_leaf(_p(), "mooncake_store"))
+    try:
+        assert scheduler.max_pending_saves == 4  # max(2, 2 x 1) x PP2
+        scheduler.bind_block_manager(manager)
+        engine = object.__new__(Scheduler)
+        engine.kv_connector = scheduler
+        assert engine._state_store_pending_cap() == manager.num_state_slots == 8
+        handed = manager.take_state_stores(engine._state_store_pending_cap())
+        assert sorted(op.prefix_hash for op, _units in handed) == list(
+            range(1000, 1006)
+        )
+        assert not store.store_backlog and index.stores_attempted == 6
+        assert all(
+            store.records[store.lookup(h)].pin_count == 1 for h in range(1000, 1006)
+        )
+        for op, _units in handed:
+            manager.release_state_store_source(op)
+            manager.settle_state_store(op, ok=True)
+        assert not store.has_offload_pins()
+        assert all(index.could_serve(h) for h in range(1000, 1006))
+    finally:
+        scheduler.close()
 
 
 # --- D ------------------------------------------------------------------------

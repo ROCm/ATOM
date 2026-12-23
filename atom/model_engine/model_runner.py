@@ -63,6 +63,7 @@ from atom.kv_transfer.disaggregation import (
 from atom.kv_transfer.disaggregation.base import connector_runs_after_forward
 from atom.kv_transfer.disaggregation.factory import warn_unsized_state_transfer_slots
 from atom.metrics.gpu import GPUForwardMetrics, record_gpu_forward
+from atom.metrics.pp_stage import PPStageMetrics, worker_engine_role
 from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.kv_cache_binding import kv_cache_bindings
@@ -124,6 +125,7 @@ from atom.model_ops.attentions.pool_layout.sub_pool_spec import (
     SubPoolSpec,
     page_entry_bytes,
     plan_pools,
+    state_pool_seqs,
 )
 from atom.model_ops.decode_input_ids import (
     NEW_SEQUENCE,
@@ -184,6 +186,7 @@ from atom.utils.forward_context import (
 )
 from atom.utils.gc_utils import freeze_gc_heap
 from atom.utils.h2d import PublicationOwner, PublicationRegistry, h2d_producer
+from atom.utils.host_wait import wait_event
 from atom.utils.region_graph import ReqGraph, TokenGraph
 from atom.utils.selector import attn_family, get_attn_backend, has_mla_indexer
 from atom.utils.sp_wrapper import SPModelWrapper
@@ -256,6 +259,38 @@ def _draft_lossless(runner):
     """The runner's drafter's armed lossless sampling state, or None."""
     drafter = getattr(runner, "drafter", None)
     return None if drafter is None else drafter.lossless
+
+
+def _defers_pp_last_output(
+    runner, need_logprobs, constraints, spec_decode_metadata, drafter
+) -> bool:
+    """Does a deferring last PP stage's step (`ModelRunner._pp_last_async_out`)
+    return before its sampled ids reach the host (`_defer_pp_last_output`)?
+
+    Only where the output `pp_collect_output` builds is the synchronous one
+    field for field: one id a request and zero counts (no drafts verified,
+    nothing deferred a step), no logprobs, no constraint state, nothing the
+    model settles before its ids leave (`_settle_outputs`), no drafts and no
+    `dspark_ell`. A drafter qualifies only where it writes context K/V alone
+    (`Drafter.context_kv_only`, a P/D producer's DSpark): after sampling it
+    commits the target step, which reads no sampled id, and proposes nothing.
+    One that proposes keeps the synchronous path: `prepare_draft_ids` reads
+    its drafts on the host.
+    """
+    return bool(
+        not need_logprobs
+        and constraints is None
+        and spec_decode_metadata is None
+        and not runner.tokenID_processor.is_deferred_out
+        and getattr(runner, "_settle_outputs", None) is None
+        and (
+            drafter is None
+            or (
+                drafter.context_kv_only
+                and getattr(drafter, "verify_scheduler", None) is None
+            )
+        )
+    )
 
 
 def _needs_id_sync(
@@ -993,6 +1028,39 @@ def _hands_back_dp_vote(method):
     return wrapped
 
 
+def _pp_stage_step(method):
+    """Bracket a forward for `pp_stage_metrics` (a PP stage's TP rank 0)."""
+
+    @wraps(method)
+    def wrapped(self, batch, *args, **kwargs):
+        metrics = getattr(self, "pp_stage_metrics", None)
+        if metrics is None:
+            return method(self, batch, *args, **kwargs)
+        metrics.step_begin(batch)
+        output = method(self, batch, *args, **kwargs)
+        metrics.step_end()
+        return output
+
+    return wrapped
+
+
+def _pp_stage_part(part):
+    """Charge a runner method's wall time to `part` of `pp_stage_metrics`."""
+
+    def decorate(method):
+        @wraps(method)
+        def wrapped(self, *args, **kwargs):
+            metrics = getattr(self, "pp_stage_metrics", None)
+            if metrics is None:
+                return method(self, *args, **kwargs)
+            with metrics.timed(part):
+                return method(self, *args, **kwargs)
+
+        return wrapped
+
+    return decorate
+
+
 def _forward_cpu_groups():
     """The CPU groups of the ranks that run one request's forward together:
     its TP group, then its PCP group, each when it has more than one rank."""
@@ -1003,6 +1071,15 @@ def _forward_cpu_groups():
         for group in (get_tp_group(), get_pcp_group())
         if group.world_size > 1
     )
+
+
+def _stage_gate_poll_us(config) -> int:
+    """How often a PP stage's forward_vars slot gate polls its event, in us
+    (ATOM_GATE_WAIT_POLL_US); 0, `synchronize()`, without PP, whose single
+    slot gates only the previous forward's uploads."""
+    if config.pipeline_parallel_size <= 1:
+        return 0
+    return envs.ATOM_GATE_WAIT_POLL_US
 
 
 def _any_greedy(batch: ScheduledBatch, all_greedy: bool) -> bool:
@@ -1026,9 +1103,14 @@ class ModelRunner:
     # past the target's launch (`prepare_model`).
     verify_head: VerifyHead | None = None
     spec_status_deferred = False
-    # Last PP stage under the IPC boundary: return before the sampled ids
-    # reach the host, once the stage loop asks (`set_pp_async_out`).
+    # Last PP stage whose loop collects its outputs late (the IPC boundary, or
+    # ATOM_PP_LAST_ASYNC_OUT over NCCL): return before the sampled ids reach
+    # the host, once the stage loop asks (`set_pp_async_out`).
     _pp_last_async_out = False
+    # A PP stage's forward_vars slot gate polls its event this often (us)
+    # instead of synchronizing (ATOM_GATE_WAIT_POLL_US, read once at start;
+    # `_gate_staging_reuse`); 0 without PP.
+    _gate_wait_poll_us: int = 0
 
     # Bytes of the paged KV pool a connector allocated outside the torch
     # allocator (`KVConnectorFactory.allocate_kv_pool`), which the allocation
@@ -1297,6 +1379,9 @@ class ModelRunner:
             if isinstance(self.model, StepOverrideModel)
             else None
         )
+        # Read once here, so the gate costs no env read per forward and a
+        # malformed value fails the start.
+        self._gate_wait_poll_us = _stage_gate_poll_us(config)
         self._init_forward_vars_ring()
         self._init_h2d_publication()
         if config.enable_mixed_prefill_decode:
@@ -1322,18 +1407,30 @@ class ModelRunner:
         # Install after initialization warmup, which is not request traffic.
         # Graph capture runs later via RPC and bypasses run_model, so its
         # timing decorator does not run during capture.
+        engine_role = worker_engine_role(config)
+        timing_event = (
+            (lambda: torch.cuda.Event(enable_timing=True))
+            if envs.ATOM_ENABLE_METRICS_DEVICE_TIMER
+            else None
+        )
         self.gpu_forward_metrics = None
-        if envs.ATOM_ENABLE_METRICS_DEVICE_TIMER:
+        if timing_event is not None:
             self.gpu_forward_metrics = GPUForwardMetrics(
-                lambda: torch.cuda.Event(enable_timing=True),
+                timing_event,
                 dp_rank=config.parallel_config.data_parallel_rank,
                 pp_rank=config.parallel_config.pipeline_parallel_rank,
                 tp_rank=self.rank,
-                engine_role=(
-                    ("decode" if config.disagg_is_decode else "prefill")
-                    if config.enable_rapidserve
-                    else "default"
-                ),
+                engine_role=engine_role,
+            )
+        # A PP stage's step time by part, on its TP rank 0; device parts need
+        # the timer. PP runs eager, so no mark lands in a captured graph.
+        self.pp_stage_metrics = None
+        if config.pipeline_parallel_size > 1 and self.rank == 0:
+            self.pp_stage_metrics = PPStageMetrics(
+                config.parallel_config.pipeline_parallel_rank,
+                timing_event,
+                dp_rank=config.parallel_config.data_parallel_rank,
+                engine_role=engine_role,
             )
 
     def _init_dp_argmax_head(self):
@@ -1362,6 +1459,8 @@ class ModelRunner:
     def poll_forward_metrics(self):
         if self.gpu_forward_metrics is not None:
             self.gpu_forward_metrics.poll()
+        if self.pp_stage_metrics is not None:
+            self.pp_stage_metrics.poll()
 
     def _build_and_load_model(
         self, config: Config, model_class: type, device: torch.device
@@ -2156,8 +2255,14 @@ class ModelRunner:
 
         The publication owner uses the existing single-slot or PP slot event,
         then opens one ledger epoch before any producer writes host metadata.
+
+        Under PP the wait polls the slot's event every
+        ``_gate_wait_poll_us`` (ATOM_GATE_WAIT_POLL_US) instead of spinning in
+        ``synchronize()``: the stage's host then prepares the next forward up
+        to one interval after the slot's previous forward finished, while the
+        GPU still runs the forwards queued since.
         """
-        self.h2d_owner.begin()
+        self.h2d_owner.begin(poll_us=self._gate_wait_poll_us)
 
     @_profile_runner_stage
     def _mark_staging_h2d_enqueued(self):
@@ -2557,7 +2662,7 @@ class ModelRunner:
             old_state = self.state_runtime
             try:
                 # Geometry only; the profiler backs a bounded scratch pool.
-                self.pool_plan = plan_pools(specs, total, config.max_num_seqs)
+                self.pool_plan = plan_pools(specs, total, state_pool_seqs(config))
                 self.state_runtime = self._state_runtime_for_plan(self.pool_plan)
                 mixed_peak, mixed_non_torch = profile_mixed_memory(self)
             finally:
@@ -2612,7 +2717,7 @@ class ModelRunner:
         # publishes the counts, then every consumer looks up the class it
         # declared itself.
         try:
-            plan = plan_pools(specs, available_for_kv, config.max_num_seqs)
+            plan = plan_pools(specs, available_for_kv, state_pool_seqs(config))
         except InsufficientPoolBudget as exc:
             # Minimum gpu_memory_utilization that makes the budget just cover the
             # per-request pools. Rounded UP to the next 0.01 so the printed value
@@ -3010,20 +3115,19 @@ class ModelRunner:
             # counts in its own page, and the transfer protocol addresses
             # ``req.block_ids``, which are the scheduler's.
             transfer_tensors.set_block_count(num_kvcache_blocks)
-        state_transfer = self.state_builder.state_transfer()
-        if (
-            self._kv_pool_memory().shares_blocks
-            and not state_transfer.replays
-            # No per-request state to hand over (MiniMax-M3's paged KV and
-            # index cache): another rank's PAGE block is the whole hit.
-            and state_transfer.kind != "none"
-        ):
-            # Another rank's block carries PAGE only; without bounded replay a
-            # hit would need a STATE checkpoint it lacks.
-            raise NotImplementedError(
-                "a pool shared across ranks needs encoder SWA bounded "
-                "replay (--enable-encoder-swa-bounded-replay)"
-            )
+        from atom.model_engine.kv_block_pool import shared_pool_state_refusal
+
+        # Another rank's block carries PAGE only: a state that is neither
+        # nothing to hand over (MiniMax-M3's paged KV and index cache), nor
+        # replayed, nor a draft window whose every hit is gated on an image
+        # this rank holds would resume over a block without its state.
+        refusal = shared_pool_state_refusal(
+            self._kv_pool_memory(),
+            self.state_builder.state_transfer(),
+            self.state_builder,
+        )
+        if refusal is not None:
+            raise NotImplementedError(refusal)
         if pool.numel():
             # A backend that moves blocks itself has to know where a block's
             # bytes are; the PAGE regions are that, in the scheduler's ids.
@@ -3970,11 +4074,15 @@ class ModelRunner:
 
                 pp_group = get_pp_group()
                 pp_enabled = pp_group.world_size > 1
+                pp_metrics = None
                 if pp_enabled:
                     self._setup_pp_shared_indexer()
+                    pp_metrics = getattr(self, "pp_stage_metrics", None)
 
                 intermediate_tensors = recv_aux = None
                 if pp_enabled and not pp_group.is_first_rank:
+                    if pp_metrics is not None:
+                        pp_metrics.recv_begin()
                     if self._pp_ipc:
                         # Its aux block (if any) is filled by `_finish_pp_aux`.
                         intermediate_tensors, recv_aux = self._pp_ipc_receiver().recv()
@@ -3999,6 +4107,8 @@ class ModelRunner:
                         self.pp_aux_relay.absorb(recv_aux, self.drafter)
 
                 # Time only the chunk computation between PP receive and send.
+                if pp_metrics is not None:
+                    pp_metrics.forward_begin()
                 chunk_sample = self._dynamic_chunking.start_sample(batch)
                 if pp_enabled:
                     model_output = self.model(
@@ -4014,6 +4124,8 @@ class ModelRunner:
                         input_ids, positions, inputs_embeds=inputs_embeds
                     )
                 self._dynamic_chunking.finish_sample(chunk_sample)
+                if pp_metrics is not None:
+                    pp_metrics.forward_end()
                 if envs.ATOM_STEP_MEM_LOG:
                     free, _ = torch.cuda.mem_get_info()
                     stats = torch.cuda.memory_stats()
@@ -4045,6 +4157,8 @@ class ModelRunner:
                     # The forward's own outputs go straight into the next
                     # stage's ring: nothing is cloned.
                     self._pp_ipc_sender().send(model_output, aux)
+                    if pp_metrics is not None:
+                        pp_metrics.send_end()
                     hidden_states = None
                 elif pp_enabled and not pp_group.is_last_rank:
                     # GLM-5.2 IndexShare: carry top-k for next rank's shared layers.
@@ -4071,6 +4185,8 @@ class ModelRunner:
                     self._pp_pending_send = async_send_intermediate_tensors(
                         model_output
                     )
+                    if pp_metrics is not None:
+                        pp_metrics.send_end()
                     hidden_states = None
                 elif self._is_pure_middle_chunk(batch):
                     if _pcp_tbo_balanced:
@@ -4614,13 +4730,16 @@ class ModelRunner:
         self.forward_done_event.record(
             None if self._served is None else self._served.output_stream
         )
-        if (
-            self._pp_last_async_out
-            and not need_logprobs
-            and constraints is None
-            and not hasattr(self, "drafter")
+        drafter = getattr(self, "drafter", None)
+        if self._pp_last_async_out and _defers_pp_last_output(
+            self, need_logprobs, constraints, spec_decode_metadata, drafter
         ):
-            return self._defer_pp_last_output(batch, sampled_tokens)
+            pending = self._defer_pp_last_output(batch, sampled_tokens)
+            if drafter is not None:
+                # What `_draft_or_commit` runs for a context-only drafter: the
+                # target step's commit, which reads no sampled id; no drafts.
+                self._commit_target_step(batch, anchors)
+            return pending
         # The ids about to leave must belong to a step the model still stands behind (a step that timed out raises here).
         if self._settle_outputs is not None:
             self._settle_outputs(self.tokenID_processor.is_deferred_out)
@@ -4691,7 +4810,6 @@ class ModelRunner:
         # ordering ambiguity). The worker already fired this map in propose() via
         # verify_scheduler.record_ell(batch.req_ids).
         dspark_ell = None
-        drafter = getattr(self, "drafter", None)
         verify_scheduler = getattr(drafter, "verify_scheduler", None)
         if verify_scheduler is not None:
             dspark_ell = verify_scheduler.ell_nonblocking()
@@ -4726,9 +4844,16 @@ class ModelRunner:
         return True
 
     def pp_collect_output(self) -> ScheduledBatchOutput:
-        """The oldest deferred last-stage output, once its copy has landed."""
+        """The oldest deferred last-stage output, once its copy has landed.
+
+        On the last stage's forward thread, by RPC from its loop: usually
+        after the next forward is launched, but on an idle or held loop with
+        nothing launched behind it, its wait is the batch's report time. A
+        sleeping poll under ATOM_HOST_WAIT_POLL_US (`wait_event`)."""
         req_ids, cpu, done, errors = self._pp_pending_out.pop(0)
-        done.synchronize()
+        metrics = getattr(self, "pp_stage_metrics", None)
+        with metrics.timed("out_wait") if metrics is not None else nullcontext():
+            wait_event(done)
         bs = len(req_ids)
         return ScheduledBatchOutput(
             req_ids=req_ids,
@@ -4755,7 +4880,13 @@ class ModelRunner:
         if memory is None or not memory.shares_blocks:
             raise RuntimeError("no resident shared KV pool to report progress for")
         with torch.cuda.device(self.device):
-            stamp = memory.writes_issued()
+            # A part capping its reports at the head's stamps (pipeline
+            # progress fenced) reports this one: every batch before it has
+            # been issued here, the metadata channel being in order.
+            if getattr(memory, "caps_progress", False):
+                stamp = memory.writes_issued(cap=applied_stamp)
+            else:
+                stamp = memory.writes_issued()
         if stamp is None or stamp < applied_stamp:
             raise RuntimeError("KV pool event did not cover the applied metadata")
         # The event is queued; the reporter still waits for it before Commit.
@@ -4763,8 +4894,13 @@ class ModelRunner:
 
     def _record_kv_cache_ready(self, batch: ScheduledBatch) -> None:
         """Publish completed chunk snapshots and the legacy final-ready event."""
-        # Before the early return: decodes write the pool too.
-        self._kv_pool_memory().writes_issued()
+        # Before the early return: decodes write the pool too. Capped at the
+        # head's stamp where the scheduler fences pipeline progress.
+        cap = getattr(batch, "pool_progress_stamp", None)
+        if cap is None:
+            self._kv_pool_memory().writes_issued()
+        else:
+            self._kv_pool_memory().writes_issued(cap=cap)
         if batch.total_seqs_num_prefill <= 0:
             return
         connector = get_kvconnector()
@@ -4884,6 +5020,7 @@ class ModelRunner:
     @_profile_runner_stage
     @torch.inference_mode()
     @with_eplb_forward_monitor
+    @_pp_stage_step
     def forward(self, batch: ScheduledBatch) -> ScheduledBatchOutput:
         # Make this forward's staging buffers safe to overwrite before
         # prepare_inputs writes them: rotate to a free slot if there is a ring,
@@ -5201,6 +5338,7 @@ class ModelRunner:
         # None under enforce_eager: nothing was recorded.
         return self.req_graph
 
+    @_pp_stage_part("connector")
     @torch.inference_mode()
     def process_kvconnector_output(self, connector_meta_output):
         """Dispatch KV connector metadata to initiate async KV loading. A P/D
@@ -5210,6 +5348,7 @@ class ModelRunner:
             if connector is not None:
                 connector.start_load_kv(connector_meta_output)
 
+    @_pp_stage_part("connector")
     @torch.inference_mode()
     def _process_kvconnector_output_relocating(self, connector_meta_output):
         """`process_kvconnector_output` for a producer with state transfer slots

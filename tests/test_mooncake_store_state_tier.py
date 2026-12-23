@@ -10,6 +10,7 @@ of `test_mooncake_store_offload`, and the state gather as a CPU copy."""
 
 from __future__ import annotations
 
+import logging
 import sys
 import threading
 import time
@@ -24,13 +25,18 @@ from test_mooncake_store_offload import (  # noqa: F401  # fixtures
     CHUNK_BYTES,
     MASTER,
     METADATA,
+    PAGE_CHUNK_BYTES,
     SLOT,
     FakeGPUConnector,
+    FakeInPlaceCodec,
+    FakeStream,
     _completed_match,
     _config,
     _extra,
     _key,
     _load_req,
+    _page_pattern,
+    _save_req,
     _seq,
     aiter_arch,
     cluster,
@@ -69,7 +75,9 @@ from atom.kv_transfer.offload.mooncake_store.layouts import (
 )
 from atom.kv_transfer.offload.mooncake_store.pool import TransferSlotPool
 from atom.model_engine import state_offload
+from atom.model_engine.per_request_state import StateRebuild
 from atom.model_engine.prefix_hash import chained_block_hashes
+from atom.model_engine.scheduler import Scheduler
 
 UNIT = 24  # bytes of one PAGE unit
 UNITS = 8
@@ -102,6 +110,44 @@ class CpuStaged:
             n = s.numel() * s.element_size()
             s.reshape(-1).view(torch.uint8).copy_(src.tensor[offset : offset + n])
             offset += n
+
+    def scatter_on(self, src, segments, stream):
+        """The queued scatter, run at once; records the stream it was given."""
+        self.scattered = getattr(self, "scattered", []) + [stream]
+        self.unpack(SimpleNamespace(tensor=src), segments)
+        return ("owner",)
+
+
+class QueuedDone:
+    """The event behind a scatter queued on the forward's stream: `ran` says
+    whether the device got to it; every look is counted."""
+
+    def __init__(self, ran: bool) -> None:
+        self.ran, self.queries, self.waited = ran, 0, 0
+
+    def query(self):
+        self.queries += 1
+        return self.ran
+
+    def synchronize(self):
+        self.waited += 1
+        self.ran = True
+
+
+def _queue_on_forward_stream(worker, monkeypatch, *, ran=True):
+    """Give `worker` a forward stream for its state loads' scatters, and fake
+    events behind them (`worker.dones`, each made `ran`)."""
+    worker._forward_stream = FakeStream()
+    worker.dones = []
+
+    def record_done(_stream):
+        worker.dones.append(QueuedDone(ran))
+        return worker.dones[-1]
+
+    monkeypatch.setattr(
+        store_k3.StoreStateCodec, "_record_done", staticmethod(record_done)
+    )
+    return worker._forward_stream
 
 
 class Backend:
@@ -186,22 +232,75 @@ def test_the_store_classes_resolve_to_k3_for_a_k3_model(cluster, role):
         c.close()
 
 
-def test_the_k3_scheduler_hosts_the_state_face_and_both_save_gates(cluster):
-    scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config())
+@pytest.mark.parametrize("uncapped", [False, True])
+@pytest.mark.parametrize("cap", [None, 2])
+def test_the_k3_scheduler_hosts_the_state_face_and_both_save_gates(
+    cluster, monkeypatch, cap, uncapped
+):
+    """Early loads (`test_mooncake_store_coherent_state`), no early release:
+    KV saves take the state stores' bound (2 here), lifted only under
+    ATOM_STORE_UNCAPPED_SAVES with no cap set; stall and pause hold."""
+    monkeypatch.delenv("OFFLOAD_MAX_PENDING_SAVES", raising=False)
+    monkeypatch.setenv("ATOM_STORE_UNCAPPED_SAVES", "1" if uncapped else "0")
+    extra = _extra() if cap is None else {**_extra(), "max_pending_saves": cap}
+    scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config(extra=extra))
     try:
         assert isinstance(scheduler, StateOffloadFace)
         assert scheduler.has_state_tier
-        assert not scheduler.supports_early_load
-        assert scheduler._max_pending_saves >= 1
+        assert scheduler.supports_early_load
+        assert not scheduler._supports_early_block_release
+        assert not scheduler._early_release
+        assert scheduler._overlapping_saves is uncapped
+        want = None if uncapped and cap is None else (cap or 2)
+        assert scheduler._max_pending_saves == want
+        assert scheduler.max_pending_saves == (cap or 2)
+        scheduler._save_inflight = dict.fromkeys(map(str, range(want or 64)))
+        assert scheduler._may_emit_save() is (want is None)
+        scheduler._save_inflight = {}
         assert scheduler._may_emit_save()
         # The Store's back-off after a failed save still holds saves.
         scheduler._saves_paused_until = float("inf")
         assert not scheduler._may_emit_save()
         scheduler._saves_paused_until = 0.0
-        scheduler._save_inflight = dict.fromkeys(
-            map(str, range(scheduler._max_pending_saves))
-        )
+        scheduler._save_stalled = True
         assert not scheduler._may_emit_save()
+    finally:
+        scheduler.close()
+
+
+@pytest.mark.parametrize("uncapped", [False, True])
+@pytest.mark.parametrize("cap", [None, 4])
+def test_every_finished_request_sends_its_save_unless_capped(
+    cluster, monkeypatch, cap, uncapped
+):
+    """At PP8 20 finished requests are held whether or not their save went out.
+    Under ATOM_STORE_UNCAPPED_SAVES all 20 go out at once unless an operator
+    caps them; off, the state stores' bound of 16 caps them."""
+    monkeypatch.delenv("OFFLOAD_MAX_PENDING_SAVES", raising=False)
+    monkeypatch.setenv("OFFLOAD_COPY_WORKERS", "1")
+    monkeypatch.setenv("ATOM_STORE_UNCAPPED_SAVES", "1" if uncapped else "0")
+    extra = _extra() if cap is None else {**_extra(), "max_pending_saves": cap}
+    scheduler = store_k3.MooncakeStoreStateScheduler(
+        _k3_config("kv_producer", pp=8, extra=extra)
+    )
+    try:
+        seqs = [_seq(100 + i, 16) for i in range(20)]
+        for seq in seqs:
+            scheduler.update_state_after_alloc(seq)
+            seq.num_cached_tokens = 16
+            scheduler.request_finished(seq)
+        sent = cap or (20 if uncapped else 16)
+        saves = [r for r in scheduler.build_connector_meta().requests if r.save_spec]
+        assert sorted(r.req_id for r in saves) == [s.id for s in seqs[:sent]]
+        counters = scheduler.__dict__.get("_perf_counters", {})
+        assert counters.get("save_cap_block_steps", 0) == (0 if sent == 20 else 1)
+        # One save per request in flight; sent or not, each request holds its blocks.
+        assert not scheduler.build_connector_meta().requests
+        assert all(scheduler.should_defer_free(seq) for seq in seqs)
+        # The state leg keeps its bound.
+        engine = object.__new__(Scheduler)
+        engine.kv_connector = scheduler
+        assert engine._state_store_pending_cap() == (cap or 16)
     finally:
         scheduler.close()
 
@@ -264,7 +363,10 @@ def test_state_keys_are_per_worker_and_groups_per_checkpoint():
 
 
 def _bind_state(scheduler, *, can_load=True, holders=()):
-    """Bind `scheduler` to an engine with copy checkpoints and a state index."""
+    """Bind `scheduler` to an engine with copy checkpoints and a state index.
+
+    K3's: no draft window (`state_rebuild`, which a real `BlockManager` always
+    sets, None here), so the state stores keep the save bound."""
     index = state_offload.StateOffloadIndex(can_load=can_load)
     spec = SimpleNamespace(layout_id=LAYOUT_ID, pipeline_holders=holders)
     coordinator = SimpleNamespace(store=SimpleNamespace(spec=spec))
@@ -273,6 +375,8 @@ def _bind_state(scheduler, *, can_load=True, holders=()):
             paged_state_checkpoints=coordinator,
             state_offload=index,
             hash_block_size=BLOCK,
+            state_rebuild=None,
+            num_state_slots=0,
         )
     )
     return index
@@ -322,6 +426,88 @@ def test_an_image_is_found_in_the_kv_lookups_rpc(cluster, k3_worker):
         scheduler.close()
 
 
+def _exists_calls(cluster) -> list[list[str]]:
+    return [c[1] for st in cluster.stores for c in st.calls if c[0] == "exists"]
+
+
+def test_a_joint_loads_renewal_asks_for_its_state_image(cluster):
+    """In the RPC that renews its KV chunks: the image's lease runs from right
+    before the load too, not from its lookup's."""
+    scheduler = store_k3.MooncakeStoreStateScheduler(
+        _k3_config(offload_min_load_tokens=0)
+    )
+    try:
+        _bind_state(scheduler)
+        backend = scheduler._lookup_client.backend
+        probe = backend.image_probe
+        seq = _seq(1, 40, num_tokens=40, cache_seed=-1)
+        seq.offload_joint = SimpleNamespace(load_hash=123)
+        kv = keys.chunk_keys(
+            scheduler._namespace, 0, 1, prompt_chunk_hashes(seq, CHUNK), 0, 5
+        )
+        image = probe.image_keys(123)
+        assert image == [
+            store_k3.state_key_prefixes(scheduler._namespace, 0, 1, LAYOUT_ID)[0]
+            + f"/{123:016x}"
+        ]
+        objects = cluster.objects.setdefault(MASTER, {})
+        objects.update(dict.fromkeys(kv + image, b"x"))
+        assert scheduler._renew_before_load(seq, "1", 0, 40)
+        assert _exists_calls(cluster) == [[keys.STORE_TAINT_KEY, *kv, *image]]
+        assert backend.renewed_images == 1 and backend.renew_images_lost == 0
+        assert scheduler._perf_counters["renew_joint"] == 1
+        # The image evicted since its lookup: counted, and the load still goes
+        # out (the engine parked the request; only a report wakes it). Its
+        # state get fails and the joint park fails the pair.
+        for key in image:
+            del objects[key]
+        assert scheduler._renew_before_load(seq, "1", 0, 40)
+        assert backend.renewed_images == 2 and backend.renew_images_lost == 1
+    finally:
+        scheduler.close()
+
+
+def test_a_kv_only_loads_renewal_asks_for_no_image(cluster):
+    scheduler = store_k3.MooncakeStoreStateScheduler(
+        _k3_config(offload_min_load_tokens=0)
+    )
+    try:
+        _bind_state(scheduler)
+        seq = _seq(1, 40, num_tokens=40, cache_seed=-1)
+        seq.offload_joint = SimpleNamespace(load_hash=-1)
+        kv = keys.chunk_keys(
+            scheduler._namespace, 0, 1, prompt_chunk_hashes(seq, CHUNK), 0, 5
+        )
+        assert scheduler._renew_before_load(seq, "1", 0, 40)
+        assert _exists_calls(cluster) == [[keys.STORE_TAINT_KEY, *kv]]
+        assert scheduler._lookup_client.backend.renewed_images == 0
+        assert "renew_joint" not in vars(scheduler).get("_perf_counters", {})
+    finally:
+        scheduler.close()
+
+
+def test_an_unanswered_image_is_not_counted_lost(cluster):
+    """A pool that fails the renewal says nothing about the image."""
+    scheduler = store_k3.MooncakeStoreStateScheduler(
+        _k3_config(offload_min_load_tokens=0)
+    )
+    try:
+        _bind_state(scheduler)
+        backend = scheduler._lookup_client.backend
+        seq = _seq(1, 40, num_tokens=40, cache_seed=-1)
+        seq.offload_joint = SimpleNamespace(load_hash=123)
+        assert scheduler._renew_before_load(seq, "1", 0, 40)  # opens the pool
+        store = cluster.stores[-1]
+        store.raise_on = "exists"
+        for pool in backend._pools:
+            pool.paused_until = 0.0
+        assert scheduler._renew_before_load(seq, "1", 0, 40)
+        assert backend.renew_images_lost == 1  # the first: nothing was stored
+        assert backend.renewed_images == 1
+    finally:
+        scheduler.close()
+
+
 def test_an_engine_that_cannot_load_asks_for_no_image(cluster):
     scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config())
     try:
@@ -359,6 +545,75 @@ def test_under_pp_only_the_stages_holding_state_are_asked(cluster):
         scheduler.close()
 
 
+# --- the window's stores -------------------------------------------------------
+
+WINDOW = StateRebuild(tokens=48, resume_read_tokens=40)
+
+
+@pytest.mark.parametrize(
+    "rebuild, can_store, can_load, set_cap, env_cap, slots, per_slot, want",
+    [
+        (WINDOW, True, True, None, None, 160, "1", 160),  # one per state slot
+        (WINDOW, True, True, None, None, 160, None, 160),  # on by default
+        (WINDOW, True, False, None, None, 160, "1", 160),  # a store-only producer
+        (WINDOW, True, True, None, None, 4, "1", 16),  # never below the PP bound
+        (None, True, True, None, None, 160, "1", 16),  # K3 keeps the save bound
+        (WINDOW, False, True, None, None, 160, "1", 16),  # a load-only engine
+        (WINDOW, True, True, 4, None, 160, "1", 4),  # a set bound taken as given
+        (WINDOW, True, True, None, 8, 160, "1", 8),
+        (WINDOW, True, True, None, None, 160, "0", 16),  # switched off
+    ],
+)
+def test_a_window_state_stores_at_least_one_image_in_flight_per_state_slot(
+    cluster,
+    monkeypatch,
+    rebuild,
+    can_store,
+    can_load,
+    set_cap,
+    env_cap,
+    slots,
+    per_slot,
+    want,
+):
+    """A window image stays pinned from its hand-out until the last stage
+    gathered it, a pipeline round trip later (ATOM_STORE_WINDOW_STORES_PER_SLOT)."""
+    monkeypatch.setenv("OFFLOAD_COPY_WORKERS", "1")
+    if per_slot is None:
+        monkeypatch.delenv("ATOM_STORE_WINDOW_STORES_PER_SLOT", raising=False)
+    else:
+        monkeypatch.setenv("ATOM_STORE_WINDOW_STORES_PER_SLOT", per_slot)
+    if env_cap is None:
+        monkeypatch.delenv("OFFLOAD_MAX_PENDING_SAVES", raising=False)
+    else:
+        monkeypatch.setenv("OFFLOAD_MAX_PENDING_SAVES", str(env_cap))
+    extra = _extra() if set_cap is None else {**_extra(), "max_pending_saves": set_cap}
+    scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config(pp=8, extra=extra))
+    try:
+        kv_cap = scheduler._max_pending_saves
+        spec = SimpleNamespace(layout_id=LAYOUT_ID, pipeline_holders=())
+        scheduler.bind_block_manager(
+            SimpleNamespace(
+                paged_state_checkpoints=SimpleNamespace(
+                    store=SimpleNamespace(spec=spec)
+                ),
+                state_offload=state_offload.StateOffloadIndex(
+                    can_store=can_store, can_load=can_load
+                ),
+                hash_block_size=BLOCK,
+                state_rebuild=rebuild,
+                num_state_slots=slots,
+            )
+        )
+        assert scheduler.max_pending_saves == want
+        assert scheduler._max_pending_saves == kv_cap, "KV saves keep their bound"
+        engine = object.__new__(Scheduler)
+        engine.kv_connector = scheduler
+        assert engine._state_store_pending_cap() == want
+    finally:
+        scheduler.close()
+
+
 # --- the codec over the Store --------------------------------------------------
 
 
@@ -381,6 +636,7 @@ def test_a_checkpoint_round_trips_through_the_store(k3_worker):
     assert torch.equal(backend.slots[3, 1], backend.units[2])
     assert not codec.get(0xABD, 2)  # a miss
     assert codec._free.qsize() == store_k3.STATE_LANES
+    assert codec._load_free.qsize() == store_k3.STATE_LOAD_LANES
 
     # Stored once: a second store finds it and only releases its source.
     puts = sum(1 for call in store.calls if call[0] == "put")
@@ -391,8 +647,14 @@ def test_a_checkpoint_round_trips_through_the_store(k3_worker):
 
 def test_the_tier_unregisters_its_lanes_at_close(k3_worker):
     worker, _backend, store = k3_worker()
-    lanes = worker._state_tier.codec._lanes.data_ptr()
-    assert store.registered.get(lanes) == store_k3.STATE_LANES * 2 * UNIT
+    codec = worker._state_tier.codec
+    lanes = codec._lanes.data_ptr()
+    # A store lane and the load lanes, each on an aligned stride.
+    n = store_k3.STATE_LANES + store_k3.STATE_LOAD_LANES
+    assert store.registered.get(lanes) == n * store_k3._LANE_ALIGN
+    # Every lane as aligned as the allocation's base (512 B from the device's
+    # caching allocator): one build of each kernel serves them all.
+    assert (codec._lane(n - 1).data_ptr() - lanes) % store_k3._LANE_ALIGN == 0
     worker.close()
     assert ("unregister", lanes) in store.calls
 
@@ -443,7 +705,8 @@ def test_a_raising_get_retires_only_its_lane(k3_worker):
     store.raise_on = "get"
     with pytest.raises(RuntimeError, match="get blew up"):
         codec.get(1, 0)
-    assert codec._free.qsize() == store_k3.STATE_LANES - 1
+    assert codec._load_free.qsize() == store_k3.STATE_LOAD_LANES - 1
+    assert codec._free.qsize() == store_k3.STATE_LANES  # stores keep theirs
     assert worker._store_distrusted is None
 
 
@@ -470,6 +733,8 @@ def test_a_load_from_a_marked_store_is_refused_before_and_after_its_get(
     store.batch_get_into = get_then_mark
     assert not codec.get(1, 0)
     assert codec._free.qsize() == store_k3.STATE_LANES
+    assert codec._load_free.qsize() == store_k3.STATE_LOAD_LANES
+    assert not _backend.slots[0].any()  # nothing it read reached the slot
 
 
 def test_a_transfer_waits_for_a_lane_then_fails(k3_worker, monkeypatch):
@@ -610,11 +875,447 @@ def test_with_every_lane_retired_nothing_waits_for_one(k3_worker, monkeypatch):
     monkeypatch.setattr(store_k3, "LANE_WAIT_S", 3600.0)
     for _ in range(store_k3.STATE_LANES):
         codec._retire(codec._take_lane(), "test")
+    for _ in range(store_k3.STATE_LOAD_LANES):
+        codec._retire(codec._load_free.get_nowait(), "test")
     released = []
     calls = len(store.calls)
     assert not codec.put(1, [0, 1], on_source_released=lambda: released.append(1))
     assert not codec.get(1, 0)
     assert released == [1] and len(store.calls) == calls
+
+
+# --- a load's scatter, queued on the forward's stream --------------------------
+
+
+def test_a_load_queues_its_scatter_and_waits_on_no_device_work(k3_worker, monkeypatch):
+    """On the forward's stream behind the forwards queued there, reported at
+    once: on a production PP producer each load waited seconds on a side stream."""
+    worker, backend, _store = k3_worker()
+    stream = _queue_on_forward_stream(worker, monkeypatch, ran=False)
+    tier = worker._state_tier
+    codec = tier.codec
+    assert codec.put(0xABC, [5, 2])
+    tier.submit_load("r1", 0xABC, 3)
+    tier.drain()
+    assert tier.get_finished() == ({"r1"}, set())
+    assert codec._staged.scattered == [stream]
+    assert torch.equal(backend.slots[3, 0], backend.units[5])
+    assert torch.equal(backend.slots[3, 1], backend.units[2])
+    [done] = worker.dones
+    assert stream.synchronized == 0 and done.waited == 0
+    assert codec.queued_scatters() == 1
+    assert codec._load_free.qsize() == store_k3.STATE_LOAD_LANES - 1
+    # Its lane comes back once the scatter is seen to have run.
+    codec._release_ran_scatters()
+    assert codec.queued_scatters() == 1
+    done.ran = True
+    codec._release_ran_scatters()
+    assert codec.queued_scatters() == 0
+    assert codec._load_free.qsize() == store_k3.STATE_LOAD_LANES
+
+
+def test_loads_fill_the_lanes_then_wait_for_the_oldest_scatter(k3_worker, monkeypatch):
+    """A load with no lane free polls the oldest queued scatter's event: no
+    device wait, and it goes on as soon as that one ran."""
+    worker, backend, _store = k3_worker()
+    _queue_on_forward_stream(worker, monkeypatch, ran=False)
+    codec = worker._state_tier.codec
+    assert codec.put(1, [5, 2]) and codec.put(2, [3, 4])
+    for slot in range(store_k3.STATE_LOAD_LANES):
+        assert codec.get(1, slot)
+    assert codec.queued_scatters() == store_k3.STATE_LOAD_LANES
+    oldest = worker.dones[0]
+    threading.Timer(0.05, setattr, (oldest, "ran", True)).start()
+    started = time.monotonic()
+    assert codec.get(2, 1)
+    assert time.monotonic() - started >= 0.04
+    assert oldest.queries > 1 and oldest.waited == 0
+    assert torch.equal(backend.slots[1, 0], backend.units[3])
+    assert codec.queued_scatters() == store_k3.STATE_LOAD_LANES
+
+
+def test_a_load_with_no_lane_in_time_fails_and_says_so(k3_worker, monkeypatch, caplog):
+    worker, _backend, store = k3_worker()
+    _queue_on_forward_stream(worker, monkeypatch, ran=False)
+    codec = worker._state_tier.codec
+    assert codec.put(1, [5, 2])
+    for slot in range(store_k3.STATE_LOAD_LANES):
+        assert codec.get(1, slot)
+    monkeypatch.setattr(store_k3, "LANE_WAIT_S", 0.0)
+    gets = sum(1 for call in store.calls if call[0] == "get")
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        assert not codec.get(1, 0)
+    assert "a state image load failed (lane_timeout" in caplog.text
+    assert sum(1 for call in store.calls if call[0] == "get") == gets
+    assert codec.queued_scatters() == store_k3.STATE_LOAD_LANES
+
+
+def test_a_raising_scatter_fails_the_load_and_frees_its_lane(
+    k3_worker, monkeypatch, caplog
+):
+    worker, _backend, _store = k3_worker()
+    _queue_on_forward_stream(worker, monkeypatch)
+    tier = worker._state_tier
+    codec = tier.codec
+    assert codec.put(1, [5, 2])
+
+    def raising(*_args):
+        raise RuntimeError("scatter blew up")
+
+    codec._staged.scatter_on = raising
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        tier.submit_load("r1", 1, 0)
+        tier.drain()
+    assert tier.get_finished() == (set(), {"r1"})
+    assert "load of hash 1 failed" in caplog.text
+    assert codec.queued_scatters() == 0
+    assert codec._load_free.qsize() == store_k3.STATE_LOAD_LANES
+
+
+def test_a_mark_placed_during_the_get_scatters_nothing(
+    k3_worker, cluster, monkeypatch, caplog
+):
+    worker, backend, store = k3_worker()
+    _queue_on_forward_stream(worker, monkeypatch)
+    codec = worker._state_tier.codec
+    assert codec.put(1, [0, 1])
+    real_get = store.batch_get_into
+
+    def get_then_mark(*args):
+        codes = real_get(*args)
+        cluster.objects[MASTER][keys.STORE_TAINT_KEY] = b""
+        return codes
+
+    store.batch_get_into = get_then_mark
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        assert not codec.get(1, 2)
+    # Said, with the worker's own reason.
+    assert "a state image load failed (store_distrusted" in caplog.text
+    assert worker._store_distrusted in caplog.text
+    assert not getattr(codec._staged, "scattered", [])
+    assert not backend.slots[2].any()
+    assert codec._load_free.qsize() == store_k3.STATE_LOAD_LANES
+
+
+def test_a_load_past_its_deadline_after_the_get_scatters_nothing(
+    k3_worker, monkeypatch
+):
+    worker, backend, _store = k3_worker()
+    _queue_on_forward_stream(worker, monkeypatch)
+    codec = worker._state_tier.codec
+    assert codec.put(77, [3, 4])
+    get = codec._client.get
+
+    def slow_get(*args, **kwargs):
+        time.sleep(0.2)
+        return get(*args, **kwargs)
+
+    monkeypatch.setattr(codec._client, "get", slow_get)
+    assert not codec.get(77, 1, deadline=time.monotonic() + 0.05)
+    assert not getattr(codec._staged, "scattered", [])
+    assert not backend.slots[1].any()
+    assert codec.queued_scatters() == 0
+    assert codec._load_free.qsize() == store_k3.STATE_LOAD_LANES
+
+
+def test_a_retired_store_lane_leaves_another_for_the_images(k3_worker):
+    """A put that gave up with RDMA possibly posted retires its lane for good:
+    with a spare, stores go on (with one lane, none would be stored again)."""
+    worker, _backend, _store = k3_worker()
+    codec = worker._state_tier.codec
+    assert store_k3.STATE_LANES >= 2
+    codec._retire(codec._take_lane(), "a put gave up")
+    assert not codec._exhausted()
+    assert codec.put(0xA1, [3, 4])
+    assert codec.get(0xA1, 1)
+
+
+def test_a_load_past_its_deadline_after_the_taint_look_scatters_nothing(
+    k3_worker, monkeypatch
+):
+    """The look at the taint mark is a call to the Store's master, after the
+    deadline check that follows the get: a deadline passed during that call
+    still writes nothing into the slot."""
+    worker, backend, _store = k3_worker()
+    _queue_on_forward_stream(worker, monkeypatch)
+    codec = worker._state_tier.codec
+    assert codec.put(78, [3, 4])
+    refusal = codec._refusal
+    looks = []
+
+    def slow_refusal():
+        looks.append(1)
+        if len(looks) == 2:  # the look after the get
+            time.sleep(0.2)
+        return refusal()
+
+    monkeypatch.setattr(codec, "_refusal", slow_refusal)
+    assert not codec.get(78, 1, deadline=time.monotonic() + 0.1)
+    assert len(looks) == 2
+    assert not getattr(codec._staged, "scattered", [])
+    assert not backend.slots[1].any()
+    assert codec._load_free.qsize() == store_k3.STATE_LOAD_LANES
+
+
+def test_a_load_times_its_lane_wait_apart_from_its_get(k3_worker, monkeypatch):
+    """`last_load_ms`: on the hip Store a get of the worker's own segment waits
+    for the forwards queued on the device, which a lane wait does not explain."""
+    worker, _backend, _store = k3_worker()
+    _queue_on_forward_stream(worker, monkeypatch)
+    codec = worker._state_tier.codec
+    assert codec.last_load_ms() is None
+    assert codec.put(79, [3, 4])
+    get = codec._client.get
+
+    def slow_get(*args, **kwargs):
+        time.sleep(0.05)
+        return get(*args, **kwargs)
+
+    monkeypatch.setattr(codec._client, "get", slow_get)
+    assert codec.get(79, 1)
+    lane_ms, get_ms = codec.last_load_ms()
+    assert get_ms >= 45 and lane_ms < get_ms
+    # Per load thread.
+    other = []
+    thread = threading.Thread(target=lambda: other.append(codec.last_load_ms()))
+    thread.start()
+    thread.join()
+    assert other == [None]
+
+
+def test_a_get_that_finds_no_image_fails_and_says_so(k3_worker, monkeypatch, caplog):
+    worker, backend, _store = k3_worker()
+    _queue_on_forward_stream(worker, monkeypatch)
+    codec = worker._state_tier.codec
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        assert not codec.get(0xDEAD, 1)  # never stored
+    assert "a state image load failed (get_failed" in caplog.text
+    assert not backend.slots[1].any()
+    assert codec._load_free.qsize() == store_k3.STATE_LOAD_LANES
+
+
+def test_slow_state_loads_are_one_line_an_interval_with_their_count(
+    monkeypatch, caplog
+):
+    """Most loads of a busy producer pass the threshold: a line per load would
+    flood the log. One line an interval, with how many and the longest, and
+    the last load's own waits where its codec times them."""
+    from atom.kv_transfer.offload.hybrid.kimi_k3 import state_tier as k3_tier
+
+    clock = [100.0]
+    monkeypatch.setattr(k3_tier, "monotonic", lambda: clock[0])
+    tier = object.__new__(StateOffloadTier)
+    tier._lock = threading.Lock()
+    tier._slow_loads, tier._slowest_load_ms = 0, 0.0
+    tier._next_slow_load_line_at = 0.0
+    tier._store_submitted_at = {}
+    tier.codec = SimpleNamespace(last_load_ms=lambda: (3.0, 250.0))
+    with caplog.at_level(logging.WARNING):
+        for took in (60.0, 400.0, 70.0):
+            tier._note_slow_load(took)
+        lines = [r.getMessage() for r in caplog.records]
+        assert len(lines) == 1
+        assert "took 60ms" in lines[0] and "the get 250ms" in lines[0]
+        clock[0] += k3_tier._LOAD_WAIT_WARN_INTERVAL_S
+        tier._note_slow_load(80.0)
+    lines = [r.getMessage() for r in caplog.records]
+    assert len(lines) == 2
+    assert "3 took 50ms or more" in lines[1] and "the longest 400ms" in lines[1]
+
+
+def test_the_stream_the_forwards_move_to_waits_for_queued_scatters(
+    k3_worker, monkeypatch
+):
+    """Their loads may have reported: the requests' next forwards run on the
+    new stream, so it waits for every scatter still queued on the old one."""
+    worker, _backend, _store = k3_worker()
+    first = _queue_on_forward_stream(worker, monkeypatch, ran=False)
+    codec = worker._state_tier.codec
+    assert codec.put(1, [5, 2]) and codec.get(1, 0)
+    [done] = worker.dones
+    second = FakeStream()
+    worker.set_forward_stream(second)
+    assert worker._forward_stream is second and second.waited == [done]
+    worker.set_forward_stream(second)  # the same stream: nothing more to wait
+    assert second.waited == [done]
+    # A scatter seen to have run is no longer waited for.
+    done.ran = True
+    codec._release_ran_scatters()
+    worker.set_forward_stream(first)
+    assert first.waited == []
+
+
+def test_a_switch_while_a_load_scatters_has_the_new_stream_wait(k3_worker, monkeypatch):
+    """The forwards move on after the load read the stream and before it
+    queued: the queueing sees it under the switch's lock."""
+    worker, _backend, _store = k3_worker()
+    first = _queue_on_forward_stream(worker, monkeypatch, ran=False)
+    codec = worker._state_tier.codec
+    assert codec.put(1, [5, 2])
+    second = FakeStream()
+    scatter = codec._staged.scatter_on
+
+    def scatter_then_switch(src, segments, stream):
+        owner = scatter(src, segments, stream)
+        worker._forward_stream = second
+        return owner
+
+    codec._staged.scatter_on = scatter_then_switch
+    assert codec.get(1, 0)
+    assert codec._staged.scattered == [first]
+    assert second.waited == worker.dones and first.waited == []
+
+
+def test_a_loads_report_leaves_after_its_thread_waits_for_the_scatter(
+    k3_worker, monkeypatch
+):
+    """The thread `get_finished` reports from enqueues the forwards that read
+    the slot: its stream waits for the queued scatters it is not running, so
+    a runner that moved the forwards without saying so still runs them
+    behind the scatter. Nothing to wait on the forward's own stream."""
+    worker, _backend, _store = k3_worker()
+    forward = _queue_on_forward_stream(worker, monkeypatch, ran=False)
+    tier = worker._state_tier
+    codec = tier.codec
+    codec._on_device = True  # what a GPU codec is
+    current = {"stream": forward}
+    monkeypatch.setattr(codec, "_current_stream", lambda: current["stream"])
+    assert codec.put(0xABC, [5, 2])
+    tier.submit_load("r1", 0xABC, 3)
+    tier.drain()
+    worker.get_finished()
+    assert forward.waited == []  # one stream: its order is enough
+    other = FakeStream()
+    current["stream"] = other
+    worker.get_finished()
+    assert other.waited == worker.dones
+    # A scatter that ran is waited for by nobody.
+    worker.dones[0].ran = True
+    codec._release_ran_scatters()
+    third = FakeStream()
+    current["stream"] = third
+    worker.get_finished()
+    assert third.waited == []
+
+
+def test_close_waits_for_queued_scatters_before_the_lanes_go(k3_worker, monkeypatch):
+    worker, _backend, store = k3_worker()
+    _queue_on_forward_stream(worker, monkeypatch, ran=False)
+    codec = worker._state_tier.codec
+    lanes = codec._lanes.data_ptr()
+    assert codec.put(1, [5, 2]) and codec.get(1, 0)
+    [done] = worker.dones
+    worker.close()
+    assert done.waited == 1 and ("unregister", lanes) in store.calls
+
+
+def test_a_device_that_cannot_say_retires_the_queued_lanes(k3_worker, monkeypatch):
+    worker, _backend, _store = k3_worker()
+    _queue_on_forward_stream(worker, monkeypatch, ran=False)
+    codec = worker._state_tier.codec
+    assert codec.put(1, [5, 2]) and codec.get(1, 0)
+    [done] = worker.dones
+
+    def lost():
+        raise RuntimeError("device lost")
+
+    done.query = lost
+    codec._release_ran_scatters()
+    assert codec.queued_scatters() == 0 and codec._retired_loads == 1
+    assert codec._load_free.qsize() == store_k3.STATE_LOAD_LANES - 1
+    kept = list(pool_mod._UNSETTLED_ALLOCATIONS)
+    worker.close()  # the retired lane outlives the tier
+    assert len(pool_mod._UNSETTLED_ALLOCATIONS) == len(kept) + 1
+
+
+def test_a_queued_loads_image_is_checked_behind_its_scatter(k3_worker, monkeypatch):
+    """`ATOM_STATE_IMAGE_VERIFY`'s hook (`verify_loaded_image`): handed the
+    stream the scatter is on, after it; a check that raises costs the check."""
+    checked = []
+
+    class Checked(Backend):
+        def verify_loaded_image(self, h, slot, stream):
+            checked.append((h, slot, stream, self.slots[slot].clone()))
+
+    worker, backend, _store = k3_worker(backend=Checked())
+    stream = _queue_on_forward_stream(worker, monkeypatch)
+    codec = worker._state_tier.codec
+    assert codec.put(0xABC, [5, 2]) and codec.get(0xABC, 3)
+    [(h, slot, on, ring)] = checked
+    assert (h, slot, on) == (0xABC, 3, stream)
+    assert torch.equal(ring[0], backend.units[5])
+
+    def raising(*_args):
+        raise RuntimeError("check blew up")
+
+    backend.verify_loaded_image = raising
+    assert codec.get(0xABC, 2)
+
+
+def test_without_a_forward_stream_a_load_waits_for_its_own_scatter(k3_worker):
+    """A backend that stages on side streams has no stream to order the
+    slot's reader after a queued scatter: the load unpacks and waits, as
+    before, and its lane is back at once."""
+    worker, backend, _store = k3_worker()
+    assert worker._forward_stream is None
+    codec = worker._state_tier.codec
+    assert codec.put(0xABC, [5, 2]) and codec.get(0xABC, 3)
+    assert not getattr(codec._staged, "scattered", [])
+    assert torch.equal(backend.slots[3, 0], backend.units[5])
+    assert codec.queued_scatters() == 0
+    assert codec._load_free.qsize() == store_k3.STATE_LOAD_LANES
+
+
+def test_the_tier_warms_its_transfers_once_built(k3_worker, monkeypatch):
+    """Before the first store or load: their builds held the GIL on the tier's
+    threads, against the stage's forward thread."""
+    from atom.kv_transfer.offload.hybrid.kimi_k3.connector import (
+        KimiK3OffloadConnector,
+    )
+
+    warmed = []
+    monkeypatch.setattr(
+        KimiK3OffloadConnector,
+        "_warm_state_transfers",
+        staticmethod(lambda *args: warmed.append(args)),
+    )
+    worker, backend, _store = k3_worker()
+    [(codec, warmed_backend, spec, entry_bytes)] = warmed
+    assert codec is worker._state_tier.codec and warmed_backend is backend
+    assert spec is backend.model_runner.state_runtime.checkpoint_spec
+    assert entry_bytes == codec.entry_bytes
+
+
+@pytest.mark.parametrize(
+    "device, fails", [("cuda", False), ("cuda", True), ("cpu", False)]
+)
+def test_a_warm_up_runs_on_the_device_and_never_fails_the_tier(device, fails, caplog):
+    from atom.kv_transfer.offload.hybrid.kimi_k3.connector import (
+        KimiK3OffloadConnector,
+    )
+
+    calls = []
+
+    class Staged:
+        def __init__(self):
+            self.device = torch.device(device)
+
+        def warm(self, backend, unit_ids, nbytes):
+            calls.append((backend, list(unit_ids), nbytes))
+            if fails:
+                raise RuntimeError("no kernel")
+
+    spec = SimpleNamespace(units_per_checkpoint=3)
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        KimiK3OffloadConnector._warm_state_transfers(
+            SimpleNamespace(_staged=Staged()), "backend", spec, 96
+        )
+        # A stage holding none of the state has nothing to warm.
+        KimiK3OffloadConnector._warm_state_transfers(
+            store_k3.NullStateCodec(), "backend", spec, 0
+        )
+    assert calls == ([] if device == "cpu" else [("backend", [0, 1, 2], 96)])
+    assert ("could not be warmed" in caplog.text) is fails
 
 
 def _state_meta(dispatched_at, *, stores=(), loads=()):
@@ -767,6 +1468,28 @@ def test_the_tier_drives_the_codec_and_reports(k3_worker):
     assert torch.equal(backend.slots[1, 0], backend.units[3])
 
 
+def test_a_state_load_rings_the_kv_progress_doorbell_once_reported(
+    k3_worker, monkeypatch
+):
+    """As a KV load job does: an engine holding its step for an early joint
+    load wakes when the leg that lands last is the state's."""
+    from atom.kv_transfer import progress_doorbell
+
+    worker, _backend, _store = k3_worker()
+    tier = worker._state_tier
+    assert tier.codec.put(77, [3, 4])
+    seen = []
+    monkeypatch.setattr(progress_doorbell, "ring", lambda: seen.append(1))
+    tier.submit_load("r1", 77, 1)
+    tier.submit_load("r2", 78, 2)  # a miss rings too
+    tier.drain()
+    deadline = time.monotonic() + 5
+    while len(seen) < 2 and time.monotonic() < deadline:
+        time.sleep(0.001)
+    assert len(seen) == 2
+    assert tier.get_finished() == ({"r1"}, {"r2"})
+
+
 # --- load terminals a PP stage pushes to the head ------------------------------
 
 
@@ -796,7 +1519,7 @@ def _pushing_loader(cluster, worker, load):
     )
     worker._rank, worker._world = 0, 1
     worker._chunk_bytes = CHUNK_BYTES
-    worker._load_terminal_pusher = pusher = _Pusher()
+    worker._terminal_pusher = pusher = _Pusher()
     objects = cluster.objects.setdefault(MASTER, {})
     for index in range(int(load.load_spec.lmcache_cached_tokens) // CHUNK):
         key = _key(load.chunk_hashes, index, namespace=worker._namespace)
@@ -1180,3 +1903,80 @@ def test_a_segment_gather_is_built_on_the_stream_that_reads_it(monkeypatch):
     transfer.pack_segments([1, 2], sizes, None)
     transfer.pack_segments([3, 4], sizes, None)  # cached: built once
     assert events == [("enter", "pack"), ("prepare",), ("exit", "pack")]
+
+
+# --- KV saves packed behind their forward on the state tier's worker ----------
+
+
+class _RanEvent:
+    """An event the fake stream has already run."""
+
+    def synchronize(self):
+        pass
+
+    def elapsed_time(self, _end):
+        return 0.0
+
+
+def test_the_state_tier_worker_packs_kv_saves_behind_the_forward(
+    cluster, k3_worker, monkeypatch
+):
+    """M3.1-Flash's Store worker is the state tier's: its KV saves pack at their
+    metadata (`start_load_kv` through the tier's), the put thread pushes one
+    terminal and no source-safe group (no early release), and a save short of
+    slots is packed at the next KV poll, through the tier's `get_finished`."""
+    from atom.kv_transfer.offload.dense import connector as dense_connector_mod
+
+    monkeypatch.setenv("ATOM_STORE_SAVE_BEHIND_FORWARD", "1")
+    worker, _backend, _store = k3_worker()
+    assert not worker._early_release
+    stream = FakeStream()
+    codec = FakeInPlaceCodec()
+    worker._codec = codec
+    worker._gpu_connector = FakeGPUConnector(worker._source_group_safe)
+    worker._pool = pool = TransferSlotPool(
+        device="cpu",
+        chunk_bytes=PAGE_CHUNK_BYTES,
+        save_bytes=16 * PAGE_CHUNK_BYTES,
+        load_bytes=PAGE_CHUNK_BYTES,
+        client=worker._client,
+    )
+    worker._rank, worker._world = 0, 1
+    worker._chunk_bytes = PAGE_CHUNK_BYTES
+    worker._in_place = True
+    worker._terminal_pusher = pusher = _Pusher()
+    monkeypatch.setattr(worker, "_in_place_stream", lambda: stream)
+    monkeypatch.setattr(worker, "_record_event", lambda _stream: _RanEvent())
+    monkeypatch.setattr(dense_connector_mod, "record_save_fence", _RanEvent)
+    # The put thread waits for the test, as for a pack still on the stream.
+    packed = threading.Event()
+    monkeypatch.setattr(worker, "_wait_for_pack", lambda _done: packed.wait(30))
+    assert worker._packs_behind_forward()
+
+    taken = pool.acquire("save", 14)  # two free: a piece of two now, four later
+    request = _save_req("r9", 6 * CHUNK)
+    metadata = LMCacheOffloadMetadata()
+    metadata.add_request(request)
+    worker.start_load_kv(metadata)
+    packs = [call for call in codec.calls if call[0] == "pack"]
+    assert packs == [("pack", [8, 9, 10, 11])]
+    pool.release(taken)
+    worker.get_finished()  # the state tier's, down to the KV-store worker's
+    packs = [call for call in codec.calls if call[0] == "pack"]
+    assert packs[1:] == [("pack", list(range(8)))]
+    packed.set()
+
+    deadline = time.monotonic() + 30
+    while not any(out.finished_saving for out in pusher.sent):
+        assert time.monotonic() < deadline, "the save never reported"
+        time.sleep(0.01)
+    worker._put_executor.submit(lambda: None).result()
+    assert [out.finished_saving for out in pusher.sent] == [{request.save_operation}]
+    assert not any(out.connector_completions for out in pusher.sent)
+    objects = cluster.objects[MASTER]
+    for index in range(6):
+        expected = _page_pattern(2 * index) + _page_pattern(2 * index + 1)
+        assert objects[
+            _key(request.chunk_hashes, index, namespace=worker._namespace)
+        ] == (expected)
+    assert sum(slot.leased for slot in pool._slots["save"]) == 0

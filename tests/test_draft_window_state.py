@@ -974,12 +974,35 @@ def test_moriio_beside_the_store_atom_kv_offload_folds_in_keeps_the_window(
     [POOL, _multi(_moriio(), POOL), _multi(PRODUCER, POOL)],
     ids=["umbp_pool", "multi-moriio-fabric-write-pool", "multi-mooncake-pool"],
 )
-def test_a_pool_shared_across_ranks_is_refused_by_name(no_mode_env, kv_transfer_config):
-    """A UMBP pool shares PAGE blocks across ranks and the ring is none: a
-    prefix another rank hands over would come back without its window. Refused
-    at startup, by name, whatever moves the ring beside it."""
-    refusal = dw.draft_window_refusal(_transferring(kv_transfer_config))
-    assert refusal.startswith("the pool umbp_pool does not keep the window yet")
+def test_a_pool_shared_across_ranks_keeps_the_window(no_mode_env, kv_transfer_config):
+    """A UMBP pool shares PAGE blocks across ranks and the ring is none, but a
+    prefix another rank hands over never resumes without its window: the gate
+    keeps a hit only up to a boundary whose image this rank holds, as under
+    the Mooncake Store's state tier. Kept beside whatever moves the ring."""
+    assert dw.draft_window_refusal(_transferring(kv_transfer_config)) is None
+
+
+def test_a_pool_that_does_not_keep_the_window_is_refused_by_name(
+    no_mode_env, monkeypatch
+):
+    """A pool provider that declares nothing is refused at startup, by name."""
+    from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+
+    # Register into copies of the registries, which the teardown puts back.
+    for attr, value in list(vars(KVConnectorFactory).items()):
+        if attr.startswith("_") and isinstance(value, dict):
+            monkeypatch.setattr(KVConnectorFactory, attr, dict(value))
+    KVConnectorFactory.register(
+        "pool_window_probe",
+        worker_module="atom.kv_transfer.pool.umbp.connector",
+        worker_class="UmbpPoolConnector",
+        scheduler_module="atom.kv_transfer.pool.umbp.connector",
+        scheduler_class="UmbpPoolConnectorScheduler",
+        shares_pool="atom.kv_transfer.pool.umbp.connector:pool_sharing",
+    )
+    config = _transferring(_multi(_moriio(), {"kv_connector": "pool_window_probe"}))
+    refusal = dw.draft_window_refusal(config)
+    assert refusal.startswith("the pool pool_window_probe does not keep the window")
 
 
 @pytest.mark.parametrize(
@@ -1032,8 +1055,6 @@ def test_the_config_refuses_a_window_it_cannot_keep_at_startup(no_mode_env):
     with pytest.raises(ValueError, match="draft_window_state: an offload tier"):
         dspark.validate_draft_window(config)
     DSparkConfig().validate_draft_window(config)  # off: nothing to refuse
-    # Before the weights load, not when a worker meets the pool.
-    config = _transferring(_multi(_moriio(), POOL))
-    with pytest.raises(ValueError, match="draft_window_state: the pool umbp_pool"):
-        dspark.validate_draft_window(config)
+    # The fabric P/D producer beside the UMBP pool keeps it.
+    dspark.validate_draft_window(_transferring(_multi(_moriio(), POOL)))
     dspark.validate_draft_window(_transferring(_moriio("kv_consumer")))

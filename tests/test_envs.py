@@ -52,6 +52,9 @@ _ATOM_ENV_VARS = [
     "ATOM_USE_FLYDSL_GATHER_KV_B_PROJ",
     "ATOM_USE_FLYDSL_FP8_PREFILL_ATTN",
     "ATOM_PP_CUDAGRAPH",
+    "ATOM_PP_LAST_ASYNC_OUT",
+    "ATOM_STORE_UNCAPPED_SAVES",
+    "ATOM_STORE_WINDOW_STORES_PER_SLOT",
 ]
 
 _PROFILER_DETAIL_VARS = [
@@ -208,6 +211,9 @@ class TestEnvsDefaults:
 
     def test_pp_cudagraph_default_disabled(self):
         assert _get_envs().ATOM_PP_CUDAGRAPH is False
+
+    def test_pp_last_async_out_default_disabled(self):
+        assert _get_envs().ATOM_PP_LAST_ASYNC_OUT is False
 
     def test_unknown_attr_raises(self):
         with pytest.raises(AttributeError):
@@ -518,3 +524,99 @@ def test_otel_version_environment(monkeypatch):
     assert _get_envs().ATOM_TRACE_VERSION == "unknown"
     monkeypatch.setenv("ATOM_TRACE_VERSION", "build-test")
     assert _get_envs().ATOM_TRACE_VERSION == "build-test"
+
+
+# Host CPU hygiene (from the P/D fork): every knob defaults off.
+_HOST_CPU_KNOBS = [
+    ("ATOM_HIP_BLOCKING_SYNC", False),
+    ("ATOM_HOST_WAIT_POLL_US", 0),
+    ("ATOM_GATE_WAIT_POLL_US", 0),
+    ("ATOM_HEAD_SWITCH_INTERVAL", 0.0),
+    ("ATOM_WORKER_TORCH_THREADS", ""),
+]
+
+
+@pytest.mark.parametrize(("name", "default"), _HOST_CPU_KNOBS)
+def test_unset_host_cpu_knob_reads_as_its_default(monkeypatch, name, default):
+    monkeypatch.delenv(name, raising=False)
+    assert getattr(_get_envs(), name) == default
+
+
+@pytest.mark.parametrize(("name", "default"), _HOST_CPU_KNOBS)
+def test_empty_host_cpu_knob_reads_as_its_default(monkeypatch, name, default):
+    monkeypatch.setenv(name, "")
+    assert getattr(_get_envs(), name) == default
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "expected"),
+    [
+        ("ATOM_HIP_BLOCKING_SYNC", "1", True),
+        ("ATOM_HIP_BLOCKING_SYNC", "off", False),
+        ("ATOM_HOST_WAIT_POLL_US", "500", 500),
+        ("ATOM_GATE_WAIT_POLL_US", " 500 ", 500),
+        ("ATOM_HEAD_SWITCH_INTERVAL", "0.001", 0.001),
+        ("ATOM_WORKER_TORCH_THREADS", " 4 ", "4"),
+    ],
+)
+def test_host_cpu_knob_reads_its_value(monkeypatch, name, value, expected):
+    monkeypatch.setenv(name, value)
+    assert getattr(_get_envs(), name) == expected
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("ATOM_HOST_WAIT_POLL_US", "500us"),
+        ("ATOM_GATE_WAIT_POLL_US", "0.5"),
+        ("ATOM_HEAD_SWITCH_INTERVAL", "1ms"),
+        ("ATOM_HEAD_SWITCH_INTERVAL", "nan"),
+        ("ATOM_HEAD_SWITCH_INTERVAL", "-1"),
+    ],
+)
+def test_malformed_host_cpu_knob_names_the_variable(monkeypatch, name, value):
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError, match=name):
+        getattr(_get_envs(), name)
+
+
+def test_host_cpu_knobs_are_documented():
+    doc = (Path(__file__).parents[1] / "docs" / "environment_variables.md").read_text()
+    assert [name for name, _ in _HOST_CPU_KNOBS if f"**{name}**" not in doc] == []
+    assert "**OMP_WAIT_POLICY**" in doc
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [("1", True), ("true", True), ("0", False), ("", False), ("off", False)],
+)
+def test_pp_last_async_out_flag(monkeypatch, value, expected):
+    """`VAR=` clears it inline, as every flag read by `_flag_env`."""
+    monkeypatch.setenv("ATOM_PP_LAST_ASYNC_OUT", value)
+    assert _get_envs().ATOM_PP_LAST_ASYNC_OUT is expected
+
+
+def test_store_save_switches_default_to_the_saves_before_the_port():
+    """Off: one KV save a request in flight, a state tier's KV saves under its
+    stores' bound; on: a draft window's image stores one a state slot."""
+    envs = _get_envs()
+    assert envs.ATOM_STORE_UNCAPPED_SAVES is False
+    assert envs.ATOM_STORE_WINDOW_STORES_PER_SLOT is True
+    doc = (Path(__file__).parents[1] / "docs" / "environment_variables.md").read_text()
+    for name in ("ATOM_STORE_UNCAPPED_SAVES", "ATOM_STORE_WINDOW_STORES_PER_SLOT"):
+        assert f"**{name}**" in doc
+
+
+@pytest.mark.parametrize(
+    "name, value, expected",
+    [
+        ("ATOM_STORE_UNCAPPED_SAVES", "1", True),
+        ("ATOM_STORE_UNCAPPED_SAVES", "", False),
+        ("ATOM_STORE_WINDOW_STORES_PER_SLOT", "0", False),
+        ("ATOM_STORE_WINDOW_STORES_PER_SLOT", "off", False),
+        ("ATOM_STORE_WINDOW_STORES_PER_SLOT", "1", True),
+    ],
+)
+def test_store_save_switches(monkeypatch, name, value, expected):
+    monkeypatch.setenv(name, value)
+    assert getattr(_get_envs(), name) is expected

@@ -14,6 +14,8 @@ from functools import wraps
 
 import torch
 
+from atom.utils.host_wait import wait_event
+
 
 class PublicationError(RuntimeError):
     """A publication violates ownership or asynchronous source lifetime."""
@@ -210,15 +212,19 @@ class PublicationOwner:
                     )
                 raise PublicationError("publish on the owner's current compute stream")
 
-    def begin(self):
-        """Wait for source reuse BEFORE producer writes; start a new epoch."""
+    def begin(self, poll_us: int = 0):
+        """Wait for source reuse BEFORE producer writes; start a new epoch.
+
+        ``poll_us`` > 0 polls the reuse event with that many us of sleep in
+        between (``host_wait.wait_event``) instead of ``synchronize()``, which
+        spins a core under HIP's default schedule."""
         if self._state not in ("idle", "sealed"):
             raise PublicationError(f"cannot begin: owner is {self._state}")
         stream = self._current_stream()
         if self.completion is not None:
             # The caller records constructor uploads/slot clones before first use.
             try:
-                self.completion.synchronize()
+                wait_event(self.completion, poll_us)
             except BaseException:
                 self._state = "failed"
                 raise

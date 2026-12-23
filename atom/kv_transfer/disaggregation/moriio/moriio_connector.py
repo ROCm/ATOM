@@ -230,6 +230,10 @@ class MoRIIOConnector(KVConnectorBase):
     _PUSH_IDLE_WAIT_S = 0.1
     # Finished prefills whose ready event aged out, remembered up to this many.
     _KV_READY_EXPIRED_MAX = 1 << 16
+    # Producer: the handed-off prefills no consumer has taken from this rank
+    # yet (`_UnaskedSends`, made in `__init__`). None holds every source until
+    # a consumer asks for it or releases it, however long that takes.
+    _unasked_sends: _UnaskedSends | None = None
     # Fabric: per-request state carved from the PAGE buffer and moved whole with
     # each push (`_register_pages`; the DSpark draft window's ring), per slot
     # region (offset in the buffer, bytes per slot, role), its layout id, and
@@ -497,10 +501,22 @@ class MoRIIOConnector(KVConnectorBase):
         self.done_sending: set[int] = set()
         self._done_sending_lock = threading.Lock()
         # PP producer, stage 0: the consumer ranks that released each transfer
-        # so far (`_record_release`), and the transfers already released, so a
-        # late repeat cannot free blocks the scheduler has handed on.
+        # so far (`_record_release`), and the transfers already released (by
+        # them, or unasked: `_release_unasked_sends`), so a late repeat cannot
+        # free blocks the scheduler has handed on.
         self._release_ranks: dict[TransferId, set[int]] = {}
         self._released_transfers: OrderedDict[TransferId, None] = OrderedDict()
+        # Producer, whatever its own moriio_mode (the consumer picks it): a
+        # consumer that drops a request before taking its KV (a cancel while it
+        # waits there, a refusal, a restart, a router that never reached it)
+        # never releases the source, which would then hold its blocks and
+        # per-request state slot for the life of the process. So a late ask is
+        # refused, a read starts no later than the deadline the handoff names,
+        # and the source is released unasked a drain after that.
+        if self.is_producer:
+            self._unasked_sends = _UnaskedSends.for_producer(
+                drain_s=self._write_timeout_s + envs.ATOM_PD_FAILED_WRITE_HOLD_S,
+            )
 
         # Transfer ID mapping (worker side)
         self.request_id_to_transfer_id: dict[ReqId, TransferId] = {}
@@ -1267,15 +1283,24 @@ class MoRIIOConnector(KVConnectorBase):
 
         Called by the worker process each step. In read mode, a request whose
         producer rank has not been handshaken yet waits on a background
-        handshake, and ``get_finished`` issues its reads.
+        handshake, and ``get_finished`` issues its reads. A producer receives
+        nothing; it only starts waiting for the sources its scheduler handed
+        off.
         """
         if self.is_producer:
+            handed_off = getattr(metadata, "handed_off_sends", None)
+            if handed_off:
+                self._note_handed_off(handed_off)
             return
 
         if metadata is not None and metadata.reqs_to_recv:
             logger.debug("Starting KV load for %d requests", len(metadata.reqs_to_recv))
 
         self.request_id_to_transfer_id = metadata.request_id_to_transfer_id
+        # Either mode: a producer holds the source until a consumer releases it.
+        releases = getattr(metadata, "reqs_to_release", None)
+        if releases:
+            self._release_unallocated_receives(releases)
 
         if self.transfer_mode == "write":
             if metadata.reqs_to_recv:
@@ -1418,6 +1443,9 @@ class MoRIIOConnector(KVConnectorBase):
         if self._rejects_transfer_subset(req_id, meta):
             self._fail_before_transfer(req_id, meta)
             return
+        if self._source_expired(req_id, meta):
+            self._fail_before_transfer(req_id, meta)
+            return
         try:
             self._read_blocks(
                 request_id=req_id,
@@ -1445,6 +1473,56 @@ class MoRIIOConnector(KVConnectorBase):
         """Fail a receive that moved nothing, and let the producer release it."""
         self._failed_before_read.add(req_id)
         self._notify_producer(req_id, meta)
+
+    @staticmethod
+    def _source_expired(req_id: ReqId, meta: ReqMeta) -> bool:
+        """Whether a read of this receive would start past the deadline its
+        producer named (``source_deadline``, wall clock): from a drain after it
+        the producer may hand the source to another request (`_UnaskedSends`).
+        A read never asks the producer, so only this side can refuse it."""
+        deadline = getattr(meta, "source_deadline", None)
+        if deadline is None:
+            return False
+        try:
+            late_s = time.time() - float(deadline)
+        except (TypeError, ValueError):
+            late_s = float("inf")  # no telling when it went: do not read it
+        if late_s <= 0:
+            return False
+        logger.error(
+            "req %s: its producer's source expired %.0fs before the read "
+            "(ATOM_MORIIO_ABORT_REQUEST_TIMEOUT_S on the prefill); failing it",
+            req_id,
+            late_s,
+        )
+        return True
+
+    def _release_unallocated_receives(self, releases: dict[ReqId, ReqMeta]) -> None:
+        """Let each producer release a receive the scheduler ended before
+        allocating it (`MoRIIOConnectorScheduler._release_unallocated_receive`).
+
+        No push was asked for and none will be, so the producer holds the
+        prefill's blocks, and its state slot, until told: it is told as
+        `_fail_before_transfer` tells it, but no failure is reported, as the
+        scheduler has finished the request already. No block of this rank is
+        involved, so nothing waits for this step's forwards.
+        """
+        for req_id, meta in releases.items():
+            logger.info(
+                "req %s: ended before its receive was allocated; releasing "
+                "transfer %s on its producer",
+                req_id,
+                meta.transfer_id,
+            )
+            try:
+                self._notify_producer(req_id, meta)
+            except Exception:
+                # On the worker's busy loop: a bad entry must not take down the
+                # rank. The producer then releases it unasked, past its timeout.
+                logger.exception(
+                    "req %s: could not tell its producer to release its source",
+                    req_id,
+                )
 
     def _notify_producer(self, req_id: ReqId, meta: ReqMeta) -> None:
         """Best-effort done-notify; the producer holds the source blocks until
@@ -3117,6 +3195,8 @@ class MoRIIOConnector(KVConnectorBase):
         reported between posts.
         """
         self._accept_write_requests()
+        if self._unasked_sends is not None:
+            self._release_unasked_sends()
         self._forget_finished_writes()
         while True:
             ready = self._ready_writes()
@@ -3261,10 +3341,27 @@ class MoRIIOConnector(KVConnectorBase):
                 self._finish_write(request, ok=True)
 
     def _accept_write_request(self, request: dict[str, Any]) -> None:
-        """Queue a push, unless it is a second ask for the same push."""
+        """Queue a push, unless it is a second ask for the same push, or one
+        for a source no longer kept for it (`_UnaskedSends.ask`)."""
         key = self._push_key(request)
         transfer_id = key[0]
         if key not in self._write_ids:
+            unasked = self._unasked_sends
+            if unasked is not None:
+                with self._kv_ready_lock:
+                    allowed = unasked.ask(transfer_id, time.monotonic())
+                if not allowed:
+                    # Answered, not served: its blocks and state slot may be
+                    # another request's by now. Nothing is released here.
+                    logger.error(
+                        "transfer %s: asked for more than %.0fs after its "
+                        "handoff (ATOM_MORIIO_ABORT_REQUEST_TIMEOUT_S), or after "
+                        "it was released; refusing the push",
+                        transfer_id,
+                        unasked.timeout_s,
+                    )
+                    self._report_write(request, ok=False)
+                    return
             self._write_ids[key] = None
             request["_accepted_at"] = time.monotonic()
             self._pending_writes.append((request, request["_accepted_at"]))
@@ -3439,6 +3536,10 @@ class MoRIIOConnector(KVConnectorBase):
                 if not self._released_by_consumers(request):
                     with self._done_sending_lock:
                         self.done_sending.add(transfer_id)
+        self._report_write(request, ok)
+
+    def _report_write(self, request: dict[str, Any], ok: bool) -> None:
+        """Tell the consumer rank that asked how its push went (WRITE_DONE)."""
         port = int(request["decode_handshake_port"]) + get_port_offset(
             int(request.get("decode_dp_rank", 0)),
             self._consumer_tp_rank(request),
@@ -3459,7 +3560,8 @@ class MoRIIOConnector(KVConnectorBase):
             )
         except Exception:
             logger.exception(
-                "transfer %s: could not report the push to the consumer", transfer_id
+                "transfer %s: could not report the push to the consumer",
+                request["transfer_id"],
             )
 
     def _record_release(
@@ -3480,11 +3582,84 @@ class MoRIIOConnector(KVConnectorBase):
             ranks.add(rank)
             if len(ranks) < max(1, consumers):
                 return
-            del self._release_ranks[transfer_id]
-            self._released_transfers[transfer_id] = None
-            while len(self._released_transfers) > _RELEASED_TRANSFERS_KEPT:
-                self._released_transfers.popitem(last=False)
-            self.done_sending.add(transfer_id)
+            self._forget_unasked(transfer_id)
+            self._release_source(transfer_id)
+
+    def _release_source(self, transfer_id: TransferId) -> None:
+        """Hand a transfer's source back to the scheduler (``done_sending``),
+        once: a late repeat must not free blocks it has handed on. Under
+        `_done_sending_lock`."""
+        if transfer_id in self._released_transfers:
+            return
+        self._release_ranks.pop(transfer_id, None)
+        self._released_transfers[transfer_id] = None
+        while len(self._released_transfers) > _RELEASED_TRANSFERS_KEPT:
+            self._released_transfers.popitem(last=False)
+        self.done_sending.add(transfer_id)
+
+    def _forget_unasked(self, transfer_id: int) -> None:
+        """A consumer released this transfer, so no ask for it is coming. If
+        none came here, a late one is refused (`_UnaskedSends.release`) and
+        its source is no longer ready for a push."""
+        unasked = self._unasked_sends
+        if unasked is None:
+            return
+        with self._kv_ready_lock:
+            if unasked.release(transfer_id):
+                self._kv_ready_events.pop(transfer_id, None)
+                self._kv_ready_expired.pop(transfer_id, None)
+
+    def _note_handed_off(self, transfer_ids: Any) -> None:
+        """Start waiting for the consumers of the sources the scheduler just
+        handed off (`MoRIIOConnectorScheduler.request_finished`), from now: no
+        earlier than the handoff, whose deadline (``source_deadline``) the
+        consumer reads by, however long after the prefill's forward it came.
+        A request handed to no consumer takes no wait."""
+        unasked = self._unasked_sends
+        if unasked is None:
+            return
+        now = time.monotonic()
+        with self._kv_ready_lock:
+            for transfer_id in transfer_ids:
+                unasked.handed_off(int(transfer_id), now)
+
+    def _release_unasked_sends(self) -> None:
+        """Release the finished prefills no consumer took from this rank:
+        none asked for its push, and none released it after reading it.
+
+        Asks are refused from `_UnaskedSends.timeout_s` after this rank heard
+        of the handoff, a decode starts no read past the deadline the handoff
+        named (`_source_expired`), and the source goes ``drain_s`` later (the
+        write timeout plus ATOM_PD_FAILED_WRITE_HOLD_S), once no push another
+        stage allowed before its own refusals began, nor a read started in
+        time, can still be reading it. Every rank forgets the source's ready
+        event, so no ask finds it ready, but only stage 0 hands the source
+        back (`_release_source`): its scheduler owns the block table and the
+        state slots every stage reads.
+        """
+        unasked = self._unasked_sends
+        with self._kv_ready_lock:
+            released = unasked.expire(time.monotonic())
+            for transfer_id in released:
+                self._kv_ready_events.pop(transfer_id, None)
+                self._kv_ready_expired.pop(transfer_id, None)
+        if not released:
+            return
+        if self.pp_rank != 0:
+            # Bookkeeping only: stage 0 releases, or its consumer already did.
+            logger.debug("Forgot unasked transfers %s", released)
+            return
+        logger.warning(
+            "%d handed-off prefill(s) not taken by a decode within %.0fs "
+            "(ATOM_MORIIO_ABORT_REQUEST_TIMEOUT_S), refused since: "
+            "releasing transfers %s",
+            len(released),
+            unasked.timeout_s,
+            released[:16],
+        )
+        with self._done_sending_lock:
+            for transfer_id in released:
+                self._release_source(transfer_id)
 
     def _collect_write_reports(
         self, done_recving: set[ReqId], failed_recving: set[ReqId]
@@ -3610,6 +3785,7 @@ class MoRIIOConnector(KVConnectorBase):
                         raise ValueError("POP_DONE_RECV missing request ID")
                     req_id = int(parts[2])
                     with self._done_sending_lock:
+                        self._forget_unasked(req_id)
                         self.done_sending.add(req_id)
                     logger.debug(
                         "Handshake listener: consumer finished reading req %d", req_id
@@ -3965,14 +4141,28 @@ class MoRIIOConnector(KVConnectorBase):
 
 
 class MoRIIOConnectorMetadata(ConnectorMetadata):
-    """A step's snapshot; a producer's state copies (`state_stages`) ride along."""
+    """A step's snapshot; a producer's state copies (`state_stages`) and the
+    sources it handed off (`handed_off_sends`) ride along, and a consumer's
+    receives to release (`reqs_to_release`)."""
 
-    WORK_FIELDS = ConnectorMetadata.WORK_FIELDS + ("state_stages",)
+    WORK_FIELDS = ConnectorMetadata.WORK_FIELDS + (
+        "state_stages",
+        "handed_off_sends",
+        "reqs_to_release",
+    )
 
     def __init__(self) -> None:
         super().__init__()
         # Transfer id -> (live slot, transfer slot), copied by the runner this step.
         self.state_stages: dict[TransferId, tuple[int, int]] = {}
+        # Producer: requests handed off since the last snapshot, whose
+        # consumer the workers wait for from now (`MoRIIOConnector.
+        # _note_handed_off`).
+        self.handed_off_sends: set[TransferId] = set()
+        # Consumer: receives the scheduler ended before allocating them, each
+        # with what reaches its producer, which still holds their source
+        # (`MoRIIOConnector._release_unallocated_receives`).
+        self.reqs_to_release: dict[ReqId, ReqMeta] = {}
 
 
 def _push_skips_held(conn: Any, seq: Any) -> bool:
@@ -4033,6 +4223,16 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
     """
 
     pp_size = 1
+    # Consumer: receives this scheduler ended before allocating them, whose
+    # producer still holds their source, until the next metadata hands them to
+    # the worker (`_release_unallocated_receive`). None while there are none.
+    _receives_to_release: dict[ReqId, ReqMeta] | None = None
+    # Producer: how long its workers keep a handed-off source for the consumer
+    # (`_UnaskedSends`), 0 for as long as it takes; set in `__init__`. And the
+    # requests handed off since the last metadata, which tells the workers to
+    # start waiting (`request_finished`). None while there are none.
+    _source_timeout_s = 0.0
+    _handed_off_sends: set[TransferId] | None = None
 
     def __init__(self, config: Config) -> None:
         kv_transfer_config = config.kv_transfer_config
@@ -4091,6 +4291,8 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         self._has_transfer_slots = config.state_transfer_slots > 0
         if self._has_transfer_slots:
             self.build_connector_meta = self._build_staging_connector_meta
+        if self.is_producer:
+            self._source_timeout_s = _configured_source_timeout_s()
 
         # Bidirectional transfer_id <-> request_id mapping
         self.request_id_to_transfer_id: dict[ReqId, TransferId] = {}
@@ -4167,8 +4369,14 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         for RDMA operations.  The internal pending queue is cleared.
         A producer with state transfer slots builds through
         `_build_staging_connector_meta` instead (bound in `__init__`).
+        The base class, unless it carries receives to release or fresh
+        handoffs (`has_pending_work`).
         """
-        meta = ConnectorMetadata()
+        if self.has_pending_work():
+            meta = MoRIIOConnectorMetadata()
+            self._hand_over_pending(meta)
+        else:
+            meta = ConnectorMetadata()
         meta.request_id_to_transfer_id = self.request_id_to_transfer_id
 
         for req_id, (req, block_ids, slot) in self._reqs_need_recv.items():
@@ -4193,6 +4401,7 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         those of sends already released. A producer receives nothing."""
         meta = MoRIIOConnectorMetadata()
         meta.request_id_to_transfer_id = self.request_id_to_transfer_id
+        self._hand_over_pending(meta)
         if self._state_stages:
             stages, self._state_stages = self._state_stages, {}
             kept = {}
@@ -4202,6 +4411,23 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
                     kept[tid] = pair
             meta.state_stages = kept
         return meta
+
+    def has_pending_work(self) -> bool:
+        """Whether this connector holds something only a metadata build hands
+        to the workers: a consumer's receives to release, a producer's fresh
+        handoffs. The engine's idle drain builds and dispatches one for it
+        (`EngineCore._dispatch_idle_offload_work`), so a rank that runs no step
+        after an abort or a handoff still tells its peers or its workers."""
+        return bool(self._receives_to_release or self._handed_off_sends)
+
+    def _hand_over_pending(self, meta: MoRIIOConnectorMetadata) -> None:
+        """Move what `has_pending_work` counts into ``meta``."""
+        if self._receives_to_release:
+            meta.reqs_to_release = self._receives_to_release
+            self._receives_to_release = None
+        if self._handed_off_sends:
+            meta.handed_off_sends = self._handed_off_sends
+            self._handed_off_sends = None
 
     def update_state_after_alloc(self, seq: Sequence) -> None:
         """Update internal state after the scheduler allocates blocks for a sequence.
@@ -4275,7 +4501,8 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
 
         On the producer side this allows the proxy to forward block info
         to the decode instance.  On the consumer side this cleans up
-        the transfer_id mapping.
+        the transfer_id mapping, and has the producer told to release a
+        receive that ended before it was allocated.
         """
         if self.is_producer and produced_no_handoff(seq):
             # No send claim protects an abort's blocks from reuse. Never
@@ -4316,12 +4543,57 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
             "draft_token_ids": draft_token_ids,
             "prefix_cache_hit_tokens": getattr(seq, "prefix_cache_hit_tokens", 0),
         }
+        if self.is_producer and self._source_timeout_s > 0:
+            # Wall clock, as a push's deadline is: a decode reading the source
+            # starts no read past it (`MoRIIOConnector._source_expired`), as no
+            # read asks the producer. The workers count from when they hear of
+            # this handoff, which the next metadata tells them, so not before
+            # it: they refuse a push asked for later, and release the source a
+            # drain after (`_UnaskedSends`), however long after the prefill's
+            # forward the handoff came (a deferred output, a paused engine).
+            seq.kv_transfer_params_output["source_deadline"] = (
+                time.time() + self._source_timeout_s
+            )
+            if self._handed_off_sends is None:
+                self._handed_off_sends = set()
+            self._handed_off_sends.add(seq.id)
 
         # Clean up transfer ID mapping on the consumer side
         if not self.is_producer:
             transfer_id = self.request_id_to_transfer_id.pop(seq.id, None)
             if transfer_id is not None:
                 self.transfer_id_to_request_id.pop(transfer_id, None)
+            if (seq.kv_transfer_params or {}).get("do_remote_prefill"):
+                self._release_unallocated_receive(seq)
+
+    def _release_unallocated_receive(self, seq: Sequence) -> None:
+        """Have the worker tell the producer to release a receive this
+        scheduler ended before allocating it: aborted, or refused, while it
+        waited (`Scheduler._finish_rejected_waiting`).
+
+        `update_state_after_alloc` never queued it, so its push was never asked
+        for and never will be, while the producer holds the prefill's blocks,
+        and its state slot, until a consumer releases them. The worker tells it
+        with the next metadata, as `MoRIIOConnector._fail_before_transfer` does
+        for a receive that failed before asking.
+        """
+        params = seq.kv_transfer_params
+        try:
+            meta = MoRIIOConnectorMetadata._build_req_meta(seq.id, [], params)
+        except (TypeError, ValueError):
+            logger.warning(
+                "req %s: ended before its receive was allocated, but its transfer "
+                "params name no producer to tell; the producer releases the "
+                "source unasked (ATOM_MORIIO_ABORT_REQUEST_TIMEOUT_S)",
+                seq.id,
+                exc_info=True,
+            )
+            return
+        # Once: the request no longer waits for a remote prefill.
+        params["do_remote_prefill"] = False
+        if self._receives_to_release is None:
+            self._receives_to_release = {}
+        self._receives_to_release[seq.id] = meta
 
     def should_defer_free(self, seq: Sequence) -> bool:
         return str(seq.id) in self._awaiting_send
@@ -4339,6 +4611,120 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
 
     def source_blocks_released(self, seq: Sequence) -> None:
         """No block-lifetime state remains after the send claim is retired."""
+
+
+def _configured_source_timeout_s() -> float:
+    """How long a producer keeps a finished prefill's source for its consumer:
+    ATOM_MORIIO_ABORT_REQUEST_TIMEOUT_S, unset `MoRIIOConstants.
+    ABORT_REQUEST_TIMEOUT`; 0 keeps it until the consumer takes it or releases
+    it, however long that takes."""
+    timeout_s = envs.ATOM_MORIIO_ABORT_REQUEST_TIMEOUT_S
+    if timeout_s is None:
+        return float(MoRIIOConstants.ABORT_REQUEST_TIMEOUT)
+    return timeout_s
+
+
+class _UnaskedSends:
+    """A producer rank's handed-off prefills that no consumer has taken yet,
+    oldest first, each with when this rank heard of the handoff.
+
+    The source of a finished prefill, its blocks and any per-request state
+    slot, stays held from its handoff (the scheduler's send claim) until a
+    consumer releases it, and a consumer that drops the request before taking
+    its KV never does. Each request moves as its consumer's moriio_mode says,
+    whatever the producer's own: pushed on the consumer's ask, or read with no
+    word to the producer until the reads are done. So the wait starts at the
+    handoff (`handed_off`, from the scheduler's next metadata), not at the
+    prefill's forward, which a deferred output or a paused engine can put long
+    before it; an ask more than ``timeout_s`` after it is refused (`ask`); a
+    read starts no later than the deadline the handoff names, ``timeout_s``
+    after the handoff itself, which this rank heard of only after it was made
+    (`MoRIIOConnector._source_expired`); and ``drain_s`` past this rank's own
+    wait the source is released untaken (`expire`): under PP stage 0 releases
+    what every stage reads, and by then no push another stage allowed before
+    its own refusals began, nor a read started in time, can still be reading
+    it. A request handed to no consumer takes no wait. A consumer's release
+    before any ask (a read's done-notify too) ends the wait (`release`), and
+    an ask for a source released here is always refused: its blocks and slot
+    may be another request's by then. Up to ``kept`` of those are remembered,
+    and of the asks seen.
+
+    Only the wait for the first ask is bounded. Once a push is asked for, a
+    source the consumers release (under PP, or where one producer rank feeds
+    several consumer ranks: `MoRIIOConnector._released_by_consumers`) waits
+    for their RELEASE however long that takes, so a consumer that restarts
+    between asking and releasing leaves it held until the producer restarts.
+
+    Not thread-safe: the connector holds `_kv_ready_lock` around every call.
+    """
+
+    def __init__(self, timeout_s: float, drain_s: float, kept: int = 1 << 16):
+        self.timeout_s = timeout_s
+        self.drain_s = drain_s
+        self._kept = kept
+        self._waiting: OrderedDict[int, float] = OrderedDict()
+        # Asked here, before or after this rank heard of the handoff: the
+        # consumer acts on the scheduler's answer, which can beat the metadata
+        # that tells the workers of it.
+        self._asked: OrderedDict[int, None] = OrderedDict()
+        self._released: OrderedDict[int, None] = OrderedDict()
+
+    @classmethod
+    def for_producer(cls, drain_s: float) -> _UnaskedSends | None:
+        """A producer's, in either of its own modes (its consumers pick theirs),
+        waiting `_configured_source_timeout_s`; None when that is 0."""
+        timeout_s = _configured_source_timeout_s()
+        return cls(timeout_s, drain_s) if timeout_s > 0 else None
+
+    def handed_off(self, transfer_id: int, now: float) -> None:
+        """The scheduler handed the source off: its wait starts, unless a
+        consumer has asked for it or released it already."""
+        if transfer_id in self._asked or transfer_id in self._released:
+            return
+        self._waiting[transfer_id] = now
+        self._waiting.move_to_end(transfer_id)
+
+    def ask(self, transfer_id: int, now: float) -> bool:
+        """A consumer asks for the push: whether it may be served."""
+        if transfer_id in self._released:
+            return False
+        since = self._waiting.get(transfer_id)
+        if since is not None and now - since > self.timeout_s:
+            # Refused, but held until `expire`: another stage may be serving
+            # an ask it took before its own timeout.
+            return False
+        self._waiting.pop(transfer_id, None)
+        self._remember(self._asked, transfer_id)
+        return True
+
+    def release(self, transfer_id: int) -> bool:
+        """A consumer released the transfer: whether no ask came here first,
+        in which case a later ask is refused and a later word of the handoff
+        starts no wait."""
+        if transfer_id in self._asked:
+            return False
+        self._waiting.pop(transfer_id, None)
+        self._remember(self._released, transfer_id)
+        return True
+
+    def expire(self, now: float) -> list[int]:
+        """Release, untaken, the prefills whose wait and drain have passed."""
+        cutoff = now - self.timeout_s - self.drain_s
+        expired: list[int] = []
+        while self._waiting:
+            transfer_id, since = next(iter(self._waiting.items()))
+            if since > cutoff:
+                break
+            del self._waiting[transfer_id]
+            self._remember(self._released, transfer_id)
+            expired.append(transfer_id)
+        return expired
+
+    def _remember(self, ids: OrderedDict[int, None], transfer_id: int) -> None:
+        ids[transfer_id] = None
+        ids.move_to_end(transfer_id)
+        while len(ids) > self._kept:
+            ids.popitem(last=False)
 
 
 @dataclass(frozen=True)
