@@ -6,6 +6,7 @@ import torch
 import triton
 import triton.language as tl
 
+from atom.utils import envs
 from atom.utils.h2d import gather_rows
 
 _WORDS = 1024
@@ -87,6 +88,25 @@ def scatter_packed_rows(arena, destinations, wide, pitches, WORDS: tl.constexpr)
             tl.store(target + target_row * pitch_words + column, values, mask)
 
 
+@triton.jit
+def scatter_packed_words_from_host(arena_addr, destinations, wide, WORDS: tl.constexpr):
+    """`scatter_packed_words` reading the pinned host arena in place, through
+    its address (pinned host memory is device-mapped at the same address)."""
+    scatter_packed_words(
+        arena_addr.to(tl.pointer_type(tl.uint8)), destinations, wide, WORDS
+    )
+
+
+@triton.jit
+def scatter_packed_rows_from_host(
+    arena_addr, destinations, wide, pitches, WORDS: tl.constexpr
+):
+    """`scatter_packed_rows` reading the pinned host arena in place."""
+    scatter_packed_rows(
+        arena_addr.to(tl.pointer_type(tl.uint8)), destinations, wide, pitches, WORDS
+    )
+
+
 def _pad16(nbytes):
     return -(-nbytes // 16) * 16
 
@@ -155,7 +175,16 @@ class PackedCopy:
             device=device,
         )
         result.prefixes = {}
-        result.launch = scatter_packed_words
+        # ATOM_PACKED_H2D_ZEROCOPY: no H2D, the scatter reads the pinned arena in
+        # place. The arena stays borrowed until the owner's completion event,
+        # for the scatter's read as for the H2D's, so its reuse is fenced alike.
+        result.zero_copy = envs.ATOM_PACKED_H2D_ZEROCOPY
+        if result.zero_copy:
+            result.scatter_source = result.host.data_ptr()
+            result.launch = scatter_packed_words_from_host
+        else:
+            result.scatter_source = result.device
+            result.launch = scatter_packed_words
         result.kernel = None
         # The planned path (`plan_rows`, `_submit_planned`).
         result.capacity = capacity
@@ -183,7 +212,9 @@ class PackedCopy:
         )
         result.plans = [None] * len(members)
         result.planned_prefixes = {}
-        result.row_launch = scatter_packed_rows
+        result.row_launch = (
+            scatter_packed_rows_from_host if result.zero_copy else scatter_packed_rows
+        )
         result.row_kernel = None
         from atom.utils.block_tables import WHOLE_PREFIX_BYTES
 
@@ -194,9 +225,11 @@ class PackedCopy:
             # A member that can take plans: compile the planned kernel now, not
             # on the first planned publish mid-serving. Over an all-zero header
             # every member is an empty prefix, so it stores nothing.
-            result.device[: result.row_header_bytes].zero_()
+            (result.host if result.zero_copy else result.device)[
+                : result.row_header_bytes
+            ].zero_()
             result.row_kernel = result.row_launch[(len(members), 1, 1)](
-                result.device,
+                result.scatter_source,
                 result.destinations,
                 result.wide,
                 result.pitches,
@@ -223,18 +256,23 @@ class PackedCopy:
                 self.payload[offset : offset + length] = self.sources[i][:length]
                 offset += -(-length // 16) * 16
                 largest = max(largest, length)
-        prefix = self.prefixes.get(offset)
-        if prefix is None:
-            prefix = self.host[:offset], self.device[:offset]
-            if len(self.prefixes) == 4:
-                del self.prefixes[next(iter(self.prefixes))]
-            self.prefixes[offset] = prefix
-        # Header and payload share this single asynchronous H2D.
-        prefix[1].copy_(prefix[0], non_blocking=True)
+        if not self.zero_copy:
+            prefix = self.prefixes.get(offset)
+            if prefix is None:
+                prefix = self.host[:offset], self.device[:offset]
+                if len(self.prefixes) == 4:
+                    del self.prefixes[next(iter(self.prefixes))]
+                self.prefixes[offset] = prefix
+            # Header and payload share this single asynchronous H2D.
+            prefix[1].copy_(prefix[0], non_blocking=True)
         grid = (len(self.members), -(-largest // _PROGRAM_BYTES), 1)
         if self.kernel is None:
             self.kernel = self.launch[grid](
-                self.device, self.destinations, self.wide, WORDS=_WORDS, num_warps=8
+                self.scatter_source,
+                self.destinations,
+                self.wide,
+                WORDS=_WORDS,
+                num_warps=8,
             )
         else:
             # Both argument storages and their layouts are fixed for this
@@ -242,7 +280,7 @@ class PackedCopy:
             # WORDS rides along, as the JIT call passes it: the launcher of
             # Triton 3.6 parses a kernel's constexpr arguments too, and
             # raises "function takes exactly 14 arguments (13 given)" without.
-            self.kernel[grid](self.device, self.destinations, self.wide, _WORDS)
+            self.kernel[grid](self.scatter_source, self.destinations, self.wide, _WORDS)
         return True
 
     def plan_rows(self, i, plan):
@@ -300,19 +338,22 @@ class PackedCopy:
                 self.payload[offset : offset + length] = self.sources[i][:length]
                 offset += _pad16(length)
                 largest = max(largest, length)
-        # Plan sizes vary step to step: round the DMA up to a few cached sizes.
-        offset = min(-(-offset // _PLANNED_DMA_STEP) * _PLANNED_DMA_STEP, self.capacity)
-        prefix = self.planned_prefixes.get(offset)
-        if prefix is None:
-            prefix = self.host[:offset], self.device[:offset]
-            if len(self.planned_prefixes) == _PLANNED_PREFIX_CACHE:
-                del self.planned_prefixes[next(iter(self.planned_prefixes))]
-            self.planned_prefixes[offset] = prefix
-        prefix[1].copy_(prefix[0], non_blocking=True)
+        if not self.zero_copy:
+            # Plan sizes vary step to step: round the DMA up to a few cached sizes.
+            offset = min(
+                -(-offset // _PLANNED_DMA_STEP) * _PLANNED_DMA_STEP, self.capacity
+            )
+            prefix = self.planned_prefixes.get(offset)
+            if prefix is None:
+                prefix = self.host[:offset], self.device[:offset]
+                if len(self.planned_prefixes) == _PLANNED_PREFIX_CACHE:
+                    del self.planned_prefixes[next(iter(self.planned_prefixes))]
+                self.planned_prefixes[offset] = prefix
+            prefix[1].copy_(prefix[0], non_blocking=True)
         grid = (len(self.members), -(-largest // _PROGRAM_BYTES), 1)
         if self.row_kernel is None:
             self.row_kernel = self.row_launch[grid](
-                self.device,
+                self.scatter_source,
                 self.destinations,
                 self.wide,
                 self.pitches,
@@ -322,6 +363,6 @@ class PackedCopy:
         else:
             # With WORDS, as in `submit`.
             self.row_kernel[grid](
-                self.device, self.destinations, self.wide, self.pitches, _WORDS
+                self.scatter_source, self.destinations, self.wide, self.pitches, _WORDS
             )
         return True
