@@ -358,7 +358,7 @@ def test_the_step_stamps_the_forward_end_before_the_post_forward_poll(monkeypatc
 # -- where the flag applies -------------------------------------------------------
 
 
-def _config(kv, dp_size=1, enable_dwdp=False):
+def _config(kv, dp_size=4, enable_dwdp=True):
     return SimpleNamespace(
         kv_transfer_config=kv,
         parallel_config=SimpleNamespace(data_parallel_size=dp_size),
@@ -368,20 +368,40 @@ def _config(kv, dp_size=1, enable_dwdp=False):
 
 _PRODUCER = {"kv_connector": "mooncake", "kv_role": "kv_producer"}
 _CONSUMER = {"kv_connector": "mooncake", "kv_role": "kv_consumer"}
+_OFFLOAD = {"kv_connector": "mooncake_store", "kv_role": "offload"}
 
 
 @pytest.mark.parametrize(
-    "kv, on",
+    "kv, dp_size, enable_dwdp, on",
     [
-        (_PRODUCER, True),
-        ({"kv_connector": "multi", "connectors": [_PRODUCER, {}]}, True),
-        (_CONSUMER, False),
-        ({"kv_connector": "mooncake_store", "kv_role": "offload"}, False),
+        (_PRODUCER, 4, True, True),
+        ({"kv_connector": "multi", "connectors": [_PRODUCER, _OFFLOAD]}, 4, True, True),
+        (_PRODUCER, 1, False, False),
+        (_PRODUCER, 4, False, False),
+        (_CONSUMER, 4, True, False),
+        (_OFFLOAD, 4, True, False),
+        # An offload tier may take kv_producer (save only): still aggregated.
+        ({"kv_connector": "mooncake_store", "kv_role": "kv_producer"}, 4, True, False),
+        # A P/D connector without kv_role is a producer.
+        ({"kv_connector": "mooncake"}, 4, True, True),
     ],
-    ids=["producer", "multi-producer", "consumer", "offload-only"],
+    ids=[
+        "dwdp-producer",
+        "dwdp-multi-producer",
+        "plain-producer",
+        "lockstep-dp-producer",
+        "dwdp-decode",
+        "dwdp-aggregated",
+        "dwdp-aggregated-save-only-tier",
+        "dwdp-producer-default-role",
+    ],
 )
-def test_the_flag_applies_to_a_producer_only(kv, on, monkeypatch, caplog):
-    config = _config(kv)
+def test_the_flag_runs_on_a_dwdp_prefill_only(
+    kv, dp_size, enable_dwdp, on, monkeypatch, caplog
+):
+    """Measured on a DWDP P/D prefill only; everywhere else it warns and
+    stays off."""
+    config = _config(kv, dp_size=dp_size, enable_dwdp=enable_dwdp)
     engine = SimpleNamespace(label="test")
     monkeypatch.setenv("ATOM_KV_FRESH_POLL_MS", "20")
     with caplog.at_level(logging.WARNING, logger="atom"):
@@ -389,28 +409,15 @@ def test_the_flag_applies_to_a_producer_only(kv, on, monkeypatch, caplog):
     assert (hook is not None) is on
     if on:
         assert hook.wait_s == pytest.approx(0.02) and hook._engine is engine
+        assert not caplog.records
     else:
-        assert "not a P/D producer" in caplog.text
+        [record] = caplog.records
+        assert "stays off: only a DWDP P/D prefill" in record.getMessage()
+    caplog.clear()
     monkeypatch.setenv("ATOM_KV_FRESH_POLL_MS", "0")
-    assert fresh_completion_poll_hook(engine, config) is None
-
-
-@pytest.mark.parametrize(
-    "dp_size, enable_dwdp, on",
-    [(1, False, True), (4, True, True), (4, False, False)],
-    ids=["no-dp", "dwdp", "lockstep-dp"],
-)
-def test_the_flag_stays_off_when_the_dp_ranks_step_in_lockstep(
-    dp_size, enable_dwdp, on, monkeypatch, caplog
-):
-    """A lockstep DP rank's wait would hold the group's forward; DWDP
-    engines step alone."""
-    config = _config(_PRODUCER, dp_size=dp_size, enable_dwdp=enable_dwdp)
-    monkeypatch.setenv("ATOM_KV_FRESH_POLL_MS", "20")
     with caplog.at_level(logging.WARNING, logger="atom"):
-        hook = fresh_completion_poll_hook(SimpleNamespace(label="test"), config)
-    assert (hook is not None) is on
-    assert ("lockstep" in caplog.text) is not on
+        assert fresh_completion_poll_hook(engine, config) is None
+    assert not caplog.records  # off by default says nothing
 
 
 def test_the_fresh_poll_runs_ahead_of_the_load_wait(monkeypatch):
@@ -478,13 +485,20 @@ def _engine_core(monkeypatch, **overrides):
     return cls(MockConfig(**values), "unused", "unused")
 
 
-@pytest.mark.parametrize("poll_ms, on", [("20", True), ("0", False)])
-def test_the_engine_installs_the_hook_on_a_producer(monkeypatch, poll_ms, on):
-    """Through the real `EngineCore.__init__`: a P/D producer engine with the
-    flag set runs the fresh poll as a step hook, at the flag's bound."""
+@pytest.mark.parametrize(
+    "poll_ms, enable_dwdp, on",
+    [("20", True, True), ("0", True, False), ("20", False, False)],
+    ids=["dwdp-on", "dwdp-flag-0", "plain-tp"],
+)
+def test_the_engine_installs_the_hook_on_a_dwdp_prefill(
+    monkeypatch, poll_ms, enable_dwdp, on
+):
+    """Through the real `EngineCore.__init__`: a DWDP P/D prefill engine with
+    the flag set runs the fresh poll as a step hook, at the flag's bound; a
+    plain-TP prefill does not."""
     monkeypatch.setenv("ATOM_KV_FRESH_POLL_MS", poll_ms)
     monkeypatch.setenv("ATOM_OFFLOAD_LOAD_EVENT_WAIT", "0")
-    core = _engine_core(monkeypatch)
+    core = _engine_core(monkeypatch, enable_dwdp=enable_dwdp)
     if on:
         [hook] = core.step_hooks
         assert isinstance(hook, FreshCompletionPoll)

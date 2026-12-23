@@ -283,7 +283,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # P->D sends of a MiniMax page-staging Mooncake producer from a process of
     # their own per stage (`send_process.py`); 0 keeps them in the stage process.
     "ATOM_PD_SEND_PROCESS": lambda: _flag_env("ATOM_PD_SEND_PROCESS", "0"),
-    # P/D producer: before each schedule(), wait up to this many ms for the
+    # DWDP P/D prefill: before each schedule(), wait up to this many ms for the
     # workers' completion answer asked after the last forward, so a send or
     # save that finished during it frees its request one forward earlier
     # (`atom/kv_transfer/completion_poll.py`). 0 = off.
