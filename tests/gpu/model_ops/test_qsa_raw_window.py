@@ -250,18 +250,19 @@ def test_indexer_selection_with_a_window_matches_whole_pages(monkeypatch, is_dra
         lambda: SimpleNamespace(context=context),
     )
     layers = [
-        SimpleNamespace(
-            indexer=indexer,
-            raw_key_cache=_keys(pages, rows),
-            compressed_key_cache=_keys(pages, PAGE_SIZE // COMPRESS_RATIO),
-            # What `bind_caches` fixes for these caches.
-            cache_page_size=PAGE_SIZE,
-            raw_key_windowed=rows != PAGE_SIZE,
-            compressed_key_scale=None,
-            rope_position_cache=None,
-        )
-        for rows in (PAGE_SIZE, 16)
+        SimpleNamespace(indexer=indexer, rotary_emb=None, q_norm=None) for _ in range(2)
     ]
+    # Bound as the allocators bind them, so the window is the one
+    # `bind_caches` decides.
+    for layer, rows in zip(layers, (PAGE_SIZE, 16)):
+        qsa_attention.Qwen4ExpAttention.bind_caches(
+            layer,
+            None,
+            None,
+            _keys(pages, rows),
+            _keys(pages, PAGE_SIZE // COMPRESS_RATIO),
+        )
+    assert [layer.raw_key_windowed for layer in layers] == [False, True]
     table = torch.randperm(pages, device="cuda").to(torch.int32)[None]
     start = 0
     for count in (15, 2, 1, 4075, 4, 1, 1, 4, 37):
