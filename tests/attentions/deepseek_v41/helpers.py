@@ -179,7 +179,7 @@ def decoder_publisher(cache, running_bs, capacity, blocks, device):
         DeepseekV41MetadataBuilder,
     )
 
-    builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
+    builder = metadata_builder(DeepseekV41MetadataBuilder)
     builder.device, builder.geometry = device, cache.geometry
     builder.max_bs, builder.max_num_batched_tokens = running_bs, capacity
     builder.model_runner = SimpleNamespace(

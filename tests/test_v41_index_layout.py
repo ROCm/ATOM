@@ -183,17 +183,11 @@ def cache_cls():
     # Load the actual allocation class independently of the module's GPU
     # scorers/writers. All storage and view arithmetic below runs on CPU.
     path = ROOT / "atom/model_ops/attentions/deepseek_v41/cache.py"
-    allocation_defs = [
-        node
-        for node in ast.parse(path.read_text()).body
-        if isinstance(node, (ast.ClassDef, ast.FunctionDef))
-        and node.name
-        in {
-            "PagedAttentionCache",
-            "_deferred_norm_prefill_window",
-            "_committing_norm_prefill_window",
-        }
-    ]
+    cls = next(
+        n
+        for n in ast.parse(path.read_text()).body
+        if isinstance(n, ast.ClassDef) and n.name == "PagedAttentionCache"
+    )
     namespace = {
         "torch": torch,
         "EntryMajorArena": EntryMajorArena,
@@ -214,7 +208,7 @@ def cache_cls():
         namespace,
     )
     exec(  # noqa: S102 -- executes the production allocation class
-        compile(ast.Module(body=allocation_defs, type_ignores=[]), str(path), "exec"),
+        compile(ast.Module(body=[cls], type_ignores=[]), str(path), "exec"),
         namespace,
     )
     return namespace["PagedAttentionCache"]

@@ -30,7 +30,123 @@ _megatron_engine_registered = False
 # update_weights writes a shard to disk and drops it once it reaches this size, so
 # peak host memory is about one shard plus the largest single tensor, not the model.
 _WEIGHT_SHARD_MAX_BYTES = 1 << 30
-_packed_forward_warning_emitted = False
+
+
+async def _write_safetensors(weights: Any, weight_dir: str | None) -> bool:
+    """Drain ``weights`` into size-capped shards; ``None`` only drains.
+
+    Returns whether the stream yielded any tensor.
+    """
+    from safetensors.torch import save_file
+
+    shard: dict[str, Any] = {}
+    shard_bytes = 0
+    shard_index = 0
+    seen = False
+
+    def write_shard() -> None:
+        nonlocal shard, shard_bytes, shard_index
+        if not shard:
+            return
+        shard_index += 1
+        save_file(shard, f"{weight_dir}/model-{shard_index:05d}.safetensors")
+        shard = {}
+        shard_bytes = 0
+
+    def add_weight(name, tensor) -> None:
+        nonlocal shard_bytes, seen
+        seen = True
+        if weight_dir is None:
+            return
+        contiguous = tensor.detach().contiguous()
+        tensor_bytes = contiguous.nbytes
+        if shard and shard_bytes + tensor_bytes > _WEIGHT_SHARD_MAX_BYTES:
+            write_shard()
+        shard[name] = contiguous.cpu()
+        shard_bytes += tensor_bytes
+        if shard_bytes >= _WEIGHT_SHARD_MAX_BYTES:
+            write_shard()
+
+    if hasattr(weights, "__aiter__"):
+        async for name, tensor in weights:
+            add_weight(name, tensor)
+    else:
+        for name, tensor in weights:
+            add_weight(name, tensor)
+    write_shard()
+    return seen
+
+
+def _left_aligned_mask(lengths: Any, width: int | None = None) -> Any:
+    """``[B, width]`` mask of each row's last ``lengths[b]`` slots.
+
+    Row-major order visits the kept slots row by row, so a jagged ``values``
+    buffer maps onto ``padded[mask]`` one to one.
+    """
+    import torch
+
+    width = int(lengths.max()) if width is None else width
+    columns = torch.arange(width, device=lengths.device)
+    return columns >= (width - lengths)[:, None]
+
+
+SHARED_WEIGHT_DIR_ENV = "ATOMRL_SHARED_WEIGHT_DIR"
+_DEFAULT_STAGING_ROOT = "/dev/shm/atomrl-verl-weights"
+
+
+def _staging_root(
+    replica_node_ids: Any, writer_node_id: str | None, default: str | None
+) -> str | None:
+    """Checkpoint staging root every replica can read from the writer's node."""
+    shared = os.environ.get(SHARED_WEIGHT_DIR_ENV)
+    if shared:
+        return shared
+    nodes = set(replica_node_ids or ())
+    if len(nodes) > 1 or (writer_node_id and nodes and writer_node_id not in nodes):
+        raise RuntimeError(
+            "ATOM replicas are not all on the checkpoint writer's node; set "
+            f"{SHARED_WEIGHT_DIR_ENV} to storage mounted at the same path on every node"
+        )
+    return default
+
+
+def _expected_replicas(config: Any, world_size: int) -> int:
+    """Hybrid replica count verl derives from the rollout config.
+
+    verl gives each replica ``tp * dp * pp`` training workers and ranks the
+    replicas ``0..world_size // that - 1``.
+    """
+    per_replica = (
+        int(config.tensor_model_parallel_size)
+        * int(getattr(config, "data_parallel_size", 1) or 1)
+        * int(getattr(config, "pipeline_model_parallel_size", 1) or 1)
+    )
+    if world_size % per_replica:
+        raise RuntimeError(
+            f"{world_size} training workers do not fill whole ATOM replicas of "
+            f"{per_replica} workers"
+        )
+    return world_size // per_replica
+
+
+def _replica_servers(count: int) -> list[Any]:
+    """Handles of every named server ``ATOMRolloutReplica`` launched."""
+    import ray
+
+    from atomrl.plugin.verl.atom_replica import SERVER_NAMESPACE, server_name
+
+    servers, missing = [], []
+    for rank in range(count):
+        try:
+            servers.append(ray.get_actor(server_name(rank), namespace=SERVER_NAMESPACE))
+        except ValueError:
+            missing.append(rank)
+    if missing:
+        raise RuntimeError(
+            f"ATOM rollout servers for replicas {missing} of {count} not found; "
+            "launch verl with actor_rollout_ref.rollout.name=atom"
+        )
+    return servers
 
 
 # ---------------------------------------------------------------------------
@@ -47,12 +163,9 @@ class ATOMRolloutAdapter:
     """
 
     def __init__(self, config: Any, model_config: Any, device_mesh: Any, **kw: Any):
-        try:
-            from verl.workers.rollout.base import BaseRollout
+        from verl.workers.rollout.base import BaseRollout
 
-            BaseRollout.__init__(self, config, model_config, device_mesh)
-        except ImportError:
-            pass
+        BaseRollout.__init__(self, config, model_config, device_mesh)
         self._manager = None
         self._weight_version = 0
 
@@ -72,7 +185,9 @@ class ATOMRolloutAdapter:
     ) -> None:
         """Write one scoped safetensors checkpoint and reload ATOM."""
         if self._manager is None:
-            logger.debug("ATOMRolloutAdapter.update_weights: no manager; skipping")
+            await self._update_replica_servers(
+                weights, wire_format, kw.get("global_steps")
+            )
             return
         if wire_format != "named_tensors":
             raise NotImplementedError(
@@ -82,80 +197,93 @@ class ATOMRolloutAdapter:
 
         import tempfile
 
-        from safetensors.torch import save_file
-
-        is_async_stream = hasattr(weights, "__aiter__")
-        if is_async_stream:
-            weight_iter = weights.__aiter__()
-            try:
-                first_weight = await anext(weight_iter)
-            except StopAsyncIteration:
-                first_weight = None
-        else:
-            weight_iter = iter(weights)
-            first_weight = next(weight_iter, None)
-        if first_weight is None:
-            logger.warning("ATOMRolloutAdapter.update_weights: empty weight stream")
-            return
-
-        replica_node_ids = set(getattr(self._manager, "replica_node_ids", ()) or ())
-        driver_node_id = getattr(self._manager, "driver_node_id", None)
-        remote_replica = bool(
-            driver_node_id
-            and replica_node_ids
-            and driver_node_id not in replica_node_ids
+        staging_root = _staging_root(
+            getattr(self._manager, "replica_node_ids", ()),
+            getattr(self._manager, "driver_node_id", None),
+            default=None,
         )
-        staging_root = os.environ.get("ATOMRL_SHARED_WEIGHT_DIR")
-        if (len(replica_node_ids) > 1 or remote_replica) and not staging_root:
-            raise RuntimeError(
-                "ATOM replicas are not all on the checkpoint writer's node; "
-                "set ATOMRL_SHARED_WEIGHT_DIR "
-                "to storage mounted at the same path on every node"
-            )
-
         self._weight_version += 1
-        with tempfile.TemporaryDirectory(
-            prefix=f"atomrl-verl-v{self._weight_version:06d}-",
-            dir=staging_root,
-        ) as weight_dir:
-            shard: dict[str, Any] = {}
-            shard_bytes = 0
-            shard_index = 0
-
-            def write_shard() -> None:
-                nonlocal shard, shard_bytes, shard_index
-                if not shard:
-                    return
-                shard_index += 1
-                save_file(
-                    shard,
-                    f"{weight_dir}/model-{shard_index:05d}.safetensors",
-                )
-                shard = {}
-                shard_bytes = 0
-
-            def add_weight(name, tensor) -> None:
-                nonlocal shard_bytes
-                contiguous = tensor.detach().contiguous()
-                tensor_bytes = contiguous.nbytes
-                if shard and shard_bytes + tensor_bytes > _WEIGHT_SHARD_MAX_BYTES:
-                    write_shard()
-                shard[name] = contiguous.cpu()
-                shard_bytes += tensor_bytes
-                if shard_bytes >= _WEIGHT_SHARD_MAX_BYTES:
-                    write_shard()
-
-            add_weight(*first_weight)
-            if is_async_stream:
-                async for name, tensor in weight_iter:
-                    add_weight(name, tensor)
-            else:
-                for name, tensor in weight_iter:
-                    add_weight(name, tensor)
-            write_shard()
+        try:
+            staging = tempfile.TemporaryDirectory(
+                prefix=f"atomrl-verl-v{self._weight_version:06d}-",
+                dir=staging_root,
+            )
+        except OSError:
+            await _write_safetensors(weights, None)
+            raise
+        with staging as weight_dir:
+            if not await _write_safetensors(weights, weight_dir):
+                logger.warning("ATOMRolloutAdapter.update_weights: empty weight stream")
+                return
             self._manager.wake_all(tags=["weights"])
             self._manager.reload_weights_from_path(weight_dir)
             self._manager.wake_all(tags=["kv_cache"])
+
+    async def _update_replica_servers(
+        self, weights: Any, wire_format: str, global_steps: int | None = None
+    ) -> None:
+        """Sync weights into the servers ``ATOMRolloutReplica`` launched.
+
+        verl calls this on every trainer rank and the stream all-gathers each
+        tensor, so every rank drains it; rank 0 alone writes one checkpoint and
+        reloads every replica, which must share its filesystem.
+        """
+        import asyncio
+        import tempfile
+
+        import ray
+        import torch.distributed as dist
+
+        if wire_format != "named_tensors":
+            raise NotImplementedError(
+                f"ATOM rollout does not support verl {wire_format!r} weight updates; "
+                "use the named_tensors wire format"
+            )
+        is_leader = not dist.is_initialized() or dist.get_rank() == 0
+        if not is_leader:
+            await _write_safetensors(weights, None)
+            return
+
+        try:
+            world_size = dist.get_world_size() if dist.is_initialized() else 1
+            servers = _replica_servers(_expected_replicas(self.config, world_size))
+            root = _staging_root(
+                await asyncio.gather(*[s.node_id.remote() for s in servers]),
+                ray.get_runtime_context().get_node_id(),
+                default=_DEFAULT_STAGING_ROOT,
+            )
+        except RuntimeError:
+            # The stream all-gathers every tensor; peers block until rank 0 drains it.
+            await _write_safetensors(weights, None)
+            raise
+        self._weight_version += 1
+        try:
+            os.makedirs(root, exist_ok=True)
+            staging = tempfile.TemporaryDirectory(
+                prefix=f"weight_v{self._weight_version:06d}-",
+                dir=root,
+                ignore_cleanup_errors=True,
+            )
+        except OSError:
+            await _write_safetensors(weights, None)
+            raise
+        # The directory outlives every reload: gather waits for all of them,
+        # failed or not, before the context removes it.
+        with staging as weight_dir:
+            if not await _write_safetensors(weights, weight_dir):
+                logger.warning("ATOMRolloutAdapter.update_weights: empty weight stream")
+                return
+            results = await asyncio.gather(
+                *[s.reload_weights_from_path.remote(weight_dir) for s in servers],
+                return_exceptions=True,
+            )
+        errors = [r for r in results if isinstance(r, BaseException)]
+        if errors:
+            raise errors[0]
+        if global_steps is not None:
+            await asyncio.gather(
+                *[s.set_global_steps.remote(global_steps) for s in servers]
+            )
 
     async def release(self) -> None:
         if self._manager is not None:
@@ -174,10 +302,7 @@ class ATOMRolloutAdapter:
 
 
 def _make_engine_classes():
-    """Lazily create engine adapter classes that inherit from verl's BaseEngine.
-
-    Deferred to avoid importing verl at module-level (it may not be installed).
-    """
+    """Create engine adapter classes that inherit from verl's BaseEngine."""
     from verl.workers.engine.base import BaseEngine as VerlBaseEngine
 
     # Collect all methods from BaseEngine that raise NotImplementedError
@@ -190,12 +315,8 @@ def _make_engine_classes():
     ):
         if _name.startswith("_"):
             continue
-        try:
-            src = _inspect.getsource(_method)
-            if "raise NotImplementedError" in src:
-                _delegate_methods.append(_name)
-        except (OSError, TypeError):
-            pass
+        if "raise NotImplementedError" in _inspect.getsource(_method):
+            _delegate_methods.append(_name)
 
     class _AtomRLFSDP2Engine(VerlBaseEngine):
         """Delegates to ``atomrl.engine.training.fsdp_engine.FSDP2EngineWithLMHead``."""
@@ -307,12 +428,10 @@ def _make_engine_classes():
             # Convert to plain dict — AtomRL engine expects dict, and
             # we avoid TensorDict's NonTensorData/boolean conversion issues
             plain = {}
-            has_nested = False
             for k in list(data.keys()):
                 v = data[k]
                 if isinstance(v, torch.Tensor):
                     if v.is_nested:
-                        has_nested = True
                         plain[k] = torch.nested.to_padded_tensor(v, 0)
                     else:
                         plain[k] = v
@@ -321,14 +440,32 @@ def _make_engine_classes():
                 else:
                     plain[k] = v
 
-            global _packed_forward_warning_emitted
-            if plain.get("use_packed_forward") and not _packed_forward_warning_emitted:
-                logger.warning(
-                    "atomrl plugin disables verl packed forward because the "
-                    "adapter converts nested inputs to padded dense tensors"
-                )
-                _packed_forward_warning_emitted = True
-            plain["use_packed_forward"] = False
+            # verl 0.10 sends no-padding batches: input_ids is a jagged
+            # prompt+response tensor. AtomRL's packed varlen forward, the one
+            # validated against verl, packs left-padded rows and drops the pads.
+            keys = data.keys()  # TensorDict rejects `in` on itself
+            input_ids = data["input_ids"] if "input_ids" in keys else None
+            if isinstance(input_ids, torch.Tensor) and input_ids.is_nested:
+                tokens = input_ids.values()
+                keep = _left_aligned_mask(input_ids.offsets().diff())
+                padded = tokens.new_zeros(keep.shape)
+                padded[keep] = tokens
+                mask = keep.to(tokens.dtype)
+                plain["input_ids"] = padded
+                plain["attention_mask"] = mask
+                plain["position_ids"] = (mask.cumsum(dim=1) - 1).clamp(min=0)
+                plain["use_packed_forward"] = True
+            else:
+                plain["use_packed_forward"] = False
+            if isinstance(plain.get("input_ids"), torch.Tensor):
+                plain["_row_index"] = torch.arange(plain["input_ids"].shape[0])
+
+            # verl always sends max_token_len_per_gpu and lets use_dynamic_bsz
+            # choose; the AtomRL engine prefers a token budget whenever present.
+            if not plain.get("use_dynamic_bsz", True):
+                plain.pop("max_token_len_per_gpu", None)
+                if plain.get("micro_batch_size_per_gpu"):
+                    plain["micro_batch_size"] = int(plain["micro_batch_size_per_gpu"])
 
             # Build meta dict for AtomRL engine
             meta = {}
@@ -355,167 +492,165 @@ def _make_engine_classes():
                 if am is not None and isinstance(am, torch.Tensor):
                     plain["batch_num_tokens"] = int(am.sum().item())
 
-            # Reconstruct input_ids from prompts+responses
-            if has_nested:
-                prompts = plain.get("prompts")
-                responses = plain.get("responses")
-                if prompts is not None and responses is not None:
-                    new_ids = torch.cat([prompts, responses], dim=1)
-                    plain["input_ids"] = new_ids
-                    seq_len = new_ids.shape[1]
-                    plain["position_ids"] = (
-                        torch.arange(seq_len, device=new_ids.device)
-                        .unsqueeze(0)
-                        .expand(new_ids.shape[0], -1)
-                    )
-
             return plain
 
         @staticmethod
-        def _restore_standard_attention():
-            """Undo AtomRL's varlen attention monkey-patch if installed."""
-            try:
-                from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
-
-                from atomrl.engine.training.packing import _original_attn_fn
-
-                if _original_attn_fn is not None:
-                    ALL_ATTENTION_FUNCTIONS["sdpa"] = _original_attn_fn
-            except (ImportError, AttributeError):
-                pass
+        def _sequence_lengths(verl_data):
+            input_ids = verl_data["input_ids"]
+            if input_ids.is_nested:
+                return input_ids.offsets().diff()
+            return verl_data["attention_mask"].sum(dim=1)
 
         @staticmethod
-        def _flatten_output(output, original_data):
-            """Convert padded [B, S-1] outputs to flat [total_nnz] for verl.
+        def _padded_to_nested(model_output, lengths):
+            """Turn left-padded ``[B, S-1]`` per-token outputs into verl's jagged layout.
 
-            Uses the original TensorDict (with NestedTensor prompts/responses)
-            to compute per-sequence lengths that match verl's expectations.
+            A row of length ``L`` holds the scores of its tokens ``1..L-1`` in the
+            last ``L-1`` slots; verl's jagged rows carry the same shift plus one
+            trailing slot.
             """
             import torch
 
+            nested = {}
+            for key, value in model_output.items():
+                if not isinstance(value, torch.Tensor) or value.dim() < 2:
+                    nested[key] = value
+                    continue
+                if value.shape[0] != len(lengths):
+                    raise RuntimeError(
+                        f"AtomRL returned {value.shape[0]} rows of {key!r} for "
+                        f"{len(lengths)} verl sequences"
+                    )
+                padded = torch.nn.functional.pad(value, (0, 1), value=0.0)
+                row_lengths = torch.as_tensor(lengths, device=padded.device).long()
+                values = padded[_left_aligned_mask(row_lengths, padded.shape[1])]
+                offsets = torch.zeros(len(lengths) + 1, dtype=torch.long)
+                offsets[1:] = row_lengths.cpu().cumsum(0)
+                nested[key] = torch.nested.nested_tensor_from_jagged(
+                    values, offsets.to(values.device)
+                )
+            return nested
+
+        @classmethod
+        def _flatten_output(cls, output, original_data):
             if not isinstance(output, dict):
                 return output
-            mo = output.get("model_output", {})
-            if not isinstance(mo, dict):
-                return output
-
-            def require_original_field(name: str):
-                if name not in original_data:
-                    raise KeyError(
-                        f"verl original_data is missing required field {name!r}"
-                    )
-                return original_data[name]
-
-            # Compute per-sequence actual lengths from original data
-            require_original_field("prompts")
-            require_original_field("responses")
-            # Get total_nnz from original NestedTensor input_ids
-            input_ids_orig = original_data.get("input_ids")
-            if input_ids_orig is not None and input_ids_orig.is_nested:
-                total_nnz = input_ids_orig.values().shape[0]
-                seq_lens = input_ids_orig.offsets().diff()
-            else:
-                am = require_original_field("attention_mask")
-                seq_lens = am.sum(dim=1)
-                total_nnz = int(seq_lens.sum().item())
-
-            for key in ("log_probs", "entropy", "sum_pi_squared"):
-                val = mo.get(key)
-                if val is None or not isinstance(val, torch.Tensor):
-                    continue
-                if val.dim() < 2:
-                    continue
-                # val is [B, S-1] padded; pad to [B, S] then extract per-seq
-                padded = torch.nn.functional.pad(val, (0, 1), value=0.0)
-                parts = []
-                for i in range(val.shape[0]):
-                    slen = int(seq_lens[i])
-                    parts.append(padded[i, :slen])
-                result = torch.cat(parts, dim=0)
-
-                logger.debug(
-                    "flattened %s from padded=%s to flat=%s "
-                    "(seq_lens=%s, total_nnz=%d)",
-                    key,
-                    tuple(val.shape),
-                    tuple(result.shape),
-                    seq_lens.tolist(),
-                    total_nnz,
+            model_output = output.get("model_output")
+            if isinstance(model_output, dict):
+                output["model_output"] = cls._padded_to_nested(
+                    model_output, cls._sequence_lengths(original_data)
                 )
-                mo[key] = result
-
             return output
 
-        @staticmethod
-        def _pad_to_flat(tensor, seq_lens):
-            """Convert padded [B, S] tensor to flat [total_nnz] using seq_lens."""
-            import torch
+        def _wrap_loss_function(self, loss_function, original_data):
+            """Run verl's loss on the verl rows behind each AtomRL micro-batch.
 
-            if (
-                tensor is None
-                or not isinstance(tensor, torch.Tensor)
-                or tensor.dim() < 2
-            ):
-                return tensor
-            if tensor.shape[0] != len(seq_lens):
-                return tensor
-            parts = []
-            for i in range(tensor.shape[0]):
-                slen = min(int(seq_lens[i]), tensor.shape[1])
-                parts.append(tensor[i, :slen])
-            return torch.cat(parts, dim=0)
-
-        def _wrap_loss_function(self, loss_function):
-            """Wrap loss_function so ppo_loss sees flat [total_nnz] tensors."""
-            import torch
-
+            AtomRL splits the padded batch itself; ``_row_index`` maps every
+            micro-batch back to verl's jagged TensorDict, which verl's losses
+            read prompts, responses, and masks from.
+            """
             if loss_function is None:
-                return loss_function
-            pad_to_flat = self._pad_to_flat
+                return None
+            from verl.utils import tensordict_utils as tu
 
             def _wrapped(model_output, data, **kwargs):
-                # Compute seq_lens for this micro-batch from attention_mask
-                am = data.get("attention_mask")
-                if am is not None and isinstance(am, torch.Tensor) and am.dim() == 2:
-                    mb_seq_lens = am.sum(dim=1)
-                else:
-                    return loss_function(model_output=model_output, data=data, **kwargs)
-
-                # Flatten model_output tensors (log_probs, entropy)
-                if isinstance(model_output, dict):
-                    for key in list(model_output.keys()):
-                        model_output[key] = pad_to_flat(model_output[key], mb_seq_lens)
-
-                # Convert plain dict back to TensorDict for ppo_loss
-                # (ppo_loss calls data.select().to_padded_tensor())
-                if isinstance(data, dict) and not hasattr(data, "select"):
-                    from tensordict import NonTensorData as NTD
-                    from tensordict import TensorDict as TD
-
-                    td_items = {}
-                    B = int(mb_seq_lens.shape[0])
-                    # Use CUDA device — model_output tensors are on GPU
-                    device = torch.device("cuda")
-                    for k, v in data.items():
-                        if isinstance(v, torch.Tensor):
-                            td_items[k] = v.to(device)
-                        else:
-                            td_items[k] = NTD(v)
-                    data = TD(td_items, batch_size=[B], device=device)
-
-                return loss_function(model_output=model_output, data=data, **kwargs)
+                rows = data["_row_index"].cpu()
+                verl_batch = tu.index_select_tensor_dict(original_data, rows)
+                nested = self._padded_to_nested(
+                    model_output, self._sequence_lengths(verl_batch)
+                )
+                device = next(v.device for v in nested.values() if hasattr(v, "device"))
+                loss, metrics = loss_function(
+                    model_output=nested, data=verl_batch.to(device), **kwargs
+                )
+                if data.get("_padding_micro_batch"):
+                    loss = loss * 0.0
+                    metrics = self._zero_summed_metrics(metrics)
+                return loss, metrics
 
             return _wrapped
 
         @staticmethod
-        def _sanitize_metrics(output):
-            """Convert Metric objects to lists of floats for verl compatibility.
+        def _assign_loss_normalizers(data):
+            """Attach the global token count and DP size verl's losses normalize by."""
+            import torch
+            import torch.distributed as dist
+            from tensordict import TensorDict
+            from verl.utils import tensordict_utils as tu
 
-            verl's _postprocess_output expects each metric value to be a list
-            (one element per micro-batch) and uses chain.from_iterable to flatten.
+            if not isinstance(data, TensorDict):
+                return
+            keys = data.keys()  # TensorDict rejects `in` on itself
+            if "loss_mask" not in keys:
+                return
+            loss_mask = data["loss_mask"]
+            if loss_mask.is_nested:
+                loss_mask = loss_mask.values()
+            num_tokens = loss_mask.sum()
+            dp_size = 1
+            if dist.is_initialized():
+                if torch.cuda.is_available():
+                    num_tokens = num_tokens.to(torch.cuda.current_device())
+                dist.all_reduce(num_tokens, op=dist.ReduceOp.SUM)
+                dp_size = dist.get_world_size()
+            tu.assign_non_tensor(
+                data, sp_size=1, batch_num_tokens=num_tokens.item(), dp_size=dp_size
+            )
+
+        def _with_wrapped_loss(self, args, kwargs, original_data):
+            if args and args[0] is not None or kwargs.get("loss_function") is not None:
+                self._assign_loss_normalizers(original_data)
+            if args:
+                args = (self._wrap_loss_function(args[0], original_data), *args[1:])
+            elif "loss_function" in kwargs:
+                kwargs = dict(kwargs)
+                kwargs["loss_function"] = self._wrap_loss_function(
+                    kwargs["loss_function"], original_data
+                )
+            return args, kwargs
+
+        @staticmethod
+        def _zero_summed_metrics(metrics):
+            """Padding micro-batches repeat real rows; drop their share of summed metrics."""
+            from verl.utils.metric.utils import AggregationType, Metric
+
+            zeroed = {}
+            for key, value in metrics.items():
+                if (
+                    isinstance(value, Metric)
+                    and value.aggregation == AggregationType.SUM
+                ):
+                    value = Metric(
+                        aggregation=value.aggregation, value=[0.0] * len(value.values)
+                    )
+                zeroed[key] = value
+            return zeroed
+
+        @staticmethod
+        def _sanitize_metrics(output):
+            """Shape AtomRL's per-micro-batch metrics the way verl's engines return them.
+
+            verl's loss metrics are ``Metric`` objects: one per key, holding a value
+            per micro-batch, which the worker aggregates across DP with
+            ``Metric.aggregate_dp``. Plain values become lists of lists, which the
+            worker flattens with ``chain.from_iterable``.
             """
             if not isinstance(output, dict):
                 return output
+            from verl.utils.metric.utils import Metric
+
+            metrics = output.get("metrics")
+            if isinstance(metrics, dict):
+                for key, value in list(metrics.items()):
+                    if (
+                        isinstance(value, list)
+                        and value
+                        and isinstance(value[0], Metric)
+                    ):
+                        merged = value[0].init_list()
+                        for item in value:
+                            merged.append(item)
+                        metrics[key] = merged
             # Wrap loss values: verl expects list-of-lists for flattening
             loss = output.get("loss")
             if isinstance(loss, list) and loss and not isinstance(loss[0], list):
@@ -533,6 +668,8 @@ def _make_engine_classes():
             metrics = output.get("metrics")
             if isinstance(metrics, dict):
                 for k, v in list(metrics.items()):
+                    if isinstance(v, Metric):
+                        continue
                     if isinstance(v, list):
                         # Ensure list-of-lists and convert Metric objects
                         fixed = []
@@ -566,31 +703,23 @@ def _make_engine_classes():
 
         def train_batch(self, data, *args, **kwargs):
             plain = self._sanitize_verl_data(data)
-            self._restore_standard_attention()
-
-            # Wrap loss_function to flatten padded → flat for ppo_loss
-            if args:
-                args = list(args)
-                args[0] = self._wrap_loss_function(args[0])
-            elif "loss_function" in kwargs:
-                kwargs["loss_function"] = self._wrap_loss_function(
-                    kwargs["loss_function"]
-                )
-
+            args, kwargs = self._with_wrapped_loss(args, kwargs, data)
             output = self._inner.train_batch(plain, *args, **kwargs)
             output = self._sanitize_metrics(output)
             return self._flatten_output(output, data)
 
         def infer_batch(self, data, *args, **kwargs):
             plain = self._sanitize_verl_data(data)
-            self._restore_standard_attention()
+            args, kwargs = self._with_wrapped_loss(args, kwargs, data)
             output = self._inner.infer_batch(plain, *args, **kwargs)
+            output = self._sanitize_metrics(output)
             return self._flatten_output(output, data)
 
         def forward_backward_batch(self, data, *args, **kwargs):
             plain = self._sanitize_verl_data(data)
-            self._restore_standard_attention()
+            args, kwargs = self._with_wrapped_loss(args, kwargs, data)
             output = self._inner.forward_backward_batch(plain, *args, **kwargs)
+            output = self._sanitize_metrics(output)
             return self._flatten_output(output, data)
 
         def get_per_tensor_param_shard(self, **kwargs):
@@ -609,17 +738,21 @@ def _make_engine_classes():
                 "use the naive or nccl checkpoint backend"
             )
 
+    def _make_forwarder(name):
+        def _forwarder(self, *a, **kw):
+            method = getattr(self._inner, name, None)
+            if method is None:
+                raise NotImplementedError(
+                    f"AtomRL {type(self._inner).__name__} does not implement {name}"
+                )
+            return method(*a, **kw)
+
+        _forwarder.__name__ = name
+        return _forwarder
+
     # Dynamically add forwarding methods for all BaseEngine abstract methods
     for _mname in _delegate_methods:
         if _mname not in _AtomRLFSDP2Engine.__dict__:
-
-            def _make_forwarder(name):
-                def _forwarder(self, *a, **kw):
-                    return getattr(self._inner, name)(*a, **kw)
-
-                _forwarder.__name__ = name
-                return _forwarder
-
             setattr(_AtomRLFSDP2Engine, _mname, _make_forwarder(_mname))
 
     class _AtomRLMegatronEngine(VerlBaseEngine):
@@ -643,14 +776,6 @@ def _make_engine_classes():
 
     for _mname in _delegate_methods:
         if _mname not in _AtomRLMegatronEngine.__dict__:
-
-            def _make_forwarder(name):
-                def _forwarder(self, *a, **kw):
-                    return getattr(self._inner, name)(*a, **kw)
-
-                _forwarder.__name__ = name
-                return _forwarder
-
             setattr(_AtomRLMegatronEngine, _mname, _make_forwarder(_mname))
 
     return _AtomRLFSDP2Engine, _AtomRLMegatronEngine
@@ -672,75 +797,54 @@ def register() -> None:
     global _megatron_engine_registered
 
     if not _rollout_registered:
-        try:
-            from verl.workers.rollout.base import _ROLLOUT_REGISTRY
+        from verl.workers.rollout.base import _ROLLOUT_REGISTRY
 
-            _ROLLOUT_REGISTRY[("atom", "async")] = (
-                "atomrl.plugin.verl.register.ATOMRolloutAdapter"
-            )
-            _rollout_registered = True
-            logger.info("atomrl: registered ATOM rollout in verl._ROLLOUT_REGISTRY")
-        except ImportError:
-            logger.warning(
-                "atomrl: verl.workers.rollout.base not importable; "
-                "skipped rollout registration"
-            )
+        _ROLLOUT_REGISTRY[("atom", "async")] = (
+            "atomrl.plugin.verl.register.ATOMRolloutAdapter"
+        )
+        _rollout_registered = True
+        logger.info("atomrl: registered ATOM rollout in verl._ROLLOUT_REGISTRY")
 
-    # Also register in RolloutReplicaRegistry (used by v0 legacy trainer)
+    # Also register in RolloutReplicaRegistry (verl's rollout server launcher)
     if not _replica_registered:
-        try:
-            from verl.workers.rollout.replica import RolloutReplicaRegistry
+        from verl.workers.rollout.replica import RolloutReplicaRegistry
 
-            def _load_atom():
-                from atomrl.plugin.verl.atom_replica import ATOMRolloutReplica
+        def _load_atom():
+            from atomrl.plugin.verl.atom_replica import ATOMRolloutReplica
 
-                return ATOMRolloutReplica
+            return ATOMRolloutReplica
 
-            if "atom" not in RolloutReplicaRegistry._registry:
-                RolloutReplicaRegistry.register("atom", _load_atom)
-                logger.info(
-                    "atomrl: registered ATOM in RolloutReplicaRegistry (v0 compat)"
-                )
-            _replica_registered = True
-        except (ImportError, KeyError, RuntimeError, ValueError) as e:
-            logger.warning("atomrl: replica registration failed: %s", e)
+        if "atom" not in RolloutReplicaRegistry._registry:
+            RolloutReplicaRegistry.register("atom", _load_atom)
+            logger.info("atomrl: registered ATOM in RolloutReplicaRegistry")
+        _replica_registered = True
 
     if _fsdp_engines_registered and _megatron_engine_registered:
         return
 
-    try:
-        from verl.workers.engine.base import EngineRegistry as VerlEngineRegistry
+    from verl.workers.engine.base import EngineRegistry as VerlEngineRegistry
 
-        FSDP2Cls, MegatronCls = _make_engine_classes()
-    except (AttributeError, ImportError, TypeError) as e:
-        logger.warning("atomrl: engine adapter initialization failed: %s", e)
-        return
+    FSDP2Cls, MegatronCls = _make_engine_classes()
 
     if not _fsdp_engines_registered:
-        try:
-            VerlEngineRegistry.register(
-                model_type="language_model",
-                backend=["atomrl_fsdp", "atomrl_fsdp2"],
-                device=["cuda"],
-            )(FSDP2Cls)
-            _fsdp_engines_registered = True
-            logger.info(
-                "atomrl: registered atomrl_fsdp/atomrl_fsdp2 in verl EngineRegistry"
-            )
-        except (ImportError, KeyError, RuntimeError, ValueError) as e:
-            logger.warning("atomrl: FSDP engine registration failed: %s", e)
+        VerlEngineRegistry.register(
+            model_type="language_model",
+            backend=["atomrl_fsdp", "atomrl_fsdp2"],
+            device=["cuda"],
+        )(FSDP2Cls)
+        _fsdp_engines_registered = True
+        logger.info(
+            "atomrl: registered atomrl_fsdp/atomrl_fsdp2 in verl EngineRegistry"
+        )
 
     if not _megatron_engine_registered:
-        try:
-            VerlEngineRegistry.register(
-                model_type="language_model",
-                backend="atomrl_megatron",
-                device=["cuda"],
-            )(MegatronCls)
-            _megatron_engine_registered = True
-            logger.info("atomrl: registered atomrl_megatron in verl EngineRegistry")
-        except (ImportError, KeyError, RuntimeError, ValueError) as e:
-            logger.warning("atomrl: Megatron engine registration failed: %s", e)
+        VerlEngineRegistry.register(
+            model_type="language_model",
+            backend="atomrl_megatron",
+            device=["cuda"],
+        )(MegatronCls)
+        _megatron_engine_registered = True
+        logger.info("atomrl: registered atomrl_megatron in verl EngineRegistry")
 
 
 # Auto-register when this module is imported (verl's plugin loader calls

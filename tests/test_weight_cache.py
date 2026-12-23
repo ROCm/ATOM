@@ -451,6 +451,8 @@ def test_the_tensors_of_the_checkpoint_held_are_read_once_from_what_was_loaded(
         # Which layers EPLB places, so which take redundant expert slots.
         "ATOM_EPLB_DECODER_LAYERS",
         "ATOM_EPLB_DECODE_STATS",
+        # Whether a Qwen3.8 hyper-connection builds the MFMA mix's weights.
+        "ATOM_QWEN4_EXP_HC_MFMA",
     ],
 )
 def test_a_backend_switch_loading_goes_by_is_in_the_key(tmp_path, monkeypatch, name):
@@ -1886,6 +1888,65 @@ def test_a_daemon_rank_gives_its_holder_what_it_loaded(monkeypatch):
     assert (conn, label) == ("conn", "TP0")
 
 
+def test_a_daemon_rank_follows_eplb_moves_of_its_drafter(monkeypatch, cache_dir):
+    # include_draft_layers: a server tells the drafter's moves at DRAFT_PLACE.
+    # The holder must know those places, or it refuses the next hand-out.
+    weights = {1: torch.zeros(64, dtype=torch.uint8)}
+    drafts = {2: torch.zeros(64, dtype=torch.uint8)}
+    layer = {"params": {"w": {"storage": 1}}, "buffers": {}, "attrs": {}}
+    draft_layer = {"params": {"w": {"storage": 2}}, "buffers": {}, "attrs": {}}
+    served = []
+
+    def get_model(config, device, load):
+        load.key = {"rank": 0}
+        export = {"unshippable": [], "plan": {"layers.0": layer}, "views": weights}
+        process = {"changes": [], "views": {}}
+        load.rec = SimpleNamespace(export=export, process=process, built={}, model=None)
+        load.rec.loaded = {"layers.0.w"}
+        draft_export = {
+            "unshippable": [],
+            "plan": {"layers.0": draft_layer},
+            "views": drafts,
+        }
+        load.draft = SimpleNamespace(
+            export=draft_export,
+            process={"changes": [], "views": {}},
+            built={},
+            loaded={"layers.0.w"},
+        )
+
+    with atom_without_aiter() as load:
+        daemon = load("atom.model_loader.weight_cache.daemon")
+        for name, fake in (
+            ("get_model", get_model),
+            ("worker_process_name", lambda config, rank: "TP0"),
+            ("_release_other_memory", lambda views, device, label: None),
+            ("share_storages", lambda views: dict.fromkeys(views)),
+            ("_leave_out_shared", lambda d, target: []),
+            ("_Holder", lambda *args: served.append(args)),
+            ("_own_device_memory", lambda device: 0),
+        ):
+            monkeypatch.setattr(daemon, name, fake)
+        lock = SimpleNamespace(set_state=lambda state, **info: None)
+        daemon._load_and_serve(
+            SimpleNamespace(), 0, torch.device("cpu"), "conn", lock, 0.0, {}
+        )
+        at = f"{daemon.DRAFT_PLACE}.layers.0"
+    ((_, payload, views, _, _, places),) = served
+    assert payload["draft"] is not None and set(views) == {1, 2}
+    # The drafter's storages, at its place as a server names it.
+    assert places == {"layers.0": {1}, at: {2}}
+    # A server moves the drafter's experts and says so: the next hand-out
+    # finds them as it left them, not changed by nobody.
+    holder, _ = _holder(views, places)
+    holder._connected(+1)
+    holder._moves({"moving": {43: at}})
+    views[2][:4] = 7
+    holder._moves({"moved": {43: at}})
+    assert holder._check() == [] and not holder._unknown
+    holder.lock.release()
+
+
 def test_dp_attention_gives_every_tp_rank_an_engine_config_of_its_own():
     # What a daemon lays its ranks out with (run_daemon), as CoreManager does.
     engine_config = engine_core_mgr.engine_config
@@ -1961,10 +2022,21 @@ def _config(session=_SESSION):
     )
 
 
-def _from_cache(client, config=None):
+def _from_cache(client, config=None, model_class=None):
     return client.load_from_cache(
-        config or _config(), _Model, torch.device("cpu"), rank=0
+        config or _config(), model_class or _Model, torch.device("cpu"), rank=0
     )
+
+
+class _MoEModel(_Model):
+    """A model with an MoE layer EPLB places, known by its id."""
+
+    moe_layer = 3
+
+    def __init__(self, config):
+        super().__init__(config)
+        self.moe = nn.Module()
+        self.moe.layer_id = self.moe_layer
 
 
 class _Conn:
@@ -2039,12 +2111,14 @@ def loop(client, monkeypatch):
 
 
 def test_a_rank_maps_the_weights_of_the_launchs_daemon(loop, client):
-    # Its Config says where the launch before left a layer's experts.
-    model = _from_cache(client, _config({**_SESSION, "placement": {3: [1, 0]}}))
+    # Its Config says where the launch before left a layer's experts (layer
+    # 43 is no layer of the model: its drafter's, say).
+    config = _config({**_SESSION, "placement": {3: [1, 0], 43: [0, 1]}})
+    model = _from_cache(client, config, _MoEModel)
     assert isinstance(model, _Model) and loop.stopped == 0
     # EPLB is told before its runtime starts: to tell the daemon, on the
     # connection the model came over, where it moves the experts of the model
-    # as loaded; and the placement to start from.
+    # as loaded; and the placement its layers start from.
     (moving, moved), start = loop.eplb
     experts = moving.__self__
     assert moved.__self__ is experts and experts._sock is loop.conns[-1]
@@ -2070,15 +2144,39 @@ class _Drafter:
         self.attached = (target, loaded)
 
 
+class _MoEDraftModel(_MoEModel):
+    moe_layer = 43
+
+
+class _MoEDrafter(_Drafter):
+    def __init__(self, config):
+        self.model = _MoEDraftModel(config)
+
+
 def test_drafter_comes_from_the_daemon_the_model_came_from(loop, client, monkeypatch):
-    monkeypatch.setattr(client, "construct_drafter", lambda c, d, r: _Drafter(c))
+    monkeypatch.setattr(client, "construct_drafter", lambda c, d, r: _MoEDrafter(c))
     cpu = torch.device("cpu")
-    config = _config()
-    target = _from_cache(client, config)
+    config = _config({**_SESSION, "placement": {3: [1, 0], 43: [0, 1]}})
+    target = _from_cache(client, config, _MoEModel)
+    # Until the drafter is mapped from the daemon, only the model's layers
+    # start where the daemon has them.
+    assert loop.eplb[1] == {3: [1, 0]}
     drafter = client.load_drafter_from_cache(config, cpu, None, target, rank=0)
     assert drafter.attached == (target, {"mtp.0.w"})
     # The one the daemon holds: a `load` writes it too.
     assert client.disk_drafter_refusal() is None
+    # EPLB's draft moves (include_draft_layers) are told to the daemon at the
+    # drafter's place, and its draft layers start where the daemon has them.
+    moving, _ = loop.eplb[0]
+    sent = []
+    monkeypatch.setattr(client, "_send", lambda sock, said: sent.append(said))
+    moving({43: drafter.model})
+    assert sent == [{"moving": {43: client.DRAFT_PLACE}}]
+    assert loop.eplb[2:] == [{3: [1, 0], 43: [0, 1]}]
+    # A module the daemon does not hold (a drafter read from disk) is not told.
+    sent.clear()
+    moving({44: torch.nn.Linear(1, 1)})
+    assert sent == []
     # Taken once: a later drafter has nothing to map (a disk load follows).
     assert client.load_drafter_from_cache(config, cpu, None, target, rank=0) is None
     # One built differently loads from disk, after unregistering its meta build.
@@ -2384,6 +2482,7 @@ def _launch_config(**settings):
             data_parallel_size=1, data_parallel_size_local=1, data_parallel_rank=0
         ),
         is_multinode_tp=False,
+        enable_dwdp=False,
     )
     vars(config).update(settings)
     return config
@@ -2404,6 +2503,12 @@ def test_a_launch_the_cache_does_not_serve_loads_from_disk(launch, monkeypatch):
         "pipeline parallelism",
         "sequence parallelism",
     ]
+
+
+def test_a_dwdp_launch_loads_from_disk():
+    """DWDP exports its expert slices to its peers over CUDA IPC; torch does
+    not export a slice mapped from a daemon's memory."""
+    assert preload.unsupported(_launch_config(enable_dwdp=True)) == ["--enable-dwdp"]
 
 
 def test_every_rank_finds_the_same_launch_unsupported():
@@ -2505,9 +2610,10 @@ def test_a_markov_head_built_ahead_of_its_weights_arms_lossless_sampling(monkeyp
         def supported(w1, w2):
             asked.extend([w1, w2])
 
-        monkeypatch.setattr(lossless, "markov_weights_unsupported", supported)
+        monkeypatch.setattr(lossless, "sampled_weights_unsupported", supported)
         monkeypatch.setattr(lossless, "AITER_TOPK_TOPP_AVAILABLE", True)
         monkeypatch.setattr(lossless, "get_pcp_world_size", lambda: 1)
+        monkeypatch.setattr(lossless, "get_gfx_runtime", lambda: "gfx950")
         meta = [
             torch.empty(8, 4, dtype=torch.bfloat16, device="meta") for _ in range(2)
         ]
@@ -2517,6 +2623,7 @@ def test_a_markov_head_built_ahead_of_its_weights_arms_lossless_sampling(monkeyp
         )
         drafter = SimpleNamespace(
             config=SimpleNamespace(
+                torch_dtype=torch.bfloat16,
                 kv_transfer_config={},
                 enable_rapidserve=False,
                 disagg_is_decode=False,
@@ -4057,12 +4164,29 @@ def test_what_eplb_makes_of_the_expert_slots_is_in_the_key(tmp_path, monkeypatch
     # A rank holds that many slots more.
     none, two = (
         _key(
-            tmp_path, monkeypatch, eplb_config=SimpleNamespace(num_redundant_experts=n)
+            tmp_path,
+            monkeypatch,
+            eplb_config=SimpleNamespace(
+                num_redundant_experts=n, include_draft_layers=False
+            ),
         )
         for n in (0, 2)
     )
     name = "options.eplb_config.num_redundant_experts"
     assert key._diff_key(none, two) == [f"{name}: daemon=0 client=2"]
+    # Its servers move the drafter's experts too: a drafter held moved.
+    off, on = (
+        _key(
+            tmp_path,
+            monkeypatch,
+            eplb_config=SimpleNamespace(
+                num_redundant_experts=0, include_draft_layers=flag
+            ),
+        )
+        for flag in (False, True)
+    )
+    name = "options.eplb_config.include_draft_layers"
+    assert key._diff_key(off, on) == [f"{name}: daemon=False client=True"]
 
 
 def _two_gpu_daemon(daemons, name):

@@ -20,7 +20,6 @@ from tests.attentions.deepseek_v41.helpers import (
     PagedRequest,
     begin_step,
     metadata_buffers,
-    metadata_builder,
     stage_query_layout,
 )
 
@@ -41,6 +40,7 @@ def test_capture_builder_uses_full_query_width_and_serving_storage(width):
     )
     from atom.model_ops.attentions.deepseek_v41.cache import PagedAttentionCache
     from atom.model_ops.attentions.pool_layout.v41_pool_geometry import V41PoolGeometry
+    from tests.attentions.deepseek_v41.helpers import metadata_builder
 
     builder = metadata_builder(DeepseekV41MetadataBuilder)
     builder.geometry = V41PoolGeometry(
@@ -285,7 +285,7 @@ def capture_fixture(monkeypatch):
         is_draft=False, ubatch_token_offset=2, ubatch_token_order=None
     )
     monkeypatch.setattr(
-        "atom.spec_decode.drafter.get_forward_context",
+        "atom.spec_decode.aux_capture.get_forward_context",
         lambda: SimpleNamespace(context=context),
     )
     return proposer, target, context
@@ -364,6 +364,7 @@ def test_decode_positions_use_accepted_prefix_and_full_reservation():
     )
     from atom.model_ops.attentions.deepseek_v41.cache import PagedAttentionCache
     from atom.model_ops.attentions.pool_layout.v41_pool_geometry import V41PoolGeometry
+    from tests.attentions.deepseek_v41.helpers import metadata_builder
 
     builder = metadata_builder(DeepseekV41MetadataBuilder)
     builder.geometry = V41PoolGeometry(
@@ -418,6 +419,8 @@ def test_draft_graph_replay_reads_serving_slots_after_reorder(monkeypatch, two_s
     )
 
     monkeypatch.setenv("ATOM_DRAFT_CUDAGRAPH", "1")
+    from tests.attentions.deepseek_v41.helpers import metadata_builder
+
     builder = metadata_builder(DeepseekV41MetadataBuilder)
     builder.geometry = V41PoolGeometry(1, (), 16, 4, 512, 32, speculative_tokens=5)
     builder.model_runner = SimpleNamespace(
@@ -535,6 +538,7 @@ def test_engram_rows_carry_live_tokens_and_dead_flags():
     )
     from atom.model_ops.attentions.deepseek_v41.cache import PagedAttentionCache
     from atom.model_ops.attentions.pool_layout.v41_pool_geometry import V41PoolGeometry
+    from tests.attentions.deepseek_v41.helpers import metadata_builder
 
     builder = metadata_builder(DeepseekV41MetadataBuilder)
     builder.geometry = V41PoolGeometry(1, ((0, 2),), 32, 128, 128, 32)

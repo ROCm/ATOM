@@ -2,10 +2,10 @@
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
 import logging
-import os
 
 import torch
 
+from atom.process_env import expandable_segments
 from atom.utils.forward_context import set_kv_cache_data
 from atom.utils.graph_holders import release_registered_graphs
 
@@ -37,8 +37,7 @@ def sleep_keeps_memory_resident(runner) -> bool:
     reclaim, so it is opt-in (`Config.sleep_keeps_memory_resident`) rather
     than the default for every non-eager deployment. What it buys is that
     nothing a decode graph captured moves, so nothing has to be recaptured --
-    recapture is what faults under
-    PYTORCH_CUDA_ALLOC_CONF=expandable_segments.
+    recapture is what faults under expandable segments.
 
     Both reads go through `getattr`, and `enforce_eager` defaults to True,
     i.e. to releasing: a host that defines neither gets the behaviour every
@@ -133,13 +132,13 @@ def _warn_if_recapture_will_fault(runner) -> None:
     `_recapture_cudagraphs_if_needed` only gets to speak once the recapture has
     already gone wrong, and by then it has pinned the runner to eager.
     """
-    if "expandable_segments" not in os.environ.get("PYTORCH_CUDA_ALLOC_CONF", ""):
+    if not expandable_segments():
         return
     if getattr(getattr(runner, "config", None), "sleep_keeps_memory_resident", False):
         return
     logger.warning(
-        f"{runner.label}: released CUDA graphs for sleep with "
-        f"PYTORCH_CUDA_ALLOC_CONF=expandable_segments set. Recapture on wake "
+        f"{runner.label}: released CUDA graphs for sleep with the caching "
+        f"allocator on expandable_segments. Recapture on wake "
         f"is what faults under expandable segments; set "
         f"Config.sleep_keeps_memory_resident=True to keep the weights and the "
         f"KV pool -- and so the graphs -- valid across sleep instead."
@@ -161,6 +160,8 @@ class MemoryManagerMixin:
       - self.req_graph — the decode `ReqGraph` (CUDA graph state)
       - self.allocate_kv_cache(num_blocks) — method
       - self.capture_cudagraph() — method
+      - self._cap_torch_allocator(primed_cache) — method, and
+        self.primed_cache_bytes (the torch cap a failed recapture sets again)
       - self.get_num_blocks() — method
 
     and calls ``_init_memory_manager()`` before any release.
@@ -220,7 +221,13 @@ class MemoryManagerMixin:
         logger.info(f"{self.label}: GPU memory released, tags={tags}")
         return {"weights_discarded": self._weights_discarded}
 
-    def resume_memory(self, tags: list[str] | None = None) -> bool:
+    def resume_memory(self, tags: list[str] | None = None) -> bool | dict[str, bool]:
+        """Resume released GPU memory and recapture CUDA graphs if needed.
+
+        Returns ``True`` on the mixin; ``RLHFModelRunner.resume_memory``
+        overrides this to return ``{"graphs_failed": bool}`` so the engine
+        utility handler knows whether wake restored CUDA graphs.
+        """
 
         if tags is None:
             tags = ["weights", "kv_cache"]
@@ -430,6 +437,10 @@ class MemoryManagerMixin:
             logger.info(f"{self.label}: CUDA graph recapture completed")
         except Exception:
             logger.exception(f"{self.label}: CUDA graph recapture failed")
+            # The capture lifted the torch cap (ATOM_TORCH_CAP_HEADROOM_GIB);
+            # eager serving must not run without it. Its primed cache, if any,
+            # counts toward the peak (`apply` bounds it by what is still free).
+            self._cap_torch_allocator(self.primed_cache_bytes)
             # Fall back to eager mode rather than crashing
             self.enforce_eager = True
             self.req_graph = None

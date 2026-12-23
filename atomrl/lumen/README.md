@@ -79,7 +79,7 @@ optimizer.step()
 
 ### Training Backends
 
-See [`lumen/models/`](lumen/models/) for Megatron, FSDP and DeepSpeed stack documentation and usage examples.
+See [`atomrl/lumen/models/`](../atomrl/lumen/models/) for Megatron, FSDP and DeepSpeed stack documentation and usage examples.
 
 ## Examples
 

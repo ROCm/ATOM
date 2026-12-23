@@ -1522,7 +1522,9 @@ def test_replay_layout_over_a_fused_step(req_to_token, stamps):
         _fused([0], [1], [2 * PAGE - R], [2 * PAGE], [[11, 12, 13][-width:]]),
     )
     batch = build_v41_scheduled_batch(fb, PAGE)
-    builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
+    from tests.attentions.deepseek_v41.helpers import metadata_builder
+
+    builder = metadata_builder(DeepseekV41MetadataBuilder)
     builder.engram = SimpleNamespace(mapping=mapping)
     builder.geometry = SimpleNamespace(history_size=width)
     builder.config = SimpleNamespace(image_token_id=None)
@@ -1992,6 +1994,7 @@ class TestPrefillTokenGraphsUnderRadix:
             enable_dp_attention=False,
             parallel_config=SimpleNamespace(data_parallel_size=1, data_parallel_rank=0),
             compilation_config=SimpleNamespace(static_forward_context={}),
+            enable_dwdp=False,
         )
         with plugin_fc.SGLangPluginRuntime(
             atom_config=atom_config,

@@ -202,7 +202,9 @@ def test_lmcache_mp_aliases_the_checkpoint_image_in_state_copies_order(
     pages = max(40, 2 * spec.units_per_checkpoint)
     cache = PagedAttentionCache(geo, pages, 4, "cpu")
     copies = StateCopies(cache, spec, 4)
-    builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
+    from tests.attentions.deepseek_v41.helpers import metadata_builder
+
+    builder = metadata_builder(DeepseekV41MetadataBuilder)
     builder.model_runner = SimpleNamespace(
         config=SimpleNamespace(
             kv_transfer_config={"kv_connector": "lmcache_mp"},
@@ -266,7 +268,9 @@ def test_pd_transfer_publishes_the_state_slot(small_config, dtype):
 
     geo = replace(geometry(small_config), window_size=32, kv_dtype=dtype)
     cache = PagedAttentionCache(geo, 8, 4, "cpu")
-    builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
+    from tests.attentions.deepseek_v41.helpers import metadata_builder
+
+    builder = metadata_builder(DeepseekV41MetadataBuilder)
     builder.model_runner = SimpleNamespace(
         config=SimpleNamespace(
             kv_transfer_config={"kv_connector": "mooncake", "kv_role": "kv_consumer"},

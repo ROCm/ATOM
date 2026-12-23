@@ -18,6 +18,7 @@ from atom.model_ops.attentions.deepseek_v41.fp8_attention import (
 )
 from atom.model_ops.attentions.pool_layout.v41_pool_geometry import V41PoolGeometry
 from atom.model_ops.blockscale import quantize_fp8
+from atom.model_ops.deepseek_v41 import rope_window
 from atom.model_ops.deepseek_v41.rotary import RotaryEmbedding
 from atom.model_ops.linear import LinearBase
 from atom.models.deepseek_v41.attention import Attention
@@ -61,7 +62,6 @@ def fused_factory(single_rank):
         q_lora_rank=256,
         o_lora_rank=128,
         norm_eps=1e-6,
-        fuse_norm_prefill=False,
         require_fused=True,
         prefix_context=None,
         speculative_tokens=0,
@@ -128,7 +128,6 @@ def fused_factory(single_rank):
             slots,
             "cuda",
             max_tokens=max_tokens,
-            fuse_norm_prefill=fuse_norm_prefill,
         )
         for values, scales in (
             cache.main_view(0),
@@ -647,7 +646,6 @@ def test_fused_forward_graph_replay(fused_factory, monkeypatch, kind, idle):
         slots=8,
         q_lora_rank=1280 if unfused else 256,
         require_fused=not unfused,
-        fuse_norm_prefill=trace_prefill,
     )
     model, cache, rope = case.model, case.cache, case.rope
     buffers = metadata_buffers(8, 8, cache.num_pages, "cuda", cache.geometry)
@@ -759,15 +757,18 @@ def test_fused_forward_graph_replay(fused_factory, monkeypatch, kind, idle):
         previous = None
         for i, (prefill, lengths) in enumerate(phases):
             position = case.context + i * 16
-            cached_until = None
+            cached_until = floors = None
             if trace_prefill and i == 3:
+                # A resumed request, as `_replay_layout` publishes it.
                 cached_until = np.zeros(len(lengths), dtype=np.int32)
-                cached_until[0] = position + 2
+                floors = np.zeros(len(lengths), dtype=np.int32)
+                cached_until[0], floors[0] = position + 2, position
             step, _ = make_step(
                 case,
                 lengths,
                 position=position,
                 cached_until=cached_until,
+                floors=floors,
                 prefill=prefill,
                 running_tokens=8,
                 buffers=buffers,
@@ -776,7 +777,8 @@ def test_fused_forward_graph_replay(fused_factory, monkeypatch, kind, idle):
             held_steps.append(step)
             assert step.slots.data_ptr() == case.slot_ids.data_ptr()
             if cached_until is not None:
-                assert not step.request_floors.any()
+                # The nonzero bound reaches the device, as a resume publishes it.
+                assert step.swa_cached_until[0].item() == position + 2
             set_graph_layout(step)
             ctx.attn_metadata.step = step
             ctx.context.is_prefill = prefill
@@ -1002,16 +1004,13 @@ def _window_phase(name, context):
     """`make_step` arguments of one phase; ring_slots is 128."""
     ring = {
         "fresh": {"lengths": (3, 5), "position": 0},
-        "resume_zero_floor": {
+        # As `_replay_layout` resumes: the floor is the forward's start, and
+        # the ring is exact below the cached bound.
+        "resume": {
             "lengths": (3, 5),
             "position": context,
+            "floors": (context, 0),
             "cached_until": (context + 2, 0),
-        },
-        "resume_with_floor": {
-            "lengths": (3, 5),
-            "position": context,
-            "floors": (context - 2, 0),
-            "cached_until": (context + 1, 0),
         },
         "ring_wrap": {"lengths": (3, 5), "position": context + 126},
         "long_prefill": {"lengths": (200,), "position": context},
@@ -1027,8 +1026,7 @@ def _window_phase(name, context):
 
 WINDOW_PHASES = [
     "fresh",
-    "resume_zero_floor",
-    "resume_with_floor",
+    "resume",
     "ring_wrap",
     "long_prefill",
     "padded_rows",
@@ -1046,12 +1044,18 @@ def _window_step(case, name):
 
 
 @torch.inference_mode()
+@pytest.mark.parametrize("lanes", [1, 2])
 @pytest.mark.parametrize("phase", WINDOW_PHASES)
 @needs_fused
-def test_norm_rope_quant_window_fused_commit_matches_deferred(fused_factory, phase):
-    case = fused_factory(
-        64, max_tokens=256 if phase == "long_prefill" else 32, fuse_norm_prefill=True
-    )
+def test_norm_rope_quant_window_fused_commit_matches_deferred(
+    fused_factory, monkeypatch, phase, lanes
+):
+    if lanes == 2:
+        # gfx1250's launch, here on any arch: below 8192 tokens a second lane
+        # carries the KV row, and with it the fused commit.
+        gfx1250 = rope_window._NORM_LAUNCH_BY_ARCH["gfx1250"]
+        monkeypatch.setattr(rope_window, "_arch_norm_launch", lambda: gfx1250)
+    case = fused_factory(64, max_tokens=256 if phase == "long_prefill" else 32)
     model, cache, rope = case.model, case.cache, case.rope
     step = _window_step(case, phase)
     live = sum(span.length for span in step.requests)
@@ -1094,12 +1098,45 @@ def test_norm_rope_quant_window_fused_commit_matches_deferred(fused_factory, pha
 
 
 @torch.inference_mode()
+@pytest.mark.parametrize("phase", WINDOW_PHASES)
+@needs_fused
+def test_rope_quant_window_fused_commit_matches_deferred(fused_factory, phase):
+    """The TP and A8W4 entry: the same comparison through `rope_quant_window`."""
+    case = fused_factory(64, max_tokens=256 if phase == "long_prefill" else 32)
+    cache, layer = case.cache, case.model.spec.layer_id
+    step = _window_step(case, phase)
+    live = sum(span.length for span in step.requests)
+    kv = torch.randn(step.running_tokens, 512, device="cuda", dtype=torch.bfloat16)
+    ring, batches = cache.geometry.ring_slots, step.cu_seqlens_q.numel() - 1
+
+    def run(fused):
+        step.prefill_window_fusion = fused
+        restore_windows(cache, case.initial)
+        source, window = cache.rope_quant_window(layer, None, kv, case.rope, step)
+        if window is not None:
+            cache.write_window(layer, window, step)
+        staged = tuple(
+            torch.cat(
+                [plane[b * ring : (b + 1) * ring] for b in range(len(step.requests))]
+                + [plane[batches * ring : batches * ring + live]]
+            )
+            for plane in source
+        )
+        return staged, window, window_bytes(cache)
+
+    deferred = run(False)
+    fused = run(True)
+    assert deferred[1] is not None and fused[1] is None
+    assert all(torch.equal(a, b) for a, b in zip(fused[0], deferred[0]))
+    assert torch.equal(fused[2], deferred[2])
+    assert not torch.equal(fused[2], case.initial)
+
+
+@torch.inference_mode()
 @pytest.mark.parametrize("phase", [*WINDOW_PHASES, "decode_peer", "idle_rank"])
 @needs_fused
 def test_fused_window_forward_matches_deferred(fused_factory, phase):
-    case = fused_factory(
-        64, max_tokens=256 if phase == "long_prefill" else 32, fuse_norm_prefill=True
-    )
+    case = fused_factory(64, max_tokens=256 if phase == "long_prefill" else 32)
     if phase == "decode_peer":
         step, _ = make_step(case, (1, 1), prefill=False)
     elif phase == "idle_rank":

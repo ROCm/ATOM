@@ -17,6 +17,7 @@ def backend_imports():
         yield
 
 
+@pytest.mark.parametrize("arch", ["gfx950", "gfx1250"])
 @pytest.mark.parametrize(
     "dtype,dpa,decoder_replay,exclusion,fusion",
     [
@@ -47,7 +48,7 @@ def backend_imports():
     ],
 )
 def test_prefill_window_fusion_policy(
-    monkeypatch, dtype, dpa, decoder_replay, exclusion, fusion
+    monkeypatch, arch, dtype, dpa, decoder_replay, exclusion, fusion
 ):
     import json
     from pathlib import Path
@@ -91,9 +92,8 @@ def test_prefill_window_fusion_policy(
 
     monkeypatch.setattr(CommonAttentionBuilder, "__init__", initialize_base)
     monkeypatch.setattr(DeepseekV41MetadataBuilder, "_page_bound", lambda *_: 4)
-    monkeypatch.setattr(
-        backend.envs, "_runs_on_gfx950", lambda: exclusion != "other_arch"
-    )
+    gfx = "gfx942" if exclusion == "other_arch" else arch
+    monkeypatch.setattr(backend, "_gfx_runtime", lambda: gfx)
     monkeypatch.setattr(
         backend,
         "configured_a8w4_attention",
@@ -105,15 +105,14 @@ def test_prefill_window_fusion_policy(
 
 
 @pytest.mark.parametrize("device", ["cpu"])
-@pytest.mark.parametrize("fused", [False, True])
-def test_zero_floor_resume_publishes_cached_boundaries_only_when_fused(device, fused):
+def test_replay_bounds_pad_to_the_step_width(device):
+    """One rule for every cache: bounds upload only when a prefill request has
+    a nonzero floor, one row per batch row, padding included."""
     from atom.model_ops.attentions.deepseek_v41.cache import PagedAttentionCache
     from atom.model_ops.attentions.pool_layout.v41_pool_geometry import V41PoolGeometry
 
     geo = V41PoolGeometry(1, (), 32, 4, 512, 32, kv_dtype="fp8", layer_ratios=(0,))
-    cache = PagedAttentionCache(
-        geo, 4, 5, device, max_tokens=8, fuse_norm_prefill=fused
-    )
+    cache = PagedAttentionCache(geo, 4, 5, device, max_tokens=8)
 
     def publish(floors, cached, decode=False):
         step = SimpleNamespace(
@@ -125,28 +124,16 @@ def test_zero_floor_resume_publishes_cached_boundaries_only_when_fused(device, f
         cache.publish_replay_layout(step, 4)
         return step
 
+    # A resume from position zero keeps the shared zeros, as on main.
+    zeros = cache._replay_start_zeros(4)
     step = publish([0, 0], [16, 0])
-    if fused:
-        assert step.swa_replay_start.tolist() == [0, 0, 0, 0]
-        # A resume from position zero still needs the commit boundary: keeping
-        # the five-row shared zero buffer would overwrite already-cached rows.
-        # The fused producer indexes by padded query row, so the rows pad.
-        assert step.swa_cached_until.tolist() == [16, 0, 0, 0]
-    else:
-        # Without the fused producer the cache's shared zeros stay, as before.
-        zeros = cache._replay_start_zeros(4)
-        assert step.swa_replay_start is zeros
-        assert step.swa_cached_until is zeros
-        assert not zeros.any()
-    # Nonzero floors: the fused rows pad to the step width, the others keep the
-    # request-count upload.
+    assert step.swa_replay_start is zeros and step.swa_cached_until is zeros
+    assert not zeros.any()
     step = publish([3, 0], [16, 0])
-    expected = [3, 0, 0, 0] if fused else [3, 0]
-    assert step.swa_replay_start.tolist() == expected
-    assert step.swa_cached_until.tolist() == [16, 0, 0, 0][: len(expected)]
-    # A decode step keeps the zeros.
+    assert step.swa_replay_start.tolist() == [3, 0, 0, 0]
+    assert step.swa_cached_until.tolist() == [16, 0, 0, 0]
     step = publish([3, 0], [16, 0], decode=True)
-    assert not step.swa_replay_start.any() and not step.swa_cached_until.any()
+    assert step.swa_replay_start is zeros and step.swa_cached_until is zeros
 
 
 def _handoff_builder(flag):
@@ -166,9 +153,7 @@ def _handoff_builder(flag):
     builder.score_workspace = None
     builder._prefill_window_staging = None
     builder._prefill_window_fusion = flag
-    builder.cache = PagedAttentionCache(
-        geo, 4, 4, "cpu", max_tokens=8, fuse_norm_prefill=flag
-    )
+    builder.cache = PagedAttentionCache(geo, 4, 4, "cpu", max_tokens=8)
     builder.model_runner = SimpleNamespace(
         forward_vars=metadata_buffers(4, 8, 2, "cpu", geo)
     )
@@ -211,8 +196,6 @@ def test_builder_hands_the_fusion_policy_to_its_steps(flag, phase):
     )
     step = metadata.step
     assert step.decode is (not is_prefill)
-    # A dummy prefill runs on a private scratch cache, built with the same flag.
-    assert metadata.cache._fuse_norm_prefill is flag
     assert step.prefill_window_fusion is (flag and is_prefill)
 
 
@@ -240,9 +223,7 @@ def test_decoder_tail_step_stays_unfused(flag):
         builder._step_buffer_copies(DECODER_ROWS, builder._step_buffer_names())
         | builder._decoder_layout_buffers()
     )
-    builder.cache = PagedAttentionCache(
-        geom, 16, 8, "cpu", max_tokens=256, fuse_norm_prefill=flag
-    )
+    builder.cache = PagedAttentionCache(geom, 16, 8, "cpu", max_tokens=256)
     lengths = (128, 128)
     batch = SimpleNamespace(
         is_dummy_run=False,

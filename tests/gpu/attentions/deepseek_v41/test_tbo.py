@@ -19,11 +19,7 @@ from atom.utils.tbo.ubatch_splitting import (
     cut_prefill_ubatches,
 )
 from atom.utils.tbo.ubatch_wrapper import UBatchWrapper
-from tests.attentions.deepseek_v41.helpers import (
-    metadata_buffers,
-    metadata_builder,
-    stage_query_layout,
-)
+from tests.attentions.deepseek_v41.helpers import metadata_buffers, stage_query_layout
 
 
 def attach_ubatch_buffers(builder, max_tokens):
@@ -70,6 +66,8 @@ def make_builder(device, kv_dtype="bf16"):
         kv_dtype=kv_dtype,
     )
     cache = PagedAttentionCache(geo, 8, 4, device, max_tokens=32)
+    from tests.attentions.deepseek_v41.helpers import metadata_builder
+
     builder = metadata_builder(DeepseekV41MetadataBuilder)
     builder.device, builder.geometry, builder.block_size = device, geo, 32
     builder.cache = cache
@@ -370,7 +368,9 @@ def test_parent_engram_join_runs_when_a_microbatch_fails():
             events.append("join")
 
     parent = SimpleNamespace(engram_embeddings=Rows())
-    builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
+    from tests.attentions.deepseek_v41.helpers import metadata_builder
+
+    builder = metadata_builder(DeepseekV41MetadataBuilder)
     with (
         pytest.raises(RuntimeError, match="failed child"),
         builder.ubatch_forward(parent),
@@ -876,7 +876,7 @@ def test_dp_moe_original_schedule_preserves_outputs(
         ),
         # The real routing, before the gather: `select_experts` above.
         _route=lambda *args: moe.FusedMoE._route(layer, *args),
-        _run_experts=lambda hidden, weights, ids, x_scale, gathered, **kw: (
+        expert_pass=lambda hidden, weights, ids, x_scale, gathered, **kw: (
             experts(x=hidden, topk_weights=weights, topk_ids=ids)
         ),
         reduce_results=False,

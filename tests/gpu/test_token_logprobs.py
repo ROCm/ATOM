@@ -30,6 +30,7 @@ def test_gpu_ragged_probabilities_match_cpu_reference():
             bonus_logits_indices=torch.tensor([3, 5], device=device),
         )
 
+    logits = logits.unsqueeze(1)
     expected = gather_token_logprobs(logits, ids, batch, metadata("cpu"))
     actual = gather_token_logprobs(logits.cuda(), ids.cuda(), batch, metadata("cuda"))
     for reference, result in zip(expected, actual):
@@ -71,7 +72,7 @@ def test_scoring_batch_transitions_and_snapshot():
                 bonus_logits_indices=torch.arange(bs) * width + drafts,
             )
             ids[:, 1:] = -1
-        expected = gather_token_logprobs(logits, ids, batch, md)
+        expected = gather_token_logprobs(logits.unsqueeze(1), ids, batch, md)
         gpu_md = (
             None
             if md is None
@@ -82,7 +83,7 @@ def test_scoring_batch_transitions_and_snapshot():
                 }
             )
         )
-        gpu_logits = logits.cuda()
+        gpu_logits = logits.cuda().unsqueeze(1)
         saved = capture_token_logits(gpu_logits, batch, gpu_md) if snapshot else None
         if snapshot:
             gpu_logits.fill_(-100)  # Scores must use pre-mask rows.

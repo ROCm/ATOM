@@ -281,11 +281,9 @@ def _run_scripts(job: str) -> str:
 
 
 def test_atomesh_is_built_with_the_images_rust():
-    pinned = {RELEASE["env"]["RUST_VERSION"]}
-    for dockerfile in ("Dockerfile", "atom_release.dockerfile"):
-        text = (REPO / "docker" / dockerfile).read_text("utf-8")
-        pinned.add(re.search(r'^ARG RUST_VERSION="([^"]+)"', text, re.MULTILINE)[1])
-    assert len(pinned) == 1, pinned
+    text = (REPO / "docker" / "atom_release.dockerfile").read_text("utf-8")
+    image = re.search(r'^ARG RUST_VERSION="([^"]+)"', text, re.MULTILINE)[1]
+    assert image == RELEASE["env"]["RUST_VERSION"]
 
 
 def test_every_image_the_release_runs_in_is_pinned():

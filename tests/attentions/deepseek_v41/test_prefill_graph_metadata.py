@@ -127,7 +127,9 @@ def test_native_prefill_capture_policy(
     monkeypatch.setattr(DeepseekV41MetadataBuilder, "_page_bound", lambda *_: 4)
     monkeypatch.setenv("ATOM_TOKEN_GRAPH_SIZES", "16")
     monkeypatch.setattr(
-        backend.envs, "_runs_on_gfx950", lambda: exclusion != "other_arch"
+        backend,
+        "_gfx_runtime",
+        lambda: "gfx942" if exclusion == "other_arch" else "gfx950",
     )
     monkeypatch.setattr(
         backend,
@@ -563,8 +565,11 @@ def test_prefill_replay_boundaries_publish_before_layers(monkeypatch, publicatio
         if device == "cuda":
             torch.cuda.synchronize()
         actual = (step.swa_replay_start, step.swa_cached_until)
+        # A resume whose floors are all zero keeps zero bounds, as on every
+        # other path; the addresses are still the staged ones.
+        bound = cached if any(floors) else [0] * len(cached)
         assert [p.tolist() for p in actual] == [
-            values + [0] * (4 - len(values)) for values in (floors, cached)
+            values + [0] * (4 - len(values)) for values in (floors, bound)
         ]
         addresses = tuple(p.data_ptr() for p in actual)
         pointers = addresses if pointers is None else pointers
@@ -594,9 +599,7 @@ def test_bounded_producer_keeps_decoder_request_bucket():
         builder._step_buffer_copies(DECODER_ROWS, builder._step_buffer_names())
         | builder._decoder_layout_buffers()
     )
-    builder.cache = PagedAttentionCache(
-        geom, 16, 8, "cpu", max_tokens=256, fuse_norm_prefill=True
-    )
+    builder.cache = PagedAttentionCache(geom, 16, 8, "cpu", max_tokens=256)
     pointers = None
     for lengths in ((256,), (32,) * 8, (128, 128), (256,)):
         n = len(lengths)

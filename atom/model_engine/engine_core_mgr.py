@@ -7,6 +7,7 @@ import copy
 import hashlib
 import logging
 import multiprocessing
+import multiprocessing.connection
 import multiprocessing.shared_memory
 import os
 import pickle
@@ -27,7 +28,12 @@ from atom.config import Config
 from atom.distributed.kv_events import offset_endpoint
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
-from atom.model_engine.capabilities import WEIGHT_RELOAD_FEATURE, pcp_group_size_of
+from atom.kv_transfer.offload.tier import OffloadTierProfile, PrefixResume
+from atom.model_engine.capabilities import (
+    WEIGHT_RELOAD_FEATURE,
+    pcp_group_size_of,
+    peers_share_memory,
+)
 from atom.model_engine.collective_rpc import (
     COLLECTIVE_RPC_CMD,
     DISCARD_WEIGHT_SYNC_CMD,
@@ -40,6 +46,7 @@ from atom.model_engine.collective_rpc import (
 from atom.model_engine.dp_routing.backlog import BacklogLedger
 from atom.model_engine.dp_routing.policies import (
     LoadPolicy,
+    PrefixCredit,
     PrefixPolicy,
     SessionPolicy,
     ShareCachePolicy,
@@ -333,6 +340,9 @@ class CoreManager:
     _bp_depth = 0
     # No prefix router, and so no backlog ledger, unless __init__ builds one.
     _prefix_router = None
+    # What a cached prefix is credited by, narrowed by the engines' READY
+    # (`_narrow_prefix_credit`); immutable, replaced rather than changed.
+    _prefix_credit = PrefixCredit()
     # What `_get_dp_policy` builds its session policy with; chosen at startup
     # (`dp_routing/prefix_owner.py`).
     _session_policy = SessionPolicy
@@ -380,6 +390,7 @@ class CoreManager:
         self.label = label
         self._closed = False  # Track whether already closed
         self._engine_failed = Event()
+        self._stop_all_on_rank_death = peers_share_memory(config)
         self.local_engine_count = local_engine_count
         self.global_engine_count = (
             local_engine_count if global_engine_count is None else global_engine_count
@@ -457,8 +468,11 @@ class CoreManager:
         self._dp_session_owners: dict[str, int] = {}
         # Last prompt length observed for each sticky session.  A later turn on
         # the same owner normally reuses the old prompt, so only its positive
-        # growth is new prefill debt.  Keeping this small scalar per session
-        # avoids charging the complete cached conversation on every turn.
+        # growth is new prefill debt -- plus, for a state resumed only at a
+        # checkpoint or replayed below the hit, what a resume cannot restore
+        # of it (`_resumable_local`).
+        # Keeping this small scalar per session avoids charging the complete
+        # cached conversation on every turn.
         self._dp_session_prompt_tokens: dict[str, int] = {}
         self._dp_route_counters = {
             "affinity_new_total": 0,
@@ -813,6 +827,7 @@ class CoreManager:
                     )
                     output_thread.start()
                     self.output_threads.append(output_thread)
+                self._start_rank_death_watch()
 
             finally:
                 # A worker node reaches this `finally` via its normal early
@@ -843,11 +858,15 @@ class CoreManager:
 
     def _record_ready_payload(self, data) -> None:
         """Fold one rank's READY facts into the manager's view of capacity,
-        and of the weight syncs some engine cannot take."""
+        of the weight syncs some engine cannot take, and of the prefix credit
+        its placements may give."""
         if not data:
             return
         for feature, reason in data.get("weight_syncs_unavailable", {}).items():
             self._weight_syncs_unavailable.setdefault(feature, reason)
+        resume = data.get("prefix_resume")
+        if resume is not None:
+            self._narrow_prefix_credit(resume)
         reported = data.get("max_pool_tokens")
         if reported is None:
             return
@@ -855,6 +874,30 @@ class CoreManager:
             self.max_pool_tokens = reported
         else:
             self.max_pool_tokens = min(self.max_pool_tokens, reported)
+
+    def _narrow_prefix_credit(self, resume: PrefixResume) -> None:
+        """Hand the engines' `PrefixResume` to DP routing
+        (`PrefixCredit.narrowed`), once: every rank must report the same."""
+        reported = self._prefix_credit.resume
+        if reported is not None:
+            if resume != reported:
+                raise ValueError(
+                    "DP ranks disagree on what resuming a cached prefix needs "
+                    f"({reported} vs {resume}); DP routing needs one "
+                    "configuration on every rank"
+                )
+            return
+        self._prefix_credit = self._prefix_credit.narrowed(
+            resume,
+            self._prefix_router,
+            session_affinity=self._dp_session_affinity_enabled,
+            prefix_owner=self._session_policy is not SessionPolicy,
+        )
+
+    def _resumable_local(self, tokens: int) -> int:
+        """`PrefixCredit.resumable_local`, read per placement so a session
+        policy built before READY sees the narrowing."""
+        return self._prefix_credit.resumable_local(tokens)
 
     def _wait_for_all_ready_signals(self):
         """Wait for READY signals from all DP ranks in parallel (no timeout)."""
@@ -931,17 +974,13 @@ class CoreManager:
                         )
                         continue
                     if request_type == EngineCoreRequestType.SHUTDOWN:
-                        self._engine_failed.set()
                         logger.debug(
                             f"{self.label} (DP {dp_rank}): output thread receive SHUTDOWN request"
                         )
-                        self._shutdown_engine_core_rank(dp_rank)
+                        self._on_engine_rank_dead(dp_rank)
                         break
                     elif request_type == EngineCoreRequestType.STREAM:
                         stream_outputs = data  # List of (seq_id, RequestOutput) tuples
-                        logger.debug(
-                            f"{self.label}: Received STREAM message with {len(stream_outputs)} outputs"
-                        )
                         # Delivered only through the per-seq callbacks below.
                         # These also used to go onto stream_outputs_queue,
                         # which nothing ever read, so every RequestOutput
@@ -952,6 +991,12 @@ class CoreManager:
                         # logger.debug() can drop them, so check the level
                         # once per step rather than twice per chunk.
                         dbg = logger.isEnabledFor(logging.DEBUG)
+                        if dbg:
+                            logger.debug(
+                                "%s: Received STREAM message with %d outputs",
+                                self.label,
+                                len(stream_outputs),
+                            )
                         for seq_id, request_output in stream_outputs:
                             # A sampled token means this sequence's prompt
                             # prefill has completed. Keep the request count
@@ -1242,9 +1287,12 @@ class CoreManager:
 
     def _add_prepared_requests(self, seqs: list[Sequence]):
         tracing.bind_sequences(seqs)
-        logger.debug(
-            f"{self.label}: Add request, sequence ids: {[seq.id for seq in seqs]}"
-        )
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "%s: Add request, sequence ids: %s",
+                self.label,
+                [seq.id for seq in seqs],
+            )
         hints = None
         if self.pp_size == 1 and self._routable_engine_count > 1:
             # A bad rank hint refuses the batch before a callback is registered.
@@ -1257,7 +1305,7 @@ class CoreManager:
         if self.pp_size > 1 or self._routable_engine_count == 1:
             # Pipeline parallel (dp=1): requests enter only at stage 0, which
             # drives the pipeline downstream. Else the single routable engine.
-            logger.debug(f"{self.label}: Add {len(seqs)} requests to engine 0")
+            logger.debug("%s: Add %d requests to engine 0", self.label, len(seqs))
             try:
                 self._send_request(0, _add_frame(seqs))
             except Exception:
@@ -1314,8 +1362,6 @@ class CoreManager:
             # of recomputing it.
             sharing = KVConnectorFactory.pool_sharing(config)
             if sharing and sharing.get("loads"):
-                from atom.kv_transfer.offload.tier import OffloadTierProfile
-
                 tier = OffloadTierProfile(
                     loads=True, min_load_tokens=0, load_chunk_tokens=1
                 )
@@ -1560,7 +1606,7 @@ class CoreManager:
             sends = self._drain_pending_locked()
         if not sends:
             return
-        added = []
+        added = [] if logger.isEnabledFor(logging.DEBUG) else None
         failed: list[tuple[int, list]] = []
         send_error: Exception | None = None
         for dp_rank, rank_seqs in sends:
@@ -1568,7 +1614,8 @@ class CoreManager:
                 self._send_request(
                     dp_rank, pickle.dumps((EngineCoreRequestType.ADD, rank_seqs))
                 )
-                added.append(f"rank{dp_rank}: {len(rank_seqs)} req")
+                if added is not None:
+                    added.append(f"rank{dp_rank}: {len(rank_seqs)} req")
             except Exception as exc:
                 logger.exception(
                     "%s: backpressure send to rank%d failed; re-queued %d seq(s)",
@@ -1847,6 +1894,7 @@ class CoreManager:
                     self._record_ignored_parent,
                     rank_reqs=(lambda: self._rank_reqs) if migrate else None,
                     margin=margin if migrate else 0.1,
+                    resumable_local=self._resumable_local,
                 )
         elif policy is None or type(policy) is not LoadPolicy:
             policy = LoadPolicy(self._select_dp_rank_locked)
@@ -2779,6 +2827,44 @@ class CoreManager:
                     f"{self.label}: Error sending shutdown to DP rank {dp_rank}: {e}"
                 )
 
+    def _on_engine_rank_dead(self, dp_rank: int) -> None:
+        """Mark the manager unhealthy, then stop the dead rank -- or, where the
+        engines read each other's memory (`peers_share_memory`), every rank."""
+        self._engine_failed.set()
+        if not self._stop_all_on_rank_death:
+            self._shutdown_engine_core_rank(dp_rank)
+            return
+        logger.error(
+            f"{self.label}: DP rank {dp_rank} died; stopping every engine, as "
+            f"each reads the others' memory"
+        )
+        for rank in range(len(self.input_sockets)):
+            self._shutdown_engine_core_rank(rank)
+
+    def _start_rank_death_watch(self) -> None:
+        """Where one death stops every engine, also catch an EngineCore that
+        dies without sending SHUTDOWN (e.g. SIGKILL) by waiting on the
+        processes themselves."""
+        if not self._stop_all_on_rank_death:
+            return
+        sentinels = {
+            proc.sentinel: rank
+            for rank, proc in enumerate(self.engine_core_processes)
+            if proc is not None
+        }
+        if not sentinels:
+            return
+
+        def watch():
+            try:
+                ready = multiprocessing.connection.wait(list(sentinels))
+            except (OSError, ValueError):  # handles closed by close()
+                return
+            if not self._closed:
+                self._on_engine_rank_dead(sentinels[ready[0]])
+
+        Thread(target=watch, name=f"{self.label}-rank-death", daemon=True).start()
+
     def get_output(self) -> list[Sequence]:
         seqs = self.outputs_queue.get()
         if isinstance(seqs, BaseException):
@@ -3081,7 +3167,7 @@ class DisaggCoreManager(CoreManager):
     def add_request(self, seqs: list[Sequence]):
         """Fan-out: send every new sequence to BOTH prefill and decode."""
         tracing.bind_sequences(seqs, unsupported="pd")
-        logger.debug(f"{self.label}: fan-out {len(seqs)} seqs to prefill and decode")
+        logger.debug("%s: fan-out %d seqs to prefill and decode", self.label, len(seqs))
         # Register stream callbacks before sending (decode will produce output).
         for seq in seqs:
             if seq.stream_callback is not None:

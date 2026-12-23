@@ -824,9 +824,7 @@ def test_merge_launches_the_fused_kernel_count(world):
     with profile(activities=[ProfilerActivity.CUDA]) as prof:
         merge()
         torch.cuda.synchronize()
-    launches = sum(
-        e.count
-        for e in prof.key_averages()
-        if e.device_type == torch.autograd.DeviceType.CUDA and e.self_device_time_total
-    )
+    # Count the launch calls, not the kernels' device records: ROCm 10.3's
+    # profiler drops device records now and then, never the calls.
+    launches = sum(e.count for e in prof.key_averages() if "LaunchKernel" in e.key)
     assert launches == 2, f"merge launched {launches} kernels, expected 2"

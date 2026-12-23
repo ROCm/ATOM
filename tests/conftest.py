@@ -47,6 +47,14 @@ if ATOM_ROOT not in sys.path:
 # Admission refuses sampled requests under ATOM_DP_LM_HEAD_MODE=argmax: run from
 # the default whatever the shell sets; a test of a mode sets it itself.
 os.environ.pop("ATOM_DP_LM_HEAD_MODE", None)
+# A prefill order's switch exported in the shell would change (or, beside
+# another order's, refuse) every Scheduler a test builds; a test of one sets it.
+for _name in (
+    "ATOM_PREFILL_SHORT_FIRST_ROWS",
+    "ATOM_SCHED_SHORTEST_FIRST_AGE_S",
+    "ATOM_SCHED_PARTIAL_RESERVE_TOKENS",
+):
+    os.environ.pop(_name, None)
 
 # ── 2. Import atom submodules ──────────────────────────────────────────────
 
@@ -97,6 +105,7 @@ class MockConfig:
             "long_prefill_token_threshold": 0,
             "decode_context_parallel_size": 1,
             "pipeline_parallel_size": 1,
+            "enable_dwdp": False,
             "kv_transfer_config": {},
             "state_transfer_slots": 0,
             "max_model_len": 64,

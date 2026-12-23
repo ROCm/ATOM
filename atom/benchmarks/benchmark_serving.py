@@ -175,7 +175,7 @@ def sample_random_requests(
     seed: int = 0,
 ) -> list[tuple[str, int, int]]:
     # A private generator rather than the global numpy one: sharing that makes
-    # the dataset depend on whatever else drew from it first, so re-running the
+    # the dataset depend on whatever else sampled from it first, so re-running the
     # same command need not produce the same prompts.
     rng = np.random.default_rng(seed)
 
@@ -380,7 +380,7 @@ def calculate_metrics(
             )
 
         for req_metric in zip(*valid_metrics):
-            is_good_req = all([s >= r for s, r in zip(slo_values, req_metric)])
+            is_good_req = all(s >= r for s, r in zip(slo_values, req_metric))
             if is_good_req:
                 good_completed += 1
 
@@ -442,12 +442,14 @@ async def get_spec_stats(base_url: str) -> dict | None:
     benchmark flow) that is effectively this run.
     """
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(f"{base_url}/debug/mtp_stats") as resp:
-                if resp.status != 200:
-                    return None
-                stats = await resp.json()
-    except Exception:
+        async with (
+            aiohttp.ClientSession() as session,
+            session.get(f"{base_url}/debug/mtp_stats") as resp,
+        ):
+            if resp.status != 200:
+                return None
+            stats = await resp.json()
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
         return None
     if not stats.get("enabled"):
         return None

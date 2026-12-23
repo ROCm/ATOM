@@ -13,7 +13,6 @@ from atom.utils import CpuGpuBuffer
 from atom.utils.h2d import PublicationError
 from tests.attentions.deepseek_v41.helpers import (
     PagedRequest,
-    metadata_builder,
     prepare_step,
     publish_tables,
 )
@@ -42,6 +41,8 @@ def v41_runner(monkeypatch, pp_size):
     for name in ("input_ids", "decode_src", "batch_info"):
         runner.forward_vars[name] = CpuGpuBuffer(4, dtype=torch.int32, device="cuda")
     runner.tokenID_processor = SimpleNamespace()
+    from tests.attentions.deepseek_v41.helpers import metadata_builder
+
     builder = metadata_builder(DeepseekV41MetadataBuilder)
     builder.geometry = geometry
     builder.score_workspace = None
@@ -487,7 +488,7 @@ def test_dummy_storage_isolation_survives_shared_metadata():
     )
     from atom.model_ops.attentions.deepseek_v41.cache import PagedAttentionCache
     from atom.model_ops.attentions.pool_layout.v41_pool_geometry import V41PoolGeometry
-    from tests.attentions.deepseek_v41.helpers import metadata_buffers
+    from tests.attentions.deepseek_v41.helpers import metadata_buffers, metadata_builder
 
     builder = metadata_builder(DeepseekV41MetadataBuilder)
     builder.geometry = V41PoolGeometry(1, ((0, 2),), 32, 4, 512, 32)

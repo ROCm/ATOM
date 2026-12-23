@@ -312,8 +312,11 @@ def test_prefill_replay_boundaries_publish_before_layers(monkeypatch, publicatio
         if device == "cuda":
             torch.cuda.synchronize()
         actual = (step.swa_replay_start, step.swa_cached_until)
+        # A resume whose floors are all zero keeps zero bounds, as on every
+        # other path; the addresses are still the staged ones.
+        bound = cached if any(floors) else [0] * len(cached)
         assert [p.tolist() for p in actual] == [
-            values + [0] * (4 - len(values)) for values in (floors, cached)
+            values + [0] * (4 - len(values)) for values in (floors, bound)
         ]
         addresses = tuple(p.data_ptr() for p in actual)
         pointers = addresses if pointers is None else pointers

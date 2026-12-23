@@ -146,8 +146,9 @@ With decoder SWA bounded replay on, the runner also records the KV preparation o
 
 A native prefill fuses the SWA window producer, with TP or DP attention and
 decoder bounded replay on or off, when it uses FP8 KV or A8W4 (FP4 KV)
-attention, TBO is off, no plugin serves it, and the GPU is gfx950, the only
-generation the fused kernels were measured on. The RoPE/quantization kernels
+attention, TBO is off, no plugin serves it, it is not a disaggregated decode
+instance, and the GPU is gfx950 or gfx1250, where the fused kernels were
+measured. The RoPE/quantization kernels
 snapshot the SWA history into the step's staging source and commit the new ring
 rows themselves, so attention reads staging and no window write follows it.
 Under bounded replay the encoder layers and the forward's own rows are fused;
