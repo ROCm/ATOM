@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
-# Copyright (C) 2025-2026, Advanced Micro Devices, Inc. All rights reserved.
-# Copyright (c) 2025-2026 ATOM Project Contributors
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The tests' Philox4x32-10 (`philox_reference`) against Random123's
 known-answer vectors, on CPU."""
 

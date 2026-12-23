@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
-# Copyright (C) 2025-2026, Advanced Micro Devices, Inc. All rights reserved.
-# Copyright (c) 2025-2026 ATOM Project Contributors
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """The tests' one Philox4x32-10 (Salmon et al. 2011), written from Triton's
 definition (`triton.language.random.philox_impl`), not from ATOM's kernels:
 `spec_lossless_reference` draws its reference uniforms from it, and the race
