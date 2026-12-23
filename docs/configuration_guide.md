@@ -426,7 +426,7 @@ all flags via `add_cli_args()` and converts them into a `Config` via
 | `--load_dummy` | | `{empty,zero,xavier}` (optional value) | `None` | Dummy weights: bare/`=empty` skip load; `=zero` all-zero; `=xavier` xavier(bf16)/constant-magnitude(fp4/fp8) |
 | `--enable-expert-parallel` | | flag | `False` | Enable Expert Parallelism (EP MoE) |
 | `--moe-backend` | | `str` | `"standard"` | MoE implementation; choices: `standard`, `mega`. `mega` runs FlyDSL MegaMoE with `--enable-expert-parallel`; on pure TP (>= 2) it runs MiniMax-M3 / M3.1's MoE layers (MXFP4 routed experts + the MXFP8 shared expert, kept MXFP8) through AITER `MegaMoeTP` in `ar` mode, all-reduce included, on every step (AITER picks small-M, LB or big-M per step from its tuned tables; startup fails when a CUDA graph would record a big-M step, from 8189 rows on M3.1 TP4 (`ceil(rows / tp) >= bigm_m`), or when `--max-num-batched-tokens` exceeds what the runtime holds). Below 256 rows it runs bf16 activations; from 256 it quantizes every activation to MXFP4, the shared expert's included (its weights stay MXFP8). Needs the shared expert not fused (`ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4` unset), takes prefill TBO (`--enable-tbo`: each MegaMoE launch runs alone between the two TBO streams; with `ATOM_M3_SP_PREFILL` SP prefill steps run MegaMoE's `ag_rs` mode, see `ATOM_M3_SP_MEGA_MOE_TBO`) and refuses decode TBO (`--enable-tbo all`) and a runner that sleeps or syncs weights (`AsyncLLMEngine`); with `-sp N` it instead runs the Ulysses SP MXFP4 MoE through AITER `MegaMoeTP` on gfx950, on every step whose native MoE quantizes activations to FP4 (prefill, and decode from 256 global rows), and needs MORI built with `BUILD_CCO_SDMA=ON`. Startup fails when a layer or setting is outside what it serves. Each launch covers at most `min(ceil(max_num_batched_tokens / N), 8192)` local rows |
-| `--torch-profiler-dir` | | `str` | `None` | Directory for torch profiler traces |
+| `--torch-profiler-dir` | | `str` | `None` | Directory for torch profiler traces (start the server with `ROCPROFILER_REGISTER_ENABLED=1`: the image sets 0, and at 0 the trace has no GPU kernels) |
 
 | `--enable-dp-attention` | | flag | `False` | Enable DP attention |
 | `--enable-dwdp` | | flag | `False` | Distributed Weight Data Parallelism over the `--data-parallel-size` engines (`enable_dwdp`): eager, TP 1, one node, gfx950 with MXFP4 experts, a P/D `kv_producer` or `ATOM_DWDP_AGGREGATED=1`; speculative decoding only as a `kv_producer` with a DSpark draft whose layers have no MoE; `--max-num-batched-tokens` >= 65536 recommended |
@@ -495,7 +495,7 @@ anything else (including unset) as `False`, unless noted otherwise.
 
 | Variable | Type | Default | Where Used | Description |
 |---|---|---|---|---|
-| `ATOM_TORCH_PROFILER_DIR` | `str` | `None` | `atom/config.py` (`Config.torch_profiler_dir`) | Directory for PyTorch profiler output; sets the default for `Config.torch_profiler_dir` |
+| `ATOM_TORCH_PROFILER_DIR` | `str` | `None` | `atom/config.py` (`Config.torch_profiler_dir`) | Directory for PyTorch profiler output; sets the default for `Config.torch_profiler_dir`. Profile with `ROCPROFILER_REGISTER_ENABLED=1`: the image sets 0, and at 0 the trace has no GPU kernels |
 | `ATOM_PROFILER_MORE` | `str` | `"0"` | `atom/model_engine/model_runner.py` | Set to `"1"` to enable detailed profiling (`record_shapes`, `with_stack`, `profile_memory`) |
 | `HF_TOKEN` | `str` | `None` | `atom/config.py` (`get_hf_config`) | HuggingFace authentication token for gated model downloads |
 

@@ -2,8 +2,8 @@
 """Adapt V4.1 packed rows to the unchanged V4 BF16 attention interface.
 
 Only the CSR-selected history is decoded. Scratch is bounded by sparse top-k
-plus the window, per decode query or per 32-query prefill tile; its size does
-not grow with the full KV history. V4 owns attention arithmetic and dispatch,
+plus the window, per decode query or per prefill tile (``query_tile`` queries,
+the caller's choice); its size does not grow with the full KV history. V4 owns attention arithmetic and dispatch,
 including OPUS prefill rounding. This module owns cache-format adaptation.
 """
 

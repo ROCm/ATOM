@@ -544,10 +544,11 @@ def test_a_capture_forgets_an_earlier_primed_cache(monkeypatch, runner_module):
     assert runner.primed_cache_bytes == 0
 
 
+@pytest.mark.parametrize("override", [False, True])
 @pytest.mark.parametrize("primed", [False, True])
 @pytest.mark.parametrize("diagnostics", [False, True])
 def test_capture_uses_priming_result_for_request_and_prefill_cache(
-    monkeypatch, runner_module, primed, diagnostics
+    monkeypatch, runner_module, primed, diagnostics, override
 ):
     from atom.distributed import indexer_cp
     from atom.model_engine.recapture import RunnerRecapture
@@ -575,13 +576,14 @@ def test_capture_uses_priming_result_for_request_and_prefill_cache(
         gpu_memory_utilization=0.9,
     )
     runner.forward_vars = {
-        "input_ids": SimpleNamespace(gpu=torch.zeros(1, dtype=torch.long)),
+        "input_ids": SimpleNamespace(gpu=torch.arange(7, 10)),
         "positions": SimpleNamespace(gpu=torch.zeros(1), np=np.zeros(1)),
         "outputs": torch.zeros(1),
     }
-    runner.model = lambda *args: torch.zeros(1)
+    runner.model = Mock(return_value=torch.zeros(1))
     runner.use_mrope = runner.mark_trace = False
     runner.verify_head = None
+    runner._step_override = object() if override else None
     runner.running_tokens_per_dp_rank = np.zeros(1, dtype=np.int32)
     runner.profiled_activation_bytes = 7
     runner._bucket_ubatches = lambda *args: None
@@ -596,9 +598,10 @@ def test_capture_uses_priming_result_for_request_and_prefill_cache(
     runner.warmup_kv_cache = Mock(side_effect=warm)
     runner._dspark_capture_q_buckets = lambda _: [1]
     runner.h2d_owner = Mock()
+    metadata = object()
     runner.attn_metadata_builder = SimpleNamespace(
         blank_cache_write_targets=lambda: None,
-        build_for_cudagraph_capture=lambda **kwargs: (None, SimpleNamespace()),
+        build_for_cudagraph_capture=lambda **kwargs: (metadata, SimpleNamespace()),
         publish_query_metadata=Mock(),
         supports_token_graph=False,
         reset_cache_after_capture=Mock(),
@@ -671,6 +674,14 @@ def test_capture_uses_priming_result_for_request_and_prefill_cache(
         if diagnostics
         else []
     )
+    # A step override prepares its launches from the captured decode batch.
+    if override:
+        runner.model.startup.assert_called_once()
+        tokens, startup_metadata = runner.model.startup.call_args.args
+        assert tokens.tolist() == [7]  # one request, one token of the buffer
+        assert startup_metadata is metadata
+    else:
+        runner.model.startup.assert_not_called()
     events.clear()
     region_graph.release_eager_cache()
     assert events == ["empty"]

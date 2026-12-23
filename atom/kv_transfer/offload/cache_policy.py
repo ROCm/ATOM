@@ -6,7 +6,13 @@
 from collections import OrderedDict
 from typing import Any
 
-from lmcache.v1.storage_backend.cache_policy.lru import LRUCachePolicy
+from atom.kv_transfer.offload._lmcache_compat import import_inprocess
+
+LRUCachePolicy = import_inprocess(
+    "lmcache.v1.storage_backend.cache_policy.lru",
+    "lmcache.inprocess.v1.storage_backend.cache_policy.lru",
+    "LRUCachePolicy",
+)
 
 
 class SLRUCachePolicy(LRUCachePolicy):
@@ -78,6 +84,10 @@ class SLRUCachePolicy(LRUCachePolicy):
 
 def register_slru_policy() -> None:
     """Register ATOM_SLRU through LMCache's public policy registry."""
-    from lmcache.v1.storage_backend.cache_policy import POLICY_MAPPING
+    POLICY_MAPPING = import_inprocess(
+        "lmcache.v1.storage_backend.cache_policy",
+        "lmcache.inprocess.v1.storage_backend.cache_policy",
+        "POLICY_MAPPING",
+    )
 
     POLICY_MAPPING["ATOM_SLRU"] = SLRUCachePolicy
