@@ -51,7 +51,8 @@ hit ratio, reconciled with the cached tokens the engine reports.
 - Token routing wants `--prepare-max-tokenize-bytes` around 4 MiB and
   `--tokenizer-cache-enable-l1`; longer prompts use the text tree.
 - Not covered: cache tiers below the GPU (Mooncake Store, LMCache), atomic
-  selection and charge, and a session-owner layer.
+  selection and charge. A session table around `agentic` is
+  `--session-affinity-pools` (see [metrics](metrics.md#session-affinity)).
 
 ```sh
 atomesh launch --pd-disaggregation --prefill http://p:8000 --decode http://d:8000 \

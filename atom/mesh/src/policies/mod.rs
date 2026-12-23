@@ -130,6 +130,18 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
         // Default: no-op for policies that do not track sessions
     }
 
+    /// Called when session affinity sends a request to its bound worker,
+    /// `workers[index]`, without asking this policy. A policy that learns from
+    /// its own placements can learn from this one too.
+    fn on_session_hit(
+        &self,
+        _workers: &[Arc<dyn Worker>],
+        _info: &SelectWorkerInfo<'_>,
+        _index: usize,
+    ) {
+        // Default: no-op for policies that keep no placement history
+    }
+
     /// Called when a request sent to `worker` fails with a server error or
     /// never gets a response. Client errors are not failures. The HTTP and PD
     /// routers and the ext_proc ingress report it. The gRPC routers report a
@@ -171,6 +183,13 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
     fn wants_tokens(&self) -> bool {
         false
     }
+
+    /// Seeds the policy's trees with already registered workers. Policies
+    /// without trees ignore it.
+    fn init_workers(&self, _workers: &[Arc<dyn Worker>]) {}
+
+    /// Drops a removed worker from the policy's trees, if it keeps any.
+    fn remove_worker(&self, _worker_url: &str) {}
 
     /// Update worker load information
     ///
@@ -295,6 +314,9 @@ pub struct SelectWorkerInfo<'a> {
     /// idle binding counts until the sweeper drops it.
     /// Set by the session layer when it places a session.
     pub session_counts: Option<&'a [usize]>,
+    /// Bound worker index supplied by session affinity in soft mode.
+    /// Policies that do not override session affinity ignore it.
+    pub preferred_worker: Option<usize>,
     /// Pre-computed hash ring for O(log n) consistent hashing
     /// Built and cached by WorkerRegistry, passed through to avoid per-request rebuilds
     pub hash_ring: Option<Arc<HashRing>>,

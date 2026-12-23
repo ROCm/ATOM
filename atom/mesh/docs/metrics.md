@@ -66,10 +66,11 @@ skipped after a failed prefill adds none.
 | `mesh_route_branch_total` | Counter, decisions | `pool`, `policy`, `branch` (see [Branches](#branches)) | Every selection, including one in a pool without candidates. |
 | `mesh_route_prefix_match_ratio` | Histogram, ratio 0 to 1 | `pool`, `policy` | `cache_aware` branches `affinity` and `relocate`; every `agentic` branch except `unmatched`. |
 | `mesh_route_selected_worker_active_requests` | Histogram, active requests | `pool`, `policy`, `branch` | Every selection that picks a worker, before the router adds the request (see [below](#selected-workers-active-requests)). |
+| `mesh_session_affinity_total` | Counter, decisions | `result`: `hit`, `new`, `inherit`, `rebind`, `expired`, `rebalance`; `scope`: `regular`, `prefill`, `decode`, `encode` | Every selection of a request with a session key that picks a worker, in every pool with a session table (see [session affinity](#session-affinity)). |
 | `mesh_session_affinity_entries` | Gauge, bindings | `scope`: `regular`, `prefill`, `decode`, `encode` | A session table is swept; the sum over the scope's tables (see [session affinity](#session-affinity)). |
 | `mesh_session_affinity_evicted_total` | Counter, bindings | `scope` | A sweep finds its table over `--session-affinity-max-entries`. |
 | `mesh_worker_decode_kv_tokens` | Gauge, tokens | `worker` (`url@rank`) | PD routers, whatever the decode policy: a decode worker's charge rises by the prompt tokens when the request is placed and falls when its decode response ends. Only requests the router tokenized add to it. gRPC PD tokenizes every request; HTTP PD tokenizes only when the prefill or the decode policy uses tokens (`least_load` does), so on HTTP with `round_robin` on both pools it stays 0. `least_load` ranks decode workers by it, first under `--least-load-order tokens` and among equal in-flight counts under `requests`, unless a request without a token count is in play (see [Branches](#branches)). |
-| `mesh_session_worker_change_total` | Counter, requests | `pool`, `reason`: `rebind`, `expired`, `rebalance`, `rank_mapping` | A `dp_sticky` session request is sent to a different worker (URL and DP rank) than the session's previous request (see [below](#worker-changes)). |
+| `mesh_session_worker_change_total` | Counter, requests | `pool`, `reason`: `rebind`, `expired`, `rebalance`, `rank_mapping` | A session request is sent to a different worker (URL and DP rank) than the session's previous request (see [below](#worker-changes)). |
 | `mesh_session_rebalance_prompt_tokens_total` | Counter, tokens | `pool` | HTTP routers (like `mesh_session_worker_change_total`, it is counted at the policy's dispatch hook). Prompt tokens of `dp_sticky` session requests a load rebalance moved to another worker (`--dp-sticky-migrate-gap` in a decode or regular pool): the moved request's prompt tokens, which can be fewer than the prefix left behind. Counted when the session's first request on its new worker is sent: a move whose request is never sent counts nothing only when the session is placed again first (a failure reported on its new worker, or under idx2idx a failed prefill); otherwise it counts, with that request's prompt tokens, when the session's next request is sent to its new worker. Only when the request carries tokens or routing text. |
 | `mesh_selected_dp_rank_total` | Counter, dispatches | `pool`, `worker` (base URL), `dp_rank` (rank or `none`) | The HTTP and gRPC routers send a request to a worker, after DP rank mapping (see [below](#dp-ranks)). |
 | `mesh_route_cache_tokens_total` | Counter, tokens | `pool` (`regular` or `prefill`), `kind`: `prompt`, `cached` | HTTP routers: the response reported cached tokens. gRPC routers: an ATOM worker's answer, which always reports them. Any policy (see [below](#router-estimate-and-engine-reported-cached-tokens)). |
@@ -127,6 +128,7 @@ Defaults are the CLI defaults.
 | | `text_miss` | The same; nothing in the text tree matches. | ratio |
 | | `unmatched` | Neither tokens nor text: the lowest cost by load. | |
 | `least_load` | `least_load` | PD decode only, by `--least-load-order`. `tokens` (default): the lowest `mesh_worker_decode_kv_tokens` plus `--agentic-request-token-equivalent` (512) per in-flight request. `requests`: the fewest in-flight requests, then the lowest `mesh_worker_decode_kv_tokens` among workers with equal counts. Under either order, while this request or a healthy candidate's in-flight request has no token count, the gauge is left out: the fewest in-flight requests, and the first of the workers that tie. | |
+| other policies in `--session-affinity-pools` | `hit` | The session's bound worker; a request that is not a hit records the policy's own branch. See [session affinity](#session-affinity). | |
 
 ## Reading the values
 
@@ -156,16 +158,22 @@ workers, and on `affinity` that cache hits queue behind other requests.
 
 ### Session affinity
 
-`dp_sticky` pins a session to a worker (URL and DP rank) in router memory. The
-session key is the first non-empty header of `--session-id-headers`
-(`x-dynamo-session-id`, `x-session-id`, `x-smg-routing-key`,
-`x-session-affinity`); an empty list, or `grpc://` workers, key on
-`x-session-id` only, without parent groups. A request without a key goes to
-the least-loaded worker (`no_session`). Its branches:
+`dp_sticky` pins a session to a worker (URL and DP rank) in router memory.
+Another policy does too in the pools listed in `--session-affinity-pools`
+(`regular`, `prefill`, `decode`; none by default): its pick for a session's
+first request is kept. The session key is the first non-empty header of
+`--session-id-headers` (`x-dynamo-session-id`, `x-session-id`,
+`x-smg-routing-key`, `x-session-affinity`); a request without one is routed by
+the policy alone (`dp_sticky`: the least-loaded worker, `no_session`). An empty
+list, or `grpc://` workers, turn this off, except for `dp_sticky`, which then
+keys on `x-session-id` only, without parent groups. With `grpc://` workers the
+router logs a warning at startup when the session settings were changed.
+`mesh_session_affinity_total` counts each selection of a request with a key:
 
 - `hit`: the pinned worker is healthy and its circuit breaker admits requests,
   and no request of the session has failed since it was last placed;
-- `new`: first request of the session. In a prefill pool it goes to the worker
+- `new`: first request of the session; another policy places it as it would
+  without a session. `dp_sticky`: in a prefill pool it goes to the worker
   with the least prefill load, ties broken by the fewest session bindings; in a
   regular, decode or encode pool to the worker with the fewest in-flight requests,
   ties broken by the fewest bindings. An idle binding still counts until the
@@ -176,9 +184,12 @@ the least-loaded worker (`no_session`). Its branches:
   `inherit`, `rebind`, `expired`, `rebalance`) or a request without a session
   its whole prompt, in tokens or its routing text at 4 bytes a token, and a
   `hit` only what its prompt grew by since the session's previous request (a
-  prompt that shrank is charged whole). The PD routers charge these tokens to
+  prompt that shrank is charged whole). Another policy in a listed prefill
+  pool keeps its own charge on a placement (`agentic`: the tokens the worker
+  does not hold; the others: the whole prompt) and is charged on a `hit` the
+  same growth. The PD routers charge these tokens to
   the prefill worker and release them when the prefill leg ends;
-- `inherit`: first request of a session whose `x-dynamo-parent-session-id`
+- `inherit` (`dp_sticky` only): first request of a session whose `x-dynamo-parent-session-id`
   header names another session that is pinned, not idle for too long, has no
   failed request since it was placed, and whose worker is a usable candidate:
   the session goes to its parent's worker, so a subagent reuses its parent's
@@ -218,7 +229,14 @@ the least-loaded worker (`no_session`). Its branches:
   reported, and what fails after it opened arrives in the stream. For HTTP and
   PD routing a body that breaks after a successful status is not a failure, nor
   for gRPC a stream that breaks after its first answer; ext_proc also reports
-  an upstream reset or timeout after the response started;
+  an upstream reset or timeout after the response started. With
+  `--session-affinity-mode soft`, `cache_aware` in a pool
+  `--session-affinity-pools` lists also rebinds a session whose worker is over
+  `--balance-abs-threshold` and `--balance-rel-threshold` against the
+  least-loaded worker. Soft mode does nothing for any other policy, nor for a
+  `cache_aware` whose pool is not listed; the router warns at startup when no
+  listed pool runs `cache_aware`, and when a listed pool is not one the routing
+  mode starts;
 - `expired`: the session was idle for more than `--session-affinity-ttl-secs`
   (120 minutes) and is placed again, still away from the workers it failed on
   since its last hit;
@@ -260,8 +278,8 @@ policy that does not follow the session, about (D - 1) / D of turns rebind, D
 being the decode's DP size. A rebind places the session like a new one among the
 prefills on the decode's rank, which can be another instance than the old
 pin's, where `main` kept the instance and remapped only the rank. A router
-restart makes every session `new` again. Each pool that runs `dp_sticky` keeps
-its own table. A background sweep, every 30 seconds (or the TTL if shorter),
+restart makes every session `new` again. Each pool with a session table keeps
+its own, labelled by `scope`. A background sweep, every 30 seconds (or the TTL if shorter),
 drops idle bindings, so a session that returns after that counts as `new`, not
 `expired`, and its move to another worker is not counted in
 `mesh_session_worker_change_total`. A table over
@@ -270,6 +288,8 @@ least recently used bindings down to 90% of the bound; between sweeps it can
 exceed the bound.
 A steadily rising `mesh_session_affinity_evicted_total` means the key is not
 stable per session.
+`dp_sticky` also records the result as its branch; any other policy records
+`hit` for a hit and its own branch for a placement.
 
 ### Worker changes
 
@@ -391,8 +411,14 @@ sum by (pool, policy, branch) (rate(mesh_route_branch_total[5m]))
     sum by (pool, policy) (rate(mesh_route_branch_total[5m]))
 ```
 
-Session affinity hit rate, over the `dp_sticky` decisions of requests with a
-session key:
+Session affinity hit rate per table, over the requests with a session key:
+
+```promql
+sum by (scope) (rate(mesh_session_affinity_total{result="hit"}[5m]))
+  / sum by (scope) (rate(mesh_session_affinity_total[5m]))
+```
+
+The same for `dp_sticky` from its branches:
 
 ```promql
 sum by (pool) (rate(mesh_route_branch_total{policy="dp_sticky",branch="hit"}[5m]))
@@ -404,7 +430,7 @@ Session worker changes per session request:
 ```promql
 sum by (pool, reason) (rate(mesh_session_worker_change_total[5m]))
   / ignoring (reason) group_left
-    sum by (pool) (rate(mesh_route_branch_total{policy="dp_sticky",branch=~"hit|new|inherit|rebind|expired|rebalance"}[5m]))
+    sum by (pool) (label_replace(rate(mesh_session_affinity_total[5m]), "pool", "$1", "scope", "(.*)"))
 ```
 
 Engine-reported cache hit rate, and the router's estimate bias:
