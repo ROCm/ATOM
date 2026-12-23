@@ -1,60 +1,8 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798045713456,
+  "lastUpdate": 1798046165271,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
-      {
-        "commit": {
-          "author": {
-            "name": "honglie",
-            "username": "yhl-amd",
-            "email": "hyi@amd.com"
-          },
-          "committer": {
-            "name": "GitHub",
-            "username": "web-flow",
-            "email": "noreply@github.com"
-          },
-          "id": "227df9bfac9124f0cab8f068fafa3069c93ce47f",
-          "message": "perf(spec): make a sampled verify step's picks in one aiter launch (#3863)\n\n* perf(spec): make a sampled verify step's picks in one aiter call\n\nA sampled speculative-verify step on the unfiltered temperature path drew\nits verification rows (Sampler.sample_verification_tokens) and its bonus\nrows (the bonus Sampler call) separately: two index_selects, an\narange + searchsorted + gather for the rows' temperatures, and two\nfused_mixed_sample calls (two kernels each). Sampler.verify_picks now makes\nboth picks with aiter.spec_verify_pick, which reads the rows in place, on\nthe same two noise draws in the same order.\n\nTaken by default when the step is sampled (not all greedy), has no top-k /\ntop-p, no lossless ratio verify, no grammar constraints and at least one\nverification row; every other step keeps the two calls unchanged. TP ranks\nstill take rank 0's target ids (the broadcast draws no noise). No new\nenvironment variable.\n\nThe HIP race scales by 1/T before subtracting the row max, fused_mixed_sample\nafter, so the two can pick differently on a near tie at small T; the law\nsampled is the same.\n\nRequires aiter.spec_verify_pick (ROCm/aiter#8708): imported directly, so\nthat PR has to land in AITER first.\nBased on coderfeli/plugin_poc#107 (@demonsan) and #129 (@binding7012).\n\nCo-authored-by: Binglue Lyu <Binglue.Lyu@amd.com>\nCo-authored-by: Bin Ding <Bin.Ding@amd.com>\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* test(spec): pass eps / greedy_eps to spec_verify_pick by keyword only\n\naiter#8708 makes them keyword-only in the op's contract; the test stub now\nhas the same signature, so a positional call fails here too. The\nverify_picks docstring says plainly that the picks follow the same law as\nthe two-call path, not the same tokens on a near tie at small T.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* test(spec): the stand-in batch carries the requested temperatures\n\nAfter rebasing onto main, ModelRunner.postprocess reads the batch's requested\ntemperatures for any_greedy (#3839); the fused-picks test's stand-in batch now\nhas them, as a ScheduledBatch always does. The sampled fallback calls pass\nany_greedy like main's.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n* docs(sampler): verify_picks is one aiter call, not always one launch\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\n\n---------\n\nCo-authored-by: Binglue Lyu <Binglue.Lyu@amd.com>\nCo-authored-by: Bin Ding <Bin.Ding@amd.com>\nCo-authored-by: Claude Opus 5.5 <noreply@anthropic.com>",
-          "timestamp": "2026-12-01T16:33:35Z",
-          "url": "https://github.com/ROCm/ATOM/commit/227df9bfac9124f0cab8f068fafa3069c93ce47f"
-        },
-        "date": 1796173742823,
-        "tool": "customBiggerIsBetter",
-        "benches": [
-          {
-            "name": "ATOM-vLLM::Kimi-K2-Thinking-MXFP4 TP4 accuracy (GSM8K)",
-            "value": 0.9363,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/46688216806 | Threshold: 0.9 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261130 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9356 | fewshot: 3 | Model: /models/amd/Kimi-K2-Thinking-MXFP4-AttnFP8"
-          },
-          {
-            "name": "ATOM-vLLM::Kimi-K2-Thinking-MXFP4 TP8 accuracy (GSM8K)",
-            "value": 0.9242,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/46688216806 | Threshold: 0.9 | Baseline: 0.9 | BaselineModel: amd/Kimi-K2-Thinking-MXFP4 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261130 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9212 | fewshot: 3 | Model: /models/amd/Kimi-K2-Thinking-MXFP4-AttnFP8"
-          },
-          {
-            "name": "ATOM-vLLM::Kimi-K2.5-MXFP4 TP4 accuracy (GSM8K)",
-            "value": 0.9356,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/46688216806 | Threshold: 0.92 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261130 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9356 | fewshot: 3 | Model: /models/amd/Kimi-K2.5-MXFP4-AttnFP8"
-          },
-          {
-            "name": "ATOM-vLLM::Kimi-K2.5-MXFP4 TP8 accuracy (GSM8K)",
-            "value": 0.9356,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/46688216806 | Threshold: 0.93 | Baseline: 0.93 | BaselineModel: amd/Kimi-K2.5-MXFP4 | BaselineNote: Reference value from recipes/atom_vllm/Kimi-K2.5.md | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261130 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9348 | fewshot: 3 | Model: /models/amd/Kimi-K2.5-MXFP4-AttnFP8"
-          },
-          {
-            "name": "ATOM-vLLM::Kimi-K3 TP8 accuracy (GSM8K)",
-            "value": 0.9621,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/46688216806 | Threshold: 0.95 | Baseline: 0.9553 | BaselineModel: moonshotai/Kimi-K3 | BaselineNote: Reference value from recipes/atom_vllm/Kimi-K3.md (TP8, 5-shot GSM8K flexible-extract). | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261130 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9613 | fewshot: 5 | Model: /models/moonshotai/Kimi-K3"
-          }
-        ]
-      },
       {
         "commit": {
           "author": {
@@ -224638,6 +224586,504 @@ window.BENCHMARK_DATA = {
             "value": 0.9037,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51377761161 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612221444 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.1766 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "honglie",
+            "username": "yhl-amd",
+            "email": "hyi@amd.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "9e843695d78c075f532bb11a1c11ca13c4661b20",
+          "message": "[kv_transfer] lmcache_mp: support client_chunk_hashes and bump LMCache to v0.6.0rc1 (#4771)\n\n## Summary\n\nSupersedes and consolidates #3100 and #3125 together with the LMCache\nrelease image bump so `lmcache_mp` can name prompts by rolling chunk\nhashes (`LMCache/LMCache#6347`) end-to-end.\n\n### Changes\n\n1. **LMCache MP caller-supplied chunk hashes\n(`lmcache.mp.client_chunk_hashes`)**\n- Pass `lmcache.mp.client_chunk_hashes` (default `false`) from\n`kv_connector_extra_config` to `AtomMPSchedulerAdapter` and\n`AtomMPWorkerAdapter`.\n- Add `atom/kv_transfer/offload/mp/chunk_hashes.py` (`HashedPrompt`,\n`prompt_chunk_hashes`, `chunk_hashes_enabled`), calling\n`lmcache.integration.atom.lmcache_chunk_hashes` once per sequence on the\nscheduler with incremental caching.\n- Use `HashedPrompt` across synchronous/asynchronous lookups,\n`free_lookup_locks`, saves, and loads (including\n`NativeStateLMCacheMPConnector`) so step metadata and workers pass\n`chunk_hashes` without shipping or re-hashing prompt tokens.\n- Unify `LMCacheMPConnectorScheduler._lookup_token_ids` on\n`self._lookup_len(seq)` and drop the duplicate override in\n`NativeStateLMCacheMPConnectorScheduler`.\n- Document `lmcache.mp.client_chunk_hashes` and the server-side\n`--kv-event-log-size 0` requirement in\n`atom/kv_transfer/offload/README.md`.\n\n2. **LMCache >= 0.5.9 / 0.6.0 compatibility & Dockerfile bump**\n- Bump `docker/atom_release.dockerfile` from `LMCACHE_TAG=v0.5.6` to\n`v0.6.0rc1` alongside `LMCACHE_INPROCESS_TAG=v0.1.0rc4` (non-editable\ninstalls so `lmcache` and `lmcache.inprocess` share the package\nnamespace cleanly), and update the build-time import smoke check.\n- Add `atom/kv_transfer/offload/_lmcache_compat.py` so in-process\noffload imports work with both legacy (`lmcache.v1.*` / `lmcache.utils`)\nand split (`lmcache.inprocess.*`) LMCache layouts.\n- Update `mp/lookup.py` to handle token-unit hits returned by\n`query_prefetch_status` on adapters declaring\n`ACCEPTS_CALLER_CHUNK_HASHES` (`LMCache#5886`).\n- Update `mp/deployment.py`, `mp/worker.py`, and\n`mp/native_state_layout.py` to pass `tp_replicas`/`dcp_shards` via\n`EngineGroupInfo` when `IPCCacheServerKey.num_kv_readers` is absent\n(`LMCache#6125`), fall back to `lmcache_chunk_tokens` when\n`lmcache.v1.config` is absent, and reuse `AtomMPTransferSpec` directly\nwhen it already defines `cache_salt`.\n\n## Verification\n\n- `ruff check` and `black --check` pass on all modified files.\n- Release-image smoke check (`lmcache 0.6.0rc1` HIP `cuda_ops` +\n`lmcache.integration.atom` + `lmcache.inprocess.v1.*`) and `pip check`\npass.\n- Offload and LMCache CPU unit test suites pass\n(`tests/test_lmcache_*.py`, `tests/test_offload_*.py`,\n`tests/test_dense_offload_*.py`, `tests/test_dsv4_checkpoint_store.py`,\n`tests/test_block_manager.py`: 1,424 passed), including new tests in\n`tests/test_lmcache_mp_chunk_hashes.py`.\n- End-to-end TP2+EP native-state serving verified against an LMCache\n`v0.6.0rc1`/`v0.6.0rc2` MP server with\n`lmcache.mp.client_chunk_hashes=true` (lookup, store, and post-restart\nretrieve all carrying chunk hashes with zero token-prefix keys, full\nKV+state hit recovery) and `lmcache.mp.client_chunk_hashes=false`\n(backward-compatible token-prefix path).",
+          "timestamp": "2026-12-23T14:08:35Z",
+          "url": "https://github.com/ROCm/ATOM/commit/9e843695d78c075f532bb11a1c11ca13c4661b20"
+        },
+        "date": 1798046164211,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/1024 c=16 throughput (tok/s)",
+            "value": 1157.01,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/1024 c=16 Total Tput (tok/s)",
+            "value": 2326.34,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/1024 c=16 TTFT (ms)",
+            "value": 454.84,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/1024 c=16 TPOT (ms)",
+            "value": 12.75,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/1024 c=16 _gpu_count",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/1024 c=16 _tp",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/1024 c=32 throughput (tok/s)",
+            "value": 1651.63,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/1024 c=32 Total Tput (tok/s)",
+            "value": 3298.03,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/1024 c=32 TTFT (ms)",
+            "value": 500.14,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/1024 c=32 TPOT (ms)",
+            "value": 18.34,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/1024 c=32 _gpu_count",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/1024 c=32 _tp",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/1024 c=4 throughput (tok/s)",
+            "value": 503.08,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/1024 c=4 Total Tput (tok/s)",
+            "value": 1011.08,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/1024 c=4 TTFT (ms)",
+            "value": 357.77,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/1024 c=4 TPOT (ms)",
+            "value": 7.35,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/1024 c=4 _gpu_count",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/1024 c=4 _tp",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/1024 c=64 throughput (tok/s)",
+            "value": 2160.39,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/1024 c=64 Total Tput (tok/s)",
+            "value": 4321.75,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/1024 c=64 TTFT (ms)",
+            "value": 697.6,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/1024 c=64 TPOT (ms)",
+            "value": 27.68,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/1024 c=64 _gpu_count",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/1024 c=64 _tp",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/1024 c=8 throughput (tok/s)",
+            "value": 815.76,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/1024 c=8 Total Tput (tok/s)",
+            "value": 1625.49,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/1024 c=8 TTFT (ms)",
+            "value": 370.36,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/1024 c=8 TPOT (ms)",
+            "value": 9.03,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/1024 c=8 _gpu_count",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/1024 c=8 _tp",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/8192 c=32 throughput (tok/s)",
+            "value": 1873.25,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/8192 c=32 Total Tput (tok/s)",
+            "value": 2105.84,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/8192 c=32 TTFT (ms)",
+            "value": 501.56,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/8192 c=32 TPOT (ms)",
+            "value": 16.02,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/8192 c=32 _gpu_count",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/8192 c=32 _tp",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/8192 c=4 throughput (tok/s)",
+            "value": 490.11,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/8192 c=4 Total Tput (tok/s)",
+            "value": 552.65,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/8192 c=4 TTFT (ms)",
+            "value": 363.57,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/8192 c=4 TPOT (ms)",
+            "value": 7.69,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/8192 c=4 _gpu_count",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/8192 c=4 _tp",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/8192 c=64 throughput (tok/s)",
+            "value": 2650.3,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/8192 c=64 Total Tput (tok/s)",
+            "value": 2981.21,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/8192 c=64 TTFT (ms)",
+            "value": 585.58,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/8192 c=64 TPOT (ms)",
+            "value": 22.87,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/8192 c=64 _gpu_count",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/8192 c=64 _tp",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/8192 c=8 throughput (tok/s)",
+            "value": 825.71,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/8192 c=8 Total Tput (tok/s)",
+            "value": 929.2,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/8192 c=8 TTFT (ms)",
+            "value": 357.83,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/8192 c=8 TPOT (ms)",
+            "value": 8.91,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/8192 c=8 _gpu_count",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 1024/8192 c=8 _tp",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 8192/1024 c=16 throughput (tok/s)",
+            "value": 793.7,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 8192/1024 c=16 Total Tput (tok/s)",
+            "value": 7162.94,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 8192/1024 c=16 TTFT (ms)",
+            "value": 1219.35,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 8192/1024 c=16 TPOT (ms)",
+            "value": 18.04,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 8192/1024 c=16 _gpu_count",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 8192/1024 c=16 _tp",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 8192/1024 c=32 throughput (tok/s)",
+            "value": 990.93,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 8192/1024 c=32 Total Tput (tok/s)",
+            "value": 8861.2,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 8192/1024 c=32 TTFT (ms)",
+            "value": 1628.93,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 8192/1024 c=32 TPOT (ms)",
+            "value": 29.45,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 8192/1024 c=32 _gpu_count",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 8192/1024 c=32 _tp",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 8192/1024 c=4 throughput (tok/s)",
+            "value": 415.38,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 8192/1024 c=4 Total Tput (tok/s)",
+            "value": 3734,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 8192/1024 c=4 TTFT (ms)",
+            "value": 777.51,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 8192/1024 c=4 TPOT (ms)",
+            "value": 8.62,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 8192/1024 c=4 _gpu_count",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 8192/1024 c=4 _tp",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 8192/1024 c=64 throughput (tok/s)",
+            "value": 1283.02,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 8192/1024 c=64 Total Tput (tok/s)",
+            "value": 11564.86,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 8192/1024 c=64 TTFT (ms)",
+            "value": 2495.19,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 8192/1024 c=64 TPOT (ms)",
+            "value": 46.26,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 8192/1024 c=64 _gpu_count",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 8192/1024 c=64 _tp",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 8192/1024 c=8 throughput (tok/s)",
+            "value": 607.98,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 8192/1024 c=8 Total Tput (tok/s)",
+            "value": 5408.26,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 8192/1024 c=8 TTFT (ms)",
+            "value": 937.79,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 8192/1024 c=8 TPOT (ms)",
+            "value": 11.43,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51370726776 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261222"
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 8192/1024 c=8 _gpu_count",
+            "value": 8,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Kimi-K3-DSpark-DCP8-tp8 8192/1024 c=8 _tp",
+            "value": 8,
+            "unit": ""
           }
         ]
       }
