@@ -45,7 +45,7 @@ _TARGET = "sglang.srt.speculative.eagle_utils.eagle_sample"
 # sglang.kernels.ops.sampling.argmax once SGLANG_REF includes it.
 # Upstream route: https://github.com/sgl-project/sglang/pull/52766
 _EAGLE_SOURCE_SHA256 = (
-    "b0e34ca6fbc3fb19a659030d07e551dacee03d695539e8062ad748cf2ba3d7e5"
+    "b0e34ca6fbc3fb19a659030d07e551dacee03d695539e6922ad748cf2ba3d7e5"
 )
 _registered = False
 
