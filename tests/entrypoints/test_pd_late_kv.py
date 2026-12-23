@@ -133,7 +133,7 @@ def test_request_is_validated_before_kv_arrives_and_enqueued_after(server):
     # nothing until the KV metadata was in.
     assert server.events == ["validated", "kv_sent", "enqueue"]
     sent, options = server.generate[0]
-    assert sent == PROMPT_IDS
+    assert list(sent) == PROMPT_IDS
     assert options["kv_transfer_params"] == KV
     assert server.templates == 0
     assert response.json()["choices"][0]["message"]["content"] == "hello"

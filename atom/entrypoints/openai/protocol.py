@@ -23,6 +23,7 @@ from pydantic import (
     PrivateAttr,
     TypeAdapter,
     ValidationError,
+    field_serializer,
     model_validator,
 )
 
@@ -456,6 +457,30 @@ class ChatCompletionRequest(BaseModel):
         self._b64_prompt_ids = ids
         self.prompt_token_ids_b64 = None
         return self
+
+    @model_validator(mode="after")
+    def _pack_prompt_token_ids(self):
+        """Hold a JSON ``prompt_token_ids`` list as ``array("i")``.
+
+        A decode leg's head line carries the whole prompt's ids, and the
+        request lives for as long as its prefill runs. As a list that is one
+        GC-tracked container per in-flight request whose every element a
+        gen-2 pass visits, and no output is delivered during a pass. A pass
+        visits an array's type only, not its elements.
+        Readers already take the array that ``prompt_token_ids_b64`` gives
+        (`resolve_prompt_token_ids`).
+        """
+        ids = self.prompt_token_ids
+        if isinstance(ids, list) and ids:
+            try:
+                self.prompt_token_ids = array.array("i", ids)
+            except OverflowError:
+                pass  # an id past int32: the engine refuses it as before
+        return self
+
+    @field_serializer("prompt_token_ids")
+    def _dump_prompt_token_ids(self, ids):
+        return ids.tolist() if isinstance(ids, array.array) else ids
 
     def prompt_ids_from_b64(self) -> bool:
         """True when this request's prompt came as ``prompt_token_ids_b64``."""

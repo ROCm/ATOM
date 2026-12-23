@@ -103,7 +103,8 @@ class TestPromptTokenIdRequests:
         asyncio.run(handler(request, None))
 
         text = "<rendered prompt>" if endpoint == "chat" else "hi"
-        assert server.generate[0][0] == (PROMPT_IDS if use_ids else text)
+        got = server.generate[0][0]
+        assert (list(got) if use_ids else got) == (PROMPT_IDS if use_ids else text)
         assert server.templates == int(endpoint == "chat" and not use_ids)
 
     @pytest.mark.parametrize("endpoint", ["chat", "completion"])

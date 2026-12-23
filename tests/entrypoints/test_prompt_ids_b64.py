@@ -7,6 +7,7 @@
 import array
 import asyncio
 import base64
+import gc
 from types import SimpleNamespace
 
 import httpx
@@ -84,7 +85,7 @@ class TestRequestModel:
             {"messages": MESSAGES, "prompt_token_ids": PROMPT_IDS}
         )
         assert not req.prompt_ids_from_b64()
-        assert req.get_prompt_token_ids() == PROMPT_IDS
+        assert list(req.get_prompt_token_ids()) == PROMPT_IDS
         bare = ChatCompletionRequest.model_validate({"messages": MESSAGES})
         assert bare.get_prompt_token_ids() is None
 
@@ -105,7 +106,7 @@ class TestRequestModel:
                 PROMPT_TOKEN_IDS_B64: junk,
             }
         )
-        assert req.get_prompt_token_ids() == PROMPT_IDS
+        assert list(req.get_prompt_token_ids()) == PROMPT_IDS
 
     def test_on_non_string_is_a_validation_error(self, b64_on):
         with pytest.raises(ValidationError, match="base64 string"):
@@ -410,3 +411,34 @@ class TestHandler:
         )
         assert response.status_code == 200, response.text
         assert server.generate[0][1]["return_token_ids"] is True
+
+
+class TestPackedJsonIds:
+    """A JSON id list is held as array("i"), O(1) for the GC."""
+
+    def test_json_list_is_packed_and_dumps_as_a_list(self):
+        req = ChatCompletionRequest.model_validate(
+            {"messages": MESSAGES, "prompt_token_ids": PROMPT_IDS}
+        )
+        assert isinstance(req.prompt_token_ids, array.array)
+        # a collector pass visits its type at most, not one int per token
+        assert len(gc.get_referents(req.prompt_token_ids)) <= 1
+        assert req.model_dump()["prompt_token_ids"] == PROMPT_IDS
+        assert not req.prompt_ids_from_b64()
+
+    def test_beyond_int32_stays_a_list(self):
+        req = ChatCompletionRequest.model_validate(
+            {"messages": MESSAGES, "prompt_token_ids": [1, 2**31]}
+        )
+        assert req.prompt_token_ids == [1, 2**31]
+
+    def test_packed_ids_agree_with_kv_and_b64(self, b64_on):
+        req = ChatCompletionRequest.model_validate(
+            {
+                "messages": MESSAGES,
+                "prompt_token_ids": PROMPT_IDS,
+                PROMPT_TOKEN_IDS_B64: encode(PROMPT_IDS),
+                "kv_transfer_params": {"prompt_token_ids": PROMPT_IDS},
+            }
+        )
+        assert list(req.get_prompt_token_ids()) == PROMPT_IDS
