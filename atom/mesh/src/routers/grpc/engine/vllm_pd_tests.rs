@@ -2018,3 +2018,88 @@ async fn several_completions_are_refused_before_dispatch() {
     assert_eq!(response.status(), http::StatusCode::BAD_REQUEST);
     assert_eq!((p.request_count(), d.request_count()), (0, 0));
 }
+
+async fn engine_pulling_after_prefill(prefills: &[Arc<dyn Worker>]) -> GrpcEngine {
+    let adapter = VllmAdapter::new(grpc_prefill_info(prefills).await).with_pull_after_prefill(true);
+    GrpcEngine::with_pairs(PairMode::VllmMooncake(Arc::new(adapter)))
+}
+
+/// With `pull_after_prefill`, decode gets its request only once prefill
+/// finished; without it, beside prefill.
+#[tokio::test]
+async fn pull_after_prefill_sends_decode_only_once_prefill_finished() {
+    for pull in [false, true] {
+        let p = spawn_mock(Behavior::Prefill {
+            delay_ms: 200,
+            finish_reason: "length",
+        })
+        .await;
+        let d = spawn_mock(Behavior::Decode {
+            tokens: vec![1, 2],
+            delay_ms: 0,
+            then_hang: false,
+        })
+        .await;
+        let bport = spawn_bootstrap(&[(0, "eng-p")]).await;
+        let (pw, dw) = (prefill_worker(&p, bport), decode_worker(&d));
+        let pws = [pw.clone()];
+        let engine = if pull {
+            engine_pulling_after_prefill(&pws).await
+        } else {
+            engine_for(&pws).await
+        };
+
+        let run = tokio::spawn(async move {
+            let handle = dispatch(&engine, &pair(&pw, &dw), &mut payload(true)).await?;
+            Ok::<_, EngineError>(collect(handle).await)
+        });
+        wait_until(|| p.request_count() == 1).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(d.request_count(), usize::from(!pull), "pull={pull}");
+        let items = run.await.unwrap().unwrap();
+        assert_eq!(partial_ids(&items), vec![1, 2]);
+        assert_eq!(d.request_count(), 1);
+        assert_eq!(
+            kv(&d.request(0))["transfer_id"],
+            kv(&p.request(0))["transfer_id"]
+        );
+        assert_eq!((p.abort_count(), d.abort_count()), (0, 0));
+    }
+}
+
+/// A client that goes away while prefill runs aborts it: decode was never sent,
+/// so nothing will pull its KV.
+#[tokio::test]
+async fn pull_after_prefill_aborts_prefill_when_the_client_leaves_before_decode() {
+    let p = spawn_mock(Behavior::Hang).await;
+    let d = spawn_mock(Behavior::Hang).await;
+    let bport = spawn_bootstrap(&[(0, "eng-p")]).await;
+    let (pw, dw) = (prefill_worker(&p, bport), decode_worker(&d));
+    let engine = engine_pulling_after_prefill(std::slice::from_ref(&pw)).await;
+    let plan = pair(&pw, &dw);
+    let run = tokio::spawn(async move {
+        let _ = dispatch(&engine, &plan, &mut payload(true)).await;
+    });
+    wait_until(|| p.request_count() == 1).await;
+    run.abort();
+    assert!(p.aborted("req-1").await, "prefill must be aborted");
+    wait_until(|| pw.load() == 0).await;
+    assert_eq!(d.request_count(), 0);
+}
+
+#[tokio::test]
+async fn pull_after_prefill_never_sends_decode_after_prefill_failed() {
+    let p = spawn_mock(Behavior::PrefillStatus { delay_ms: 20 }).await;
+    let d = spawn_mock(Behavior::Hang).await;
+    let bport = spawn_bootstrap(&[(0, "eng-p")]).await;
+    let (pw, dw) = (prefill_worker(&p, bport), decode_worker(&d));
+    let engine = engine_pulling_after_prefill(std::slice::from_ref(&pw)).await;
+
+    match dispatch(&engine, &pair(&pw, &dw), &mut payload(true)).await {
+        Err(EngineError::Prefill(m)) => assert!(m.contains("prefill engine failed"), "{m}"),
+        Err(other) => panic!("expected Prefill, got {other:?}"),
+        Ok(_) => panic!("prefill failure must fail the dispatch"),
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!((d.request_count(), d.abort_count()), (0, 0));
+}

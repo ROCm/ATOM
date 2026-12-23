@@ -2,7 +2,8 @@
 // Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 // Copyright (c) 2026 ATOM Project Contributors
 //! vLLM Mooncake P/D over gRPC: both legs sent at once, as the HTTP path's
-//! `PDRouter::dispatch_vllm_push_internal` sends them.
+//! `PDRouter::dispatch_vllm_push_internal` sends them, or decode after prefill
+//! (`ATOMESH_VLLM_PD_PULL_AFTER_PREFILL`, below).
 //!
 //! - The pair context (engine id, bootstrap address, transfer id) is the HTTP
 //!   path's own: `VllmAdapter::prepare_pair` over the prefill info read from
@@ -45,6 +46,11 @@
 //!   for KV indefinitely. The deadline starts at the prefill's success. A non-streamed decode answers only with its whole
 //!   reply, so the limit does not apply to it (it would cut a long
 //!   generation, not a stalled KV transfer).
+//! - `ATOMESH_VLLM_PD_PULL_AFTER_PREFILL=1` (off by default): decode is sent
+//!   only once prefill finished, so it reserves no KV for a prompt still
+//!   queued or prefilling; a prefill that fails never sends decode, and a
+//!   client that goes away before decode was sent aborts prefill: no decode
+//!   will pull its KV.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -429,23 +435,45 @@ pub(crate) async fn dispatch_vllm_mooncake(
         "vLLM Mooncake P/D over gRPC"
     );
 
-    // Both legs go out now: each one's policy is told, and each is counted and
+    // Each leg goes out as it is sent: its policy is told, and it is counted and
     // logged for a sampled request, as every other pair's legs are.
     dispatch.sending(prefill);
-    dispatch.sending(decode);
+    let pull = adapter.pull_after_prefill();
     let mut prefill_task = PrefillTask::spawn(
         VllmCall::new(prefill_client, prefill_req),
         prefill.url().to_string(),
         prefill_load,
         payload.request_id.clone(),
-        policy.abort_released_prefill,
+        // Pulling after prefill, a prefill that has not finished has no decode
+        // yet: nothing would pull its KV.
+        policy.abort_released_prefill || pull,
         RELEASED_PREFILL_DEADLINE,
     );
+    if pull {
+        // Decode reserves KV for the whole prompt once it has the request.
+        if let Err(error) = std::future::poll_fn(|cx| prefill_task.poll_outcome(cx)).await {
+            warn!(
+                request_id = %payload.request_id, prefill = %prefill.url(), %error,
+                "vLLM prefill failed; decode not sent"
+            );
+            return Err(error);
+        }
+    }
+    dispatch.sending(decode);
     let mut decode_call = VllmCall::new(decode_client, decode_req);
     // Armed once prefill finished, when a KV wait timeout is set.
     let kv_wait = tokio::time::sleep(Duration::MAX);
     tokio::pin!(kv_wait);
     let mut kv_wait_armed = false;
+    if let Some(timeout) = policy
+        .kv_wait
+        .filter(|_| prefill_task.finished && payload.stream)
+    {
+        kv_wait
+            .as_mut()
+            .reset(tokio::time::Instant::now() + timeout);
+        kv_wait_armed = true;
+    }
     let decode_stream = loop {
         tokio::select! {
             // A decode that answered wins over a prefill failure seen in the

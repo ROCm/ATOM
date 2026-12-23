@@ -156,7 +156,8 @@ impl VllmPdAdapter {
                     vllm::fetch_vllm_prefill_info(prefill_workers, client, can_address_dp_rank)
                         .await?;
                 let adapter = vllm::VllmAdapter::new(Arc::new(info))
-                    .with_pair_policy(vllm::mooncake_pair_policy_from_env());
+                    .with_pair_policy(vllm::mooncake_pair_policy_from_env())
+                    .with_pull_after_prefill(vllm::pull_after_prefill_from_env());
                 Self::Mooncake(Arc::new(adapter))
             }
             VllmKvConnector::MoriioRead => {

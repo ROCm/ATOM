@@ -34,6 +34,19 @@ pub const ABORT_RELEASED_PREFILL_ENV: &str = "ATOMESH_VLLM_PD_ABORT_RELEASED_PRE
 /// limit.
 pub const KV_WAIT_TIMEOUT_ENV: &str = "ATOMESH_VLLM_PD_KV_WAIT_TIMEOUT_SECS";
 
+/// `1` sends a vLLM Mooncake pair's decode only once its prefill finished
+/// ([`VllmAdapter::with_pull_after_prefill`]).
+pub const PULL_AFTER_PREFILL_ENV: &str = "ATOMESH_VLLM_PD_PULL_AFTER_PREFILL";
+
+/// [`PULL_AFTER_PREFILL_ENV`], read when a P/D router is built.
+pub fn pull_after_prefill_from_env() -> bool {
+    let on = env_flag(PULL_AFTER_PREFILL_ENV, false);
+    if on {
+        info!("{PULL_AFTER_PREFILL_ENV}: vLLM Mooncake decode is sent after its prefill finished");
+    }
+    on
+}
+
 /// A vLLM Mooncake pair's default policy: release a prefill the pair no
 /// longer needs. Aborting one whose KV decode may already be pulling parks
 /// one of the producer's Mooncake sender tasks until
@@ -81,6 +94,9 @@ pub struct VllmAdapter {
     pub prefill_info: Arc<VllmPrefillInfo>,
     /// The pairs' policy, [`MOONCAKE_PAIR_POLICY`] unless set.
     policy: PushPairPolicy,
+    /// Send decode only once prefill finished ([`PdFlow::PullAfterPrefill`]),
+    /// so decode holds no KV for a prompt still queued or prefilling.
+    pull_after_prefill: bool,
 }
 
 impl VllmAdapter {
@@ -88,11 +104,23 @@ impl VllmAdapter {
         Self {
             prefill_info,
             policy: MOONCAKE_PAIR_POLICY,
+            pull_after_prefill: false,
         }
     }
 
     pub fn with_pair_policy(self, policy: PushPairPolicy) -> Self {
         Self { policy, ..self }
+    }
+
+    pub fn with_pull_after_prefill(self, pull_after_prefill: bool) -> Self {
+        Self {
+            pull_after_prefill,
+            ..self
+        }
+    }
+
+    pub fn pull_after_prefill(&self) -> bool {
+        self.pull_after_prefill
     }
 }
 
@@ -302,7 +330,11 @@ pub(super) fn require_moriio_servable_request(body: &Value) -> Result<(), Adapte
 impl BackendAdapter for VllmAdapter {
     fn profile(&self) -> PdProfile {
         PdProfile {
-            flow: PdFlow::Push,
+            flow: if self.pull_after_prefill {
+                PdFlow::PullAfterPrefill
+            } else {
+                PdFlow::Push
+            },
             owns_worker_request_id: false,
             push: self.policy,
         }
@@ -371,6 +403,15 @@ impl BackendAdapter for VllmAdapter {
 
     fn correlation_id(&self, ctx: &PairCtx) -> Option<String> {
         downcast(ctx).ok().map(|c| c.transfer_id.clone())
+    }
+
+    /// A Mooncake prefill answers no params: decode's are the pair's own.
+    fn decode_kv_from_prefill(
+        &self,
+        _prefill_body: &Value,
+        ctx: &PairCtx,
+    ) -> Result<Value, AdapterError> {
+        Ok(decode_kv_transfer_params(downcast(ctx)?))
     }
 }
 
