@@ -245,7 +245,7 @@ def test_pooled_key_norm_rope_store_matches_the_separate_kernels(
                 dtype=torch.bfloat16,
             ),
             cache_page_size=PAGE_SIZE,
-            raw_key_windowed=False,
+            is_raw_key_windowed=False,
             compressed_key_scale=None,
             rope_position_cache=(
                 torch.zeros(pages, PAGE_SIZE, 1, 3, device="cuda", dtype=torch.int64)
