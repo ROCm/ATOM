@@ -479,9 +479,13 @@ def _attend(qsa, b, q):
 @pytest.mark.parametrize("offset", [0, 1], ids=["aligned", "misaligned"])
 @pytest.mark.parametrize("tokens", [2096, 1056, 2111, 300, 256, 16, 3, 1])
 @torch.inference_mode()
-def test_qsa_scoring_and_attention_match_plain_triton_bitwise(qsa, tokens, offset):
+def test_qsa_scoring_and_attention_match_plain_triton_bitwise(
+    qsa, tokens, offset, monkeypatch
+):
     """Above 256 rows the MFMA scorer, up to 256 the stacked one; one
     attention split for prefill-sized batches, split-K for small ones."""
+    # These are the Triton kernels' launches: keep gfx950's Gluon attention off.
+    monkeypatch.setenv("ATOM_QSA_GLUON_ATTN", "0")
     b = _native_qsa_batch(tokens)
     q = _randn(tokens, 4, 128, offset=offset, seed=17)
     scorer = (

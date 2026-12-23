@@ -1389,6 +1389,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Qwen QSA: the MTP draft layer keeps BF16 KV / index caches while the
     # target's are FP8 / FP4 (an FP8 draft KV lowers the acceptance length).
     "ATOM_QSA_DRAFT_KV_BF16": lambda: _flag_env("ATOM_QSA_DRAFT_KV_BF16", "1"),
+    # Qwen QSA on gfx950 (Triton with the Gluon CDNA4 buffer API): sparse
+    # attention with the one-wave Gluon kernel (qsa_gluon_gfx950.py) where it
+    # supports the shapes; 0 keeps the previous gfx950 Triton kernel.
+    "ATOM_QSA_GLUON_ATTN": lambda: _flag_env("ATOM_QSA_GLUON_ATTN", "1"),
+    # Qwen QSA on gfx950 (same Triton API), BF16 index keys, a score buffer
+    # >= 8192 groups wide: index scoring and top-k with the Gluon kernels
+    # (qsa_indexer_gluon_gfx950.py); 0 keeps the previous scorers + aiter top-k.
+    "ATOM_QSA_GLUON_INDEXER": lambda: _flag_env("ATOM_QSA_GLUON_INDEXER", "1"),
     # Qwen3.8-Flash-Next under TP: forwards with at least this many tokens
     # (eager prefill) keep the hyper-connection residual streams token-sharded
     # across the TP ranks (reduce-scatter + all-gather instead of all-reduce),

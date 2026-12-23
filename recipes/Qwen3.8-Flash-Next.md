@@ -42,9 +42,11 @@ compressed index keys follow the KV dtype unless `--index-cache-dtype` is
 given: `bf16`, `fp8` (one FP32 scale a row) or `fp4` (MXFP4). The raw index
 keys stay BF16. With `--block-size 64` and a BF16 index cache, prefill index
 scoring runs on the FlyDSL kernel, which takes BF16 keys only; this is the
-recommended combination. FP4 index keys work but score slower than FP8 or
-BF16 on MI355X. The MTP draft layer keeps BF16 caches unless
-`ATOM_QSA_DRAFT_KV_BF16=0`.
+recommended combination. On gfx950 the Gluon indexer
+(`ATOM_QSA_GLUON_INDEXER`, on by default) scores those prefill chunks
+instead once the batch's index spans at least 8192 groups. FP4 index keys
+work but score slower than FP8 or BF16 on MI355X. The MTP draft layer keeps
+BF16 caches unless `ATOM_QSA_DRAFT_KV_BF16=0`.
 
 Choose a GPU with enough memory for the weights, recurrent state, and KV
 cache. Adjust `--max-num-seqs`, `--max-model-len`, and
