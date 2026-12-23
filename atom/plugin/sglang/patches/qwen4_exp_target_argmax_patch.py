@@ -66,7 +66,9 @@ def greedy_target_ids(logits, dim=-1, *, _topk_select):
     return _topk_select(logits, 1, tie="low")[1].view(-1).to(torch.int64)
 
 
-def _aiter_sampling_argmax(logits, out=None, workspace=None, index_dtype=torch.int64, *, _topk_select):
+def _aiter_sampling_argmax(
+    logits, out=None, workspace=None, index_dtype=torch.int64, *, _topk_select
+):
     """Match ``sglang.kernels.ops.sampling.argmax``'s call shape on the AITER path."""
     ids = greedy_target_ids(logits, dim=-1, _topk_select=_topk_select)
     if ids.dtype != index_dtype:
@@ -129,14 +131,20 @@ def _kwdefaults_compatible(kwdefaults: dict | None) -> bool:
     }
     if set(kwdefaults) - allowed:
         return False
-    if "simulated_acc_len" in kwdefaults and kwdefaults["simulated_acc_len"] is not None:
+    if (
+        "simulated_acc_len" in kwdefaults
+        and kwdefaults["simulated_acc_len"] is not None
+    ):
         return False
     if (
         "simulated_acc_len_rng" in kwdefaults
         and kwdefaults["simulated_acc_len_rng"] is not None
     ):
         return False
-    if "sparse_bonus_argmax" in kwdefaults and kwdefaults["sparse_bonus_argmax"] is not False:
+    if (
+        "sparse_bonus_argmax" in kwdefaults
+        and kwdefaults["sparse_bonus_argmax"] is not False
+    ):
         return False
     return not ("local_keys" in kwdefaults and kwdefaults["local_keys"] is not None)
 
