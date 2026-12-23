@@ -516,6 +516,10 @@ class Qwen4ExpAttention(nn.Module):
         self.v_cache: torch.Tensor | None = None
         self.raw_key_cache: torch.Tensor | None = None
         self.compressed_key_cache: torch.Tensor | None = None
+        # Tokens a page, and whether the raw cache keeps only a window of
+        # each page (`qsa_cache_rules.qsa_raw_rows`): fixed by `bind_caches`.
+        self.cache_page_size = 0
+        self.raw_key_windowed = False
         # Only allocated for multimodal serving; None means group positions are
         # derived arithmetically, which is exact while all three mRoPE rows
         # hold the linear position (i.e. text).
@@ -562,6 +566,15 @@ class Qwen4ExpAttention(nn.Module):
         self.v_cache = v_cache
         self.raw_key_cache = raw_key_cache
         self.compressed_key_cache = compressed_key_cache
+        self.cache_page_size, self.raw_key_windowed = 0, False
+        if compressed_key_cache is not None:
+            # The compressed cache keeps one row a group of `compress_ratio`
+            # tokens; a raw cache with fewer rows than the page's tokens
+            # keeps a window of each page.
+            self.cache_page_size = (
+                compressed_key_cache.shape[1] * self.indexer.compress_ratio
+            )
+            self.raw_key_windowed = raw_key_cache.shape[1] != self.cache_page_size
         self.rope_position_cache = rope_position_cache
         self.k_scale_cache = k_scale_cache
         self.v_scale_cache = v_scale_cache
@@ -630,11 +643,7 @@ class Qwen4ExpAttention(nn.Module):
         its leading columns; the returned selection is then a view of it.
         """
         index_q, raw_key = self.indexer.project_qk(hidden_states, positions)
-        # Tokens a page: the compressed cache keeps one row a group of them.
-        page = self.compressed_key_cache.shape[1] * self.indexer.compress_ratio
-        # A raw cache with fewer rows a page keeps a window of each page
-        # (`qsa_cache_rules.qsa_raw_rows`).
-        windowed = self.raw_key_cache.shape[1] != page
+        page, windowed = self.cache_page_size, self.raw_key_windowed
         if not windowed:
             qsa_store_rows(self.raw_key_cache, qsa.slot_mapping, raw_key)
         if self.rope_position_cache is not None:

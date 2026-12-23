@@ -101,7 +101,7 @@ def qsa_page_segments(config) -> dict:
     rows = qsa_raw_rows(
         block,
         int(get_hf_text_config(config.hf_config).indexer_compress_ratio),
-        getattr(spec, "num_speculative_tokens", None) or 0,
+        (spec.num_speculative_tokens or 0) if spec is not None else 0,
     )
     if rows != block:
         segments["raw_rows"] = rows
@@ -146,7 +146,7 @@ def qsa_raw_rows(block_size: int, compress_ratio: int, num_spec: int = 0) -> int
     page needs its raw rows again.
     """
     window = envs.ATOM_QSA_RAW_WINDOW
-    if window <= 0:
+    if window == 0:
         return block_size
     if window < 16 or window & (window - 1):
         raise ValueError(
