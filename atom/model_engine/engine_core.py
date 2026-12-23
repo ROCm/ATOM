@@ -16,7 +16,6 @@ import zmq
 from atom.config import Config
 from atom.distributed.group_agreement import group_max_each
 from atom.kv_transfer import progress_doorbell
-from atom.kv_transfer.completion_poll import CompletionTiming, completion_timing
 from atom.kv_transfer.disaggregation import KVOutputAggregator
 from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
 from atom.kv_transfer.disaggregation.types import connector_metadata_has_work
@@ -182,9 +181,6 @@ class EngineCore:
     # The KV progress doorbell's channel this engine serves its workers
     # (`progress_doorbell.serve`), closed by `exit`; None: it serves none.
     kv_progress_doorbell: progress_doorbell.DoorbellChannel | None = None
-    # How late applied completions free a P/D producer's finished requests
-    # (`atom.kv_transfer.completion_poll`); None: not timed.
-    kv_completion_timing: CompletionTiming | None = None
     # The reason every request ends with as soon as it comes, once the weights
     # the engine maps are gone for good (`abort_requests`); None: none does.
     _ends_new: str | None = None
@@ -365,8 +361,6 @@ class EngineCore:
         self.kv_transfer_enabled = bool(config.kv_transfer_config)
         self._next_idle_kv_drain = 0.0
         if self.kv_transfer_enabled and self.runs_step_hooks:
-            # Before the hooks: the fresh completion poll exists only with it.
-            self.kv_completion_timing = completion_timing(config)
             self.step_hooks = kv_transfer_step_hooks(self, config)
             # Physical: one output per launched worker, else this waits forever.
             self.kv_aggregator = KVOutputAggregator(world_size=config.tp_world_size)
@@ -1032,15 +1026,8 @@ class EngineCore:
     def _collect_kv_transfer_progress(self):
         """Apply the workers' completion answer if every rank has given it
         (and request the next); None while it is still out."""
-        timing = self.kv_completion_timing
-        asked_at = None if timing is None else self.runner_mgr.kv_aggregation_asked_at()
         kvoutput = self.runner_mgr.call_func_with_aggregation("async_proc_aggregation")
-        held = None
-        if timing is not None and kvoutput is not None:
-            held = dict(self.scheduler.deferred_free_blocks)
         self.scheduler._update_from_kv_xfer_finished(kvoutput)
-        if held:
-            timing.note_applied(held, self.scheduler.deferred_free_blocks, asked_at)
         # Reclaim any offload save whose completion report never came (LMCache
         # force-unpinned it upstream). Self-throttled, so calling it on every
         # poll is cheap; without it a stalled save hangs the engine forever.

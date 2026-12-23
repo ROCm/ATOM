@@ -2,12 +2,10 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """ATOM_KV_FRESH_POLL_MS: a send / save done during a forward frees its
-request before the next schedule(), not one forward later; and the
-`[KV-COMPLETION]` timing that measures that lag."""
+request before the next schedule(), not one forward later."""
 
 import logging
 import queue
-import re
 import threading
 import time
 from types import SimpleNamespace
@@ -19,9 +17,7 @@ from conftest import MockConfig
 from test_scheduler import _ConnectorNamespace
 
 from atom.kv_transfer.completion_poll import (
-    CompletionTiming,
     FreshCompletionPoll,
-    completion_timing,
     fresh_completion_poll_hook,
 )
 from atom.kv_transfer.disaggregation.types import KVConnectorOutput
@@ -120,7 +116,6 @@ def _engine(sched, delay=0.0):
         scheduler=sched,
         runner_mgr=manager,
         kv_transfer_enabled=True,
-        kv_completion_timing=CompletionTiming(dp_rank=0),
         _wake_event=event,
         label="test",
     )
@@ -132,7 +127,7 @@ def _engine(sched, delay=0.0):
 
 
 def _hook(engine, wait_ms=500.0):
-    return FreshCompletionPoll(engine, wait_ms / 1e3, engine.kv_completion_timing)
+    return FreshCompletionPoll(engine, wait_ms / 1e3)
 
 
 def _forward(engine, hook, worker, seq):
@@ -154,13 +149,11 @@ def test_completion_during_a_forward_frees_before_the_next_schedule():
     # The pipelined path: still held until the poll after forward N+1.
     assert seq.id in sched.deferred_free_blocks
 
+    t0 = time.monotonic()
     hook.before_schedule()
 
     assert seq.id not in sched.deferred_free_blocks
-    timing = engine.kv_completion_timing
-    assert timing.num_polls == 1 and timing.num_missed == 0
-    assert 0.0 < timing.wait_s < 0.5
-    assert timing.num_freed == 1
+    assert time.monotonic() - t0 < 0.5  # the answer's arrival, not the bound
 
 
 def test_a_query_asked_before_the_forward_is_not_taken_as_fresh():
@@ -168,16 +161,16 @@ def test_a_query_asked_before_the_forward_is_not_taken_as_fresh():
     engine, worker = _engine(sched, delay=0.02)
     hook = _hook(engine)
     EngineCore._collect_kv_transfer_progress(engine)  # out before forward N
-    time.sleep(0.05)
-    # Forward N ends with no post-forward poll (a DP dummy forward).
+    # Forward N ends and the post-forward poll found a TP rank's answer
+    # missing: the query still out predates the forward.
     worker.finish(seq)
     hook.on_forward_done(1.0)
+    time.sleep(0.05)  # that stale answer has arrived by now
 
     hook.before_schedule()
 
     assert seq.id not in sched.deferred_free_blocks
     assert worker.asked == 3  # before forward N, once after it, then pipelined
-    assert engine.kv_completion_timing.num_missed == 0
 
 
 def test_no_query_out_asks_one_and_waits_for_it():
@@ -190,10 +183,10 @@ def test_no_query_out_asks_one_and_waits_for_it():
     hook.before_schedule()
 
     assert seq.id not in sched.deferred_free_blocks
-    assert engine.kv_completion_timing.num_missed == 0
+    assert worker.asked == 2  # the one it sent, then pipelined
 
 
-def test_the_wait_is_bounded_and_counted_when_no_answer_comes():
+def test_the_wait_is_bounded_when_no_answer_comes():
     sched, seq = _deferred()
     engine, worker = _engine(sched)
     hook = _hook(engine, wait_ms=50.0)
@@ -206,14 +199,11 @@ def test_the_wait_is_bounded_and_counted_when_no_answer_comes():
 
     assert 0.04 <= time.monotonic() - t0 < 0.5
     assert seq.id in sched.deferred_free_blocks
-    timing = engine.kv_completion_timing
-    assert timing.num_polls == 1 and timing.num_missed == 1
-    assert timing.wait_s >= 0.04
 
     # Missed, it still does not wait again within the same forward.
-    asked = worker.asked
+    engine._collect_kv_transfer_progress = Mock(return_value=None)
     hook.before_schedule()
-    assert worker.asked == asked and timing.num_polls == 1
+    engine._collect_kv_transfer_progress.assert_not_called()
 
 
 def test_at_most_one_wait_per_forward_and_none_without_pending_work():
@@ -229,7 +219,6 @@ def test_at_most_one_wait_per_forward_and_none_without_pending_work():
     engine.has_pending_kv_work = lambda: True
     hook.before_schedule()  # same forward: no wait
     assert worker.asked == asked
-    assert engine.kv_completion_timing.num_polls == 1
 
     engine.has_pending_kv_work = lambda: False
     hook.on_forward_done(1.0)  # a new forward, nothing pending
@@ -240,15 +229,13 @@ def test_at_most_one_wait_per_forward_and_none_without_pending_work():
     hook.before_schedule()  # pending again: one wait
     # The query out since the last poll is stale; one fresh one after it.
     assert worker.asked == asked + 2
-    assert engine.kv_completion_timing.num_polls == 2
-    assert engine.kv_completion_timing.num_missed == 0
 
 
 def test_a_cold_engine_never_waits():
     sched, _ = _deferred()
     engine, worker = _engine(sched)
     _hook(engine).before_schedule()  # no forward yet
-    assert worker.asked == 0 and engine.kv_completion_timing.num_polls == 0
+    assert worker.asked == 0
 
 
 def test_kv_aggregation_asked_at_follows_the_outstanding_query():
@@ -291,7 +278,7 @@ def test_the_step_stamps_the_forward_end_before_the_post_forward_poll(monkeypatc
         _postprocess=Mock(),
         label="test",
     )
-    hook = FreshCompletionPoll(engine, 0.1, CompletionTiming(dp_rank=0))
+    hook = FreshCompletionPoll(engine, 0.1)
     hook.before_schedule = order.before_schedule
     engine.step_hooks = (hook,)
     engine._poll_kv_transfer_progress = lambda: order.poll(hook._forward_end)
@@ -304,27 +291,13 @@ def test_the_step_stamps_the_forward_end_before_the_post_forward_poll(monkeypatc
     assert t0 <= stamped <= time.monotonic()
 
 
-def test_a_dp_dummy_forward_ends_a_forward_too():
-    engine = SimpleNamespace(
-        runner_mgr=SimpleNamespace(call_func=Mock(return_value=None)),
-        scheduler=SimpleNamespace(running=[]),
-    )
-    hook = FreshCompletionPoll(engine, 0.1, CompletionTiming(dp_rank=0))
-    engine.step_hooks = (hook,)
-    t0 = time.monotonic()
-    engine_core.DPEngineCoreProc._execute_dummy_batch(engine)
-    assert hook._forward_end >= t0
-
-
 # -- where the flag applies -------------------------------------------------------
 
 
 def _config(kv, dp_size=1, enable_dwdp=False):
     return SimpleNamespace(
         kv_transfer_config=kv,
-        parallel_config=SimpleNamespace(
-            data_parallel_rank=3, data_parallel_size=dp_size
-        ),
+        parallel_config=SimpleNamespace(data_parallel_size=dp_size),
         enable_dwdp=enable_dwdp,
     )
 
@@ -343,20 +316,17 @@ _CONSUMER = {"kv_connector": "mooncake", "kv_role": "kv_consumer"}
     ],
     ids=["producer", "multi-producer", "consumer", "offload-only"],
 )
-def test_the_flag_and_the_timing_apply_to_a_producer_only(kv, on, monkeypatch, caplog):
+def test_the_flag_applies_to_a_producer_only(kv, on, monkeypatch, caplog):
     config = _config(kv)
-    timing = completion_timing(config)
-    assert (timing is not None) is on
-    engine = SimpleNamespace(label="test", kv_completion_timing=timing)
+    engine = SimpleNamespace(label="test")
     monkeypatch.setenv("ATOM_KV_FRESH_POLL_MS", "20")
     with caplog.at_level(logging.WARNING, logger="atom"):
         hook = fresh_completion_poll_hook(engine, config)
     assert (hook is not None) is on
     if on:
-        assert hook.wait_s == pytest.approx(0.02) and hook._timing is timing
-        assert timing.dp_rank == 3
+        assert hook.wait_s == pytest.approx(0.02) and hook._engine is engine
     else:
-        assert "stays off" in caplog.text
+        assert "not a P/D producer" in caplog.text
     monkeypatch.setenv("ATOM_KV_FRESH_POLL_MS", "0")
     assert fresh_completion_poll_hook(engine, config) is None
 
@@ -372,12 +342,9 @@ def test_the_flag_stays_off_when_the_dp_ranks_step_in_lockstep(
     """A lockstep DP rank's wait would hold the group's forward; DWDP
     engines step alone."""
     config = _config(_PRODUCER, dp_size=dp_size, enable_dwdp=enable_dwdp)
-    timing = completion_timing(config)
-    assert timing is not None  # timed either way
-    engine = SimpleNamespace(label="test", kv_completion_timing=timing)
     monkeypatch.setenv("ATOM_KV_FRESH_POLL_MS", "20")
     with caplog.at_level(logging.WARNING, logger="atom"):
-        hook = fresh_completion_poll_hook(engine, config)
+        hook = fresh_completion_poll_hook(SimpleNamespace(label="test"), config)
     assert (hook is not None) is on
     assert ("lockstep" in caplog.text) is not on
 
@@ -389,10 +356,77 @@ def test_the_fresh_poll_runs_ahead_of_the_load_wait(monkeypatch):
     monkeypatch.setenv("ATOM_KV_FRESH_POLL_MS", "20")
     other = object()
     monkeypatch.setattr(load_wait, "load_wait_hook", lambda engine, config: other)
-    engine = SimpleNamespace(label="test", kv_completion_timing=CompletionTiming(0))
+    engine = SimpleNamespace(label="test")
     hooks = engine_step_hooks.kv_transfer_step_hooks(engine, _config(_PRODUCER))
     assert len(hooks) == 2
     assert isinstance(hooks[0], FreshCompletionPoll) and hooks[1] is other
+
+
+def _engine_core(monkeypatch, **overrides):
+    """The real `EngineCore.__init__`, its runners, threads and DP group
+    stubbed."""
+    cls = EngineCore
+    monkeypatch.setattr(
+        engine_core.threading,
+        "Thread",
+        lambda **k: SimpleNamespace(start=lambda: None),
+    )
+    monkeypatch.setattr(
+        engine_core,
+        "init_exit_handler",
+        lambda core: setattr(core, "_finalizer", lambda: None),
+    )
+    monkeypatch.setattr(cls, "_init_data_parallel", lambda *a: None)
+    monkeypatch.setattr(cls, "_post_model_load_hook", lambda *a: None)
+    monkeypatch.setattr(engine_core.StateRuntime, "from_wire", lambda wire: None)
+
+    def call(name, *a, **k):
+        if name == "get_num_blocks":
+            return {"num_kvcache_blocks": 10, "state_runtime": None}
+        return True
+
+    monkeypatch.setattr(
+        engine_core,
+        "AsyncIOProcManager",
+        lambda *a, **k: SimpleNamespace(call_func=call),
+    )
+    monkeypatch.setattr(engine_core, "Scheduler", lambda *a, **k: None)
+    monkeypatch.setattr(engine_core, "EngineUtilityHandler", lambda *a, **k: None)
+    monkeypatch.setattr(engine_core.tracing, "initialize", lambda: None)
+    monkeypatch.setattr(cls, "_freeze_after_startup", lambda *a: None)
+    monkeypatch.setattr(cls, "_send_ready_signal", lambda *a: None)
+    monkeypatch.setattr(cls, "_init_prefill_delayer", lambda *a, **k: None)
+    values = {
+        "parallel_config": SimpleNamespace(
+            control_address="unused", data_parallel_size=1
+        ),
+        "tp_world_size": 1,
+        "is_multinode_tp": False,
+        "pcp_group_size": 1,
+        "runner_qualname": "unused",
+        "weight_sync_runner": False,
+        "enforce_eager": True,
+        "disagg_is_decode": False,
+        "kv_transfer_config": _PRODUCER,
+        "dp_load_balance": "round_robin",
+    }
+    values.update(overrides)
+    return cls(MockConfig(**values), "unused", "unused")
+
+
+@pytest.mark.parametrize("poll_ms, on", [("20", True), ("0", False)])
+def test_the_engine_installs_the_hook_on_a_producer(monkeypatch, poll_ms, on):
+    """Through the real `EngineCore.__init__`: a P/D producer engine with the
+    flag set runs the fresh poll as a step hook, at the flag's bound."""
+    monkeypatch.setenv("ATOM_KV_FRESH_POLL_MS", poll_ms)
+    monkeypatch.setenv("ATOM_OFFLOAD_LOAD_EVENT_WAIT", "0")
+    core = _engine_core(monkeypatch)
+    if on:
+        [hook] = core.step_hooks
+        assert isinstance(hook, FreshCompletionPoll)
+        assert hook._engine is core and hook.wait_s == pytest.approx(0.02)
+    else:
+        assert core.step_hooks == ()
 
 
 def test_the_flag_reads_its_env(monkeypatch):
@@ -405,87 +439,3 @@ def test_the_flag_reads_its_env(monkeypatch):
     monkeypatch.setenv("ATOM_KV_FRESH_POLL_MS", "-1")
     with pytest.raises(ValueError):
         _ = envs.ATOM_KV_FRESH_POLL_MS
-
-
-# -- the timing ---------------------------------------------------------------------
-
-
-def test_an_applied_answer_times_the_requests_it_freed():
-    sched, seq = _deferred()
-    assert seq._deferred_free_at == seq._deferred_save_at  # stamped at finish
-    engine, worker = _engine(sched)
-    # Deferred 3 s ago; the reclaim clock was refreshed since (a save dispatched).
-    seq._deferred_free_at = time.monotonic() - 3.0
-    worker.answering = False
-    EngineCore._collect_kv_transfer_progress(engine)  # asks; no answer yet
-    engine.runner_mgr._pending_kv_aggregation.started_at -= 1.0
-    worker.answering = True
-    worker.finish(seq)
-    worker.enqueue(None)  # the answer to that query, with the done
-
-    EngineCore._collect_kv_transfer_progress(engine)
-
-    assert seq.id not in sched.deferred_free_blocks
-    timing = engine.kv_completion_timing
-    assert timing.num_freed == timing.num_held == timing.num_lagged == 1
-    assert 3.0 <= timing.hold_s < 4.0 and timing.max_hold_s == timing.hold_s
-    assert 1.0 <= timing.lag_s < 2.0 and timing.max_lag_s == timing.lag_s
-
-
-def test_an_answer_that_frees_nothing_times_nothing():
-    sched, seq = _deferred()
-    engine, worker = _engine(sched)
-    worker.answering = False
-    EngineCore._collect_kv_transfer_progress(engine)
-    worker.answering = True
-    worker.sending.add(seq.id)  # the send only: the save still holds it
-    worker.enqueue(None)
-    EngineCore._collect_kv_transfer_progress(engine)
-    assert seq.id in sched.deferred_free_blocks
-    assert engine.kv_completion_timing.num_freed == 0
-
-
-def test_an_untimed_engine_does_not_ask_when_its_query_went_out():
-    sched, _ = _deferred()
-    engine, _ = _engine(sched)
-    engine.kv_completion_timing = None
-    engine.runner_mgr.kv_aggregation_asked_at = Mock()
-    EngineCore._collect_kv_transfer_progress(engine)
-    engine.runner_mgr.kv_aggregation_asked_at.assert_not_called()
-
-
-def _field(line, name):
-    return float(re.search(rf"\b{name}=(-?[\d.]+)", line).group(1))
-
-
-def test_the_log_line_carries_the_interval_and_resets(caplog, monkeypatch):
-    timing = CompletionTiming(dp_rank=2)
-    now = time.monotonic()
-    held = {
-        "a": SimpleNamespace(_deferred_free_at=now - 2.0),
-        "b": SimpleNamespace(_deferred_free_at=now - 4.0),
-        "c": SimpleNamespace(),  # an abort's, never stamped: freed, no hold
-        "d": SimpleNamespace(_deferred_free_at=now - 9.0),  # still held
-    }
-    timing.note_applied(held, {"d"}, now - 1.0)
-    timing.note_poll(0.004, True)
-    timing.note_poll(0.002, False)
-    monkeypatch.setattr(timing, "_last_log", now - CompletionTiming.LOG_INTERVAL_S)
-    with caplog.at_level(logging.INFO, logger="atom"):
-        timing.maybe_log(time.monotonic())
-    [line] = [r.getMessage() for r in caplog.records]
-    assert line.startswith("[KV-COMPLETION] dp=2 last ")
-    assert _field(line, "freed") == 3
-    assert 3000 <= _field(line, "hold_avg") < 3500  # over the two stamped
-    assert 4000 <= _field(line, "hold_max") < 4500
-    assert 1000 <= _field(line, "apply_lag_avg") < 1500
-    assert _field(line, "fresh_polls") == 2 and _field(line, "fresh_missed") == 1
-    assert _field(line, "fresh_wait_avg") == 3.0
-    assert _field(line, "fresh_wait_max") == 4.0
-    assert timing.num_freed == timing.num_polls == 0 and timing.max_wait_s == 0.0
-
-    caplog.clear()
-    monkeypatch.setattr(timing, "_last_log", 0.0)
-    with caplog.at_level(logging.INFO, logger="atom"):
-        timing.maybe_log(time.monotonic())  # nothing happened: no line
-    assert not caplog.records
