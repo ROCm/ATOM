@@ -45,3 +45,31 @@ def test_a_not_ready_request_keeps_its_place(monkeypatch, seq_factory):
     # a and b are walked past either way; c takes the step's whole budget.
     assert c.id in seqs and a.id not in seqs and b.id not in seqs
     assert [s.id for s in sched.waiting] == [a.id, b.id, d.id]
+
+
+def test_a_not_ready_head_does_not_spend_the_bypass_bound(monkeypatch, seq_factory):
+    """A not-ready request is walked past without charging what follows: it
+    waits on the decode, not on this queue (`early_waiting`). Requests past
+    the lookup bypass bound behind it are still admitted."""
+    sched = Scheduler(
+        MockConfig(max_num_batched_tokens=4096, max_num_seqs=32, num_kvcache_blocks=200)
+    )
+    connector = sched.kv_connector = scheduler_connector(monkeypatch, True)
+    head = _chunked(seq_factory, "xfer-head")
+    behind = [
+        _chunked(seq_factory, f"xfer-{n}")
+        for n in range(sched._prefix_bypass_limit() + 2)
+    ]
+    for seq in (head, *behind):
+        sched.add(seq)
+    connector.process_pd_completions(
+        KVConnectorOutput(
+            connector_completions={
+                ConnectorCompletion("pd_admission_ready", s.id, True) for s in behind
+            }
+        )
+    )
+    _batch, seqs = sched.schedule()
+    assert head.id not in seqs
+    assert {s.id for s in behind} <= set(seqs)
+    assert [s.id for s in sched.waiting] == [head.id]

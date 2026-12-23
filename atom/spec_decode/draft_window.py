@@ -23,11 +23,12 @@ from atom.model_engine.per_request_state import StateRebuild
 _WINDOW_READ_PAGES = {"DSparkMiniMaxDraftModel": 16, "K3DSparkGQASWAModel": 64}
 
 
-#: Ring entries a kept draft window holds past what a reader takes, so the
-#: prompt-end anchor checkpoint is taken from the forward that runs past it to
-#: the prompt's end instead of cutting the prefill onto the anchor and running
-#: the tail as a forward of its own (`BlockManager.late_anchor_tokens`). P and
-#: D derive the same ring geometry from it.
+#: Ring entries a kept draft window holds past what a reader takes on either
+#: side of a P/D pair (`draft_window`), so a P/D producer takes the prompt-end
+#: anchor checkpoint from the forward that runs past it to the prompt's end
+#: instead of cutting the prefill onto the anchor and running the tail as a
+#: forward of its own (`BlockManager.late_anchor_tokens`). P and D derive the
+#: same ring geometry from it; other servers keep the plain ring.
 LATE_ANCHOR_BLOCKS = 2
 
 
@@ -39,7 +40,8 @@ class DraftWindow:
     read_page: int  # a row's read starts on this page, up to page - 1 earlier
     lookahead: int  # rows past the anchor a step writes (block, verify)
     block_size: int  # tokens per ring entry, the scheduler's block
-    # Entries past what a reader takes (`LATE_ANCHOR_BLOCKS` for a kept ring).
+    # Entries past what a reader takes: `LATE_ANCHOR_BLOCKS` for a kept ring
+    # on a P/D pair, 0 elsewhere (`draft_window`).
     extra_blocks: int = 0
 
     @property
@@ -50,22 +52,36 @@ class DraftWindow:
 
     @property
     def ring_blocks(self) -> int:
-        """Entries a request's ring holds: what a reader takes."""
+        """Entries a request's ring holds: what a reader takes, plus
+        `extra_blocks`."""
         return ceil(self.read_tokens / self.block_size) + self.extra_blocks
+
+    @property
+    def read_back_tokens(self) -> int:
+        """Rows before a checkpoint position A that a resume from A reads: its
+        first row's window starts at `A - window + 1`, and its read starts on
+        the `read_page` holding that key. A checkpoint sits on a block
+        boundary, on the page grid where the block is a whole number of
+        pages, so the read goes back `window - 1` rounded up to a page; else
+        up to a page further."""
+        if self.block_size % self.read_page == 0:
+            return ceil((self.window - 1) / self.read_page) * self.read_page
+        return self.window + self.read_page - 1
 
     @property
     def late_anchor_tokens(self) -> int:
         """How far past a checkpoint position A a forward may run with the ring
-        still holding every row a resume from A reads. A resume reads `window`
-        rows back from A (`state_rebuild`); a forward ending at E has written
+        still holding every row a resume from A reads. A resume reads
+        `read_back_tokens` rows back from A; a forward ending at E has written
         rows up to E + `lookahead` (its block and verify rows), each over the
-        row `ring_tokens` earlier. So the ring at E holds `[A - window, A)`
-        whole while `E - A <= ring_tokens - window - lookahead`; the rows it
+        row `ring_tokens` earlier. So the ring at E holds
+        `[A - read_back_tokens, A)` whole while
+        `E - A <= ring_tokens - read_back_tokens - lookahead`; the rows it
         holds past A are rewritten by the resume before any read reaches them.
         0 without extra blocks: only a forward ending on A takes it."""
         if not self.extra_blocks:
             return 0
-        return max(0, self.ring_tokens - self.window - self.lookahead)
+        return max(0, self.ring_tokens - self.read_back_tokens - self.lookahead)
 
     @property
     def ring_tokens(self) -> int:

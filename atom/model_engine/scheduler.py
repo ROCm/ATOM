@@ -1943,9 +1943,17 @@ class Scheduler:
                     return cost
                 cost += self._chunk_cost(seq.num_cached_tokens, k)
                 tokens += k
+        # Past a walked blocked head every further entry spends the bypass
+        # bound, as in Phase 2 (`_spends_bypass`).
+        bypass_left = self._prefix_bypass_limit()
+        walked = False
         for seq in itertools.islice(self._waiting_prefills(), self.max_num_seqs):
             if tokens >= token_cap:
                 break
+            if walked and self._spends_bypass(seq):
+                bypass_left -= 1
+                if bypass_left < 0:
+                    break
             tier_waiter = self._tier_waiter_resume(seq)
             if tier_waiter is not None:
                 resume, start = tier_waiter
@@ -1954,7 +1962,13 @@ class Scheduler:
                 # the walk across ticks; the answer is the exact probe's.
                 cached_blocks = self.block_manager.can_allocate_memoized(seq)
                 if cached_blocks < 0:
-                    break
+                    # Phase 2 walks past a head short of KV on a P/D prefill
+                    # server (`_walk_past_blocked_head`) and admits what
+                    # follows, so the estimate counts what follows too.
+                    if not self._blocked_head_skippable(seq, time.monotonic()):
+                        break
+                    walked = True
+                    continue
                 # From where the forward will really start, as admission
                 # budgets it: a replayed hit starts below itself.
                 resume = cached_blocks * self.block_manager.hash_block_size

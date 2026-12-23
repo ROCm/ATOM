@@ -545,3 +545,18 @@ def test_past_a_walk_the_head_probe_is_bounded_by_the_bypass_not_four_entries(
     assert sched._prefix_bypass_limit() == 16
     assert sched._can_admit_head_prefill()
     assert small.id in _scheduled_ids(sched)
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_the_cost_estimate_walks_past_a_blocked_head_as_admission_does(monkeypatch, on):
+    """DP prefill cost balancing reads `_estimate_prefill_chunk_cost`: past an
+    HBM-short head that Phase 2 walks past, the estimate counts the request
+    behind it, which admission takes; reporting 0 would let a peer's target
+    cut this rank's chunk short."""
+    sched, _big, small = _setup(monkeypatch, on=on)
+    cost = sched._estimate_prefill_chunk_cost(sched._prefill_limits())
+    if on:
+        assert cost == sched._chunk_cost(0, small.num_tokens)
+        assert _scheduled_ids(sched) == {small.id}
+    else:
+        assert cost == 0

@@ -36,6 +36,10 @@ def test_extra_blocks_grow_the_ring_and_open_the_late_window():
     assert two.late_anchor_tokens == 4480 - 4096 - 14 == 370
     assert two.late_anchor_tokens >= 256
     assert DraftWindow(**M31, extra_blocks=1).late_anchor_tokens == 242
+    # Off the page grid the read reaches a page further back than the window.
+    off = DraftWindow(**OFF_PAGE, extra_blocks=2)
+    assert off.read_back_tokens == 4112
+    assert off.late_anchor_tokens == 4480 - 4112 - 2 == 366
 
 
 # --- the aliasing proof on the real ring layout --------------------------------
@@ -97,10 +101,18 @@ def _prompt_rows(end, lookahead=0):
     return rows + [(p, 2_000_000 + p) for p in range(end, end + lookahead)]
 
 
+# A window off the read-page grid (4100, K=1): a resume's first read starts a
+# page below `anchor - window + 1`, 16 rows further back than the window.
+OFF_PAGE = {"window": 4100, "read_page": 16, "lookahead": 2, "block_size": 128}
+
+
+@pytest.mark.parametrize("geometry", [M31, OFF_PAGE], ids=["m31", "off_page"])
 @pytest.mark.parametrize("extra", [1, 2])
 @pytest.mark.parametrize("new_tokens", [1, 17, 300])
-def test_an_image_taken_past_the_anchor_reads_like_one_taken_on_it(extra, new_tokens):
-    window = DraftWindow(**M31, extra_blocks=extra)
+def test_an_image_taken_past_the_anchor_reads_like_one_taken_on_it(
+    geometry, extra, new_tokens
+):
+    window = DraftWindow(**geometry, extra_blocks=extra)
     anchor = 8192
     # Today: the forward ends on the anchor and its image is taken there.
     cut = _ring_after(window, _prompt_rows(anchor))
@@ -474,3 +486,45 @@ def test_a_forward_starting_past_the_anchor_does_not_file_it():
     anchor = seq.checkpoint_end_pos
     assert bm._late_anchor(seq, 0, anchor + 8) == anchor
     assert bm._late_anchor(seq, anchor + 1, anchor + 8) == 0
+
+
+# --- post-forward stores: what the drain skips ----------------------------------
+
+
+def _admitted_on_a_slot(bm, tokens):
+    seq = Sequence(tokens, BLOCK, has_per_req_cache=True)
+    hit = bm.can_allocate(seq)
+    assert hit >= 0 and bm.allocate(seq, hit)
+    assert seq.state_slot >= 0
+    return seq
+
+
+def test_a_post_forward_store_whose_slot_was_released_copies_nothing():
+    """A boundary filed for after the forward whose request lost its slot
+    before the batch was built has no state to copy: no store begins."""
+    bm = _bm(late=256)
+    coordinator = bm.paged_state_checkpoints
+    seq = _admitted_on_a_slot(bm, list(range(100, 300)))
+    h = 0xA11C
+    coordinator.checkpoint_after_forward(seq, h)
+    seq.state_slot = -1
+    assert coordinator.take_post_forward_ops() == ()
+    assert not coordinator.store.contains_or_pending(h)
+    assert coordinator.checkpoints_kept == 0
+
+
+def test_a_post_forward_store_of_a_held_image_is_shared_not_dropped():
+    """A boundary whose image is already stored (or being stored) is taken as
+    this request's own without a second copy, and is not counted dropped."""
+    bm = _bm(late=256)
+    coordinator = bm.paged_state_checkpoints
+    first = _admitted_on_a_slot(bm, list(range(100, 300)))
+    second = _admitted_on_a_slot(bm, list(range(1000, 1200)))
+    h = 0xA11C
+    coordinator.checkpoint_after_forward(first, h)
+    assert len(coordinator.take_post_forward_ops()) == 1
+    dropped = coordinator.checkpoints_dropped
+    coordinator.checkpoint_after_forward(second, h)
+    assert coordinator.take_post_forward_ops() == ()
+    assert coordinator.checkpoints_dropped == dropped
+    assert h in coordinator._stored_by[id(second)]
