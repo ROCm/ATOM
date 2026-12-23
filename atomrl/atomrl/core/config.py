@@ -987,8 +987,9 @@ class QuantizationConfig:
 @dataclass
 class R3Config:
     # R3 (``enabled`` or ``rollout_replay``) is hard_assignment from a vLLM
-    # rollout or a Ray (ray_http) ATOM rollout; ``assert_supported_r3``
-    # fail-closes every other backend, transport and replay_mode.
+    # rollout or a Ray (ray_http) ATOM rollout. ``assert_supported_r3``
+    # fail-closes every other backend and replay_mode; ``RLTrainer`` refuses
+    # an ATOM rollout that is not the Ray one.
     enabled: bool = False
     record_router_logits: bool = False
     replay_mode: str = "hard_assignment"

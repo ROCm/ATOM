@@ -151,8 +151,8 @@ def common_refusals(
     (``enable_return_routed_experts``) refused: a mono kernel routes its
     experts in-kernel, never reaches the wrapped ``select_experts``, and the
     capture rows are not reset when a block is reused, so capture would
-    return a previous request's expert ids. Refused by default so a new
-    installer cannot omit it; the one launch that routes no experts (the
+    return a previous request's expert ids. Refused by default, so every
+    installer built on ``common_refusals`` has it; the one launch that routes no experts (the
     shared DSA indexer) passes ``refuse_routed_experts_capture=False``."""
     tp = atom_config.tensor_parallel_size
     dpa = dp_attention_ranks(atom_config)

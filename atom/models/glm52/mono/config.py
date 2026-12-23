@@ -22,10 +22,7 @@ from atom.models.glm52.mono.kernels.geometry_config import (
 from atom.models.glm52.mono.kernels.layout import INDEX_SEG, index_cp_world
 from atom.models.utils import is_neox_rope_style
 from atom.mono.plan.shard import Shard
-from atom.mono.runtime.deployment import (
-    common_refusals,
-    first_refusal,
-)
+from atom.mono.runtime.deployment import common_refusals, first_refusal
 from atom.plugin.prepare import is_plugin_mode
 from atom.utils import envs
 
