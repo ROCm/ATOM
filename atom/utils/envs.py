@@ -2077,6 +2077,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # lmcache_mp: TP workers submit transfers from a thread instead of the
     # forward thread, fenced by reused producer events.
     "OFFLOAD_MP_TRANSFER_THREAD": lambda: _flag_env("OFFLOAD_MP_TRANSFER_THREAD"),
+    # lmcache_mp: inline submissions reuse those producer events too, instead of
+    # destroying one a step on the forward thread.
+    "OFFLOAD_MP_REUSE_FENCES": lambda: _flag_env("OFFLOAD_MP_REUSE_FENCES"),
+    # lmcache_mp: native PAGE-only workers submit and poll their transfers on
+    # the transfer thread, and destroy spent interprocess events on a reaper
+    # thread: nothing of a transfer runs on the forward thread.
+    "OFFLOAD_MP_OFF_STEP": lambda: _flag_env("OFFLOAD_MP_OFF_STEP"),
+    # With OFFLOAD_MP_OFF_STEP: hold up to this many spent interprocess events
+    # instead of destroying them (0: destroy them on the reaper thread).
+    "OFFLOAD_MP_KEEP_IPC_EVENTS": lambda: max(
+        0, _int_env_or_default("OFFLOAD_MP_KEEP_IPC_EVENTS", 0)
+    ),
     # lmcache_mp: a prefill chunk's save is emitted in the step that computes
     # it and submitted once that step's forward has finished, instead of at the
     # next step.

@@ -72,6 +72,7 @@ from atom.kv_transfer.offload.mp.transfer import (
     _UnprovableSubmission,
 )
 from atom.kv_transfer.offload.mp.transfer_thread import (
+    _EventReaper,
     _ProducerFences,
     _TransferThread,
 )
@@ -115,7 +116,14 @@ class LMCacheMPConnector(KVConnectorBase):
     # load fills, and the backend restores it from there.
     restores_into_slot = False
 
-    def __init__(self, config: Any, *, transfers_off_step: bool = False) -> None:
+    def __init__(
+        self,
+        config: Any,
+        *,
+        transfers_off_step: bool = False,
+        reap_ipc_events: bool = False,
+        keep_ipc_events: int = 0,
+    ) -> None:
         _validate_mp_config(config)
         self._config = config
         # Each request's token prefix, rebuilt from incremental shipments
@@ -125,8 +133,23 @@ class LMCacheMPConnector(KVConnectorBase):
         self._tokens = WorkerTokens()
         # Submit and poll on the transfer thread, whatever
         # OFFLOAD_MP_TRANSFER_THREAD says: for a frontend whose forward thread
-        # cannot afford either (the vLLM plugin).
+        # cannot afford either (the vLLM plugin, native ATOM under
+        # OFFLOAD_MP_OFF_STEP).
         self._transfers_off_step = transfers_off_step
+        # With the transfer thread: destroy the interprocess events transfers
+        # are done with on a reaper thread, not on the forward thread whenever
+        # its stream is idle. Between native ATOM's steps an idle stream is the
+        # GPU waiting for the host, and each destroy syncs the device and costs
+        # milliseconds on top.
+        self._reap_ipc_events = reap_ipc_events
+        self._reaper: _EventReaper | None = None
+        # With the transfer thread: hold up to this many of those events (and
+        # the futures holding them) instead of destroying them, the oldest
+        # dropped beyond it. Even on another thread a destroy blocks the
+        # forward thread's own event records until the GPU drains, then costs
+        # about a millisecond or more; one held costs nothing measurable.
+        self._keep_ipc_events = keep_ipc_events
+        self._kept: deque[Any] = deque()
         kvc = getattr(config, "kv_transfer_config", {}) or {}
         self.kv_role = validated_kv_role(kvc)
         self._do_save = self.kv_role in ("offload", "kv_both", "kv_producer")
@@ -157,7 +180,8 @@ class LMCacheMPConnector(KVConnectorBase):
         self._immediate_load_failures: set[LoadCompletionId] = set()
         self._lock = threading.Lock()
         # With OFFLOAD_MP_TRANSFER_THREAD: the submitting thread and the
-        # reused producer fences it needs (see `transfer_thread`).
+        # reused producer fences it needs (see `transfer_thread`); the fences
+        # alone, inline, with OFFLOAD_MP_REUSE_FENCES.
         self._transfer: _TransferThread | None = None
         self._fences: _ProducerFences | None = None
         # Same-step saves of the current step, held until their forward is
@@ -381,6 +405,16 @@ class LMCacheMPConnector(KVConnectorBase):
                     _TRANSFER_DRAIN_TIMEOUT_S,
                 )
                 return
+            reaper, self._reaper = self._reaper, None
+            if reaper is not None:
+                reaper.drop(transfer.take_spent())
+                reaper.drop(transfer.take_returned())
+                if not reaper.close(_TRANSFER_DRAIN_TIMEOUT_S):
+                    logger.warning(
+                        "LMCache MP event reaper did not stop within %.0fs",
+                        _TRANSFER_DRAIN_TIMEOUT_S,
+                    )
+            self._kept.clear()
         adapter, self._adapter = self._adapter, None
         if adapter is None:
             return
@@ -461,6 +495,11 @@ class LMCacheMPConnector(KVConnectorBase):
     def _start_transfer_thread(self, rank: int) -> None:
         off_step = self._transfers_off_step
         if not off_step and not envs.OFFLOAD_MP_TRANSFER_THREAD:
+            if envs.OFFLOAD_MP_REUSE_FENCES:
+                # A fresh fence dropped after its submission is destroyed on this
+                # thread, and ROCm's hipEventDestroy waits for the work behind it:
+                # after a prefill, for the whole forward.
+                self._fences = _ProducerFences()
             return
         if _records_its_own_events(self._adapter):
             logger.warning(
@@ -476,6 +515,9 @@ class LMCacheMPConnector(KVConnectorBase):
         logger.info(
             "LMCache MP transfer thread started rank=%d polls=%s", rank, off_step
         )
+        if self._reap_ipc_events:
+            self._reaper = _EventReaper(f"mp-reaper-{rank}")
+            logger.info("LMCache MP event reaper started rank=%d", rank)
 
     def _refuse_unfenceable_adapter(self, adapter: Any) -> None:
         """Before registration: a worker built to run transfers off the step
@@ -544,6 +586,21 @@ class LMCacheMPConnector(KVConnectorBase):
         """
         transfer = self._transfer
         if transfer is None:
+            return
+        if self._keep_ipc_events:
+            # The arguments hold reused fences only: a replaced one stays in
+            # the fence pool until it is kept.
+            transfer.take_spent()
+            if transfer.returned:
+                self._keep(transfer.take_returned())
+            transfer.raise_error()
+            return
+        reaper = self._reaper
+        if reaper is not None:
+            reaper.drop(transfer.take_spent())
+            if transfer.returned:
+                reaper.drop(transfer.take_returned())
+            transfer.raise_error()
             return
         transfer.take_spent()
         if transfer.returned:
@@ -814,7 +871,20 @@ class LMCacheMPConnector(KVConnectorBase):
         self._flush_after_forward()
         self._settle_transfer_thread()
         if self._fences is not None:
-            self._fences.release_retired()
+            if self._keep_ipc_events:
+                self._fences.release_retired(self._keep)
+            elif self._reaper is None:
+                self._fences.release_retired()
+            else:
+                self._fences.release_retired(self._reaper.drop)
+
+    def _keep(self, objects: list[Any]) -> None:
+        """Hold ``objects`` (spent interprocess events, or futures holding
+        them) up to the cap; beyond it the oldest are dropped here."""
+        self._kept.extend(objects)
+        objects.clear()
+        while len(self._kept) > self._keep_ipc_events:
+            self._kept.popleft()
 
     def _poll_entries(
         self,
