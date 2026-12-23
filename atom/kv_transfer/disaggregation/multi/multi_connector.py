@@ -580,6 +580,11 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
             if callable(offer):
                 offer(seqs)
 
+    def _keep_leases(self, waiting: Any, reach: int) -> None:
+        """Forward the waiting queue to the subs that maintain read leases."""
+        for keep in self._sub_methods("keep_leases"):
+            keep(waiting, reach)
+
     def set_offload_lookups(self, enabled: bool) -> bool:
         """Switch every sub's tier lookups; True if one took it and none refused."""
         results = [
@@ -618,6 +623,8 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
         # belong to whichever sub armed the load, not to whichever sub hosts the
         # state tier -- see `_load_owner` (review round 5, finding 1).
         self._load_winner: dict = {}
+        if self._sub_methods("keep_leases"):
+            self.keep_leases = self._keep_leases
 
     def _load_owner(self, seq: Any):
         """The sub that armed this request's KV load, or None.

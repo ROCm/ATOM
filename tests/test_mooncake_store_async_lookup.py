@@ -289,7 +289,7 @@ class _QueueBehindARenewal(LookupClient):
         if not self.in_flight.is_set():
             self.in_flight.set()
             slot = self.lookup_client.backend_slot
-            self.renewal_waited = _eventually(lambda: slot._renewals > 0)
+            self.renewal_waited = _eventually(lambda: slot._waiting[slot.RENEWAL] > 0)
         self.answered.append(lookup_id)
         return 1
 

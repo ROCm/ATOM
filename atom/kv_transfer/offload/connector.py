@@ -267,6 +267,9 @@ class LMCacheOffloadConnectorScheduler(KVConnectorSchedulerBase):
 
     def __init__(self, config) -> None:
         self._impl = _build_scheduler(config)
+        keep = getattr(self._impl, "keep_leases", None)
+        if callable(keep):
+            self.keep_leases = keep
 
     def bind_block_manager(self, block_manager) -> None:
         callback = getattr(self._impl, "bind_block_manager", None)

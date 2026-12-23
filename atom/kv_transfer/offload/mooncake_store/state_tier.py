@@ -1060,6 +1060,12 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
         )
         return True
 
+    def _load_image_hashes(self, seq) -> tuple[int, ...]:
+        """The joint load's state image must share the keeper's renewed lease."""
+        joint = getattr(seq, "offload_joint", None)
+        image_hash = -1 if joint is None else int(joint.load_hash)
+        return () if image_hash == -1 else (image_hash,)
+
     def get_num_new_matched_tokens(self, seq):
         matched = super().get_num_new_matched_tokens(seq)
         # The lookup's found images, indexed before admission weighs them.

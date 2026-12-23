@@ -808,6 +808,47 @@ the pipeline) also reports a load once its unpacks are queued, and any load
 thread returns a window's slots once its event completed. See
 `docs/environment_variables.md` for both and the profile fields.
 
+### Waiting-request leases and lookup process
+
+`ATOM_STORE_LEASE_KEEPER=1` renews the waiting requests' Store read leases on
+one background worker before admission. Its default is off. It cannot be
+combined with `ATOM_STORE_ASYNC_RENEW`. The keeper retains separate copies of
+the state image hashes found by lookup, so admission can consume its index
+copy while a joint load's KV and state image leases are renewed together.
+
+The admission gate has a bounded wait, using `OFFLOAD_LOOKUP_DEFER_S`, for a
+fresh keeper answer. Gate probes do not start this wait. A failed or expired
+keeper request falls back to the existing pre-dispatch renewal. A keeper
+call already stuck beyond the renewal timeout allows the normal validated
+get to proceed. No keeper path returns a pending result after joint-load
+admission, so both legs remain in one metadata build.
+
+The master configuration above grants a ten-second read lease. Keeper
+answers are used for at most five seconds after the call was sent. A load
+uses an answer only for the same request object, after its preceding lookup,
+with unchanged pool taint state and every requested chunk and state image
+confirmed. The Store get still validates residency. The keeper groups up to
+4096 requested keys per pool, with an oversized request served alone. It
+uses the configured pools' existing result-merging semantics.
+
+The backend serves dispatch renewals first, then keeper calls an admission
+gate awaits, queries, and background keeper calls. A waiting background call
+is promoted after one query or when a gate needs it, preventing query bursts
+from starving it. Releasing a request discards its queued and late keeper
+answers. Keeper completion wakes the existing progress hooks.
+
+`ATOM_STORE_KEEP_REACH=1` requires the keeper and extends its waiting window
+to the eligible requests Phase 2 can reach, using the lookup depth plus its
+prefix bypass limit. It is off by default. The connector wrappers expose
+`keep_leases` only when the feature is active.
+
+`ATOM_STORE_LOOKUP_PROCESS=1` runs scheduler Store calls in a helper process
+to isolate their Python GIL activity. It is off by default and can be used
+with the keeper. Worker get and put calls keep their existing execution
+paths. These controls require workload validation before making a throughput
+or latency claim. They do not enable the save, strided-pack, or load-pipeline
+switches.
+
 ```bash
 # Store: one master, owners on NICs no prefill worker uses (here NUMA1's).
 mooncake_master --rpc_port=26051 --enable_http_metadata_server=true \

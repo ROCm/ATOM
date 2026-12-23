@@ -2552,6 +2552,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Opt-in (default off). Mooncake Store only: renew a load's lease keys on
     # the bounded renewal executor instead of blocking the scheduler thread.
     "ATOM_STORE_ASYNC_RENEW": lambda: _flag_env("ATOM_STORE_ASYNC_RENEW"),
+    # Renew waiting requests' Store leases before admission, default off.
+    # The keeper and ATOM_STORE_ASYNC_RENEW have separate ticket lifecycles.
+    "ATOM_STORE_LEASE_KEEPER": lambda: _flag_env("ATOM_STORE_LEASE_KEEPER"),
+    # Extend the keeper to the requests Phase 2 can reach, default off.
+    "ATOM_STORE_KEEP_REACH": lambda: _flag_env("ATOM_STORE_KEEP_REACH"),
+    # Run scheduler Store RPCs in a helper process, default off.
+    "ATOM_STORE_LOOKUP_PROCESS": lambda: _flag_env("ATOM_STORE_LOOKUP_PROCESS"),
     # Opt-in (default off). Mooncake Store only: a request's KV saves go out
     # batch by batch, several in flight at once, and next to a state tier its
     # KV saves take no count bound unless one is set. Off: one save of a
