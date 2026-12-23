@@ -179,7 +179,9 @@ def test_a_filtered_batch_reaches_one_law_for_every_sample(
     )
     ratio_verify = mock.Mock(side_effect=_Reached)
     monkeypatch.setattr(rejection_module, "ratio_verify", ratio_verify)
-    lossless = SimpleNamespace(verify_inputs=mock.Mock()) if armed else None
+    lossless = (
+        SimpleNamespace(verify_inputs=mock.Mock(), ids_agree=False) if armed else None
+    )
     rejection = runner_module.RejectionSampler()
     rejection.forward = mock.Mock(side_effect=_Reached)
     runner = SimpleNamespace(
@@ -270,7 +272,9 @@ def test_a_uniform_k_reaches_the_sampler_as_a_scalar(ks, ps):
         required_channel=None,
         structured_requests=None,
     )
-    _, top_ks, _, _, _ = runner_module.ModelRunner.prepare_sample(runner, batch, group)
+    _, top_ks, _, _, _ = runner_module.ModelRunner.prepare_sample(
+        runner, batch, group, bs
+    )
     assert type(top_ks) is int and top_ks == ks[0]
     assert group.counts[group.indices["top_ks"]] is None
 
@@ -313,7 +317,7 @@ def test_a_lossless_draft_gets_every_requests_filters_published(ks, ps):
         total_tokens_num_prefill=0,
     )
     _, top_ks, top_ps, _, _ = runner_module.ModelRunner.prepare_sample(
-        runner, batch, group
+        runner, batch, group, bs
     )
     assert buffers["top_ks"].np[:bs].tolist() == ks
     np.testing.assert_array_equal(buffers["top_ps"].np[:bs], np.float32(ps))
@@ -366,10 +370,16 @@ def test_the_draft_q_lookup_is_gated_like_its_consumer(temps, prefill, verifies)
         is_dummy_run=False,
         total_tokens_num_prefill=prefill,
     )
-    *_, all_greedy, _ = runner_module.ModelRunner.prepare_sample(runner, batch, group)
+    # The block runs padded past the scheduled requests (a capture size).
+    running_bs = bs + 2
+    *_, all_greedy, _ = runner_module.ModelRunner.prepare_sample(
+        runner, batch, group, running_bs
+    )
     consumer_reads_q = not all_greedy and runner._verifies_drafts(batch, prefill > 0)
     assert consumer_reads_q is verifies
     assert staged.call_args.kwargs["verifies"] is verifies
+    # The race decides on the rows the block runs, not the scheduled ones.
+    assert staged.call_args.kwargs["running_bs"] == running_bs
     # Into the publication the sampling inputs ride: one upload.
     assert staged.call_args.args[2] is group
 

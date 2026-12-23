@@ -13,10 +13,13 @@ import logging
 
 from atom.model_engine.capabilities import (
     COLLECTIVE_RPC_PROTOCOL_VERSION,
+    KV_RELEASE_FEATURE,
     RDMA_WEIGHT_RECEIVE_FEATURE,
+    WEIGHT_RELEASE_FEATURE,
     WEIGHT_RELOAD_FEATURE,
 )
 from atom.model_engine.collective_rpc import COLLECTIVE_RPC_METHODS
+from atom.rollout.memory_manager import kv_release_refusal, sleep_keeps_memory_resident
 
 logger = logging.getLogger("atom")
 
@@ -26,7 +29,8 @@ class CapabilityProviderMixin:
 
     def get_worker_capabilities(self) -> dict:
         """Report this rank's protocol version, position, and what it supports,
-        with the reason for each weight sync it cannot take (``unavailable``).
+        with the reason for each weight sync or release it cannot take
+        (``unavailable``).
 
         Returns a plain dict rather than a dataclass so the reply stays
         picklable across the worker boundary without the engine and the worker
@@ -52,19 +56,23 @@ class CapabilityProviderMixin:
         # Engine-side (AsyncLLMEngine.pause_generation), reported here so a
         # caller has one place to ask what this ATOM supports.
         features.add("pause_generation")
-        # A weight sync that rewrites this model in place (direct, SHM, IPC),
-        # and AsyncLLMEngine.receive_weights_rdma. The engine asks once, at
-        # startup, and refuses a sync these rule out with the reason.
         unavailable = {}
-        for feature, ask in (
-            (WEIGHT_RELOAD_FEATURE, self._reload_refusal),
-            (RDMA_WEIGHT_RECEIVE_FEATURE, self._rdma_receive_refusal),
-        ):
-            reason = ask()
+
+        def report(feature, reason):
             if reason is None:
                 features.add(feature)
             else:
                 unavailable[feature] = reason
+
+        reload_refusal = self._reload_refusal()
+        report(WEIGHT_RELOAD_FEATURE, reload_refusal)
+        report(RDMA_WEIGHT_RECEIVE_FEATURE, self._rdma_receive_refusal())
+        # A resident sleep is allowed but frees neither resource. Only a
+        # sleep that discards weights needs a way to rewrite them on wake.
+        if not sleep_keeps_memory_resident(self):
+            report(KV_RELEASE_FEATURE, kv_release_refusal(self))
+            report(WEIGHT_RELEASE_FEATURE, reload_refusal)
+
         config = getattr(self, "config", None)
         parallel = getattr(config, "parallel_config", None)
         return {
