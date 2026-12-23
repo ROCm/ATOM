@@ -28,3 +28,36 @@ def test_save_and_load_profiles_identify_dp_worker(make_worker, monkeypatch, cap
         assert len(records) == 1
         assert "rank=0 " in records[0]
         assert f"dp_rank=1 pid={os.getpid()}" in records[0]
+
+
+def test_store_cumulative_counters_identify_dp_worker(make_worker, caplog):
+    worker, _gpu = make_worker()
+    worker._config.parallel_config = SimpleNamespace(data_parallel_rank=3)
+    worker._next_stats_log_at = 0.0
+    with caplog.at_level(logging.INFO, logger="atom"):
+        worker._maybe_log_store_stats()
+    records = [
+        record.getMessage()
+        for record in caplog.records
+        if "[OFFLOAD-STORE-STATS]" in record.getMessage()
+    ]
+    assert len(records) == 1
+    assert "rank=0 " in records[0]
+    assert f"dp_rank=3 pid={os.getpid()}" in records[0]
+    assert "puts=0 " in records[0]
+    assert "failures=- " in records[0]
+
+
+def test_store_counter_identity_missing_config_is_explicit(make_worker, caplog):
+    worker, _gpu = make_worker()
+    worker._config = None
+    worker._next_stats_log_at = 0.0
+    with caplog.at_level(logging.INFO, logger="atom"):
+        worker._maybe_log_store_stats()
+    records = [
+        record.getMessage()
+        for record in caplog.records
+        if "[OFFLOAD-STORE-STATS]" in record.getMessage()
+    ]
+    assert len(records) == 1
+    assert f"dp_rank=-1 pid={os.getpid()}" in records[0]

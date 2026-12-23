@@ -2811,7 +2811,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             "save_exists=%d save_put_chunks=%d save_held_chunks=%d "
             "save_held_bytes=%d "
             "gets=%d get_keys=%d get_bytes=%d failures=%s "
-            "quarantined_slots=save:%d,load:%d",
+            "quarantined_slots=save:%d,load:%d dp_rank=%d pid=%d",
             self._rank,
             counts.get("put_calls", 0),
             counts.get("put_keys", 0),
@@ -2826,6 +2826,8 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             failures or "-",
             pool.quarantined("save"),
             pool.quarantined("load"),
+            self._profile_dp_rank(),
+            os.getpid(),
         )
 
 
