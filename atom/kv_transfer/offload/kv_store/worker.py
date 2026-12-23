@@ -71,6 +71,7 @@ answers (``_put_chunks`` / ``_settle_put``, ``_get_chunks`` /
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from collections import Counter, deque
@@ -148,7 +149,7 @@ _SAVE_PROFILE_LINE = (
     "in_place_segments=%d put_bytes=%d producer_fenced=%d "
     "exists_ms=%.2f pack_ms=%.2f put_ms=%.2f store_ms=%.2f "
     "total_ms=%.2f status=%s path=%s pieces=%d pack_gpu_ms=%.2f "
-    "slot_wait_ms=%.2f wall_ms=%.2f"
+    "slot_wait_ms=%.2f wall_ms=%.2f dp_rank=%s pid=%s"
 )
 
 # Experiment switch (default off): ATOM_STORE_DEFER_UNPACK=1 restores a load's
@@ -562,6 +563,12 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
     # ATOM_STORE_SIDE_STREAM_COPY=1 (experimental, default off: that hang is
     # not ruled out), see `__init__`.
     STAGES_ON_FORWARD_STREAM = True
+
+    def _profile_dp_rank(self) -> int:
+        # Object keys intentionally share a rank namespace across DP replicas.
+        # Profiling needs the owning engine as well as that object-layout rank.
+        parallel = getattr(getattr(self, "_config", None), "parallel_config", None)
+        return getattr(parallel, "data_parallel_rank", -1)
 
     def __init__(self, config: Any) -> None:
         super().__init__(config)
@@ -1002,7 +1009,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             "bytes_per_block=%d chunk=%d chunk_bytes=%d "
             "pool=%s save_slots=%d load_slots=%d gpu_staging_buffer_bytes=%d "
             "save=%s load=%s save_workers=%d load_workers=%d save_path=%s "
-            "strided_pack=%s save_window=%d",
+            "strided_pack=%s save_window=%d dp_rank=%s pid=%s",
             self.LABEL,
             rank,
             world,
@@ -1022,6 +1029,8 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             "behind_forward" if self._packs_behind_forward() else "save_thread",
             self._strided_pack(),
             pool.window("save", self.save_workers),
+            self._profile_dp_rank(),
+            os.getpid(),
         )
         if self._packs_behind_forward() and self.save_workers > 1:
             logger.warning(
@@ -1652,6 +1661,8 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 0.0,
                 0.0,
                 (now - (t_total0 if submitted is None else submitted)) * 1000,
+                self._profile_dp_rank(),
+                os.getpid(),
             )
         self._maybe_log_store_stats()
         # The terminal goes last: anything raising before it leaves one report
@@ -1818,6 +1829,8 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 save.pack_gpu_ms,
                 (save.packed_at - save.submitted_at) * 1000,
                 (now - save.submitted_at) * 1000,
+                self._profile_dp_rank(),
+                os.getpid(),
             )
         self._maybe_log_store_stats()
         # Last, for the reason `_do_save_req` gives.
@@ -2177,7 +2190,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 "[OFFLOAD-LOAD-PROF] rank=%s req=%s hbm=%d lmc=%d retrieved=%d "
                 "status=%s chunks=%d windows=%d in_place_windows=%d total_bytes=%d "
                 "get_ms=%.2f unpack_ms=%.2f retrieve_ms=%.2f total_ms=%.2f "
-                "effective_gbps=%.2f settle_ms=%.2f unpack_runs=%d",
+                "effective_gbps=%.2f settle_ms=%.2f unpack_runs=%d dp_rank=%s pid=%s",
                 self._rank,
                 req.req_id,
                 hbm,
@@ -2195,6 +2208,8 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 total_bytes / retrieve_ms / 1e6 if retrieve_ms > 0 else 0.0,
                 settle_ms,
                 unpack_runs,
+                self._profile_dp_rank(),
+                os.getpid(),
             )
         if self._profile_enabled() or self._defer_unpack:
             self._unpack_stats.maybe_log(

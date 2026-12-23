@@ -184,7 +184,14 @@ class MooncakeStoreClient:
         protocol: str,
         rdma_devices: str,
         local_segment_bytes: int = 0,
+        metrics_port: int | None = None,
     ) -> None:
+        if metrics_port is not None and (
+            type(metrics_port) is not int or not 1 <= metrics_port <= 65535
+        ):
+            raise ValueError(
+                "Mooncake client metrics_port must be an integer in 1..65535"
+            )
         self.master_server_addr = master_server_addr
         self.rdma_devices = rdma_devices
         # The segment this process mounts (`local_segment_bytes`): what keeps
@@ -202,6 +209,11 @@ class MooncakeStoreClient:
         self._counts: Counter[str] = Counter()
         self._failures: Counter[str] = Counter()
         store = _new_distributed_store()
+        metrics_options = (
+            {"enable_client_http_server": True, "client_http_port": metrics_port}
+            if metrics_port is not None
+            else {}
+        )
         # Positional: pybind requires all seven. global_segment_size=0 mounts
         # no segment, local_buffer_size=0 skips the copy-API staging buffer.
         rc = store.setup(
@@ -212,6 +224,7 @@ class MooncakeStoreClient:
             protocol,
             rdma_devices,
             master_server_addr,
+            **metrics_options,
         )
         if rc != 0:
             # The client exists from before `setup`, and so does whatever it
@@ -230,6 +243,13 @@ class MooncakeStoreClient:
                 f"local_hostname={local_hostname}"
             )
         self._store = store
+        if metrics_port is not None:
+            logger.info(
+                "Mooncake Store client requested native HTTP metrics on port %d "
+                "for %s; check /metrics after startup",
+                metrics_port,
+                local_hostname,
+            )
         if local_segment_bytes:
             self._mount_local_segment(int(local_segment_bytes), protocol)
 

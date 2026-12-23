@@ -786,6 +786,7 @@ settings. The same keys work in `kv_connector_extra_config` of
 | `mooncake_store.chunk_tokens` | 256 | Tokens per Store object; a multiple of the KV block size. |
 | `mooncake_store.load_pool_mib` | 1024 | Load region per worker, MiB. |
 | `mooncake_store.save_pool_mib` | 256 | Save region per worker, MiB. |
+| `mooncake_store.client_metrics_port_base` | unset | Opt-in native client HTTP metrics. Worker ports use `base + (DP_rank * PP_size + PP_rank) * TP_size + TP_rank`. The complete range must fit in 1–65535. Use disjoint ranges for servers sharing a host. Scheduler lookup clients keep HTTP disabled. Requires a Mooncake binding supporting `enable_client_http_server` and `client_http_port`. |
 | `mooncake_store.save_abandon_timeout_s` | 300 | Seconds before the engine reclaims an unreported save's source; must be > 0. |
 | `max_pending_saves` | unbounded | Optional cap on saves in flight across requests (one per request at most either way). |
 

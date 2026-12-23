@@ -54,6 +54,7 @@ from atom.kv_transfer.offload.mooncake_store import client as store_client
 from atom.kv_transfer.offload.mooncake_store.config import (
     StorePool,
     check_engine_compatibility,
+    client_metrics_port,
     parse_mooncake_store_config,
 )
 from atom.kv_transfer.offload.mooncake_store.keys import (
@@ -159,6 +160,15 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
     ) -> store_client.MooncakeStoreClient:
         nic, store_pool = endpoint
         cfg = self._store_cfg
+        client_options = {}
+        if cfg.client_metrics_port_base is not None:
+            from aiter.dist.parallel_state import get_tp_group
+
+            client_options["metrics_port"] = client_metrics_port(
+                cfg.client_metrics_port_base,
+                self._config,
+                get_tp_group().rank_in_group,
+            )
         client = store_client.MooncakeStoreClient(
             local_hostname=cfg.local_hostname,
             metadata_server=store_pool.metadata,
@@ -166,6 +176,7 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
             protocol=cfg.protocol,
             rdma_devices=nic or "",
             local_segment_bytes=cfg.local_segment_bytes,
+            **client_options,
         )
         # Before the probe, whose put may leave a write behind.
         self._taint_marker = TaintMarker(client)
