@@ -12,6 +12,7 @@ load time; additional backends can be added via :meth:`KVConnectorFactory.regist
 
 from __future__ import annotations
 
+import copy
 import importlib
 import logging
 from collections.abc import Callable, Iterable
@@ -139,6 +140,9 @@ class KVConnectorFactory:
     # whose state rides that image refuses it.
     _reads_page_images: ClassVar[dict[str, bool]] = {}
     _min_load_tokens: ClassVar[dict[str, int | None]] = {}
+    # A backend's config-time defaults: "module:function" taking the engine
+    # config and the leaf's `kv_transfer_config` (`apply_config_defaults`).
+    _config_defaults: ClassVar[dict[str, str]] = {}
     # Whether a backend's tier is one store every DP rank reads (an LMCache MP
     # server, Mooncake Store, a node's UMBP standalone server), not one per
     # rank. Absent means per rank.
@@ -183,6 +187,7 @@ class KVConnectorFactory:
         offload: bool = False,
         reads_page_images: bool = False,
         min_load_tokens: int | None = None,
+        config_defaults: str | None = None,
         shared_tier: bool = False,
         node_scoped_tier: bool = False,
         allows_pd_beside: bool = True,
@@ -213,6 +218,9 @@ class KVConnectorFactory:
             min_load_tokens: This tier's own default for the smallest hit worth
                 loading (`resolve_min_load_tokens`); None keeps the global
                 default.
+            config_defaults: ``"module:function"`` writing this backend's
+                config-time defaults into its leaf's settings, from the engine
+                config (`apply_config_defaults`).
             reads_block_regions: Whether this backend reads the PAGE region
                 map. A predicate of the engine config is asked when the answer
                 depends on the model. The default is True.
@@ -289,6 +297,8 @@ class KVConnectorFactory:
         cls._offload[name] = bool(offload)
         cls._reads_page_images[name] = bool(reads_page_images)
         cls._min_load_tokens[name] = min_load_tokens
+        if config_defaults:
+            cls._config_defaults[name] = config_defaults
         cls._shared_tier[name] = bool(shared_tier)
         cls._node_scoped_tier[name] = bool(node_scoped_tier)
         cls._allows_pd_beside[name] = bool(allows_pd_beside)
@@ -439,6 +449,24 @@ class KVConnectorFactory:
                 tier = cls._min_load_tokens.get(name)
                 return DEFAULT_MIN_LOAD_TOKENS if tier is None else tier
         return DEFAULT_MIN_LOAD_TOKENS
+
+    @classmethod
+    def apply_config_defaults(cls, config: Any) -> None:
+        """Let each configured leaf's backend write its config-time defaults
+        (``config_defaults``) into that leaf's settings, alone or under a
+        ``multi``. Called once, by `Config`, before any process reads the
+        transfer config; on a copy of it, so the caller's dict is not written.
+        """
+        leaves = cls.leaf_connectors(config) or ()
+        if not any(name in cls._config_defaults for name, _ in leaves):
+            return
+        config.kv_transfer_config = copy.deepcopy(config.kv_transfer_config)
+        for name, sub in cls.leaf_connectors(config) or ():
+            target = cls._config_defaults.get(name)
+            if target is not None:
+                module, attr = target.split(":", 1)
+                apply = getattr(importlib.import_module(module), attr)
+                apply(config, sub.kv_transfer_config)
 
     @classmethod
     def offload_tier(cls, config: Any) -> OffloadTierProfile:

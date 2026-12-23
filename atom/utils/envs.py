@@ -1941,8 +1941,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # for widths, sizes and timeouts, which shape memory and concurrency.
     # Save / load executor widths of the offload worker. DSV4 ignores
     # OFFLOAD_LOAD_WORKERS: its SLOT load path needs a serial load executor.
-    # A Mooncake Store worker under --enable-dwdp defaults to 2 / 4, tuned on
-    # MiniMax-M3.1-Flash DWDP4 (`mooncake_store.config.store_copy_widths`).
+    # A Mooncake Store worker on a --enable-dwdp P/D prefill defaults to 2 / 4,
+    # tuned on MiniMax-M3.1-Flash DWDP4 (`mooncake_store.config.store_copy_widths`).
     "OFFLOAD_COPY_WORKERS": lambda: _int_env("OFFLOAD_COPY_WORKERS", 1),
     "OFFLOAD_LOAD_WORKERS": lambda: _int_env("OFFLOAD_LOAD_WORKERS", 1),
     # Opt-in (default off). Mooncake Store only: renew a load's lease keys on
@@ -1953,9 +1953,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Needs the batch_probe_key and batch_remove bindings.
     "ATOM_STORE_COEVICT_ORPHANS": lambda: _flag_env("ATOM_STORE_COEVICT_ORPHANS"),
     # Mooncake Store on a --enable-dwdp P/D prefill instance only: stage packs
-    # and unpacks on side streams instead of the forward's. Unset: on there; 0
-    # turns it off. Elsewhere (aggregated DWDP included) it stays off whatever
-    # the value (`STAGES_ON_FORWARD_STREAM`).
+    # and unpacks on side streams instead of the forward's. Unset: on there for
+    # MiniMax-M3.1, the model it was run on; 0 turns it off, 1 on for any model.
+    # Elsewhere (aggregated DWDP included) it stays off whatever the value
+    # (`STAGES_ON_FORWARD_STREAM`).
     "ATOM_STORE_SIDE_STREAM_COPY": lambda: _optional_flag_env(
         "ATOM_STORE_SIDE_STREAM_COPY"
     ),

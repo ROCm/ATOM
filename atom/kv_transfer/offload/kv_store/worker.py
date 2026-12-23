@@ -264,7 +264,8 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
     def _side_stream_copy(self, config: Any) -> bool:
         """Whether the copies stage on side streams: only for a backend that
         opts in, where the forward shares its CUs (a DWDP P/D prefill
-        instance), unless ATOM_STORE_SIDE_STREAM_COPY=0."""
+        instance). There ATOM_STORE_SIDE_STREAM_COPY decides; unset, only a
+        model they were run on (`dwdp_side_copies_validated`) takes them."""
         asked = envs.ATOM_STORE_SIDE_STREAM_COPY
         if not (self.SIDE_STREAM_COPY_ALLOWED and forward_shares_cus(config)):
             if asked:
@@ -275,10 +276,22 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                     self.LABEL,
                 )
             return False
-        if asked is False:
-            return False
-        logger.info("%s: copies stage on side streams (DWDP prefill)", self.LABEL)
-        return True
+        side = asked
+        if side is None:
+            # Not at module level: offload modules import the engine config late.
+            from atom.config import dwdp_side_copies_validated
+
+            side = dwdp_side_copies_validated(config.hf_config)
+            if not side:
+                logger.info(
+                    "%s: copies stay on the forward's stream: side streams are "
+                    "not validated on this model (ATOM_STORE_SIDE_STREAM_COPY=1 "
+                    "opts in)",
+                    self.LABEL,
+                )
+        if side:
+            logger.info("%s: copies stage on side streams (DWDP prefill)", self.LABEL)
+        return side
 
     # -- the backend ------------------------------------------------------
     @classmethod

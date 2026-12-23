@@ -219,7 +219,9 @@ def test_the_save_bound_scales_with_the_workers_save_threads(
         "ATOM_STORE_SAVE_BATCH_CHUNKS",
     ):
         monkeypatch.delenv(name, raising=False)
-    scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config(enable_dwdp=dwdp))
+    role = "kv_producer" if dwdp else None
+    config = _k3_config(enable_dwdp=dwdp, pd_kv_role=role)
+    scheduler = store_k3.MooncakeStoreStateScheduler(config)
     try:
         assert scheduler._max_pending_saves == cap
     finally:

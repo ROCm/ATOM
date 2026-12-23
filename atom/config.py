@@ -2509,6 +2509,19 @@ DWDP_DENSE_DSPARK_DRAFTS = frozenset(
 )
 
 
+def dwdp_side_copies_validated(hf_config) -> bool:
+    """Whether a DWDP P/D prefill of this model ran with its KV-store copies on
+    side streams, which it then takes by default (others opt in with
+    ATOM_STORE_SIDE_STREAM_COPY=1): MiniMax-M3.1 only, a MiniMax-M3 whose every
+    attention layer is an indexed sparse one (run on M3.1-Flash DWDP4)."""
+    from atom.models.minimax_m3.config import every_attention_layer_sparse
+
+    if not _is_minimax_m3_config(hf_config):
+        return False
+    text = getattr(hf_config, "text_config", None) or hf_config
+    return every_attention_layer_sparse(text)
+
+
 def _dwdp_gfx() -> str:
     # The live GPU, not `get_gfx()`, which follows GPU_ARCHS (a build setting).
     from aiter.jit.utils.chip_info import get_gfx_runtime
@@ -2690,9 +2703,9 @@ class Config:
     # every step on their own, with no cross-rank collective in the forward.
     # See `_init_dwdp`.
     enable_dwdp: bool = False
-    # Set by `_init_dwdp`: a DWDP P/D prefill instance (`kv_producer`), not
-    # an aggregated one (`capabilities.forward_shares_cus`).
-    dwdp_prefill: bool = field(default=False, init=False)
+    # The P/D role of the whole transfer config (`disaggregated_kv_role`), read
+    # once at load: a `multi` sub, all an offload worker sees, does not carry it.
+    pd_kv_role: str | None = field(default=None, init=False)
     # DP request-routing strategy used by CoreManager to pick an engine rank:
     # "round_robin" | "least_requests" (default) | "least_tokens" |
     # "prefix_spread". Only has an effect when more than one DP engine rank is
@@ -2974,15 +2987,10 @@ class Config:
     def _init_dwdp(self) -> None:
         """Validate DWDP: pure-DP engines (TP 1, no DP attention, no EP) that
         each run a whole forward alone on one node, as a P/D prefill instance
-        (aggregated only with ATOM_DWDP_AGGREGATED); record whether it is a
-        P/D prefill instance (`dwdp_prefill`) and bind the Store offload's DWDP
-        load region. Called from `prepare_config`, once the DP topology is
-        final."""
+        (aggregated only with ATOM_DWDP_AGGREGATED). Called from
+        `prepare_config`, once the DP topology is final."""
         from atom.kv_transfer.disaggregation.pd_producer import (
             disaggregated_kv_role,
-        )
-        from atom.kv_transfer.offload.mooncake_store.config import (
-            apply_dwdp_defaults,
         )
         from atom.process_env import expandable_segments
 
@@ -3113,10 +3121,6 @@ class Config:
                 "--enable-dwdp: HSA_ENABLE_SDMA_RECOMMENDED_ENG is set; expert "
                 "pulls from several peers may share an SDMA engine."
             )
-        # Read off the whole transfer config here: a `multi` sub sees only its own.
-        self.dwdp_prefill = role == "kv_producer"
-        # The Store offload's DWDP defaults, bound before any process reads them.
-        apply_dwdp_defaults(self)
 
     def _init_sequence_parallel(self) -> None:
         """Validate Ulysses SP, which runs over AITER's PCP process group."""
@@ -3612,6 +3616,7 @@ class Config:
             # builds the model.
             self.offload_kv_encoding = snapshot_kv_encoding(self.hf_config)
         self._resolve_offload_min_load_tokens()
+        self._resolve_transfer_defaults()
         self._resolve_dynamic_chunking()
         self._resolve_tbo()
         self._check_pp_support()
@@ -4222,6 +4227,16 @@ class Config:
     def _resolve_offload_min_load_tokens(self) -> None:
         # Resolve once before spawning workers, identically for CLI and API.
         self.offload_min_load_tokens = KVConnectorFactory.resolve_min_load_tokens(self)
+
+    def _resolve_transfer_defaults(self) -> None:
+        """The P/D role, then each configured backend's config-time defaults,
+        which may depend on it; once, before any process reads them."""
+        from atom.kv_transfer.disaggregation.pd_producer import (
+            disaggregated_kv_role,
+        )
+
+        self.pd_kv_role = disaggregated_kv_role(self)
+        KVConnectorFactory.apply_config_defaults(self)
 
     def _resolve_dynamic_chunking(self) -> None:
         """Validate dynamic chunking, or turn it off where it cannot size a chunk.

@@ -114,9 +114,9 @@ def _config(*, dwdp=False):
         model=f"mooncake-store-e2e-{uuid.uuid4().hex}",
         kv_cache_dtype="fp8",
         speculative_config=None,
-        # On a DWDP P/D prefill instance the copies stage on side streams.
+        # A DWDP P/D prefill instance, where side streams are allowed.
         enable_dwdp=dwdp,
-        dwdp_prefill=dwdp,
+        pd_kv_role="kv_producer" if dwdp else None,
         kv_progress_doorbell_addr=None,
     )
 
@@ -156,7 +156,8 @@ def _drain(worker, until, *, timeout_s=60.0):
 @pytest.mark.parametrize("dwdp", [False, True])
 @pytest.mark.parametrize("layout", ["dense", "m3"])
 def test_kv_round_trip_through_the_store(monkeypatch, layout, dwdp):
-    monkeypatch.delenv("ATOM_STORE_SIDE_STREAM_COPY", raising=False)
+    # This layout's model is not M3.1: side streams only by opting in.
+    monkeypatch.setenv("ATOM_STORE_SIDE_STREAM_COPY", "1" if dwdp else "0")
     if _RDMA_DEVICE:
         monkeypatch.setenv("MC_NUM_QP_PER_EP", "1")
     monkeypatch.setattr(

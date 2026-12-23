@@ -114,27 +114,28 @@ def test_a_store_offload_gets_the_dwdp_load_region():
     config = _dwdp(
         kv_transfer_config={"kv_connector": "multi", "connectors": [_PRODUCER, store]}
     )
-    Config._init_dwdp(config)
+    Config._resolve_transfer_defaults(config)
     extra = config.kv_transfer_config["connectors"][1]["kv_connector_extra_config"]
     assert extra["mooncake_store.load_pool_mib"] == 8192
     # The Store's own sub config, all its worker sees, has no P/D connector:
-    # it still reads the prefill role bound from the whole config.
+    # it still reads the role bound from the whole config.
     leaves = dict(KVConnectorFactory.leaf_connectors(config))
-    assert config.dwdp_prefill and forward_shares_cus(leaves["mooncake_store"])
+    assert config.pd_kv_role == "kv_producer"
+    assert forward_shares_cus(leaves["mooncake_store"])
 
 
-def test_only_a_dwdp_prefill_instance_shares_its_cus(monkeypatch):
+def test_only_a_dwdp_prefill_instance_shares_its_cus():
     """Side-stream copies (`forward_shares_cus`) are validated on a DWDP P/D
     prefill instance only; aggregated DWDP also decodes."""
     prefill = _dwdp()
-    Config._init_dwdp(prefill)
-    assert prefill.dwdp_prefill and forward_shares_cus(prefill)
-    monkeypatch.setenv("ATOM_DWDP_AGGREGATED", "1")
+    Config._resolve_transfer_defaults(prefill)
+    assert forward_shares_cus(prefill)
     aggregated = _dwdp(kv_transfer_config=None)
-    Config._init_dwdp(aggregated)
-    assert not aggregated.dwdp_prefill and not forward_shares_cus(aggregated)
-    assert not forward_shares_cus(atom_config_double())
-
+    Config._resolve_transfer_defaults(aggregated)
+    assert aggregated.pd_kv_role is None and not forward_shares_cus(aggregated)
+    not_dwdp = atom_config_double(kv_transfer_config=_PRODUCER)
+    Config._resolve_transfer_defaults(not_dwdp)
+    assert not forward_shares_cus(not_dwdp)
 
 def test_aggregated_serving_needs_its_opt_in(monkeypatch):
     """Aggregated, every decode step pulls every peer's experts."""
