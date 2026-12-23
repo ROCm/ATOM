@@ -753,6 +753,12 @@ use different `group`s.
 | **ATOM_LOG_LEVEL** | str | `INFO` | Standard Python logging level name for ATOM's `atom` logger and its console handler (for example, `DEBUG`, `WARNING`, or `ERROR`). `NOTSET` and invalid names fall back to `INFO`. Each ATOM record is printed once: by the application's handlers on the root logger when it has any (for example after `logging.basicConfig`), in the application's format; otherwise by ATOM's own console handler. The root logger's level does not filter ATOM records; this variable does. The diffusion server's `--log-level` overrides this variable for the server and its workers. This does not control AITER logging; set `AITER_LOG_LEVEL` separately for the AITER library. |
 | **ATOM_LOG_MORE** | bool | 0 (false) | If set to `1`, ATOM's own console handler uses a verbose format (includes process name, PID, path, line number, function name). Records printed by the application's root-logger handlers keep the application's format. |
 
+## Engine output
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| **ATOM_STREAM_BEFORE_FREE** | bool | 0 | `1`: the engine sends a step's stream outputs to the output thread from inside `Scheduler.postprocess`, before it frees the blocks of the requests the step finished (`engine_core.StreamSender`), and on a step that finished a request hands the sender the GIL for up to 2 ms. A finished request's last chunk then no longer waits for its own block-table free, which grows with the request's length. Scheduler state is unchanged; only the send moves earlier. `0`: the outputs wait in a local queue until `postprocess` returns. Off by default; no A/B attached. |
+
 ## Garbage collection
 
 CPython's generation-2 pass is stop-the-world and walks every tracked
