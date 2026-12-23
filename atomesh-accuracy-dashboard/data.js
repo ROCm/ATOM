@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798012931965,
+  "lastUpdate": 1798028501402,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
@@ -8054,6 +8054,48 @@ window.BENCHMARK_DATA = {
             "value": 0.8954,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51274011163 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612221444 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.1744 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "56632993+whx-sjtu@users.noreply.github.com",
+            "name": "Hexiang Wang",
+            "username": "whx-sjtu"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "1e14e76993d6f6405f4de444c1d1adeb96a841f9",
+          "message": "KVV: Kimi-K3 OpenAI front-end fixes (structured output, tool images, image scaling, tool-schema recursion, stop strings on Messages/Responses, fixed sampling params) (#4580)\n\nPart of #3149 (KVV).\n\n## Why\nOn main with Kimi-K3.1-Pro, the Kimi Vendor Verifier (KVV) fails four of its five pytest suites, and ATOM refuses four OCRBench pages. Every failure is a gap in ATOM's OpenAI front end, not in the model path. This PR carries five of the fixes, from #4525, #4526, #4527, #4528 and #4529; the sixth, stop strings ending the answer on chat, is on main as #4530. This PR extends it to `/v1/messages` and `/v1/responses`.\n\n## What changed\n- **Structured output on K3's framed reasoning** (#4525). A JSON `response_format`, alone or with tools, is built into #3061's K3 message grammar: the reasoning stays free and the response channel holds the schema's JSON. On main it was a 400 (\"Structured output does not yet support framed reasoning channels\"). Strict tools are decided once, over every tool the request declares. Tool parameters the grammar cannot read are a 400 with a response format, and are left free under `ATOM_TOOL_CALL_GRAMMAR`.\n- **Images in tool messages** (#4526). Chat takes an image in a `tool` message, as Responses and Messages already do. Where the template sorts tool results into call order, images follow that order.\n- **Image scaling** (#4527). An image over 8192 px a side (4096 px from 15 images a request on) is scaled down to the limit instead of refused, holding at most the side squared in pixels. Every processor but Kimi-K3's reads a transparent image over white where the color under its fully transparent pixels is gone; otherwise the alpha is dropped, as the reference processors do.\n- **Tool-schema recursion** (#4529). Tool parameters that reach a `$ref` loop with no finite value get a 400, by walle's rule. Under `ATOM_TOOL_CALL_GRAMMAR`, contradicting parameters are read the way walle reads them: forbidden `required` names and `enum` values the `type` forbids are dropped, and a lone `anyOf` branch beside annotations stands for the schema (KVV's `anyOf` case needs it). Neither rewrite is made where a `$ref` enters that node, or below a nested `$id`.\n- **Stop strings on Messages and Responses.** `/v1/messages` and `/v1/responses` no longer hand client stop strings to the engine. They cut the answer at them, as chat does since #4530, so a stop string in the reasoning no longer ends the request. A stop holding a special token stays with the engine, as on chat: decoding hides that token from the text. All three streams react to a stop through one function, `react_to_stop`.\n- **Fixed sampling contract, opt-in** (#4528). On Chat Completions only, `ATOM_FIXED_SAMPLING_PARAMS=1` refuses, with a 400, client-set sampling outside Kimi's contract: temperature in [0, 1], top_p 0.95, presence and frequency penalty 0, n 1. It is off by default.\n\n## Review focus\n- Default-on changes that reach every model: tool-message images, scaling of large images, transparency read over white, the recursion 400, stop strings cut on the answer on `/v1/messages` and `/v1/responses`, and on `/beta`, a 400 for a strict tool declared in a message rather than in the request's `tools`. Opt-in: `ATOM_FIXED_SAMPLING_PARAMS`, and under `ATOM_TOOL_CALL_GRAMMAR` the walle reading of contradicting tool parameters. The recursion 400 reads only the client's schema, so it applies whichever model serves the tool (`docs/structured_output_capabilities.md`).\n- #4525 and #4529 meet in `tool_call_grammar_format`: the parameters are checked for safety, then made canonical, then built into the grammar. The canonical copy keeps a lone `anyOf` that a `$ref` points into, so the ref still resolves.\n- One `$ref` reader in `atom/structured_output/schema.py`: `ref_segments` parses a ref, `index_key` reads an array index (`01` and `+1` are index 1, as llguidance reads them) and `node_at` walks the pointer. Both grammars, the nested-`$id` guard, the canonical copy and the recursion check use them.\n- Cost of the recursion check, on one core (EPYC 9575F): about 1.5 µs a tool without `$ref`, 0.10 ms a pydantic-style tool (ten nullable `$ref`s to ten definitions), 4.2 ms for 40 of them. A request's tools share 16,384 units, past which they are admitted; the worst case, about 160 such tools, takes about 17 ms a request.\n\n## Testing\nCPU: every part has unit tests that fail without it.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+          "timestamp": "2026-12-23T19:33:12+08:00",
+          "tree_id": "61bdbe490428c66483464dcdc5656d4ef4c64446",
+          "url": "https://github.com/ROCm/ATOM/commit/1e14e76993d6f6405f4de444c1d1adeb96a841f9"
+        },
+        "date": 1798028500569,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOMesh::DeepSeek-R1-0528 accuracy (GSM8K)",
+            "value": 0.9447,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51321904239 | Threshold: 0.94 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (GSM8K 3-shot flexible-extract) | Docker: rocm/atom-dev:nightly_202612221444 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9424 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b accuracy (GSM8K)",
+            "value": 0.9045,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51321904239 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612221444 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.1797 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b-1p1d accuracy (GSM8K)",
+            "value": 0.8946,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51321904239 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612221444 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.185 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
           }
         ]
       }
