@@ -560,3 +560,71 @@ def test_the_cost_estimate_walks_past_a_blocked_head_as_admission_does(monkeypat
         assert _scheduled_ids(sched) == {small.id}
     else:
         assert cost == 0
+
+
+def test_past_an_hbm_short_head_the_cost_estimate_spends_the_bound(monkeypatch):
+    """Parked loads past a walked head spend the bound in the estimate as in
+    Phase 2: three of them use up a bound of 3, so the estimate, like
+    admission, counts nothing behind them."""
+    sched = _hbm_short_head_then_loads(monkeypatch, _seq(16))
+    assert sched._estimate_prefill_chunk_cost(sched._prefill_limits()) == 0
+    assert _scheduled_ids(sched) == set()
+
+
+def test_walked_past_heads_do_not_use_up_the_estimates_reach(monkeypatch):
+    """With `max_num_seqs` 3, three HBM-short heads ahead of a request that
+    fits: Phase 2 walks past them and admits it, and the estimate counts it
+    rather than stopping after three entries."""
+    monkeypatch.setattr(blocked_head_walk, "MAX_S", 10.0)
+    sched = Scheduler(MockConfig(num_kvcache_blocks=10, max_num_seqs=3))
+    _producer(monkeypatch, sched, True)
+    sched.add(_seq(32))
+    assert sched.schedule() is not None
+    small = _seq(4)
+    for _ in range(3):
+        sched.add(_seq(16))
+    sched.add(small)
+    cost = sched._estimate_prefill_chunk_cost(sched._prefill_limits())
+    assert cost == sched._chunk_cost(0, small.num_tokens)
+    assert _scheduled_ids(sched) == {small.id}
+
+
+@pytest.mark.parametrize("trial", range(200))
+def test_the_cost_estimate_counts_what_phase_2_admits(monkeypatch, trial):
+    """Generated queues on a P/D prefill server of KV-short heads (walked
+    past), parked loads in flight and requests that fit, under bypass bounds
+    of 3 to 16: the DP cost estimate counts exactly the requests Phase 2 then
+    admits. The estimate takes up to `max_num_seqs` requests while admission
+    leaves the running ones their seats, so the count is compared within the
+    free seats."""
+    import random
+
+    rng = random.Random(trial)
+    monkeypatch.setattr(blocked_head_walk, "MAX_S", 1e9)
+    max_num_seqs = rng.choice([3, 5, 8, 64])
+    sched = Scheduler(
+        MockConfig(
+            num_kvcache_blocks=64,
+            max_num_seqs=max_num_seqs,
+            max_num_batched_tokens=4096,
+            max_model_len=4096,
+        )
+    )
+    _producer(monkeypatch, sched, True)
+    # 25 of 64 blocks held: a 200-token head (50 blocks) is short of KV, a
+    # 4-token request fits.
+    sched.add(_seq(100))
+    assert sched.schedule() is not None
+    for kind in rng.choices("bsl", k=rng.randint(1, 30)):
+        if kind == "b":
+            sched.add(_seq(200))
+        elif kind == "s":
+            sched.add(_seq(4))
+        else:  # parked for a load still in flight
+            seq = _seq(4)
+            seq.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
+            sched.waiting.append(seq)
+    cost = sched._estimate_prefill_chunk_cost(sched._prefill_limits())
+    counted = round(cost / sched._chunk_cost(0, 4))
+    seats = max_num_seqs - len(sched.running)
+    assert min(counted, seats) == len(_scheduled_ids(sched))

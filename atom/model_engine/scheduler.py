@@ -1943,17 +1943,21 @@ class Scheduler:
                     return cost
                 cost += self._chunk_cost(seq.num_cached_tokens, k)
                 tokens += k
-        # Past a walked blocked head every further entry spends the bypass
-        # bound, as in Phase 2 (`_spends_bypass`).
+        # Past a walked blocked head every further waiting entry, admittable
+        # or not, spends the bypass bound, as in Phase 2 (`_spends_bypass`);
+        # a walked-past head does not take one of the `max_num_seqs` it counts.
         bypass_left = self._prefix_bypass_limit()
         walked = False
-        for seq in itertools.islice(self._waiting_prefills(), self.max_num_seqs):
-            if tokens >= token_cap:
+        counted = 0
+        for seq in self.waiting:
+            if tokens >= token_cap or counted >= self.max_num_seqs:
                 break
             if walked and self._spends_bypass(seq):
                 bypass_left -= 1
                 if bypass_left < 0:
                     break
+            if not self._is_admittable_prefill(seq):
+                continue
             tier_waiter = self._tier_waiter_resume(seq)
             if tier_waiter is not None:
                 resume, start = tier_waiter
@@ -1973,6 +1977,7 @@ class Scheduler:
                 # budgets it: a replayed hit starts below itself.
                 resume = cached_blocks * self.block_manager.hash_block_size
                 start = self.block_manager.replay_start(seq, resume, hit=True)
+            counted += 1
             k = min(self._new_prefill_tokens(seq, start, resume), token_cap - tokens)
             if k > 0:
                 cost += self._chunk_cost(start, k)
