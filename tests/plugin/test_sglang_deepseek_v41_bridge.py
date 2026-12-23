@@ -330,6 +330,8 @@ class TestLaunchContract:
         [
             ("enable_dp_attention", True, "DP attention"),
             ("attn_dp_size", 2, "DP attention"),
+            # 1.0.0 scale joiner: attn_dp_enabled with attn_dp_size still 1.
+            ("attn_dp_enabled", True, "DP attention"),
             ("dcp_size", 2, "decode context parallelism"),
             # SGLang would gather attention inputs the model does not read,
             # and align its graph buckets past the builder.
