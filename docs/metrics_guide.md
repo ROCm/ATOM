@@ -244,6 +244,16 @@ Summed across DP ranks by `LLMEngine.get_metrics_statistics()`.
 | `atom:lmcache_load_failures` | Counter | Failed LMCache loads. |
 | `atom:lmcache_loads_pending` / `atom:lmcache_saves_pending` | Gauge | Operations currently in flight. |
 
+With `ATOM_PP_STORE_LOAD_FANOUT`, where the later PP stages push their load
+terminals, the head sends each batch's offload loads to them ahead of the batch
+(`PPLoadFanout`); a load it holds back starts on a stage only when that stage's
+runner reaches the batch. Labels: `dp_rank`, `engine_role`, `outcome`.
+
+| Metric | Type / unit | Definition |
+| --- | --- | --- |
+| `atom:pp_load_fanout_loads` | Counter, loads | Loads of the published batches by `outcome`: `sent` (ahead), or held because a batch in flight had lost blocks (`released`), a stage's socket was full (`socket_full`) or a batch in flight's state work touches the load's state slot or blocks (`state_busy`). |
+| `atom:pp_load_fanout_batches` | Counter, batches | Published batches with a load: `sent` (some went ahead) or `held` (none did). |
+
 ### Process and exporter health
 
 `gc_*` describe the API process's own collector, not the engine's — each
