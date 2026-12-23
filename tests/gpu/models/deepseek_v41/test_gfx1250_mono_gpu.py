@@ -153,7 +153,8 @@ def test_launch_watch_follows_a_live_runner_and_ends_with_it(monkeypatch):
             gc.collect()
             assert ref() is None
 
-    monkeypatch.setattr(runner_mod.time, "sleep", sleep)
+    # the module's name, not ``time.sleep`` itself: other threads of the process sleep too
+    monkeypatch.setattr(runner_mod, "time", SimpleNamespace(sleep=sleep))
     runner_mod._launch_watch(ref)  # returns: the referent is dead
     assert sleeps == [5.0, 5.0, 5.0]
     assert noted == [0.0, 1.0]  # checked while alive, the result carried forward
