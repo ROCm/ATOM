@@ -1,9 +1,9 @@
 """FlyDSL GDN prefill under the SGLang ReplaySSM ring, on CPU tensors.
 
-ReplaySSM verify replays the raw contiguous checkpoint and refuses a strided
-one (`SGLangGatedDeltaNet._verify_replayssm`), so under the ring the plugin
-keeps FlyDSL decode and its VK view off while the layout-agnostic FlyDSL
-prefill still runs on gfx942.
+ReplaySSM's Triton verify replays the raw contiguous checkpoint and refuses a
+strided one (`SGLangGatedDeltaNet._verify_replayssm`), so under the ring, unless
+aiter's fused verify runs, the plugin keeps FlyDSL decode and its VK view off
+while the layout-agnostic FlyDSL prefill still runs on gfx942.
 """
 
 from collections import OrderedDict
@@ -84,6 +84,7 @@ def _qwen4_impl(monkeypatch):
         allow_aiter_flydsl=True,
         dt_bias=torch.zeros(1, dtype=torch.bfloat16),
         gdn_flydsl_policy=None,
+        fused_verify=None,
     )
     cfg = SimpleNamespace(
         compilation_config=SimpleNamespace(
