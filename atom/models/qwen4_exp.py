@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-import fnmatch
 import itertools
-import re
 from typing import Any, ClassVar
 
 import numpy as np
@@ -43,6 +41,8 @@ from atom.model_ops.qwen4_exp.ops.moe_decode import moe_decode_single_token
 from atom.model_ops.qwen4_exp.ple_layer import Qwen4ExpPLELayer
 from atom.model_ops.qwen4_exp.qsa_attention import (
     Qwen4ExpAttention,
+    live_ple_delta,
+    records_token_graphs,
 )
 from atom.model_ops.qwen4_exp.sp_sdma import (
     PendingReduceScatter,
@@ -53,6 +53,9 @@ from atom.model_ops.topK import (
 )
 from atom.model_ops.utils import atom_parameter
 from atom.models.qwen3_next import Qwen3NextMLP, mamba_v2_sharded_weight_loader
+from atom.models.qwen4_exp_quant import (
+    Qwen4ExpQuantizationConfig as _Qwen4ExpQuantizationConfig,
+)
 from atom.models.utils import (
     IntermediateTensors,
     extract_layer_index,
@@ -63,6 +66,7 @@ from atom.models.utils import (
 from atom.quant_spec import LayerQuantConfig, will_online_requant
 from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
+from atom.utils.region_graph import eager_region, takes_region, token_graph
 
 
 def qwen4_exp_packed_modules_mapping(
@@ -76,70 +80,6 @@ def qwen4_exp_packed_modules_mapping(
             for shard in range(int(split_ngram_parts))
         },
     }
-
-
-class _Qwen4ExpQuantizationConfig:
-    """Read-only policy view for HF and ATOM names, without rewriting regexes.
-
-    Exclusions take precedence over ordered layer rules, as in QuantizationConfig.
-    GDN policies also recognize the packed name, but the four checkpoint shards
-    remain separate queries until their compatibility has been checked.
-    """
-
-    def __init__(self, config):
-        self._config = config
-
-    def __getattr__(self, name):
-        return getattr(self._config, name)
-
-    def get_layer_quant_config(
-        self, layer_name, use_online_quant=False, *, check_children=False
-    ):
-        names = [layer_name]
-        if layer_name.rsplit(".", 1)[-1] in (
-            "in_proj_qkv",
-            "in_proj_z",
-            "in_proj_b",
-            "in_proj_a",
-        ):
-            names.append(layer_name.rsplit(".", 1)[0] + ".in_proj_qkvzba")
-        for name in tuple(names):
-            if name.startswith("model."):
-                names.append("model.language_model." + name[len("model.") :])
-            elif name.startswith("visual."):
-                names.append("model." + name)
-        field = "online_" if use_online_quant else ""
-        excludes = getattr(self._config, field + "exclude_layers")
-        if self.quant_method == "compressed-tensors" and not use_online_quant:
-            # Exact module targets do not exclude their children in this format.
-            excluded = any(
-                (
-                    re.search(pattern[3:], name)
-                    if pattern.startswith("re:")
-                    else name == pattern
-                    or (check_children and pattern.startswith(name + "."))
-                )
-                for name in names
-                for pattern in excludes
-            )
-        else:
-            excluded = any(
-                self._config._is_excluded(name, excludes, check_children=check_children)
-                for name in names
-            )
-        if excluded:
-            return LayerQuantConfig(quant_dtype=self.torch_dtype)
-        for pattern, spec in getattr(self._config, field + "layer_pattern_specs"):
-            if any(
-                (
-                    name in pattern
-                    if "*" not in pattern
-                    else fnmatch.fnmatch(name, pattern)
-                )
-                for name in names
-            ):
-                return spec
-        return getattr(self._config, field + "global_spec")
 
 
 # When fused, the sigmoid-gated shared expert occupies slot `num_experts`
@@ -894,7 +834,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
         quant_config=None,
         fused_hc: bool = False,
         fuse_shared_expert: bool = False,
+        drafter: bool = False,
     ) -> None:
+        """`drafter`: the MTP drafter's layer (`Qwen4ExpHyperConnection`)."""
         super().__init__()
         config = atom_config.hf_config
         self.fused_hc = fused_hc
@@ -914,12 +856,16 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 quant_config=quant_config,
                 prefix=f"{prefix}.ple",
             )
+        # False where nothing can record or pad: `_apply_ple` then runs the
+        # stateful PLE directly, as main did (`records_token_graphs`).
+        self.may_take_region = records_token_graphs(atom_config)
 
         hc_kwargs = {
             "hidden_size": config.hidden_size,
             "hc_count": config.hc_count,
             "hc_lowrank": config.hc_lowrank,
             "eps": config.rms_norm_eps,
+            "drafter": drafter,
         }
         self.attn_hyper_connection = Qwen4ExpHyperConnection(
             **hc_kwargs, prefix=f"{prefix}.attn_hyper_connection"
@@ -1037,11 +983,24 @@ class Qwen4ExpDecoderLayer(nn.Module):
         return None
 
     def _apply_ple(self, hidden_states, input_ids):
-        ple_metadata = get_forward_context().attn_metadata.ple_metadata
-        if ple_metadata is not None:
-            return hidden_states + self.ple.forward_with_state(
-                hidden_states, input_ids, ple_metadata
-            )
+        if not (self.may_take_region and takes_region(hidden_states.shape[0])):
+            # Nothing records and every row is scheduled: the stateful PLE
+            # on these tensors, as `_ple_region` would run it.
+            ple_metadata = get_forward_context().attn_metadata.ple_metadata
+            if ple_metadata is not None:
+                return hidden_states + self.ple.forward_with_state(
+                    hidden_states, input_ids, ple_metadata
+                )
+        return hidden_states + _ple_region(self, hidden_states, input_ids)
+
+    def _ple_delta(self, hidden_states, input_ids):
+        """The PLE contribution. It reads per-request starts and the n-gram /
+        convolution state, so a token graph's eager region (`_ple_region`).
+        A prefill padded to a token-graph bucket runs its scheduled rows,
+        which lead the bucket (`live_ple_delta`)."""
+        delta = live_ple_delta(self.ple, hidden_states, input_ids)
+        if delta is not None:
+            return delta
         starts = torch.tensor(
             [0, hidden_states.shape[0]], device=hidden_states.device, dtype=torch.int32
         )
@@ -1051,7 +1010,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
             device=hidden_states.device,
             dtype=torch.int64,
         )
-        return hidden_states + self.ple(hidden_states, input_ids, starts, context)
+        return self.ple(hidden_states, input_ids, starts, context)
 
     def _forward_unfused(
         self,
@@ -1117,6 +1076,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         return self.mlp_hyper_connection.combine(moe_out, residual)
 
 
+@token_graph(per_phase=True)
 class Qwen4ExpModel(nn.Module):
     def __init__(
         self, atom_config: Config, prefix: str = "", quant_config=None
@@ -1175,7 +1135,8 @@ class Qwen4ExpModel(nn.Module):
 
     def _sequence_parallel(self, num_tokens: int) -> _SequenceParallel | None:
         """Up to `HC_QUANT_ROWS_MAX` tokens the unsharded attention HC emits
-        the FP8 projection input itself (`mix_fused_quant`); a sharded layer
+        the FP8 projection input itself (`mix_fused_quant`; not the graph
+        steps of up to `HC_MFMA_ROWS_MAX` tokens, which never shard); a sharded layer
         leaves that quantization to the projection, which the unsharded path
         only does above `HC_QUANT_ROWS_MAX`. Sharding only above it keeps the
         two paths on the same quantization, whatever the env threshold. With
@@ -1315,6 +1276,11 @@ class Qwen4ExpForConditionalGeneration(nn.Module):
         # not a blacklist of untested serving modes in the shared Config.
         if atom_config.pipeline_parallel_size > 1:
             raise ValueError("Qwen3.8-Flash-Next does not support pipeline parallelism")
+        # At DP, TP, SP and PCP 1 its prefills replay token graphs under the
+        # default FULL mode (`Qwen4ExpMetadataBuilder.supports_token_graph`);
+        # a decode at a captured batch size replays its whole-forward graph.
+        # Recording the decode as token graphs too (TR_HYBRID) is not
+        # measured.
         mode = atom_config.compilation_config.cudagraph_mode
         if not atom_config.enforce_eager and mode is not None and mode.uses_tr_hybrid():
             raise ValueError("Qwen3.8-Flash-Next has no TR_HYBRID graph support")
@@ -1454,3 +1420,9 @@ class Qwen4ExpForConditionalGeneration(nn.Module):
             ckpt_up_proj_name="up_proj",
             num_experts=int(self.config.num_experts) + self.fused_shared_experts,
         )
+
+
+@eager_region()
+def _ple_region(layer, hidden_states, input_ids):
+    """`Qwen4ExpDecoderLayer._ple_delta` as one break in a recorded forward."""
+    return layer._ple_delta(hidden_states, input_ids)

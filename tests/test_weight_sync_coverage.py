@@ -21,6 +21,7 @@ from torch import nn
 
 from atom.model_engine.collective_rpc import WeightReloadRefused
 from atom.rollout.capabilities import CapabilityProviderMixin
+from atom.rollout.memory_manager import MemoryManagerMixin
 from atom.rollout.weight_sync_record import WeightSyncRecord
 from atom.rollout.weight_updater import WeightUpdaterMixin
 
@@ -53,6 +54,15 @@ class _Runner(WeightUpdaterMixin):
     def _sync_target_model(self):
         # No wrapper to peel; the real lookup imports the TBO package.
         return self.model
+
+
+class _SleepingRunner(_Runner, MemoryManagerMixin):
+    rank_name = "test"
+    enforce_eager = True
+
+    def __init__(self, model, config=None):
+        super().__init__(model, config)
+        self._init_memory_manager()
 
 
 def _config(**overrides):
@@ -240,21 +250,128 @@ def test_a_partial_sync_cannot_make_the_weights_whole_again(path):
 
 
 @pytest.mark.parametrize("path", PATHS)
-def test_a_parameter_no_checkpoint_holds_is_not_owed_by_a_full_sync(path):
+def test_a_parameter_no_checkpoint_holds_is_not_owed_by_a_full_sync(path, monkeypatch):
     """ATOM derives it at init, so no trainer sends it, and after one failed
     sync every recovery reported it left as it was: the engine stayed fenced."""
-    model = _dense_model()
-    model.attn.derived = _param(2)
-    runner = _Runner(model)
-    runner._checkpoint_param_names = frozenset(
-        {"attn.qkv_proj.weight", "attn.o_proj.weight"}
-    )
+    from aiter_stub import atom_without_aiter
 
+    model = _dense_model()
+    model.attn.derived = _param(2).fill_(0.25)
+    model.attn.input_scale = _param(1).fill_(0.5)
+    runner = _SleepingRunner(model)
+    with atom_without_aiter() as load:
+        core = load("atom.model_engine.model_runner")
+        monkeypatch.setattr(
+            core,
+            "load_weights",
+            lambda *_: {
+                "attn.qkv_proj.weight",
+                "attn.o_proj.weight",
+                "attn.input_scale",
+            },
+        )
+        runner.model = core.ModelRunner._build_and_load_model(
+            runner, runner.config, lambda _: model, runner.device
+        )
+
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    kept = (model.attn.derived, model.attn.input_scale)
+    addresses = [param.data_ptr() for param in kept]
+    runner._release_weights()
+    assert model.attn.qkv_proj.weight.numel() == 0
+    assert model.attn.derived.tolist() == [0.25, 0.25]
+    assert [param.data_ptr() for param in kept] == addresses
+    runner._resume_weights()
+    assert [param.data_ptr() for param in kept] == addresses
     _sync(runner, path, [_dense_checkpoint()], require_full=True)
 
+    assert model.attn.derived.tolist() == [0.25, 0.25]
+    assert model.attn.input_scale.item() == 0.5
+    assert [param.data_ptr() for param in kept] == addresses
     assert runner._sync is None
     with pytest.raises(RuntimeError, match=r"not whole.*'attn\.qkv_proj\.weight'"):
         _sync(runner, path, [_dense_checkpoint(names=["o_proj"])], require_full=True)
+
+
+@pytest.mark.parametrize("inject", [True, False])
+def test_full_sync_reaches_qwen4_fused_rows_after_sleep(monkeypatch, inject):
+    from aiter_stub import atom_without_aiter
+    from torch.multiprocessing.reductions import StorageWeakRef
+
+    with atom_without_aiter() as load:
+        module = load("atom.model_ops.qwen4_exp.hyperconnection")
+    monkeypatch.setattr(
+        module, "ReplicatedLinear", lambda k, n, **_: nn.Linear(k, n, bias=False)
+    )
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    hc = module.Qwen4ExpHyperConnection(8, 4, 2, has_block_inject=inject).bfloat16()
+    hc.process_weights_after_loading()
+    runner = _SleepingRunner(
+        hc, _config(hf_config=SimpleNamespace(model_type="qwen4_exp_text"))
+    )
+    checkpoint = {
+        name: torch.full_like(param, i)
+        for i, (name, param) in enumerate(hc.named_parameters(), 1)
+    }
+    old = StorageWeakRef(hc.fused_w_cat.untyped_storage())
+    runner.release_memory(["weights"])
+    assert old.expired()
+    with (
+        mock.patch("torch.cat", side_effect=torch.cuda.OutOfMemoryError("fused")),
+        pytest.raises(torch.cuda.OutOfMemoryError, match="fused"),
+    ):
+        runner.resume_memory(["weights"])
+    assert runner._weights_discarded
+    runner.resume_memory(["weights"])
+    fused = hc.fused_w_cat
+    runner.resume_memory(["weights"])
+    assert hc.fused_w_cat is fused
+    _sync(runner, "direct", [checkpoint], require_full=True)
+    assert torch.equal(fused[:2], checkpoint["input_mix_weight_down.weight"])
+    if inject:
+        assert torch.equal(fused[2:], checkpoint["block_inject_weight.weight"])
+
+
+def test_an_interrupted_sleep_rebinds_the_qwen4_fused_rows(monkeypatch):
+    """A release that stops after the module's first parameter never runs its
+    release hook, so the fused matrix survives. Wake gives the detached rows
+    fresh storage, and only the rebind points them back into it."""
+    from aiter_stub import atom_without_aiter
+
+    with atom_without_aiter() as load:
+        module = load("atom.model_ops.qwen4_exp.hyperconnection")
+    monkeypatch.setattr(
+        module, "ReplicatedLinear", lambda k, n, **_: nn.Linear(k, n, bias=False)
+    )
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    hc = module.Qwen4ExpHyperConnection(8, 4, 2, has_block_inject=True).bfloat16()
+    hc.process_weights_after_loading()
+    runner = _SleepingRunner(
+        hc, _config(hf_config=SimpleNamespace(model_type="qwen4_exp_text"))
+    )
+    checkpoint = {
+        name: torch.full_like(param, i)
+        for i, (name, param) in enumerate(hc.named_parameters(), 1)
+    }
+    fused, rows = hc.fused_w_cat, hc._fused_parameters()
+    empty = torch.empty
+
+    def stop_after_one_row(*args, **kwargs):
+        if any(p.numel() == 0 for p in rows):
+            raise RuntimeError("release stopped")
+        return empty(*args, **kwargs)
+
+    with (
+        mock.patch("torch.empty", side_effect=stop_after_one_row),
+        pytest.raises(RuntimeError, match="release stopped"),
+    ):
+        runner.release_memory(["weights"])
+    assert [p.numel() == 0 for p in rows].count(True) == 1
+    assert hc.fused_w_cat is fused
+    runner.resume_memory(["weights"])
+    _sync(runner, "direct", [checkpoint], require_full=True)
+    assert torch.equal(fused[:2], checkpoint["input_mix_weight_down.weight"])
+    assert torch.equal(fused[2:], checkpoint["block_inject_weight.weight"])
 
 
 def test_a_tied_parameter_is_owed_under_the_name_it_was_loaded_by():
@@ -691,6 +808,33 @@ def _int8_model():
     return model
 
 
+def test_fp8_wo_a_still_refuses_weight_reload():
+    from aiter_stub import atom_without_aiter
+
+    with atom_without_aiter() as load:
+        cls = load("atom.models.deepseek_v4").DeepseekV4Attention
+        attention = cls.__new__(cls)
+        nn.Module.__init__(attention)
+        attention.layer_id = 0
+        attention.n_local_groups = 1
+        attention.o_lora_rank = 128
+        attention._is_gfx950 = True
+        attention._is_gfx1250 = attention._is_preshuffle = False
+        attention.wo_a = nn.Module()
+        attention.wo_a.weight = nn.Parameter(
+            torch.ones(128, 128).to(torch.float8_e4m3fn), requires_grad=False
+        )
+        attention.wo_a.weight_scale = nn.Parameter(
+            torch.ones(1, 1), requires_grad=False
+        )
+        attention.process_weights_after_loading()
+        assert attention._wo_a_mxscale
+        report = _ReportingRunner(attention).get_worker_capabilities()
+        reason = report["unavailable"]["weight_reload"]
+        assert "wo_a.weight" in reason
+        assert report["unavailable"]["weight_release"] == reason
+
+
 def _expert_parallel_moe():
     """Refused at its first expert tensor, after the dense ones ahead of it
     were written."""
@@ -737,6 +881,8 @@ def test_a_model_a_reload_cannot_rewrite_is_refused_on_every_path(
 
 class _ReportingRunner(CapabilityProviderMixin, _Runner):
     """A runner that also says what it supports, as ModelRunner does."""
+
+    attn_metadata_builder = SimpleNamespace(kv_release_refusal=None)
 
     def _rdma_receive_refusal(self):
         # RDMAWeightReceiverMixin's, for an engine without DP or PP.
@@ -839,10 +985,10 @@ def _engine_with(runner, runners=None):
 
     out = queue.Queue()
     runners = runners or _InProcessRunners(runner)
-    unavailable = None
+    capabilities = None
     if callable(getattr(runner, "get_worker_capabilities", None)):
-        unavailable = ask_what_runners_cannot_take(runners, "test")
-    handler = EngineUtilityHandler(runners, out, unavailable=unavailable)
+        capabilities = ask_what_runners_cannot_take(runners, "test")
+    handler = EngineUtilityHandler(runners, out, runner_capabilities=capabilities)
     engine = _Engine()
 
     def send(cmd, **args):

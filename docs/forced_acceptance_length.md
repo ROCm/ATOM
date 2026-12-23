@@ -185,8 +185,9 @@ whichever knob was set, converts a rate into a length, and calls
 the per-position unconditional rates. Everything downstream reads only the
 resolved `synthetic_acceptance_rates`, so neither spelling survives past config.
 
-A request's sampling parameters do not apply under it: `LLMEngine` admits every
-request with temperature 0, top-k off and top-p 1. The drafts are accepted by
+With a greedy draft a request's sampling parameters do not apply under it:
+`LLMEngine` admits every request with temperature 0, top-k off and top-p 1
+(`SpeculativeConfig.synthetic_forces_greedy`). The drafts are accepted by
 the configured rates whatever the target would have sampled, so a sampled request
 would only change which correction token is emitted, and it would keep the step
 off a model's verify head (`VerifyHead.samples_step`).
@@ -199,8 +200,38 @@ cached per device. On rejection it emits the target's argmax as the correction
 token, keeping the output layout and `num_bonus_tokens` semantics identical to
 the real path.
 
+**With lossless sampling** (`ATOM_SPEC_LOSSLESS_SAMPLING=1` and a DSpark draft)
+requests keep their own sampling, as under vLLM's and SGLang's forced
+acceptance: the draft samples from them and a step with a sampled row runs the
+whole probability-ratio verify (`atom/model_ops/spec_sampling/verify/`), its
+tile statistics, the top-k / top-p renorm, the `p_f(x)` / `q(x)` walk and the
+residual sample, so the run costs what serving does. Only the accept decision
+changes: the chain build under `RatioVerifyInputs.synthetic_rates`
+(`first_forced_rejection`) keeps a draft while the request's accept uniform at
+that position (`philox_uniform` on the verify's step and the request's noise
+stream id, alike on every TP rank; for a sampled request the race drafted,
+the race verify's accept coin, `race_verify._accept_coins`, under its own
+purpose) is below the position's conditional rate,
+for greedy rows, sampled rows, rows without `q` and block-verified requests
+alike. At the first draft it does not keep, a greedy row emits the target
+argmax and a sampled row the residual draw (`relu(w p_f - q)`, `w` the block
+rule's weight there, else 1) serving would emit. The rates are a build
+constant of the chain, which `warmup_ratio_verify` compiles at startup
+(`RejectionSampler.arm_ratio`); an all-greedy step still takes
+`rejection_synthetic_sample_kernel`. This is how InferenceX runs a DSpark
+throughput point that replays a probabilistic-draft golden AL: its connector
+treats an ATOM DSpark run as a probabilistic draft only with the flag, and
+injects the golden AL through `--spec-decode-acceptance-length`. Where the flag
+is set but the drafter cannot arm the sampled draft (a draft without one, PP,
+PCP, a GPU or filter ops the kernels lack; `DSparkLossless.arm` says why), the
+engine refuses to start under forced acceptance rather than verify the sampled
+requests by exact match; unset `ATOM_SPEC_LOSSLESS_SAMPLING` to force
+acceptance on the greedy pair (requests admitted greedy). A P/D producer, which
+verifies nothing, starts as before.
+
 The accept/reject sample has to be bit-identical on every TP rank. `sampled_tokens`
-is broadcast from rank 0 while `num_bonus_tokens` stays local, so a per-rank
+is broadcast from rank 0 (unless the step's verify says every rank holds the
+same ids, `RejectionSampler.ids_agree`) while `num_bonus_tokens` stays local, so a per-rank
 `torch.rand` would desync the two and leave the anchor gather reading a rejected
 column — the draft then embeds an invalid token ID and the run dies on an HSA
 out-of-bounds fault. A dedicated device generator, re-seeded each step from a

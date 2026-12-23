@@ -76,6 +76,9 @@ def proposer(
     monkeypatch.setattr(dspark_lossless, "get_gfx_runtime", lambda: "gfx950")
     prop = DSparkProposer.__new__(DSparkProposer)
     prop._fused_meta = False  # the generic block metadata path
+    # no confidence schedule (`uses_confidence_schedule`, read where the race
+    # arms; this stand-in's whole-vocab draft then takes the top-n draft)
+    prop._confidence_schedule = False
     prop.config = SimpleNamespace(
         max_num_seqs=MAX_BS,
         pipeline_parallel_size=pp,
@@ -155,6 +158,7 @@ def stage(prop, scheduled_batch, *, verifiable=True, verifies=True):
         g,
         drafts_verifiable=verifiable,
         verifies=verifies,
+        running_bs=len(scheduled_batch.req_ids),
     )
     return {name: g.counts[g.indices[name]] for name in LOSSLESS}
 
@@ -373,6 +377,7 @@ def test_the_rejection_sampler_owns_the_verify_scratch_and_warmup(
             scratch,
             rule,
             warmed_vocab_shard_counts,
+            synthetic,
         ),
     ) = calls
     # The store's num_q_candidates, as the drafter sizes it
@@ -386,6 +391,8 @@ def test_the_rejection_sampler_owns_the_verify_scratch_and_warmup(
     )
     assert scratch is sampler._ratio_scratch
     assert warmed_vocab_shard_counts == vocab_shard_counts
+    # No forced acceptance: the real accept decision's build.
+    assert synthetic is None
 
 
 @pytest.mark.parametrize(
@@ -566,16 +573,14 @@ def test_dspark_refuses_relaxed_mtp_where_lossless_sampling_arms(
 
 
 @pytest.mark.parametrize("lossless", [True, False])
-def test_dspark_refuses_synthetic_acceptance_where_lossless_sampling_arms(
+def test_dspark_arms_lossless_sampling_under_synthetic_acceptance(
     monkeypatch, lossless
 ):
-    """Synthetic acceptance replaces the verify, so the sampled draft's q
-    would be stored and never read."""
-    if lossless:
-        with pytest.raises(ValueError, match="synthetic_acceptance_rates"):
-            proposer(monkeypatch, synthetic=[0.5])
-    else:
-        assert proposer(monkeypatch, lossless=False, synthetic=[0.5]).lossless is None
+    """Forced acceptance keeps the sampled draft and the ratio verify, only
+    the accept decision following its rates (InferenceX's throughput runs
+    set both), so it arms exactly where the flag says."""
+    prop = proposer(monkeypatch, lossless=lossless, synthetic=[0.5])
+    assert (prop.lossless is not None) is lossless
 
 
 def test_a_plain_drafter_starts_with_both_flags_set(monkeypatch):

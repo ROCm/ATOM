@@ -144,8 +144,11 @@ is specific to one model, and a model that uses neither runs exactly as before.
   which an RLHF rollout masks past the true vocabulary, binding no verify head),
   the sampler and the rejection sampler run as before. As on every other step,
   the output ids are broadcast over TP unless the head's agree
-  (`VerifyHead.ids_agree`), and each request's next id (the next forward's
-  ids, the drafter's anchor) is gathered from the broadcast ids.
+  (`VerifyHead.ids_agree`) or the step was verified by the probability ratio
+  with a TP-sharded DSpark draft (`DSparkLossless.ids_agree`; never under
+  PCP/SP), and each request's next id (the next forward's
+  ids, the drafter's anchor) is gathered from those ids (rank 0's where
+  broadcast).
 - **The deferrable status wait.** An attention builder may say a step consumes
   the previous verify's verdict on the device rather than its host-side status
   (`AttentionMetadataBuilder.consumes_device_verdict`, asked once a step in
@@ -237,7 +240,7 @@ A worker sends on its three output channels from its main thread (`PushSender`, 
 
 **Data-parallel variant** (`DPEngineCoreProc`):
 
-When `data_parallel_size > 1`, each EngineCore process is a `DPEngineCoreProc` that synchronizes with other DP ranks via `torch.distributed.all_reduce` on a Gloo process group. The `busy_loop()` override ensures all DP ranks stay in lockstep: a rank with no request runs a step with none (`dummy_execution()`) in the group's phase, to keep NCCL collectives synchronized.
+When `data_parallel_size > 1` (and not `--enable-dwdp`, whose engines each step on their own as a plain `EngineCore`), each EngineCore process is a `DPEngineCoreProc` that synchronizes with other DP ranks via `torch.distributed.all_reduce` on a Gloo process group. The `busy_loop()` override ensures all DP ranks stay in lockstep: a rank with no request runs a step with none (`dummy_execution()`) in the group's phase, to keep NCCL collectives synchronized.
 
 ### Collective worker RPC
 
@@ -318,6 +321,27 @@ every rank refused before writing, or that never reached a rank, leaves the
 fence and the prefix cache as they were when the sync began. Weights a sleep
 discards are not whole either: the engine stays fenced until a sync that
 rewrites every parameter.
+
+The runners also report which resources sleep can free. Before preemption,
+each engine rejects a release during a weight sync or one that would free KV
+storage held by a connector or a builder such as DeepSeek-V4.1. Level 2 checks
+all stages and replicas before sending the joint release. If any would discard
+weights it cannot reload, neither resource is released. Resident sleep keeps
+the allocations and invalidates cached prefixes. It resets the shared KV
+buffer and DeepSeek-V4 pools in place. The DeepSeek-V4.1 backend retains
+its arena and initializes slots as they are reused.
+
+Requests wait for the resources to return, for every pipeline stage to confirm
+wake and for any required full weight reload to commit. A lost release reply
+requires a reload only if weights might have been discarded. If the workers
+agree that restoration failed, they drop rebuilt pools and retain their sizes
+for retry. During token graph capture, the ranks use the minimum free memory
+across their data, tensor and prefill context parallel groups to decide which
+buckets fit. Restart the engine if a pipeline wake misses a stage or its
+workers, the distributed vote fails or distributed graph recapture fails.
+A single worker can discard partial recordings, reset the cache and continue eagerly
+after an ordinary capture error. If host-to-device publication failed or
+remains unfinished, even eager execution requires an engine restart.
 
 An RDMA stream is decided by the runners. Each waits for every broadcast for
 at most its weight group's ``timeout_s``, and the group is built to abort its

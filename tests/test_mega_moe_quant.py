@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """ATOM_MEGA_MOE_QUANT: which activation x weight format the MegaMoE method
-builds its MegaMoEV2 instances and asks AITER's fused-route query for.
+builds its MegaMoEV2 instances for.
 
 `atom.model_ops.moe` is imported against the stand-in AITER, so Pre Checkin
 (no AITER) runs this file. The MegaMoE module the method imports at call time
@@ -27,20 +27,13 @@ MEGA_MODULE = "atom.model_ops.fused_moe.flydsl_mega_experts"
 @pytest.fixture
 def mega(monkeypatch):
     """A stand-in MegaMoE module recording each call's ``quant``."""
-    calls = SimpleNamespace(route=[], built=[])
+    calls = SimpleNamespace(built=[])
     fake = ModuleType(MEGA_MODULE)
-
-    def mega_builds_fused_route(**kwargs):
-        calls.route.append(kwargs["quant"])
-        return True
 
     class MegaFusedExperts:
         def __init__(self, layer, **kwargs):
             calls.built.append(kwargs["quant"])
 
-    fake.mega_builds_fused_route = mega_builds_fused_route
-    fake.mega_swiglu_limit = lambda layer: 0.0
-    fake.mega_act = lambda layer: "silu"
     fake.MegaFusedExperts = MegaFusedExperts
     monkeypatch.setitem(sys.modules, MEGA_MODULE, fake)
     monkeypatch.delenv("ATOM_MEGA_MOE_QUANT", raising=False)
@@ -57,32 +50,25 @@ def _method():
     return method
 
 
-def _build_and_query(calls):
-    """Build the instances and ask the shared-stream question once."""
+def _build(calls):
+    """Build the instances."""
     _method().init_prepare_finalize(SimpleNamespace())
-    moe = SimpleNamespace(ep_size=8, num_experts=384, experts_per_token=6)
-    Method.shared_stream_allowed(moe, SimpleNamespace(), model_dim=64, inter_dim=32)
-    return calls.built, calls.route
+    return calls.built
 
 
 def test_default_builds_a8w4(mega):
     assert Method.mega_quant() == "a8w4"
-    assert _build_and_query(mega) == (["a8w4"], ["a8w4"])
+    assert _build(mega) == ["a8w4"]
 
 
 @pytest.mark.parametrize(
     "raw, quant",
     [("auto", "a8w4"), ("a8w4", "a8w4"), ("a4w4", "a4w4"), (" A4W4 ", "a4w4")],
 )
-def test_env_selects_the_quant_of_every_instance_and_route_query(
-    monkeypatch, mega, raw, quant
-):
+def test_env_selects_the_quant_of_every_instance(monkeypatch, mega, raw, quant):
     monkeypatch.setenv("ATOM_MEGA_MOE_QUANT", raw)
     assert Method.mega_quant() == quant
-    # The instances and AITER's fused-route query see the same format: a
-    # mismatch would hold the shared expert off the stream for a layout the
-    # instances do not run (or run it concurrently next to a fused kernel).
-    assert _build_and_query(mega) == ([quant], [quant])
+    assert _build(mega) == [quant]
 
 
 @pytest.mark.parametrize("raw", ["fp4", "a16w4", "a4w8"])
@@ -142,9 +128,9 @@ def test_draft_layer_still_rejects_an_unknown_quant(monkeypatch, raw):
         Method.mega_quant(_moe("fp8_e4m3", is_draft=True))
 
 
-def test_draft_and_target_instances_and_route_queries_differ(monkeypatch, mega):
-    """Under a4w4 the target's instances and AITER route query are a4w4 and
-    the draft's a8w4, each layer asking with its own config."""
+def test_draft_and_target_instances_differ(monkeypatch, mega):
+    """Under a4w4 the target's instances are a4w4 and the draft's a8w4, each
+    layer building with its own config."""
     monkeypatch.setenv("ATOM_MEGA_MOE_QUANT", "a4w4")
     for is_draft in (False, True):
         method = _method()
@@ -152,16 +138,9 @@ def test_draft_and_target_instances_and_route_queries_differ(monkeypatch, mega):
             max_num_tokens=256,
             checkpoint_a_quant_dtype="fp8_e4m3",
             is_draft=is_draft,
-            ep_size=8,
-            num_experts=256,
-            experts_per_token=6,
         )
         method.init_prepare_finalize(SimpleNamespace())
-        Method.shared_stream_allowed(
-            method.moe, SimpleNamespace(), model_dim=64, inter_dim=32
-        )
     assert mega.built == ["a4w4", "a8w4"]
-    assert mega.route == ["a4w4", "a8w4"]
 
 
 def test_draft_keep_is_logged_once(monkeypatch):

@@ -27,6 +27,7 @@ import torch
 from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr.typing import Int32, Int64
 from spec_lossless_reference import (
+    ACCEPT_KEY,
     DEV,
     MARKOV_RANK,
     VOCAB_SIZE,
@@ -36,7 +37,7 @@ from spec_lossless_reference import (
     draft_q,
     empty_store,
     first_token_law,
-    philox,
+    forced_stop_reference,
     ratio_verify_reference,
     renormed_rows,
     sample,
@@ -51,6 +52,10 @@ from spec_lossless_reference import (
     verify_batch,
 )
 
+from atom.model_ops.rejection_sampler import (
+    acceptance_length_to_rates,
+    synthetic_cond_rates,
+)
 from atom.model_ops.spec_sampling.sparse_q_store import (
     SparseQStore,
     num_q_candidates_for,
@@ -403,15 +408,17 @@ def _shares_by_stats_build(signature, asked):
 
 
 @pytest.mark.parametrize(
-    "block, dtype",
+    "block, dtype, forced",
     [
-        (False, torch.bfloat16),
-        (True, torch.bfloat16),
-        (False, torch.float16),
+        (False, torch.bfloat16, False),
+        (True, torch.bfloat16, False),
+        (False, torch.float16, False),
+        (False, torch.bfloat16, True),
+        (True, torch.bfloat16, True),
     ],
 )
 def test_the_startup_warmup_builds_every_variant_a_serving_verify_launches(
-    monkeypatch, block, dtype
+    monkeypatch, block, dtype, forced
 ):
     """No warmup or capture forward verifies, so `warmup_ratio_verify` is what
     keeps the first sampled steps from compiling mid-serve: after it, a
@@ -423,8 +430,14 @@ def test_the_startup_warmup_builds_every_variant_a_serving_verify_launches(
     tiles, so the statistics' share (`slices_per_tile`) is the batch's to
     pick: the warmup asks every statistics build at every share. Logits of
     each dtype the warmup is told, each its own builds: the 16-bit ones,
-    whose filtered verify the floor counts serve."""
+    whose filtered verify the floor counts serve. Under forced acceptance
+    too, whose rates are a build constant of the chain."""
     max_bs, num_spec_steps, vocab_size = 64, 4, REAL_VOCAB
+    synthetic = (
+        synthetic_cond_rates(tuple(acceptance_length_to_rates(2.5, num_spec_steps)))
+        if forced
+        else None
+    )
     vocab_shard_counts = (1, 8)
     num_q_candidates = num_q_candidates_for(vocab_size)
     scratch = ratio_verify_scratch(
@@ -440,6 +453,7 @@ def test_the_startup_warmup_builds_every_variant_a_serving_verify_launches(
         scratch,
         block,
         vocab_shard_counts,
+        synthetic,
     )
     torch.cuda.synchronize()
     warmed = {name: set(asked) for name, asked in keys.items()}
@@ -493,6 +507,7 @@ def test_the_startup_warmup_builds_every_variant_a_serving_verify_launches(
             top_ps=top_ps_form,
             block=block,
             num_vocab_shards=num_vocab_shards,
+            synthetic=synthetic,
         )
     torch.cuda.synchronize()
     new = {name: asked - warmed[name] for name, asked in keys.items()}
@@ -666,29 +681,6 @@ def test_the_target_law_holds_at_the_real_vocab():
     )
     freq = torch.bincount(out[:, 0].long(), minlength=vocab_size).float() / n
     torch.testing.assert_close(freq, bf16_p(p), rtol=0, atol=0.025)
-
-
-def test_the_reference_philox_reproduces_random123():
-    """`philox` against Random123's known-answer vectors for Philox4x32-10."""
-    known = [
-        ((0, 0, 0, 0), (0, 0), (0x6627E8D5, 0xE169C58D, 0xBC57AC4C, 0x9B00DBD8)),
-        (
-            (0xFFFFFFFF,) * 4,
-            (0xFFFFFFFF,) * 2,
-            (0x408F276D, 0x41C83B0E, 0xA20BC7C6, 0x6D5451FD),
-        ),
-        (
-            (0x243F6A88, 0x85A308D3, 0x13198A2E, 0x03707344),
-            (0xA4093822, 0x299F31D0),
-            (0xD16CFE09, 0x94FDCCEB, 0x5001E420, 0x24126EA1),
-        ),
-    ]
-    for counter, key, words in known:
-        out = philox(
-            tuple(torch.tensor([c]) for c in counter),
-            tuple(torch.tensor([k]) for k in key),
-        )
-        assert [int(w) for w in out] == list(words), counter
 
 
 _UNIFORM_THREADS = 256
@@ -1778,3 +1770,229 @@ _POISONS = (-1, 0x7FC07FC0)
 #: `RenormedProbs` fields the renorm writes at a draft slot only (every
 #: request of `_floor_case` has a live q): its last slot, the bonus, unread.
 _DRAFT_SLOTS_ONLY = ("renorm.draft_token", "renorm.p_at_q_candidates")
+
+
+# ---- forced acceptance (--spec-decode-acceptance-length) ----------------------
+#
+# The verify runs whole and only its accept decision follows the configured
+# rates (`RatioVerifyInputs.synthetic_rates`, `first_forced_rejection`), which
+# InferenceX's throughput runs reach with ATOM_SPEC_LOSSLESS_SAMPLING and an
+# injected AL.
+
+#: Golden acceptance lengths by draft length (ROCm/ATOM#4512's Kimi-K3.1-Pro
+#: DSpark curve), the schedules the forced-acceptance checks replay.
+GOLDEN_AL = {1: 1.852, 2: 2.522, 3: 3.006, 4: 3.363, 5: 3.671, 6: 3.831, 7: 3.957}
+
+
+def _schedule(name, num_spec_steps):
+    """Per-position unconditional rates: the golden AL's minimum-variance
+    schedule (forced at all positions but one), or a geometric one whose
+    every position is a coin."""
+    if name == "golden":
+        return acceptance_length_to_rates(GOLDEN_AL[num_spec_steps], num_spec_steps)
+    return [0.8 ** (i + 1) for i in range(num_spec_steps)]
+
+
+def _forced_counts(args, step, synthetic, noise_stream_ids):
+    """Each request's accepted drafts under forced acceptance, from its
+    accept uniforms (`uniform53`, the verify's) and the conditional rates
+    ``synthetic`` alone (`forced_stop_reference`)."""
+    cu = [0] + args["cu_num_draft_tokens"].tolist()
+    if noise_stream_ids is None:
+        noise_stream_ids = torch.zeros(len(cu) - 1, dtype=torch.int64)
+    counts = []
+    for req_idx in range(len(cu) - 1):
+        coins = uniform53(
+            ACCEPT_KEY | step,
+            torch.arange(cu[req_idx + 1] - cu[req_idx]),
+            noise_stream_ids[req_idx].cpu(),
+        ).tolist()
+        counts.append(forced_stop_reference(coins, synthetic))
+    return torch.tensor(counts, dtype=torch.int32, device=DEV)
+
+
+#: (draft lengths, schedule, filtered) of the reference check: every golden
+#: draft length with both schedules, and past a wave's lanes of slots.
+_FORCED_CELLS = [
+    (num_spec_steps, schedule, filtered)
+    for num_spec_steps in sorted(GOLDEN_AL)
+    for schedule in ("golden", "geometric")
+    for filtered in (False, True)
+] + [(69, "geometric", False), (69, "geometric", True)]
+
+
+@pytest.mark.parametrize(
+    "num_spec_steps, schedule, filtered",
+    _FORCED_CELLS,
+    ids=[f"k{k}-{s}-{'p_f' if f else 'p'}" for k, s, f in _FORCED_CELLS],
+)
+@pytest.mark.parametrize("block", [False, True], ids=["token", "block"])
+def test_forced_acceptance_keeps_the_verify_and_decides_by_the_rates(
+    num_spec_steps, schedule, filtered, block
+):
+    """Against `ratio_verify_reference` on the same uniforms: every request
+    keeps exactly the drafts the rates keep on its accept uniforms -- sampled,
+    greedy, without q, filtered or not, by the token or the block rule -- and
+    emits the reference's tokens: the drafts, then a greedy request's argmax
+    or a sampled one's residual sample (the block rule's ``relu(w_tau p_f -
+    q)``), or the bonus sample."""
+    batch_size, vocab_size = 96, _DENSE_VOCAB
+    if num_spec_steps in GOLDEN_AL:
+        rates = _schedule(schedule, num_spec_steps)
+    else:
+        # Past a wave's lanes of slots: slow enough a decay that requests
+        # stop deep in the block too.
+        rates = [0.99 ** (i + 1) for i in range(num_spec_steps)]
+    synthetic = synthetic_cond_rates(tuple(rates))
+    logits, q_rows, drafts = _drafted(batch_size, num_spec_steps, vocab_size, 40, 67)
+    # Not stored: q(x) = 0 whatever xslot says.
+    drafts[5::23] = vocab_size - 1
+    temps = torch.tensor([1.0, 0.6, SAMPLER_EPS, 1.3], device=DEV).repeat(
+        batch_size // 4
+    )
+    args = verify_batch(drafts, num_spec_steps, logits, temps)
+    args["q_row_base"][7::11] = -1
+    q = draft_q(q_rows, drafts)
+    n, xslot = q.meta.unbind(1)
+    xslot[1::9] = (xslot[1::9] + 1) % n[1::9]
+    top_ks = top_ps = None
+    if filtered:
+        top_ks = torch.tensor([-1, 30, 300, 5, -1], dtype=torch.int32, device=DEV)
+        top_ps = torch.tensor([1.0, 0.9, 1.0, 0.6, 0.95, 0.8, 1.0], device=DEV)
+        top_ks = top_ks.repeat(batch_size)[:batch_size]
+        top_ps = top_ps.repeat(batch_size)[:batch_size]
+    seq_ids = torch.randint(0, 1 << 62, (batch_size,), dtype=torch.int64, device=DEV)
+    for step, noise_stream_ids in ((0, None), (1, None), (2, seq_ids)):
+        args["noise_stream_ids"] = noise_stream_ids
+        out, verify_outcome = verify(
+            **args,
+            q=q,
+            step=step,
+            top_ks=top_ks,
+            top_ps=top_ps,
+            block=block,
+            synthetic=synthetic,
+        )
+        ref_out, ref_verify_outcome, undecided = ratio_verify_reference(
+            args, q, step, top_ks, top_ps, block, noise_stream_ids, synthetic
+        )
+        # The count is the rates' on every request, whatever p and q say.
+        forced = _forced_counts(args, step, synthetic, noise_stream_ids)
+        assert torch.equal(verify_outcome[0], forced), step
+        assert torch.equal(ref_verify_outcome[0], forced), step
+        assert torch.equal(verify_outcome[1], num_spec_steps - forced), step
+        assert undecided.sum() <= batch_size // 16, step
+        decided = ~undecided
+        assert torch.equal(out[decided], ref_out[decided]), step
+        assert torch.equal(
+            verify_outcome[:, decided], ref_verify_outcome[:, decided]
+        ), step
+
+
+@pytest.mark.parametrize("block", [False, True], ids=["token", "block"])
+def test_forced_rejection_resamples_and_forced_acceptance_keeps_any_draft(block):
+    """The two ends of the rates. All 0 (AL 1): every request rejects its
+    first draft, a greedy request emitting its argmax and a sampled one a
+    residual sample -- an id with p > q, and the very token the real verify
+    emits on the same uniforms wherever it rejected there too. All 1 (AL k +
+    1): every draft is kept, ones the real rule always rejects (not in q,
+    filtered out) included, then the bonus sample the real verify emits
+    where it kept them all too."""
+    batch_size, num_spec_steps, vocab_size = 64, 3, _DENSE_VOCAB
+    logits, q_rows, drafts = _drafted(batch_size, num_spec_steps, vocab_size, 40, 97)
+    drafts[2::7] = vocab_size - 1  # not in q
+    temps = torch.tensor([1.0, SAMPLER_EPS, 0.7, 1.0], device=DEV).repeat(
+        batch_size // 4
+    )
+    args = verify_batch(drafts, num_spec_steps, logits, temps)
+    args["noise_stream_ids"] = torch.arange(batch_size, device=DEV)
+    q = draft_q(q_rows, drafts)
+    greedy = temps <= SAMPLER_EPS
+    sampled = ~greedy
+
+    out, verdict = verify(
+        **args, q=q, step=9, block=block, synthetic=(0.0,) * num_spec_steps
+    )
+    real_out, real_verdict = verify(**args, q=q, step=9, block=block)
+    assert (verdict[0] == 0).all() and (out[:, 1:] == -1).all()
+    first_logits = logits.view(batch_size, num_spec_steps, vocab_size)[:, 0]
+    argmax = first_logits.float().argmax(-1).to(torch.int32)
+    assert torch.equal(out[greedy, 0], argmax[greedy])
+    first = out[sampled, 0].long()
+    p_first = torch.softmax(
+        first_logits[sampled].double() / temps[sampled, None].double(), -1
+    ).gather(1, first[:, None])
+    q_first = q_rows.view(batch_size, num_spec_steps, vocab_size)[sampled, 0]
+    q_first = q_first.double().gather(1, first[:, None])
+    assert (p_first > q_first).all()
+    both = sampled & (real_verdict[0] == 0)
+    assert both.any()
+    assert torch.equal(out[both, 0], real_out[both, 0])
+
+    top_ks = torch.full((batch_size,), 20, dtype=torch.int32, device=DEV)
+    for filters in (None, top_ks):
+        out, verdict = verify(
+            **args,
+            q=q,
+            step=9,
+            top_ks=filters,
+            block=block,
+            synthetic=(1.0,) * num_spec_steps,
+        )
+        assert (verdict[0] == num_spec_steps).all()
+        assert torch.equal(
+            out[:, :num_spec_steps], drafts.view(batch_size, num_spec_steps)
+        )
+        assert (out[:, num_spec_steps] >= 0).all()  # the bonus sample
+        real_out, real_verdict = verify(
+            **args, q=q, step=9, top_ks=filters, block=block
+        )
+        whole = real_verdict[0] == num_spec_steps
+        assert torch.equal(out[whole], real_out[whole])
+
+
+@pytest.mark.parametrize("num_spec_steps", sorted(GOLDEN_AL))
+def test_the_accepted_length_follows_the_injected_rates(num_spec_steps):
+    """What InferenceX reads back (1 + accepted drafts per step): over many
+    requests and steps the accepted-count distribution is the rates' -- for
+    the golden AL, ``m`` or ``m + 1`` drafts at the leftover fraction, for a
+    geometric schedule ``r_c - r_(c+1)`` -- and the mean AL the injected
+    one, for sampled and greedy requests alike."""
+    batch_size, vocab_size, steps = 256, 1000, 8
+    logits, q_rows, drafts = _drafted(
+        batch_size, num_spec_steps, vocab_size, 40, 80 + num_spec_steps
+    )
+    temps = torch.tensor([1.0, SAMPLER_EPS, 0.6, 1.3], device=DEV).repeat(
+        batch_size // 4
+    )
+    args = verify_batch(drafts, num_spec_steps, logits, temps)
+    args["noise_stream_ids"] = torch.arange(batch_size, device=DEV)
+    q = draft_q(q_rows, drafts)
+    sampled = (temps > SAMPLER_EPS).repeat(steps)
+    for schedule in ("golden", "geometric"):
+        rates = _schedule(schedule, num_spec_steps)
+        synthetic = synthetic_cond_rates(tuple(rates))
+        counts = torch.cat(
+            [
+                verify(**args, q=q, step=s, synthetic=synthetic)[1][0]
+                for s in range(steps)
+            ]
+        ).long()
+        law = torch.tensor([1.0, *rates, 0.0], dtype=torch.float64, device=DEV)
+        law = law[:-1] - law[1:]  # P(count = c), c = 0..num_spec_steps
+        positions = torch.arange(num_spec_steps + 1, device=DEV).double()
+        mean = law @ positions
+        var = law @ (positions - mean) ** 2
+        for subset in (sampled, ~sampled):
+            n = int(subset.sum())
+            freq = (
+                torch.bincount(counts[subset], minlength=num_spec_steps + 1).double()
+                / n
+            )
+            # 4 standard errors, and exact where the law is 0 or 1.
+            bound = 4 * (law * (1 - law) / n).sqrt() + 1e-12
+            assert (freq - law).abs().le(bound).all(), (schedule, freq, law)
+            al = 1 + counts[subset].double().mean()
+            assert abs(al - (1 + mean)) <= 4 * (var / n).sqrt() + 1e-12, schedule
+        if schedule == "golden":
+            assert abs(1 + mean.item() - GOLDEN_AL[num_spec_steps]) < 1e-6

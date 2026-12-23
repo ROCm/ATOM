@@ -90,7 +90,10 @@ Key entry points:
   `top_p_candidates`, sorted by the wave bitonic networks of
   `atom/mono/device/bitonic.py`; past them hi's two-level scan, `top_p_scan`;
   the slices both read, `top_p_logits`); forced
-  acceptance admits every request greedy (`LLMEngine`); an attention builder may
+  acceptance admits every request greedy where the draft is greedy
+  (`LLMEngine`, `SpeculativeConfig.synthetic_forces_greedy`; a lossless
+  DSpark draft keeps each request's sampling and the whole ratio verify, only
+  its accept decision forced); an attention builder may
   say a step consumes the previous verdict on the device
   (`AttentionMetadataBuilder.consumes_device_verdict`: the runner then takes
   the speculative status after the target's launch) or stages the step before
@@ -165,7 +168,8 @@ Key entry points:
   `local_step`, the NUMA probe -- are not gated, nothing in them can spill; a
   build key's verdict `code_objects.gate_refusal(key)`, taken by
   `StepKernels`, which also gates the mono LM head as a drafted model's
-  verify head and V4.1's launches beside the layers: a kernel refused on any
+  verify head and V4.1's launches beside the layers; the prebuilt gfx1250
+  step objects are held to the same rule when they load: a kernel refused on any
   rank sends its whole step to the original path, nothing rebuilt or left
   out; `code_objects.compile_gated` in GLM-5.2's op), check-mode
   comparison (`compare`), the dual-copy scratch's calibration (`numa`: which
@@ -240,12 +244,7 @@ Key entry points:
   tagged with the verify launch count so nothing zeroes its own peer buffer
   between launches; `head` binds it as V4.1's head and, for any drafted model
   whose head is a `ParallelLMHead` (`ModelRunner._bind_verify_head`,
-  `bind_verify_head`), in front of ATOM's Triton picks. On gfx1250, V4.1's whole DSpark decode step is one
-  persistent FlyDSL kernel a rank (`deepseek_v41/mono/gfx1250/`: a target launch
-  through sampling and verification, then a draft launch), which ModelRunner
-  is offered through `atom/mono/runtime/step_override.py`; it reads the
-  production MoE's experts in place, and `tests/test_deepseek_v41_gfx1250.py`
-  is its CPU test. Kimi-K3 runs K1 (the attention seam through
+  `bind_verify_head`), in front of ATOM's Triton picks. Kimi-K3 runs K1 (the attention seam through
   the KDA recurrence) and K2 (`o_proj` + the latent MoE) on its KDA layers, on
   a plain decode or a uniform speculative verify of at most 64 rows (16-row
   token groups past 16), with or without ReplaySSM. The MLA layers keep
@@ -272,8 +271,8 @@ Key entry points:
   `kernels/geometry_config.py` hold its launch geometry and its own `LayerConfig`.
   What is NOT GLM-5.2's sits in `atom/mono/`: the storage vocabulary and host-side
   weight preparation in `mono/weights/` (`config` the enum vocabulary and
-  `LayerConfig`, `formats` MX conversion, `packing`, `layer` the `LayerWeights`
-  ABI), ATOM's MXFP4 index arithmetic in `plan/tiles.py`, and the HIP IPC wrapper
+  `LayerConfig`, `formats` MX conversion, `mx` the group-32 MXFP8 codec,
+  `packing`, `layer` the `LayerWeights` ABI), ATOM's MXFP4 index arithmetic in `plan/tiles.py`, and the HIP IPC wrapper
   in `runtime/hip_ipc.py`. `runtime/peer_memory.py` now holds BOTH peer-buffer
   implementations side by side — `PeerBuffer` (aiter's heap) and
   `SymmetricPeerBuffer` (HIP directly, GLM-5.2's) — because they are different
@@ -300,6 +299,12 @@ Key entry points:
   `hi_compose.py` / `hi_dispatch.py`, its verify head (`HiVerifyHead`: the
   in-graph verify, `round/post_verify.py`) and its decode round in
   `round/` (`HiRound`)
+- DeepSeek-V4.1 gfx1250 single-launch step: the prebuilt code objects in
+  `deepseek_v41/mono/gfx1250/prebuilt/`, loaded by
+  `atom/mono/runtime/prebuilt_co.py` and offered to `ModelRunner` through
+  `atom/mono/runtime/step_override.py`; CPU test `tests/mono/test_gfx1250_mono.py`.
+  The deployment gate holds every object the step loads (target, draft and
+  preparation) to addressing no scratch (`elf_refusal`)
 - Diffusion: `atom/diffusion/` — framework at the top level (`pipeline.py`,
   `attention.py`, `ulysses.py`), engine in `engine/`, server in `entrypoints/`,
   and one package per model in `models/<family>/`. Extras: `pip install -e ".[diffusion]"`

@@ -39,6 +39,12 @@ _MULTIMODAL_ARCH_TO_INPUT_BUILDER: dict[str, str] = {
     ),
 }
 
+# Architectures whose processor composites transparency itself (Kimi-K3, over
+# a chessboard after its own resize). Every other builder is handed images in
+# RGB through `over_white`, scaled ones before they are scaled: its processor
+# would drop the alpha.
+_MULTIMODAL_ARCH_KEEPS_ALPHA = frozenset({"KimiK3ForConditionalGeneration"})
+
 # Architectures whose checkpoint ships its own processor rather than one
 # `AutoProcessor` can build. Selected before that fallback, so a model listed
 # here never reaches it.
@@ -63,6 +69,12 @@ def get_native_multimodal_processor(atom_config, tokenizer, encoder):
     return (
         None if factory is None else _resolve(factory)(atom_config, tokenizer, encoder)
     )
+
+
+def keeps_alpha(atom_config: Config) -> bool:
+    """Whether the input builder is handed images with their alpha."""
+    architectures = atom_config.hf_config.architectures or []
+    return bool(architectures) and architectures[0] in _MULTIMODAL_ARCH_KEEPS_ALPHA
 
 
 def get_multimodal_input_builder(

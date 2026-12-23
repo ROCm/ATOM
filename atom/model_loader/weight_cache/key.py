@@ -92,6 +92,8 @@ _ENV_VARS = (
     # Whether loading realigns a fused norm's quantization to the layer after.
     "ATOM_ENABLE_ALLREDUCE_RMSNORM_FUSION",
     "ATOM_LLAMA_ENABLE_AITER_TRITON_FUSED_RMSNORM_QUANT",
+    # Whether loading gives a Qwen3.8 hyper-connection its MFMA mix record.
+    "ATOM_QWEN4_EXP_HC_MFMA",
     # Read by the MoE method online quantization swaps in while loading.
     "AITER_FLYDSL_USE_HERD",
     "ATOM_MORI_FP4_DISPATCH",
