@@ -98,8 +98,9 @@ class SupersedePolicy:
         """A store for `seq` at `h`, `pos` tokens in, was queued: it is the
         prompt-end anchor if filed where `seq` files that anchor, the forward's
         grid position (`BlockManager.midstep_anchor`) or, without a midstep
-        plan, `checkpoint_end_pos`."""
-        if pos > 0 and pos == (seq.midstep_anchor_pos or seq.checkpoint_end_pos):
+        plan, `checkpoint_end_pos`. A kept position is at least one hash block
+        (`BlockManager.checkpointers_at`), so `pos` is never 0 here."""
+        if pos == (seq.midstep_anchor_pos or seq.checkpoint_end_pos):
             self._anchor_hash[seq] = h
 
     def on_store_begun(self, seq, h: int) -> None:

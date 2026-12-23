@@ -1417,7 +1417,7 @@ class PagedStateCheckpointCoordinator:
             policy.on_queued(seq, h, boundary_blocks * policy.block_size)
 
     def checkpoint_when_scheduled(
-        self, seq: Sequence, h: int, boundary_blocks: int = 0
+        self, seq: Sequence, h: int, boundary_blocks: int
     ) -> None:
         """File a boundary whose forward is in the batch being built.
 

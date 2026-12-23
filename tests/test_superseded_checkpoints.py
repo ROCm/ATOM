@@ -191,6 +191,22 @@ def test_a_rung_past_its_own_anchor_keeps_that_anchor():
     assert c.store.contains(11) and c.store.contains(13)
 
 
+def test_a_refused_anchor_store_still_keeps_that_anchor():
+    """B's anchor hash is already stored (A's), so B's own store of it never
+    begins; B resumes from A's image all the same, and a rung of B past it
+    must keep it."""
+    c = coordinator()
+    chain = [10, 11, 12, 13]
+    drop_superseded(c, lambda s: chain)
+    land(c, seq(5), 11)  # A's anchor
+    b = seq(6)
+    queue(c, b, 11)  # B's anchor at the same hash: refused
+    assert c.take_checkpoint_ops()[0] == ()
+    c.complete_previous_batch()
+    land(c, b, 13)  # a rung of B past its anchor
+    assert c.store.contains(11) and c.store.contains(13)
+
+
 def test_a_rung_past_a_snapped_midstep_anchor_keeps_that_anchor():
     """A midstep anchor is filed where the forward's grid snapped it (block 2,
     hash 11), not at the unsnapped `checkpoint_end_pos` (block 3, hash 12): a
