@@ -44,6 +44,10 @@ logger = logging.getLogger("atom")
 DIFFUSION_ATTENTION_BACKEND_ENV = "ATOM_DIFFUSION_ATTN_BACKEND"
 # prometheus_client's multiprocess storage, read when it is imported.
 _METRICS_DIR_ENV = "PROMETHEUS_MULTIPROC_DIR"
+# ROCr reads both switches on GPU initialization. Disabling userptr alone
+# can select paged SVM on ROCm 10, whose mappings lack a BO for AQL queue pointers.
+_HOST_USERPTR_ENV = "HSA_USERPTR_FOR_PAGED_MEM"
+_HOST_SVM_ENV = "HSA_SVM_FOR_PAGED_MEM"
 # Whether ROCr takes the driver's recommended SDMA engine for a GPU-to-GPU
 # copy, read once, as a process opens the GPU (``gpu_worker_env``).
 _SDMA_ENGINE_ENV = "HSA_ENABLE_SDMA_RECOMMENDED_ENG"
@@ -148,14 +152,23 @@ def gpu_worker_env(*, dwdp: bool = False) -> dict[str, str]:
     ``scoped_env`` around its spawn: values its interpreter reads as it
     starts -- AITER opens the GPU on import, before the worker's own setup
     (``setup_model_runner_process``, ``setup_diffusion_worker_process``):
-    ``pageable_copy_env``, and under DWDP the SDMA engine choice below.
+    ``pageable_copy_env``, the two ROCr switches that select driver-owned GTT
+    for pinned allocations, and under DWDP the SDMA engine choice below.
+
+    GTT avoids queue eviction when the kernel migrates process pages and
+    lets Engram share a node's DP table through ROCr IPC. Each host memory
+    switch defaults to ``0`` unless the launcher sets it.
 
     Under DWDP (``dwdp``), ``HSA_ENABLE_SDMA_RECOMMENDED_ENG=0`` unless the
     launcher set it: with the driver's per-pair recommended engine, a GPU
     pulling experts from several peers can put two of the pulls on one SDMA
     engine; ROCr's own round-robin spreads them. Only GPU-to-GPU copies are
     affected."""
-    env = pageable_copy_env()
+    env = {
+        **pageable_copy_env(),
+        _HOST_USERPTR_ENV: os.environ.get(_HOST_USERPTR_ENV, "0"),
+        _HOST_SVM_ENV: os.environ.get(_HOST_SVM_ENV, "0"),
+    }
     if dwdp:
         env[_SDMA_ENGINE_ENV] = os.environ.get(_SDMA_ENGINE_ENV, "0")
     return env
