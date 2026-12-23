@@ -82,6 +82,17 @@ class PPEngineCoreProc(EngineCore):
         # Over the IPC boundary the last stage collects a batch's sampled ids
         # after launching the next forward (`_downstream_busy_loop`).
         self.pp_last_async_out = self.is_last and ipc
+        # ATOM_PP_RUNNER_REPORTS over the IPC boundary (one rank a stage): the
+        # last stage's runner sends its completions itself (`start_pp_reporting`),
+        # and a later stage's runner pushes the stage's KV status
+        # (`start_pp_kv_push`); this loop then only launches forwards.
+        runner_reports = ipc and envs.ATOM_PP_RUNNER_REPORTS
+        self.pp_runner_reports = self.is_last and runner_reports
+        self.pp_kv_push = (
+            not self.is_head
+            and runner_reports
+            and bool(getattr(pc, "pp_kv_status_addr", ""))
+        )
         super().__init__(config, input_address, output_address)
         self.pp_transport = PPStageTransport(
             self.pp_rank,
@@ -89,6 +100,7 @@ class PPEngineCoreProc(EngineCore):
             pc.pp_meta_addrs,
             pc.pp_token_addr,
             kv_status_addr=getattr(pc, "pp_kv_status_addr", ""),
+            sends_completions=not self.pp_runner_reports,
         )
         self._in_flight: deque = deque()
         self._lean_head = self.is_head and envs.ATOM_PP_HEAD_LEAN_LOOP
@@ -579,9 +591,15 @@ class PPEngineCoreProc(EngineCore):
         next_metrics_push = 0.0
         # (batch, forward output) not reported yet, oldest first: over the IPC
         # boundary the last stage reports a batch after launching the next one.
-        async_last = getattr(self, "pp_last_async_out", False)
-        if async_last:
+        runner_reports = getattr(self, "pp_runner_reports", False)
+        async_last = getattr(self, "pp_last_async_out", False) and not runner_reports
+        if runner_reports:
+            self.runner_mgr.call_func("start_pp_reporting", wait_out=True)
+        elif async_last:
             self.runner_mgr.call_func("set_pp_async_out", wait_out=True)
+        kv_push = self.kv_transfer_enabled and getattr(self, "pp_kv_push", False)
+        if kv_push:
+            self.runner_mgr.call_func("start_pp_kv_push", wait_out=True)
         unreported: deque = deque()
         try:
             while True:
@@ -631,10 +649,12 @@ class PPEngineCoreProc(EngineCore):
 
                 fwd_out = self.runner_mgr.call_func("forward", batch, wait_out=True)
 
-                if self.kv_transfer_enabled:
+                if self.kv_transfer_enabled and not kv_push:
                     self._poll_and_send_kv_status()
 
-                if async_last:
+                if runner_reports:
+                    pass  # the runner queued this batch's completion itself
+                elif async_last:
                     # Older batches first (FIFO), now that this one is launched.
                     self._report_last_stage(unreported)
                     unreported.append((batch, fwd_out))
@@ -649,6 +669,8 @@ class PPEngineCoreProc(EngineCore):
             try:
                 if unreported:
                     self._report_last_stage(unreported)
+                if runner_reports:
+                    self.runner_mgr.call_func("pp_drain_outputs", wait_out=True)
             except Exception:
                 logger.exception("last-stage completions during shutdown failed")
             # One last report so the head's exit drain can still reach its
@@ -679,7 +701,8 @@ class PPEngineCoreProc(EngineCore):
                 self.pp_transport.send_completion(batch.req_ids)
 
     def _poll_and_send_kv_status(self):
-        """Downstream: collect TP-aggregated KV status and send to head."""
+        """Downstream: collect TP-aggregated KV status and send to head; where
+        the runner pushes it (`pp_kv_push`), the poll has it push."""
         kvoutput = self.runner_mgr.call_func_with_aggregation("async_proc_aggregation")
         if kvoutput is not None and not kvoutput.is_empty():
             self.pp_transport.send_kv_status(kvoutput)

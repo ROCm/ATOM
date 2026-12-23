@@ -1941,6 +1941,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PP_HEAD_SWITCH_INTERVAL": lambda: _finite_float_env(
         "ATOM_PP_HEAD_SWITCH_INTERVAL", 0.0, allow_zero=True
     ),
+    # Over the PP IPC boundary: the last stage's runner sends its completions
+    # from a thread and later stages' runners push their KV status. Off by default.
+    "ATOM_PP_RUNNER_REPORTS": lambda: _flag_env("ATOM_PP_RUNNER_REPORTS", "0"),
     # PP stage boundary over HIP IPC (`pp_ipc.py`) on a MiniMax-M3 P/D prefill
     # producer at PP4 with one rank a stage on gfx950; 0 keeps NCCL everywhere.
     "ATOM_PP_IPC": lambda: os.getenv("ATOM_PP_IPC", "1") == "1",

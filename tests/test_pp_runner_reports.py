@@ -1,0 +1,202 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""ATOM_PP_RUNNER_REPORTS: the last stage's runner queues each forward's
+completion itself, later stages' runners push their KV status, and the stage
+loop only launches forwards; off keeps the loop's own reports."""
+
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+import torch
+from aiter_stub import atom_without_aiter, stubbed_aiter
+
+from atom.distributed.pp_transport import PPKVStatusPush
+from atom.kv_transfer.disaggregation.types import KVConnectorOutput
+
+with stubbed_aiter():
+    from atom.model_engine.pp_engine_core import PPEngineCoreProc
+
+runner_module = None
+
+
+@pytest.fixture(scope="module")
+def _runner_module():
+    global runner_module
+    with atom_without_aiter() as load:
+        runner_module = load("atom.model_engine.model_runner")
+        yield runner_module
+
+
+def _batch(rid, output=True, ack=False):
+    return SimpleNamespace(
+        req_ids=[rid],
+        connector_meta_output=None,
+        produces_output=lambda: output,
+        pp_completion_ack=ack,
+    )
+
+
+# -- the stage loop -----------------------------------------------------------
+
+
+def _run_loop(batches, *, runner_reports=False, kv_push=False):
+    proc = PPEngineCoreProc.__new__(PPEngineCoreProc)
+    proc.is_last = True
+    proc.pp_last_async_out = True
+    proc.pp_runner_reports = runner_reports
+    proc.pp_kv_push = kv_push
+    proc.kv_transfer_enabled = kv_push
+    proc.scheduler = MagicMock()
+    proc.scheduler.kv_connector = None
+    proc.utility_handler = MagicMock()
+    proc.utility_queue = MagicMock()
+    proc._is_engine_held = lambda: False
+    proc._is_rl_weights_offloaded = False
+    feed, calls = list(batches), []
+    polls = iter(range(len(batches) + 4))
+    proc.pull_and_process_input_queue = lambda: next(polls) >= len(batches) + 3
+    proc.pp_transport = MagicMock()
+    proc.pp_transport.recv_metadata.side_effect = lambda timeout_ms: (
+        feed.pop(0) if feed else None
+    )
+
+    def call_func(name, *args, wait_out=False):
+        calls.append(name)
+        if name == "forward":
+            return "PP_OUTPUT_REPORTED" if runner_reports else "x"
+        return True
+
+    proc.runner_mgr = MagicMock()
+    proc.runner_mgr.call_func.side_effect = call_func
+    proc.runner_mgr.call_func_with_aggregation.side_effect = lambda name: calls.append(
+        name
+    )
+    proc._downstream_busy_loop()
+    return proc, calls
+
+
+def test_with_runner_reports_the_loop_sends_and_collects_nothing():
+    proc, calls = _run_loop(
+        [_batch(1), _batch(2, output=False, ack=True)], runner_reports=True
+    )
+    assert calls[0] == "start_pp_reporting"
+    assert "set_pp_async_out" not in calls and "pp_collect_output" not in calls
+    assert calls.count("forward") == 2
+    assert "pp_drain_outputs" in calls
+    proc.pp_transport.send_completion.assert_not_called()
+
+
+def test_off_the_loop_keeps_the_async_output():
+    _, calls = _run_loop([_batch(1)])
+    assert calls[0] == "set_pp_async_out"
+    assert "start_pp_reporting" not in calls and "pp_drain_outputs" not in calls
+
+
+def test_a_pushing_stage_polls_only_off_the_forward_path():
+    _, calls = _run_loop([_batch(1), _batch(2)], kv_push=True)
+    assert "start_pp_kv_push" in calls
+    forwards = [i for i, c in enumerate(calls) if c == "forward"]
+    # No poll right behind a forward: the runner pushed at its end.
+    assert all(calls[i + 1] != "async_proc_aggregation" for i in forwards)
+
+
+def test_the_switch_is_off_by_default(monkeypatch):
+    from atom.utils import envs
+
+    monkeypatch.delenv("ATOM_PP_RUNNER_REPORTS", raising=False)
+    assert envs.ATOM_PP_RUNNER_REPORTS is False
+
+
+# -- the runner's forward end ---------------------------------------------------
+
+
+class _Reporter:
+    def __init__(self):
+        self.log = []
+
+    def complete(self, req_ids, out=None):
+        self.log.append(("complete", list(req_ids), out))
+
+    def complete_after(self, done, req_ids, build):
+        self.log.append(("after", done, list(req_ids), build()))
+
+
+def _runner(reporter=None, kv_push=None):
+    return SimpleNamespace(
+        _pp_reporter=reporter,
+        _pp_kv_push=kv_push,
+        _pp_pending_out=[],
+        _finished_kv_transfers=lambda: KVConnectorOutput(finished_sending={"r"}),
+    )
+
+
+def _end(runner, batch, out):
+    return runner_module.ModelRunner._pp_forward_end(runner, batch, out)
+
+
+@pytest.mark.usefixtures("_runner_module")
+def test_without_the_switch_the_forward_output_is_returned():
+    runner = _runner()
+    assert _end(runner, _batch(1), "out") == "out"
+
+
+@pytest.mark.usefixtures("_runner_module")
+def test_a_deferred_output_goes_out_once_its_ids_land():
+    reporter = _Reporter()
+    runner = _runner(reporter)
+    done = object()
+    runner._pp_pending_out.append(([7, 9], torch.tensor([11, 12]), done, None))
+    pending = runner_module.PP_OUTPUT_PENDING
+    assert _end(runner, _batch(7), pending) == runner_module.PP_OUTPUT_REPORTED
+    ((kind, event, req_ids, out),) = reporter.log
+    assert (kind, event, req_ids) == ("after", done, [7, 9])
+    assert out.token_ids == [(11,), (12,)] and not runner._pp_pending_out
+
+
+@pytest.mark.usefixtures("_runner_module")
+def test_sync_outputs_and_acks_are_queued_in_turn():
+    reporter = _Reporter()
+    runner = _runner(reporter)
+    _end(runner, _batch(1), "sync")
+    _end(runner, _batch(2, output=False, ack=True), "chunk")
+    _end(runner, _batch(3, output=False), "chunk")  # neither: nothing to send
+    assert reporter.log == [("complete", [1], "sync"), ("complete", [2], None)]
+
+
+@pytest.mark.usefixtures("_runner_module")
+def test_a_pushing_runner_pushes_at_each_forward_end_and_poll():
+    pushed = []
+    runner = _runner(kv_push=SimpleNamespace(push=pushed.append))
+    _end(runner, _batch(1), "out")
+    assert [o.finished_sending for o in pushed] == [{"r"}]
+    got = runner_module.ModelRunner.async_proc_aggregation.__wrapped__(runner)
+    assert got.is_empty() and len(pushed) == 2
+
+
+# -- PPKVStatusPush -------------------------------------------------------------
+
+
+def test_a_refused_push_goes_out_before_the_next_and_repeats_are_dropped():
+    push = PPKVStatusPush.__new__(PPKVStatusPush)
+    sent, accept = [], [False]
+
+    def try_send(output):
+        if accept[0]:
+            sent.append(output.finished_sending)
+        return accept[0]
+
+    from collections import deque
+
+    from atom.kv_transfer.disaggregation.aggregator import KVOutputAggregator
+
+    push._pusher = SimpleNamespace(try_send=try_send)
+    push._unique = KVOutputAggregator(world_size=1)
+    push._unsent = deque()
+    push.push(KVConnectorOutput(finished_sending={"a"}))
+    assert sent == []
+    accept[0] = True
+    push.push(KVConnectorOutput(finished_sending={"b"}))
+    push.push(KVConnectorOutput())
+    assert sent == [{"a"}, {"b"}]

@@ -49,6 +49,7 @@ from atom.distributed.pp_comm import (
     recv_intermediate_tensors,
 )
 from atom.distributed.pp_ipc import pp_ipc_enabled
+from atom.distributed.pp_transport import PPKVStatusPush
 from atom.distributed.ulysses_sp import (
     get_sp_world_size,
     local_num_kv_heads,
@@ -91,6 +92,7 @@ from atom.model_engine.page_unit_checkpoint import (
     PagedStateCheckpointSpec,
     published_page_unit_bytes,
 )
+from atom.model_engine.pp_reporter import PPReporter
 from atom.model_engine.recapture import RunnerRecapture
 from atom.model_engine.run_labels import build_run_label
 from atom.model_engine.scheduler import (
@@ -240,6 +242,25 @@ PP_OUTPUT_PENDING = "PP_OUTPUT_PENDING"
 # (`_run_post_forward_state_stores`): clear of `build()`'s slot 0 and the
 # connectors' low-numbered restore slots.
 POST_FORWARD_DESCRIPTOR_BASE = 1 << 20
+
+# The last PP stage's forward() result once its runner reports the output to
+# the head itself (`PPReporter`, ATOM_PP_RUNNER_REPORTS).
+PP_OUTPUT_REPORTED = "PP_OUTPUT_REPORTED"
+# Seconds an exiting last stage waits for its reports to go out.
+_PP_REPORT_DRAIN_S = 30.0
+
+
+def _pp_last_output(req_ids, cpu, errors) -> ScheduledBatchOutput:
+    """A deferred last-stage output, its sampled ids landed in `cpu`."""
+    bs = len(req_ids)
+    return ScheduledBatchOutput(
+        req_ids=req_ids,
+        token_ids=[(tid,) for tid in cpu.tolist()],
+        draft_token_ids=None,
+        num_rejected=np.zeros(bs, dtype=np.int32),
+        num_bonus=np.zeros(bs, dtype=np.int32),
+        constraint_errors=errors,
+    )
 
 
 def split_rows_graph_ladder(sizes, step: int, max_bs: int) -> list[int]:
@@ -1029,6 +1050,11 @@ class ModelRunner:
     # Last PP stage under the IPC boundary: return before the sampled ids
     # reach the host, once the stage loop asks (`set_pp_async_out`).
     _pp_last_async_out = False
+    # ATOM_PP_RUNNER_REPORTS, once the stage loop runs: the last stage sends its
+    # completions off the forward's thread (`start_pp_reporting`), and a later
+    # stage pushes its own KV status to the head (`start_pp_kv_push`).
+    _pp_reporter: PPReporter | None = None
+    _pp_kv_push: PPKVStatusPush | None = None
     # A deferred P/D producer with state transfer slots: each final chunk's
     # forward by request (None otherwise), and the side stream its state copy
     # runs on (`_relocate_behind_final_chunks`). Finished requests' entries
@@ -1609,6 +1635,10 @@ class ModelRunner:
         builder = getattr(self, "attn_metadata_builder", None)
         if builder is not None:
             builder.close()
+        if self._pp_reporter is not None:
+            self._pp_reporter.close(_PP_REPORT_DRAIN_S)
+        if self._pp_kv_push is not None:
+            self._pp_kv_push.close()
         for end in (
             getattr(self, "_pp_ipc_rx", None),
             getattr(self, "_pp_ipc_tx", None),
@@ -4572,15 +4602,52 @@ class ModelRunner:
         """The oldest deferred last-stage output, once its copy has landed."""
         req_ids, cpu, done, errors = self._pp_pending_out.pop(0)
         done.synchronize()
-        bs = len(req_ids)
-        return ScheduledBatchOutput(
-            req_ids=req_ids,
-            token_ids=[(tid,) for tid in cpu.tolist()],
-            draft_token_ids=None,
-            num_rejected=np.zeros(bs, dtype=np.int32),
-            num_bonus=np.zeros(bs, dtype=np.int32),
-            constraint_errors=errors,
+        return _pp_last_output(req_ids, cpu, errors)
+
+    def start_pp_reporting(self) -> bool:
+        """ATOM_PP_RUNNER_REPORTS, the last stage's loop runs: from now on this
+        runner defers its sampled ids and sends every completion itself, off
+        the forward's thread."""
+        self._pp_reporter = PPReporter(self.config.parallel_config.pp_token_addr)
+        self._pp_last_async_out = True
+        return True
+
+    def start_pp_kv_push(self) -> bool:
+        """ATOM_PP_RUNNER_REPORTS, a later stage's loop runs: from now on this
+        runner pushes the stage's KV status to the PP head, at each forward's
+        end and each poll."""
+        pc = self.config.parallel_config
+        self._pp_kv_push = PPKVStatusPush(
+            pc.pipeline_parallel_rank, pc.pp_kv_status_addr
         )
+        return True
+
+    def pp_drain_outputs(self) -> bool:
+        """Wait (bounded) until every queued report went out; False, logged,
+        if some are left or one failed."""
+        reporter = self._pp_reporter
+        return reporter is None or reporter.drain(_PP_REPORT_DRAIN_S)
+
+    def _pp_forward_end(self, batch: ScheduledBatch, fwd_output):
+        """With ATOM_PP_RUNNER_REPORTS: push the stage's KV status, and on the
+        last stage queue this forward's completion as the stage loop would
+        send it, after `_record_kv_cache_ready`."""
+        if self._pp_kv_push is not None:
+            self._pp_kv_push.push(self._finished_kv_transfers())
+        reporter = self._pp_reporter
+        if reporter is None:
+            return fwd_output
+        if fwd_output is PP_OUTPUT_PENDING:
+            req_ids, cpu, done, errors = self._pp_pending_out.pop(0)
+            reporter.complete_after(
+                done, req_ids, partial(_pp_last_output, req_ids, cpu, errors)
+            )
+        elif batch.produces_output():
+            # Not deferrable (logprobs, constraints, a drafter): in turn.
+            reporter.complete(batch.req_ids, fwd_output)
+        elif batch.pp_completion_ack:
+            reporter.complete(batch.req_ids)
+        return PP_OUTPUT_REPORTED
 
     def _run_post_forward_state_stores(self, batch: ScheduledBatch) -> None:
         """Copy the PAGE checkpoints this batch files after its forward
@@ -4685,6 +4752,8 @@ class ModelRunner:
     @torch.inference_mode()
     @with_eplb_forward_monitor
     def forward(self, batch: ScheduledBatch) -> ScheduledBatchOutput:
+        if self._pp_reporter is not None:
+            self._pp_reporter.check()
         # Make this forward's staging buffers safe to overwrite before
         # prepare_inputs writes them: rotate to a free slot if there is a ring,
         # otherwise wait out the previous forward's copies.
@@ -4771,13 +4840,16 @@ class ModelRunner:
                 # ids stay on device, as before.
                 flushed = self._take_prev_output()
                 if flushed is not None:
-                    return flushed
-            return ScheduledBatchOutput(
-                req_ids=list(batch.req_ids),
-                token_ids=[],
-                num_rejected=None,
-                num_bonus=None,
-                draft_token_ids=None,
+                    return self._pp_forward_end(batch, flushed)
+            return self._pp_forward_end(
+                batch,
+                ScheduledBatchOutput(
+                    req_ids=list(batch.req_ids),
+                    token_ids=[],
+                    num_rejected=None,
+                    num_bonus=None,
+                    draft_token_ids=None,
+                ),
             )
 
         fwd_output = self.postprocess(
@@ -4794,7 +4866,7 @@ class ModelRunner:
         reset_forward_context()
         self._record_forward_vars_event()
         self._record_kv_cache_ready(batch)
-        return fwd_output
+        return self._pp_forward_end(batch, fwd_output)
 
     def _take_prev_output(self) -> ScheduledBatchOutput | None:
         """The previous step's deferred output as a step result, or None when
@@ -4927,6 +4999,15 @@ class ModelRunner:
 
     @torch.inference_mode()
     def async_proc_aggregation(self) -> KVConnectorOutput:
+        """Finished KV transfers; where the runner pushes the stage's own
+        (`start_pp_kv_push`), pushed to the PP head and none returned."""
+        output = self._finished_kv_transfers()
+        if self._pp_kv_push is None:
+            return output
+        self._pp_kv_push.push(output)
+        return KVConnectorOutput()
+
+    def _finished_kv_transfers(self) -> KVConnectorOutput:
         """Collect finished send/recv status from the KV connector."""
         connector = get_kvconnector()
         if connector is None:
