@@ -7,7 +7,8 @@ ReplaySSM's checkpoint flush. Each goes through ``load_state`` / ``store_state``
 (their device arithmetic is in tests/gpu/test_qwen38_mono_gdn_state.py); this
 builds the delta layer's program, splits 1 and 2, classic and ReplaySSM, and
 records the dtype each access is traced with. A site that dropped the plan's
-dtype would read or write a BF16 pool as fp32 words."""
+dtype would read or write a BF16 pool as fp32 words. The block-FP8 checkpoint
+family's delta program shares the GDN core and is checked on a BF16 pool too."""
 
 import dataclasses
 
@@ -15,6 +16,7 @@ import pytest
 import torch
 
 from atom.models.qwen38.mono import config as mono_config
+from atom.models.qwen38.mono.families import FP8BLOCK, QUARK
 from atom.models.qwen38.mono.kernels import kernel as mono_kernel
 from atom.models.qwen38.mono.kernels.blocks import gdn
 from atom.models.qwen38.mono.kernels.geometry import G
@@ -22,7 +24,7 @@ from atom.models.qwen38.mono.kernels.program import Scenario
 from atom.models.qwen38.mono.kernels.recipe import compose_layer
 
 
-def _traced_accesses(monkeypatch, ssm_dtype, batch, replay):
+def _traced_accesses(monkeypatch, ssm_dtype, batch, replay, family=QUARK):
     seen = []
     load, store = gdn.load_state, gdn.store_state
 
@@ -38,7 +40,7 @@ def _traced_accesses(monkeypatch, ssm_dtype, batch, replay):
     monkeypatch.setattr(gdn, "store_state", store_state)
     geo = dataclasses.replace(G, ssm_dtype=ssm_dtype)
     sc = Scenario(batch, mono_config.SPEC)
-    _, program = compose_layer("delta", sc, geo=geo, replay=replay)
+    _, program = compose_layer("delta", sc, geo=geo, replay=replay, family=family)
     # What is traced is the question here, not whether the toolchain's build of
     # the shape fits its registers (the served builds' resource gate).
     monkeypatch.setattr(mono_kernel, "gate", lambda *a, **k: None)
@@ -58,3 +60,10 @@ def test_every_state_access_takes_the_pool_dtype(monkeypatch, ssm_dtype, batch, 
     assert all(b == bf16 for _, b, _ in seen), seen
     # every access is bounded by the slot (whose size follows the dtype)
     assert all(bounded for _, _, bounded in seen), seen
+
+
+@pytest.mark.parametrize("batch", [1, 4], ids=["splits2", "splits1"])
+def test_the_block_fp8_family_takes_a_bf16_pool(monkeypatch, batch):
+    seen = _traced_accesses(monkeypatch, torch.bfloat16, batch, 16, FP8BLOCK)
+    assert {kind for kind, _, _ in seen} == {"load", "store"}
+    assert all(b and bounded for _, b, bounded in seen), seen
