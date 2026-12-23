@@ -918,6 +918,13 @@ MLA and MiniMax share the staging pool lifecycle, landing receiver and failure
 handling described above; the peer topology selects ownership and the region
 layout selects bytes.
 
+## Host waits on GPU work
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| **ATOM_HIP_BLOCKING_SYNC** | bool | 0 | Model runner workers and P/D send processes set `hipDeviceScheduleBlockingSync` on every visible device before their first GPU queue, so a host wait on GPU work sleeps instead of spinning a core. Queues created before the call keep spinning. |
+| **ATOM_HOST_WAIT_POLL_US** | int (µs) | 0 | `> 0`: background event waits (`atom/utils/host_wait.py`; today the P/D send relay) poll `query()` with this many µs of sleep in between instead of calling `synchronize()`; `0`, negative or unset: `synchronize()`. A non-integer fails the first wait. |
+
 ## P/D concurrent dispatch (late KV)
 
 | Variable | Type | Default | Description |

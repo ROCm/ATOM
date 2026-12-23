@@ -64,6 +64,7 @@ from atom.utils import (
     worker_process_name,
 )
 from atom.utils.gc_utils import maybe_attach_gc_debug_callback, tune_gc
+from atom.utils.host_wait import maybe_set_hip_blocking_sync
 from atom.utils.numa_utils import cap_worker_threads, numa_bind_to_node
 from atom.utils.zmq_push import PushSender
 
@@ -211,6 +212,8 @@ class AsyncIOProc:
         self.all_ranks_barrier = all_ranks_barrier
         self._block_table_decoder = BlockTableDeltaDecoder()
 
+        # Before the runner's first queue: its completion signals then interrupt.
+        maybe_set_hip_blocking_sync()
         setup_model_runner_process(
             master_addr=config.master_addr,
             master_port=str(config.port),

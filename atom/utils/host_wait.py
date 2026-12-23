@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""Host waits on GPU work that do not spin a core: under HIP's defaults a thread in
+``event.synchronize()`` spins for the whole wait, ``Event(blocking=True)`` too."""
+
+from __future__ import annotations
+
+import ctypes
+import logging
+import time
+
+from atom.utils import envs
+
+logger = logging.getLogger("atom")
+
+HIP_DEVICE_SCHEDULE_BLOCKING_SYNC = 0x4
+
+
+def _hip_library():
+    from atom.mono.runtime.hip_ipc import load_runtime
+
+    return load_runtime()
+
+
+def set_hip_blocking_sync(lib=None) -> bool:
+    """Set hipDeviceScheduleBlockingSync on every visible device, keeping the
+    current one; it covers queues created afterwards. True if every device took it."""
+    if lib is None:
+        lib = _hip_library()
+    count, current = ctypes.c_int(), ctypes.c_int()
+    if lib.hipGetDeviceCount(ctypes.byref(count)) or lib.hipGetDevice(
+        ctypes.byref(current)
+    ):
+        logger.warning("ATOM_HIP_BLOCKING_SYNC: no HIP device; waits keep spinning")
+        return False
+    refused = [
+        device
+        for device in range(count.value)
+        if lib.hipSetDevice(device)
+        or lib.hipSetDeviceFlags(HIP_DEVICE_SCHEDULE_BLOCKING_SYNC)
+    ]
+    lib.hipSetDevice(current.value)
+    if refused:
+        logger.warning(
+            "ATOM_HIP_BLOCKING_SYNC: devices %s refused; their waits keep spinning",
+            refused,
+        )
+    else:
+        logger.info(
+            "ATOM_HIP_BLOCKING_SYNC: flag set on %d devices; queues created "
+            "before this call keep spinning",
+            count.value,
+        )
+    return not refused
+
+
+def maybe_set_hip_blocking_sync() -> None:
+    """`set_hip_blocking_sync` under ATOM_HIP_BLOCKING_SYNC; call before the
+    process's first GPU queue (stream, copy or kernel)."""
+    if envs.ATOM_HIP_BLOCKING_SYNC:
+        set_hip_blocking_sync()
+
+
+def wait_event(event, poll_us: int | None = None) -> None:
+    """Wait until `event` completed: `synchronize()`, or with `poll_us` > 0
+    (default `ATOM_HOST_WAIT_POLL_US`) poll `query()` and sleep between polls."""
+    if poll_us is None:
+        poll_us = envs.ATOM_HOST_WAIT_POLL_US
+    if poll_us <= 0:
+        event.synchronize()
+        return
+    pause = poll_us / 1e6
+    while not event.query():
+        time.sleep(pause)
