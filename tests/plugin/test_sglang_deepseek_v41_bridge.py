@@ -329,6 +329,7 @@ class TestLaunchContract:
         ("field", "value", "match"),
         [
             ("enable_dp_attention", True, "DP attention"),
+            ("attn_dp_size", 2, "DP attention"),
             ("dcp_size", 2, "decode context parallelism"),
             # SGLang would gather attention inputs the model does not read,
             # and align its graph buckets past the builder.
