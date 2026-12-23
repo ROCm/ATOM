@@ -5504,6 +5504,12 @@ class ModelRunner:
                             in_hipgraph=True,
                         )
 
+                        # Warmup on the same capture stream (inside
+                        # graph_capture()) before req_graph.record: the FlyDSL
+                        # attention router allocates/grows its stream-keyed
+                        # split-KV partial workspace here, outside capture (a
+                        # cold capture would make the router decline with None
+                        # or RuntimeError; ATOM reports FlydslDeclined).
                         # The warmup runs the model's collectives: every rank is here.
                         self.capture_vote()
                         # Warmup

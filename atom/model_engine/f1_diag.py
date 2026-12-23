@@ -96,6 +96,17 @@ def on_schedule(sched, result) -> None:
             and bool(result[1])
             and not getattr(result[0], "is_dummy_run", False)
         )
+        if not got and (result is None or not result[1]):
+            # Deferred-output final-token hold yields an empty decode batch;
+            # EngineCore immediately flushes the owed output in this step.
+            # That is progress, not a stall (watchdog false positive).
+            got = bool(getattr(sched, "owes_output", lambda: False)())
+            if got and now - st.last_fwd >= STALL_MIN_S:
+                logger.info(
+                    "[KV-FLUSH] owed-output flush progress after %.1fs idle "
+                    "(deferred_output_hold suppressed)",
+                    now - st.last_fwd,
+                )
     except Exception:
         logger.debug("[KV-OCC] step result unreadable", exc_info=True)
         got = result is not None

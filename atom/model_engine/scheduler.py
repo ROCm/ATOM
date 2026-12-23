@@ -3018,6 +3018,54 @@ class Scheduler:
                 logger.exception("[KV-OCC] diagnostics disabled after an error")
         return result
 
+    def _f1_note_empty_reason(
+        self,
+        *,
+        decision=None,
+        delayer_allows: bool = True,
+        admission_allows: bool = True,
+        skipped_partial=None,
+        skipped_inflight=None,
+        yield_decode: bool = False,
+    ) -> None:
+        """Classify an empty scheduler result for the stall watchdog (never raises)."""
+        try:
+            if getattr(self, "_f1_block_reason", ""):
+                return
+            reason = ""
+            if yield_decode:
+                reason = "yield_decode_to_group_prefill"
+            elif getattr(self, "_checkpoint_holds", None):
+                reason = "partial_prefill_checkpoint_hold"
+            elif getattr(self, "_inflight_prefix_wait", None):
+                reason = "inflight_prefix_wait"
+            elif getattr(self, "_inflight_token_block", None):
+                reason = "deferred_output_hold"
+            elif getattr(self, "_num_parked_remote_kv", 0):
+                reason = "parked_remote_kv"
+            elif not delayer_allows:
+                if decision is not None and not getattr(decision, "allow", True):
+                    reason = "delayer_hold"
+                elif admission_allows is False:
+                    reason = "muse_admission_hold"
+                else:
+                    reason = "delayer_or_admission_hold"
+            elif skipped_partial:
+                reason = "partial_prefill_hold"
+            elif skipped_inflight:
+                reason = "deferred_output_hold"
+            elif getattr(self, "_partial_prefill_count", 0):
+                reason = "partial_prefill_hold"
+            elif getattr(self, "waiting", None):
+                reason = "muse_admission_hold"
+            elif getattr(self, "running", None):
+                reason = "empty_decode_batch"
+            else:
+                reason = "no_work"
+            self._f1_block_reason = reason
+        except Exception:
+            logger.debug("empty result reason classification failed", exc_info=True)
+
     def _schedule(self) -> tuple[ScheduledBatch, dict[int, Sequence]] | None:
         """Select the next batch of sequences for a forward pass.
 
@@ -3025,6 +3073,7 @@ class Scheduler:
         with decodes; otherwise a prefill batch returns before decode selection.
         """
         self._schedule_tick += 1
+        self._f1_block_reason = ""
         # Sources borrowed by the previous batch: its forward has been issued,
         # so they can go back on the free list.
         self.block_manager.complete_previous_state_batch()
@@ -3217,6 +3266,7 @@ class Scheduler:
 
         # Rejections may still need an empty batch to dispatch connector cleanup.
         if not self.running and not self.waiting and not self._rejected:
+            self._f1_note_empty_reason()
             return None
 
         # Prefill and its probes share the tick's token and KV reservation.
@@ -3858,6 +3908,7 @@ class Scheduler:
             )
 
         if yield_decode:
+            self._f1_note_empty_reason(yield_decode=True)
             return None
 
         # P/D demand was included before selecting these prefills, and admission
@@ -4033,6 +4084,14 @@ class Scheduler:
         )
         self._attach_swa_assign(decode_batch, scheduled_seqs, num_scheduled_tokens)
         self._consume_state_forks(scheduled_seqs)
+        if not scheduled_seqs:
+            self._f1_note_empty_reason(
+                decision=decision,
+                delayer_allows=delayer_allows,
+                admission_allows=admission_allows,
+                skipped_partial=skipped_partial_prefills,
+                skipped_inflight=skipped_inflight,
+            )
         return (decode_batch, scheduled_seqs)
 
     def _build_prefill_batch(

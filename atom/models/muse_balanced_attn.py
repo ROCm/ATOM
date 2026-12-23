@@ -16,9 +16,13 @@ head) merges the live slots of its sequence.  The result equals aiter's split at
 import torch
 import triton
 import triton.language as tl
-from aiter.ops.triton._triton_kernels.attention.unified_attention import (
-    _head_rms_gate,
-)  # needs the aiter output_gate_norm_eps epilogue
+
+# Provenance: ATOM's in-repo Triton fork.  Its `_head_rms_gate` is the
+# Triton epilogue kernel (head RMSNorm x sigmoid); the development-arm
+# balanced verify imports it locally so it does not depend on aiter's
+# Triton gate hooks.  This module is a development/comparison arm only; the
+# FlyDSL router owns the production balanced verify path.
+from atom.models.muse_triton import _head_rms_gate
 
 D1_TARGET_PROGRAMS = (
     896  # programs (slots x kv heads) the plan aims at with >= 6 live sequences
