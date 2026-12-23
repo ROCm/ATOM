@@ -105,12 +105,14 @@ stop the server and replace `--moe-runner-backend auto` with
 `--moe-runner-backend triton`, keeping `--ep-size 1`. On SGLang `v1.0.0` the
 former `triton_kernel` choice is just `triton`
 ([GPT-OSS override](https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/srt/arg_groups/model_overrides/gpt_oss.py#L104)).
-Adding `--ep-size 8` is rejected even with `--attn-dp-size 8` (SGLang
-`v1.0.0` removed `--enable-dp-attention`; use `--attn-dp-size` instead of
-`--dp-size` plus that flag). This restriction belongs to that explicit
-runner; the native ATOM DP + EP example does not establish EP support for
-it or for other SGLang MoE backends.
-Record the selected backend separately when comparing configurations.
+This recipe keeps `--ep-size 1` for the explicit `triton` runner as the
+validated layout from [#2065](https://github.com/ROCm/ATOM/issues/2065);
+SGLang `v1.0.0` no longer asserts `ep_size == 1` for that backend at
+startup (the old `triton_kernel` check is gone). Prefer `--attn-dp-size`
+over the removed `--enable-dp-attention` pair when enabling attention DP.
+The native ATOM DP + EP example does not establish EP support for this
+runner or for other SGLang MoE backends. Record the selected backend
+separately when comparing configurations.
 
 ## Check the service and a chat request
 
@@ -159,8 +161,9 @@ recipe does not yet claim a passing score or a performance improvement.
 
 ## Troubleshooting
 
-- **`triton` rejects EP8:** keep EP1 for that runner. Adding DP flags
-  does not bypass its startup check.
+- **`triton` + EP8 unvalidated:** this recipe still uses EP1 for the
+  explicit `triton` runner. SGLang `v1.0.0` no longer rejects EP8 for
+  that backend at startup; treat EP>1 as unmeasured here.
 - **`routing` is undefined:** inspect the earlier optional `triton_kernels`
   import error and the actual package versions before adding a routing shim.
   Keep the image's paired SGLang, Triton, and Triton-kernels versions together.

@@ -53,8 +53,10 @@ python -m sglang.launch_server \
 The target and draft share the same checkpoint, including its `mtp.*` weights.
 Flash MTP supports one QSA draft layer and top-k 1; separate draft checkpoints
 and other speculative algorithms are rejected. For eager comparison, replace
-the two CUDA graph flags with `--disable-cuda-graph` and add
-`--disable-overlap-schedule`. To serve without MTP, omit the speculative flags.
+the two CUDA graph flags with `--disable-decode-cuda-graph
+--disable-prefill-cuda-graph` (SGLang `v1.0.0` removed `--disable-cuda-graph`)
+and add `--disable-overlap-schedule`. To serve without MTP, omit the
+speculative flags.
 
 PLE committed pools retain fixed n-gram and convolution history widths. Verify
 scratch and QSA graph buffers reserve SGLang's maximum supported draft-token
