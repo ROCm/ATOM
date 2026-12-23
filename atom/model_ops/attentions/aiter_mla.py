@@ -2977,7 +2977,6 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             or tokens <= self._dsa_row_parallel_graph_rows
             or attn_metadata.ubatches
             or staged.pcp_split
-            or staged.index_rows.passes is not None
             # The indexer scores the index rows' split: one row a token.
             or staged.index_rows.rows != tokens
             or len(batch.block_tables) < bs

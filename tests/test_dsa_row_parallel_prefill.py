@@ -274,14 +274,14 @@ def _builder(monkeypatch, *, on=True, rank=3, cap=1 << 20, mode="auto"):
     return b, calls
 
 
-def _staged(batch, passes=None, pcp=False, extra_rows=0):
+def _staged(batch, pcp=False, extra_rows=0):
     tokens = int(batch.seqlens_q.sum())
     return aiter_mla.StagedSparsePrefill(
         sparse_counts=np.diff(_host_indptr(batch)),
         total_kv=int(batch.context_lens.sum()),
         pcp_split=pcp,
         index_rows=aiter_mla.StagedIndexRows(
-            rows=tokens + extra_rows, width=1, passes=passes
+            rows=tokens + extra_rows, width=1, passes=None
         ),
     )
 
@@ -330,7 +330,6 @@ _DEFAULT = [
         (True, ([16384], [16384], True), {}, {}, 1 << 20),  # a dummy run
         (True, ([16384], [16384]), {}, {"ubatches": [1]}, 1 << 20),  # TBO
         (True, ([16384], [16384]), {"pcp": True}, {}, 1 << 20),
-        (True, ([16384], [16384]), {"passes": (1,)}, {}, 1 << 20),  # FP8 passes
         (True, ([16384 + 131072], [16384]), {}, {}, 1 << 17),  # over the cap
         # Index rows that are not one a token (the indexer scores those).
         (True, ([16384], [16384]), {"extra_rows": 1}, {}, 1 << 20),
@@ -344,8 +343,6 @@ def test_a_step_it_does_not_take_runs_the_default_calls(
     md = _metadata(int(batch.seqlens_q.sum()), **md_kw)
     _finish(b, batch, _staged(batch, **staged_kw), md)
     expected = list(_DEFAULT)
-    if staged_kw.get("passes"):
-        expected[0] = "_dcp_pass_gathers"
     if staged_kw.get("pcp"):
         expected.insert(2, "_apply_pcp_reindex")
     assert _names(calls) == expected
@@ -542,6 +539,17 @@ def test_the_largest_recorded_bucket_is_stored_once(monkeypatch, graphs, buckets
     b, _ = _resolvable(monkeypatch, buckets=buckets)
     assert b._resolve_dsa_row_parallel() is True
     assert b._dsa_row_parallel_graph_rows == rows
+
+
+def test_the_non_persistent_kernel_refuses_it(monkeypatch):
+    """`ATOM_DCP_SPARSE_PREFILL_NONPS` builds no work plan for a step
+    (`_dcp_sparse_prefill_step` returns early), and a row-parallel step reads
+    one."""
+    monkeypatch.setenv("ATOM_DCP_SPARSE_PREFILL_NONPS", "1")
+    layer = _sparse_impl()
+    b, _ = _resolvable(monkeypatch, layers=[layer], dcp_sparse_prefill_nonps=True)
+    assert b._resolve_dsa_row_parallel() is False
+    assert rp.is_on(layer) is False
 
 
 def test_the_switch_on_where_it_cannot_run_warns(monkeypatch):
