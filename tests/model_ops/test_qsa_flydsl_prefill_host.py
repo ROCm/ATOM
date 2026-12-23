@@ -385,3 +385,24 @@ def test_forward_selects_into_the_kernel_buffer(modules, flydsl, monkeypatch, sh
     assert indices.shape == (TOKENS, plan.width) and plan.width > width
     assert torch.equal(indices[:, :width], _mark(TOKENS, width))
     assert bool((indices[:, width:] == -1).all())
+
+
+@pytest.mark.parametrize(
+    "raw_rows, windowed", [(64, False), (16, True), (None, False)], ids=str
+)
+def test_bind_caches_decides_the_raw_window_once(modules, raw_rows, windowed):
+    """`bind_caches` fixes the page size and whether the raw cache keeps a
+    window (fewer rows than the page's tokens) for `_select_tokens`; unbound
+    caches (`release_kv_pools`) reset both."""
+    layer = SimpleNamespace(indexer=SimpleNamespace(compress_ratio=4))
+    caches = (None, None, None, None)
+    if raw_rows is not None:
+        caches = (
+            torch.zeros(2, 64, 2, 8),
+            torch.zeros(2, 64, 2, 8),
+            torch.zeros(2, raw_rows, 1, 128),
+            torch.zeros(2, 16, 1, 128),
+        )
+    modules.qsa_attention.Qwen4ExpAttention.bind_caches(layer, *caches)
+    assert layer.cache_page_size == (0 if raw_rows is None else 64)
+    assert layer.raw_key_windowed is windowed
