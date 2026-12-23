@@ -179,7 +179,7 @@ What differs from gfx950:
   H32 OPUS MQA API, including full-layer and candidate tables and packed logits.
   Requires AITER [#7128](https://github.com/ROCm/aiter/pull/7128) and
   [#6952](https://github.com/ROCm/aiter/pull/6952). The single-launch step needs
-  this format. On the original path (TP4, DSpark, FP4 KV) GSM8K is 0.966 (T=0,
+  this format. On the original path (TP4, DSpark, FP4 KV) GSM8K is 0.965 (T=0,
   1319 questions). On gfx950, FP4 defaults to the OPUS
   scorer with MFMA cache layout; set `ATOM_V4_UNIFIED_MQA=flydsl` before
   startup to use the FlyDSL scorer and its page-8 layout.
@@ -366,8 +366,7 @@ DSpark proposer of a served step
   Prebuilt objects ship for the KV formats a width is served in: at TP4 the FP4
   KV cache has all 16 widths (6, 12, ..., 96 rows) and the BF16 KV cache has
   6 rows only; at TP8 the BF16 KV cache has 6 rows only. A step of any other
-  width or KV format takes the native path (mono stays on for the covered
-  widths).
+  width takes the native path (mono stays on for the covered widths).
   The prebuilt objects need xnack-off code generation: the amdgpu module's
   `noretry` must be non-zero (and readable) and the device must not report
   xnack+. A host where it is 0 or unreadable finds no object and serves the
@@ -376,7 +375,8 @@ DSpark proposer of a served step
   256 workgroups resident, a CU mask: `HSA_CU_MASK`, `ROC_GLOBAL_CU_MASK` or
   `HIP_CU_MASK`) takes the native path too, and so does a server started with
   `ATOM_ENGRAM_UVA=0`, `ATOM_ENGRAM_OVERLAP=0` or dummy weights: the step looks
-  Engram up from its staging on the device.
+  Engram up from its staging on the device. A KV format with no objects at the
+  TP (FP4 KV at TP8) takes it as well.
   These are decided at load (`V4.1 single-launch step off: <why>`). A refusal
   found later (the KV cache geometry, the Engram layout, Engram tables that
   could not be page-locked) stops the startup with an error; `ATOM_MONO_ENABLE=0` then serves the native path.
@@ -405,7 +405,7 @@ DSpark proposer of a served step
   - prefill;
   - steps with structured output, logprobs or top-k;
   - a block table or index bound past the kernel's (`tables.BCOLS`, `ILW`);
-  - a width or KV format with no prebuilt object (BF16 KV above 6 rows, more
+  - a width with no prebuilt object (BF16 KV above 6 rows, more
     than 16 requests at TP4, more than one at TP8);
   - a request count between two capture sizes, which runs padded to the larger
     one (a count above the largest is served): start the server with

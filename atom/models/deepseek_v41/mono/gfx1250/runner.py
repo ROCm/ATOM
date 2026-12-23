@@ -420,8 +420,8 @@ class SingleStepRunner(StepInputs):
         # small as before: code size is the step's cost), but costs its launch >= POLL_TICKS: the step's GPU time
         # bounds it (POLL_TICKS 20 s; a normal step is ~4 ms)
         # the previous target launch's steady-counter stamps (prep's entry, each CTA's exit: sample.COM_T0 / COM_EXIT),
-        # copied with the STOP word after its verify (``verify_outputs``) and checked at the next launch: no timing events
-        # on the step's stream (each record there cost the GPU ~3 us between the step's operations, E0)
+        # copied with the STOP word after its verify (``verify_outputs``) and checked at the next launch, or at the hand-out
+        # of its ids when no later step is pending (``settle_outputs``): no timing events on the step's stream (each record there cost the GPU ~3 us between the step's operations, E0)
         SPF = self.K["sample"]
         if SPF.COM_NEXIT < self.K["attention"].CTAS:
             raise MonoUnsupported("tcom: fewer exit stamps than the step's CTAs")
@@ -581,7 +581,7 @@ class SingleStepRunner(StepInputs):
             # The width's two launches (target .. verification, then the draft; the host reads the verdict between) are
             # prebuilt objects of this (tp, rows, rs_shape, part): found by build key in the manifest (the key carries the
             # build key; one object serves every rank, the rank is a value in the fp table (ATAB "rank"): only the indexer rank split's
-            # row-count shape, ``abi.rs_shape``, is rank dependent), its gate and sha256 checked, then loaded. Then every
+            # row-count shape, ``abi.rs_shape``, is rank dependent), its sha256 checked, then loaded. Then every
             # rank's verdict agreed on the TP group's CPU group before any rank serves the width: a width any rank has no
             # matching object for is refused on every rank (MonoUnsupported), never a mixed set.
             t_pre = time.perf_counter()

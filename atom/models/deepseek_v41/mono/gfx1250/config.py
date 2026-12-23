@@ -75,7 +75,7 @@ def admission_refusal(
             return f"code object is wave{wave}, device wave size {props.warp_size}"
         try:
             per_cu = blocks_per_cu(elf, symbol, threads, dyn_smem)
-        except (RuntimeError, OSError, AttributeError) as e:
+        except (RuntimeError, OSError) as e:
             return f"the runtime cannot load {symbol} on this device: {e}"
         resident = (int(props.multi_processor_count) // cluster) * cluster * per_cu
         if resident < grid:

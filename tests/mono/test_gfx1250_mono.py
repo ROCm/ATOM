@@ -2106,14 +2106,20 @@ def test_a_stop_during_a_launch_is_drained_again_behind_what_it_queued(
 
 
 @pytest.mark.parametrize(
-    "ticks, later_step, raises",
-    [(20 * 10**8, False, True), (20 * 10**8, True, False), (4 * 10**5, False, False)],
+    "ticks, unread, later_step, raises",
+    [
+        (20 * 10**8, True, False, True),
+        (20 * 10**8, True, True, False),
+        (20 * 10**8, False, False, False),
+        (4 * 10**5, True, False, False),
+    ],
 )
 def test_ids_of_a_step_over_the_time_bound_are_not_handed_out(
-    runner_mod, monkeypatch, ticks, later_step, raises
+    runner_mod, monkeypatch, ticks, unread, later_step, raises
 ):
-    """A poll that timed out without a STOP is known by the step's GPU time only: checked at the hand-out too, unless a
-    later served step's launch has checked it (its own stamps are then the unread ones).
+    """A poll that timed out without a STOP is known by the step's GPU time only: checked at the hand-out too, once the
+    stamps' own copy has landed, unless a later served step's launch has checked it (its own stamps are then the unread
+    ones) or the stamps were read already.
     """
     stream = _LaunchStream()
     stream.idle.set()
@@ -2122,8 +2128,15 @@ def test_ids_of_a_step_over_the_time_bound_are_not_handed_out(
         handed_out=lambda deferred: None, pending=[0] if later_step else []
     )
     monkeypatch.setattr(runner_mod, "_sample_clock_offset", lambda *a: None)
-    runner._timestamps_host = torch.tensor([100, 200, 100 + ticks])
-    runner._has_unread_timestamps = True
+    runner._timestamps_host = torch.tensor([100, 200, 300])
+    runner._has_unread_timestamps = unread
+    waits = []
+
+    def stamps_land():
+        waits.append(1)
+        runner._timestamps_host[2] = 100 + ticks
+
+    runner._wait_stop_ready = stamps_land
     if raises:
         with pytest.raises(RuntimeError, match="its outputs are invalid"):
             runner.settle_outputs(deferred=True)
@@ -2131,6 +2144,7 @@ def test_ids_of_a_step_over_the_time_bound_are_not_handed_out(
     else:
         runner.settle_outputs(deferred=True)
         assert runner._has_unread_timestamps is later_step
+    assert len(waits) == (unread and not later_step)
 
 
 def test_a_capture_does_not_change_the_stream_a_stop_drains(runner_mod, monkeypatch):
