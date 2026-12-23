@@ -611,10 +611,9 @@ def test_public_forward_reaches_the_prefill_and_checkpoint_writer(
     torch.testing.assert_close(conv, expected_conv, rtol=0, atol=0)
 
 
-def test_a_paged_step_hands_aiter_the_pool_and_gathers_nothing(monkeypatch, k3_modules):
-    """A step routed paged through the public forward: aiter's tile conv, then
-    aiter's recurrence on the pool's slots; no gather, no scatter, no head
-    re-run."""
+def _off_main_layer(monkeypatch, k3_modules, route, ckpt):
+    """A KDA layer whose public forward sees a 2-request prefill step routed
+    ``route``: tile conv, no gather, no head re-run."""
     model = k3_modules.model
     layer = object.__new__(model.KimiKDAAttention)
     torch.nn.Module.__init__(layer)
@@ -640,8 +639,8 @@ def test_a_paged_step_hands_aiter_the_pool_and_gathers_nothing(monkeypatch, k3_m
         non_spec_state_indices_in_tensor=None,
         non_spec_query_start_loc=cu,
         has_initial_state=torch.tensor([True, False]),
-        kda_route="paged",
-        ssm_checkpoints=None,
+        kda_route=route,
+        ssm_checkpoints=ckpt,
         ssm_conv_state_len=3,
     )
     context = SimpleNamespace(
@@ -673,6 +672,14 @@ def test_a_paged_step_hands_aiter_the_pool_and_gathers_nothing(monkeypatch, k3_m
         lambda *a: pytest.fail("a paged step gathers no state"),
     )
     layer._run_kda = lambda *a: pytest.fail("a paged step runs no head re-run")
+    return model, layer, pool, cu, fused
+
+
+def test_a_paged_step_hands_aiter_the_pool_and_gathers_nothing(monkeypatch, k3_modules):
+    """A step routed paged through the public forward: aiter's tile conv, then
+    aiter's recurrence on the pool's slots; no gather, no scatter, no head
+    re-run."""
+    _, layer, pool, cu, fused = _off_main_layer(monkeypatch, k3_modules, "paged", None)
     calls = []
 
     def chunk_kimi_delta_attn(**kw):
@@ -690,6 +697,30 @@ def test_a_paged_step_hands_aiter_the_pool_and_gathers_nothing(monkeypatch, k3_m
     assert kw["cu_seqlens"] is cu and not kw["output_final_state"]
     torch.testing.assert_close(output, fused[:, :2], rtol=0, atol=0)
     assert pool[:2].eq(1).all() and pool[2:].eq(-9).all()
+
+
+def test_a_split_step_hands_the_split_its_blocks_through_forward(
+    monkeypatch, k3_modules
+):
+    """``_forward_impl`` passes a split step's route to ``_settle_prefill``:
+    `run_checkpoint_split` gets the step's ``kda_split``, and the paged
+    FlashKDA call never runs."""
+    split = object()
+    model, layer, pool, _, fused = _off_main_layer(
+        monkeypatch, k3_modules, "split", {"kda_split": split}
+    )
+    layer._chunk_kimi_delta_attn = lambda **kw: pytest.fail("paged FlashKDA call")
+    calls = []
+
+    def run_checkpoint_split(owner, q, *args):
+        calls.append((owner, args[-1]))
+        return q.contiguous()
+
+    monkeypatch.setattr(model, "run_checkpoint_split", run_checkpoint_split)
+    output = layer.forward(torch.zeros(11, 2, dtype=torch.bfloat16))
+    assert calls == [(layer, split)]
+    torch.testing.assert_close(output, fused[:, :2], rtol=0, atol=0)
+    assert pool.eq(-9).all()
 
 
 @pytest.mark.parametrize(
