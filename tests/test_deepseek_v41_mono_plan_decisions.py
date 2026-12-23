@@ -232,6 +232,38 @@ def test_a_race_switch_off_keeps_race_builds_out_of_the_tp8_draft_plan(
     assert not draft.peer_key(s).race_head
 
 
+def _draft_plan_of(m, tp: int, **deploy):
+    """The CI deployment's DSpark draft plan over the fixture with ``deploy``'s fields changed, scratch placed."""
+    base = m.bp.Deploy(
+        tp=tp, kv_fp8=True, index_fp4=True, index_layout=m.fp4_mfma,
+        max_model_len=1 << 20, aux_ids=tuple(m.config.dspark_target_layer_ids),
+        num_speculative_tokens=m.config.dspark_block_size,
+    )  # fmt: skip
+    return m.bp.of_draft_config(m.config, replace(base, **deploy)).with_scratch_placed()
+
+
+@pytest.mark.parametrize(
+    "deploy",
+    [{"confidence_schedule": True}, {"num_speculative_tokens": 64}],
+    ids=["confidence_schedule", "64_drafts"],
+)
+def test_a_deployment_the_race_cannot_arm_on_plans_no_race_build(
+    mods, monkeypatch, deploy
+):
+    """``build_plan._draft_race_keys``: with the race switches on at TP8, a deployment
+    ``DSparkLossless.race_unsupported_reason`` refuses (the confidence scheduler, more drafts than the race verify's
+    slots) plans no race build, compiles none and lays out no race records; the same deployment without it does.
+    """
+    _race_on(monkeypatch)
+    assert _draft_plan_of(mods, 8).draft_race_keys
+    draft = _draft_plan_of(mods, 8, **deploy)
+    assert draft.draft_head_keys and not draft.draft_race_keys
+    s = draft.draft_head_keys[0].requests * draft.block_rows
+    assert draft.draft_race_key(s) is None
+    assert not any(getattr(k, "race", False) for k in draft.kernels(s))
+    assert not draft.peer_key(s).race_head
+
+
 def test_a_tp4_draft_plan_holds_no_race_build(mods, monkeypatch):
     """The race arms on a vocab shard of at most ``race_sample.RACE_REF_SHARD`` ids (TP8's): a TP4 lossless draft
     plan holds no race build and lays out no race records."""

@@ -187,8 +187,10 @@ class Deploy:
     parallel step's row gather has the custom all-gather, the check, timeline
     and debug builds, (the draft) whether its embedding is the peer gather,
     the speculative config's drafted tokens a request (0: no drafter; a
-    verify request is one row more), and the pool's PAGE in tokens
-    (``kv_cache_block_size``: ``Config`` sets V4.1's to 128)."""
+    verify request is one row more), whether the DSpark confidence scheduler
+    runs (``confidence_schedule``: the race draft never arms under it), and
+    the pool's PAGE in tokens (``kv_cache_block_size``: ``Config`` sets
+    V4.1's to 128)."""
 
     tp: int
     dp: int = 1
@@ -205,6 +207,7 @@ class Deploy:
     debug: bool = False
     embed_peer: bool = False
     num_speculative_tokens: int = 0
+    confidence_schedule: bool = False
     block_size: int = 128
 
 
@@ -1075,19 +1078,32 @@ def _draft(shapes, width, experts, topk, deploy: Deploy, config) -> StepPlan:
     pool = deploy_pool(config, deploy)
     plan = _draft_stages(shapes, width, experts, topk, deploy, pool)
     heads = _draft_head_keys(plan, config)
-    return replace(plan, draft_head_keys=heads, draft_race_keys=_draft_race_keys(heads))
+    return replace(
+        plan, draft_head_keys=heads, draft_race_keys=_draft_race_keys(heads, deploy)
+    )
 
 
-def _draft_race_keys(heads: tuple) -> tuple:
+def _draft_race_keys(heads: tuple, deploy: Deploy) -> tuple:
     """The race builds of the head builds ``heads`` up to the race draft's
-    batch (``race_sample.race_max_rows``), where the lossless race draft is
-    armed (``ATOM_SPEC_LOSSLESS_SAMPLING`` and ``ATOM_SPEC_LOSSLESS_RACE``);
-    a request count its build refuses left out."""
+    batch (``race_sample.race_max_rows``), where the lossless race draft can
+    arm on ``deploy`` (``ATOM_SPEC_LOSSLESS_SAMPLING`` and
+    ``ATOM_SPEC_LOSSLESS_RACE`` on, no confidence scheduler, at most
+    ``race_verify.SLOTS - 1`` drafts a request: the deployment's terms of
+    ``DSparkLossless.race_unsupported_reason``; its shard and GPU terms are
+    ``race_head_keys``' and the mono plan's); a request count its build
+    refuses left out."""
     from atom.utils import envs
 
     if not (envs.ATOM_SPEC_LOSSLESS_SAMPLING and envs.ATOM_SPEC_LOSSLESS_RACE):
         return ()
     if not envs.ATOM_SPEC_LOSSLESS_RACE_HEAD:
+        return ()
+    if deploy.confidence_schedule:
+        return ()
+    # imported here: the race verify's module imports Triton
+    from atom.model_ops.spec_sampling.verify.race_verify import SLOTS
+
+    if deploy.num_speculative_tokens + 1 > SLOTS:
         return ()
     return race_head_keys(heads)
 
