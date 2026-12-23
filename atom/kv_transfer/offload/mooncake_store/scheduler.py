@@ -1100,7 +1100,7 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
         lookup found; the keys are built on the keeper's thread."""
         images = ()
         if self._lookup_client.backend.image_probe is not None:
-            images = tuple(getattr(seq, "_store_found_images", ()) or ())
+            images = self._lookup_client.found_images(sid, seq)
         return (sid, seq, int(hit) // self.chunk_size, images)
 
     def _harvest_kept_leases(self, *, prune: bool = False) -> None:

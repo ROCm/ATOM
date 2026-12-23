@@ -510,8 +510,11 @@ def test_joint_state_images_survive_index_consumption_for_keeper(monkeypatch, cl
             objects[key] = b"kv"
         for key in image_keys:
             objects[key] = b"state"
-        assert client.lookup(request, "10") == 40
-        assert client.take_found_images("10") == images
+        lookup = instance._lookup_client
+        assert lookup.submit(request, "10")
+        wait_for(lambda: lookup.answered("10"))
+        assert lookup.lookup(request, "10") == 40
+        assert lookup.take_found_images("10", request) == tuple(images)
         assert tuple(request._store_found_images) == tuple(images)
         request.offload_joint = SimpleNamespace(load_hash=images[-1])
         sid = armed(instance, request)

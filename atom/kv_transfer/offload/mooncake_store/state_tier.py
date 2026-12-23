@@ -1069,6 +1069,6 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
     def get_num_new_matched_tokens(self, seq):
         matched = super().get_num_new_matched_tokens(seq)
         # The lookup's found images, indexed before admission weighs them.
-        for h in self._lookup_client.backend.take_found_images(str(seq.id)):
+        for h in self._lookup_client.take_found_images(str(seq.id), seq):
             self._block_manager.state_offload.note_stored(h)
         return matched

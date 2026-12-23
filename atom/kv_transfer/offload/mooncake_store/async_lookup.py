@@ -265,6 +265,9 @@ class AsyncStoreLookup(LookupClient):
         self._keeper: _Keeper | None = None
         self.pending = {}
         self._pending_seqs = {}
+        self._pending_tokens = {}
+        self._found_images: OrderedDict = OrderedDict()
+        self._keeper_images: OrderedDict = OrderedDict()
         # sid -> when its Store query was sent: the read lease the answer grants
         # runs from then, not from when the scheduler takes the answer.
         self.asked_at: OrderedDict = OrderedDict()
@@ -286,14 +289,64 @@ class AsyncStoreLookup(LookupClient):
             self._next_warning_at[what] = now + 60.0
         logger.warning("Mooncake Store %s failed; %s: %s", what, outcome, exc)
 
-    def _query(self, seq, sid):
+    def _query(self, seq, sid, token):
         with self.backend_slot.take():
             with self.lock:
+                if self._pending_tokens.get(sid) is not token:
+                    return None
                 self.asked_at[sid] = time.monotonic()
                 self.asked_at.move_to_end(sid)
                 while len(self.asked_at) > 2 * self.capacity:
                     self.asked_at.popitem(last=False)
-            return self.backend.lookup(seq, lookup_id=sid)
+            images = ()
+            try:
+                result = self.backend.lookup(seq, lookup_id=sid)
+            finally:
+                # A new query cannot publish backend images while this call
+                # holds the backend slot. Retired answers are consumed here.
+                take_images = getattr(self.backend, "take_found_images", None)
+                if take_images is not None:
+                    images = tuple(take_images(sid))
+                with self.lock:
+                    if self._pending_tokens.get(sid) is not token:
+                        self._discard_retired_query(seq)
+            with self.lock:
+                if self._pending_tokens.get(sid) is not token:
+                    self._discard_retired_query(seq)
+                    return None
+                if result is None:
+                    images = ()
+                for cache in (self._found_images, self._keeper_images):
+                    if images:
+                        cache[sid] = (seq, images)
+                        cache.move_to_end(sid)
+                        while len(cache) > self.capacity:
+                            cache.popitem(last=False)
+                    else:
+                        cache.pop(sid, None)
+                return result
+
+    @staticmethod
+    def _discard_retired_query(seq):
+        if hasattr(seq, "_store_found_images"):
+            seq._store_found_images = ()
+        if hasattr(seq, "_kv_store_chunk_hashes"):
+            del seq._kv_store_chunk_hashes
+
+    def found_images(self, sid, seq):
+        """The latest accepted ticket's images for the keeper, without taking."""
+        with self.lock:
+            answer = self._keeper_images.get(sid)
+            return answer[1] if answer is not None and answer[0] is seq else ()
+
+    def take_found_images(self, sid, seq):
+        """Take accepted images for this request's state index once."""
+        with self.lock:
+            answer = self._found_images.get(sid)
+            if answer is None or answer[0] is not seq:
+                return ()
+            del self._found_images[sid]
+            return answer[1]
 
     def query_started(self, sid):
         """When the Store query behind `sid`'s answer was sent; None if unknown."""
@@ -304,11 +357,15 @@ class AsyncStoreLookup(LookupClient):
         with self.lock:
             if self.closed or sid in self.pending or len(self.pending) >= self.capacity:
                 return False
-            future = self.executor.submit(self._query, seq, sid)
+            token = object()
+            future = self.executor.submit(self._query, seq, sid, token)
             if future is None:
                 return False
             self.pending[sid] = future
             self._pending_seqs[sid] = seq
+            self._pending_tokens[sid] = token
+            self._found_images.pop(sid, None)
+            self._keeper_images.pop(sid, None)
             future.add_done_callback(_lookup_answered)
             return True
 
@@ -326,6 +383,7 @@ class AsyncStoreLookup(LookupClient):
                     self.discarded.remove(sid)
                     self.pending.pop(sid, None)
                     self._pending_seqs.pop(sid, None)
+                    self._pending_tokens.pop(sid, None)
                     if f is not None and not f.cancelled():
                         try:
                             hit = f.result()
@@ -374,6 +432,7 @@ class AsyncStoreLookup(LookupClient):
             if self.pending.get(sid) is f and f.done():
                 self.pending.pop(sid)
                 self._pending_seqs.pop(sid, None)
+                self._pending_tokens.pop(sid, None)
         return result
 
     def clear_lookup_status(self, sid):
@@ -381,6 +440,9 @@ class AsyncStoreLookup(LookupClient):
             self.asked_at.pop(sid, None)
             f = self.pending.pop(sid, None)
             self._pending_seqs.pop(sid, None)
+            self._pending_tokens.pop(sid, None)
+            self._found_images.pop(sid, None)
+            self._keeper_images.pop(sid, None)
             if f is not None:
                 f.cancel()
             self.discarded.discard(sid)
@@ -663,6 +725,9 @@ class AsyncStoreLookup(LookupClient):
                 f.cancel()
             self.pending.clear()
             self._pending_seqs.clear()
+            self._pending_tokens.clear()
+            self._found_images.clear()
+            self._keeper_images.clear()
         # Daemon workers: a hung Store RPC does not hold engine exit.
         self.executor.shutdown()
         self.renew_executor.shutdown()
