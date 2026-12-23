@@ -447,21 +447,28 @@ class MovesAsRegionsTest(unittest.TestCase):
         }
         self.assertFalse(self.regions(caches, self.tensors(100, 200)))
 
-    def test_per_request_state_beside_a_plane_is_refused(self):
+    def test_a_hybrid_mha_pool_with_planes_moves_as_regions(self):
+        # Qwen3.5 under fp8 KV: scale planes beside K and V, recurrent state in slots.
         caches = {
             "l0": self.cache(100, 200),
             "s0": self.cache(600, 700, per_request_state=True),
         }
+        self.assertTrue(self.regions(caches, self.tensors(100, 200, 500)))
+
+    def test_a_hybrid_mla_pool_with_an_extra_plane_is_refused(self):
+        caches = {
+            "l0": self.cache(100, None),
+            "s0": self.cache(600, 700, per_request_state=True),
+        }
         with self.assertRaisesRegex(NotImplementedError, "plane_500"):
-            self.regions(caches, self.tensors(100, 200, 500))
+            self.regions(caches, self.tensors(100, 500))
 
     def test_a_state_tensor_does_not_cover_a_page(self):
         caches = {
             "l0": self.cache(100, 200),
             "s0": self.cache(600, 700, per_request_state=True),
         }
-        with self.assertRaisesRegex(NotImplementedError, "plane_600"):
-            self.regions(caches, self.tensors(100, 200, 600))
+        self.assertTrue(self.regions(caches, self.tensors(100, 200, 600)))
 
     def test_real_pools_route_by_the_pages_they_publish(self):
         # The pools' own `transfer_pages` decide the route, so an fp8 pool's scale

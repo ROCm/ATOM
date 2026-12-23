@@ -457,7 +457,7 @@ class WritePathTest(unittest.TestCase):
             )
         return caches
 
-    def register(self, conn, kv_caches):
+    def register(self, conn, kv_caches, transfer_tensors=None):
         """Run `register_kv_caches` with the listener stubbed; return its metadata."""
         conn.kv_cache_shape = None
         conn.blocks_per_chunk = None
@@ -466,7 +466,7 @@ class WritePathTest(unittest.TestCase):
         conn.side_channel_port = 7401
         advertised = []
         conn._handshake_listener = lambda metadata, *_rest: advertised.append(metadata)
-        conn.register_kv_caches(kv_caches)
+        conn.register_kv_caches(kv_caches, transfer_tensors)
         conn._handshake_listener_thread.join(timeout=5)
         return advertised[0]
 
@@ -1068,6 +1068,135 @@ class WritePathTest(unittest.TestCase):
         state.v_cache = self.torch.zeros((5, 2, 4, 4))
         with self.assertRaises(ValueError):
             conn._register_state("layer_0", state)
+
+    def fp8_hybrid(
+        self,
+        *,
+        producer: bool,
+        blocks: int = 6,
+        slots: int = 4,
+        transfer_slots: int = 0,
+    ):
+        """A registered fp8 MHA + recurrent-state pool; its writes copy memory."""
+        import ctypes
+        import types
+
+        from atom.kv_transfer.disaggregation.types import KVTransferTensors
+        from atom.model_ops.attentions.mha_kv_pool import MhaKvPool
+
+        pool = MhaKvPool(
+            layers=2,
+            block_size=16,
+            num_kv_heads=2,
+            head_dim=32,
+            kv_dtype=self.torch.float8_e4m3fnuz,
+        )
+        pool.allocate(blocks, "cpu")
+        caches = {"layer_0": self.hybrid_caches(slots)["layer_0"]}
+        for row, name in enumerate(("layer_1", "layer_2")):
+            k, v = pool.kv_views(row)
+            caches[name] = types.SimpleNamespace(
+                k_cache=k, v_cache=v, per_request_state=False
+            )
+        pages = pool.transfer_pages("mha", role_prefix="mha", layers=[1, 2])
+
+        conn = self.make(producer=producer)
+        conn._config.state_transfer_slots = transfer_slots
+
+        def write(sizes, local_offsets, remote_offsets, session):
+            conn.writes.append(session)
+            local, remote = (int(desc.split(b"+")[0]) for desc in session)
+            for size, src, dst in zip(sizes, local_offsets, remote_offsets):
+                ctypes.memmove(remote + dst, local + src, size)
+            return FakeStatus()
+
+        conn.moriio_wrapper.write_remote_data_status = write
+        conn.moriio_wrapper.get_unpack_memory_metadata = lambda desc: desc
+        conn.moriio_wrapper.build_session = lambda local, remote: (local, remote)
+        conn.advertised = self.register(conn, caches, KVTransferTensors(pages=pages))
+        conn.planes = dict(pool.region_tensors())
+        # As bytes: random ones can spell a NaN, which equals nothing.
+        state = caches["layer_0"]
+        conn.state = [
+            t.view(slots, -1).view(self.torch.uint8)
+            for t in (state.k_cache, state.v_cache)
+        ]
+        return conn
+
+    def test_an_fp8_hybrid_push_carries_the_scales_and_the_state(self):
+        producer = self.fp8_hybrid(producer=True)
+        consumer = self.fp8_hybrid(producer=False, blocks=8, slots=5)
+        producer.remote_moriio_metadata = {"engine": consumer.advertised}
+        producer.layer_name_to_remote_kv_cache_metadata = {
+            "engine": consumer.layer_name_to_local_kv_cache_metadata
+        }
+        for tensor in (*producer.planes.values(), *producer.state):
+            tensor.random_(1, 256)
+        src, dst = [1, 2, 5], [7, 0, 3]
+
+        producer._write_blocks(
+            self.push_request(
+                src_block_ids=src, dst_block_ids=dst, src_slot_index=1, dst_slot_index=4
+            ),
+            "engine",
+        )
+
+        self.assertEqual(
+            {name.split(".")[0] for name in producer.planes},
+            {"k", "v", "k_scale", "v_scale"},
+        )
+        untouched = [b for b in range(8) if b not in dst]
+        for name, sent in producer.planes.items():
+            got = consumer.planes[name]
+            self.assertTrue(self.torch.equal(got[dst], sent[src]), name)
+            self.assertFalse(got[untouched].any(), name)
+        for sent, got in zip(producer.state, consumer.state):
+            self.assertTrue(self.torch.equal(got[4], sent[1]))
+            self.assertFalse(got[:4].any())
+
+    def test_an_fp8_hybrid_push_waits_for_the_copy_to_its_transfer_slot(self):
+        import types
+        from unittest import mock
+
+        # Slots 0-1 are live, 2-3 are transfer slots.
+        producer = self.fp8_hybrid(producer=True, slots=4, transfer_slots=2)
+        consumer = self.fp8_hybrid(producer=False)
+        request = self.push_request(src_slot_index=2, dst_slot_index=0)
+        engine_id = producer._write_engine_id(request)
+        producer.remote_moriio_metadata = {engine_id: consumer.advertised}
+        producer.layer_name_to_remote_kv_cache_metadata = {
+            engine_id: consumer.layer_name_to_local_kv_cache_metadata
+        }
+        producer._write_target_ready = lambda request: True
+        self.assertEqual(producer._first_transfer_slot, 2)
+
+        producer._write_requests.put(request)
+        producer._service_write_requests()
+        self.assertEqual(producer.writes, [])
+
+        copied = types.SimpleNamespace(record=lambda: None, query=lambda: False)
+        with mock.patch.object(self.torch.cuda, "Event", lambda: copied):
+            producer.note_state_stages({request["transfer_id"]: (0, 2)})
+        producer._service_write_requests()
+        self.assertEqual(producer.writes, [])
+
+        for tensor in producer.state:
+            tensor[2].random_(1, 256)
+        copied.query = lambda: True
+        producer._service_write_requests()
+        for sent, got in zip(producer.state, consumer.state):
+            self.assertTrue(self.torch.equal(got[0], sent[2]))
+
+    def test_an_fp8_hybrid_push_without_its_state_slot_writes_nothing(self):
+        producer = self.fp8_hybrid(producer=True)
+        consumer = self.fp8_hybrid(producer=False)
+        producer.remote_moriio_metadata = {"engine": consumer.advertised}
+        with self.assertRaises(ValueError):
+            producer._write_blocks(self.push_request(), "engine")
+        self.assertEqual(producer.writes, [])
+
+        consumer._request_write("d1", self.recv_meta([4], [2]))
+        self.assertEqual(consumer.sent, [])
 
     def test_a_stateless_request_names_no_state_slot(self):
         conn = self.make(producer=False)
