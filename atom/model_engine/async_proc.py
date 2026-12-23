@@ -466,6 +466,12 @@ class AsyncIOProcManager:
     # each time `wake` is called meanwhile.
     while_forward = None
     _wake_queued = False
+    # Replies of `call_func(reply_lag=...)` calls not taken yet.
+    _owed_replies = 0
+    # If set, called from the KV output threads for a reply that reports
+    # progress, and for the rest of its aggregation's replies (`_note_kv_reply`).
+    on_kv_progress = None
+    _kv_progress_pending = False
 
     # The public collective_rpc runs only these.
     _PUBLIC_RPC_METHODS: ClassVar[frozenset[str]] = COLLECTIVE_RPC_METHODS
@@ -742,6 +748,7 @@ class AsyncIOProcManager:
                 self.kv_outputs_queues[worker_id].put_nowait(obj)
                 if self.kv_progress_event is not None:
                     self.kv_progress_event.set()
+                self._note_kv_reply(obj)
         finally:
             output_socket.close(linger=0)
             logger.debug(f"{self.label}: kv output thread {worker_id} exit")
@@ -1014,23 +1021,55 @@ class AsyncIOProcManager:
             )
             barrier.abort()
 
-    def call_func(self, func_name: str, *args, wait_out: bool = False):
-        """Standard RPC call for non-KV operations."""
+    def _note_kv_reply(self, output) -> None:
+        """Call `on_kv_progress` for a KV reply that reports progress, and for
+        every later reply of its aggregation: any of them may complete it."""
+        wake = self.on_kv_progress
+        if wake is None:
+            return
+        is_empty = getattr(output, "is_empty", None)
+        if self._kv_progress_pending or not (callable(is_empty) and is_empty()):
+            self._kv_progress_pending = True
+            wake()
+
+    def call_func(
+        self,
+        func_name: str,
+        *args,
+        wait_out: bool = False,
+        reply_lag: int | None = None,
+    ):
+        """Standard RPC call for non-KV operations. A `reply_lag` call's reply is
+        owed and taken once more than `reply_lag` are owed; `wait_out` takes the
+        owed replies first."""
         if logger.isEnabledFor(logging.DEBUG):
             logger.debug(f"{self.label}: call_func {func_name} {args}")
         args = self._block_table_encoder.encode_rpc(func_name, args)
         msg = (func_name, *args)
         self.rpc_broadcast_mq.enqueue(msg)
+        if reply_lag is not None:
+            self._owed_replies += 1
+            while self._owed_replies > reply_lag:
+                self._take_reply(func_name)
+                self._owed_replies -= 1
+            return None
         if wait_out:
+            while self._owed_replies:
+                self._take_reply(func_name)
+                self._owed_replies -= 1
+            return self._take_reply(func_name)
+
+    def _take_reply(self, func_name: str):
+        """The oldest reply on the primary channel."""
+        ret = self.outputs_queue.get()
+        while ret is _WAKE:
+            self._wake_queued = False
+            if func_name in _FORWARD_RPCS and self.while_forward is not None:
+                self.while_forward()
             ret = self.outputs_queue.get()
-            while ret is _WAKE:
-                self._wake_queued = False
-                if func_name in _FORWARD_RPCS and self.while_forward is not None:
-                    self.while_forward()
-                ret = self.outputs_queue.get()
-            if isinstance(ret, SystemExit):
-                raise ret
-            return ret
+        if isinstance(ret, SystemExit):
+            raise ret
+        return ret
 
     def wake(self) -> None:
         """Any thread: have the `call_func` that waits for a forward call
@@ -1123,6 +1162,7 @@ class AsyncIOProcManager:
             ]
         )
         self._pending_kv_aggregation = None
+        self._kv_progress_pending = False
         # Keep the completion query pipelined: workers can produce this next
         # snapshot while EngineCore processes the completed one and executes
         # the following forward. This still leaves exactly one outstanding RPC.
