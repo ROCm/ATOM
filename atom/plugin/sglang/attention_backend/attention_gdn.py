@@ -22,6 +22,12 @@ from atom.model_ops.attentions.gdn_attn import (
 )
 from atom.model_ops.fla_ops import fused_recurrent_gated_delta_rule
 from atom.model_ops.fla_ops.chunk import pop_last_intermediate_states
+from atom.model_ops.fla_ops.gdn_fused_decode import (
+    in_proj_rows,
+    try_fused_decode,
+    try_fused_verify,
+    warn_unused,
+)
 from atom.model_ops.fla_ops.gdn_prefill_front import FrontSchedule, try_prefill_front
 from atom.model_ops.fla_ops.replayssm import replayssm_gated_delta_rule
 from atom.model_ops.mamba_ops.causal_conv1d import GDNGating, causal_conv1d_update
@@ -501,25 +507,43 @@ _GDN_STEP: ContextVar[_GDNStep | None] = ContextVar(
 
 
 class SGLangGatedDeltaNet(GatedDeltaNet):
-    """ATOM GDN under SGLang. TARGET_VERIFY runs ReplaySSM, or the batched path
-    with ``ATOM_ENABLE_REPLAYSSM=0``."""
+    """ATOM GDN under SGLang. TARGET_VERIFY runs ReplaySSM, or with
+    ``ATOM_ENABLE_REPLAYSSM=0`` the batched path or aiter's fused verify."""
 
     # ReplaySSM verify computes the gates in the conv launch
     # (ATOM_SGLANG_REPLAYSSM_FUSED_FRONT, read when the layer is built).
     replayssm_fused_front = False
+    # aiter's fused decode and verify, bound when the layer is built if it runs them.
+    # Each returns False for a batch it leaves to the unfused path.
+    fused_decode = None
+    fused_verify = None
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.replayssm_fused_front = envs.ATOM_SGLANG_REPLAYSSM_FUSED_FRONT
         # Eager extends run aiter's FlyDSL prefill front
-        # (ATOM_ENABLE_GDN_PREFILL_FRONT, read when the layer is built). The front
-        # has no conv bias and applies SiLU.
-        if (
-            envs.ATOM_ENABLE_GDN_PREFILL_FRONT
-            and self.conv1d.bias is None
-            and (self.activation is True or self.activation in ("silu", "swish"))
-        ):
+        # (ATOM_ENABLE_GDN_PREFILL_FRONT, read when the layer is built).
+        if envs.ATOM_ENABLE_GDN_PREFILL_FRONT and self._has_aiter_conv():
             self.prefill_front = self._run_prefill_front
+        # Decode and the batched verify run aiter's fused kernels
+        # (ATOM_ENABLE_GDN_FUSED_DECODE, read when the layer is built), which read
+        # the model's [q|k|v|z] and [b|a] projection rows.
+        if (
+            envs.ATOM_ENABLE_GDN_FUSED_DECODE
+            and self._has_aiter_conv()
+            and kwargs.get("flat_in_proj_rows", False)
+        ):
+            self.fused_decode = self._run_fused_decode
+            self.fused_verify = self._run_fused_verify
+            # The kernels read fp32; the checkpoint's A_log is BF16. Retyping the
+            # parameter before the weights load lets every (re)load cast into it.
+            self.A_log.data = self.A_log.data.float()
+
+    def _has_aiter_conv(self) -> bool:
+        """aiter's fused kernels have no conv bias and apply SiLU."""
+        return self.conv1d.bias is None and (
+            self.activation is True or self.activation in ("silu", "swish")
+        )
 
     def _run_prefill_front(
         self,
@@ -552,6 +576,87 @@ class SGLangGatedDeltaNet(GatedDeltaNet):
             schedule,
         )
 
+    def _fused_inputs(
+        self,
+        mixed_qkv: torch.Tensor,
+        b: torch.Tensor,
+        conv_states: torch.Tensor,
+        ssm_states_vk: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
+        weight = self.conv1d.weight
+        return (
+            *in_proj_rows(mixed_qkv, b, self.value_dim // self.tp_size),
+            conv_states,
+            weight.view(weight.size(0), weight.size(-1)),
+            self.A_log,
+            self.dt_bias,
+            ssm_states_vk,
+        )
+
+    def _has_vk_pool(self) -> bool:
+        """Whether the state is stored as VK, which the fused kernels address: the
+        FlyDSL decode policy lays the pool out so."""
+        policy = self.gdn_flydsl_policy
+        if policy is None:
+            return False
+        if not policy.decode:
+            warn_unused(replayssm=replayssm_enabled())
+        return policy.decode
+
+    def _run_fused_decode(
+        self, mixed_qkv: torch.Tensor, b: torch.Tensor, core_attn_out: torch.Tensor
+    ) -> bool:
+        """Run a decode batch through aiter's fused kernel, or return False."""
+        if not self._has_vk_pool():
+            return False
+        ctx = get_forward_context()
+        metadata = getattr(ctx.attn_metadata, "gdn_metadata", None)
+        if metadata is None or metadata.num_decodes == 0:
+            return False
+        cache = ctx.kv_cache_data[f"layer_{self.layer_num}"]
+        return try_fused_decode(
+            # The policy's cache tensor is a logical KV view of the VK pool.
+            self._fused_inputs(
+                mixed_qkv, b, cache.k_cache, cache.v_cache.transpose(-1, -2)
+            ),
+            core_attn_out,
+            # SGLang updates each request's slot in place, so this one table is
+            # both the read and the write slots.
+            metadata.non_spec_state_indices_tensor,
+            self.num_k_heads // self.tp_size,
+        )
+
+    def _run_fused_verify(
+        self,
+        *,
+        layer_cache: Any,
+        cache_indices: torch.Tensor,
+        mixed_qkv: torch.Tensor,
+        b: torch.Tensor,
+        core_attn_out: torch.Tensor,
+        bs: int,
+        draft_token_num: int,
+    ) -> bool:
+        """Run the batched verify through aiter's fused kernel, or return False.
+
+        It fills the same buffers as `_verify_batched_ssm`, but also shifts the
+        live conv state past the whole draft. SGLang's commit rewrites that state
+        for every live request (at least the bonus token is accepted), and takes
+        the radix track slot from the per-step windows, never from the live state.
+        """
+        if not self._has_vk_pool():
+            return False
+        return try_fused_verify(
+            self._fused_inputs(mixed_qkv, b, layer_cache.conv[0], layer_cache.temporal),
+            core_attn_out,
+            cache_indices,
+            layer_cache.intermediate_ssm,
+            self._spec_conv_slot_table(bs, mixed_qkv.device).view(-1),
+            layer_cache.intermediate_conv_window[0],
+            self.num_k_heads // self.tp_size,
+            draft_token_num,
+        )
+
     def forward(
         self,
         mixed_qkv: torch.Tensor,
@@ -565,6 +670,11 @@ class SGLangGatedDeltaNet(GatedDeltaNet):
         forward_batch = get_current_forward_batch()
         step = None if forward_batch is None else _GDNStep.current(forward_batch)
         if step is None or not step.verify:
+            fused = self.fused_decode
+            if fused is not None and fused(mixed_qkv, b, core_attn_out):
+                if step is not None:
+                    self._track_mamba_states(step, mixed_qkv)
+                return core_attn_out
             if mixed_qkv.stride(-1) != 1:
                 mixed_qkv = mixed_qkv.contiguous()
             dtype = mixed_qkv.dtype
@@ -642,6 +752,7 @@ class SGLangGatedDeltaNet(GatedDeltaNet):
             self.conv1d.weight.size(0), self.conv1d.weight.size(-1)
         )
 
+        fused = self.fused_verify
         replay = replayssm_enabled()
         if replay:
             self._verify_replayssm(
@@ -658,7 +769,15 @@ class SGLangGatedDeltaNet(GatedDeltaNet):
                 bs=bs,
                 draft_token_num=draft_token_num,
             )
-        else:
+        elif fused is None or not fused(
+            layer_cache=layer_cache,
+            cache_indices=cache_indices,
+            mixed_qkv=mixed_qkv,
+            b=b,
+            core_attn_out=core_attn_out,
+            bs=bs,
+            draft_token_num=draft_token_num,
+        ):
             self._verify_batched_ssm(
                 layer_cache=layer_cache,
                 conv_states=conv_states,
@@ -1221,9 +1340,9 @@ class SGLangGDNForwardContext:
         mode = forward_batch.forward_mode
         if mode.is_target_verify():
             # TARGET_VERIFY runs SGLangGatedDeltaNet's own conv + SSM verify
-            # (ReplaySSM, or the batched path with ATOM_ENABLE_REPLAYSSM=0) and
-            # needs no native GDN metadata. Keep the outer ATOM context active
-            # for MoE, norms and collectives.
+            # (ReplaySSM, or with ATOM_ENABLE_REPLAYSSM=0 the batched path or
+            # aiter's fused verify) and needs no native GDN metadata. Keep the
+            # outer ATOM context active for MoE, norms and collectives.
             return None
 
         bs = forward_batch.batch_size

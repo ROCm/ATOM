@@ -1170,6 +1170,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # than in a separate `fused_gdn_gating` launch. Same values; 0 restores
     # the separate launch.
     "ATOM_GDN_FUSED_GATE": lambda: _flag_env("ATOM_GDN_FUSED_GATE", "1"),
+    # SGLang plugin, Qwen3.8-Flash-Next on gfx942: set to 1 to run the GDN decode, and
+    # with ATOM_ENABLE_REPLAYSSM=0 the MTP target verify, in one aiter FlyDSL launch per
+    # layer (conv, gating, q/k L2 norm and recurrence). Read when each GDN layer is built.
+    "ATOM_ENABLE_GDN_FUSED_DECODE": lambda: _flag_env(
+        "ATOM_ENABLE_GDN_FUSED_DECODE", "0"
+    ),
     # --- ReplaySSM (linear-attention state) ---
     # Cache the SSM *inputs* (k, u, g) instead of one full recurrent state per
     # speculative token.  The state pool stops scaling with the MTP window --

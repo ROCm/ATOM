@@ -87,8 +87,8 @@ def reset_replay_runtime_for_tests() -> None:
 def replayssm_enabled() -> bool:
     """Match Native: on for speculative serving unless the env forces it off.
 
-    ``ATOM_ENABLE_REPLAYSSM=0`` runs the batched verify path, which writes
-    every step's state into ``intermediate_ssm``.
+    ``ATOM_ENABLE_REPLAYSSM=0`` runs the batched verify path or aiter's fused
+    verify, which write every step's state into ``intermediate_ssm``.
     ``ATOM_ENABLE_REPLAYSSM=1`` forces the ring even without server args
     (tests). Unset follows the server's speculative steps or algorithm
     (MTP, DFLASH, ...).
