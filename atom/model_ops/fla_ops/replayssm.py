@@ -1704,7 +1704,8 @@ def _mm_verify_fits(
     Precondition, not checked here: ``beta`` is one scalar per head, shape
     ``[T, HV]`` (``beta.ndim != v.ndim``); the kernel has no per-channel
     (``IS_BETA_HEADWISE``) path.  Every ATOM GDN layer passes that form, from
-    `fused_gdn_gating`, and the route is fixed before any beta is seen.
+    `fused_gdn_gating` or `causal_conv1d_update(gating=...)`, and the route is
+    fixed before any beta is seen.
     """
     return (
         not is_kda
