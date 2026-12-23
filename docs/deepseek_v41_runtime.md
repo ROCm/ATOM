@@ -144,6 +144,17 @@ with `enforce_eager=False` and `CompilationConfig(level=0, ...)`:
 - `cudagraph_mode=CUDAGraphMode.TR_HYBRID` records the forward as token
   graphs, attention running eagerly between their segments.
 
+A native prefill fuses the SWA window producer, with TP or DP attention and
+decoder bounded replay on or off, when it uses FP8 KV or A8W4 (FP4 KV)
+attention, TBO is off, no plugin serves it, it is not a disaggregated decode
+instance, and the GPU is gfx950 or gfx1250, where the fused kernels were
+measured. The RoPE/quantization kernels
+snapshot the SWA history into the step's staging source and commit the new ring
+rows themselves, so attention reads staging and no window write follows it.
+Under bounded replay the encoder layers and the forward's own rows are fused;
+the decoder tail, which records in a request graph, keeps the separate snapshot
+and the commit behind attention, as does every other configuration.
+
 Under either mode a decode forward runs the width the step declares --
 `running_bs` requests and `running_tokens` rows -- rather than the scheduled
 batch, because a replay runs the width it was captured at whatever the batch
