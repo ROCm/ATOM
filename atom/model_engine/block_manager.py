@@ -4345,8 +4345,15 @@ class BlockManager:
         """
         self.kv.free_many(block_ids)
 
+    def release_unread_prefix(self, seq: Sequence, blocks: int) -> None:
+        """Free a finished P/D source's first ``blocks`` blocks, which no decode
+        reads; they stay hashed, and `deallocate` frees only the rest."""
+        self.kv.free_many(reversed(seq.block_table[:blocks]))
+        seq.released_prefix_blocks = blocks
+
     def deallocate(self, seq: Sequence):
-        self.kv.free_many(reversed(seq.block_table))
+        self.kv.free_many(reversed(seq.block_table[seq.released_prefix_blocks :]))
+        seq.released_prefix_blocks = 0
         seq.num_cached_tokens = 0
         # The block table is gone, so nothing of this seq is hashed any more.
         # Covers preemption too, which frees through here and re-prefills.

@@ -3094,6 +3094,20 @@ class Scheduler:
         # keyed on these blocks once nothing can read them again.
         self._connector_source_blocks_released(seq)
 
+    def _release_unread_prefix(self, req_id, blocks: int) -> None:
+        """Free the first ``blocks`` source blocks of a finished request no decode
+        reads, while only its P/D send holds it (a pending save reads them all)."""
+        seq = self._deferred_sequence(req_id)
+        if (
+            seq is None
+            or blocks <= 0
+            or seq.released_prefix_blocks
+            or getattr(seq, "_awaiting_aborted_load_cleanup", False)
+            or self.kv_connector.deferring_legs(seq) != ("send",)
+        ):
+            return
+        self.block_manager.release_unread_prefix(seq, blocks)
+
     def _save_abandon_timeout_s(self) -> float:
         """Seconds a deferred save may sit before reclamation, or 0 to disable.
 
@@ -7378,6 +7392,9 @@ class Scheduler:
                 continue
             self.failed_recving_kv_req_ids.append(req_id)
 
+        # Before the send releases below, which free only what this leaves.
+        for req_id, blocks in kv_connector_output.unread_prefix.items():
+            self._release_unread_prefix(req_id, blocks)
         finished_saving = kv_connector_output.finished_saving or ()
         for req_id in kv_connector_output.finished_sending or ():
             assert (

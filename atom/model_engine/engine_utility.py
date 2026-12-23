@@ -1526,7 +1526,10 @@ class EngineUtilityHandler:
                     "kv_blocks_vacant": kv_pool.num_free - reusable,
                     "requests_deferred_free": len(deferred_free),
                     "kv_blocks_deferred_free": physical_block_count(
-                        (seq.block_table for seq in deferred_free),
+                        (
+                            seq.block_table[seq.released_prefix_blocks :]
+                            for seq in deferred_free
+                        ),
                         kv_pool.num_blocks,
                     ),
                 }

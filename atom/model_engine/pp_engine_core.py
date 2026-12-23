@@ -467,6 +467,7 @@ class PPEngineCoreProc(EngineCore):
             finished_recving=kvoutput.finished_recving,
             failed_recving=kvoutput.failed_recving,
             received_handoffs=kvoutput.received_handoffs,
+            unread_prefix=kvoutput.unread_prefix,
         )
         if not non_offload.is_empty():
             self.scheduler._update_from_kv_xfer_finished(non_offload)
