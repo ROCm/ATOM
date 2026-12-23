@@ -1496,27 +1496,16 @@ def test_tp_shards_are_not_shared(monkeypatch):
 
 
 class FakeNodeShare:
-    """A `NodeShare` without a process group. Its first `all_gather` (the
-    ranks' `/proc` domains and IPC opt-in) answers `domains` and `ipc_enabled`
-    for each peer, defaulting to the values on this rank. If all ranks opted
-    in, the next gather returns `handles`. A gather of memfd segments returns
-    `peers`. `agree` answers its input, except on its `refuse_agreement`-th
-    call (a peer's refusal)."""
+    """Return peers' domains, IPC handles when enabled, and memfd segments.
+    Peers follow this rank's IPC setting. `agree` can model a peer refusal."""
 
     def __init__(
-        self,
-        rank=0,
-        peers=None,
-        domains=None,
-        refuse_agreement=None,
-        handles=None,
-        ipc_enabled=None,
+        self, rank=0, peers=None, domains=None, refuse_agreement=None, handles=None
     ):
         self.rank = rank
         self.peers = dict(peers or {})
         self.domains = dict(domains or {})
         self.handles = dict(handles or {})
-        self.ipc_enabled = dict(ipc_enabled or {})
         self.size = len(self.peers) + 1
         self.refuse_agreement = refuse_agreement
         self.agreements = 0
@@ -1525,13 +1514,11 @@ class FakeNodeShare:
     def all_gather(self, value):
         self.gathers += 1
         if self.gathers == 1:
-            domain, enabled = value
+            domain, self.ipc_enabled = value
             answer = {
-                r: (self.domains.get(r, domain), self.ipc_enabled.get(r, enabled))
-                for r in self.peers
+                r: (self.domains.get(r, domain), self.ipc_enabled) for r in self.peers
             }
-            self.all_ipc_enabled = enabled and all(v[1] for v in answer.values())
-        elif self.gathers == 2 and self.all_ipc_enabled:
+        elif self.gathers == 2 and self.ipc_enabled:
             answer = {r: self.handles.get(r) for r in self.peers}
         else:
             answer = self.peers
@@ -1580,6 +1567,7 @@ def record_mappings(monkeypatch):
 def shared_cudart(monkeypatch):
     """The memfd segments' runtime: registration through `FakeCudart`, and no
     ROCr IPC handle on this rank, whatever this machine has."""
+    monkeypatch.delenv("ATOM_ENGRAM_DP_IPC", raising=False)
     cudart = FakeCudart()
     monkeypatch.setattr(torch.cuda, "cudart", lambda: cudart)
     monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
@@ -1590,7 +1578,6 @@ def shared_cudart(monkeypatch):
 def test_a_shared_copy_holds_the_sources_each_on_its_own_page(
     monkeypatch, shared_cudart
 ):
-    monkeypatch.delenv("ATOM_ENGRAM_DP_IPC", raising=False)
     monkeypatch.setattr(
         _host_memory, "_shared_ipc", lambda *args: pytest.fail("IPC needs opt-in")
     )
@@ -1725,7 +1712,8 @@ def test_a_peer_without_ipc_opt_in_keeps_the_group_on_memfd(monkeypatch):
     )
     expected = object()
     monkeypatch.setattr(_host_memory, "_stitched_copy", lambda *args: expected)
-    share = FakeNodeShare(rank=0, peers={1: None}, ipc_enabled={1: False})
+    share = FakeNodeShare(rank=0, peers={1: None})
+    monkeypatch.setattr(share, "all_gather", lambda local: [local, (local[0], False)])
     assert _host_memory.pin_rows(shared_sources(), share=share) is expected
 
 

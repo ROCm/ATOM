@@ -51,7 +51,6 @@ class _Recorder:
         self.xfer_at_start = []
         self.log_level_at_start = []
         self.sdma_at_start = []
-        self.host_backing_at_start = []
 
     def Process(self, *args, **kwargs):
         recorder = self
@@ -64,9 +63,7 @@ class _Recorder:
                 recorder.sdma_at_start.append(os.environ.get(SDMA_VAR))
                 recorder.xfer_at_start.append(os.environ.get(XFER))
                 recorder.log_level_at_start.append(os.environ.get("ATOM_LOG_LEVEL"))
-                recorder.host_backing_at_start.append(
-                    (os.environ.get(USERPTR_VAR), os.environ.get(SVM_VAR))
-                )
+                assert os.environ[USERPTR_VAR] == os.environ[SVM_VAR] == "0"
 
             def is_alive(self):
                 return True
@@ -143,7 +140,6 @@ def test_model_runner_workers_start_with_the_gpu_worker_env(monkeypatch, dwdp, s
     try:
         assert recorder.sdma_at_start == [sdma, sdma]
         assert recorder.xfer_at_start == [XFER_NEVER] * 2
-        assert recorder.host_backing_at_start == [("0", "0")] * 2
         assert SDMA_VAR not in os.environ
         assert XFER not in os.environ
     finally:
@@ -186,7 +182,6 @@ def test_a_worker_nodes_tp_ranks_start_with_the_gpu_worker_env(monkeypatch):
     with stubbed_aiter():
         assert tp_multinode.serve_remote_tp_ranks(args) == 0
     assert recorder.xfer_at_start == [XFER_NEVER] * 4
-    assert recorder.host_backing_at_start == [("0", "0")] * 4
     assert XFER not in os.environ
 
 
@@ -214,6 +209,5 @@ def test_diffusion_workers_start_with_the_gpu_worker_env(monkeypatch):
             socket.close(linger=0)
         manager.ctx.term()
     assert recorder.xfer_at_start == [XFER_NEVER] * 2
-    assert recorder.host_backing_at_start == [("0", "0")] * 2
     # the worker's log level still reaches it beside the GPU environment
     assert recorder.log_level_at_start == ["DEBUG", "DEBUG"]

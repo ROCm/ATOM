@@ -1111,13 +1111,11 @@ def _shared_copy(share: NodeShare, sources):
         total += max(-(-src.numel() * src.element_size() // _PAGE), 1) * _PAGE
     # one copy a node: its ranks of `share` (a DP group may span nodes), which
     # open each other's descriptors through /proc
-    domains, ipc = zip(
-        *share.all_gather((_proc_domain(), envs.ATOM_ENGRAM_DP_IPC)), strict=True
-    )
-    domains = list(domains)
+    ranks = share.all_gather((_proc_domain(), envs.ATOM_ENGRAM_DP_IPC))
+    domains = [domain for domain, _ in ranks]
     _one_domain_a_node(domains)
     members = [r for r, d in enumerate(domains) if d == domains[share.rank]]
-    if all(ipc):
+    if all(enabled for _, enabled in ranks):
         owners = sorted({domains.index(d) for d in domains})
         shared = _shared_ipc(share, sources, offsets, total, members[0], owners)
         if shared is not None:
