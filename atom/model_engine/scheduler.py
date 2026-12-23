@@ -1641,14 +1641,11 @@ class Scheduler:
                 bypass_left -= 1
             if not self._is_admittable_prefill(seq):
                 continue
-            if walked and (
-                self.block_manager.shared_prefix_pending(seq)
-                or self._head_waits_on_tier_lookup(seq)
-            ):
-                # Past a walk Phase 2 parks it among the prefix waiters (its
-                # prefix is still copying in, or its tier lookup is in
-                # flight), so it runs nothing this tick; the bound was spent
-                # above.
+            if walked and self._waits_on_prefix(seq):
+                # Phase 2 parks it among the prefix waiters (walked or not), so
+                # it runs nothing this tick; the bound was spent above. Only
+                # this skip needs the walk: before one, the probe counts it,
+                # as on main.
                 continue
             tier_waiter = self._tier_waiter_resume(seq)
             offload_resume = tier_waiter is not None
@@ -2147,21 +2144,11 @@ class Scheduler:
             if seq.status == SequenceStatus.ABORTED:
                 examined += 1
                 continue
-            if self.block_manager.shared_prefix_pending(seq):
-                # Phase 2 parks it among the prefix waiters until its prefix
-                # lands from another rank's pool. Asking starts that copy, as
-                # a walk below would, so the probe reports what Phase 2 does.
-                # Past a walk it was charged above already.
-                if not walked:
-                    lookup_skips -= 1
-                    if lookup_skips < 0:
-                        break
-                continue
-            if self._head_waits_on_tier_lookup(seq):
-                # Phase 2 skips it until its lookup answers (`prefix_waiters`),
-                # so reporting it prefillable would make the delayer count a
-                # rank that then runs a dummy prefill. Past a walk it was
-                # charged above already.
+            if self._waits_on_prefix(seq):
+                # Phase 2 parks it among the prefix waiters, so reporting it
+                # prefillable would make the delayer count a rank that then
+                # runs a dummy prefill. Past a walk it was charged above
+                # already.
                 if not walked:
                     lookup_skips -= 1
                     if lookup_skips < 0:
@@ -2195,8 +2182,9 @@ class Scheduler:
 
     def _spends_bypass(self, seq: Sequence) -> bool:
         """Whether Phase 2 spends the lookup bypass bound on reaching `seq`
-        once a head waits among `prefix_waiters` (a lookup waiter, or a
-        blocked head walked past): every waiting entry, admittable or not,
+        once a head waits among `prefix_waiters` (a waiter parked on a tier
+        lookup or a shared-prefix copy, or a walked-past blocked head): every
+        waiting entry, admittable or not,
         except an early load still loading. The probes charge by the same
         rule (`_can_admit_head_prefill`, `_probe_local_prefill_work`)."""
         return not (seq.id in self._early_load.entries and self._still_loading(seq))
@@ -2217,10 +2205,21 @@ class Scheduler:
 
     def _prefix_bypass_limit(self) -> int:
         """How many heads Phase 2 walks past while one is parked: behind a
-        tier-lookup waiter or a walked-past blocked head, and, on a held P/D
+        waiter parked on a tier lookup or a shared-prefix copy, or a
+        walked-past blocked head, and, on a held P/D
         decode tick, the local prefills it passes to reach receives. The
         prefillable-work probes must reach as far as Phase 2 does."""
         return min(16, self.max_num_seqs)
+
+    def _waits_on_prefix(self, seq: Sequence) -> bool:
+        """Whether Phase 2 parks `seq` among `prefix_waiters` on a prefix wait:
+        its prefix is still copying in from another rank's pool
+        (`shared_prefix_pending`; asking starts that copy, as Phase 2 would),
+        or its tier lookup is in flight (`_head_waits_on_tier_lookup`). Both
+        probes ask it, so a park one sees the other sees too."""
+        return self.block_manager.shared_prefix_pending(
+            seq
+        ) or self._head_waits_on_tier_lookup(seq)
 
     def _head_waits_on_tier_lookup(self, seq: Sequence) -> bool:
         """Whether Phase 2 would skip `seq` for its in-flight tier lookup
@@ -3281,7 +3280,8 @@ class Scheduler:
             and num_batched_tokens < prefill_budget
             and self._tick_cost < self._tick_cost_limit
         ):
-            # A lookup waiter or a walked-past head is parked, so each further
+            # A waiter parked on a tier lookup or a shared-prefix copy, or a
+            # walked-past blocked head, is parked, so each further
             # head spends the bypass budget -- except an early load in flight,
             # which is walked past for free (`_spends_bypass`, which the
             # probes charge by too).

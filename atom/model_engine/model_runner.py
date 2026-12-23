@@ -4631,8 +4631,7 @@ class ModelRunner:
         (allocating it synchronizes), where they can occur: PAGE checkpoints
         and a late prompt-end anchor, which only a P/D producer files
         (`StateRebuild.late_anchor_tokens`, as `BlockManager` reads it)."""
-        runtime = self.state_runtime
-        if runtime is None or runtime.checkpoint_spec is None:
+        if self.state_runtime.checkpoint_spec is None:
             return
         rebuild = self.config.state_rebuild
         if rebuild is None or not rebuild.late_anchor_tokens:
