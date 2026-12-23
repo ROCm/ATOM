@@ -2974,9 +2974,10 @@ class Config:
     def _init_dwdp(self) -> None:
         """Validate DWDP: pure-DP engines (TP 1, no DP attention, no EP) that
         each run a whole forward alone on one node, as a P/D prefill instance
-        (aggregated only with ATOM_DWDP_AGGREGATED); then bind the Store
-        offload's DWDP load region. Called from `prepare_config`, once the DP
-        topology is final."""
+        (aggregated only with ATOM_DWDP_AGGREGATED); record whether it is a
+        P/D prefill instance (`dwdp_prefill`) and bind the Store offload's DWDP
+        load region. Called from `prepare_config`, once the DP topology is
+        final."""
         from atom.kv_transfer.disaggregation.pd_producer import (
             disaggregated_kv_role,
         )

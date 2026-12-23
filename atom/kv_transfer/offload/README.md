@@ -763,19 +763,22 @@ Under `--enable-dwdp` a Store worker defaults to `OFFLOAD_COPY_WORKERS=2`,
 `OFFLOAD_LOAD_WORKERS=4` and `mooncake_store.load_pool_mib` 8192 (each only
 where unset; the save width stays 1 with `ATOM_STORE_SAVE_BATCH_CHUNKS`).
 These were tuned on MiniMax-M3.1-Flash DWDP4, one model and one workload; the
-region and the extra staging buffers take about 7.2 GiB more HBM from the KV
-cache per worker. On a DWDP P/D prefill instance (`kv_producer`) the worker
-also stages its packs and unpacks on per-thread side streams instead of the
-forward's (`ATOM_STORE_SIDE_STREAM_COPY=0` keeps them on the forward's). A
-DWDP prefill forward is long, and a copy queued behind it on the forward's
-stream waits for all of it; on a side stream it waits only for its own kernels.
-Side streams are refused everywhere else (aggregated DWDP, which also decodes
-and was not validated, and UMBP included): a forward kernel
+region and the extra staging buffers take up to about 7.2 GiB more HBM from
+the KV cache per worker.
+
+On a DWDP P/D prefill instance (`kv_producer`) the worker also stages its packs
+and unpacks on per-thread side streams instead of the forward's
+(`ATOM_STORE_SIDE_STREAM_COPY=0` keeps them on the forward's). A DWDP prefill
+forward is long, and a copy queued behind it on the forward's stream waits for
+all of it; on a side stream it waits only for its own kernels. A forward kernel
 that needs every CU co-resident can hang against a copy running beside it
-(`STAGES_ON_FORWARD_STREAM`), and DWDP keeps mono, such a kernel, off. A copy
-on a side stream is no longer ordered after the forwards before it, so it also
-relies on a block being freed only once the forward that last used it has
-finished on the host; under DWDP it is, as its engines defer no output.
+(`STAGES_ON_FORWARD_STREAM`); DWDP keeps mono, such a kernel, off, and the
+prefill instance is the shape side streams were run on. Aggregated DWDP also
+runs decode steps, which no run has checked, so it stays on the forward's
+stream, as does every other deployment and UMBP. A copy on a side stream is no
+longer ordered after the forwards before it, so it also relies on a block
+being freed only once the forward that last used it has finished on the host;
+under DWDP it is, as its engines defer no output.
 
 ```bash
 # Store: one master, owners on NICs no prefill worker uses (here NUMA1's).

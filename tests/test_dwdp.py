@@ -19,6 +19,7 @@ from aiter_stub import atom_without_aiter, stubbed_aiter
 from conftest import MockConfig, atom_config_double
 
 from atom.config import Config
+from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.model_engine.capabilities import (
     dp_lockstep,
     forward_dp_size,
@@ -116,6 +117,10 @@ def test_a_store_offload_gets_the_dwdp_load_region():
     Config._init_dwdp(config)
     extra = config.kv_transfer_config["connectors"][1]["kv_connector_extra_config"]
     assert extra["mooncake_store.load_pool_mib"] == 8192
+    # The Store's own sub config, all its worker sees, has no P/D connector:
+    # it still reads the prefill role bound from the whole config.
+    leaves = dict(KVConnectorFactory.leaf_connectors(config))
+    assert config.dwdp_prefill and forward_shares_cus(leaves["mooncake_store"])
 
 
 def test_only_a_dwdp_prefill_instance_shares_its_cus(monkeypatch):

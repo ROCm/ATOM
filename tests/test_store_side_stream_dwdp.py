@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""The Mooncake Store offload under --enable-dwdp: its copies stage on side
-streams (ATOM_STORE_SIDE_STREAM_COPY) and it takes the DWDP save / load widths
-and load region; nowhere else, and never for UMBP. CPU only."""
+"""The Mooncake Store offload under --enable-dwdp: on a P/D prefill instance
+its copies stage on side streams (ATOM_STORE_SIDE_STREAM_COPY), and under any
+DWDP it takes the DWDP save / load widths and load region; nowhere else, and
+never for UMBP. CPU only."""
 
 from __future__ import annotations
 
