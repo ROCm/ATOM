@@ -14,7 +14,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from atom.models.qwen38.mono.config import BATCHES, SPEC
+from atom.model_ops.qwen4_exp.qsa_cache_rules import qsa_raw_rows
+from atom.models.qwen38.mono.config import BATCHES, KV_BLOCK, SPEC
 from atom.models.qwen38.mono.families import FP8BLOCK, QUARK
 from atom.models.qwen38.mono.kernels import dual, recipe
 from atom.models.qwen38.mono.kernels.compile import (
@@ -41,6 +42,7 @@ def _resources(kind, batch, family):
         table_width=4096,
         family=family,
         replay=REPLAY,
+        raw_rows=qsa_raw_rows(KV_BLOCK, G.index_compress, SPEC - 1),
     )
     plan(prog)
     launcher = build(prog)
@@ -58,6 +60,23 @@ def _resources(kind, batch, family):
 # The CPU (gfx950 AOT) build of delta B4 spills 1 VGPR to 8 B of scratch in both families; the build on the device,
 # which the startup gate checks, passes for both (every served deployment builds B1-B4 before it serves)
 _CPU_AOT_SPILLS = {("delta", 4)}
+
+
+@pytest.mark.parametrize("layer_kind", ["qsa", "mtp"])
+def test_the_indexer_addresses_the_raw_rows_the_layer_is_built_with(layer_kind):
+    """The target's and the drafter's ``Indexer`` take the raw-row count from ``compose_layer`` (``Kernels.raw_rows``,
+    the count ``QSAPools`` checks the bound caches against), not from their own constants.
+    """
+    from atom.models.qwen38.mono.kernels.blocks.indexer import Indexer
+
+    blocks, _ = recipe.compose_layer(
+        layer_kind,
+        Scenario(BATCHES[0], SPEC),
+        geo=G,
+        table_width=4096,
+        raw_rows=16,
+    )
+    assert [b.raw_rows for b in blocks if isinstance(b, Indexer)] == [16]
 
 
 @pytest.mark.parametrize("batch", BATCHES)

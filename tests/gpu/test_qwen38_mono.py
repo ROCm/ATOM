@@ -323,9 +323,15 @@ def _pools(fp8, cached, raw):
     scale = torch.ones(PAGES, 64, 2, device="cuda") if fp8 else None
     compressed = torch.zeros(PAGES, 16, 1, 128, dtype=torch.bfloat16, device="cuda")
     rope = torch.full((PAGES, 64, 1, 3), UNWRITTEN, dtype=torch.int64, device="cuda")
-    return SimpleNamespace(k_cache=kv, v_cache=kv.clone(), k_scale_cache=scale, v_scale_cache=scale,
-                           raw_key_cache=raw, compressed_key_cache=compressed,
-                           rope_position_cache=rope if cached else None)  # fmt: skip
+    return SimpleNamespace(
+        k_cache=kv,
+        v_cache=kv.clone(),
+        k_scale_cache=scale,
+        v_scale_cache=scale,
+        raw_key_cache=raw,
+        compressed_key_cache=compressed,
+        rope_position_cache=rope if cached else None,
+    )
 
 
 def _addressing(spec):
