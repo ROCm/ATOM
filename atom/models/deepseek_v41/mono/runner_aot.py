@@ -27,6 +27,7 @@ logger = logging.getLogger("atom")
 
 # the modules registering the V4.1 runners' key types (``kernels.builds``):
 # every build ``StepPlan.kernels`` names
+# (tests/compile_only/test_deepseek_v41_mono_runner_aot.py)
 BUILDERS = tuple(
     f"atom.models.deepseek_v41.mono.kernels.{name}"
     for name in (
