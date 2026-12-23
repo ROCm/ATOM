@@ -382,7 +382,7 @@ def test_past_the_bound_with_no_raced_draft_outstanding_the_race_costs_nothing()
     st._q_slot_raced = np.zeros(st.slots.num_slots, dtype=bool)
     # A raced block of one row after them: rows 1.. name no race slot.
     rows = race_stage(st, batch(["d"]))
-    assert rows.race_row_base is not None
+    assert rows.race_row_base == 2, "publishes the last raced block's rows"
     assert a.race_row_base[0] >= 0 and (a.race_row_base[1:] == -1).all()
 
 
@@ -479,7 +479,7 @@ def test_race_rows_follow_the_q_rows_pad_and_clear_rules():
     step and a clear write none."""
     st, a = race_staging(race_slots=8)
     assert race_stage(st, batch(["a", "b"])).race_row_base == 2
-    race_stage(st, batch(["a"]))
+    assert race_stage(st, batch(["a"])).race_row_base == 2, "clears pad row 1"
     assert a.race_row_base[1] == -1
     race_stage(st, batch(["c"]), verifiable=False, verifies=False)
     assert a.race_row_base[0] == -1
