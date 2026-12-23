@@ -1627,6 +1627,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_IMAGE_URL_ALLOW_PRIVATE": lambda: (
         os.getenv("ATOM_IMAGE_URL_ALLOW_PRIVATE", "0").lower() == "1"
     ),
+    # Refuse chat sampling parameters outside the fixed contract
+    # (`serving_chat.FIXED_SAMPLING`) with a 400.
+    "ATOM_FIXED_SAMPLING_PARAMS": lambda: _flag_env("ATOM_FIXED_SAMPLING_PARAMS"),
     # --- Atomesh ---
     # Build atomesh when installing ATOM from source.
     "ATOM_MESH_BUILD": lambda: os.getenv("ATOM_MESH_BUILD", "0") == "1",
