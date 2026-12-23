@@ -621,10 +621,6 @@ Server-specific CLI arguments:
 
 All `EngineArgs` arguments are also accepted (see Section 7 for the full list).
 
-On ROCm 10.3, serve or benchmark with `ROCPROFILER_REGISTER_ENABLED=0` for performance
-(8-12% of MI355X decode), and leave it unset when profiling; see
-[Environment variables](environment_variables.md).
-
 ### Example: curl
 
 ```bash
@@ -858,6 +854,8 @@ python -m atom.benchmarks.benchmark_serving \
 
 ATOM supports PyTorch profiling via environment variables, HTTP endpoints, and
 the programmatic API.
+
+> On ROCm 10.3 the `rocm/atom-dev` images set `ROCPROFILER_REGISTER_ENABLED=0` for decode speed, under which a torch profiler trace has no GPU kernels. Start the server with `ROCPROFILER_REGISTER_ENABLED=1` to profile (see [Environment variables](environment_variables.md)).
 
 ### Configuration
 
