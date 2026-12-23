@@ -938,6 +938,14 @@ class AtomActorWorker(BaseWorker):
                 )
             else:
                 metrics["loss"] = reduce_reported_loss(lv)
+        policy_units = output.get("metrics", {}).get("policy_loss_unit")
+        metrics.pop("policy_loss_unit", None)
+        if isinstance(policy_units, list) and policy_units:
+            # Report the policy objective as "loss" so it is comparable with a
+            # no-draft run; keep the optimized total (policy + weighted draft)
+            # separately.
+            metrics["loss_with_draft"] = metrics["loss"]
+            metrics["loss"] = reduce_reported_loss(policy_units)
         metrics["lr"] = self._engine.lr_scheduler_step()
         return metrics
 
@@ -1034,6 +1042,9 @@ class AtomActorWorker(BaseWorker):
                 }
             )
             metrics["loss"] = float(combined.detach())
+            # Per-unit policy-only loss: the draft term is not normalized per
+            # unit, so the reported loss is rebuilt from this to match AR.
+            metrics["policy_loss_unit"] = float(policy_loss.detach())
             return combined, metrics
 
         # SFT dispatch: when task_type is "sft", use supervised loss instead of RL.

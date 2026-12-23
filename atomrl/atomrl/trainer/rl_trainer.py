@@ -5956,6 +5956,7 @@ class RLTrainer:
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
 
+        self._export_final_weights(total_steps)
         if self._rank == 0:
             for cb in self.callbacks:
                 cb.on_train_end(self)
@@ -7127,6 +7128,7 @@ class RLTrainer:
         if self._rollout_pipeline is not None:
             self._rollout_pipeline.close()
             self._rollout_pipeline = None
+        self._export_final_weights(total_steps)
         for cb in self.callbacks:
             cb.on_train_end(self)
         logger.info(
@@ -7167,6 +7169,32 @@ class RLTrainer:
             return done
         with pipeline.submissions_paused() if pipeline is not None else nullcontext():
             return self.run_validation()
+
+    def _export_final_weights(self, total_steps: int) -> None:
+        """Optionally persist the post-RL policy (and co-trained draft) as HF safetensors.
+
+        Evaluation-only hook, enabled by ``ATOMRL_FINAL_EXPORT_DIR``: it lets
+        acceptance be re-measured on the final checkpoints without the full
+        per-rank sharded training checkpoint. Training is unaffected when the
+        variable is unset.
+        """
+        final_export = os.environ.get("ATOMRL_FINAL_EXPORT_DIR")
+        if not final_export or self._actor_wg is None:
+            return
+        root = Path(final_export)
+        logger.info("Final export: writing post-RL weights to %s", root)
+        self._actor_wg.execute_all_sync(
+            "export_state_dict_safetensors",
+            sync_dir=str(root / "policy"),
+            publish_http=False,
+        )
+        if self.config.policy.draft.enabled:
+            self._actor_wg.execute_all_sync(
+                "export_draft_state_dict_safetensors",
+                sync_dir=str(root / "draft"),
+            )
+        (root / "DONE").write_text(str(total_steps), encoding="utf-8")
+        logger.info("Final export done: %s", root)
 
     def _resume_prompt_cursor(self, start_step: int, num_generations: int) -> int:
         """Roughly where a run resumed at ``start_step`` left the prompt cursor.
