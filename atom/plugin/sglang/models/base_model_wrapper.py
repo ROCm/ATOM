@@ -125,6 +125,7 @@ def sglang_logits_head(
         # projects eagerly, and is in capture mode when it is replayed.
         or forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
         or logits_processor.use_fp32_lm_head
+        or logits_processor.use_fp32_lm_head_output
         or logits_processor.rl_on_policy_target is not None
         or lm_head.bias is not None
         or not _aiter_projects_lm_head()

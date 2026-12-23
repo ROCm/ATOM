@@ -94,8 +94,9 @@ class _Head(nn.Module):
 class _LogitsProcessor:
     """The order in which SGLang's ``_compute_lm_head`` picks who projects."""
 
-    def __init__(self, fp32=False, rl_target=None):
+    def __init__(self, fp32=False, fp32_output=False, rl_target=None):
         self.use_fp32_lm_head = fp32
+        self.use_fp32_lm_head_output = fp32_output
         self.rl_on_policy_target = rl_target
 
     def __call__(self, input_ids, hidden, lm_head, forward_batch, **kwargs):
@@ -129,8 +130,13 @@ def test_every_other_attribute_is_the_heads(plugin):
 
 @pytest.mark.parametrize(
     "bias, options",
-    [(False, {"fp32": True}), (False, {"rl_target": "trainer"}), (True, {})],
-    ids=["fp32_logits", "rl_on_policy", "bias"],
+    [
+        (False, {"fp32": True}),
+        (False, {"fp32_output": True}),
+        (False, {"rl_target": "trainer"}),
+        (True, {}),
+    ],
+    ids=["fp32_logits", "fp32_output", "rl_on_policy", "bias"],
 )
 def test_sglang_keeps_its_own_projection(plugin, bias, options):
     head, processor = _Head(bias=bias), _LogitsProcessor(**options)
