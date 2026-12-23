@@ -2464,6 +2464,10 @@ class Scheduler:
                 cap_from=max(resume, seq.replay_until),
                 budget=budget,
             )
+            if chunk and envs.OFFLOAD_KEEP_UNALIGNED_HIT:
+                chunk = self._resume_short_of_handoff_boundary(
+                    seq, start, resume, chunk
+                )
             if chunk:
                 self._resume_prefill(seq, start, hit=False)
                 chunk = self._finalize_prefill_chunk(seq, start, chunk)
@@ -5803,6 +5807,19 @@ class Scheduler:
                 metrics.finish_kv_wait(seq.id, succeeded=False)
             self._num_parked_remote_kv -= 1
             seq._counted_as_inflight_load = False
+
+    def _resume_short_of_handoff_boundary(
+        self, seq: Sequence, start: int, resume: int, chunk: int
+    ) -> int:
+        """A resumed prefill chunk, cut at an unaligned hand-off's boundary.
+
+        Admission cuts the hand-off's first chunk there, but a step with less
+        prefill budget left than the gap to the boundary admits a shorter one,
+        and the next chunk, from here, would cross it: the HBM prefix then ends
+        inside a chunk again and the connector drops the whole tier hit.
+        """
+        capped = self._adjust_prefill_chunk_after_alloc(seq, chunk)
+        return capped if start + capped > resume else chunk
 
     def _adjust_prefill_chunk_after_alloc(self, seq: Sequence, chunk: int) -> int:
         if self.kv_connector is not None and hasattr(

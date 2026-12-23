@@ -20,6 +20,7 @@ from atom.kv_transfer.disaggregation.types import (
     SaveOperationId,
 )
 from atom.kv_transfer.offload._offload_common import OffloadSchedulerMixin
+from atom.model_engine import scheduler as sched_mod
 from atom.model_engine.early_load import EarlyLoadState
 from atom.model_engine.engine_stats import EngineStats
 from atom.model_engine.prefill_delayer import (
@@ -1523,6 +1524,44 @@ class TestSchedule:
         assert seq in sched.running, "precondition: the resume must be admitted"
         assert seq.num_cached_tokens == 6, "precondition: the load was applied"
         assert seq.prefix_cache_hit_tokens == 6
+
+    @pytest.mark.parametrize("keep", [False, True])
+    def test_a_resumed_handoff_prefill_stops_at_its_boundary(
+        self, seq_factory, monkeypatch, keep
+    ):
+        """An unaligned hand-off admitted with less budget than the gap to its
+        boundary (8 of 12) resumes only up to it with OFFLOAD_KEEP_UNALIGNED_HIT;
+        off, its next chunk crosses it, and the connector drops the tier hit."""
+        monkeypatch.setattr(sched_mod.envs, "OFFLOAD_KEEP_UNALIGNED_HIT", keep)
+
+        class _Connector(_ConnectorStub):
+            is_offload = True
+
+            def adjust_prefill_chunk_after_alloc(self, seq, chunk):
+                return max(1, min(chunk, 12 - seq.num_cached_tokens))
+
+            def should_park_partial_prefill_for_load(self, seq):
+                return False
+
+        sched = Scheduler(
+            MockConfig(
+                num_kvcache_blocks=100,
+                kv_cache_block_size=4,
+                max_num_batched_tokens=8,
+                enable_chunked_prefill=True,
+            )
+        )
+        sched.kv_connector = _Connector()
+        seq = seq_factory(list(range(20)))
+        sched.add(seq)
+        batch1, _ = sched.schedule()
+        assert list(batch1.num_scheduled_tokens) == [8]
+        seq.num_cached_tokens = 8
+        seq.is_partial_prefill = True
+        sched._partial_prefill_count += 1
+
+        batch2, _ = sched.schedule()
+        assert list(batch2.num_scheduled_tokens) == [4 if keep else 8]
 
     def test_partial_prefill_ready_for_offload_load_moves_to_waiting(self):
         class _Connector(_ConnectorStub):

@@ -2081,6 +2081,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # it and submitted once that step's forward has finished, instead of at the
     # next step.
     "OFFLOAD_MP_SAVE_SAME_STEP": lambda: _flag_env("OFFLOAD_MP_SAVE_SAME_STEP"),
+    # An unaligned HBM prefix's hand-off prefill stops at its chunk boundary
+    # on every pass, and one that ran past it hands off at the next boundary,
+    # instead of dropping the whole tier hit.
+    "OFFLOAD_KEEP_UNALIGNED_HIT": lambda: _flag_env("OFFLOAD_KEEP_UNALIGNED_HIT"),
     # lmcache_mp: hold a decoding request's prompt save until it finishes
     # (emitted then as a late save), off the decode steps. For low load (C1).
     "OFFLOAD_MP_DEFER_DECODE_SAVE": lambda: _flag_env("OFFLOAD_MP_DEFER_DECODE_SAVE"),

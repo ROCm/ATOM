@@ -52,6 +52,7 @@ from atom.kv_transfer.disaggregation.types import (
     connector_metadata_has_work,
 )
 from atom.kv_transfer.offload import _block_gpu_connector
+from atom.kv_transfer.offload import _offload_common as offload_common
 from atom.kv_transfer.offload import config as offcfg
 from atom.kv_transfer.offload._block_gpu_connector import BlockGPUConnector
 from atom.kv_transfer.offload._offload_common import (
@@ -4641,6 +4642,52 @@ def test_unaligned_hbm_handoff_prefills_boundary_then_emits_load():
     assert seq.offload_loaded_tokens == 16
     assert str(seq.id) not in sched._handoff_loads
     assert lookup.cleared == []
+
+
+@pytest.mark.parametrize("keep", [False, True])
+def test_a_prefill_past_its_handoff_boundary_hands_off_again(monkeypatch, keep):
+    """OFFLOAD_KEEP_UNALIGNED_HIT: a hand-off prefill that ran past its boundary
+    (to an unaligned 10) hands off at the next one, 12, then loads; off, the
+    whole tier hit is dropped."""
+    monkeypatch.setattr(offload_common.envs, "OFFLOAD_KEEP_UNALIGNED_HIT", keep)
+    sched = _scheduler()
+    sched.chunk_size = 4
+    sched._min_load_tokens = 4
+    lookup = _LookupClient(hit=24)
+    sched._lookup_client = lookup
+    seq = SimpleNamespace(
+        id=659,
+        num_prompt_tokens=28,
+        token_ids=list(range(28)),
+        num_cached_tokens=0,
+        block_table=list(range(1, 8)),
+    )
+    sched.get_num_new_matched_tokens(seq)
+    seq.num_cached_tokens = 6
+    sched.update_state_after_alloc(seq)
+    assert sched.should_park_for_load_after_alloc(seq) is False
+    assert seq.offload_handoff_boundary_tokens == 8
+    sched.build_connector_meta()
+
+    seq.num_cached_tokens = 10
+    assert sched.should_park_partial_prefill_for_load(seq) is False
+    if not keep:
+        assert str(seq.id) not in sched._handoff_loads
+        assert str(seq.id) not in sched._load_specs
+        assert sched._perf_counters["skip_tokens_unaligned_hbm_prefill"] == 14
+        return
+    assert str(seq.id) in sched._handoff_loads
+    assert seq.offload_handoff_boundary_tokens == 12
+    assert sched.adjust_prefill_chunk_after_alloc(seq, 8) == 2
+    sched.build_connector_meta()
+
+    seq.num_cached_tokens = 12
+    assert sched.should_park_partial_prefill_for_load(seq) is True
+    (load,) = [req for req in sched.build_connector_meta().requests if req.load_spec]
+    assert load.load_spec.hbm_cached_tokens == 12
+    assert load.load_spec.lmcache_cached_tokens == 24
+    assert seq.offload_loaded_tokens == 24
+    assert "skip_unaligned_hbm_prefill" not in sched._perf_counters
 
 
 def test_unaligned_handoff_skips_if_boundary_remainder_is_too_small():

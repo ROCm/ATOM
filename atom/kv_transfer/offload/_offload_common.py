@@ -1122,6 +1122,15 @@ class OffloadSchedulerMixin(ABC):
             seq, load_spec
         )
         if not should_load:
+            if (
+                reason == "unaligned_hbm_prefill"
+                and envs.OFFLOAD_KEEP_UNALIGNED_HIT
+                and self._maybe_start_unaligned_handoff(seq, load_spec, hbm, lmc, chunk)
+            ):
+                # The prefill ran past its boundary: hand off at the next one
+                # rather than recompute the whole hit.
+                self._perf_bump("handoff_restarted")
+                return False
             self._mark_load_skip(seq, reason, hbm, lmc, need, chunk)
             self._clear_pending_load(sid)
             return False
