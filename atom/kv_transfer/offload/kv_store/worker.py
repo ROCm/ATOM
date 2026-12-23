@@ -474,10 +474,30 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
     # a stream per forward (`RapidServeModelRunner.prefill_forward`). Stays
     # None for a backend that stages on side streams.
     _forward_stream: Any = None
+    # The same stream when the copies stage on side streams: only to fence
+    # loads behind the forwards enqueued before them (`_load_fence`).
+    _load_fence_stream: Any = None
 
     def set_forward_stream(self, stream: Any) -> None:
-        if stream is not None and self.STAGES_ON_FORWARD_STREAM:
+        if stream is None:
+            return
+        if self.STAGES_ON_FORWARD_STREAM:
             self._forward_stream = stream
+        else:
+            self._load_fence_stream = stream
+
+    def _load_fence(self) -> Any:
+        """On side streams, an event behind every forward enqueued so far, which
+        a load dispatched now unpacks after: a block it writes may have been
+        freed by a request whose last chunk is still running (a step of middle
+        prefill chunks returns at enqueue). None on the forward's stream, which
+        orders the unpack already."""
+        stream = self._load_fence_stream
+        if stream is None:
+            return None
+        event = torch.cuda.Event()
+        event.record(stream)
+        return event
 
     def register_kv_caches(
         self, kv_caches: dict, transfer_tensors=None, num_blocks: int | None = None
@@ -506,8 +526,8 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             virtual_block_size=self.virtual_block_size,
             source_safe_callback=self._source_group_safe,
             max_staging_bytes=_staging_buffer_bound(),
-            # Staged on the forward's stream unless the backend opts out
-            # (`STAGES_ON_FORWARD_STREAM`).
+            # Staged on the forward's stream unless this instance stages on
+            # side streams (`STAGES_ON_FORWARD_STREAM`, bound in `__init__`).
             compute_stream_provider=(
                 (lambda: self._forward_stream)
                 if self.STAGES_ON_FORWARD_STREAM
@@ -581,6 +601,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             # from whenever a save thread gets to it; see
             # `_source_read_deadline`. Placed here, once per save.
             received_at = time.monotonic()
+            load_fence = None
             for req in metadata.requests:
                 if req.save_spec is not None:
                     req._kv_store_dispatched_at = self._dispatch_time(
@@ -589,6 +610,11 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                         received_at,
                         f"req={req.req_id}",
                     )
+                if req.load_spec is not None and self._load_fence_stream is not None:
+                    # One event for the step's loads, recorded at dispatch.
+                    if load_fence is None:
+                        load_fence = self._load_fence()
+                    req._kv_store_load_after = load_fence
         super().start_load_kv(metadata)
 
     def _dispatch_time(
@@ -1011,6 +1037,9 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             return
 
         pool, client, gpu_connector = self._registered()
+        # On side streams: every unpack, in place or staged, waits device-side
+        # for the forwards enqueued before this load (`_load_fence`).
+        load_after = getattr(req, "_kv_store_load_after", None)
         windows = _head_first_windows(
             first, end, pool.window("load", self.load_workers)
         )
@@ -1065,6 +1094,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                         window,
                         req.block_ids,
                         pack=False,
+                        producer_event=load_after,
                         chunk_stride_bytes=chunk_stride_bytes,
                     )
                     in_place_windows += 1
@@ -1074,6 +1104,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                         [index * chunk for index in window],
                         [(index + 1) * chunk for index in window],
                         block_ids=req.block_ids,
+                        producer_event=load_after,
                     )
             except BaseException:
                 self._release_once_device_idle(pool, slots)
@@ -1164,7 +1195,8 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
 
         Returns once the copy is done. A pack is ordered after
         ``producer_event`` like the staged pack, so the kernels that produced
-        the KV finish first.
+        the KV finish first; an unpack on a side stream likewise after the
+        forwards enqueued before its load (`_load_fence`).
         """
         codec = self._codec
         chunk = self.chunk_size

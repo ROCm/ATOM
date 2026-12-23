@@ -4863,6 +4863,72 @@ def test_in_place_load_unpacks_each_window_once(cluster, make_in_place_worker):
     assert output.failed_loading == set()
 
 
+class _FenceEvent:
+    """`torch.cuda.Event` without a GPU: the stream it was recorded on."""
+
+    def __init__(self, *_args, **_kwargs):
+        self.stream = None
+
+    def record(self, stream=None):
+        self.stream = stream
+
+
+@pytest.mark.parametrize("side", [False, True])
+def test_a_side_stream_load_is_fenced_behind_the_forwards_at_dispatch(
+    cluster, make_worker, monkeypatch, side
+):
+    """A step of middle prefill chunks returns at enqueue, and a request freed
+    after it gives its blocks to the next load while that chunk still runs:
+    on side streams the load carries an event recorded on the forward's
+    stream at dispatch; on the forward's stream it needs none."""
+    monkeypatch.setattr(store_worker_mod.torch.cuda, "Event", _FenceEvent)
+    worker, _gpu = make_worker()
+    if side:
+        worker.STAGES_ON_FORWARD_STREAM = False  # as `__init__` binds it
+    forward = FakeStream()
+    worker.set_forward_stream(forward)
+    monkeypatch.setattr(worker, "_do_load_req", lambda req: None)
+    loads = [_load_req(i, hbm=0, lmc=16, block_ids=[0, 1, 2, 3]) for i in (1, 2)]
+    metadata = LMCacheOffloadMetadata()
+    for load in loads:
+        metadata.add_request(load)
+    worker.start_load_kv(metadata)
+
+    fences = [getattr(load, "_kv_store_load_after", None) for load in loads]
+    if side:
+        assert fences[0] is fences[1] and fences[0].stream is forward
+        assert worker._forward_stream is None
+    else:
+        assert fences == [None, None]
+        assert worker._forward_stream is forward
+
+
+def test_a_fenced_load_waits_for_its_fence_on_every_unpack_stream(
+    cluster, make_in_place_worker, make_worker
+):
+    """In place and staged, every window's unpack waits device-side on the
+    load's fence before it writes a block."""
+    worker, gpu, codec, stream = make_in_place_worker(save_slots=8, load_slots=8)
+    worker._do_save_req(_save_req(42, 40))
+    stream.waited.clear()
+    load = _load_req(42, hbm=8, lmc=40, block_ids=list(range(100, 110)))
+    load._kv_store_load_after = fence = object()
+    worker._do_load_req(load)
+    unpacks = [call for call in codec.calls if call[0] == "unpack"]
+    assert len(unpacks) == 2 and stream.waited == [fence, fence]
+    assert worker.get_finished().finished_loading == {load.load_operation}
+
+    staged, staged_gpu = make_worker(load_slots=4)
+    staged._do_save_req(_save_req(43, 32))
+    load = _load_req(43, hbm=0, lmc=32, block_ids=list(range(100, 108)))
+    load._kv_store_load_after = fence
+    staged._do_load_req(load)
+    assert staged_gpu.load_events and staged_gpu.load_events == [fence] * len(
+        staged_gpu.load_events
+    )
+    assert staged.get_finished().finished_loading == {load.load_operation}
+
+
 class _UnreadBlock:
     def __int__(self):
         raise AssertionError("a block outside the copied windows was read")

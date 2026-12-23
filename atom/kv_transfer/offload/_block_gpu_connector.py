@@ -980,9 +980,16 @@ class BlockGPUConnector:
         memory_objs: list[Any] | None = None,
         starts: list[int] | None = None,
         ends: list[int] | None = None,
+        *,
+        producer_event=None,
         **kwargs,
     ) -> None:
-        """Load LMCache MemoryObjs back into ATOM KV blocks via bounded staging."""
+        """Load LMCache MemoryObjs back into ATOM KV blocks via bounded staging.
+
+        With ``producer_event``, the KV writes (on the pack stream) are ordered
+        after it: a KV store on side streams passes the forwards enqueued
+        before the load, which may still use the destination blocks.
+        """
         with self._capture_transfer_stats() as stats:
             prepared = self._prepare_transfer(memory_objs, starts, ends, **kwargs)
             if prepared is None:
@@ -990,6 +997,9 @@ class BlockGPUConnector:
                 return
             state, groups = prepared
             self._record_transfer_shape(stats, groups)
+            if producer_event is not None:
+                # Before the block-ID upload and every KV write on this stream.
+                self._wait_for_save_source(state, producer_event)
             pack_stage, block_id_owner, prepared_ids_active = (
                 self._prepare_block_id_stage(
                     state, groups, "chunk_major_device_buffer_to_gpu"

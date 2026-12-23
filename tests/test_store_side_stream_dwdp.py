@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import logging
 import threading
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
 import torch
 from kv_store_test_support import CHUNK, engine_config
 
+from atom.kv_transfer.offload._block_gpu_connector import BlockGPUConnector
 from atom.kv_transfer.offload.kv_store import worker as store_worker_mod
 from atom.kv_transfer.offload.mooncake_store.config import (
     DWDP_LOAD_POOL_MIB,
@@ -260,3 +262,27 @@ def test_an_explicit_load_region_wins_under_dwdp():
     )
     apply_dwdp_defaults(config)
     assert _load_pool_mib(config.kv_transfer_config) == 4096
+
+
+def test_a_staged_unpack_waits_on_its_fence_before_any_kv_write():
+    """The staged load orders its pack stream (block-ID upload, KV writes)
+    after the load's fence, device-side, as the staged pack does."""
+    trace = []
+    fence = SimpleNamespace(
+        synchronize=lambda: pytest.fail("the fence must not host-synchronize")
+    )
+    pack_stream = SimpleNamespace(wait_event=lambda e: trace.append(("wait", e)))
+    state = SimpleNamespace(pack_stream=pack_stream, copy_stream=object())
+    connector = BlockGPUConnector.__new__(BlockGPUConnector)
+    connector._capture_transfer_stats = lambda: nullcontext({})
+    connector._prepare_transfer = lambda *_args, **_kwargs: (state, [object()])
+    connector._record_transfer_shape = lambda *_args: None
+
+    def prepare_block_id_stage(*_args):
+        trace.append(("block_ids", None))
+        return SimpleNamespace(stream=pack_stream), None, False
+
+    connector._prepare_block_id_stage = prepare_block_id_stage
+    connector._run_staged_pipeline = lambda *_a, **_k: trace.append(("pipeline", None))
+    connector.batched_to_gpu([object()], [0], [8], producer_event=fence)
+    assert trace == [("wait", fence), ("block_ids", None), ("pipeline", None)]
