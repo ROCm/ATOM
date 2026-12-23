@@ -70,6 +70,22 @@ def _stage_anchors_kernel(
     )
 
 
+def flat_token_positions(positions: torch.Tensor) -> torch.Tensor:
+    """One position per scheduled token, from whatever the target published.
+
+    Some runners retain a batch dimension on prefill positions ([1, N]); those
+    flatten. An MRoPE target (e.g. Qwen3.8) publishes a [3, N] stack of
+    temporal/height/width planes: flattening it would give 3N rows, which
+    overruns the draft's context buffers once a prefill batch exceeds a third of
+    ``max_num_batched_tokens`` and writes stale rows below that. The draft ropes
+    by plain position, and for text every plane carries it, so the first plane
+    is the token position.
+    """
+    if positions.dim() == 2 and positions.shape[0] == 3:
+        return positions[0]
+    return positions.reshape(-1)
+
+
 class DSparkProposer(Drafter):
     """DSpark block-parallel drafter (sibling of ``EagleProposer``).
 
@@ -837,9 +853,8 @@ class DSparkProposer(Drafter):
         `next_token_ids` is unused: DSpark drafts from aux hidden states.
         """
         del next_token_ids
-        # Some target runners retain the batch dimension on prefill positions
-        # ([1, N]); draft KV writers consume one flat row per token.
-        positions = positions.reshape(-1)
+        # Draft KV writers consume one flat row per token.
+        positions = flat_token_positions(positions)
         # A step the model's decode round served wrote its context rows inside
         # the target forward (`AttentionMetaData.served_by_round`).
         metadata = get_forward_context().attn_metadata
