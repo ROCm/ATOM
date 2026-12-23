@@ -13,15 +13,6 @@ python -m atom.examples.simple_inference --model /models/GLM-5.3-Flash -tp 4 \
     --kv_cache_dtype bf16 --max-tokens 64
 ```
 
-Needs an aiter with `chunk_kimi_delta_attn` and `mla_decode_fwd(causal=...)` —
-`rocm/atom-dev:nightly_202608270231` or newer. Earlier images fail with
-`No module named 'aiter.ops.triton.kimi_delta_attn'` or
-`mla_decode_fwd() got an unexpected keyword argument 'causal'`. The KDA layer
-also needs `causal_conv1d_split_qkv_triton_tile_fn` and the `state_cache` /
-`out` keywords of `chunk_kimi_delta_attn`:
-[ROCm/aiter#9375](https://github.com/ROCm/aiter/pull/9375) (`0832c584e`) or
-later.
-
 [GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash) is a natively
 multimodal MoE model from Z.ai — 320B total / 18B active, 1M context, FP8 weights,
 text + image + video. Architecture: `Glm5NextForConditionalGeneration`, `model_type`

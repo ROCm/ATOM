@@ -16,10 +16,6 @@ This guide targets **AMD MI355 (gfx950) only**, `-tp 8`.
 
 ## Launching server
 
-Needs an aiter with [ROCm/aiter#9375](https://github.com/ROCm/aiter/pull/9375)
-(`0832c584e`) or later: the KDA layer binds `causal_conv1d_split_qkv_triton_tile_fn`
-and passes `chunk_kimi_delta_attn` its `state_cache` / `out` keywords.
-
 ### MXFP4 on 8×MI355 GPUs (TP8)
 
 ```bash
