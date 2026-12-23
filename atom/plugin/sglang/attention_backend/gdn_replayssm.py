@@ -145,18 +145,20 @@ def prepare_layer(
     """Allocate every layer once, then return this pool index's stable views."""
     global _LOGGED
     install_sglang_replayssm_commit()
-    # TARGET_VERIFY already called mamba2_layer_cache (with HiCache wait).
-    # Still wait here for callers that skip that path: 0.5.x via
-    # mamba2_layer_index, 1.0.0 via layer_router / layer_transfer_counter.
-    from atom.plugin.sglang.attention_backend.attention_gdn import (
-        _mamba2_layer_index,
-    )
+    # TARGET_VERIFY already called mamba2_layer_cache (0.5.x wait is inside
+    # mamba2_layer_index). On 1.0.0 that helper is gone, so wait here before
+    # indexing mamba_map; do not call mamba2_layer_index again.
+    if getattr(pool, "mamba2_layer_index", None) is None:
+        from atom.plugin.sglang.attention_backend.attention_gdn import (
+            _wait_hicache_mamba_layer,
+        )
 
-    layer_index = _mamba2_layer_index(
-        pool,
-        layer_num,
-        token_to_kv_pool=getattr(pool, "token_to_kv_pool", None),
-    )
+        _wait_hicache_mamba_layer(
+            pool,
+            layer_num,
+            token_to_kv_pool=getattr(pool, "token_to_kv_pool", None),
+        )
+    layer_index = pool.mamba_map[layer_num]
     temporal = pool.mamba_pool.mamba_cache.temporal
     cache_len = _cache_len(max_query_len)
     if _RUNTIME.write_pos is not None and (
