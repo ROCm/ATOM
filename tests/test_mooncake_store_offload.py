@@ -550,7 +550,8 @@ def test_a_moved_session_is_credited_through_the_store_tier(
 
         assert mgr._session_policy is SessionPolicy
         if margin is None or not affinity:
-            assert mgr._prefix_credit.move_tier is None
+            # Sessions stay: no answer to move them by.
+            assert mgr._prefix_credit.move is None
         else:
             assert mgr._prefix_credit.move.margin_key == (
                 "mooncake_store.session_migrate_margin"
@@ -574,14 +575,16 @@ def test_a_moved_session_is_credited_through_the_store_tier(
         mgr.ctx.term()
 
 
+@pytest.mark.parametrize("margin", [0.2, None])
 @pytest.mark.parametrize("beside_a_store", [False, True])
 def test_a_pool_copied_between_ranks_keeps_the_whole_history_credit(
-    monkeypatch, beside_a_store
+    monkeypatch, beside_a_store, margin
 ):
     """umbp_pool sets a margin but is no offload tier: routing credits a moved
     session's whole history (an estimate: only blocks in the pool's shared
     part copy), so no load floor or chunk bounds its credit, even
-    beside a Store (no margin of its own) whose tier routing could find."""
+    beside a Store (no margin of its own) whose tier routing could find.
+    Without a margin its answer still stands, but no session moves by it."""
     from atom.config import KVEventsConfig
     from atom.model_engine.engine_core_mgr import CoreManager
 
@@ -591,8 +594,9 @@ def test_a_pool_copied_between_ranks_keeps_the_whole_history_credit(
         "kv_connector": "umbp_pool",
         "address": "unix:///tmp/umbp-test.sock",
         "share_ratio": 0.5,
-        "session_migrate_margin": 0.2,
     }
+    if margin is not None:
+        kvc["session_migrate_margin"] = margin
     if beside_a_store:
         store = {"kv_connector": "mooncake_store", "kv_role": "offload", **_extra()}
         kvc = {"kv_connector": "multi", "connectors": [store, kvc]}
@@ -612,8 +616,9 @@ def test_a_pool_copied_between_ranks_keeps_the_whole_history_credit(
         local_engine_count=0,
     )
     try:
-        assert mgr._session_migrate_margin == 0.2
+        assert mgr._session_migrate_margin == margin
         assert mgr._prefix_credit.move_tier is None
+        assert (mgr._prefix_credit.move is None) is (margin is None)
     finally:
         mgr.close()
         mgr.ctx.term()

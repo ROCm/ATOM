@@ -501,9 +501,13 @@ class CoreManager:
         self._session_migrate_margin = (
             sharing.session_migrate_margin if sharing else None
         )
-        if sharing is not None and self._dp_session_affinity_enabled:
-            # An offload Store's move tier (None for a copied pool), narrowed
-            # by READY with the rest of the credit.
+        if (
+            self._session_migrate_margin is not None
+            and self._dp_session_affinity_enabled
+        ):
+            # Sessions may move: the answer they move by, its tier (an offload
+            # Store's; None for a copied pool) narrowed by READY with the rest
+            # of the credit.
             self._prefix_credit = PrefixCredit(move=sharing)
         self._session_policy = session_policy(
             config,
