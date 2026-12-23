@@ -142,7 +142,7 @@ python3 -m sglang.launch_server \
     --tensor-parallel-size 4 \
     --expert-parallel-size 4 \
     --data-parallel-size 4 \
-    --enable-dp-attention \
+    --attn-dp-size 4 \
     --attention-backend aiter \
     --kv-cache-dtype fp8_e4m3 \
     --mem-fraction-static 0.8 \
@@ -170,7 +170,7 @@ python3 -m sglang.launch_server \
     --tensor-parallel-size 8 \
     --expert-parallel-size 8 \
     --data-parallel-size 8 \
-    --enable-dp-attention \
+    --attn-dp-size 8 \
     --attention-backend aiter \
     --kv-cache-dtype fp8_e4m3 \
     --mem-fraction-static 0.8 \
@@ -247,7 +247,7 @@ python3 -m sglang.launch_server \
     --tensor-parallel-size 4 \
     --expert-parallel-size 4 \
     --data-parallel-size 4 \
-    --enable-dp-attention \
+    --attn-dp-size 4 \
     --attention-backend aiter \
     --kv-cache-dtype fp8_e4m3 \
     --mem-fraction-static 0.8 \
@@ -288,7 +288,7 @@ python3 -m sglang.launch_server \
     --tensor-parallel-size 8 \
     --expert-parallel-size 8 \
     --data-parallel-size 8 \
-    --enable-dp-attention \
+    --attn-dp-size 8 \
     --attention-backend aiter \
     --kv-cache-dtype fp8_e4m3 \
     --mem-fraction-static 0.8 \
