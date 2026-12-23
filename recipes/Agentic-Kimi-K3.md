@@ -127,7 +127,9 @@ roughly **2.1x on prefill TTFT** for this workload — C1 p50 TTFT goes from
 Nothing about aiter or ATOM changes the outcome: the same 2x gap survives
 swapping aiter's `.so` between revisions, swapping the ATOM checkout, and
 switching between a full CI prebuild and a lean JIT build. Use an image with
-triton 3.7.x, such as `kimi_k3_agentic_0907`.
+triton 3.7.x, such as `kimi_k3_agentic_0907`, and install an aiter that
+includes ROCm/aiter#8043 in it: that image predates #8043 and ROCm/aiter#5754,
+so its own aiter raises the `TypeError` above at the first prefill.
 
 ### `DRAFT_MODEL_PATH` must point at a local copy
 
