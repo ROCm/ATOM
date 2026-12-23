@@ -13,7 +13,7 @@ use crate::{
         placement::{
             planner::DefaultPlanner,
             registry_adapters::{PolicyRegistryAdapter, WorkerRegistryAdapter},
-            traits::PdPlanner,
+            traits::{PdPlanner, PolicySource},
             types::{PlacementError, PlacementPlan, Protocol, RequestDescriptor},
         },
         WorkerRegistry, UNKNOWN_MODEL_ID,
@@ -49,6 +49,9 @@ pub(crate) struct Pipeline {
     /// What a request may carry on the engine's route, beyond its model's
     /// workers (`GrpcEngine::route_capabilities`); all by default.
     route_caps: Capabilities,
+    /// The policies its planner places with, which a dispatch tells of the request it
+    /// sends and of a worker that fails it; none with an injected planner.
+    policies: Option<Arc<dyn PolicySource>>,
 }
 
 impl Pipeline {
@@ -64,6 +67,7 @@ impl Pipeline {
             engine,
             backend_label,
             route_caps: Capabilities::default(),
+            policies: None,
         }
     }
 }
@@ -116,9 +120,10 @@ impl Pipeline {
         backend_label: &'static str,
         prefill_on_decode_rank: bool,
     ) -> Self {
+        let policies: Arc<dyn PolicySource> = Arc::new(PolicyRegistryAdapter::new(policy_registry));
         let planner = DefaultPlanner::new(
             Arc::new(WorkerRegistryAdapter::new(worker_registry)),
-            Arc::new(PolicyRegistryAdapter::new(policy_registry)),
+            policies.clone(),
         )
         .with_prefill_on_decode_rank(prefill_on_decode_rank);
         Self {
@@ -126,6 +131,7 @@ impl Pipeline {
             engine: Arc::new(GrpcEngine::new()),
             backend_label,
             route_caps: Capabilities::default(),
+            policies: Some(policies),
         }
     }
 
@@ -292,8 +298,12 @@ impl Pipeline {
         let attempt = async {
             let placement = self.plan_for(payload, ctx).await?;
             let loads = PlanLoads::reserve(&placement, ctx.headers.as_ref());
+            let dispatch = DispatchContext {
+                policies: self.policies.as_deref(),
+                ..DispatchContext::of(ctx)
+            };
             self.engine
-                .dispatch(&placement, loads, payload, DispatchContext::of(ctx))
+                .dispatch(&placement, loads, payload, dispatch)
                 .await
                 .map_err(Response::from)
         };

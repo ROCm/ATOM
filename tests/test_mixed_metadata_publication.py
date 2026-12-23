@@ -138,6 +138,7 @@ def test_prepare_model_publishes_decode_local_query_spans(monkeypatch, spec):
         parallel_config=SimpleNamespace(data_parallel_size=1),
         enable_tbo=False,
         enable_tbo_decode=False,
+        enable_dwdp=False,
     )
     runner._dspark_apply_q_bucket = lambda batch: None
     runner._local_tbo_eligibility = lambda batch: False
@@ -146,6 +147,7 @@ def test_prepare_model_publishes_decode_local_query_spans(monkeypatch, spec):
     runner._verify_spans = lambda batch: None
     runner.prepare_sample = lambda batch, group: (None, None, None, True, False)
     runner.enforce_eager = True
+    runner.graphs_off = True
     runner.capture_sizes_np = np.array([], dtype=np.int32)
     runner.running_tokens_per_dp_rank = None
     runner.tbo_decode_graphs = False

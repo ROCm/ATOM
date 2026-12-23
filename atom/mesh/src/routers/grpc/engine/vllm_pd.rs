@@ -62,13 +62,12 @@ use super::vllm_engine::{
     is_transport_failure, never_reached_worker, AbortOnDropStream, VllmEngineClient,
 };
 use super::worker_client_cache::{get_grpc_client_from_worker, GrpcClient};
-use super::{ProtoErrorRole, ProtoStreamSource};
+use super::{is_server_status, DispatchContext, ProtoErrorRole, ProtoStreamSource};
 use crate::core::placement::backend::vllm::{
     decode_kv_transfer_params, downcast, prefill_kv_transfer_params, VllmAdapter,
 };
 use crate::core::placement::backend::{BackendAdapter, RELEASED_PREFILL_DEADLINE};
 use crate::core::{Worker, WorkerLoadGuard};
-use crate::observability::{metrics::metrics_labels, route_trace};
 use crate::routers::prepare::generation_payload::GenerationPayload;
 use crate::routers::token_handle::engine_error::EngineError;
 use crate::routers::token_handle::token_chunk::{FinishReason, TokenChunk};
@@ -382,13 +381,16 @@ fn require_no_logprobs(payload: &GenerationPayload) -> Result<(), EngineError> {
 }
 
 /// Send a vLLM Mooncake P/D pair as `adapter`'s pair policy says (see the
-/// module docs).
+/// module docs). `dispatch`'s policies are told of each leg as it goes out and of
+/// a leg that fails before the pair answers (`DispatchContext::sending`,
+/// `failed`), as the HTTP pair's are.
 pub(crate) async fn dispatch_vllm_mooncake(
     adapter: &VllmAdapter,
     prefill: &Arc<dyn Worker>,
     decode: &Arc<dyn Worker>,
     payload: &GenerationPayload,
     prefill_load: Option<WorkerLoadGuard>,
+    dispatch: DispatchContext<'_>,
 ) -> Result<TokenHandle, EngineError> {
     require_one_completion(payload)?;
     require_no_logprobs(payload)?;
@@ -403,8 +405,13 @@ pub(crate) async fn dispatch_vllm_mooncake(
             ))
         })?;
     let pair = downcast(&ctx).map_err(|e| EngineError::Prefill(e.to_string()))?;
-    let prefill_client = vllm_client(prefill, "prefill").await?;
-    let decode_client = vllm_client(decode, "decode").await?;
+    // A leg with no client is not sent, and fails the request.
+    let prefill_client = vllm_client(prefill, "prefill")
+        .await
+        .inspect_err(|e| dispatch.failed(prefill, e))?;
+    let decode_client = vllm_client(decode, "decode")
+        .await
+        .inspect_err(|e| dispatch.failed(decode, e))?;
 
     let prefill_req = to_vllm_prefill_leg(
         payload,
@@ -422,10 +429,10 @@ pub(crate) async fn dispatch_vllm_mooncake(
         "vLLM Mooncake P/D over gRPC"
     );
 
-    // Both legs go out now: each is counted, and logged for a sampled request,
-    // as every other pair's legs are (#4360).
-    route_trace::record_dispatch(metrics_labels::WORKER_PREFILL, prefill);
-    route_trace::record_dispatch(metrics_labels::WORKER_DECODE, decode);
+    // Both legs go out now: each one's policy is told, and each is counted and
+    // logged for a sampled request, as every other pair's legs are.
+    dispatch.sending(prefill);
+    dispatch.sending(decode);
     let mut prefill_task = PrefillTask::spawn(
         VllmCall::new(prefill_client, prefill_req),
         prefill.url().to_string(),
@@ -464,7 +471,14 @@ pub(crate) async fn dispatch_vllm_mooncake(
                     } else {
                         drop(prefill_task);
                     }
-                    return Err(leg_error(ProtoErrorRole::Decode, decode.url(), status));
+                    // Decode failed before it answered: a server's status is
+                    // its failure, told to its policy; any other is the
+                    // request's own (`call_error`'s rule).
+                    let error = leg_error(ProtoErrorRole::Decode, decode.url(), status.clone());
+                    if is_server_status(status.code()) {
+                        dispatch.failed(decode, &error);
+                    }
+                    return Err(error);
                 }
             },
             outcome = std::future::poll_fn(|cx| prefill_task.poll_outcome(cx)),
@@ -485,8 +499,11 @@ pub(crate) async fn dispatch_vllm_mooncake(
                             request_id = %payload.request_id, prefill = %prefill.url(), %error,
                             "vLLM prefill failed; aborting decode"
                         );
-                        // Dropping the decode call aborts it (Abort RPC): it
-                        // would otherwise wait for KV that never comes.
+                        // Prefill failed before its Complete, its answer:
+                        // told to its policy. Dropping the decode call aborts
+                        // it (Abort RPC): it would otherwise wait for KV that
+                        // never comes.
+                        dispatch.failed(prefill, &error);
                         return Err(error);
                     }
                 }

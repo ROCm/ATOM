@@ -15,10 +15,13 @@ import pytest
 import torch
 from aiter_stub import atom_without_aiter
 
+from atom.model_engine.collective_rpc import RpcResult
 from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.mixed_profile import (
     _batch,
+    dp_decode_profile_shapes,
+    dp_head_max_tokens,
     mixed_profile_intermediate_shapes,
     mixed_profile_shapes,
 )
@@ -70,8 +73,9 @@ def test_impossible_mixed_shape_is_not_profiled():
 @pytest.mark.parametrize("fail_forward", [False, True])
 @pytest.mark.parametrize("speculative", [False, True])
 @pytest.mark.parametrize("world_size", [None, 1, 2])
+@pytest.mark.parametrize("tbo", [False, True])
 def test_pre_capture_warmup_keeps_cache_and_cleans_real_kv(
-    monkeypatch, fail_forward, speculative, world_size
+    monkeypatch, fail_forward, speculative, world_size, tbo
 ):
     from atom.model_engine import mixed_profile
 
@@ -98,7 +102,7 @@ def test_pre_capture_warmup_keeps_cache_and_cleans_real_kv(
 
     def empty_cache():
         events.append("empty")
-        memory["reserved"] = memory["allocated"]
+        memory["reserved"] = memory["allocated"] + 3  # holes it cannot release
 
     monkeypatch.setattr(cuda, "empty_cache", empty_cache)
     monkeypatch.setattr(
@@ -112,6 +116,8 @@ def test_pre_capture_warmup_keeps_cache_and_cleans_real_kv(
     runner = SimpleNamespace(
         device="cpu",
         config=SimpleNamespace(
+            enable_tbo=tbo,
+            enable_tbo_decode=False,
             enable_mixed_prefill_decode=True,
             enable_dp_attention=True,
             parallel_config=SimpleNamespace(data_parallel_size=8),
@@ -126,7 +132,9 @@ def test_pre_capture_warmup_keeps_cache_and_cleans_real_kv(
         pool_plan=SimpleNamespace(paged_entries=54513),
         warmup_max_tokens=lambda: 16384,
         gpu_forward_metrics=object(),
-        tokenID_processor=SimpleNamespace(clean=lambda: events.append("clean")),
+        tokenID_processor=SimpleNamespace(
+            clean=lambda: events.append("clean"), is_pd_producer=False
+        ),
         attn_metadata_builder=SimpleNamespace(reset_cache_after_capture=reset),
     )
     runner._dynamic_chunking = DynamicChunkingWorker(runner)
@@ -134,11 +142,12 @@ def test_pre_capture_warmup_keeps_cache_and_cleans_real_kv(
     if speculative:
         runner.drafter = SimpleNamespace(mtp_k=7, verify_scheduler=verify)
     observed = []
+    modes = []
 
     def forward(batch):
         # Only KV-initialization leftovers are cleared, before the first step.
         # Every later priming step must retain the preceding steps' cache.
-        assert memory["reserved"] == 100 + len(observed)
+        assert memory["reserved"] == 103 + len(observed)
         assert runner.gpu_forward_metrics is None
         assert runner._dynamic_chunking._calibrator is None
         assert runner.pool_plan.paged_entries == 54513
@@ -146,8 +155,9 @@ def test_pre_capture_warmup_keeps_cache_and_cleans_real_kv(
         if speculative:
             verify.ell_by_req = {1: 1}
         observed.append(batch)
+        modes.append((runner.config.enable_tbo, runner.config.enable_tbo_decode))
         memory["reserved"] += 1
-        if fail_forward:
+        if fail_forward and not runner.config.enable_tbo:
             raise RuntimeError("synthetic forward failed")
 
     runner.forward = forward
@@ -161,9 +171,14 @@ def test_pre_capture_warmup_keeps_cache_and_cleans_real_kv(
         expected = [(16383, 1, 1), (15873, 511, 1), (0, 512, 1)]
         if speculative:
             expected = [(16376, 1, 8), (12296, 511, 8), *expected[:-1], (0, 512, 8)]
-        assert observed == expected
+        assert observed == expected * (2 if tbo else 1)
+        assert modes == [(tbo, False)] * len(expected) + (
+            [(False, False)] * len(expected) if tbo else []
+        )
         assert all(p + d * q <= 16384 for p, d, q in observed)
-    assert memory["reserved"] == 100 + len(observed)
+    assert memory["reserved"] == 103 + len(observed)
+    # What priming left cached; the KV-init leftovers empty_cache dropped are not
+    assert runner.primed_cache_bytes == (0 if fail_forward else len(observed))
     assert events[0] == "empty" and events.count("empty") == 1
     assert pool.data_ptr() == original_ptr and not pool.any()
     assert runner.gpu_forward_metrics is original_metrics
@@ -171,6 +186,7 @@ def test_pre_capture_warmup_keeps_cache_and_cleans_real_kv(
     assert verify.ell_by_req == {}
     assert events[-2:] == ["clean", "reset"]
     assert collective.call_count == (1 if world_size == 2 else 0)
+    assert (runner.config.enable_tbo, runner.config.enable_tbo_decode) == (tbo, False)
 
 
 @pytest.mark.parametrize("enabled,max_seqs", [(False, 512), (True, 1)])
@@ -214,6 +230,7 @@ def test_cache_priming_pool_limit_is_agreed_before_forward(
         ),
         pool_plan=SimpleNamespace(paged_entries=local_pages),
         warmup_max_tokens=lambda: 16384,
+        tokenID_processor=SimpleNamespace(is_pd_producer=False),
         forward=Mock(side_effect=AssertionError("unexpected forward")),
     )
     monkeypatch.setattr(mixed_profile, "_batch", lambda *a, **kw: (None, 200))
@@ -238,8 +255,9 @@ def test_cache_priming_pool_limit_is_agreed_before_forward(
 @pytest.mark.parametrize("width", [1, 8])
 @pytest.mark.parametrize("max_seqs", [1, 4])
 @pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("tbo", [False, True])
 def test_budget_and_serving_prime_the_same_sequence(
-    monkeypatch, width, max_seqs, enabled
+    monkeypatch, runner_module, width, max_seqs, enabled, tbo
 ):
     from atom.model_engine import mixed_profile
 
@@ -256,7 +274,7 @@ def test_budget_and_serving_prime_the_same_sequence(
         nonlocal cleaned
         assert cleaned, "every synthetic forward must drain the previous token copies"
         cleaned = False
-        events.append((batch.shape, batch.long_context))
+        events.append((batch.shape, batch.long_context, runner.config.enable_tbo))
         memory.update(
             peak=memory["allocated"]
             + (
@@ -290,11 +308,14 @@ def test_budget_and_serving_prime_the_same_sequence(
 
     runner = SimpleNamespace(
         config=SimpleNamespace(
+            enable_tbo=tbo,
             enable_mixed_prefill_decode=enabled,
             max_num_seqs=max_seqs,
             max_num_batched_tokens=64,
             max_model_len=16384,
+            enable_tbo_decode=False,
             parallel_config=SimpleNamespace(data_parallel_size=2),
+            pipeline_parallel_size=1,
             speculative_config=SimpleNamespace(use_dspark=lambda: True),
         ),
         max_bs=max_seqs,
@@ -302,13 +323,14 @@ def test_budget_and_serving_prime_the_same_sequence(
         pool_plan=SimpleNamespace(paged_entries=1024),
         warmup_max_tokens=lambda: 64,
         gpu_forward_metrics=None,
-        tokenID_processor=SimpleNamespace(clean=clean),
+        tokenID_processor=SimpleNamespace(clean=clean, is_pd_producer=False),
         attn_metadata_builder=SimpleNamespace(
             temporary_profile_cache=temporary_pool,
             reset_cache_after_capture=lambda: None,
         ),
         drafter=SimpleNamespace(mtp_k=width - 1, verify_scheduler=None),
         forward=forward,
+        model=torch.nn.Module(),
     )
     runner._dynamic_chunking = DynamicChunkingWorker(runner)
     monkeypatch.setattr(mixed_profile, "_batch", batch)
@@ -337,8 +359,8 @@ def test_budget_and_serving_prime_the_same_sequence(
         64, max_seqs, width, 16384 - width + 1
     )
     for shape in intermediate:
-        assert (shape, False) in events
-        assert (shape, True) in events
+        assert (shape, False, False) in events
+        assert (shape, True, False) in events
     # The final allocation history follows the last cold boundary and ends
     # before profiling releases its scratch pool/cache. Ignore workspace probes.
     boundaries = [i for i, event in enumerate(events) if event == "empty"]
@@ -349,8 +371,9 @@ def test_budget_and_serving_prime_the_same_sequence(
     expected = (
         [
             event
+            for mode in ([True, False] if tbo else [False])
             for shape in mixed_profile._prime_shapes(runner)
-            for event in ("clean", (shape, True))
+            for event in ("clean", (shape, True, mode))
         ]
         + ["clean"]
         if should_prime
@@ -358,6 +381,7 @@ def test_budget_and_serving_prime_the_same_sequence(
     )
     assert profiled == expected
     assert events == (["empty", *expected] if should_prime else [])
+    assert (runner.config.enable_tbo, runner.config.enable_tbo_decode) == (tbo, False)
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -435,8 +459,10 @@ def test_capture_priming_does_not_replay_released_decode_buckets(
     monkeypatch, runner_module, previous_sizes
 ):
     from atom.distributed import indexer_cp
+    from atom.model_engine.recapture import RunnerRecapture
 
     runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
+    runner._recapture = RunnerRecapture()
     runner.device = "cpu"
     runner.config = SimpleNamespace(
         capture_sizes=[1, 2, 4],
@@ -497,15 +523,43 @@ def test_capture_priming_does_not_replay_released_decode_buckets(
         runner.capture_cudagraph()
 
 
+def test_a_capture_forgets_an_earlier_primed_cache(monkeypatch, runner_module):
+    """A capture that fails before priming leaves no primed cache from the
+    last one for the cap a failed recapture sets again."""
+    from atom.distributed import indexer_cp
+    from atom.model_engine.recapture import RunnerRecapture
+
+    runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
+    runner._recapture = RunnerRecapture()
+    runner.device, runner.config = "cpu", SimpleNamespace(max_num_seqs=1)
+    runner.primed_cache_bytes = 99
+    monkeypatch.setattr(runner_module.torch_reserved_cap, "lift", lambda: None)
+
+    def fail(*args):
+        raise RuntimeError("capture failed")
+
+    monkeypatch.setattr(indexer_cp, "warmup_exchange", fail)
+    with pytest.raises(RuntimeError, match="capture failed"):
+        runner.capture_cudagraph()
+    assert runner.primed_cache_bytes == 0
+
+
 @pytest.mark.parametrize("primed", [False, True])
 @pytest.mark.parametrize("diagnostics", [False, True])
 def test_capture_uses_priming_result_for_request_and_prefill_cache(
     monkeypatch, runner_module, primed, diagnostics
 ):
     from atom.distributed import indexer_cp
+    from atom.model_engine.recapture import RunnerRecapture
     from atom.utils import region_graph
 
     runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
+    runner._recapture = RunnerRecapture()
+    runner.enforce_eager = False
+    # Simulate a prior failed recapture: a successful capture_cudagraph (e.g.
+    # rollout wake) must clear graphs_failed and restore graphs_off = False.
+    runner._recapture.graphs_failed = "prior oom"
+    runner.graphs_off = True
     runner.device, runner.rank = "cpu", 0
     runner.rank_name = "rank_0"
     runner.state_checksum = Mock()
@@ -529,11 +583,17 @@ def test_capture_uses_priming_result_for_request_and_prefill_cache(
     runner.use_mrope = runner.mark_trace = False
     runner.verify_head = None
     runner.running_tokens_per_dp_rank = np.zeros(1, dtype=np.int32)
+    runner.profiled_activation_bytes = 7
     runner._bucket_ubatches = lambda *args: None
     runner._build_capture = lambda build, *args, **kwargs: build(*args, **kwargs)
     runner._tr_hybrid_active = lambda: False
     runner.start_capture_profiler = lambda: None
-    runner.warmup_kv_cache = Mock(return_value=primed)
+
+    def warm():  # as warmup_mixed_cache: what it primed, 0 when it skips
+        runner.primed_cache_bytes = 6 if primed else 0
+        return primed
+
+    runner.warmup_kv_cache = Mock(side_effect=warm)
     runner._dspark_capture_q_buckets = lambda _: [1]
     runner.h2d_owner = Mock()
     runner.attn_metadata_builder = SimpleNamespace(
@@ -551,8 +611,18 @@ def test_capture_uses_priming_result_for_request_and_prefill_cache(
     monkeypatch.setattr(runner_module, "reset_forward_context", lambda: None)
     monkeypatch.setenv("ATOM_DIAG_DIR", "unused" if diagnostics else "")
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (64, 128))
-    for name in ("memory_reserved", "memory_allocated"):
-        monkeypatch.setattr(torch.cuda, name, lambda: 0)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda: 10)
+    allocated = iter([4])  # then 5: capture keeps 1 byte of the primed cache live
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda: next(allocated, 5))
+    caps = []
+    monkeypatch.setattr(
+        runner_module.torch_reserved_cap, "lift", lambda: caps.append("lift")
+    )
+    monkeypatch.setattr(
+        runner_module.torch_reserved_cap,
+        "apply",
+        lambda headroom, room=0, cached=0: caps.append((room, cached)),
+    )
     monkeypatch.setattr(region_graph, "graph_pool", lambda: (1, 2))
     monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
@@ -584,7 +654,13 @@ def test_capture_uses_priming_result_for_request_and_prefill_cache(
     runner.capture_profiler = nullcontext()
 
     runner.capture_cudagraph()
+    assert runner._recapture.graphs_failed is None and runner.graphs_off is False
+    assert runner._recapture.pool_resident is True
+    assert isinstance(runner._recapture.graph_pool_bytes, int)
     runner.warmup_kv_cache.assert_called_once_with()
+    # The torch cap, lifted while capturing, then set: the profiled peak, less
+    # the primed cache capture left free.
+    assert caps == ["lift", (7, 5 if primed else 0)]
     if primed:
         assert events == ["begin", "end", "begin", "draft", "end", "prefill"]
     else:
@@ -619,44 +695,58 @@ def test_release_eager_cache_restores_nested_scope_on_error(monkeypatch, runner_
     assert empty.call_count == 3
 
 
+def _startup_runners(monkeypatch, core, eager):
+    calls = []
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(control_address="unused", data_parallel_size=1),
+        tp_world_size=2,
+        pipeline_parallel_size=1,
+        pcp_group_size=1,
+        runner_qualname="unused",
+        is_multinode_tp=False,
+        enable_dynamic_chunking=False,
+        enforce_eager=eager,
+        disagg_is_decode=False,
+        weight_sync_runner=True,
+        kv_transfer_config=None,
+        prefill_admit_policy="interval",
+        enable_dwdp=False,
+    )
+
+    def call(name, *args, **kwargs):
+        calls.append(name)
+        assert kwargs == {"wait_out": True}
+        if name == "get_num_blocks":
+            return {"num_kvcache_blocks": 16, "state_runtime": {}}
+        if name == "capture_cudagraph":
+            return 0, [1], 0
+        return name != "warmup_kv_cache"  # False still completes the RPC.
+
+    runners = SimpleNamespace(call_func=call)
+    monkeypatch.setattr(core, "AsyncIOProcManager", lambda *a, **kw: runners)
+    monkeypatch.setattr(core.threading, "Thread", Mock())
+    monkeypatch.setattr(
+        core, "init_exit_handler", lambda obj: setattr(obj, "_finalizer", Mock())
+    )
+    monkeypatch.setattr(core, "StateRuntime", SimpleNamespace(from_wire=lambda _: None))
+    for name in (
+        "_init_data_parallel",
+        "_post_model_load_hook",
+        "_freeze_after_startup",
+    ):
+        monkeypatch.setattr(core.EngineCore, name, lambda *args: None)
+    monkeypatch.setattr(core, "Scheduler", Mock())
+    monkeypatch.setattr(core.tracing, "initialize", Mock())
+    return config, runners, calls
+
+
 @pytest.mark.parametrize("eager", [False, True])
-def test_engine_startup_runs_cache_hook_without_graphs(monkeypatch, eager):
+def test_engine_startup_runs_cache_hook_without_graphs(monkeypatch, caplog, eager):
+    # Set, the torch cap warns where no capture will apply it.
+    monkeypatch.setenv("ATOM_TORCH_CAP_HEADROOM_GIB", "6")
     with atom_without_aiter() as load:
         core = load("atom.model_engine.engine_core")
-        calls = []
-        config = SimpleNamespace(
-            parallel_config=SimpleNamespace(control_address="unused"),
-            tp_world_size=1,
-            pcp_group_size=1,
-            runner_qualname="unused",
-            is_multinode_tp=False,
-            enable_dynamic_chunking=False,
-            enforce_eager=eager,
-            disagg_is_decode=False,
-            weight_sync_runner=True,
-        )
-
-        def call(name, *args, **kwargs):
-            calls.append(name)
-            assert kwargs == {"wait_out": True}
-            if name == "get_num_blocks":
-                return {"num_kvcache_blocks": 16, "state_runtime": {}}
-            if name == "capture_cudagraph":
-                return 0, [1], 0
-            return name != "warmup_kv_cache"  # False still completes the RPC.
-
-        monkeypatch.setattr(
-            core, "AsyncIOProcManager", lambda *a, **kw: SimpleNamespace(call_func=call)
-        )
-        monkeypatch.setattr(core.threading, "Thread", Mock())
-        monkeypatch.setattr(
-            core, "init_exit_handler", lambda obj: setattr(obj, "_finalizer", Mock())
-        )
-        monkeypatch.setattr(
-            core, "StateRuntime", SimpleNamespace(from_wire=lambda _: None)
-        )
-        for name in ("_init_data_parallel", "_post_model_load_hook"):
-            monkeypatch.setattr(core.EngineCore, name, lambda *args: None)
+        config, _, calls = _startup_runners(monkeypatch, core, eager)
 
         class Initialized(Exception):
             pass
@@ -665,13 +755,42 @@ def test_engine_startup_runs_cache_hook_without_graphs(monkeypatch, eager):
             raise Initialized
 
         monkeypatch.setattr(core, "ask_what_runners_cannot_take", done)
-        with pytest.raises(Initialized):
+        with pytest.raises(Initialized), caplog.at_level("WARNING", logger="atom"):
             core.EngineCore(config, "unused", "unused")
+        assert any("no torch cap" in r.message for r in caplog.records) is eager
         assert calls == [
             "get_num_blocks",
             "allocate_kv_cache",
             "warmup_kv_cache" if eager else "capture_cudagraph",
         ]
+
+
+def test_engine_startup_reports_a_weight_release_refusal(monkeypatch):
+    with atom_without_aiter() as load:
+        core = load("atom.model_engine.engine_core")
+        config, runners, _ = _startup_runners(monkeypatch, core, eager=False)
+        refusal = {"weight_release": "cannot rebuild these weights"}
+
+        def capabilities(method, payload, timeout):
+            assert method == "get_worker_capabilities"
+            return [
+                RpcResult(
+                    payload.request_id,
+                    0,
+                    value={"features": [], "unavailable": refusal},
+                ),
+                RpcResult(
+                    payload.request_id,
+                    1,
+                    value={"features": ["weight_release"], "unavailable": {}},
+                ),
+            ]
+
+        runners.utility_rpc = capabilities
+        engine = core.EngineCore(config, "unused", "unused")
+        kind, ready = engine.output_queue.get_nowait()
+        assert kind == "READY"
+        assert ready["weight_syncs_unavailable"] == refusal
 
 
 @pytest.mark.parametrize(
@@ -703,6 +822,206 @@ def test_intermediate_profile_has_bounded_schedulable_shapes(
     if budget == 16384 and width == 8 and max_seqs == 512:
         assert shapes[1] == (16128, 2, 8)
         assert shapes[-1] == (16128, 32, 8)
+
+
+@pytest.mark.parametrize(
+    "decode_bs, width, bound, expected",
+    [
+        (0, 7, 64, []),
+        # No sharded head, or unbounded: only the maximum.
+        (128, 7, 0, [(0, 128, 7)]),
+        # DEP8 MTP6 all2all: the maximum (896 tokens) runs the replicated head,
+        # so add the largest sharded decode, 9 x 7 = 63 <= 64 tokens.
+        (128, 7, 64, [(0, 128, 7), (0, 9, 7)]),
+        # allgather's 12: one 7-token request is its largest sharded decode.
+        (128, 7, 12, [(0, 128, 7), (0, 1, 7)]),
+        # The maximum itself is within the bound: it already runs sharded.
+        (9, 7, 64, [(0, 9, 7)]),
+        (64, 1, 64, [(0, 64, 1)]),
+        (65, 1, 64, [(0, 65, 1), (0, 64, 1)]),
+        # Even one request is above the bound: no decode runs sharded.
+        (128, 7, 6, [(0, 128, 7)]),
+    ],
+)
+def test_dp_decode_profile_covers_the_sharded_head_at_its_bound(
+    decode_bs, width, bound, expected
+):
+    """The mixed profile also runs the largest decode the DP-sharded head still
+    takes when the maximum decode is above its token bound, so its exchange
+    buffers are measured before KV sizing."""
+    shapes = dp_decode_profile_shapes(decode_bs, width, bound)
+    assert shapes == expected
+    for _, n_decode, q in shapes[1:]:
+        assert n_decode * q <= bound < decode_bs * width
+
+
+@pytest.mark.parametrize(
+    "decode_bs, width, bound, expected",
+    [
+        # Decode TBO pads an odd request count up by one before capture, so
+        # the probe is the largest even count within the bound.
+        (16, 1, 9, [(0, 16, 1), (0, 8, 1)]),
+        (16, 1, 8, [(0, 16, 1), (0, 8, 1)]),
+        (128, 7, 64, [(0, 128, 7), (0, 8, 7)]),
+        # One request is odd too: no even count fits, so no probe.
+        (16, 1, 1, [(0, 16, 1)]),
+    ],
+)
+def test_dp_decode_profile_probe_is_even_under_decode_tbo(
+    decode_bs, width, bound, expected
+):
+    shapes = dp_decode_profile_shapes(decode_bs, width, bound, tbo_decode=True)
+    assert shapes == expected
+    for _, n_decode, _ in shapes[1:]:
+        assert n_decode % 2 == 0
+
+
+def _lm_head(bound):
+    """A `ParallelLMHead` (the loaded stand-in) holding token bound ``bound``."""
+    from atom.model_ops.embed_head import ParallelLMHead
+
+    head = ParallelLMHead.__new__(ParallelLMHead)
+    torch.nn.Module.__init__(head)
+    head.dp_head_max_tokens = bound
+    return head
+
+
+def test_dp_head_bound_comes_from_the_models_heads(runner_module):
+    class _NotAHead(torch.nn.Module):
+        # Only `ParallelLMHead`s are read, whatever else carries the name.
+        dp_head_max_tokens = 4096
+
+    model = torch.nn.Sequential(
+        torch.nn.Linear(2, 2), _lm_head(None), _lm_head(0), _lm_head(64), _NotAHead()
+    )
+    assert dp_head_max_tokens(model) == 64
+    assert dp_head_max_tokens(torch.nn.Linear(2, 2)) == 0
+    # Unbounded (None: argmax, `=0`, uncalibrated) needs no at-bound probe.
+    assert dp_head_max_tokens(torch.nn.Sequential(_lm_head(None))) == 0
+    # Measured 0: the sharded head never runs, so nothing to probe either.
+    assert dp_head_max_tokens(torch.nn.Sequential(_lm_head(None), _lm_head(0))) == 0
+
+
+@pytest.mark.parametrize(
+    "drafter_k, spec_k, producer, expected",
+    [
+        # No speculation: one token per request, max_num_seqs binds.
+        (None, None, False, (64, 1)),
+        # The drafter's verify width.
+        (6, 6, False, (64, 7)),
+        # A PP stage without the drafter: the speculative config's width.
+        (None, 3, False, (64, 4)),
+        # A P/D producer never verifies: q=1 though it keeps its drafter.
+        (6, 6, True, (64, 1)),
+        (None, 3, True, (64, 1)),
+    ],
+)
+def test_max_schedulable_decode_is_the_schedulers(
+    drafter_k, spec_k, producer, expected
+):
+    """One helper gives the largest decode a rank can schedule to the DP
+    decode warmup, the mixed profile and the lm_head calibration ladder."""
+    from atom.model_engine.mixed_budget import max_schedulable_decode
+
+    runner = SimpleNamespace(
+        config=SimpleNamespace(
+            max_num_seqs=64,
+            max_num_batched_tokens=4096,
+            speculative_config=(
+                None
+                if spec_k is None
+                else SimpleNamespace(num_speculative_tokens=spec_k)
+            ),
+        ),
+        tokenID_processor=SimpleNamespace(is_pd_producer=producer),
+    )
+    if drafter_k is not None:
+        runner.drafter = SimpleNamespace(mtp_k=drafter_k)
+    assert max_schedulable_decode(runner) == expected
+    # A tight token budget binds at the full width (224 // 7 = 32 requests).
+    runner.config.max_num_batched_tokens = 224
+    assert max_schedulable_decode(runner) == (min(64, 224 // expected[1]), expected[1])
+
+
+@pytest.mark.parametrize("dp_size", [1, 8])
+def test_sharded_head_bound_probe_is_profiled_not_primed(runner_module, dp_size):
+    from atom.model_engine import mixed_profile
+
+    runner = SimpleNamespace(
+        config=SimpleNamespace(
+            max_num_seqs=512,
+            max_num_batched_tokens=16384,
+            max_model_len=8192,
+            parallel_config=SimpleNamespace(data_parallel_size=dp_size),
+            pipeline_parallel_size=1,
+            enable_tbo_decode=False,
+            speculative_config=None,
+        ),
+        warmup_max_tokens=lambda: 16384,
+        drafter=SimpleNamespace(mtp_k=6),
+        tokenID_processor=SimpleNamespace(is_pd_producer=False),
+        model=torch.nn.Sequential(_lm_head(64)),
+    )
+    prime = mixed_profile._prime_shapes(runner)
+    profile = mixed_profile._profile_shapes(runner)
+    assert len(profile) == len(set(profile))
+    assert set(prime) <= set(profile)
+    at_bound = (0, 64 // 7, 7)
+    assert at_bound not in prime
+    assert (at_bound in profile) == (dp_size > 1)
+
+
+@pytest.mark.parametrize("holds_head", [False, True])
+def test_mixed_profile_runs_the_pp_agreed_bound_probe_on_every_stage(
+    runner_module, monkeypatch, holds_head
+):
+    """Mixed scheduling with PP and DP: only the last stage holds the head,
+    but the stages pass activations on, so every stage's mixed profile must
+    run the same DP decode probes. A stage without the head takes the last
+    stage's bound (64) from the PP MAX, so it runs the at-bound probe too;
+    its own bound (0) would skip it and leave the stages on different
+    forwards."""
+    from atom.model_engine import mixed_profile
+
+    reduced = []
+
+    def pp_max(t, op=None, group=None):
+        reduced.append((group, op))
+        t.copy_(torch.maximum(t, torch.tensor([64])))
+
+    monkeypatch.setattr(
+        mixed_profile, "_pp_group", lambda: SimpleNamespace(device_group="pp")
+    )
+    monkeypatch.setattr(mixed_profile.torch.distributed, "all_reduce", pp_max)
+    runner = SimpleNamespace(
+        config=SimpleNamespace(
+            max_num_seqs=512,
+            max_num_batched_tokens=16384,
+            max_model_len=8192,
+            parallel_config=SimpleNamespace(data_parallel_size=8),
+            pipeline_parallel_size=2,
+            enable_tbo_decode=False,
+            speculative_config=SimpleNamespace(
+                num_speculative_tokens=6, use_dspark=lambda: False
+            ),
+        ),
+        device="cpu",
+        warmup_max_tokens=lambda: 16384,
+        tokenID_processor=SimpleNamespace(is_pd_producer=False),
+        model=torch.nn.Sequential(
+            _lm_head(64) if holds_head else torch.nn.Linear(2, 2)
+        ),
+    )
+    if holds_head:
+        runner.drafter = SimpleNamespace(mtp_k=6)
+    profile = mixed_profile._profile_shapes(runner)
+    assert (0, 512, 7) in profile and (0, 64 // 7, 7) in profile
+    assert reduced == [("pp", torch.distributed.ReduceOp.MAX)]
+    # The default (mixed-off) warmup runs this same list: one owner.
+    assert mixed_profile.dp_decode_probe_shapes(runner) == [
+        (0, 512, 7),
+        (0, 64 // 7, 7),
+    ]
 
 
 def test_million_token_profile_does_not_materialize_history(monkeypatch):
@@ -814,6 +1133,7 @@ def test_pure_decode_profile_preserves_full_k_through_postprocess(
         parallel_config=SimpleNamespace(data_parallel_size=2),
         enable_tbo=False,
         enable_tbo_decode=False,
+        enable_dwdp=False,
     )
     runner.block_size = 64
     runner.pool_plan = SimpleNamespace(entries_per_req={STATE_SLOT_CLASS: 2})
@@ -1024,6 +1344,7 @@ def test_long_context_work_is_bounded_without_reducing_query_shapes(
 @pytest.mark.parametrize("dp_attention,dp_size", [(False, 1), (False, 2), (True, 2)])
 @pytest.mark.parametrize("token_budget", [17, 64])
 @pytest.mark.parametrize("cache_multiplier", [1, 3])
+@pytest.mark.parametrize("tbo", [False, True])
 def test_profile_budgets_live_and_retained_cache_and_releases_scratch(
     monkeypatch,
     runner_module,
@@ -1034,6 +1355,7 @@ def test_profile_budgets_live_and_retained_cache_and_releases_scratch(
     dp_size,
     token_budget,
     cache_multiplier,
+    tbo,
 ):
     from atom.model_engine import mixed_profile
     from atom.spec_decode.dspark_verify import VerifyScheduler
@@ -1044,6 +1366,7 @@ def test_profile_budgets_live_and_retained_cache_and_releases_scratch(
     verify._ell_pending = []
 
     config = SimpleNamespace(
+        enable_tbo=tbo,
         max_num_seqs=4,
         enable_mixed_prefill_decode=True,
         max_num_batched_tokens=token_budget * (1 if dp_attention else dp_size),
@@ -1052,10 +1375,13 @@ def test_profile_budgets_live_and_retained_cache_and_releases_scratch(
             SimpleNamespace(use_dspark=lambda: True) if confidence else None
         ),
         enable_dp_attention=dp_attention,
+        enable_tbo_decode=False,
         parallel_config=SimpleNamespace(data_parallel_size=dp_size),
+        pipeline_parallel_size=1,
     )
     memory = {"allocated": 80, "reserved": 80, "peak": 85, "reserved_peak": 85}
     observed = []
+    modes = []
     decode_contexts = []
     shapes = []
     cache_clears = []
@@ -1084,6 +1410,7 @@ def test_profile_budgets_live_and_retained_cache_and_releases_scratch(
         assert runner.gpu_forward_metrics is None
         assert max(page for table in batch.block_tables for page in table) < pool_pages
         observed.append(memory["reserved"])
+        modes.append((config.enable_tbo, config.enable_tbo_decode))
         pure_decode = not batch.has_prefill
         width = 8 if confidence else 1
         q = (
@@ -1135,9 +1462,11 @@ def test_profile_budgets_live_and_retained_cache_and_releases_scratch(
         if confidence:
             verify._ell_map = {42: 1}
             verify._ell_pending.append(object())
-        if fail_unsplit and (pure_decode or dp_size == 1):
+        if fail_unsplit and not config.enable_tbo and (pure_decode or dp_size == 1):
             raise RuntimeError("unsplit forward failed")
         allocated, reserved = (148, 170) if pure_decode else (128, 140)
+        if config.enable_tbo:
+            allocated, reserved = 120, 130
         # Only the cold priming pass is retained; discard the probes' history.
         reserved *= cache_multiplier if len(cache_clears) == 3 else 100
         memory.update(peak=allocated, reserved_peak=reserved, reserved=reserved)
@@ -1154,7 +1483,8 @@ def test_profile_budgets_live_and_retained_cache_and_releases_scratch(
         warmup_max_tokens=lambda: token_budget,
         pool_plan=SimpleNamespace(entries_per_req={STATE_SLOT_CLASS: 2}),
         attn_metadata_builder=SimpleNamespace(temporary_profile_cache=temporary_pool),
-        tokenID_processor=SimpleNamespace(clean=lambda: None),
+        tokenID_processor=SimpleNamespace(clean=lambda: None, is_pd_producer=False),
+        model=torch.nn.Module(),
     )
     if confidence:
         runner.drafter = SimpleNamespace(mtp_k=7, verify_scheduler=verify)
@@ -1202,17 +1532,23 @@ def test_profile_budgets_live_and_retained_cache_and_releases_scratch(
         )
         assert set(intermediate) <= set(shapes)
         assert {(0, n, q) for _, n, q in intermediate if n} <= set(shapes)
-        prime_shapes = mixed_profile._prime_shapes(runner)
+        repeats = 2 if tbo else 1
+        prime_shapes = mixed_profile._prime_shapes(runner) * repeats
         assert shapes[-len(prime_shapes) :] == prime_shapes
         short_probes = mixed_profile._profile_shapes(runner)
         long_probes = [s for s in short_probes if s[0] and s not in prime_shapes]
-        assert shapes[: -len(prime_shapes)] == short_probes + long_probes
+        assert (
+            shapes[: -len(prime_shapes)]
+            == short_probes * repeats + long_probes * repeats
+        )
         assert observed[-len(prime_shapes)] == 100
     assert not pool_open
     assert runner.gpu_forward_metrics is original_metrics
     assert observed
     assert verify._ell_pending == []
     assert verify.ell_by_req == {}
+    assert (config.enable_tbo, config.enable_tbo_decode) == (tbo, False)
+    assert modes[0] == (tbo, False) and (False, False) in modes
 
 
 @pytest.fixture
@@ -1439,6 +1775,7 @@ def _budgeted_runner(
         is_multinode_tp=False,
         enable_rapidserve=False,
         kv_transfer_config=kv_transfer_config,
+        enable_dwdp=False,
     )
     runner.drafter = SimpleNamespace(uses_confidence_schedule=True, mtp_k=7)
     runner._tr_hybrid_active = lambda: False
@@ -1572,3 +1909,28 @@ def test_get_num_blocks_reports_a_deferred_producer_keeps_request_state(
     assert result["state_transfer_slots"] == slots
     assert (runner._final_chunk_ready == {}) is keeps
     assert result["keeps_request_state"] is keeps
+
+
+def test_the_torch_cap_gets_the_profiled_activation_peak(monkeypatch, runner_module):
+    """`ATOM_TORCH_CAP_HEADROOM_GIB` must leave torch room for the activation
+    peak `get_num_blocks` profiled: the 112 GiB mixed peak less the 100 GiB
+    live then, not the whole peak (nor 0, which sets no cap)."""
+    runner, _ = _budgeted_runner(
+        monkeypatch,
+        runner_module,
+        paged_state=False,
+        daemon_extra_gib=0,
+        keeps_request_state=False,
+    )
+    runner.get_num_blocks()
+    seen = []
+    monkeypatch.setattr(
+        runner_module.torch_reserved_cap,
+        "apply",
+        lambda headroom, device=None, room=0, cached=0: seen.append(
+            (headroom, room, cached)
+        ),
+    )
+    monkeypatch.setenv("ATOM_TORCH_CAP_HEADROOM_GIB", "6")
+    runner._cap_torch_allocator(5 << 30)
+    assert seen == [(6.0, 12 << 30, 5 << 30)]

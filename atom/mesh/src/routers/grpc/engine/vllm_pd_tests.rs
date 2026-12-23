@@ -393,6 +393,8 @@ async fn dispatch(
     let ctx = DispatchContext {
         tokenizer: &*TOKENIZER,
         headers: None,
+        model_id: None,
+        policies: None,
     };
     engine
         .dispatch(plan, PlanLoads::reserve(plan, None), payload, ctx)
@@ -781,7 +783,15 @@ async fn dispatch_with_kv_wait(
     };
     let adapter = VllmAdapter::new(grpc_prefill_info(std::slice::from_ref(prefill)).await)
         .with_pair_policy(policy);
-    super::dispatch_vllm_mooncake(&adapter, prefill, decode, &payload(stream), None).await
+    static TOKENIZER: std::sync::LazyLock<MockTokenizer> =
+        std::sync::LazyLock::new(MockTokenizer::new);
+    let ctx = DispatchContext {
+        tokenizer: &*TOKENIZER,
+        headers: None,
+        model_id: None,
+        policies: None,
+    };
+    super::dispatch_vllm_mooncake(&adapter, prefill, decode, &payload(stream), None, ctx).await
 }
 
 /// A streamed decode that has not answered within the KV wait limit after
@@ -1556,6 +1566,147 @@ async fn single_vllm_worker_refuses_several_completions_before_dispatch() {
 
 /// A vLLM Mooncake pair counts both its legs as sent, as every other pair
 /// does (`route_trace::record_dispatch`).
+/// A policy that records the dispatch hooks it is told of, by worker URL.
+#[derive(Debug, Default)]
+struct Hooks {
+    told: Mutex<Vec<(&'static str, String)>>,
+}
+
+impl Hooks {
+    fn told(&self) -> Vec<(&'static str, String)> {
+        self.told.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::policies::LoadBalancingPolicy for Hooks {
+    async fn select_with_decision(
+        &self,
+        workers: &[Arc<dyn Worker>],
+        _info: &crate::policies::SelectWorkerInfo<'_>,
+    ) -> (Option<usize>, crate::policies::RouteDecision) {
+        (
+            (!workers.is_empty()).then_some(0),
+            crate::policies::RouteDecision::branch("hooks"),
+        )
+    }
+
+    fn on_dispatch(
+        &self,
+        _pool: &'static str,
+        _headers: Option<&http::HeaderMap>,
+        worker: &Arc<dyn Worker>,
+    ) {
+        self.told
+            .lock()
+            .unwrap()
+            .push(("sent", worker.url().to_string()));
+    }
+
+    fn on_dispatch_failed(&self, _headers: Option<&http::HeaderMap>, worker: &Arc<dyn Worker>) {
+        self.told
+            .lock()
+            .unwrap()
+            .push(("failed", worker.url().to_string()));
+    }
+
+    fn name(&self) -> &'static str {
+        "hooks"
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// Each leg's policy is told as the leg goes out, and of a leg that fails
+/// the pair before it answers, as over HTTP (#4370): a prefill that fails
+/// before its Complete, a decode whose call ends with a server's status. A
+/// leg the request's own error refused (`InvalidArgument`) is not a failure.
+#[tokio::test]
+async fn a_vllm_pair_tells_each_leg_s_policy_of_its_send_and_its_failure() {
+    use crate::core::placement::test_support::MockPolicySource;
+
+    static TOKENIZER: std::sync::LazyLock<MockTokenizer> =
+        std::sync::LazyLock::new(MockTokenizer::new);
+    let prefill_ok = || Behavior::Prefill {
+        delay_ms: 0,
+        finish_reason: "length",
+    };
+    let decode_ok = || Behavior::Decode {
+        tokens: vec![7, 8],
+        delay_ms: 20,
+        then_hang: false,
+    };
+    let cases = [
+        ("both answer", prefill_ok(), decode_ok(), false, false),
+        (
+            "prefill fails before its Complete",
+            Behavior::PrefillStatus { delay_ms: 20 },
+            Behavior::Hang,
+            true,
+            false,
+        ),
+        (
+            "decode fails with a server's status",
+            prefill_ok(),
+            Behavior::DecodeStatus { delay_ms: 20 },
+            false,
+            true,
+        ),
+        (
+            "decode refuses the request",
+            prefill_ok(),
+            Behavior::DecodeRefused { delay_ms: 20 },
+            false,
+            false,
+        ),
+    ];
+    for (case, prefill_behavior, decode_behavior, prefill_failed, decode_failed) in cases {
+        let p = spawn_mock(prefill_behavior).await;
+        let d = spawn_mock(decode_behavior).await;
+        let bport = spawn_bootstrap(&[(0, "eng-p")]).await;
+        let (pw, dw) = (prefill_worker(&p, bport), decode_worker(&d));
+        let engine = engine_for(std::slice::from_ref(&pw)).await;
+        let (prefill_hooks, decode_hooks) =
+            (Arc::new(Hooks::default()), Arc::new(Hooks::default()));
+        let policies = MockPolicySource::new()
+            .with_prefill(prefill_hooks.clone())
+            .with_decode(decode_hooks.clone());
+        let plan = pair(&pw, &dw);
+        let ctx = DispatchContext {
+            tokenizer: &*TOKENIZER,
+            headers: None,
+            model_id: None,
+            policies: Some(&policies),
+        };
+        let mut payload = payload(false);
+        let result = engine
+            .dispatch(&plan, PlanLoads::reserve(&plan, None), &mut payload, ctx)
+            .await;
+        if let Ok(handle) = result {
+            collect(handle).await;
+        }
+        let told = |failed: bool, url: &str| {
+            let mut expected = vec![("sent", url.to_string())];
+            if failed {
+                expected.push(("failed", url.to_string()));
+            }
+            expected
+        };
+        assert_eq!(
+            prefill_hooks.told(),
+            told(prefill_failed, pw.url()),
+            "{case}: prefill"
+        );
+        assert_eq!(
+            decode_hooks.told(),
+            told(decode_failed, dw.url()),
+            "{case}: decode"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_vllm_pair_counts_both_legs_as_sent() {
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();

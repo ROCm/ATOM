@@ -18,7 +18,7 @@ use tonic::{metadata::MetadataValue, transport::Channel, Request, Status, Stream
 use self::session::AtomSessions;
 use self::stream::http_error;
 use crate::atom_engine::grpc::{
-    atom_engine_client::AtomEngineClient, prepare_structured_output_response::Response as Prepared,
+    atom_engine_client::AtomEngineClient, prepare_structured_output_response::Response as Derived,
     Frames, GenerateRequest, GenerateResponse, GetModelInfoRequest, GetModelInfoResponse,
     GetServerInfoRequest, GetServerInfoResponse, HealthCheckRequest, HealthCheckResponse,
     PrepareStructuredOutputRequest, PrepareStructuredOutputResponse,
@@ -51,27 +51,81 @@ impl AtomCalls {
         client: &AtomClient,
         request: GenerateRequest,
     ) -> Result<Responses, EngineError> {
-        // The Session serves one sequence a request; Generate serves `n` above 1.
+        let prepared = self.prepare(client, request).await?;
+        prepared.start(worker, client).await
+    }
+
+    /// The Sessions `request` goes over, or None when it goes as a Generate call: the
+    /// Session serves one sequence a request; Generate serves `n` above 1.
+    fn sessions_for(&self, request: &GenerateRequest) -> Option<&Arc<AtomSessions>> {
         let siblings = request
             .sampling
             .as_ref()
             .and_then(|s| s.n)
             .is_some_and(|n| n > 1);
         match self {
-            Self::Generate => {
-                let call = client.generate(request).await;
-                Ok(Box::pin(call.map_err(EngineError::Transport)?))
-            }
-            Self::Session(_) if siblings => {
-                let call = client.generate(request).await;
-                Ok(Box::pin(call.map_err(EngineError::Transport)?))
-            }
-            Self::Session(sessions) => {
-                let (request, sampling) = prepare_structured_output(client, request).await?;
+            Self::Session(sessions) if !siblings => Some(sessions),
+            _ => None,
+        }
+    }
+
+    /// `request` made ready to start. Over the Session that is its engine_v1 sampling,
+    /// for which ATOM's API process is asked once when the request has a
+    /// StructuredOutput; a Generate call carries its StructuredOutput itself. ATOM is
+    /// asked with the request as it is now: what its caller changes afterwards
+    /// (`Prepared::request_mut`) is not prepared again.
+    pub(crate) async fn prepare(
+        &self,
+        client: &AtomClient,
+        request: GenerateRequest,
+    ) -> Result<Prepared, EngineError> {
+        let Some(sessions) = self.sessions_for(&request) else {
+            return Ok(Prepared::Generate(request));
+        };
+        let (request, sampling) = prepare_structured_output(client, request).await?;
+        Ok(Prepared::Session(
+            sessions.clone(),
+            request,
+            Box::new(sampling),
+        ))
+    }
+}
+
+/// A request ready to start over the calls that prepared it.
+pub(crate) enum Prepared {
+    /// Over the Session, with the engine_v1 sampling the submit carries: the request's
+    /// StructuredOutput was taken into it.
+    Session(Arc<AtomSessions>, GenerateRequest, Box<SamplingParams>),
+    /// As a Generate call, which carries the request as it is.
+    Generate(GenerateRequest),
+}
+
+impl Prepared {
+    /// The request, for what is known only after its preparation: a decode leg's
+    /// kv_transfer_params, which its prefill hands off.
+    pub(crate) fn request_mut(&mut self) -> &mut GenerateRequest {
+        match self {
+            Self::Session(_, request, _) | Self::Generate(request) => request,
+        }
+    }
+
+    /// Starts the request on `worker`'s instance, which `client` reaches. Dropping the
+    /// stream before its last message ends the request at ATOM.
+    pub(crate) async fn start(
+        self,
+        worker: &Arc<dyn Worker>,
+        client: &AtomClient,
+    ) -> Result<Responses, EngineError> {
+        match self {
+            Self::Session(sessions, request, sampling) => {
                 let stream = request.stream;
-                let (spec, prompt) = request::request_spec(request, sampling)?;
+                let (spec, prompt) = request::request_spec(request, *sampling)?;
                 let submitted = sessions.submit(worker, spec, prompt, stream).await?;
                 Ok(Box::pin(submitted))
+            }
+            Self::Generate(request) => {
+                let call = client.generate(request).await;
+                Ok(Box::pin(call.map_err(EngineError::Transport)?))
             }
         }
     }
@@ -96,8 +150,8 @@ async fn prepare_structured_output(
     };
     let answer = client.prepare_structured_output(asked).await;
     let derived = match answer.map_err(EngineError::Transport)?.response {
-        Some(Prepared::Sampling(derived)) => derived,
-        Some(Prepared::Error(error)) => return Err(http_error(error)),
+        Some(Derived::Sampling(derived)) => derived,
+        Some(Derived::Error(error)) => return Err(http_error(error)),
         None => {
             return Err(EngineError::Http {
                 status: StatusCode::INTERNAL_SERVER_ERROR,

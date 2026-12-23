@@ -1,0 +1,319 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+"""`ATOM_STORE_STATE_DROP_SUPERSEDED`: the Mooncake Store tier's retention
+policy (`SupersededImages`) on the engine's `StateOffloadIndex`. CPU only."""
+
+from __future__ import annotations
+
+import pytest
+
+from atom.kv_transfer.offload.mooncake_store import state_tier as store_k3
+from atom.model_engine.block_pool import BlockPool
+from atom.model_engine.page_unit_checkpoint import (
+    PagedStateCheckpointCoordinator,
+    PagedStateCheckpointSpec,
+)
+from atom.model_engine.state_offload import StateOffloadIndex
+
+
+def _shared(*hashes):
+    return lambda h: h in hashes
+
+
+def _index(verified_for_s=5.0):
+    index = StateOffloadIndex(verified_for_s=verified_for_s)
+    policy = index.retention = store_k3.SupersededImages()
+    return index, policy
+
+
+def _resumed_from_tier(index, h=3, req_id="r1"):
+    index.note_stored(h)
+    assert index.request_load(req_id, h)
+    index.complete_load(req_id)
+
+
+def test_an_index_without_a_policy_is_unchanged():
+    index = StateOffloadIndex()
+    _resumed_from_tier(index)
+    index.note_stored(9)
+    index.on_release("r1", -1, (9,), _shared())
+    assert index.could_serve(3) and index.could_serve(9)
+
+
+def test_a_tier_resume_retires_the_old_image_once_the_newer_is_stored():
+    index, policy = _index()
+    _resumed_from_tier(index)
+    index.on_release("r1", -1, (9,), _shared())
+    # The newer image is in HBM only: the old one stays the tier's fallback.
+    assert index.could_serve(3) and policy.take_removes() == []
+    index.note_stored(9)
+    assert not index.could_serve(3)
+    assert policy.take_removes() == [3] and policy.take_removes() == []
+
+
+def test_a_freshly_verified_successor_retires_the_old_image_at_once():
+    index, policy = _index(verified_for_s=5.0)
+    index.note_stored(4)
+    index.note_stored(9)  # a store landing is fresh residency evidence
+    index.on_release("r1", 4, (4, 9), _shared())
+    assert not index.could_serve(4) and index.could_serve(9)
+    assert policy.take_removes() == [4]
+
+
+def test_a_successor_dropped_from_the_index_is_no_evidence():
+    index, policy = _index()
+    index.note_stored(4)
+    index.note_stored(9)
+    assert index.request_load("r0", 9)
+    index.fail_load("r0")  # 9 is gone from the Store after all
+    index.on_release("r1", 4, (9,), _shared())
+    assert index.could_serve(4) and policy.take_removes() == []
+
+
+def test_a_successor_known_only_by_membership_waits_for_its_store(monkeypatch):
+    clock = [100.0]
+    monkeypatch.setattr(store_k3.time, "monotonic", lambda: clock[0])
+    index, policy = _index(verified_for_s=5.0)
+    index.note_stored(4)
+    index.note_stored(9)
+    clock[0] += 60.0  # N may have been evicted since: membership is optimistic
+    index.on_release("r1", 4, (4, 9), _shared())
+    assert index.could_serve(4) and policy.take_removes() == []
+    index.note_stored(9)
+    assert policy.take_removes() == [4]
+
+
+def test_sharing_is_checked_again_when_a_deferred_retirement_comes_due():
+    index, policy = _index()
+    index.note_stored(4)
+    shared = set()
+    index.on_release("r1", 4, (9,), lambda h: h in shared)
+    shared.add(4)  # another request restored 4 before 9's store landed
+    index.note_stored(9)
+    assert index.could_serve(4) and policy.take_removes() == []
+
+
+def test_one_release_with_two_successors_retires_once():
+    index, policy = _index(verified_for_s=None)
+    index.note_stored(4)
+    index.on_release("r1", 4, (8, 9), _shared())
+    index.note_stored(8)
+    index.note_stored(9)
+    assert policy.take_removes() == [4] and policy.images_retired == 1
+
+
+def test_an_image_two_requests_loaded_from_the_store_is_shared():
+    index, policy = _index(verified_for_s=None)
+    index.note_stored(4)
+    for req in ("r1", "r2"):  # HBM had evicted it: both load it from the Store
+        assert index.request_load(req, 4)
+        index.complete_load(req)
+    index.on_release("r1", -1, (9,), _shared())
+    index.note_stored(9)
+    assert index.could_serve(4) and policy.take_removes() == []
+
+
+def test_an_hbm_restore_and_a_store_load_together_make_an_image_shared():
+    index, policy = _index(verified_for_s=None)
+    index.note_stored(4)
+    index.on_restore(4)  # request A resumes 4 from HBM; HBM then evicts it
+    assert index.request_load("rB", 4)  # request B loads 4 from the Store
+    index.complete_load("rB")
+    # HBM's own record is gone (is_shared answers False): the counts decide.
+    index.on_release("rA", 4, (9,), _shared())
+    index.note_stored(9)
+    assert index.could_serve(4) and policy.take_removes() == []
+
+
+def test_two_predecessors_of_one_successor_are_both_retired():
+    index, policy = _index(verified_for_s=None)
+    index.note_stored(4)
+    index.note_stored(5)
+    index.on_release("r1", 4, (9,), _shared())
+    index.on_release("r2", 5, (9,), _shared())
+    index.note_stored(9)
+    assert sorted(policy.take_removes()) == [4, 5]
+
+
+def test_a_landed_load_of_the_successor_resolves_a_deferred_retirement():
+    index, policy = _index(verified_for_s=None)
+    index.note_stored(4)
+    index.on_release("r1", 4, (9,), _shared())
+    index.hashes.add(9)  # known, not freshly stored
+    assert index.request_load("r2", 9)
+    index.complete_load("r2")
+    assert policy.take_removes() == [4]
+
+
+def test_a_touch_verdict_is_no_residency_evidence():
+    index, policy = _index()
+    index.note_stored(4)
+    index.on_release("r1", 4, (9,), _shared())
+    index.apply_touch_verdict(9, True)  # an unanswered touch reads as present
+    assert index.could_serve(4) and policy.take_removes() == []
+
+
+def test_a_stale_pending_retirement_never_hits_a_restored_image():
+    index, policy = _index(verified_for_s=None)
+    index.note_stored(4)
+    index.on_release("r1", 4, (9,), _shared())
+    index.note_stored(4)  # stored again before 9 landed: live
+    index.note_stored(9)
+    assert index.could_serve(4) and policy.take_removes() == []
+
+
+def test_a_restore_cancels_an_unsent_removal():
+    index, policy = _index()
+    index.note_stored(4)
+    index.note_stored(9)
+    index.on_release("r1", 4, (9,), _shared())
+    index.note_stored(4)  # stored again before the removal was sent
+    assert policy.take_removes() == [] and index.could_serve(4)
+
+
+def test_a_lookup_finding_images_is_no_store_event():
+    index, policy = _index(verified_for_s=None)
+    index.note_stored(4)
+    index.on_release("r1", 4, (9,), _shared())
+    index.note_stored(9, found=True)  # a cached lookup answer, not a store
+    index.note_stored(4, found=True)  # nor does finding 4 cancel its retirement
+    assert policy.take_removes() == []
+    index.note_stored(9)  # 9's store lands
+    assert policy.take_removes() == [4]
+
+
+def test_a_forgotten_successor_rediscovered_is_no_evidence():
+    index, policy = _index()
+    index.note_stored(4)
+    index.note_stored(9)  # fresh
+    assert index.request_load("r0", 9)
+    index.fail_load("r0")  # forgotten: gone from the Store
+    index.note_stored(9, found=True)  # a cached lookup answer re-adds it
+    index.on_release("r1", 4, (9,), _shared())
+    assert index.could_serve(4) and policy.take_removes() == []
+
+
+def test_a_retired_image_is_live_again_once_stored_again():
+    index, policy = _index()
+    index.note_stored(4)
+    index.on_release("r1", 4, (9,), _shared())
+    index.note_stored(9)
+    assert 4 in policy.retired and not index.could_serve(4)
+    index.note_stored(4)  # a new store of the same prefix
+    assert 4 not in policy.retired and index.could_serve(4)
+
+
+@pytest.mark.parametrize(
+    "resumed, stored, shared",
+    [
+        (-1, (9,), ()),  # resumed from nothing
+        (4, (), ()),  # left no newer image
+        (4, (4,), ()),  # left only the image it resumed from
+        (4, (9,), (4,)),  # a shared prefix HBM saw restored twice
+    ],
+)
+def test_nothing_is_retired_without_a_superseding_image(resumed, stored, shared):
+    index, policy = _index()
+    index.note_stored(4)
+    index.on_release("r1", resumed, stored, _shared(*shared))
+    index.note_stored(9)
+    assert index.could_serve(4) and policy.take_removes() == []
+
+
+def test_the_policy_maps_are_bounded(monkeypatch):
+    monkeypatch.setattr(store_k3, "_RETENTION_CAP", 2)
+    index, policy = _index()
+    for i in range(3):
+        index.note_stored(i)
+        index.on_release(f"r{i}", i, (100 + i,), _shared())
+    index.note_stored(100)  # its entry was the oldest, trimmed
+    index.note_stored(102)
+    assert policy.take_removes() == [2]
+
+
+def test_every_policy_map_is_bounded(monkeypatch):
+    monkeypatch.setattr(store_k3, "_RETENTION_CAP", 2)
+    index, policy = _index()
+    for i in range(3):
+        index.on_restore(10 + i)  # HBM restores: _uses
+        index.note_stored(20 + i)  # landed stores: _fresh
+        assert index.request_load(f"r{i}", 20 + i)
+        index.complete_load(f"r{i}")  # landed loads, never released
+    assert len(policy._fresh) == 2
+    for i in range(3):  # three retirements of distinct images
+        index.note_stored(30 + i)
+        index.on_release(f"x{i}", 30 + i, (40 + i,), _shared())
+        index.note_stored(40 + i)
+    assert len(policy._uses) == 2
+    assert len(policy._resumed_from) == 2
+    assert len(policy.retired) == 2
+
+
+def test_a_retired_image_is_no_evidence_for_the_images_waiting_on_it():
+    index, policy = _index(verified_for_s=None)
+    index.note_stored(4)
+    index.note_stored(9)
+    index.on_release("r1", 4, (9,), _shared())  # 4 waits on 9
+    index.on_restore(9)
+    assert index.request_load("r3", 9)  # a Store load of 9, still in flight
+    index.on_release("r4", 9, (12,), _shared())
+    index.note_stored(12)  # 9 is retired
+    index.complete_load("r3")  # the load of the retired 9 lands
+    assert index.could_serve(4)
+    assert policy.take_removes() == [9]
+
+
+def test_a_landed_load_of_a_successor_forgotten_meanwhile_is_no_evidence():
+    index, policy = _index(verified_for_s=None)
+    index.note_stored(4)
+    index.note_stored(9)
+    index.on_release("r1", 4, (9,), _shared())  # 4 waits on 9
+    assert index.request_load("a", 9) and index.request_load("b", 9)
+    index.fail_load("a")  # forgets 9
+    index.complete_load("b")  # the overlapping load lands
+    assert index.could_serve(4) and policy.take_removes() == []
+
+
+def test_a_retired_successor_stored_again_retires_the_images_waiting_on_it():
+    index, policy = _index(verified_for_s=None)
+    index.note_stored(4)
+    index.note_stored(9)
+    index.on_release("r1", 4, (9,), _shared())  # 4 waits on 9
+    index.on_release("r2", 9, (12,), _shared())
+    index.note_stored(12)
+    assert policy.take_removes() == [9]  # 9 retired; 4 still waits
+    index.note_stored(9)  # 9 stored again: live, a fallback for 4's turn
+    assert not index.could_serve(4) and policy.take_removes() == [4]
+
+
+@pytest.mark.parametrize("why", ["two_uses", "hbm_shared"])
+def test_a_shared_image_is_kept_when_its_successor_is_already_fresh(why):
+    index, policy = _index()  # a 5 s verified window
+    index.note_stored(4)
+    index.note_stored(9)  # the successor is fresh before the release
+    if why == "two_uses":
+        index.on_restore(4)
+        index.on_restore(4)
+        shared = _shared()
+    else:
+        shared = _shared(4)
+    index.on_release("r1", 4, (9,), shared)
+    assert index.could_serve(4) and policy.take_removes() == []
+
+
+def test_a_coordinator_record_restored_twice_is_shared():
+    c = PagedStateCheckpointCoordinator(
+        BlockPool(9),
+        PagedStateCheckpointSpec(10, 50, "drop-layout", image_bytes=25),
+        enabled=True,
+    )
+    assert c.store.begin_store(101, src_slot=7) is not None
+    c.complete_previous_batch()
+    assert not c.restored_more_than_once(101)
+    assert c.store.begin_restore(101, dst_slot=1) is not None
+    assert not c.restored_more_than_once(101)
+    assert c.store.begin_restore(101, dst_slot=2) is not None
+    assert c.restored_more_than_once(101)
+    assert not c.restored_more_than_once(202)  # not in HBM

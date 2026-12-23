@@ -1477,7 +1477,7 @@ async fn a_prefill_server_error_releases_only_the_prefill_binding() {
             Arc::new(SessionAffinityPolicy::dp_sticky());
         let decode_policy: Arc<dyn LoadBalancingPolicy> =
             Arc::new(SessionAffinityPolicy::dp_sticky());
-        let (mut p, mut d) = servers().await;
+        let (mut p, d) = servers().await;
         let other_prefill = GatedServer::start(WorkerType::Prefill {
             bootstrap_port: None,
         })
@@ -2199,7 +2199,7 @@ async fn atom_chunked_http_error_cancels_the_pending_peer() {
 /// client then gets P's status and body.
 #[tokio::test]
 async fn atom_chunked_prefill_error_drops_decode_before_reading_the_body() {
-    let (mut p, mut d) = servers().await;
+    let (mut p, d) = servers().await;
     let task = dispatch(DispatchKind::AtomChunked, &p, &d, false);
     p.wait_entered().await;
     d.wait_entered().await;

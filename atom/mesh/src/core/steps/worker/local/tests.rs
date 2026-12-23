@@ -712,6 +712,8 @@ async fn an_atom_worker_reporting_dp_size_4_registers_four_ranks_each_sending_it
     let dispatch = DispatchContext {
         tokenizer: &tokenizer,
         headers: None,
+        model_id: None,
+        policies: None,
     };
     for rank in 0..4 {
         let worker = ctx.worker_registry.get_by_url(&format!("{url}@{rank}"));

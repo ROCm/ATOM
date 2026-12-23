@@ -45,11 +45,14 @@ def test_rtpllm_mtp_hooks_are_instance_scoped_without_rtp_import():
     torch.nn.Module.__init__(ple_layer)
     ple_layer.ple = torch.nn.Identity()
     ple_layer.layer_type = "full_attention"
+    # As `__init__` binds it under a plugin host, where nothing records.
+    ple_layer.may_take_region = False
 
     gdn_layer = Qwen4ExpDecoderLayer.__new__(Qwen4ExpDecoderLayer)
     torch.nn.Module.__init__(gdn_layer)
     gdn_layer.ple = None
     gdn_layer.layer_type = "linear_attention"
+    gdn_layer.may_take_region = False
     gdn_layer.linear_attn = torch.nn.Module()
     gdn_layer.linear_attn.attn = torch.nn.Module()
     gdn = GatedDeltaNet.__new__(GatedDeltaNet)
@@ -443,6 +446,8 @@ def test_qwen_replay_uses_shared_record_dtype_and_preserves_state_dtype(monkeypa
     qwen._state_shape_for_runner = lambda: ((3, 32), (2, 4, 4))
     qwen._replayssm_buffer_shapes = lambda: ((2, 16, 4), (2, 16, 4), (2, 16))
     qwen.num_state_layers = lambda: 2
+    # The verify route is pinned in tests/model_ops/test_replayssm_launch_config.py.
+    qwen._resolve_replayssm_route = lambda *args: None
 
     # Exercise the real allocator and byte accounting without requiring a GPU.
     zeros = torch.zeros
