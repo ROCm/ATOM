@@ -453,6 +453,34 @@ def test_registered_arch_and_selector_are_resolved_once(registered_hook, monkeyp
     assert queries == [True] and selected == [(1, "low"), (1, "low")]
 
 
+def test_gfx942_binds_sampling_argmax_override(registered_hook, monkeypatch):
+    """1.0.0 eagle_sample loads ``sampling_argmax``; gfx942 must override it."""
+    original, _, _, hook, verify, batch, output = registered_hook
+    monkeypatch.setattr(patch.qwen4_exp_rocm_patch, "_qwen4_exp_loaded", True)
+    selected = []
+
+    def select(value, k, *, tie):
+        selected.append((k, tie))
+        return torch.topk(value, k, dim=-1)
+
+    monkeypatch.setitem(sys.modules, "aiter", SimpleNamespace(topk_select=select))
+    assert hook(original, verify, batch, output).tolist() == [1]
+    private = next(
+        cell.cell_contents
+        for cell in hook.__closure__
+        if isinstance(cell.cell_contents, FunctionType)
+        and isinstance(cell.cell_contents.__globals__, patch._EagleGlobals)
+    )
+    g = private.__globals__
+    assert g.sampling_argmax_override is not None
+    assert g["sampling_argmax"] is g.sampling_argmax_override
+    ids = g["sampling_argmax"](
+        torch.tensor([[0.1, 0.9, 0.2]]).as_subclass(_CudaInputOnCPU)
+    )
+    assert ids.tolist() == [1]
+    assert selected == [(1, "low"), (1, "low")]
+
+
 def test_registered_unsupported_arch_uses_original_body(registered_hook, monkeypatch):
     original, _, _, hook, verify, batch, output = registered_hook
     monkeypatch.setattr(patch.qwen4_exp_rocm_patch, "_qwen4_exp_loaded", True)

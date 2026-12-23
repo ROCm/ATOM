@@ -105,9 +105,11 @@ stop the server and replace `--moe-runner-backend auto` with
 `--moe-runner-backend triton`, keeping `--ep-size 1`. On SGLang `v1.0.0` the
 former `triton_kernel` choice is just `triton`
 ([GPT-OSS override](https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/srt/arg_groups/model_overrides/gpt_oss.py#L104)).
-Adding `--ep-size 8` is rejected even with `--dp-size 8 --enable-dp-attention`.
-This restriction belongs to that explicit runner; the native ATOM DP + EP
-example does not establish EP support for it or for other SGLang MoE backends.
+Adding `--ep-size 8` is rejected even with `--attn-dp-size 8` (SGLang
+`v1.0.0` removed `--enable-dp-attention`; use `--attn-dp-size` instead of
+`--dp-size` plus that flag). This restriction belongs to that explicit
+runner; the native ATOM DP + EP example does not establish EP support for
+it or for other SGLang MoE backends.
 Record the selected backend separately when comparing configurations.
 
 ## Check the service and a chat request
