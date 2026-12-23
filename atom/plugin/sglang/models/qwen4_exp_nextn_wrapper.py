@@ -236,7 +236,7 @@ class Qwen4ExpForCausalLMNextN(nn.Module):
         return self.logits_processor(
             input_ids,
             mixed,
-            sglang_logits_head(self.lm_head, self.logits_processor),
+            sglang_logits_head(self.lm_head, self.logits_processor, forward_batch),
             forward_batch,
             hidden_states_before_norm=flat,
         )

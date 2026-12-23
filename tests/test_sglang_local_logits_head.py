@@ -4,9 +4,11 @@
 """Who projects the Qwen4Exp hidden states to logits under SGLang, on CPU.
 
 SGLang multiplies a plain ``lm_head`` itself. ``sglang_logits_head`` makes it call
-ATOM's ``ParallelLMHead.local_logits`` instead, for the target and for the MTP draft.
+ATOM's ``ParallelLMHead.local_logits`` instead, for the target and for the MTP draft, in
+every step but a prefill and on gfx942 only.
 """
 
+import importlib
 import importlib.abc
 import importlib.util
 import sys
@@ -59,6 +61,16 @@ def plugin():
                 del sys.modules[name]
 
 
+@pytest.fixture(autouse=True)
+def on_gfx942(plugin, monkeypatch):
+    monkeypatch.setattr(plugin.base, "_aiter_projects_lm_head", lambda: True)
+
+
+def _batch(prefill=False, **attributes):
+    mode = SimpleNamespace(is_extend_or_draft_extend_or_mixed=lambda: prefill)
+    return SimpleNamespace(forward_mode=mode, **attributes)
+
+
 class _Head(nn.Module):
     """What the plugin and SGLang read of ATOM's ``ParallelLMHead``."""
 
@@ -94,7 +106,7 @@ class _LogitsProcessor:
 def test_sglang_calls_the_head_for_the_projection(plugin):
     head, processor = _Head(), _LogitsProcessor()
     hidden = torch.randn(TOKENS, HIDDEN, dtype=torch.bfloat16)
-    wrapped = plugin.base.sglang_logits_head(head, processor)
+    wrapped = plugin.base.sglang_logits_head(head, processor, _batch())
     logits = processor(None, hidden, wrapped, None)
     assert len(head.projected) == 1 and head.projected[0] is hidden
     assert torch.equal(logits, processor(None, hidden, head, None))
@@ -104,7 +116,7 @@ def test_sglang_calls_the_head_for_the_projection(plugin):
 
 def test_every_other_attribute_is_the_heads(plugin):
     head = _Head()
-    wrapped = plugin.base.sglang_logits_head(head, _LogitsProcessor())
+    wrapped = plugin.base.sglang_logits_head(head, _LogitsProcessor(), _batch())
     # The draft takes the target's weight after it is built.
     head.weight = _Head().weight
     assert wrapped.weight is head.weight
@@ -120,8 +132,27 @@ def test_every_other_attribute_is_the_heads(plugin):
     ids=["fp32_logits", "rl_on_policy", "bias"],
 )
 def test_sglang_keeps_its_own_projection(plugin, bias, options):
-    head = _Head(bias=bias)
-    assert plugin.base.sglang_logits_head(head, _LogitsProcessor(**options)) is head
+    head, processor = _Head(bias=bias), _LogitsProcessor(**options)
+    assert plugin.base.sglang_logits_head(head, processor, _batch()) is head
+
+
+def test_a_prefill_keeps_sglangs_projection(plugin):
+    head, prefill = _Head(), _batch(prefill=True)
+    assert plugin.base.sglang_logits_head(head, _LogitsProcessor(), prefill) is head
+
+
+@pytest.mark.parametrize("gfx", ["gfx942", "gfx950", "gfx1250"])
+def test_only_gfx942_leaves_sglangs_projection(plugin, monkeypatch, gfx):
+    monkeypatch.undo()  # the real check, against AITER's answer below
+    chip_info = importlib.import_module("aiter.jit.utils.chip_info")
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: gfx, raising=False)
+    plugin.base._aiter_projects_lm_head.cache_clear()
+    try:
+        head = _Head()
+        picked = plugin.base.sglang_logits_head(head, _LogitsProcessor(), _batch())
+        assert (picked is not head) == (gfx == "gfx942")
+    finally:
+        plugin.base._aiter_projects_lm_head.cache_clear()
 
 
 def _wrapper(cls, **attributes):
@@ -139,7 +170,7 @@ def _wrapper(cls, **attributes):
 @pytest.fixture
 def forward_inputs(plugin, monkeypatch):
     """One SGLang forward's inputs, with the runtime scopes around the model stubbed."""
-    batch = SimpleNamespace(
+    batch = _batch(
         spec_info=SimpleNamespace(hidden_states=torch.randn(TOKENS, HC * HIDDEN))
     )
     runtime = SimpleNamespace(

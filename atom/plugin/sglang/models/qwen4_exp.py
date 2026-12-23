@@ -468,7 +468,7 @@ class Qwen4ExpForConditionalGeneration(nn.Module):
 
         if not self.pp_group.is_last_rank:
             return hidden
-        lm_head = sglang_logits_head(self.lm_head, self.logits_processor)
+        lm_head = sglang_logits_head(self.lm_head, self.logits_processor, forward_batch)
         # Speculative target exports flattened HC into EAGLE via
         # hidden_states_before_norm. Logits still mix first (same as Native
         # compute_logits).

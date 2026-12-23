@@ -10,6 +10,7 @@ To add a new model, add its architecture to ``MODEL_ARCH_SPECS`` in
 ``atom/plugin/sglang/runtime/model_arch.py``.
 """
 
+import functools
 import inspect
 import logging
 from collections.abc import Iterable
@@ -95,17 +96,35 @@ class LocalLogitsHead:
         return getattr(self._lm_head, name)
 
 
-def sglang_logits_head(lm_head: nn.Module, logits_processor: LogitsProcessor) -> Any:
+@functools.cache
+def _aiter_projects_lm_head() -> bool:
+    """SGLang has run with AITER's LM head kernels on gfx942 only."""
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    return get_gfx_runtime() == "gfx942"
+
+
+def sglang_logits_head(
+    lm_head: nn.Module, logits_processor: LogitsProcessor, forward_batch: ForwardBatch
+) -> Any:
     """The head to pass to ``logits_processor`` for ATOM's ``lm_head``.
 
-    ``LocalLogitsHead`` where SGLang would compute ``hidden @ weight.T`` in the weight's
-    dtype. SGLang keeps its own projection for FP32 logits, for an RL on-policy target
-    and for a head with a bias, which it leaves out.
+    ``LocalLogitsHead`` on gfx942 for the steps that SGLang replays from CUDA graphs:
+    decode, verify and draft. SGLang keeps its own ``hidden @ weight.T``
+
+    - for a prefill: it runs eagerly, where ``tgemm``'s dispatch takes more host time
+      than ``torch.matmul``;
+    - on other GPUs, where SGLang has not run with AITER's kernels for the head;
+    - for FP32 logits, an RL on-policy target and a head with a bias, which it leaves
+      out.
     """
     if (
-        logits_processor.use_fp32_lm_head
+        # Not is_extend(), which is also true for a verify.
+        forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
+        or logits_processor.use_fp32_lm_head
         or logits_processor.rl_on_policy_target is not None
         or lm_head.bias is not None
+        or not _aiter_projects_lm_head()
     ):
         return lm_head
     return LocalLogitsHead(lm_head)
