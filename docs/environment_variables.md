@@ -720,8 +720,10 @@ counted to keep what the pools evict, so the server must write it there: at
 publish (`UMBP_L1_DRAM_WRITE=publish`) or at eviction
 (`UMBP_L1_DRAM_WRITE_AT_EVICTION`, on by default). Between a store's own
 eviction of a block and the first probe that misses it, the router counts the
-block as held. A store is its server's: under a `fabric` group, each tray's
-store is counted for the ranks of that tray alone.
+block as held. A store is its server's: the router keys it by the rank's node,
+UMBP server and group. An engine names one with `transport` `ipc` only (the
+connector refuses `store` with `fabric`), so no store is counted under a
+`fabric` group.
 A block a pool of the group still holds is a copy and not the store's, also at
 a `--kv-share-weight` of 0: the copies then count for nothing, and the store's
 blocks after them count. The router cannot tell a server that serves such a

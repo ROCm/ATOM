@@ -113,7 +113,8 @@ impl KvEventSource {
 
     /// The store under the pools of the rank's share group, if its UMBP server keeps one:
     /// by the rank's node, server and group, also where the group spans trays (`fabric`),
-    /// as each tray's server keeps its own store.
+    /// as each tray's server keeps its own store. An ATOM engine reports a store with
+    /// `ipc` only: its connector refuses the setting with `fabric`.
     pub(crate) fn store_group(&self) -> Option<ShareGroup> {
         let pool = self.shared_pool().filter(|pool| pool.store == "dram")?;
         Some(self.server_group(pool))
@@ -599,7 +600,8 @@ mod tests {
             "group": "v41:atom-5f0e"});
         assert_ne!(group_of("http://10.0.0.10:8000", local), group_a);
         // The store under the pools is its server's: the share group of an `ipc` pool, and
-        // each tray's own under a FABRIC group. A pool that reports none has none.
+        // each tray's own under a FABRIC group (a report no ATOM engine sends today: its
+        // connector refuses a store with `fabric`). A pool that reports none has none.
         let store = |worker: &str, address: &str, transport: &str, store: &str| {
             let pool = json!({"backend": "umbp_pool", "address": address, "group": "g",
                 "transport": transport, "store": store});
