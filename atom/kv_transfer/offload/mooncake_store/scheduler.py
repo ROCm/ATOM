@@ -69,6 +69,9 @@ logger = logging.getLogger("atom")
 _LOOKUP_REUSE_S = 1.0
 # Store lookups an arrival batch may queue at once (`offer_lookups`).
 _MAX_OFFERS_PER_BATCH = 64
+# ATOM_STORE_STATE_LEASE_USED: state images leased at or below the hit, the
+# rightmost.
+_STATE_LEASE_IMAGES = 2
 # ATOM_STORE_COEVICT_ORPHANS: seconds a truncating hole must have been seen
 # before the rank objects past it are removed. A slower PP stage still writing
 # that chunk is not a hole: saves put a prompt's chunks tail first, and a failed
@@ -166,11 +169,20 @@ class _StoreLookup(StoreLookupBase):
                 pool.executor = DaemonExecutor(f"mooncake-store-lookup-{index}")
         # Per pool master: when its next warning may be logged.
         self._warnings = LookupWarnings("Mooncake Store offload")
-        # A state tier's images, asked in the same RPC as the chunks
-        # (`state_tier.StoreImageProbe`), found ones kept by lookup id.
+        # A state tier's images, asked in the same RPC as the chunks unless
+        # ATOM_STORE_STATE_LEASE_USED (`state_tier.StoreImageProbe`), found ones kept by lookup id.
         self.image_probe = None
         self._found_images: OrderedDict[str, list[int]] = OrderedDict()
         self._found_lock = threading.Lock()
+        # ATOM_STORE_STATE_LEASE_USED (`_lease_used_images`): images the
+        # lookups found, leased, found but left unleased, and lost before
+        # their lease (counted under `_found_lock`).
+        self._state_lease_used = bool(envs.ATOM_STORE_STATE_LEASE_USED)
+        self._probe_warned = False
+        self.state_images_found = 0
+        self.state_images_leased = 0
+        self.state_images_not_leased = 0
+        self.state_images_lost = 0
         # ATOM_STORE_COEVICT_ORPHANS (`_lookup_coevict`).
         self._coevict = bool(envs.ATOM_STORE_COEVICT_ORPHANS)
         self._coevict_lock = threading.Lock()
@@ -209,12 +221,24 @@ class _StoreLookup(StoreLookupBase):
             return 0
         keys = self._rank_keys(hashes, 0, chunks)
         probe = self.image_probe
-        images, image_keys = probe.keys(seq) if probe is not None else ([], [])
+        images, image_keys, image_ends = (
+            probe.keys(seq) if probe is not None else ([], [], [])
+        )
         if self._coevict:
             return self._lookup_coevict(
-                hashes, chunks, keys, images, image_keys, lookup_id, started
+                hashes,
+                chunks,
+                keys,
+                images,
+                image_keys,
+                image_ends,
+                lookup_id,
+                started,
             )
-        merged = self._ask(keys + image_keys)
+        # ATOM_STORE_STATE_LEASE_USED: the images are probed, and those the
+        # load can use leased once the hit is known.
+        lease_used = self._leases_used_images(image_keys)
+        merged = self._ask(keys if lease_used else keys + image_keys)
         if merged is None:
             return None
         merged, image_codes = merged[: len(keys)], merged[len(keys) :]
@@ -222,6 +246,9 @@ class _StoreLookup(StoreLookupBase):
         if decided is None:
             return None
         hit_chunks, held = decided
+        found = self._found_images_at(
+            images, image_keys, image_ends, image_codes, hit_chunks, lease_used
+        )
         self._count_lookup(sum(present - hit_chunks for present in held))
         hit = hit_chunks * self._chunk_tokens
         if debug:
@@ -234,7 +261,7 @@ class _StoreLookup(StoreLookupBase):
                 (time.perf_counter() - started) * 1000,
             )
         if probe is not None and lookup_id is not None:
-            self._keep_found_images(lookup_id, probe.present(images, image_codes))
+            self._keep_found_images(lookup_id, found)
         return hit
 
     def _hit_chunks(
@@ -261,6 +288,87 @@ class _StoreLookup(StoreLookupBase):
             return None
         return hit_chunks, held
 
+    # -- ATOM_STORE_STATE_LEASE_USED ---------------------------------------
+    def _leases_used_images(self, image_keys: list[str]) -> bool:
+        """Whether this lookup probes its state images and leases only those
+        the load can use. Without `batch_probe_key` on every pool to ask it
+        leases every image it asks, as without the switch; warned once."""
+        if not self._state_lease_used or not image_keys:
+            return False
+        if all(pool.client.can_probe for pool in self._pools_to_ask()):
+            return True
+        if not self._probe_warned:
+            self._probe_warned = True
+            logger.warning(
+                "Mooncake Store offload: this Mooncake build has no batch_probe_key: "
+                "ATOM_STORE_STATE_LEASE_USED has no effect; lookups lease every "
+                "state image they ask"
+            )
+        return False
+
+    def _found_images_at(
+        self,
+        images: list[int],
+        image_keys: list[str],
+        image_ends: list[int],
+        codes: list,
+        hit_chunks: int,
+        lease_used: bool,
+    ) -> list[int]:
+        """The state images a lookup found: by the leasing ask's ``codes``, or
+        with `lease_used` by a probe, after leasing those the load can use. An
+        image call no pool answered finds none; the KV hit stands."""
+        if self.image_probe is None:
+            return []
+        if not lease_used:
+            return self.image_probe.present(images, codes)
+        probed = self._ask_each(image_keys, method="probe")[0]
+        if probed is None:
+            return []
+        return self._lease_used_images(images, image_ends, probed, hit_chunks)
+
+    def _lease_used_images(
+        self, images: list[int], ends: list[int], codes: list, hit_chunks: int
+    ) -> list[int]:
+        """Lease the images a load may resume from; the images found.
+
+        ``codes`` is a lease-free probe's answer, ``ends[i]`` the prompt chunks
+        image ``i`` covers. A joint load up to the Store's ``hit_chunks``
+        resumes from the rightmost image at or below it
+        (`BlockManager._joint_kv_boundary`), so only the `_STATE_LEASE_IMAGES`
+        rightmost there are leased: the load reads the first, or the second
+        when admission holds back the prompt's last block. When none of them is
+        there any more, the rest are leased as without the switch. An image
+        past the Store's hit still serves a longer KV hit in HBM, whose end a
+        lookup does not know, so all of those are leased. The older images keep
+        their lease deadline, and with it their place in the master's eviction
+        order; without the switch every lookup of a prefix makes all of them
+        its youngest objects.
+
+        An image the leasing call no longer found, or did not answer for, is
+        left out of the answer.
+        """
+        present = set(self.image_probe.present(images, codes))
+        found = [(h, end) for h, end in zip(images, ends) if h in present]
+        past = [h for h, end in found if end > hit_chunks]
+        usable = [h for h, end in reversed(found) if end <= hit_chunks]
+        head, rest = usable[:_STATE_LEASE_IMAGES], usable[_STATE_LEASE_IMAGES:]
+        leased: set[int] = set()
+        lost: set[int] = set()
+        for batch in filter(None, (past + head, rest)):
+            answer = self._ask(self.image_probe.image_keys(batch))
+            held = set() if answer is None else self.image_probe.present(batch, answer)
+            leased.update(held)
+            lost.update(h for h in batch if h not in leased)
+            if not leased.isdisjoint(head):
+                break
+        with self._found_lock:
+            self.state_images_found += len(present)
+            self.state_images_leased += len(leased)
+            self.state_images_lost += len(lost)
+            self.state_images_not_leased += len(present) - len(leased) - len(lost)
+        return [h for h, _ in found if h not in lost]
+
     def _keep_found_images(self, lookup_id: str, found: list[int]) -> None:
         with self._found_lock:
             self._found_images[lookup_id] = found
@@ -277,6 +385,7 @@ class _StoreLookup(StoreLookupBase):
         keys: list[str],
         images: list[int],
         image_keys: list[str],
+        image_ends: list[int],
         lookup_id: str | None,
         started: float,
     ) -> int | None:
@@ -287,8 +396,9 @@ class _StoreLookup(StoreLookupBase):
            and no lease mode, which leaves the keys' lease deadlines -- the
            master's eviction order -- as they were. The hit is computed from
            that answer exactly as `lookup` does. Then only every rank's chunks
-           ``[0, hit)`` (and the state images) are asked with the leasing
-           ``batch_is_exist``, which grants the read lease the load relies
+           ``[0, hit)`` (and the state images; with
+           ``ATOM_STORE_STATE_LEASE_USED`` in a call of their own, only those
+           the load can use) are asked with the leasing ``batch_is_exist``, which grants the read lease the load relies
            on; a chunk lost between the two calls shortens the hit, never
            lengthens it. A chunk past the first hole of any rank is never
            leased by a lookup, so it ages out in the master's lease order
@@ -334,18 +444,23 @@ class _StoreLookup(StoreLookupBase):
         # Lease what the load reads: every rank's chunks [0, hit), and the
         # state images.
         hit_chunks = probe_hit
-        lease_keys = self._rank_keys(hashes, 0, hit_chunks) + image_keys
+        lease_used = self._leases_used_images(image_keys)
+        leased_images = [] if lease_used else image_keys
+        lease_keys = self._rank_keys(hashes, 0, hit_chunks) + leased_images
         leased = self._ask(lease_keys) if lease_keys else []
         if leased is None:
             return None
         if hit_chunks:
             decided = self._hit_chunks(
-                leased[: len(lease_keys) - len(image_keys)], hit_chunks, lookup_id
+                leased[: len(lease_keys) - len(leased_images)], hit_chunks, lookup_id
             )
             if decided is None:
                 return None
             hit_chunks = decided[0]
-        image_codes = leased[len(lease_keys) - len(image_keys) :]
+        image_codes = leased[len(lease_keys) - len(leased_images) :]
+        found = self._found_images_at(
+            images, image_keys, image_ends, image_codes, hit_chunks, lease_used
+        )
         self._count_lookup(sum(present - probe_hit for present in held))
         # Every configured pool answered every key: a pool not asked, or one
         # that erred on a key, may hold what the merge calls absent.
@@ -375,7 +490,7 @@ class _StoreLookup(StoreLookupBase):
             )
         probe = self.image_probe
         if probe is not None and lookup_id is not None:
-            self._keep_found_images(lookup_id, probe.present(images, image_codes))
+            self._keep_found_images(lookup_id, found)
         return hit
 
     def _coevict_orphans(
@@ -498,6 +613,18 @@ class _StoreLookup(StoreLookupBase):
     def _count_lookup(self, stranded: int) -> None:
         logged_at = self._next_stats_at
         super()._count_lookup(stranded)
+        if self._state_lease_used and self._next_stats_at != logged_at:
+            with self._found_lock:
+                counts = (
+                    self.state_images_found,
+                    self.state_images_leased,
+                    self.state_images_not_leased,
+                    self.state_images_lost,
+                )
+            logger.info(
+                "[OFFLOAD-STATE-LEASES] found=%d leased=%d not_leased=%d lost=%d",
+                *counts,
+            )
         if self._coevict and self._next_stats_at != logged_at:
             with self._coevict_lock:
                 counts = (

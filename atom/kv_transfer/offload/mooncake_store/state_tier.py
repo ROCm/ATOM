@@ -258,20 +258,30 @@ class StoreImageProbe:
         # lookup neither renews their lease nor finds them again.
         self.skip: Mapping[int, None] = {}
 
-    def keys(self, seq) -> tuple[list[int], list[str]]:
-        """The candidate boundaries' prefix hashes, and their keys hash by hash."""
+    def keys(self, seq) -> tuple[list[int], list[str], list[int]]:
+        """The candidate boundaries' prefix hashes, their keys hash by hash, and
+        the prompt chunks each one ends."""
         hbs, step = self._hash_block_size, self._blocks_per_chunk
         # `BlockManager._joint_kv_boundary`'s cap, at most the prompt, floored
         # to the chunk grid a joint load resumes on.
         last = min(seq.num_prompt_tokens // hbs, -(-seq.num_tokens // hbs) - 1)
         last -= last % step
         if last < step:
-            return [], []
+            return [], [], []
         # The engine's chain (`BlockManager._chain_to`), off its caches: this
         # runs on the lookup thread.
         chain = chained_block_hashes(seq.token_ids, hbs, 0, last, seq.cache_seed)
-        hashes = [h for h in chain[step - 1 :: step] if h not in self.skip]
-        return hashes, [_image_key(p, h) for h in hashes for p in self._prefixes]
+        asked = [
+            (h, end)
+            for end, h in enumerate(chain[step - 1 :: step], 1)
+            if h not in self.skip
+        ]
+        hashes = [h for h, _ in asked]
+        return hashes, self.image_keys(hashes), [end for _, end in asked]
+
+    def image_keys(self, hashes: list[int]) -> list[str]:
+        """Every holder's key of each image, hash by hash (`present`'s order)."""
+        return [_image_key(p, h) for h in hashes for p in self._prefixes]
 
     def present(self, hashes: list[int], codes: list) -> list[int]:
         """The hashes every holder's key is present for."""

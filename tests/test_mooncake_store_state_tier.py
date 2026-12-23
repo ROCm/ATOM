@@ -282,15 +282,16 @@ def _bind_state(scheduler, *, can_load=True, can_store=True, holders=()):
 def test_the_probe_asks_every_holder_at_each_chunk_boundary():
     probe = store_k3.StoreImageProbe("ns", 4, range(2, 4), LAYOUT_ID, BLOCK, CHUNK)
     seq = _seq(1, 40, num_tokens=40, cache_seed=-1)
-    hashes, asked = probe.keys(seq)
+    hashes, asked, ends = probe.keys(seq)
     # A hit stops a block short of the prompt: chunk boundaries up to 32 tokens.
     chain = chained_block_hashes(seq.token_ids, BLOCK, 0, 8, -1)
     assert hashes == chain[1::2]
+    assert ends == [1, 2, 3, 4]
     prefixes = [store_k3.state_key_prefixes("ns", r, 4, LAYOUT_ID)[0] for r in (2, 3)]
     assert asked == [f"{p}/{h:016x}" for h in hashes for p in prefixes]
     codes = [1, 1, 1, 0, 1, 1, 0, 0]
     assert probe.present(hashes, codes) == [hashes[0], hashes[2]]
-    assert probe.keys(_seq(1, 7, num_tokens=7, cache_seed=-1)) == ([], [])
+    assert probe.keys(_seq(1, 7, num_tokens=7, cache_seed=-1)) == ([], [], [])
 
 
 def test_an_image_is_found_in_the_kv_lookups_rpc(cluster, k3_worker):
@@ -1264,7 +1265,7 @@ def test_retired_images_ride_the_metadata_once_and_leave_discovery(
         assert scheduler.build_connector_meta().state_removes == []
         # A retired image is neither asked by the lookup nor found again.
         probe = scheduler._lookup_client.backend.image_probe
-        hashes, _keys = probe.keys(seq)
+        hashes, _keys, _ends = probe.keys(seq)
         assert chain[5] not in hashes and chain[7] in hashes
     finally:
         scheduler.close()

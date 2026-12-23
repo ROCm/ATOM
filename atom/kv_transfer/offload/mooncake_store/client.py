@@ -256,6 +256,11 @@ class MooncakeStoreClient:
             self._count("exists", batch, None, codes, failed=lambda code: code < 0)
         return results
 
+    @property
+    def can_probe(self) -> bool:
+        """Whether this Mooncake build has the lease-free ``batch_probe_key``."""
+        return callable(getattr(self._store, "batch_probe_key", None))
+
     def probe(self, keys: list[str]) -> list[int]:
         """:meth:`exists` without the read lease: per key 1, 0 or negative.
 

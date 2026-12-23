@@ -529,7 +529,7 @@ def test_on_leases_and_reports_state_images(monkeypatch, clock):
     lookup.image_probe = probe
     seq = _seq(48)
     seq.num_tokens, seq.cache_seed = 48, -1
-    hashes, image_keys = probe.keys(seq)
+    hashes, image_keys, _ends = probe.keys(seq)
     both, one = hashes[0], hashes[1]
     held = image_keys[:2] + image_keys[2:3]  # `one` lacks holder 1's part
     lookup._pools[0].client.objects.update(held)
