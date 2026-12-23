@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
@@ -106,6 +108,11 @@ def fused_gdn_gating(
 
 
 class GatedDeltaNet(nn.Module):
+    # A fused conv front for the prefill, bound at build time by a plugin layer that
+    # runs one: front(mixed_qkv, conv_weights, conv_state, gdn_metadata) returns the
+    # prefill tokens' 2-D q/k/v with q and k L2-normalized, or None for the Triton conv.
+    prefill_front = None
+
     def __init__(
         self,
         hidden_size: int,
@@ -304,24 +311,35 @@ class GatedDeltaNet(nn.Module):
             value_spec = value_spec.view(1, num_tokens_spec, -1, self.head_v_dim)
 
         # 1.2: Process the remaining part
+        prefill_qk_normalized = False
         if gdn_metadata.num_prefills > 0:
-            mixed_qkv_non_spec_T = mixed_qkv_non_spec.transpose(0, 1)
-            # - "cache_indices" updates the conv_state cache in positions
-            #   pointed to by "state_indices_tensor"
-            query_non_spec, key_non_spec, value_non_spec = causal_conv1d_fn(
-                mixed_qkv_non_spec_T,
-                conv_weights,
-                self.conv1d.bias,
-                activation=self.activation,
-                conv_states=conv_state,
-                has_initial_state=has_initial_state,
-                cache_indices=non_spec_state_indices_tensor,
-                cache_indices_in=non_spec_state_indices_in_tensor,
-                query_start_loc=non_spec_query_start_loc,
-                k_dim_size=self.num_k_heads * self.head_k_dim // self.tp_size,
-                v_dim_size=self.num_v_heads * self.head_v_dim // self.tp_size,
-                metadata=gdn_metadata,
-            )
+            front = self.prefill_front
+            front_qkv = None
+            if front is not None:
+                front_qkv = front(
+                    mixed_qkv_non_spec, conv_weights, conv_state, gdn_metadata
+                )
+            if front_qkv is not None:
+                query_non_spec, key_non_spec, value_non_spec = front_qkv
+                prefill_qk_normalized = True
+            else:
+                mixed_qkv_non_spec_T = mixed_qkv_non_spec.transpose(0, 1)
+                # - "cache_indices" updates the conv_state cache in positions
+                #   pointed to by "state_indices_tensor"
+                query_non_spec, key_non_spec, value_non_spec = causal_conv1d_fn(
+                    mixed_qkv_non_spec_T,
+                    conv_weights,
+                    self.conv1d.bias,
+                    activation=self.activation,
+                    conv_states=conv_state,
+                    has_initial_state=has_initial_state,
+                    cache_indices=non_spec_state_indices_tensor,
+                    cache_indices_in=non_spec_state_indices_in_tensor,
+                    query_start_loc=non_spec_query_start_loc,
+                    k_dim_size=self.num_k_heads * self.head_k_dim // self.tp_size,
+                    v_dim_size=self.num_v_heads * self.head_v_dim // self.tp_size,
+                    metadata=gdn_metadata,
+                )
         elif gdn_metadata.num_decodes > 0:
             query_non_spec, key_non_spec, value_non_spec = causal_conv1d_update(
                 mixed_qkv_non_spec,
@@ -493,6 +511,10 @@ class GatedDeltaNet(nn.Module):
                     flydsl_metadata,
                 )
             if use_flydsl_prefill:
+                if prefill_qk_normalized:
+                    # RTP-LLM's prefix-checkpoint wrapper replaces `prefill` with a
+                    # fixed signature, so the argument is passed only after the front.
+                    prefill = functools.partial(prefill, use_qk_l2norm_in_kernel=False)
                 core_attn_out_non_spec, last_recurrent_state, flydsl_h = prefill(
                     query_non_spec,
                     key_non_spec,
@@ -538,7 +560,7 @@ class GatedDeltaNet(nn.Module):
                     output_final_state=True,
                     cu_seqlens=non_spec_query_start_loc,
                     head_first=False,
-                    use_qk_l2norm_in_kernel=True,
+                    use_qk_l2norm_in_kernel=not prefill_qk_normalized,
                     o=(
                         core_attn_out[:num_actual_tokens].unsqueeze(0)
                         if wrote_core_attn_out
