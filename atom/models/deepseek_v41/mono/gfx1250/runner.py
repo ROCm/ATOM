@@ -74,9 +74,6 @@ LAUNCH_WATCHDOG_S = 30  # a previous launch still running after this long: repor
 # fault hours after the STOP).
 STOP_DRAIN_S = 60
 STOP_HOST_GEN = 0x7FFFFFFF
-POLL_EXPIRY_OFF = (
-    8 << 20
-)  # bytes into the pinned outh: the expiry words of device.poll_fail (the step kernel tmo_ctx)
 _POLL_SITES = (
     None  # the names come from the registry (device._SITE_NAMES), read at report time
 )
@@ -173,13 +170,12 @@ def _flush_logs():
 
 
 def _poll_expiry_report(self, why, stop_words=None):
-    """Name the waits that ran out (the production hang report): this rank's own expiry words (pinned outh + 8 MB: site -> launch epoch), the site each rank stopped at (the STOP area every failing rank wrote on every rank's receive buffer) and
+    """Name the waits that ran out (the production hang report): this rank's own expiry words (pinned outh + POLL_EXPIRY_OFF: site -> launch epoch), the site each rank stopped at (the STOP area every failing rank wrote on every rank's receive buffer) and
     this rank's per-CTA first-failure records (written at the failure itself, read through a side stream), with their host-time order. The per-CTA decoders (wait map, failure / bar-stamp tsv, union and UG fingerprints, mid_ll) are not part of the product.
     """
     try:
-        w = self.scratch["outh"][POLL_EXPIRY_OFF : POLL_EXPIRY_OFF + 64 * 4].view(
-            torch.int32
-        )
+        off = abi.device.POLL_EXPIRY_OFF
+        w = self.scratch["outh"][off : off + 64 * 4].view(torch.int32)
         hit = [(i, int(w[i])) for i in range(64) if int(w[i]) != 0]
         sw = stop_words if stop_words is not None else [int(x) for x in self._stop_host]
         ranks = [
@@ -341,26 +337,19 @@ class SingleStepRunner(StepInputs):
         self.kv_fp4 = g.kv_dtype == "fp4"
         if g.kv_dtype not in ("bf16", "fp4"):
             raise MonoUnsupported(f"kv cache {g.kv_dtype}")
-        if self.kv_fp4:
-            src = (
-                getattr(cache, "main_sources", None),
-                getattr(cache, "window_sources", None),
+        if self.kv_fp4 and not (
+            g.packed
+            and g.window_fp8
+            and g.main_row_bytes == AS.KG_MAIN_FP4_BYTES
+            and g.window_row_bytes == AS.KG_WIN_FP8_BYTES
+            and g.head_dim == AS.HD
+            and window.ring_start == 0
+            and window.slot_rows == window.ring_slots
+        ):
+            raise MonoUnsupported(
+                f"FP4 KV geometry: main row {g.main_row_bytes} B, window row {g.window_row_bytes} B, "
+                f"ring start {window.ring_start}, slot rows {window.slot_rows} (planar sources expected)"
             )
-            if not (
-                g.packed
-                and g.window_fp8
-                and g.main_row_bytes == AS.KG_MAIN_FP4_BYTES
-                and g.window_row_bytes == AS.KG_WIN_FP8_BYTES
-                and g.head_dim == AS.HD
-                and src[0] is not None
-                and src[1] is not None
-                and window.ring_start == 0
-                and window.slot_rows == window.ring_slots
-            ):
-                raise MonoUnsupported(
-                    f"FP4 KV geometry: main row {g.main_row_bytes} B, window row {g.window_row_bytes} B, "
-                    f"ring start {window.ring_start}, slot rows {window.slot_rows} (planar sources expected)"
-                )
         miss = buffers.check_catalog(self.K)
         if miss:
             raise MonoUnsupported(f"pointer catalog out of date: {miss[:4]}")
@@ -372,24 +361,10 @@ class SingleStepRunner(StepInputs):
         # after its event (``verify_outputs``): ModelRunner reads sampled ids and spec status there instead of copying
         # them D2H on its copy stream -- a request whose main stream got ordered behind those copies started every
         # draft ~40 us late (the copies themselves did not slow)
-        # (poll unification) the CTA-local waits that run out store one 4-byte expiry word each at outh + 8 MB + 4 * site (device.poll_fail): the pinned allocation covers it
-        # (the verify words are at its start), read by ``_poll_expiry_report``
+        # (poll unification) the CTA-local waits that run out store one 4-byte expiry word each at outh + POLL_EXPIRY_OFF + 4 * site
+        # (device.poll_fail), its first-failure records behind them; OUTH_BYTES (exported with the objects) covers both, read by ``_poll_expiry_report``
         self.scratch["outh"] = torch.zeros(
-            max(
-                self.scratch["outh"].numel(),
-                POLL_EXPIRY_OFF
-                + (
-                    65536 + 40 * 256 * 32 + 256 * 16 * 4 * 4
-                    if abi.plan_constants.params.barstamp
-                    else (
-                        65536 + 40 * 256 * 32
-                        if abi.plan_constants.params.awsplit
-                        else 16896
-                    )
-                ),
-            ),
-            dtype=torch.uint8,
-            pin_memory=True,
+            abi.device.OUTH_BYTES, dtype=torch.uint8, pin_memory=True
         )
         self._outh_ready = (torch.cuda.Event(), torch.cuda.Event())
         # fine-grained, not uncached: the step's few-word peer pushes (Markov, sampling) waited ~80-100 us each for an
@@ -631,8 +606,6 @@ class SingleStepRunner(StepInputs):
                     )
                     for pt in ("target", "draft")
                 ]
-                for ent in ents:
-                    self._manifest.gate(ent)
                 fns = [self._manifest.load(ent) for ent in ents]
                 launch = tuple(ent["name"] for ent in ents)
             # a refusal is agreed on by every rank; any other exception is a bug and raises

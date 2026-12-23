@@ -38,6 +38,7 @@ import torch
 
 from atom.mono.runtime import hip_fabric as hf
 from atom.mono.runtime import prebuilt_co
+from atom.mono.runtime.build_gate import elf_refusal
 from atom.mono.runtime.consensus import MonoUnsupported
 
 
@@ -128,7 +129,7 @@ def _entry(name="a", build_key=None, obj=LDR_OBJ, **over):
     """An object's entry as the exporter writes it, less what ``_ldr_write`` fills in (file, sizes, schema, toolchain, abi);
     ``over`` replaces a field, ``None`` removes it."""
     bk = dict(LDR_KEY if build_key is None else build_key)
-    ent = {"name": name, "build_key": bk, "gate": {"build_gate": "pass"}, "_obj": obj}
+    ent = {"name": name, "build_key": bk, "_obj": obj}
     ent.update(over)
     return ent
 
@@ -195,9 +196,7 @@ def _tp_manifest(tmp_path, tps, block_tps=None):
     """A manifest with one step object a TP in ``tps`` and an abi block a TP in ``block_tps`` (default: ``tps``)."""
     block_tps = tps if block_tps is None else block_tps
     objs = [_entry(f"o{t}", {**LDR_KEY, "tp": t}) for t in tps]
-    objs.append(
-        _entry("prep", {"part": "prep", "prep_key": "k"})
-    )  # (a prep object has no tp)
+    objs += [_entry("prep", {"part": "prep", "prep_key": "k", "tp": t}) for t in tps]
     blocks = {str(t): {"tp": t, "dims": {"TP": t}} for t in block_tps}
     return _manifest(tmp_path, objects=objs, abi_constants={"by_tp": blocks})
 
@@ -219,17 +218,9 @@ def test_tp_needs_objects_and_block(tmp_path):
     assert man.abi_block(8) is not None and not man.has_tp(8)
 
 
-def _prep(name, tp=None, key="k"):
-    bk = {"part": "prep", "prep_key": key, "xnack_off_codegen": True}
-    if tp is not None:
-        bk["tp"] = tp
+def _prep(name, tp, key="k"):
+    bk = {"part": "prep", "prep_key": key, "xnack_off_codegen": True, "tp": tp}
     return _entry(name, bk)
-
-
-def test_prep_scope_without_tp_on_prep_objects(tmp_path):
-    man = _manifest(tmp_path, objects=[_entry(), _prep("p")])
-    assert man.prep_scope(4) == {}
-    assert man.find(part="prep", prep_key="k", **man.prep_scope(4))["name"] == "p"
 
 
 def test_prep_objects_are_found_per_tp(tmp_path):
@@ -237,11 +228,10 @@ def test_prep_objects_are_found_per_tp(tmp_path):
         tmp_path,
         objects=[_entry(), _prep("p4", 4), _prep("p8", 8), _prep("q8", 8, "q")],
     )
-    assert man.prep_scope(8) == {"tp": 8}
-    assert man.find(part="prep", prep_key="k", **man.prep_scope(8))["name"] == "p8"
-    assert man.find(part="prep", prep_key="k", **man.prep_scope(4))["name"] == "p4"
+    assert man.find(part="prep", prep_key="k", tp=8)["name"] == "p8"
+    assert man.find(part="prep", prep_key="k", tp=4)["name"] == "p4"
     with pytest.raises(MonoUnsupported):  # the TP4 prep set has no "q"
-        man.find(part="prep", prep_key="q", **man.prep_scope(4))
+        man.find(part="prep", prep_key="q", tp=4)
 
 
 def test_block_must_name_its_tp(tmp_path):
@@ -356,30 +346,6 @@ def test_find_entry_without_build_key(tmp_path):
         _manifest(tmp_path, objects=[ent])
 
 
-@pytest.mark.parametrize(
-    "gate", [{"build_gate": "scratch"}, {"build_gate": "fail"}, {}, None]
-)
-def test_gate_refused(tmp_path, gate):
-    man = _manifest(tmp_path)
-    ent = _entry()
-    ent["gate"] = gate
-    with pytest.raises(MonoUnsupported, match="build gate"):
-        man.gate(ent)
-
-
-def test_gate_missing_refused(tmp_path):
-    man = _manifest(tmp_path)
-    ent = _entry()
-    del ent["gate"]
-    with pytest.raises(MonoUnsupported, match="build gate"):
-        man.gate(ent)
-
-
-def test_gate_pass(tmp_path):
-    man = _manifest(tmp_path)
-    man.gate(man.find(**LDR_KEY))
-
-
 def _path(man):
     return os.path.join(man.object_dir(), man.find(**LDR_KEY)["file"])
 
@@ -398,14 +364,13 @@ def test_load_and_launch(tmp_path, fake_hip, cluster):
     fake_hip.sizes = [8, 4, 8, 4]
     stream = types.SimpleNamespace(cuda_stream=0x77)
     fn(1 << 40, 0.5, -3, 9, stream)
-    fn(
-        5, 2.0, 6, -7, None
-    )  # (the storage is reused: nothing of the first call is left)
+    # (the storage is reused: nothing of the first call is left)
+    fn(5, 2.0, 6, -7, types.SimpleNamespace(cuda_stream=0x88))
     shape = [256, 1, 1, 512, 1, 1, 4096]
     q, f, i = ctypes.c_int64, ctypes.c_float, ctypes.c_int32
     assert fake_hip.launches == [
         (cluster, shape, 0x77, _bytes(q(1 << 40), f(0.5), q(-3), i(9))),
-        (cluster, shape, None, _bytes(q(5), f(2.0), q(6), i(-7))),
+        (cluster, shape, 0x88, _bytes(q(5), f(2.0), q(6), i(-7))),
     ]
     with pytest.raises(struct.error):  # a missing argument launches nothing
         fn(1, 0.5, 2, stream)
@@ -417,7 +382,7 @@ def test_launch_error_raises(tmp_path, fake_hip):
     fn = man.load(man.find(**LDR_KEY))
     fake_hip.sizes, fake_hip.fail = [8, 4, 8, 4], "launch"
     with pytest.raises(RuntimeError, match="launch of body_0: hipErrorFake"):
-        fn(1, 0.5, 2, 3, None)
+        fn(1, 0.5, 2, 3, types.SimpleNamespace(cuda_stream=0))
 
 
 def test_code_object_is_the_file(tmp_path):
@@ -522,7 +487,6 @@ def test_load_reads_in_place_without_unpack_or_cache(tmp_path, fake_hip):
     before = sorted(os.listdir(d))
     man = prebuilt_co.load_manifest(d)
     ent = man.find(**LDR_KEY)
-    man.gate(ent)
     man.load(ent)
     assert sorted(os.listdir(d)) == before  # nothing written
     assert fake_hip.images == [LDR_OBJ]
@@ -628,7 +592,6 @@ def test_loader_reads_no_environment(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "environ", Env(PATH="/x"))
     man = prebuilt_co.load_manifest(d)
     ent = man.find(**LDR_KEY)
-    man.gate(ent)
     man.load(ent)
     assert seen == []
 
@@ -666,6 +629,7 @@ def test_shipped_directory_is_consistent():
         # (reads the file: its size and sha256 are the .json's) an AMDGPU device ELF (EM_AMDGPU 224)
         elf = prebuilt_co.Manifest(here, idx, []).code_object(ent)
         assert elf[:4] == b"\x7fELF" and int.from_bytes(elf[18:20], "little") == 224
+        assert elf_refusal([elf]) is None  # no shipped object addresses scratch
         launch = ent["launch"]
         assert launch["params"] and prebuilt_co._launch_ok(launch)
         if ent["build_key"].get("part") in ("target", "draft"):
@@ -991,7 +955,6 @@ def _rr_put(dest, name, bk):
         "target": {"arch": "gfx1250"},
         "abi": {"tp": bk["tp"]},
         "build_key": bk,
-        "gate": {"build_gate": "pass"},
     }
     (dest / (stem + ".json")).write_text(json.dumps(ent))
 
@@ -2087,6 +2050,24 @@ def test_a_launch_woken_by_the_watch_threads_stop_issues_nothing_and_waits(
     assert not main.is_alive() and watch[0][1].exception(0) is None
     assert "nothing more is launched" in str(launched.exception(0))
     assert stream.issued == [] and stream.drains == [0, 0]
+
+
+def test_a_second_stop_waits_for_the_first_ones_drain(runner_mod, monkeypatch):
+    """Two threads stop: the second drains nothing and does not return while the first one's drain is blocked, then
+    drains once more behind it."""
+    stream = _LaunchStream()
+    runner = _stoppable_runner(runner_mod, monkeypatch, stream)
+    first, first_done = _in_thread(runner._stop_run, "first")
+    assert stream.draining.wait(5)
+    second, second_done = _in_thread(runner._stop_run, "second")
+    second.join(0.3)
+    assert second.is_alive() and first.is_alive()
+    assert stream.drains == [0]  # the first one's only
+    stream.idle.set()
+    for thread, done in ((first, first_done), (second, second_done)):
+        thread.join(5)
+        assert not thread.is_alive() and done.exception(0) is None
+    assert stream.drains == [0, 0]
 
 
 def test_a_stop_during_a_launch_is_drained_again_behind_what_it_queued(

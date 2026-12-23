@@ -303,8 +303,8 @@ Key entry points:
   `deepseek_v41/mono/gfx1250/prebuilt/`, loaded by
   `atom/mono/runtime/prebuilt_co.py` and offered to `ModelRunner` through
   `atom/mono/runtime/step_override.py`; CPU test `tests/mono/test_gfx1250_mono.py`.
-  Each `.json` records the build gate's verdict (`Manifest.gate`), and the
-  deployment gate reads it again from every step object (`elf_refusal`)
+  The deployment gate holds every object the step loads (target, draft and
+  preparation) to addressing no scratch (`elf_refusal`)
 - Diffusion: `atom/diffusion/` — framework at the top level (`pipeline.py`,
   `attention.py`, `ulysses.py`), engine in `engine/`, server in `entrypoints/`,
   and one package per model in `models/<family>/`. Extras: `pip install -e ".[diffusion]"`

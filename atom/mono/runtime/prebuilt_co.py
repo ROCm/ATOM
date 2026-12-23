@@ -12,8 +12,8 @@ The layout (schema 5: loose files, nothing packed, nothing unpacked, no cache di
 
     prebuilt/index.json                  schema, kind, toolchain, target, abi_constants (by TP), count
     prebuilt/<name>_<digest>.co          one code object (the device ELF, as ``hipModuleLoadData`` takes it)
-    prebuilt/<name>_<digest>.json        its metadata: build key, gate, launch shape and parameters, sha256 / size of the
-                                         .co, toolchain (a record of what built it), target, abi reference
+    prebuilt/<name>_<digest>.json        its metadata: build key, launch shape and parameters, sha256 / size of the .co,
+                                         toolchain (a record of what built it), target, abi reference
 
 ``<digest>`` is the first 10 hex of the sha256 of the build key (canonical JSON), so a name says which specialization it is.
 The objects are found by scanning the directory (the index lists none): a ``.json`` and its ``.co`` always come as a pair, the
@@ -24,12 +24,10 @@ count in the index catches a truncated checkout.
 - ``Manifest.abi_block(tp)`` / ``tps()`` / ``has_tp(tp)``: ``abi_constants`` holds one block a TP
   (``{"by_tp": {"4": {"tp": 4, ...}, "8": {...}}}``); a TP is served only if its block exists and at least one object
   carries ``build_key.tp`` == that TP;
-- ``Manifest.prep_scope(tp)``: the extra lookup field of a prep object (``tp``, when the prep objects carry one);
 - ``Manifest.find(**build_key)``: the one entry whose build key equals the arguments (none or several: refused);
 - ``Manifest.code_object(entry)``: the ``.co``'s bytes, its size / sha256 checked against the entry;
 - ``Manifest.load(entry)``: the entry's abi block exists in the index, then the code object loaded on the current device: a
-  ``Launcher``, called with the kernel's arguments and the stream;
-- ``Manifest.gate(entry)``: the build gate's verdict, recorded at export (refused unless it passed);
+  ``Launcher``, called with the kernel's arguments and the stream.
 """
 
 from __future__ import annotations
@@ -171,7 +169,7 @@ class Launcher:
         *values, stream = args
         buf, pointers, config = getattr(self._tls, "storage", None) or self._storage()
         self._pack(buf, 0, *values)
-        stream = getattr(stream, "cuda_stream", stream)
+        stream = stream.cuda_stream
         if config is None:
             status = self._hip.hipModuleLaunchKernel(
                 self._function, *self._shape, stream, pointers, None
@@ -222,17 +220,6 @@ class Manifest:
         """Whether this manifest serves ``tp``: objects built for it and the constants block they were built with."""
         return tp in self.tps() and self.abi_block(tp) is not None
 
-    def prep_scope(self, tp: int) -> dict:
-        """The lookup fields a ``part="prep"`` object is found with besides its own key: ``{"tp": tp}`` when the prep
-        objects carry ``build_key.tp`` (several TPs: the prep kernel is built with the TP's buffer bounds, so each TP has
-        its own), else ``{}`` (a single-TP set, whose prep objects carry no TP)."""
-        has = any(
-            "tp" in (o.get("build_key") or {})
-            for o in self.objects
-            if (o.get("build_key") or {}).get("part") == "prep"
-        )
-        return {"tp": tp} if has else {}
-
     def object_dir(self) -> str:
         """The directory holding the objects: the prebuilt directory itself."""
         return self.dir
@@ -248,14 +235,6 @@ class Manifest:
                 f"prebuilt objects: {len(hits)} entries for {build_key} in {self.dir}"
             )
         return hits[0]
-
-    def gate(self, entry: dict) -> None:
-        gate = entry.get("gate") or {}
-        verdict = gate.get("build_gate")
-        if verdict != "pass":
-            raise MonoUnsupported(
-                f"prebuilt object {entry.get('name')}: build gate {verdict!r}"
-            )
 
     def code_object(self, entry: dict) -> bytes:
         """The device code object (an ELF): what the runtime loads, and what it is asked about the kernel before it runs.

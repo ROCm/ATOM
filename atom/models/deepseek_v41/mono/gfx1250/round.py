@@ -179,7 +179,7 @@ class SingleStepRound(DecodeRound):
         if runner is None or not runner.committed_in_kernel(anchors):
             return False
         cache = metadata.cache
-        pending = getattr(cache, "pending", None)
+        pending = cache.pending
         if pending is None or not pending.staged_on_device:
             return False
         if pending.step is not metadata.step:

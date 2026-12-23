@@ -54,7 +54,11 @@ def code_values(codes: torch.Tensor) -> torch.Tensor:
 
 
 def quantize_mxfp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """``x`` [..., K] -> (float8_e4m3fn [..., K], scale codes uint8 [..., K/32])."""
+    """``x`` [..., K] -> (float8_e4m3fn [..., K], scale codes uint8 [..., K/32]).
+
+    A group's scale is the smallest power of two that holds its amax within 448 (``scale_codes``): nothing
+    saturates. ``formats.quantize_mxfp8`` rounds ``amax / 448`` to a power of two instead.
+    """
     g = split_groups(x)
     codes = scale_codes(g.abs().amax(-1), FP8_MAX)
     y = (g / code_values(codes).unsqueeze(-1)).clamp(-FP8_MAX, FP8_MAX)

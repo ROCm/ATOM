@@ -365,7 +365,8 @@ def test_every_kernel_is_asked_and_a_load_failure_refuses(host):
 
 
 def test_a_deployment_is_admitted_by_its_own_step_objects(host, monkeypatch):
-    """The verdict asks about every width of the deployment's TP and KV format, and about no preparation object."""
+    """The verdict asks about every width of the deployment's TP and KV format; scratch is asked of its TP's
+    preparation objects too, the CTAs they need resident are not."""
 
     def entry(name, part, tp=4, kv_fp4=True):
         key = {"part": part, "tp": tp}
@@ -385,7 +386,8 @@ def test_a_deployment_is_admitted_by_its_own_step_objects(host, monkeypatch):
             entry("d6", "draft"),
             entry("bf16", "target", kv_fp4=False),
             entry("tp8", "target", tp=8),
-            entry("prep", "prep"),
+            entry("prep4", "prep"),
+            entry("prep8", "prep", tp=8),
         ],
         code_object=lambda ent: ent["name"],
     )
@@ -409,11 +411,13 @@ def test_a_deployment_is_admitted_by_its_own_step_objects(host, monkeypatch):
     # another deployment's object that addresses scratch says nothing about this one; its own refuses it, unasked
     asked.clear()
     scratch["bf16"] = "bf16 needs 12 B of scratch a lane"
+    scratch["prep8"] = "prep8 needs 12 B of scratch a lane"
     assert host.config.step_objects_refusal(manifest, 4, True, "props") is None
-    asked.clear()
-    scratch["d6"] = "d6 needs 12 B of scratch a lane"
-    assert host.config.step_objects_refusal(manifest, 4, True, "props") == scratch["d6"]
-    assert asked == []
+    for own in ("d6", "prep4"):
+        asked.clear()
+        scratch[own] = f"{own} needs 12 B of scratch a lane"
+        why = host.config.step_objects_refusal(manifest, 4, True, "props")
+        assert why == scratch.pop(own) and asked == []
 
 
 @pytest.mark.parametrize("name", ["HSA_CU_MASK", "ROC_GLOBAL_CU_MASK", "HIP_CU_MASK"])

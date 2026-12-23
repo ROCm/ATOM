@@ -159,14 +159,10 @@ class StepInputs:
             ]
             key += [bt.data_ptr(), tuple(bt.shape), bt.stride(0)]
         # the Engram layers' embedding rows (staged on Engram's side stream: ``get`` makes this stream wait for them)
-        emb = getattr(md, "engram_embeddings", None)
+        emb = md.engram_embeddings
         engs = {}
         for k in self.tables.engram:
-            e = (
-                (dict.get(emb, k) if self._eng_rows is not None else emb.get(k))
-                if emb is not None
-                else None
-            )
+            e = dict.get(emb, k) if self._eng_rows is not None else emb.get(k)
             if e is None or e.shape[-2] < rows or e.shape[-1] != ENG_W:
                 raise MonoUnsupported(
                     f"engram layer {k}: embedding rows {None if e is None else tuple(e.shape)}"
@@ -294,16 +290,15 @@ class StepInputs:
 
     def _load_preparation_launcher(self, pkey, geom, args):
         """The preparation launch's prebuilt object for ``pkey`` = (widths, eng, adv): found in the manifest by its key
-        string (``prep_key``) and TP, its gate checked, then loaded. No entry (a width / Engram layout the export did not foresee) refuses
+        string (``prep_key``) and TP, then loaded. No entry (a width / Engram layout the export did not foresee) refuses
         mono: the message carries the key to export."""
         ent = xnack.find_object(
             self._manifest,
             bool(self._xnack_off),
             part="prep",
             prep_key=prep_key(pkey),
-            **self._manifest.prep_scope(TP),
+            tp=TP,
         )
-        self._manifest.gate(ent)
         fn = self._manifest.load(ent)
         self._preparation_launchers[pkey] = fn
         return fn

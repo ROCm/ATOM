@@ -88,32 +88,30 @@ def admission_refusal(
 
 
 def step_objects_refusal(manifest, tp: int, kv_fp4: bool, props) -> str | None:
-    """Why this device cannot run the target and draft objects of one deployment, every width, or None: an object
-    that addresses scratch (``build_gate.elf_refusal``, on its own metadata), then ``admission_refusal`` of each.
+    """Why this device cannot run the prebuilt objects of one deployment, or None: an object it loads that addresses
+    scratch (``build_gate.elf_refusal``: the target and draft of every width, and the TP's preparation objects), then
+    ``admission_refusal`` of the target and draft objects, whose CTAs wait for each other.
     """
-    binaries = []
+    elfs, step = [], []
     for entry in manifest.objects:
         key, launch = entry["build_key"], entry["launch"]
-        if (
-            key.get("part") not in ("target", "draft")
-            or key["tp"] != tp
-            or key["kv_fp4"] != kv_fp4
-        ):
+        is_step = key["part"] in ("target", "draft")
+        if key["tp"] != tp or (is_step and key["kv_fp4"] != kv_fp4):
             continue
         elf = manifest.code_object(entry)
-        binaries.append(
-            (
-                elf,
-                _query.entry_symbol(elf),
-                launch["grid"][0],
-                launch["block"][0],
-                launch["smem_dynamic"],
-                launch["cluster"][0],
+        elfs.append(elf)
+        if is_step:
+            step.append(
+                (
+                    elf,
+                    _query.entry_symbol(elf),
+                    launch["grid"][0],
+                    launch["block"][0],
+                    launch["smem_dynamic"],
+                    launch["cluster"][0],
+                )
             )
-        )
-    return elf_refusal([elf for elf, *_ in binaries]) or admission_refusal(
-        binaries, props
-    )
+    return elf_refusal(elfs) or admission_refusal(step, props)
 
 
 def format_pair_refusal(kv_dtype, index_dtype, index_layout="natural") -> str | None:
