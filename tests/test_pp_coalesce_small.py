@@ -11,8 +11,9 @@ import pytest
 from aiter_stub import stubbed_aiter
 
 with stubbed_aiter():
-    from atom.model_engine import pp_engine_core
+    from atom.model_engine import small_launch_coalescing
     from atom.model_engine.pp_engine_core import PPEngineCoreProc
+    from atom.model_engine.small_launch_coalescing import SmallLaunchCoalescing
 
 
 def head(
@@ -26,11 +27,10 @@ def head(
     max_batched=8192,
 ):
     now = clock if clock is not None else [100.0]
-    monkeypatch.setattr(pp_engine_core.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(small_launch_coalescing.time, "monotonic", lambda: now[0])
     core = PPEngineCoreProc.__new__(PPEngineCoreProc)
-    core._coalesces_small = producer
+    core.launch_hold = SmallLaunchCoalescing() if producer else None
     core.pp_size = pp_size
-    core._coalesce_since = None
     core._in_flight = [object()] * inflight
     core.scheduler = SimpleNamespace(
         max_num_batched_tokens=max_batched,
@@ -40,60 +40,68 @@ def head(
     return core, now
 
 
+def held(core) -> bool:
+    """The head's hold decision, as `_pp_head_step` asks it."""
+    hold = core.launch_hold
+    return hold is not None and hold.holds(
+        len(core._in_flight), core.pp_size, core.scheduler
+    )
+
+
 @pytest.mark.parametrize("inflight", [0, 3])
 def test_a_pipeline_short_of_the_depth_is_never_held(monkeypatch, inflight):
     core, _ = head(monkeypatch, inflight=inflight)
-    assert not core._holds_small_launch()
+    assert not held(core)
 
 
 def test_a_pp8_pipeline_holds_only_with_every_stage_busy(monkeypatch):
     # Eight stages: four in flight leave four stages idle.
     core, _ = head(monkeypatch, inflight=4, pp_size=8)
-    assert not core._holds_small_launch()
+    assert not held(core)
     core, _ = head(monkeypatch, inflight=7, pp_size=8)
-    assert not core._holds_small_launch()
+    assert not held(core)
     core, _ = head(monkeypatch, inflight=8, pp_size=8)
-    assert core._holds_small_launch()
+    assert held(core)
 
 
 @pytest.mark.parametrize("pending", [0, 2048, 9000])
 def test_nothing_or_a_full_step_queued_is_not_held(monkeypatch, pending):
     core, _ = head(monkeypatch, pending=pending)
-    assert not core._holds_small_launch()
+    assert not held(core)
 
 
 def test_a_queue_that_fills_a_smaller_step_budget_is_not_held(monkeypatch):
     # A 1024-token step budget: 1024 queued fill the next step already.
     core, _ = head(monkeypatch, pending=1024, max_batched=1024)
-    assert not core._holds_small_launch()
+    assert not held(core)
     core, _ = head(monkeypatch, pending=500, max_batched=1024)
-    assert core._holds_small_launch()
+    assert held(core)
 
 
 def test_a_small_launch_is_held_for_at_most_the_window(monkeypatch):
     core, now = head(monkeypatch)
-    assert core._holds_small_launch()
+    assert held(core)
     now[0] += 0.009
-    assert core._holds_small_launch()
+    assert held(core)
     now[0] += 0.002  # 11 ms from the first held pass
-    assert not core._holds_small_launch()
+    assert not held(core)
     # The window restarts from the next held pass.
-    assert core._holds_small_launch()
+    assert held(core)
 
 
 def test_the_window_restarts_once_the_queue_fills(monkeypatch):
     core, now = head(monkeypatch)
-    assert core._holds_small_launch()
+    assert held(core)
     core.scheduler._waiting_new_token_count = lambda: 4096
-    assert not core._holds_small_launch()
+    assert not held(core)
     core.scheduler._waiting_new_token_count = lambda: 100
     now[0] += 0.009
-    assert core._holds_small_launch()  # a fresh window, not 9 ms into the old
+    assert held(core)  # a fresh window, not 9 ms into the old
 
 
 def test_a_non_producer_head_never_holds(monkeypatch):
     core, _ = head(monkeypatch, producer=False)
-    assert not core._holds_small_launch()
+    assert not held(core)
 
 
 class _Launched(Exception):
@@ -122,8 +130,8 @@ def test_a_held_head_launches_nothing_below_a_raised_cap(monkeypatch):
     before `schedule()` takes a batch off the queue."""
     core, _ = head(monkeypatch)  # producer, 4 in flight, 4 stages, 500 queued
     core.pp_max_inflight = 8
-    assert core._holds_small_launch()
-    core._coalesce_since = None
+    assert held(core)
+    core.launch_hold = SmallLaunchCoalescing()  # a fresh window
 
     def schedule():
         raise _Launched
@@ -180,4 +188,4 @@ def test_only_a_producers_head_coalesces(monkeypatch, rank, role, coalesces):
         ),
     )
     core = PPEngineCoreProc(config, "in", "out")
-    assert core._coalesces_small is coalesces
+    assert (core.launch_hold is not None) is coalesces
