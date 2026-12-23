@@ -418,7 +418,7 @@ class DSparkLossless:
             if shard.tp_rank == 0:
                 logger.info(
                     "ATOM_SPEC_LOSSLESS_PEER_VERIFY: %s; the verify all-gathers "
-                    "its logits (the same bits)",
+                    "its logits",
                     unsupported,
                 )
         elif wanted and peer_tokens:

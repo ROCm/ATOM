@@ -64,11 +64,8 @@ _FLAG_BYTES = 32 * 4
 
 #: The most tokens a verify reads the peer shards in place for, unless
 #: ``ATOM_SPEC_LOSSLESS_PEER_VERIFY_MAX_TOKENS`` says otherwise (module doc):
-#: MI355X, TP8 DeepSeek-V4.1, 5 drafts, each rank's statistics pushed
-#: (`logits.StatsPush`): in place against the gather, 6 tokens -37 us a
-#: verify, 48 tokens -78 us, 96 tokens -110 us, so the cap is the race's
-#: largest verify (16 requests). Reading the peers' shards (no push), they
-#: crossed between 36 and 48 tokens.
+#: the race's largest verify (16 requests, 6 tokens each at 5 drafts), so
+#: every verify of a raced block reads its shards in place.
 PEER_VERIFY_MAX_TOKENS = 96
 
 
@@ -77,8 +74,9 @@ PEER_VERIFY_MAX_TOKENS = 96
 #: TP8) and served: MI355X. Its ordering across devices (each rank's flag
 #: stored by a system-scope release after its GEMM and its statistics' stores
 #: into the peers' buffers, volatile spins on uncached peer memory) is not
-#: arch-specific code, but no other GPU has run it; elsewhere the verify
-#: keeps the all-gather, verified as the same per-shard view (`shard_view`).
+#: arch-specific code, but no other GPU has run it. The race arms on the
+#: same GPUs (`race_sample.RACE_ARCHS`), so elsewhere neither arms and the
+#: verify all-gathers its logits as it does without the race.
 PEER_VERIFY_ARCHS = ("gfx950",)
 
 

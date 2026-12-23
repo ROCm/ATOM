@@ -243,7 +243,7 @@ def test_the_peer_buffer_holds_the_race_tokens_up_to_the_cap(
 
 
 def test_the_default_cap_takes_the_races_largest_verify(load):
-    """The default cap (measured, module doc): with each rank's statistics
+    """The default cap (module doc): with each rank's statistics
     pushed, the race's largest verify (16 requests, 96 tokens at 5 drafts)
     reads the shards in place."""
     pl = load("atom.model_ops.spec_sampling.verify.peer_logits")
