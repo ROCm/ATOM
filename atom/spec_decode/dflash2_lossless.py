@@ -92,12 +92,22 @@ class DFlash2Lossless(DSparkLossless):
             pin_memory=torch.device(device).type != "cpu",
             publication_group="sampling",
         )
+        # DSpark's race draft never arms here (`bind_target` binds DFlash2's
+        # own selector), but the inherited `stage` publishes its row bases
+        # and `clear_destinations` / `after_ratio_verify` read its state.
+        self.race_row_base = _sampling_buffer(max_bs, device, idle=-1)
+        self.verify_race_row_base = _sampling_buffer(max_bs, device, idle=-1)
+        self.race_work = None
+        self.race_verify_work = None
+        self.race_tp = None
         drafter.metadata_buffers.update(
             {
                 "draft_seed": self.seed,
                 "draft_q_row_base": self.q_row_base,
                 "draft_verify_q_row_base": self.verify_q_row_base,
                 "draft_verify_noise_stream_ids": self.verify_noise_stream_ids,
+                "draft_race_row_base": self.race_row_base,
+                "draft_verify_race_row_base": self.verify_race_row_base,
                 "dflash_request_seeds": self.request_seeds,
             }
         )
@@ -130,6 +140,7 @@ class DFlash2Lossless(DSparkLossless):
         *,
         drafts_verifiable: bool,
         verifies: bool,
+        running_bs: int,
     ) -> None:
         super().stage(
             batch,
@@ -137,6 +148,7 @@ class DFlash2Lossless(DSparkLossless):
             group,
             drafts_verifiable=drafts_verifiable,
             verifies=verifies,
+            running_bs=running_bs,
         )
         # Request identity alone selects the request's proposal stream. The
         # draw-counter position and candidate token id form the Philox counter
