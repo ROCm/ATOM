@@ -11,8 +11,8 @@ shape (16 k-heads, 48 v-heads, head dim 128, conv width 4, MTP 3 windows of 4
 tokens); only the recurrences are stand-ins that record their inputs. With
 the fused gate the ReplaySSM recurrence gets bit-identical q / k / v / g /
 beta, the conv state is bit-identical, and `fused_gdn_gating` is not
-launched. A step that also carries non-speculative decode rows, a step
-without ReplaySSM, or the switch off keeps the separate launch.
+launched. A step that also carries non-speculative decode rows or prefill
+rows, a step without ReplaySSM, or the switch off keeps the separate launch.
 """
 
 from types import SimpleNamespace
@@ -26,6 +26,7 @@ HK, HV, D = 16, 48, 128
 WIDTH = 4
 WINDOW = 4
 NUM_SPEC_SEQS = 9
+PREFILL_LEN = 7
 NUM_SLOTS = 48
 CONV_DIM = 2 * HK * D + HV * D
 DEV = "cuda"
@@ -59,13 +60,18 @@ def _gdn_layer():
     return layer
 
 
-def _step(monkeypatch, layer, fused, num_decodes=0, replayssm=True):
+def _step(monkeypatch, layer, fused, num_decodes=0, replayssm=True, num_prefills=0):
     """One GDN forward of NUM_SPEC_SEQS verify windows, then `num_decodes`
-    non-speculative decode rows."""
+    non-speculative decode rows; or, with `num_prefills`, that many prefill
+    sequences of PREFILL_LEN tokens ahead of the verify windows (the spec rows
+    then do not lead the batch)."""
+    assert not (num_prefills and num_decodes)
     layer.gdn_fused_gate = fused
     torch.manual_seed(1)
     num_spec_tokens = NUM_SPEC_SEQS * WINDOW
-    num_tokens = num_spec_tokens + num_decodes
+    num_prefill_tokens = num_prefills * PREFILL_LEN
+    num_non_spec = num_prefill_tokens + num_decodes
+    num_tokens = num_spec_tokens + num_non_spec
     # Slices of wider rows, as the input projections hand them over.
     mixed_qkv = torch.randn(num_tokens, CONV_DIM + 64, device=DEV).bfloat16()[
         :, :CONV_DIM
@@ -83,23 +89,38 @@ def _step(monkeypatch, layer, fused, num_decodes=0, replayssm=True):
     spec_slots = torch.arange(2, num_spec_slots + 2, device=DEV, dtype=torch.int32)
     decode_slots = torch.arange(
         num_spec_slots + 2,
-        num_spec_slots + 2 + num_decodes,
+        num_spec_slots + 2 + num_decodes + num_prefills,
         device=DEV,
         dtype=torch.int32,
     )
     token_ids = torch.arange(num_tokens, device=DEV)
+    if num_prefills:
+        # Prefill rows first, then the verify windows.
+        spec_token_indx = token_ids[num_prefill_tokens:]
+        non_spec_token_indx = token_ids[:num_prefill_tokens]
+        non_spec_query_start_loc = torch.arange(
+            0,
+            num_prefill_tokens + 1,
+            PREFILL_LEN,
+            device=DEV,
+            dtype=torch.int32,
+        )
+    else:
+        spec_token_indx = token_ids[:num_spec_tokens]
+        non_spec_token_indx = token_ids[num_spec_tokens:]
+        non_spec_query_start_loc = torch.arange(
+            num_decodes + 1, device=DEV, dtype=torch.int32
+        )
     metadata = SimpleNamespace(
         replayssm=replayssm,
         has_initial_state=None,
         spec_query_start_loc=torch.arange(
             0, (NUM_SPEC_SEQS + 1) * WINDOW, WINDOW, device=DEV, dtype=torch.int32
         ),
-        non_spec_query_start_loc=torch.arange(
-            num_decodes + 1, device=DEV, dtype=torch.int32
-        ),
+        non_spec_query_start_loc=non_spec_query_start_loc,
         spec_sequence_masks=torch.ones(NUM_SPEC_SEQS, device=DEV, dtype=torch.bool),
-        spec_token_indx=token_ids[:num_spec_tokens],
-        non_spec_token_indx=token_ids[num_spec_tokens:],
+        spec_token_indx=spec_token_indx,
+        non_spec_token_indx=non_spec_token_indx,
         spec_state_indices_tensor=spec_slots.view(NUM_SPEC_SEQS, spec_columns),
         spec_state_indices_in_tensor=None,
         non_spec_state_indices_tensor=decode_slots,
@@ -108,8 +129,15 @@ def _step(monkeypatch, layer, fused, num_decodes=0, replayssm=True):
         num_accepted_tokens=torch.randint(
             1, WINDOW + 1, (NUM_SPEC_SEQS,), device=DEV, dtype=torch.int32
         ),
-        num_prefills=0,
+        num_prefills=num_prefills,
         num_decodes=num_decodes,
+        # Prefill-only fields (read when num_prefills > 0).
+        ssm_checkpoints=None,
+        keep_intermediate_states=False,
+        flydsl_prefill_metadata=None,
+        non_spec_state_indices_i64=decode_slots.long(),
+        non_spec_state_indices_in_i64=decode_slots.long(),
+        no_initial_state=torch.zeros(num_prefills, device=DEV, dtype=torch.bool),
         num_spec_decodes=NUM_SPEC_SEQS,
         replayssm_max_query_len=WINDOW,
         replayssm_route="serial",
@@ -117,9 +145,14 @@ def _step(monkeypatch, layer, fused, num_decodes=0, replayssm=True):
         write_pos=torch.zeros(NUM_SLOTS, device=DEV, dtype=torch.int32),
         slot_idx=spec_slots[::spec_columns],
     )
+    ssm_state = (
+        torch.zeros(NUM_SLOTS, HV, D, D, device=DEV, dtype=torch.float32)
+        if num_prefills
+        else None
+    )
     cache = SimpleNamespace(
         k_cache=conv_state,
-        v_cache=None,
+        v_cache=ssm_state,
         replay_buf_k=None,
         replay_buf_u=None,
         replay_buf_g=None,
@@ -136,7 +169,7 @@ def _step(monkeypatch, layer, fused, num_decodes=0, replayssm=True):
 
     def replayssm(*, q, k, v, g, beta, o=None, **kwargs):
         # The first call is the verify windows' (the decode rows' comes after).
-        if not recorded:
+        if "q" not in recorded:
             recorded.update(q=q.clone(), k=k.clone(), v=v.clone(), g=g, beta=beta)
         if o is None:
             return torch.zeros_like(v)
@@ -156,6 +189,18 @@ def _step(monkeypatch, layer, fused, num_decodes=0, replayssm=True):
     monkeypatch.setattr(gdn, "replayssm_gated_delta_rule", replayssm)
     monkeypatch.setattr(gdn, "fused_recurrent_gated_delta_rule", recurrent)
     monkeypatch.setattr(gdn, "fused_gdn_gating", gating)
+    if num_prefills:
+        # The prefill rows' conv and chunk recurrence are stand-ins too; this
+        # step is about which gates the verify windows get.
+        def prefill_conv(x, *args, **kwargs):
+            return x.transpose(0, 1).split([HK * D, HK * D, HV * D], dim=-1)
+
+        def chunk(*, v, initial_state, **kwargs):
+            return torch.zeros_like(v), initial_state
+
+        monkeypatch.setattr(gdn, "causal_conv1d_fn", prefill_conv)
+        monkeypatch.setattr(gdn, "chunk_gated_delta_rule", chunk)
+        recorded["a"], recorded["b"], recorded["spec_rows"] = a, b, spec_token_indx
     core_attn_out = torch.empty(num_tokens + 3, HV, D, device=DEV, dtype=torch.bfloat16)
     layer(mixed_qkv, b, a, core_attn_out, "layer_0")
     torch.cuda.synchronize()
@@ -195,6 +240,25 @@ def test_an_unfused_step_keeps_the_separate_launch(monkeypatch, fused, num_decod
     assert launches == 1
 
 
+def test_a_step_mixing_prefill_and_verify_keeps_the_separate_launch(monkeypatch):
+    # ReplaySSM and the switch on, prefill rows ahead of the verify windows:
+    # the conv input of the verify windows is index_selected out of the batch
+    # while a / b are the whole batch's, so the conv launch must not compute
+    # the gates (`num_prefills == 0` in `fused_gate`). One separate launch,
+    # and the ReplaySSM recurrence gets exactly the verify rows' gates.
+    separate_gating = gdn.fused_gdn_gating
+    layer = _gdn_layer()
+    _hook_without_gates(layer)
+    recorded, _, launches = _step(monkeypatch, layer, True, num_prefills=3)
+    assert launches == 1
+    rows = recorded["spec_rows"]
+    want_g, want_beta = separate_gating(
+        layer.A_log, recorded["a"], recorded["b"], layer.dt_bias
+    )
+    assert torch.equal(recorded["g"], want_g.index_select(1, rows))
+    assert torch.equal(recorded["beta"], want_beta.index_select(1, rows))
+
+
 def test_a_pure_spec_step_without_replayssm_keeps_the_separate_launch(monkeypatch):
     # The switch on, every GDN row speculative, but no ReplaySSM (RTP-LLM's
     # verify step): the conv update gets no gates.
@@ -202,4 +266,4 @@ def test_a_pure_spec_step_without_replayssm_keeps_the_separate_launch(monkeypatc
     _hook_without_gates(layer)
     recorded, _, launches = _step(monkeypatch, layer, True, replayssm=False)
     assert launches == 1
-    assert not recorded  # the ReplaySSM recurrence never ran
+    assert "q" not in recorded  # the ReplaySSM recurrence never ran
