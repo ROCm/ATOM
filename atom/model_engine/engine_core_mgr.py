@@ -48,6 +48,7 @@ from atom.model_engine.dp_routing.policies import (
     LoadPolicy,
     PrefixCredit,
     PrefixPolicy,
+    SeqLoadPolicy,
     SessionPolicy,
     ShareCachePolicy,
 )
@@ -119,6 +120,7 @@ DP_LB_STRATEGIES = (
     "least_tokens",
     "share_cache",
     "prefix_spread",
+    "least_kv",
 )
 DP_LB_DEFAULT = "least_requests"
 
@@ -531,6 +533,12 @@ class CoreManager:
         # seq_id -> (dp_rank, req_cost, tok_cost) so release subtracts exactly
         # what dispatch added, and only for ranks that were actually charged.
         self._seq_load = {}
+        # "least_kv": each rank's in-flight requests' KV at their end (prompt +
+        # max_tokens), charged at dispatch, released at finish;
+        # seq_id -> (dp_rank, tokens)
+        self._rank_kv = [0] * self.global_engine_count
+        self._seq_kv = {}
+        self._max_num_seqs = config.max_num_seqs
         self._lb_lock = Lock()
         # --- Backpressure (lazy) DP dispatch --------------------------------
         # ATOM_DP_DISPATCH_DEPTH > 0 holds load-balanced seqs in _bp_pending and
@@ -1733,8 +1741,11 @@ class CoreManager:
         # argmin over per-rank load, scanned from a rotating start offset so a run
         # of fully-equal ranks spreads evenly. Scores are computed inline (no
         # intermediate list) — the loop reads the counters directly.
-        least_requests = strategy == "least_requests"
+        # "least_kv" reads the request (`_select_kv_rank_locked`); a caller
+        # without one gets the request-count order
+        least_requests = strategy in ("least_requests", "least_kv")
         if strategy not in (
+            "least_kv",
             "least_requests",
             "least_tokens",
             "prefix_spread",
@@ -1757,6 +1768,37 @@ class CoreManager:
                 best_rank = r
         self._rank_rotation_cursor += 1
         return best_rank
+
+    def _select_kv_rank_locked(self, seq: Sequence) -> int:
+        """The "least_kv" rank for `seq`: the least full after placing it.
+
+        A rank's fill is the fuller of its request slots (in-flight requests /
+        max_num_seqs) and its KV pool (its in-flight requests' prompt +
+        max_tokens over the pool); ties go to the fewest requests, then the
+        least KV. A DP rank's slots and pool are its own: least_requests can
+        pile a rank's waiting requests past its pool while its peers run full,
+        and placing by KV alone piles small requests on one rank's slots.
+        Caller holds _lb_lock.
+
+        shortcut: counts no prefix sharing or retained cache (an upper bound
+        on what a rank holds); switch to the ranks' reported free blocks if the
+        bound turns out too loose.
+        """
+        n = self._routable_engine_count
+        need = int(getattr(seq, "num_prompt_tokens", 0) or 0) + int(
+            getattr(seq, "max_tokens", 0) or 0
+        )
+        cap = self.max_pool_tokens or 0
+        slots = self._max_num_seqs
+        offset = self._rank_rotation_cursor % n
+        self._rank_rotation_cursor += 1
+
+        def load(r: int):
+            reqs, kv = self._rank_reqs[r], self._rank_kv[r]
+            fill = max((reqs + 1) / slots, (kv + need) / cap if cap else 0.0)
+            return (fill, reqs, kv)
+
+        return min(((offset + i) % n for i in range(n)), key=load)
 
     def _rank_load(self, rank: int) -> int:
         """The `least_tokens` score: queued prefill plus decode slots."""
@@ -1895,6 +1937,9 @@ class CoreManager:
                     margin=margin if migrate else 0.1,
                     resumable_local=self._resumable_local,
                 )
+        elif self._dp_lb_strategy == "least_kv":
+            if not isinstance(policy, SeqLoadPolicy):
+                policy = SeqLoadPolicy(self._select_kv_rank_locked)
         elif policy is None or type(policy) is not LoadPolicy:
             policy = LoadPolicy(self._select_dp_rank_locked)
         self._dp_policy = policy
@@ -1947,6 +1992,10 @@ class CoreManager:
         self._rank_reqs[dp_rank] += req_cost
         self._rank_tokens[dp_rank] += tok_cost
         self._seq_load[seq.id] = (dp_rank, req_cost, tok_cost)
+        if self._dp_lb_strategy == "least_kv":
+            kv = prompt_tokens + int(getattr(seq, "max_tokens", 0) or 0)
+            self._rank_kv[dp_rank] += kv
+            self._seq_kv[seq.id] = (dp_rank, kv)
 
     def _deliver_terminal_output(self, seq) -> bool:
         """Give an online client the terminal output no STREAM chunk carried.
@@ -2016,6 +2065,10 @@ class CoreManager:
         """``_release_load`` for a caller that already holds ``_lb_lock``."""
         if self._backlog is not None:
             self._backlog.release(seq_id)
+        if self._dp_lb_strategy == "least_kv":
+            kv_entry = self._seq_kv.pop(seq_id, None)
+            if kv_entry is not None:
+                self._rank_kv[kv_entry[0]] -= kv_entry[1]
         entry = self._seq_load.pop(seq_id, None)
         if entry is None:
             return
@@ -2109,6 +2162,9 @@ class CoreManager:
             self._rank_reqs[:] = [0] * self._routable_engine_count
             self._rank_tokens[:] = [0] * self._routable_engine_count
             self._seq_load.clear()
+            if self._dp_lb_strategy == "least_kv":
+                self._rank_kv[:] = [0] * self._routable_engine_count
+                self._seq_kv.clear()
             self._get_dp_policy().reset()
             # Clear dormant session bookkeeping too, including after a policy
             # replacement; the public reset applies to all routing state.

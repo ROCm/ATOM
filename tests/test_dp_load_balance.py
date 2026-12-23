@@ -424,6 +424,51 @@ def test_dispatch_sends_explicit_hint_to_exact_engine_rank():
     assert [item.id for item in dispatched] == [seq.id]
 
 
+def _least_kv_mgr(n_ranks, max_num_seqs, pool_tokens):
+    mgr = _make_mgr(n_ranks, strategy="least_kv")
+    mgr._rank_kv, mgr._seq_kv = [0] * n_ranks, {}
+    mgr._max_num_seqs, mgr.max_pool_tokens = max_num_seqs, pool_tokens
+    return mgr
+
+
+def _kv_seq(seq_id, prompt, max_tokens, rank=None):
+    seq = _FakeSeq(seq_id, num_prompt_tokens=prompt, data_parallel_rank=rank)
+    seq.max_tokens = max_tokens
+    return seq
+
+
+def test_least_kv_places_by_the_fuller_of_slots_and_pool():
+    # Rank 0 runs fewer requests but its pool is nearly full: least_requests
+    # would pick it, least_kv places the long request on rank 1.
+    mgr = _least_kv_mgr(2, max_num_seqs=8, pool_tokens=1_000)
+    mgr._rank_reqs, mgr._rank_kv = [1, 3], [900, 300]
+    assert _route(mgr, [_kv_seq("long", 200, 100)]) == [1]
+    # Equal pools: the request slots decide.
+    mgr = _least_kv_mgr(2, max_num_seqs=4, pool_tokens=1_000)
+    mgr._rank_reqs = [3, 1]
+    assert _route(mgr, [_kv_seq("small", 10, 10)]) == [1]
+
+
+def test_least_kv_releases_and_resets_its_charge():
+    mgr = _least_kv_mgr(2, max_num_seqs=4, pool_tokens=1_000)
+    seq = _kv_seq("a", 100, 50)
+    rank = _route(mgr, [seq])[0]
+    assert mgr._rank_kv[rank] == 150
+    mgr._release_load(seq.id)
+    assert mgr._rank_kv == [0, 0] and mgr._seq_kv == {}
+    _route(mgr, [_kv_seq("b", 10, 10)])
+    mgr.reset_dp_router()
+    assert mgr._rank_kv == [0, 0] and mgr._seq_kv == {}
+
+
+def test_least_kv_runs_a_router_named_rank_there_and_charges_its_kv():
+    mgr = _least_kv_mgr(2, max_num_seqs=4, pool_tokens=1_000)
+    mgr._rank_kv, mgr._rank_reqs = [0, 900], [0, 2]
+    assert _route(mgr, [_kv_seq("named", 50, 10, rank=1)]) == [1]
+    assert (mgr._rank_reqs, mgr._rank_kv) == ([0, 3], [0, 960])
+    assert mgr._dp_route_counters["explicit_total"] == 1
+
+
 def test_invalid_hint_still_supported_via_add_request_validation():
     # _route mimics add_request; out-of-range hints are validated in
     # add_request itself, so here we only assert a valid hint routes exactly.
@@ -584,6 +629,7 @@ def test_dp_lb_strategies_constant():
         "least_tokens",
         "share_cache",
         "prefix_spread",
+        "least_kv",
     )
     assert "least_request" not in DP_LB_STRATEGIES  # guards against typos
 

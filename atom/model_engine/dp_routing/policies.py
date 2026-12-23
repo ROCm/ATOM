@@ -46,6 +46,16 @@ class LoadPolicy:
         pass
 
 
+class SeqLoadPolicy(LoadPolicy):
+    """A load policy whose pick reads the request (`lightest(seq)`):
+    "least_kv" places by the request's own KV."""
+
+    def select(self, seq: Any, explicit_rank: int | None) -> Route:
+        if explicit_rank is not None:
+            return Route(explicit_rank, "explicit_total")
+        return Route(self.lightest(seq), "load_balanced_total")
+
+
 class SessionPolicy(LoadPolicy):
     """A session stays on the rank that holds its conversation.
 

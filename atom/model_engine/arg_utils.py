@@ -515,6 +515,9 @@ class EngineArgs:
             "about to idle (ATOM_DP_PREFIX_IDLE_TOKENS); the moved request "
             "loads its prefix from the offload tier. Needs prefix caching; "
             "excludes ATOM_DP_SESSION_AFFINITY. "
+            "'least_kv': the rank least full after the request, by the fuller "
+            "of its request slots (in-flight / max_num_seqs) and its KV pool "
+            "(in-flight requests' prompt + max_tokens over the pool). "
             "Has no effect when data_parallel_size == 1.",
         )
         parser.add_argument(
