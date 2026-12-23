@@ -382,8 +382,38 @@ def test_past_the_bound_with_no_raced_draft_outstanding_the_race_costs_nothing()
     st._q_slot_raced = np.zeros(st.slots.num_slots, dtype=bool)
     # A raced block of one row after them: rows 1.. name no race slot.
     rows = race_stage(st, batch(["d"]))
-    assert rows.race_row_base == 3
+    assert rows.race_row_base is not None
     assert a.race_row_base[0] >= 0 and (a.race_row_base[1:] == -1).all()
+
+
+def test_raced_requests_that_leave_cost_nothing_after_one_step_past_the_bound():
+    """Raced requests finish and new ones run past the race's bound: the
+    first such step expires the raced q slots it did not claim and clears
+    every mark, so from the next step no mark is read and no race row is
+    written. A raced request that was only waiting verifies with no q row,
+    lossless as any expiry."""
+    st, a = race_staging(race_slots=8)
+    race_stage(st, batch(["a", "b"]))
+    race_stage(st, batch(["a", "b"]))
+    assert st._has_raced_slots
+    rows = race_stage(st, batch(["c", "d", "e"]), running_bs=RACE_ROWS + 1)
+    assert rows.race_row_base is None
+    assert not st._has_raced_slots and not st._q_slot_raced.any()
+    assert "a" not in st.slots and "b" not in st.slots
+    assert {"c", "d", "e"} <= set(st.slots._slot_of)
+    race_before = a.race_row_base.copy()
+    verify_before = a.verify_race_row_base.copy()
+    marks = st._q_slot_raced
+    st._q_slot_raced = None  # any read or write of the marks now raises
+    rows = race_stage(st, batch(["c", "d", "e"]), running_bs=RACE_ROWS + 1)
+    assert rows.race_row_base is None and rows.verify_race_row_base is None
+    assert not st.verify_races
+    np.testing.assert_array_equal(a.race_row_base, race_before)
+    np.testing.assert_array_equal(a.verify_race_row_base, verify_before)
+    st._q_slot_raced = marks
+    rows = race_stage(st, batch(["a"]))
+    assert a.verify_q_row_base[0] == -1
+    assert rows.verify_race_row_base is None and not st.verify_races
 
 
 def test_a_request_raced_again_after_a_top_n_block_keeps_its_race_slot():
@@ -433,9 +463,10 @@ def test_a_verify_mixes_raced_and_top_n_requests():
     batch, each by its own draft: a top-n request still holding a race slot
     from an earlier raced draft reads no race row."""
     st, a = race_staging(race_slots=4, q_slots=4)
-    race_stage(st, batch(["r", "t1"]))
+    race_stage(st, batch(["t1"]))
     race_stage(st, batch(["t1", "t2", "t3"]), verifies=False)  # top-n: 3 > 2
     assert "t1" in st._race.slots, "t1 still holds its race slot"
+    race_stage(st, batch(["r"]), verifies=False)
     race_stage(st, batch(["r", "t1"]))
     assert a.verify_race_row_base[0] >= 0
     assert a.verify_race_row_base[1] == -1

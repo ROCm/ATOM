@@ -82,9 +82,10 @@ class DraftQStaging:
         self._race = None
         # Whether each q slot's last draft was raced (with the race armed).
         self._q_slot_raced = None
-        # Some q slot may be marked raced: False only once a step past the
-        # race's bound saw no mark left, so the host's race bookkeeping costs
-        # nothing while no raced draft is outstanding.
+        # Some q slot may be marked raced: set by a raced block, cleared by the
+        # first drafting block past the race's bound (which expires the raced
+        # q slots it did not claim), so past the bound the host's race
+        # bookkeeping costs one step.
         self._has_raced_slots = False
         # Leading race destination rows that may still name a race slot.
         self._race_dest_hi = 0
@@ -146,9 +147,10 @@ class DraftQStaging:
         (`DSparkMarkovHead.sample_block`).
 
         With the race armed, its bookkeeping (the q slots' raced marks, the
-        race slot lookups and race row writes) runs only while some raced
-        draft is outstanding or the block races; past the race's bound with
-        none outstanding it does nothing. A row base nobody reads this step
+        race slot lookups and race row writes) runs only where the block
+        races or some q slot is marked raced; the first drafting block past
+        the race's bound clears every mark (`_claim_race_rows`), and from then
+        on it does nothing. A row base nobody reads this step
         is not published (None): the draft's race rows where the block does
         not race, the verify's where `verify_races` is False.
         """
@@ -231,14 +233,25 @@ class DraftQStaging:
         race_base[~raced] = -1
         self._verify_races = bool((race_base >= 0).any())
 
-    def _claim_race_rows(self, req_ids, bs: int, skip, running_bs: int) -> None:
-        """The race destinations of a drafting step: where its block races
-        (`race_takes_block`), every request that claimed a q slot claims a
-        race slot too, and its q slot is marked raced. A block past the
-        race's bound touches no race slot and writes no race row (the draft
-        reads none); it clears the marks of the q slots it claimed, and only
-        while some mark may be set. A race slot its requests still hold is
-        read by no verify (their q slots say top-n) and expires like any."""
+    def _claim_race_rows(self, req_ids, bs: int, skip, running_bs: int) -> int | None:
+        """The race destinations of a drafting step, and how many leading race
+        row bases to publish (None: none, the draft reads no race row).
+
+        Where its block races (`race_takes_block`), every request that claimed
+        a q slot claims a race slot too, and its q slot is marked raced; the
+        rows to publish reach back down to the last raced block's claims, so
+        its pad rows are cleared on the device too.
+
+        A block past the race's bound touches no race slot and writes no race
+        row. The first such block ends the race bookkeeping, whatever became
+        of the raced requests: the q slots it claimed draft top-n, and every
+        other q slot still marked raced is expired (`DraftQSlots.expire`), so
+        no raced draft is left to verify and the marks are cleared. A request
+        that finished loses nothing; one still waiting (a prefill burst) gets
+        no q row at its verify, which rejects its first draft and samples the
+        target alone, as any expiry does. From then until the next raced
+        block, staging reads no mark. A race slot its requests still hold is
+        read by no verify and expires like any."""
         race = self._race
         if race_takes_block(running_bs, race.race_rows):
             q_base = self._dest[:bs]
@@ -247,15 +260,19 @@ class DraftQStaging:
             race.slots.claim_bases(req_ids, race.row_base, skip)
             # Pad rows up to `running_bs` must name no race slot: clear back
             # down to wherever the last raced block's claims reached, on the
-            # host and, by publishing that far, on the device.
+            # host and, by publishing that far, on the device. Race rows from
+            # `_race_dest_hi` up are -1 on both already.
             race_hi = max(bs, self._race_dest_hi)
             race.row_base[bs:race_hi] = -1
             self._race_dest_hi = bs
-            return max(race_hi, self._dest_hi)
+            return race_hi
         if self._has_raced_slots:
+            raced = self._q_slot_raced
             q_base = self._dest[:bs]
-            self._q_slot_raced[q_base[q_base >= 0] // self.slots.rows_per_slot] = False
-            self._has_raced_slots = bool(self._q_slot_raced.any())
+            raced[q_base[q_base >= 0] // self.slots.rows_per_slot] = False
+            self.slots.expire(np.flatnonzero(raced).tolist())
+            raced[:] = False
+            self._has_raced_slots = False
         return None
 
     @property
