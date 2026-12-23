@@ -118,27 +118,25 @@ def test_resolve_worker_class_from_role_key() -> None:
     assert cls.__name__ == "AtomActorWorker"
 
 
-def test_ray_actor_dispatch_preserves_full_global_batch_size(monkeypatch) -> None:
-    received = []
+class _FakeActorGroup:
+    num_workers = 2
+    _collect_mask = None
 
-    class FakeActorGroup:
-        num_workers = 2
-        _collect_mask = None
+    def __init__(self, dp_rank_mapping: list[int] | None = None) -> None:
+        self.dp_rank_mapping = dp_rank_mapping
+        self.received: list[tuple[int, DataProto]] = []
 
-        @property
-        def dp_rank_mapping(self):
-            return [0, 1]
+    def call_single_async(self, rank, method, batch):
+        assert method == "update_policy"
+        self.received.append((rank, batch))
+        return {"loss": float(rank)}
 
-        @staticmethod
-        def call_single_async(rank, method, batch):
-            assert method == "update_policy"
-            received.append((rank, batch))
-            return {"loss": float(rank)}
 
+def _trainer_with(monkeypatch, group: _FakeActorGroup) -> RLTrainer:
     fake_ray = SimpleNamespace(put=lambda value: value, get=lambda refs: refs)
     monkeypatch.setitem(sys.modules, "ray", fake_ray)
     trainer = RLTrainer.__new__(RLTrainer)
-    trainer._actor_wg = FakeActorGroup()
+    trainer._actor_wg = group
     trainer._ray_dispatch_state = {}
     trainer.config = SimpleNamespace(
         controller=SimpleNamespace(
@@ -150,11 +148,42 @@ def test_ray_actor_dispatch_preserves_full_global_batch_size(monkeypatch) -> Non
             )
         )
     )
+    return trainer
+
+
+def test_ray_actor_dispatch_preserves_full_global_batch_size(monkeypatch) -> None:
+    group = _FakeActorGroup(dp_rank_mapping=[0, 1])
+    trainer = _trainer_with(monkeypatch, group)
     batch = DataProto(tensors={"x": torch.arange(8).view(4, 2)})
 
     trainer._update_actor_with_ray(batch)
 
     assert batch.meta["global_batch_size"] == 4
-    assert len(received) == 2
-    assert all(shard.batch_size == 2 for _, shard in received)
-    assert all(shard.meta["global_batch_size"] == 4 for _, shard in received)
+    assert len(group.received) == 2
+    assert all(shard.batch_size == 2 for _, shard in group.received)
+    assert all(shard.meta["global_batch_size"] == 4 for _, shard in group.received)
+
+
+@pytest.mark.parametrize("dp_rank_mapping", [[0, 1], None])
+def test_ray_actor_dispatch_sends_cpu_tensors(monkeypatch, dp_rank_mapping) -> None:
+    """Actors get CPU tensors and place them themselves (ACTOR_CALLS): a CUDA
+    tensor pickles with its device, which an actor without torch's CUDA cannot
+    restore."""
+
+    class OnTheDriversGpu(DataProto):
+        def to(self, device):
+            moved = super().to(device)
+            moved.meta["moved_to"] = str(device)
+            return moved
+
+    group = _FakeActorGroup(dp_rank_mapping)
+    trainer = _trainer_with(monkeypatch, group)
+
+    trainer._update_actor_with_ray(
+        OnTheDriversGpu(tensors={"x": torch.arange(8).view(4, 2)})
+    )
+
+    assert [shard.meta.get("moved_to") for _, shard in group.received] == [
+        "cpu",
+        "cpu",
+    ]

@@ -5710,6 +5710,9 @@ class RLTrainer:
         n = self._actor_wg.num_workers
         batch.meta.setdefault("global_batch_size", batch.batch_size)
         self._balance_rows_across_workers(batch, n)
+        # Actors get CPU tensors and place them themselves: a CUDA tensor pickles
+        # with its device, which an actor without torch's CUDA cannot restore.
+        batch = batch.cpu()
 
         import ray
 

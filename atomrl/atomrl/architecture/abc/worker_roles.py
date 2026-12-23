@@ -18,7 +18,8 @@ ACTOR_CONTRACT_VERSION = 1
 # with the arguments it passes (positional, keyword), so that a conformance test
 # can bind them to an actor class's signatures. A class that implements another
 # framework's actor does not inherit from ActorWorkerABC; it declares
-# ``capabilities`` and passes ``actor_contract_gaps``.
+# ``capabilities`` and passes ``actor_contract_gaps``. Every batch holds CPU
+# tensors, which the actor places on its own devices.
 _BATCH = object()  # a DataProto
 ACTOR_CALLS: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = {
     "init_model": ((), {"forward_only": False}),
