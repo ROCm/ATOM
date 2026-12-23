@@ -591,12 +591,13 @@ def test_walked_past_heads_do_not_use_up_the_estimates_reach(monkeypatch):
 
 @pytest.mark.parametrize("trial", range(200))
 def test_the_cost_estimate_counts_what_phase_2_admits(monkeypatch, trial):
-    """Generated queues on a P/D prefill server of KV-short heads (walked
-    past), parked loads in flight and requests that fit, under bypass bounds
-    of 3 to 16: the DP cost estimate counts exactly the requests Phase 2 then
-    admits. The estimate takes up to `max_num_seqs` requests while admission
-    leaves the running ones their seats, so the count is compared within the
-    free seats."""
+    """Generated queues on a P/D prefill server: KV-short heads (walked past),
+    parked loads in flight, early loads still loading, requests waiting on a
+    shared prefix past a walk, and requests that fit, under bypass bounds of
+    3 to 16 and 2 to 63 free seats: the DP cost estimate counts exactly the
+    requests Phase 2 then admits. (Before any walk a shared-prefix waiter is
+    counted by the estimate and the probes alike, as on main, so it is
+    generated only past one.)"""
     import random
 
     rng = random.Random(trial)
@@ -615,16 +616,28 @@ def test_the_cost_estimate_counts_what_phase_2_admits(monkeypatch, trial):
     # 4-token request fits.
     sched.add(_seq(100))
     assert sched.schedule() is not None
-    for kind in rng.choices("bsl", k=rng.randint(1, 30)):
+    loading, sharing = set(), set()
+    walked = False
+    for kind in rng.choices("bslep", k=rng.randint(1, 30)):
         if kind == "b":
             sched.add(_seq(200))
-        elif kind == "s":
+            walked = True
+        elif kind == "s" or (kind == "p" and not walked):
             sched.add(_seq(4))
-        else:  # parked for a load still in flight
+        elif kind == "p":
+            seq = _seq(4)
+            sched.add(seq)
+            sharing.add(seq.id)
+        else:  # parked for a load in flight; "e": an early load still loading
             seq = _seq(4)
             seq.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
             sched.waiting.append(seq)
+            if kind == "e":
+                sched._early_load.entries[seq.id] = (seq, 0.0)
+                loading.add(seq.id)
+    monkeypatch.setattr(sched, "_still_loading", lambda seq: seq.id in loading)
+    monkeypatch.setattr(
+        sched.block_manager, "shared_prefix_pending", lambda seq: seq.id in sharing
+    )
     cost = sched._estimate_prefill_chunk_cost(sched._prefill_limits())
-    counted = round(cost / sched._chunk_cost(0, 4))
-    seats = max_num_seqs - len(sched.running)
-    assert min(counted, seats) == len(_scheduled_ids(sched))
+    assert round(cost / sched._chunk_cost(0, 4)) == len(_scheduled_ids(sched))

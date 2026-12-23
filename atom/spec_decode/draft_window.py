@@ -192,9 +192,10 @@ def draft_window(config: Any) -> DraftWindow | None:
 def state_rebuild(config: Any) -> StateRebuild:
     """How a prefill rebuilds the ring on a fresh slot, for a config that keeps
     it (`per_request_state.state_rebuild`): it holds the last `ring_tokens`
-    positions, and a resume from a checkpoint reads exactly the draft's
-    `window` rows back, a checkpoint sitting on a block boundary, which is on
-    the `read_page` grid. Late anchors are filed only by a P/D producer (the
+    positions, and a resume from a checkpoint needs the draft's `window` rows
+    back (`resume_read_tokens`); its reads reach `read_back_tokens` back, the
+    window less one rounded up to the read page, which `late_anchor_tokens`
+    keeps. Late anchors are filed only by a P/D producer (the
     prompt-end cut they save is a forward of the prefill server's pipeline),
     so only there `late_anchor_tokens` is the window's late window; 0
     elsewhere, where every prefill is cut onto its anchor."""

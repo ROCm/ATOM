@@ -1944,19 +1944,24 @@ class Scheduler:
                 cost += self._chunk_cost(seq.num_cached_tokens, k)
                 tokens += k
         # Past a walked blocked head every further waiting entry, admittable
-        # or not, spends the bypass bound, as in Phase 2 (`_spends_bypass`);
-        # a walked-past head does not take one of the `max_num_seqs` it counts.
+        # or not, spends the bypass bound, as in Phase 2 (`_spends_bypass`).
+        # Up to the free seats Phase 2 admits into; a walked-past head takes
+        # none.
         bypass_left = self._prefix_bypass_limit()
         walked = False
-        counted = 0
+        seats = self.max_num_seqs - len(self.running)
         for seq in self.waiting:
-            if tokens >= token_cap or counted >= self.max_num_seqs:
+            if tokens >= token_cap or seats <= 0:
                 break
             if walked and self._spends_bypass(seq):
                 bypass_left -= 1
                 if bypass_left < 0:
                     break
             if not self._is_admittable_prefill(seq):
+                continue
+            if walked and self._waits_on_prefix(seq):
+                # Parked among the prefix waiters; the bound was spent above
+                # (as in `_probe_local_prefill_work`).
                 continue
             tier_waiter = self._tier_waiter_resume(seq)
             if tier_waiter is not None:
@@ -1977,7 +1982,7 @@ class Scheduler:
                 # budgets it: a replayed hit starts below itself.
                 resume = cached_blocks * self.block_manager.hash_block_size
                 start = self.block_manager.replay_start(seq, resume, hit=True)
-            counted += 1
+            seats -= 1
             k = min(self._new_prefill_tokens(seq, start, resume), token_cap - tokens)
             if k > 0:
                 cost += self._chunk_cost(start, k)
@@ -2203,8 +2208,8 @@ class Scheduler:
         """Whether Phase 2 spends the lookup bypass bound on reaching `seq`
         once a request waits in `prefix_waiters` that `early_waiting` does not
         count: every waiting entry, admittable or not, except an early load
-        still loading. The probes charge by the same rule
-        (`_can_admit_head_prefill`, `_probe_local_prefill_work`)."""
+        still loading. Every walk that mirrors Phase 2's charges by the same
+        rule."""
         return not (seq.id in self._early_load.entries and self._still_loading(seq))
 
     def _blocked_head_skippable(self, seq: Sequence, now: float) -> bool:
@@ -2229,12 +2234,13 @@ class Scheduler:
         return min(16, self.max_num_seqs)
 
     def _waits_on_prefix(self, seq: Sequence) -> bool:
-        """Whether Phase 2 parks `seq` among `prefix_waiters` on a prefix wait:
-        its prefix is still copying in from another rank's pool
+        """Whether Phase 2 parks `seq` among `prefix_waiters` on a prefix wait a
+        probe can see before admission: its prefix is still copying in from
+        another rank's pool
         (`shared_prefix_pending`; asking starts that copy, as Phase 2 would),
-        or its tier lookup is in flight (`_head_waits_on_tier_lookup`). Both
-        probes ask it (the local one only past a walk), so a kind of park
-        added here reaches both."""
+        or its tier lookup is in flight (`_head_waits_on_tier_lookup`). The
+        probes and the cost estimate ask it (the local probe and the estimate
+        only past a walk), so a kind of park added here reaches all of them."""
         return self.block_manager.shared_prefix_pending(
             seq
         ) or self._head_waits_on_tier_lookup(seq)
