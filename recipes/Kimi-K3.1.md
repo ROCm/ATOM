@@ -162,8 +162,8 @@ on or off, and with the DSpark drafter and ReplaySSM above, plus the P/D
 topology in the next section. Also run: TP8 with DCP8, `--kv_cache_dtype fp8`,
 `--index-cache-dtype fp4 --index-cache-layout mfma`, mono on, the released DSpark drafter at 4 draft tokens, with
 `ATOM_MLA_ABSORB_BF16=1` and `ATOM_MLA_DCP_DECODE_HEAD_SPLIT=1`: GSM8K 5-shot
-strict-match 97.12% (1319 questions, 8 concurrent), against 97.88% and 97.04%
-on two runs of main (at c33f244b7).
+strict-match 97.12% (1319 questions, 8 concurrent; at c33f244b7), against
+97.88% and 97.04% on two runs of main.
 PCP is rejected while the model is built (the indexer's projections live in
 the fused q_a projection, and the PCP indexer projects k itself). At startup,
 TBO is rejected, PP rejects any speculative method but DSpark, and P/D rejects
