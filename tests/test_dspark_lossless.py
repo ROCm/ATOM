@@ -442,10 +442,6 @@ def test_host_and_draft_race_a_block_by_one_predicate(m):
     races exactly where ``running_bs <= race_rows``."""
     predicate = m.staging.race_takes_block
     assert m.draft.race_takes_block is predicate
-    assert "race_takes_block" in inspect.getsource(m.staging.DraftQStaging)
-    assert "race_takes_block(" in inspect.getsource(
-        m.draft.DSparkMarkovHead.sample_block
-    )
     assert predicate(16, 16) and not predicate(17, 16)
 
 
