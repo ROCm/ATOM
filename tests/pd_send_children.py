@@ -4,6 +4,7 @@
 """Send processes `test_pd_send_process.py` spawns in place of `child_main`."""
 
 import os
+import threading
 import time
 
 BOUND, DONE, FATAL, STOP = "bound", "done", "fatal", "stop"
@@ -76,3 +77,52 @@ def stage_with_blocked_child(spec):
 
     send_process.child_main = blocked_in_setup
     send_process.StageLink(spec)
+
+
+class _Releases:
+    """A served connector reporting, for each transfer of a SAVED the stage hands
+    over, its unread prefix and then its release, as stage 0's listener does once
+    every decode rank asked and released; an empty SAVED ends its listener."""
+
+    engine_id = "engine"
+    _listener_error = None
+
+    @classmethod
+    def create(cls, state, views, done, slots=(), num_slots=0, unread=None):
+        self = cls()
+        self._done, self._report_unread = done, unread
+        return self
+
+    def serve(self):
+        self._stopped = threading.Event()
+        listener = threading.Thread(target=self._stopped.wait, daemon=True)
+        listener.start()
+        return listener
+
+    def cache_saved_prefills(self, entries):
+        if not entries:
+            self._stopped.set()
+        for transfer_id, blocks in entries.items():
+            self._report_unread(transfer_id, blocks)
+            self._done(transfer_id)
+
+
+def releasing(spec, from_stage, to_stage):
+    """The real `child_main`, serving `_Releases`."""
+    import torch
+
+    from atom.kv_transfer.disaggregation.mooncake import send_process
+
+    torch.cuda.set_device = lambda device: None
+    send_process._open_views = lambda spec, opened=None: {}
+    send_process._open_slot_regions = lambda spec, opened: []
+    send_process._connector_class = lambda: _Releases
+    send_process.child_main(spec, from_stage, to_stage)
+
+
+def releasing_to_a_full_head(spec, from_stage, to_stage):
+    """`releasing`, every push refused as by a head whose pipe is full."""
+    from atom.kv_transfer.disaggregation.mooncake import send_process
+
+    send_process.PPKVStatusPusher.try_send = lambda self, output: False
+    releasing(spec, from_stage, to_stage)

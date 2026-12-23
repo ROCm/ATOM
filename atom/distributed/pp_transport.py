@@ -17,8 +17,10 @@
 #                                                status, so the head can
 #                                                aggregate across all PP stages:
 #                                                each downstream stage's poll,
-#                                                and where stages push, every
-#                                                stage's load terminals.
+#                                                where stages push, every
+#                                                stage's load terminals, and
+#                                                stage 0's P/D send releases
+#                                                (its send process).
 #
 # The objects moved here (ScheduledBatch, ScheduledBatchOutput, KVConnectorOutput)
 # are the same ones already pickled to broadcast to workers, so no bespoke wire
@@ -50,9 +52,11 @@ class PPStageTransport:
         token_addr: endpoint on which the head RECEIVES completions from the
             last stage. The head binds a PULL socket; the last stage connects PUSH.
         kv_status_addr: endpoint on which the head RECEIVES KV offload status:
-            every downstream stage's, and where stages push, each stage's load
-            terminals (`PPKVStatusPusher`, stage 0's included). The head binds a
-            PULL socket; each sender connects a PUSH socket. Empty = disabled.
+            every downstream stage's, where stages push, each stage's load
+            terminals (`PPKVStatusPusher`, stage 0's included), and stage 0's
+            P/D send releases and unread prefixes (its send process). The head
+            binds a PULL socket; each sender connects a PUSH socket. Empty =
+            disabled.
         ctx: optional shared zmq.Context (one is created if omitted).
     """
 
@@ -188,8 +192,9 @@ def stages_push_load_terminals(config) -> bool:
 
 
 class PPKVStatusPusher:
-    """A stage runner's PUSH to the head's kv_status socket: sends what
-    `PPStageTransport.send_kv_status` sends, from any thread of the runner."""
+    """A PUSH to the head's kv_status socket from a stage runner or stage 0's
+    send process: sends what `PPStageTransport.send_kv_status` sends, from any
+    thread."""
 
     def __init__(self, pp_rank: int, kv_status_addr: str) -> None:
         self.pp_rank = pp_rank

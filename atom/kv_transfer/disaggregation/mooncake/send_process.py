@@ -22,12 +22,15 @@ from typing import Any
 import numpy as np
 import torch
 
+from atom.distributed.pp_transport import PPKVStatusPusher
 from atom.kv_transfer.disaggregation.pd_producer import (
     STAGING_SLOT_BYTES,
     mooncake_producer_connectors,
     producer_chunked_transfer,
 )
 from atom.kv_transfer.disaggregation.staging_config import minimax_page_staging
+from atom.kv_transfer.disaggregation.types import KVConnectorOutput
+from atom.model_engine.capabilities import pcp_group_size_of
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
@@ -76,6 +79,16 @@ def send_process_enabled(config) -> bool:
     return True
 
 
+def head_push_addr(config) -> str:
+    """Where stage 0's send process pushes DONE / UNREAD: the PP head's kv_status
+    socket when stage 0 is one rank, else "" (the head's poll aggregates ranks)."""
+    pc = config.parallel_config
+    one_rank = config.tensor_parallel_size * pcp_group_size_of(config) == 1
+    if pc.pipeline_parallel_rank != 0 or not one_rank:
+        return ""
+    return getattr(pc, "pp_kv_status_addr", "")
+
+
 @dataclass
 class SendProcessSpec:
     state: dict[str, Any]
@@ -87,6 +100,8 @@ class SendProcessSpec:
     # allocation's base, total bytes, bytes a slot)
     slots: list[tuple[bytes, int, int, int]] = field(default_factory=list)
     num_slots: int = 0
+    # The PP head's kv_status socket, where DONE and UNREAD go ("": to the stage).
+    kv_status_addr: str = ""
 
 
 def _ipc_handle(base: int, handles: dict[int, bytes]) -> bytes:
@@ -162,6 +177,7 @@ def start(
             f"pd-send-pp{stage.pp_rank}",
             export_slot_regions(slot_regions, handles),
             num_slots,
+            stage._pd_push_addr,
         )
     )
 
@@ -249,8 +265,9 @@ class StageLink:
             self._error = exc
 
     def poll_done(self) -> tuple[set, dict]:
-        """Transfers released and unread source prefixes since the last call; raises
-        once the child or the relay is gone. The stage's main thread, once a step."""
+        """Transfers released and unread source prefixes the child did not push to
+        the PP head, since the last call; raises once the child or the relay is
+        gone. The stage's main thread, once a step."""
         if self._error is not None:
             raise RuntimeError(f"{self.label} relay failed") from self._error
         done: set = set()
@@ -289,6 +306,12 @@ def stage_class():
         engine, send workers or NIC registration of its own."""
 
         _send_process: StageLink | None = None
+        # Where the send process pushes DONE / UNREAD (`head_push_addr`).
+        _pd_push_addr: str = ""
+
+        def __init__(self, config) -> None:
+            super().__init__(config)
+            self._pd_push_addr = head_push_addr(config)
 
         @classmethod
         def kv_budget_reserve_bytes(cls, config) -> int:
@@ -599,10 +622,16 @@ def child_main(spec: SendProcessSpec, from_stage, to_stage) -> None:
     set_process_title(spec.label)
     logger.addFilter(_LogPrefix(f"[pd-send pp{spec.state['pp_rank']}]"))
     lock = threading.Lock()
+    head = None
+    if spec.kv_status_addr:
+        head = PPKVStatusPusher(spec.state["pp_rank"], spec.kv_status_addr)
 
     def report(kind: str, payload) -> None:
         with lock:
-            to_stage.send((kind, payload))
+            output = None if head is None else head_report(kind, payload)
+            # A push the head's pipe refuses goes the stage's way, never lost.
+            if output is None or not head.try_send(output):
+                to_stage.send((kind, payload))
 
     started = time.monotonic()
     try:
@@ -634,6 +663,15 @@ def child_main(spec: SendProcessSpec, from_stage, to_stage) -> None:
     threading.Thread(target=watch_listener, name="pd-send-watch", daemon=True).start()
     _follow_stage(connector, from_stage)
     os._exit(0)
+
+
+def head_report(kind: str, payload) -> KVConnectorOutput | None:
+    """A DONE or UNREAD as the PP head takes stage 0's poll; None for the rest."""
+    if kind == DONE:
+        return KVConnectorOutput(finished_sending=set(payload))
+    if kind == UNREAD:
+        return KVConnectorOutput(unread_prefix=dict(payload))
+    return None
 
 
 def _follow_stage(connector, from_stage) -> None:
