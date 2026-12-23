@@ -1608,6 +1608,24 @@ class SpeculativeConfig:
         head, a DSpark draft given with --draft-model), not inside the target's."""
         return self.method == "eagle3" or self.use_dspark_with_draft()
 
+    def synthetic_forces_greedy(self) -> bool:
+        """Whether forced acceptance admits every request greedy (`LLMEngine`).
+
+        It does wherever the draft is greedy: the forced verify then emits the
+        target argmax at a rejection, whatever the request's sampling. A DSpark
+        draft that samples (``ATOM_SPEC_LOSSLESS_SAMPLING``) keeps each
+        request's sampling instead, as vLLM's and SGLang's forced acceptance
+        do: the draft samples from it and the probability-ratio verify runs in
+        full, only its accept decision following the configured rates
+        (`chain_speculative_sampling_from_renorm`'s ``synthetic_rates``). A
+        drafter that cannot arm the sampled draft refuses to start under
+        forced acceptance (`DSparkLossless.arm`; a P/D producer, which verifies
+        nothing, still starts): unset the flag to force the greedy pair.
+        """
+        if self.synthetic_acceptance_rates is None:
+            return False
+        return not (envs.ATOM_SPEC_LOSSLESS_SAMPLING and self.use_dspark())
+
     def _resolve_synthetic_acceptance(self) -> None:
         """Validate the forced-acceptance knobs and resolve to per-position rates.
 
@@ -2578,8 +2596,8 @@ class Config:
     # Sleep (`release_memory`) normally frees the weights and the KV pool and
     # recaptures the decode CUDA graphs on wake. Set this to keep both
     # allocated instead, so the addresses the graphs captured stay valid and
-    # nothing is recaptured -- recapture is what faults under
-    # PYTORCH_CUDA_ALLOC_CONF=expandable_segments.
+    # nothing is recaptured -- recapture is what faults under expandable
+    # segments.
     #
     # The cost is that sleep no longer returns that memory to the allocator, so
     # a colocated trainer that sleeps the rollout engine to get its memory back
@@ -3527,6 +3545,11 @@ class Config:
         if not is_plugin_mode():
             if self.torch_profiler_dir is not None:
                 os.makedirs(self.torch_profiler_dir, exist_ok=True)
+                if os.environ.get("ROCPROFILER_REGISTER_ENABLED") == "0":
+                    logger.warning(
+                        "ROCPROFILER_REGISTER_ENABLED=0: the torch profiler "
+                        "trace will have no GPU kernels; set it to 1 to profile"
+                    )
             assert self.torch_profiler_dir is None or os.path.isdir(
                 self.torch_profiler_dir
             ), f"torch_profiler_dir {self.torch_profiler_dir} is not a valid directory"
@@ -4264,9 +4287,9 @@ class Config:
                 "producer scheduling disables verification but mixed profiling uses the configured draft width",
             ),
             (
-                self.enable_tbo or self.enable_tbo_decode,
-                "TBO",
-                "mixed microbatch splitting is not enabled; disable both TBO modes",
+                self.enable_tbo_decode,
+                "decode TBO",
+                "mixed batching is validated with prefill TBO only; use --enable-tbo without all",
             ),
             # Only the V4 builder implements `prepare_mixed`. Compared by
             # family, not `is_mla`: V4 is its own family despite its latent
