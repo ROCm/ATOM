@@ -1,0 +1,243 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+
+"""The Mooncake Store offload under --enable-dwdp: its copies stage on side
+streams (ATOM_STORE_SIDE_STREAM_COPY) and it takes the DWDP save / load widths
+and load region; nowhere else, and never for UMBP. CPU only."""
+
+from __future__ import annotations
+
+import logging
+import threading
+from types import SimpleNamespace
+
+import pytest
+import torch
+from kv_store_test_support import CHUNK, engine_config
+
+from atom.kv_transfer.offload.kv_store import worker as store_worker_mod
+from atom.kv_transfer.offload.mooncake_store.config import (
+    DWDP_LOAD_POOL_MIB,
+    apply_dwdp_defaults,
+    parse_mooncake_store_config,
+    store_copy_widths,
+)
+from atom.kv_transfer.offload.mooncake_store.worker import (
+    MooncakeStoreOffloadConnector,
+)
+from atom.kv_transfer.offload.umbp_store.worker import UMBPStoreOffloadConnector
+
+_ENVS = (
+    "ATOM_STORE_SIDE_STREAM_COPY",
+    "OFFLOAD_COPY_WORKERS",
+    "OFFLOAD_LOAD_WORKERS",
+    "ATOM_STORE_SAVE_BATCH_CHUNKS",
+)
+_IGNORED = "ATOM_STORE_SIDE_STREAM_COPY=1 ignored"
+
+
+@pytest.fixture(autouse=True)
+def _clean_env(monkeypatch):
+    for name in _ENVS:
+        monkeypatch.delenv(name, raising=False)
+
+
+def _store_extra(**overrides):
+    extra = {
+        "mooncake_store.master": "10.0.0.1:26051",
+        "mooncake_store.metadata": "http://10.0.0.1:26080/metadata",
+        "mooncake_store.local_hostname": "10.0.0.2",
+        "mooncake_store.protocol": "tcp",
+        "mooncake_store.chunk_tokens": CHUNK,
+    }
+    extra.update({f"mooncake_store.{k}": v for k, v in overrides.items()})
+    return extra
+
+
+def _store_config(*, dwdp: bool):
+    return engine_config("mooncake_store", _store_extra(), enable_dwdp=dwdp)
+
+
+def _umbp_config(*, dwdp: bool):
+    extra = {
+        "address": "unix:///tmp/umbp-test/server.sock",
+        "share_ratio": 0,
+        "chunk_tokens": CHUNK,
+    }
+    return engine_config("umbp_pool", extra, enable_dwdp=dwdp)
+
+
+def _build(cls, config, caplog):
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        return cls(config)
+
+
+@pytest.fixture
+def side_streams(monkeypatch):
+    """`torch.cuda.Stream` without a GPU: a new object per call."""
+    made = []
+
+    def stream(device=None):
+        made.append(SimpleNamespace(device=device))
+        return made[-1]
+
+    monkeypatch.setattr(store_worker_mod.torch.cuda, "Stream", stream)
+    return made
+
+
+def _in_place_stream_on(worker, forward):
+    """The stream a copy thread's in-place pack / unpack runs on once the
+    forward reported `forward` (`_copy_in_place`)."""
+    worker.set_forward_stream(forward)
+    worker._pin_in_place_stream()
+    return worker._in_place_stream()
+
+
+@pytest.mark.parametrize(
+    "dwdp,env,side",
+    [
+        (True, None, True),  # the DWDP default
+        (True, "1", True),
+        (True, "0", False),  # an explicit 0 wins
+        (False, None, False),  # main's default
+        (False, "1", False),  # refused outside DWDP
+    ],
+)
+def test_in_place_copies_stage_on_side_streams_only_under_dwdp(
+    monkeypatch, caplog, side_streams, dwdp, env, side
+):
+    if env is not None:
+        monkeypatch.setenv("ATOM_STORE_SIDE_STREAM_COPY", env)
+    worker = _build(MooncakeStoreOffloadConnector, _store_config(dwdp=dwdp), caplog)
+    try:
+        worker._codec = SimpleNamespace(device=torch.device("cpu"))
+        forward = object()
+        stream = _in_place_stream_on(worker, forward)
+        assert worker.STAGES_ON_FORWARD_STREAM is (not side)
+        if side:
+            # Each copy thread its own stream, the same one every window.
+            assert stream is not forward and stream in side_streams
+            assert worker._in_place_stream() is stream
+            other = []
+            thread = threading.Thread(
+                target=lambda: other.append(_in_place_stream_on(worker, forward))
+            )
+            thread.start()
+            thread.join()
+            assert other[0] is not stream and other[0] in side_streams
+            # The staged path gets no forward stream either.
+            assert worker._forward_stream is None
+        else:
+            assert stream is forward and side_streams == []
+            assert worker._forward_stream is forward
+        # Bound per instance; the class and its other users keep their default.
+        assert MooncakeStoreOffloadConnector.STAGES_ON_FORWARD_STREAM is True
+        assert (_IGNORED in caplog.text) is (env == "1" and not dwdp)
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize("env", [None, "1"])
+def test_umbp_never_stages_on_side_streams(monkeypatch, caplog, env):
+    """UMBP does not opt in (side streams are not validated on it), DWDP or not."""
+    if env is not None:
+        monkeypatch.setenv("ATOM_STORE_SIDE_STREAM_COPY", env)
+    worker = _build(UMBPStoreOffloadConnector, _umbp_config(dwdp=True), caplog)
+    try:
+        assert worker.STAGES_ON_FORWARD_STREAM is True
+        forward = object()
+        worker.set_forward_stream(forward)
+        assert worker._forward_stream is forward
+        assert (_IGNORED in caplog.text) is (env == "1")
+        # Nor the Store's DWDP widths.
+        assert (worker.save_workers, worker.load_workers) == (1, 1)
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize(
+    "dwdp,env,widths",
+    [
+        (False, {}, (1, 1)),
+        (False, {"OFFLOAD_COPY_WORKERS": "3"}, (3, 1)),
+        (True, {}, (2, 4)),
+        (True, {"OFFLOAD_COPY_WORKERS": "1"}, (1, 4)),
+        (True, {"OFFLOAD_LOAD_WORKERS": "2"}, (2, 2)),
+        # The batched save pipeline needs one save thread.
+        (True, {"ATOM_STORE_SAVE_BATCH_CHUNKS": "8"}, (1, 4)),
+    ],
+)
+def test_store_copy_widths(monkeypatch, dwdp, env, widths):
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    assert store_copy_widths(SimpleNamespace(enable_dwdp=dwdp)) == widths
+
+
+def test_a_dwdp_store_worker_runs_and_budgets_the_dwdp_widths():
+    worker = MooncakeStoreOffloadConnector(_store_config(dwdp=True))
+    try:
+        assert (worker.save_workers, worker.load_workers) == (2, 4)
+    finally:
+        worker.close()
+    # Its HBM reserve counts one staging buffer per thread, six not two.
+    reserve = MooncakeStoreOffloadConnector.kv_budget_reserve_bytes
+    grow = reserve(_store_config(dwdp=True)) - reserve(_store_config(dwdp=False))
+    assert grow == 4 * store_worker_mod._staging_buffer_bound()
+
+
+def _store_sub(extra):
+    return {
+        "kv_connector": "mooncake_store",
+        "kv_role": "offload",
+        "kv_connector_extra_config": extra,
+    }
+
+
+def _load_pool_mib(kvc):
+    return parse_mooncake_store_config(kvc).load_pool_mib
+
+
+def test_dwdp_load_region_for_a_store_alone():
+    given = _store_sub(_store_extra())
+    config = SimpleNamespace(kv_transfer_config=given)
+    apply_dwdp_defaults(config)
+    assert _load_pool_mib(config.kv_transfer_config) == DWDP_LOAD_POOL_MIB
+    # The caller's dict is not written.
+    assert "mooncake_store.load_pool_mib" not in given["kv_connector_extra_config"]
+    # Without DWDP the default stays.
+    assert _load_pool_mib(given) == 1024
+
+
+def test_dwdp_load_region_for_a_store_beside_a_pd_connector():
+    pd = {"kv_connector": "mooncake", "kv_role": "kv_producer"}
+    config = SimpleNamespace(
+        kv_transfer_config={
+            "kv_connector": "multi",
+            "connectors": [pd, _store_sub(_store_extra())],
+        }
+    )
+    apply_dwdp_defaults(config)
+    pd_after, store = config.kv_transfer_config["connectors"]
+    assert pd_after == pd
+    assert _load_pool_mib(store) == DWDP_LOAD_POOL_MIB
+
+
+def test_dwdp_load_region_reads_settings_without_an_extra_config():
+    """`connector_extras` reads the top level when there is no extra config."""
+    config = SimpleNamespace(
+        kv_transfer_config={
+            "kv_connector": "mooncake_store",
+            "kv_role": "offload",
+            **_store_extra(),
+        }
+    )
+    apply_dwdp_defaults(config)
+    assert _load_pool_mib(config.kv_transfer_config) == DWDP_LOAD_POOL_MIB
+
+
+def test_an_explicit_load_region_wins_under_dwdp():
+    config = SimpleNamespace(
+        kv_transfer_config=_store_sub(_store_extra(load_pool_mib=4096))
+    )
+    apply_dwdp_defaults(config)
+    assert _load_pool_mib(config.kv_transfer_config) == 4096

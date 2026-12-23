@@ -2971,10 +2971,14 @@ class Config:
     def _init_dwdp(self) -> None:
         """Validate DWDP: pure-DP engines (TP 1, no DP attention, no EP) that
         each run a whole forward alone on one node, as a P/D prefill instance
-        (aggregated only with ATOM_DWDP_AGGREGATED). Called from
-        `prepare_config`, once the DP topology is final."""
+        (aggregated only with ATOM_DWDP_AGGREGATED); then bind the Store
+        offload's DWDP load region. Called from `prepare_config`, once the DP
+        topology is final."""
         from atom.kv_transfer.disaggregation.pd_producer import (
             disaggregated_kv_role,
+        )
+        from atom.kv_transfer.offload.mooncake_store.config import (
+            apply_dwdp_defaults,
         )
         from atom.process_env import expandable_segments
 
@@ -3105,6 +3109,8 @@ class Config:
                 "--enable-dwdp: HSA_ENABLE_SDMA_RECOMMENDED_ENG is set; expert "
                 "pulls from several peers may share an SDMA engine."
             )
+        # The Store offload's DWDP defaults, bound before any process reads them.
+        apply_dwdp_defaults(self)
 
     def _init_sequence_parallel(self) -> None:
         """Validate Ulysses SP, which runs over AITER's PCP process group."""

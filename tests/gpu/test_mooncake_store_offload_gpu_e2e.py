@@ -86,7 +86,7 @@ SOURCE = list(range(PROMPT // BLOCK))
 DESTINATION = list(range(PROMPT // BLOCK, NUM_BLOCKS))
 
 
-def _config():
+def _config(*, dwdp=False):
     extra = {
         "mooncake_store.master": _MASTER,
         "mooncake_store.metadata": _METADATA,
@@ -114,6 +114,8 @@ def _config():
         model=f"mooncake-store-e2e-{uuid.uuid4().hex}",
         kv_cache_dtype="fp8",
         speculative_config=None,
+        # Under DWDP the copies stage on side streams.
+        enable_dwdp=dwdp,
     )
 
 
@@ -149,8 +151,10 @@ def _drain(worker, until, *, timeout_s=60.0):
     raise AssertionError(f"worker reports incomplete after {timeout_s}s: {collected}")
 
 
+@pytest.mark.parametrize("dwdp", [False, True])
 @pytest.mark.parametrize("layout", ["dense", "m3"])
-def test_kv_round_trip_through_the_store(monkeypatch, layout):
+def test_kv_round_trip_through_the_store(monkeypatch, layout, dwdp):
+    monkeypatch.delenv("ATOM_STORE_SIDE_STREAM_COPY", raising=False)
     if _RDMA_DEVICE:
         monkeypatch.setenv("MC_NUM_QP_PER_EP", "1")
     monkeypatch.setattr(
@@ -183,7 +187,7 @@ def test_kv_round_trip_through_the_store(monkeypatch, layout):
             for name in ("dense", "sparse", "draft")
         }
     all_caches = kv_caches
-    config = _config()
+    config = _config(dwdp=dwdp)
     transfer = None
     if layout == "m3":
         from atom.kv_transfer.disaggregation.page_region import page_region
@@ -213,6 +217,7 @@ def test_kv_round_trip_through_the_store(monkeypatch, layout):
             for layer, cache in all_caches.items()
         }
     worker = MooncakeStoreOffloadConnector(config)
+    assert worker.STAGES_ON_FORWARD_STREAM is (not dwdp)
     stored_keys: list[str] = []
     try:
         # Includes the startup probe: one chunk through the Store into HBM.

@@ -99,6 +99,21 @@ def test_a_pure_dp_tp1_prefill_instance_is_accepted():
     Config._init_dwdp(_dwdp())
 
 
+def test_a_store_offload_gets_the_dwdp_load_region():
+    """Bound at config load, before any process reads the transfer config."""
+    store = {
+        "kv_connector": "mooncake_store",
+        "kv_role": "offload",
+        "kv_connector_extra_config": {"mooncake_store.chunk_tokens": 256},
+    }
+    config = _dwdp(
+        kv_transfer_config={"kv_connector": "multi", "connectors": [_PRODUCER, store]}
+    )
+    Config._init_dwdp(config)
+    extra = config.kv_transfer_config["connectors"][1]["kv_connector_extra_config"]
+    assert extra["mooncake_store.load_pool_mib"] == 8192
+
+
 def test_aggregated_serving_needs_its_opt_in(monkeypatch):
     """Aggregated, every decode step pulls every peer's experts."""
     with pytest.raises(ValueError, match="ATOM_DWDP_AGGREGATED"):

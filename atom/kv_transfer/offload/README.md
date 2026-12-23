@@ -748,7 +748,7 @@ settings. The same keys work in `kv_connector_extra_config` of
 | `mooncake_store.protocol` | `rdma` | Worker transfer protocol (`rdma` or `tcp`). Lookups always use tcp. |
 | `mooncake_store.local_hostname` | `ATOM_HOST_IP` / route IP | This host's reachable address for the Store clients. |
 | `mooncake_store.chunk_tokens` | 256 | Tokens per Store object; a multiple of the KV block size. |
-| `mooncake_store.load_pool_mib` | 1024 | Load region per worker, MiB. |
+| `mooncake_store.load_pool_mib` | 1024 (8192 under `--enable-dwdp`) | Load region per worker, MiB. |
 | `mooncake_store.save_pool_mib` | 256 | Save region per worker, MiB. |
 | `mooncake_store.save_abandon_timeout_s` | 300 | Seconds before the engine reclaims an unreported save's source; must be > 0. |
 | `max_pending_saves` | unbounded | Optional cap on saves in flight across requests (one per request at most either way). |
@@ -758,6 +758,20 @@ settings. The same keys work in `kv_connector_extra_config` of
 path, except that `ATOM_STORE_SAVE_BATCH_CHUNKS` 1-64 needs
 `OFFLOAD_COPY_WORKERS=1`. `ATOM_STORE_ASYNC_RENEW=1` (default off) moves the
 pre-load lease renewal off the scheduler thread; see the lease paragraph above.
+
+Under `--enable-dwdp` a Store worker defaults to `OFFLOAD_COPY_WORKERS=2`,
+`OFFLOAD_LOAD_WORKERS=4` and `mooncake_store.load_pool_mib` 8192 (each only
+where unset; the save width stays 1 with `ATOM_STORE_SAVE_BATCH_CHUNKS`), and
+stages its packs and unpacks on per-thread side streams instead of the
+forward's (`ATOM_STORE_SIDE_STREAM_COPY=0` keeps them on the forward's). A
+DWDP prefill forward is long, and a copy queued behind it on the forward's
+stream waits for all of it; on a side stream it waits only for its own kernels.
+Side streams are refused everywhere else (UMBP included): a forward kernel
+that needs every CU co-resident can hang against a copy running beside it
+(`STAGES_ON_FORWARD_STREAM`), and DWDP keeps mono, such a kernel, off. A copy
+on a side stream is no longer ordered after the forwards before it, so it also
+relies on a block being freed only once the forward that last used it has
+finished on the host; under DWDP it is, as its engines defer no output.
 
 ```bash
 # Store: one master, owners on NICs no prefill worker uses (here NUMA1's).
@@ -800,9 +814,11 @@ this worker config.
 - **Leases and timeouts.** A read lease lasts 10 s (`--default_kv_lease_ttl`);
   a get that completes later returns `LEASE_EXPIRED` and fails its load. Every
   transfer batch waits at most 60 s, hard-coded in Mooncake.
-- **HBM.** The pool (1.25 GiB per worker by default, plus 2 MiB to align it)
+- **HBM.** The pool (1.25 GiB per worker by default, 8.25 GiB under
+  `--enable-dwdp`, plus 2 MiB to align it)
   is allocated after the KV cache, and so are the staging buffers scattered
-  windows go through: one per save and load thread, each at most
+  windows go through: one per save and load thread (two and six under
+  `--enable-dwdp`), each at most
   `OFFLOAD_GPU_STAGING_MAX_BYTES` (48 MiB unset; a chunk larger than that
   refuses to start). The model runner holds both back from the KV budget
   (`kv_budget_reserve_bytes`).

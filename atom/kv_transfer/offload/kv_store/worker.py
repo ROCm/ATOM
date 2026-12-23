@@ -98,6 +98,7 @@ from atom.kv_transfer.offload.kv_store.scheduler import (
     require_monotonic_clock_id,
 )
 from atom.kv_transfer.offload.metadata import LMCacheOffloadMetadata, LMCacheReqMeta
+from atom.model_engine.capabilities import forward_shares_cus
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
@@ -196,9 +197,12 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
     # instead of side streams of their own. Offload kernels on a side stream
     # run concurrently with the forward, and on ROCm a forward kernel that
     # needs every CU co-resident (a persistent kernel) can then wait for CUs
-    # those kernels hold while they wait for it: the engine hangs. A backend
-    # turns this off only where it has shown not to.
+    # those kernels hold while they wait for it: the engine hangs. An instance
+    # turns it off at init only where `_side_stream_copy` allows.
     STAGES_ON_FORWARD_STREAM = True
+    # Whether this backend may stage on side streams where no forward kernel
+    # needs every CU (`forward_shares_cus`). Off unless a backend opts in.
+    SIDE_STREAM_COPY_ALLOWED = False
 
     def __init__(self, config: Any) -> None:
         super().__init__(config)
@@ -206,6 +210,9 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         self._store_cfg = self._parse_store_config(kvc)
         self._check_engine_compatibility(self._store_cfg, config)
         self._require_monotonic_clock_id()
+        if self._side_stream_copy(config):
+            # Bound once, before `register_kv_caches` reads it.
+            self.STAGES_ON_FORWARD_STREAM = False
         self.chunk_size = self._store_cfg.chunk_tokens
         self._client: KVStoreClient | None = None
         self._pool: TransferSlotPool | None = None
@@ -246,12 +253,42 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             _MAX_SOURCE_READ_MARGIN_S, timeout / 5
         )
 
+    def _init_worker_common(self, config: Any, **kwargs: Any) -> None:
+        save, load = self._copy_widths(config)
+        kwargs.setdefault("save_workers", save)
+        kwargs.setdefault("load_workers", load)
+        super()._init_worker_common(config, **kwargs)
+
+    def _side_stream_copy(self, config: Any) -> bool:
+        """Whether the copies stage on side streams: only for a backend that
+        opts in, where the forward shares its CUs (DWDP), unless
+        ATOM_STORE_SIDE_STREAM_COPY=0."""
+        asked = envs.ATOM_STORE_SIDE_STREAM_COPY
+        if not (self.SIDE_STREAM_COPY_ALLOWED and forward_shares_cus(config)):
+            if asked:
+                logger.warning(
+                    "%s: ATOM_STORE_SIDE_STREAM_COPY=1 ignored; copies stage on "
+                    "the forward's stream (side streams: Mooncake Store under "
+                    "--enable-dwdp only)",
+                    self.LABEL,
+                )
+            return False
+        if asked is False:
+            return False
+        logger.info("%s: copies stage on side streams (DWDP)", self.LABEL)
+        return True
+
     # -- the backend ------------------------------------------------------
     @classmethod
     def _parse_store_config(cls, kv_transfer_config: Any) -> Any:
         """The backend's parsed settings (``chunk_tokens``, pool sizes,
         ``save_abandon_timeout_s`` and its own)."""
         raise NotImplementedError
+
+    @classmethod
+    def _copy_widths(cls, config: Any) -> tuple[int, int]:
+        """Save and load threads per worker."""
+        return envs.OFFLOAD_COPY_WORKERS, envs.OFFLOAD_LOAD_WORKERS
 
     @staticmethod
     def _check_engine_compatibility(store_cfg: Any, config: Any) -> None:
@@ -381,7 +418,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         """
         kvc = getattr(config, "kv_transfer_config", {}) or {}
         cfg = cls._parse_store_config(kvc)
-        threads = envs.OFFLOAD_COPY_WORKERS + envs.OFFLOAD_LOAD_WORKERS
+        threads = sum(cls._copy_widths(config))
         return (
             pool_allocation_bytes(cfg.save_pool_bytes, cfg.load_pool_bytes)
             + threads * _staging_buffer_bound()

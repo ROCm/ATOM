@@ -11,6 +11,7 @@ same dict, so both sides agree on the chunk size and on the Store they address.
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from typing import Any, NamedTuple
@@ -19,10 +20,17 @@ from atom.kv_transfer.offload import config as offcfg
 from atom.kv_transfer.offload.kv_store.layouts import check_store_engine
 from atom.kv_transfer.offload.mooncake_store.layouts import require_mooncake_layout
 from atom.kv_transfer.offload.mooncake_store.nic import parse_device_list
+from atom.utils import envs
 
 KEY_PREFIX = "mooncake_store."
 _MIB = 1 << 20
 _PROTOCOLS = ("rdma", "tcp")
+# Under --enable-dwdp, where the operator set none (measured on
+# MiniMax-M3.1-Flash DWDP4 over one shared Store): save and load threads per
+# worker, and the load region per worker, MiB.
+DWDP_SAVE_WORKERS = 2
+DWDP_LOAD_WORKERS = 4
+DWDP_LOAD_POOL_MIB = 8192
 
 
 class StorePool(NamedTuple):
@@ -94,6 +102,43 @@ def store_chunk_tokens(kv_transfer_config: Mapping[str, Any] | None) -> int:
     return offcfg.connector_integer(
         offcfg.connector_extras(kv_transfer_config), "mooncake_store.chunk_tokens", 256
     )
+
+
+def store_copy_widths(config: Any) -> tuple[int, int]:
+    """Save and load threads per Store worker: OFFLOAD_COPY_WORKERS and
+    OFFLOAD_LOAD_WORKERS, or under DWDP the DWDP width of one left unset."""
+    save, load = envs.OFFLOAD_COPY_WORKERS, envs.OFFLOAD_LOAD_WORKERS
+    if not config.enable_dwdp:
+        return save, load
+    # The batched save pipeline needs one save thread.
+    batched = envs.ATOM_STORE_SAVE_BATCH_CHUNKS
+    if not envs.is_set("OFFLOAD_COPY_WORKERS") and not batched:
+        save = DWDP_SAVE_WORKERS
+    if not envs.is_set("OFFLOAD_LOAD_WORKERS"):
+        load = DWDP_LOAD_WORKERS
+    return save, load
+
+
+def apply_dwdp_defaults(config: Any) -> None:
+    """Give every Mooncake Store connector of a DWDP `config` the DWDP load
+    region unless its settings name one. Once, at config load
+    (`Config._init_dwdp`), so the model runner's KV reserve and the worker's
+    pool read one value."""
+    from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+
+    if not config.kv_transfer_config:
+        return
+    config.kv_transfer_config = copy.deepcopy(config.kv_transfer_config)
+    for name, sub in KVConnectorFactory.leaf_connectors(config) or ():
+        if name != "mooncake_store":
+            continue
+        kvc = sub.kv_transfer_config
+        offcfg.connector_extras(kvc)  # the parser's error for a bad shape
+        # Where `offcfg.connector_extras` reads the settings from.
+        extra = kvc.get("kv_connector_extra_config", kvc)
+        if extra is None:
+            extra = kvc["kv_connector_extra_config"] = {}
+        extra.setdefault(f"{KEY_PREFIX}load_pool_mib", DWDP_LOAD_POOL_MIB)
 
 
 def parse_mooncake_store_config(

@@ -73,6 +73,13 @@ def forward_pulls_peer_weights(config) -> bool:
     return config.enable_dwdp
 
 
+def forward_shares_cus(config) -> bool:
+    """Whether no forward kernel needs every CU co-resident, so kernels on
+    another stream may run beside it (DWDP: mono, a persistent kernel, needs
+    DP = 1 and stays off)."""
+    return config.enable_dwdp
+
+
 @dataclass(frozen=True)
 class WorkerCapabilities:
     """One rank's view of itself."""
