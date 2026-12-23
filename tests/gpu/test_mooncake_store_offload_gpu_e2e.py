@@ -117,6 +117,7 @@ def _config(*, dwdp=False):
         # On a DWDP P/D prefill instance the copies stage on side streams.
         enable_dwdp=dwdp,
         dwdp_prefill=dwdp,
+        kv_progress_doorbell_addr=None,
     )
 
 
