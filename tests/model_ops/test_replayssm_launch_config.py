@@ -134,8 +134,10 @@ def test_gfx942_bound_does_not_change_other_architectures(replay, monkeypatch, g
 
 # --- route "mm": resolved once per record pool, then one check per call ----------
 
-# The measured shape: Qwen3.8 TP1 GDN, MTP 3, fp32 checkpoint, BF16 records,
-# the default 16-record ring.
+# The measured shape: GDN, MTP 3, 48 v-heads per rank, fp32 or BF16 checkpoint,
+# BF16 records, the default 16-record ring. Qwen3.8-Flash-Next TP1 (fp32 state,
+# or BF16 by --hf-overrides) and the Qwen3.5-architecture 27B models TP1
+# (Qwen3.5 / 3.6 / 3.8-27B: BF16 state, the model dtype) have it.
 _MM_SHAPE = {
     "max_query_len": 4,
     "num_v_heads": 48,
@@ -221,8 +223,8 @@ def test_unknown_route_is_rejected(replay, monkeypatch):
         ("qwen4_exp", "gfx950", {"mamba_ssm_dtype": "float32"}, 2, 16, "auto"),
         ("qwen4_exp", "gfx950", {"mamba_ssm_dtype": "float32"}, 1, 32, "auto"),
         # The base GDN builder keeps the state at the model dtype (BF16): at the
-        # measured shape (48 v-heads per rank here) that takes "mm" as well, off
-        # it (TP2: 24) it stays "auto"; KDA never does.
+        # measured shape (48 v-heads per rank here, Qwen3.5-27B TP1) that takes
+        # "mm" as well, off it (TP2: 24) it stays "auto"; KDA never does.
         ("gdn", "gfx950", {"model_type": "qwen3_next"}, 1, 16, "mm"),
         ("gdn", "gfx950", {"model_type": "qwen3_next"}, 2, 16, "auto"),
         ("gdn", "gfx950", {"model_type": "kimi_linear"}, 1, 16, "auto"),

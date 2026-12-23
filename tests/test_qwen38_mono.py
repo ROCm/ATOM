@@ -221,7 +221,7 @@ def test_install_reads_a_hub_id_checkpoint_from_its_local_directory(
         dispatch, "local_model_dir", lambda m: str(tmp_path) if m == hub_id else m
     )
 
-    def load_geometry(checkpoint, mamba_ssm_dtype=None):
+    def load_geometry(checkpoint, mamba_ssm_dtype):
         seen.append(checkpoint)
         served.append(mamba_ssm_dtype)
         return "geo"
@@ -539,15 +539,17 @@ def test_the_gdn_state_dtypes_mono_serves(native, ssm, refused):
 @pytest.mark.parametrize(
     "in_file,served,want",
     [
-        ("float32", None, torch.float32),
+        ("float32", "float32", torch.float32),
         ("float32", "bfloat16", torch.bfloat16),
-        ("bfloat16", None, torch.bfloat16),
+        ("bfloat16", "bfloat16", torch.bfloat16),
+        ("bfloat16", "float32", torch.float32),
     ],
 )
 def test_geometry_takes_the_served_gdn_state_dtype(in_file, served, want):
-    """The state pool ATOM allocates (an --hf-overrides dtype wins over the file's)
-    is the GDN geometry's state dtype (the GDN core's slot size and state loads /
-    stores follow it: tests/compile_only/test_qwen38_mono_gdn_plan.py)."""
+    """The served ``mamba_ssm_dtype`` (``hf_config``'s: the file's, or an
+    --hf-overrides one), not the file's, is the GDN geometry's state dtype: the
+    state pool ATOM allocates (the GDN core's slot size and state loads / stores
+    follow it: tests/compile_only/test_qwen38_mono_gdn_plan.py)."""
     from atom.models.qwen38.mono.kernels.geometry import geometry
 
     geo = geometry(_config_json(in_file), served)
@@ -558,4 +560,14 @@ def test_geometry_refuses_another_gdn_state_dtype():
     from atom.models.qwen38.mono.kernels.geometry import geometry
 
     with pytest.raises(ValueError, match="mamba_ssm_dtype"):
-        geometry(_config_json("float16"))
+        geometry(_config_json("float32"), "float16")
+
+
+def test_mono_reads_the_state_pools_dtype_table():
+    """One table decides the served GDN state dtypes: the state pool's builder
+    allocates from it, and Mono's refusal and geometry read the same object."""
+    from atom.model_ops.qwen4_exp import qsa_cache_rules
+    from atom.models.qwen38.mono.kernels import geometry
+
+    assert geometry.GDN_STATE_DTYPES is qsa_cache_rules.GDN_STATE_DTYPES
+    assert mono_config.GDN_STATE_DTYPES is qsa_cache_rules.GDN_STATE_DTYPES

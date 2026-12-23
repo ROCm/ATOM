@@ -17,7 +17,10 @@ from atom.models.qwen38.mono.kernels.blocks import gdn
 
 _STREAM = fx.Stream(None)
 THREADS = 256
-SCALE = 1.5  # exact in f32 on a BF16 value, and a tie for BF16 when its last bit is set
+# Exact in f32 on a BF16 value. With the BF16 significand m (implicit bit included,
+# 128..255) odd, m * 1.5 is a BF16 tie only for m < 171; from 171 up the exponent
+# moves and m * 3 / 4 falls a quarter off a half, so it rounds, but not on a tie.
+SCALE = 1.5
 
 
 def _round_trip(n, bf16):
@@ -45,7 +48,9 @@ def _round_trip(n, bf16):
 def test_state_loads_and_stores_match_torch(n, dtype):
     torch.manual_seed(0)
     src = (torch.randn(THREADS * n, device="cuda") * 4).to(dtype)
-    # every BF16 value with its last mantissa bit set rounds a tie once scaled
+    # scaled, the values with an odd significand below 171 land on BF16 ties and
+    # the other odd ones just off them: the BF16 store must round to nearest even
+    # (truncation and ties-away both differ from torch on these)
     dst = torch.full_like(src, float("nan"))
     wide = torch.full((THREADS * n,), float("nan"), device="cuda")
     _round_trip(n, dtype == torch.bfloat16)(

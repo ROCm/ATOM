@@ -21,6 +21,8 @@ from pathlib import Path
 
 import torch
 
+from atom.model_ops.qwen4_exp.qsa_cache_rules import GDN_STATE_DTYPES
+
 
 @dataclass(frozen=True)
 class GDNGeometry:
@@ -326,16 +328,15 @@ _REQUIRED = {
     "output_gate_type": "sigmoid",
     "hidden_act": "silu",
 }
-# The GDN state storage dtypes the device code reads and writes (``mamba_ssm_dtype``).
-SSM_DTYPES = {"float32": torch.float32, "bfloat16": torch.bfloat16}
 
 
-def geometry(config: dict, mamba_ssm_dtype: str | None = None) -> Geometry:
+def geometry(config: dict, mamba_ssm_dtype: str) -> Geometry:
     """The ``Geometry`` of an HF ``config.json`` dict (or its ``text_config``); ``ValueError`` on any per-layer size
-    other than :data:`G`'s. ``mamba_ssm_dtype``: the state dtype ATOM serves when it differs from the file's
-    (``--hf-overrides``)."""
+    other than :data:`G`'s. ``mamba_ssm_dtype``: the GDN state dtype ATOM serves (``hf_config.mamba_ssm_dtype``,
+    the checkpoint's or an ``--hf-overrides`` one), one of the state pool's ``GDN_STATE_DTYPES``.
+    """
     text = config.get("text_config", config)
-    ssm = mamba_ssm_dtype or text.get("mamba_ssm_dtype")
+    ssm = mamba_ssm_dtype
     bad = {
         key: (text[key], getattr(G, name))
         for key, name in _FIXED.items()
@@ -348,8 +349,8 @@ def geometry(config: dict, mamba_ssm_dtype: str | None = None) -> Geometry:
             if text.get(key) != want
         }
     )
-    if ssm not in SSM_DTYPES:
-        bad["mamba_ssm_dtype"] = (ssm, tuple(SSM_DTYPES))
+    if ssm not in GDN_STATE_DTYPES:
+        bad["mamba_ssm_dtype"] = (ssm, tuple(GDN_STATE_DTYPES))
     rope = text.get("rope_parameters", {})
     rotary = int(
         text["head_dim"]
@@ -369,7 +370,7 @@ def geometry(config: dict, mamba_ssm_dtype: str | None = None) -> Geometry:
         experts=int(text["num_experts"]),
         layer_types=tuple(text["layer_types"]),
         ple_layers=tuple(i - 1 for i in text.get("ple_layer_ids", ())),
-        ssm_dtype=SSM_DTYPES[ssm],
+        ssm_dtype=GDN_STATE_DTYPES[ssm],
     )
     if len(geo.layer_types) != geo.layers:
         raise ValueError(f"{len(geo.layer_types)} layer_types for {geo.layers} layers")
@@ -378,7 +379,7 @@ def geometry(config: dict, mamba_ssm_dtype: str | None = None) -> Geometry:
     return geo
 
 
-def load_geometry(checkpoint, mamba_ssm_dtype: str | None = None) -> Geometry:
+def load_geometry(checkpoint, mamba_ssm_dtype: str) -> Geometry:
     """The served geometry, read from ``config.json`` in the local ``checkpoint`` directory
     (``mamba_ssm_dtype``: the served state dtype, see :func:`geometry`)."""
     return geometry(

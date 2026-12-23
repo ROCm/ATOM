@@ -17,14 +17,14 @@ from atom.models.qwen38.mono.kernels.geometry import geometry
 @pytest.mark.parametrize(
     "in_file,served,want",
     [
-        ("float32", None, torch.float32),
+        ("float32", "float32", torch.float32),
         ("float32", "bfloat16", torch.bfloat16),
-        ("bfloat16", None, torch.bfloat16),
+        ("bfloat16", "bfloat16", torch.bfloat16),
     ],
 )
 @pytest.mark.parametrize("splits", [1, 2])
 def test_gdn_plan_takes_the_served_state_dtype(in_file, served, want, splits):
     geo = geometry(_config_json(in_file), served)
     plan = GDNPlan(batch=1, spec=4, splits=splits, geo=geo.gdn, ba_k=2560, replay=16)
-    assert plan.state_bf16 == (want == torch.bfloat16)
+    assert plan.is_state_bf16 == (want == torch.bfloat16)
     assert plan.slot_nbytes == 48 * 128 * 128 * want.itemsize

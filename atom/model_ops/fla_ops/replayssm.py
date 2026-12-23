@@ -1468,9 +1468,12 @@ def _replayssm_ut_fwd_kernel(
 # (sequence, v-head) state, so no cross-program record ownership is needed.
 #
 # Route "mm", which `resolve_replayssm_route` picks for "auto" on the measured
-# shape only (`_mm_verify_fits`): gfx950, Qwen3.8 TP1 H=16 HV=48 K=V=128, T=4,
+# shape only (`_mm_verify_fits`): gfx950, GDN H=16 HV=48 per rank K=V=128, T=4,
 # fp32 or BF16 checkpoint, BF16 records, 16-record ring; native ATOM serving (the
-# SGLang plugin takes it only when asked for).  MI355X, 36 layers of distinct
+# SGLang plugin takes it only when asked for).  Deployments with that shape, MTP 3
+# TP1: Qwen3.8-Flash-Next (fp32 state, or BF16 by --hf-overrides) and the
+# Qwen3.5-architecture 27B models (Qwen3.5 / 3.6 / 3.8-27B: BF16 state, the model
+# dtype of the base GDN builder).  Timed on Qwen3.8: MI355X, 36 layers of distinct
 # cold state, a third of the slots flushing, CUDA graph, us per call, serial route
 # (`_serial_launch_config`) -> this: N=3 14.1 -> 12.9, N=4 17.9 -> 14.1, N=8
 # 22.4 -> 19.7, N=16 35.5 -> 30.0, N=34 75.0 -> 49.4, N=48 91.5 -> 62.5, N=80
@@ -1702,8 +1705,9 @@ def _mm_verify_fits(
     """Whether the "mm" verify (`_replayssm_mm3_fwd_kernel`) takes this layer.
 
     Only the shape it was measured on: gfx950, a scalar gate (GDN) with
-    per-head beta, a 4-token window (MTP 3), 48 v-heads per rank (Qwen3.8
-    TP1), K = V = 128, an fp32 or BF16 checkpoint, BF16 k / u records (the
+    per-head beta, a 4-token window (MTP 3), 48 v-heads per rank (TP1 of
+    Qwen3.8-Flash-Next and of the Qwen3.5 / 3.6 / 3.8-27B models), K = V =
+    128, an fp32 or BF16 checkpoint, BF16 k / u records (the
     record products split only the fp32 side) and the default 16-record ring (the
     kernel's record tile is sized from it).  (I + A)^-1 = (I - A)(I + A^2) is
     exact only up to 4 tokens.

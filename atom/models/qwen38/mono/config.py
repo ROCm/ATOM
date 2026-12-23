@@ -21,7 +21,10 @@ import fnmatch
 
 import torch
 
-from atom.model_ops.qwen4_exp.qsa_cache_rules import normalize_qsa_cache_formats
+from atom.model_ops.qwen4_exp.qsa_cache_rules import (
+    GDN_STATE_DTYPES,
+    normalize_qsa_cache_formats,
+)
 from atom.models.qwen4_exp_quant import Qwen4ExpQuantizationConfig
 from atom.models.qwen38.mono.families import FP8BLOCK, QUARK
 from atom.models.qwen38.mono.kernels.geometry import REPLAY_MAX
@@ -120,7 +123,7 @@ def _shape_checks(hf) -> list[tuple[bool, str]]:
         (getattr(hf, "rms_norm_eps", None) == 1e-6, "RMS epsilon"),
         (getattr(hf, "hidden_act", None) == "silu", "hidden activation"),
         (
-            getattr(hf, "mamba_ssm_dtype", None) in ("float32", "bfloat16"),
+            getattr(hf, "mamba_ssm_dtype", None) in GDN_STATE_DTYPES,
             "GDN state dtype",
         ),
         (getattr(hf, "norm_topk_prob", True) is True, "router renormalization"),

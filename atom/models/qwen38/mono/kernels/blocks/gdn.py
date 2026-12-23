@@ -331,12 +331,12 @@ class GDNPlan:
         return self.conv
 
     @property
-    def state_bf16(self) -> bool:  # the state pool stores bf16 (else fp32)
+    def is_state_bf16(self) -> bool:  # the state pool stores bf16 (else fp32)
         return self.geo.state_dtype == torch.bfloat16
 
     @property
     def slot_nbytes(self) -> int:  # bytes of one state slot [v_heads, K, V]
-        return self.vh * KD * VD * (2 if self.state_bf16 else 4)
+        return self.vh * KD * VD * (2 if self.is_state_bf16 else 4)
 
     @property
     def vs(self) -> int:  # V columns per task
@@ -1054,7 +1054,12 @@ def _snapshot_row(c: GDNPlan, k, lane, st, sw, task: _Task, t, ecol):
     for i in range(c.steps):
         st[i] = [_fma(kv[i], ecol[cc], dec * st[i][cc]) for cc in range(c.cw)]
         store_state(
-            base, ssm_index(task.h, kk0 + i, v0), st[i], STATE_CM, nbytes, c.state_bf16
+            base,
+            ssm_index(task.h, kk0 + i, v0),
+            st[i],
+            STATE_CM,
+            nbytes,
+            c.is_state_bf16,
         )
 
 
@@ -1329,7 +1334,7 @@ def _flush_if(c: GDNPlan, k, flush, st, slot, task: _Task, kk0, v0):
                 st[i],
                 STATE_CM,
                 nbytes,
-                c.state_bf16,
+                c.is_state_bf16,
             )
 
 
@@ -1473,7 +1478,7 @@ def _task(c: GDNPlan, k, task: _Task):
             c.cw,
             nbytes,
             STATE_LD_CM,
-            c.state_bf16,
+            c.is_state_bf16,
         )
         for i in range(c.steps)
     ]
