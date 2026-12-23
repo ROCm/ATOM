@@ -465,6 +465,12 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
         return 0 if tier is None else tier.chunk_size
 
     @property
+    def blocked_head_walk(self):
+        """The first sub's walk; None when no sub walks past a blocked head."""
+        walks = (c.blocked_head_walk for c in self._connectors)
+        return next((walk for walk in walks if walk is not None), None)
+
+    @property
     def runs_no_prefill(self):
         """Any sub's answer; None when no sub has one."""
         hooks = [c.runs_no_prefill for c in self._connectors]

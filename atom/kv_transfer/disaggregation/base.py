@@ -137,6 +137,10 @@ class KVConnectorSchedulerBase(ABC):
     # them while the prefill delayer holds prefill. None: every request
     # prefills here.
     runs_no_prefill: Callable[[Any], bool] | None = None
+    # What lets admission walk past a waiting request it cannot admit yet and
+    # admit those behind it (`skippable` / `walk_past` / `forget`, as
+    # `blocked_head_walk.BlockedHeadWalk`). None: FIFO admission.
+    blocked_head_walk: Any = None
 
     def lookup_ready(self, seq: Any) -> bool:
         """Whether `seq`'s tier answer can be consumed without a round trip."""

@@ -30,14 +30,13 @@ import threading
 import time
 from collections import Counter, deque
 from collections.abc import Iterable
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 
 from atom.config import Config
 from atom.kv_transfer.disaggregation import KVConnectorOutput, kv_config_has_producer
 from atom.kv_transfer.disaggregation.pd_admission import PdAdmissionController
-from atom.kv_transfer.disaggregation.pd_producer import pd_roles
 from atom.kv_transfer.disaggregation.types import produced_no_handoff
 from atom.metrics.scheduler import SchedulerMetrics
 from atom.model_engine.block_manager import (
@@ -46,7 +45,6 @@ from atom.model_engine.block_manager import (
     draft_kv_lookahead,
 )
 from atom.model_engine.block_pool import RetainingBlockPool
-from atom.model_engine.blocked_head_walk import BlockedHeadWalk
 from atom.model_engine.capabilities import forward_pulls_peer_weights
 from atom.model_engine.dynamic_chunking import (
     CALIBRATION_SWEEP_RATIO,
@@ -1030,9 +1028,11 @@ class Scheduler:
     # (`_settle_deferred_holds`). Needs a decode loop that skips the held
     # seqs and an engine that flushes owed output when idle.
     holds_inflight_budget: bool = True
-    # A P/D prefill server's admission past a blocked head (`BlockedHeadWalk`);
-    # None on every other role.
-    blocked_heads: BlockedHeadWalk | None = None
+    # Admission past a head it cannot admit yet, as the KV connector supplies
+    # it (`blocked_head_walk`, asked when a head first blocks: `_head_walk`);
+    # None: FIFO admission.
+    blocked_heads: Any = None
+    _head_walk_asked = False
 
     def __init__(
         self,
@@ -1165,9 +1165,6 @@ class Scheduler:
         is_pd_producer = kv_config_has_producer(
             getattr(config, "kv_transfer_config", {}) or {}
         )
-        # A P/D prefill server (`pd_roles`; an offload tier's kv_producer is
-        # not one) walks past a blocked head.
-        self.blocked_heads = BlockedHeadWalk() if pd_roles(config).producer else None
         has_spec = config.speculative_config is not None
         self.use_spec = has_spec and not is_pd_producer
         self.mtp_k: int = (
@@ -2188,16 +2185,28 @@ class Scheduler:
     def _blocked_head_skippable(self, seq: Sequence, now: float) -> bool:
         """Whether a waiting request Phase 2 cannot admit this pass (short of
         HBM or of the step's budget) may still be walked past: on a P/D
-        prefill server, within its window (`BlockedHeadWalk`)."""
-        walk = self.blocked_heads
+        prefill server, within its window (`_head_walk`)."""
+        walk = self._head_walk()
         return walk is not None and walk.skippable(seq.id, now)
 
     def _walk_past_blocked_head(self, seq: Sequence) -> bool:
         """Phase 2's answer for a request it cannot admit this pass: True to
         keep its place among `prefix_waiters` and admit what follows (the
         lookup bypass bound applies), False to block the queue on it."""
-        walk = self.blocked_heads
+        walk = self._head_walk()
         return walk is not None and walk.walk_past(seq.id, time.monotonic())
+
+    def _head_walk(self):
+        """The KV connector's walk past a head admission cannot take yet
+        (`blocked_head_walk`: a P/D prefill server's), asked the first time a
+        head blocks; None keeps FIFO admission. Until then nothing was walked
+        past, so the exits that forget a walked head find `blocked_heads`
+        None."""
+        if not self._head_walk_asked:
+            self._head_walk_asked = True
+            if self.blocked_heads is None and self.kv_connector is not None:
+                self.blocked_heads = self.kv_connector.blocked_head_walk
+        return self.blocked_heads
 
     def _prefix_bypass_limit(self) -> int:
         """How many heads Phase 2 walks past once a request waits in

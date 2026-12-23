@@ -9,9 +9,9 @@ the head while requests behind it that fit are admitted."""
 import pytest
 from conftest import MockConfig
 
-from atom.model_engine import blocked_head_walk
+from atom.kv_transfer.disaggregation import blocked_head_walk
+from atom.kv_transfer.disaggregation.blocked_head_walk import BlockedHeadWalk
 from atom.model_engine import scheduler as scheduler_mod
-from atom.model_engine.blocked_head_walk import BlockedHeadWalk
 from atom.model_engine.scheduler import Scheduler
 from atom.model_engine.sequence import Sequence, SequenceStatus
 

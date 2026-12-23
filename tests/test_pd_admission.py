@@ -7,6 +7,7 @@ import pytest
 from aiter_stub import stubbed_aiter
 from conftest import MockConfig
 
+from atom.kv_transfer.disaggregation.blocked_head_walk import BlockedHeadWalk
 from atom.kv_transfer.disaggregation.chunked_prefill import PrefillHandoff
 from atom.kv_transfer.disaggregation.pd_admission import (
     PdAdmissionController,
@@ -17,7 +18,6 @@ from atom.kv_transfer.disaggregation.pd_producer import (
     receives_remote_prefill,
 )
 from atom.kv_transfer.disaggregation.types import KVConnectorOutput
-from atom.model_engine.blocked_head_walk import BlockedHeadWalk
 from atom.model_engine.prefill_delayer import PrefillDecision
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import SequenceStatus
@@ -1238,11 +1238,11 @@ def test_the_scheduler_picks_its_pd_admission_parts_from_its_role(build):
     keeps FIFO admission; a P/D prefill server walks past blocked heads."""
     consumer, _ = build()
     assert consumer.kv_connector.runs_no_prefill is not None
-    assert consumer.blocked_heads is None
+    assert consumer._head_walk() is None
     producer, _ = build(
         kv_transfer_config={"kv_connector": "mooncake", "kv_role": "kv_producer"}
     )
-    assert isinstance(producer.blocked_heads, BlockedHeadWalk)
+    assert isinstance(producer._head_walk(), BlockedHeadWalk)
 
 
 @pytest.mark.parametrize(

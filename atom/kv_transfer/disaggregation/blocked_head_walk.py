@@ -8,9 +8,9 @@ yet, or its chunk does not fit what is left of the step's prefill budget --
 keeps its place while the requests behind it that fit are admitted, for at
 most `MAX_S` from the first pass that walked past it. A P/D prefill server's
 queue is fed by a router that already spreads load, and a head short of HBM
-there waits on decode handoffs, not on its own requests. Every other role
-keeps FIFO admission: the scheduler holds no `BlockedHeadWalk` there
-(`Scheduler.blocked_heads` is None).
+there waits on decode handoffs, not on its own requests. A prefill server's
+P/D connector supplies one (`KVConnectorSchedulerBase.blocked_head_walk`);
+every other role keeps FIFO admission (`Scheduler.blocked_heads` is None).
 """
 
 from __future__ import annotations
