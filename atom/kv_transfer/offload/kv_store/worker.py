@@ -276,19 +276,24 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                     self.LABEL,
                 )
             return False
-        side = asked
-        if side is None:
-            # Not at module level: offload modules import the engine config late.
-            from atom.config import dwdp_side_copies_validated
+        # Not at module level: offload modules import the engine config late.
+        from atom.config import dwdp_side_copies_validated
 
-            side = dwdp_side_copies_validated(config.hf_config)
-            if not side:
-                logger.info(
-                    "%s: copies stay on the forward's stream: side streams are "
-                    "not validated on this model (ATOM_STORE_SIDE_STREAM_COPY=1 "
-                    "opts in)",
-                    self.LABEL,
-                )
+        validated = dwdp_side_copies_validated(config.hf_config)
+        side = validated if asked is None else asked
+        if side and not validated:
+            logger.warning(
+                "%s: ATOM_STORE_SIDE_STREAM_COPY=1 on a model side streams were "
+                "not run on: a forward kernel that needs every CU co-resident "
+                "can hang the engine",
+                self.LABEL,
+            )
+        elif not side and asked is None:
+            logger.info(
+                "%s: copies stay on the forward's stream: side streams are not "
+                "validated on this model (ATOM_STORE_SIDE_STREAM_COPY=1 opts in)",
+                self.LABEL,
+            )
         if side:
             logger.info("%s: copies stage on side streams (DWDP prefill)", self.LABEL)
         return side

@@ -39,6 +39,7 @@ _ENVS = (
     "ATOM_STORE_SAVE_BATCH_CHUNKS",
 )
 _IGNORED = "ATOM_STORE_SIDE_STREAM_COPY=1 ignored"
+_UNVALIDATED = "side streams were not run on"
 _SPARSE = {"use_sparse_attention": True, "sparse_attention_freq": [1, 1]}
 
 
@@ -89,10 +90,13 @@ def _umbp_config(*, dwdp: bool):
 @pytest.fixture
 def validated(monkeypatch):
     """Whether the model under test is one side streams were run on."""
-    state = SimpleNamespace(model=True)
-    monkeypatch.setattr(
-        atom_config, "dwdp_side_copies_validated", lambda _hf: state.model
-    )
+    state = SimpleNamespace(model=True, seen=[])
+
+    def answer(hf_config):
+        state.seen.append(hf_config)
+        return state.model
+
+    monkeypatch.setattr(atom_config, "dwdp_side_copies_validated", answer)
     return state
 
 
@@ -170,6 +174,11 @@ def test_in_place_copies_stage_on_side_streams_only_on_a_dwdp_prefill(
         assert MooncakeStoreOffloadConnector.STAGES_ON_FORWARD_STREAM is True
         refused = deployment != "dwdp_prefill"
         assert (_IGNORED in caplog.text) is (env == "1" and refused)
+        # An opt-in on a model side streams were not run on warns.
+        assert (_UNVALIDATED in caplog.text) is (side and not model)
+        if not refused:
+            # The model is asked about the engine's own HF config.
+            assert validated.seen == [config.hf_config]
     finally:
         worker.close()
 

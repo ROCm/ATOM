@@ -773,7 +773,8 @@ There a MiniMax-M3.1 worker also stages its packs and unpacks on per-thread
 side streams instead of the forward's (`ATOM_STORE_SIDE_STREAM_COPY=0` keeps
 them on the forward's); another model's worker keeps the forward's stream
 unless `ATOM_STORE_SIDE_STREAM_COPY=1` opts it in, since side streams were
-run on M3.1 only. A DWDP prefill
+run on M3.1 only: a model whose forward needs every CU co-resident can hang
+there, and the worker warns when it opts in. A DWDP prefill
 forward is long, and a copy queued behind it on the forward's stream waits for
 all of it; on a side stream a pack waits only for its producer event and an
 unpack only for the forwards enqueued before its load. A forward kernel

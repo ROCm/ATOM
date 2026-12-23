@@ -455,7 +455,8 @@ class KVConnectorFactory:
         """Let each configured leaf's backend write its config-time defaults
         (``config_defaults``) into that leaf's settings, alone or under a
         ``multi``. Called once, by `Config`, before any process reads the
-        transfer config; on a copy of it, so the caller's dict is not written.
+        transfer config; on a copy of it (whenever such a backend is configured,
+        whether or not it writes anything), so the caller's dict is not written.
         """
         leaves = cls.leaf_connectors(config) or ()
         if not any(name in cls._config_defaults for name, _ in leaves):

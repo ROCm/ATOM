@@ -80,10 +80,11 @@ def dwdp_prefill(config) -> bool:
 
 
 def forward_shares_cus(config) -> bool:
-    """Whether no forward kernel needs every CU co-resident, so kernels on
-    another stream may run beside it: a DWDP P/D prefill instance, which keeps
-    mono, a persistent kernel, off (it needs DP = 1). Aggregated DWDP, which
-    also decodes, is not validated."""
+    """Whether the deployment lets kernels on another stream run beside the
+    forward: a DWDP P/D prefill instance, which keeps mono, a persistent
+    kernel, off (it needs DP = 1). Aggregated DWDP, which also decodes, is not
+    validated. Per model only MiniMax-M3.1 is (`dwdp_side_copies_validated`):
+    another model's forward may still need every CU co-resident."""
     return dwdp_prefill(config)
 
 

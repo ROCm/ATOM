@@ -157,7 +157,10 @@ def _drain(worker, until, *, timeout_s=60.0):
 @pytest.mark.parametrize("layout", ["dense", "m3"])
 def test_kv_round_trip_through_the_store(monkeypatch, layout, dwdp):
     # This layout's model is not M3.1: side streams only by opting in.
-    monkeypatch.setenv("ATOM_STORE_SIDE_STREAM_COPY", "1" if dwdp else "0")
+    if dwdp:
+        monkeypatch.setenv("ATOM_STORE_SIDE_STREAM_COPY", "1")
+    else:
+        monkeypatch.delenv("ATOM_STORE_SIDE_STREAM_COPY", raising=False)
     if _RDMA_DEVICE:
         monkeypatch.setenv("MC_NUM_QP_PER_EP", "1")
     monkeypatch.setattr(

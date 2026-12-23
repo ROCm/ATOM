@@ -138,6 +138,44 @@ def test_only_a_dwdp_prefill_instance_shares_its_cus():
     assert not forward_shares_cus(not_dwdp)
 
 
+@pytest.mark.parametrize("producer", [True, False])
+def test_config_load_records_the_role_and_binds_the_store_region(
+    monkeypatch, producer
+):
+    """Through a real `Config`: the CLI's JSON string, the role read off the
+    whole `multi`, the Store's region bound, and both kept across the pickle to
+    the engine and worker processes."""
+    import json
+    import pickle
+
+    import atom.config as config_module
+    from transformers import PretrainedConfig
+
+    hf = PretrainedConfig(architectures=["Qwen3ForCausalLM"], num_hidden_layers=2)
+    hf.model_type = "qwen3"
+    monkeypatch.setattr(config_module, "get_hf_config", lambda *a, **kw: hf)
+    store = {
+        "kv_connector": "mooncake_store",
+        "kv_role": "offload",
+        "kv_connector_extra_config": {"mooncake_store.chunk_tokens": 256},
+    }
+    kvc = {"kv_connector": "multi", "connectors": [_PRODUCER, store]}
+    config = Config(
+        model="unused-local-config",
+        enable_dwdp=True,
+        enforce_eager=True,
+        kv_transfer_config=json.dumps(kvc if producer else store),
+    )
+    config = pickle.loads(pickle.dumps(config))
+    leaves = dict(KVConnectorFactory.leaf_connectors(config))
+    extra = leaves["mooncake_store"].kv_transfer_config["kv_connector_extra_config"]
+    if producer:
+        assert config.pd_kv_role == "kv_producer"
+        assert extra["mooncake_store.load_pool_mib"] == 8192
+    else:  # aggregated: main's region
+        assert config.pd_kv_role is None
+        assert "mooncake_store.load_pool_mib" not in extra
+
 def test_aggregated_serving_needs_its_opt_in(monkeypatch):
     """Aggregated, every decode step pulls every peer's experts."""
     with pytest.raises(ValueError, match="ATOM_DWDP_AGGREGATED"):
