@@ -4898,9 +4898,42 @@ def test_a_side_stream_load_is_fenced_behind_the_forwards_at_dispatch(
     if side:
         assert fences[0] is fences[1] and fences[0].stream is forward
         assert worker._forward_stream is None
+        # The next step's loads get an event recorded then, not this one.
+        later = _load_req(3, hbm=0, lmc=16, block_ids=[0, 1, 2, 3])
+        metadata = LMCacheOffloadMetadata()
+        metadata.add_request(later)
+        worker.start_load_kv(metadata)
+        assert later._kv_store_load_after is not fences[0]
     else:
         assert fences == [None, None]
         assert worker._forward_stream is forward
+
+
+def test_a_load_whose_fence_cannot_be_recorded_fails_unread(
+    cluster, make_worker, monkeypatch
+):
+    """A HIP error recording the fence fails the step's loads (re-prefill)
+    instead of dropping them or loading unfenced."""
+
+    class _BrokenEvent(_FenceEvent):
+        def record(self, stream=None):
+            raise RuntimeError("hipErrorLaunchFailure")
+
+    monkeypatch.setattr(store_worker_mod.torch.cuda, "Event", _BrokenEvent)
+    worker, gpu = make_worker()
+    worker.STAGES_ON_FORWARD_STREAM = False
+    worker.set_forward_stream(FakeStream())
+    load = _load_req(5, hbm=0, lmc=16, block_ids=[0, 1, 2, 3])
+    metadata = LMCacheOffloadMetadata()
+    metadata.add_request(load)
+    worker.start_load_kv(metadata)
+    failed = set()
+    wait_until(
+        lambda: failed.update(worker.get_finished().failed_loading) or failed,
+        "the load's failure",
+    )
+    assert failed == {load.load_operation}
+    assert gpu.calls == []
 
 
 def test_a_fenced_load_waits_for_its_fence_on_every_unpack_stream(
@@ -4910,12 +4943,15 @@ def test_a_fenced_load_waits_for_its_fence_on_every_unpack_stream(
     load's fence before it writes a block."""
     worker, gpu, codec, stream = make_in_place_worker(save_slots=8, load_slots=8)
     worker._do_save_req(_save_req(42, 40))
-    stream.waited.clear()
+    codec.calls.clear()
+    # The wait lands in the codec's trace, so its order against the block-ID
+    # upload and the unpack is checked.
+    stream.wait_event = lambda event: codec.calls.append(("wait", event))
     load = _load_req(42, hbm=8, lmc=40, block_ids=list(range(100, 110)))
     load._kv_store_load_after = fence = object()
     worker._do_load_req(load)
-    unpacks = [call for call in codec.calls if call[0] == "unpack"]
-    assert len(unpacks) == 2 and stream.waited == [fence, fence]
+    assert [call[0] for call in codec.calls] == ["wait", "prepare", "unpack"] * 2
+    assert [call[1] for call in codec.calls if call[0] == "wait"] == [fence] * 2
     assert worker.get_finished().finished_loading == {load.load_operation}
 
     # Its own namespace: the chunk hashes repeat, and the sizes differ.

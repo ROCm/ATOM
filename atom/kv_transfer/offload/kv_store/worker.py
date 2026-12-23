@@ -112,6 +112,8 @@ _WARNING_INTERVAL_S = 30.0
 # A save stops reading its source blocks this long (at most) before the
 # scheduler may reclaim them; see `_source_read_deadline`.
 _MAX_SOURCE_READ_MARGIN_S = 60.0
+# A load whose fence could not be recorded (`_load_fence`): it fails unread.
+_LOAD_FENCE_FAILED = object()
 
 
 def _staging_buffer_bound() -> int:
@@ -490,13 +492,15 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         """On side streams, an event behind every forward enqueued so far, which
         a load dispatched now unpacks after: a block it writes may have been
         freed by a request whose last chunk is still running (a step of middle
-        prefill chunks returns at enqueue). None on the forward's stream, which
-        orders the unpack already."""
-        stream = self._load_fence_stream
-        if stream is None:
-            return None
-        event = torch.cuda.Event()
-        event.record(stream)
+        prefill chunks returns at enqueue, or a preemption). If it cannot be
+        recorded, `_LOAD_FENCE_FAILED`: the loads fail and re-prefill, and the
+        step's other transfers are still submitted."""
+        try:
+            event = torch.cuda.Event()
+            event.record(self._load_fence_stream)
+        except Exception:  # noqa: BLE001  # the loads report the failure
+            logger.exception("%s: the load fence could not be recorded", self.LABEL)
+            return _LOAD_FENCE_FAILED
         return event
 
     def register_kv_caches(
@@ -1023,6 +1027,12 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             problem = f"transfer end {end_tokens} does not cover {lmc} in chunks"
         elif len(req.chunk_hashes or b"") < end * DIGEST_BYTES:
             problem = "the request carries too few chunk digests"
+        # On side streams: every unpack, in place or staged, waits device-side
+        # for the forwards enqueued before this load (`_load_fence`). Read with
+        # a default: a load dispatched on the forward's stream carries none.
+        load_after = getattr(req, "_kv_store_load_after", None)
+        if problem is None and load_after is _LOAD_FENCE_FAILED:
+            problem = "its load fence could not be recorded"
         if problem is not None:
             logger.warning(
                 "%s: cannot load req=%s hbm=%d lmc=%d chunk=%d: %s; re-prefill",
@@ -1037,9 +1047,6 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             return
 
         pool, client, gpu_connector = self._registered()
-        # On side streams: every unpack, in place or staged, waits device-side
-        # for the forwards enqueued before this load (`_load_fence`).
-        load_after = getattr(req, "_kv_store_load_after", None)
         windows = _head_first_windows(
             first, end, pool.window("load", self.load_workers)
         )

@@ -772,7 +772,8 @@ On a DWDP P/D prefill instance (`kv_producer`) the worker also stages its packs
 and unpacks on per-thread side streams instead of the forward's
 (`ATOM_STORE_SIDE_STREAM_COPY=0` keeps them on the forward's). A DWDP prefill
 forward is long, and a copy queued behind it on the forward's stream waits for
-all of it; on a side stream it waits only for its own kernels. A forward kernel
+all of it; on a side stream a pack waits only for its producer event and an
+unpack only for the forwards enqueued before its load. A forward kernel
 that needs every CU co-resident can hang against a copy running beside it
 (`STAGES_ON_FORWARD_STREAM`); DWDP keeps mono, such a kernel, off, and the
 prefill instance is the shape side streams were run on. Aggregated DWDP also
@@ -781,8 +782,9 @@ stream, as does every other deployment and UMBP. A copy on a side stream is no
 longer ordered after the forwards before it. A pack waits on its producer
 event. A load's unpack waits device-side on an event recorded on the forward's
 stream when the load is dispatched (`_load_fence`): a step of middle prefill
-chunks returns to the host at enqueue, so a request aborted after it can free
-blocks that chunk is still writing, and the next load may get them.
+chunks returns to the host at enqueue, so a request aborted (or preempted)
+after it can free blocks that chunk is still writing, and the next load may
+get them.
 
 ```bash
 # Store: one master, owners on NICs no prefill worker uses (here NUMA1's).
@@ -1811,7 +1813,7 @@ Connector-specific tuning (env):
 | Env | Default | Purpose |
 |-----|:-------:|---------|
 | `OFFLOAD_MIN_LOAD_TOKENS` | 8192 | Don't reload a hit smaller than this; recompute is cheaper. |
-| `OFFLOAD_COPY_WORKERS` | 1 (2 for a Mooncake Store worker under `--enable-dwdp`) | SAVE daemon threads. |
+| `OFFLOAD_COPY_WORKERS` | 1 (2 for a Mooncake Store worker under `--enable-dwdp`, 1 there with `ATOM_STORE_SAVE_BATCH_CHUNKS`) | SAVE daemon threads. |
 | `OFFLOAD_LOAD_WORKERS` | 1 (4 for a Mooncake Store worker under `--enable-dwdp`; `pd_server_atom.sh` pins it to 1 unless the operator sets it) | LOAD daemon threads. One is enough until the CPU tier serves real traffic; past that, requests park inside `retrieve` and the scheduler admits fewer of them. Each thread costs one more `gpu_staging_buffer_bytes` per rank. |
 | `OFFLOAD_MAX_PENDING_SAVES` | `max(2, 2 × OFFLOAD_COPY_WORKERS)`, × `pipeline_parallel_size` on Kimi-K3's connector | Positive integer bound on total admitted worker saves (running + queued), acquired before SLOT snapshot or executor submission. |
 | `OFFLOAD_MAX_FAILED_SAVE_RETRIES` | 3 | Retries of one request's failed chunked save since its last stored save before the save is dropped and the request's blocks are released without it; 0 drops at the first failure. |

@@ -72,9 +72,9 @@ class _ThreadTransferState:
         self._copy_stream = None
         # A KV store whose copies stage on the forward's stream
         # (`compute_stream_provider`, `STAGES_ON_FORWARD_STREAM`) runs both legs
-        # on it, so offload kernels never run
-        # concurrently with forward kernels; `run_staged_pipeline` then skips the
-        # cross-stream handshake entirely. Anyone else gets side streams.
+        # on it, so offload kernels never run concurrently with forward kernels;
+        # `run_staged_pipeline` then skips the cross-stream handshake entirely.
+        # Anyone else gets side streams.
         self._provider = compute_stream_provider
         self._pinned_stream = (
             compute_stream_provider() if use_cuda and compute_stream_provider else None
