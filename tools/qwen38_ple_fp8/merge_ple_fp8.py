@@ -11,24 +11,31 @@ one per-tensor ``weight_scale`` (47.7 GiB), but quantizes other weights (the MTP
 layer among them) too. This builds a checkpoint directory that is ``--base``
 except for the n-gram table, which comes from ``--fp8-source``:
 
-- every ``--base`` file that holds no n-gram shard is linked in (hard link,
-  falling back to a copy on another filesystem; never a symlink, which a
-  container that mounts only the output directory cannot follow);
-- a ``--base`` file that holds n-gram shards and other tensors is rewritten
-  without the shards;
+- every ``--base`` weight file that holds no n-gram shard is hard-linked in
+  (the file a symlink points to, as in a Hugging Face cache snapshot), or
+  copied on another filesystem; never a symlink, which a container that mounts
+  only the output directory cannot follow;
+- a ``--base`` weight file that holds n-gram shards and other tensors is
+  rewritten without the shards;
 - the FP8 shards and their ``weight_scale`` go into new ``ple-fp8-NNN`` files;
 - ``config.json`` gains ``"ple_embedding_dtype": "float8_e4m3fn"`` (also in
-  ``text_config``), which makes ATOM build the FP8 table (Native and Mono).
+  ``text_config``), which makes ATOM build the FP8 table (Native and Mono);
+- the other, small files (tokenizer, chat template, generation config, ...)
+  are copied, so editing one in ``--out`` leaves ``--base`` as it was.
+
+``--base`` and ``--fp8-source`` are local checkpoint directories (a downloaded
+copy or a hub cache snapshot directory), not hub ids:
 
     python tools/qwen38_ple_fp8/merge_ple_fp8.py \\
-        --base amd/Qwen3.8-Flash-Next-Quark-MXFP4 \\
-        --fp8-source Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8 \\
-        --out Qwen3.8-Flash-Next-Quark-MXFP4-PLEFP8mix
+        --base /models/Qwen3.8-Flash-Next-Quark-MXFP4 \\
+        --fp8-source /models/Qwen3.8-Flash-Next-Quark-MXFP4-AttnFP8-PLEFP8 \\
+        --out /models/Qwen3.8-Flash-Next-Quark-MXFP4-PLEFP8mix
 
-Both checkpoints must have the same n-gram shard names, and ``--out`` must be
-new or empty. Files in subdirectories keep their relative paths. Everything is
-checked (index entries, files, tensor names, the FP8 rows' dtype and their
-shape against ``--base``'s, the scale's shape, read from the headers) before
+Both checkpoints must have the same n-gram shard names, ``--base``'s weight
+files must sit in its top directory (the only place ATOM loads them from), and
+``--out`` must be new or empty. Everything is checked (index entries, files,
+tensor names, the FP8 rows' dtype and their shape against ``--base``'s, the
+scale's shape, read from the headers, and ``--base``'s ``config.json``) before
 ``--out`` is created; if writing fails anyway, what was written is removed, so
 a retry starts clean. Needs ``torch`` and ``safetensors``; reads each FP8 shard
 once and writes ~48 GiB.
@@ -74,9 +81,10 @@ def _read_json(path: str) -> dict:
 
 
 def _link(src: str, dst: str) -> None:
-    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    """Hard-link the file `src` names (`link(2)` does not follow a symlink, and
+    a hub cache snapshot holds only relative ones); copy it across filesystems."""
     try:
-        os.link(src, dst)
+        os.link(os.path.realpath(src), dst)
     except OSError:
         shutil.copy2(src, dst)
 
@@ -98,6 +106,17 @@ def merge(base: str, fp8_source: str, out: str) -> dict:
         raise ValueError(f"{out}: the output directory must be new or empty")
     base_index = _read_json(os.path.join(base, INDEX))
     base_map = {n: _relative(base, f) for n, f in base_index["weight_map"].items()}
+    nested = sorted({f for f in base_map.values() if os.path.dirname(f)})
+    if nested:
+        # ATOM loads only top-level *.safetensors; tensors indexed in a
+        # subdirectory would be left uninitialized
+        raise ValueError(f"{base}: index entries in a subdirectory {nested[:4]}")
+    config_path = os.path.join(base, "config.json")
+    if not os.path.isfile(config_path):
+        raise ValueError(f"{base}: no config.json")
+    config = _read_json(config_path)
+    if not isinstance(config, dict):
+        raise TypeError(f"{config_path}: expected a JSON object")
     src_map = {
         n: _relative(fp8_source, f)
         for n, f in _read_json(os.path.join(fp8_source, INDEX))["weight_map"].items()
@@ -174,7 +193,6 @@ def merge(base: str, fp8_source: str, out: str) -> dict:
         from safetensors.torch import save_file
 
         def save(tensors, file, metadata):
-            os.makedirs(os.path.dirname(os.path.join(out, file)), exist_ok=True)
             save_file(tensors, os.path.join(out, file), metadata=metadata)
 
         out_map = {}
@@ -222,14 +240,14 @@ def merge(base: str, fp8_source: str, out: str) -> dict:
                 f,
                 indent=1,
             )
-        config = _read_json(os.path.join(base, "config.json"))
         config["ple_embedding_dtype"] = "float8_e4m3fn"
         if isinstance(config.get("text_config"), dict):
             config["text_config"]["ple_embedding_dtype"] = "float8_e4m3fn"
         with open(os.path.join(out, "config.json"), "w") as f:
             json.dump(config, f, indent=2)
         # tokenizer, generation config, chat template, ..., subdirectories too
-        # (not hidden ones such as a download cache, nor `out` itself)
+        # (not hidden ones such as a download cache, nor `out` itself); copied,
+        # so editing one in `out` does not edit the base through a hard link
         for root, dirs, files in os.walk(base):
             dirs[:] = sorted(
                 d
@@ -243,7 +261,8 @@ def merge(base: str, fp8_source: str, out: str) -> dict:
                     "config.json",
                     INDEX,
                 ):
-                    _link(os.path.join(root, file), os.path.join(out, rel))
+                    os.makedirs(os.path.dirname(os.path.join(out, rel)), exist_ok=True)
+                    shutil.copy2(os.path.join(root, file), os.path.join(out, rel))
         return out_map
 
     created = not os.path.exists(out)
@@ -259,10 +278,14 @@ def merge(base: str, fp8_source: str, out: str) -> dict:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument(
-        "--base", required=True, help="checkpoint with the BF16 PLE table"
+        "--base",
+        required=True,
+        help="local checkpoint directory with the BF16 PLE table (not a hub id)",
     )
     parser.add_argument(
-        "--fp8-source", required=True, help="checkpoint with the FP8 PLE table"
+        "--fp8-source",
+        required=True,
+        help="local checkpoint directory with the FP8 PLE table (not a hub id)",
     )
     parser.add_argument("--out", required=True, help="directory to build")
     args = parser.parse_args(argv)

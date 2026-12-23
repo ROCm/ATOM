@@ -33,6 +33,8 @@ the BF16 shared expert quantized to 128 x 128 block FP8 (~5 MB a layer). It keep
 page-locked host memory, read over UVA (`ple.py`; the same
 mechanism as #2771, which replaces it once merged): without it the table's ~95 GB of HBM leaves no room for the
 per-request state at `--max-num-seqs 160`.
+`tools/qwen38_ple_fp8/merge_ple_fp8.py` builds a Quark MXFP4 checkpoint whose table is FP8 (47.7 GiB of host memory
+instead of 95.4 GiB, `ple_embedding_dtype` set in its `config.json`); ATOM's Native host table then holds it.
 
 ## Enable
 

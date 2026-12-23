@@ -375,65 +375,62 @@ def test_a_merge_failing_while_writing_removes_what_it_wrote(
     assert set(_load(out)) >= set(SHARDS)
 
 
-def _nested_base(base: Path, other: dict) -> None:
-    """A base whose index entries live under subdirectories."""
-    _write(
-        base,
-        {
-            "w/a.safetensors": {
-                "model.language_model.layers.1.mlp.weight": other[
-                    "model.language_model.layers.1.mlp.weight"
-                ],
-                SHARDS[0]: torch.zeros(4, 8, dtype=torch.bfloat16),
-            },
-            "w/b.safetensors": {
-                n: torch.zeros(4, 8, dtype=torch.bfloat16) for n in SHARDS[1:]
-            },
-            "mtp/c.safetensors": {"mtp.fc.weight": other["mtp.fc.weight"]},
-        },
-        {"model_type": "qwen4_exp"},
+def _as_hub_snapshot(ckpt: Path, cache: Path) -> Path:
+    """Move `ckpt`'s files into `cache/blobs` and leave a snapshot directory of
+    relative symlinks to them, as a Hugging Face cache does."""
+    blobs = cache / "blobs"
+    blobs.mkdir(parents=True)
+    snapshot = cache / "snapshots" / "rev"
+    for i, path in enumerate(sorted(p for p in ckpt.rglob("*") if p.is_file())):
+        rel = path.relative_to(ckpt)
+        blob = blobs / f"h{i}"
+        path.rename(blob)
+        link = snapshot / rel
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(os.path.relpath(blob, link.parent))
+    return snapshot
+
+
+def test_merge_from_a_hub_cache_snapshot(checkpoints, tmp_path):
+    """A snapshot of relative symlinks: weights are hard-linked to the blobs,
+    the other files copied, and `out` holds no symlink."""
+    base, src, out, other, fp8 = checkpoints
+    (base / "chat_template.jinja").write_text("template")
+    (base / "processor").mkdir()
+    (base / "processor" / "preprocessor_config.json").write_text('{"p": 1}')
+    snapshot = _as_hub_snapshot(base, tmp_path / "hub")
+    assert os.path.islink(snapshot / "c.safetensors")
+    tool.merge(str(snapshot), str(src), str(out))
+    for path in out.rglob("*"):
+        assert not path.is_symlink(), path
+    # every output file opens
+    tensors = _load(out)
+    assert set(tensors) == set(SHARDS) | {SCALE} | set(other)
+    for name, value in other.items():
+        assert torch.equal(tensors[name], value)
+    for name, rows in zip(SHARDS, fp8):
+        assert torch.equal(tensors[name].view(torch.uint8), rows.view(torch.uint8))
+    files = {p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_file()}
+    for rel in files - {tool.INDEX, "config.json"}:
+        if not rel.endswith(".safetensors"):
+            assert (out / rel).read_bytes() == (snapshot / rel).read_bytes(), rel
+    assert json.loads((out / "config.json").read_text())["ple_embedding_dtype"] == (
+        "float8_e4m3fn"
     )
+    assert os.path.samefile(
+        out / "c.safetensors", os.path.realpath(snapshot / "c.safetensors")
+    )
+    # a copied file edited in `out` leaves the base (and its blob) as it was
+    for rel in ("chat_template.jinja", "processor/preprocessor_config.json"):
+        assert not os.path.samefile(out / rel, snapshot / rel)
+    (out / "chat_template.jinja").write_text("edited")
+    assert (snapshot / "chat_template.jinja").read_text() == "template"
 
 
-@pytest.mark.parametrize("out_exists", [False, True])
-def test_a_failed_write_with_a_nested_base_removes_its_subdirectories(
-    checkpoints, tmp_path, monkeypatch, out_exists
-):
-    """`out` gets subdirectories (a linked file, a rewritten one) before the
-    write fails; they go too, so a retry finds `out` new or empty."""
-    _, src, out, other, _ = checkpoints
-    base = tmp_path / "nested"
-    _nested_base(base, other)
-    if out_exists:
-        out.mkdir()
-    import safetensors.torch
-
-    real = safetensors.torch.save_file
-    calls = []
-
-    def disk_full(tensors, path, metadata=None):
-        calls.append(path)
-        if len(calls) == 2:
-            raise OSError("No space left on device")
-        real(tensors, path, metadata=metadata)
-
-    monkeypatch.setattr(safetensors.torch, "save_file", disk_full)
-    with pytest.raises(OSError, match="No space left"):
-        tool.merge(str(base), str(src), str(out))
-    # the subdirectories existed when the write failed
-    assert os.path.basename(os.path.dirname(calls[0])) == "w"
-    assert out.exists() == out_exists and not (out_exists and os.listdir(out))
-    monkeypatch.setattr(safetensors.torch, "save_file", real)
-    tool.merge(str(base), str(src), str(out))
-    assert _load(out)["mtp.fc.weight"].equal(other["mtp.fc.weight"])
-
-
-def test_merge_keeps_subdirectory_paths(checkpoints, tmp_path):
-    """Index entries and extra files under subdirectories keep their
-    relative paths in the output."""
-    _, _, out, other, fp8 = checkpoints
-    base = tmp_path / "nested"
-    _nested_base(base, other)
+def test_merge_copies_extra_files_in_subdirectories(checkpoints, tmp_path):
+    """Non-weight files under subdirectories keep their relative paths (hidden
+    directories are skipped); an --fp8-source may index nested files."""
+    base, _, out, other, fp8 = checkpoints
     (base / "processor").mkdir()
     (base / "processor" / "config.json").write_text('{"p": 1}')
     (base / ".cache").mkdir()
@@ -445,16 +442,81 @@ def test_merge_keeps_subdirectory_paths(checkpoints, tmp_path):
         {},
     )
     tool.merge(str(base), str(src), str(out))
-    tensors = _load(out)
-    assert set(tensors) == set(SHARDS) | {SCALE} | set(other)
-    weight_map = json.loads((out / tool.INDEX).read_text())["weight_map"]
-    assert weight_map["mtp.fc.weight"] == "mtp/c.safetensors"
-    assert weight_map["model.language_model.layers.1.mlp.weight"] == (
-        "w/a-nople.safetensors"
-    )
-    assert os.path.samefile(out / "mtp/c.safetensors", base / "mtp/c.safetensors")
+    assert set(_load(out)) == set(SHARDS) | {SCALE} | set(other)
     assert (out / "processor" / "config.json").read_text() == '{"p": 1}'
+    assert not os.path.samefile(
+        out / "processor/config.json", base / "processor/config.json"
+    )
     assert not (out / ".cache").exists()
+
+
+def test_merge_refuses_base_weights_in_a_subdirectory(checkpoints):
+    """ATOM loads only top-level *.safetensors; a nested --base entry would
+    leave its tensors uninitialized, so it is refused before writing."""
+    base, src, out, _, _ = checkpoints
+    (base / "mtp").mkdir()
+    (base / "c.safetensors").rename(base / "mtp" / "c.safetensors")
+    index = json.loads((base / tool.INDEX).read_text())
+    index["weight_map"]["mtp.fc.weight"] = "mtp/c.safetensors"
+    (base / tool.INDEX).write_text(json.dumps(index))
+    with pytest.raises(ValueError, match="in a subdirectory"):
+        tool.merge(str(base), str(src), str(out))
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(
+    "config, error, match",
+    [
+        (None, ValueError, "no config.json"),
+        ("[1]", TypeError, "expected a JSON object"),
+        ("{", ValueError, "Expecting"),
+    ],
+)
+def test_merge_refuses_a_base_config_that_is_not_an_object(
+    checkpoints, monkeypatch, config, error, match
+):
+    """Read and checked before `out` is created, not after the table is
+    written."""
+    base, src, out, _, _ = checkpoints
+    import safetensors.torch
+
+    def no_write(*args, **kwargs):
+        raise AssertionError("wrote a file before refusing")
+
+    monkeypatch.setattr(safetensors.torch, "save_file", no_write)
+    if config is None:
+        (base / "config.json").unlink()
+    else:
+        (base / "config.json").write_text(config)
+    with pytest.raises(error, match=match):
+        tool.merge(str(base), str(src), str(out))
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("out_exists", [False, True])
+def test_a_failed_copy_removes_subdirectories(checkpoints, monkeypatch, out_exists):
+    """`out` has a subdirectory for an extra file when the copy fails; it
+    goes too, so a retry finds `out` new or empty."""
+    base, src, out, _, _ = checkpoints
+    (base / "processor").mkdir()
+    (base / "processor" / "config.json").write_text('{"p": 1}')
+    if out_exists:
+        out.mkdir()
+    real = tool.shutil.copy2
+
+    def disk_full(src_path, dst_path):
+        if "processor" in str(dst_path):
+            assert os.path.isdir(os.path.dirname(dst_path))
+            raise OSError("No space left on device")
+        return real(src_path, dst_path)
+
+    monkeypatch.setattr(tool.shutil, "copy2", disk_full)
+    with pytest.raises(OSError, match="No space left"):
+        tool.merge(str(base), str(src), str(out))
+    assert out.exists() == out_exists and not (out_exists and os.listdir(out))
+    monkeypatch.setattr(tool.shutil, "copy2", real)
+    tool.merge(str(base), str(src), str(out))
+    assert (out / "processor" / "config.json").exists()
 
 
 def test_merge_into_a_subdirectory_of_the_base_does_not_copy_itself(checkpoints):
