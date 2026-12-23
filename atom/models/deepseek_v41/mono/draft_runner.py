@@ -44,9 +44,17 @@ from atom.models.deepseek_v41.mono.step_meta import write_draft_step_meta
 from atom.models.deepseek_v41.mono.weights import bind_layer, refuse_unsorted_experts
 from atom.mono.runtime.aux_taps import AuxTaps
 from atom.mono.runtime.consensus import MonoUnsupported
+from atom.spec_decode.draft_q_staging import race_takes_block
 from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
+
+
+#: The race head stores each position's logits at an int32 word offset of the
+#: race store (``draft_head.logits_put``, a buffer store): a store of more
+#: words than this (race rows x the vocab shard, its byte offsets past 2 GiB)
+#: races on race_sample's int64 path instead (``race_head``).
+RACE_LOGITS_WORDS = 2**31 // 4
 
 
 class DraftMonoRunner(V41MonoDecodeRunner):
@@ -126,7 +134,7 @@ class DraftMonoRunner(V41MonoDecodeRunner):
             return
         if keys:
             logger.warning("V4.1 mono draft head off: %s", why)
-        self.plan = replace(self.plan, draft_head_keys=())
+        self.plan = replace(self.plan, draft_head_keys=(), draft_race_keys=())
 
     def _head_refusal(self, draft, keys) -> str | None:
         """Why the loaded ``draft`` is not what the head builds ``keys`` are
@@ -154,6 +162,9 @@ class DraftMonoRunner(V41MonoDecodeRunner):
             return (
                 f"confidence projection {tuple(cw.shape)}, bias {proj.bias is not None}"
             )
+        if self.plan.draft_race_keys and w2.shape[0] != w.shape[0] * self.plan.tp:
+            # the race's noise counter numbers the whole vocab's ids
+            return f"Markov table of {w2.shape[0]} rows, not the shards' vocab"
         loaded = (w.shape[0], w.shape[1], w1.shape[1], float(norm.eps), True)
         if any(
             (k.vocab, k.hidden, k.rank_r, k.eps, k.confidence) != loaded for k in keys
@@ -197,16 +208,18 @@ class DraftMonoRunner(V41MonoDecodeRunner):
             "comb": p(comb), "pre": p(pre), "norm_w": p(norm.weight),
             "hidden": p(self.head_hidden),
             "cw": p(cw), "conf": p(self.head_conf),
-            "tl": 0,
+            "tl": 0, **{name: 0 for name in dh.RACE_ARGS},
         }  # fmt: skip
 
     def _with_optional_keys(self, plan: build_plan.StepPlan) -> build_plan.StepPlan:
         """The target's, and without the draft head's builds where some rank
         did not keep it (``heads``); where kept, held to the build gate with
         its step's others (refused, the step takes the original path)."""
+        kept = self.heads is not None
         return replace(
             super()._with_optional_keys(plan),
-            draft_head_keys=plan.draft_head_keys if self.heads is not None else (),
+            draft_head_keys=plan.draft_head_keys if kept else (),
+            draft_race_keys=plan.draft_race_keys if kept else (),
         )
 
     def weight_pointers(self) -> dict[str, torch.Tensor]:
@@ -215,6 +228,46 @@ class DraftMonoRunner(V41MonoDecodeRunner):
             # the draft head's weights by name (``_bind_head``)
             out.update(self.head_weights)
         return out
+
+    def race_head(self, anchor_ids, sampling):
+        """``head`` with the block raced (``DraftHeadBuild.race``): the ids
+        drawn from ``sampling``'s (``DraftSampling``) temperatures and seed,
+        each position's logits and (M, log Z) at its race rows and its
+        one-entry q row written into its race store and q store as
+        ``race_sample.race_sample_block`` does. None where no race build
+        serves the step or the race does not take the block (past
+        ``race_rows``, or a race store past ``RACE_LOGITS_WORDS``): the
+        caller takes the model's."""
+        race = sampling.race
+        requests = anchor_ids.numel()
+        rows = requests * self.width
+        key = self.plan.draft_race_key(rows)
+        if (
+            key is None
+            or race is None
+            # the decision the staging takes (`race_takes_block`)
+            or not race_takes_block(requests, race.race_rows)
+            or anchor_ids.dtype != torch.int32
+            or race.store.logits.numel() > RACE_LOGITS_WORDS
+        ):
+            return None
+        q_ids, q_probs, q_meta = sampling.q_store
+        p = torch.Tensor.data_ptr
+        race_args = {
+            "temps": p(sampling.temperatures),
+            "seed": p(sampling.seed),
+            "qbase": p(sampling.q_row_base),
+            "qids": p(q_ids),
+            "qprobs": p(q_probs),
+            "qmeta": p(q_meta),
+            "race_base": p(race.row_base),
+            "row_stats": p(race.store.row_stats),
+            "race_logits": p(race.store.logits),
+            # ``DSparkMarkovHead.sample_block``'s noise counter stride
+            "nstride": sampling.q_row_base.shape[0] * key.vocab * key.tp,
+            "qstride": q_ids.stride(0),
+        }
+        return self._launch_head(anchor_ids, key, race_args)
 
     def head(self, anchor_ids):
         """After ``backbone``: the block's ids [B, width], each position's
@@ -228,8 +281,13 @@ class DraftMonoRunner(V41MonoDecodeRunner):
         key = self.plan.draft_head_key(rows)
         if key is None or anchor_ids.dtype != torch.int32:
             return None
+        return self._launch_head(anchor_ids, key, {})
+
+    def _launch_head(self, anchor_ids, key, extra):
+        requests = anchor_ids.numel()
+        rows = requests * self.width
         launcher = self.kernels[rows][key]
-        args = dict(self.head_args)
+        args = dict(self.head_args, **extra)
         args["anchor"] = anchor_ids.data_ptr()
         peers = self.peers.kernel_args()
         args["sym"], args["peers"], args["rank"] = (

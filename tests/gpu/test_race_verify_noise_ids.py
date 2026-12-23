@@ -62,8 +62,10 @@ def _draw(
         coins = _accept_coins(step, stream, offs)
         tl.store(coins_ptr + request * NUM_IDS + offs, coins)
         if request == 0:
-            # the drafts' noise as `race_sample` draws it: `tl.randint` at
-            # the int64 offset (here position 0, row 0: the global id)
+            # the drafts' noise word: Triton's Philox at the drafts' key
+            # (step, 0) and counter (the int64 offset's words, 0, 0), as
+            # `race_sample._race_noise` keys it (here position 0, row 0: the
+            # global id)
             draft = tl.randint(step, (gid_base + offs).to(tl.int64))
             tl.store(draft_ptr + offs, draft.to(tl.int32, bitcast=True))
 
@@ -107,8 +109,8 @@ def test_coins_races_and_draft_noise_draw_apart():
     the key. Stream id 0 on TP rank 0 (gid 0 up): the coin at position p and
     the residual word at slot p, gid 0 share the counter (0, p, 0, 0); the
     residual words at slot 0 share (gid, 0, 0, 0) with the drafts' noise at
-    offset gid (key (step, 0), Triton's `tl.randint` as the race draft
-    calls it)."""
+    offset gid (key (step, 0), the Philox word `race_sample._race_noise`
+    draws)."""
     step = 7
     coins, noise, draft = _draws([0], step=step, gid_base=0, with_draft=True)
     coin_words = philox_word(step, ACCEPT_PURPOSE, 0, np.arange(NUM_IDS), 0)

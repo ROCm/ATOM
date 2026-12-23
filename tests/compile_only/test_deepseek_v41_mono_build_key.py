@@ -85,7 +85,8 @@ BUILDS = {
         {"requests": 2, "positions": 4, "vocab": 1024, "hidden": 2048,
          "rank_r": 128, "tp": 2, "prefetch": 8, "from_state": True,
          "gather_cols": True, "layer_pushes": True, "eps": 1e-5,
-         "confidence": True, "timeline": True, "ep": 2, "moe_tp": 2},
+         "confidence": True, "timeline": True, "ep": 2, "moe_tp": 2,
+         "race": True, "greedy_eps": 1e-5},
     ),
     "dc": (
         dc.build_draft_ctx, dc.ABI,
@@ -182,6 +183,9 @@ def test_one_field_changed_is_a_new_binary(cache, base_entries, build, name):
     if (build, name) == ("k1", "normed_out"):
         # an indexer layer's normed rows (``AttnPreBuild.normed_out``)
         base = dataclasses.replace(base, feeds_index=True)
+    if (build, name) == ("dh", "greedy_eps"):
+        # the greedy cut is the race's (`DraftHeadBuild.race`)
+        base = dataclasses.replace(base, race=True)
     if (build, name) == ("k1", "embed_in"):
         # layer 0 reads the embedding: it owes no post to fold
         base = dataclasses.replace(base, fold=False)
@@ -216,3 +220,33 @@ def test_moe_symbol_names_its_parallel_program(fields, tag):
     """A standalone K2b's symbol tells apart the programs its key does: the MoE
     TP under DP attention (``dtp``) is not the TP attention's (``tp``)."""
     assert MoeBuild(tokens=6, **fields).parallel == tag
+
+
+def test_a_head_task_is_one_race_tile():
+    """One task of the race head (one block) is one `race_sample` tile, where
+    the head draws `race_sample`'s ids bit for bit."""
+    from atom.model_ops.dspark_markov_stage1 import BLOCK_V
+
+    assert dh.VT == BLOCK_V
+
+
+def test_a_race_head_build_is_refused_where_it_cannot_race():
+    """A race build races one `race_sample` tile a task and sits outside DP
+    attention's layout: a shard of two VT blocks a task (DSv4.1 at TP2) and a
+    DP attention key are refused; the same keys without the race are not
+    refused for it."""
+    common = {"requests": 4, "positions": 5, "hidden": 4096, "rank_r": 256}
+    two_blocks = dict(vocab=64640, tp=2, **common)
+    dp_attention = dict(vocab=16160, tp=1, moe_tp=2, **common)
+    race_tp8 = dh.DraftHeadBuild(vocab=16160, tp=8, race=True, **common)
+    assert race_tp8.blocks == 1 and race_tp8.refusal() is None
+    key = dh.DraftHeadBuild(race=True, **two_blocks)
+    assert key.blocks == 2
+    assert (
+        key.refusal() == "race: a task one race tile (race_sample's BLOCK_V = VT ids)"
+    )
+    assert dh.DraftHeadBuild(**two_blocks).refusal() is None
+    key = dh.DraftHeadBuild(race=True, **dp_attention)
+    assert key.peer.dp_attention
+    assert key.refusal() == "race: its records' rest past every tagged region, not DP's"
+    assert dh.DraftHeadBuild(**dp_attention).refusal() is None

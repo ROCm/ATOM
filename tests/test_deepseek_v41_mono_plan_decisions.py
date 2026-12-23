@@ -43,6 +43,7 @@ def mods():
             kl=load("atom.models.deepseek_v41.mono.kernels.layer"),
             lr=load("atom.models.deepseek_v41.mono.kernels.layer_run"),
             eg=load("atom.models.deepseek_v41.mono.kernels.engram"),
+            pl=load("atom.models.deepseek_v41.mono.kernels.peer_layout"),
             contract=load("atom.models.deepseek_v41.mono.contract"),
             runner=load("atom.models.deepseek_v41.mono.runner"),
             fp4_mfma=load("atom.model_ops.deepseek_v41.index_plane").FP4_MFMA,
@@ -152,6 +153,93 @@ def test_the_draft_plan_builds_no_run(mods, s):
     assert any(mods.lr.runnable(b) for b in builds.values())
     assert all(draft.run_build(b) is None for b in builds.values())
     assert not any(isinstance(k, mods.lr.RunBuild) for k in draft.kernels(s))
+
+
+@pytest.mark.parametrize("tp", [8, 4])
+def test_a_lossless_off_draft_plan_holds_no_race_head_build(mods, monkeypatch, tp):
+    """``build_plan._draft_race_keys``: ``ATOM_SPEC_LOSSLESS_RACE`` and ``ATOM_SPEC_LOSSLESS_RACE_HEAD`` default on,
+    so with ``ATOM_SPEC_LOSSLESS_SAMPLING`` unset (its default, lossless off) only that switch keeps the race builds
+    out of the draft plan: none is planned or compiled, and the draft head keeps its greedy builds alone.
+    """
+    for name in (
+        "ATOM_SPEC_LOSSLESS_SAMPLING",
+        "ATOM_SPEC_LOSSLESS_RACE",
+        "ATOM_SPEC_LOSSLESS_RACE_HEAD",
+        "ATOM_SPEC_LOSSLESS_RACE_MAX_BS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    draft = _plan(mods, tp, draft=True)
+    assert draft.draft_head_keys and not draft.draft_race_keys
+    s = draft.draft_head_keys[0].requests * draft.block_rows
+    assert draft.draft_race_key(s) is None
+    assert not any(getattr(k, "race", False) for k in draft.kernels(s))
+    assert not draft.peer_key(s).race_head
+
+
+def _race_on(monkeypatch):
+    monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")
+    for name in (
+        "ATOM_SPEC_LOSSLESS_RACE",
+        "ATOM_SPEC_LOSSLESS_RACE_HEAD",
+        "ATOM_SPEC_LOSSLESS_RACE_MAX_BS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_only_a_race_draft_plan_lays_out_the_race_records(mods, monkeypatch, tp8):
+    """MTOPR / MRANKR (``peer_layout``) take bytes only in the layout of a plan holding race builds: the lossless
+    TP8 draft's. The target's layout and a lossless-off draft's keep them empty, every other region where it lies,
+    and MTOP / MRANK at two pairs a slot in all three."""
+    _race_on(monkeypatch)
+    race = _plan(mods, 8, draft=True)
+    assert race.draft_race_keys
+    s = race.draft_race_keys[0].requests * race.block_rows
+    assert race.draft_race_key(s) is not None
+    monkeypatch.delenv("ATOM_SPEC_LOSSLESS_SAMPLING")
+    off = _plan(mods, 8, draft=True)
+    assert not off.draft_race_keys
+    pl = mods.pl.peer_layout
+    race_layout = pl(race.peer_key(s))
+    assert race.peer_key(s).race_head
+    assert race_layout.bytes("mtopr") > 0 and race_layout.bytes("mrankr") > 0
+    for plan in (off, tp8):
+        pk = plan.peer_key(s)
+        assert not pk.race_head
+        layout = pl(pk)
+        assert layout.bytes("mtopr") == layout.bytes("mrankr") == 0
+    off_layout = pl(off.peer_key(s))
+    for name in ("mtop", "mrank"):
+        assert off_layout[name] == race_layout[name], name
+    assert race_layout.bytes("mtopr") == 2 * race_layout.bytes("mtop")
+
+
+@pytest.mark.parametrize(
+    "switch", ["ATOM_SPEC_LOSSLESS_RACE_HEAD", "ATOM_SPEC_LOSSLESS_RACE"]
+)
+def test_a_race_switch_off_keeps_race_builds_out_of_the_tp8_draft_plan(
+    mods, monkeypatch, switch
+):
+    """``build_plan._draft_race_keys``: with lossless sampling on at TP8, either kill switch at 0 plans no race
+    build, compiles none and lays out no race records; the draft head keeps its greedy builds.
+    """
+    _race_on(monkeypatch)
+    monkeypatch.setenv(switch, "0")
+    draft = _plan(mods, 8, draft=True)
+    assert draft.draft_head_keys and not draft.draft_race_keys
+    s = draft.draft_head_keys[0].requests * draft.block_rows
+    assert draft.draft_race_key(s) is None
+    assert not any(getattr(k, "race", False) for k in draft.kernels(s))
+    assert not draft.peer_key(s).race_head
+
+
+def test_a_tp4_draft_plan_holds_no_race_build(mods, monkeypatch):
+    """The race arms on a vocab shard of at most ``race_sample.RACE_REF_SHARD`` ids (TP8's): a TP4 lossless draft
+    plan holds no race build and lays out no race records."""
+    _race_on(monkeypatch)
+    draft = _plan(mods, 4, draft=True)
+    assert draft.draft_head_keys and not draft.draft_race_keys
+    s = draft.draft_head_keys[0].requests * draft.block_rows
+    assert not draft.peer_key(s).race_head
 
 
 # -- kernels and scratch ------------------------------------------------------------------------------------------

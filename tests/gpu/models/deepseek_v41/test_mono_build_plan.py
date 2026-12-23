@@ -25,6 +25,7 @@ from atom.models.deepseek_v41.mono.kernels import draft_ctx as dc
 from atom.models.deepseek_v41.mono.kernels import engram as eg
 from atom.models.deepseek_v41.mono.kernels import moe as k2b
 from atom.mono.lm_head import kernel as lk
+from atom.sampling_params import SAMPLER_EPS
 
 # DeepSeek-V4.1-Flash's config.json, committed with the V4.1 test fixtures.
 FLASH_CONFIG_DIR = Path(__file__).parents[3] / "models" / "deepseek_v41" / "fixtures"
@@ -156,6 +157,71 @@ def test_the_draft_last_stage_collapses_out_where_listed(flash_config, deploy):
     )
 
 
+def test_the_race_head_builds_are_the_heads_raced(flash_config, monkeypatch):
+    """Under the lossless race (``ATOM_SPEC_LOSSLESS_SAMPLING`` and
+    ``ATOM_SPEC_LOSSLESS_RACE``) the draft head's race builds are its head
+    builds up to the race's batch with ``race`` set, each in its step's
+    kernels; ``ATOM_SPEC_LOSSLESS_RACE_HEAD=0`` or no race: none."""
+    deploy = bp.Deploy(tp=8, kv_fp8=True, embed_peer=True)
+    monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")
+    monkeypatch.setenv("ATOM_SPEC_LOSSLESS_RACE", "1")
+    monkeypatch.setenv("ATOM_SPEC_LOSSLESS_RACE_MAX_BS", "4")
+    plan = bp.of_draft_config(flash_config, deploy)
+    want = [
+        replace(key, race=True, greedy_eps=SAMPLER_EPS)
+        for key in plan.draft_head_keys
+        if key.requests <= 4
+    ]
+    assert list(plan.draft_race_keys) == want and want
+    for key in want:
+        s = key.requests * plan.block_rows
+        assert plan.draft_race_key(s) == key and key in plan.kernels(s)
+    assert plan.draft_race_key(5 * plan.block_rows) is None
+    monkeypatch.setenv("ATOM_SPEC_LOSSLESS_RACE_HEAD", "0")
+    assert not bp.of_draft_config(flash_config, deploy).draft_race_keys
+    monkeypatch.delenv("ATOM_SPEC_LOSSLESS_RACE_HEAD")
+    monkeypatch.setenv("ATOM_SPEC_LOSSLESS_RACE", "0")
+    assert not bp.of_draft_config(flash_config, deploy).draft_race_keys
+    # both default on: unset, the race head builds are planned
+    monkeypatch.delenv("ATOM_SPEC_LOSSLESS_RACE")
+    assert list(bp.of_draft_config(flash_config, deploy).draft_race_keys) == want
+
+
+@pytest.mark.parametrize("tp", [8, 4, 2])
+def test_the_race_head_builds_stop_at_the_shards_race_bound(
+    flash_config, monkeypatch, tp
+):
+    """Unset, ``ATOM_SPEC_LOSSLESS_RACE_MAX_BS`` is the race work's bound
+    (`race_sample.race_max_rows`, 16 rows): no race head build past it; and
+    none at all on a shard the race does not arm on (past
+    `race_sample.RACE_REF_SHARD` ids: TP4 and TP2)."""
+    rows = 16
+    monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")
+    monkeypatch.delenv("ATOM_SPEC_LOSSLESS_RACE", raising=False)
+    monkeypatch.delenv("ATOM_SPEC_LOSSLESS_RACE_MAX_BS", raising=False)
+    from atom.model_ops.spec_sampling.draft.race_sample import (
+        RACE_REF_SHARD,
+        race_max_rows,
+    )
+
+    plan = bp.of_draft_config(
+        flash_config, bp.Deploy(tp=tp, kv_fp8=True, embed_peer=True)
+    )
+    assert plan.draft_head_keys
+    assert race_max_rows() == rows
+    if plan.draft_head_keys[0].vocab > RACE_REF_SHARD:
+        assert tp < 8 and plan.draft_race_keys == ()
+        return
+    raced = [
+        replace(key, race=True, greedy_eps=SAMPLER_EPS)
+        for key in plan.draft_head_keys
+        if key.requests <= rows
+    ]
+    assert list(plan.draft_race_keys) == [k for k in raced if k.refusal() is None]
+    assert plan.draft_race_keys
+    assert max(key.requests for key in plan.draft_race_keys) <= rows
+
+
 def test_no_draft_head_no_collapse_out(flash_config):
     """Without the draft head's build at a request count (a runner that did
     not keep the head, ``DraftMonoRunner._keep_planned_head``) no step's last
@@ -275,7 +341,7 @@ def test_a_steps_kernels_are_every_build_its_forward_launches(flash_config, depl
         want |= {plan.compress_key(s, ratio) for ratio, _ in plan.compress_eps}
         side = (
             plan.lm_head_key(s), plan.engram_key(s), plan.engram_gate_key(s),
-            plan.draft_ctx_key(s), plan.draft_head_key(s),
+            plan.draft_ctx_key(s), plan.draft_head_key(s), plan.draft_race_key(s),
         )  # fmt: skip
         want |= {key for key in side if key is not None}
         for shape, key, post in zip(
@@ -404,5 +470,8 @@ def test_the_contract_checks_every_deployed_width(flash_config):
     } <= checks  # fmt: skip
     readers = {check: key for check, key in jobs if isinstance(key, tuple)}
     assert all(len(key) == 2 for key in readers.values())
+    # the head's race builds too, whatever this process's environment arms
+    heads = [key[0] for check, key in jobs if check is contract.check_draft_head]
+    assert any(head.race for head in heads) and not all(head.race for head in heads)
     with pytest.raises(RuntimeError, match="runs no width"):
         contract.deployed_jobs(flash_config, [64])
