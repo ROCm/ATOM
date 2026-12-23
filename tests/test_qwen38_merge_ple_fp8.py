@@ -152,6 +152,13 @@ def test_merge_refuses_a_non_empty_output_directory(checkpoints):
         tool.merge(str(base), str(src), str(out))
     with pytest.raises(ValueError, match="must be new or empty"):
         tool.merge(str(base), str(src), str(base))
+    # refused before the inputs are read: a source the preflight would refuse
+    # does not get that far
+    index = json.loads((src / tool.INDEX).read_text())
+    index["weight_map"].pop(SHARDS[2])
+    (src / tool.INDEX).write_text(json.dumps(index))
+    with pytest.raises(ValueError, match="must be new or empty"):
+        tool.merge(str(base), str(src), str(out))
     assert (out / "c.safetensors").read_text() == "stale"
 
 
