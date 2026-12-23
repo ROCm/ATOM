@@ -179,20 +179,6 @@ def sparse_attn_indexer(
         )
         positions = None if positions is None else positions[:live]
         slot_mapping = slot_mapping[:live]
-    # Room for the DCP prefill all-gather to land in place. It produces
-    # `world_size * ceil(N_q / world_size)` rows, up to `world_size - 1` more
-    # than there are prefill rows; giving the allocation that slack is what
-    # lets the gather write straight into this tensor instead of through a
-    # staging buffer. Those trailing rows are never read: the owned-slot filter
-    # (`triton_filter_and_convert_dcp_index_prefill`) sizes its grid from
-    # `num_tokens`, `sparse_kv_indptr`'s rows, not from this tensor.
-    _dcp_gather_slack = max(get_dcp_world_size() - 1, 0)
-    topk_indices = torch.empty(
-        hidden_states.shape[0] + _dcp_gather_slack,
-        topk_tokens,
-        dtype=torch.int32,
-        device=hidden_states.device,
-    )
     # Skip for dummy runs to avoid corrupting KV cache
     if forward_context.context.is_dummy_run:
         # dummy runner
@@ -390,6 +376,24 @@ def sparse_attn_indexer(
             cache_layout=indexer_module._index_cache_layout,
         )
         return
+    # Room for a prefill row split's all-gather to land in place (`RowSplit`:
+    # over DCP, or over TP for the FP4 prefill indexer without DCP). It
+    # produces `world * ceil(N_q / world)` rows (`IndexRows.out_rows`), up to
+    # `world - 1` more than there are prefill rows; giving the allocation that
+    # slack is what lets the gather write straight into this tensor instead of
+    # through a staging buffer. Those trailing rows are never read: the
+    # owned-slot filter (`triton_filter_and_convert_dcp_index_prefill`) sizes
+    # its grid from `num_tokens`, `sparse_kv_indptr`'s rows, and the dcp=1
+    # slot conversion reads the step's rows alone.
+    topk_indices = torch.empty(
+        max(
+            hidden_states.shape[0] + get_dcp_world_size() - 1,
+            attn_metadata.index_rows.out_rows,
+        ),
+        topk_tokens,
+        dtype=torch.int32,
+        device=hidden_states.device,
+    )
     # The None test first: it is the cheap answer on a step with no DCP.
     if (
         context.is_prefill

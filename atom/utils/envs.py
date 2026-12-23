@@ -809,7 +809,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the process (see atom/model_ops/sparse_indexer_chunk.py).
     # It also sizes the logits workspace (counted in the KV budget) to the larger
     # of the decode and prefill planes (packed FP8 prefill rows, or with an FP4
-    # index cache at DCP 1 a step's rows at max_model_len); a lower budget adds
+    # index cache at DCP 1 a step's rows at max_model_len, a TP rank's share of
+    # them under the TP row split); a lower budget adds
     # launches.
     "ATOM_SPARSE_INDEXER_LOGITS_BUDGET_MB": lambda: int(
         os.getenv("ATOM_SPARSE_INDEXER_LOGITS_BUDGET_MB", "2048")
@@ -1157,6 +1158,30 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # default; needs an aiter with ROCm/aiter#6954 under TP; where it arms,
     # ATOM_ENABLE_RELAXED_MTP is refused. See docs/model_ops_guide.md.
     "ATOM_SPEC_LOSSLESS_SAMPLING": lambda: _flag_env("ATOM_SPEC_LOSSLESS_SAMPLING"),
+    # Under ATOM_SPEC_LOSSLESS_SAMPLING, draft a small block by an exponential
+    # race over the whole vocab (q dense) and verify it from that dense q,
+    # instead of the top-n draft. On by default wherever it applies (gfx950,
+    # RACE_ARCHS; a draft that keeps its LM head TP-sharded over vocab shards
+    # of at most 16160 ids, i.e. DSv4.1 at TP8 -- TP4 and TP2 use the top-n
+    # draft; no confidence scheduler); "0" keeps the top-n draft. Read when
+    # the drafter binds its target (DSparkLossless.bind_target, after load). See race_sample.py.
+    "ATOM_SPEC_LOSSLESS_RACE": lambda: _flag_env("ATOM_SPEC_LOSSLESS_RACE", "1"),
+    # The most rows a block races under ATOM_SPEC_LOSSLESS_RACE; a larger block
+    # takes the top-n draft. Unset: race_sample.RACE_MAX_ROWS (16 rows,
+    # measured on DSv4.1's 16160-id vocab shard at TP8, the widest shard the
+    # race arms on); at least 1 (ATOM_SPEC_LOSSLESS_RACE=0 races nothing).
+    "ATOM_SPEC_LOSSLESS_RACE_MAX_BS": lambda: _optional_int_env(
+        "ATOM_SPEC_LOSSLESS_RACE_MAX_BS", min_value=1
+    ),
+    # Under ATOM_SPEC_LOSSLESS_RACE, the race's per-position records (an
+    # 8-word record a row) cross the TP ranks by aiter's custom all-gather
+    # wherever the TP group's communicator takes them, whatever
+    # ATOM_USE_CUSTOM_ALL_GATHER says (race_sample.race_custom_gather). On by
+    # default; "0" sends them through RCCL. Read when the drafter binds its
+    # target.
+    "ATOM_SPEC_LOSSLESS_RACE_CUSTOM_GATHER": lambda: _flag_env(
+        "ATOM_SPEC_LOSSLESS_RACE_CUSTOM_GATHER", "1"
+    ),
     # The most tokens a lossless TP draft position samples on every rank (the
     # replicated launch); unset: `REPLICATED_MAX_TOKENS` on gfx950, where it was
     # measured, 0 on any other GPU; 0: owner launches only.
@@ -1175,6 +1200,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # fall back to the sharded VocabParallelEmbedding.
     "ATOM_REPLICATE_VOCAB_EMBED": lambda: (
         os.getenv("ATOM_REPLICATE_VOCAB_EMBED", "1") == "1"
+    ),
+    # SGLang plugin: set to 1 to run the GDN prefill conv, SiLU, q/k/v split
+    # and q/k L2 norm in one aiter FlyDSL launch (flydsl_gdn_prefill_front) on
+    # eager extend batches. Read when each GDN layer is built.
+    "ATOM_ENABLE_GDN_PREFILL_FRONT": lambda: _flag_env(
+        "ATOM_ENABLE_GDN_PREFILL_FRONT", "0"
     ),
     "ATOM_ENABLE_GDN_DECODE_LOSSY_FAST": lambda: (
         os.getenv("ATOM_ENABLE_GDN_DECODE_LOSSY_FAST", "0").lower() == "1"
@@ -1646,6 +1677,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_IMAGE_URL_ALLOW_PRIVATE": lambda: (
         os.getenv("ATOM_IMAGE_URL_ALLOW_PRIVATE", "0").lower() == "1"
     ),
+    # Refuse chat sampling parameters outside the fixed contract
+    # (`serving_chat.FIXED_SAMPLING`) with a 400.
+    "ATOM_FIXED_SAMPLING_PARAMS": lambda: _flag_env("ATOM_FIXED_SAMPLING_PARAMS"),
     # --- Atomesh ---
     # Build atomesh when installing ATOM from source.
     "ATOM_MESH_BUILD": lambda: os.getenv("ATOM_MESH_BUILD", "0") == "1",
