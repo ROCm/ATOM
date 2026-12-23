@@ -3,8 +3,9 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """The DSpark draft head's race dispatch (`DSparkMarkovHead.sample_block`):
 which op a sampled block takes, on CPU tensors with the ops replaced. The
-head imports aiter at module load, so the test is in the compile-only
-suite."""
+test needs aiter, though no GPU: the top-n op it replaces
+(`dspark_markov_sample`) and the TP group it patches (`aiter.dist.parallel_state`)
+import it, so the test is in the compile-only suite."""
 
 import inspect
 import types
