@@ -153,6 +153,9 @@ def test_config_load_records_the_role_and_binds_the_store_region(monkeypatch, pr
     hf = PretrainedConfig(architectures=["Qwen3ForCausalLM"], num_hidden_layers=2)
     hf.model_type = "qwen3"
     monkeypatch.setattr(config_module, "get_hf_config", lambda *a, **kw: hf)
+    # No checkpoint and no AITER here (as tests/test_kv_cache_dtype_config.py).
+    monkeypatch.setattr(config_module, "get_generation_config", lambda _: None)
+    monkeypatch.setattr(config_module, "QuantizationConfig", lambda *a, **kw: None)
     store = {
         "kv_connector": "mooncake_store",
         "kv_role": "offload",
