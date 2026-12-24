@@ -97,10 +97,19 @@ def _decode_text_only_step() -> bool:
         return False
     ctx = get_forward_context()
     fwd = getattr(ctx, "context", None)
-    if fwd is not None and (
-        getattr(fwd, "is_prefill", False) or getattr(fwd, "is_draft", False)
-    ):
-        return False
+    if fwd is not None:
+        if getattr(fwd, "is_prefill", False) or getattr(fwd, "is_draft", False):
+            return False
+        mode = getattr(fwd, "forward_mode", None)
+        if mode is not None and (
+            bool(getattr(getattr(mode, "sync", None), "any_rank_has_prefill", False))
+            or (
+                getattr(mode, "use_cudagraph", None) is False
+                and not bool(getattr(ctx, "in_hipgraph", False))
+                and not torch.cuda.is_current_stream_capturing()
+            )
+        ):
+            return False
     meta = getattr(ctx, "attn_metadata", None)
     if meta is None:
         return False

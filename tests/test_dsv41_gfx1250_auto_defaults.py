@@ -47,7 +47,7 @@ def test_dep4_single_node_defaults_and_maxseq64_prefill_iod_gate(tmp_path):
     assert env_c128["ATOM_DSV41_ATTN_MONO"] == "1"
     assert env_c128["ATOM_DSV41_ATTN_SANDWICH_IOD"] == "1"
     assert env_c128["ATOM_DSV41_MOE_PRE_MONO"] == "1"
-    assert env_c128["ATOM_DP_LOGITS_PEER_EXCHANGE"] == "1"
+    assert "ATOM_DP_LOGITS_PEER_EXCHANGE" not in env_c128
     assert env_c128["ATOM_DP_LM_HEAD_MODE"] == "allgather"
     assert env_c128["ATOM_MORI_V2"] == "1"
     assert env_c128["MEGA_DISPATCH_WIRE"] == "fp4"
@@ -76,7 +76,7 @@ def test_dep4_single_node_defaults_and_maxseq64_prefill_iod_gate(tmp_path):
         num_speculative_tokens=5,
         environ={},
     )
-    assert env_c256["AITER_PREFILL_IOD"] == "1"
+    assert env_c256["AITER_PREFILL_IOD"] == "0"
     assert env_c256["ATOM_SHM_DP_COLLECTIVES"] == "1"
 
 

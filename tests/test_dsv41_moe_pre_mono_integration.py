@@ -74,6 +74,48 @@ class TestDsv41MoePreMonoIntegration(unittest.TestCase):
         ):
             self.assertFalse(_decode_text_only_step())
 
+        # Mixed DP step where a peer rank runs prefill -> False (prevents eager 256-WG JOIN hang)
+        ctx_mixed = SimpleNamespace(
+            context=SimpleNamespace(
+                is_prefill=False,
+                is_draft=False,
+                forward_mode=SimpleNamespace(
+                    use_cudagraph=False,
+                    sync=SimpleNamespace(any_rank_has_prefill=True),
+                ),
+            ),
+            attn_metadata=SimpleNamespace(
+                image_mask=None, queries=None, step=SimpleNamespace(decode=True)
+            ),
+        )
+        with patch(
+            "atom.models.deepseek_v41.moe.get_forward_context", return_value=ctx_mixed
+        ):
+            self.assertFalse(_decode_text_only_step())
+
+        # Eager serving step outside CUDA graph capture -> False
+        ctx_eager = SimpleNamespace(
+            context=SimpleNamespace(
+                is_prefill=False,
+                is_draft=False,
+                forward_mode=SimpleNamespace(
+                    use_cudagraph=False,
+                    sync=SimpleNamespace(any_rank_has_prefill=False),
+                ),
+            ),
+            attn_metadata=SimpleNamespace(
+                image_mask=None, queries=None, step=SimpleNamespace(decode=True)
+            ),
+        )
+        with (
+            patch(
+                "atom.models.deepseek_v41.moe.get_forward_context",
+                return_value=ctx_eager,
+            ),
+            patch("torch.cuda.is_current_stream_capturing", return_value=False),
+        ):
+            self.assertFalse(_decode_text_only_step())
+
 
 if __name__ == "__main__":
     unittest.main()

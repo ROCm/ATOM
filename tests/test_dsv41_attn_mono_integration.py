@@ -191,6 +191,23 @@ class TestDSV41AttnMonoGuards(unittest.TestCase):
             self.assertIs(res, sentinel6)
             m7.assert_called_once()
 
+            # Mixed DP step (peer rank prefill) or eager serving step skips 256-WG persistent `.co`
+            ctx6.context.forward_mode = SimpleNamespace(
+                use_cudagraph=False,
+                sync=SimpleNamespace(any_rank_has_prefill=True),
+            )
+            self.assertIsNone(
+                obj6._try_decode_attn_mono(h6, scl6, c6, st6, r6, None, fp8_6)
+            )
+            ctx6.context.forward_mode = SimpleNamespace(
+                use_cudagraph=False,
+                sync=SimpleNamespace(any_rank_has_prefill=False),
+            )
+            with patch("torch.cuda.is_current_stream_capturing", return_value=False):
+                self.assertIsNone(
+                    obj6._try_decode_attn_mono(h6, scl6, c6, st6, r6, None, fp8_6)
+                )
+
         # 2. At rows = 144, default policy skips 7-op, runs 3-op `qkv_q_iod` -> native `_attend_fused_a8w4` -> 2-op `wo_ab_iod`!
         rows = 144
         obj144, h144, fp8_144, scl144, c144, st144, r144, ctx144 = self._build_env(

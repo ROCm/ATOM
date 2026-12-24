@@ -151,6 +151,23 @@ def _tr_hybrid_configured(ctx=None) -> bool:
     return False
 
 
+def _disallows_decode_mono_context(ctx) -> bool:
+    fwd = getattr(ctx, "context", None)
+    if fwd is None:
+        return False
+    if getattr(fwd, "is_prefill", False) or getattr(fwd, "is_draft", False):
+        return True
+    mode = getattr(fwd, "forward_mode", None)
+    return mode is not None and (
+        bool(getattr(getattr(mode, "sync", None), "any_rank_has_prefill", False))
+        or (
+            getattr(mode, "use_cudagraph", None) is False
+            and not bool(getattr(ctx, "in_hipgraph", False))
+            and not torch.cuda.is_current_stream_capturing()
+        )
+    )
+
+
 def _try_decode_qkv_q_mono_for(
     layer, hidden, hidden_scale, cache, step, rope, queries, hidden_fp8
 ):
@@ -195,10 +212,7 @@ def _try_decode_qkv_q_mono_for(
     ctx = forward_context.get_forward_context()
     if _tr_hybrid_configured(ctx):
         return None
-    fwd = getattr(ctx, "context", None)
-    if fwd is not None and (
-        getattr(fwd, "is_prefill", False) or getattr(fwd, "is_draft", False)
-    ):
+    if _disallows_decode_mono_context(ctx):
         return None
     meta = getattr(ctx, "attn_metadata", None)
     if meta is not None and getattr(meta, "image_mask", None) is not None:
@@ -309,10 +323,7 @@ def _try_decode_wo_ab_mono_for(layer, x_fp8, x_scale, leading_shape, dtype):
     ctx = forward_context.get_forward_context()
     if _tr_hybrid_configured(ctx):
         return None
-    fwd = getattr(ctx, "context", None)
-    if fwd is not None and (
-        getattr(fwd, "is_prefill", False) or getattr(fwd, "is_draft", False)
-    ):
+    if _disallows_decode_mono_context(ctx):
         return None
     meta = getattr(ctx, "attn_metadata", None)
     if (
@@ -385,10 +396,7 @@ def _try_decode_attn_mono_for(
     ctx = forward_context.get_forward_context()
     if _tr_hybrid_configured(ctx):
         return None
-    fwd = getattr(ctx, "context", None)
-    if fwd is not None and (
-        getattr(fwd, "is_prefill", False) or getattr(fwd, "is_draft", False)
-    ):
+    if _disallows_decode_mono_context(ctx):
         return None
     meta = getattr(ctx, "attn_metadata", None)
     if meta is not None and getattr(meta, "image_mask", None) is not None:
