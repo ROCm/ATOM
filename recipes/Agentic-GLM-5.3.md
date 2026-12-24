@@ -1,13 +1,13 @@
 # GLM-5.3 AgentX Recipe on MI355X
 
 This recipe runs the SemiAnalysis/Weka AgentX replay workload against
-GLM-5.3 (MXFP4 experts, FP8 attention) with ATOM on MI355X at nine concurrency
+GLM-5.3 (MXFP4 experts, FP8 attention) with ATOM on MI355X at ten concurrency
 points in three deployments:
 
 | Points | Deployment | GPUs per instance | Status |
 |---|---|---:|---|
 | C1, C2 | single node, TP8, ATOM + plugin_poc | 8 | measured, one hour on each of three nodes |
-| C4, C6, C8, C12 | single node, TP4 (a node holds two instances), ATOM alone with its own GLM mono decode | 4 | C8 measured (one hour, one node); C4, C6 and C12 to be measured |
+| C4, C6, C8, C12, C16 | single node, TP4 (a node holds two instances), ATOM alone; its own GLM mono decode at C4 to C12, decode context parallel 4 (DCP4) at C16 | 4 | C8 measured (one hour, one node); C16 screened (900 s); C4, C6, C12 and the C16 hour to be measured |
 | C24 | prefill/decode disaggregated (P/D), 1P3D | 16 | to be measured |
 | C56, C112 | P/D, 1P1D on one node | 8 | to be measured |
 
@@ -44,6 +44,7 @@ Common to every point:
 | C1 | plugin_poc GLM mono decode for every layer of one request (MoE, the dense layers 0-2 and the MTP draft layer; block-FP8 attention read as stored), the indexer refresh in one prologue launch, AITER's long-row top-k provider for the DSA indexer's decode top-k | `recipes/glm53/tp8-c1-densemono-prologue-topklong` | `1` |
 | C2 | the same mono decode and prologue for steps of one or two requests, with AITER's adaptive top-k; steps with more requests run ATOM's own decode | `recipes/glm53/tp8-c2-densemono-prologue` | `1` |
 | C4, C6, C8, C12 | ATOM's own GLM mono decode (TP4, steps of one or two requests); larger steps run ATOM's decode | none (`ATOM_EXTENSIONS` unset) | `1` |
+| C16 | ATOM's decode with DCP4; mono is off (it does not serve DCP) | none | `0` |
 | C24, C56, C112 | ATOM's decode; mono is off, as in the GLM-5.2 P/D configuration | none | `0` |
 
 plugin_poc is an out-of-tree package that ATOM loads through its extension
@@ -112,24 +113,27 @@ python3 -m core.host.plugin_recipe "${PLUGIN_DIR}/recipes/glm53/tp8-c2-densemono
 The TP4 points do not load plugin_poc: with `ATOM_EXTENSIONS` unset, ATOM
 runs alone even when the package is installed.
 
-## 2. Single Node: Start the Server (C1 to C12)
+## 2. Single Node: Start the Server (C1 to C16)
 
 Start a fresh server for each concurrency point.
 
-| Concurrency | Parallelism | plugin_poc recipe | `--max-num-seqs` | `--cudagraph-capture-sizes` |
-|---|---|---|---:|---|
-| C1 | TP8 | `tp8-c1-densemono-prologue-topklong` | 1 | `[1]` |
-| C2 | TP8 | `tp8-c2-densemono-prologue` | 4 | `[1,2,4]` |
-| C4 | TP4 | none | 8 | `[1,2,4,8]` |
-| C6 | TP4 | none | 12 | `[1,2,4,8,12]` |
-| C8 | TP4 | none | 16 | `[1,2,4,8,12,16]` |
-| C12 | TP4 | none | 24 | `[1,2,4,8,12,16,20,24]` |
+| Concurrency | Parallelism | plugin_poc recipe | Mono | `--max-num-seqs` | `--cudagraph-capture-sizes` | `--gpu-memory-utilization` |
+|---|---|---|---|---:|---|---:|
+| C1 | TP8 | `tp8-c1-densemono-prologue-topklong` | on (plugin_poc) | 1 | `[1]` | 0.95 |
+| C2 | TP8 | `tp8-c2-densemono-prologue` | on (plugin_poc) | 4 | `[1,2,4]` | 0.95 |
+| C4 | TP4 | none | on (ATOM) | 8 | `[1,2,4,8]` | 0.95 |
+| C6 | TP4 | none | on (ATOM) | 12 | `[1,2,4,8,12]` | 0.95 |
+| C8 | TP4 | none | on (ATOM) | 16 | `[1,2,4,8,12,16]` | 0.95 |
+| C12 | TP4 | none | on (ATOM) | 24 | `[1,2,4,8,12,16,20,24]` | 0.95 |
+| C16 | TP4 + DCP4 | none | off | 32 | `[1,2,4,8,12,...,32]` (step 4) | 0.90 |
 
 `--max-num-seqs` is twice the concurrency at every point except C1. Shared by
-all points: `--gpu-memory-utilization 0.95 --kv_cache_dtype fp8
---index_cache_dtype fp4 --block-size 64 --enable_prefix_caching
---max-num-batched-tokens 16384 --method mtp --num-speculative-tokens 3
---spec-decode-acceptance-length 2.94`.
+all points: `--kv_cache_dtype fp8 --index_cache_dtype fp4 --block-size 64
+--enable_prefix_caching --max-num-batched-tokens 16384 --method mtp
+--num-speculative-tokens 3 --spec-decode-acceptance-length 2.94`. C16 adds
+decode context parallel 4 (`--decode-context-parallel-size 4`); mono is off
+there because it does not serve decode context parallel, and GPU memory
+utilization is 0.90, as in the measured C16 run.
 
 A TP4 instance uses four GPUs, so a node holds two: one with
 `GPUS=0,1,2,3 PORT=8000`, the other with `GPUS=4,5,6,7 PORT=8001
@@ -151,12 +155,14 @@ export ENGINE_PORT=${ENGINE_PORT:-8006}
 export PYTHONNOUSERSITE=1
 export AITER_QUICK_REDUCE_QUANTIZATION=NONE
 export AITER_USE_FLYDSL_MOE_SORTING=1
-export ATOM_MONO_ENABLE=1
 # The two ATOM changes the numbers were measured with (section 1); ATOM main ignores them.
 export ATOM_DRAFT_LEAN=1
 export ATOM_MTP_SKIP_DENSE_PLAN=1
 
 RECIPE=
+ATOM_MONO_ENABLE=1
+GPU_MEM_UTIL=0.95
+DCP_SIZE=1
 case "${TP}:${CONC}" in
   8:1)
     RECIPE=tp8-c1-densemono-prologue-topklong; MAX_NUM_SEQS=1
@@ -178,11 +184,21 @@ case "${TP}:${CONC}" in
   4:12)
     MAX_NUM_SEQS=24; CUDAGRAPH_CAPTURE_SIZES='[1,2,4,8,12,16,20,24]'
     ;;
+  4:16)
+    MAX_NUM_SEQS=32; CUDAGRAPH_CAPTURE_SIZES='[1,2,4,8,12,16,20,24,28,32]'
+    ATOM_MONO_ENABLE=0; GPU_MEM_UTIL=0.90; DCP_SIZE=4
+    ;;
   *)
     echo "Unsupported TP=${TP} CONC=${CONC}" >&2
     exit 2
     ;;
 esac
+export ATOM_MONO_ENABLE
+export DCP_SIZE
+EXTRA_ARGS=()
+if [ "${DCP_SIZE}" != 1 ]; then
+  EXTRA_ARGS=(--decode-context-parallel-size "${DCP_SIZE}")
+fi
 if [ "${TP}" = 8 ]; then
   export HIP_VISIBLE_DEVICES=${GPUS:-0,1,2,3,4,5,6,7}
 else
@@ -204,7 +220,8 @@ python3 -m atom.entrypoints.openai_server \
   --server-port "${PORT}" \
   --port "${ENGINE_PORT}" \
   --tensor-parallel-size "${TP}" \
-  --gpu-memory-utilization 0.95 \
+  "${EXTRA_ARGS[@]}" \
+  --gpu-memory-utilization "${GPU_MEM_UTIL}" \
   --enable_prefix_caching \
   --max-num-batched-tokens 16384 \
   --kv_cache_dtype fp8 \
@@ -215,7 +232,7 @@ python3 -m atom.entrypoints.openai_server \
   --spec-decode-acceptance-length 2.94 \
   --max-num-seqs "${MAX_NUM_SEQS}" \
   --cudagraph-capture-sizes "${CUDAGRAPH_CAPTURE_SIZES}" \
-  2>&1 | tee "server-glm-5.3-c${CONC}_tp${TP}_port${PORT}.log"
+  2>&1 | tee "server-glm-5.3-c${CONC}_tp${TP}_dcp${DCP_SIZE}_port${PORT}.log"
 ```
 
 Check the server log before using a number:
@@ -229,6 +246,8 @@ Check the server log before using a number:
 - C4 to C12 (TP4): no plugin lines (plugin_poc is not loaded on purpose), and
   `GLM-5.2 MonoKernel on: atom::glm5_mono_..._tp4_...` lines: ATOM's own mono
   decode, which serves TP4.
+- C16 (TP4 + DCP4): no plugin lines, and `MonoKernel off: switched off` is
+  expected (mono is disabled on purpose).
 
 ### Forced Acceptance Semantics
 
@@ -388,26 +407,27 @@ from the latter.
 
 The numbers below were taken with the InferenceX AgentX client
 (`agentx-harness==1.0.14`). From an InferenceX checkout, against a server from
-section 2. Set `TP` and `PORT` as for the server point; the client records the
-parallelism in the result file, and it is part of the output directory and
-result file name.
+section 2. Set `TP`, `DCP_SIZE` (4 at C16, else 1) and `PORT` as for the server
+point; the client records the parallelism in the result file, and it is part of
+the output directory and result file name.
 
 ```bash
 export CONC=${CONC:-1}
 export TP=${TP:-8}
+export DCP_SIZE=${DCP_SIZE:-1}
 export PORT=${PORT:-8000}
 export MODEL_DIR=${MODEL_DIR:-/models/GLM-5.3-Quark-MXFP4-AttnFP8}
-export OUTPUT_DIR=${OUTPUT_DIR:-results/glm-5.3-agentx-c${CONC}_tp${TP}}
+export OUTPUT_DIR=${OUTPUT_DIR:-results/glm-5.3-agentx-c${CONC}_tp${TP}_dcp${DCP_SIZE}}
 mkdir -p "${OUTPUT_DIR}"
 
 env -u PYTHONPATH \
   CONC="${CONC}" DURATION=3600 AIPERF_EXPERIMENTAL_FAST=0 \
-  FRAMEWORK=atom PRECISION=fp4 TP="${TP}" GPU_COUNT="${TP}" DCP_SIZE=1 \
+  FRAMEWORK=atom PRECISION=fp4 TP="${TP}" GPU_COUNT="${TP}" DCP_SIZE="${DCP_SIZE}" \
   EP_SIZE=1 DP_ATTENTION=false \
   SPEC_DECODING=mtp IS_MULTINODE=false EVAL_ONLY=false KV_OFFLOADING=none \
   MODEL="${MODEL_DIR}" SERVED_MODEL_NAME=amd/GLM-5.3-Quark-MXFP4-AttnFP8 \
   MODEL_PREFIX=glm5.3 PORT="${PORT}" \
-  RESULT_DIR="${OUTPUT_DIR}" RESULT_FILENAME="agentx_c${CONC}_tp${TP}" AGENTIC_OUTPUT_DIR="${OUTPUT_DIR}" \
+  RESULT_DIR="${OUTPUT_DIR}" RESULT_FILENAME="agentx_c${CONC}_tp${TP}_dcp${DCP_SIZE}" AGENTIC_OUTPUT_DIR="${OUTPUT_DIR}" \
   AIPERF_APPLY_CHAT_TEMPLATE=true \
   AIPERF_REQUIRED_SERVER_METRIC_PREFIX=atom: \
   AIPERF_SERVER_METRICS_URLS="http://localhost:${PORT}/metrics" \
@@ -472,6 +492,7 @@ number is the mean of three one-hour runs on three nodes.
 | C6 | TP4 | 4 | to be measured | to be measured | to be measured | - | - | - |
 | C8 | TP4 | 4 | 130.00 | 100.84 | 12,357 | 118.88 / 11,675 (TEP4) | +9.4% | - |
 | C12 | TP4 | 4 | to be measured | to be measured | to be measured | 94.05 / 14,680 (TEP4) | - | - |
+| C16 | TP4 + DCP4 | 4 | to be measured | to be measured | to be measured | 59.14 / 19,999 (TEP4) | - | - |
 | C24 | P/D 1P3D | 16 | to be measured | to be measured | to be measured | - | - | 150.08 / 10,277 (1P3D) |
 | C56 | P/D 1P1D | 8 | to be measured | to be measured | to be measured | - | - | 56.64 / 31,085 (1P1D) |
 | C112 | P/D 1P1D | 8 | to be measured | to be measured | to be measured | - | - | 38.94 / 39,116 (1P1D) |
@@ -482,10 +503,12 @@ number is the mean of three one-hour runs on three nodes.
   and 6,326 tok/s/GPU. A TP4 plugin_poc recipe that adds AITER's adaptive top-k
   to ATOM's mono decode read 205.61 and 6,039 in the same screen; it is not in
   plugin_poc yet, and C4 moves to it if a one-hour run confirms the gain.
+- C16 (TP4 + DCP4): a 900 s screen of this configuration on one node read
+  65.81 P90, 51.08 E2E-norm and 17,520 tok/s/GPU; the one-hour run is pending.
+  A 900 s screen is not comparable to the one-hour rows.
 - The rows marked "to be measured" are configurations to be run: their
-  one-hour numbers will come from runs on SemiAnalysis's machines, and until
-  then their commands and log expectations have not been checked by a measured
-  run.
+  one-hour numbers will come from runs on SemiAnalysis's machines. The C6, C12
+  and P/D commands and log expectations have not been checked by any run yet.
 - The SGLang column is the public InferenceX GLM-5.3 FP4 curve on MI355X of
   2026-12-19, with the submission's own parallelism in brackets; it was not
   re-measured here. That curve is TP8 at C1 to C4, TEP4 at C4 to C20, and P/D
@@ -507,7 +530,7 @@ completions):
 |---|---:|---:|
 | TP8, C1 (`tp8-c1-densemono-prologue`, the C1 recipe with AITER's adaptive top-k in place of the long-row provider) | 0.9735 | 0.9735 |
 | TP8, C2 (`tp8-c2-densemono-prologue` with the long-row top-k provider) | 0.9750 | 0.9742 |
-| TP4 (C4 to C12) | to be measured | to be measured |
+| TP4 (C4 to C16) | to be measured | to be measured |
 | P/D (C24 to C112) | to be measured | to be measured |
 
 Both top-k providers return the indexer's stable top-2048, so the provider
