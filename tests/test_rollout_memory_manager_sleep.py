@@ -464,7 +464,7 @@ def test_wake_recaptures_with_only_a_resident_native_cache(
     backend, cache_state, monkeypatch
 ):
     runner = _Runner(enforce_eager=False, keep_resident=False)
-    del runner.kv_cache
+    runner.kv_cache = None
     ready = cache_state != "unallocated"
     with atom_without_aiter() as load:
         if backend == "v4":
@@ -482,8 +482,9 @@ def test_wake_recaptures_with_only_a_resident_native_cache(
             owner = object.__new__(cls)
             owner.cache = object() if ready else None
     runner.attn_metadata_builder = owner
-    if cache_state == "generic_released":
-        runner.kv_cache = None
+    if cache_state != "resident":
+        # Wake defers drawing new graphs until every pending KV allocation binds.
+        runner._kv_cache_num_blocks = runner.config.num_kvcache_blocks
 
     # Only the device predicate is simulated. Release drops the real parameter
     # and graph store, and resume allocates its placeholder and decides on capture.
@@ -502,7 +503,7 @@ def test_clear_resident_v4_cache_restores_index_and_state():
             "atom.model_ops.attentions.deepseek_v4_attn"
         ).DeepseekV4AttentionMetadataBuilder
     runner = _Runner(enforce_eager=False, keep_resident=True)
-    del runner.kv_cache
+    runner.kv_cache = None
     builder = runner.attn_metadata_builder = object.__new__(cls)
     builder.model_runner = runner
     builder._plane_fields = [SimpleNamespace(bytes_per_entry=1)] * 2

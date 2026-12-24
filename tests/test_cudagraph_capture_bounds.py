@@ -297,6 +297,7 @@ def test_v4_prefill_capture_only_warms_and_records_admitted_buckets(
         attn_metadata_builder=builder,
         _prefill_token_graph_sizes=lambda: [1024, 256],
         token_bucket_fits_memory=fits,
+        capture_vote=lambda: None,
         running_tokens_per_dp_rank=SimpleNamespace(fill=widths.append),
         _build_capture=lambda build, rows: build(rows),
         _run_capture_prefill=lambda rows, mode: forwards.append((rows, mode)),

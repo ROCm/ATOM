@@ -1582,6 +1582,10 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
         """The last state view is published only when all pools can be reset."""
         return hasattr(self.model_runner, "v4_kv_plane")
 
+    def clear_private_kv_pools(self) -> None:
+        self.reset_cache_after_capture()
+        self.model_runner.v4_state_pool.zero_()
+
     def release_kv_pools(self) -> None:
         """Drop the views published by both allocation hooks and cached addresses."""
         self._invalidate_pool_caches()

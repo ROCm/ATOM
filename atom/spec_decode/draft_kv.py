@@ -334,11 +334,12 @@ class DraftKvBuilder(PoolRowsMixin):
         )
         return {}
 
-    def has_private_kv_cache(self) -> bool:
+    @property
+    def has_private_kv_pools(self) -> bool:
         """Paged draft rows share the runner's buffer; a window can own its own."""
         return False
 
-    def clear_private_kv_cache(self) -> None:
+    def clear_private_kv_pools(self) -> None:
         """Clear any storage this draft owns outside the runner's paged pool."""
 
     def release_kv_pools(self) -> None:

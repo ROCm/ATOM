@@ -213,11 +213,16 @@ class MemoryManagerMixin:
     def clear_kv_cache(self) -> bool:
         # A builder can own its pools without a shared paged buffer. Its
         # state may need non-zero initial values, as after graph capture.
-        builder = self.attn_metadata_builder
-        private = builder.has_private_kv_pools
-        if private:
-            builder.clear_private_kv_pools()
-        kv = getattr(self, "kv_cache", None)
+        private = False
+        if self._kv_cache_num_blocks is None:
+            for owner in (
+                self.attn_metadata_builder,
+                getattr(self, "draft_kv_builder", None),
+            ):
+                if owner is not None and owner.has_private_kv_pools:
+                    owner.clear_private_kv_pools()
+                    private = True
+        kv = self.kv_cache
         if kv is None:
             kv = getattr(self, "_kv_cache_backup", None)
         if kv is not None:
