@@ -20,8 +20,9 @@ from atom.model_ops.spec_sampling.draft.unit_plan import (
 )
 from atom.model_ops.spec_sampling.verify.layout import logit_format
 
-#: (vocab_size, markov_rank): DeepSeek-V4.1's, Kimi-K3's, Kimi-K3.1's drafters.
-CONFIGS = ((129280, 256), (163840, 256), (163840, 512))
+#: (vocab_size, markov_rank): DeepSeek-V4.1's, Kimi-K3's, Kimi-K3.1's,
+#: MiniMax-M3.1's drafters.
+CONFIGS = ((129280, 256), (163840, 256), (163840, 512), (200064, 256))
 TP_SIZES = (1, 2, 4, 8)
 NUM_TOKENS = (1, 2, 16, 31, 32, 33, 64, 128, 255, 256, 512, 1000, 2000, 4096, 16384)
 #: MI355X's CUs and MI300X's.

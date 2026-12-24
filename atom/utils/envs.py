@@ -1094,8 +1094,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Under TP, "0" also turns off the sharded greedy block of both
     # DeepSeek-V4.1 and MiniMax-M3.1 (`_sharded_markov_sample` requires
     # `markov.fused_sample`): their greedy blocks all-gather the logits
-    # instead of exchanging each position's (max, id), and on DeepSeek-V4.1
-    # the sampled block gathers them too rather than keep the LM head sharded.
+    # instead of exchanging each position's (max, id), and their sampled
+    # blocks gather them too rather than keep the LM head sharded.
     "ATOM_DSPARK_FUSED_MARKOV_SAMPLE": lambda: (
         os.getenv("ATOM_DSPARK_FUSED_MARKOV_SAMPLE", "1") == "1"
     ),

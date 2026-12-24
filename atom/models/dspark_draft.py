@@ -333,8 +333,8 @@ class DSparkMarkovHead(nn.Module):
         and the noise counters cannot drift apart. V4, V4.1 and MiniMax-M3.1
         keep their own greedy loops, because their confidence head reads each
         position's ``W1[x_{k-1}]``, which the sampled op does not produce
-        (V4.1's sampled block takes this loop and gathers those rows after
-        it). Lossless, each row writes its q straight into the row block its
+        (V4.1's and MiniMax-M3.1's sampled blocks take this loop and gather
+        those rows after it). Lossless, each row writes its q straight into the row block its
         request owns (``sampling.q_row_base``), which the accept kernel reads a
         step later. The branch on ``sampling`` is python, so a recording holds
         one side; an armed drafter records both (`DSparkProposer.block_greedy`).

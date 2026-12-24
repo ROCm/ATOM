@@ -101,6 +101,7 @@ from atom.models.dspark_draft import (
     DSparkDraftModel,
     DSparkGQADecoderLayer,
     KVCacheBinding,
+    VocabShard,
     concat_linears,
     draft_quant_config,
     linear_out,
@@ -629,6 +630,12 @@ class MiniMaxM3DSpark(DSparkDraftModel):
     # a sliding window) or `prepare_paged_block`.
     block_attention_is_mla = False
 
+    # `head_and_sample` samples the block through the bound `draft_sampling`, so
+    # `DSparkProposer` may arm lossless sampling here; its drafts are verified
+    # as one block.
+    supports_lossless_draft = True
+    lossless_block_verify = True
+
     weights_mapping: ClassVar[dict[str, str]] = {
         "language_model.model.dspark.": "",
         ".decoder_layer.": ".",
@@ -1095,12 +1102,50 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             is None
         )
 
+    def _block_shard_logits(self, hidden, bs, num_draft) -> torch.Tensor:
+        """The block's base logits ``[bs, num_draft, V / tp]`` on this rank's
+        vocab shard."""
+        return tgemm.mm(hidden, self.lm_head.weight).view(bs, num_draft, -1)
+
+    def lossless_sample_shard(self) -> VocabShard | None:
+        """This rank's slice of the LM head where the greedy block keeps the
+        head sharded (`_sharded_markov_sample`), which the lossless block then
+        samples; else None: both blocks gather the logits."""
+        if not self._sharded_markov_sample():
+            return None
+        tp = get_tp_group()
+        return VocabShard(self.lm_head.vocab_start_idx, tp.rank_in_group, tp.world_size)
+
+    def _head_and_sample_q(self, hidden, anchor_ids, num_draft):
+        """The lossless block: each x_k sampled from, and its q published to,
+        the bound `draft_sampling` (`DSparkMarkovHead.sample_block`), over this
+        rank's vocab shard where `lossless_sample_shard` names one."""
+        bs = anchor_ids.shape[0]
+        shard = self.lossless_sample_shard()
+        if shard is None:
+            base_logits = self.lm_head(hidden).view(bs, num_draft, -1)
+        else:
+            base_logits = self._block_shard_logits(hidden, bs, num_draft)
+        markov = self.markov_head
+        out_ids = markov.sample_block(
+            base_logits, anchor_ids, self.draft_sampling, shard
+        )
+        confidence = None
+        if self.emit_confidence:
+            # W1[x_{k-1}], which the greedy op hands over and the sampled one
+            # does not.
+            prev_ids = torch.cat([anchor_ids[:, None], out_ids[:, :-1]], dim=1)
+            confidence = self.confidence_head(
+                hidden.view(bs, num_draft, -1), markov.markov_w1(prev_ids)
+            )
+        return out_ids, confidence
+
     def _head_and_sample_sharded(self, hidden, anchor_ids, num_draft):
         """``head_and_sample`` with the LM head left sharded
         (`dspark_markov_block_argmax_tp`); the same ids as the whole-vocab op."""
         bs = anchor_ids.shape[0]
         head, markov = self.lm_head, self.markov_head
-        base_logits = tgemm.mm(hidden, head.weight).view(bs, num_draft, -1)
+        base_logits = self._block_shard_logits(hidden, bs, num_draft)
         # Sized with the block buffers ahead of graph capture; a forward that
         # runs before them (the profile pass) sizes it on first use.
         if self._mk_packed is None:
@@ -1120,7 +1165,9 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         )
         return out_ids, None
 
-    def head_and_sample(self, hidden, anchor_ids, num_draft):
+    def head_and_sample(self, hidden, anchor_ids, num_draft, *, greedy=False):
+        if self.draft_sampling is not None and not greedy:
+            return self._head_and_sample_q(hidden, anchor_ids, num_draft)
         if self._sharded_markov_sample():
             return self._head_and_sample_sharded(hidden, anchor_ids, num_draft)
         bs = anchor_ids.shape[0]

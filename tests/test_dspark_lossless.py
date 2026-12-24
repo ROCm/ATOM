@@ -9,7 +9,8 @@ stand-ins (`aiter_stub.atom_without_aiter`).
   a whole-vocab draft's (Kimi-K3's, at any TP) this rank's own, which is what
   `dspark_markov_sample` takes; a sharded head's (DeepSeek-V4.1's where its
   greedy block keeps the head sharded) its TP group's, which is what
-  `dspark_markov_sample_tp` takes. V4.1's block samples by the same answer.
+  `dspark_markov_sample_tp` takes. V4.1's and MiniMax-M3.1's blocks sample
+  by the same answer.
 - A verified step's noise stream ids are its requests' ids, so no two
   requests of a step share the verify's uniforms, fan-out siblings or not.
 
@@ -45,6 +46,7 @@ def m():
             staging=load("atom.spec_decode.draft_q_staging"),
             draft=load("atom.models.dspark_draft"),
             v41=load("atom.models.deepseek_v41.dspark"),
+            m3=load("atom.models.minimax_m3.dspark"),
             k3=load("atom.models.kimi_k3_dspark"),
             k3_gqa=load("atom.models.kimi_k3_dspark_gqa"),
             scheduler=load("atom.model_engine.scheduler"),
@@ -176,6 +178,74 @@ def test_v41_lossless_block_samples_by_the_same_answer(m, monkeypatch, tp_size):
     )
     assert seen["shard"] is shard and seen["sampling"] is sampling
     assert seen["shape"] == (batch_size, num_draft, VOCAB_SIZE // tp_size)
+
+
+@pytest.mark.parametrize(
+    "sharded, confidence",
+    [(False, False), (True, False), (False, True)],
+    ids=["gathered", "sharded", "confidence"],
+)
+def test_m3_lossless_block_samples_its_heads_logits(
+    m, monkeypatch, sharded, confidence
+):
+    """MiniMax-M3.1's sampled block gets the logits and the shard its greedy
+    block scores with, and its confidence head W1 of each position's
+    predecessor."""
+    cls = m.m3.MiniMaxM3DSpark
+    assert cls.supports_lossless_draft and cls.lossless_block_verify
+    bs, num_draft, hidden_size, tp = 2, 3, 8, 4
+    group = SimpleNamespace(rank_in_group=1, world_size=tp)
+    monkeypatch.setattr(m.m3, "get_tp_group", lambda: group)
+    monkeypatch.setattr(m.m3, "tgemm", SimpleNamespace(mm=lambda x, w: x @ w.T))
+    weight = torch.randn(VOCAB_SIZE, hidden_size)
+    width = VOCAB_SIZE // tp
+    seen = {}
+
+    def sample_block(base_logits, anchor_ids, sampling, shard):
+        seen.update(logits=base_logits, sampling=sampling, shard=shard)
+        return torch.tensor([[1, 2, 3], [4, 5, 6]])
+
+    def confidence_head(hidden, embeds):
+        seen["prev"] = embeds
+        return "confidence"
+
+    model = object.__new__(cls)
+    torch.nn.Module.__init__(model)
+    head = SimpleNamespace(vocab_start_idx=width, weight=weight[width : 2 * width])
+    model.__dict__.update(
+        lm_head=head if sharded else lambda x: (x @ weight.T)[:, None],
+        markov_head=SimpleNamespace(sample_block=sample_block, markov_w1=lambda i: i),
+        confidence_head=confidence_head,
+        emit_confidence=confidence,
+        draft_sampling="bound",
+        _sharded_markov_sample=lambda: sharded,
+    )
+    hidden = torch.randn(bs * num_draft, hidden_size)
+    ids, conf = model.head_and_sample(hidden, torch.tensor([7, 8]), num_draft)
+    assert ids.tolist() == [[1, 2, 3], [4, 5, 6]] and seen["sampling"] == "bound"
+    logits = (hidden @ weight.T).view(bs, num_draft, -1)
+    if sharded:
+        assert seen["shard"] == m.draft.VocabShard(width, 1, tp)
+        logits = logits[..., width : 2 * width]
+    else:
+        assert seen["shard"] is None
+    torch.testing.assert_close(seen["logits"], logits)
+    assert conf == ("confidence" if confidence else None)
+    if confidence:
+        assert seen["prev"].tolist() == [[7, 1, 2], [8, 4, 5]]
+
+
+@pytest.mark.parametrize("bound, greedy", [(False, False), (True, True)])
+def test_m3_keeps_its_greedy_block_unless_it_samples(m, bound, greedy):
+    """Unarmed, and in the armed drafter's greedy pass, the greedy sharded
+    block drafts as before."""
+    model = SimpleNamespace(
+        draft_sampling="bound" if bound else None,
+        _sharded_markov_sample=lambda: True,
+        _head_and_sample_sharded=lambda *a: "greedy",
+    )
+    head_and_sample = m.m3.MiniMaxM3DSpark.head_and_sample
+    assert head_and_sample(model, None, None, 7, greedy=greedy) == "greedy"
 
 
 @pytest.mark.parametrize("shard", [None, (2, TP_SIZE)], ids=["whole", "shard"])
