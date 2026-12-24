@@ -19,9 +19,11 @@ Example::
                  explicit model/revision group and appends a KV-format digest.
 `fetch`          copy prefixes in from other ranks' pools. Default true.
 `store`          the backing store the UMBP server keeps under its L1 pools:
-                 "dram" when it runs with `UMBP_L1_DRAM_STORE=1` and writes
-                 what the pools hold to it (`UMBP_L1_DRAM_WRITE=publish`, or
-                 the write at eviction, on by default). The server's setting,
+                 "dram" when it runs with `UMBP_L1_DRAM_STORE=1` (a Mori that
+                 includes ROCm/mori#1107, which adds that store; an older
+                 server keeps none) and writes what the pools hold to it
+                 (`UMBP_L1_DRAM_WRITE=publish`, or the write at eviction, on
+                 by default). The server's setting,
                  repeated here because the engine cannot read it: the rank
                  then reports the store in `/kv_event_sources`, and reports a
                  block its group and the store could not supply as removed
@@ -155,6 +157,12 @@ class UmbpPoolSettings:
     transport: str = "ipc"
     node_id: str = ""
 
+    @property
+    def has_store(self) -> bool:
+        """Whether the connector names a backing store under the pools: the
+        rank then reports it, and reports what its probes miss."""
+        return bool(self.store)
+
     @classmethod
     def from_transfer_config(
         cls, kv_transfer_config: Mapping[str, Any] | None
@@ -187,14 +195,31 @@ class UmbpPoolSettings:
         if isinstance(fetch, str):
             fetch = fetch.strip().lower() not in ("0", "false", "no", "off")
         store = str(extra.get("store", "") or "").strip().lower()
-        if store == "none":
-            store = ""
         if store not in ("", "dram"):
             raise ValueError(f"umbp_pool store={store!r}: 'dram' or empty")
         transport = str(extra.get("transport", "ipc")).strip().lower()
         if transport not in ("ipc", "fabric"):
             raise ValueError("umbp_pool transport must be 'ipc' or 'fabric'")
-        if store and transport == "fabric":
+        node_id = str(extra.get("node_id", "") or "").strip()
+        group = str(extra.get("group", "") or "").strip()
+        if transport == "fabric" and (not node_id or not group):
+            raise ValueError(
+                "umbp_pool fabric requires a unique 'node_id' and an explicit "
+                "'group' identifying the same model revision and KV format on peers"
+            )
+        settings = cls(
+            address=address,
+            namespace=str(extra.get("namespace", "atom") or "atom"),
+            group=group,
+            fetch=bool(fetch),
+            store=store,
+            share_ratio=ratio,
+            placement=placement,
+            session_migrate_margin=margin,
+            transport=transport,
+            node_id=node_id,
+        )
+        if settings.has_store and transport == "fabric":
             # The miss report (`UmbpL1Pool.fetch_async`) reads the probe's
             # count as "a pool of the group or the store holds it", which is
             # checked against one UMBP server. Across peered services the
@@ -207,22 +232,4 @@ class UmbpPoolSettings:
                 "setting changes what the rank reports, not what the server "
                 "stores"
             )
-        node_id = str(extra.get("node_id", "") or "").strip()
-        group = str(extra.get("group", "") or "").strip()
-        if transport == "fabric" and (not node_id or not group):
-            raise ValueError(
-                "umbp_pool fabric requires a unique 'node_id' and an explicit "
-                "'group' identifying the same model revision and KV format on peers"
-            )
-        return cls(
-            address=address,
-            namespace=str(extra.get("namespace", "atom") or "atom"),
-            group=group,
-            fetch=bool(fetch),
-            store=store,
-            share_ratio=ratio,
-            placement=placement,
-            session_migrate_margin=margin,
-            transport=transport,
-            node_id=node_id,
-        )
+        return settings

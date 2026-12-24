@@ -215,10 +215,11 @@ class KVBlockPool(ABC):
         """Whether a background copy for `owner` is still in flight."""
         return False
 
-    def take_fetch_misses(self) -> list[int]:
-        """The hashes `fetch_async` asked for since the last call that neither
-        another pool nor the backing store under the pools could supply, the
-        first of each ask. Empty for a backend without such a store."""
+    def take_removals(self) -> list[tuple[str, list[int]]]:
+        """Blocks the backend found gone from a tier it does not evict itself,
+        since the last call: `(medium, hashes)` pairs for the event stream.
+        What the pool itself evicts is told through `on_evict`. Empty for a
+        backend with no such tier."""
         return []
 
     def poll_fetches(self) -> list[tuple[Hashable, list[int]]]:

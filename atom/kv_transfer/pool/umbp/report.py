@@ -49,6 +49,6 @@ def _umbp_pool_report(config: Any) -> dict[str, Any]:
         "share_ratio": settings.share_ratio,
         "fetch": settings.fetch,
     }
-    if settings.store:
+    if settings.has_store:
         report["store"] = settings.store
     return report

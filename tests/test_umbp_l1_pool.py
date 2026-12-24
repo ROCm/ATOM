@@ -775,7 +775,7 @@ class TestThroughBlockManager:
         monkeypatch.setattr(bm_module, "make_block_pool", make)
         rank0, rank1, rank2, rank3 = (BlockManager(cfg) for _ in range(4))
         for rank in (rank1, rank3):
-            getattr(rank.kv, "umbp", rank.kv).reports_misses = True
+            rank.kv.reports_misses = True
         tokens = list(range(20))
         first = seq_factory(tokens)
         rank0.allocate(first, 0)
@@ -833,18 +833,49 @@ class TestThroughBlockManager:
 
         monkeypatch.setattr(bm_module, "make_block_pool", make)
         rank = BlockManager(cfg)
-        getattr(rank.kv, "umbp", rank.kv).reports_misses = True
+        rank.kv.reports_misses = True
         tokens = list(range(20))
         seeded = seq_factory(tokens)
         seeded.cache_seed = 7
         # No pool holds anything: the probe stops at its first block.
         assert not rank.shared_prefix_pending(seeded)
         assert rank._event_log == []
-        assert rank.kv.take_fetch_misses() == []
+        assert rank.kv.take_removals() == []
         assert not rank.shared_prefix_pending(seq_factory(tokens))
         (missed,) = rank._event_log
         assert isinstance(missed, BlockRemoved) and missed.medium == "CPU"
         assert len(missed.block_hashes) == 1
+
+    def test_removals_go_out_on_the_medium_the_pool_names(
+        self, l1, monkeypatch, seq_factory
+    ):
+        """The manager publishes what the pool hands back from `take_removals`,
+        one `BlockRemoved` a pair, on the pair's medium: which tier a block
+        left is the pool's to say."""
+        from types import SimpleNamespace
+
+        from atom.distributed.kv_events import BlockRemoved
+
+        cfg = MockConfig(
+            num_kvcache_blocks=32,
+            kv_cache_block_size=4,
+            enable_prefix_caching=True,
+            kv_events_config=SimpleNamespace(enable=True),
+        )
+
+        def make(config, num_blocks, *, on_evict=None, on_remap=None, **_):
+            return make_pool(
+                l1, "media0", num_blocks, on_evict=on_evict, on_remap=on_remap
+            )
+
+        monkeypatch.setattr(bm_module, "make_block_pool", make)
+        rank = BlockManager(cfg)
+        handed = [("CPU", [11]), ("DISK", [12, 13])]
+        monkeypatch.setattr(rank.kv, "take_removals", lambda: handed)
+        # No pool holds anything: the probe starts no copy.
+        assert not rank.shared_prefix_pending(seq_factory(list(range(20))))
+        assert all(type(event) is BlockRemoved for event in rank._event_log)
+        assert [(e.medium, e.block_hashes) for e in rank._event_log] == handed
 
     def test_the_pool_is_asked_once_per_sequence(self, ranks, seq_factory):
         _, rank1 = ranks
@@ -961,7 +992,7 @@ def test_the_factory_takes_miss_reports_from_the_store_setting(monkeypatch):
     module = SimpleNamespace(OP_HOLD=OPS[0], OP_RELEASE=OPS[1], OP_PUBLISH=OPS[2])
     monkeypatch.setattr(umbp_pool, "_connect", lambda settings: (module, client))
     config = SimpleNamespace(parallel_config=SimpleNamespace(data_parallel_rank=0))
-    for store, misses in (("dram", [7]), ("", [])):
+    for store, removals in (("dram", [("CPU", [7])]), ("", [])):
         extra = {"address": "unix:///x", "namespace": f"ns-{store}", "store": store}
         settings = UmbpPoolSettings.from_transfer_config(
             {"kv_connector": "umbp_pool", "kv_connector_extra_config": extra}
@@ -973,8 +1004,8 @@ def test_the_factory_takes_miss_reports_from_the_store_setting(monkeypatch):
         assert pool.reports_misses is (store == "dram")
         # Nothing is held anywhere: the probe stops at its first hash.
         assert not pool.fetch_async("s", [7, 8], lambda i: toks(i))
-        assert pool.take_fetch_misses() == misses
-        assert pool.take_fetch_misses() == []
+        assert pool.take_removals() == removals
+        assert pool.take_removals() == []
 
 
 def test_a_copy_split_by_a_block_computed_meanwhile_is_reported_as_two_runs():
