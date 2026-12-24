@@ -117,5 +117,11 @@ def test_readers_reject_placed_weights(modules, monkeypatch, stage):
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda t: t is weight))
     with pytest.raises(RuntimeError, match="IOD-placed"):
         export._Exporter().tensor(weight)
+    # A daemon loading a new checkpoint reuses a previously accepted plan;
+    # reject the new bytes before even mapping the destination.
+    meta = {"shape": weight.shape, "dtype": weight.dtype}
+    plan = {"": {"delete": [], "params": {stage: meta}}}
+    with pytest.raises(RuntimeError, match="IOD-placed"):
+        export.refill(layer, plan, lambda _: pytest.fail("mapped a placed weight"))
     with pytest.raises(RuntimeError, match="IOD-placed"):
         eplb.EPLBManager.expert_weight_views(layer, 2)
