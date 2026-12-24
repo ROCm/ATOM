@@ -51,7 +51,7 @@ pub(crate) trait PrefixMatchProvider: Send + Sync + Debug {
     /// group, as the engine does it: the blocks they hold in a row past its own, and the
     /// blocks of its own that follow them; 0 where none can, and where `weights` counts
     /// the tier for nothing. `dram` is what its engine will then load from the store under
-    /// the pools of its share group: the blocks that store holds in a row past those
+    /// the pools of its share group: the blocks counted in that store in a row past those
     /// copies, whatever the copies count for, and 0 where `weights` counts the store for
     /// nothing. A tier that counts for nothing is left out of the walk, but the groups are
     /// walked where the stores count, for where a store's run starts. `stored` is not the

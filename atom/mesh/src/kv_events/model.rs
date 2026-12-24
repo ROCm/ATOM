@@ -25,8 +25,9 @@ pub enum KvEvent {
     Removed {
         hashes: Vec<EngineHash>,
     },
-    /// Blocks the rank's engine asked its share group for and neither a pool of the group
-    /// nor the store under them could supply: gone from that store.
+    /// Blocks the rank's engine reported missed: the first block of a probe that no pool
+    /// of its share group could supply to it and the store under them did not report
+    /// holding. The router no longer counts them in that store.
     Missed {
         hashes: Vec<EngineHash>,
     },

@@ -331,10 +331,10 @@ blocks the index matches, short of the last token's block, and with
 prompt's tokens; `kv_shared` also counts what the engine will copy in from its
 share group, and `kv_dram` what it will load from the store under the group's
 pools. That store evicts without telling the router, which counts a block there
-until an engine misses it, so `kv_dram` estimates run high while the store is
-full. At a `--kv-share-weight` of 0 a `kv_dram` estimate leaves out what the
-engine copies in from its share group before the store's blocks, and runs low
-by it. It differs where the index is not the engine's cache at that
+until an engine reports it missed, so `kv_dram` estimates run high while the
+store is full. At a `--kv-share-weight` of 0 a `kv_dram` estimate leaves out
+what the engine copies in from its share group before the store's blocks, and
+runs low by it. It differs where the index is not the engine's cache at that
 moment: batches not applied yet, blocks evicted since, and predictions for a
 worker without exact events. A positive error means the router overestimated; a
 negative one means the engine reused more than predicted.

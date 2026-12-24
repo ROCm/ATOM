@@ -3,9 +3,9 @@
 //! `type`, and fields not read here are ignored. Only the device tier of the
 //! full-attention group is followed: group 0, or the group a hybrid model's stores name
 //! (DeepSeek-V4.1's on vLLM is its fifth). Of the `CPU` tier the blocks removed are read
-//! where a store is under the pools of the source's share group: those its engine found
-//! gone from that store. Any other event shape, such as the arrays ATOM sent before
-//! #3275, is dropped as `Decode`.
+//! where a store is under the pools of the source's share group: those a probe of its
+//! engine could not get from the group's pools or that store. Any other event shape, such
+//! as the arrays ATOM sent before #3275, is dropped as `Decode`.
 //!
 //! A payload is decoded in two steps. [`open`] reads it as it arrives, every event with
 //! the group it is of. [`OpenBatch::judge`] keeps the events of the group followed, and is
@@ -102,8 +102,9 @@ pub struct Followed {
     block_size: u32,
     group: Option<u32>,
     /// A store is under the pools of the source's share group: a block removed from `CPU`
-    /// is one its engine found gone from that store. Of any other source `CPU` is a tier
-    /// of the engine's own, as a vLLM engine's host memory, and not followed.
+    /// is one a probe of its engine could not get from the group's pools or that store. Of
+    /// any other source `CPU` is a tier of the engine's own, as a vLLM engine's host
+    /// memory, and not followed.
     store: bool,
 }
 

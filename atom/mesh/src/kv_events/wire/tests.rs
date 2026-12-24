@@ -452,9 +452,10 @@ fn only_the_device_tier_of_the_full_attention_group_is_followed() {
         }]
     );
     // Of the `CPU` tier, a removed block alone is followed, of a source with a store under
-    // the pools of its share group: one its engine found gone from that store. Another
-    // group's, or another tier's, is not. Of a source without such a store `CPU` is a tier
-    // of its engine's own, as a vLLM engine's host memory, and nothing of it is followed.
+    // the pools of its share group: one a probe of its engine could not get from the
+    // group's pools or that store. Another group's, or another tier's, is not. Of a source
+    // without such a store `CPU` is a tier of its engine's own, as a vLLM engine's host
+    // memory, and nothing of it is followed.
     let removals = r#"[1.0, [{"type": "BlockRemoved", "block_hashes": [7, 8], "medium": "CPU"},
         {"type": "BlockRemoved", "block_hashes": [7], "medium": "CPU", "group_idx": 1},
         {"type": "BlockRemoved", "block_hashes": [7], "medium": "DISK"}]]"#;

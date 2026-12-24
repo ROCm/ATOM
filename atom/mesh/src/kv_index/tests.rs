@@ -504,9 +504,10 @@ async fn a_lane_is_not_given_away_while_its_holder_is_held() {
     panic!("the lane was never freed");
 }
 
-/// The store under a share group's pools holds every block a holder of the group placed,
-/// whichever holder removes it, until an engine misses it, the group clears, or more came
-/// after it than the table keeps; a run is the blocks it holds in a row from a start.
+/// The store under a share group's pools is counted to hold every block a holder of the
+/// group placed, whichever holder removes it, until an engine reports it missed, the group
+/// clears, or more came after it than the table keeps; a run is the blocks counted in it
+/// in a row from a start.
 #[test]
 fn a_store_keeps_what_its_holders_placed_until_it_is_missed_or_cleared() {
     let stores = BackingIndex::new(4);

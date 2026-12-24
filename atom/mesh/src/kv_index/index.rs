@@ -57,7 +57,8 @@ impl Op {
 
 /// What a holder's event tells the store under its share group's pools, by the engine's
 /// hash: a block the holder stored, which the store keeps once the pools let go of it, a
-/// block the holder's engine found gone from it, or the group cleared.
+/// block a probe of the holder's engine could not get from the group's pools or from it,
+/// or the group cleared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Backed {
     Stored(EngineHash, PrefixHash),

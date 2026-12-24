@@ -286,7 +286,9 @@ pub struct SourceStatus {
     pub indexed_blocks: Option<u64>,
     /// Blocks the rank's engine asked its share group for and got from no pool of it nor
     /// from the store under them, as its stream carried them: those the store dropped, and
-    /// those no rank ever stored, as the first new block of a prompt.
+    /// also those no rank ever stored (the first new block of a prompt), those a peer
+    /// rank's write had not landed yet, and those a store lookup that came back short did
+    /// not find.
     pub missed_blocks: u64,
     /// The blocks the router counts in that store, as of the rank's last batch; null
     /// without one.
@@ -651,8 +653,9 @@ async fn follow(
     }
     status.lock().connected = true;
     let replay = source.replay_endpoint.as_deref();
-    // With a store under the pools of its share group, the rank's engine reports the blocks
-    // it found gone from that store as removed from `CPU`.
+    // With a store under the pools of its share group, the rank's engine reports as removed
+    // from `CPU`, for prompts without media, the first block of a probe that no pool of
+    // the group could supply to it and that store did not report holding.
     let followed = Followed::new(source.block_size);
     let followed = match source.store_group() {
         Some(_) => followed.with_store(),
@@ -2412,8 +2415,9 @@ mod tests {
     }
 
     /// With a store under the pools of a share group, a rank's engine loads from it what no
-    /// pool it copies from holds: every block a rank of the group stored, on whichever
-    /// pool of workers that rank is, until an engine misses it there or the group clears.
+    /// pool it copies from holds. The router counts in that store every block a rank of
+    /// the group stored, on whichever pool of workers that rank is, until an engine
+    /// reports it missed or the group clears.
     #[tokio::test]
     async fn a_rank_loads_what_the_store_under_its_share_group_holds() {
         let monitor = KvEventMonitor::start().unwrap();
@@ -2547,8 +2551,8 @@ mod tests {
             (12, 0, 0),
         ];
         settled(0.0, 0.5, evicted).await;
-        // An engine that finds the third block gone from the store says so: the chain
-        // ends before it, for every rank of the group.
+        // An engine whose probe cannot get the third block from the group's pools or the
+        // store says so: the chain ends before it, for every rank of the group.
         write(
             1,
             KvEvent::Missed {
@@ -2576,8 +2580,8 @@ mod tests {
         };
         assert_eq!(status(1).store_blocks, Some(3));
         assert_eq!(status(5).store_blocks, None);
-        // The blocks of the rank that keeps some private never reached the store: with the
-        // third block stored again by it alone, the store still misses it.
+        // The blocks of the rank that keeps some private are never counted in the store:
+        // with the third block stored again by it alone, the store still does not count it.
         write(3, stored(3)).await;
         let private = [
             (4, 0, 4),
@@ -2675,11 +2679,12 @@ mod tests {
     }
 
     /// A block removed from `CPU` is read of a rank with a store under the pools of its
-    /// share group, as the block its engine found gone from that store: the store no longer
-    /// counts it, and the rank's device still holds it. Of a rank without a store it is
-    /// another tier's (`a_rank_stream_is_followed_from_attach_to_detach`).
+    /// share group, as a block a probe of its engine could not get from the group's pools
+    /// or that store: the router no longer counts it in the store, and the rank's device
+    /// still holds it. Of a rank without a store it is another tier's
+    /// (`a_rank_stream_is_followed_from_attach_to_detach`).
     #[tokio::test]
-    async fn a_block_removed_from_cpu_is_gone_from_the_store_of_a_rank_that_has_one() {
+    async fn a_block_removed_from_cpu_is_no_longer_counted_in_the_store_of_a_rank_that_has_one() {
         let endpoint = free_endpoint();
         let mut publisher = bind(&endpoint).await;
         let monitor = KvEventMonitor::start().unwrap();

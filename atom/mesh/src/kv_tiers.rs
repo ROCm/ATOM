@@ -31,8 +31,8 @@ pub(crate) struct TieredHit {
     /// and the blocks of its own that follow them.
     pub shared: u32,
     /// The tokens its engine will load from the store under the pools of its share group:
-    /// the blocks that store holds in a row past the copies from the group, also where
-    /// those count for nothing and `shared` holds none of them.
+    /// the blocks counted in that store in a row past the copies from the group, also
+    /// where those count for nothing and `shared` holds none of them.
     pub dram: u32,
     /// The tokens its engine will load from the store it reads. A store that counts for
     /// nothing is not asked, and this is `Some(0)` whatever it holds; None when the store
@@ -52,8 +52,8 @@ impl TieredHit {
     }
 
     /// What the worker's device cache will hold once its engine has copied in what its
-    /// share group holds and loaded what the store under the group's pools holds: what
-    /// the store it reads adds to.
+    /// share group holds and loaded what is counted in the store under the group's pools:
+    /// what the store it reads adds to.
     pub(crate) fn on_device(&self) -> u32 {
         self.device + self.shared + self.dram
     }

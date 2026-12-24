@@ -60,8 +60,8 @@ pub(crate) struct Partition {
 
 /// The store under the pools of a rank's share group, and whether the rank's blocks reach
 /// it: those of a rank that keeps some of its blocks private are not counted there, as
-/// its events do not say which they are. What its engine misses in the store counts
-/// either way.
+/// its events do not say which they are. What its engine reports missed counts either
+/// way.
 #[derive(Clone)]
 pub(crate) struct Feed {
     pub store: Arc<Backing>,

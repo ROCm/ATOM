@@ -338,7 +338,7 @@ impl CacheAwarePolicy {
     /// store under the group's pools at `--kv-dram-weight`, and each it will load from
     /// its store at `--kv-storage-weight`, the weights of its `KvTiers`; the highest first,
     /// then the lower load. `kv_shared` where the worker counts copies, `kv_dram` where it
-    /// counts what that store holds. None leaves the
+    /// counts loads from that store. None leaves the
     /// request to the tree: it has no tokens or has media, or no candidate's match rate is
     /// above `cache_threshold`.
     async fn select_by_kv_events(
