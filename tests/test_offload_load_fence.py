@@ -12,9 +12,11 @@ The Mooncake Store's state tier is covered in `test_mooncake_store_state_tier`.
 
 from __future__ import annotations
 
+import importlib
+import sys
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -38,6 +40,7 @@ from atom.kv_transfer.offload.mooncake_store.worker import (
     MooncakeStoreOffloadConnector,
 )
 from atom.kv_transfer.offload.umbp_store.worker import UMBPStoreOffloadConnector
+from atom.plugin.vllm.kv_transfer.kda_state import KdaLoad, KdaStateTier
 
 ONE_FENCE_TWO_LOADS = ["record", "submit", "submit"]
 
@@ -440,3 +443,84 @@ def test_a_load_with_nothing_to_transfer_waits_for_nothing(monkeypatch):
     worker.close()
     assert worker.get_finished().finished_loading == {load.load_operation}
     assert "wait" not in gpu.log and gpu.writes == []
+
+
+@pytest.fixture
+def plugin_connector(monkeypatch):
+    """The vLLM plugin's connector class, over stand-ins for the vLLM names its
+    module imports where vLLM is not installed (the CPU CI job)."""
+    package, name = "atom.plugin.vllm.kv_transfer", "connector"
+    base = "vllm.distributed.kv_transfer.kv_connector.v1.base"
+    try:
+        importlib.import_module(base)
+    except ImportError:
+        stubbed = True
+    else:
+        stubbed = False
+    if stubbed:
+        path = ""
+        for part in base.split("."):
+            path = f"{path}.{part}".lstrip(".")
+            stub = ModuleType(path)
+            stub.__path__ = []
+            monkeypatch.setitem(sys.modules, path, stub)
+        for cls in (
+            "KVConnectorBase_V1",
+            "KVConnectorMetadata",
+            "KVConnectorRole",
+            "KVConnectorWorkerMetadata",
+            "SupportsHMA",
+        ):
+            setattr(stub, cls, type(cls, (), {}))
+    module = importlib.import_module(f"{package}.{name}")
+    yield module.AtomLMCacheOffloadConnector
+    if stubbed:
+        # The tests that need the real vLLM must not find this one.
+        del sys.modules[f"{package}.{name}"]
+        delattr(sys.modules[package], name)
+
+
+@pytest.mark.parametrize("broken", [None, "record", "wait"])
+def test_the_plugins_state_loads_wait_for_the_forwards_before_them(
+    monkeypatch, plugin_connector, broken
+):
+    """vLLM holds a freed request's blocks back only in some roles, so the
+    plugin's KDA leg fences its loads as the native state tier does."""
+    gpu = PendingForward(monkeypatch)
+    gpu.fail_records = int(broken == "record")
+    gpu.fail_waits = broken == "wait"
+
+    def get(_hash, block_ids):
+        gpu.write(("state", block_ids))
+        return True
+
+    tier = KdaStateTier(SimpleNamespace(get=get))
+    gpu.watch(tier._load_executor)
+    connector = object.__new__(plugin_connector)
+    connector._kda_tier, connector._kda_expect = tier, set()
+    connector._dispatch_kda_loads(SimpleNamespace(kda_loads=[]))
+    assert gpu.events == []
+    loads = [KdaLoad("r1", 77, (3, 4), (10,)), KdaLoad("r2", 78, (5, 6), (20,))]
+    try:
+        connector._dispatch_kda_loads(SimpleNamespace(kda_loads=loads))
+        if broken is None:
+            wait_until(lambda: "wait" in gpu.log or gpu.writes, "the fence wait")
+            assert gpu.writes == [] and tier.take_load_results() == {}
+            gpu.finish()
+        tier.close()
+    finally:
+        gpu.finish()
+    # Either way each load reports, and a failed one names the KV it invalidates.
+    results = {
+        r: (x.ok, x.error_block_ids) for r, x in tier.take_load_results().items()
+    }
+    assert results == (
+        {"r1": (False, (10,)), "r2": (False, (20,))}
+        if broken
+        else {"r1": (True, ()), "r2": (True, ())}
+    )
+    assert gpu.writes == ([] if broken else [("state", (3, 4)), ("state", (5, 6))])
+    assert connector._kda_expect == {"r1", "r2"} and gpu.misuse == []
+    dispatched = [e for e in gpu.log if e in ("record", "submit")]
+    assert dispatched == ONE_FENCE_TWO_LOADS[broken == "record" :]
+    assert len(gpu.events) == 1

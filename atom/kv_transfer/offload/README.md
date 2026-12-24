@@ -1497,14 +1497,14 @@ the host wait.
 
 ### Load fence
 
-A load is dispatched before the step's forward and writes on a stream of its
-own, so nothing on the device orders it after the forwards already queued. One
-of those may still write the load's destination. With deferred output (the
-default) the scheduler learns that a request sampled EOS one forward late: the
-request is freed while one more forward of it runs and writes its tail block,
-or its state slot. That block holds no full, hashed content, so it is among the
-first the pool hands out again. Parking the request that loads covers the new
-owner, not this one.
+A load is dispatched before the step's forward (vLLM starts its async loads
+after it) and writes on a stream of its own, so nothing on the device orders it
+after the forwards already queued. One of those may still write the load's
+destination. With deferred output (the default) the scheduler learns that a
+request sampled EOS one forward late: the request is freed while one more forward
+of it runs and writes its tail block, or its state slot. That block holds no
+full, hashed content, so it is among the first the pool hands out again. Parking
+the request that loads covers the new owner, not this one.
 
 Each load is therefore handed an event recorded on the current stream at its
 dispatch, and the load thread host-waits on it (`wait_load_fence`) before it
@@ -1513,11 +1513,15 @@ inherit it) records one per step for the loads and the saves together. The state
 loads (Kimi-K3, Qwen, and MiniMax-M3's draft window over the Mooncake Store) have
 one of their own (`record_load_fence`): the two legs are submitted apart, and
 the KV leg has to go out whatever becomes of the state one. DSV4's loads have
-one of their own as well, for PAGE and SLOT together.
+one of their own as well, for PAGE and SLOT together, and so do the KDA state
+loads of the vLLM plugin's in-process backend, whose KV loads run the dense
+connector.
 
 - **Cost.** The load thread waits out the forwards queued at dispatch: at most
   the rest of one with deferred output, more on a pipeline-parallel stage or
-  after a run of middle prefill chunks, which return at enqueue. The runner
+  after a run of middle prefill chunks, which return at enqueue. vLLM starts its
+  async loads once the step's own forward is launched, so in the plugin they wait
+  for that forward too; a step with no scheduled tokens has none. The runner
   thread never waits. One wait ahead of the whole load keeps it simple; the
   price is that it does not overlap the tier read. `fence_ms` in
   `[OFFLOAD-LOAD-PROF]` is the wait of a dense load. A DSV4 SLOT load holds its
@@ -1534,12 +1538,12 @@ one of their own as well, for PAGE and SLOT together.
 - **Not fenced here.** Mooncake Store and `umbp_offload` KV loads unpack on the
   forward's stream, which orders them. `lmcache_mp` hands the server an event
   recorded at dispatch, and its native state restore waits for the compute
-  stream. The vLLM plugin's KDA state loads rely on vLLM (0.24.0 and later), which
-  gives a freed request's blocks back only once the steps in flight have
-  finished -- if its top-level `kv_role` consumes KV. Under a `MultiConnector`
-  whose own role is `kv_producer` it does not, though an offload child with
-  `kv_both` still loads: those KDA loads are then unordered. The plugin's KV
-  loads run the dense connector and wait here in every mode.
+  stream.
+- **Under vLLM.** vLLM (0.24.0 and later) itself gives a freed request's blocks
+  back only once the steps in flight have finished, but only if its top-level
+  `kv_role` consumes KV. Under a `MultiConnector` whose own role is `kv_producer`
+  it does not, though an offload child with `kv_both` still loads, and the child
+  cannot see the outer role. So the plugin's in-process loads always wait.
 
 ### Failure handling
 
@@ -2068,8 +2072,9 @@ visible through LMCache `contains` within the bounded policy; it does not claim
 a durable backend flush. PAGE transfer diagnostics remain opt-in with
 `OFFLOAD_PROFILE=1` via `[OFFLOAD-SAVE-PROF]` and `[OFFLOAD-LOAD-PROF]`.
 These records report payload/group counts, whether batched IDs and asynchronous
-host copies actually ran, and outer store/retrieve wall time. Connector phase
-and GPU-event timings are not collected.
+host copies actually ran, and outer store/retrieve wall time; a dense load's also
+its wait for the [load fence](#load-fence), `fence_ms`. Other connector phase and
+GPU-event timings are not collected.
 
 Common diagnostics:
 
