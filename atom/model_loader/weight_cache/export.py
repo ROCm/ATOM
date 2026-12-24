@@ -175,6 +175,12 @@ class _Exporter:
         return out
 
     def tensor(self, t: torch.Tensor) -> dict:
+        if t.is_cuda:
+            from aiter.ops.flydsl.iod_locality import is_placed
+
+            # CUDA IPC shares the bytes, not the daemon's address-keyed layout.
+            if is_placed(t):
+                raise RuntimeError("weight cache cannot export IOD-placed MoE weights")
         t = t.detach()
         if t.dtype == torch.int64 and 0 < t.numel() <= 1 << 16:
             self.int64s.append(t)

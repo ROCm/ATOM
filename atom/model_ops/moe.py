@@ -1978,6 +1978,24 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 
         self._process_weight_layout_after_loading(layer)
 
+    def _allow_flydsl_relayout(self) -> bool:
+        """Only aiter's grouped MoE understands process-local IOD placement."""
+        if self.use_triton_decode or envs.ATOM_PRELOAD != "off":
+            return False
+        config = get_current_atom_config()
+        if config.eplb_enable:
+            return False
+        # Loading precedes the mono admission decision. Keep both target and
+        # draft experts in the shared shuffled layout on candidate TP ranks.
+        return not (
+            self.is_gfx1250
+            and envs.ATOM_MONO_ENABLE
+            and not config.enable_expert_parallel
+            and config.tensor_parallel_size in (4, 8)
+            and getattr(config.hf_config, "model_type", None)
+            in ("deepseek_v41", "deepseek_v41_text", "deepseek_v41_dspark")
+        )
+
     def _process_weight_layout_after_loading(self, layer) -> None:
         is_silu = (
             getattr(layer, "activation", ActivationType.Silu) == ActivationType.Silu
@@ -2207,13 +2225,8 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         # ── C. FlyDSL fused_moe ───────────────────────────────────────────────
         # shuffle weight and scale (arch-aware: gfx1250 does the GUGU row
         # interleave + WMMA tile shuffle internally, other archs use the
-        # lane-level path). aiter may also re-lay them IOD-placed (gfx1250), a
-        # layout neither the Triton decode views nor EPLB's expert-major
-        # migration can read, so those keep the shuffled layout.
-        allow_relayout = not (
-            self.use_triton_decode
-            or getattr(get_current_atom_config(), "eplb_enable", False)
-        )
+        # lane-level path). Both stages must honor the same in-place readers.
+        allow_relayout = self._allow_flydsl_relayout()
         w13_weight, w13_scale = moe_shuffle_weight_scale(
             layer.w13_weight,
             layer.w13_weight_scale.reshape(-1, layer.w13_weight_scale.shape[-1]),
@@ -2270,8 +2283,11 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         """
         views = getattr(layer, "_triton_decode_views", None)
         if views is None:
+            from aiter.ops.flydsl.iod_locality import is_placed
             from aiter.ops.triton.utils.shuffle import moe_weight_decode_view
 
+            if is_placed(layer.w13_weight) or is_placed(layer.w2_weight):
+                raise RuntimeError("Triton decode cannot view IOD-placed MoE weights")
             views = (
                 moe_weight_decode_view(layer.w13_weight.data),
                 moe_weight_decode_view(layer.w2_weight.data),
