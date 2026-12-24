@@ -819,6 +819,17 @@ def test_head_split_fits_one_workgroup_a_row_at_the_captured_width(
     assert plan[4] == groups
 
 
+def test_head_split_keeps_the_template_row_bound_past_the_kernels_splits(runtime):
+    # 512 max splits at 16 heads and a unit indptr wider than 400 rows: only
+    # DECODE_TEMPLATE_MAX_ROWS keeps 100 rows of 64 heads from a 400-row split.
+    runtime["get_mla_decode_fwd_max_splits"] = lambda h, *_: 512 if h == 16 else 256
+    builder, _, _ = setup(runtime, 128, head_split=True)
+    split = builder.decode_head_split
+    assert split.unit_rows > 400 and split.groups_for(100) == 1
+    plan = builder._sparse_dcp_decode_plan(100, 64, torch.empty(257))
+    assert plan is not None and plan[4] == 1
+
+
 @pytest.mark.parametrize("heads", [16, 40, 64])
 def test_head_split_needs_whole_16_head_rows(runtime, heads):
     builder, _, _ = setup(runtime, 16, heads=heads, head_split=True)

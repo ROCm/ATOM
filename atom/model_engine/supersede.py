@@ -15,10 +15,14 @@ store's own `unindex`.
 
 from __future__ import annotations
 
+from typing import Any
 from weakref import WeakKeyDictionary
 
 from atom.model_engine.page_unit_checkpoint import READY, PageUnitCheckpointStore
 from atom.utils import envs
+
+# `_positions`' value for a seq not cached yet: no chain is None.
+_NO_POSITIONS = (None, -1, None)
 
 # The `checkpoint_fates` keys `stats` adds, summed across ranks by `LLMEngine`.
 SUPERSEDE_STATS = (
@@ -65,7 +69,9 @@ class SupersedePolicy:
         # seq -> (its chain list, that list's length, hash -> first position),
         # built once per chain so a begun store reads its cut without
         # `chain.index` or a prefix copy; rebuilt if the list changes.
-        self._positions: WeakKeyDictionary = WeakKeyDictionary()
+        self._positions: WeakKeyDictionary[
+            Any, tuple[list[int], int, dict[int, int]]
+        ] = WeakKeyDictionary()
         self._anchors: set[int] = set()
         self.superseded = 0
         # Of those, pinned (restore or offload in flight) when superseded:
@@ -109,12 +115,11 @@ class SupersedePolicy:
         supersedes nothing: the next turn may re-render the response and fall
         back to the prompt-end anchor."""
         chain = self.chain_of(seq)
-        cached = self._positions.get(seq)
-        if cached is None or cached[0] is not chain or cached[1] != len(chain):
+        cached_chain, cached_len, position_of = self._positions.get(seq, _NO_POSITIONS)
+        if cached_chain is not chain or cached_len != len(chain):
             # Reversed, so a repeated hash keeps its first position (`chain.index`).
             position_of = dict(zip(reversed(chain), range(len(chain) - 1, -1, -1)))
-            cached = self._positions[seq] = (chain, len(chain), position_of)
-        position_of = cached[2]
+            self._positions[seq] = (chain, len(chain), position_of)
         cut = position_of.get(h, -1)
         if cut < 0:
             return

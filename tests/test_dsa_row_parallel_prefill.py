@@ -247,7 +247,7 @@ def _builder(monkeypatch, *, on=True, rank=3, cap=1 << 20, mode="auto"):
     b._sparse_prefill_staged = {}
     b._dcp_sparse_prefill_mode = mode
     b._dsa_row_parallel = on
-    b._dsa_row_parallel_max_kv_rows = cap
+    b._dsa_row_parallel_kv_max_rows = cap
     b._dsa_row_parallel_graph_rows = 0
     calls = []
     for name in (
@@ -514,7 +514,7 @@ def test_the_switch_on_warms_the_index_kernel_once(monkeypatch, mode, warmed):
     """The "kv" transport warms the same index kernel unless it is off."""
     b, warmed_calls = _resolvable(monkeypatch, mode)
     assert b._resolve_dsa_row_parallel() is True
-    assert b._dsa_row_parallel_max_kv_rows == 1 << 20
+    assert b._dsa_row_parallel_kv_max_rows == 1 << 20
     assert warmed_calls == ([(WORLD, 1, TOPK, "dev")] if warmed else [])
 
 
@@ -522,7 +522,7 @@ def test_the_cap_is_the_kv_transports(monkeypatch):
     monkeypatch.setenv("ATOM_DCP_SPARSE_PREFILL_KV_MAX_TOKENS", "4096")
     b, _ = _resolvable(monkeypatch)
     assert b._resolve_dsa_row_parallel() is True
-    assert b._dsa_row_parallel_max_kv_rows == 4096
+    assert b._dsa_row_parallel_kv_max_rows == 4096
 
 
 @pytest.mark.parametrize(
@@ -965,9 +965,9 @@ def _hold(monkeypatch, a, mode):
 
 @pytest.mark.parametrize("mode", ["q", "auto"])
 @pytest.mark.parametrize("on", [False, True])
-@pytest.mark.parametrize("kernel_heads", [96, 128])
+@pytest.mark.parametrize("padded_heads", [96, 128])
 def test_a_dummy_prefill_holds_the_gather_when_turned_on(
-    monkeypatch, mode, on, kernel_heads
+    monkeypatch, mode, on, padded_heads
 ):
     """A row-parallel step's buffers at the batch budget (the gather at the
     cap; a padded kernel width holds the padded query too), or the "kv"
@@ -977,10 +977,10 @@ def test_a_dummy_prefill_holds_the_gather_when_turned_on(
     if on:
         rp.turn_on(a)
     a.num_heads, a.padded_num_heads = 12, 16
-    a.qrep_num_heads, a.dcp_sparse_prefill_num_heads = 96, kernel_heads
+    a.qrep_num_heads, a.dcp_sparse_prefill_num_heads = 96, padded_heads
     a.v_head_dim = 128
     gather = rp.scratch_bytes(
-        1 << 20, WORLD, 16, **{**_SCRATCH, "padded_heads": kernel_heads}
+        1 << 20, WORLD, 16, **{**_SCRATCH, "padded_heads": padded_heads}
     )
     kv = []
     if mode != "q":
@@ -994,11 +994,11 @@ def test_a_dummy_prefill_holds_the_gather_when_turned_on(
     assert _hold(monkeypatch, a, mode) == want
 
 
-def _row_parallel_layer(monkeypatch, calls, *, absorb, kernel_heads=8):
+def _row_parallel_layer(monkeypatch, calls, *, absorb, padded_heads=8):
     a = _impl(kv_lora_rank=512, qk_rope_head_dim=64)
     rp.turn_on(a)
     a.num_heads, a.qrep_num_heads = 2, 8
-    a.dcp_sparse_prefill_num_heads = kernel_heads
+    a.dcp_sparse_prefill_num_heads = padded_heads
     a.dtype = torch.bfloat16
     a.scale = 0.5
     a._q_scale, a._k_scale = torch.ones(1), torch.ones(1) * 2
@@ -1052,14 +1052,14 @@ def _row_parallel_layer(monkeypatch, calls, *, absorb, kernel_heads=8):
     return a
 
 
-@pytest.mark.parametrize("kernel_heads", [8, 16])
+@pytest.mark.parametrize("padded_heads", [8, 16])
 @pytest.mark.parametrize("absorb", [True, False])
-def test_a_row_parallel_layer_runs_its_rows(monkeypatch, absorb, kernel_heads):
+def test_a_row_parallel_layer_runs_its_rows(monkeypatch, absorb, padded_heads):
     from atom.model_ops.indexer import RowSplit
 
     calls = []
     a = _row_parallel_layer(
-        monkeypatch, calls, absorb=absorb, kernel_heads=kernel_heads
+        monkeypatch, calls, absorb=absorb, padded_heads=padded_heads
     )
     tokens = 10
     split = RowSplit.of(tokens, 1, 4)
@@ -1119,8 +1119,8 @@ def test_a_row_parallel_layer_runs_its_rows(monkeypatch, absorb, kernel_heads):
     # Its rows over their whole top-k at the kernel's width, no LSE, the
     # builder's whole-row plan.
     _, (qs, kvs, os_, cu, indptr, indices, lpl), kw = calls[4]
-    assert qs == (3, kernel_heads, 576) and kvs == (40, 1, 1, 576)
-    assert os_ == (3, kernel_heads, 512)
+    assert qs == (3, padded_heads, 576) and kvs == (40, 1, 1, 576)
+    assert os_ == (3, padded_heads, 512)
     assert cu is plan.cu_seqlens_q and indptr is plan.kv_indptr
     assert lpl is plan.last_page_lens and torch.equal(indices, md.sparse_kv_indices[7:])
     assert kw["return_lse"] is False and kw["has_partials"] is False

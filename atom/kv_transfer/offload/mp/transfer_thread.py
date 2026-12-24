@@ -69,9 +69,10 @@ def _sole_owner_refcount() -> int:
 _SOLE_OWNER_REFCOUNT = _sole_owner_refcount()
 
 
-def take_unshared(items: deque, limit: int | None = None) -> list[Any]:
-    """Up to ``limit`` items of ``items`` that nothing else holds, in one pass
-    that rotates the rest back in order.
+def take_unshared(items: deque, limit: int | None) -> list[Any]:
+    """Up to ``limit`` (None: no limit) items of ``items`` that nothing else
+    holds, in one pass from the front that puts each shared item it passes
+    back at the end; the pass stops once it has ``limit``.
 
     `_SOLE_OWNER_REFCOUNT` is calibrated for ``item``'s shape here (one local
     variable), so this is its only reader.

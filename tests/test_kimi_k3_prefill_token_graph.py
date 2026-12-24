@@ -307,6 +307,49 @@ def test_the_indexer_writes_a_padded_replays_live_rows(
 
 
 @pytest.mark.parametrize(
+    "token_graph, scheduled, running, rows",
+    [
+        (True, 3, 5, 3),  # a padded replay: the bucket's 5 rows cut to 3
+        (False, 5, 5, 5),  # an eager prefill
+        (True, 3, 8, 5),  # rows that are not the bucket's: another forward's
+    ],
+)
+def test_a_rope_indexer_ropes_a_padded_replays_live_positions(
+    monkeypatch, step, token_graph, scheduled, running, rows
+):
+    """The RoPE writer reads ``positions``: a padded replay hands it the live
+    rows' positions with their slots (the NoPE writer above never reads them)."""
+    with atom_without_aiter() as load:
+        ix = load("atom.model_ops.indexer.indexer_forward")
+    metadata = _replay(step, scheduled, token_graph=token_graph, running=running)
+    metadata.run_sparse = False
+    owner = SimpleNamespace(_indexer_fp4=False, use_nope_cache_fusion=False)
+    config = SimpleNamespace(
+        kv_cache_block_size=4,
+        dcp_config=SimpleNamespace(interleave_size=1),
+        compilation_config=SimpleNamespace(static_forward_context={"l": owner}),
+    )
+    monkeypatch.setattr(ix, "get_current_atom_config", lambda: config)
+    monkeypatch.setattr(ix, "get_dcp_world_size", lambda: 1)
+    monkeypatch.setattr(ix, "pcp_is_enabled", lambda: False)
+    monkeypatch.setattr(ix.dtypes, "fp8", torch.float32, raising=False)
+    writes = []
+
+    def write(
+        q, q_out, weights, weights_out, k, cache, slots, nw, nb, positions, *a, **kw
+    ):
+        writes.append((positions.tolist(), k[:, 0].tolist(), slots.tolist()))
+        assert q.shape[0] == weights.shape[0] == positions.shape[0]
+
+    monkeypatch.setattr(ix, "indexer_qk_rope_quant_and_cache", write)
+    step.tr_graph = "replay" if token_graph else None
+    ix.sparse_attn_indexer(**{**_indexer_args(), "use_qk_rope_cache_fusion": True})
+    live = [float(i) for i in range(rows)]
+    assert writes == [(list(range(rows)), live, [4, 9, 7, -1, -1][:rows])]
+    assert metadata.slot_mapping.tolist() == [4, 9, 7, -1, -1]
+
+
+@pytest.mark.parametrize(
     "prefill, dummy, token_graph, scheduled, running, rows, live",
     [
         (True, False, True, 3, 5, 5, 3),  # a padded replay: the bucket cut to 3

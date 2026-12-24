@@ -228,12 +228,12 @@ class DecodeHeadSplit:
         self._logged = set()
 
     @classmethod
-    def for_template(cls, heads, dtype_q, dtype_kv, unit_rows):
-        """The split of a whole-row template of ``heads`` heads, or None: the
-        heads are no multiple of 16 above it, or AITER has no native 16-head
-        persistent decode for the dtypes. ``unit_rows``: rows of the unit
+    def for_template(cls, num_heads, dtype_q, dtype_kv, unit_rows):
+        """The split of a whole-row template of ``num_heads`` heads, or None:
+        the heads are no multiple of 16 above it, or AITER has no native
+        16-head persistent decode for the dtypes. ``unit_rows``: rows of the unit
         CSR `bind` will get."""
-        groups, rest = divmod(heads, SPLIT_HEADS)
+        groups, rest = divmod(num_heads, SPLIT_HEADS)
         if groups < 2 or rest:
             return None
         support = get_mla_decode_shape_support(
@@ -252,14 +252,14 @@ class DecodeHeadSplit:
             DECODE_TEMPLATE_MAX_ROWS,
             get_mla_decode_fwd_max_splits(SPLIT_HEADS, 1, dtype_q, dtype_kv),
         )
-        return cls(heads, dtype_q, dtype_kv, max_rows, unit_rows)
+        return cls(num_heads, dtype_q, dtype_kv, max_rows, unit_rows)
 
-    def work_buffer_sizes(self, rows: int):
-        """The persistent work buffers a split over up to ``rows`` query rows
+    def work_buffer_sizes(self, num_rows: int):
+        """The persistent work buffers a split over up to ``num_rows`` query rows
         fills. AITER reserves a 16-head row as many reduce tiles as a whole
         one, so it needs about ``num_head_groups`` times the whole rows' reduce maps."""
         return get_mla_metadata_info_v1(
-            min(rows * self.num_head_groups, DECODE_TEMPLATE_MAX_ROWS),
+            min(num_rows * self.num_head_groups, DECODE_TEMPLATE_MAX_ROWS),
             1,
             SPLIT_HEADS,
             self.dtype_q,
@@ -279,15 +279,15 @@ class DecodeHeadSplit:
     def groups_for(self, width: int) -> int:
         """Head groups a template planned at ``width`` rows (a captured graph's
         width) splits each row into: ``num_head_groups`` while they fit, else 1."""
-        split = width * self.num_head_groups
-        if split > self.max_rows or split >= self.unit_rows:
+        num_split_rows = width * self.num_head_groups
+        if num_split_rows > self.max_rows or num_split_rows >= self.unit_rows:
             return 1
         if width not in self._logged:
             self._logged.add(width)
             logger.info(
                 "MLA decode head split: %d rows planned as %d rows of %d heads",
                 width,
-                split,
+                num_split_rows,
                 SPLIT_HEADS,
             )
         return self.num_head_groups
@@ -295,15 +295,15 @@ class DecodeHeadSplit:
     def rows(self, q: torch.Tensor, o: torch.Tensor):
         """``q`` and ``o`` as the split's 16-head rows, with the unit
         ``(qo_indptr, kv_indptr, last_page_lens)`` for them."""
-        rows = q.shape[0] * self.num_head_groups
+        num_rows = q.shape[0] * self.num_head_groups
         assert (
-            rows < self.unit_qo_indptr.numel()
-        ), f"{rows} head-split rows exceed the unit indptr"
-        qptr = self.unit_qo_indptr[: rows + 1]
+            num_rows < self.unit_qo_indptr.numel()
+        ), f"{num_rows} head-split rows exceed the unit indptr"
+        qptr = self.unit_qo_indptr[: num_rows + 1]
         return (
-            q.view(rows, SPLIT_HEADS, q.shape[-1]),
-            o.view(rows, SPLIT_HEADS, o.shape[-1]),
+            q.view(num_rows, SPLIT_HEADS, q.shape[-1]),
+            o.view(num_rows, SPLIT_HEADS, o.shape[-1]),
             qptr,
             qptr,
-            self.unit_last_page_lens[:rows],
+            self.unit_last_page_lens[:num_rows],
         )

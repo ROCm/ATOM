@@ -2952,7 +2952,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
 
         for impl in sparse:
             dsa_row_parallel.turn_on(impl)
-        self._dsa_row_parallel_max_kv_rows = dcp_sparse_prefill_kv_max_tokens_env()
+        self._dsa_row_parallel_kv_max_rows = dcp_sparse_prefill_kv_max_tokens_env()
         # A step a prefill token graph holds replays the recording, which runs
         # the default path: the largest bucket the runner records.
         self._dsa_row_parallel_graph_rows = (
@@ -2974,7 +2974,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             "prefill token-graph buckets (%d), and <= %d gathered KV rows",
             dsa_row_parallel.MIN_TOKENS,
             self._dsa_row_parallel_graph_rows,
-            self._dsa_row_parallel_max_kv_rows,
+            self._dsa_row_parallel_kv_max_rows,
         )
         return True
 
@@ -3014,7 +3014,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             batch.block_tables[:bs],
             world,
             self.model_runner.block_size,
-            self._dsa_row_parallel_max_kv_rows,
+            self._dsa_row_parallel_kv_max_rows,
             self.device,
         )
         if kv is None:

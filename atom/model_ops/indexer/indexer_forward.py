@@ -139,7 +139,8 @@ def sparse_attn_indexer(
     context = forward_context.context
     attn_metadata = forward_context.attn_metadata
     slot_mapping = attn_metadata.slot_mapping
-    # One read of `tr_graph`, both gates under it: an eager step pays one test.
+    # One read of `tr_graph`, both gates under it: an eager step pays one test
+    # (and the cut below takes no closure, so the op allocates no cell).
     tr_graph = forward_context.tr_graph
     if tr_graph is not None and context.is_prefill:
         if tr_graph == "record" and is_recording():
@@ -174,7 +175,10 @@ def sparse_attn_indexer(
         if (live := live_prefill_rows(hidden_states.shape[0])) is not None:
             # Later readers keep the bucket's slots.
             hidden_states, q_input, k, weights = (
-                t[:live] for t in (hidden_states, q_input, k, weights)
+                hidden_states[:live],
+                q_input[:live],
+                k[:live],
+                weights[:live],
             )
             positions = None if positions is None else positions[:live]
             slot_mapping = slot_mapping[:live]
