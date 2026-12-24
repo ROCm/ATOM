@@ -1278,7 +1278,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # MiniMax-M3 gfx1250 decode graphs under indexer CP, NVFP4 K/V and
     # ATOM_M3_PA_FUSED_REDUCE: one launch of an extension runs the candidate
     # exchange and the sparse attention behind it (minimax_m3/indexer_cp_attention.py;
-    # `minimax_m3.gfx1250.pa_exchange`). Same bytes. Default off.
+    # `minimax_m3.gfx1250.pa_exchange`). Same bytes up to 192 rows. Default off.
     "ATOM_M3_CP_PA_EXCHANGE": lambda: _flag_env("ATOM_M3_CP_PA_EXCHANGE"),
     # ... and the most rows of a decode graph it takes, above the 128 it always does.
     # Past 192 rows (MI455X) a row is split over two workgroups, today over four up to
