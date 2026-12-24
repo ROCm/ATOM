@@ -45,7 +45,9 @@ PLUGIN = ROOT / "atom/plugin/vllm/v41_core_overrides.py"
 CORE_PREPARE_DIGEST = "be867dc7c7620cf8"
 # Native fused FP8 decode can share AITER tail plans on its step. The vLLM
 # capture break does not own those CSR buffers and uses ordinary fused dispatch.
-CORE_FORWARD_DIGEST = "d11eaa0d1121bd22"
+# Core's packed prefill takes the step's query tile (`BatchStep.query_tile`);
+# not ported on purpose: the plugin keeps the kernel's default tile.
+CORE_FORWARD_DIGEST = "1d670ac5ec1fc919"
 
 
 @pytest.fixture

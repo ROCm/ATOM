@@ -339,7 +339,8 @@ Driving the server over HTTP needs far less than the full `lmms-eval` dependency
 python3 -m pip install --no-deps --force-reinstall \
   "git+https://github.com/EvolvingLMMs-Lab/lmms-eval.git"
 python3 -m pip install --no-deps \
-  accelerate datasets loguru pytablewriter openai sniffio distro jiter
+  accelerate datasets loguru pytablewriter openai sniffio distro jiter \
+  "filelock>=3.16,<4"  # lmms-eval imports filelock._api, removed in filelock 4
 ```
 
 Then:

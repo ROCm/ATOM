@@ -16,6 +16,10 @@ from aiter_stub import atom_without_aiter
 runner_module = None  # bound by `_runner_module` for the whole file
 
 
+def attach_host_mirror(*args):
+    return runner_module.attach_host_mirror(*args)
+
+
 @pytest.fixture(scope="module", autouse=True)
 def _runner_module():
     """The real runner module; AITER and Triton are stood in for on a CPU job."""
@@ -272,7 +276,9 @@ def test_a_uniform_k_reaches_the_sampler_as_a_scalar(ks, ps):
         required_channel=None,
         structured_requests=None,
     )
-    _, top_ks, _, _, _ = runner_module.ModelRunner.prepare_sample(runner, batch, group)
+    _, top_ks, _, _, _ = runner_module.ModelRunner.prepare_sample(
+        runner, batch, group, bs
+    )
     assert type(top_ks) is int and top_ks == ks[0]
     assert group.counts[group.indices["top_ks"]] is None
 
@@ -315,7 +321,7 @@ def test_a_lossless_draft_gets_every_requests_filters_published(ks, ps):
         total_tokens_num_prefill=0,
     )
     _, top_ks, top_ps, _, _ = runner_module.ModelRunner.prepare_sample(
-        runner, batch, group
+        runner, batch, group, bs
     )
     assert buffers["top_ks"].np[:bs].tolist() == ks
     np.testing.assert_array_equal(buffers["top_ps"].np[:bs], np.float32(ps))
@@ -368,10 +374,16 @@ def test_the_draft_q_lookup_is_gated_like_its_consumer(temps, prefill, verifies)
         is_dummy_run=False,
         total_tokens_num_prefill=prefill,
     )
-    *_, all_greedy, _ = runner_module.ModelRunner.prepare_sample(runner, batch, group)
+    # The block runs padded past the scheduled requests (a capture size).
+    running_bs = bs + 2
+    *_, all_greedy, _ = runner_module.ModelRunner.prepare_sample(
+        runner, batch, group, running_bs
+    )
     consumer_reads_q = not all_greedy and runner._verifies_drafts(batch, prefill > 0)
     assert consumer_reads_q is verifies
     assert staged.call_args.kwargs["verifies"] is verifies
+    # The race decides on the rows the block runs, not the scheduled ones.
+    assert staged.call_args.kwargs["running_bs"] == running_bs
     # Into the publication the sampling inputs ride: one upload.
     assert staged.call_args.args[2] is group
 
@@ -574,6 +586,7 @@ def test_a_middle_stage_waits_for_the_relayed_aux_where_it_packs_it(monkeypatch,
     runner = SimpleNamespace(
         config=SimpleNamespace(prefill_context_parallel_size=1),
         sp_mega_moe=None,
+        _step_override=None,
         _detailed_label_suffix=lambda batch: "",
         _setup_pp_shared_indexer=lambda: None,
         _dynamic_chunking=mock.Mock(),
@@ -592,3 +605,84 @@ def test_a_middle_stage_waits_for_the_relayed_aux_where_it_packs_it(monkeypatch,
     assert runner_module.ModelRunner.run_model(runner, torch.zeros(4)) is None
     aux = ["wait aux", ("pack", "aux in", 4)] if relay else []
     assert seen == ["received", *aux, (out, "aux out" if relay else None)]
+
+
+class _NoCopyTensor:
+    """A served step's output: already in host memory (its host mirror, readable once
+    `host_ready` completes). A D2H of it is a bug."""
+
+    def __init__(self, host_values):
+        self.host_ready = mock.Mock()
+        attach_host_mirror(self, host_values, self.host_ready)
+
+    def to(self, device, non_blocking=False):
+        raise AssertionError("a source in host memory must not be copied D2H")
+
+
+def test_a_source_in_host_memory_is_read_in_place_without_a_copy(cpu_processor):
+    processor = cpu_processor
+    ids = _NoCopyTensor(torch.tensor([[5, 6], [7, 8]], dtype=torch.int32))
+    copy_done = mock.Mock()
+    processor.send_to_cpu_async(ids, processor.token_ids_cpu, mock.Mock(), copy_done)
+    assert len(processor.token_ids_cpu) == 1
+    token_ids = processor.recv_async_output(processor.token_ids_cpu)
+    ids.host_ready.synchronize.assert_called_once()
+    copy_done.synchronize.assert_not_called()  # no copy was queued
+    assert token_ids.tolist() == [[5, 6], [7, 8]]
+    assert processor.token_ids_cpu == []
+    assert processor.recv_logprobs() is None
+
+
+def test_a_logprob_request_keeps_its_d2h_even_from_a_host_source(cpu_processor):
+    processor = cpu_processor
+    ids = _FakeGpuTensor(torch.tensor([3, 4], dtype=torch.int32))
+    ids.host_ready = mock.Mock()
+    attach_host_mirror(
+        ids, torch.tensor([9, 9], dtype=torch.int32), ids.host_ready
+    )  # must be ignored
+    logprobs = _FakeGpuTensor(torch.tensor([-0.5, -1.5]))
+    copy_done = mock.Mock()
+    processor.send_to_cpu_async(
+        ids, processor.token_ids_cpu, mock.Mock(), copy_done, gpu_logprobs=logprobs
+    )
+    assert processor.recv_async_output(processor.token_ids_cpu).tolist() == [3, 4]
+    copy_done.synchronize.assert_called_once()
+    ids.host_ready.synchronize.assert_not_called()
+    assert processor.recv_logprobs().tolist() == [-0.5, -1.5]
+
+
+def test_a_host_viewed_spec_status_is_received_from_host_memory(cpu_processor):
+    processor = cpu_processor
+    host = torch.tensor([[1, 0], [2, 3]], dtype=torch.int32)  # [bonus; reject]
+    status = torch.zeros(2, 2, dtype=torch.int32)  # the device tensor: unused
+    status.host_ready = mock.Mock()
+    attach_host_mirror(status, host, status.host_ready)
+    processor.spec_status_queue.send(status)
+    slot = processor.spec_status_queue._pending[0]
+    assert slot.host is not None
+    rejected, bonus = processor.spec_status_queue.receive()
+    status.host_ready.synchronize.assert_called_once()
+    assert rejected.tolist() == [2, 3] and bonus.tolist() == [1, 0]
+    # the received arrays are the caller's own, not views of the host pair
+    host.fill_(0)
+    assert rejected.tolist() == [2, 3]
+
+
+def test_host_mirror_lookup_works_for_multi_element_tensors():
+    """A real multi-element tensor as the key: lookup must not compare tensors
+    (``==`` is elementwise), and an equal-valued other tensor has no mirror."""
+    from atom.model_engine import output_transfer as ot
+
+    out = torch.zeros(4)
+    host = torch.ones(4)
+    ready = object()
+    ot.attach_host_mirror(out, host, ready)
+    got = ot.host_mirror(out)
+    assert got is not None and got[0] is host and got[1] is ready
+    assert ot.host_mirror(torch.zeros(4)) is None
+    key = id(out)
+    del out
+    import gc
+
+    gc.collect()
+    assert key not in ot._HOST_MIRRORS
