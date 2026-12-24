@@ -12,7 +12,7 @@ The Mooncake Store's state tier is covered in `test_mooncake_store_state_tier`.
 
 from __future__ import annotations
 
-import importlib
+import importlib.util
 import sys
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -451,12 +451,7 @@ def plugin_connector(monkeypatch):
     module imports where vLLM is not installed (the CPU CI job)."""
     package, name = "atom.plugin.vllm.kv_transfer", "connector"
     base = "vllm.distributed.kv_transfer.kv_connector.v1.base"
-    try:
-        importlib.import_module(base)
-    except ImportError:
-        stubbed = True
-    else:
-        stubbed = False
+    stubbed = "vllm" not in sys.modules and importlib.util.find_spec("vllm") is None
     if stubbed:
         path = ""
         for part in base.split("."):
@@ -497,7 +492,11 @@ def test_the_plugins_state_loads_wait_for_the_forwards_before_them(
     tier = KdaStateTier(SimpleNamespace(get=get))
     gpu.watch(tier._load_executor)
     connector = object.__new__(plugin_connector)
-    connector._kda_tier, connector._kda_expect = tier, set()
+    connector._kda_tier = tier
+    connector._kda_expect, connector._kda_dense_done = set(), set()
+    connector._kda_results, connector._kda_join_waiting = {}, {}
+    connector._kda_error_blocks, connector._kda_error_reqs = set(), set()
+    connector._worker_state_load_failed = {}
     connector._dispatch_kda_loads(SimpleNamespace(kda_loads=[]))
     assert gpu.events == []
     loads = [KdaLoad("r1", 77, (3, 4), (10,)), KdaLoad("r2", 78, (5, 6), (20,))]
@@ -505,22 +504,19 @@ def test_the_plugins_state_loads_wait_for_the_forwards_before_them(
         connector._dispatch_kda_loads(SimpleNamespace(kda_loads=loads))
         if broken is None:
             wait_until(lambda: "wait" in gpu.log or gpu.writes, "the fence wait")
-            assert gpu.writes == [] and tier.take_load_results() == {}
+            # The KV half has landed; the requests stay parked for this one.
+            assert gpu.writes == [] and connector._join_kda({"r1", "r2"}) == set()
             gpu.finish()
         tier.close()
     finally:
         gpu.finish()
-    # Either way each load reports, and a failed one names the KV it invalidates.
-    results = {
-        r: (x.ok, x.error_block_ids) for r, x in tier.take_load_results().items()
-    }
-    assert results == (
-        {"r1": (False, (10,)), "r2": (False, (20,))}
-        if broken
-        else {"r1": (True, ()), "r2": (True, ())}
-    )
+    # Either way both requests wake, a failed one with the KV it invalidates.
+    assert connector._join_kda({"r1", "r2"}) == {"r1", "r2"}
+    assert connector._kda_expect == set()
+    assert connector._kda_error_reqs == ({"r1", "r2"} if broken else set())
+    assert connector._kda_error_blocks == ({10, 20} if broken else set())
     assert gpu.writes == ([] if broken else [("state", (3, 4)), ("state", (5, 6))])
-    assert connector._kda_expect == {"r1", "r2"} and gpu.misuse == []
+    assert gpu.misuse == []
     dispatched = [e for e in gpu.log if e in ("record", "submit")]
     assert dispatched == ONE_FENCE_TWO_LOADS[broken == "record" :]
     assert len(gpu.events) == 1

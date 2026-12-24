@@ -456,7 +456,8 @@ class KdaStateTier:
                 ok = bool(self._codec.get(int(load.prefix_hash), load.block_ids))
         except Exception:  # a failed load is a normal path
             # LMCache's LRU can drop bytes under a hash the index still
-            # advertises. Retracting that claim is the scheduler's job; the
+            # advertises, or the fence is lost. Retracting that claim is the
+            # scheduler's job (after a lost fence it costs a store again); the
             # report below is what tells it to.
             logger.warning(
                 "KDA state offload: load of hash %d failed",

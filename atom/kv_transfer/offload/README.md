@@ -1470,7 +1470,7 @@ key unchanged. DSV4's SLOT boundary hashes start from the same `cache_seed`, as
 | Exact save generations aggregate across TP | `SaveOperationId`, aggregator | A failed or delayed rank from another save cannot commit a boundary. |
 | Dense save packs wait on the step's producer event | dense `start_load_kv`, `batched_from_gpu` | A non-final prefill chunk yields no token, so nothing else orders the save thread's pack stream after the producing kernels; `producer_fenced` in the transfer stats reports the wait was enqueued. Under PP the save frontier runs ahead of the forwards (`schedule()` advances it at dispatch), but it never covers the chunk of the batch whose metadata carries the save, and every stage takes metadata and batches in dispatch order: each records the event after enqueueing the forward of every chunk the save reads. |
 | Kimi-K3 state stores wait on the step's producer event | K3 `_start_state_stores`, `StateOffloadTier._do_store` | A checkpoint is READY once the batch carrying its slot->PAGE copy is issued, not once the copy has run, so the gather is ordered after the copy only by this event. |
-| Loads off the forward's stream wait for the forwards enqueued before them (exceptions under [Load fence](#load-fence)) | dense / DSV4 `start_load_kv`, K3 `_start_state_loads`, `wait_load_fence` | The previous owner of a freed block or slot may still have a forward running that writes it; see [Load fence](#load-fence). |
+| Loads off the forward's stream wait for the forwards enqueued before them (exceptions under [Load fence](#load-fence)) | dense / DSV4 `start_load_kv`, K3 `_start_state_loads`, the vLLM plugin's `_dispatch_kda_loads`, `wait_load_fence` | The previous owner of a freed block or slot may still have a forward running that writes it; see [Load fence](#load-fence). |
 
 ### Async save contract
 
@@ -1497,8 +1497,8 @@ the host wait.
 
 ### Load fence
 
-A load is dispatched before the step's forward (vLLM starts its async loads
-after it) and writes on a stream of its own, so nothing on the device orders it
+A load is dispatched before the step's forward (or after it, in vLLM 0.29.0 and
+later) and writes on a stream of its own, so nothing on the device orders it
 after the forwards already queued. One of those may still write the load's
 destination. With deferred output (the default) the scheduler learns that a
 request sampled EOS one forward late: the request is freed while one more forward
@@ -1519,16 +1519,18 @@ connector.
 
 - **Cost.** The load thread waits out the forwards queued at dispatch: at most
   the rest of one with deferred output, more on a pipeline-parallel stage or
-  after a run of middle prefill chunks, which return at enqueue. vLLM starts its
-  async loads once the step's own forward is launched, so in the plugin they wait
-  for that forward too; a step with no scheduled tokens has none. The runner
+  after a run of middle prefill chunks, which return at enqueue. vLLM 0.29.0 and
+  later starts its async loads once the step's own forward is launched, unless the
+  step also has synchronous loads, so in the plugin they then wait for that
+  forward too; a step with no scheduled tokens has none. The runner
   thread never waits. One wait ahead of the whole load keeps it simple; the
   price is that it does not overlap the tier read. `fence_ms` in
   `[OFFLOAD-LOAD-PROF]` is the wait of a dense load. A DSV4 SLOT load holds its
   staging row through the wait. One row is still correct: a SLOT load that finds
   it taken recomputes, and a save goes on without its sidecar.
 - **Failure.** A load whose wait raises reports `failed_loading` and its request
-  recomputes. An event that cannot be recorded fails everything it was for: the
+  recomputes (under vLLM with `kv_load_failure_policy` `recompute`; its default,
+  `fail`, ends the request with an error). An event that cannot be recorded fails everything it was for: the
   step's dense loads and saves, each through its own path, or its state or DSV4
   loads.
 - **On the host.** Wherever a forward kernel may need every CU co-resident, the
