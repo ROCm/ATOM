@@ -24,6 +24,13 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import NonCallableMock
 
+# Before torch: rocprofiler-sdk exports this path when HIP initializes, and an
+# xdist worker inherits it. rocprofiler-register takes it as a request to load the
+# SDK at once, while torch is still being imported and its profiler tool cannot be
+# found yet; torch.profiler then records no HIP event in that process. Remove once
+# the image has ROCm/rocm-systems#17494.
+os.environ.pop("ROCPROFILER_REGISTER_LIBRARY", None)
+
 import pytest
 import torch
 import unit_test_shard
@@ -47,6 +54,14 @@ if ATOM_ROOT not in sys.path:
 # Admission refuses sampled requests under ATOM_DP_LM_HEAD_MODE=argmax: run from
 # the default whatever the shell sets; a test of a mode sets it itself.
 os.environ.pop("ATOM_DP_LM_HEAD_MODE", None)
+# A prefill order's switch exported in the shell would change (or, beside
+# another order's, refuse) every Scheduler a test builds; a test of one sets it.
+for _name in (
+    "ATOM_PREFILL_SHORT_FIRST_ROWS",
+    "ATOM_SCHED_SHORTEST_FIRST_AGE_S",
+    "ATOM_SCHED_PARTIAL_RESERVE_TOKENS",
+):
+    os.environ.pop(_name, None)
 
 # ── 2. Import atom submodules ──────────────────────────────────────────────
 
