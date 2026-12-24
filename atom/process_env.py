@@ -406,6 +406,7 @@ def dsv41_gfx1250_default_env(
     are never overwritten so explicit ``VAR=0`` escape hatches always win.
     """
     env_view = os.environ if environ is None else environ
+    del max_num_seqs
     if not _env_flag_on(env_view.get("ATOM_DSV41_OPT"), default=True):
         return {}
 
@@ -447,9 +448,7 @@ def dsv41_gfx1250_default_env(
         candidates.update(
             {
                 "ATOM_DEP4_FAST_HOST": "1",
-                "ATOM_DSPARK_Q_SKIP_B48": "1",
                 "ATOM_DEP4_NARROW_TABLE": "0",
-                "ATOM_DSPARK_Q_POLICY": "auto",
                 "ATOM_DSV41_MOE_PRE_MONO": "1",
                 "ATOM_DSV41_ATTN_MONO": "1",
                 "ATOM_DSV41_ATTN_SANDWICH_IOD": "1",
@@ -460,11 +459,9 @@ def dsv41_gfx1250_default_env(
                 "AITER_MOE_LOC": "1",
                 "AITER_MOE_LOC_PW": "1024",
                 "AITER_MEGA_EVENTLESS_SHARED": "0",
-                "AITER_S1F_FAST_POLL": "8",
                 "AITER_COMBINE_FAST_SYNC": "1",
                 "AITER_COMBINE_ADAPTIVE_BLOCK": "1",
                 "AITER_EPS_DIRECT": "1",
-                "AITER_COMPACT_VEC_QUANT": "0",
                 "AITER_COMBINE_FUSE_SYNC": "0",
                 "AITER_PREFILL_IOD": "0",
                 # Bare openai_server runtime defaults for DEP4 on gfx1250:
@@ -475,14 +472,8 @@ def dsv41_gfx1250_default_env(
                 "MORI_GPU_ARCHS": "gfx1250",
                 "FLYDSL_GPU_ARCH": "gfx1250",
                 "AITER_MEGA_S1F": "1",
-                "AITER_S1F_BLOCK_RUNS": "4,2,8,8",
-                "AITER_S1F_ANY_TILE": "1",
                 "AITER_S1F_MAX_RECV": "0",
-                "AITER_TDM_COMPACT_ROUTE_UPTO": "1024",
-                "AITER_TDM_COMPACT_ROUTE_SPEC": "384,16",
                 "ATOM_ENGRAM_UVA": "1",
-                "ATOM_ENGRAM_UVA_COPY": "0",
-                "ATOM_DSV41_ROPE_HEAD_BLOCK": "1",
                 "ATOM_GC_THRESHOLD": "20000,50,50",
                 "ATOM_DISABLE_MMAP": "true",
                 "AITER_REUSE_IDENTICAL_COMM_GROUPS": "1",
@@ -519,6 +510,8 @@ def dsv41_gfx1250_default_env(
             and "ATOM_MONO_ENABLE" not in env_view
             and tp4_mode != "pr4622"
             and attn_mode != "off"
+            and _env_flag_on(env_view.get("ATOM_C16_COMPACT"), default=True)
+            and _env_flag_on(env_view.get("AITER_C16_PHASE2"), default=True)
         ):
             # Match the validated TP4 FP4-KV recipe: HSA_ENABLE_SCRATCH_ASYNC_RECLAIM=1
             # requires keeping HSA_USE_SVM, HIP_FORCE_DEV_KERNARG, and DEP4's

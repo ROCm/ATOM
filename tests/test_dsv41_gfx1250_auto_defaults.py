@@ -26,7 +26,7 @@ def _write_hf_config(
     return str(model_dir)
 
 
-def test_dep4_single_node_defaults_and_maxseq64_prefill_iod_gate(tmp_path):
+def test_dep4_single_node_defaults_and_prefill_iod_off(tmp_path):
     model_dir = _write_hf_config(tmp_path)
 
     env_c128 = dsv41_gfx1250_default_env(
@@ -47,22 +47,31 @@ def test_dep4_single_node_defaults_and_maxseq64_prefill_iod_gate(tmp_path):
     assert env_c128["ATOM_DSV41_ATTN_MONO"] == "1"
     assert env_c128["ATOM_DSV41_ATTN_SANDWICH_IOD"] == "1"
     assert env_c128["ATOM_DSV41_MOE_PRE_MONO"] == "1"
-    assert "ATOM_DP_LOGITS_PEER_EXCHANGE" not in env_c128
     assert env_c128["ATOM_DP_LM_HEAD_MODE"] == "allgather"
     assert env_c128["ATOM_MORI_V2"] == "1"
     assert env_c128["MEGA_DISPATCH_WIRE"] == "fp4"
     assert env_c128["ATOM_SPEC_LOSSLESS_SAMPLING"] == "1"
     assert env_c128["ATOM_DP_SESSION_AFFINITY"] == "1"
-    assert env_c128["AITER_S1F_FAST_POLL"] == "8"
     assert env_c128["HSA_ENABLE_SCRATCH_ASYNC_RECLAIM"] == "0"
-    for untouched_sched_or_graph in (
+    for untouched_or_dead in (
         "ATOM_PREFILL_ADMIT",
         "ATOM_PREFILL_ADMIT_VERSION",
         "ATOM_PREFILL_DECODE_INTERVAL",
         "ATOM_DECODER_GRAPH_SIZES",
         "ATOM_TOKEN_GRAPH_SIZES",
+        "ATOM_DP_LOGITS_PEER_EXCHANGE",
+        "ATOM_DSPARK_Q_SKIP_B48",
+        "ATOM_DSPARK_Q_POLICY",
+        "AITER_S1F_FAST_POLL",
+        "AITER_COMPACT_VEC_QUANT",
+        "AITER_S1F_BLOCK_RUNS",
+        "AITER_S1F_ANY_TILE",
+        "AITER_TDM_COMPACT_ROUTE_UPTO",
+        "AITER_TDM_COMPACT_ROUTE_SPEC",
+        "ATOM_ENGRAM_UVA_COPY",
+        "ATOM_DSV41_ROPE_HEAD_BLOCK",
     ):
-        assert untouched_sched_or_graph not in env_c128
+        assert untouched_or_dead not in env_c128
 
     env_c256 = dsv41_gfx1250_default_env(
         model=model_dir,
@@ -166,6 +175,19 @@ def test_tp4_fp4kv_defaults_to_c16_stack_while_bf16_or_explicit_mono_keeps_pr462
         )
         == {}
     )
+
+    # Explicit ATOM_C16_COMPACT=0 or AITER_C16_PHASE2=0 skips the whole TP4 block
+    for opt_out_key in ("ATOM_C16_COMPACT", "AITER_C16_PHASE2"):
+        assert (
+            dsv41_gfx1250_default_env(
+                model=model_dir,
+                gfx_arch="gfx1250",
+                tp_size=4,
+                kv_cache_dtype="fp4",
+                environ={opt_out_key: "0"},
+            )
+            == {}
+        )
 
     # max_num_batched_tokens > 16384 skips compact TP4 defaults so PR #4622
     # stays enabled above compact_tp4's token ceiling.

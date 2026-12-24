@@ -65,6 +65,10 @@ from atom.model_ops.topK import mm_topk, topk_meta_rows
 from atom.model_ops.utils import atom_parameter
 from atom.models.deepseek_v4 import DeepseekV4Args
 from atom.models.deepseek_v4 import MoE as V4MoE
+from atom.models.deepseek_v41.attention import (
+    _disallows_decode_mono_context,
+    dsv41_opt_master_enabled,
+)
 from atom.models.deepseek_v41.config import FP4PTPC_RECIPE
 from atom.utils.forward_context import get_forward_context, pass_scheduled_tokens_gpu
 
@@ -96,20 +100,8 @@ def _decode_text_only_step() -> bool:
     if tbo_active():
         return False
     ctx = get_forward_context()
-    fwd = getattr(ctx, "context", None)
-    if fwd is not None:
-        if getattr(fwd, "is_prefill", False) or getattr(fwd, "is_draft", False):
-            return False
-        mode = getattr(fwd, "forward_mode", None)
-        if mode is not None and (
-            bool(getattr(getattr(mode, "sync", None), "any_rank_has_prefill", False))
-            or (
-                getattr(mode, "use_cudagraph", None) is False
-                and not bool(getattr(ctx, "in_hipgraph", False))
-                and not torch.cuda.is_current_stream_capturing()
-            )
-        ):
-            return False
+    if _disallows_decode_mono_context(ctx):
+        return False
     meta = getattr(ctx, "attn_metadata", None)
     if meta is None:
         return False
@@ -134,13 +126,15 @@ def _is_non_gfx1250_gpu() -> bool:
 def _decode_mono_eligible_for(layer) -> bool:
     experts = getattr(layer, "experts", None)
     return (
-        os.environ.get("ATOM_DSV41_MOE_PRE_MONO", "1") == "1"
+        dsv41_opt_master_enabled()
+        and os.environ.get("ATOM_DSV41_MOE_PRE_MONO", "1") == "1"
         and not _is_non_gfx1250_gpu()
         and not getattr(layer, "_c16", False)
         and not getattr(layer, "_is_draft_layer", False)
         and _has_backbone_gate(layer)
         and not getattr(layer, "_use_comm_fused_dispatch", False)
         and experts is not None
+        and int(getattr(experts, "tp_size", 1)) == 1
         and getattr(experts, "_shared_in_expert", None) is None
         and getattr(experts, "balance_router_logits", None) is None
         and _decode_text_only_step()
@@ -152,7 +146,8 @@ def _draft_rtk_eligible_for(layer, rows: int | None = None) -> bool:
     gate = getattr(layer, "gate", None)
     gate_w = getattr(gate, "weight", None)
     if not (
-        getattr(layer, "_is_draft_layer", False)
+        dsv41_opt_master_enabled()
+        and getattr(layer, "_is_draft_layer", False)
         and try_dspark_rtk_gfx1250 is not None
         and os.environ.get("ATOM_DSPARK_RTK_FUSED", "1") == "1"
         and os.environ.get("AITER_DSPARK_RTK_FUSED", "1") == "1"

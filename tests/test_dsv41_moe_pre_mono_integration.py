@@ -74,13 +74,14 @@ class TestDsv41MoePreMonoIntegration(unittest.TestCase):
         ):
             self.assertFalse(_decode_text_only_step())
 
-        # Mixed DP step where a peer rank runs prefill -> False (prevents eager 256-WG JOIN hang)
+        # Mixed DP step where a peer rank runs prefill (isolated with use_cudagraph=True) -> False
         ctx_mixed = SimpleNamespace(
+            in_hipgraph=False,
             context=SimpleNamespace(
                 is_prefill=False,
                 is_draft=False,
                 forward_mode=SimpleNamespace(
-                    use_cudagraph=False,
+                    use_cudagraph=True,
                     sync=SimpleNamespace(any_rank_has_prefill=True),
                 ),
             ),
@@ -93,8 +94,9 @@ class TestDsv41MoePreMonoIntegration(unittest.TestCase):
         ):
             self.assertFalse(_decode_text_only_step())
 
-        # Eager serving step outside CUDA graph capture -> False
+        # Eager serving step outside CUDA graph capture -> False; in_hipgraph / capturing -> True
         ctx_eager = SimpleNamespace(
+            in_hipgraph=False,
             context=SimpleNamespace(
                 is_prefill=False,
                 is_draft=False,
@@ -115,6 +117,70 @@ class TestDsv41MoePreMonoIntegration(unittest.TestCase):
             patch("torch.cuda.is_current_stream_capturing", return_value=False),
         ):
             self.assertFalse(_decode_text_only_step())
+            ctx_eager.in_hipgraph = True
+            self.assertTrue(_decode_text_only_step())
+            ctx_eager.in_hipgraph = False
+        with (
+            patch(
+                "atom.models.deepseek_v41.moe.get_forward_context",
+                return_value=ctx_eager,
+            ),
+            patch("torch.cuda.is_current_stream_capturing", return_value=True),
+        ):
+            self.assertTrue(_decode_text_only_step())
+
+        # Plugin mode (vLLM / SGLang) and ATOM_DSV41_OPT=0 -> False even with forward_mode=None
+        ctx_plain = SimpleNamespace(
+            in_hipgraph=False,
+            context=SimpleNamespace(is_prefill=False, is_draft=False),
+            attn_metadata=SimpleNamespace(
+                image_mask=None, queries=None, step=SimpleNamespace(decode=True)
+            ),
+        )
+        with (
+            patch(
+                "atom.models.deepseek_v41.moe.get_forward_context",
+                return_value=ctx_plain,
+            ),
+            patch(
+                "atom.models.deepseek_v41.attention.is_plugin_mode", return_value=True
+            ),
+        ):
+            self.assertFalse(_decode_text_only_step())
+        with (
+            patch(
+                "atom.models.deepseek_v41.moe.get_forward_context",
+                return_value=ctx_plain,
+            ),
+            patch.dict("os.environ", {"ATOM_DSV41_OPT": "0"}, clear=False),
+        ):
+            self.assertFalse(_decode_text_only_step())
+
+        # TP-sharded experts (tp_size > 1) are rejected even if _c16 is False
+        layer_tp4 = SimpleNamespace(
+            _c16=False,
+            _is_draft_layer=False,
+            _use_comm_fused_dispatch=False,
+            gate=SimpleNamespace(
+                weight=torch.zeros((384, 5120), dtype=torch.bfloat16),
+                e_score_correction_bias=torch.zeros((384,), dtype=torch.float32),
+            ),
+            experts=SimpleNamespace(
+                tp_size=4, _shared_in_expert=None, balance_router_logits=None
+            ),
+        )
+        with (
+            patch(
+                "atom.models.deepseek_v41.moe.get_forward_context",
+                return_value=ctx_plain,
+            ),
+            patch(
+                "atom.models.deepseek_v41.moe._is_non_gfx1250_gpu", return_value=False
+            ),
+        ):
+            self.assertFalse(moe_mod._decode_mono_eligible_for(layer_tp4))
+            layer_tp4.experts.tp_size = 1
+            self.assertTrue(moe_mod._decode_mono_eligible_for(layer_tp4))
 
 
 if __name__ == "__main__":

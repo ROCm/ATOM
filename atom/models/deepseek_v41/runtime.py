@@ -13,11 +13,14 @@ from torch import nn
 from atom.model_ops import compact_tp4
 from atom.model_ops.deepseek_v41.mhc import SinglePassHCState
 from atom.model_ops.engram.device.staging import EngramStagedRows
+from atom.plugin.prepare import is_plugin_mode
 from atom.utils import envs
 from atom.utils.backends import set_model_tag
 from atom.utils.decorators import support_torch_compile
 from atom.utils.forward_context import get_forward_context
 from atom.utils.region_graph import eager_region, token_graph
+
+from .attention import dsv41_opt_master_enabled
 
 from .bounded_replay import (
     carry_selections,
@@ -226,8 +229,11 @@ class RuntimeBlock(Block):
             and os.environ.get("ATOM_COMBINE_MHC_EPILOGUE", "1") == "1"
         ):
             return self._ffn_forward_fused_epilogue(output, residual, pre, post, comb)
-        if os.environ.get("ATOM_DSV41_MOE_PRE_MONO", "1") != "1" or getattr(
-            self, "_is_non_gfx1250", False
+        if (
+            is_plugin_mode()
+            or not dsv41_opt_master_enabled()
+            or os.environ.get("ATOM_DSV41_MOE_PRE_MONO", "1") != "1"
+            or getattr(self, "_is_non_gfx1250", False)
         ):
             return super().ffn_forward(output, residual, pre, post, comb)
         new_residual, next_pre, ffn_out, post_out, comb_out = v41_ffn(

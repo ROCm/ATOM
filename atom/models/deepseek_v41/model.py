@@ -37,6 +37,7 @@ from atom.models.deepseek_v4 import (
     ParallelHead,
     make_v4_quant_config,
 )
+from atom.plugin.prepare import is_plugin_mode
 from atom.utils import envs
 from atom.utils.forward_context import get_forward_context, pass_scheduled_tokens_gpu
 
@@ -54,7 +55,7 @@ except ImportError:
     arm_combine_mhc_epilogue = None
     clear_combine_mhc_epilogue = None
 
-from .attention import Attention
+from .attention import Attention, dsv41_opt_master_enabled
 from .config import build_attention_topology
 from .layers import converted_linear_config, converted_linear_spec
 from .moe import MoE
@@ -336,7 +337,9 @@ class Block(nn.Module):
         ep_mode = int(getattr(self, "_fuse_combine_ep_mode", 0))
         expects_shared = getattr(self.ffn, "shared_experts", None) is not None
         use_tensors_path = (
-            os.environ.get("ATOM_DSV41_MOE_PRE_MONO", "1") == "1"
+            not is_plugin_mode()
+            and dsv41_opt_master_enabled()
+            and os.environ.get("ATOM_DSV41_MOE_PRE_MONO", "1") == "1"
             and getattr(self, "hc_ffn_fn_packed", None) is not None
         )
         hc_packed = getattr(self, "hc_ffn_fn_packed", None)

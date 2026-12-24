@@ -69,6 +69,7 @@ from atom.model_ops.linear import (
 )
 from atom.model_ops.utils import atom_parameter
 from atom.model_ops.v4_kernels import sparse_attn_v4_paged_2src
+from atom.plugin.prepare import is_plugin_mode
 from atom.utils import envs, forward_context
 from atom.utils.region_graph import _recorder, eager_region, forks, join_stream
 
@@ -151,7 +152,18 @@ def _tr_hybrid_configured(ctx=None) -> bool:
     return False
 
 
+def dsv41_opt_master_enabled() -> bool:
+    return os.environ.get("ATOM_DSV41_OPT", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
 def _disallows_decode_mono_context(ctx) -> bool:
+    if is_plugin_mode() or not dsv41_opt_master_enabled():
+        return True
     fwd = getattr(ctx, "context", None)
     if fwd is None:
         return False

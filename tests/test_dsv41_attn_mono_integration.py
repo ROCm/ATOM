@@ -191,19 +191,47 @@ class TestDSV41AttnMonoGuards(unittest.TestCase):
             self.assertIs(res, sentinel6)
             m7.assert_called_once()
 
-            # Mixed DP step (peer rank prefill) or eager serving step skips 256-WG persistent `.co`
+            # Mixed DP step (peer rank prefill) isolated with use_cudagraph=True -> None
             ctx6.context.forward_mode = SimpleNamespace(
-                use_cudagraph=False,
+                use_cudagraph=True,
                 sync=SimpleNamespace(any_rank_has_prefill=True),
             )
             self.assertIsNone(
                 obj6._try_decode_attn_mono(h6, scl6, c6, st6, r6, None, fp8_6)
             )
+
+            # Eager serving step outside in_hipgraph / stream capture -> None
             ctx6.context.forward_mode = SimpleNamespace(
                 use_cudagraph=False,
                 sync=SimpleNamespace(any_rank_has_prefill=False),
             )
+            ctx6.in_hipgraph = False
             with patch("torch.cuda.is_current_stream_capturing", return_value=False):
+                self.assertIsNone(
+                    obj6._try_decode_attn_mono(h6, scl6, c6, st6, r6, None, fp8_6)
+                )
+
+            # Capture loop warmup (in_hipgraph=True) or active stream capture -> allowed
+            ctx6.in_hipgraph = True
+            with patch("torch.cuda.is_current_stream_capturing", return_value=False):
+                self.assertIs(
+                    obj6._try_decode_attn_mono(h6, scl6, c6, st6, r6, None, fp8_6),
+                    sentinel6,
+                )
+            ctx6.in_hipgraph = False
+            with patch("torch.cuda.is_current_stream_capturing", return_value=True):
+                self.assertIs(
+                    obj6._try_decode_attn_mono(h6, scl6, c6, st6, r6, None, fp8_6),
+                    sentinel6,
+                )
+
+            # Plugin mode (vLLM / SGLang) or ATOM_DSV41_OPT=0 -> blocked even with forward_mode=None
+            ctx6.context.forward_mode = None
+            with patch.object(attn_mod, "is_plugin_mode", return_value=True):
+                self.assertIsNone(
+                    obj6._try_decode_attn_mono(h6, scl6, c6, st6, r6, None, fp8_6)
+                )
+            with patch.dict("os.environ", {"ATOM_DSV41_OPT": "0"}, clear=False):
                 self.assertIsNone(
                     obj6._try_decode_attn_mono(h6, scl6, c6, st6, r6, None, fp8_6)
                 )
@@ -283,6 +311,53 @@ class TestDSV41AttnMonoGuards(unittest.TestCase):
             self.assertIsNone(
                 dr_obj._try_decode_wo_ab_mono(ox, oscl, (rows,), torch.bfloat16)
             )
+
+            # 4b. `qkv_q_iod` and `wo_ab_iod` also reject mixed step, eager uncaptured step, plugin mode, and ATOM_DSV41_OPT=0
+            ctx144.context.forward_mode = SimpleNamespace(
+                use_cudagraph=True,
+                sync=SimpleNamespace(any_rank_has_prefill=True),
+            )
+            self.assertIsNone(
+                obj144._try_decode_qkv_q_mono(
+                    h144, scl144, c144, st144, r144, None, fp8_144
+                )
+            )
+            self.assertIsNone(
+                idx_obj._try_decode_wo_ab_mono(ox, oscl, (rows,), torch.bfloat16)
+            )
+            ctx144.context.forward_mode = SimpleNamespace(
+                use_cudagraph=False,
+                sync=SimpleNamespace(any_rank_has_prefill=False),
+            )
+            ctx144.in_hipgraph = False
+            with patch("torch.cuda.is_current_stream_capturing", return_value=False):
+                self.assertIsNone(
+                    obj144._try_decode_qkv_q_mono(
+                        h144, scl144, c144, st144, r144, None, fp8_144
+                    )
+                )
+                self.assertIsNone(
+                    idx_obj._try_decode_wo_ab_mono(ox, oscl, (rows,), torch.bfloat16)
+                )
+            ctx144.context.forward_mode = None
+            with patch.object(attn_mod, "is_plugin_mode", return_value=True):
+                self.assertIsNone(
+                    obj144._try_decode_qkv_q_mono(
+                        h144, scl144, c144, st144, r144, None, fp8_144
+                    )
+                )
+                self.assertIsNone(
+                    idx_obj._try_decode_wo_ab_mono(ox, oscl, (rows,), torch.bfloat16)
+                )
+            with patch.dict("os.environ", {"ATOM_DSV41_OPT": "0"}, clear=False):
+                self.assertIsNone(
+                    obj144._try_decode_qkv_q_mono(
+                        h144, scl144, c144, st144, r144, None, fp8_144
+                    )
+                )
+                self.assertIsNone(
+                    idx_obj._try_decode_wo_ab_mono(ox, oscl, (rows,), torch.bfloat16)
+                )
 
             # 5. When dep4.active() is False, BOTH `qkv_q_iod` AND `wo_ab_iod` decline
             with patch.object(attn_mod, "_dep4_active", return_value=False):
