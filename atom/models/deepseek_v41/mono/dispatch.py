@@ -382,11 +382,9 @@ def install_mono_decode(
     from atom.models.deepseek_v41.mono import gfx1250
 
     if gfx1250.enabled():
-        from atom.models.deepseek_v41.mono.gfx1250.dispatch import (
-            install_single_step,
-        )
+        from atom.models.deepseek_v41.mono.gfx1250.dispatch import install_single_step
 
-        return install_single_step(model, atom_config, drafter)
+        return install_single_step(model, atom_config, drafter, metadata_builder)
     dp_ranks = dp_attention_ranks(atom_config)
     standalone = _standalone_indexer(atom_config, dp_ranks)
     # DP attention widths the layers do not serve (DP4): native layers with a

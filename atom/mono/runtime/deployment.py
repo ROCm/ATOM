@@ -4,12 +4,31 @@
 shares (one TP group on one node, decode steps in the model's own graph), which
 a model's own list extends."""
 
+import os
+
 from atom.config import CompilationLevel
 from atom.model_engine.capabilities import pcp_group_size_of
 from atom.mono.plan.execution import BLOCKS
 from atom.mono.plan.shard import shard_refusal
 from atom.plugin.prepare import is_sglang, is_vllm
 from atom.utils import resolve_obj_by_qualname
+
+CU_MASK_VARIABLES = ("ROC_GLOBAL_CU_MASK", "HSA_CU_MASK", "HIP_CU_MASK")
+
+
+def cu_mask_variables() -> list[tuple[str, str]]:
+    """``(name, value)`` of every CU-mask variable this process's environment
+    sets (non-empty). A device masked this way still reports all its CUs, so a
+    launch that needs a number of them asks here."""
+    return [
+        (name, os.environ[name]) for name in CU_MASK_VARIABLES if os.environ.get(name)
+    ]
+
+
+def _fabric_supported() -> bool:
+    from atom.mono.runtime.hip_fabric import fabric_supported
+
+    return fabric_supported()
 
 
 def _gfx() -> str:
@@ -83,12 +102,24 @@ def dp_attention_ranks(atom_config) -> int:
     return dp if dpa and dp > 1 else 0
 
 
-def peer_memory_refusals(atom_config) -> list[tuple[bool, str]]:
+def peer_memory_refusals(
+    atom_config, fabric_buffers: bool = False
+) -> list[tuple[bool, str]]:
     """``(holds, why not)`` of any launch that maps its TP group's peer
-    buffers (HIP IPC): a model's mono kernels and the shared mono LM head
-    alike. HIP IPC cannot reach a GPU on another node."""
+    buffers: a model's mono kernels and the shared mono LM head alike. HIP IPC
+    cannot reach a GPU on another node, so a TP group spanning nodes is refused
+    unless the caller's peer buffers all take the fabric path
+    (``fabric_buffers``: ``SymmetricPeerBuffer`` / ``PeerView``) and the HIP
+    runtime has the fabric-handle API."""
+    if not atom_config.is_multinode_tp:
+        return [(True, "")]
+    if not fabric_buffers:
+        return [(False, "TP group spans nodes (HIP IPC peer memory)")]
     return [
-        (not atom_config.is_multinode_tp, "TP group spans nodes (HIP IPC peer memory)")
+        (
+            _fabric_supported(),
+            "TP group spans nodes and the HIP runtime has no fabric-handle API",
+        )
     ]
 
 
@@ -102,6 +133,7 @@ def common_refusals(
     refuse_decode_cp: bool = True,
     refuse_prefill_tbo: bool = True,
     refuse_weight_updates: bool = True,
+    fabric_peer_buffers: bool = False,
     refuse_routed_experts_capture: bool = True,
 ) -> list[tuple[bool, str]]:
     """``(holds, why not)`` of the conditions every mono model needs: ``dims``
@@ -110,6 +142,9 @@ def common_refusals(
     ``supported_dpa`` ranks with the MoE expert parallel (``dims(1, ranks)``)
     or TP (``dims(ranks)``) over them; no pipeline or context parallelism, no
     TBO, not a plugin.
+
+    ``fabric_peer_buffers``: the model's peer buffers all take the fabric path, so a
+    TP group across nodes is not refused (``peer_memory_refusals``).
 
     ``refuse_tr_hybrid`` gates one more check: no TR_HYBRID graph mode.
     MiniMax-M3 and DeepSeek-V4.1 mono wraps the *compiled* inner model, so a
@@ -182,7 +217,7 @@ def common_refusals(
             "decode CP",
         ),
         (pcp_group_size_of(atom_config) == 1, "prefill CP or Ulysses SP"),
-        *peer_memory_refusals(atom_config),
+        *peer_memory_refusals(atom_config, fabric_peer_buffers),
         (not atom_config.enable_tbo_decode, "decode TBO"),
         (not (refuse_prefill_tbo and atom_config.enable_tbo), "prefill TBO"),
         (not (is_vllm() or is_sglang()), "plugin mode"),
