@@ -268,11 +268,14 @@ def _can_all_gather(keys: torch.Tensor, group) -> bool:
     So the decision reads only inputs that are identical on every rank by
     construction, and nothing here can raise:
 
-    * ``ATOM_USE_CUSTOM_ALL_GATHER`` -- the repo-wide opt-out for aiter's custom
-      gather (``embed_head.py`` passes it as ``use_custom``). It is set
-      process-wide, never per rank. Honouring it is also what makes this
-      transport switchable at all: without it, an operator who disabled the
-      custom gather everywhere else still got it here.
+    * ``ATOM_USE_CUSTOM_ALL_GATHER`` -- the opt-out for aiter's custom gather
+      of the large gathers (``embed_head.py`` passes it as ``use_custom``). It
+      is set process-wide, never per rank. Honouring it is also what makes
+      this transport switchable at all: without it, an operator who disabled
+      the custom gather for the other large gathers still got it here. (The
+      lossless race draft's small per-position records do not read it; their
+      own switch is ``ATOM_SPEC_LOSSLESS_RACE_CUSTOM_GATHER``,
+      ``race_sample.race_custom_gather``.)
     * the group's ``ca_comm`` and its ``disabled`` flag -- both fixed when the
       group was built, from world size and topology, which every rank shares.
     * ``should_custom_ag`` -- a pure function of payload bytes and contiguity.

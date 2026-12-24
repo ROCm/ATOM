@@ -120,6 +120,11 @@ RUN mkdir -p /usr/lib64 && ln -sf /lib/x86_64-linux-gnu/libc.so /usr/lib64/libc.
 # install below refers to /opt/rocm/share/amd_smi.
 RUN ln -s ${ROCM_HOME} /opt/rocm
 
+# rocprofiler-register attaches a tool on torch import, which turns off HIP's
+# device-memory queue signals. Set 1 to profile: at 0 torch.profiler records no
+# GPU kernels.
+ENV ROCPROFILER_REGISTER_ENABLED=0
+
 # amdsmi backs numa_utils' optional NUMA detection. Install the SDK's package
 # where it is pip-installable; never PyPI's wheel, which is ABI-incompatible
 # with the SDK's libamd_smi.so and breaks every import that touches amdsmi.
@@ -487,13 +492,17 @@ RUN echo "========== Install atomesh binary ==========" && \
 
 # ========== LMCache for KV offload ==========
 # Built from source: no ROCm 10 wheel. Needs >= v0.5.0 for C++20 (torch 2.14).
-ARG LMCACHE_TAG=v0.5.6
-RUN echo "========== [ATOM] LMCache HIP cuda_ops (${LMCACHE_TAG}, arch=${PYTORCH_ROCM_ARCH}) ==========" && \
-    git clone https://github.com/LMCache/LMCache.git /opt/LMCache && \
-    cd /opt/LMCache && git checkout ${LMCACHE_TAG} && \
+# LMCache >= v0.5.9 ships the legacy in-process engine in lmcache_inprocess.
+ARG LMCACHE_TAG=v0.6.0rc1
+ARG LMCACHE_INPROCESS_TAG=v0.1.0rc4
+RUN echo "========== [ATOM] LMCache HIP cuda_ops (${LMCACHE_TAG}, inprocess=${LMCACHE_INPROCESS_TAG}, arch=${PYTORCH_ROCM_ARCH}) ==========" && \
+    git clone --depth 1 --branch "${LMCACHE_TAG}" https://github.com/LMCache/LMCache.git /opt/LMCache && \
+    cd /opt/LMCache && \
     "${VENV_PYTHON}" -m pip install -r requirements/build.txt && \
     CXX=hipcc BUILD_WITH_HIP=1 \
-      "${VENV_PYTHON}" -m pip install -e . --no-build-isolation --no-deps && \
+      "${VENV_PYTHON}" -m pip install . --no-build-isolation --no-deps && \
+    git clone --depth 1 --branch "${LMCACHE_INPROCESS_TAG}" https://github.com/LMCache/LMCache_inprocess.git /opt/LMCache_inprocess && \
+    "${VENV_PYTHON}" -m pip install /opt/LMCache_inprocess --no-build-isolation --no-deps && \
     "${VENV_PYTHON}" -m pip install \
         --extra-index-url "${ROCM_INDEX_URL}" \
         -r requirements/common.txt \
@@ -507,11 +516,13 @@ RUN echo "========== [ATOM] LMCache HIP cuda_ops (${LMCACHE_TAG}, arch=${PYTORCH
     "${VENV_PYTHON}" -c "import torch; \
       torch.cuda.is_available = lambda: True; \
       import lmcache, lmcache.cuda_ops; \
-      from lmcache.v1.cache_engine import LMCacheEngineBuilder; \
+      from lmcache.integration.atom import AtomMPSchedulerAdapter, lmcache_chunk_hashes; \
+      from lmcache.inprocess.v1.cache_engine import LMCacheEngineBuilder; \
       from lmcache.v1.memory_management import MemoryFormat; \
-      from lmcache.v1.lookup_client.factory import LookupClientFactory; \
-      from lmcache.v1.config import LMCacheEngineConfig; \
-      from lmcache.v1.metadata import LMCacheMetadata; \
+      from lmcache.inprocess.v1.lookup_client.factory import LookupClientFactory; \
+      from lmcache.inprocess.v1.config import LMCacheEngineConfig; \
+      from lmcache.inprocess.v1.metadata import LMCacheMetadata; \
+      assert AtomMPSchedulerAdapter.ACCEPTS_CALLER_CHUNK_HASHES; \
       assert 'rocm' in torch.__version__, torch.__version__; \
       assert lmcache.cuda_ops.__file__.endswith('.so'), lmcache.cuda_ops.__file__; \
       assert hasattr(lmcache.cuda_ops, 'execute_object_group_transfer'), 'cuda_ops extension is incomplete'; \
