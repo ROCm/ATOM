@@ -10,6 +10,7 @@ import socket
 import subprocess
 import sys
 import textwrap
+import threading
 import time
 
 import pytest
@@ -232,3 +233,90 @@ def test_the_server_dies_with_a_killed_engine(fake_bin, tmp_path):
     finally:
         if engine.poll() is None:
             engine.kill()
+
+
+def _start_in_thread(cfg):
+    """start_owned_server(cfg) on a thread; its server or exception lands in box."""
+    box = {}
+
+    def run():
+        try:
+            box["server"] = start_owned_server(cfg)
+        except BaseException as exc:  # noqa: BLE001
+            box["error"] = exc
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    return t, box
+
+
+def _wait_reserved(port, timeout=10.0):
+    """Until some engine holds the port's reservation (its abstract socket)."""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            probe.bind(f"\0atom-lmcache-owned-server:127.0.0.1:{port}")
+        except OSError:
+            return
+        finally:
+            probe.close()
+        time.sleep(0.02)
+    pytest.fail("no engine reserved the port")
+
+
+def test_two_engines_on_one_port_the_second_fails(fake_bin):
+    """The race the probe alone left open: the first engine's server is still
+    starting (not yet listening) when a second engine starts on the same port.
+    The second must fail, not later adopt the first one's server."""
+    port = _free_port()
+    first, box = _start_in_thread(_cfg(fake_bin, port, ["--slow"]))
+    _wait_reserved(port)
+    with pytest.raises(RuntimeError, match="reserved by another engine"):
+        start_owned_server(_cfg(fake_bin, port, True))
+    first.join(30)
+    server = box.get("server")
+    assert server is not None, box.get("error")
+    try:
+        assert _alive(server.pid)
+    finally:
+        server.stop()
+    # released with the server: the port can be owned again
+    again = start_owned_server(_cfg(fake_bin, port, True))
+    again.stop()
+
+
+def test_a_foreign_listener_mid_startup_fails_closed(fake_bin):
+    """Someone else opens the port while our server is starting: the start
+    fails rather than taking their listener for our server, and our child is
+    not left behind."""
+    port = _free_port()
+    starting, box = _start_in_thread(_cfg(fake_bin, port, ["--slow"]))
+    _wait_reserved(port)
+    with socket.socket() as squatter:
+        squatter.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        squatter.bind(("127.0.0.1", port))
+        squatter.listen(1)
+        starting.join(30)
+        assert not starting.is_alive()
+        assert "server" not in box
+        assert isinstance(box.get("error"), RuntimeError)
+        assert "belongs to another process" in str(box["error"])
+    # the reservation went with the failed start
+    start_owned_server(_cfg(fake_bin, port, True)).stop()
+
+
+def test_our_listener_is_recognised_as_ours(fake_bin):
+    from atom.kv_transfer.offload.mp import owned_server as mod
+
+    port = _free_port()
+    server = start_owned_server(_cfg(fake_bin, port, True))
+    stranger = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        assert mod._listener_owner(port, server.pid) is True
+        assert mod._listener_owner(port, stranger.pid) is False
+    finally:
+        stranger.kill()
+        stranger.wait()
+        server.stop()
+    assert mod._listener_owner(port, server.pid) is None

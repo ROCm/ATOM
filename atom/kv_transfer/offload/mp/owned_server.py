@@ -20,7 +20,13 @@ instead of connecting to one started beside it:
   (``PR_SET_PDEATHSIG``), so no path leaves a server holding a dead engine's
   memory;
 * the port must be free when the engine starts: a server already listening is
-  refused rather than reused, because it may hold a previous engine's pool.
+  refused rather than reused, because it may hold a previous engine's pool;
+* the engine reserves the port for its lifetime (an abstract unix socket named
+  after it, which the kernel frees when the engine dies), so a second engine
+  starting on the same port fails instead of adopting the first one's server;
+* the server counts as up only once the listener on the port is a socket of
+  the child (or its descendants): a listener anyone else opened during
+  startup fails the start (fail-closed) rather than being taken for ours.
 
 The value is the extra ``lmcache server`` arguments, a list of strings or one
 shell-quoted string (``--host``/``--port`` come from ``lmcache.mp.host`` /
@@ -114,6 +120,91 @@ def _endpoint(extra: Mapping[str, Any]) -> tuple[str, int]:
     return ("127.0.0.1" if host == "localhost" else host), port
 
 
+def _reserve_port(host: str, port: int) -> socket.socket:
+    """This engine's claim on ``host:port``, held until `stop` closes it.
+
+    An abstract unix socket: binding is atomic, the name lives in the network
+    namespace the port does (so engines in containers sharing the host network
+    see each other), and the kernel drops it when the engine dies however it
+    dies. Non-inheritable, like every Python socket: the server never holds it.
+    """
+    lock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        lock.bind(f"\0atom-lmcache-owned-server:{host}:{port}")
+    except OSError as exc:
+        lock.close()
+        raise RuntimeError(
+            f"{OWNED_SERVER_KEY}: {host}:{port} is reserved by another engine's "
+            "owned LMCache server; pick another lmcache.mp.port"
+        ) from exc
+    return lock
+
+
+def _listener_inodes(port: int) -> set[int]:
+    """Socket inodes LISTENing on ``port`` (any address), this netns."""
+    inodes: set[int] = set()
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(table) as f:
+                rows = f.read().splitlines()[1:]
+        except FileNotFoundError:
+            continue
+        for row in rows:
+            cols = row.split()
+            if len(cols) > 9 and cols[3] == "0A" and int(cols[1].rsplit(":", 1)[1], 16) == port:
+                inodes.add(int(cols[9]))
+    return inodes
+
+
+def _process_tree(pid: int) -> set[int]:
+    """``pid`` and its live descendants."""
+    children: dict[int, list[int]] = {}
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/stat") as f:
+                ppid = int(f.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, IndexError, ValueError):
+            continue
+        children.setdefault(ppid, []).append(int(entry))
+    tree, todo = set(), [pid]
+    while todo:
+        p = todo.pop()
+        if p not in tree:
+            tree.add(p)
+            todo.extend(children.get(p, ()))
+    return tree
+
+
+def _socket_inodes(pid: int) -> set[int]:
+    inodes: set[int] = set()
+    try:
+        fds = os.listdir(f"/proc/{pid}/fd")
+    except OSError:
+        return inodes
+    for fd in fds:
+        try:
+            link = os.readlink(f"/proc/{pid}/fd/{fd}")
+        except OSError:
+            continue
+        if link.startswith("socket:["):
+            inodes.add(int(link[8:-1]))
+    return inodes
+
+
+def _listener_owner(port: int, pid: int) -> bool | None:
+    """None: nothing listens on ``port``; True: the listener is a socket of
+    ``pid`` or a descendant; False: someone else's."""
+    listeners = _listener_inodes(port)
+    if not listeners:
+        return None
+    ours = set()
+    for p in _process_tree(pid):
+        ours |= _socket_inodes(p)
+    return bool(listeners & ours)
+
+
 def _listening(host: str, port: int) -> bool:
     try:
         with socket.create_connection((host, port), timeout=1.0):
@@ -142,11 +233,14 @@ def _die_with(parent: int):
 class OwnedLMCacheServer:
     """A running `lmcache server` child; `stop` is idempotent."""
 
-    def __init__(self, proc: subprocess.Popen, host: str, port: int, log) -> None:
+    def __init__(
+        self, proc: subprocess.Popen, host: str, port: int, log, reservation=None
+    ) -> None:
         self.proc = proc
         self.host = host
         self.port = port
         self._log = log
+        self._reservation = reservation
 
     @property
     def pid(self) -> int:
@@ -167,6 +261,9 @@ class OwnedLMCacheServer:
         if self._log is not None:
             self._log.close()
             self._log = None
+        if self._reservation is not None:
+            self._reservation.close()  # after the server is gone: the port is free
+            self._reservation = None
 
 
 def start_owned_server(kv_transfer_config: Any) -> OwnedLMCacheServer | None:
@@ -186,6 +283,15 @@ def start_owned_server(kv_transfer_config: Any) -> OwnedLMCacheServer | None:
             f"{OWNED_SERVER_KEY}: --host/--port come from lmcache.mp.host/port"
         )
     host, port = _endpoint(extra)
+    reservation = _reserve_port(host, port)
+    try:
+        return _start(extra, args, host, port, reservation)
+    except BaseException:
+        reservation.close()
+        raise
+
+
+def _start(extra, args, host, port, reservation) -> OwnedLMCacheServer:
     if _listening(host, port):
         raise RuntimeError(
             f"{OWNED_SERVER_KEY}: {host}:{port} already has a listener. An "
@@ -215,13 +321,20 @@ def start_owned_server(kv_transfer_config: Any) -> OwnedLMCacheServer | None:
         if log is not None:
             log.close()
         raise
-    server = OwnedLMCacheServer(proc, host, port, log)
+    server = OwnedLMCacheServer(proc, host, port, log, reservation)
     atexit.register(server.stop)
     deadline = time.monotonic() + timeout
     while True:
-        # A listener only counts while our child is alive: one that exited
-        # (e.g. port lost to another process) must not be taken for ours.
-        if proc.poll() is None and _listening(host, port) and proc.poll() is None:
+        # Up only when the listener is our child's own socket: a listener
+        # someone else opened during startup is not our server (fail-closed).
+        owner = _listener_owner(port, proc.pid) if proc.poll() is None else None
+        if owner is False:
+            server.stop()
+            raise RuntimeError(
+                f"{OWNED_SERVER_KEY}: the listener on {host}:{port} belongs to "
+                "another process, not the owned LMCache server; refusing it"
+            )
+        if owner and proc.poll() is None:
             break
         if proc.poll() is not None:
             server.stop()
