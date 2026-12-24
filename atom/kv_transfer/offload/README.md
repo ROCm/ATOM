@@ -1556,10 +1556,12 @@ one of their own as well, for PAGE and SLOT together.
   recomputes. An event that cannot be recorded fails everything it was for: the
   step's dense loads and saves, each through its own path, or its state or DSV4
   loads.
-- **On the host.** A `wait_event` left pending on a side stream can deadlock
-  with a forward kernel that needs every CU co-resident. The one device-side
-  wait is the Mooncake Store's on side streams (below), allowed only where no
-  forward kernel needs every CU (`forward_shares_cus`).
+- **On the host.** Wherever a forward kernel may need every CU co-resident, the
+  wait belongs on the host: a `wait_event` left pending on a side stream can
+  deadlock with it. The in-process LMCache paths cannot rule such a kernel out,
+  so they always wait on the host. A Mooncake Store on side streams waits on the
+  GPU (below): side streams run only where no forward kernel needs every CU
+  (`forward_shares_cus`).
 - **Not fenced here.** Mooncake Store and `umbp_offload` KV loads unpack on the
   forward's stream, which orders them. A Mooncake Store worker on side streams
   (a DWDP P/D prefill) takes the step's fence instead and passes it to every
