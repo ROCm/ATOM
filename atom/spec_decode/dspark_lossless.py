@@ -76,11 +76,37 @@ _RACE_SLOT_OVERSUBSCRIBE = 2
 
 
 def lossless_unsupported_reason(drafter) -> str | None:
-    """Why this engine cannot arm the feature it was asked for, or None.
+    """Why this engine cannot arm the DSpark draft it was asked for, or None:
+    the engine's (`engine_lossless_unsupported_reason`), then the Markov
+    head's sampled op.
 
     The text completes "ATOM_SPEC_LOSSLESS_SAMPLING ..."; the caller warns
     with it and keeps the greedy pair.
     """
+    reason = engine_lossless_unsupported_reason(drafter)
+    if reason is not None:
+        return reason
+    head = drafter.model.markov_head
+    weights = [head.markov_w1.weight, head.markov_w2.weight]
+    if weights[0].is_meta:
+        # Built ahead of its weights, which then land on the drafter's device:
+        # ask about weights like them there.
+        weights = [
+            torch.empty(0, *w.shape[1:], dtype=w.dtype, device=drafter.device)
+            for w in weights
+        ]
+    unsupported = sampled_weights_unsupported(*weights)
+    if unsupported is not None:
+        # Checked once here so the sampled op never has to fail mid-serve.
+        return f"cannot run the fused sampled draft ({unsupported})."
+    return None
+
+
+def engine_lossless_unsupported_reason(drafter) -> str | None:
+    """Why this engine cannot arm a sampled draft of any flavor, or None: the
+    draft width, the verify's ops, logits dtype and GPU, and the engine's
+    role and parallelism. The text completes "ATOM_SPEC_LOSSLESS_SAMPLING
+    ..." as `lossless_unsupported_reason`'s does."""
     config = drafter.config
     if drafter.draft_tokens_per_seq != drafter.mtp_k:
         # The store holds `draft_tokens_per_seq` q rows per slot but the verify
@@ -108,19 +134,6 @@ def lossless_unsupported_reason(drafter) -> str | None:
             f"has kernels for {', '.join(IMPLEMENTED_ARCHS)} only; this GPU is "
             f"{arch}."
         )
-    head = drafter.model.markov_head
-    weights = [head.markov_w1.weight, head.markov_w2.weight]
-    if weights[0].is_meta:
-        # Built ahead of its weights, which then land on the drafter's device:
-        # ask about weights like them there.
-        weights = [
-            torch.empty(0, *w.shape[1:], dtype=w.dtype, device=drafter.device)
-            for w in weights
-        ]
-    unsupported = sampled_weights_unsupported(*weights)
-    if unsupported is not None:
-        # Checked once here so the sampled op never has to fail mid-serve.
-        return f"cannot run the fused sampled draft ({unsupported})."
     if _verifies_nothing(config):
         # A P/D producer drafts only for handoff and never verifies; the
         # consumer has no q for a handed-off request.
@@ -224,7 +237,7 @@ class DSparkLossless:
                 type(drafter.model).__name__,
             )
             return None
-        reason = lossless_unsupported_reason(drafter)
+        reason = cls.unsupported_reason(drafter)
         if reason is not None:
             _refuse_greedy_fallback_under_forced_acceptance(drafter, reason)
             logger.warning(
@@ -263,14 +276,11 @@ class DSparkLossless:
         target, bound at load."""
         max_bs = drafter.config.max_num_seqs
         draft_tokens_per_seq = drafter.draft_tokens_per_seq
-        vocab_size = int(drafter.model.vocab_size)
         device = drafter.device
         q_slots = _Q_SLOT_OVERSUBSCRIBE * max_bs
         # One q row block per live request, not per batch slot: the verify
         # reads it a step later, after the batch may have been reordered.
-        self.q_store = SparseQStore.allocate(
-            q_slots * draft_tokens_per_seq, num_q_candidates_for(vocab_size), device
-        )
+        self.q_store = self._q_store(drafter, q_slots)
         # Members of the runner's `sampling` publication, uploaded by the H2D
         # `prepare_sample` issues; its `begin()` waits out the previous upload.
         # The Philox key, the first q row each batch row drafts into, and the
@@ -306,6 +316,23 @@ class DSparkLossless:
             seed=self.seed.np,
             q_row_base=self.q_row_base.np,
             verify_q_row_base=self.verify_q_row_base.np,
+        )
+
+    @staticmethod
+    def unsupported_reason(drafter) -> str | None:
+        """Why ``drafter``'s engine cannot arm this flavor's sampled draft, or
+        None (`lossless_unsupported_reason`)."""
+        return lossless_unsupported_reason(drafter)
+
+    @staticmethod
+    def _q_store(drafter, num_q_slots: int) -> SparseQStore:
+        """The draft's q store: ``num_q_slots`` blocks of
+        `draft_tokens_per_seq` rows, each row the draft's top candidates of
+        its vocab (`num_q_candidates_for`)."""
+        return SparseQStore.allocate(
+            num_q_slots * drafter.draft_tokens_per_seq,
+            num_q_candidates_for(int(drafter.model.vocab_size)),
+            drafter.device,
         )
 
     def _arm_race(self, drafter, vocab_size: int, shard) -> None:
