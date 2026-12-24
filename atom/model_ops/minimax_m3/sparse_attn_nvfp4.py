@@ -248,9 +248,9 @@ def _even_rows(rows: int, rows_per_request: int, xcds: int) -> int:
     whole requests of 8 rows leave 8 rows on it at 1-8 requests and 16 at 9-16, an equal
     share one row a request. Taken where that is at least two rows less (at 7 and 15
     requests it is one) and at most ``EVEN_ROWS_MOST``. MI455X TP4, M3.1's decode graphs
-    of 8 rows a request behind the candidate exchange, us a layer of a whole step
-    against whole requests: 8 rows -0.60, 16 -0.50, 24 -0.71, 32 -0.47, 40 -0.75, 48
-    -0.88, 72 -0.69, 80 -0.31, 96 -0.67; 56, not taken: -0.13."""
+    of 8 rows a request behind the candidate exchange: a layer was faster than with whole
+    requests at every row count measured (8 to 48, 72, 80 and 96), and at 56 rows, which
+    are not taken, only slightly."""
     even = -(-rows // xcds)
     whole = -(-rows // (rows_per_request * xcds)) * rows_per_request
     taken = whole - even > 1 and even <= EVEN_ROWS_MOST

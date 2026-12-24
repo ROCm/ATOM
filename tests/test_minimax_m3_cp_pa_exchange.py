@@ -70,7 +70,8 @@ def step(monkeypatch):
     production's launches: "scorer", "exchange", "attention" (`_layer`)."""
 
     def install(
-        on=True, reduce=True, xcd_rows=0, there=True, max_rows=256, gfx950=False
+        on=True, reduce=True, xcd_rows=0, there=True, max_rows=256, gfx950=False,
+        qkv_score=True,
     ):  # fmt: skip
         for name, module in ATOM.items():
             monkeypatch.setitem(sys.modules, name, module)
@@ -98,6 +99,7 @@ def step(monkeypatch):
         monkeypatch.setattr(exchange, "_CALL_PERIOD", period)
         for name, value in (
             ("ATOM_M3_CP_PA_EXCHANGE", on),
+            ("ATOM_M3_QKV_SCORE", qkv_score),
             ("ATOM_M3_PA_FUSED_REDUCE", reduce),
             ("ATOM_M3_PA_XCD_ROWS", xcd_rows),
         ):
@@ -289,6 +291,25 @@ def test_the_split_is_todays(step, monkeypatch, xcd_rows):
             given.codes, given.scales, quantized_direct=False, rows_per_request=QL,
         )  # fmt: skip
         assert ext.log[-1][1]["split"] == ext.asked["split"] == seen["split"], batch
+
+
+@pytest.mark.parametrize(
+    "qkv_score, batch, taken",
+    [(False, 1, False), (False, 4, False), (False, 5, True), (False, 16, True), (False, 17, False)]
+    + [(True, 1, True), (True, 4, True), (True, 5, True), (True, 16, True), (True, 17, False)],
+)  # fmt: skip
+def test_below_40_rows_only_with_the_qkv_score_launch(step, qkv_score, batch, taken):
+    """Below 40 rows it was measured behind ATOM_M3_QKV_SCORE's launch only: without that
+    switch such a step keeps today's launches, and the extension is not asked."""
+    ext, lines = step(qkv_score=qkv_score)
+    _decode(_layer(ext), batch)
+    assert _kinds(ext) == (["scorer", "fused"] if taken else TODAY)
+    assert ext.loaded == taken and len(lines) == 1
+    span = "8 to 128" if qkv_score else "40 to 128"
+    if taken:
+        assert lines[0].startswith(ARMED.replace("8 to 128", span))
+    else:
+        assert lines == [f"{DECLINED}{batch * QL} rows, it takes {span}"]
 
 
 NEEDS = (

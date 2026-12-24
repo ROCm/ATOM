@@ -27,8 +27,10 @@ from atom.utils import envs
 logger = logging.getLogger("atom")
 
 # Rows of a step it takes: where it was measured against today's launches (MI455X TP4,
-# 1-16 requests of 8 rows, 1-4 behind ATOM_M3_QKV_SCORE's launch: faster at every count).
-ROWS = 8, 128
+# requests of 8 rows; faster at every count). Below 40 rows that was behind
+# ATOM_M3_QKV_SCORE's launch only, so without that switch they keep today's launches.
+ROWS = 40, 128
+ROWS_WITH_QKV_SCORE = 8, 128
 
 _logged: set[str] = set()
 
@@ -81,8 +83,9 @@ class ExchangingAttention:
         attn, rows = self.attn, scores.shape[1]
         if not self.recorded:
             return "an eager step"
-        if not ROWS[0] <= rows <= ROWS[1]:
-            return f"{rows} rows, it takes {ROWS[0]} to {ROWS[1]}"
+        least, most = ROWS_WITH_QKV_SCORE if envs.ATOM_M3_QKV_SCORE else ROWS
+        if not least <= rows <= most:
+            return f"{rows} rows, it takes {least} to {most}"
         if attn.index_topk_cache_state is not None:
             return "layers without an index top-k of their own reuse the selection"
         # where `_flydsl_attention` runs the merge in the attention, which this replaces
@@ -134,7 +137,8 @@ class ExchangingAttention:
             "armed",
             "armed: decode graphs of %d to %d rows exchange in their attention (first: "
             "%d rows, %d workgroups a row, %d wave groups each)",
-            *ROWS,
+            least,
+            most,
             rows,
             parts,
             page_groups,
