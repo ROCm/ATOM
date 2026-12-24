@@ -19,4 +19,3 @@ pub mod sources;
 pub mod vllm_keys;
 
 pub use sources::{KeyRule, OffloadReport, StorageBackend, StorageSourceConfig, StorageSources};
-pub use vllm_keys::{HashAlgo, VllmBlockRule};
