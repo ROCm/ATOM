@@ -648,6 +648,7 @@ class RLTrainer:
         self._val_dataset: Any = None
         # Running prompt cursor for DAPO dynamic sampling (advances across
         # generation rounds, not just steps).
+        self._prefilter = None
         self._prompt_cursor: int = 0
         self._prompt_perm: Any = None
         # Background generation of the next step (controller.ray.one_step_off_policy).
@@ -2673,6 +2674,34 @@ class RLTrainer:
         start = step * num_prompts
         return self._get_prompts_range(start, num_prompts)
 
+    def _init_greso(self, group_size):
+        dapo = getattr(self.config.algorithm, "dapo", None)
+        cfg = getattr(dapo, "prefilter", None)
+        if not cfg or not cfg.enabled:
+            return
+        from atomrl.algorithms.greso import GRESOPrefilter
+
+        if (self.config.algorithm.name.lower() != "dapo" or not dapo.filter_groups.enable
+                or group_size < 2 or not self._dataset):
+            raise ValueError("GRESO requires DAPO filter_groups, a dataset and group size >= 2")
+        self._prefilter = GRESOPrefilter(cfg, self.config.seed)
+
+    def _select_greso(self, count):
+        """Scan in dataset order. After 16 candidates per slot force progress."""
+        ids = []
+        sampler = self._prefilter
+        with sampler.lock:
+            first = self._prompt_cursor
+            while len(ids) < count:
+                pos = self._prompt_cursor % len(self._dataset)
+                key = self._prompt_perm[pos] if self._prompt_perm is not None else pos
+                force = self._prompt_cursor - first >= 16 * count
+                self._prompt_cursor += 1
+                if sampler.select(key, force=force):
+                    ids.append(key)
+        pairs = [self._extract_prompt_gt(self._dataset[i]) for i in ids]
+        return [p for p, _ in pairs], [gt for _, gt in pairs], ids
+
     def _get_prompts_range(self, start: int, count: int) -> tuple[list[str], list[str]]:
         """Get ``count`` (prompt, ground_truth) pairs starting at global index ``start``.
 
@@ -3646,9 +3675,13 @@ class RLTrainer:
 
         while kept_prompts < train_prompts and rounds < max_rounds:
             rounds += 1
-            prompts, gts = self._get_prompts_range(self._prompt_cursor, gen_prompts)
             first_group = self._prompt_cursor
-            self._prompt_cursor += gen_prompts
+            sampler = getattr(self, "_prefilter", None)
+            if sampler is None:
+                prompts, gts = self._get_prompts_range(self._prompt_cursor, gen_prompts)
+                self._prompt_cursor += gen_prompts
+            else:
+                prompts, gts, sample_ids = self._select_greso(gen_prompts)
             seqs, mask, plen, lp, rag = _one_round(prompts)
             if observed:
                 rag = {**rag, **_insight_ids(first_group, int(seqs.shape[0]), g)}
@@ -3659,6 +3692,13 @@ class RLTrainer:
             )
 
             uids = [i // g for i in range(seqs.shape[0])]
+            if sampler is not None:
+                observed_accs = list(accs)
+                if self._is_distributed and not self._use_ray_controller:
+                    shared = [observed_accs]
+                    torch.distributed.broadcast_object_list(shared, src=0)
+                    observed_accs = shared[0]
+                sampler.observe(sample_ids, observed_accs)
             keep_mask, kept_uids = filter_groups_keep_mask(accs, uids)
             kept_idx = [i for i, k in enumerate(keep_mask.tolist()) if k]
             if observed:
@@ -4709,6 +4749,7 @@ class RLTrainer:
             )
 
         self._prompt_cursor = self._resume_prompt_cursor(start_step, num_generations)
+        self._init_greso(num_generations)
 
         # On resume, push the restored actor weights to the rollout engine BEFORE
         # the first rollout. Otherwise the engine would start from the base model
@@ -5371,6 +5412,8 @@ class RLTrainer:
                 val_metrics = self.run_validation()
                 metrics.update(val_metrics)
 
+            if getattr(self, "_prefilter", None) is not None:
+                metrics.update(self._prefilter.end_step())
             self.last_metrics = metrics
             for k, v in metrics.items():
                 self._metrics.update(k, v)
@@ -5992,6 +6035,7 @@ class RLTrainer:
         total_steps = int(self.config.num_training_steps)
         start_step = self._resume_step
         self._prompt_cursor = self._resume_prompt_cursor(start_step, num_generations)
+        self._init_greso(num_generations)
         use_ray_rollout = bool(
             (
                 getattr(self, "_ray_use_vllm", False)
@@ -6528,6 +6572,8 @@ class RLTrainer:
                 response_lengths,
             )
 
+            if getattr(self, "_prefilter", None) is not None:
+                metrics.update(self._prefilter.end_step())
             self.last_metrics = metrics
             for k, v in metrics.items():
                 self._metrics.update(k, v)
