@@ -431,6 +431,8 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
         request that now owns the slot is parked, but the slot's previous owner
         may still have a forward running that writes it. `unpack` synchronizes
         its own stream before it returns, which covers the new owner's reads.
+        The event is not the KV leg's: that leg records its own in `super()`,
+        which has to run whatever becomes of the state legs.
         """
         loads = getattr(metadata, "state_loads", None)
         if not loads:
