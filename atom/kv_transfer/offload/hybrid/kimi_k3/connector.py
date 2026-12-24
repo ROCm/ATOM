@@ -459,7 +459,7 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
             self._fail_state_loads(loads)
             return
         deadline = self._state_transfer_deadline(metadata)
-        forward_fence = record_load_fence()
+        forward_fence = record_load_fence(self)
         for req_id, h, group in loads:
             # Isolate each submit (finding #4): a shut-down executor or an OS
             # thread refusal fails only this load -- settle its state leg False

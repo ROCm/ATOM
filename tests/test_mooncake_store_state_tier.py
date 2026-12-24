@@ -741,7 +741,7 @@ def test_a_stalled_save_is_called_stalled_inside_the_stores_window(cluster):
 def forward_done(monkeypatch):
     """The state loads of a test about something else find their fence done."""
     done = SimpleNamespace(synchronize=lambda: None)
-    monkeypatch.setattr(k3_connector, "record_load_fence", lambda: done)
+    monkeypatch.setattr(k3_connector, "record_load_fence", lambda _owner: done)
 
 
 @pytest.mark.parametrize("broken", [None, "record", "wait"])

@@ -58,9 +58,9 @@ from atom.kv_transfer.offload._offload_common import (
     OffloadWorkerMixin,
     build_offload_engine,
     pp_aware_rank_and_world,
-    record_save_fence,
     salt_kwargs,
     tokens_to_tensor,
+    try_record_fence,
     validated_kv_role,
     wait_load_fence,
     wait_save_fence,
@@ -261,18 +261,11 @@ class DenseOffloadConnector(OffloadWorkerMixin, KVConnectorBase):
         that waits on the event still goes out and fails at its wait, so both
         report a terminal. Loads that do not (`_fences_kv_loads`) are unaffected.
         """
-        try:
-            event = record_save_fence()
-        except Exception:
-            if not getattr(self, "_step_fence_failure_logged", False):
-                logger.exception(
-                    "LMCache offload: step fence creation failed; the step's "
-                    "saves fail, and so do its loads that wait on it"
-                )
-                self._step_fence_failure_logged = True
-            return None
-        self._step_fence_failure_logged = False
-        return event
+        return try_record_fence(
+            self,
+            "LMCache offload: step fence creation failed; the step's saves fail, "
+            "and so do its loads that wait on it",
+        )
 
     # -- copy daemon thread ----------------------------------------------
     def _source_group_safe(self, identity: SaveSourceGroupId) -> None:
