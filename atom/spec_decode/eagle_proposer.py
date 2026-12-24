@@ -133,6 +133,14 @@ class EagleProposer(Drafter):
         MRoPE drafts have not been validated with draft graphs and stay eager.
         """
         self.step = None
+        # Whether the drafter takes the `forward_with_head` /
+        # `compute_draft_ids_from_head` / `forward_draft_kv` contract (see
+        # `_step_forward`). Read once, here, like `_reuse_step_buffers`: a
+        # wrapper installed later (Qwen3.8's mono drafter) keeps the claim of
+        # the drafter it wraps.
+        self._draft_returns_head_input = getattr(
+            self.model, "draft_returns_head_input", False
+        )
         mrope = self.runner.use_mrope
         if (
             mrope and not getattr(self.model, "draft_graph_supports_mrope", False)
@@ -196,11 +204,12 @@ class EagleProposer(Drafter):
         ``forward_with_head``, here and in ``propose``'s other steps: its step
         already mixes the head's input, which its
         ``compute_draft_ids_from_head`` takes. On step 0 (decode or a non-PCP
-        prefill) it takes ``selected_rows`` and returns only those rows; the
-        draft-KV pass also hands it ``selected_rows``, with ``head=False``, and
-        reads nothing back (only the K/V and index keys it writes).
+        prefill) it takes ``selected_rows`` and returns only those rows, written
+        into ``out`` when given. The draft-KV pass calls its
+        ``forward_draft_kv(..., selected_rows)``, which writes the K/V and index
+        keys and returns nothing.
         """
-        if getattr(self.model, "draft_returns_head_input", False):
+        if self._draft_returns_head_input:
             return self.model.forward_with_head(input_ids, positions, hidden_states)
         return self.model(
             input_ids=input_ids, positions=positions, hidden_states=hidden_states
@@ -214,7 +223,7 @@ class EagleProposer(Drafter):
         `[:scheduled_bs]`: a capture bakes the length it was made at. Slicing
         is the caller's, on the way out.
         """
-        if getattr(self.model, "draft_returns_head_input", False):
+        if self._draft_returns_head_input:
             state, head_input = fwd_out
             assert self._reuse_step_buffers
             hidden_states.copy_(state[:running_bs])
@@ -406,25 +415,18 @@ class EagleProposer(Drafter):
         try:
             # As `_propose`'s step 0: a drafter that returns its head input
             # takes the whole (not query-sharded) stream with each sequence's
-            # last row as `selected_rows`. Only the K/V and index keys of this
-            # pass are read. The claim is read off the class: a failing
-            # `nn.Module` getattr would cost every other drafter here.
-            if not pcp_draft_prefill and getattr(
-                type(self.model), "draft_returns_head_input", False
-            ):
-                self.model.forward_with_head(
-                    d_input_ids,
-                    d_positions,
-                    d_hidden,
-                    selected_rows=last_token_indices,
-                    head=False,
+            # last row as `selected_rows`, in its cache-only entry: only the
+            # K/V and index keys of this pass are read.
+            if not pcp_draft_prefill and self._draft_returns_head_input:
+                self.model.forward_draft_kv(
+                    d_input_ids, d_positions, d_hidden, last_token_indices
                 )
-                return
-            self.model(
-                input_ids=d_input_ids,
-                positions=d_positions,
-                hidden_states=d_hidden,
-            )
+            else:
+                self.model(
+                    input_ids=d_input_ids,
+                    positions=d_positions,
+                    hidden_states=d_hidden,
+                )
         finally:
             context.is_draft = was_draft
 
@@ -803,6 +805,13 @@ class EagleProposer(Drafter):
                             hidden_states,
                         )
                     head_input = None
+                    # Step 0's one row per sequence lands in the step buffer
+                    # when the mid-steps read it from there.
+                    hidden_out = (
+                        self.step.buffer("hidden_states", running_bs)
+                        if i == 0 and self._reuse_step_buffers
+                        else None
+                    )
                     if i and self.step is not None:
                         # Steps 1+ are the declared pass: one row per sequence, at
                         # a batch the startup sweep already warmed. The head rides
@@ -813,27 +822,19 @@ class EagleProposer(Drafter):
                                 running_bs, d_input_ids, d_positions, d_hidden
                             ),
                         )
-                    elif not pcp_draft_prefill and getattr(
-                        self.model, "draft_returns_head_input", False
-                    ):
+                    elif not pcp_draft_prefill and self._draft_returns_head_input:
                         # (`_step_forward`) Step 0, decode or prefill, hands back
-                        # only each sequence's last row (`selected_rows`); how
-                        # much of the step runs on the other rows is the
-                        # drafter's call. A step 1+ that no declared pass covers
-                        # runs here, eagerly. PCP's query-sharded step 0 runs the
-                        # full forward below.
+                        # only each sequence's last row (`selected_rows`), in
+                        # `hidden_out` when given; how much of the step runs on
+                        # the other rows is the drafter's call. A step 1+ that
+                        # no declared pass covers runs here, eagerly. PCP's
+                        # query-sharded step 0 runs the full forward below.
                         ret_hidden_states, head_input = self.model.forward_with_head(
                             d_input_ids,
                             d_positions,
                             d_hidden,
                             selected_rows=None if i else last_token_indices,
-                            # Step 0 picks its rows straight into the step
-                            # buffer, as the index_select below does.
-                            out=(
-                                self.step.buffer("hidden_states", running_bs)
-                                if i == 0 and self._reuse_step_buffers
-                                else None
-                            ),
+                            out=hidden_out,
                         )
                         graphed_ids = None
                     else:
@@ -858,20 +859,10 @@ class EagleProposer(Drafter):
                     # Step 0 gathers one row per sequence out of the token stream;
                     # steps 1+ already are one row per sequence.
                     if i == 0:
-                        hidden_out = (
-                            self.step.buffer("hidden_states", running_bs)
-                            if self._reuse_step_buffers
-                            else None
-                        )
                         if head_input is not None:
-                            # Already in the buffer when the drafter picked
-                            # its rows into `out`; copy only a state it built.
-                            sample_hidden_states = (
-                                ret_hidden_states
-                                if hidden_out is None
-                                or ret_hidden_states.data_ptr() == hidden_out.data_ptr()
-                                else hidden_out.copy_(ret_hidden_states)
-                            )
+                            # `forward_with_head` returned the selected rows,
+                            # as `hidden_out` itself when given.
+                            sample_hidden_states = ret_hidden_states
                         else:
                             # out=None is index_select's own default: it allocates.
                             sample_hidden_states = torch.index_select(

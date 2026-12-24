@@ -207,7 +207,8 @@ class Qwen4ExpMTP(nn.Module):
     get_expert_mapping = Qwen4ExpForConditionalGeneration.get_expert_mapping
     draft_graph_supports_mrope = True
     reuse_draft_graph_step_buffers = True
-    draft_returns_head_input = True  # see `forward_with_head`
+    # `forward_with_head`, `compute_draft_ids_from_head`, `forward_draft_kv`
+    draft_returns_head_input = True
 
     @staticmethod
     def draft_graph_hidden_state_shape(draft_hf) -> tuple[int, ...]:
@@ -225,9 +226,9 @@ class Qwen4ExpMTP(nn.Module):
         )
         # Whether a prefill's first draft step (and the draft-KV pass), given
         # `selected_rows`, runs the attention onward on those rows only (see
-        # `forward_with_head`). TP1 only: that path runs unsharded, so under
-        # TP it would give up the sequence parallelism of the fc projections
-        # and hyper-connections.
+        # `forward_with_head`, `forward_draft_kv`). TP1 only: that path runs
+        # unsharded, so under TP it would give up the sequence parallelism of
+        # the fc projections and hyper-connections.
         self.draft_prefill_attends_selected_rows_only = (
             envs.ATOM_QWEN4_EXP_MTP_PREFILL_LAST_ROWS
             and get_tensor_model_parallel_world_size() == 1
@@ -261,42 +262,51 @@ class Qwen4ExpMTP(nn.Module):
     ) -> torch.Tensor:
         return self.model(input_ids, positions, hidden_states, inputs_embeds)
 
+    def _attends_selected_rows_only(self) -> bool:
+        """Whether this forward runs the layer from the attention on over
+        `selected_rows` only: a prefill, with the construction-time claim."""
+        return (
+            self.draft_prefill_attends_selected_rows_only
+            and get_forward_context().context.is_prefill
+        )
+
     def forward_with_head(
-        self,
-        input_ids,
-        positions,
-        hidden_states,
-        selected_rows=None,
-        *,
-        head=True,
-        out=None,
+        self, input_ids, positions, hidden_states, selected_rows=None, *, out=None
     ):
         """(state, head input) of a draft step (`EagleProposer`'s
-        `draft_returns_head_input`); with `selected_rows` (the first step)
-        only those rows'. On a prefill with
-        `draft_prefill_attends_selected_rows_only` every row writes its K/V
-        and index keys and the rest of the layer runs on the selected rows
-        only; otherwise the step runs every row and the selected rows are
-        picked from its output (into `out` when given). `head=False` (the
-        draft-KV pass, which reads only the K/V and index keys it writes)
-        returns `(None, None)` and skips the pick and the head's input."""
-        if (
-            selected_rows is not None
-            and self.draft_prefill_attends_selected_rows_only
-            and get_forward_context().context.is_prefill
-        ):
+        `draft_returns_head_input`); with `selected_rows` (step 0) only those
+        rows'. On a prefill with `draft_prefill_attends_selected_rows_only`
+        every row writes its K/V and index keys and the rest of the layer runs
+        on the selected rows only; otherwise the step runs every row and the
+        selected rows are picked from its output. With `out`, the state is
+        written into it on every path and the state returned is `out`."""
+        if self._attends_selected_rows_only():
+            # Without `selected_rows` the layer runs every row, as below.
             state = self.model(
                 input_ids, positions, hidden_states, selected_rows=selected_rows
             )
+            if out is not None:
+                state = out.copy_(state)
         else:
             state = self.model(input_ids, positions, hidden_states)
-            if not head:
-                return None, None
             if selected_rows is not None:
                 state = torch.index_select(state, 0, selected_rows, out=out)
-        if not head:
-            return None, None
+            elif out is not None:
+                state = out.copy_(state)
         return state, self._head_input(state)
+
+    def forward_draft_kv(
+        self, input_ids, positions, hidden_states, selected_rows
+    ) -> None:
+        """The draft-KV pass (`EagleProposer.compute_draft_kv`): writes every
+        row's draft K/V and index keys and returns nothing, so no row is
+        picked and no head input is built. On a prefill with
+        `draft_prefill_attends_selected_rows_only` the rest of the layer runs
+        on `selected_rows` only; otherwise on every row."""
+        if self._attends_selected_rows_only():
+            self.model(input_ids, positions, hidden_states, selected_rows=selected_rows)
+        else:
+            self.model(input_ids, positions, hidden_states)
 
     def compute_draft_ids_from_head(self, head_input, *, out):
         """The draft ids of `forward_with_head`'s head input."""

@@ -647,6 +647,9 @@ def test_drafter_selected_rows_match_the_full_forward(monkeypatch):
         _head_input=lambda state: state.sum(1),
         lm_head=SimpleNamespace(compute_argmax_token=argmax),
     )
+    mtp._attends_selected_rows_only = (
+        lambda: qwen4_exp_mtp.Qwen4ExpMTP._attends_selected_rows_only(mtp)
+    )
     state, head_input = qwen4_exp_mtp.Qwen4ExpMTP.forward_with_head(
         mtp, input_ids, positions, target_state, selected_rows=selected
     )

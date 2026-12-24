@@ -72,40 +72,42 @@ class MonoDraftModel(nn.Module):
             hidden = p.layers[0](positions, hidden, None)
         return hidden.view(-1, p.hc_count, p.hidden_size)
 
-    def forward_with_head(
-        self,
-        input_ids,
-        positions,
-        hidden_states,
-        selected_rows=None,
-        *,
-        head=True,
-        out=None,
+    def _attends_selected_rows_only(self, n: int) -> bool:
+        """Whether a step of ``n`` rows runs ATOM's layer from the attention on over ``selected_rows`` only: a prefill
+        past ``ROWS`` rows (up to it ``compact_forward`` serves it) whose wrapped drafter claims
+        ``draft_prefill_attends_selected_rows_only``."""
+        return (
+            n > ROWS
+            and self.model.draft_prefill_attends_selected_rows_only
+            and get_forward_context().context.is_prefill
+        )
+
+    def _layer_on_selected_rows(
+        self, input_ids, positions, hidden_states, selected_rows
     ):
-        """(state, head input) of a draft step; with ``selected_rows`` (the first step) only those rows'. On a prefill
-        (its first draft step and the draft-KV pass) a step of at most ``ROWS`` rows runs ``compact_forward`` over every
-        row, a larger one ATOM's layer, from the attention on over the selected rows only when the wrapped drafter
-        claims ``draft_prefill_attends_selected_rows_only``. ``head=False`` (the draft-KV pass, which reads only the K/V
-        and index keys it writes) returns ``(None, None)`` and skips the pick and the head's input; ``out`` takes the
-        picked rows when the step picks them."""
+        """ATOM's layer on every row's fc sum, the selected rows' streams back."""
+        p = self.model.model
+        hidden = self._fc_sum(input_ids, hidden_states, None).flatten(1)
+        state = p.layers[0](positions, hidden, None, selected_rows=selected_rows)
+        return state.view(selected_rows.numel(), p.hc_count, p.hidden_size)
+
+    def forward_with_head(
+        self, input_ids, positions, hidden_states, selected_rows=None, *, out=None
+    ):
+        """(state, head input) of a draft step; with ``selected_rows`` (step 0) only those rows'. A decode step of at
+        most ``ROWS`` rows runs ``draft_fallback.forward``. A prefill's step 0 of at most ``ROWS`` rows runs
+        ``compact_forward`` over every row, a larger one ATOM's layer, from the attention on over the selected rows only
+        when the wrapped drafter claims ``draft_prefill_attends_selected_rows_only``. With ``out``, the state is written
+        into it on every path and the state returned is ``out``."""
         n = hidden_states.shape[0]
         prefill = selected_rows is not None and get_forward_context().context.is_prefill
-        if prefill and n > ROWS and self.model.draft_prefill_attends_selected_rows_only:
-            p = self.model.model
-            hidden = self._fc_sum(input_ids, hidden_states, None).flatten(1)
-            state = p.layers[0](positions, hidden, None, selected_rows=selected_rows)
-            if not head:
-                return None, None
-            state = state.view(selected_rows.numel(), p.hc_count, p.hidden_size)
-            return state, self.model._head_input(state)
         if (
-            head
-            and not prefill
+            not prefill
             and n <= ROWS
             and (selected_rows is None or n == SPEC * selected_rows.numel())
         ):
             hidden = self._fc_sum(input_ids, hidden_states, None).flatten(1)
-            return draft_fallback.forward(
+            state, head_input = draft_fallback.forward(
                 self.model.model,
                 self._runner,
                 self._experts,
@@ -113,12 +115,34 @@ class MonoDraftModel(nn.Module):
                 hidden,
                 selected_rows,
             )
-        state = self(input_ids, positions, hidden_states)
-        if not head:
-            return None, None
-        if selected_rows is not None:
-            state = torch.index_select(state, 0, selected_rows, out=out)
+            return (state if out is None else out.copy_(state)), head_input
+        if prefill and n > ROWS and self.model.draft_prefill_attends_selected_rows_only:
+            state = self._layer_on_selected_rows(
+                input_ids, positions, hidden_states, selected_rows
+            )
+            if out is not None:
+                state = out.copy_(state)
+        else:
+            state = self(input_ids, positions, hidden_states)
+            if selected_rows is not None:
+                state = torch.index_select(state, 0, selected_rows, out=out)
+            elif out is not None:
+                state = out.copy_(state)
         return state, self.model._head_input(state)
+
+    def forward_draft_kv(
+        self, input_ids, positions, hidden_states, selected_rows
+    ) -> None:
+        """The draft-KV pass: writes every row's draft K/V and index keys and returns nothing (no row pick, no head
+        input). A prefill past ``ROWS`` rows runs ATOM's layer, from the attention on over ``selected_rows`` only with
+        the wrapped drafter's claim; anything else ``forward`` (``compact_forward`` up to ``ROWS`` rows).
+        """
+        if self._attends_selected_rows_only(hidden_states.shape[0]):
+            self._layer_on_selected_rows(
+                input_ids, positions, hidden_states, selected_rows
+            )
+        else:
+            self(input_ids, positions, hidden_states)
 
     def compute_draft_ids_from_head(self, head_input, *, out):
         """1 row: the global-certificate head; 2 / 4 rows: the batched W4 head; others: ATOM's argmax head. The ids

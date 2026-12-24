@@ -129,6 +129,7 @@ def test_middle_prefill_draft_preserves_position_axes(
         model=draft_model,
         prepare_inputs=lambda _: torch.tensor([tokens - 1], device=device),
         aux_for=lambda _: None,
+        _draft_returns_head_input=False,
         runner=SimpleNamespace(
             tokenID_processor=SimpleNamespace(
                 input_ids=SimpleNamespace(gpu=torch.arange(tokens + 1, device=device))

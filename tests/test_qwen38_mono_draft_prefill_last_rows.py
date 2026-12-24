@@ -111,3 +111,81 @@ def test_mono_decode_step_0_keeps_the_fallback(monkeypatch, draft_model):
     )
     assert out == ("state", "head")
     assert seen == [(8, [3, 7])]
+
+
+def test_mono_decode_step_0_past_rows_runs_every_row(monkeypatch, draft_model):
+    """A decode step 0 past `ROWS` rows (more than 4 requests) runs ATOM's
+    layer on every row and picks the selected ones, with the claim too: only a
+    prefill hands the layer `selected_rows`."""
+    draft, mono = _mono(monkeypatch, draft_model, True, False)
+    calls = _record(monkeypatch, draft_model, draft)
+    state_in = torch.randn(40, 4, 8)
+    selected = torch.arange(3, 40, 4)
+    state, head_input = mono.forward_with_head(
+        torch.arange(40), torch.arange(40), state_in, selected
+    )
+    assert calls == [("layer", 40, None)]
+    torch.testing.assert_close(state, state_in[selected])
+    torch.testing.assert_close(head_input, state_in[selected].sum(1))
+
+
+@pytest.mark.parametrize("num_tokens", [10, 40])
+@pytest.mark.parametrize("is_prefill", [True, False], ids=["prefill", "decode"])
+@pytest.mark.parametrize("claim", [True, False], ids=["claim", "declined"])
+def test_mono_forward_draft_kv(monkeypatch, draft_model, num_tokens, is_prefill, claim):
+    """The draft-KV pass writes the K/V and index keys and returns nothing: a
+    prefill past `ROWS` rows hands the layer `selected_rows` with the claim;
+    otherwise `forward` runs every row (`compact_forward` up to `ROWS`). No
+    head input is built and the decode fallback is never taken."""
+    draft, mono = _mono(monkeypatch, draft_model, claim, is_prefill)
+    calls = _record(monkeypatch, draft_model, draft)
+    draft._head_input = lambda state: pytest.fail("no head input in the draft-KV pass")
+    selected = torch.tensor([3, num_tokens - 1])
+    out = mono.forward_draft_kv(
+        torch.arange(num_tokens),
+        torch.arange(num_tokens),
+        torch.randn(num_tokens, 4, 8),
+        selected,
+    )
+    assert out is None
+    if num_tokens <= draft_model.ROWS:
+        assert calls == [("compact", num_tokens)]
+    elif claim and is_prefill:
+        assert calls == [("layer", num_tokens, [3, num_tokens - 1])]
+    else:
+        assert calls == [("layer", num_tokens, None)]
+
+
+@pytest.mark.parametrize(
+    "num_tokens,is_prefill,claim,select",
+    [
+        (8, False, True, True),
+        (10, True, True, True),
+        (40, True, True, True),
+        (40, True, False, True),
+        (40, False, True, False),
+    ],
+    ids=["fallback", "compact", "selected-rows", "picked", "every-row"],
+)
+def test_mono_forward_with_head_writes_out(
+    monkeypatch, draft_model, num_tokens, is_prefill, claim, select
+):
+    """`out` is written on every path, and the state returned is `out`."""
+    draft, mono = _mono(monkeypatch, draft_model, claim, is_prefill)
+    _record(monkeypatch, draft_model, draft)
+    state_in = torch.randn(num_tokens, 4, 8)
+    selected = torch.tensor([3, num_tokens - 1]) if select else None
+    expected = state_in if selected is None else state_in[selected]
+
+    def fallback(model, runner, experts, positions, hidden, selected_rows):
+        state = hidden.view(-1, 4, 8).index_select(0, selected_rows)
+        return state, state.sum(1)
+
+    monkeypatch.setattr(draft_model.draft_fallback, "forward", fallback)
+    buf = torch.full_like(expected, float("nan"))
+    state, head_input = mono.forward_with_head(
+        torch.arange(num_tokens), torch.arange(num_tokens), state_in, selected, out=buf
+    )
+    assert state is buf
+    torch.testing.assert_close(buf, expected)
+    torch.testing.assert_close(head_input, expected.sum(1))
