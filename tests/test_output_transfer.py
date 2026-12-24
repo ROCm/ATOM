@@ -173,14 +173,14 @@ def test_a_mirrored_slot_waits_on_its_ready_event_and_makes_no_copy(fake_cuda):
     host = torch.tensor([[1, 2], [3, 4]], dtype=torch.int32)
     source, ready = _mirrored(host)
     done = queue.send(source)
-    # no D2H: nothing was recorded or waited on the copy stream
+    # no D2H: no slot buffer or event allocated, and nothing queued on the copy stream
     fake_cuda.stream.wait_stream.assert_not_called()
-    assert not fake_cuda.events[0].record.called
+    assert not fake_cuda.allocations and not fake_cuda.events
     # what a writer of the source waits on is the mirror's own event
     assert done is ready
     output = queue.receive()
     ready.synchronize.assert_called_once()
-    assert not fake_cuda.events[0].synchronize.called
+    assert not fake_cuda.events
     assert_owned_output(output, host.numpy(), status=False)
     # the received array is the caller's own, not a view of the host pair
     host.fill_(0)
@@ -237,4 +237,80 @@ def test_a_slot_reused_after_a_mirror_copies_the_next_plain_source(fake_cuda):
     plain = torch.tensor([6, 6], dtype=torch.int32)
     queue.send(plain, ready=fake_cuda.ready)
     assert queue.receive().tolist() == [6, 6]
-    assert len(fake_cuda.allocations) == 1  # the same slot served both
+    assert len(fake_cuda.allocations) == 1  # mirror allocated no _D2HSlot; plain did
+
+
+def test_drain_synchronizes_mirrored_slot_without_polluting_free_pool(fake_cuda):
+    queue = D2HQueue(None, fake_cuda.stream)
+    source, mirror_ready = _mirrored(torch.tensor([4, 5], dtype=torch.int32))
+    queue.send(source)
+    queue.drain()
+    mirror_ready.synchronize.assert_called_once()
+    assert len(queue) == 0 and len(queue._free) == 0
+    plain = torch.tensor([7, 8], dtype=torch.int32)
+    queue.send(plain, ready=fake_cuda.ready)
+    assert queue.receive().tolist() == [7, 8]
+
+
+def test_unbounded_queue_grows_and_reuses_slot_across_shapes_and_dtypes(
+    fake_cuda,
+):
+    queue = D2HQueue(None, fake_cuda.stream)
+    assert queue.capacity is None and len(queue) == 0
+    # 0-element send allocates floor capacity 1 so a 1-element follow-up reuses it.
+    queue.send(torch.empty((0,), dtype=torch.float32), ready=fake_cuda.ready)
+    assert queue.receive().shape == (0,)
+    queue.send(torch.tensor([5.0], dtype=torch.float32), ready=fake_cuda.ready)
+    assert queue.receive().tolist() == [5.0]
+    assert len(fake_cuda.allocations) == 1 and len(fake_cuda.events) == 1
+
+    # Larger shapes grow the buffer while reusing the slot event; outputs stay owned.
+    s0 = torch.arange(6, dtype=torch.float32).view(2, 3)
+    queue.send(s0, ready=fake_cuda.ready)
+    out0 = queue.receive()
+    assert_owned_output(out0, s0.numpy(), status=False)
+    s1 = torch.tensor([[10.0, 20.0, 30.0]], dtype=torch.float32)
+    queue.send(s1, ready=fake_cuda.ready)
+    assert np.array_equal(out0, s0.numpy()) and np.array_equal(
+        queue.receive(), s1.numpy()
+    )
+    assert len(fake_cuda.allocations) == 2 and len(fake_cuda.events) == 1
+
+    s2 = torch.arange(20, dtype=torch.float32).view(4, 5)
+    queue.send(s2, ready=fake_cuda.ready)
+    assert np.array_equal(queue.receive(), s2.numpy())
+    assert len(fake_cuda.allocations) == 3 and len(fake_cuda.events) == 1
+
+    # Same-shape and smaller-shape dtype changes reallocate without shrinking capacity.
+    s3 = torch.arange(20, dtype=torch.float64).view(4, 5)
+    queue.send(s3, ready=fake_cuda.ready)
+    out3 = queue.receive()
+    assert out3.dtype == np.float64 and np.array_equal(out3, s3.numpy())
+    assert len(fake_cuda.allocations) == 4 and len(fake_cuda.events) == 1
+
+    s4 = torch.arange(5, dtype=torch.int64).view(1, 5)
+    queue.send(s4, ready=fake_cuda.ready)
+    assert np.array_equal(queue.receive(), s4.numpy())
+    s5 = torch.arange(20, dtype=torch.int64).view(4, 5)
+    queue.send(s5, ready=fake_cuda.ready)
+    assert np.array_equal(queue.receive(), s5.numpy())
+    assert len(fake_cuda.allocations) == 5 and len(fake_cuda.events) == 1
+
+
+def test_send_none_aligns_optional_transfers_across_peek_receive_and_drain(fake_cuda):
+    queue = D2HQueue(None, fake_cuda.stream)
+    queue.send_none()
+    queue.send(torch.tensor([1.5, 2.5]))
+    queue.send_none()
+    assert len(queue) == 3 and queue.peek() is None
+    assert queue.receive() is None
+    assert queue.peek().tolist() == [1.5, 2.5]
+    assert queue.receive().tolist() == [1.5, 2.5]
+    assert queue.receive() is None and len(queue) == 0
+
+    queue.send_none()
+    queue.send(torch.tensor([3.5]))
+    queue.send_none()
+    queue.drain()
+    assert len(queue) == 0 and queue.receive() is None
+    assert fake_cuda.events[0].synchronize.call_count == 3

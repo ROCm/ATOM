@@ -404,52 +404,27 @@ class tokenIDProcessor:
     def send_to_cpu_async(
         self,
         gpu_tensor: torch.Tensor,
-        cpu_tensor_handle,
+        cpu_tensor_handle: D2HQueue,
         data_ready: torch.cuda.Event,
-        copy_done: torch.cuda.Event | None = None,
         gpu_logprobs: torch.Tensor | None = None,
-    ):
-        mirror = host_mirror(gpu_tensor)
-        if mirror is not None and gpu_logprobs is None:
-            # A whole-step kernel (e.g. the gfx1250 single-launch decode step) can write its
-            # output ids straight to a host-visible mirror; read them in place once the
-            # mirror's event completes instead of issuing a device-to-host copy per step.
-            cpu_tensor_handle.append((*mirror, (gpu_tensor, None)))
-            self.logprobs_cpu.append(None)
-            return
-        copy_done = copy_done or torch.cuda.Event()
-        with torch.cuda.stream(self.async_copy_stream):
-            data_ready.wait(stream=self.async_copy_stream)
-            cpu_tensor = gpu_tensor.to("cpu", non_blocking=True)
-            cpu_logprobs = (
-                gpu_logprobs.to("cpu", non_blocking=True)
-                if gpu_logprobs is not None
-                else None
-            )
-            copy_done.record(self.async_copy_stream)
-        # Keep the sources alive until recv_async_output waits on copy_done.
-        # In-place reuse also needs the ordering described at async_copy_stream.
-        cpu_tensor_handle.append((cpu_tensor, copy_done, (gpu_tensor, gpu_logprobs)))
-        self.logprobs_cpu.append(cpu_logprobs)
+    ) -> None:
+        # Logprob steps run natively on GPU, so any host mirror on gpu_tensor is stale.
+        cpu_tensor_handle.send(
+            gpu_tensor, ready=data_ready, use_mirror=gpu_logprobs is None
+        )
+        if gpu_logprobs is None:
+            self.logprobs_cpu.send_none()
+        else:
+            self.logprobs_cpu.send(gpu_logprobs, ready=data_ready)
 
-    def recv_async_output(self, cpu_tensor_handle) -> torch.Tensor:
-        if not cpu_tensor_handle:
-            return torch.empty(0, dtype=torch.int32, device="cpu")
-        cpu_tensor, copy_done, _ = cpu_tensor_handle[0]
-        copy_done.synchronize()
-        # Pop only after the wait: the pop drops the GPU sources, and the
-        # allocator may reuse them once the copy has completed.
-        cpu_tensor_handle.pop(0)
-        return cpu_tensor
+    def recv_async_output(self, cpu_tensor_handle: D2HQueue) -> np.ndarray:
+        output = cpu_tensor_handle.receive()
+        return np.empty(0, dtype=np.int32) if output is None else output
 
     def recv_logprobs(self) -> torch.Tensor | None:
-        """Pop and return the earliest logprobs from the async copy queue.
-        Must be called after recv_async_output, which waits for the copy that
-        fills this tensor (the same copy_done covers both).
-        """
-        if not self.logprobs_cpu:
-            return None
-        return self.logprobs_cpu.pop(0)
+        """Pop and return the earliest logprobs from the async copy queue."""
+        output = self.logprobs_cpu.receive()
+        return None if output is None else torch.from_numpy(output)
 
     def await_draft_ids_copy(self, stream: torch.cuda.Stream) -> None:
         """``stream``'s next work after the last draft ids' D2H, on the GPU
@@ -499,17 +474,23 @@ class tokenIDProcessor:
 
     def _wait_for_pending_copies(self) -> None:
         """Wait for every queued D2H before its entry (and source) is dropped."""
-        for _, copy_done, _ in getattr(self, "token_ids_cpu", ()):
-            copy_done.synchronize()
-        for name in ("_draft_token_ids_queue", "spec_status_queue"):
+        for name in (
+            "token_ids_cpu",
+            "logprobs_cpu",
+            "_draft_token_ids_queue",
+            "spec_status_queue",
+        ):
             queue = getattr(self, name, None)
             if queue is not None:
                 queue.drain()
 
     def clean(self):
         self._wait_for_pending_copies()
-        self.token_ids_cpu: list[tuple] = []
-        self.logprobs_cpu: list[torch.Tensor | None] = []
+        self.token_ids_cpu = D2HQueue(
+            self._output_request_capacity * (self.num_spec_tokens + 1),
+            self.async_copy_stream,
+        )
+        self.logprobs_cpu = D2HQueue(None, self.async_copy_stream)
 
         self.prev_batch: ScheduledBatch | None = None
         self.prev_token_ids: torch.Tensor | None = None
@@ -560,25 +541,20 @@ class tokenIDProcessor:
         return context_lens - np.asarray(shift, dtype=context_lens.dtype)
 
     @staticmethod
-    def _batch_process_token_ids(token_ids: list) -> list[tuple[int, ...]]:
-        """Batch process token_ids: vectorized -1 truncation using numpy."""
-        arr = np.array(token_ids, dtype=np.int64)
-        mask = arr == -1
-        if not mask.any():
-            # No -1 sentinel in any row, convert each row to tuple directly
-            return [tuple(row) for row in arr.tolist()]
-        # Per-row: find first -1, truncate
-        # Use argmax on mask; rows without -1 get 0, disambiguate with ~mask.any(axis=1)
-        has_sentinel = mask.any(axis=1)
-        first_neg = mask.argmax(axis=1)
-        result = []
-        rows = arr.tolist()
-        for i, row in enumerate(rows):
-            if has_sentinel[i]:
-                result.append(tuple(row[: first_neg[i]]))
-            else:
-                result.append(tuple(row))
-        return result
+    def _batch_process_token_ids(
+        token_ids: np.ndarray | torch.Tensor,
+    ) -> list[tuple[int, ...]]:
+        """Convert CPU token IDs to tuples, truncating 2-D rows at -1."""
+        if token_ids.ndim == 1:
+            return [(tid,) for tid in token_ids.tolist()]
+        rows = (
+            token_ids.tolist()
+            if isinstance(token_ids, np.ndarray)
+            else token_ids.numpy().tolist()
+        )
+        return [
+            tuple(row[: row.index(-1)]) if -1 in row else tuple(row) for row in rows
+        ]
 
     def prepare_sampled_ids(
         self,
@@ -589,12 +565,8 @@ class tokenIDProcessor:
         channel_states: torch.Tensor | None = None,
     ) -> tuple[dict[int, tuple[int, ...]], dict[int, list[TokenLogprob]] | None]:
         if not self.is_deferred_out:
-            token_ids = sampled_token_ids.tolist()
             req_ids = batch.req_ids
-            if token_ids and isinstance(token_ids[0], list):
-                processed = self._batch_process_token_ids(token_ids)
-            else:
-                processed = [(tid,) for tid in token_ids]
+            processed = self._batch_process_token_ids(sampled_token_ids.to("cpu"))
             ret = dict(zip(req_ids, processed))
             payload = (
                 sampled_logprobs.to("cpu") if sampled_logprobs is not None else None
@@ -617,13 +589,7 @@ class tokenIDProcessor:
         self.prev_req_ids = None
         if self.prev_batch is not None:
             self.prev_req_ids = self.prev_batch.req_ids
-            token_ids_list = (
-                token_ids.tolist() if hasattr(token_ids, "tolist") else token_ids
-            )
-            if token_ids_list and isinstance(token_ids_list[0], list):
-                processed = self._batch_process_token_ids(token_ids_list)
-            else:
-                processed = [(tid,) for tid in token_ids_list]
+            processed = self._batch_process_token_ids(token_ids)
             token_id_dict = dict(zip(self.prev_req_ids, processed))
             if logprobs is not None:
                 logprobs_map = unpack_token_logprobs(
@@ -634,7 +600,6 @@ class tokenIDProcessor:
                 )
         else:
             # first time, no previous tokens
-            token_ids = {}
             logprobs_map = None
 
         self.prev_batch = batch
@@ -668,12 +633,9 @@ class tokenIDProcessor:
         if not self.owes_prev_output():
             return None
         prev = self.prev_batch
-        token_ids = self.recv_async_output(self.token_ids_cpu).tolist()
+        token_ids = self.recv_async_output(self.token_ids_cpu)
         logprobs = self.recv_logprobs()
-        if token_ids and isinstance(token_ids[0], list):
-            processed = self._batch_process_token_ids(token_ids)
-        else:
-            processed = [(tid,) for tid in token_ids]
+        processed = self._batch_process_token_ids(token_ids)
         req_ids = list(prev.req_ids)
         token_id_dict = dict(zip(req_ids, processed))
         logprobs_map = None
@@ -4557,13 +4519,10 @@ class ModelRunner:
     def _defer_pp_last_output(self, batch: ScheduledBatch, sampled_tokens):
         """Last PP stage: queue the sampled ids' D2H copy and return at once;
         `pp_collect_output` takes them after the next forward is launched."""
-        # A non_blocking device-to-host copy lands in pinned memory
-        # (`_to_copy`), so this returns before the copy finishes.
-        cpu = sampled_tokens.to("cpu", non_blocking=True)
-        done = torch.cuda.Event()
-        done.record()
-        errors = constraint_errors(self)
-        self._pp_pending_out.append((list(batch.req_ids), cpu, done, errors))
+        self.tokenID_processor.token_ids_cpu.send(
+            sampled_tokens, ready=self.forward_done_event
+        )
+        self._pp_pending_out.append((list(batch.req_ids), constraint_errors(self)))
         return PP_OUTPUT_PENDING
 
     def set_pp_async_out(self) -> bool:
@@ -4573,12 +4532,14 @@ class ModelRunner:
 
     def pp_collect_output(self) -> ScheduledBatchOutput:
         """The oldest deferred last-stage output, once its copy has landed."""
-        req_ids, cpu, done, errors = self._pp_pending_out.pop(0)
-        done.synchronize()
+        req_ids, errors = self._pp_pending_out.pop(0)
+        ids = self.tokenID_processor.recv_async_output(
+            self.tokenID_processor.token_ids_cpu
+        )
         bs = len(req_ids)
         return ScheduledBatchOutput(
             req_ids=req_ids,
-            token_ids=[(tid,) for tid in cpu.tolist()],
+            token_ids=[(tid,) for tid in ids.tolist()],
             draft_token_ids=None,
             num_rejected=np.zeros(bs, dtype=np.int32),
             num_bonus=np.zeros(bs, dtype=np.int32),
