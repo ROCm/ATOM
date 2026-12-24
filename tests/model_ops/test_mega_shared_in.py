@@ -190,6 +190,23 @@ def test_a_target_layer_attaches_without_registering_a_submodule(modules, env):
     assert [name for name, _ in layer.named_parameters()] == []
 
 
+@pytest.mark.parametrize("quant", ("a8w4", "a4w4"))
+def test_both_quants_attach_and_ask_the_limits_of_their_routes(
+    modules, env, monkeypatch, quant
+):
+    """ATOM_MEGA_MOE_QUANT=a4w4 keeps the shared expert in the routed call: AITER's
+    limits are asked for FP4 rows on the small-input route alone (the large-input
+    kernel reads the shared expert's own MXFP8 rows with either quant)."""
+    monkeypatch.setenv("ATOM_MEGA_MOE_QUANT", quant)
+    layer, expert = _layer(modules), _Expert(modules)
+    assert _attach(modules, layer, expert)
+    assert layer._shared_in_expert is expert
+    assert [call.route for call in env.limits] == [
+        (False, quant == "a4w4"),
+        (True, False),
+    ]
+
+
 _REFUSED = {
     "draft": {"attach": {"is_draft_layer": True}},
     "tp2": {"attach": {"tp_size": 2}},

@@ -1963,8 +1963,8 @@ class EPLBConfig:
     placement_policy: str = "naive"
     # naive / biased: order each GPU's slots by load, the hottest expert in the
     # middle and the lightest at both ends. MegaMoE's large-input kernel takes
-    # experts in slot order (`eplb.hot_slots_middle`); which GPU holds an expert
-    # does not change.
+    # experts in slot order (`eplb.hot_slots_middle`); a gain with A8W4, none
+    # with A4W4. Which GPU holds an expert does not change.
     hot_slots_middle: bool = False
     # Also place the drafter's MoE layers (DSpark / MTP): a placement of
     # their own (`ExpertPlacement`) on their own load window and count, at

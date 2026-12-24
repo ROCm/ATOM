@@ -24,7 +24,7 @@ JSON dict parsed into `EPLBConfig`, and unknown keys fail at startup.
 |---|---|---|
 | `num_redundant_experts` | `0` | Extra physical slots a layer for replicas; a multiple of the GPU count. `0` re-places only (no extra memory). |
 | `placement_policy` | `"naive"` | `naive`, `biased` or `swap` (below). |
-| `hot_slots_middle` | `false` | `naive` / `biased`: order each GPU's slots by load, the hottest expert in the middle and the lightest at both ends. It changes neither which GPU holds an expert nor its replicas. For MegaMoE's large-input kernel, which takes a GPU's experts in slot order (see the decode kernel case below). |
+| `hot_slots_middle` | `false` | `naive` / `biased`: order each GPU's slots by load, the hottest expert in the middle and the lightest at both ends. It changes neither which GPU holds an expert nor its replicas. For MegaMoE's large-input kernel with A8W4, which takes a GPU's experts in slot order; no gain with A4W4 (see the decode kernel case below). |
 | `rebalance_interval` | `3000` | Steps between rebalance attempts. Only steps in which some rank of the migration group prefills count; pure-decode steps do not advance it. |
 | `load_window_size` | `1000` | Pure-prefill, non-dummy forward passes whose load the window holds for a decision; decode and mixed passes are not recorded into it. Must be `<= rebalance_interval`. |
 | `rebalance_min_balancedness` | `2.0` | Skip a rebalance when the measured balancedness is already at least this. Balancedness is at most about 1, so the default never skips; `0.85`-`0.9` lets balanced layers skip. |
@@ -104,7 +104,7 @@ Memory: redundant slots each hold one more expert's weights; `0` costs nothing.
 | One node, DP attention over EP, aggregated serving | `naive`, `{"num_redundant_experts":0,"rebalance_interval":512,"load_window_size":128}` | No extra memory; measured +2.5% in the V4.1-Flash case below. |
 | Same, stopping on its own | `swap`, `{"num_redundant_experts":0,"rebalance_interval":200,"load_window_size":200}` | Converges early and freezes, no rebalance count to tune; +1.5% P90 interactivity over `naive` at the same interval in the V4.1-Flash case below. With interval 800 it did not converge within a 900 s run. |
 | Prefill instance of a P/D pair | same `naive` setting, plus `ATOM_EPLB_MAX_REBALANCES` (the case below used `1`) | Balances on early traffic, then keeps that placement and pays no further migrations. |
-| Decode instance of a P/D pair | `naive` with redundant experts (the case below: `num_redundant_experts` 8), `ATOM_EPLB_DECODE_STATS=1`, `ATOM_EPLB_MAX_REBALANCES=1` and an arm point | Learns once on serving decode load: +12.0% P90 interactivity and +3.7% throughput in the V4.1-Flash P/D case below. Re-placing without redundant slots had no effect on the D step there. In the kernel replay below, `biased` with `hot_slots_middle` is faster than `naive` from about 190 rows a rank. |
+| Decode instance of a P/D pair | `naive` with redundant experts (the case below: `num_redundant_experts` 8), `ATOM_EPLB_DECODE_STATS=1`, `ATOM_EPLB_MAX_REBALANCES=1` and an arm point | Learns once on serving decode load: +12.0% P90 interactivity and +3.7% throughput in the V4.1-Flash P/D case below. Re-placing without redundant slots had no effect on the D step there. In the kernel replay below `biased` is faster than `naive` from about 190 rows a rank with either MegaMoE quant (`ATOM_MEGA_MOE_QUANT`); add `hot_slots_middle` with A8W4 only. |
 | Several nodes, or hot-expert replicas | `naive` or `biased` with `num_redundant_experts > 0` | Replicas spread or copy the hot experts; see the V4-Pro case below. |
 | Short or prefill-light runs | any policy with a small `rebalance_interval` (e.g. `200`) | Without decode statistics the clock only counts prefill steps; a large interval is never reached. |
 
@@ -217,3 +217,17 @@ At 192 and 288 rows a rank `hot_slots_middle` takes 2% and 5% off `biased`; at
 48 and 96 rows, the small-input kernel, it adds about 1 us (under 1%). The
 opposite order, coldest first as `swap` leaves it, is slower than `biased`
 alone from 384 rows a rank.
+
+The same replay with A4W4 (`ATOM_MEGA_MOE_QUANT=a4w4`), on AITER's A4W4 decode
+schedule (branch `binding_mega_moe_ep_a4w4_1224`, after ROCm/aiter#10130):
+
+| `eplb-config` | 384 rows a rank | 630 | 720 |
+|---|---|---|---|
+| off | 220.1 | 284.2 | 307.1 |
+| `{"num_redundant_experts": 8, "placement_policy": "naive"}` | 193.0 | 236.2 | 252.0 |
+| `{"num_redundant_experts": 8, "placement_policy": "biased"}` | 189.7 | 232.0 | 248.4 |
+| `{"num_redundant_experts": 8, "placement_policy": "biased", "hot_slots_middle": true}` | 190.8 | 231.9 | 249.6 |
+| `{"num_redundant_experts": 0, "placement_policy": "naive", "hot_slots_middle": true}` | 193.8 | 235.4 | 253.3 |
+
+With A4W4 `biased` alone is enough: `hot_slots_middle` is within about 1 us of
+it, and 16 redundant experts gain nothing over 8. Coldest first is 6% slower.
