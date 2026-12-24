@@ -202,49 +202,74 @@ def test_the_planes_hold_the_markov_logits(vocab_size, format_name, markov_rank)
     assert bool((pad == MASKED_KEY).all())
 
 
-@pytest.mark.arch("gfx1250")
+@pytest.mark.arch("gfx942", "gfx950", "gfx1250")
 def test_previous_id_prefetch_offsets_past_two_gib():
-    rank = 256
+    markov_rank = 256
     num_tokens = GROUP_TOKENS + 1
-    base, prev_ids, w1, w2 = tables(num_tokens, VOCAB_SIZE, rank)
+    num_compute_units = compute_units(torch.cuda.current_device())
+    # Make two token CTAs take two CU rounds even at the widest CTA width.
+    vocab_size = max(
+        VOCAB_SIZE, num_compute_units * max_cta_waves(markov_rank) * plane_ids(1)
+    )
+    base, prev_ids, w1, w2 = tables(num_tokens, vocab_size, markov_rank)
     prev_ids = prev_ids.to(torch.int32)
-    groups_per_cta, _, _ = cta_grid(
+    groups_per_cta, _, num_token_ctas = cta_grid(
         num_tokens,
-        tile_count(VOCAB_SIZE),
-        rank,
+        tile_count(vocab_size),
+        markov_rank,
+        num_compute_units,
+        logit_format(base.dtype),
+        "c",
+    )
+    assert (groups_per_cta, num_token_ctas) == (2, 1)  # Group 1 uses prefetch.
+    stride = (1 << 31) // (GROUP_TOKENS * prev_ids.element_size())
+    _assert_strided_previous_ids(base, prev_ids, w1, w2, stride)
+
+
+@pytest.mark.arch("gfx942", "gfx950", "gfx1250")
+def test_previous_id_first_group_offsets_past_two_gib():
+    markov_rank = 256
+    num_tokens, vocab_size = 2 * GROUP_TOKENS, 4096
+    base, _, w1, w2 = tables(num_tokens, vocab_size, markov_rank)
+    prev_ids = torch.arange(num_tokens, dtype=torch.int32, device=base.device)
+    groups_per_cta, _, num_token_ctas = cta_grid(
+        num_tokens,
+        tile_count(vocab_size),
+        markov_rank,
         compute_units(base.device.index),
         logit_format(base.dtype),
         "c",
     )
-    assert groups_per_cta == 2  # The second group uses the prefetch.
-    # The first ID in that group is exactly 2 GiB from the view's base.
+    # The second CTA's scalar ID loads start at 2 GiB, below the pack limit.
+    assert (groups_per_cta, num_token_ctas) == (1, 2)
+    assert resident(markov_rank)
     stride = (1 << 31) // (GROUP_TOKENS * prev_ids.element_size())
     _assert_strided_previous_ids(base, prev_ids, w1, w2, stride)
 
 
 @pytest.mark.arch("gfx942", "gfx950")
-@pytest.mark.parametrize("rank", [77, 256], ids=["streamed", "resident"])
-def test_previous_id_buffer_offsets_past_four_gib(rank):
-    num_cus = compute_units(torch.cuda.current_device())
-    if rank == 77:
+@pytest.mark.parametrize("markov_rank", [77, 256], ids=["streamed", "resident"])
+def test_previous_id_buffer_offsets_past_four_gib(markov_rank):
+    num_compute_units = compute_units(torch.cuda.current_device())
+    if markov_rank == 77:
         num_tokens, vocab_size = 3, 513
-        assert not resident(rank)
+        assert not resident(markov_rank)
     else:
         num_tokens = GROUP_TOKENS + 1
         # Two token CTAs per vocabulary shard would need a second CU round.
-        num_tiles = num_cus * max_cta_waves(rank) // 2 + 1
+        num_tiles = num_compute_units * max_cta_waves(markov_rank) // 2 + 1
         vocab_size = num_tiles * plane_ids(1)
-        assert resident(rank)
+        assert resident(markov_rank)
         groups_per_cta, _, _ = cta_grid(
             num_tokens,
             num_tiles,
-            rank,
-            num_cus,
+            markov_rank,
+            num_compute_units,
             logit_format(torch.bfloat16),
             "c",
         )
         assert groups_per_cta == 2
-    base, prev_ids, w1, w2 = tables(num_tokens, vocab_size, rank)
+    base, prev_ids, w1, w2 = tables(num_tokens, vocab_size, markov_rank)
     # An i32 buffer offset would wrap the last ID's address to the first.
     prev_ids[0], prev_ids[-1] = 0, 1
     stride = (1 << 32) // ((num_tokens - 1) * prev_ids.element_size())

@@ -170,8 +170,9 @@ def _chain_builds(*filters):
             )
 
 
-def _plane_builds(markov_rank):
-    """The Markov planes' launchers and CTA widths for this Markov rank."""
+def _compile_planes(arch, markov_rank):
+    """Compile the Markov planes and check the LDS and copy instruction paths."""
+    count = 0
     for num_waves in planes._fitting_wave_counts(markov_rank, ROW_LAYOUT, LOGIT_FORMAT):
         for has_run_maxima in (False, True):
             launcher = planes._build(
@@ -184,7 +185,16 @@ def _plane_builds(markov_rank):
                 num_waves,
                 has_run_maxima,
             )
-            yield launcher, num_waves
+            _compile_launcher(launcher)
+            _check_plane_staging(launcher, arch, markov_rank, num_waves)
+            if (
+                markov_rank == 256
+                and num_waves == planes.max_cta_waves(markov_rank)
+                and not has_run_maxima
+            ):
+                _check_plane_copy_instructions(launcher, arch, num_waves)
+            count += 1
+    assert count, markov_rank
 
 
 def _check_plane_staging(launcher, arch, markov_rank, num_waves):
@@ -203,7 +213,7 @@ def _check_plane_staging(launcher, arch, markov_rank, num_waves):
     (resources,) = launcher_resources(launcher)
     if arch == "gfx1250" and num_waves == planes.max_cta_waves(markov_rank):
         # Two groups of staged rows, four bytes per word. The expectation
-        # is independent of _staged, so disabling the route fails here.
+        # is independent of _is_staged, so disabling the route fails here.
         assert resources["lds"] == input_bytes + 8 * planes._stage_words(num_waves)
     else:
         # The direct build can keep an aligned slot for the unused field.
@@ -284,7 +294,6 @@ BUILDS = {
     "stats": _stats_builds,
     "renorm": _renorm_builds,
     "chain": _chain_builds,
-    "planes": _plane_builds,
     "fused": _fused_builds,
     "split": _split_builds,
     "across": _across_builds,
@@ -312,22 +321,17 @@ def _groups():
     return groups
 
 
-def _compile_group(arch, name, *args):
-    """This process's builds (``BUILDS[name](*args)``) for the target
-    ``arch``, each compiled and held to the build gate; a line a build."""
-    assert target.arch() == arch, (target.arch(), arch)
-    builds = BUILDS[name](*args)
-    if name != "planes":
-        builds = ((launcher, None) for launcher in builds)
+def _compile_launcher(launcher):
+    refusal = launcher_refusal(launcher, KernelAbi.of_launcher(launcher))
+    assert refusal is None, (kernel_names(launcher), refusal)
+    print("BUILT " + ",".join(kernel_names(launcher)), flush=True)
+
+
+def _compile_group(name, *args):
+    """Compile a group of verify or sampling kernels and run the build gate."""
     count = 0
-    for launcher, num_waves in builds:
-        refusal = launcher_refusal(launcher, KernelAbi.of_launcher(launcher))
-        assert refusal is None, (kernel_names(launcher), refusal)
-        if num_waves is not None:
-            _check_plane_staging(launcher, arch, args[0], num_waves)
-            if count == 0 and args[0] == 256:
-                _check_plane_copy_instructions(launcher, arch, num_waves)
-        print("BUILT " + ",".join(kernel_names(launcher)), flush=True)
+    for launcher in BUILDS[name](*args):
+        _compile_launcher(launcher)
         count += 1
     assert count, (name, args)
 
@@ -357,4 +361,9 @@ def test_every_deployed_build_compiles_on_each_target(arch, group):
 
 
 if __name__ == "__main__":
-    _compile_group(*json.loads(sys.argv[1]))
+    arch, name, *args = json.loads(sys.argv[1])
+    assert target.arch() == arch, (target.arch(), arch)
+    if name == "planes":
+        _compile_planes(arch, *args)
+    else:
+        _compile_group(name, *args)

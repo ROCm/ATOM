@@ -146,6 +146,43 @@ def lds_dma(r, byte, lds, size, aux=0, offset=0, base=0):
     )
 
 
+def _lds_lane_byte(lds, size):
+    """Byte address of this lane's slot in the wave's LDS destination."""
+    return fx.Int32(fx.ptrtoint(lds)) + fx.Int32(gpu.lane_id()) * size
+
+
+def lds_stores_landed():
+    """Wait for LDS stores and keep them ahead of the wait in LLVM's IR."""
+    landed = "s_wait_dscnt 0" if target.has_split_counters() else "s_waitcnt lgkmcnt(0)"
+    llvm.inline_asm(None, [], landed, "~{memory}", has_side_effects=True)
+
+
+def async_lds_copy(address, lds, size: int, offset: int = 0):
+    """Copy this lane's 4 or 16 bytes from an in-bounds 64-bit global address.
+
+    The instruction's offset advances both addresses. Call
+    async_lds_copies_landed before publishing the copy to other waves.
+    """
+    from atom.mono.device.pointers import g_ptr, lds_ptr
+
+    load = {
+        4: rocdl.global_load_async_to_lds_b32,
+        16: rocdl.global_load_async_to_lds_b128,
+    }[size]
+    load(g_ptr(address), lds_ptr(_lds_lane_byte(lds, size)), offset)
+
+
+def async_lds_copies_landed():
+    """Wait for the wave's async LDS copies on targets that have them.
+
+    The memory clobber orders the wait with the LDS accesses it protects.
+    """
+    if target.has_async_lds_load():
+        llvm.inline_asm(
+            None, [], "s_wait_asynccnt 0", "~{memory}", has_side_effects=True
+        )
+
+
 def _lds_copy(r, byte, lds, size, aux, offset, base):
     """``lds_dma``'s copy through registers: the lane's ``size`` bytes (a
     multiple of 4) at byte ``base`` + ``byte`` + ``offset`` of ``r`` by a
@@ -162,12 +199,11 @@ def _lds_copy(r, byte, lds, size, aux, offset, base):
         as_ir_value(fx.Int32(base)),
         aux=aux,
     )
-    at = fx.Int32(fx.ptrtoint(lds)) + fx.Int32(gpu.lane_id()) * size + offset
+    at = _lds_lane_byte(lds, size) + offset
     llvm.store(
         v, llvm.inttoptr(ir.Type.parse("!llvm.ptr<3>"), as_ir_value(at)), alignment=4
     )
-    landed = "s_wait_dscnt 0" if target.has_split_counters() else "s_waitcnt lgkmcnt(0)"
-    llvm.inline_asm(None, [], landed, "~{memory}", has_side_effects=True)
+    lds_stores_landed()
 
 
 def close_dma_group():
