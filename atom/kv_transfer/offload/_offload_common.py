@@ -169,20 +169,20 @@ def wait_save_fence(event) -> None:
 # A load off the forward's stream writes KV blocks or a state slot whose
 # previous owner may still have a forward running that writes them: with
 # deferred output a request that ended on EOS is freed while one more forward
-# of it runs. Parking the new owner does not cover that one. So the dispatching
-# thread records one event per step and leg (KV, state), behind every forward
-# enqueued so far (`record_load_fence`), and each load thread host-waits on it
-# (`wait_load_fence`) before it writes: `DenseOffloadConnector` (M3, Kimi-K3 and
-# Qwen inherit it) and `StateOffloadTier`. DSV4's loads do not wait yet. On the
-# host, never with a stream's `wait_event`: a wait pending on a side stream can
-# deadlock with a forward kernel that needs every CU co-resident.
+# of it runs. Parking the new owner does not cover that one. So each load thread
+# host-waits (`wait_load_fence`) on an event the dispatching thread recorded
+# behind every forward enqueued so far. The dense KV loads (M3, Kimi-K3 and Qwen
+# inherit them) share the event of the step's saves; `StateOffloadTier`'s loads
+# have one of their own (`record_load_fence`). DSV4's loads do not wait yet. On
+# the host, never with a stream's `wait_event`: a wait pending on a side stream
+# can deadlock with a forward kernel that needs every CU co-resident.
 
 
 def record_load_fence() -> torch.cuda.Event | None:
-    """An event behind every forward enqueued so far, shared by a step's loads.
+    """An event behind every forward enqueued so far, for a step's state loads.
 
     None when it cannot be recorded: each load then fails at its wait, on its
-    own thread, as any failed load does, and the step's saves still go out.
+    own thread, as any failed load does, and the step's other legs go on.
     """
     try:
         return record_save_fence()
@@ -198,7 +198,7 @@ def wait_load_fence(event) -> None:
     write memory a forward may still write.
     """
     if event is None:
-        raise ValueError("a load was handed no forward fence")
+        raise ValueError("a load was handed no producer fence")
     wait_save_fence(event)
 
 

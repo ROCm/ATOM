@@ -1092,13 +1092,12 @@ Runs in each TP-rank worker. It does the actual byte movement.
   requires complete SLOT geometry and creates its checkpoint codec/store,
   admission pool, and fingerprint; partial initialization fails startup.
 - **`start_load_kv(metadata)`** — enqueues each load on `_load_executor` and each
-  save on `_save_executor`. Dense records one CUDA event per save-bearing step
-  on the dispatching stream and hands it to every save of that step; the save
-  thread waits for it on the host before it reads KV, and forwards it through
-  `engine.store(producer_event=...)` so `batched_from_gpu` orders its pack
-  stream after the producing forward too. A step's dense loads share an event of
-  their own, which each load thread waits on before it writes (see
-  [Load fence](#load-fence)). DSV4 first issues its source-safe D2D SLOT snapshot
+  save on `_save_executor`. Dense records one CUDA event per step
+  on the dispatching stream and hands it to every load and save of that step
+  (`producer_event`). The save thread waits for it on the host before it reads
+  KV, and forwards it through `engine.store(producer_event=...)` so
+  `batched_from_gpu` orders its pack stream after the producing forward too. The
+  load thread waits for it before it writes (see [Load fence](#load-fence)). DSV4 first issues its source-safe D2D SLOT snapshot
   on the current stream before returning; all subsequent D2H, PAGE transfer,
   encoding, and publication work stays on the executors.
 - **`_do_load_req` / `_do_save_req`** — run on the daemon threads. They call
@@ -1504,11 +1503,13 @@ or its state slot. That block holds no full, hashed content, so it is among the
 first the pool hands out again. Parking the request that loads covers the new
 owner, not this one.
 
-The dense `start_load_kv` (MiniMax-M3, Kimi-K3 and Qwen inherit it) therefore
-records one event on the current stream before it submits the step's loads
-(`record_load_fence`), the state loads (Kimi-K3, Qwen, and MiniMax-M3's draft
-window over the Mooncake Store) record their own, and the load thread host-waits
-on it (`wait_load_fence`) before it writes KV or state.
+Each load is therefore handed an event recorded on the current stream at its
+dispatch, and the load thread host-waits on it (`wait_load_fence`) before it
+writes KV or state. The dense `start_load_kv` (MiniMax-M3, Kimi-K3 and Qwen
+inherit it) records one per step for the loads and the saves together. The state
+loads (Kimi-K3, Qwen, and MiniMax-M3's draft window over the Mooncake Store) have
+one of their own (`record_load_fence`): the two legs are submitted apart, and
+the KV leg has to go out whatever becomes of the state one.
 
 - **Cost.** The load thread waits out the forwards queued at dispatch: at most
   the rest of one with deferred output, more on a pipeline-parallel stage or
@@ -1516,9 +1517,9 @@ on it (`wait_load_fence`) before it writes KV or state.
   thread never waits. One wait ahead of the whole load keeps it simple; the
   price is that it does not overlap the tier read. `fence_ms` in
   `[OFFLOAD-LOAD-PROF]` is the wait of a dense load.
-- **Failure.** If the event cannot be recorded, or the wait raises, those loads
-  report `failed_loading` and the requests recompute; the step's saves are
-  submitted as usual.
+- **Failure.** A load whose wait raises reports `failed_loading` and its request
+  recomputes. An event that cannot be recorded fails everything it was for: the
+  step's dense loads and saves, each through its own path, or its state loads.
 - **On the host.** A `wait_event` left pending on a side stream can deadlock
   with a forward kernel that needs every CU co-resident.
 - **DSV4 is not fenced yet.** Its PAGE and SLOT loads (the `hybrid` layout)
@@ -1528,8 +1529,12 @@ on it (`wait_load_fence`) before it writes KV or state.
 - **Not fenced here.** Mooncake Store and `umbp_offload` KV loads unpack on the
   forward's stream, which orders them. `lmcache_mp` hands the server an event
   recorded at dispatch, and its native state restore waits for the compute
-  stream. The vLLM plugin's KDA state loads rely on vLLM, which gives a freed
-  request's blocks back only once the steps in flight have finished.
+  stream. The vLLM plugin's KDA state loads rely on vLLM (0.24.0 and later), which
+  gives a freed request's blocks back only once the steps in flight have
+  finished -- if its top-level `kv_role` consumes KV. Under a `MultiConnector`
+  whose own role is `kv_producer` it does not, though an offload child with
+  `kv_both` still loads; the plugin's KV loads run the dense connector and wait
+  here in every mode.
 
 ### Failure handling
 

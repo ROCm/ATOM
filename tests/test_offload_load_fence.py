@@ -296,10 +296,7 @@ def test_a_load_that_cannot_be_fenced_fails_and_reports(path, broken):
     assert set(path.worker._engine.unpinned) == path.unpinned
 
 
-@pytest.mark.parametrize("leg", ["kv", "state"])
-def test_a_lost_load_fence_leaves_the_steps_save_alone(monkeypatch, leg):
-    gpu = PendingForward(monkeypatch)
-    path = (_kv if leg == "kv" else _state)(gpu, KimiK3OffloadConnector)
+def _add_save(path):
     save = LMCacheReqMeta(
         req_id="saved",
         token_ids=list(range(8)),
@@ -308,13 +305,41 @@ def test_a_lost_load_fence_leaves_the_steps_save_alone(monkeypatch, leg):
         save_operation=SaveOperationId("saved", 1),
     )
     path.metadata.requests.append(save)
-    gpu.fail_records = 1  # the loads' fence, recorded first
+    return save.save_operation
+
+
+@pytest.mark.parametrize("save_first", [False, True])
+@pytest.mark.parametrize("lost", [False, True])
+def test_a_steps_dense_loads_and_saves_share_one_fence(monkeypatch, save_first, lost):
+    """Whichever needs it first records it. Lost, it fails both, and each reports."""
+    gpu = PendingForward(monkeypatch)
+    path = _kv(gpu, DenseOffloadConnector)
+    saved = _add_save(path)
+    if save_first:
+        path.metadata.requests.reverse()
+    gpu.fail_records = int(lost)  # a second record would succeed
+    path.worker.start_load_kv(path.metadata)
+    assert len(gpu.events) == 1
+    gpu.finish()
+    path.close()
+    output = path.worker.get_finished()
+    assert output.finished_saving == {saved}
+    assert path.worker._engine.stored == ([] if lost else ["saved"])
+    assert (output.failed_loading if lost else output.finished_loading) == path.ids
+    assert set(gpu.writes) == (set() if lost else path.writes) and gpu.misuse == []
+
+
+def test_a_lost_state_load_fence_leaves_the_steps_save_alone(monkeypatch):
+    gpu = PendingForward(monkeypatch)
+    path = _state(gpu, KimiK3OffloadConnector)
+    saved = _add_save(path)
+    gpu.fail_records = 1  # the state loads' fence, recorded first
     path.worker.start_load_kv(path.metadata)
     gpu.finish()
     path.close()
     output = path.worker.get_finished()
     assert output.failed_loading == path.ids and gpu.writes == []
-    assert output.finished_saving == {save.save_operation}
+    assert output.finished_saving == {saved}
     assert path.worker._engine.stored == ["saved"] and gpu.misuse == []
 
 
