@@ -101,9 +101,10 @@ def side_copies_validated(config) -> bool:
     from atom.models.registry import dwdp_side_copy_checks
 
     archs = getattr(config.hf_config, "architectures", None) or ()
-    path = next((dwdp_side_copy_checks[a] for a in archs if a in dwdp_side_copy_checks), None)
-    if path is None:
+    paths = [dwdp_side_copy_checks[a] for a in archs if a in dwdp_side_copy_checks]
+    if not paths:
         return False
+    path = paths[0]
     module, name = path.rsplit(".", 1)
     return bool(getattr(importlib.import_module(module), name)(config.hf_config))
 

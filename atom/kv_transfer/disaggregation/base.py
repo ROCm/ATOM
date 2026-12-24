@@ -34,9 +34,8 @@ class KVConnectorBase(ABC):
 
     def set_forward_stream(self, stream: Any) -> None:
         """The stream the model runner is about to run a forward on; only
-        `RapidServeModelRunner` reports one, per forward. Only a KV store keeps
-        it: to stage transfers on it (`STAGES_ON_FORWARD_STREAM`), or else to
-        fence its loads behind it."""
+        `RapidServeModelRunner` reports one, per forward. Only a connector that
+        stages transfers on it (the Mooncake Store) keeps it."""
 
     @classmethod
     def kv_budget_reserve_bytes(cls, config: Any) -> int:
