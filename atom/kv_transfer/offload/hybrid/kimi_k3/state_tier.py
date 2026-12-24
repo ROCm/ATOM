@@ -65,6 +65,8 @@ class StateOffloadTier:
         #      and saves zero HBM.
         # Do not read this as an HBM lever; it is a lane-serialisation switch.
         self._staging_budget = threading.BoundedSemaphore(max(1, int(staging_lanes)))
+        # Seconds the load thread has spent on fences (`_lane_clock`).
+        self._fence_waited_s = 0.0
         # Loads submitted and not yet reported by `get_finished`.
         self._loads_unreported: set[str] = set()
         self._lock = threading.Lock()
@@ -153,13 +155,25 @@ class StateOffloadTier:
             self._loads_unreported.add(req_id)
         try:
             future = self._load_executor.submit(
-                self._do_load, req_id, h, slot, forward_fence, monotonic(), deadline
+                self._do_load,
+                req_id,
+                h,
+                slot,
+                forward_fence,
+                self._lane_clock(),
+                deadline,
             )
         except BaseException:
             with self._lock:
                 self._loads_unreported.discard(req_id)
             raise
         self._register(future)
+
+    def _lane_clock(self) -> float:
+        """Monotonic time that stands still while the load thread waits on a
+        fence: a load's lane wait counts neither its own fence nor those of the
+        loads ahead of it."""
+        return monotonic() - self._fence_waited_s
 
     def loads_unreported(self) -> set[str]:
         """The requests whose state load is still to report: not lost."""
@@ -284,11 +298,10 @@ class StateOffloadTier:
         # the report below.
         ok = False
         try:
-            # Before the lane, so a store is never held behind this wait, and
-            # not counted as lane wait below.
+            # Before the lane, so a store is never held behind this wait.
             fence_at = monotonic()
             wait_stream_fence(forward_fence)
-            fence_s = monotonic() - fence_at
+            self._fence_waited_s += monotonic() - fence_at
             with self._staging_budget:
                 # Measure the wait *after* acquiring the lane, not before. The
                 # semaphore acquire is the lane contention this metric exists to
@@ -298,7 +311,7 @@ class StateOffloadTier:
                 # wait and was structurally blind to the acquire -- the one thing
                 # it was added to see. Now `waited_ms` spans both.
                 if submitted_at is not None:
-                    waited_ms = max(0.0, monotonic() - submitted_at - fence_s) * 1000.0
+                    waited_ms = max(0.0, self._lane_clock() - submitted_at) * 1000.0
                     if waited_ms >= _LOAD_WAIT_WARN_MS:
                         logger.warning(
                             "state offload: a state load waited %.0fms for its "

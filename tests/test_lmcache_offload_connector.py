@@ -7989,9 +7989,9 @@ class TestStateLoadsAndStoresRunInSeparateLanes:
             tier.shutdown()
 
     def test_a_load_waiting_on_its_fence_holds_no_lane(self, caplog):
-        """The previous owner's forward may run long after the load is
+        """The previous owner's forward may run long after a step's loads are
         submitted: the wait for it neither holds up a store nor is reported as
-        time the load spent waiting for its lane."""
+        time a load spent waiting for its lane, its own or the one ahead's."""
         codec = self._BlockingCodec()
         codec.gate.set()  # stores land at once
         waiting, forward_done = threading.Event(), threading.Event()
@@ -8005,7 +8005,9 @@ class TestStateLoadsAndStoresRunInSeparateLanes:
         op = StateStoreOperationId(1, 1)
         try:
             with caplog.at_level(logging.WARNING):
-                tier.submit_load("r1", 77, 0, SimpleNamespace(synchronize=synchronize))
+                fence = SimpleNamespace(synchronize=synchronize)
+                tier.submit_load("r1", 77, 0, fence)
+                tier.submit_load("r2", 78, 1, _COPY_DONE)
                 assert waiting.wait(timeout=30)
                 tier.submit_store(op, (0,), _COPY_DONE)
                 tier._store_executor.submit(lambda: None).result(timeout=30)
@@ -8013,7 +8015,7 @@ class TestStateLoadsAndStoresRunInSeparateLanes:
                 assert not codec.loaded.is_set()
                 forward_done.set()
                 tier.drain()
-            assert tier.get_finished() == ({"r1"}, set())
+            assert tier.get_finished() == ({"r1", "r2"}, set())
             assert "waited" not in caplog.text
         finally:
             forward_done.set()

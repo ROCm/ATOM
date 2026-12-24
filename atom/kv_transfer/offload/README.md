@@ -1513,9 +1513,12 @@ their own), and the load thread host-waits on it before it writes KV or state.
 - **Cost.** The load thread waits out the forwards queued at dispatch: at most
   the rest of one with deferred output, more on a pipeline-parallel stage or
   after a run of middle prefill chunks, which return at enqueue. The runner
-  thread never waits. The wait comes ahead of the tier read, because
-  `engine.retrieve` reads and unpacks in one call, so the two do not overlap.
-  `fence_ms` in `[OFFLOAD-LOAD-PROF]` is the wait of a dense load.
+  thread never waits. One wait ahead of the whole load keeps it simple; the
+  price is that it does not overlap the tier read. `fence_ms` in
+  `[OFFLOAD-LOAD-PROF]` is the wait of a dense load. A DSV4 SLOT load holds its
+  staging row through the wait, so with the default single row
+  (`OFFLOAD_SLOT_STAGING_SLOTS`) the next step's SLOT loads and saves are more
+  likely to find it taken and be turned away; more rows avoid that.
 - **Failure.** If the event cannot be recorded, or the wait raises, those loads
   report `failed_loading` and the requests recompute; the step's saves are
   submitted as usual.
@@ -1524,7 +1527,8 @@ their own), and the load thread host-waits on it before it writes KV or state.
 - **Not fenced here.** Mooncake Store and `umbp_offload` KV loads unpack on the
   forward's stream, which orders them. `lmcache_mp` hands the server an event
   recorded at dispatch, and its native state restore waits for the compute
-  stream.
+  stream. The vLLM plugin's KDA state loads rely on vLLM, which gives a freed
+  request's blocks back only once the steps in flight have finished.
 
 ### Failure handling
 

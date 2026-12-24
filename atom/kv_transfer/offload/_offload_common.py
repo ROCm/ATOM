@@ -151,8 +151,8 @@ def pp_aware_rank_and_world(config, tp) -> tuple[int, int]:
 # previous owner may still have a forward running that writes them: with
 # deferred output a request that ended on EOS is freed while one more forward
 # of it runs. Parking the new owner does not cover that one. So the dispatching
-# thread records one event per step, behind every forward enqueued so far
-# (`record_load_fence`), and each load thread host-waits on it
+# thread records one event per step and leg (KV, state), behind every forward
+# enqueued so far (`record_load_fence`), and each load thread host-waits on it
 # (`wait_stream_fence`) before it writes. On the host, never with a stream's
 # `wait_event`: a wait pending on a side stream can deadlock with a forward
 # kernel that needs every CU co-resident.

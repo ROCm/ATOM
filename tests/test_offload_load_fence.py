@@ -181,6 +181,12 @@ def _dsv4(gpu, *, page):
     worker._codec.scatter_slot = scatter_slot
     worker._load_executor = ThreadPoolExecutor(max_workers=1)
     gpu.watch(worker._load_executor)
+
+    def close():
+        worker._load_executor.shutdown(wait=True)
+        # The loads' staging row came back, whatever became of them.
+        assert worker._slot_admission.num_free == 1
+
     metadata = LMCacheOffloadMetadata()
     for req_id in (23, 24):
         request = _load_request(req_id=req_id, page=page)
@@ -194,7 +200,7 @@ def _dsv4(gpu, *, page):
         ids=[23, 24],
         writes=[("kv", (20, 21))] if page else [("slot", 3)],
         dispatch=ONE_FENCE_TWO_LOADS,
-        close=lambda: worker._load_executor.shutdown(wait=True),
+        close=close,
         unpinned=["23", "24"],
     )
 
