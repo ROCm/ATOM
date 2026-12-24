@@ -1,7 +1,14 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+import gc
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import ModuleType, SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+import pytest
 
 from atom.plugin.sglang.patches import triton_kernel_retention_patch as retention
 
@@ -22,6 +29,9 @@ def test_apply_patch_updates_base_and_loaded_runner_aliases():
     prefill_module = SimpleNamespace(freeze_gc=original_freeze_gc)
     runner_package = _package("sglang.srt.model_executor.runner")
     runner_package.base_cuda_graph_runner = base_module
+    hook_registry = SimpleNamespace(
+        HookRegistry=Mock(), HookType=SimpleNamespace(AROUND="around")
+    )
 
     fake_modules = {
         "sglang": _package("sglang"),
@@ -30,6 +40,8 @@ def test_apply_patch_updates_base_and_loaded_runner_aliases():
         "sglang.srt.model_executor.runner": runner_package,
         "sglang.srt.model_executor.runner.decode_cuda_graph_runner": decode_module,
         "sglang.srt.model_executor.runner.prefill_cuda_graph_runner": prefill_module,
+        "sglang.srt.plugins": _package("sglang.srt.plugins"),
+        "sglang.srt.plugins.hook_registry": hook_registry,
     }
 
     retention._PATCH_APPLIED = False
@@ -39,6 +51,56 @@ def test_apply_patch_updates_base_and_loaded_runner_aliases():
     assert base_module.freeze_gc is decode_module.freeze_gc
     assert base_module.freeze_gc is prefill_module.freeze_gc
     assert base_module.freeze_gc is not original_freeze_gc
+    hook_registry.HookRegistry.register.assert_called_once_with(
+        "sglang.srt.model_executor.runner_utils.pool.graph_pool_capture_scope",
+        retention._pause_gc_while_recording,
+        "around",
+    )
+
+
+def test_no_finalizer_runs_while_a_graph_is_recorded():
+    finalized = []
+
+    class Kernel:
+        def __del__(self):
+            finalized.append(True)
+
+    with retention._pause_gc_while_recording(nullcontext):
+        kernel = Kernel()
+        kernel.cycle = kernel  # only the garbage collector frees it
+        del kernel
+        junk = [[] for _ in range(100_000)]  # far past the collector's threshold
+        assert finalized == []
+    del junk
+    gc.collect()
+    assert finalized == [True]
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_failed_recording_restores_the_collector(enabled):
+    events = []  # what ran, and whether the collector was on
+
+    @contextmanager
+    def original_scope():
+        events.append(("enter", gc.isenabled()))
+        try:
+            yield
+        finally:
+            events.append(("exit", gc.isenabled()))
+
+    was_enabled = gc.isenabled()
+    (gc.enable if enabled else gc.disable)()
+    try:
+        with (
+            pytest.raises(RuntimeError, match="recording failed"),
+            retention._pause_gc_while_recording(original_scope),
+        ):
+            events.append(("body", gc.isenabled()))
+            raise RuntimeError("recording failed")
+        assert gc.isenabled() is enabled
+    finally:
+        (gc.enable if was_enabled else gc.disable)()
+    assert events == [("enter", False), ("body", False), ("exit", False)]
 
 
 def test_capture_guard_retains_kernel_and_restores_destructor():

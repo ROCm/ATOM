@@ -8,7 +8,7 @@ what; that the gating kernel takes and passes on every argument of the conv kern
 which launches the SGLang plugin's verify front asks for; and where a layer's choice
 comes from. The kernels themselves run in the GPU tests
 (tests/plugin/test_sglang_gdn_replayssm_fused_front.py and
-tests/model_ops/test_causal_conv1d_gating_gpu.py).
+tests/gpu/model_ops/test_causal_conv1d_gating_gpu.py).
 """
 
 import ast
@@ -151,9 +151,9 @@ def _parameters(kernel):
 
 
 def test_gating_kernel_takes_and_passes_on_every_conv_argument():
-    # CI never compiles the gating kernel (the flag is off by default and its GPU
-    # tests skip here), so this is what catches a change to the conv kernel's
-    # parameters that the gating kernel does not follow.
+    # The CPU suite never compiles the gating kernel (its GPU tests run in
+    # tests/gpu), so this is what catches, without a GPU, a change to the conv
+    # kernel's parameters that the gating kernel does not follow.
     kernels = {
         node.name: node
         for node in ast.parse(CONV_SOURCE.read_text(encoding="utf-8")).body
@@ -296,3 +296,39 @@ def test_replayssm_verify_passes_the_layer_choice(mods, monkeypatch, flag):
     )
     assert seen == [flag == "1"]
     assert routes == ["mm"]
+
+
+@pytest.mark.parametrize("flag, fused", [(None, True), ("1", True), ("0", False)])
+def test_native_layer_reads_the_fused_gate_switch_when_built(
+    mods, monkeypatch, flag, fused
+):
+    # Native ATOM's GatedDeltaNet, through its real __init__: ATOM_GDN_FUSED_GATE
+    # (default on, `0` rolls back to the separate gating launch) is read once,
+    # when the layer is built.
+    native = mods.plugin.GatedDeltaNet
+    monkeypatch.setitem(
+        native.__init__.__globals__,
+        "get_tp_group",
+        lambda: SimpleNamespace(world_size=1),
+    )
+    if flag is None:
+        monkeypatch.delenv("ATOM_GDN_FUSED_GATE", raising=False)
+    else:
+        monkeypatch.setenv("ATOM_GDN_FUSED_GATE", flag)
+    layer = native(
+        hidden_size=64,
+        num_k_heads=2,
+        num_v_heads=HEADS,
+        head_k_dim=128,
+        head_v_dim=128,
+        key_dim=K_DIM,
+        value_dim=V_DIM,
+        dt_bias=torch.zeros(HEADS),
+        A_log=torch.zeros(HEADS),
+        conv1d=None,
+        activation="silu",
+    )
+    assert layer.gdn_fused_gate is fused
+    # Read when built, not per forward.
+    monkeypatch.setenv("ATOM_GDN_FUSED_GATE", "0" if fused else "1")
+    assert layer.gdn_fused_gate is fused
