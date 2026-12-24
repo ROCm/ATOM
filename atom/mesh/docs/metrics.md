@@ -344,12 +344,16 @@ sum by (pool) (rate(mesh_route_branch_total{policy="dp_sticky",branch="hit"}[5m]
   / sum by (pool) (rate(mesh_route_branch_total{policy="dp_sticky",branch=~"hit|new|inherit|rebind|expired|rebalance"}[5m]))
 ```
 
-Session worker changes per session request:
+Session worker changes per session request, over the `dp_sticky` and
+`dp_session` decisions of requests with a session ID (the counter covers both
+policies). `dp_session`'s `overflow` is left out of the denominator: it also
+takes requests without a session, and a session it keeps on its rank changes
+no worker.
 
 ```promql
 sum by (pool, reason) (rate(mesh_session_worker_change_total[5m]))
   / ignoring (reason) group_left
-    sum by (pool) (rate(mesh_route_branch_total{policy="dp_sticky",branch=~"hit|new|inherit|rebind|expired|rebalance"}[5m]))
+    sum by (pool) (rate(mesh_route_branch_total{policy=~"dp_sticky|dp_session",branch=~"hit|new|inherit|rebind|expired|rebalance|full"}[5m]))
 ```
 
 Engine-reported cache hit rate, and the router's estimate bias:
