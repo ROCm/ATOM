@@ -2973,6 +2973,9 @@ class Scheduler:
         )
         if self.enable_mixed_prefill_decode:
             self.block_manager.reserved_decode_blocks = limits.reserved_decode_blocks
+        # The prefill order's arrangement of `waiting`: before the remote-KV
+        # pass, so a settled resume still moves ahead.
+        self.prefill_order.arrange_waiting(self)
         self._prioritize_ready_remote_kv_requests()
         self._park_ready_offload_partial_prefills()
         # Reclaim aborted heads even when decode protection vetoes Phase 2.
@@ -5312,10 +5315,13 @@ class Scheduler:
         or FIRE), wherever the request waits; its load leaves with this tick's
         batch (`build_connector_meta`) or the idle-dispatch path. Nothing else
         moves earlier:
-          - the request stays where it is in `waiting`, and Phase 2 reaches it
-            in arrival order (`_prioritize_ready_remote_kv_requests` moves a
+          - the request stays where it is in `waiting`, and Phase 2 reaches
+            it in that order (`_prioritize_ready_remote_kv_requests` moves a
             finished load up only when the head is blocked, a load in flight
-            does not push it to the tail);
+            does not push it to the tail) -- unless
+            `ATOM_SCHED_SHORTEST_FIRST_AGE_S` re-sorts the queue each tick,
+            which puts a load in flight behind the rest of the first 64 and a
+            settled one in front;
           - it is not prefillable while its load is in flight (`_still_loading`),
             and once loaded it prefills only when a FIRE admits it;
           - no collective runs and no step type changes, so DP lockstep holds.
@@ -5669,6 +5675,36 @@ class Scheduler:
             self._early_load.note_gone(seq.id)
             return True
         return False
+
+    def release_held_kv(self) -> int:
+        """Give back the KV blocks the waiting requests own, so that each recomputes once
+        it is admitted; return how many. A drain holds the requests whose tier load
+        landed (`_held_back`), and a capture that rewrites the pool would resume them
+        against it. Raises, releasing none, while one's blocks are in use: a load into
+        them in flight, or a KV connector holding the sequence."""
+        # A load that landed since the last pass is settled here, as at the top of a tick.
+        self._prioritize_ready_remote_kv_requests()
+        owners = [seq for seq in self.waiting if seq.block_table]
+        in_use = []
+        for seq in owners:
+            if self._still_loading(seq):
+                in_use.append(f"{seq.id} (a load in flight)")
+            elif not self._is_preemptable(seq):
+                in_use.append(f"{seq.id} (a connector holds it)")
+        if in_use:
+            raise RuntimeError(
+                f"cannot release the KV of {len(in_use)} waiting request(s) whose blocks "
+                f"are in use: {in_use[:8]}"
+            )
+        for seq in owners:
+            self.waiting.remove(seq)
+            reclaimed = self.preempt(seq)  # frees its blocks; it recomputes
+            assert reclaimed, "the selected waiting KV owner became pinned"
+            self._uncount_inflight_load(seq)
+            self._early_load.note_gone(seq.id)
+        if owners:
+            logger.info(f"released the KV of {len(owners)} held waiting request(s)")
+        return len(owners)
 
     def preempt_running(self) -> int:
         """Preempt every running sequence ahead of a KV change; return how many.
@@ -6839,7 +6875,10 @@ class Scheduler:
 
         With neither trigger the method returns without copying `waiting`: a
         settled early load behind a head that can run keeps its arrival
-        position, and nothing is re-sorted on those ticks. The other ways a
+        position, and nothing is re-sorted on those ticks (save by
+        `ATOM_SCHED_SHORTEST_FIRST_AGE_S`, whose sort runs before this pass:
+        it keeps a load in flight behind and moves a settled one, which owns
+        its blocks, to the front). The other ways a
         blocker gets ahead of a resume are `preempt` and parking
         (`_park_ready_offload_partial_prefills`), which both queue behind them.
         A P/D-only receive is only reordered here; admission resolves it before
@@ -6968,8 +7007,9 @@ class Scheduler:
 
         self.running = keep_running
         if parked:
-            # Not in front of a settled resume: event-free ticks never re-rank,
-            # so four parked loads there would hide it from admission probes.
+            # Not in front of a settled resume: event-free ticks never re-rank
+            # (shortest-first keeps parked loads behind too), so four parked
+            # loads there would hide it from admission probes.
             pos = self._behind_settled_resumes()
             for offset, seq in enumerate(parked):
                 self.waiting.insert(pos + offset, seq)

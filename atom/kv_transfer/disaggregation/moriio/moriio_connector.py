@@ -350,8 +350,8 @@ class MoRIIOConnector(KVConnectorBase):
         # Transfer ID mapping (worker side)
         self.request_id_to_transfer_id: dict[ReqId, TransferId] = {}
 
-        # Region mode (backends that publish KVTransferTensors and no
-        # per-layer block caches, e.g. DeepSeek-V4). None until registered.
+        # Region mode (backends whose storage is only fully described by their
+        # KVTransferTensors, e.g. DeepSeek-V4, MiniMax-M3). None until registered.
         self._regions: list[_Region] | None = None
         self._region_sessions: dict[EngineId, dict[tuple[int, int, int], Any]] = {}
 
@@ -426,23 +426,27 @@ class MoRIIOConnector(KVConnectorBase):
         ``[k_chunk0, k_chunk1, ..., v_chunk0, v_chunk1, ...]``.
         ``self.num_k_chunks`` marks the K/V boundary.
 
-        With ``moriio_backend`` ``fabric`` the PAGE regions are registered
-        instead, see :meth:`_register_pages`. Otherwise a backend with no
-        per-layer block caches (DeepSeek-V4) publishes its storage only as
-        ``transfer_tensors`` regions; those are registered instead, see
-        :meth:`_register_regions`.
+        With ``moriio_backend`` ``fabric`` the PAGE and ``slot_regions`` are
+        registered instead, see :meth:`_register_pages`. Otherwise a backend
+        with no per-layer block caches (DeepSeek-V4) publishes its storage
+        only as ``transfer_tensors`` regions, and an MHA pool whose PAGE
+        regions reach beyond its K and V (MiniMax-M3's fp8 scales and indexer
+        keys) would lose the rest on the per-layer path; both are registered
+        as regions instead, see :meth:`_register_regions`. An MLA or
+        per-request-state pool with such a region is refused on RDMA, see
+        :func:`_moves_as_regions`.
         """
         self.kv_caches = kv_caches
         if self.use_fabric:
             self._register_pages(kv_caches, transfer_tensors, num_blocks)
             return
-        if all(getattr(c, "per_request_state", False) for c in kv_caches.values()):
+        if _moves_as_regions(kv_caches, transfer_tensors):
             self._start_handshake_listener(self._register_regions(transfer_tensors))
             return
         cache_tensor = None
 
         for layer_name, kv_cache in kv_caches.items():
-            if getattr(kv_cache, "per_request_state", False):
+            if kv_cache.per_request_state:
                 self._register_state(layer_name, kv_cache)
                 continue
             cache_tensor = kv_cache.k_cache
@@ -703,6 +707,12 @@ class MoRIIOConnector(KVConnectorBase):
 
         self._regions = regions
         self.layer_name_to_local_kv_cache_metadata = local_meta
+        logger.info(
+            "RDMA region registration: %d PAGE + %d SLOT regions, %d chunks",
+            len(tt.pages),
+            len(tt.swa_block_regions),
+            sum(len(meta) for meta in local_meta.values()),
+        )
         return MoRIIOAgentMetadata(
             engine_id=self.engine_id,
             agent_metadata=self.moriio_wrapper.get_agent_metadata(),
@@ -3050,6 +3060,44 @@ class _PostFailed:
 
 
 _POST_FAILED = _PostFailed()
+
+
+def _moves_as_regions(kv_caches: dict[str, Any], transfer_tensors: Any) -> bool:
+    """Whether the pool registers as regions rather than layer by layer.
+
+    The per-layer path moves each paged layer's K and V, and per-request state
+    by slot, so a PAGE region that starts at no layer's K or V would be left
+    behind. An all-MHA pool whose PAGE regions reach beyond its K and V (MiniMax-M3's
+    fp8 scale planes and indexer keys, say) therefore moves as regions. The decision
+    is structural only: which fields and dtypes a model may run here is the model
+    config's to admit, against the ``restricts_mha_page_regions`` flag this backend
+    declares. A pool with no paged layers has only its regions.
+
+    Raises ``NotImplementedError`` when an MLA layer or per-request state sits beside
+    such a region: those move layer by layer, which carries only K and V.
+    """
+    paged = [c for c in kv_caches.values() if not c.per_request_state]
+    if not paged:
+        return True
+    if transfer_tensors is None:
+        return False
+    moved = {
+        t.data_ptr() for c in paged for t in (c.k_cache, c.v_cache) if t is not None
+    }
+    unmoved = [
+        p.region.semantic_role or f"region {i}"
+        for i, p in enumerate(transfer_tensors.pages)
+        if p.region.base_addr not in moved
+    ]
+    if not unmoved:
+        return False
+    if len(paged) != len(kv_caches) or any(c.v_cache is None for c in paged):
+        raise NotImplementedError(
+            f"MoRIIO cannot move {len(unmoved)} of this model's PAGE regions, "
+            f"e.g. {unmoved[0]}: a model with MLA layers or per-request state "
+            "moves layer by layer, which carries only K and V"
+        )
+    return True
 
 
 def _zmq_ctx(socket_type: int, addr: str):

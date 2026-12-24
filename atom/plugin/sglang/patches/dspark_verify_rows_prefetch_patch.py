@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""DeepSeek-V4.1 DSpark on the ATOM plugin, SGLang 0.5.22: prefetch the PAGE
+"""DeepSeek-V4.1 DSpark on the ATOM plugin, SGLang 0.5.23: prefetch the PAGE
 rows a decode round's verify will need, before the round's draft is launched.
 
 ``DSparkWorkerV2._forward_decode`` calls ``alloc_verify_window`` right before
@@ -18,7 +18,7 @@ Switch: ``ATOM_SGLANG_V41_DSPARK_PREFETCH_ROWS=0`` (the plugin registry,
 the rows a prefetch does not cover, so no code stays alive for the switch
 alone. Shape guard: ``alloc_verify_window(*, batch, ..., model_runner,
 ...)``; anything else keeps the read-back and logs why. The plugin runs on
-SGLang 0.5.22 only (`sglang_version_guard` refuses any other at launch,
+SGLang 0.5.23 only (`sglang_version_guard` refuses any other at launch,
 before this installs).
 """
 

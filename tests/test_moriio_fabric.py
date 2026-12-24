@@ -486,13 +486,12 @@ class FabricBatchAndSlotTest(unittest.TestCase):
         reader, rwrap = build_worker(
             self, rdma_cfg, tp_rank=1, reg_buf=lambda b, sz, d: b"m"
         )
-        reader.register_kv_caches(
-            {
-                "l0": SimpleNamespace(
-                    k_cache=torch.zeros((8, 4), dtype=torch.uint8), v_cache=None
-                )
-            }
+        l0 = SimpleNamespace(
+            k_cache=torch.zeros((8, 4), dtype=torch.uint8),
+            v_cache=None,
+            per_request_state=False,
         )
+        reader.register_kv_caches({"l0": l0})
         reader._get_or_build_sessions = lambda eid: ([({(0, 0): "rdma-s"}, {})], None)
         reads, notified, handshakes = [], [], []
         pending = SimpleNamespace(
@@ -704,9 +703,8 @@ class ConnectorBehaviourWiringTest(unittest.TestCase):
             stride=lambda *d: 4 if d else (4, 1),
             data_ptr=lambda: 0x2000,
         )
-        rdma_conn.register_kv_caches(
-            {"l0": SimpleNamespace(k_cache=fake_k, v_cache=None)}
-        )
+        l0 = SimpleNamespace(k_cache=fake_k, v_cache=None, per_request_state=False)
+        rdma_conn.register_kv_caches({"l0": l0})
         self.assertEqual(rdma_conn._cuda_device, 3)
         reg_view = SimpleNamespace(is_cuda=True, device=SimpleNamespace(index=4))
         reg_page = PageRegion(

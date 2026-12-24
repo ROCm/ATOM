@@ -5,6 +5,7 @@ import itertools
 import json
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -239,6 +240,25 @@ def test_unbounded_conditionals_preserve_absence_and_type_semantics(guard):
         ).is_valid(value), value
 
 
+def test_a_schema_nested_past_the_recursion_limit_is_a_400():
+    """A response format, a Responses `text.format` or a strict tool's
+    parameters: each goes through these checks, which recurse per level."""
+    schema: dict = {}
+    for _ in range(1500):  # not json.loads: that overflows on some interpreters
+        schema = {"properties": {"a": schema}}
+    fmt = {"type": "json_schema", "name": "deep", "schema": schema}
+    with pytest.raises(ValueError, match="nested too deep"):
+        schema_from_format(fmt, responses=True)
+    # DeepSeek's `$def` is made `$defs` first, by a walk of its own.
+    from atom.structured_output.validation import strict_tool_schemas
+
+    parameters = {"type": "object", "$def": {}, "properties": {"a": schema}}
+    tool = {"type": "function", "function": {"name": "f", "strict": True}}
+    tool["function"]["parameters"] = parameters
+    with pytest.raises(ValueError, match="f: Unsupported JSON Schema: nested too deep"):
+        strict_tool_schemas([tool])
+
+
 def test_reference_into_literal_cannot_reach_network(monkeypatch):
     import urllib.request
 
@@ -279,6 +299,22 @@ def test_local_reference_destinations_and_cycles():
 def test_escaped_local_pointer_is_checked(ref):
     schema = {"$defs": {"a/b": {"$ref": "https://example.invalid/schema"}}, "$ref": ref}
     with pytest.raises(ValueError, match="Only local"):
+        check_schema_safety(schema)
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"properties": []},
+        {"properties": {"a": {"$defs": [1]}}},
+        {"anyOf": {"type": "object"}},
+        {"items": {"prefixItems": "a"}},
+    ],
+)
+def test_a_keyword_the_walk_reads_in_another_shape_is_the_clients_error(schema):
+    """A map or list keyword holding something else is refused as a schema,
+    at any depth, not a crash in the walk."""
+    with pytest.raises(ValueError, match="Unsupported JSON Schema"):
         check_schema_safety(schema)
 
 
@@ -477,3 +513,175 @@ def test_budget_failure_precedes_backend_compilation(monkeypatch):
         GrammarCompiler(object()).compile_json_schema(
             json.dumps({"not": {"enum": list(range(300))}})
         )
+
+
+@pytest.mark.parametrize(
+    "schema, canonical",
+    [
+        # What walle's canonical form drops (KVV go_validator_cases.jsonl).
+        (
+            {"type": "string", "enum": ["a", 1, "b"]},
+            {"type": "string", "enum": ["a", "b"]},
+        ),
+        (
+            {"type": "integer", "enum": [1, 2.0, 2.5, True]},
+            {"type": "integer", "enum": [1, 2.0]},
+        ),
+        (
+            {
+                "properties": {"a": {}},
+                "required": ["a", "b"],
+                "additionalProperties": False,
+            },
+            {"properties": {"a": {}}, "required": ["a"], "additionalProperties": False},
+        ),
+        # A malformed required name is no declared one, never a server error.
+        (
+            {"required": [["n"]], "additionalProperties": False, "properties": {}},
+            {"additionalProperties": False, "properties": {}},
+        ),
+        # A lone branch beside annotations only is the schema.
+        (
+            {"description": "d", "anyOf": [{"type": "integer"}]},
+            {"description": "d", "type": "integer"},
+        ),
+    ],
+)
+def test_canonical_tool_parameters_drops_what_contradicts_itself(schema, canonical):
+    assert normalization.canonical_tool_parameters(schema) == canonical
+    nested = {"type": "object", "properties": {"v": schema}, "$defs": {"D": schema}}
+    assert normalization.canonical_tool_parameters(nested) == {
+        **nested,
+        "properties": {"v": canonical},
+        "$defs": {"D": canonical},
+    }
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        # A required key the object allows stays required.
+        {"type": "object", "required": ["a"]},
+        {
+            "required": ["x1"],
+            "additionalProperties": False,
+            "patternProperties": {"^x": {}},
+        },
+        {"type": ["string", "null"], "enum": ["a", None]},
+        {"type": "custom", "enum": [1]},
+        # A branch beside an assertion is not the whole schema.
+        {"type": "string", "anyOf": [{"minLength": 1}]},
+        {"anyOf": [{"type": "string"}, {"type": "null"}]},
+        # A lone branch a ref points into stays where the ref finds it,
+        # under a name, a keyword or a list entry.
+        {
+            "properties": {"v": {"$ref": "#/$defs/L/anyOf/0"}},
+            "$defs": {"L": {"anyOf": [{"type": "integer"}]}},
+        },
+        {
+            "properties": {"v": {"$ref": "#/$defs/L/items/anyOf/0"}},
+            "$defs": {"L": {"items": {"anyOf": [{"type": "integer"}]}}},
+        },
+        {
+            "properties": {"v": {"$ref": "#/$defs/L/allOf/0/anyOf/0"}},
+            "$defs": {"L": {"allOf": [{"anyOf": [{"type": "integer"}]}]}},
+        },
+        # An enum a ref points into keeps its entries where the ref finds them.
+        {
+            "properties": {"v": {"$ref": "#/$defs/E/enum/1"}},
+            "$defs": {"E": {"type": "object", "enum": ["s", {"type": "integer"}, {}]}},
+        },
+        # Below a nested $id, a ref into an enum entry is read from that $id.
+        {
+            "properties": {
+                "v": {
+                    "$id": "http://example.com/v",
+                    "properties": {"w": {"$ref": "#/$defs/E/enum/1"}},
+                    "$defs": {"E": {"type": "object", "enum": ["s", {}]}},
+                }
+            },
+        },
+        # An index spelled 01 is index 1 to the grammar compiler.
+        {
+            "properties": {
+                "x": {"anyOf": [{"type": "integer"}, {"anyOf": [{"type": "string"}]}]},
+                "y": {"$ref": "#/properties/x/anyOf/01/anyOf/0"},
+            }
+        },
+        # A definition named 01 is keyed as index 1 is: its branch stays.
+        {
+            "properties": {"v": {"$ref": "#/$defs/01/anyOf/0"}},
+            "$defs": {"01": {"anyOf": [{"type": "integer"}]}},
+        },
+        # Under a nested $id a ref resolves against it, not the root.
+        {
+            "properties": {
+                "v": {
+                    "$id": "http://example.com/v",
+                    "properties": {"w": {"$ref": "#/$defs/L/anyOf/0"}},
+                    "$defs": {"L": {"anyOf": [{"type": "integer"}]}},
+                }
+            },
+        },
+        # Literals and property names are not schemas.
+        {"enum": [{"required": ["x"], "additionalProperties": False}]},
+        {"properties": {"enum": {"type": "string"}, "required": {"type": "integer"}}},
+    ],
+)
+def test_canonical_tool_parameters_keeps_what_holds_together(schema):
+    assert normalization.canonical_tool_parameters(schema) == schema
+
+
+def test_a_property_named_id_does_not_stop_the_collapse():
+    # Only a `$id` keyword rebases refs; a property or literal named so does not.
+    schema = {
+        "properties": {
+            "$id": {"type": "string", "default": {"$id": "x"}},
+            "value": {"anyOf": [{"type": "null", "enum": [None, False]}]},
+        }
+    }
+    out = normalization.canonical_tool_parameters(schema)
+    assert out["properties"]["value"] == {"type": "null", "enum": [None]}
+    # A `$id` at the root rebases nothing below it: the collapse still holds.
+    rooted = normalization.canonical_tool_parameters({"$id": "urn:t", **schema})
+    assert rooted["properties"]["value"] == {"type": "null", "enum": [None]}
+
+
+def test_a_definition_named_by_4301_digits_is_read():
+    name = "1" * 4301  # past what int() reads
+    schema = {
+        "properties": {"a": {"$ref": f"#/$defs/{name}"}},
+        "$defs": {name: {"anyOf": [{"type": "integer"}]}},
+    }
+    out = normalization.canonical_tool_parameters(schema)
+    assert out["$defs"][name] == {"type": "integer"}
+
+
+def test_canonical_tool_parameters_reads_a_long_ref_once():
+    # Each ref was kept as every prefix of its path: one entering 40,000
+    # anyOfs, in a literal, built 8e8 entries. Read once, of any length, as
+    # the grammar's readers follow it, it keeps the branch it points into.
+    schema = {
+        "default": {"$ref": "#/" + "/".join(["anyOf", "0"] * 40_000)},
+        "anyOf": [{"type": "integer"}],
+    }
+    start = time.monotonic()
+    assert normalization.canonical_tool_parameters(schema) == schema
+    assert time.monotonic() - start < 8  # 0.25 s here; read quadratically, ~20 s
+
+
+def test_canonical_tool_parameters_reads_a_percent_encoded_ref():
+    # `#%2F$defs%2FL%2FanyOf%2F0` is `#/$defs/L/anyOf/0`, as `ref_segments` reads it.
+    schema = {
+        "properties": {"v": {"$ref": "#%2F$defs%2FL%2FanyOf%2F0"}},
+        "$defs": {"L": {"anyOf": [{"type": "integer"}]}},
+    }
+    assert normalization.canonical_tool_parameters(schema) == schema
+
+
+def test_canonical_tool_parameters_reads_each_type_once():
+    # 5,000 duplicate types against 5,000 values none matches took seconds.
+    schema = {"type": ["string"] * 5000, "enum": list(range(5000))}
+    start = time.perf_counter()
+    assert normalization.canonical_tool_parameters(schema) == {"type": schema["type"]}
+    assert time.perf_counter() - start < 1

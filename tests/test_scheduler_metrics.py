@@ -351,8 +351,11 @@ def test_deferred_free_counts_shared_blocks_once():
         ranks[rank] = handler.collect_metrics()
     assert ranks[0]["requests_deferred_free"] == 2
     assert ranks[0]["kv_blocks_deferred_free"] == 5
+    from atom.model_engine.recapture import EngineRecapture
+
     engine = SimpleNamespace(
-        core_mgr=SimpleNamespace(latest_metrics=ranks, get_dp_router_statistics=dict)
+        _recapture=EngineRecapture(),
+        core_mgr=SimpleNamespace(latest_metrics=ranks, get_dp_router_statistics=dict),
     )
     stats = LLMEngine.get_metrics_statistics(engine)
     assert stats["requests_deferred_free"] == 3
@@ -382,8 +385,11 @@ def test_cache_tiers_preserve_admitted_reuse_through_snapshots():
     # Transfer volume and PP copies must not enter admitted cache accounting.
     ranks[0]["offload"] = {"loaded_tokens": 99999}
     ranks[2] = {"enabled": False, "cache": ranks[0]["cache"]}
+    from atom.model_engine.recapture import EngineRecapture
+
     engine = SimpleNamespace(
-        core_mgr=SimpleNamespace(latest_metrics=ranks, get_dp_router_statistics=dict)
+        _recapture=EngineRecapture(),
+        core_mgr=SimpleNamespace(latest_metrics=ranks, get_dp_router_statistics=dict),
     )
     exporter, _, _ = create_metrics_exporter()
     for _ in range(2):

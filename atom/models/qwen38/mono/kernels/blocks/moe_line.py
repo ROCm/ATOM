@@ -104,6 +104,7 @@ class _LPlan:
     hcw: object  # the combine's HCWrite
     # row chunks: the chunk's first row in an SGPR ("s") or a VGPR ("v")
     chunk_reg: str = "s"
+    gu_pre: int = GU_PRE  # gate_up weight units a wave keeps in flight
 
     @property
     def rows(self):  # rows of a chunk (the unit plans' ``rows``)
@@ -192,15 +193,19 @@ class LineMoE(Block):
         w_cpol: int = 2,
         cbase: int | None = None,
         chunk_reg: str = "s",
+        wfmt: str = M.MXFP4,
     ):
         from atom.models.qwen38.mono.kernels.weights.aiter_moe import padded
 
         if dn_issue not in ("epi", "gu"):
             raise ValueError(f"LineMoE {name}: dn_issue {dn_issue!r}")
+        # block-FP8 experts are stored unpadded; their units are twice MXFP4's bytes (and VGPRs): half as many in
+        # flight keep the bytes in flight
+        fp8 = wfmt == M.FP8BLK
         slots, tslots, p_ = (
             geo.top_k + geo.shared,
             geo.experts + geo.shared,
-            padded(geo.inter),
+            geo.inter if fp8 else padded(geo.inter),
         )
         self.name, self.geo, self.x, self.logits, self.hcw = name, geo, x, logits, hcw
         self.w13 = M.Experts(
@@ -212,10 +217,13 @@ class LineMoE(Block):
             2 * p_,
             geo.hidden,
             True,
+            wfmt,
         )
         self.w2 = M.Experts(
-            args.w2, args.s2, tslots, geo.hidden, geo.inter, geo.hidden, p_, False
+            args.w2, args.s2, tslots, geo.hidden, geo.inter, geo.hidden, p_, False, wfmt
         )
+        self.gu_pre = GU_PRE // 2 if fp8 else GU_PRE
+        dn_pre = max(1, dn_pre // 2) if fp8 else dn_pre
         self.act = Channel(f"{name}.act", slots * geo.inter, Fmt.MXFP8)
         self.ys = Channel(f"{name}.ys", slots * geo.hidden, Fmt.F32)
         self.base, self.cbase = base, base if cbase is None else cbase
@@ -252,8 +260,22 @@ class LineMoE(Block):
                      "lg_ks": lg.k_split, "lg_total": lg.total, "rows_all": sc.rows if chunks > 1 else 0}  # fmt: skip
 
         def unit(part, e, x, **kw):
-            return M._GPlan(name=f"{self.name}.{part}", n=e.n, ek=e.k, k=x.width, x=x.name, tslots=e.slots,
-                            n_stored=e.n_stored, k_stored=e.k_stored, w=e.w, s=e.s, **route, **kw)  # fmt: skip
+            return M._GPlan(
+                name=f"{self.name}.{part}",
+                n=e.n,
+                ek=e.k,
+                k=x.width,
+                x=x.name,
+                tslots=e.slots,
+                n_stored=e.n_stored,
+                k_stored=e.k_stored,
+                w=e.w,
+                s=e.s,
+                wfmt=e.fmt,
+                gu_sep=e.fmt == M.FP8BLK and e.gate_up,
+                **route,
+                **kw,
+            )
 
         gu = unit(
             "gate_up",
@@ -300,6 +322,7 @@ class LineMoE(Block):
             ys=self.ys.name,
             hcw=self.hcw,
             chunk_reg=self.chunk_reg,
+            gu_pre=self.gu_pre,
         )
         if p.lds_words * 4 > MI355X.lds_bytes - 1024:
             raise PlanError(f"LineMoE {self.name}: LDS {p.lds_words * 4} B")
@@ -432,7 +455,8 @@ def _gate_up_units(k, p, lo, hi, lane, dn_issue, row0=0):
     order = [
         (j, i, gl) for j in range(p.gu_max) for i in range(gu.c) for gl in range(gu.gw)
     ]
-    pair = gu.gw % 2 == 0
+    # (MXFP4: a scale dword holds two row groups' codes; FP8BLK: one fp32 block scale a unit)
+    pair = gu.gw % 2 == 0 and not gu.fp8
     dws = {}
 
     def unit(x):
@@ -440,8 +464,10 @@ def _gate_up_units(k, p, lo, hi, lane, dn_issue, row0=0):
         _, b, _, e = units[j]
         rg = b * gu.g + wr * gu.gw + gl
         st = M._gu_kstep(gu, wk, i)
-        if not pair or gl % 2 == 0:
-            sst = fx.min(st, fx.Int32(gu.eks - 1))
+        sst = fx.min(st, fx.Int32(gu.eks - 1))
+        if gu.fp8:
+            dws[j, i, gl] = M._bs_issue(gu, r_s, e, rg, sst)
+        elif not pair or gl % 2 == 0:
             dws[j, i, gl // 2 if pair else gl] = M._s_issue(
                 gu, r_s, e, rg, sst // 2, lane
             )
@@ -449,7 +475,8 @@ def _gate_up_units(k, p, lo, hi, lane, dn_issue, row0=0):
         return M._w_issue(gu, r_w, e, rg, st, lane, ok, p.w_cpol)
 
     n_units = len(order)
-    n_pre = min(GU_PRE, n_units)
+    gu_pre = p.gu_pre
+    n_pre = min(gu_pre, n_units)
     q = [unit(x) for x in range(n_pre)]
 
     kx = _view(k, gu.x0 + p.xoff)
@@ -460,6 +487,7 @@ def _gate_up_units(k, p, lo, hi, lane, dn_issue, row0=0):
         for j in range(p.gu_max)
         for gl in range(gu.gw)
     }
+    last = {}  # (j, gl) -> its chain's latest weight scale
     for x_ in range(n_units):
         j, i, gl = order[x_]
         st = fx.min(M._gu_kstep(gu, wk, i), fx.Int32(gu.eks - 1))
@@ -468,12 +496,17 @@ def _gate_up_units(k, p, lo, hi, lane, dn_issue, row0=0):
                 kx.lds, kx.lds + gu.xs_base, row, jl, st, gu.pitch, gu.spitch
             )
         rocdl.sched_barrier(0)
-        if x_ + GU_PRE < n_units:
-            q.append(unit(x_ + GU_PRE))
+        if x_ + gu_pre < n_units:
+            q.append(unit(x_ + gu_pre))
         rg = units[j][1] * gu.g + wr * gu.gw + gl
-        ws = M._code(dws[j, i, gl // 2 if pair else gl], rg, st)
-        acc[j, gl] = gemv.mfma_w4a8(acc[j, gl], q[x_], ws, xb, xs)
+        if gu.fp8:
+            ws = dws[j, i, gl]
+        else:
+            ws = M._code(dws[j, i, gl // 2 if pair else gl], rg, st)
+        acc[j, gl] = M._mma(gu, acc[j, gl], q[x_], ws, xb, xs, last.get((j, gl)))
+        last[j, gl] = ws
     rocdl.sched_barrier(0)
+    acc = {key: M._mma_end(gu, a, last[key]) for key, a in acc.items()}
     dn = dn_issue() if p.dn_issue == "gu" else None
 
     # every unit's K-wave partials -> LDS [wk][unit][row group][row][16], then the epilogues
@@ -551,7 +584,9 @@ def _down_issue(k, p, lo, hi, lane):
         _, hb, _, e = get(m)
         if not rs:
             rs.extend(M._tensor_rsrc(k, dn))
-        if (m, st // 2) not in dws:
+        if dn.fp8:
+            dws[m, st] = M._bs_issue(dn, rs[1], e, hb, st)
+        elif (m, st // 2) not in dws:
             dws[m, st // 2] = M._s_issue(dn, rs[1], e, hb, st // 2, lane)
         return M._w_issue(dn, rs[0], e, hb, st, lane, None, p.w_cpol)
 
@@ -576,7 +611,7 @@ def _down_compute(k, p, lane, s, row0=0):
         u, hb, okm, _ = get(m)
         slot = M._slot(k, dn, u, row)
         sc = fx.max(slot, fx.Int32(0))
-        acc = fx.Vector.filled(4, 0.0, fx.Float32)
+        acc, prev = fx.Vector.filled(4, 0.0, fx.Float32), None
         for st in range(dn.eks):
             xb, xs = gemv.b_operand(
                 kx.lds,
@@ -590,9 +625,11 @@ def _down_compute(k, p, lane, s, row0=0):
             rocdl.sched_barrier(0)
             while len(q) < min(x_ + 1 + p.dn_pre, n_units):
                 q.append(unit(len(q)))
-            acc = gemv.mfma_w4a8(acc, q[x_], M._code(dws[m, st // 2], hb, st), xb, xs)
+            ws = dws[m, st] if dn.fp8 else M._code(dws[m, st // 2], hb, st)
+            acc, prev = M._mma(dn, acc, q[x_], ws, xb, xs, prev), ws
             x_ += 1
         rocdl.sched_barrier(0)
+        acc = M._mma_end(dn, acc, prev)
         wv = fx.Float32(fx.ptr_load(k.ldsf + (dn.r_wts + row * dn.slots + sc)))
         ok = okm & (slot >= 0) & (lane % 16 < dn.rows)
         grow, real = M._grow(dn, row0, row)
