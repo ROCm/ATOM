@@ -1128,7 +1128,7 @@ def test_the_estimate_goes_on_past_a_request_only_the_tier_can_tell():
     sched.add(second)
     limits = sched._unreserved_prefill_limits
     walk = sched._admission_walk(limits.tokens, 0, first_only=True)
-    assert walk.uncertain and not walk.admitted
+    assert walk.is_uncertain and not walk.admitted
     assert sched._estimate_prefill_chunk_cost(limits) == sched._chunk_cost(
         0, 8
     ) + sched._chunk_cost(0, 12)

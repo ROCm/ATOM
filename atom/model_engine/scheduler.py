@@ -106,8 +106,13 @@ class AdmissionWalk(NamedTuple):
 
     # (seq, start, chunk) of each prefill admitted, in admission order
     admitted: list[tuple[Sequence, int, int]]
-    uncertain: bool  # met a request only admission can tell about
-    budget_stopped: bool  # stopped where the budget cannot take the next
+    is_uncertain: bool  # met a request only admission can tell about
+    is_budget_stopped: bool  # stopped where the budget cannot take the next
+
+    @property
+    def is_prefillable(self) -> bool:
+        """Whether Phase 2 admits a prefill, as far as the walk can tell."""
+        return bool(self.admitted) or self.is_uncertain
 
 
 class AdmissionAction(enum.Enum):
@@ -153,8 +158,8 @@ _PARK_COUNTED = AdmissionDecision(AdmissionAction.PARK_COUNTED)
 @dataclasses.dataclass
 class AdmissionPass:
     """One pass of admission over `waiting`: Phase 2's, or the walk the
-    prefill probes read (`is_walk`, which asks a question without effects in
-    place of each of the five that have them). What
+    prefill probes read (`is_walk`, which asks each question that has an
+    effect without it). What
     `Scheduler._admission_decision` reads and updates."""
 
     budget: int
@@ -162,8 +167,7 @@ class AdmissionPass:
     num_running: int
     num_parked_remote_kv: int
     prefix_bypass_left: int
-    is_walk: bool
-    # Phase 2's: where a receive still in flight is requeued
+    # Phase 2's: where a receive still in flight is requeued; None in the walk
     skipped_waiting_requests: deque[Sequence] | None = None
     # A held tick: only requests the connector says run no prefill
     is_no_prefill_only: bool = False
@@ -176,6 +180,10 @@ class AdmissionPass:
     # The walk's: whether tier lookups can detach on this server at all
     # (`Scheduler._lookup_detach_on`), read once per walk
     is_lookup_detach_on: bool = False
+
+    @property
+    def is_walk(self) -> bool:
+        return self.skipped_waiting_requests is None
 
 
 # What the prefill probe counts: (prefillable, tokens, fresh, budget_stopped),
@@ -1713,10 +1721,10 @@ class Scheduler:
         # A chunk counts the rows its forward computes, not the reused prefix.
         walk = self._admission_walk(budget, pending)
         pending += sum(chunk for _, _, chunk in walk.admitted)
-        prefillable = prefillable or bool(walk.admitted) or walk.uncertain
+        prefillable = prefillable or walk.is_prefillable
         if pending >= budget:
             return True, budget, len(walk.admitted), False
-        return prefillable, pending, len(walk.admitted), walk.budget_stopped
+        return prefillable, pending, len(walk.admitted), walk.is_budget_stopped
 
     def _partial_prefill_chunks(self, budget: int) -> list[tuple[int, int]]:
         """`(start, chunk)` of each partial prefill Phase 1 would resume this
@@ -1762,8 +1770,8 @@ class Scheduler:
         """The waiting requests Phase 2 would admit to prefill this tick, in
         order, as `(seq, start, chunk)`, after `num_batched_tokens` of `budget`
         are taken: each request's answer is `_admission_decision`'s, Phase 2's
-        own (`AdmissionPass.is_walk`: a question without effects in place of
-        each of the five that have them). The one walk the prefill probes and
+        own (`AdmissionPass.is_walk`: each question that has an effect is
+        asked without it). The one walk the prefill probes and
         the DP cost estimate read. What an admission ahead takes is taken
         (`BlockManager.admission_walk`: blocks, a shared prefix once, state
         slots), and it is a running request whose prefix the ones behind can
@@ -1786,10 +1794,10 @@ class Scheduler:
         a checkpoint an earlier admission resumes from (its PAGE units still
         count as evictable, its fork state slot as free).
 
-        `uncertain`: a request whose fit only admission can tell came up (a
+        `is_uncertain`: a request whose fit only admission can tell came up (a
         connector query for the remote-load seats, a failed receive's
         recompute); with `stop_when_uncertain` the walk ends there, else it
-        goes on as if the request ran no load. `budget_stopped`: it stopped
+        goes on as if the request ran no load. `is_budget_stopped`: it stopped
         where the budget left cannot take the next request. `first_only`
         stops after the first prefill admitted."""
         counts = self._dynamic_chunking_counts.copy()
@@ -1802,7 +1810,6 @@ class Scheduler:
                     num_running=len(self.running),
                     num_parked_remote_kv=self._num_parked_remote_kv,
                     prefix_bypass_left=self._prefix_bypass_limit(),
-                    is_walk=True,
                     stop_when_uncertain=stop_when_uncertain,
                     is_lookup_detach_on=self._lookup_detach_on(),
                 )
@@ -1813,15 +1820,16 @@ class Scheduler:
                 )
                 # Asked before the decision's other checks, the admission gate
                 # answers the same, but where a shared prefix copy can park the
-                # request, which charges the heads behind, or a held tick spends
-                # a bypass credit on it (`_admission_decision`).
+                # request, which charges the heads behind (`_admission_decision`).
                 gate_first = (
-                    self.kv_connector is not None
-                    and not bm.fetches_shared_prefix
-                    and not admission.is_no_prefill_only
+                    self.kv_connector is not None and not bm.fetches_shared_prefix
                 )
                 for seq in self.waiting:
-                    if admission.num_batched_tokens >= budget:
+                    if (
+                        admission.num_batched_tokens >= budget
+                        # Past here the decision only rejects, parks or stops.
+                        or admission.num_running >= self.max_num_seqs
+                    ):
                         break
                     if not admission.has_bypass_charge and (
                         (
@@ -1844,7 +1852,7 @@ class Scheduler:
                         continue
                     if action is AdmissionAction.FIRST_DECODE:
                         admission.num_running += 1
-                        if getattr(seq, "_counted_as_inflight_load", False):
+                        if seq._counted_as_inflight_load:
                             admission.num_parked_remote_kv -= 1
                         continue
                     if action is AdmissionAction.BLOCKED:
@@ -1877,9 +1885,7 @@ class Scheduler:
                     admitted.append((seq, decision.start, chunk))
                     admission.num_batched_tokens += chunk
                     admission.num_running += 1
-                    if decision.is_offload_resume and getattr(
-                        seq, "_counted_as_inflight_load", False
-                    ):
+                    if decision.is_offload_resume and seq._counted_as_inflight_load:
                         # Its parked seat becomes its running one.
                         admission.num_parked_remote_kv -= 1
                     if first_only:
@@ -1895,10 +1901,10 @@ class Scheduler:
     ) -> AdmissionDecision:
         """What admission does with `seq`, the next request of `admission`'s
         pass over `waiting`: Phase 2 acts on the answer, and the walk
-        (`_admission_walk`) counts it, so the two cannot differ but where the
-        walk asks a side-effect-free question in place of one with effects:
-        resolving a receive, a pending tier lookup, the connector's match, the
-        HBM probe, an in-flight prefix wait. Charges the lookup bypass bound
+        (`_admission_walk`) counts it. The walk asks each question that has an
+        effect without it (resolving a receive, a pending tier lookup, the
+        connector's match, the HBM probe, an in-flight prefix wait, and the
+        blocked head's `walk_past`, whose window it does not start). Charges the lookup bypass bound
         (`_spends_bypass`) and records an uncertain answer on `admission`."""
         charged_at_head = admission.has_bypass_charge and self._spends_bypass(seq)
         if charged_at_head:
@@ -2345,10 +2351,7 @@ class Scheduler:
         )
         for _seq, start, chunk in walk.admitted:
             cost += self._chunk_cost(start, chunk)
-        prefillable = (
-            self._partial_prefill_count > 0 or bool(walk.admitted) or walk.uncertain
-        )
-        return cost, prefillable
+        return cost, self._partial_prefill_count > 0 or walk.is_prefillable
 
     def _balance_prefill_step(self, own: float) -> None:
         """Set this prefill step's cost target from every DP rank's chunk cost.
@@ -2493,8 +2496,7 @@ class Scheduler:
             return True
         if not self.waiting:
             return False
-        walk = self._admission_walk(limits.tokens, 0, first_only=True)
-        return bool(walk.admitted) or walk.uncertain
+        return self._admission_walk(limits.tokens, 0, first_only=True).is_prefillable
 
     def _spends_bypass(self, seq: Sequence) -> bool:
         """Whether Phase 2 spends the lookup bypass bound on reaching `seq`
@@ -3606,10 +3608,15 @@ class Scheduler:
             num_running=len(self.running),
             num_parked_remote_kv=self._num_parked_remote_kv,
             prefix_bypass_left=self._prefix_bypass_limit(),
-            is_walk=False,
             skipped_waiting_requests=skipped_waiting_requests,
             is_no_prefill_only=no_prefill_only,
         )
+
+        def park(seq: Sequence) -> None:
+            # It keeps its place; the heads behind it spend the bypass bound.
+            prefix_waiters.append(seq)
+            admission.has_bypass_charge = True
+
         while (
             (delayer_allows or no_prefill_only)
             and (self.delay_factor <= 0 or self._passed_delay(time.time()))
@@ -3648,8 +3655,7 @@ class Scheduler:
                 else:
                     action = AdmissionAction.STOP
             if action is AdmissionAction.PARK:
-                prefix_waiters.append(seq)
-                admission.has_bypass_charge = True
+                park(seq)
                 continue
             if action is AdmissionAction.STOP:
                 self.waiting.appendleft(seq)
@@ -3715,9 +3721,8 @@ class Scheduler:
                 # would load; a gone image is forgotten and the retry plans
                 # without it. Base scheduler only: DecodeScheduler's
                 # `allocate_waiting` never passes `defer_unverified`, so it
-                # never holds. The heads behind it spend the bypass bound.
-                prefix_waiters.append(seq)
-                admission.has_bypass_charge = True
+                # never holds.
+                park(seq)
                 continue
             if not allocated:
                 # A state-less joint boundary could not be privatised without
@@ -4400,7 +4405,7 @@ class Scheduler:
         if self.blocked_head_walk is not None:
             self.blocked_head_walk.forget(seq.id)
         self._lookup_detach_declined.discard(seq.id)
-        has_inflight_load = bool(getattr(seq, "_counted_as_inflight_load", False))
+        has_inflight_load = seq._counted_as_inflight_load
         seq.status = SequenceStatus.FINISHED
         seq.leave_reason = reason
         seq.multimodal_data = None
@@ -4434,9 +4439,10 @@ class Scheduler:
         request leaves as one with no load; a load workers own keeps its
         blocks until its exact terminal report.
         """
-        if getattr(
-            seq, "_counted_as_inflight_load", False
-        ) and self.kv_connector.cancel_undispatched_load(seq):
+        if (
+            seq._counted_as_inflight_load
+            and self.kv_connector.cancel_undispatched_load(seq)
+        ):
             self._uncount_inflight_load(seq)
         type(self)._finish_rejected_waiting(self, seq, reason)
 
@@ -5768,14 +5774,14 @@ class Scheduler:
             self.blocked_head_walk.forget(seq.id)
 
     def _count_inflight_load(self, seq: Sequence) -> None:
-        if not getattr(seq, "_counted_as_inflight_load", False):
+        if not seq._counted_as_inflight_load:
             if metrics := getattr(self, "metrics", None):
                 metrics.start_kv_wait(seq)
             self._num_parked_remote_kv += 1
             seq._counted_as_inflight_load = True
 
     def _uncount_inflight_load(self, seq: Sequence) -> None:
-        if getattr(seq, "_counted_as_inflight_load", False):
+        if seq._counted_as_inflight_load:
             # Normal completions already closed the timer when worker quorum
             # arrived. Abort/rejection must also release its bookkeeping.
             if metrics := getattr(self, "metrics", None):

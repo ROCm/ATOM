@@ -289,7 +289,7 @@ class BlockManager:
         # cached-free hit blocks among them and the state slots. Empty outside
         # a walk.
         self._num_walk_blocks = 0
-        self._walk_claimed_blocks: set[int] = set()
+        self._walk_claimed_block_ids: set[int] = set()
         self._num_walk_state_slots = 0
         self.min_final_prefill_rows = getattr(config, "min_final_prefill_rows", 0)
         self.state_replay_tokens = getattr(config, "state_replay_tokens", 0)
@@ -1519,7 +1519,7 @@ class BlockManager:
             self._num_walk_state_slots + self.state_slots_per_req
         ):
             return -1
-        reserved = self.reserved_decode_blocks
+        reserved = self.reserved_decode_blocks + self._num_walk_blocks
         if not self.enable_prefix_caching:
             num_new_blocks = self.num_pool_blocks(
                 len(seq)
@@ -1572,9 +1572,9 @@ class BlockManager:
             - self.kv.count_used(walk.ids, num_cached_blocks)
             + self.draft_lookahead_blocks(len(seq))
         )
-        if self._walk_claimed_blocks:
+        if self._walk_claimed_block_ids:
             num_new_blocks -= len(
-                self._walk_claimed_blocks.intersection(walk.ids[:num_cached_blocks])
+                self._walk_claimed_block_ids.intersection(walk.ids[:num_cached_blocks])
             )
         protected_hash = (
             block_hashes[num_cached_blocks - 1] if num_cached_blocks else None
@@ -1671,7 +1671,11 @@ class BlockManager:
             return decision
         protected = decision.boundary_hash if decision.state_from_hbm else None
         if self._has_page_units(
-            num_new_blocks + extra + self.reserved_decode_blocks, protected
+            num_new_blocks
+            + extra
+            + self.reserved_decode_blocks
+            + self._num_walk_blocks,
+            protected,
         ):
             return decision
         reason = (
@@ -1900,13 +1904,11 @@ class BlockManager:
     def admission_walk(self) -> Iterator[None]:
         """Within it, `can_allocate` and `can_allocate_memoized` answer as if
         the requests passed to `take_for_walk` were admitted."""
-        reserved_decode_blocks = self.reserved_decode_blocks
         try:
             yield
         finally:
-            self.reserved_decode_blocks = reserved_decode_blocks
             self._num_walk_blocks = 0
-            self._walk_claimed_blocks = set()
+            self._walk_claimed_block_ids = set()
             self._num_walk_state_slots = 0
 
     def take_for_walk(
@@ -1931,13 +1933,12 @@ class BlockManager:
         num_new_blocks = probe.num_new_blocks
         if not lookahead:
             num_new_blocks -= self.draft_lookahead_blocks(len(seq))
-        self.reserved_decode_blocks += num_new_blocks
         self._num_walk_blocks += num_new_blocks
         if seq.has_per_req_cache:
             self._num_walk_state_slots += self.state_slots_per_req
         if probe.num_cached_blocks > 0:
             ids = self._memoised_walk_of()(seq).ids[: probe.num_cached_blocks]
-            self._walk_claimed_blocks.update(
+            self._walk_claimed_block_ids.update(
                 block_id for block_id in ids if not self.kv.is_used(block_id)
             )
 
@@ -2166,12 +2167,13 @@ class BlockManager:
         for i in range(lowered, probe.num_cached_blocks):
             block_id = self.kv.lookup(chain[i])
             if block_id != -1 and (
-                self.kv.is_used(block_id) or block_id in self._walk_claimed_blocks
+                self.kv.is_used(block_id) or block_id in self._walk_claimed_block_ids
             ):
                 in_use += 1
         demand = probe.num_new_blocks + in_use
         protected = chain[lowered - 1] if lowered else None
-        if not self._has_page_units(demand + self.reserved_decode_blocks, protected):
+        reserved = self.reserved_decode_blocks + self._num_walk_blocks
+        if not self._has_page_units(demand + reserved, protected):
             return False
         probe.num_cached_blocks = lowered
         probe.num_new_blocks = demand
