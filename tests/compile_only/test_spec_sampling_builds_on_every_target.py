@@ -13,7 +13,7 @@ for one target. The keys, each listed where it builds, from the target's own
 sizes:
 
 - the ratio verify's, of a bf16 LM head (`ratio_verify.supports_logits_dtype`)
-  at DSpark 5's slots and DeepSeek-V4.1's vocab, whole and over a DP8 head's
+  at DeepSeek-V4.1's and MiniMax-M3.1's slots and vocab, whole and over a DP8 head's
   shards (`embed_head.lm_head_vocab_shard_counts`): every filter variant
   (`warmup_forms`), the tile statistics at every share
   (`SLICES_PER_TILE_CHOICES`), the renorm, the chain by token and by block;
@@ -70,9 +70,9 @@ from atom.mono.runtime.code_objects import kernel_names, launcher_refusal
 
 #: A deployment's LM head logits: the verify takes bf16 alone.
 LOGIT_FORMAT = logit_format(torch.bfloat16)
-#: The verify's vocab (DeepSeek-V4.1) and its slots a request (DSpark 5).
-VERIFY_VOCAB_SIZE = 129280
-SLOTS_PER_REQ = 6
+#: The block-verified drafters' (vocab_size, slots a request): DeepSeek-V4.1's
+#: DSpark 5, MiniMax-M3.1's DSpark 7.
+VERIFIES = ((129280, 6), (200064, 8))
 #: A token's logits whole, and over a DP8 head's vocab shards.
 VOCAB_SHARD_COUNTS = (1, 8)
 #: Words an input id (int32).
@@ -92,17 +92,20 @@ NUM_COMPUTE_UNITS = 256
 
 
 def _geometries():
-    """A verified token's logits at each of `VOCAB_SHARD_COUNTS`."""
-    for num_vocab_shards in VOCAB_SHARD_COUNTS:
-        yield LogitShards(num_vocab_shards, VERIFY_VOCAB_SIZE // num_vocab_shards, TILE)
+    """Each of `VERIFIES`' (slots a request, a verified token's logits at each
+    of `VOCAB_SHARD_COUNTS`)."""
+    for vocab_size, slots_per_req in VERIFIES:
+        for num_vocab_shards in VOCAB_SHARD_COUNTS:
+            shard_size = vocab_size // num_vocab_shards
+            yield slots_per_req, LogitShards(num_vocab_shards, shard_size, TILE)
 
 
-def _renorm_key(geometry, filters):
-    """The renorm build key of a verify's logits and filter variant."""
+def _renorm_key(slots_per_req, geometry, filters):
+    """The renorm build key of a verify's slots, logits and filter variant."""
     return renorm.renorm_build_params(
-        SLOTS_PER_REQ,
+        slots_per_req,
         geometry,
-        num_q_candidates_for(VERIFY_VOCAB_SIZE),
+        num_q_candidates_for(geometry.num_vocab_shards * geometry.vocab_shard_size),
         *filters,
         NUM_INDEX_ENTRY_WORDS,
         LOGIT_FORMAT,
@@ -111,31 +114,31 @@ def _renorm_key(geometry, filters):
 
 def _stats_builds(*filters):
     """The tile statistics' launchers of a filter variant, at every share."""
-    for geometry in _geometries():
+    for slots_per_req, geometry in _geometries():
         for share in stats.SLICES_PER_TILE_CHOICES:
             yield stats._build_stats(
-                SLOTS_PER_REQ, *filters, geometry, share, LOGIT_FORMAT
+                slots_per_req, *filters, geometry, share, LOGIT_FORMAT
             )
 
 
 def _renorm_builds(*filters):
     """The renorm's launchers of a filter variant."""
-    for geometry in _geometries():
-        yield renorm._build(_renorm_key(geometry, filters))
+    for slots_per_req, geometry in _geometries():
+        yield renorm._build(_renorm_key(slots_per_req, geometry, filters))
 
 
 def _chain_builds(*filters):
     """The chain's launchers of a filter variant, by token and by block; its
     finish the renorm build's past the chain's own key, none unfiltered (as
     `chain_speculative_sampling_from_renorm` keys it)."""
-    for geometry in _geometries():
-        key = _renorm_key(geometry, filters)
+    for slots_per_req, geometry in _geometries():
+        key = _renorm_key(slots_per_req, geometry, filters)
         finish = (False, False, False, 0)
         if key.filtered:
             finish = (*filters, key.num_index_entry_words)
         for block_verification in (False, True):
             yield chain_speculative_sampling_from_renorm._build(
-                SLOTS_PER_REQ,
+                slots_per_req,
                 geometry,
                 key.num_q_candidates,
                 block_verification,
