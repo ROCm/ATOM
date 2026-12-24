@@ -299,6 +299,8 @@ class SwapPolicy(PlacementPolicy):
         # step it planned for.
         self.planned_prefill_picks = 0
         self.decode_rows = 0.0
+        # The group's counts the last plan swapped on (`order_load`).
+        self.planned_load: torch.Tensor | None = None
 
     def check_deployment(
         self,
@@ -376,6 +378,11 @@ class SwapPolicy(PlacementPolicy):
     def before_layers_commit(self, layer_ids: list[int]) -> None:
         self._fold(layer_ids)
 
+    def order_load(self, plan: PlacementPlan) -> torch.Tensor | None:
+        """The sampled decode counts the last plan swapped on (the decode
+        steps' order), or its prefill counts where it saw no decode."""
+        return self.planned_load
+
     def group_counts(self, monitor: Any) -> tuple[torch.Tensor, torch.Tensor, int, int]:
         """The group's prefill and decode counts and the window's decode rows
         and sampled passes, each summed over the ranks in one all-reduce."""
@@ -426,6 +433,7 @@ class SwapPolicy(PlacementPolicy):
             )
             return None
         self.planned_prefill_picks = picks
+        self.planned_load = decode if int(decode.sum().item()) > 0 else prefill
         first_id = min(ctx.moe_layers)
         first_layer = ctx.moe_layers[first_id]
         top_k = int(first_layer.top_k)

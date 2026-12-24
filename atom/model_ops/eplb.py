@@ -19,6 +19,7 @@ from atom.model_ops.eplb_policy import (
     PlanContext,
     physical_load_to_logical_load,
 )
+from atom.model_ops.eplb_slot_order import SlotOrderPolicy
 from atom.model_ops.eplb_swap import SwapPolicy
 from atom.utils import envs
 
@@ -422,11 +423,25 @@ class RebalancePolicy(PlacementPolicy):
         )
 
 
-def make_placement_policy(name: str | None) -> PlacementPolicy:
-    """The `PlacementPolicy` named by `EPLBConfig.placement_policy`."""
+def make_placement_policy(
+    name: str | None, slot_order: str = "none", slot_order_min_rows: int = 0
+) -> PlacementPolicy:
+    """The `PlacementPolicy` named by `EPLBConfig.placement_policy`, its
+    slots within a GPU in `EPLBConfig.slot_order` (``"none"``: the policy's
+    own order, the policy itself)."""
     if name == "swap":
-        return SwapPolicy()
-    return RebalancePolicy(resolve_placement_policy(name))
+        policy: PlacementPolicy = SwapPolicy()
+    else:
+        policy = RebalancePolicy(resolve_placement_policy(name))
+    return _with_slot_order(policy, slot_order, slot_order_min_rows)
+
+
+def _with_slot_order(
+    policy: PlacementPolicy, slot_order: str, slot_order_min_rows: int
+) -> PlacementPolicy:
+    if slot_order == "none":
+        return policy
+    return SlotOrderPolicy(policy, slot_order, slot_order_min_rows)
 
 
 def _rebalance_single_layer_global(
@@ -1440,6 +1455,11 @@ class ExpertLoadMonitor:
         prefill and decode tokens; None removes it."""
         self._pass_observer = observer
 
+    @property
+    def pass_observer(self):
+        """The observer `set_pass_observer` set (None: none)."""
+        return self._pass_observer
+
     def initialize(
         self, *, num_layers: int, num_physical: int, device: torch.device
     ) -> None:
@@ -1854,18 +1874,25 @@ class EPLBManager:
         rebalance_min_balancedness: float,
         rebalance_balancedness_agg: str,
         placement_policy: str = "naive",
+        slot_order: str = "none",
+        slot_order_min_rows: int = 0,
     ):
         self.enabled = enabled
         self.rebalance_interval = int(rebalance_interval)
         self.rebalance_min_balancedness = float(rebalance_min_balancedness)
         self.rebalance_balancedness_agg = str(rebalance_balancedness_agg).lower()
         self.placement_policy = str(placement_policy).lower().strip()
+        self.slot_order = str(slot_order).lower().strip()
+        self.slot_order_min_rows = int(slot_order_min_rows)
         # The target model's placed layers; with ``include_draft_layers`` the
         # drafter's are a second placement (`_draft_placement`). Every one is
         # driven the same way: arm, reset, restore, the forward hooks, the
         # start placement and the schedule.
         self.target = ExpertPlacement(
-            monitor, make_placement_policy(self.placement_policy)
+            monitor,
+            make_placement_policy(
+                self.placement_policy, self.slot_order, self.slot_order_min_rows
+            ),
         )
         self.placements: list[ExpertPlacement] = [self.target]
         assert self.rebalance_interval > 0, "eplb_rebalance_interval must be > 0"
@@ -2172,7 +2199,15 @@ class EPLBManager:
         monitor = ExpertLoadMonitor(enabled=True, window_size=self.monitor.window_size)
         monitor.count_all_steps = self.monitor.count_all_steps
         monitor.set_load_group(ep)
-        draft = ExpertPlacement(monitor, RebalancePolicy(_placement_naive), "draft ")
+        draft = ExpertPlacement(
+            monitor,
+            _with_slot_order(
+                RebalancePolicy(_placement_naive),
+                self.slot_order,
+                self.slot_order_min_rows,
+            ),
+            "draft ",
+        )
         self._place(draft, layers)
         m = draft.meta
         logger.info(
@@ -3204,6 +3239,8 @@ def get_eplb_manager(
     rebalance_min_balancedness: float,
     rebalance_balancedness_agg: str,
     placement_policy: str = "naive",
+    slot_order: str = "none",
+    slot_order_min_rows: int = 0,
 ) -> EPLBManager:
     global _MANAGER, _PLACED_LAYERS
     if (
@@ -3216,6 +3253,8 @@ def get_eplb_manager(
         or _MANAGER.rebalance_balancedness_agg
         != str(rebalance_balancedness_agg).lower()
         or _MANAGER.placement_policy != str(placement_policy).lower().strip()
+        or _MANAGER.slot_order != str(slot_order).lower().strip()
+        or _MANAGER.slot_order_min_rows != int(slot_order_min_rows)
     ):
         _MANAGER = EPLBManager(
             enabled=enabled,
@@ -3224,6 +3263,8 @@ def get_eplb_manager(
             rebalance_min_balancedness=rebalance_min_balancedness,
             rebalance_balancedness_agg=rebalance_balancedness_agg,
             placement_policy=placement_policy,
+            slot_order=slot_order,
+            slot_order_min_rows=slot_order_min_rows,
         )
         # The layers the manager before placed route by it no more.
         _PLACED_LAYERS = {}
@@ -3244,6 +3285,8 @@ def _get_configured_eplb_manager() -> EPLBManager | None:
         rebalance_min_balancedness=cfg.eplb_config.rebalance_min_balancedness,
         rebalance_balancedness_agg=cfg.eplb_config.rebalance_balancedness_agg,
         placement_policy=cfg.eplb_config.placement_policy,
+        slot_order=cfg.eplb_config.slot_order,
+        slot_order_min_rows=cfg.eplb_config.slot_order_min_rows,
     )
 
 

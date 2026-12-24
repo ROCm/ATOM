@@ -24,6 +24,8 @@ JSON dict parsed into `EPLBConfig`, and unknown keys fail at startup.
 |---|---|---|
 | `num_redundant_experts` | `0` | Extra physical slots a layer for replicas; a multiple of the GPU count. `0` re-places only (no extra memory). |
 | `placement_policy` | `"naive"` | `naive`, `biased` or `swap` (below). |
+| `slot_order` | `"none"` | The order of each GPU's slots on top of any policy: `none` (the policy's) or `hot_middle` (below). |
+| `slot_order_min_rows` | `0` | With `slot_order`: order from this many mean rows a rank a forward instead of where the MoE kernel takes its large-input route. |
 | `rebalance_interval` | `3000` | Steps between rebalance attempts. Only steps in which some rank of the migration group prefills count; pure-decode steps do not advance it. |
 | `load_window_size` | `1000` | Pure-prefill, non-dummy forward passes whose load the window holds for a decision; decode and mixed passes are not recorded into it. Must be `<= rebalance_interval`. |
 | `rebalance_min_balancedness` | `2.0` | Skip a rebalance when the measured balancedness is already at least this. Balancedness is at most about 1, so the default never skips; `0.85`-`0.9` lets balanced layers skip. |
@@ -95,6 +97,33 @@ them back on.
 | `swap` | Makes at most 16 cross-rank expert swaps a layer from the live placement, then re-sorts a moved layer's ranks cold first. It plans on the load since the start (every pure-prefill pass and one pure-decode pass a rank in 8, never decayed), plans only after new prefill load, and freezes the placement for good at the first plan in which no swap gains. It places every EP MoE layer (not a model's `eplb_layer_end`) and does not read `load_window_size` or `rebalance_min_balancedness`. | `num_redundant_experts=0`, `dp_size == ep_size`, the EP group on one host (not checked). |
 
 Memory: redundant slots each hold one more expert's weights; `0` costs nothing.
+
+### Slot order within a GPU
+
+A policy decides which experts a GPU holds and how many replicas each has; the
+order of a GPU's slots is free, and AITER's MegaMoEV2 large-input kernel
+(gfx950) reads it: its dispatch sends a destination's rows by their lowest
+local expert, and GEMM1 claims the m-tiles in expert order, so the experts in
+the first slots are complete first and the last ones end the GEMMs.
+`"slot_order": "hot_middle"` (first proposed in ROCm/ATOM#4770) orders each
+GPU's slots by per-replica load, the hottest in the middle and the lightest at
+both ends: light experts in front start GEMM1 while the hot experts' rows are
+still arriving, and no hot expert is left for last.
+
+- It wraps any policy (`naive`, `biased`, `swap`, and the draft placement of
+  `include_draft_layers`): which GPU holds an expert, the replica counts and
+  the routing stay the policy's. The load is the plan's own (`swap`: its
+  sampled decode counts, or prefill where it saw none).
+- It orders only where the forwards' mean rows a rank since the last plan
+  reach the large-input route of the layer's MoE kernel (asked of the
+  MegaMoEV2 instance; on V4.1-Flash EP8 A8W4 from 384 rows a rank, ROCm/aiter
+  #10130), or `slot_order_min_rows`. Elsewhere, or with a kernel that does not
+  answer (any other MoE backend), the policy's order stands.
+- A layer whose GPUs keep the same experts keeps its live order, so a load
+  change moves no expert within a GPU; a layer not yet ordered is ordered
+  once, by local copies only (no P2P).
+- `"none"` (the default) is the policy itself: no pass observer and no extra
+  all-reduce.
 
 ## Which policy where
 
