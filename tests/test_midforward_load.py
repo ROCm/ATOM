@@ -536,7 +536,10 @@ def test_the_side_channel_binds_the_runners_device_before_its_first_meta(
 
 
 @pytest.mark.parametrize("fail", [False, True])
-def test_the_side_channel_runs_kv_meta_off_the_rpc_thread(fail):
+def test_the_side_channel_runs_kv_meta_off_the_rpc_thread(monkeypatch, fail):
+    import torch
+
+    monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
     proc = object.__new__(AsyncIOProc)
     proc.label = "test-worker"
     proc._kv_meta_lock = threading.Lock()
@@ -548,7 +551,9 @@ def test_the_side_channel_runs_kv_meta_off_the_rpc_thread(fail):
             raise ValueError("submit failed")
 
     proc.runners = [
-        SimpleNamespace(process_kvconnector_output=process_kvconnector_output)
+        SimpleNamespace(
+            device="cuda:0", process_kvconnector_output=process_kvconnector_output
+        )
     ]
     addr = get_open_zmq_ipc_path()
     thread = threading.Thread(target=proc.recv_side_kv, args=(addr,), name="side-kv")

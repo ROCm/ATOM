@@ -261,14 +261,13 @@ class AsyncIOProc:
         beside the RPC stream: loads it starts while this worker is inside a
         forward. Submitting a load only queues copy jobs. A failure ends the
         channel and is raised by the RPC loop at its next call."""
+        import torch
+
         # The runner's device, which only the runner's thread set: on this
         # thread the current stream, which a load fence is recorded on, would
-        # otherwise be cuda:0's on every rank.
-        device = getattr(self.runners[0], "device", None) if self.runners else None
-        if device is not None:
-            import torch
-
-            torch.cuda.set_device(device)
+        # otherwise be cuda:0's on every rank. Bound before the first meta, a
+        # failure reported like one of the meta's.
+        device_bound = False
         with (
             zmq.Context() as ctx,
             make_zmq_socket(ctx, addr, zmq.PULL, bind=False, linger=0) as socket,
@@ -278,6 +277,9 @@ class AsyncIOProc:
                     continue
                 meta = pickle.loads(socket.recv())
                 try:
+                    if not device_bound:
+                        torch.cuda.set_device(self.runners[0].device)
+                        device_bound = True
                     with self._kv_meta_lock:
                         for runner in self.runners:
                             runner.process_kvconnector_output(meta)

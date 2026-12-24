@@ -117,7 +117,6 @@ def test_a_store_sub_config_keeps_the_whole_configs_role():
     config = _dwdp(
         kv_transfer_config={"kv_connector": "multi", "connectors": [_PRODUCER, store]}
     )
-    Config._resolve_pd_kv_role(config)
     leaves = dict(KVConnectorFactory.leaf_connectors(config))
     assert config.pd_kv_role == "kv_producer"
     assert forward_shares_cus(leaves["mooncake_store"])
@@ -127,10 +126,8 @@ def test_only_a_dwdp_prefill_instance_shares_its_cus():
     """Side-stream copies (`forward_shares_cus`) are validated on a DWDP P/D
     prefill instance only; aggregated DWDP also decodes."""
     prefill = _dwdp()
-    Config._resolve_pd_kv_role(prefill)
     assert forward_shares_cus(prefill)
     aggregated = _dwdp(kv_transfer_config=None)
-    Config._resolve_pd_kv_role(aggregated)
     assert aggregated.pd_kv_role is None and not forward_shares_cus(aggregated)
     not_dwdp = atom_config_double(kv_transfer_config=_PRODUCER)
     Config._resolve_pd_kv_role(not_dwdp)
@@ -140,7 +137,8 @@ def test_only_a_dwdp_prefill_instance_shares_its_cus():
 @pytest.mark.parametrize("producer", [True, False])
 def test_config_load_records_the_role(monkeypatch, producer):
     """Through a real `Config`: the CLI's JSON string, the role read off the
-    whole `multi`, and kept across the pickle to the engine and worker
+    whole `multi` before its first reader (the step-interval check, which a
+    P/D engine turns off), and kept across the pickle to the engine and worker
     processes."""
     import json
     import pickle
@@ -165,8 +163,10 @@ def test_config_load_records_the_role(monkeypatch, producer):
         model="unused-local-config",
         enable_dwdp=True,
         enforce_eager=True,
+        throughput_log_interval_steps=40,
         kv_transfer_config=json.dumps(kvc if producer else store),
     )
+    assert config.throughput_log_interval_steps == (0 if producer else 40)
     config = pickle.loads(pickle.dumps(config))
     leaves = dict(KVConnectorFactory.leaf_connectors(config))
     assert config.pd_kv_role == ("kv_producer" if producer else None)

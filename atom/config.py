@@ -3577,8 +3577,7 @@ class Config:
             else torch.bfloat16
         )
 
-        # After the parse above: the P/D clause reads `kv_role` off
-        # `kv_transfer_config`, which arrives from the CLI as a string.
+        # After `_resolve_pd_kv_role` above: the P/D clause reads `pd_kv_role`.
         self._resolve_throughput_step_interval()
         if self.kv_transfer_config:
             # The offload namespace hashes the model's cache geometry. A worker

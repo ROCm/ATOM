@@ -221,6 +221,14 @@ _M3 = _m3(freq=(1, 0))  # M3's original checkpoints keep dense layers
         ),
         (_PRO, False),
         (_M3, False),
+        # No architecture named, or None: nothing is declared for it.
+        (SimpleNamespace(**{**vars(_FLASH), "architectures": None}), False),
+        (
+            SimpleNamespace(
+                **{k: v for k, v in vars(_FLASH).items() if k != "architectures"}
+            ),
+            False,
+        ),
         # An architecture that declares no check, Flash's shape or not.
         (
             SimpleNamespace(

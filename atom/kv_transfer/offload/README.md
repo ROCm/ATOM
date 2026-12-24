@@ -1496,7 +1496,7 @@ key unchanged. DSV4's SLOT boundary hashes start from the same `cache_seed`, as
 | Exact save generations aggregate across TP | `SaveOperationId`, aggregator | A failed or delayed rank from another save cannot commit a boundary. |
 | Dense save packs wait on the step's producer event | dense `start_load_kv`, `batched_from_gpu` | A non-final prefill chunk yields no token, so nothing else orders the save thread's pack stream after the producing kernels; `producer_fenced` in the transfer stats reports the wait was enqueued. Under PP the save frontier runs ahead of the forwards (`schedule()` advances it at dispatch), but it never covers the chunk of the batch whose metadata carries the save, and every stage takes metadata and batches in dispatch order: each records the event after enqueueing the forward of every chunk the save reads. |
 | Kimi-K3 state stores wait on the step's producer event | K3 `_start_state_stores`, `StateOffloadTier._do_store` | A checkpoint is READY once the batch carrying its slot->PAGE copy is issued, not once the copy has run, so the gather is ordered after the copy only by this event. |
-| Dense, MiniMax-M3, Kimi-K3 and Qwen loads off the forward's stream wait for the forwards enqueued before them (DSV4's do not yet) | dense `start_load_kv`, K3 `_start_state_loads`, `wait_load_fence` | The previous owner of a freed block or slot may still have a forward running that writes it; see [Load fence](#load-fence). |
+| Dense, MiniMax-M3, Kimi-K3 and Qwen loads off the forward's stream wait for the forwards enqueued before them (DSV4's do not yet), as do a Mooncake Store's on side streams | dense `start_load_kv`, K3 `_start_state_loads`, `wait_load_fence`; the Store's `producer_event` | The previous owner of a freed block or slot may still have a forward running that writes it; see [Load fence](#load-fence). |
 
 ### Async save contract
 
@@ -1543,7 +1543,8 @@ on it (`wait_load_fence`) before it writes KV or state.
   after a run of middle prefill chunks, which return at enqueue. The runner
   thread never waits. One wait ahead of the whole load keeps it simple; the
   price is that it does not overlap the tier read. `fence_ms` in
-  `[OFFLOAD-LOAD-PROF]` is the wait of a dense load.
+  `[OFFLOAD-LOAD-PROF]` is the wait of a dense load; a Mooncake Store load on
+  side streams waits on the GPU, inside its `unpack_ms`.
 - **Failure.** If the event cannot be recorded, or the wait raises, those loads
   report `failed_loading` and the requests recompute; the step's saves are
   submitted as usual.
