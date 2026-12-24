@@ -1,3 +1,7 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
 import gc
 import sys
 from contextlib import contextmanager, nullcontext
@@ -74,15 +78,15 @@ def test_no_finalizer_runs_while_a_graph_is_recorded():
 
 @pytest.mark.parametrize("enabled", [True, False])
 def test_failed_recording_restores_the_collector(enabled):
-    events = []
+    events = []  # what ran, and whether the collector was on
 
     @contextmanager
     def original_scope():
-        events.append("enter")
+        events.append(("enter", gc.isenabled()))
         try:
             yield
         finally:
-            events.append("exit")
+            events.append(("exit", gc.isenabled()))
 
     was_enabled = gc.isenabled()
     (gc.enable if enabled else gc.disable)()
@@ -91,12 +95,12 @@ def test_failed_recording_restores_the_collector(enabled):
             pytest.raises(RuntimeError, match="recording failed"),
             retention._pause_gc_while_recording(original_scope),
         ):
-            assert not gc.isenabled()
+            events.append(("body", gc.isenabled()))
             raise RuntimeError("recording failed")
         assert gc.isenabled() is enabled
     finally:
         (gc.enable if was_enabled else gc.disable)()
-    assert events == ["enter", "exit"]
+    assert events == [("enter", False), ("body", False), ("exit", False)]
 
 
 def test_capture_guard_retains_kernel_and_restores_destructor():
