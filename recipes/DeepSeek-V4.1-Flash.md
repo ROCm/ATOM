@@ -213,6 +213,7 @@ AITER_REUSE_IDENTICAL_COMM_GROUPS=1 HF_HUB_OFFLINE=1 \
 MORI_GPU_ARCHS=gfx1250 FLYDSL_GPU_ARCH=gfx1250 \
 ATOM_MORI_V2=1 MEGA_DISPATCH_WIRE=fp4 ATOM_MEGA_COMBINE_WIRE=fp4 \
 ATOM_MOE_GU_ITLV=1 ATOM_DP_LM_HEAD_MODE=allgather MORI_SHMEM_HEAP_SIZE=16G \
+ATOM_DISABLE_WORKER_GC=1 \
 python3 -m atom.entrypoints.openai_server \
   --model /models/deepseek-ai/DeepSeek-V4.1-Flash --trust-remote-code \
   --server-port 8000 -tp 4 --enable-expert-parallel --enable-dp-attention \

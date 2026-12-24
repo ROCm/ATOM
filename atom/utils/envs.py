@@ -138,9 +138,9 @@ def _non_negative_or_none(value: int | None) -> int | None:
     return None if value is None else max(0, value)
 
 
-def _int_env(name: str, default: int) -> int:
+def _int_env(name: str, default: int, *, min_value: int | None = None) -> int:
     """Unset or empty reads as ``default``; anything else must be an integer."""
-    value = _optional_int_env(name)
+    value = _optional_int_env(name, min_value=min_value)
     return default if value is None else value
 
 
@@ -1249,14 +1249,34 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # stop scanning it.  On by default; set 0 to keep the old behaviour.
     # See freeze_gc_heap in atom/utils/gc_utils.py.
     "ATOM_GC_FREEZE": lambda: os.getenv("ATOM_GC_FREEZE", "1") == "1",
+    # Opt-in: disable CPython's automatic cyclic GC in serving workers
+    # (EngineCore and ModelRunner) once ATOM_GC_FREEZE=1 has frozen the startup
+    # heap, replacing asynchronous per-rank collections with explicit sweeps.
+    # Frontend HTTP processes (APIServer / atomesh) keep automatic GC; when
+    # ATOM_GC_FREEZE=0, this stays unarmed so workers keep automatic GC too.
+    "ATOM_DISABLE_WORKER_GC": lambda: _flag_env("ATOM_DISABLE_WORKER_GC", "0"),
+    # Step-aligned GC cadence (in worker_gc_on_step calls, >= 1) while
+    # ATOM_DISABLE_WORKER_GC=1 is armed. ModelRunner workers sweep on step
+    # boundaries; engine processes sweep on step boundaries and idle windows.
+    "ATOM_GC_SYNC_INTERVAL_STEPS": lambda: _int_env(
+        "ATOM_GC_SYNC_INTERVAL_STEPS", 2000, min_value=1
+    ),
+    # Minimum seconds between idle-window GC sweeps (worker_gc_on_idle) in
+    # engine processes while ATOM_DISABLE_WORKER_GC=1 is armed (0 disables idle
+    # sweeps; ModelRunner workers do not run an idle loop).
+    "ATOM_GC_IDLE_INTERVAL_S": lambda: _finite_float_env(
+        "ATOM_GC_IDLE_INTERVAL_S", 15.0, allow_zero=True
+    ),
     # Log every garbage collection: generation, duration, objects reclaimed.
     "ATOM_GC_DEBUG": lambda: os.getenv("ATOM_GC_DEBUG", "0") == "1",
     # "t0,t1,t2" for gc.set_threshold(); empty keeps CPython's default.
     # Thresholds are per-interpreter, but this is one variable, read by every
     # process that serves -- and only the frontend was measured to reclaim
     # nothing, so setting it tunes three others blind. t0 must be >= 1: zero
-    # stops collection while the watch still reports the healthy shape.
-    # See tune_gc in atom/utils/gc_utils.py.
+    # stops collection while the watch still reports the healthy shape. Governs
+    # automatic GC (ATOM_DISABLE_WORKER_GC=0, plus startup before the freeze);
+    # while ATOM_DISABLE_WORKER_GC=1 is armed in a worker, the interval knobs
+    # above drive its sweeps instead. See tune_gc in atom/utils/gc_utils.py.
     "ATOM_GC_THRESHOLD": lambda: os.getenv("ATOM_GC_THRESHOLD", "").strip(),
     # Whether the incremental detokenizer may reuse the delta it last emitted
     # in place of one of its two decodes per update. "auto" verifies at startup

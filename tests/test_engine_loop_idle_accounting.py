@@ -52,6 +52,8 @@ def _extract(class_name: str, method: str):
         "time": SimpleNamespace(monotonic=lambda: 0.0, sleep=lambda _: None),
         "HELD_POLL_S": 0.0,
         "yield_gil": lambda: None,
+        "worker_gc_on_step": lambda: 0,
+        "worker_gc_on_idle": lambda _now=None: 0,
     }
     exec(  # noqa: S102 - execute only AST nodes from this repository's source.
         compile(ast.Module([func], []), str(ENGINE_CORE), "exec"), scope
@@ -329,3 +331,17 @@ def test_an_engine_without_a_block_manager_completes_nothing(class_name):
     with pytest.raises(StopIteration):
         loop(engine)
     assert calls == ["drain"]
+
+
+@pytest.mark.parametrize("cls_name", ["EngineCore", "DPEngineCoreProc"])
+def test_worker_gc_hooks_match_step_and_idle_passes(cls_name):
+    loop, scope = _extract(cls_name, "busy_loop")
+    steps, idles = [], []
+    scope["worker_gc_on_step"] = lambda: steps.append(1) or 0
+    scope["worker_gc_on_idle"] = lambda now=None: idles.append(now) or 0
+    engine = _Engine([(1.0, OFFLOAD), (2.0, WORK), (3.0, STALLED), (4.0, IDLE)])
+    scope["time"].monotonic = engine.now
+    with pytest.raises(StopIteration):
+        loop(engine)
+    assert len(steps) == engine.forwards + engine.dummies
+    assert idles == ([1.0, 3.0, 4.0] if cls_name == "EngineCore" else [1.0, 4.0])

@@ -52,6 +52,10 @@ _ATOM_ENV_VARS = [
     "ATOM_ENABLE_RELAXED_MTP",
     "ATOM_USE_FLYDSL_GATHER_KV_B_PROJ",
     "ATOM_USE_FLYDSL_FP8_PREFILL_ATTN",
+    "ATOM_GC_FREEZE",
+    "ATOM_DISABLE_WORKER_GC",
+    "ATOM_GC_SYNC_INTERVAL_STEPS",
+    "ATOM_GC_IDLE_INTERVAL_S",
 ]
 
 _PROFILER_DETAIL_VARS = [
@@ -208,6 +212,11 @@ class TestEnvsDefaults:
 
     def test_use_flydsl_fp8_prefill_attn_default(self):
         assert _get_envs().ATOM_USE_FLYDSL_FP8_PREFILL_ATTN is False
+
+    def test_worker_gc_defaults(self):
+        e = _get_envs()
+        assert (e.ATOM_GC_FREEZE, e.ATOM_DISABLE_WORKER_GC) == (True, False)
+        assert e.ATOM_GC_SYNC_INTERVAL_STEPS == 2000 and e.ATOM_GC_IDLE_INTERVAL_S == 15
 
     def test_unknown_attr_raises(self):
         with pytest.raises(AttributeError):
@@ -522,3 +531,19 @@ def test_otel_version_environment(monkeypatch):
     assert _get_envs().ATOM_TRACE_VERSION == "unknown"
     monkeypatch.setenv("ATOM_TRACE_VERSION", "build-test")
     assert _get_envs().ATOM_TRACE_VERSION == "build-test"
+
+
+def test_worker_gc_env_overrides_and_validation(monkeypatch):
+    def chk(key, ok, bad=()):
+        for raw, exp in ok:
+            monkeypatch.delenv(key, 0) if raw is None else monkeypatch.setenv(key, raw)
+            assert getattr(_get_envs(), key) == exp
+        for raw in bad:
+            monkeypatch.setenv(key, raw)
+            with pytest.raises(ValueError, match=key):
+                getattr(_get_envs(), key)
+
+    bool_ok = [(None, False), ("0", False), ("1", True), ("true", True), ("off", False)]
+    chk("ATOM_DISABLE_WORKER_GC", bool_ok)
+    chk("ATOM_GC_SYNC_INTERVAL_STEPS", [(None, 2000), ("", 2000), ("1", 1)], ("0", "x"))
+    chk("ATOM_GC_IDLE_INTERVAL_S", [(None, 15.0), ("0", 0.0)], ("-0.1", "nan", "inf"))

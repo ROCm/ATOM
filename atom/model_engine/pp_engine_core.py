@@ -30,6 +30,7 @@ from atom.model_engine.engine_core import (
 from atom.model_engine.scheduler import ScheduledBatch
 from atom.observability import tracing
 from atom.utils import envs
+from atom.utils.gc_utils import worker_gc_on_idle, worker_gc_on_step
 
 logger = logging.getLogger("atom")
 
@@ -116,12 +117,19 @@ class PPEngineCoreProc(EngineCore):
                 if shutdown:
                     break
                 if self._is_engine_held():
+                    worker_gc_on_idle(now)
                     self._report_held_kv_work()
                     time.sleep(HELD_POLL_S)
                     continue
                 if self._in_flight or not self.scheduler.is_finished():
-                    self._run_then_publish_kv_events(self._pp_head_step)
+                    had_in_flight = bool(self._in_flight)
+                    if (
+                        not self._run_then_publish_kv_events(self._pp_head_step)
+                        and not had_in_flight
+                    ):
+                        worker_gc_on_idle(now)
                 else:
+                    worker_gc_on_idle(now)
                     if self.has_pending_kv_work():
                         self._run_then_publish_kv_events(self._advance_idle_kv_transfer)
                     else:
@@ -262,6 +270,7 @@ class PPEngineCoreProc(EngineCore):
             self.scheduler.mark_pp_inflight(scheduled_batch)
             self._in_flight.append((scheduled_batch, seqs, needs_output))
             launched += 1
+            worker_gc_on_step()
             if self._stages_push_load_terminals and (
                 len(self._in_flight) < self.pp_max_inflight
             ):
@@ -279,6 +288,7 @@ class PPEngineCoreProc(EngineCore):
         self._poll_dynamic_chunking_calibration()
 
         self._collect_pp_completions(0 if launched else _PP_IDLE_POLL_MS)
+        return launched > 0
 
     def _collect_pp_completions(self, poll_ms: int) -> None:
         """Retire in-flight batches from the FIFO head as the last stage
@@ -546,6 +556,7 @@ class PPEngineCoreProc(EngineCore):
                 if shutdown:
                     break
                 if self._is_engine_held():
+                    worker_gc_on_idle(now)
                     if unreported:
                         self._report_last_stage(unreported)
                     # The head waits for every stage's report before a KV
@@ -562,6 +573,7 @@ class PPEngineCoreProc(EngineCore):
                     self._report_last_stage(unreported)
                     continue
                 if batch is None:
+                    worker_gc_on_idle(now)
                     if self.kv_transfer_enabled:
                         self._poll_and_send_kv_status()
                     self.runner_mgr.call_func("flush_pp_send", wait_out=True)
@@ -597,6 +609,7 @@ class PPEngineCoreProc(EngineCore):
                         self.pp_transport.send_completion(batch.req_ids, fwd_out)
                     elif batch.pp_completion_ack:
                         self.pp_transport.send_completion(batch.req_ids)
+                worker_gc_on_step()
         finally:
             try:
                 if unreported:

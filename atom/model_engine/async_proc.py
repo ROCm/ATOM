@@ -171,7 +171,10 @@ class AsyncIOProc:
         # a freeze still lands at the wave boundary, where the prefill burst
         # churns enough objects to trigger gen-2 here. Runs before the model
         # is built so the thresholds cover the startup heap. Freezing that heap
-        # happens later, via the EngineCore's `freeze_gc_heap` RPC.
+        # happens later, via the EngineCore's `freeze_gc_heap` RPC; thresholds
+        # continue to govern steady-state automatic GC under the default
+        # `ATOM_DISABLE_WORKER_GC=0` (while `ATOM_DISABLE_WORKER_GC=1` switches
+        # post-freeze workers to step-aligned sweeps).
         tune_gc()
         maybe_attach_gc_debug_callback(name)
 
