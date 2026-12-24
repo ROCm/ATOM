@@ -496,6 +496,12 @@ class AtomLMCacheOffloadConnector(KVConnectorBase_V1, SupportsHMA):
                     DenseOffloadConnector,
                 )
 
+                # Its KV loads keep the dense connector's fence. vLLM (read at
+                # 0.31.0) holds a freed request's blocks past the steps in
+                # flight only when its own `kv_role` consumes KV. Under a
+                # MultiConnector with the outer role `kv_producer` it does not,
+                # while this connector as a `kv_both` child still loads, and a
+                # child cannot see the outer role.
                 self._worker = DenseOffloadConnector(self._config)
         else:
             if self._offload_backend == "mp":

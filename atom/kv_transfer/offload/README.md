@@ -1536,8 +1536,8 @@ one event for PAGE and SLOT.
   gives a freed request's blocks back only once the steps in flight have
   finished -- if its top-level `kv_role` consumes KV. Under a `MultiConnector`
   whose own role is `kv_producer` it does not, though an offload child with
-  `kv_both` still loads; the plugin's KV loads run the dense connector and wait
-  here in every mode.
+  `kv_both` still loads: those KDA loads are then unordered. The plugin's KV
+  loads run the dense connector and wait here in every mode.
 
 ### Failure handling
 
