@@ -70,7 +70,6 @@ from atom.kv_transfer.offload.chunked_scheduler import (
     DENSE_PAGE_SOURCE_SAFE_CHANNEL,
     DENSE_PAGE_STORE_CHANNEL,
 )
-from atom.kv_transfer.offload.dense import connector as dense_connector_mod
 from atom.kv_transfer.offload.dense.connector import (
     DenseOffloadConnector,
     DenseOffloadScheduler,
@@ -4878,66 +4877,78 @@ def _dispatch_loads(worker, loads):
 
 
 @pytest.mark.parametrize("side", [False, True])
-def test_a_side_stream_load_takes_the_steps_load_fence(
+def test_a_side_stream_load_takes_the_event_the_steps_saves_get(
     cluster, make_worker, monkeypatch, side
 ):
     """A step of middle prefill chunks returns at enqueue, and a request freed
     after it gives its blocks to the next load while that chunk still runs: on
-    side streams every load of a step gets the one load fence the dense
-    dispatch records (`record_load_fence`); on the forward's stream none is
-    recorded, the stream orders the unpack."""
+    side streams every load of a step gets the one event the dense dispatch
+    records for the step (`_record_step_fence`), the one its saves get; on the
+    forward's stream the loads get none, the stream orders the unpack."""
     recorded = []
 
     def record():
         recorded.append(object())
         return recorded[-1]
 
-    monkeypatch.setattr(dense_connector_mod, "record_load_fence", record)
     worker, _gpu = make_worker()
+    monkeypatch.setattr(worker, "_record_step_fence", record)
     if side:
         _side_stream(worker)
     seen = []
     lock = threading.Lock()
 
-    def do_load(req, **kwargs):
-        with lock:
-            seen.append((req.req_id, kwargs))
+    def job(kind):
+        def run(req, **kwargs):
+            with lock:
+                seen.append((kind, req.req_id, kwargs))
 
-    monkeypatch.setattr(worker, "_do_load_req", do_load)
-    _dispatch_loads(
-        worker, [_load_req(i, hbm=0, lmc=16, block_ids=[0, 1, 2, 3]) for i in (1, 2)]
-    )
-    wait_until(lambda: len(seen) == 2, "both loads dispatched")
+        return run
+
+    monkeypatch.setattr(worker, "_do_load_req", job("load"))
+    monkeypatch.setattr(worker, "_do_save_req", job("save"))
+    loads = [_load_req(i, hbm=0, lmc=16, block_ids=[0, 1, 2, 3]) for i in (1, 2)]
+    _dispatch_loads(worker, [*loads, _save_req(9, 16)])
+    wait_until(lambda: len(seen) == 3, "the step's loads and save dispatched")
+    assert len(recorded) == 1
+    event = {"producer_event": recorded[0]}
+    by_kind = {
+        kind: [kw for k, _, kw in seen if k == kind] for kind in ("load", "save")
+    }
+    assert by_kind["save"] == [event]
+    assert by_kind["load"] == ([event] * 2 if side else [{}, {}])
     if side:
-        assert len(recorded) == 1
-        assert [kw for _, kw in seen] == [{"forward_fence": recorded[0]}] * 2
-        # The next step's loads get the fence recorded then.
+        # The next step's loads get the event recorded then.
         _dispatch_loads(worker, [_load_req(3, hbm=0, lmc=16, block_ids=[0, 1, 2, 3])])
-        wait_until(lambda: len(seen) == 3, "the next step's load")
-        assert len(recorded) == 2 and seen[2][1] == {"forward_fence": recorded[1]}
-    else:
-        assert recorded == [] and [kw for _, kw in seen] == [{}, {}]
+        wait_until(lambda: len(seen) == 4, "the next step's load")
+        assert len(recorded) == 2 and seen[3][2] == {"producer_event": recorded[1]}
 
 
-def test_a_load_whose_fence_cannot_be_recorded_fails_unread(
+def test_a_lost_step_fence_fails_the_loads_and_the_saves_each_on_its_path(
     cluster, make_worker, monkeypatch
 ):
-    """A fence the dispatch could not record (`record_load_fence` gives None)
-    fails the step's loads (re-prefill) instead of loading unfenced."""
+    """An event the dispatch could not record fails the step's loads (unread,
+    re-prefill) and its saves (rejected before they are submitted)."""
     worker, gpu = make_worker()
     # Stored first: an unfenced load would succeed and unpack.
     worker._do_save_req(_save_req(5, 16))
     gpu.calls.clear()
-    monkeypatch.setattr(dense_connector_mod, "record_load_fence", lambda: None)
+    monkeypatch.setattr(worker, "_record_step_fence", lambda: None)
+    rejected = []
+    monkeypatch.setattr(
+        worker, "_record_save_failure", lambda req, **_kw: rejected.append(req.req_id)
+    )
     _side_stream(worker)
     load = _load_req(5, hbm=0, lmc=16, block_ids=[0, 1, 2, 3])
-    _dispatch_loads(worker, [load])
+    save = _save_req(6, 16)
+    _dispatch_loads(worker, [load, save])
     failed = set()
     wait_until(
         lambda: failed.update(worker.get_finished().failed_loading) or failed,
         "the load's failure",
     )
     assert failed == {load.load_operation}
+    assert rejected == [save.req_id]
     assert gpu.calls == []
 
 
@@ -4954,7 +4965,7 @@ def test_a_fenced_load_waits_for_its_fence_on_every_unpack_stream(
     stream.wait_event = lambda event: codec.calls.append(("wait", event))
     load = _load_req(42, hbm=8, lmc=40, block_ids=list(range(100, 110)))
     fence = object()
-    worker._do_load_req(load, forward_fence=fence)
+    worker._do_load_req(load, producer_event=fence)
     assert [call[0] for call in codec.calls] == ["wait", "prepare", "unpack"] * 2
     assert [call[1] for call in codec.calls if call[0] == "wait"] == [fence] * 2
     assert worker.get_finished().finished_loading == {load.load_operation}
@@ -4963,7 +4974,7 @@ def test_a_fenced_load_waits_for_its_fence_on_every_unpack_stream(
     staged, staged_gpu = make_worker(load_slots=4, namespace=f"{NAMESPACE}-staged")
     staged._do_save_req(_save_req(43, 32))
     load = _load_req(43, hbm=0, lmc=32, block_ids=list(range(100, 108)))
-    staged._do_load_req(load, forward_fence=fence)
+    staged._do_load_req(load, producer_event=fence)
     assert staged_gpu.load_events and staged_gpu.load_events == [fence] * len(
         staged_gpu.load_events
     )

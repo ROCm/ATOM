@@ -190,7 +190,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
     """
 
     # Loads unpack on the forward's stream, behind the forwards enqueued on it.
-    # An instance on side streams takes the step's load fence (`__init__`).
+    # An instance on side streams takes the step's fence (`__init__`).
     _fences_kv_loads = False
     # How logs name the backend.
     LABEL = "KV store offload"
@@ -216,7 +216,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         self._require_monotonic_clock_id()
         if self._side_stream_copy(config):
             # Bound once, before `register_kv_caches` reads it. Off the forward's
-            # stream, an unpack waits on the step's load fence (`_do_load_req`).
+            # stream, an unpack waits on the step's fence (`_do_load_req`).
             self.STAGES_ON_FORWARD_STREAM = False
             self._fences_kv_loads = True
         self.chunk_size = self._store_cfg.chunk_tokens
@@ -992,10 +992,11 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         """Whether this load's terminal may skip this stage's poll."""
         return True
 
-    def _do_load_req(self, req: LMCacheReqMeta, *, forward_fence=None) -> None:
-        """`forward_fence`: on side streams (`_fences_kv_loads`), the step's load
-        fence (`record_load_fence`), behind every forward enqueued before this
-        load; on the forward's stream None, the stream orders the unpack."""
+    def _do_load_req(self, req: LMCacheReqMeta, *, producer_event=None) -> None:
+        """`producer_event`: on side streams (`_fences_kv_loads`), the step's
+        fence, the event its saves get too, behind every forward enqueued
+        before this load; on the forward's stream None, the stream orders the
+        unpack."""
         ls = req.load_spec
         assert ls is not None
         self._pin_in_place_stream()
@@ -1018,11 +1019,12 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         elif len(req.chunk_hashes or b"") < end * DIGEST_BYTES:
             problem = "the request carries too few chunk digests"
         # On side streams every unpack, in place or staged, waits on the fence
-        # device-side (`producer_event`), not on the host as the dense loads do:
-        # side streams are allowed only where no forward kernel needs every CU
-        # co-resident (`forward_shares_cus`), the deadlock a pending device-side
-        # wait risks. A fence that could not be recorded fails the load.
-        if problem is None and self._fences_kv_loads and forward_fence is None:
+        # device-side, not on the host as the dense loads do: side streams are
+        # allowed only where no forward kernel needs every CU co-resident
+        # (`forward_shares_cus`), the deadlock a pending device-side wait risks.
+        # A fence that could not be recorded fails the load, as it fails the
+        # step's saves on their own path.
+        if problem is None and self._fences_kv_loads and producer_event is None:
             problem = "its load fence could not be recorded"
         if problem is not None:
             logger.warning(
@@ -1092,7 +1094,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                         window,
                         req.block_ids,
                         pack=False,
-                        producer_event=forward_fence,
+                        producer_event=producer_event,
                         chunk_stride_bytes=chunk_stride_bytes,
                     )
                     in_place_windows += 1
@@ -1102,7 +1104,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                         [index * chunk for index in window],
                         [(index + 1) * chunk for index in window],
                         block_ids=req.block_ids,
-                        producer_event=forward_fence,
+                        producer_event=producer_event,
                     )
             except BaseException:
                 self._release_once_device_idle(pool, slots)
@@ -1194,7 +1196,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         Returns once the copy is done. A pack is ordered after
         ``producer_event`` like the staged pack, so the kernels that produced
         the KV finish first; an unpack on a side stream likewise after the
-        forwards enqueued before its load (the step's load fence).
+        forwards enqueued before its load (the step's fence).
         """
         codec = self._codec
         chunk = self.chunk_size
