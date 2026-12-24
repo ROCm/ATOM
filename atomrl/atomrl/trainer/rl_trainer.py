@@ -2502,6 +2502,8 @@ class RLTrainer:
         # {"step": N, "state_dict": {actual_data}}, so model_state_dict and
         # optimizer_state_dict live one level deeper than expected.
         inner = payload.get("state_dict", {})
+        if isinstance(inner, dict):
+            self._saved_greso = inner.get("greso")
         if isinstance(inner, dict) and "model_state_dict" in inner:
             logger.info("[rank %d] Unwrapping nested checkpoint structure.", self._rank)
             payload = inner
@@ -2662,6 +2664,12 @@ class RLTrainer:
             )
             return
         step, actor_dir = latest
+        meta = Path(actor_dir).parent / f"checkpoint_{step}.pt"
+        cfg = getattr(getattr(self.config.algorithm, "dapo", None), "prefilter", None)
+        if cfg and cfg.enabled and meta.is_file():
+            from atomrl.utils.checkpoint import CheckpointManager
+
+            self._saved_greso = CheckpointManager.load(meta)["state_dict"].get("greso")
         logger.info("Resuming Ray actor checkpoint from %s (step=%d).", actor_dir, step)
         loaded = self._actor_wg.execute_all_sync("load_checkpoint", actor_dir)
         # Checkpoint directories use verl-style 1-based global steps. The
@@ -2691,6 +2699,23 @@ class RLTrainer:
                 or group_size < 2 or not self._dataset):
             raise ValueError("GRESO requires DAPO filter_groups, a dataset and group size >= 2")
         self._prefilter = GRESOPrefilter(cfg, self.config.seed)
+        saved = getattr(self, "_saved_greso", None)
+        if saved is not None:
+            if saved["dataset"] != self._greso_dataset():
+                raise ValueError("GRESO dataset or shuffle order changed since checkpoint")
+            self._prompt_cursor = saved["cursor"]
+            self._prefilter.load_state_dict(saved["sampler"])
+        elif self._resume_step:
+            logger.warning("No GRESO history in checkpoint; starting with empty history")
+
+    def _greso_dataset(self):
+        return (self.config.reward.dataset, len(self._dataset),
+                getattr(self._dataset, "_fingerprint", None), self._prompt_perm)
+
+    def _greso_state(self):
+        with self._prefilter.lock:
+            return {"dataset": self._greso_dataset(), "cursor": self._prompt_cursor,
+                    "sampler": self._prefilter.state_dict()}
 
     def _select_greso(self, count):
         """Scan in dataset order. After 16 candidates per slot force progress."""
