@@ -673,7 +673,7 @@ async fn a_grpc_worker_is_followed_at_the_kv_event_source_declared_for_it() {
     let source = json!({"worker": url(&declared), "rank": 1, "endpoint": format!("tcp://*:{port}"),
         "block_size": 128, "topic": "kv"});
     let rule = json!({"key_prefix": "vllm-events@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0",
-        "hash_block_tokens": 128, "block_tokens": 128});
+        "hash_block_size": 128, "block_size": 128});
     let store = json!({"id": "p-store", "model": "vllm-events",
         "backend": {"mooncake_admin": ["http://127.0.0.1:9"]}, "key_rule": {"vllm_block": rule},
         "readers": ["grpc://127.0.0.1:*"]});
