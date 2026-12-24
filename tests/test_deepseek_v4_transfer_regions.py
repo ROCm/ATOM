@@ -455,6 +455,9 @@ def _assert_transfer_geometry(
     assert sum(region.unit_bytes for region in transfer.swa_block_regions) == (
         unified_codec.slot_bytes
     )
+    # What the offload connector prices a SLOT staging row at before it exists.
+    entry_bytes = {spec.name: spec.entry_bytes for spec in builder.sub_pool_specs()}
+    assert entry_bytes[STATE_SLOT_CLASS] == unified_codec.slot_bytes
 
     indexer_pool_count = 2 if builder._indexer_fp4 else 1
     assert len(transfer.block_regions) == (

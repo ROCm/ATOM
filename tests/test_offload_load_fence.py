@@ -251,10 +251,12 @@ def _dsv4(gpu, *, page):
 
     worker._codec.scatter_slot = scatter_slot
     worker._load_executor = ThreadPoolExecutor(max_workers=1)
+    worker._save_executor = ThreadPoolExecutor(max_workers=1)
     gpu.watch(worker._load_executor)
 
     def close():
         worker._load_executor.shutdown(wait=True)
+        worker._save_executor.shutdown(wait=True)
         # The loads' staging row came back, whatever became of them.
         assert worker._slot_admission.num_free == 1
 
@@ -336,10 +338,13 @@ def test_a_load_that_cannot_be_fenced_fails_and_reports(path, broken):
     assert set(path.worker._engine.unpinned) == path.unpinned
 
 
-@pytest.mark.parametrize("leg", ["kv", "state"])
+@pytest.mark.parametrize("leg", ["kv", "state", "dsv4"])
 def test_a_lost_load_fence_leaves_the_steps_save_alone(monkeypatch, leg):
     gpu = PendingForward(monkeypatch)
-    path = (_kv if leg == "kv" else _state)(gpu, KimiK3OffloadConnector)
+    if leg == "dsv4":
+        path = _dsv4(gpu, page=False)
+    else:
+        path = (_kv if leg == "kv" else _state)(gpu, KimiK3OffloadConnector)
     save = LMCacheReqMeta(
         req_id="saved",
         token_ids=list(range(8)),

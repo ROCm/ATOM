@@ -1328,9 +1328,9 @@ other holder -- a save, or the next step's loads. They still run out when a step
 brings SLOT loads and saves, or several saves, or when a load outlasts the next
 step. More rows let more save snapshots coexist, but memory grows linearly with
 the full request-state slot (26 MiB a row per rank on V4-Pro). The model runner
-holds the rows back from the KV budget (`kv_budget_reserve_bytes`). If no row is
-free, save still stores PAGE but does not commit that SLOT boundary; load fails
-before touching PAGE and recomputes.
+holds the rows back from the KV budget (`kv_budget_reserve_bytes`), but not the
+PAGE staging buffers. If no row is free, save still stores PAGE but does not
+commit that SLOT boundary; load fails before touching PAGE and recomputes.
 
 Worker save admission is separately bounded before operation metadata, a SLOT
 snapshot, or executor submission is retained:
@@ -1522,7 +1522,7 @@ state.
   after a run of middle prefill chunks, which return at enqueue. The runner
   thread never waits. One wait ahead of the whole load keeps it simple; the
   price is that it does not overlap the tier read. `fence_ms` in
-  `[OFFLOAD-LOAD-PROF]` is the wait of a dense load. A DSV4 SLOT load holds its
+  `[OFFLOAD-LOAD-PROF]` is that wait. A DSV4 SLOT load holds its
   staging row through the wait, so the next step's SLOT loads and saves need
   another one: with a single row (`OFFLOAD_SLOT_STAGING_SLOTS=1`) they would
   mostly be turned away.

@@ -1079,11 +1079,9 @@ def test_stateful_page_initialization_builds_all_slot_components_after_engine(
 
 
 def _staging_rows(**extra) -> int:
-    connector = LMCacheOffloadConnector.__new__(LMCacheOffloadConnector)
-    connector._config = SimpleNamespace(
-        kv_transfer_config={"kv_connector_extra_config": extra}
+    return LMCacheOffloadConnector._slot_staging_slots(
+        SimpleNamespace(kv_transfer_config={"kv_connector_extra_config": extra})
     )
-    return connector._slot_staging_slots()
 
 
 def test_explicit_staging_rows_win_over_the_default(monkeypatch):
@@ -1157,10 +1155,17 @@ def test_the_kv_budget_holds_back_the_staging_rows_the_worker_allocates(
     assert reserve == worker._slot_staging.numel()
 
 
-def test_a_dense_offload_model_holds_nothing_back():
+@pytest.mark.parametrize("layout", [None, "hybrid"])
+def test_a_model_without_a_state_slot_holds_nothing_back(layout):
+    """Forced onto the hybrid layout, it goes on to `register_kv_caches`, which
+    refuses it with what to set instead."""
     config = SimpleNamespace(
-        kv_transfer_config={"kv_connector": "lmcache_offload"}, hf_config=None
+        kv_transfer_config={"kv_connector": "lmcache_offload"},
+        hf_config=None,
+        pool_entry_bytes={"kv": 4096},
     )
+    if layout:
+        config.kv_transfer_config["offload_layout"] = layout
     assert KVConnectorFactory.kv_budget_reserve_bytes(config) == 0
 
 
@@ -1197,7 +1202,7 @@ def test_explicit_slot_staging_geometry_rejects_integer_coercion(invalid):
     )
 
     with pytest.raises(ValueError, match="staging count must be an integer"):
-        connector._slot_staging_slots()
+        connector._slot_staging_slots(connector._config)
 
 
 @pytest.mark.parametrize(

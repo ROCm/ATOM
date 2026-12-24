@@ -441,14 +441,16 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
 
     @classmethod
     def kv_budget_reserve_bytes(cls, config) -> int:
-        """The SLOT staging rows, which ``_initialize_slot_sidecar`` allocates."""
-        return cls._staging_rows(config) * config.pool_entry_bytes[STATE_SLOT_CLASS]
+        """The SLOT staging rows, which ``_initialize_slot_sidecar`` allocates.
 
-    def _slot_staging_slots(self) -> int:
-        return self._staging_rows(self._config)
+        0 without a STATE class: a dense model forced onto this layout, which
+        ``register_kv_caches`` refuses.
+        """
+        row_bytes = config.pool_entry_bytes.get(STATE_SLOT_CLASS, 0)
+        return cls._slot_staging_slots(config) * row_bytes
 
     @staticmethod
-    def _staging_rows(config) -> int:
+    def _slot_staging_slots(config) -> int:
         kvc = getattr(config, "kv_transfer_config", {}) or {}
         extra = kvc.get("kv_connector_extra_config", kvc) or {}
         configured = extra.get("slot_sidecar_staging_slots")
@@ -489,7 +491,7 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
                 "SLOT sidecar initialization requires the unified DSV4 PAGE/SLOT codec"
             )
 
-        staging_slots = self._slot_staging_slots()
+        staging_slots = self._slot_staging_slots(self._config)
         staging = torch.empty(
             (staging_slots, codec.slot_bytes),
             dtype=torch.uint8,
@@ -1414,7 +1416,15 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
                 loaded = False
             else:
                 # One wait covers both writes: the PAGE blocks and the SLOT.
+                t_fence0 = time.perf_counter()
                 wait_load_fence(forward_fence)
+                if self._profile_enabled():
+                    logger.info(
+                        "[OFFLOAD-LOAD-PROF] rank=%s req=%s fence_ms=%.2f",
+                        getattr(self, "_rank", "?"),
+                        req.req_id,
+                        (time.perf_counter() - t_fence0) * 1000,
+                    )
                 loaded = self._load_page(req)
                 if loaded:
                     loaded = self._load_slot(req, slot_reservation)
