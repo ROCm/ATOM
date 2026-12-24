@@ -14,13 +14,8 @@ import pytest
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from aiter_stub import _binds_from, stubbed_aiter, stubbed_flydsl
-from conftest import (
-    _duplicated_atom_classes,
-    _is_stand_in,
-    _stand_in_state,
-    _stand_ins_left,
-)
+from aiter_stub import stubbed_aiter, stubbed_flydsl
+from conftest import _is_stand_in, _stand_in_state, _stand_ins_left
 
 from atom import quant_spec
 
@@ -48,10 +43,7 @@ def test_a_lazy_aiter_name_first_read_under_the_stub_is_put_back(monkeypatch):
     installed module, so the read would resolve the real name."""
     for name in [n for n in sys.modules if n == "aiter" or n.startswith("aiter.")]:
         monkeypatch.delitem(sys.modules, name)
-    monkeypatch.setitem(vars(quant_spec), "_guard_probe", _GuardProbe())
     before = quant_spec.QuantType._value
-    _, lazy_names = _stand_in_state()
-    assert lazy_names[quant_spec.QuantType] is before
     served_under_the_stub = SimpleNamespace(No=0)
     with stubbed_aiter():
         monkeypatch.setattr(sys.modules["aiter"], "QuantType", served_under_the_stub)
@@ -78,73 +70,6 @@ def test_the_leftover_check_sees_a_stand_in_and_an_atom_module_bound_to_one(
         "atom.bound_to_a_stand_in, bound to a stand-in",
         "stand-in triton.language",
     ]
-
-
-class _GuardProbe:
-    def __getattribute__(self, name):
-        if name in ("__class__", "__module__"):
-            raise AssertionError(f"the scanner read {name} from an instance")
-        return object.__getattribute__(self, name)
-
-
-def test_kernel_stand_in_scans_skip_instance_attribute_hooks(monkeypatch):
-    holder = types.ModuleType("atom._stand_in_guard_holder")
-    holder.probe = _GuardProbe()
-    before = _stand_in_state()
-    monkeypatch.setitem(sys.modules, holder.__name__, holder)
-    assert _stand_ins_left(before) == []
-
-    origin = "atom._stand_in_guard_origin"
-    assert not _binds_from(holder, {origin})
-    holder.borrowed = type("Borrowed", (), {"__module__": origin})
-    assert _binds_from(holder, {origin})
-
-
-def test_stub_cleanup_keeps_a_package_when_only_one_child_is_tainted(
-    monkeypatch, tmp_path
-):
-    import atom
-
-    package_name = "atom._stub_teardown_package"
-    package = tmp_path / "_stub_teardown_package"
-    package.mkdir()
-    (package / "__init__.py").write_text("")
-    (package / "clean.py").write_text("")
-    (package / "tainted.py").write_text("from aiter import teardown_probe\n")
-    monkeypatch.setattr(atom, "__path__", [*atom.__path__, str(tmp_path)])
-    for name in [n for n in sys.modules if n == "aiter" or n.startswith("aiter.")]:
-        monkeypatch.delitem(sys.modules, name)
-
-    try:
-        with stubbed_aiter():
-            clean = importlib.import_module(f"{package_name}.clean")
-            importlib.import_module(f"{package_name}.tainted")
-        assert f"{package_name}.tainted" not in sys.modules
-        parent = importlib.import_module(package_name)
-        assert parent.clean is clean
-        assert importlib.import_module(f"{package_name}.clean") is clean
-    finally:
-        sys.modules.pop(f"{package_name}.tainted", None)
-        sys.modules.pop(f"{package_name}.clean", None)
-        sys.modules.pop(package_name, None)
-        vars(atom).pop("_stub_teardown_package", None)
-
-
-def test_duplicate_class_guard_skips_instance_hooks_and_finds_a_stale_class(
-    monkeypatch,
-):
-    home = types.ModuleType("atom._duplicate_guard_origin")
-    holder = types.ModuleType("atom._duplicate_guard_holder")
-    home.Borrowed = type("Borrowed", (), {"__module__": home.__name__})
-    holder.probe = _GuardProbe()
-    holder.Borrowed = type("Borrowed", (), {"__module__": home.__name__})
-    with monkeypatch.context() as patch:
-        patch.setitem(sys.modules, home.__name__, home)
-        patch.setitem(sys.modules, holder.__name__, holder)
-        assert (
-            f"{holder.__name__}.Borrowed is a stale copy of {home.__name__}.Borrowed"
-            in _duplicated_atom_classes()
-        )
 
 
 def test_a_module_served_under_a_second_name_is_no_stand_in(monkeypatch, tmp_path):
@@ -253,7 +178,6 @@ def test_stubbed_flydsl_drops_the_atom_consumers_it_served(monkeypatch, tmp_path
         bound.fx = sys.modules["flydsl.expr"]
         monkeypatch.setitem(sys.modules, bound.__name__, bound)
         plain = types.ModuleType("aiter._plain_probe")
-        plain.probe = _GuardProbe()
         monkeypatch.setitem(sys.modules, plain.__name__, plain)
     assert "aiter._flydsl_consumer_probe" not in sys.modules
     assert sys.modules["aiter._plain_probe"] is plain

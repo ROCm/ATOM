@@ -11,9 +11,7 @@ from __future__ import annotations
 
 import ctypes
 import logging
-import os
 import pickle
-import re
 
 import torch
 
@@ -39,11 +37,6 @@ def pp_ipc_enabled(config) -> bool:
     stage on gfx950 takes the IPC boundary; every other server keeps NCCL.
     PP4 is the only measured size (the ring and the doubled in-flight cap)."""
     if not envs.ATOM_PP_IPC or config.pipeline_parallel_size != 4:
-        return False
-    # HIP's command-processor wait rejects uncached counter memory. CLR parses
-    # a Boolean flag as exact "true" or a nonzero atoi result.
-    cp_wait = os.getenv("GPU_STREAMOPS_CP_WAIT", "")
-    if cp_wait == "true" or re.match(r"\s*[+-]?0*[1-9]", cp_wait, re.ASCII):
         return False
     sizes = (
         config.tensor_parallel_size,

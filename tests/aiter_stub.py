@@ -124,7 +124,7 @@ def _lazy_aiter_names_kept():
     resolved = {
         lazy: lazy._value
         for lazy in vars(quant_spec).values()
-        if issubclass(type(lazy), quant_spec._LazyAiterAttr)
+        if isinstance(lazy, quant_spec._LazyAiterAttr)
     }
     for lazy in resolved:
         lazy._value = None
@@ -219,23 +219,13 @@ def _binds_any(module, ids: set[int]) -> bool:
     return any(id(value) in ids for value in vars(module).values())
 
 
-def defining_module(value) -> str | None:
-    """Read provenance without invoking an instance's attribute hooks."""
-    value_type = type(value)
-    if not issubclass(
-        value_type,
-        (type, types.FunctionType, types.BuiltinFunctionType, types.MethodType),
-    ):
-        value = value_type
-    origin = getattr(value, "__module__", None)
-    return origin if isinstance(origin, str) else None
-
-
 def _binds_from(module, modules: set[str]) -> bool:
     """True if the module holds something defined in one of these modules."""
     if module is None:
         return False
-    return any(defining_module(value) in modules for value in vars(module).values())
+    return any(
+        getattr(value, "__module__", None) in modules for value in vars(module).values()
+    )
 
 
 def _drop(name: str) -> None:
@@ -438,10 +428,9 @@ def _binds_flydsl_stand_in(module) -> bool:
     """Whether ``module`` holds a FlyDSL stand-in (a `flydsl` module served by
     `_FlydslFinder`, or a name read from one)."""
     for value in vars(module).values():
-        value_type = type(value)
-        if issubclass(value_type, MagicMock):
+        if isinstance(value, MagicMock):
             return True
-        if issubclass(value_type, types.ModuleType) and (
+        if isinstance(value, types.ModuleType) and (
             value.__name__ == "flydsl" or value.__name__.startswith("flydsl.")
         ):
             return True

@@ -34,7 +34,6 @@ os.environ.pop("ROCPROFILER_REGISTER_LIBRARY", None)
 import pytest
 import torch
 import unit_test_shard
-from aiter_stub import defining_module
 from torch.overrides import _get_current_function_mode_stack
 
 # Checks shared by a CPU-suite test file and its tests/gpu twin live in these
@@ -260,12 +259,8 @@ def _duplicated_atom_classes():
         if not (name == "atom" or name.startswith("atom.")):
             continue
         for attr, value in list(vars(module).items()):
-            # Check the actual type before reading class attributes. An
-            # instance can run user code when asked for __class__ or __module__.
-            if not issubclass(type(value), type):
-                continue
             origin = getattr(value, "__module__", None)
-            if not isinstance(origin, str):
+            if not isinstance(value, type) or not isinstance(origin, str):
                 continue
             if not (origin == "atom" or origin.startswith("atom.")):
                 continue
@@ -621,13 +616,12 @@ def _is_extension_submodule(module) -> bool:
 def _from_stand_in(value) -> bool:
     """A kernel stand-in, or something one handed out (a mock, a class of
     `aiter_stub`'s, a class of a stand-in module)."""
-    value_type = type(value)
-    if issubclass(value_type, NonCallableMock):
+    if isinstance(value, NonCallableMock):
         return True
-    if issubclass(value_type, types.ModuleType):
+    if isinstance(value, types.ModuleType):
         return _is_kernel_module(value.__name__) and _is_stand_in(value)
-    origin = defining_module(value)
-    if origin is None:
+    origin = getattr(value, "__module__", None)
+    if not isinstance(origin, str):
         return False
     if origin == "aiter_stub" or origin.endswith(".aiter_stub"):
         return True
@@ -640,7 +634,7 @@ def _lazy_aiter_names() -> dict:
     return {
         lazy: lazy._value
         for lazy in vars(quant_spec).values()
-        if issubclass(type(lazy), quant_spec._LazyAiterAttr)
+        if isinstance(lazy, quant_spec._LazyAiterAttr)
     }
 
 

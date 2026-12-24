@@ -974,7 +974,7 @@ def test_a_load_that_changes_the_environment_is_not_shared(monkeypatch):
         "environment variable ATOM_TEST_LOAD_SET: changed during load, "
         "a server cannot replay it"
     )
-    assert reason in rec.export["unshippable"]
+    assert rec.export["unshippable"] == [reason]
 
 
 _READS = ["__iter__", "__len__", "__getitem__", "__contains__"]
