@@ -24,18 +24,19 @@ Example::
                  includes ROCm/mori#1107, which adds that store; an older
                  server keeps none) and writes what the pools hold to it
                  (`UMBP_L1_DRAM_WRITE=publish`, or the write at eviction, on
-                 by default). The server's setting,
-                 repeated here because the engine cannot read it: the rank
-                 then reports the store in `/kv_event_sources`, and reports a
-                 block its group and the store could not supply as removed
+                 by default). The server's setting, repeated here because the
+                 engine cannot read it: the rank then reports the store in
+                 `/kv_event_sources`, and for a prompt without media reports
+                 the first block of a probe that no pool of its group could
+                 supply to it and the store did not report holding as removed
                  from the `CPU` medium, so that a router can count what the
                  store still holds. Empty (default): no store. Refused with
-                 `transport` "fabric": that report reads a probe's count as
-                 "a pool of the group or the store holds it", which is
-                 checked against one UMBP server only; a probe across peered
-                 services is put together from several trays. The setting
-                 changes what the rank reports, not what its server stores
-                 or a fetch loads.
+                 `transport` "fabric": that report rests on one UMBP server
+                 counting the leading run of keys it could load for the rank;
+                 a probe across peered services is put together from several
+                 trays, and what its count covers there is not checked. The
+                 setting changes what the rank reports, not what its server
+                 stores or a fetch loads.
 `share_ratio`    fraction of the paged blocks UMBP manages and shares, in
                  [0, 1]. This process always allocates the pool; UMBP adopts
                  that fraction of its blocks and the rest stays private. 1
@@ -161,7 +162,8 @@ class UmbpPoolSettings:
     @property
     def has_store(self) -> bool:
         """Whether the connector names a backing store under the pools: the
-        rank then reports it, and reports what its probes miss."""
+        rank then reports it, and reports what its probes miss for prompts
+        without media."""
         return bool(self.store)
 
     @classmethod
@@ -221,10 +223,12 @@ class UmbpPoolSettings:
             node_id=node_id,
         )
         if settings.has_store and transport == "fabric":
-            # The miss report (`UmbpL1Pool.fetch_async`) reads the probe's
-            # count as "a pool of the group or the store holds it", which is
-            # checked against one UMBP server. Across peered services the
-            # count is put together from several trays.
+            # The miss report (`UmbpL1Pool.fetch_async`) rests on one UMBP
+            # server counting the leading run of keys it could load here: the
+            # first key it does not count is a block no pool of the group
+            # could supply to this rank and the store did not report holding.
+            # Across peered services the count is put together from several
+            # trays, and what it covers there is not checked.
             raise ValueError(
                 f"umbp_pool store={store!r} is refused with transport 'fabric': "
                 "the rank would report blocks as gone from the store by a "

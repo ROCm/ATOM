@@ -700,9 +700,11 @@ rank with a `share_ratio` below 1 keeps some blocks private, and its events do
 not say which. A server that keeps a backing store serves a rank's loads from
 it whatever the `store` setting: a rank with `fetch` on also loads from it
 what no pool of its group can supply. The setting adds what the rank reports:
-the `kv_pool.store` field, and a `BlockRemoved` with `medium` `CPU` for the
-first block of a probe that no pool of the group could supply to this rank and
-the store did not report holding. The store evicts on its own and reports to
+the `kv_pool.store` field, and, for a prompt without media, a `BlockRemoved`
+with `medium` `CPU` for the first block of a probe that no pool of the group
+could supply to this rank and the store did not report holding. A prompt with
+media is not reported: its hash chain is seeded by the media, and no consumer
+can name its blocks from tokens. The store evicts on its own and reports to
 nobody outside its server.
 An ATOMesh router counts for a rank with `fetch` on what its engine will copy
 in from its group, as the engine does it: the blocks the other ranks' pools
