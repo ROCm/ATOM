@@ -82,7 +82,11 @@ from atom.model_engine.model_setup import (
     init_model_env,
     load_weights,
 )
-from atom.model_engine.output_transfer import D2HQueue
+from atom.model_engine.output_transfer import (
+    D2HQueue,
+    attach_host_mirror,
+    host_mirror,
+)
 from atom.model_engine.page_unit_checkpoint import (
     PagedStateCheckpointSpec,
     published_page_unit_bytes,
@@ -399,6 +403,14 @@ class tokenIDProcessor:
         copy_done: torch.cuda.Event | None = None,
         gpu_logprobs: torch.Tensor | None = None,
     ):
+        mirror = host_mirror(gpu_tensor)
+        if mirror is not None and gpu_logprobs is None:
+            # A whole-step kernel (e.g. the gfx1250 single-launch decode step) can write its
+            # output ids straight to a host-visible mirror; read them in place once the
+            # mirror's event completes instead of issuing a device-to-host copy per step.
+            cpu_tensor_handle.append((*mirror, (gpu_tensor, None)))
+            self.logprobs_cpu.append(None)
+            return
         copy_done = copy_done or torch.cuda.Event()
         with torch.cuda.stream(self.async_copy_stream):
             data_ready.wait(stream=self.async_copy_stream)
@@ -3400,7 +3412,7 @@ class ModelRunner:
 
     @h2d_producer("sampling")
     def prepare_sample(
-        self, batch: ScheduledBatch, publication_group
+        self, batch: ScheduledBatch, publication_group, running_bs: int
     ) -> tuple[
         torch.Tensor, int | torch.Tensor | None, float | torch.Tensor | None, bool, bool
     ]:
@@ -3519,6 +3531,9 @@ class ModelRunner:
                 # `RejectionSampler.verify` asks `verify_inputs` under.
                 verifies=RejectionSampler.verifies_by_ratio(all_greedy, lossless)
                 and self._verifies_drafts(batch, batch.total_tokens_num_prefill > 0),
+                # The rows the step's draft block runs: the race draft races a
+                # block by it (`DraftQStaging.stage`).
+                running_bs=running_bs,
             )
         temperatures = temp_buffer.gpu[:bs]
 
@@ -3557,7 +3572,7 @@ class ModelRunner:
         token_group = self.h2d_groups["token_inputs"]
         spec_decode_indices = None
         temperatures, top_ks, top_ps, all_greedy, needs_independent_noise = (
-            self.prepare_sample(batch, token_group)
+            self.prepare_sample(batch, token_group, forward_mode.running_bs)
         )
         builder = self.attn_metadata_builder
         if batch.is_mixed:
@@ -3878,6 +3893,22 @@ class ModelRunner:
         if self.sp_mega_moe is not None:
             self.sp_mega_moe.before_step(sp_local_len(forward_mode.running_tokens))
 
+        # A model that runs whole decode steps (`StepOverrideModel`) is offered
+        # each one, whether a graph would replay it or it runs eagerly. Where it
+        # serves the step it ran target, sampling, verify and drafts: no hidden
+        # states, and postprocess reads its outputs. (A TR_HYBRID step replays
+        # its token graph.)
+        if (
+            self._step_override is not None
+            and not is_prefill
+            and not batch.is_dummy_run
+            and not self._tr_hybrid_active()
+        ):
+            with record_function(label):
+                self._served = self._step_override(input_ids, context.running_bs, batch)
+            if self._served is not None:
+                return None
+
         if not forward_mode.use_cudagraph:
             # prefill, or a decode no request graph serves (enforce_eager / DP
             # peer prefill / bs above the largest captured graph). Either may
@@ -4039,13 +4070,6 @@ class ModelRunner:
                     # model_output is always a plain Tensor; drafter aux capture
                     # (if any) already wrote its own buffers inside the forward.
                     return model_output[:running_tokens]
-
-                if self._step_override is not None:
-                    # The model ran the whole step (target, sampling, verify,
-                    # drafts): no hidden states; postprocess reads its outputs.
-                    self._served = self._step_override(input_ids, running_bs, batch)
-                    if self._served is not None:
-                        return None
 
                 self.req_graph.replay(
                     key=request_bucket(
@@ -4337,6 +4361,11 @@ class ModelRunner:
             num_bonus_tokens, num_reject_tokens, anchors = spec_status
             next_token_locs = num_bonus_tokens
             spec_counts = spec_status[:2]
+            mirror = host_mirror(spec_status)
+            if mirror is not None:
+                # The step's spec counts also have a host mirror (see output_transfer);
+                # the slice shares it so the later transfer skips the D2H copy.
+                attach_host_mirror(spec_counts, mirror[0][:2], mirror[1])
         else:
             assert logits is not None
             sampler_ids_agree = RejectionSampler.ids_agree(
@@ -5397,6 +5426,9 @@ class ModelRunner:
             # made by the drafter and ragged bucket builder.
             return self._build_capture(stage_and_build, *args, **kwargs)
 
+        # Remember the first decode capture batch's metadata: it is the sample input
+        # handed to the model's `startup` hook after capture (see below).
+        startup_batch = None
         with retain_eager_cache(cache_primed):
             # Entering `graph_capture()` agrees the custom all-reduce's capture path across
             # the ranks (a collective): a rank that failed in the setup above has said so.
@@ -5443,6 +5475,8 @@ class ModelRunner:
                         if supports_dynamic_q_len:
                             capture_kwargs["max_q_len"] = max_q_len
                         attn_metadata, context = build_capture(**capture_kwargs)
+                        if startup_batch is None:
+                            startup_batch = (attn_metadata, running_tokens)
                         if self.use_mrope:
                             mrope_positions = self._mrope_positions_view(running_tokens)
                             mrope_positions.copy_(
@@ -5594,6 +5628,13 @@ class ModelRunner:
                 _pool_bytes / (1 << 30),
                 _alloc_bytes / (1 << 30),
             )
+
+        # A model that serves whole decode steps through a step override (e.g. the gfx1250
+        # single-launch step) prepares its launches here, once, outside any graph capture
+        # and after the graphs' memory is counted: what it allocates is not theirs.
+        if self._step_override is not None and startup_batch is not None:
+            startup_md, startup_tokens = startup_batch
+            self.model.startup(input_ids[:startup_tokens], startup_md)
 
         sp_mega_moe = getattr(self, "sp_mega_moe", None)
         if sp_mega_moe is not None:

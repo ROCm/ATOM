@@ -456,6 +456,18 @@ pub fn apply_atom_pd_rank_mapping_policy(
     }
 }
 
+impl AtomPdRankMappingPolicy {
+    /// Whether the mapping has `prefill` where `decode` is: under idx2idx, a prefill on
+    /// the decode's DP rank. The decode a session is bound to then decides its prefill's
+    /// rank, so a router whose `prefill` fails a request tells the decode's policy as
+    /// well; told to the prefill's alone, every retry maps back to the same rank.
+    pub fn prefill_follows_decode(self, prefill: &dyn Worker, decode: &dyn Worker) -> bool {
+        self == Self::Idx2Idx
+            && prefill.dp_rank().is_some()
+            && prefill.dp_rank() == decode.dp_rank()
+    }
+}
+
 fn map_atom_prefill_idx2idx(
     worker_registry: &WorkerRegistry,
     prefill: Arc<dyn Worker>,

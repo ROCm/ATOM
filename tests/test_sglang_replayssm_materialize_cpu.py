@@ -220,11 +220,12 @@ def test_replacement_checkpoint_dtype_is_revalidated(routing, plugin):
         # No SGLang serving run on "mm" yet: "auto" does not take it.
         ("auto", "gfx950", 48, torch.float32, 16, "auto"),
         ("mm", "gfx950", 48, torch.float32, 16, "mm"),
+        ("mm", "gfx950", 48, torch.bfloat16, 16, "mm"),
         ("serial", "gfx950", 48, torch.float32, 16, "serial"),
         # An explicit "mm" off the measured shape fails at allocation.
         ("mm", "gfx942", 48, torch.float32, 16, ValueError),
         ("mm", "gfx950", 24, torch.float32, 16, ValueError),
-        ("mm", "gfx950", 48, torch.bfloat16, 16, ValueError),
+        ("mm", "gfx950", 48, torch.float16, 16, ValueError),
         ("mm", "gfx950", 48, torch.float32, 32, ValueError),
     ],
 )
