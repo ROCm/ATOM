@@ -1952,8 +1952,6 @@ class KimiKDAAttention(nn.Module):
         ``route`` is the step's `_kda_route`, read once by `_forward_impl`:
         split and paged run on the pool in place (``initial`` None), main on
         the gathered initial states."""
-        if route not in (KDA_ROUTE_MAIN, KDA_ROUTE_PAGED, KDA_ROUTE_SPLIT):
-            raise ValueError(f"unknown KDA prefill route {route!r}")
         ckpt = getattr(kda_metadata, "ssm_checkpoints", None)
         if route == KDA_ROUTE_SPLIT:
             return run_checkpoint_split(
@@ -1975,20 +1973,22 @@ class KimiKDAAttention(nn.Module):
             # The kernels wrote the final states into the pool.
             kda_out = self._run_kda_paged(q, k, v, gate, beta, kda_metadata, ssm_state)
             head_states = ssm_state
-        elif ckpt is not None and "kda_tokens" in ckpt:
-            kda_out, last_state, head_states = self._prefill_kda(
-                q, k, v, gate, beta, initial, ckpt
-            )
-        else:
-            kda_out, last_state = self._run_kda(
-                q, k, v, gate, beta, initial, query_start_loc, True
-            )
-            head_states = last_state
-        if route == KDA_ROUTE_MAIN:
+        elif route == KDA_ROUTE_MAIN:
+            if ckpt is not None and "kda_tokens" in ckpt:
+                kda_out, last_state, head_states = self._prefill_kda(
+                    q, k, v, gate, beta, initial, ckpt
+                )
+            else:
+                kda_out, last_state = self._run_kda(
+                    q, k, v, gate, beta, initial, query_start_loc, True
+                )
+                head_states = last_state
             # last_state already has ssm_state's dtype (fla preserves the
             # initial_state dtype; the gathered initial is allocated as such),
             # so no .to() cast is needed.
             ssm_state[state_indices] = last_state
+        else:
+            raise ValueError(f"unknown KDA prefill route {route!r}")
         if ckpt is not None:
             write_state_checkpoints(
                 head_states,
