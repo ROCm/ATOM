@@ -155,3 +155,50 @@ def test_the_draft_loads_with_its_own_routed_experts(dspark):
     loaded = dspark.DeepseekV41DSpark.weight_load_config(None, config)
     assert loaded.n_routed_experts == 128
     assert config.n_routed_experts == 384
+
+
+@pytest.mark.parametrize("draft_linears_converted", [False, True])
+def test_draft_block_stage0_main_proj_uses_converted_linear_config(
+    dspark, layers, monkeypatch, draft_linears_converted
+):
+    captured = []
+
+    def fake_replicated_linear(input_size, output_size, *, quant_config=None, **kw):
+        captured.append(quant_config)
+        return nn.Identity()
+
+    monkeypatch.setattr(
+        dspark.Block, "__init__", lambda self, *a, **kw: nn.Module.__init__(self)
+    )
+    monkeypatch.setattr(dspark, "draft_eplb_slots", lambda *a, **kw: False)
+    monkeypatch.setattr(dspark, "ReplicatedLinear", fake_replicated_linear)
+    monkeypatch.setattr(dspark, "RMSNorm", lambda *a, **kw: nn.Identity())
+    monkeypatch.setattr(dspark, "DSparkMarkovHead", lambda *a, **kw: nn.Identity())
+    monkeypatch.setattr(dspark, "DSparkConfidenceHead", lambda *a, **kw: nn.Identity())
+
+    config = SimpleNamespace(
+        hidden_size=64,
+        dspark_target_layer_ids=(37, 38, 39),
+        rms_norm_eps=1e-6,
+        num_nextn_predict_layers=3,
+        vocab_size=128,
+        dspark_markov_rank=16,
+        fp4ptpc=draft_linears_converted,
+    )
+    spec = SimpleNamespace(layer_id=40)
+    dspark.DraftBlock(config, spec, stage=0, prefix="mtp.0", moe_quant_config=None)
+
+    assert len(captured) == 1
+    quant_config = captured[0]
+    spec_out = quant_config.global_spec
+    expected = layers.converted_linear_spec(config)
+    native = layers.native_quant_config().global_spec
+    assert spec_out == expected
+    if draft_linears_converted:
+        assert spec_out.quant_type == layers.QuantType.per_Token
+        assert spec_out.quant_dtype == layers.dtypes.fp8
+        assert spec_out != native
+    else:
+        assert spec_out == native
+        assert spec_out.quant_type == layers.QuantType.per_1x32
+        assert spec_out.weight_block_size == (32, 32)

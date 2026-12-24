@@ -191,12 +191,42 @@ def init_aiter_topK_meta_data(
     aiter_topK_meta_data = data
 
 
+def _init_aiter_topK_meta_data_uncached(
+    n_routed_experts: int,
+    n_shared_experts: int,
+    top_k: int,
+    tp_rank: int,
+    tp_size: int,
+    shared_experts_score: float = 1.0,
+    max_num_tokens: int = 32768,
+    is_EP: bool = False,
+):
+    """Uncached variant of `init_aiter_topK_meta_data`: rebuilds the layout's
+    buffers bypassing `_build_topk_meta_data`'s LRU cache."""
+    global aiter_topK_meta_data
+    data = _build_topk_meta_data.__wrapped__(
+        n_routed_experts,
+        n_shared_experts,
+        top_k,
+        tp_rank,
+        tp_size,
+        shared_experts_score,
+        max_num_tokens,
+        is_EP,
+    )
+    _topk_meta_by_layout[
+        topk_meta_layout(n_routed_experts, n_shared_experts, top_k)
+    ] = data
+    aiter_topK_meta_data = data
+
+
 def _clear_topk_meta_data() -> None:
     _build_topk_meta_data.cache_clear()
     _topk_meta_by_layout.clear()
 
 
 init_aiter_topK_meta_data.cache_clear = _clear_topk_meta_data
+init_aiter_topK_meta_data.__wrapped__ = _init_aiter_topK_meta_data_uncached
 
 
 @lru_cache
