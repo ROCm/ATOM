@@ -1279,7 +1279,7 @@ class TestSchedule:
 
         assert sched.preempt(victim)
         assert list(sched.waiting) == [victim, *loads]
-        assert sched._can_admit_head_prefill()
+        assert sched._can_admit_head_prefill(sched._prefill_limits())
 
     def test_preempt_goes_behind_the_last_resume_of_the_leading_run(self):
         sched = self._offload_sched(12)
@@ -1311,7 +1311,7 @@ class TestSchedule:
 
         assert sched.preempt(victim)
         assert list(sched.waiting) == [victim, *reloads]
-        assert sched._can_admit_head_prefill()
+        assert sched._can_admit_head_prefill(sched._prefill_limits())
 
     def test_parked_partial_prefills_queue_behind_a_settled_resume(self):
         """Four partial prefills parked for their loads must not push a settled
@@ -1334,7 +1334,7 @@ class TestSchedule:
         for _ in range(2):  # event-free ticks leave the order alone
             sched._prioritize_ready_remote_kv_requests()
             assert next(iter(sched.waiting)) is resume
-            assert sched._can_admit_head_prefill()
+            assert sched._can_admit_head_prefill(sched._prefill_limits())
 
     def test_an_idle_tick_leaves_the_waiting_queue_alone(self):
         """Without a finished or failed id nothing is scanned, however long the
@@ -1871,7 +1871,7 @@ class _LocalDelayer:
         return PrefillDecision(allow=True, prefillable_ranks=1)
 
 
-def test_probe_stops_at_a_seq_waiting_for_an_inflight_prefix():
+def test_probe_walks_past_a_seq_waiting_for_an_inflight_prefix():
     # A hybrid producer is prefilling a 200-token prompt; the consumer resends
     # it with 8 more tokens, so admission defers it until the producer's
     # prompt-end checkpoint. The probe must not count the consumer as fill.
@@ -1896,12 +1896,12 @@ def test_probe_stops_at_a_seq_waiting_for_an_inflight_prefix():
     sched.add(consumer)
     sched.add(behind)
 
-    # The scan stops at the consumer: only the producer's next chunk counts,
-    # not a full budget. Admission still admits the request behind it.
+    # Admission parks the consumer and admits the request behind it, and so
+    # the probe counts: the producer's next chunk and the 12 rows behind.
     assert sched._local_prefill_pending_work(limits=sched._prefill_limits()) == (
         True,
-        16,
-        0,
+        28,
+        1,
         False,
     )
     assert sched._inflight_prefix_wait == {}  # the probe starts no deadline

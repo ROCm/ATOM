@@ -1211,6 +1211,47 @@ def test_only_a_pd_decode_connector_admits_without_prefill(
     assert (hook is not None) is bypasses
     if bypasses:
         assert hook(request()) and not hook(seq_factory(list(range(8))))
+    # The other hook, by the same role: a prefill server walks past a head it
+    # cannot admit yet, and the Scheduler takes that walk.
+    walk = sched.kv_connector.blocked_head_walk
+    assert isinstance(walk, BlockedHeadWalk) is not bypasses
+    assert sched.blocked_heads is walk
+
+
+@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
+def test_a_multi_pd_and_store_connector_passes_the_pd_hooks_on(
+    build, monkeypatch, seq_factory, role
+):
+    """The P/D + Store multi connector this PR serves with hands the Scheduler
+    its P/D sub's hooks: the producer's walk, the decode's receive rule."""
+    from test_multi_connector import FakeSchedSub
+
+    from atom.kv_transfer.disaggregation.multi import multi_connector
+
+    store = FakeSchedSub(is_offload=True, offload_methods=True, has_state_tier=False)
+    store.admission_ready = lambda seq: True
+    store.process_pd_completions = lambda output: output
+    subs = {}
+
+    def wrap(pd):
+        subs["pd"] = pd
+        monkeypatch.setattr(
+            multi_connector, "_build_subconnectors", lambda *args, **kwargs: [store, pd]
+        )
+        return multi_connector.MultiConnectorScheduler(SimpleNamespace())
+
+    sched, request = build(
+        connector_wrapper=wrap, role=role, options={"enabled": False}
+    )
+    pd = subs["pd"]
+    assert sched.blocked_heads is pd.blocked_head_walk
+    if role == "kv_producer":
+        assert isinstance(sched.blocked_heads, BlockedHeadWalk)
+        assert sched.kv_connector.runs_no_prefill is None
+    else:
+        assert sched.blocked_heads is None
+        receive = sched.kv_connector.runs_no_prefill
+        assert receive(request()) and not receive(seq_factory(list(range(8))))
 
 
 def test_a_connector_without_receives_admits_nothing_while_held():

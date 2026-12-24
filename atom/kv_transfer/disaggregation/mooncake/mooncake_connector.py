@@ -37,7 +37,6 @@ from atom.kv_transfer.disaggregation.base import (
     KVConnectorBase,
     KVConnectorSchedulerBase,
 )
-from atom.kv_transfer.disaggregation.blocked_head_walk import BlockedHeadWalk
 from atom.kv_transfer.disaggregation.chunked_prefill import (
     ChunkedPrefill,
     PrefillHandoff,
@@ -63,7 +62,7 @@ from atom.kv_transfer.disaggregation.mooncake.landing import (
     LandingReceiver,
 )
 from atom.kv_transfer.disaggregation.mooncake.rail_engine_pool import RailEnginePool
-from atom.kv_transfer.disaggregation.pd_admission import receives_remote_prefill
+from atom.kv_transfer.disaggregation.pd_admission import set_pd_admission_hooks
 from atom.kv_transfer.disaggregation.pd_producer import (
     STAGING_SLOT_BYTES,
     producer_chunked_transfer,
@@ -447,13 +446,7 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         self.is_producer = (
             kv_transfer_config.get("kv_role", "kv_producer") == "kv_producer"
         )
-        if self.is_producer:
-            # A prefill server walks past a head it cannot admit yet.
-            self.blocked_head_walk = BlockedHeadWalk()
-        else:
-            # A decode instance (`kv_both` included): its receives run no
-            # prefill forward here.
-            self.runs_no_prefill = receives_remote_prefill
+        set_pd_admission_hooks(self)
         self.handshake_port = get_open_port()
         self.base_handshake_port = kv_transfer_config.get(
             "handshake_port", DEFAULT_HANDSHAKE_PORT

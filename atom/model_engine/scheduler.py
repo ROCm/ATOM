@@ -99,6 +99,14 @@ class PrefillLimits(NamedTuple):
     num_decodes: int = 0
 
 
+class AdmissionWalk(NamedTuple):
+    """`Scheduler._admission_walk`'s answer."""
+
+    admitted: list  # (seq, start, chunk), in admission order
+    uncertain: bool  # stopped where only admission can tell
+    budget_stopped: bool  # stopped where the budget cannot take the next
+
+
 # What the prefill probe counts: (prefillable, tokens, fresh, budget_stopped),
 # `PrefillProbe`'s fields as a plain tuple; only the initial ramp names them.
 ProbedWork = tuple[bool, int, int, bool]
@@ -1164,7 +1172,7 @@ class Scheduler:
             getattr(config, "kv_transfer_config", {}) or {}
         )
         # Whether admission walks past a head it cannot admit yet is the KV
-        # connector's to say (a P/D prefill server's does); FIFO without one.
+        # connector's to say (`blocked_head_walk`); FIFO without its walk.
         if self.kv_connector is not None:
             self.blocked_heads = self.kv_connector.blocked_head_walk
         has_spec = config.speculative_config is not None
@@ -1567,92 +1575,163 @@ class Scheduler:
 
     def _probe_local_prefill_work(self, limits: PrefillLimits) -> ProbedWork:
         budget = limits.tokens
-        pending = 0
-        fresh = 0
-        if self._partial_prefill_count:
-            for seq in self.running:
-                if not seq.is_partial_prefill:
-                    continue
-                # Phase 1 skips a held seq, so its chunk is not pending work.
-                if seq.id in self._checkpoint_holds:
-                    continue
-                resume = seq.num_cached_tokens
-                start = self.block_manager.replay_start(seq, resume, hit=False)
-                chunk = self._partial_prefill_chunk(
-                    seq,
-                    start,
-                    resume,
-                    pending,
-                    cap_from=max(resume, seq.replay_until),
-                    budget=budget,
-                )
-                if not chunk:
-                    break
-                chunk = self._preview_prefill_chunk(seq, start, resume, chunk)
-                pending += chunk
-                if pending >= budget:
-                    break
+        pending = sum(chunk for _, chunk in self._partial_prefill_rows(budget))
         prefillable = pending > 0
         if pending >= budget or len(self.running) >= self.max_num_seqs:
             return prefillable, min(pending, budget), 0, False
         # A chunk counts the rows its forward computes, not the reused prefix.
-        slots = self.max_num_seqs - len(self.running)
+        walk = self._admission_walk(
+            budget, pending, self.max_num_seqs - len(self.running)
+        )
+        pending += sum(chunk for _, _, chunk in walk.admitted)
+        prefillable = prefillable or bool(walk.admitted) or walk.uncertain
+        if pending >= budget:
+            return True, budget, len(walk.admitted), False
+        return prefillable, pending, len(walk.admitted), walk.budget_stopped
+
+    def _partial_prefill_rows(self, budget: int) -> list[tuple[int, int]]:
+        """`(start, chunk)` of each partial prefill Phase 1 would resume this
+        tick within `budget`, as it sizes them (`_partial_prefill_chunk`); a
+        held seq runs nothing."""
+        rows: list[tuple[int, int]] = []
+        if not self._partial_prefill_count:
+            return rows
+        pending = 0
+        for seq in self.running:
+            if not seq.is_partial_prefill:
+                continue
+            # Phase 1 skips a held seq, so its chunk is not pending work.
+            if seq.id in self._checkpoint_holds:
+                continue
+            resume = seq.num_cached_tokens
+            start = self.block_manager.replay_start(seq, resume, hit=False)
+            chunk = self._partial_prefill_chunk(
+                seq,
+                start,
+                resume,
+                pending,
+                cap_from=max(resume, seq.replay_until),
+                budget=budget,
+            )
+            if not chunk:
+                break
+            chunk = self._preview_prefill_chunk(seq, start, resume, chunk)
+            rows.append((start, chunk))
+            pending += chunk
+            if pending >= budget:
+                break
+        return rows
+
+    def _admission_walk(
+        self,
+        budget: int,
+        pending: int,
+        slots: int,
+        *,
+        first_only: bool = False,
+        stop_when_uncertain: bool = True,
+    ) -> AdmissionWalk:
+        """The waiting requests Phase 2 would admit this tick, in order, as
+        `(seq, start, chunk)`, after `pending` rows of `budget` are taken and
+        with `slots` free seats. The one walk the prefill probes and the DP
+        cost estimate read, so none of them drifts from admission: Phase 2's
+        order of checks, its parks (a held-back request, an early load still
+        loading, a prefix still copying in, the connector's admission gate, a
+        tier lookup in flight: none runs), its sizing
+        (`_prefill_chunk_for_budget`), the connector's walk past a head it
+        cannot admit yet (`blocked_heads`), and the lookup bypass bound every
+        waiting entry spends once a park that `early_waiting` does not count
+        is behind it (`_spends_bypass`). It admits nothing; asking Phase 2's
+        questions does what asking them does: a shared prefix starts copying
+        in, and the connector's admission gate (registered at arrival) can
+        notice an expired admission. It does not foresee a prefill order's
+        hold (`PrefillOrder.resume`, decided in Phase 1).
+
+        `uncertain`: a remote-slot fit only admission can tell came up; with
+        `stop_when_uncertain` the walk ends there, else it goes on as if the
+        seat were free. `budget_stopped`: it stopped where the budget left
+        cannot take the next request. `first_only` stops after the first
+        admitted request."""
+        counts = self._dynamic_chunking_counts.copy()
+        try:
+            return self._walk_admission(
+                budget, pending, slots, first_only, stop_when_uncertain
+            )
+        finally:
+            # Sizing records into the chunking report; only admission's
+            # outcomes belong there.
+            self._dynamic_chunking_counts = counts
+
+    def _walk_admission(
+        self,
+        budget: int,
+        pending: int,
+        slots: int,
+        first_only: bool,
+        stop_when_uncertain: bool,
+    ) -> AdmissionWalk:
+        admitted: list[tuple[Sequence, int, int]] = []
+        uncertain = False
         parked = self._num_parked_remote_kv
-        # A P/D prefill server's Phase 2 walks past a head it cannot admit
-        # (short of HBM or of the budget, `BlockedHeadWalk`), and from then on
-        # every further waiting entry it pops spends the lookup bypass bound,
-        # admittable or not, except an early load still loading; so does this
-        # probe, or it would count what admission cannot reach.
         now = time.monotonic()
-        walked = False
         bypass_left = self._prefix_bypass_limit()
+        charging = False
         for seq in self.waiting:
-            if walked and self._spends_bypass(seq):
+            if pending >= budget or slots <= 0:
+                break
+            if charging and self._spends_bypass(seq):
                 if bypass_left == 0:
                     break
                 bypass_left -= 1
             if not self._is_admittable_prefill(seq):
                 continue
-            if walked and self._parked_before_admission(seq):
-                # Phase 2 parks it (walked or not), so it runs nothing this
-                # tick; the bound was spent above. Only this skip needs the
-                # walk: before one, the probe counts it, as on main.
+            if self.block_manager.shared_prefix_pending(seq):
+                charging = True  # parked for its prefix
+                continue
+            if self._held_at_admission_gate(seq):
+                continue  # parked; `early_waiting` counts it
+            if self._head_waits_on_tier_lookup(seq):
+                charging = True  # parked for its lookup
                 continue
             tier_waiter = self._tier_waiter_resume(seq)
             offload_resume = tier_waiter is not None
-            if tier_waiter is not None:
+            if offload_resume:
                 # It owns its blocks: nothing to allocate or probe. A replayed
                 # hit resumes as one, as admission starts it.
-                resume, cached = tier_waiter
+                resume, start = tier_waiter
             else:
                 # The exact probe's answer; the walk is memoised across ticks.
                 cached_blocks = self.block_manager.can_allocate_memoized(seq)
                 if cached_blocks < 0:
-                    # Phase 2 stops at the first allocation refusal too, except
-                    # on a P/D prefill server, which walks past it
-                    # (`BlockedHeadWalk`).
                     if self._blocked_head_skippable(seq, now):
-                        walked = True
+                        charging = True
                         continue
                     break
                 if slots <= parked:
                     # A connector query can pin remote KV, so leave it to
                     # admission. Do not count uncertain remote-slot fit as
                     # fill or mistake an individually fitting request for idle.
-                    prefillable = True
-                    break
+                    uncertain = True
+                    if stop_when_uncertain:
+                        return AdmissionWalk(admitted, True, False)
                 resume = cached_blocks * self.block_manager.hash_block_size
-                # Admission waits there only under the local coalescer (Phase 2);
-                # on DP>1 it admits the request, so the probe counts it.
-                if self._local_prefill_coalescing and self._waits_for_inflight_prefix(
-                    seq, max(resume, seq.offload_joint.kv_prefix_tokens)
+                if (
+                    self._local_prefill_coalescing
+                    and (
+                        not self._runs_no_prefill(seq)
+                        or self._connector_flag("is_offload")
+                    )
+                    and self._waits_for_inflight_prefix(
+                        seq, max(resume, seq.offload_joint.kv_prefix_tokens)
+                    )
                 ):
-                    break  # Admission defers it; the seqs behind it go uncounted.
-                cached = self.block_manager.replay_start(seq, resume, hit=True)
+                    charging = True  # parked behind the prefix in flight
+                    continue
+                start = self.block_manager.replay_start(seq, resume, hit=True)
             remaining = (
-                seq.num_tokens - cached
+                seq.num_tokens - start
                 if offload_resume
-                else self._new_prefill_tokens(seq, cached, resume)
+                else self._new_prefill_tokens(seq, start, resume)
             )
             atomic = self._requires_atomic_prefill(seq)
             if atomic:
@@ -1660,35 +1739,30 @@ class Scheduler:
             else:
                 kind = ChunkKind.NEXT if offload_resume else ChunkKind.FIRST
             chunk = self._prefill_chunk_for_budget(
-                remaining, budget - pending, pending, history_len=cached, kind=kind
+                remaining, budget - pending, pending, history_len=start, kind=kind
             )
             if chunk is None or (atomic and chunk < remaining):
                 # What the batch budget has left cannot take this request.
                 if self._blocked_head_skippable(seq, now):
-                    walked = True
+                    charging = True
                     continue
-                return prefillable, pending, fresh, True
-            if self._waits_below_resume(seq, cached, chunk, resume):
-                # Phase 2 walks it on a P/D prefill server, as a budget
-                # refusal above.
+                return AdmissionWalk(admitted, uncertain, True)
+            if self._waits_below_resume(seq, start, chunk, resume):
                 if self._blocked_head_skippable(seq, now):
-                    walked = True
+                    charging = True
                     continue
                 break
-            chunk = self._preview_prefill_chunk(seq, cached, resume, chunk)
-            prefillable = True
+            chunk = self._preview_prefill_chunk(seq, start, resume, chunk)
+            admitted.append((seq, start, chunk))
             pending += chunk
-            fresh += 1
             slots -= 1
             # The resume just consumed its virtual running slot; do not also
             # reserve that same request in the fresh-admission parked count.
             if offload_resume and getattr(seq, "_counted_as_inflight_load", False):
                 parked -= 1
-            if pending >= budget:
-                return True, budget, fresh, False
-            if slots == 0:
+            if first_only:
                 break
-        return prefillable, pending, fresh, False
+        return AdmissionWalk(admitted, uncertain, False)
 
     @staticmethod
     def _waits_below_resume(seq: Sequence, start: int, chunk: int, resume: int) -> bool:
@@ -1930,7 +2004,11 @@ class Scheduler:
                     break
             if not self._is_admittable_prefill(seq):
                 continue
-            if walked and self._parked_before_admission(seq):
+            if walked and (
+                self.block_manager.shared_prefix_pending(seq)
+                or self._head_waits_on_tier_lookup(seq)
+                or self._held_at_admission_gate(seq)
+            ):
                 # Parked by Phase 2; the bound was spent above (as in
                 # `_probe_local_prefill_work`).
                 continue
@@ -2104,7 +2182,7 @@ class Scheduler:
             return target - start
         return self.block_manager.align_midstep_chunk(seq, start, chunk)
 
-    def _can_admit_head_prefill(self) -> bool:
+    def _can_admit_head_prefill(self, limits: PrefillLimits) -> bool:
         """Match SGL's `local_prefillable=True` semantics: report True iff
         this rank would *actually* admit a new prefill this tick.
 
@@ -2116,101 +2194,34 @@ class Scheduler:
         prefill that tick; the other 6-7 ranks decode. That's the real
         "mixed" we need to delay.
 
-        We peek the front of `waiting` (skipping a few unschedulable
-        entries) and check `can_allocate` + token-budget, mirroring the
-        same checks the admission while-loop runs below.
+        It reads the first request of the admission walk
+        (`_admission_walk`): what Phase 2 would admit first, past the entries
+        it parks or walks past.
         """
         if self._partial_prefill_count > 0:
             return True
         if not self.waiting:
             return False
-        # Same reach as Phase 2: it walks past heads whose tier lookup is in
-        # flight (`prefix_waiters`), up to `prefix_bypass_left` of them, and
-        # admits what follows. Stopping at the first four entries instead
-        # reported "not prefillable" while Phase 2 could admit a later
-        # request, which then ran alone after a vacuous FIRE.
-        examined = 0
-        lookup_skips = self._prefix_bypass_limit()
-        # Past a walked blocked head, every further entry spends the bound
-        # as in Phase 2 (`_spends_bypass`).
-        walked = False
-        for seq in self.waiting:
-            if walked and self._spends_bypass(seq):
-                lookup_skips -= 1
-                if lookup_skips < 0:
-                    break
-            # Four entries before a walk; past one, the bound above is the
-            # reach, as in Phase 2, which has no such cap.
-            if examined >= 4 and not walked:
-                break
-            if self._held_back(seq):
-                continue
-            if self._unschedulable_reason(seq) is not None:
-                examined += 1
-                continue
-            if seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS:
-                # A finished load was resolved at the start of the tick and is
-                # WAITING again, below.
-                if seq.id in self._early_load.entries:
-                    # Phase 2 walks past an early load in flight without
-                    # counting it (`early_waiting`), so neither does this probe.
-                    continue
-                examined += 1
-                continue
-            if seq.status == SequenceStatus.ABORTED:
-                examined += 1
-                continue
-            if self._waits_on_prefix(seq):
-                # Phase 2 parks it among the prefix waiters, so reporting it
-                # prefillable would make the delayer count a rank that then
-                # runs a dummy prefill. Past a walk it was charged above
-                # already.
-                if not walked:
-                    lookup_skips -= 1
-                    if lookup_skips < 0:
-                        break
-                continue
-            if walked and self._held_at_admission_gate(seq):
-                # Phase 2 parks it too; past a walk it was charged above.
-                continue
-            examined += 1
-            num_new_tokens = seq.num_tokens - seq.num_cached_tokens
-            if (
-                not self.enable_chunked_prefill
-                and num_new_tokens > self.max_num_batched_tokens
-            ):
-                continue
-            if self._is_offload_prefill_resume(seq):
-                # Holds its blocks since before its load: nothing to allocate,
-                # and a probe would recompute the hit flags it was admitted
-                # with (`replays_hit`), which decide how it resumes.
-                return True
-            # KV-pressured requests definitely cannot prefill. A fit probe, not
-            # an admission: it records nothing, and runs every tick, so the
-            # walk is memoised across ticks.
-            if self.block_manager.can_allocate_memoized(seq) >= 0:
-                return True
-            if not self._blocked_head_skippable(seq, time.monotonic()):
-                return False
-            # Phase 2 walks past it (`_walk_past_blocked_head`), so this probe
-            # does, and like a lookup wait it does not count as examined; what
-            # follows spends the bound (above).
-            examined -= 1
-            walked = True
-        return False
+        walk = self._admission_walk(
+            limits.tokens,
+            0,
+            self.max_num_seqs - len(self.running),
+            first_only=True,
+        )
+        return bool(walk.admitted) or walk.uncertain
 
     def _spends_bypass(self, seq: Sequence) -> bool:
         """Whether Phase 2 spends the lookup bypass bound on reaching `seq`
         once a request waits in `prefix_waiters` that `early_waiting` does not
         count: every waiting entry, admittable or not, except an early load
-        still loading. Every walk that mirrors Phase 2's charges by the same
-        rule."""
+        still loading. The admission walk charges by the same rule
+        (`_admission_walk`)."""
         return not (seq.id in self._early_load.entries and self._still_loading(seq))
 
     def _blocked_head_skippable(self, seq: Sequence, now: float) -> bool:
         """Whether a waiting request Phase 2 cannot admit this pass (short of
-        HBM or of the step's budget) may still be walked past: on a P/D
-        prefill server, within its window (`blocked_heads`)."""
+        HBM or of the step's budget) may still be walked past: by the
+        connector's walk, within its window (`blocked_heads`)."""
         walk = self.blocked_heads
         return walk is not None and walk.skippable(seq.id, now)
 
@@ -2224,34 +2235,25 @@ class Scheduler:
     def _prefix_bypass_limit(self) -> int:
         """How many heads Phase 2 walks past once a request waits in
         `prefix_waiters` that `early_waiting` does not count, and, on a held
-        P/D decode tick, the local prefills it passes to reach receives. The
-        prefillable-work probes must reach as far as Phase 2 does."""
+        tick, the local prefills it passes to reach requests the connector
+        says run no prefill. The admission walk reaches as far."""
         return min(16, self.max_num_seqs)
+
+    def _runs_no_prefill(self, seq: Sequence) -> bool:
+        """Whether the connector says admitting `seq` runs no prefill forward
+        here (`runs_no_prefill`: its KV is received)."""
+        if self.kv_connector is None:
+            return False
+        hook = self.kv_connector.runs_no_prefill
+        return hook is not None and hook(seq)
 
     def _held_at_admission_gate(self, seq: Sequence) -> bool:
         """Whether the KV connector is not ready to admit `seq` yet
-        (`admission_ready`, as Phase 2 and the idle vote ask it): Phase 2
-        parks it in its place."""
-        admission_ready = getattr(self.kv_connector, "admission_ready", None)
-        return callable(admission_ready) and not admission_ready(seq)
-
-    def _parked_before_admission(self, seq: Sequence) -> bool:
-        """Whether Phase 2 parks `seq` before sizing it: a prefix wait a probe
-        can see (`_waits_on_prefix`) or the connector's admission gate
-        (`_held_at_admission_gate`)."""
-        return self._waits_on_prefix(seq) or self._held_at_admission_gate(seq)
-
-    def _waits_on_prefix(self, seq: Sequence) -> bool:
-        """Whether Phase 2 parks `seq` among `prefix_waiters` on a prefix wait a
-        probe can see before admission: its prefix is still copying in from
-        another rank's pool
-        (`shared_prefix_pending`; asking starts that copy, as Phase 2 would),
-        or its tier lookup is in flight (`_head_waits_on_tier_lookup`). The
-        probes and the cost estimate ask it (the local probe and the estimate
-        only past a walk), so a kind of park added here reaches all of them."""
-        return self.block_manager.shared_prefix_pending(
-            seq
-        ) or self._head_waits_on_tier_lookup(seq)
+        (`admission_ready`): Phase 2 parks it in its place, and the admission
+        walk skips it."""
+        return self.kv_connector is not None and not (
+            self.kv_connector.admission_ready(seq)
+        )
 
     def _head_waits_on_tier_lookup(self, seq: Sequence) -> bool:
         """Whether Phase 2 would skip `seq` for its in-flight tier lookup
@@ -3184,7 +3186,7 @@ class Scheduler:
                 found = self._local_prefill_pending_work(limits)
                 prefillable, pending_tokens, _, _ = found
             else:
-                prefillable = limits.tokens > 0 and self._can_admit_head_prefill()
+                prefillable = limits.tokens > 0 and self._can_admit_head_prefill(limits)
                 # Retiring decodes free capacity without adding queued work.
                 # Only the fill target uses the budget left after reservation.
                 queued_prefill_tokens = min(
@@ -3253,16 +3255,15 @@ class Scheduler:
             prefill_cost = 0.0
         self._arrived_requests = 0
         delayer_allows = decision.allow
-        # Held by the delayer, the requests whose admission runs no prefill
-        # forward here are still admitted (the connector's `runs_no_prefill`:
-        # a P/D decode's remote KV receives and their first decodes); a local
-        # prefill waits as before.
+        # Held by the delayer, the requests the connector says run no prefill
+        # forward here are still admitted (`runs_no_prefill`); a local prefill
+        # waits as before.
         runs_no_prefill = (
             None
             if delayer_allows or self.kv_connector is None
             else self.kv_connector.runs_no_prefill
         )
-        receives_only = runs_no_prefill is not None
+        no_prefill_only = runs_no_prefill is not None
 
         yield_decode = self._should_yield_decode_to_group_prefill(decision)
 
@@ -3310,7 +3311,7 @@ class Scheduler:
         # but bound nothing: they are not waiting on a lookup).
         early_waiting = 0
         while (
-            (delayer_allows or receives_only)
+            (delayer_allows or no_prefill_only)
             and (self.delay_factor <= 0 or self._passed_delay(time.time()))
             and self.waiting
             and heads_left > 0
@@ -3321,7 +3322,7 @@ class Scheduler:
             # Once a request waits in `prefix_waiters` that `early_waiting`
             # does not count, each further head spends the bypass budget --
             # except an early load in flight, which is walked past for free
-            # (`_spends_bypass`, which the probes charge by too).
+            # (`_spends_bypass`, which the admission walk charges by too).
             parked = len(prefix_waiters) > early_waiting
             charged_at_head = parked and self._spends_bypass(self.waiting[0])
             if charged_at_head:
@@ -3373,12 +3374,12 @@ class Scheduler:
                 )
                 continue
 
-            if receives_only and not runs_no_prefill(seq):
+            if no_prefill_only and not runs_no_prefill(seq):
                 # A local prefill: it keeps its place until the delayer allows.
                 # Walking past one spends a bypass credit, once (here unless
                 # the loop head already did), so a held tick looks at most
-                # `_prefix_bypass_limit` of them deep; a receive behind more
-                # waits for a tick the delayer allows.
+                # `_prefix_bypass_limit` of them deep; a request that runs no
+                # prefill behind more waits for a tick the delayer allows.
                 if not charged_at_head:
                     if prefix_bypass_left == 0:
                         self.waiting.appendleft(seq)
@@ -3406,8 +3407,7 @@ class Scheduler:
                 prefix_waiters.append(seq)
                 continue
 
-            admission_ready = getattr(self.kv_connector, "admission_ready", None)
-            if callable(admission_ready) and not admission_ready(seq):
+            if self._held_at_admission_gate(seq):
                 # D may reserve a later request first. Unready P requests own no
                 # source blocks and must not block those that already have D space.
                 # Walked past, but back at its place in arrival order, not at
@@ -3451,8 +3451,9 @@ class Scheduler:
                 self._schedule_first_decode_after_remote_kv(seq)
                 continue
 
-            if receives_only and not needs_remote_load:
-                # A failed receive's recompute is a local prefill.
+            if no_prefill_only and not needs_remote_load:
+                # Nothing to load after all (a failed receive's recompute):
+                # a local prefill.
                 prefix_waiters.append(seq)
                 early_waiting += 1
                 continue
@@ -7183,7 +7184,7 @@ class Scheduler:
         needs. In-flight loads inside that run are skipped by admission; they
         stay in front only when a resume sits behind them, so a request put
         back at the head never lands behind more in-flight loads than it must
-        (`_can_admit_head_prefill` reads only the first few queue entries).
+        (`_admission_walk` and Phase 2 read the queue in order).
         """
         pos = 0
         if self._connector_flag("is_offload"):

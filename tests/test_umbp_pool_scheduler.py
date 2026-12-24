@@ -118,7 +118,7 @@ def test_a_prefix_another_rank_holds_is_waited_for_then_hit(
     sched.add(seq)
     # The prefill-delayer probe starts the copy and, like Phase 2, does not
     # count a head that waits for one as prefillable work.
-    assert not sched._can_admit_head_prefill()
+    assert not sched._can_admit_head_prefill(sched._prefill_limits())
     assert pool.fetch_pending(seq.id)
 
     # Phase 2 parks it while the copy is in flight.

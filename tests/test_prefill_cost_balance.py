@@ -187,7 +187,9 @@ def test_per_tick_probes_keep_the_head_walk(monkeypatch, seq_factory):
     assert hashed and len(walks) == 1
     first_probe = len(hashed)
     assert sched._estimate_prefill_chunk_cost(limits=sched._prefill_limits()) == cost
-    assert sched._can_admit_head_prefill() and sched._can_admit_head_prefill()
+    assert sched._can_admit_head_prefill(
+        sched._prefill_limits()
+    ) and sched._can_admit_head_prefill(sched._prefill_limits())
     assert len(hashed) == first_probe and len(walks) == 1
 
 

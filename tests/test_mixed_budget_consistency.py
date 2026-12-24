@@ -95,7 +95,7 @@ def test_all_prefill_probes_protect_decode_pages(prefix):
     assert sched.block_manager.can_allocate_memoized(waiting) == 0
     sched.block_manager.reserved_decode_blocks = limits.reserved_decode_blocks
     assert sched._probe_hbm_prefix(waiting).num_cached_blocks == -1
-    assert not sched._can_admit_head_prefill()
+    assert not sched._can_admit_head_prefill(sched._prefill_limits())
     assert sched._probe_local_prefill_work(limits) == (False, 0, 0, False)
     assert sched._estimate_prefill_chunk_cost(limits) == 0
     # The prefix walk may stay cached; reservation-sensitive fit must not.

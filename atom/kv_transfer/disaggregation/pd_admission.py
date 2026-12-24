@@ -7,6 +7,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
+from atom.kv_transfer.disaggregation.blocked_head_walk import BlockedHeadWalk
 from atom.model_engine.capabilities import pcp_group_size_of
 
 logger = logging.getLogger("atom")
@@ -331,3 +332,15 @@ def receives_remote_prefill(seq) -> bool:
     return bool(params["do_remote_prefill"]) or (
         seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
     )
+
+
+def set_pd_admission_hooks(connector) -> None:
+    """A P/D transport's scheduler-side admission hooks, by its role
+    (`is_producer`): a prefill server walks past a head it cannot admit yet
+    (`blocked_head_walk`); a decode instance (`kv_both` included) has its
+    receives, which run no prefill forward here, admitted while the prefill
+    delayer holds (`runs_no_prefill`)."""
+    if connector.is_producer:
+        connector.blocked_head_walk = BlockedHeadWalk()
+    else:
+        connector.runs_no_prefill = receives_remote_prefill

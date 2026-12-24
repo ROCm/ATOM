@@ -5619,6 +5619,9 @@ class _OffloadConnector:
     is_offload = True
     supports_early_load = False
 
+    def admission_ready(self, seq):
+        return True  # no admission gate, as `KVConnectorSchedulerBase`
+
     def update_state_after_alloc(self, seq):
         pass
 

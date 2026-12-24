@@ -626,7 +626,9 @@ def test_a_finished_load_is_sized_as_a_resume_without_rewalking_its_hit():
     seq.offload_loaded_tokens = 36
     seq.offload_load_start_tokens = None
     engine.waiting.append(seq)
-    engine.kv_connector = SimpleNamespace(is_offload=True)
+    engine.kv_connector = SimpleNamespace(
+        is_offload=True, admission_ready=lambda seq: True
+    )
     engine.finished_recving_kv_req_ids = [seq.id]
 
     walks = []

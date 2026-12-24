@@ -425,6 +425,7 @@ def test_pd_consumer_counts_its_own_prefix_once_after_transfer(
         is_producer=False,
         is_offload=False,
         build_connector_meta=lambda: None,
+        admission_ready=lambda seq: True,
     )
     bm = scheduler.block_manager
     if dcp > 1:
