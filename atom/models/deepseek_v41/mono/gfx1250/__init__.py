@@ -11,6 +11,7 @@ import logging
 
 import torch
 
+from atom.config import get_current_atom_config
 from atom.models.deepseek_v41.mono.gfx1250 import abi, xnack
 from atom.models.deepseek_v41.mono.gfx1250.config import (
     config_refusal,
@@ -71,6 +72,16 @@ def host_refusal(atom_config) -> str | None:
         )
     except MonoUnsupported as why:  # an object that is missing or damaged
         return str(why)
+
+
+def keep_expert_layout(blocks) -> None:
+    """Have ``blocks``' routed experts loaded in the shuffled layout the step's
+    kernel reads in place (``weights.planes.routed_experts``), where this
+    deployment may run the step. At construction: the layout is set at load."""
+    if not enabled() or refusal(get_current_atom_config()) is not None:
+        return
+    for block in blocks:
+        block.ffn.experts.quant_method.keeps_shuffled_layout = True
 
 
 def single_step_planned(atom_config, drafter=None) -> bool:

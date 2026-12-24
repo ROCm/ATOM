@@ -1679,6 +1679,11 @@ def _herd_routing(layer: torch.nn.Module) -> bool:
 class Mxfp4MoEMethod(FusedMoEMethodBase):
     apply_takes_out = True
     places_experts = True
+    # A kernel outside the method also reads the routed experts, in the shuffled
+    # layout `_process_weight_layout_after_loading` leaves: set before it runs by
+    # a model that has one, so the weights take no other layout (aiter's
+    # `moe_shuffle_weight_scale(allow_relayout=)`).
+    keeps_shuffled_layout = False
 
     @property
     def takes_views(self) -> bool:

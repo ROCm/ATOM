@@ -72,6 +72,7 @@ from .layers import (
     routed_experts_are_ptpc,
 )
 from .model import Block, DeepseekV41ForCausalLM
+from .mono.gfx1250 import keep_expert_layout
 
 logger = logging.getLogger("atom")
 
@@ -355,6 +356,7 @@ class DeepseekV41DSpark(DSparkDraftModel):
             )
             for i, spec in enumerate(topology)
         )
+        keep_expert_layout(self.mtp)
         capacity = max_length or getattr(
             config, "max_model_len", args.max_position_embeddings
         )

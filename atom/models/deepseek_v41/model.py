@@ -39,6 +39,7 @@ from .attention import Attention
 from .config import build_attention_topology
 from .layers import converted_linear_config, converted_linear_spec
 from .moe import MoE
+from .mono.gfx1250 import keep_expert_layout
 
 
 class Block(nn.Module):
@@ -330,6 +331,7 @@ class DeepseekV41ForCausalLM(nn.Module):
             )
             for spec in self.topology
         )
+        keep_expert_layout(self.layers)
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.head = ParallelHead(config.vocab_size, config.hidden_size)
         self.window_rope = RotaryEmbedding(

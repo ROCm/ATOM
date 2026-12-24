@@ -39,6 +39,15 @@ ROUTED = {
 }
 
 
+def _is_iod_placed(weight: torch.Tensor) -> bool:
+    """Whether aiter re-laid ``weight`` IOD-local at load: same shape and dtype, another layout."""
+    try:
+        from aiter.ops.flydsl.iod_locality import is_placed
+    except ImportError:  # an aiter without the placement
+        return False
+    return is_placed(weight)
+
+
 def routed_experts(experts) -> dict[str, torch.Tensor]:
     """A MoE layer's routed experts (its ``FusedMoE``) as the kernel reads them, refused unless in that layout."""
     method = experts.quant_method
@@ -49,6 +58,10 @@ def routed_experts(experts) -> dict[str, torch.Tensor]:
     ):
         raise MonoUnsupported(
             "single-launch step: routed experts not in the FlyDSL fused_moe GUGU layout"
+        )
+    if _is_iod_placed(experts.w13_weight) or _is_iod_placed(experts.w2_weight):
+        raise MonoUnsupported(
+            "single-launch step: routed experts IOD-placed, a layout its kernel does not read"
         )
     out = {}
     for key, (name, shape) in ROUTED.items():
