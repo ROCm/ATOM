@@ -445,8 +445,8 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
         if configured is None:
             count = envs.OFFLOAD_SLOT_STAGING_SLOTS
             if count is None:
-                # One for the load thread, which holds its row through the load fence,
-                # and one for what the next step brings meanwhile.
+                # One for a step's loads, held through the load fence, and one
+                # for a save or the next step's loads.
                 count = 2
         else:
             if isinstance(configured, bool) or not isinstance(configured, Integral):

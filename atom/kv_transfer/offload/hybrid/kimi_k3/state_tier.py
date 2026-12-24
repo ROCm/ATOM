@@ -69,8 +69,8 @@ class StateOffloadTier:
         #      and saves zero HBM.
         # Do not read this as an HBM lever; it is a lane-serialisation switch.
         self._staging_budget = threading.BoundedSemaphore(max(1, int(staging_lanes)))
-        # The load thread's fence waits (`_lane_clock`), under `_lock`: the
-        # seconds of those over, and when the one in progress began.
+        # The one load thread's fence waits (`_lane_clock`), under `_lock`:
+        # the seconds of those over, and when the one in progress began.
         self._fence_waited_s = 0.0
         self._fence_since: float | None = None
         # Loads submitted and not yet reported by `get_finished`.

@@ -1322,11 +1322,13 @@ slot_staging_HBM = OFFLOAD_SLOT_STAGING_SLOTS * slot_bytes
 slot_bytes       = sum(r.unit_bytes for r in swa_block_regions)
 ```
 
-The default is two rows: a step's SLOT loads hold one from their dispatch until
-the last of them lands, the [load fence](#load-fence) included, and the other
-serves the saves and the next step's loads meanwhile. More rows let more save
-snapshots coexist, but memory grows linearly with the full request-state slot
-(26 MiB a row per rank on V4-Pro). If no row is free, save still stores PAGE but
+The default is two rows: one step's SLOT loads, which hold theirs from dispatch
+until the last of them lands, the [load fence](#load-fence) included, plus one
+other holder -- a save, or the next step's loads. They still run out when a step
+brings SLOT loads and saves, or several saves, or when a load outlasts the next
+step. More rows let more save snapshots coexist, but memory grows linearly with
+the full request-state slot (26 MiB a row per rank on V4-Pro), and the rows are
+not held back from the KV budget. If no row is free, save still stores PAGE but
 does not commit that SLOT boundary; load fails before touching PAGE and
 recomputes.
 

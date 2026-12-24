@@ -8028,7 +8028,7 @@ class TestStateLoadsAndStoresRunInSeparateLanes:
     ):
         """The load ahead waits on its fence from 0 to 200 ms and then fetches
         for 80 ms, or its wait raises at 200 ms. The next one, submitted at
-        150 ms, waited 80 ms for its lane, or none at all."""
+        100 ms, waited 80 ms for its lane, or none at all."""
         now = [0.0]
         monkeypatch.setattr(state_tier, "monotonic", lambda: now[0])
         codec = self._BlockingCodec()
@@ -8053,7 +8053,7 @@ class TestStateLoadsAndStoresRunInSeparateLanes:
             with caplog.at_level(logging.WARNING):
                 tier.submit_load("r1", 77, 0, SimpleNamespace(synchronize=synchronize))
                 assert waiting.wait(timeout=30)
-                now[0] = 0.150
+                now[0] = 0.100
                 tier.submit_load("r2", 78, 1, _COPY_DONE)
                 now[0] = 0.200
                 forward_done.set()

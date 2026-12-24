@@ -178,10 +178,11 @@ def wait_save_fence(event) -> None:
 
 
 def record_load_fence() -> torch.cuda.Event | None:
-    """The fence of a step's loads -- the event a save records, for what it is
-    behind -- or None when it cannot be recorded: each load then fails at its
-    wait, on its own thread, and reports as any failed load does, while the
-    step's other transfers go out."""
+    """An event behind every forward enqueued so far, shared by a step's loads.
+
+    None when it cannot be recorded: each load then fails at its wait, on its
+    own thread, as any failed load does, and the step's saves still go out.
+    """
     try:
         return record_save_fence()
     except Exception:

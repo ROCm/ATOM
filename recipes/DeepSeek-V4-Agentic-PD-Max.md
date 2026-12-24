@@ -526,8 +526,10 @@ to this native-state MP configuration.
 
 ## The offload settings that matter
 
-Both default to values this workload cannot live with, and neither is set by the
-reference scripts. They are the two knobs that moved the needle most.
+This workload cannot live with the default `max_pending_saves`, nor with the one
+staging row that was the default when it was measured (two rows were not
+measured), and neither is set by the reference scripts. They are the two knobs
+that moved the needle most.
 
 ### `slot_sidecar_staging_slots` — default 2, use 4
 
@@ -566,7 +568,7 @@ build before tuning this knob upward.
 
 ### What they bought, at c=256
 
-| | defaults (1 / 2) | tuned (4 / 8) |
+| | defaults then (1 / 2) | tuned (4 / 8) |
 |---|---|---|
 | tok/s/chip | 21,599 | **30,686** (+42%) |
 | TTFT p90 | 192.8 s | **36.0 s** (−81%) |
