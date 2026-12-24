@@ -3,6 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Full-layer eager text backbone. Checkpoint I/O and request preparation live outside."""
 
+import os
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import ClassVar
@@ -13,7 +14,11 @@ from torch import nn
 
 from atom.config import get_current_atom_config
 from atom.model_loader.weight_names import WeightsMapper
-from atom.model_ops.deepseek_v41.mhc import SinglePassHCState
+from atom.model_ops.deepseek_v41.mhc import (
+    SinglePassHCState,
+    mhc_post_supported,
+    post_reduce_supported,
+)
 from atom.model_ops.deepseek_v41.mhc_pre_delayed import (
     fuse_quant_supported,
     pack_mhc_fn,
@@ -33,7 +38,21 @@ from atom.models.deepseek_v4 import (
     make_v4_quant_config,
 )
 from atom.utils import envs
-from atom.utils.forward_context import get_forward_context
+from atom.utils.forward_context import get_forward_context, pass_scheduled_tokens_gpu
+
+try:
+    from aiter.ops.dsv41_moe_pre_mono import try_moe_pre_mono
+except ImportError:
+    try_moe_pre_mono = None
+
+try:
+    from aiter.ops.flydsl.kernels.mega_moe_gfx1250.stages.combine_fused import (
+        arm_combine_mhc_epilogue,
+        clear_combine_mhc_epilogue,
+    )
+except ImportError:
+    arm_combine_mhc_epilogue = None
+    clear_combine_mhc_epilogue = None
 
 from .attention import Attention
 from .config import build_attention_topology
@@ -227,8 +246,233 @@ class Block(nn.Module):
             residual, pre, post, comb = queries.take(residual, pre, post, comb)
         return self.ffn_forward(output, residual, pre, post, comb)
 
+    def _ffn_forward_tensors(self, output, residual, pre, post, comb):
+        hc_packed = getattr(self, "hc_ffn_fn_packed", None)
+        elig_fn = getattr(self.ffn, "_decode_mono_eligible", None)
+        if (
+            try_moe_pre_mono is not None
+            and hc_packed is not None
+            and elig_fn is not None
+            and elig_fn()
+        ):
+            *_, hc_mult, hidden = residual.shape
+            rows = residual.numel() // (hc_mult * hidden)
+            r2_out = try_moe_pre_mono(
+                residual=residual,
+                pre_mix=pre,
+                sublayer_output=output,
+                post_mix=post,
+                combination=comb,
+                hc_fn_packed=hc_packed,
+                hc_scale=self.hc_ffn_scale,
+                hc_base=self.hc_ffn_base,
+                norm_weight=self.ffn_norm.weight,
+                **self.hc_options,
+                norm_eps=self.ffn_norm.eps,
+                gate_weight=self.ffn.gate.weight,
+                correction_bias=self.ffn.gate.e_score_correction_bias,
+                routed_scaling_factor=self.ffn.routed_scaling_factor,
+                topk=self.ffn.experts.top_k,
+                renormalize=bool(self.ffn.experts.renormalize),
+                scoring_func=self.ffn.experts.scoring_func,
+                num_fused_shared_experts=self.ffn.experts.num_fused_shared_experts,
+                num_valid_rows=pass_scheduled_tokens_gpu(rows),
+                layer_id=self.ffn.layer_id,
+            )
+            if r2_out is not None:
+                (
+                    new_residual,
+                    normed,
+                    quant_out,
+                    quant_scale,
+                    next_pre,
+                    post_out,
+                    comb_out,
+                    tw,
+                    ti,
+                ) = r2_out
+                sh = self.ffn.shared_experts
+                pass_mxfp8 = sh is not None and sh.reads_mxfp8_input()
+                ffn_out = self.ffn.forward_pre_routed(
+                    normed.reshape(-1, hidden),
+                    tw,
+                    ti,
+                    x_fp8=quant_out.reshape(-1, hidden) if pass_mxfp8 else None,
+                    x_scale=quant_scale.reshape(-1, hidden // 32) if pass_mxfp8 else None,
+                ).view_as(normed)
+                return new_residual, next_pre, ffn_out, post_out, comb_out
+        normed, new_residual, next_pre, post_out, comb_out = self.prepare_ffn(
+            output, residual, pre, post, comb
+        )
+        ffn_out = (
+            self.ffn(*normed) if isinstance(normed, tuple) else self.ffn(normed)
+        )
+        return new_residual, next_pre, ffn_out, post_out, comb_out
+
+    def _can_arm_combine_epilogue(self, x_bf16: torch.Tensor, residual: torch.Tensor, ep_mode: int) -> bool:
+        if arm_combine_mhc_epilogue is None:
+            return False
+        if getattr(self.ffn, "tp_size", 1) != 1:
+            return False
+        if ep_mode == 1 and os.environ.get("ATOM_DSV41_MONO", "0") == "1":
+            return False
+        supp = (
+            (
+                residual.is_cuda
+                and residual.is_contiguous()
+                and x_bf16.is_contiguous()
+                and mhc_post_supported(
+                    residual.shape[-1], residual.shape[-2], residual.dtype
+                )
+            )
+            if ep_mode == 1
+            else post_reduce_supported(x_bf16, residual)
+        )
+        return bool(supp)
+
+    def _ffn_forward_fused_epilogue(self, output, residual, pre, post, comb):
+        ep_mode = int(getattr(self, "_fuse_combine_ep_mode", 0))
+        expects_shared = getattr(self.ffn, "shared_experts", None) is not None
+        use_tensors_path = (
+            os.environ.get("ATOM_DSV41_MOE_PRE_MONO", "1") == "1"
+            and getattr(self, "hc_ffn_fn_packed", None) is not None
+        )
+        hc_packed = getattr(self, "hc_ffn_fn_packed", None)
+        elig_fn = getattr(self.ffn, "_decode_mono_eligible", None)
+        if (
+            use_tensors_path
+            and try_moe_pre_mono is not None
+            and hc_packed is not None
+            and elig_fn is not None
+            and elig_fn()
+        ):
+            *_, hc_mult, hidden = residual.shape
+            rows = residual.numel() // (hc_mult * hidden)
+            r2_out = try_moe_pre_mono(
+                residual=residual,
+                pre_mix=pre,
+                sublayer_output=output,
+                post_mix=post,
+                combination=comb,
+                hc_fn_packed=hc_packed,
+                hc_scale=self.hc_ffn_scale,
+                hc_base=self.hc_ffn_base,
+                norm_weight=self.ffn_norm.weight,
+                **self.hc_options,
+                norm_eps=self.ffn_norm.eps,
+                gate_weight=self.ffn.gate.weight,
+                correction_bias=self.ffn.gate.e_score_correction_bias,
+                routed_scaling_factor=self.ffn.routed_scaling_factor,
+                topk=self.ffn.experts.top_k,
+                renormalize=bool(self.ffn.experts.renormalize),
+                scoring_func=self.ffn.experts.scoring_func,
+                num_fused_shared_experts=self.ffn.experts.num_fused_shared_experts,
+                num_valid_rows=pass_scheduled_tokens_gpu(rows),
+                layer_id=self.ffn.layer_id,
+            )
+            if r2_out is not None:
+                (
+                    new_residual,
+                    normed,
+                    quant_out,
+                    quant_scale,
+                    next_pre,
+                    post_out,
+                    comb_out,
+                    tw,
+                    ti,
+                ) = r2_out
+                sh = self.ffn.shared_experts
+                pass_mxfp8 = sh is not None and sh.reads_mxfp8_input()
+                ep_out = None
+                slot = None
+                if self._can_arm_combine_epilogue(normed, new_residual, ep_mode):
+                    ep_out = (
+                        torch.empty_like(new_residual)
+                        if ep_mode == 1
+                        else torch.empty_like(normed)
+                    )
+                    slot = arm_combine_mhc_epilogue(
+                        ep_mode,
+                        ep_out,
+                        new_residual,
+                        post_out,
+                        comb_out,
+                        next_pre,
+                        expects_shared=expects_shared,
+                    )
+                try:
+                    ffn_out = self.ffn.forward_pre_routed(
+                        normed.reshape(-1, hidden),
+                        tw,
+                        ti,
+                        x_fp8=quant_out.reshape(-1, hidden) if pass_mxfp8 else None,
+                        x_scale=quant_scale.reshape(-1, hidden // 32) if pass_mxfp8 else None,
+                    ).view_as(normed)
+                finally:
+                    if clear_combine_mhc_epilogue is not None:
+                        clear_combine_mhc_epilogue(slot)
+                if slot is not None and slot.consumed:
+                    if ep_mode == 1:
+                        return SinglePassHCState(ep_out, next_pre)
+                    return SinglePassHCState(
+                        new_residual, next_pre, None, None, None, collapsed=ep_out
+                    )
+                return self.finish_ffn(ffn_out, new_residual, next_pre, post_out, comb_out)
+
+        normed, new_residual, next_pre, post_out, comb_out = self.prepare_ffn(
+            output, residual, pre, post, comb
+        )
+        normed_bf16 = normed[0] if isinstance(normed, tuple) else normed
+        ep_out = None
+        slot = None
+        if self._can_arm_combine_epilogue(normed_bf16, new_residual, ep_mode):
+            ep_out = (
+                torch.empty_like(new_residual)
+                if ep_mode == 1
+                else torch.empty_like(normed_bf16)
+            )
+            slot = arm_combine_mhc_epilogue(
+                ep_mode,
+                ep_out,
+                new_residual,
+                post_out,
+                comb_out,
+                next_pre,
+                expects_shared=expects_shared,
+            )
+        try:
+            ffn_out = (
+                self.ffn(*normed) if isinstance(normed, tuple) else self.ffn(normed)
+            )
+        finally:
+            if clear_combine_mhc_epilogue is not None:
+                clear_combine_mhc_epilogue(slot)
+        if slot is not None and slot.consumed:
+            if ep_mode == 1:
+                return SinglePassHCState(ep_out, next_pre)
+            return SinglePassHCState(
+                new_residual, next_pre, None, None, None, collapsed=ep_out
+            )
+        return self.finish_ffn(ffn_out, new_residual, next_pre, post_out, comb_out)
+
     def ffn_forward(self, output, residual, pre, post, comb):
         """The layer after its attention: ``output`` and the seam's state."""
+        if (
+            not torch.compiler.is_compiling()
+            and getattr(self, "_fuse_combine_ep_mode", 0) in (1, 2)
+            and os.environ.get("ATOM_COMBINE_MHC_EPILOGUE", "1") == "1"
+        ):
+            return self._ffn_forward_fused_epilogue(output, residual, pre, post, comb)
+        if (
+            not torch.compiler.is_compiling()
+            and getattr(self, "hc_ffn_fn_packed", None) is not None
+            and hasattr(self, "_ffn_forward_tensors")
+        ):
+            new_residual, next_pre, ffn_out, post_out, comb_out = (
+                self._ffn_forward_tensors(output, residual, pre, post, comb)
+            )
+            return self.finish_ffn(ffn_out, new_residual, next_pre, post_out, comb_out)
         normed, residual, pre, post, comb = self.prepare_ffn(
             output, residual, pre, post, comb
         )
@@ -330,6 +574,11 @@ class DeepseekV41ForCausalLM(nn.Module):
             )
             for spec in self.topology
         )
+        for idx in range(len(self.layers)):
+            if idx + 1 < len(self.layers) and self.layers[idx + 1].engram is not None:
+                self.layers[idx]._fuse_combine_ep_mode = 1
+        if len(self.layers) > 0:
+            self.layers[-1]._fuse_combine_ep_mode = 2
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.head = ParallelHead(config.vocab_size, config.hidden_size)
         self.window_rope = RotaryEmbedding(
@@ -401,12 +650,19 @@ class DeepseekV41ForCausalLM(nn.Module):
         )
 
     def begin_forward(self, hidden, engram_embeddings):
+        from atom.utils.region_graph import reset_unjoined_side_streams
+
+        reset_unjoined_side_streams()
         if isinstance(engram_embeddings, EngramStagedRows):
             engram_embeddings.stage()
 
     def end_forward(self, hidden, engram_embeddings):
+        from atom.utils.region_graph import drain_unjoined_side_streams
+
         if isinstance(engram_embeddings, EngramStagedRows):
             engram_embeddings.join()
+        if self.alt_stream is not None:
+            drain_unjoined_side_streams(torch.cuda.current_stream(hidden.device))
 
     def forward_hidden(
         self,

@@ -63,6 +63,11 @@ from atom.kv_transfer.disaggregation import (
 from atom.kv_transfer.disaggregation.factory import warn_unsized_state_transfer_slots
 from atom.metrics.gpu import GPUForwardMetrics, record_gpu_forward
 from atom.model_engine.capabilities import dp_lockstep, forward_dp_size
+from atom.model_engine.dep4 import (
+    dep4_enabled,
+    dep4_runner_enabled,
+    dep4_target_forward,
+)
 from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.kv_cache_binding import kv_cache_bindings
@@ -130,6 +135,7 @@ from atom.model_loader.weight_cache.client import (
 )
 from atom.model_loader.weight_cache.export import post_load_refusal, run_post_load_hooks
 from atom.model_loader.weight_utils import params_on_meta
+from atom.model_ops import compact_tp4
 from atom.model_ops.attentions.pool_layout.entry_arena import plan_regions
 from atom.model_ops.attentions.pool_layout.sub_pool_spec import (
     InsufficientPoolBudget,
@@ -1019,6 +1025,10 @@ class ModelRunner:
     # past the target's launch (`prepare_model`).
     verify_head: VerifyHead | None = None
     spec_status_deferred = False
+    _step_override = None
+    _dep4_phase2 = False
+    _c16_decode = False
+    _compact_tp4 = False
     # Last PP stage under the IPC boundary: return before the sampled ids
     # reach the host, once the stage loop asks (`set_pp_async_out`).
     _pp_last_async_out = False
@@ -1230,6 +1240,9 @@ class ModelRunner:
                 "registered provider); sequences would get no slot "
                 "(silent corruption)."
             )
+        self._dep4_phase2 = self._dep4_supported()
+        if self._dep4_phase2:
+            self.model._dep4_phase2 = True
         if config.enable_tbo:
             dp_gather_scatter = (
                 config.enable_dp_attention and not config.enable_expert_parallel
@@ -1238,6 +1251,9 @@ class ModelRunner:
                 self.model,
                 attn_metadata_builder=self.attn_metadata_builder,
                 dp_gather_scatter=dp_gather_scatter,
+                worker_forward_selector=(
+                    dep4_target_forward if self._dep4_phase2 else None
+                ),
             )
             logger.info("TBO enabled: model wrapped with UBatchWrapper")
         if sp_is_enabled():
@@ -1248,7 +1264,8 @@ class ModelRunner:
         self.pp_aux_relay = PPAuxRelay.build(self.config, self.model)
         self._refuse_unrelayed_pp_taps(drafter)
         installer = mono_decode_installers.get(hf_config.architectures[0])
-        if installer is not None:
+        # The mono step tables assume padded expert strides, not compact TP4.
+        if installer is not None and not (self._compact_tp4 or self._dep4_phase2):
             self.model = resolve_obj_by_qualname(installer)(
                 self.model,
                 config,
@@ -1360,12 +1377,20 @@ class ModelRunner:
         construct on the meta device and import weights via IPC instead.
         """
         # A weight cache daemon's weights, if it can give them.
-        model = load_from_cache(config, model_class, device, rank=self.rank)
-        if model is not None:
-            return model
+        if not compact_tp4.compact_requested(config):
+            model = load_from_cache(config, model_class, device, rank=self.rank)
+            if model is not None:
+                return model
         model = build_model(config, model_class, device)
+        prepare_decode = compact_tp4.configure_target(self, model, config)
         load_start = time.perf_counter()
         loaded = load_weights(model, config)
+        self._compact_tp4 = (
+            compact_tp4.compact_requested(config)
+            and config.hf_config.architectures[0] == "DeepseekV41ForCausalLM"
+            and compact_tp4.compact_loaded(model)
+        )
+        self._c16_decode = prepare_decode and compact_tp4.enable_decode(model, config)
         # Here, not in load_weights: the weight-cache daemon loads through that
         # too, and what a hook does there (GPU state, module globals) would be
         # exported to clients, which run the hooks themselves on a cache hit.
@@ -1448,6 +1473,14 @@ class ModelRunner:
                 f"tokens/rank: sharded/replicated): {points}; {verdict} "
                 f"({elapsed_ms:.0f} ms)"
             )
+        try:
+            from aiter.ops.flydsl.kernels.dp_logits_peer_exchange_gfx1250 import (
+                reset_dp_logits_peer_exchange_stats,
+            )
+
+            reset_dp_logits_peer_exchange_stats()
+        except ImportError:
+            pass
 
     def _kv_budget_extra_reserve(self, total_bytes: int) -> int:
         """Extra GPU bytes to hold back from the KV cache budget beyond the
@@ -1909,6 +1942,13 @@ class ModelRunner:
                     decode_bs,
                     width,
                 )
+        if getattr(self.config, "enforce_eager", False) and os.getenv("AITER_PREFILL_IOD") == "1":
+            try:
+                from aiter.ops.gemm_iod_prefill import seal_prefill_iod
+
+                seal_prefill_iod(True, index=self.device.index)
+            except ImportError:
+                pass
         torch.cuda.empty_cache()
         logger.info(
             f"{self.label}: warmup_model {time.time() - start_time:.2f} seconds with {num_seqs} reqs {total_tokens_num} tokens"
@@ -2627,6 +2667,73 @@ class ModelRunner:
         # Physical clamp: never exceed what's actually free on the GPU.
         # Subclasses may reserve extra headroom (override point).
         extra_reserve = self._kv_budget_extra_reserve(total)
+        # Placement banks are built on capture warmup, after KV sizing. Charge
+        # exactly one layout against both limits before ranks agree on capacity.
+        layout_reserve = 0
+        if getattr(self, "_c16_decode", False) and not config.enforce_eager:
+            from aiter.ops.flydsl import c16_phase2
+
+            layout_reserve = getattr(c16_phase2, "RESERVE_BYTES", 118 << 30)
+        elif getattr(self, "_dep4_phase2", False) and not config.enforce_eager:
+            from aiter.ops.flydsl.dep4 import RESERVE_BYTES
+
+            try:
+                from aiter.ops.flydsl.dep4 import reserve_bytes as _dep4_reserve
+            except ImportError:
+                _dep4_reserve = None
+            if _dep4_reserve is not None:
+                spec_toks = (
+                    int(
+                        getattr(config.speculative_config, "num_speculative_tokens", 0)
+                        or 0
+                    )
+                    if getattr(config, "speculative_config", None) is not None
+                    else 0
+                )
+                max_rows = int(getattr(config, "max_num_seqs", 128) or 128) * (
+                    spec_toks + 1
+                )
+                n_layers = int(getattr(config.hf_config, "num_hidden_layers", 40) or 40)
+                draft_layers = (
+                    int(getattr(config.hf_config, "num_nextn_predict_layers", 0) or 0)
+                    if spec_toks > 0
+                    else 0
+                )
+                layout_reserve = _dep4_reserve(
+                    max_rows,
+                    n_layers + draft_layers,
+                    index_layers=max(1, (n_layers + 4) // 5),
+                )
+            else:
+                layout_reserve = RESERVE_BYTES
+        if (
+            os.getenv("AITER_PREFILL_IOD") == "1"
+            and not config.disagg_is_decode
+            and (getattr(config.hf_config, "architectures", None) or [""])[0]
+            == "DeepseekV41ForCausalLM"
+        ):
+            try:
+                from aiter.ops.flydsl.dep4 import partition_supported as _pf_part_ok
+                from aiter.ops.gemm_iod_prefill import (
+                    allocated_bytes as _pf_iod_allocated,
+                    is_sealed as _pf_iod_is_sealed,
+                    reserve_bytes as _pf_iod_reserve,
+                )
+
+                if not _pf_iod_is_sealed() and _pf_part_ok(self.device.index):
+                    tp_sz = int(getattr(config, "tensor_parallel_size", 1) or 1)
+                    n_layers = int(
+                        getattr(config.hf_config, "num_hidden_layers", 40) or 40
+                    )
+                    layout_reserve += max(
+                        0,
+                        _pf_iod_reserve(tp_sz, n_layers)
+                        - _pf_iod_allocated(self.device.index),
+                    )
+            except ImportError:
+                pass
+        extra_reserve += layout_reserve
+        free = max(0, free - layout_reserve)
         available_for_kv_budget -= extra_reserve
         # GPU buffers the KV connector allocates after the KV cache is sized.
         connector_bytes = KVConnectorFactory.kv_budget_reserve_bytes(config)
@@ -2688,8 +2795,14 @@ class ModelRunner:
                     if connector_bytes
                     else ""
                 )
+                layout_note = (
+                    f"after reserving {layout_reserve / (1 << 30):.2f}GiB for decode "
+                    if layout_reserve
+                    else ""
+                )
                 fix_msg = (
                     f" Only {free / (1 << 30):.2f}GB is physically free on the GPU "
+                    f"{layout_note}"
                     f"({connector_note}other processes may be holding memory); "
                     f"raising --gpu-memory-utilization will NOT help. Free GPU memory "
                     f"or reduce --max-num-seqs (currently {config.max_num_seqs})."
@@ -3547,6 +3660,21 @@ class ModelRunner:
         # prepare_input_ids sizes the buffer, and because one call site is the
         # only way the step is guaranteed a single cross-DP collective.
         dp_size = forward_dp_size(self.config)
+        lossless = (
+            getattr(self.drafter, "lossless", None)
+            if hasattr(self, "drafter")
+            else None
+        )
+        local_draws_q = (
+            lossless.staging.will_draw_q(
+                batch,
+                batch.total_seqs_num,
+                drafts_verifiable=not batch.is_dummy_run
+                and not self._is_pure_middle_chunk(batch),
+            )
+            if lossless is not None
+            else False
+        )
         forward_mode = ForwardMode.decide(
             batch=batch,
             dp_size=dp_size,
@@ -3564,6 +3692,7 @@ class ModelRunner:
             graph_shapes=self._producer_graph_shapes(),
             tbo_decode=self.config.enable_tbo_decode,
             tbo_decode_graphs=self.tbo_decode_graphs,
+            local_draws_q=local_draws_q,
         )
         forward_mode = self._cut_ubatches(forward_mode, batch)
         # The step's DP sync, identical on every rank, for readers after the
@@ -3818,6 +3947,24 @@ class ModelRunner:
             ids[scheduled:].zero_()
         return ids, positions
 
+    def _dep4_supported(self) -> bool:
+        # Select the same runner and reload policy even when only some local
+        # partitions support placement. Never short-circuit an agreement.
+        if not dep4_enabled(self.config):
+            return False
+        supported = dep4_runner_enabled(self.config, self.device)
+        if torch.distributed.is_initialized():
+            for group in (get_tp_group(), get_dp_group(), get_pcp_group()):
+                if group.world_size > 1:
+                    supported = group_agree(supported, group.cpu_group)
+        return supported
+
+    def _target_forward(self, context, ubatch_slices):
+        # Split forwards select the call on behalf of the TBO workers instead.
+        if getattr(self, "_dep4_phase2", False) and ubatch_slices is None:
+            return dep4_target_forward(self.model, context)
+        return self.model
+
     @_profile_runner_stage
     @record_gpu_forward
     def run_model(
@@ -3898,16 +4045,22 @@ class ModelRunner:
         # serves the step it ran target, sampling, verify and drafts: no hidden
         # states, and postprocess reads its outputs. (A TR_HYBRID step replays
         # its token graph.)
+        step_override = getattr(self, "_step_override", None)
         if (
-            self._step_override is not None
+            step_override is not None
             and not is_prefill
+            and batch is not None
             and not batch.is_dummy_run
             and not self._tr_hybrid_active()
         ):
             with record_function(label):
-                self._served = self._step_override(input_ids, context.running_bs, batch)
+                self._served = step_override(input_ids, context.running_bs, batch)
             if self._served is not None:
                 return None
+
+        target = self.model
+        if getattr(self, "_dep4_phase2", False):
+            target = self._target_forward(context, forward_context.ubatch_slices)
 
         if not forward_mode.use_cudagraph:
             # prefill, or a decode no request graph serves (enforce_eager / DP
@@ -3992,16 +4145,16 @@ class ModelRunner:
                 # Time only the chunk computation between PP receive and send.
                 chunk_sample = self._dynamic_chunking.start_sample(batch)
                 if pp_enabled:
-                    model_output = self.model(
+                    model_output = target(
                         input_ids,
                         positions,
                         intermediate_tensors=intermediate_tensors,
                         inputs_embeds=inputs_embeds,
                     )
                 elif inputs_embeds is None:
-                    model_output = self.model(input_ids, positions)
+                    model_output = target(input_ids, positions)
                 else:
-                    model_output = self.model(
+                    model_output = target(
                         input_ids, positions, inputs_embeds=inputs_embeds
                     )
                 self._dynamic_chunking.finish_sample(chunk_sample)
@@ -4066,7 +4219,7 @@ class ModelRunner:
                     # Replays its token graph when the step settled on one
                     # (`ForwardContext.tr_graph`).
                     _ids, _pos = self._padded_inputs(forward_mode)
-                    model_output = self.model(_ids, _pos)
+                    model_output = target(_ids, _pos)
                     # model_output is always a plain Tensor; drafter aux capture
                     # (if any) already wrote its own buffers inside the forward.
                     return model_output[:running_tokens]
@@ -5321,6 +5474,39 @@ class ModelRunner:
         # Sleep/wake can leave the previous ladder behind. This empty store
         # cannot replay it; publish the new ladder only after recording.
         self.capture_sizes_np = np.asarray([0], dtype=np.int32)
+        if (
+            (getattr(self.config.hf_config, "architectures", None) or [""])[0]
+            == "DeepseekV41ForCausalLM"
+            and not getattr(self.model, "_c16_decode", False)
+        ):
+            spec_toks = (
+                int(
+                    getattr(
+                        self.config.speculative_config, "num_speculative_tokens", 0
+                    )
+                    or 0
+                )
+                if getattr(self.config, "speculative_config", None) is not None
+                else 0
+            )
+            max_rows = int(getattr(self.config, "max_num_seqs", 128) or 128) * max(
+                1, spec_toks + 1
+            )
+            try:
+                from aiter.ops.dsv41_moe_pre_mono import prepare_moe_pre_mono
+            except ImportError:
+                prepare_moe_pre_mono = None
+            if prepare_moe_pre_mono is not None:
+                prepare_moe_pre_mono(self.device, max_rows=max_rows)
+            if not tr_hybrid:
+                try:
+                    from aiter.ops.dsv41_attn_mono import prepare_attn_mono
+                except ModuleNotFoundError as _attn_mono_exc:
+                    if _attn_mono_exc.name != "aiter.ops.dsv41_attn_mono":
+                        raise
+                    prepare_attn_mono = None
+                if prepare_attn_mono is not None:
+                    prepare_attn_mono(self.device, max_rows=max_rows)
         self.tbo_decode_graphs = self.config.enable_tbo_decode and not tr_hybrid
         if self.config.enable_tbo_decode and tr_hybrid and self.rank == 0:
             logger.warning(
@@ -5501,7 +5687,13 @@ class ModelRunner:
                             if self.use_mrope
                             else positions[:running_tokens]
                         )
-                        model_output = self.model(
+                        # Warm and record the same target call, excluding head and draft.
+                        target = (
+                            self._target_forward(context, ubatch_slices)
+                            if getattr(self, "_dep4_phase2", False)
+                            else self.model
+                        )
+                        model_output = target(
                             input_ids[:running_tokens], model_positions
                         )
                         outputs[:running_tokens] = model_output
@@ -5516,7 +5708,7 @@ class ModelRunner:
                             # its rows replays, whatever its requests.
                             fc = get_forward_context()
                             fc.tr_graph = "record"
-                            self.model(input_ids[:running_tokens], model_positions)
+                            target(input_ids[:running_tokens], model_positions)
                             fc.tr_graph = None
                             if prof is not None:
                                 # Drain before closing the window so this bs's
@@ -5535,8 +5727,10 @@ class ModelRunner:
                         ):
                             # The drafter's aux capture hook runs inside the
                             # forward and writes its own buffers (in-graph).
-                            def full_forward(n=running_tokens, pos=model_positions):
-                                outputs[:n] = self.model(input_ids[:n], pos)
+                            def full_forward(
+                                n=running_tokens, pos=model_positions, run=target
+                            ):
+                                outputs[:n] = run(input_ids[:n], pos)
 
                             self.h2d_owner.check_sealed()
                             self.req_graph.record(
@@ -5616,6 +5810,48 @@ class ModelRunner:
 
             check_dcp_mailbox_launches()
 
+        if getattr(self, "_dep4_phase2", False):
+            try:
+                from aiter.ops.flydsl.dep4 import finish_capture as _dep4_finish
+            except ImportError:
+                _dep4_finish = None
+            if _dep4_finish is not None:
+                _dep4_finish(self.device.index, self.rank)
+        else:
+            try:
+                from aiter.ops.gemm_iod_prefill import (
+                    seal_prefill_iod,
+                    stats as _pf_iod_stats,
+                )
+
+                seal_prefill_iod(True, index=self.device.index)
+                if self.rank == 0:
+                    st = _pf_iod_stats(self.device.index)
+                    if st.get("placed_weights", 0) > 0:
+                        logger.warning("[prefill_iod] capture summary: %s", st)
+            except ImportError:
+                pass
+
+        try:
+            from aiter.ops.dsv41_moe_pre_mono import finish_capture as _moe_mono_finish
+        except ImportError:
+            _moe_mono_finish = None
+        if _moe_mono_finish is not None:
+            _mstats = _moe_mono_finish(self.device.index, self.rank)
+            if self.rank == 0 and _mstats.get("prepared_devices"):
+                logger.info("dsv41 moe_pre_mono capture stats: %s", _mstats)
+
+        try:
+            from aiter.ops.dsv41_attn_mono import finish_capture as _attn_mono_finish
+        except ModuleNotFoundError as _attn_mono_exc:
+            if _attn_mono_exc.name != "aiter.ops.dsv41_attn_mono":
+                raise
+            _attn_mono_finish = None
+        if _attn_mono_finish is not None:
+            _astats = _attn_mono_finish(self.device.index, self.rank)
+            if self.rank == 0 and _astats.get("prepared_devices"):
+                logger.info("dsv41 attn_mono capture stats: %s", _astats)
+
         # How much GPU memory the CUDA graph capture consumed (pool = reserved
         # delta; the allocated delta is what the graphs pin live).
         _pool_bytes = max(torch.cuda.memory_reserved() - _rsv_before_capture, 0)
@@ -5632,7 +5868,7 @@ class ModelRunner:
         # A model that serves whole decode steps through a step override (e.g. the gfx1250
         # single-launch step) prepares its launches here, once, outside any graph capture
         # and after the graphs' memory is counted: what it allocates is not theirs.
-        if self._step_override is not None and startup_batch is not None:
+        if getattr(self, "_step_override", None) is not None and startup_batch is not None:
             startup_md, startup_tokens = startup_batch
             self.model.startup(input_ids[:startup_tokens], startup_md)
 
@@ -6163,6 +6399,8 @@ class RapidServeModelRunner(ModelRunner):
         logger.info(
             f"ModelRunner rank {self.rank}: weight IPC import complete — own weights freed"
         )
+        if not leftover:
+            self._calibrate_dp_lm_heads()
         return True
 
     def export_kv_cache_ipc_handle(self) -> list[str] | None:

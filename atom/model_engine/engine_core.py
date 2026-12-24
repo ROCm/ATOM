@@ -23,6 +23,7 @@ from atom.kv_transfer.engine_step_hooks import kv_transfer_step_hooks
 from atom.metrics.scheduler import SchedulerMetrics
 from atom.model_engine.async_proc import AsyncIOProcManager
 from atom.model_engine.capabilities import dp_lockstep, forward_dp_size
+from atom.model_engine.dep4 import dep4_fast_host
 from atom.model_engine.disagg_types import BlockAssignment, DisaggMsgType, PrefillDone
 from atom.model_engine.dp_sync_gate import MAX_DP_SYNC_INTERVAL, DPSyncGate
 from atom.model_engine.dynamic_chunking import (
@@ -382,7 +383,16 @@ class EngineCore:
             or self.scheduler is None
         ):
             return
-        from atom.model_engine.prefill_delayer import PrefillDelayer
+        from atom.model_engine.prefill_delayer import (
+            PrefillDelayer,
+            admit_policy_from_env,
+        )
+
+        admit_policy = config.prefill_admit_policy
+        if admit_policy != "adaptive":
+            env_policy = admit_policy_from_env()
+            if env_policy:
+                admit_policy = env_policy
 
         self.scheduler.set_prefill_delayer(
             PrefillDelayer(
@@ -400,7 +410,7 @@ class EngineCore:
                 prefill_ramp=envs.ATOM_PREFILL_INITIAL_RAMP,
                 exchange_prefill_costs=self.scheduler.cost_balance,
                 cost_gate=envs.ATOM_PREFILL_DELAYER_COST_GATE,
-                admit_policy=config.prefill_admit_policy,
+                admit_policy=admit_policy,
             )
         )
 
@@ -1334,6 +1344,11 @@ class DPEngineCoreProc(EngineCore):
         # self.dp_group = config.parallel_config.stateless_init_dp_group()
         super().__init__(config, input_address, output_address)
         self._shutting_down = False
+        if dep4_fast_host():
+            # Private to this core's serial busy loop. The NumPy view shares
+            # CPU storage; all_reduce is blocking and returns no live aliases.
+            flags = torch.empty(8, dtype=torch.int64, device="cpu")
+            self._dp_vote = flags, flags.numpy()
 
         self._init_prefill_delayer(config, self.dp_group)
         # `share_cache` routing reads each rank's own prefill backlog.
@@ -1671,24 +1686,67 @@ class DPEngineCoreProc(EngineCore):
         slot = self._dp_slot
         dp_id = slot[0] if slot else 0
         ready_id = dp_id if (slot is not None and ready) else 0
+        expired_id = dp_id if slot and time.time() >= slot[2]["deadline"] else 0
+        flags = [
+            int(local_has_unfinished),
+            int(local_shutdown),
+            int(local_held),
+            int(local_hidden),
+            int(local_decoding),
+            ready_id,
+            -ready_id,
+            expired_id,
+        ]
         try:
-            state_tensor = torch.tensor(
-                [
-                    int(local_has_unfinished),
-                    int(local_shutdown),
-                    int(local_held),
-                    int(local_hidden),
-                    int(local_decoding),
-                    ready_id,
-                    -ready_id,
-                    dp_id if slot and time.time() >= slot[2]["deadline"] else 0,
-                ],
-                dtype=torch.int64,
-                device="cpu",
-            )
-            torch.distributed.all_reduce(
-                state_tensor, op=torch.distributed.ReduceOp.MAX, group=self.dp_group
-            )
+            from atom.utils import envs
+
+            reduced_vals = None
+            if envs.ATOM_SHM_DP_COLLECTIVES or envs.ATOM_DP_SYNC_BACKEND == "shm":
+                import numpy as np
+                from atom.distributed.shm_collectives import (
+                    REDUCE_MAX,
+                    get_shm_channel,
+                )
+
+                shm_ch = get_shm_channel(self.dp_group, "dp_engine_state")
+                if shm_ch is not None:
+                    buf = getattr(self, "_shm_state_np", None)
+                    if buf is None or buf.shape[0] != 8:
+                        buf = np.empty(8, dtype=np.int64)
+                        self._shm_state_np = buf
+                    buf[:] = flags
+                    shm_ch.all_reduce_i64_inplace(buf, 8, REDUCE_MAX)
+                    verify = envs.ATOM_DP_SYNC_VERIFY
+                    if verify > 0 and shm_ch.seq % verify == 0:
+                        ref_t = torch.tensor(flags, dtype=torch.int64, device="cpu")
+                        torch.distributed.all_reduce(
+                            ref_t,
+                            op=torch.distributed.ReduceOp.MAX,
+                            group=self.dp_group,
+                        )
+                        if ref_t.tolist() != buf.tolist():
+                            raise RuntimeError(
+                                f"_sync_dp_state shm mismatch: {buf.tolist()} vs {ref_t.tolist()}"
+                            )
+                    reduced_vals = buf.tolist()
+
+            if reduced_vals is None:
+                vote = getattr(self, "_dp_vote", None)
+                if vote is None:
+                    state_tensor = torch.tensor(
+                        flags, dtype=torch.int64, device="cpu"
+                    )
+                else:
+                    state_tensor, view = vote
+                    # Overwrite all eight slots, including any peer bits from MAX.
+                    view[:] = flags
+                torch.distributed.all_reduce(
+                    state_tensor,
+                    op=torch.distributed.ReduceOp.MAX,
+                    group=self.dp_group,
+                )
+                reduced_vals = state_tensor.tolist()
+
             # One decode for the flags and the dp_sync command.
             (
                 unfinished,
@@ -1699,7 +1757,7 @@ class DPEngineCoreProc(EngineCore):
                 head,
                 neg_head,
                 expired,
-            ) = state_tensor.tolist()
+            ) = reduced_vals
             self._dp_group_hidden_work = hidden == 1
             self.dp_group_decoding = decoding == 1
             due = False

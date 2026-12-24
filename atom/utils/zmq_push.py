@@ -24,12 +24,13 @@ class PushSender:
     which its owner arranges.
     """
 
-    def __init__(self, addr: str):
+    def __init__(self, addr: str, *, protocol: int = pickle.DEFAULT_PROTOCOL):
         self._ctx = zmq.Context(io_threads=1)
         self._socket = make_zmq_socket(self._ctx, addr, zmq.PUSH, linger=0)
+        self._protocol = protocol
 
     def send(self, obj) -> None:
-        self.send_bytes(pickle.dumps(obj))
+        self.send_bytes(pickle.dumps(obj, protocol=self._protocol))
 
     def send_bytes(self, data: bytes) -> None:
         self._socket.send(data, flags=zmq.NOBLOCK)

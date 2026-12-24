@@ -205,6 +205,13 @@ def reference(case, inputs):
 @pytest.mark.arch("gfx950")  # AITER's A8W4 backend
 def test_a8w4_matches_dequantized_attention(heads, decode, ratio, splits):
     case = make_case(heads, decode, ratio)
+    if heads == 16 and splits not in (None, 1):
+        from aiter.jit.utils.chip_info import get_gfx_runtime
+
+        if get_gfx_runtime() == "gfx1250":
+            with pytest.raises(ValueError, match="H16 asm supports S1 only"):
+                run_case(case, splits)
+            return
     output, inputs = run_case(case, splits)
     expected = reference(case, inputs)
     torch.testing.assert_close(output, expected, rtol=0.03, atol=0.02)

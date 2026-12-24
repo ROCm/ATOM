@@ -105,12 +105,66 @@ class DPSyncResult:
     # the graph-shape sync no longer needs its own separate all_reduce (halves
     # the per-step DP round-trips).
     max_seqlen_q_across_dp: int | None = None
+    # DP-OR of whether any rank's staged batch draws a lossless draft q — only
+    # set when ``max_seqlen_q`` was passed in (DSpark on). Lets every DP rank
+    # pick ``block_greedy`` vs ``block`` in lockstep with zero extra collectives.
+    any_rank_draws_q: bool | None = None
     # DP-MAX of the requests whose prompt a rank's prefill finishes this step.
     max_final_requests_across_dp: int = 0
 
     @property
     def any_rank_has_prefill(self) -> bool:
         return any(self.prefill_across_dp)
+
+
+def _gloo_all_gather(local: torch.Tensor, dp_size: int, dp_group) -> list:
+    gathered = [torch.empty_like(local) for _ in range(dp_size)]
+    torch.distributed.all_gather(gathered, local, group=dp_group)
+    return gathered
+
+
+# (n_fields, dp_size) -> (side stream, device src, device dst, pinned host dst)
+_DEVICE_SYNC_STATE: dict = {}
+_DEVICE_SYNC_CALLS = [0]
+# (n_fields, dp_size) -> (local_np [n_fields], sync_np [n_fields, dp_size])
+_SHM_SYNC_BUFS: dict[tuple[int, int], tuple[np.ndarray, np.ndarray]] = {}
+
+
+def _device_all_gather(local: torch.Tensor, dp_size: int, dp_group) -> torch.Tensor:
+    """`local` from every DP rank as a [dp_size, n] CPU tensor, over the DP
+    device group on a side stream, so it does not queue behind compute."""
+    from aiter.dist.parallel_state import get_dp_group
+
+    n = local.numel()
+    state = _DEVICE_SYNC_STATE.get((n, dp_size))
+    if state is None:
+        dev = torch.device("cuda", torch.cuda.current_device())
+        state = (
+            torch.cuda.Stream(device=dev),
+            torch.empty(n, dtype=torch.int32, device=dev),
+            torch.empty(dp_size * n, dtype=torch.int32, device=dev),
+            torch.empty(dp_size * n, dtype=torch.int32, device="cpu", pin_memory=True),
+        )
+        _DEVICE_SYNC_STATE[(n, dp_size)] = state
+    stream, src, dst, host = state
+    with torch.cuda.stream(stream):
+        src.copy_(local)
+        torch.distributed.all_gather_into_tensor(
+            dst, src, group=get_dp_group().device_group
+        )
+        host.copy_(dst, non_blocking=True)
+    stream.synchronize()
+    out = host.view(dp_size, n).clone()
+    verify = envs.ATOM_DP_SYNC_VERIFY
+    if verify > 0:
+        _DEVICE_SYNC_CALLS[0] += 1
+        if _DEVICE_SYNC_CALLS[0] % verify == 0:
+            ref = torch.stack(_gloo_all_gather(local, dp_size, dp_group))
+            if not torch.equal(ref, out):
+                raise RuntimeError(
+                    f"DP sync mismatch: device {out.tolist()} vs gloo {ref.tolist()}"
+                )
+    return out
 
 
 def sync_dp_metadata(
@@ -128,6 +182,7 @@ def sync_dp_metadata(
     local_can_split: bool = False,
     local_ub_tokens: tuple[int, int] = (0, 0),
     max_seqlen_q: int | None = None,
+    local_draws_q: bool = False,
 ) -> DPSyncResult:
     """Single packed DP all_gather over all per-rank scalars a decode/prefill
     step needs synchronized: DP token padding, the prefill fan-out, whether the
@@ -152,6 +207,7 @@ def sync_dp_metadata(
       row 7 : ub0_tokens               -> ub_tokens_across_dp[0]  [TBO prefill only]
       row 8 : ub1_tokens               -> ub_tokens_across_dp[1]  [TBO prefill only]
       row k+0 : max_seqlen_q           -> max_seqlen_q_across_dp (MAX)  [DSpark only]
+      row k+1 : local_draws_q (0/1)    -> any_rank_draws_q (OR)         [DSpark only]
 
     ``final_requests``: the requests whose prompt this rank's prefill
     finishes, for a model whose prefill runs some layers on those requests'
@@ -183,32 +239,80 @@ def sync_dp_metadata(
     """
     tbo_fields = 9 if tbo_on else 5
     dspark_on = max_seqlen_q is not None
-    n_fields = tbo_fields + (1 if dspark_on else 0)
-    local = torch.zeros(n_fields, dtype=torch.int32, device="cpu")
-    local[0] = scheduled_tokens
-    local[1] = scheduled_bs
-    local[2] = 1 if is_prefill else 0
-    local[3] = 1 if needs_eager else 0
-    local[4] = final_requests
-    if tbo_on:
-        local[5] = 1 if local_meets_min_tokens else 0
-        local[6] = 1 if local_can_split else 0
-        local[7] = local_ub_tokens[0]
-        local[8] = local_ub_tokens[1]
-    if dspark_on:
-        local[tbo_fields + 0] = max_seqlen_q
+    n_fields = tbo_fields + (2 if dspark_on else 0)
 
-    # A group of one is its own row, with nothing to exchange.
-    gathered = [local]
-    if dp_size > 1:
-        gathered = [
-            torch.empty(n_fields, dtype=torch.int32, device="cpu")
-            for _ in range(dp_size)
-        ]
-        torch.distributed.all_gather(gathered, local, group=dp_group)
-    sync = torch.stack(gathered, dim=1).numpy()  # [n_fields, dp_size]
+    shm_ch = None
+    if (
+        dp_size > 1
+        and envs.ATOM_DP_SYNC_BACKEND != "rccl"
+        and (envs.ATOM_SHM_DP_COLLECTIVES or envs.ATOM_DP_SYNC_BACKEND == "shm")
+    ):
+        from atom.distributed.shm_collectives import get_shm_channel
 
-    scheduled_tokens_per_dp_rank = sync[0]
+        shm_ch = get_shm_channel(dp_group, "dp_sync_metadata")
+
+    if shm_ch is not None:
+        bufs = _SHM_SYNC_BUFS.get((n_fields, dp_size))
+        if bufs is None:
+            bufs = (
+                np.empty(n_fields, dtype=np.int32),
+                np.empty((n_fields, dp_size), dtype=np.int32),
+            )
+            _SHM_SYNC_BUFS[(n_fields, dp_size)] = bufs
+        local_np, sync = bufs
+        local_np[0] = scheduled_tokens
+        local_np[1] = scheduled_bs
+        local_np[2] = 1 if is_prefill else 0
+        local_np[3] = 1 if needs_eager else 0
+        local_np[4] = final_requests
+        if tbo_on:
+            local_np[5] = 1 if local_meets_min_tokens else 0
+            local_np[6] = 1 if local_can_split else 0
+            local_np[7] = local_ub_tokens[0]
+            local_np[8] = local_ub_tokens[1]
+        if dspark_on:
+            local_np[tbo_fields + 0] = max_seqlen_q
+            local_np[tbo_fields + 1] = 1 if local_draws_q else 0
+        shm_ch.all_gather_i32_transposed(local_np, sync, n_fields)
+        verify = envs.ATOM_DP_SYNC_VERIFY
+        if verify > 0 and shm_ch.seq % verify == 0:
+            ref_local = torch.from_numpy(local_np.copy())
+            ref = torch.stack(
+                _gloo_all_gather(ref_local, dp_size, dp_group), dim=1
+            ).numpy()
+            if not np.array_equal(ref, sync):
+                raise RuntimeError(
+                    f"DP sync mismatch: shm {sync.tolist()} vs gloo {ref.tolist()}"
+                )
+        scheduled_tokens_per_dp_rank = sync[0].copy()
+    else:
+        local = torch.zeros(n_fields, dtype=torch.int32, device="cpu")
+        local[0] = scheduled_tokens
+        local[1] = scheduled_bs
+        local[2] = 1 if is_prefill else 0
+        local[3] = 1 if needs_eager else 0
+        local[4] = final_requests
+        if tbo_on:
+            local[5] = 1 if local_meets_min_tokens else 0
+            local[6] = 1 if local_can_split else 0
+            local[7] = local_ub_tokens[0]
+            local[8] = local_ub_tokens[1]
+        if dspark_on:
+            local[tbo_fields + 0] = max_seqlen_q
+            local[tbo_fields + 1] = 1 if local_draws_q else 0
+
+        # A group of one is its own row, with nothing to exchange.
+        gathered = [local]
+        if dp_size > 1:
+            if (
+                envs.ATOM_DP_SYNC_BACKEND == "rccl"
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                gathered = list(_device_all_gather(local, dp_size, dp_group).unbind(0))
+            else:
+                gathered = _gloo_all_gather(local, dp_size, dp_group)
+        sync = torch.stack(gathered, dim=1).numpy()  # [n_fields, dp_size]
+        scheduled_tokens_per_dp_rank = sync[0]
     np.copyto(running_tokens_per_dp_rank, scheduled_tokens_per_dp_rank)
     idle = scheduled_tokens_per_dp_rank == 0
     if idle.any() and not idle.all():
@@ -227,6 +331,8 @@ def sync_dp_metadata(
             if prefill:
                 _, can_split, ub0, ub1 = prefill_tbo_vote(running_tokens)
                 sync[6][idle], sync[7][idle], sync[8][idle] = can_split, ub0, ub1
+        if dspark_on:
+            sync[tbo_fields + 1][idle] = 0
     max_bs_across_dp = int(sync[1].max())
     any_rank_needs_eager = bool(sync[3].any())
     tbo_collective_active = False
@@ -244,8 +350,10 @@ def sync_dp_metadata(
             ub_tokens_across_dp = (tuple(sync[7].tolist()), tuple(sync[8].tolist()))
 
     max_seqlen_q_across_dp: int | None = None
+    any_rank_draws_q: bool | None = None
     if dspark_on:
         max_seqlen_q_across_dp = int(sync[tbo_fields + 0].max())
+        any_rank_draws_q = bool(sync[tbo_fields + 1].any())
 
     return DPSyncResult(
         scheduled_tokens_per_dp_rank=scheduled_tokens_per_dp_rank,
@@ -255,6 +363,7 @@ def sync_dp_metadata(
         tbo_collective_active=tbo_collective_active,
         ub_tokens_across_dp=ub_tokens_across_dp,
         max_seqlen_q_across_dp=max_seqlen_q_across_dp,
+        any_rank_draws_q=any_rank_draws_q,
         max_final_requests_across_dp=int(sync[4].max()),
     )
 

@@ -200,15 +200,14 @@ def test_the_draft_reads_the_targets_own_temperatures_and_filters(monkeypatch):
 
 @pytest.mark.parametrize(
     "lossless, dp, passes",
-    [(True, 1, 2), (True, 2, 1), (False, 1, 1)],
+    [(True, 1, 2), (True, 2, 2), (False, 1, 1)],
     ids=["armed", "armed-dp2", "flag-off"],
 )
-def test_an_armed_drafter_declares_a_greedy_block_only_without_dp(
+def test_an_armed_drafter_declares_a_greedy_block_with_and_without_dp(
     monkeypatch, lossless, dp, passes
 ):
-    """The greedy block is a second pass over the same backbone, not a term
-    of the graph key: replay is decided on the DP-agreed batch alone, and
-    which head a step needs is a per-rank fact."""
+    """The greedy block is declared whenever lossless is armed; under DP,
+    `sync_dp_metadata` OR-reduces `local_draws_q` so all ranks pick one pass."""
     model = FakeDraftModel()
     model.supports_block_graph = True
     prop = proposer(

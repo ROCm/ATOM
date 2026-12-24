@@ -1572,7 +1572,20 @@ def test_an_armed_drafter_declares_a_greedy_block_beside_the_sampled_one(
     _on_two_dp_ranks(p)
     p.lossless = _armed(True)
     p._build_draft_graphs()
-    assert p.draft_graphs == (p.block,) and p.block_greedy is None
+    assert p.draft_graphs == (p.block, p.block_greedy)
+    # Under DP, `_block_pass` follows `forward_mode.sync.any_rank_draws_q`
+    # (and falls back to `block` when `forward_mode` is absent).
+    fc_none = _stub_forward_context(scheduled_bs=8, target_bs=8)
+    monkeypatch.setattr("atom.spec_decode.dspark_proposer.get_forward_context", lambda: fc_none)
+    assert p._block_pass() is p.block
+    fc_none.context.forward_mode = types.SimpleNamespace(
+        sync=types.SimpleNamespace(any_rank_draws_q=False)
+    )
+    assert p._block_pass() is p.block_greedy
+    fc_none.context.forward_mode = types.SimpleNamespace(
+        sync=types.SimpleNamespace(any_rank_draws_q=True)
+    )
+    assert p._block_pass() is p.block
 
 
 @pytest.mark.parametrize("samples_q", [True, False])

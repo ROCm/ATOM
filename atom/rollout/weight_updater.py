@@ -14,6 +14,7 @@ from atom.model_loader.weight_names import (
     shared_expert_prefixes,
     shared_expert_slot_name,
 )
+from atom.model_ops import compact_tp4
 from atom.model_ops.fused_moe.expert_layout import zero_unpacked_expert_padding
 from atom.rollout.reload_policy import (
     FP8_REQUANTISERS,
@@ -1168,6 +1169,11 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                 raise WeightReloadRefused(
                     f"{self.label}: weights cannot be reloaded: {refusal}"
                 )
+            # All transports open the sync before writing the first bucket.
+            try:
+                compact_tp4.invalidate_weights(self.model)
+            except RuntimeError as exc:
+                raise WeightReloadRefused(str(exc)) from exc
             self._sync = WeightSyncRecord()
         return self._sync
 

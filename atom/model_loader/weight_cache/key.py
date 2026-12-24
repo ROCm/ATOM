@@ -103,6 +103,11 @@ _ENV_VARS = (
     # place DeepSeek-V4.1's decoder layers too (`eplb_layer_end`).
     "ATOM_EPLB_DECODER_LAYERS",
     "ATOM_EPLB_DECODE_STATS",
+    # gfx1250 MoE load-time IOD placement and compact TP4 layout.
+    "AITER_IOD_PLACE",
+    "AITER_MOE_LOC",
+    "ATOM_C16_COMPACT",
+    "ATOM_MONO_ENABLE",
 )
 
 _SMALL_FILE = 1 << 20

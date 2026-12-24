@@ -123,6 +123,7 @@ def sparse_attn_v41_paged_2src(
     *,
     pool_scale_dtype=torch.float8_e8m0fnu,
     num_kv_splits=None,
+    inverse_rope_out=None,
 ):
     """Sparse attention with MXFP8 queries: each token attends to its
     prefix rows of `pool` and its extend rows of `kv`.
@@ -136,11 +137,13 @@ def sparse_attn_v41_paged_2src(
       kv_indices_* / kv_indptr_*: int32 CSR row lists into each source.
       out:     optional `[T, H, D]` bf16 output.
       pool_scale_dtype: E8M0 for MXFP8 CSA, or E4M3 for NVFP4 CSA.
+      inverse_rope_out: optional (positions, cos, sin, values, scales); returns
+        None on a fused launch, otherwise the normal BF16 output.
       num_kv_splits: optional AITER split override; otherwise AITER chooses it.
     """
     values, scales = query
     dim = values.shape[-1]
-    return mla_sparse_prefill_v41(
+    args = (
         values,
         scales,
         *_split(pool, dim, pool_scale_dtype),
@@ -151,6 +154,26 @@ def sparse_attn_v41_paged_2src(
         kv_indptr_extend,
         attn_sink,
         softmax_scale,
+    )
+    if inverse_rope_out is not None and pool_scale_dtype == torch.float8_e4m3fn:
+        try:
+            from aiter.ops.mla_sparse_prefill import try_mla_v41_h16_inv_rope
+        except ImportError:
+            try_mla_v41_h16_inv_rope = None
+
+        positions, cos_cache, sin_cache, x_fp8, x_scale = inverse_rope_out
+        if try_mla_v41_h16_inv_rope is not None and try_mla_v41_h16_inv_rope(
+            *args,
+            positions=positions,
+            cos_cache=cos_cache,
+            sin_cache=sin_cache,
+            x_fp8=x_fp8,
+            x_scale=x_scale,
+            num_kv_splits=num_kv_splits,
+        ):
+            return None  # Both caller-owned buffers have been written.
+    return mla_sparse_prefill_v41(
+        *args,
         out=out,
         num_kv_splits=num_kv_splits,
     )

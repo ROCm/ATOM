@@ -308,6 +308,20 @@ def _ema(avg: float, sample: float) -> float:
 # --------------------------------------------------------------------------
 # --prefill-admit-policy values; Config and the CLI take them from here.
 PREFILL_ADMIT_POLICIES = ("interval", "adaptive")
+
+
+def admit_policy_from_env() -> str:
+    """Legacy image switch; the main CLI policy takes priority when adaptive."""
+    policy = os.environ.get("ATOM_PREFILL_ADMIT", "").strip().lower()
+    if policy in ("0", "off", "none", "interval"):
+        policy = ""
+    if policy in ("1", "eoq"):
+        policy = "adaptive"
+    if policy not in ("", "adaptive"):
+        raise ValueError(f"unknown ATOM_PREFILL_ADMIT={policy!r}")
+    return policy
+
+
 # fixed slots: W_eff, T0 (us), C (us), measured ranks, ranks with a backlog,
 # T_d (us); then dp_size one-hot slots of each rank's prefill tokens executed
 # on the previous tick
@@ -1056,11 +1070,45 @@ class PrefillDelayer:
             self._adapt_last_tokens = 0
         if self.cpu_group is not None:
             try:
-                torch.distributed.all_reduce(
-                    self._reduce_buf,
-                    op=torch.distributed.ReduceOp.SUM,
-                    group=self.cpu_group,
-                )
+                from atom.utils import envs
+
+                used_shm = False
+                if (
+                    envs.ATOM_SHM_DP_COLLECTIVES or envs.ATOM_DP_SYNC_BACKEND == "shm"
+                ) and len(self._reduce_np) <= 56:
+                    from atom.distributed.shm_collectives import (
+                        REDUCE_SUM,
+                        get_shm_channel,
+                    )
+
+                    shm_ch = get_shm_channel(self.cpu_group, "prefill_delayer")
+                    if shm_ch is not None:
+                        verify = envs.ATOM_DP_SYNC_VERIFY
+                        ref_buf = (
+                            self._reduce_buf.clone()
+                            if verify > 0 and (shm_ch.seq + 1) % verify == 0
+                            else None
+                        )
+                        shm_ch.all_reduce_i64_inplace(
+                            self._reduce_np, len(self._reduce_np), REDUCE_SUM
+                        )
+                        if ref_buf is not None:
+                            torch.distributed.all_reduce(
+                                ref_buf,
+                                op=torch.distributed.ReduceOp.SUM,
+                                group=self.cpu_group,
+                            )
+                            if not torch.equal(ref_buf, self._reduce_buf):
+                                raise AssertionError(
+                                    "PrefillDelayer shm SUM mismatch against Gloo"
+                                )
+                        used_shm = True
+                if not used_shm:
+                    torch.distributed.all_reduce(
+                        self._reduce_buf,
+                        op=torch.distributed.ReduceOp.SUM,
+                        group=self.cpu_group,
+                    )
             except RuntimeError:
                 logger.warning(
                     "PrefillDelayer all_reduce failed (peer down?); admitting "

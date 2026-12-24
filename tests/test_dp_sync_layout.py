@@ -201,6 +201,36 @@ def test_the_dspark_block_starts_after_the_tbo_block_in_both_widths(monkeypatch)
         assert r.max_seqlen_q_across_dp == 9, f"tbo_on={tbo_on}"
         alone = _sync(monkeypatch, peers=[], **_base(tbo_on=tbo_on, max_seqlen_q=3))
         assert alone.max_seqlen_q_across_dp == 3, f"tbo_on={tbo_on}"
+        assert alone.any_rank_draws_q is False, f"tbo_on={tbo_on}"
+
+
+def test_dspark_draws_q_or_reduces_from_its_own_row_after_max_seqlen_q(monkeypatch):
+    """`local_draws_q` sits right after `max_seqlen_q` (`head + 1`) and OR-reduces,
+    while an idle DP rank (`scheduled_tokens == 0`) never votes to draw q."""
+    for tbo_on in (False, True):
+        head = 9 if tbo_on else 5
+        # Peer drawing q turns `any_rank_draws_q` on without perturbing `max_seqlen_q`.
+        r = _sync(
+            monkeypatch,
+            peers=[_with(head + 1, 1)],
+            **_base(tbo_on=tbo_on, max_seqlen_q=6, local_draws_q=False),
+        )
+        assert r.max_seqlen_q_across_dp == 6
+        assert r.any_rank_draws_q is True
+
+        # Idle peer clears its vote even if its raw slot had 1.
+        def idle_with_stale_q(local):
+            peer = local.clone()
+            peer[0] = peer[1] = 0
+            peer[head + 1] = 1
+            return peer
+
+        r_idle = _sync(
+            monkeypatch,
+            peers=[idle_with_stale_q],
+            **_base(tbo_on=tbo_on, max_seqlen_q=6, local_draws_q=False),
+        )
+        assert r_idle.any_rank_draws_q is False
 
 
 def test_the_prefill_flags_come_back_per_rank_in_dp_order(monkeypatch):

@@ -33,6 +33,7 @@ from atom.model_loader.weight_iterator import (
 # Re-exported so the many `from atom.model_loader.loader import WeightsMapper`
 # call sites (models, vLLM/SGLang/RTP-LLM plugins) keep working.
 from atom.model_loader.weight_names import WeightsMapper, WeightsMapping  # noqa: F401
+from atom.model_ops import compact_tp4
 from atom.model_ops.base_config import QuantizeMethodBase
 from atom.model_ops.moe import FusedMoEMethodBase
 from atom.model_ops.topK import (
@@ -305,6 +306,8 @@ def load_model(
 
     `is_plugin_mode` is unused and kept for call-site compatibility.
     """
+
+    compact_tp4.invalidate_weights(model)
 
     def _fuse_shared_expert(
         shared_expert_prefix: str, routed_expert_prefix: str

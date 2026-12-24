@@ -104,6 +104,7 @@ from atom.model_ops.linear import (
     ReplicatedLinear,
     RowParallelLinear,
     fp8_group32_k_pad_align,
+    weight_is_stored_preshuffled,
 )
 from atom.model_ops.moe import FusedMoE
 from atom.model_ops.quant_v4 import act_quant_inplace
@@ -2936,6 +2937,127 @@ class Expert(nn.Module):
         self.use_fused_clamp_act_mul = shared_expert_fused_act_enabled(
             self.w2.input_size
         )
+        # Decided once here, from the configuration and the weight shape
+        # alone: forward runs inside torch.compile regions, which cannot trace
+        # the architecture query, and a compiled forward may be replayed for
+        # other row counts without re-checking guards, so neither forward
+        # branches on the row count (the op below does, at run time).
+        # Dynamic capability probe: when AITER lacks `gate_up_silu_mxfp8_32`,
+        # `_gate_up_silu_applies()` returns False and `Expert.forward` seamlessly
+        # uses `gate_up_proj + fused_clamp_act_mul` / `silu_and_mul_mxfp8_fuse`.
+        if self._gate_up_silu_applies():
+            self.prefix = prefix
+            get_current_atom_config().compilation_config.static_forward_context[
+                prefix
+            ] = self
+            self.forward = self._forward_gate_up_silu
+
+    def _gate_up_silu_applies(self) -> bool:
+        """Whether gate_up can run with the SwiGLU and the MXFP8 quant for w2
+        in its epilogue on gfx1250 when AITER provides `gate_up_silu_mxfp8_32`.
+        Probed dynamically via `try`/`getattr` so upstream AITER builds without
+        `gate_up_silu_mxfp8_32` fall back cleanly to `Expert.forward`."""
+        gate_up = self.gate_up_proj
+        if not (
+            get_gfx_runtime() == "gfx1250"
+            and not self.use_fused_clamp_act_mul
+            and self.swiglu_limit > 0
+            and gate_up.native_a8_group_rows == 32
+            and self.w2.native_a8_group_rows is not None
+            and weight_is_stored_preshuffled(
+                gate_up.quant_type, gate_up.weight.dtype, native_group_rows=32
+            )
+        ):
+            return False
+        try:
+            from aiter.ops import batched_gemm_op_a8w8 as _bg_op
+            from aiter.ops.flydsl import batched_gemm_a8w8_gfx1250 as _bg_fly
+        except ImportError:
+            return False
+        gate_up_silu_supported = getattr(_bg_fly, "gate_up_silu_supported", None)
+        gate_up_silu_kernel_for = getattr(_bg_fly, "gate_up_silu_kernel_for", None)
+        gate_up_silu_mxfp8_32 = getattr(_bg_op, "gate_up_silu_mxfp8_32", None)
+        if (
+            gate_up_silu_supported is None
+            or gate_up_silu_kernel_for is None
+            or gate_up_silu_mxfp8_32 is None
+            or getattr(torch.ops.aiter, "v4_shared_gate_up_silu_quant", None) is None
+        ):
+            return False
+        return bool(gate_up_silu_supported(*gate_up.weight.shape))
+
+    def gate_up_silu_quant(
+        self,
+        x: torch.Tensor,
+        *,
+        x_fp8: torch.Tensor | None = None,
+        x_scale: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Body of `torch.ops.aiter.v4_shared_gate_up_silu_quant`."""
+        from aiter.ops import batched_gemm_op_a8w8 as _bg_op
+        from aiter.ops.flydsl import batched_gemm_a8w8_gfx1250 as _bg_fly
+
+        from atom.model_ops.blockscale import quantize_fp8
+
+        gate_up_silu_kernel_for = getattr(_bg_fly, "gate_up_silu_kernel_for", None)
+        gate_up_silu_mxfp8_32 = getattr(_bg_op, "gate_up_silu_mxfp8_32", None)
+        weight = self.gate_up_proj.weight
+        m = x.shape[0]
+        n2, k = weight.shape
+        has_prequant = (
+            x_fp8 is not None
+            and x_scale is not None
+            and self.reads_mxfp8_input()
+            and x_fp8.shape == x.shape
+            and x_scale.shape == (m, k // 32)
+            and x_fp8.dtype == torch.float8_e4m3fn
+            and x_scale.dtype in (torch.float8_e8m0fnu, torch.uint8)
+            and x_fp8.device == x_scale.device == x.device
+            and x_fp8.is_contiguous()
+            and x_scale.is_contiguous()
+        )
+        if (
+            gate_up_silu_kernel_for is None
+            or gate_up_silu_mxfp8_32 is None
+            or gate_up_silu_kernel_for(m, n2, k) is None
+        ):
+            if has_prequant:
+                combined = self.gate_up_proj(x_fp8, x_scale=x_scale)
+            else:
+                combined = self.gate_up_proj(x)
+            out = torch.empty(
+                (m, combined.shape[-1] // 2), dtype=x.dtype, device=x.device
+            )
+            aiter_silu_and_mul(out, combined, self.swiglu_limit)
+            return quantize_fp8(out)
+        if not has_prequant:
+            x_fp8, x_scale = quantize_fp8(x)
+        return gate_up_silu_mxfp8_32(
+            x_fp8, weight, x_scale, self.gate_up_proj.weight_scale, self.swiglu_limit
+        )
+
+    def _forward_gate_up_silu(
+        self,
+        x: torch.Tensor,
+        weights: torch.Tensor | None = None,
+        x_fp8: torch.Tensor | None = None,
+        x_scale: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if weights is None and x.dim() == 2 and x.dtype == torch.bfloat16:
+            if (
+                x_fp8 is not None
+                and x_scale is not None
+                and not torch.compiler.is_compiling()
+            ):
+                act, act_scale = self.gate_up_silu_quant(
+                    x, x_fp8=x_fp8, x_scale=x_scale
+                )
+            else:
+                act, act_scale = torch.ops.aiter.v4_shared_gate_up_silu_quant(
+                    x, self.gate_up_proj.weight, self.prefix
+                )
+            return self.w2(act, x_scale=act_scale)
+        return Expert.forward(self, x, weights, x_fp8=x_fp8, x_scale=x_scale)
 
     def reads_mxfp8_input(self) -> bool:
         """Whether ``forward`` can take ``x``'s MXFP8 pair (``x_fp8`` /
@@ -3202,10 +3324,11 @@ class MoE(nn.Module):
         # `_shared_in_expert`. MTP / DSpark draft layers, numbered after the
         # backbone's (`MTPBlock(args.n_layers + i)`, V4.1's topology past
         # num_hidden_layers), keep theirs.
+        self._is_draft_layer = layer_id >= args.n_layers
         attach_mega_shared_expert(
             self.experts,
             self.shared_experts,
-            is_draft_layer=layer_id >= args.n_layers,
+            is_draft_layer=self._is_draft_layer,
             tp_size=self.tp_size,
             use_dual_stream=self._use_dual_stream,
         )
@@ -3463,13 +3586,31 @@ class MoE(nn.Module):
             # stream wait for it at the combine (one extra cross-stream wakeup
             # per layer). Same kernels on the same inputs; only capture order.
             router_logits = self.router_logits(x)
+            from atom.utils.region_graph import (
+                decode_token_graph_capturing,
+                note_unjoined_side_stream,
+            )
+
+            eventless_sh = (
+                os.environ.get("AITER_MEGA_EVENTLESS_SHARED", "0") == "1"
+                and decode_token_graph_capturing(
+                    is_draft_layer=bool(getattr(self, "_is_draft_layer", False))
+                )
+            )
             with torch.cuda.stream(self.alt_stream):
                 shared = self.shared_experts.forward(x)
-                shared_ready = torch.cuda.Event()
-                shared_ready.record(self.alt_stream)
+                shared_ready = None
+                if not eventless_sh:
+                    shared_ready = torch.cuda.Event()
+                    shared_ready.record(self.alt_stream)
+            if eventless_sh:
+                note_unjoined_side_stream(self.alt_stream)
             shared.record_stream(routed_stream)
             return self._routed_with_shared_in_combine(
-                x, shared, shared_ready, router_logits=router_logits
+                x,
+                shared,
+                self.alt_stream if eventless_sh else shared_ready,
+                router_logits=router_logits,
             )
         shared_produced = False
         shared_waited = False
@@ -4111,8 +4252,16 @@ class DeepseekV4Model(nn.Module):
             res_preshuffle=res_preshuffle,
         )
 
+        from atom.utils.region_graph import (
+            drain_unjoined_side_streams,
+            reset_unjoined_side_streams,
+        )
+
+        reset_unjoined_side_streams()
         for layer in self.layers:
             hc_state = layer(hc_state, positions)
+        if self.alt_stream is not None:
+            drain_unjoined_side_streams(torch.cuda.current_stream(h.device))
 
         last_layer = self.layers[-1]
         return last_layer.hc_post(

@@ -466,11 +466,34 @@ class TrackedBlockTableState(BlockTableState):
         self.busy_steps = 0
         return self._stage_tracked(count, group, whole=False)
 
-    def _stage_tracked(self, count, group, *, whole):
-        """A tracked stage into a packed group: a plan unless ``whole`` (entering
-        the tracking, a busy or small step) or the plan would cover more than
-        `PLAN_MAX_CHANGED_FRACTION` of the rows, else the whole prefix; either
-        way the rows sent are recorded as received once the publish succeeds."""
+    def stage_decode(self, count, group):
+        """Try a narrow prefix even on a busy, already tracked decode step.
+
+        Keep the ordinary entry/exit rules for untracked, small and direct
+        transfers. A new destination has no known zero tail until a full copy.
+        """
+        if (
+            self.gpu_tracked is not self.buffer.gpu
+            or self.gpu_tracked is None
+            or count <= self.plain_rows
+            or group.transport != "packed"
+            or self.changed_rows <= PLAN_MAX_CHANGED_FRACTION * count
+        ):
+            return self.stage(count, group)
+        # Keep exactly the ordinary busy/exit cadence, including the whole
+        # copy at exit. Only the payload of this publish may differ.
+        if self.busy_steps + 1 >= BUSY_STEPS_TO_LEAVE:
+            return self.stage(count, group)
+        self.changed_rows = self.small_stages = 0
+        self.busy_steps += 1
+        return self._stage_tracked(count, group, whole=False, narrow=True)
+
+    def _stage_tracked(self, count, group, *, whole, narrow=False):
+        """Record the transmitted rows only after successful publication.
+
+        Ordinary plans are bounded by changed row count. An explicitly narrow
+        busy decode plan must halve the table payload including the row map.
+        """
         dirty, key = self._dirty(count)
         self.stages += 1
         stage = self.stages
@@ -482,7 +505,11 @@ class TrackedBlockTableState(BlockTableState):
                 rows, width = self._row_plan(count, bounds)
                 if not len(rows):
                     dirty = False  # the destination already holds every row
-                elif len(rows) <= PLAN_MAX_CHANGED_FRACTION * count:
+                elif len(rows) <= PLAN_MAX_CHANGED_FRACTION * count or (
+                    narrow and 2 * len(rows) * (width + 1) <= count * self.cpu.shape[1]
+                ):
+                    # Include one int32 map entry per row. The normal busy-step
+                    # veto may only be lifted for at least 2x payload reduction.
                     plan = RowPlan(rows, width * self.cpu.itemsize)
             if dirty:
                 self._sending(gpu, count, bounds)

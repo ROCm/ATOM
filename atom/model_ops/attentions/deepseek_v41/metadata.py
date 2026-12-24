@@ -3,6 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Request spans shared by CSA2 paging, compression and Engram staging."""
 
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -14,7 +15,12 @@ import torch
 from atom.model_ops.attentions.token_layout.batch_ids import build_query_layout
 from atom.model_ops.attentions.token_layout.prefill import prefill_positions
 from atom.utils import CpuGpuBuffer
-from atom.utils.block_tables import block_table_state
+from atom.utils.block_tables import TrackedBlockTableState, block_table_state
+
+_NARROW_DECODE_TABLE = (
+    os.getenv("AITER_DEP4_PHASE2") == "1"
+    and os.getenv("ATOM_DEP4_NARROW_TABLE", "0") == "1"
+)
 
 
 class TileWorkspace(Protocol):
@@ -383,7 +389,15 @@ def prepare_batch_step(
             }
         )
         if "block_tables" in members:
-            tables.stage(running_bs, publication_group)
+            if (
+                _NARROW_DECODE_TABLE
+                and not is_prefill
+                and not buffer_prefix
+                and isinstance(tables, TrackedBlockTableState)
+            ):
+                tables.stage_decode(running_bs, publication_group)
+            else:
+                tables.stage(running_bs, publication_group)
         published = {
             name: member.destination[: required[name]]
             for name, member in members.items()

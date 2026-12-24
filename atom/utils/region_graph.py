@@ -49,13 +49,18 @@ from atom.utils.graph_holders import register_graph_holder
 __all__ = [
     "ReqGraph",
     "TokenGraph",
+    "can_capture_unjoined_side_stream",
+    "decode_token_graph_capturing",
+    "drain_unjoined_side_streams",
     "eager_region",
     "forks",
     "graph_pool",
     "join_stream",
+    "note_unjoined_side_stream",
     "on_scheduled_rows",
     "prefill_token_graph_capture",
     "release_eager_cache",
+    "reset_unjoined_side_streams",
     "retain_eager_cache",
     "scheduled_rows",
     "takes_region",
@@ -159,12 +164,29 @@ class _Recorder:
         # Side stream -> the inputs and results of regions issued on it and not
         # joined yet. Held so no segment recorded meanwhile reuses that memory.
         self._pending: dict[torch.cuda.Stream, list] = {}
+        # Side streams forked inside the current graph segment via in-memory
+        # GL2 flags rather than per-layer cudaEventWait; joined once before
+        # capture_end() so no segment ever leaves a forked stream dangling.
+        self._unjoined_side_streams: list[torch.cuda.Stream] = []
+
+    def note_side_stream(self, stream: torch.cuda.Stream | None) -> None:
+        if stream is not None and stream not in self._unjoined_side_streams:
+            self._unjoined_side_streams.append(stream)
+
+    def _drain_unjoined_side_streams(self) -> None:
+        if not self._unjoined_side_streams:
+            return
+        cur = torch.cuda.current_stream()
+        for s in self._unjoined_side_streams:
+            cur.wait_stream(s)
+        self._unjoined_side_streams.clear()
 
     def begin(self):
         self._graph = torch.cuda.CUDAGraph()
         self._graph.capture_begin(pool=self._pool, capture_error_mode="thread_local")
 
     def end(self):
+        self._drain_unjoined_side_streams()
         graph, self._graph = self._graph, None
         with warnings.catch_warnings():
             # Two breaks back to back leave an empty segment; it replays as
@@ -175,8 +197,14 @@ class _Recorder:
 
     def abort(self):
         if self._graph is not None:
+            try:
+                self._drain_unjoined_side_streams()
+            except BaseException:
+                self._unjoined_side_streams.clear()
             graph, self._graph = self._graph, None
             graph.capture_end()
+        else:
+            self._unjoined_side_streams.clear()
 
     def eager(self, fn, args, kwargs, stream, live):
         self.end()
@@ -465,17 +493,134 @@ def release_eager_cache() -> None:
         torch.cuda.empty_cache()
 
 
+def can_capture_unjoined_side_stream() -> bool:
+    """Whether an unjoined side stream forked without forward-context phase/draft
+    checks has a piecewise ``TokenGraph`` segment boundary (`_Recorder`) or eager
+    forward boundary that will rejoin it. Context-gated callers that also exclude
+    draft/prefill passes should query :func:`decode_token_graph_capturing`."""
+    if torch.compiler.is_compiling():
+        return False
+    if not torch.cuda.is_current_stream_capturing():
+        return True
+    return _recorder() is not None
+
+
+def decode_token_graph_capturing(*, is_draft_layer: bool = False) -> bool:
+    """Whether the current call is recording a target-model decode graph
+    (either ``ReqGraph`` whole-forward decode under ``--level 0`` or a
+    phase-isolated decode ``TokenGraph`` segment), strictly excluding eager
+    prefill, mixed prefill, unphased ``@token_graph`` models, and ``DraftGraph``."""
+    if (
+        is_draft_layer
+        or torch.compiler.is_compiling()
+        or not torch.cuda.is_current_stream_capturing()
+    ):
+        return False
+    in_token_rec = _recorder() is not None
+    in_whole_rec = getattr(_local, "whole_side_streams", None) is not None
+    if not (in_token_rec or in_whole_rec):
+        return False
+    if in_token_rec:
+        phase = getattr(_local, "recording_phase", "unset")
+        if phase not in ("decode", "unset"):
+            return False
+    ctx = getattr(forward_context.get_forward_context(), "context", None)
+    if (
+        ctx is None
+        or bool(getattr(ctx, "is_draft", False))
+        or bool(getattr(ctx, "is_prefill", True))
+    ):
+        return False
+    mode = getattr(ctx, "forward_mode", None)
+    if mode is not None and bool(
+        getattr(getattr(mode, "sync", None), "any_rank_has_prefill", False)
+    ):
+        return False
+    return True
+
+
+def note_unjoined_side_stream(stream: torch.cuda.Stream | None) -> None:
+    """Register ``stream`` to be rejoined onto the capture/main stream right
+    before the active ``TokenGraph`` segment, ``ReqGraph``, or forward ends."""
+    if stream is None or torch.compiler.is_compiling():
+        return
+    recorder = _recorder()
+    if recorder is not None:
+        recorder.note_side_stream(stream)
+        return
+    whole = getattr(_local, "whole_side_streams", None)
+    if whole is not None:
+        if stream not in whole:
+            whole.append(stream)
+        return
+    fwd_streams = getattr(_local, "forward_side_streams", None)
+    if fwd_streams is None:
+        fwd_streams = []
+        _local.forward_side_streams = fwd_streams
+    if stream not in fwd_streams:
+        fwd_streams.append(stream)
+
+
+def reset_unjoined_side_streams() -> None:
+    """Clear any leftover non-graph forward side-stream list before a forward."""
+    if torch.compiler.is_compiling():
+        return
+    if _recorder() is None and getattr(_local, "whole_side_streams", None) is None:
+        fwd_streams = getattr(_local, "forward_side_streams", None)
+        if fwd_streams:
+            fwd_streams.clear()
+
+
+def drain_unjoined_side_streams(
+    current_stream: torch.cuda.Stream | None = None,
+) -> None:
+    """Rejoin only the side streams actually forked in the current scope."""
+    if torch.compiler.is_compiling():
+        return
+    recorder = _recorder()
+    if recorder is not None:
+        recorder._drain_unjoined_side_streams()
+        return
+    whole = getattr(_local, "whole_side_streams", None)
+    target_list = (
+        whole if whole is not None else getattr(_local, "forward_side_streams", None)
+    )
+    if not target_list:
+        return
+    cur = current_stream if current_stream is not None else torch.cuda.current_stream()
+    try:
+        for s in target_list:
+            cur.wait_stream(s)
+    finally:
+        target_list.clear()
+
+
 def _record_whole(fn: Callable, *args, pool=None, **kwargs) -> tuple[_Segments, Any]:
     """`_record_segments` with no break: every region is recorded inline, as a
     whole-forward capture records it."""
     if _recorder() is not None:
         raise RuntimeError("recordings do not nest")
     graph = torch.cuda.CUDAGraph()
-    # thread_local, as `_Recorder.begin` captures: "global" invalidates a
-    # capture when any thread makes an unsafe HIP call, and the NCCL watchdog
-    # polls `hipEventQuery` every ~100 ms.
-    with _capture_whole(graph, pool):
-        output = fn(*args, **kwargs)
+    whole_side_streams: list[torch.cuda.Stream] = []
+    _local.whole_side_streams = whole_side_streams
+    try:
+        # thread_local, as `_Recorder.begin` captures: "global" invalidates a
+        # capture when any thread makes an unsafe HIP call, and the NCCL watchdog
+        # polls `hipEventQuery` every ~100 ms.
+        with _capture_whole(graph, pool):
+            try:
+                output = fn(*args, **kwargs)
+            finally:
+                if whole_side_streams:
+                    cur = torch.cuda.current_stream()
+                    for s in whole_side_streams:
+                        try:
+                            cur.wait_stream(s)
+                        except BaseException:
+                            pass
+                    whole_side_streams.clear()
+    finally:
+        _local.whole_side_streams = None
     weak = output if output is None else weak_ref_tensors(output)
     return _Segments([_SegmentReplay(graph)], weak), output
 
@@ -785,5 +930,16 @@ def _run_token_graph(owner, forward: Callable, args, kwargs, per_phase=False):
         if mode == "record":
             graph.mark_captured(key, phase)
     elif mode == "record":
-        return graph.record(forward, args, kwargs, phase=phase)
+        prev_phase = getattr(_local, "recording_phase", "unset")
+        _local.recording_phase = phase
+        try:
+            return graph.record(forward, args, kwargs, phase=phase)
+        finally:
+            if prev_phase == "unset":
+                try:
+                    delattr(_local, "recording_phase")
+                except AttributeError:
+                    pass
+            else:
+                _local.recording_phase = prev_phase
     return forward(*args, **kwargs)

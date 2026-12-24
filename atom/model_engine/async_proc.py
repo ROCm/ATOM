@@ -46,6 +46,7 @@ from atom.model_engine.collective_rpc import (
     checked_timeout,
     is_plain_rpc_value,
 )
+from atom.model_engine.dep4 import dep4_fast_host
 from atom.process_env import (
     gpu_worker_env,
     scoped_env,
@@ -199,9 +200,15 @@ class AsyncIOProc:
 
         # Rank 0's forward results; every rank's KV completion answers; every
         # rank's generic collective-RPC replies, so a caller can tell "all
-        # ranks finished" from "rank 0 finished".
+        # ranks finished" from "rank 0 finished". Keep NumPy buffers in-band
+        # (one frame) on the primary output channel when dep4_fast_host() is on.
+        primary_proto = (
+            pickle.HIGHEST_PROTOCOL if dep4_fast_host() else pickle.DEFAULT_PROTOCOL
+        )
         self.primary_output = (
-            PushSender(output_addr) if output_addr is not None else None
+            PushSender(output_addr, protocol=primary_proto)
+            if output_addr is not None
+            else None
         )
         self.kv_output = (
             PushSender(kv_output_addr) if kv_output_addr is not None else None

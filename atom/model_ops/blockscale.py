@@ -43,6 +43,18 @@ def _get_aiter_fp8_gemm():
 
 _aiter_fp8_gemm = _get_aiter_fp8_gemm()
 
+try:
+    from aiter.ops.gemm_iod_prefill import (
+        set_draft_checker as _set_prefill_iod_draft_checker,
+    )
+    from atom.utils.forward_context import get_forward_context as _get_fwd_ctx
+
+    _set_prefill_iod_draft_checker(
+        lambda: bool(getattr(getattr(_get_fwd_ctx(), "context", None), "is_draft", False))
+    )
+except ImportError:
+    pass
+
 
 def _check_quant_input(x, group):
     if x.ndim < 1 or x.shape[-1] % group:

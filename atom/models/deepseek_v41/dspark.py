@@ -4,6 +4,7 @@
 """V4.1 DSpark math and checkpoint layout; context storage is caller-owned."""
 
 import logging
+import os
 from copy import copy
 
 import torch
@@ -31,8 +32,19 @@ from atom.model_ops.deepseek_v41.dspark import (
     draft_step_indices,
     fused_draft_kv_tail,
 )
-from atom.model_ops.deepseek_v41.mhc import SinglePassHCState
+from atom.model_ops.deepseek_v41.mhc import SinglePassHCState, post_reduce_supported
 from atom.model_ops.deepseek_v41.rope_window import rope_quant_window
+
+try:
+    from aiter.ops.dsv41_post_w4 import (
+        get_post_w4_ext,
+        try_mhc_post_reduce_mxfp8_tap,
+        try_rmsnorm_mxfp8_bf16,
+    )
+except ImportError:
+    get_post_w4_ext = None
+    try_mhc_post_reduce_mxfp8_tap = None
+    try_rmsnorm_mxfp8_bf16 = None
 from atom.model_ops.deepseek_v41.rotary import RotaryEmbedding
 from atom.model_ops.dp_vocab_shard_pad import shard_gemm_pad
 from atom.model_ops.dspark_markov_argmax import (
@@ -355,6 +367,18 @@ class DeepseekV41DSpark(DSparkDraftModel):
             )
             for i, spec in enumerate(topology)
         )
+        if len(self.mtp) > 0:
+            self.mtp[-1]._fuse_combine_ep_mode = 2
+        self._tap_fp8_buf: torch.Tensor | None = None
+        self._tap_scale_buf: torch.Tensor | None = None
+        self._tap_fp8_captured: list[set[tuple[int, int]]] = []
+        self._tap_fp8_eager: list[tuple[int, int] | None] = []
+        if (
+            get_post_w4_ext is not None
+            and torch.cuda.is_available()
+            and os.environ.get("ATOM_DSV41_POST_W4", "1") == "1"
+        ):
+            get_post_w4_ext(allow_compile=True)
         capacity = max_length or getattr(
             config, "max_model_len", args.max_position_embeddings
         )
@@ -502,15 +526,140 @@ class DeepseekV41DSpark(DSparkDraftModel):
         if self._noise_row is not None:
             self._noise_row.copy_(self.read_noise_row())
 
+    @staticmethod
+    def _block_layer_id(block) -> int | None:
+        attn = getattr(block, "attn", None)
+        spec = getattr(attn, "spec", None)
+        lid = getattr(spec, "layer_id", getattr(block, "layer_id", None))
+        if isinstance(lid, int):
+            return lid
+        lname = getattr(block, "layer_name", "")
+        if isinstance(lname, str) and lname:
+            tail = lname.rsplit(".", 1)[-1]
+            if tail.isdigit():
+                return int(tail)
+        return None
+
+    @staticmethod
+    def _is_pure_decode_non_tbo_phase(fwd) -> bool:
+        if os.environ.get("ATOM_DSV41_MONO", "0") == "1":
+            return False
+        ctx = getattr(fwd, "context", None)
+        if ctx is None or ctx.is_prefill or ctx.is_draft:
+            return False
+        if (
+            getattr(fwd, "ubatch_slices", None) is not None
+            or ctx.ubatch_token_order is not None
+            or getattr(ctx, "ubatch_token_offset", 0) != 0
+        ):
+            return False
+        fmode = getattr(ctx, "forward_mode", None)
+        if fmode is not None and getattr(fmode, "prefill_token_graph", False):
+            return False
+        step = getattr(getattr(fwd, "attn_metadata", None), "step", None)
+        if (
+            step is None
+            or not getattr(step, "decode", False)
+            or getattr(step, "replay", None) is not None
+            or getattr(step, "decoder_step", step) is not step
+        ):
+            return False
+        return True
+
     def target_aux_capture_spec(self, layer_ids, hidden_size, _target_layers=None):
         # Published taps (37, 38, 39) have no Engram. A block pre-hook at an
         # Engram layer would read before its injection, violating the checkpoint.
         if set(layer_ids).intersection(self.config.engram_layer_ids):
             raise ValueError("V4.1 DSpark input taps cannot precede Engram injection")
+        tap_ids = tuple(layer_ids)
+        self._tap_fp8_captured = [set() for _ in tap_ids]
+        self._tap_fp8_eager = [None for _ in tap_ids]
+        tap_index_map = {lid: idx for idx, lid in enumerate(tap_ids)}
+        if (
+            len(tap_ids) == 3
+            and hidden_size == 5120
+            and try_mhc_post_reduce_mxfp8_tap is not None
+            and torch.cuda.is_available()
+            and os.environ.get("ATOM_DSV41_POST_W4", "1") == "1"
+            and not self.mtp[0].main_proj.runs_bf16
+        ):
+            try:
+                dev = next(self.parameters()).device
+                if dev.type == "cuda" and self._tap_fp8_buf is None:
+                    self._tap_fp8_buf = torch.empty(
+                        (2048, 3 * hidden_size), dtype=FP8_DTYPE, device=dev
+                    )
+                    self._tap_scale_buf = torch.empty(
+                        (2048, 3 * (hidden_size // 32)),
+                        dtype=torch.float8_e8m0fnu,
+                        device=dev,
+                    )
+            except StopIteration:
+                pass
+
+        def _extract_tap(inputs, block, out_for=None):
+            if (
+                out_for is not None
+                and len(tap_ids) == 3
+                and hidden_size == 5120
+                and try_mhc_post_reduce_mxfp8_tap is not None
+                and os.environ.get("ATOM_DSV41_POST_W4", "1") == "1"
+                and not self.mtp[0].main_proj.runs_bf16
+            ):
+                from atom.utils.forward_context import get_forward_context
+
+                state = inputs[0]
+                m = state.residual.numel() // (state.residual.shape[-2] * hidden_size)
+                tap_idx = tap_index_map.get(self._block_layer_id(block))
+                fwd = get_forward_context()
+                capturing = torch.cuda.is_current_stream_capturing()
+                if tap_idx == 0 and not capturing:
+                    self._tap_fp8_eager = [None for _ in tap_ids]
+                if (
+                    tap_idx is not None
+                    and 1 <= m <= 2048
+                    and self._is_pure_decode_non_tbo_phase(fwd)
+                    and state.pending is not None
+                    and post_reduce_supported(state.pending, state.residual)
+                ):
+                    out = out_for(m)
+                    if self._tap_fp8_buf is None and not capturing:
+                        self._tap_fp8_buf = torch.empty(
+                            (2048, 3 * hidden_size), dtype=FP8_DTYPE, device=out.device
+                        )
+                        self._tap_scale_buf = torch.empty(
+                            (2048, 3 * (hidden_size // 32)),
+                            dtype=torch.float8_e8m0fnu,
+                            device=out.device,
+                        )
+                    if (
+                        self._tap_fp8_buf is not None
+                        and self._tap_scale_buf is not None
+                    ):
+                        ok = try_mhc_post_reduce_mxfp8_tap(
+                            out_bf16=out,
+                            out_codes=self._tap_fp8_buf[:m],
+                            out_scales=self._tap_scale_buf[:m],
+                            x=state.pending,
+                            residual=state.residual,
+                            post_mix=state.post_mix,
+                            comb_mix=state.combination,
+                            tap_col_offset=tap_idx * hidden_size,
+                        )
+                        if ok:
+                            key = (out.data_ptr(), m)
+                            if capturing:
+                                self._tap_fp8_captured[tap_idx].add(key)
+                            elif not getattr(fwd.context, "is_dummy_run", False):
+                                self._tap_fp8_eager[tap_idx] = key
+                            return out.reshape(-1, hidden_size)
+                    return state.stream_mean(out=out).reshape(-1, hidden_size)
+            return self._target_layer_input(inputs, block, out_for=out_for)
+
         return AuxCaptureSpec(
             layer_ids,
             hidden_size,
-            self._target_layer_input,
+            _extract_tap,
             capture="input",
             writes_into=True,
         )
@@ -532,21 +681,47 @@ class DeepseekV41DSpark(DSparkDraftModel):
 
     def project_context(self, taps):
         """`main_norm(main_proj(concat(taps)))` as `[1, N, hidden]`."""
-        return self.mtp[0].main_norm(self._project_taps(taps))
+        eager_keys = list(self._tap_fp8_eager)
+        if self._tap_fp8_eager:
+            self._tap_fp8_eager = [None] * len(self._tap_fp8_eager)
+        return self.mtp[0].main_norm(self._project_taps(taps, eager_keys=eager_keys))
 
-    def _project_taps(self, taps):
-        """`main_proj(concat(taps))` as `[1, N, hidden]`, before the norm.
-
-        An FP8 `main_proj` quantizes its input with `quantize_fp8`; the taps
-        are quantized where they lie instead, to the same fp8 rows and scales,
-        minus the concatenated copy. `quantize_fp8_taps` joins them itself for
-        a shape its kernel does not take, and passes a single joined block
-        (a PP relay) through as it is. A BF16 `main_proj` (no group32 FP8
-        GEMM) takes the joined taps unquantized.
-        """
+    def _project_taps(self, taps, *, eager_keys=None):
+        """`main_proj(concat(taps))` as `[1, N, hidden]`, before the norm."""
         main_proj = self.mtp[0].main_proj
         if main_proj.runs_bf16:
             return main_proj(self.concat_taps(taps).unsqueeze(0))
+        if (
+            self._tap_fp8_buf is not None
+            and self._tap_scale_buf is not None
+            and len(taps) == 3
+            and len(self._tap_fp8_captured) == 3
+            and os.environ.get("ATOM_DSV41_POST_W4", "1") == "1"
+        ):
+            from atom.utils.forward_context import get_forward_context
+
+            fwd = get_forward_context()
+            tokens = taps[0].shape[0]
+            keys = [(taps[i].data_ptr(), taps[i].shape[0]) for i in range(3)]
+            tr_mode = getattr(fwd, "tr_graph", None)
+            if tr_mode == "replay":
+                hit = all(keys[i] in self._tap_fp8_captured[i] for i in range(3))
+            else:
+                hit = (
+                    eager_keys is not None
+                    and len(eager_keys) == 3
+                    and all(eager_keys[i] == keys[i] for i in range(3))
+                )
+            if (
+                hit
+                and self._is_pure_decode_non_tbo_phase(fwd)
+                and 1 <= tokens <= 2048
+                and all(t.shape == (tokens, 5120) and t.is_contiguous() for t in taps)
+            ):
+                return main_proj(
+                    self._tap_fp8_buf[:tokens].unsqueeze(0),
+                    x_scale=self._tap_scale_buf[:tokens].unsqueeze(0),
+                )
         x, x_scale = quantize_fp8_taps(taps)
         return main_proj(x.unsqueeze(0), x_scale=x_scale.unsqueeze(0))
 
@@ -557,6 +732,9 @@ class DeepseekV41DSpark(DSparkDraftModel):
     def write_context_kv(self, taps, positions, slot_mapping=None):
         from atom.utils.forward_context import get_forward_context
 
+        eager_keys = list(self._tap_fp8_eager)
+        if self._tap_fp8_eager:
+            self._tap_fp8_eager = [None] * len(self._tap_fp8_eager)
         forward = get_forward_context()
         if forward.context.is_dummy_run:
             return
@@ -579,7 +757,9 @@ class DeepseekV41DSpark(DSparkDraftModel):
         layers = self.context_layers
         fused = self._context_kv_fusion()
         if fused is None:
-            hidden = self.project_context(taps)
+            hidden = self.mtp[0].main_norm(
+                self._project_taps(taps, eager_keys=eager_keys)
+            )
             for attention in layers:
                 keys = attention.project_context(
                     hidden, positions, self.rope, packed=cache.window_fp8
@@ -589,13 +769,37 @@ class DeepseekV41DSpark(DSparkDraftModel):
         weight, weight_scale, native_a8_group_rows, output_size_per_linear = fused
         # main_norm lands in bf16 and the GEMM quantizes that, as the original
         # model rounds.
-        kv = native_quant_linear(
-            self.project_context(taps),
-            weight,
-            weight_scale,
-            weight_group_rows=native_a8_group_rows,
-            weight_preshuffled=weight.is_shuffled,
-        ).unflatten(-1, (len(layers), output_size_per_linear))
+        proj_hidden = self._project_taps(taps, eager_keys=eager_keys)
+        norm_op = self.mtp[0].main_norm
+        fused_nq = (
+            try_rmsnorm_mxfp8_bf16(proj_hidden, norm_op.weight, norm_op.eps)
+            if (
+                try_rmsnorm_mxfp8_bf16 is not None
+                and os.environ.get("ATOM_DSV41_POST_W4", "1") == "1"
+                and os.environ.get("ATOM_USE_MODEL_SENSITIVE_RMSNORM", "0") != "1"
+                and type(norm_op).__name__ == "RMSNorm"
+                and getattr(norm_op, "variance_size_override", None) is None
+            )
+            else None
+        )
+        if fused_nq is not None:
+            q_in, s_in = fused_nq
+            kv = native_quant_linear(
+                q_in,
+                weight,
+                weight_scale,
+                x_scale=s_in,
+                weight_group_rows=native_a8_group_rows,
+                weight_preshuffled=weight.is_shuffled,
+            ).unflatten(-1, (len(layers), output_size_per_linear))
+        else:
+            kv = native_quant_linear(
+                norm_op(proj_hidden),
+                weight,
+                weight_scale,
+                weight_group_rows=native_a8_group_rows,
+                weight_preshuffled=weight.is_shuffled,
+            ).unflatten(-1, (len(layers), output_size_per_linear))
         tail = self._draft_kv_tail_fusion()
         if tail is None:
             # Concatenating the per-stage norms puts the stage axis in front,
@@ -902,8 +1106,16 @@ class DeepseekV41DSpark(DSparkDraftModel):
         state = SinglePassHCState(*block)
         if step is None:
             step = draft_step(context_positions, anchors, width, self.window_size)
+        from atom.utils.region_graph import (
+            drain_unjoined_side_streams,
+            reset_unjoined_side_streams,
+        )
+
+        reset_unjoined_side_streams()
         for layer in self.mtp:
             state = layer(state, context_kv, step, self.rope)
+        if self.alt_stream is not None:
+            drain_unjoined_side_streams(torch.cuda.current_stream())
         hidden = state.collapse()
         # V4's seam: post-norm flat for `get_logits`, pre-norm still [B, T, dim]
         # because it is the confidence head's h_k and carries the block width.
@@ -995,9 +1207,13 @@ class DeepseekV41DSpark(DSparkDraftModel):
             base_logits, anchor_ids, self.draft_sampling, shard
         )
         # The confidence head reads W1[x_{k-1}], which the greedy op hands over
-        # and the sampled one does not.
-        prev_ids = torch.cat([anchor_ids[:, None], out_ids[:, :-1]], dim=1)
-        confidence = self.mtp[-1].confidence_head(hc_hidden, markov.markov_w1(prev_ids))
+        # and the sampled one does not; skip when no schedule reads confidence.
+        confidence = None
+        if self.reads_confidence:
+            prev_ids = torch.cat([anchor_ids[:, None], out_ids[:, :-1]], dim=1)
+            confidence = self.mtp[-1].confidence_head(
+                hc_hidden, markov.markov_w1(prev_ids)
+            )
         return out_ids, confidence
 
     def _fused_markov(self) -> bool:

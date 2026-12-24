@@ -2,7 +2,9 @@
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2024-2025 ATOM Project Contributors
 
+import inspect
 import logging
+import os
 from abc import abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -16,6 +18,7 @@ from aiter.fused_moe import fused_moe
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.jit.utils.torch_guard import torch_compile_guard
 from aiter.ops.flydsl.moe_common import GateMode
+import aiter.ops.shuffle as aiter_shuffle
 from aiter.ops.shuffle import (
     interleave_gate_up_rows,
     moe_shuffle_scale,
@@ -37,6 +40,7 @@ from atom.distributed.pcp_utils import (
 )
 from atom.distributed.ulysses_sp import sp_is_enabled
 from atom.model_loader.weight_utils import set_weight_attrs
+from atom.model_ops import compact_tp4
 from atom.model_ops.base_config import QuantizeMethodBase
 from atom.model_ops.eplb import (
     eplb_append_shared_map_and_record_fused,
@@ -1676,9 +1680,98 @@ def _herd_routing(layer: torch.nn.Module) -> bool:
     return layer.scoring_func == "sqrtsoftplus"
 
 
+def _compact_tp4_supported(parallel, config):
+    # MoE TP can include flattened DP or merged context-parallel ranks.
+    # Validate the native topology and the full token budget before trimming.
+    return (
+        parallel.tp_size == 4
+        and parallel.dp_size == 1
+        and not parallel.use_ep
+        and not parallel.pcp_merge
+        and config.tensor_parallel_size == 4
+        and config.dp_logical_size in (0, 1)
+        and config.sequence_parallel_size == 1
+        and 0 < config.max_num_batched_tokens <= 16384
+        and not config.eplb_enable
+    )
+
+
+def _compact_tp4_weights(w1, w2, s1, s2):
+    """After GUGU/16x16 shuffling, before graph capture and IOD placement."""
+    if (
+        w1.shape != (384, 1280, 2560)
+        or w2.shape != (384, 5120, 320)
+        or s1.shape != (384, 40, 5120)
+        or s2.shape != (384, 160, 640)
+        or any(
+            t.device != w1.device or t.element_size() != 1 or not t.is_contiguous()
+            for t in (w1, w2, s1, s2)
+        )
+    ):
+        raise ValueError("unsupported GUGU TP4 weight or scale ABI")
+    return _trim_gugu_tp4(w1, w2, s1, s2)
+
+
+def _trim_gugu_tp4(w1, w2, s1, s2):
+    """Drop the two padded 32-wide groups of each shuffled expert."""
+    experts = w1.shape[0]
+    b = w2.view(torch.uint8).view(experts, 320, 20, 16, 16)
+    if torch.count_nonzero(w1.view(torch.uint8)[:, 1152:] & 0x77).item():
+        raise ValueError("W13 compact tail contains nonzero FP4")
+    if torch.count_nonzero(b[:, :, 18:] & 0x77).item():
+        raise ValueError("W2 compact tail contains nonzero FP4")
+    scale = s2.clone()
+    scale.view(torch.uint8).view(experts, 160, 5, 32, 4)[:, :, -1, :, 2:] = 127
+    return (
+        w1[:, :1152].contiguous(),
+        b[:, :, :18].contiguous().view(w2.dtype).view(experts, 5120, 288),
+        s1[:, :36].contiguous(),
+        scale,
+    )
+
+
+def _tp4_verified_decode(context):
+    return (
+        context is not None
+        and getattr(context, "is_prefill", True) is False
+        and getattr(context, "is_draft", True) is False
+        and not getattr(
+            getattr(getattr(context, "forward_mode", None), "sync", None),
+            "any_rank_has_prefill",
+            False,
+        )
+        and bool(getattr(context, "running_tokens_are_unified", False))
+    )
+
+
+def _c16_capabilities(run):
+    """Probe once at weight load. Never retry a failed launch or collective."""
+    try:
+        params = inspect.signature(run).parameters
+    except (TypeError, ValueError):
+        return None, False
+    keywords = {
+        name
+        for name, param in params.items()
+        if param.kind
+        in (inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    }
+    reduce = None
+    if "defer_gather_reduce" in keywords:
+        try:
+            from aiter.dist.communication_op import (
+                tensor_model_parallel_all_reduce_gather_reduce_add as reduce,
+            )
+        except ImportError:
+            pass
+    return reduce, "x_scale" in keywords
+
+
 class Mxfp4MoEMethod(FusedMoEMethodBase):
     apply_takes_out = True
     places_experts = True
+    c16_reduce = None
+    c16_prequant = False
 
     @property
     def takes_views(self) -> bool:
@@ -2204,47 +2297,190 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             return
 
         # ── C. FlyDSL fused_moe ───────────────────────────────────────────────
-        # shuffle weight (arch-aware: gfx1250 does the GUGU row interleave +
-        # WMMA tile shuffle internally, other archs use the lane-level path)
-        layer.w13_weight.data = moe_shuffle_weight(
-            layer.w13_weight,
-            experts_cnt=self.num_experts,
-            is_guinterleave=self.is_guinterleave,
-            gate_up=True,
+        atom_cfg = get_current_atom_config()
+        is_compact_tp4 = (
+            getattr(layer, "_compact_tp4_target", False)
+            and self.is_gfx1250
+            and self.is_guinterleave
+            and self.fp8_activations
+            and _compact_tp4_supported(self.moe.moe_parallel_config, atom_cfg)
+            and not self.use_triton
+            and not self.use_triton_decode
+            and not self.use_triton_ep
+            and not self.use_flydsl_herd
+            and self.fused_experts is None
+            and getattr(layer, "_comm_fused_moe", None) is None
+            and self.quant_type == QuantType.per_1x32
+            and is_silu
+            and self.num_experts == 384
+            and layer.hidden_size == 5120
+            and layer.intermediate_size_per_partition == 576
+            and self.intermediate_size == 640
+            and layer.top_k == 6
+            and layer.num_fused_shared_experts == 0
+            and not layer.apply_router_weight_on_input
+            and layer.w13_bias is None
+            and layer.w2_bias is None
+            and layer.expert_mask is None
         )
-        layer.w2_weight.data = moe_shuffle_weight(
-            layer.w2_weight,
-            experts_cnt=self.num_experts,
-            is_guinterleave=self.is_guinterleave,
-            gate_up=False,
+        # Keep plain shuffled layout when another consumer reads the weights in
+        # place: compact_tp4 trims the shuffled tensors directly, Triton decode
+        # views and EPLB migration read expert-major shuffled layout, and the
+        # gfx1250 single-launch step (ATOM_MONO_ENABLE=1 on TP4/TP8) indexes the
+        # un-relayouted GUGU shuffled buffers directly.
+        import os as _os
+
+        _mono_env = _os.getenv("ATOM_MONO_ENABLE", "1").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
         )
-        layer.w13_weight.is_shuffled = True
-        layer.w2_weight.is_shuffled = True
+        pr4622_mono_routed = (
+            self.is_gfx1250
+            and _mono_env
+            and not is_compact_tp4
+            and not self.moe.moe_parallel_config.use_ep
+            and getattr(atom_cfg, "dp_logical_size", 1) in (0, 1)
+            and getattr(atom_cfg, "tensor_parallel_size", 1) in (4, 8)
+        )
+        _hf_cfg = getattr(atom_cfg, "hf_config", None)
+        _preload_off = _os.getenv("ATOM_PRELOAD", "off").strip().lower() in (
+            "",
+            "0",
+            "false",
+            "no",
+            "off",
+        )
+        allow_iod_relayout = (
+            self.is_gfx1250
+            and (
+                _hf_cfg is None
+                or (getattr(_hf_cfg, "architectures", None) or [""])[0]
+                == "DeepseekV41ForCausalLM"
+            )
+            and _preload_off
+            and not getattr(atom_cfg, "enable_rapidserve", False)
+            and not is_compact_tp4
+            and not self.use_triton_decode
+            and not getattr(atom_cfg, "eplb_enable", False)
+            and not pr4622_mono_routed
+        )
 
-        # On gfx1250, GUGU interleaves stage1 bias rows to [g0, u0, g1, u1, ...].
-        if self.is_gfx1250 and self.is_guinterleave and layer.w13_bias is not None:
-            layer.w13_bias.data = interleave_gate_up_rows(layer.w13_bias.data)
-
-        # shuffle scale
         w13_scale_2d = layer.w13_weight_scale.reshape(
             -1, layer.w13_weight_scale.shape[-1]
         )
         w2_scale_2d = layer.w2_weight_scale.reshape(-1, layer.w2_weight_scale.shape[-1])
+        _shuf_mod = globals().get("aiter_shuffle")
+        shuffle_ws = (
+            getattr(_shuf_mod, "moe_shuffle_weight_scale", None)
+            if _shuf_mod is not None
+            else globals().get("moe_shuffle_weight_scale")
+        )
+        if shuffle_ws is not None:
+            w13_w, shuffled_w13_scale = shuffle_ws(
+                layer.w13_weight,
+                w13_scale_2d,
+                experts_cnt=self.num_experts,
+                is_guinterleave=self.is_guinterleave,
+                gate_up=True,
+                allow_relayout=allow_iod_relayout,
+            )
+            w2_w, shuffled_w2_scale = shuffle_ws(
+                layer.w2_weight,
+                w2_scale_2d,
+                experts_cnt=self.num_experts,
+                is_guinterleave=self.is_guinterleave,
+                gate_up=False,
+                allow_relayout=allow_iod_relayout,
+            )
+            layer.w13_weight.data = w13_w
+            layer.w2_weight.data = w2_w
+            layer.w13_weight.is_shuffled = True
+            layer.w2_weight.is_shuffled = True
+            if self.is_gfx1250 and self.is_guinterleave and layer.w13_bias is not None:
+                layer.w13_bias.data = interleave_gate_up_rows(layer.w13_bias.data)
+            layer.w13_weight_scale = atom_parameter(shuffled_w13_scale)
+            layer.w2_weight_scale = atom_parameter(shuffled_w2_scale)
+        else:
+            # Fallback for older aiter builds without moe_shuffle_weight_scale.
+            layer.w13_weight.data = moe_shuffle_weight(
+                layer.w13_weight,
+                experts_cnt=self.num_experts,
+                is_guinterleave=self.is_guinterleave,
+                gate_up=True,
+            )
+            layer.w2_weight.data = moe_shuffle_weight(
+                layer.w2_weight,
+                experts_cnt=self.num_experts,
+                is_guinterleave=self.is_guinterleave,
+                gate_up=False,
+            )
+            layer.w13_weight.is_shuffled = True
+            layer.w2_weight.is_shuffled = True
+            if self.is_gfx1250 and self.is_guinterleave and layer.w13_bias is not None:
+                layer.w13_bias.data = interleave_gate_up_rows(layer.w13_bias.data)
+            shuffled_w13_scale = moe_shuffle_scale(
+                w13_scale_2d,
+                self.num_experts,
+                is_guinterleave=self.is_guinterleave,
+                gate_up=True,
+            )
+            shuffled_w2_scale = moe_shuffle_scale(
+                w2_scale_2d,
+                self.num_experts,
+                is_guinterleave=self.is_guinterleave,
+                gate_up=False,
+            )
+            layer.w13_weight_scale = atom_parameter(shuffled_w13_scale)
+            layer.w2_weight_scale = atom_parameter(shuffled_w2_scale)
+            if allow_iod_relayout:
+                from aiter.ops.flydsl import iod_locality
 
-        shuffled_w13_scale = moe_shuffle_scale(
-            w13_scale_2d,
-            self.num_experts,
-            is_guinterleave=self.is_guinterleave,
-            gate_up=True,
-        )
-        shuffled_w2_scale = moe_shuffle_scale(
-            w2_scale_2d,
-            self.num_experts,
-            is_guinterleave=self.is_guinterleave,
-            gate_up=False,
-        )
-        layer.w13_weight_scale = atom_parameter(shuffled_w13_scale)
-        layer.w2_weight_scale = atom_parameter(shuffled_w2_scale)
+                if iod_locality.mode():
+                    place_fn = getattr(iod_locality, "place", None)
+                    if place_fn is not None:
+                        if self.is_guinterleave:
+                            place_fn(
+                                layer.w13_weight,
+                                layer.w13_weight_scale,
+                                self.num_experts,
+                            )
+                        place_fn(
+                            layer.w2_weight, layer.w2_weight_scale, self.num_experts
+                        )
+                    else:
+                        if self.is_guinterleave and hasattr(iod_locality, "place_w13"):
+                            iod_locality.place_w13(
+                                layer.w13_weight,
+                                layer.w13_weight_scale,
+                                self.num_experts,
+                            )
+                        if hasattr(iod_locality, "place_w2"):
+                            iod_locality.place_w2(
+                                layer.w2_weight,
+                                layer.w2_weight_scale,
+                                self.num_experts,
+                            )
+
+        # Phase 1 keeps one compact FP8-activation TP4 weight set. With
+        # AITER_C16_PHASE2=1, decode can add a bounded read-only dual-AID view.
+        if is_compact_tp4:
+            from aiter.ops.flydsl.grouped_moe_gfx1250 import tp4_compact_moe
+
+            w1, w2, s1, s2 = _compact_tp4_weights(
+                layer.w13_weight.data,
+                layer.w2_weight.data,
+                layer.w13_weight_scale.data,
+                layer.w2_weight_scale.data,
+            )
+            layer.w13_weight.data, layer.w2_weight.data = w1, w2
+            layer.w13_weight_scale.data, layer.w2_weight_scale.data = s1, s2
+            self.intermediate_size, self.intermediate_pad = 576, 0
+            self._compact_tp4_run = tp4_compact_moe
+            if os.getenv("AITER_C16_PHASE2") == "1":
+                self.c16_reduce, self.c16_prequant = _c16_capabilities(tp4_compact_moe)
+            return
 
     def routed_expert_copies(self, layer: torch.nn.Module) -> dict[str, torch.Tensor]:
         """The routed experts' weights and scales the method reads from outside
@@ -2381,6 +2617,53 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         topk_physical = eplb_map_and_record_fused(layer, topk_ids, gathered)
         return layer.to_dispatch_space(topk_weights, topk_physical)
 
+    def apply_compact_tp4(
+        self,
+        layer,
+        x,
+        topk_weights,
+        topk_ids,
+        activation,
+        apply_router_weight_on_input,
+        scheduled_tokens_gpu,
+        *,
+        prequant=None,
+        defer=False,
+    ):
+        if (
+            self.fused_experts is not None
+            or layer.expert_mask is not None
+            or apply_router_weight_on_input
+        ):
+            raise ValueError("incompatible compact TP4 expert dispatch")
+        try:
+            context = get_forward_context().context
+        except AssertionError:
+            context = None
+        options = {}
+        if prequant is not None:
+            x, options["x_scale"] = prequant
+        if defer:
+            options["defer_gather_reduce"] = True
+        return self._compact_tp4_run(
+            x,
+            layer.w13_weight,
+            layer.w2_weight,
+            topk_weights,
+            topk_ids,
+            w1_scale=layer.w13_weight_scale,
+            w2_scale=layer.w2_weight_scale,
+            activation=activation,
+            swiglu_limit=getattr(layer, "swiglu_limit", 0.0),
+            decode=(
+                compact_tp4.decode_active()
+                if os.getenv("AITER_C16_PHASE2") == "1"
+                else _tp4_verified_decode(context)
+            ),
+            num_local_tokens=scheduled_tokens_gpu,
+            **options,
+        )
+
     @mark_trace
     def apply(
         self,
@@ -2399,6 +2682,23 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         shared_ready: torch.cuda.Event | None = None,
         out: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if hasattr(self, "_compact_tp4_run"):
+            if (
+                x_scale is not None
+                or shared_add is not None
+                or shared_ready is not None
+                or out is not None
+            ):
+                raise ValueError("incompatible compact TP4 expert dispatch")
+            return self.apply_compact_tp4(
+                layer,
+                x,
+                topk_weights,
+                topk_ids,
+                activation,
+                apply_router_weight_on_input,
+                scheduled_tokens_gpu,
+            )
         # ATOM_USE_TRITON_MOE_DECODE splits the two kernels by phase: the weights
         # sit in the FlyDSL layout, so prefill falls through to the FlyDSL tail
         # below and only decode takes the Triton block (over a view of the very
@@ -6414,9 +6714,11 @@ class FusedMoE(torch.nn.Module):
     def forward_impl_graph(
         self,
         hidden_states: torch.Tensor,
-        router_logits: torch.Tensor,
+        router_logits: torch.Tensor | None,
         shared_add: torch.Tensor | None = None,
         shared_ready: torch.cuda.Event | None = None,
+        *,
+        pre_routes: tuple[torch.Tensor, torch.Tensor] | None = None,
     ):
         # There are three mode
         # 1. Pure DP mode: only DP is used
@@ -6432,11 +6734,14 @@ class FusedMoE(torch.nn.Module):
         # routing masks its own pad rows, and the gather then moves top-k
         # weights and ids rather than router logits. With no gather at all, a
         # `fused_route` places them here too.
-        topk_weights, topk_ids, placed = self._route(
-            hidden_states,
-            router_logits,
-            not use_dp_gather_scatter and not self.moe_parallel_config.pcp_merge,
-        )
+        if pre_routes is not None:
+            topk_weights, topk_ids, placed = pre_routes[0], pre_routes[1], False
+        else:
+            topk_weights, topk_ids, placed = self._route(
+                hidden_states,
+                router_logits,
+                not use_dp_gather_scatter and not self.moe_parallel_config.pcp_merge,
+            )
         x_scale = None
         if use_dp_gather_scatter:
             ctx = get_forward_context()
@@ -6507,17 +6812,21 @@ class FusedMoE(torch.nn.Module):
     def forward_impl(
         self,
         hidden_states: torch.Tensor,
-        router_logits: torch.Tensor,
+        router_logits: torch.Tensor | None,
         shared_add: torch.Tensor | None = None,
         shared_ready: torch.cuda.Event | None = None,
         out: torch.Tensor | None = None,
+        *,
+        pre_routes: tuple[torch.Tensor, torch.Tensor] | None = None,
     ):
         """`shared_add` / `shared_ready`: see `forward_maybe_comm_fused`."""
         assert self.quant_method is not None
 
         # Decided here, at run time: the row count is symbolic while compiling.
-        if self.sp_mega_moe is not None and self.sp_mega_moe.runs(
-            hidden_states.shape[0]
+        if (
+            pre_routes is None
+            and self.sp_mega_moe is not None
+            and self.sp_mega_moe.runs(hidden_states.shape[0])
         ):
             return self.sp_mega_moe.forward(self, hidden_states, router_logits)
 
@@ -6527,17 +6836,21 @@ class FusedMoE(torch.nn.Module):
                 router_logits,
                 shared_add=shared_add,
                 shared_ready=shared_ready,
+                pre_routes=pre_routes,
             )
 
         # Simulated DP with no peers to gather from: the absent ranks' token
         # shards are stood in for locally, same as after the gather in
         # forward_impl_graph. Dropped again below.
         dp_repeat = self.moe_parallel_config.dp_logical_ratio
-        topk_weights, topk_ids, placed = self._route(
-            hidden_states,
-            router_logits,
-            dp_repeat == 1 and not self.moe_parallel_config.pcp_merge,
-        )
+        if pre_routes is not None:
+            topk_weights, topk_ids, placed = pre_routes[0], pre_routes[1], False
+        else:
+            topk_weights, topk_ids, placed = self._route(
+                hidden_states,
+                router_logits,
+                dp_repeat == 1 and not self.moe_parallel_config.pcp_merge,
+            )
         local_rows = hidden_states.shape[0]
         if dp_repeat > 1:
             hidden_states, topk_weights, topk_ids = (
