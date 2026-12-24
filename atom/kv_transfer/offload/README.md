@@ -1533,8 +1533,10 @@ one of their own as well, for PAGE and SLOT together.
   recomputes. An event that cannot be recorded fails everything it was for: the
   step's dense loads and saves, each through its own path, or its state or DSV4
   loads.
-- **On the host.** A `wait_event` left pending on a side stream can deadlock
-  with a forward kernel that needs every CU co-resident.
+- **On the host.** Wherever a forward kernel may need every CU co-resident, the
+  wait belongs on the host: a `wait_event` left pending on a side stream can
+  deadlock with it. The in-process LMCache paths cannot rule such a kernel out,
+  so they always wait on the host.
 - **Not fenced here.** Mooncake Store and `umbp_offload` KV loads unpack on the
   forward's stream, which orders them. `lmcache_mp` hands the server an event
   recorded at dispatch, and its native state restore waits for the compute

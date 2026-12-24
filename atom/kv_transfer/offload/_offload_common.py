@@ -173,9 +173,11 @@ def wait_save_fence(event) -> None:
 # host-waits (`wait_load_fence`) on an event the dispatching thread recorded
 # behind every forward enqueued so far. The dense KV loads (M3, Kimi-K3 and Qwen
 # inherit them) share the event of the step's saves; `StateOffloadTier`'s loads
-# and DSV4's have one of their own (`record_load_fence`). On the host, never with
-# a stream's `wait_event`: a wait pending on a side stream can deadlock with a
-# forward kernel that needs every CU co-resident.
+# and DSV4's have one of their own (`record_load_fence`).
+#
+# Wait on the host wherever a forward kernel may need every CU co-resident: a
+# `wait_event` pending on a side stream can deadlock with it. The in-process
+# LMCache paths cannot rule such a kernel out, so they always wait on the host.
 
 
 def record_load_fence() -> torch.cuda.Event | None:
