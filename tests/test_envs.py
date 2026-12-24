@@ -52,6 +52,7 @@ _ATOM_ENV_VARS = [
     "ATOM_ENABLE_RELAXED_MTP",
     "ATOM_USE_FLYDSL_GATHER_KV_B_PROJ",
     "ATOM_USE_FLYDSL_FP8_PREFILL_ATTN",
+    "ATOM_POST_REPLY_DRAFTER",
 ]
 
 _PROFILER_DETAIL_VARS = [
@@ -208,6 +209,9 @@ class TestEnvsDefaults:
 
     def test_use_flydsl_fp8_prefill_attn_default(self):
         assert _get_envs().ATOM_USE_FLYDSL_FP8_PREFILL_ATTN is False
+
+    def test_post_reply_drafter_default(self):
+        assert _get_envs().ATOM_POST_REPLY_DRAFTER is True
 
     def test_unknown_attr_raises(self):
         with pytest.raises(AttributeError):
