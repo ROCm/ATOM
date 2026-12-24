@@ -115,6 +115,15 @@ def test_tp4_fp4kv_defaults_to_c16_stack_while_bf16_or_explicit_mono_keeps_pr462
     assert c16_fp4["AITER_PREFILL_IOD"] == "1"
     assert c16_fp4["HSA_ENABLE_SCRATCH_ASYNC_RECLAIM"] == "1"
     assert "ATOM_SPEC_LOSSLESS_SAMPLING" not in c16_fp4
+    for dep4_only in (
+        "HSA_USE_SVM",
+        "HIP_FORCE_DEV_KERNARG",
+        "HSA_ENABLE_SDMA",
+        "ATOM_TOKEN_GRAPH_SIZES",
+        "ATOM_ENGRAM_UVA",
+        "ATOM_PREFILL_DECODE_INTERVAL",
+    ):
+        assert dep4_only not in c16_fp4
 
     # KV=bf16 keeps PR #4622 untouched
     assert (
@@ -152,7 +161,8 @@ def test_tp4_fp4kv_defaults_to_c16_stack_while_bf16_or_explicit_mono_keeps_pr462
         == {}
     )
 
-    # max_num_batched_tokens > 16384 skips compact TP4 defaults so PR #4622 isn't disabled without replacement
+    # max_num_batched_tokens > 16384 skips compact TP4 defaults so PR #4622
+    # stays enabled above compact_tp4's token ceiling.
     assert (
         dsv41_gfx1250_default_env(
             model=model_dir,

@@ -310,11 +310,11 @@ def _detect_gfx_arch(environ: Mapping[str, str]) -> str:
                                     step = ver % 100
                                     detected = f"gfx{maj}{min_v:x}{step:x}"
                                 break
-            except OSError:
+            except (OSError, ValueError, IndexError):
                 continue
             if detected:
                 break
-    except (OSError, ValueError):
+    except (OSError, ValueError, IndexError):
         detected = ""
 
     if not detected:
@@ -325,6 +325,7 @@ def _detect_gfx_arch(environ: Mapping[str, str]) -> str:
                     [rocminfo],
                     capture_output=True,
                     text=True,
+                    errors="replace",
                     check=False,
                     timeout=5,
                 )
@@ -333,7 +334,7 @@ def _detect_gfx_arch(environ: Mapping[str, str]) -> str:
                     if match:
                         detected = match.group(1).lower().split("-")[0]
                         break
-            except (OSError, subprocess.SubprocessError):
+            except (OSError, subprocess.SubprocessError, ValueError):
                 detected = ""
 
     _CACHED_NATIVE_GFX = detected
@@ -525,6 +526,9 @@ def dsv41_gfx1250_default_env(
             and tp4_mode != "pr4622"
             and attn_mode != "off"
         ):
+            # Match the validated TP4 FP4-KV recipe: HSA_ENABLE_SCRATCH_ASYNC_RECLAIM=1
+            # requires keeping HSA_USE_SVM, HIP_FORCE_DEV_KERNARG, and DEP4's
+            # prefill token-graph / UVA knobs unset.
             candidates.update(
                 {
                     "ATOM_MONO_ENABLE": "0",
@@ -539,21 +543,12 @@ def dsv41_gfx1250_default_env(
                     "AITER_PREFILL_IOD": "1",
                     "ATOM_DSPARK_PROB_DRAFT": "1",
                     "ATOM_DSPARK_BLOCK_VERIFY": "1",
-                    "ATOM_ENGRAM_UVA": "1",
-                    "ATOM_ENGRAM_UVA_COPY": "0",
-                    "ATOM_PREFILL_DECODE_INTERVAL": "24",
                     "ATOM_DECODER_GRAPH_SIZES": "1,2,3,4,5,6,7,8,12,16",
-                    "ATOM_TOKEN_GRAPH_SIZES": "256,512,1024,2048,3072,4096,5120,6144",
                     "ATOM_GC_THRESHOLD": "20000,50,50",
-                    "ATOM_DISABLE_MMAP": "true",
-                    "AITER_REUSE_IDENTICAL_COMM_GROUPS": "1",
                     "AITER_CUSTOM_AR_MIN_SIZE": "131072",
                     "AITER_CUSTOM_AR_MAX_SIZE": "8388608",
                     "FLYDSL_GPU_ARCH": "gfx1250",
-                    "HIP_FORCE_DEV_KERNARG": "1",
                     "HSA_ENABLE_SCRATCH_ASYNC_RECLAIM": "1",
-                    "HSA_ENABLE_SDMA": "1",
-                    "HSA_USE_SVM": "1",
                     "HSA_XNACK": "1",
                 }
             )
