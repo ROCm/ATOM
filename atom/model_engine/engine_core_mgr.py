@@ -1398,6 +1398,12 @@ class CoreManager:
             # (it runs both halves of a request) loading a Mooncake Store. An
             # offload tier alone is not P/D.
             return ShareCacheRouter(tier)
+        if getattr(config, "dp_share_cache_lockstep", False):
+            logger.warning(
+                "--dp-share-cache-lockstep has no effect: it needs an aggregated "
+                "engine loading a Mooncake Store or a UMBP server (umbp_pool with "
+                "share_ratio 0)"
+            )
         return ShareCacheRouter(tier, backlog_req_equiv=self._dp_lb_req_equiv)
 
     @property

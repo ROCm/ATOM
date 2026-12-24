@@ -237,8 +237,9 @@ can place it:
 
 - **Default, every tier and engine**: the backlog rule `SharedWorkPlacement`
   (below).
-- **Opt-in `--dp-share-cache-lockstep`, loading Mooncake Store, aggregated
-  engine** (a `mooncake_store` connector with `kv_role` `offload` or
+- **Opt-in `--dp-share-cache-lockstep`, loading Mooncake Store or UMBP server,
+  aggregated engine** (a `mooncake_store` connector, or `umbp_pool` with
+  `share_ratio` 0, with `kv_role` `offload` or
   `kv_both`, alone or inside `multi`, on an engine that is not a P/D prefill
   or decode engine): the lockstep step time the request adds
   (`LockstepCostPlacement`, below). Its constants were fitted on
@@ -296,7 +297,7 @@ Both rules share the request cost and rank backlog below:
   (prompt - shared_prefix_hit) + ATOM_DP_LB_REQ_EQUIV * num_reqs)`, ties to
   the prefix owner, then round-robin. The default. With
   `--dp-share-cache-lockstep` it is still used for every tier other than a
-  loading Mooncake Store (`lmcache_mp`, `umbp_pool`, ...), whose load
+  loading Mooncake Store or UMBP server (`lmcache_mp`, ...), whose load
   bandwidth and HBM-hit behaviour the lockstep constants were not fitted on,
   and on a prefill or decode engine of a P/D deployment (a `mooncake` / `moriio`
   connector with `kv_role` `kv_producer` or `kv_consumer`, directly or inside

@@ -10,13 +10,14 @@ from typing import ClassVar
 
 from atom.model_engine.dp_routing.prefix_spread import PrefixSpreadRouter
 
-# Offload tiers the `LockstepCostPlacement` constants were fitted on
-# (DeepSeek-V4.1-Flash DEP8 with a shared Mooncake Store), matched against
+# Offload tiers `LockstepCostPlacement` applies to: the shared Mooncake Store its
+# constants were fitted on (DeepSeek-V4.1-Flash DEP8), and a UMBP server, which
+# moves the same KV pages. Matched against
 # `OffloadTierProfile.loading_tiers`. The rule is opt-in
 # (`--dp-share-cache-lockstep`); other tiers (`lmcache_mp`, a pool the ranks
 # share such as `umbp_pool`, ...) have their own load bandwidth and HBM-hit
 # behaviour and always keep `SharedWorkPlacement`.
-LOCKSTEP_TIERS = frozenset({"mooncake_store"})
+LOCKSTEP_TIERS = frozenset({"mooncake_store", "umbp_offload"})
 
 
 def _smooth_max_rises(values, adds, temp: float) -> list[float]:

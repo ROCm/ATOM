@@ -928,9 +928,9 @@ def test_share_cache_keeps_the_backlog_rule_on_pd_engines_only():
             assert placement.req_equiv == 384
 
 
-def test_share_cache_uses_the_lockstep_rule_on_a_mooncake_store_only():
-    """The lockstep constants were fitted on a Mooncake Store: another offload
-    tier keeps the backlog rule, as before this rule existed."""
+def test_share_cache_uses_the_lockstep_rule_on_the_lockstep_tiers_only(caplog):
+    """A Mooncake Store and a UMBP server take the lockstep rule. Another offload
+    tier keeps the backlog rule, and the flag says it had no effect."""
     store = {
         "kv_connector": "mooncake_store",
         "kv_role": "offload",
@@ -952,9 +952,17 @@ def test_share_cache_uses_the_lockstep_rule_on_a_mooncake_store_only():
             dp_share_cache_lockstep=lockstep,
             enable_prefix_caching=True,
             kv_transfer_config=kv_transfer_config,
+            parallel_config=SimpleNamespace(is_multinode_dp=False),
         )
         return mgr._build_prefix_router(config).placement
 
+    umbp = {
+        "kv_connector": "umbp_pool",
+        "kv_role": "offload",
+        "kv_connector_extra_config": {"share_ratio": 0, "address": "unix:///u.sock"},
+    }
+    assert isinstance(build(umbp), LockstepCostPlacement)
+    assert "has no effect" not in caplog.text
     for role in ("offload", "kv_both"):
         assert isinstance(build(dict(store, kv_role=role)), LockstepCostPlacement)
         # Off by default: the Store keeps the backlog rule.
@@ -967,6 +975,7 @@ def test_share_cache_uses_the_lockstep_rule_on_a_mooncake_store_only():
         )
         placement = build({"kv_connector": "lmcache_mp", "kv_role": role})
         assert isinstance(placement, SharedWorkPlacement)
+        assert "has no effect" in caplog.text
         assert placement.req_equiv == 384
     # A Store that only saves, beside the tier the ranks load from, is not the
     # tier the constants describe.
