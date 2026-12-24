@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
@@ -61,7 +61,7 @@ struct RankLru {
     next_seq: u64,
     /// Never-used units; below zero, claims hold more units than the rank has.
     vacant: isize,
-    /// Units claimed since the rank was (re)set: trusted once it reaches the capacity.
+    /// Units of sent claims since the rank was (re)set: trusted once it reaches the capacity.
     claimed_total: u64,
     /// Bumped by a reset, so a claim from before it releases nothing.
     epoch: u64,
@@ -123,7 +123,6 @@ impl RankLru {
         self.vacant -= take as isize;
         let short = self.evict(new - take);
         self.vacant -= short as isize;
-        self.claimed_total += units.len() as u64;
         if self.vacant < -(self.capacity as isize) {
             self.reset();
             return false;
@@ -152,6 +151,21 @@ impl RankLru {
         }
     }
 
+    /// Takes back the claim of `units` by a request that was never sent: its units held
+    /// by no one else leave the rank, as nothing cached them.
+    fn abandon(&mut self, units: &[u64]) {
+        for &unit in units {
+            match self.held.get_mut(&unit) {
+                Some(count) if *count > 1 => *count -= 1,
+                Some(_) => {
+                    self.held.remove(&unit);
+                    self.vacant += 1;
+                }
+                None => {}
+            }
+        }
+    }
+
     fn reset(&mut self) {
         let owner = self.owner.take();
         *self = Self {
@@ -176,6 +190,13 @@ impl RankLru {
         })
     }
 
+    /// Whether the worker this rank models still exists.
+    fn owner_alive(&self) -> bool {
+        self.owner
+            .as_ref()
+            .is_some_and(|owner| owner.strong_count() > 0)
+    }
+
     /// Whether `worker` is the worker at this rank, taking it when the rank has none.
     fn owned_by(&mut self, worker: &Arc<dyn Worker>) -> bool {
         match &self.owner {
@@ -193,7 +214,10 @@ pub struct InstanceCache {
     base_url: String,
     capacity: usize,
     ranks: Vec<Mutex<RankLru>>,
-    trusted: AtomicBool,
+    /// The resets so far, shifted left one, and in the low bit whether the instance was
+    /// found trusted since the last: a check publishes trust only if no reset came
+    /// between its rank scan and its publication.
+    trust: AtomicU64,
 }
 
 impl std::fmt::Debug for InstanceCache {
@@ -215,7 +239,7 @@ impl InstanceCache {
             ranks: (0..ranks)
                 .map(|_| Mutex::new(RankLru::new(capacity)))
                 .collect(),
-            trusted: AtomicBool::new(false),
+            trust: AtomicU64::new(0),
         }
     }
 
@@ -235,7 +259,13 @@ impl InstanceCache {
         let (free, held, horizon) = (lru.free_units(), lru.held.len(), lru.horizon_seconds(now));
         drop(lru);
         if !kept {
-            self.trusted.store(false, Ordering::Relaxed);
+            // A new generation, untrusted: a check that scanned before the reset cannot
+            // publish over it.
+            self.trust
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                    Some(((state >> 1) + 1) << 1)
+                })
+                .ok();
             warn!(decode = %self.base_url, rank, "decode cache model over-committed; rank reset");
             MeshMetrics::record_decode_cache_reset(&self.base_url);
         }
@@ -247,6 +277,21 @@ impl InstanceCache {
         let mut lru = self.ranks[rank].lock();
         if lru.epoch == epoch {
             lru.release(units, now);
+        }
+    }
+
+    /// A claim of `units` on `rank` was sent: it counts toward the rank's trust.
+    fn count_sent(&self, rank: usize, units: usize, epoch: u64) {
+        let mut lru = self.ranks[rank].lock();
+        if lru.epoch == epoch {
+            lru.claimed_total += units as u64;
+        }
+    }
+
+    fn abandon(&self, rank: usize, units: &[u64], epoch: u64) {
+        let mut lru = self.ranks[rank].lock();
+        if lru.epoch == epoch {
+            lru.abandon(units);
         }
     }
 
@@ -267,14 +312,18 @@ impl InstanceCache {
 
     /// Every rank has claimed its capacity since the instance (or a rank) was set.
     fn trusted(&self) -> bool {
-        if self.trusted.load(Ordering::Relaxed) {
+        let state = self.trust.load(Ordering::Acquire);
+        if state & 1 == 1 {
             return true;
         }
-        let trusted = self.ranks.iter().all(|rank| rank.lock().trusted());
-        if trusted {
-            self.trusted.store(true, Ordering::Relaxed);
-        }
-        trusted
+        self.ranks.iter().all(|rank| rank.lock().trusted()) && self.publish_trust(state)
+    }
+
+    /// Marks the instance trusted unless a reset came since `scanned` was read.
+    fn publish_trust(&self, scanned: u64) -> bool {
+        self.trust
+            .compare_exchange(scanned, scanned | 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
 }
 
@@ -285,6 +334,9 @@ pub struct CacheLease {
     units: Arc<[u64]>,
     /// The rank claimed on, and the rank's epoch then.
     claimed: Option<(usize, u64)>,
+    /// The request reached its decode: its claim ends cached and counts toward trust. One
+    /// never sent is taken back as if it never was.
+    sent: bool,
 }
 
 impl std::fmt::Debug for CacheLease {
@@ -312,6 +364,9 @@ impl CacheLease {
         self.release();
         let epoch = self.instance.claim(rank, &self.units);
         self.claimed = Some((rank, epoch));
+        if self.sent {
+            self.instance.count_sent(rank, self.units.len(), epoch);
+        }
     }
 
     /// [`Self::claim`] on `worker`'s DP rank.
@@ -319,10 +374,24 @@ impl CacheLease {
         self.claim(worker.dp_rank().unwrap_or(0));
     }
 
+    /// The request was sent to its decode: from now on its claim is the decode's cache.
+    pub fn sent(&mut self) {
+        if std::mem::replace(&mut self.sent, true) {
+            return;
+        }
+        if let Some((rank, epoch)) = self.claimed {
+            self.instance.count_sent(rank, self.units.len(), epoch);
+        }
+    }
+
     fn release(&mut self) {
         if let Some((rank, epoch)) = self.claimed.take() {
-            self.instance
-                .release(rank, &self.units, epoch, Instant::now());
+            if self.sent {
+                self.instance
+                    .release(rank, &self.units, epoch, Instant::now());
+            } else {
+                self.instance.abandon(rank, &self.units, epoch);
+            }
         }
     }
 }
@@ -416,6 +485,10 @@ impl DecodeCacheModel {
             unit_tokens = self.cfg.unit_tokens,
             "decode cache model for a new decode instance"
         );
+        // Instances whose workers all left the pool (a retired or replaced URL) are
+        // forgotten, so rolling replacements keep no model of a gone instance.
+        self.instances
+            .retain(|_, kept| kept.ranks.iter().any(|rank| rank.lock().owner_alive()));
         self.instances.insert(base.to_string(), instance.clone());
         Some((instance, rank))
     }
@@ -431,6 +504,7 @@ impl DecodeCacheModel {
             instance,
             units: self.units(tokens),
             claimed: None,
+            sent: false,
         })
     }
 
