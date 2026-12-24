@@ -261,6 +261,14 @@ class AsyncIOProc:
         beside the RPC stream: loads it starts while this worker is inside a
         forward. Submitting a load only queues copy jobs. A failure ends the
         channel and is raised by the RPC loop at its next call."""
+        # The runner's device, which only the runner's thread set: on this
+        # thread the current stream, which a load fence is recorded on, would
+        # otherwise be cuda:0's on every rank.
+        device = getattr(self.runners[0], "device", None) if self.runners else None
+        if device is not None:
+            import torch
+
+            torch.cuda.set_device(device)
         with (
             zmq.Context() as ctx,
             make_zmq_socket(ctx, addr, zmq.PULL, bind=False, linger=0) as socket,
