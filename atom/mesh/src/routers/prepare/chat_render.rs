@@ -443,14 +443,9 @@ fn template_message(message: &Value, preserve_content: bool) -> Value {
         if name == "tool_calls" && preserve_content {
             for call in value.as_array_mut().into_iter().flatten() {
                 if let Some(Value::String(raw)) = call.pointer("/function/arguments").cloned() {
-                    // As ATOM does: a call without arguments may come back as "".
-                    call["function"]["arguments"] = if raw.trim().is_empty() {
-                        json!({})
-                    } else {
-                        serde_json::from_str(&raw)
-                            .or_else(|_| serde_json::from_str(&fix_invalid_json_escapes(&raw)))
-                            .unwrap_or_else(|_| json!({"_raw": raw}))
-                    };
+                    call["function"]["arguments"] = serde_json::from_str(&raw)
+                        .or_else(|_| serde_json::from_str(&fix_invalid_json_escapes(&raw)))
+                        .unwrap_or_else(|_| json!({"_raw": raw}));
                 }
             }
         }
@@ -707,8 +702,6 @@ mod tests {
         };
         assert_eq!(call(r#"{"p": "C:\kdir"}"#), json!({"p": "C:\\kdir"}));
         assert_eq!(call("{"), json!({"_raw": "{"}));
-        assert_eq!(call(""), json!({}));
-        assert_eq!(call("  "), json!({}));
     }
 
     /// V3.2 and V4 render their mode and V4 its effort as their checkpoints

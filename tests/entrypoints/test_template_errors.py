@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: MIT
-# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """A chat template's own refusal (``raise_exception``) is a 400 on every
-chat-shaped route, with the template's text; it was a 500. And a history tool
-call with empty ``arguments`` renders as ``{}``, not ``{"_raw": ""}``.
+chat-shaped route, with the template's text; it was a 500.
 
 The template is rendered by a real Hugging Face tokenizer built offline, so
 the error is the ``jinja2.TemplateError`` transformers raises for it."""
@@ -21,7 +21,7 @@ from atom.entrypoints.openai import api_server
 REFUSAL = "Conversation roles must alternate user/assistant/user/assistant/..."
 
 # A generic template that refuses a conversation whose user and assistant
-# turns do not alternate, and renders each tool call's arguments as JSON.
+# turns do not alternate.
 TEMPLATE = (
     "{%- for m in messages if m.role in ['user', 'assistant'] -%}"
     "{%- if (m.role == 'user') != (loop.index0 % 2 == 0) -%}"
@@ -29,9 +29,7 @@ TEMPLATE = (
     "{%- endif -%}"
     "{%- endfor -%}"
     "{%- for m in messages -%}"
-    "{{ m.role }}: {{ m.content }}"
-    "{%- for tc in m.tool_calls or [] %} call {{ tc.function.name }}"
-    " args={{ tc.function.arguments | tojson }};{% endfor %}\n"
+    "{{ m.role }}: {{ m.content }}\n"
     "{% endfor -%}"
     "assistant:"
 )
@@ -67,7 +65,6 @@ def server(monkeypatch):
     monkeypatch.setattr(api_server, "reasoning_toggle", None)
     monkeypatch.setattr(api_server, "custom_message_encoder", None)
     monkeypatch.setattr(api_server, "tool_call_parser_cls", None)
-    monkeypatch.setattr(api_server, "preserve_tool_call_arguments", False)
     monkeypatch.setattr(api_server, "mid_system_supported", True)
     monkeypatch.setattr(api_server, "tokenizer", tokenizer)
     monkeypatch.setattr(
@@ -137,26 +134,3 @@ def test_messages(server, stream, caplog):
     }
     assert server == []
     assert any(REFUSAL in r.getMessage() for r in caplog.records)
-
-
-@pytest.mark.parametrize("arguments", ["", "  "])
-def test_empty_history_tool_call_arguments_render_as_an_empty_object(server, arguments):
-    call = {
-        "id": "call_0",
-        "type": "function",
-        "function": {"name": "now", "arguments": arguments},
-    }
-    reply = _post(
-        "/v1/chat/completions",
-        {
-            "model": "m",
-            "max_tokens": 4,
-            "messages": [
-                {"role": "user", "content": "time?"},
-                {"role": "assistant", "content": "", "tool_calls": [call]},
-                {"role": "tool", "tool_call_id": "call_0", "content": "noon"},
-            ],
-        },
-    )
-    assert reply.status_code == 200, reply.text
-    assert "call now args={};" in server[0]

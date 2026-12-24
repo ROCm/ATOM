@@ -149,25 +149,6 @@ mod a_chat_template {
     }
 
     #[test]
-    fn test_assistant_tool_call_blank_arguments_are_an_empty_object() {
-        for blank in ["", "  "] {
-            let mut messages = vec![json!({
-                "role": "assistant",
-                "tool_calls": [{
-                    "id": "c1",
-                    "type": "function",
-                    "function": {"name": "now", "arguments": blank}
-                }]
-            })];
-            process_tool_call_arguments(&mut messages).unwrap();
-            assert_eq!(
-                messages[0]["tool_calls"][0]["function"]["arguments"],
-                json!({})
-            );
-        }
-    }
-
-    #[test]
     fn test_assistant_tool_call_invalid_json_returns_err() {
         let mut messages = vec![json!({
             "role": "assistant",
