@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """DeepSeek-V4.1 DSpark on the SGLang plugin: the sampled verify's top-p
 target probabilities with PyTorch's exact pivot and no vocabulary sort
 (`dspark_topp_verify_probs_patch`, `dspark_topp_pivot`).
@@ -6,7 +8,7 @@ target probabilities with PyTorch's exact pivot and no vocabulary sort
 CPU tests: the scan-chunk formula, the branch predicate, delegation, the
 adaptive guard, the registry switches, install only with the sampled draft,
 idempotent install and the version / source guards. GPU tests (skipped
-without a GPU and SGLang 0.5.22's renorm kernels):
+without a GPU and SGLang 0.5.23's renorm kernels):
 the patched build is bitwise SGLang's on adversarial tables -- ties at the
 cut, flat and uniform rows, top_p = 1, tiny top_p, mixed per-request top_p
 and temperature, thresholds placed on PyTorch's own cdf values and one ulp
@@ -78,11 +80,12 @@ def test_rounding_coef_is_conservative():
 
 
 class _Logits:
-    """A CUDA-looking [rows, vocab] tensor for the predicate (CPU-only tests)."""
+    """A CUDA-looking [num_tokens, vocab_size] tensor for the predicate
+    (CPU-only tests)."""
 
-    def __init__(self, rows=12, vocab=V, device="cuda"):
+    def __init__(self, num_tokens=12, vocab_size=V, device="cuda"):
         self.device = torch.device(device)
-        self.shape = (rows, vocab)
+        self.shape = (num_tokens, vocab_size)
 
     def dim(self):
         return len(self.shape)
@@ -100,7 +103,7 @@ def _info(bs=2, **kw):
 
 
 def test_takes_only_the_dense_top_p_branch():
-    x = _Logits(rows=12)
+    x = _Logits(num_tokens=12)
     assert patch.takes_exact_topp(x, _info(), 6, 2)
     assert not patch.takes_exact_topp(x, _info(need_top_k_sampling=True), 6, 2)
     assert not patch.takes_exact_topp(x, _info(need_top_p_sampling=False), 6, 2)
@@ -109,10 +112,10 @@ def test_takes_only_the_dense_top_p_branch():
 @pytest.mark.parametrize(
     "logits,bs",
     [
-        (_Logits(rows=12, device="cpu"), 2),
-        (_Logits(rows=12), 3),  # rows != bs * draft_token_num
-        (_Logits(rows=1026), 171),  # more than 512 rows
-        (_Logits(rows=12, vocab=1000), 2),
+        (_Logits(num_tokens=12, device="cpu"), 2),
+        (_Logits(num_tokens=12), 3),  # num_tokens != bs * draft_token_num
+        (_Logits(num_tokens=1026), 171),  # more than 512 tokens
+        (_Logits(num_tokens=12, vocab_size=1000), 2),
     ],
 )
 def test_other_tables_go_to_sglang(logits, bs):
@@ -120,7 +123,7 @@ def test_other_tables_go_to_sglang(logits, bs):
 
 
 def test_one_top_p_per_request_required():
-    x = _Logits(rows=12)
+    x = _Logits(num_tokens=12)
     assert not patch.takes_exact_topp(
         x,
         _info(top_ps=SimpleNamespace(numel=lambda: 12, device=torch.device("cuda"))),
@@ -143,7 +146,7 @@ def test_other_calls_reach_sglang_with_their_arguments(monkeypatch):
     guard = patch._Guard(counters, enabled=False)
     build = patch.make_exact_topp_build(original, None, counters, guard)
     kw = {
-        "next_token_logits": _Logits(rows=12),
+        "next_token_logits": _Logits(num_tokens=12),
         "sampling_info": _info(need_top_k_sampling=True),
         "draft_token_num": 6,
         "bs": 2,
@@ -169,7 +172,7 @@ def test_a_graph_capture_goes_to_sglang(monkeypatch):
     build = patch.make_exact_topp_build(original, None, counters, guard)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
     kw = {
-        "next_token_logits": _Logits(rows=12),
+        "next_token_logits": _Logits(num_tokens=12),
         "sampling_info": _info(),
         "draft_token_num": 6,
         "bs": 2,
@@ -193,7 +196,7 @@ class _FakeCounters:
         return out
 
 
-def _drive(guard, counters, n, fallback_per_call, rows=192):
+def _drive(guard, counters, n, fallback_per_call, num_tokens=192):
     picks = []
     for _ in range(n):
         use = guard.use_exact()
@@ -201,7 +204,7 @@ def _drive(guard, counters, n, fallback_per_call, rows=192):
         if use:
             counters.calls += 1
             counters.fallback += fallback_per_call
-            counters.budget_ms += patch.saving_ms(rows)
+            counters.budget_ms += patch.saving_ms(num_tokens)
     return picks
 
 
@@ -216,7 +219,7 @@ def test_saving_table():
 def test_guard_switches_when_fallbacks_cost_more_than_they_save():
     c = _FakeCounters()
     g = patch._Guard(c, enabled=True)
-    # 2 fallback rows a call at 192 rows: <= 10.6 ms of fallback against 5.59 ms saved
+    # 2 fallback tokens a call at 192 tokens: <= 10.6 ms of fallback against 5.59 ms saved
     picks = _drive(g, c, 4 * patch.GUARD_WINDOW, fallback_per_call=2)
     assert not all(picks) and g.epoch == 1  # one switch to SGLang's sort
     first_off = picks.index(False)
@@ -227,32 +230,40 @@ def test_guard_switches_when_fallbacks_cost_more_than_they_save():
     assert all(_drive(g, c, 3 * patch.GUARD_WINDOW, fallback_per_call=0))
 
 
-def _drive_rate(guard, counters, n, every, rows):
+def _drive_rate(guard, counters, n, every, num_tokens):
     picks = []
     for i in range(n):
-        picks += _drive(guard, counters, 1, 1 if i % every == 0 else 0, rows=rows)
+        picks += _drive(
+            guard, counters, 1, 1 if i % every == 0 else 0, num_tokens=num_tokens
+        )
     return picks
 
 
 def test_guard_keeps_the_exact_path_while_it_is_cheaper():
-    # one fallback row every 2nd call at 192 rows: <= 2.65 ms against 5.59 ms saved
+    # one fallback token every 2nd call at 192 tokens: <= 2.65 ms against 5.59 ms saved
     c = _FakeCounters()
     g = patch._Guard(c, enabled=True)
-    assert all(_drive_rate(g, c, 20 * patch.GUARD_WINDOW, 2, rows=192)) and g.epoch == 0
+    assert (
+        all(_drive_rate(g, c, 20 * patch.GUARD_WINDOW, 2, num_tokens=192))
+        and g.epoch == 0
+    )
 
 
-def test_guard_weighs_the_row_count():
-    # the same fallback rate at one request (6 rows) saves only 0.96 ms a call
+def test_guard_weighs_the_token_count():
+    # the same fallback rate at one request (6 tokens) saves only 0.96 ms a call
     c = _FakeCounters()
     g = patch._Guard(c, enabled=True)
-    assert not all(_drive_rate(g, c, 20 * patch.GUARD_WINDOW, 2, rows=6))
+    assert not all(_drive_rate(g, c, 20 * patch.GUARD_WINDOW, 2, num_tokens=6))
     assert g.epoch >= 1
 
 
 def test_guard_keeps_the_exact_path_on_rare_fallbacks():
     c = _FakeCounters()
     g = patch._Guard(c, enabled=True)
-    assert all(_drive_rate(g, c, 20 * patch.GUARD_WINDOW, 50, rows=6)) and g.epoch == 0
+    assert (
+        all(_drive_rate(g, c, 20 * patch.GUARD_WINDOW, 50, num_tokens=6))
+        and g.epoch == 0
+    )
 
 
 def test_guard_off_always_exact():
@@ -293,7 +304,8 @@ def test_switch_off_keeps_sglang(monkeypatch):
 
 
 def test_a_greedy_draft_does_not_install(monkeypatch, caplog):
-    # Its top-p-only verify takes the draw rule (`dspark_draw_verify_patch`):
+    # Its top-p-only verify takes the sample-and-match rule
+    # (`dspark_sample_and_match_verify_patch`):
     # no fingerprints, no GPU self-check, SGLang's function stays.
     pytest.importorskip("sglang")
     monkeypatch.setenv("SGLANG_DSPARK_USE_GREEDY_DRAFT", "1")
@@ -320,7 +332,7 @@ def test_guards_accept_the_supported_runtime():
     import sglang
 
     if sglang.__version__ not in SUPPORTED_SGLANG_VERSIONS:
-        pytest.skip("not SGLang 0.5.22")
+        pytest.skip("not SGLang 0.5.23")
     if (torch.__version__, torch.version.git_version) not in patch.PINNED_TORCH_BUILDS:
         pytest.skip("not the pinned PyTorch build")
     if not getattr(mods[0].build_speculative_verify_target_probs, patch._MARK, False):

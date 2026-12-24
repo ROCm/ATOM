@@ -113,13 +113,13 @@ class AttentionBackend(ABC):
 class AttentionMetadataBuilder(ABC, Generic[T]):
     """Abstract class for attention metadata builders."""
 
-    # Whether the builder keeps state it read from the checkpoint itself: a
-    # write of other weights in place (a weight cache `load`) leaves it.
-    keeps_checkpoint_state = False
-
     #: The builder holding the per-request state when this one does not: a
     #: draft's, set by `ModelRunner` once every builder exists.
     state_owner = None
+
+    def recapture_block_reason(self) -> str | None:
+        """Return a reason if this builder's state cannot be recaptured in place."""
+        return None
 
     @abstractmethod
     def __init__(self, block_size: int) -> None:
@@ -583,11 +583,37 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
         """
         return {}
 
+    @property
+    def has_private_kv_pools(self) -> bool:
+        """Whether live pools exist outside the runner's shared paged buffer."""
+        return False
+
+    @property
+    def kv_release_refusal(self) -> str | None:
+        """Why a KV release must keep this builder's memory resident, if it must."""
+        return None
+
+    def clear_private_kv_pools(self) -> None:
+        """Restore a live private pool to its initial contents on rollout reset."""
+        self.reset_cache_after_capture()
+
     def release_kv_pools(self) -> None:
         """Drop the backing of every pool this builder holds, keeping the
         declarations. A rollout sleep frees the runner's paged buffer, and a
         pool's views would hold it alive; `allocate_kv_cache_tensors` puts the
         backing back. A builder that holds no pool has nothing to drop.
+        """
+
+    def keeps_request_state(self) -> bool:
+        """Whether this builder keeps state per request that only
+        `release_requests` frees. Reported to the engine through
+        `ModelRunner.get_num_blocks`, which then sends finished requests."""
+        return False
+
+    def release_requests(self, request_ids) -> None:
+        """Free what this builder keeps per request for the finished
+        `request_ids`, after the last forward that carries them. A builder
+        that keeps nothing per request has nothing to free.
         """
 
     def build_kv_cache_tensor(self, module):

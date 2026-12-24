@@ -542,11 +542,20 @@ MULTI_STORE = {
 }
 
 
-def _hook_config(kv_transfer_config, dp_size=4):
+def _hook_config(kv_transfer_config, dp_size=4, enable_dwdp=False):
     return SimpleNamespace(
         kv_transfer_config=kv_transfer_config,
         parallel_config=SimpleNamespace(data_parallel_size=dp_size),
+        enable_dwdp=enable_dwdp,
     )
+
+
+def test_a_dwdp_engine_holds_for_itself_alone():
+    """DWDP engines do not step together: a hold delays only this engine, so
+    its budget is not divided by the DP size."""
+    engine = SimpleNamespace(_wake_event=threading.Event())
+    hook = load_wait.load_wait_hook(engine, _hook_config(STORE, enable_dwdp=True))
+    assert hook is not None and hook.state.dp_size == 1
 
 
 def test_load_wait_hook_follows_its_envs(monkeypatch):
@@ -847,6 +856,7 @@ def test_sync_dp_state_carries_any_rank_decoding(engine_core, monkeypatch):
     p._shutting_down = False
     p.dp_group = object()
     p.scheduler = SimpleNamespace(has_running_decode=lambda: False)
+    p._dp_slot = None
     calls = []
     peer = {"decoding": 1}
 
@@ -855,14 +865,14 @@ def test_sync_dp_state_carries_any_rank_decoding(engine_core, monkeypatch):
         tensor[4] = max(int(tensor[4]), peer["decoding"])
 
     monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
-    assert p._sync_dp_state(True, False, False) == (True, False, False)
+    assert p._sync_dp_state(True, False, False) == (True, False, False, False)
     assert p.dp_group_decoding is True
     peer["decoding"] = 0
     p._sync_dp_state(True, False, False)
     assert p.dp_group_decoding is False
     p.scheduler = SimpleNamespace(has_running_decode=lambda: True)
     p._sync_dp_state(True, False, False)
-    assert calls[-1] == [1, 0, 0, 0, 1]  # this rank's own decode is sent
+    assert calls[-1][:5] == [1, 0, 0, 0, 1]  # this rank's own decode is sent
     assert p.dp_group_decoding is True
     assert len(calls) == 3  # one collective per sync
 

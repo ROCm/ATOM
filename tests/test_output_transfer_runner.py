@@ -3,6 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Runner wiring only; storage and protocol tests do not require this import."""
 
+import sys
 import weakref
 from types import SimpleNamespace
 from unittest import mock
@@ -13,6 +14,10 @@ import torch
 from aiter_stub import atom_without_aiter
 
 runner_module = None  # bound by `_runner_module` for the whole file
+
+
+def attach_host_mirror(*args):
+    return runner_module.attach_host_mirror(*args)
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -98,7 +103,7 @@ def test_postprocess_submits_prefill_or_final_broadcast_counts(
         tokenID_processor=processor,
         sampler=mock.Mock(return_value=sampled[:, 0]),
         rejection_sampler=SimpleNamespace(
-            forward=mock.Mock(return_value=(sampled, verdict)),
+            verify=mock.Mock(return_value=(sampled, verdict)),
         ),
         drafter=SimpleNamespace(lossless=None),
         forward_done_event=mock.Mock(),
@@ -147,12 +152,13 @@ class _Reached(Exception):
 @pytest.mark.parametrize("all_greedy", [False, True])
 @pytest.mark.parametrize("verified", [False, True])
 @pytest.mark.parametrize("armed", [False, True])
-def test_a_filtered_batch_reaches_one_law_for_every_draw(
+def test_a_filtered_batch_reaches_one_law_for_every_sample(
     monkeypatch, verified, armed, all_greedy
 ):
-    """The ratio verify gets the drafter's q and the batch's own `top_ks`/`top_ps`; the
-    bonus and an unarmed exact-match draw stay `Sampler`'s, one law per
-    process. An all-greedy verify asks for neither."""
+    """Armed and sampled, the ratio verify gets the drafter's inputs for the
+    batch's own temperatures and `top_ks`/`top_ps` and samples the bonus itself;
+    otherwise the bonus and an exact-match sample are `Sampler`'s, one law per
+    process. An all-greedy verify samples no target."""
     bs = 2
     temperatures, top_ks, top_ps = torch.ones(bs), torch.tensor([5, 0]), 0.9
     spec = (
@@ -160,6 +166,8 @@ def test_a_filtered_batch_reaches_one_law_for_every_draw(
             bonus_logits_indices=torch.tensor([1, 3]),
             target_logits_indices=torch.tensor([0, 2]),
             cu_num_draft_tokens=torch.tensor([1, 2]),
+            num_spec_steps=1,
+            input_ids=torch.zeros(4, dtype=torch.int64),
         )
         if verified
         else None
@@ -169,17 +177,22 @@ def test_a_filtered_batch_reaches_one_law_for_every_draw(
         "get_forward_context",
         lambda: SimpleNamespace(spec_decode_metadata=spec),
     )
+    rejection_module = sys.modules[runner_module.RejectionSampler.__module__]
     monkeypatch.setattr(
-        runner_module, "get_tp_group", lambda: SimpleNamespace(world_size=1)
+        rejection_module, "get_tp_group", lambda: SimpleNamespace(world_size=1)
     )
-    ratio = object() if armed else None
-    lossless = SimpleNamespace(verify_inputs=mock.Mock(return_value=ratio))
-    drafter = SimpleNamespace(lossless=lossless)
+    ratio_verify = mock.Mock(side_effect=_Reached)
+    monkeypatch.setattr(rejection_module, "ratio_verify", ratio_verify)
+    lossless = (
+        SimpleNamespace(verify_inputs=mock.Mock(), ids_agree=False) if armed else None
+    )
+    rejection = runner_module.RejectionSampler()
+    rejection.forward = mock.Mock(side_effect=_Reached)
     runner = SimpleNamespace(
         tokenID_processor=SimpleNamespace(zero_spec_counts=torch.zeros(8)),
         sampler=mock.Mock(side_effect=None if verified else _Reached),
-        rejection_sampler=SimpleNamespace(forward=mock.Mock(side_effect=_Reached)),
-        drafter=drafter,
+        rejection_sampler=rejection,
+        drafter=SimpleNamespace(lossless=lossless),
         _served=None,
         _settle_outputs=None,
         structured_output=None,
@@ -208,22 +221,25 @@ def test_a_filtered_batch_reaches_one_law_for_every_draw(
             runner_module.LmHeadOutput(None, torch.zeros(4, 8)),
             hidden_states=None,
         )
-    runner.sampler.assert_called_once()
     if not verified:
+        runner.sampler.assert_called_once()
         return
-    if all_greedy:
-        lossless.verify_inputs.assert_not_called()
-        assert runner.rejection_sampler.forward.call_args.kwargs["ratio"] is None
+    by_ratio = armed and not all_greedy
+    assert ratio_verify.called is by_ratio
+    assert rejection.forward.called is not by_ratio
+    if by_ratio:
+        passed_bs, sampling = lossless.verify_inputs.call_args.args
+        assert passed_bs == bs and sampling.temperatures is temperatures
+        assert sampling.top_ks is top_ks and sampling.top_ps is top_ps
+        assert not runner.sampler.called
         assert not runner.sampler.sample_verification_tokens.called
         return
-    passed_bs, passed_temps, passed_ks, passed_ps = (
-        lossless.verify_inputs.call_args.args
-    )
-    assert passed_bs == bs and passed_temps is temperatures
-    assert passed_ks is top_ks and passed_ps is top_ps
-    assert runner.rejection_sampler.forward.call_args.kwargs["ratio"] is ratio
-    # Unarmed, the exact-match draw is the flag-off law, as the bonus is.
-    assert runner.sampler.sample_verification_tokens.called is not armed
+    if armed:
+        lossless.verify_inputs.assert_not_called()
+    # Off the ratio verify, the bonus and the exact-match sample are the
+    # flag-off law.
+    runner.sampler.assert_called_once()
+    assert runner.sampler.sample_verification_tokens.called is not all_greedy
 
 
 @pytest.mark.parametrize(
@@ -234,11 +250,11 @@ def test_a_filtered_batch_reaches_one_law_for_every_draw(
         ([4, 4], [1.0, 1.0]),
         ([4], [0.9]),
     ],
-    ids=["uniform-p", "per-row-p", "no-p", "bs1"],
+    ids=["uniform-p", "per-request-p", "no-p", "bs1"],
 )
 def test_a_uniform_k_reaches_the_sampler_as_a_scalar(ks, ps):
     """As on the default path, whatever top-p sits beside it: keeping top-k
-    ties is `Sampler`'s rule alone (`Sampler._per_row_k`)."""
+    ties is `Sampler`'s rule alone (`Sampler._per_token_k`)."""
     import numpy as np
 
     bs = len(ks)
@@ -260,7 +276,9 @@ def test_a_uniform_k_reaches_the_sampler_as_a_scalar(ks, ps):
         required_channel=None,
         structured_requests=None,
     )
-    _, top_ks, _, _, _ = runner_module.ModelRunner.prepare_sample(runner, batch, group)
+    _, top_ks, _, _, _ = runner_module.ModelRunner.prepare_sample(
+        runner, batch, group, bs
+    )
     assert type(top_ks) is int and top_ks == ks[0]
     assert group.counts[group.indices["top_ks"]] is None
 
@@ -268,8 +286,8 @@ def test_a_uniform_k_reaches_the_sampler_as_a_scalar(ks, ps):
 @pytest.mark.parametrize(
     "ks, ps", [([-1, -1], [1.0, 1.0]), ([4, 4], [0.9, 0.9]), ([4, -1], [1.0, 0.7])]
 )
-def test_a_lossless_draft_gets_every_rows_filters_published(ks, ps):
-    """The draft samples within each row's own filters, read from the target's
+def test_a_lossless_draft_gets_every_requests_filters_published(ks, ps):
+    """The draft samples within each request's own filters, read from the target's
     buffers, so they are published whatever the batch holds: off and uniform
     filters included. `Sampler` and the verify still get the batch's scalars
     where it is uniform, so a uniform filter keeps its own variant."""
@@ -303,7 +321,7 @@ def test_a_lossless_draft_gets_every_rows_filters_published(ks, ps):
         total_tokens_num_prefill=0,
     )
     _, top_ks, top_ps, _, _ = runner_module.ModelRunner.prepare_sample(
-        runner, batch, group
+        runner, batch, group, bs
     )
     assert buffers["top_ks"].np[:bs].tolist() == ks
     np.testing.assert_array_equal(buffers["top_ps"].np[:bs], np.float32(ps))
@@ -356,10 +374,16 @@ def test_the_draft_q_lookup_is_gated_like_its_consumer(temps, prefill, verifies)
         is_dummy_run=False,
         total_tokens_num_prefill=prefill,
     )
-    *_, all_greedy, _ = runner_module.ModelRunner.prepare_sample(runner, batch, group)
+    # The block runs padded past the scheduled requests (a capture size).
+    running_bs = bs + 2
+    *_, all_greedy, _ = runner_module.ModelRunner.prepare_sample(
+        runner, batch, group, running_bs
+    )
     consumer_reads_q = not all_greedy and runner._verifies_drafts(batch, prefill > 0)
     assert consumer_reads_q is verifies
     assert staged.call_args.kwargs["verifies"] is verifies
+    # The race decides on the rows the block runs, not the scheduled ones.
+    assert staged.call_args.kwargs["running_bs"] == running_bs
     # Into the publication the sampling inputs ride: one upload.
     assert staged.call_args.args[2] is group
 
@@ -368,7 +392,10 @@ def test_the_draft_q_lookup_is_gated_like_its_consumer(temps, prefill, verifies)
 def test_output_capacity_follows_server_limit_and_warmup_floor(max_num_seqs):
     runner = SimpleNamespace(
         config=SimpleNamespace(
-            pipeline_parallel_size=1, kv_transfer_config={}, max_num_seqs=max_num_seqs
+            pipeline_parallel_size=1,
+            kv_transfer_config={},
+            max_num_seqs=max_num_seqs,
+            enable_dwdp=False,
         ),
         attn_family=SimpleNamespace(has_recurrent_state=False),
         device="cuda",
@@ -500,6 +527,7 @@ def test_an_armed_runner_binds_the_draft_and_arms_the_ratio_verify(
         sampler=SimpleNamespace(keep_ties=mock.Mock()),
         rejection_sampler=SimpleNamespace(arm_ratio=mock.Mock()),
         device="cpu",
+        model=torch.nn.Module(),
     )
     config = SimpleNamespace(max_num_seqs=8, torch_dtype=torch.bfloat16)
     runner_module.ModelRunner._arm_lossless(runner, config)
@@ -507,10 +535,10 @@ def test_an_armed_runner_binds_the_draft_and_arms_the_ratio_verify(
         runner.sampler.keep_ties.assert_not_called()
         runner.rejection_sampler.arm_ratio.assert_not_called()
         return
-    lossless.bind_target.assert_called_once_with(runner.forward_vars, model)
+    lossless.bind_target.assert_called_once_with(runner.forward_vars, runner.drafter)
     runner.sampler.keep_ties.assert_called_once_with(top_ks.gpu)
     runner.rejection_sampler.arm_ratio.assert_called_once_with(
-        8, 3, 160, torch.bfloat16, "cpu", block=block
+        8, 3, 160, torch.bfloat16, "cpu", block=block, vocab_shard_counts=(1,)
     )
 
 
@@ -558,6 +586,7 @@ def test_a_middle_stage_waits_for_the_relayed_aux_where_it_packs_it(monkeypatch,
     runner = SimpleNamespace(
         config=SimpleNamespace(prefill_context_parallel_size=1),
         sp_mega_moe=None,
+        _step_override=None,
         _detailed_label_suffix=lambda batch: "",
         _setup_pp_shared_indexer=lambda: None,
         _dynamic_chunking=mock.Mock(),
@@ -576,3 +605,84 @@ def test_a_middle_stage_waits_for_the_relayed_aux_where_it_packs_it(monkeypatch,
     assert runner_module.ModelRunner.run_model(runner, torch.zeros(4)) is None
     aux = ["wait aux", ("pack", "aux in", 4)] if relay else []
     assert seen == ["received", *aux, (out, "aux out" if relay else None)]
+
+
+class _NoCopyTensor:
+    """A served step's output: already in host memory (its host mirror, readable once
+    `host_ready` completes). A D2H of it is a bug."""
+
+    def __init__(self, host_values):
+        self.host_ready = mock.Mock()
+        attach_host_mirror(self, host_values, self.host_ready)
+
+    def to(self, device, non_blocking=False):
+        raise AssertionError("a source in host memory must not be copied D2H")
+
+
+def test_a_source_in_host_memory_is_read_in_place_without_a_copy(cpu_processor):
+    processor = cpu_processor
+    ids = _NoCopyTensor(torch.tensor([[5, 6], [7, 8]], dtype=torch.int32))
+    copy_done = mock.Mock()
+    processor.send_to_cpu_async(ids, processor.token_ids_cpu, mock.Mock(), copy_done)
+    assert len(processor.token_ids_cpu) == 1
+    token_ids = processor.recv_async_output(processor.token_ids_cpu)
+    ids.host_ready.synchronize.assert_called_once()
+    copy_done.synchronize.assert_not_called()  # no copy was queued
+    assert token_ids.tolist() == [[5, 6], [7, 8]]
+    assert processor.token_ids_cpu == []
+    assert processor.recv_logprobs() is None
+
+
+def test_a_logprob_request_keeps_its_d2h_even_from_a_host_source(cpu_processor):
+    processor = cpu_processor
+    ids = _FakeGpuTensor(torch.tensor([3, 4], dtype=torch.int32))
+    ids.host_ready = mock.Mock()
+    attach_host_mirror(
+        ids, torch.tensor([9, 9], dtype=torch.int32), ids.host_ready
+    )  # must be ignored
+    logprobs = _FakeGpuTensor(torch.tensor([-0.5, -1.5]))
+    copy_done = mock.Mock()
+    processor.send_to_cpu_async(
+        ids, processor.token_ids_cpu, mock.Mock(), copy_done, gpu_logprobs=logprobs
+    )
+    assert processor.recv_async_output(processor.token_ids_cpu).tolist() == [3, 4]
+    copy_done.synchronize.assert_called_once()
+    ids.host_ready.synchronize.assert_not_called()
+    assert processor.recv_logprobs().tolist() == [-0.5, -1.5]
+
+
+def test_a_host_viewed_spec_status_is_received_from_host_memory(cpu_processor):
+    processor = cpu_processor
+    host = torch.tensor([[1, 0], [2, 3]], dtype=torch.int32)  # [bonus; reject]
+    status = torch.zeros(2, 2, dtype=torch.int32)  # the device tensor: unused
+    status.host_ready = mock.Mock()
+    attach_host_mirror(status, host, status.host_ready)
+    processor.spec_status_queue.send(status)
+    slot = processor.spec_status_queue._pending[0]
+    assert slot.host is not None
+    rejected, bonus = processor.spec_status_queue.receive()
+    status.host_ready.synchronize.assert_called_once()
+    assert rejected.tolist() == [2, 3] and bonus.tolist() == [1, 0]
+    # the received arrays are the caller's own, not views of the host pair
+    host.fill_(0)
+    assert rejected.tolist() == [2, 3]
+
+
+def test_host_mirror_lookup_works_for_multi_element_tensors():
+    """A real multi-element tensor as the key: lookup must not compare tensors
+    (``==`` is elementwise), and an equal-valued other tensor has no mirror."""
+    from atom.model_engine import output_transfer as ot
+
+    out = torch.zeros(4)
+    host = torch.ones(4)
+    ready = object()
+    ot.attach_host_mirror(out, host, ready)
+    got = ot.host_mirror(out)
+    assert got is not None and got[0] is host and got[1] is ready
+    assert ot.host_mirror(torch.zeros(4)) is None
+    key = id(out)
+    del out
+    import gc
+
+    gc.collect()
+    assert key not in ot._HOST_MIRRORS

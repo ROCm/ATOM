@@ -77,7 +77,8 @@ pub(crate) struct RoutingChat {
     pub messages: Vec<ChatMessage>,
     /// For ATOM backends: one digest of the chat up to and including its last
     /// media part, with whether each image's `detail` is `"low"`, the one value
-    /// that changes its pixels; it goes before the routing text and before the
+    /// whose pixels differ from the others' (every other value scales alike,
+    /// past the side limit only); it goes before the routing text and before the
     /// templated prompt. ATOM keys every KV block of a media prompt by its
     /// media's pixels and token positions, so two prompts that differ only in an
     /// image, in whether its `detail` is low or in the text before an image share
@@ -185,6 +186,22 @@ fn media_parts(request: &ChatCompletionRequest) -> impl Iterator<Item = (&'stati
         .filter_map(media_url)
 }
 
+/// A generate request's media (`ParsedInference::media_count`).
+fn generate_media_count(generate: &GenerateRequest) -> usize {
+    fn items(data: &serde_json::Value) -> usize {
+        match data {
+            serde_json::Value::Array(values) => values.iter().map(items).sum(),
+            serde_json::Value::Null => 0,
+            _ => 1,
+        }
+    }
+    let items = |data: &Option<serde_json::Value>| data.as_ref().map_or(0, items);
+    items(&generate.image_data)
+        + items(&generate.video_data)
+        + items(&generate.audio_data)
+        + usize::from(generate.input_embeds.is_some())
+}
+
 /// A media part's kind and URL; `None` for text.
 fn media_url(part: &ContentPart) -> Option<(&'static str, &str)> {
     match part {
@@ -238,7 +255,8 @@ fn front_digest(request: &ChatCompletionRequest, digested: &[ChatMessage]) -> St
         .as_array_mut()
         .expect("media is a content part")
         .truncate(part + 1);
-    // Only `detail: "low"` changes an image's pixels; any other value leaves them.
+    // Only `detail: "low"` changes an image's pixels from the other values',
+    // which all scale alike (past the side limit only).
     let low_details: Vec<bool> = request
         .messages
         .iter()
@@ -490,22 +508,9 @@ impl ParsedInference {
     /// nested as a batch's are, count the non-null items they hold, so `[]`
     /// and `[[],[]]` count none), and its `input_embeds` as one.
     pub(crate) fn media_count(&self) -> usize {
-        fn items(data: &serde_json::Value) -> usize {
-            match data {
-                serde_json::Value::Array(values) => values.iter().map(items).sum(),
-                serde_json::Value::Null => 0,
-                _ => 1,
-            }
-        }
         match self {
             Self::Chat(chat) => media_parts(chat).count(),
-            Self::Generate(generate) => {
-                let items = |data: &Option<serde_json::Value>| data.as_ref().map_or(0, items);
-                items(&generate.image_data)
-                    + items(&generate.video_data)
-                    + items(&generate.audio_data)
-                    + usize::from(generate.input_embeds.is_some())
-            }
+            Self::Generate(generate) => generate_media_count(generate),
             Self::Completion(_) | Self::Messages(_) | Self::Responses(_) => 0,
         }
     }
@@ -536,6 +541,16 @@ impl ParsedInference {
             front,
         };
         (metadata, Some(routed))
+    }
+
+    /// Whether a chat has a content part other than text.
+    pub(crate) fn chat_carries_media(chat: &ChatCompletionRequest) -> bool {
+        media_parts(chat).next().is_some()
+    }
+
+    /// Whether a `/generate` request has image, video, audio or embedding input.
+    pub(crate) fn generate_carries_media(generate: &GenerateRequest) -> bool {
+        generate_media_count(generate) > 0
     }
 
     pub fn chat(&self) -> Option<&ChatCompletionRequest> {

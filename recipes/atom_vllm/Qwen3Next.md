@@ -18,7 +18,7 @@ The ATOM vLLM plugin backend keeps the standard vLLM CLI, server APIs, and gener
 TP=1
 export ATOM_ENABLE_QK_NORM_ROPE_CACHE_QUANT_FUSION=1
 export ATOM_USE_CUSTOM_ALL_GATHER=0
-export ATOM_USE_FLYDSL_GDR=1
+export ATOM_GDN_DECODE_BACKEND=flydsl
 export ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE=0
 export GATED_DELTA_RULE_TRITON_AUTOTUNE=1
 if [ "${TP}" != "1" ]; then export AITER_QUICK_REDUCE_QUANTIZATION=INT4; fi
@@ -46,7 +46,7 @@ vllm serve Qwen/Qwen3-Next-80B-A3B-Instruct-FP8 \
 TP=1
 export ATOM_ENABLE_QK_NORM_ROPE_CACHE_QUANT_FUSION=1
 export ATOM_USE_CUSTOM_ALL_GATHER=0
-export ATOM_USE_FLYDSL_GDR=1
+export ATOM_GDN_DECODE_BACKEND=flydsl
 export ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE=0
 export GATED_DELTA_RULE_TRITON_AUTOTUNE=1
 if [ "${TP}" != "1" ]; then export AITER_QUICK_REDUCE_QUANTIZATION=INT4; fi
@@ -98,6 +98,8 @@ vllm bench serve \
 ### Optional: Enable Profiling
 
 If you want to collect profiling trace, you can use the same API as default vLLM to add `--profiler-config "$profiler_config"` to the `vllm serve` command above.
+
+Start the server with `ROCPROFILER_REGISTER_ENABLED=1`: the image sets it to 0, and at 0 the trace has no GPU kernels.
 
 ```bash
 profiler_config=$(printf '{"profiler":"torch","torch_profiler_dir":"%s","torch_profiler_with_stack":true,"torch_profiler_record_shapes":true}' \

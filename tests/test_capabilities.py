@@ -10,6 +10,8 @@ collective while the rest went elsewhere, deadlocking the group with no error.
 So advertising it is worse than not knowing about it.
 """
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from torch import nn
@@ -33,6 +35,7 @@ class _Parallel:
 
 class _Config:
     tp_world_size = 4
+    kv_transfer_config = None
     pipeline_parallel_size = 3
     prefill_context_parallel_size = 2
     kv_cache_dtype = "fp8"
@@ -45,8 +48,24 @@ def _model(fp8):
     layer.weight = nn.Parameter(torch.zeros(2, 2, dtype=dtype), requires_grad=False)
     if fp8:
         layer.weight_scale = nn.Parameter(torch.ones(1), requires_grad=False)
+        layer.quant_type = SimpleNamespace(name="per_Token")
     model = nn.Module()
     model.layer = layer
+    return model
+
+
+def _fp8_experts_model():
+    """An MoE whose FP8 experts a sync requantizes, and nothing else in FP8:
+    FusedMoE keeps ``w13_weight_scale`` / ``w2_weight_scale``, no ``weight_scale``."""
+    experts = nn.Module()
+    for name in ("w13_weight", "w2_weight"):
+        fp8 = torch.zeros(2, 4, 4, dtype=torch.float8_e4m3fn)
+        setattr(experts, name, nn.Parameter(fp8, requires_grad=False))
+        scale = nn.Parameter(torch.ones(2, 4, 1), requires_grad=False)
+        setattr(experts, f"{name}_scale", scale)
+    experts.requantizes_synced_experts = lambda: True
+    model = nn.Module()
+    model.experts = experts
     return model
 
 
@@ -55,6 +74,8 @@ class _Runner(CapabilityProviderMixin):
 
     # Inherited by every RLHFModelRunner, quantised or not.
     _is_fp8_param = staticmethod(WeightUpdaterMixin._is_fp8_param)
+    _requantized_on_sync = WeightUpdaterMixin._requantized_on_sync
+    attn_metadata_builder = SimpleNamespace(kv_release_refusal=None)
 
     def __init__(self, rank=0, methods=(), fp8=False, vocab=0):
         self.rank = rank
@@ -149,6 +170,19 @@ def test_fp8_is_claimed_by_the_weights_not_by_the_helper():
     assert "fp8_weight_update" not in bf16.get_worker_capabilities()["features"]
 
 
+def test_fp8_experts_a_sync_requantizes_claim_fp8_weight_update():
+    """A rollout whose only FP8 weights are the experts a sync requantizes
+    (ptpc_fp8 with the experts alone quantized) does FP8 weight updates;
+    asking ``_is_fp8_param`` alone missed it, FusedMoE having no
+    ``weight_scale``."""
+    runner = _Runner()
+    runner.model = _fp8_experts_model()
+    assert "fp8_weight_update" in runner.get_worker_capabilities()["features"]
+
+    runner.model.experts.requantizes_synced_experts = lambda: False
+    assert "fp8_weight_update" not in runner.get_worker_capabilities()["features"]
+
+
 def test_rdma_is_claimed_where_the_receiver_takes_a_stream():
     """The receiver decides, and says why where it does not take one."""
     runner = _Runner()
@@ -158,6 +192,43 @@ def test_rdma_is_claimed_where_the_receiver_takes_a_stream():
     report = runner.get_worker_capabilities()
     assert "rdma_weight_receive" not in report["features"]
     assert report["unavailable"]["rdma_weight_receive"] == "pipeline_parallel_size=2"
+
+
+def test_a_worker_advertises_only_the_memory_sleep_can_free():
+    from aiter_stub import atom_without_aiter
+
+    with atom_without_aiter() as import_module:
+        backends = import_module("atom.model_ops.attentions.backends")
+        v41 = import_module("atom.model_ops.attentions.deepseek_v41.backend")
+    runner = _Runner()
+    report = runner.get_worker_capabilities()
+    assert {"kv_release", "weight_release"} <= set(report["features"])
+    runner._reload_refusal = lambda: "unreloadable weights"
+    runner.config.kv_transfer_config = {"kv_connector": "lmcache_mp"}
+    runner.config.sleep_keeps_memory_resident = True
+    runner.enforce_eager = True  # Eager mode overrides the residency option.
+    report = runner.get_worker_capabilities()
+    assert "kv_release" not in report["features"]
+    assert "KV connector" in report["unavailable"]["kv_release"]
+    assert "weight_release" not in report["features"]
+    assert report["unavailable"]["weight_release"] == "unreloadable weights"
+    runner.enforce_eager = False
+    report = runner.get_worker_capabilities()
+    assert report["unavailable"] == {"weight_reload": "unreloadable weights"}
+    assert not {"kv_release", "weight_release"}.intersection(report["features"])
+    runner.config.kv_transfer_config = None
+    runner.config.sleep_keeps_memory_resident = False
+
+    for builder, refused in (
+        (backends.CommonAttentionBuilder, False),
+        (v41.DeepseekV41MetadataBuilder, True),
+    ):
+        # Read off the class: constructing a builder needs a model runner.
+        refusal = builder.kv_release_refusal.fget(None)
+        runner.attn_metadata_builder = SimpleNamespace(kv_release_refusal=refusal)
+        report = runner.get_worker_capabilities()
+        assert ("kv_release" in report["unavailable"]) is refused
+        assert ("kv_release" in report["features"]) is not refused
 
 
 def test_the_report_is_plain_data():
@@ -170,24 +241,17 @@ def test_the_report_is_plain_data():
     assert pickle.loads(pickle.dumps(report)) == report
 
 
-def test_the_provider_is_mixed_into_the_rlhf_runner():
-    """Otherwise get_capabilities() reaches a runner that cannot answer."""
-    import ast
-    import pathlib
+def test_the_rollout_runner_requires_capability_discovery():
+    from aiter_stub import atom_without_aiter
+    from conftest import atom_config_double
 
-    src = (
-        pathlib.Path(__file__).resolve().parent.parent
-        / "atom"
-        / "rollout"
-        / "model_runner_ext.py"
-    ).read_text()
-    cls = next(
-        n
-        for n in ast.parse(src).body
-        if isinstance(n, ast.ClassDef) and n.name == "RLHFModelRunner"
-    )
-    bases = {b.id for b in cls.bases if isinstance(b, ast.Name)}
-    assert "CapabilityProviderMixin" in bases, f"bases are {bases}"
+    with atom_without_aiter() as load:
+        runner = load("atom.rollout").RLHFModelRunner
+        assert issubclass(
+            runner, load("atom.rollout.capabilities").CapabilityProviderMixin
+        )
+        with pytest.raises(ValueError, match="weight_sync_runner"):
+            runner(0, atom_config_double(weight_sync_runner=False))
 
 
 # ── parsing a report ───────────────────────────────────────────────────────

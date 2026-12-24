@@ -6,6 +6,9 @@
 The load-bearing test is `test_head_vocab_sizes_match_checkpoint`: the derived
 per-layer row counts have to equal what DeepSeek-V4.1-Flash's config declares,
 which only happens if the prime search runs in exactly the reference order.
+
+The AITER-backed `EngramOp` and the tests that need the HIP runtime on a
+device are in tests/gpu/model_ops/engram/test_host_path.py.
 """
 
 import gc
@@ -19,28 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import pytest
 import torch
-from aiter_stub import gpu_stack_missing
-
-
-@pytest.fixture(autouse=True)
-def _single_rank(monkeypatch):
-    """`EngramOp` builds an ATOM layer, and those read the process group.
-
-    `linear` reaches AITER, which runs only where `gpu_stack_missing` says
-    so. Nothing that needs this patch can construct elsewhere either --
-    `make_op` skips first -- so there it is a no-op rather than a failure for
-    the host-path tests.
-    """
-    from types import SimpleNamespace
-
-    if gpu_stack_missing() is not None:
-        return
-    from atom.model_ops import linear
-
-    monkeypatch.setattr(
-        linear, "get_tp_group", lambda: SimpleNamespace(rank_in_group=0, world_size=1)
-    )
-
+from wait_helpers import WAIT_S
 
 from atom.model_ops.engram import host_memory as _host_memory
 from atom.model_ops.engram.host import (
@@ -56,9 +38,6 @@ from atom.model_ops.engram.mapping import (
     _next_prime,
 )
 from atom.model_ops.engram.tables import HostEmbeddingTable
-
-# The real one, for the device tests: a fixture below stubs it for the rest.
-_REAL_HOST_ALLOCATOR = _host_memory._host_allocator
 
 # The engram block of deepseek-ai/DeepSeek-V4.1-Flash config.json -> text_config.
 V41_FLASH = {
@@ -344,113 +323,7 @@ def test_wait_without_submit_is_a_noop():
     pf.shutdown()
 
 
-# --- device-side modules and the staging runtime ---
-
-
-def make_op(hidden=16, engram_hidden=24, hc=2):
-    """Unquantized, so the projection is BF16 -- the dtype `EngramHost` gathers
-    its rows into, and therefore what the embeddings below are.
-
-    The op is an ATOM layer and reaches AITER through it, so it is imported
-    here rather than at module scope: everything above this line is host
-    arithmetic that a CPU-only runner can and should still check.
-    """
-    missing = gpu_stack_missing()
-    if missing is not None:
-        pytest.skip(f"EngramOp builds an AITER-backed layer: {missing}")
-    from atom.model_ops.engram.device.layer import EngramOp
-
-    op = EngramOp(
-        layer_id=1, hidden_size=hidden, engram_hidden_size=engram_hidden, hc_mult=hc
-    )
-    op.process_weights_after_loading()
-    return op
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="ROCm GPU required")
-def test_engram_op_is_token_flat():
-    """ATOM residual streams are [num_tokens, hc, dim], not [batch, seq, ...]."""
-    op = make_op().cuda()
-    out = op(
-        torch.randn(5, 2, 16).cuda(),
-        torch.randn(5, 24, dtype=torch.bfloat16).cuda(),
-    )
-    assert out.shape == (5, 2, 16)
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="ROCm GPU required")
-def test_engram_op_accepts_leading_batch_dims():
-    op = make_op().cuda()
-    out = op(
-        torch.randn(2, 3, 2, 16).cuda(),
-        torch.randn(2, 3, 24, dtype=torch.bfloat16).cuda(),
-    )
-    assert out.shape == (2, 3, 2, 16)
-
-
-def test_engram_op_rejects_wrong_embedding_width():
-    with pytest.raises(ValueError, match="expected 24"):
-        make_op()(torch.randn(2, 2, 16), torch.randn(2, 25))
-
-
-def test_engram_op_rejects_wrong_branch_count():
-    with pytest.raises(ValueError, match="hc_mult=2"):
-        make_op()(torch.randn(2, 3, 16), torch.randn(2, 24))
-
-
-def test_engram_op_rejects_token_count_mismatch():
-    with pytest.raises(ValueError, match="tokens"):
-        make_op()(torch.randn(5, 2, 16), torch.randn(4, 24))
-
-
-def test_engram_op_has_no_short_conv():
-    """V4.1 omits the short causal convolution (tech report section 2.4.2)."""
-    assert not any("short_conv" in n for n, _ in make_op().named_modules())
-
-
-def test_wkv_is_fused_keys_then_value():
-    """The checkpoint stores hc_mult key projections first, then one value."""
-    op = make_op(hidden=16, hc=2)
-    assert op.wkv.weight.shape == (3 * 16, 24)
-    assert op.key_rows == 2 * 16
-
-
-def test_load_checkpoint_weights_validates_shapes():
-    op = make_op(hidden=16, engram_hidden=24, hc=2)
-    good = torch.zeros(3 * 16, 24)
-    with pytest.raises(ValueError, match="wkv is"):
-        op.load_checkpoint_weights(
-            torch.zeros(24, 48), torch.zeros(2, 16), torch.zeros(2, 16)
-        )
-    with pytest.raises(ValueError, match="k_weight is"):
-        op.load_checkpoint_weights(good, torch.zeros(3, 16), torch.zeros(2, 16))
-    with pytest.raises(ValueError, match="q_weight is"):
-        op.load_checkpoint_weights(good, torch.zeros(2, 16), torch.zeros(2, 8))
-
-
-def test_load_checkpoint_weights_dequantizes_blocks():
-    op = make_op(hidden=16, engram_hidden=32, hc=2)
-    rows, cols = 3 * 16, 32
-    wkv = torch.ones(rows, cols)
-    scale = torch.full((rows // 8, cols // 8), 3.0)
-    op.load_checkpoint_weights(
-        wkv, torch.ones(2, 16), torch.ones(2, 16), wkv_scale=scale, block=8
-    )
-    torch.testing.assert_close(
-        op.wkv.weight, torch.full((rows, cols), 3.0, dtype=torch.bfloat16)
-    )
-
-
-def test_load_checkpoint_weights_rejects_bad_scale_shape():
-    op = make_op(hidden=16, engram_hidden=32, hc=2)
-    with pytest.raises(ValueError, match="wkv scale is"):
-        op.load_checkpoint_weights(
-            torch.ones(48, 32),
-            torch.ones(2, 16),
-            torch.ones(2, 16),
-            wkv_scale=torch.ones(2, 2),
-            block=8,
-        )
+# --- the staging runtime ---
 
 
 def make_runtime() -> EngramHost:
@@ -1232,7 +1105,7 @@ def test_closing_a_dropper_waits_for_a_drop_in_progress(tmp_path, monkeypatch):
     drop = hm._source_dropper(src)
     worker = threading.Thread(target=drop, args=(0, src.nbytes))
     worker.start()
-    assert reading.wait(5), "the drop never started reading"
+    assert reading.wait(WAIT_S), "the drop never started reading"
     drop.close()
     worker.join()
     assert reads and not any(reads)
@@ -1537,72 +1410,6 @@ def test_a_shared_read_only_mapping_is_copied(monkeypatch, tmp_path):
     table.disable_uva()
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="ROCm GPU required")
-def test_a_failed_host_malloc_leaves_the_host_path_working():
-
-    allocator = _REAL_HOST_ALLOCATOR()
-    if allocator is None:
-        pytest.skip("no HIP runtime")
-    assert allocator.alloc(1 << 62) is None  # no machine has 4 EiB to lock
-    torch.ones(4, device="cuda").add_(1)
-    torch.cuda.synchronize()
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="ROCm GPU required")
-def test_the_hip_runtime_is_torchs_on_the_device():
-
-    from atom.model_ops.engram import host_memory
-
-    torch.zeros(1, device="cuda")
-    with open("/proc/self/maps") as maps:
-        loaded = {
-            line.split()[-1]
-            for line in maps
-            if os.path.basename(line.split()[-1]).startswith("libamdhip64.so")
-        }
-    host_memory._hip_runtime.cache_clear()
-    hip = host_memory._hip_runtime()
-    assert hip is not None and hip._name in loaded
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="ROCm GPU required")
-def test_a_shared_read_only_mapping_is_read_by_the_uva_kernel(monkeypatch, tmp_path):
-    """Copied from the file's shared mapping, the device kernel reads the rows
-    the file holds."""
-    import warnings
-
-    pytest.importorskip("triton")
-    from atom.model_ops.engram import host_memory
-    from atom.model_ops.engram.device.uva import UvaGather
-
-    monkeypatch.setattr(host_memory, "_host_allocator", _REAL_HOST_ALLOCATOR)
-    rows, width = 4099, 128
-    expected = torch.randn(rows, width).to(torch.bfloat16)
-    path = tmp_path / "table.bin"
-    expected.view(torch.int16).numpy().tofile(path)
-    raw = np.memmap(path, dtype=np.int16, mode="r", shape=(rows, width))
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", UserWarning)
-        tensor = torch.frombuffer(raw, dtype=torch.bfloat16).view(rows, width)
-    table = HostEmbeddingTable(tensor, rows, width)
-    assert table.enable_uva() is True
-    assert table.registered_shard()[0].data_ptr() != tensor.data_ptr()
-    # a second table, other rows: one launch reads each layer from its own
-    second = torch.randn(rows, width).to(torch.bfloat16)
-    other = HostEmbeddingTable(second.clone(), rows, width)
-    assert other.enable_uva() is True
-    ids = torch.tensor([[[0], [rows - 1], [77]], [[5], [77], [0]]], device="cuda")
-    out = torch.empty(2, 3, 1, width, dtype=torch.bfloat16, device="cuda")
-    gather = UvaGather([table, other], torch.device("cuda"))
-    gather(ids, out, head_start=0, local_heads=1, total_heads=1)
-    torch.cuda.synchronize()
-    assert torch.equal(out[0].cpu(), expected[[0, rows - 1, 77]].view(3, 1, width))
-    assert torch.equal(out[1].cpu(), second[[5, 77, 0]].view(3, 1, width))
-    del gather
-    table.disable_uva()
-    other.disable_uva()
-
-
 def _dp_runtime(monkeypatch, dp_world_size):
     """A runtime whose TP group is one GPU, in a DP group of `dp_world_size`."""
 
@@ -1613,7 +1420,10 @@ def _dp_runtime(monkeypatch, dp_world_size):
 
 
 def patch_single_rank_node_share(monkeypatch):
-    """`NodeShare`'s collectives as a group of one rank would answer them."""
+    """`NodeShare`'s collectives as a group of one rank would answer them,
+    the tables in memfd segments (no ROCr IPC handle, whatever this machine
+    has)."""
+    monkeypatch.setattr(_host_memory, "_ipc_export", lambda ptr, nbytes: None)
     monkeypatch.setattr(_host_memory.NodeShare, "size", property(lambda self: 1))
     monkeypatch.setattr(
         _host_memory.NodeShare, "all_gather", lambda self, value: [value]
@@ -1688,14 +1498,19 @@ def test_tp_shards_are_not_shared(monkeypatch):
 class FakeNodeShare:
     """A `NodeShare` without a process group. Its first `all_gather` (the
     ranks' `/proc` domains) answers `domains` (a peer's, by rank; this rank's
-    own by default), the second `peers` (a peer's `(pid, fd)` segment), each
-    with this rank's input in its own slot; `agree` answers its input, except
-    on its `refuse_agreement`-th call (a peer's refusal)."""
+    own by default), the second `handles` (a peer's ROCr IPC handle of its
+    node's tables; None by default, no IPC: the memfd segments), the third
+    `peers` (a peer's `(pid, fd)` segment), each with this rank's input in its
+    own slot; `agree` answers its input, except on its `refuse_agreement`-th
+    call (a peer's refusal)."""
 
-    def __init__(self, rank=0, peers=None, domains=None, refuse_agreement=None):
+    def __init__(
+        self, rank=0, peers=None, domains=None, refuse_agreement=None, handles=None
+    ):
         self.rank = rank
         self.peers = dict(peers or {})
         self.domains = dict(domains or {})
+        self.handles = dict(handles or {})
         self.size = len(self.peers) + 1
         self.refuse_agreement = refuse_agreement
         self.agreements = 0
@@ -1705,6 +1520,8 @@ class FakeNodeShare:
         self.gathers += 1
         if self.gathers == 1:
             answer = {r: self.domains.get(r, value) for r in self.peers}
+        elif self.gathers == 2:
+            answer = {r: self.handles.get(r) for r in self.peers}
         else:
             answer = self.peers
         return [value if r == self.rank else answer[r] for r in range(self.size)]
@@ -1750,9 +1567,12 @@ def record_mappings(monkeypatch):
 
 @pytest.fixture
 def shared_cudart(monkeypatch):
+    """The memfd segments' runtime: registration through `FakeCudart`, and no
+    ROCr IPC handle on this rank, whatever this machine has."""
     cudart = FakeCudart()
     monkeypatch.setattr(torch.cuda, "cudart", lambda: cudart)
     monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
+    monkeypatch.setattr(_host_memory, "_ipc_export", lambda ptr, nbytes: None)
     return cudart
 
 
@@ -1772,6 +1592,112 @@ def test_a_shared_copy_holds_the_sources_each_on_its_own_page(
     gc.collect()
     assert shared_cudart.registered == []
     assert len(_host_memory._PAGE_RUNS) == 0
+    assert opened[0].base is None
+
+
+HANDLE = bytes(range(32))
+
+
+@pytest.fixture
+def ipc(monkeypatch):
+    """ROCr IPC as a GTT buffer's would answer: this rank's handle `HANDLE`,
+    a peer's attach at a device address, recorded with every detach."""
+    calls = {"attach": [], "detach": [], "device_bytes": []}
+    allocator = FakeHostAllocator()
+    monkeypatch.setattr(_host_memory, "_host_allocator", lambda: allocator)
+    monkeypatch.setattr(_host_memory, "_ipc_export", lambda ptr, nbytes: HANDLE)
+
+    def attach(handle, nbytes):
+        calls["attach"].append((handle, nbytes))
+        return 0x7F0000000000
+
+    def device_bytes(lease, offset, nbytes):
+        # no device here: a host tensor of the size, its lease kept alive
+        calls["device_bytes"].append((lease, offset, nbytes))
+        return torch.zeros(nbytes, dtype=torch.uint8)
+
+    monkeypatch.setattr(_host_memory, "_ipc_attach", attach)
+    monkeypatch.setattr(_host_memory, "_ipc_detach", calls["detach"].append)
+    monkeypatch.setattr(_host_memory, "_device_bytes", device_bytes)
+    monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
+    calls["allocator"] = allocator
+    return calls
+
+
+def test_a_nodes_first_rank_fills_one_buffer_it_shares_by_handle(monkeypatch, ipc):
+    """Where every node's first rank exports its buffer (a GTT buffer), that
+    rank fills the whole layout itself, page after page, and no memfd is
+    made; the memory goes with the last view."""
+    opened = record_mappings(monkeypatch)
+    sources = shared_sources()
+    offsets, _ = page_offsets(sources)
+    share = FakeNodeShare(rank=0, peers={1: None})
+    views = _host_memory.pin_rows(sources, share=share)
+    assert views is not None and opened == []
+    base = views[0].data_ptr()
+    assert [v.data_ptr() - base for v in views] == offsets
+    for view, src in zip(views, sources, strict=True):
+        assert torch.equal(view, src)
+    assert ipc["attach"] == [] and len(ipc["allocator"].live) == 1
+    assert share.gathers == 2 and share.agreements == 1
+    del view, views
+    gc.collect()
+    assert ipc["allocator"].live == {}
+
+
+def test_a_peer_attaches_its_nodes_buffer_and_copies_nothing(monkeypatch, ipc):
+    """A node's other rank attaches its first rank's buffer by handle and
+    holds the tables at their offsets in it; it allocates and fills nothing,
+    and detaches once its views are gone."""
+    opened = record_mappings(monkeypatch)
+    sources = shared_sources()
+    offsets, total = page_offsets(sources)
+    share = FakeNodeShare(rank=1, peers={0: None}, handles={0: HANDLE})
+    views = _host_memory.pin_rows(sources, share=share)
+    assert views is not None and opened == []
+    assert ipc["attach"] == [(HANDLE, total)]
+    assert ipc["allocator"].calls == 0
+    assert [(off, n) for _, off, n in ipc["device_bytes"]] == [
+        (off, src.numel() * src.element_size())
+        for src, off in zip(sources, offsets, strict=True)
+    ]
+    for view, src in zip(views, sources, strict=True):
+        assert view.dtype == src.dtype and view.shape == src.shape
+    del view, views
+    ipc["device_bytes"].clear()
+    gc.collect()
+    assert ipc["detach"] == [0x7F0000000000]
+
+
+@pytest.mark.parametrize(
+    "handles, refuse", [({}, None), ({1: HANDLE}, 1)], ids=["no-handle", "refused"]
+)
+def test_a_node_without_a_handle_sends_every_rank_to_the_memfd_segments(
+    monkeypatch, shared_cudart, handles, refuse
+):
+    """One node's first rank exports nothing (its runner's memory is userptr),
+    or a rank cannot fill or attach the buffer (its refusal at the agreement):
+    every rank, on every node, takes the memfd segments, and a buffer this
+    rank allocated to export goes back at once."""
+    allocator = FakeHostAllocator()
+    monkeypatch.setattr(_host_memory, "_host_allocator", lambda: allocator)
+    monkeypatch.setattr(_host_memory, "_ipc_export", lambda ptr, nbytes: HANDLE)
+    opened = record_mappings(monkeypatch)
+    sources = shared_sources()
+    share = FakeNodeShare(
+        rank=0,
+        peers={1: (os.getpid(), 10**6)},
+        domains={1: ("other-boot", 1)},
+        handles=handles,
+        refuse_agreement=refuse,
+    )
+    views = _host_memory.pin_rows(sources, share=share)
+    assert views is not None and len(opened) == 1
+    assert allocator.calls == 1 and allocator.live == {}
+    for view, src in zip(views, sources, strict=True):
+        assert torch.equal(view, src)
+    del view, views
+    gc.collect()
     assert opened[0].base is None
 
 
@@ -1882,6 +1808,114 @@ def test_a_raising_step_votes_no_and_releases_what_it_took(
     assert share.agreements == {"stitch": 1, "fill": 2, "acquire": 3}[step]
     assert len(opened) == 1 and opened[0].base is None
     assert len(_host_memory._PAGE_RUNS) == 0
+
+
+def _file_mapped_sources(tmp_path):
+    """A table's values and block scales over shared read-only mappings of a
+    safetensors file, loaded through the checkpoint reader's own
+    `weights.shared_tensor`, as the Engram tables are."""
+    from safetensors.torch import save_file
+
+    from atom.models.deepseek_v41.weights import shared_tensor
+
+    tensors = {
+        "values": torch.randn(64, 1024).to(torch.bfloat16),
+        "scales": (torch.arange(64 * 1024) % 251).to(torch.uint8).view(64, 1024),
+    }
+    path = tmp_path / "engram.safetensors"
+    save_file(tensors, str(path))
+    return [shared_tensor(path, name) for name in tensors], list(tensors.values())
+
+
+def _mapped_whole_pages(tensor):
+    """Whole pages of `tensor` mapped in this process (`/proc/self/pagemap`);
+    its two edge pages, which a drop leaves, are not counted."""
+    page = mmap.PAGESIZE
+    lo = -(-tensor.data_ptr() // page)
+    hi = (tensor.data_ptr() + tensor.nbytes) // page
+    fd = os.open("/proc/self/pagemap", os.O_RDONLY)
+    try:
+        raw = os.pread(fd, 8 * (hi - lo), 8 * lo)
+    finally:
+        os.close(fd)
+    return int(np.count_nonzero(np.frombuffer(raw, dtype="<u8") >> np.uint64(63)))
+
+
+def _fill_from_file_mapped_sources(tmp_path, share):
+    sources, expected = _file_mapped_sources(tmp_path)
+    assert all(torch.equal(s, t) for s, t in zip(sources, expected, strict=True))
+    assert all(_mapped_whole_pages(s) > 0 for s in sources)
+    views = _host_memory.pin_rows(sources, share=share)
+    assert views is not None
+    # No checkpoint page is still mapped by this process once it is filled ...
+    assert [_mapped_whole_pages(s) for s in sources] == [0, 0]
+    # ... the copy holds the tables, and the source reads back from the page cache.
+    for view, src, want in zip(views, sources, expected, strict=True):
+        assert torch.equal(view, want)
+        assert torch.equal(src, want)
+    return views
+
+
+def test_the_ipc_owner_drops_the_checkpoint_pages_it_fills_from(
+    monkeypatch, ipc, tmp_path
+):
+    """The node's first rank fills the whole layout itself on the default
+    route, and drops each source's pages as it copies them."""
+    share = FakeNodeShare(rank=0, peers={1: None})
+    views = _fill_from_file_mapped_sources(tmp_path, share)
+    assert ipc["attach"] == [] and len(ipc["allocator"].live) == 1
+    del views
+    gc.collect()
+
+
+def test_a_memfd_segment_fill_drops_the_checkpoint_pages_it_reads(
+    monkeypatch, shared_cudart, tmp_path
+):
+    """On the memfd route each rank fills its own segment and drops the
+    checkpoint pages of that slice."""
+    views = _fill_from_file_mapped_sources(tmp_path, FakeNodeShare())
+    assert shared_cudart.registered
+    del views
+    gc.collect()
+    assert shared_cudart.registered == []
+
+
+def test_a_memfd_segment_starting_inside_a_source_drops_only_its_slice(
+    monkeypatch, shared_cudart, tmp_path
+):
+    """Rank 1 of 2: its segment starts inside the values (the cut is at half
+    the layout), so it reads the values' tail and the scales, and unmaps those
+    pages. The values' head is rank 0's, read from its memfd: this rank never
+    read it, and its pages stay as they were."""
+    sources, expected = _file_mapped_sources(tmp_path)
+    values, scales = sources
+    offsets, total = page_offsets(sources)
+    cut = _host_memory._segment_bounds(total, 2)[1]
+    assert 0 < cut < offsets[1]  # inside the values
+    head = _host_memory._as_bytes(values)[:cut]
+    tail = _host_memory._as_bytes(values)[cut:]
+    assert all(torch.equal(s, t) for s, t in zip(sources, expected, strict=True))
+    mapped_head = _mapped_whole_pages(head)
+    assert mapped_head > 0 and _mapped_whole_pages(tail) > 0
+    assert _mapped_whole_pages(scales) > 0
+    fd = os.memfd_create("engram_test")
+    try:
+        os.ftruncate(fd, cut)
+        os.pwrite(fd, head.numpy().tobytes(), 0)
+        share = FakeNodeShare(rank=1, peers={0: (os.getpid(), fd)})
+        views = _host_memory.pin_rows(sources, share=share)
+    finally:
+        os.close(fd)
+    assert views is not None
+    # what this rank read is unmapped, what it did not read is left as it was
+    assert _mapped_whole_pages(tail) == 0
+    assert _mapped_whole_pages(scales) == 0
+    assert _mapped_whole_pages(head) == mapped_head
+    for view, want in zip(views, expected, strict=True):
+        assert torch.equal(view, want)
+    del view, views
+    gc.collect()
+    assert shared_cudart.registered == []
 
 
 def test_a_peer_without_a_memfd_raises(monkeypatch, shared_cudart):

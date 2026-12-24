@@ -36,10 +36,12 @@ from atom.kv_transfer.disaggregation.types import (
 from atom.kv_transfer.offload import config as offcfg
 from atom.kv_transfer.offload.load_math import (
     chunk_floor,
+    load_start,
     loadable_hit,
     tier_load_tokens,
 )
 from atom.utils import envs
+from atom.utils.omp_threads import one_omp_thread
 
 logger = logging.getLogger("atom")
 _VALID_KV_ROLES = {"offload", "kv_both", "kv_producer", "kv_consumer"}
@@ -213,14 +215,21 @@ def build_offload_engine(
 
     ``gpu_connector_factory(cfg, meta)`` builds the LMCache
     ``GPUConnectorInterface`` once the validated chunk size and uint8 metadata
-    exist. Returns ``(engine, cfg, meta)``. The metadata forces uint8 shapes;
-    ``fmt`` is a tensor-accepting ``MemoryFormat`` purely to satisfy the
-    LocalCPU allocator.
+    exist. Returns ``(engine, cfg, meta)``. Each uint8 object is one opaque
+    ``EC_TD`` record with shape ``(1, nbytes)``, so allocation, eviction and
+    cleanup agree on its record dimension. Request token coverage is separate.
     """
-    from lmcache.v1.cache_engine import LMCacheEngineBuilder
-    from lmcache.v1.memory_management import MemoryFormat
+    from atom.kv_transfer.offload._lmcache_compat import import_inprocess
+    from atom.kv_transfer.offload.metadata import (
+        ATOMRawBytesLMCacheMetadata,
+        opaque_record_format,
+    )
 
-    from atom.kv_transfer.offload.metadata import ATOMRawBytesLMCacheMetadata
+    LMCacheEngineBuilder = import_inprocess(
+        "lmcache.v1.cache_engine",
+        "lmcache.inprocess.v1.cache_engine",
+        "LMCacheEngineBuilder",
+    )
 
     if cfg is None:
         cfg = offcfg.build_lmcache_config(getattr(config, "kv_transfer_config", None))
@@ -235,7 +244,7 @@ def build_offload_engine(
     engine = LMCacheEngineBuilder.get_or_create(
         engine_id, cfg, meta, gpu_connector, lambda t, s: None, lambda o, s: o
     )
-    engine.fmt = MemoryFormat.KV_2LTD
+    engine.fmt = opaque_record_format()
     engine.post_init()
     return engine, cfg, meta
 
@@ -309,8 +318,19 @@ class OffloadWorkerMixin:
         # private `_max_workers`.
         self.save_workers = n_save
         self.load_workers = n_load
+        # A save or a load hashes tokens and moves bytes; its torch CPU ops are
+        # a mask's fill and sum and, in a DeepSeek-V4 save, one host copy of
+        # the SLOT frame (a load borrows the stored frame and copies it to the
+        # device). Left at torch's default, the first of those over
+        # more than ATen's grain size (32768 elements: a prompt that long)
+        # gives the thread an OpenMP team of torch's intra-op size, whose idle
+        # workers busy-wait in every rank at once: a token-keyed save then
+        # stalls the decode steps beside it, and under GNU libgomp a tier load
+        # whose team is the process's only one takes twice as long.
         self._save_executor = ThreadPoolExecutor(
-            max_workers=n_save, thread_name_prefix=f"{thread_name_prefix}-save"
+            max_workers=n_save,
+            thread_name_prefix=f"{thread_name_prefix}-save",
+            initializer=one_omp_thread,
         )
         # The engine decided whether rings are consumed (`progress_doorbell.serve`):
         # its channel's address, or None.
@@ -319,7 +339,9 @@ class OffloadWorkerMixin:
         else:
             load_pool = ThreadPoolExecutor
         self._load_executor = load_pool(
-            max_workers=n_load, thread_name_prefix=f"{thread_name_prefix}-load"
+            max_workers=n_load,
+            thread_name_prefix=f"{thread_name_prefix}-load",
+            initializer=one_omp_thread,
         )
         self._lock = threading.Lock()
         self._done_save: set[SaveCompletionId] = set()
@@ -1040,7 +1062,7 @@ class OffloadSchedulerMixin(ABC):
         lmc: int,
         chunk: int,
     ) -> bool:
-        boundary = ((hbm + chunk - 1) // chunk) * chunk
+        boundary = load_start(hbm, chunk)
         remaining_after_boundary = lmc - boundary
         min_load = int(self._min_load_tokens)
         if boundary <= hbm or not tier_load_tokens(hbm, lmc, chunk, min_load):

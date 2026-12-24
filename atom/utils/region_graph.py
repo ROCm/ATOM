@@ -37,6 +37,7 @@ import threading
 import warnings
 import weakref
 from collections.abc import Callable
+from contextlib import contextmanager
 from typing import Any, ClassVar
 
 import torch
@@ -52,11 +53,19 @@ __all__ = [
     "forks",
     "graph_pool",
     "join_stream",
+    "on_scheduled_rows",
     "prefill_token_graph_capture",
+    "release_eager_cache",
+    "retain_eager_cache",
+    "scheduled_rows",
+    "takes_region",
     "token_graph",
 ]
 
 _local = threading.local()
+# Recordings under way in this process, on any thread (`_record_segments`):
+# a module global, so `takes_region` reads it without a thread-local lookup.
+_recordings = 0
 
 
 def _recorder() -> "_Recorder | None":
@@ -249,8 +258,10 @@ def _record_segments(fn: Callable, *args, pool=None, **kwargs) -> tuple[_Segment
     one), after a warmup run of the same shapes."""
     if _recorder() is not None:
         raise RuntimeError("recordings do not nest")
+    global _recordings
     recorder = _Recorder(pool)
     _local.recorder = recorder
+    _recordings += 1
     try:
         recorder.begin()
         output = fn(*args, **kwargs)
@@ -260,6 +271,7 @@ def _record_segments(fn: Callable, *args, pool=None, **kwargs) -> tuple[_Segment
         raise
     finally:
         _local.recorder = None
+        _recordings -= 1
 
 
 def eager_region(
@@ -277,6 +289,8 @@ def eager_region(
 
     Not recording, the method is called directly; a side stream forks exactly
     as `side_stream` does, so a whole-forward graph captures the same fork.
+    On the main stream there is nothing to fork (`side_stream(None)` only
+    yields it), so such a call enters no fork context.
     """
 
     def decorate(fn):
@@ -288,12 +302,84 @@ def eager_region(
             recorder = _recorder()
             if recorder is not None:
                 return recorder.eager(fn, args, kwargs, side, live)
+            if side is None:
+                return fn(*args, **kwargs)
             with forward_context.side_stream(side):
                 return fn(*args, **kwargs)
 
         return wrapper
 
     return decorate
+
+
+def scheduled_rows(rows: int) -> int:
+    """Of a forward's ``rows``, how many carry the step's scheduled tokens.
+    Fewer only on a prefill padded past them, as to a token-graph bucket:
+    `ModelRunner._padded_inputs` pads the step from `scheduled_tokens` up,
+    so the scheduled rows lead. Every row of a decode (its batch spans its
+    own padding) and of a forward off a step."""
+    context = forward_context.get_forward_context().context
+    if context is None or not context.is_prefill:
+        return rows
+    scheduled = context.scheduled_tokens
+    return scheduled if 0 < scheduled < rows else rows
+
+
+def takes_region(rows: int) -> bool:
+    """Whether a forward over ``rows`` rows must run its host-data work
+    through the work's `eager_region` and `on_scheduled_rows`: a token graph
+    is being recorded, or the step is a prefill padded past its scheduled
+    tokens (`scheduled_rows`). Otherwise both reduce to calling the work on
+    the arguments as they are, so the caller may call it directly. A replay
+    calls a recorded region itself, so this is read only on forwards that
+    run their Python: recordings and eager steps.
+
+    Cheapest answers first, as it runs once per layer: a prefill pads only
+    to a recorded prefill bucket (`ForwardMode._pad_to_token_graph`), so
+    with none recorded (TP, DP, SP or PCP > 1, a plugin) or above the
+    largest one, the step's context is not read. Under torch.compile it
+    answers True, so a compiled forward keeps the region path."""
+    if _recordings or torch.compiler.is_compiling():
+        return True
+    sizes = TokenGraph._sizes.get("prefill")
+    if sizes is None:
+        sizes = TokenGraph.captured_sizes("prefill")
+    if not sizes or rows > sizes[-1]:
+        return False
+    return scheduled_rows(rows) != rows
+
+
+# `atom.distributed.tp_rows._pad_rows`, once `on_scheduled_rows` has padded.
+_pad_rows = None
+
+
+def on_scheduled_rows(fn: Callable, *args, positions=None, **kwargs):
+    """``fn(*args, **kwargs)`` -- an eager region's work that reads
+    per-request state by row -- on a padded prefill's scheduled rows
+    (`scheduled_rows`), its result handed back at the forward's height
+    with zeros for the pad rows, which then write no state.
+
+    ``args`` lead with a tensor of the forward's rows on dim 0, and each
+    tensor among them is cut on dim 0; ``positions``, when given, holds the
+    rows on its last dim (a [rows] vector or an MRoPE plane [3, rows]) and
+    reaches ``fn`` by that name; ``kwargs`` pass as they are. When every row
+    is scheduled, ``fn`` takes the arguments themselves, uncut."""
+    if positions is not None:
+        kwargs["positions"] = positions
+    rows = args[0].shape[0]
+    live = scheduled_rows(rows)
+    if live == rows:
+        return fn(*args, **kwargs)
+    global _pad_rows
+    if _pad_rows is None:
+        # Bound on the first padded prefill: `tp_rows` needs AITER, which
+        # this module does not.
+        from atom.distributed.tp_rows import _pad_rows
+
+    args = tuple(a[:live] if isinstance(a, torch.Tensor) else a for a in args)
+    if positions is not None:
+        kwargs["positions"] = positions[..., :live]
+    return _pad_rows(fn(*args, **kwargs), rows - live)
 
 
 def prefill_token_graph_capture() -> bool:
@@ -337,6 +423,48 @@ def join_stream(*streams: torch.cuda.Stream | None) -> None:
         main.wait_stream(stream)
 
 
+@contextmanager
+def retain_eager_cache(enabled: bool):
+    """Keep primed eager allocations across target and draft request captures.
+
+    Scoped to this thread's startup or rollout recapture; other recordings keep PyTorch's
+    usual cache-clearing behavior. No allocator functions are replaced.
+    """
+    previous = getattr(_local, "retain_eager_cache", False)
+    _local.retain_eager_cache = enabled
+    try:
+        yield
+    finally:
+        _local.retain_eager_cache = previous
+
+
+@contextmanager
+def _capture_whole(graph, pool):
+    if getattr(_local, "retain_eager_cache", False):
+        # torch.cuda.graph.__enter__ empties the eager cache. Capture directly
+        # on the caller's current stream, as _Recorder.begin does, to keep it.
+        torch.cuda.synchronize()
+        graph.capture_begin(pool=pool, capture_error_mode="thread_local")
+        try:
+            yield
+        finally:
+            graph.capture_end()
+    else:
+        with torch.cuda.graph(
+            graph,
+            pool,
+            stream=torch.cuda.current_stream(),
+            capture_error_mode="thread_local",
+        ):
+            yield
+
+
+def release_eager_cache() -> None:
+    """Release free eager blocks unless the current capture retains them."""
+    if not getattr(_local, "retain_eager_cache", False):
+        torch.cuda.empty_cache()
+
+
 def _record_whole(fn: Callable, *args, pool=None, **kwargs) -> tuple[_Segments, Any]:
     """`_record_segments` with no break: every region is recorded inline, as a
     whole-forward capture records it."""
@@ -346,12 +474,7 @@ def _record_whole(fn: Callable, *args, pool=None, **kwargs) -> tuple[_Segments, 
     # thread_local, as `_Recorder.begin` captures: "global" invalidates a
     # capture when any thread makes an unsafe HIP call, and the NCCL watchdog
     # polls `hipEventQuery` every ~100 ms.
-    with torch.cuda.graph(
-        graph,
-        pool,
-        stream=torch.cuda.current_stream(),
-        capture_error_mode="thread_local",
-    ):
+    with _capture_whole(graph, pool):
         output = fn(*args, **kwargs)
     weak = output if output is None else weak_ref_tensors(output)
     return _Segments([_SegmentReplay(graph)], weak), output
@@ -437,8 +560,8 @@ class TokenGraph:
         # which of its output's tensors that was (`allocated`)
         self._recorded_in: dict[tuple, Any] = {}
         self._allocated: dict[tuple, Any] = {}
-        # The pools this records into, each retired when this goes.
-        self._pools: set = set()
+        # The pools this records into, each retired when released or GC'd.
+        self._pools: dict[Any, weakref.finalize] = {}
         type(self)._live.add(self)
         weakref.finalize(self, TokenGraph._sizes.clear)
         register_graph_holder(self)
@@ -492,6 +615,9 @@ class TokenGraph:
         TokenGraph._sizes.clear()
         TokenGraph._pool = None
         self._buffers.clear()
+        for fin in list(self._pools.values()):
+            fin()
+        self._pools.clear()
         return dropped
 
     def allocated(self, key, value, phase: str | None = None):
@@ -535,8 +661,7 @@ class TokenGraph:
         kw = {k: self._input(k, v) for k, v in kwargs.items()}
         pool = graph_pool()
         if pool not in self._pools:
-            self._pools.add(pool)
-            weakref.finalize(self, _retire_pool, pool)
+            self._pools[pool] = weakref.finalize(self, _retire_pool, pool)
         drain_nccl_works()
         segments, output = self._record(forward, *inputs, pool=pool, **kw)
         self._buckets[(phase, key)] = (segments, inputs, kw)

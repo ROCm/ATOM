@@ -10,7 +10,8 @@ from typing import TYPE_CHECKING, Any
 
 from atom.multimodal import MediaLoader, MultiModalDataDict, normalize_multimodal_data
 from atom.multimodal.media import load_multimodal_data
-from atom.multimodal.registry import get_multimodal_input_builder
+from atom.multimodal.media.image import over_white
+from atom.multimodal.registry import get_multimodal_input_builder, keeps_alpha
 
 if TYPE_CHECKING:
     from atom.config import Config
@@ -116,6 +117,8 @@ def prepare_multimodal_inputs(
     )
     media = load_multimodal_data(media_items, media_loader or MediaLoader())
     images = media["image"]
+    if not keeps_alpha(atom_config):
+        images = [over_white(image) for image in images]
     if not isinstance(prompt, str):
         prompt = _bind_images_to_messages(prompt, images)
     return builder(

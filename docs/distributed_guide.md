@@ -11,6 +11,7 @@ ATOM (AiTer Optimized Model) supports three parallelism strategies for distribut
 | Sequence Parallel (SP) | `-sp N` / `--sequence-parallel-size N` | Split each batch's tokens across GPUs (Ulysses; `-tp 1`, `-pp 1`, DP1, no EP / TBO / speculative decoding / KV transfer / RapidServe / image input, MHA with heads divisible across the ranks; validated only on MiniMax-M3 MXFP4 at SP4; KV replication, i.e. fewer KV heads than SP ranks, untested) | NCCL All-to-All, AllGather/ReduceScatter |
 | Expert Parallel (EP) | `--enable-expert-parallel` | Distribute MoE experts across GPUs | MORI All-to-All |
 | DP Attention | `--enable-dp-attention` | Flatten DP into TP for MoE layers | NCCL AllGather/ReduceScatter |
+| Distributed Weight DP (DWDP) | `--enable-dwdp` with `-dp N` | Each DP engine keeps 1/N of every MoE layer's routed experts and copies the rest from its peers before the layer runs; the engines step alone, with no collective in the forward. Needs `--enforce-eager`, `-tp 1`, every engine on one node, gfx950 with MXFP4 experts, and a P/D prefill instance (`kv_role` `kv_producer`, optionally with a dense DSpark drafter) or `ATOM_DWDP_AGGREGATED=1`; `--max-num-batched-tokens` of at least 65536 recommended | CUDA IPC peer copies; Gloo once at startup |
 
 **Common configurations:**
 
@@ -75,13 +76,14 @@ Data Parallelism runs multiple independent engine replicas, each handling a subs
 
 ### Architecture
 
-When `data_parallel_size > 1`, `EngineCore.run_engine()` instantiates a `DPEngineCoreProc` instead of a plain `EngineCore`:
+When `data_parallel_size > 1`, `EngineCore.run_engine()` instantiates a `DPEngineCoreProc` instead of a plain `EngineCore`. The exception is `--enable-dwdp`: its engines never run a collective together, so each is a plain `EngineCore` that steps on its own (`dp_lockstep` in `atom/model_engine/capabilities.py`).
 
 ```python
-# atom/model_engine/engine_core.py
+# atom/model_engine/engine_core.py (simplified)
 @staticmethod
 def run_engine(config, input_address, output_address):
-    if config.parallel_config.data_parallel_size > 1:
+    # data_parallel_size > 1, except under --enable-dwdp
+    if dp_lockstep(config):
         engine = DPEngineCoreProc(config, input_address, output_address)
     else:
         engine = EngineCore(config, input_address, output_address)
@@ -109,10 +111,10 @@ The `stateless_init_dp_group()` method (in `ParallelConfig`) calls `stateless_in
 
 ### Synchronized busy loop
 
-The DP busy loop overrides the base `EngineCore.busy_loop()` to synchronize state across DP ranks: every round by default, every N paired rounds after a busy sync with `ATOM_DP_SYNC_INTERVAL` (see [DP state sync interval](#dp-state-sync-interval)). The `_sync_dp_state()` method packs five signals into an int64 tensor and performs a single `AllReduce(MAX)`:
+The DP busy loop overrides the base `EngineCore.busy_loop()` to synchronize state across DP ranks: every round by default, every N paired rounds after a busy sync with `ATOM_DP_SYNC_INTERVAL` (see [DP state sync interval](#dp-state-sync-interval)). The `_sync_dp_state()` method packs eight signals into an int64 tensor and performs a single `AllReduce(MAX)`:
 
 ```python
-# State synced: [has_unfinished, shutdown, held, hidden, decoding]
+# State synced: [has_unfinished, shutdown, held, hidden, decoding, ready_id, -ready_id, expired]
 state_tensor = torch.tensor(
     [
         int(local_has_unfinished),
@@ -120,6 +122,9 @@ state_tensor = torch.tensor(
         int(local_held),
         int(local_hidden),  # ATOM_DP_IDLE_WHEN_BLOCKED: work the vote left out
         int(local_decoding),  # Scheduler.has_running_decode()
+        ready_id,  # dp_sync command id when held and ready, else 0
+        -ready_id,
+        dp_id if slot and time.time() >= slot[2]["deadline"] else 0,
     ],
     dtype=torch.int64, device="cpu",
 )
@@ -139,7 +144,7 @@ This ensures:
 When a DP rank has no real work but other ranks do, it executes dummy batches to participate in collective operations:
 
 - **`_execute_dummy_batch()`** — runs `ModelRunner.dummy_execution`, a batch with no request, through the model, triggering AllReduce and MORI collectives so other ranks are not blocked. `ForwardMode.decide` gives it the group's phase (prefill when any peer prefills) and its width: the group's `running_bs` / `running_tokens` on a decode or a token-graph prefill, one running token on a ragged step (two under TBO, so it splits). Its rows have batch id -1, slot -1 and position 0. It runs everything its peers run, the LM head included (its collective under the DP-sharded head), and samples nothing: `postprocess` cuts the head output (the logits, or the greedy ids under `ATOM_DP_LM_HEAD_MODE=argmax`) to its zero scheduled rows. A pass where no rank has a request runs nothing: the busy loop skips it (every round by default; with `ATOM_DP_SYNC_INTERVAL=N`, up to N-1 dummy rounds still run after a drain, see [DP state sync interval](#dp-state-sync-interval)). A step that reaches the runner with no rank scheduling a request (requests exist but none could be scheduled) runs the same way on every rank, at the smallest captured `running_bs` (one request with none captured).
-- **Yielding a decode** — when prefill token graphs are recorded, a peer prefills and the group's prefill delayer (not a rank-local one) lets it, a decoding rank skips its own decode and runs the dummy too (`Scheduler._schedule`, on `_group_prefill_tick`). Its dummy brings back the tokens its last decode sampled (deferred output), which `_execute_dummy_batch` postprocesses like any step's whenever the rank has running requests. `ForwardMode._pad_to_token_graph` raises every rank to the bucket the step replays, since ranks replaying different buckets hang the group.
+- **Yielding a decode** — With separate prefill/decode scheduling and recorded prefill token graphs, a decode-only rank runs a dummy batch when the group prefill delayer admits a peer's prefill (`Scheduler._should_yield_decode_to_group_prefill`). Its dummy brings back the tokens its last decode sampled (deferred output), which `_execute_dummy_batch` postprocesses like any step's whenever the rank has running requests. With mixed scheduling, a decode-only rank runs its own decode alongside the prefilling peer. When the group replays a prefill graph, `ForwardMode._pad_to_token_graph` pads every rank to the same bucket.
 
 ### Device assignment
 
@@ -165,7 +170,7 @@ class DPMetadata:
     # max_tokens_across_dp / get_sizes_across_dp() are read off it
 ```
 
-`set_forward_context` takes `running_tokens_per_dp_rank` as a required argument, wraps it in `DPMetadata` when DP is on, and mirrors it onto `context.running_tokens_across_dp` as Python ints. The engine's table is one `[dp_size]` numpy buffer the runner owns: `ForwardMode.decide` settles it in place each step from the scheduled tokens exchanged in the step's one DP sync (a padding prefill rank raised to its token-graph bucket, every rank set to the group height on a unified step), and the capture loops fill the same buffer. A caller that knows only its own count uses `DPMetadata.gather_running_tokens(parallel_config, running_tokens)`, one AllReduce on the DP CPU group (skipped for a group of one):
+`set_forward_context` takes `running_tokens_per_dp_rank` as a required argument, wraps it in `DPMetadata` when DP is on (not under `--enable-dwdp`, whose forwards are DP 1: `forward_dp_size`), and mirrors it onto `context.running_tokens_across_dp` as Python ints. The engine's table is one `[dp_size]` numpy buffer the runner owns: `ForwardMode.decide` settles it in place each step from the scheduled tokens exchanged in the step's one DP sync (a padding prefill rank raised to its token-graph bucket, every rank set to the group height on a unified step), and the capture loops fill the same buffer. A caller that knows only its own count uses `DPMetadata.gather_running_tokens(parallel_config, running_tokens)`, one AllReduce on the DP CPU group (skipped for a group of one):
 
 ```python
 table = np.zeros(dp_size, dtype=np.int32)
@@ -208,7 +213,7 @@ The strategy is selected with `--dp-load-balance` (`Config.dp_load_balance`):
 | `round_robin` | none | Load-agnostic rotation (`cursor % n`). |
 | `least_requests` **(default)** | in-flight request count, then prompt-token load | `argmin((num_in_flight_reqs, in_flight_prompt_tokens))` — request count is primary; ties broken by the lighter prompt-token load, then the rotation cursor. |
 | `least_tokens` | combined token load per rank | `argmin(sum_prompt_tokens + ATOM_DP_LB_REQ_EQUIV * num_reqs)`. |
-| `share_cache` | prefill each rank reports it has left, in-flight requests, this request's own work and tier load | Needs an offload tier every rank shares (`mooncake_store`, `lmcache_mp`) or a pool the ranks share (`umbp_pool`). Default: `argmin(rank_backlog + (prompt - shared_prefix_hit) + ATOM_DP_LB_REQ_EQUIV * num_reqs)` (`SharedWorkPlacement`). Opt-in with `--dp-share-cache-lockstep`, for a loading Mooncake Store (`kv_role` `offload` or `kv_both`) on an aggregated engine: the lockstep step time the request adds, i.e. rise of the smooth max of `rank_backlog` by `prompt - shared_prefix_hit`, rise of the smooth max of `num_reqs` by one, plus its own wait (tier load and the prefill queued on that rank) shared by the in-flight requests (`LockstepCostPlacement`). See below. |
+| `share_cache` | prefill each rank reports it has left, in-flight requests, this request's own work and tier load | Needs an offload tier every rank shares (`mooncake_store`, `lmcache_mp`, `umbp_pool` with `share_ratio` 0 on one node) or a pool the ranks share (`umbp_pool` with `share_ratio` above 0). Default: `argmin(rank_backlog + (prompt - shared_prefix_hit) + ATOM_DP_LB_REQ_EQUIV * num_reqs)` (`SharedWorkPlacement`). Opt-in with `--dp-share-cache-lockstep`, for a loading Mooncake Store (`kv_role` `offload` or `kv_both`) on an aggregated engine: the lockstep step time the request adds, i.e. rise of the smooth max of `rank_backlog` by `prompt - shared_prefix_hit`, rise of the smooth max of `num_reqs` by one, plus its own wait (tier load and the prefill queued on that rank) shared by the in-flight requests (`LockstepCostPlacement`). See below. |
 | `prefix_spread` | prompt-prefix location, queued prefill per rank | Keep a request on the rank holding its prefix unless that rank has over `2 x ATOM_DP_PREFIX_IDLE_TOKENS` queued prefill and another has under `ATOM_DP_PREFIX_IDLE_TOKENS`; then move it there (it loads the prefix from the offload tier). New prefixes: `least_tokens`. See below. |
 
 `least_requests` (the default) keeps the number of in-flight requests even
@@ -253,13 +258,15 @@ Both rules share the request cost and rank backlog below:
   maintain a second sampled index. A rank receives credit for its local
   prefix and for the completed remote prefix that the shared offload tier can
   load, using the same chunk alignment and `OFFLOAD_MIN_LOAD_TOKENS` contract
-  as `prefix_spread`. An in-flight producer only credits its own rank. The
-  history is a hint rather than proof of a completed publication or current
-  residency. Admission reports actual reuse. A smaller hit invalidates the
-  target's stale suffix and its remote-tier hint, while preserving other
-  ranks' confirmed local prefixes and active producers. The request that
-  recomputes the suffix becomes its producer, and `atom:dp_share_cache_stale`
-  counts the correction.
+  as `prefix_spread`. For a model with per-request state, both count only as
+  far as a resume restores the state (the paragraph "A model whose
+  per-request state is the request's history" below). An in-flight producer
+  only credits its own rank. The history is a hint rather than proof of a
+  completed publication or current residency. Admission reports actual
+  reuse. A smaller hit invalidates the target's stale suffix and its
+  remote-tier hint, while preserving other ranks' confirmed local prefixes
+  and active producers. The request that recomputes the suffix becomes its
+  producer, and `atom:dp_share_cache_stale` counts the correction.
 - **Rank backlog**: each DP engine core reports `(requests ingested, prefill
   tokens left)` when it changed, at most every 10 ms
   (`EngineCoreRequestType.PREFILL_BACKLOG`). The reuse reports above go on
@@ -303,11 +310,13 @@ that all name one master/metadata pair are accepted.
 
 It needs `--enable_prefix_caching` and `ATOM_FRONTEND_PREFIX_HASH=1`, and is
 mutually exclusive with `ATOM_DP_SESSION_AFFINITY=1`. With a Mooncake Store
-`OFFLOAD_MIN_LOAD_TOKENS` defaults to 512. With `lmcache_mp` set
+or `umbp_pool` at `share_ratio` 0, `OFFLOAD_MIN_LOAD_TOKENS` defaults to 512. Its UMBP server is a
+per-node server, so shared-prefix routing with it is refused when DP spans
+nodes. With `lmcache_mp` set
 `OFFLOAD_MIN_LOAD_TOKENS` and `OFFLOAD_MIN_SAVE_TOKENS` low yourself (e.g.
 256-1024), so the tier holds what HBM holds.
 
-**`prefix_spread`.** The router remembers which ranks ran each prompt prefix (every complete block in the frontend prompt block-hash chain) and keeps a request on its prefix's rank, unless another rank has under `ATOM_DP_PREFIX_IDLE_TOKENS` queued prefill and a free request slot (about to idle) while the prefix's rank has over twice that, or has every request slot taken. Then the request goes to an idle rank, chosen by queued prefill -- with more than two ranks, among those within `ATOM_DP_PREFIX_IDLE_TOKENS / 2` of the least queued, the one holding the most of its prefix -- and loads the prefix from the offload tier. While both ranks have queued prefill a move adds no capacity under lockstep DP, so the request stays. New prefixes go to the lightest rank (`least_tokens` score). A request whose prefix source is still prefilling stays on the prefix's rank to reuse it from HBM unless that rank is backlogged and another is idle; then it moves and is credited what the target holds plus the longest part of the prefix some request already finished prefilling on any rank (which the tier can load); the rest of its prompt is charged as prefill. If the source leaves before finishing its prefill, the parts it was computing go to the earliest request still waiting on them on that rank, which is charged for recomputing them; with no such request they are forgotten. Another rank's part of the prefix counts as a local hit only once its source finished prefilling it. A load threshold applies to the missing transferable prefix beyond the target's local hit, after chunk alignment, rather than to the prompt length or prefix indexing. If that difference is below `OFFLOAD_MIN_LOAD_TOKENS`, the request still goes to the selected idle rank, reuses its local prefix and recomputes the remainder. Prompts shorter than 4096 tokens participate in prefix routing whenever they contain complete hash blocks. The index stores compressed intervals of consecutive chained hashes, retaining exact complete-block prefix lengths without one dictionary entry per block. Its unique-edge token budget is `PrefixSpreadRouter.CAP` tokens (a class attribute); active producer intervals are pinned and can exceed this history budget until their requests finish. Past the budget, finished history is shed oldest interval first. An overage of at most an eighth of that interval (at least one block) is cut from its tail, so a long session keeps its head and its rank, and the interval then queues behind the others; a larger overage, or one that covers the whole interval (a one-block interval is always dropped, never shortened), drops the interval whole, so one placement never takes more eviction passes than whole-interval eviction would. Eviction is therefore only approximately least-recently-used: a hot interval can lose part of its tail while an older one is still held. When a request finishes its prefill, the intervals along its chain that are finished, held by the same ranks in the same recency order and have no other child are merged back; so a session that keeps extending its own history stays a few intervals rather than one more per turn. Intervals that were split by a request ending mid-interval are merged back only by a later completion along the same chain, not eagerly, and divergent branches stay separate. Active requests keep one continuous prefix dependency record, so history eviction cannot hide a still-prefilling producer from new followers. A moved request is credited its prefix only if an offload tier shared by the DP ranks (`lmcache_mp`, `mooncake_store`; not the per-rank `lmcache_offload`), with a role that both saves and loads (`offload`, `kv_both`), can load it (at least `OFFLOAD_MIN_LOAD_TOKENS`); otherwise only its local part. Needs `--enable_prefix_caching` and `ATOM_FRONTEND_PREFIX_HASH=1`, and excludes `ATOM_DP_SESSION_AFFINITY` (startup fails otherwise); bypasses the offline backpressure dispatch. Tuning: `ATOM_DP_PREFIX_IDLE_TOKENS` (default 32768).
+**`prefix_spread`.** The router remembers which ranks ran each prompt prefix (every complete block in the frontend prompt block-hash chain) and keeps a request on its prefix's rank, unless another rank has under `ATOM_DP_PREFIX_IDLE_TOKENS` queued prefill and a free request slot (about to idle) while the prefix's rank has over twice that, or has every request slot taken. Then the request goes to an idle rank, chosen by queued prefill -- with more than two ranks, among those within `ATOM_DP_PREFIX_IDLE_TOKENS / 2` of the least queued, the one holding the most of its prefix, or, for a model whose state a resume restores only part of the way, the one credited the most (the prefix-resume paragraph below) -- and loads the prefix from the offload tier. While both ranks have queued prefill a move adds no capacity under lockstep DP, so the request stays. New prefixes go to the lightest rank (`least_tokens` score). A request whose prefix source is still prefilling stays on the prefix's rank to reuse it from HBM unless that rank is backlogged and another is idle; then it moves and is credited what the target holds plus the longest part of the prefix some request already finished prefilling on any rank (which the tier can load); the rest of its prompt is charged as prefill. If the source leaves before finishing its prefill, the parts it was computing go to the earliest request still waiting on them on that rank, which is charged for recomputing them; with no such request they are forgotten. Another rank's part of the prefix counts as a local hit only once its source finished prefilling it. A load threshold applies to the missing transferable prefix beyond the target's local hit, after chunk alignment, rather than to the prompt length or prefix indexing. If that difference is below `OFFLOAD_MIN_LOAD_TOKENS`, the request still goes to the selected idle rank, reuses its local prefix and recomputes the remainder. Prompts shorter than 4096 tokens participate in prefix routing whenever they contain complete hash blocks. The index stores compressed intervals of consecutive chained hashes, retaining exact complete-block prefix lengths without one dictionary entry per block. Its unique-edge token budget is `PrefixSpreadRouter.CAP` tokens (a class attribute); active producer intervals are pinned and can exceed this history budget until their requests finish. Past the budget, finished history is shed oldest interval first. An overage of at most an eighth of that interval (at least one block) is cut from its tail, so a long session keeps its head and its rank, and the interval then queues behind the others; a larger overage, or one that covers the whole interval (a one-block interval is always dropped, never shortened), drops the interval whole, so one placement never takes more eviction passes than whole-interval eviction would. Eviction is therefore only approximately least-recently-used: a hot interval can lose part of its tail while an older one is still held. When a request finishes its prefill, the intervals along its chain that are finished, held by the same ranks in the same recency order and have no other child are merged back; so a session that keeps extending its own history stays a few intervals rather than one more per turn. Intervals that were split by a request ending mid-interval are merged back only by a later completion along the same chain, not eagerly, and divergent branches stay separate. Active requests keep one continuous prefix dependency record, so history eviction cannot hide a still-prefilling producer from new followers. A moved request is credited its prefix only if an offload tier shared by the DP ranks (`lmcache_mp`, `mooncake_store`, `umbp_pool` at `share_ratio` 0 on one node; not the per-rank `lmcache_offload`), with a role that both saves and loads (`offload`, `kv_both`), can load it (at least `OFFLOAD_MIN_LOAD_TOKENS`); otherwise only its local part. Needs `--enable_prefix_caching` and `ATOM_FRONTEND_PREFIX_HASH=1`, and excludes `ATOM_DP_SESSION_AFFINITY` (startup fails otherwise); bypasses the offline backpressure dispatch. Tuning: `ATOM_DP_PREFIX_IDLE_TOKENS` (default 32768).
 
 The compressed prefix index stores consecutive chained-hash intervals, retaining exact complete-block matches without a dictionary entry for every hash block. Its history budget counts unique indexed tokens, independent of hash-block granularity; it is not a limit on all router memory. Active producer intervals are pinned so history eviction cannot hide them from new followers. Active request hash chains and dependencies remain until completion, cancellation or reset releases them, and may exceed the history budget.
 
@@ -320,6 +329,8 @@ When `prefix_spread` or `share_cache` is active, Mooncake Store must expose one 
 Choose `OFFLOAD_MIN_LOAD_TOKENS` for the model and backend. It measures the aligned missing prefix, so an owner with 16384 tokens and an idle target with 13312 tokens still sends the request to the target when the 3072-token difference is below the minimum; the target recomputes that difference. A warmed Qwen3-0.6B DP2/TP1 LMCache MP probe on MI355X, with a 512-token chunk and 13312 local tokens, favored recomputation at an 8192-token difference (median TTFT 102.2 ms versus 134.7 ms with loading), was near break-even at 12288, and favored loading at 16384 (150.6 ms versus 198.2 ms). Each arm used four samples. For that configuration, 16384 is a conservative minimum; it is not a measured default for other models, backends or decode load. Include restoration, replay and prefill scheduling in the comparison, rather than timing the copy alone.
 
 For Mooncake Store, routing and the connector share `mooncake_store.chunk_tokens`: only complete chunks beyond the local prefix are credited, and the minimum load applies to that aligned remainder. An unaligned head and tail remain prefill work. The index records execution history, not current HBM residency or completed Store publication. Admission performs an authoritative lookup and falls back to recomputation on a miss; placement estimates and `dp_prefix_moved_tokens` can still overestimate cache reuse after eviction or while a save is pending.
+
+A model whose per-request state is the request's history (Kimi-K3's KDA, Qwen GDN, DeepSeek-V4 without bounded replay) resumes a cached prefix, local or loaded, only at a state checkpoint. Each engine reports at READY what its `BlockManager` needs for that (`BlockManager.prefix_resume`), and both routers credit by it (`OffloadTierProfile.with_prefix_resume`), as does session affinity (`ATOM_DP_SESSION_AFFINITY`, a returning session and one following a prefix owner) through the local-hit rule below. Every rank must report the same, or startup fails. With checkpointing off (`--state-checkpoint-interval-tokens` resolving to 0) no prefix a rank holds is credited, and no tier load either unless the state is rebuilt on the load (a DSpark draft window on the Store, credited up to the ring's length before the prompt's end, where that lies past the rank's own HBM hit); `prefix_spread` placement still keeps a request on its prefix's rank, so without such a rebuild prefer `least_tokens` there (`share_cache` then places by backlog and requests in flight). Otherwise a hit, local or loaded, is credited up to its producer's prompt-end anchor: the hit backed off by the anchor's step-back (a hash block, or the largest of the widest state class's successor room, `min_final_prefill_rows` and `ATOM_STATE_CHECKPOINT_END_MARGIN`, plus a readable forward's midstep snap) and floored to the anchor grid (a local hit only once it reaches one grid step: the engine leaves an anchor under one step on its hash block; a tier load always needs whole chunks). The anchor grid is the one the engine floors anchors to: a Store state tier's chunk, or with `ATOM_SCHED_ANCHOR_TIER_CHUNK=1` the LMCache MP server's. A tier whose chunk grid the anchors are still off (LMCache MP without that switch, which saves a state image only at a chunk boundary holding a checkpoint) never stores an anchor, so its credit floors to the interval rung, and to nothing with `--state-checkpoint-interval-tokens -1`. With checkpointing on, a rebuilt state's tier credit is the larger of the anchor bound and the rebuild bound; its local credit follows the checkpoint rules. A replayed state (DeepSeek-V4.1's replay state transfer, DeepSeek-V4's bounded replay) needs no checkpoint, but its prefill starts below the hit (`BlockManager.replay_start`): a hash block, or `state_replay_tokens`, is taken off every hit, local or loaded. A bounded replay's tier load brings KV alone and is refused at an HBM hit off the chunk grid of a tier that keeps the hit (LMCache MP): such a rank is credited its own hit less the replay. Known gap: a hit that ends where two prompts diverge (a shared system prompt fanned out), not where a prompt ended, has no anchor and can still be over-credited.
 
 For V4.1, use the [native Mooncake Store recipe](../recipes/DeepSeek-V4.1-Prefix-Spread-Store.md)
 to recover shared PAGEs without LMCache MP. Local HBM hits remain local. V4.1
@@ -338,12 +349,21 @@ When `ATOM_DP_SESSION_AFFINITY=1`, session routing adds a cache-locality layer
 above the configured fallback strategy. A new correlation/session ID is placed
 on the rank minimizing
 `estimated_uncached_prefill_tokens + ATOM_DP_LB_REQ_EQUIV * in_flight_requests`;
-rendezvous hashing only breaks exact ties. That owner is then immutable for the
+rendezvous hashing only breaks exact ties. With
+`ATOM_DP_SESSION_PREFIX_OWNER_TOKENS` set (off by default) a new session goes
+instead to the rank whose completed prefills cover the longest prefix of its
+prompt, where that rank holds enough more of it and is not too loaded
+(`docs/environment_variables.md`); for a model whose state resumes only at a
+checkpoint or replays below the hit, a prefix counts only up to where a resume
+can restore it (see the
+prefix-resume paragraph above). That owner is then immutable for the
 life of the process, so a busy owner never causes a later turn to lose its
 prefix-cache locality. Child correlation IDs are independent sessions and do
 not inherit the parent's rank. For an established session, load accounting
 charges only positive prompt-length growth rather than repeatedly charging the
-complete cached conversation.
+complete cached conversation; for a state resumed only at a checkpoint, or
+replayed below the hit, it also charges what a resume cannot restore of the
+previous prompt (the prefix-resume paragraph above).
 
 The OpenAI server reads the session ID from `X-Dynamo-Session-ID`, falling back
 to `X-Correlation-ID`; `X-Dynamo-Parent-Session-ID` is retained for routing
@@ -684,7 +704,8 @@ binding, and MoRI's `gpu_per_node`.
 `ATOM_DP_SYNC_INTERVAL=N` reduces CPU Gloo state synchronization to once per
 N paired engine rounds after a sync that found unfinished work in the DP
 group. It applies to every DP > 1 run, single-node included; pipeline parallel
-uses its own stage loops and does not read it. A rank with no local batch
+uses its own stage loops and does not read it, and neither do `--enable-dwdp`
+engines, which step alone. A rank with no local batch
 completes a dummy step alongside its peers. The default `1` keeps per-round
 synchronization; `0` and negative values also mean `1`.
 

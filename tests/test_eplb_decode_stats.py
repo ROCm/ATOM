@@ -22,7 +22,6 @@ with atom_under_stubs() as load:
     eplb = load("atom.model_ops.eplb")
     v41_runtime = load("atom.models.deepseek_v41.runtime")
     v41_dspark = load("atom.models.deepseek_v41.dspark")
-    mega = load("atom.model_ops.fused_moe.flydsl_mega_experts")
     moe = load("atom.model_ops.moe")
     topk = load("atom.model_ops.topK")
     quant_spec = load("atom.quant_spec")
@@ -59,14 +58,21 @@ def _setup(interval=8, window=4, *, dp_is_migration_group=True):
     )
     manager.live_metadata = SimpleNamespace(ep_size=2)
     manager._dp_is_migration_group = dp_is_migration_group
+    manager._ep_group = object()
     fired = []
 
-    def _rebalance():
-        fired.append(manager.monitor.dump_global_physical_load().clone())
+    # The gate and the counting are the manager's; the policy's plan and the
+    # migration are faked.
+    def _plan(monitor, ctx):
+        fired.append(monitor.dump_global_physical_load().clone())
+        return SimpleNamespace(layer_ids=[0])
+
+    def _migrate(plan, placement=None):
         return
         yield  # pragma: no cover - makes this a generator
 
-    manager._execute_runtime_rebalance = _rebalance
+    manager.policy.plan = _plan
+    manager._execute_runtime_rebalance = _migrate
     return monitor, manager, fired
 
 
@@ -331,7 +337,9 @@ def _bind(monkeypatch, layer):
     _, manager, _ = _setup()
     manager.live_metadata = None
     monkeypatch.setattr(
-        eplb, "collect_ep_moe_layers", lambda model: {i: layer for i in (3, 4, 5)}
+        eplb,
+        "collect_ep_moe_layers",
+        lambda model, all_layers=False: {i: layer for i in (3, 4, 5)},
     )
     manager.bind_runtime_owner(SimpleNamespace(model=nn.Module()))
 
@@ -639,6 +647,7 @@ def _prepared_runner(runner_module, monkeypatch, sync):
         parallel_config=SimpleNamespace(data_parallel_size=1),
         enable_tbo=False,
         enable_tbo_decode=False,
+        enable_dwdp=False,
     )
     runner.enforce_eager = True
     runner.capture_sizes_np = np.array([], np.int64)
@@ -659,7 +668,7 @@ def _prepared_runner(runner_module, monkeypatch, sync):
     runner._local_tbo_eligibility = lambda b: (False, False, 0, 0)
     runner._producer_graph_shapes = lambda: None
     runner._cut_ubatches = lambda m, b: m
-    runner.prepare_sample = lambda b, group: (None, None, None, True, False)
+    runner.prepare_sample = lambda b, group, *_: (None, None, None, True, False)
     runner.prepare_inputs = lambda *a, **k: None
     return runner
 
@@ -858,52 +867,3 @@ def test_dspark_draft_layout_passes_the_mori_v2_local_replica_check(
     if fused:
         with pytest.raises(NotImplementedError):
             mori_pf.refuse_unsupported_local_replica(_layout(False))
-
-
-# --------------------------------------- MegaMoE decode capacity, EPLB layout
-
-
-@pytest.fixture
-def fused(monkeypatch):
-    """AITER's fused-route answer for ``layouts``, recording each layout
-    asked about."""
-    state = SimpleNamespace(asked=[], layouts=set())
-
-    def _fused_route(**kwargs):
-        state.asked.append(kwargs["experts"])
-        return kwargs["experts"] in state.layouts
-
-    mega._redundant_layout_fused.cache_clear()
-    monkeypatch.setattr(mega, "mega_builds_fused_route", _fused_route)
-    yield state
-    mega._redundant_layout_fused.cache_clear()
-
-
-def _layout(redundant, experts):
-    return mega._redundant_decode_layout(
-        SimpleNamespace(num_redundant_experts=redundant),
-        world=8,
-        model_dim=4096,
-        inter_dim=2048,
-        experts=experts,
-        topk=6,
-        quant="a8w4",
-        swiglu_limit=0.0,
-    )
-
-
-def test_decode_capacity_serves_a_fused_redundant_layout(fused):
-    fused.layouts = {392}
-    assert _layout(8, 392)
-    assert _layout(8, 392)
-    assert fused.asked == [392]  # asked once per layout, not once per call
-
-
-def test_decode_capacity_stays_off_where_aiter_does_not_fuse(fused):
-    assert not _layout(8, 392)
-
-
-def test_decode_capacity_needs_48_routed_experts_a_rank(fused):
-    fused.layouts = {400}
-    assert not _layout(8, 400)
-    assert fused.asked == []

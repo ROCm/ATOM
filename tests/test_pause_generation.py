@@ -70,6 +70,7 @@ def _engine(scheduler, cls=EngineCore):
     engine._weight_sync_fenced = False
     engine._rl_weights_inconsistent = False
     engine._generation_paused = False
+    engine._release_attention_requests = False
     return engine
 
 
@@ -210,7 +211,7 @@ def test_a_stop_ends_every_request_the_engine_has_and_later_ones_wait():
     engine, released = _engine(sched), []
     engine.output_queue = queue.Queue()
     engine.runner_mgr = SimpleNamespace(
-        call_func=lambda name, ids: released.append((name, ids))
+        call_func=lambda name, *ids: released.append((name, *ids))
     )
     why = "server_abort: other weights are loaded"
 
@@ -223,7 +224,7 @@ def test_a_stop_ends_every_request_the_engine_has_and_later_ones_wait():
     assert all(seq.leave_reason == why for seq in ended)
     assert not sched.running and not sched.waiting
     # What an ended request held on the workers is given back.
-    assert released == [("release_multimodal_requests", [seqs[0].id])]
+    assert released == [("release_requests", [], [seqs[0].id], [])]
     # One that comes during the stop waits, and runs on the weights after it.
     later = Sequence([30, 31, 32], 4, SamplingParams(max_tokens=40))
     sched.add(later)
@@ -237,7 +238,7 @@ def test_a_stop_of_weights_that_are_gone_ends_later_requests_as_they_come():
     engine = _engine(sched)
     engine.label, engine._ingested_seqs = "test", 0
     engine.input_queue, engine.output_queue = queue.Queue(), queue.Queue()
-    engine.runner_mgr = SimpleNamespace(call_func=lambda name, ids: None)
+    engine.runner_mgr = SimpleNamespace(call_func=lambda name, *ids: None)
     why = "server_abort: the weights are gone"
     stop = {"abort": why, "closed": True}
 
@@ -400,7 +401,7 @@ def test_a_dp_engine_syncs_its_state_while_its_runners_work_with_other_engines()
     engine = _engine(Scheduler(MockConfig(num_kvcache_blocks=64)), DPEngineCoreProc)
     synced, twice = [], threading.Event()
 
-    def sync(*flags):
+    def sync(*flags, **_):
         synced.append(flags)
         if len(synced) == 2:
             twice.set()
@@ -567,10 +568,16 @@ def test_each_flag_alone_holds_the_engine(flag):
     assert engine._is_engine_held()
 
 
-@pytest.mark.parametrize("offloaded, reported", [(False, [False]), (True, [])])
-def test_a_held_engine_reports_kv_transfers_back_but_starts_none(offloaded, reported):
+@pytest.mark.parametrize(
+    "tag, reported", [(None, [False]), ("weights", []), ("kv_cache", [])]
+)
+def test_a_held_engine_reports_kv_transfers_back_but_starts_none(tag, reported):
     engine = _engine(Scheduler(MockConfig(num_kvcache_blocks=64)))
-    engine._is_rl_weights_offloaded = offloaded
+    if tag is None:
+        _run(engine, PAUSE_GENERATION_CMD)
+    else:
+        _run(engine, "release_memory", {"tags": [tag]}, _answering_runners())
+    assert "refused" in _run(engine, PAUSE_GENERATION_CMD, {"mode": "drain"})
     engine.has_pending_kv_work = lambda: True
     calls = []
     engine._advance_idle_kv_transfer = lambda dispatch_new=True: calls.append(
@@ -588,34 +595,22 @@ def test_one_held_dp_rank_holds_every_rank():
 
     def sync_dp_state(local_unfinished, shutdown, held, hidden=False):
         reported.append((local_unfinished, held))
-        return False, True, held  # everyone agrees to stop
+        return False, True, held, False  # everyone agrees to stop
 
-    proc = SimpleNamespace(
-        label="test",
-        utility_queue=None,
-        _is_rl_weights_offloaded=False,
-        _weight_sync_fenced=False,
-        _generation_paused=True,
-        _report_backlog=False,
-        _idle_when_blocked=False,
-        _dp_group_hidden_work=False,
-        pull_and_process_input_queue=lambda: True,
-        _sync_dp_state=sync_dp_state,
-        _validate_dp_sync_interval=lambda interval: interval,
-        _drain_kv_work_at_exit=lambda: None,
-        scheduler=SimpleNamespace(
-            heartbeat_throughput=lambda _: None,
-            is_finished=lambda: False,  # requests are waiting
-            publish_kv_events=lambda: None,
-            shutdown_kv_events=lambda: None,
-            close_kv_connector=lambda: closed.append(True),
-        ),
-        utility_handler=SimpleNamespace(
-            process_queue=lambda *args: None, push_metrics=lambda **kw: None
-        ),
+    proc = _engine(_running(1)[0], DPEngineCoreProc)
+    _run(proc, "release_memory", {"tags": ["kv_cache"]}, _answering_runners())
+    proc.label = "test"
+    proc.utility_queue = None
+    proc._idle_when_blocked = proc._dp_group_hidden_work = False
+    proc.pull_and_process_input_queue = lambda: True
+    proc._sync_dp_state = sync_dp_state
+    proc._validate_dp_sync_interval = lambda interval: interval
+    proc.scheduler.close_kv_connector = lambda: closed.append(True)
+    proc.utility_handler = SimpleNamespace(
+        process_queue=lambda *args: None, push_metrics=lambda **kw: None
     )
 
-    DPEngineCoreProc.busy_loop(proc)
+    proc.busy_loop()
 
     # It offers no work and asks to be held; the MAX reduction holds the group.
     assert reported == [(False, True)]

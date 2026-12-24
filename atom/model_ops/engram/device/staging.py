@@ -10,7 +10,6 @@ fixed addresses (`EngramStep`): a replay reads its own step.
 """
 
 import logging
-import os
 from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -23,19 +22,17 @@ from atom.model_ops.engram.device.hashing import (
     engram_snapshot,
 )
 from atom.model_ops.engram.device.uva import UvaGather
+from atom.utils import envs
 
 logger = logging.getLogger(__name__)
-# the caching allocator's settings, either spelling (HIP reads both)
-ALLOC_CONF_ENVS = ("PYTORCH_HIP_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF")
 
 
 def _expandable_segments() -> bool:
     """Whether the caching allocator maps expandable segments: memory no IPC
-    handle exports."""
-    return any(
-        "expandable_segments:True" in os.environ.get(name, "")
-        for name in ALLOC_CONF_ENVS
-    )
+    handle exports (`process_env.expandable_segments`)."""
+    from atom.process_env import expandable_segments
+
+    return expandable_segments()
 
 
 @dataclass(frozen=True)
@@ -63,7 +60,19 @@ class EngramStep:
 
 
 class EngramStaging:
-    def __init__(self, uva):
+    def __init__(self, uva, side_stream_collective=True):
+        # ``side_stream_collective``: reassemble over TP on a private
+        # side-stream collective (default); False gathers on the compute
+        # stream. Fixed here, before any storage or IPC registration: a model
+        # whose decode step is one persistent launch passes False (its
+        # preparation graph and the side-stream collective cannot share the GPU).
+        self.side_stream_collective = side_stream_collective
+        # The UVA gather's programs a layer when `start` forks a prefill's
+        # lookup onto the side stream (ATOM_ENGRAM_UVA_SIDE_PROGRAMS; 0: one a
+        # CU, as inline). The gather is bound by host-memory latency and
+        # bandwidth, not by CUs: one a CU holds every CU for the whole gather
+        # and starves the compute stream it is meant to overlap.
+        self.side_programs = envs.ATOM_ENGRAM_UVA_SIDE_PROGRAMS
         self.uva = uva
         self.host = host = uva.host
         self.stream = torch.cuda.Stream(host.device)
@@ -111,7 +120,7 @@ class EngramStaging:
     def _init_collective(self):
         host = self.host
         group = host._tp_group
-        if group is None:
+        if group is None or not self.side_stream_collective:
             return
         # The last-dimension kernel supports these TP sizes and 16-byte packs;
         # its output is a layer's rows in place only when the ranks' heads
@@ -183,12 +192,16 @@ class EngramStaging:
             return {layer: gathered[i] for i, layer in enumerate(self.host.layer_ids)}
         return {layer: buf.gpu[:width] for layer, buf in self.host.buffers.items()}
 
-    def _lookup(self, width, stream=None):
+    def _lookup(self, width, stream=None, max_programs=0):
         """Every layer's rows looked up from their hashed ids (`_snapshot`'s),
         on the current stream, ``stream`` (default: the side stream; the
         compute stream when `start` does not fork), then reassembled over TP
         by one all-gather where the private collective serves; each layer's
-        `done` recorded once its rows are complete."""
+        `done` recorded once its rows are complete. ``max_programs`` caps the
+        gather's programs a layer (0: one a CU); only `start`'s prefill fork
+        passes one (`side_programs`), the caller that knows the lookup overlaps
+        compute. Inline it is the compute stream's own work and keeps every
+        CU."""
         host = self.host
         stream = self.stream if stream is None else stream
         rows = self._rows(width)
@@ -198,6 +211,7 @@ class EngramStaging:
             head_start=host.head_start,
             local_heads=host.local_heads,
             total_heads=host.total_heads,
+            max_programs=max_programs,
         )
         if self.collective is None:
             for i, layer in enumerate(host.layer_ids):
@@ -256,6 +270,16 @@ class EngramStaging:
                 live=step.live,
             )
 
+    def stage_without_lookup(self, width, *, snapshot=True):
+        """The stage for a model whose own launch hashes the snapshot and looks
+        the rows up: the snapshot (``snapshot`` False where that launch takes
+        it too) and the cursor advance. No side stream, lookup or all-gather,
+        and `join` waits on nothing."""
+        self._served = True
+        if snapshot:
+            self._snapshot(width)
+        self._advance_cursor(width)
+
     def start(self, width):
         from atom.utils.forward_context import (
             get_forward_context,
@@ -292,7 +316,8 @@ class EngramStaging:
         # past the fork: the side stream reads the snapshot, not the cursor
         self._advance_cursor(width)
         with torch.cuda.stream(self.stream):
-            self._lookup(width)
+            # a prefill's lookup overlapping the early layers: capped
+            self._lookup(width, max_programs=self.side_programs)
 
     def consume(self, layer, width):
         host = self.host

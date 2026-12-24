@@ -10,7 +10,7 @@ Atomesh can also run in an **ATOM standalone** mode. In this mode, Python owns t
 - **Regular mode**: Single-pool routing as a performance baseline
 - **Dual protocol**: HTTP and gRPC through a shared reliability layer
 - **gRPC pipeline**: Rust-side tokenization, reasoning parsing, and tool-call execution for high throughput
-- **Load balancing**: Random, round-robin, cache-aware (prefix tree), power-of-two, and prefix-hash strategies, with DP-aware scheduling where applicable
+- **Load balancing**: Random, round-robin, cache-aware (prefix tree), power-of-two, prefix-hash, and PD-decode least-load strategies, with DP-aware scheduling where applicable
 - **Reliability**: Retries with exponential backoff, per-worker circuit breakers, rate limiting, and request queuing
 - **Observability**: 40+ Prometheus metrics and structured logging
 - **Multi-backend**: SGLang worker backend
@@ -60,7 +60,9 @@ equal priority are selected by backend address order.
 
 DP-aware forwarding writes the selected worker's rank to `data_parallel_rank` in
 the request body for Chat Completions, Completions and Generate, overriding any
-client value. Messages and Responses receive the rank only when the DP worker's
+client value. With `--backend vllm` the rank goes in the `X-data-parallel-rank`
+header instead, the only place native vLLM reads it, and the body is forwarded as
+the client sent it; a client's own `X-data-parallel-rank` is never forwarded. Messages and Responses receive the rank only when the DP worker's
 `mesh.apis` label explicitly lists `/v1/messages` or `/v1/responses`; without the
 label they are forwarded unchanged, so the backend chooses the rank and DP
 placement is only a load-balancing estimate. The backend must consume the field
@@ -68,6 +70,35 @@ to route to the selected rank. Verify support for each backend and API before
 listing it; accepting an unknown JSON field does not establish rank-routing support.
 
 ## Installation
+
+### Install the wheel
+
+Releases of Atomesh are on the [ATOM releases page](https://github.com/ROCm/ATOM/releases),
+under tags of their own, `atomesh-v<version>`. The wheel is the `atomesh`
+executable alone, with no Python dependency: installing it into another
+server's image (vLLM's, SGLang's) changes no other package there.
+
+```bash
+pip install atomesh==<version> --no-index \
+  --find-links https://github.com/ROCm/ATOM/releases/expanded_assets/atomesh-v<version>
+atomesh --version    # atomesh <version> (<commit>)
+```
+
+- One wheel, `atomesh-<version>-py3-none-manylinux_2_34_x86_64.whl`, for every
+  Python 3: the executable links no libpython, so it runs beside any Python, or
+  none. Linux x86_64, glibc 2.34 or later (Ubuntu 22.04's is 2.35).
+- `--no-index` keeps pip to the release page. To pin the files as well, pass the
+  hashes in the release's `SHA256SUMS` with `--require-hashes`.
+- A build of a commit between releases is `<version>.dev<the commit's minute, UTC>`,
+  published as a pre-release.
+- The wheel is the router: every default feature but `python`, the token bridge
+  of ATOM standalone (`USE_ATOMESH_ENTRYPOINTS=1`). That is `libmesh.so`'s to
+  serve, which is built with ATOM (below), not shipped here; `atomesh launch`
+  routes to ATOM, vLLM and SGLang workers alike.
+- A maintainer publishes with the `ATOMesh Release Package` workflow
+  (`.github/workflows/atomesh-release.yaml`): `release_type` `release` for the
+  version in `Cargo.toml`, `dev` for any other commit. A published version is
+  never replaced; bump `Cargo.toml` after a release.
 
 ### Prerequisites
 
@@ -97,7 +128,16 @@ cargo build --release
 
 # Release build with optional Envoy ext-proc support
 cargo build --release --features ext-proc
+
+# The router alone, as the wheel is built: no token bridge, no libpython
+cargo build --release --no-default-features --features grpc-client --bin atomesh
 ```
+
+The `python` feature, on by default, is ATOM standalone's token bridge
+(`routers::atom_bridge`) and the `atomesh_runner` module Python starts Atomesh
+through. Its pyo3 links libpython into `libmesh.so` and into `atomesh`, which
+then start only where that CPython's `libpython3.X.so.1.0` is found. Code
+outside those two modules compiles without it; CI checks that it does.
 
 Default builds exclude ext-proc code, its protobuf generation step, and the
 `--ext-proc*` CLI options. Enabling the Cargo feature makes those options
@@ -129,9 +169,9 @@ ATOM_MESH_BUILD=1 ATOM_MESH_FEATURES=ext-proc python -m pip install -e .
 ```
 
 `ATOM_MESH_FEATURES` accepts Cargo's comma- or space-separated feature list and
-defaults to empty. Both `docker/Dockerfile` and `docker/atom_release.dockerfile`
-accept `--build-arg ATOM_MESH_FEATURES=ext-proc` for the same opt-in. The build
-image must provide `protoc` either way, for `smg-grpc-client`.
+defaults to empty. `docker/atom_release.dockerfile` accepts
+`--build-arg ATOM_MESH_FEATURES=ext-proc` for the same opt-in. The build image
+must provide `protoc`, for `smg-grpc-client`.
 
 ## Usage
 
@@ -173,6 +213,19 @@ USE_ATOMESH_ENTRYPOINTS=1 python -m atom.entrypoints.openai_server mesh-only \
   --worker-urls http://worker1:8000 http://worker2:8000 \
   --policy cache_aware
 ```
+
+`--policy dp_sticky` (or `--decode-policy dp_sticky` in PD mode) pins each
+session to a DP worker, placing a new session on the worker with the fewest
+in-flight requests. `--dp-sticky-migrate-gap N` (unset: off) also moves an
+established session to the least-loaded worker once its own worker carries N
+or more in-flight requests more, at the cost of the prefix its old worker
+cached; see [session affinity](docs/metrics.md#session-affinity). With
+`--dp-sticky-migrate-prefix-tokens T`, every T tokens of that prefix (the
+longest prompt the session has sent to its worker) raise the session's gap by
+one, so a long session stays through a load difference that moves a short
+one. A `dp_sticky` that a worker's `policy` label selects takes the gap and
+the prefix tokens only when the main `--policy` is `dp_sticky`; under another
+main policy it never moves sessions.
 
 ATOM workers need `--backend atom`, in regular mode as in PD mode. Without it
 the router keys an image chat as it would for SGLang: two chats that differ only
@@ -254,6 +307,61 @@ decode that answers 404 gets the serial relay's request instead (logged once).
 A prefill failure aborts decode's body before the second line, so decode
 enqueues nothing.
 
+For native vLLM MoRI-IO READ, select `--backend vllm --vllm-kv-connector moriio-read`
+with `--pd-disaggregation --prefill http://P:8000 --decode http://D:8000`.
+Configure both workers with `MoRIIOConnector`, `read_mode: true`, empty `proxy_ip`,
+and distinct routable handshake/notify listeners. This mode uses static URLs,
+equal TP and DP=1; it does not query Mooncake bootstrap or implement ZMQ discovery.
+The default vLLM connector remains Mooncake.
+
+READ runs prefill non-streaming for one token, then validates and relays its
+`kv_transfer_params` to decode along with the original generation request. The
+worker contract is [vLLM 4fab5a0's explicit READ metadata](https://github.com/vllm-project/vllm/blob/4fab5a07475822c6eaa971dceb2e2220d0446808/vllm/distributed/kv_transfer/kv_connector/v1/moriio/moriio_connector.py):
+grouped block IDs, peer engine/address/ports, TP and DP metadata, actual rank
+ownership, and the matching transfer ID. Unknown metadata fields are preserved.
+Missing or invalid metadata fails before decode with `502`
+(`prefill_missing_kv_transfer_params` or `invalid_kv_transfer_params`), with no
+local-prefill fallback. Each request must contain one prompt and request one
+completion, without `prompt_embeds`; other requests get `400 unsupported_request`
+in READ and WRITE.
+The router assigns both worker request IDs (body and `X-Request-ID`) from its
+transfer ID; session-affinity headers still follow the incoming request.
+
+Deploy one router with static workers and no automatic restart. Verify all workers'
+health and matching READ/TP configuration before sending traffic; the HTTP API
+does not expose the decoder's connector configuration. Worker images must implement
+the linked metadata and abort contract. The router never fabricates a transport
+ACK: vLLM handles consumer abort notifications and producer deferred release.
+Size producer `defer_timeout` to cover decoder admission plus transfer under load.
+Real RDMA, KV layout, offload and speculative decoding require GPU validation.
+
+For native vLLM **MoRI-IO WRITE**, use `--vllm-kv-connector moriio-write` and
+provide `--vllm-moriio-peers` as a JSON array covering every configured HTTP
+worker. Each entry supplies its exact advertised MoRI host, base handshake and
+notify ports, TP size and node-local DP size (a pair with a worker missing from
+them is refused with `500 unsupported_topology`):
+
+```sh
+atomesh launch --backend vllm --pd-disaggregation \
+  --prefill http://p:8000 --decode http://d:8000 \
+  --vllm-kv-connector moriio-write \
+  --vllm-moriio-peers '[{"url":"http://p:8000","host":"p","handshake_port":6300,"notify_port":6400,"tp_size":1,"dp_size":1},{"url":"http://d:8000","host":"d","handshake_port":6308,"notify_port":6408,"tp_size":1,"dp_size":4}]'
+```
+
+Both workers must use `read_mode: false` and an empty `proxy_ip`. Each HTTP
+worker must own a single-node DP pool; prefill DP must be 1 and P/D TP sizes must
+match. Decode uses its native internal DP load balancing; leave `--dp-aware`
+disabled. Use allocator-provided ports, including space for every PP/TP/DP
+rank, and a worker version supporting PP producers (vLLM #64693) when using PP.
+
+WRITE starts both HTTP legs concurrently with explicit peer metadata and a
+shared router-owned transfer ID. Decode allocates its blocks and reports its
+actual DP rank to prefill; the producer writes KV and the worker completion
+protocol waits for all PP stages. The router does not wait for READ metadata in
+the prefill response or synthesize completion ACKs. Original decode generation,
+tools and streaming fields are preserved. Static workers must remain on the
+declared listeners throughout a run; automatic worker restart is unsupported.
+
 Messages and Responses have no PD adapter: in PD mode `/v1/messages` and
 `/v1/responses` return `501 unsupported_api_topology`. Serve them from regular
 HTTP workers.
@@ -283,7 +391,11 @@ An ATOM instance started with `--grpc-port` serves its own gRPC service,
 `atom.grpc.v1.AtomEngine` (`atom/entrypoints/grpc/atom_grpc.proto`). atomesh detects it
 without a runtime flag (probing SGLang, then vLLM, then ATOM) and reads its model,
 tokenizer path, chat template, default template kwargs and reasoning markers from
-GetModelInfo; with `--dp-aware`, its DP size from GetServerInfo.
+GetModelInfo; with `--dp-aware`, its DP size from GetServerInfo; with `--kv-events`,
+where each of its ranks publishes KV events, also from GetServerInfo (an instance of
+several ranks is followed rank by rank when registered with `--dp-aware`, as over HTTP).
+An SGLang or vLLM gRPC worker reports no KV event sources over gRPC: it registers, is not
+followed, and the log says so.
 
 ```bash
 python -m atom.entrypoints.openai_server --model <model> --server-port 8000 --grpc-port 31001
@@ -334,12 +446,69 @@ port only atomesh can reach (see `docs/environment_variables.md`).
 |--------|-------------|
 | `random` | Uniform random selection |
 | `round_robin` | Sequential rotation with atomic counters |
-| `cache_aware` | Prefix-tree matching for cache reuse, with configurable balance thresholds; with `--kv-events`, a request the router can tokenize goes by the blocks each worker's device cache holds, and with `--kv-storage-weight` by what its engine will load from the Mooncake Store it reads, at that weight per token, once one holds more of it than `cache_threshold`. Requests with media, imbalanced load and workers without indexed events stay on the tree |
-| `power_of_two` | Chooses the lighter of two randomly sampled workers |
+| `cache_aware` | Prefix-tree matching for cache reuse, with configurable balance thresholds; with `--kv-events`, a request the router can tokenize goes by the blocks each worker's device cache holds, by what its engine will copy in from the device pools of its share group (ATOM's `umbp_pool`) at `--kv-share-weight` per token (0 by default: share groups are not counted until the flag is set), and with `--kv-storage-weight` by what its engine will load from the Mooncake Store it reads, at that weight per token, once one holds more of it than `cache_threshold`. Requests with media, imbalanced load and workers without indexed events stay on the tree |
+| `power_of_two` | Chooses the lighter of two randomly sampled workers, by the load the monitor samples from each worker: `num_tokens` from `/get_load` for SGLang, `/metrics` requests for ATOM, and `/metrics` requests with the KV cache usage as a tie-break for vLLM, per `url@rank`. A worker whose read fails falls back, with its pair, to the router's in-flight request counts. A sampled request count (ATOM, vLLM) is held to at least the router's own in-flight requests on that worker, so between two reads, or while an engine hangs and keeps reporting its last value, a worker cannot read lighter than what this router has outstanding on it; vLLM's KV usage stays the tie-break of a load held up this way, and SGLang's token count is compared as sampled. The bound is this router's alone: with several routers in front of one pool a sample counts every router's requests and the floor only this one's. A sample is not aged either: a worker that drained since its read keeps the higher sample until the next read |
 | `prefix_hash` | Consistent prefix hashing |
 | `agentic` | Prefill and regular pools. Lowest prefill cost: queued prefill tokens, plus the prompt tokens the worker's GPU cache does not hold (from `--kv-events`, or a text tree for requests the index cannot match), plus `--agentic-request-token-equivalent` (512) per in-flight request. See [agentic routing](docs/agentic_cost.md) |
+| `least_load` | PD decode only. Lowest outstanding load at `url@rank`, by `--least-load-order`. `tokens` (default, the engine's `least_tokens`): the prompt tokens charged to its decode (`mesh_worker_decode_kv_tokens`, from placement until the decode response ends; it uses tokens, so the router tokenizes each request it can), plus `--agentic-request-token-equivalent` (512, shared with `agentic`) per in-flight request; with prompts far longer than that weight it evens the ranks' tokens and leaves their request counts apart (ITL +3.1 to 3.6% at AgentX C512 against the engine's own `least_requests` balancer). `requests` (the engine's `least_requests`): in-flight requests first, charged prompt tokens among ranks with equal counts; use it for the DP ranks of one decode engine, which step together, so the rank with the most rows sets every rank's decode step. While this request or a healthy candidate's in-flight request has no token count, the choice compares in-flight counts |
 
 In PD mode, use `--prefill-policy`, `--decode-policy` and `--encode-policy` for per-mode overrides.
+
+`--kv-events` follows each worker's DP ranks at the KV event sources the worker
+reports at `/kv_event_sources`. ATOM and vLLM serve it. Start vLLM with KV events
+on and its stats on (no `--disable-log-stats`): the router reads the block size from
+`vllm:cache_config_info` on `/metrics`. Choose the ports you like (`tcp://*:0` too);
+the router reads them from the server. Keep the wildcard host: vLLM binds only a
+wildcard endpoint and connects out to any other. Give it a `replay_endpoint`: a
+router that joins a rank after its first batch has the earlier batches replayed
+while the engine still keeps them (`buffer_steps`). Otherwise, as without the
+endpoint, it holds only a lower bound of the rank's cache (`trust` `partial`)
+until the rank next clears its cache or restarts. A vLLM rank's first batch
+holds its first events, where ATOM's is its publisher's startup clear. For
+example:
+
+```bash
+vllm serve <model> --enable-prefix-caching --kv-events-config \
+  '{"enable_kv_cache_events": true, "publisher": "zmq", "endpoint": "tcp://*:5557", "replay_endpoint": "tcp://*:5567", "topic": "kv"}'
+atomesh launch --backend vllm --policy cache_aware --kv-events --worker-urls http://<host>:8000
+```
+
+The router reaches a source that names a wildcard host (`*`, `0.0.0.0`, `[::]`) at the
+host of the worker's URL, which is right for a rank whose engine runs on its API
+server's node. A rank on another node than its API server (vLLM
+`--data-parallel-size-local` below `--data-parallel-size` with headless engines on the
+other nodes) has to report an address of its own: give such a deployment
+`tcp://*:0` for `endpoint` and `replay_endpoint`, which each engine binds on its node's
+IP (`VLLM_HOST_IP` where vLLM cannot tell it) and reports as bound. With a fixed port
+and a wildcard host the router would look for that rank on the API server's host,
+where nothing publishes its events. The router must reach those addresses and ports.
+
+vLLM sends a block hash as an integer (`VLLM_KV_EVENTS_USE_INT_BLOCK_HASHES`, on by
+default) or, with the variable at `0`, as the hash's bytes. The router reads both: of
+bytes it takes the last 8, big-endian, which is the integer vLLM would have sent.
+
+A server with several DP ranks (vLLM `--data-parallel-size`) needs `--dp-aware` on the
+router, which follows each rank as `url@rank` at its own source: without it the router
+warns to register the worker DP-aware and follows none of its ranks. A request for
+`url@rank` carries the rank in vLLM's `X-data-parallel-rank` header, so the engine
+runs it on the rank the router chose. Where each node of a vLLM deployment runs an API
+server for its own engines (`--data-parallel-size-local` with
+`--data-parallel-start-rank`), register every API server: its workers are the ranks
+its `/metrics` names, such as `url@2` and `url@3` on the second node of four ranks,
+and the header carries the rank's index among them (0 and 1), which is what that API
+server takes. The router asks a worker for its rank count
+where `--backend` says the engine serves it: vLLM's `/metrics`, ATOM's
+`/kv_transfer_info` otherwise.
+
+Of a hybrid model, whose KV cache has several groups (DeepSeek-V4.1 on vLLM has six),
+the router follows the full-attention group: the first group a store names with a
+full-attention kind (`full_attention`, `mla_attention` or `sink_full_attention`) and
+blocks of the size the server reports. A store that is left out, as a malformed one or
+one of a LoRA adapter, names none. `/kv_events/sources` shows it as
+`kv_cache_group`, and counts the other groups' events in `dropped_events` as `group`.
+Until a store has named it, `kv_cache_group` is null and group 0 is followed, as of a
+server that names no kinds. A rank that starts over, after a restart, a lost connection
+or lost batches, names it anew.
 
 `prefix_hash` routes on exact request tokens. Messages and Responses have no
 registered token-routing template, so under `prefix_hash` they return
@@ -475,8 +644,8 @@ Structured logging via `tracing`, optional file sink (`--log-dir`), and log leve
 `--route-log-sample-rate` (0 to 1, default 0 = off) logs the routing decisions of
 that fraction of inference requests at info level under target `mesh::route`.
 While it is above 0, a request carrying the `x-mesh-route-trace` header is always
-logged. HTTP routers only: gRPC workers and Envoy external processing do not
-emit these logs.
+logged. The HTTP and gRPC routers emit these logs; Envoy external processing
+does not.
 
 ## Security
 

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """A kernel build's parameters, all of them in FlyDSL's JIT cache key.
 
 FlyDSL keys a compiled kernel by the scalar values (int, float, bool, str, enum,
@@ -21,6 +22,7 @@ kernel's directory -- an edit there kept the old binary.
 import enum
 import functools
 import hashlib
+import re
 from dataclasses import fields, is_dataclass
 from pathlib import Path
 
@@ -78,14 +80,40 @@ def kernel_symbol(stem, **params):
     """An Itanium-mangled ATOM symbol, without importing the GPU compiler.
 
     Match AITER kernel-signature rendering: keep parameter order, encode
-    booleans as 0/1, and replace minus signs for the amdhsa assembler.
+    booleans as 0/1, and replace minus signs for the amdhsa assembler. Every
+    other non-word character (the decimal point of a float such as 1e-4,
+    rendered ``0.0001``) becomes ``_`` too, so the name is one word that
+    ``launcher`` reads back.
     """
-    signature = "_".join(
-        f"{key}{int(value) if isinstance(value, bool) else value}"
-        for key, value in params.items()
-    ).replace("-", "_")
+    signature = re.sub(
+        r"\W",
+        "_",
+        "_".join(
+            f"{key}{int(value) if isinstance(value, bool) else value}"
+            for key, value in params.items()
+        ),
+    )
     name = f"{stem}_{signature}"
     return f"_ZN4atom{len(name)}{name}E"
+
+
+def parallel_tag(tp: int, ep: int = 1, moe_tp: int = 1) -> dict:
+    """The parallel strategy a kernel's code is built for, one ``kernel_symbol``
+    parameter: the attention's TP or DP, then the MoE's TP or EP -- ``tp8``
+    (TP attention, the MoE TP over the same ranks), ``dep8`` (DP attention,
+    EP), ``tep8`` (TP attention, EP over the same ranks), ``dtp8`` (DP
+    attention, the MoE TP over the DP ranks); none on one rank. DP attention
+    is TP 1 attention (``deployment.common_refusals``): no attention TP spans
+    fewer ranks than the MoE's. A kernel without a MoE gives its TP alone; one
+    whose code depends on a rank count alone (the step begin, the LM head, the
+    DSA indexer's local step) keeps that count's own parameter."""
+    if ep > 1:
+        assert tp in (1, ep), f"attention TP {tp} under EP {ep}"
+        return {"dep": ep} if tp == 1 else {"tep": ep}
+    if moe_tp > 1:
+        assert tp == 1, f"attention TP {tp} under DP attention"
+        return {"dtp": moe_tp}
+    return {"tp": tp} if tp > 1 else {}
 
 
 def symbol_params(key) -> dict:

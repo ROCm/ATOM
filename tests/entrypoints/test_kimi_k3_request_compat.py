@@ -377,8 +377,9 @@ def server(monkeypatch):
         calls.template_kwargs.append(kwargs)
         return "<rendered prompt>"
 
-    async def fake_generate_async(_prompt, sampling, _request_id, **_kwargs):
+    async def fake_generate_async(_prompt, sampling, _request_id, **kwargs):
         calls.sampling.append(sampling)
+        calls.answer_stops = kwargs.get("answer_stops")
         yield {
             "text": "hello",
             "finish_reason": "eos",
@@ -398,7 +399,12 @@ def server(monkeypatch):
     monkeypatch.setattr(
         api_server,
         "tokenizer",
-        SimpleNamespace(encode=lambda _t, **_kw: [1, 2], decode=lambda *_a, **_kw: ""),
+        SimpleNamespace(
+            encode=lambda _t, **_kw: [1, 2],
+            decode=lambda *_a, **_kw: "",
+            all_special_ids=[],
+            added_tokens_decoder={},
+        ),
     )
     monkeypatch.setattr(api_server, "apply_chat_template", record_template)
     monkeypatch.setattr(
@@ -406,7 +412,9 @@ def server(monkeypatch):
         "engine",
         SimpleNamespace(
             config=SimpleNamespace(
-                generation_config=SimpleNamespace(), max_model_len=8192
+                generation_config=SimpleNamespace(),
+                max_model_len=8192,
+                hf_config=SimpleNamespace(architectures=None),
             ),
             io_processor=SimpleNamespace(encode_prompt=lambda _text: [1, 2]),
         ),
@@ -424,6 +432,73 @@ def test_chat_arms_required_channel_for_message_declared_tools(server):
     system = {"role": "system", "content": "", "tools": [TOOL]}
     _chat(messages=[system, USER], tool_choice="required")
     assert server.sampling[-1].required_channel is CHANNEL
+
+
+def test_chat_stop_strings_go_to_the_answer_reader_not_the_engine(server, monkeypatch):
+    """Save a stop holding a special token: decoding skips it, so only the
+    engine's token match can see it."""
+    special = SimpleNamespace(
+        encode=lambda text, **_kw: [7] if text == "<|im_end|>" else [1, 2],
+        decode=lambda *_a, **_kw: "",
+        all_special_ids=[7],
+        added_tokens_decoder={},
+    )
+    monkeypatch.setattr(api_server, "tokenizer", special)
+    _chat(messages=[USER], stop=["</block>", "<|im_end|>"])
+    assert server.sampling[-1].stop_strings == ["<|im_end|>"]
+    assert server.answer_stops.stops == ("</block>",)
+    assert server.answer_stops.tool_openers == ()  # no tool parser here
+
+    # Chat runs a region-only parser (Qwen's) only for a request with tools:
+    # without them its markers are answer text, which the stops read.
+    from atom.entrypoints.openai.tool_parser.qwen3_tool_parser import QwenXmlParser
+
+    monkeypatch.setattr(api_server, "tool_call_parser_cls", QwenXmlParser)
+    _chat(messages=[USER], stop=["</block>"])
+    assert server.answer_stops.tool_openers == ()
+    _chat(messages=[USER], stop=["</block>"], tools=[TOOL])
+    assert "<tool_call>" in server.answer_stops.tool_openers
+
+    from atom.entrypoints.openai.tool_parser.kimi_k3_tool_parser import KimiK3Parser
+
+    monkeypatch.setattr(api_server, "tool_call_parser_cls", KimiK3Parser)
+    _chat(messages=[USER], stop=["</block>"], tools=[TOOL])
+    assert "<|open|>tools<|sep|>" in server.answer_stops.tool_openers
+
+    async def fake_fanout(_prompt, sampling, _request_id, **kwargs):
+        server.sampling.append(sampling)
+        server.answer_stops = kwargs.get("answer_stops")
+        out = {"text": "hi", "finish_reason": "eos", "num_tokens_input": 4}
+        return [{**out, "num_tokens_output": 1}] * sampling.n
+
+    monkeypatch.setattr(api_server, "generate_async_fanout", fake_fanout)
+    _chat(messages=[USER], stop=["</block>"], n=2)
+    assert server.sampling[-1].stop_strings is None
+    assert server.answer_stops.stops == ("</block>",)
+
+    # An image request reaches the multimodal paths, n=1 and n>1, the same way.
+    async def fake_image(_ids, _media, sampling, _request_id, **kwargs):
+        server.sampling.append(sampling)
+        server.answer_stops = kwargs.get("answer_stops")
+        yield {
+            "text": "hi",
+            "finish_reason": "eos",
+            "num_tokens_input": 4,
+            "num_tokens_output": 1,
+        }
+
+    monkeypatch.setattr(api_server, "generate_async_multimodal", fake_image)
+    monkeypatch.setattr(api_server, "_get_multimodal_processor", lambda: None)
+    monkeypatch.setattr(
+        api_server, "_prepare_multimodal_inputs", lambda *_a: ([1, 2], {})
+    )
+    image = {"type": "image_url", "image_url": {"url": PNG_1X1}}
+    seen = {"role": "user", "content": [image, {"type": "text", "text": "hi"}]}
+    for n in (1, 2):
+        server.answer_stops = None
+        _chat(messages=[seen], stop=["</block>"], n=n)
+        assert server.sampling[-1].stop_strings is None
+        assert server.answer_stops.stops == ("</block>",)
 
 
 def test_chat_render_receives_preserve_flag(server):
@@ -571,3 +646,15 @@ def test_multimodal_chat_keeps_tool_call_arguments(server, monkeypatch):
     call = {"id": "c1", "type": "function", "function": {"name": "f", "arguments": raw}}
     _chat(messages=[*_history(call), image])
     assert seen[1]["tool_calls"][0]["function"]["arguments"] == raw
+
+
+def test_chat_stop_strings_with_a_schema_are_still_refused(server):
+    """The structured-output check reads the stops before the route moves
+    them off the engine's parameters: a schema with a stop stays a 400."""
+    schema = {"type": "json_schema", "json_schema": {"name": "o", "schema": {}}}
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as refused:
+        _chat(messages=[USER], stop=["}"], response_format=schema)
+    assert refused.value.status_code == 400
+    assert "custom stop strings" in refused.value.detail

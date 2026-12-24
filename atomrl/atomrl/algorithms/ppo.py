@@ -12,10 +12,11 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor
 
+from atomrl.algorithms.advantage_estimators import _response_mask_from_batch
 from atomrl.algorithms.base_algorithm import BaseAlgorithm
 from atomrl.algorithms.loss_functions import (
-    kl_penalty,
     policy_gradient_loss,
+    reference_kl_penalty,
     value_loss,
 )
 from atomrl.core.protocol import DataProto
@@ -37,7 +38,9 @@ class PPOAlgorithm(BaseAlgorithm):
         adv = batch.tensors["advantages"]
         values = batch.tensors["values"]
         rets = batch.tensors["returns"]
-        mask = batch.tensors.get("attention_mask")
+        # The log-probs, advantages, values and returns are response-aligned
+        # ([B, S-1]); attention_mask is [B, S].
+        mask = _response_mask_from_batch(batch, adv.shape[-1])
         if mask is None:
             mask_t = torch.ones_like(adv)
         else:
@@ -55,11 +58,16 @@ class PPOAlgorithm(BaseAlgorithm):
             "loss_vf": float(vf.detach().cpu()),
         }
 
-        kl_c = self._config.algorithm.ppo.kl_coeff
-        if kl_c > 0.0 and "ref_log_probs" in batch.tensors:
-            kl = kl_penalty(logp, batch.tensors["ref_log_probs"], mask=mask_t.bool())
-            loss = loss + kl_c * kl
-            metrics["kl"] = float(kl.detach().cpu())
+        ref_kl = reference_kl_penalty(
+            self._config.algorithm.name,
+            self._kl_settings,
+            logp,
+            batch.tensors.get("ref_log_probs"),
+            mask=mask_t,
+        )
+        if ref_kl is not None:
+            loss = loss + ref_kl.coeff * ref_kl.value
+            metrics["kl"] = float(ref_kl.value.detach().cpu())
 
         # Optional value clip diagnostics
         with torch.no_grad():

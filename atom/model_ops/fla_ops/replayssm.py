@@ -50,11 +50,17 @@ __all__ = [
     "replayssm_commit",
     "replayssm_flush_wait",
     "replayssm_gated_delta_rule",
+    "replayssm_kda_fused_update",
     "replayssm_materialize",
     "replayssm_sigmoid_gating_delta_rule",
+    "resolve_replayssm_route",
 ]
 
 PAD_SLOT_ID = -1
+
+#: `route` values of `replayssm_gated_delta_rule`; "mm" is the gfx950
+#: matrix-product verify, which `resolve_replayssm_route` picks for "auto".
+REPLAYSSM_ROUTES = ("auto", "serial", "ut", "mm")
 
 #: `route="auto"` switches to the UT-transform kernel at or above this verify
 #: window.  See the measurement table in `replayssm_gated_delta_rule`.
@@ -335,11 +341,60 @@ def _replay_tiles_kmajor(
             mask=m_h,
             other=0.0,
         ).to(tl.float32)
-        b_c1 = tl.cumsum(b_g1, axis=0)
-        b_ctot1 = tl.sum(b_g1, axis=0)
-        b_kw = b_kt * exp(b_ctot1 - b_c1)[None, :]
+        b_w, b_ctot1 = _replay_gate_weights(b_g1)
+        b_kw = b_kt * b_w[None, :]
         b_decay = exp(b_ctot1) + tl.zeros([BK], dtype=tl.float32)
     return b_kw, b_u, b_decay
+
+
+@triton.jit
+def _replay_gate_weights(b_g1):
+    """Scalar-gate replay weights of the record gates ``b_g1`` ([BH] fp32, zero
+    past the committed records).
+
+    Returns ``(w [BH], C)``: ``w_j = e^{C - C_j}`` with ``C_j`` the running sum
+    of the gates and ``C`` their total, so the rebuilt state is
+    ``e^C S_0 + sum_j w_j k_j u_j^T``.  The load stays with the caller, which
+    decides where it goes in the kernel's load order.
+    """
+    b_c1 = tl.cumsum(b_g1, axis=0)
+    b_ctot1 = tl.sum(b_g1, axis=0)
+    return exp(b_ctot1 - b_c1), b_ctot1
+
+
+@triton.jit
+def _replay_cursor(write_pos, slot, T_MAX, CAP):
+    """``(h, do_flush, base)`` for a verify step of a live slot.
+
+    ``h`` clamps the prefill sentinel.  In the normal order the commit kernel
+    has already turned -1 into 0, but graph capture wires the buffers up and
+    replays dummy batches without committing; folding nothing and writing from
+    0 is both the right answer and what keeps ``base`` off -1, which would index
+    a record row outside this slot.  ``base`` is where this step's records go.
+    """
+    h = tl.maximum(tl.load(write_pos + slot).to(tl.int32), 0)
+    do_flush = h + 2 * T_MAX > CAP
+    base = tl.where(do_flush, 0, h).to(tl.int64)
+    return h, do_flush, base
+
+
+@triton.jit
+def _replay_store_rows(
+    buf, slot, i_hv, pos, cols, val, mask, stride_slot, stride_pos, stride_hv
+):
+    """Store ``val`` as record rows ``pos`` ([R]) x ``cols`` ([C]) of one (slot, v-head)."""
+    p = buf + slot * stride_slot + pos[:, None] * stride_pos + i_hv * stride_hv
+    p = p + cols[None, :]
+    tl.store(p, val.to(p.dtype.element_ty), mask=mask)
+
+
+@triton.jit
+def _replay_store_gates(
+    buf_g, slot, i_hv, pos, val, mask, stride_slot, stride_pos, stride_hv
+):
+    """Store the scalar gates ``val`` as records ``pos`` ([R]) of one (slot, v-head)."""
+    p = buf_g + slot * stride_slot + pos * stride_pos + i_hv * stride_hv
+    tl.store(p, val.to(p.dtype.element_ty), mask=mask)
 
 
 @triton.jit
@@ -1248,15 +1303,7 @@ def _replayssm_ut_fwd_kernel(
         zero_pad_output(p_o, T, o_v < V, HV * V)
         return
 
-    h = tl.load(write_pos + slot).to(tl.int32)
-    # Clamp the prefill sentinel.  In the normal order the commit kernel has
-    # already turned -1 into 0, but graph capture wires the buffers up and
-    # replays dummy batches without committing; folding nothing and writing
-    # from 0 is both the right answer and what keeps `base` off -1, which would
-    # index a record row outside this slot.
-    h = tl.maximum(h, 0)
-    do_flush = h + 2 * T_MAX > CAP
-    base = tl.where(do_flush, 0, h).to(tl.int64)
+    h, do_flush, base = _replay_cursor(write_pos, slot, T_MAX, CAP)
 
     o_t = tl.arange(0, BT)
     o_k = tl.arange(0, BK)
@@ -1357,30 +1404,381 @@ def _replayssm_ut_fwd_kernel(
     p_o = o + (bos + o_t)[:, None] * (HV * V) + i_hv * V + o_v[None, :]
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_tv)
 
-    p_bu = (
+    _replay_store_rows(
+        buf_u,
+        slot,
+        i_hv,
+        base + o_t,
+        o_v,
+        b_U,
+        m_tv,
+        stride_bufu_slot,
+        stride_bufu_pos,
+        stride_bufu_hv,
+    )
+    if i_v == 0:
+        _replay_store_rows(
+            buf_k,
+            slot,
+            i_hv,
+            base + o_t,
+            o_k,
+            b_k,
+            m_tk,
+            stride_bufk_slot,
+            stride_bufk_pos,
+            stride_bufk_hv,
+        )
+        _replay_store_gates(
+            buf_g,
+            slot,
+            i_hv,
+            base + o_t,
+            b_gt,
+            m_t,
+            stride_bufg_slot,
+            stride_bufg_pos,
+            stride_bufg_hv,
+        )
+
+
+# --------------------------------------------------------------------------- #
+# Multi-token verify as matrix products (gfx950)                               #
+# --------------------------------------------------------------------------- #
+#
+# The serial kernel rebuilds S_h over a [K, BV] tile and walks the T verify
+# tokens through it, a chain of cross-lane reductions per token.  Here nothing
+# is rebuilt: the 2T vectors the window needs (e^{G_t} k_t, e^{G_t} q_t) are
+# rows of one [16, K] tile X, so
+#
+#   X S_h = e^C (X S_0) + ((X K_rec^T) * w) U_rec
+#
+# and the window's own coupling is a 16x16 problem,
+#
+#   (I + A) U = B,  A[t,s] = beta_t e^{G_t-G_s} (k_s.k_t)  (s < t),  B_t = beta_t (v_t - (X S_h)_k[t])
+#   O = (X S_h)_q + M U,  M[t,s] = e^{G_t-G_s} (k_s.q_t)  (s <= t),
+#
+# with (I + A)^-1 = (I - A)(I + A^2) exactly (A strictly lower, T <= 4); U and
+# O - P come out of one [16, 16] x [16, V] product (k rows: (I + A)^-1, q rows:
+# M (I + A)^-1).  The record products are `_replay_dot` mode 2 (bf16 hi/lo on
+# the fp32 side; k_j and u_j are bf16 and exact); an fp32 checkpoint and the
+# 16x16 products run as fp32 dots, a BF16 checkpoint as mode 2 too.  The small loads are issued before the
+# [K, V] checkpoint tile (vector-memory counters retire in order) and the window
+# algebra runs while that tile is in flight.  One program owns a whole
+# (sequence, v-head) state, so no cross-program record ownership is needed.
+#
+# Route "mm", which `resolve_replayssm_route` picks for "auto" on the measured
+# shape only (`_mm_verify_fits`): gfx950, GDN H=16 HV=48 per rank K=V=128, T=4,
+# fp32 or BF16 checkpoint, BF16 records, 16-record ring; native ATOM serving (the
+# SGLang plugin takes it only when asked for).  Deployments with that shape, MTP 3
+# TP1: Qwen3.8-Flash-Next (fp32 state, or BF16 by --hf-overrides) and the
+# Qwen3.5-architecture 27B models (Qwen3.5 / 3.6 / 3.8-27B: BF16 state, the model
+# dtype of the base GDN builder).  Timed on Qwen3.8: MI355X, 36 layers of distinct
+# cold state, a third of the slots flushing, CUDA graph, us per call, serial route
+# (`_serial_launch_config`) -> this: N=3 14.1 -> 12.9, N=4 17.9 -> 14.1, N=8
+# 22.4 -> 19.7, N=16 35.5 -> 30.0, N=34 75.0 -> 49.4, N=48 91.5 -> 62.5, N=80
+# 134.3 -> 99.3; a BF16 checkpoint (36 layers in one CUDA graph): N=4 16.4 ->
+# 10.3, N=16 33.5 -> 21.2, N=34 57.6 -> 35.1, N=80 105.0 -> 70.9.  N=2 is 12.0 ->
+# 12.4 and N=1 even, so fewer than 3 sequences run the serial kernel
+# (`MM_MIN_SEQS`).
+
+#: Fewest sequences the "mm" route runs `_replayssm_mm3_fwd_kernel` for.
+MM_MIN_SEQS = 3
+
+
+@triton.jit(do_not_specialize=["N", "T_TOT", "T_MAX", "CAP"])
+def _replayssm_mm3_fwd_kernel(
+    q,
+    k,
+    v,
+    g,
+    beta,
+    o,
+    ckpt,
+    buf_k,
+    buf_u,
+    buf_g,
+    write_pos,
+    slot_idx,
+    cu_seqlens,
+    scale,
+    N,
+    T_TOT,
+    T_MAX,
+    CAP,
+    H: tl.constexpr,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BH: tl.constexpr,
+    NT: tl.constexpr,
+    stride_ckpt_slot: tl.constexpr,
+    stride_bufk_slot: tl.constexpr,
+    stride_bufk_pos: tl.constexpr,
+    stride_bufk_hv: tl.constexpr,
+    stride_bufu_slot: tl.constexpr,
+    stride_bufu_pos: tl.constexpr,
+    stride_bufu_hv: tl.constexpr,
+    stride_bufg_slot: tl.constexpr,
+    stride_bufg_pos: tl.constexpr,
+    stride_bufg_hv: tl.constexpr,
+    stride_beta_tok: tl.constexpr,
+    USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
+):
+    i_nh = tl.program_id(0)
+    i_n, i_hv = i_nh // HV, i_nh % HV
+    i_h = i_hv // (HV // H)
+
+    bos = tl.load(cu_seqlens + i_n).to(tl.int64)
+    eos = tl.load(cu_seqlens + i_n + 1).to(tl.int64)
+    T = eos - bos
+    if T == 0:
+        return
+    slot = tl.load(slot_idx + i_n).to(tl.int64)
+    o_v = tl.arange(0, V)
+    if slot < 0:  # padded / idle batch entry: zero its rows, as the serial kernel does
+        zero_pad_output(o + (bos * HV + i_hv) * V + o_v, T, o_v < V, HV * V)
+        return
+    o_k = tl.arange(0, K)
+
+    h, do_flush, base = _replay_cursor(write_pos, slot, T_MAX, CAP)
+
+    o_h = tl.arange(0, BH)
+    m_h = o_h < h
+    b_g1 = tl.load(
+        buf_g + slot * stride_bufg_slot + o_h * stride_bufg_pos + i_hv * stride_bufg_hv,
+        mask=m_h,
+        other=0.0,
+    ).to(tl.float32)
+    b_rk = tl.load(
+        buf_k
+        + slot * stride_bufk_slot
+        + o_h[:, None] * stride_bufk_pos
+        + i_hv * stride_bufk_hv
+        + o_k[None, :],
+        mask=m_h[:, None],
+        other=0.0,
+    )
+    b_ru = tl.load(
         buf_u
         + slot * stride_bufu_slot
-        + (base + o_t)[:, None] * stride_bufu_pos
+        + o_h[:, None] * stride_bufu_pos
         + i_hv * stride_bufu_hv
-        + o_v[None, :]
+        + o_v[None, :],
+        mask=m_h[:, None],
+        other=0.0,
     )
-    tl.store(p_bu, b_U.to(p_bu.dtype.element_ty), mask=m_tv)
-    if i_v == 0:
-        p_bk = (
-            buf_k
-            + slot * stride_bufk_slot
-            + (base + o_t)[:, None] * stride_bufk_pos
-            + i_hv * stride_bufk_hv
-            + o_k[None, :]
+
+    # ---- the window's tokens as 16 rows: [k_0..k_{NT-1} | q_0..q_{NT-1} | 0]
+    rows = tl.arange(0, 16)
+    tok = rows % NT
+    is_q = (rows // NT) == 1
+    live = (rows < 2 * NT) & (tok < T)
+    is_k = (~is_q) & live
+    off = ((bos + tok) * H + i_h) * K
+    xk = tl.load(k + off[:, None] + o_k[None, :], mask=is_k[:, None], other=0.0).to(
+        tl.float32
+    )
+    xq = tl.load(
+        q + off[:, None] + o_k[None, :], mask=(is_q & live)[:, None], other=0.0
+    ).to(tl.float32)
+    o_t = tl.arange(0, NT)
+    g_t = tl.load(g + (bos + o_t) * HV + i_hv, mask=o_t < T, other=0.0).to(tl.float32)
+    b_beta = tl.load(
+        beta + (bos + tok) * stride_beta_tok + i_hv, mask=is_k, other=0.0
+    ).to(tl.float32)
+    b_vt = tl.load(
+        v + ((bos + tok) * HV + i_hv)[:, None] * V + o_v[None, :],
+        mask=is_k[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    # ---- the big load goes out last (vmcnt retires in order: the small loads above must not wait on it)
+    p_ckpt = (
+        ckpt + slot * stride_ckpt_slot + i_hv * K * V + o_k[:, None] * V + o_v[None, :]
+    )
+    b_s0 = tl.load(p_ckpt)
+
+    xn = xk + xq
+    if USE_QK_L2NORM_IN_KERNEL:
+        xn = xn / tl.sqrt(tl.sum(xn * xn, axis=1) + 1e-6)[:, None]
+    xn = tl.where(is_q[:, None], xn * scale, xn)
+    G_row = tl.sum(tl.where(o_t[None, :] <= tok[:, None], g_t[None, :], 0.0), axis=1)
+    x = xn * exp(G_row)[:, None]
+
+    # rows at or past h: zero gate (weight 1) times a zero record row
+    b_w, c_tot = _replay_gate_weights(b_g1)
+    e_c = exp(c_tot)
+
+    # ---- window-only matrices (independent of the checkpoint)
+    #   (I + A) U = B,  A[t,s] = beta_t e^{G_t-G_s} (k_s.k_t)  (s < t),  B_t = beta_t (v_t - P_k[t])
+    #   O = P_q + M U,  M[t,s] = e^{G_t-G_s} (k_s.q_t)  (s <= t);  A strictly lower, NT <= 4.
+    gram = tl.dot(xn, tl.trans(xn), input_precision="ieee")
+    cols = tl.arange(0, 16)
+    tok_c = cols % NT
+    k_c = cols < NT
+    dec = exp(G_row[:, None] - G_row[None, :])
+    gd = gram * dec
+    a_m = tl.where(
+        is_k[:, None] & k_c[None, :] & (cols[None, :] < rows[:, None]),
+        gd * b_beta[:, None],
+        0.0,
+    )
+    eye = tl.where(rows[:, None] == cols[None, :], 1.0, 0.0)
+    a2 = tl.dot(a_m, a_m, input_precision="ieee")
+    inv = tl.dot(eye - a_m, eye + a2, input_precision="ieee")
+    m_q = tl.where(
+        (is_q & live)[:, None] & k_c[None, :] & (tok_c[None, :] <= tok[:, None]),
+        gd,
+        0.0,
+    )
+    c_m = tl.where(is_q[:, None], tl.dot(m_q, inv, input_precision="ieee"), inv)
+    xr = _replay_dot(x, tl.trans(b_rk), True, 2) * b_w[None, :]
+    p_r = _replay_dot(xr, b_ru, True, 2)
+
+    # ---- P = X S_h = e^C X S_0 + ((X K^T) * w) U
+    if b_s0.dtype == tl.bfloat16:
+        # A BF16 checkpoint (mamba_ssm_dtype=bfloat16) is exact in BF16: split
+        # only the fp32 side, two BF16 MFMAs, instead of an fp32 product.
+        p = _replay_dot(x, b_s0, True, 2) * e_c + p_r
+    else:
+        p = tl.dot(x, b_s0, input_precision="ieee") * e_c + p_r
+    if do_flush:
+        kw = b_rk.to(tl.float32) * b_w[:, None]
+        b_h = b_s0.to(tl.float32) * e_c + _replay_dot(tl.trans(kw), b_ru, True, 2)
+        tl.store(p_ckpt, b_h.to(p_ckpt.dtype.element_ty))
+
+    b_b = tl.where(is_k[:, None], b_beta[:, None] * (b_vt - p), 0.0)
+    r_m = tl.dot(c_m, b_b, input_precision="ieee")
+    tl.store(
+        o + ((bos + tok) * HV + i_hv)[:, None] * V + o_v[None, :],
+        (p + r_m).to(o.dtype.element_ty),
+        mask=(is_q & live)[:, None],
+    )
+    # k rows: U is r_m, the record key the normalized k
+    _replay_store_rows(
+        buf_u,
+        slot,
+        i_hv,
+        base + tok,
+        o_v,
+        r_m,
+        is_k[:, None],
+        stride_bufu_slot,
+        stride_bufu_pos,
+        stride_bufu_hv,
+    )
+    _replay_store_rows(
+        buf_k,
+        slot,
+        i_hv,
+        base + tok,
+        o_k,
+        xn,
+        is_k[:, None],
+        stride_bufk_slot,
+        stride_bufk_pos,
+        stride_bufk_hv,
+    )
+    _replay_store_gates(
+        buf_g,
+        slot,
+        i_hv,
+        base + o_t,
+        g_t,
+        o_t < T,
+        stride_bufg_slot,
+        stride_bufg_pos,
+        stride_bufg_hv,
+    )
+
+
+def _mm_verify_fits(
+    max_query_len: int,
+    num_v_heads: int,
+    head_k_dim: int,
+    head_v_dim: int,
+    ckpt_dtype: torch.dtype,
+    record_dtype: torch.dtype,
+    cache_len: int,
+    is_kda: bool,
+) -> bool:
+    """Whether the "mm" verify (`_replayssm_mm3_fwd_kernel`) takes this layer.
+
+    Only the shape it was measured on: gfx950, a scalar gate (GDN) with
+    per-head beta, a 4-token window (MTP 3), 48 v-heads per rank (TP1 of
+    Qwen3.8-Flash-Next and of the Qwen3.5 / 3.6 / 3.8-27B models), K = V =
+    128, an fp32 or BF16 checkpoint, BF16 k / u records (the
+    record products split only the fp32 side) and the default 16-record ring (the
+    kernel's record tile is sized from it).  (I + A)^-1 = (I - A)(I + A^2) is
+    exact only up to 4 tokens.
+
+    Precondition, not checked here: ``beta`` is one scalar per head, shape
+    ``[T, HV]`` (``beta.ndim != v.ndim``); the kernel has no per-channel
+    (``IS_BETA_HEADWISE``) path.  Every ATOM GDN layer passes that form, from
+    `fused_gdn_gating` or, on a fused-gate verify step (ATOM_GDN_FUSED_GATE),
+    from the conv launch (`causal_conv1d_update(gating=...)`), which yields
+    the same ``[T, HV]`` beta; the route is fixed before any beta is seen.
+    """
+    return (
+        not is_kda
+        and max_query_len == 4
+        and num_v_heads == 48
+        and head_k_dim == 128
+        and head_v_dim == 128
+        and cache_len == 16
+        and ckpt_dtype in (torch.float32, torch.bfloat16)
+        and record_dtype == torch.bfloat16
+        and get_gfx_runtime() == "gfx950"
+    )
+
+
+def resolve_replayssm_route(
+    route: str,
+    *,
+    max_query_len: int,
+    num_v_heads: int,
+    head_k_dim: int,
+    head_v_dim: int,
+    ckpt_dtype: torch.dtype,
+    record_dtype: torch.dtype,
+    cache_len: int,
+    is_kda: bool = False,
+    auto_mm: bool = True,
+) -> str:
+    """The ``route`` a layer passes to `replayssm_gated_delta_rule`, decided
+    once when its record pool is laid out (fixed verify window, pool dtypes,
+    record ring length, per-rank head geometry), not per call.
+
+    ``"auto"`` becomes ``"mm"`` where `_mm_verify_fits` and ``auto_mm`` (a
+    serving path measured on "mm"), and stays ``"auto"`` elsewhere (serial,
+    or UT at long windows, per call).  An explicit ``"mm"`` must fit;
+    ``"serial"`` and ``"ut"`` pass through.
+    """
+    if route not in REPLAYSSM_ROUTES:
+        raise ValueError(
+            f"unknown replayssm route {route!r}; expected " + "|".join(REPLAYSSM_ROUTES)
         )
-        tl.store(p_bk, b_k.to(p_bk.dtype.element_ty), mask=m_tk)
-        p_bg = (
-            buf_g
-            + slot * stride_bufg_slot
-            + (base + o_t) * stride_bufg_pos
-            + i_hv * stride_bufg_hv
-        )
-        tl.store(p_bg, b_gt.to(p_bg.dtype.element_ty), mask=m_t)
+    if route not in ("auto", "mm"):
+        return route
+    fits = _mm_verify_fits(
+        max_query_len,
+        num_v_heads,
+        head_k_dim,
+        head_v_dim,
+        ckpt_dtype,
+        record_dtype,
+        cache_len,
+        is_kda,
+    )
+    if route == "mm":
+        if not fits:
+            raise ValueError(
+                "replayssm route='mm' needs gfx950, GDN with per-head beta, a "
+                "4-token window, 48 v-heads per rank, K = V = 128, an fp32 or "
+                "BF16 checkpoint, BF16 records and a 16-record ring"
+            )
+        return "mm"
+    return "mm" if fits and auto_mm else "auto"
 
 
 def _serial_launch_config(
@@ -1483,7 +1881,11 @@ def replayssm_gated_delta_rule(
             value passed to :func:`replayssm_commit` in the same step
         route: ``"serial"`` walks tokens one at a time; ``"ut"`` uses the
             chunked delta-rule UT transform (scalar gate, non-headwise beta,
-            multi-token steps only); ``"auto"`` picks ``"ut"`` when eligible.
+            multi-token steps only); ``"auto"`` picks ``"ut"`` when eligible;
+            ``"mm"`` runs the gfx950 matrix-product verify for at least
+            ``MM_MIN_SEQS`` sequences (fewer: serial).  Pass ``"mm"`` only as
+            returned by :func:`resolve_replayssm_route`, which checks the
+            layer's shape once; nothing is checked per call.
         o: optional contiguous ``[T_tot, HV, V]`` destination (e.g. a slice of
             the layer's output buffer); the kernel writes into it directly
             instead of a fresh tensor, saving the caller a device copy.
@@ -1522,8 +1924,54 @@ def replayssm_gated_delta_rule(
         assert o.shape == (T_tot, HV, V) and o.is_contiguous() and o.dtype == q.dtype
         o = o.unsqueeze(0)
 
-    if route not in ("auto", "serial", "ut"):
-        raise ValueError(f"unknown replayssm route {route!r}; expected auto|serial|ut")
+    if route == "mm":
+        if N >= MM_MIN_SEQS:
+            _replayssm_mm3_fwd_kernel[(N * HV,)](
+                q,
+                k,
+                v,
+                g,
+                beta,
+                o,
+                ckpt,
+                buf_k,
+                buf_u,
+                buf_g,
+                write_pos,
+                slot_idx,
+                cu_seqlens,
+                scale,
+                N,
+                T_tot,
+                max_query_len,
+                cap,
+                H=H,
+                HV=HV,
+                K=K,
+                V=V,
+                BH=max(16, triton.next_power_of_2(cap - max_query_len)),
+                NT=triton.next_power_of_2(max_query_len),
+                stride_ckpt_slot=ckpt.stride(0),
+                stride_bufk_slot=buf_k.stride(0),
+                stride_bufk_pos=buf_k.stride(2),
+                stride_bufk_hv=buf_k.stride(1),
+                stride_bufu_slot=buf_u.stride(0),
+                stride_bufu_pos=buf_u.stride(2),
+                stride_bufu_hv=buf_u.stride(1),
+                stride_bufg_slot=buf_g.stride(0),
+                stride_bufg_pos=buf_g.stride(2),
+                stride_bufg_hv=buf_g.stride(1),
+                stride_beta_tok=beta.stride(1),
+                USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
+                num_warps=4,
+                num_stages=1,
+            )
+            return o
+        route = "serial"  # 1-2 sequences: the tuned serial kernel is as fast
+    elif route not in REPLAYSSM_ROUTES:
+        raise ValueError(
+            f"unknown replayssm route {route!r}; expected " + "|".join(REPLAYSSM_ROUTES)
+        )
     ut_eligible = (not is_kda) and beta.ndim != v.ndim and max_query_len > 1
     if route == "auto":
         # Measured crossover on gfx950 (MI355X), Qwen3.5-like shape
@@ -1679,16 +2127,22 @@ def replayssm_gated_delta_rule(
 
 
 @triton.jit
+def _kda_log_decay(x, b_A, LOWER_BOUND, USE_LOWER_BOUND):
+    """KDA's log-decay of ``x = a + dt_bias``, elementwise over any shape."""
+    if USE_LOWER_BOUND:
+        return LOWER_BOUND * tl.sigmoid(tl.exp(b_A) * x)
+    softplus_x = tl.where(x <= 20.0, tl.log(1 + tl.exp(x)), x)
+    return -tl.exp(b_A) * softplus_x
+
+
+@triton.jit
 def _kda_gate(A_log_ptr, a_ptr, dt_bias_ptr, mask_k, LOWER_BOUND, USE_LOWER_BOUND):
     """Per-K-channel log-decay, matching fused_sigmoid_gating's two branches."""
     x = tl.load(a_ptr, mask=mask_k, other=0.0).to(tl.float32) + tl.load(
         dt_bias_ptr, mask=mask_k, other=0.0
     ).to(tl.float32)
     b_A = tl.load(A_log_ptr).to(tl.float32)
-    if USE_LOWER_BOUND:
-        return LOWER_BOUND * tl.sigmoid(tl.exp(b_A) * x)
-    softplus_x = tl.where(x <= 20.0, tl.log(1 + tl.exp(x)), x)
-    return -tl.exp(b_A) * softplus_x
+    return _kda_log_decay(x, b_A, LOWER_BOUND, USE_LOWER_BOUND)
 
 
 @triton.jit(do_not_specialize=["N", "T_TOT", "T_MAX", "CAP"])
@@ -1996,3 +2450,514 @@ def replayssm_sigmoid_gating_delta_rule(
         num_stages=3,
     )
     return out
+
+
+# --------------------------------------------------------------------------- #
+# KDA decode / verify, fused from the in_proj output                           #
+# --------------------------------------------------------------------------- #
+#
+# One program owns one head of one sequence: the head's q/k/v conv channels, its
+# checkpoint and its records. The conv state may be updated in place and a
+# flush rewrites the records the replay reads, so every read of either has to
+# land before any write. Only a barrier inside one program can order that:
+# `tl.debug_barrier` also orders the global memory accesses of the program's
+# warps.
+#
+# Whatever does not depend on the state -- the conv, the gate, the q / k
+# normalisation and exp(g) -- runs over the whole step up front, and the
+# token loop reads it back a row at a time from a scratch buffer. The loop is
+# then the state update alone, on the state held as [4, V, K // 4]: a thread
+# keeps a quarter-K strip of a few V rows, so most of a reduction over K stays
+# in the thread. The conv output and the gate projection are rounded to bf16
+# where the unfused path stores them, so the recurrence starts from the values
+# it would have read.
+
+
+@triton.jit
+def _conv_rows(p_win, p_x, s, T, stride_conv_pos, stride_x_token):
+    """Rows ``s`` of [the conv state's three-row window, the step's tokens]."""
+    in_win = (s < 3)[:, None]
+    win = tl.load(p_win[None, :] + s[:, None] * stride_conv_pos, mask=in_win)
+    tok = tl.load(
+        p_x[None, :] + (s - 3)[:, None] * stride_x_token,
+        mask=((s >= 3) & (s < T + 3))[:, None],
+        other=0.0,
+    )
+    return tl.where(in_win, win, tok)
+
+
+@triton.jit
+def _conv4_silu_rows(
+    p_win, p_x, p_w, o_t, T, stride_conv_pos, stride_x_token, stride_w_width
+):
+    """Rows ``o_t`` of the width-4 conv and silu, in `_causal_conv1d_update_kernel`'s
+    tap order and rounded to the dtype it stores. Also returns the rows from
+    the second on: the new conv state."""
+    w = tl.load(p_w[:, None] + tl.arange(0, 4)[None, :] * stride_w_width)
+    w02, w13 = tl.split(tl.reshape(w, (p_w.shape[0], 2, 2)))
+    w0, w2 = tl.split(w02)
+    w1, w3 = tl.split(w13)
+    kept = _conv_rows(p_win, p_x, o_t + 1, T, stride_conv_pos, stride_x_token)
+    rows = _conv_rows(p_win, p_x, o_t, T, stride_conv_pos, stride_x_token)
+    acc = (rows * w0[None, :]).to(tl.float32)
+    acc += kept * w1[None, :]
+    rows = _conv_rows(p_win, p_x, o_t + 2, T, stride_conv_pos, stride_x_token)
+    acc += rows * w2[None, :]
+    rows = _conv_rows(p_win, p_x, o_t + 3, T, stride_conv_pos, stride_x_token)
+    acc += rows * w3[None, :]
+    acc = acc / (1 + tl.exp(-acc))
+    return acc.to(kept.dtype), kept
+
+
+@triton.jit
+def _kda_token_row(p_row, p_b, i_t, T, o_kq, o_k, HV, K, stride_b_token):
+    """Token ``i_t``'s scratch row and beta, not read past the step."""
+    m = i_t < T
+    p_t = p_row + i_t * (HV * 4 * K)
+    q = tl.load(p_t + o_kq, mask=m)
+    k = tl.load(p_t + K + o_kq, mask=m)
+    e = tl.load(p_t + 2 * K + o_kq, mask=m)
+    v = tl.load(p_t + 3 * K + o_k, mask=m)
+    beta = tl.load(p_b + i_t * stride_b_token, mask=m)
+    return q, k, e, v, beta
+
+
+@triton.jit
+def _kda_token_update(b_h, b_o, b_u, row, i_t, o_t):
+    q, k, e, v, beta = row
+    b_h *= e[:, None, :]
+    v -= tl.sum(tl.sum(b_h * k[:, None, :], 0), 1)
+    v *= tl.sigmoid(beta.to(tl.float32))
+    b_h += v[None, :, None] * k[:, None, :]
+    at_t = (o_t == i_t)[None, :]
+    b_o = tl.where(at_t, tl.sum(tl.sum(b_h * q[:, None, :], 0), 1)[:, None], b_o)
+    b_u = tl.where(at_t, v[:, None], b_u)
+    return b_h, b_o, b_u
+
+
+@triton.jit
+def _kda_token_update_store(b_h, row, p_o, p_bu):
+    """`_kda_token_update` that stores the token's output and u record now.
+
+    Same arithmetic. It drops the [K, BT] output and u tiles, which the
+    state layout replicates across lanes (about 128 VGPRs between them)."""
+    q, k, e, v, beta = row
+    b_h *= e[:, None, :]
+    v -= tl.sum(tl.sum(b_h * k[:, None, :], 0), 1)
+    v *= tl.sigmoid(beta.to(tl.float32))
+    b_h += v[None, :, None] * k[:, None, :]
+    b_o = tl.sum(tl.sum(b_h * q[:, None, :], 0), 1)
+    tl.store(p_o, b_o.to(p_o.dtype.element_ty))
+    tl.store(p_bu, v.to(p_bu.dtype.element_ty))
+    return b_h
+
+
+@triton.jit(do_not_specialize=["T_MAX", "CAP"])
+def _replayssm_kda_fused_kernel(
+    x,
+    f_a,
+    b,
+    conv_state,
+    conv_weight,
+    f_b_weight,
+    A_log,
+    dt_bias,
+    o,
+    rows,
+    ckpt,
+    buf_k,
+    buf_u,
+    buf_g,
+    write_pos,
+    slot_idx,
+    cu_seqlens,
+    conv_idx,
+    conv_idx_in,
+    num_accepted,
+    scale,
+    LOWER_BOUND,
+    T_MAX,
+    CAP,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    F: tl.constexpr,
+    BT: tl.constexpr,
+    BH: tl.constexpr,
+    stride_x_token: tl.constexpr,
+    stride_fa_token: tl.constexpr,
+    stride_b_token: tl.constexpr,
+    stride_conv_slot: tl.constexpr,
+    stride_conv_dim: tl.constexpr,
+    stride_conv_pos: tl.constexpr,
+    stride_conv_idx: tl.constexpr,
+    stride_conv_idx_in: tl.constexpr,
+    stride_w_dim: tl.constexpr,
+    stride_w_width: tl.constexpr,
+    stride_ckpt_slot: tl.constexpr,
+    stride_bufk_slot: tl.constexpr,
+    stride_bufk_pos: tl.constexpr,
+    stride_bufk_hv: tl.constexpr,
+    stride_bufu_slot: tl.constexpr,
+    stride_bufu_pos: tl.constexpr,
+    stride_bufu_hv: tl.constexpr,
+    stride_bufg_slot: tl.constexpr,
+    stride_bufg_pos: tl.constexpr,
+    stride_bufg_hv: tl.constexpr,
+    HAS_NUM_ACCEPTED: tl.constexpr,
+    USE_LOWER_BOUND: tl.constexpr,
+    DOT_MODE: tl.constexpr,
+    # Same values, fewer registers (two programs a CU with waves_per_eu=2):
+    # the state is built after the step's stores, and each token's output and
+    # u record are stored as the loop reaches it.
+    LEAN: tl.constexpr = False,
+):
+    KQ: tl.constexpr = K // 4
+    i_nh = tl.program_id(0)
+    i_n, i_hv = i_nh // HV, i_nh % HV
+
+    bos = tl.load(cu_seqlens + i_n).to(tl.int64)
+    T = tl.load(cu_seqlens + i_n + 1).to(tl.int64) - bos
+    if T == 0:
+        return
+    slot = tl.load(slot_idx + i_n).to(tl.int64)
+    coord_in = tl.load(conv_idx_in + i_n * stride_conv_idx_in).to(tl.int64)
+    if (slot < 0) | (coord_in < 0):  # padded / idle batch entry
+        o_k = tl.arange(0, K)
+        zero_pad_output(o + (bos * HV + i_hv) * K + o_k, T, o_k < K, HV * K)
+        return
+    coord_out = tl.load(conv_idx + i_n * stride_conv_idx).to(tl.int64)
+    if HAS_NUM_ACCEPTED:
+        n_acc = tl.load(num_accepted + i_n).to(tl.int64)
+    else:
+        n_acc = 1
+
+    o_k = tl.arange(0, K)
+    o_f = tl.arange(0, F)
+    o_t = tl.arange(0, BT)
+    m_t = (o_t < T)[:, None]
+    # Element (i, v, j) of the [4, V, K // 4] state is S[v, i * K // 4 + j].
+    o_kq = tl.arange(0, 4)[:, None] * KQ + tl.arange(0, KQ)[None, :]
+
+    # ---- 1. everything read from a buffer this program also writes --------
+    # (but the checkpoint under LEAN: read after phase 3, and on a flush
+    # rewritten only after that read)
+    ch = i_hv * K + o_k
+    p_win = conv_state + coord_in * stride_conv_slot + (n_acc - 1) * stride_conv_pos
+    p_win += ch * stride_conv_dim
+    p_x = x + bos * stride_x_token + ch
+    p_w = conv_weight + ch * stride_w_dim
+    D_W: tl.constexpr = HV * K * stride_w_dim
+    D_WIN: tl.constexpr = HV * K * stride_conv_dim
+    b_q, b_sq = _conv4_silu_rows(
+        p_win, p_x, p_w, o_t, T, stride_conv_pos, stride_x_token, stride_w_width
+    )
+    b_k, b_sk = _conv4_silu_rows(
+        p_win + D_WIN,
+        p_x + HV * K,
+        p_w + D_W,
+        o_t,
+        T,
+        stride_conv_pos,
+        stride_x_token,
+        stride_w_width,
+    )
+    b_v, b_sv = _conv4_silu_rows(
+        p_win + 2 * D_WIN,
+        p_x + 2 * HV * K,
+        p_w + 2 * D_W,
+        o_t,
+        T,
+        stride_conv_pos,
+        stride_x_token,
+        stride_w_width,
+    )
+
+    h = tl.maximum(tl.load(write_pos + slot).to(tl.int32), 0)
+    do_flush = h + 2 * T_MAX > CAP
+    base = tl.where(do_flush, 0, h).to(tl.int64)
+
+    p_ckpt = ckpt + slot * stride_ckpt_slot + i_hv * K * K
+    p_ckpt += o_k[None, :, None] * K + o_kq[:, None, :]
+    b_kw, b_ru, b_decay = _replay_tiles(
+        buf_k,
+        buf_u,
+        buf_g,
+        slot,
+        h,
+        stride_bufk_slot,
+        stride_bufk_pos,
+        stride_bufk_hv,
+        stride_bufu_slot,
+        stride_bufu_pos,
+        stride_bufu_hv,
+        stride_bufg_slot,
+        stride_bufg_pos,
+        stride_bufg_hv,
+        i_hv,
+        o_k,
+        o_k,
+        o_k < K,
+        o_k < K,
+        K,
+        K,
+        K,
+        BH,
+        True,
+    )
+    if not LEAN:
+        b_r = _replay_dot(tl.trans(b_ru), b_kw, False, DOT_MODE)
+        b_h = tl.load(p_ckpt) * tl.reshape(b_decay, (4, 1, KQ))
+        b_h += tl.permute(tl.reshape(b_r, (K, 4, KQ)), (1, 0, 2))
+
+    # ---- 2. f_b_proj, the gate and the normalised q / k of every row --------
+    b_fa = tl.load(
+        f_a + (bos + o_t[:, None]) * stride_fa_token + o_f[None, :],
+        mask=m_t,
+        other=0.0,
+    )
+    b_wt = tl.load(f_b_weight + ch[None, :] * F + o_f[:, None])
+    b_a = tl.dot(b_fa, b_wt).to(f_a.dtype.element_ty).to(tl.float32)
+    b_g = _kda_log_decay(
+        b_a + tl.load(dt_bias + ch).to(tl.float32)[None, :],
+        tl.load(A_log + i_hv).to(tl.float32),
+        LOWER_BOUND,
+        USE_LOWER_BOUND,
+    )
+    b_qn = b_q.to(tl.float32)
+    b_qn = b_qn * tl.rsqrt(tl.sum(b_qn * b_qn, 1) + 1e-6)[:, None] * scale
+    b_kn = b_k.to(tl.float32)
+    b_kn = b_kn * tl.rsqrt(tl.sum(b_kn * b_kn, 1) + 1e-6)[:, None]
+
+    tl.debug_barrier()
+
+    # ---- 3. the writes that do not depend on the state ----------------------
+    p_state = conv_state + coord_out * stride_conv_slot
+    p_state += o_t[:, None] * stride_conv_pos + ch[None, :] * stride_conv_dim
+    m_state = (o_t < T + 2)[:, None]
+    tl.store(p_state, b_sq, mask=m_state)
+    tl.store(p_state + D_WIN, b_sk, mask=m_state)
+    tl.store(p_state + 2 * D_WIN, b_sv, mask=m_state)
+    if do_flush and not LEAN:
+        tl.store(p_ckpt, b_h)
+    o_rec = (base + o_t[:, None]) * stride_bufk_pos + o_k[None, :]
+    p_bk = buf_k + slot * stride_bufk_slot + i_hv * stride_bufk_hv + o_rec
+    tl.store(p_bk, b_kn.to(p_bk.dtype.element_ty), mask=m_t)
+    o_rec = (base + o_t[:, None]) * stride_bufg_pos + o_k[None, :]
+    tl.store(
+        buf_g + slot * stride_bufg_slot + i_hv * stride_bufg_hv + o_rec, b_g, mask=m_t
+    )
+    # A token's row: [q / |q| * scale, k / |k|, exp(g), v].
+    p_row = rows + ((bos + o_t[:, None]) * HV + i_hv) * (4 * K) + o_k[None, :]
+    tl.store(p_row, b_qn, mask=m_t)
+    tl.store(p_row + K, b_kn, mask=m_t)
+    tl.store(p_row + 2 * K, exp(b_g), mask=m_t)
+    tl.store(p_row + 3 * K, b_v.to(tl.float32), mask=m_t)
+
+    if LEAN:
+        # The state only now, past phase 2's registers. Its records were read
+        # in phase 1, before phase 3 could overwrite them on a flush.
+        b_r = _replay_dot(tl.trans(b_ru), b_kw, False, DOT_MODE)
+        b_h = tl.load(p_ckpt) * tl.reshape(b_decay, (4, 1, KQ))
+        b_h += tl.permute(tl.reshape(b_r, (K, 4, KQ)), (1, 0, 2))
+        if do_flush:
+            tl.store(p_ckpt, b_h)
+
+    tl.debug_barrier()
+
+    # ---- 4. the state through the step's tokens ----------------------------
+    # Two tokens a trip, each one's row loaded while the other's is applied.
+    # The outputs and u records stay in registers until the loop ends (LEAN:
+    # each is stored as its token is applied).
+    p_row = rows + (bos * HV + i_hv) * (4 * K)
+    p_b = b + bos * stride_b_token + i_hv
+    if LEAN:
+        p_o = o + (bos * HV + i_hv) * K + o_k
+        p_bu = buf_u + slot * stride_bufu_slot + i_hv * stride_bufu_hv + o_k
+        p_bu += base * stride_bufu_pos
+        D_O: tl.constexpr = HV * K
+        r_even = _kda_token_row(p_row, p_b, 0, T, o_kq, o_k, HV, K, stride_b_token)
+        for i_t in range(0, T, 2):
+            r_odd = _kda_token_row(
+                p_row, p_b, i_t + 1, T, o_kq, o_k, HV, K, stride_b_token
+            )
+            b_h = _kda_token_update_store(
+                b_h, r_even, p_o + i_t * D_O, p_bu + i_t * stride_bufu_pos
+            )
+            r_even = _kda_token_row(
+                p_row, p_b, i_t + 2, T, o_kq, o_k, HV, K, stride_b_token
+            )
+            if i_t + 1 < T:
+                b_h = _kda_token_update_store(
+                    b_h,
+                    r_odd,
+                    p_o + (i_t + 1) * D_O,
+                    p_bu + (i_t + 1) * stride_bufu_pos,
+                )
+    else:
+        b_o = tl.zeros([K, BT], tl.float32)
+        b_u = tl.zeros([K, BT], tl.float32)
+        r_even = _kda_token_row(p_row, p_b, 0, T, o_kq, o_k, HV, K, stride_b_token)
+        for i_t in range(0, T, 2):
+            r_odd = _kda_token_row(
+                p_row, p_b, i_t + 1, T, o_kq, o_k, HV, K, stride_b_token
+            )
+            b_h, b_o, b_u = _kda_token_update(b_h, b_o, b_u, r_even, i_t, o_t)
+            r_even = _kda_token_row(
+                p_row, p_b, i_t + 2, T, o_kq, o_k, HV, K, stride_b_token
+            )
+            if i_t + 1 < T:
+                b_h, b_o, b_u = _kda_token_update(b_h, b_o, b_u, r_odd, i_t + 1, o_t)
+        m_t = (o_t < T)[None, :]
+        p_o = o + ((bos + o_t[None, :]) * HV + i_hv) * K + o_k[:, None]
+        tl.store(p_o, b_o.to(o.dtype.element_ty), mask=m_t)
+        p_bu = buf_u + slot * stride_bufu_slot + i_hv * stride_bufu_hv + o_k[:, None]
+        p_bu += (base + o_t[None, :]) * stride_bufu_pos
+        tl.store(p_bu, b_u.to(buf_u.dtype.element_ty), mask=m_t)
+
+
+def replayssm_kda_fused_update(
+    mixed_qkv: torch.Tensor,
+    f_a: torch.Tensor,
+    b: torch.Tensor,
+    conv_state: torch.Tensor,
+    conv_weight: torch.Tensor,
+    f_b_weight: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    ckpt: torch.Tensor,
+    buf_k: torch.Tensor,
+    buf_u: torch.Tensor,
+    buf_g: torch.Tensor,
+    write_pos: torch.Tensor,
+    slot_idx: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    max_query_len: int,
+    conv_state_indices: torch.Tensor,
+    conv_state_indices_in: torch.Tensor | None = None,
+    num_accepted_tokens: torch.Tensor | None = None,
+    o: torch.Tensor | None = None,
+    scale: float | None = None,
+    lower_bound: float | None = None,
+    fork_slots: torch.Tensor | None = None,
+    lean: bool = False,
+) -> torch.Tensor:
+    """Kimi-K3's KDA decode / verify step from the in_proj output, in one kernel.
+
+    Computes what :func:`causal_conv1d_update` (silu, varlen), ``f_b_proj``
+    (a bias-free bf16 linear) and :func:`replayssm_sigmoid_gating_delta_rule`
+    (q/k l2-normalised) compute in sequence, with the same buffer updates.
+
+    ``mixed_qkv`` ``[T, 3*HV*K]``, ``f_a`` ``[T, F]`` and ``b`` ``[T, HV]``
+    (or ``[1, T, HV]``) may be column views of one wider tensor; each token's
+    row only has to be dense. ``conv_state`` is ``causal_conv1d_update``'s
+    logical ``[slot, 3*HV*K, state_len]`` view with a width-4 ``conv_weight``,
+    and ``f_b_weight`` is ``f_b_proj``'s ``[HV*K, F]`` weight. The conv index
+    tensors may be columns of a slot table.
+
+    ``num_accepted_tokens`` gives the verify window's conv rollback; without
+    it every sequence resumes after one accepted token, which is a plain
+    decode step. A sequence whose conv read slot is PAD or whose ReplaySSM
+    slot is negative is skipped whole. Returns the ``[T, HV, K]`` output,
+    written into ``o`` when given.
+
+    ``lean`` runs the same arithmetic in fewer VGPRs (``LEAN``). Compiled for
+    gfx950 at the default 16-record cache it takes 234 (the default launch
+    301), so two programs fit a CU and up to twice the CU count finish in one
+    round; at 64 records it spills to scratch (still correct, slower). No
+    other cache length was compiled. Outputs and buffers are bit-identical
+    either way.
+    """
+    T_tot = mixed_qkv.shape[0]
+    _, HV, V, K = ckpt.shape
+    F = f_a.shape[-1]
+    N = cu_seqlens.numel() - 1
+    cap = buf_k.shape[2]
+    assert K == V, "KDA heads are square"
+    assert mixed_qkv.shape[-1] == 3 * HV * K and f_b_weight.shape == (HV * K, F)
+    assert conv_weight.dim() == 2, "the fused conv weight must be two-dimensional"
+    assert conv_weight.shape[-1] == 4, "the fused conv is width 4"
+    assert mixed_qkv.dtype == conv_state.dtype == f_b_weight.dtype == torch.bfloat16
+    assert f_a.dtype == torch.bfloat16, "f_b projection consumes bf16 activations"
+    assert conv_state.shape[-1] >= 2 + max_query_len, "conv state misses the window"
+    assert flush_threshold_ok(cap, max_query_len), "cache_len < 2 * max_query_len"
+    assert mixed_qkv.stride(-1) == 1 and f_a.stride(-1) == 1 and b.stride(-1) == 1
+    assert f_b_weight.is_contiguous() and ckpt.stride(-1) == 1
+    assert ckpt.stride(-2) == K and ckpt.stride(1) == V * K
+    assert all(
+        t is None or t.is_contiguous()
+        for t in (slot_idx, cu_seqlens, num_accepted_tokens)
+    )
+    seed_forked_slots(ckpt, fork_slots)
+
+    if scale is None:
+        scale = K**-0.5
+    if conv_state_indices_in is None:
+        conv_state_indices_in = conv_state_indices
+    if o is None:
+        o = mixed_qkv.new_empty(T_tot, HV, V)
+    assert o.is_contiguous()
+    # A step's rows plus the two conv-state columns kept ahead of them;
+    # `tl.dot` wants 16 on CDNA.
+    BT = max(16, 1 << (max_query_len + 1).bit_length())
+    BH = max(16, 1 << (cap - max_query_len - 1).bit_length())
+    # What the token loop reads per token and head, worked out up front.
+    rows = mixed_qkv.new_empty(T_tot, HV, 4, K, dtype=torch.float32)
+
+    _replayssm_kda_fused_kernel[(N * HV,)](
+        x=mixed_qkv,
+        f_a=f_a,
+        b=b,
+        conv_state=conv_state,
+        conv_weight=conv_weight,
+        f_b_weight=f_b_weight,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        o=o,
+        rows=rows,
+        ckpt=ckpt,
+        buf_k=buf_k,
+        buf_u=buf_u,
+        buf_g=buf_g,
+        write_pos=write_pos,
+        slot_idx=slot_idx,
+        cu_seqlens=cu_seqlens,
+        conv_idx=conv_state_indices,
+        conv_idx_in=conv_state_indices_in,
+        num_accepted=num_accepted_tokens,
+        scale=scale,
+        LOWER_BOUND=0.0 if lower_bound is None else lower_bound,
+        T_MAX=max_query_len,
+        CAP=cap,
+        HV=HV,
+        K=K,
+        F=F,
+        BT=BT,
+        BH=BH,
+        stride_x_token=mixed_qkv.stride(0),
+        stride_fa_token=f_a.stride(0),
+        stride_b_token=b.stride(-2),
+        stride_conv_slot=conv_state.stride(0),
+        stride_conv_dim=conv_state.stride(1),
+        stride_conv_pos=conv_state.stride(2),
+        stride_conv_idx=conv_state_indices.stride(0),
+        stride_conv_idx_in=conv_state_indices_in.stride(0),
+        stride_w_dim=conv_weight.stride(0),
+        stride_w_width=conv_weight.stride(1),
+        stride_ckpt_slot=ckpt.stride(0),
+        stride_bufk_slot=buf_k.stride(0),
+        stride_bufk_pos=buf_k.stride(2),
+        stride_bufk_hv=buf_k.stride(1),
+        stride_bufu_slot=buf_u.stride(0),
+        stride_bufu_pos=buf_u.stride(2),
+        stride_bufu_hv=buf_u.stride(1),
+        stride_bufg_slot=buf_g.stride(0),
+        stride_bufg_pos=buf_g.stride(2),
+        stride_bufg_hv=buf_g.stride(1),
+        HAS_NUM_ACCEPTED=num_accepted_tokens is not None,
+        USE_LOWER_BOUND=lower_bound is not None,
+        DOT_MODE=_replay_dot_mode(buf_u.dtype),
+        LEAN=lean,
+        num_warps=4,
+        **({"waves_per_eu": 2} if lean else {}),
+    )
+    return o

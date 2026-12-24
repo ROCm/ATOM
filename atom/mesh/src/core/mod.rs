@@ -12,11 +12,12 @@
 pub use crate::protocols::UNKNOWN_MODEL_ID;
 
 pub mod admission;
+pub mod backend_profile;
 pub mod circuit_breaker;
 pub mod error;
 pub mod job_queue;
 pub mod listener;
-pub mod model_rendering;
+pub mod model_profile;
 pub mod placement;
 pub mod prepare_pool;
 pub mod retry;
@@ -31,6 +32,7 @@ pub mod worker_registry;
 pub mod worker_service;
 
 // Re-export commonly used types for convenience
+pub use backend_profile::BackendProfile;
 pub use circuit_breaker::{CircuitBreaker, CircuitBreakerConfig};
 pub use error::{WorkerError, WorkerResult};
 pub use job_queue::{Job, JobQueue, JobQueueConfig};

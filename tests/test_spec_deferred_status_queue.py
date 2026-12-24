@@ -159,7 +159,10 @@ def test_detects_remote_prefill_producer(kv_config, expected):
 def _processor_for(*, kv_config: dict, family: Family) -> tokenIDProcessor:
     runner = SimpleNamespace(
         config=SimpleNamespace(
-            pipeline_parallel_size=1, kv_transfer_config=kv_config, max_num_seqs=8
+            pipeline_parallel_size=1,
+            kv_transfer_config=kv_config,
+            max_num_seqs=8,
+            enable_dwdp=False,
         ),
         attn_family=family,
         device="cuda",
@@ -173,13 +176,17 @@ def _processor_for(*, kv_config: dict, family: Family) -> tokenIDProcessor:
 
 
 @pytest.mark.parametrize("pp_size", [1, 2])
-def test_the_scheduler_resolves_the_runners_deferral(pp_size):
+def test_the_scheduler_resolves_the_runners_deferral(pp_size, monkeypatch):
     """The scheduler has no runner: it reads the family off the config, and
-    must land where the runner does for a recurrent-state producer."""
+    must land where the runner does for a recurrent-state producer --
+    undeferred by default, deferred under `ATOM_PD_PRODUCER_DEFER_OUTPUT=1`
+    unless under PP."""
+    monkeypatch.delenv("ATOM_PD_PRODUCER_DEFER_OUTPUT", raising=False)
     config = SimpleNamespace(
         pipeline_parallel_size=pp_size,
         kv_transfer_config={"kv_role": "kv_producer"},
         hf_config=object(),
+        enable_dwdp=False,
     )
     with (
         mock.patch("atom.model_engine.scheduler.get_hf_text_config"),
@@ -188,6 +195,8 @@ def test_the_scheduler_resolves_the_runners_deferral(pp_size):
         ),
     ):
         assert defers_output(config) is False
+        monkeypatch.setenv("ATOM_PD_PRODUCER_DEFER_OUTPUT", "1")
+        assert defers_output(config) is (pp_size == 1)
     config.kv_transfer_config = {}
     assert defers_output(config) is (pp_size == 1)
 
@@ -205,26 +214,37 @@ def test_a_consumer_keeps_deferred_output():
     assert processor.is_deferred_out is True
 
 
-@pytest.mark.parametrize(
-    ("family", "expected"),
-    [
-        (Family.KIMI_MLA, False),
-        (Family.QSA_GDN, False),
-        (Family.GDN, False),
-        (Family.V4, True),
-        (Family.MLA, True),
-        (Family.MHA, True),
-        (Family.CSA2, False),
-    ],
-)
-def test_only_recurrent_state_producers_give_up_deferred_output(family, expected):
-    """A paged write lands at T0's own position, so the consumer repeating it
-    changes nothing -- V4 and the other paged models stay on the path they
-    used before P/D handoff existed. CSA2 (DeepSeek-V4.1) hands off a STATE
-    slot whose cursor, compressor rings and Engram history advance per token,
-    so like the recurrent families its producer emits T0 from the prefill."""
+_FAMILIES = [
+    Family.KIMI_MLA,
+    Family.QSA_GDN,
+    Family.GDN,
+    Family.V4,
+    Family.MLA,
+    Family.MHA,
+    Family.CSA2,
+]
+
+
+@pytest.mark.parametrize("family", _FAMILIES)
+def test_a_producer_defers_unless_it_keeps_recurrent_state(family, monkeypatch):
+    """By default a producer with recurrent state runs undeferred; a paged
+    one defers."""
+    monkeypatch.delenv("ATOM_PD_PRODUCER_DEFER_OUTPUT", raising=False)
     processor = _processor_for(kv_config={"kv_role": "kv_producer"}, family=family)
-    assert processor.is_deferred_out is expected
+    assert processor.is_deferred_out is (not family.has_recurrent_state)
+    assert processor.is_pd_producer is True
+
+
+@pytest.mark.parametrize("family", _FAMILIES)
+def test_the_flag_makes_every_producer_keep_deferred_output(family, monkeypatch):
+    """`ATOM_PD_PRODUCER_DEFER_OUTPUT=1`: a producer with recurrent state
+    defers too: the scheduler holds each handoff request for its T0 instead of
+    decoding it, so the consumer applies T0 to the prompt-end state exactly
+    once."""
+    monkeypatch.setenv("ATOM_PD_PRODUCER_DEFER_OUTPUT", "1")
+    processor = _processor_for(kv_config={"kv_role": "kv_producer"}, family=family)
+    assert processor.is_deferred_out is True
+    assert processor.is_pd_producer is True
 
 
 @pytest.mark.parametrize(
@@ -444,6 +464,7 @@ def _deferred_processor(cu_seqlens_q: np.ndarray, new_curr: list[int]):
     forward_vars = {"cu_seqlens_q": SimpleNamespace(np=cu_seqlens_q, gpu=cu_seqlens_q)}
     processor.runner = SimpleNamespace(
         enforce_eager=True,
+        graphs_off=True,
         capture_sizes=[],
         forward_vars=forward_vars,
         h2d_groups={"input_ids": input_ids_group},

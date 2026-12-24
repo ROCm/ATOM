@@ -612,7 +612,7 @@ def test_announced_tool_name_is_not_completed_arguments():
     parser = SimpleNamespace(
         process=lambda text: [("tool_call_start", call)], flush=list
     )
-    events = list(_chat_deltas(NO_REASONING.stream(), parser, "x", True, "stop"))
+    events, *_ = _chat_deltas(NO_REASONING.stream(), parser, "x", True, "stop")
     assert events == [("tool_call_start", {"tool_calls": [call]})]
     assert not any(kind == "tool_call_args" for kind, _ in events)
 
@@ -663,6 +663,7 @@ def test_token_byte_table_is_built_once_without_changing_cleanup(cleanup):
             decoder=SimpleNamespace(__getstate__=lambda: b'{"type":"ByteLevel"}')
         ),
         all_special_ids=[],
+        added_tokens_decoder={},
         get_vocab=vocab,
         clean_up_tokenization_spaces=cleanup,
     )

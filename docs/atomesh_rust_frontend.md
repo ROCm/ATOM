@@ -81,9 +81,12 @@ the bottleneck.
   refuse. These are copies of the OpenAI server's admission for now; a later
   PR moves that admission out of FastAPI so the OpenAI routes, the gRPC
   servicer (#3673) and `TokenBridge` call one implementation.
-* **Output read as the OpenAI server reads it** (`pipeline::AtomOutput`).
+* **Output read as the OpenAI server reads it** (`ModelProfile::bridge`, its
+  `ReplyDialect`).
   Stop strings go to the engine, which ends the output where their ids
-  match; like the OpenAI server, the text is not cut at them again. The
+  match; as on the OpenAI server's `/v1/completions`, the text is not cut
+  at them again (its chat, Messages and Responses routes differ, see Known
+  differences). The
   model's end-of-sequence ids are left out of the text (the tiktoken
   decoder ignores `skip_special_tokens`).
 * **One model.** The router loads the model's tokenizer (`--model-path` is
@@ -235,6 +238,8 @@ every endpoint, GSM8K, and a concurrency sweep.
   not.
 * `/v1/completions` requires `model` in the body, as the mesh's typed
   request does.
+* `ATOM_FIXED_SAMPLING_PARAMS` is not applied: the mesh serves the sampling
+  parameters the OpenAI server would refuse.
 * DeepSeek V3.2 / V4 render a history tool call's arguments as the JSON
   string their checkpoints' encoders take, on both sides: ATOM's adapter for
   these encoders (`preserve_tool_call_arguments`) hands them over undecoded.
@@ -254,6 +259,11 @@ every endpoint, GSM8K, and a concurrency sweep.
   answer re-enters reasoning; a thinking-off reply over 64 KiB keeps
   `<|close|>response<|sep|>` in its content.
 * `/health` is the router's liveness, not the engine's (P1).
+* A chat's stop strings end the output where their ids match, in the
+  reasoning too, and stay in the text; the OpenAI server's chat, Messages and
+  Responses routes match them on the answer's text before its first tool
+  call, and cut them off (a stop holding a special token still goes to the
+  engine).
 
 ## Moving to B
 

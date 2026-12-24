@@ -81,7 +81,6 @@ DSV4_MODEL_ARGS=(
     --spec "${LUMEN_DSV4_SPEC_MODULE}" "${LUMEN_DSV4_SPEC_FN}"
     --activation-func-clamp-value 10
     --no-bias-swiglu-fusion
-    --no-activation-func-clamp-shared-expert
 )
 
 # 4-layer torch_dist from Miles convert omits router expert_bias shards.

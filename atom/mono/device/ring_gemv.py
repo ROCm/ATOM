@@ -50,6 +50,7 @@ from atom.mono.device.ops import (
     traced,
     uniform,
 )
+from atom.mono.device.pointers import VMCNT_MAX
 from atom.mono.plan.execution import WAVES
 
 # one MFMA's K: a ring stage's columns
@@ -61,8 +62,6 @@ RESIDENT = 0
 # where the token rows' codes come from (``RingGeometry.token_codes``)
 CODES_PANEL = "panel"
 CODES_STEP = "step"
-# the s_waitcnt vmcnt field's largest count (gfx9)
-VMCNT_MAX = 63
 # a lane's piece of a token row a copy (8 pieces a K step)
 _PIECE = 16
 # words of a stage's 8-row block: 64 lanes' pieces

@@ -50,6 +50,9 @@ COLLECTIVE_RPC_METHODS = frozenset(
         # carries is the receive_weights_rdma utility command.
         INIT_RDMA_WEIGHT_GROUP_CMD,
         DESTROY_RDMA_WEIGHT_GROUP_CMD,
+        # Read-only checksums of the loaded state (POST /debug/state_checksum);
+        # no collectives, refused unless ATOM_DIAG_DIR is set.
+        "state_checksum",
     }
 )
 
@@ -66,6 +69,7 @@ UTILITY_MANAGED_RUNNER_METHODS = frozenset(
         "release_memory",
         "resume_memory",
         "clear_kv_cache",
+        "recapture_graphs",
         # A weight cache daemon's stop / load / restore (weights_stopped,
         # weights_in_use): run on an engine that is held.
         "await_forwards",
@@ -179,6 +183,9 @@ class RpcResult:
     # WeightReloadRefused, or was never sent. Carried apart from *error*,
     # whose text is free.
     refused_before_writing: bool = False
+    # The rank gave no answer (it timed out, perhaps stuck in a collective, or it died):
+    # *error* is then the reason there is none, not something it answered.
+    unanswered: bool = False
 
     @property
     def ok(self) -> bool:

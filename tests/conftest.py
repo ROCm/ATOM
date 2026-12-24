@@ -24,10 +24,26 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import NonCallableMock
 
+# Before torch: rocprofiler-sdk exports this path when HIP initializes, and an
+# xdist worker inherits it. rocprofiler-register takes it as a request to load the
+# SDK at once, while torch is still being imported and its profiler tool cannot be
+# found yet; torch.profiler then records no HIP event in that process. Remove once
+# the image has ROCm/rocm-systems#17494.
+os.environ.pop("ROCPROFILER_REGISTER_LIBRARY", None)
+
 import pytest
 import torch
 import unit_test_shard
-from aiter_stub import gpu_stack_missing
+from torch.overrides import _get_current_function_mode_stack
+
+# Checks shared by a CPU-suite test file and its tests/gpu twin live in these
+# modules; their asserts report their operands as a test module's do.
+pytest.register_assert_rewrite(
+    "pd_mla_helpers",
+    "qwen4_exp_sequence_parallel_helpers",
+    "rdma_weight_stream_multiprocess_harness",
+    "structured_output_helpers",
+)
 
 # ── 1. Resolve ATOM root and ensure it's on sys.path ──────────────────────
 
@@ -38,6 +54,14 @@ if ATOM_ROOT not in sys.path:
 # Admission refuses sampled requests under ATOM_DP_LM_HEAD_MODE=argmax: run from
 # the default whatever the shell sets; a test of a mode sets it itself.
 os.environ.pop("ATOM_DP_LM_HEAD_MODE", None)
+# A prefill order's switch exported in the shell would change (or, beside
+# another order's, refuse) every Scheduler a test builds; a test of one sets it.
+for _name in (
+    "ATOM_PREFILL_SHORT_FIRST_ROWS",
+    "ATOM_SCHED_SHORTEST_FIRST_AGE_S",
+    "ATOM_SCHED_PARTIAL_RESERVE_TOKENS",
+):
+    os.environ.pop(_name, None)
 
 # ── 2. Import atom submodules ──────────────────────────────────────────────
 
@@ -50,44 +74,6 @@ from atom.sampling_params import SamplingParams
 from atom.utils.region_graph import ReqGraph
 
 # ── 3. MockConfig ──────────────────────────────────────────────────────────
-
-
-def require_gpu_stack(*packages: str, reason: str | None = None):
-    """Skip unless the aiter/triton GPU stack runs here (`gpu_stack_missing`);
-    at a test module's top level it skips the module. Then each of
-    `packages` is `pytest.importorskip`ed, and the last one returned.
-    `reason`, what needs them, heads either skip's line."""
-    # A skip reports the caller's line: one per test file, which pytest-xdist
-    # does not fold into another file's skip of the same message.
-    __tracebackhide__ = True
-    missing = gpu_stack_missing()
-    if missing is not None:
-        pytest.skip(
-            f"{reason}: {missing}" if reason else missing, allow_module_level=True
-        )
-    imported = None
-    for name in packages:
-        imported = pytest.importorskip(name, reason=reason)
-    return imported
-
-
-def gpu_stack_import(name):
-    """Import an atom module that may need the aiter/triton GPU stack.
-
-    Tries the import first, so a module that imports fine without the stack
-    still runs on the CPU-only CI runner. A failure is turned into a skip
-    where `gpu_stack_missing` says the stack cannot run here (no aiter /
-    triton, or no GPU for aiter's arch probe). At a test module's top level it
-    skips the module. On a GPU host any import error FAILS.
-    """
-    __tracebackhide__ = True  # as in `require_gpu_stack`
-    try:
-        return importlib.import_module(name)
-    except Exception:
-        missing = gpu_stack_missing()
-        if missing is None:
-            raise
-        pytest.skip(f"{name} {missing}", allow_module_level=True)
 
 
 class _MockHFConfig:
@@ -126,6 +112,7 @@ class MockConfig:
             "long_prefill_token_threshold": 0,
             "decode_context_parallel_size": 1,
             "pipeline_parallel_size": 1,
+            "enable_dwdp": False,
             "kv_transfer_config": {},
             "state_transfer_slots": 0,
             "max_model_len": 64,
@@ -227,6 +214,26 @@ def block_manager_prefix(mock_config_with_prefix_caching):
 @pytest.fixture
 def scheduler(mock_config):
     return Scheduler(mock_config)
+
+
+@pytest.fixture
+def aiter_shape(monkeypatch):
+    """The MLA decode tests' fake aiter get_mla_decode_shape_support
+    (``mla_decode_layers``). Imported on first use, so a session that builds
+    no MLA layer never loads attention_mla under the stand-ins."""
+    import mla_decode_layers
+
+    return mla_decode_layers.fake_shape_support(monkeypatch)
+
+
+@pytest.fixture
+def native(monkeypatch, aiter_shape):
+    """The configuration a 12-head MLA decode layer is built in
+    (``mla_decode_layers.native_config``); a test module's own ``native``
+    fixture takes precedence."""
+    import mla_decode_layers
+
+    return mla_decode_layers.native_config(monkeypatch)
 
 
 @pytest.fixture(autouse=True)
@@ -418,6 +425,142 @@ def mxfp4_default_backends(monkeypatch):
     monkeypatch.setattr(linear_mod, "_mxfp4_n32k4_backend", lambda: False)
 
 
+@pytest.fixture
+def projection(monkeypatch):
+    """`MLAAttention._q_proj_and_k_up_proj` and `forward_impl`, the production
+    bodies, on a small layer with the GEMMs stubbed: ``(layer, namespace,
+    seen)``. Shared by the K-up and NVFP4 MLA tests; its imports are local so
+    that loading this conftest does not import `atom.model_ops.mla_fused`."""
+    import ast
+    import importlib.util
+    import logging
+    from typing import NamedTuple
+
+    from atom.model_ops.mla_fused import kup_qpe_static_reason, kup_qpe_step_reason
+
+    root = Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location(
+        "mla_test_envs", root / "atom/utils/envs.py"
+    )
+    envs = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(envs)
+    for name in (
+        "ATOM_MLA_ABSORB_BF16",
+        "ATOM_MLA_ABSORB_BF16_FUSE_QOUT",
+        "ATOM_MLA_KV_SHUFFLED",
+    ):
+        monkeypatch.setenv(name, "1")
+    path = root / "atom/model_ops/attention_mla.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    cls = next(
+        n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "MLAAttention"
+    )
+    method_names = {
+        "_q_proj_and_k_up_proj",
+        "forward_impl",
+        "decode_q_out",
+        "_write_q_out",
+    }
+    methods = [
+        n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name in method_names
+    ]
+    helpers = [
+        n
+        for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name == "_mla_absorb_bf16_enabled"
+    ]
+    assert {n.name for n in methods} == method_names
+    for method in methods:
+        method.decorator_list = []
+    namespace = {
+        "torch": torch,
+        "envs": envs,
+        "is_rocm_aiter_fp4bmm_enabled": lambda: False,
+        "qrep_for_step": lambda *args: False,
+        "pcp_is_enabled": lambda: False,
+        "_MLA_Q_OUT_PADDED_DIM": 16,
+        "AttentionMetaData": object,
+    }
+    exec(  # noqa: S102 - checked-in production bodies, following the V-up CPU test
+        compile(
+            ast.fix_missing_locations(
+                ast.Module(body=helpers + methods, type_ignores=[])
+            ),
+            str(path),
+            "exec",
+        ),
+        namespace,
+    )
+    # The writer module's production body, with aiter's query stubbed.
+    writer_path = root / "atom/model_ops/mla_fused/q_out_writer.py"
+    writer_tree = ast.parse(writer_path.read_text(encoding="utf-8"))
+    writer_body = [
+        n for n in writer_tree.body if not isinstance(n, (ast.Import, ast.ImportFrom))
+    ]
+    writers = {
+        "torch": torch,
+        "envs": envs,
+        "logging": logging,
+        "NamedTuple": NamedTuple,
+        "q_nope_prestored_supported": lambda: True,
+        "arch_info": SimpleNamespace(is_tdm_avail=lambda: False, get_arch=str),
+        "kup_qpe_static_reason": kup_qpe_static_reason,
+        "kup_qpe_step_reason": kup_qpe_step_reason,
+    }
+    exec(  # noqa: S102 - checked-in production module body
+        compile(
+            ast.Module(body=writer_body, type_ignores=[]), str(writer_path), "exec"
+        ),
+        writers,
+    )
+    namespace["writers"] = writers
+    layer = type(
+        "Projection",
+        (),
+        {name: namespace[name] for name in method_names},
+    )()
+    layer.num_heads, layer.num_kv_heads = 3, 1
+    layer.qk_nope_head_dim, layer.qk_rope_head_dim, layer.kv_lora_rank = 4, 2, 8
+    layer.qk_head_dim = 6
+    layer.qrep_enabled = False
+    layer.dcp_prefill_qrep = False
+    layer.W_K = (torch.arange(3 * 8 * 4) % 3).reshape(3, 8, 4).to(torch.bfloat16)
+    layer.W_K_scale = None
+    layer.q_proj = lambda x, scale=None: x
+    layer.layer_num = 0
+    layer.kv_format = None
+    layer.kv_shuffled = envs.ATOM_MLA_KV_SHUFFLED
+    layer._decode_q_writer = writers["select_decode_q_writer"](layer)
+    layer.use_seg_mla = layer._fused_q_head_pad = False
+    layer.dcp_world_size, layer.padded_num_heads = 1, 4
+    layer.is_sparse_mla = False
+    layer._k_scale, layer._q_scale = torch.tensor(0.5), torch.tensor(2.0)
+    layer.rotary_emb = SimpleNamespace(
+        cos_cache=None, sin_cache=None, is_neox_style=True
+    )
+    layer._shuffled_kv_view = lambda cache: cache
+    layer._seg_kv_cache_view = lambda cache: cache
+    for name in (
+        "_forward_decode",
+        "_dcp_decode",
+        "_forward_prefill_mla",
+        "_dcp_sparse_prefill",
+    ):
+        setattr(layer, name, lambda q, *args, **kwargs: q)
+    seen = {}
+
+    def bmm(q, weights, *, YQ=None):
+        seen["YQ"] = YQ
+        out = torch.bmm(q.float(), weights.float().transpose(1, 2)).to(torch.bfloat16)
+        if YQ is None:
+            return out
+        YQ.copy_(out)
+        return YQ
+
+    namespace["_aiter_triton_bf16_bmm"] = bmm
+    return layer, namespace, seen
+
+
 # ── 5. Kernel stand-ins stay inside the test module that made them ─────────
 
 _KERNEL_PACKAGES = ("aiter", "triton", "flydsl")
@@ -556,6 +699,23 @@ def kernel_stand_ins_stay_in_their_module(request):
     yield
     left = _stand_ins_left(before)
     assert not left, _leftover_message(f"the tests of {request.node.nodeid}", left)
+
+
+@pytest.fixture(autouse=True)
+def torch_function_modes_stay_in_their_test(request):
+    """Fail the test that ends with a torch function mode it entered still
+    active -- a default device (`torch.set_default_device`, which pushes one
+    even to set `cpu` back), a `torch.device` entered and never exited: every
+    later test in its process runs under it, and a mode re-dispatches each
+    tensor method it sees (a test patching `Tensor.cpu` then counts it twice).
+    Enter `with torch.device(...)` instead; it pops on exit."""
+    before = _get_current_function_mode_stack()
+    yield
+    after = _get_current_function_mode_stack()
+    assert [id(m) for m in after] == [id(m) for m in before], (
+        f"{request.node.nodeid} left torch function modes behind: "
+        f"{after[len(before):] or after}"
+    )
 
 
 # ── 6. CI shards ───────────────────────────────────────────────────────────

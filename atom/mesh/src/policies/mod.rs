@@ -13,26 +13,34 @@ mod agentic;
 mod cache_aware;
 mod dp_sticky;
 mod factory;
+mod least_load;
 mod power_of_two;
 mod prefix_hash;
 mod random;
 mod registry;
 mod round_robin;
 mod session_affinity;
+mod tiers;
 pub mod tree;
 pub(crate) mod utils;
 pub use agentic::{AgenticConfig, AgenticCost, AgenticPolicy};
 pub use cache_aware::CacheAwarePolicy;
-pub use dp_sticky::DpStickyConfig;
+pub use dp_sticky::{DpStickyConfig, DpStickyMigration};
 pub use factory::PolicyFactory;
+pub use least_load::LeastLoadPolicy;
 pub use power_of_two::PowerOfTwoPolicy;
 pub use prefix_hash::{PrefixHashConfig, PrefixHashPolicy};
 pub use random::RandomPolicy;
 pub use registry::PolicyRegistry;
 pub use round_robin::RoundRobinPolicy;
 pub use session_affinity::SessionAffinityPolicy;
+pub(crate) use session_affinity::SessionAffinityScope;
+#[cfg(test)]
+pub(crate) use tiers::testing as store_testing;
+pub use tiers::KvTiers;
 pub use tree::PrefixMatchResult;
 
+pub use crate::kv_tiers::TierWeights;
 /// Tokens one in-flight request counts as in a worker's load, for the policies
 /// that weigh load in tokens (`agentic`, `dp_sticky` prefill). Equal to the
 /// engine's default `ATOM_DP_LB_REQ_EQUIV`.
@@ -124,14 +132,21 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
 
     /// Called when a request sent to `worker` fails with a server error or
     /// never gets a response. Client errors are not failures. The HTTP and PD
-    /// routers and the ext_proc ingress report it; the gRPC routers do not.
+    /// routers and the ext_proc ingress report it. The gRPC routers report a
+    /// worker no connection can be made to and a worker's failure up to its
+    /// first answer, which a dispatch reads; an ATOM prefill that answered its
+    /// handoff early is reported until its decode's first answer. A vLLM or
+    /// SGLang worker's failure is its call's gRPC status where that stands
+    /// for a server error, and SGLang's error message where it names no
+    /// client error; of a vLLM or SGLang pair, a leg whose call does not open.
     /// `worker` is the worker the request was sent to, after DP rank mapping.
     /// Under ATOM PD idx2idx rank mapping, a failed prefill is also reported to
     /// the decode policy for the decode worker, although the decode was never
     /// sent.
     ///
     /// A response body that breaks after a successful status is not reported by
-    /// the HTTP and PD routers. The worker still records that failure for its
+    /// the HTTP and PD routers, nor a gRPC stream that breaks after its first
+    /// answer. Over HTTP the worker still records that failure for its
     /// circuit breaker, and a worker that died fails the session's next
     /// request, which is reported. The ext_proc ingress also reports an
     /// upstream reset or timeout after the response started.
@@ -160,7 +175,7 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
     /// Update worker load information
     ///
     /// This is called periodically with current load information for load-aware policies.
-    fn update_loads(&self, _loads: &std::collections::HashMap<String, isize>) {
+    fn update_loads(&self, _loads: &SampledLoads) {
         // Default: no-op for policies that don't use load information
     }
 
@@ -171,8 +186,54 @@ pub trait LoadBalancingPolicy: Send + Sync + Debug {
         // Default: no-op for stateless policies
     }
 
+    /// Hands the policy the KV tiers of its router: the KV event index, the stores the
+    /// workers read and what a token of each tier counts for. A policy that places by the
+    /// tiers keeps what it reads of them, and one that wraps another policy hands them on
+    /// to it.
+    ///
+    /// The registry calls this when the router's context is built, for a policy it takes
+    /// after that, and again each time it gives a policy it already holds to a new model.
+    /// So it can be called more than once on the same policy, always with the router's one
+    /// set of tiers, and the first call stands: `cache_aware` and `agentic` keep what
+    /// they took from it and ignore the later ones.
+    fn set_kv_tiers(&self, _tiers: &KvTiers) {
+        // Default: no-op for policies that do not place by the KV tiers
+    }
+
     /// Get as Any for downcasting
     fn as_any(&self) -> &dyn std::any::Any;
+}
+
+/// The loads the monitor sampled from the workers, with what one request adds to one.
+/// The two are published together: a policy never holds loads of one unit with the
+/// unit of another.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SampledLoads {
+    /// A worker's load by its URL (`url@rank` for a DP rank). A worker whose read
+    /// failed has none.
+    pub loads: std::collections::HashMap<String, isize>,
+    /// What one request adds to a load, `None` for loads that count no requests
+    /// (SGLang's tokens). See [`crate::core::BackendProfile::request_unit`].
+    pub request_unit: Option<isize>,
+}
+
+impl SampledLoads {
+    pub fn new(
+        loads: std::collections::HashMap<String, isize>,
+        request_unit: Option<isize>,
+    ) -> Self {
+        Self {
+            loads,
+            request_unit,
+        }
+    }
+}
+
+/// Loads that count no requests.
+impl From<std::collections::HashMap<String, isize>> for SampledLoads {
+    fn from(loads: std::collections::HashMap<String, isize>) -> Self {
+        Self::new(loads, None)
+    }
 }
 
 /// Configuration for cache-aware policy
@@ -230,7 +291,8 @@ pub struct SelectWorkerInfo<'a> {
     pub tokens: Option<&'a [u32]>,
     /// HTTP headers for header-based routing policies
     pub headers: Option<&'a http::HeaderMap>,
-    /// Live sessions bound to each of the candidate workers, in their order.
+    /// Session bindings each of the candidate workers holds, in their order; an
+    /// idle binding counts until the sweeper drops it.
     /// Set by the session layer when it places a session.
     pub session_counts: Option<&'a [usize]>,
     /// Pre-computed hash ring for O(log n) consistent hashing
