@@ -26,9 +26,12 @@ def use_qwen35_vllm_attention_patch() -> bool:
     The 397B-A17B variant is intentionally excluded: its dimensions have not
     been validated on this legacy paged-attention path.
     """
-    atom_config = get_current_atom_config()
+    try:
+        atom_config = get_current_atom_config()
+    except AssertionError:  # no config set: not an ATOM-configured model
+        return False
     plugin_config = getattr(atom_config, "plugin_config", None)
-    if atom_config is None or not getattr(plugin_config, "is_vllm", False):
+    if not getattr(plugin_config, "is_vllm", False):
         return False
     hf_config = getattr(atom_config, "hf_config", None)
     archs = getattr(hf_config, "architectures", None) or []
