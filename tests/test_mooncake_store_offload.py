@@ -6761,3 +6761,224 @@ def test_side_stream_copy_switch(cluster, monkeypatch, side):
         assert MooncakeStoreOffloadConnector.STAGES_ON_FORWARD_STREAM is True
     finally:
         worker.close()
+
+
+# --- explicit requester GET destination readiness -------------------------
+
+
+def _enable_native_destination_ready(monkeypatch):
+    original = FakeStore.batch_get_into
+    monkeypatch.setattr(
+        FakeStore,
+        "supports_get_destination_ready",
+        lambda self: True,
+        raising=False,
+    )
+
+    def get(store, keys, ptrs, sizes, *, destination_ready=False):
+        store.calls.append(("destination_ready", destination_ready))
+        return original(store, keys, ptrs, sizes)
+
+    monkeypatch.setattr(FakeStore, "batch_get_into", get)
+
+
+def test_destination_ready_defaults_off_and_probe_stays_ordered(
+    cluster, one_rank, monkeypatch
+):
+    monkeypatch.delenv("ATOM_MOONCAKE_GET_DESTINATION_READY", raising=False)
+    _enable_native_destination_ready(monkeypatch)
+    worker = MooncakeStoreOffloadConnector(_registering_config())
+    try:
+        worker.register_kv_caches(_kv_caches(), num_blocks=8)
+        [store] = cluster.stores
+        assert worker._destination_ready_pool is None
+        assert ("destination_ready", False) in store.calls
+        slots = worker._pool.acquire("load", 1)
+        worker._get_chunks(worker._client, ["missing"], slots)
+        assert store.calls[-2] == ("destination_ready", False)
+        worker._pool.release(slots)
+    finally:
+        worker.close()
+
+
+def test_destination_ready_requires_successful_probe_and_leased_load_slots(
+    cluster, one_rank, monkeypatch
+):
+    monkeypatch.setenv("ATOM_MOONCAKE_GET_DESTINATION_READY", "1")
+    _enable_native_destination_ready(monkeypatch)
+    syncs = []
+    monkeypatch.setattr(worker_mod, "_synchronize", lambda d: syncs.append(d))
+    worker = MooncakeStoreOffloadConnector(_registering_config())
+    try:
+        worker.register_kv_caches(_kv_caches(), num_blocks=8)
+        [store] = cluster.stores
+        pool = worker._pool
+        assert len(syncs) >= 2
+        assert worker._destination_ready_pool is pool
+        assert [c for c in store.calls if c[0] == "destination_ready"] == [
+            ("destination_ready", False)
+        ]
+        for region, expected in (("save", False), ("load", True)):
+            slots = pool.acquire(region, 1)
+            worker._get_chunks(worker._client, ["missing"], slots)
+            assert store.calls[-2] == ("destination_ready", expected)
+            pool.release(slots)
+        # A generic client call keeps the old three-argument native API.
+        worker._client.get([], [], [])
+        assert store.calls[-2] == ("destination_ready", False)
+    finally:
+        worker.close()
+
+
+def test_destination_ready_old_native_fails_before_probe(
+    cluster, one_rank, monkeypatch
+):
+    monkeypatch.setenv("ATOM_MOONCAKE_GET_DESTINATION_READY", "1")
+    worker = MooncakeStoreOffloadConnector(_registering_config())
+    try:
+        with pytest.raises(RuntimeError, match="supporting destination_ready"):
+            worker.register_kv_caches(_kv_caches(), num_blocks=8)
+        [store] = cluster.stores
+        assert store.closed
+        assert not any(c[0] in ("register", "get", "put") for c in store.calls)
+        assert worker._destination_ready_pool is None
+    finally:
+        worker.close()
+
+
+def test_destination_ready_failed_probe_never_enables(cluster, one_rank, monkeypatch):
+    monkeypatch.setenv("ATOM_MOONCAKE_GET_DESTINATION_READY", "1")
+    _enable_native_destination_ready(monkeypatch)
+    cluster.silent_gets = True
+    worker = MooncakeStoreOffloadConnector(_registering_config())
+    try:
+        with pytest.raises(RuntimeError, match="differs from the one written"):
+            worker.register_kv_caches(_kv_caches(), num_blocks=8)
+        assert worker._destination_ready_pool is None
+        assert worker._pool is None
+        assert not any(
+            c == ("destination_ready", True) for c in cluster.stores[0].calls
+        )
+    finally:
+        worker.close()
+
+
+def test_destination_ready_native_typeerror_is_not_retried(
+    cluster, make_worker, monkeypatch
+):
+    _enable_native_destination_ready(monkeypatch)
+    worker, _ = make_worker()
+    pool = worker._pool
+    worker._get_destination_ready_requested = True
+    worker._destination_ready_pool = pool
+    calls = []
+
+    def fail_after_submission(*args, **kwargs):
+        calls.append(kwargs)
+        raise TypeError("a failure after native submission")
+
+    monkeypatch.setattr(worker._client._store, "batch_get_into", fail_after_submission)
+    slots = pool.acquire("load", 1)
+    with pytest.raises(TypeError, match="after native submission"):
+        worker._get_chunks(worker._client, ["key"], slots)
+    assert calls == [{"destination_ready": True}]
+    # The surrounding load loop quarantines such exceptions. This direct
+    # private-call test retains ownership and applies the same settlement.
+    pool.quarantine(slots)
+    assert pool.quarantined("load") == 1
+
+
+def test_destination_ready_direct_client_refusal_submits_nothing(cluster):
+    client = store_client.MooncakeStoreClient(
+        local_hostname="10.0.0.2",
+        metadata_server=METADATA,
+        master_server_addr=MASTER,
+        protocol="tcp",
+        rdma_devices="",
+    )
+    try:
+        with pytest.raises(store_client.CallRefused, match="destination_ready"):
+            client.get(["key"], [1], [4], destination_ready=True)
+        assert not any(c[0] == "get" for c in cluster.stores[0].calls)
+    finally:
+        client.close()
+
+
+def _destination_ready_builder(build, monkeypatch):
+    _enable_native_destination_ready(monkeypatch)
+
+    def ready_build(**kwargs):
+        result = build(**kwargs)
+        worker = result[0]
+        worker._get_destination_ready_requested = True
+        worker._probe_store(
+            worker._client, worker._pool, worker._namespace, worker._rank
+        )
+        assert worker._destination_ready_pool is worker._pool
+        return result
+
+    return ready_build
+
+
+@pytest.mark.parametrize("mode", [1, 2])
+def test_destination_ready_pipeline_keeps_unpack_event_ownership(
+    cluster, make_in_place_worker, monkeypatch, mode
+):
+    test_pipelined_load_queues_unpacks_and_settles_their_slots(
+        cluster,
+        _destination_ready_builder(make_in_place_worker, monkeypatch),
+        monkeypatch,
+        mode,
+    )
+    assert any(c == ("destination_ready", True) for c in cluster.stores[0].calls)
+
+
+def test_destination_ready_deferred_holds_slots_until_last_event(
+    cluster, make_in_place_worker, deferred_events, monkeypatch
+):
+    test_deferred_unpack_reports_without_a_fence_and_holds_its_slots(
+        cluster,
+        _destination_ready_builder(make_in_place_worker, monkeypatch),
+        deferred_events,
+    )
+    assert any(c == ("destination_ready", True) for c in cluster.stores[0].calls)
+
+
+def test_destination_ready_raised_get_quarantines_whole_window(
+    cluster, make_worker, monkeypatch
+):
+    test_a_get_that_raises_quarantines_its_window(
+        cluster, _destination_ready_builder(make_worker, monkeypatch)
+    )
+    assert any(c == ("destination_ready", True) for c in cluster.stores[0].calls)
+
+
+def test_destination_ready_unpack_failure_waits_before_slot_release(
+    cluster, make_worker, monkeypatch
+):
+    test_load_gpu_failure_reports_one_failure(
+        cluster, _destination_ready_builder(make_worker, monkeypatch)
+    )
+    assert any(c == ("destination_ready", True) for c in cluster.stores[0].calls)
+
+
+def test_destination_ready_capability_failure_closes_client_without_transfer(
+    cluster, one_rank, monkeypatch
+):
+    monkeypatch.setenv("ATOM_MOONCAKE_GET_DESTINATION_READY", "1")
+
+    def fail(store):
+        raise RuntimeError("capability query failed")
+
+    monkeypatch.setattr(
+        FakeStore, "supports_get_destination_ready", fail, raising=False
+    )
+    worker = MooncakeStoreOffloadConnector(_registering_config())
+    try:
+        with pytest.raises(RuntimeError, match="capability query failed"):
+            worker.register_kv_caches(_kv_caches(), num_blocks=8)
+        [store] = cluster.stores
+        assert store.closed
+        assert not any(c[0] in ("get", "put", "register") for c in store.calls)
+    finally:
+        worker.close()

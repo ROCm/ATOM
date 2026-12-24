@@ -15,6 +15,7 @@ requests the hold would delay, not from a constant. All of it is an engine
 step hook: the engine and the scheduler carry none of its state.
 """
 
+import ast
 import heapq
 import itertools
 import queue
@@ -1217,11 +1218,8 @@ def test_offload_worker_rearms_the_doorbell_in_get_finished():
     assert sent == [1, 1]
 
 
-def test_shared_engine_classes_carry_no_load_wait_state():
-    """The load wait lives in its offload module, reached through the
-    engine's generic step hooks: the shared engine classes name none of it."""
-    root = Path(__file__).resolve().parents[1] / "atom" / "model_engine"
-    feature_names = (
+_LOAD_WAIT_STATE_NAMES = frozenset(
+    {
         "load_wait",
         "LoadWait",
         "prestart",
@@ -1231,10 +1229,103 @@ def test_shared_engine_classes_carry_no_load_wait_state():
         "ATOM_OFFLOAD_LOAD_EVENT_WAIT",
         "ATOM_OFFLOAD_LOAD_WAIT_HOLD",
         "rearm",
-    )
+    }
+)
+
+
+def _load_wait_state_names(source):
+    """Find feature state in identifiers and keys, excluding documentation."""
+    tree = ast.parse(source)
+    parents = {
+        child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)
+    }
+    docstrings = set()
+    for node in ast.walk(tree):
+        if (
+            isinstance(
+                node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+            )
+            and node.body
+            and isinstance(node.body[0], ast.Expr)
+        ):
+            value = node.body[0].value
+            if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                docstrings.add(value)
+    found = set()
+    for node in ast.walk(tree):
+        values = []
+        if isinstance(node, ast.Name):
+            values.append(node.id)
+        elif isinstance(node, ast.Attribute):
+            parent = parents.get(node)
+            # This existing block-manager operation has its own lifecycle.
+            # Its invocation does not introduce load-wait state in the engine.
+            prefix_rearm_call = (
+                node.attr == "rearm_shared_prefix"
+                and isinstance(parent, ast.Call)
+                and parent.func is node
+                and isinstance(node.value, ast.Attribute)
+                and node.value.attr == "block_manager"
+                and isinstance(node.value.value, ast.Name)
+                and node.value.value.id == "self"
+            )
+            if not prefix_rearm_call:
+                values.append(node.attr)
+        elif isinstance(node, ast.arg):
+            values.append(node.arg)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            values.append(node.name)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if node not in docstrings:
+                values.append(node.value)
+        elif isinstance(node, ast.alias):
+            values.extend(node.name.split("."))
+            if node.asname is not None:
+                values.append(node.asname)
+        elif isinstance(node, ast.ImportFrom):
+            values.append(node.module or "")
+        found.update(
+            name
+            for name in _LOAD_WAIT_STATE_NAMES
+            if any(name in value for value in values)
+        )
+    return sorted(found)
+
+
+def test_shared_engine_classes_carry_no_load_wait_state():
+    root = Path(__file__).resolve().parents[1] / "atom" / "model_engine"
     for name in ("engine_core.py", "scheduler.py", "async_proc.py", "model_runner.py"):
         source = (root / name).read_text(encoding="utf-8")
-        assert [n for n in feature_names if n in source] == [], name
+        assert _load_wait_state_names(source) == [], name
+
+
+@pytest.mark.parametrize(
+    "source, expected",
+    [
+        ("self.block_manager.rearm_shared_prefix(seq)", []),
+        ("# rearm is discussed in a comment\npass", []),
+        ("self.rearm = None", ["rearm"]),
+        ("self._load_wait = object()", ["load_wait"]),
+        ("self.load_wait_state = None", ["load_wait"]),
+        ("self.rearm_shared_prefix = None", ["rearm"]),
+        ("self.other.rearm_shared_prefix(seq)", ["rearm"]),
+        ("from atom.offload.load_wait import helper", ["load_wait"]),
+        ("setattr(self, '_load_wait', value)", ["load_wait"]),
+        ('"""load_wait documentation"""\npass', []),
+        ("self._load_event_wait = False", ["_load_event_wait"]),
+        ("getattr(self, 'kv_doorbell_event')", ["kv_doorbell_event"]),
+        (
+            "os.environ.get('ATOM_OFFLOAD_LOAD_WAIT_HOLD')",
+            ["ATOM_OFFLOAD_LOAD_WAIT_HOLD"],
+        ),
+        ("from atom.offload import load_wait", ["load_wait"]),
+        ("def prestart(self): pass", ["prestart"]),
+        ("def f(rearm): pass", ["rearm"]),
+        ("class LoadWait: pass", ["LoadWait"]),
+    ],
+)
+def test_load_wait_state_check_matches_identifiers(source, expected):
+    assert _load_wait_state_names(source) == expected
 
 
 # -- a load parked on its Store lease renewal -----------------------------------------

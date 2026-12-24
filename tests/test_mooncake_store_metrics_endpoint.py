@@ -113,6 +113,7 @@ def test_worker_uses_dp_pp_and_live_tp_rank_for_http_only(monkeypatch, enabled):
     conn = object.__new__(worker_mod.MooncakeStoreOffloadConnector)
     conn._config = topology(1, 1)
     conn._rank = 0  # Store object rank is independent of HTTP listener identity.
+    conn._get_destination_ready_requested = False
     extra = {"mooncake_store.client_metrics_port_base": 19300} if enabled else {}
     conn._store_cfg = _local_segment_config(**extra)
     monkeypatch.setitem(

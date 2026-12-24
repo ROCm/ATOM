@@ -247,6 +247,7 @@ class MooncakeStoreClient:
                 f"local_hostname={local_hostname}"
             )
         self._store = store
+        self._get_destination_ready_supported: bool | None = None
         if metrics_port is not None:
             logger.info(
                 "Mooncake Store client requested native HTTP metrics on port %d "
@@ -399,8 +400,27 @@ class MooncakeStoreClient:
             profile.failed(exc, returned=returned)
             raise
 
-    def get(self, keys: list[str], ptrs: list[int], sizes: list[int]) -> list[int]:
+    def supports_get_destination_ready(self) -> bool:
+        """Check a capability without submitting data or probing a get call."""
+        if self._get_destination_ready_supported is None:
+            probe = getattr(self._store, "supports_get_destination_ready", None)
+            self._get_destination_ready_supported = callable(probe) and probe() is True
+        return self._get_destination_ready_supported
+
+    def get(
+        self,
+        keys: list[str],
+        ptrs: list[int],
+        sizes: list[int],
+        *,
+        destination_ready: bool = False,
+    ) -> list[int]:
         """Read each object into its buffer; per key its size or a negative code.
+
+        With destination_ready, prior accesses to every destination have
+        completed. The caller holds them exclusively writable through this
+        call and retains or quarantines them if completion is uncertain.
+        Only staged relay READ copy-out may use this guarantee.
 
         Raises:
             CallRefused: Before ``batch_get_into`` was called (duplicate
@@ -409,10 +429,20 @@ class MooncakeStoreClient:
                 still be.
         """
         self._check_unique(keys)
+        if destination_ready and not self.supports_get_destination_ready():
+            raise CallRefused(
+                "Mooncake native client does not support destination_ready"
+            )
+        options = {"destination_ready": True} if destination_ready else {}
+        # A native exception may follow submission. Never retry without the
+        # keyword after TypeError or any other error.
         codes = [
             int(code)
             for code in self._store.batch_get_into(
-                list(keys), [int(p) for p in ptrs], [int(s) for s in sizes]
+                list(keys),
+                [int(p) for p in ptrs],
+                [int(s) for s in sizes],
+                **options,
             )
         ]
         self._check_length("batch_get_into", codes, keys)

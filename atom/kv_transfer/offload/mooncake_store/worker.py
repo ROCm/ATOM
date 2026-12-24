@@ -110,10 +110,17 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
     POOL_CLASS = TransferSlotPool
 
     def __init__(self, config: Any) -> None:
+        ready = os.environ.get("ATOM_MOONCAKE_GET_DESTINATION_READY", "0").strip()
+        if ready not in ("0", "1"):
+            raise ValueError("ATOM_MOONCAKE_GET_DESTINATION_READY must be 0 or 1")
         super().__init__(config)
         # Places the taint marker in this worker's Store; and when a load
         # next looks for one there (`_load_refusal`).
         self._taint_marker: TaintMarker | None = None
+        self._get_destination_ready_requested = ready == "1"
+        # Set only by a successful probe, whose device fence covers the
+        # allocation's first use. Later reuse waits for each unpack's event.
+        self._destination_ready_pool: TransferSlotPool | None = None
 
     # -- the backend ------------------------------------------------------
     @classmethod
@@ -178,6 +185,18 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
             local_segment_bytes=cfg.local_segment_bytes,
             **client_options,
         )
+        if self._get_destination_ready_requested:
+            try:
+                supported = client.supports_get_destination_ready()
+            except BaseException:
+                client.close()
+                raise
+            if not supported:
+                client.close()
+                raise RuntimeError(
+                    "ATOM_MOONCAKE_GET_DESTINATION_READY=1 requires a local "
+                    "Mooncake native client supporting destination_ready"
+                )
         # Before the probe, whose put may leave a write behind.
         self._taint_marker = TaintMarker(client)
         return client
@@ -222,6 +241,7 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
         settled as a save's and a load's are, so one its failed put or get
         may still reach stays quarantined when startup gives up.
         """
+        self._destination_ready_pool = None
         key = probe_key(namespace, rank, uuid.uuid4().hex)
         nbytes = pool.chunk_bytes
         [source] = pool.acquire("save", 1)
@@ -289,6 +309,12 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
             self._release_once_device_idle(pool, leased)
             raise
         pool.release(leased)
+        if self._get_destination_ready_requested:
+            self._destination_ready_pool = pool
+            logger.info(
+                "Mooncake Store load slots enable destination_ready after "
+                "successful startup probe"
+            )
 
     @staticmethod
     def _probe_transfer(
@@ -397,10 +423,22 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
     ) -> tuple[list[int], float]:
         """Per key the bytes read or Mooncake's code, and how long it took."""
         clock = store_client.CallClock()
+        # This private path receives slots still leased by _do_load_req.
+        # The probe established first-use readiness and pool release occurs
+        # only after the previous unpack event or confirmed failed transfer.
+        ready = (
+            self._get_destination_ready_requested
+            and self._destination_ready_pool is self._pool
+            and self._pool is not None
+            and bool(slots)
+            and all(slot.region == "load" and slot.leased for slot in slots)
+        )
+        options = {"destination_ready": True} if ready else {}
         codes = client.get(
             keys,
             [slot.ptr for slot in slots],
             [self._chunk_bytes] * len(slots),
+            **options,
         )
         return codes, clock.seconds()
 
