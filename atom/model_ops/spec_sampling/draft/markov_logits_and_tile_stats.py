@@ -2280,7 +2280,7 @@ def launch_args(
         base_logits.data_ptr(),
         base_logits.stride(0),
         prev_ids.data_ptr(),
-        prev_ids.stride(0),
+        prev_ids.stride(0) if num_tokens > 1 else 0,
         markov_w1.data_ptr(),
         markov_w2.data_ptr(),
         markov_w2.shape[0],
@@ -2315,6 +2315,12 @@ def markov_logits_and_tile_stats(
     """Launch over ``base_logits`` ``[num_tokens, vocab_size]`` (`LOGIT_DTYPES`,
     ids ``vocab_start`` on of W2) into ``keys``, ``lows``, ``run_max_keys``
     and ``stats`` (`launch_args`)."""
+    num_tokens = base_logits.shape[0]
+    prev_id_span = ((num_tokens - 1) * prev_ids.stride(0) + 1) * prev_ids.element_size()
+    if prev_id_span >= 2**32:
+        # The streamed load and the legacy LDS DMA use 32-bit buffer offsets.
+        # Pack just the live IDs when the view cannot fit in their resource.
+        prev_ids = prev_ids[:num_tokens].contiguous()
     _run_compiled(
         *launch_args(
             base_logits,

@@ -51,7 +51,9 @@ from atom.model_ops.spec_sampling.draft.markov_logits_and_tile_stats import (
     cta_grid,
     logit_format,
     markov_logits_and_tile_stats,
+    max_cta_waves,
     plane_ids,
+    resident,
     tile_count,
 )
 from atom.model_ops.spec_sampling.draft.unit_plan import BLOCK_IDS, MAX_UNITS
@@ -217,18 +219,54 @@ def test_previous_id_prefetch_offsets_past_two_gib():
     assert groups_per_cta == 2  # The second group uses the prefetch.
     # The first ID in that group is exactly 2 GiB from the view's base.
     stride = (1 << 31) // (GROUP_TOKENS * prev_ids.element_size())
-    storage = torch.empty(GROUP_TOKENS * stride + 1, dtype=prev_ids.dtype, device=DEV)
+    _assert_strided_previous_ids(base, prev_ids, w1, w2, stride)
+
+
+@pytest.mark.arch("gfx942", "gfx950")
+@pytest.mark.parametrize("rank", [77, 256], ids=["streamed", "resident"])
+def test_previous_id_buffer_offsets_past_four_gib(rank):
+    num_cus = compute_units(torch.cuda.current_device())
+    if rank == 77:
+        num_tokens, vocab_size = 3, 513
+        assert not resident(rank)
+    else:
+        num_tokens = GROUP_TOKENS + 1
+        # Two token CTAs per vocabulary shard would need a second CU round.
+        num_tiles = num_cus * max_cta_waves(rank) // 2 + 1
+        vocab_size = num_tiles * plane_ids(1)
+        assert resident(rank)
+        groups_per_cta, _, _ = cta_grid(
+            num_tokens,
+            num_tiles,
+            rank,
+            num_cus,
+            logit_format(torch.bfloat16),
+            "c",
+        )
+        assert groups_per_cta == 2
+    base, prev_ids, w1, w2 = tables(num_tokens, vocab_size, rank)
+    # An i32 buffer offset would wrap the last ID's address to the first.
+    prev_ids[0], prev_ids[-1] = 0, 1
+    stride = (1 << 32) // ((num_tokens - 1) * prev_ids.element_size())
+    _assert_strided_previous_ids(base, prev_ids, w1, w2, stride)
+
+
+def _assert_strided_previous_ids(base, prev_ids, w1, w2, stride):
+    num_tokens, vocab_size = base.shape
+    storage = torch.empty(
+        (num_tokens - 1) * stride + 1, dtype=prev_ids.dtype, device=DEV
+    )
     strided_ids = storage[::stride]
     strided_ids.copy_(prev_ids)
     temperatures = torch.linspace(0.3, 1.5, num_tokens, device=DEV)
     outputs = []
     for ids in (prev_ids, strided_ids):
         keys = torch.empty(
-            (num_tokens, plane_ids(VOCAB_SIZE)), dtype=torch.int16, device=DEV
+            (num_tokens, plane_ids(vocab_size)), dtype=torch.int16, device=DEV
         )
         lows = torch.empty_like(keys)
         stats = torch.empty(
-            (num_tokens, tile_count(VOCAB_SIZE), STAT_WORDS),
+            (num_tokens, tile_count(vocab_size), STAT_WORDS),
             dtype=torch.float32,
             device=DEV,
         )
