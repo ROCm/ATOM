@@ -13,7 +13,9 @@ on the terminal one, so `max_tokens` -- the only reason that carries a warning
 
 from __future__ import annotations
 
+import asyncio
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -22,7 +24,11 @@ from atom.entrypoints.openai.serving_completion import (
     build_completion_response,
     build_completion_response_multi,
     create_completion_chunk,
+    stream_completion_response,
+    stream_completion_response_fanout,
 )
+from atom.model_engine.request import RequestOutput
+from atom.sampling_params import SamplingParams
 
 # Everything `scheduler.py` assigns to `leave_reason`, which is what reaches
 # these builders. `stop_<token_id>` is not exotic: `stop_token_ids` is
@@ -133,3 +139,132 @@ class TestNothingButOpenAIsOwnWordsReachTheClient:
         """A chunk mid-generation has no reason, and `None` is how the wire
         says so -- not `"stop"`, which would end the response early."""
         assert openai_stop_reason(None) is None
+
+
+class _Collector:
+    """The engine's chunks, in order, as a stream collector hands them out."""
+
+    def __init__(self, chunks):
+        self._chunks = list(chunks)
+
+    async def get(self):
+        return self._chunks.pop(0)
+
+
+def _streamed_usage(stream) -> dict:
+    """The last usage a client reads off a whole stream."""
+
+    async def drain():
+        return "".join([frame async for frame in stream])
+
+    usage = None
+    for line in asyncio.run(drain()).splitlines():
+        if line.startswith("data: ") and line != "data: [DONE]":
+            usage = json.loads(line[6:]).get("usage") or usage
+    return usage
+
+
+def _noop(*_args, **_kwargs):
+    pass
+
+
+class TestThePrefixCacheHitIsReported:
+    """`usage.prompt_tokens_details.cached_tokens`, as `/v1/chat/completions`
+    reports it, on every way a completion leaves."""
+
+    def test_the_non_streaming_response(self):
+        output = {**_output("eos"), "num_cached_tokens": 64}
+        resp = build_completion_response("r", "m", output)
+        assert resp.usage["prompt_tokens_details"] == {"cached_tokens": 64}
+
+    def test_a_miss_reports_zero(self):
+        resp = build_completion_response("r", "m", _output("eos"))
+        assert resp.usage["prompt_tokens_details"] == {"cached_tokens": 0}
+
+    def test_fan_out_siblings_share_the_prompt_and_its_hit(self):
+        output = {**_output("eos"), "num_cached_tokens": 64}
+        resp = build_completion_response_multi("r", "m", [output, dict(output)])
+        assert resp.usage["prompt_tokens_details"] == {"cached_tokens": 64}
+
+    @pytest.mark.parametrize("usage_on_finish", [False, True])
+    def test_the_stream_keeps_the_hit_its_first_chunk_reported(self, usage_on_finish):
+        chunks = [
+            {"text": "a", "token_ids": [1], "num_cached_tokens": 64},
+            {"text": "b", "token_ids": [2], "finished": True, "finish_reason": "eos"},
+        ]
+        stream = stream_completion_response(
+            "r",
+            "m",
+            _Collector(chunks),
+            0,
+            100,
+            _noop,
+            _noop,
+            usage_on_finish=usage_on_finish,
+        )
+        assert _streamed_usage(stream)["prompt_tokens_details"] == {"cached_tokens": 64}
+
+    def test_the_fan_out_stream(self):
+        chunks = [
+            (0, {"text": "a", "token_ids": [1], "num_cached_tokens": 64}),
+            (
+                1,
+                {
+                    "text": "b",
+                    "token_ids": [2],
+                    "finished": True,
+                    "finish_reason": "eos",
+                },
+            ),
+            (
+                0,
+                {
+                    "text": "c",
+                    "token_ids": [3],
+                    "finished": True,
+                    "finish_reason": "eos",
+                },
+            ),
+        ]
+        stream = stream_completion_response_fanout(
+            "r", "m", _Collector(chunks), [0, 1], 100, _noop, _noop
+        )
+        assert _streamed_usage(stream)["prompt_tokens_details"] == {"cached_tokens": 64}
+
+    def test_the_non_streaming_fan_out_gets_the_hit_from_the_engine(self, monkeypatch):
+        """`generate_async_fanout`, which non-streaming `n > 1` requests take,
+        has to hand the builders the hit the engine reported."""
+        from atom.entrypoints.openai import api_server
+
+        seqs = [
+            SimpleNamespace(id=i, num_prompt_tokens=100, max_tokens=2) for i in (1, 2)
+        ]
+        callbacks = []
+
+        def preprocess_fanout(_prompt, _sampling, stream_callbacks=None, **_kw):
+            callbacks[:] = stream_callbacks
+            return seqs
+
+        def add_request(submitted):
+            for callback, seq in zip(callbacks, submitted):
+                callback(RequestOutput(seq.id, [1], False, num_cached_tokens=64))
+                # As in `generate_async`, a later 0 does not erase the hit.
+                callback(RequestOutput(seq.id, [2], True, "eos"))
+
+        engine = SimpleNamespace(
+            io_processor=SimpleNamespace(
+                preprocess_fanout=preprocess_fanout,
+                requests={seq.id: seq for seq in seqs},
+            ),
+            core_mgr=SimpleNamespace(add_request=add_request, abort_request=_noop),
+        )
+        monkeypatch.setattr(api_server, "engine", engine)
+        monkeypatch.setattr(api_server, "_validate_sequence_context_length", _noop)
+
+        sampling = SamplingParams(max_tokens=2, n=2, temperature=0.5)
+        outputs = asyncio.run(
+            api_server.generate_async_fanout([1, 2, 3], sampling, "r", decode=False)
+        )
+        assert [out.get("num_cached_tokens") for out in outputs] == [64, 64]
+        resp = build_completion_response_multi("r", "m", outputs)
+        assert resp.usage["prompt_tokens_details"] == {"cached_tokens": 64}
