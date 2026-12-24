@@ -474,13 +474,17 @@ class _RayRolloutGroups:
         want_lp = bool(trainer.config.policy.generation.vllm_cfg.calculate_log_probs)
         self._sampling_params = trainer._ray_sampling_params(want_lp)
         self._load = [0] * len(self._servers)
-        self._groups: dict[Any, tuple[int, str, int]] = {}
+        self._groups: dict[Any, tuple[int, str, int, int | None]] = {}
         # Insight: each finished group's id, rows and response tokens, kept or
         # dropped, until StreamingRollout asks through group_stats().
         self._stats: dict[Any, dict[str, Any]] = {}
 
     def submit(self, index: int) -> Any:
-        prompts, gts = self._trainer._get_prompts_range(index, 1)
+        sample_id = None
+        if getattr(self._trainer, "_prefilter", None) is None:
+            prompts, gts = self._trainer._get_prompts_range(index, 1)
+        else:
+            prompts, gts, (sample_id,) = self._trainer._select_greso(1)
         [prompt_ids] = self._trainer._ray_rollout_prompt_ids(prompts)
         replica = min(range(len(self._servers)), key=self._load.__getitem__)
         if self._trainer._leaves_no_room(prompt_ids):
@@ -497,7 +501,7 @@ class _RayRolloutGroups:
                 self._sampling_params,
             )
         self._load[replica] += 1
-        self._groups[handle] = (replica, gts[0], index)
+        self._groups[handle] = (replica, gts[0], index, sample_id)
         return handle
 
     def group_stats(self, handle: Any) -> dict[str, Any] | None:
@@ -524,7 +528,7 @@ class _RayRolloutGroups:
 
         from atomrl.algorithms.dapo_sampling import filter_groups_keep_mask
 
-        replica, gt, index = self._groups.pop(handle)
+        replica, gt, index, sample_id = self._groups.pop(handle)
         self._load[replica] -= 1
         results = (
             handle.results if isinstance(handle, _NoRoomGroup) else ray.get(handle)
@@ -554,6 +558,8 @@ class _RayRolloutGroups:
             gts,
             verbose=False,
         )
+        if sample_id is not None:
+            self._trainer._prefilter.observe([sample_id], accs)
         kept = True
         if self._use_filter:
             _, kept_uids = filter_groups_keep_mask(accs, [0] * self._num_generations)
