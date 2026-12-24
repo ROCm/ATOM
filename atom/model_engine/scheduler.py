@@ -153,8 +153,9 @@ _PARK_COUNTED = AdmissionDecision(AdmissionAction.PARK_COUNTED)
 @dataclasses.dataclass
 class AdmissionPass:
     """One pass of admission over `waiting`: Phase 2's, or the walk the
-    prefill probes read (`is_walk`, which asks only side-effect-free
-    questions). What `Scheduler._admission_decision` reads and updates."""
+    prefill probes read (`is_walk`, which asks a question without effects in
+    place of each of the five that have them). What
+    `Scheduler._admission_decision` reads and updates."""
 
     budget: int
     num_batched_tokens: int
@@ -169,6 +170,8 @@ class AdmissionPass:
     stop_when_uncertain: bool = True
     # A request is parked that heads behind it spend the bypass bound on
     has_bypass_charge: bool = False
+    # The walk's: `(seq, start, chunk)` of each prefill admitted so far
+    admitted: list[tuple[Sequence, int, int]] = dataclasses.field(default_factory=list)
     is_uncertain: bool = False
 
 
@@ -1510,8 +1513,15 @@ class Scheduler:
         )
         return True
 
-    def _waits_for_inflight_prefix(self, seq: Sequence, cached_tokens: int) -> bool:
-        """Whether `_wait_for_inflight_prefix` would wait; starts no deadline."""
+    def _waits_for_inflight_prefix(
+        self,
+        seq: Sequence,
+        cached_tokens: int,
+        admitted: Iterable[tuple[Sequence, int, int]] = (),
+    ) -> bool:
+        """Whether `_wait_for_inflight_prefix` would wait; starts no deadline.
+        `admitted`: `(seq, start, chunk)` of the prefills an admission walk
+        counts as running ahead of `seq`."""
         bm = self.block_manager
         if (
             not bm.enable_prefix_caching
@@ -1524,11 +1534,18 @@ class Scheduler:
         deadline = self._inflight_prefix_wait.get(seq.id)
         if deadline is not None and self._schedule_tick >= deadline:
             return False
-        for producer in self.running:
+        producers = itertools.chain(
+            (
+                (producer, producer.num_cached_tokens)
+                for producer in self.running
+                if producer.status == SequenceStatus.RUNNING
+            ),
+            ((producer, start) for producer, start, _ in admitted),
+        )
+        for producer, num_cached_tokens in producers:
             anchor = producer.checkpoint_end_pos
             if (
-                producer.status != SequenceStatus.RUNNING
-                or producer.num_cached_tokens >= anchor
+                num_cached_tokens >= anchor
                 or anchor - cached_tokens < self.max_num_batched_tokens
                 or anchor >= seq.num_prompt_tokens
                 or producer.multimodal_data is not None
@@ -1580,8 +1597,14 @@ class Scheduler:
                 and (reason := self._unschedulable_reason(seq)) is not None
             ):
                 rejected.append((seq, f"unschedulable: {reason}"))
+        if not rejected:
+            return
+        # One pass keeps the rest in order, however many are rejected.
+        rejected_seqs = {id(seq) for seq, _ in rejected}
+        kept = [seq for seq in self.waiting if id(seq) not in rejected_seqs]
+        self.waiting.clear()
+        self.waiting.extend(kept)
         for seq, reason in rejected:
-            self.waiting.remove(seq)
             self._finish_rejected_waiting(seq, reason=reason)
 
     def _is_admittable_prefill(self, seq: Sequence) -> bool:
@@ -1739,15 +1762,23 @@ class Scheduler:
         """The waiting requests Phase 2 would admit to prefill this tick, in
         order, as `(seq, start, chunk)`, after `num_batched_tokens` of `budget`
         are taken: each request's answer is `_admission_decision`'s, Phase 2's
-        own, asked without side effects (`AdmissionPass.is_walk`). The one
-        walk the prefill probes and the DP cost estimate read. A request that
-        parks for a load runs no prefill: it takes a parked seat, not a row.
-        It admits nothing; asking admission's questions does what asking them
-        does: a shared prefix starts copying in, and the connector's admission
-        gate (registered at arrival) can notice an expired admission. It does
-        not foresee what Phase 2 learns only by admitting: a prefill order's
-        hold (`PrefillOrder.resume`, decided in Phase 1), `pd_admission`'s
-        check, or an allocation that fails.
+        own (`AdmissionPass.is_walk`: a question without effects in place of
+        each of the five that have them). The one walk the prefill probes and
+        the DP cost estimate read. What an admission ahead takes is taken
+        (`BlockManager.admission_walk`: blocks, a shared prefix once, state
+        slots), and it is a running request whose prefix the ones behind can
+        wait for. A receive parked for its load takes a seat and blocks, not a
+        row. It admits nothing; asking admission's questions does what asking
+        them does: a shared prefix starts copying in, and the connector's
+        admission gate (registered at arrival) can notice an expired
+        admission. It does not foresee what Phase 2 learns only by admitting:
+        a prefill order's hold (`PrefillOrder.resume`, decided in Phase 1),
+        `pd_admission`'s check, an allocation that fails, a tier load (only
+        the connector's match can tell; such a request counts as a local
+        prefill), an eviction (an earlier admission's blocks can evict a
+        later request's cached prefix or checkpoint, which then starts lower
+        or does not fit), or the pin on a PAGE checkpoint an earlier admission
+        resumes from (its units still count as evictable).
 
         `uncertain`: a request whose fit only admission can tell came up (a
         connector query for the remote-load seats, a failed receive's
@@ -1757,79 +1788,78 @@ class Scheduler:
         stops after the first prefill admitted."""
         counts = self._dynamic_chunking_counts.copy()
         bm = self.block_manager
-        reserved_decode_blocks = bm.reserved_decode_blocks
         try:
-            admission = AdmissionPass(
-                budget=budget,
-                num_batched_tokens=num_batched_tokens,
-                num_running=len(self.running),
-                num_parked_remote_kv=self._num_parked_remote_kv,
-                prefix_bypass_left=self._prefix_bypass_limit(),
-                is_walk=True,
-                stop_when_uncertain=stop_when_uncertain,
-            )
-            admitted: list[tuple[Sequence, int, int]] = []
-            now = time.monotonic()
-            has_load_reports = bool(
-                self.finished_recving_kv_req_ids or self.failed_recving_kv_req_ids
-            )
-            for seq in self.waiting:
-                if admission.num_batched_tokens >= budget:
-                    break
-                if not admission.has_bypass_charge and (
-                    self._still_loading(seq)
-                    if has_load_reports
-                    else seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
-                ):
-                    # A load in flight: admission keeps or requeues it, which
-                    # takes no seat and no row. A decode's queue can hold
-                    # hundreds, so they skip the call; once a charge is active
-                    # the call spends the bypass bound as Phase 2 does.
-                    continue
-                decision = self._admission_decision(seq, admission)
-                action = decision.action
-                if action is AdmissionAction.PARK:
-                    admission.has_bypass_charge = True
-                    continue
-                if action is AdmissionAction.FIRST_DECODE:
-                    admission.num_running += 1
-                    if getattr(seq, "_counted_as_inflight_load", False):
-                        admission.num_parked_remote_kv -= 1
-                    continue
-                if action is AdmissionAction.BLOCKED:
-                    if self._blocked_head_skippable(seq, now):
+            with bm.admission_walk():
+                admission = AdmissionPass(
+                    budget=budget,
+                    num_batched_tokens=num_batched_tokens,
+                    num_running=len(self.running),
+                    num_parked_remote_kv=self._num_parked_remote_kv,
+                    prefix_bypass_left=self._prefix_bypass_limit(),
+                    is_walk=True,
+                    stop_when_uncertain=stop_when_uncertain,
+                )
+                admitted = admission.admitted
+                now = time.monotonic()
+                has_load_reports = bool(
+                    self.finished_recving_kv_req_ids or self.failed_recving_kv_req_ids
+                )
+                for seq in self.waiting:
+                    if admission.num_batched_tokens >= budget:
+                        break
+                    if not admission.has_bypass_charge and (
+                        self._still_loading(seq)
+                        if has_load_reports
+                        else seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+                    ):
+                        # A load in flight: admission keeps or requeues it, which
+                        # takes no seat and no row. A decode's queue can hold
+                        # hundreds, so they skip the call; once a charge is active
+                        # the call spends the bypass bound as Phase 2 does.
+                        continue
+                    decision = self._admission_decision(seq, admission)
+                    action = decision.action
+                    if action is AdmissionAction.PARK:
                         admission.has_bypass_charge = True
                         continue
-                    return AdmissionWalk(
-                        admitted, admission.is_uncertain, decision.is_out_of_budget
+                    if action is AdmissionAction.FIRST_DECODE:
+                        admission.num_running += 1
+                        if getattr(seq, "_counted_as_inflight_load", False):
+                            admission.num_parked_remote_kv -= 1
+                        continue
+                    if action is AdmissionAction.BLOCKED:
+                        if self._blocked_head_skippable(seq, now):
+                            admission.has_bypass_charge = True
+                            continue
+                        return AdmissionWalk(
+                            admitted, admission.is_uncertain, decision.is_out_of_budget
+                        )
+                    if action is AdmissionAction.STOP:
+                        break
+                    if action is not AdmissionAction.ADMIT:
+                        continue  # rejected, or kept in place: no seat, no row
+                    if not decision.is_offload_resume:
+                        # What its allocation takes, for a prefill or a load, is
+                        # not there for the requests behind it.
+                        bm.take_for_walk(seq, decision.hbm_probe)
+                    if decision.needs_remote_load:
+                        admission.num_parked_remote_kv += 1
+                        continue
+                    chunk = self._preview_prefill_chunk(
+                        seq, decision.start, decision.resume, decision.chunk
                     )
-                if action is AdmissionAction.STOP:
-                    break
-                if action is not AdmissionAction.ADMIT:
-                    continue  # rejected, or kept in place: no seat, no row
-                if not decision.is_offload_resume:
-                    # The blocks its allocation takes, for a prefill or a
-                    # load, are not there for the requests behind it.
-                    bm.reserved_decode_blocks += bm.new_blocks_memoized(seq)
-                if decision.needs_remote_load:
-                    admission.num_parked_remote_kv += 1
-                    continue
-                chunk = self._preview_prefill_chunk(
-                    seq, decision.start, decision.resume, decision.chunk
-                )
-                admitted.append((seq, decision.start, chunk))
-                admission.num_batched_tokens += chunk
-                admission.num_running += 1
-                if decision.is_offload_resume and getattr(
-                    seq, "_counted_as_inflight_load", False
-                ):
-                    # Its parked seat becomes its running one.
-                    admission.num_parked_remote_kv -= 1
-                if first_only:
-                    break
-            return AdmissionWalk(admitted, admission.is_uncertain, False)
+                    admitted.append((seq, decision.start, chunk))
+                    admission.num_batched_tokens += chunk
+                    admission.num_running += 1
+                    if decision.is_offload_resume and getattr(
+                        seq, "_counted_as_inflight_load", False
+                    ):
+                        # Its parked seat becomes its running one.
+                        admission.num_parked_remote_kv -= 1
+                    if first_only:
+                        break
+                return AdmissionWalk(admitted, admission.is_uncertain, False)
         finally:
-            bm.reserved_decode_blocks = reserved_decode_blocks
             # Sizing records into the chunking report; only admission's
             # outcomes belong there.
             self._dynamic_chunking_counts = counts
@@ -1964,6 +1994,11 @@ class Scheduler:
             # The cache hit first, so the budget sees the real remaining count.
             if admission.is_walk:
                 num_cached_blocks = bm.can_allocate_memoized(seq)
+                if needs_remote_load and num_cached_blocks > 0:
+                    # A receive lowers its hit below (`_lower_hbm_hit_for_receive`):
+                    # on a probe of its own, which nothing else reads.
+                    hbm_probe = AdmissionProbe()
+                    bm.can_allocate(seq, record=False, probe=hbm_probe)
             else:
                 hbm_probe = self._reprobe_after_tier_answer(
                     seq, hbm_probe, probed_tier_kv
@@ -1971,8 +2006,11 @@ class Scheduler:
                 num_cached_blocks = hbm_probe.num_cached_blocks
             if num_cached_blocks < 0:
                 return AdmissionDecision(AdmissionAction.BLOCKED)
-            if needs_remote_load and num_cached_blocks > 0 and not admission.is_walk:
-                if self._lower_hbm_hit_for_tier(seq, hbm_probe):
+            if needs_remote_load and num_cached_blocks > 0:
+                # The walk's needs a load only for a receive, never a tier's.
+                if not admission.is_walk and self._lower_hbm_hit_for_tier(
+                    seq, hbm_probe
+                ):
                     num_cached_blocks = hbm_probe.num_cached_blocks
                 # Before the budget and `pd_admission`: a receive that rewrites
                 # part of the hit takes private pages for it.
@@ -1992,7 +2030,9 @@ class Scheduler:
             start = bm.replay_start(seq, resume, hit=True)
             num_new_tokens = self._new_prefill_tokens(seq, start, resume)
             waits_for_prefix = (
-                self._waits_for_inflight_prefix
+                functools.partial(
+                    self._waits_for_inflight_prefix, admitted=admission.admitted
+                )
                 if admission.is_walk
                 else self._wait_for_inflight_prefix
             )

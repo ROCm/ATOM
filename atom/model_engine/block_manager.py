@@ -4,7 +4,8 @@
 import array
 import logging
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from itertools import islice
 from math import inf, isinf
@@ -283,6 +284,11 @@ class BlockManager:
         # Admission protects the mixed tick's decodes. The scheduler updates
         # this after P/D promotion and clears it before selecting decodes.
         self.reserved_decode_blocks = 0
+        # What an admission walk has virtually admitted ahead of the request
+        # it asks about (`admission_walk`): the cached-free hit blocks they
+        # claim and the state slots they take. Empty outside a walk.
+        self._walk_claimed_blocks: set[int] = set()
+        self._num_walk_state_slots = 0
         self.min_final_prefill_rows = getattr(config, "min_final_prefill_rows", 0)
         self.state_replay_tokens = getattr(config, "state_replay_tokens", 0)
         self.state_rebuild: StateRebuild | None = config.state_rebuild
@@ -1505,7 +1511,9 @@ class BlockManager:
         # rollback set to.
         if block_hashes is not None:
             block_hashes.clear()
-        if seq.has_per_req_cache and not self.state.has_free(self.state_slots_per_req):
+        if seq.has_per_req_cache and not self.state.has_free(
+            self._num_walk_state_slots + self.state_slots_per_req
+        ):
             return -1
         reserved = self.reserved_decode_blocks
         if not self.enable_prefix_caching:
@@ -1560,6 +1568,10 @@ class BlockManager:
             - self.kv.count_used(walk.ids, num_cached_blocks)
             + self.draft_lookahead_blocks(len(seq))
         )
+        if self._walk_claimed_blocks:
+            num_new_blocks -= len(
+                self._walk_claimed_blocks.intersection(walk.ids[:num_cached_blocks])
+            )
         protected_hash = (
             block_hashes[num_cached_blocks - 1] if num_cached_blocks else None
         )
@@ -1871,13 +1883,37 @@ class BlockManager:
         """
         return self._evaluate(seq, self._memoised_walk_of(), False, None)
 
-    def new_blocks_memoized(self, seq: Sequence) -> int:
-        """The blocks `allocate` would take for `seq` past its HBM hit, as
-        `can_allocate_memoized` finds the fit; 0 when it does not fit."""
-        probe = AdmissionProbe()
-        if self._evaluate(seq, self._memoised_walk_of(), False, None, probe) < 0:
-            return 0
-        return probe.num_new_blocks
+    @contextmanager
+    def admission_walk(self) -> Iterator[None]:
+        """Within it, `can_allocate` and `can_allocate_memoized` answer as if
+        the requests passed to `take_for_walk` were admitted."""
+        reserved_decode_blocks = self.reserved_decode_blocks
+        try:
+            yield
+        finally:
+            self.reserved_decode_blocks = reserved_decode_blocks
+            self._walk_claimed_blocks = set()
+            self._num_walk_state_slots = 0
+
+    def take_for_walk(self, seq: Sequence, probe: AdmissionProbe | None = None) -> None:
+        """Take what `allocate` would for `seq`: its new blocks, the
+        cached-free blocks of its hit (once, whoever shares them) and its state
+        slots. `probe`: its fit where the caller lowered its hit."""
+        if probe is None:
+            probe = AdmissionProbe()
+            probe.num_cached_blocks = self._evaluate(
+                seq, self._memoised_walk_of(), False, None, probe
+            )
+        if probe.num_new_blocks is None:
+            return
+        self.reserved_decode_blocks += probe.num_new_blocks
+        if seq.has_per_req_cache:
+            self._num_walk_state_slots += self.state_slots_per_req
+        if probe.num_cached_blocks > 0:
+            ids = self._memoised_walk_of()(seq).ids[: probe.num_cached_blocks]
+            self._walk_claimed_blocks.update(
+                block_id for block_id in ids if not self.kv.is_used(block_id)
+            )
 
     def _memoised_walk_of(self) -> Callable[[Sequence], _PrefixWalk]:
         return self._memoised_walk if self.walk_memo else self._walk_prefix
@@ -2103,7 +2139,9 @@ class BlockManager:
         in_use = 0
         for i in range(lowered, probe.num_cached_blocks):
             block_id = self.kv.lookup(chain[i])
-            if block_id != -1 and self.kv.is_used(block_id):
+            if block_id != -1 and (
+                self.kv.is_used(block_id) or block_id in self._walk_claimed_blocks
+            ):
                 in_use += 1
         demand = probe.num_new_blocks + in_use
         protected = chain[lowered - 1] if lowered else None

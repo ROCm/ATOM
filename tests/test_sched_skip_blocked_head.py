@@ -23,6 +23,14 @@ def _seq(n):
     return Sequence(list(range(3, 3 + n)), 4)
 
 
+def _cache_prefix(bm, seq):
+    """Leave `seq`'s blocks cached and free in `bm`'s pool, if they fit."""
+    hit = bm.can_allocate(seq)
+    if hit >= 0 and bm.allocate(seq, hit):
+        bm.hash_blocks(seq, seq.num_tokens)
+        bm.deallocate(seq)
+
+
 def _producer(monkeypatch, sched, on):
     """`on`: the role that walks past (a P/D prefill server), whose connector
     supplies the walk (`blocked_head_walk`)."""
@@ -617,8 +625,13 @@ def test_the_probes_and_the_estimate_take_what_phase_2_admits(monkeypatch, trial
             max_num_batched_tokens=budget,
             max_model_len=8192,
             enable_chunked_prefill=rng.random() < 0.7,
+            enable_prefix_caching=rng.random() < 0.5,
         )
     )
+    if sched.block_manager.enable_prefix_caching:
+        # Every prompt starts with the same tokens (`_seq`): leave a prefix
+        # cached but free, which the requests sharing it claim once.
+        _cache_prefix(sched.block_manager, _seq(rng.randint(4, max_prompt)))
     _producer(monkeypatch, sched, rng.random() < 0.5)
     for seed in range(rng.choice([0, 0, 2])):
         _decode(sched, seed + 1)
@@ -641,9 +654,10 @@ def test_the_probes_and_the_estimate_take_what_phase_2_admits(monkeypatch, trial
         if kind in "tar":
             # It holds blocks: a tier resume owns them, and an aborted or
             # unschedulable request still holds those it parked with.
-            if sched.block_manager.can_allocate(seq) < 0:
+            hit = sched.block_manager.can_allocate(seq)
+            if hit < 0:
                 continue
-            assert sched.block_manager.allocate(seq)
+            assert sched.block_manager.allocate(seq, hit)
             if kind == "t":
                 seq.offload_loaded = True
                 seq.num_cached_tokens = rng.randrange(0, seq.num_tokens + 1, 4)
@@ -861,3 +875,140 @@ def test_a_whole_prompt_waits_for_a_step_with_room_for_all_of_it(
     assert sched._probe_local_prefill_work(limits)[:3] == (True, 160, 1)
     assert sched._estimate_prefill_chunk_cost(limits) == sched._chunk_cost(0, 160)
     assert _scheduled_ids(sched) == {first.id}
+
+
+def test_the_probes_charge_a_shared_cached_prefix_once():
+    """Two 10-block prompts share an 8-block prefix the pool holds cached but
+    free, beside 4 more free blocks: the first claims the prefix and takes 2
+    new blocks, the second takes 2 more, and Phase 2 admits both. The probes
+    charge the shared prefix once, as admission's claims do, and count both."""
+    sched = Scheduler(
+        MockConfig(
+            num_kvcache_blocks=12,
+            max_num_batched_tokens=256,
+            max_model_len=4096,
+            enable_prefix_caching=True,
+        )
+    )
+    seed = _seq(32)
+    _cache_prefix(sched.block_manager, seed)
+    prefix = list(seed.token_ids)
+    a = Sequence(prefix + list(range(1000, 1008)), 4)
+    b = Sequence(prefix + list(range(2000, 2008)), 4)
+    sched.add(a)
+    sched.add(b)
+    limits = sched._unreserved_prefill_limits
+    assert sched._probe_local_prefill_work(limits)[:3] == (True, 16, 2)
+    cost = sched._estimate_prefill_chunk_cost(limits)
+    assert cost == 2 * sched._chunk_cost(32, 8)
+    assert _scheduled_ids(sched) == {a.id, b.id}
+
+
+def test_the_tick_start_finishes_rejected_requests_and_keeps_the_order():
+    """Rejected requests interleaved with others: the tick's start finishes
+    every one and leaves the rest in arrival order."""
+    sched = Scheduler(MockConfig(num_kvcache_blocks=400, max_model_len=4096))
+    seqs = [_seq(4) for _ in range(9)]
+    for seq in seqs:
+        sched.add(seq)
+    for seq in seqs[::3]:
+        seq.status = SequenceStatus.ABORTED
+    sched._finish_rejected_waiting_requests()
+    assert list(sched.waiting) == [s for i, s in enumerate(seqs) if i % 3]
+    assert all(s.status == SequenceStatus.FINISHED for s in seqs[::3])
+
+
+def _probes_match_phase_2(sched):
+    """Whether the local probe and the head probe take exactly the prefill
+    rows and requests Phase 2 then admits from `waiting`."""
+    sched.block_manager.complete_previous_state_batch()
+    limits = sched._unreserved_prefill_limits
+    probed = sched._probe_local_prefill_work(limits)
+    head = sched._can_admit_head_prefill(limits)
+    waiting = {seq.id for seq in sched.waiting}
+    out = sched.schedule()
+    rows = []
+    if out is not None and out[0].total_seqs_num_prefill:
+        batch = out[0]
+        rows = [
+            int(n)
+            for req_id, n in zip(batch.req_ids, batch.num_scheduled_tokens)
+            if req_id in waiting
+        ]
+    return (probed[1], probed[2]) == (sum(rows), len(rows)) and head is bool(rows)
+
+
+def _prefix_scheduler(num_kvcache_blocks):
+    return Scheduler(
+        MockConfig(
+            enable_prefix_caching=True,
+            kv_cache_block_size=4,
+            max_num_seqs=16,
+            max_num_batched_tokens=512,
+            max_model_len=512,
+            num_kvcache_blocks=num_kvcache_blocks,
+        )
+    )
+
+
+def test_the_probes_count_a_prefix_partly_held_and_partly_cached_free():
+    """A 32-token prefix whose first 20 tokens a running request holds and
+    whose rest the pool holds cached but free, shared by three prompts: the
+    first admission claims the free part, the others take it again for
+    nothing, so all three fit, as Phase 2 admits them."""
+    sched = _prefix_scheduler(18)
+    prefix = list(range(3, 35))
+    _cache_prefix(sched.block_manager, Sequence(prefix, 4))
+    bm = sched.block_manager
+    holder = Sequence(prefix[:20], 4)
+    assert bm.allocate(holder, bm.can_allocate(holder))
+    for i in (1, 2, 3):
+        sched.waiting.append(Sequence([*prefix, *range(1000 * i, 1000 * i + 8)], 4))
+    assert _probes_match_phase_2(sched)
+
+
+def test_the_probes_count_the_state_slots_of_earlier_admissions():
+    """Four stateful prompts and two state slots: the probes count the two
+    Phase 2 admits, not four."""
+    from test_state_checkpoint import BLOCK, ckpt_config
+
+    sched = Scheduler(
+        ckpt_config(
+            pool_entries={"state": 2},
+            max_num_seqs=8,
+            num_kvcache_blocks=400,
+            enable_chunked_prefill=True,
+        )
+    )
+    for i in range(4):
+        sched.waiting.append(
+            Sequence(range(1000 * i + 3, 1000 * i + 11), BLOCK, has_per_req_cache=True)
+        )
+    assert _probes_match_phase_2(sched)
+
+
+def test_the_probes_park_behind_a_prefix_admitted_ahead_in_the_same_tick():
+    """Under the local coalescer, a prompt extending one admitted ahead of it
+    in the same tick waits for that one's prompt-end checkpoint, as Phase 2
+    parks it behind the request it has just put in `running`."""
+    from test_scheduler import _LocalDelayer
+    from test_state_checkpoint import BLOCK, ckpt_config, make_scheduler
+
+    sched = make_scheduler(
+        ckpt_config(
+            state_checkpoint_interval_tokens=-1,
+            enable_chunked_prefill=True,
+            max_num_batched_tokens=64,
+            max_num_seqs=8,
+            pool_entries={"state": 8},
+            long_prefill_token_threshold=16,
+        )
+    )
+    sched.set_prefill_delayer(_LocalDelayer())
+    for tokens in (
+        range(3, 203),
+        [*range(3, 203), *range(900, 908)],
+        range(5000, 5020),
+    ):
+        sched.waiting.append(Sequence(tokens, BLOCK, has_per_req_cache=True))
+    assert _probes_match_phase_2(sched)

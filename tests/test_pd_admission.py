@@ -1415,7 +1415,8 @@ def test_the_probes_take_what_phase_2_admits_on_a_decode(build, seq_factory, tri
     prefill rows), local prefills, decode legs whose media stayed on the
     prefill side (finished, not prefilled) and receives whose client left
     while they held blocks (finished at the tick's start, which frees them),
-    in a pool tight enough that a parked receive's blocks bind.
+    in a pool tight enough that a parked receive's blocks bind, with prefix
+    caching on or off (a shared prefix cached and free, or held).
     The local probe, the head probe and the DP cost estimate each take exactly
     the prefill rows Phase 2 then admits (`_admission_decision`)."""
     import random
@@ -1426,7 +1427,18 @@ def test_the_probes_take_what_phase_2_admits_on_a_decode(build, seq_factory, tri
         max_num_seqs=rng.choice([2, 4, 64]),
         max_num_batched_tokens=rng.choice([16, 64, 256]),
         num_kvcache_blocks=rng.choice([17, 64]),
+        prefix=rng.random() < 0.5,
     )
+    bm = sched.block_manager
+    if bm.enable_prefix_caching:
+        # Requests share leading tokens: a cached-free prefix, and one another
+        # request holds (a receive's hit then takes private blocks).
+        held = seq_factory(list(range(rng.randint(4, 40))))
+        hit = bm.can_allocate(held)
+        if hit >= 0 and bm.allocate(held, hit):
+            bm.hash_blocks(held, held.num_tokens)
+            if rng.random() < 0.5:
+                bm.deallocate(held)
     for kind in rng.choices("rlma", k=rng.randint(1, 12)):
         if kind == "l":
             seq = seq_factory(list(range(rng.randint(1, 60))))
@@ -1436,8 +1448,9 @@ def test_the_probes_take_what_phase_2_admits_on_a_decode(build, seq_factory, tri
             seq.kv_transfer_params["do_remote_prefill"] = False
             seq.media_on_prefill_instance = True
         sched.add(seq)
-        if kind == "a" and sched.block_manager.can_allocate(seq) >= 0:
-            assert sched.block_manager.allocate(seq)
+        hit = bm.can_allocate(seq)
+        if kind == "a" and hit >= 0:
+            assert bm.allocate(seq, hit)
             seq.status = SequenceStatus.ABORTED
     sched._finish_rejected_waiting_requests()  # as a tick does before its probes
     limits = sched._unreserved_prefill_limits  # Phase 2's, with mixed off
@@ -1453,6 +1466,49 @@ def test_the_probes_take_what_phase_2_admits_on_a_decode(build, seq_factory, tri
             (seqs[req_id].num_cached_tokens, int(n))
             for req_id, n in zip(batch.req_ids, batch.num_scheduled_tokens)
             if req_id in waiting
+        ]
+    assert cost == pytest.approx(sum(sched._chunk_cost(*row) for row in rows))
+    assert (pending, fresh) == (sum(n for _, n in rows), len(rows))
+    assert head is prefillable is bool(rows)
+
+
+@pytest.mark.parametrize("num_kvcache_blocks", range(6, 13))
+def test_the_probes_lower_a_receives_hit_as_phase_2_does(
+    build, seq_factory, num_kvcache_blocks
+):
+    """With prefix caching, a receive whose hit another request holds takes
+    private blocks past the prefix it keeps (`_lower_hbm_hit_for_receive`), so
+    in a pool too small for them Phase 2 stops at it. The probes lower its hit
+    the same way and count no local prefill behind it that Phase 2 does not
+    admit."""
+    sched, request = build(
+        options={"enabled": False},
+        prefix=True,
+        num_kvcache_blocks=num_kvcache_blocks,
+        max_num_batched_tokens=64,
+    )
+    bm = sched.block_manager
+    holder = seq_factory(list(range(16)))
+    assert bm.allocate(holder, bm.can_allocate(holder))
+    bm.hash_blocks(holder, holder.num_tokens)  # its hit stays held
+    receive, local = request(16), seq_factory(list(range(100, 104)))
+    # A source of fewer blocks than the hit: the receive keeps no prefix and
+    # writes all four blocks (`pd_receive_block_offset`).
+    receive.kv_transfer_params["remote_block_ids"] = [0, 1]
+    sched.add(receive)
+    sched.add(local)
+    limits = sched._unreserved_prefill_limits
+    cost = sched._estimate_prefill_chunk_cost(limits)
+    prefillable, pending, fresh, _ = sched._probe_local_prefill_work(limits)
+    head = sched._can_admit_head_prefill(limits)
+    out = sched.schedule()
+    rows = []
+    if out is not None:
+        batch, seqs = out
+        rows = [
+            (seqs[req_id].num_cached_tokens, int(n))
+            for req_id, n in zip(batch.req_ids, batch.num_scheduled_tokens)
+            if req_id == local.id
         ]
     assert cost == pytest.approx(sum(sched._chunk_cost(*row) for row in rows))
     assert (pending, fresh) == (sum(n for _, n in rows), len(rows))
