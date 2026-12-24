@@ -580,6 +580,16 @@ class OverlongBufferConfig:
 
 
 @dataclass
+class GRESOConfig:
+    enabled: bool = False
+    target_zero_var_ratio: float = 0.25
+    p_e_init: float = 0.5
+    p_e_min: float = 0.05
+    p_e_step: float = 0.01
+    separate_easy_hard: bool = True
+
+
+@dataclass
 class DAPOConfig:
     num_generations: int = 8
     kl_coeff: float = 0.0
@@ -594,6 +604,7 @@ class DAPOConfig:
     )
     discount: float = 1.0
     # verl-faithful dynamic sampling + soft overlong shaping.
+    prefilter: GRESOConfig = field(default_factory=GRESOConfig)
     filter_groups: FilterGroupsConfig = field(default_factory=FilterGroupsConfig)
     overlong_buffer: OverlongBufferConfig = field(default_factory=OverlongBufferConfig)
     # Max response length used by the soft overlong buffer (tokens). 0 = use
