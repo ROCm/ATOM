@@ -385,7 +385,7 @@ def test_minimax_plugin_one_based_aux_layers_materialize_six_states_and_off_is_p
     for tap, layer in zip(taps, one_based, strict=True):
         assert tap.shape == (2, 4)
         assert torch.all(tap == layer * (layer + 1) / 2)
-    assert validated == [(6, one_based, 0)]
+    assert validated == [(6, one_based, -1)]
 
     profile = next(
         profile
@@ -414,6 +414,55 @@ def test_minimax_plugin_one_based_aux_layers_materialize_six_states_and_off_is_p
     )
     assert torch.all(edge_taps[0] == 1)
     assert torch.all(edge_taps[1] == 1830)
+
+
+def test_minimax_last_pp_stage_owns_the_boundary_its_first_layer_materializes(
+    monkeypatch,
+):
+    with atom_under_stubs() as load:
+        minimax = load("atom.models.minimax_m3.model")
+
+    class Layer(nn.Module):
+        def forward(self, positions, hidden, residual, capture_aux=False):
+            del positions
+            output = (hidden, hidden + residual)
+            return (*output, residual.clone()) if capture_aux else output
+
+    class FinalNorm(nn.Module):
+        def forward(self, hidden, residual):
+            return hidden + residual, residual
+
+    monkeypatch.setattr(
+        minimax,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=False, is_last_rank=True),
+    )
+    monkeypatch.setattr(
+        minimax,
+        "fused_allreduce_gemma_rms_norm",
+        lambda h, r, norm, reduced: norm(h, r),
+    )
+    model = minimax.MiniMaxM3Model.__new__(minimax.MiniMaxM3Model)
+    nn.Module.__init__(model)
+    # The last of two stages: layer 30 materializes boundary 30 from the
+    # stage's input, so boundaries 30, 45 and 60 are this stage's.
+    model.start_layer = 30
+    model.end_layer = 60
+    model.layers = nn.ModuleList(Layer() for _ in range(60))
+    model.norm = FinalNorm()
+    model.norm_tp_small_block = None
+    model.norm_input_reduced = False
+    model.aux_hidden_state_layers = (6, 30, 45, 60)
+    stage_input = {"hidden_states": torch.ones(2, 4), "residual": torch.ones(2, 4)}
+
+    _, taps = minimax.MiniMaxM3Model.forward(
+        model,
+        input_ids=torch.zeros(2, dtype=torch.long),
+        positions=torch.arange(2),
+        intermediate_tensors=stage_input,
+    )
+    assert len(taps) == 3
+    assert torch.all(taps[0] == 1)
 
 
 def test_minimax_shares_target_embedding_head_and_uses_global_topk32():
