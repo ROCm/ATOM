@@ -1,14 +1,31 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Rank-local verdicts every rank of a CPU (gloo) process group takes alike.
+"""Rank-local verdicts every rank of a CPU process group takes alike (via its
+bound DP CPU sync transport when registered, else Gloo).
 
 Every rank must call these at the same point; ``group`` None is a single rank.
 """
 
 from collections.abc import Sequence
 
+import numpy as np
 import torch
-import torch.distributed as dist
+
+from atom.distributed.shm_dp_sync import (
+    get_dp_cpu_sync,
+    gloo_all_gather_i32,
+    gloo_all_reduce_max_i64,
+    gloo_all_reduce_sum_i64_inplace,
+)
+
+
+def group_all_gather_i32(values: Sequence[int], group, world_size: int) -> np.ndarray:
+    """All-gather int32 ``values`` across ``group`` into shape ``(n, world_size)``."""
+    if group is None or world_size <= 1:
+        return np.array(values, dtype=np.int32).reshape(len(values), 1)
+    if (sync := get_dp_cpu_sync(group)) is not None:
+        return sync.all_gather_i32(values)
+    return gloo_all_gather_i32(values, group, world_size)
 
 
 def group_max_each(values: Sequence[int], group) -> tuple[int, ...]:
@@ -16,9 +33,19 @@ def group_max_each(values: Sequence[int], group) -> tuple[int, ...]:
     passed there, in one collective."""
     if group is None:
         return tuple(values)
-    flags = torch.tensor(list(values), dtype=torch.int64, device="cpu")
-    dist.all_reduce(flags, op=dist.ReduceOp.MAX, group=group)
-    return tuple(int(v) for v in flags.tolist())
+    if (sync := get_dp_cpu_sync(group)) is not None:
+        return sync.all_reduce_max_i64(values)
+    return gloo_all_reduce_max_i64(values, group)
+
+
+def group_sum_i64_inplace(tensor: torch.Tensor, group) -> None:
+    """In-place int64 element-wise SUM across ``group`` (no-op if None)."""
+    if group is None:
+        return
+    if (sync := get_dp_cpu_sync(group)) is not None:
+        sync.all_reduce_sum_i64_inplace(tensor)
+    else:
+        gloo_all_reduce_sum_i64_inplace(tensor, group)
 
 
 def group_min_each(values: Sequence[int], group) -> tuple[int, ...]:

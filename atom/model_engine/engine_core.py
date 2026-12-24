@@ -10,11 +10,11 @@ import time
 from collections import deque
 from contextlib import ExitStack
 
-import torch
 import zmq
 
 from atom.config import Config
 from atom.distributed.group_agreement import group_max_each
+from atom.distributed.shm_dp_sync import close_dp_cpu_sync, init_dp_cpu_sync
 from atom.kv_transfer import progress_doorbell
 from atom.kv_transfer.disaggregation import KVOutputAggregator
 from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
@@ -1396,6 +1396,7 @@ class DPEngineCoreProc(EngineCore):
 
         self.dp_rank = dp_rank
         self.dp_group = config.parallel_config.stateless_init_dp_group()
+        init_dp_cpu_sync(self.dp_group)
         # NOTE: PrefillDelayer attachment lives in __init__ (after
         # super().__init__ creates self.scheduler) — not here. This
         # function runs during super().__init__, before self.scheduler
@@ -1404,6 +1405,7 @@ class DPEngineCoreProc(EngineCore):
     def exit(self):
         super().exit()
         if dp_group := getattr(self, "dp_group", None):
+            close_dp_cpu_sync(dp_group)
             stateless_destroy_torch_distributed_process_group(dp_group)
 
     def hold_group_command(self, cmd: str, args: object) -> bool:
@@ -1679,23 +1681,6 @@ class DPEngineCoreProc(EngineCore):
         dp_id = slot[0] if slot else 0
         ready_id = dp_id if (slot is not None and ready) else 0
         try:
-            state_tensor = torch.tensor(
-                [
-                    int(local_has_unfinished),
-                    int(local_shutdown),
-                    int(local_held),
-                    int(local_hidden),
-                    int(local_decoding),
-                    ready_id,
-                    -ready_id,
-                    dp_id if slot and time.time() >= slot[2]["deadline"] else 0,
-                ],
-                dtype=torch.int64,
-                device="cpu",
-            )
-            torch.distributed.all_reduce(
-                state_tensor, op=torch.distributed.ReduceOp.MAX, group=self.dp_group
-            )
             # One decode for the flags and the dp_sync command.
             (
                 unfinished,
@@ -1706,7 +1691,19 @@ class DPEngineCoreProc(EngineCore):
                 head,
                 neg_head,
                 expired,
-            ) = state_tensor.tolist()
+            ) = group_max_each(
+                (
+                    int(local_has_unfinished),
+                    int(local_shutdown),
+                    int(local_held),
+                    int(local_hidden),
+                    int(local_decoding),
+                    ready_id,
+                    -ready_id,
+                    dp_id if slot and time.time() >= slot[2]["deadline"] else 0,
+                ),
+                self.dp_group,
+            )
             self._dp_group_hidden_work = hidden == 1
             self.dp_group_decoding = decoding == 1
             due = False
