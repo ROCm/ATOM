@@ -77,7 +77,6 @@ def test_a_prompt_end_anchor_split_leaves_what_the_heads_leave(monkeypatch):
             ),
             non_spec_query_start_loc=cu,
             has_initial_state=has,
-            has_state_fork=False,
             ssm_checkpoints=ckpt,
             ssm_conv_state_len=3,
         )
