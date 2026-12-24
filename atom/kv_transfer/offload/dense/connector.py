@@ -97,7 +97,8 @@ class DenseOffloadConnector(OffloadWorkerMixin, KVConnectorBase):
     # that owns a state tier (kimi_k3) overrides this to True.
     _permit_per_request_state = False
     _supports_early_block_release = True
-    # Whether a KV load host-waits for the forwards enqueued before it. A
+    # Whether a KV load waits for the forwards enqueued before it: on the host
+    # here, since a forward kernel may need every CU (`_offload_common`). A
     # connector that unpacks on the forward's stream is ordered by that stream.
     _fences_kv_loads = True
 
