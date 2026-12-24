@@ -33,6 +33,7 @@ def builder():
         b = cls.__new__(cls)
         b.geometry = V41PoolGeometry(1, ((0, 2),), 32, 4, 512, 32)
         b.device, b.block_size, b.max_num_batched_tokens = "cpu", 32, 16
+        b._prefill_window_fusion = False
         b.score_workspace = b._prefill_window_staging = b.cache = b.engram = None
         b.config = SimpleNamespace(
             engram_layer_ids=(),

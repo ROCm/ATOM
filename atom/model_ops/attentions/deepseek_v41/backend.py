@@ -737,6 +737,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             "DeepSeek-V4.1's arena and runner-held buffers sit outside what "
             "a release frees"
         )
+
     @contextmanager
     def temporary_profile_cache(self, blocks: int):
         """Private PAGE/STATE for the real mixed sweep before serving KV is sized."""
