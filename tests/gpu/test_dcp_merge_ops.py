@@ -55,6 +55,7 @@ from atom.model_ops.attention_mla import (
     mla_dcp_sparse_prefill_num_heads,
 )
 from atom.model_ops.dcp_ops import (
+    CPTritonContext,
     _dcp_a2a_pack_kernel,
     _dcp_a2a_unpack_combine_kernel,
     _lse_pack_slots,
@@ -123,6 +124,17 @@ def test_merge_reproduces_dense_attention(dtype, N):
 
     tol = 1e-5 if dtype == torch.float32 else 3e-2
     torch.testing.assert_close(merged, dense_o, rtol=tol, atol=tol)
+
+
+def test_correct_attn_out_reuses_context():
+    """A second eager decode uses the compiled launcher with a fresh grid."""
+    ctx = CPTritonContext()
+    for batch in (1, 3):
+        out = torch.randn(batch, 16, 512, device=DEV, dtype=torch.bfloat16)
+        lses = torch.randn(2, batch, 16, device=DEV)
+        expected = correct_attn_out(out.clone(), lses, cp_rank=1)
+        actual = correct_attn_out(out, lses, cp_rank=1, ctx=ctx)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 def test_empty_rank_contributes_zero_not_nan():

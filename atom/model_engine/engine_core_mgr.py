@@ -101,12 +101,11 @@ _WEIGHT_SYNC_OWNED_CMDS = WEIGHT_UPDATE_UTILITY_CMDS | {
 
 
 def _pp_head_first(cmd: str, args: dict) -> bool:
-    """Whether the PP head empties its pipeline before *cmd*: a weight update,
-    whose sync fences the later stages, a change to the KV pool, or a pause,
-    which holds them."""
+    """Whether the PP head empties its pipeline before later stages are held
+    by a weight update, KV change, memory release or pause."""
     return (
         cmd in WEIGHT_UPDATE_UTILITY_CMDS
-        or cmd == PAUSE_GENERATION_CMD
+        or cmd in (PAUSE_GENERATION_CMD, "release_memory")
         or kv_change(cmd, args) is not None
     )
 
@@ -406,9 +405,9 @@ class CoreManager:
         self._rpc_router = RpcResponseRouter()
         # One drain at a time (`drained()`): held across close, poll, body, and resume.
         self._drain_lock = Lock()
-        # One `dp_sync` command at a time (`broadcast_utility_command_sync`): each DP
-        # engine holds one, and every engine must hold the same.
-        self._dp_sync_lock = Lock()
+        # DP engines share one pending command. PP memory commands also
+        # serialize from the first probe through the head's wake confirmation.
+        self._group_command_lock = Lock()
         self.structured_request_prepare = None
         # Held across every bucket plus FINISH/abort. RLock lets the sender's
         # outer session call the same synchronous command method per bucket.
@@ -869,8 +868,8 @@ class CoreManager:
 
     def _record_ready_payload(self, data) -> None:
         """Fold one rank's READY facts into the manager's view of capacity,
-        of the weight syncs some engine cannot take, and of the prefix credit
-        its placements may give."""
+        of the weight syncs and releases some engine cannot take, and of the
+        prefix credit its placements may give."""
         if not data:
             return
         for feature, reason in data.get("weight_syncs_unavailable", {}).items():
@@ -2527,7 +2526,8 @@ class CoreManager:
             raise ValueError(f"{self.label}: {cmd!r} goes to every engine")
         if self._drain_lock.locked() and cmd in DRAIN_EXCLUSIVE_UTILITY_CMDS:
             raise RuntimeError(f"{self.label}: cannot run {cmd!r}: a drain is active")
-        if kwargs.get("dp_sync"):
+        dp_sync = kwargs.get("dp_sync")
+        if dp_sync:
             if cmd in WEIGHT_UPDATE_UTILITY_CMDS:
                 raise ValueError(
                     f"{self.label}: dp_sync=True is not supported for weight update {cmd!r}"
@@ -2536,29 +2536,29 @@ class CoreManager:
                 raise ValueError(
                     f"{self.label}: dp_sync=True is not supported for KV-changing {cmd!r}"
                 )
+        pp_memory = cmd in ("release_memory", "resume_memory") and self.pp_size > 1
+        if dp_sync or pp_memory:
+            operation = "dp_sync command" if dp_sync else "pipeline sleep or wake"
             timeout = checked_timeout(timeout)
             if timeout <= 0:
-                raise ValueError(f"{self.label}: dp_sync needs a timeout above 0")
-            # The next dp_sync command waits for this one to end or time out, within
-            # its own timeout. A wait that uses it up raises RuntimeError, before
-            # anything is sent: only an engine that was sent the command and did not
-            # answer is a TimeoutError.
+                raise ValueError(f"{self.label}: {operation} needs a timeout above 0")
+            # Waiting for the preceding command uses this caller's budget.
             wait_start = time.monotonic()
             acquire_timeout = min(max(timeout, 0.0), TIMEOUT_MAX)
-            if not self._dp_sync_lock.acquire(timeout=acquire_timeout):
+            if not self._group_command_lock.acquire(timeout=acquire_timeout):
                 raise RuntimeError(
-                    f"{self.label}: timed out waiting for previous dp_sync command"
+                    f"{self.label}: timed out waiting for previous {operation}"
                 )
             try:
                 remaining = timeout - (time.monotonic() - wait_start)
                 if remaining <= 0:
                     raise RuntimeError(
                         f"{self.label}: no timeout budget left after waiting for "
-                        f"previous dp_sync command"
+                        f"previous {operation}"
                     )
                 return self._broadcast_and_wait(cmd, remaining, **kwargs)
             finally:
-                self._dp_sync_lock.release()
+                self._group_command_lock.release()
         if cmd in WEIGHT_UPDATE_UTILITY_CMDS:
             self._refuse_what_an_engine_cannot_take(cmd, owns_sync)
             # Re-entrant, so the weight_sync_session() a bucket belongs to
@@ -2572,7 +2572,7 @@ class CoreManager:
         """Run the body with every engine drained: the running requests have finished and the
         ones that arrive meanwhile wait (held, not rejected) until the scope ends, on exit or
         exception. Raises ``RuntimeError`` when a drain is active, the deployment is P/D or
-        pipeline parallel (not supported), or an engine is held (paused, weights offloaded,
+        pipeline parallel (not supported), or an engine is held (paused, weights or KV offloaded,
         a weight sync), and ``TimeoutError`` at *timeout*: admission is open again on every
         engine that had closed it. If the resume itself fails (an engine does not answer),
         that is what is raised, and the engines it did not reach keep admission closed
@@ -2642,6 +2642,10 @@ class CoreManager:
             finally:
                 self._drain_lock.release()
 
+    def runner_refusal(self, feature: str) -> str | None:
+        """Return the first refusal for this feature across all engines at startup."""
+        return self._weight_syncs_unavailable.get(feature)
+
     def _refuse_what_an_engine_cannot_take(self, cmd: str, in_session: bool) -> None:
         """Refuse a reload some engine's runners cannot take, before any
         engine runs it: each engine refuses only what its own cannot, so under
@@ -2650,7 +2654,7 @@ class CoreManager:
         Not a weight stream: its trainer is already broadcasting, so each
         engine takes it in and refuses it there.
         """
-        reason = self._weight_syncs_unavailable.get(WEIGHT_RELOAD_FEATURE)
+        reason = self.runner_refusal(WEIGHT_RELOAD_FEATURE)
         if cmd == RECEIVE_WEIGHTS_RDMA_CMD or reason is None:
             return
         if in_session:
@@ -2705,6 +2709,14 @@ class CoreManager:
             return [range(1), range(1, engine_count)]
         return [range(engine_count)]
 
+    def _stop_failed_pipeline_wake(self) -> None:
+        """A stage may be waiting in a vote that its peers will never enter."""
+        self._engine_failed.set()
+        try:
+            self.close()
+        except Exception:
+            logger.exception(f"{self.label}: pipeline shutdown failed")
+
     def _broadcast_and_wait(
         self, cmd: str, timeout: float, _ranks: list[int] | None = None, **kwargs
     ):
@@ -2718,7 +2730,22 @@ class CoreManager:
         timeout = checked_timeout(timeout)
         request_id = uuid.uuid4().hex
         deadline = time.monotonic() + timeout
-        worker_deadline = time.time() + engine_budget(timeout)
+        pp_wake = cmd == "resume_memory" and self.pp_size > 1
+        if pp_wake:
+            if self._engine_failed.is_set():
+                raise RuntimeError(f"{self.label}: pipeline failed; restart the engine")
+            # An unsolicited wake must not pull a stage into the world vote
+            # while the head is waiting for that stage to receive a batch.
+            stages = self._broadcast_and_wait("is_sleeping", timeout)
+            if not stages[0]["result"]:
+                if any(stage["result"] for stage in stages):
+                    raise RuntimeError("PP head is awake but a later stage is asleep")
+                return [{"cmd": cmd, "result": True} for _ in stages]
+            kwargs["pp_wake"] = True
+            timeout = max(0.0, deadline - time.monotonic())
+        # Once a PP wake is sent, each stage must enqueue the same vote.
+        # A late stage still gets the shared duration. The caller keeps its deadline.
+        worker_deadline = None if pp_wake else time.time() + engine_budget(timeout)
         by_dp_rank: dict[int, object] = {}
         sent: list[int] = []
         unsent: list[int] = []
@@ -2741,13 +2768,28 @@ class CoreManager:
                         deadline=worker_deadline,
                         **kwargs,
                     )
-                except Exception:
-                    # The engines before the failed send already hold this update.
-                    if cmd in WEIGHT_UPDATE_UTILITY_CMDS:
+                except BaseException as exc:
+                    if pp_wake:
+                        logger.exception(
+                            f"{self.label}: pipeline wake dispatch failed. "
+                            "Restart the engine."
+                        )
+                        self._stop_failed_pipeline_wake()
+                    elif (
+                        isinstance(exc, Exception) and cmd in WEIGHT_UPDATE_UTILITY_CMDS
+                    ):
+                        # The engines before the failed send already hold this update.
                         self._discard_failed_weight_sync(cmd)
                     raise
                 sent.extend(ranks)
                 while not by_dp_rank.keys() >= set(sent):
+                    if cmd == "resume_memory" and self._engine_failed.is_set():
+                        if pp_wake:
+                            self._stop_failed_pipeline_wake()
+                        raise RuntimeError(
+                            f"{self.label}: a worker stopped during memory wake; "
+                            "restart the engine"
+                        )
                     remaining = deadline - time.monotonic()
                     # Past the deadline a reply already queued is still taken;
                     # only an empty queue is a timeout (as in collective_rpc).
@@ -2798,6 +2840,15 @@ class CoreManager:
                 f"of {len(responses)} engine(s): "
                 # What several engines say alike is said once.
                 + "; ".join(dict.fromkeys(str(r["error"]) for r in failed))
+            )
+        if pp_wake:
+            # A late worker reply can still fail one stage after the vote.
+            # Let the head schedule only after all stages have answered.
+            self._broadcast_and_wait(
+                "finish_pp_wake",
+                max(0.0, deadline - time.monotonic()),
+                _ranks=[0],
+                wake_id=request_id,
             )
         if completes_weight_sync(cmd, kwargs):
             try:
