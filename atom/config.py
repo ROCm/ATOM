@@ -42,8 +42,11 @@ from atom.quant_spec import (
     LayerQuantConfig,
     get_quant_parser,
 )
+from atom.spec_decode.dflash2_contract import DRAFT_ARCHITECTURE as DFLASH2_ARCHITECTURE
 from atom.spec_decode.dflash2_contract import (
-    validate_dflash2_admission as _validate_dflash2_admission,
+    DFlash2Geometry,
+    draft_modality_flags,
+    validate_dflash2_admission,
 )
 from atom.utils import envs, get_hf_text_config
 from atom.utils.distributed.utils import stateless_init_torch_distributed_process_group
@@ -800,7 +803,7 @@ _CONFIG_REGISTRY: dict[str, str] = {
 # model_types that exist only as speculative-draft checkpoints. transformers
 # has no config class for them, so AutoConfig.from_pretrained raises; load them
 # as a bare PretrainedConfig instead (see get_hf_config).
-_PLAIN_CONFIG_MODEL_TYPES: frozenset[str] = frozenset({"k3_dspark", "dflash2"})
+_PLAIN_CONFIG_MODEL_TYPES: frozenset[str] = frozenset({"k3_dspark"})
 
 # a checkpoint architecture that is another's model under a new name: loaded
 # as that one (``get_hf_config``), so every table keyed by architecture holds
@@ -1402,7 +1405,6 @@ _STANDALONE_DSPARK_ARCHS: frozenset[str] = frozenset(
         "DFlash2DraftModel",
     }
 )
-_DFLASH2_ARCH = "DFlash2DraftModel"
 # Where the standalone drafts name each field ATOM reads, in lookup order:
 # Kimi-K3's top-level names, then MiniMax-M3.1's `dspark_*` names and its DFlash
 # geometry under `dflash_config`. A dotted alias reads into that sub-config.
@@ -1431,6 +1433,12 @@ def resolve_block_drafter_profile(speculative_config: Any):
 def spec_uses_block_drafter(speculative_config: Any) -> bool:
     """Whether the configured speculative drafter uses the block ABI."""
     return resolve_block_drafter_profile(speculative_config) is not None
+
+
+def spec_uses_dflash2(speculative_config: Any) -> bool:
+    """Whether the configured speculative drafter is DFlash2."""
+    profile = resolve_block_drafter_profile(speculative_config)
+    return profile is not None and profile.lossless_flavor == "dflash2"
 
 
 def _standalone_dspark_field(hf_config: PretrainedConfig, field: str):
@@ -1624,6 +1632,9 @@ class SpeculativeConfig:
     # attention, the calibration identity, the compile hash) reads this one.
     draft_kv_dtype: str | None = field(default=None, init=False)
     block_drafter_profile: Any = field(default=None, init=False)
+    # The draft checkpoint is multimodal: its text sub-config is what
+    # `draft_model_hf_config` holds.
+    draft_is_multimodal: bool = field(default=False, init=False)
 
     # model_type → mtp_model_type mapping
     _MTP_TYPE_MAP: ClassVar[dict[str, str]] = {
@@ -1691,44 +1702,11 @@ class SpeculativeConfig:
         return bool(getattr(cfg, "dspark_with_draft", False))
 
     def use_block_drafter_with_draft(self) -> bool:
-        return self.use_dspark_with_draft() or (
-            self.block_drafter_profile is not None
-            and self.block_drafter_profile.lossless_flavor == "dflash2"
-        )
+        return self.use_dspark_with_draft() or spec_uses_dflash2(self)
 
     def standalone_checkpoint(self) -> bool:
         """Whether the draft's weights live in a checkpoint of their own."""
         return self.method == "eagle3" or self.use_block_drafter_with_draft()
-
-    @staticmethod
-    def validate_dflash_admission(
-        draft,
-        target,
-        num_speculative_tokens,
-        *,
-        pipeline_parallel_size=1,
-        prefill_context_parallel_size=1,
-        enable_mixed_prefill_decode=False,
-        tensor_parallel_size=None,
-        enable_expert_parallel=None,
-        decode_context_parallel_size=None,
-        enable_tbo=False,
-        kv_transfer_config=None,
-    ) -> None:
-        """Validate native DFlash2 before weights, graphs, or caches are built."""
-        _validate_dflash2_admission(
-            draft,
-            target,
-            num_speculative_tokens,
-            pipeline_parallel_size=pipeline_parallel_size,
-            prefill_context_parallel_size=prefill_context_parallel_size,
-            enable_mixed_prefill_decode=enable_mixed_prefill_decode,
-            tensor_parallel_size=tensor_parallel_size,
-            enable_expert_parallel=enable_expert_parallel,
-            decode_context_parallel_size=decode_context_parallel_size,
-            enable_tbo=enable_tbo,
-            kv_transfer_config=kv_transfer_config,
-        )
 
     def synthetic_forces_greedy(self) -> bool:
         """Whether forced acceptance admits every request greedy (`LLMEngine`).
@@ -1811,6 +1789,7 @@ class SpeculativeConfig:
         if hasattr(self.draft_model_hf_config, "text_config"):
             root = self.draft_model_hf_config
             self.draft_model_hf_config = root.text_config
+            self.draft_is_multimodal = root.text_config is not root
             # A multimodal draft (MiniMax-M3.1 DSpark) records its quantization
             # on the root only; the text config is what the draft reads.
             root_qc = getattr(root, "quantization_config", None)
@@ -1822,16 +1801,16 @@ class SpeculativeConfig:
         architectures = tuple(
             getattr(self.draft_model_hf_config, "architectures", ()) or ()
         )
-        is_dflash2 = architectures == (_DFLASH2_ARCH,)
+        is_dflash2 = architectures == (DFLASH2_ARCHITECTURE,)
         if is_dflash2 and self.method != "dflash":
             raise ValueError(
-                f"draft architecture {_DFLASH2_ARCH} requires public method "
+                f"draft architecture {DFLASH2_ARCHITECTURE} requires public method "
                 f"dflash, got method {self.method!r}."
             )
         if self.method == "dflash" and not is_dflash2:
             raise ValueError(
                 "--method dflash requires draft architecture "
-                f"{_DFLASH2_ARCH}, got {architectures}."
+                f"{DFLASH2_ARCHITECTURE}, got {architectures}."
             )
         from atom.spec_decode.block_drafter import (
             DFLASH2_BLOCK_DRAFTER,
@@ -1868,7 +1847,7 @@ class SpeculativeConfig:
     ) -> None:
         # Eagle3 architecture mapping (architecture-level, not model_type)
         arch = (getattr(hf_config, "architectures", None) or [""])[0]
-        if arch == _DFLASH2_ARCH:
+        if arch == DFLASH2_ARCHITECTURE:
             _normalize_dflash2_config(hf_config)
             return
         # The Kimi-K3 DSpark GQA draft (a SpecForge DFlash checkpoint).
@@ -3848,20 +3827,11 @@ class Config:
 
         if self.speculative_config is not None:
             block_profile = self.speculative_config.block_drafter_profile
-            if block_profile is not None and block_profile.lossless_flavor == "dflash2":
-                self.speculative_config.validate_dflash_admission(
-                    self.speculative_config.draft_model_hf_config,
-                    self.hf_config,
-                    self.speculative_config.num_speculative_tokens,
-                    pipeline_parallel_size=self.pipeline_parallel_size,
-                    prefill_context_parallel_size=self.prefill_context_parallel_size,
-                    enable_mixed_prefill_decode=self.enable_mixed_prefill_decode,
-                    tensor_parallel_size=self.tensor_parallel_size,
-                    enable_expert_parallel=self.enable_expert_parallel,
-                    decode_context_parallel_size=self.decode_context_parallel_size,
-                    enable_tbo=self.enable_tbo or self.enable_tbo_decode,
-                    kv_transfer_config=self.kv_transfer_config,
-                )
+            dflash2_geometry = (
+                self._dflash2_admission()
+                if spec_uses_dflash2(self.speculative_config)
+                else None
+            )
             num_spec = self.speculative_config.num_speculative_tokens
             is_block = block_profile is not None
             draft_cfg = self.speculative_config.draft_model_hf_config
@@ -3877,16 +3847,11 @@ class Config:
                 # (inline V4, standalone K3 / Qwen3 / ...) share this path with
                 # no per-model constants.
                 train_block = getattr(draft_cfg, "dspark_block_size", None)
-                if block_profile.lossless_flavor == "dflash2":
-                    from atom.spec_decode.dflash2_contract import (
-                        dflash2_max_proposals,
-                        resolve_dflash2_profile,
-                    )
+                if dflash2_geometry is not None:
+                    from atom.spec_decode.dflash2_contract import dflash2_max_proposals
 
-                    train_block = int(draft_cfg.dflash_config["block_size"]) - 1
-                    max_spec = dflash2_max_proposals(
-                        resolve_dflash2_profile(draft_cfg, self.hf_config)
-                    )
+                    train_block = dflash2_geometry.block_size - 1
+                    max_spec = dflash2_max_proposals(dflash2_geometry.profile)
                 elif self.speculative_config.use_block_drafter_with_draft():
                     # Standalone draft: attends a paged sibling KV holding the
                     # full context, so the hard ceiling is a block cap the
@@ -4436,6 +4401,27 @@ class Config:
                 "(prefill only), or drop speculative decode."
             )
 
+    def _dflash2_admission(self) -> DFlash2Geometry:
+        """The DFlash2 pair's geometry, validated before weights, graphs or
+        caches are built: the plugin's admission on this deployment."""
+        spec = self.speculative_config
+        return validate_dflash2_admission(
+            spec.draft_model_hf_config,
+            self.hf_config,
+            spec.num_speculative_tokens,
+            pipeline_parallel_size=self.pipeline_parallel_size,
+            prefill_context_parallel_size=self.prefill_context_parallel_size,
+            enable_mixed_prefill_decode=self.enable_mixed_prefill_decode,
+            tensor_parallel_size=self.tensor_parallel_size,
+            enable_expert_parallel=self.enable_expert_parallel,
+            decode_context_parallel_size=self.decode_context_parallel_size,
+            enable_tbo=self.enable_tbo or self.enable_tbo_decode,
+            kv_transfer_config=self.kv_transfer_config,
+            **draft_modality_flags(
+                spec.draft_model_hf_config, is_multimodal=spec.draft_is_multimodal
+            ),
+        )
+
     def _check_pp_support(self) -> None:
         """Refuse what PP does not wire yet: TBO, P/D consumers, and speculation
         an architecture does not declare in ``pp_speculative_methods`` (a P/D
@@ -4465,8 +4451,7 @@ class Config:
         # draft layer's KV.
         if self.speculative_config is None or role == "kv_producer":
             return
-        profile = resolve_block_drafter_profile(self.speculative_config)
-        if profile is not None and profile.lossless_flavor == "dflash2":
+        if spec_uses_dflash2(self.speculative_config):
             # The shared DFlash2 admission contract below owns this refusal.
             return
         from atom.models.registry import pp_speculative_method, serves_pp_speculation

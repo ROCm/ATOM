@@ -30,6 +30,7 @@ from atom.models.deepseek_v4_dspark import (
     _dspark_block_sparse_attention,
     _dspark_block_topk_idxs,
 )
+from atom.spec_decode.dflash2_contract import validate_dflash2_admission
 from atom.spec_decode.draft_kv import draft_kv_builder
 from atom.utils import CpuGpuBuffer
 from atom.utils.block_tables import block_table_state
@@ -248,7 +249,7 @@ def test_speculative_config_preserves_native_dflash2_without_dspark_rewrite():
         "selector_top_k": 16,
     }
     hf = types.SimpleNamespace(
-        model_type="dflash2",
+        model_type="qwen3",
         architectures=["DFlash2DraftModel"],
         dflash_config=dflash.copy(),
     )
@@ -277,7 +278,7 @@ def test_speculative_config_preserves_native_dflash2_without_dspark_rewrite():
 )
 def test_dflash2_architecture_and_public_method_must_match(method, architecture):
     hf = types.SimpleNamespace(
-        model_type="dflash2",
+        model_type="qwen3",
         architectures=[architecture],
         dflash_config={
             "block_size": 8,
@@ -349,7 +350,7 @@ def test_dflash2_parallel_runtime_restrictions_fail_fast(change, message):
     }
     runtime.update(change)
     with pytest.raises(ValueError, match=message):
-        SpeculativeConfig.validate_dflash_admission(draft, target, 7, **runtime)
+        validate_dflash2_admission(draft, target, 7, **runtime)
 
 
 def test_speculative_config_mtp_not_misrouted_to_dspark():

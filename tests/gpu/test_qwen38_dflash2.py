@@ -116,6 +116,7 @@ def test_public_qwen38_nested_target_config_uses_text_config():
         hidden_size=5120,
         vocab_size=248320,
         num_hidden_layers=64,
+        num_attention_heads=24,
     )
 
     class _PublicQwen38Config:
