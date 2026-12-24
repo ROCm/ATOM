@@ -366,9 +366,7 @@ def test_finish_prefill_hands_every_layer_the_steps_route(
     b.device = "cpu"
     b._kda_off_main = off_main
     b._has_state_fork = False
-    meta = SimpleNamespace(
-        non_spec_query_start_loc=torch.tensor([0, 44]), has_state_fork=False
-    )
+    meta = SimpleNamespace(non_spec_query_start_loc=torch.tensor([0, 44]))
     b.prepare_gdn_metadata = lambda *a, **kw: meta
     monkeypatch.setattr(K3.AiterMLAMetadataBuilder, "finish_prefill", lambda *a: None)
     attn = SimpleNamespace()

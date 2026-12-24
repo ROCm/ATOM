@@ -530,7 +530,6 @@ def test_the_split_leaves_what_the_heads_leave(case, monkeypatch, k3, cpu_writer
             non_spec_state_indices_tensor=torch.tensor(slots, dtype=torch.int32),
             non_spec_query_start_loc=cu.to(torch.int32),
             has_initial_state=has,
-            has_state_fork=False,
             ssm_checkpoints=ckpt,
             ssm_conv_state_len=3,
         )
@@ -612,7 +611,6 @@ def test_the_paged_route_leaves_what_mains_leaves(ends, monkeypatch, k3, cpu_wri
             non_spec_state_indices_in_tensor=None,
             non_spec_query_start_loc=torch.tensor([0, 5, T], dtype=torch.int32),
             has_initial_state=has,
-            has_state_fork=False,
             ssm_checkpoints=ckpt,
             ssm_conv_state_len=3,
         )
