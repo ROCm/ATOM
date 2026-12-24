@@ -35,6 +35,11 @@ QSA_SIDE_PLANES = (
     "rope_positions",
     "index_compressed_scale",
 )
+# The GDN recurrent state dtypes a Qwen3.8 engine stores, by the served
+# `mamba_ssm_dtype` (the checkpoint's, or an `--hf-overrides` one). The one
+# table: `Qwen4ExpMetadataBuilder._state_dtypes` allocates the state pool from
+# it, and Qwen3.8 Mono's refusal and geometry read it.
+GDN_STATE_DTYPES = {"float32": torch.float32, "bfloat16": torch.bfloat16}
 
 
 def normalize_qsa_cache_formats(atom_config) -> tuple[str, str]:

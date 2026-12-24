@@ -1185,10 +1185,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # "auto" | "serial" | "ut" | "mm".  Resolved once per record pool
     # (`resolve_replayssm_route`): in native ATOM, "auto" takes the gfx950
-    # matrix-product verify ("mm") on its measured shape (Qwen3.8 TP1: GDN,
-    # 48 v-heads per rank, K = V = 128, 4-token window, fp32 checkpoint, BF16
-    # records, 16-record ring); the SGLang plugin takes "mm" only when set to
-    # "mm".  Elsewhere "auto" picks per step, the UT transform at windows >= 12
+    # matrix-product verify ("mm") on its measured shape (GDN, 48 v-heads per
+    # rank, K = V = 128, 4-token window, fp32 or BF16 checkpoint, BF16 records,
+    # 16-record ring): MTP 3 at TP1 on Qwen3.8-Flash-Next (fp32 state, or BF16
+    # by --hf-overrides) and on the Qwen3.5 / 3.6 / 3.8-27B models (BF16 state);
+    # the SGLang plugin takes "mm" only when set to "mm".  Elsewhere "auto" picks per step, the UT transform at windows >= 12
     # tokens (where it beats the serial kernel on gfx950) and serial below.
     "ATOM_REPLAYSSM_ROUTE": lambda: os.getenv("ATOM_REPLAYSSM_ROUTE", "auto").lower(),
     # Set to 1 to run the SGLang plugin's GDN verify under ReplaySSM (MTP
