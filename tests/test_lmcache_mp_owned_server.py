@@ -96,6 +96,42 @@ def test_unset_or_false_starts_nothing(fake_bin):
     assert start_owned_server({"kv_connector": "moriio", "kv_role": "kv_producer"}) is None
 
 
+def test_single_quoted_configs_parse_like_config(fake_bin):
+    # Config falls back to ast.literal_eval; offload-off configs written as a
+    # Python dict must not break engine start.
+    assert start_owned_server("{'kv_connector': 'moriio', 'kv_role': 'kv_producer'}") is None
+    assert start_owned_server("{'kv_connector': 'lmcache_mp', 'kv_role': 'offload'}") is None
+    assert start_owned_server("not a dict at all") is None
+    port = _free_port()
+    server = start_owned_server(repr(_cfg(fake_bin, port, True)))
+    try:
+        assert server is not None and _alive(server.pid)
+    finally:
+        server.stop()
+
+
+def test_popen_failure_closes_the_log(fake_bin, tmp_path, monkeypatch):
+    import atom.kv_transfer.offload.mp.owned_server as mod
+
+    opened = []
+    real_open = open
+
+    def spy_open(*a, **k):
+        f = real_open(*a, **k)
+        opened.append(f)
+        return f
+
+    def boom(*a, **k):
+        raise OSError("no exec")
+
+    monkeypatch.setattr(mod, "open", spy_open, raising=False)
+    monkeypatch.setattr(mod.subprocess, "Popen", boom)
+    with pytest.raises(OSError, match="no exec"):
+        start_owned_server(_cfg(fake_bin, _free_port(), True,
+                                **{"lmcache.mp.owned_server_log": str(tmp_path / "l.log")}))
+    assert opened and all(f.closed for f in opened)
+
+
 @pytest.mark.parametrize("as_json", [False, True])
 @pytest.mark.parametrize("multi", [False, True])
 def test_starts_listens_and_stops(fake_bin, tmp_path, as_json, multi):

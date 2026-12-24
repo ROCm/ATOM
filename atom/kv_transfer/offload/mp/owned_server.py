@@ -32,6 +32,7 @@ restarted engine starts with an empty tier.
 
 from __future__ import annotations
 
+import ast
 import atexit
 import ctypes
 import json
@@ -59,7 +60,17 @@ def _lmcache_mp_extras(kv_transfer_config: Any) -> Mapping[str, Any] | None:
     """The `lmcache_mp` connector's extras, alone or as a `multi` sub."""
     kv = kv_transfer_config
     if isinstance(kv, str):
-        kv = json.loads(kv) if kv.strip() else {}
+        # Called for every engine: a config without lmcache_mp (or one only
+        # Config's own JSON-then-literal_eval parse accepts) is not ours.
+        if "lmcache_mp" not in kv:
+            return None
+        try:
+            kv = json.loads(kv)
+        except json.JSONDecodeError:
+            try:
+                kv = ast.literal_eval(kv)
+            except (ValueError, SyntaxError):
+                return None
     if not isinstance(kv, Mapping) or not kv:
         return None
     subs = kv.get("connectors") or [kv]
@@ -112,15 +123,18 @@ def _listening(host: str, port: int) -> bool:
 
 
 def _die_with(parent: int):
+    # Resolved here, in the parent: the child between fork and exec only calls.
+    prctl = ctypes.CDLL(None, use_errno=True).prctl
+    getppid, exit_now, sigkill = os.getppid, os._exit, int(signal.SIGKILL)
+
     def preexec() -> None:
         # Runs in the child between fork and exec: SIGKILL it when the thread
         # that forked it dies, however that happens.
-        libc = ctypes.CDLL(None, use_errno=True)
-        libc.prctl(_PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0)
+        prctl(_PR_SET_PDEATHSIG, sigkill, 0, 0, 0)
         # The parent may already be gone (the signal would never come). Not
         # `getppid() == 1`: the engine itself is PID 1 in a bare container.
-        if os.getppid() != parent:
-            os._exit(1)
+        if getppid() != parent:
+            exit_now(1)
 
     return preexec
 
@@ -189,17 +203,26 @@ def start_owned_server(kv_transfer_config: Any) -> OwnedLMCacheServer | None:
     log = open(log_path, "ab", buffering=0) if log_path else None  # noqa: SIM115
     timeout = float(extra.get("lmcache.mp.owned_server_timeout", 300.0))
     logger.info("starting owned LMCache MP server: %s", shlex.join(cmd))
-    proc = subprocess.Popen(
-        cmd,
-        stdin=subprocess.DEVNULL,
-        stdout=log,
-        stderr=subprocess.STDOUT if log is not None else None,
-        preexec_fn=_die_with(os.getpid()),
-    )
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=subprocess.STDOUT if log is not None else None,
+            preexec_fn=_die_with(os.getpid()),
+        )
+    except BaseException:
+        if log is not None:
+            log.close()
+        raise
     server = OwnedLMCacheServer(proc, host, port, log)
     atexit.register(server.stop)
     deadline = time.monotonic() + timeout
-    while not _listening(host, port):
+    while True:
+        # A listener only counts while our child is alive: one that exited
+        # (e.g. port lost to another process) must not be taken for ours.
+        if proc.poll() is None and _listening(host, port) and proc.poll() is None:
+            break
         if proc.poll() is not None:
             server.stop()
             raise RuntimeError(

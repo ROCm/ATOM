@@ -176,6 +176,11 @@ class LLMEngine:
             self._structured_preflight.close()
         if hasattr(self, "core_mgr"):
             self.core_mgr.close()
+        # After the workers unregistered their KV pools from it.
+        server = getattr(self, "owned_lmcache_server", None)
+        if server is not None:
+            server.stop()
+            self.owned_lmcache_server = None
 
     def prepare_structured_request(self, params, kv_transfer=None, multimodal=False):
         if not is_structured(params):
