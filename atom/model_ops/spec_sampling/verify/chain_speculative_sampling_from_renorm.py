@@ -231,7 +231,9 @@ CHAIN_ARGS = (
 UNIT_PRIORITY = 1
 CHAIN_PRIORITY = 0
 #: Philox key words of the two uniforms a step: (the step, the purpose);
-#: the draft's noise is purpose 0, so no two consumers share a key.
+#: the draft's noise is purpose 0, and the race verify's accept coins and
+#: residual race are purposes 3 and 4 (`race_verify.ACCEPT_PURPOSE`,
+#: `race_verify.RESIDUAL_PURPOSE`), so no two consumers share a key.
 ACCEPT_TEST_PURPOSE = 1
 RESIDUAL_SAMPLE_PURPOSE = 2
 

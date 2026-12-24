@@ -63,10 +63,7 @@ from atom.model_ops.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
-from atom.model_ops.sparse_indexer_chunk import (
-    indexer_pd_consumer,
-    indexer_qsplit_world,
-)
+from atom.model_ops.sparse_indexer_chunk import indexer_qsplit_world
 from atom.model_ops.utils import atom_parameter
 from atom.model_ops.v4_kernels import sparse_attn_v4_paged_2src
 from atom.utils import envs, forward_context
@@ -112,6 +109,9 @@ def bind_prefill_indexer_tp(layers):
     config = get_current_atom_config()
     if tp.world_size != 4 or config.sequence_parallel_size != 1:
         return
+
+    from atom.kv_transfer.disaggregation.factory import is_pd_consumer
+
     world = indexer_qsplit_world(
         tp.world_size,
         physical_tp=torch.distributed.get_world_size(tp.device_group),
@@ -121,7 +121,7 @@ def bind_prefill_indexer_tp(layers):
         tbo=config.enable_tbo,
         pcp=config.prefill_context_parallel_size,
         dcp=config.decode_context_parallel_size,
-        kv_consumer=indexer_pd_consumer(config.kv_transfer_config),
+        kv_consumer=is_pd_consumer(config.kv_transfer_config),
     )
     if world == 1:
         return
@@ -852,8 +852,9 @@ class Attention(nn.Module):
         if not step.requests:
             self._zero_mxfp8(out, out_scale)
             return
-        # ASM rotates Q. Write Decode's KV into the ring now, or stage
-        # Prefill's KV until attention has consumed the previous window.
+        # ASM rotates Q. Write Decode's KV into the ring now. A prefill either
+        # snapshots the window and commits its rows here (the fused producer)
+        # or stages its KV until attention has consumed the previous window.
         kv, window_kv = cache.rope_quant_window(
             self.spec.layer_id, None, kv_normed, rope, step, a8w4=True
         )
@@ -935,6 +936,8 @@ class Attention(nn.Module):
         else:
             attend = packed_prefill if cache.packed else sparse_attn_v4_paged_2src
             attending = flat_query
+            if cache.packed:
+                kwargs["query_tile"] = step.query_tile
         if step.decode:
             cache.write_window(self.spec.layer_id, window_kv, step)
             if cache.packed and not a8w4:

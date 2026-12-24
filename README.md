@@ -197,6 +197,8 @@ python -m atom.benchmarks.benchmark_serving \
 
 #### Collect a Trace
 
+> On ROCm 10.3 the `rocm/atom-dev` images set `ROCPROFILER_REGISTER_ENABLED=0` for decode speed, under which a torch profiler trace has no GPU kernels. Start the server with `ROCPROFILER_REGISTER_ENABLED=1` to profile (see [Environment variables](docs/environment_variables.md)).
+
 Launch the server with `--torch-profiler-dir` and `--mark-trace`:
 
 ```bash

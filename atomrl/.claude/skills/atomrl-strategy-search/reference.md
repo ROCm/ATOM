@@ -10,7 +10,7 @@ against the code before relying on it after an upgrade.
 |---|---|---|
 | `algorithm.force_on_policy_ratio` | false | Old log-probs from the training forward, one forward less. Megatron native only; works with rollout IS (`token` / `sequence`, weights formed in the loss), refused with `rollout_is_batch_normalize`, rollout RS and `bypass_mode`. Use it only where the reference does |
 | `algorithm.grpo.kl_coeff`, `algorithm.kl_penalty` | 0, `kl` | KL to the initial model; `k3` is NeMo-RL's. Adds a reference forward per step |
-| `controller.ray.ref_in_actor` | false | Reference forward through the actors' own model with the initial weights swapped in, on the GPU; no reference workers |
+| `controller.ray.ref_in_actor` | false | Reference forward through the actors' own model with the initial weights swapped in, held on the GPU (or in pinned host memory with `policy.training.megatron_cfg.reference_weights_on_cpu`); no reference workers |
 | `algorithm.adv_estimator` | from `algorithm.name` | `grpo_leave_one_out` is NeMo-RL's GRPO advantage |
 | `policy.training.megatron_cfg.moe_permute_fusion` | false | Fused MoE permute / sort / unpermute (NeMo-RL's default); MoE training about 9% faster |
 | `megatron_cfg.{tensor,pipeline,context,expert}_model_parallel_size` | 1 | No VPP. A MoE with TP > 1 turns sequence parallel on. EP ranks are consecutive, so EP stays inside a node |
@@ -25,8 +25,11 @@ against the code before relying on it after an upgrade.
 
 No effect on this path: `num_ppo_epochs`, `num_mini_batches`, `balance_batch`,
 `train_micro_batch_size`, and `policy.max_token_len_per_gpu` for Megatron. A
-misspelled key under `engine_kwargs` is dropped silently. Not settable from YAML:
-`grad_reduce_in_fp32` (always true) and `overlap_grad_reduce`.
+misspelled key under `engine_kwargs` is dropped silently.
+
+For `megatron_native`, set `policy.training.megatron_cfg.grad_reduce_in_fp32`
+(default `true`) and `overlap_grad_reduce` (default `false`) in YAML.
+Only the native engine supports gradient reduction overlap.
 
 ## Reading A Step
 
@@ -144,8 +147,9 @@ term, truncating prompts or responses, changing the batch or the staleness,
 - Dense Qwen3-8B fits one GPU: TP2 + SP trains 2.4x slower than TP1 x DP (223 s
   against 93 s), TP2 x PP4 slower still (NeMo-RL's B3 / B4 layouts: about 2,700 and
   2,300 tokens/s/GPU against about 6,300, pre-alignment).
-- Cross-node fp32 gradient reduction does not overlap compute (about 3.8 s, 2% of
-  B1's step).
+- With the default settings, cross-node fp32 gradient reduction does not overlap
+  compute (about 3.8 s, 2% of B1's step). On `megatron_native`,
+  `overlap_grad_reduce: true` starts it during the last backward.
 
 ## Correctness Notes
 
