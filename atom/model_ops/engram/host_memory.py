@@ -14,10 +14,10 @@ a shard is always one allocation or one registration: HIP maps each
 registration to a device range of its own, and two of them, however close
 on the host, are not one range on the device.
 
-Every refused or failed HIP call clears HIP's last error (`_clear_hip_error`):
-HIP also leaves it as the runtime's sticky last error, which torch raises at
-its next kernel-launch check -- in the host-path fallback the refusal was
-meant to allow.
+Every refused or failed HIP call clears HIP's last error
+(`hip_runtime.clear_hip_last_error`): HIP also leaves the failure as the
+runtime's last error, which torch raises at its next kernel-launch check --
+in the host-path fallback the refusal was meant to allow.
 
 Ownership: each returned tensor's storage holds the lease on its memory, so
 the memory is released when the last tensor viewing it is collected -- never
@@ -51,7 +51,7 @@ import numpy as np
 import torch
 
 from atom.distributed.group_agreement import group_agree
-from atom.utils import envs
+from atom.utils import envs, hip_runtime
 
 logger = logging.getLogger("atom")
 
@@ -105,65 +105,11 @@ def _libc():
     return libc
 
 
-def _mapped_libraries(prefix: str) -> list[str]:
-    """Paths of the shared libraries named `prefix*` this process has loaded
-    (`/proc/self/maps`), in load order."""
-    paths: list[str] = []
-    try:
-        with open("/proc/self/maps") as maps:
-            for line in maps:
-                path = line.split(maxsplit=5)[-1].strip()
-                if os.path.basename(path).startswith(prefix) and path not in paths:
-                    paths.append(path)
-    except OSError:
-        pass
-    return paths
-
-
-@functools.cache
-def _hip_runtime():
-    """The HIP runtime this process already runs -- the `libamdhip64` torch
-    loaded (a ROCm wheel bundles its own, e.g. `torch/lib/libamdhip64.so.7`)
-    -- or None.
-
-    Not `CDLL("libamdhip64.so")`: that is the system's unversioned dev link,
-    which a wheel-only install lacks (the shard would quietly take the host
-    path) and which can name a second, different runtime
-    than torch's, with its own allocations and last error.
-    """
-    if not torch.version.hip:
-        return None
-    candidates = _mapped_libraries("libamdhip64.so")
-    torch_lib = os.path.join(os.path.dirname(torch.__file__), "lib")
-    try:
-        candidates += sorted(
-            os.path.join(torch_lib, n)
-            for n in os.listdir(torch_lib)
-            if n.startswith("libamdhip64.so")
-        )
-    except OSError:
-        pass
-    candidates.append("libamdhip64.so")
-    for path in candidates:
-        try:
-            hip = ctypes.CDLL(path)
-        except OSError:
-            continue
-        logger.info("engram: HIP runtime for page-locking: %s", path)
-        return hip
-    logger.warning(
-        "engram: no HIP runtime found (tried %s); a UVA shard is registered in "
-        "place instead of copied",
-        ", ".join(candidates),
-    )
-    return None
-
-
 @functools.cache
 def _host_get_device_pointer():
     """`hipHostGetDevicePointer` of the HIP runtime that page-locks
-    (`_hip_runtime`), resolved once; None without one."""
-    hip = _hip_runtime()
+    (`hip_runtime.hip_runtime`), resolved once; None without one."""
+    hip = hip_runtime.hip_runtime()
     fn = None if hip is None else getattr(hip, "hipHostGetDevicePointer", None)
     if fn is not None:
         fn.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_uint]
@@ -222,19 +168,6 @@ def shard_device_address(shard: torch.Tensor) -> int:
             f"[{run.base:#x}, {run.end:#x})"
         )
     return device_address(lo, shard.untyped_storage().data_ptr())
-
-
-def _clear_hip_error() -> None:
-    """Reset HIP's last error after a refused or failed call.
-
-    HIP reports the failure through the return code and also leaves it as the
-    runtime's last error, and torch raises that at its next kernel-launch
-    check: the host-path fallback would die there ("part or all of the
-    requested memory range is already mapped").
-    """
-    hip = _hip_runtime()
-    if hip is not None:
-        hip.hipGetLastError()
 
 
 # ROCr's agent queries (hsa.h, hsa_ext_amd.h)
@@ -332,7 +265,7 @@ def _device_lock():
 def _loaded_rocr():
     """The ROCr HIP already runs on, or None: never a second copy by name,
     which, not initialized, lists no agents (a wheel bundling its own ROCr)."""
-    mapped = _mapped_libraries("libhsa-runtime64.so")
+    mapped = hip_runtime.mapped_libraries("libhsa-runtime64.so")
     try:
         return ctypes.CDLL(mapped[0]) if mapped else None
     except OSError:
@@ -374,7 +307,7 @@ def _register_range(rt, ptr: int, nbytes: int):
     if device is not None:
         return True, lock, device
     if int(rt.cudaHostRegister(ptr, nbytes, 0)):
-        _clear_hip_error()
+        hip_runtime.clear_hip_last_error()
         return False, None, None
     return True, None, None
 
@@ -385,7 +318,7 @@ def _unregister_range(rt, ptr: int, lock) -> bool:
     if lock is not None:
         return lock.unlock(ptr)
     if int(rt.cudaHostUnregister(ptr) or 0):
-        _clear_hip_error()
+        hip_runtime.clear_hip_last_error()
         return False
     return True
 
@@ -427,7 +360,7 @@ class _HipHostAllocator:
             if was == 0:
                 self._prctl(_PR_SET_THP_DISABLE, 0, 0, 0, 0)
         if rc != 0 or not ptr.value:
-            _clear_hip_error()
+            hip_runtime.clear_hip_last_error()
             return None
         return ptr.value
 
@@ -435,14 +368,14 @@ class _HipHostAllocator:
         # Synchronizes the device first (an implicit hipDeviceSynchronize).
         rc = self._free(ptr)
         if rc != 0:
-            _clear_hip_error()
+            hip_runtime.clear_hip_last_error()
             logger.warning("engram: hipHostFree failed (%d)", rc)
 
 
 def _host_allocator():
     """The page-locked allocator a shard is copied into, or None when there is
     no HIP runtime to call."""
-    hip = _hip_runtime()
+    hip = hip_runtime.hip_runtime()
     if hip is None:
         return None
     try:

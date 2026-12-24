@@ -1003,11 +1003,11 @@ def _build_stream_chunk(request_output: RequestOutput, request_id: str) -> dict:
         "finish_reason": request_output.finish_reason,
         "finished_at": time.time(),
         "started_at": started_at,
-        "num_cached_tokens": getattr(request_output, "num_cached_tokens", 0),
+        "num_cached_tokens": request_output.num_cached_tokens,
     }
     if request_output.logprobs is not None:
         chunk_data["logprobs"] = request_output.logprobs
-    if getattr(request_output, "kv_transfer_params_output", None):
+    if request_output.kv_transfer_params_output:
         chunk_data["kv_transfer_params"] = request_output.kv_transfer_params_output
     return chunk_data
 
@@ -1453,12 +1453,9 @@ async def generate_async(
 
     def completion_callback(request_output: RequestOutput):
         nonlocal kv_transfer_output_meta_info, num_cached_tokens_seen
-        kv_transfer_output_meta_info = getattr(
-            request_output, "kv_transfer_params_output", None
-        )
-        _ct = getattr(request_output, "num_cached_tokens", 0)
-        if _ct:
-            num_cached_tokens_seen = _ct
+        kv_transfer_output_meta_info = request_output.kv_transfer_params_output
+        if request_output.num_cached_tokens:
+            num_cached_tokens_seen = request_output.num_cached_tokens
         now = time.time()
         call_soon_unless_closed(
             loop,
@@ -1643,10 +1640,13 @@ async def generate_async_multimodal(
     finish_reason: str | None = None
     seq = None
     kv_transfer_output_meta_info = None
+    num_cached_tokens_seen = 0
 
     def completion_callback(request_output: RequestOutput):
-        nonlocal kv_transfer_output_meta_info
+        nonlocal kv_transfer_output_meta_info, num_cached_tokens_seen
         kv_transfer_output_meta_info = request_output.kv_transfer_params_output
+        if request_output.num_cached_tokens:
+            num_cached_tokens_seen = request_output.num_cached_tokens
         now = time.time()
         call_soon_unless_closed(
             loop,
@@ -1718,6 +1718,7 @@ async def generate_async_multimodal(
         ),
         "num_tokens_output": len(all_token_ids),
         **timing.usage(time.time()),
+        "num_cached_tokens": num_cached_tokens_seen,
     }
     if kv_transfer_output_meta_info is not None:
         # Decode has no media: it seeds its prefix cache and positions with these.
@@ -1766,6 +1767,7 @@ async def generate_async_fanout(
     per_logprobs = [[] for _ in range(n)] if sampling_params.logprobs else None
     per_timing = [_TokenTiming(started_at) for _ in range(n)]
     per_finish_reason: list[str | None] = [None] * n
+    per_cached_tokens = [0] * n  # each sibling's latest non-zero count
     finished = [False] * n
 
     def make_callback(idx: int):
@@ -1781,6 +1783,7 @@ async def generate_async_fanout(
                         "logprobs": request_output.logprobs,
                         "finished": request_output.finished,
                         "finish_reason": request_output.finish_reason,
+                        "num_cached_tokens": request_output.num_cached_tokens,
                         "ts": now,
                     },
                 ),
@@ -1829,6 +1832,9 @@ async def generate_async_fanout(
                 per_tokens[idx].extend(tokens)
                 if per_logprobs is not None:
                     per_logprobs[idx].extend(item.get("logprobs") or [])
+            # Before the stop check: the output a stop string ends on counts too.
+            if item.get("num_cached_tokens"):
+                per_cached_tokens[idx] = item["num_cached_tokens"]
             finished_now = item.get("finished", False)
             reason = item.get("finish_reason")
             if reached_stop[idx] is not None and reached_stop[idx](
@@ -1869,6 +1875,7 @@ async def generate_async_fanout(
                 "num_tokens_input": num_tokens_input,
                 "num_tokens_output": len(per_tokens[i]),
                 **per_timing[i].usage(finished_at),
+                "num_cached_tokens": per_cached_tokens[i],
             }
         )
     if return_token_ids and seqs:
