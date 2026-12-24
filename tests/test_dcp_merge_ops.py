@@ -13,7 +13,8 @@ The two config-side pieces DCP query replication (QREP) rests on:
 The merge-path ops of ``atom/model_ops/dcp_ops.py``, the QREP row view
 (``ColumnParallelLinear.make_row_view``) and the gathered query-head width
 tables of ``atom/model_ops/attention_mla.py`` import Triton and AITER: they
-are checked in tests/gpu/test_dcp_merge_ops.py.
+are checked in tests/gpu/test_dcp_merge_ops.py. Only the arguments the LSE
+correction passes to its kernel are checked here, against stand-ins.
 """
 
 import ast
@@ -23,6 +24,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from aiter_stub import atom_without_aiter
 
 # atom.config and atom.distributed.dcp_utils both import cleanly without
 # triton/aiter, so the tests below run on the CPU gate.
@@ -967,3 +969,39 @@ def test_decode_is_persistent_requires_platform_support():
     assert not mla_dcp_decode_is_persistent(
         False, 8, False, sparse_metadata_rebuild=True
     )
+
+
+def test_cached_correction_launch_passes_the_constexpr_slots(monkeypatch):
+    """The launcher of a compiled kernel parses its constexpr arguments too
+    (Triton 3.6 raises without them), so a layer's cached launch passes the
+    full signature, as the first launch does."""
+    with atom_without_aiter() as load:
+        dcp_ops = load("atom.model_ops.dcp_ops")
+    params = list(inspect.signature(dcp_ops._correct_attn_cp_out_kernel).parameters)
+    launches = []
+
+    class _Launcher:
+        def __init__(self, name):
+            self.name = name
+
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                launches.append((self.name, grid, args, kwargs))
+                return _Launcher("cached")
+
+            return launch
+
+    monkeypatch.setattr(dcp_ops, "_correct_attn_cp_out_kernel", _Launcher("jit"))
+    ctx = dcp_ops.CPTritonContext()
+    for batch in (1, 3):
+        dcp_ops.correct_attn_out(
+            torch.zeros(batch, 16, 512), torch.zeros(2, batch, 16), 1, ctx=ctx
+        )
+
+    assert [(name, grid) for name, grid, _, _ in launches] == [
+        ("jit", (1, 16, 1)),
+        ("cached", (3, 16, 1)),
+    ]
+    assert params[-2:] == ["HEAD_DIM", "N_ROUNDED"]
+    for _, _, args, kwargs in launches:
+        assert not kwargs and len(args) == len(params) and args[-2:] == (512, 2)

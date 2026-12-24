@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use super::{
     session_affinity::SessionAffinityScope, AgenticConfig, AgenticCost, AgenticPolicy,
-    CacheAwareConfig, CacheAwarePolicy, DpStickyConfig, LeastLoadPolicy, LoadBalancingPolicy,
-    PowerOfTwoPolicy, PrefixHashConfig, PrefixHashPolicy, RandomPolicy, RoundRobinPolicy,
-    SessionAffinityPolicy,
+    CacheAwareConfig, CacheAwarePolicy, DpStickyConfig, DpStickyMigration, LeastLoadPolicy,
+    LoadBalancingPolicy, PowerOfTwoPolicy, PrefixHashConfig, PrefixHashPolicy, RandomPolicy,
+    RoundRobinPolicy, SessionAffinityPolicy,
 };
 use crate::config::{PolicyConfig, SessionSettings};
 
@@ -31,7 +31,7 @@ impl PolicyFactory {
                 request_token_equivalent,
                 rebalance_factor,
                 rebalance_slack,
-                migrate_gap,
+                ..
             } => {
                 let affinity = affinity.clone();
                 if scope == SessionAffinityScope::Prefill {
@@ -46,14 +46,14 @@ impl PolicyFactory {
                 }
                 // Migration is a decode/regular pool setting: an encode pool
                 // that inherits the main policy keeps its bindings.
-                let migrate_gap = match scope {
-                    SessionAffinityScope::Decode | SessionAffinityScope::Regular => *migrate_gap,
+                let migration = match scope {
+                    SessionAffinityScope::Decode | SessionAffinityScope::Regular => {
+                        config.dp_sticky_migration()
+                    }
                     _ => None,
                 };
                 Arc::new(SessionAffinityPolicy::dp_sticky_scoped(
-                    affinity,
-                    scope,
-                    migrate_gap,
+                    affinity, scope, migration,
                 ))
             }
             PolicyConfig::PowerOfTwo { .. } => Arc::new(PowerOfTwoPolicy::new()),
@@ -105,13 +105,13 @@ impl PolicyFactory {
     }
 
     /// Create a policy by name (for dynamic loading), a `dp_sticky` with its
-    /// own `affinity` table in the regular scope and `migrate_gap`: the main
-    /// policy's `dp_sticky` migrate_gap, None when the main policy is not
-    /// `dp_sticky`.
+    /// own `affinity` table in the regular scope and `migration`: the main
+    /// policy's `dp_sticky` migration, None when the main policy is not
+    /// `dp_sticky` or has no migrate gap.
     pub(crate) fn create_by_name(
         name: &str,
         affinity: &SessionSettings,
-        migrate_gap: Option<usize>,
+        migration: Option<DpStickyMigration>,
     ) -> Option<Arc<dyn LoadBalancingPolicy>> {
         match name.to_lowercase().as_str() {
             "random" => Some(Arc::new(RandomPolicy::new())),
@@ -119,7 +119,7 @@ impl PolicyFactory {
             "dp_sticky" | "dpsticky" => Some(Arc::new(SessionAffinityPolicy::dp_sticky_scoped(
                 affinity.clone(),
                 SessionAffinityScope::Regular,
-                migrate_gap,
+                migration,
             ))),
             "power_of_two" | "poweroftwo" => Some(Arc::new(PowerOfTwoPolicy::new())),
             "cache_aware" | "cacheaware" => Some(Arc::new(CacheAwarePolicy::new())),
@@ -166,6 +166,61 @@ mod tests {
         let prefill = scoped(&PolicyConfig::RoundRobin, SessionAffinityScope::Prefill);
         assert_eq!(prefill.name(), "round_robin");
         assert!(!prefill.needs_request_text());
+    }
+
+    /// A two-rank pool, and whether a session with a 3,000-token prompt on
+    /// rank 0 stays there while rank 0 carries 4 in-flight requests more than
+    /// rank 1.
+    async fn stays_four_above(policy: &Arc<dyn LoadBalancingPolicy>) -> bool {
+        use crate::core::{DPAwareWorkerBuilder, Worker};
+        let ranks: Vec<Arc<dyn Worker>> = (0..2)
+            .map(|rank| {
+                Arc::new(DPAwareWorkerBuilder::new("http://worker:8000", rank, 2).build())
+                    as Arc<dyn Worker>
+            })
+            .collect();
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-session-id", "session".parse().unwrap());
+        let prompt = vec![1u32; 3_000];
+        let info = crate::policies::SelectWorkerInfo {
+            headers: Some(&headers),
+            tokens: Some(&prompt),
+            ..Default::default()
+        };
+        assert_eq!(policy.select_worker(&ranks, &info).await, Some(0));
+        (0..4).for_each(|_| ranks[0].increment_load());
+        policy.select_worker(&ranks, &info).await == Some(0)
+    }
+
+    #[tokio::test]
+    async fn dp_sticky_takes_the_migrate_prefix_tokens_where_it_takes_the_gap() {
+        let affinity = SessionSettings::default();
+        let mut gap = PolicyConfig::dp_sticky();
+        if let PolicyConfig::DpSticky { migrate_gap, .. } = &mut gap {
+            *migrate_gap = Some(2);
+        }
+        let mut weighed = gap.clone();
+        if let PolicyConfig::DpSticky {
+            migrate_prefix_tokens,
+            ..
+        } = &mut weighed
+        {
+            *migrate_prefix_tokens = std::num::NonZeroU32::new(1_000);
+        }
+        // Four above is past the gap of 2 and within the 5 that 3,000 cached
+        // tokens make.
+        for scope in [SessionAffinityScope::Regular, SessionAffinityScope::Decode] {
+            let plain = PolicyFactory::create_from_config(&gap, &affinity, scope);
+            assert!(!stays_four_above(&plain).await, "{scope:?}");
+            let policy = PolicyFactory::create_from_config(&weighed, &affinity, scope);
+            assert!(stays_four_above(&policy).await, "{scope:?}");
+        }
+        let labelled = |config: &PolicyConfig| {
+            PolicyFactory::create_by_name("dp_sticky", &affinity, config.dp_sticky_migration())
+                .unwrap()
+        };
+        assert!(!stays_four_above(&labelled(&gap)).await);
+        assert!(stays_four_above(&labelled(&weighed)).await);
     }
 
     #[tokio::test]

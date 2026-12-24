@@ -464,7 +464,13 @@ def build_lmcache_config(
         ValueError: If the local-disk path, capacity, or CPU staging capacity
             is incomplete, or asynchronous loading, P2P or PD is requested.
     """
-    from lmcache.v1.config import LMCacheEngineConfig
+    from atom.kv_transfer.offload._lmcache_compat import import_inprocess
+
+    LMCacheEngineConfig = import_inprocess(
+        "lmcache.v1.config",
+        "lmcache.inprocess.v1.config",
+        "LMCacheEngineConfig",
+    )
 
     cfg = LMCacheEngineConfig.from_env()
     # Every shard needs the lookup's pins and LRU touches. Rank-0-only lookup
@@ -762,9 +768,14 @@ def build_lmcache_metadata(config, cfg, world_size: int, worker_id: int):
     are only used for key/shape bookkeeping (we override the byte layout in the
     codec), but we fill them faithfully from hf_config so logging/keys are sane.
     """
-    from lmcache.v1.metadata import LMCacheMetadata
-
+    from atom.kv_transfer.offload._lmcache_compat import import_inprocess
     from atom.models.utils import get_pp_indices
+
+    LMCacheMetadata = import_inprocess(
+        "lmcache.v1.metadata",
+        "lmcache.inprocess.v1.metadata",
+        "LMCacheMetadata",
+    )
 
     hf = config.hf_config
     total_layers = _strict_integer(

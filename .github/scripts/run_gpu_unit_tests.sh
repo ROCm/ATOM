@@ -27,6 +27,8 @@
 #   GPU_UNIT_TEST_REPORT_DIR  directory for the JUnit report (default: .)
 set -euo pipefail
 ulimit -c 0
+# The ROCm 10 image sets 0, under which torch.profiler records no GPU kernels.
+export ROCPROFILER_REGISTER_ENABLED=1
 
 REPORTS="${GPU_UNIT_TEST_REPORT_DIR:-.}"
 mkdir -p "${REPORTS}"

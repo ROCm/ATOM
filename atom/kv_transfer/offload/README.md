@@ -270,10 +270,17 @@ python -m atom.entrypoints.openai_server \
     "kv_connector_extra_config": {
       "lmcache.mp.host": "tcp://127.0.0.1",
       "lmcache.mp.port": 5555,
-      "lmcache.mp.tp_rank_collapse": true
+      "lmcache.mp.tp_rank_collapse": true,
+      "lmcache.mp.client_chunk_hashes": true
     }
   }'
 ```
+
+Set `"lmcache.mp.client_chunk_hashes": true` (default `false`) to hash each
+prompt once on the scheduler with `lmcache_chunk_hashes` and pass chunk hashes
+across lookups, lock releases, saves, and loads instead of token prefixes. This
+requires LMCache >= 0.5.9 (`ACCEPTS_CALLER_CHUNK_HASHES`) and starting the MP
+server with `--kv-event-log-size 0`.
 
 `tp_rank_collapse: auto` decides from the config alone, before any backend is
 built, and leaves every state-owning layout (`kimi_k3`, `qwen`, `dsv41`) one
