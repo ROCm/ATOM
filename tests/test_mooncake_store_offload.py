@@ -4866,7 +4866,6 @@ def test_in_place_load_unpacks_each_window_once(cluster, make_in_place_worker):
 def _side_stream(worker):
     """As `__init__` binds an instance that stages on side streams."""
     worker.STAGES_ON_FORWARD_STREAM = False
-    worker._fences_kv_loads = True
 
 
 def _dispatch_loads(worker, loads):

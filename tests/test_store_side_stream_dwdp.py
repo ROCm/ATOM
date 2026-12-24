@@ -166,7 +166,7 @@ def test_in_place_copies_stage_on_side_streams_only_on_a_dwdp_prefill(
         assert validated.seen == ([] if refused else [config])
         # A side-stream instance takes the step's load fence; others none.
         assert worker._fences_kv_loads is side
-        assert MooncakeStoreOffloadConnector._fences_kv_loads is False
+        assert MooncakeStoreOffloadConnector.STAGES_ON_FORWARD_STREAM is True
     finally:
         worker.close()
 

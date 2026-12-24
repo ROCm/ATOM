@@ -1560,9 +1560,9 @@ connector.
   finds it taken recomputes, and a save goes on without its sidecar.
 - **Failure.** A load whose wait raises reports `failed_loading` and its request
   recomputes (under vLLM with `kv_load_failure_policy` `recompute`; its default,
-  `fail`, ends the request with an error). An event that cannot be recorded fails everything it was for: the
-  step's dense loads and saves, each through its own path, or its state or DSV4
-  loads.
+  `fail`, ends the request with an error). An event that cannot be recorded
+  fails everything it was for: the step's dense loads and saves, each through
+  its own path, or its state or DSV4 loads.
 - **On the host.** Wherever a forward kernel may need every CU co-resident, the
   wait belongs on the host: a `wait_event` left pending on a side stream can
   deadlock with it. The in-process LMCache paths cannot rule such a kernel out,

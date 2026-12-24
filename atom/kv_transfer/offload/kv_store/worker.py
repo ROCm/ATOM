@@ -189,9 +189,6 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
     raise ``NotImplementedError``.
     """
 
-    # Loads unpack on the forward's stream, behind the forwards enqueued on it.
-    # An instance on side streams takes the step's fence (`__init__`).
-    _fences_kv_loads = False
     # How logs name the backend.
     LABEL = "KV store offload"
     # The backend's transfer pool (a `TransferSlotPool` naming the backend).
@@ -208,6 +205,15 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
     # (`_side_stream_copy`). Off unless a backend opts in.
     SIDE_STREAM_COPY_ALLOWED = False
 
+    @property
+    def _fences_kv_loads(self) -> bool:
+        """Loads that unpack on the forward's stream are ordered by it.
+
+        Off it they are handed the step's fence, which `_do_load_req` takes as
+        `producer_event` and every unpack waits for on the GPU.
+        """
+        return not self.STAGES_ON_FORWARD_STREAM
+
     def __init__(self, config: Any) -> None:
         super().__init__(config)
         kvc = getattr(config, "kv_transfer_config", {}) or {}
@@ -218,7 +224,6 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             # Bound once, before `register_kv_caches` reads it. Off the forward's
             # stream, an unpack waits on the step's fence (`_do_load_req`).
             self.STAGES_ON_FORWARD_STREAM = False
-            self._fences_kv_loads = True
         self.chunk_size = self._store_cfg.chunk_tokens
         self._client: KVStoreClient | None = None
         self._pool: TransferSlotPool | None = None
