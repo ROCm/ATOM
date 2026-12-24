@@ -1861,16 +1861,23 @@ class Scheduler:
         ones: a per-token term plus the context each new token attends."""
         return chunk * (self._balance_token_weight + start + chunk / 2)
 
-    def _prefill_room(self, batched_tokens: int, start: int, budget: int) -> int:
+    def _prefill_room(
+        self, batched_tokens: int, start: int, budget: int, *, whole: bool = False
+    ) -> int:
         """New tokens a seq whose chunk starts at `start` may still add this
         tick: the batch budget, and under cost balancing the cost left to the
         step's target (largest k with `_chunk_cost(start, k)` <= what is left),
         but never below the balancing floor of `_balance_min_tokens`.
 
+        `whole`: the seq prefills whole or not at all. Before any prefill has
+        spent the step's cost, the target does not hold it back: a soft target
+        below its size would otherwise keep it, and the queue behind it, from
+        ever running.
+
         `budget` replaces `max_num_batched_tokens` as the batch budget when
         decode-first reservation has held back the in-flight decodes' share."""
         cap_room = budget - batched_tokens
-        if self._tick_cost_limit == math.inf:
+        if self._tick_cost_limit == math.inf or (whole and self._tick_cost == 0):
             return max(cap_room, 0)
         left = self._tick_cost_limit - self._tick_cost
         room = 0
@@ -3559,7 +3566,7 @@ class Scheduler:
             # The decode reserve leaves a 1/8 prefill floor when pages fit;
             # insufficient decode page capacity instead sets the budget to zero.
             budget_remaining = self._prefill_room(
-                num_batched_tokens, start, prefill_budget
+                num_batched_tokens, start, prefill_budget, whole=atomic_prefill
             )
             # `start` comes from the hit `can_allocate` offered, before
             # `allocate` may disown the boundary. The worker fits

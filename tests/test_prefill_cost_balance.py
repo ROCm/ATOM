@@ -353,3 +353,29 @@ def test_costs_ride_the_delayer_reduce_on_a_stateless_gloo_group():
         prefill_budget=64,
     )
     assert plain.rank_prefill_costs == []
+
+
+@pytest.mark.parametrize(
+    "prompts",
+    [
+        (35, 31),  # an 8192 budget's 4400 and 4000 tokens, scaled to 64
+        (60,),  # one prompt well above the floor
+    ],
+)
+def test_a_whole_prompt_above_the_target_still_runs(monkeypatch, seq_factory, prompts):
+    """Prompts that prefill whole (atomic) beside a peer reporting only tiny
+    prefills: the cost target falls to the floor (32 of 64), under the head's
+    size. The step's first prefill still takes the head whole within the hard
+    budget, so it and the queue behind it run instead of waiting forever."""
+    sched = _sched(monkeypatch, min_tokens=32, dp_size=2)
+    sched.set_prefill_delayer(_Delayer(others=[0.5]))
+    seqs = [
+        seq_factory(list(range(1000 * i, 1000 * i + n)))
+        for i, n in enumerate(prompts, 1)
+    ]
+    monkeypatch.setattr(sched, "_requires_atomic_prefill", lambda seq: True)
+    for seq in seqs:
+        sched.add(seq)
+    batch, _ = sched.schedule()
+    assert batch.total_tokens_num == prompts[0] <= sched.max_num_batched_tokens
+    assert seqs[0].id in batch.req_ids
