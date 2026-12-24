@@ -35,6 +35,7 @@ from test_mooncake_store_offload import (  # noqa: F401  # fixtures
     aiter_arch,
     cluster,
 )
+from test_offload_load_fence import PendingForward
 from wait_helpers import WAIT_S, wait_until
 
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
@@ -736,7 +737,48 @@ def test_a_stalled_save_is_called_stalled_inside_the_stores_window(cluster):
         scheduler.close()
 
 
-def test_a_load_dispatched_a_window_ago_writes_nothing_into_its_slot(k3_worker):
+@pytest.fixture
+def forward_done(monkeypatch):
+    """The state loads of a test about something else find their fence done."""
+    done = SimpleNamespace(synchronize=lambda: None)
+    monkeypatch.setattr(k3_connector, "record_load_fence", lambda: done)
+
+
+@pytest.mark.parametrize("broken", [None, "record", "wait"])
+def test_a_state_load_waits_for_the_forwards_before_it(
+    cluster, k3_worker, monkeypatch, broken
+):
+    """The slot's previous owner may still have a forward running that writes it.
+    The KV leg unpacks on that forward's stream, so it records and waits on
+    nothing and lands meanwhile."""
+    worker, backend, _store = k3_worker()
+    load = _load_req("r1", hbm=0, lmc=2 * CHUNK, block_ids=list(range(4)))
+    _pushing_loader(cluster, worker, load)
+    assert worker._state_tier.codec.put(77, [3, 4])
+    gpu = PendingForward(monkeypatch)
+    gpu.fail_records = broken == "record"
+    gpu.fail_waits = broken == "wait"
+    metadata = _state_meta(time.monotonic(), loads=[("r1", 77, 1)])
+    metadata.add_request(load)
+    try:
+        worker.start_load_kv(metadata)
+        _wait_kv_terminal(worker, worker._load_terminal_pusher, load.load_operation)
+        wait_until(lambda: "wait" in gpu.log or broken == "record", "the fence wait")
+        if broken is None:
+            assert not backend.slots[1].any()
+            gpu.finish()
+        worker._state_tier.drain()
+        done, failed = _poll_until_reported(worker, load.load_operation)
+    finally:
+        gpu.finish()
+    assert load.load_operation in (failed if broken else done)
+    assert torch.equal(backend.slots[1, 0], backend.units[3]) is (broken is None)
+    assert len(gpu.events) == 1 and gpu.misuse == []
+
+
+def test_a_load_dispatched_a_window_ago_writes_nothing_into_its_slot(
+    k3_worker, forward_done
+):
     """The engine hands an aborted request's slot to another request once the
     window passes: a load that late neither gets nor writes, and fails."""
     worker, backend, store = k3_worker()
@@ -794,7 +836,7 @@ def test_the_tier_drives_the_codec_and_reports(k3_worker):
     tier.submit_store(op, [3, 4], SimpleNamespace(synchronize=lambda: None))
     tier.drain()
     assert tier.take_store_reports() == ({op}, set())
-    tier.submit_load("r1", 77, 1)
+    tier.submit_load("r1", 77, 1, SimpleNamespace(synchronize=int))
     tier.drain()
     assert tier.get_finished() == ({"r1"}, set())
     assert torch.equal(backend.slots[1, 0], backend.units[3])
@@ -885,7 +927,7 @@ def test_a_kv_only_load_terminal_is_pushed_to_the_pp_head(cluster, k3_worker):
 
 @pytest.mark.parametrize("state_ok", [True, False])
 def test_a_joint_loads_kv_terminal_waits_on_the_poll_for_its_state_leg(
-    cluster, k3_worker, state_ok
+    cluster, k3_worker, forward_done, state_ok
 ):
     worker, _backend, _store = k3_worker()
     load = _load_req("r1", hbm=0, lmc=2 * CHUNK, block_ids=list(range(4)))
@@ -921,7 +963,7 @@ def test_a_joint_loads_kv_terminal_waits_on_the_poll_for_its_state_leg(
 
 
 def test_a_park_waits_for_a_state_get_that_outlasts_its_window(
-    cluster, k3_worker, monkeypatch
+    cluster, k3_worker, forward_done, monkeypatch
 ):
     """A Store `get` can outlast the park window (a 60 s batch wait, a master
     call with no timeout) without being lost: the park keeps the KV leg until

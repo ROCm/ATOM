@@ -225,7 +225,7 @@ class RunnerRecapture:
                 try:
                     if blocked:
                         raise RuntimeError(blocked)
-                    if runner.h2d_owner._state in ("active", "failed"):
+                    if not runner.h2d_owner.can_begin:
                         raise RuntimeError(
                             f"H2D publication owner is in {runner.h2d_owner._state} "
                             "state; restart required"
@@ -283,7 +283,7 @@ class RunnerRecapture:
                 self.reset_failed_capture(runner, error_text)
         finally:
             runner._graphs_released_for_sleep = marker
-        h2d_poisoned = runner.h2d_owner._state in ("active", "failed")
+        h2d_poisoned = not runner.h2d_owner.can_begin
         if h2d_poisoned or agreement_broken:
             status = "wedged"
         elif error_text is None:

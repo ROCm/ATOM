@@ -164,6 +164,44 @@ def wait_save_fence(event) -> None:
     event.synchronize()
 
 
+# -- async load fence ---------------------------------------------------------
+#
+# A load off the forward's stream writes KV blocks or a state slot whose
+# previous owner may still have a forward running that writes them: with
+# deferred output a request that ended on EOS is freed while one more forward
+# of it runs. Parking the new owner does not cover that one. So the dispatching
+# thread records one event per step and leg (KV, state), behind every forward
+# enqueued so far (`record_load_fence`), and each load thread host-waits on it
+# (`wait_load_fence`) before it writes: `DenseOffloadConnector` (M3, Kimi-K3 and
+# Qwen inherit it) and `StateOffloadTier`. DSV4's loads do not wait yet. On the
+# host, never with a stream's `wait_event`: a wait pending on a side stream can
+# deadlock with a forward kernel that needs every CU co-resident.
+
+
+def record_load_fence() -> torch.cuda.Event | None:
+    """An event behind every forward enqueued so far, shared by a step's loads.
+
+    None when it cannot be recorded: each load then fails at its wait, on its
+    own thread, as any failed load does, and the step's saves still go out.
+    """
+    try:
+        return record_save_fence()
+    except Exception:
+        logger.exception("offload: load fence creation failed; the step's loads fail")
+        return None
+
+
+def wait_load_fence(event) -> None:
+    """Block the load thread until the forwards behind `event` have run.
+
+    Fails closed on ``None``: a load without its fence must fail rather than
+    write memory a forward may still write.
+    """
+    if event is None:
+        raise ValueError("a load was handed no forward fence")
+    wait_save_fence(event)
+
+
 class SaveLifecycle:
     """One save's source release and terminal report, each emitted once.
 
@@ -219,11 +257,16 @@ def build_offload_engine(
     ``EC_TD`` record with shape ``(1, nbytes)``, so allocation, eviction and
     cleanup agree on its record dimension. Request token coverage is separate.
     """
-    from lmcache.v1.cache_engine import LMCacheEngineBuilder
-
+    from atom.kv_transfer.offload._lmcache_compat import import_inprocess
     from atom.kv_transfer.offload.metadata import (
         ATOMRawBytesLMCacheMetadata,
         opaque_record_format,
+    )
+
+    LMCacheEngineBuilder = import_inprocess(
+        "lmcache.v1.cache_engine",
+        "lmcache.inprocess.v1.cache_engine",
+        "LMCacheEngineBuilder",
     )
 
     if cfg is None:

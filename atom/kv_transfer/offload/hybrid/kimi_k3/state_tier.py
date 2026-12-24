@@ -17,7 +17,11 @@ from concurrent.futures import ThreadPoolExecutor
 from time import monotonic
 from typing import Any
 
-from atom.kv_transfer.offload._offload_common import SaveLifecycle, wait_save_fence
+from atom.kv_transfer.offload._offload_common import (
+    SaveLifecycle,
+    wait_load_fence,
+    wait_save_fence,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +69,10 @@ class StateOffloadTier:
         #      and saves zero HBM.
         # Do not read this as an HBM lever; it is a lane-serialisation switch.
         self._staging_budget = threading.BoundedSemaphore(max(1, int(staging_lanes)))
+        # The one load thread's fence waits (`_lane_clock`), under `_lock`:
+        # the seconds of those over, and when the one in progress began.
+        self._fence_waited_s = 0.0
+        self._fence_since: float | None = None
         # Loads submitted and not yet reported by `get_finished`.
         self._loads_unreported: set[str] = set()
         self._lock = threading.Lock()
@@ -136,9 +144,13 @@ class StateOffloadTier:
             )
         )
 
-    def submit_load(self, req_id: str, h: int, slot: int, deadline=None) -> None:
+    def submit_load(
+        self, req_id: str, h: int, slot: int, forward_fence, deadline=None
+    ) -> None:
         """Fetch `h` into pool slot `slot` for the parked request `req_id`.
 
+        `forward_fence` is behind every forward enqueued before this load; the
+        load waits on it, as the slot's previous owner may still have one running.
         Its own lane, so a load is never behind a backlog of stores. What the
         two lanes still share is the staging-memory budget; see `__init__`.
         `_do_load` warns when that remaining wait crosses `_LOAD_WAIT_WARN_MS`.
@@ -149,13 +161,38 @@ class StateOffloadTier:
             self._loads_unreported.add(req_id)
         try:
             future = self._load_executor.submit(
-                self._do_load, req_id, h, slot, monotonic(), deadline
+                self._do_load,
+                req_id,
+                h,
+                slot,
+                forward_fence,
+                self._lane_clock(),
+                deadline,
             )
         except BaseException:
             with self._lock:
                 self._loads_unreported.discard(req_id)
             raise
         self._register(future)
+
+    def _lane_clock(self) -> float:
+        """Monotonic time that stands still while the load thread waits on a
+        fence: a load's lane wait counts neither its own fence nor those of the
+        loads ahead of it."""
+        with self._lock:
+            now = monotonic() if self._fence_since is None else self._fence_since
+            return now - self._fence_waited_s
+
+    def _wait_forward_fence(self, forward_fence) -> None:
+        """`wait_load_fence` on the load thread, off the lane clock."""
+        with self._lock:
+            since = self._fence_since = monotonic()
+        try:
+            wait_load_fence(forward_fence)
+        finally:
+            with self._lock:
+                self._fence_waited_s += monotonic() - since
+                self._fence_since = None
 
     def loads_unreported(self) -> set[str]:
         """The requests whose state load is still to report: not lost."""
@@ -263,7 +300,13 @@ class StateOffloadTier:
         return released
 
     def _do_load(
-        self, req_id: str, h: int, slot: int, submitted_at=None, deadline=None
+        self,
+        req_id: str,
+        h: int,
+        slot: int,
+        forward_fence,
+        submitted_at=None,
+        deadline=None,
     ) -> None:
         # The bytes land in the committed slot, where the resuming request
         # reads them.
@@ -274,6 +317,8 @@ class StateOffloadTier:
         # the report below.
         ok = False
         try:
+            # Before the lane, so a store is never held behind this wait.
+            self._wait_forward_fence(forward_fence)
             with self._staging_budget:
                 # Measure the wait *after* acquiring the lane, not before. The
                 # semaphore acquire is the lane contention this metric exists to
@@ -283,7 +328,7 @@ class StateOffloadTier:
                 # wait and was structurally blind to the acquire -- the one thing
                 # it was added to see. Now `waited_ms` spans both.
                 if submitted_at is not None:
-                    waited_ms = max(0.0, monotonic() - submitted_at) * 1000.0
+                    waited_ms = max(0.0, self._lane_clock() - submitted_at) * 1000.0
                     if waited_ms >= _LOAD_WAIT_WARN_MS:
                         logger.warning(
                             "state offload: a state load waited %.0fms for its "

@@ -35,6 +35,10 @@ COLLECTIVE_RPC_PROTOCOL_VERSION = 1
 # over the trainer's RDMA group.
 WEIGHT_RELOAD_FEATURE = "weight_reload"
 RDMA_WEIGHT_RECEIVE_FEATURE = "rdma_weight_receive"
+# Releases that free storage. A resident sleep can keep even weights that
+# cannot be reloaded.
+KV_RELEASE_FEATURE = "kv_release"
+WEIGHT_RELEASE_FEATURE = "weight_release"
 
 
 def pcp_group_size_of(config) -> int:

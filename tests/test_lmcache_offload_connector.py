@@ -7,6 +7,7 @@ from __future__ import annotations
 import logging
 import sys
 import threading
+import time
 import types
 from collections import OrderedDict
 from contextlib import nullcontext
@@ -81,6 +82,7 @@ from atom.kv_transfer.offload.hybrid.dsv4.connector import (
 from atom.kv_transfer.offload.hybrid.dsv4.policy import (
     _chained_prefix_hashes,
 )
+from atom.kv_transfer.offload.hybrid.kimi_k3 import state_tier
 from atom.kv_transfer.offload.hybrid.kimi_k3.connector import (
     STATE_INDEX_CHANNEL,
     STATE_TOUCH_CHANNEL,
@@ -7957,7 +7959,7 @@ class TestStateLoadsAndStoresRunInSeparateLanes:
         try:
             for gen in range(4):
                 tier.submit_store(StateStoreOperationId(gen, gen + 1), (0,), _COPY_DONE)
-            tier.submit_load("r1", 77, 0)
+            tier.submit_load("r1", 77, 0, _COPY_DONE)
             assert codec.loaded.wait(
                 timeout=5
             ), "the load waited behind the store backlog"
@@ -7979,12 +7981,118 @@ class TestStateLoadsAndStoresRunInSeparateLanes:
         try:
             for gen in range(3):
                 tier.submit_store(StateStoreOperationId(gen, gen + 1), (0,), _COPY_DONE)
-            tier.submit_load("r1", 77, 0)
+            tier.submit_load("r1", 77, 0, _COPY_DONE)
             assert not codec.loaded.wait(timeout=0.2), "held by the in-flight store"
             codec.gate.set()
             assert codec.loaded.wait(timeout=5)
         finally:
             codec.gate.set()
+            tier.shutdown()
+
+    def test_a_load_waiting_on_its_fence_holds_no_lane(self, caplog):
+        """The previous owner's forward may run long after a step's loads are
+        submitted: the wait for it neither holds up a store nor is reported as
+        time a load spent waiting for its lane, its own or the one ahead's."""
+        codec = self._BlockingCodec()
+        codec.gate.set()  # stores land at once
+        waiting, forward_done = threading.Event(), threading.Event()
+
+        def synchronize():
+            waiting.set()
+            assert forward_done.wait(timeout=30)
+            time.sleep(0.1)  # past `_LOAD_WAIT_WARN_MS`
+
+        tier = self._tier(codec, staging_lanes=1)
+        op = StateStoreOperationId(1, 1)
+        try:
+            with caplog.at_level(logging.WARNING):
+                fence = SimpleNamespace(synchronize=synchronize)
+                tier.submit_load("r1", 77, 0, fence)
+                tier.submit_load("r2", 78, 1, _COPY_DONE)
+                assert waiting.wait(timeout=30)
+                tier.submit_store(op, (0,), _COPY_DONE)
+                tier._store_executor.submit(lambda: None).result(timeout=30)
+                assert tier.take_store_reports() == ({op}, set())
+                assert not codec.loaded.is_set()
+                forward_done.set()
+                tier.drain()
+            assert tier.get_finished() == ({"r1", "r2"}, set())
+            assert "waited" not in caplog.text
+        finally:
+            forward_done.set()
+            tier.shutdown()
+
+    @pytest.mark.parametrize("raises", [False, True])
+    def test_a_load_submitted_mid_fence_reports_only_its_lane_wait(
+        self, monkeypatch, caplog, raises
+    ):
+        """The load ahead waits on its fence from 0 to 200 ms and then fetches
+        for 80 ms, or its wait raises at 200 ms. The next one, submitted at
+        100 ms, waited 80 ms for its lane, or none at all."""
+        now = [0.0]
+        monkeypatch.setattr(state_tier, "monotonic", lambda: now[0])
+        codec = self._BlockingCodec()
+        waiting, forward_done = threading.Event(), threading.Event()
+        fetching, fetched = threading.Event(), threading.Event()
+
+        def synchronize():
+            waiting.set()
+            assert forward_done.wait(timeout=30)
+            if raises:
+                raise RuntimeError("HIP error")
+
+        def get(h, slot, deadline=None):
+            if h == 77:
+                fetching.set()
+                assert fetched.wait(timeout=30)
+            return True
+
+        codec.get = get
+        tier = self._tier(codec)
+        try:
+            with caplog.at_level(logging.WARNING):
+                tier.submit_load("r1", 77, 0, SimpleNamespace(synchronize=synchronize))
+                assert waiting.wait(timeout=30)
+                now[0] = 0.100
+                tier.submit_load("r2", 78, 1, _COPY_DONE)
+                now[0] = 0.200
+                forward_done.set()
+                if not raises:
+                    assert fetching.wait(timeout=30)
+                    now[0] = 0.280
+                fetched.set()
+                tier.drain()
+            waits = [r.args[0] for r in caplog.records if "for its lane" in r.message]
+            assert waits == ([] if raises else [pytest.approx(80.0)])
+        finally:
+            forward_done.set()
+            fetched.set()
+            codec.gate.set()
+            tier.shutdown()
+
+    def test_a_lane_held_by_a_store_is_reported_after_the_fence(
+        self, monkeypatch, caplog
+    ):
+        """The clock runs again once a load's own fence is done."""
+        now = [0.0]
+        monkeypatch.setattr(state_tier, "monotonic", lambda: now[0])
+
+        class _HeldFor100Ms:
+            def __enter__(self):
+                now[0] += 0.1
+
+            def __exit__(self, *_):
+                return False
+
+        tier = self._tier(self._BlockingCodec())
+        tier._staging_budget = _HeldFor100Ms()
+        try:
+            with caplog.at_level(logging.WARNING):
+                tier.submit_load("r1", 77, 0, _COPY_DONE)
+                tier.drain()
+            waits = [r.args[0] for r in caplog.records if "for its lane" in r.message]
+            assert waits == [pytest.approx(100.0)]
+        finally:
             tier.shutdown()
 
     def test_the_oldest_store_age_is_visible_while_it_hangs(self):

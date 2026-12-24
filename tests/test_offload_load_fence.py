@@ -1,0 +1,355 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+"""An in-process offload load writes KV blocks or a state slot off the forward's
+stream, and their previous owner may still have a forward running that writes
+them. The dense, M3, Kimi-K3 and Qwen loads wait for the forwards before their
+dispatch, on their own thread, and fail (the request re-prefills) when they
+cannot. DSV4's do not wait yet.
+
+The Mooncake Store's state tier is covered in `test_mooncake_store_state_tier`.
+"""
+
+from __future__ import annotations
+
+import threading
+from concurrent.futures import Future
+from types import SimpleNamespace
+
+import pytest
+import torch
+from wait_helpers import WAIT_S, wait_until
+
+from atom.kv_transfer.disaggregation.types import LoadOperationId, SaveOperationId
+from atom.kv_transfer.offload.dense.connector import DenseOffloadConnector
+from atom.kv_transfer.offload.hybrid.kimi_k3.connector import KimiK3OffloadConnector
+from atom.kv_transfer.offload.hybrid.kimi_k3.state_tier import StateOffloadTier
+from atom.kv_transfer.offload.hybrid.m3.connector import M3OffloadConnector
+from atom.kv_transfer.offload.hybrid.qwen.connector import QwenOffloadConnector
+from atom.kv_transfer.offload.metadata import (
+    LMCacheOffloadMetadata,
+    LMCacheReqMeta,
+    LoadSpec,
+    SaveSpec,
+)
+from atom.kv_transfer.offload.mooncake_store.worker import (
+    MooncakeStoreOffloadConnector,
+)
+from atom.kv_transfer.offload.umbp_store.worker import UMBPStoreOffloadConnector
+
+ONE_FENCE_TWO_LOADS = ["record", "submit", "submit"]
+
+
+class _Event:
+    def __init__(self, gpu: PendingForward) -> None:
+        self._gpu = gpu
+        self._stream = None
+        gpu.events.append(self)
+
+    def record(self, stream) -> None:
+        if threading.get_ident() != self._gpu.runner:
+            self._gpu.misuse.append("recorded off the runner thread")
+        if self._gpu.fail_records:
+            self._gpu.fail_records -= 1
+            raise RuntimeError("sticky HIP error")
+        self._stream = stream
+        self._gpu.log.append("record")
+
+    def synchronize(self) -> None:
+        self._gpu.wait_for(self._stream)
+
+
+class PendingForward:
+    """A compute stream with a forward still running on it: `torch.cuda` events
+    behave as on a device. `log` holds "record", "submit", "wait" and "write"."""
+
+    def __init__(self, monkeypatch) -> None:
+        self.runner = threading.get_ident()
+        self.compute = object()
+        self.events: list[_Event] = []
+        self.log: list[str] = []
+        self.writes: list = []
+        # What broke the contract; every test asserts it stays empty.
+        self.misuse: list[str] = []
+        self.fail_records = 0
+        self.fail_waits = False
+        self._done = threading.Event()
+        monkeypatch.setattr(torch.cuda, "Event", lambda *_, **__: _Event(self))
+        monkeypatch.setattr(torch.cuda, "Stream", lambda *_, **__: object())
+        monkeypatch.setattr(torch.cuda, "current_stream", lambda *_: self.compute)
+
+    def finish(self) -> None:
+        self._done.set()
+
+    def wait_for(self, stream) -> None:
+        self.log.append("wait")
+        if self.fail_waits:
+            raise RuntimeError("HIP error: an illegal memory access")
+        if threading.get_ident() == self.runner:
+            self.misuse.append("the runner thread waited")
+        elif stream is not self.compute:
+            # As on a device: an event nobody recorded, or recorded on another
+            # stream, waits for no forward.
+            self.misuse.append("waited on an event not behind the forward")
+        elif not self._done.wait(WAIT_S):
+            self.misuse.append("the forward never finished")
+
+    def write(self, what) -> None:
+        """A load writes `what`: KV blocks or a state slot."""
+        self.log.append("write")
+        self.writes.append(what)
+        if not self._done.is_set():
+            self.misuse.append(f"wrote {what} under the running forward")
+
+    def watch(self, executor) -> None:
+        """Log each job handed to a load executor."""
+        submit = executor.submit
+
+        def logged(*args, **kwargs):
+            self.log.append("submit")
+            return submit(*args, **kwargs)
+
+        executor.submit = logged
+
+
+def _config():
+    return SimpleNamespace(
+        kv_transfer_config={"kv_role": "offload"},
+        kv_cache_block_size=4,
+        decode_context_parallel_size=1,
+        tensor_parallel_size=1,
+        kv_progress_doorbell_addr=None,
+    )
+
+
+class _Engine:
+    """LMCache: a `retrieve` writes the KV blocks it is handed."""
+
+    gpu_connector = None
+
+    def __init__(self, gpu) -> None:
+        self.gpu = gpu
+        self.stored = []
+        self.unpinned = []
+
+    def retrieve(self, _tokens, *, mask, block_ids, **_):
+        self.gpu.write(("kv", tuple(block_ids)))
+        return torch.ones_like(mask)
+
+    def store(self, _tokens, *, req_id, **_):
+        self.stored.append(req_id)
+
+    def lookup_unpin(self, lookup_id) -> None:
+        self.unpinned.append(lookup_id)
+
+
+class _StateCodec:
+    def __init__(self, gpu) -> None:
+        self.gpu = gpu
+
+    def get(self, _h, slot, deadline=None) -> bool:
+        self.gpu.write(("state", slot))
+        return True
+
+    def close(self) -> None:
+        pass
+
+
+def _kv_load(req_id, block):
+    return LMCacheReqMeta(
+        req_id=req_id,
+        token_ids=list(range(8)),
+        block_ids=[block, block + 1],
+        load_spec=LoadSpec(hbm_cached_tokens=0, lmcache_cached_tokens=8, can_load=True),
+        load_operation=LoadOperationId(req_id, 1),
+    )
+
+
+def _path(worker, gpu, metadata, *, ids, writes, dispatch, unpinned=()):
+    return SimpleNamespace(
+        worker=worker,
+        gpu=gpu,
+        metadata=metadata,
+        ids=set(ids),
+        writes=set(writes),
+        dispatch=dispatch,
+        close=worker.close,
+        unpinned=set(unpinned),
+    )
+
+
+def _dense(gpu, cls):
+    worker = cls(_config())
+    worker.chunk_size = 8
+    worker._engine = _Engine(gpu)
+    gpu.watch(worker._load_executor)
+    return worker
+
+
+def _kv(gpu, cls):
+    worker = _dense(gpu, cls)
+    metadata = LMCacheOffloadMetadata()
+    metadata.requests.extend([_kv_load("r1", 10), _kv_load("r2", 20)])
+    return _path(
+        worker,
+        gpu,
+        metadata,
+        ids=[r.load_operation for r in metadata.requests],
+        writes=[("kv", (10, 11)), ("kv", (20, 21))],
+        dispatch=ONE_FENCE_TWO_LOADS,
+        unpinned=["r1", "r2"],
+    )
+
+
+def _with_state_tier(gpu, cls):
+    worker = _dense(gpu, cls)
+    worker._state_tier = StateOffloadTier(_StateCodec(gpu))
+    gpu.watch(worker._state_tier._load_executor)
+    return worker
+
+
+def _state(gpu, cls):
+    metadata = LMCacheOffloadMetadata()
+    metadata.state_loads = [("r1", 77, 3), ("r2", 78, 5)]
+    return _path(
+        _with_state_tier(gpu, cls),
+        gpu,
+        metadata,
+        ids=["r1", "r2"],
+        writes=[("state", 3), ("state", 5)],
+        dispatch=ONE_FENCE_TWO_LOADS,
+    )
+
+
+def _joint(gpu, cls):
+    """One request restoring both legs, each with a fence of its own."""
+    metadata = LMCacheOffloadMetadata()
+    metadata.requests.append(_kv_load("r1", 10))
+    metadata.state_loads = [("r1", 77, 3)]
+    return _path(
+        _with_state_tier(gpu, cls),
+        gpu,
+        metadata,
+        ids=[metadata.requests[0].load_operation],
+        writes=[("state", 3), ("kv", (10, 11))],
+        dispatch=["record", "submit", "record", "submit"],
+        unpinned=["r1"],
+    )
+
+
+PATHS = {
+    "dense": lambda gpu: _kv(gpu, DenseOffloadConnector),
+    "m3": lambda gpu: _kv(gpu, M3OffloadConnector),
+    "k3-kv": lambda gpu: _kv(gpu, KimiK3OffloadConnector),
+    "qwen-kv": lambda gpu: _kv(gpu, QwenOffloadConnector),
+    "k3-state": lambda gpu: _state(gpu, KimiK3OffloadConnector),
+    "qwen-state": lambda gpu: _state(gpu, QwenOffloadConnector),
+    "k3-joint": lambda gpu: _joint(gpu, KimiK3OffloadConnector),
+}
+
+
+@pytest.fixture(params=PATHS)
+def path(request, monkeypatch):
+    gpu = PendingForward(monkeypatch)
+    built = PATHS[request.param](gpu)
+    yield built
+    gpu.finish()
+    built.close()
+
+
+def _finished(path):
+    path.close()
+    output = path.worker.get_finished()
+    return output.finished_loading, output.failed_loading
+
+
+def test_a_load_writes_nothing_until_the_forwards_before_it_finish(path):
+    gpu = path.gpu
+    path.worker.start_load_kv(path.metadata)
+    # The dispatch came back with the forward still running; now each load
+    # thread waits for it.
+    lanes = path.dispatch.count("record")
+    wait_until(
+        lambda: gpu.log.count("wait") >= lanes or gpu.misuse or gpu.writes,
+        "the loads' wait",
+    )
+    assert gpu.writes == [] and gpu.misuse == []
+    gpu.finish()
+    assert _finished(path) == (path.ids, set())
+    assert set(gpu.writes) == path.writes and gpu.misuse == []
+    # Recorded before the loads were handed over, once per leg.
+    assert [e for e in gpu.log if e in ("record", "submit")] == path.dispatch
+    assert len(gpu.events) == lanes
+
+
+@pytest.mark.parametrize("broken", ["record", "wait"])
+def test_a_load_that_cannot_be_fenced_fails_and_reports(path, broken):
+    """With the forward still running throughout: nothing waits for it."""
+    gpu = path.gpu
+    gpu.fail_records = 1 << 30 if broken == "record" else 0
+    gpu.fail_waits = broken == "wait"
+    path.worker.start_load_kv(path.metadata)
+    assert _finished(path) == (set(), path.ids)
+    assert gpu.writes == [] and gpu.misuse == []
+    # A failed load gives its tier entries back.
+    assert set(path.worker._engine.unpinned) == path.unpinned
+
+
+@pytest.mark.parametrize("leg", ["kv", "state"])
+def test_a_lost_load_fence_leaves_the_steps_save_alone(monkeypatch, leg):
+    gpu = PendingForward(monkeypatch)
+    path = (_kv if leg == "kv" else _state)(gpu, KimiK3OffloadConnector)
+    save = LMCacheReqMeta(
+        req_id="saved",
+        token_ids=list(range(8)),
+        block_ids=[30, 31],
+        save_spec=SaveSpec(skip_leading_tokens=0),
+        save_operation=SaveOperationId("saved", 1),
+    )
+    path.metadata.requests.append(save)
+    gpu.fail_records = 1  # the loads' fence, recorded first
+    path.worker.start_load_kv(path.metadata)
+    gpu.finish()
+    path.close()
+    output = path.worker.get_finished()
+    assert output.failed_loading == path.ids and gpu.writes == []
+    assert output.finished_saving == {save.save_operation}
+    assert path.worker._engine.stored == ["saved"] and gpu.misuse == []
+
+
+@pytest.mark.parametrize(
+    "cls", [MooncakeStoreOffloadConnector, UMBPStoreOffloadConnector]
+)
+def test_a_store_load_on_the_forwards_stream_is_not_fenced(monkeypatch, cls):
+    """The stream already orders it behind the forwards enqueued before it."""
+    gpu = PendingForward(monkeypatch)
+    worker = cls.__new__(cls)
+    worker._do_load, worker._do_save = True, False
+    worker._lock, worker._inflight_jobs = threading.Lock(), {}
+    jobs = []
+
+    def submit(*args, **kwargs):
+        jobs.append((args, kwargs))
+        return Future()
+
+    worker._load_executor = SimpleNamespace(submit=submit)
+    load = _kv_load("r1", 10)
+    metadata = LMCacheOffloadMetadata()
+    metadata.requests.append(load)
+    worker.start_load_kv(metadata)
+    assert jobs == [((worker._guard, "load", worker._do_load_req, load), {})]
+    assert gpu.events == []
+
+
+def test_a_load_with_nothing_to_transfer_waits_for_nothing(monkeypatch):
+    gpu = PendingForward(monkeypatch)
+    worker = _dense(gpu, DenseOffloadConnector)
+    load = _kv_load("r1", 10)
+    load.load_spec.hbm_cached_tokens = 8
+    metadata = LMCacheOffloadMetadata()
+    metadata.requests.append(load)
+    worker.start_load_kv(metadata)
+    worker.close()
+    assert worker.get_finished().finished_loading == {load.load_operation}
+    assert "wait" not in gpu.log and gpu.writes == []
