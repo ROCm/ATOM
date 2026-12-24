@@ -65,13 +65,13 @@ def tier_move_credit(
 
 def chain_overlap_tokens(old: Any, new: Any) -> int | None:
     """Tokens two prompts' hash chains share from their start, or None when
-    either has no chain or they were hashed differently. A chained hash covers
-    its whole prefix, so the shared blocks are a prefix and bisect."""
+    either has no chain or their block sizes differ. A chained hash covers its
+    whole prefix, so the shared blocks are a prefix and bisect."""
     if old is None or new is None:
         return None
-    a, b = old.hashes, new.hashes
-    if (old.hash_block_size, old.cache_seed) != (new.hash_block_size, new.cache_seed):
+    if old.hash_block_size != new.hash_block_size:
         return None
+    a, b = old.hashes, new.hashes
     lo, hi = 0, min(len(a), len(b))
     while lo < hi:
         mid = (lo + hi + 1) // 2
@@ -122,10 +122,11 @@ class SessionPolicy(LoadPolicy):
     the previous prompt the new one still starts with, by the prompts' hash
     chains, kept for the most recent sessions up to `CHAIN_BUDGET` hashes;
     without one, a prompt shorter than the last was compacted and is credited
-    no history. `resumable_local` turns a prefix a rank holds into the part a
-    resume can restore its per-request state at (`OffloadTierProfile.
-    resumable_local`, narrowed by the engines' READY). On its owner the
-    credit is that part of the history. A moved session is credited the
+    no history. A prompt with another cache seed (its media) reuses none.
+    `resumable_local` turns a prefix a rank holds into the part a resume can
+    restore its per-request state at (`OffloadTierProfile.resumable_local`,
+    narrowed by the engines' READY). On its owner the credit is that part of
+    the history. A moved session is credited the
     prefill its new rank skips (`_moved_credit`): the rank's own cached
     prefix where the policy knows it (`_local_prefix`) and that history;
     `moved_credit(held, history, prompt)` is that credit where a tier loads
@@ -167,6 +168,8 @@ class SessionPolicy(LoadPolicy):
         # first, `chain_hashes` in all.
         self.chains: OrderedDict[str, Any] = OrderedDict()
         self.chain_hashes = 0
+        # The cache seed of each session whose last prompt has media (others: -1).
+        self.seeds: dict[str, int] = {}
 
     def _relieve(self, owner: int) -> int | None:
         """The rank a session on crowded `owner` moves to, or None."""
@@ -186,6 +189,9 @@ class SessionPolicy(LoadPolicy):
 
     def _history(self, session: str, seq: Any, prompt: int) -> int:
         """The previous prompt's tokens `seq`'s prompt reuses (class docstring)."""
+        if self.seeds.get(session, -1) != seq.cache_seed:
+            # Every block hash covers the seed: no old block matches.
+            return 0
         history = self.prompts.get(session, 0)
         old = self.chains.get(session)
         shared = chain_overlap_tokens(old, seq.prompt_hash_chain)
@@ -248,15 +254,21 @@ class SessionPolicy(LoadPolicy):
         if session:
             self.prompts[session] = int(getattr(seq, "num_prompt_tokens", 0) or 0)
             self._keep_chain(session, seq.prompt_hash_chain)
+            if seq.cache_seed != -1:
+                self.seeds[session] = seq.cache_seed
+            else:
+                self.seeds.pop(session, None)
         return credit
 
     def _keep_chain(self, session: str, chain: Any) -> None:
-        """`session`'s chain for its next turn (None forgets it), the oldest
-        dropped past `CHAIN_BUDGET`."""
+        """`session`'s chain for its next turn, the oldest dropped past
+        `CHAIN_BUDGET`. None forgets it, as does an empty chain (a prompt under
+        one hash block): it has no block to match, and the budget would not
+        count it."""
         old = self.chains.pop(session, None)
         if old is not None:
             self.chain_hashes -= len(old.hashes)
-        if chain is None:
+        if chain is None or not len(chain.hashes):
             return
         self.chains[session] = chain
         self.chain_hashes += len(chain.hashes)
@@ -269,6 +281,7 @@ class SessionPolicy(LoadPolicy):
         self.prompts.clear()
         self.chains.clear()
         self.chain_hashes = 0
+        self.seeds.clear()
 
 
 class PrefixPolicy(LoadPolicy):

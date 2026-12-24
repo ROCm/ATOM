@@ -44,10 +44,11 @@ class _Seq:
         self.num_prompt_tokens = tokens
         self.dp_session_id = session
         self.dp_parent_session_id = None
+        self.cache_seed = -1
         # Prompts with the same `first_block` are prefixes of one token stream.
         blocks = range(first_block, first_block + tokens // HBS)
         self.prompt_hash_chain = ShippedChain(
-            HBS, 0, tokens, 0, array.array("Q", blocks)
+            HBS, -1, tokens, 0, array.array("Q", blocks)
         )
 
 

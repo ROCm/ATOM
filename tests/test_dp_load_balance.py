@@ -43,6 +43,7 @@ class _FakeSeq:
         self.id = seq_id
         self.num_prompt_tokens = num_prompt_tokens
         self.prompt_hash_chain = None
+        self.cache_seed = -1
         self.dp_session_id = dp_session_id
         self.dp_parent_session_id = dp_parent_session_id
         if data_parallel_rank is not None:
@@ -715,6 +716,20 @@ def _chain_seq(seq_id, tokens, first_block=0, session=None, hbs=128):
     seq = _FakeSeq(seq_id, num_prompt_tokens=tokens, dp_session_id=session)
     blocks = array.array("Q", range(first_block, first_block + tokens // hbs))
     seq.prompt_hash_chain = ShippedChain(hbs, 0, tokens, 0, blocks)
+    return seq
+
+
+def _hashed_seq(seq_id, tokens, cache_seed=-1, session=None, hbs=128):
+    """A request whose chain the frontend's own hashing ships."""
+    import array
+
+    from atom.model_engine.prefix_hash import ship_prompt_hash_chain
+
+    seq = _FakeSeq(seq_id, num_prompt_tokens=tokens, dp_session_id=session)
+    seq.token_ids = array.array("q", range(tokens))
+    seq.cache_seed = cache_seed
+    ship_prompt_hash_chain(seq, hbs)
+    assert len(seq.prompt_hash_chain.hashes) == tokens // hbs
     return seq
 
 
@@ -3145,6 +3160,73 @@ def test_session_chains_stay_within_their_budget(monkeypatch):
     assert not policy.chains and policy.chain_hashes == 0
 
 
+def test_an_empty_chain_is_not_kept():
+    """A prompt under one hash block has a chain of no hashes, which the budget
+    would not count: sessions of such prompts must not pile up."""
+    mgr = _make_mgr(4, session_affinity=True)
+    for i in range(50):
+        _route(mgr, [_hashed_seq(f"{i}-0", 100, session=f"short-{i}")])
+    policy = mgr._get_dp_policy()
+    assert not policy.chains and policy.chain_hashes == 0
+    # It also replaces the session's longer chain.
+    _route(mgr, [_hashed_seq("s-0", 1024, session="s")])
+    assert list(policy.chains) == ["s"] and policy.chain_hashes == 8
+    _route(mgr, [_hashed_seq("s-1", 100, session="s")])
+    assert not policy.chains and policy.chain_hashes == 0
+
+
+@pytest.mark.parametrize(
+    "history, old_seed, seed, charged",
+    [
+        (1024, 7, 7, 1152 - 1024),
+        (1024, 7, 8, 1152),
+        # An image added to, or dropped from, a text session.
+        (1024, -1, 8, 1152),
+        (1024, 7, -1, 1152),
+        # Under one hash block: no chain is kept, the seed still is.
+        (100, 7, 7, 1152 - 100),
+        (100, 7, 8, 1152),
+    ],
+)
+@pytest.mark.parametrize("chain_kept", [True, False])
+@pytest.mark.parametrize("moved", [False, True])
+def test_a_session_whose_media_changed_is_credited_no_history(
+    monkeypatch, moved, chain_kept, history, old_seed, seed, charged
+):
+    """Another image keeps the placeholder tokens but changes the cache seed,
+    which every block hash covers: the old blocks cannot be reused, on the
+    owner or on the rank the session moves to, whether or not the budget still
+    keeps the old chain."""
+    from atom.model_engine.dp_routing.policies import SessionPolicy
+
+    if not chain_kept:
+        monkeypatch.setattr(SessionPolicy, "CHAIN_BUDGET", 0)
+    mgr = _make_mgr(4, session_affinity=True)
+    mgr._session_migrate_margin = 0.25
+    (owner,) = _route(mgr, [_hashed_seq("s-0", history, old_seed, session="s")])
+    rank = owner
+    if moved:
+        rank = (owner + 1) % 4
+        mgr._rank_reqs = [
+            12 if r == owner else (0 if r == rank else 4) for r in range(4)
+        ]
+    queued = mgr._rank_tokens[rank]
+    assert _route(mgr, [_hashed_seq("s-1", 1152, seed, session="s")]) == [rank]
+    assert mgr._rank_tokens[rank] - queued == charged
+
+
+def test_a_session_that_dropped_its_media_is_credited_again():
+    """The first text turn after an image reuses nothing; the next one reuses
+    that text turn."""
+    mgr = _make_mgr(4, session_affinity=True)
+    (owner,) = _route(mgr, [_hashed_seq("s-0", 1024, 7, session="s")])
+    for i, charged in enumerate((1152, 128), start=1):
+        queued = mgr._rank_tokens[owner]
+        turn = _hashed_seq(f"s-{i}", 1024 + 128 * i, session="s")
+        assert _route(mgr, [turn]) == [owner]
+        assert mgr._rank_tokens[owner] - queued == charged
+
+
 def test_chain_overlap_needs_chains_hashed_alike():
     from atom.model_engine.dp_routing.policies import chain_overlap_tokens
 
@@ -3153,7 +3235,6 @@ def test_chain_overlap_needs_chains_hashed_alike():
     assert chain_overlap_tokens(a, None) is None
     coarser = _chain_seq(3, 1024, hbs=64).prompt_hash_chain
     assert chain_overlap_tokens(a, coarser) is None
-    assert chain_overlap_tokens(a, a._replace(cache_seed=1)) is None
 
 
 def test_a_session_stays_while_its_rank_is_within_the_margin():

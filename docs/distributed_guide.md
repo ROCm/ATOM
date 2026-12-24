@@ -366,7 +366,8 @@ not inherit the parent's rank. A later turn is credited the part of the old
 prompt the new one still starts with, compared by prompt hash chain (the last
 chain of the most recent sessions is kept): when it only grows the old prompt,
 that is the old prompt, so only the growth is charged; a compacted or
-rewritten prompt is charged what no longer matches; without chains, a prompt
+rewritten prompt is charged what no longer matches, and one whose media cache
+seed changed (other images, for example) is charged in full; without chains, a prompt
 shorter than the last one counts as rewritten and is credited none. On the
 owner, with or without a margin and whatever the connector, that credit is
 all; for a state resumed only at a checkpoint, or replayed below the hit, only
