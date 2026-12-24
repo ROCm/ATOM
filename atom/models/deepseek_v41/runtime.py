@@ -4,11 +4,13 @@
 """ModelRunner interface over the V4.1 multimodal backbone."""
 
 import logging
+import os
 
 import torch
 from aiter.jit.utils.torch_guard import torch_compile_guard
 from torch import nn
 
+from atom.model_ops import compact_tp4
 from atom.model_ops.deepseek_v41.mhc import SinglePassHCState
 from atom.model_ops.engram.device.staging import EngramStagedRows
 from atom.utils import envs
@@ -40,6 +42,37 @@ def _fake_layer_output(hidden, layer_name, hidden_fp8=None, hidden_scale=None):
     return torch.empty_like(hidden)
 
 
+def _fake_ffn_output(output, residual, pre, post, comb, layer_name):
+    return (
+        torch.empty_like(residual),
+        torch.empty_like(pre),
+        torch.empty_like(output),
+        torch.empty_like(post),
+        torch.empty_like(comb),
+    )
+
+
+try:
+    from aiter.ops.dsv41_moe_pre_mono import (
+        end_moe_pre_mono_step,
+        reset_moe_pre_mono_step,
+    )
+except ImportError:
+    end_moe_pre_mono_step = None
+    reset_moe_pre_mono_step = None
+
+try:
+    from aiter.ops.dsv41_attn_mono import (
+        end_attn_mono_step,
+        reset_attn_mono_step,
+    )
+except ModuleNotFoundError as _attn_mono_exc:
+    if _attn_mono_exc.name != "aiter.ops.dsv41_attn_mono":
+        raise
+    end_attn_mono_step = None
+    reset_attn_mono_step = None
+
+
 # The boundary ops carry a dependency on hidden so the compiler retains and
 # orders the stream fork/join with the model's tensor work.
 # Each is a TR-graph break (`eager_region`) inside the op, not around a caller:
@@ -49,6 +82,13 @@ def _fake_layer_output(hidden, layer_name, hidden_fp8=None, hidden_scale=None):
 @eager_region()
 def v41_begin_forward(hidden: torch.Tensor) -> None:
     """Read live request state on every execution, including graph capture."""
+    from atom.utils.region_graph import reset_unjoined_side_streams
+
+    reset_unjoined_side_streams()
+    if reset_moe_pre_mono_step is not None:
+        reset_moe_pre_mono_step(hidden.device)
+    if reset_attn_mono_step is not None:
+        reset_attn_mono_step(hidden.device)
     context = get_forward_context()
     metadata = context.attn_metadata
     metadata.step.begin_forward()
@@ -74,6 +114,13 @@ def v41_begin_forward(hidden: torch.Tensor) -> None:
 @eager_region()
 def v41_end_forward(hidden: torch.Tensor) -> None:
     """Closes what `v41_begin_forward` opened."""
+    from atom.utils.region_graph import drain_unjoined_side_streams
+
+    drain_unjoined_side_streams(torch.cuda.current_stream(hidden.device))
+    if end_moe_pre_mono_step is not None:
+        end_moe_pre_mono_step(hidden.device)
+    if end_attn_mono_step is not None:
+        end_attn_mono_step(hidden.device)
     metadata = get_forward_context().attn_metadata
     if not metadata.step.requests:
         hidden.zero_()
@@ -135,8 +182,33 @@ def v41_engram(residual: torch.Tensor, layer_name: str) -> torch.Tensor:
     return Block.engram_forward(layer, residual, embeddings, metadata.image_mask)
 
 
+@torch_compile_guard(mutates_args=[], gen_fake=_fake_ffn_output)
+def v41_ffn(
+    output: torch.Tensor,
+    residual: torch.Tensor,
+    pre: torch.Tensor,
+    post: torch.Tensor,
+    comb: torch.Tensor,
+    layer_name: str,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    context = get_forward_context()
+    layer, _ = context.no_compile_layers[layer_name]
+    return layer._ffn_forward_tensors(output, residual, pre, post, comb)
+
+
 class RuntimeBlock(Block):
     """Serving uses the same guarded ops in eager and compiled execution."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._is_non_gfx1250 = (
+            torch.version.hip is not None
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_properties(
+                torch.cuda.current_device()
+            ).gcnArchName.split(":")[0]
+            != "gfx1250"
+        )
 
     def attention_forward(self, normed, cache, step, rope):
         if isinstance(normed, tuple):
@@ -146,6 +218,22 @@ class RuntimeBlock(Block):
 
     def engram_forward(self, residual, embeddings, image_mask):
         return v41_engram(residual, self.layer_name)
+
+    def ffn_forward(self, output, residual, pre, post, comb):
+        if (
+            not torch.compiler.is_compiling()
+            and getattr(self, "_fuse_combine_ep_mode", 0) in (1, 2)
+            and os.environ.get("ATOM_COMBINE_MHC_EPILOGUE", "1") == "1"
+        ):
+            return self._ffn_forward_fused_epilogue(output, residual, pre, post, comb)
+        if os.environ.get("ATOM_DSV41_MOE_PRE_MONO", "1") != "1" or getattr(
+            self, "_is_non_gfx1250", False
+        ):
+            return super().ffn_forward(output, residual, pre, post, comb)
+        new_residual, next_pre, ffn_out, post_out, comb_out = v41_ffn(
+            output, residual, pre, post, comb, self.layer_name
+        )
+        return self.finish_ffn(ffn_out, new_residual, next_pre, post_out, comb_out)
 
 
 class _Stage(nn.Module):
@@ -251,6 +339,7 @@ class DeepseekV41RuntimeModel(DeepseekV41MultimodalModel):
     # --no-decoder-swa-bounded-replay it is one graph (`_Backbone`).
 
     block_cls = RuntimeBlock
+    _c16_decode = False
 
     def __init__(self, atom_config):
         config = atom_config
@@ -285,6 +374,11 @@ class DeepseekV41RuntimeModel(DeepseekV41MultimodalModel):
                 logger.warning("Decoder SWA bounded replay is off: %s.", reason)
         if not self.replay:
             self.backbone = _Backbone(atom_config=config, owner=self)
+
+    def load_weights(self, weights):
+        # Direct iterable loads bypass the shared checkpoint loader.
+        compact_tp4.invalidate_weights(self)
+        return super().load_weights(weights)
 
     def _build_replay_stages(self, config):
         hf = config.hf_config
@@ -368,6 +462,12 @@ class DeepseekV41RuntimeModel(DeepseekV41MultimodalModel):
 
     def forward(self, input_ids, positions, inputs_embeds=None):
         """Tensor-only serving entry; guarded ops read the live forward context."""
+        if not self._c16_decode:
+            return self._target_forward(input_ids, positions, inputs_embeds)
+        with compact_tp4.decode_scope(self, get_forward_context()):
+            return self._target_forward(input_ids, positions, inputs_embeds)
+
+    def _target_forward(self, input_ids, positions, inputs_embeds):
         if not self.replay:
             return self.backbone(input_ids, positions, inputs_embeds)
         state = SinglePassHCState(*_batched(self.early(input_ids, inputs_embeds)))

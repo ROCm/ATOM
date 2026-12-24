@@ -269,6 +269,7 @@ class SinglePassHCState:
     pending: torch.Tensor | None = None
     post_mix: torch.Tensor | None = None
     combination: torch.Tensor | None = None
+    collapsed: torch.Tensor | None = None
 
     @classmethod
     def from_embeddings(cls, hidden: torch.Tensor, hc_mult: int):
@@ -334,6 +335,8 @@ class SinglePassHCState:
         torch one stays for callers off the GPU. An owed post and the collapse
         run as one aiter launch where `post_reduce_supported` holds.
         """
+        if self.collapsed is not None:
+            return self.collapsed
         fused = self._reduce_owed(self.pre_mix)
         if fused is not None:
             return fused

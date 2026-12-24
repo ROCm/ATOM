@@ -74,6 +74,10 @@ def _single_step_planned(model_runner) -> bool:
     """Whether the gfx1250 single-launch decode step will wrap this runner's
     model (``mono.gfx1250``). Taken once, here: its install, right after this
     builder is made, reads the builder's copy."""
+    if getattr(model_runner, "_compact_tp4", False) or getattr(
+        model_runner, "_dep4_phase2", False
+    ):
+        return False
     from atom.models.deepseek_v41.mono import gfx1250
 
     return gfx1250.single_step_planned(

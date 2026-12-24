@@ -1203,6 +1203,25 @@ class EngineArgs:
         engine to create: it runs its TP workers for the engine on another node
         and exits the process with their status once they stop.
         """
+        from atom.process_env import setup_dsv41_gfx1250_process
+
+        setup_dsv41_gfx1250_process(
+            model=self.model,
+            tp_size=self.tensor_parallel_size,
+            pp_size=self.pipeline_parallel_size,
+            dp_size=self.data_parallel_size,
+            dp_size_local=self.data_parallel_size_local,
+            tp_size_local=self.tensor_parallel_size_local,
+            enable_expert_parallel=self.enable_expert_parallel,
+            enable_dp_attention=self.enable_dp_attention,
+            kv_cache_dtype=self.kv_cache_dtype,
+            max_num_seqs=self.max_num_seqs,
+            max_num_batched_tokens=self.max_num_batched_tokens,
+            speculative_method=self.method,
+            num_speculative_tokens=self.num_speculative_tokens,
+            enable_mixed_prefill_decode=self.enable_mixed_prefill_decode,
+            dp_load_balance=self.dp_load_balance,
+        )
         if self.tensor_parallel_rank > 0:
             from atom.model_engine.tp_multinode import serve_remote_tp_ranks
 

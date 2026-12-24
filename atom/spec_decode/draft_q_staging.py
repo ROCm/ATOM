@@ -117,6 +117,25 @@ class DraftQStaging:
         nothing."""
         return self._verify_races
 
+    @property
+    def draws_q(self) -> bool:
+        """Backward-compatible alias for :attr:`samples_q`."""
+        return self._samples_q
+
+    def _skip_mask(self, batch, bs: int):
+        skip = is_greedy(batch.temperatures[:bs])
+        if batch.is_final_chunk is not None:
+            skip |= ~np.asarray(batch.is_final_chunk[:bs], dtype=bool)
+        return skip
+
+    def will_draw_q(self, batch, bs: int, *, drafts_verifiable: bool) -> bool:
+        """Pure query matching the ``samples_q`` bit :meth:`stage` computes for
+        this batch, so ``ModelRunner.prepare_model`` can fold it into the
+        single per-step DP metadata sync before ``prepare_sample`` runs."""
+        if not (drafts_verifiable and bs):
+            return False
+        return not bool(self._skip_mask(batch, bs).all())
+
     def stage(
         self,
         batch,

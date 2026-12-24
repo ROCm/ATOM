@@ -5,6 +5,8 @@
 sync writes, and how a full-precision weight is requantised into the FP8
 formats a reload can rewrite."""
 
+import os
+
 import torch
 
 from atom.rollout.weight_sync_record import is_calibrated
@@ -154,6 +156,16 @@ class ReloadPolicyMixin:
 
         Asked before any sync writes, whatever carries it.
         """
+        if getattr(self, "_dep4_phase2", False):
+            return (
+                "AITER_DEP4_PHASE2 captures immutable weight copies; in-place reload "
+                "would leave stale graph inputs. Restart the worker with the new weights."
+            )
+        if os.getenv("AITER_PREFILL_IOD") == "1":
+            return (
+                "AITER_PREFILL_IOD captures IOD-packed slab weight copies; in-place reload "
+                "would leave stale graph inputs. Restart the worker with the new weights."
+            )
         pcp = self.config.prefill_context_parallel_size
         if pcp > 1:
             return (

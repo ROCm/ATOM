@@ -806,12 +806,17 @@ class MoriV2ModularKernel(mk.FusedMoEModularKernel):
                 recv_token_bound=bound,
                 m_eff=m_eff,
             )
+            if callable(shared_add):
+                shared_add, shared_ready = shared_add()
             if shared_add is None:
                 return out
             # triton_mega_moe drives MegaMoE's internals, not its forward, so the
             # shared output is added after its combine. The caller always sends
-            # the event with the output, so the wait is unconditional.
-            torch.cuda.current_stream().wait_event(shared_ready)
+            # the event (or side stream) with the output, so the wait is unconditional.
+            if isinstance(shared_ready, torch.cuda.Stream):
+                torch.cuda.current_stream().wait_stream(shared_ready)
+            else:
+                torch.cuda.current_stream().wait_event(shared_ready)
             return out + shared_add
 
         assert not kwargs.get(
@@ -820,6 +825,17 @@ class MoriV2ModularKernel(mk.FusedMoEModularKernel):
         self._assert_recipe_matches(mega, kwargs)
 
         ids = topk_ids.to(torch.int32).contiguous()
+        if callable(shared_add) and not getattr(mega, "accepts_shared_producer", False):
+            shared_add, shared_ready = shared_add()
+        shared_ev = shared_ready
+        shared_st = None
+        if not callable(shared_add) and isinstance(shared_ready, torch.cuda.Stream):
+            shared_ev = None
+            if getattr(mega, "supports_shared_ready_publish", False):
+                shared_st = shared_ready
+            else:
+                torch.cuda.current_stream().wait_stream(shared_ready)
+        extra_mega_kw = {"shared_stream": shared_st} if shared_st is not None else {}
         return mega(
             hidden_states.contiguous(),
             topk_weights.to(torch.float32).contiguous(),
@@ -837,7 +853,8 @@ class MoriV2ModularKernel(mk.FusedMoEModularKernel):
             ),
             combine_wire=self.prepare_finalize.combine_wire_for_step(),
             shared_add=shared_add,
-            shared_ready=shared_ready,
+            shared_ready=shared_ev,
+            **extra_mega_kw,
         )
 
     @staticmethod

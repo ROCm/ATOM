@@ -3,6 +3,7 @@
 
 import logging
 import threading
+from collections.abc import Callable
 from contextlib import nullcontext
 from typing import TypeAlias
 
@@ -50,9 +51,11 @@ class UBatchWrapper(nn.Module):
         model: nn.Module,
         attn_metadata_builder=None,
         dp_gather_scatter: bool = False,
+        worker_forward_selector: Callable[[nn.Module, Context], Callable] | None = None,
     ):
         super().__init__()
         self.model = model
+        self.worker_forward_selector = worker_forward_selector
         self.attn_metadata_builder = attn_metadata_builder
         self.dp_gather_scatter = dp_gather_scatter
         self.comm_stream: torch.cuda.Stream | None = None
@@ -181,13 +184,19 @@ class UBatchWrapper(nn.Module):
         ), f"TBO needs {N} ubatch workers but pool has {self._num_workers}"
         self._ensure_workers(device)
 
+        # Select once with the whole step's DP phase, but enter any thread-local
+        # dispatch scope separately in each persistent worker's model call.
+        target = self.model
+        if self.worker_forward_selector is not None:
+            target = self.worker_forward_selector(target, ctx.context)
+
         def _make_job(idx):
             @torch.inference_mode()
             def _job():
                 try:
                     ub_input_ids, ub_positions = ub_inputs[idx]
                     with tbo_ctxs[idx]:
-                        model_output = self.model(ub_input_ids, ub_positions)
+                        model_output = target(ub_input_ids, ub_positions)
                     results.append((idx, self._validate_ubatch_output(model_output)))
                 except Exception as e:
                     # logger.exception captures the full traceback. The partner

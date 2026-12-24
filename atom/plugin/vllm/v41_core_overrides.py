@@ -558,6 +558,7 @@ def _attend_block(
     fused=False,
     fused_a8w4=False,
     norm_a8w4=False,
+    h16_inverse=False,
 ):
     """Everything from the compressor fork to the attention rows, in place.
 
@@ -579,7 +580,7 @@ def _attend_block(
     if hidden_scale_dtype is not None:
         hidden_scale = hidden_scale.view(hidden_scale_dtype)
     step = getattr(cache, "current_step", None) or _step
-    quantized_out = fused or fused_a8w4
+    quantized_out = fused or fused_a8w4 or h16_inverse
     if quantized_out:
         assert attn_out is not None and attn_out_scale is not None
     else:
@@ -643,6 +644,19 @@ def _attend_block(
     # A forked compressor was already waited at the scorer, on whichever
     # stream that ran; joining it again costs one wait and keeps one rule.
     join_stream(self.index_stream, self.compress_stream)
+    if h16_inverse:
+        self._attend(
+            query,
+            cache,
+            step,
+            queries,
+            (a8w4, query_fp8, kv, window_kv),
+            rope=rope,
+            h16_inverse=True,
+            out=attn_out,
+            out_scale=attn_out_scale,
+        )
+        return
     prefix, prefix_indptr, second, second_indptr = (
         cache.attention_indices(self.spec, step, a8w4=a8w4)
         if queries is None
@@ -736,8 +750,21 @@ def _forward(
     """`Attention.forward` with its attention half inside a capture break."""
     fused = self._use_fused_attention(hidden, cache, rope)
     fused_a8w4, norm_a8w4 = self._a8w4_fusions(hidden, cache, rope, queries)
+    h16_inverse = False
+    if (
+        not (fused or fused_a8w4)
+        and getattr(self, "_h16_inverse", False) is True
+        and getattr(cache, "packed", False)
+        and (self.heads, self.head_dim, self.groups) == (16, 512, 2)
+        and not self.wo_a.runs_bf16
+        and hidden.dtype == torch.bfloat16
+    ):
+        from atom.models.deepseek_v41.attention import _gfx1250
+        from atom.utils import envs
+
+        h16_inverse = envs.ATOM_DSV41_A8W4_ATTN != "off" and _gfx1250(hidden.device)
     scale_view_kwargs = {}
-    if fused or fused_a8w4:
+    if fused or fused_a8w4 or h16_inverse:
         leading_shape = (
             hidden.shape[:-1]
             if queries is None
@@ -748,6 +775,8 @@ def _forward(
         )
         # E8M0 output scales obey the same weak-ref restriction as input scales.
         scale_view_kwargs["attn_out_scale"] = attn_out_scale.view(torch.uint8)
+        if h16_inverse:
+            scale_view_kwargs["h16_inverse"] = True
     else:
         attn_out = _attn_out_buffer(self, hidden)
     # The break weak-refs every argument through a stable-ABI op that refuses
@@ -772,7 +801,7 @@ def _forward(
         norm_a8w4=norm_a8w4,
         **scale_view_kwargs,
     )
-    if fused or fused_a8w4:
+    if fused or fused_a8w4 or h16_inverse:
         return self._project_quantized_out(
             attn_out, attn_out_scale, leading_shape, hidden.dtype
         )

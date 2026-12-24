@@ -24,6 +24,7 @@ Currently registered:
   - torch.ops.aiter.indexer_score_topk         — V4 sparse indexer
   - torch.ops.aiter.tp_mega_moe_forward       — TP MegaMoE MoE block
   - torch.ops.aiter.tp_mega_next_norm         — the input norm after that block
+  - torch.ops.aiter.v4_shared_gate_up_silu_quant — V4 shared expert gate_up
 
 and, taking no `layer_name`, the TBO-aware TP collectives that
 `communication_op` routes pure TP + TBO through:
@@ -549,5 +550,45 @@ direct_register_custom_op(
     op_func=tbo_fused_allreduce_rmsnorm_quant,
     mutates_args=(),
     fake_impl=_tbo_fused_allreduce_rmsnorm_quant_fake,
+    tags=(torch.Tag.needs_fixed_stride_order,),
+)
+
+
+# ---------------------------------------------------------------------------
+# V4 shared expert: gate_up + SwiGLU + w2's MXFP8 input quant (gfx1250)
+# ---------------------------------------------------------------------------
+
+
+def v4_shared_gate_up_silu_quant(
+    x: torch.Tensor,
+    gate_up_weight: torch.Tensor,
+    layer_name: str,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # `gate_up_weight` only gives the fake its output width.
+    self = get_current_atom_config().compilation_config.static_forward_context[
+        layer_name
+    ]
+    return self.gate_up_silu_quant(x)
+
+
+def _v4_shared_gate_up_silu_quant_fake(
+    x: torch.Tensor,
+    gate_up_weight: torch.Tensor,
+    layer_name: str,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    inter = gate_up_weight.shape[0] // 2
+    return (
+        torch.empty((x.shape[0], inter), dtype=torch.float8_e4m3fn, device=x.device),
+        torch.empty(
+            (x.shape[0], inter // 32), dtype=torch.float8_e8m0fnu, device=x.device
+        ),
+    )
+
+
+direct_register_custom_op(
+    op_name="v4_shared_gate_up_silu_quant",
+    op_func=v4_shared_gate_up_silu_quant,
+    mutates_args=(),
+    fake_impl=_v4_shared_gate_up_silu_quant_fake,
     tags=(torch.Tag.needs_fixed_stride_order,),
 )

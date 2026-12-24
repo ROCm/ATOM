@@ -603,14 +603,21 @@ class ParallelLMHead(VocabParallelEmbedding):
         return tensor_model_parallel_all_gather(logits, use_custom=use_custom)
 
     def _vocab_shard_logits(
-        self, x: torch.Tensor, rank: int, world: int
+        self,
+        x: torch.Tensor,
+        rank: int,
+        world: int,
+        *,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """``x``'s logits over the ``rank``-th of ``world`` equal vocab slices of
         a replicated head."""
         vocab_shard_size = self.num_embeddings // world
         vocab = slice(rank * vocab_shard_size, (rank + 1) * vocab_shard_size)
         bias = None if self.bias is None else self.bias[vocab]
-        return tgemm.mm(x, self.weight[vocab], bias)
+        if out is None:
+            return tgemm.mm(x, self.weight[vocab], bias)
+        return tgemm.mm(x, self.weight[vocab], bias, out=out)
 
     @staticmethod
     def payload_fits_row(x: torch.Tensor, payload: torch.Tensor) -> bool:
@@ -710,7 +717,7 @@ class ParallelLMHead(VocabParallelEmbedding):
         question: a prefilling peer drives it False on every rank, so no rank
         can answer True here while another answers False.
         """
-        if not self.dp_shards_vocab:
+        if not self.dp_shards_vocab or not getattr(self, "dp_sharded_dispatch", True):
             return False
         # Per-step: all ranks at one height. `is_draft` is its own question,
         # not shorthand for the flag below -- a drafter states uniformity per
@@ -778,9 +785,40 @@ class ParallelLMHead(VocabParallelEmbedding):
                 [x, x.new_zeros(max_num_tokens - num_local_tokens, x.shape[1])], dim=0
             )
 
-        # (dp_size * max_num_tokens, vocab_shard_size)
-        logits_shard, _ = self._dp_gathered_shard_logits(x, dp_group)
         start = dp_rank * max_num_tokens
+        dev_comm = getattr(dp_group, "device_communicator", None)
+        ca_comm = getattr(dev_comm, "ca_comm", None) if dev_comm is not None else None
+        if (
+            mode == "allgather"
+            and use_custom
+            and envs.ATOM_DP_LOGITS_PEER_EXCHANGE
+            and x.dtype == self.weight.dtype
+            and ca_comm is not None
+            and hasattr(ca_comm, "should_dp_logits_peer_exchange")
+            and ca_comm.should_dp_logits_peer_exchange(
+                max_num_tokens, vocab_shard_size, x.dtype
+            )
+        ):
+            if max_num_tokens == 0:
+                return x.new_empty(
+                    (0, 1, dp_size * vocab_shard_size), dtype=self.weight.dtype
+                )
+            gathered = dp_group.all_gather(x.contiguous(), dim=0, use_custom=use_custom)
+            logits_shard = ca_comm.dp_logits_inbox_view(
+                (dp_size * max_num_tokens, vocab_shard_size), x.dtype
+            )
+            self._vocab_shard_logits(gathered, dp_rank, dp_size, out=logits_shard)
+            exchanged = ca_comm.dp_logits_peer_exchange(
+                max_rows=max_num_tokens,
+                local_rows=num_local_tokens,
+                vshard=vocab_shard_size,
+                dtype=x.dtype,
+            )
+            if exchanged is not None:
+                return exchanged.unsqueeze(1)
+        else:
+            # (dp_size * max_num_tokens, vocab_shard_size)
+            logits_shard, _ = self._dp_gathered_shard_logits(x, dp_group)
 
         if mode == "argmax":
             # Reduce each shard to (max, global_id); exchange only

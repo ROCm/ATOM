@@ -48,6 +48,35 @@ def load_tokenizer(model: str, trust_remote_code: bool = False):
 
 def prepare_config(model, tokenizer=None, **kwargs):
     """The Config an engine's processes run with, and its tokenizer."""
+    from atom.process_env import setup_dsv41_gfx1250_process
+
+    par_cfg = kwargs.get("parallel_config")
+    spec_cfg = kwargs.get("speculative_config")
+    setup_dsv41_gfx1250_process(
+        model=model if isinstance(model, str) else None,
+        hf_config=kwargs.get("hf_config"),
+        tp_size=int(kwargs.get("tensor_parallel_size", 1) or 1),
+        pp_size=int(kwargs.get("pipeline_parallel_size", 1) or 1),
+        dp_size=int(
+            getattr(par_cfg, "data_parallel_size", kwargs.get("data_parallel_size", 1))
+            or 1
+        ),
+        dp_size_local=getattr(par_cfg, "data_parallel_size_local", None),
+        tp_size_local=getattr(par_cfg, "tensor_parallel_size_local", None),
+        enable_expert_parallel=bool(kwargs.get("enable_expert_parallel", False)),
+        enable_dp_attention=bool(kwargs.get("enable_dp_attention", False)),
+        kv_cache_dtype=str(kwargs.get("kv_cache_dtype", "bf16") or "bf16"),
+        max_num_seqs=int(kwargs.get("max_num_seqs", 512) or 512),
+        max_num_batched_tokens=int(
+            kwargs.get("max_num_batched_tokens", 16384) or 16384
+        ),
+        speculative_method=getattr(spec_cfg, "method", None),
+        num_speculative_tokens=int(getattr(spec_cfg, "num_speculative_tokens", 0) or 0),
+        enable_mixed_prefill_decode=bool(
+            kwargs.get("enable_mixed_prefill_decode", False)
+        ),
+        dp_load_balance=kwargs.get("dp_load_balance"),
+    )
     config_fields = {field.name for field in fields(Config)}
     config_kwargs = {k: v for k, v in kwargs.items() if k in config_fields}
     data_parallel_size = kwargs.get("data_parallel_size", 1)
@@ -327,6 +356,9 @@ class LLMEngine:
         """
         self.core_mgr.broadcast_utility_command_sync("clear_kv_cache")
         return True
+
+    def reset_idle_prefix_cache(self, timeout: float = 30.0) -> dict[str, Any]:
+        return self.core_mgr.reset_prefix_cache(timeout=timeout)
 
     def generate(
         self,

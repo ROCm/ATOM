@@ -29,10 +29,16 @@ write is AITER's, not ATOM's, which is why the rule's scan does not list it.
 
 from __future__ import annotations
 
+import glob
+import json
 import logging
 import os
+import re
+import shutil
+import subprocess
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
+from typing import Any
 
 from atom.metrics.prometheus import metrics_directory
 from atom.mono import polling_env
@@ -241,3 +247,368 @@ def set_compile_cache_dirs(*, inductor_cache: str, triton_cache: str) -> None:
     compile after it in this process uses them."""
     os.environ["TORCHINDUCTOR_CACHE_DIR"] = inductor_cache
     os.environ["TRITON_CACHE_DIR"] = triton_cache
+
+
+_FALSEY_ENV_VALUES = frozenset({"0", "false", "no", "off"})
+_TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
+_KFD_TARGET_TO_GFX = {
+    90402: "gfx942",
+    90500: "gfx950",
+    120500: "gfx1250",
+}
+_GFX_RE = re.compile(r"\b(gfx[0-9a-z]+(?:-[0-9a-z]+)*)\b", re.IGNORECASE)
+_CACHED_NATIVE_GFX: str | None = None
+_NATIVE_GFX_PROBED = False
+
+
+def _env_flag_on(raw: str | None, *, default: bool = False) -> bool:
+    if raw is None:
+        return default
+    val = raw.strip().lower()
+    if val in _TRUTHY_ENV_VALUES:
+        return True
+    if val in _FALSEY_ENV_VALUES:
+        return False
+    return default
+
+
+def _detect_gfx_arch(environ: Mapping[str, str]) -> str:
+    """Return the base ROCm GPU architecture (e.g. ``gfx1250``) without
+    initializing a HIP context in the parent process."""
+    for env_key in (
+        "GPU_ARCHS",
+        "FLYDSL_GPU_ARCH",
+        "MORI_GPU_ARCHS",
+        "PYTORCH_ROCM_ARCH",
+    ):
+        raw = environ.get(env_key, "").strip()
+        if raw and raw.lower() != "native":
+            token = raw.split(";")[0].split(",")[0].strip().lower()
+            if token.startswith("gfx"):
+                return token.split("-")[0]
+
+    global _CACHED_NATIVE_GFX, _NATIVE_GFX_PROBED
+    if _NATIVE_GFX_PROBED:
+        return _CACHED_NATIVE_GFX or ""
+
+    detected = ""
+    try:
+        for prop_path in sorted(
+            glob.glob("/sys/class/kfd/kfd/topology/nodes/*/properties")
+        ):
+            try:
+                with open(prop_path, encoding="utf-8") as fh:
+                    for line in fh:
+                        if line.startswith("gfx_target_version "):
+                            ver = int(line.split()[1])
+                            if ver > 0:
+                                if ver in _KFD_TARGET_TO_GFX:
+                                    detected = _KFD_TARGET_TO_GFX[ver]
+                                else:
+                                    maj = ver // 10000
+                                    min_v = (ver // 100) % 100
+                                    step = ver % 100
+                                    detected = f"gfx{maj}{min_v:x}{step:x}"
+                                break
+            except (OSError, ValueError, IndexError):
+                continue
+            if detected:
+                break
+    except (OSError, ValueError, IndexError):
+        detected = ""
+
+    if not detected:
+        rocminfo = shutil.which("rocminfo")
+        if rocminfo:
+            try:
+                res = subprocess.run(
+                    [rocminfo],
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    check=False,
+                    timeout=5,
+                )
+                for line in res.stdout.splitlines():
+                    match = _GFX_RE.search(line)
+                    if match:
+                        detected = match.group(1).lower().split("-")[0]
+                        break
+            except (OSError, subprocess.SubprocessError, ValueError):
+                detected = ""
+
+    _CACHED_NATIVE_GFX = detected
+    _NATIVE_GFX_PROBED = True
+    return detected
+
+
+def _is_deepseek_v41_model(
+    model: str | None,
+    hf_config: Any = None,
+) -> bool:
+    if hf_config is not None:
+        if getattr(hf_config, "model_type", None) == "deepseek_v41":
+            return True
+        archs = getattr(hf_config, "architectures", None) or ()
+        return "DeepseekV41ForCausalLM" in archs
+    if not isinstance(model, str) or not model:
+        return False
+    cfg_path = os.path.join(model, "config.json")
+    if os.path.isfile(cfg_path):
+        try:
+            with open(cfg_path, encoding="utf-8") as fh:
+                data = json.load(fh)
+            if not isinstance(data, dict):
+                return False
+            if data.get("model_type") == "deepseek_v41":
+                return True
+            archs = data.get("architectures") or ()
+            return "DeepseekV41ForCausalLM" in archs
+        except (OSError, ValueError, json.JSONDecodeError):
+            return False
+    return False
+
+
+def _int_or_default(raw: str | None, default: int) -> int:
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def dsv41_gfx1250_default_env(
+    *,
+    model: str | None = None,
+    hf_config: Any = None,
+    gfx_arch: str | None = None,
+    tp_size: int = 1,
+    pp_size: int = 1,
+    dp_size: int = 1,
+    dp_size_local: int | None = None,
+    tp_size_local: int | None = None,
+    enable_expert_parallel: bool = False,
+    enable_dp_attention: bool = False,
+    kv_cache_dtype: str = "bf16",
+    max_num_seqs: int = 512,
+    max_num_batched_tokens: int = 16384,
+    speculative_method: str | None = None,
+    num_speculative_tokens: int = 0,
+    enable_mixed_prefill_decode: bool = False,
+    dp_load_balance: str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Compute unset environment defaults for DeepSeek-V4.1 on ``gfx1250``.
+
+    Returns ``{}`` on non-``gfx1250`` targets, non-DeepSeek-V4.1 models, or when
+    ``ATOM_DSV41_OPT=0``. Individual variables already present in ``environ``
+    are never overwritten so explicit ``VAR=0`` escape hatches always win.
+    """
+    env_view = os.environ if environ is None else environ
+    if not _env_flag_on(env_view.get("ATOM_DSV41_OPT"), default=True):
+        return {}
+
+    base_arch = (
+        gfx_arch.strip().lower().split(";")[0].split("-")[0]
+        if gfx_arch is not None
+        else _detect_gfx_arch(env_view)
+    )
+    if base_arch != "gfx1250":
+        return {}
+
+    if not _is_deepseek_v41_model(model, hf_config=hf_config):
+        return {}
+
+    eff_dp = _int_or_default(env_view.get("ATOM_DP_SIZE"), int(dp_size or 1))
+    raw_dp_local = env_view.get("ATOM_DP_SIZE_LOCAL")
+    if raw_dp_local is not None and raw_dp_local.strip():
+        eff_dp_local: int | None = _int_or_default(raw_dp_local, eff_dp)
+    else:
+        eff_dp_local = dp_size_local
+
+    is_dep4 = bool(enable_expert_parallel or enable_dp_attention or eff_dp > 1)
+    candidates: dict[str, str] = {}
+
+    if is_dep4:
+        total_dp = max(eff_dp, int(tp_size or 1) if enable_dp_attention else 1)
+        single_node = True
+        if eff_dp_local is not None and eff_dp_local > 0 and eff_dp > 1:
+            single_node = eff_dp_local >= eff_dp
+        if (
+            tp_size_local is not None
+            and tp_size_local > 0
+            and tp_size_local < int(tp_size or 1)
+        ):
+            single_node = False
+        if not single_node and total_dp <= 1:
+            single_node = True
+
+        candidates.update(
+            {
+                "ATOM_DEP4_FAST_HOST": "1",
+                "ATOM_DSPARK_Q_SKIP_B48": "1",
+                "ATOM_DEP4_NARROW_TABLE": "0",
+                "ATOM_DSPARK_Q_POLICY": "auto",
+                "ATOM_DSV41_MOE_PRE_MONO": "1",
+                "ATOM_DSV41_ATTN_MONO": "1",
+                "ATOM_DSV41_ATTN_SANDWICH_IOD": "1",
+                "ATOM_DSV41_ATTN_WO_AB_IOD": "0",
+                "ATOM_DSV41_FUSED_A8W4_NORM_KV": "1",
+                "ATOM_DP_LOGITS_PEER_EXCHANGE": "1",
+                "ATOM_SHM_DP_COLLECTIVES": "1" if single_node else "0",
+                "AITER_DEP4_PHASE2": "1",
+                "AITER_MOE_LOC": "1",
+                "AITER_MOE_LOC_PW": "1024",
+                "AITER_MEGA_EVENTLESS_SHARED": "0",
+                "AITER_S1F_FAST_POLL": "8",
+                "AITER_COMBINE_FAST_SYNC": "1",
+                "AITER_COMBINE_ADAPTIVE_BLOCK": "1",
+                "AITER_EPS_DIRECT": "1",
+                "AITER_COMPACT_VEC_QUANT": "0",
+                "AITER_COMBINE_FUSE_SYNC": "0",
+                "AITER_PREFILL_IOD": "0" if int(max_num_seqs) == 64 else "1",
+                # Bare openai_server runtime defaults for DEP4 on gfx1250:
+                "ATOM_DP_LM_HEAD_MODE": "allgather",
+                "ATOM_MORI_V2": "1",
+                "MEGA_DISPATCH_WIRE": "fp4",
+                "MORI_SHMEM_HEAP_SIZE": "17179869184",
+                "MORI_GPU_ARCHS": "gfx1250",
+                "FLYDSL_GPU_ARCH": "gfx1250",
+                "AITER_MEGA_S1F": "1",
+                "AITER_S1F_BLOCK_RUNS": "4,2,8,8",
+                "AITER_S1F_ANY_TILE": "1",
+                "AITER_S1F_MAX_RECV": "0",
+                "AITER_TDM_COMPACT_ROUTE_UPTO": "1024",
+                "AITER_TDM_COMPACT_ROUTE_SPEC": "384,16",
+                "ATOM_ENGRAM_UVA": "1",
+                "ATOM_ENGRAM_UVA_COPY": "0",
+                "ATOM_DSV41_ROPE_HEAD_BLOCK": "1",
+                "ATOM_GC_THRESHOLD": "20000,50,50",
+                "ATOM_DISABLE_MMAP": "true",
+                "AITER_REUSE_IDENTICAL_COMM_GROUPS": "1",
+                "AITER_CUSTOM_AR_MIN_SIZE": "131072",
+                "AITER_CUSTOM_AR_MAX_SIZE": "8388608",
+                "HIP_FORCE_DEV_KERNARG": "1",
+                "HSA_ENABLE_SCRATCH_ASYNC_RECLAIM": "0",
+                "HSA_ENABLE_SDMA": "1",
+                "HSA_USE_SVM": "1",
+                "HSA_XNACK": "1",
+            }
+        )
+        if os.path.exists("/opt/rocm/lib/libamd_smi.so.27"):
+            candidates["MORI_AMD_SMI_PATH"] = "/opt/rocm/lib/libamd_smi.so.27"
+        if (
+            speculative_method == "dspark"
+            and int(num_speculative_tokens or 0) > 0
+            and not enable_mixed_prefill_decode
+            and not _env_flag_on(env_view.get("ATOM_ENABLE_RELAXED_MTP"), default=False)
+        ):
+            candidates["ATOM_SPEC_LOSSLESS_SAMPLING"] = "1"
+        if (dp_load_balance or "least_loaded") == "least_loaded" and not _env_flag_on(
+            env_view.get("ATOM_FRONTEND_PREFIX_HASH"), default=False
+        ):
+            candidates["ATOM_DP_SESSION_AFFINITY"] = "1"
+
+    elif int(tp_size or 1) == 4 and int(pp_size or 1) == 1:
+        kv_mode = (kv_cache_dtype or "").strip().lower()
+        tp4_mode = env_view.get("ATOM_DSV41_TP4_MODE", "").strip().lower()
+        attn_mode = env_view.get("ATOM_DSV41_A8W4_ATTN", "").strip().lower()
+        if (
+            kv_mode == "fp4"
+            and int(max_num_batched_tokens or 16384) <= 16384
+            and "ATOM_MONO_ENABLE" not in env_view
+            and tp4_mode != "pr4622"
+            and attn_mode != "off"
+        ):
+            # Match the validated TP4 FP4-KV recipe: HSA_ENABLE_SCRATCH_ASYNC_RECLAIM=1
+            # requires keeping HSA_USE_SVM, HIP_FORCE_DEV_KERNARG, and DEP4's
+            # prefill token-graph / UVA knobs unset.
+            candidates.update(
+                {
+                    "ATOM_MONO_ENABLE": "0",
+                    "ATOM_C16_COMPACT": "1",
+                    "AITER_C16_PHASE2": "1",
+                    "AITER_PREFER_LAMPORT_PLAIN_AR": "1",
+                    "AITER_C16_FUSED_H16_INV_ROPE": "1",
+                    "ATOM_DSV41_FUSED_A8W4_NORM_KV": "1",
+                    "ATOM_DSV41_MOE_PRE_MONO": "1",
+                    "ATOM_DSV41_ATTN_MONO": "1",
+                    "ATOM_DSV41_ATTN_SANDWICH_IOD": "1",
+                    "AITER_PREFILL_IOD": "1",
+                    "ATOM_DSPARK_PROB_DRAFT": "1",
+                    "ATOM_DSPARK_BLOCK_VERIFY": "1",
+                    "ATOM_DECODER_GRAPH_SIZES": "1,2,3,4,5,6,7,8,12,16",
+                    "ATOM_GC_THRESHOLD": "20000,50,50",
+                    "AITER_CUSTOM_AR_MIN_SIZE": "131072",
+                    "AITER_CUSTOM_AR_MAX_SIZE": "8388608",
+                    "FLYDSL_GPU_ARCH": "gfx1250",
+                    "HSA_ENABLE_SCRATCH_ASYNC_RECLAIM": "1",
+                    "HSA_XNACK": "1",
+                }
+            )
+
+    return {k: v for k, v in candidates.items() if k not in env_view}
+
+
+def setup_dsv41_gfx1250_process(
+    *,
+    model: str | None = None,
+    hf_config: Any = None,
+    gfx_arch: str | None = None,
+    tp_size: int = 1,
+    pp_size: int = 1,
+    dp_size: int = 1,
+    dp_size_local: int | None = None,
+    tp_size_local: int | None = None,
+    enable_expert_parallel: bool = False,
+    enable_dp_attention: bool = False,
+    kv_cache_dtype: str = "bf16",
+    max_num_seqs: int = 512,
+    max_num_batched_tokens: int = 16384,
+    speculative_method: str | None = None,
+    num_speculative_tokens: int = 0,
+    enable_mixed_prefill_decode: bool = False,
+    dp_load_balance: str | None = None,
+    _allow_in_pytest: bool = False,
+) -> dict[str, str]:
+    """Engine entrypoint setup for DeepSeek-V4.1 on ``gfx1250``.
+
+    Applies ``dsv41_gfx1250_default_env`` once before ``Config`` and worker
+    spawns so every engine/runner subprocess inherits identical settings.
+    Skipped inside pytest unless ``_allow_in_pytest=True`` or
+    ``ATOM_DSV41_OPT_IN_TESTS=1`` so unit tests never see implicit global
+    ``os.environ`` mutations.
+    """
+    if (
+        "PYTEST_CURRENT_TEST" in os.environ
+        and not _allow_in_pytest
+        and not _env_flag_on(os.environ.get("ATOM_DSV41_OPT_IN_TESTS"), default=False)
+    ):
+        return {}
+    applied = dsv41_gfx1250_default_env(
+        model=model,
+        hf_config=hf_config,
+        gfx_arch=gfx_arch,
+        tp_size=tp_size,
+        pp_size=pp_size,
+        dp_size=dp_size,
+        dp_size_local=dp_size_local,
+        tp_size_local=tp_size_local,
+        enable_expert_parallel=enable_expert_parallel,
+        enable_dp_attention=enable_dp_attention,
+        kv_cache_dtype=kv_cache_dtype,
+        max_num_seqs=max_num_seqs,
+        max_num_batched_tokens=max_num_batched_tokens,
+        speculative_method=speculative_method,
+        num_speculative_tokens=num_speculative_tokens,
+        enable_mixed_prefill_decode=enable_mixed_prefill_decode,
+        dp_load_balance=dp_load_balance,
+    )
+    if applied:
+        _apply(applied)
+        logger.info(
+            "Applied %d DeepSeek-V4.1 gfx1250 default environment settings",
+            len(applied),
+        )
+    return applied

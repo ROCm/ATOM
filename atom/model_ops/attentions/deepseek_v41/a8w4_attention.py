@@ -38,15 +38,60 @@ def supports_a8w4_attention(query, softmax_scale):
     )
 
 
-def supports_fused_a8w4_attention(device, q_shape, softmax_scale, rope):
-    """Check the raw-Q, quantized-output ASM interface."""
-    return _fused_a8w4_supported(
-        device,
-        q_shape,
-        softmax_scale,
-        rope.rope_dim,
-        rope.cos_cache.dtype,
-        rope.sin_cache.dtype,
+def supports_fused_a8w4_attention(
+    device_or_query, q_shape_or_scale, scale_or_rope, rope=None, *, q_shape=None
+):
+    """Check the raw-Q, quantized-output ASM interface.
+
+    Supports both ``(device, q_shape, softmax_scale, rope)`` and
+    ``(query, softmax_scale, rope, *, q_shape=None)``. H16 uses the
+    quantized-Q interface even when inverse RoPE is fused; never pass its
+    buffers to the H64 raw-Q entry.
+    """
+    if rope is None:
+        query = device_or_query
+        softmax_scale = q_shape_or_scale
+        rope_obj = scale_or_rope
+        if getattr(query, "dtype", torch.bfloat16) != torch.bfloat16:
+            return False
+        raw_shape = query.shape if q_shape is None else q_shape
+        shape = (
+            raw_shape
+            if len(raw_shape) == 3 and isinstance(raw_shape[0], int)
+            else (
+                int(torch.Size(raw_shape[:-2]).numel()),
+                int(raw_shape[-2]),
+                int(raw_shape[-1]),
+            )
+        )
+        device = getattr(query, "device", None)
+    else:
+        device = device_or_query
+        shape = tuple(q_shape_or_scale)
+        softmax_scale = scale_or_rope
+        rope_obj = rope
+    if shape[-2] == 16:
+        return False
+    if "_fused_a8w4_supported" in globals():
+        return _fused_a8w4_supported(
+            device,
+            shape,
+            softmax_scale,
+            rope_obj.rope_dim,
+            rope_obj.cos_cache.dtype,
+            rope_obj.sin_cache.dtype,
+        )
+    return (
+        _a8w4_backend(
+            device,
+            shape,
+            softmax_scale,
+            torch.bfloat16,
+            rope_dim=rope_obj.rope_dim,
+            cos_dtype=rope_obj.cos_cache.dtype,
+            sin_dtype=rope_obj.sin_cache.dtype,
+        )
+        == "asm"
     )
 
 

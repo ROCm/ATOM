@@ -3,7 +3,9 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """CSA2 model projections; cache storage and sparse kernels have separate owners."""
 
+import functools
 import logging
+import os
 
 import torch
 from aiter import QuantType
@@ -27,6 +29,9 @@ from torch import nn
 from atom.model_ops.attentions.deepseek_v41.a8w4_attention import (
     supports_a8w4_attention,
     supports_fused_a8w4_attention,
+)
+from atom.model_ops.attentions.deepseek_v41.fp8_attention import (
+    _split as _split_kv_planes,
 )
 from atom.model_ops.attentions.deepseek_v41.fp8_attention import (
     fused_a8w4_attention,
@@ -65,7 +70,422 @@ from atom.model_ops.linear import (
 from atom.model_ops.utils import atom_parameter
 from atom.model_ops.v4_kernels import sparse_attn_v4_paged_2src
 from atom.utils import envs, forward_context
-from atom.utils.region_graph import eager_region, forks, join_stream
+from atom.utils.region_graph import _recorder, eager_region, forks, join_stream
+
+try:
+    from aiter.ops.dsv41_attn_mono import BUCKET_SET as _ATTN_MONO_BUCKETS
+    from aiter.ops.dsv41_attn_mono import QKV_Q_BUCKET_SET as _QKV_Q_MONO_BUCKETS
+    from aiter.ops.dsv41_attn_mono import RING_CONST as _ATTN_MONO_RING_CONST
+    from aiter.ops.dsv41_attn_mono import WO_AB_BUCKET_SET as _WO_AB_MONO_BUCKETS
+    from aiter.ops.dsv41_attn_mono import enabled as _attn_mono_enabled
+    from aiter.ops.dsv41_attn_mono import sandwich_iod_enabled as _sandwich_iod_enabled
+    from aiter.ops.dsv41_attn_mono import try_attn_mono as _try_attn_mono
+    from aiter.ops.dsv41_attn_mono import try_qkv_q_iod_mono as _try_qkv_q_iod_mono
+    from aiter.ops.dsv41_attn_mono import try_wo_ab_iod_mono as _try_wo_ab_iod_mono
+
+    try:
+        from aiter.ops.dsv41_attn_mono import IOD_BUCKET_SET as _ATTN_MONO_IOD_BUCKETS
+    except ImportError:
+        _ATTN_MONO_IOD_BUCKETS = frozenset()
+    if not isinstance(_ATTN_MONO_IOD_BUCKETS, (set, frozenset)):
+        _ATTN_MONO_IOD_BUCKETS = frozenset()
+except ModuleNotFoundError as _attn_mono_exc:
+    if _attn_mono_exc.name != "aiter.ops.dsv41_attn_mono":
+        raise
+    _ATTN_MONO_BUCKETS = frozenset()
+    _ATTN_MONO_IOD_BUCKETS = frozenset()
+    _QKV_Q_MONO_BUCKETS = frozenset()
+    _WO_AB_MONO_BUCKETS = frozenset()
+    _ATTN_MONO_RING_CONST = 133
+    _attn_mono_enabled = None
+    _sandwich_iod_enabled = None
+    _try_attn_mono = None
+    _try_qkv_q_iod_mono = None
+    _try_wo_ab_iod_mono = None
+
+if isinstance(_ATTN_MONO_RING_CONST, bool) or not isinstance(
+    _ATTN_MONO_RING_CONST, int
+):
+    _ATTN_MONO_BUCKETS = frozenset()
+    _ATTN_MONO_IOD_BUCKETS = frozenset()
+    _QKV_Q_MONO_BUCKETS = frozenset()
+    _WO_AB_MONO_BUCKETS = frozenset()
+    _ATTN_MONO_RING_CONST = 133
+    _attn_mono_enabled = None
+    _sandwich_iod_enabled = None
+    _try_attn_mono = None
+    _try_qkv_q_iod_mono = None
+    _try_wo_ab_iod_mono = None
+
+try:
+    from aiter.ops.flydsl.dep4 import active as _dep4_active
+except ModuleNotFoundError:
+    _dep4_active = None
+
+
+class _AttnMonoQProbe:
+    __slots__ = ("device", "dtype", "shape")
+
+    def __init__(self, shape: tuple[int, ...], device: torch.device) -> None:
+        self.shape = shape
+        self.dtype = torch.bfloat16
+        self.device = device
+
+
+def _tr_hybrid_configured(ctx=None) -> bool:
+    if ctx is None:
+        ctx = forward_context.get_forward_context()
+    if getattr(ctx, "tr_graph", None) is not None:
+        return True
+    atom_cfg = getattr(ctx, "atom_config", None)
+    if atom_cfg is not None and not getattr(atom_cfg, "enforce_eager", False):
+        cg_mode = getattr(
+            getattr(atom_cfg, "compilation_config", None), "cudagraph_mode", None
+        )
+        if (
+            cg_mode is not None
+            and hasattr(cg_mode, "uses_tr_hybrid")
+            and cg_mode.uses_tr_hybrid()
+        ):
+            return True
+    return False
+
+
+def _try_decode_qkv_q_mono_for(
+    layer, hidden, hidden_scale, cache, step, rope, queries, hidden_fp8
+):
+    """3-op front fusion (`wqkv_a + dual_rmsnorm_fused_kv_ring + wq_b_iod4_s102`) for `rows in {144..384}`."""
+    if (
+        _try_qkv_q_iod_mono is None
+        or _sandwich_iod_enabled is None
+        or not _sandwich_iod_enabled()
+        or _dep4_active is None
+        or not _dep4_active()
+        or torch.compiler.is_compiling()
+        or _recorder() is not None
+        or type(layer) is not Attention
+        or layer.compressor is not None
+        or layer.indexer is not None
+        or queries is not None
+        or hidden_scale is None
+        or not getattr(step, "decode", False)
+        or not getattr(step, "requests", None)
+        or not getattr(cache, "packed", False)
+        or not getattr(cache, "window_fp8", False)
+        or envs.ATOM_DSV41_A8W4_ATTN == "off"
+        or (layer.heads, layer.head_dim, layer.groups, layer.o_rank)
+        != (64, 512, 8, 1024)
+        or getattr(layer.wo_b, "tp_size", 1) != 1
+        or not layer._fuse_woa_quant
+        or getattr(layer.wqkv_a, "runs_bf16", False)
+        or getattr(layer.wq_b, "runs_bf16", False)
+        or getattr(layer.wo_a, "runs_bf16", False)
+        or getattr(layer.wo_b, "runs_bf16", False)
+        or getattr(layer.wqkv_a, "bias", None) is not None
+        or getattr(layer.wq_b, "bias", None) is not None
+        or not isinstance(layer.qk_norm, DualRMSNormMXFP8)
+        or getattr(rope, "rope_dim", None) != 64
+    ):
+        return None
+
+    from atom.utils.tbo.ubatching import tbo_active
+
+    if tbo_active():
+        return None
+    ctx = forward_context.get_forward_context()
+    if _tr_hybrid_configured(ctx):
+        return None
+    fwd = getattr(ctx, "context", None)
+    if fwd is not None and (
+        getattr(fwd, "is_prefill", False) or getattr(fwd, "is_draft", False)
+    ):
+        return None
+    meta = getattr(ctx, "attn_metadata", None)
+    if meta is not None and getattr(meta, "image_mask", None) is not None:
+        return None
+    if int(getattr(step, "max_q_len", 6)) != 6:
+        return None
+
+    x_src = hidden if hidden_fp8 is None else hidden_fp8
+    if not isinstance(x_src, torch.Tensor) or x_src.dtype != FP8_DTYPE:
+        return None
+    leading_shape = tuple(hidden.shape[:-1])
+    rows = hidden.shape[:-1].numel()
+    if (
+        rows not in _QKV_Q_MONO_BUCKETS
+        or int(getattr(step, "running_tokens", -1)) != rows
+    ):
+        return None
+
+    window = cache.geometry.window(layer.spec.layer_id, cache.num_pages)
+    if (
+        int(window.ring_slots) != _ATTN_MONO_RING_CONST
+        or int(window.slot_rows) != _ATTN_MONO_RING_CONST
+        or int(window.ring_stride) != _ATTN_MONO_RING_CONST
+        or int(window.run_rows) != _ATTN_MONO_RING_CONST
+        or int(window.ring_start) == 1
+        or int(window.ring_start) < 0
+    ):
+        return None
+
+    positions = cache.rope_positions(step)
+    if positions.dtype != torch.int64:
+        return None
+
+    q_shape = (rows, layer.heads, layer.head_dim)
+    if not supports_fused_a8w4_attention(
+        _AttnMonoQProbe(q_shape, x_src.device),
+        layer.softmax_scale,
+        rope,
+        q_shape=q_shape,
+    ):
+        return None
+
+    ring_data, ring_scale = _split_kv_planes(
+        cache.ring_view(layer.spec.layer_id), layer.head_dim
+    )
+    return _try_qkv_q_iod_mono(
+        x_fp8=x_src.reshape(rows, -1),
+        x_scale=hidden_scale.reshape(rows, -1),
+        wqkv_w=layer.wqkv_a.weight,
+        wqkv_ws=layer.wqkv_a.weight_scale,
+        q_norm_w=layer.qk_norm.q_norm.weight,
+        k_norm_w=layer.qk_norm.k_norm.weight,
+        eps_q=layer.qk_norm.q_norm.eps,
+        eps_k=layer.qk_norm.k_norm.eps,
+        amax_floor=layer.qk_norm.amax_floor,
+        wqb_w=layer.wq_b.weight,
+        wqb_ws=layer.wq_b.weight_scale,
+        cos_cache=rope.cos_cache,
+        sin_cache=rope.sin_cache,
+        positions=positions.flatten(),
+        ring_data=ring_data.view(torch.uint8),
+        ring_scale=ring_scale.view(torch.uint8),
+        batch_ids=step.batch_ids,
+        cu_seqlens_q=step.cu_seqlens_q,
+        slots=step.slots,
+        ring_start=int(window.ring_start),
+        ring_slots=int(window.ring_slots),
+        slot_rows=int(window.slot_rows),
+        ring_stride=int(window.ring_stride),
+        run_rows=int(window.run_rows),
+        leading_shape=leading_shape,
+    )
+
+
+def _try_decode_wo_ab_mono_for(layer, x_fp8, x_scale, leading_shape, dtype):
+    """2-op back fusion (`wo_a_iod4 + wob1_hoist + wo_b_iod4_s102`) across all 40 target layers."""
+    if (
+        _try_wo_ab_iod_mono is None
+        or _sandwich_iod_enabled is None
+        or not _sandwich_iod_enabled()
+        or _dep4_active is None
+        or not _dep4_active()
+        or dtype != torch.bfloat16
+        or torch.compiler.is_compiling()
+        or _recorder() is not None
+        or type(layer) is not Attention
+        or not layer._fuse_woa_quant
+        or (layer.heads, layer.head_dim, layer.groups, layer.o_rank)
+        != (64, 512, 8, 1024)
+        or getattr(layer.wo_b, "tp_size", 1) != 1
+        or getattr(layer.wo_a, "runs_bf16", False)
+        or getattr(layer.wo_b, "runs_bf16", False)
+        or getattr(layer.wo_a, "bias", None) is not None
+        or getattr(layer.wo_b, "bias", None) is not None
+    ):
+        return None
+
+    rows = 1
+    for d in leading_shape:
+        rows *= int(d)
+    if rows not in _WO_AB_MONO_BUCKETS:
+        return None
+
+    from atom.utils.tbo.ubatching import tbo_active
+
+    if tbo_active():
+        return None
+    ctx = forward_context.get_forward_context()
+    if _tr_hybrid_configured(ctx):
+        return None
+    fwd = getattr(ctx, "context", None)
+    if fwd is not None and (
+        getattr(fwd, "is_prefill", False) or getattr(fwd, "is_draft", False)
+    ):
+        return None
+    meta = getattr(ctx, "attn_metadata", None)
+    if (
+        meta is None
+        or getattr(meta, "queries", None) is not None
+        or getattr(meta, "image_mask", None) is not None
+    ):
+        return None
+    step = getattr(meta, "step", None)
+    if (
+        step is None
+        or not getattr(step, "decode", False)
+        or not getattr(step, "requests", None)
+        or int(getattr(step, "running_tokens", -1)) != rows
+    ):
+        return None
+
+    return _try_wo_ab_iod_mono(
+        x_fp8=x_fp8,
+        x_scale=x_scale,
+        woa_w=layer.wo_a.weight,
+        woa_ws=layer.wo_a.weight_scale,
+        wob_w=layer.wo_b.weight,
+        wob_ws=layer.wo_b.weight_scale,
+        leading_shape=tuple(leading_shape),
+    )
+
+
+def _try_decode_attn_mono_for(
+    layer, hidden, hidden_scale, cache, step, rope, queries, hidden_fp8
+):
+    """Module-level dispatcher so `SimpleNamespace` test doubles never fail `AttributeError`."""
+    if (
+        _try_attn_mono is None
+        or _attn_mono_enabled is None
+        or not _attn_mono_enabled()
+        or torch.compiler.is_compiling()
+        or _recorder() is not None
+        or type(layer) is not Attention
+        or layer.compressor is not None
+        or layer.indexer is not None
+        or queries is not None
+        or hidden_scale is None
+        or not getattr(step, "decode", False)
+        or not getattr(step, "requests", None)
+        or not getattr(cache, "packed", False)
+        or not getattr(cache, "window_fp8", False)
+        or envs.ATOM_DSV41_A8W4_ATTN == "off"
+        or (layer.heads, layer.head_dim, layer.groups, layer.o_rank)
+        != (64, 512, 8, 1024)
+        or getattr(layer.wo_b, "tp_size", 1) != 1
+        or not layer._fuse_woa_quant
+        or getattr(layer.wqkv_a, "runs_bf16", False)
+        or getattr(layer.wq_b, "runs_bf16", False)
+        or getattr(layer.wo_a, "runs_bf16", False)
+        or getattr(layer.wo_b, "runs_bf16", False)
+        or getattr(layer.wqkv_a, "bias", None) is not None
+        or getattr(layer.wq_b, "bias", None) is not None
+        or getattr(layer.wo_a, "bias", None) is not None
+        or getattr(layer.wo_b, "bias", None) is not None
+        or not isinstance(layer.qk_norm, DualRMSNormMXFP8)
+        or getattr(rope, "rope_dim", None) != 64
+    ):
+        return None
+
+    from atom.utils.tbo.ubatching import tbo_active
+
+    if tbo_active():
+        return None
+    ctx = forward_context.get_forward_context()
+    if _tr_hybrid_configured(ctx):
+        return None
+    fwd = getattr(ctx, "context", None)
+    if fwd is not None and (
+        getattr(fwd, "is_prefill", False) or getattr(fwd, "is_draft", False)
+    ):
+        return None
+    meta = getattr(ctx, "attn_metadata", None)
+    if meta is not None and getattr(meta, "image_mask", None) is not None:
+        return None
+    if int(getattr(step, "max_q_len", 6)) != 6:
+        return None
+
+    x_src = hidden if hidden_fp8 is None else hidden_fp8
+    if not isinstance(x_src, torch.Tensor) or x_src.dtype != FP8_DTYPE:
+        return None
+    leading_shape = tuple(hidden.shape[:-1])
+    rows = hidden.shape[:-1].numel()
+    if (
+        rows not in _ATTN_MONO_BUCKETS
+        or int(getattr(step, "running_tokens", -1)) != rows
+    ):
+        return None
+    if rows in _ATTN_MONO_IOD_BUCKETS and (
+        os.environ.get("ATOM_DSV41_ATTN_MONO_IOD", "0") != "1"
+        or _dep4_active is None
+        or not _dep4_active()
+    ):
+        return None
+
+    window = cache.geometry.window(layer.spec.layer_id, cache.num_pages)
+    if (
+        int(window.ring_slots) != _ATTN_MONO_RING_CONST
+        or int(window.slot_rows) != _ATTN_MONO_RING_CONST
+        or int(window.ring_stride) != _ATTN_MONO_RING_CONST
+        or int(window.run_rows) != _ATTN_MONO_RING_CONST
+        or int(window.ring_start) == 1
+        or int(window.ring_start) < 0
+    ):
+        return None
+
+    positions = cache.rope_positions(step)
+    if positions.dtype != torch.int64:
+        return None
+
+    q_shape = (rows, layer.heads, layer.head_dim)
+    if not supports_fused_a8w4_attention(
+        _AttnMonoQProbe(q_shape, x_src.device),
+        layer.softmax_scale,
+        rope,
+        q_shape=q_shape,
+    ):
+        return None
+
+    prefix, prefix_indptr, second, second_indptr = cache.attention_indices(
+        layer.spec, step, a8w4=True
+    )
+    csa_data, csa_scale = _split_kv_planes(
+        cache.main_view(layer.spec.kv_owner), layer.head_dim, torch.float8_e4m3fn
+    )
+    ring_data, ring_scale = _split_kv_planes(
+        cache.ring_view(layer.spec.layer_id), layer.head_dim
+    )
+    return _try_attn_mono(
+        x_fp8=x_src.reshape(rows, -1),
+        x_scale=hidden_scale.reshape(rows, -1),
+        wqkv_w=layer.wqkv_a.weight,
+        wqkv_ws=layer.wqkv_a.weight_scale,
+        q_norm_w=layer.qk_norm.q_norm.weight,
+        k_norm_w=layer.qk_norm.k_norm.weight,
+        eps_q=layer.qk_norm.q_norm.eps,
+        eps_k=layer.qk_norm.k_norm.eps,
+        amax_floor=layer.qk_norm.amax_floor,
+        wqb_w=layer.wq_b.weight,
+        wqb_ws=layer.wq_b.weight_scale,
+        cos_cache=rope.cos_cache,
+        sin_cache=rope.sin_cache,
+        positions=positions.flatten(),
+        ring_data=ring_data.view(torch.uint8),
+        ring_scale=ring_scale.view(torch.uint8),
+        batch_ids=step.batch_ids,
+        cu_seqlens_q=step.cu_seqlens_q,
+        slots=step.slots,
+        ring_start=int(window.ring_start),
+        ring_slots=int(window.ring_slots),
+        slot_rows=int(window.slot_rows),
+        ring_stride=int(window.ring_stride),
+        run_rows=int(window.run_rows),
+        csa_data=csa_data,
+        csa_scale=csa_scale,
+        kv_indptr_prefix=prefix_indptr,
+        kv_indices_prefix=prefix,
+        kv_indptr_extend=second_indptr,
+        kv_indices_extend=second,
+        attn_sink=layer.attn_sink,
+        softmax_scale=layer.softmax_scale,
+        woa_w=layer.wo_a.weight,
+        woa_ws=layer.wo_a.weight_scale,
+        wob_w=layer.wo_b.weight,
+        wob_ws=layer.wo_b.weight_scale,
+        leading_shape=leading_shape,
+    )
+
 
 from .config import AttentionMode
 from .layers import converted_linear_config, native_quant_config
@@ -373,6 +793,7 @@ class Attention(nn.Module):
         )
         self._fused_attention_support = None
         self._norm_rope_a8w4 = fused_norm and envs.ATOM_DSV41_A8W4_NORM_ROPE
+        self._h16_inverse = os.getenv("AITER_C16_FUSED_H16_INV_ROPE") == "1"
         self.wo_b = RowParallelLinear(
             config.o_groups * self.o_rank,
             config.hidden_size,
@@ -502,6 +923,12 @@ class Attention(nn.Module):
         )
 
     def _project_quantized_out(self, x_fp8, x_scale, leading_shape, dtype):
+        if self._fuse_woa_quant:
+            woab_fn = getattr(self, "_try_decode_wo_ab_mono", None)
+            if woab_fn is not None:
+                woab_out = woab_fn(x_fp8, x_scale, leading_shape, dtype)
+                if woab_out is not None:
+                    return woab_out
         wo_a_w = self.wo_a.weight.view(self.groups, self.o_rank, -1)
         wo_a_ws = self.wo_a.weight_scale.view(self.groups, self.o_rank // 32, -1)
         if self._fuse_woa_quant:
@@ -547,8 +974,10 @@ class Attention(nn.Module):
 
     def _a8w4_fusions(self, hidden, cache, rope, queries):
         """Select the raw BF16-Q ASM path and its optional KV norm fusion."""
-        if not (self._fused_a8w4 and cache.packed):
+        if not (getattr(self, "_fused_a8w4", False) and cache.packed):
             return False, False
+        import os as _os
+
         # wq_b returns BF16. Only the rows that reach it count toward the ASM
         # limit, even though the dual RMSNorm still prepares KV for every row.
         rows = int(
@@ -560,7 +989,12 @@ class Attention(nn.Module):
             self.softmax_scale,
             rope,
         )
-        return fused_a8w4, fused_a8w4 and self._norm_rope_a8w4 and cache.window_fp8
+        norm_ok = (
+            self._norm_rope_a8w4
+            and cache.window_fp8
+            and _os.environ.get("ATOM_DSV41_FUSED_A8W4_NORM_KV", "1") != "0"
+        )
+        return fused_a8w4, fused_a8w4 and norm_ok
 
     def _use_a8w4_attention(self, query, cache):
         """The choice precedes RoPE: Q8 production does not rotate BF16 Q."""
@@ -639,11 +1073,61 @@ class Attention(nn.Module):
             torch.cuda.current_stream().wait_stream(self.compress_stream)
         self.indexer.score(*projected, cache, step)
 
+    def _try_decode_attn_mono(
+        self, hidden, hidden_scale, cache, step, rope, queries, hidden_fp8
+    ):
+        """Dispatch eligible 32-layer SWA/REUSE decode buckets (`rows <= 384`) to 7-op `attn_mono`."""
+        return _try_decode_attn_mono_for(
+            self, hidden, hidden_scale, cache, step, rope, queries, hidden_fp8
+        )
+
+    def _try_decode_qkv_q_mono(
+        self, hidden, hidden_scale, cache, step, rope, queries, hidden_fp8
+    ):
+        """Dispatch eligible 32-layer SWA/REUSE decode buckets (`144..384`) to 3-op `qkv_q_iod`."""
+        return _try_decode_qkv_q_mono_for(
+            self, hidden, hidden_scale, cache, step, rope, queries, hidden_fp8
+        )
+
+    def _try_decode_wo_ab_mono(self, x_fp8, x_scale, leading_shape, dtype):
+        """Dispatch eligible 40-layer decode buckets (`144..480`) to 2-op `wo_ab_iod`."""
+        return _try_decode_wo_ab_mono_for(self, x_fp8, x_scale, leading_shape, dtype)
+
     def forward(
         self, hidden, hidden_scale, cache, step, rope, queries=None, *, hidden_fp8=None
     ):
         """``queries``: bounded replay's `QueryRows`, the rows of ``step`` this
         layer is asked outputs for; KV is still every row's."""
+        mono_fn = getattr(self, "_try_decode_attn_mono", None)
+        if mono_fn is not None:
+            mono_out = mono_fn(
+                hidden, hidden_scale, cache, step, rope, queries, hidden_fp8
+            )
+            if mono_out is not None:
+                return mono_out
+        qkv_q_fn = getattr(self, "_try_decode_qkv_q_mono", None)
+        if qkv_q_fn is not None:
+            qkv_q_out = qkv_q_fn(
+                hidden, hidden_scale, cache, step, rope, queries, hidden_fp8
+            )
+            if qkv_q_out is not None:
+                step.attention_inputs = False, None, None, None
+                x_fp8, x_scale = self._fused_output_buffers(
+                    qkv_q_out.shape[:-2].numel(), qkv_q_out.device
+                )
+                self._attend_fused_a8w4(
+                    qkv_q_out,
+                    None,
+                    cache,
+                    step,
+                    rope,
+                    queries,
+                    x_fp8,
+                    x_scale.view(torch.uint8),
+                )
+                return self._project_quantized_out(
+                    x_fp8, x_scale, qkv_q_out.shape[:-2], qkv_q_out.dtype
+                )
         compressed = self._fork_compress(hidden, cache, step, rope)
         q_lora, kv_pre = self.project_qkv(
             hidden if hidden_fp8 is None else hidden_fp8, hidden_scale
@@ -679,7 +1163,17 @@ class Attention(nn.Module):
         # joined -- with or without a forked scorer (`ATOM_DSV41_SIDE_STREAMS`
         # 1 forks the compressor alone).
         join_stream(self.index_stream, self.compress_stream)
-        if fused or fused_a8w4:
+        h16_inverse = (
+            getattr(self, "_h16_inverse", False) is True
+            and getattr(cache, "packed", False)
+            and (self.heads, self.head_dim, self.groups) == (16, 512, 2)
+            and not self.wo_a.runs_bf16
+            and query.dtype == torch.bfloat16
+            and envs.ATOM_DSV41_A8W4_ATTN != "off"
+            and (prepared is None or prepared[0])
+            and _gfx1250(query.device)
+        )
+        if fused or fused_a8w4 or h16_inverse:
             x_fp8, x_scale = self._fused_output_buffers(
                 query.shape[:-2].numel(), query.device
             )
@@ -688,6 +1182,18 @@ class Attention(nn.Module):
             if fused_a8w4 and not norm_a8w4:
                 self._attend_fused_a8w4(
                     query, kv_normed, cache, step, rope, queries, x_fp8, out_scale
+                )
+            elif h16_inverse:
+                self._attend(
+                    query,
+                    cache,
+                    step,
+                    queries,
+                    prepared,
+                    rope=rope,
+                    h16_inverse=True,
+                    out=x_fp8,
+                    out_scale=out_scale,
                 )
             else:
                 self._attend(
@@ -787,12 +1293,16 @@ class Attention(nn.Module):
         if not step.requests:
             self._zero_mxfp8(out, out_scale)
             return
-        # ASM rotates Q. Write Decode's KV into the ring now. A prefill either
-        # snapshots the window and commits its rows here (the fused producer)
-        # or stages its KV until attention has consumed the previous window.
-        kv, window_kv = cache.rope_quant_window(
-            self.spec.layer_id, None, kv_normed, rope, step, a8w4=True
-        )
+        # ASM rotates Q. Write Decode's KV into the ring now (unless already
+        # folded into `norm_rope_quant_window` or `qkv_q_iod`), or stage
+        # Prefill's KV until attention has consumed the previous window.
+        if kv_normed is None:
+            _, _, kv, window_kv = step.attention_inputs
+            step.attention_inputs = None
+        else:
+            kv, window_kv = cache.rope_quant_window(
+                self.spec.layer_id, None, kv_normed, rope, step, a8w4=True
+            )
         self._attend(
             query,
             cache,
@@ -816,22 +1326,23 @@ class Attention(nn.Module):
         *,
         rope=None,
         fused=False,
+        h16_inverse=False,
         out=None,
         out_scale=None,
     ):
         """Consume live sources in one of two output modes.
 
-        `fused=True` writes inverse-rotated MXFP8 into the caller's `out` and
-        `out_scale` graph buffers and returns None. Otherwise return BF16
-        attention for `_project_out`.
+        Raw-Q fusion and H16 inverse fusion both fill graph-owned MXFP8
+        buffers and return None. Only the former rotates Q here. Otherwise
+        return BF16 attention for `_project_out`.
         """
-        if fused:
+        if fused or h16_inverse:
             assert out is not None and out_scale is not None
             out_scale = out_scale.view(torch.float8_e8m0fnu)
         else:
             assert out is None and out_scale is None
         if not step.requests:  # a dummy prefill on a token graph
-            if fused:
+            if fused or h16_inverse:
                 self._zero_mxfp8(out, out_scale)
                 return None
             return query
@@ -848,6 +1359,10 @@ class Attention(nn.Module):
         pool = cache.main_view(self.spec.kv_owner)
         if cache.packed and not a8w4:
             pool = (pool, cache.ring_view(self.spec.layer_id))
+        if h16_inverse:
+            positions = (
+                cache.rope_positions(step) if queries is None else queries.positions
+            )
         kwargs = {"out": flat_query}
         if fused:
             attend = fused_a8w4_attention if a8w4 else fused_sparse_attn_v41_paged_2src
@@ -865,6 +1380,14 @@ class Attention(nn.Module):
             attending = tuple(part.flatten(0, 1) for part in query_fp8)
             if a8w4:
                 kwargs["pool_scale_dtype"] = torch.float8_e4m3fn
+                if h16_inverse:
+                    kwargs["inverse_rope_out"] = (
+                        positions,
+                        rope.cos_cache,
+                        rope.sin_cache,
+                        out,
+                        out_scale,
+                    )
         elif cache.kv_fp8:
             attend = sparse_attn_v41_paged_2src_bf16
             attending = flat_query
@@ -927,4 +1450,35 @@ class Attention(nn.Module):
             )
             # Preserve the prior ring until every query has consumed its prefix.
             cache.write_window(self.spec.layer_id, window_kv, step)
+        if h16_inverse:
+            if output is not None:
+                _log_h16_decline("metadata or provider" if a8w4 else "not A8W4")
+                inverse_rope_group_quant(
+                    output.reshape(-1, self.heads, self.head_dim),
+                    positions.flatten().contiguous().long(),
+                    rope.cos_cache.contiguous(),
+                    rope.sin_cache.contiguous(),
+                    num_groups=self.groups,
+                    quant_group_size=32,
+                    x_fp8=out,
+                    x_scale=out_scale,
+                )
+            return None
         return None if fused else output
+
+
+@functools.cache
+def _gfx1250(device):
+    return (
+        device.type == "cuda"
+        and torch.version.hip is not None
+        and torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
+        == "gfx1250"
+    )
+
+
+@functools.cache
+def _log_h16_decline(reason):
+    logger.warning(
+        "H16 inverse RoPE fusion declined (%s); using separate kernels", reason
+    )

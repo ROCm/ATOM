@@ -31,6 +31,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from atom.model_engine.dep4 import dep4_fast_host
 from atom.model_engine.sequence import BlockTable
 
 logger = logging.getLogger("atom")
@@ -69,6 +70,7 @@ class BlockTableDeltaEncoder:
         # req_id -> (version, length) as last published to the workers.
         self._published: dict[int, tuple[int, int]] = {}
         self._full_send_reason: str | None = None
+        self._skip_empty_tails = dep4_fast_host()
 
     def encode_rpc(self, func_name: str, args: tuple) -> tuple:
         """Encode `args` if this is a forward, otherwise pass them through."""
@@ -102,6 +104,9 @@ class BlockTableDeltaEncoder:
         tails: list[np.ndarray] = []
         published: dict[int, tuple[int, int]] = {}
 
+        skip_empty = self._skip_empty_tails and not getattr(
+            batch, "total_seqs_num_prefill", 0
+        )
         for i, (req_id, row) in enumerate(zip(req_ids, rows, strict=True)):
             req_id = int(req_id)
             row_len = len(row)
@@ -115,13 +120,17 @@ class BlockTableDeltaEncoder:
                 if last_version == row.version and last_len <= row_len:
                     base = last_len
             base_lengths[i] = base
-            # Zero-copy view of the ids this step added; `np.concatenate`
-            # below is the only pass over them.
-            tails.append(
-                np.frombuffer(
-                    row, dtype=_I32, count=row_len - base, offset=_I32.itemsize * base
+            # No view is needed for an unchanged row: the repeated offset
+            # encodes it. Still concatenate nonempty tails into owned storage.
+            if row_len != base or not skip_empty:
+                tails.append(
+                    np.frombuffer(
+                        row,
+                        dtype=_I32,
+                        count=row_len - base,
+                        offset=_I32.itemsize * base,
+                    )
                 )
-            )
             tail_offsets[i + 1] = tail_offsets[i] + (row_len - base)
             published[req_id] = (row.version, row_len)
 

@@ -184,14 +184,13 @@ class DSparkProposer(Drafter):
 
         Lossless armed, ``block`` records the sampled head, and
         ``block_greedy`` is the same pass with the greedy head, which a step
-        no row of which samples a q replays instead (`_block_pass`). A second
-        pass rather than a term in the graph key: replay is decided by
-        `DraftGraph.is_captured` on the DP-agreed batch alone, while which
-        head a step needs is a per-rank fact. So ``block_greedy`` is declared
-        only without DP, where every rank stages the same batch.
+        no DP rank of which samples a q replays instead (`_block_pass`). Under
+        DP, ``sync_dp_metadata`` OR-reduces ``local_draws_q`` into
+        ``any_rank_draws_q`` in the step's single packed collective, so every
+        rank picks the same pass with zero extra round-trips.
         """
         self.block = self._declare_block(self._block_head)
-        if self.lossless is None or self.config.parallel_config.data_parallel_size > 1:
+        if self.lossless is None:
             return (self.block,)
         self.block_greedy = self._declare_block(
             self._block_head_greedy, variant="greedy"
@@ -215,8 +214,15 @@ class DSparkProposer(Drafter):
 
     def _block_pass(self) -> DraftGraph:
         """The pass this step replays: ``block_greedy`` when it is declared
-        and no row of the staged step samples a q, else ``block``."""
-        if self.block_greedy is not None and not self.lossless.staging.samples_q:
+        and no DP rank of the staged step samples a q, else ``block``."""
+        if self.block_greedy is None:
+            return self.block
+        if self.config.parallel_config.data_parallel_size > 1:
+            mode = getattr(get_forward_context().context, "forward_mode", None)
+            if mode is None or mode.sync.any_rank_draws_q is None:
+                return self.block
+            return self.block if mode.sync.any_rank_draws_q else self.block_greedy
+        if not self.lossless.staging.samples_q:
             return self.block_greedy
         return self.block
 
@@ -297,10 +303,18 @@ class DSparkProposer(Drafter):
         model reads off the forward context is already this length, published
         at the padded batch by `prepare_decode` or `_build_paged_block_metadata`.
         """
+        positions = self._block_positions(running_bs, anchor_positions)
+        if getattr(self.runner, "_dep4_phase2", False):
+            from aiter.ops.flydsl.dep4 import decode_scope
+
+            fc = get_forward_context()
+            mode = getattr(fc.context, "forward_mode", None)
+            with decode_scope(prepare=mode is None and bool(fc.in_hipgraph)):
+                return self.model.block_backbone(
+                    anchor_ids, positions, self.draft_tokens_per_seq
+                )
         return self.model.block_backbone(
-            anchor_ids,
-            self._block_positions(running_bs, anchor_positions),
-            self.draft_tokens_per_seq,
+            anchor_ids, positions, self.draft_tokens_per_seq
         )
 
     def _stage_anchors(self, pass_, running_bs, next_token_ids, positions, rows):

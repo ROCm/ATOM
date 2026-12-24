@@ -225,10 +225,21 @@ def test_a_step_samples_q_only_where_some_row_names_a_destination(
     scheduled_batch, verifiable, samples_q
 ):
     """`samples_q` is what picks the greedy block: False exactly when no row of
-    the step was handed a q destination."""
+    the step was handed a q destination. `will_draw_q` answers the same
+    predicate side-effect-free ahead of `sync_dp_metadata`."""
     st, a = staging()
+    assert (
+        st.will_draw_q(
+            scheduled_batch,
+            len(scheduled_batch.req_ids),
+            drafts_verifiable=verifiable,
+        )
+        is samples_q
+    )
+    assert len(st.slots) == 0 and int(a.seed[0]) == 0
     stage(st, scheduled_batch, verifiable=verifiable, verifies=False)
     assert st.samples_q is samples_q
+    assert st.draws_q is samples_q
     assert samples_q is bool((a.q_row_base >= 0).any())
 
 

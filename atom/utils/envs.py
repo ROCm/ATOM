@@ -1473,6 +1473,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # and once the group drains every rank still runs up to N-1 dummy rounds
     # before the next sync.
     "ATOM_DP_SYNC_INTERVAL": _dp_sync_interval_env,
+    # "gloo" (CPU group) or "rccl" (the DP device group; multi-node goes over the
+    # scale-up fabric instead of TCP).
+    "ATOM_DP_SYNC_BACKEND": lambda: os.getenv("ATOM_DP_SYNC_BACKEND", "gloo").lower(),
+    # Single-host POSIX /dev/shm cacheline ring for CPU DP lockstep collectives
+    # (sync_dp_metadata, DPEngineCoreProc._sync_dp_state, PrefillDelayer).
+    "ATOM_SHM_DP_COLLECTIVES": lambda: (
+        os.getenv("ATOM_SHM_DP_COLLECTIVES", "0").lower() in ("1", "true")
+    ),
+    # Debug: every N device-backend syncs also run the gloo all_gather and raise
+    # on any mismatch (0 = off).
+    "ATOM_DP_SYNC_VERIFY": lambda: int(os.getenv("ATOM_DP_SYNC_VERIFY", "0")),
+    # DeepSeek-V4.1 gfx1250 TP4 compact MoE weight trim (56 -> 52 padded slots).
+    "ATOM_C16_COMPACT": lambda: _flag_env("ATOM_C16_COMPACT", "0"),
+    # Global master switch for DeepSeek-V4.1 gfx1250 out-of-the-box optimization
+    # defaults at engine entrypoints (1 = on, 0 = off).
+    "ATOM_DSV41_OPT": lambda: _flag_env("ATOM_DSV41_OPT", "1"),
     # Pure-DP LM head strategy (only active when the model TP group is size 1 and
     # the DP group is size > 1, i.e. pure DP attention on decode; every other
     # case — TP>1, DP off, prefill, ragged/draft rows, or a unified decode above
@@ -1497,6 +1513,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DP_LM_HEAD_MODE": lambda: os.getenv(
         "ATOM_DP_LM_HEAD_MODE", "all2all"
     ).lower(),
+    # Pure-DP decode logits peer exchange under ATOM_DP_LM_HEAD_MODE=allgather:
+    # writes vocab-shard GEMM directly into a symmetric inbox and pulls only
+    # each rank's local rows instead of materializing [dp_size * max_rows, V].
+    "ATOM_DP_LOGITS_PEER_EXCHANGE": lambda: (
+        os.getenv("ATOM_DP_LOGITS_PEER_EXCHANGE", "0").lower() in ("1", "true")
+    ),
     # Token threshold of the DP-sharded decode head under "all2all" /
     # "allgather": a unified decode whose DP-agreed running_tokens (tokens per
     # rank, MTP verify rows included) is above it runs the replicated full-vocab

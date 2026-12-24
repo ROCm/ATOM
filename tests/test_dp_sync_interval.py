@@ -673,3 +673,10 @@ def test_a_drain_needs_no_group_state_uneven_ranks_drain_apart_and_stay_paired(
     assert all(x == steps[0] for x in steps) and len(steps[0]) >= 10
     assert any(kind == "dummy" for kind, _ in engines[1].events)
     assert not any(e._generation_paused for e in engines), "no rank was held"
+
+
+def test_gloo_span_separates_early_arrival_from_last_return():
+    from tools.time_dp_gloo import spans
+
+    # The earliest entrant returns last; no individual duration is added twice.
+    assert spans([(0, 8000), (5000, 7000), (1000, 6000), (3000, 7500)]) == (5, 3, 8)

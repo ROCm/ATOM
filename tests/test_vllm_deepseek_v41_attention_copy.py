@@ -47,7 +47,10 @@ CORE_PREPARE_DIGEST = "be867dc7c7620cf8"
 # capture break does not own those CSR buffers and uses ordinary fused dispatch.
 # Core's packed prefill takes the step's query tile (`BatchStep.query_tile`);
 # not ported on purpose: the plugin keeps the kernel's default tile.
-CORE_FORWARD_DIGEST = "1d670ac5ec1fc919"
+# Native decode mono (`_try_decode_attn_mono` / `_try_decode_qkv_q_mono`) runs
+# only in ATOM's own engine (`Attention.forward`); H16 fused inverse RoPE
+# (`h16_inverse`) is ported into `_forward` / `_attend_block`.
+CORE_FORWARD_DIGEST = "5e01ee51497fb441"
 
 
 @pytest.fixture

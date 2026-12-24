@@ -18,9 +18,17 @@ import torch
 
 from atom.model_engine.sequence import new_block_table
 from atom.utils import CpuGpuBuffer
-from atom.utils.block_tables import block_table_state
+from atom.utils.block_tables import (
+    WHOLE_PREFIX_BYTES,
+    BlockTableState,
+    block_table_state,
+)
 from atom.utils.h2d import PublicationError, PublicationOwner, RowPlan, gather_rows
-from tests.block_table_churn import decode_churn, ids
+
+try:
+    from block_table_churn import decode_churn, ids
+except ModuleNotFoundError:
+    from tests.block_table_churn import decode_churn, ids
 
 
 @pytest.fixture(autouse=True)
@@ -88,10 +96,40 @@ def _setup(rows, columns):
     return table, device, _Group(table, device), state
 
 
+def test_busy_decode_narrows_only_known_zero_tails(monkeypatch):
+    from atom.utils import block_tables
+
+    monkeypatch.setattr(block_tables, "PLAN_MAX_CHANGED_FRACTION", 0.5)
+    table, device, group, state = _setup(8, 128)
+    rows = [new_block_table([i]) for i in range(8)]
+
+    def stage(expect_width, mode="ok"):
+        state.prepare(rows, pad_to=8).stage_decode(8, group)
+        assert (group.plan.row_bytes if group.plan else None) == expect_width
+        if group.publish(mode=mode):
+            np.testing.assert_array_equal(device, table.np)
+
+    stage(None)  # Untracked, busy.
+    rows[0].append(9)
+    stage(None)  # Enter tracking from unknown: whole once.
+    for row in rows:
+        row.append(10)
+    stage(16)
+    rows = [new_block_table(range(100)) for _ in rows]
+    stage(None, "fail")
+    rows = [new_block_table([3]) for _ in rows]
+    stage(None)  # Old bound must include a failed wide send.
+    rows = [new_block_table(range(7)) for _ in rows]
+    stage(32)
+    rows = [new_block_table([2]), new_block_table([4])]
+    stage(None)  # Padding rows are cleared through their previous bound.
+
+
 @pytest.mark.parametrize("real_rules", [False, True])
 @pytest.mark.parametrize("seed", range(4))
+@pytest.mark.parametrize("narrow", [False, True])
 def test_churn_matches_the_host_after_every_successful_publish(
-    monkeypatch, seed, real_rules
+    monkeypatch, seed, real_rules, narrow
 ):
     """Appends, finishes, admissions, preemption, rollback, reorders, prefill
     prepares that are never published, prepares between stage and publish, and
@@ -128,7 +166,10 @@ def test_churn_matches_the_host_after_every_successful_publish(
         count = next(b for b in buckets if b >= len(running))
         state.prepare(running, pad_to=count)
         dirty = state._dirty(count)[0]
-        state.stage(count, group)
+        if narrow:
+            state.stage_decode(count, group)
+        else:
+            state.stage(count, group)
         # Prepared again before the publish: a whole upload reads the new host
         # bytes, a planned one would leave rows it did not plan stale and
         # raises instead. Either way they must not be recorded as held, so
@@ -806,3 +847,39 @@ def test_the_real_transport_drops_a_plan_a_failed_publish_left(monkeypatch):
     group.publish()
     owner.finish()
     np.testing.assert_array_equal(table.gpu.numpy(), table.np)
+
+
+@pytest.mark.parametrize(
+    "capacity,requests,dirty_bytes",
+    [(128, 8, 262144), (64, 16, 524288), (64, 32, 1048576)],
+)
+def test_v41_dep4_table_payload_is_per_request_not_verify_token(
+    monkeypatch, capacity, requests, dirty_bytes
+):
+    from atom.utils import block_tables
+
+    # Restore the production bound rather than the fixture's force-plan mode.
+    monkeypatch.setattr(block_tables, "WHOLE_PREFIX_BYTES", WHOLE_PREFIX_BYTES)
+    # V4.1 overrides --block-size 16 to 128. A 1M context needs 8192 PAGEs.
+    table, device, group, state = _setup(capacity, (1 << 20) // 128)
+    assert type(state) is BlockTableState  # includes equality at 4 MiB
+    rows = [new_block_table([i + 1]) for i in range(requests)]
+
+    def publish(expected):
+        before = group.sent
+        state.prepare(rows, pad_to=requests).stage(requests, group)
+        assert group.plan is None
+        assert group.publish()
+        assert (group.sent - before) * table.np.itemsize == expected
+        np.testing.assert_array_equal(device[:requests], table.np[:requests])
+
+    publish(dirty_bytes)
+    publish(0)
+    rows[0].append(100)
+    publish(dirty_bytes)  # one changed request republishes the whole prefix
+    rows[0] = new_block_table([42])
+    publish(dirty_bytes)
+    assert device[0, 1] == 0  # stale PAGE id must not survive shrink
+    rows.pop()
+    publish(dirty_bytes)
+    assert not device[requests - 1].any()  # padding also has to stay clear
