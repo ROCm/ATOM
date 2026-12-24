@@ -453,3 +453,12 @@ def test_existing_kimi_k25_configs_still_load(name: str) -> None:
     cfg = AtomRLConfig.from_yaml(KIMI_K25_CONFIG_DIR / name)
     assert cfg.algorithm.spec_distill.sequential_mode is None
     assert cfg.algorithm.spec_distill.draft_type == "eagle3"
+
+
+def test_legacy_config_exports_are_canonical():
+    from atomrl.core import config as core
+    from atomrl.engine.training import config as legacy
+
+    assert legacy.AtomRLConfig is core.AtomRLConfig
+    assert legacy.DAPOConfig is core.DAPOConfig
+    assert legacy.load_config is core.load_config
