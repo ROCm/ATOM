@@ -5,10 +5,10 @@
 runners' (the V4.1, Kimi-K3, MiniMax-M3 and DSA indexer ``runner_aot``), on
 the host: the entry key, the spec crossing to a build process, the keys a
 plan's widths take, the widths and steps a runner's graphs run, the
-variables the caches' sources read, and the switch. Every key type having
-a builder among its ``BUILDERS`` needs FlyDSL:
-tests/compile_only/test_deepseek_v41_mono_runner_aot.py and
-tests/compile_only/test_mono_runner_aot_builders.py."""
+switch, and a rank whose preload did not start. Every key type having a
+builder among its ``BUILDERS``, and the variables the caches' sources read,
+need FlyDSL or aiter: tests/compile_only/test_deepseek_v41_mono_runner_aot.py
+and tests/compile_only/test_mono_runner_aot_builders.py."""
 
 import dataclasses
 import enum
@@ -25,8 +25,9 @@ from atom.models.kimi_k3.mono import runner_aot as k3_aot
 from atom.models.minimax_m3.mono import runner_aot as m3_aot
 from atom.mono import polling_env
 from atom.mono.dsa_indexer import runner_aot as dsa_aot
-from atom.mono.runtime import aot_keys, kernels
+from atom.mono.runtime import aot_keys, kernels, step_kernels
 from atom.mono.runtime.abi import KernelAbi
+from atom.mono.runtime.aot_preload import NoPreload
 from atom.mono.runtime.consensus import MonoUnsupported
 
 ATOM = Path(aot_keys.__file__).resolve().parents[2]
@@ -129,8 +130,12 @@ def test_launcher_is_held_and_build_is_afresh(monkeypatch):
 def test_step_keys_take_each_key_once_widest_first():
     of = {1: ["a", "s1"], 4: ["b", "a", "s4"], 2: ["s2", "a"]}
     assert aot_keys.step_keys(of.__getitem__, [2, 1, 4, 4]) == [
-        "b", "a", "s4", "s2", "s1",
-    ]  # fmt: skip
+        "b",
+        "a",
+        "s4",
+        "s2",
+        "s1",
+    ]
 
 
 def _plan(max_rows, block_rows=0):
@@ -181,9 +186,37 @@ def test_a_preloader_that_cannot_start_leaves_the_runner_to_build(monkeypatch):
         raise RuntimeError("no CUDA")
 
     monkeypatch.setattr(runner_aot, "preloader", broken)
-    assert runner_aot.start(_plan(48), _config([1, 2], 5), "t") is None
+    # a preloader holding nothing, not None: the rank still votes
+    # (test_a_rank_whose_preload_did_not_start_still_votes)
+    got = runner_aot.start(_plan(48), _config([1, 2], 5), "t")
+    assert isinstance(got, NoPreload) and got.launchers(["k"]) is None
     # nor does a config without the graphs' fields fail the install
-    assert runner_aot.start(_plan(48), types.SimpleNamespace(), "t") is None
+    got = runner_aot.start(_plan(48), types.SimpleNamespace(), "t")
+    assert isinstance(got, NoPreload)
+
+
+def test_a_rank_whose_preload_did_not_start_still_votes(monkeypatch):
+    """A start can fail on one rank alone (a thread or a process it could not
+    start): its runner gets a preloader holding nothing, not None, so its
+    ``StepKernels`` still takes each step's vote its peers take (not held)
+    and every rank builds the step. A None skips that vote, and the group's
+    collectives pair up wrong."""
+    votes, built = [], []
+
+    def vote(mine, group):
+        votes.append(mine)
+        return mine
+
+    def build_here(self, step):
+        built.append(step)
+        return step_kernels.StepLaunchers({"k": "built"})
+
+    monkeypatch.setattr(step_kernels, "group_max", vote)
+    monkeypatch.setattr(step_kernels.StepKernels, "_gated", build_here)
+    steps = step_kernels.StepKernels(
+        lambda step: ["k"], object(), "t", None, NoPreload()
+    )
+    assert steps.prepare(8) and votes == [1] and built == [8]
 
 
 def test_started_on_the_widths_the_plan_runs(monkeypatch):
@@ -197,24 +230,6 @@ def test_started_on_the_widths_the_plan_runs(monkeypatch):
     monkeypatch.setattr(runner_aot, "preloader", fake)
     assert runner_aot.start(_plan(12), _config([1, 2, 4], 5), "t") == "started"
     assert seen == [[6, 12]]
-
-
-RUNNER_CACHES = [runner_aot.KERNELS, k3_aot.KERNELS, m3_aot.KERNELS, dsa_aot.KERNELS]
-
-
-@pytest.mark.parametrize("cache", RUNNER_CACHES, ids=lambda cache: cache.name)
-def test_a_runner_cache_declares_every_variable_its_sources_read(cache):
-    """aiter's cache refuses to build an entry whose sources read a variable
-    it neither declares nor fingerprints (every build would fall back to the
-    trace, logged): a new read under a runner's sources is declared in its
-    ``runner_aot.ENV``."""
-    aot_cache = pytest.importorskip("aiter.aot.flydsl.aot_cache")
-    files = []
-    for source in cache.sources:
-        root = Path(source)
-        files += [root] if root.is_file() else sorted(root.rglob("*.py"))
-    files = [str(f) for f in files]
-    assert aot_cache._undeclared_env(files, cache.env) == []
 
 
 def test_the_draft_graphs_are_its_blocks(monkeypatch):
@@ -259,13 +274,18 @@ def test_preload_keys_take_the_peer_embedding_either_way():
     (``_bind_embedding``): where it may (TP > 1, no DP attention), the keys
     that read it both ways, the others once."""
     assert runner_aot.preload_keys(PeerPlan(tp=8), [5, 10]) == [
-        ("k1", 10, True), ("k2", 10), ("k1", 10, False),
-        ("k1", 5, True), ("k2", 5), ("k1", 5, False),
-    ]  # fmt: skip
+        ("k1", 10, True),
+        ("k2", 10),
+        ("k1", 10, False),
+        ("k1", 5, True),
+        ("k2", 5),
+        ("k1", 5, False),
+    ]
     assert runner_aot.preload_keys(PeerPlan(tp=1), [5]) == [("k1", 5, False), ("k2", 5)]
     assert runner_aot.preload_keys(PeerPlan(tp=8, dp=2), [5]) == [
-        ("k1", 5, False), ("k2", 5),
-    ]  # fmt: skip
+        ("k1", 5, False),
+        ("k2", 5),
+    ]
 
 
 def test_any_runners_graph_rows_are_the_v41_targets():
@@ -313,8 +333,10 @@ def test_a_runner_preloads_nothing_off_keyless_or_failing(monkeypatch):
     assert aot_keys.start(spec, lambda step: [None], lambda: [1]) is None
     # a config without the graphs' fields, a plan failing otherwise: logged
     no_graphs = types.SimpleNamespace()
-    assert aot_keys.start(spec, list, lambda: aot_keys.graph_rows(no_graphs)) is None
-    assert aot_keys.start(spec, lambda step: 1 / 0, lambda: [1]) is None
+    failed = aot_keys.start(spec, list, lambda: aot_keys.graph_rows(no_graphs))
+    assert isinstance(failed, NoPreload)
+    failed = aot_keys.start(spec, lambda step: 1 / 0, lambda: [1])
+    assert isinstance(failed, NoPreload)
 
 
 def test_the_k3_steps_are_its_graphs_rows_at_one_query_length():

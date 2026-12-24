@@ -141,7 +141,8 @@ Key entry points:
   `StepLaunchers` the forward looks each key up in; `kernels(step)` raising
   anything but `MonoUnsupported` raises on every rank; a step taken instead
   from an `aot_preload.AotPreloader` where one holds its keys: built from the
-  model's install by CPU child processes into aiter's FlyDSL AOT cache and
+  model's install (V4.1) or the runner's bind (Kimi-K3, MiniMax-M3, the DSA
+  indexer) by CPU child processes into aiter's FlyDSL AOT cache and
   gated there, the model supplying its `AotKernels` -- cache name, sources,
   entry key, builder, ABI, as V4.1's `indexer_aot`), the routing wrapper's
   lazy runner (`route`), debug wait reports, kernel argument tables, compile-only

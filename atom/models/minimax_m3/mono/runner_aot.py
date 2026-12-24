@@ -28,7 +28,8 @@ BUILDERS = (
 SOURCE_PATHS = ("mono", "models/minimax_m3/mono")
 
 # the variables the sources read beyond ``ROCM_PATH`` and the poll spacing,
-# which aiter's cache keys by name (tests/test_mono_aot_keys.py)
+# which aiter's cache keys by name
+# (tests/compile_only/test_mono_runner_aot_builders.py)
 ENV = ()
 
 KERNELS = aot_keys.step_kernels(

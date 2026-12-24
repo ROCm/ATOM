@@ -8,16 +8,19 @@ in a process of their own, register a builder for every key type the
 runner's plan names, and every key crosses to the process and names its
 arguments. The plans' keys over their plan tests' constants; the DSA
 indexer's, the bound indexers' (``dsa_indexer.build.IxBuild``), by type.
-Needs FlyDSL (the builders' imports); the host tests are in
-tests/test_mono_aot_keys.py."""
+And every runner's cache, V4.1's too, declares each variable its sources
+read: aiter's own check, which the host suite cannot import. Needs FlyDSL
+(the builders' imports); the host tests are in tests/test_mono_aot_keys.py."""
 
 import pickle
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from atom.models.deepseek_v41.mono import runner_aot as v41_aot
 from atom.models.kimi_k3.mono import runner_aot as k3_aot
 from atom.models.kimi_k3.mono.build_plan import K3Plan, k1_constants, k2_constants
 from atom.models.kimi_k3.mono.config import MAX_ROWS, layer_block
@@ -78,9 +81,13 @@ def _k3_plan(w8: bool) -> K3Plan:
         blocks, write_idx = layer_block(i)
         seam = SimpleNamespace(eps=1e-5, out_eps=1e-5)
         kda = SimpleNamespace(
-            blocks=blocks, write_idx=write_idx, seam=seam, onorm_eps=1e-5,
-            lower_bound=-5.0, w_in_s=scale,
-        )  # fmt: skip
+            blocks=blocks,
+            write_idx=write_idx,
+            seam=seam,
+            onorm_eps=1e-5,
+            lower_bound=-5.0,
+            w_in_s=scale,
+        )
         moe = SimpleNamespace(
             blocks=blocks, write_idx=write_idx, seam=seam, ln_eps=1e-5, w_o_s=scale
         )
@@ -94,10 +101,15 @@ def _k3_plan(w8: bool) -> K3Plan:
             )
         )
     return K3Plan(
-        k1_layers=k1_constants(plans), k2_layers=k2_constants(plans),
-        state_len=3, state16=False, replay_cap=0, replay_window=0, diag=False,
+        k1_layers=k1_constants(plans),
+        k2_layers=k2_constants(plans),
+        state_len=3,
+        state16=False,
+        replay_cap=0,
+        replay_window=0,
+        diag=False,
         indexer_keys=(),
-    )  # fmt: skip
+    )
 
 
 def _k3_keys() -> list:
@@ -117,13 +129,23 @@ def _m3_keys() -> list:
     for nvfp4 in (False, True):
         for dense in ((1.702, 1.0, 7.0), None):
             plan = M3Plan(
-                npes=TP, sm_scale=0.088, eps=1e-6, route_scale=2.5,
-                shared_weight=0.75, swiglu_limit=7.0, init_blocks=1,
-                local_blocks=2, index_heads=IndexHeads(TP, 1),
-                index_topks=(True, False), timeline=False, debug=False,
-                nvfp4=nvfp4, attn_mxfp8=True, fused_shared=True,
+                npes=TP,
+                sm_scale=0.088,
+                eps=1e-6,
+                route_scale=2.5,
+                shared_weight=0.75,
+                swiglu_limit=7.0,
+                init_blocks=1,
+                local_blocks=2,
+                index_heads=IndexHeads(TP, 1),
+                index_topks=(True, False),
+                timeline=False,
+                debug=False,
+                nvfp4=nvfp4,
+                attn_mxfp8=True,
+                fused_shared=True,
                 dense_swiglu=dense,
-            )  # fmt: skip
+            )
             keys += aot_keys.step_keys(plan.kernels, range(1, 13))
     return keys
 
@@ -149,3 +171,23 @@ def test_the_builders_register_every_key_type(module, keys_of, bound, named):
 def test_every_key_crosses_to_the_build_process(module, keys_of, bound, named):
     job = {"spec": module.KERNELS, "keys": list(dict.fromkeys(keys_of()))}
     assert _run(BUILD_PROCESS, data=pickle.dumps(job)) == []
+
+
+RUNNER_CACHES = [v41_aot.KERNELS, k3_aot.KERNELS, m3_aot.KERNELS, dsa_aot.KERNELS]
+
+
+@pytest.mark.parametrize("cache", RUNNER_CACHES, ids=lambda cache: cache.name)
+def test_a_runner_cache_declares_every_variable_its_sources_read(cache):
+    """aiter's cache refuses to build an entry whose sources read a variable
+    it neither declares nor fingerprints (every build would fall back to the
+    trace, logged): a new read under a runner's sources is declared in its
+    ``runner_aot.ENV``. Here, not in the host suite, which has no aiter: a
+    skip there let an undeclared read through."""
+    from aiter.aot.flydsl import aot_cache
+
+    files = []
+    for source in cache.sources:
+        root = Path(source)
+        files += [root] if root.is_file() else sorted(root.rglob("*.py"))
+    files = [str(f) for f in files]
+    assert aot_cache._undeclared_env(files, cache.env) == []

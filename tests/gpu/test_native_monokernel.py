@@ -89,6 +89,8 @@ def test_glm_announces_samples_once_on_rank_zero(monkeypatch):
             # records 18 (full) and 57 (shared) rather than 75 and 75
             "_base_launches",
             "_fused_launches",
+            # one launcher a build, shared by its layers' ops (`_gate_shared`)
+            "_gated",
         ):
             setattr(value, attribute, {})
         value._refused, value._announced = set(), set()

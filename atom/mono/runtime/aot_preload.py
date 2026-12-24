@@ -12,7 +12,9 @@ process holds only after that trace: minutes of the server's start.
 So the kernels go through aiter's FlyDSL AOT cache (``FlyDSLAotCache``): an
 entry is built once (trace, compile, ``export_to_c``) and a process loads its
 object without tracing. A rank's ``AotPreloader`` starts when the model is
-installed, before the warmup and the graph capture: child processes build
+installed (V4.1's runners), before the warmup and the graph capture, or at
+the runner's bind (Kimi-K3's, MiniMax-M3's and the DSA indexer's, whose
+plans need the bound weights): child processes build
 the entries (``COMPILE_ONLY``, CPU placeholders, for the target
 ``aiter.jit.utils.chip_info`` names: no GPU, and no GIL shared with the
 warmup) and hold each to the build gate, its verdict kept next to the entry
@@ -377,6 +379,21 @@ class AotPreloader:
     def names(self, keys) -> list:
         """The kernel names of ``keys``, every one held."""
         return sorted({n for key in keys for n in self.verdicts[key][1]})
+
+
+class NoPreload:
+    """A rank's preloader where its own could not start (``aot_keys.start``,
+    the V4.1 ``runner_aot.start``), which may be on that rank alone: it holds
+    no key, so the rank's ``StepKernels`` still takes each step's vote with
+    its peers (not held) and every rank builds the step at its prepare. A
+    None there skips the vote its peers take, and the group's collectives
+    pair up wrong."""
+
+    def launchers(self, keys):
+        return None
+
+    def names(self, keys) -> list:
+        return []
 
 
 if __name__ == "__main__":

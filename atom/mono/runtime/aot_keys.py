@@ -42,7 +42,7 @@ from pathlib import Path
 from atom.mono import polling_env
 from atom.mono.plan.build_key import source_digest
 from atom.mono.runtime import kernels
-from atom.mono.runtime.aot_preload import AotKernels, AotPreloader
+from atom.mono.runtime.aot_preload import AotKernels, AotPreloader, NoPreload
 from atom.utils import envs
 
 _ATOM = Path(__file__).resolve().parents[2]
@@ -146,12 +146,13 @@ def _served(kernels_of: Callable) -> Callable:
 
 def start(
     spec: AotKernels, kernels_of: Callable, steps: Callable[[], Iterable]
-) -> AotPreloader | None:
+) -> AotPreloader | NoPreload | None:
     """A runner's preloader (``StepKernels``'s): ``kernels_of``'s keys at
     ``steps()`` (``step_keys``), built and loaded in the background, started.
-    None where switched off (``ATOM_MONO_AOT_PRELOAD=0``), at no key, or where
-    it cannot start (logged): the runner then builds each step at its
-    prepare, as without it."""
+    None where switched off (``ATOM_MONO_AOT_PRELOAD=0``) or at no key, alike
+    on every rank; where it cannot start (logged), maybe on one rank alone, a
+    ``NoPreload``, so the rank still votes with its peers: the runner then
+    builds each step at its prepare, as without it."""
     if not envs.ATOM_MONO_AOT_PRELOAD:
         return None
     try:
@@ -159,4 +160,4 @@ def start(
         return AotPreloader(spec, keys).start() if keys else None
     except Exception:
         logger.exception("%s: AOT preload not started; built at prepare", spec.what)
-        return None
+        return NoPreload()

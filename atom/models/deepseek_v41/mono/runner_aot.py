@@ -20,7 +20,7 @@ from dataclasses import replace
 
 from atom.models.deepseek_v41.mono.sources import SOURCE_PATHS
 from atom.mono.runtime import aot_keys
-from atom.mono.runtime.aot_preload import AotPreloader
+from atom.mono.runtime.aot_preload import AotPreloader, NoPreload
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
@@ -31,17 +31,26 @@ logger = logging.getLogger("atom")
 BUILDERS = tuple(
     f"atom.models.deepseek_v41.mono.kernels.{name}"
     for name in (
-        "attn_pre", "attn_post", "col_gather", "compress", "draft_ctx",
-        "draft_head", "engram", "layer", "layer_post", "layer_run", "moe",
+        "attn_pre",
+        "attn_post",
+        "col_gather",
+        "compress",
+        "draft_ctx",
+        "draft_head",
+        "engram",
+        "layer",
+        "layer_post",
+        "layer_run",
+        "moe",
     )
-) + ("atom.mono.lm_head.kernel",)  # fmt: skip
+) + ("atom.mono.lm_head.kernel",)
 
 # the variables the sources read beyond ``ROCM_PATH`` and the poll spacing:
-# none reaches a runner build (the gfx1250 runner's and the hi path's, the
-# contract harness's model path), but aiter's cache keys every variable its
-# sources read by name, so a new one there is declared here
-# (tests/test_mono_aot_keys.py)
-ENV = ("ARCH", "HSA_CU_MASK", "MODEL", "SLOAD_INV")
+# none reaches a runner build (the gfx1250 runner's, its XNACK report among
+# them, and the hi path's, the contract harness's model path), but aiter's
+# cache keys every variable its sources read by name, so a new one there is
+# declared here (tests/compile_only/test_mono_runner_aot_builders.py)
+ENV = ("ARCH", "HSA_CU_MASK", "HSA_XNACK", "MODEL", "SLOAD_INV")
 
 # filed under the sources every V4.1 build's JIT key carries (``sources``:
 # the LM head's, ``mono``, among them)
@@ -97,11 +106,12 @@ def preloader(plan, widths) -> AotPreloader:
     return AotPreloader(KERNELS, preload_keys(plan, widths))
 
 
-def start(plan, config, what: str) -> AotPreloader | None:
+def start(plan, config, what: str) -> AotPreloader | NoPreload | None:
     """``plan``'s preloader at the widths of ``config``'s graphs it runs
-    (``graph_rows``), started; None where it is switched off, runs no width,
-    or cannot start (logged: the runner then builds every step where it is
-    created, as without it)."""
+    (``graph_rows``), started; None where it is switched off or runs no
+    width; a ``NoPreload`` where it cannot start (logged), so the rank still
+    votes with its peers (``aot_keys.start``): the runner then builds every
+    step where it is created, as without it."""
     if plan is None or not envs.ATOM_MONO_AOT_PRELOAD:
         return None
     try:
@@ -109,4 +119,4 @@ def start(plan, config, what: str) -> AotPreloader | None:
         return preloader(plan, widths).start() if widths else None
     except Exception:
         logger.exception("%s: AOT preload not started; built at creation", what)
-        return None
+        return NoPreload()
