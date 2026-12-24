@@ -383,16 +383,7 @@ class EngineCore:
             or self.scheduler is None
         ):
             return
-        from atom.model_engine.prefill_delayer import (
-            PrefillDelayer,
-            admit_policy_from_env,
-        )
-
-        admit_policy = config.prefill_admit_policy
-        if admit_policy != "adaptive":
-            env_policy = admit_policy_from_env()
-            if env_policy:
-                admit_policy = env_policy
+        from atom.model_engine.prefill_delayer import PrefillDelayer
 
         self.scheduler.set_prefill_delayer(
             PrefillDelayer(
@@ -410,7 +401,7 @@ class EngineCore:
                 prefill_ramp=envs.ATOM_PREFILL_INITIAL_RAMP,
                 exchange_prefill_costs=self.scheduler.cost_balance,
                 cost_gate=envs.ATOM_PREFILL_DELAYER_COST_GATE,
-                admit_policy=admit_policy,
+                admit_policy=config.prefill_admit_policy,
             )
         )
 

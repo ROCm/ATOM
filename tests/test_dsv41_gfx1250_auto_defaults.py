@@ -53,10 +53,16 @@ def test_dep4_single_node_defaults_and_maxseq64_prefill_iod_gate(tmp_path):
     assert env_c128["MEGA_DISPATCH_WIRE"] == "fp4"
     assert env_c128["ATOM_SPEC_LOSSLESS_SAMPLING"] == "1"
     assert env_c128["ATOM_DP_SESSION_AFFINITY"] == "1"
-    assert env_c128["ATOM_PREFILL_ADMIT"] == "adaptive"
-    assert env_c128["ATOM_PREFILL_ADMIT_VERSION"] == "2"
     assert env_c128["AITER_S1F_FAST_POLL"] == "8"
     assert env_c128["HSA_ENABLE_SCRATCH_ASYNC_RECLAIM"] == "0"
+    for untouched_sched_or_graph in (
+        "ATOM_PREFILL_ADMIT",
+        "ATOM_PREFILL_ADMIT_VERSION",
+        "ATOM_PREFILL_DECODE_INTERVAL",
+        "ATOM_DECODER_GRAPH_SIZES",
+        "ATOM_TOKEN_GRAPH_SIZES",
+    ):
+        assert untouched_sched_or_graph not in env_c128
 
     env_c256 = dsv41_gfx1250_default_env(
         model=model_dir,
