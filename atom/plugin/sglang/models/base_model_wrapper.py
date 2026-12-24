@@ -20,10 +20,10 @@ import torch
 from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
-from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.runtime_context import get_parallel
 from torch import nn
 
+from atom.plugin.sglang.patches.sglang_version_guard import missing_source_needles
 from atom.plugin.sglang.runtime import (
     MODEL_ARCH_SPECS,
     SGLangForwardBatchMetadata,
@@ -52,86 +52,57 @@ __all__ = [
 ]
 
 
-class _ComputeLogitsHeadAdapter(nn.Module):
+class LogitsHeadAdapter:
+    """An ``lm_head`` that SGLang calls for the logits.
+
+    SGLang's ``LogitsProcessor._compute_lm_head`` calls a head only if it has
+    ``set_lora`` and ``apply_lora``, its test for a LoRA-wrapped one. It multiplies the
+    weight of a plain head itself. ATOM applies no LoRA here, so both are no-ops.
+    """
+
+    def set_lora(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+    def apply_lora(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+# That rule in the source of ``_compute_lm_head``: its first test, and the call.
+_CALLS_ADAPTERS = (
+    '\n        if hasattr(lm_head, "set_lora") and hasattr(lm_head, "apply_lora"):\n',
+    "\n            logits = lm_head(hidden_states)\n",
+)
+
+
+@functools.cache
+def sglang_calls_adapters(logits_processor_cls: type) -> bool:
+    """Whether SGLang's source still has the rule that ``LogitsHeadAdapter`` relies on.
+
+    An adapter that also has the head's ``weight`` must ask: under another rule SGLang
+    would multiply that weight without an error. Without a ``weight`` it would fail.
+    """
+    missing = missing_source_needles(
+        getattr(logits_processor_cls, "_compute_lm_head", None), _CALLS_ADAPTERS
+    )
+    if missing == []:
+        return True
+    logger.warning(
+        "SGLang keeps its own LM head projection: LogitsProcessor._compute_lm_head %s",
+        "has no source" if missing is None else f"no longer reads {missing}",
+    )
+    return False
+
+
+class _ComputeLogitsHeadAdapter(LogitsHeadAdapter, nn.Module):
     """Expose ATOM `compute_logits` through SGLang's lm_head call contract."""
 
     def __init__(self, model: nn.Module) -> None:
         super().__init__()
         self.model = model
 
-    def set_lora(self, *args: Any, **kwargs: Any) -> None:
-        return None
-
-    def apply_lora(self, *args: Any, **kwargs: Any) -> None:
-        return None
-
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         logits = self.model.compute_logits(hidden_states)
         return logits.reshape(logits.shape[0], -1)
-
-
-class LocalLogitsHead:
-    """An ATOM ``lm_head`` that SGLang's logits processor calls for the projection.
-
-    SGLang multiplies a plain head's weight itself (``torch.matmul``), which never
-    reaches AITER's tuned GEMM dispatch. It calls a head only when it looks
-    LoRA-wrapped, hence ``set_lora`` / ``apply_lora``. The logits are this rank's vocab
-    shard, as before, so SGLang still all-gathers them over TP. Every other attribute
-    is the wrapped head's.
-    """
-
-    def __init__(self, lm_head: nn.Module) -> None:
-        self._lm_head = lm_head
-
-    def set_lora(self, *args: Any, **kwargs: Any) -> None:
-        return None
-
-    def apply_lora(self, *args: Any, **kwargs: Any) -> None:
-        return None
-
-    def __call__(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        head = self._lm_head
-        return head.local_logits(hidden_states.to(head.weight.dtype))
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._lm_head, name)
-
-
-@functools.cache
-def _aiter_projects_lm_head() -> bool:
-    """SGLang has run with AITER's LM head kernels on 80-CU gfx942 (MI308X) only."""
-    from aiter.jit.utils.chip_info import get_cu_num, get_gfx_runtime
-
-    return get_gfx_runtime() == "gfx942" and get_cu_num() == 80
-
-
-def sglang_logits_head(
-    lm_head: nn.Module, logits_processor: LogitsProcessor, forward_batch: ForwardBatch
-) -> Any:
-    """The head to pass to ``logits_processor`` for ATOM's ``lm_head``.
-
-    ``LocalLogitsHead`` on 80-CU gfx942 while SGLang warms up and records the CUDA graph
-    of a decode, verify or draft step. SGLang keeps its own ``hidden @ weight.T``
-
-    - for an eager step, such as a prefill: ``tgemm``'s dispatch takes more host time
-      than ``torch.matmul``;
-    - on other GPUs, where SGLang has not run with AITER's kernels for the head;
-    - for FP32 logits, an RL on-policy target and a head with a bias, which it leaves
-      out.
-    """
-    if (
-        not get_is_capture_mode()
-        # Not is_extend(), which is also true for a verify. A breakable prefill graph
-        # projects eagerly, and is in capture mode when it is replayed.
-        or forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
-        or logits_processor.use_fp32_lm_head
-        or logits_processor.use_fp32_lm_head_output
-        or logits_processor.rl_on_policy_target is not None
-        or lm_head.bias is not None
-        or not _aiter_projects_lm_head()
-    ):
-        return lm_head
-    return LocalLogitsHead(lm_head)
 
 
 class _AtomCausalLMBaseForSglang(nn.Module):

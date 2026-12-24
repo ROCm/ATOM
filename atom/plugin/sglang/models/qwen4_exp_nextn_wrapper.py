@@ -25,11 +25,11 @@ from torch import nn
 
 from atom.config import SpeculativeConfig
 from atom.plugin.config import generate_atom_config_for_plugin_mode
-from atom.plugin.sglang.models.base_model_wrapper import sglang_logits_head
 from atom.plugin.sglang.models.qwen4_exp import (
     _lm_positions_for_runtime,
     _sequence_positions,
     flatten_qwen4_exp_hc,
+    qwen4_exp_logits_head,
     reshape_qwen4_exp_hc,
 )
 from atom.plugin.sglang.qwen4_exp_bridge import qwen4_exp_metadata_from_forward_batch
@@ -236,7 +236,7 @@ class Qwen4ExpForCausalLMNextN(nn.Module):
         return self.logits_processor(
             input_ids,
             mixed,
-            sglang_logits_head(self.lm_head, self.logits_processor, forward_batch),
+            qwen4_exp_logits_head(self.lm_head, self.logits_processor, forward_batch),
             forward_batch,
             hidden_states_before_norm=flat,
         )
