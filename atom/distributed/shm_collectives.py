@@ -26,6 +26,7 @@ Safety invariants:
 from __future__ import annotations
 
 import atexit
+import contextlib
 import ctypes
 import hashlib
 import json
@@ -327,9 +328,7 @@ def _load_c_lib() -> ctypes.CDLL | None:
                     env_cc = os.environ.get("CC", "").strip()
                     if env_cc:
                         compilers.append(env_cc)
-                    compilers.extend(
-                        ["gcc", "clang", "/opt/rocm/llvm/bin/clang", "cc"]
-                    )
+                    compilers.extend(["gcc", "clang", "/opt/rocm/llvm/bin/clang", "cc"])
                     compiled = False
                     last_err = "no C compiler found"
                     try:
@@ -349,8 +348,7 @@ def _load_c_lib() -> ctypes.CDLL | None:
                                         str(tmp_so),
                                     ],
                                     input=_C_SOURCE.encode("utf-8"),
-                                    stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE,
+                                    capture_output=True,
                                     check=False,
                                     timeout=30,
                                 )
@@ -463,9 +461,12 @@ def _emit_stats_file() -> None:
 def _note_hit(tag: str, seq: int) -> None:
     cur = _STATS_HITS.get(tag, 0) + 1
     _STATS_HITS[tag] = cur
-    if _PRIMARY_RANK == 0 and (cur == 1 or (cur & 4095) == 0):
-        if os.environ.get("ATOM_SHM_DP_STATS_FILE", "").strip():
-            _emit_stats_file()
+    if (
+        _PRIMARY_RANK == 0
+        and (cur == 1 or (cur & 4095) == 0)
+        and os.environ.get("ATOM_SHM_DP_STATS_FILE", "").strip()
+    ):
+        _emit_stats_file()
 
 
 class ShmGroupChannel:
@@ -500,10 +501,8 @@ class ShmGroupChannel:
         self._closed = True
         self.base_ptr = 0
         self._buf_obj = None
-        try:
+        with contextlib.suppress(Exception):
             self._mm.close()
-        except Exception:  # noqa: BLE001
-            pass
 
     def __del__(self) -> None:
         self.close()
@@ -602,7 +601,9 @@ def get_shm_channel(group: Any, tag: str) -> ShmGroupChannel | None:
 
     if gid not in _GROUP_REFS:
         try:
-            _GROUP_REFS[gid] = weakref.ref(group, lambda _r, g=gid: _cleanup_group_channels(g))
+            _GROUP_REFS[gid] = weakref.ref(
+                group, lambda _r, g=gid: _cleanup_group_channels(g)
+            )
         except TypeError:
             pass
 
@@ -616,7 +617,15 @@ def get_shm_channel(group: Any, tag: str) -> ShmGroupChannel | None:
     boot_digest = hashlib.sha256(boot_raw).digest()
     boot_hi = int.from_bytes(boot_digest[:8], "little", signed=True)
     boot_lo = int.from_bytes(boot_digest[8:16], "little", signed=True)
-    local_ok = 1 if (lib is not None and shm_dev >= 0 and os.access("/dev/shm", os.W_OK | os.R_OK)) else 0
+    local_ok = (
+        1
+        if (
+            lib is not None
+            and shm_dev >= 0
+            and os.access("/dev/shm", os.W_OK | os.R_OK)
+        )
+        else 0
+    )
 
     tok_bytes = os.urandom(16) if rank == 0 else b"\x00" * 16
     tok_hi = int.from_bytes(tok_bytes[:8], "little", signed=True)
@@ -652,7 +661,8 @@ def get_shm_channel(group: Any, tag: str) -> ShmGroupChannel | None:
         for row in mat
     )
     same_pid_ns = int(
-        mat[0][3] >= 0 and all(row[3] == mat[0][3] and row[4] == mat[0][4] for row in mat)
+        mat[0][3] >= 0
+        and all(row[3] == mat[0][3] and row[4] == mat[0][4] for row in mat)
     )
     if not (all_ok and same_host_shm):
         _STATS_FALLBACKS[tag] = _STATS_FALLBACKS.get(tag, 0) + 1
@@ -677,7 +687,12 @@ def get_shm_channel(group: Any, tag: str) -> ShmGroupChannel | None:
                     os.posix_fallocate(fd, 0, SHM_SEGMENT_BYTES)
                 else:
                     os.ftruncate(fd, SHM_SEGMENT_BYTES)
-                mm = mmap.mmap(fd, SHM_SEGMENT_BYTES, mmap.MAP_SHARED, mmap.PROT_WRITE | mmap.PROT_READ)
+                mm = mmap.mmap(
+                    fd,
+                    SHM_SEGMENT_BYTES,
+                    mmap.MAP_SHARED,
+                    mmap.PROT_WRITE | mmap.PROT_READ,
+                )
                 os.close(fd)
                 fd = -1
                 buf_obj = (ctypes.c_char * SHM_SEGMENT_BYTES).from_buffer(mm)
@@ -692,7 +707,9 @@ def get_shm_channel(group: Any, tag: str) -> ShmGroupChannel | None:
                 os.close(fd)
                 fd = -1
 
-        r0_gate = torch.tensor([ready_ok if rank == 0 else 1], dtype=torch.int64, device="cpu")
+        r0_gate = torch.tensor(
+            [ready_ok if rank == 0 else 1], dtype=torch.int64, device="cpu"
+        )
         dist.all_reduce(r0_gate, op=dist.ReduceOp.MIN, group=group)
         if int(r0_gate.item()) != 1:
             buf_obj = None
@@ -706,7 +723,12 @@ def get_shm_channel(group: Any, tag: str) -> ShmGroupChannel | None:
         if rank != 0:
             try:
                 fd = os.open(shm_path, os.O_RDWR)
-                mm = mmap.mmap(fd, SHM_SEGMENT_BYTES, mmap.MAP_SHARED, mmap.PROT_WRITE | mmap.PROT_READ)
+                mm = mmap.mmap(
+                    fd,
+                    SHM_SEGMENT_BYTES,
+                    mmap.MAP_SHARED,
+                    mmap.PROT_WRITE | mmap.PROT_READ,
+                )
                 os.close(fd)
                 fd = -1
                 buf_obj = (ctypes.c_char * SHM_SEGMENT_BYTES).from_buffer(mm)

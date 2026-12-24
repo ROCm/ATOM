@@ -13,7 +13,9 @@ from atom.utils.forward_context import Context, ForwardContext
 class PrefillIODAtomWiringTests(unittest.TestCase):
     def test_forward_context_is_draft_checker(self):
         fc_empty = ForwardContext()
-        checker = lambda fc: bool(getattr(getattr(fc, "context", None), "is_draft", False))
+        checker = lambda fc: bool(
+            getattr(getattr(fc, "context", None), "is_draft", False)
+        )
         self.assertFalse(checker(fc_empty))
 
         pos = torch.zeros(4, dtype=torch.int64)

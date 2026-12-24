@@ -88,7 +88,9 @@ def test_h16_cache_and_graphs(monkeypatch, decode, ratio):
     stream.wait_stream(torch.cuda.current_stream())
     with (
         torch.cuda.stream(stream),
-        patch.object(native, name, new=Mock(spec=[], wraps=getattr(native, name))) as calls,
+        patch.object(
+            native, name, new=Mock(spec=[], wraps=getattr(native, name))
+        ) as calls,
     ):
         ctx.main_stream = stream
         reset()
@@ -128,10 +130,9 @@ def test_h16_cache_and_graphs(monkeypatch, decode, ratio):
 
 @torch.inference_mode()
 def test_mutating_csr_token_replay(monkeypatch):
+    from aiter import QuantType
     from aiter.jit.utils.chip_info import get_gfx_runtime
     from aiter.ops import mla_sparse_prefill_v41_asm as native
-
-    from aiter import QuantType
 
     from atom.model_ops.blockscale import quantize_fp8
     from atom.model_ops.linear import RowParallelLinear
@@ -264,7 +265,9 @@ def test_mutating_csr_token_replay(monkeypatch):
     name = "asm_mla_sparse_prefill_v41_h16_fused_inv_rope_fwd"
     with (
         torch.cuda.stream(stream),
-        patch.object(native, name, new=Mock(spec=[], wraps=getattr(native, name))) as launches,
+        patch.object(
+            native, name, new=Mock(spec=[], wraps=getattr(native, name))
+        ) as launches,
     ):
         ctx.main_stream = stream
         segment(case.query, case.kv)
@@ -290,9 +293,10 @@ def test_mutating_csr_token_replay(monkeypatch):
                 ("x_fp8", "x_scale", "wo_b"), actual, expected, strict=True
             ):
                 assert got.dtype == ref.dtype and got.shape == ref.shape
-                assert torch.equal(
-                    got.view(torch.uint8), ref.view(torch.uint8)
-                ), (i, label)
+                assert torch.equal(got.view(torch.uint8), ref.view(torch.uint8)), (
+                    i,
+                    label,
+                )
             assert expected[2].isfinite().all() and expected[2].count_nonzero().item()
             if previous is not None:
                 assert not torch.equal(previous, expected[2]), i

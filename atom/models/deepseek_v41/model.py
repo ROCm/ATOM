@@ -298,18 +298,20 @@ class Block(nn.Module):
                     tw,
                     ti,
                     x_fp8=quant_out.reshape(-1, hidden) if pass_mxfp8 else None,
-                    x_scale=quant_scale.reshape(-1, hidden // 32) if pass_mxfp8 else None,
+                    x_scale=(
+                        quant_scale.reshape(-1, hidden // 32) if pass_mxfp8 else None
+                    ),
                 ).view_as(normed)
                 return new_residual, next_pre, ffn_out, post_out, comb_out
         normed, new_residual, next_pre, post_out, comb_out = self.prepare_ffn(
             output, residual, pre, post, comb
         )
-        ffn_out = (
-            self.ffn(*normed) if isinstance(normed, tuple) else self.ffn(normed)
-        )
+        ffn_out = self.ffn(*normed) if isinstance(normed, tuple) else self.ffn(normed)
         return new_residual, next_pre, ffn_out, post_out, comb_out
 
-    def _can_arm_combine_epilogue(self, x_bf16: torch.Tensor, residual: torch.Tensor, ep_mode: int) -> bool:
+    def _can_arm_combine_epilogue(
+        self, x_bf16: torch.Tensor, residual: torch.Tensor, ep_mode: int
+    ) -> bool:
         if arm_combine_mhc_epilogue is None:
             return False
         if getattr(self.ffn, "tp_size", 1) != 1:
@@ -407,7 +409,11 @@ class Block(nn.Module):
                         tw,
                         ti,
                         x_fp8=quant_out.reshape(-1, hidden) if pass_mxfp8 else None,
-                        x_scale=quant_scale.reshape(-1, hidden // 32) if pass_mxfp8 else None,
+                        x_scale=(
+                            quant_scale.reshape(-1, hidden // 32)
+                            if pass_mxfp8
+                            else None
+                        ),
                     ).view_as(normed)
                 finally:
                     if clear_combine_mhc_epilogue is not None:
@@ -418,7 +424,9 @@ class Block(nn.Module):
                     return SinglePassHCState(
                         new_residual, next_pre, None, None, None, collapsed=ep_out
                     )
-                return self.finish_ffn(ffn_out, new_residual, next_pre, post_out, comb_out)
+                return self.finish_ffn(
+                    ffn_out, new_residual, next_pre, post_out, comb_out
+                )
 
         normed, new_residual, next_pre, post_out, comb_out = self.prepare_ffn(
             output, residual, pre, post, comb

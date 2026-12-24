@@ -1703,6 +1703,7 @@ class DPEngineCoreProc(EngineCore):
             reduced_vals = None
             if envs.ATOM_SHM_DP_COLLECTIVES or envs.ATOM_DP_SYNC_BACKEND == "shm":
                 import numpy as np
+
                 from atom.distributed.shm_collectives import (
                     REDUCE_MAX,
                     get_shm_channel,
@@ -1733,9 +1734,7 @@ class DPEngineCoreProc(EngineCore):
             if reduced_vals is None:
                 vote = getattr(self, "_dp_vote", None)
                 if vote is None:
-                    state_tensor = torch.tensor(
-                        flags, dtype=torch.int64, device="cpu"
-                    )
+                    state_tensor = torch.tensor(flags, dtype=torch.int64, device="cpu")
                 else:
                     state_tensor, view = vote
                     # Overwrite all eight slots, including any peer bits from MAX.

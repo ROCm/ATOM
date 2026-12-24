@@ -104,7 +104,9 @@ class BlockTableDeltaEncoder:
         tails: list[np.ndarray] = []
         published: dict[int, tuple[int, int]] = {}
 
-        skip_empty = self._skip_empty_tails and not getattr(batch, "total_seqs_num_prefill", 0)
+        skip_empty = self._skip_empty_tails and not getattr(
+            batch, "total_seqs_num_prefill", 0
+        )
         for i, (req_id, row) in enumerate(zip(req_ids, rows, strict=True)):
             req_id = int(req_id)
             row_len = len(row)
@@ -123,7 +125,10 @@ class BlockTableDeltaEncoder:
             if row_len != base or not skip_empty:
                 tails.append(
                     np.frombuffer(
-                        row, dtype=_I32, count=row_len - base, offset=_I32.itemsize * base
+                        row,
+                        dtype=_I32,
+                        count=row_len - base,
+                        offset=_I32.itemsize * base,
                     )
                 )
             tail_offsets[i + 1] = tail_offsets[i] + (row_len - base)

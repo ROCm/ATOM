@@ -219,7 +219,7 @@ def test_dspark_draws_q_or_reduces_from_its_own_row_after_max_seqlen_q(monkeypat
         assert r.any_rank_draws_q is True
 
         # Idle peer clears its vote even if its raw slot had 1.
-        def idle_with_stale_q(local):
+        def idle_with_stale_q(local, head=head):
             peer = local.clone()
             peer[0] = peer[1] = 0
             peer[head + 1] = 1

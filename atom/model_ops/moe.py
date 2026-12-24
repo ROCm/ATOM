@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from enum import Enum
 from functools import cache, lru_cache
 
+import aiter.ops.shuffle as aiter_shuffle
 import torch
 from aiter import ActivationType, QuantType, dtypes, get_hip_quant, topk_gating
 from aiter.dist.parallel_state import get_dp_group, get_pcp_group, get_tp_group
@@ -18,7 +19,6 @@ from aiter.fused_moe import fused_moe
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.jit.utils.torch_guard import torch_compile_guard
 from aiter.ops.flydsl.moe_common import GateMode
-import aiter.ops.shuffle as aiter_shuffle
 from aiter.ops.shuffle import (
     interleave_gate_up_rows,
     moe_shuffle_scale,
@@ -2371,7 +2371,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             -1, layer.w13_weight_scale.shape[-1]
         )
         w2_scale_2d = layer.w2_weight_scale.reshape(-1, layer.w2_weight_scale.shape[-1])
-        _shuf_mod = globals().get("aiter_shuffle")
+        _shuf_mod = aiter_shuffle if "aiter_shuffle" in globals() else None
         shuffle_ws = (
             getattr(_shuf_mod, "moe_shuffle_weight_scale", None)
             if _shuf_mod is not None

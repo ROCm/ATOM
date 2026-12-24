@@ -557,14 +557,12 @@ class DeepseekV41DSpark(DSparkDraftModel):
         if fmode is not None and getattr(fmode, "prefill_token_graph", False):
             return False
         step = getattr(getattr(fwd, "attn_metadata", None), "step", None)
-        if (
+        return not (
             step is None
             or not getattr(step, "decode", False)
             or getattr(step, "replay", None) is not None
             or getattr(step, "decoder_step", step) is not step
-        ):
-            return False
-        return True
+        )
 
     def target_aux_capture_spec(self, layer_ids, hidden_size, _target_layers=None):
         # Published taps (37, 38, 39) have no Engram. A block pre-hook at an
@@ -1209,7 +1207,7 @@ class DeepseekV41DSpark(DSparkDraftModel):
         # The confidence head reads W1[x_{k-1}], which the greedy op hands over
         # and the sampled one does not; skip when no schedule reads confidence.
         confidence = None
-        if self.reads_confidence:
+        if getattr(self, "reads_confidence", True):
             prev_ids = torch.cat([anchor_ids[:, None], out_ids[:, :-1]], dim=1)
             confidence = self.mtp[-1].confidence_head(
                 hc_hidden, markov.markov_w1(prev_ids)

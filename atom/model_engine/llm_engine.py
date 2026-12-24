@@ -71,9 +71,7 @@ def prepare_config(model, tokenizer=None, **kwargs):
             kwargs.get("max_num_batched_tokens", 16384) or 16384
         ),
         speculative_method=getattr(spec_cfg, "method", None),
-        num_speculative_tokens=int(
-            getattr(spec_cfg, "num_speculative_tokens", 0) or 0
-        ),
+        num_speculative_tokens=int(getattr(spec_cfg, "num_speculative_tokens", 0) or 0),
         enable_mixed_prefill_decode=bool(
             kwargs.get("enable_mixed_prefill_decode", False)
         ),

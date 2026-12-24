@@ -32,6 +32,8 @@ from atom.model_ops.attentions.deepseek_v41.a8w4_attention import (
 )
 from atom.model_ops.attentions.deepseek_v41.fp8_attention import (
     _split as _split_kv_planes,
+)
+from atom.model_ops.attentions.deepseek_v41.fp8_attention import (
     fused_a8w4_attention,
     fused_attention_available,
     fused_sparse_attn_v41_paged_2src,
@@ -71,21 +73,39 @@ from atom.utils import envs, forward_context
 from atom.utils.region_graph import _recorder, eager_region, forks, join_stream
 
 try:
-    from aiter.ops.dsv41_attn_mono import (
-        BUCKET_SET as _ATTN_MONO_BUCKETS,
-        IOD_BUCKET_SET as _ATTN_MONO_IOD_BUCKETS,
-        QKV_Q_BUCKET_SET as _QKV_Q_MONO_BUCKETS,
-        RING_CONST as _ATTN_MONO_RING_CONST,
-        WO_AB_BUCKET_SET as _WO_AB_MONO_BUCKETS,
-        enabled as _attn_mono_enabled,
-        sandwich_iod_enabled as _sandwich_iod_enabled,
-        try_attn_mono as _try_attn_mono,
-        try_qkv_q_iod_mono as _try_qkv_q_iod_mono,
-        try_wo_ab_iod_mono as _try_wo_ab_iod_mono,
-    )
+    from aiter.ops.dsv41_attn_mono import BUCKET_SET as _ATTN_MONO_BUCKETS
+    from aiter.ops.dsv41_attn_mono import QKV_Q_BUCKET_SET as _QKV_Q_MONO_BUCKETS
+    from aiter.ops.dsv41_attn_mono import RING_CONST as _ATTN_MONO_RING_CONST
+    from aiter.ops.dsv41_attn_mono import WO_AB_BUCKET_SET as _WO_AB_MONO_BUCKETS
+    from aiter.ops.dsv41_attn_mono import enabled as _attn_mono_enabled
+    from aiter.ops.dsv41_attn_mono import sandwich_iod_enabled as _sandwich_iod_enabled
+    from aiter.ops.dsv41_attn_mono import try_attn_mono as _try_attn_mono
+    from aiter.ops.dsv41_attn_mono import try_qkv_q_iod_mono as _try_qkv_q_iod_mono
+    from aiter.ops.dsv41_attn_mono import try_wo_ab_iod_mono as _try_wo_ab_iod_mono
+
+    try:
+        from aiter.ops.dsv41_attn_mono import IOD_BUCKET_SET as _ATTN_MONO_IOD_BUCKETS
+    except ImportError:
+        _ATTN_MONO_IOD_BUCKETS = frozenset()
+    if not isinstance(_ATTN_MONO_IOD_BUCKETS, (set, frozenset)):
+        _ATTN_MONO_IOD_BUCKETS = frozenset()
 except ModuleNotFoundError as _attn_mono_exc:
     if _attn_mono_exc.name != "aiter.ops.dsv41_attn_mono":
         raise
+    _ATTN_MONO_BUCKETS = frozenset()
+    _ATTN_MONO_IOD_BUCKETS = frozenset()
+    _QKV_Q_MONO_BUCKETS = frozenset()
+    _WO_AB_MONO_BUCKETS = frozenset()
+    _ATTN_MONO_RING_CONST = 133
+    _attn_mono_enabled = None
+    _sandwich_iod_enabled = None
+    _try_attn_mono = None
+    _try_qkv_q_iod_mono = None
+    _try_wo_ab_iod_mono = None
+
+if isinstance(_ATTN_MONO_RING_CONST, bool) or not isinstance(
+    _ATTN_MONO_RING_CONST, int
+):
     _ATTN_MONO_BUCKETS = frozenset()
     _ATTN_MONO_IOD_BUCKETS = frozenset()
     _QKV_Q_MONO_BUCKETS = frozenset()
@@ -104,7 +124,7 @@ except ModuleNotFoundError:
 
 
 class _AttnMonoQProbe:
-    __slots__ = ("shape", "dtype", "device")
+    __slots__ = ("device", "dtype", "shape")
 
     def __init__(self, shape: tuple[int, ...], device: torch.device) -> None:
         self.shape = shape
@@ -465,6 +485,7 @@ def _try_decode_attn_mono_for(
         wob_ws=layer.wo_b.weight_scale,
         leading_shape=leading_shape,
     )
+
 
 from .config import AttentionMode
 from .layers import converted_linear_config, native_quant_config
@@ -953,8 +974,10 @@ class Attention(nn.Module):
 
     def _a8w4_fusions(self, hidden, cache, rope, queries):
         """Select the raw BF16-Q ASM path and its optional KV norm fusion."""
-        if not (self._fused_a8w4 and cache.packed):
+        if not (getattr(self, "_fused_a8w4", False) and cache.packed):
             return False, False
+        import os as _os
+
         # wq_b returns BF16. Only the rows that reach it count toward the ASM
         # limit, even though the dual RMSNorm still prepares KV for every row.
         rows = int(
@@ -969,7 +992,7 @@ class Attention(nn.Module):
         norm_ok = (
             self._norm_rope_a8w4
             and cache.window_fp8
-            and os.environ.get("ATOM_DSV41_FUSED_A8W4_NORM_KV", "1") != "0"
+            and _os.environ.get("ATOM_DSV41_FUSED_A8W4_NORM_KV", "1") != "0"
         )
         return fused_a8w4, fused_a8w4 and norm_ok
 
@@ -1070,35 +1093,6 @@ class Attention(nn.Module):
         """Dispatch eligible 40-layer decode buckets (`144..480`) to 2-op `wo_ab_iod`."""
         return _try_decode_wo_ab_mono_for(self, x_fp8, x_scale, leading_shape, dtype)
 
-    def _try_fused_a8w4_norm_kv(self, q_lora, kv_pre, cache, step, rope, queries):
-        """Fold decode's KV RoPE + ring write into `norm_rope_quant_window` for `rows <= 240`."""
-        rows_q = q_lora.shape[:-1].numel() if isinstance(q_lora, torch.Tensor) else 0
-        if (
-            type(self) is not Attention
-            or torch.compiler.is_compiling()
-            or _recorder() is not None
-            or queries is not None
-            or not getattr(step, "decode", False)
-            or not getattr(cache, "packed", False)
-            or not getattr(cache, "window_fp8", False)
-            or not isinstance(self.qk_norm, DualRMSNormMXFP8)
-            or self.groups * 8 != self.heads
-            or self.wo_a.runs_bf16
-            or not (0 < rows_q <= 240)
-            or os.environ.get("ATOM_DSV41_FUSED_A8W4_NORM_KV", "1") != "1"
-            or _tr_hybrid_configured()
-            or not supports_fused_a8w4_attention(
-                _AttnMonoQProbe((rows_q, self.heads, self.head_dim), q_lora.device),
-                self.softmax_scale,
-                rope,
-                q_shape=(rows_q, self.heads, self.head_dim),
-            )
-        ):
-            return None
-        return self._prepare_fused_attention(
-            q_lora, kv_pre, cache, step, rope, a8w4=True
-        )
-
     def forward(
         self, hidden, hidden_scale, cache, step, rope, queries=None, *, hidden_fp8=None
     ):
@@ -1143,26 +1137,11 @@ class Attention(nn.Module):
         # instead. A decode's window store moving ahead of the scorer is
         # safe: the scorer reads the index plane, the compressor its arena.
         fused = self._use_fused_attention(hidden, cache, rope)
-        if hasattr(self, "_fused_a8w4"):
-            fused_a8w4, norm_a8w4 = self._a8w4_fusions(hidden, cache, rope, queries)
-        else:
-            norm_kv_fn = (
-                None if fused else getattr(self, "_try_fused_a8w4_norm_kv", None)
-            )
-            fused_norm_pair = (
-                None
-                if norm_kv_fn is None
-                else norm_kv_fn(q_lora, kv_pre, cache, step, rope, queries)
-            )
-            norm_a8w4 = fused_norm_pair is not None
-            fused_a8w4 = norm_a8w4
-        if fused or (norm_a8w4 and hasattr(self, "_fused_a8w4")):
+        fused_a8w4, norm_a8w4 = self._a8w4_fusions(hidden, cache, rope, queries)
+        if fused or norm_a8w4:
             qr, qr_scale = self._prepare_fused_attention(
                 q_lora, kv_pre, cache, step, rope, a8w4=norm_a8w4
             )
-            kv_normed = None
-        elif norm_a8w4:
-            qr, qr_scale = fused_norm_pair
             kv_normed = None
         else:
             qr, qr_scale, kv_normed = self.qk_norm(q_lora, kv_pre)
@@ -1174,13 +1153,6 @@ class Attention(nn.Module):
         query = self.wq_b(qr, x_scale=qr_scale).unflatten(
             -1, (self.heads, self.head_dim)
         )
-        if not hasattr(self, "_fused_a8w4"):
-            fused_a8w4 = fused_a8w4 or (
-                getattr(cache, "packed", False)
-                and self.groups * 8 == self.heads
-                and not self.wo_a.runs_bf16
-                and supports_fused_a8w4_attention(query, self.softmax_scale, rope)
-            )
         prepared = (
             None
             if fused or fused_a8w4
@@ -1192,7 +1164,7 @@ class Attention(nn.Module):
         # 1 forks the compressor alone).
         join_stream(self.index_stream, self.compress_stream)
         h16_inverse = (
-            getattr(self, "_h16_inverse", False)
+            getattr(self, "_h16_inverse", False) is True
             and getattr(cache, "packed", False)
             and (self.heads, self.head_dim, self.groups) == (16, 512, 2)
             and not self.wo_a.runs_bf16
@@ -1207,7 +1179,7 @@ class Attention(nn.Module):
             )
             # The eager recorder weak-refs bytes; vLLM may reject E8M0.
             out_scale = x_scale.view(torch.uint8)
-            if fused_a8w4 and (not norm_a8w4 or not hasattr(self, "_fused_a8w4")):
+            if fused_a8w4 and not norm_a8w4:
                 self._attend_fused_a8w4(
                     query, kv_normed, cache, step, rope, queries, x_fp8, out_scale
                 )

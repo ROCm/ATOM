@@ -3591,11 +3591,10 @@ class MoE(nn.Module):
                 note_unjoined_side_stream,
             )
 
-            eventless_sh = (
-                os.environ.get("AITER_MEGA_EVENTLESS_SHARED", "0") == "1"
-                and decode_token_graph_capturing(
-                    is_draft_layer=bool(getattr(self, "_is_draft_layer", False))
-                )
+            eventless_sh = os.environ.get(
+                "AITER_MEGA_EVENTLESS_SHARED", "0"
+            ) == "1" and decode_token_graph_capturing(
+                is_draft_layer=bool(getattr(self, "_is_draft_layer", False))
             )
             with torch.cuda.stream(self.alt_stream):
                 shared = self.shared_experts.forward(x)

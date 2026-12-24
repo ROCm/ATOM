@@ -219,10 +219,14 @@ def test_llm_engine_reset_prefix_cache_preserves_legacy_contract_and_rejected_ad
     eng = object.__new__(LLMEngine)
     eng.core_mgr = SimpleNamespace(
         broadcast_utility_command_sync=Mock(),
-        reset_prefix_cache=Mock(return_value={"success": True, "ranks": 1, "statistics_reset": False}),
+        reset_prefix_cache=Mock(
+            return_value={"success": True, "ranks": 1, "statistics_reset": False}
+        ),
     )
     assert eng.reset_prefix_cache() is True
-    eng.core_mgr.broadcast_utility_command_sync.assert_called_once_with("clear_kv_cache")
+    eng.core_mgr.broadcast_utility_command_sync.assert_called_once_with(
+        "clear_kv_cache"
+    )
     assert eng.reset_idle_prefix_cache()["success"] is True
 
     mgr = manager()
@@ -232,7 +236,9 @@ def test_llm_engine_reset_prefix_cache_preserves_legacy_contract_and_rejected_ad
     mgr._seq_id_to_callback = {}
     mgr.structured_request_prepare = None
     mgr._resolve_and_validate_hints = Mock(side_effect=ValueError("bad dp hint"))
-    bad_seq = SimpleNamespace(id="bad-seq", stream_callback=None, structured_output_request=None)
+    bad_seq = SimpleNamespace(
+        id="bad-seq", stream_callback=None, structured_output_request=None
+    )
     with pytest.raises(ValueError, match="bad dp hint"):
         mgr.add_request([bad_seq])
     # Rejected pre-send validation must not leave _prefix_cache_reset_gate stuck busy

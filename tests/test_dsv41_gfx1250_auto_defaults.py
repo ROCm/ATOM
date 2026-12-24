@@ -7,8 +7,6 @@ import json
 import os
 from types import SimpleNamespace
 
-import pytest
-
 from atom.process_env import (
     dsv41_gfx1250_default_env,
     scoped_env,
@@ -16,7 +14,9 @@ from atom.process_env import (
 )
 
 
-def _write_hf_config(tmp_path, *, model_type="deepseek_v41", arch="DeepseekV41ForCausalLM"):
+def _write_hf_config(
+    tmp_path, *, model_type="deepseek_v41", arch="DeepseekV41ForCausalLM"
+):
     model_dir = tmp_path / model_type
     model_dir.mkdir(parents=True, exist_ok=True)
     (model_dir / "config.json").write_text(
@@ -268,6 +268,7 @@ def test_shared_expert_gate_up_silu_fallback_when_aiter_symbol_absent(monkeypatc
     ctx = atom_without_aiter() if not importable("aiter") else scoped_env()
     with ctx:
         import aiter.ops.triton.activation as act_mod
+
         from atom.models.deepseek_v4 import Expert
 
         monkeypatch.delattr(act_mod, "gate_up_silu_mxfp8_32", raising=False)
@@ -289,6 +290,7 @@ def test_moe_iod_relayout_gated_on_dsv41_and_disabled_for_preload_or_rapidserve(
     ctx = atom_without_aiter() if not importable("aiter") else scoped_env()
     with ctx:
         import torch
+
         from atom.model_ops import moe as moe_mod
 
         calls: list[bool] = []
@@ -297,8 +299,15 @@ def test_moe_iod_relayout_gated_on_dsv41_and_disabled_for_preload_or_rapidserve(
             calls.append(bool(_kwargs["allow_relayout"]))
             return w, s
 
-        monkeypatch.setattr(moe_mod, "moe_shuffle_weight_scale", fake_shuffle_ws, raising=False)
-        monkeypatch.setattr(moe_mod, "aiter_shuffle", SimpleNamespace(moe_shuffle_weight_scale=fake_shuffle_ws), raising=False)
+        monkeypatch.setattr(
+            moe_mod, "moe_shuffle_weight_scale", fake_shuffle_ws, raising=False
+        )
+        monkeypatch.setattr(
+            moe_mod,
+            "aiter_shuffle",
+            SimpleNamespace(moe_shuffle_weight_scale=fake_shuffle_ws),
+            raising=False,
+        )
         monkeypatch.setattr(moe_mod, "atom_parameter", lambda t: t)
 
         def run_case(*, arch="DeepseekV41ForCausalLM", preload="off", rapidserve=False):
@@ -347,7 +356,15 @@ def test_moe_iod_relayout_gated_on_dsv41_and_disabled_for_preload_or_rapidserve(
                 method._process_weight_layout_after_loading(layer)
             return calls[:]
 
-        assert run_case(arch="DeepseekV41ForCausalLM", preload="off", rapidserve=False) == [True, True]
-        assert run_case(arch="DeepseekV4ForCausalLM", preload="off", rapidserve=False) == [False, False]
-        assert run_case(arch="DeepseekV41ForCausalLM", preload="1", rapidserve=False) == [False, False]
-        assert run_case(arch="DeepseekV41ForCausalLM", preload="off", rapidserve=True) == [False, False]
+        assert run_case(
+            arch="DeepseekV41ForCausalLM", preload="off", rapidserve=False
+        ) == [True, True]
+        assert run_case(
+            arch="DeepseekV4ForCausalLM", preload="off", rapidserve=False
+        ) == [False, False]
+        assert run_case(
+            arch="DeepseekV41ForCausalLM", preload="1", rapidserve=False
+        ) == [False, False]
+        assert run_case(
+            arch="DeepseekV41ForCausalLM", preload="off", rapidserve=True
+        ) == [False, False]

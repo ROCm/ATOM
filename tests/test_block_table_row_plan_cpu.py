@@ -24,6 +24,7 @@ from atom.utils.block_tables import (
     block_table_state,
 )
 from atom.utils.h2d import PublicationError, PublicationOwner, RowPlan, gather_rows
+
 try:
     from block_table_churn import decode_churn, ids
 except ModuleNotFoundError:

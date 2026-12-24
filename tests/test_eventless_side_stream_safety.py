@@ -47,6 +47,7 @@ def test_recorder_abort_joins_side_stream_before_capture_end():
         patch.object(torch.cuda, "CUDAGraph", FakeGraph),
         patch.object(torch.cuda, "current_stream", return_value=cur),
     ):
+
         def boom():
             rg.note_unjoined_side_stream("alt")
             raise ValueError("capture failed")
@@ -80,6 +81,7 @@ def test_record_whole_joins_side_stream_before_graph_exit_on_exception():
         patch.object(torch.cuda, "graph", FakeGraphCtx),
         patch.object(torch.cuda, "current_stream", return_value=cur),
     ):
+
         def boom():
             rg.note_unjoined_side_stream("alt_whole")
             raise RuntimeError("whole capture failed")

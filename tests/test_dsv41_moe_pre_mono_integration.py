@@ -2,9 +2,9 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """Unit tests for DeepSeek-V4.1 hybrid MoE pre-dispatch fusion and DEP4 MXFP8 seam reuse."""
 
+import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
-import unittest
 
 import torch
 from aiter_stub import atom_without_aiter, importable
@@ -29,7 +29,9 @@ class TestDsv41MoePreMonoIntegration(unittest.TestCase):
                 image_mask=None, queries=None, step=SimpleNamespace(decode=True)
             ),
         )
-        with patch("atom.models.deepseek_v41.moe.get_forward_context", return_value=ctx_ok):
+        with patch(
+            "atom.models.deepseek_v41.moe.get_forward_context", return_value=ctx_ok
+        ):
             self.assertTrue(_decode_text_only_step())
 
         # Multimodal image_mask present (bias_vl path) -> False
@@ -41,7 +43,9 @@ class TestDsv41MoePreMonoIntegration(unittest.TestCase):
                 step=SimpleNamespace(decode=True),
             ),
         )
-        with patch("atom.models.deepseek_v41.moe.get_forward_context", return_value=ctx_mm):
+        with patch(
+            "atom.models.deepseek_v41.moe.get_forward_context", return_value=ctx_mm
+        ):
             self.assertFalse(_decode_text_only_step())
 
         # Bounded-replay tail query slice -> False
@@ -53,7 +57,9 @@ class TestDsv41MoePreMonoIntegration(unittest.TestCase):
                 step=SimpleNamespace(decode=True),
             ),
         )
-        with patch("atom.models.deepseek_v41.moe.get_forward_context", return_value=ctx_q):
+        with patch(
+            "atom.models.deepseek_v41.moe.get_forward_context", return_value=ctx_q
+        ):
             self.assertFalse(_decode_text_only_step())
 
         # Draft forward -> False
@@ -63,7 +69,9 @@ class TestDsv41MoePreMonoIntegration(unittest.TestCase):
                 image_mask=None, queries=None, step=SimpleNamespace(decode=True)
             ),
         )
-        with patch("atom.models.deepseek_v41.moe.get_forward_context", return_value=ctx_draft):
+        with patch(
+            "atom.models.deepseek_v41.moe.get_forward_context", return_value=ctx_draft
+        ):
             self.assertFalse(_decode_text_only_step())
 
 

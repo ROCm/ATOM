@@ -97,9 +97,7 @@ def test_one_inband_result_frame(monkeypatch, channel, enabled):
     sender.send(data)
     (frame,) = frames
     protocol = (
-        pickle.HIGHEST_PROTOCOL
-        if channel == 1 and enabled
-        else pickle.DEFAULT_PROTOCOL
+        pickle.HIGHEST_PROTOCOL if channel == 1 and enabled else pickle.DEFAULT_PROTOCOL
     )
     assert frame == pickle.dumps(data, protocol=protocol)
     received = pickle.loads(memoryview(frame))

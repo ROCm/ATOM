@@ -174,12 +174,21 @@ def test_capture_warms_and_records_target_only(monkeypatch, active, hybrid, enab
     )
     # Capture now prepares and seals the two V4.1 modules independently.
     # Keep this CPU fixture independent of installed device extensions.
-    monkeypatch.setitem(sys.modules, "aiter.ops.dsv41_moe_pre_mono", NS(
-        prepare_moe_pre_mono=Mock(), finish_capture=Mock()))
-    monkeypatch.setitem(sys.modules, "aiter.ops.dsv41_attn_mono", NS(
-        prepare_attn_mono=Mock(), finish_capture=Mock()))
-    monkeypatch.setitem(sys.modules, "aiter.ops.gemm_iod_prefill", NS(
-        seal_prefill_iod=Mock(), stats=Mock()))
+    monkeypatch.setitem(
+        sys.modules,
+        "aiter.ops.dsv41_moe_pre_mono",
+        NS(prepare_moe_pre_mono=Mock(), finish_capture=Mock()),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "aiter.ops.dsv41_attn_mono",
+        NS(prepare_attn_mono=Mock(), finish_capture=Mock()),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "aiter.ops.gemm_iod_prefill",
+        NS(seal_prefill_iod=Mock(), stats=Mock()),
+    )
     events = []
     fc = NS(tr_graph=None)
     cuda = Mock(

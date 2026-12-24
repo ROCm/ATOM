@@ -1209,6 +1209,7 @@ def test_engine_routes_are_the_management_endpoints():
         "/stop_profile",
         "/offload/lookups",
         "/recapture",
+        "/reset_prefix_cache",
     }
 
 

@@ -615,6 +615,8 @@ class ParallelLMHead(VocabParallelEmbedding):
         vocab_shard_size = self.num_embeddings // world
         vocab = slice(rank * vocab_shard_size, (rank + 1) * vocab_shard_size)
         bias = None if self.bias is None else self.bias[vocab]
+        if out is None:
+            return tgemm.mm(x, self.weight[vocab], bias)
         return tgemm.mm(x, self.weight[vocab], bias, out=out)
 
     @staticmethod
@@ -801,9 +803,7 @@ class ParallelLMHead(VocabParallelEmbedding):
                 return x.new_empty(
                     (0, 1, dp_size * vocab_shard_size), dtype=self.weight.dtype
                 )
-            gathered = dp_group.all_gather(
-                x.contiguous(), dim=0, use_custom=use_custom
-            )
+            gathered = dp_group.all_gather(x.contiguous(), dim=0, use_custom=use_custom)
             logits_shard = ca_comm.dp_logits_inbox_view(
                 (dp_size * max_num_tokens, vocab_shard_size), x.dtype
             )

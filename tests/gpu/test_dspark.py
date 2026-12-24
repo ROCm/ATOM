@@ -1576,7 +1576,9 @@ def test_an_armed_drafter_declares_a_greedy_block_beside_the_sampled_one(
     # Under DP, `_block_pass` follows `forward_mode.sync.any_rank_draws_q`
     # (and falls back to `block` when `forward_mode` is absent).
     fc_none = _stub_forward_context(scheduled_bs=8, target_bs=8)
-    monkeypatch.setattr("atom.spec_decode.dspark_proposer.get_forward_context", lambda: fc_none)
+    monkeypatch.setattr(
+        "atom.spec_decode.dspark_proposer.get_forward_context", lambda: fc_none
+    )
     assert p._block_pass() is p.block
     fc_none.context.forward_mode = types.SimpleNamespace(
         sync=types.SimpleNamespace(any_rank_draws_q=False)

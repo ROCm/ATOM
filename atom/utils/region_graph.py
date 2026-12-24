@@ -37,7 +37,7 @@ import threading
 import warnings
 import weakref
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from typing import Any, ClassVar
 
 import torch
@@ -199,7 +199,7 @@ class _Recorder:
         if self._graph is not None:
             try:
                 self._drain_unjoined_side_streams()
-            except BaseException:
+            except BaseException:  # noqa: BLE001
                 self._unjoined_side_streams.clear()
             graph, self._graph = self._graph, None
             graph.capture_end()
@@ -532,11 +532,10 @@ def decode_token_graph_capturing(*, is_draft_layer: bool = False) -> bool:
     ):
         return False
     mode = getattr(ctx, "forward_mode", None)
-    if mode is not None and bool(
-        getattr(getattr(mode, "sync", None), "any_rank_has_prefill", False)
-    ):
-        return False
-    return True
+    return not (
+        mode is not None
+        and bool(getattr(getattr(mode, "sync", None), "any_rank_has_prefill", False))
+    )
 
 
 def note_unjoined_side_stream(stream: torch.cuda.Stream | None) -> None:
@@ -614,10 +613,8 @@ def _record_whole(fn: Callable, *args, pool=None, **kwargs) -> tuple[_Segments, 
                 if whole_side_streams:
                     cur = torch.cuda.current_stream()
                     for s in whole_side_streams:
-                        try:
+                        with suppress(BaseException):
                             cur.wait_stream(s)
-                        except BaseException:
-                            pass
                     whole_side_streams.clear()
     finally:
         _local.whole_side_streams = None

@@ -1387,7 +1387,11 @@ class ModelRunner:
         loaded = load_weights(model, config)
         self._compact_tp4 = (
             compact_tp4.compact_requested(config)
-            and config.hf_config.architectures[0] == "DeepseekV41ForCausalLM"
+            and (
+                getattr(getattr(config, "hf_config", None), "architectures", None)
+                or [""]
+            )[0]
+            == "DeepseekV41ForCausalLM"
             and compact_tp4.compact_loaded(model)
         )
         self._c16_decode = prepare_decode and compact_tp4.enable_decode(model, config)
@@ -1942,7 +1946,10 @@ class ModelRunner:
                     decode_bs,
                     width,
                 )
-        if getattr(self.config, "enforce_eager", False) and os.getenv("AITER_PREFILL_IOD") == "1":
+        if (
+            getattr(self.config, "enforce_eager", False)
+            and os.getenv("AITER_PREFILL_IOD") == "1"
+        ):
             try:
                 from aiter.ops.gemm_iod_prefill import seal_prefill_iod
 
@@ -2693,9 +2700,10 @@ class ModelRunner:
                 max_rows = int(getattr(config, "max_num_seqs", 128) or 128) * (
                     spec_toks + 1
                 )
-                n_layers = int(getattr(config.hf_config, "num_hidden_layers", 40) or 40)
+                hf_cfg = getattr(config, "hf_config", None)
+                n_layers = int(getattr(hf_cfg, "num_hidden_layers", 40) or 40)
                 draft_layers = (
-                    int(getattr(config.hf_config, "num_nextn_predict_layers", 0) or 0)
+                    int(getattr(hf_cfg, "num_nextn_predict_layers", 0) or 0)
                     if spec_toks > 0
                     else 0
                 )
@@ -2706,25 +2714,24 @@ class ModelRunner:
                 )
             else:
                 layout_reserve = RESERVE_BYTES
+        hf_cfg = getattr(config, "hf_config", None)
         if (
             os.getenv("AITER_PREFILL_IOD") == "1"
             and not config.disagg_is_decode
-            and (getattr(config.hf_config, "architectures", None) or [""])[0]
+            and (getattr(hf_cfg, "architectures", None) or [""])[0]
             == "DeepseekV41ForCausalLM"
         ):
             try:
                 from aiter.ops.flydsl.dep4 import partition_supported as _pf_part_ok
                 from aiter.ops.gemm_iod_prefill import (
                     allocated_bytes as _pf_iod_allocated,
-                    is_sealed as _pf_iod_is_sealed,
-                    reserve_bytes as _pf_iod_reserve,
                 )
+                from aiter.ops.gemm_iod_prefill import is_sealed as _pf_iod_is_sealed
+                from aiter.ops.gemm_iod_prefill import reserve_bytes as _pf_iod_reserve
 
                 if not _pf_iod_is_sealed() and _pf_part_ok(self.device.index):
                     tp_sz = int(getattr(config, "tensor_parallel_size", 1) or 1)
-                    n_layers = int(
-                        getattr(config.hf_config, "num_hidden_layers", 40) or 40
-                    )
+                    n_layers = int(getattr(hf_cfg, "num_hidden_layers", 40) or 40)
                     layout_reserve += max(
                         0,
                         _pf_iod_reserve(tp_sz, n_layers)
@@ -5475,15 +5482,14 @@ class ModelRunner:
         # cannot replay it; publish the new ladder only after recording.
         self.capture_sizes_np = np.asarray([0], dtype=np.int32)
         if (
-            (getattr(self.config.hf_config, "architectures", None) or [""])[0]
-            == "DeepseekV41ForCausalLM"
-            and not getattr(self.model, "_c16_decode", False)
+            getattr(getattr(self.config, "hf_config", None), "architectures", None)
+            or [""]
+        )[0] == "DeepseekV41ForCausalLM" and not getattr(
+            self.model, "_c16_decode", False
         ):
             spec_toks = (
                 int(
-                    getattr(
-                        self.config.speculative_config, "num_speculative_tokens", 0
-                    )
+                    getattr(self.config.speculative_config, "num_speculative_tokens", 0)
                     or 0
                 )
                 if getattr(self.config, "speculative_config", None) is not None
@@ -5819,15 +5825,14 @@ class ModelRunner:
                 _dep4_finish(self.device.index, self.rank)
         else:
             try:
-                from aiter.ops.gemm_iod_prefill import (
-                    seal_prefill_iod,
-                    stats as _pf_iod_stats,
-                )
+                from aiter.ops.gemm_iod_prefill import seal_prefill_iod
+                from aiter.ops.gemm_iod_prefill import stats as _pf_iod_stats
 
                 seal_prefill_iod(True, index=self.device.index)
                 if self.rank == 0:
                     st = _pf_iod_stats(self.device.index)
-                    if st.get("placed_weights", 0) > 0:
+                    placed = st.get("placed_weights", 0) if isinstance(st, dict) else 0
+                    if isinstance(placed, int) and placed > 0:
                         logger.warning("[prefill_iod] capture summary: %s", st)
             except ImportError:
                 pass
@@ -5838,7 +5843,11 @@ class ModelRunner:
             _moe_mono_finish = None
         if _moe_mono_finish is not None:
             _mstats = _moe_mono_finish(self.device.index, self.rank)
-            if self.rank == 0 and _mstats.get("prepared_devices"):
+            if (
+                self.rank == 0
+                and isinstance(_mstats, dict)
+                and _mstats.get("prepared_devices")
+            ):
                 logger.info("dsv41 moe_pre_mono capture stats: %s", _mstats)
 
         try:
@@ -5849,7 +5858,11 @@ class ModelRunner:
             _attn_mono_finish = None
         if _attn_mono_finish is not None:
             _astats = _attn_mono_finish(self.device.index, self.rank)
-            if self.rank == 0 and _astats.get("prepared_devices"):
+            if (
+                self.rank == 0
+                and isinstance(_astats, dict)
+                and _astats.get("prepared_devices")
+            ):
                 logger.info("dsv41 attn_mono capture stats: %s", _astats)
 
         # How much GPU memory the CUDA graph capture consumed (pool = reserved
@@ -5868,7 +5881,10 @@ class ModelRunner:
         # A model that serves whole decode steps through a step override (e.g. the gfx1250
         # single-launch step) prepares its launches here, once, outside any graph capture
         # and after the graphs' memory is counted: what it allocates is not theirs.
-        if getattr(self, "_step_override", None) is not None and startup_batch is not None:
+        if (
+            getattr(self, "_step_override", None) is not None
+            and startup_batch is not None
+        ):
             startup_md, startup_tokens = startup_batch
             self.model.startup(input_ids[:startup_tokens], startup_md)
 

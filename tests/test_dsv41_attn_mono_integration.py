@@ -5,11 +5,10 @@
 from __future__ import annotations
 
 import math
-from types import SimpleNamespace
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-import pytest
 import torch
 from aiter_stub import atom_without_aiter, importable
 
@@ -45,13 +44,22 @@ def tearDownModule():
         _stub_ctx = None
 
 
-ALL_16_BUCKETS = frozenset({6, 12, 18, 24, 30, 36, 42, 48, 72, 96, 144, 192, 240, 288, 336, 384})
+ALL_16_BUCKETS = frozenset(
+    {6, 12, 18, 24, 30, 36, 42, 48, 72, 96, 144, 192, 240, 288, 336, 384}
+)
 IOD_6_BUCKETS = frozenset({144, 192, 240, 288, 336, 384})
 WO_AB_5_BUCKETS = frozenset({144, 192, 288, 384, 480})
 
 
 class TestDSV41AttnMonoGuards(unittest.TestCase):
-    def _build_env(self, *, cls=None, mode=AttentionMode.REUSE, has_indexer: bool = False, rows: int = 6):
+    def _build_env(
+        self,
+        *,
+        cls=None,
+        mode=AttentionMode.REUSE,
+        has_indexer: bool = False,
+        rows: int = 6,
+    ):
         if cls is None:
             cls = Attention
         obj = object.__new__(cls)
@@ -63,7 +71,9 @@ class TestDSV41AttnMonoGuards(unittest.TestCase):
             mode,
             kv_owner=kv_owner,
             topk_owner=kv_owner,
-            index_group_start=0 if mode == AttentionMode.WINDOW else (2 if has_indexer else 3),
+            index_group_start=(
+                0 if mode == AttentionMode.WINDOW else (2 if has_indexer else 3)
+            ),
             index_group_size=1 if mode == AttentionMode.WINDOW else 5,
         )
         obj.heads = 64
@@ -88,8 +98,12 @@ class TestDSV41AttnMonoGuards(unittest.TestCase):
                 ),
             )
         obj.qk_norm = object.__new__(attn_mod.DualRMSNormMXFP8)
-        obj.qk_norm.q_norm = SimpleNamespace(weight=torch.ones((1280,), dtype=torch.bfloat16), eps=1e-6)
-        obj.qk_norm.k_norm = SimpleNamespace(weight=torch.ones((512,), dtype=torch.bfloat16), eps=1e-6)
+        obj.qk_norm.q_norm = SimpleNamespace(
+            weight=torch.ones((1280,), dtype=torch.bfloat16), eps=1e-6
+        )
+        obj.qk_norm.k_norm = SimpleNamespace(
+            weight=torch.ones((512,), dtype=torch.bfloat16), eps=1e-6
+        )
         obj.qk_norm.amax_floor = 1e-10
         obj.attn_sink = torch.zeros((64,), dtype=torch.float32)
 
@@ -105,9 +119,17 @@ class TestDSV41AttnMonoGuards(unittest.TestCase):
             cu_seqlens_q=torch.tensor([0, rows], dtype=torch.int32),
             slots=torch.zeros((max(1, rows // 6),), dtype=torch.int32),
         )
-        win = SimpleNamespace(ring_start=0, ring_slots=133, slot_rows=133, ring_stride=133, run_rows=133)
-        csa_pair = (torch.zeros((4, 256), dtype=torch.uint8), torch.zeros((4, 32), dtype=torch.float8_e4m3fn))
-        ring_pair = (torch.zeros((4, 512), dtype=attn_mod.FP8_DTYPE), torch.zeros((4, 16), dtype=torch.float8_e8m0fnu))
+        win = SimpleNamespace(
+            ring_start=0, ring_slots=133, slot_rows=133, ring_stride=133, run_rows=133
+        )
+        csa_pair = (
+            torch.zeros((4, 256), dtype=torch.uint8),
+            torch.zeros((4, 32), dtype=torch.float8_e4m3fn),
+        )
+        ring_pair = (
+            torch.zeros((4, 512), dtype=attn_mod.FP8_DTYPE),
+            torch.zeros((4, 16), dtype=torch.float8_e8m0fnu),
+        )
         cache = SimpleNamespace(
             packed=True,
             window_fp8=True,
@@ -120,7 +142,9 @@ class TestDSV41AttnMonoGuards(unittest.TestCase):
                 torch.zeros((rows,), dtype=torch.int32),
                 torch.arange(0, rows + 1, dtype=torch.int32),
             ),
-            main_view=lambda owner: (csa_pair[0][:0], csa_pair[1][:0]) if owner is None else csa_pair,
+            main_view=lambda owner: (
+                (csa_pair[0][:0], csa_pair[1][:0]) if owner is None else csa_pair
+            ),
             ring_view=lambda lid: ring_pair,
         )
         rope = SimpleNamespace(
@@ -137,7 +161,9 @@ class TestDSV41AttnMonoGuards(unittest.TestCase):
                 ),
             ),
             context=SimpleNamespace(is_prefill=False, is_draft=False),
-            attn_metadata=SimpleNamespace(image_mask=None, queries=None, step=step, cache=cache),
+            attn_metadata=SimpleNamespace(
+                image_mask=None, queries=None, step=step, cache=cache
+            ),
         )
         return obj, hidden, hidden_fp8, hidden_scale, cache, step, rope, fake_ctx
 
@@ -145,15 +171,21 @@ class TestDSV41AttnMonoGuards(unittest.TestCase):
         # 1. At rows = 6..96, default policy routes SWA/REUSE to 7-op `attn_mono`
         sentinel6 = torch.ones((6, 5120), dtype=torch.bfloat16)
         obj6, h6, fp8_6, scl6, c6, st6, r6, ctx6 = self._build_env(rows=6)
-        with patch.dict("os.environ", {}, clear=False), patch.object(
-            attn_mod, "_try_attn_mono", MagicMock(return_value=sentinel6)
-        ) as m7, patch.object(attn_mod, "_attn_mono_enabled", return_value=True), patch.object(
-            attn_mod, "_ATTN_MONO_BUCKETS", ALL_16_BUCKETS
-        ), patch.object(attn_mod, "_ATTN_MONO_IOD_BUCKETS", IOD_6_BUCKETS), patch.object(
-            attn_mod, "_dep4_active", return_value=True
-        ), patch.object(attn_mod.forward_context, "get_forward_context", return_value=ctx6), patch.object(
-            attn_mod, "supports_fused_a8w4_attention", return_value=True
-        ), patch("atom.utils.tbo.ubatching.tbo_active", return_value=False):
+        with (
+            patch.dict("os.environ", {}, clear=False),
+            patch.object(
+                attn_mod, "_try_attn_mono", MagicMock(return_value=sentinel6)
+            ) as m7,
+            patch.object(attn_mod, "_attn_mono_enabled", return_value=True),
+            patch.object(attn_mod, "_ATTN_MONO_BUCKETS", ALL_16_BUCKETS),
+            patch.object(attn_mod, "_ATTN_MONO_IOD_BUCKETS", IOD_6_BUCKETS),
+            patch.object(attn_mod, "_dep4_active", return_value=True),
+            patch.object(
+                attn_mod.forward_context, "get_forward_context", return_value=ctx6
+            ),
+            patch.object(attn_mod, "supports_fused_a8w4_attention", return_value=True),
+            patch("atom.utils.tbo.ubatching.tbo_active", return_value=False),
+        ):
             attn_mod.os.environ.pop("ATOM_DSV41_ATTN_MONO_IOD", None)
             res = obj6.forward(h6, scl6, c6, st6, r6, hidden_fp8=fp8_6)
             self.assertIs(res, sentinel6)
@@ -161,7 +193,9 @@ class TestDSV41AttnMonoGuards(unittest.TestCase):
 
         # 2. At rows = 144, default policy skips 7-op, runs 3-op `qkv_q_iod` -> native `_attend_fused_a8w4` -> 2-op `wo_ab_iod`!
         rows = 144
-        obj144, h144, fp8_144, scl144, c144, st144, r144, ctx144 = self._build_env(rows=rows)
+        obj144, h144, fp8_144, scl144, c144, st144, r144, ctx144 = self._build_env(
+            rows=rows
+        )
         q_mock = torch.ones((rows, 64, 512), dtype=torch.bfloat16)
         out_mock = torch.full((rows, 5120), 7.0, dtype=torch.bfloat16)
         attended = []
@@ -169,32 +203,33 @@ class TestDSV41AttnMonoGuards(unittest.TestCase):
             torch.zeros((r, 8, 4096), dtype=attn_mod.FP8_DTYPE),
             torch.ones((r, 8, 128), dtype=torch.float8_e8m0fnu),
         )
-        obj144._attend_fused_a8w4 = lambda q, kvn, *a: attended.append((q, kvn, st144.attention_inputs))
-        with patch.dict("os.environ", {}, clear=False), patch.object(
-            attn_mod, "_try_attn_mono", MagicMock(return_value=out_mock)
-        ) as m7_144, patch.object(
-            attn_mod, "_try_qkv_q_iod_mono", MagicMock(return_value=q_mock)
-        ) as m_qkvq, patch.object(
-            attn_mod, "_try_wo_ab_iod_mono", MagicMock(return_value=out_mock)
-        ) as m_woab, patch.object(
-            attn_mod, "_attn_mono_enabled", return_value=True
-        ), patch.object(
-            attn_mod, "_sandwich_iod_enabled", return_value=True
-        ), patch.object(
-            attn_mod, "_ATTN_MONO_BUCKETS", ALL_16_BUCKETS
-        ), patch.object(
-            attn_mod, "_ATTN_MONO_IOD_BUCKETS", IOD_6_BUCKETS
-        ), patch.object(
-            attn_mod, "_QKV_Q_MONO_BUCKETS", IOD_6_BUCKETS
-        ), patch.object(
-            attn_mod, "_WO_AB_MONO_BUCKETS", WO_AB_5_BUCKETS
-        ), patch.object(
-            attn_mod, "_dep4_active", return_value=True
-        ), patch.object(
-            attn_mod.forward_context, "get_forward_context", return_value=ctx144
-        ), patch.object(
-            attn_mod, "supports_fused_a8w4_attention", return_value=True
-        ), patch("atom.utils.tbo.ubatching.tbo_active", return_value=False):
+        obj144._attend_fused_a8w4 = lambda q, kvn, *a: attended.append(
+            (q, kvn, st144.attention_inputs)
+        )
+        with (
+            patch.dict("os.environ", {}, clear=False),
+            patch.object(
+                attn_mod, "_try_attn_mono", MagicMock(return_value=out_mock)
+            ) as m7_144,
+            patch.object(
+                attn_mod, "_try_qkv_q_iod_mono", MagicMock(return_value=q_mock)
+            ) as m_qkvq,
+            patch.object(
+                attn_mod, "_try_wo_ab_iod_mono", MagicMock(return_value=out_mock)
+            ) as m_woab,
+            patch.object(attn_mod, "_attn_mono_enabled", return_value=True),
+            patch.object(attn_mod, "_sandwich_iod_enabled", return_value=True),
+            patch.object(attn_mod, "_ATTN_MONO_BUCKETS", ALL_16_BUCKETS),
+            patch.object(attn_mod, "_ATTN_MONO_IOD_BUCKETS", IOD_6_BUCKETS),
+            patch.object(attn_mod, "_QKV_Q_MONO_BUCKETS", IOD_6_BUCKETS),
+            patch.object(attn_mod, "_WO_AB_MONO_BUCKETS", WO_AB_5_BUCKETS),
+            patch.object(attn_mod, "_dep4_active", return_value=True),
+            patch.object(
+                attn_mod.forward_context, "get_forward_context", return_value=ctx144
+            ),
+            patch.object(attn_mod, "supports_fused_a8w4_attention", return_value=True),
+            patch("atom.utils.tbo.ubatching.tbo_active", return_value=False),
+        ):
             attn_mod.os.environ.pop("ATOM_DSV41_ATTN_MONO_IOD", None)
             res144 = obj144.forward(h144, scl144, c144, st144, r144, hidden_fp8=fp8_144)
             self.assertIs(res144, out_mock)
@@ -206,21 +241,76 @@ class TestDSV41AttnMonoGuards(unittest.TestCase):
             self.assertIsNone(attended[0][1])
 
             # 3. FULL / REINDEX layer (has_indexer=True) skips `qkv_q_iod` AND STILL HITS `wo_ab_iod`!
-            idx_obj, *_ = self._build_env(mode=AttentionMode.FULL, has_indexer=True, rows=rows)
-            self.assertIsNone(idx_obj._try_decode_qkv_q_mono(h144, scl144, c144, st144, r144, None, fp8_144))
+            idx_obj, *_ = self._build_env(
+                mode=AttentionMode.FULL, has_indexer=True, rows=rows
+            )
+            self.assertIsNone(
+                idx_obj._try_decode_qkv_q_mono(
+                    h144, scl144, c144, st144, r144, None, fp8_144
+                )
+            )
             ox = torch.zeros((rows, 8, 4096), dtype=attn_mod.FP8_DTYPE)
             oscl = torch.ones((rows, 8, 128), dtype=torch.float8_e8m0fnu)
-            self.assertIs(idx_obj._project_quantized_out(ox, oscl, (rows,), torch.bfloat16), out_mock)
+            self.assertIs(
+                idx_obj._project_quantized_out(ox, oscl, (rows,), torch.bfloat16),
+                out_mock,
+            )
 
             # 4. DraftAttention subclass rejected by BOTH `qkv_q_iod` AND `wo_ab_iod`
             dr_obj, *_ = self._build_env(cls=DraftAttention, rows=rows)
-            self.assertIsNone(dr_obj._try_decode_qkv_q_mono(h144, scl144, c144, st144, r144, None, fp8_144))
-            self.assertIsNone(dr_obj._try_decode_wo_ab_mono(ox, oscl, (rows,), torch.bfloat16))
+            self.assertIsNone(
+                dr_obj._try_decode_qkv_q_mono(
+                    h144, scl144, c144, st144, r144, None, fp8_144
+                )
+            )
+            self.assertIsNone(
+                dr_obj._try_decode_wo_ab_mono(ox, oscl, (rows,), torch.bfloat16)
+            )
 
             # 5. When dep4.active() is False, BOTH `qkv_q_iod` AND `wo_ab_iod` decline
             with patch.object(attn_mod, "_dep4_active", return_value=False):
-                self.assertIsNone(obj144._try_decode_qkv_q_mono(h144, scl144, c144, st144, r144, None, fp8_144))
-                self.assertIsNone(obj144._try_decode_wo_ab_mono(ox, oscl, (rows,), torch.bfloat16))
+                self.assertIsNone(
+                    obj144._try_decode_qkv_q_mono(
+                        h144, scl144, c144, st144, r144, None, fp8_144
+                    )
+                )
+                self.assertIsNone(
+                    obj144._try_decode_wo_ab_mono(ox, oscl, (rows,), torch.bfloat16)
+                )
+
+    def test_import_tolerates_missing_iod_bucket_set(self) -> None:
+        import importlib
+        import sys
+        import types
+
+        fake_mono = types.ModuleType("aiter.ops.dsv41_attn_mono")
+        fake_mono.BUCKET_SET = frozenset({6})
+        fake_mono.QKV_Q_BUCKET_SET = frozenset({144})
+        fake_mono.WO_AB_BUCKET_SET = frozenset({144})
+        fake_mono.RING_CONST = 133
+        fake_mono.enabled = lambda: True
+        fake_mono.sandwich_iod_enabled = lambda: True
+        fake_mono.try_attn_mono = lambda **kw: None
+        fake_mono.try_qkv_q_iod_mono = lambda **kw: None
+        fake_mono.try_wo_ab_iod_mono = lambda **kw: None
+        with atom_without_aiter():
+            orig_mono = sys.modules.get("aiter.ops.dsv41_attn_mono")
+            orig_attn = sys.modules.get("atom.models.deepseek_v41.attention")
+            try:
+                sys.modules["aiter.ops.dsv41_attn_mono"] = fake_mono
+                sys.modules.pop("atom.models.deepseek_v41.attention", None)
+                reloaded = importlib.import_module("atom.models.deepseek_v41.attention")
+                self.assertEqual(reloaded._ATTN_MONO_IOD_BUCKETS, frozenset())
+                self.assertEqual(reloaded._ATTN_MONO_RING_CONST, 133)
+            finally:
+                if orig_mono is None:
+                    sys.modules.pop("aiter.ops.dsv41_attn_mono", None)
+                else:
+                    sys.modules["aiter.ops.dsv41_attn_mono"] = orig_mono
+                if orig_attn is None:
+                    sys.modules.pop("atom.models.deepseek_v41.attention", None)
+                else:
+                    sys.modules["atom.models.deepseek_v41.attention"] = orig_attn
 
 
 if __name__ == "__main__":

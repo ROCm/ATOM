@@ -314,7 +314,7 @@ def _detect_gfx_arch(environ: Mapping[str, str]) -> str:
                 continue
             if detected:
                 break
-    except Exception:
+    except (OSError, ValueError):
         detected = ""
 
     if not detected:
@@ -333,7 +333,7 @@ def _detect_gfx_arch(environ: Mapping[str, str]) -> str:
                     if match:
                         detected = match.group(1).lower().split("-")[0]
                         break
-            except Exception:
+            except (OSError, subprocess.SubprocessError):
                 detected = ""
 
     _CACHED_NATIVE_GFX = detected
@@ -357,11 +357,13 @@ def _is_deepseek_v41_model(
         try:
             with open(cfg_path, encoding="utf-8") as fh:
                 data = json.load(fh)
+            if not isinstance(data, dict):
+                return False
             if data.get("model_type") == "deepseek_v41":
                 return True
             archs = data.get("architectures") or ()
             return "DeepseekV41ForCausalLM" in archs
-        except Exception:
+        except (OSError, ValueError, json.JSONDecodeError):
             return False
     return False
 
@@ -507,11 +509,8 @@ def dsv41_gfx1250_default_env(
             and not _env_flag_on(env_view.get("ATOM_ENABLE_RELAXED_MTP"), default=False)
         ):
             candidates["ATOM_SPEC_LOSSLESS_SAMPLING"] = "1"
-        if (
-            (dp_load_balance or "least_loaded") == "least_loaded"
-            and not _env_flag_on(
-                env_view.get("ATOM_FRONTEND_PREFIX_HASH"), default=False
-            )
+        if (dp_load_balance or "least_loaded") == "least_loaded" and not _env_flag_on(
+            env_view.get("ATOM_FRONTEND_PREFIX_HASH"), default=False
         ):
             candidates["ATOM_DP_SESSION_AFFINITY"] = "1"
 
@@ -594,9 +593,7 @@ def setup_dsv41_gfx1250_process(
     if (
         "PYTEST_CURRENT_TEST" in os.environ
         and not _allow_in_pytest
-        and not _env_flag_on(
-            os.environ.get("ATOM_DSV41_OPT_IN_TESTS"), default=False
-        )
+        and not _env_flag_on(os.environ.get("ATOM_DSV41_OPT_IN_TESTS"), default=False)
     ):
         return {}
     applied = dsv41_gfx1250_default_env(

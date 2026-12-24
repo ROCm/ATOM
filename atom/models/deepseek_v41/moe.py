@@ -369,15 +369,15 @@ class MoE(V4MoE):
                 note_unjoined_side_stream,
             )
 
-            eventless_sh = (
-                os.environ.get("AITER_MEGA_EVENTLESS_SHARED", "0") == "1"
-                and decode_token_graph_capturing(
-                    is_draft_layer=bool(getattr(self, "_is_draft_layer", False))
-                )
+            eventless_sh = os.environ.get(
+                "AITER_MEGA_EVENTLESS_SHARED", "0"
+            ) == "1" and decode_token_graph_capturing(
+                is_draft_layer=bool(getattr(self, "_is_draft_layer", False))
             )
             if had_pre_routes and decode_token_graph_capturing(
                 is_draft_layer=bool(getattr(self, "_is_draft_layer", False))
             ):
+
                 def produce_shared():
                     with torch.cuda.stream(self.alt_stream):
                         sh = self._run_shared_expert(x, x_fp8, x_scale)

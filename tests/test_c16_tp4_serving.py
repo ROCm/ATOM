@@ -313,9 +313,7 @@ class Serving(unittest.TestCase):
         self.runtime.layers = [NS(ffn=layer)]
         self.assertTrue(self.tp4.configure_target(NS(), self.runtime, self.config))
         self.assertTrue(self.tp4.enable_decode(self.runtime, self.config))
-        ns["_dual_stream_is_active"] = (
-            lambda lyr, n: lyr._use_dual_stream and n > 0
-        )
+        ns["_dual_stream_is_active"] = lambda lyr, n: lyr._use_dual_stream and n > 0
         ns["torch"].ops.aiter.maybe_dual_stream_forward = lambda x, name: (
             layer.dual_stream_moe_forward(x)
             if layer._use_dual_stream
@@ -544,9 +542,7 @@ class Serving(unittest.TestCase):
                 {"running_tokens_are_unified": False},
             ]:
                 self.run_layer(dual=dual, **options)
-                self.assertEqual(
-                    self.events[-1], "add_reduce"
-                )
+                self.assertEqual(self.events[-1], "add_reduce")
                 self.assertNotIn("defer", self.events)
                 self.assertEqual(self.events.count("routed"), 1)
 

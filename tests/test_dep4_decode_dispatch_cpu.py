@@ -71,6 +71,6 @@ def test_deferred_shared_requires_target_decode(case):
             for c in n.body
         )
     ]
-    assert eval(compile(ast.Expression(guard), "<guard>", "eval"), scope) is (  # noqa: S307
+    assert eval(compile(ast.Expression(guard), "<guard>", "eval"), scope) is (
         case == "decode"
     )
