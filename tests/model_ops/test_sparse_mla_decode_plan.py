@@ -437,8 +437,35 @@ def test_verify_template_floor_reads_the_captured_width(runtime):
     assert builder._sparse_dcp_decode_plan(243, 96, capacity) is not None
 
 
-@pytest.mark.parametrize("reads_dense", [False, True])
-def test_finish_decode_plans_verify_at_the_captured_width(monkeypatch, reads_dense):
+def mla_layer(is_sparse, is_persistent):
+    """A `static_forward_context` entry whose ``impl`` is an MLA layer; only
+    what the persistent-decode scan reads is set."""
+    impl = object.__new__(stub_aiter_mla.MLAAttention)
+    impl.__dict__.update(
+        is_sparse_mla=is_sparse, decode_is_persistent=lambda: is_persistent
+    )
+    return SimpleNamespace(impl=impl)
+
+
+SPARSE, DENSE = True, False
+PERSISTENT, NOT_PERSISTENT = True, False
+
+
+@pytest.mark.parametrize(
+    "layers,reads_dense",
+    [
+        # Every MLA layer sparse, the MTP layer included (GLM-5.x): no reader.
+        ([(SPARSE, PERSISTENT), (SPARSE, PERSISTENT)], False),
+        ([(DENSE, PERSISTENT)], True),
+        ([(DENSE, NOT_PERSISTENT)], False),
+        ([(SPARSE, PERSISTENT), (DENSE, PERSISTENT)], True),
+        ([(SPARSE, PERSISTENT), (DENSE, NOT_PERSISTENT)], False),
+    ],
+    ids=["all-sparse", "dense", "dense-not-persistent", "mixed", "mixed-no-reader"],
+)
+def test_finish_decode_plans_verify_at_the_captured_width(
+    monkeypatch, layers, reads_dense
+):
     cls = stub_aiter_mla.AiterMLAMetadataBuilder
     # The real finish_decode, its parent and the KV-index kernel stubbed.
     monkeypatch.setattr(cls.__mro__[1], "finish_decode", lambda *a: None)
@@ -455,9 +482,19 @@ def test_finish_decode_plans_verify_at_the_captured_width(monkeypatch, reads_den
         _build_token_block_tables=lambda *a: None,
         _decode_index_rows=lambda *a: None,
         _mtp_index_rows=lambda rows: None,
-        # Only a dense MLA layer on the persistent kernel reads the
-        # verify-width dense plan; without one its buffers come unplanned.
-        _sparse_verify_reads_dense_plan=reads_dense,
+    )
+    # Only a dense MLA layer on the persistent kernel reads the verify-width
+    # dense plan; without one its buffers come unplanned. The real scan reads
+    # the layers, beside a module that is not an MLA layer.
+    forward_context = {"model.embed_tokens": SimpleNamespace(impl=None)}
+    for index, (is_sparse, is_persistent) in enumerate(layers):
+        forward_context[f"model.layers.{index}.self_attn.attn"] = mla_layer(
+            is_sparse, is_persistent
+        )
+    builder.model_runner = SimpleNamespace(
+        config=SimpleNamespace(
+            compilation_config=SimpleNamespace(static_forward_context=forward_context)
+        )
     )
     batch = SimpleNamespace(
         total_seqs_num_decode=3, total_tokens_num_decode=12, total_tokens_num=12
@@ -469,6 +506,19 @@ def test_finish_decode_plans_verify_at_the_captured_width(monkeypatch, reads_den
     builder.finish_decode(batch, md, 4, 16, 4)
     assert calls == [(12, 16)]
     assert dense == [((4, 4), {"build": reads_dense})]
+
+
+def test_unbuilt_verify_plan_attaches_the_same_buffers_unplanned(runtime):
+    builder, _, _ = setup(runtime, 16, 4, allocation_q=4)
+    num_planned = len(runtime["calls"])
+    unbuilt = builder.set_mla_persistent_worker_buffers(16, 4, build=False)
+    assert len(runtime["calls"]) == num_planned
+    built = builder.set_mla_persistent_worker_buffers(16, 4)
+    assert len(runtime["calls"]) == num_planned + 1
+    assert unbuilt.keys() == built.keys()
+    for name in WORK:
+        assert unbuilt[name].data_ptr() == built[name].data_ptr()
+        assert unbuilt[name].shape == built[name].shape
 
 
 def test_non_dcp_plans_keep_their_whole_work_indptr(runtime):
