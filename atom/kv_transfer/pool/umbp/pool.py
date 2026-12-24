@@ -17,8 +17,8 @@ channel:
 
   * hold / release / publish are applied locally at once and sent to UMBP in
     order, in a batch, before the next call that needs a decision from it;
-  * `pop` (which block next, what gets evicted) and `fetch` (what other pools
-    hold) are decided by UMBP.
+  * `pop` (which block next, what gets evicted) and `fetch` (what the group's
+    pools or the store under them can supply) are decided by UMBP.
 
 UMBP owns the free list, eviction and the content index of that part. Pools of
 one group share the index, so a prefix another engine instance (another DP

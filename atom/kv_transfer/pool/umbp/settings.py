@@ -17,7 +17,8 @@ Example::
 `group`          share group; pools exchange blocks only within one. Derived
                  from the model and KV format when empty. Fabric requires an
                  explicit model/revision group and appends a KV-format digest.
-`fetch`          copy prefixes in from other ranks' pools. Default true.
+`fetch`          copy prefixes in from the group's pools or the store under
+                 them. Default true.
 `store`          the backing store the UMBP server keeps under its L1 pools:
                  "dram" when it runs with `UMBP_L1_DRAM_STORE=1` (a Mori that
                  includes ROCm/mori#1107, which adds that store; an older

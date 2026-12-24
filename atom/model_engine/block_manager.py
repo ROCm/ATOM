@@ -1666,9 +1666,10 @@ class BlockManager:
     def _record_fetched(
         self, seq: Sequence, first: int, chain: list[int], indexed
     ) -> None:
-        """One BlockStored for each run of blocks a copy from other pools
-        indexed in a row, as `hash_blocks` reports a forward's: `indexed` are
-        their positions past block `first` of `seq`'s `chain`, in order."""
+        """One BlockStored for each run of blocks a copy from the group's
+        pools or the store under them indexed in a row, as `hash_blocks`
+        reports a forward's: `indexed` are their positions past block `first`
+        of `seq`'s `chain`, in order."""
         hbs = self.hash_block_size
         run: list[int] = []
         for i in (*indexed, None):
@@ -1688,7 +1689,8 @@ class BlockManager:
                 run.append(i)
 
     def shared_prefix_pending(self, seq: Sequence) -> bool:
-        """Whether `seq` should wait for its prefix to arrive from other pools.
+        """Whether `seq` should wait for its prefix to arrive from the group's
+        pools or the store under them.
 
         Starts the copy on the first ask (`_fetch_shared_prefix`, which a
         walk would otherwise start), so the scheduler can ask before probing.
@@ -4349,9 +4351,9 @@ class BlockManager:
         producer (Mooncake/MoriIO decode side). Called by the KVConnector
         worker once the transfer completes so external KV-cache consumers
         (LMCache, etc.) can track them, and for each run of blocks a copy from
-        the pools of this rank's share group indexed (`_record_fetched`). The
-        KV now sits in this engine's HBM, so the medium is GPU like any block
-        computed here.
+        the pools of this rank's share group or the store under them indexed
+        (`_record_fetched`). The KV now sits in this engine's HBM, so the
+        medium is GPU like any block computed here.
 
         `token_offset` is the sequence position of the first remote block;
         `cache_seed` is the seq's (see `_make_block_stored`)."""
