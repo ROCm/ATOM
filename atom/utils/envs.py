@@ -1941,8 +1941,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # for widths, sizes and timeouts, which shape memory and concurrency.
     # Save / load executor widths of the offload worker. DSV4 ignores
     # OFFLOAD_LOAD_WORKERS: its SLOT load path needs a serial load executor.
-    # A Mooncake Store worker on a --enable-dwdp P/D prefill defaults to 2 / 4,
-    # tuned on MiniMax-M3.1-Flash DWDP4 (`mooncake_store.config.store_copy_widths`).
     "OFFLOAD_COPY_WORKERS": lambda: _int_env("OFFLOAD_COPY_WORKERS", 1),
     "OFFLOAD_LOAD_WORKERS": lambda: _int_env("OFFLOAD_LOAD_WORKERS", 1),
     # Opt-in (default off). Mooncake Store only: renew a load's lease keys on

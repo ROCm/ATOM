@@ -256,12 +256,6 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             _MAX_SOURCE_READ_MARGIN_S, timeout / 5
         )
 
-    def _init_worker_common(self, config: Any, **kwargs: Any) -> None:
-        save, load = self._copy_widths(config)
-        kwargs.setdefault("save_workers", save)
-        kwargs.setdefault("load_workers", load)
-        super()._init_worker_common(config, **kwargs)
-
     def _side_stream_copy(self, config: Any) -> bool:
         """Whether the copies stage on side streams: only for a backend that
         opts in, where the forward shares its CUs (a DWDP P/D prefill
@@ -302,11 +296,6 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         """The backend's parsed settings (``chunk_tokens``, pool sizes,
         ``save_abandon_timeout_s`` and its own)."""
         raise NotImplementedError
-
-    @classmethod
-    def _copy_widths(cls, config: Any) -> tuple[int, int]:
-        """Save and load threads per worker."""
-        return envs.OFFLOAD_COPY_WORKERS, envs.OFFLOAD_LOAD_WORKERS
 
     @classmethod
     def _side_copies_validated(cls, config: Any) -> bool:
@@ -442,7 +431,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         """
         kvc = getattr(config, "kv_transfer_config", {}) or {}
         cfg = cls._parse_store_config(kvc)
-        threads = sum(cls._copy_widths(config))
+        threads = envs.OFFLOAD_COPY_WORKERS + envs.OFFLOAD_LOAD_WORKERS
         return (
             pool_allocation_bytes(cfg.save_pool_bytes, cfg.load_pool_bytes)
             + threads * _staging_buffer_bound()

@@ -104,8 +104,9 @@ def test_a_pure_dp_tp1_prefill_instance_is_accepted():
     Config._init_dwdp(_dwdp())
 
 
-def test_a_store_offload_gets_the_dwdp_load_region():
-    """Bound at config load, before any process reads the transfer config."""
+def test_a_store_sub_config_keeps_the_whole_configs_role():
+    """The Store's own sub config, all its worker sees, has no P/D connector:
+    it reads the role recorded off the whole config at load."""
     store = {
         "kv_connector": "mooncake_store",
         "kv_role": "offload",
@@ -114,11 +115,7 @@ def test_a_store_offload_gets_the_dwdp_load_region():
     config = _dwdp(
         kv_transfer_config={"kv_connector": "multi", "connectors": [_PRODUCER, store]}
     )
-    Config._resolve_transfer_defaults(config)
-    extra = config.kv_transfer_config["connectors"][1]["kv_connector_extra_config"]
-    assert extra["mooncake_store.load_pool_mib"] == 8192
-    # The Store's own sub config, all its worker sees, has no P/D connector:
-    # it still reads the role bound from the whole config.
+    Config._resolve_pd_kv_role(config)
     leaves = dict(KVConnectorFactory.leaf_connectors(config))
     assert config.pd_kv_role == "kv_producer"
     assert forward_shares_cus(leaves["mooncake_store"])
@@ -128,21 +125,21 @@ def test_only_a_dwdp_prefill_instance_shares_its_cus():
     """Side-stream copies (`forward_shares_cus`) are validated on a DWDP P/D
     prefill instance only; aggregated DWDP also decodes."""
     prefill = _dwdp()
-    Config._resolve_transfer_defaults(prefill)
+    Config._resolve_pd_kv_role(prefill)
     assert forward_shares_cus(prefill)
     aggregated = _dwdp(kv_transfer_config=None)
-    Config._resolve_transfer_defaults(aggregated)
+    Config._resolve_pd_kv_role(aggregated)
     assert aggregated.pd_kv_role is None and not forward_shares_cus(aggregated)
     not_dwdp = atom_config_double(kv_transfer_config=_PRODUCER)
-    Config._resolve_transfer_defaults(not_dwdp)
+    Config._resolve_pd_kv_role(not_dwdp)
     assert not forward_shares_cus(not_dwdp)
 
 
 @pytest.mark.parametrize("producer", [True, False])
-def test_config_load_records_the_role_and_binds_the_store_region(monkeypatch, producer):
+def test_config_load_records_the_role(monkeypatch, producer):
     """Through a real `Config`: the CLI's JSON string, the role read off the
-    whole `multi`, the Store's region bound, and both kept across the pickle to
-    the engine and worker processes."""
+    whole `multi`, and kept across the pickle to the engine and worker
+    processes."""
     import json
     import pickle
 
@@ -170,13 +167,9 @@ def test_config_load_records_the_role_and_binds_the_store_region(monkeypatch, pr
     )
     config = pickle.loads(pickle.dumps(config))
     leaves = dict(KVConnectorFactory.leaf_connectors(config))
-    extra = leaves["mooncake_store"].kv_transfer_config["kv_connector_extra_config"]
-    if producer:
-        assert config.pd_kv_role == "kv_producer"
-        assert extra["mooncake_store.load_pool_mib"] == 8192
-    else:  # aggregated: main's region
-        assert config.pd_kv_role is None
-        assert "mooncake_store.load_pool_mib" not in extra
+    assert config.pd_kv_role == ("kv_producer" if producer else None)
+    # Side streams for the Store's worker on the prefill only.
+    assert forward_shares_cus(leaves["mooncake_store"]) is producer
 
 
 def test_aggregated_serving_needs_its_opt_in(monkeypatch):

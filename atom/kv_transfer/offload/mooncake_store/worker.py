@@ -55,7 +55,6 @@ from atom.kv_transfer.offload.mooncake_store.config import (
     StorePool,
     check_engine_compatibility,
     parse_mooncake_store_config,
-    store_copy_widths,
 )
 from atom.kv_transfer.offload.mooncake_store.keys import (
     STORE_TAINT_KEY,
@@ -120,10 +119,6 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
     @classmethod
     def _parse_store_config(cls, kv_transfer_config: Any) -> Any:
         return parse_mooncake_store_config(kv_transfer_config)
-
-    @classmethod
-    def _copy_widths(cls, config: Any) -> tuple[int, int]:
-        return store_copy_widths(config)
 
     @classmethod
     def _side_copies_validated(cls, config: Any) -> bool:

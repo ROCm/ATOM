@@ -3603,7 +3603,7 @@ class Config:
             # builds the model.
             self.offload_kv_encoding = snapshot_kv_encoding(self.hf_config)
         self._resolve_offload_min_load_tokens()
-        self._resolve_transfer_defaults()
+        self._resolve_pd_kv_role()
         self._resolve_dynamic_chunking()
         self._resolve_tbo()
         self._check_pp_support()
@@ -4215,15 +4215,13 @@ class Config:
         # Resolve once before spawning workers, identically for CLI and API.
         self.offload_min_load_tokens = KVConnectorFactory.resolve_min_load_tokens(self)
 
-    def _resolve_transfer_defaults(self) -> None:
-        """The P/D role, then each configured backend's config-time defaults,
-        which may depend on it; once, before any process reads them."""
+    def _resolve_pd_kv_role(self) -> None:
+        """The P/D role, read once off the whole parsed transfer config."""
         from atom.kv_transfer.disaggregation.pd_producer import (
             disaggregated_kv_role,
         )
 
         self.pd_kv_role = disaggregated_kv_role(self)
-        KVConnectorFactory.apply_config_defaults(self)
 
     def _resolve_dynamic_chunking(self) -> None:
         """Validate dynamic chunking, or turn it off where it cannot size a chunk.

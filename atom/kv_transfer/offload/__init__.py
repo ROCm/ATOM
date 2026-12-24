@@ -102,8 +102,6 @@ def register_backends(factory) -> None:
         requires_pd_staging=False,
         offload=True,
         min_load_tokens=512,
-        # The DWDP P/D prefill's load region, bound at config load.
-        config_defaults="atom.kv_transfer.offload.mooncake_store.config:apply_dwdp_defaults",
         # One Mooncake Store for every DP rank.
         shared_tier=True,
         chunk_tokens="atom.kv_transfer.offload.mooncake_store.config:store_chunk_tokens",

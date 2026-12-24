@@ -748,7 +748,7 @@ settings. The same keys work in `kv_connector_extra_config` of
 | `mooncake_store.protocol` | `rdma` | Worker transfer protocol (`rdma` or `tcp`). Lookups always use tcp. |
 | `mooncake_store.local_hostname` | `ATOM_HOST_IP` / route IP | This host's reachable address for the Store clients. |
 | `mooncake_store.chunk_tokens` | 256 | Tokens per Store object; a multiple of the KV block size. |
-| `mooncake_store.load_pool_mib` | 1024 (8192 on a `--enable-dwdp` P/D prefill, tuned on MiniMax-M3.1-Flash DWDP4) | Load region per worker, MiB. |
+| `mooncake_store.load_pool_mib` | 1024 | Load region per worker, MiB. |
 | `mooncake_store.save_pool_mib` | 256 | Save region per worker, MiB. |
 | `mooncake_store.save_abandon_timeout_s` | 300 | Seconds before the engine reclaims an unreported save's source; must be > 0. |
 | `max_pending_saves` | unbounded | Optional cap on saves in flight across requests (one per request at most either way). |
@@ -759,23 +759,13 @@ path, except that `ATOM_STORE_SAVE_BATCH_CHUNKS` 1-64 needs
 `OFFLOAD_COPY_WORKERS=1`. `ATOM_STORE_ASYNC_RENEW=1` (default off) moves the
 pre-load lease renewal off the scheduler thread; see the lease paragraph above.
 
-On a `--enable-dwdp` P/D prefill instance (`kv_producer`) a Store worker
-defaults to `OFFLOAD_COPY_WORKERS=2`, `OFFLOAD_LOAD_WORKERS=4` and
-`mooncake_store.load_pool_mib` 8192 (each only where unset; aggregated DWDP
-keeps 1 / 1 / 1024; the save width stays 1 with `ATOM_STORE_SAVE_BATCH_CHUNKS`;
-`.github/scripts/atomesh/pd_server_atom.sh` pins `OFFLOAD_LOAD_WORKERS` to 1
-unless the operator sets it).
-These were tuned on MiniMax-M3.1-Flash DWDP4, one model and one workload; the
-region and the extra staging buffers take up to about 7.2 GiB more HBM from
-the KV cache per worker.
-
-There a MiniMax-M3.1 worker also stages its packs and unpacks on per-thread
-side streams instead of the forward's (`ATOM_STORE_SIDE_STREAM_COPY=0` keeps
-them on the forward's); another model's worker keeps the forward's stream
-unless `ATOM_STORE_SIDE_STREAM_COPY=1` opts it in, since side streams were
-run on M3.1 only: a model whose forward needs every CU co-resident can hang
-there, and the worker warns when it opts in. A DWDP prefill
-forward is long, and a copy queued behind it on the forward's stream waits for
+On a `--enable-dwdp` P/D prefill instance (`kv_producer`) a MiniMax-M3.1
+worker stages its packs and unpacks on per-thread side streams instead of the
+forward's (`ATOM_STORE_SIDE_STREAM_COPY=0` keeps them on the forward's);
+another model's worker keeps the forward's stream unless
+`ATOM_STORE_SIDE_STREAM_COPY=1` opts it in, since side streams were run on
+M3.1 only: a model whose forward needs every CU co-resident can hang there,
+and the worker warns when it opts in. A DWDP prefill forward is long, and a copy queued behind it on the forward's stream waits for
 all of it; on a side stream a pack waits only for its producer event and an
 unpack only for the forwards enqueued before its load. A forward kernel
 that needs every CU co-resident can hang against a copy running beside it
@@ -789,6 +779,12 @@ stream when the load is dispatched (`_load_fence`): a step of middle prefill
 chunks returns to the host at enqueue, so a request aborted (or preempted)
 after it can free blocks that chunk is still writing, and the next load may
 get them.
+
+For a `--enable-dwdp` P/D prefill instance we recommend setting
+`OFFLOAD_COPY_WORKERS=2`, `OFFLOAD_LOAD_WORKERS=4` and
+`mooncake_store.load_pool_mib` 8192 explicitly; nothing sets them for you.
+Measured on MiniMax-M3.1-Flash DWDP4 only: +4.1% throughput over 1 / 1 / 1024
+(one start each), for about 7.2 GiB less KV cache per worker.
 
 ```bash
 # Store: one master, owners on NICs no prefill worker uses (here NUMA1's).
@@ -831,11 +827,9 @@ this worker config.
 - **Leases and timeouts.** A read lease lasts 10 s (`--default_kv_lease_ttl`);
   a get that completes later returns `LEASE_EXPIRED` and fails its load. Every
   transfer batch waits at most 60 s, hard-coded in Mooncake.
-- **HBM.** The pool (1.25 GiB per worker by default, 8.25 GiB on a
-  DWDP P/D prefill, plus 2 MiB to align it)
+- **HBM.** The pool (1.25 GiB per worker by default, plus 2 MiB to align it)
   is allocated after the KV cache, and so are the staging buffers scattered
-  windows go through: one per save and load thread (two and six on a
-  DWDP P/D prefill), each at most
+  windows go through: one per save and load thread, each at most
   `OFFLOAD_GPU_STAGING_MAX_BYTES` (48 MiB unset; a chunk larger than that
   refuses to start). The model runner holds both back from the KV budget
   (`kv_budget_reserve_bytes`).
@@ -1817,8 +1811,8 @@ Connector-specific tuning (env):
 | Env | Default | Purpose |
 |-----|:-------:|---------|
 | `OFFLOAD_MIN_LOAD_TOKENS` | 8192 | Don't reload a hit smaller than this; recompute is cheaper. |
-| `OFFLOAD_COPY_WORKERS` | 1 (2 for a Mooncake Store worker on a `--enable-dwdp` P/D prefill, 1 there with `ATOM_STORE_SAVE_BATCH_CHUNKS`) | SAVE daemon threads. |
-| `OFFLOAD_LOAD_WORKERS` | 1 (4 for a Mooncake Store worker on a `--enable-dwdp` P/D prefill; `pd_server_atom.sh` pins it to 1 unless the operator sets it) | LOAD daemon threads. One is enough until the CPU tier serves real traffic; past that, requests park inside `retrieve` and the scheduler admits fewer of them. Each thread costs one more `gpu_staging_buffer_bytes` per rank. |
+| `OFFLOAD_COPY_WORKERS` | 1 | SAVE daemon threads. |
+| `OFFLOAD_LOAD_WORKERS` | 1 | LOAD daemon threads. One is enough until the CPU tier serves real traffic; past that, requests park inside `retrieve` and the scheduler admits fewer of them. Each thread costs one more `gpu_staging_buffer_bytes` per rank. |
 | `OFFLOAD_MAX_PENDING_SAVES` | `max(2, 2 × OFFLOAD_COPY_WORKERS)`, × `pipeline_parallel_size` on Kimi-K3's connector | Positive integer bound on total admitted worker saves (running + queued), acquired before SLOT snapshot or executor submission. |
 | `OFFLOAD_MAX_FAILED_SAVE_RETRIES` | 3 | Retries of one request's failed chunked save since its last stored save before the save is dropped and the request's blocks are released without it; 0 drops at the first failure. |
 | `OFFLOAD_GPU_STAGING_CHUNKS` | 48 MiB worth, clamped to `[2, 64]` | Chunks per bounded GPU staging buffer. Unset, the count is derived from a byte target so geometries with different bytes-per-chunk get the same buffer size. Sizes **each** buffer — load and save own separate ones, so resident HBM ≈ `(OFFLOAD_LOAD_WORKERS + OFFLOAD_COPY_WORKERS) × chunks × chunk_bytes`. |

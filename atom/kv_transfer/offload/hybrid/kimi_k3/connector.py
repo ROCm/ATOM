@@ -741,7 +741,7 @@ class KimiK3StateScheduling(StateOffloadFace):
             pp_size = 1
         self._max_pending_saves = max_pending_saves(
             getattr(config, "kv_transfer_config", None) or {},
-            self._save_workers(config),
+            envs.OFFLOAD_COPY_WORKERS,
             pp_size=pp_size,
         )
         self._save_inflight_since: dict[object, float] = {}
@@ -759,11 +759,6 @@ class KimiK3StateScheduling(StateOffloadFace):
         # (finding #6). Drained by the engine before it settles `failed_loading`,
         # to abandon rather than forget their still-present state hash.
         self._state_load_survived: set = set()
-
-    @staticmethod
-    def _save_workers(config) -> int:
-        """The workers' save threads, which the default bound scales with."""
-        return envs.OFFLOAD_COPY_WORKERS
 
     # -- state load queue --------------------------------------------------
     def enqueue_state_loads(self, loads) -> bool:

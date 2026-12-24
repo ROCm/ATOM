@@ -35,7 +35,6 @@ from atom.kv_transfer.offload.hybrid.kimi_k3.state_object import TouchResult
 from atom.kv_transfer.offload.kv_store import pool as pool_mod
 from atom.kv_transfer.offload.mooncake_store import client as store_client
 from atom.kv_transfer.offload.mooncake_store.async_lookup import DaemonExecutor
-from atom.kv_transfer.offload.mooncake_store.config import store_copy_widths
 from atom.kv_transfer.offload.mooncake_store.scheduler import (
     MooncakeStoreOffloadScheduler,
     monotonic_clock_id,
@@ -788,11 +787,6 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
     _state_dispatched_at: float | None = None
     # ATOM_STORE_STATE_DROP_SUPERSEDED's policy (`bind_block_manager`).
     _superseded: SupersededImages | None = None
-
-    @staticmethod
-    def _save_workers(config) -> int:
-        # What the Store's workers run (`store_copy_widths`).
-        return store_copy_widths(config)[0]
 
     def _save_stall_s(self) -> float:
         # Under the Store's own abandon window, not LMCache's pin timeout.

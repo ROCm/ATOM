@@ -207,27 +207,6 @@ def test_the_k3_scheduler_hosts_the_state_face_and_both_save_gates(cluster):
         scheduler.close()
 
 
-@pytest.mark.parametrize("dwdp,cap", [(False, 2), (True, 4)])
-def test_the_save_bound_scales_with_the_workers_save_threads(
-    cluster, monkeypatch, dwdp, cap
-):
-    """Under DWDP the Store's workers run 2 save threads (`store_copy_widths`),
-    so the default bound is max(2, 2 * 2), not the env's max(2, 2 * 1)."""
-    for name in (
-        "OFFLOAD_COPY_WORKERS",
-        "OFFLOAD_MAX_PENDING_SAVES",
-        "ATOM_STORE_SAVE_BATCH_CHUNKS",
-    ):
-        monkeypatch.delenv(name, raising=False)
-    role = "kv_producer" if dwdp else None
-    config = _k3_config(enable_dwdp=dwdp, pd_kv_role=role)
-    scheduler = store_k3.MooncakeStoreStateScheduler(config)
-    try:
-        assert scheduler._max_pending_saves == cap
-    finally:
-        scheduler.close()
-
-
 def test_the_k3_scheduler_takes_the_stores_source_safe_reports(cluster):
     """The Store's worker reports every saved chunk on the source-safe channel,
     early release or not: the K3 face forwards it, never answers unhandled."""

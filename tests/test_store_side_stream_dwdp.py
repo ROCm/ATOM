@@ -3,9 +3,8 @@
 
 """The Mooncake Store offload on a --enable-dwdp P/D prefill instance: its
 copies stage on side streams (by default for MiniMax-M3.1 only; any model opts
-in with ATOM_STORE_SIDE_STREAM_COPY=1), and it takes the DWDP save / load
-widths and load region; nowhere else, aggregated DWDP included, and never for
-UMBP. CPU only."""
+in with ATOM_STORE_SIDE_STREAM_COPY=1); nowhere else, aggregated DWDP
+included, and never for UMBP. CPU only."""
 
 from __future__ import annotations
 
@@ -19,25 +18,13 @@ import torch
 from kv_store_test_support import CHUNK, engine_config
 
 import atom.models.minimax_m3.config as minimax_m3_config
-from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.offload._block_gpu_connector import BlockGPUConnector
 from atom.kv_transfer.offload.kv_store import worker as store_worker_mod
-from atom.kv_transfer.offload.mooncake_store.config import (
-    DWDP_LOAD_POOL_MIB,
-    parse_mooncake_store_config,
-    store_copy_widths,
-)
 from atom.kv_transfer.offload.mooncake_store.worker import (
     MooncakeStoreOffloadConnector,
 )
 from atom.kv_transfer.offload.umbp_store.worker import UMBPStoreOffloadConnector
 
-_ENVS = (
-    "ATOM_STORE_SIDE_STREAM_COPY",
-    "OFFLOAD_COPY_WORKERS",
-    "OFFLOAD_LOAD_WORKERS",
-    "ATOM_STORE_SAVE_BATCH_CHUNKS",
-)
 _IGNORED = "ATOM_STORE_SIDE_STREAM_COPY=1 ignored"
 _UNVALIDATED = "side streams were not run on"
 _SPARSE = {"use_sparse_attention": True, "sparse_attention_freq": [1, 1]}
@@ -45,20 +32,17 @@ _SPARSE = {"use_sparse_attention": True, "sparse_attention_freq": [1, 1]}
 
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch):
-    for name in _ENVS:
-        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("ATOM_STORE_SIDE_STREAM_COPY", raising=False)
 
 
-def _store_extra(**overrides):
-    extra = {
+def _store_extra():
+    return {
         "mooncake_store.master": "10.0.0.1:26051",
         "mooncake_store.metadata": "http://10.0.0.1:26080/metadata",
         "mooncake_store.local_hostname": "10.0.0.2",
         "mooncake_store.protocol": "tcp",
         "mooncake_store.chunk_tokens": CHUNK,
     }
-    extra.update({f"mooncake_store.{k}": v for k, v in overrides.items()})
-    return extra
 
 
 # Deployment -> (enable_dwdp, pd_kv_role) as `Config` resolves them.
@@ -195,43 +179,8 @@ def test_umbp_never_stages_on_side_streams(monkeypatch, caplog, validated, env):
         worker.set_forward_stream(forward)
         assert worker._forward_stream is forward
         assert (_IGNORED in caplog.text) is (env == "1")
-        # Nor the Store's DWDP widths.
-        assert (worker.save_workers, worker.load_workers) == (1, 1)
     finally:
         worker.close()
-
-
-@pytest.mark.parametrize(
-    "deployment,env,widths",
-    [
-        ("no_dwdp", {}, (1, 1)),
-        ("no_dwdp", {"OFFLOAD_COPY_WORKERS": "3"}, (3, 1)),
-        ("dwdp_aggregated", {}, (1, 1)),  # tuned on the P/D prefill only
-        ("dwdp_prefill", {}, (2, 4)),
-        ("dwdp_prefill", {"OFFLOAD_COPY_WORKERS": "1"}, (1, 4)),
-        ("dwdp_prefill", {"OFFLOAD_LOAD_WORKERS": "2"}, (2, 2)),
-        # The batched save pipeline needs one save thread.
-        ("dwdp_prefill", {"ATOM_STORE_SAVE_BATCH_CHUNKS": "8"}, (1, 4)),
-    ],
-)
-def test_store_copy_widths(monkeypatch, deployment, env, widths):
-    for name, value in env.items():
-        monkeypatch.setenv(name, value)
-    dwdp, role = _DEPLOYMENTS[deployment]
-    config = SimpleNamespace(enable_dwdp=dwdp, pd_kv_role=role)
-    assert store_copy_widths(config) == widths
-
-
-def test_a_dwdp_store_worker_runs_and_budgets_the_dwdp_widths():
-    worker = MooncakeStoreOffloadConnector(_store_config(dwdp=True))
-    try:
-        assert (worker.save_workers, worker.load_workers) == (2, 4)
-    finally:
-        worker.close()
-    # Its HBM reserve counts one staging buffer per thread, six not two.
-    reserve = MooncakeStoreOffloadConnector.kv_budget_reserve_bytes
-    grow = reserve(_store_config(dwdp=True)) - reserve(_store_config(dwdp=False))
-    assert grow == 4 * store_worker_mod._staging_buffer_bound()
 
 
 def _m3(**fields):
@@ -281,66 +230,6 @@ def _m3(**fields):
 )
 def test_side_copies_are_validated_on_minimax_m31_only(hf_config, validated_model):
     assert minimax_m3_config.dwdp_side_copies_validated(hf_config) is validated_model
-
-
-def _store_sub(extra):
-    return {
-        "kv_connector": "mooncake_store",
-        "kv_role": "offload",
-        "kv_connector_extra_config": extra,
-    }
-
-
-def _load_pool_mib(kvc):
-    return parse_mooncake_store_config(kvc).load_pool_mib
-
-
-def _defaults(kv_transfer_config, *, deployment="dwdp_prefill"):
-    """The transfer config after `Config`'s one call to the factory."""
-    dwdp, role = _DEPLOYMENTS[deployment]
-    config = SimpleNamespace(
-        kv_transfer_config=kv_transfer_config, enable_dwdp=dwdp, pd_kv_role=role
-    )
-    KVConnectorFactory.apply_config_defaults(config)
-    return config.kv_transfer_config
-
-
-def test_dwdp_load_region_for_a_store_alone():
-    given = _store_sub(_store_extra())
-    assert _load_pool_mib(_defaults(given)) == DWDP_LOAD_POOL_MIB
-    # The caller's dict is not written.
-    assert "mooncake_store.load_pool_mib" not in given["kv_connector_extra_config"]
-    # Without DWDP, or on aggregated DWDP, the default stays.
-    for deployment in ("no_dwdp", "dwdp_aggregated"):
-        assert _load_pool_mib(_defaults(given, deployment=deployment)) == 1024
-
-
-def test_dwdp_load_region_for_a_store_beside_a_pd_connector():
-    pd = {"kv_connector": "mooncake", "kv_role": "kv_producer"}
-    kvc = _defaults(
-        {"kv_connector": "multi", "connectors": [pd, _store_sub(_store_extra())]}
-    )
-    pd_after, store = kvc["connectors"]
-    assert pd_after == pd
-    assert _load_pool_mib(store) == DWDP_LOAD_POOL_MIB
-
-
-def test_dwdp_load_region_reads_settings_without_an_extra_config():
-    """`connector_extras` reads the top level when there is no extra config."""
-    kvc = _defaults(
-        {"kv_connector": "mooncake_store", "kv_role": "offload", **_store_extra()}
-    )
-    assert _load_pool_mib(kvc) == DWDP_LOAD_POOL_MIB
-
-
-def test_an_explicit_load_region_wins_under_dwdp():
-    kvc = _defaults(_store_sub(_store_extra(load_pool_mib=4096)))
-    assert _load_pool_mib(kvc) == 4096
-
-
-def test_a_config_without_a_defaults_backend_is_left_alone():
-    given = {"kv_connector": "mooncake", "kv_role": "kv_producer"}
-    assert _defaults(given) is given
 
 
 def test_a_staged_unpack_waits_on_its_fence_before_any_kv_write():
