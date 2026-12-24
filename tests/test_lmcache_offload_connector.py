@@ -4823,7 +4823,7 @@ def test_worker_completes_noop_load_when_hbm_satisfies():
         load_spec=SimpleNamespace(hbm_cached_tokens=8, lmcache_cached_tokens=8),
     )
 
-    conn._do_load_req(req, None, _COPY_DONE)
+    conn._do_load_req(req)
 
     assert conn._done_load == {321}
     assert conn._failed_load == set()
@@ -4855,7 +4855,7 @@ def test_worker_load_terminal_paths_report_exact_operation_once():
         load_operation=operation,
     )
 
-    conn._do_load_req(req, None, _COPY_DONE)
+    conn._do_load_req(req)
     conn._finish_rejected_load(req, None)
 
     output = conn.get_finished()
@@ -4925,7 +4925,7 @@ def test_worker_reports_unaligned_hbm_load_as_failed_without_exception():
         load_spec=SimpleNamespace(hbm_cached_tokens=6, lmcache_cached_tokens=12),
     )
 
-    conn._do_load_req(req, None, _COPY_DONE)
+    conn._do_load_req(req)
 
     assert conn._done_load == set()
     assert conn._failed_load == {654}
@@ -5059,7 +5059,7 @@ def test_worker_load_uses_lmcache_engine_retrieve_and_marks_done(cache_salt, con
         load_spec=SimpleNamespace(hbm_cached_tokens=4, lmcache_cached_tokens=12),
     )
 
-    conn._do_load_req(req, None, _COPY_DONE)
+    conn._do_load_req(req)
 
     assert conn._done_load == {988}
     assert conn._failed_load == set()
@@ -5105,7 +5105,7 @@ def test_worker_load_partial_retrieve_marks_failed():
         load_spec=SimpleNamespace(hbm_cached_tokens=4, lmcache_cached_tokens=12),
     )
 
-    conn._do_load_req(req, None, _COPY_DONE)
+    conn._do_load_req(req)
 
     assert conn._done_load == set()
     assert conn._failed_load == {989}

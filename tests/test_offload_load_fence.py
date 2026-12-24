@@ -4,8 +4,9 @@
 
 """An in-process offload load writes KV blocks or a state slot off the forward's
 stream, and their previous owner may still have a forward running that writes
-them. Every load path waits for the forwards before its dispatch, on its own
-thread, and fails (the request re-prefills) when it cannot.
+them. The dense, M3, Kimi-K3 and Qwen loads wait for the forwards before their
+dispatch, on their own thread, and fail (the request re-prefills) when they
+cannot. DSV4's do not wait yet.
 
 The Mooncake Store's state tier is covered in `test_mooncake_store_state_tier`.
 """
@@ -18,8 +19,6 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from test_lmcache_offload_v4_page_slot import _load_request, _sidecar_blob
-from test_lmcache_offload_v4_page_slot import _worker as _dsv4_worker
 from wait_helpers import WAIT_S, wait_until
 
 from atom.kv_transfer.disaggregation.types import LoadOperationId, SaveOperationId
@@ -239,43 +238,6 @@ def _joint(gpu, cls):
     )
 
 
-def _dsv4(gpu, *, page):
-    worker = _dsv4_worker([])
-    worker._engine = _Engine(gpu)
-    worker._slot_store.get_result = _sidecar_blob()
-    scatter = worker._codec.scatter_slot
-
-    def scatter_slot(row, group, **kwargs):
-        gpu.write(("slot", group))
-        return scatter(row, group, **kwargs)
-
-    worker._codec.scatter_slot = scatter_slot
-    worker._load_executor = ThreadPoolExecutor(max_workers=1)
-    gpu.watch(worker._load_executor)
-
-    def close():
-        worker._load_executor.shutdown(wait=True)
-        # The loads' staging row came back, whatever became of them.
-        assert worker._slot_admission.num_free == 1
-
-    metadata = LMCacheOffloadMetadata()
-    for req_id in (23, 24):
-        request = _load_request(req_id=req_id, page=page)
-        if page:
-            request.slot_load_spec = None
-        metadata.add_request(request)
-    return _path(
-        worker,
-        gpu,
-        metadata,
-        ids=[23, 24],
-        writes=[("kv", (20, 21))] if page else [("slot", 3)],
-        dispatch=ONE_FENCE_TWO_LOADS,
-        close=close,
-        unpinned=["23", "24"],
-    )
-
-
 PATHS = {
     "dense": lambda gpu: _kv(gpu, DenseOffloadConnector),
     "m3": lambda gpu: _kv(gpu, M3OffloadConnector),
@@ -284,8 +246,6 @@ PATHS = {
     "k3-state": lambda gpu: _state(gpu, KimiK3OffloadConnector),
     "qwen-state": lambda gpu: _state(gpu, QwenOffloadConnector),
     "k3-joint": lambda gpu: _joint(gpu, KimiK3OffloadConnector),
-    "dsv4-page": lambda gpu: _dsv4(gpu, page=True),
-    "dsv4-slot": lambda gpu: _dsv4(gpu, page=False),
 }
 
 
