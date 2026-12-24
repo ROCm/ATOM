@@ -717,7 +717,7 @@ async fn a_declared_stores_rule_is_held_to_the_block_hashes_its_reader_publishes
         .await;
     let store = |id: &str, seed: &str| {
         let rule = json!({"key_prefix": "DeepSeek-V4.1-Flash@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0",
-            "seed": seed, "hash_block_tokens": 128, "block_tokens": 128});
+            "seed": seed, "hash_block_size": 128, "block_size": 128});
         let store = json!({"id": id, "model": "mock-model",
             "backend": {"mooncake_admin": [admin]}, "key_rule": {"vllm_block": rule},
             "readers": ["http://127.0.0.1:*"]});

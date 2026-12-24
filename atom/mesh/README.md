@@ -578,9 +578,9 @@ A declared rule is held to the engines. The KV events of a prompt a reader's dev
 takes in from its first token, computed or loaded from the store, carry the engine's own
 hashes of its blocks, and the router hashes the first four by the rule, with as many
 blocks more as hold the fourth's lookahead tokens. A reader whose
-engine hashed them otherwise, as with another `seed`, `hash`, `hash_block_tokens` or
-`lookahead_tokens`, asks the store for other keys than the rule's: the store is not asked
-for it, and it counts as reading none, until a chain of its agrees again.
+engine hashed them otherwise, as with another `seed`, `hash_algo`, `hash_block_size` or
+`num_lookahead_tokens`, asks the store for other keys than the rule's: the store is not
+asked for it, and it counts as reading none, until a chain of its agrees again.
 `/kv_storage/sources` shows the store's `rule_check`: the chain starts that `agreed` and
 `disagreed`, one counted each time its batch is applied, a replayed one again, and the
 `disagreeing_readers`. Until a reader has taken in such a prompt its engine has told
@@ -595,7 +595,7 @@ connection or seqs that start again: its engine may be another, restarted at the
 address, and the store is asked for it until that one starts a chain. Only the streams
 of the workers that read a declared store are read for chain starts.
 
-Hashes that agree say nothing of `key_prefix` or `block_tokens`, nor of the engines'
+Hashes that agree say nothing of `key_prefix` or `block_size`, nor of the engines'
 writes reaching the store. So `rule_check.written` gives, as the endpoint is read, what
 the store's pools say of the first blocks of the chains the rule agreed with lately:
 16 chains at most, each from 5 s to 10 minutes after it first arrived, and none from a

@@ -233,7 +233,7 @@ impl VllmBlockRule {
     /// The tokens from a prompt's start the key of its first stored block follows from:
     /// the block's and its last hash block's lookahead tokens.
     pub(super) fn first_key_tokens(&self) -> usize {
-        self.block_tokens as usize + self.lookahead_tokens as usize
+        self.config.block_size as usize + self.config.num_lookahead_tokens as usize
     }
 
     /// The key of the block hashed `hash`.
