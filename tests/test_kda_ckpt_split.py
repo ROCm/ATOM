@@ -37,7 +37,7 @@ def k3():
 def no_tail_recurrence(monkeypatch, k3):
     """The stand-in FlashKDA here cannot run the token recurrence, and these
     tests are about the blocks, so no block takes it."""
-    monkeypatch.setattr(k3.split, "TAIL_RECURRENT_MAX", 0)
+    monkeypatch.setattr(k3.split, "TAIL_RECURRENT_MAX_TOKENS", 0)
 
 
 def step(scheduled, cached=None, slots=None, forks=None, state_rows=None):
@@ -52,78 +52,90 @@ def step(scheduled, cached=None, slots=None, forks=None, state_rows=None):
     )
 
 
+def kimi_builder(cls, **attrs):
+    """A Kimi builder (``cls``) holding only ``attrs``: its methods run as
+    written, on no model runner."""
+    b = object.__new__(cls)
+    b.__dict__.update(attrs)
+    return b
+
+
 def blocks(plan):
-    return [(b.start, b.end, b.bounds, b.targets) for b in plan.blocks]
+    return [(b.start, b.end, b.bounds, b.num_targets) for b in plan.blocks]
 
 
 def test_a_prompt_end_anchor_cuts_one_row_in_two(k3):
-    """KGAP's 1K cell: 1025 tokens after a 128K context, anchored at 1024."""
+    """1025 new tokens after a 128K context, anchored at 1024."""
     plan = k3.split.plan_checkpoint_split(
         [(0, 7, 1024, 0, 10)], step([1025], cached=[131072])
     )
     assert blocks(plan) == [(0, 1024, ((0, 1024),), 1), (1024, 1025, ((0, 1),), 0)]
     assert plan.values == {
         "split_slots": [10, 10],
-        "split_init": [1, 1],
+        "split_has_initial_state": [1, 1],
         "split_cu": [0, 1024, 0, 1],
         "split_ck_rows": [0],
         "split_ck_slots": [7],
         "split_ck_offs": [1024],
-        "split_ck_ends": [1],
+        "split_ck_is_end": [1],
         "split_ck_runtime": [10],
     }
 
 
 def test_a_short_resumed_tail_takes_the_token_recurrence(monkeypatch, k3):
-    """With the default `TAIL_RECURRENT_MAX`, the 1K cell's 1-token tail block
-    reads and writes its row's runtime slot through the token recurrence."""
-    monkeypatch.setattr(k3.split, "TAIL_RECURRENT_MAX", 6)
+    """With the default `TAIL_RECURRENT_MAX_TOKENS`, the 1-token tail block of
+    1025 new tokens after a 128K context, anchored at 1024, reads and writes its
+    row's runtime slot through the token recurrence."""
+    monkeypatch.setattr(k3.split, "TAIL_RECURRENT_MAX_TOKENS", 6)
     targets, batch = [(0, 7, 1024, 0, 10)], step([1025], cached=[131072])
     plan = k3.split.plan_checkpoint_split(targets, batch)
-    # Every tail block is TAIL_RECURRENT_MAX wide (one compiled kernel); the
+    # Every tail block is TAIL_RECURRENT_MAX_TOKENS wide (one compiled kernel); the
     # 1-token row writes after its only token and pads the rest with -1.
-    assert [b.tail for b in plan.blocks] == [0, 6]
+    assert [b.tail_width for b in plan.blocks] == [0, 6]
     assert plan.values["split_tail"] == [10] * 6 + [10] + [-1] * 5
     split = bound(k3, targets, batch)
-    assert split.blocks[0].tail is None
-    assert split.blocks[1].tail.tolist() == [[[10] * 6], [[10] + [-1] * 5]]
+    assert split.blocks[0].tail_state_indices is None
+    assert split.blocks[1].tail_state_indices.tolist() == [
+        [[10] * 6],
+        [[10] + [-1] * 5],
+    ]
     # A tail past the limit stays on FlashKDA.
     longer = k3.split.plan_checkpoint_split(targets, step([1031], cached=[1]))
-    assert [b.tail for b in longer.blocks] == [0, 0]
+    assert [b.tail_width for b in longer.blocks] == [0, 0]
 
 
 def test_a_short_block_holding_a_fresh_row_stays_on_flash_kda(monkeypatch, k3):
     """The token recurrence always starts from the row's slot, so a short block
     takes it only when every row in it resumes a state: a fresh prompt sharing
     the resumed row's 1-token tail block keeps the block on FlashKDA."""
-    monkeypatch.setattr(k3.split, "TAIL_RECURRENT_MAX", 6)
+    monkeypatch.setattr(k3.split, "TAIL_RECURRENT_MAX_TOKENS", 6)
     targets = [(0, 7, 1024, 0, 10)]
     fresh = k3.split.plan_checkpoint_split(targets, step([1025, 4], cached=[4096, 0]))
     assert blocks(fresh)[1] == (1024, 1029, ((0, 1), (1, 5)), 0)
-    assert fresh.values["split_init"] == [1, 1, 0]
-    assert [b.tail for b in fresh.blocks] == [0, 0]
+    assert fresh.values["split_has_initial_state"] == [1, 1, 0]
+    assert [b.tail_width for b in fresh.blocks] == [0, 0]
     # The same block with both rows resuming takes the recurrence.
     resumed = k3.split.plan_checkpoint_split(targets, step([1025, 4], cached=[4096, 8]))
-    assert [b.tail for b in resumed.blocks] == [0, 6]
+    assert [b.tail_width for b in resumed.blocks] == [0, 6]
 
 
 def test_a_fresh_row_starts_its_first_block_from_zero(k3):
     plan = k3.split.plan_checkpoint_split([(0, 7, 1024, 0, 10)], step([1025]))
-    assert plan.values["split_init"] == [0, 1]
+    assert plan.values["split_has_initial_state"] == [0, 1]
 
 
 def test_rungs_cut_in_order_and_end_targets_follow_the_last_block(k3):
     targets = [(0, 8, 15360, 0, 10), (0, 9, 16384, 1, 10), (0, 7, 8192, 0, 10)]
     plan = k3.split.plan_checkpoint_split(targets, step([16384]))
-    assert [(b.start, b.end, b.targets) for b in plan.blocks] == [
+    assert [(b.start, b.end, b.num_targets) for b in plan.blocks] == [
         (0, 8192, 1),
         (8192, 15360, 1),
         (15360, 16384, 1),
     ]
-    assert plan.values["split_init"] == [0, 1, 1]
+    assert plan.values["split_has_initial_state"] == [0, 1, 1]
     assert plan.values["split_ck_slots"] == [7, 8, 9]
     assert plan.values["split_ck_offs"] == [8192, 15360, 16384]
-    assert plan.values["split_ck_ends"] == [1, 1, 1]
+    assert plan.values["split_ck_is_end"] == [1, 1, 1]
 
 
 def test_rows_before_a_cut_share_its_block(k3):
@@ -137,7 +149,7 @@ def test_rows_before_a_cut_share_its_block(k3):
     ]
     assert plan.values["split_cu"] == [0, 512, 1536, 0, 1]
     assert plan.values["split_slots"] == [3, 4, 4]
-    assert plan.values["split_init"] == [0, 1, 1]
+    assert plan.values["split_has_initial_state"] == [0, 1, 1]
     assert plan.values["split_ck_rows"] == [1, 0]
     assert plan.values["split_ck_slots"] == [9, 8]
     assert plan.values["split_ck_runtime"] == [4, 3]
@@ -178,7 +190,7 @@ def test_a_scheduled_prompt_cuts_at_its_anchor(k3):
 
     assert blocks(plan) == [(0, 52, ((0, 12), (12, 52)), 1), (52, 56, ((0, 4),), 0)]
     assert plan.values["split_slots"] == [other.state_slot, *[seq.state_slot] * 2]
-    assert plan.values["split_init"] == [0, 0, 1]
+    assert plan.values["split_has_initial_state"] == [0, 0, 1]
     assert plan.values["split_ck_slots"] == [scratch]
     assert plan.values["split_ck_offs"] == [40]
     assert plan.values["split_ck_runtime"] == [seq.state_slot]
@@ -194,7 +206,7 @@ def test_each_block_carries_its_bounds(k3):
     ]
     assert plan.values["split_cu"] == [0, 100, 150, 0, 50, 120, 0, 30, 130]
     assert plan.values["split_slots"] == [10, 11, 11, 12, 12, 13]
-    assert plan.values["split_init"] == [0, 0, 1, 0, 1, 0]
+    assert plan.values["split_has_initial_state"] == [0, 0, 1, 0, 1, 0]
 
 
 @pytest.mark.parametrize(
@@ -218,7 +230,8 @@ def bound(k3, targets, batch):
 
 
 def call_builder(k3, targets, batch, monkeypatch, off_main=True):
-    b = SimpleNamespace(
+    b = kimi_builder(
+        k3.builder._KimiMLAGDNCommon,
         device="cpu",
         _midstep_targets=lambda batch, grid: targets,
         _kda_off_main=off_main,
@@ -339,9 +352,19 @@ def test_the_route_is_kimis_own_attribute_with_mains_as_default(k3):
     ids=["glm-or-bf16-pool", "fork", "none", "end-only", "heads", "split"],
 )
 def test_the_builder_routes_the_step_once(off_main, fork, ckpt, route, k3):
-    builder = SimpleNamespace(_kda_off_main=off_main)
+    builder = kimi_builder(
+        k3.builder._KimiMLAGDNCommon, _kda_off_main=off_main, _has_state_fork=fork
+    )
     meta = SimpleNamespace(has_state_fork=fork, ssm_checkpoints=ckpt)
     assert k3.builder._KimiMLAGDNCommon._kda_route(builder, meta) == route
+
+
+def test_an_unknown_route_is_refused(k3):
+    """A route only the builder knows would otherwise run from a zero state and
+    never write the final state back."""
+    layer = object.__new__(k3.model.KimiKDAAttention)
+    with pytest.raises(ValueError, match="unknown KDA prefill route"):
+        layer._settle_prefill(*[None] * 10, "spilt")
 
 
 def recurrence(q, k, v, g, beta, **kw):
@@ -405,7 +428,8 @@ CASES = {
 }
 
 
-# chunk_kimi_delta_attn's keywords: every route sends the one call (`_chunk_kda`).
+# chunk_kimi_delta_attn's keywords: every route calls FlashKDA through
+# `_chunk_kda`.
 KDA_KEYS = {
     "q",
     "k",
@@ -464,7 +488,7 @@ def test_the_split_leaves_what_the_heads_leave(case, monkeypatch, k3, cpu_writer
         targets = targets + [(0, 7, 12, 1, 2)]
     tail_calls = []
     if case == "tail-rows":
-        monkeypatch.setattr(k3.split, "TAIL_RECURRENT_MAX", 6)
+        monkeypatch.setattr(k3.split, "TAIL_RECURRENT_MAX_TOKENS", 6)
         monkeypatch.setattr(
             k3.split,
             "fused_sigmoid_gating_delta_rule_update",
@@ -508,7 +532,10 @@ def test_the_split_leaves_what_the_heads_leave(case, monkeypatch, k3, cpu_writer
             ssm_conv_state_len=3,
         )
         meta.kda_route = k3.builder._KimiMLAGDNCommon._kda_route(
-            SimpleNamespace(_kda_off_main=True), meta
+            kimi_builder(
+                k3.builder._KimiMLAGDNCommon, _kda_off_main=True, _has_state_fork=False
+            ),
+            meta,
         )
         pool, conv = pool0.clone(), conv0.clone()
         initial = None
@@ -587,7 +614,12 @@ def test_the_paged_route_leaves_what_mains_leaves(ends, monkeypatch, k3, cpu_wri
             ssm_conv_state_len=3,
         )
         meta.kda_route = k3.builder._KimiMLAGDNCommon._kda_route(
-            SimpleNamespace(_kda_off_main=off_main), meta
+            kimi_builder(
+                k3.builder._KimiMLAGDNCommon,
+                _kda_off_main=off_main,
+                _has_state_fork=False,
+            ),
+            meta,
         )
         assert meta.kda_route == route
         pool, conv = pool0.clone(), conv0.clone()

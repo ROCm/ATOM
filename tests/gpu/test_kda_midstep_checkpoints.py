@@ -8,6 +8,7 @@ tests/test_kda_midstep_checkpoints.py."""
 from types import SimpleNamespace
 
 import torch
+from test_kda_ckpt_split import kimi_builder
 
 
 def test_a_head_ends_on_the_state_a_forward_ending_there_would():
@@ -40,7 +41,8 @@ def test_a_head_ends_on_the_state_a_forward_ending_there_would():
     initial = torch.randn(2, heads, dim, dim, device=dev) * 0.1
     initial[1] = 0
     cu = torch.tensor([0, 300, t], device=dev, dtype=torch.int32)
-    builder = SimpleNamespace(
+    builder = kimi_builder(
+        _KimiMLAGDNCommon,
         device=dev,
         _midstep_targets=lambda batch, grid: [(1, 7, at, 0, 3), (1, 8, 1100, 1, 3)],
         _kda_off_main=False,  # the head re-run's layout

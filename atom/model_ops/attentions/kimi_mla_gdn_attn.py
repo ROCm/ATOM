@@ -20,6 +20,7 @@ from atom.model_ops.glm5_next.geometry import (
     pooled_path_enabled,
     speculative_kpool_history_size,
 )
+from atom.models.kimi_k3.model import KDA_ROUTE_MAIN, KDA_ROUTE_PAGED, KDA_ROUTE_SPLIT
 from atom.spec_decode.dspark_window_ring import WindowRingPlanner, dspark_window_ring
 from atom.utils import CpuGpuBuffer, envs
 
@@ -164,17 +165,22 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
             and self._state_dtypes()[1] == torch.float32
         )
 
+    def _kda_leaves_main(self) -> bool:
+        """Whether this step's prefill may leave main's path, read by both the
+        split planning (`_checkpoint_targets`) and the route (`_kda_route`). A
+        state fork reads one slot and writes another, so it keeps main's."""
+        return self._kda_off_main and not self._has_state_fork
+
     def _kda_route(self, gdn_metadata) -> str:
         """This step's KDA prefill route (`kimi_k3.model._kda_route`), set on
-        its GDN metadata by `finish_prefill`. A state fork reads one
-        slot and writes another, and interior checkpoints the builder could
-        not cut need the heads' final states: both keep main's path."""
-        if not self._kda_off_main or gdn_metadata.has_state_fork:
-            return "main"
+        its GDN metadata by `finish_prefill`. Interior checkpoints the builder
+        could not cut need the heads' final states, so they keep main's path."""
+        if not self._kda_leaves_main():
+            return KDA_ROUTE_MAIN
         ckpt = gdn_metadata.ssm_checkpoints or {}
         if "kda_split" in ckpt:
-            return "split"
-        return "main" if "kda_tokens" in ckpt else "paged"
+            return KDA_ROUTE_SPLIT
+        return KDA_ROUTE_MAIN if "kda_tokens" in ckpt else KDA_ROUTE_PAGED
 
     def finish_prefill(self, batch, attn_metadata, running_bs, running_tokens):
         super().finish_prefill(batch, attn_metadata, running_bs, running_tokens)
@@ -591,7 +597,7 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
         rows = midstep_rerun_rows(found, batch.num_scheduled_tokens)
         head_ranges = rows.pop("head_ranges", ())
         split = None
-        if head_ranges and self._kda_off_main and not self._has_state_fork:
+        if head_ranges and self._kda_leaves_main():
             from atom.model_ops.kimi_k3.kda_ckpt_split import plan_checkpoint_split
 
             split = plan_checkpoint_split(found, batch)
