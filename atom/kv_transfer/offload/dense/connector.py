@@ -15,9 +15,9 @@ Design:
   :class:`DenseKVByteCodec`.
 * **Daemon-after-forward copies** — ``start_load_kv`` records at most two CUDA
   events per step (one for its loads, one for its saves) and otherwise only
-  ``submit``s to a single serial copy daemon (ThreadPoolExecutor
-  max_workers=1) and returns immediately, so the worker RPC thread is free for
-  ``forward``; completions are polled in
+  ``submit``s to the save and load thread pools (``OFFLOAD_COPY_WORKERS`` and
+  ``OFFLOAD_LOAD_WORKERS`` threads) and returns immediately, so the worker RPC
+  thread is free for ``forward``; completions are polled in
   ``get_finished`` (called post-forward by ``async_proc_aggregation``). This is
   the fix for 005's "load blocks/starves prefill" (corr(TTFT, prefill-conc)=0.773).
 * **Producer fence for saves** — the scheduler emits a save only for chunks
