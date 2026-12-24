@@ -12,6 +12,7 @@ from test_pd_admission import HoldingDelayer
 from test_pd_chunked_transfer import mc, scheduler_connector
 from test_scheduler_early_load import _Connector, _make
 
+from atom.kv_transfer.disaggregation.types import KVConnectorOutput
 from atom.model_engine import scheduler as scheduler_mod
 from atom.model_engine.scheduler import Scheduler
 from atom.model_engine.sequence import SequenceStatus
@@ -151,6 +152,51 @@ def test_an_admission_that_expires_under_the_probes_is_finished_the_same_tick(
     sched.schedule()
     assert not sched.waiting
     assert seq in sched._rejected and seq.leave_reason == "aborted"
+
+
+def _chunked_prefill(seq_factory, first, transfer_id):
+    """A P/D prefill request whose decode has not reserved its blocks yet."""
+    return seq_factory(
+        list(range(first, first + 10)),
+        kv_transfer_params={
+            "chunked_transfer": True,
+            "do_remote_decode": True,
+            "transfer_id": transfer_id,
+        },
+    )
+
+
+@pytest.mark.parametrize("why", ["expired", "retired"])
+def test_a_held_tick_finishes_a_request_the_connector_aborts_behind_the_head(
+    monkeypatch, seq_factory, why
+):
+    """The Mooncake connector aborts a waiting request in place, when its
+    admission expires or when its transfer was retired before the decode
+    reached it. Not at the head, and on ticks the delayer holds, so neither the
+    aborted-head loop nor Phase 2 reaches it: the start of the next tick
+    finishes it from the connector's record (`take_aborted_waiting`)."""
+    sched = Scheduler(MockConfig())
+    conn = scheduler_connector(monkeypatch, True, admission_timeout_s=5)
+    sched.kv_connector = conn
+    sched.set_prefill_delayer(HoldingDelayer())
+    now = [100.0]
+    monkeypatch.setattr(mc.time, "monotonic", lambda: now[0])
+    head = seq_factory(list(range(200, 204)))  # local: no admission to wait for
+    aborted = _chunked_prefill(seq_factory, 0, "xfer")
+    sched.add(head)
+    sched.add(aborted)
+    sched.schedule()
+    assert list(sched.waiting) == [head, aborted]
+    if why == "expired":
+        now[0] += 10.0
+        assert not conn.admission_ready(aborted)
+    else:
+        report = mc.ConnectorCompletion("pd_admission_ready", aborted.id, False)
+        conn.process_pd_completions(KVConnectorOutput(connector_completions={report}))
+    assert aborted.status == SequenceStatus.ABORTED and aborted in sched.waiting
+    sched.schedule()
+    assert list(sched.waiting) == [head]
+    assert aborted in sched._rejected and aborted.leave_reason == "aborted"
 
 
 # -- parks ------------------------------------------------------------

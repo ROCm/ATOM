@@ -2906,6 +2906,7 @@ class TestMixedDecodeFirst:
             is_offload=False,
             is_producer=False,
             build_connector_meta=lambda: events.append("connector"),
+            take_aborted_waiting=list,
         )
         monkeypatch.setattr(sched, "_publish_state_loads", lambda: None)
         monkeypatch.setattr(sched, "_publish_state_stores", lambda: None)

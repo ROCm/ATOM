@@ -50,6 +50,9 @@ class FakeSchedSub:
     def lookup_would_defer(self, seq):
         return False
 
+    def take_aborted_waiting(self):
+        return []  # aborts nothing in place, as `KVConnectorSchedulerBase`
+
     def __init__(
         self,
         *,
@@ -350,6 +353,15 @@ def test_pd_winner_inheriting_the_base_default_is_never_cancelled(monkeypatch):
     assert scheduler._load_winner[seq.id] is pd
     assert scheduler.cancel_undispatched_load(seq) is False
     assert scheduler._load_winner[seq.id] is pd
+
+
+def test_requests_any_sub_aborted_in_place_are_reported():
+    """`multi` forwards every sub's record of the waiting requests it aborted
+    in place (`take_aborted_waiting`), which the scheduler reads."""
+    pd, offload = FakeSchedSub(is_producer=True), FakeSchedSub(is_offload=True)
+    pd.take_aborted_waiting = lambda: ["a", "b"]
+    offload.take_aborted_waiting = lambda: ["c"]
+    assert _sched([pd, offload]).take_aborted_waiting() == ["a", "b", "c"]
 
 
 def test_state_is_supplied_when_any_sub_supplies_it():

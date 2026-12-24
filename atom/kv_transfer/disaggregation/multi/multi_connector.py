@@ -1033,8 +1033,7 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
         return [
             seq
             for connector in self._connectors
-            if (take := getattr(connector, "take_aborted_waiting", None))
-            for seq in take()
+            for seq in connector.take_aborted_waiting()
         ]
 
     def abort_send(self, seq: Any) -> None:

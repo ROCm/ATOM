@@ -5622,6 +5622,9 @@ class _OffloadConnector:
     def admission_ready(self, seq):
         return True  # no admission gate, as `KVConnectorSchedulerBase`
 
+    def take_aborted_waiting(self):
+        return []  # as `KVConnectorSchedulerBase`
+
     def update_state_after_alloc(self, seq):
         pass
 

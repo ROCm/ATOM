@@ -64,9 +64,9 @@ The scheduler maintains two deques — `waiting` (pending prefill) and `running`
 
 ### Schedule flow
 
-`Scheduler.schedule()` first promotes completed transfers, finishes the waiting
-requests admission rejects that may hold blocks (aborted ones, and unschedulable
-ones that hold blocks), and asks the prefill delayer whether this tick allows prefill; the
+`Scheduler.schedule()` first promotes completed transfers, finishes the aborted
+head and the waiting requests the connector aborted in place
+(`take_aborted_waiting`), and asks the prefill delayer whether this tick allows prefill; the
 delayer's probes read the same per-request admission decision Phase 2 acts on
 (`Scheduler._admission_decision`). It then selects work in three phases:
 

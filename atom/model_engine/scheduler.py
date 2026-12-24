@@ -1598,9 +1598,12 @@ class Scheduler:
         token count has not changed since (a preemption frees its blocks)."""
         while self.waiting and self.waiting[0].status == SequenceStatus.ABORTED:
             self._finish_rejected_waiting(self.waiting.popleft())
-        take = getattr(self.kv_connector, "take_aborted_waiting", None)
-        aborted = take and {
-            id(seq) for seq in take() if seq.status == SequenceStatus.ABORTED
+        if self.kv_connector is None:
+            return
+        aborted = {
+            id(seq)
+            for seq in self.kv_connector.take_aborted_waiting()
+            if seq.status == SequenceStatus.ABORTED
         }
         if not aborted:
             return
