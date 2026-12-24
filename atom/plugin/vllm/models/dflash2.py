@@ -7,9 +7,6 @@
 import logging
 
 import torch
-from aiter.ops.triton.conv.block_local_dynamic_conv1d import (
-    block_local_dynamic_conv1d as dflash2_grouped_conv,
-)
 from vllm.config import CacheConfig, VllmConfig
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.model_executor.models.qwen3_dflash2 import (
@@ -26,6 +23,7 @@ from vllm.model_executor.models.qwen3_dflash2 import (
 )
 from vllm.model_executor.models.utils import maybe_prefix
 
+from atom.models.dflash2.model import convolve_dflash2_side
 from atom.spec_decode.dflash2_contract import (
     DRAFT_ARCHITECTURE,
     draft_modality_flags,
@@ -39,19 +37,7 @@ logger = logging.getLogger("atom")
 class ATOMDFlashGroupedConv(VllmDFlashGroupedConv):
     """Upstream parameter/layout contract with ATOM's one-launch fused op."""
 
-    def _convolve(
-        self,
-        hidden_states: torch.Tensor,
-        delta: torch.Tensor,
-        side: int,
-    ) -> torch.Tensor:
-        return dflash2_grouped_conv(
-            hidden_states,
-            delta,
-            self.base_kernel[side],
-            self.block_size,
-            self.group_size,
-        )
+    _convolve = convolve_dflash2_side
 
 
 class ATOMDFlash2Qwen3DecoderLayer(VllmDFlash2Qwen3DecoderLayer):

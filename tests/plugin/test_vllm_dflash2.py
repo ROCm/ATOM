@@ -298,6 +298,7 @@ def test_plugin_admits_registered_profiles_and_constructs_upstream_draft(
 
 
 def test_actual_five_layer_wrapper_walk_and_full_state_loading(monkeypatch):
+    import atom.models.dflash2.model as native_dflash2
     import atom.plugin.vllm.models.dflash2 as wrapper
 
     draft, target = _exact_dflash_configs()
@@ -339,7 +340,7 @@ def test_actual_five_layer_wrapper_walk_and_full_state_loading(monkeypatch):
         light_layer_init,
     )
     monkeypatch.setattr(
-        wrapper,
+        native_dflash2,
         "dflash2_grouped_conv",
         lambda x, delta, base, block_size, group_size: (
             calls.append((base, block_size, group_size)) or x
@@ -442,7 +443,7 @@ def test_wrapper_conv_preserves_parameters_and_representative_weight_load():
 
 
 def test_plugin_routes_all_twenty_convolutions_through_atom_aiter_adapter(monkeypatch):
-    import atom.plugin.vllm.models.dflash2 as wrapper
+    import atom.models.dflash2.model as native_dflash2
 
     calls = []
 
@@ -450,7 +451,7 @@ def test_plugin_routes_all_twenty_convolutions_through_atom_aiter_adapter(monkey
         calls.append((tuple(x.shape), tuple(delta.shape), block_size, group_size))
         return x
 
-    monkeypatch.setattr(wrapper, "dflash2_grouped_conv", shared)
+    monkeypatch.setattr(native_dflash2, "dflash2_grouped_conv", shared)
     layers = [
         SimpleNamespace(attention_conv=_tiny_conv(), mlp_conv=_tiny_conv())
         for _ in range(5)
@@ -469,7 +470,7 @@ def test_plugin_routes_all_twenty_convolutions_through_atom_aiter_adapter(monkey
 def test_upstream_vllm_grouped_conv_op_is_never_called(monkeypatch):
     import vllm.model_executor.models.qwen3_dflash2 as upstream
 
-    import atom.plugin.vllm.models.dflash2 as wrapper
+    import atom.models.dflash2.model as native_dflash2
 
     monkeypatch.setattr(
         upstream,
@@ -478,7 +479,7 @@ def test_upstream_vllm_grouped_conv_op_is_never_called(monkeypatch):
     )
     expected = torch.randn(16, 32, dtype=torch.bfloat16)
     monkeypatch.setattr(
-        wrapper, "dflash2_grouped_conv", lambda *_args, **_kwargs: expected
+        native_dflash2, "dflash2_grouped_conv", lambda *_args, **_kwargs: expected
     )
     conv = _tiny_conv()
     actual = conv._convolve(
@@ -492,7 +493,7 @@ def test_upstream_vllm_grouped_conv_op_is_never_called(monkeypatch):
 def test_shared_conv_numerical_parity_with_upstream_cpu_reference(monkeypatch):
     from vllm.model_executor.models.qwen3_dflash2 import _grouped_conv
 
-    import atom.plugin.vllm.models.dflash2 as wrapper
+    import atom.models.dflash2.model as native_dflash2
 
     torch.manual_seed(7)
     x = torch.randn(16, 32, dtype=torch.bfloat16)
@@ -511,7 +512,7 @@ def test_shared_conv_numerical_parity_with_upstream_cpu_reference(monkeypatch):
             base.shape[0],
         )
 
-    monkeypatch.setattr(wrapper, "dflash2_grouped_conv", reference)
+    monkeypatch.setattr(native_dflash2, "dflash2_grouped_conv", reference)
     conv = _tiny_conv()
     conv.base_kernel.data[0].copy_(base)
     actual = conv._convolve(x, delta, 0)
@@ -531,10 +532,10 @@ def test_wrapper_compute_candidates_and_selector_surfaces_are_unchanged():
 
 
 def test_fake_compile(monkeypatch):
-    import atom.plugin.vllm.models.dflash2 as wrapper
+    import atom.models.dflash2.model as native_dflash2
 
     monkeypatch.setattr(
-        wrapper,
+        native_dflash2,
         "dflash2_grouped_conv",
         lambda x, *_args, **_kwargs: torch.empty_like(x),
     )
