@@ -496,26 +496,28 @@ class _DraftLayer:
 
         def mix(streams):
             gated = streams.view(-1, hc, hidden) * weights["mix"][None, :, None]
-            return gated.sum(1), streams
+            # The residual is a tuple of per-token tensors, as the real HC's.
+            return gated.sum(1), (streams,)
 
         def combine(out, residual):
-            return residual + (
+            return residual[0] + (
                 out[:, None, :] * weights["inject"][None, :, None]
             ).flatten(1)
 
-        def attention(positions, mixed, rows=None):
-            # Token mixing: every rank must see all rows.
+        def attention(positions, mixed, rows=None, keep=None):
+            # Token mixing: every rank must see all rows. With `keep` every
+            # row still enters (its K/V is written); the kept rows come out.
             seen.append(("attn", mixed.shape[0], rows is not None))
             assert mixed.shape[0] == tokens
-            return (
+            out = (
                 share
                 * torch.cumsum(mixed, 0)
                 / torch.arange(1, tokens + 1, dtype=mixed.dtype)[:, None]
             )
+            return out if keep is None else out.index_select(0, keep)
 
         def mlp(mixed, reduce_results=True):
             seen.append(("mlp", mixed.shape[0], not reduce_results))
-            assert mixed.shape[0] == tokens
             return share * torch.tanh(mixed @ weights["mlp"])
 
         self.attn_hyper_connection = SimpleNamespace(mix=mix, combine=combine)
@@ -523,9 +525,9 @@ class _DraftLayer:
         self.self_attn = attention
         self.mlp = mlp
 
-    def __call__(self, positions, hidden_states, input_ids, sp=None):
+    def __call__(self, positions, hidden_states, input_ids, sp=None, keep=None):
         return qwen4_exp.Qwen4ExpDecoderLayer._forward_unfused(
-            self, positions, hidden_states, input_ids, sp
+            self, positions, hidden_states, input_ids, sp, keep=keep
         )
 
 
@@ -588,3 +590,61 @@ def test_drafter_forward_matches_unsharded(ranks, monkeypatch, world, tokens):
         torch.testing.assert_close(out, expected)
         # Both sub-layers ran on all rows and took the sharded path.
         assert seen == [("attn", tokens, True), ("mlp", tokens, True)]
+
+
+def test_drafter_prefill_last_rows_match_the_full_forward(monkeypatch):
+    """The non-mono drafter's first draft step of a prefill
+    (`Qwen4ExpMTP.forward_prefill_last`): every row enters the attention
+    (its K/V and index keys are written), the rest of the layer runs on the
+    kept rows only, and their streams equal the full forward's at those rows.
+    `compute_draft_ids_from_head` takes the head input it returns, so the
+    proposer's step 0 works without the mono drafter."""
+    monkeypatch.setenv("ATOM_QWEN4_EXP_SP_MIN_TOKENS", "1024")
+    hidden, hc, tokens = 3, 4, 40
+    gen = torch.Generator().manual_seed(7)
+
+    def rand(*shape):
+        return torch.randn(*shape, generator=gen, dtype=torch.float64)
+
+    weights = {
+        "embed": rand(64, hidden),
+        "fc_embedding": rand(hidden, hidden),
+        "fc_hidden": rand(hidden, hidden),
+        "mix": rand(hc),
+        "inject": rand(hc),
+        "mlp": rand(hidden, hidden),
+    }
+    input_ids = torch.randint(0, 64, (tokens,), generator=gen)
+    positions = torch.arange(tokens)
+    target_state = rand(tokens, hc, hidden)
+    keep = torch.tensor([9, 25, 39])  # each sequence's last row
+    forward = qwen4_exp_mtp.Qwen4ExpMultiTokenPredictor.forward
+    expected = forward(
+        _drafter(weights, 0, 1, tokens, []), input_ids, positions, target_state
+    )
+
+    seen = []
+    predictor = _drafter(weights, 0, 1, tokens, seen)
+    head_rows = []
+
+    def argmax(head_input, out):
+        head_rows.append(head_input.shape[0])
+        return out.copy_(head_input.argmax(-1))
+
+    mtp = SimpleNamespace(
+        model=lambda *args, **kw: forward(predictor, *args, **kw),
+        _head_input=lambda state: state.sum(1),
+        lm_head=SimpleNamespace(compute_argmax_token=argmax),
+    )
+    state, head_input = qwen4_exp_mtp.Qwen4ExpMTP.forward_prefill_last(
+        mtp, input_ids, positions, target_state, keep
+    )
+    torch.testing.assert_close(state, expected[keep])
+    torch.testing.assert_close(head_input, expected[keep].sum(1))
+    assert seen == [("attn", tokens, False), ("mlp", len(keep), False)]
+    ids = torch.empty(len(keep), dtype=torch.long)
+    got = qwen4_exp_mtp.Qwen4ExpMTP.compute_draft_ids_from_head(
+        mtp, head_input, out=ids
+    )
+    assert got is ids and torch.equal(ids, head_input.argmax(-1))
+    assert head_rows == [len(keep)]

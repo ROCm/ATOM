@@ -400,6 +400,16 @@ class EagleProposer(Drafter):
         was_draft = context.is_draft
         context.is_draft = True
         try:
+            # Not under PCP (the inputs above were split): `forward_prefill_last`
+            # takes the whole token stream. See `_propose`'s step 0.
+            if d_input_ids is input_ids and getattr(
+                self.model, "prefill_last_rows", False
+            ):
+                # Only the K/V and index keys of this pass are read.
+                self.model.forward_prefill_last(
+                    d_input_ids, d_positions, d_hidden, last_token_indices
+                )
+                return
             self.model(
                 input_ids=d_input_ids,
                 positions=d_positions,
@@ -783,7 +793,21 @@ class EagleProposer(Drafter):
                             hidden_states,
                         )
                     head_input = None
-                    if i and self.step is not None:
+                    if (
+                        i == 0
+                        and forward_context.context.is_prefill
+                        and not pcp_draft_prefill
+                        and getattr(self.model, "prefill_last_rows", False)
+                    ):
+                        # A drafter that sets `prefill_last_rows` provides
+                        # `forward_prefill_last`: the rows past each last row
+                        # are read only through the K/V and index keys they
+                        # write.
+                        ret_hidden_states, head_input = self.model.forward_prefill_last(
+                            d_input_ids, d_positions, d_hidden, last_token_indices
+                        )
+                        graphed_ids = None
+                    elif i and self.step is not None:
                         # Steps 1+ are the declared pass: one row per sequence, at
                         # a batch the startup sweep already warmed. The head rides
                         # in the recording, so this hands back both of its outputs.

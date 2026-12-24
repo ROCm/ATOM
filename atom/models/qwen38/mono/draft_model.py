@@ -7,7 +7,9 @@ A draft step returns the complete hyper-connection state and the head input (``E
 ``draft_returns_head_input``), the first step's MLP runs on each request's last row only (``selected_rows``), and the
 draft ids come from the certificate heads (``heads``). A step of at most ``ROWS`` rows runs ``draft_fallback.forward``
 (the mono draft program, ``draft_runner.DraftRunner``, when it serves the step, else the fallback draft), a prefill
-of at most ``ROWS`` rows ``draft_fallback.compact_forward``, anything larger ATOM's own layer.
+of at most ``ROWS`` rows ``draft_fallback.compact_forward``, anything larger ATOM's own layer. With
+``prefill_last_rows`` (``ATOM_QWEN4_EXP_MTP_PREFILL_LAST_ROWS``) a larger prefill's first draft step and draft-KV pass
+run ``forward_prefill_last`` instead.
 """
 
 import torch
@@ -28,6 +30,7 @@ class MonoDraftModel(nn.Module):
         super().__init__()
         self.model = draft
         self._runner = runner  # ``draft_runner.DraftRunner``
+        self.prefill_last_rows = draft.prefill_last_rows  # see ``forward_prefill_last``
         p = draft.model
         assert p.layers[0].tp_size == 1 and draft.lm_head.tp_size == 1
         assert draft.lm_head.bias is None
@@ -87,6 +90,21 @@ class MonoDraftModel(nn.Module):
         state = self(input_ids, positions, hidden_states)
         if selected_rows is not None:
             state = torch.index_select(state, 0, selected_rows)
+        return state, self.model._head_input(state)
+
+    def forward_prefill_last(self, input_ids, positions, hidden_states, rows):
+        """``Qwen4ExpMTP.forward_prefill_last`` with this wrapper's fc sum. A
+        prefill of at most ``ROWS`` rows keeps ``compact_forward`` over every
+        row, as without ``prefill_last_rows``, and returns the ``rows``."""
+        if hidden_states.shape[0] <= ROWS:
+            state = torch.index_select(
+                self(input_ids, positions, hidden_states), 0, rows
+            )
+            return state, self.model._head_input(state)
+        p = self.model.model
+        hidden = self._fc_sum(input_ids, hidden_states, None).flatten(1)
+        state = p.layers[0](positions, hidden, None, keep=rows)
+        state = state.view(-1, p.hc_count, p.hidden_size)
         return state, self.model._head_input(state)
 
     def compute_draft_ids_from_head(self, head_input, *, out):

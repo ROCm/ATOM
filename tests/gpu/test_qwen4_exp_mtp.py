@@ -492,7 +492,7 @@ def test_mtp_shared_projection_uses_full_width_hidden_norm():
     from atom.models.qwen4_exp_mtp import Qwen4ExpMultiTokenPredictor
 
     class IdentityDecoder(torch.nn.Module):
-        def forward(self, positions, hidden, input_ids):
+        def forward(self, positions, hidden, input_ids, keep=None):
             return hidden
 
     torch.manual_seed(17)

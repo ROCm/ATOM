@@ -25,6 +25,7 @@ from atom.models.qwen4_exp import (
     moe_pad_align,
 )
 from atom.quant_spec import LayerQuantConfig
+from atom.utils import envs
 
 
 def _mtp_weights_quantized(model: str) -> bool:
@@ -169,14 +170,17 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         inputs_embeds: torch.Tensor | None = None,
+        keep: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Large (prefill) extends shard the per-token norms, fc projections
-        and hyper-connections across TP ranks like the target model does."""
+        and hyper-connections across TP ranks like the target model does.
+        `keep`: see `Qwen4ExpDecoderLayer._forward_unfused`;
+        the streams returned are the `keep` rows'."""
         n = hidden_states.shape[0]
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
         hidden_states = hidden_states.reshape(n, -1)
-        sp = _SequenceParallel.maybe(n)
+        sp = None if keep is not None else _SequenceParallel.maybe(n)
         if sp is not None:
             inputs_embeds = sp.shard(inputs_embeds)
             hidden_states = sp.shard(hidden_states)
@@ -187,10 +191,10 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         hidden = hidden.view(rows, self.hc_count, self.hidden_size)
         hidden = (hidden + embedding[:, None, :]).flatten(1)
         if sp is None:
-            hidden = self.layers[0](positions, hidden, None)
+            hidden = self.layers[0](positions, hidden, None, keep=keep)
         else:
             hidden = sp.gather(self.layers[0](positions, hidden, None, sp=sp))
-        return hidden.view(n, self.hc_count, self.hidden_size)
+        return hidden.view(-1, self.hc_count, self.hidden_size)
 
 
 class Qwen4ExpMTP(nn.Module):
@@ -213,6 +217,14 @@ class Qwen4ExpMTP(nn.Module):
         self.disable_fused_shared_loading = not self.fused_shared_experts
         self.lm_head = ParallelLMHead(
             self.config.vocab_size, self.config.hidden_size, prefix="lm_head"
+        )
+        # Whether `EagleProposer` runs a prefill's first draft step (and the
+        # draft-KV pass) through `forward_prefill_last`. TP1 only: that path
+        # runs unsharded, so under TP it would give up the sequence
+        # parallelism of the fc projections and hyper-connections.
+        self.prefill_last_rows = (
+            envs.ATOM_QWEN4_EXP_MTP_PREFILL_LAST_ROWS
+            and get_tensor_model_parallel_world_size() == 1
         )
 
     def remap_mtp_weight_name(self, name: str) -> str | None:
@@ -242,6 +254,17 @@ class Qwen4ExpMTP(nn.Module):
         **kwargs: object,
     ) -> torch.Tensor:
         return self.model(input_ids, positions, hidden_states, inputs_embeds)
+
+    def forward_prefill_last(self, input_ids, positions, hidden_states, rows):
+        """A prefill's first draft step, every row's K/V and
+        index keys written, the rest of the layer on `rows` only; returns
+        (those rows' streams, their head input)."""
+        state = self.model(input_ids, positions, hidden_states, keep=rows)
+        return state, self._head_input(state)
+
+    def compute_draft_ids_from_head(self, head_input, *, out):
+        """The draft ids of `forward_prefill_last`'s head input."""
+        return self.lm_head.compute_argmax_token(head_input, out=out)
 
     def _head_input(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.model.hyper_connection_mixer.mix(hidden_states.flatten(1))[0]

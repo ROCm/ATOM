@@ -910,6 +910,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         input_ids: torch.Tensor | None,
         pending: tuple[torch.Tensor, torch.Tensor] | None = None,
         sp: "_SequenceParallel | None" = None,
+        keep: torch.Tensor | None = None,
     ):
         """Fused: returns `(streams, pending)` where `pending` is this layer's
         MLP combine, deferred into the next hyper-connection. Unfused: returns
@@ -920,7 +921,10 @@ class Qwen4ExpDecoderLayer(nn.Module):
         are all-gathered and the sub-layer partial sums reduce-scattered
         (together the same traffic as the all-reduce they replace)."""
         if not self.fused_hc:
-            return self._forward_unfused(positions, hidden_states, input_ids, sp)
+            return self._forward_unfused(
+                positions, hidden_states, input_ids, sp, keep=keep
+            )
+        assert keep is None, "keep runs on the unfused (MTP) layer"
         if self.ple is not None:
             assert sp is None, "the PLE layer needs the full token range"
             if pending is not None:
@@ -1018,9 +1022,22 @@ class Qwen4ExpDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         input_ids: torch.Tensor | None,
         sp: _SequenceParallel | None = None,
+        keep: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """The MTP drafter's layer. With `sp` the streams are token-sharded as
-        in `forward`."""
+        in `forward`. With `keep` every row writes its K/V and
+        index keys, and the attention onward runs on the `keep` rows only:
+        the streams returned are those rows'."""
+        if keep is not None:
+            assert sp is None and self.ple is None
+            mixed, residual = self.attn_hyper_connection.mix(hidden_states)
+            sub_output = self.self_attn(positions, mixed, keep=keep)
+            if self.tp_size > 1:
+                sub_output = tensor_model_parallel_all_reduce(sub_output)
+            residual = tuple(r.index_select(0, keep) for r in residual)
+            hidden_states = self.attn_hyper_connection.combine(sub_output, residual)
+            mixed, residual = self.mlp_hyper_connection.mix(hidden_states)
+            return self.mlp_hyper_connection.combine(self.mlp(mixed), residual)
         if self.ple is not None:
             assert sp is None, "the PLE layer needs the full token range"
             ple_metadata = get_forward_context().attn_metadata.ple_metadata
