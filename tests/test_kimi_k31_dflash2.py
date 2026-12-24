@@ -240,3 +240,31 @@ def test_kimi_dflash_refuses_a_stack_with_mismatched_layer_indices():
 
     with pytest.raises(ValueError, match="layer 23 has layer_idx 22"):
         kimi.KimiK3DFlash2._target_aux_extract(None, layers, TAPS)
+
+
+def test_post_load_hooks_absorb_kv_b_proj_and_drop_the_context_kv_plan():
+    with atom_under_stubs() as load:
+        kimi = load("atom.models.kimi_k3_dflash2")
+
+    num_heads, nope, v_head, kv_lora = 2, 3, 4, 5
+    attn = kimi.KimiDFlash2MLAAttention.__new__(kimi.KimiDFlash2MLAAttention)
+    nn.Module.__init__(attn)
+    attn.num_heads, attn.kv_lora_rank = num_heads, kv_lora
+    attn.qk_nope_head_dim, attn.v_head_dim = nope, v_head
+    attn.kv_b_proj = nn.Linear(kv_lora, num_heads * (nope + v_head), bias=False)
+    attn.w_kc = attn.w_vc = None
+    model = kimi.KimiK3DFlash2.__new__(kimi.KimiK3DFlash2)
+    nn.Module.__init__(model)
+    model.layers = nn.ModuleList([nn.Module()])
+    model.layers[0].self_attn = attn
+    model._ctx_kv = ("binding", "plan")
+
+    # What `load_model` runs once the weights are in: each module's hook.
+    for module in model.modules():
+        if hasattr(module, "process_weights_after_loading"):
+            module.process_weights_after_loading()
+
+    weight = attn.kv_b_proj.weight.view(num_heads, nope + v_head, kv_lora)
+    torch.testing.assert_close(attn.w_kc, weight[:, :nope])
+    torch.testing.assert_close(attn.w_vc, weight[:, nope:].transpose(1, 2))
+    assert model._ctx_kv is None

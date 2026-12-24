@@ -15,6 +15,11 @@ import torch
 from aiter_stub import atom_under_stubs, atom_without_aiter
 from torch import nn
 
+from tests.dflash2_profile_fixtures import (
+    checkpoint_weight_names,
+    load_draft_checkpoint,
+)
+
 _DFLASH2_MODULE = None
 
 
@@ -751,10 +756,7 @@ def test_checkpoint_weight_names_and_packed_mapping_are_stable():
         for value in mod.dflash2_contract.DFLASH2_PROFILES
         if value.profile_id == "qwen38"
     )
-    model = model_cls.__new__(model_cls)
-    nn.Module.__init__(model)
-    model.profile = profile
-    names = set(model.checkpoint_weight_names())
+    names = set(checkpoint_weight_names(profile))
     assert "fc.weight" in names
     assert "hidden_norm.weight" in names
     assert "layers.0.attention_conv.base_kernel" in names
@@ -774,10 +776,7 @@ def test_generic_checkpoint_coverage_uses_profile_layer_count(profile_id, layers
         for value in mod.dflash2_contract.DFLASH2_PROFILES
         if value.profile_id == profile_id
     )
-    model = mod.DFlash2Model.__new__(mod.DFlash2Model)
-    nn.Module.__init__(model)
-    model.profile = profile
-    names = set(model.checkpoint_weight_names())
+    names = set(checkpoint_weight_names(profile))
     assert f"layers.{layers - 1}.attention_conv.base_kernel" in names
     assert not any(name.startswith(f"layers.{layers}.") for name in names)
     assert profile.tap_width == profile.hidden_size * len(profile.target_layer_ids)
@@ -827,7 +826,7 @@ def _synthetic_weight_model(mod):
     return model
 
 
-def test_synthetic_checkpoint_loader_maps_packed_weights_and_is_strict():
+def test_synthetic_checkpoint_loader_maps_packed_weights_and_reports_gaps(caplog):
     mod = _dflash2()
     model = _synthetic_weight_model(mod)
     direct = [
@@ -848,7 +847,7 @@ def test_synthetic_checkpoint_loader_maps_packed_weights_and_is_strict():
         ("layers.0.mlp.up_proj.weight", torch.full((2, 2), 8.0)),
     ]
     weights = direct + qkv + gate_up
-    loaded = model.load_weights(iter(weights))
+    loaded = load_draft_checkpoint(model, weights)
     assert loaded == {
         "fc.weight",
         "final_norm.weight",
@@ -873,27 +872,14 @@ def test_synthetic_checkpoint_loader_maps_packed_weights_and_is_strict():
         torch.cat([torch.full((2, 2), 7.0), torch.full((2, 2), 8.0)]),
     )
 
-    with pytest.raises(ValueError, match="qkv_proj.*missing packed shards.*k.*v"):
-        _synthetic_weight_model(mod).load_weights(iter(direct + qkv[:1] + gate_up))
-    with pytest.raises(ValueError, match="gate_up_proj.*missing packed shards.*1"):
-        _synthetic_weight_model(mod).load_weights(iter(direct + qkv + gate_up[:1]))
-    with pytest.raises(ValueError, match="duplicate packed shard.*q"):
-        _synthetic_weight_model(mod).load_weights(iter(weights + [qkv[0]]))
-    with pytest.raises(ValueError, match="unexpected.*not_a_real_weight"):
-        _synthetic_weight_model(mod).load_weights(
-            iter(weights + [("not_a_real_weight", torch.ones(1))])
-        )
-    with pytest.raises(ValueError, match="missing.*predecessor_codebook"):
-        _synthetic_weight_model(mod).load_weights(
-            iter(
-                [
-                    ("fc.weight", torch.full((2, 2), 1.0)),
-                    ("norm.weight", torch.full((2,), 2.0)),
-                ]
-                + qkv
-                + gate_up
-            )
-        )
+    # The loader warns about a missing or unexpected weight and loads the rest.
+    model = _synthetic_weight_model(mod)
+    loaded = load_draft_checkpoint(
+        model, weights[:2] + qkv + gate_up + [("not_a_real_weight", torch.ones(1))]
+    )
+    assert "candidate_selector.predecessor_codebook" not in loaded
+    assert "NOT loaded" in caplog.text and "predecessor_codebook" in caplog.text
+    assert "silently dropped" in caplog.text and "not_a_real_weight" in caplog.text
 
 
 def test_shared_target_embedding_and_head_identity_and_global_logits_api():

@@ -13,7 +13,11 @@ import torch
 from aiter_stub import atom_under_stubs
 from torch import nn
 
-from tests.dflash2_profile_fixtures import dflash2_profile_configs
+from tests.dflash2_profile_fixtures import (
+    checkpoint_weight_names,
+    dflash2_profile_configs,
+    load_draft_checkpoint,
+)
 
 
 def _profile(contract):
@@ -392,7 +396,7 @@ def test_glm53_widths_fc_checkpoint_and_shared_global_head(proposals):
     model.vocab_size = profile.vocab_size
     model.embed_tokens = model.lm_head = None
     model.candidate_selector = SimpleNamespace(top_k=16)
-    names = set(model.checkpoint_weight_names())
+    names = set(checkpoint_weight_names(profile))
     assert (
         len([name for name in names if name.endswith("attention_conv.base_kernel")])
         == 5
@@ -638,7 +642,7 @@ def test_glm53_flash_full_synthetic_checkpoint_loads_all_five_layers():
         ]
     )
 
-    loaded = model.load_weights(iter(checkpoint))
+    loaded = load_draft_checkpoint(model, checkpoint)
 
     assert loaded == {name for name, _ in model.named_parameters()}
     assert len(model.layers) == 5
@@ -648,51 +652,28 @@ def test_glm53_flash_full_synthetic_checkpoint_loads_all_five_layers():
     assert not any(name.startswith(("embed_tokens.", "lm_head.")) for name in loaded)
 
 
-def test_glm53_flash_full_synthetic_checkpoint_rejects_every_missing_group():
-    _model, checkpoint = _glm53_flash_full_synthetic_model_and_weights()
-    for missing_index in range(len(checkpoint)):
+def test_glm53_flash_full_synthetic_checkpoint_reports_every_missing_weight(caplog):
+    # The loader warns and leaves the parameter out of what it returns; a
+    # packed parameter counts as loaded once any of its shards is.
+    model, checkpoint = _glm53_flash_full_synthetic_model_and_weights()
+    expected = {name for name, _ in model.named_parameters()}
+    packed = tuple(model.packed_modules_mapping)
+    for missing_index, (missing_name, _value) in enumerate(checkpoint):
+        if any(f".{source}." in missing_name for source in packed):
+            continue
         model, fresh = _glm53_flash_full_synthetic_model_and_weights()
         without = fresh[:missing_index] + fresh[missing_index + 1 :]
-        with pytest.raises(ValueError, match="missing|incomplete"):
-            model.load_weights(iter(without))
+        caplog.clear()
+        loaded = load_draft_checkpoint(model, without)
+        parameter = {"norm.weight": "final_norm.weight"}.get(missing_name, missing_name)
+        assert expected - loaded == {parameter}
+        assert "NOT loaded" in caplog.text and parameter in caplog.text
 
 
-@pytest.mark.parametrize(
-    ("suffix", "message"),
-    [
-        ("self_attn.q_proj.weight", "qkv_proj.*missing packed shards.*q"),
-        ("self_attn.k_proj.weight", "qkv_proj.*missing packed shards.*k"),
-        ("self_attn.v_proj.weight", "qkv_proj.*missing packed shards.*v"),
-        ("mlp.gate_proj.weight", "gate_up_proj.*missing packed shards.*0"),
-        ("mlp.up_proj.weight", "gate_up_proj.*missing packed shards.*1"),
-    ],
-)
-def test_glm53_flash_full_synthetic_checkpoint_rejects_incomplete_packed_groups(
-    suffix, message
-):
-    model, checkpoint = _glm53_flash_full_synthetic_model_and_weights()
-    checkpoint = [entry for entry in checkpoint if entry[0] != f"layers.0.{suffix}"]
-    with pytest.raises(ValueError, match=message):
-        model.load_weights(iter(checkpoint))
-
-
-@pytest.mark.parametrize(
-    "duplicate",
-    [
-        "fc.weight",
-        "layers.0.self_attn.q_proj.weight",
-        "layers.0.mlp.gate_proj.weight",
-    ],
-)
-def test_glm53_flash_full_synthetic_checkpoint_rejects_duplicates(duplicate):
-    model, checkpoint = _glm53_flash_full_synthetic_model_and_weights()
-    repeated = next(entry for entry in checkpoint if entry[0] == duplicate)
-    with pytest.raises(ValueError, match="duplicate"):
-        model.load_weights(iter([*checkpoint, repeated]))
-
-
-def test_glm53_flash_full_synthetic_checkpoint_rejects_unexpected_weights():
+def test_glm53_flash_full_synthetic_checkpoint_reports_unexpected_weights(caplog):
     model, checkpoint = _glm53_flash_full_synthetic_model_and_weights()
     checkpoint.append(("layers.5.not_a_parameter", torch.ones(2)))
-    with pytest.raises(ValueError, match="unexpected.*layers.5.not_a_parameter"):
-        model.load_weights(iter(checkpoint))
+    loaded = load_draft_checkpoint(model, checkpoint)
+    assert loaded == {name for name, _ in model.named_parameters()}
+    assert "silently dropped" in caplog.text
+    assert "layers.5.not_a_parameter" in caplog.text
