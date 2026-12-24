@@ -4,7 +4,8 @@ use crate::{
     config::VllmKvConnector,
     core::{
         placement::backend::{
-            vllm::MOONCAKE_PAIR_POLICY, vllm_moriio::VllmMoriioAdapter,
+            vllm::{VllmAdapter, VllmPrefillInfo, MOONCAKE_PAIR_POLICY},
+            vllm_moriio::VllmMoriioAdapter,
             vllm_moriio_write::VllmMoriioWriteAdapter,
         },
         BasicWorkerBuilder, DPAwareWorkerBuilder, WorkerType,
@@ -32,6 +33,8 @@ enum DispatchKind {
     Vllm,
     /// The push dispatch under `policy`.
     VllmWith(PushPairPolicy),
+    /// vLLM Mooncake's pull-after-prefill relay under `policy`.
+    VllmPull(PushPairPolicy),
     Sglang,
 }
 
@@ -206,11 +209,25 @@ fn dispatch_with_policy(
     let decode = d.worker.clone();
     let mut info = AtomPrefillInfo::default();
     info.tp_sizes.insert(prefill.url().to_string(), 1);
-    let atom = Arc::new(AtomAdapter::new(Arc::new(info)));
-    let ctx = atom
+    router.adapter = match kind {
+        DispatchKind::VllmPull(policy) => {
+            let url = prefill.url().to_string();
+            let info = VllmPrefillInfo {
+                bootstrap_addrs: [(url.clone(), "127.0.0.1:1".to_string())].into(),
+                engine_ids: [(url, [(0, "engine-0".to_string())].into())].into(),
+            };
+            Arc::new(
+                VllmAdapter::new(Arc::new(info))
+                    .with_pair_policy(policy)
+                    .with_pull_after_prefill(true),
+            )
+        }
+        _ => Arc::new(AtomAdapter::new(Arc::new(info))),
+    };
+    let ctx = router
+        .adapter
         .prepare_pair(prefill.as_ref(), decode.as_ref())
         .unwrap();
-    router.adapter = atom;
     tokio::spawn(async move {
         let context = PDRequestContext {
             route: "/v1/chat/completions",
@@ -253,6 +270,22 @@ fn dispatch_with_policy(
                         ctx,
                         Instant::now(),
                         None,
+                        None,
+                    )
+                    .await
+            }
+            DispatchKind::VllmPull(policy) => {
+                router
+                    .dispatch_relay_internal(
+                        headers.as_ref(),
+                        json!({}),
+                        json!({}),
+                        context,
+                        placement,
+                        ctx,
+                        Instant::now(),
+                        None,
+                        policy.kv_wait,
                     )
                     .await
             }
@@ -1880,6 +1913,54 @@ async fn vllm_kv_wait_limit_counts_a_streamed_decode_holding_its_headers() {
     timeout(Duration::from_secs(5), tx.closed())
         .await
         .expect("the decode stream was not dropped");
+}
+
+/// Pulling after prefill over HTTP, the same KV wait limit runs from P's answer:
+/// a decode holding its headers past it gets a 504 and is dropped, and one that
+/// answered but holds its first bytes ends with the 504 error frame. Both free D.
+#[tokio::test]
+async fn vllm_pull_after_prefill_kv_wait_limits_decode_headers_and_first_bytes() {
+    let limited = PushPairPolicy {
+        kv_wait: Some(Duration::from_millis(100)),
+        ..MOONCAKE_PAIR_POLICY
+    };
+    // D holds its headers.
+    let (mut p, d) = servers().await;
+    let task = dispatch(DispatchKind::VllmPull(limited), &p, &d, true);
+    p.wait_entered().await;
+    p.respond(prefill_response());
+    d.wait_entered().await;
+    let response = timeout(Duration::from_secs(5), result(task))
+        .await
+        .expect("the KV wait limit never fired on D's headers");
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body = String::from_utf8_lossy(&bytes);
+    assert!(body.contains("decode_kv_wait_timeout"), "{body}");
+    d.wait_handler_dropped().await;
+    wait_load(&d.worker, 0).await;
+
+    // D answers at once but holds its first bytes.
+    let (mut p, mut d) = servers().await;
+    let task = dispatch(DispatchKind::VllmPull(limited), &p, &d, true);
+    p.wait_entered().await;
+    p.respond(prefill_response());
+    d.wait_entered().await;
+    let (response, tx) = stream_response(StatusCode::OK);
+    d.respond(response);
+    let response = result(task).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = timeout(Duration::from_secs(5), response.into_body().collect())
+        .await
+        .expect("the KV wait limit never fired on D's first bytes")
+        .unwrap()
+        .to_bytes();
+    let body = String::from_utf8_lossy(&bytes);
+    assert!(body.contains("decode_kv_wait_timeout"), "{body}");
+    timeout(Duration::from_secs(5), tx.closed())
+        .await
+        .expect("the decode stream was not dropped");
+    wait_load(&d.worker, 0).await;
 }
 
 async fn check_vllm_prefill_failure_before_decode_headers(streaming: bool) {

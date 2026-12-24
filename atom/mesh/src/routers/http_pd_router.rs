@@ -1401,6 +1401,7 @@ impl PDRouter {
                         ctx,
                         started,
                         correlation,
+                        profile.push.kv_wait,
                     )
                     .await
                 }
@@ -1642,6 +1643,7 @@ impl PDRouter {
         ctx: PairCtx,
         _start_time: Instant,
         correlation_id: Option<String>,
+        kv_wait: Option<Duration>,
     ) -> Response {
         if decode_request_json["kv_transfer_params"]["chunked_transfer"] == true {
             return self
@@ -1743,9 +1745,30 @@ impl PDRouter {
             Ok(req) => req,
             Err(resp) => return resp,
         };
+        // A streamed decode's one KV wait deadline, as the push path's: from P's
+        // answer (its prefill finished) to D's headers and first bytes. A P that
+        // handed off early has not finished, so it is not limited.
+        let mut kv_wait = kv_wait
+            .filter(|_| context.is_stream && prefill_end.is_none())
+            .map(|limit| (kv_wait_deadline(std::future::ready(()), limit), limit));
         let decode_send = self.send_worker(decode_post, decode.clone(), headers);
         let decode_result = match prefill_end {
-            None => decode_send.await,
+            None => match kv_wait.as_mut() {
+                None => decode_send.await,
+                // D's request is dropped, which aborts D; P already finished.
+                Some((deadline, limit)) => tokio::select! {
+                    biased;
+                    sent = decode_send => sent,
+                    () = deadline => {
+                        let message = kv_wait_timed_out(decode.url(), *limit);
+                        return error::create_error(
+                            StatusCode::GATEWAY_TIMEOUT,
+                            "decode_kv_wait_timeout",
+                            message,
+                        );
+                    }
+                },
+            },
             // A P still prefilling ends with D's request if D did not answer
             // with success (the unused end is dropped here).
             Some(end) => match Self::send_decode_during_early_prefill(
@@ -1778,7 +1801,7 @@ impl PDRouter {
             }
         };
 
-        self.finish_decode_response(res, context, decode, decode_guard)
+        self.finish_decode_response(res, context, decode, decode_guard, kv_wait)
             .await
     }
 
@@ -2090,7 +2113,7 @@ impl PDRouter {
             drop((head, kv_line, prefill_flow, prefill_end));
             events::RequestReceivedEvent {}.emit();
             return self
-                .finish_decode_response(res, context, decode, decode_guard)
+                .finish_decode_response(res, context, decode, decode_guard, None)
                 .await;
         }
 
@@ -2156,7 +2179,7 @@ impl PDRouter {
             }
         };
         events::RequestReceivedEvent {}.emit();
-        self.finish_decode_response(res, context, decode, decode_guard)
+        self.finish_decode_response(res, context, decode, decode_guard, None)
             .await
     }
 
@@ -2335,7 +2358,7 @@ impl PDRouter {
                 return PrefillError::from_response(response).await.into_response();
             }
         };
-        self.finish_decode_response(res, context, decode, decode_guard)
+        self.finish_decode_response(res, context, decode, decode_guard, None)
             .await
     }
 
@@ -2345,6 +2368,7 @@ impl PDRouter {
         context: PDRequestContext<'_>,
         decode: Arc<dyn Worker>,
         decode_guard: WorkerLoadGuard,
+        kv_wait: Option<(futures_util::future::BoxFuture<'static, ()>, Duration)>,
     ) -> Response {
         let status = res.status();
 
@@ -2361,8 +2385,15 @@ impl PDRouter {
 
         if context.is_stream {
             let response_headers = header_utils::preserve_response_headers(res.headers());
+            let stream = res.bytes_stream();
+            let stream = match kv_wait {
+                Some((deadline, limit)) => {
+                    limit_kv_wait(stream, deadline, limit, decode.url().to_string()).left_stream()
+                }
+                None => stream.right_stream(),
+            };
             self.create_streaming_response(
-                res.bytes_stream(),
+                stream,
                 status,
                 None,
                 false,
@@ -3932,6 +3963,7 @@ mod tests {
                 placement,
                 ctx,
                 started,
+                None,
                 None,
             )
             .await;
