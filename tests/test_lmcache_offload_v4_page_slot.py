@@ -1169,6 +1169,16 @@ def test_a_model_without_a_state_slot_holds_nothing_back(layout):
     assert KVConnectorFactory.kv_budget_reserve_bytes(config) == 0
 
 
+def test_another_models_state_slot_is_not_a_staging_row():
+    """Kimi-K3 has a STATE class too, and no SLOT staging rows."""
+    config = SimpleNamespace(
+        kv_transfer_config={"kv_connector": "lmcache_offload"},
+        hf_config=SimpleNamespace(model_type="kimi_linear"),
+        pool_entry_bytes={"kv": 4096, STATE_SLOT_CLASS: 640},
+    )
+    assert KVConnectorFactory.kv_budget_reserve_bytes(config) == 0
+
+
 def test_the_next_steps_slot_load_finds_a_row_while_a_load_waits_on_its_fence(
     monkeypatch,
 ):
