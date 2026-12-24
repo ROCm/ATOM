@@ -296,7 +296,8 @@ standalone MoRIIO over the scale-up fabric (`"moriio_backend": "fabric"`, equal
 TP on prefill and decode, and `"moriio_mode": "write"` on the consumer; RDMA
 MoRIIO and `multi` with MoRIIO are refused) are admitted, and `kv_role` must be
 explicit on both sides. Prefill and decode must run the same model and spec
-config: a consumer refuses a producer whose slot size differs on first contact,
+config: the handshaking peer (the consumer on Mooncake, the producer on MoRIIO
+fabric write mode) refuses a peer whose slot layout differs on first contact,
 before anything is written (DSpark widens the rings).
 
 Both Mooncake and MoRIIO consumers ask the producer to write only after their
