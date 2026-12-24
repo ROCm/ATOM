@@ -236,6 +236,10 @@ MONO_VERIFY_HEAD = "atom.mono.lm_head.head.bind_verify_head"
 # The last PP stage's forward() result while its sampled ids are still being
 # copied to the host (`_defer_pp_last_output`).
 PP_OUTPUT_PENDING = "PP_OUTPUT_PENDING"
+# First checkpoint-descriptor slot of the post-forward state stores
+# (`_run_post_forward_state_stores`): clear of `build()`'s slot 0 and the
+# connectors' low-numbered restore slots.
+POST_FORWARD_DESCRIPTOR_BASE = 1 << 20
 
 
 def split_rows_graph_ladder(sizes, step: int, max_bs: int) -> list[int]:
@@ -1015,6 +1019,8 @@ def _any_greedy(batch: ScheduledBatch, all_greedy: bool) -> bool:
 
 
 class ModelRunner:
+    # Post-forward state stores issued so far: picks their descriptor slot.
+    _post_forward_steps = 0
     # The verify head (`_bind_verify_head`), None where the logits are the
     # head output; whether this step deferred the previous verify's status
     # past the target's launch (`prepare_model`).
@@ -3109,6 +3115,7 @@ class ModelRunner:
                     f"diff={diff_pct:.1%}"
                 )
 
+        self._reserve_post_forward_descriptors()
         # Skip on single-rank: a world_size==1 barrier is a no-op but still
         # forces lazy NCCL communicator creation (CUDA-allocs its buffers),
         # which can OOM/fail on single-card runs. The process group stays
@@ -4575,6 +4582,47 @@ class ModelRunner:
             constraint_errors=errors,
         )
 
+    def _run_post_forward_state_stores(self, batch: ScheduledBatch) -> None:
+        """Copy the PAGE checkpoints this batch files after its forward
+        (`StateMaintenanceOps.post_forward_stores`): on the compute stream,
+        behind the forward and its draft KV writes, on every PP stage (each
+        copies the state it holds). A replayed token graph is behind it too:
+        the copy is an eager launch on the same stream."""
+        ops = batch.state_maintenance_ops
+        if ops is None or not ops.post_forward_stores:
+            return
+        owner = self.state_builder
+        # Descriptor staging of its own, not `build()`'s slot 0: uploaded after
+        # the forward, slot 0 would make the next step's pre-forward copies
+        # wait for this forward. Rotated, so a slot is reused only once its
+        # forward is behind the forward_vars gate (`_gate_staging_reuse`).
+        slots = self._post_forward_descriptor_slots()
+        slot = slots[self._post_forward_steps % len(slots)]
+        self._post_forward_steps += 1
+        owner.execute_paged_state_copies(
+            ops.post_forward_stores, (), descriptor_slot=slot
+        )
+
+    def _post_forward_descriptor_slots(self) -> list[int]:
+        """The descriptor slots post-forward stores rotate through: one per
+        forward_vars ring slot, at least two."""
+        count = max(2, len(self._fv_ring))
+        return [POST_FORWARD_DESCRIPTOR_BASE + i for i in range(count)]
+
+    def _reserve_post_forward_descriptors(self) -> None:
+        """Allocate the post-forward stores' pinned staging before serving
+        (allocating it synchronizes), where they can occur: PAGE checkpoints
+        and a late prompt-end anchor, which only a P/D producer files
+        (`StateRebuild.late_anchor_tokens`, as `BlockManager` reads it)."""
+        if self.state_runtime.checkpoint_spec is None:
+            return
+        rebuild = self.config.state_rebuild
+        if rebuild is None or not rebuild.late_anchor_tokens:
+            return
+        self.state_builder.reserve_checkpoint_descriptors(
+            self._post_forward_descriptor_slots()
+        )
+
     def _kv_after_forward(self) -> None:
         """Let the KV connector act behind this step's enqueued KV writes.
 
@@ -4691,6 +4739,7 @@ class ModelRunner:
                 hidden_states,
                 batch.next_token_ids,
             )
+        self._run_post_forward_state_stores(batch)
         # Every KV write of this forward is enqueued; sampling is not needed.
         self._kv_after_forward()
         if pp_non_last or self._is_pure_middle_chunk(batch):
