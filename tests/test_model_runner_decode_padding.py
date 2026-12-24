@@ -33,6 +33,7 @@ def test_run_model_pads_builder_positions_only_for_the_target(
     runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
     runner.config = SimpleNamespace(prefill_context_parallel_size=1)
     runner.sp_mega_moe = None
+    runner._step_override = None
     runner.use_mrope = False
     runner._detailed_label_suffix = lambda batch: ""
     runner._dynamic_chunking = runner_module.DynamicChunkingWorker(runner)

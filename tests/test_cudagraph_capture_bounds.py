@@ -176,7 +176,10 @@ def test_memory_guard_skips_a_bucket_any_peer_cannot_fit(
     # A rank with ample free memory must still skip the bucket a peer skips,
     # or the peers' captured collectives pair mismatched buckets.
     for name in ("get_dp_group", "get_tp_group", "get_pcp_group"):
-        group = SimpleNamespace(world_size=4 if name == peer else 1, ranks=list(range(4 if name == peer else 1)), cpu_group=name)
+        size = 4 if name == peer else 1
+        group = SimpleNamespace(
+            world_size=size, ranks=list(range(size)), cpu_group=name
+        )
         monkeypatch.setattr(model_runner, name, lambda group=group: group)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (40 << 30, 80 << 30))
     reduced = []
