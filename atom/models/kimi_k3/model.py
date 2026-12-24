@@ -1947,9 +1947,9 @@ class KimiKDAAttention(nn.Module):
         ssm_state,
         route,
     ) -> torch.Tensor:
-        """An eager prefill's recurrence, each request's final state and the
-        step's checkpoints; returns ``(1, num_tokens, num_heads, head_dim)``.
-        ``route`` is the step's `_kda_route`, read once by `_forward_impl`:
+        """A prefill's recurrence, each request's final state and the step's
+        checkpoints; returns ``(1, num_tokens, num_heads, head_dim)``.
+        ``route`` is the step's `_kda_route`, read once a layer by the caller:
         split and paged run on the pool in place (``initial`` None), main on
         the gathered initial states."""
         ckpt = getattr(kda_metadata, "ssm_checkpoints", None)
