@@ -173,9 +173,9 @@ def wait_save_fence(event) -> None:
 # thread records one event per step and leg (KV, state), behind every forward
 # enqueued so far (`record_load_fence`), and each load thread host-waits on it
 # (`wait_load_fence`) before it writes: `DenseOffloadConnector` (M3, Kimi-K3 and
-# Qwen inherit it) and `StateOffloadTier`. DSV4's loads do not wait yet. On the
-# host, never with a stream's `wait_event`: a wait pending on a side stream can
-# deadlock with a forward kernel that needs every CU co-resident.
+# Qwen inherit it), `DSV4OffloadConnector` and `StateOffloadTier`. On the host,
+# never with a stream's `wait_event`: a wait pending on a side stream can deadlock
+# with a forward kernel that needs every CU co-resident.
 
 
 def record_load_fence() -> torch.cuda.Event | None:

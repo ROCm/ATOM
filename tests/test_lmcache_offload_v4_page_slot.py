@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.disaggregation.types import (
     KVTransferRegion,
     SaveOperationId,
@@ -49,10 +50,19 @@ from atom.kv_transfer.offload.metadata import (
     SlotLoadSpec,
     SlotSaveSpec,
 )
+from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.utils import envs
 
 _FINGERPRINT = bytes.fromhex("00112233445566778899aabbccddeeff")
 _PAYLOAD = b"\x07\x08\x09\xff"
+
+
+@pytest.fixture(autouse=True)
+def _loads_find_the_forward_done(monkeypatch):
+    """No device here to record a load's fence on (`test_offload_load_fence.py`
+    covers it): every load finds the forwards before it finished."""
+    done = SimpleNamespace(synchronize=lambda: None)
+    monkeypatch.setattr(connector_module, "record_load_fence", lambda: done)
 
 
 def _completion_ids(output, channel: str, *, succeeded: bool) -> set:
@@ -1066,6 +1076,113 @@ def test_stateful_page_initialization_builds_all_slot_components_after_engine(
     assert f"fingerprint={fingerprint.hex()[:12]}" in registration_log
     assert fingerprint.hex() not in registration_log
     assert sensitive_model_name not in registration_log
+
+
+def _staging_rows(**extra) -> int:
+    connector = LMCacheOffloadConnector.__new__(LMCacheOffloadConnector)
+    connector._config = SimpleNamespace(
+        kv_transfer_config={"kv_connector_extra_config": extra}
+    )
+    return connector._slot_staging_slots()
+
+
+def test_explicit_staging_rows_win_over_the_default(monkeypatch):
+    monkeypatch.delenv("OFFLOAD_SLOT_STAGING_SLOTS", raising=False)
+    assert _staging_rows() == 2
+    monkeypatch.setenv("OFFLOAD_SLOT_STAGING_SLOTS", "1")
+    assert _staging_rows() == 1
+    assert _staging_rows(slot_sidecar_staging_slots=4) == 4
+
+
+@pytest.mark.parametrize(
+    "env, extra, rows",
+    [
+        (None, {}, 2),
+        ("3", {}, 3),
+        ("3", {"slot_sidecar_staging_slots": 1}, 1),
+    ],
+)
+@pytest.mark.parametrize("multi", [False, True])
+def test_the_kv_budget_holds_back_the_staging_rows_the_worker_allocates(
+    monkeypatch, env, extra, rows, multi
+):
+    """The model runner asks for the reserve before a connector exists, and
+    publishes what one state entry costs first."""
+    monkeypatch.delenv("OFFLOAD_SLOT_STAGING_SLOTS", raising=False)
+    if env is not None:
+        monkeypatch.setenv("OFFLOAD_SLOT_STAGING_SLOTS", env)
+    monkeypatch.setattr(connector_module, "DSV4CheckpointStore", lambda *_, **__: None)
+    planes = [
+        KVTransferRegion(
+            0x1000 * width, 4 * width, width, reverse_indexed=True, semantic_role=role
+        )
+        for role, width in (("nope", 512), ("rope", 128))
+    ]
+    offload = {"kv_connector": "lmcache_offload", "kv_connector_extra_config": extra}
+    config = SimpleNamespace(
+        model="m",
+        kv_transfer_config=offload,
+        hf_config=SimpleNamespace(
+            model_type="deepseek_v4", compress_ratios=[4, 128, 0]
+        ),
+        pool_entry_bytes={"kv": 4096, STATE_SLOT_CLASS: 640},
+    )
+    worker = LMCacheOffloadConnector.__new__(LMCacheOffloadConnector)
+    worker._config = config
+    worker.block_size = 64
+    worker.profile = SimpleNamespace(kv_head_dim=512, index_head_dim=128)
+    worker._engine = object()
+    worker._codec = DSV4PageSlotCodec(
+        page_regions=[KVTransferRegion(0x2000, 384, 96)],
+        slot_regions=planes,
+        num_blocks=4,
+        num_slots=4,
+        device="cpu",
+    )
+    worker._initialize_slot_sidecar(
+        SimpleNamespace(
+            swa_block_regions=planes, num_slots=4, expected_full_slot_region_count=2
+        ),
+        model_name="m",
+        tp_size=1,
+        tp_rank=0,
+    )
+    assert worker._slot_staging.numel() == rows * 640
+
+    asked = config
+    if multi:
+        asked = SimpleNamespace(**vars(config))
+        asked.kv_transfer_config = {"kv_connector": "multi", "connectors": [offload]}
+    reserve = KVConnectorFactory.kv_budget_reserve_bytes(asked)
+    assert reserve == worker._slot_staging.numel()
+
+
+def test_a_dense_offload_model_holds_nothing_back():
+    config = SimpleNamespace(
+        kv_transfer_config={"kv_connector": "lmcache_offload"}, hf_config=None
+    )
+    assert KVConnectorFactory.kv_budget_reserve_bytes(config) == 0
+
+
+def test_the_next_steps_slot_load_finds_a_row_while_a_load_waits_on_its_fence(
+    monkeypatch,
+):
+    """A load holds its staging row through the fence wait, and the next step is
+    dispatched about when that wait ends: with one row its SLOT load would be
+    turned away and the whole prompt prefilled again."""
+    monkeypatch.delenv("OFFLOAD_SLOT_STAGING_SLOTS", raising=False)
+    order: list[str] = []
+    rows = _staging_rows()
+    connector = _worker(order, staging_slots=rows)
+    connector._slot_store.get_result = _sidecar_blob()
+    connector._load_executor = _DeferredExecutor(order)
+    connector.start_load_kv(_metadata(_load_request(req_id=23)))
+    connector.start_load_kv(_metadata(_load_request(req_id=24)))
+    for fn, args in connector._load_executor.calls:
+        fn(*args)
+    assert connector._done_load == {23, 24}
+    assert connector._failed_load == set()
+    assert connector._slot_admission.num_free == rows
 
 
 @pytest.mark.parametrize("invalid", [True, 2.0, "2"])

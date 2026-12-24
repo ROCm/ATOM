@@ -136,6 +136,7 @@ from atom.model_ops.attentions.pool_layout.sub_pool_spec import (
     Pool,
     PoolPlan,
     SubPoolSpec,
+    merge_specs,
     page_entry_bytes,
     plan_pools,
 )
@@ -2629,6 +2630,10 @@ class ModelRunner:
         extra_reserve = self._kv_budget_extra_reserve(total)
         available_for_kv_budget -= extra_reserve
         # GPU buffers the KV connector allocates after the KV cache is sized.
+        # A connector that stages whole entries (DSV4's SLOT rows) needs their size.
+        config.pool_entry_bytes = {
+            name: spec.entry_bytes for name, spec in merge_specs(specs).items()
+        }
         connector_bytes = KVConnectorFactory.kv_budget_reserve_bytes(config)
         if connector_bytes:
             logger.info(

@@ -20,6 +20,9 @@ Design:
   then publish it without reading the live SLOT again. Saves serialize per request
   while different requests can use the configured worker pool in parallel;
   completions are polled in ``get_finished``.
+* **Forward fence for loads** — the load thread waits for the forwards enqueued
+  before its dispatch (``record_load_fence``) before it writes PAGE or SLOT: the
+  previous owner of either may still have one running.
 * **Cross-process hit lookup** — scheduler (EngineCore process) queries worker hits
   via LMCache's ZMQ ``LookupClient``/``LookupServer`` (no homegrown mirror).
 """
@@ -58,11 +61,13 @@ from atom.kv_transfer.offload._offload_common import (
     build_offload_engine,
     max_pending_saves,
     pp_aware_rank_and_world,
+    record_load_fence,
     salt_kwargs,
     tier_cache_salt,
     tier_lookup_kwargs,
     tokens_to_tensor,
     validated_kv_role,
+    wait_load_fence,
 )
 from atom.kv_transfer.offload.hybrid.dsv4.codec import (
     HEADER_BYTES,
@@ -92,6 +97,7 @@ from atom.kv_transfer.offload.metadata import (
     SlotLoadSpec,
     SlotSaveSpec,
 )
+from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
@@ -433,14 +439,25 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
         # owned by the immutable DSV4PageSlotCodec snapshot constructed next.
         return True
 
+    @classmethod
+    def kv_budget_reserve_bytes(cls, config) -> int:
+        """The SLOT staging rows, which ``_initialize_slot_sidecar`` allocates."""
+        return cls._staging_rows(config) * config.pool_entry_bytes[STATE_SLOT_CLASS]
+
     def _slot_staging_slots(self) -> int:
-        kvc = getattr(self._config, "kv_transfer_config", {}) or {}
+        return self._staging_rows(self._config)
+
+    @staticmethod
+    def _staging_rows(config) -> int:
+        kvc = getattr(config, "kv_transfer_config", {}) or {}
         extra = kvc.get("kv_connector_extra_config", kvc) or {}
         configured = extra.get("slot_sidecar_staging_slots")
         if configured is None:
             count = envs.OFFLOAD_SLOT_STAGING_SLOTS
             if count is None:
-                count = 1
+                # One for a step's loads, held through the load fence, and one
+                # for a save or the next step's loads.
+                count = 2
         else:
             if isinstance(configured, bool) or not isinstance(configured, Integral):
                 raise ValueError("SLOT sidecar staging count must be an integer")
@@ -672,6 +689,7 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
             )
             reserved_loads.append((req, reservation))
 
+        forward_fence = record_load_fence() if reserved_loads else None
         for req, reservation in reserved_loads:
             try:
                 self._load_executor.submit(
@@ -680,6 +698,7 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
                     self._do_load_req,
                     req,
                     reservation,
+                    forward_fence,
                 )
             except Exception:
                 logger.exception(
@@ -1381,7 +1400,8 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
     def _do_load_req(
         self,
         req: LMCacheReqMeta,
-        slot_reservation: _SlotLoadBatchReservation | None = None,
+        slot_reservation: _SlotLoadBatchReservation | None,
+        forward_fence,
     ) -> None:
         loaded = False
         staging_reusable = True
@@ -1393,6 +1413,8 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
                 load_failure_reason = "staging_unavailable"
                 loaded = False
             else:
+                # One wait covers both writes: the PAGE blocks and the SLOT.
+                wait_load_fence(forward_fence)
                 loaded = self._load_page(req)
                 if loaded:
                     loaded = self._load_slot(req, slot_reservation)
