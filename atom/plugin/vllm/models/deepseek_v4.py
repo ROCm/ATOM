@@ -185,7 +185,11 @@ class DeepseekV4AttentionVllm(DeepseekV4AttentionBase):
         x: torch.Tensor | None = None,
         qr: torch.Tensor | None = None,
         qr_scale: torch.Tensor | None = None,
+        quant_out: bool = False,
     ) -> torch.Tensor:
+        # `quant_out` is accepted because the native `forward_impl` passes it, and
+        # ignored: this override returns bf16, which `_attn_post` also takes.
+        #
         # NARROW entry (see class docstring). The pieces upstream produced every
         # per-token tensor at the padded bucket width, but the sparse-attention
         # metadata this half reads (`batch_id_per_q_token`, `kv_indptr_*`) is sized
