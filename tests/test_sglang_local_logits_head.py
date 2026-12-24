@@ -170,30 +170,50 @@ def test_an_eager_decode_keeps_sglangs_projection(plugin, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "gfx, cus", [("gfx942", 80), ("gfx942", 304), ("gfx950", 80), ("gfx1250", 80)]
+    "gfx, num_cus",
+    [("gfx942", 80), ("gfx942", 304), ("gfx950", 80), ("gfx1250", 80)],
 )
-def test_only_mi308x_leaves_sglangs_projection(plugin, monkeypatch, gfx, cus):
+def test_only_mi308x_leaves_sglangs_projection(plugin, monkeypatch, gfx, num_cus):
     monkeypatch.setattr(plugin.target, "get_gfx_runtime", lambda: gfx)
-    monkeypatch.setattr(plugin.target, "get_cu_num", lambda: cus)
+    monkeypatch.setattr(plugin.target, "get_cu_num", lambda: num_cus)
     head = _Head()
     picked = plugin.target.qwen4_exp_logits_head(head, _LogitsProcessor(), _batch())
-    assert (picked is not head) == ((gfx, cus) == ("gfx942", 80))
+    assert (picked is not head) == ((gfx, num_cus) == ("gfx942", 80))
 
 
 _LORA_TEST = 'if hasattr(lm_head, "set_lora") and hasattr(lm_head, "apply_lora"):'
 
 
 @pytest.mark.parametrize(
-    "old, new",
+    "old, new, reason",
     [
-        (_LORA_TEST, 'if hasattr(lm_head, "base_layer"):'),
-        (_LORA_TEST, f"if lm_head is None:\n            pass\n        el{_LORA_TEST}"),
-        ("lm_head(hidden_states)", "lm_head.apply_lora(None, hidden_states)"),
-        ("_compute_lm_head(self, ", "_project(self, "),
+        (_LORA_TEST, 'if hasattr(lm_head, "base_layer"):', "no longer reads"),
+        (
+            _LORA_TEST,
+            f"if lm_head is None:\n            pass\n        el{_LORA_TEST}",
+            "no longer reads",
+        ),
+        (
+            "lm_head(hidden_states)",
+            "lm_head.apply_lora(None, hidden_states)",
+            "no longer reads",
+        ),
+        ("_compute_lm_head(self, ", "_project(self, ", "defines no _compute_lm_head"),
+        (
+            "def _compute_lm_head(self, ",
+            "_compute_lm_head = len  # a builtin\n\n    def _project(self, ",
+            "_compute_lm_head has no source",
+        ),
     ],
-    ids=["another_test", "another_branch_first", "another_call", "another_method"],
+    ids=[
+        "another_test",
+        "another_branch_first",
+        "another_call",
+        "another_method",
+        "no_source",
+    ],
 )
-def test_a_changed_sglang_rule_is_reported(plugin, tmp_path, caplog, old, new):
+def test_a_changed_sglang_rule_is_reported(plugin, tmp_path, caplog, old, new, reason):
     """SGLang would multiply the head's weight again, without an error."""
     source = inspect.getsource(_LogitsProcessor)
     assert source.count(old) == 1
@@ -205,7 +225,7 @@ def test_a_changed_sglang_rule_is_reported(plugin, tmp_path, caplog, old, new):
             picked = plugin.target.qwen4_exp_logits_head(head, changed, _batch())
             assert picked is head
     (warning,) = caplog.messages  # once, not in every step
-    assert "_compute_lm_head" in warning
+    assert reason in warning
 
 
 def test_the_installed_sglang_has_the_rule(plugin):
@@ -218,7 +238,8 @@ def test_the_installed_sglang_has_the_rule(plugin):
     source = Path(package, "srt/layers/logits_processor.py").read_text("utf-8")
     start = source.index("    def _compute_lm_head(")
     method = source[start : source.index("\n    def ", start)]
-    assert [n for n in plugin.base._CALLS_ADAPTERS if n not in method] == []
+    needles = plugin.base._COMPUTE_LM_HEAD_NEEDLES
+    assert [needle for needle in needles if needle not in method] == []
 
 
 @pytest.mark.parametrize(
@@ -231,7 +252,7 @@ def test_the_installed_sglang_has_the_rule(plugin):
 def test_sglang_calls_compute_logits(plugin, module, adapter):
     hidden, weight = torch.randn(TOKENS, HIDDEN), torch.randn(VOCAB, HIDDEN)
     model = nn.Module()
-    model.compute_logits = lambda x: (x @ weight.T).unsqueeze(1)
+    model.compute_logits = lambda hidden: (hidden @ weight.T).unsqueeze(1)
     head = getattr(getattr(plugin, module), adapter)(model)
     logits = _LogitsProcessor()(None, hidden, head, None)
     assert torch.equal(logits, hidden @ weight.T)
@@ -281,9 +302,9 @@ def forward_inputs(plugin, monkeypatch):
     return runtime.input_ids, runtime.positions, batch
 
 
-@pytest.mark.parametrize("streams", [None, HC], ids=["mixed", "hc_streams"])
-def test_target_logits_are_local_logits(plugin, forward_inputs, streams):
-    shape = (TOKENS, HIDDEN) if streams is None else (TOKENS, streams, HIDDEN)
+@pytest.mark.parametrize("hc_count", [None, HC], ids=["mixed", "hc_streams"])
+def test_target_logits_are_local_logits(plugin, forward_inputs, hc_count):
+    shape = (TOKENS, HIDDEN) if hc_count is None else (TOKENS, hc_count, HIDDEN)
     hidden = torch.randn(shape, dtype=torch.bfloat16)
     mixer = SimpleNamespace(mix=lambda flat: (flat[:, :HIDDEN], None))
     wrapper = _wrapper(
@@ -299,7 +320,7 @@ def test_target_logits_are_local_logits(plugin, forward_inputs, streams):
 
 def test_draft_logits_are_local_logits(plugin, forward_inputs):
     hidden = torch.randn(TOKENS, HC, HIDDEN, dtype=torch.bfloat16)
-    model = MagicMock(return_value=hidden, _head_input=lambda h: h[:, 0])
+    model = MagicMock(return_value=hidden, _head_input=lambda hidden: hidden[:, 0])
     wrapper = _wrapper(
         plugin.draft.Qwen4ExpForCausalLMNextN,
         model=model,

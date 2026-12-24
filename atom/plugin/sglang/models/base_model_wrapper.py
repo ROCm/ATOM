@@ -68,10 +68,24 @@ class LogitsHeadAdapter:
 
 
 # That rule in the source of ``_compute_lm_head``: its first test, and the call.
-_CALLS_ADAPTERS = (
+_COMPUTE_LM_HEAD_NEEDLES = (
     '\n        if hasattr(lm_head, "set_lora") and hasattr(lm_head, "apply_lora"):\n',
     "\n            logits = lm_head(hidden_states)\n",
 )
+
+
+def _upstream_shape_error(logits_processor_cls: type) -> str | None:
+    """Why SGLang's source does not show the rule above, or None where it does."""
+    if not hasattr(logits_processor_cls, "_compute_lm_head"):
+        return "LogitsProcessor defines no _compute_lm_head"
+    missing = missing_source_needles(
+        logits_processor_cls._compute_lm_head, _COMPUTE_LM_HEAD_NEEDLES
+    )
+    if missing is None:
+        return "LogitsProcessor._compute_lm_head has no source"
+    if missing:
+        return f"LogitsProcessor._compute_lm_head no longer reads {missing}"
+    return None
 
 
 @functools.cache
@@ -81,16 +95,10 @@ def sglang_calls_adapters(logits_processor_cls: type) -> bool:
     An adapter that also has the head's ``weight`` must ask: under another rule SGLang
     would multiply that weight without an error. Without a ``weight`` it would fail.
     """
-    missing = missing_source_needles(
-        getattr(logits_processor_cls, "_compute_lm_head", None), _CALLS_ADAPTERS
-    )
-    if missing == []:
-        return True
-    logger.warning(
-        "SGLang keeps its own LM head projection: LogitsProcessor._compute_lm_head %s",
-        "has no source" if missing is None else f"no longer reads {missing}",
-    )
-    return False
+    reason = _upstream_shape_error(logits_processor_cls)
+    if reason is not None:
+        logger.warning("SGLang keeps its own LM head projection: %s", reason)
+    return reason is None
 
 
 class _ComputeLogitsHeadAdapter(LogitsHeadAdapter, nn.Module):
