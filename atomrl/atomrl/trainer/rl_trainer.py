@@ -2695,27 +2695,44 @@ class RLTrainer:
             return
         from atomrl.algorithms.greso import GRESOPrefilter
 
-        if (self.config.algorithm.name.lower() != "dapo" or not dapo.filter_groups.enable
-                or group_size < 2 or not self._dataset):
-            raise ValueError("GRESO requires DAPO filter_groups, a dataset and group size >= 2")
+        if (
+            self.config.algorithm.name.lower() != "dapo"
+            or not dapo.filter_groups.enable
+            or group_size < 2
+            or not self._dataset
+        ):
+            raise ValueError(
+                "GRESO requires DAPO filter_groups, a dataset and group size >= 2"
+            )
         self._prefilter = GRESOPrefilter(cfg, self.config.seed)
         saved = getattr(self, "_saved_greso", None)
         if saved is not None:
             if saved["dataset"] != self._greso_dataset():
-                raise ValueError("GRESO dataset or shuffle order changed since checkpoint")
+                raise ValueError(
+                    "GRESO dataset or shuffle order changed since checkpoint"
+                )
             self._prompt_cursor = saved["cursor"]
             self._prefilter.load_state_dict(saved["sampler"])
         elif self._resume_step:
-            logger.warning("No GRESO history in checkpoint; starting with empty history")
+            logger.warning(
+                "No GRESO history in checkpoint; starting with empty history"
+            )
 
     def _greso_dataset(self):
-        return (self.config.reward.dataset, len(self._dataset),
-                getattr(self._dataset, "_fingerprint", None), self._prompt_perm)
+        return (
+            self.config.reward.dataset,
+            len(self._dataset),
+            getattr(self._dataset, "_fingerprint", None),
+            self._prompt_perm,
+        )
 
     def _greso_state(self):
         with self._prefilter.lock:
-            return {"dataset": self._greso_dataset(), "cursor": self._prompt_cursor,
-                    "sampler": self._prefilter.state_dict()}
+            return {
+                "dataset": self._greso_dataset(),
+                "cursor": self._prompt_cursor,
+                "sampler": self._prefilter.state_dict(),
+            }
 
     def _select_greso(self, count):
         """Scan in dataset order. After 16 candidates per slot force progress."""

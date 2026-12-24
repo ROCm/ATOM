@@ -8,8 +8,11 @@ from threading import RLock
 
 class GRESOPrefilter:
     def __init__(self, config, seed: int):
-        if not (0 < config.p_e_min <= config.p_e_init <= 1
-                and 0 < config.p_e_step <= 1 and 0 <= config.target_zero_var_ratio <= 1):
+        if not (
+            0 < config.p_e_min <= config.p_e_init <= 1
+            and 0 < config.p_e_step <= 1
+            and 0 <= config.target_zero_var_ratio <= 1
+        ):
             raise ValueError("Invalid GRESO exploration parameters")
         self.config = config
         self.rng = random.Random(seed)
@@ -36,10 +39,12 @@ class GRESOPrefilter:
         values = list(accuracies)
         g, extra = divmod(len(values), len(sample_ids))
         if extra or g < 2 or any(x not in (0, 1) for x in values):
-            raise ValueError("GRESO requires complete binary accuracy groups of size >= 2")
+            raise ValueError(
+                "GRESO requires complete binary accuracy groups of size >= 2"
+            )
         with self.lock:
             for i, key in enumerate(sample_ids):
-                score = sum(values[i*g:(i+1)*g])
+                score = sum(values[i * g : (i + 1) * g])
                 z = self.history.get(key, 0)
                 self.stats["groups"] += 1
                 if score == g:
@@ -57,11 +62,16 @@ class GRESOPrefilter:
             s, self.stats = self.stats, Counter()
             cfg = self.config
             total = s["easy"] + s["hard"]
-            out = {"skipped_prompts": s["skip_easy"] + s["skip_hard"],
-                   "scanned_prompts": s["scanned"], "fallback_count": s["fallback"],
-                   "zero_var_ratio": total / max(1, s["groups"])}
+            out = {
+                "skipped_prompts": s["skip_easy"] + s["skip_hard"],
+                "scanned_prompts": s["scanned"],
+                "fallback_count": s["fallback"],
+                "zero_var_ratio": total / max(1, s["groups"]),
+            }
             for kind, p in self.prob.items():
-                out["skip_ratio_" + kind] = s["skip_" + kind] / max(1, s["seen_" + kind])
+                out["skip_ratio_" + kind] = s["skip_" + kind] / max(
+                    1, s["seen_" + kind]
+                )
                 out["p_e_" + kind] = p
                 # Equal shares of the overall budget, or a shared controller.
                 count = 2 * s[kind] if cfg.separate_easy_hard else total
@@ -73,8 +83,12 @@ class GRESOPrefilter:
 
     def state_dict(self):
         with self.lock:
-            return dict(history=self.history.copy(), prob=self.prob.copy(),
-                        rng=self.rng.getstate(), stats=dict(self.stats))
+            return {
+                "history": self.history.copy(),
+                "prob": self.prob.copy(),
+                "rng": self.rng.getstate(),
+                "stats": dict(self.stats),
+            }
 
     def load_state_dict(self, state):
         with self.lock:
