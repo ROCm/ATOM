@@ -131,6 +131,10 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
         """Whether this prefill can select a token bucket for its DP group."""
         return True
 
+    def recapture_block_reason(self) -> str | None:
+        """Return a reason if this builder's state cannot be recaptured in place."""
+        return None
+
     @abstractmethod
     def __init__(self, block_size: int) -> None:
         """Create the builder, remember some configuration and parameters."""

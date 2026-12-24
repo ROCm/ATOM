@@ -5340,7 +5340,7 @@ class ModelRunner:
         """True when a decode replays the model's token graph (`TokenGraph`,
         its eager regions running between segments) rather than a manual FULL
         whole-forward graph, which the runner then does not build."""
-        if self.enforce_eager:
+        if self._enforce_eager:
             return False
         mode = getattr(self.config.compilation_config, "cudagraph_mode", None)
         return (
@@ -5416,12 +5416,13 @@ class ModelRunner:
         if dp_size > 1:
             slope *= float(dp_size) ** 0.6
         free = torch.cuda.mem_get_info()[0]
-        for group in (get_tp_group(), get_dp_group(), get_pcp_group()):
-            # Simulated TP changes world_size but keeps the physical ranks.
+        self._recapture.voter.vote()
+        for group in (get_dp_group(), get_tp_group(), get_pcp_group()):
             if len(group.ranks) > 1:
-                free = group_min(free, group.cpu_group)
+                free = self._recapture.min_free_bytes(free, group.cpu_group)
         need = slope * running_tokens * 1.25 + (4 << 30)
-        if free < need:
+        skip = self._recapture.agree_skip_bucket(free < need)
+        if skip:
             if self.rank == 0:
                 logger.info(
                     "TR_HYBRID skip running_tokens=%d: free=%.1fGB < need=%.1fGB",

@@ -618,8 +618,8 @@ class DeepseekV4AttentionMetadataBuilder(CommonAttentionBuilder):
             and mode.uses_tr_hybrid()
         )
 
-    # The prefill builder also publishes compressor/indexer metadata. Its
-    # bank needs input, state, indexer and plan groups, but never
+    # The prefill builder also publishes compressor/indexer metadata. TBO
+    # rebuilds need their own input, state, indexer and plan groups, but never
     # the decode-only destination/attention buffers or sampling/input-id groups.
     mixed_prefill_groups = frozenset(
         (

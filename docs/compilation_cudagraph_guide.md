@@ -95,9 +95,12 @@ This is useful for prefill/decode disaggregated (P/D) setups where decode latenc
 
 ### FULL_AND_TR_HYBRID (value: (FULL, TR_HYBRID))
 
-A tuple mode that the native runner records exactly as `TR_HYBRID`
-(`ModelRunner._tr_hybrid_active` asks `uses_tr_hybrid()`): decode batches
-replay token graphs as well, and no full decode graph is captured.
+The native runner handles this mode the same way as `TR_HYBRID`. With
+DeepSeek-V4 mixed scheduling enabled, pure decode uses the FULL whole-forward
+request graphs and pure prefill runs eagerly. A DP group can replay a prefill
+token bucket when at least one rank has a native mixed batch and every rank
+can use the same recorded width. Other native TR_HYBRID configurations keep
+their existing decode token-graph path.
 
 ### Helper methods
 

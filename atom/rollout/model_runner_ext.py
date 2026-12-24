@@ -373,17 +373,14 @@ class RLHFModelRunner(
                 "launch with --no-decoder-swa-bounded-replay"
             )
         if (
-            self.config.enable_mixed_prefill_decode
-            and self.prefill_token_graphs()
+            self.prefill_token_graphs()
+            and self.config.enable_mixed_prefill_decode
             and not self._model_forward_accepts_capture_arg()
         ):
             raise ValueError(
                 "TorchSpec hidden-state export installs decoder-layer hooks, "
                 "which mixed token graph replay bypasses."
             )
-        from torchspec.config.mooncake_config import MooncakeConfig
-        from torchspec.transfer.mooncake.eagle_store import EagleMooncakeStore
-
         self._aux_layer_ids = set(aux_layer_ids)
         self._mooncake_store = self._build_hidden_state_store(mooncake_config)
         self._extract_mode = True

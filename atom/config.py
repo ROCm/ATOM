@@ -213,8 +213,9 @@ class CompilationConfig:
     decode instances in a P/D setup where prefill is not as important so we
     can save some memory.
 
-    FULL_AND_TR_HYBRID mode: the native runner records it as TR_HYBRID --
-    decode replays token graphs too, not a full graph (`_tr_hybrid_active`).
+    FULL_AND_TR_HYBRID follows TR_HYBRID. With native V4 mixed batching both
+    modes use token graphs only for mixed groups, eager forward for pure
+    prefill, and whole-forward request graphs for pure decode.
 
     Note that the cudagraph logic is generally orthogonal to the
     compilation logic: full cudagraphs and token graphs are recorded with and

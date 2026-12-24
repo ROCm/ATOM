@@ -249,6 +249,7 @@ def sync_dp_metadata(
     if dspark_on:
         max_seqlen_q_across_dp = int(sync[tbo_fields + 0].max())
 
+    phases = sync[2].tolist()
     return DPSyncResult(
         scheduled_tokens_per_dp_rank=scheduled_tokens_per_dp_rank,
         max_bs_across_dp=max_bs_across_dp,

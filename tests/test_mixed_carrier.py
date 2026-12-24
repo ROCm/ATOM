@@ -109,8 +109,9 @@ def test_lm_head_selects_prefill_ends_and_all_decode_tokens(monkeypatch, decode_
 
 @pytest.mark.parametrize("num_spec_step", [0, 1])
 @pytest.mark.parametrize("padding", [0, 5])
+@pytest.mark.parametrize("split", [False, True])
 def test_prepare_mixed_calls_both_halves_with_their_real_signatures(
-    monkeypatch, num_spec_step, padding
+    monkeypatch, num_spec_step, split, padding
 ):
     """Drives `prepare_mixed` with the two halves stubbed, each binding its
     arguments against the real method. A builder signature change that the
@@ -179,7 +180,7 @@ def test_prepare_mixed_calls_both_halves_with_their_real_signatures(
 
     scheduled = p_tokens + n_d
     running = scheduled + padding
-    merged, positions = builder.prepare_mixed(batch, n_p + n_d, running)
+    merged, positions = builder.prepare_mixed(batch, n_p + n_d, running, slices)
 
     pre = calls["prepare_prefill"]
     assert (pre["running_bs"], pre["running_tokens"]) == (n_p, p_tokens)
