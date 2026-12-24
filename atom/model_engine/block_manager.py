@@ -16,7 +16,6 @@ import numpy as np
 
 from atom.config import Config, DCPConfig
 from atom.distributed.kv_events import (
-    MEDIUM_CPU,
     MEDIUM_GPU,
     AllBlocksCleared,
     BlockRemoved,
@@ -99,8 +98,8 @@ def _make_block_stored(
     )
 
 
-def _make_block_removed(hashes: list[int]) -> BlockRemoved:
-    return BlockRemoved(block_hashes=hashes, medium=MEDIUM_GPU)
+def _make_block_removed(hashes: list[int], medium: str = MEDIUM_GPU) -> BlockRemoved:
+    return BlockRemoved(block_hashes=hashes, medium=medium)
 
 
 def _make_all_cleared() -> AllBlocksCleared:
@@ -1605,7 +1604,8 @@ class BlockManager:
         )
 
     def _fetch_shared_prefix(self, seq: Sequence) -> None:
-        """Have the pool bring in what other pools hold of `seq`'s prompt.
+        """Have the pool bring in `seq`'s prompt from the group's pools or the
+        store under them.
 
         Once per sequence and cache seed, before its first walk: the blocks
         arrive free and indexed, so the walk that follows hits them like any
@@ -1635,20 +1635,23 @@ class BlockManager:
             started = self.kv.fetch_async(seq.id, chain[local:], tokens_of)
             if started and self._events_enabled:
                 self._shared_fetches[seq.id] = (seq, local, chain)
-            self._record_store_misses(seq.cache_seed)
+            self._record_pool_removals(seq.cache_seed)
             return
         self.kv.fetch(chain[local:], tokens_of)
 
-    def _record_store_misses(self, cache_seed: int) -> None:
-        """Report what the last probe found in no pool of the share group and
-        not in the backing store under them: one BlockRemoved on the `CPU`
-        medium for the first such block. The store evicts on its own and tells
-        nobody outside its server, so a consumer that counted the block as
-        stored there learns here that it is gone. A media-seeded chain is not
-        reported: no consumer can name its blocks."""
-        misses = self.kv.take_fetch_misses()
-        if misses and self._event_log is not None and cache_seed == -1:
-            self._event_log.append(BlockRemoved(block_hashes=misses, medium=MEDIUM_CPU))
+    def _record_pool_removals(self, cache_seed: int) -> None:
+        """Publish what the pool found gone from a tier it does not evict
+        itself (`KVBlockPool.take_removals`): one BlockRemoved for each, on
+        the medium the pool names. Such a tier tells nobody what it drops, so
+        a consumer that counted a block there learns here that it is gone.
+        The pool's record is taken either way; nothing is published with
+        events off, or for a media-seeded chain: no consumer can name its
+        blocks from tokens."""
+        removals = self.kv.take_removals()
+        if self._event_log is None or cache_seed != -1:
+            return
+        for medium, hashes in removals:
+            self._event_log.append(_make_block_removed(hashes, medium))
 
     def poll_shared_fetches(self) -> None:
         """Index what finished background copies brought in, and report those

@@ -79,8 +79,8 @@ class TestSettings:
         fabric = {"transport": "fabric", "node_id": "a", "group": "v41"}
         with pytest.raises(ValueError, match="store='dram' is refused with transport"):
             UmbpPoolSettings.from_transfer_config(transfer(store="DRAM", **fabric))
-        # Unset, or the value that names no store: fabric stands.
-        for extra in ({}, {"store": ""}, {"store": "none"}):
+        # Unset or empty, no store is named: fabric stands.
+        for extra in ({}, {"store": ""}):
             settings = UmbpPoolSettings.from_transfer_config(
                 transfer(**fabric, **extra)
             )
@@ -163,14 +163,16 @@ class TestRouterReport:
         """The server's backing store is the connector's `store` setting: the
         report carries it only then, and nothing else is a store."""
         assert "store" not in kv_pool_report(config_with(transfer(group="g")))
-        unnamed = config_with(transfer(group="g", store="none"))
+        unnamed = config_with(transfer(group="g", store=""))
         assert "store" not in kv_pool_report(unnamed)
         report = kv_pool_report(config_with(transfer(group="g", store="DRAM")))
         assert report["store"] == "dram"
         settings = UmbpPoolSettings.from_transfer_config(transfer(store="dram"))
         assert settings.store == "dram"
-        with pytest.raises(ValueError, match="store"):
-            UmbpPoolSettings.from_transfer_config(transfer(store="ssd"))
+        # Any other value is refused, "none" too: empty is what names no store.
+        for unknown in ("ssd", "none"):
+            with pytest.raises(ValueError, match="store"):
+                UmbpPoolSettings.from_transfer_config(transfer(store=unknown))
 
     def test_reports_the_group_the_pools_derive(self):
         config = self.keyed(transfer())
@@ -359,8 +361,8 @@ class TestStoreMissesOnTheConnectorsPool:
         assert (missed.medium, missed.block_hashes) == ("CPU", [chain[5]])
         assert copied.block_hashes == chain[:5]
         # Taken off the pool the connector built, both through it and inside.
-        assert with_store.kv.take_fetch_misses() == []
-        assert with_store.kv.umbp.take_fetch_misses() == []
+        assert with_store.kv.take_removals() == []
+        assert with_store.kv.umbp.take_removals() == []
 
         self.copy_in(without, seq_factory(longer))
         (only,) = without._event_log
@@ -375,8 +377,8 @@ class TestStoreMissesOnTheConnectorsPool:
         for first_token in (0, 1000):
             seq = seq_factory(list(range(first_token, first_token + 20)))
             assert not quiet.shared_prefix_pending(seq)
-            assert quiet.kv.umbp.take_fetch_misses() == []
-        assert quiet.kv.take_fetch_misses() == []
+            assert quiet.kv.umbp.take_removals() == []
+        assert quiet.kv.take_removals() == []
         assert quiet._event_log is None
 
 
