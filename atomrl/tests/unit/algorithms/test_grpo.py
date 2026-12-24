@@ -89,3 +89,104 @@ def test_compute_loss_applies_rollout_importance_weights() -> None:
         loss,
         torch.tensor((-1.28 * 0.5 + 0.8 * 2.0) / 2),
     )
+
+
+def test_gspo_sequence_ratio_token_gradient_and_rollout_weights():
+    cfg = AtomRLConfig()
+    cfg.algorithm.loss_mode = "gspo"
+    cfg.algorithm.clip_ratio_low = 0.1
+    cfg.algorithm.clip_ratio_high = 0.25
+    # First sequence has geometric mean 1 despite both individual ratios
+    # being outside the clip range. The last two rows clip on opposite sides.
+    lp = (
+        torch.tensor([[2.0, 0.5, 8.0], [2.0, 5.0, 6.0], [0.5, 0.5, 0.5]])
+        .log()
+        .requires_grad_()
+    )
+    old = torch.zeros_like(lp, requires_grad=True)
+    batch = DataProto(
+        tensors={
+            "log_probs": lp,
+            "old_log_probs": old,
+            "advantages": torch.tensor([1.0, 1.0, -1.0]),
+            "response_mask": torch.tensor([[1, 1, 0], [1, 0, 0], [1, 1, 1]]),
+            "rollout_is_weights": torch.tensor(
+                [[0.5, 1.5, 1.0], [1.0, 1.0, 1.0], [1.0, 1.0, 1.0]]
+            ),
+        },
+        meta={"dp_size": 2, "global_batch_size": 8, "batch_num_tokens": 99},
+    )
+    loss, metrics = GRPOAlgorithm(cfg).compute_loss(batch)
+    torch.testing.assert_close(loss, torch.tensor((-1 - 1.25 + 0.9) / 4))
+    loss.backward()
+    torch.testing.assert_close(
+        lp.grad,
+        torch.tensor([[-0.0625, -0.1875, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]),
+    )
+    assert old.grad is None
+    assert abs(metrics["actor/pg_clipfrac"] - 4 / 6) < 1e-6
+    assert (
+        abs(metrics["actor/ppo_kl"] - 2 * torch.log(torch.tensor(2.0)).item() / 6)
+        < 1e-6
+    )
+    assert metrics["actor/pg_clipfrac_lower"] == 0
+
+
+def test_gspo_empty_mask_and_log_ratio_cap():
+    from atomrl.algorithms.loss_functions import gspo_loss
+
+    lp = torch.full((2, 3), 100.0, requires_grad=True)
+    mask = torch.tensor([[0, 0, 0], [1, 1, 0]])
+    loss, _ = gspo_loss(lp, torch.zeros_like(lp), -torch.ones_like(lp), 0.2, mask=mask)
+    torch.testing.assert_close(loss, torch.tensor(10.0).exp())
+    loss.backward()
+    torch.testing.assert_close(lp.grad, torch.zeros_like(lp))
+
+
+def test_gspo_worker_and_megatron_paths():
+    from atomrl.engine.training.megatron_base_engine import MegatronBaseEngine
+    from atomrl.engine.training.megatron_engine import MegatronEngine
+    from atomrl.workers.actor_worker import AtomActorWorker
+
+    cfg = {"loss_mode": "gspo", "clip_ratio": 0.2}
+    lp = torch.tensor([[2.0, 0.5, 4.0]]).log().requires_grad_()
+    data = {
+        "old_log_probs": torch.zeros_like(lp),
+        "advantages": torch.ones_like(lp),
+        "response_mask": torch.tensor([[1.0, 1.0, 0.0]]),
+        "rollout_is_weights": torch.tensor([[0.5, 1.5, 1.0]]),
+    }
+    worker = object.__new__(AtomActorWorker)
+    worker._engine = None
+    worker._pol_meta = {"algorithm": "grpo", "algo_config": cfg, "global_batch_size": 2}
+    actor, _ = worker._policy_loss_fn({"log_probs": lp}, data)
+    native, _ = object.__new__(MegatronBaseEngine)._row_policy_loss(
+        data,
+        r=0,
+        start=0,
+        token_lp=lp,
+        algo_name="grpo",
+        cfg_fn=cfg.get,
+        bnt=9,
+        dp=1,
+        loss_agg_mode="token-mean",
+        global_batch_size=2,
+    )
+    legacy = MegatronEngine._row_policy_loss(
+        "grpo",
+        cfg.get,
+        lp,
+        data["old_log_probs"],
+        data["advantages"],
+        mask=data["response_mask"],
+        rollout_is_weights=data["rollout_is_weights"],
+        ref_lp=None,
+        batch_num_tokens=9,
+        dp_size=1,
+        loss_agg_mode="token-mean",
+        global_batch_size=2,
+    )
+    for loss in (actor, native, legacy):
+        torch.testing.assert_close(loss, torch.tensor(-0.5))
+        (grad,) = torch.autograd.grad(loss, lp)
+        torch.testing.assert_close(grad, torch.tensor([[-0.125, -0.375, 0.0]]))
