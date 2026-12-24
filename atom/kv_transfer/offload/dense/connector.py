@@ -258,7 +258,8 @@ class DenseOffloadConnector(OffloadWorkerMixin, KVConnectorBase):
         which a stage takes in dispatch order).
 
         None on a HIP error: the step's saves are rejected here, and each load
-        still goes out and fails at its wait, so both report a terminal.
+        that waits on the event still goes out and fails at its wait, so both
+        report a terminal. Loads that do not (`_fences_kv_loads`) are unaffected.
         """
         try:
             event = record_save_fence()
@@ -266,7 +267,7 @@ class DenseOffloadConnector(OffloadWorkerMixin, KVConnectorBase):
             if not getattr(self, "_step_fence_failure_logged", False):
                 logger.exception(
                     "LMCache offload: step fence creation failed; the step's "
-                    "loads and saves fail"
+                    "saves fail, and so do its loads that wait on it"
                 )
                 self._step_fence_failure_logged = True
             return None
