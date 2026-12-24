@@ -1213,6 +1213,9 @@ class PagedStateCheckpointCoordinator:
         # Boundaries whose forward is in the batch being built, held back from
         # that batch's drain; see `checkpoint_when_scheduled`.
         self._staged: dict[tuple[int, int], tuple[Sequence, int, int, int]] = {}
+        # Boundaries the batch being built reaches, copied right after its
+        # forward (`checkpoint_after_forward`).
+        self._after_forward: dict[tuple[int, int], tuple[Sequence, int]] = {}
         self._store_ops: list[CheckpointStoreOp] = []
         # External loads write temporary PAGE images before a runner gathers
         # them into an Active Slot. Owners include a transfer generation, so a
@@ -1433,6 +1436,37 @@ class PagedStateCheckpointCoordinator:
             self._staged[(id(seq), h)] = (seq, h, -1, seq.num_forwards + 1)
             self._note_queued(seq, h, boundary_blocks)
 
+    def checkpoint_after_forward(self, seq: Sequence, h: int) -> None:
+        """File a boundary the batch being built reaches, to be copied right
+        after that batch's forward, on its stream (`take_post_forward_ops`).
+
+        Neither the next batch's drain (`checkpoint`, `checkpoint_when_scheduled`)
+        nor retire can carry it when nothing may be scheduled after this batch
+        before the slot is released: a P/D producer whose last prefill ends the
+        request, the decode pulling its KV while the producer has no other work."""
+        if self.applies(seq) and seq.state_slot >= 0:
+            self._after_forward[(id(seq), h)] = (seq, h)
+
+    def take_post_forward_ops(self) -> tuple[CheckpointStoreOp, ...]:
+        """The batch being built's post-forward stores; units reserved now,
+        published by the drain after it (`complete_previous_batch`)."""
+        filed, self._after_forward = self._after_forward, {}
+        ops = []
+        for seq, h in filed.values():
+            if seq.state_slot < 0:
+                continue
+            if self.store.contains_or_pending(h):
+                self._stored_by.setdefault(id(seq), []).append(h)
+                continue
+            op = self.store.begin_store(h, seq.state_slot)
+            if op is None:
+                self.checkpoints_dropped += 1
+                continue
+            ops.append(op)
+            self.checkpoints_kept += 1
+            self._stored_by.setdefault(id(seq), []).append(h)
+        return tuple(ops)
+
     def _supersede(self, seq_id: int) -> None:
         """Drop this seq's earlier pending boundaries; the slot has moved on.
 
@@ -1452,7 +1486,7 @@ class PagedStateCheckpointCoordinator:
         that is about to go back on the free list, so all of them die with it.
         """
         seq_id = id(seq)
-        for filed in (self._pending, self._staged):
+        for filed in (self._pending, self._staged, self._after_forward):
             for key in [k for k in filed if k[0] == seq_id]:
                 del filed[key]
         self.store.cancel_queued_restore(seq.state_slot)
