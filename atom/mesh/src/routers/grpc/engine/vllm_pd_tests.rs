@@ -1176,6 +1176,64 @@ async fn pull_after_prefill_never_sends_decode_after_prefill_failed() {
     assert_eq!((d.request_count(), d.abort_count()), (0, 0));
 }
 
+/// With `pull_after_prefill`, D's request counts as unsent from the start, while the
+/// router is still connecting to D, and stops counting once the request fails there.
+#[tokio::test]
+async fn pull_after_prefill_counts_decode_unsent_while_connecting() {
+    let p = spawn_mock(Behavior::Prefill {
+        delay_ms: 0,
+        finish_reason: "length",
+    })
+    .await;
+    // A listener that never accepts, its one-slot backlog filled: a further
+    // connect hangs (its SYN is dropped) until the listener closes.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = socket.listen(0).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut fillers = Vec::new();
+    for _ in 0..2 {
+        if let Ok(Ok(stream)) = tokio::time::timeout(
+            Duration::from_millis(200),
+            tokio::net::TcpStream::connect(addr),
+        )
+        .await
+        {
+            fillers.push(stream);
+        }
+    }
+    let bport = spawn_bootstrap(&[(0, "eng-p")]).await;
+    let pw = prefill_worker(&p, bport);
+    let dw = grpc_worker(&format!("grpc://{addr}"), WorkerType::Decode);
+    let engine = engine_pulling_after_prefill(std::slice::from_ref(&pw)).await;
+
+    let plan = pair(&pw, &dw);
+    let run = tokio::spawn(async move {
+        let ctx = DispatchContext {
+            tokenizer: &MockTokenizer::new(),
+            headers: None,
+        };
+        let mut payload = payload(true);
+        let loads = PlanLoads::reserve(&plan, None).with_decode_kv_tokens(4);
+        engine
+            .dispatch(&plan, loads, &mut payload, ctx)
+            .await
+            .map(|_| ())
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!run.is_finished(), "the connect to D did not hang");
+    assert_eq!((dw.load(), dw.kv_tokens(), dw.unsent()), (1, 4, (1, 4)));
+    assert_eq!(p.request_count(), 0);
+
+    drop((listener, fillers));
+    let outcome = tokio::time::timeout(Duration::from_secs(15), run)
+        .await
+        .expect("the connect to D never ended")
+        .unwrap();
+    assert!(outcome.is_err());
+    assert_eq!((dw.load(), dw.kv_tokens(), dw.unsent()), (0, 0, (0, 0)));
+}
+
 /// With `pull_after_prefill`, D's load counts its request, with the prompt's KV, as unsent
 /// while P runs (`dp_session`'s sent room), and as sent once D's leg is; without it,
 /// never as unsent.

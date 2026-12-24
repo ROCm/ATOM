@@ -378,6 +378,14 @@ pub(crate) async fn dispatch_vllm_mooncake(
             ))
         })?;
     let pair = downcast(&ctx).map_err(|e| EngineError::Prefill(e.to_string()))?;
+    // Pulling after prefill, D's engine has none of the request until its leg is
+    // sent (`dp_session`'s sent room): from before the first await, connections
+    // included.
+    if adapter.pull_after_prefill {
+        if let Some(load) = decode_load.as_deref_mut() {
+            load.mark_unsent();
+        }
+    }
     let prefill_client = vllm_client(prefill, "prefill").await?;
     let decode_client = vllm_client(decode, "decode").await?;
 
@@ -405,10 +413,6 @@ pub(crate) async fn dispatch_vllm_mooncake(
     );
     if adapter.pull_after_prefill {
         prefill_task.abort_on_drop = true;
-        // D's engine has none of the request until its leg is sent (`dp_session`'s sent room).
-        if let Some(load) = decode_load.as_deref_mut() {
-            load.mark_unsent();
-        }
         // Decode reserves KV for the whole prompt once it has the request.
         if let Err(error) = std::future::poll_fn(|cx| prefill_task.poll_outcome(cx)).await {
             warn!(
