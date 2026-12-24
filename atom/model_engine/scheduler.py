@@ -1582,35 +1582,30 @@ class Scheduler:
 
     def _finish_rejected_waiting_requests(self) -> None:
         """Finish, at the start of a tick and before anything probes the
-        queue, the waiting requests admission would reject that may hold
-        blocks: aborted ones, and one that holds the blocks it resumes with
-        but can no longer be scheduled (`_unschedulable_reason`). Only
-        finishing them frees those blocks, which a probe cannot. A load in
-        flight was schedulable when it was admitted, and its tokens have not
-        changed since; admission rejects any other request where it reaches
-        it."""
-        aborted = SequenceStatus.ABORTED
-        rejected = []
-        # A cheap pass first: most waiting requests hold no blocks.
-        for seq in [s for s in self.waiting if s.block_table or s.status is aborted]:
-            if seq.status is aborted:
-                rejected.append((seq, "aborted"))
-            elif (
-                seq.block_table
-                and seq.status != SequenceStatus.WAITING_FOR_REMOTE_KVS
-                and not self._held_back(seq)
-                and (reason := self._unschedulable_reason(seq)) is not None
-            ):
-                rejected.append((seq, f"unschedulable: {reason}"))
-        if not rejected:
+        queue, the aborted head and the waiting requests the connector marked
+        aborted in place (`take_aborted_waiting`): only finishing them frees
+        the blocks they may hold, which a probe cannot. `abort_request`
+        finishes the others when the abort arrives. A request that holds
+        blocks while it waits was schedulable when it was admitted, and its
+        token count has not changed since (a preemption frees its blocks)."""
+        while self.waiting and self.waiting[0].status == SequenceStatus.ABORTED:
+            self._finish_rejected_waiting(self.waiting.popleft())
+        take = getattr(self.kv_connector, "take_aborted_waiting", None)
+        aborted = take and {
+            id(seq) for seq in take() if seq.status == SequenceStatus.ABORTED
+        }
+        if not aborted:
             return
-        # One pass keeps the rest in order, however many are rejected.
-        rejected_seqs = {id(seq) for seq, _ in rejected}
-        kept = [seq for seq in self.waiting if id(seq) not in rejected_seqs]
+        # One pass keeps the rest in order, however many are aborted.
+        kept, gone = [], []
+        for seq in self.waiting:
+            (gone if id(seq) in aborted else kept).append(seq)
+        if not gone:
+            return
         self.waiting.clear()
         self.waiting.extend(kept)
-        for seq, reason in rejected:
-            self._finish_rejected_waiting(seq, reason=reason)
+        for seq in gone:
+            self._finish_rejected_waiting(seq)
 
     def _is_admittable_prefill(self, seq: Sequence) -> bool:
         """Whether `seq` is prefill work admission can take this tick: the one

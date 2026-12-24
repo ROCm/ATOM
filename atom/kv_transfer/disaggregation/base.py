@@ -243,6 +243,11 @@ class KVConnectorSchedulerBase(ABC):
         """Whether the scheduler may allocate this request and start prefill."""
         return True
 
+    def take_aborted_waiting(self) -> list[Any]:
+        """The requests this connector marked aborted in place since the last
+        call; the scheduler finishes those still waiting at its tick's start."""
+        return []
+
     def drop_cached_kv(self) -> bool:
         """Forget KV computed with weights that are about to change.
 

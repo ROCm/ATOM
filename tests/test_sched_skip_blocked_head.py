@@ -11,6 +11,13 @@ from types import SimpleNamespace
 import pytest
 from conftest import MockConfig
 from test_mixed_budget_consistency import _decode
+from test_state_checkpoint import (
+    BLOCK,
+    DEFAULT_STATE_RUNTIME,
+    MIN_FORK,
+    PAGED_COPY_RUNTIME,
+    ckpt_config,
+)
 
 from atom.kv_transfer.disaggregation import blocked_head_walk
 from atom.kv_transfer.disaggregation.blocked_head_walk import BlockedHeadWalk
@@ -29,6 +36,21 @@ def _cache_prefix(bm, seq):
     if hit >= 0 and bm.allocate(seq, hit):
         bm.hash_blocks(seq, seq.num_tokens)
         bm.deallocate(seq)
+
+
+def _leave_checkpoints(bm, prompt):
+    """Prefill `prompt` a block at a time and free it, leaving a state
+    checkpoint at each boundary the runtime keeps one for."""
+    seq = Sequence(list(prompt), BLOCK, has_per_req_cache=True)
+    assert bm.allocate(seq, bm.can_allocate(seq))
+    for start in range(0, len(prompt), BLOCK):
+        bm.take_state_maintenance_ops()
+        seq.num_forwards += 1
+        bm.hash_blocks(seq, BLOCK, start_tokens=start)
+        seq.num_cached_tokens = start + BLOCK
+        bm.take_state_maintenance_ops()
+        bm.complete_previous_state_batch()
+    bm.deallocate(seq)
 
 
 def _producer(monkeypatch, sched, on):
@@ -611,9 +633,10 @@ def test_the_probes_and_the_estimate_take_what_phase_2_admits(monkeypatch, trial
     (walking past blocked heads) or not, beside decodes holding seats:
     requests that fit, heads short of KV, parked loads in flight, early loads
     still loading, requests waiting on a shared prefix, requests the
-    connector is not ready for, whole prompts, tier resumes that own their
-    blocks, and aborted or unschedulable requests holding blocks (finished at
-    the tick's start, which frees them). The local probe, the head probe and
+    connector is not ready for, whole prompts (half of them within 4 tokens of
+    the budget), tier resumes that own their
+    blocks, and requests aborted while they held blocks (finished when the
+    abort arrives, which frees them). The local probe, the head probe and
     the DP cost estimate each take exactly what Phase 2 then admits, row for
     row (`_admission_decision`)."""
     import random
@@ -640,10 +663,8 @@ def test_the_probes_and_the_estimate_take_what_phase_2_admits(monkeypatch, trial
     for seed in range(rng.choice([0, 0, 2])):
         _decode(sched, seed + 1)
     short, loading, sharing, unready = set(), set(), set(), set()
-    whole, tier, rejected = set(), set(), set()
-    kinds = rng.choices(
-        "bslepuwtar", [2, 8, 1, 1, 1, 1, 1, 1, 1, 1], k=rng.randint(1, 20)
-    )
+    whole, tier = set(), set()
+    kinds = rng.choices("bslepuwta", [2, 8, 1, 1, 1, 1, 4, 1, 1], k=rng.randint(1, 20))
     for kind in kinds:
         if kind in "le":
             seq = _seq(8)
@@ -653,23 +674,25 @@ def test_the_probes_and_the_estimate_take_what_phase_2_admits(monkeypatch, trial
                 sched._early_load.entries[seq.id] = (seq, 0.0)
                 loading.add(seq.id)
             continue
-        seq = _seq(rng.randint(1, max_prompt))
+        size = rng.randint(1, max_prompt)
+        if kind == "w" and rng.random() < 0.5:
+            size = min(8192, rng.randint(budget - 4, budget + 4))
+        seq = _seq(size)
         sched.add(seq)
-        if kind in "tar":
-            # It holds blocks: a tier resume owns them, and an aborted or
-            # unschedulable request still holds those it parked with.
+        if kind in "ta":
+            # It holds blocks: a tier resume owns them, and an aborted
+            # request held those it parked with. Only a request admission
+            # could schedule holds blocks.
             hit = sched.block_manager.can_allocate(seq)
-            if hit < 0:
+            if hit < 0 or sched._unschedulable_reason(seq) is not None:
                 continue
             assert sched.block_manager.allocate(seq, hit)
             if kind == "t":
                 seq.offload_loaded = True
                 seq.num_cached_tokens = rng.randrange(0, seq.num_tokens + 1, 4)
                 tier.add(seq.id)
-            elif kind == "a":
-                seq.status = SequenceStatus.ABORTED
             else:
-                rejected.add(seq.id)
+                assert sched.abort_request(seq.id)
             continue
         {"b": short, "p": sharing, "u": unready, "w": whole, "s": set()}[kind].add(
             seq.id
@@ -689,13 +712,6 @@ def test_the_probes_and_the_estimate_take_what_phase_2_admits(monkeypatch, trial
     monkeypatch.setattr(sched, "_held_at_admission_gate", lambda seq: seq.id in unready)
     monkeypatch.setattr(sched, "_requires_atomic_prefill", lambda seq: seq.id in whole)
     monkeypatch.setattr(sched, "_is_offload_prefill_resume", lambda seq: seq.id in tier)
-    unschedulable_reason = sched._unschedulable_reason
-    monkeypatch.setattr(
-        sched,
-        "_unschedulable_reason",
-        lambda seq: "rejected" if seq.id in rejected else unschedulable_reason(seq),
-    )
-    sched._finish_rejected_waiting_requests()  # as a tick does before its probes
     limits = sched._unreserved_prefill_limits  # Phase 2's, with mixed off
     cost = sched._estimate_prefill_chunk_cost(limits)
     prefillable, pending, fresh, _ = sched._probe_local_prefill_work(limits)
@@ -709,6 +725,60 @@ def test_the_probes_and_the_estimate_take_what_phase_2_admits(monkeypatch, trial
             (seqs[req_id].num_cached_tokens, int(n))
             for req_id, n in zip(batch.req_ids, batch.num_scheduled_tokens)
             if req_id in waiting
+        ]
+    assert cost == pytest.approx(sum(sched._chunk_cost(*row) for row in rows))
+    assert (pending, fresh) == (sum(n for _, n in rows), len(rows))
+    assert head is prefillable is bool(rows)
+
+
+@pytest.mark.parametrize("trial", range(200))
+@pytest.mark.parametrize("runtime", ["fork", "page"])
+def test_the_probes_take_what_phase_2_admits_with_per_request_state(runtime, trial):
+    """Generated queues of requests that each take a state slot, under fork or
+    PAGE state checkpoints. Half of the trials bind on slots and blocks, with
+    nothing cached; the others leave checkpoints along two prompts, which the
+    queued requests resume from, in a pool with room for both. (A checkpoint
+    that a request ahead pins or evicts in a full pool is not walked.) The local
+    probe, the head probe and the DP cost estimate each take exactly what
+    Phase 2 then admits."""
+    import random
+
+    rng = random.Random(trial)
+    cached = rng.random() < 0.5
+    sched = Scheduler(
+        ckpt_config(
+            pool_entries={"state": 32 if cached else rng.choice([1, 2, 3, 5])},
+            num_kvcache_blocks=400 if cached else rng.choice([20, 30, 45]),
+            max_num_seqs=8,
+            max_num_batched_tokens=rng.choice([32, 50, 64, 256]),
+            enable_chunked_prefill=rng.random() < 0.7,
+        ),
+        state_runtime=(
+            DEFAULT_STATE_RUNTIME if runtime == "fork" else PAGED_COPY_RUNTIME
+        ),
+    )
+    prompts = [
+        [1000 * k + i for i in range(BLOCK * rng.randint(2, 12))] for k in (1, 2)
+    ]
+    if cached:
+        for prompt in prompts:
+            _leave_checkpoints(sched.block_manager, prompt)
+    for i in range(rng.randint(1, 10)):
+        own = [20000 + 100 * i + j for j in range(rng.randint(MIN_FORK, 40))]
+        sched.add(
+            Sequence(rng.choice([*prompts, []]) + own, BLOCK, has_per_req_cache=True)
+        )
+    limits = sched._unreserved_prefill_limits
+    cost = sched._estimate_prefill_chunk_cost(limits)
+    prefillable, pending, fresh, _ = sched._probe_local_prefill_work(limits)
+    head = sched._can_admit_head_prefill(limits)
+    out = sched.schedule()
+    rows = []
+    if out is not None:
+        batch, seqs = out
+        rows = [
+            (seqs[req_id].num_cached_tokens, int(n))
+            for req_id, n in zip(batch.req_ids, batch.num_scheduled_tokens)
         ]
     assert cost == pytest.approx(sum(sched._chunk_cost(*row) for row in rows))
     assert (pending, fresh) == (sum(n for _, n in rows), len(rows))
@@ -812,13 +882,11 @@ def test_the_admission_gate_is_the_connectors_answer():
     assert not sched._held_at_admission_gate(_seq(4))
 
 
-@pytest.mark.parametrize("why", ["aborted", "unschedulable"])
 @pytest.mark.parametrize("chunked", [False, True])
-def test_the_probes_see_the_blocks_a_rejected_request_frees(monkeypatch, why, chunked):
-    """A waiting request admission rejects (its client left, or it can no
-    longer be scheduled) while it holds blocks is finished at the tick's
-    start, so the probes size the 4000-token prompt behind it against the
-    freed pool, as Phase 2 admits it."""
+def test_the_probes_see_the_blocks_an_aborted_head_frees(chunked):
+    """A waiting head aborted in place while it holds blocks is finished at
+    the tick's start, so the probes size the 4000-token prompt behind it
+    against the freed pool, as Phase 2 admits it."""
     sched = Scheduler(
         MockConfig(
             num_kvcache_blocks=1750,  # 7000 tokens of 4-token blocks
@@ -831,15 +899,7 @@ def test_the_probes_see_the_blocks_a_rejected_request_frees(monkeypatch, why, ch
     sched.add(held)
     assert sched.block_manager.allocate(held)
     sched.add(prompt)
-    if why == "aborted":
-        held.status = SequenceStatus.ABORTED
-    else:
-        reason = sched._unschedulable_reason
-        monkeypatch.setattr(
-            sched,
-            "_unschedulable_reason",
-            lambda seq: "too long" if seq is held else reason(seq),
-        )
+    held.status = SequenceStatus.ABORTED
     sched._finish_rejected_waiting_requests()
     limits = sched._unreserved_prefill_limits
     assert sched._can_admit_head_prefill(limits)
@@ -908,18 +968,24 @@ def test_the_probes_charge_a_shared_cached_prefix_once():
     assert _scheduled_ids(sched) == {a.id, b.id}
 
 
-def test_the_tick_start_finishes_rejected_requests_and_keeps_the_order():
-    """Rejected requests interleaved with others: the tick's start finishes
-    every one and leaves the rest in arrival order."""
+def test_the_tick_start_finishes_requests_aborted_in_place_and_keeps_the_order():
+    """Requests the connector aborted in place, interleaved with others: the
+    tick's start finishes every one it reports (`take_aborted_waiting`) and
+    leaves the rest in arrival order; with none reported it scans nothing."""
     sched = Scheduler(MockConfig(num_kvcache_blocks=400, max_model_len=4096))
     seqs = [_seq(4) for _ in range(9)]
     for seq in seqs:
         sched.add(seq)
-    for seq in seqs[::3]:
+    for seq in seqs[1::3]:
         seq.status = SequenceStatus.ABORTED
+    reported = []
+    sched.kv_connector = SimpleNamespace(take_aborted_waiting=lambda: reported)
     sched._finish_rejected_waiting_requests()
-    assert list(sched.waiting) == [s for i, s in enumerate(seqs) if i % 3]
-    assert all(s.status == SequenceStatus.FINISHED for s in seqs[::3])
+    assert list(sched.waiting) == seqs  # not reported: kept for Phase 2
+    reported.extend(seqs[1::3])
+    sched._finish_rejected_waiting_requests()
+    assert list(sched.waiting) == [s for i, s in enumerate(seqs) if i % 3 != 1]
+    assert all(s.status == SequenceStatus.FINISHED for s in seqs[1::3])
 
 
 def _probes_match_phase_2(sched):

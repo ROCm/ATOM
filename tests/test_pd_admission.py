@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 from aiter_stub import stubbed_aiter
 from conftest import MockConfig
+from test_mixed_budget_consistency import _decode
 
 from atom.kv_transfer.disaggregation.blocked_head_walk import BlockedHeadWalk
 from atom.kv_transfer.disaggregation.chunked_prefill import PrefillHandoff
@@ -1412,11 +1413,13 @@ def test_a_held_tick_walks_past_at_most_the_bypass_bound_of_local_prefills(
 @pytest.mark.parametrize("trial", range(100))
 def test_the_probes_take_what_phase_2_admits_on_a_decode(build, seq_factory, trial):
     """Generated queues on a P/D decode: receives (parked for their load, no
-    prefill rows), local prefills, decode legs whose media stayed on the
+    prefill rows; some of a source with fewer blocks than their hit, which
+    write part of it into private blocks), local prefills, decode legs whose media stayed on the
     prefill side (finished, not prefilled) and receives whose client left
-    while they held blocks (finished at the tick's start, which frees them),
-    in a pool tight enough that a parked receive's blocks bind, with prefix
-    caching on or off (a shared prefix cached and free, or held) and a draft
+    while they held blocks (finished when the abort arrives, which frees them),
+    beside running decodes that hold none, some or all of the seats, under
+    budgets on and off the 16-token grid, in a pool tight enough that a parked
+    receive's blocks bind, with prefix caching on or off (a shared prefix cached and free, or held) and a draft
     lookahead or none.
     The local probe, the head probe and the DP cost estimate each take exactly
     the prefill rows Phase 2 then admits (`_admission_decision`)."""
@@ -1426,7 +1429,7 @@ def test_the_probes_take_what_phase_2_admits_on_a_decode(build, seq_factory, tri
     sched, request = build(
         options={"enabled": False},
         max_num_seqs=rng.choice([2, 4, 64]),
-        max_num_batched_tokens=rng.choice([16, 64, 256]),
+        max_num_batched_tokens=rng.choice([16, 21, 50, 64, 100, 256]),
         num_kvcache_blocks=rng.choice([17, 64]),
         prefix=rng.random() < 0.5,
         speculative_config=rng.choice(
@@ -1434,6 +1437,8 @@ def test_the_probes_take_what_phase_2_admits_on_a_decode(build, seq_factory, tri
         ),
     )
     bm = sched.block_manager
+    for seed in range(rng.choice([0, 0, 1, 2, 4])):
+        _decode(sched, 1000 + 10 * seed)
     if bm.enable_prefix_caching:
         # Requests share leading tokens: a cached-free prefix, and one another
         # request holds (a receive's hit then takes private blocks).
@@ -1448,6 +1453,9 @@ def test_the_probes_take_what_phase_2_admits_on_a_decode(build, seq_factory, tri
             seq = seq_factory(list(range(rng.randint(1, 60))))
         else:
             seq = request(rng.randint(1, 40))
+            source = seq.kv_transfer_params["remote_block_ids"]
+            if rng.random() < 0.5:
+                del source[rng.randint(1, len(source)) :]
         if kind == "m":
             seq.kv_transfer_params["do_remote_prefill"] = False
             seq.media_on_prefill_instance = True
@@ -1455,8 +1463,7 @@ def test_the_probes_take_what_phase_2_admits_on_a_decode(build, seq_factory, tri
         hit = bm.can_allocate(seq)
         if kind == "a" and hit >= 0:
             assert bm.allocate(seq, hit)
-            seq.status = SequenceStatus.ABORTED
-    sched._finish_rejected_waiting_requests()  # as a tick does before its probes
+            assert sched.abort_request(seq.id)
     limits = sched._unreserved_prefill_limits  # Phase 2's, with mixed off
     cost = sched._estimate_prefill_chunk_cost(limits)
     prefillable, pending, fresh, _ = sched._probe_local_prefill_work(limits)
@@ -1556,3 +1563,65 @@ def test_the_probes_leave_a_receives_lookahead_to_its_first_decode(
     assert cost == pytest.approx(sum(sched._chunk_cost(*row) for row in rows))
     assert (pending, fresh) == (sum(n for _, n in rows), len(rows))
     assert head is prefillable is bool(rows)
+
+
+def _probe_rows(sched):
+    """`(rows, requests)` the local probe counts for this tick."""
+    _prefillable, rows, requests, _stopped = sched._probe_local_prefill_work(
+        sched._unreserved_prefill_limits
+    )
+    return rows, requests
+
+
+def test_a_receive_waits_for_a_seat_beside_the_parked_ones(build, seq_factory):
+    """A receive takes a parked seat until its load lands: with one decode
+    running and one receive parked of two seats, Phase 2 stops at the next
+    receive and allocates nothing for it."""
+    sched, request = build(options={"enabled": False}, max_num_seqs=2)
+    _decode(sched, 1)
+    parked, waiting = request(), request()
+    sched.add(parked)
+    sched.add(waiting)
+    sched.schedule()
+    assert parked.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    assert waiting.status == SequenceStatus.WAITING and not waiting.block_table
+    assert sched._num_parked_remote_kv == 1
+
+
+def test_the_probes_give_a_landed_receive_its_seat(build, seq_factory):
+    """A receive that has landed goes to its first decode and takes a running
+    seat, the last one here: neither the probes nor Phase 2 admits the local
+    prefill behind it."""
+    sched, request = build(options={"enabled": False}, max_num_seqs=2)
+    _decode(sched, 1)
+    landed = request()
+    sched.add(landed)
+    sched.schedule()
+    sched._update_from_kv_xfer_finished(receive_success(landed))
+    local = seq_factory(list(range(100, 108)))
+    sched.add(local)
+    assert _probe_rows(sched) == (0, 0)
+    assert not sched._can_admit_head_prefill(sched._unreserved_prefill_limits)
+    batch, _ = sched.schedule()
+    assert landed.status == SequenceStatus.RUNNING
+    assert local.status == SequenceStatus.WAITING
+    assert batch.total_seqs_num_prefill == 0
+
+
+def test_the_probes_free_the_parked_seat_of_a_landed_receive(build, seq_factory):
+    """A landed receive gives its parked seat up for the running one, so of
+    two seats one is left for the next receive, and the local prefill behind
+    it runs in the other running one: counting the landed one twice would stop
+    at the receive."""
+    sched, request = build(options={"enabled": False}, max_num_seqs=2)
+    landed = request()
+    sched.add(landed)
+    sched.schedule()
+    sched._update_from_kv_xfer_finished(receive_success(landed))
+    receive, local = request(), seq_factory(list(range(100, 108)))
+    sched.add(receive)
+    sched.add(local)
+    assert _probe_rows(sched) == (8, 1)
+    batch, _ = sched.schedule()
+    assert receive.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    assert list(batch.req_ids)[: batch.total_seqs_num_prefill] == [local.id]

@@ -1029,6 +1029,14 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
     def admission_ready(self, seq: Any) -> bool:
         return all(connector.admission_ready(seq) for connector in self._connectors)
 
+    def take_aborted_waiting(self) -> list[Any]:
+        return [
+            seq
+            for connector in self._connectors
+            if (take := getattr(connector, "take_aborted_waiting", None))
+            for seq in take()
+        ]
+
     def abort_send(self, seq: Any) -> None:
         for connector in self._connectors:
             connector.abort_send(seq)
