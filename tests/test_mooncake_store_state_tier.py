@@ -18,7 +18,6 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
-from load_fence_support import PendingForward
 from test_mooncake_store_offload import (  # noqa: F401  # fixtures
     BLOCK,
     CHUNK,
@@ -36,6 +35,7 @@ from test_mooncake_store_offload import (  # noqa: F401  # fixtures
     aiter_arch,
     cluster,
 )
+from test_offload_load_fence import PendingForward
 from wait_helpers import WAIT_S, wait_until
 
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory

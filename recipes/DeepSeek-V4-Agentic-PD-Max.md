@@ -529,7 +529,7 @@ to this native-state MP configuration.
 Both default to values this workload cannot live with, and neither is set by the
 reference scripts. They are the two knobs that moved the needle most.
 
-### `slot_sidecar_staging_slots` — default 1, use 4
+### `slot_sidecar_staging_slots` — default 2, use 4
 
 A SLOT sidecar save snapshots the sliding-window ring into a connector-owned
 staging row before the D2H copy. With one row per rank, ~200 saves/minute
@@ -538,9 +538,9 @@ the race raises `SLOT snapshot was not acquired successfully`, and a failed
 sidecar is **not retried** — `_sidecar_save_candidate` skips any boundary already
 in `_failed_sidecar_saves`.
 
-At c=256 with the default, **26% of sidecar saves failed**. With 4 rows, **1.5%**.
-Each row costs `slot_bytes` = 27,142,400 B ≈ 25.9 MiB, so four rows is ~78 MiB
-per rank — negligible against the KV pool.
+At c=256 with one row, the default at the time, **26% of sidecar saves failed**. With 4 rows, **1.5%**.
+Each row costs `slot_bytes` = 27,142,400 B ≈ 25.9 MiB, so the two rows past the
+default are ~52 MiB per rank — negligible against the KV pool.
 
 Set it in both places; the code reads the config key first and falls back to the
 environment:
@@ -548,7 +548,7 @@ environment:
 ```python
 configured = extra.get("slot_sidecar_staging_slots")
 if configured is None:
-    configured = os.environ.get("OFFLOAD_SLOT_STAGING_SLOTS", "1")
+    configured = os.environ.get("OFFLOAD_SLOT_STAGING_SLOTS", "2")
 ```
 
 ### `max_pending_saves` — default `max(2, 2 × OFFLOAD_COPY_WORKERS)`, use 8
@@ -658,7 +658,7 @@ with D cache-aware. The latter is an extrapolation, not a completed 3,600 s run.
 
 The two c=256 rows are the same run with and without the offload settings in
 this recipe: `defaults` is `max_pending_saves=2` and
-`slot_sidecar_staging_slots=1`, `tuned` is 8 and 4.
+`slot_sidecar_staging_slots=1` (the default then), `tuned` is 8 and 4.
 
 The c=64 and c=128 rows carry no offload tier at all, so the offload settings
 section does not apply to them.

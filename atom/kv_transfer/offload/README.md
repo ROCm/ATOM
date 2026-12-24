@@ -1322,10 +1322,13 @@ slot_staging_HBM = OFFLOAD_SLOT_STAGING_SLOTS * slot_bytes
 slot_bytes       = sum(r.unit_bytes for r in swa_block_regions)
 ```
 
-The default is one row. Raising it allows a load reservation and one or more
-concurrent save snapshots to coexist, but memory grows linearly with the full
-request-state slot. If no row is free, save still stores PAGE but does not
-commit that SLOT boundary; load fails before touching PAGE and recomputes.
+The default is two rows: a step's SLOT loads hold one from their dispatch until
+the last of them lands, the [load fence](#load-fence) included, and the other
+serves the saves and the next step's loads meanwhile. More rows let more save
+snapshots coexist, but memory grows linearly with the full request-state slot
+(26 MiB a row per rank on V4-Pro). If no row is free, save still stores PAGE but
+does not commit that SLOT boundary; load fails before touching PAGE and
+recomputes.
 
 Worker save admission is separately bounded before operation metadata, a SLOT
 snapshot, or executor submission is retained:
@@ -1517,9 +1520,9 @@ writes KV or state.
   thread never waits. One wait ahead of the whole load keeps it simple; the
   price is that it does not overlap the tier read. `fence_ms` in
   `[OFFLOAD-LOAD-PROF]` is the wait of a dense load. A DSV4 SLOT load holds its
-  staging row through the wait, so with the default single row
-  (`OFFLOAD_SLOT_STAGING_SLOTS`) the next step's SLOT loads and saves are more
-  likely to find it taken and be turned away; more rows avoid that.
+  staging row through the wait, so the next step's SLOT loads and saves need
+  another one: with a single row (`OFFLOAD_SLOT_STAGING_SLOTS=1`) they would
+  mostly be turned away.
 - **Failure.** If the event cannot be recorded, or the wait raises, those loads
   report `failed_loading` and the requests recompute; the step's saves are
   submitted as usual.
@@ -1841,7 +1844,7 @@ Connector-specific tuning (env):
 | `OFFLOAD_GPU_STAGING_CHUNKS` | 48 MiB worth, clamped to `[2, 64]` | Chunks per bounded GPU staging buffer. Unset, the count is derived from a byte target so geometries with different bytes-per-chunk get the same buffer size. Sizes **each** buffer — load and save own separate ones, so resident HBM ≈ `(OFFLOAD_LOAD_WORKERS + OFFLOAD_COPY_WORKERS) × chunks × chunk_bytes`. |
 | `OFFLOAD_GPU_STAGING_MAX_BYTES` | — (48 MiB for `mooncake_store`) | Hard cap on staging bytes (clamps the chunk count). |
 | `OFFLOAD_RELEASE_GPU_STAGING_AFTER_TRANSFER` | 0 | Free the staging buffer after each transfer (lower idle HBM, higher churn). |
-| `OFFLOAD_SLOT_STAGING_SLOTS` | 1 | DSV4 only: number of persistent full-SLOT GPU staging rows. Must be at least 1; HBM cost is this value × `slot_bytes`. |
+| `OFFLOAD_SLOT_STAGING_SLOTS` | 2 | DSV4 only: number of persistent full-SLOT GPU staging rows. Must be at least 1; HBM cost is this value × `slot_bytes`. |
 | `OFFLOAD_PUBLICATION_TIMEOUT_S` | 5.0 | Finite, nonnegative maximum wait after PAGE or AOS1 submission for session visibility. `0` performs exactly one immediate probe. |
 | `OFFLOAD_PUBLICATION_POLL_INTERVAL_S` | 0.01 | Finite, positive sleep interval between visibility probes; prevents busy-spinning. |
 | `OFFLOAD_COMMITTED_SIDECAR_CAPACITY` | 65536 | Positive integer bound for scheduler-session AOS1 commit discovery. Oldest commits are evicted first. |
@@ -1878,7 +1881,7 @@ LMCache must be built from source for ROCm first — see
 export LMCACHE_LOCAL_CPU=True
 export LMCACHE_MAX_LOCAL_CPU_SIZE=200          # GiB CPU tier
 export LMCACHE_CHUNK_SIZE=256
-export OFFLOAD_SLOT_STAGING_SLOTS=1            # required full-SLOT staging
+export OFFLOAD_SLOT_STAGING_SLOTS=2            # required full-SLOT staging
 # Optional NVMe L3 tier:
 # export LMCACHE_LOCAL_DISK=/nvme/lmcache
 # export LMCACHE_MAX_LOCAL_DISK_SIZE=2000
@@ -2279,7 +2282,7 @@ python3 multi-round-qa.py \
   recomputes.
 - **Full-SLOT staging consumes persistent HBM.** Cost is
   `OFFLOAD_SLOT_STAGING_SLOTS × slot_bytes`, in addition to the PAGE staging
-  buffers. The default one-row pool can skip a boundary under contention.
+  buffers. The default two-row pool can skip a boundary under contention.
 - **Per-block staging cost.** The codec stages KV one block at a time through the
   bounded buffer. For very long prefixes this dominates reload latency; a
   bulk/contiguous copy path would cut it substantially. The Triton fused

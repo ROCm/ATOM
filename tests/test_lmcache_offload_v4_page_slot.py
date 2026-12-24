@@ -1076,6 +1076,43 @@ def test_stateful_page_initialization_builds_all_slot_components_after_engine(
     assert sensitive_model_name not in registration_log
 
 
+def _staging_rows(**extra) -> int:
+    connector = LMCacheOffloadConnector.__new__(LMCacheOffloadConnector)
+    connector._config = SimpleNamespace(
+        kv_transfer_config={"kv_connector_extra_config": extra}
+    )
+    return connector._slot_staging_slots()
+
+
+def test_explicit_staging_rows_win_over_the_default(monkeypatch):
+    monkeypatch.delenv("OFFLOAD_SLOT_STAGING_SLOTS", raising=False)
+    assert _staging_rows() == 2
+    monkeypatch.setenv("OFFLOAD_SLOT_STAGING_SLOTS", "1")
+    assert _staging_rows() == 1
+    assert _staging_rows(slot_sidecar_staging_slots=4) == 4
+
+
+def test_the_next_steps_slot_load_finds_a_row_while_a_load_waits_on_its_fence(
+    monkeypatch,
+):
+    """A load holds its staging row through the fence wait, and the next step is
+    dispatched about when that wait ends: with one row its SLOT load would be
+    turned away and the whole prompt prefilled again."""
+    monkeypatch.delenv("OFFLOAD_SLOT_STAGING_SLOTS", raising=False)
+    order: list[str] = []
+    rows = _staging_rows()
+    connector = _worker(order, staging_slots=rows)
+    connector._slot_store.get_result = _sidecar_blob()
+    connector._load_executor = _DeferredExecutor(order)
+    connector.start_load_kv(_metadata(_load_request(req_id=23)))
+    connector.start_load_kv(_metadata(_load_request(req_id=24)))
+    for fn, args in connector._load_executor.calls:
+        fn(*args)
+    assert connector._done_load == {23, 24}
+    assert connector._failed_load == set()
+    assert connector._slot_admission.num_free == rows
+
+
 @pytest.mark.parametrize("invalid", [True, 2.0, "2"])
 def test_explicit_slot_staging_geometry_rejects_integer_coercion(invalid):
     connector = LMCacheOffloadConnector.__new__(LMCacheOffloadConnector)

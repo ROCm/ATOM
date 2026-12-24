@@ -55,10 +55,6 @@ class StagedTransfer:
       behind that copy and `state_tier._do_store` synchronizes it before the
       gather.
 
-    `unpack` does not wait either: the slot's previous owner may still have a
-    forward running that writes it, so `state_tier._do_load` waits on the event
-    `connector._start_state_loads` recorded before it calls down here.
-
     Do not delete the KV `save_ready_event` believing this class covers it:
     without it the gather reads the staging entry's previous occupant, which is
     silent corruption.
