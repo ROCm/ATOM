@@ -7644,7 +7644,14 @@ class RapidServeModelRunner(ModelRunner):
             # it as target_hidden_states. The head runs after the forward
             # now, so the logits are computed here rather than returned.
             hidden_states = self.run_model(input_ids, batch)
-            logits = self.compute_logits(hidden_states)
+            # Decode samples T0 for itself (ATOM_RS_DECODE_SAMPLES_T0), so this
+            # half owes no token and computes no head: its whole job is the KV
+            # the shared pool now holds, plus the drafter's prompt context
+            # below. The sampling tail is skipped WITH the head -- there is
+            # nothing to sample from -- which is what takes the step's only
+            # host block (`.tolist()`) off the critical path.
+            decode_samples_t0 = envs.ATOM_RS_DECODE_SAMPLES_T0
+            logits = None if decode_samples_t0 else self.compute_logits(hidden_states)
             # The prompt's share of the draft's context, written HERE because
             # this is the only place the prompt is ever forwarded.
             #
@@ -7698,7 +7705,16 @@ class RapidServeModelRunner(ModelRunner):
                 # carries real KV and the hashes to publish. The VALUE is
                 # ignored, since a non-final chunk never reads
                 # `sampled_token_id`.
-                sampled_cpu = [0] * int(batch.total_seqs_num)
+                # EMPTY under ATOM_RS_DECODE_SAMPLES_T0, not zero-filled: the
+                # engine maps a missing entry to `sampled_token_id=-1`
+                # (`engine_core.py`), which is the sentinel decode keys its
+                # "promote without T0" branch off. The zero-fill below is for
+                # a MIDDLE chunk, where the value is genuinely ignored because
+                # a non-final chunk never reads it -- report 0 there and -1
+                # here, or a final chunk hands decode token id 0 as T0.
+                sampled_cpu = (
+                    [] if decode_samples_t0 else [0] * int(batch.total_seqs_num)
+                )
             else:
                 logits = logits[: batch.total_seqs_num]
                 # Masked in place with no pre-mask copy, unlike `postprocess`:
@@ -7732,7 +7748,16 @@ class RapidServeModelRunner(ModelRunner):
                         _rid,
                         sampled_cpu[_i],
                     )
-            drafts_cpu = self._prefill_propose_drafts(batch, sampled, hidden_states)
+            # Decode's drafter proposes for itself from its first decode step
+            # on, exactly as the P/D consumer does ("the consumer proposes for
+            # itself"). Promotion fills the verify window with placeholders,
+            # so that first step is unspeculated and the second has real
+            # drafts.
+            drafts_cpu = (
+                []
+                if decode_samples_t0
+                else self._prefill_propose_drafts(batch, sampled, hidden_states)
+            )
             if envs.ATOM_LOG_DRAFT_TOKENS:
                 # The PRODUCING end of the handoff. Decode's first verification
                 # for every request judges these, and that verdict is invisible

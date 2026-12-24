@@ -56,6 +56,113 @@ else
     echo "RAPIDSERVE=0: serving WITHOUT intra-GPU disaggregation (baseline)."
 fi
 
+# Ragged decode: each DP rank sizes its decode step on its OWN batch rather
+# than the group's maximum, and still replays a CUDA graph on it.
+#
+#   RAGGED=1 bash scripts/run_v4pro_rapidserve.sh      # on
+#   bash scripts/run_v4pro_rapidserve.sh               # off (ATOM's default)
+#
+# One switch for both halves, because the second is not really optional: the
+# EAGER form of ragged measured 28044 tok/s against 46206 for unified+graphs,
+# a 39% loss that eats the padding saving several times over. Set
+# ATOM_DP_RAGGED_DECODE_GRAPHS explicitly to take them apart anyway -- it wins
+# over RAGGED, which is what an eager-vs-replay A/B needs:
+#
+#   RAGGED=1 ATOM_DP_RAGGED_DECODE_GRAPHS=0 bash scripts/run_v4pro_rapidserve.sh
+#
+# Only the rapidserve DECODE half ever engages it
+# (`RapidServeModelRunner._ragged_decode_allowed`, which also proves the MoE
+# transport is MoRI), so RAPIDSERVE=0 above turns it off whatever is set here.
+# Confirm it is live in the log rather than assuming: every decode rank prints
+# "ATOM_DP_RAGGED_DECODE active" once, and `[sched]` CANNOT tell you -- that
+# line carries each rank's SCHEDULED count, which is ragged either way.
+RAGGED="${RAGGED:-${ATOM_DP_RAGGED_DECODE:-0}}"
+export ATOM_DP_RAGGED_DECODE="$RAGGED"
+export ATOM_DP_RAGGED_DECODE_GRAPHS="${ATOM_DP_RAGGED_DECODE_GRAPHS:-$RAGGED}"
+if [ "$RAGGED" = "1" ]; then
+    echo "RAGGED=1: per-rank decode batches, graph replay=${ATOM_DP_RAGGED_DECODE_GRAPHS}."
+fi
+
+# Let the DECODE half sample the first generated token instead of prefill.
+#
+#   DECODE_T0=1 bash scripts/run_v4pro_rapidserve.sh
+#
+# Prefill then writes KV and replies, shedding its LM head, its sampler, its
+# one synchronous host copy and its drafter -- four of the seven phases the
+# prefill timer reports. Decode samples T0 from the last prompt position on
+# its first decode step for each request.
+#
+# Costs one UNSPECULATED step per request (that first step verifies EOS
+# placeholders and emits a single token) and moves T0 one decode step later,
+# so TTFT pays for what prefill saves. Measure both.
+#
+# CHANGES WHICH TOKEN A REQUEST EMITS FIRST, so check accuracy before
+# throughput -- a silent off-by-one here reads as a plausible answer, not as
+# a crash.
+DECODE_T0="${DECODE_T0:-${ATOM_RS_DECODE_SAMPLES_T0:-0}}"
+export ATOM_RS_DECODE_SAMPLES_T0="$DECODE_T0"
+if [ "$DECODE_T0" = "1" ]; then
+    echo "DECODE_T0=1: prefill writes KV only; decode samples T0 (one unspeculated first step)."
+fi
+
+# Straggler decode cap: on the rank holding the most prefill tokens in flight
+# on its paired engine, cap the decode batch to this many SEQUENCES. A depth,
+# not a flag -- 1 is the shape it was built for, 0 is off.
+#
+#   STRAGGLER_CAP=1 RAGGED=1 bash scripts/run_v4pro_rapidserve.sh
+#
+# Two gates stand in front of it, each its own knob:
+#
+#   STRAGGLER_MARGIN=1.5     the leader must hold this MULTIPLE of the
+#                            runner-up, not merely more than it. A multiple
+#                            rather than a token gap, so it does not need
+#                            retuning when max_num_batched_tokens changes.
+#                            1.0 disables the gate and caps whoever is ahead
+#                            by a single token -- which is what measured
+#                            neutral-to-negative, so treat 1.0 as "off".
+#   STRAGGLER_MIN_RANKS=3    this many ranks must really be prefilling before
+#                            the cap applies at all. A rank the decode half
+#                            dispatched nothing for contributes 0 and its
+#                            prefill engine runs a DUMMY, so dummies count for
+#                            none. With only a couple truly prefilling the
+#                            step is set by those and shrinking one rank's
+#                            decode just decodes less.
+#
+#   STRAGGLER_CAP=1 STRAGGLER_MARGIN=1.2 STRAGGLER_MIN_RANKS=4 RAGGED=1 \
+#     bash scripts/run_v4pro_rapidserve.sh
+#
+# On THIS deployment it declines everywhere and that is correct, not broken:
+# rapidserve locksteps prefill, so all eight ranks chunk at the same ceiling --
+# measured (16202, 16306, 16221, 16382, 16208, 16171, 16256, 16255), a 1.3%
+# spread -- and 2501 considered ticks produced 0 caps, 64% refused on the
+# margin and 36% on too few active ranks. It is there for a workload that does
+# produce an outlier. The log says which gate declined, periodically, so a
+# silent run can be told apart from a broken one.
+STRAGGLER_CAP="${STRAGGLER_CAP:-${ATOM_RS_PREFILL_STRAGGLER_DECODE_CAP:-0}}"
+export ATOM_RS_PREFILL_STRAGGLER_DECODE_CAP="$STRAGGLER_CAP"
+# Exported whether or not the cap is on -- they are read only when it is, and
+# pinning them here keeps the three numbers that define the policy visible in
+# one place instead of two of them defaulting invisibly inside envs.py.
+STRAGGLER_MARGIN="${STRAGGLER_MARGIN:-${ATOM_RS_PREFILL_STRAGGLER_MARGIN:-1.5}}"
+export ATOM_RS_PREFILL_STRAGGLER_MARGIN="$STRAGGLER_MARGIN"
+STRAGGLER_MIN_RANKS="${STRAGGLER_MIN_RANKS:-${ATOM_RS_PREFILL_STRAGGLER_MIN_RANKS:-3}}"
+export ATOM_RS_PREFILL_STRAGGLER_MIN_RANKS="$STRAGGLER_MIN_RANKS"
+if [ "$STRAGGLER_CAP" != "0" ]; then
+    echo "STRAGGLER_CAP=${STRAGGLER_CAP}: busiest-prefill rank decodes at most" \
+         "${STRAGGLER_CAP} seq(s), when it holds >= ${STRAGGLER_MARGIN}x the" \
+         "runner-up and >= ${STRAGGLER_MIN_RANKS} ranks are really prefilling."
+    if [ "$RAGGED" != "1" ]; then
+        # Not enforceable in the engine -- the scheduler sees the env but not
+        # the runner's MoRI verdict, in another process -- so it is checked
+        # where both are known. Without ragged the capped rank pads back up to
+        # the group maximum and runs the group's rows anyway: identical work,
+        # fewer tokens decoded, a strict loss.
+        echo "WARNING: STRAGGLER_CAP needs RAGGED=1 to save anything; without" >&2
+        echo "         it the capped rank pads back to the group maximum and" >&2
+        echo "         simply decodes less for the same work." >&2
+    fi
+fi
+
 # The model directory, as requested. Must be exported before the server starts:
 # transformers resolves the snapshot at import time of the tokenizer.
 export HF_HOME="${HF_HOME:-/workspace/hf_cache}"
@@ -253,6 +360,22 @@ echo "  commit  : $(git -C "$(dirname "$0")/.." rev-parse --short HEAD 2>/dev/nu
 # task then tracks the server process itself, and TaskStop reaches the real
 # process instead of a wrapper that would orphan it holding GPU memory.
 exec > "$LOG_FILE" 2>&1
+
+# The run's own configuration, INTO THE LOG. The toggles above echo to the
+# launcher's stdout, which is before this redirect and is usually /dev/null --
+# so the lines that exist to record how a run was configured never reached the
+# artifact anyone reads afterwards. Found the hard way: proving DECODE_T0 was
+# actually on meant reading /proc/<pid>/environ, because the log said nothing.
+#
+# Restated here rather than moved, because the echoes above are also useful on
+# a foreground launch, where they appear immediately instead of inside a file.
+echo "run config: RAPIDSERVE=${RAPIDSERVE} RAGGED=${RAGGED}" \
+     "GRAPHS=${ATOM_DP_RAGGED_DECODE_GRAPHS} DECODE_T0=${DECODE_T0}" \
+     "STRAGGLER_CAP=${STRAGGLER_CAP} MARGIN=${STRAGGLER_MARGIN}" \
+     "MIN_RANKS=${STRAGGLER_MIN_RANKS}" \
+     "NO_DECODE_DURING_PREFILL=${ATOM_RS_NO_DECODE_DURING_PREFILL:-0}" \
+     "SPEC_ARGS='${SPEC_ARGS}'"
+
 exec python -m atom.entrypoints.openai_server \
     --model "$MODEL" \
     --served-model-name "$MODEL" \

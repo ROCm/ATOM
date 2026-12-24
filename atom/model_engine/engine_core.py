@@ -81,6 +81,10 @@ class DecodeGroupState(NamedTuple):
     will_forward: bool  # ANY rank has a decode batch -> everyone forwards
     max_decode_tokens: int  # largest rank's decode tokens, for the CU split
     max_prefill_pending: int  # largest rank's owed prefill, for the CU split
+    # Per-rank prefill tokens in flight, [] unless the straggler decode cap is
+    # on (ATOM_RS_PREFILL_STRAGGLER_DECODE_CAP). A ROW, not a reduction: the
+    # cap picks WHICH rank is busiest, which no MAX or SUM can answer.
+    inflight_prefill_tokens: tuple[int, ...] = ()
 
 
 # How often an armed-but-unopened profiler gate says why it has not fired.
@@ -244,6 +248,11 @@ class EngineCore:
 
     def __init__(self, config: Config, input_address: str, output_address: str):
         self.label = "Engine Core"
+        # Per-iteration timing (ATOM_LOG_STEP_TIMING_EVERY), allocated
+        # whatever the flag says so a mid-run toggle cannot AttributeError.
+        self._step_times: list[float] = []
+        self._step_ret_true = 0
+        self._timing_role_cached: str | None = None
         # Requests taken from the input queue, and the last (ingested, prefill
         # left) pair reported to the CoreManager (`_report_prefill_backlog`).
         self._ingested_seqs = 0
@@ -839,7 +848,102 @@ class EngineCore:
                 tracing.shutdown()
 
     def _process_engine_step(self):
-        return self._run_then_publish_kv_events(self._process_engine_step_inner)
+        if not envs.ATOM_LOG_STEP_TIMING_EVERY:
+            return self._run_then_publish_kv_events(self._process_engine_step_inner)
+        return self._timed_engine_step()
+
+    def _timing_role(self) -> str:
+        """`<role><dp rank>` for the step-timing line, e.g. `decode3`.
+
+        `self.label` is "Engine Core" on EVERY engine, so a rapidserve capture
+        pooled all sixteen -- eight decode and eight prefill -- into one
+        distribution and made it incomparable to the baseline's single engine
+        per GPU. The role taxonomy already exists in `_batch_role`, the same
+        one the `[sched]` lines carry, so the two logs line up by construction
+        rather than by a second naming scheme.
+        """
+        role = getattr(self, "_timing_role_cached", None)
+        if role is None:
+            # `_sched_role`, the helper behind the `role=` field of the
+            # `[sched]` lines. Imported inside the function because this
+            # module and `scheduler` import each other at module scope.
+            from atom.model_engine.scheduler import _sched_role
+
+            # `_config`, not `config`: the base `EngineCore` stores it under
+            # the private name and exposes no property, and the subclasses
+            # that DO carry a `config` are not the ones running this loop.
+            # `is not None`, NOT `or`: a Config that is merely FALSY -- any
+            # object defining __bool__ or __len__ qualifies -- made the `or`
+            # fall through to an attribute the base engine does not have, and
+            # the baseline then logged every line as `role=engine` instead of
+            # `role=single<rank>`. It degraded instead of raising, which is
+            # right, but it silently cost the role split the capture was for.
+            cfg = getattr(self, "_config", None)
+            if cfg is None:
+                cfg = getattr(self, "config", None)
+            if cfg is None:
+                return "engine"
+            rank = getattr(
+                getattr(cfg, "parallel_config", None), "data_parallel_rank", 0
+            )
+            role = self._timing_role_cached = f"{_sched_role(cfg)}{rank}"
+        return role
+
+    def _timed_engine_step(self):
+        """One engine iteration, timed (ATOM_LOG_STEP_TIMING_EVERY).
+
+        HERE rather than in `_process_engine_step_inner`, because rapidserve's
+        decode engine overrides that one wholesale: timing it would measure
+        two different functions and invite a comparison between them that is
+        not like-for-like. This wrapper is common to every engine, so baseline
+        and rapidserve report the same quantity -- the wall time of one
+        iteration of `busy_loop`'s body.
+
+        `ret` is what `busy_loop` reads as `executed`: False means this rank
+        owes the group a dummy forward. It is counted rather than used to
+        bucket the times, because its meaning differs slightly between the two
+        paths and a bucket keyed on it would not compare either.
+        """
+        start = time.perf_counter()
+        try:
+            ret = self._run_then_publish_kv_events(self._process_engine_step_inner)
+        finally:
+            self._step_times.append((time.perf_counter() - start) * 1000.0)
+        if ret:
+            self._step_ret_true += 1
+        if envs.ATOM_LOG_STEP_TIMING_EVERY == 1:
+            # Every iteration, one compact line. Percentiles over a window of
+            # one are just the sample, so the stats form below would print the
+            # same number five times; this says it once and stays greppable.
+            # Verbose BY DESIGN -- an idle engine polls thousands of times a
+            # second, so this is for short captures, not a run you leave on.
+            logger.info(
+                "steptime role=%s %.3f ms work=%d",
+                self._timing_role(),
+                self._step_times[-1],
+                int(ret),
+            )
+            self._step_times.clear()
+            self._step_ret_true = 0
+            return ret
+        if len(self._step_times) >= envs.ATOM_LOG_STEP_TIMING_EVERY:
+            times = sorted(self._step_times)
+            n = len(times)
+            logger.info(
+                "steptime role=%s over %d iterations (ms): mean %.3f p50 %.3f "
+                "p90 %.3f p99 %.3f max %.3f | %d returned work-complete",
+                self._timing_role(),
+                n,
+                sum(times) / n,
+                times[n // 2],
+                times[min(n - 1, int(n * 0.90))],
+                times[min(n - 1, int(n * 0.99))],
+                times[-1],
+                self._step_ret_true,
+            )
+            self._step_times.clear()
+            self._step_ret_true = 0
+        return ret
 
     def _run_then_publish_kv_events(self, step):
         try:
@@ -2824,10 +2928,34 @@ class DecodeEngineCore(DPEngineCoreProc):
         work = self.scheduler.has_decode_work()
         decode_tokens = self.scheduler.decode_tokens_estimate()
         prefill_pending = self.scheduler.prefill_pending_estimate()
+        # The straggler cap's row rides THIS reduction, not the delayer's.
+        # The delayer's tick is reached only when every rank is free
+        # (`build_prefill_batch` returns on `skip_delayer` first), which is
+        # exactly when no rank has prefill in flight -- so a row carried there
+        # is all zeros by construction and no straggler can ever be picked.
+        # This reduction has no such hole: it is documented as running on
+        # every tick before any early return, for the same lockstep reason.
+        #
+        # One-hot, and MAX is the right op for it despite being a row: each
+        # slot has exactly one non-zero contributor, so MAX and SUM agree, and
+        # reusing the existing op keeps this to one collective a tick.
+        cap_on = bool(envs.ATOM_RS_PREFILL_STRAGGLER_DECODE_CAP)
         if not self._dp_lockstep:
-            return DecodeGroupState(busy, work, decode_tokens, prefill_pending)
+            # Same rule at dp_size 1, where "the group" is this rank alone.
+            return DecodeGroupState(
+                busy, self._will_forward(work, busy), decode_tokens, prefill_pending
+            )
+        # `self.dp_group.rank()` / `.size()`, NOT `torch.distributed.get_rank
+        # (group=...)`: this group is stateless and there is no DEFAULT process
+        # group behind it, which those helpers look up first -- "Default
+        # process group has not been initialized", on the first tick, on every
+        # decode rank. `PrefillDelayer` documents the same trap. The
+        # `all_reduce` below takes the group explicitly and is unaffected.
+        row = [0] * (self.dp_group.size() if cap_on else 0)
+        if cap_on:
+            row[self.dp_group.rank()] = self.scheduler.inflight_prefill_tokens
         buf = torch.tensor(
-            [1 if busy else 0, 1 if work else 0, decode_tokens, prefill_pending],
+            [1 if busy else 0, 1 if work else 0, decode_tokens, prefill_pending, *row],
             dtype=torch.int64,
             device="cpu",
         )
@@ -2843,8 +2971,38 @@ class DecodeEngineCore(DPEngineCoreProc):
                 e,
             )
             return DecodeGroupState(False, True, 0, 0)
-        any_busy, any_work, max_decode, max_prefill = (int(v) for v in buf.tolist())
-        return DecodeGroupState(any_busy > 0, any_work > 0, max_decode, max_prefill)
+        values = [int(v) for v in buf.tolist()]
+        any_busy, any_work, max_decode, max_prefill = values[:4]
+        return DecodeGroupState(
+            any_busy > 0,
+            self._will_forward(any_work > 0, any_busy > 0),
+            max_decode,
+            max_prefill,
+            tuple(values[4:]),
+        )
+
+    @staticmethod
+    def _will_forward(any_work: bool, any_busy: bool) -> bool:
+        """Whether the group runs a decode forward at all this tick.
+
+        Normally "some rank has decode work": a rank without a batch of its
+        own still owes the group a DUMMY forward, because the MoE collective
+        inside it spans every rank.
+
+        Under the serialisation diagnostic there is no such debt. Suppressing
+        the batch alone would leave this True and every rank would forward a
+        dummy on every suppressed tick -- work the non-rapidserve baseline it
+        is being compared against never does, which would bias the very
+        measurement the diagnostic exists to make. So the suppression is
+        folded in HERE, where it reaches the group's forward decision too.
+
+        A pure function of two ALREADY-REDUCED values, so every rank computes
+        the same answer off the same vector and no second collective is
+        needed to agree on it.
+        """
+        if envs.ATOM_RS_NO_DECODE_DURING_PREFILL and any_busy:
+            return False
+        return any_work
 
     def _report_profile_stall(self, regime: str, group_will_forward: bool) -> None:
         """Say, on a timer, why an armed gate has not opened a window yet.
@@ -3057,6 +3215,24 @@ class DecodeEngineCore(DPEngineCoreProc):
         # which is what stops the spin.
         group = self._sync_decode_group_state()
         group_busy, group_will_forward = group.busy, group.will_forward
+        # The GROUP's answer, published for `_schedule` to read. Only the
+        # serialisation diagnostic uses it (ATOM_RS_NO_DECODE_DURING_PREFILL),
+        # and it must be the reduced value rather than this rank's own
+        # `prefill_batch_inflight`, or ranks would suppress decode on
+        # different ticks and one would enter a collective its peers skipped.
+        self.scheduler.group_prefill_busy = group_busy
+        # Here, not inside `build_prefill_batch`: that returns on
+        # `skip_delayer` before its delayer block whenever ANY rank holds a
+        # batch, which is precisely when this decision matters. Settled every
+        # tick, off the row the reduction above just carried.
+        self.scheduler.settle_decode_cap(
+            group.inflight_prefill_tokens,
+            # The SAME rank that wrote this rank's one-hot slot above, so a
+            # reader cannot end up checking a neighbour's entry. -1 where the
+            # group has no ranks to index (dp_size 1), which the callee
+            # refuses on the row's length before it ever uses this.
+            self.dp_group.rank() if self._dp_lockstep else -1,
+        )
 
         # Also unconditional and also before every return below, for the same
         # reason: it opens and closes a profiler window with a blocking worker

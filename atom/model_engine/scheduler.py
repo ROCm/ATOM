@@ -98,6 +98,11 @@ ProbedWork = tuple[bool, int, int, bool]
 # `ProducerHoldWatch`: a held request's output normally lands one step after
 # the forward that sampled it, so a hold this old means a lost step output or
 # flush. Reported only; the hold itself is unchanged.
+# How often a rank capping its decode batch says so
+# (ATOM_RS_PREFILL_STRAGGLER_DECODE_CAP). Rate-limited: the cap engages for as
+# long as a prefill chunk is on the paired GPU, which is most ticks under load.
+_DECODE_CAP_REPORT_EVERY = 500
+
 _HOLD_WARN_S = 30.0
 # How often the held set is scanned.
 _HOLD_SCAN_S = 1.0
@@ -7771,6 +7776,24 @@ class DecodeScheduler(Scheduler):
         # Empty whenever no batch is in flight, which is what makes
         # `prefill_batch_inflight` below a one-line question.
         self.prefill_inflight: dict[int, Sequence] = {}
+        # Tokens in the batch above. Only ever read through
+        # `inflight_prefill_tokens`, which answers 0 whenever no batch is in
+        # flight -- so a clear missed on one of the several paths that retire
+        # a batch cannot leave a stale figure claiming this GPU is busy.
+        self._inflight_prefill_tokens = 0
+        # Seq cap this tick's decode batch runs under, None for uncapped
+        # (ATOM_RS_PREFILL_STRAGGLER_DECODE_CAP). Settled once a tick by
+        # `settle_decode_cap`, off the decode group's per-tick reduction.
+        self._decode_seq_cap: int | None = None
+        self._decode_cap_ticks = 0
+        self._decode_cap_refused = False
+        # Why the cap declined, for the periodic report: a feature that never
+        # fires must still say so.
+        self._decode_cap_skips = {"no_margin": 0, "few_active": 0}
+        # Group-wide "a prefill batch is in flight", republished each tick by
+        # the engine off its reduction. False until the first tick publishes it.
+        self.group_prefill_busy = False
+        self._no_decode_ticks = 0
         self.prefill_done: deque[Sequence] = deque()
         # Chunks that landed and left the request mid-prompt. These are not
         # decodable and not in flight: they are the first thing the NEXT batch
@@ -7909,6 +7932,157 @@ class DecodeScheduler(Scheduler):
         its publish offset live in a single `_inflight_spans` entry.
         """
         return self._inflight_batch_id is not None
+
+    def _restore_running(self, served, *, capped: bool) -> None:
+        """Put this tick's decoded sequences back on the running queue.
+
+        Uncapped the queue was drained, so the FRONT in original order
+        restores exactly what was there and the order never mattered.
+
+        Capped it does matter, and in the opposite direction: sequences were
+        left behind, and the front is where the next tick looks. Returning the
+        served ones there would hand them the next tick too, and the next, for
+        as long as this rank keeps prefill in flight -- one sequence decoding
+        while every other request on the rank stalls indefinitely. To the BACK,
+        so the cap rotates.
+        """
+        if capped:
+            self.running.extend(served)
+        else:
+            self.running.extendleft(reversed(list(served)))
+
+    def _maybe_report_cap_skip(self, tokens, active: int, most: int) -> None:
+        """Say, on a timer, why the cap is declining to fire.
+
+        A gate that never opens writes nothing, and "the cap is enabled but
+        the log is empty" is indistinguishable from "the cap is broken" -- a
+        confusion this feature has already cost two runs. So the skips are
+        counted and reported periodically, with the row that produced them.
+        """
+        total = sum(self._decode_cap_skips.values())
+        if total % _DECODE_CAP_REPORT_EVERY != 1:
+            return
+        logger.info(
+            "straggler decode cap: no rank capped in %d considered ticks "
+            "(%d without a clear leader, %d with fewer than %d ranks really "
+            "prefilling); last row %s, %d active, busiest %d",
+            total,
+            self._decode_cap_skips["no_margin"],
+            self._decode_cap_skips["few_active"],
+            envs.ATOM_RS_PREFILL_STRAGGLER_MIN_RANKS,
+            tuple(tokens),
+            active,
+            most,
+        )
+
+    def settle_decode_cap(self, tokens, rank: int = -1) -> None:
+        """Decide whether THIS rank caps its decode batch this tick.
+
+        ``tokens`` is every rank's prefill tokens in flight, carried by the
+        decode group's per-tick reduction (`_sync_decode_group_state`), and
+        ``rank`` this rank's index into it. Both come from the caller because
+        the row must ride a reduction that happens on EVERY tick. The prefill
+        delayer's does not: `build_prefill_batch` returns on `skip_delayer`
+        before ticking it whenever any rank holds a batch, so a row carried
+        there is all zeros exactly when a straggler exists -- measured, as
+        silence: no cap ever fired and nothing said why.
+
+        The cap goes to the rank with the most tokens in flight, because under
+        DP attention the ranks step in lockstep and the group's step is only
+        as quick as its slowest. Ties break on the lowest index, which `max()`
+        over `enumerate` already does; that determinism is the point, since
+        every rank evaluates this alone and they must agree.
+
+        TWO GATES stand in front of that choice, and without them the argmax
+        alone is close to meaningless here -- measured, (11958, 12958, 16246,
+        16349, 16355, 16302, 16369, 16296): eight ranks prefilling at once and
+        a "straggler" ahead of the runner-up by 14 tokens, because rapidserve
+        locksteps prefill on purpose (`skip_delayer` holds every dispatch until
+        the whole group is free, so all eight chunk at the same ceiling).
+        Capping a coin-flip winner among equals measured neutral-to-negative.
+
+        - MARGIN: the busiest rank must hold `ATOM_RS_PREFILL_STRAGGLER_MARGIN`
+          times the runner-up, not merely more than it. A real outlier, not the
+          top of a cluster.
+        - ACTIVE RANKS: at least `ATOM_RS_PREFILL_STRAGGLER_MIN_RANKS` must
+          hold real prefill at all. A rank the decode half dispatched nothing
+          for contributes 0 here -- its prefill engine still forwards, but on a
+          DUMMY (one sequence of `mtp_k + 1` tokens, cost is the collective
+          wait, not compute). With only a couple of ranks truly prefilling the
+          group's step is set by those, and shrinking one rank's decode does
+          not shorten it; it just decodes less.
+
+        Nothing is capped when no rank has prefill in flight: the cap yields a
+        contended GPU to prefill, and with no prefill there is nothing to
+        yield to.
+        """
+        self._decode_seq_cap = None
+        limit = envs.ATOM_RS_PREFILL_STRAGGLER_DECODE_CAP
+        if limit <= 0:
+            return
+        # Empty unless the cap is on, and length 1 at dp_size 1 -- where there
+        # is no straggler to pick and capping would throttle the only rank.
+        if len(tokens) <= 1:
+            # Say so ONCE. A cap that is set but can never fire looks exactly
+            # like a cap that fires and does nothing, and this feature already
+            # lost two runs to that ambiguity.
+            if not self._decode_cap_refused:
+                self._decode_cap_refused = True
+                logger.warning(
+                    "ATOM_RS_PREFILL_STRAGGLER_DECODE_CAP=%d is set but the "
+                    "decode group exchanged a row of %d rank(s): no straggler "
+                    "can be picked, so no rank will cap.",
+                    limit,
+                    len(tokens),
+                )
+            return
+        busiest, most = max(enumerate(tokens), key=lambda rt: (rt[1], -rt[0]))
+        if most <= 0:
+            return
+        # Both gates are evaluated on EVERY rank, off the same row, before the
+        # `busiest != rank` test -- so the counters below describe the group's
+        # situation rather than one rank's view of it, and every rank skips for
+        # the same reason at the same tick.
+        active = sum(1 for t in tokens if t > 0)
+        if active < envs.ATOM_RS_PREFILL_STRAGGLER_MIN_RANKS:
+            self._decode_cap_skips["few_active"] += 1
+            self._maybe_report_cap_skip(tokens, active, most)
+            return
+        runner_up = max(t for i, t in enumerate(tokens) if i != busiest)
+        if most < envs.ATOM_RS_PREFILL_STRAGGLER_MARGIN * runner_up:
+            self._decode_cap_skips["no_margin"] += 1
+            self._maybe_report_cap_skip(tokens, active, most)
+            return
+        if busiest != rank:
+            return
+        self._decode_seq_cap = limit
+        self._decode_cap_ticks += 1
+        if self._decode_cap_ticks % _DECODE_CAP_REPORT_EVERY == 1:
+            logger.info(
+                "straggler decode cap: rank %d holds %d prefill tokens in "
+                "flight (most of %s), capping its decode batch to %d seqs "
+                "(%d ticks capped so far)",
+                busiest,
+                most,
+                tokens,
+                limit,
+                self._decode_cap_ticks,
+            )
+
+    @property
+    def inflight_prefill_tokens(self) -> int:
+        """Prefill tokens on this pair's GPU right now, 0 when none.
+
+        The contention signal behind the straggler decode cap
+        (ATOM_RS_PREFILL_STRAGGLER_DECODE_CAP): this pair's prefill engine
+        shares a device with this process's decode forward, so the rank whose
+        figure is largest is the one whose decode is competing with the most
+        prefill work. Derived from `prefill_batch_inflight` rather than
+        maintained alongside it, so the two cannot disagree.
+        """
+        if self._inflight_batch_id is None:
+            return 0
+        return self._inflight_prefill_tokens
 
     def is_finished(self) -> bool:
         # Kept explicit rather than derived from get_request_counts: unlike the
@@ -8128,6 +8302,7 @@ class DecodeScheduler(Scheduler):
         batch_id = self._next_prefill_batch_id
         self._next_prefill_batch_id += 1
         self._inflight_batch_id = batch_id
+        self._inflight_prefill_tokens = sum(c.num_tokens for c in chunks)
         for seq in (*resumed, *admitted):
             self.prefill_inflight[seq.id] = seq
 
@@ -8484,7 +8659,18 @@ class DecodeScheduler(Scheduler):
             return
 
         seq.is_partial_prefill = False
-        seq.append_token(result.sampled_token_id)
+        # -1 is the producer saying it sampled nothing
+        # (ATOM_RS_DECODE_SAMPLES_T0): this sequence's T0 will be produced by
+        # its FIRST DECODE STEP, from the last prompt position, so nothing is
+        # appended here. The staging window then falls on
+        # `[last prompt token, EOS x mtp_k]` rather than `[T0, drafts x
+        # mtp_k]` -- `offset = num_tokens - num_rejected - num` takes the last
+        # `mtp_k + 1` entries of `token_ids` either way, so the shape, the
+        # graph bucket and `context_lens` are all unchanged; only which row
+        # emits moves, from T0 to the prompt's final token.
+        decode_samples_t0 = result.sampled_token_id < 0
+        if not decode_samples_t0:
+            seq.append_token(result.sampled_token_id)
         seq.is_first_decode = True
         # T0 lives in seq.token_ids (so the first decode forward reads it as
         # input), but no postprocess ever sees it in a fwd_output: with
@@ -8493,7 +8679,12 @@ class DecodeScheduler(Scheduler):
         # emitted and every completion would silently lose its first token.
         # Mark it for injection so the first postprocess that does carry a
         # token for this seq prepends T0 to new_tokens.
-        seq._injected_t0 = result.sampled_token_id
+        #
+        # NOT set when decode samples T0: that token comes out of a real
+        # `fwd_output` through the ordinary path, and injecting it as well
+        # would emit it twice.
+        if not decode_samples_t0:
+            seq._injected_t0 = result.sampled_token_id
         if self.mtp_k > 0:
             # schedule() always asks for mtp_k+1 query tokens, and the per-seq
             # count CANNOT be shrunk for plain MTP: the q-shrink offset
@@ -8526,7 +8717,14 @@ class DecodeScheduler(Scheduler):
             # window and counting only the real ones leaves that EOS behind as
             # context. T0 is excluded -- it is a real generated token.
             seq.num_placeholder_tokens = self.mtp_k
-        seq.first_token_time = time.time()
+        if not decode_samples_t0:
+            # The producer sampled T0, so first-token time is now. When DECODE
+            # samples it instead, leave this at 0.0 and let `postprocess` set
+            # it (`num_tokens - num_prompt_tokens >= 1 and first_token_time ==
+            # 0.0`) on the step that actually produces the token -- stamping
+            # it here would charge TTFT at promotion, before the token exists,
+            # and flatter exactly the change being measured.
+            seq.first_token_time = time.time()
         self.prefill_done.append(seq)
 
     def preempt(self, seq: Sequence) -> bool:
@@ -8586,12 +8784,43 @@ class DecodeScheduler(Scheduler):
         if not self.running:
             return None
 
+        # Serialisation diagnostic: no decode anywhere while the group holds a
+        # prefill batch, so the pair runs the two one after the other the way
+        # the non-rapidserve baseline does. AFTER the promotion and the state
+        # hooks above, which are owed on every tick whatever this decides --
+        # returning before them is how the resume pins accumulate and
+        # admission starves.
+        #
+        # `group_prefill_busy` is the REDUCED flag the engine publishes, so
+        # every rank suppresses on the same tick. See
+        # ATOM_RS_NO_DECODE_DURING_PREFILL for what it is meant to tell us.
+        if envs.ATOM_RS_NO_DECODE_DURING_PREFILL and self.group_prefill_busy:
+            self._no_decode_ticks += 1
+            if self._no_decode_ticks % _DECODE_CAP_REPORT_EVERY == 1:
+                logger.info(
+                    "ATOM_RS_NO_DECODE_DURING_PREFILL: suppressed decode on "
+                    "%d ticks so far (prefill in flight somewhere in the "
+                    "group); this is a DIAGNOSTIC, not a serving mode",
+                    self._no_decode_ticks,
+                )
+            return None
+
         scheduled_seqs: dict[int, Sequence] = {}
         num_scheduled_tokens: list[int] = []
         scheduled_spec_decode_tokens: dict[int, np.ndarray] = {}
 
+        # This tick's seq bound. Normally `max_num_seqs`, which the running
+        # queue is already under, so every running sequence is scheduled and
+        # the queue's order is immaterial. Under the straggler cap it is far
+        # smaller and sequences ARE left behind, which is what makes the
+        # restore below load-bearing (`settle_decode_cap`).
+        capped = self._decode_seq_cap
+        seq_budget = (
+            self.max_num_seqs if capped is None else min(capped, self.max_num_seqs)
+        )
+
         with self._prefill_lock:
-            while self.running and len(scheduled_seqs) < self.max_num_seqs:
+            while self.running and len(scheduled_seqs) < seq_budget:
                 seq = self.running.popleft()
                 while not self.block_manager._has_page_units(
                     self.block_manager.append_blocks_needed(
@@ -8618,7 +8847,7 @@ class DecodeScheduler(Scheduler):
         if not scheduled_seqs:
             return None
 
-        self.running.extendleft(reversed(scheduled_seqs.values()))
+        self._restore_running(scheduled_seqs.values(), capped=capped is not None)
 
         total_tokens_num_decode = sum(num_scheduled_tokens)
 

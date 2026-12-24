@@ -376,6 +376,38 @@ class FusedMoEConfig:
         return self.moe_parallel_config.use_rccl_kernels
 
 
+def disagg_decode_step_tokens(atom_config) -> int | None:
+    """Rows a RapidServe DECODE process can ever present to the MoE in a step,
+    or None when this process is not one.
+
+    The decode half never forwards a prefill chunk -- prefill runs in its
+    paired process. Its widest step is ``max_num_seqs`` requests each carrying
+    ``num_speculative_tokens + 1`` rows (the verify width every decode step is
+    charged at, see `ModelRunner.capture_cudagraph`'s `full_q_len`). With this
+    deployment's 128 seqs and mtp_k=6 that is 896 rows, against a
+    ``max_num_batched_tokens`` of 16384: an 18x over-reservation.
+
+    It is not free, and under RapidServe it is not even paid by this process.
+    A pair shares one GPU, and the PREFILL process sizes the KV cache from
+    what is left on the device (`ModelRunner._kv_budget_extra_reserve`'s
+    `non_torch`, which is derived from the device's own free/total and so
+    measures the whole decode process). Every byte decode reserves for MoE
+    staging it cannot use is a byte the pair's KV pool does not get -- and the
+    prefix cache lives in that pool, so it comes out of prefix reuse.
+
+    Measured on 8xMI355X, DeepSeek-V4-Pro-0813: 44,685 KV blocks per rank
+    under RapidServe against a baseline's 65,459, with the agentx profiling
+    window recomputing 18.3% more of each prompt as a result.
+    """
+    if not getattr(atom_config, "disagg_is_decode", False):
+        return None
+    seqs = getattr(atom_config, "disagg_decode_max_num_seqs", None)
+    seqs = int(seqs or atom_config.max_num_seqs)
+    spec = getattr(atom_config, "speculative_config", None)
+    q = 1 if spec is None else int(getattr(spec, "num_speculative_tokens", 0) or 0) + 1
+    return max(1, seqs * q)
+
+
 def moe_kernel_token_capacity(
     atom_config,
     *,
@@ -396,6 +428,26 @@ def moe_kernel_token_capacity(
     applies at ``dp_size == 1`` too.
     """
     tokens = atom_config.max_num_batched_tokens
+    # A RapidServe decode process is sized by what IT can schedule, not by the
+    # prefill chunk budget it will never see. `min`, not a replacement: a
+    # deployment whose prefill budget is already the narrower of the two keeps
+    # it.
+    decode_tokens = disagg_decode_step_tokens(atom_config)
+    if decode_tokens is not None and decode_tokens < tokens:
+        logger.info(
+            "RapidServe decode: MoE token capacity %d -> %d rows "
+            "(max_num_seqs=%d x (num_speculative_tokens+1)); "
+            "max_num_batched_tokens=%d is the PREFILL chunk budget and this "
+            "process never forwards one.",
+            tokens,
+            decode_tokens,
+            int(
+                getattr(atom_config, "disagg_decode_max_num_seqs", None)
+                or atom_config.max_num_seqs
+            ),
+            tokens,
+        )
+        tokens = decode_tokens
     if use_all2all:
         return tokens
     repeat = max(int(dp_logical_ratio), 1)

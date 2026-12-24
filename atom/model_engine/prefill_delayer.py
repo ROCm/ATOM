@@ -1215,8 +1215,16 @@ class PrefillDelayer:
             if n_unreachable > 0:
                 if stalled:
                     return self._fire("stall", g_pending)
+                # Bounded by the gate's own width, NOT open to the end of the
+                # buffer. The adaptive block is appended AFTER the gate, so an
+                # open slice hands `_Gate` those slots too -- "takes 6
+                # positional arguments but 14 were given" -- on the first tick
+                # a cost gate reaches this with `prefill_admit_policy=adaptive`.
+                # Latent until something lengthened the buffer; found when
+                # something did.
                 if self._cost_gate and self._alignment_wait_paid(
-                    _Gate(*reduced[self._gate_at :]), g_running_dec
+                    _Gate(*reduced[self._gate_at : self._gate_at + len(_Gate._fields)]),
+                    g_running_dec,
                 ):
                     return self._fire("cost", g_pending)
             return self._hold(g_pending)

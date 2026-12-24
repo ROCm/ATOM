@@ -578,6 +578,169 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_MORI_EP_BLOCK_NUM": lambda: int(
         os.getenv("ATOM_MORI_EP_BLOCK_NUM", os.getenv("MORI_EP_BLOCK_NUM", "0")) or 0
     ),
+    # RAPIDSERVE ONLY. Cap the decode batch, in sequences, on the rank holding
+    # the most prefill tokens in flight on its paired engine. 0 (default) = no
+    # cap. 1 is the shape the feature was asked for; the value is the knob so
+    # the depth can be swept without a code change.
+    #
+    # Why: a pair's prefill and decode share one GPU, and under DP attention
+    # the ranks step in lockstep, so the group's step is only as quick as its
+    # slowest rank -- which is the one whose device is busiest with prefill.
+    # Backing that rank's decode down yields the device to the prefill it is
+    # already behind on. Only one rank is capped a tick (the argmax, ties to
+    # the lowest index), decided off the row `PrefillDelayer` exchanges on the
+    # reduce it already runs each tick, so every rank reaches the same verdict
+    # with no collective of its own.
+    #
+    # REQUIRES ragged decode to be in force (ATOM_DP_RAGGED_DECODE, and the
+    # runner's MoRI verdict with it). Without it the capped rank pads back up
+    # to `max_bs_across_dp` and runs the group's rows anyway -- identical work,
+    # fewer tokens decoded, a strict loss. The scheduler can see the env but
+    # NOT the runner's transport verdict, so this is a documented precondition
+    # rather than an enforced one: set both, or neither.
+    #
+    # The capped rank serves its sequences round-robin. Uncapped, every running
+    # sequence is scheduled each tick and the queue order never matters; capped,
+    # the ones left behind would otherwise never be reached.
+    #
+    # MEASURED, AND IT DOES NOT HELP on 8xMI355X / V4-Pro / 8192-1024 c=128,
+    # 1280 prompts, same warm-up sequence both arms (512-prompt warm-up then
+    # two measured runs). 22 cap activations, 0 faults, 512/512 and 1280/1280:
+    #
+    #            run 1    run 2
+    #   cap 0    45657    37949
+    #   cap 1    43136    37675      (-5.5%, -0.7%)
+    #
+    # Neutral to slightly negative, inside a run-to-run spread that is itself
+    # ~18% here (both arms drop the same way from run 1 to run 2).
+    #
+    # WHY, and it is structural rather than a tuning problem: rapidserve
+    # locksteps prefill on purpose. `build_prefill_batch` returns on
+    # `skip_delayer` until EVERY rank is free, so all eight dispatch on the
+    # same tick and chunk at the same `max_num_batched_tokens` ceiling. The
+    # exchanged row shows it -- (11958, 12958, 16246, 16349, 16355, 16302,
+    # 16369, 16296): eight ranks prefilling at once, the "straggler" ahead of
+    # the runner-up by 14 tokens, 0.1%. The argmax is therefore choosing among
+    # near-equals, and the rank it caps is close to arbitrary.
+    #
+    # That cluster is WORKLOAD-SPECIFIC, and the margin gate above exists
+    # because of it. On AGENTX the rows look nothing like it -- prompts run
+    # 62k at p50 to 650k at p99, so final chunks are uneven and real outliers
+    # appear: (4241, 3584, 5048, 192, 16384, 768, 1080, 2304), rank 4 at 3.2x
+    # the runner-up; (129, 464, 512, 512, 1983, 3428, 3072, 16384), 4.8x. The
+    # cap fires there, as intended.
+    #
+    # It just fires RARELY. Over 6288 sampled skipped ticks of an agentx run
+    # (cap=1, margin=2.0, min_ranks=4) the busiest/runner-up ratio was 1.00 at
+    # p50, p75 AND p90 -- most ticks have two or more ranks on an identical
+    # count -- with a long thin tail to 32x. Only 1.1% of ticks clear a 2.0
+    # margin and 1.8% clear 1.5, so loosening the margin buys ~60% more
+    # firings of something that still touches ~2% of ticks. Measured against
+    # ragged alone on that run: out tok/s 1669.5 vs 1664.6 (+0.3%), ITL 42.63
+    # vs 43.91, TTFT 13221 vs 12803 -- all inside the noise, which is what a
+    # 1%-duty-cycle policy should look like.
+    #
+    # So this stays off: correct, demonstrably firing on real stragglers, and
+    # too rare on the workloads measured so far to move a number. Reviving it
+    # means finding a workload where stragglers are COMMON, not lowering the
+    # margin until it fires on the ties.
+    "ATOM_RS_PREFILL_STRAGGLER_DECODE_CAP": lambda: _nonnegative_int_env(
+        "ATOM_RS_PREFILL_STRAGGLER_DECODE_CAP", 0
+    ),
+    # Log engine-loop iteration timing every N iterations; 0 (default) = off.
+    # Wraps `EngineCore._process_engine_step`, which EVERY engine shares --
+    # rapidserve's decode engine overrides only `_process_engine_step_inner` --
+    # so baseline and rapidserve report the same quantity and the two numbers
+    # can be put side by side. Reports mean/p50/p90/p99/max in ms over the
+    # window, plus how many iterations returned work-complete.
+    #
+    # N=1 is the special case: one compact line PER ITERATION
+    # ("<role> step 1.234 ms work=1") instead of windowed percentiles, which
+    # over a window of one would print the same number five times. Verbose by
+    # design -- an idle engine polls thousands of times a second -- so use it
+    # for a short capture, not a run left running.
+    #
+    # N>1 sorts the window, so keep it in the thousands rather than the
+    # millions: the cost is one perf_counter pair an iteration plus an
+    # O(N log N) sort every N of them.
+    "ATOM_LOG_STEP_TIMING_EVERY": lambda: _nonnegative_int_env(
+        "ATOM_LOG_STEP_TIMING_EVERY", 0
+    ),
+    # RAPIDSERVE: let the DECODE half sample the first generated token (T0)
+    # instead of the prefill half. 0 (default) keeps prefill sampling.
+    #
+    # Prefill's only host block is `sampled.view(-1).tolist()` -- T0 crosses a
+    # process boundary and ZMQ carries bytes, not device pointers, so the copy
+    # itself cannot be avoided. What CAN be avoided is the reason for it.
+    # With this on, prefill writes KV and replies; nothing else in its step
+    # needs a host value, so `compute_logits`, the sampler, that `.tolist()`
+    # and `_prefill_propose_drafts` all drop out -- four of the seven phases
+    # the prefill timer reports, and the only synchronous one among them.
+    #
+    # Decode then samples T0 on its first decode step for the sequence, from
+    # the LAST PROMPT POSITION: promotion appends no T0, so the staging window
+    # (`offset = num_tokens - num_rejected - num`) lands on
+    # `[last prompt token, EOS x mtp_k]` instead of `[T0, drafts x mtp_k]`.
+    # Same width, same graph bucket, one row shifted.
+    #
+    # COSTS ONE UNSPECULATED STEP per request: those trailing EOS are
+    # placeholders, so the first verify accepts nothing and emits one token.
+    # They are required, not incidental -- a decode sequence must arrive with
+    # `mtp_k` drafts or EagleProposer scatters an out-of-range anchor index,
+    # and `num_placeholder_tokens` is what keeps the EOS out of the output and
+    # out of a recomputed context. This is the same degraded path P/D already
+    # takes, whose producer likewise "never speculates".
+    #
+    # Also moves T0 one decode step later, so expect TTFT to pay for what
+    # prefill saves; that trade is the thing worth measuring.
+    "ATOM_RS_DECODE_SAMPLES_T0": lambda: _flag_env("ATOM_RS_DECODE_SAMPLES_T0", "0"),
+    # DIAGNOSTIC, rapidserve only. Schedule NO decode on any rank while a
+    # prefill batch is in flight anywhere in the group, making the pair run
+    # prefill and decode strictly one after the other instead of overlapping
+    # them on separate streams.
+    #
+    # It exists to answer one question: is rapidserve's ~26% agentx deficit
+    # against plain serving caused by the OVERLAP itself -- contention, the CU
+    # split, collectives interfering -- or by everything else it does (two
+    # processes a GPU, the IPC hand-off, the extra group)? The non-rapidserve
+    # baseline already serialises the two (a step is prefill or decode, never
+    # both, with mixed batching off), so with this on rapidserve should behave
+    # like it. Performance near baseline indicts the overlap; performance
+    # still far below it exonerates the overlap and points elsewhere.
+    #
+    # Keyed on the GROUP's busy flag, not the rank's own, so every decode rank
+    # suppresses on the same tick -- they share collectives, and a rank
+    # skipping one its peers entered is a hang. The ranks still run a dummy
+    # decode forward on those ticks (`busy_loop` supplies it for whoever has
+    # no batch), so this is not quite free: it is a diagnostic, not a mode.
+    "ATOM_RS_NO_DECODE_DURING_PREFILL": lambda: _flag_env(
+        "ATOM_RS_NO_DECODE_DURING_PREFILL", "0"
+    ),
+    # How far ahead the busiest rank must be before it counts as a straggler:
+    # it caps only when it holds this MULTIPLE of the runner-up's in-flight
+    # prefill tokens. 1.0 would cap whichever rank is ahead by a single token.
+    #
+    # The default is 1.5 because the measured row is a cluster, not a
+    # distribution with a tail: (11958, 12958, 16246, 16349, 16355, 16302,
+    # 16369, 16296), top two 0.1% apart. Rapidserve locksteps prefill, so
+    # every rank chunks at the same ceiling and "most tokens" is a coin flip
+    # among equals -- capping on it measured neutral-to-negative. A margin is
+    # what makes the policy fire on a real outlier instead.
+    "ATOM_RS_PREFILL_STRAGGLER_MARGIN": lambda: _positive_float_env(
+        "ATOM_RS_PREFILL_STRAGGLER_MARGIN", "1.5"
+    ),
+    # How many ranks must really be prefilling before the cap applies at all.
+    #
+    # A rank the decode half dispatched no batch for contributes 0 to the row.
+    # Its prefill engine still forwards -- the group runs one forward per step
+    # and a rank without work runs a DUMMY, one sequence of `mtp_k + 1` tokens,
+    # whose cost is the collective wait rather than compute. With only a
+    # couple of ranks genuinely prefilling, the step is set by those ranks and
+    # shrinking one rank's decode batch does not shorten it; it only decodes
+    # less. Default 3: more than "a couple".
+    "ATOM_RS_PREFILL_STRAGGLER_MIN_RANKS": lambda: _nonnegative_int_env(
+        "ATOM_RS_PREFILL_STRAGGLER_MIN_RANKS", 3
+    ),
     # Per-rank cap on in-flight load-balanced requests. 0 sprays the whole
     # offline batch up front. >0 holds the rest and refills a rank only as it
     # finishes, so ranks finish prefilling together and the tail stays
