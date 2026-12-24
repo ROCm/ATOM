@@ -770,6 +770,12 @@ use different `group`s.
 | **ATOM_LOG_LEVEL** | str | `INFO` | Standard Python logging level name for ATOM's `atom` logger and its console handler (for example, `DEBUG`, `WARNING`, or `ERROR`). `NOTSET` and invalid names fall back to `INFO`. Each ATOM record is printed once: by the application's handlers on the root logger when it has any (for example after `logging.basicConfig`), in the application's format; otherwise by ATOM's own console handler. The root logger's level does not filter ATOM records; this variable does. The diffusion server's `--log-level` overrides this variable for the server and its workers. This does not control AITER logging; set `AITER_LOG_LEVEL` separately for the AITER library. |
 | **ATOM_LOG_MORE** | bool | 0 (false) | If set to `1`, ATOM's own console handler uses a verbose format (includes process name, PID, path, line number, function name). Records printed by the application's root-logger handlers keep the application's format. |
 
+## Speculative decoding
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| **ATOM_POST_REPLY_DRAFTER** | bool | 1 (true) | Overlap speculative draft proposal with the ZMQ reply and `EngineCore` scheduling on `forward` step RPCs when deferred output is active on an eligible `ModelRunner` driven by `AsyncIOProc`. Disabled automatically on non-step or nested `forward()` calls, `ModelRunner` subclasses (`RapidServeModelRunner`, `RLHFModelRunner`), PD KV-producers, shared-block KV pools (`umbp_pool` with `share_ratio > 0` / `KVPoolMemory.shares_blocks`), prefill steps when a KV connector is configured, and `context_kv_only` or `verify_scheduler` drafters. Because post-reply drafting runs inside `forward()`, `@with_eplb_forward_monitor` commits expert load and advances EPLB after the post-reply draft on every rank (both `include_draft_layers=False` and `True`). Set to `0` to draft inline before replying (`DraftGraph`'s 2-slot output ring remains active). |
+
 ## Garbage collection
 
 CPython's generation-2 pass is stop-the-world and walks every tracked

@@ -359,8 +359,8 @@ def test_a_replay_hands_back_a_value_not_the_recordings_own_storage(
 
     ids = torch.full((4, 3), 9, dtype=torch.int32)
     conf = torch.zeros(4, 3)
-    g = _graph(epilogue=lambda out, running_bs, **rows: out, capture_epilogue=True)
-    req_graph_recordings.add(4, (ids, conf))
+    g = _graph(epilogue=lambda *_, **__: (ids, conf), capture_epilogue=True)
+    g.warmup(4)
 
     got_ids, got_conf = g.run(
         4, **g.stage(4, {"row": torch.zeros(4, dtype=torch.int32)})
@@ -383,8 +383,8 @@ def test_a_replay_hands_back_an_output_the_forward_owns_without_a_copy(
     ids = torch.full((4, 3), 9, dtype=torch.int32)
     conf = torch.zeros(4, 3)
     req_graph_recordings.owned.append(ids)
-    g = _graph(epilogue=lambda out, running_bs, **rows: out, capture_epilogue=True)
-    req_graph_recordings.add(4, (ids, conf))
+    g = _graph(epilogue=lambda *_, **__: (ids, conf), capture_epilogue=True)
+    g.warmup(4)
 
     got_ids, got_conf = g.run(
         4, **g.stage(4, {"row": torch.zeros(4, dtype=torch.int32)})
@@ -486,3 +486,40 @@ def test_unsupported_capture_still_warms_both_halves(monkeypatch):
     assert g.warmup(2) is None
     assert calls == ["backbone", "head"]
     assert not g.is_captured(2)
+
+
+@pytest.mark.parametrize("ladder", [(8, 4), (4, 8)])
+def test_draft_graph_two_slot_ring_mixed_and_release(req_graph_recordings, ladder):
+    from atom.spec_decode.draft_graph import _grow_ring_slot
+
+    i32, i64, owned8 = torch.int32, torch.int64, torch.zeros((8, 3))
+    req_graph_recordings.owned.append(owned8)
+    p4, p8 = torch.ones((4, 3), dtype=i32), torch.full((8, 3), 2, dtype=i32)
+    pc, po = torch.full((4, 3), 0.5), torch.ones((4, 3), dtype=i32)
+    kw = {"epilogue": lambda o, bs, **_r: o, "capture_epilogue": True}
+    o4, o8 = (p4, pc, po), (p8, owned8, None)
+    g = _graph(forward=lambda bs, **_r: o4 if bs == 4 else o8, **kw)
+    with torch.inference_mode():
+        for bs in ladder:
+            g.warmup(bs)
+        (s0, c0, o0), (s1, c1, o1) = g._out_ring
+        assert s0.shape == s1.shape == (8, 3) and s0.data_ptr() != s1.data_ptr()
+        assert c0.shape == c1.shape == o0.shape == o1.shape == (4, 3)
+        assert _grow_ring_slot(s0, torch.zeros((4, 5), dtype=i32), 1).shape == (4, 5)
+        assert _grow_ring_slot(s0, torch.zeros((4, 3), dtype=i64), 1).dtype == i64
+        z4, z8 = {"row": torch.zeros(4, dtype=i32)}, {"row": torch.zeros(8, dtype=i32)}
+        p4.fill_(11), pc.fill_(0.25), po.fill_(3)
+        a0, ac, ao = g.run(4, **g.stage(4, z4))
+        p4.fill_(12), pc.fill_(0.75), po.fill_(4)
+        b0, bc, bo = g.run(4, **g.stage(4, z4))
+        assert (a0.shape, int(a0[0, 0]), float(ac[0, 0])) == ((4, 3), 11, 0.25)
+        assert (int(ao[0, 0]), int(b0[0, 0]), float(bc[0, 0])) == (3, 12, 0.75)
+        assert int(bo[0, 0]) == 4 and [x.data_ptr() for x in (a0, ac, b0, bc, bo)] == [
+            x.data_ptr() for x in (s0, c0, s1, c1, o1)
+        ]
+    p8.fill_(22)
+    d0, dc, do = g.run(8, **g.stage(8, z8))
+    assert (d0.shape, d0.data_ptr(), int(d0[7, 2])) == ((8, 3), s0.data_ptr(), 22)
+    assert dc is owned8 and do is None
+    g.release_graphs()
+    assert g._out_ring is None and g._out_slot == 0

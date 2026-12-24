@@ -325,6 +325,8 @@ class AsyncIOProc:
                     if func_name == "process_kvconnector_output":
                         with self._kv_meta_lock:
                             out = func(*call_args)
+                    elif func_name == FORWARD_RPC:
+                        out = runner.forward_step_rpc(*call_args, self.primary_output)
                     else:
                         out = func(*call_args)
                 if need_barrier and self.all_ranks_barrier is not None:
