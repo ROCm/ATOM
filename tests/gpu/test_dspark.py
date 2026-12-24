@@ -125,6 +125,7 @@ def test_the_sampled_block_chains_positions_through_the_shared_head(monkeypatch)
         top_p=per_req,
         seed=None,
         work=(None,) * len(MarkovWork._fields),
+        race=None,
     )
     calls = []
     # The op's own parameters, as its fake (which torch requires to match) has
@@ -164,6 +165,7 @@ def test_a_sharded_sampled_block_keeps_the_whole_vocabs_counters(monkeypatch):
         top_p=per_req,
         seed=None,
         work=(None,) * len(MarkovWork._fields),
+        race=None,
     )
     shard = VocabShard(vocab_size // world, 1, world)
     calls = []

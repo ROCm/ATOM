@@ -57,7 +57,13 @@ def test_cpu_hot_set_can_change_and_explicit_removal_is_safe():
 
 
 def test_cpu_policy_is_available_through_lmcache_registry():
-    from lmcache.v1.storage_backend.cache_policy import get_cache_policy
+    from atom.kv_transfer.offload._lmcache_compat import import_inprocess
+
+    get_cache_policy = import_inprocess(
+        "lmcache.v1.storage_backend.cache_policy",
+        "lmcache.inprocess.v1.storage_backend.cache_policy",
+        "get_cache_policy",
+    )
 
     register_slru_policy()
     assert isinstance(get_cache_policy("ATOM_SLRU"), SLRUCachePolicy)
@@ -65,9 +71,14 @@ def test_cpu_policy_is_available_through_lmcache_registry():
 
 @pytest.mark.parametrize("rank_zero_only", [False, True])
 def test_offload_configuration_keeps_lookup_scope_explicit(monkeypatch, rank_zero_only):
-    from lmcache.v1.config import LMCacheEngineConfig
-
+    from atom.kv_transfer.offload._lmcache_compat import import_inprocess
     from atom.kv_transfer.offload.config import build_lmcache_config
+
+    LMCacheEngineConfig = import_inprocess(
+        "lmcache.v1.config",
+        "lmcache.inprocess.v1.config",
+        "LMCacheEngineConfig",
+    )
 
     monkeypatch.setattr(
         LMCacheEngineConfig,
@@ -126,9 +137,14 @@ def test_sync_loading_remains_supported(monkeypatch):
 
 @pytest.mark.parametrize("source", ["env", "extra"])
 def test_slru_config_normalizes_case_and_whitespace(monkeypatch, source):
-    from lmcache.v1.storage_backend.cache_policy import get_cache_policy
-
+    from atom.kv_transfer.offload._lmcache_compat import import_inprocess
     from atom.kv_transfer.offload.config import build_lmcache_config
+
+    get_cache_policy = import_inprocess(
+        "lmcache.v1.storage_backend.cache_policy",
+        "lmcache.inprocess.v1.storage_backend.cache_policy",
+        "get_cache_policy",
+    )
 
     monkeypatch.setenv("LMCACHE_ENABLE_ASYNC_LOADING", "false")
     monkeypatch.setenv(
