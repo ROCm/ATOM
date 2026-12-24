@@ -44,15 +44,25 @@ def _atom_config(*, hidden: int, layers: int, experts: int):
             ),
             False,
         ),
-        (None, False),
     ],
-    ids=["35b-a3b", "397b", "non-qwen", "no-config"],
+    ids=["35b-a3b", "397b", "non-qwen"],
 )
 def test_scope_matches_only_35b_a3b(monkeypatch, atom_config, expected):
     monkeypatch.setattr(
         qwen35_plugin_scope, "get_current_atom_config", lambda: atom_config
     )
     assert qwen35_plugin_scope.use_qwen35_vllm_attention_patch() is expected
+
+
+def test_scope_is_off_without_a_current_config(monkeypatch):
+    # The real accessor asserts when no config is set; a vLLM-built model
+    # without one keeps vLLM's attention.
+    import atom.config
+
+    monkeypatch.setattr(atom.config, "_current_atom_config", None)
+    with pytest.raises(AssertionError):
+        atom.config.get_current_atom_config()
+    assert qwen35_plugin_scope.use_qwen35_vllm_attention_patch() is False
 
 
 def test_attention_new_patch_routes_only_supported_qwen35(monkeypatch):
