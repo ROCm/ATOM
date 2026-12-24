@@ -520,33 +520,37 @@ atomesh launch --backend vllm --kv-events --kv-storage-weight 0.9 --kv-storage-s
   '{"id": "p-store", "model": "<served model name>",
     "backend": {"mooncake_admin": ["http://<master host>:<master --metrics_port>"]},
     "key_rule": {"vllm_block": {"key_prefix": "<model dir>@tp_rank:0@pcp0@dcp0@pp_rank:0@group:<n>",
-                                "hash": "sha256", "seed": "<PYTHONHASHSEED>",
-                                "hash_block_tokens": <h>, "block_tokens": <b>}},
+                                "hash_algo": "sha256", "seed": "<PYTHONHASHSEED>",
+                                "hash_block_size": <h>, "block_size": <b>}},
     "readers": ["http://<prefill host>:*"]}' ...
 ```
 
 The key rule is the engines': `key_prefix` is a key of the connector up to its last `@`
 (`[<cache_prefix>@]<model dir>@tp_rank:0@pcp0@dcp0@pp_rank:0@group:<n>`, `<model dir>`
 the last component of the model's path and `<n>` the stored group's number among those
-the connector stores), `hash` is `--prefix-caching-hash-algo` (`sha256`, vLLM's default,
-or `sha256_cbor`), `seed` the engines' `PYTHONHASHSEED` (leave it out where they set
-none), `block_tokens` the stored group's block size and `hash_block_tokens` the engine's
+the connector stores), `hash_algo` is `--prefix-caching-hash-algo` (`sha256`, vLLM's
+default, or `sha256_cbor`), `seed` the engines' `PYTHONHASHSEED` (leave it out where they
+set none), `block_size` the stored group's block size and `hash_block_size` the engine's
 hash block size: the same, unless the engine sets a `prefix_match_unit`. DeepSeek-V4.1
 with vLLM's defaults caches the prefix of one group, the fifth of its six: blocks and
-hash blocks of 128 tokens, and `group:0` in its keys. `lookahead_tokens`, 0 by default,
-is vLLM's `num_hash_lookahead_tokens`. `readers` lists the workers that read the store,
-by URL, `*` standing for any run of characters; a rank of a DP-aware worker is named by
+hash blocks of 128 tokens, and `group:0` in its keys. `num_lookahead_tokens`, 0 by
+default, is vLLM's `num_hash_lookahead_tokens`, where the revision has one. `readers`
+lists the workers that read the store, by URL, `*` standing for any run of characters; a
+rank of a DP-aware worker is named by
 the worker's URL or by its own, `<url>@<rank>`; only prefill and regular workers of the
 model are asked for. An admin URL carries no user, password, query or fragment, and
 `key_prefix` no comma: the admin service is asked for `keys=k1,k2`, without
 credentials, and a source that has either is refused at startup. A text prompt's keys
 follow from its tokens; the engines must hash
 alike, so every one sets the same `PYTHONHASHSEED` or none. The rule is verified for
-vLLM `8a13616`, the DeepSeek-V4.1 image's, alone: the connector of another revision can
-key otherwise. vLLM `0b3ba88`, the default `VLLM_COMMIT` of `docker/Dockerfile`, keys a
-stored block longer than a hash block by its hash blocks' hashes concatenated and,
-without `PYTHONHASHSEED`, starts the hash chain from random bytes of each process: such
-engines' blocks are not found by this rule, and nothing reports an error. The connector's
+vLLM `8a13616`, the DeepSeek-V4.1 image's, and for vLLM 0.31.0 (`db9527a`, which
+`atom/plugin/vllm/vllm-version.env` pins as this is written) with `num_lookahead_tokens`
+left at 0: that revision hashes no lookahead tokens, and with more the rule gives keys
+none of its engines writes. The connector of another revision can key otherwise: vLLM
+0.22.0 (`0b3ba88`) keys a stored block longer than a hash block by its hash blocks'
+hashes concatenated and, without `PYTHONHASHSEED`, starts the hash chain from random
+bytes of each process: such engines' blocks are not found by this rule, and nothing
+reports an error. The connector's
 own events,
 of `medium` `cpu`, do not reach an engine's stream where it runs beside another
 connector, as the prefill engines of a P/D deployment have it; where they do, they stay

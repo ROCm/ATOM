@@ -643,7 +643,7 @@ async fn a_declared_store_is_read_by_the_vllm_worker_it_names() {
         )
         .await;
     let rule = json!({"key_prefix": "mock-model@tp_rank:0@pcp0@dcp0@pp_rank:0@group:4",
-        "seed": "0", "hash_block_tokens": 8, "block_tokens": 128});
+        "seed": "0", "hash_block_size": 8, "block_size": 128});
     let store = json!({"id": "p-store", "model": "mock-model",
         "backend": {"mooncake_admin": [admin]}, "key_rule": {"vllm_block": rule},
         "readers": ["http://127.0.0.1:*"]});
@@ -672,9 +672,9 @@ async fn a_declared_store_is_read_by_the_vllm_worker_it_names() {
     let shown = &stores[0]["key_rule"]["vllm_block"];
     assert_eq!(
         (
-            &shown["hash"],
-            &shown["hash_block_tokens"],
-            &shown["block_tokens"]
+            &shown["hash_algo"],
+            &shown["hash_block_size"],
+            &shown["block_size"]
         ),
         (&json!("sha256"), &json!(8), &json!(128))
     );
@@ -781,7 +781,7 @@ async fn a_worker_registered_again_under_another_model_leaves_its_declared_store
     let source = json!({"endpoint": "tcp://127.0.0.1:1", "topic": "", "block_size": 4});
     let ranks = json!({"0": source, "1": source});
     let rule = json!({"key_prefix": "mock-model@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0",
-        "seed": "0", "hash_block_tokens": 8, "block_tokens": 128});
+        "seed": "0", "hash_block_size": 8, "block_size": 128});
     let store = json!({"id": "p-store", "model": "mock-model",
         "backend": {"mooncake_admin": [format!("http://127.0.0.1:{admin_port}")]},
         "key_rule": {"vllm_block": rule}, "readers": [url]});
