@@ -71,9 +71,10 @@ class _ThreadTransferState:
         self._pack_stream = None
         self._copy_stream = None
         # A connector that stages on the forward's stream (`compute_stream_provider`:
-        # the Mooncake Store) runs both legs on it, so offload kernels never run
-        # concurrently with forward kernels; `run_staged_pipeline` then skips the
-        # cross-stream handshake entirely. Anyone else gets side streams.
+        # a KV store with `STAGES_ON_FORWARD_STREAM`) runs both legs on it, so its
+        # offload kernels never run concurrently with forward kernels;
+        # `run_staged_pipeline` then skips the cross-stream handshake entirely.
+        # Anyone else gets side streams.
         self._provider = compute_stream_provider
         self._pinned_stream = (
             compute_stream_provider() if use_cuda and compute_stream_provider else None
