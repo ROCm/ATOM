@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from atom.model_ops.qwen4_exp.qsa_cache_rules import qsa_raw_rows
+from atom.model_ops.qwen4_exp.qsa_cache_rules import qsa_raw_rows_per_page
 from atom.models.qwen38.mono.config import BATCHES, KV_BLOCK, SPEC
 from atom.models.qwen38.mono.families import FP8BLOCK, QUARK
 from atom.models.qwen38.mono.kernels import dual, recipe
@@ -42,7 +42,7 @@ def _resources(kind, batch, family):
         table_width=4096,
         family=family,
         replay=REPLAY,
-        raw_rows=qsa_raw_rows(KV_BLOCK, G.index_compress, SPEC - 1),
+        raw_rows_per_page=qsa_raw_rows_per_page(KV_BLOCK, G.index_compress, SPEC - 1),
     )
     plan(prog)
     launcher = build(prog)
@@ -63,8 +63,10 @@ _CPU_AOT_SPILLS = {("delta", 4)}
 
 
 @pytest.mark.parametrize("layer_kind", ["qsa", "mtp"])
-def test_the_indexer_addresses_the_raw_rows_the_layer_is_built_with(layer_kind):
-    """The target's and the drafter's ``Indexer`` take the raw-row count from ``compose_layer`` (``Kernels.raw_rows``,
+def test_the_indexer_addresses_the_raw_rows_per_page_the_layer_is_built_with(
+    layer_kind,
+):
+    """The target's and the drafter's ``Indexer`` take the raw-row count from ``compose_layer`` (``Kernels.raw_rows_per_page``,
     the count ``QSAPools`` checks the bound caches against), not from their own constants. 32 is a count the
     default ``ATOM_QSA_RAW_WINDOW`` (16) cannot give: a power of two that tiles the 64-token page and holds a step's
     ``compress_ratio + num_spec`` rows.
@@ -76,10 +78,29 @@ def test_the_indexer_addresses_the_raw_rows_the_layer_is_built_with(layer_kind):
         Scenario(BATCHES[0], SPEC),
         geo=G,
         table_width=4096,
-        raw_rows=32,
+        raw_rows_per_page=32,
     )
-    assert qsa_raw_rows(KV_BLOCK, G.index_compress, SPEC - 1) != 32
-    assert [b.raw_rows for b in blocks if isinstance(b, Indexer)] == [32]
+    assert qsa_raw_rows_per_page(KV_BLOCK, G.index_compress, SPEC - 1) != 32
+    assert [b.raw_rows_per_page for b in blocks if isinstance(b, Indexer)] == [32]
+
+
+def test_the_indexer_has_no_default_raw_rows_per_page():
+    """A new ``Indexer`` caller names its raw-row count: no default silently builds whole-page addressing over a
+    windowed cache."""
+    from atom.models.qwen38.mono.kernels.blocks.indexer import Indexer
+
+    with pytest.raises(TypeError, match="raw_rows_per_page"):
+        Indexer(G.indexer, kv_block=KV_BLOCK)
+    assert (
+        Indexer(
+            G.indexer, kv_block=KV_BLOCK, raw_rows_per_page=KV_BLOCK
+        ).raw_rows_per_page
+        == 0
+    )
+    assert (
+        Indexer(G.indexer, kv_block=KV_BLOCK, raw_rows_per_page=16).raw_rows_per_page
+        == 16
+    )
 
 
 @pytest.mark.parametrize("batch", BATCHES)

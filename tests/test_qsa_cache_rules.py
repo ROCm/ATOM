@@ -15,7 +15,7 @@ from atom.model_ops.qwen4_exp.qsa_cache_rules import (
     qsa_cache_formats,
     qsa_page_segments,
     qsa_paged_layout_id,
-    qsa_raw_rows,
+    qsa_raw_rows_per_page,
     qsa_row_space,
 )
 from atom.model_ops.qwen4_exp.qsa_kv_transfer import check_kv_transfer
@@ -236,11 +236,15 @@ def test_the_raw_key_window_rows_a_page(
         monkeypatch.delenv("ATOM_QSA_RAW_WINDOW", raising=False)
     else:
         monkeypatch.setenv("ATOM_QSA_RAW_WINDOW", window)
-    assert qsa_raw_rows(block_size, ratio, num_spec) == rows
+    assert qsa_raw_rows_per_page(block_size, ratio, num_spec) == rows
 
 
-@pytest.mark.parametrize("window, raw_rows", [("16", 16), ("32", 32), ("0", None)])
-def test_the_page_namespace_tells_raw_windows_apart(monkeypatch, window, raw_rows):
+@pytest.mark.parametrize(
+    "window, raw_rows_per_page", [("16", 16), ("32", 32), ("0", None)]
+)
+def test_the_page_namespace_tells_raw_windows_apart(
+    monkeypatch, window, raw_rows_per_page
+):
     monkeypatch.setenv("ATOM_QSA_RAW_WINDOW", window)
     config = SimpleNamespace(
         kv_cache_dtype="fp8",
@@ -250,14 +254,14 @@ def test_the_page_namespace_tells_raw_windows_apart(monkeypatch, window, raw_row
         kv_cache_block_size=64,
         hf_config=SimpleNamespace(indexer_compress_ratio=4),
     )
-    assert qsa_page_segments(config).get("raw_rows") == raw_rows
+    assert qsa_page_segments(config).get("raw_rows_per_page") == raw_rows_per_page
 
 
 @pytest.mark.parametrize("window", ["8", "24", "48", "-16"])
 def test_the_raw_key_window_must_be_a_power_of_two_of_at_least_16(monkeypatch, window):
     monkeypatch.setenv("ATOM_QSA_RAW_WINDOW", window)
     with pytest.raises(ValueError, match="ATOM_QSA_RAW_WINDOW"):
-        qsa_raw_rows(64, 4)
+        qsa_raw_rows_per_page(64, 4)
 
 
 def test_the_layout_id_tells_the_ssm_storage_and_the_ple_planes_apart():

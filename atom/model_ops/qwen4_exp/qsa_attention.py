@@ -16,8 +16,9 @@ Three paged caches per layer, all riding the SAME block table as the main pool:
   * `raw_key_cache` -- the indexer's key BEFORE normalization. It has to be
     cached raw because a group's mean must be taken over raw keys, and a
     group can straddle a prefill chunk boundary. Only an open group reads it,
-    so a page keeps a window of `qsa_raw_rows` rows (token `t` in row
-    `t % rows`), or one row per token with the window off;
+    so a page keeps a window of `raw_rows_per_page` rows
+    (`qsa_raw_rows_per_page`; token `t` in row `t % raw_rows_per_page`), or
+    one row per token with the window off;
   * `compressed_key_cache` -- the pooled, normalized, rotated group key, one
     row per COMPLETE group, i.e. `block_size / compress_ratio` rows per block.
 
@@ -75,7 +76,7 @@ from atom.model_ops.qwen4_exp.ops.qsa import (
 from atom.model_ops.qwen4_exp.qsa_cache_rules import (
     QSA_ROWS,
     qsa_cache_formats,
-    qsa_raw_rows,
+    qsa_raw_rows_per_page,
     qsa_row_space,
 )
 from atom.plugin.prepare import is_plugin_mode
@@ -497,7 +498,7 @@ class Qwen4ExpAttention(nn.Module):
         self.raw_key_cache: torch.Tensor | None = None
         self.compressed_key_cache: torch.Tensor | None = None
         # Tokens a page, and whether the raw cache keeps only a window of
-        # each page (`qsa_cache_rules.qsa_raw_rows`): fixed by `bind_caches`.
+        # each page (`qsa_cache_rules.qsa_raw_rows_per_page`): fixed by `bind_caches`.
         self.cache_page_size = 0
         self.is_raw_key_windowed = False
         # Only allocated for multimodal serving; None means group positions are
@@ -614,7 +615,7 @@ class Qwen4ExpAttention(nn.Module):
         its leading columns; the returned selection is then a view of it.
         """
         index_q, raw_key = self.indexer.project_qk(hidden_states, positions)
-        page, windowed = self.cache_page_size, self.is_raw_key_windowed
+        page_size, windowed = self.cache_page_size, self.is_raw_key_windowed
         if not windowed:
             qsa_store_rows(self.raw_key_cache, qsa.slot_mapping, raw_key)
         if self.rope_position_cache is not None:
@@ -634,7 +635,7 @@ class Qwen4ExpAttention(nn.Module):
             position_cache=self.rope_position_cache,
             # Draft RoPE is one ahead of its logical cache slots.
             rope_position_offset=int(get_forward_context().context.is_draft),
-            page_size=page,
+            page_size=page_size,
             step_raw_key=raw_key if windowed else None,
         )
         if windowed:
@@ -647,7 +648,7 @@ class Qwen4ExpAttention(nn.Module):
                 qsa.slot_mapping,
                 qsa.token_to_req,
                 qsa.logical_positions,
-                page,
+                page_size,
                 raw_key,
             )
         normalized = self.indexer.normalize_compressed_keys(pooled, first_positions)
@@ -896,7 +897,12 @@ class Qwen4ExpAttention(nn.Module):
             k_cache,
             v_cache,
             query.new_zeros(
-                (pages, qsa_raw_rows(block, ratio), 1, self.indexer.index_head_dim)
+                (
+                    pages,
+                    qsa_raw_rows_per_page(block, ratio),
+                    1,
+                    self.indexer.index_head_dim,
+                )
             ),
             compressed,
             torch.zeros((pages, block, 1, 3), device=device, dtype=torch.int64),

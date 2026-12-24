@@ -110,7 +110,7 @@ class DraftRunner:
             q.raw_key_cache,
             q.compressed_key_cache,
             rope_positions=q.rope_position_cache,
-            raw_rows=self.kernels.raw_rows,
+            raw_rows_per_page=self.kernels.raw_rows_per_page,
         )
         m, counters = self.kernels.begin_step_buffers(batch, spec, width)
         sel = None if spec == 1 else selected_rows.reshape(batch)

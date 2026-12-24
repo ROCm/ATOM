@@ -346,20 +346,24 @@ def _addressing(spec):
     return table.cuda(), slots.reshape(-1).cuda(), rows.reshape(-1).cuda()
 
 
-def _earlier_raw(table, spec, raw_rows):
-    """The raw cache before the step (``raw_rows`` rows a page, token ``t`` in row ``t % raw_rows``): each request's
-    tokens before its step rows hold distinct keys (a window: its newest ``raw_rows`` of them), then a rejected
+def _earlier_raw(table, spec, raw_rows_per_page):
+    """The raw cache before the step (``raw_rows_per_page`` rows a page, token ``t`` in row ``t % raw_rows_per_page``): each request's
+    tokens before its step rows hold distinct keys (a window: its newest ``raw_rows_per_page`` of them), then a rejected
     draft's ``RAW_REJECTED`` rows from its first step row on (in a window, over closed groups' rows); rows no step
     reads ``RAW_EARLIER``."""
-    raw = torch.full((PAGES, raw_rows, 1, 128), RAW_EARLIER, dtype=torch.bfloat16)
+    raw = torch.full(
+        (PAGES, raw_rows_per_page, 1, 128), RAW_EARLIER, dtype=torch.bfloat16
+    )
     dims, table = torch.arange(128), table.cpu()
     for b, context in enumerate(CONTEXT):
         if b == PADDED:
             continue
         first = context - spec
-        for t in range(0 if raw_rows == 64 else first - raw_rows, first + spec):
+        for t in range(
+            0 if raw_rows_per_page == 64 else first - raw_rows_per_page, first + spec
+        ):
             key = ((t * 37 + dims) % 61 - 30) / 16 if t < first else RAW_REJECTED
-            raw[table[b, t // 64], t % raw_rows, 0] = key
+            raw[table[b, t // 64], t % raw_rows_per_page, 0] = key
     return raw.cuda()
 
 
@@ -415,7 +419,7 @@ def _same_completed_keys(window, full, slots, rows):
 
 def _target_step(kernels, programs, monkeypatch, cached):
     """``kernels``' verify step over ``_earlier_raw``: (pools, slots, rows, ATOM's position cache)."""
-    from atom.model_ops.qwen4_exp.qsa_cache_rules import qsa_raw_rows
+    from atom.model_ops.qwen4_exp.qsa_cache_rules import qsa_raw_rows_per_page
     from atom.models.qwen38.mono import runner
     from atom.models.qwen38.mono.kernels.geometry import G
     from atom.models.qwen38.mono.kernels.prep import VerifyPrep
@@ -428,7 +432,7 @@ def _target_step(kernels, programs, monkeypatch, cached):
     kernels.io.update(x.data_ptr() for x in t.io)
     table, slots, rows = _addressing(spec)
     # Earlier steps' raw keys: the step's own (zero weights: zero keys) land only in its rows' window rows.
-    raw = _earlier_raw(table, spec, qsa_raw_rows(64, 4, spec - 1))
+    raw = _earlier_raw(table, spec, qsa_raw_rows_per_page(64, 4, spec - 1))
     pools = _pools(fp8=True, cached=cached, raw=raw)
     pools.before = raw.clone()
     t._gdn_layers, t._qsa_layers = {}, {TARGET_LAYER: pools}
@@ -459,14 +463,14 @@ def _target_step(kernels, programs, monkeypatch, cached):
 
 
 def _window_writes(before, slots, rows):
-    """The raw cache ``before`` after a step of zero raw keys: token ``t`` of page ``p`` in row ``t % raw_rows`` of
-    ``p`` (``qsa_cache_rules.qsa_raw_rows``), padded rows nowhere.
+    """The raw cache ``before`` after a step of zero raw keys: token ``t`` of page ``p`` in row ``t % raw_rows_per_page`` of
+    ``p`` (``qsa_cache_rules.qsa_raw_rows_per_page``), padded rows nowhere.
     """
-    raw_rows = before.shape[1]
-    want = before.clone().view(PAGES * raw_rows, 1, 128)
+    raw_rows_per_page = before.shape[1]
+    want = before.clone().view(PAGES * raw_rows_per_page, 1, 128)
     valid = slots >= 0
-    want[slots[valid] // 64 * raw_rows + rows[valid] % raw_rows] = 0
-    return want.view(PAGES, raw_rows, 1, 128)
+    want[slots[valid] // 64 * raw_rows_per_page + rows[valid] % raw_rows_per_page] = 0
+    return want.view(PAGES, raw_rows_per_page, 1, 128)
 
 
 @pytest.mark.parametrize("spec", [1, mono_config.SPEC])
@@ -487,7 +491,7 @@ def test_draft_program_writes_the_rope_position_cache(programs, monkeypatch, spe
 def _draft_step(kernels, programs, monkeypatch, spec):
     """``kernels``' draft step over ``_earlier_raw``: (pools, slots, rows, ATOM's position cache)."""
     from atom.model_ops.attentions.qwen4_exp_attn import Qwen4ExpQSAMetadata
-    from atom.model_ops.qwen4_exp.qsa_cache_rules import qsa_raw_rows
+    from atom.model_ops.qwen4_exp.qsa_cache_rules import qsa_raw_rows_per_page
     from atom.models.qwen38.mono import draft_runner
     from atom.models.qwen38.mono.kernels.geometry import G
 
@@ -495,7 +499,7 @@ def _draft_step(kernels, programs, monkeypatch, spec):
     d.geo, d.idx, d.kernels, d.checked = G, G.layers, kernels, set()
     d.layer = _zero_layer(programs, kernels, G.layers, "mtp", spec)
     table, slots, rows = _addressing(spec)
-    raw = _earlier_raw(table, spec, qsa_raw_rows(64, 4, mono_config.SPEC - 1))
+    raw = _earlier_raw(table, spec, qsa_raw_rows_per_page(64, 4, mono_config.SPEC - 1))
     d.qsa = _pools(fp8=False, cached=True, raw=raw)
     d.qsa.before = raw.clone()
     d.io = torch.zeros(BATCH, G.hc_width, dtype=torch.bfloat16, device="cuda")
