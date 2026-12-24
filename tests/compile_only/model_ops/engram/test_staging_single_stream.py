@@ -100,6 +100,7 @@ def test_the_lookup_marks_each_layer_on_its_stream():
     s.collective = None
     s.stream = Mock(name="side")
     s.done = {2: Mock(), 5: Mock()}
+    s._inline = False
     compute = Mock(name="compute")
     s._lookup(4, compute)
     for event in s.done.values():
