@@ -1128,9 +1128,9 @@ Following one request end to end ties the pieces together:
    `start_load_kv` submits the load to the load daemon and returns — the RPC
    thread stays free to run `forward`.
 4. **Move.** The daemon waits for the forwards enqueued before the dispatch
-   ([Load fence](#load-fence); DSV4 does not yet), then runs `engine.retrieve`, which drives
-   `BlockGPUConnector`: MemoryObj → staging buffer → HBM blocks (Triton
-   unpack), bit-identical.
+   ([Load fence](#load-fence); DSV4 does not yet), then runs
+   `engine.retrieve`, which drives `BlockGPUConnector`: MemoryObj → staging
+   buffer → HBM blocks (Triton unpack), bit-identical.
 5. **Wake.** Post-forward, `get_finished` returns `finished_loading` (success) or
    `failed_loading` (recompute). The scheduler wakes the seq, which prefills only
    the still-uncached **suffix**.
@@ -1468,7 +1468,7 @@ key unchanged. DSV4's SLOT boundary hashes start from the same `cache_seed`, as
 | Exact save generations aggregate across TP | `SaveOperationId`, aggregator | A failed or delayed rank from another save cannot commit a boundary. |
 | Dense save packs wait on the step's producer event | dense `start_load_kv`, `batched_from_gpu` | A non-final prefill chunk yields no token, so nothing else orders the save thread's pack stream after the producing kernels; `producer_fenced` in the transfer stats reports the wait was enqueued. Under PP the save frontier runs ahead of the forwards (`schedule()` advances it at dispatch), but it never covers the chunk of the batch whose metadata carries the save, and every stage takes metadata and batches in dispatch order: each records the event after enqueueing the forward of every chunk the save reads. |
 | Kimi-K3 state stores wait on the step's producer event | K3 `_start_state_stores`, `StateOffloadTier._do_store` | A checkpoint is READY once the batch carrying its slot->PAGE copy is issued, not once the copy has run, so the gather is ordered after the copy only by this event. |
-| Loads off the forward's stream wait for the forwards enqueued before them | dense `start_load_kv`, K3 `_start_state_loads`, `wait_load_fence` | The previous owner of a freed block or slot may still have a forward running that writes it; see [Load fence](#load-fence). |
+| Dense, MiniMax-M3, Kimi-K3 and Qwen loads off the forward's stream wait for the forwards enqueued before them (DSV4's do not yet) | dense `start_load_kv`, K3 `_start_state_loads`, `wait_load_fence` | The previous owner of a freed block or slot may still have a forward running that writes it; see [Load fence](#load-fence). |
 
 ### Async save contract
 
@@ -1504,10 +1504,11 @@ or its state slot. That block holds no full, hashed content, so it is among the
 first the pool hands out again. Parking the request that loads covers the new
 owner, not this one.
 
-`start_load_kv` therefore records one event on the current stream before it
-submits the step's loads (`record_load_fence`; the Kimi-K3 state loads record
-their own), and the load thread host-waits on it (`wait_load_fence`) before it
-writes KV or state.
+The dense `start_load_kv` (MiniMax-M3, Kimi-K3 and Qwen inherit it) therefore
+records one event on the current stream before it submits the step's loads
+(`record_load_fence`; the Kimi-K3 and Qwen state loads record their own), and
+the load thread host-waits on it (`wait_load_fence`) before it writes KV or
+state.
 
 - **Cost.** The load thread waits out the forwards queued at dispatch: at most
   the rest of one with deferred output, more on a pipeline-parallel stage or

@@ -14,7 +14,7 @@ The Mooncake Store's state tier is covered in `test_mooncake_store_state_tier`.
 from __future__ import annotations
 
 import threading
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
 from types import SimpleNamespace
 
 import pytest
@@ -166,7 +166,7 @@ def _kv_load(req_id, block):
     )
 
 
-def _path(worker, gpu, metadata, *, ids, writes, dispatch, close=None, unpinned=()):
+def _path(worker, gpu, metadata, *, ids, writes, dispatch, unpinned=()):
     return SimpleNamespace(
         worker=worker,
         gpu=gpu,
@@ -174,7 +174,7 @@ def _path(worker, gpu, metadata, *, ids, writes, dispatch, close=None, unpinned=
         ids=set(ids),
         writes=set(writes),
         dispatch=dispatch,
-        close=close or worker.close,
+        close=worker.close,
         unpinned=set(unpinned),
     )
 
