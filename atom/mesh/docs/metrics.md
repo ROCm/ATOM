@@ -391,7 +391,7 @@ lookup ended:
   store's rule is held to each reader's own block hashes instead
   (`mesh_kv_storage_rule_checks_total`): a reader whose engine hashes otherwise
   is left out of the lookup, which is not counted when no other reader is asked
-  for. A `key_prefix` the engines do not write under, or a `block_tokens` that
+  for. A `key_prefix` the engines do not write under, or a `block_size` that
   is no multiple of their stored block, still shows as `miss` on prompts they
   have stored, and as `written.missing` in `/kv_storage/sources`.
 

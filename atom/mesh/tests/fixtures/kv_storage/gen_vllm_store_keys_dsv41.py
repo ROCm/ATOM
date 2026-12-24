@@ -42,6 +42,9 @@ import urllib.request
 
 SEED = "0"
 PREFIX = "DeepSeek-V4.1-Flash@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0"
+# The keys one `GET /batch_query_keys` asks of the master: a key is of 122 bytes with PREFIX,
+# and 16 of them make a request line of 2.3 kB.
+KEYS_PER_QUERY = 16
 
 
 def capture(out, seconds, endpoints):
@@ -73,11 +76,11 @@ def capture(out, seconds, endpoints):
     print(f"{count} batches -> {out}")
 
 
-def chain(tokens, size):
-    """The engine's block hash after each block of `size` tokens."""
+def chain(tokens, block_size):
+    """The engine's block hash after each block of `block_size` tokens."""
     link, links = hashlib.sha256(pickle.dumps(SEED, protocol=5)).digest(), []
-    for start in range(0, len(tokens) - size + 1, size):
-        block = (link, tuple(tokens[start : start + size]), None)
+    for start in range(0, len(tokens) - block_size + 1, block_size):
+        block = (link, tuple(tokens[start : start + block_size]), None)
         link = hashlib.sha256(pickle.dumps(block, protocol=5)).digest()
         links.append(link)
     return links
@@ -85,12 +88,13 @@ def chain(tokens, size):
 
 def held(admin, keys):
     states = {}
-    for i in range(0, len(keys), 16):
-        query = urllib.parse.urlencode({"keys": ",".join(keys[i : i + 16])})
+    for i in range(0, len(keys), KEYS_PER_QUERY):
+        asked = keys[i : i + KEYS_PER_QUERY]
+        query = urllib.parse.urlencode({"keys": ",".join(asked)})
         data = json.load(
             urllib.request.urlopen(f"{admin}/batch_query_keys?{query}", timeout=10)
         ).get("data", {})
-        for key in keys[i : i + 16]:
+        for key in asked:
             states[key] = bool((data.get(key) or {}).get("ok"))
     return states
 
@@ -119,13 +123,13 @@ def select(batches, held):
             device = ev.get("medium") in (None, "GPU")
             if not (starts and kind and device and ev.get("token_ids")):
                 continue
-            size, tokens = ev["block_size"], list(ev["token_ids"])
-            first = tuple(tokens[:size])
+            block_size, tokens = ev["block_size"], list(ev["token_ids"])
+            first = tuple(tokens[:block_size])
             if first in seen:
                 continue
-            links = chain(tokens, size)
-            events64 = [e & ((1 << 64) - 1) for e in ev["block_hashes"]]
-            if [int.from_bytes(h[-8:], "big") for h in links] != events64:
+            links = chain(tokens, block_size)
+            event_hashes = ev["block_hashes"]
+            if [int.from_bytes(h[-8:], "big") for h in links] != event_hashes:
                 print("  a store whose event hashes the rule does not give: left out")
                 continue
             wanted = [f"{PREFIX}@{h.hex()}" for h in links]
@@ -139,15 +143,15 @@ def select(batches, held):
             cases.append(
                 {
                     "name": f"dsv41-engine/{len(cases)}",
-                    "hash": "sha256",
+                    "hash_algo": "sha256",
                     "seed": SEED,
-                    "hash_block_tokens": size,
-                    "block_tokens": size,
-                    "lookahead_tokens": 0,
+                    "hash_block_size": block_size,
+                    "block_size": block_size,
+                    "num_lookahead_tokens": 0,
                     "key_prefix": PREFIX,
                     "tokens": tokens,
                     "keys": wanted,
-                    "event_hashes": [str(e) for e in events64],
+                    "event_hashes": [str(e) for e in event_hashes],
                 }
             )
     return cases
