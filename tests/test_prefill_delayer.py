@@ -981,7 +981,7 @@ def _held_passes(d, queued, later=None):
     return n
 
 
-class TestBusyDecodeInterval:
+class TestWhenQueuedDecodeInterval:
     def test_default_keeps_one_interval(self):
         d = make_delayer(prefill_decode_interval=12, stall_ticks=1, target_fill=0.05)
         skip_first(d)

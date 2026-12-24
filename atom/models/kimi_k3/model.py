@@ -1826,9 +1826,9 @@ class KimiKDAAttention(nn.Module):
         output_final_state=False,
         cu_seqlens_cpu=None,
     ):
-        """Every route calls FlashKDA through here (a split step once a block).
-        Off main's route (paged and split) the kernels read and write the
-        pool's slots (ROCm/aiter#9375)."""
+        """Every route calls FlashKDA through here (a split step once a block
+        the token recurrence does not take). Off main's route (paged and
+        split) the kernels read and write the pool's slots (ROCm/aiter#9375)."""
         return self._chunk_kimi_delta_attn(
             q=q,
             k=k,
