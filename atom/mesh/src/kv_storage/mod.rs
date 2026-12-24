@@ -17,4 +17,3 @@ pub mod sources;
 pub mod vllm_keys;
 
 pub use sources::{OffloadReport, StorageSources};
-pub use vllm_keys::{HashAlgo, VllmBlockRule};

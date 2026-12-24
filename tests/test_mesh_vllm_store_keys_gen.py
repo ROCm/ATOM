@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-
+# Copyright (c) 2026 ATOM Project Contributors
 """Which captured prompts atom/mesh/tests/fixtures/kv_storage/gen_vllm_store_keys_dsv41.py
 writes as cases, without an engine or a Store: the events are built here with the script's
 own chain, and a stand-in tells which keys the Store holds.
@@ -24,27 +24,28 @@ SPEC = importlib.util.spec_from_file_location(
 GEN = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(GEN)
 
-SIZE = 4
+BLOCK_SIZE = 4
 A, B, C = [1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12]
 
 
 def stored(tokens, hashes=None):
     """The event of a store that starts a chain, as an engine publishes it."""
     if hashes is None:
-        hashes = [int.from_bytes(h[-8:], "big") for h in GEN.chain(tokens, SIZE)]
+        links = GEN.chain(tokens, BLOCK_SIZE)
+        hashes = [int.from_bytes(h[-8:], "big") for h in links]
     return {
         "type": "BlockStored",
         "parent_block_hash": None,
         "kv_cache_spec_kind": "mla_attention",
         "medium": "GPU",
-        "block_size": SIZE,
+        "block_size": BLOCK_SIZE,
         "token_ids": tokens,
         "block_hashes": hashes,
     }
 
 
 def keys_of(tokens):
-    return [f"{GEN.PREFIX}@{h.hex()}" for h in GEN.chain(tokens, SIZE)]
+    return [f"{GEN.PREFIX}@{h.hex()}" for h in GEN.chain(tokens, BLOCK_SIZE)]
 
 
 def store_without(*absent):
@@ -77,6 +78,26 @@ class SelectTest(unittest.TestCase):
         self.assertEqual(
             [case["name"] for case in cases], ["dsv41-engine/0", "dsv41-engine/1"]
         )
+
+    def test_only_a_store_that_starts_a_chain_on_the_gpu_is_a_case(self):
+        # Each event is a store that would be a case but for what one check reads: its
+        # tokens, its event hashes and the Store's keys agree, so no other check refuses it.
+        for what, other in (
+            ("another event", {"type": "BlockRemoved"}),
+            ("a store that continues a chain", {"parent_block_hash": 7}),
+            ("a store of another cache kind", {"kv_cache_spec_kind": "mamba"}),
+            ("a store on another medium", {"medium": "CPU"}),
+            ("a store without tokens", {"token_ids": [], "block_hashes": []}),
+        ):
+            with self.subTest(what):
+                cases = select([[stored(A + B) | other]], store_without())
+                self.assertEqual(cases, [])
+
+    def test_a_store_of_either_attention_kind_or_no_named_medium_is_a_case(self):
+        for other in ({"kv_cache_spec_kind": "full_attention"}, {"medium": None}):
+            with self.subTest(other):
+                cases = select([[stored(A + B) | other]], store_without())
+                self.assertEqual([case["tokens"] for case in cases], [A + B])
 
 
 class KeysTest(unittest.TestCase):
@@ -128,17 +149,15 @@ class KeysTest(unittest.TestCase):
             json.loads(lines[0]),
             {
                 "name": "dsv41-engine/0",
-                "hash": "sha256",
+                "hash_algo": "sha256",
                 "seed": GEN.SEED,
-                "hash_block_tokens": SIZE,
-                "block_tokens": SIZE,
-                "lookahead_tokens": 0,
+                "hash_block_size": BLOCK_SIZE,
+                "block_size": BLOCK_SIZE,
+                "num_lookahead_tokens": 0,
                 "key_prefix": GEN.PREFIX,
                 "tokens": A + B,
                 "keys": keys_of(A + B),
-                "event_hashes": [
-                    str(int.from_bytes(h[-8:], "big")) for h in GEN.chain(A + B, SIZE)
-                ],
+                "event_hashes": [str(h) for h in stored(A + B)["block_hashes"]],
             },
         )
         self.assertEqual(
@@ -153,7 +172,7 @@ class KeysTest(unittest.TestCase):
         self.assertTrue(cases)
         written = {key for case in cases for key in case["keys"]}
         events = [
-            stored_event(case["tokens"], case["event_hashes"], case["block_tokens"])
+            stored_event(case["tokens"], case["event_hashes"], case["block_size"])
             for case in cases
         ]
         out = self.root / "out.jsonl"
@@ -165,9 +184,9 @@ class KeysTest(unittest.TestCase):
         self.assertEqual(out.read_bytes(), fixture.read_bytes())
 
 
-def stored_event(tokens, event_hashes, size):
+def stored_event(tokens, event_hashes, block_size):
     event = stored(tokens, hashes=[int(h) for h in event_hashes])
-    event["block_size"] = size
+    event["block_size"] = block_size
     return event
 
 

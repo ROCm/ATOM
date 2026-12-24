@@ -158,7 +158,7 @@ BlockHash = NewType("BlockHash", bytes)
 # What vLLM reads of `os` for the chain's start: PYTHONHASHSEED, which each case sets here
 # and not in this process's environment, and random bytes where it draws its own seed.
 seed_env = {}
-kv = {
+scope = {
     "Any": Any,
     "Callable": Callable,
     "Sequence": Sequence,
@@ -179,7 +179,7 @@ kv = {
     "get_mm_features_in_window": None,
     "tensor_data": None,
 }
-kv = excerpt(
+kv_cache_utils = excerpt(
     "vllm_kv_cache_utils",
     f"{src}/v1/core/kv_cache_utils.py",
     {
@@ -198,9 +198,9 @@ kv = excerpt(
         "generate_lookahead_block_hash_extra_keys",
         "BlockHashListWithBlockSize",
     },
-    kv,
+    scope,
 )
-lay = {
+scope = {
     "dataclass": dataclasses.dataclass,
     "Sequence": Sequence,
     "Iterable": Iterable,
@@ -216,21 +216,21 @@ names = {
     "StoreLayout",
     "RankLocalStoreLayout",
 }
-lay = excerpt("vllm_store_layout", f"{STORE}/layout.py", names, lay)
-KeyMetadata, PoolKey = lay["KeyMetadata"], lay["PoolKey"]
-dat = {
+layout = excerpt("vllm_store_layout", f"{STORE}/layout.py", names, scope)
+KeyMetadata, PoolKey = layout["KeyMetadata"], layout["PoolKey"]
+scope = {
     "Sequence": Sequence,
     "Iterable": Iterable,
     "cast": cast,
     "NamedTuple": NamedTuple,
     "BlockHash": BlockHash,
-    "BlockHashListWithBlockSize": kv["BlockHashListWithBlockSize"],
+    "BlockHashListWithBlockSize": kv_cache_utils["BlockHashListWithBlockSize"],
     "KeyMetadata": KeyMetadata,
-    "StoreLayout": lay["StoreLayout"],
-    "RankLocalStoreLayout": lay["RankLocalStoreLayout"],
+    "StoreLayout": layout["StoreLayout"],
+    "RankLocalStoreLayout": layout["RankLocalStoreLayout"],
     "cdiv": lambda a, b: -(a // -b),
 }
-dat = excerpt(
+data = excerpt(
     "vllm_store_data",
     f"{STORE}/data.py",
     {
@@ -238,30 +238,32 @@ dat = excerpt(
         "chunk_hashes_for_block_size",
         "ChunkedTokenDatabase",
     },
-    dat,
+    scope,
 )
-ChunkedTokenDatabase = dat["ChunkedTokenDatabase"]
+ChunkedTokenDatabase = data["ChunkedTokenDatabase"]
 
 
 def case(
     name,
-    algo,
+    hash_algo,
     python_hash_seed,
-    hash_block,
-    block,
-    lookahead,
+    hash_block_size,
+    block_size,
+    num_lookahead_tokens,
     tokens,
     group=0,
     cache_prefix="",
 ):
     """One prompt's keys and event hashes, as an engine with these settings gives them."""
-    hash_fn = hashing.get_hash_fn_by_name(algo)
+    hash_fn = hashing.get_hash_fn_by_name(hash_algo)
     seed_env.clear()
     if python_hash_seed is not None:
         seed_env["PYTHONHASHSEED"] = python_hash_seed
-    kv["init_none_hash"](hash_fn)  # the chain's start, as the engine sets it
+    # the chain's start, as the engine sets it
+    kv_cache_utils["init_none_hash"](hash_fn)
     request = Request(tokens)
-    hashes = kv["get_request_block_hasher"](hash_block, hash_fn, lookahead)(request)
+    hasher = kv_cache_utils["get_request_block_hasher"]
+    hashes = hasher(hash_block_size, hash_fn, num_lookahead_tokens)(request)
     meta = KeyMetadata(
         model_name="DeepSeek-V4.1-Flash",
         tp_rank=0,
@@ -271,54 +273,62 @@ def case(
         group_id=group,
         cache_prefix=cache_prefix,
     )
-    db = ChunkedTokenDatabase(meta, block, hash_block_size=hash_block)
+    db = ChunkedTokenDatabase(meta, block_size, hash_block_size=hash_block_size)
     # as the connector's sender: the whole chunks the hashes cover
-    stored = len(hashes) * hash_block // block * block
+    stored = len(hashes) * hash_block_size // block_size * block_size
     chunks = [h for _start, _end, h in db.process_tokens(stored, hashes)]
     return {
         "name": name,
-        "hash": algo,
-        "seed": kv["_NONE_HASH_SEED"],
-        "hash_block_tokens": hash_block,
-        "block_tokens": block,
-        "lookahead_tokens": lookahead,
+        "hash_algo": hash_algo,
+        "seed": kv_cache_utils["_NONE_HASH_SEED"],
+        "hash_block_size": hash_block_size,
+        "block_size": block_size,
+        "num_lookahead_tokens": num_lookahead_tokens,
         "key_prefix": PoolKey.build_prefix(meta),
         "tokens": tokens,
-        "none_hash": kv["NONE_HASH"].hex(),
+        "none_hash": kv_cache_utils["NONE_HASH"].hex(),
         "keys": [db.store_layout.key_for(0, h) for h in chunks],
-        "event_hashes": [str(kv["maybe_convert_block_hash"](h)) for h in chunks],
+        "event_hashes": [
+            str(kv_cache_utils["maybe_convert_block_hash"](h)) for h in chunks
+        ],
     }
 
 
-def prompt(n, floor=0):
+def prompt(num_tokens, floor=0):
     """ids of one, two and four bytes in either serialisation; with `floor`, of four alone."""
-    return [floor + ((i * 7919) % 150_000 if i % 3 else i % 251) for i in range(n)]
+    return [
+        floor + ((i * 7919) % 150_000 if i % 3 else i % 251) for i in range(num_tokens)
+    ]
 
 
 cases = []
-for algo in ("sha256", "sha256_cbor"):
+for hash_algo in ("sha256", "sha256_cbor"):
     for seed in (None, "0"):
-        s = f"{algo}/" + ("default-seed" if seed is None else f"seed-{seed}")
+        s = f"{hash_algo}/" + ("default-seed" if seed is None else f"seed-{seed}")
         # hash blocks smaller than a stored block, as with a `prefix_match_unit`
-        cases.append(case(f"{s}/hash-8-block-128", algo, seed, 8, 128, 0, prompt(300)))
-        for lookahead in (1, 2, 5):
-            name = f"{s}/hash-8-block-128/lookahead-{lookahead}"
-            cases.append(case(name, algo, seed, 8, 128, lookahead, prompt(300)))
+        name = f"{s}/hash-8-block-128"
+        cases.append(case(name, hash_algo, seed, 8, 128, 0, prompt(300)))
+        for num_lookahead_tokens in (1, 2, 5):
+            name = f"{s}/hash-8-block-128/lookahead-{num_lookahead_tokens}"
+            rule = (hash_algo, seed, 8, 128, num_lookahead_tokens)
+            cases.append(case(name, *rule, prompt(300)))
         # a block is hashed once the tokens past it are there: one token short of the second
         # block's lookahead, and with it
-        for length, what in ((2 * 16 + 4, "short"), (2 * 16 + 5, "there")):
+        for num_tokens, what in ((2 * 16 + 4, "short"), (2 * 16 + 5, "there")):
             name = f"{s}/block-16/lookahead-5-{what}"
-            cases.append(case(name, algo, seed, 16, 16, 5, prompt(length)))
-        cases.append(case(f"{s}/block-16", algo, seed, 16, 16, 0, prompt(53)))
-    cases.append(case(f"{algo}/default-seed/block-2", algo, None, 2, 2, 0, prompt(7)))
+            cases.append(case(name, hash_algo, seed, 16, 16, 5, prompt(num_tokens)))
+        cases.append(case(f"{s}/block-16", hash_algo, seed, 16, 16, 0, prompt(53)))
+    name = f"{hash_algo}/default-seed/block-2"
+    cases.append(case(name, hash_algo, None, 2, 2, 0, prompt(7)))
     # the ids on either side of each width an id is written in, in either serialisation,
     # and the largest an engine's token buffer holds
     widths = [0, 23, 24, 255, 256, 65_535, 65_536, 2**31 - 1] * 2
-    cases.append(case(f"{algo}/default-seed/widths", algo, None, 16, 16, 0, widths))
+    name = f"{hash_algo}/default-seed/widths"
+    cases.append(case(name, hash_algo, None, 16, 16, 0, widths))
     cases.append(
         case(
-            f"{algo}/default-seed/cache-prefix",
-            algo,
+            f"{hash_algo}/default-seed/cache-prefix",
+            hash_algo,
             None,
             16,
             16,
