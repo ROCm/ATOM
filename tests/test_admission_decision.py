@@ -233,9 +233,7 @@ def test_the_probes_count_a_request_that_need_not_wait_for_its_lookup(
     lookup pointless (`_can_detach_tier_lookup`) loads nothing and needs none:
     the probes count its rows, as Phase 2 admits it. Without that answer it may
     still load, so they count none and leave it to admission."""
-    monkeypatch.setattr(
-        scheduler_mod.envs, "OFFLOAD_SKIP_LOOKUP_ON_HBM_HIT", True, raising=False
-    )
+    monkeypatch.setattr(scheduler_mod.envs, "OFFLOAD_SKIP_LOOKUP_ON_HBM_HIT", True)
     sched = Scheduler(
         MockConfig(max_num_seqs=1, num_kvcache_blocks=64, enable_prefix_caching=True)
     )
@@ -340,9 +338,7 @@ def test_only_a_request_that_may_detach_is_admitted_over_a_pending_lookup(
     answer, and the connector is told (`detach_lookup`); one whose earlier
     detach was undone (`_decline_lookup_detach`) waits. The probes count the
     same."""
-    monkeypatch.setattr(
-        scheduler_mod.envs, "OFFLOAD_SKIP_LOOKUP_ON_HBM_HIT", True, raising=False
-    )
+    monkeypatch.setattr(scheduler_mod.envs, "OFFLOAD_SKIP_LOOKUP_ON_HBM_HIT", True)
     sched = Scheduler(MockConfig(num_kvcache_blocks=64, enable_prefix_caching=True))
     conn = sched.kv_connector = _TierConnector(detachable=True)
     told = []
@@ -364,9 +360,7 @@ def test_the_probes_leave_a_declined_detach_to_admission_when_seats_are_full(
 ):
     """Its earlier detach undone, a request takes the ordinary lookup path and
     may need a parked seat for a load; every one is taken."""
-    monkeypatch.setattr(
-        scheduler_mod.envs, "OFFLOAD_SKIP_LOOKUP_ON_HBM_HIT", True, raising=False
-    )
+    monkeypatch.setattr(scheduler_mod.envs, "OFFLOAD_SKIP_LOOKUP_ON_HBM_HIT", True)
     sched = Scheduler(
         MockConfig(max_num_seqs=1, num_kvcache_blocks=64, enable_prefix_caching=True)
     )
@@ -479,8 +473,9 @@ def test_a_rejected_request_a_probe_registered_with_the_transport_is_withdrawn(
     assert list(sched.waiting) == [head]
     assert long in sched._rejected and long.leave_reason.startswith("unschedulable")
     assert set(conn._chunked_waiting) == {head.id}
-    assert not conn._pending_chunked_admissions
+    if not held_first:
+        # Registered by the walk and withdrawn in the same metadata.
+        assert long.id in batch.connector_meta_output.chunked_admissions
     assert batch.connector_meta_output.reqs_to_save[long.id].prefill_aborted
     sched.schedule()  # nothing registers it again
     assert set(conn._chunked_waiting) == {head.id}
-    assert not conn._pending_chunked_admissions

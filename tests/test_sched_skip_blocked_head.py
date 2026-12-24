@@ -563,9 +563,9 @@ def test_past_a_walk_the_local_probe_does_not_count_a_parked_waiter(monkeypatch,
 def test_past_a_walk_the_head_probe_is_bounded_by_the_bypass_not_four_entries(
     monkeypatch,
 ):
-    """Before a walk the head probe looks at four entries; past a walked
-    blocked head Phase 2 is bounded only by the bypass bound (16), and so is
-    the probe: four parked loads in flight between an HBM-short head and a
+    """Main's head probe skipped at most four unschedulable, loading or
+    aborted entries; past a walked blocked head Phase 2 is bounded only by the
+    bypass bound (16), and so is the probe: four parked loads in flight between an HBM-short head and a
     fitting request leave both reaching that request."""
     monkeypatch.setattr(blocked_head_walk, "WALK_PAST_MAX_S", 10.0)
     sched = Scheduler(MockConfig(num_kvcache_blocks=10, max_num_seqs=64))

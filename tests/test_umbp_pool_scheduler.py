@@ -159,7 +159,6 @@ def test_the_probes_charge_a_gated_request_whose_prefix_is_being_copied(
         sched.kv_connector,
         "admission_ready",
         lambda seq: seq is local,
-        raising=False,
     )
     for seq in (copying, gated, local):
         sched.add(seq)
