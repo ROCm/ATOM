@@ -1416,7 +1416,8 @@ def test_the_probes_take_what_phase_2_admits_on_a_decode(build, seq_factory, tri
     prefill side (finished, not prefilled) and receives whose client left
     while they held blocks (finished at the tick's start, which frees them),
     in a pool tight enough that a parked receive's blocks bind, with prefix
-    caching on or off (a shared prefix cached and free, or held).
+    caching on or off (a shared prefix cached and free, or held) and a draft
+    lookahead or none.
     The local probe, the head probe and the DP cost estimate each take exactly
     the prefill rows Phase 2 then admits (`_admission_decision`)."""
     import random
@@ -1428,6 +1429,9 @@ def test_the_probes_take_what_phase_2_admits_on_a_decode(build, seq_factory, tri
         max_num_batched_tokens=rng.choice([16, 64, 256]),
         num_kvcache_blocks=rng.choice([17, 64]),
         prefix=rng.random() < 0.5,
+        speculative_config=rng.choice(
+            [None, SimpleNamespace(num_speculative_tokens=3, use_dspark=lambda: True)]
+        ),
     )
     bm = sched.block_manager
     if bm.enable_prefix_caching:
@@ -1495,6 +1499,45 @@ def test_the_probes_lower_a_receives_hit_as_phase_2_does(
     # A source of fewer blocks than the hit: the receive keeps no prefix and
     # writes all four blocks (`pd_receive_block_offset`).
     receive.kv_transfer_params["remote_block_ids"] = [0, 1]
+    sched.add(receive)
+    sched.add(local)
+    limits = sched._unreserved_prefill_limits
+    cost = sched._estimate_prefill_chunk_cost(limits)
+    prefillable, pending, fresh, _ = sched._probe_local_prefill_work(limits)
+    head = sched._can_admit_head_prefill(limits)
+    out = sched.schedule()
+    rows = []
+    if out is not None:
+        batch, seqs = out
+        rows = [
+            (seqs[req_id].num_cached_tokens, int(n))
+            for req_id, n in zip(batch.req_ids, batch.num_scheduled_tokens)
+            if req_id == local.id
+        ]
+    assert cost == pytest.approx(sum(sched._chunk_cost(*row) for row in rows))
+    assert (pending, fresh) == (sum(n for _, n in rows), len(rows))
+    assert head is prefillable is bool(rows)
+
+
+@pytest.mark.parametrize("num_kvcache_blocks", range(4, 13))
+def test_the_probes_leave_a_receives_lookahead_to_its_first_decode(
+    build, seq_factory, num_kvcache_blocks
+):
+    """A receive parked for its load allocates its prompt's blocks only; the
+    draft lookahead past it waits for its first decode
+    (`_allocate_prefill_draft_lookahead`). The probes take the same blocks
+    for it, so a local prefill behind it that fits in what Phase 2 leaves is
+    counted, and one that does not is not."""
+    sched, request = build(
+        options={"enabled": False},
+        num_kvcache_blocks=num_kvcache_blocks,
+        max_num_batched_tokens=64,
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=3, use_dspark=lambda: True
+        ),
+    )
+    assert sched.block_manager.draft_lookahead_blocks(8) == 1
+    receive, local = request(8), seq_factory(list(range(100, 108)))
     sched.add(receive)
     sched.add(local)
     limits = sched._unreserved_prefill_limits

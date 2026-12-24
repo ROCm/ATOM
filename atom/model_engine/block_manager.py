@@ -1777,11 +1777,7 @@ class BlockManager:
         Starts the copy on the first ask (`_fetch_shared_prefix`, which a
         walk would otherwise start), so the scheduler can ask before probing.
         """
-        if not (
-            self.kv.shares_content
-            and self.enable_prefix_caching
-            and self.kv.async_fetch
-        ):
+        if not self.fetches_shared_prefix:
             return False
         self._fetch_shared_prefix(seq)
         return self.kv.fetch_pending(seq.id)
@@ -1872,7 +1868,9 @@ class BlockManager:
             return None
         return walk
 
-    def can_allocate_memoized(self, seq: Sequence) -> int:
+    def can_allocate_memoized(
+        self, seq: Sequence, probe: AdmissionProbe | None = None
+    ) -> int:
         """`can_allocate(seq, record=False)` for the delayer and the DP chunk
         cost, with the walk memoised per seq. The same `_evaluate`, so state
         room, the gates, the replay, checkpoint demand/end, the used hit blocks
@@ -1884,8 +1882,19 @@ class BlockManager:
         `_RECENT_INDEX_CHANGES` since the last check re-walks), no
         `clear_cache`, the first miss still resolves the same (a hit only grows
         by a publish of that hash), and token count and seed are unchanged.
+        `probe`: filled with the fit, as `can_allocate`'s.
         """
-        return self._evaluate(seq, self._memoised_walk_of(), False, None)
+        return self._evaluate(seq, self._memoised_walk_of(), False, None, probe)
+
+    @property
+    def fetches_shared_prefix(self) -> bool:
+        """Whether `shared_prefix_pending` can hold a request: a prefix copied
+        in asynchronously from other pools."""
+        return bool(
+            self.kv.shares_content
+            and self.enable_prefix_caching
+            and self.kv.async_fetch
+        )
 
     @contextmanager
     def admission_walk(self) -> Iterator[None]:
@@ -1900,10 +1909,18 @@ class BlockManager:
             self._walk_claimed_blocks = set()
             self._num_walk_state_slots = 0
 
-    def take_for_walk(self, seq: Sequence, probe: AdmissionProbe | None = None) -> None:
+    def take_for_walk(
+        self,
+        seq: Sequence,
+        probe: AdmissionProbe | None = None,
+        *,
+        lookahead: bool = True,
+    ) -> None:
         """Take what `allocate` would for `seq`: its new blocks, the
         cached-free blocks of its hit (once, whoever shares them) and its state
-        slots. `probe`: its fit where the caller lowered its hit."""
+        slots. `probe`: its fit where the caller lowered its hit. `lookahead`
+        False: the draft lookahead `can_allocate` charged waits for a later
+        allocation (a receive's first decode), so this pass leaves it free."""
         if probe is None:
             probe = AdmissionProbe()
             probe.num_cached_blocks = self._evaluate(
@@ -1911,8 +1928,11 @@ class BlockManager:
             )
         if probe.num_new_blocks is None:
             return
-        self.reserved_decode_blocks += probe.num_new_blocks
-        self._num_walk_blocks += probe.num_new_blocks
+        num_new_blocks = probe.num_new_blocks
+        if not lookahead:
+            num_new_blocks -= self.draft_lookahead_blocks(len(seq))
+        self.reserved_decode_blocks += num_new_blocks
+        self._num_walk_blocks += num_new_blocks
         if seq.has_per_req_cache:
             self._num_walk_state_slots += self.state_slots_per_req
         if probe.num_cached_blocks > 0:

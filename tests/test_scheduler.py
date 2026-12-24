@@ -2288,7 +2288,9 @@ class TestInitialRampFullChunk:
         return mock.patch.object(
             sched.block_manager,
             "can_allocate_memoized",
-            side_effect=lambda seq: hit_blocks if seq is hit else probe(seq),
+            side_effect=lambda seq, **kw: (
+                hit_blocks if seq is hit else probe(seq, **kw)
+            ),
         )
 
     def test_cached_prefix_is_not_a_full_chunk(self, seq_factory):

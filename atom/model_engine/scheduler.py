@@ -173,6 +173,9 @@ class AdmissionPass:
     # The walk's: `(seq, start, chunk)` of each prefill admitted so far
     admitted: list[tuple[Sequence, int, int]] = dataclasses.field(default_factory=list)
     is_uncertain: bool = False
+    # The walk's: whether tier lookups can detach on this server at all
+    # (`Scheduler._lookup_detach_on`), read once per walk
+    is_lookup_detach_on: bool = False
 
 
 # What the prefill probe counts: (prefillable, tokens, fresh, budget_stopped),
@@ -1779,8 +1782,14 @@ class Scheduler:
         the connector's match can tell; such a request counts as a local
         prefill), an eviction (an earlier admission's blocks can evict a
         later request's cached prefix or checkpoint, which then starts lower
-        or does not fit), or the pin on a PAGE checkpoint an earlier admission
-        resumes from (its units still count as evictable).
+        or does not fit), the prefix a receive landing this tick publishes
+        (`register_received_prefix`), a prefill cut at the prompt-end anchor
+        for want of a free scratch slot (`plan_midstep`), a state fork dropped
+        below its minimum length (`cancel_state_fork`), the scheduler delay
+        factor's wait, a hold for the state offload's verdict on the image it
+        would load (`record_allocation(defer_unverified=True)`), or the pin on
+        a checkpoint an earlier admission resumes from (its PAGE units still
+        count as evictable, its fork state slot as free).
 
         `uncertain`: a request whose fit only admission can tell came up (a
         connector query for the remote-load seats, a failed receive's
@@ -1800,24 +1809,38 @@ class Scheduler:
                     prefix_bypass_left=self._prefix_bypass_limit(),
                     is_walk=True,
                     stop_when_uncertain=stop_when_uncertain,
+                    is_lookup_detach_on=self._lookup_detach_on(),
                 )
                 admitted = admission.admitted
                 now = time.monotonic()
                 has_load_reports = bool(
                     self.finished_recving_kv_req_ids or self.failed_recving_kv_req_ids
                 )
+                # Asked before the decision's other checks, the admission gate
+                # answers the same, but where a shared prefix copy can park the
+                # request, which charges the heads behind, or a held tick spends
+                # a bypass credit on it (`_admission_decision`).
+                gate_first = (
+                    self.kv_connector is not None
+                    and not bm.fetches_shared_prefix
+                    and not admission.is_no_prefill_only
+                )
                 for seq in self.waiting:
                     if admission.num_batched_tokens >= budget:
                         break
                     if not admission.has_bypass_charge and (
-                        self._still_loading(seq)
-                        if has_load_reports
-                        else seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+                        (
+                            self._still_loading(seq)
+                            if has_load_reports
+                            else seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+                        )
+                        or (gate_first and self._held_at_admission_gate(seq))
                     ):
-                        # A load in flight: admission keeps or requeues it, which
-                        # takes no seat and no row. A decode's queue can hold
-                        # hundreds, so they skip the call; once a charge is active
-                        # the call spends the bypass bound as Phase 2 does.
+                        # A load in flight, or a request the admission gate
+                        # holds: admission keeps, parks or requeues it, which
+                        # takes no seat and no row. A queue can hold hundreds,
+                        # so they skip the call; once a charge is active the
+                        # call spends the bypass bound as Phase 2 does.
                         continue
                     decision = self._admission_decision(seq, admission)
                     action = decision.action
@@ -1843,7 +1866,13 @@ class Scheduler:
                     if not decision.is_offload_resume:
                         # What its allocation takes, for a prefill or a load, is
                         # not there for the requests behind it.
-                        bm.take_for_walk(seq, decision.hbm_probe)
+                        # A receive's draft lookahead waits for its first
+                        # decode (`_allocate_prefill_draft_lookahead`).
+                        bm.take_for_walk(
+                            seq,
+                            decision.hbm_probe,
+                            lookahead=self._lookahead_at_admission(seq),
+                        )
                     if decision.needs_remote_load:
                         admission.num_parked_remote_kv += 1
                         continue
@@ -1932,7 +1961,8 @@ class Scheduler:
                 return AdmissionDecision(AdmissionAction.PARK)
             lookup_detachable = (
                 not offload_resume
-                and self._lookup_detach_enabled(seq)
+                and admission.is_lookup_detach_on
+                and self._lookup_detach_allowed(seq)
                 and self._can_detach_tier_lookup(
                     seq, self.block_manager.can_allocate_memoized(seq)
                 )
@@ -1995,7 +2025,10 @@ class Scheduler:
                 return AdmissionDecision(AdmissionAction.STOP)
             # The cache hit first, so the budget sees the real remaining count.
             if admission.is_walk:
-                num_cached_blocks = bm.can_allocate_memoized(seq)
+                # Its fit, which `take_for_walk` takes if it is admitted.
+                hbm_probe = AdmissionProbe()
+                num_cached_blocks = bm.can_allocate_memoized(seq, probe=hbm_probe)
+                hbm_probe.num_cached_blocks = num_cached_blocks
                 if needs_remote_load and num_cached_blocks > 0:
                     # A receive lowers its hit below (`_lower_hbm_hit_for_receive`):
                     # on a probe of its own, which nothing else reads.
@@ -4556,15 +4589,24 @@ class Scheduler:
         detach support, joint KV/state offload is active (a tier hit can
         change where it resumes), or the request loads remotely.
         """
+        return self._lookup_detach_on() and self._lookup_detach_allowed(seq)
+
+    def _lookup_detach_on(self) -> bool:
+        """`_lookup_detach_enabled`'s server-level part."""
         conn = self.kv_connector
         return not (
             not envs.OFFLOAD_SKIP_LOOKUP_ON_HBM_HIT
-            or seq.id in self._lookup_detach_declined
             or conn is None
             or not self._connector_flag("is_offload")
             or getattr(conn, "can_detach_lookup", None) is None
             or getattr(conn, "detach_lookup", None) is None
             or getattr(self.block_manager, "state_offload", None) is not None
+        )
+
+    def _lookup_detach_allowed(self, seq: Sequence) -> bool:
+        """`_lookup_detach_enabled`'s per-request part."""
+        return not (
+            seq.id in self._lookup_detach_declined
             or (seq.kv_transfer_params or {}).get("do_remote_prefill")
         )
 
@@ -5236,6 +5278,11 @@ class Scheduler:
             hit = seq.replay.until if seq.replay is not None else seq.num_cached_tokens
             self.dp_reuse_reports.append((seq.id, int(hit)))
 
+    def _lookahead_at_admission(self, seq: Sequence) -> bool:
+        """Whether admission allocates `seq`'s draft lookahead: not for a P/D
+        remote prefill, whose first decode does."""
+        return not (seq.kv_transfer_params or {}).get("do_remote_prefill")
+
     def _allocate_prefill_draft_lookahead(self, seq: Sequence) -> None:
         """Allocate the blocks past the prompt that its draft round writes.
 
@@ -5245,9 +5292,7 @@ class Scheduler:
         pairs this table block for block with the producer's, and nothing
         prefills here; its first decode allocates the lookahead instead.
         """
-        if not self.draft_lookahead or (seq.kv_transfer_params or {}).get(
-            "do_remote_prefill"
-        ):
+        if not self.draft_lookahead or not self._lookahead_at_admission(seq):
             return
         self.block_manager.may_append(seq, 0, lookahead=self.draft_lookahead)
 
