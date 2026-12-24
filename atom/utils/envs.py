@@ -1494,6 +1494,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     #                  required channel are rejected.
     #   "default"   -> replicated full-vocab GEMM per DP rank (big GEMM, no comm);
     #                  explicit opt-out.
+    # DP-attention lockstep guard (off: unchanged). A group prefill tick on
+    # which no rank ran a prefill is not followed by another, so the group
+    # cannot idle every tick waiting for a prefill no rank admits.
+    "ATOM_DP_ROBUST": lambda: (
+        os.getenv("ATOM_DP_ROBUST", "0").lower() in ("1", "true")
+    ),
     "ATOM_DP_LM_HEAD_MODE": lambda: os.getenv(
         "ATOM_DP_LM_HEAD_MODE", "all2all"
     ).lower(),

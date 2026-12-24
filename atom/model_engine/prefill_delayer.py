@@ -160,6 +160,8 @@ from typing import NamedTuple
 
 import torch
 
+from atom.utils import envs
+
 logger = logging.getLogger(__name__)
 
 _DEBUG = os.environ.get("ATOM_PREFILL_DELAYER_DEBUG", "0").lower() in ("1", "true")
@@ -499,10 +501,12 @@ class PrefillDelayer:
         "_adapt_thr_last",
         "_arrival_gap_s",
         "_clock",
+        "_company_tick",
         "_cost_gate",
         "_cost_slots",
         "_decode_interval_remaining",
         "_decode_tick_us",
+        "_dp_robust",
         "_fired_cost",
         "_first",
         "_gate_at",
@@ -752,6 +756,10 @@ class PrefillDelayer:
         self._ramp_done = False
         self._prefill_executed_since_last_decision = False
         self._prefill_only_since_last_decision = False
+        # ATOM_DP_ROBUST: the previous decision was a group prefill tick (FIRE
+        # with a prefillable rank), on which every rank without one idles
+        self._dp_robust = envs.ATOM_DP_ROBUST
+        self._company_tick = False
 
         # Per-exit fire counters + hold counter for periodic logging. Each exit
         # is counted separately so the log shows WHICH reason released prefill —
@@ -1076,9 +1084,16 @@ class PrefillDelayer:
         self.rank_prefill_costs = [
             float(c) for c in reduced[_FIXED_SLOTS : self._gate_at]
         ]
-        return PrefillDecision(
-            allow=self._decide(reduced, step_s), prefillable_ranks=int(reduced[0])
-        )
+        allow = self._decide(reduced, step_s)
+        ranks = int(reduced[0])
+        if self._dp_robust:
+            # A group prefill tick on which no rank ran a prefill (slot 7) is not
+            # followed by another: a rank reported prefillable that then admits
+            # nothing would idle the whole group every tick.
+            if self._company_tick and not reduced[7]:
+                ranks = 0
+            self._company_tick = allow and ranks > 0
+        return PrefillDecision(allow=allow, prefillable_ranks=ranks)
 
     def _decide(self, reduced: list[int], step_s: float) -> bool:
         allow = self._decide_inner(reduced, step_s)
