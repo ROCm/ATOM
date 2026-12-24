@@ -46,16 +46,21 @@ def _woa_m1_combine(Partial, Output, Scale, N: tl.constexpr, FP8_MAX: tl.constex
     y = tl.sum(partials, axis=0).to(tl.bfloat16).to(tl.float32)
     amax = tl.max(tl.abs(y), axis=0)
     scale = amax * (1.0 / FP8_MAX)
-    # Match the reciprocal and saturation in AITER's dynamic per-token quantizer.
+    # A subnormal scale can overflow on reciprocal. As in AITER, rescale
+    # both operands by 2^16 and keep the original scale for wo_b.
+    denom = scale
+    if scale < 2.0**-126:
+        y = y * 65536.0
+        denom = tl.where(amax > 0.0, amax * (65536.0 / FP8_MAX), 1.0)
     inv_scale = tl.inline_asm_elementwise(
         "v_rcp_f32 $0, $1",
         constraints="=v,v",
-        args=[scale],
+        args=[denom],
         dtype=tl.float32,
         is_pure=True,
         pack=1,
     )
-    quantized = tl.where(amax > 0.0, y * inv_scale, 0.0)
+    quantized = y * inv_scale
     tl.store(Output + n, tl.minimum(tl.maximum(quantized, -FP8_MAX), FP8_MAX))
     tl.store(Scale, scale)
 
