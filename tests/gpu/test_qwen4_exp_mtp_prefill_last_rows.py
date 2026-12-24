@@ -2,9 +2,9 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """The MTP draft prefill on kept rows only (`ATOM_QWEN4_EXP_MTP_PREFILL_LAST_ROWS`)
-on the real QSA kernels: `Qwen4ExpAttention.forward` with `keep` must write the
-same K/V and index caches as the full pass, select the same tokens for the
-kept rows and give their output. The proposer's dispatch is
+on the real QSA kernels: `Qwen4ExpAttention.forward` with `selected_rows` must
+write the same K/V and index caches as the full pass, select the same tokens
+for the selected rows and give their output. The proposer's dispatch is
 tests/test_mtp_prefill_last_rows.py."""
 
 from types import SimpleNamespace
@@ -99,15 +99,18 @@ def _attention(qkv_weight, caches):
 def test_kept_rows_match_the_full_pass(monkeypatch, keep_rows, pad):
     """A draft prefill of three requests, two behind a cached prefix and two
     past the 2048-token budget (a real sparse selection). Both passes run the
-    native kernels, as on ATOM's own runner (no FlyDSL host layout). Each
-    row's selection reads only its own index query and the caches, so the
-    caches written and the kept rows' selection are bitwise the full pass's.
-    The kept selection gets the full pass's logits cap (the selection's
-    default) and never the FlyDSL prefill scorer (one kept row per request is
-    decode-shaped).
-    With `pad`, the kept pass gets the step padded to a token-graph bucket
-    (`pad` rows past the scheduled ones), which it must drop before the
-    cache writes."""
+    native kernels, as on ATOM's own runner (no FlyDSL host layout). The
+    caches written are bitwise the full pass's. Each row's selection reads
+    only its own index query and the caches, but the index scorer kernel
+    follows the row count (the full pass may take the FlyDSL prefill or MFMA
+    scorer, the selected rows, one per request and decode-shaped, never the
+    FlyDSL prefill scorer), so the selected rows' selection equals the full
+    pass's up to the scorer's FP32 rounding; it is bitwise here because no
+    group of this data ties at the top-k cut. The selected rows' selection
+    gets the full pass's logits cap (the selection's default).
+    With `pad`, the selected-rows pass gets the step padded to a token-graph
+    bucket (`pad` rows past the scheduled ones), which it must drop before
+    the cache writes."""
     gen = torch.Generator(device=DEVICE).manual_seed(4735)
 
     def randn(*shape, scale=1.0):
@@ -194,7 +197,7 @@ def test_kept_rows_match_the_full_pass(monkeypatch, keep_rows, pad):
         layer._select_tokens = lambda *args, **kwargs: (
             selections.append(select(*args, **kwargs)) or selections[-1]
         )
-        out = layer(pos_in, rows_in, keep=keep)
+        out = layer(pos_in, rows_in, selected_rows=keep)
         (selected,) = selections
         monkeypatch.setattr(qsa_attention, "qsa_select_paged_tokens", paged)
         (call,) = calls
@@ -221,9 +224,9 @@ def test_kept_rows_match_the_full_pass(monkeypatch, keep_rows, pad):
 
 
 def test_profile_run_returns_the_kept_rows_of_the_scheduled_ones(monkeypatch):
-    """The warm-up's profile run has no QSA metadata: `_core_keep` runs the
-    profiling attention on the scheduled rows of a padded prefill and returns
-    the kept rows of its output."""
+    """The warm-up's profile run has no QSA metadata: `_core_selected_rows`
+    runs the profiling attention on the scheduled rows of a padded prefill and
+    returns the selected rows of its output."""
     live, pad = 10, 6
     fwd = SimpleNamespace(
         context=SimpleNamespace(is_prefill=True, is_draft=True, scheduled_tokens=live),
@@ -249,6 +252,6 @@ def test_profile_run_returns_the_kept_rows_of_the_scheduled_ones(monkeypatch):
     )
     positions = torch.arange(rows, device=DEVICE)[None].expand(3, -1)
     keep = torch.tensor([4, 9], device=DEVICE)
-    out = layer._core_keep(query, key, value, hidden, positions, keep)
+    out = layer._core_selected_rows(query, key, value, hidden, positions, keep)
     assert seen == [[live] * 5]
     torch.testing.assert_close(out, hidden[keep] * 2, rtol=0, atol=0)

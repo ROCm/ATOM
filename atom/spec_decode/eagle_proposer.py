@@ -191,11 +191,13 @@ class EagleProposer(Drafter):
         `batch_id_per_q_token`, and the index kernel returns on `bid < 0` before it
         ever loads a ring slot.
 
-        A draft model that sets ``draft_returns_head_input`` (Qwen3.8's mono
-        drafter) returns ``(state, head input)`` from ``forward_with_head``,
-        here and in ``propose``'s other steps: its step already mixes the
-        head's input, which its ``compute_draft_ids_from_head`` takes. On step
-        0 of a decode it takes ``selected_rows`` and returns only those rows.
+        A draft model that sets ``draft_returns_head_input`` (Qwen3.8's MTP
+        drafter and its mono wrapper) returns ``(state, head input)`` from
+        ``forward_with_head``, here and in ``propose``'s other steps: its step
+        already mixes the head's input, which its
+        ``compute_draft_ids_from_head`` takes. On step 0 (decode or a non-PCP
+        prefill) and the draft-KV pass it takes ``selected_rows`` and returns
+        only those rows.
         """
         if getattr(self.model, "draft_returns_head_input", False):
             return self.model.forward_with_head(input_ids, positions, hidden_states)
@@ -392,7 +394,8 @@ class EagleProposer(Drafter):
         # 1/pcp-reindexed attn_metadata. Only q is sharded -- attention
         # all-gathers K/V back to full order before writing, so every rank still
         # ends up with the whole draft KV.
-        if _pcp_active_for_draft_model(self.model):
+        pcp_draft_prefill = _pcp_active_for_draft_model(self.model)
+        if pcp_draft_prefill:
             d_input_ids, d_positions, d_hidden, _, _ = _pcp_split_draft_inputs(
                 d_input_ids, d_positions, d_hidden
             )
@@ -400,14 +403,19 @@ class EagleProposer(Drafter):
         was_draft = context.is_draft
         context.is_draft = True
         try:
-            # Not under PCP (the inputs above were split): `forward_prefill_last`
-            # takes the whole token stream. See `_propose`'s step 0.
-            if d_input_ids is input_ids and getattr(
-                self.model, "prefill_last_rows", False
+            # As `_propose`'s step 0: a drafter that returns its head input
+            # takes the whole (not query-sharded) stream with each sequence's
+            # last row as `selected_rows`. Only the K/V and index keys of this
+            # pass are read. The claim is read off the class: a failing
+            # `nn.Module` getattr would cost every other drafter here.
+            if not pcp_draft_prefill and getattr(
+                type(self.model), "draft_returns_head_input", False
             ):
-                # Only the K/V and index keys of this pass are read.
-                self.model.forward_prefill_last(
-                    d_input_ids, d_positions, d_hidden, last_token_indices
+                self.model.forward_with_head(
+                    d_input_ids,
+                    d_positions,
+                    d_hidden,
+                    selected_rows=last_token_indices,
                 )
                 return
             self.model(
@@ -793,21 +801,7 @@ class EagleProposer(Drafter):
                             hidden_states,
                         )
                     head_input = None
-                    if (
-                        i == 0
-                        and forward_context.context.is_prefill
-                        and not pcp_draft_prefill
-                        and getattr(self.model, "prefill_last_rows", False)
-                    ):
-                        # A drafter that sets `prefill_last_rows` provides
-                        # `forward_prefill_last`: the rows past each last row
-                        # are read only through the K/V and index keys they
-                        # write.
-                        ret_hidden_states, head_input = self.model.forward_prefill_last(
-                            d_input_ids, d_positions, d_hidden, last_token_indices
-                        )
-                        graphed_ids = None
-                    elif i and self.step is not None:
+                    if i and self.step is not None:
                         # Steps 1+ are the declared pass: one row per sequence, at
                         # a batch the startup sweep already warmed. The head rides
                         # in the recording, so this hands back both of its outputs.
@@ -817,13 +811,15 @@ class EagleProposer(Drafter):
                                 running_bs, d_input_ids, d_positions, d_hidden
                             ),
                         )
-                    elif getattr(self.model, "draft_returns_head_input", False) and (
-                        i
-                        or not (forward_context.context.is_prefill or pcp_draft_prefill)
+                    elif not pcp_draft_prefill and getattr(
+                        self.model, "draft_returns_head_input", False
                     ):
-                        # (`_step_forward`) Step 0 of a decode runs every row but
-                        # hands back only each sequence's last one; a step 1+ that
-                        # no declared pass covers runs here, eagerly.
+                        # (`_step_forward`) Step 0, decode or prefill, hands back
+                        # only each sequence's last row (`selected_rows`); how
+                        # much of the step runs on the other rows is the
+                        # drafter's call. A step 1+ that no declared pass covers
+                        # runs here, eagerly. PCP's query-sharded step 0 runs the
+                        # full forward below.
                         ret_hidden_states, head_input = self.model.forward_with_head(
                             d_input_ids,
                             d_positions,

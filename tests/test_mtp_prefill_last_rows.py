@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""``EagleProposer``'s dispatch of a prefill's first draft step to the
-drafter's ``forward_prefill_last``, and Qwen3.8's MTP drafter's
-``prefill_last_rows`` decision.
+"""``EagleProposer``'s step 0 and draft-KV pass through the drafter's
+``draft_returns_head_input`` / ``forward_with_head(selected_rows=...)``
+contract, and Qwen3.8's MTP drafter's side of it: its
+``draft_prefill_attends_selected_rows_only`` decision and what its
+``forward_with_head`` runs with it.
 
-The real ``EagleProposer._propose`` and ``compute_draft_kv`` run around a
-stand-in drafter that records which forward each pass called. The real
-attention with ``keep`` is tests/gpu/test_qwen4_exp_mtp_prefill_last_rows.py.
+The real ``EagleProposer._propose`` and ``compute_draft_kv`` run around
+stand-in drafters that record which forward each pass called. The real
+attention with ``selected_rows`` is
+tests/gpu/test_qwen4_exp_mtp_prefill_last_rows.py.
 """
 
 from types import SimpleNamespace
@@ -42,31 +45,45 @@ def _proposer_never_reads_the_flag(m, monkeypatch):
     monkeypatch.setattr(m.eagle_proposer, "envs", Envs())
 
 
-class _Drafter:
-    """Records each forward; its head ids tell which path produced them."""
+class _PlainDrafter(torch.nn.Module):
+    """A drafter without ``draft_returns_head_input`` (DeepSeek, GLM,
+    Qwen3-Next MTP, Eagle3): an ``nn.Module``, so the claim's lookup fails the
+    way theirs does. Its ids are 5."""
 
-    def __init__(self, prefill_last_rows):
-        if prefill_last_rows is not None:
-            self.prefill_last_rows = prefill_last_rows
+    def __init__(self):
+        super().__init__()
         self.calls = []
 
-    def forward_prefill_last(self, input_ids, positions, hidden_states, rows):
-        self.calls.append(("prefill_last", input_ids.shape[0], rows.tolist()))
-        state = hidden_states.index_select(0, rows)
-        return state, state
-
-    def __call__(self, input_ids, positions, hidden_states):
+    def forward(self, input_ids, positions, hidden_states):
         self.calls.append(("forward", input_ids.shape[0]))
         return hidden_states
-
-    def compute_draft_ids_from_head(self, head_input, *, out):
-        return out.fill_(7)
 
     def compute_draft_ids(self, hidden_states, out):
         return out.fill_(5)
 
 
-# Two prefilled sequences of 3 rows each; their last rows are 2 and 5.
+class _HeadDrafter(_PlainDrafter):
+    """Declares the contract; ids from its head input are 7."""
+
+    draft_returns_head_input = True
+
+    def forward_with_head(
+        self, input_ids, positions, hidden_states, selected_rows=None
+    ):
+        rows = None if selected_rows is None else selected_rows.tolist()
+        self.calls.append(("with_head", input_ids.shape[0], rows))
+        state = (
+            hidden_states
+            if selected_rows is None
+            else hidden_states.index_select(0, selected_rows)
+        )
+        return state, state
+
+    def compute_draft_ids_from_head(self, head_input, *, out):
+        return out.fill_(7)
+
+
+# Two sequences of 3 rows each; their last rows are 2 and 5.
 TOKENS, LAST = 6, torch.tensor([2, 5])
 
 
@@ -130,27 +147,36 @@ def _propose(p):
     )
 
 
-def test_prefill_step_0_runs_forward_prefill_last(m, monkeypatch):
-    drafter = _Drafter(True)
-    draft = _propose(_proposer(m, monkeypatch, drafter, is_prefill=True, pcp=False))
-    assert drafter.calls == [("prefill_last", TOKENS, [2, 5]), ("forward", 2)]
-    assert draft.tolist() == [[7, 5], [7, 5]]
+@pytest.mark.parametrize("is_prefill", [True, False], ids=["prefill", "decode"])
+def test_step_0_hands_the_last_rows_to_forward_with_head(m, monkeypatch, is_prefill):
+    """Prefill or decode, step 0 of a drafter that declares the contract
+    passes each sequence's last row as `selected_rows`; what runs on the
+    other rows is the drafter's call."""
+    drafter = _HeadDrafter()
+    p = _proposer(m, monkeypatch, drafter, is_prefill=is_prefill, pcp=False)
+    draft = _propose(p)
+    assert drafter.calls == [("with_head", TOKENS, [2, 5]), ("with_head", 2, None)]
+    assert draft.tolist() == [[7, 7], [7, 7]]
+
+
+def test_pcp_step_0_runs_the_full_forward(m, monkeypatch):
+    """PCP's query-sharded step 0 cannot hand over rows of the whole stream:
+    it runs the full forward on its shard, the gather and the row pick."""
+    drafter = _HeadDrafter()
+    draft = _propose(_proposer(m, monkeypatch, drafter, is_prefill=True, pcp=True))
+    assert drafter.calls == [("forward", 3), ("with_head", 2, None)]
+    assert draft.tolist() == [[5, 7], [5, 7]]
 
 
 @pytest.mark.parametrize(
-    "prefill_last_rows,is_prefill,pcp,step_0_rows",
-    [
-        (False, True, False, TOKENS),  # the drafter declines (flag 0, TP>1)
-        (None, True, False, TOKENS),  # a drafter without the attribute
-        (True, False, False, TOKENS),  # decode
-        (True, True, True, 3),  # PCP: the query-sharded step 0
-    ],
-    ids=["declined", "no-attribute", "decode", "pcp"],
+    "is_prefill,pcp,step_0_rows",
+    [(True, False, TOKENS), (False, False, TOKENS), (True, True, 3)],
+    ids=["prefill", "decode", "pcp"],
 )
-def test_other_step_0s_run_the_full_forward(
-    m, monkeypatch, prefill_last_rows, is_prefill, pcp, step_0_rows
+def test_a_drafter_without_the_claim_runs_the_full_forward(
+    m, monkeypatch, is_prefill, pcp, step_0_rows
 ):
-    drafter = _Drafter(prefill_last_rows)
+    drafter = _PlainDrafter()
     p = _proposer(m, monkeypatch, drafter, is_prefill=is_prefill, pcp=pcp)
     draft = _propose(p)
     assert drafter.calls == [("forward", step_0_rows), ("forward", 2)]
@@ -158,30 +184,25 @@ def test_other_step_0s_run_the_full_forward(
 
 
 @pytest.mark.parametrize(
-    "prefill_last_rows,pcp,expected",
+    "drafter_type,pcp,expected",
     [
-        (True, False, [("prefill_last", TOKENS, [2, 5])]),
-        (False, False, [("forward", TOKENS)]),
-        (True, True, [("forward", 3)]),
+        (_HeadDrafter, False, [("with_head", TOKENS, [2, 5])]),
+        (_HeadDrafter, True, [("forward", 3)]),
+        (_PlainDrafter, False, [("forward", TOKENS)]),
+        (_PlainDrafter, True, [("forward", 3)]),
     ],
-    ids=["prefill-last", "declined", "pcp"],
+    ids=["with-head", "with-head-pcp", "plain", "plain-pcp"],
 )
-def test_draft_kv_pass(m, monkeypatch, prefill_last_rows, pcp, expected):
-    drafter = _Drafter(prefill_last_rows)
+def test_draft_kv_pass(m, monkeypatch, drafter_type, pcp, expected):
+    """The draft-KV pass is step 0 again: the same contract, the same PCP
+    decision."""
+    drafter = drafter_type()
     p = _proposer(m, monkeypatch, drafter, is_prefill=True, pcp=pcp)
     p.compute_draft_kv(torch.arange(TOKENS), torch.randn(TOKENS, 4), [9, 8])
     assert drafter.calls == expected
 
 
-@pytest.mark.parametrize(
-    "flag,tp_size,expected",
-    [("1", 1, True), ("0", 1, False), ("1", 2, False), ("1", 4, False)],
-)
-def test_qwen_drafter_takes_prefill_last_rows_at_tp1_only(
-    m, monkeypatch, flag, tp_size, expected
-):
-    """TP>1 keeps the full step: there its fc projections and
-    hyper-connections are sequence-parallel, which the kept-rows path is not."""
+def _qwen_drafter(m, monkeypatch, flag, tp_size):
     mtp = m.qwen4_exp_mtp
     monkeypatch.setenv(FLAG, flag)
     monkeypatch.setattr(mtp, "get_tensor_model_parallel_world_size", lambda: tp_size)
@@ -193,4 +214,67 @@ def test_qwen_drafter_takes_prefill_last_rows_at_tp1_only(
     )
     monkeypatch.setattr(mtp, "ParallelLMHead", lambda *args, **kwargs: None)
     config = SimpleNamespace(hf_config=SimpleNamespace(vocab_size=8, hidden_size=4))
-    assert mtp.Qwen4ExpMTP(config).prefill_last_rows is expected
+    return mtp.Qwen4ExpMTP(config)
+
+
+@pytest.mark.parametrize(
+    "flag,tp_size,expected",
+    [("1", 1, True), ("0", 1, False), ("1", 2, False), ("1", 4, False)],
+)
+def test_qwen_drafter_claims_selected_rows_at_tp1_only(
+    m, monkeypatch, flag, tp_size, expected
+):
+    """TP>1 keeps the full step: there its fc projections and
+    hyper-connections are sequence-parallel, which the selected-rows path is
+    not."""
+    drafter = _qwen_drafter(m, monkeypatch, flag, tp_size)
+    assert drafter.draft_prefill_attends_selected_rows_only is expected
+    assert m.qwen4_exp_mtp.Qwen4ExpMTP.draft_returns_head_input is True
+
+
+@pytest.mark.parametrize(
+    "claim,is_prefill,selected,runs_selected",
+    [
+        (True, True, True, True),
+        (False, True, True, False),  # flag 0 or TP>1
+        (True, False, True, False),  # decode step 0
+        (True, True, False, False),  # steps 1+
+    ],
+    ids=["prefill", "declined", "decode", "no-rows"],
+)
+def test_qwen_forward_with_head(
+    m, monkeypatch, claim, is_prefill, selected, runs_selected
+):
+    """Only a prefill step with `selected_rows` and the claim hands the rows
+    to the layer; otherwise the whole step runs and the rows are picked from
+    its output. Either way the head input is the returned rows'."""
+    mtp = m.qwen4_exp_mtp
+    monkeypatch.setattr(
+        mtp,
+        "get_forward_context",
+        lambda: SimpleNamespace(context=SimpleNamespace(is_prefill=is_prefill)),
+    )
+    calls = []
+    state_in = torch.randn(TOKENS, 4, 3)
+
+    def model(input_ids, positions, hidden_states, selected_rows=None):
+        calls.append(None if selected_rows is None else selected_rows.tolist())
+        return (
+            hidden_states
+            if selected_rows is None
+            else hidden_states.index_select(0, selected_rows)
+        )
+
+    drafter = SimpleNamespace(
+        model=model,
+        draft_prefill_attends_selected_rows_only=claim,
+        _head_input=lambda state: state.sum(1),
+    )
+    rows = LAST if selected else None
+    state, head_input = mtp.Qwen4ExpMTP.forward_with_head(
+        drafter, torch.arange(TOKENS), torch.arange(TOKENS), state_in, rows
+    )
+    assert calls == [[2, 5] if runs_selected else None]
+    expected = state_in if rows is None else state_in[rows]
+    torch.testing.assert_close(state, expected)
+    torch.testing.assert_close(head_input, expected.sum(1))
