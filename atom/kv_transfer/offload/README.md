@@ -765,8 +765,9 @@ forward's (`ATOM_STORE_SIDE_STREAM_COPY=0` keeps them on the forward's);
 another model's worker keeps the forward's stream unless
 `ATOM_STORE_SIDE_STREAM_COPY=1` opts it in, since side streams were run on
 M3.1 only: a model whose forward needs every CU co-resident can hang there,
-and the worker warns when it opts in. A DWDP prefill forward is long, and a copy queued behind it on the forward's stream waits for
-all of it; on a side stream a pack waits only for its producer event and an
+and the worker warns when it opts in. A DWDP prefill forward is long, and a
+copy queued behind it on the forward's stream waits for all of it; on a side
+stream a pack waits only for its producer event and an
 unpack only for the forwards enqueued before its load. A forward kernel
 that needs every CU co-resident can hang against a copy running beside it
 (`STAGES_ON_FORWARD_STREAM`); DWDP keeps mono, such a kernel, off, and the
@@ -783,8 +784,11 @@ get them.
 For a `--enable-dwdp` P/D prefill instance we recommend setting
 `OFFLOAD_COPY_WORKERS=2`, `OFFLOAD_LOAD_WORKERS=4` and
 `mooncake_store.load_pool_mib` 8192 explicitly; nothing sets them for you.
-Measured on MiniMax-M3.1-Flash DWDP4 only: +4.1% throughput over 1 / 1 / 1024
-(one start each), for about 7.2 GiB less KV cache per worker.
+Measured on MiniMax-M3.1-Flash DWDP4 only (1P2D, AgentX C160, 900 s, side
+streams on in both arms, one start each): +4.1% throughput over 1 / 1 / 1024,
+for about 7.2 GiB less KV cache per worker. The 8192 MiB region pays with
+four load threads (one thread uses at most a quarter of it) and only on a
+Store leaf that loads; `ATOM_STORE_SAVE_BATCH_CHUNKS` needs one save thread.
 
 ```bash
 # Store: one master, owners on NICs no prefill worker uses (here NUMA1's).

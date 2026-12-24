@@ -160,9 +160,9 @@ def test_in_place_copies_stage_on_side_streams_only_on_a_dwdp_prefill(
         assert (_IGNORED in caplog.text) is (env == "1" and refused)
         # An opt-in on a model side streams were not run on warns.
         assert (_UNVALIDATED in caplog.text) is (side and not model)
-        if not refused:
-            # The model is asked about the engine's own HF config.
-            assert validated.seen == [config.hf_config]
+        # The model is asked about the engine's own HF config, and only where
+        # the deployment allows side streams.
+        assert validated.seen == ([] if refused else [config.hf_config])
     finally:
         worker.close()
 

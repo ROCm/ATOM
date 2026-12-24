@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 """MiniMax-M3's startup checks on a ``Config``, run from ``Config.__post_init__``
-the way DeepSeek-V4.1's are (``models/deepseek_v41/config.py``). GPU-free: it
-imports neither the model nor AITER until the architecture check needs it."""
+the way DeepSeek-V4.1's are (``models/deepseek_v41/config.py``), and the model
+facts the Mooncake Store worker asks (``dwdp_side_copies_validated``). GPU-free:
+it imports neither the model nor AITER until the architecture check needs it."""
 
 from atom.config import FP4_CACHE_DTYPES, _is_minimax_m3_config
 
