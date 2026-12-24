@@ -8,7 +8,7 @@ logical block j of slot s at entry `1 + s * ring_blocks + j % ring_blocks`
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import ceil
 from typing import Any
 
@@ -23,6 +23,15 @@ from atom.model_engine.per_request_state import StateRebuild
 _WINDOW_READ_PAGES = {"DSparkMiniMaxDraftModel": 16, "K3DSparkGQASWAModel": 64}
 
 
+#: Ring entries a kept draft window holds past what a reader takes on either
+#: side of a P/D pair (`draft_window`), so a P/D producer takes the prompt-end
+#: anchor checkpoint from the forward that runs past it to the prompt's end
+#: instead of cutting the prefill onto the anchor and running the tail as a
+#: forward of its own (`BlockManager.late_anchor_tokens`). P and D derive the
+#: same ring geometry from it; other servers keep the plain ring.
+LATE_ANCHOR_BLOCKS = 2
+
+
 @dataclass(frozen=True)
 class DraftWindow:
     """The ring a sliding-window draft keeps per request."""
@@ -31,6 +40,9 @@ class DraftWindow:
     read_page: int  # a row's read starts on this page, up to page - 1 earlier
     lookahead: int  # rows past the anchor a step writes (block, verify)
     block_size: int  # tokens per ring entry, the scheduler's block
+    # Entries past what a reader takes: `LATE_ANCHOR_BLOCKS` for a kept ring
+    # on a P/D pair, 0 elsewhere (`draft_window`).
+    extra_blocks: int = 0
 
     @property
     def read_tokens(self) -> int:
@@ -40,8 +52,36 @@ class DraftWindow:
 
     @property
     def ring_blocks(self) -> int:
-        """Entries a request's ring holds: what a reader takes."""
-        return ceil(self.read_tokens / self.block_size)
+        """Entries a request's ring holds: what a reader takes, plus
+        `extra_blocks`."""
+        return ceil(self.read_tokens / self.block_size) + self.extra_blocks
+
+    @property
+    def read_back_tokens(self) -> int:
+        """Rows before a checkpoint position A that a resume from A reads: its
+        first row's window starts at `A - window + 1`, and its read starts on
+        the `read_page` holding that key. A checkpoint sits on a block
+        boundary, on the page grid where the block is a whole number of
+        pages, so the read goes back `window - 1` rounded up to a page; else
+        up to a page further."""
+        if self.block_size % self.read_page == 0:
+            return ceil((self.window - 1) / self.read_page) * self.read_page
+        return self.window + self.read_page - 1
+
+    @property
+    def late_anchor_tokens(self) -> int:
+        """How far past a checkpoint position A a forward may run with the ring
+        still holding every row a resume from A reads. A resume reads
+        `read_back_tokens` rows back from A; a forward ending at E has written
+        rows up to E + `lookahead` (its block and verify rows), each over the
+        row `ring_tokens` earlier. So the ring at E holds
+        `[A - read_back_tokens, A)` whole while
+        `E - A <= ring_tokens - read_back_tokens - lookahead`; the rows it
+        holds past A are rewritten by the resume before any read reaches them.
+        0 without extra blocks: only a forward ending on A takes it."""
+        if not self.extra_blocks:
+            return 0
+        return max(0, self.ring_tokens - self.read_back_tokens - self.lookahead)
 
     @property
     def ring_tokens(self) -> int:
@@ -137,17 +177,38 @@ def draft_window(config: Any) -> DraftWindow | None:
     window = windowed_draft(config)
     if window is None or not config.dspark.draft_window_state:
         return None
-    return window
+    # The late anchor's blocks on both sides of a P/D pair (any P/D transport,
+    # whatever its role), so their ring geometry agrees; only the producer
+    # files the anchor (`state_rebuild`). A standalone or offload-only server
+    # keeps the plain ring.
+    from atom.kv_transfer.disaggregation.pd_producer import pd_roles
+
+    roles = pd_roles(config)
+    if not (roles.producer or roles.consumer):
+        return window
+    return replace(window, extra_blocks=LATE_ANCHOR_BLOCKS)
 
 
 def state_rebuild(config: Any) -> StateRebuild:
     """How a prefill rebuilds the ring on a fresh slot, for a config that keeps
     it (`per_request_state.state_rebuild`): it holds the last `ring_tokens`
-    positions, and a resume from a checkpoint reads exactly the draft's
-    `window` rows back, a checkpoint sitting on a block boundary, which is on
-    the `read_page` grid."""
+    positions, and a resume from a checkpoint needs the draft's `window` rows
+    back (`resume_read_tokens`); its reads reach `read_back_tokens` back, the
+    window less one rounded up to the read page, which `late_anchor_tokens`
+    keeps. Late anchors are filed only by a P/D producer (the
+    prompt-end cut they save is a forward of the prefill server's pipeline),
+    so only there `late_anchor_tokens` is the window's late window; 0
+    elsewhere, where every prefill is cut onto its anchor."""
+    from atom.kv_transfer.disaggregation.pd_producer import pd_roles
+
     window = draft_window(config)
-    return StateRebuild(tokens=window.ring_tokens, resume_read_tokens=window.window)
+    return StateRebuild(
+        tokens=window.ring_tokens,
+        resume_read_tokens=window.window,
+        late_anchor_tokens=(
+            window.late_anchor_tokens if pd_roles(config).producer else 0
+        ),
+    )
 
 
 def draft_window_refusal(config: Any) -> str | None:
@@ -192,9 +253,13 @@ def draft_window_refusal(config: Any) -> str | None:
         not KVConnectorFactory.is_offload_backend(name)
         for name, _ in KVConnectorFactory.leaf_connectors(config) or ()
     )
-    if transfers and config.tensor_parallel_size > heads:
+    # DP attention (DEP) runs every engine at TP1 (`engine_core_mgr` rewrites
+    # `tensor_parallel_size` after this check): each rank holds every draft head
+    # and takes the producer's ring whole.
+    tp = 1 if config.enable_dp_attention else config.tensor_parallel_size
+    if transfers and tp > heads:
         return (
-            f"TP {config.tensor_parallel_size} replicates the draft's {heads} KV "
+            f"TP {tp} replicates the draft's {heads} KV "
             "heads, which the ring's P/D slot transfer does not describe"
         )
     return None
