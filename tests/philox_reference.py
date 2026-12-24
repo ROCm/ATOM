@@ -54,6 +54,18 @@ def uniform_of_word(word):
     return word.to(torch.int32).float() * scale
 
 
+def exponential_of_word(word):
+    """A Philox word as the race draft's `_exp1` reads it, in fp32: U = (w +
+    1/2) / 2^32 and E = -log U, the upper half folded to b = 1 - U and taken
+    as -log1p(-b), a three-term series below 2^-8."""
+    hi = word >= 1 << 31
+    v = (torch.where(hi, _U32 - word, word).float() + 0.5) * 2.3283064365386963e-10
+    e_hi = torch.where(
+        v < 0.00390625, v * (1.0 + v * (0.5 + v * 0.3333333333)), -torch.log(1.0 - v)
+    )
+    return torch.where(hi, e_hi, -torch.log(v))
+
+
 def philox_word(step, purpose, c0, c1, stream):
     """The first word, as a numpy uint32 array, at key (``step``, ``purpose``)
     and counter (``c0``, ``c1``, the int64 ``stream``'s low word, its high

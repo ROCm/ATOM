@@ -1765,7 +1765,7 @@ def test_gpu_selector_draws_from_shared_philox_exponential_race():
     if not torch.cuda.is_available():
         pytest.skip("needs gfx950 GPU")
     mod = _selector()
-    from spec_lossless_reference import philox_uniform as triton_rand
+    from spec_lossless_reference import philox_exponential
 
     batch, length, top_k = 3, 7, 4
     binding = mod.DFlash2SamplingBinding.allocate(
@@ -1795,7 +1795,7 @@ def test_gpu_selector_draws_from_shared_philox_exponential_race():
             binding.draw_counter_positions[:, step],
             candidate_ids[:, step],
         )
-        exponential = -triton_rand(mod.DFLASH2_DRAW_SEED, counters).log()
+        exponential = philox_exponential(mod.DFLASH2_DRAW_SEED, counters)
         slot = (q / exponential).argmax(-1)
         expected[:, step] = slot.to(torch.int32)
         previous = slot
