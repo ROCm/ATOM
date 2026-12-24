@@ -264,18 +264,13 @@ def _inverse_cdf_in_tile(lds, token_logits, tile, target_mass, q_candidates, ctx
     ids, one half word of the tile's bitmap. Its logits go out first; with
     ``mark_q_candidates`` every thread then marks its stored ``ids`` below
     ``count`` in the tile (`_mark_q_candidates_in_tile_bitmap`), one barrier
-    before the bitmap is read."""
-    token_logits_base, vocab_shard_stride, m, scale, floor_key = token_logits
+    before the bitmap is read. ``token_logits``: the token's logits (a
+    reader of `logits.StepTokenLogits`' methods), its raw max, scale and
+    floor key."""
+    token_logits, m, scale, floor_key = token_logits
     ids, count, mark_q_candidates = q_candidates
     tid, lane, wave, q_entries_per_thread, geometry, fmt = ctx
-    read = tile_read(
-        token_logits_base,
-        tile,
-        geometry,
-        vocab_shard_stride,
-        geometry.vocab_size,
-        fmt,
-    )
+    read = tile_read(token_logits, tile, geometry, geometry.vocab_size, fmt)
     packed_logits, k0 = tile_words(read, tid, fmt)
     first_id = read.first + k0
     if mark_q_candidates:
@@ -400,7 +395,7 @@ def sample_residual_or_bonus_token(
     else:
         sampled_id = _inverse_cdf_in_tile(
             lds,
-            (*token_logits, row_max, scale, floor_key),
+            (token_logits, row_max, scale, floor_key),
             tile,
             target_mass_off_q_candidates - mass_before_tile,
             (ids, count, mark_q_candidates),

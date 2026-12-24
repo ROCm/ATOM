@@ -22,17 +22,17 @@ from philox_reference import philox
 from philox_reference import uniform_of_word as _unit
 from sharded_logits import all2all_logits
 
-from atom.model_ops.spec_sampling.draft import markov_sample_plan
+from atom.model_ops.spec_sampling.draft import markov_sample_launch, markov_sample_plan
 from atom.model_ops.spec_sampling.draft.dspark_markov_sample import (
     dspark_markov_sample,
 )
 from atom.model_ops.spec_sampling.draft.markov_logits_and_tile_stats import (
     MASKED_KEY,
 )
-from atom.model_ops.spec_sampling.draft.markov_sample_plan import (
+from atom.model_ops.spec_sampling.draft.markov_sample_launch import (
     dspark_markov_sample_work,
-    sample_layout,
 )
+from atom.model_ops.spec_sampling.draft.markov_sample_plan import sample_layout
 from atom.model_ops.spec_sampling.draft.q_sample_device import MAX_GAP
 from atom.model_ops.spec_sampling.sparse_q_store import SparseQStore
 from atom.model_ops.spec_sampling.verify.chain_speculative_sampling_from_renorm import (
@@ -263,7 +263,7 @@ def poisoned_work(
     ``markov_w2`` and base logits of ``logits_dtype`` (this ``tp_rank`` of
     ``group``, the TP CPU group, at ``tp_size`` > 1), the ``survivors``
     form's hand-offs as the form a test holds the op to sizes them
-    (`survivors_max_num_tokens`), with every hand-off buffer (the
+    (`device_survivors_max_num_tokens`), with every hand-off buffer (the
     statistics' whole allocation) but the row
     counters (which start at zero) and the sample peer buffer's flags (tagged
     by launch) filled with `POISON_HALF` in each 16-bit half (a live key in
@@ -273,7 +273,7 @@ def poisoned_work(
     up from 1), so the sampler's poll waits past it for its launch's
     entry. Over a group, past
     every rank's fill: no rank pushes into a peer's buffer it fills."""
-    num_survivor_tokens = markov_sample_plan.survivors_max_num_tokens(
+    num_survivor_tokens = markov_sample_launch.device_survivors_max_num_tokens(
         num_tokens,
         vocab_size,
         markov_w1,
@@ -391,26 +391,27 @@ def planes_forms(monkeypatch):
 
 
 def survivors_form(monkeypatch):
-    """Let `dspark_markov_sample` take the ``survivors`` form at any batch
-    and Markov rank whose inputs it runs (`survivors_unsupported`), from a
-    work whose hand-offs hold the batch's rows (`poisoned_work`, sized as the
-    form held here allocates them)."""
+    """Relax only the is_survivors_batch width threshold.
+
+    survivors_batch_unsupported and survivor_buffers_unsupported still
+    validate the kernel geometry, storage and hand-offs.
+    """
     monkeypatch.setattr(markov_sample_plan, "is_survivors_batch", lambda *_: True)
 
 
 def forms_taken(monkeypatch):
     """The forms `dspark_markov_sample`'s one-GPU calls take from here on,
-    a call's each (`markov_sample_plan.one_gpu_sample_args`): what a test
+    a call's each (`markov_sample_launch.one_gpu_sample_args`): what a test
     holding the op to a form checks its calls took."""
     taken = []
-    one_gpu_sample_args = markov_sample_plan.one_gpu_sample_args
+    one_gpu_sample_args = markov_sample_launch.one_gpu_sample_args
 
     def recorded(*args):
         form, launches = one_gpu_sample_args(*args)
         taken.append(form)
         return form, launches
 
-    monkeypatch.setattr(markov_sample_plan, "one_gpu_sample_args", recorded)
+    monkeypatch.setattr(markov_sample_launch, "one_gpu_sample_args", recorded)
     return taken
 
 

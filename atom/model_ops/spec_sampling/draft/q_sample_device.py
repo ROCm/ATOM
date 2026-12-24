@@ -53,6 +53,11 @@ from atom.model_ops.spec_sampling.draft.unit_plan import BLOCK_IDS, THREADS
 from atom.model_ops.spec_sampling.sampling_filter import top_k_enabled, top_p_enabled
 from atom.model_ops.spec_sampling.sampling_request import exp2_scale
 from atom.mono.device import target
+from atom.mono.device.hand_off import (
+    ACROSS_LAUNCHES,
+    HandOffAccess,
+    store_for,
+)
 from atom.mono.device.lane_max import intrinsic_lane_max
 from atom.mono.device.ops import (
     LOG2E,
@@ -81,7 +86,7 @@ from atom.mono.device.ops import (
 )
 from atom.mono.device.pointers import ld_inv_i32
 from atom.mono.device.race import philox4x32
-from atom.mono.device.target import CachePolicy, cache_policy
+from atom.sampling_params import SAMPLER_EPS
 
 #: The head blocks one pass of `merge_heads` takes (a lane each of a wave64,
 #: two of a wave32), and so the most a token of one launch has (``fused``,
@@ -122,10 +127,11 @@ FUSED_CTAS_PER_CU = 2
 #: trip, its words the most a thread holds, so its registers those of the
 #: narrowest held build.
 FUSED_SEGMENT_KEYS = 16
-#: The bits of a launch count (or of the last tag) a launch's tag counts on
-#: from, plus one (`sync.Mailbox.of_launch`): a tag is never 0, so a zeroed
-#: hand-off never carries one.
-LAUNCH_TAG_MASK = 0x7FFFFFFF
+
+
+def samples_token(q_base, temperature):
+    """A live q row at a sampled temperature, before checking its maximum."""
+    return (q_base >= 0) & (temperature > Float32(SAMPLER_EPS))
 
 
 def key16(value):
@@ -165,23 +171,25 @@ def _logit_low_half(low_plane, token_idx, plane_ids, local_id):
     )
 
 
-def selected_entry(lds, tid, mine=None, low_plane_context=None):
+def selected_entry(lds, tid, mine=None, plane_entries=None):
     """Thread ``tid``'s entry of the CTA's selection, its LDS slot ``tid``
     (`top_k_radix_select.write_selected_slots`' global id, `selected_id`,
-    and entry): (global id, key, low half). ``low_plane_context`` None: the
+    and entry): (global id, key, low half). ``plane_entries`` None: the
     walk took the low, the entry ``key << 16 | low``. Else the token's low
-    plane ``(low_plane, token_idx, plane_ids, vocab_start)``: the entry the
-    key alone, its low half read here, past the selection, where ``mine``
-    (the thread holds a slot). Which consumer takes the low at which point,
-    and why: the ``entries`` of `write_selected_slots`."""
+    plane described by ``PlaneEntries``: the entry holds just the key.
+    Read its low half after selection only where ``mine`` says the thread
+    holds a slot. See ``entries`` in `write_selected_slots` for the point
+    at which each consumer needs the low half."""
     global_id = selected_id(lds.ids.ptr, tid)
-    if const_expr(low_plane_context is None):
+    if const_expr(plane_entries is None):
         entry = fx.ptr_load(lds.entries.ptr + tid)
         return global_id, (entry >> 16) & 0xFFFF, entry & 0xFFFF
-    low_plane, token_idx, plane_ids, vocab_start = low_plane_context
     key = fx.ptr_load(lds.entries.ptr + tid)
     low_half = _logit_low_half(
-        low_plane, token_idx, plane_ids, mine.select(global_id - vocab_start, 0)
+        plane_entries.low_plane,
+        plane_entries.token_idx,
+        plane_entries.plane_ids,
+        mine.select(global_id - plane_entries.vocab_start, 0),
     )
     return global_id, key, low_half
 
@@ -514,8 +522,8 @@ def token_cap(top_k, token_idx, num_q_candidates):
 
 class QRowStores(NamedTuple):
     """Where a token's q row lands: its ids, probs, meta (n, sampled slot) and
-    drafted id, each a (buffer resource, first word), stored under cache
-    policy ``cache`` (`target.cache_policy`). A step's store and out
+    drafted id, each a (buffer resource, first word), stored for the
+    reader named by ``access``. A step's store and out
     (`at_start`), or a token's q row in a peer's buffer
     (`markov_sample_across_ranks`)."""
 
@@ -523,7 +531,7 @@ class QRowStores(NamedTuple):
     probs: tuple
     meta: tuple
     out: tuple
-    cache: CachePolicy = CachePolicy.DEFAULT
+    access: HandOffAccess = ACROSS_LAUNCHES
 
     @classmethod
     def at_start(cls, ids_rsrc, probs_rsrc, meta_rsrc, out_rsrc) -> "QRowStores":
@@ -538,7 +546,7 @@ def store_row_field(row: QRowStores, field: str, value, word):
     fields."""
     resource, first = getattr(row, field)
     offset = word if const_expr(isinstance(first, int) and first == 0) else first + word
-    bo.buffer_store(value, resource, offset, cache_modifier=cache_policy(row.cache))
+    store_for(row.access, value, resource, offset)
 
 
 def step_row_stores(store, out, out_stride, q_base, position, token_idx, int64_out):
@@ -789,7 +797,7 @@ def block_head(
     ``scale`` the token's exp2 scale (`exp2_scale` of its temperature
     ``temperature``, the one its planes took), divided past the block's loads: its
     wait on the temperature behind them. A block without a finite max: Z
-    0. With ``between`` (as `Mailbox.spin`'s): called past the block's loads,
+    0. With ``between`` (as `Mailbox.poll`'s): called past the block's loads,
     before the wait on the temperature, so whatever memory operation it issues
     is the wave's youngest, waited for behind them; -> (the head, its
     result). Its loads `block_stats`, its head of them `stats_head`."""

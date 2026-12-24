@@ -8,8 +8,8 @@ of its Markov logits' softmax, and exactly the q it was sampled from stored
 - `dspark_markov_sample`: the host entry, the ops (their registration, the
   fake and the checks of their inputs, the TP form) and a drafter's call of
   them (`sample_position`).
-- `markov_sample_plan`: the form a batch's tokens take, the work buffers each
-  form hands over, and each form's launches and their arguments.
+- `markov_sample_plan`: the batch and build rules and peer layout.
+- `markov_sample_launch`: allocation, peer setup and kernel launches.
 - `markov_logits_and_tile_stats`: the first launch, the Markov logits as key
   and low planes plus each tile's softmax statistics (the statistics alone
   in the ``survivors`` form).

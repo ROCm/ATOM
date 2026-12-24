@@ -3,7 +3,9 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Device-side primitives of the mono kernels: wave reductions and shuffles, the
 approximate hardware math, bf16 / fp8 packing, buffer resources, the
-execution-model constants and the kernel symbol naming.
+execution-model constants, kernel symbol naming, wait counters, barriers
+and register pinning. The low-level instruction wrappers and the portable
+operations that use them stay together for review of emitted instructions.
 
 Ported from the FlyDSL GLM-5 layer kernel (ROCm/FlyDSL branch
 ``glm5-mla-moe-layer-monokernel`` @ 1e28fd8a,
@@ -17,14 +19,15 @@ Raw boundaries kept, for want of an equivalent on the pinned FlyDSL:
 ``buffer_ops`` loads / stores (the kernels take raw Int64 addresses, no tensors
 for ``make_buffer_tensor``); raw MFMA intrinsics (hand-laid operands: permlane
 transposes, fp8 packing, MXFP4 scales); the LLVM intrinsics here (``expect``,
-``s_memrealtime``, the approximate rsq / rcp / exp2) and the struct unpacking of
-``permlane*_swap``.
+``s_memrealtime``, ``llvm.amdgcn.endpgm``, the approximate rsq / rcp / exp2)
+and the struct unpacking of ``permlane*_swap``.
 """
 
 from __future__ import annotations
 
 import itertools
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 import flydsl.compiler as flyc
@@ -91,7 +94,7 @@ def launcher(symbol):
 class Resource:
     """A buffer resource built once (``bound``) for several accesses in a row
     -- one destination's stores of a push: ``rsrc`` hands it back as it is,
-    so a lane-table base (``LaneAddr``) is read and its words built once, not
+    so a lane-table base (``LaneTableAddr``) is read and its words built once, not
     at every store."""
 
     value: object
@@ -100,6 +103,14 @@ class Resource:
 def bound(addr, nbytes=None) -> Resource:
     """``addr``'s buffer resource, built here once (``Resource``)."""
     return Resource(rsrc(addr, nbytes))
+
+
+def store_kept(value, buffer_rsrc, num_words, word_offset, keep):
+    """Word(s) ``word_offset`` of the ``num_words``-word buffer resource
+    ``buffer_rsrc`` <- ``value`` where ``keep``; elsewhere at word
+    ``num_words``, past the buffer, where the hardware drops the store (no
+    branch, no exec mask to hold)."""
+    bo.buffer_store(value, buffer_rsrc, keep.select(word_offset, num_words))
 
 
 def rsrc(addr, nbytes=None):
@@ -159,13 +170,6 @@ def _lds_copy(r, byte, lds, size, aux, offset, base):
     past it are the DMA's), stored at ``lds`` + lane ``size`` + ``offset``
     and waited for (lgkmcnt, gfx12's dscnt, ordered as a barrier is): landed
     on return."""
-    _lds_copy_issued(r, byte, lds, size, aux, offset, base)
-    landed = "s_wait_dscnt 0" if target.has_split_counters() else "s_waitcnt lgkmcnt(0)"
-    llvm.inline_asm(None, [], landed, "~{memory}", has_side_effects=True)
-
-
-def _lds_copy_issued(r, byte, lds, size, aux, offset, base):
-    """``_lds_copy`` up to its wait: the load and the store, issued."""
     assert size % 4 == 0, size
     words = size // 4
     v = rocdl.raw_ptr_buffer_load(
@@ -180,23 +184,7 @@ def _lds_copy_issued(r, byte, lds, size, aux, offset, base):
         v, llvm.inttoptr(ir.Type.parse("!llvm.ptr<3>"), as_ir_value(at)), alignment=4
     )
 
-
-def intrinsic_lds_dma(r, byte, lds, size, aux=0, offset=0, base=0):
-    """``lds_dma`` without an asm: a target without a DMA of ``size`` bytes
-    (``target.has_lds_dma``) copies through registers as ``_lds_copy`` does
-    and waits for the store by the counter's intrinsic (lgkmcnt, gfx12's
-    dscnt), landed on return. The intrinsic has side effects, which LLVM's IR
-    passes take as touching all memory and its scheduler as a barrier to
-    every memory op: ordered as a barrier is. The lossless sampling's kernels
-    take it."""
-    if target.has_lds_dma(size):
-        _lds_dma_issued(r, byte, lds, size, aux, offset, base)
-        return
-    _lds_copy_issued(r, byte, lds, size, aux, offset, base)
-    if target.has_split_counters():
-        rocdl.s_wait_dscnt(0)
-        return
-    rocdl.s_waitcnt(lgkmcnt=0)
+    lds_reads_returned()
 
 
 def close_dma_group():
@@ -245,9 +233,9 @@ def lds_dma_landed(copies_after=0):
 
 
 def lds_reads_returned():
-    """Every LDS read of this wave returned (gfx9's ``lgkmcnt(0)``, gfx12's
-    ``dscnt(0)``, `target.has_split_counters`): an async copy issued past
-    it into what they read lands under none in flight."""
+    """Wait for this wave's LDS reads and writes (lgkmcnt(0) on gfx9,
+    dscnt(0) on gfx12). A copy may reuse a stage after its reads finish.
+    The synchronous copy path also waits for its stores to land."""
     if target.has_split_counters():
         rocdl.s_wait_dscnt(0)
         return
@@ -276,11 +264,11 @@ def ring_publish(loads_after=0):
 def ordered_barrier():
     """``s_barrier`` that waits for no counter but orders memory in the
     compiler: an inline asm with a memory clobber, so no load or store moves
-    across it. The wave's own accesses still in flight stay so: a caller that publishes
-    or releases waits for them first. gfx12's barrier is a signal and a wait
-    (`target.has_split_counters`). Convergent, as the intrinsic is: no pass
-    copies it into divergent branches, where a wave holding both kinds of lane
-    would run it twice."""
+    across it. The wave's own accesses still in flight stay so: a caller that
+    publishes or releases waits for them first. gfx12's barrier is a signal and
+    a wait (`target.has_split_counters`). Convergent, as the intrinsic is: no
+    pass copies it into divergent branches, where a wave holding both kinds of
+    lane would run it twice."""
     if target.has_split_counters():
         barrier = "s_barrier_signal -1\n\ts_barrier_wait -1"
     else:
@@ -299,7 +287,8 @@ def intrinsic_ordered_barrier():
     LLVM's IR passes take as touching all memory and its scheduler as a
     barrier to every memory op. Convergent: no pass copies it into divergent
     branches, where a wave holding both kinds of lane would run it twice, or
-    merges two of it. The lossless sampling's kernels take it."""
+    merges two of it. Both forms are convergent. This one lets LLVM lower the
+    barrier for the target. ``ordered_barrier`` fixes the instruction sequence."""
     if target.has_split_counters():
         rocdl.s_barrier_signal(-1)
         rocdl.s_barrier_wait(-1)
@@ -440,16 +429,22 @@ def pin_v(v):
     )  # fmt: skip
 
 
+def dpp_pin(v):
+    """``v`` (a per-lane Int32) through an identity DPP move (every lane its
+    own value), ``pin_v``'s job without an asm: the DPP intrinsic is
+    convergent, so LLVM neither hoists it out of the loop it is called in
+    nor merges it with its copy in another block, and the lane math built
+    on it is computed there; the move hides ``v``'s range and value."""
+    return dpp_i32(v, _QUAD_PERM_SAME_LANE)
+
+
 def dpp_pin_tid(tid, num_threads: int):
-    """A thread index below ``num_threads`` (a power of two) through an
-    identity DPP move (every lane its own value), ``pin_v``'s job without an
-    asm: the DPP intrinsic is convergent, so LLVM neither hoists it out of
-    the loop it is called in nor merges it with its copy in another block,
-    and the lane math built on it is computed there. The move hides the
-    index's range from LLVM and the mask returns it, so bounds on the index
-    still fold and the lane math stays unsigned shifts and masks."""
+    """A thread index below ``num_threads`` (a power of two) through
+    ``dpp_pin``: the move hides the index's range from LLVM and the mask
+    returns it, so bounds on the index still fold and the lane math stays
+    unsigned shifts and masks."""
     assert num_threads & (num_threads - 1) == 0, num_threads
-    return dpp_i32(tid, _QUAD_PERM_SAME_LANE) & (num_threads - 1)
+    return dpp_pin(tid) & (num_threads - 1)
 
 
 def pin_s(v):
@@ -546,6 +541,13 @@ def uniform_below(v, bound):
     and offset derived from the copy expands as signed arithmetic, unit by unit."""
     assert bound > 0 and bound & (bound - 1) == 0, bound
     return uniform(v) & (bound - 1)
+
+
+def end_program():
+    """This wave's program ended here (``s_endpgm``, the intrinsic): under a
+    wave-uniform branch, a branch to it, the CTA's later barriers left to
+    its other waves (a barrier waits for the waves still running)."""
+    llvm.call_intrinsic(None, "llvm.amdgcn.endpgm", [], [], [])
 
 
 def _hw_f32(name, x):
@@ -1239,92 +1241,55 @@ def load_ptr64(table, i):
     return (fx.Int64(uniform(pw[1])) << 32) | fx.Int64(fx.Uint32(uniform(pw[0])))
 
 
-def _read_lane(v, lane):
-    """Lane ``lane`` (a Python int, or a wave-uniform traced Int32) of the
-    per-lane Int32 ``v``. A Python int lane comes through ``pin_s``, so LLVM
-    neither hoists nor merges the read: its value lives from here to its use.
-    The read stays the intrinsic: as inline asm the hazard recognizer would not
-    see the VALU write of the SGPR a buffer access then takes for its resource."""
-    if const_expr(isinstance(lane, int)):
-        lane = pin_s(lane)
-    return fx.Int32(
-        rocdl.readlane(T.i32, fx.Int32(v).ir_value(), fx.Int32(lane).ir_value())
-    )
-
-
-def lane_table_entries(wave_size: int | None = None) -> int:
-    """The entries a lane table (``lane_table64``) of a wave of ``wave_size``
-    lanes holds, the target's wave by default: half its lanes (32 on a
-    wave64, 16 on a wave32), entry p's low word in lane p and its high word
-    in lane p + `lane_table_entries`."""
-    return wave_of(wave_size) // 2
+def lane_table_entries(
+    wave_size: int | None = None, *, num_entries: int | None = None
+) -> int:
+    """Pointers per wave and stride between low and high words. Check the
+    table size when building it, before either half is loaded."""
+    entries = wave_of(wave_size) // 2
+    if num_entries is not None:
+        assert (
+            1 <= num_entries <= entries
+        ), f"{num_entries} entries: a lane table holds 1 .. {entries}"
+    return entries
 
 
 @dataclass(frozen=True)
 class LaneTableAddr:
-    """An address in a lane table (``lane_table64``), read where it is used
-    (``address``; ``rsrc`` and ``sync.Addr.read_base`` take one): its fields
-    and its read off the table, ``LaneAddr``'s and ``IntrinsicLaneAddr``'s
-    alike but for the lane read."""
+    """A wave-uniform pointer in one VGPR plus a byte offset. Resolve both
+    words before narrowing exec. LLVM may retain scalar results. A read
+    sees inactive lanes too, provided no partial-mask copy or spill reload
+    has lost them (see ``runtime.build_gate`` and ``sync.Addr.read_base``).
+    """
 
     words: object
     lane: object
+    pin_index: Callable | None
     offset: object = 0
 
     def __add__(self, delta):
         return replace(self, offset=self.offset + delta)
 
-    def _address_by(self, lane, read_lane):
-        """The address, its words read by ``read_lane`` off lane ``lane`` and
-        lane ``lane`` + `lane_table_entries`."""
-        lo = read_lane(self.words, lane)
-        hi = read_lane(self.words, lane + lane_table_entries())
+    def _word(self, lane):
+        if const_expr(self.pin_index is not None and isinstance(lane, int)):
+            lane = self.pin_index(lane)
+        return read_lane_i32(self.words, lane)
+
+    def address(self):
+        lo = self._word(self.lane)
+        hi = self._word(self.lane + lane_table_entries())
         a = (fx.Int64(hi) << 32) | fx.Int64(fx.Uint32(lo))
         if const_expr(isinstance(self.offset, int) and self.offset == 0):
             return a
         return a + fx.Int64(self.offset)
 
 
-@dataclass(frozen=True)
-class LaneAddr(LaneTableAddr):
-    """A wave-uniform 64-bit address in one VGPR (``lane_table64``): entry
-    ``lane``'s low word in that lane, its high word in lane ``lane`` +
-    `lane_table_entries`, plus byte ``offset``. ``address()`` reads it where
-    it is used (``rsrc`` takes one), so an address every stage uses holds no
-    SGPRs between its uses, and no load either. ``v_readlane`` reads any lane
-    whatever the exec mask, so an access inside a branch reads the table as
-    well as one outside it, as long as the table is not written over under a
-    partial mask there: a VGPR moved under one (an AGPR spill reloaded, a copy
-    in a divergent block) keeps only its active lanes. The build gate refuses
-    a build addressing scratch (``runtime.build_gate``), whose spill reloads
-    are such writes; where a build wrote the table over under a branch, the
-    access reads its base before the branch (``sync.Addr.read_base``: the
-    mono LM head's fans)."""
-
-    def address(self):
-        return self._address_by(self.lane, _read_lane)
-
-
-@dataclass(frozen=True)
-class IntrinsicLaneAddr(LaneTableAddr):
-    """``LaneAddr`` without an asm: a Python int ``lane`` read as a constant
-    by `read_lane_i32`, no ``pin_s`` (an asm) holding it. The lossless
-    sampling's peer reads take it (`ranks.IntrinsicPeerBases`)."""
-
-    def address(self):
-        return self._address_by(self.lane, read_lane_i32)
-
-
-def lane_table64(table, n):
-    """Entries 0 .. n - 1 (n <= `lane_table_entries`) of an i64 table in
-    memory in one VGPR of the target's wave, one load a wave at full exec
-    (``pin_v`` keeps it there): entry p's low word in lane p, its high word in
-    lane p + `lane_table_entries` (``LaneAddr``)."""
-    wave_size = wave_of(None)
-    entries = lane_table_entries(wave_size)
-    assert n <= entries, f"{n} entries: a lane table holds {entries}"
-    lane = fx.Int32(fx.thread_idx.x) % wave_size
-    entry = fx.min(lane % entries, n - 1)
+def lane_table64(table, num_entries):
+    """Load num_entries pointers at full exec. Low and high words occupy matching
+    lanes in the two half-waves. Keep the load above divergent uses."""
+    entries = lane_table_entries(num_entries=num_entries)
+    lane = fx.Int32(fx.thread_idx.x) % (2 * entries)
+    entry = fx.min(lane % entries, num_entries - 1)
     return pin_v(
         bo.buffer_load(
             rsrc(table), entry * 2 + lane // entries, vec_width=1, dtype=T.i32

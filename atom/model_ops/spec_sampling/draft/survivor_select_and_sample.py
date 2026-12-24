@@ -39,6 +39,7 @@ from flydsl.expr.typing import Float32, Int32, Int64, T
 from atom.model_ops.spec_sampling.draft.kernel_symbols import survivor_sample_symbol
 from atom.model_ops.spec_sampling.draft.markov_candidate_tiles import (
     HEAD_AND_FLOOR_WORDS,
+    NO_SAMPLE_FLOOR,
     TILES_PER_WORD,
     head_and_floor,
     num_tile_words,
@@ -56,7 +57,6 @@ from atom.model_ops.spec_sampling.draft.q_sample_device import (
     clear_selection_lds,
     fused_lds_share,
     hist_copies,
-    is_finite,
     selected_entry,
     step_row_stores,
     store_point_mass,
@@ -69,6 +69,7 @@ from atom.model_ops.spec_sampling.draft.top_k_radix_select import (
     NUM_CUT_SLOTS,
     PARTS,
     HeldEntries,
+    PlaneEntries,
     PlaneSegments,
     cta_waves,
     high_byte_cut_shared,
@@ -103,7 +104,6 @@ from atom.mono.device.ops import (
     wave_of,
 )
 from atom.mono.device.pointers import g_st_i16, ld_inv_i32
-from atom.sampling_params import SAMPLER_EPS
 
 #: A thread's survivors of the token's held in LDS: its places
 #: ``SURVIVOR_KEYS_PER_THREAD tid`` on, two key words.
@@ -409,7 +409,7 @@ def _select_from_rows(records, token_selection, plane_rows, plane_row_context):
         cap,
         radix,
         selection_context,
-        (low_plane, token_idx, plane_ids, vocab_start),
+        PlaneEntries(low_plane, token_idx, plane_ids, vocab_start),
     )
     global_id, key, low_half = selected_entry(lds, tid)
     return [global_id, key, low_half, num_selected]
@@ -417,7 +417,7 @@ def _select_from_rows(records, token_selection, plane_rows, plane_row_context):
 
 @functools.cache
 def build_survivor_sample(int64_out: bool, tiles_per_thread: int):
-    """The launcher of int64 output ids where ``int64_out``, a thread's
+    """Int64 output ids if ``int64_out``, int32 otherwise. A thread handles
     ``tiles_per_thread`` tiles of a token (`survivor_tiles_per_thread`)."""
     assert 0 < tiles_per_thread <= TILES_PER_WORD, tiles_per_thread
     lanes, waves = wave_of(None), cta_waves()
@@ -511,8 +511,7 @@ def build_survivor_sample(int64_out: bool, tiles_per_thread: int):
             vocab_start,
             tile_first_ids,
         )
-        sampled = (q_base >= 0) & (temperature > Float32(SAMPLER_EPS))
-        if sampled & is_finite(max_logit):
+        if floor != NO_SAMPLE_FLOOR:
             # 1. the thread's records, its survivors' first place and the count
             records = _tile_records(
                 (candidate_tiles, max_num_tokens, survivor_records, num_tiles),
@@ -612,12 +611,19 @@ def build_survivor_sample(int64_out: bool, tiles_per_thread: int):
     return launch
 
 
+def survivor_sample_launcher(num_tiles: int, out_dtype: torch.dtype):
+    """Warmup and launch key the final draw by tile count and output dtype."""
+    return build_survivor_sample(
+        out_dtype == torch.int64, survivor_tiles_per_thread(num_tiles)
+    )
+
+
 def launch_args(
     planes: tuple,
     heads_and_floors: torch.Tensor,
     candidate_tiles: torch.Tensor,
     survivor_records: torch.Tensor,
-    int64_out: bool,
+    out_dtype: torch.dtype,
     token_args: tuple,
     num_tokens: int,
 ) -> tuple:
@@ -627,7 +633,7 @@ def launch_args(
     HEAD_AND_FLOOR_WORDS]``, ``candidate_tiles`` ``[num_tile_words,
     max_num_tokens]`` and ``survivor_records`` ``[max_num_tokens, num_tiles,
     SURVIVOR_RECORD_WORDS]`` int32 (the ``survivors`` form's hand-offs),
-    int64 output ids where ``int64_out``; ``token_args`` a sampling
+    output ids of ``out_dtype`` (int64 or int32); ``token_args`` a sampling
     launch's arguments past its buffers (`dspark_markov_sample`'s: the
     filters, out, the store, the position, the noise and the vocabulary),
     of ``num_tokens`` tokens."""
@@ -639,7 +645,7 @@ def launch_args(
     assert candidate_tiles.shape == (num_tile_words(num_tiles), max_num_tokens)
     assert survivor_records.shape[-1] == SURVIVOR_RECORD_WORDS
     return (
-        build_survivor_sample(int64_out, survivor_tiles_per_thread(num_tiles)),
+        survivor_sample_launcher(num_tiles, out_dtype),
         keys.data_ptr(),
         lows.data_ptr(),
         keys.shape[1],

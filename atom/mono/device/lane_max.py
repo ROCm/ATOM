@@ -158,7 +158,8 @@ def lane_max(v, width: int | None = None, wave_size: int | None = None):
 
 def intrinsic_lane_max(v, width: int | None = None, wave_size: int | None = None):
     """``lane_max`` without an asm: a Uint32 over the whole wave by
-    `_intrinsic_wave_max_u32`. The lossless sampling's kernels take it."""
+    `_intrinsic_wave_max_u32`. Wave64 uses a DPP prefix reduction here.
+    `lane_max` retains the explicit wave reduction for its existing callers."""
     return _lane_max_by(_intrinsic_wave_max_u32, v, width, wave_size)
 
 

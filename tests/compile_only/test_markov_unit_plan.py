@@ -9,14 +9,19 @@ the launch's narrower widths on MI355X (`balanced_cta_grid`, by the CTAs a
 CU holds as HIP answered them there); the candidate tiles' share of a
 token's head blocks a wave (`markov_candidate_tiles.tile_keys_per_thread`)
 at every head block count on each wave width; the batches the ``survivors``
-form takes (`markov_sample_plan._batch_takes_survivors`) on every target,
+form takes (`markov_sample_plan.batch_takes_survivors`) on every target,
 on one GPU alone (`markov_sample_plan.survivors_max_num_tokens`)."""
+
+from types import SimpleNamespace
 
 import pytest
 import torch
 
 from atom.model_ops.spec_sampling.draft import markov_logits_and_tile_stats as planes
+from atom.model_ops.spec_sampling.draft import markov_sample_launch as sample_launch
 from atom.model_ops.spec_sampling.draft import markov_sample_plan as sample_plan
+from atom.model_ops.spec_sampling.draft import markov_survivors as survivors
+from atom.model_ops.spec_sampling.draft import top_k_radix_select as radix
 from atom.model_ops.spec_sampling.draft.markov_candidate_tiles import (
     KEYS_PER_WORD,
     MAX_NUM_TILES,
@@ -32,6 +37,7 @@ from atom.model_ops.spec_sampling.draft.unit_plan import (
     BLOCK_IDS,
     MAX_KEYS,
     THREADS,
+    keys_per_thread,
     least_shard_bits,
     shard_bits,
 )
@@ -86,6 +92,43 @@ NARROWED = {
     (163840, 512, 1): {num_tokens: 2 for num_tokens in (1, 2, 4, 8, 16)},
     (163840, 512, 2): {num_tokens: 2 for num_tokens in (1, 2, 4, 8, 16)},
 }
+
+
+@pytest.mark.parametrize("next_row", [0, 0xFFFFFFFF])
+def test_kimi_tp8_tail_quads_cannot_read_the_next_token(monkeypatch, next_row):
+    """gfx950 bounds-checks the vector offset before adding the scalar offset."""
+    ids = 163840 // 8
+    width = keys_per_thread(ids)
+    tid = ids // width
+    assert width == 24 and ids - tid * width == 8
+    size = ids // 2
+    memory = [1] * size + [next_row] * 8
+
+    def load(row, offset, vec_width, dtype, soffset_bytes=0):
+        if offset >= size:
+            return [0] * vec_width
+        start = offset + soffset_bytes // 4
+        return memory[start : start + vec_width]
+
+    class Predicate:
+        def __ne__(self, other):
+            return self
+
+        def select(self, yes, no):
+            return yes
+
+    monkeypatch.setattr(radix, "plane_row", lambda *args: memory)
+    monkeypatch.setattr(radix, "range_constexpr", range)
+    monkeypatch.setattr(radix.bo, "buffer_load", load)
+    monkeypatch.setattr(radix, "T", SimpleNamespace(i32=int))
+    monkeypatch.setattr(radix.fx, "Vector", list)
+    monkeypatch.setattr(radix, "umax2", max)
+    monkeypatch.setattr(radix, "sub_sat_u2", lambda a, b: Predicate())
+    words = radix.plane_words(memory, 0, ids, 0, width, tid)
+    assert words == [1] * 4 + [0] * 8
+    low = radix._LowQuads(memory, tid * width // 2, size, 0, ())
+    assert radix._low_quad(words, 0, low) == [1] * 4
+    assert radix._low_quad(words, 1, low) == [0] * 4
 
 
 def cdiv(a, b):
@@ -200,7 +243,7 @@ def test_balanced_cta_grid_narrows_only_the_batches_mi355x_holds(
 def test_every_head_block_is_held_in_shares_of_whole_key_words(arch, monkeypatch):
     monkeypatch.setenv("FLYDSL_GPU_ARCH", arch)
     waves, tiles_per_block = cta_waves(), head_block_tiles()
-    whole_block_keys = tiles_per_block // wave_of(None)
+    keys_per_block = tiles_per_block // wave_of(None)
     for num_blocks in range(1, MAX_NUM_TILES // tiles_per_block + 1):
         for num_tiles in (
             (num_blocks - 1) * tiles_per_block + 1,
@@ -208,15 +251,15 @@ def test_every_head_block_is_held_in_shares_of_whole_key_words(arch, monkeypatch
         ):
             keys_per_thread = tile_keys_per_thread(num_tiles)
             waves_per_block = waves_per_head_block(keys_per_thread)
-            keys_per_block = whole_block_keys // waves_per_block
-            blocks_per_wave = keys_per_thread // keys_per_block
+            keys_per_share = keys_per_block // waves_per_block
+            blocks_per_wave = keys_per_thread // keys_per_share
             held_blocks = blocks_per_wave * (waves // waves_per_block)
             # every block held by its waves, a share of whole key words each,
             # within the build's head blocks
             assert waves_per_block & (waves_per_block - 1) == 0
             assert waves % waves_per_block == 0
-            assert keys_per_block % KEYS_PER_WORD == 0
-            assert blocks_per_wave * keys_per_block == keys_per_thread
+            assert keys_per_share % KEYS_PER_WORD == 0
+            assert blocks_per_wave * keys_per_share == keys_per_thread
             assert num_blocks <= held_blocks <= head_block_limit(num_tiles)
             # the fewest blocks a wave
             assert held_blocks - waves // waves_per_block < num_blocks
@@ -242,8 +285,8 @@ def test_the_drafters_tile_keys_a_thread(
 def test_blocks_past_twice_the_waves_take_three_a_wave_whole(arch, monkeypatch):
     monkeypatch.setenv("FLYDSL_GPU_ARCH", arch)
     num_tiles = (2 * cta_waves() + 1) * head_block_tiles()
-    whole_block_keys = head_block_tiles() // wave_of(None)
-    assert tile_keys_per_thread(num_tiles) == 3 * whole_block_keys
+    keys_per_block = head_block_tiles() // wave_of(None)
+    assert tile_keys_per_thread(num_tiles) == 3 * keys_per_block
 
 
 @pytest.fixture
@@ -261,7 +304,7 @@ def cta_grids_uncached():
 def test_the_survivors_form_starts_at_its_fewest_tokens_on_one_gpu_alone(
     arch, vocab_size, markov_rank, num_compute_units, monkeypatch, cta_grids_uncached
 ):
-    """Where the dispatch's rule (`markov_sample_plan._batch_takes_survivors`)
+    """Where the common batch rule (`markov_sample_plan.batch_takes_survivors`)
     takes the ``survivors`` form, asked at every token count up to
     `WORK_MAX_NUM_TOKENS`, over the drafters' tables and bf16 base logits on
     every target: on MI355X from its fewest tokens on (`SURVIVORS_MIN_TOKENS`);
@@ -270,7 +313,7 @@ def test_the_survivors_form_starts_at_its_fewest_tokens_on_one_gpu_alone(
     (`survivors_max_num_tokens`)."""
     monkeypatch.setenv("FLYDSL_GPU_ARCH", arch)
     monkeypatch.setattr(
-        sample_plan, "compute_units", lambda device_index: num_compute_units
+        sample_launch, "compute_units", lambda device_index: num_compute_units
     )
     markov_w1, markov_w2 = (
         torch.empty(vocab_size, markov_rank, dtype=torch.bfloat16, device="meta")
@@ -280,10 +323,13 @@ def test_the_survivors_form_starts_at_its_fewest_tokens_on_one_gpu_alone(
     taken = [
         num_tokens
         for num_tokens in range(1, WORK_MAX_NUM_TOKENS + 1)
-        if sample_plan._batch_takes_survivors(num_tokens, *table_args, None)
+        if sample_plan.batch_takes_survivors(num_tokens, *table_args, num_compute_units)
     ]
+    assert sample_launch.device_survivors_max_num_tokens(
+        WORK_MAX_NUM_TOKENS, *table_args, 1, None
+    ) == (WORK_MAX_NUM_TOKENS if taken else 0)
     for tp_size in TP_SIZES[1:]:
-        num_rows = sample_plan.survivors_max_num_tokens(
+        num_rows = sample_launch.device_survivors_max_num_tokens(
             WORK_MAX_NUM_TOKENS, *table_args, tp_size, None
         )
         assert num_rows == 0, tp_size
@@ -291,3 +337,243 @@ def test_the_survivors_form_starts_at_its_fewest_tokens_on_one_gpu_alone(
         assert not taken
     elif arch == "gfx950" and num_compute_units == NUM_COMPUTE_UNITS:
         assert taken[0] == sample_plan.SURVIVORS_MIN_TOKENS[markov_rank]
+
+
+@pytest.mark.parametrize(
+    "k, allocated, stride, counts, fits",
+    [
+        (1, 1024, 1024, 2, True),
+        (7, 1024, 1024, 2, True),
+        (16, 16, 16, 2, True),
+        (16, 16, 32, 2, False),
+        (16, 8, 8, 2, False),
+        (16, 32, 32, 1, False),
+    ],
+)
+def test_split_staging_keeps_the_allocated_row_stride(
+    monkeypatch, k, allocated, stride, counts, fits
+):
+    words = 2 * sample_launch.PAIRS_PER_STAGED_ENTRY
+    staging = torch.empty((2, stride, words), dtype=torch.int32)[:, :allocated]
+    work = SimpleNamespace(
+        staging=staging,
+        counts=torch.zeros(
+            counts, sample_launch.ARRIVAL_TOKEN_WORDS, dtype=torch.int32
+        ),
+    )
+    inputs = SimpleNamespace(
+        out=torch.zeros(2),
+        keys=torch.zeros(1),
+        store=(torch.empty(2, k, dtype=torch.int32),),
+    )
+    monkeypatch.setattr(
+        sample_launch, "stage_args", lambda *args: ("split", args[-1][1])
+    )
+    monkeypatch.setattr(sample_launch, "resident_ctas", lambda *args: 4)
+    if fits:
+        # A later store can be narrower while the token counters persist.
+        for width in (k, allocated, 1, k):
+            inputs.store = (torch.empty(2, width, dtype=torch.int32),)
+            assert sample_launch._split_args(inputs, work, 1) == ("split", allocated)
+    else:
+        with pytest.raises(AssertionError):
+            sample_launch._split_args(inputs, work, 1)
+
+
+@pytest.fixture
+def survivor_tables(monkeypatch):
+    monkeypatch.setenv("FLYDSL_GPU_ARCH", "gfx950")
+    monkeypatch.setattr(survivors, "compute_units", lambda _: NUM_COMPUTE_UNITS)
+    monkeypatch.setattr(sample_launch, "compute_units", lambda _: NUM_COMPUTE_UNITS)
+    vocab, rank = CONFIGS[0]
+    rows = sample_plan.SURVIVORS_MIN_TOKENS[rank]
+    tables = [
+        torch.empty((vocab, rank), dtype=torch.bfloat16, device="meta")
+        for _ in range(2)
+    ]
+    base = torch.empty((rows, vocab), dtype=torch.bfloat16, device="meta")
+    tiles = survivors.tile_count(vocab)
+    buffers = [
+        torch.empty(
+            (rows, survivors.HEAD_AND_FLOOR_WORDS), device="meta", dtype=torch.int32
+        ),
+        torch.empty(
+            (survivors.num_tile_words(tiles), rows), device="meta", dtype=torch.int32
+        ),
+        torch.empty(
+            (rows, tiles, survivors.SURVIVOR_RECORD_WORDS),
+            device="meta",
+            dtype=torch.int32,
+        ),
+    ]
+    assert survivors.survivor_buffers_unsupported(base, buffers) is None
+    assert _dispatches_survivors(base, tables, buffers)
+    return base, tables, buffers
+
+
+@pytest.mark.parametrize(
+    "case,reason",
+    [
+        ("rank", "not resident"),
+        ("tiles", "tiles are more"),
+        ("table", "tables span"),
+        ("dma", "does not share rows"),
+        ("alignment", "not 16-byte aligned"),
+        ("ids", "contiguous ids"),
+        ("stride", "2^32 bytes"),
+        ("heads", "fewer than"),
+        ("candidates", "fewer than"),
+        ("records", "fewer than"),
+        ("offset", "too large"),
+    ],
+)
+def test_survivors_refusal_precedes_launch(survivor_tables, monkeypatch, case, reason):
+    base, tables, buffers = survivor_tables
+    rows, vocab = base.shape
+    if case == "rank":
+        tables[1] = tables[1].new_empty((vocab, 255))
+    elif case == "tiles":
+        base = base.new_empty((rows, MAX_NUM_TILES * survivors.tile_ids() + 8))
+    elif case == "table":
+        tables[0] = tables[0].new_empty((survivors.TABLE_OFFSET_BYTES // 512, 256))
+    elif case == "dma":
+        monkeypatch.setenv("FLYDSL_GPU_ARCH", "gfx942")
+    elif case == "ids":
+        base = torch.empty_strided(
+            base.shape, (2 * vocab, 2), dtype=base.dtype, device="meta"
+        )
+    elif case == "alignment":
+        base = torch.empty_strided(
+            base.shape, (vocab + 1, 1), dtype=base.dtype, device="meta"
+        )
+    elif case == "stride":
+        base = torch.empty_strided(
+            base.shape, (2**31, 1), dtype=base.dtype, device="meta"
+        )
+    elif case == "heads":
+        buffers[0] = buffers[0][:-1]
+    elif case == "candidates":
+        buffers[1] = buffers[1][:, :-1]
+    elif case == "records":
+        buffers[2] = buffers[2][:-1]
+    else:
+        buffers[2] = buffers[2].new_empty((rows, 2**29 // rows))
+    refusal = survivors.survivors_batch_unsupported(
+        *base.shape, *tables, base.dtype, NUM_COMPUTE_UNITS
+    )
+    assert reason in (refusal or survivors.survivor_buffers_unsupported(base, buffers))
+    assert not _dispatches_survivors(base, tables, buffers)
+    if case in ("stride", "tiles"):
+        message = "row stride" if case == "stride" else "tile count"
+        with pytest.raises(AssertionError, match=message):
+            survivors.launch_args(
+                base, None, *tables, *buffers[:2], None, None, buffers[2]
+            )
+
+
+def test_survivors_accept_last_aligned_stride(survivor_tables):
+    base, _, buffers = survivor_tables
+    base = torch.empty_strided(
+        base.shape, (2**31 - 8, 1), dtype=base.dtype, device="meta"
+    )
+    assert survivors.survivor_buffers_unsupported(base, buffers) is None
+
+
+def test_survivors_warmup_covers_the_actual_launch_keys(monkeypatch, survivor_tables):
+    base, tables, _ = survivor_tables
+    vocab_size = base.shape[1]
+    max_num_tokens = base.shape[0] + 1
+    num_tiles = planes.tile_count(vocab_size)
+
+    def buf(*shape, dtype=torch.int32):
+        return torch.empty(*shape, device="meta", dtype=dtype)
+
+    heads = buf(max_num_tokens, survivors.HEAD_AND_FLOOR_WORDS)
+    candidates = buf(survivors.num_tile_words(num_tiles), max_num_tokens)
+    records = buf(max_num_tokens, num_tiles, survivors.SURVIVOR_RECORD_WORDS)
+    plane = buf(max_num_tokens, planes.plane_ids(vocab_size), dtype=torch.int16)
+    stats = buf(max_num_tokens, num_tiles, planes.STAT_WORDS, dtype=torch.float32)
+    held = []
+    monkeypatch.setattr(
+        sample_launch, "compile_gated", lambda kernel, abi: held.append(kernel)
+    )
+    monkeypatch.setattr(sample_launch, "compiled_ctas_per_cu", lambda kernel: 1)
+    args = (vocab_size, *tables, base.dtype, NUM_COMPUTE_UNITS)
+    sample_launch.warmup_survivors(base.shape[0] - 1, *args)
+    assert not held
+    sample_launch.warmup_survivors(max_num_tokens, *args)
+    launched = set()
+
+    def occupancy(kernel, args):
+        launched.add(kernel)
+        return 1
+
+    monkeypatch.setattr(planes, "compute_units", lambda _: NUM_COMPUTE_UNITS)
+    monkeypatch.setattr(planes, "launcher_ctas_per_cu", occupancy)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
+    for num_tokens in sample_plan.survivors_widths(max_num_tokens, *args):
+        ids = buf(num_tokens)
+        logits = buf(num_tokens, 5, vocab_size, dtype=base.dtype)[:, 2]
+        launched.add(
+            planes.launch_args(
+                logits,
+                ids,
+                *tables,
+                buf(num_tokens, dtype=torch.float32),
+                None,
+                None,
+                None,
+                stats,
+            )[0]
+        )
+        launched.add(
+            sample_launch.candidate_tiles_launch_args(
+                stats,
+                buf(num_tokens, dtype=torch.float32),
+                ids,
+                ids,
+                1024,
+                heads,
+                candidates,
+            )[0]
+        )
+        launched.add(
+            survivors.launch_args(
+                logits, ids, *tables, heads, candidates, plane, plane, records
+            )[0]
+        )
+        launched.add(
+            sample_launch.survivor_sample_launch_args(
+                (plane, plane), heads, candidates, records, ids.dtype, (), num_tokens
+            )[0]
+        )
+    assert len(set(held)) == len(held)
+    assert launched == set(held)
+
+
+def test_warmup_obeys_the_same_admission_as_allocation(monkeypatch):
+    monkeypatch.setenv("FLYDSL_GPU_ARCH", "gfx950")
+    weights = torch.empty(129280, 128, dtype=torch.bfloat16, device="meta")
+    args = (300, 129280, weights, weights, weights.dtype, 256)
+    held = []
+    monkeypatch.setattr(
+        sample_launch, "compile_gated", lambda kernel, abi: held.append(kernel)
+    )
+    monkeypatch.setattr(sample_launch, "compiled_ctas_per_cu", lambda kernel: 1)
+    assert sample_plan.survivors_max_num_tokens(*args) == 0
+    sample_launch.warmup_survivors(*args)
+    assert not held
+    monkeypatch.setattr(
+        sample_plan, "is_survivors_batch", lambda n, rank: n == 300 and rank == 128
+    )
+    assert sample_plan.survivors_max_num_tokens(*args) == 300
+    sample_launch.warmup_survivors(*args)
+    assert len(set(held)) >= 4
+
+
+def _dispatches_survivors(base, tables, buffers):
+    heads, tiles, records = buffers
+    inputs = SimpleNamespace(
+        heads_and_floors=heads, candidate_tiles=tiles, survivor_records=records
+    )
+    return sample_launch._takes_survivors((base, None, *tables), inputs)

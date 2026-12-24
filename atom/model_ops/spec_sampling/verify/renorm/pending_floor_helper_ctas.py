@@ -33,7 +33,7 @@ A unit runs a slot's tiles together: the slot's logits, max and its
 request's ``log2(e) / T`` read once, the coarse bins summed over the run in
 LDS and added once, the floor bin found once, and a run announced once (the
 slot's ``coarse_done`` and ``done`` raised by its tiles, the renorm's
-`top_k_top_p_renorm_from_tile_stats._queue_pending_slot` and
+`pending_floor_queue.store_pending_slot` and
 `pending_floor_queue.queue_if_pending_and_signal` having zeroed them); a
 fine run reads its slot's max, Z (its record's, `layout.PendingRecord`),
 filters and logits before it waits for the slot's coarse count to be whole.
@@ -68,7 +68,6 @@ import flydsl.expr as fx
 from flydsl.expr import gpu, range_constexpr
 from flydsl.expr.typing import Float32, Int32, Int64
 
-from atom.model_ops.spec_sampling.hand_off import ACROSS_LAUNCHES
 from atom.model_ops.spec_sampling.sampling_request import (
     exp2_scale,
     request_filter_words,
@@ -93,6 +92,7 @@ from atom.model_ops.spec_sampling.verify.floor_bin_counts import (
     store_fine_counts,
     store_floor_bin,
     tile_below_bin,
+    zero_fine_hist,
     zero_hist,
 )
 from atom.model_ops.spec_sampling.verify.layout import (
@@ -102,6 +102,7 @@ from atom.model_ops.spec_sampling.verify.layout import (
     mass_frac_bits,
 )
 from atom.model_ops.spec_sampling.verify.logits import (
+    StepTokenLogits,
     max_key,
     slot_span_and_logits_base_from_words,
     tile_read,
@@ -127,6 +128,7 @@ from atom.model_ops.spec_sampling.verify.renorm.kernel_args import (
     HELPER_LOOP_ARGS,
     logits_args,
 )
+from atom.mono.device.hand_off import ACROSS_LAUNCHES
 from atom.mono.device.ops import (
     dpp_pin_tid,
     keep_issued,
@@ -271,11 +273,10 @@ def _group_reads(
     live)``, a tile past the run's ``num_run_tiles`` (not live) reading the
     run's last tile again."""
     reads = []
+    token_logits = StepTokenLogits(base, vocab_shard_stride)
     for g in range_constexpr(tiles_per_read_group):
         read_tile = tile + fx.min(tile_in_run + g, num_run_tiles - 1)
-        read = tile_read(
-            base, read_tile, build.geometry, vocab_shard_stride, vocab_size, build.fmt
-        )
+        read = tile_read(token_logits, read_tile, build.geometry, vocab_size, build.fmt)
         reads.append(
             (
                 read,
@@ -453,7 +454,7 @@ def _count_fine_bins_for_slot(
                 args["vocab_size"],
             )
         ):
-            zero_hist(hist, tid)
+            zero_fine_hist(hist, tid)
             gpu.barrier()
             counted = live & ~tile_below_bin(tile_maxes[g], top, lo, build.fmt)
             fine_bins(
@@ -471,7 +472,11 @@ def _count_fine_bins_for_slot(
             )
             if live:
                 store_fine_counts(
-                    hist, lds.above, fine_out, first + tile_in_run + g, tid
+                    hist,
+                    lds.above,
+                    fine_out,
+                    first + tile_in_run + g,
+                    tid,
                 )
             # The counts and sums read before the next tile writes them.
             gpu.barrier()

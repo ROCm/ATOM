@@ -36,14 +36,16 @@ to -inf as `markov_logits_and_tile_stats`' does
 (`nan_and_past_vocab_as_neg_inf`). A batch takes the form where its CTA
 walks so on the target -- contiguous rows, the 16-byte global LDS DMA, the
 blocks held in its LDS (`shares_rows`) -- else another form
-(`survivors_unsupported`). The rows and token copies go by the buffer LDS
+(`survivors_batch_unsupported`). The rows and token copies go by the buffer LDS
 DMA where the target has it (gfx950), else by the global one (gfx1250's
 async copies).
 
 The file runs past the 800-line soft ceiling: the ring, the walk, the
 survivors' records and overflow are stages of this one kernel, read by no
-other, and its host side (`survivors_unsupported`, `launch_args`) stays
-beside it as every sampling kernel's does.
+other. Keeping them together makes the LDS lifetimes and the barriers
+between reuse of the same storage visible beside the consuming stages.
+The host eligibility checks and argument packing stay with this kernel
+because they depend on its exact record layout and tile limits.
 """
 
 import functools
@@ -92,6 +94,7 @@ from atom.model_ops.spec_sampling.draft.markov_tile_gemv import (
     w2_operands,
     widened,
 )
+from atom.model_ops.spec_sampling.draft.unit_plan import SURVIVORS_PER_RECORD
 from atom.model_ops.spec_sampling.verify.layout import LogitFormat, logit_format
 from atom.mono.device import target
 from atom.mono.device.halves import add2, splat, sub_sat_u2, umin2
@@ -102,10 +105,10 @@ from atom.mono.device.ops import (
     close_dma_group,
     i64_of,
     i64_words,
-    intrinsic_lds_dma,
     intrinsic_ordered_barrier,
     lanes_below,
     launcher,
+    lds_dma,
     lds_dma_landed,
     lds_reads_returned,
     permlane_swap,
@@ -126,7 +129,8 @@ from atom.mono.runtime.code_objects import compute_units
 #: (ids 0 .. 31, then 32 .. 63), then its first
 #: `unit_plan.SURVIVORS_PER_RECORD` survivors in id order, ``key << 16 |
 #: low`` each.
-SURVIVOR_RECORD_WORDS = 4
+SURVIVOR_RECORD_WORDS = 2 + SURVIVORS_PER_RECORD
+assert SURVIVOR_RECORD_WORDS == 4  # One 16-byte vector store.
 #: A block's tokens, the CTA's waves taking its tokens a block a turn
 #: (`_walk_blocks`).
 BLOCK_TOKENS = 128
@@ -134,7 +138,7 @@ BLOCK_TOKENS = 128
 #: block's rows into one while the waves read the other.
 NUM_BLOCK_BUFFERS = 2
 #: The wave's rows of the next block's union a group of the turn copies
-#: (`_copy_next_rows`): its first groups' a chunk each, the chunks past
+#: (`_copy_row_chunk`): its first groups' a chunk each, the chunks past
 #: them copied at the turn's end.
 _ROWS_PER_GROUP = 4
 #: A wave's priority (``s_setprio``) for a group of the turn: its groups
@@ -167,7 +171,7 @@ _PAST_EVERY_KEY = 1 << 16
 #: A record's word offset where it is not kept (`_survivor_record`): an
 #: inline constant, so no register holds a drop offset for the select. As a
 #: byte offset it is 2^32 - 64, past any records buffer (less than 2^31
-#: bytes, `survivors_unsupported`), and the record's 16 bytes past it end
+#: bytes, `survivor_buffers_unsupported`), and the record's 16 bytes past it end
 #: below 2^32: the store does not wrap around to the buffer's start, so the
 #: hardware's offset bounds check drops it.
 _DROPPED_RECORD_WORD = -16
@@ -251,7 +255,7 @@ def shares_rows(
     return (
         layout == "c"
         and markov_rank % (2 * wave_of(None)) == 0
-        and target.has_global_lds_dma(_BASE_COPY_BYTES)
+        and target.arch() in SURVIVORS_ARCHS
         and num_waves >= _num_token_copies()
         and 4 * sum(_lds_words(markov_rank, logits, num_waves))
         <= target.cta_lds_bytes()
@@ -280,7 +284,7 @@ def _first_row_quad_addresses(
 def _base_quad_addresses(base_row_sources, token_idx):
     """The addresses of the lane's base quads of token ``token_idx``: the
     first row's (`_first_row_quad_addresses`) past the row's offset, one
-    multiply-add of 32-bit factors a quad (`survivors_unsupported`: rows
+    multiply-add of 32-bit factors a quad (`survivor_buffers_unsupported`: rows
     less than 2^32 bytes apart)."""
     base_stride_bytes, first_row_quads = base_row_sources
     row_offset = Int64(fx.Uint32(token_idx)) * Int64(base_stride_bytes)
@@ -422,7 +426,7 @@ def _copy_block_tokens(token_sources, token_copy, block_first, copy_shape, lane)
             ),
         )
         if const_expr(target.has_lds_dma(4)):
-            intrinsic_lds_dma(
+            lds_dma(
                 rsrc(source),
                 word_offset * 4,
                 _token_copy_issue_lds(token_copy, copy_idx, issue),
@@ -552,15 +556,15 @@ def _copy_rows(
 
 
 @traced
-def _copy_next_rows(next_block, chunk, copy_context, wave, lane):
-    """The wave's chunk ``chunk`` of the next block's rows -- `_ROWS_PER_GROUP`
-    of them from its ``chunk * _ROWS_PER_GROUP``th (`_copy_rows`), one group
-    of copies -- where the wave's rows of that block's union reach it
-    (``num_chunks``, `_row_chunks`). -> the next chunk."""
-    next_rows, lane_prev_ids, num_chunks = next_block
+def _copy_row_chunk(block, chunk, copy_context, wave, lane):
+    """Copy one group of ``_ROWS_PER_GROUP`` rows starting at
+    ``chunk * _ROWS_PER_GROUP`` in the current or prefetched block
+    (`_copy_rows`) if the wave's union reaches this chunk (`_row_chunks`).
+    Return the next chunk."""
+    block_rows, lane_prev_ids, num_chunks = block
     if chunk < num_chunks:
         _copy_rows(
-            next_rows,
+            block_rows,
             chunk * _ROWS_PER_GROUP,
             _ROWS_PER_GROUP,
             lane_prev_ids,
@@ -700,7 +704,7 @@ def _store_overflow(keys, lows, overflow, token_idx, lane, overflow_context):
     each of its ids the token's own key and low half; skipped by a wave none
     of whose tokens has one. The lane group's offset one multiply-add of
     32-bit factors: a plane row less than 2^32 bytes (its tiles at most
-    `MAX_NUM_TILES`, `survivors_unsupported`)."""
+    `MAX_NUM_TILES`, `survivors_batch_unsupported`)."""
     if unlikely(ballot(overflow != 0) != 0):
         keys_out, lows_out, num_plane_ids, tile_first_id = overflow_context
         lane_group_first_id = 8 * (lane // 16)
@@ -841,9 +845,9 @@ def _set_group_priority(group_start, lower_priority_from):
         rocdl.s_setprio(_HIGHEST_PRIORITY)
     else:
         if group_start < lower_priority_from + GROUP_TOKENS:
-            rocdl.s_setprio(2)
+            rocdl.s_setprio(_HIGHEST_PRIORITY - 1)
         else:
-            rocdl.s_setprio(1)
+            rocdl.s_setprio(_HIGHEST_PRIORITY - 2)
 
 
 @traced
@@ -857,7 +861,7 @@ def _walk_blocks(walk_context, w2_sources, tables, logits, tail, lane, block_con
     group's row and token read for that copy, `_group_row`, carried to it,
     the turn's first group's read at its start) and, ahead
     of it, a chunk of the wave's rows of block t + 1 into the other block
-    buffer (`_copy_next_rows`), the chunks its groups leave copied past
+    buffer (`_copy_row_chunk`), the chunks its groups leave copied past
     them; then its copies landed and the barrier. A group runs at its
     wave's priority by the groups the wave has left of the turn
     (`_set_group_priority`: set at the turn's first group, then again only
@@ -936,16 +940,13 @@ def _walk_blocks(walk_context, w2_sources, tables, logits, tail, lane, block_con
     ring_end, num_union_rows = _append_block(
         token_copies, first_token, ring, Int32(0), lane, append_context(Int32(0))
     )
-    _copy_rows(
+    first_block = (
         block_rows,
-        0,
-        rows_per_wave,
         _row_prev_ids(block_rows, row_shape, num_union_rows, wave, lane),
-        copy_context,
-        wave,
-        lane,
+        _row_chunks(num_union_rows, wave, num_waves),
     )
-    close_dma_group()
+    for chunk_idx in range_constexpr(rows_per_wave // _ROWS_PER_GROUP):
+        _copy_row_chunk(first_block, Int32(chunk_idx), copy_context, wave, lane)
     copy_group_base(Int32(0), ring_end)
     lds_dma_landed(num_base_copies)
     lds_reads_returned()
@@ -997,7 +998,7 @@ def _walk_blocks(walk_context, w2_sources, tables, logits, tail, lane, block_con
             lds_dma_landed(_num_token_copy_issues())
             lower_priority_from = _lower_priority_from(ready_end)
             _set_group_priority(group_start, lower_priority_from)
-            chunk = _copy_next_rows(next_block, chunk, copy_context, wave, lane)
+            chunk = _copy_row_chunk(next_block, chunk, copy_context, wave, lane)
             group_row = _group_row(
                 ring, block_rows, group_start, num_group_tokens, lane, row_words
             )
@@ -1009,7 +1010,7 @@ def _walk_blocks(walk_context, w2_sources, tables, logits, tail, lane, block_con
                 _store_survivors(values, epilogue_context)
                 if group_start >= lower_priority_from:
                     _set_group_priority(group_start, lower_priority_from)
-                chunk = _copy_next_rows(next_block, chunk, copy_context, wave, lane)
+                chunk = _copy_row_chunk(next_block, chunk, copy_context, wave, lane)
                 values, group_start, num_group_tokens, group_row = _take_group(
                     group_context,
                     (group_start, group_row, num_group_tokens),
@@ -1018,12 +1019,12 @@ def _walk_blocks(walk_context, w2_sources, tables, logits, tail, lane, block_con
                 )
             rocdl.s_setprio(_PAST_GROUPS_PRIORITY)
             while chunk < num_chunks:
-                chunk = _copy_next_rows(next_block, chunk, copy_context, wave, lane)
+                chunk = _copy_row_chunk(next_block, chunk, copy_context, wave, lane)
             lds_dma_landed(0)
             _store_survivors(values, epilogue_context)
         else:
             while chunk < num_chunks:
-                chunk = _copy_next_rows(next_block, chunk, copy_context, wave, lane)
+                chunk = _copy_row_chunk(next_block, chunk, copy_context, wave, lane)
             copy_group_base(group_start, ring_end)
             lds_dma_landed(num_base_copies)
         lds_reads_returned()
@@ -1043,7 +1044,7 @@ def build_survivors(
 ):
     """The launcher of a `resident` Markov rank ``markov_rank`` and the
     rest of the GEMV parameters of a `markov_logits_and_tile_stats` build
-    (its ``_build``) but the row layout and the 64-bit bases: contiguous
+    (its ``build_tile_stats``) but the row layout and the 64-bit bases: contiguous
     rows, the W1 rows' copies at 32-bit offsets off one resource or address
     (`survivors_batch_unsupported`); ``num_waves`` a CTA's waves, a tile each
     (`cta_grid`), walking its tokens on shared rows (`shares_rows`)."""
@@ -1097,8 +1098,6 @@ def build_survivors(
         vocab_start: Int32,
         num_tiles: Int32,
         groups_per_cta: Int32,
-        w1_stride: Int32,
-        w2_stride: Int32,
     ):
         tid = fx.thread_idx.x
         lane = tid % wave_size
@@ -1190,8 +1189,6 @@ def build_survivors(
         num_tiles: Int32,
         groups_per_cta: Int32,
         token_ctas: Int32,
-        w1_stride: Int32,
-        w2_stride: Int32,
         stream: fx.Stream = _CURRENT_STREAM,
     ):
         kernel(
@@ -1213,8 +1210,6 @@ def build_survivors(
             vocab_start,
             num_tiles,
             groups_per_cta,
-            w1_stride,
-            w2_stride,
         ).launch(
             grid=((num_tiles + num_waves - 1) // num_waves, token_ctas, 1),
             block=(threads,),
@@ -1224,11 +1219,22 @@ def build_survivors(
     return launch
 
 
+def _base_stride_bytes(base_logits: torch.Tensor) -> int:
+    return base_logits.stride(0) * base_logits.element_size()
+
+
 def base_rows_aligned(base_logits: torch.Tensor) -> bool:
     """Whether every row of ``base_logits`` starts 16-byte aligned: the rows
     `markov_survivors` reads a quad at a lane's own address."""
-    row_bytes = base_logits.stride(0) * base_logits.element_size()
+    row_bytes = _base_stride_bytes(base_logits)
     return base_logits.data_ptr() % 16 == 0 and row_bytes % 16 == 0
+
+
+SURVIVORS_ARCHS = tuple(
+    arch
+    for arch, sizes in target.GLOBAL_LDS_DMA_BYTES.items()
+    if _BASE_COPY_BYTES in sizes
+)
 
 
 def survivors_batch_unsupported(
@@ -1248,7 +1254,7 @@ def survivors_batch_unsupported(
     (`TABLE_OFFSET_BYTES`), or a CTA of the batch's (`cta_grid`) that does
     not walk its tokens on shared rows on the target (`shares_rows`). What
     the batch's shape, tables and target decide, ahead of its base logits'
-    rows and its hand-offs (`survivors_unsupported`)."""
+    rows and its hand-offs (`survivor_buffers_unsupported`)."""
     markov_rank = markov_w2.shape[1]
     layout = row_layout(markov_rank, markov_w1.stride(0), markov_w2.stride(0))
     if not resident(markov_rank, layout):
@@ -1270,34 +1276,17 @@ def survivors_batch_unsupported(
     return None
 
 
-def survivors_unsupported(
-    base_logits: torch.Tensor,
-    markov_w1: torch.Tensor,
-    markov_w2: torch.Tensor,
-    hand_offs: tuple,
+def survivor_buffers_unsupported(
+    base_logits: torch.Tensor, hand_offs: tuple
 ) -> str | None:
-    """Why the ``survivors`` form's launches cannot take these inputs, or
-    None: a batch they cannot take (`survivors_batch_unsupported`, of the
-    base logits' tokens, ids and dtype on their GPU), base rows not 16-byte
-    aligned (`base_rows_aligned`) or 2^32 bytes apart or more (a row's
-    address a multiply-add of 32-bit factors, `_base_quad_addresses`), or
-    ``hand_offs`` (``heads_and_floors``, ``candidate_tiles``,
-    ``survivor_records``) with fewer tokens' rows than the batch's, or more
-    than the records' 32-bit offsets reach."""
-    num_tokens, vocab_size = base_logits.shape
-    batch_unsupported = survivors_batch_unsupported(
-        num_tokens,
-        vocab_size,
-        markov_w1,
-        markov_w2,
-        base_logits.dtype,
-        compute_units(base_logits.device.index),
-    )
-    if batch_unsupported is not None:
-        return batch_unsupported
+    """Require contiguous ids, 16-byte aligned rows at 32-bit byte strides,
+    and enough addressable rows in all three hand-offs."""
+    num_tokens = base_logits.shape[0]
+    if base_logits.stride(1) != 1:
+        return "base_logits must have contiguous ids"
     if not base_rows_aligned(base_logits):
         return "base_logits rows are not 16-byte aligned"
-    if base_logits.stride(0) * base_logits.element_size() >= 2**32:
+    if _base_stride_bytes(base_logits) >= 2**32:
         return "base_logits rows are 2^32 bytes apart or more"
     heads_and_floors, candidate_tiles, survivor_records = hand_offs
     num_rows = (
@@ -1310,6 +1299,23 @@ def survivors_unsupported(
     if survivor_records.numel() * 4 >= 2**31:
         return f"survivor_records {tuple(survivor_records.shape)} is too large"
     return None
+
+
+def survivors_launcher(
+    markov_w2: torch.Tensor,
+    prev_id_dtype: torch.dtype,
+    logits: LogitFormat,
+    num_waves: int,
+):
+    """Warmup and launch key recomputation by table, id and logit formats,
+    Markov rank and CTA width."""
+    return build_survivors(
+        markov_w2.shape[1],
+        prev_id_dtype == torch.int64,
+        logits,
+        TABLE_DTYPES[markov_w2.dtype],
+        num_waves,
+    )
 
 
 def launch_args(
@@ -1333,7 +1339,7 @@ def launch_args(
     max_num_tokens]`` int32 (`markov_candidate_tiles`'), ``keys`` / ``lows``
     the planes ``[max_num_tokens, plane_ids]`` int16, ``survivor_records``
     ``[max_num_tokens, num_tiles, SURVIVOR_RECORD_WORDS]`` int32: inputs
-    `survivors_unsupported` takes."""
+    accepted by `survivors_batch_unsupported` and `survivor_buffers_unsupported`."""
     num_tokens, vocab_size = base_logits.shape
     markov_rank = markov_w2.shape[1]
     assert markov_w1.stride(1) == 1 and markov_w2.stride(1) == 1
@@ -1342,7 +1348,9 @@ def launch_args(
     assert layout == "c" and resident(markov_rank), (markov_rank, layout)
     assert max(span_bytes(markov_w1), span_bytes(markov_w2)) < TABLE_OFFSET_BYTES
     assert base_logits.stride(1) == 1 and base_rows_aligned(base_logits)
+    assert _base_stride_bytes(base_logits) < 2**32, "base_logits row stride"
     num_tiles = tile_count(vocab_size)
+    assert num_tiles <= MAX_NUM_TILES, "candidate tile count"
     max_num_tokens = heads_and_floors.shape[0]
     assert num_tokens <= max_num_tokens, (num_tokens, max_num_tokens)
     assert heads_and_floors.shape == (max_num_tokens, HEAD_AND_FLOOR_WORDS)
@@ -1369,13 +1377,7 @@ def launch_args(
         layout,
     )
     return (
-        build_survivors(
-            markov_rank,
-            prev_ids.dtype == torch.int64,
-            logits,
-            TABLE_DTYPES[markov_w2.dtype],
-            num_waves,
-        ),
+        survivors_launcher(markov_w2, prev_ids.dtype, logits, num_waves),
         base_logits.data_ptr(),
         base_logits.stride(0),
         prev_ids.data_ptr(),
@@ -1395,6 +1397,4 @@ def launch_args(
         num_tiles,
         groups_per_cta,
         token_ctas,
-        markov_w1.stride(0),
-        markov_w2.stride(0),
     )

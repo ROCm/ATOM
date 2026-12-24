@@ -12,7 +12,7 @@ does not hold. The oracle checks of the planes forms
 in each case (`tests.test_markov_cut_rule`) are checked against the oracle
 here. A batch whose CTA does not walk its tokens on shared rows
 (`markov_survivors.shares_rows`) is refused the form
-(`survivors_unsupported`).
+(`survivors_batch_unsupported`).
 """
 
 import pytest
@@ -29,18 +29,22 @@ from spec_lossless_reference import (
     planes_forms,
     poisoned_work,
     survivors_form,
-    tables,
 )
 
+from atom.model_ops.spec_sampling.draft import markov_sample_launch as sample_launch
 from atom.model_ops.spec_sampling.draft.dspark_markov_sample import (
     dspark_markov_sample,
 )
 from atom.model_ops.spec_sampling.draft.markov_logits_and_tile_stats import (
     plane_ids,
 )
-from atom.model_ops.spec_sampling.draft.markov_survivors import survivors_unsupported
+from atom.model_ops.spec_sampling.draft.markov_survivors import (
+    SURVIVORS_ARCHS,
+    survivors_batch_unsupported,
+)
 from atom.model_ops.spec_sampling.draft.markov_tile_gemv import tile_ids
 from atom.model_ops.spec_sampling.draft.unit_plan import BLOCK_IDS
+from atom.model_ops.spec_sampling.targets import IMPLEMENTED_ARCHS
 from gpu.test_dspark_markov_sample import (
     FORMATS,
     VOCAB_SIZE,
@@ -62,6 +66,8 @@ from tests.test_markov_cut_rule import (
     survivor_rows,
     survivors_past_records,
 )
+
+pytestmark = pytest.mark.arch(*SURVIVORS_ARCHS)
 
 #: The real vocab, a wider one (more tiles a thread of
 #: `survivor_select_and_sample`), and one whose last tile is partial, its
@@ -108,6 +114,7 @@ def _call(
     position=0,
     noise_offset=0,
     work_num_tokens=None,
+    output=None,
 ):
     """One `dspark_markov_sample` call from a poisoned work
     (`poisoned_work`, sized to ``work_num_tokens`` tokens if given): its
@@ -119,7 +126,11 @@ def _call(
         work_num_tokens or num_tokens, vocab_size, markov_w1, markov_w2, base.dtype
     )
     store = empty_store(num_tokens + position, num_q_candidates)
-    out = torch.empty(num_tokens, dtype=torch.int64, device=DEV)
+    out = (
+        output
+        if output is not None
+        else torch.empty(num_tokens, dtype=torch.int64, device=DEV)
+    )
     dspark_markov_sample(
         *markov_inputs,
         out,
@@ -196,23 +207,32 @@ def test_the_survivors_form_stores_and_drafts_the_planes_forms_bits(
 @pytest.mark.parametrize(
     "vocab_name, markov_rank, format_name, num_tokens, row_pad", REFUSED_BATCHES
 )
+@pytest.mark.arch(*IMPLEMENTED_ARCHS)
 def test_a_batch_whose_cta_shares_no_rows_is_refused_the_survivors_form(
     monkeypatch, vocab_name, markov_rank, format_name, num_tokens, row_pad
 ):
     """A batch whose CTA does not walk its tokens on shared rows
     (`REFUSED_BATCHES`) is refused the survivors form
-    (`survivors_unsupported`, `shares_rows`), its hand-offs sized as the form
+    (`survivors_batch_unsupported`, `shares_rows`), its hand-offs sized as the form
     held here allocates them: the op takes a form that writes the planes."""
     survivors_form(monkeypatch)
     vocab_size = VOCAB_SIZES[vocab_name]
-    base, _, w1, w2 = tables(
-        num_tokens, vocab_size, markov_rank, 43, *FORMATS[format_name]
+    (base, prev, w1, w2), filters, q_row_base, seed = _flagged_batch(
+        num_tokens, vocab_size, 43, markov_rank, format_name
     )
     w1, w2 = _strided(w1, row_pad), _strided(w2, row_pad)
-    work = poisoned_work(num_tokens, vocab_size, w1, w2, base.dtype)
-    hand_offs = (work.heads_and_floors, work.candidate_tiles, work.survivor_records)
-    reason = survivors_unsupported(base, w1, w2, hand_offs)
+    reason = survivors_batch_unsupported(
+        num_tokens,
+        vocab_size,
+        w1,
+        w2,
+        base.dtype,
+        sample_launch.compute_units(base.device.index),
+    )
     assert reason is not None and "does not share rows" in reason, reason
+    taken = forms_taken(monkeypatch)
+    _call((base, prev, w1, w2), filters, q_row_base, seed, 48)
+    assert taken in (["split"], ["fused"])
 
 
 def _zero_tables(base):
@@ -360,3 +380,30 @@ def test_a_token_stores_and_drafts_alike_in_any_survivors_batch(monkeypatch):
         assert torch.equal(out, widest_out[:num_tokens]), num_tokens
         for tensor, widest_tensor in zip(store, widest_store):
             assert torch.equal(tensor, widest_tensor[:num_tokens]), num_tokens
+
+
+def test_serving_column_views_match_contiguous_planes(monkeypatch):
+    num_tokens, position, steps = NUM_TOKENS, 2, 5
+    inputs, filters, q_row_base, seed = _flagged_batch(
+        num_tokens, VOCAB_SIZE, 43, 256, "bf16"
+    )
+    base, prev, w1, w2 = inputs
+    logits = base.new_full((num_tokens, steps, VOCAB_SIZE), float("nan"))
+    logits[:, position].copy_(base)
+    ids = torch.full((num_tokens, steps + 1), -9, device=DEV, dtype=torch.int32)
+    ids[:, position].copy_(prev)
+    before = ids.clone()
+    args = (filters, q_row_base, seed, 48, position, position * num_tokens * VOCAB_SIZE)
+    taken = forms_taken(monkeypatch)
+    planes_forms(monkeypatch)
+    expected = _call(inputs, *args)
+    survivors_form(monkeypatch)
+    actual = _call(
+        (logits[:, position], ids[:, position], w1, w2),
+        *args,
+        output=ids[:, position + 1],
+    )
+    assert taken[0] in ("split", "fused") and taken[1:] == ["survivors"]
+    _assert_forms_agree((expected, actual))
+    before[:, position + 1].copy_(expected[0])
+    assert torch.equal(ids, before)

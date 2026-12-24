@@ -29,6 +29,9 @@ LDS_PER_CU = {
     "gfx1201": 64 * 1024,
     "gfx1250": 320 * 1024,
 }
+#: Last-level cache capacity available to a reused weight shard.
+MALL_BYTES = {"gfx950": 256 * 1024 * 1024}
+
 #: The targets with each cross-row lane swap, by its offset:
 #: v_permlane16_swap (16) and v_permlane32_swap (32).
 PERMLANE_SWAP_ARCHS = {

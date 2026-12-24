@@ -102,20 +102,13 @@ def q_sample_symbol(
     int64_out: bool,
     keys_per_thread: int,
     max_head_blocks: int,
-    is_unit_0_unclaimed: bool = False,
 ) -> str:
     """`q_select_and_sample`'s build: ``stage`` its launch form (`STAGES`),
     ``int64_out`` int64 output ids, ``keys_per_thread`` the keys a thread,
     ``max_head_blocks`` the most head blocks a token has
-    (`q_sample_device.head_block_limit`); ``is_unit_0_unclaimed`` a test's
-    build alone, the rescue path forced (`q_select_and_sample.build_stage`),
-    a stem of its own so no deployment's symbol changes; False is the
-    deployment's build (`markov_sample_plan.stage_args` never passes it)."""
-    stem = "q_select_and_sample"
-    if is_unit_0_unclaimed:
-        stem = "q_select_and_sample_unit_0_unclaimed"
+    (`q_sample_device.head_block_limit`)."""
     return kernel_symbol(
-        stem,
+        "q_select_and_sample",
         stage=stage,
         int64_out=int64_out,
         keys_per_thread=keys_per_thread,

@@ -75,7 +75,6 @@ import functools
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Float32, Int32, Int64
 
@@ -84,7 +83,6 @@ from atom.model_ops.spec_sampling.draft.markov_logits_and_tile_stats import (
     MASKED_KEY,
 )
 from atom.model_ops.spec_sampling.draft.q_sample_device import (
-    LAUNCH_TAG_MASK,
     MASS_WORDS,
     MAX_BLOCKS,
     RACE_SLOTS,
@@ -97,6 +95,7 @@ from atom.model_ops.spec_sampling.draft.q_sample_device import (
     lds_heads,
     lowest_storable_key,
     merge_heads,
+    samples_token,
     selected_entry,
     step_row_stores,
     store_id,
@@ -123,6 +122,7 @@ from atom.model_ops.spec_sampling.draft.sample_peer_buffer import (
 )
 from atom.model_ops.spec_sampling.draft.top_k_radix_select import (
     MIN_COPIES,
+    PlaneEntries,
     RadixHist,
     cta_waves,
     high_pass,
@@ -133,8 +133,11 @@ from atom.model_ops.spec_sampling.draft.top_k_radix_select import (
     selected_id,
 )
 from atom.model_ops.spec_sampling.draft.unit_plan import BLOCK_IDS, THREADS
-from atom.model_ops.spec_sampling.hand_off import (
-    ACROSS_LAUNCHES,
+from atom.model_ops.spec_sampling.peer_buffer import (
+    begin_peer_launch,
+    finish_peer_launch,
+)
+from atom.mono.device.hand_off import (
     ACROSS_RANKS,
     load_hand_off,
     store_hand_off,
@@ -159,15 +162,12 @@ from atom.mono.device.queue import (
     claim_unit,
     first_unheld,
     load_unit_claims,
-    take,
-    word,
 )
-from atom.mono.device.ranks import IntrinsicPeerBases
-from atom.mono.device.sync import Mailbox, preg, publish, shift
+from atom.mono.device.ranks import scalar_peer_bases
+from atom.mono.device.sync import Mailbox, preg, publish_all, shift
 from atom.mono.plan.layout import PeerLayout, Writers
 from atom.mono.polling import POLL_SLEEP_UNITS
 from atom.mono.runtime.abi import kernarg_fields, python_signature
-from atom.sampling_params import SAMPLER_EPS
 
 _CURRENT_STREAM = fx.Stream(None)
 
@@ -198,7 +198,6 @@ CANDIDATE_ARGS = (
     "q_row_base",
     "num_q_candidates",
     "vocab_start",
-    "local_base",
     "tp_rank",
     "candidates_offset",
 )
@@ -429,13 +428,12 @@ def build_across_ranks(
         tid, lane, wave, _, _ = thread_view(fx.thread_idx.x)
         cta, grid = fx.block_idx.x, fx.grid_dim.x
         # the launch's tag (its count + 1, nonzero)
-        launch_count = ld_inv_i32(launch_counts)
-        launch_tag = (launch_count & Int32(LAUNCH_TAG_MASK)) + Int32(1)
+        launch_tag = begin_peer_launch(launch_counts)
         mailbox = Mailbox.of_launch(launch_tag)
 
         # every rank's peer buffer base, their lane table built once a
         # launch: every task's are the launch's
-        group_bases = IntrinsicPeerBases(peer_bases, tp_size)
+        group_bases = scalar_peer_bases(peer_bases, tp_size)
 
         def rank_view(args):
             """A task's view off the kernel's arguments ``args`` (by name):
@@ -508,7 +506,7 @@ def build_across_ranks(
             temperature = ld_inv_i32(
                 args["temperatures"] + Int64(token_idx) * 4
             ).bitcast(Float32)
-            sampled = (q_base >= 0) & (temperature > Float32(SAMPLER_EPS))
+            sampled = samples_token(q_base, temperature)
             return q_base, cap, temperature, sampled
 
         def spin_if_pending(flags, words, num_units):
@@ -697,7 +695,9 @@ def build_across_ranks(
                             lds,
                             tid,
                             tid < num_candidates,
-                            (args["low_plane"], token_idx, plane_ids, vocab_start),
+                            PlaneEntries(
+                                args["low_plane"], token_idx, plane_ids, vocab_start
+                            ),
                         )
                         packed_entry = fx.Vector.from_elements(
                             list(entry_words(entry)), fx.Int32
@@ -721,12 +721,8 @@ def build_across_ranks(
                             0,
                         )
 
-                def put_all(flag_regions, pair_index, value):
-                    for flag_region in flag_regions:
-                        mailbox.put(flag_region, pair_index, value)
-
-                publish(
-                    put_all,
+                publish_all(
+                    mailbox.put,
                     [candidate_flags_region(base, args) for base in destination_bases],
                     flag_index,
                     Int32(1),
@@ -823,7 +819,7 @@ def build_across_ranks(
                         (row, Q_ROW_PROBS_WORD),
                         (row, Q_ROW_META_WORD),
                         (row, Q_ROW_OUT_WORD),
-                        ACROSS_RANKS.policy,
+                        ACROSS_RANKS,
                     )
                 )
             return q_row_stores
@@ -952,13 +948,9 @@ def build_across_ranks(
             """The owner's q-row flag of the token into every rank's buffer
             (`publish`, its barrier ahead of the next task's LDS)."""
 
-            def put_all(flag_regions, pair_index, value):
-                for flag_region in flag_regions:
-                    mailbox.put(flag_region, pair_index, value)
-
             q_row_flag_bytes = Int64(args["q_row_flags_offset"])
-            publish(
-                put_all,
+            publish_all(
+                mailbox.put,
                 [
                     shift(preg(rank_base, flags_layout, "flags"), q_row_flag_bytes)
                     for rank_base in group_bases
@@ -1032,24 +1024,7 @@ def build_across_ranks(
                     store_q_row(work_index, task_outcomes + outcome_word)
                     outcome_word = outcome_word ^ 1
                 work_index = work_index + grid
-        # the launch's last CTA moves the count on, past every CTA's read of
-        # it at the entry; the count's next reader this rank's next launch
-        gpu.barrier()
-        if tid == 0:
-            arrived = take(word(launch_counts + 4))
-            if arrived == grid - 1:
-                bo.buffer_store(
-                    Int32(0),
-                    rsrc(launch_counts, 8),
-                    1,
-                    cache_modifier=ACROSS_LAUNCHES.cache,
-                )
-                bo.buffer_store(
-                    launch_tag,
-                    rsrc(launch_counts, 8),
-                    0,
-                    cache_modifier=ACROSS_LAUNCHES.cache,
-                )
+        finish_peer_launch(launch_counts, launch_tag, grid, tid)
 
     @launcher(name)
     def launch(

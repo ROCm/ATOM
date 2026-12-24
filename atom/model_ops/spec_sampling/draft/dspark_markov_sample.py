@@ -13,10 +13,9 @@ by top-k and top-p, q over their exact fp32 weights, the sampling; the steps of
 `q_select_and_sample`). q is 0 off the stored set, so the store's width
 costs acceptance, never exactness (`NUM_Q_CANDIDATES`).
 
-The ops: their registration, the fake and the checks of their inputs. Which
-form a batch's tokens take, each form's launches and the work buffers they
-hand over are the sampling's plan (`markov_sample_plan`: `logits_and_sample`,
-`dspark_markov_sample_work`).
+The ops register and check their inputs here. `markov_sample_plan` defines
+the sampling rules. `markov_sample_launch` owns the work buffers and launches
+(`dspark_markov_sample_work`, `logits_and_sample`).
 
 Integer counts and fixed-order float sums, no float atomics: TP ranks store
 and sample alike. CUDA-graph safe: seed, row bases and filters are device
@@ -41,11 +40,11 @@ from atom.model_ops.dspark_markov_argmax import (
     check_markov_inputs,
     markov_weights_unsupported,
 )
-from atom.model_ops.spec_sampling.draft.markov_sample_plan import (
-    QSampleInputs,
+from atom.model_ops.spec_sampling.draft.markov_sample_launch import (
     QSampleWork,
     logits_and_sample,
 )
+from atom.model_ops.spec_sampling.draft.markov_sample_plan import QSampleInputs
 from atom.model_ops.spec_sampling.draft.markov_tile_gemv import LOGIT_DTYPES
 
 if TYPE_CHECKING:
@@ -148,7 +147,7 @@ def _checked_logits_and_sample(
     op, markov_inputs: tuple, inputs: QSampleInputs, work: QSampleWork, tp_rank
 ):
     """Both ops' tail past their id columns: `_check_sampled`, then, for a
-    batch of any tokens, `markov_sample_plan.logits_and_sample`."""
+    batch of any tokens, `markov_sample_launch.logits_and_sample`."""
     base_logits, _, markov_w1, markov_w2 = markov_inputs
     _check_sampled(
         op, base_logits, markov_w1, markov_w2, inputs.store, inputs.filters[:4]
@@ -255,7 +254,7 @@ def dspark_markov_sample(
         survivor_records, staging, counts, sample_bytes,
         sample_peer_bases, sample_launch_counts:
                               a ``tp_size`` 1
-                              `markov_sample_plan.dspark_markov_sample_work`'s,
+                              `markov_sample_launch.dspark_markov_sample_work`'s,
                               of at least num_tokens tokens: a TP group's
                               work is the sharded op's
                               (`dspark_markov_sample_tp`) and raises here.
@@ -334,7 +333,7 @@ def dspark_markov_sample_tp(
     tp_size]`` slice of the LM head, ids ``vocab_start`` on; the Markov
     tables are whole, and so are the store and the noise counters
     (``noise_offset`` is the whole-vocab op's). The work buffers are a
-    `markov_sample_plan.dspark_markov_sample_work` for this TP degree, every
+    `markov_sample_launch.dspark_markov_sample_work` for this TP degree, every
     rank's sample peer buffer one group's (``sample_peer_bases`` its ranks).
     Each rank writes its slice's planes and tile statistics; its blocks'
     heads of them reach the token's owner with its candidates, so the

@@ -11,7 +11,6 @@ from dataclasses import dataclass, replace
 
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
-from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
@@ -19,6 +18,7 @@ from atom.mono.device.ops import (
     LaneTableAddr,
     ballot,
     bf16_pair,
+    keep_issued,
     memrealtime,
     rsrc,
     traced,
@@ -57,11 +57,9 @@ def _spin_first(load_all, pending, between):
     check stays out of the retry loop (a loop phi of a load still in flight
     waits for every load). -> (values, ``between()``'s result)."""
     v = load_all()
-    # side-effecting empty asm on both sides of ``between``: the scheduler
-    # moves no load across it (it hoisted the weights above the first pass)
-    llvm.InlineAsmOp(None, [], "", "", has_side_effects=True)
+    keep_issued()
     extra = between()
-    llvm.InlineAsmOp(None, [], "", "", has_side_effects=True)
+    keep_issued()
     if pending(v):
         v = _spin(load_all, pending)
     return v, extra
@@ -283,6 +281,11 @@ class Mailbox:
     def _noted(self, a, kind):
         return _noted(a, kind, self.epoch is not None)
 
+    @staticmethod
+    def next_tag(count):
+        """Advance a launch count or tag, reserving zero for an empty mailbox."""
+        return (count & fx.Int32(0x7FFFFFFF)) + fx.Int32(1)
+
     @classmethod
     def of_launch(cls, tag, diag=None, region_ids=None) -> Mailbox:
         """The mailbox of a launch tagged ``tag`` (traced Int32, nonzero, a
@@ -341,26 +344,9 @@ class Mailbox:
         vals = [fx.Int32(word), fx.Int32(self.tag) | (code << 16)]
         self._store(a, _word(a, i, 1), fx.Vector.from_elements(vals, fx.Int32))
 
-    def spin(self, a, index, load_all, pending, between=None):
-        """Re-issue ``load_all`` until ``pending`` clears: a wait in region
-        ``a`` (its word ``index``), bounded and named in a debug build's
-        report like every pair's (``poll``). A wait on plain words (counts
-        that say themselves when they are in) comes this way too. With
-        ``between``: its loads issued after the first pass, before the first
-        check (``_spin_first``; a debug build issues them after the wait) ->
-        (values, its result)."""
-        if const_expr(between is not None and self.diag is None):
-            return _spin_first(load_all, pending, between)
-        v = self.intrinsic_spin(a, index, load_all, pending)
-        if const_expr(between is not None):
-            return v, between()
-        return v
-
-    def intrinsic_spin(self, a, index, load_all, pending):
-        """``spin`` without ``between`` (whose first pass ``_spin_first``
-        holds apart by an asm): the wait alone -> the values; ``spin`` waits
-        by it. The lossless sampling's kernels take it, so none of them reads
-        ``spin``."""
+    def spin(self, a, index, load_all, pending):
+        """Re-issue ``load_all`` until ``pending`` clears. A debug build bounds
+        the wait and records region ``a`` and word ``index`` on expiry."""
         if const_expr(self.diag is None):
             return _spin(load_all, pending)
         rid = self.region_ids.get(a.region, -1)
@@ -419,7 +405,8 @@ class Mailbox:
         All pairs are re-loaded together while any tag is stale, so a batch costs
         one round trip after its last producer lands. Returns the value words;
         with ``between`` (one batch) also its result, its loads issued after the
-        first pass (``spin``)."""
+        first pass and before its check (``_spin_first``). A debug build
+        issues them after the bounded wait."""
         assert between is None or 0 < len(specs) <= batch
         if const_expr(len(specs) == 0):
             return []
@@ -461,9 +448,12 @@ class Mailbox:
 
         first = specs[0][1]
         first = first.q * 2 if isinstance(first, Quad) else first
-        v = self.spin(specs[0][0], first, load_all, pending, between)
-        if const_expr(between is not None):
-            v, extra = v
+        if const_expr(between is not None and self.diag is None):
+            v, extra = _spin_first(load_all, pending, between)
+        else:
+            v = self.spin(specs[0][0], first, load_all, pending)
+            if const_expr(between is not None):
+                extra = between()
         outs, e = [], 0
         for _, _, n in specs:
             outs.append([v[e + 2 * q] for q in range(n)])
@@ -559,3 +549,15 @@ def publish(put, a, i, v, who):
     gpu.barrier()
     if who:
         put(a, i, v)
+
+
+@traced
+def publish_all(put, destinations, index, value, leader):
+    """Drain stores once. Resolve each peer address with the full wave active
+    before narrowing EXEC to the publishing thread."""
+    vector_memory_landed()
+    gpu.barrier()
+    for destination in destinations:
+        address = destination.read_base()
+        if leader:
+            put(address, index, value)

@@ -49,9 +49,7 @@ TILES_PER_THREAD = range(1, 33)
 
 
 def test_every_q_sample_build_has_its_own_symbol():
-    builds = list(
-        itertools.product(STAGES, FLAGS, PLANE_KEYS, HEAD_BLOCK_LIMITS, FLAGS)
-    )
+    builds = list(itertools.product(STAGES, FLAGS, PLANE_KEYS, HEAD_BLOCK_LIMITS))
     symbols = {q_sample_symbol(*build) for build in builds}
     assert len(symbols) == len(builds)
 

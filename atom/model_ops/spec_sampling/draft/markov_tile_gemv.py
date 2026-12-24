@@ -355,14 +355,6 @@ def nan_and_past_vocab_as_neg_inf(
     ]
 
 
-def store_kept(value, buffer_rsrc, num_words, word_offset, keep):
-    """Word(s) ``word_offset`` of the ``num_words``-word buffer resource
-    ``buffer_rsrc`` <- ``value`` where ``keep``; elsewhere at word
-    ``num_words``, past the buffer, where the hardware drops the store (no
-    branch, no exec mask to hold)."""
-    bo.buffer_store(value, buffer_rsrc, keep.select(word_offset, num_words))
-
-
 def prev_id_words(token_idx, prev_ids_stride, int64_prev_ids: bool):
     """The word offset of token ``token_idx``'s previous id (two words an
     int64 id)."""

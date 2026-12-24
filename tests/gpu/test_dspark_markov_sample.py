@@ -43,7 +43,11 @@ from spec_lossless_reference import (
 )
 
 from atom.model_ops.dspark_markov_argmax import dspark_markov_argmax
-from atom.model_ops.spec_sampling.draft import markov_sample_plan
+from atom.model_ops.spec_sampling.draft import (
+    kernel_symbols,
+    markov_sample_launch,
+    q_select_and_sample,
+)
 from atom.model_ops.spec_sampling.draft.dspark_markov_sample import (
     dspark_markov_sample,
 )
@@ -52,7 +56,8 @@ from atom.model_ops.spec_sampling.draft.markov_logits_and_tile_stats import (
     MASKED_KEY,
     plane_ids,
 )
-from atom.model_ops.spec_sampling.draft.markov_sample_plan import MarkovWork
+from atom.model_ops.spec_sampling.draft.markov_sample_launch import MarkovWork
+from atom.model_ops.spec_sampling.draft.markov_survivors import SURVIVORS_ARCHS
 from atom.model_ops.spec_sampling.draft.markov_tile_gemv import TABLE_OFFSET_BYTES
 from atom.model_ops.spec_sampling.draft.q_select_and_sample import (
     STAGING_TAG_WORD,
@@ -83,7 +88,7 @@ DEPLOYED_MARKOV_RANKS = (MARKOV_RANK, 256, 512)
 def _split_at(monkeypatch, shard_bits):
     """Every unsharded sample over 2**``shard_bits`` shards a token: the
     launch's own choice (`shard_bits`) set, its forms unchanged."""
-    monkeypatch.setattr(markov_sample_plan, "shard_bits", lambda *_: shard_bits)
+    monkeypatch.setattr(markov_sample_launch, "shard_bits", lambda *_: shard_bits)
 
 
 def _assert_tokens(
@@ -633,11 +638,11 @@ def test_a_token_of_one_cta_selects_its_runs_as_the_whole_plane_does(
     top_k_column = torch.full((num_tokens,), top_k, dtype=torch.int32, device=DEV)
     top_p = torch.ones(num_tokens, device=DEV)
     q_row_base = torch.arange(num_tokens, dtype=torch.int32, device=DEV)
-    one_launch = markov_sample_plan._split_args
+    one_launch = markov_sample_launch._split_args
     results = []
     for split_refused in (False, True):
         monkeypatch.setattr(
-            markov_sample_plan,
+            markov_sample_launch,
             "_split_args",
             (lambda *_: None) if split_refused else one_launch,
         )
@@ -828,7 +833,13 @@ def _flagged_batch(
 
 
 @pytest.mark.parametrize(
-    "hold_form", [planes_forms, survivors_form], ids=["planes", "survivors"]
+    "hold_form",
+    [
+        pytest.param(planes_forms, id="planes"),
+        pytest.param(
+            survivors_form, id="survivors", marks=pytest.mark.arch(*SURVIVORS_ARCHS)
+        ),
+    ],
 )
 def test_two_runs_and_a_graph_replay_store_and_draft_bit_for_bit_alike(
     monkeypatch, hold_form
@@ -965,7 +976,7 @@ def test_tokens_past_one_ctas_keys_and_one_launch_store_the_oracles_q(monkeypatc
 )
 def test_every_shard_count_stores_and_drafts_the_same_bits(monkeypatch, vocab_size):
     """A token's cut, q and sample do not depend on how many CTAs share it
-    (`markov_sample_plan.shard_bits`, one fused launch to
+    (`markov_sample_launch.shard_bits`, one fused launch to
     the most units a token has) nor on whether a split token's units meet in
     the split launch or the token falls to a CTA of its own, selecting from
     its run maxima (`_split_args` None): integer counts and sums and
@@ -977,7 +988,7 @@ def test_every_shard_count_stores_and_drafts_the_same_bits(monkeypatch, vocab_si
     )
     base, _, w1, w2 = markov_inputs
     num_head_blocks = -(-vocab_size // BLOCK_IDS)
-    one_launch = markov_sample_plan._split_args
+    one_launch = markov_sample_launch._split_args
     results = []
     for shard_bits in range(MAX_UNITS.bit_length()):
         if 1 << shard_bits > num_head_blocks:
@@ -985,7 +996,7 @@ def test_every_shard_count_stores_and_drafts_the_same_bits(monkeypatch, vocab_si
         _split_at(monkeypatch, shard_bits)
         for split_refused in (False, True) if shard_bits else (False,):
             monkeypatch.setattr(
-                markov_sample_plan,
+                markov_sample_launch,
                 "_split_args",
                 (lambda *_: None) if split_refused else one_launch,
             )
@@ -1012,20 +1023,85 @@ def test_every_shard_count_stores_and_drafts_the_same_bits(monkeypatch, vocab_si
             assert torch.equal(unsplit, split), case
 
 
-def _build_split(monkeypatch, is_unit_0_unclaimed, built_stages):
-    """Every launch's build `build_stage`'s, a ``split`` one with
-    ``is_unit_0_unclaimed`` (unit 0's own CTA claims nothing, a harness's
-    build), each stage built recorded in ``built_stages``. Its arguments
-    passed as `markov_sample_plan.stage_args` passes them, by position: every
-    build but the harness's the deployment's own (`build_stage`'s cache)."""
+def test_split_reuses_staging_across_candidate_widths(monkeypatch):
+    """Changing K must not reinterpret the persistent tags of another row."""
+    num_tokens = 6
+    inputs, filters_for_step, _, seed = _flagged_batch(num_tokens, VOCAB_SIZE, 41)
+    base, _, w1, w2 = inputs
+    temperatures, top_k, top_p = filters_for_step
+    # Use every row here. _flagged_batch marks every seventh base as inactive.
+    q_row_base = torch.arange(num_tokens, dtype=torch.int32, device=DEV)
+    # poisoned_work caches by capacity. Only the split calls share their tags.
+    work = poisoned_work(num_tokens, VOCAB_SIZE, w1, w2, base.dtype)
+    control = poisoned_work(num_tokens + 1, VOCAB_SIZE, w1, w2, base.dtype)
+    assert work.staging.data_ptr() != control.staging.data_ptr()
+    # Place the largest logits in the second unit of each sampled row.
+    base[:, -7:] = 12
+    taken = forms_taken(monkeypatch)
+    for width in (7, 1024, 7):
+        before = work.staging.clone()
+        outputs = []
+        for shard_bits in (0, 1):
+            _split_at(monkeypatch, shard_bits)
+            out = torch.empty(num_tokens, dtype=torch.int64, device=DEV)
+            store = empty_store(num_tokens, width)
+            dspark_markov_sample(
+                *inputs,
+                out,
+                *store,
+                q_row_base,
+                0,
+                temperatures,
+                top_k,
+                top_p,
+                seed,
+                0,
+                *(work if shard_bits else control),
+            )
+            outputs.append((out, *store))
+        assert taken[-2:] == ["fused", "split"]
+        assert torch.equal(work.staging[:, width:], before[:, width:])
+        assert not torch.equal(work.staging[1, :width], before[1, :width])
+        for expected, actual in zip(*outputs, strict=True):
+            assert torch.equal(actual, expected)
+        _assert_tokens(
+            store,
+            q_row_base,
+            0,
+            out,
+            markov_logits_reference(*inputs),
+            temperatures,
+            (top_k, top_p),
+            width,
+            seed,
+        )
+
+
+def _build_split(monkeypatch, force_rescue, built_stages):
+    """Leave unit 0 to another CTA without caching the test build as production."""
+    if force_rescue:
+        claim = q_select_and_sample._claim_own_unit
+        symbol = kernel_symbols.kernel_symbol
+
+        def skip_zero(claims, unit, claimant):
+            return claim(claims, unit, claimant & (unit != 0))
+
+        monkeypatch.setattr(q_select_and_sample, "_claim_own_unit", skip_zero)
+
+        def rescue_symbol(stem, **params):
+            if stem == "q_select_and_sample":
+                stem = "q_select_and_sample_unit_0_unclaimed"
+            return symbol(stem, **params)
+
+        monkeypatch.setattr(kernel_symbols, "kernel_symbol", rescue_symbol)
 
     def build(stage, *args):
         built_stages.append(stage)
-        if is_unit_0_unclaimed and stage == "split":
-            return build_stage(stage, *args, True)
+        if force_rescue and stage == "split":
+            return build_stage.__wrapped__(stage, *args)
         return build_stage(stage, *args)
 
-    monkeypatch.setattr(markov_sample_plan, "build_stage", build)
+    monkeypatch.setattr(markov_sample_launch, "build_stage", build)
 
 
 @pytest.mark.parametrize("shard_bits", [2, 3])
@@ -1050,9 +1126,9 @@ def test_a_rescued_unit_0_samples_the_bits_its_own_cta_does(monkeypatch, shard_b
     work = poisoned_work(num_tokens, VOCAB_SIZE, w1, w2, base.dtype)
     counts = work.counts[:num_tokens]
     results = []
-    for is_unit_0_unclaimed in (False, True):
+    for force_rescue in (False, True):
         built_stages = []
-        _build_split(monkeypatch, is_unit_0_unclaimed, built_stages)
+        _build_split(monkeypatch, force_rescue, built_stages)
         for (base, prev_ids, w1, w2), token_filters, q_row_base, seed in batches:
             temperatures, top_k, top_p = token_filters
             tags_before = counts[:, STAGING_TAG_WORD].clone()

@@ -60,7 +60,7 @@ def shard_bits(num_tokens: int, plane_ids: int, num_compute_units: int) -> int:
     blocks and at most `MAX_UNITS` units a token. 0 is a CTA a token
     (``fused``): where those shards leave a unit more than `MAX_SPLIT_KEYS`
     keys a thread, and as a split the launch cannot hold
-    (`markov_sample_plan.one_gpu_sample_args`)."""
+    (`markov_sample_launch.one_gpu_sample_args`)."""
     num_blocks = -(-plane_ids // BLOCK_IDS)
     plane_shard_bits = least_shard_bits(plane_ids)
     while (

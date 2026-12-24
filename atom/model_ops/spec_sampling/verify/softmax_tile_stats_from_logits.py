@@ -26,6 +26,11 @@ tile (a slot's tile) it leaves:
 
 Greedy tokens leave the max and its id only.
 
+A slot tile's statistics are one stage, `slot_tile_stats`: this launch's,
+and the mono LM head's over its own vocab shard, the tile read as its
+`logits.TileRead` says and the statistics stored into each copy a
+`TileStatsOut` names.
+
 The read is bound by its instructions, not its bytes, so a tile stays within
 its waves: a tile of one wave takes its max in one wave reduction, the sum
 against it with no rescale and the window into the wave's own LDS bins, with
@@ -51,7 +56,6 @@ from typing import NamedTuple
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
-from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import Float32, Int32, Int64, T
@@ -84,6 +88,7 @@ from atom.model_ops.spec_sampling.verify.logits import (
     LogitLayout,
     LogitsArgs,
     LogitShards,
+    StepTokenLogits,
     TileRead,
     half_logit,
     is_nan_bits,
@@ -110,6 +115,11 @@ from atom.mono.device.halves import (
     sub_sat_u2,
     udot2,
     umin2,
+)
+from atom.mono.device.hand_off import (
+    ACROSS_LAUNCHES,
+    HandOffAccess,
+    store_for,
 )
 from atom.mono.device.lane_max import intrinsic_lane_max
 from atom.mono.device.ops import (
@@ -188,7 +198,8 @@ def run_words(read: TileRead, lane, run0, count: int, fmt: LogitFormat):
     span = run_span()
     for k in range_constexpr(count):
         first = read.local + (run0 + k) * span + lane * IDS_PER_RUN
-        runs.append(load_words(read.rsrc, first, IDS_PER_RUN // fmt.ids_per_word, fmt))
+        num_words = IDS_PER_RUN // fmt.ids_per_word
+        runs.append(load_words(read.rsrc, first, num_words, fmt, read.access))
         firsts.append(first)
     return runs, firsts
 
@@ -386,10 +397,12 @@ def _odd_logit(pair, fmt: LogitFormat):
 
 def _lane_sum(runs, m, scale, fmt: LogitFormat):
     """``sum exp2((l - m) scale)`` over a lane's runs, ``m`` at least their
-    max, as one fma and one exp an id: a run's even and odd ids summed apart
+    max. A run's even and odd ids are summed apart
     in id order, the runs' sums by `_pairwise_tree_sum`, so a tile shared by waves
     (`slices_per_tile`) finishes the same tree over their lanes' sums."""
-    c = (m == NEG_INF).select(Float32(0.0), 0.0 - m * scale)
+    # Subtract before scaling, as in renorm. Using a rounded m * scale in
+    # an FMA can give the maximum itself a nonzero exponent at low T.
+    shift = (m == NEG_INF).select(Float32(0.0), m)
     sums = []
     for run in runs:
         even = Float32(0.0)
@@ -398,8 +411,8 @@ def _lane_sum(runs, m, scale, fmt: LogitFormat):
         # of words does
         pairs = run if fmt.key_bits == 16 else list(zip(run[0::2], run[1::2]))
         for pair in pairs:
-            even = even + hw_exp2(fx.fma(_even_logit(pair, fmt), scale, c))
-            odd = odd + hw_exp2(fx.fma(_odd_logit(pair, fmt), scale, c))
+            even = even + hw_exp2((_even_logit(pair, fmt) - shift) * scale)
+            odd = odd + hw_exp2((_odd_logit(pair, fmt) - shift) * scale)
         sums.append(even + odd)
     return _pairwise_tree_sum(sums)
 
@@ -599,25 +612,49 @@ def _count_window(
         _count_runs(hist, runs, keys, top, lane, stand_in, fmt)
 
 
-def _store_counts(hist, counts_out, slot_tile, lane):
+class TileStats(NamedTuple):
+    """The statistics of each slot tile (a slot's tile): tensors on the host,
+    their pointers where a kernel stores them (`TileStatsOut`)."""
+
+    tile_max: torch.Tensor  # (num_slot_tiles,) fp32: the raw max
+    tile_argmax: torch.Tensor  # (num_slot_tiles,) int32: the lowest id holding it
+    tile_exp_sum: torch.Tensor  # (num_slot_tiles,) fp32: sum exp2((l - max) scale)
+    counts: torch.Tensor  # (num_slot_tiles, WINDOW) int16
+
+
+class TileStatsOut(NamedTuple):
+    """Where `slot_tile_stats` stores a slot tile's statistics: into each of
+    ``copies`` (a `TileStats` of pointers), as their readers' ``access``
+    says (`hand_off.store_for`): the verify's own scratch, read by its next
+    launch, or every TP rank's copy of the mono LM head's, read by the
+    peers' CTAs of the same launch."""
+
+    copies: tuple
+    access: HandOffAccess
+
+
+def _store_counts(hist, out: TileStatsOut, slot_tile, lane):
     """The wave's window counts, two int16 a word, the `WINDOW` / 2 words
-    over the wave's lanes (four a wave64's lane), four a store."""
+    over the wave's lanes (four a wave64's lane), four a store into each of
+    ``out``'s copies."""
     n = WINDOW // 2 // wave_of(None)
     words = []
     for i in range_constexpr(n):
         at = hist + (2 * n * lane + 2 * i)
         words.append((fx.ptr_load(at) & 0xFFFF) | (fx.ptr_load(at + 1) << 16))
     for q in range_constexpr(n // 4):
-        bo.buffer_store(
-            fx.Vector.from_elements(words[4 * q : 4 * q + 4], Int32),
-            rsrc(counts_out),
-            slot_tile * (WINDOW // 2) + (n * lane if q == 0 else n * lane + 4 * q),
-        )
+        for stats in out.copies:
+            store_for(
+                out.access,
+                fx.Vector.from_elements(words[4 * q : 4 * q + 4], Int32),
+                rsrc(stats.counts),
+                slot_tile * (WINDOW // 2) + (n * lane if q == 0 else n * lane + 4 * q),
+            )
 
 
 @traced
 def _tile_results(
-    sm, hist, runs, keys, run_max, low, exactness, slot_tile, first, outs, ctx
+    sm, hist, runs, keys, run_max, low, exactness, slot_tile, first, out, ctx
 ):
     """The slot tile's results from its waves' runs (`run_words`, ``exactness``
     ``(exact, stand_in)``: where not exact the ``stand_in`` runs their
@@ -628,8 +665,8 @@ def _tile_results(
     needs no barrier; one of ``waves_per_tile`` waves (a wave32 tile, or one
     shared, `slices_per_tile`) meets twice in LDS: for the tile's max key,
     then for the lowest position and each lane's sum (`_pairwise_tree_sum`
-    finishing the run tree), its first wave storing."""
-    tile_max_out, tile_argmax_out, tile_exp_sum_out, counts_out = outs
+    finishing the run tree), its first wave storing into ``out``
+    (`TileStatsOut`)."""
     sampled, scale, counted, lane, wave, part, waves_per_tile, fmt = ctx
     lanes = wave_of(None)
     lane_top = _lane_top(run_max)
@@ -669,14 +706,90 @@ def _tile_results(
         total = _pairwise_tree_sum(lane_sums)
     if part == 0:
         if counted:
-            _store_counts(hist, counts_out, slot_tile, lane)
+            _store_counts(hist, out, slot_tile, lane)
         if sampled:
             total = wave_sum(total)
         if lane == 0:
-            bo.buffer_store(tile_max, rsrc(tile_max_out), slot_tile)
-            bo.buffer_store(first + pos, rsrc(tile_argmax_out), slot_tile)
-            if sampled:
-                bo.buffer_store(total, rsrc(tile_exp_sum_out), slot_tile)
+            for c in range_constexpr(len(out.copies)):
+                tile_max_at = rsrc(out.copies[c].tile_max)
+                store_for(out.access, tile_max, tile_max_at, slot_tile)
+                argmax_id = first + pos
+                argmax_at = rsrc(out.copies[c].tile_argmax)
+                store_for(out.access, argmax_id, argmax_at, slot_tile)
+                if sampled:
+                    exp_sum_at = rsrc(out.copies[c].tile_exp_sum)
+                    store_for(out.access, total, exp_sum_at, slot_tile)
+
+
+@functools.cache
+def stats_smem(num_threads: int, slices_per_tile: int, wave_size: int):
+    """The LDS of a CTA of ``num_threads`` threads, waves of ``wave_size``
+    lanes, each tile shared by ``slices_per_tile`` slices (`slot_tile_stats`'
+    ``sm``): `BINS_PER_TILE` bins a tile of the CTA, a word a wave for the
+    tile's max key and lowest position, a word a thread for its sum."""
+    num_waves = num_threads // wave_size
+    tiles_per_cta = num_threads // LANES_PER_SLICE // slices_per_tile
+
+    @fx.struct
+    class Smem:
+        hist: fx.Array[Int32, tiles_per_cta * BINS_PER_TILE, 16]
+        tops: fx.Array[Int32, num_waves, 16]
+        pos: fx.Array[Int32, num_waves, 16]
+        sums: fx.Array[Float32, num_threads, 16]
+
+    return Smem
+
+
+@traced
+def slot_tile_stats(
+    sm, read: TileRead, request, slot_tile, threads, out: TileStatsOut, fmt
+):
+    """A slot tile's statistics (module doc) from its wave's share of the
+    tile, read as ``read`` says (`logits.tile_read`), stored into ``out``:
+    the statistics launch's stage, and the mono LM head's over its own vocab
+    shard. ``request``: the request's temperature and whether it counts the
+    window (`sampling_filter.writes_window_counts`); ``slot_tile``: ``(slot,
+    tile, num_tiles)``, the tile's index among the token's ``num_tiles``;
+    ``threads``: the lane, the wave in the CTA, its part of the tile's
+    ``waves_per_tile`` waves and the ``runs_per_wave`` runs a part reads;
+    ``sm`` a `stats_smem` allocated. Every share of a tile leaves the same
+    bits (`_tile_results`)."""
+    temp, counted = request
+    slot, tile, num_tiles = slot_tile
+    lane, wave, part, runs_per_wave, waves_per_tile = threads
+    runs, firsts = run_words(read, lane, part * runs_per_wave, runs_per_wave, fmt)
+    sampled = temp > SAMPLER_EPS
+    scale = uniform_f32(exp2_scale(temp))
+    keys = _run_keys(runs, fmt)
+    run_max, low = _extremes(keys, fmt)
+    clean = (_lane_top(run_max) <= fmt.inf_bits) & (low >= -fmt.inf_bits)
+    no_nan = ballot(~clean) == 0
+    # a run stands in where it passes the shard, every run where the wave
+    # read a NaN: a tile's runs inside its shard stay as read
+    ends = [
+        read.local + (part * runs_per_wave + k + 1) * run_span()
+        for k in range(runs_per_wave)
+    ]
+    stand_in = [~(no_nan & (end <= read.vocab_shard_size)) for end in ends]
+    exact = no_nan & (ends[-1] <= read.vocab_shard_size)
+    if ~exact:
+        # the count reads ``low`` only where exact: the read keys'
+        runs, keys, run_max = _masked_runs_and_keys(
+            runs, keys, run_max, stand_in, firsts, read.vocab_shard_size, fmt
+        )
+    _tile_results(
+        sm,
+        sm.hist.ptr + (wave // waves_per_tile) * BINS_PER_TILE,
+        runs,
+        keys,
+        run_max,
+        low,
+        (exact, stand_in),
+        slot * num_tiles + tile,
+        read.first,
+        out,
+        (sampled, scale, counted, lane, wave, part, waves_per_tile, fmt),
+    )
 
 
 @functools.cache
@@ -693,15 +806,8 @@ def _build_stats(
     # a wave's runs of its tile, its tile's ``waves_per_tile`` waves'
     runs_per_wave = RUNS_PER_TILE // slices_per_tile
     lanes = wave_of(None)
-    waves = THREADS // lanes
     waves_per_tile = slices_per_tile * (LANES_PER_SLICE // lanes)
-
-    @fx.struct
-    class Smem:
-        hist: fx.Array[Int32, SLICES_PER_CTA // slices_per_tile * BINS_PER_TILE, 16]
-        tops: fx.Array[Int32, waves, 16]
-        pos: fx.Array[Int32, waves, 16]
-        sums: fx.Array[Float32, THREADS, 16]
+    Smem = stats_smem(THREADS, slices_per_tile, lanes)
 
     name = stats_symbol(
         slots_per_req,
@@ -775,41 +881,22 @@ def _build_stats(
         )
         keep_issued()
         if (slot_in_req <= num_draft_tokens) & (tile < num_tiles):
-            read = tile_read(base, tile, geometry, vocab_shard_stride, vocab_size, fmt)
-            runs, firsts = run_words(
-                read, lane, part * runs_per_wave, runs_per_wave, fmt
-            )
-            sampled = temp > SAMPLER_EPS
-            scale = uniform_f32(exp2_scale(temp))
-            keys = _run_keys(runs, fmt)
-            run_max, low = _extremes(keys, fmt)
-            clean = (_lane_top(run_max) <= fmt.inf_bits) & (low >= -fmt.inf_bits)
-            no_nan = ballot(~clean) == 0
-            # a run stands in where it passes the shard, every run where the
-            # wave read a NaN: a tile's runs inside its shard stay as read
-            ends = [
-                read.local + (part * runs_per_wave + k + 1) * run_span()
-                for k in range(runs_per_wave)
-            ]
-            stand_in = [~(no_nan & (end <= read.vocab_shard_size)) for end in ends]
-            exact = no_nan & (ends[-1] <= read.vocab_shard_size)
-            if ~exact:
-                # the count reads ``low`` only where exact: the read keys'
-                runs, keys, run_max = _masked_runs_and_keys(
-                    runs, keys, run_max, stand_in, firsts, read.vocab_shard_size, fmt
-                )
-            _tile_results(
+            token_logits = StepTokenLogits(base, vocab_shard_stride)
+            slot_tile_stats(
                 sm,
-                sm.hist.ptr + (wave // waves_per_tile) * BINS_PER_TILE,
-                runs,
-                keys,
-                run_max,
-                low,
-                (exact, stand_in),
-                slot * num_tiles + tile,
-                read.first,
-                (tile_max_out, tile_argmax_out, tile_exp_sum_out, counts_out),
-                (sampled, scale, counted, lane, wave, part, waves_per_tile, fmt),
+                tile_read(token_logits, tile, geometry, vocab_size, fmt),
+                (temp, counted),
+                (slot, tile, num_tiles),
+                (lane, wave, part, runs_per_wave, waves_per_tile),
+                TileStatsOut(
+                    (
+                        TileStats(
+                            tile_max_out, tile_argmax_out, tile_exp_sum_out, counts_out
+                        ),
+                    ),
+                    ACROSS_LAUNCHES,
+                ),
+                fmt,
             )
 
     @launcher(name)
@@ -858,15 +945,6 @@ def _build_stats(
         )
 
     return launch
-
-
-class TileStats(NamedTuple):
-    """The statistics of each slot tile (a slot's tile)."""
-
-    tile_max: torch.Tensor  # (num_slot_tiles,) fp32: the raw max
-    tile_argmax: torch.Tensor  # (num_slot_tiles,) int32: the lowest id holding it
-    tile_exp_sum: torch.Tensor  # (num_slot_tiles,) fp32: sum exp2((l - max) scale)
-    counts: torch.Tensor  # (num_slot_tiles, WINDOW) int16
 
 
 def tile_stats_layout(num_slot_tiles: int) -> TileStats:

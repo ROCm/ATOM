@@ -7,8 +7,9 @@ scratch, the Engram projection's host layers (layer 0 hosts the first Engram lay
 next one's: 0 -> 1, 1 -> 14) with the gate alone (``engram_gate_key``) that follows, and the layer kernel's
 ``plain_lists`` and ``split_projection``.
 
-The plans are the CI deployment's (``ci_deploy``) over the V4.1-Flash fixture config, at TP8 and TP4. Nothing is
-compiled: a plan's keys derive from the config alone, so the file needs no FlyDSL and runs under the CPU job's
+The plans are the CI deployment's (``ci_deploy``) over the V4.1-Flash fixture
+config, at TP8 and TP4. Nothing is compiled: a plan's keys derive from the
+config alone, so the file needs no FlyDSL and runs under the CPU job's
 stand-ins (``aiter_stub``).
 
 Values are the fixture's: Engram layers 1 and 14, compressing layers 2, 8, 14 (ratio 2) and 20 (ratio 1), indexer

@@ -75,10 +75,9 @@ logit, ``sum exp2((l - max) log2(e) / T)`` over the tile, the lowest global id
 at the largest logit, and 0. Every value is the token's own: it does not
 depend on the other tokens or on how many there are.
 
-The file runs past the 800-line soft ceiling: the copies, the streamed GEMV,
-the pipeline, the planes and the tile statistics are stages of this one
-kernel, read by no other, so they stay beside it; what another kernel
-recomputes the logits with is `markov_tile_gemv`'s.
+This file keeps the streamed GEMV, its pipeline and both epilogues together
+because they share register and LDS lifetimes. The survivors launch reuses
+the tile layout, grid and copy helpers.
 """
 
 import functools
@@ -122,7 +121,6 @@ from atom.model_ops.spec_sampling.draft.markov_tile_gemv import (
     resident_gemv,
     row_layout,
     span_bytes,
-    store_kept,
     tables_of,
     tile_elements,
     tile_ids,
@@ -144,16 +142,17 @@ from atom.mono.device.ops import (
     byte_perm,
     close_dma_group,
     hw_exp2,
-    intrinsic_lds_dma,
     intrinsic_ordered_barrier,
     launcher,
     lds_bytes,
+    lds_dma,
     lds_reads_returned,
     mma_layout,
     permlane_swap,
     pin_s,
     readlane,
     rsrc,
+    store_kept,
     traced,
     uniform,
     uniform_below,
@@ -326,7 +325,7 @@ def _copy_prev_ids(
         token_idx = _group_token(
             group, num_tokens, num_copy_waves * (lane % tokens_per_wave), wave
         )
-        intrinsic_lds_dma(
+        lds_dma(
             rsrc(prev_ids),
             prev_id_words(token_idx, prev_ids_stride, int64_prev_ids) * 4,
             destination,
@@ -436,7 +435,7 @@ def copy_w1_row(w1_rsrc, row_base, lds_row, lane_byte, num_copies: int):
     the resource: the copies' scalar offset."""
     copy_bytes = 4 * wave_of(None)
     for copy_idx in range_constexpr(num_copies):
-        intrinsic_lds_dma(
+        lds_dma(
             w1_rsrc,
             lane_byte,
             lds_row,
@@ -490,7 +489,7 @@ def _copy_token_base_logits(
     # a token of fewer bytes than a dword a lane (one bf16 tile a CTA) copies a
     # dword a lane, its tail into the token's skew
     for piece_idx in range_constexpr(max(piece // lane_copy_bytes, 1)):
-        intrinsic_lds_dma(
+        lds_dma(
             base_rsrc,
             lane * lane_copy_bytes,
             destination_slot,
@@ -547,9 +546,7 @@ def _copy_temperatures(sources, group, temperature_buffer, lane):
     batch the last token's): one copy a group, every wave reading it."""
     _, _, temperatures, num_tokens, _, _ = sources
     temperature_token_idx = _group_token(group, num_tokens, lane)
-    intrinsic_lds_dma(
-        rsrc(temperatures), temperature_token_idx * 4, temperature_buffer, 4
-    )
+    lds_dma(rsrc(temperatures), temperature_token_idx * 4, temperature_buffer, 4)
 
 
 def _w2_loads_past_copies(markov_rank: int, layout: str) -> int:
@@ -997,7 +994,7 @@ def _fitting_wave_counts(
 
 
 @functools.cache
-def _build(
+def build_tile_stats(
     markov_rank: int,
     int64_prev_ids: bool,
     layout: str,
@@ -1747,6 +1744,24 @@ def balanced_cta_grid(
     return grid
 
 
+def tile_stats_launcher(
+    markov_w1, markov_w2, id_dtype, logits, num_waves, has_run_maxima, has_planes
+):
+    """Construct the same specialization for occupancy, precompile and launch."""
+    rank = markov_w2.shape[1]
+    return build_tile_stats(
+        rank,
+        id_dtype == torch.int64,
+        row_layout(rank, markov_w1.stride(0), markov_w2.stride(0)),
+        logits,
+        TABLE_DTYPES[markov_w2.dtype],
+        max(span_bytes(markov_w1), span_bytes(markov_w2)) >= TABLE_OFFSET_BYTES,
+        num_waves,
+        has_run_maxima,
+        has_planes,
+    )
+
+
 def launch_args(
     base_logits: torch.Tensor,
     prev_ids: torch.Tensor,
@@ -1799,13 +1814,11 @@ def launch_args(
 
     def on_grid(groups_per_cta: int, num_waves: int, token_ctas: int) -> tuple:
         return (
-            _build(
-                markov_rank,
-                prev_ids.dtype == torch.int64,
-                layout,
+            tile_stats_launcher(
+                markov_w1,
+                markov_w2,
+                prev_ids.dtype,
                 logits,
-                TABLE_DTYPES[markov_w2.dtype],
-                max(span_bytes(markov_w1), span_bytes(markov_w2)) >= TABLE_OFFSET_BYTES,
                 num_waves,
                 has_run_maxima,
                 has_planes,

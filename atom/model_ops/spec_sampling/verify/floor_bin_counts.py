@@ -53,7 +53,6 @@ import torch
 from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import Float32, Int32, Int64
 
-from atom.model_ops.spec_sampling.hand_off import WITHIN_LAUNCH
 from atom.model_ops.spec_sampling.sampling_request import (
     filter_bounds,
     request_filter_from_words,
@@ -84,6 +83,7 @@ from atom.model_ops.spec_sampling.verify.pending_floor_queue import (
     queue_words,
     store_pending,
 )
+from atom.mono.device.hand_off import WITHIN_LAUNCH
 from atom.mono.device.lane_max import block_folds, intrinsic_lane_max
 from atom.mono.device.ops import (
     ballot,
@@ -275,6 +275,17 @@ def zero_hist(hist, tid):
 
 
 @traced
+def zero_fine_hist(hist, tid):
+    """Clear each fine copy's bins. Masked increments go to an unread word."""
+    words = fx.recast_iter(Int64, hist)
+    half = BINS // 2
+    assert THREADS == BINS and BINS % 2 == 0 and NUM_HIST_COPIES % 2 == 0
+    lane = (tid // half) * _HIST_COPY_STRIDE + tid % half
+    for r in range_constexpr(NUM_HIST_COPIES // 2):
+        fx.ptr_store(Int64(0), words + (lane + 2 * r * _HIST_COPY_STRIDE))
+
+
+@traced
 def slot_bounds(filter_words):
     """A request's ``(top_k, top_p)`` from its `request_filter_words`
     (`request_filter_from_words`), uniform."""
@@ -418,22 +429,37 @@ def fine_bins(hist, above_lds, read, words, counted, lo, top, m, scale, tid, fmt
     gpu.barrier()
 
 
+def fine_survivor_mass(above_lds):
+    """A tile's ids' p above the floor bin, its waves' sums (`fine_bins`'
+    ``above_lds``) added in wave order."""
+    total = fx.ptr_load(above_lds)
+    for w in range_constexpr(1, cta_waves(wave_of(None))):
+        total = total + fx.ptr_load(above_lds + w)
+    return total
+
+
+def fine_count_pair(hist, tid):
+    """Word ``tid`` (below ``BINS // 2``) of a tile's window counts from its
+    fine count (`fine_bins`' ``hist``, summed over its copies): keys ``2
+    tid`` and ``2 tid + 1``, 16 bits each."""
+    pair = Int32(0)
+    for c in range_constexpr(NUM_HIST_COPIES):
+        at = hist + c * _FINE_COPY_STRIDE + 2 * tid
+        pair = pair + fx.ptr_load(at) + (fx.ptr_load(at + 1) << 16)
+    return pair
+
+
 @traced
 def store_fine_counts(hist, above_lds, out: FineOut, slot_tile, tid):
-    """A tile's fine count (`fine_bins`) stored at ``slot_tile`` for the
-    slot's finish in the same launch: its bin's keys into its `WINDOW`-key
-    counts, its ids' p above the bin into its survivors' mass."""
+    """Publish a tile's fine counts and survivor mass for the CTA
+    finishing this slot in the same launch."""
     if tid == 0:
-        total = fx.ptr_load(above_lds)
-        for w in range_constexpr(1, cta_waves(wave_of(None))):
-            total = total + fx.ptr_load(above_lds + w)
+        total = fine_survivor_mass(above_lds)
         store_pending(WITHIN_LAUNCH, total, out.survivor_mass, slot_tile)
     if tid < BINS // 2:
-        pair = Int32(0)
-        for c in range_constexpr(NUM_HIST_COPIES):
-            at = hist + c * _FINE_COPY_STRIDE + 2 * tid
-            pair = pair + fx.ptr_load(at) + (fx.ptr_load(at + 1) << 16)
-        store_pending(WITHIN_LAUNCH, pair, out.counts, slot_tile * (WINDOW // 2) + tid)
+        pair = fine_count_pair(hist, tid)
+        word = slot_tile * (WINDOW // 2) + tid
+        store_pending(WITHIN_LAUNCH, pair, out.counts, word)
 
 
 assert 2 * THREADS >= KEYS_PER_BIN and BINS == THREADS

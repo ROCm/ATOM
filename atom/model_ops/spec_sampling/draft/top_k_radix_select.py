@@ -104,6 +104,7 @@ from atom.mono.device.halves import (
     umax2,
     umin2,
 )
+from atom.mono.device.hand_off import WITHIN_LAUNCH, load_hand_off
 from atom.mono.device.lane_max import intrinsic_lane_max
 from atom.mono.device.ops import (
     ballot,
@@ -230,17 +231,15 @@ def plane_row(plane, token_idx, plane_ids):
 
 def plane_words(plane, token_idx, plane_ids, first, num_keys: int, tid):
     """Thread ``tid``'s ``num_keys`` ids of the token's plane from its id
-    ``first`` (even), two a word; ids past the token read 0. A quad's place
-    among the thread's words is the load's scalar offset, which the range
-    check counts too: every quad reads off the thread's one first word."""
+    ``first`` (even), two a word; ids past the token read 0. Include the
+    quad in the checked offset: gfx950 excludes the scalar offset from
+    the range check and a thread can straddle the end of the row."""
     plane_rsrc = plane_row(plane, token_idx, plane_ids)
     offset = (first >> 1) + (num_keys // 2) * tid
     words = []
     for quad in range_constexpr(num_keys // 8):
         quad_words = fx.Vector(
-            bo.buffer_load(
-                plane_rsrc, offset, vec_width=4, dtype=T.i32, soffset_bytes=16 * quad
-            )
+            bo.buffer_load(plane_rsrc, offset + 4 * quad, vec_width=4, dtype=T.i32)
         )
         words += [quad_words[i] for i in range(4)]
     return words
@@ -632,6 +631,15 @@ class HeldEntries(NamedTuple):
     entries: list
 
 
+class PlaneEntries(NamedTuple):
+    """A token's low plane, row index, row width and first global id."""
+
+    low_plane: object
+    token_idx: object
+    plane_ids: object
+    vocab_start: object
+
+
 class _LowQuads(NamedTuple):
     """A slot walk's low halves of the thread's plane keys: its low words
     from word ``offset`` of the token's low plane row ``row`` (a buffer
@@ -650,20 +658,20 @@ class _LowQuads(NamedTuple):
 def _low_quad(words, quad_idx: int, low_quads):
     """Quad ``quad_idx`` of the thread's low words (`_LowQuads`): read where
     a key of its four words of ``words`` is at or above the cut (their
-    halves' max, one saturated subtract), else past the row. The quad's place
-    among the thread's words is the load's scalar offset: every quad reads
-    off the thread's one first word, none an offset of its own."""
+    halves' max, one saturated subtract), else past the row. As in
+    `plane_words`, check the quad's own offset against the row's end."""
     first = 4 * quad_idx
     key_max = umax2(
         umax2(words[first], words[first + 1]), umax2(words[first + 2], words[first + 3])
     )
     has_key = sub_sat_u2(key_max, low_quads.below) != 0
-    offset = has_key.select(low_quads.offset, low_quads.row_words)
-    return fx.Vector(
-        bo.buffer_load(
-            low_quads.row, offset, vec_width=4, dtype=T.i32, soffset_bytes=4 * first
-        )
-    )
+    offset = has_key.select(low_quads.offset + first, low_quads.row_words)
+    return fx.Vector(bo.buffer_load(low_quads.row, offset, vec_width=4, dtype=T.i32))
+
+
+class _EntryWalk(NamedTuple):
+    held: HeldEntries | None = None
+    plane: _LowQuads | None = None
 
 
 def _walk_entries(entries, words, cut, id_first):
@@ -672,33 +680,30 @@ def _walk_entries(entries, words, cut, id_first):
     the first `NUM_LOW_QUADS_AHEAD` of them (`_LowQuads`); `HeldEntries` or
     None as they are."""
     if entries is None or isinstance(entries, HeldEntries):
-        return entries
-    low_plane, token_idx, plane_ids, vocab_start = entries
+        return _EntryWalk(held=entries)
+    assert isinstance(entries, PlaneEntries)
     low_quads = _LowQuads(
-        plane_row(low_plane, token_idx, plane_ids),
-        (id_first - vocab_start) >> 1,
-        plane_ids >> 1,
+        plane_row(entries.low_plane, entries.token_idx, entries.plane_ids),
+        (id_first - entries.vocab_start) >> 1,
+        entries.plane_ids >> 1,
         splat(cut - 1),
         (),
     )
     num_issued = min(NUM_LOW_QUADS_AHEAD, len(words) // 4)
     issued = tuple(_low_quad(words, quad, low_quads) for quad in range(num_issued))
-    return low_quads._replace(issued=issued)
+    return _EntryWalk(plane=low_quads._replace(issued=issued))
 
 
 def _issued_quads(entries):
     """The low quads a walk over ``entries`` (`_walk_entries`') starts with."""
-    return entries.issued if isinstance(entries, _LowQuads) else ()
+    return entries.plane.issued if entries.plane is not None else ()
 
 
 def _issue_next_quad(entries, words, quads, quad_idx: int):
     """A walk's low ``quads`` once it is past quad ``quad_idx``: the quad
     `NUM_LOW_QUADS_AHEAD` on issued, where its words have one."""
-    if (
-        isinstance(entries, _LowQuads)
-        and quad_idx + NUM_LOW_QUADS_AHEAD < len(words) // 4
-    ):
-        return (*quads, _low_quad(words, quad_idx + NUM_LOW_QUADS_AHEAD, entries))
+    if entries.plane is not None and quad_idx + NUM_LOW_QUADS_AHEAD < len(words) // 4:
+        return (*quads, _low_quad(words, quad_idx + NUM_LOW_QUADS_AHEAD, entries.plane))
     return quads
 
 
@@ -709,9 +714,9 @@ def _slot_entry(walk, key_idx: int):
     key word's and low word's low halves, an odd id's of their high halves;
     entries None, the key alone."""
     entries, words, quads, _ = walk
-    if isinstance(entries, HeldEntries):
-        return entries.entries[key_idx]
-    if entries is None:
+    if entries.held is not None:
+        return entries.held.entries[key_idx]
+    if entries.plane is None:
         key_pair = words[key_idx // 2]
         return lo_u(key_pair) if key_idx % 2 == 0 else hi_u(key_pair)
     halves = high_halves if key_idx % 2 == 1 else low_halves
@@ -726,8 +731,8 @@ def _id_word(walk, key_idx: int, slot_offset):
     -- a plane key's ``key_idx - slot_offset``; a held key's its global id
     less the address."""
     entries = walk[0]
-    if isinstance(entries, HeldEntries):
-        return entries.global_ids[key_idx] - slot_offset
+    if entries.held is not None:
+        return entries.held.global_ids[key_idx] - slot_offset
     return Int32(key_idx) - slot_offset
 
 
@@ -822,18 +827,9 @@ def write_selected_slots(words, cut, need, selection_context, entries, split=Non
     (`q_sample_device.selected_entry`); the slots are this CTA's, from 0.
     ``entries``: of held keys, `HeldEntries` (``id_first`` None). Of plane
     keys (`plane_words`', the thread's first global id ``id_first``), a
-    consumer takes their low halves at one of two points, its token's low
-    plane ``(low_plane, token_idx, plane_ids, vocab_start)`` handed to that
-    one: here, the low words read past the block scan's barrier as the walk
-    begins (`_walk_entries`), each entry ``key << 16 | low`` (split; the
-    survivors form's rows, a segment a trip); or past the selection,
-    ``entries`` None and each entry the key alone, its low read by
-    `selected_entry` (``low_plane_context``; fused: a CTA a token, where the
-    batch fills the GPU its CU's other CTA covers that read's wait, and the
-    walk's wider read and per-key merge would only add work; across ranks:
-    that kernel holds its arguments from its entry up to the SGPR budget, and
-    the low plane's row held through the walk moves LLVM's spill choice). A
-    pass whose entries nothing reads takes None too. ``split``: a split token's
+    `PlaneEntries` reads the low halves as the walk begins, producing
+    ``key << 16 | low``. None stores only the key for a later low read
+    (`selected_entry`) or an id-only consumer. ``split``: a split token's
     (``publish_counts``, num_units, this unit), its units' counts above the
     cut and at it in ``lds.unit_counts`` (`unit_counts_out`), the units
     before this one its bases: ``publish_counts()`` writes them in the LDS
@@ -998,8 +994,7 @@ def _unit_bins(src, pass_offset, unit, lane):
     offset = pass_offset + unit * 256 + bins_per_lane() * lane
 
     def load_bins():
-        device = target.cache_policy(target.CachePolicy.DEVICE)
-        return _buffer_bins(src, offset, cache_modifier=device)
+        return _buffer_bins(src, offset)
 
     return load_bins
 
@@ -1073,17 +1068,13 @@ def arrived_rescued_hists(src, rescue_units, kept, sums, lane, wave):
     gpu.barrier()
 
 
-def _buffer_bins(src, offset, **kwargs):
+def _buffer_bins(src, offset):
     """The `bins_per_lane` words from word ``offset`` of the buffer resource
     ``src``, a quad a load."""
     quads = [
         fx.Vector(
-            bo.buffer_load(
-                src,
-                offset if quad == 0 else offset + 4 * quad,
-                vec_width=4,
-                dtype=T.i32,
-                **kwargs,
+            load_hand_off(
+                WITHIN_LAUNCH, src, offset if quad == 0 else offset + 4 * quad, 4
             )
         )
         for quad in range(bins_per_lane() // 4)

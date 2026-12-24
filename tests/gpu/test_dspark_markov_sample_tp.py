@@ -40,10 +40,8 @@ from atom.model_ops.spec_sampling.draft.markov_logits_and_tile_stats import (
     RUN_IDS,
     plane_ids,
 )
-from atom.model_ops.spec_sampling.draft.markov_sample_plan import (
-    MarkovWork,
-    sample_layout,
-)
+from atom.model_ops.spec_sampling.draft.markov_sample_launch import MarkovWork
+from atom.model_ops.spec_sampling.draft.markov_sample_plan import sample_layout
 from atom.model_ops.spec_sampling.draft.markov_tile_gemv import tile_ids
 from atom.model_ops.spec_sampling.sparse_q_store import SparseQStore
 from atom.sampling_params import SAMPLER_EPS

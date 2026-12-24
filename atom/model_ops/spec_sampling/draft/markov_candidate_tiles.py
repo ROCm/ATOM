@@ -59,7 +59,6 @@ from atom.model_ops.spec_sampling.draft.markov_logits_and_tile_stats import (
     MASKED_KEY,
     STAT_WORDS,
 )
-from atom.model_ops.spec_sampling.draft.markov_tile_gemv import store_kept
 from atom.model_ops.spec_sampling.draft.q_sample_device import (
     BlockStats,
     block_stats,
@@ -73,6 +72,7 @@ from atom.model_ops.spec_sampling.draft.q_sample_device import (
     lds_heads,
     lowest_storable_key,
     merge_heads,
+    samples_token,
     stats_head,
     token_cap,
     token_stats,
@@ -96,13 +96,13 @@ from atom.mono.device.ops import (
     ballot,
     launcher,
     rsrc,
+    store_kept,
     traced,
     uniform,
     uniform_below,
     wave_of,
 )
 from atom.mono.device.pointers import ld_inv_i32
-from atom.sampling_params import SAMPLER_EPS
 
 #: A token's candidate tiles a ``candidate_tiles`` word, a bit each (tile
 #: ``TILES_PER_WORD w + b`` bit b of word w).
@@ -116,6 +116,8 @@ KEYS_PER_WORD = 2
 #: A token's words of ``heads_and_floors``: its head's (M's bits, its lowest
 #: id, Z's bits), then its floor, the last (`FLOOR_WORD`).
 HEAD_AND_FLOOR_WORDS = 4
+# Zero is below every sampled floor. The final draw reads this sentinel.
+NO_SAMPLE_FLOOR = 0
 FLOOR_WORD = HEAD_AND_FLOOR_WORDS - 1
 
 _CURRENT_STREAM = fx.Stream(None)
@@ -180,16 +182,16 @@ def _tile_key_words(loaded):
     return words, keys
 
 
-def _candidate_words(keys, floor, keys_per_block: int, lane):
+def _candidate_words(keys, floor, keys_per_share: int, lane):
     """The candidate bits (a key at or above ``floor``) of the wave's tiles
-    (`_tile_key_words`' ``keys``, ``keys_per_block`` of each of its blocks),
+    (`_tile_key_words`' ``keys``, ``keys_per_share`` of each of its blocks),
     a ballot a key: of the wave's share of each block, lane j its
     `TILES_PER_WORD`-tile word j. -> a word a block."""
     words_per_ballot = wave_of(None) // TILES_PER_WORD
     words = []
-    for first_key in range(0, len(keys), keys_per_block):
+    for first_key in range(0, len(keys), keys_per_share):
         word = Int32(0)
-        for k in range_constexpr(keys_per_block):
+        for k in range_constexpr(keys_per_share):
             tiles = ballot(keys[first_key + k] >= floor)
             for half in range_constexpr(words_per_ballot):
                 word = (lane == k * words_per_ballot + half).select(
@@ -248,14 +250,14 @@ def build_candidate_tiles(keys_per_thread: int, max_head_blocks: int):
     waves_per_block = waves_per_head_block(keys_per_thread)
     assert waves % waves_per_block == 0, keys_per_thread
     # a thread's keys of each block its wave holds: of the wave's share
-    keys_per_block = tiles_per_block // (lanes * waves_per_block)
-    assert keys_per_block % KEYS_PER_WORD == 0, keys_per_thread
-    assert keys_per_thread % keys_per_block == 0, keys_per_thread
-    blocks_per_wave = keys_per_thread // keys_per_block
+    keys_per_share = tiles_per_block // (lanes * waves_per_block)
+    assert keys_per_share % KEYS_PER_WORD == 0, keys_per_thread
+    assert keys_per_thread % keys_per_share == 0, keys_per_thread
+    blocks_per_wave = keys_per_thread // keys_per_share
     assert (
         blocks_per_wave * (waves // waves_per_block) <= max_head_blocks
     ), keys_per_thread
-    tiles_per_share = keys_per_block * lanes
+    tiles_per_share = keys_per_share * lanes
     words_per_block = tiles_per_block // TILES_PER_WORD
     words_per_share = tiles_per_share // TILES_PER_WORD
     part_words = pass_part_words(MIN_COPIES)
@@ -309,7 +311,7 @@ def build_candidate_tiles(keys_per_thread: int, max_head_blocks: int):
                     (first_tile + share_first_tile) * STAT_WORDS,
                     num_tiles - share_first_tile,
                     lane,
-                    keys_per_block,
+                    keys_per_share,
                 )
             )
             rest_tile = (share == 0).select(
@@ -321,7 +323,7 @@ def build_candidate_tiles(keys_per_thread: int, max_head_blocks: int):
                     rest_tile * STAT_WORDS,
                     num_tiles - tiles_per_share,
                     lane,
-                    keys_per_block * (waves_per_block - 1),
+                    keys_per_share * (waves_per_block - 1),
                 )
             )
             blocks.append(block)
@@ -353,7 +355,7 @@ def build_candidate_tiles(keys_per_thread: int, max_head_blocks: int):
                 lds_head_out(merged, lds.token_head.ptr, 0)
         # 2. a counted token's every live key, its reach not awaited; its
         # floor, if sampled, 0 elsewhere
-        counted = (q_base >= 0) & (temperature > Float32(SAMPLER_EPS))
+        counted = samples_token(q_base, temperature)
         if counted:
             count_parts(
                 words,
@@ -367,7 +369,7 @@ def build_candidate_tiles(keys_per_thread: int, max_head_blocks: int):
             gpu.barrier()
         head_words = [uniform(word) for word in lds_heads(lds.token_head.ptr)(0)]
         sampled = counted & is_finite(head_words[0].bitcast(Float32))
-        floor = Int32(0)
+        floor = Int32(NO_SAMPLE_FLOOR)
         if sampled:
             floor = _floor(
                 words,
@@ -383,7 +385,7 @@ def build_candidate_tiles(keys_per_thread: int, max_head_blocks: int):
         # together; a token not sampled none
         num_words = num_tile_words(num_local_tiles) * max_num_tokens
         words_rsrc = rsrc(candidate_tiles, num_words * 4)
-        block_words = _candidate_words(keys, floor, keys_per_block, lane)
+        block_words = _candidate_words(keys, floor, keys_per_share, lane)
         for i in range_constexpr(blocks_per_wave):
             tile_word = blocks[i] * words_per_block + share * words_per_share + lane
             store_kept(
@@ -430,6 +432,13 @@ def build_candidate_tiles(keys_per_thread: int, max_head_blocks: int):
     return launch
 
 
+def candidate_tiles_launcher(num_tiles: int):
+    """Warmup and launch key the candidate scan by tile count."""
+    return build_candidate_tiles(
+        tile_keys_per_thread(num_tiles), head_block_limit(num_tiles)
+    )
+
+
 def launch_args(
     stats: torch.Tensor,
     temperatures: torch.Tensor,
@@ -453,9 +462,7 @@ def launch_args(
     assert heads_and_floors.shape == (max_num_tokens, HEAD_AND_FLOOR_WORDS)
     assert candidate_tiles.shape == (num_tile_words(num_tiles), max_num_tokens)
     return (
-        build_candidate_tiles(
-            tile_keys_per_thread(num_tiles), head_block_limit(num_tiles)
-        ),
+        candidate_tiles_launcher(num_tiles),
         stats.data_ptr(),
         num_tiles,
         temperatures.data_ptr(),
