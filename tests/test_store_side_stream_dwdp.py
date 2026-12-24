@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
 """The Mooncake Store offload on a --enable-dwdp P/D prefill instance: its
-copies stage on side streams (by default for MiniMax-M3.1 only; any model opts
+copies stage on side streams (by default for MiniMax-M3.1-Flash only; any model opts
 in with ATOM_STORE_SIDE_STREAM_COPY=1); nowhere else, aggregated DWDP
 included, and never for UMBP. CPU only."""
 
@@ -113,7 +113,7 @@ def _in_place_stream_on(worker, forward):
 @pytest.mark.parametrize(
     "deployment,model,env,side",
     [
-        ("dwdp_prefill", True, None, True),  # the default on M3.1
+        ("dwdp_prefill", True, None, True),  # the default on M3.1-Flash
         ("dwdp_prefill", True, "1", True),
         ("dwdp_prefill", True, "0", False),  # an explicit 0 wins
         ("dwdp_prefill", False, None, False),  # another model: not by default
@@ -183,44 +183,46 @@ def test_umbp_never_stages_on_side_streams(monkeypatch, caplog, validated, env):
         worker.close()
 
 
-def _m3(**fields):
+def _m3(hidden_size=6144, freq=(1, 1)):
+    """A MiniMax-M3 config: M3.1-Flash's width by default (M3.1 Pro: 7168)."""
     return SimpleNamespace(
-        model_type="minimax_m3", architectures=["MiniMaxM3ForCausalLM"], **fields
+        model_type="minimax_m3",
+        architectures=["MiniMaxM3ForCausalLM"],
+        hidden_size=hidden_size,
+        num_hidden_layers=len(freq),
+        sparse_attention_config={
+            "use_sparse_attention": True,
+            "sparse_attention_freq": list(freq),
+        },
     )
+
+
+_FLASH = _m3()
+_PRO = _m3(hidden_size=7168)  # every layer indexed sparse too
+_M3 = _m3(freq=(1, 0))  # M3's original checkpoints keep dense layers
 
 
 @pytest.mark.parametrize(
     "hf_config,validated_model",
     [
-        # MiniMax-M3.1: every attention layer indexed sparse.
-        (_m3(num_hidden_layers=2, sparse_attention_config=_SPARSE), True),
-        # Named only in a nested text config, as some exports do.
+        (_FLASH, True),
+        # Named only in a nested text config, as the checkpoints are.
         (
             SimpleNamespace(
                 model_type="minimax_m3_vl",
-                architectures=["MiniMaxM3VLForConditionalGeneration"],
-                text_config=SimpleNamespace(
-                    num_hidden_layers=2, sparse_attention_config=_SPARSE
-                ),
+                architectures=["MiniMaxM3SparseForConditionalGeneration"],
+                text_config=_FLASH,
             ),
             True,
         ),
-        # MiniMax-M3's original checkpoints keep dense attention layers.
-        (
-            _m3(
-                num_hidden_layers=2,
-                sparse_attention_config={
-                    "use_sparse_attention": True,
-                    "sparse_attention_freq": [1, 0],
-                },
-            ),
-            False,
-        ),
+        (_PRO, False),
+        (_M3, False),
         # Any other model.
         (
             SimpleNamespace(
                 model_type="glm_moe_dsa",
                 architectures=["GlmMoeDsaForCausalLM"],
+                hidden_size=6144,
                 num_hidden_layers=2,
                 sparse_attention_config=_SPARSE,
             ),
@@ -228,8 +230,56 @@ def _m3(**fields):
         ),
     ],
 )
-def test_side_copies_are_validated_on_minimax_m31_only(hf_config, validated_model):
+def test_side_copies_are_validated_on_minimax_m31_flash_only(
+    hf_config, validated_model
+):
     assert minimax_m3_config.dwdp_side_copies_validated(hf_config) is validated_model
+
+
+@pytest.mark.parametrize(
+    "hf_config,env,side",
+    [
+        (_FLASH, None, True),
+        (_PRO, None, False),
+        (_PRO, "1", True),  # with the warning
+        (_M3, None, False),
+    ],
+)
+def test_a_dwdp_prefill_store_worker_defaults_to_side_streams_on_flash_only(
+    monkeypatch, caplog, hf_config, env, side
+):
+    """Through the real model check."""
+    if env is not None:
+        monkeypatch.setenv("ATOM_STORE_SIDE_STREAM_COPY", env)
+    config = _store_config(dwdp=True)
+    config.hf_config = hf_config
+    worker = _build(MooncakeStoreOffloadConnector, config, caplog)
+    try:
+        assert worker.STAGES_ON_FORWARD_STREAM is (not side)
+        assert (_UNVALIDATED in caplog.text) is (env == "1")
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize(
+    "env,line",
+    [
+        (None, "copies stage on side streams"),
+        ("0", "copies stay on the forward's stream (ATOM_STORE_SIDE_STREAM_COPY=0)"),
+    ],
+)
+def test_a_dwdp_prefill_store_worker_logs_its_stream_choice(
+    monkeypatch, caplog, validated, env, line
+):
+    """One INFO line either way, an explicit 0 included."""
+    if env is not None:
+        monkeypatch.setenv("ATOM_STORE_SIDE_STREAM_COPY", env)
+    with caplog.at_level(logging.INFO, logger="atom"):
+        worker = MooncakeStoreOffloadConnector(_store_config(dwdp=True))
+    try:
+        assert line in caplog.text
+    finally:
+        worker.close()
 
 
 def test_a_staged_unpack_waits_on_its_fence_before_any_kv_write():

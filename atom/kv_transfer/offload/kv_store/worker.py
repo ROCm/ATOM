@@ -286,6 +286,12 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 "validated on this model (ATOM_STORE_SIDE_STREAM_COPY=1 opts in)",
                 self.LABEL,
             )
+        elif not side:
+            logger.info(
+                "%s: copies stay on the forward's stream "
+                "(ATOM_STORE_SIDE_STREAM_COPY=0)",
+                self.LABEL,
+            )
         if side:
             logger.info("%s: copies stage on side streams (DWDP prefill)", self.LABEL)
         return side

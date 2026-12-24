@@ -1952,7 +1952,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_STORE_COEVICT_ORPHANS": lambda: _flag_env("ATOM_STORE_COEVICT_ORPHANS"),
     # Mooncake Store on a --enable-dwdp P/D prefill instance only: stage packs
     # and unpacks on side streams instead of the forward's. Unset: on there for
-    # MiniMax-M3.1, the model it was run on; 0 turns it off, 1 on for any model.
+    # MiniMax-M3.1-Flash, the model it was run on; 0 turns it off, 1 on for any
+    # model.
     # Elsewhere (aggregated DWDP included) it stays off whatever the value
     # (`STAGES_ON_FORWARD_STREAM`).
     "ATOM_STORE_SIDE_STREAM_COPY": lambda: _optional_flag_env(

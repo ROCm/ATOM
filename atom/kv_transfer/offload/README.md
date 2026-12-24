@@ -759,12 +759,12 @@ path, except that `ATOM_STORE_SAVE_BATCH_CHUNKS` 1-64 needs
 `OFFLOAD_COPY_WORKERS=1`. `ATOM_STORE_ASYNC_RENEW=1` (default off) moves the
 pre-load lease renewal off the scheduler thread; see the lease paragraph above.
 
-On a `--enable-dwdp` P/D prefill instance (`kv_producer`) a MiniMax-M3.1
-worker stages its packs and unpacks on per-thread side streams instead of the
-forward's (`ATOM_STORE_SIDE_STREAM_COPY=0` keeps them on the forward's);
-another model's worker keeps the forward's stream unless
-`ATOM_STORE_SIDE_STREAM_COPY=1` opts it in, since side streams were run on
-M3.1 only: a model whose forward needs every CU co-resident can hang there,
+On a `--enable-dwdp` P/D prefill instance (`kv_producer`) a
+MiniMax-M3.1-Flash worker stages its packs and unpacks on per-thread side
+streams instead of the forward's (`ATOM_STORE_SIDE_STREAM_COPY=0` keeps them
+on the forward's); another model's worker, M3.1 Pro included, keeps the
+forward's stream unless `ATOM_STORE_SIDE_STREAM_COPY=1` opts it in, since side
+streams were run on M3.1-Flash only: a model whose forward needs every CU co-resident can hang there,
 and the worker warns when it opts in. A DWDP prefill forward is long, and a
 copy queued behind it on the forward's stream waits for all of it; on a side
 stream a pack waits only for its producer event and an
@@ -1827,7 +1827,7 @@ Connector-specific tuning (env):
 | `OFFLOAD_PUBLICATION_POLL_INTERVAL_S` | 0.01 | Finite, positive sleep interval between visibility probes; prevents busy-spinning. |
 | `OFFLOAD_COMMITTED_SIDECAR_CAPACITY` | 65536 | Positive integer bound for scheduler-session AOS1 commit discovery. Oldest commits are evicted first. |
 | `ATOM_STORE_ASYNC_RENEW` | 0 | Mooncake Store only: renew a load's read leases on the bounded renewal executor instead of blocking the scheduler. A finished renewal, a timeout, an error, a cancelled renewal, a rejected submission (full executor) or a renewal still stuck from an earlier load all dispatch the get as the synchronous path does; a renewal already queued behind a hung RPC stays parked until its own 1 s timeout. A state tier (Kimi-K3) keeps it off, with a warning: a parked renewal would hold the KV leg while the state leg lands. |
-| `ATOM_STORE_SIDE_STREAM_COPY` | unset: on for a MiniMax-M3.1 Mooncake Store worker on a `--enable-dwdp` P/D prefill instance, off elsewhere | Stage the Store's packs and unpacks on per-thread side streams; on a DWDP P/D prefill `0` turns it off and `1` turns it on for any model, `1` elsewhere is ignored with a warning. See the Mooncake Store section. |
+| `ATOM_STORE_SIDE_STREAM_COPY` | unset: on for a MiniMax-M3.1-Flash Mooncake Store worker on a `--enable-dwdp` P/D prefill instance, off elsewhere | Stage the Store's packs and unpacks on per-thread side streams; on a DWDP P/D prefill `0` turns it off and `1` turns it on for any model, `1` elsewhere is ignored with a warning. See the Mooncake Store section. |
 | `ATOM_STORE_COEVICT_ORPHANS` | 0 | Mooncake Store only: lookups probe without a lease, lease only the hit's chunks, and remove the rank objects past a truncated hit once its hole was seen 35 s (see the lookup bullet). Needs the `batch_probe_key` and `batch_remove` bindings. |
 | `ATOM_STORE_STATE_DROP_SUPERSEDED` | 0 | Mooncake Store state tier only: retire and remove (non-force) the state image a request resumed from once its newer image is fresh in the Store; shared prefixes stay. Off with more than one DP rank on the namespace. Servers of the same model and layout on one Store master share the namespace too, and nothing detects that. |
 | `OFFLOAD_PROFILE` | 0 | Emit `[OFFLOAD-SAVE-PROF]` / `[OFFLOAD-LOAD-PROF]` records with transfer counts, fast-path evidence, and outer store/retrieve wall time. |

@@ -53,15 +53,22 @@ def every_attention_layer_sparse(text_config) -> bool:
     )
 
 
+# MiniMax-M3.1-Flash's hidden size. M3.1 Pro (7168) is all indexed sparse too,
+# but a different model, which side-stream copies were not run on.
+_M31_FLASH_HIDDEN_SIZE = 6144
+
+
 def dwdp_side_copies_validated(hf_config) -> bool:
     """Whether a DWDP P/D prefill of this model ran with its Mooncake Store
     copies on side streams, which it then takes by default (others opt in with
-    ATOM_STORE_SIDE_STREAM_COPY=1): MiniMax-M3.1 only, a MiniMax-M3 whose every
-    attention layer is an indexed sparse one (run on M3.1-Flash DWDP4)."""
+    ATOM_STORE_SIDE_STREAM_COPY=1): MiniMax-M3.1-Flash only (run on DWDP4), a
+    MiniMax-M3 whose every attention layer is an indexed sparse one, at
+    Flash's hidden size."""
     if not _is_minimax_m3_config(hf_config):
         return False
     text = getattr(hf_config, "text_config", None) or hf_config
-    return every_attention_layer_sparse(text)
+    flash = getattr(text, "hidden_size", None) == _M31_FLASH_HIDDEN_SIZE
+    return flash and every_attention_layer_sparse(text)
 
 
 def _fp4_kv_refusal(config) -> str | None:
