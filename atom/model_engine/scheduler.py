@@ -1965,98 +1965,23 @@ class Scheduler:
     def _estimate_prefill_chunk_cost(self, limits: PrefillLimits) -> float:
         """Cost of the chunk this rank would prefill with its prefill budget
         (`_prefill_limits().tokens`, after reserving mixed decode tokens):
-        resumable partials first, then the head of `waiting`, probing the
-        prefix cache without recording (`can_allocate_memoized`). An estimate
-        -- the real admission may park or skip some of these seqs."""
+        resumable partials first, then the waiting requests admission would
+        take (`_admission_walk`)."""
         token_cap = limits.tokens
         tokens, cost = 0, 0.0
-        if self._partial_prefill_count > 0:
-            for seq in self.running:
-                if not seq.is_partial_prefill:
-                    continue
-                remaining = seq.num_tokens - seq.num_cached_tokens
-                # A continued replay's rows below its `until` ride on top.
-                cap_from = max(seq.num_cached_tokens, seq.replay_until)
-                if 0 < self.long_prefill_token_threshold < seq.num_tokens - cap_from:
-                    remaining = (
-                        self.long_prefill_token_threshold
-                        + cap_from
-                        - seq.num_cached_tokens
-                    )
-                k = min(remaining, token_cap - tokens)
-                if k <= 0:
-                    return cost
-                cost += self._chunk_cost(seq.num_cached_tokens, k)
-                tokens += k
-        # Past a walked blocked head every further waiting entry, admittable
-        # or not, spends the bypass bound, as in Phase 2 (`_spends_bypass`).
-        # Up to the free seats Phase 2 admits into; a walked-past head takes
-        # none.
-        bypass_left = self._prefix_bypass_limit()
-        walked = False
-        seats = self.max_num_seqs - len(self.running)
-        for seq in self.waiting:
-            if tokens >= token_cap or seats <= 0:
-                break
-            if walked and self._spends_bypass(seq):
-                bypass_left -= 1
-                if bypass_left < 0:
-                    break
-            if not self._is_admittable_prefill(seq):
-                continue
-            if walked and (
-                self.block_manager.shared_prefix_pending(seq)
-                or self._head_waits_on_tier_lookup(seq)
-                or self._held_at_admission_gate(seq)
-            ):
-                # Parked by Phase 2; the bound was spent above (as in
-                # `_probe_local_prefill_work`).
-                continue
-            tier_waiter = self._tier_waiter_resume(seq)
-            if tier_waiter is not None:
-                resume, start = tier_waiter
-            else:
-                # Runs on every tick with prefill work, holds included: reuse
-                # the walk across ticks; the answer is the exact probe's.
-                cached_blocks = self.block_manager.can_allocate_memoized(seq)
-                if cached_blocks < 0:
-                    # Phase 2 walks past a head short of KV on a P/D prefill
-                    # server (`_walk_past_blocked_head`) and admits what
-                    # follows, so the estimate counts what follows too.
-                    if not self._blocked_head_skippable(seq, time.monotonic()):
-                        break
-                    walked = True
-                    continue
-                # From where the forward will really start, as admission
-                # budgets it: a replayed hit starts below itself.
-                resume = cached_blocks * self.block_manager.hash_block_size
-                start = self.block_manager.replay_start(seq, resume, hit=True)
-            new_tokens = self._new_prefill_tokens(seq, start, resume)
-            whole = not self.enable_chunked_prefill or self._requires_atomic_prefill(
-                seq
-            )
-            if whole:
-                # It prefills whole or not at all, as admission sizes it.
-                k = self._prefill_chunk_for_budget(
-                    new_tokens,
-                    token_cap - tokens,
-                    tokens,
-                    history_len=start,
-                    kind=ChunkKind.WHOLE,
-                )
-                if k is None or k < new_tokens:
-                    # No part of it runs this step: Phase 2 walks past it on a
-                    # P/D prefill server and stops on it elsewhere.
-                    if self._blocked_head_skippable(seq, time.monotonic()):
-                        walked = True
-                        continue
-                    break
-            else:
-                k = min(new_tokens, token_cap - tokens)
-            seats -= 1
-            if k > 0:
-                cost += self._chunk_cost(start, k)
-                tokens += k
+        for start, chunk in self._partial_prefill_rows(token_cap):
+            cost += self._chunk_cost(start, chunk)
+            tokens += chunk
+        if tokens >= token_cap:
+            return cost
+        walk = self._admission_walk(
+            token_cap,
+            tokens,
+            self.max_num_seqs - len(self.running),
+            stop_when_uncertain=False,
+        )
+        for _seq, start, chunk in walk.admitted:
+            cost += self._chunk_cost(start, chunk)
         return cost
 
     def _balance_prefill_step(self, own: float) -> None:

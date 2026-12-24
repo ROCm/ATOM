@@ -645,6 +645,7 @@ def test_the_probes_and_the_estimate_take_what_phase_2_admits(monkeypatch, trial
     )
     monkeypatch.setattr(sched, "_held_at_admission_gate", lambda seq: seq.id in unready)
     limits = sched._prefill_limits()
+    cost = sched._estimate_prefill_chunk_cost(limits)
     prefillable, pending, fresh, _ = sched._probe_local_prefill_work(
         PrefillLimits(limits.tokens)
     )
@@ -659,6 +660,7 @@ def test_the_probes_and_the_estimate_take_what_phase_2_admits(monkeypatch, trial
             for req_id, n in zip(batch.req_ids, batch.num_scheduled_tokens)
             if req_id in waiting
         ]
+    assert cost == pytest.approx(sum(sched._chunk_cost(0, n) for n in rows))
     assert (pending, fresh) == (sum(rows), len(rows))
     assert head is prefillable is bool(rows)
 
