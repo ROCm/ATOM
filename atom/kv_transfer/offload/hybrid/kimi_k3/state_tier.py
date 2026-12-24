@@ -65,8 +65,10 @@ class StateOffloadTier:
         #      and saves zero HBM.
         # Do not read this as an HBM lever; it is a lane-serialisation switch.
         self._staging_budget = threading.BoundedSemaphore(max(1, int(staging_lanes)))
-        # Seconds the load thread has spent on fences (`_lane_clock`).
+        # The load thread's fence waits (`_lane_clock`), under `_lock`: the
+        # seconds of those over, and when the one in progress began.
         self._fence_waited_s = 0.0
+        self._fence_since: float | None = None
         # Loads submitted and not yet reported by `get_finished`.
         self._loads_unreported: set[str] = set()
         self._lock = threading.Lock()
@@ -173,7 +175,20 @@ class StateOffloadTier:
         """Monotonic time that stands still while the load thread waits on a
         fence: a load's lane wait counts neither its own fence nor those of the
         loads ahead of it."""
-        return monotonic() - self._fence_waited_s
+        with self._lock:
+            now = monotonic() if self._fence_since is None else self._fence_since
+            return now - self._fence_waited_s
+
+    def _wait_forward_fence(self, forward_fence) -> None:
+        """`wait_stream_fence` on the load thread, off the lane clock."""
+        with self._lock:
+            since = self._fence_since = monotonic()
+        try:
+            wait_stream_fence(forward_fence)
+        finally:
+            with self._lock:
+                self._fence_waited_s += monotonic() - since
+                self._fence_since = None
 
     def loads_unreported(self) -> set[str]:
         """The requests whose state load is still to report: not lost."""
@@ -299,9 +314,7 @@ class StateOffloadTier:
         ok = False
         try:
             # Before the lane, so a store is never held behind this wait.
-            fence_at = monotonic()
-            wait_stream_fence(forward_fence)
-            self._fence_waited_s += monotonic() - fence_at
+            self._wait_forward_fence(forward_fence)
             with self._staging_budget:
                 # Measure the wait *after* acquiring the lane, not before. The
                 # semaphore acquire is the lane contention this metric exists to

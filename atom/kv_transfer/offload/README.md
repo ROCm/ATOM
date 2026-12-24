@@ -1094,10 +1094,10 @@ Runs in each TP-rank worker. It does the actual byte movement.
 - **`start_load_kv(metadata)`** — enqueues each load on `_load_executor` and each
   save on `_save_executor`. Dense records one CUDA event per save-bearing step
   on the dispatching stream and hands it to every save of that step; the save
-  thread forwards it through `engine.store(producer_event=...)` so
-  `batched_from_gpu` can order its pack stream after the producing forward
-  without a host sync. A step's loads share an event of their own, which each
-  load thread waits on before it writes (see
+  thread waits for it on the host before it reads KV, and forwards it through
+  `engine.store(producer_event=...)` so `batched_from_gpu` orders its pack
+  stream after the producing forward too. A step's loads share an event of
+  their own, which each load thread waits on before it writes (see
   [Load fence](#load-fence)). DSV4 first issues its source-safe D2D SLOT snapshot
   on the current stream before returning; all subsequent D2H, PAGE transfer,
   encoding, and publication work stays on the executors.
