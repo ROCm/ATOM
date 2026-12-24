@@ -637,6 +637,21 @@ def test_a_full_transfer_over_a_live_hit_waits_for_the_decode_reserve(
     assert (probe.num_cached_blocks, probe.num_new_blocks) == (0, 4)
 
 
+def test_a_receives_lowered_hit_must_fit_beside_what_the_walk_took(build, seq_factory):
+    """Five free blocks. The receive's hit lowered needs four, so it fits after
+    a walk took one block for a request ahead of it, not after it took two."""
+    sched, _, seq, probe = _live_hit_and_full_receive(build, seq_factory, False)
+    bm = sched.block_manager
+    with bm.admission_walk():
+        bm.take_for_walk(seq_factory(list(range(100, 108))))  # two blocks
+        assert not sched._lower_hbm_hit_for_receive(seq, probe)
+        assert (probe.num_cached_blocks, probe.num_new_blocks) == (3, 1)
+    with bm.admission_walk():
+        bm.take_for_walk(seq_factory(list(range(100, 104))))  # one block
+        assert sched._lower_hbm_hit_for_receive(seq, probe)
+        assert (probe.num_cached_blocks, probe.num_new_blocks) == (0, 4)
+
+
 @pytest.mark.parametrize("chunked", [False, True])
 def test_cancel_keeps_credit_until_safe_terminal_and_ignores_duplicate(build, chunked):
     sched, request = build(chunked=chunked)

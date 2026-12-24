@@ -434,3 +434,53 @@ def test_the_prefix_wait_is_asked_past_what_hbm_and_the_tier_hold(
     sched.schedule()
     assert asked == [expected]
     assert seq in sched.waiting
+
+
+# -- a request the probes register and Phase 2 rejects ----------------
+
+
+@pytest.mark.parametrize("held_first", [False, True])
+def test_a_rejected_request_a_probe_registered_with_the_transport_is_withdrawn(
+    monkeypatch, seq_factory, held_first
+):
+    """A chunked P/D prefill request over `max_model_len`, behind one whose
+    decode has not answered. The walk asks the admission gate first, which
+    registers the request with Mooncake; Phase 2 then rejects it. Finishing it
+    ends the wait for its decode, and the worker is told to cancel the
+    transfer, in the same metadata as the registration or after it. On a held
+    tick Phase 2 does not run, so the request stays registered until one that
+    does."""
+    sched = Scheduler(MockConfig(max_model_len=16, num_kvcache_blocks=64))
+    conn = sched.kv_connector = scheduler_connector(monkeypatch, True)
+    delayer = HoldingDelayer(allow=not held_first)
+    sched.set_prefill_delayer(delayer)
+    head = _chunked_prefill(seq_factory, 0, "head")
+    long = seq_factory(
+        list(range(100, 120)),
+        kv_transfer_params={
+            "chunked_transfer": True,
+            "do_remote_decode": True,
+            "transfer_id": "long",
+        },
+    )
+    sched.add(head)
+    sched.add(long)
+    assert not sched._can_admit_head_prefill(sched._unreserved_prefill_limits)
+    assert conn._pending_chunked_admissions == {head.id: "head", long.id: "long"}
+    if held_first:
+        batch, _ = sched.schedule()
+        meta = batch.connector_meta_output
+        assert meta.chunked_admissions == {head.id: "head", long.id: "long"}
+        assert long.id not in meta.reqs_to_save
+        assert list(sched.waiting) == [head, long]
+        assert set(conn._chunked_waiting) == {head.id, long.id}
+        delayer.allow = True
+    batch, _ = sched.schedule()
+    assert list(sched.waiting) == [head]
+    assert long in sched._rejected and long.leave_reason.startswith("unschedulable")
+    assert set(conn._chunked_waiting) == {head.id}
+    assert not conn._pending_chunked_admissions
+    assert batch.connector_meta_output.reqs_to_save[long.id].prefill_aborted
+    sched.schedule()  # nothing registers it again
+    assert set(conn._chunked_waiting) == {head.id}
+    assert not conn._pending_chunked_admissions

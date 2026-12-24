@@ -1916,11 +1916,11 @@ class BlockManager:
         seq: Sequence,
         probe: AdmissionProbe | None = None,
         *,
-        lookahead: bool = True,
+        is_lookahead_now: bool = True,
     ) -> None:
         """Take what `allocate` would for `seq`: its new blocks, the
         cached-free blocks of its hit (once, whoever shares them) and its state
-        slots. `probe`: its fit where the caller lowered its hit. `lookahead`
+        slots. `probe`: its fit where the caller lowered its hit. `is_lookahead_now`
         False: the draft lookahead `can_allocate` charged waits for a later
         allocation (a receive's first decode), so this pass leaves it free."""
         if probe is None:
@@ -1931,7 +1931,7 @@ class BlockManager:
         if probe.num_new_blocks is None:
             return
         num_new_blocks = probe.num_new_blocks
-        if not lookahead:
+        if not is_lookahead_now:
             num_new_blocks -= self.draft_lookahead_blocks(len(seq))
         self._num_walk_blocks += num_new_blocks
         if seq.has_per_req_cache:

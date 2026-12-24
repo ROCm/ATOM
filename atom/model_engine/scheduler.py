@@ -159,7 +159,8 @@ _PARK_COUNTED = AdmissionDecision(AdmissionAction.PARK_COUNTED)
 class AdmissionPass:
     """One pass of admission over `waiting`: Phase 2's, or the walk the
     prefill probes read (`is_walk`, which asks each question that has an
-    effect without it). What
+    effect without it, but for the admission gate and a shared prefix copy:
+    see `Scheduler._admission_decision`). What
     `Scheduler._admission_decision` reads and updates."""
 
     budget: int
@@ -1774,7 +1775,8 @@ class Scheduler:
         order, as `(seq, start, chunk)`, after `num_batched_tokens` of `budget`
         are taken: each request's answer is `_admission_decision`'s, Phase 2's
         own (`AdmissionPass.is_walk`: each question that has an effect is
-        asked without it). The one walk the prefill probes and
+        asked without it, but for the two `_admission_decision` names). The one
+        walk the prefill probes and
         the DP cost estimate read. What an admission ahead takes is taken
         (`BlockManager.admission_walk`: blocks, a shared prefix once, state
         slots), and it is a running request whose prefix the ones behind can
@@ -1822,8 +1824,12 @@ class Scheduler:
                     self.finished_recving_kv_req_ids or self.failed_recving_kv_req_ids
                 )
                 # Asked before the decision's other checks, the admission gate
-                # answers the same, but where a shared prefix copy can park the
-                # request, which charges the heads behind (`_admission_decision`).
+                # gives the same answer, but where a shared prefix copy can park
+                # the request, which charges the heads behind
+                # (`_admission_decision`). Its effect can differ: it registers
+                # a chunked request the decision would reject as unschedulable,
+                # which Phase 2's reject then withdraws (`request_finished` queues
+                # its cancellation).
                 gate_first = (
                     self.kv_connector is not None and not bm.fetches_shared_prefix
                 )
@@ -1877,7 +1883,9 @@ class Scheduler:
                         bm.take_for_walk(
                             seq,
                             decision.hbm_probe,
-                            lookahead=self._lookahead_at_admission(seq),
+                            is_lookahead_now=self._allocates_lookahead_at_admission(
+                                seq
+                            ),
                         )
                     if decision.needs_remote_load:
                         admission.num_parked_remote_kv += 1
@@ -1907,7 +1915,11 @@ class Scheduler:
         (`_admission_walk`) counts it. The walk asks each question that has an
         effect without it (resolving a receive, a pending tier lookup, the
         connector's match, the HBM probe, an in-flight prefix wait, and the
-        blocked head's `walk_past`, whose window it does not start). Charges the lookup bypass bound
+        blocked head's `walk_past`, whose window it does not start). Two keep
+        their effect in the walk too: the connector's admission gate
+        (`admission_ready` can expire a chunked admission, which Phase 2 then
+        rejects) and `shared_prefix_pending` (it starts the copy, as main's
+        prefix walk does). Charges the lookup bypass bound
         (`_spends_bypass`) and records an uncertain answer on `admission`."""
         charged_at_head = admission.has_bypass_charge and self._spends_bypass(seq)
         if charged_at_head:
@@ -5282,7 +5294,7 @@ class Scheduler:
             hit = seq.replay.until if seq.replay is not None else seq.num_cached_tokens
             self.dp_reuse_reports.append((seq.id, int(hit)))
 
-    def _lookahead_at_admission(self, seq: Sequence) -> bool:
+    def _allocates_lookahead_at_admission(self, seq: Sequence) -> bool:
         """Whether admission allocates `seq`'s draft lookahead: not for a P/D
         remote prefill, whose first decode does."""
         return not (seq.kv_transfer_params or {}).get("do_remote_prefill")
@@ -5296,7 +5308,7 @@ class Scheduler:
         pairs this table block for block with the producer's, and nothing
         prefills here; its first decode allocates the lookahead instead.
         """
-        if not self.draft_lookahead or not self._lookahead_at_admission(seq):
+        if not self.draft_lookahead or not self._allocates_lookahead_at_admission(seq):
             return
         self.block_manager.may_append(seq, 0, lookahead=self.draft_lookahead)
 
