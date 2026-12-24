@@ -1625,3 +1625,55 @@ def test_the_probes_free_the_parked_seat_of_a_landed_receive(build, seq_factory)
     batch, _ = sched.schedule()
     assert receive.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
     assert list(batch.req_ids)[: batch.total_seqs_num_prefill] == [local.id]
+
+
+def test_a_receive_whose_media_stayed_on_the_prefill_side_is_admitted(build):
+    """An image request's decode leg receives its KV, so it needs no media: it
+    parks for its load and is not finished as one that would prefill here."""
+    sched, request = build(options={"enabled": False})
+    seq = request()
+    seq.media_on_prefill_instance = True
+    sched.add(seq)
+    sched.schedule()
+    assert seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    assert not sched._rejected
+
+
+def test_the_probes_charge_a_receive_its_parked_seat(build, seq_factory):
+    """With one decode running of two seats, the first receive takes the
+    other: Phase 2 stops at the second, and the probes count no local prefill
+    behind it."""
+    sched, request = build(options={"enabled": False}, max_num_seqs=2)
+    _decode(sched, 1)
+    local = seq_factory(list(range(100, 108)))
+    for seq in (request(), request(), local):
+        sched.add(seq)
+    assert _probe_rows(sched) == (0, 0)
+    sched.schedule()
+    assert local.status == SequenceStatus.WAITING and local in sched.waiting
+
+
+def test_a_failed_receive_is_left_to_admission_by_the_probes(build):
+    """Whether a failed receive's recompute fits only admission can tell: the
+    head probe answers prefillable, so the delayer does not hold the tick that
+    would resolve it."""
+    sched, request = build(options={"enabled": False})
+    seq = request()
+    sched.add(seq)
+    sched.schedule()
+    limits = sched._unreserved_prefill_limits
+    assert not sched._can_admit_head_prefill(limits)  # still in flight
+    sched.failed_recving_kv_req_ids.append(str(seq.id))
+    assert sched._can_admit_head_prefill(limits)
+
+
+def test_a_receive_does_not_wait_for_a_prefix_being_prefilled_here(build):
+    """Its KV comes from the prefill side, so a coalescing server parks it for
+    its load whatever a local prefill is about to cache."""
+    sched, request = build(options={"enabled": False})
+    sched._local_prefill_coalescing = True
+    sched._wait_for_inflight_prefix = lambda seq, cached: True
+    seq = request()
+    sched.add(seq)
+    sched.schedule()
+    assert seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS

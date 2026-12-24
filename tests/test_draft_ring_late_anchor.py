@@ -528,3 +528,32 @@ def test_a_post_forward_store_of_a_held_image_is_shared_not_dropped():
     assert coordinator.take_post_forward_ops() == ()
     assert coordinator.checkpoints_dropped == dropped
     assert h in coordinator._stored_by[id(second)]
+
+
+def test_a_post_forward_store_is_kept_or_counted_dropped(monkeypatch):
+    """A store that begins is counted kept and is the request's own image; one
+    the store has no room for copies nothing and is counted dropped."""
+    bm = _bm(late=256)
+    coordinator = bm.paged_state_checkpoints
+    seq = _admitted_on_a_slot(bm, list(range(100, 300)))
+    kept, dropped = coordinator.checkpoints_kept, coordinator.checkpoints_dropped
+    coordinator.checkpoint_after_forward(seq, 0xA11C)
+    assert len(coordinator.take_post_forward_ops()) == 1
+    assert coordinator._stored_by[id(seq)] == [0xA11C]
+    assert coordinator.checkpoints_kept == kept + 1
+
+    monkeypatch.setattr(coordinator.store, "begin_store", lambda h, slot: None)
+    coordinator.checkpoint_after_forward(seq, 0xA11D)
+    assert coordinator.take_post_forward_ops() == ()
+    assert coordinator._stored_by[id(seq)] == [0xA11C]
+    assert coordinator.checkpoints_kept == kept + 1
+    assert coordinator.checkpoints_dropped == dropped + 1
+
+
+def test_a_batch_with_only_a_post_forward_store_has_state_to_move():
+    """`empty` is what decides whether a batch's state copies are ordered
+    against the joint draft readers: a post-forward store counts."""
+    from atom.model_engine.state_runtime import StateMaintenanceOps
+
+    assert StateMaintenanceOps().empty
+    assert not StateMaintenanceOps(post_forward_stores=("store",)).empty

@@ -254,3 +254,183 @@ def test_the_probes_count_a_request_that_need_not_wait_for_its_lookup(
     assert (seq in sched.running) is detachable
     if detachable:
         assert list(batch[0].num_scheduled_tokens) == [8]
+
+
+# -- media, seats and budget ------------------------------------------
+
+
+def test_a_decode_leg_whose_tier_declines_its_load_is_finished_without_its_media(
+    seq_factory,
+):
+    """A decode leg whose media its prefill kept passes admission on a tier
+    hit. The tier declining the load after `allocate` leaves a local prefill,
+    which would run its image placeholders as text: Phase 2 finishes the
+    request and frees its blocks."""
+    sched = Scheduler(MockConfig(num_kvcache_blocks=16))
+    sched.kv_connector = _TierConnector(match=(8, True))
+    sched.kv_connector.parks = False
+    free = sched.block_manager.pool_occupancy()["free"]
+    seq = seq_factory(list(range(16)), kv_transfer_params={"transfer_id": "x"})
+    seq.media_on_prefill_instance = True
+    sched.add(seq)
+    sched.schedule()
+    assert not sched.waiting and seq not in sched.running
+    assert seq in sched._rejected
+    assert seq.leave_reason == scheduler_mod._NO_MEDIA_REJECTION
+    assert sched.block_manager.pool_occupancy()["free"] == free
+
+
+def test_the_estimate_is_not_prefillable_when_nothing_can_be_admitted(seq_factory):
+    """No partial prefill, and a waiting request the free blocks cannot hold:
+    the estimate answers as the head probe does, not prefillable."""
+    sched = Scheduler(MockConfig(num_kvcache_blocks=10))
+    holder = seq_factory(list(range(32)))
+    assert sched.block_manager.allocate(holder, 0)
+    sched.add(seq_factory(list(range(100, 116))))
+    cost, prefillable, head = _estimate_and_head(sched)
+    assert cost == 0
+    assert prefillable is head is False
+
+
+def test_the_probes_count_no_second_partial_prefill_the_first_leaves_no_room_for(
+    seq_factory,
+):
+    """Two partial prefills with 12 tokens left each, under a 16-token budget:
+    the first leaves 4, under one aligned chunk, so Phase 1 resumes it alone
+    and the probes count its rows alone."""
+    sched = Scheduler(
+        MockConfig(
+            max_num_batched_tokens=16,
+            num_kvcache_blocks=64,
+            enable_chunked_prefill=True,
+        )
+    )
+    for first in (0, 100):
+        seq = seq_factory(list(range(first, first + 32)))
+        assert sched.block_manager.allocate(seq, 0)
+        seq.num_cached_tokens = 20
+        seq.is_partial_prefill = True
+        seq.status = SequenceStatus.RUNNING
+        sched.running.append(seq)
+        sched._partial_prefill_count += 1
+    cost, _prefillable, _head = _estimate_and_head(sched)
+    assert cost == pytest.approx(sched._chunk_cost(20, 12))
+    assert _probe_rows(sched) == (12, 0)
+    batch, _ = sched.schedule()
+    assert list(batch.num_scheduled_tokens) == [12]
+
+
+# -- the tier's lookup, hit and load ----------------------------------
+
+
+def _cached_prefix(sched, seq_factory, tokens):
+    """Leave the first `tokens` tokens of `range(...)` cached and free."""
+    bm = sched.block_manager
+    cached = seq_factory(list(range(tokens)))
+    assert bm.allocate(cached, 0)
+    bm.hash_blocks(cached, cached.num_tokens)
+    bm.deallocate(cached)
+
+
+@pytest.mark.parametrize("declined", [False, True])
+def test_only_a_request_that_may_detach_is_admitted_over_a_pending_lookup(
+    monkeypatch, seq_factory, declined
+):
+    """The tier has not answered yet. An HBM hit admits the request without the
+    answer, and the connector is told (`detach_lookup`); one whose earlier
+    detach was undone (`_decline_lookup_detach`) waits. The probes count the
+    same."""
+    monkeypatch.setattr(
+        scheduler_mod.envs, "OFFLOAD_SKIP_LOOKUP_ON_HBM_HIT", True, raising=False
+    )
+    sched = Scheduler(MockConfig(num_kvcache_blocks=64, enable_prefix_caching=True))
+    conn = sched.kv_connector = _TierConnector(detachable=True)
+    told = []
+    conn.lookup_pending = conn.lookup_would_defer = lambda seq: True
+    conn.detach_lookup = lambda seq, num_hbm_tokens: told.append(seq.id) or True
+    _cached_prefix(sched, seq_factory, 16)
+    seq = seq_factory(list(range(24)))
+    sched.add(seq)
+    if declined:
+        sched._decline_lookup_detach(seq)
+    assert _probe_rows(sched) == ((0, 0) if declined else (8, 1))
+    sched.schedule()
+    assert (seq in sched.running) is not declined
+    assert told == ([] if declined else [seq.id])
+
+
+def test_the_probes_leave_a_declined_detach_to_admission_when_seats_are_full(
+    monkeypatch, seq_factory
+):
+    """Its earlier detach undone, a request takes the ordinary lookup path and
+    may need a parked seat for a load; every one is taken."""
+    monkeypatch.setattr(
+        scheduler_mod.envs, "OFFLOAD_SKIP_LOOKUP_ON_HBM_HIT", True, raising=False
+    )
+    sched = Scheduler(
+        MockConfig(max_num_seqs=1, num_kvcache_blocks=64, enable_prefix_caching=True)
+    )
+    sched.kv_connector = _TierConnector(match=(8, True), detachable=True)
+    _cached_prefix(sched, seq_factory, 16)
+    _parked(sched, seq_factory(list(range(200, 208))))
+    seq = seq_factory(list(range(24)))
+    sched.add(seq)
+    sched._decline_lookup_detach(seq)
+    assert _probe_rows(sched) == (0, 0)
+    sched.schedule()
+    assert seq not in sched.running
+
+
+def test_phase_2_lowers_an_unaligned_hit_so_the_tiers_load_starts_there(seq_factory):
+    """The HBM hit ends 4 tokens into the tier's second 16-token chunk: Phase 2
+    parks the request for a load that starts at the chunk's floor."""
+    sched = Scheduler(
+        MockConfig(
+            num_kvcache_blocks=64, enable_prefix_caching=True, offload_min_load_tokens=8
+        )
+    )
+    conn = sched.kv_connector = _TierConnector(match=(32, True))
+    conn.chunk_size, conn.lowers_hbm_hit_to_chunk = 16, True
+    conn.held_tier_hit = lambda seq: 48
+    _cached_prefix(sched, seq_factory, 20)
+    seq = seq_factory(list(range(64)))
+    sched.add(seq)
+    sched.schedule()
+    assert seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
+    assert seq.num_cached_tokens == 16
+
+
+def test_a_load_covering_the_whole_prompt_resumes_without_a_replay(seq_factory):
+    """The load covers all 16 tokens, so the last block is computed again for
+    its logits. That is where the request resumes: no rows below the resume
+    point, no replay."""
+    sched = Scheduler(MockConfig(num_kvcache_blocks=64))
+    sched.kv_connector = _TierConnector()
+    seq = seq_factory(list(range(16)))
+    assert sched.block_manager.allocate(seq, 0)
+    seq.num_cached_tokens = 16
+    seq.offload_loaded = True
+    sched.waiting.append(seq)
+    batch, _ = sched.schedule()
+    assert list(batch.num_scheduled_tokens) == [4]
+    assert seq.num_cached_tokens == 12
+    assert seq.replay is None
+
+
+@pytest.mark.parametrize("hbm, tier, expected", [(16, 0, 16), (16, 32, 32)])
+def test_the_prefix_wait_is_asked_past_what_hbm_and_the_tier_hold(
+    seq_factory, hbm, tier, expected
+):
+    """A request waits for a running producer's prefix only for what neither
+    HBM nor the tier already gives it."""
+    sched = Scheduler(MockConfig(num_kvcache_blocks=64, enable_prefix_caching=True))
+    _cached_prefix(sched, seq_factory, hbm)
+    sched._local_prefill_coalescing = True
+    asked = []
+    sched._wait_for_inflight_prefix = lambda seq, cached: asked.append(cached) or True
+    seq = seq_factory(list(range(64)))
+    seq.offload_joint.kv_prefix_tokens = tier
+    sched.add(seq)
+    sched.schedule()
+    assert asked == [expected]
+    assert seq in sched.waiting

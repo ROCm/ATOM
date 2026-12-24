@@ -1913,6 +1913,33 @@ def test_probe_walks_past_a_seq_waiting_for_an_inflight_prefix():
     assert consumer.id in sched._inflight_prefix_wait
 
 
+def test_a_request_waits_only_for_a_running_producer_short_of_its_anchor():
+    """The producer's prompt-end checkpoint is worth waiting for while the
+    producer runs and has not reached it."""
+    sched = make_scheduler(
+        ckpt_config(
+            state_checkpoint_interval_tokens=-1,
+            enable_chunked_prefill=True,
+            max_num_batched_tokens=64,
+            max_num_seqs=8,
+            pool_entries={"state": 8},
+            long_prefill_token_threshold=16,
+        )
+    )
+    sched.set_prefill_delayer(_LocalDelayer())
+    producer = stateful_seq(list(range(3, 203)))
+    sched.add(producer)
+    batch, _ = sched.schedule()
+    _step(sched, batch, [])
+    consumer = stateful_seq(list(range(3, 203)) + list(range(900, 908)))
+    assert sched._waits_for_inflight_prefix(consumer, 0)
+    producer.status = SequenceStatus.FINISHED
+    assert not sched._waits_for_inflight_prefix(consumer, 0)
+    producer.status = SequenceStatus.RUNNING
+    producer.num_cached_tokens = producer.checkpoint_end_pos
+    assert not sched._waits_for_inflight_prefix(consumer, 0)
+
+
 class _RampDelayer(PrefillDelayer):
     """A cross-DP delayer in its initial ramp that records what the scheduler
     reports each tick and holds prefill: a PrefillDelayer whose __init__ is

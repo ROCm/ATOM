@@ -1171,3 +1171,13 @@ def test_the_probes_ask_checkpoint_room_after_the_admissions_ahead(
         Sequence([*prefix, *range(900, 900 + 2 * BLOCK)], BLOCK, has_per_req_cache=True)
     )
     assert _probes_match_phase_2(sched)
+
+
+def test_past_its_window_the_probe_stops_at_the_short_request(monkeypatch):
+    sched, big, _small = _setup(monkeypatch, on=True, max_s=5.0)
+    limits = sched._prefill_limits()
+    assert sched._can_admit_head_prefill(limits)
+    assert sched.blocked_head_walk.walk_past(big.id, 100.0)
+    monkeypatch.setattr(scheduler_mod.time, "monotonic", lambda: 200.0)
+    assert not sched._can_admit_head_prefill(limits)
+    assert _scheduled_ids(sched) == set()
