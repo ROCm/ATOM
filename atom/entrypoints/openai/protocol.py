@@ -309,7 +309,8 @@ def _normalize_tool_call_arguments(tool_calls: Any) -> Any:
             if isinstance(fn.get("arguments"), str):
                 raw = fn["arguments"]
                 try:
-                    fn["arguments"] = json.loads(raw)
+                    # A call without arguments may come back as "".
+                    fn["arguments"] = json.loads(raw) if raw.strip() else {}
                 except (ValueError, TypeError):
                     try:
                         fn["arguments"] = json.loads(_fix_invalid_json_escapes(raw))
