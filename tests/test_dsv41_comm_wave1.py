@@ -234,6 +234,7 @@ def _shm_gloo_worker(rank: int, world_size: int, port: int, stats_file: str, out
     os.environ["ATOM_SHM_DP_COLLECTIVES"] = "1"
     os.environ["ATOM_DP_SYNC_VERIFY"] = "16"
     os.environ["ATOM_SHM_DP_STATS_FILE"] = stats_file
+    os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
 
     store = dist.TCPStore("127.0.0.1", port, world_size, is_master=(rank == 0))
     dist.init_process_group(
@@ -352,6 +353,7 @@ def _stateless_shm_worker(rank: int, world_size: int, port: int, out_q):
     )
 
     os.environ["ATOM_SHM_DP_COLLECTIVES"] = "1"
+    os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
     pg = stateless_init_torch_distributed_process_group(
         "127.0.0.1", port, rank, world_size, "gloo"
     )

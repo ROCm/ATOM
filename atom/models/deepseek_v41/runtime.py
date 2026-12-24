@@ -21,7 +21,6 @@ from atom.utils.forward_context import get_forward_context
 from atom.utils.region_graph import eager_region, token_graph
 
 from .attention import dsv41_opt_master_enabled
-
 from .bounded_replay import (
     carry_selections,
     check_replay_taps,
@@ -88,10 +87,18 @@ def v41_begin_forward(hidden: torch.Tensor) -> None:
     from atom.utils.region_graph import reset_unjoined_side_streams
 
     reset_unjoined_side_streams()
-    if reset_moe_pre_mono_step is not None:
-        reset_moe_pre_mono_step(hidden.device)
-    if reset_attn_mono_step is not None:
-        reset_attn_mono_step(hidden.device)
+    _plugin_fn = globals().get("is_plugin_mode")
+    _opt_fn = globals().get("dsv41_opt_master_enabled")
+    if (
+        not (_plugin_fn() if callable(_plugin_fn) else True)
+        and (_opt_fn() if callable(_opt_fn) else False)
+    ):
+        _reset_moe = globals().get("reset_moe_pre_mono_step")
+        _reset_attn = globals().get("reset_attn_mono_step")
+        if _reset_moe is not None:
+            _reset_moe(hidden.device)
+        if _reset_attn is not None:
+            _reset_attn(hidden.device)
     context = get_forward_context()
     metadata = context.attn_metadata
     metadata.step.begin_forward()
@@ -119,11 +126,20 @@ def v41_end_forward(hidden: torch.Tensor) -> None:
     """Closes what `v41_begin_forward` opened."""
     from atom.utils.region_graph import drain_unjoined_side_streams
 
-    drain_unjoined_side_streams(torch.cuda.current_stream(hidden.device))
-    if end_moe_pre_mono_step is not None:
-        end_moe_pre_mono_step(hidden.device)
-    if end_attn_mono_step is not None:
-        end_attn_mono_step(hidden.device)
+    if hidden.is_cuda:
+        drain_unjoined_side_streams(torch.cuda.current_stream(hidden.device))
+    _plugin_fn = globals().get("is_plugin_mode")
+    _opt_fn = globals().get("dsv41_opt_master_enabled")
+    if (
+        not (_plugin_fn() if callable(_plugin_fn) else True)
+        and (_opt_fn() if callable(_opt_fn) else False)
+    ):
+        _end_moe = globals().get("end_moe_pre_mono_step")
+        _end_attn = globals().get("end_attn_mono_step")
+        if _end_moe is not None:
+            _end_moe(hidden.device)
+        if _end_attn is not None:
+            _end_attn(hidden.device)
     metadata = get_forward_context().attn_metadata
     if not metadata.step.requests:
         hidden.zero_()
@@ -223,18 +239,19 @@ class RuntimeBlock(Block):
         return v41_engram(residual, self.layer_name)
 
     def ffn_forward(self, output, residual, pre, post, comb):
+        opt_allowed = (
+            not is_plugin_mode()
+            and dsv41_opt_master_enabled()
+            and not getattr(self, "_is_non_gfx1250", False)
+        )
         if (
             not torch.compiler.is_compiling()
+            and opt_allowed
             and getattr(self, "_fuse_combine_ep_mode", 0) in (1, 2)
             and os.environ.get("ATOM_COMBINE_MHC_EPILOGUE", "1") == "1"
         ):
             return self._ffn_forward_fused_epilogue(output, residual, pre, post, comb)
-        if (
-            is_plugin_mode()
-            or not dsv41_opt_master_enabled()
-            or os.environ.get("ATOM_DSV41_MOE_PRE_MONO", "1") != "1"
-            or getattr(self, "_is_non_gfx1250", False)
-        ):
+        if not opt_allowed or os.environ.get("ATOM_DSV41_MOE_PRE_MONO", "1") != "1":
             return super().ffn_forward(output, residual, pre, post, comb)
         new_residual, next_pre, ffn_out, post_out, comb_out = v41_ffn(
             output, residual, pre, post, comb, self.layer_name

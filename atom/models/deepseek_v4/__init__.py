@@ -2957,6 +2957,22 @@ class Expert(nn.Module):
         in its epilogue on gfx1250 when AITER provides `gate_up_silu_mxfp8_32`.
         Probed dynamically via `try`/`getattr` so upstream AITER builds without
         `gate_up_silu_mxfp8_32` fall back cleanly to `Expert.forward`."""
+        from atom.plugin.prepare import is_plugin_mode
+
+        if is_plugin_mode() or (
+            os.environ.get("ATOM_DSV41_OPT") or "1"
+        ).strip().lower() in ("0", "false", "no", "off"):
+            return False
+        try:
+            _hf_cfg = getattr(get_current_atom_config(), "hf_config", None)
+        except Exception:
+            _hf_cfg = None
+        if (
+            _hf_cfg is not None
+            and (getattr(_hf_cfg, "architectures", None) or [""])[0]
+            != "DeepseekV41ForCausalLM"
+        ):
+            return False
         gate_up = self.gate_up_proj
         if not (
             get_gfx_runtime() == "gfx1250"

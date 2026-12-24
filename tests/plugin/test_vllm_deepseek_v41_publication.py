@@ -477,6 +477,8 @@ def test_outside_staging_is_not_repeated_by_forward_boundaries(builder, monkeypa
         "torch": torch,
         "EngramStagedRows": EngramStagedRows,
         "get_forward_context": lambda: SimpleNamespace(attn_metadata=prepared.metadata),
+        "is_plugin_mode": lambda: True,
+        "dsv41_opt_master_enabled": lambda: False,
     }
     exec(  # noqa: S102 - execute only AST nodes from this repository's source.
         compile(ast.Module(body=functions, type_ignores=[]), str(source), "exec"),

@@ -378,6 +378,10 @@ def _int_or_default(raw: str | None, default: int) -> int:
         return default
 
 
+def _unset_or_eq1(raw: str | None) -> bool:
+    return raw is None or raw == "1"
+
+
 def dsv41_gfx1250_default_env(
     *,
     model: str | None = None,
@@ -404,9 +408,10 @@ def dsv41_gfx1250_default_env(
     Returns ``{}`` on non-``gfx1250`` targets, non-DeepSeek-V4.1 models, or when
     ``ATOM_DSV41_OPT=0``. Individual variables already present in ``environ``
     are never overwritten so explicit ``VAR=0`` escape hatches always win.
+    ``max_num_seqs`` is accepted for caller signature compatibility.
     """
     env_view = os.environ if environ is None else environ
-    del max_num_seqs
+    _ = max_num_seqs
     if not _env_flag_on(env_view.get("ATOM_DSV41_OPT"), default=True):
         return {}
 
@@ -510,8 +515,8 @@ def dsv41_gfx1250_default_env(
             and "ATOM_MONO_ENABLE" not in env_view
             and tp4_mode != "pr4622"
             and attn_mode != "off"
-            and _env_flag_on(env_view.get("ATOM_C16_COMPACT"), default=True)
-            and _env_flag_on(env_view.get("AITER_C16_PHASE2"), default=True)
+            and _unset_or_eq1(env_view.get("ATOM_C16_COMPACT"))
+            and _unset_or_eq1(env_view.get("AITER_C16_PHASE2"))
         ):
             # Match the validated TP4 FP4-KV recipe: HSA_ENABLE_SCRATCH_ASYNC_RECLAIM=1
             # requires keeping HSA_USE_SVM, HIP_FORCE_DEV_KERNARG, and DEP4's

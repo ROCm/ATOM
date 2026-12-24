@@ -1483,7 +1483,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_C16_COMPACT": lambda: _flag_env("ATOM_C16_COMPACT", "0"),
     # Global master switch for DeepSeek-V4.1 gfx1250 out-of-the-box optimization
     # defaults at engine entrypoints (1 = on, 0 = off).
-    "ATOM_DSV41_OPT": lambda: _flag_env("ATOM_DSV41_OPT", "1"),
+    "ATOM_DSV41_OPT": lambda: (
+        (os.getenv("ATOM_DSV41_OPT") or "1").strip().lower()
+        not in ("0", "false", "no", "off")
+    ),
     # Pure-DP LM head strategy (only active when the model TP group is size 1 and
     # the DP group is size > 1, i.e. pure DP attention on decode; every other
     # case — TP>1, DP off, prefill, ragged/draft rows, or a unified decode above

@@ -406,3 +406,145 @@ def test_moe_iod_relayout_gated_on_dsv41_and_disabled_for_preload_or_rapidserve(
         assert run_case(
             arch="DeepseekV41ForCausalLM", preload="off", rapidserve=True
         ) == [False, False]
+        with scoped_env(ATOM_DSV41_OPT="0"):
+            assert run_case(
+                arch="DeepseekV41ForCausalLM", preload="off", rapidserve=False
+            ) == [False, False]
+        monkeypatch.setattr("atom.plugin.prepare.is_plugin_mode", lambda: True)
+        assert run_case(
+            arch="DeepseekV41ForCausalLM", preload="off", rapidserve=False
+        ) == [False, False]
+
+
+def test_tp4_c16_gate_requires_unset_or_literal_one(tmp_path):
+    model_dir = _write_hf_config(tmp_path)
+    for bad_val in ("", "0", "true", "2"):
+        for key in ("ATOM_C16_COMPACT", "AITER_C16_PHASE2"):
+            env_out = dsv41_gfx1250_default_env(
+                model=model_dir,
+                gfx_arch="gfx1250",
+                tp_size=4,
+                pp_size=1,
+                kv_cache_dtype="fp4",
+                environ={key: bad_val},
+            )
+            assert "ATOM_MONO_ENABLE" not in env_out
+
+    for good_env in ({}, {"ATOM_C16_COMPACT": "1", "AITER_C16_PHASE2": "1"}):
+        env_ok = dsv41_gfx1250_default_env(
+            model=model_dir,
+            gfx_arch="gfx1250",
+            tp_size=4,
+            pp_size=1,
+            kv_cache_dtype="fp4",
+            environ=good_env,
+        )
+        assert env_ok.get("ATOM_MONO_ENABLE") == "0"
+
+
+def test_opt_master_plugin_and_arch_gates_across_epilogue_postw4_and_draft_rtk(
+    monkeypatch,
+):
+    from aiter_stub import atom_without_aiter, importable
+
+    ctx = atom_without_aiter() if not importable("aiter") else scoped_env()
+    with ctx:
+        import torch
+
+        from atom.models.deepseek_v41 import attention as attn_mod
+        from atom.models.deepseek_v41 import dspark as dspark_mod
+        from atom.models.deepseek_v41 import model as model_mod
+        from atom.models.deepseek_v41 import moe as v41_moe_mod
+        from atom.models.deepseek_v41 import runtime as rt_mod
+        from atom.utils import envs
+
+        with scoped_env(ATOM_DSV41_OPT=""):
+            assert attn_mod.dsv41_opt_master_enabled() is True
+            assert envs.ATOM_DSV41_OPT is True
+        with scoped_env(ATOM_DSV41_OPT="0"):
+            assert attn_mod.dsv41_opt_master_enabled() is False
+            assert envs.ATOM_DSV41_OPT is False
+
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+        monkeypatch.setattr(
+            torch.cuda,
+            "get_device_properties",
+            lambda _d: SimpleNamespace(gcnArchName="gfx950:sramecc+:xnack-"),
+        )
+        assert attn_mod.dsv41_gfx1250_opt_active() is False
+        assert dspark_mod.DeepseekV41DSpark._post_w4_active() is False
+
+        monkeypatch.setattr(
+            torch.cuda,
+            "get_device_properties",
+            lambda _d: SimpleNamespace(gcnArchName="gfx1250:sramecc+:xnack-"),
+        )
+        assert attn_mod.dsv41_gfx1250_opt_active() is True
+        assert dspark_mod.DeepseekV41DSpark._post_w4_active() is True
+
+        with scoped_env(ATOM_DSV41_OPT="0"):
+            assert attn_mod.dsv41_gfx1250_opt_active() is False
+            assert dspark_mod.DeepseekV41DSpark._post_w4_active() is False
+
+        monkeypatch.setattr(attn_mod, "is_plugin_mode", lambda: True)
+        assert attn_mod.dsv41_gfx1250_opt_active() is False
+        assert dspark_mod.DeepseekV41DSpark._post_w4_active() is False
+        monkeypatch.setattr(attn_mod, "is_plugin_mode", lambda: False)
+
+        # Block._can_arm_combine_epilogue honors OPT=0, plugin mode, and non-gfx1250
+        monkeypatch.setattr(model_mod, "arm_combine_mhc_epilogue", lambda *a, **k: None)
+        monkeypatch.setattr(model_mod, "mhc_post_supported", lambda *a, **k: True)
+        fake_blk = object.__new__(model_mod.Block)
+        fake_blk.ffn = SimpleNamespace(tp_size=1)
+        x = SimpleNamespace(is_contiguous=lambda: True)
+        res = SimpleNamespace(
+            device=0,
+            is_cuda=True,
+            is_contiguous=lambda: True,
+            shape=(4, 4, 5120),
+            dtype=torch.bfloat16,
+        )
+        assert fake_blk._can_arm_combine_epilogue(x, res, 1) is True
+        with scoped_env(ATOM_DSV41_OPT="0"):
+            assert fake_blk._can_arm_combine_epilogue(x, res, 1) is False
+        monkeypatch.setattr(attn_mod, "is_plugin_mode", lambda: True)
+        assert fake_blk._can_arm_combine_epilogue(x, res, 1) is False
+        monkeypatch.setattr(attn_mod, "is_plugin_mode", lambda: False)
+
+        # RuntimeBlock.ffn_forward bypasses _ffn_forward_fused_epilogue on plugin or OPT=0
+        called = []
+        monkeypatch.setattr(
+            model_mod.Block,
+            "ffn_forward",
+            lambda self, *args: called.append("super") or "super_ret",
+        )
+        rt_blk = object.__new__(rt_mod.RuntimeBlock)
+        rt_blk._fuse_combine_ep_mode = 1
+        rt_blk._is_non_gfx1250 = False
+        rt_blk._ffn_forward_fused_epilogue = (
+            lambda *args: called.append("ep") or "ep_ret"
+        )
+        with scoped_env(ATOM_DSV41_OPT="0"):
+            assert rt_blk.ffn_forward(1, 2, 3, 4, 5) == "super_ret"
+        monkeypatch.setattr(rt_mod, "is_plugin_mode", lambda: True)
+        assert rt_blk.ffn_forward(1, 2, 3, 4, 5) == "super_ret"
+        monkeypatch.setattr(rt_mod, "is_plugin_mode", lambda: False)
+
+        # _draft_rtk_eligible_for rejects plugin mode even when all other checks pass
+        monkeypatch.setattr(v41_moe_mod, "try_dspark_rtk_gfx1250", lambda **k: None)
+        monkeypatch.setattr(v41_moe_mod, "_text_only_step", lambda: True)
+        monkeypatch.setattr(
+            v41_moe_mod,
+            "get_forward_context",
+            lambda: SimpleNamespace(context=SimpleNamespace(is_prefill=False)),
+        )
+        fake_layer = SimpleNamespace(
+            _is_draft_layer=True,
+            gate=SimpleNamespace(weight=torch.empty((128, 5120))),
+            experts=SimpleNamespace(_shared_in_expert=None, balance_router_logits=None),
+            _c16=False,
+            _use_comm_fused_dispatch=False,
+        )
+        monkeypatch.setattr(v41_moe_mod, "is_plugin_mode", lambda: True)
+        assert v41_moe_mod._draft_rtk_eligible_for(fake_layer, 8) is False

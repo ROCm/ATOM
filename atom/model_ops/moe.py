@@ -2330,6 +2330,14 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         # un-relayouted GUGU shuffled buffers directly.
         import os as _os
 
+        from atom.plugin.prepare import is_plugin_mode as _is_plugin_mode
+
+        _opt_on = (_os.getenv("ATOM_DSV41_OPT") or "1").strip().lower() not in (
+            "0",
+            "false",
+            "no",
+            "off",
+        )
         _mono_env = _os.getenv("ATOM_MONO_ENABLE", "1").strip().lower() in (
             "1",
             "true",
@@ -2354,6 +2362,8 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         )
         allow_iod_relayout = (
             self.is_gfx1250
+            and _opt_on
+            and not _is_plugin_mode()
             and (
                 _hf_cfg is None
                 or (getattr(_hf_cfg, "architectures", None) or [""])[0]

@@ -70,6 +70,7 @@ from atom.models.deepseek_v41.attention import (
     dsv41_opt_master_enabled,
 )
 from atom.models.deepseek_v41.config import FP4PTPC_RECIPE
+from atom.plugin.prepare import is_plugin_mode
 from atom.utils.forward_context import get_forward_context, pass_scheduled_tokens_gpu
 
 
@@ -146,7 +147,8 @@ def _draft_rtk_eligible_for(layer, rows: int | None = None) -> bool:
     gate = getattr(layer, "gate", None)
     gate_w = getattr(gate, "weight", None)
     if not (
-        dsv41_opt_master_enabled()
+        not is_plugin_mode()
+        and dsv41_opt_master_enabled()
         and getattr(layer, "_is_draft_layer", False)
         and try_dspark_rtk_gfx1250 is not None
         and os.environ.get("ATOM_DSPARK_RTK_FUSED", "1") == "1"

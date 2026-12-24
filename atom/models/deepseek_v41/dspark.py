@@ -76,7 +76,7 @@ from atom.mono.runtime.consensus import MonoUnsupported
 from atom.spec_decode.drafter import AuxCaptureSpec
 from atom.utils import envs
 
-from .attention import Attention
+from .attention import Attention, dsv41_gfx1250_opt_active
 from .config import FP4PTPC_RECIPE, build_attention_topology
 from .layers import (
     converted_linear_spec,
@@ -367,17 +367,13 @@ class DeepseekV41DSpark(DSparkDraftModel):
             )
             for i, spec in enumerate(topology)
         )
-        if len(self.mtp) > 0:
+        if len(self.mtp) > 0 and dsv41_gfx1250_opt_active():
             self.mtp[-1]._fuse_combine_ep_mode = 2
         self._tap_fp8_buf: torch.Tensor | None = None
         self._tap_scale_buf: torch.Tensor | None = None
         self._tap_fp8_captured: list[set[tuple[int, int]]] = []
         self._tap_fp8_eager: list[tuple[int, int] | None] = []
-        if (
-            get_post_w4_ext is not None
-            and torch.cuda.is_available()
-            and os.environ.get("ATOM_DSV41_POST_W4", "1") == "1"
-        ):
+        if get_post_w4_ext is not None and self._post_w4_active():
             get_post_w4_ext(allow_compile=True)
         capacity = max_length or getattr(
             config, "max_model_len", args.max_position_embeddings
@@ -387,6 +383,12 @@ class DeepseekV41DSpark(DSparkDraftModel):
         )
         self.embed = self.head = None
         self._unbind_embedding()
+
+    @staticmethod
+    def _post_w4_active(dev=None) -> bool:
+        return os.environ.get(
+            "ATOM_DSV41_POST_W4", "1"
+        ) == "1" and dsv41_gfx1250_opt_active(dev)
 
     @property
     def model(self):
@@ -577,13 +579,16 @@ class DeepseekV41DSpark(DSparkDraftModel):
             len(tap_ids) == 3
             and hidden_size == 5120
             and try_mhc_post_reduce_mxfp8_tap is not None
-            and torch.cuda.is_available()
-            and os.environ.get("ATOM_DSV41_POST_W4", "1") == "1"
+            and self._post_w4_active()
             and not self.mtp[0].main_proj.runs_bf16
         ):
             try:
                 dev = next(self.parameters()).device
-                if dev.type == "cuda" and self._tap_fp8_buf is None:
+                if (
+                    dev.type == "cuda"
+                    and self._post_w4_active(dev)
+                    and self._tap_fp8_buf is None
+                ):
                     self._tap_fp8_buf = torch.empty(
                         (2048, 3 * hidden_size), dtype=FP8_DTYPE, device=dev
                     )
@@ -601,7 +606,7 @@ class DeepseekV41DSpark(DSparkDraftModel):
                 and len(tap_ids) == 3
                 and hidden_size == 5120
                 and try_mhc_post_reduce_mxfp8_tap is not None
-                and os.environ.get("ATOM_DSV41_POST_W4", "1") == "1"
+                and self._post_w4_active(inputs[0].residual.device)
                 and not self.mtp[0].main_proj.runs_bf16
             ):
                 from atom.utils.forward_context import get_forward_context
@@ -694,7 +699,7 @@ class DeepseekV41DSpark(DSparkDraftModel):
             and self._tap_scale_buf is not None
             and len(taps) == 3
             and len(self._tap_fp8_captured) == 3
-            and os.environ.get("ATOM_DSV41_POST_W4", "1") == "1"
+            and self._post_w4_active(taps[0].device)
         ):
             from atom.utils.forward_context import get_forward_context
 
@@ -773,7 +778,7 @@ class DeepseekV41DSpark(DSparkDraftModel):
             try_rmsnorm_mxfp8_bf16(proj_hidden, norm_op.weight, norm_op.eps)
             if (
                 try_rmsnorm_mxfp8_bf16 is not None
-                and os.environ.get("ATOM_DSV41_POST_W4", "1") == "1"
+                and self._post_w4_active(proj_hidden.device)
                 and os.environ.get("ATOM_USE_MODEL_SENSITIVE_RMSNORM", "0") != "1"
                 and type(norm_op).__name__ == "RMSNorm"
                 and getattr(norm_op, "variance_size_override", None) is None

@@ -153,11 +153,29 @@ def _tr_hybrid_configured(ctx=None) -> bool:
 
 
 def dsv41_opt_master_enabled() -> bool:
-    return os.environ.get("ATOM_DSV41_OPT", "1").strip().lower() not in (
+    return (os.environ.get("ATOM_DSV41_OPT") or "1").strip().lower() not in (
         "0",
         "false",
         "no",
         "off",
+    )
+
+
+def is_gfx1250_device(dev=None) -> bool:
+    if not torch.cuda.is_available():
+        return False
+    try:
+        idx = torch.cuda.current_device() if dev is None else dev
+        return (
+            torch.cuda.get_device_properties(idx).gcnArchName.split(":")[0] == "gfx1250"
+        )
+    except Exception:
+        return False
+
+
+def dsv41_gfx1250_opt_active(dev=None) -> bool:
+    return (
+        not is_plugin_mode() and dsv41_opt_master_enabled() and is_gfx1250_device(dev)
     )
 
 

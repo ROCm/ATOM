@@ -5487,32 +5487,71 @@ class ModelRunner:
         )[0] == "DeepseekV41ForCausalLM" and not getattr(
             self.model, "_c16_decode", False
         ):
-            spec_toks = (
-                int(
-                    getattr(self.config.speculative_config, "num_speculative_tokens", 0)
-                    or 0
+            import os as _os
+
+            from atom.plugin.prepare import is_plugin_mode as _is_plugin_mode
+
+            _opt_on = (
+                _os.environ.get("ATOM_DSV41_OPT") or "1"
+            ).strip().lower() not in (
+                "0",
+                "false",
+                "no",
+                "off",
+            )
+            _mono_env_on = _os.environ.get("ATOM_MONO_ENABLE", "1").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+                "on",
+            )
+            _pr4622_tp_mono = (
+                _mono_env_on
+                and not getattr(self.config, "enable_expert_parallel", False)
+                and getattr(self.config, "dp_logical_size", 1) in (0, 1)
+                and getattr(self.config, "tensor_parallel_size", 1) in (4, 8)
+            )
+            _is_avail = getattr(torch.cuda, "is_available", None)
+            _get_props = getattr(torch.cuda, "get_device_properties", None)
+            _gcn = (
+                getattr(_get_props(self.device), "gcnArchName", "")
+                if callable(_is_avail) and _is_avail() and callable(_get_props)
+                else ""
+            )
+            _arch_ok = isinstance(_gcn, str) and _gcn.split(":")[0] == "gfx1250"
+            if _opt_on and not _is_plugin_mode() and _arch_ok and not _pr4622_tp_mono:
+                spec_toks = (
+                    int(
+                        getattr(
+                            self.config.speculative_config, "num_speculative_tokens", 0
+                        )
+                        or 0
+                    )
+                    if getattr(self.config, "speculative_config", None) is not None
+                    else 0
                 )
-                if getattr(self.config, "speculative_config", None) is not None
-                else 0
-            )
-            max_rows = int(getattr(self.config, "max_num_seqs", 128) or 128) * max(
-                1, spec_toks + 1
-            )
-            try:
-                from aiter.ops.dsv41_moe_pre_mono import prepare_moe_pre_mono
-            except ImportError:
-                prepare_moe_pre_mono = None
-            if prepare_moe_pre_mono is not None:
-                prepare_moe_pre_mono(self.device, max_rows=max_rows)
-            if not tr_hybrid:
-                try:
-                    from aiter.ops.dsv41_attn_mono import prepare_attn_mono
-                except ModuleNotFoundError as _attn_mono_exc:
-                    if _attn_mono_exc.name != "aiter.ops.dsv41_attn_mono":
-                        raise
-                    prepare_attn_mono = None
-                if prepare_attn_mono is not None:
-                    prepare_attn_mono(self.device, max_rows=max_rows)
+                max_rows = int(getattr(self.config, "max_num_seqs", 128) or 128) * max(
+                    1, spec_toks + 1
+                )
+                if _os.environ.get("ATOM_DSV41_MOE_PRE_MONO", "1") == "1":
+                    try:
+                        from aiter.ops.dsv41_moe_pre_mono import prepare_moe_pre_mono
+                    except ImportError:
+                        prepare_moe_pre_mono = None
+                    if prepare_moe_pre_mono is not None:
+                        prepare_moe_pre_mono(self.device, max_rows=max_rows)
+                if not tr_hybrid and (
+                    _os.environ.get("ATOM_DSV41_ATTN_MONO", "1") == "1"
+                    or _os.environ.get("ATOM_DSV41_ATTN_SANDWICH_IOD", "1") == "1"
+                ):
+                    try:
+                        from aiter.ops.dsv41_attn_mono import prepare_attn_mono
+                    except ModuleNotFoundError as _attn_mono_exc:
+                        if _attn_mono_exc.name != "aiter.ops.dsv41_attn_mono":
+                            raise
+                        prepare_attn_mono = None
+                    if prepare_attn_mono is not None:
+                        prepare_attn_mono(self.device, max_rows=max_rows)
         self.tbo_decode_graphs = self.config.enable_tbo_decode and not tr_hybrid
         if self.config.enable_tbo_decode and tr_hybrid and self.rank == 0:
             logger.warning(

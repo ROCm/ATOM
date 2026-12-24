@@ -55,7 +55,11 @@ except ImportError:
     arm_combine_mhc_epilogue = None
     clear_combine_mhc_epilogue = None
 
-from .attention import Attention, dsv41_opt_master_enabled
+from .attention import (
+    Attention,
+    dsv41_gfx1250_opt_active,
+    dsv41_opt_master_enabled,
+)
 from .config import build_attention_topology
 from .layers import converted_linear_config, converted_linear_spec
 from .moe import MoE
@@ -315,6 +319,10 @@ class Block(nn.Module):
     ) -> bool:
         if arm_combine_mhc_epilogue is None:
             return False
+        if not dsv41_gfx1250_opt_active(residual.device):
+            return False
+        if os.environ.get("ATOM_COMBINE_MHC_EPILOGUE", "1") != "1":
+            return False
         if getattr(self.ffn, "tp_size", 1) != 1:
             return False
         if ep_mode == 1 and os.environ.get("ATOM_DSV41_MONO", "0") == "1":
@@ -473,6 +481,7 @@ class Block(nn.Module):
             not torch.compiler.is_compiling()
             and getattr(self, "_fuse_combine_ep_mode", 0) in (1, 2)
             and os.environ.get("ATOM_COMBINE_MHC_EPILOGUE", "1") == "1"
+            and dsv41_gfx1250_opt_active(residual.device)
         ):
             return self._ffn_forward_fused_epilogue(output, residual, pre, post, comb)
         if (
@@ -585,11 +594,15 @@ class DeepseekV41ForCausalLM(nn.Module):
             )
             for spec in self.topology
         )
-        for idx in range(len(self.layers)):
-            if idx + 1 < len(self.layers) and self.layers[idx + 1].engram is not None:
-                self.layers[idx]._fuse_combine_ep_mode = 1
-        if len(self.layers) > 0:
-            self.layers[-1]._fuse_combine_ep_mode = 2
+        if not is_plugin_mode() and dsv41_opt_master_enabled():
+            for idx in range(len(self.layers)):
+                if (
+                    idx + 1 < len(self.layers)
+                    and self.layers[idx + 1].engram is not None
+                ):
+                    self.layers[idx]._fuse_combine_ep_mode = 1
+            if len(self.layers) > 0:
+                self.layers[-1]._fuse_combine_ep_mode = 2
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.head = ParallelHead(config.vocab_size, config.hidden_size)
         self.window_rope = RotaryEmbedding(
