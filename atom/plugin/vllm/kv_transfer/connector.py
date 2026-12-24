@@ -51,7 +51,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 
 from atom.kv_transfer.disaggregation.types import ConnectorCompletion, req_id_of
-from atom.kv_transfer.offload._offload_common import offload_save_abandon_timeout_s
+from atom.kv_transfer.offload._offload_common import (
+    offload_save_abandon_timeout_s,
+    record_load_fence,
+)
 from atom.kv_transfer.offload.config import select_offload_layout
 from atom.plugin.vllm.kv_transfer.kda_ride import (
     KdaRidePlanner,
@@ -496,7 +499,8 @@ class AtomLMCacheOffloadConnector(KVConnectorBase_V1, SupportsHMA):
                     DenseOffloadConnector,
                 )
 
-                # Its KV loads keep the dense connector's fence. vLLM (read at
+                # Its KV loads keep the dense connector's fence, and the KDA
+                # loads have theirs (`_dispatch_kda_loads`). vLLM (read at
                 # 0.31.0) holds a freed request's blocks past the steps in
                 # flight only when its own `kv_role` consumes KV. Under a
                 # MultiConnector with the outer role `kv_producer` it does not,
@@ -1218,19 +1222,20 @@ class AtomLMCacheOffloadConnector(KVConnectorBase_V1, SupportsHMA):
         """Issue this step's recurrent loads. Stores are flushed later.
 
         Loads are on the TTFT path. The request that owns their blocks now is
-        parked; a forward of the previous owner is held off by vLLM, and only
-        when its top-level `kv_role` consumes KV (offload README, "Load
-        fence"). Stores read what this forward is updating:
-        the page they read is written by this step's forward and, with
-        speculative decoding, by ``postprocess_mamba`` after ``get_finished``.
-        ``wait_for_save`` is the hook that runs after both.
+        parked, but the previous owner may still have a forward running that
+        writes them, so each waits on one event recorded here before it writes.
+        Stores are the opposite: the page they read is written by this step's
+        forward and, with speculative decoding, by ``postprocess_mamba`` after
+        ``get_finished``. ``wait_for_save`` is the hook that runs after both.
         """
         tier = self._kda_tier
-        if tier is None:
+        loads = getattr(metadata, "kda_loads", None)
+        if tier is None or not loads:
             return
-        for load in getattr(metadata, "kda_loads", None) or ():
+        load_fence = record_load_fence()
+        for load in loads:
             self._kda_expect.add(load.req_id)
-            tier.submit_load(load)
+            tier.submit_load(load, load_fence)
 
     def _stash_kda_stores(self, metadata) -> None:
         stores = getattr(metadata, "kda_stores", None) or ()

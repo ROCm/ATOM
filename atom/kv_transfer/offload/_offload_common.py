@@ -172,8 +172,9 @@ def wait_save_fence(event) -> None:
 # of it runs. Parking the new owner does not cover that one. So each load thread
 # host-waits (`wait_load_fence`) on an event the dispatching thread recorded
 # behind every forward enqueued so far. The dense KV loads (M3, Kimi-K3 and Qwen
-# inherit them) share the event of the step's saves; `StateOffloadTier`'s loads
-# and DSV4's have one of their own (`record_load_fence`).
+# inherit them) share the event of the step's saves; `StateOffloadTier`'s loads,
+# DSV4's and the vLLM plugin's KDA state loads have one of their own
+# (`record_load_fence`).
 #
 # Wait on the host wherever a forward kernel may need every CU co-resident: a
 # `wait_event` pending on a side stream can deadlock with it. The in-process
