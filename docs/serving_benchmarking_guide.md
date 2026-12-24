@@ -119,8 +119,12 @@ is refused (409): no graph is dropped and the state stays as it was. The one exc
 recapture that failed while only the weights were released (e.g. after `sleep(level=2)` and
 `wake_up(tags=["kv_cache"])`): the wake that brings the weights back captures, and if it captures
 on every rank, it clears `"failed"` and its `atom:cudagraph_degraded_engines` count. A wake whose
-capture fails sets `enforce_eager` on that runner, which this state does not show and a recapture
-does not undo (ranks that all run eager answer `"eager"`; ranks that disagree refuse, 409).
+capture fails with an ordinary error sets `enforce_eager` on that runner, which this state does not
+show and a recapture does not undo (ranks that all run eager answer `"eager"`; ranks that disagree
+refuse, 409), but only if the runner's torch.distributed world has one rank. With data parallelism,
+each replica's world is its tensor-parallel ranks; without it, the world spans every pipeline stage
+with its tensor and prefill context parallel ranks. In a larger world, or if host-to-device
+publication failed or is unfinished, the engine must be restarted instead.
 
 One outcome cannot be recovered in process, and the report says `restart_required: true`:
 
@@ -850,6 +854,8 @@ python -m atom.benchmarks.benchmark_serving \
 
 ATOM supports PyTorch profiling via environment variables, HTTP endpoints, and
 the programmatic API.
+
+> On ROCm 10.3 the `rocm/atom-dev` images set `ROCPROFILER_REGISTER_ENABLED=0` for decode speed, under which a torch profiler trace has no GPU kernels. Start the server with `ROCPROFILER_REGISTER_ENABLED=1` to profile (see [Environment variables](environment_variables.md)).
 
 ### Configuration
 

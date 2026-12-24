@@ -58,6 +58,8 @@ python -m atom.entrypoints.openai_server \
   --dspark-config '{"confidence_schedule": true, "ragged": true, "ragged_graph_sizes": "8"}'
 ```
 
+`--torch-profiler-dir` collects a trace with GPU kernels only when the server starts with `ROCPROFILER_REGISTER_ENABLED=1` (the image sets 0).
+
 ### Kimi-K3 — FP8 on 8xMI355X GPUs (TP8 + FP8 KV Cache + DSpark)
 
 Kimi-K3 (`kimi_linear`: KDA linear-attention + MLA full-attention + MXFP4 MoE)

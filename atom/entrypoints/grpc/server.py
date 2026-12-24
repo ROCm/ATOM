@@ -352,6 +352,8 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
             tool_choice=tool_choice,
             kv_transfer=kv_transfer_params,
             custom_stops=bool(stops),
+            # The mesh renders the reply's text as it is, K3's frames included.
+            framed_refusal="through the ATOM Rust frontend",
         )
         return {name: getattr(chat_params, name) for name in STRUCTURED_FIELDS}
 
