@@ -384,13 +384,14 @@ def test_v4_mixed_accepts_graph_modes_and_advertises_token_buckets(mode, buckets
         builder = DeepseekV4AttentionMetadataBuilder.__new__(
             DeepseekV4AttentionMetadataBuilder
         )
-        runner = SimpleNamespace(
-            config=cfg, enforce_eager=False, attn_metadata_builder=builder
-        )
+        runner = object.__new__(ModelRunner)
+        runner.config = cfg
+        runner.enforce_eager = False
+        runner.attn_metadata_builder = builder
         builder.model_runner = runner
         assert builder.supports_token_graph is buckets
         assert not builder.supports_decode_token_graph
-        assert not ModelRunner._tr_hybrid_active(runner)
+        assert not runner._tr_hybrid_active()
         assert builder.can_start_prefill_graph(SimpleNamespace(is_mixed=True))
         assert not builder.can_start_prefill_graph(SimpleNamespace(is_mixed=False))
         cfg.enable_mixed_prefill_decode = False
