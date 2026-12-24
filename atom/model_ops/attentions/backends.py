@@ -16,7 +16,7 @@ import numpy as np
 import torch
 from torch import nn
 
-from atom.config import DCPConfig
+from atom.config import DCPConfig, is_muse_spark_hf
 from atom.distributed.dcp_utils import get_dcp_rank, get_dcp_world_size
 from atom.distributed.ulysses_sp import attn_head_shard_size
 from atom.model_engine.page_unit_checkpoint import (
@@ -639,6 +639,35 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
         return
 
 
+def block_table_width(max_model_len: int, block_size: int, block_ratio: int) -> int:
+    """Scheduler-block columns of a block table covering ``max_model_len`` tokens.
+
+    ``block_size`` is the backend's page (kernel page) and each scheduler block
+    expands to ``block_ratio`` backend pages, so the columns must round **up**:
+    ``floor(ceil(max_model_len / block_size) / block_ratio)`` leaves the
+    expanded page table one scheduler block short whenever the page count is
+    not a multiple of ``block_ratio``.
+    """
+    pages = (max_model_len + block_size - 1) // block_size
+    return (pages + block_ratio - 1) // block_ratio
+
+
+def block_table_columns(
+    max_model_len: int, block_size: int, block_ratio: int, hf_config
+) -> int:
+    """``block_tables`` buffer width for this model.
+
+    The ceil-rounded width is applied to Muse Spark only, whose expanded kernel
+    page table must cover ``max_model_len`` for the FlyDSL/Muse attention path;
+    every other model keeps the existing floor width so buffer shapes, hashes
+    and CUDA-graph layouts are unchanged (``block_ratio == 1`` is identical
+    either way)."""
+    pages = (max_model_len + block_size - 1) // block_size
+    if is_muse_spark_hf(hf_config):
+        return block_table_width(max_model_len, block_size, block_ratio)
+    return pages // block_ratio
+
+
 class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic[T]):
     def __init__(self, model_runner):
         self.model_runner = model_runner
@@ -677,7 +706,9 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
             config.max_model_len + self.block_size - 1
         ) // self.block_size
         # Width of every `block_tables` buffer, and of anything gathered from one.
-        self.block_table_cols = self.max_num_blocks_per_seq // self.block_ratio
+        self.block_table_cols = block_table_columns(
+            config.max_model_len, self.block_size, self.block_ratio, hf_config
+        )
         # Per-rank attention head count. EagleProposer._propose's mid-step path reads
         # this to gate the `do_attn_metadata_update` branch. Subclasses that
         # need a kernel-minimum-padded count set `self.padded_num_attention_heads`

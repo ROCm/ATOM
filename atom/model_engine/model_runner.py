@@ -187,6 +187,7 @@ from atom.utils.forward_context import (
 from atom.utils.gc_utils import freeze_gc_heap
 from atom.utils.h2d import PublicationOwner, PublicationRegistry, h2d_producer
 from atom.utils.region_graph import (
+    FixedGraph,
     ReqGraph,
     TokenGraph,
     release_eager_cache,
@@ -4276,6 +4277,59 @@ class ModelRunner:
         ``ATOM_DP_LM_HEAD_MODE=argmax``."""
         return self.model.compute_logits(hidden_states)
 
+    def _record_lm_head_graph(
+        self, rows: int, outputs: torch.Tensor, warmed, graphs=None
+    ) -> None:
+        """Record the verify head's pick/verify for ``rows`` model rows.
+
+        ``outputs`` is the forward's persistent output buffer; the graph reads
+        its leading ``rows`` slice and writes the verifier's persistent
+        ``out``/``spec_status`` buffers, so replay needs no input copy and the
+        returned ``VerifyOutput`` stays valid across replays. ``warmed`` is
+        the eager call the capture loop already made for this bucket: it
+        compiled the head's kernels and says whether the head serves this row
+        count. Recording then captures one head call on the capture stream,
+        and that capture call's ``VerifyOutput`` is what replay returns.
+        """
+        graphs = self._lm_head_graphs if graphs is None else graphs
+        head = self.verify_head
+        if graphs is None or head is None or rows in graphs:
+            return
+        if not getattr(head, "supports_lm_head_graph", False):
+            return
+        if warmed is None or outputs.shape[0] < rows:
+            return
+
+        def run_head(rows=rows):
+            return head.sample_token_ids(self.forward_vars["outputs"][:rows])
+
+        graphs.record(run_head, key=rows)
+
+    def _can_replay_lm_head(
+        self, hidden_states: torch.Tensor, all_greedy: bool
+    ) -> bool:
+        graphs = getattr(self, "_lm_head_graphs", None)
+        head = self.verify_head
+        if graphs is None or head is None or self.enforce_eager:
+            return False
+        # This round serves the greedy decode path only; sampled steps keep
+        # the eager head. Non-opt-in VerifyHead implementations never replay.
+        if not all_greedy or not getattr(head, "supports_lm_head_graph", False):
+            return False
+        rows = hidden_states.shape[0]
+        if rows not in graphs:
+            return False
+        ctx = get_forward_context().context
+        if ctx is None or ctx.is_prefill or ctx.is_draft:
+            return False
+        outputs = self.forward_vars["outputs"]
+        if hidden_states.dim() != 2 or hidden_states.shape[1] != outputs.shape[1]:
+            return False
+        return (
+            hidden_states.data_ptr() == outputs.data_ptr()
+            and hidden_states.is_contiguous()
+        )
+
     def run_lm_head(
         self, batch: ScheduledBatch, hidden_states: torch.Tensor, all_greedy: bool
     ) -> LmHeadOutput:
@@ -4299,7 +4353,10 @@ class ModelRunner:
                 hidden_states.shape[0],
             )
         ):
-            verified = head.sample_token_ids(hidden_states)
+            if self._can_replay_lm_head(hidden_states, all_greedy):
+                verified = self._lm_head_graphs.replay(hidden_states.shape[0])
+            else:
+                verified = head.sample_token_ids(hidden_states)
             if verified is not None:
                 return LmHeadOutput(verified, None)
         return LmHeadOutput(None, self.compute_logits(hidden_states))
@@ -5334,6 +5391,17 @@ class ModelRunner:
         # replays it (`ForwardMode.decide`). Token graphs have no such
         # recording: under TR_HYBRID a split decode runs eagerly.
         self.req_graph = ReqGraph()
+        # Post-target verify-head recordings, one per row bucket, reading the
+        # forward's output buffer and writing IdVerifier's persistent rows.
+        # Recorded into a local store and published only after every target
+        # bucket succeeds; sleep/wake recapture clears it on failure.
+        self._lm_head_graphs = None
+        lm_head_graphs = (
+            FixedGraph()
+            if self.verify_head is not None
+            and getattr(self.verify_head, "supports_lm_head_graph", False)
+            else None
+        )
         # Sleep/wake can leave the previous ladder behind. This empty store
         # cannot replay it; publish the new ladder only after recording.
         self.capture_sizes_np = np.asarray([0], dtype=np.int32)
@@ -5504,6 +5572,12 @@ class ModelRunner:
                             in_hipgraph=True,
                         )
 
+                        # Warmup on the same capture stream (inside
+                        # graph_capture()) before req_graph.record: the FlyDSL
+                        # attention router allocates/grows its stream-keyed
+                        # split-KV partial workspace here, outside capture (a
+                        # cold capture would make the router decline with None
+                        # or RuntimeError; ATOM reports FlydslDeclined).
                         # The warmup runs the model's collectives: every rank is here.
                         self.capture_vote()
                         # Warmup
@@ -5516,10 +5590,16 @@ class ModelRunner:
                             input_ids[:running_tokens], model_positions
                         )
                         outputs[:running_tokens] = model_output
+                        head_warmed = None
                         if self.verify_head is not None:
                             # the head a step runs after this forward, warmed
-                            # with it: its kernels compile here, not mid-serving
-                            self.verify_head.sample_token_ids(outputs[:running_tokens])
+                            # with it: its kernels compile here, not mid-serving.
+                            # Its return tells the graph recording that the head
+                            # serves this bucket; capture then runs the head
+                            # once on the capture stream.
+                            head_warmed = self.verify_head.sample_token_ids(
+                                outputs[:running_tokens]
+                            )
 
                         if tr_hybrid:
                             # TR_HYBRID: no manual whole-forward graph. The model's
@@ -5553,6 +5633,17 @@ class ModelRunner:
                             self.req_graph.record(
                                 full_forward, key=request_bucket(bs, max_q_len)
                             )
+                        if (
+                            not tr_hybrid
+                            and self.verify_head is not None
+                            and lm_head_graphs is not None
+                        ):
+                            self._record_lm_head_graph(
+                                running_tokens,
+                                outputs,
+                                head_warmed,
+                                graphs=lm_head_graphs,
+                            )
                         torch.cuda.synchronize()
                         # After the sync: the warmup forward's kernels must have
                         # completed before the window closes, or they spill into the
@@ -5565,6 +5656,11 @@ class ModelRunner:
                             f"capture_bs{bs}_q{max_q_len}",
                             write=False,
                         )
+                self._lm_head_graphs = (
+                    lm_head_graphs
+                    if lm_head_graphs is not None and lm_head_graphs.keys()
+                    else None
+                )
                 # Inside the `with`: graph_capture() arms the custom all-reduce for
                 # capture and pause_gc() keeps the collector from aborting one. The
                 # drafter gets the capture builder already bound to this backend's
@@ -5578,14 +5674,23 @@ class ModelRunner:
                         prof.step()
                         self._capture_trace_tag = None
 
+                    capture_context = (
+                        partial(build_capture, max_q_len=full_q_len)
+                        if supports_dynamic_q_len
+                        else build_capture
+                    )
                     self.drafter.warmup_draft_graphs(
-                        (
-                            partial(build_capture, max_q_len=full_q_len)
-                            if supports_dynamic_q_len
-                            else build_capture
-                        ),
+                        capture_context,
                         end_draft_trace if prof is not None else None,
                     )
+                    warmup_context_kv = getattr(
+                        self.drafter, "warmup_context_kv_graphs", None
+                    )
+                    if warmup_context_kv is not None:
+                        warmup_context_kv(
+                            capture_context,
+                            end_draft_trace if prof is not None else None,
+                        )
                     self._diag_point("capture_draft", write=False)
                 self._record_prefill_graphs()
                 self._diag_point("capture_prefill", write=False)

@@ -37,6 +37,7 @@ from atom.utils.block_convert import (
 )
 from atom.utils.block_tables import block_table_state
 from atom.utils.forward_context import AttentionMetaData, Context, get_forward_context
+from atom.utils.h2d import h2d_producer
 from atom.utils.tbo import UBatchSlice
 
 from .backends import (
@@ -156,6 +157,69 @@ def _mtp_prepare_decode_metadata_kernel(
         ).to(tl.int64)
         slot = tl.where(scheduled, phys_block * block_size + within_block, -1)
         tl.store(slot_mapping_ptr + seq, slot, mask=mask)
+
+
+@triton.jit
+def _swa_assign_kernel(
+    smap_ptr,
+    ids_ptr,
+    pages_ptr,
+    n,
+    BLOCK: tl.constexpr,
+):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+    ids = tl.load(ids_ptr + offs, mask=mask, other=0)
+    pages = tl.load(pages_ptr + offs, mask=mask, other=0)
+    tl.store(smap_ptr + ids, pages, mask=mask)
+
+
+@triton.jit
+def _muse_expand_pages_kernel(
+    blocks_ptr,
+    out_ptr,
+    out_swa_ptr,
+    smap_ptr,
+    rows,
+    cols,
+    block_stride,
+    out_stride,
+    swa_stride,
+    RATIO: tl.constexpr,
+    HAS_SWA: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    mask = col < cols
+    block = tl.load(blocks_ptr + row * block_stride + col, mask=mask, other=0)
+    base = row * out_stride + col * RATIO
+    for j in tl.static_range(RATIO):
+        tl.store(out_ptr + base + j, block * RATIO + j, mask=mask)
+    if HAS_SWA:
+        page = tl.load(smap_ptr + block, mask=mask, other=0)
+        base_swa = row * swa_stride + col * RATIO
+        for j in tl.static_range(RATIO):
+            tl.store(out_swa_ptr + base_swa + j, page * RATIO + j, mask=mask)
+
+
+@triton.jit
+def _swa_slot_mapping_kernel(
+    slot_ptr,
+    out_ptr,
+    smap_ptr,
+    n,
+    block_size,
+    BLOCK: tl.constexpr,
+):
+    offs = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+    s = tl.load(slot_ptr + offs, mask=mask, other=-1)
+    valid = mask & (s >= 0)
+    blk = tl.where(valid, s // block_size, 0)
+    page = tl.load(smap_ptr + blk, mask=valid, other=0)
+    mapped = page.to(tl.int64) * block_size + s % block_size
+    tl.store(out_ptr + offs, tl.where(valid, mapped, -1), mask=mask)
 
 
 class AiterBackend(AttentionBackend):
@@ -303,6 +367,38 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
                 logger.info("[SWA-HYBRID] hybrid KV layout %s", layout)
             if self._swa_hybrid:
                 self._muse_page_tables_swa = torch.zeros_like(self._muse_page_tables)
+                # Persistent pinned staging for this step's (block id, SWA page)
+                # pairs: uploaded in the phase's packed H2D beside the rest of
+                # the metadata instead of a fresh pin_memory + copy every step.
+                # The scheduler's window covering pairs (whole window plus
+                # lookahead per request) are not bounded by the step's token
+                # budget, so size for running_bs x window blocks as well.
+                window = int(swa_window_of(model_runner.config))
+                window_blocks = -(-max(window - 1, 0) // max(self.block_size, 1))
+                self._swa_assign_capacity = max(
+                    self.max_num_batched_tokens,
+                    self.max_bs * (window_blocks + 4),
+                )
+                self.model_runner.forward_vars.update(
+                    {
+                        "swa_assign_ids": CpuGpuBuffer(
+                            self._swa_assign_capacity,
+                            dtype=torch.int32,
+                            device=self.device,
+                            publication_group="seq_metadata",
+                        ),
+                        "swa_assign_pages": CpuGpuBuffer(
+                            self._swa_assign_capacity,
+                            dtype=torch.int32,
+                            device=self.device,
+                            publication_group="seq_metadata",
+                        ),
+                    }
+                )
+        self._swa_assign_capacity = getattr(
+            self, "_swa_assign_capacity", max(self.max_num_batched_tokens, 1)
+        )
+        self._staged_swa_n = None
         # Keyed by `KvGeometry` and filled by
         # `allocate_kv_cache_tensors`, which runs long after construction --
         # on the P/D decode side too, over the imported pool.
@@ -421,6 +517,12 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             "kv_indptr",
             "positions",
         )
+        if getattr(self, "_swa_hybrid", False):
+            swa_members = ("swa_assign_ids", "swa_assign_pages")
+            members["decode_metadata"] = members["decode_metadata"] + swa_members
+            members["prefill_metadata"] = (
+                members.get("prefill_metadata", ()) + swa_members
+            )
         return members
 
     def _ubatch_buffer_shapes(self) -> dict[str, tuple[int, ...]]:
@@ -1218,19 +1320,60 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
         )
 
     def _muse_expand_pages(self, attn_metadata):
-        """block_tables (scheduler blocks) -> page_tables (kernel pages), into the persistent buffer."""
+        """block_tables (scheduler blocks) -> page_tables (kernel pages), into the persistent buffers.
+
+        One Triton launch expands both the full-attention page table and the SWA
+        page table (through ``swa_map``); one more maps the step's slot_mapping
+        into the SWA pool. Replaces the torch ``.long()`` / gather / remainder /
+        mul / add / full_like / where / per-table ``copy_`` chain that issued
+        ~20 tiny int64 kernels and DtoD copies per decode step in prepare_model.
+        """
         table = getattr(self, "_muse_page_tables", None)
         blocks = getattr(attn_metadata, "block_tables", None)
         if table is None or blocks is None:
             return
         rows, cols = blocks.shape
-        out = table[:rows, : cols * self.block_ratio]
-        out.view(rows, cols, self.block_ratio).copy_(
-            blocks.unsqueeze(-1) * self.block_ratio + self._muse_page_offsets
-        )
+        ratio = self.block_ratio
+        out = table[:rows, : cols * ratio]
+        smap = getattr(self, "_swa_map", None)
+        pages_table = getattr(self, "_muse_page_tables_swa", None)
+        has_swa = smap is not None and pages_table is not None
+        out_swa = pages_table[:rows, : cols * ratio] if has_swa else out
+        if rows > 0 and cols > 0:
+            _muse_expand_pages_kernel[(rows, triton.cdiv(cols, 256))](
+                blocks,
+                out,
+                out_swa,
+                smap if has_swa else blocks,
+                rows,
+                cols,
+                blocks.stride(0),
+                out.stride(0),
+                out_swa.stride(0),
+                RATIO=ratio,
+                HAS_SWA=has_swa,
+                BLOCK=256,
+                num_warps=4,
+            )
         attn_metadata.page_tables = table[:rows]
-        if getattr(self, "_swa_map", None) is not None:
-            self._swa_expand(attn_metadata, blocks, rows, cols)
+        if not has_swa:
+            return
+        attn_metadata.page_tables_swa = pages_table[:rows]
+        slot = getattr(attn_metadata, "slot_mapping", None)
+        if slot is not None:
+            n = slot.numel()
+            buf = self._swa_slot_buffer(slot)
+            if n > 0:
+                _swa_slot_mapping_kernel[(triton.cdiv(n, 256),)](
+                    slot,
+                    buf,
+                    smap,
+                    n,
+                    self.model_runner.block_size,
+                    BLOCK=256,
+                    num_warps=4,
+                )
+            attn_metadata.slot_mapping_swa = buf[:n]
 
     def _swa_slot_buffer(self, like) -> torch.Tensor:
         slots = getattr(self, "_swa_slots", None)
@@ -1240,37 +1383,57 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             self._swa_slots = slots
         return slots
 
-    def _swa_expand(self, attn_metadata, blocks, rows, cols):
-        """SWA layers' view of this step: page table and slot mapping through swa_map (stale entries are never dereferenced: the
-        attention kernels only read pages inside the window, bit-exact against the single-pool layout).
-        """
-        ratio = self.block_ratio
-        smap = getattr(self, "_swa_map", None)
-        pages_table = getattr(self, "_muse_page_tables_swa", None)
-        if smap is None or pages_table is None:
+    def _stage_swa_assign(self, batch, group):
+        """Write this step's (block id, SWA page) pairs into the persistent
+        pinned staging buffers and count them into the phase publication.
+
+        A step whose window pairs exceed the staging capacity falls back to
+        ``_swa_apply_assign``'s dynamic host upload instead of failing."""
+        if not getattr(self, "_swa_hybrid", False):
+            self._staged_swa_n = None
             return
-        pages = smap[blocks.long()]
-        out = pages_table[:rows, : cols * ratio]
-        out.view(rows, cols, ratio).copy_(
-            pages.unsqueeze(-1) * ratio + self._muse_page_offsets
-        )
-        attn_metadata.page_tables_swa = pages_table[:rows]
-        slot = getattr(attn_metadata, "slot_mapping", None)
-        if slot is not None:
-            n = slot.numel()
-            buf = self._swa_slot_buffer(slot)
-            bs = self.model_runner.block_size
-            s = slot.long()
-            mapped = smap[(s.clamp_min(0) // bs)].to(s.dtype) * bs + s % bs
-            buf[:n].copy_(torch.where(s >= 0, mapped, torch.full_like(s, -1)))
-            attn_metadata.slot_mapping_swa = buf[:n]
+        assign = getattr(batch, "swa_assign", None)
+        if assign is None:
+            self._staged_swa_n = 0
+            return
+        ids, pages = assign
+        n = int(ids.shape[0])
+        capacity = getattr(self, "_swa_assign_capacity", self.max_num_batched_tokens)
+        if n > capacity:
+            self._staged_swa_n = None
+            return
+        if n:
+            var = self.model_runner.forward_vars
+            var["swa_assign_ids"].np[:n] = ids
+            var["swa_assign_pages"].np[:n] = pages
+            group.set_counts({"swa_assign_ids": n, "swa_assign_pages": n})
+        self._staged_swa_n = n
+
+    @h2d_producer("seq_metadata", "positions", runner="model_runner")
+    def stage_prefill(self, batch, running_bs, running_tokens, group):
+        self._stage_swa_assign(batch, group)
+        return super().stage_prefill(batch, running_bs, running_tokens, group)
 
     def _swa_apply_assign(self, batch):
         """Scatter this step's (block id, SWA page) pairs into swa_map, before the tables are derived from it."""
         smap = getattr(self, "_swa_map", None)
         assign = getattr(batch, "swa_assign", None)
+        n = getattr(self, "_staged_swa_n", None)
+        self._staged_swa_n = None
         if smap is None or assign is None:
             return
+        if n is not None:
+            if n == 0:
+                return
+            var = self.model_runner.forward_vars
+            ids = var["swa_assign_ids"].gpu[:n]
+            pages = var["swa_assign_pages"].gpu[:n]
+            _swa_assign_kernel[(triton.cdiv(n, 256),)](
+                smap, ids, pages, n, BLOCK=256, num_warps=4
+            )
+            return
+        # Direct caller outside prepare_prefill/prepare_decode (tests, fused
+        # metadata routes): stay self-contained.
         ids, pages = assign
         both = (
             torch.from_numpy(np.concatenate([ids, pages]).astype(np.int32))
@@ -1385,6 +1548,7 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
 
         # Before the slots, not after: `slot_mapping` reads this packed table.
         self.prepare_block_tables(batch, running_bs)
+        self._stage_swa_assign(batch, group)
 
         var = self.model_runner.forward_vars
         scheduled_tokens = batch.total_tokens_num_decode

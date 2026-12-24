@@ -26,6 +26,7 @@ from atom.model_ops.embed_head import ParallelLMHead
 from atom.model_ops.rejection_sampler import RELAXED_TOP_N
 from atom.model_ops.verify_ids import IdVerifiers, VerifyOutput
 from atom.sampling_params import is_greedy
+from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
 
 
@@ -51,6 +52,10 @@ class VerifyHead:
 
     samples = False
     ids_agree = False
+    # Opt-in: the pick/verify launch is fixed-shape, has no per-step host
+    # decisions and uses capturable collectives, so a decode graph may record
+    # and replay it. Custom heads keep the eager call.
+    supports_lm_head_graph = False
 
     def sample_token_ids(self, hidden: torch.Tensor):
         raise NotImplementedError
@@ -161,6 +166,7 @@ class ArgmaxVerifyHead(ShardedPicks, VerifyHead):
     them; any other step None."""
 
     samples = ids_agree = True
+    supports_lm_head_graph = False
 
     def __init__(
         self, lm_head: ParallelLMHead, verifiers: IdVerifiers, input_ids,
@@ -168,6 +174,11 @@ class ArgmaxVerifyHead(ShardedPicks, VerifyHead):
     ):  # fmt: skip
         super().__init__(verifiers, input_ids, max_num_tokens, lm_head.weight.device)
         self.lm_head = lm_head
+        # The TP>1 pick gathers the ranks' packed (value, id) pairs; only the
+        # custom all-gather is capturable in this image.
+        self.supports_lm_head_graph = bool(
+            lm_head.tp_size == 1 or envs.ATOM_USE_CUSTOM_ALL_GATHER
+        )
 
     def sample_token_ids(self, hidden: torch.Tensor):
         num_tokens = hidden.shape[0]

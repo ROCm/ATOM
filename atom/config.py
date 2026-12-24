@@ -2520,6 +2520,33 @@ def _dwdp_gfx() -> str:
     return get_gfx_runtime()
 
 
+def is_muse_spark_hf(hf_config) -> bool:
+    """Whether ``hf_config`` describes a Muse Spark model."""
+    return getattr(hf_config, "model_type", "") in (
+        "muse_spark",
+        "muse_spark_text",
+    ) or "MuseSparkForConditionalGeneration" in (
+        getattr(hf_config, "architectures", None) or ()
+    )
+
+
+def _muse_attn_backend_hash_factor(backend: str, hf_config):
+    """Compile-hash factor for ``Config.muse_attn_backend``.
+
+    Keyed for Muse Spark models (their attention path depends on it) and for
+    any explicit non-default backend; a non-Muse model on the default ``auto``
+    keeps its existing cache hash so unrelated compile caches do not invalidate."""
+    if backend == "auto":
+        if hf_config is None:
+            # Before hf_config is populated we cannot tell a non-Muse model
+            # apart from a Muse one: keep the factor rather than risk a stale
+            # non-Muse artefact for Muse.
+            return ("muse_attn_backend", backend)
+        if not is_muse_spark_hf(hf_config):
+            return None
+    return ("muse_attn_backend", backend)
+
+
 @dataclass
 class Config:
     model: str
@@ -2549,6 +2576,9 @@ class Config:
     # Muse Spark hybrid KV: the sliding-window layers keep only their window in a small second pool (atom/model_engine/swa_window.py).
     # On by default where it applies (swa_hybrid_reason says why not); --no-muse-swa-hybrid-kv forces the single-pool layout.
     muse_swa_hybrid_kv: bool = True
+    # Muse Spark gfx950 FP8 attention backend: "auto" (FlyDSL when available and eligible, else the Triton/Gluon path),
+    # "flydsl" (FlyDSL only) or "legacy" (Triton/Gluon path, A/B control).
+    muse_attn_backend: str = "auto"
     # With that layout, the unified pool: the windows a finished request leaves for its conversation's next turn are kept as checkpoints in the paged
     # pool (PAGE units that compete with the prefix cache's blocks in one LRU) instead of as retained tails the SWA pool is sized for; the SWA pool then
     # only serves the running requests (model_engine/swa_window_checkpoint.py). On by default where the hybrid layout applies; --no-swa-window-checkpoint keeps retained tails.
@@ -4521,6 +4551,12 @@ class Config:
         # `backbone` tag, so the flag must key the artifacts.
         factors.append(getattr(self, "enable_decoder_swa_bounded_replay", True))
         factors.append(getattr(self, "muse_swa_hybrid_kv", True))
+        muse_backend_factor = _muse_attn_backend_hash_factor(
+            getattr(self, "muse_attn_backend", "auto"),
+            getattr(self, "hf_config", None),
+        )
+        if muse_backend_factor is not None:
+            factors.append(muse_backend_factor)
         # The resolved layout changes traced Q-scale shapes and compressor
         # writes in both V4 and V4.1. Hash the same snapshot their caches use.
         if self.index_cache_layout is not None:

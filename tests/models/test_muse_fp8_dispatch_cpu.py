@@ -506,6 +506,8 @@ def attention(
     layer._pa_decode_bf16_asm_scale = torch.ones(1)
     layer.scale = 0.125
     layer.sinks = None
+    layer.attn_backend = "legacy"
+    layer._flydsl_entry = None
     layer._gate, layer._gate_done = None, False
     return layer
 
@@ -721,7 +723,7 @@ def test_read_of_a_sliding_window_layer_goes_straight_to_unified_attention(
     q, (k_cache, v_cache, _, _) = read_inputs(16)
     ctx = read_context(prefill=False, rows=16, caches=(k_cache, v_cache))
     layer = attention(fixed, sliding_window=2048)
-    layer._gate = gate = torch.zeros(16, 2048, dtype=torch.bfloat16)
+    layer._gate = torch.zeros(16, 2048, dtype=torch.bfloat16)
     out = layer._read_fp8_pages(q, None, None, k_cache, v_cache, None, None, ctx)
     (call,) = driver
     assert out.dtype == torch.bfloat16 and out.shape == q.shape
@@ -739,8 +741,8 @@ def test_read_of_a_sliding_window_layer_goes_straight_to_unified_attention(
     assert call["block_table"].tolist() == meta.page_tables.tolist()
     assert (call["max_seqlen_q"], call["max_seqlen_k"]) == (8, 700)
     assert call["softmax_scale"] == 0.125 and call["shuffled_kv_cache"] is True
-    assert call["output_gate"] is gate and call["output_gate_norm_eps"] == 1e-6
-    assert layer._gate_done is True
+    assert "output_gate" not in call and "output_gate_norm_eps" not in call
+    assert layer._gate_done is False
 
 
 @pytest.mark.parametrize(
@@ -836,7 +838,8 @@ def test_read_falls_back_to_unified_attention_when_the_balanced_kernel_declines(
     layer = attention(fixed)
     layer._gate = torch.zeros(16, 2048, dtype=torch.bfloat16)
     layer._read_fp8_pages(q, None, None, k_cache, v_cache, None, None, ctx)
-    assert len(driver) == 1 and "output_gate" in driver[0]
+    assert len(driver) == 1 and "output_gate" not in driver[0]
+    assert layer._gate_done is False
 
 
 def test_read_expands_block_tables_when_the_metadata_has_no_page_tables(

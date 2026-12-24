@@ -178,6 +178,7 @@ class EngineArgs:
     state_checkpoint_demand: bool = True
     enable_decoder_swa_bounded_replay: bool = True
     muse_swa_hybrid_kv: bool = True
+    muse_attn_backend: str = "auto"
     swa_window_checkpoint: bool = True
     swa_tail_from_image: bool = True
     enable_encoder_swa_bounded_replay: bool = True
@@ -682,6 +683,16 @@ class EngineArgs:
                 "Muse Spark: keep only the window of the sliding-window layers' KV in HBM (a small second pool) while the "
                 "full-attention layers keep every position; ~2.6x the resident history for the same HBM. On by default where it "
                 "applies (fp8 KV, no KV connector, no mixed batches); --no-muse-swa-hybrid-kv turns it off. No effect on other models."
+            ),
+        )
+        parser.add_argument(
+            "--muse-attn-backend",
+            dest="muse_attn_backend",
+            choices=("auto", "flydsl", "legacy"),
+            default="auto",
+            help=(
+                "Muse Spark gfx950 FP8 attention backend: 'auto' routes to FlyDSL when available and eligible, "
+                "else the Triton/Gluon path; 'flydsl' requires FlyDSL; 'legacy' forces the Triton/Gluon path."
             ),
         )
         parser.add_argument(

@@ -34,6 +34,7 @@ from atom.mono.runtime.code_objects import COMPILED_CODE
 from atom.mono.runtime.consensus import MonoUnsupported, bind_agreed
 from atom.mono.runtime.lifecycle import owned_peer_buffer
 from atom.mono.runtime.step_kernels import StepKernels
+from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
@@ -200,6 +201,7 @@ class MonoArgmaxVerifyHead(VerifyHead):
     takes the fallback on every rank."""
 
     samples = ids_agree = True
+    supports_lm_head_graph = False
 
     def __init__(self, head: MonoLmHead, fallback: ArgmaxVerifyHead, group) -> None:
         self.head, self.fallback = head, fallback
@@ -208,6 +210,9 @@ class MonoArgmaxVerifyHead(VerifyHead):
             group,
             "mono LM head",
             COMPILED_CODE,
+        )
+        self.supports_lm_head_graph = bool(
+            head.tp_size == 1 or envs.ATOM_USE_CUSTOM_ALL_GATHER
         )
 
     def serves(self, num_tokens: int) -> bool:

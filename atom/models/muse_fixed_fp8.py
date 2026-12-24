@@ -13,6 +13,7 @@ from aiter.jit.utils.torch_guard import torch_compile_guard
 from atom.model_ops.attention_mha import PagedAttentionImpl
 from atom.model_ops.attentions.mha_kv_pool import ShuffleLayout
 from atom.model_ops.linear import gemm_a8w8_per_token_fake
+from atom.models import muse_flydsl_attn
 
 
 @torch_compile_guard(gen_fake=gemm_a8w8_per_token_fake, mutates_args=[])
@@ -30,6 +31,42 @@ def muse_qkvg_gemm(
 
     return gemm_a8w8(
         x, weight, x_scale.reshape(-1), w_scale.reshape(-1), bias=bias, dtype=dtype
+    )
+
+
+def _muse_qkvg_gemm_flydsl_fake(
+    x: torch.Tensor,
+    weight_shuffled: torch.Tensor,
+    x_scale: torch.Tensor,
+    w_scale: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    return torch.empty(
+        (x.shape[0], weight_shuffled.shape[0]), dtype=dtype, device=x.device
+    )
+
+
+@torch_compile_guard(gen_fake=_muse_qkvg_gemm_flydsl_fake, mutates_args=[])
+def muse_qkvg_gemm_flydsl(
+    x: torch.Tensor,
+    weight_shuffled: torch.Tensor,
+    x_scale: torch.Tensor,
+    w_scale: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """FlyDSL preshuffle form of ``muse_qkvg_gemm``: same per-row ``x_scale`` / per-channel
+    ``w_scale`` contract over ``weight_shuffled`` = the (16, 16)-preshuffled E4M3 qkvg weight
+    from ``muse_qkvg_flydsl.preshuffle_qkvg_weight``; bf16 [M, N] from the public
+    ``aiter.ops.gemm_op_a8w8.gemm_a8w8_bpreshuffle`` entry (tuned rows through the strict
+    FlyDSL model scope).  The caller only routes here when ``qkvg_flydsl_decision`` accepts; the Triton
+    ``muse_qkvg_gemm`` stays the development comparison arm outside strict scope.
+    """
+    from atom.models.muse_qkvg_flydsl import flydsl_qkvg_gemm
+
+    return flydsl_qkvg_gemm(
+        x, weight_shuffled, x_scale, w_scale, bias=bias, dtype=dtype
     )
 
 
@@ -270,18 +307,35 @@ def _expand_on_the_fly(meta, k_cache):
 
 
 class MuseFixedFp8Attention(PagedAttentionImpl):
-    def __init__(self, *args, muse_q_scale=None, muse_norm_eps=None, **kwargs):
+    def __init__(
+        self,
+        *args,
+        muse_q_scale=None,
+        muse_norm_eps=None,
+        muse_attn_backend=None,
+        **kwargs,
+    ):
         super().__init__(*args, **kwargs)
         # With the layer's qk scale / norm eps the impl runs the attention prologue itself (see rope_cache):
         # q, k, v arrive as the raw views of the fused projection `qkv`.
         self.muse_q_scale = muse_q_scale
         self.muse_norm_eps = muse_norm_eps
         self.fused_prologue = muse_q_scale is not None
+        # "auto" (FlyDSL when eligible, else Triton/Gluon), "flydsl" or "legacy".
+        self.attn_backend = muse_flydsl_attn.normalize_attn_backend(muse_attn_backend)
+        self._flydsl_entry = (
+            None
+            if self.attn_backend == "legacy"
+            else muse_flydsl_attn.load_flydsl_entry()
+        )
         # the attention output gate (head RMSNorm x sigmoid) of the call in flight rides in q_scale and is applied here
         self._gate = None
         self._gate_done = False
         if self.kv_cache_dtype != "fp8" or self.kv_scale_float != 1.0:
             raise ValueError("Muse unit-scale E4M3 requires the gfx950 FP8 cache")
+        # Development-arm tail-mask/tune hook: the FlyDSL router paths do not
+        # call the legacy driver; kept for the dev/draft arms until those arms
+        # are removed.
         install_gfx950_fp8_tail_mask()
         # Hybrid KV: a sliding-window layer addresses its own small pool through meta.slot_mapping_swa / meta.page_tables_swa
         self.swa_hybrid = False
@@ -414,8 +468,6 @@ class MuseFixedFp8Attention(PagedAttentionImpl):
         return self._read_fp8_pages
 
     def _read_fp8_pages(self, q, k, v, k_cache, v_cache, k_scale, v_scale, fwd_ctx):
-        from aiter.ops.triton.unified_attention import unified_attention
-
         meta = fwd_ctx.attn_metadata
         self._reject_per_token_scales_on_unified(k_scale, v_scale, "read")
         # The production gfx950 MHA plan returns prewrite for both full and
@@ -427,16 +479,13 @@ class MuseFixedFp8Attention(PagedAttentionImpl):
             else meta.context_lens.shape[0]
         )
         out = torch.empty_like(q, dtype=torch.bfloat16)
-        # The output gate rides in the reduce only for the verify decode batches (the fallback op keeps prefill / other batches)
-        gate = (
-            self._gate
-            if (
-                not fwd_ctx.context.is_prefill
-                and meta.max_seqlen_q == 8
-                and 0 < q.shape[0] <= 128
-            )
-            else None
-        )
+        self._gate_done = False
+        # The gate (head RMSNorm x sigmoid of the layer's gate projection,
+        # passed through q_scale) is passed to the FlyDSL router for the
+        # kernel to fuse on every covered path (prefill / SW verify / mixed);
+        # development-arm legacy calls leave _gate_done False so `forward`
+        # applies the standalone epilogue.
+        gate = self._gate
         # unified_attention indexes block_table in kernel pages (k_cache.shape[3] tokens); the scheduler's blocks are
         # block_size tokens. The builder keeps a persistent kernel-page table beside block_tables.
         page_tables = getattr(
@@ -450,7 +499,88 @@ class MuseFixedFp8Attention(PagedAttentionImpl):
                     page_tables
                 )  # the SWA pool is not indexed by scheduler block id: read the scratch page
         q8 = q.to(torch.float8_e4m3fn)
-        if not fwd_ctx.context.is_prefill and self.sliding_window <= 0:
+        cu_seqlens_q = meta.cu_seqlens_q[: count + 1]
+        seqused_k = meta.context_lens[:count]
+        window_size = (
+            (self.sliding_window - 1, 0) if self.sliding_window > 0 else (-1, -1)
+        )
+        block_table = page_tables[:count]
+        backend = muse_flydsl_attn.normalize_attn_backend(
+            getattr(self, "attn_backend", None)
+        )
+        # Pure decode stays on the legacy arm.  Every other target path
+        # (prefill/extend, SW verify q8, full verify q8, mixed) requires the
+        # public FlyDSL router in auto/flydsl mode; the router dispatches the
+        # full-attention uniform q8 verify to its FlyDSL balanced path (no
+        # separate auto balanced branch).
+        is_prefill = bool(getattr(fwd_ctx.context, "is_prefill", False))
+        is_pure_decode = meta.max_seqlen_q == 1 and not is_prefill
+        use_router = backend == "flydsl" or (backend == "auto" and not is_pure_decode)
+        if use_router:
+            # The public router owns runtime split-KV segments and a persistent
+            # partial workspace keyed by (device, current stream, heads).  ATOM's
+            # graph capture runs an eager warmup forward on the same capture
+            # stream before recording (model_runner.py), so the workspace is
+            # allocated outside capture; a cold-capture workspace miss makes the
+            # router decline (None or RuntimeError, both reported as
+            # FlydslDeclined below) and fails loud (no legacy fallback).
+            if hasattr(self, "_flydsl_entry"):
+                entry = self._flydsl_entry
+            else:
+                entry = muse_flydsl_attn.load_flydsl_entry()
+            if entry is None:
+                raise muse_flydsl_attn.FlydslDeclined(
+                    f"Muse attention backend={backend!r} declined: "
+                    "aiter public unified_attention router is unavailable"
+                )
+            fly_kwargs = {
+                "q": q8,
+                "k": k_cache,
+                "v": v_cache,
+                "out": out,
+                "cu_seqlens_q": cu_seqlens_q,
+                "max_seqlen_q": meta.max_seqlen_q,
+                "seqused_k": seqused_k,
+                "max_seqlen_k": meta.max_seqlen_k,
+                "softmax_scale": self.scale,
+                "window_size": window_size,
+                "block_table": block_table,
+                "softcap": 0,
+                "q_descale": None,
+                "k_descale": k_scale,
+                "v_descale": v_scale,
+                "sinks": self.sinks,
+                "gate": gate,
+                "gate_norm_eps": self.muse_norm_eps if gate is not None else None,
+            }
+            reason = muse_flydsl_attn.flydsl_decline_reason(
+                entry, is_prefill=is_prefill, **fly_kwargs
+            )
+            if reason is not None:
+                raise muse_flydsl_attn.FlydslDeclined(
+                    f"Muse attention backend={backend!r} declined: {reason}"
+                )
+            ran = muse_flydsl_attn.run_flydsl_attention(
+                entry, is_prefill=is_prefill, **fly_kwargs
+            )
+            if ran is None:
+                raise muse_flydsl_attn.FlydslDeclined(
+                    f"Muse attention backend={backend!r}: public router "
+                    "declined the call"
+                )
+            self._gate_done = gate is not None
+            return out
+
+        # Explicit development comparison arm only (backend="legacy"): its
+        # full-verify path may use the isolated balanced dev arm; auto/flydsl
+        # never fall back here.
+        from aiter.ops.triton.unified_attention import unified_attention
+
+        if (
+            backend == "legacy"
+            and not fwd_ctx.context.is_prefill
+            and self.sliding_window <= 0
+        ):
             # q_len-8 verify over the full-attention layers: work-balanced split (atom/models/muse_balanced_attn.py); False = not a verify batch
             from atom.models.muse_balanced_attn import balanced_verify_attention
 
@@ -459,13 +589,13 @@ class MuseFixedFp8Attention(PagedAttentionImpl):
                 k_cache,
                 v_cache,
                 out,
-                meta.cu_seqlens_q[: count + 1],
-                meta.context_lens[:count],
+                cu_seqlens_q,
+                seqused_k,
                 meta.max_seqlen_q,
                 meta.max_seqlen_k,
                 self.scale,
                 (-1, -1),
-                page_tables[:count],
+                block_table,
                 k_scale,
                 v_scale,
                 self.sinks,
@@ -474,35 +604,32 @@ class MuseFixedFp8Attention(PagedAttentionImpl):
             ):
                 self._gate_done = gate is not None
                 return out
-        unified_attention(
-            q=q8,
-            k=k_cache,
-            v=v_cache,
-            out=out,
-            cu_seqlens_q=meta.cu_seqlens_q[: count + 1],
-            seqused_k=meta.context_lens[:count],
-            max_seqlen_q=meta.max_seqlen_q,
-            max_seqlen_k=meta.max_seqlen_k,
-            softmax_scale=self.scale,
-            causal=True,
-            window_size=(
-                (self.sliding_window - 1, 0) if self.sliding_window > 0 else (-1, -1)
-            ),
-            block_table=page_tables[:count],
-            softcap=0,
-            alibi_slopes=None,
-            q_descale=None,
-            k_descale=k_scale,
-            v_descale=v_scale,
-            sinks=self.sinks,
-            shuffled_kv_cache=True,
-            **(
-                {}
-                if gate is None
-                else {"output_gate": gate, "output_gate_norm_eps": self.muse_norm_eps}
-            ),
-        )
-        self._gate_done = gate is not None
+        legacy_kwargs = {
+            "q": q8,
+            "k": k_cache,
+            "v": v_cache,
+            "out": out,
+            "cu_seqlens_q": cu_seqlens_q,
+            "seqused_k": seqused_k,
+            "max_seqlen_q": meta.max_seqlen_q,
+            "max_seqlen_k": meta.max_seqlen_k,
+            "softmax_scale": self.scale,
+            "causal": True,
+            "window_size": window_size,
+            "block_table": block_table,
+            "softcap": 0,
+            "alibi_slopes": None,
+            "q_descale": None,
+            "k_descale": k_scale,
+            "v_descale": v_scale,
+            "sinks": self.sinks,
+            "shuffled_kv_cache": True,
+        }
+        # Development arm only: never pass the Muse gate to the Triton/Gluon
+        # driver; `forward` applies the gate through the FlyDSL epilogue when
+        # _gate_done stays False.
+        unified_attention(**legacy_kwargs)
+        self._gate_done = False
         return out
 
 
