@@ -143,7 +143,9 @@ def ngram_layer(monkeypatch):
     # The host path whatever GPU runs the test; the arch guard has its own.
     monkeypatch.setattr(ple_layer, "get_gfx_runtime", lambda: "gfx950")
     config = SimpleNamespace(
-        load_dummy=None, parallel_config=SimpleNamespace(data_parallel_size_local=1)
+        load_dummy=None,
+        plugin_config=None,
+        parallel_config=SimpleNamespace(data_parallel_size_local=1),
     )
     monkeypatch.setattr(ple_layer, "get_current_atom_config", lambda: config)
 
@@ -322,8 +324,8 @@ def test_weight_sync_reaches_the_rows_a_captured_lookup_reads(ngram_layer, shard
 def test_the_host_table_stays_off_where_not_validated_under_a_plugin_or_for_a_dummy_load(
     ngram_layer, monkeypatch
 ):
-    """gfx90a, for one, a framework plugin and `--load_dummy`: the table stays
-    the HBM embedding."""
+    """gfx90a, for one, a framework plugin that did not ask for the host table
+    and `--load_dummy`: the table stays the HBM embedding."""
     from atom.model_ops.qwen4_exp import ple_layer
 
     monkeypatch.setattr(ple_layer, "get_gfx_runtime", lambda: "gfx90a")
@@ -338,7 +340,9 @@ def test_the_host_table_stays_off_where_not_validated_under_a_plugin_or_for_a_du
     assert isinstance(layer.ngram_embedding, ple_layer._Qwen4ExpEmbedding)
     monkeypatch.setattr(ple_layer, "is_plugin_mode", lambda: False)
     monkeypatch.setattr(
-        ple_layer, "get_current_atom_config", lambda: SimpleNamespace(load_dummy="zero")
+        ple_layer,
+        "get_current_atom_config",
+        lambda: SimpleNamespace(load_dummy="zero", plugin_config=None),
     )
     layer = ngram_layer(True)
     assert isinstance(layer.ngram_embedding, ple_layer._Qwen4ExpEmbedding)

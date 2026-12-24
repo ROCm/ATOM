@@ -430,8 +430,40 @@ python -m sglang.bench_serving --backend sglang --host 127.0.0.1 --port 30080 \
 - Use BF16 KV and page size 64. Pure TP2/TP4 with BF16 MTP uses the gfx942
   configuration above. Other platforms, expert quantization formats and TP
   sizes are outside that configuration's validation scope.
-- Leave PLE embeddings in Native ATOM; do not enable PLE embedding offload.
-  The memory fraction above leaves room for plugin-owned QSA indexer caches.
+- Leave PLE embeddings in Native ATOM; do not enable PLE embedding offload
+  for the TP2 / TP4 gfx942 configuration above. The memory fraction above leaves
+  room for plugin-owned QSA indexer caches.
+- TP1 only: to keep the ~95 GiB PLE n-gram table out of HBM, pass
+  `--ple-offload-embedding`. The table is then page-locked host memory read
+  over UVA.
+  It stays in HBM, and the server logs why, unless all of these hold:
+  SGLang runs TP1 (at TP2 / TP4 the flag is ignored); its in-effect load format
+  runs ATOM's loader (`auto`, `pt`, `safetensors`, `npcache`, `fastsafetensors`
+  or `instanttensor`, not `dummy`, `sharded_state`, `remote` or
+  `remote_instance`; a remote-URL model path resolves `--load-format auto` to
+  `remote`) and SGLang's weight cache is off (`--weight-cache-mode off`, the
+  default; `client` and `daemon` load through an IPC cache that skips ATOM's
+  loader); `ATOM_ENGRAM_UVA` is left at its default `1`; the GPU is
+  gfx950 or gfx942; and page-locking succeeds.
+  The page-locked table is userptr memory (ROCr's default, which ATOM leaves),
+  and memory compaction can migrate it and stall decode: set
+  `vm.compact_unevictable_allowed=0` and `vm.compaction_proactiveness=0`. A
+  ROCm 7 launcher may export `HSA_USERPTR_FOR_PAGED_MEM=0` for GTT memory
+  instead.
+  Before assuming the table left HBM, check the server log for
+  `n-gram table page-locked on the host, <size> GiB on this rank`. A refusal
+  logs `PLE n-gram table: in HBM (<cause>)` (causes:
+  `plugin mode, ple_host_table off`, `ATOM_ENGRAM_UVA=0`, `host table not
+  validated on <arch>`, `dummy load`). With `--ple-offload-embedding` passed, a
+  TP size other than 1, a load format that does not run ATOM's loader or a
+  weight cache that is not off also logs
+  `PLE n-gram table: ple_host_table off (<reason>)` before it, naming the TP
+  size, the load format or the weight cache mode; at TP1 with a supported load
+  format and the weight cache off that line does not appear. `ATOM_ENGRAM_UVA=0` and an arch that is not validated are
+  separate placement refusals: each logs only its own `in HBM` line. A failed
+  pin is a warning, `page-locking the n-gram table on the host failed; falling
+  back to HBM`. Only TP1 has been run; there is no TP2 / TP4 run and no
+  accuracy or performance result.
 - Validation covers text requests, concurrent mixed lengths, long prompts,
   slot reuse, and eager fallback above the largest captured batch followed by
   graph replay. It does not establish

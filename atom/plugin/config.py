@@ -31,6 +31,92 @@ def get_sglang_server_args():
     return get_server_args()
 
 
+# SGLang load formats served by its DefaultModelLoader (model_loader/loader.py:
+# get_model_loader's last line; load_weights_only calls model.load_weights), which
+# reaches ATOM's loader. The dummy, sharded_state, remote and remote_instance
+# loaders bypass it, and so does a loader class.
+SGLANG_ATOM_LOAD_FORMATS = (
+    "auto",
+    "pt",
+    "safetensors",
+    "npcache",
+    "fastsafetensors",
+    "instanttensor",
+)
+
+
+def _sglang_model_value(name: str) -> Any:
+    """``runtime_context.get_model().<name>``, the in-effect value of a model
+    option SGLang's loader is chosen from. ``None`` when it cannot be read (an
+    SGLang without ``runtime_context``, one that has not published its config
+    yet, or one without that option): a raw ``server_args`` value is then no
+    evidence of what loads."""
+    try:
+        from sglang.srt.runtime_context import get_model
+
+        return getattr(get_model(), name)
+    except (ImportError, ValueError, AttributeError) as exc:
+        # No runtime_context (ImportError), config not published yet (ValueError)
+        # or no such leaf (AttributeError).
+        logger.debug("SGLang's in-effect %s is unreadable: %r", name, exc)
+        return None
+
+
+def _sglang_load_format() -> Any:
+    """The load format SGLang's loader is chosen from: the in-effect
+    ``runtime_context.get_model().load_format``. SGLang resolves a remote-URL
+    or runai model path (and a gguf or mistral checkpoint) away from the raw
+    ``server_args.load_format``, which stays ``auto``."""
+    return _sglang_model_value("load_format")
+
+
+def _sglang_weight_cache_mode() -> Any:
+    """SGLang's in-effect ``runtime_context.get_model().weight_cache_mode``:
+    anything but ``off`` makes it load through its IPC weight cache, whatever
+    the load format."""
+    return _sglang_model_value("weight_cache_mode")
+
+
+def _sglang_ple_host_table(ple_offload_embedding: Any, tp_size: int) -> bool:
+    """Whether the Qwen3.8 PLE n-gram table may live on the host under SGLang:
+    the operator passed --ple-offload-embedding (None: not passed, which SGLang
+    resolves to off on ROCm), SGLang runs one tensor-parallel rank (the only
+    size validated), its in-effect load format runs ATOM's loader (its
+    process_weights_after_loading sets the table's shard bases) and its weight
+    cache is off (the IPC cache loader skips load_weights). A refusal of an
+    operator who asked logs its reason."""
+    if not ple_offload_embedding:
+        return False
+    if tp_size != 1:
+        logger.info(
+            "PLE n-gram table: ple_host_table off (--ple-offload-embedding is "
+            "validated at TP1 only, SGLang runs tp_size=%s)",
+            tp_size,
+        )
+        return False
+    raw = _sglang_load_format()
+    load_format = str(getattr(raw, "value", raw) or "").lower()
+    if load_format not in SGLANG_ATOM_LOAD_FORMATS:
+        logger.info(
+            "PLE n-gram table: ple_host_table off (SGLang's in-effect load "
+            "format is %r: it is unreadable or does not run ATOM's loader; "
+            "supported: %s)",
+            raw,
+            ", ".join(SGLANG_ATOM_LOAD_FORMATS),
+        )
+        return False
+    weight_cache_mode = _sglang_weight_cache_mode()
+    if weight_cache_mode != "off":
+        logger.info(
+            "PLE n-gram table: ple_host_table off (SGLang's weight cache mode "
+            "is %r: it is unreadable or not 'off', and the IPC weight cache "
+            "does not run ATOM's loader)",
+            weight_cache_mode,
+        )
+        return False
+    return True
+
+
 def _get_sglang_tbo_flags(enable_two_batch_overlap: bool) -> tuple[bool, bool]:
     """Translate SGLang's TBO switch and ATOM mode into ATOM config flags."""
     if not enable_two_batch_overlap:
@@ -77,6 +163,10 @@ class PluginConfig:
     # rtp-llm specific
     rtpllm_model_config: Any = None
     rtpllm_parallelism_config: Any = None
+
+    # The framework runs ATOM's own weight loader and the operator asked for
+    # the Qwen3.8 PLE n-gram table on the host. Only SGLang sets it.
+    ple_host_table: bool = False
 
 
 def _get_sglang_prefill_cp_config(server_args) -> tuple[bool, str]:
@@ -816,6 +906,10 @@ def _generate_atom_config_from_sglang_config(config: Any):
         sglang_aiter_rank_id=sglang_aiter_rank_id,
         sglang_dist_init_addr=sglang_dist_init_addr,
         sglang_port_args=sglang_port_args,
+        ple_host_table=_sglang_ple_host_table(
+            getattr(server_args, "ple_offload_embedding", None),
+            server_args.tp_size,
+        ),
     )
 
     # SGLang sets enable_dp_attention=True when enabling prefill context

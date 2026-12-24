@@ -206,10 +206,20 @@ def _host_table_available() -> bool:
     if torch.version.hip is None or torch.empty(0).device.type != "cuda":
         return False
     if is_plugin_mode():
-        # A framework's own loader (e.g. SGLang --load-format dummy) runs no
-        # process_weights_after_loading, so shard_bases would stay zero.
-        logger.info("PLE n-gram table: in HBM (plugin mode)")
-        return False
+        # The framework side decides whether ATOM's loader runs and the
+        # operator asked for the host table (PluginConfig.ple_host_table); its
+        # atom.plugin.config logs why it refused an operator who asked.
+        plugin_config = get_current_atom_config().plugin_config
+        if plugin_config is None:
+            logger.info("PLE n-gram table: in HBM (plugin mode, no plugin_config)")
+            return False
+        if not plugin_config.ple_host_table:
+            logger.info(
+                "PLE n-gram table: in HBM (plugin mode, ple_host_table off: "
+                "--ple-offload-embedding not passed, or refused by the "
+                "'PLE n-gram table: ple_host_table off' line above)"
+            )
+            return False
     if not envs.ATOM_ENGRAM_UVA:
         logger.info("PLE n-gram table: in HBM (ATOM_ENGRAM_UVA=0)")
         return False
@@ -218,7 +228,10 @@ def _host_table_available() -> bool:
         logger.info("PLE n-gram table: in HBM (host table not validated on %s)", arch)
         return False
     # A dummy load has nothing to page-lock; the loader fills the HBM embedding.
-    return not get_current_atom_config().load_dummy
+    if get_current_atom_config().load_dummy:
+        logger.info("PLE n-gram table: in HBM (dummy load)")
+        return False
+    return True
 
 
 class _Qwen4ExpHostEmbedding(HostTableHooks, nn.Module):

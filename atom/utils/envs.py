@@ -1936,9 +1936,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # its own, so the switch is for taking the host path deliberately.
     # Also governs the Qwen3.8 PLE n-gram table (~95 GiB): page-locked on the
     # host and read over UVA by default on gfx950 / gfx942, in HBM elsewhere,
-    # for a dummy load, under the SGLang / RTP-LLM plugins and with 0, except
+    # for a dummy load, under the vLLM / RTP-LLM plugins and with 0, except
     # where Qwen Mono serves the deployment (`atom/models/qwen38/mono/ple.py`),
-    # which ignores it.
+    # which ignores it. Under the SGLang plugin it is in HBM unless the operator
+    # passed --ple-offload-embedding, SGLang runs TP1, its in-effect load
+    # format runs ATOM's loader and its weight cache is off (the conditions
+    # listed in docs/environment_variables.md).
     "ATOM_ENGRAM_UVA": lambda: os.getenv("ATOM_ENGRAM_UVA", "1") == "1",
     # Where the compressed-vocab table is cached between runs. The table is
     # reproducible from the tokenizer, so this only trades startup time for
