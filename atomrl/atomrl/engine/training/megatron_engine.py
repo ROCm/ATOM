@@ -35,6 +35,7 @@ import torch.nn.functional as F
 
 from atomrl.algorithms.loss_functions import (
     asymmetric_clip_loss,
+    gspo_loss,
     policy_gradient_loss,
     reference_kl_penalty,
 )
@@ -2321,6 +2322,21 @@ class MegatronEngine(BaseEngine):
                 clip_ratio_c=float(cfg_fn("clip_ratio_c", 0.0)),
                 batch_num_tokens=batch_num_tokens,
                 dp_size=dp_size,
+                rollout_is_weights=rollout_is_weights,
+            )
+        elif (
+            algo_name == AlgorithmName.GRPO.value and cfg_fn("loss_mode", "") == "gspo"
+        ):
+            loss, _ = gspo_loss(
+                token_lp,
+                old_lp,
+                adv,
+                cfg_fn("clip_ratio", 0.2),
+                clip_low=cfg_fn("clip_ratio_low", None),
+                clip_high=cfg_fn("clip_ratio_high", None),
+                mask=mask,
+                dp_size=dp_size,
+                global_batch_size=global_batch_size,
                 rollout_is_weights=rollout_is_weights,
             )
         elif algo_name == AlgorithmName.GRPO.value:

@@ -22,6 +22,7 @@ import torch.distributed as dist
 
 from atomrl.algorithms.loss_functions import (
     asymmetric_clip_loss,
+    gspo_loss,
     policy_gradient_loss,
     reduce_reported_loss,
     reference_kl_penalty,
@@ -716,6 +717,22 @@ class MegatronBaseEngine(BaseEngine):
                     dp_size=dp,
                     rollout_is_weights=ris,
                 )
+            if (
+                algo_name == AlgorithmName.GRPO.value
+                and cfg_fn("loss_mode", "") == "gspo"
+            ):
+                return gspo_loss(
+                    token_lp,
+                    old_lp,
+                    adv,
+                    cfg_fn("clip_ratio", 0.2),
+                    clip_low=cfg_fn("clip_ratio_low", None),
+                    clip_high=cfg_fn("clip_ratio_high", None),
+                    mask=mask,
+                    dp_size=dp,
+                    global_batch_size=global_batch_size,
+                    rollout_is_weights=ris,
+                )[0]
             if algo_name == AlgorithmName.GRPO.value:
                 return asymmetric_clip_loss(
                     token_lp,

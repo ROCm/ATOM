@@ -13,7 +13,11 @@ from torch import Tensor
 
 from atomrl.algorithms.advantage_estimators import _response_mask_from_batch
 from atomrl.algorithms.base_algorithm import BaseAlgorithm
-from atomrl.algorithms.loss_functions import asymmetric_clip_loss, reference_kl_penalty
+from atomrl.algorithms.loss_functions import (
+    asymmetric_clip_loss,
+    gspo_loss,
+    reference_kl_penalty,
+)
 from atomrl.core.protocol import DataProto
 from atomrl.core.registry import ALGORITHM_REGISTRY
 from atomrl.core.types import AlgorithmName
@@ -64,23 +68,40 @@ class GRPOAlgorithm(BaseAlgorithm):
         if loss_agg_mode == "token-mean" and batch_num_tokens is None and dp_size > 1:
             token_mask = mask if mask is not None else torch.ones_like(logp)
             batch_num_tokens = int(token_mask.sum().item()) * dp_size
-        pg = asymmetric_clip_loss(
-            logp,
-            old_logp,
-            adv_tok,
-            float(clip_low),
-            float(clip_high),
-            mask=mask,
-            batch_num_tokens=batch_num_tokens,
-            dp_size=dp_size,
-            loss_agg_mode=loss_agg_mode,
-            global_batch_size=global_batch_size,
-            rollout_is_weights=rollout_is_weights,
-        )
+        algo = self._config.algorithm
+        stats = {}
+        if algo.loss_mode == "gspo":
+            pg, stats = gspo_loss(
+                logp,
+                old_logp,
+                adv_tok,
+                clip_low,
+                clip_low=algo.clip_ratio_low,
+                clip_high=algo.clip_ratio_high,
+                mask=mask,
+                dp_size=dp_size,
+                global_batch_size=global_batch_size,
+                rollout_is_weights=rollout_is_weights,
+            )
+        else:
+            pg = asymmetric_clip_loss(
+                logp,
+                old_logp,
+                adv_tok,
+                float(clip_low),
+                float(clip_high),
+                mask=mask,
+                batch_num_tokens=batch_num_tokens,
+                dp_size=dp_size,
+                loss_agg_mode=loss_agg_mode,
+                global_batch_size=global_batch_size,
+                rollout_is_weights=rollout_is_weights,
+            )
 
         loss = pg
         metrics: dict[str, Any] = {"loss_pg": float(pg.detach().cpu())}
 
+        metrics.update({k: float(v) for k, v in stats.items()})
         ref_kl = reference_kl_penalty(
             self._config.algorithm.name,
             self._kl_settings,

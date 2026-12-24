@@ -26,6 +26,7 @@ import torch.nn.functional as F
 from atomrl.algorithms.advantage_estimators import aligned_response_mask
 from atomrl.algorithms.loss_functions import (
     asymmetric_clip_loss,
+    gspo_loss,
     policy_gradient_loss,
     reduce_reported_loss,
     reference_kl_penalty,
@@ -1040,6 +1041,22 @@ class AtomActorWorker(BaseWorker):
                     dp_size=dp,
                     rollout_is_weights=ris,
                 )
+            if (
+                algo_name == AlgorithmName.GRPO.value
+                and _cfg("loss_mode", "") == "gspo"
+            ):
+                return gspo_loss(
+                    token_log_probs,
+                    old_logp,
+                    adv,
+                    _cfg("clip_ratio", 0.2),
+                    clip_low=_cfg("clip_ratio_low", None),
+                    clip_high=_cfg("clip_ratio_high", None),
+                    mask=mask,
+                    dp_size=dp,
+                    global_batch_size=global_batch_size,
+                    rollout_is_weights=ris,
+                )[0]
             if algo_name == AlgorithmName.GRPO.value:
                 return asymmetric_clip_loss(
                     token_log_probs,

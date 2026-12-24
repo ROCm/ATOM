@@ -30,6 +30,7 @@ __all__ = [
     "asymmetric_clip_loss",
     "entropy_bonus",
     "gmpo_loss",
+    "gspo_loss",
     "hidden_state_loss",
     "opd_kl_divergence",
     "policy_gradient_loss",
@@ -269,6 +270,54 @@ def asymmetric_clip_loss(
         batch_num_tokens=batch_num_tokens,
         global_batch_size=global_batch_size,
     )
+
+
+def gspo_loss(
+    logprobs: Tensor,
+    old_logprobs: Tensor,
+    advantages: Tensor,
+    clip_ratio: float,
+    *,
+    clip_low: float | None = None,
+    clip_high: float | None = None,
+    mask: Tensor | None = None,
+    rollout_is_weights: Tensor | None = None,
+    dp_size: int = 1,
+    global_batch_size: int | None = None,
+) -> tuple[Tensor, dict[str, Tensor]]:
+    """Lumen-RL GSPO (arXiv:2507.18071), selected by algorithm.loss_mode=gspo.
+
+    Each response shares one geometric-mean ratio in the forward pass.
+    Keep the gradient local to each token even with token-wise rollout IS.
+    """
+    if mask is None:
+        mask = torch.ones_like(logprobs)
+    delta = logprobs - old_logprobs
+    length = mask.sum(-1, keepdim=True).clamp_min(1)
+    mean_delta = (delta * mask).sum(-1, keepdim=True) / length
+    log_ratio = logprobs - logprobs.detach() + mean_delta.detach()
+    ratio = log_ratio.clamp_max(10.0).exp()
+    clipped = ratio.clamp(1 - (clip_low or clip_ratio), 1 + (clip_high or clip_ratio))
+    raw = -advantages * ratio
+    bounded = -advantages * clipped
+    pg = torch.maximum(raw, bounded)
+    if rollout_is_weights is not None:
+        pg = pg * rollout_is_weights
+    loss = agg_loss(
+        pg,
+        mask,
+        "seq-mean-token-mean",
+        dp_size=dp_size,
+        global_batch_size=global_batch_size,
+    )
+    with torch.no_grad():
+        count = mask.sum().clamp_min(1)
+        stats = {
+            "actor/pg_clipfrac": ((bounded > raw).float() * mask).sum() / count,
+            "actor/ppo_kl": -(delta * mask).sum() / count,
+            "actor/pg_clipfrac_lower": loss.new_zeros(()),
+        }
+    return loss, stats
 
 
 def gmpo_loss(
