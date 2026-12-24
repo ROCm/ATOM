@@ -9,6 +9,7 @@ import numpy as np
 import torch
 
 from atom.config import get_current_atom_config
+from atom.distributed.shm_dp_sync import get_dp_cpu_sync
 from atom.utils import envs
 from atom.utils.tbo.ubatch_splitting import (
     NUM_TBO_UBATCHES,
@@ -184,29 +185,28 @@ def sync_dp_metadata(
     tbo_fields = 9 if tbo_on else 5
     dspark_on = max_seqlen_q is not None
     n_fields = tbo_fields + (1 if dspark_on else 0)
-    local = torch.zeros(n_fields, dtype=torch.int32, device="cpu")
-    local[0] = scheduled_tokens
-    local[1] = scheduled_bs
-    local[2] = 1 if is_prefill else 0
-    local[3] = 1 if needs_eager else 0
-    local[4] = final_requests
+    fields = [
+        scheduled_tokens,
+        scheduled_bs,
+        int(is_prefill),
+        int(needs_eager),
+        final_requests,
+    ]
     if tbo_on:
-        local[5] = 1 if local_meets_min_tokens else 0
-        local[6] = 1 if local_can_split else 0
-        local[7] = local_ub_tokens[0]
-        local[8] = local_ub_tokens[1]
+        fields += [int(local_meets_min_tokens), int(local_can_split), *local_ub_tokens]
     if dspark_on:
-        local[tbo_fields + 0] = max_seqlen_q
+        fields.append(max_seqlen_q)
 
-    # A group of one is its own row, with nothing to exchange.
-    gathered = [local]
-    if dp_size > 1:
-        gathered = [
-            torch.empty(n_fields, dtype=torch.int32, device="cpu")
-            for _ in range(dp_size)
-        ]
+    # A group of one is its own column, with nothing to exchange.
+    if dp_size <= 1:
+        sync = np.array(fields, dtype=np.int32).reshape(n_fields, 1)
+    elif (sync_obj := get_dp_cpu_sync(dp_group)) is not None:
+        sync = sync_obj.all_gather_i32(fields)
+    else:
+        local = torch.tensor(fields, dtype=torch.int32, device="cpu")
+        gathered = [torch.empty_like(local) for _ in range(dp_size)]
         torch.distributed.all_gather(gathered, local, group=dp_group)
-    sync = torch.stack(gathered, dim=1).numpy()  # [n_fields, dp_size]
+        sync = torch.stack(gathered, dim=1).numpy()  # [n_fields, dp_size]
 
     scheduled_tokens_per_dp_rank = sync[0]
     np.copyto(running_tokens_per_dp_rank, scheduled_tokens_per_dp_rank)

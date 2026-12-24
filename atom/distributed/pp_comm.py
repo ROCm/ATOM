@@ -4,17 +4,20 @@
 import logging
 import pickle
 from dataclasses import dataclass
+from urllib.parse import urlparse
 
 import torch
 from aiter.dist.parallel_state import (
     _split_tensor_dict,
     ensure_model_parallel_initialized,
+    get_dp_group,
     get_pp_group,
     get_tp_group,
     init_distributed_environment,
 )
 from aiter.ops.communication import set_custom_all_reduce
 
+from atom.distributed.shm_dp_sync import init_dp_cpu_sync
 from atom.models.utils import IntermediateTensors
 from atom.utils import envs
 
@@ -86,6 +89,9 @@ def init_pp_aware_dist_env(
         prefill_context_model_parallel_size=prefill_context_model_parallel_size,
         device_communicators=device_communicators,
     )
+    if device_communicators and data_parallel_size > 1:
+        host = urlparse(distributed_init_method).hostname or ""
+        init_dp_cpu_sync(get_dp_group().cpu_group, master_ip=host)
 
     # No per-rank signal/input-buffer registration here (this used to copy
     # aiter init_dist_env's signal/buffer block). All of it was vestigial --

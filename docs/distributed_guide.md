@@ -7,7 +7,7 @@ ATOM (AiTer Optimized Model) supports three parallelism strategies for distribut
 | Parallelism | CLI Flag | Purpose | Communication |
 |-------------|----------|---------|---------------|
 | Tensor Parallel (TP) | `-tp N` / `--tensor-parallel-size N` | Shard weights across GPUs | NCCL AllReduce |
-| Data Parallel (DP) | `-dp N` / `--data-parallel-size N` | Replicate model, split requests | Gloo AllReduce (CPU) |
+| Data Parallel (DP) | `-dp N` / `--data-parallel-size N` | Replicate model, split requests | `/dev/shm` ring / 2-level TCP mesh (CPU; Gloo fallback) |
 | Sequence Parallel (SP) | `-sp N` / `--sequence-parallel-size N` | Split each batch's tokens across GPUs (Ulysses; `-tp 1`, `-pp 1`, DP1, no EP / TBO / speculative decoding / KV transfer / RapidServe / image input, MHA with heads divisible across the ranks; validated only on MiniMax-M3 MXFP4 at SP4; KV replication, i.e. fewer KV heads than SP ranks, untested) | NCCL All-to-All, AllGather/ReduceScatter |
 | Expert Parallel (EP) | `--enable-expert-parallel` | Distribute MoE experts across GPUs | MORI All-to-All |
 | DP Attention | `--enable-dp-attention` | Flatten DP into TP for MoE layers | NCCL AllGather/ReduceScatter |
@@ -103,19 +103,22 @@ def _init_data_parallel(self, config):
     assert dp_size > 1
     assert local_dp_rank is not None
 
+    pc = config.parallel_config
+    raise_timeout_if_dp_spans_nodes(pc)
     self.dp_rank = dp_rank
-    self.dp_group = config.parallel_config.stateless_init_dp_group()
+    self.dp_group = pc.stateless_init_dp_group()
+    init_dp_cpu_sync(self.dp_group, pc.data_parallel_master_ip)
 ```
 
 The `stateless_init_dp_group()` method (in `ParallelConfig`) calls `stateless_init_torch_distributed_process_group()` with the `gloo` backend, creating an isolated process group that does not interfere with the NCCL TP group.
 
 ### Synchronized busy loop
 
-The DP busy loop overrides the base `EngineCore.busy_loop()` to synchronize state across DP ranks: every round by default, every N paired rounds after a busy sync with `ATOM_DP_SYNC_INTERVAL` (see [DP state sync interval](#dp-state-sync-interval)). The `_sync_dp_state()` method packs eight signals into an int64 tensor and performs a single `AllReduce(MAX)`:
+The DP busy loop overrides the base `EngineCore.busy_loop()` to synchronize state across DP ranks: every round by default, every N paired rounds after a busy sync with `ATOM_DP_SYNC_INTERVAL` (see [DP state sync interval](#dp-state-sync-interval)). The `_sync_dp_state()` method packs eight int64 signals and reduces them element-wise with `group_max_each(..., self.dp_group)`:
 
 ```python
 # State synced: [has_unfinished, shutdown, held, hidden, decoding, ready_id, -ready_id, expired]
-state_tensor = torch.tensor(
+synced = group_max_each(
     [
         int(local_has_unfinished),
         int(local_shutdown),
@@ -126,12 +129,11 @@ state_tensor = torch.tensor(
         -ready_id,
         dp_id if slot and time.time() >= slot[2]["deadline"] else 0,
     ],
-    dtype=torch.int64, device="cpu",
-)
-torch.distributed.all_reduce(
-    state_tensor, op=torch.distributed.ReduceOp.MAX, group=self.dp_group
+    self.dp_group,
 )
 ```
+
+Under default `ATOM_DP_SYNC_BACKEND=auto`, `group_max_each` (and the other per-step DP CPU collectives) routes through the DP group's bound lock-free `/dev/shm` atomic ring on a single node or a 2-level `/dev/shm` + leader `TCP_NODELAY` mesh across nodes, falling back lockstep to `GlooDpCpuSync` (`torch.distributed.all_reduce`) when `/dev/shm` transport is disabled (`ATOM_DP_SYNC_BACKEND=gloo`) or unavailable.
 
 This ensures:
 - **All ranks run a step together**: when any rank has unfinished work, every rank steps, an idle one with a dummy batch. The step's phase and padded shape are agreed per step by `ForwardMode.decide`.
@@ -722,7 +724,7 @@ binding, and MoRI's `gpu_per_node`.
 
 ### DP state sync interval
 
-`ATOM_DP_SYNC_INTERVAL=N` reduces CPU Gloo state synchronization to once per
+`ATOM_DP_SYNC_INTERVAL=N` reduces per-round DP CPU state synchronization (over the bound `/dev/shm`, 2-level hierarchical, or Gloo transport) to once per
 N paired engine rounds after a sync that found unfinished work in the DP
 group. It applies to every DP > 1 run, single-node included; pipeline parallel
 uses its own stage loops and does not read it, and neither do `--enable-dwdp`

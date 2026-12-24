@@ -28,25 +28,6 @@ from atom.model_engine.engine_utility import (
 SOURCE = Path(__file__).resolve().parents[1] / "atom/model_engine/engine_core.py"
 
 
-class _Scalar:
-    def __init__(self, value):
-        self.value = value
-
-    def item(self):
-        return self.value
-
-
-class _Tensor:
-    def __init__(self, values):
-        self.values = list(values)
-
-    def __getitem__(self, index):
-        return _Scalar(self.values[index])
-
-    def tolist(self):
-        return list(self.values)
-
-
 class _Group:
     def __init__(self, size, same_round=True):
         self.barrier = threading.Barrier(size, timeout=5)
@@ -167,18 +148,14 @@ def _run(
         )
 
         def group_max_each(values, group, e=engine):
-            if startup_error is not None:
+            kind = "state" if len(values) == 8 else "bounds"
+            if kind == "bounds" and startup_error is not None:
                 raise startup_error
             # The real payload is int64.
             assert all(-(1 << 63) <= v < 1 << 63 for v in values), values
-            values = group.exchange(e.rank, "bounds", e.tick, values)
-            e.events.append(("bounds", e.tick))
-            return tuple(values)
-
-        def all_reduce(tensor, *, op, group, e=engine):
-            kind = "state"
-            tensor.values = group.exchange(e.rank, kind, e.tick, tensor.values)
+            values = group.exchange(e.rank, kind, e.tick, values)
             e.events.append((kind, e.tick))
+            return tuple(values)
 
         scope = {
             "DPSyncGate": DPSyncGate,
@@ -186,13 +163,6 @@ def _run(
             "group_max_each": group_max_each,
             "envs": SimpleNamespace(
                 ATOM_DP_SYNC_INTERVAL=interval, ATOM_METRICS_UPDATE_INTERVAL_S=1e9
-            ),
-            "torch": SimpleNamespace(
-                tensor=lambda values, **kw: _Tensor(values),
-                int64=None,
-                distributed=SimpleNamespace(
-                    all_reduce=all_reduce, ReduceOp=SimpleNamespace(MAX=None)
-                ),
             ),
             "time": SimpleNamespace(
                 monotonic=lambda: 0,

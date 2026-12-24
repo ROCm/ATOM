@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""Rank-local verdicts every rank of a CPU (gloo) process group takes alike.
+"""Rank-local verdicts every rank of a CPU process group takes alike (via its
+bound DP CPU sync transport when registered, else Gloo).
 
 Every rank must call these at the same point; ``group`` None is a single rank.
 """
@@ -10,15 +11,29 @@ from collections.abc import Sequence
 import torch
 import torch.distributed as dist
 
+from atom.distributed.shm_dp_sync import get_dp_cpu_sync
+
 
 def group_max_each(values: Sequence[int], group) -> tuple[int, ...]:
     """For each position of ``values``, the largest any rank of ``group``
     passed there, in one collective."""
     if group is None:
         return tuple(values)
+    if (sync := get_dp_cpu_sync(group)) is not None:
+        return sync.all_reduce_max_i64(values)
     flags = torch.tensor(list(values), dtype=torch.int64, device="cpu")
     dist.all_reduce(flags, op=dist.ReduceOp.MAX, group=group)
     return tuple(int(v) for v in flags.tolist())
+
+
+def group_sum_i64_inplace(tensor: torch.Tensor, group) -> None:
+    """In-place int64 element-wise SUM across ``group`` (no-op if None)."""
+    if group is None:
+        return
+    if (sync := get_dp_cpu_sync(group)) is not None:
+        sync.all_reduce_sum_i64_inplace(tensor)
+    else:
+        dist.all_reduce(tensor, op=dist.ReduceOp.SUM, group=group)
 
 
 def group_min_each(values: Sequence[int], group) -> tuple[int, ...]:

@@ -197,6 +197,11 @@ jobs:
           AITER_GIT_REF: ${{ inputs.aiter_commit }}
         run: bash .github/scripts/install_aiter_from_ref.sh
 
+      - name: Build ATOM C extensions in checkout
+        run: |
+          docker exec atom-benchmark bash -c \
+            "git config --global --add safe.directory /workspace && cd /workspace && SETUPTOOLS_SCM_PRETEND_VERSION_FOR_ATOM=0.0.0+bench.ci python3 setup.py build_ext --inplace -b /tmp/atom-build -t /tmp/atom-build"
+
       - name: Verify checked-out ATOM code
         run: |
           docker exec -i -e EXPECTED_ATOM_SHA="$(git rev-parse HEAD)" atom-benchmark python3 - <<'PY'

@@ -1,14 +1,13 @@
 from __future__ import annotations
 
-from importlib import import_module
 import runpy
 import subprocess
 from pathlib import Path
 
-from setuptools import setup
+from setuptools import Extension, setup
 from setuptools.command.build_py import build_py as _build_py
+from setuptools.command.editable_wheel import editable_wheel as _editable_wheel
 
-_editable_wheel = import_module("setuptools.command.editable_wheel").editable_wheel
 _ATOMESH_BUILT = False
 
 
@@ -56,6 +55,14 @@ class editable_install_atomesh(_editable_wheel):
 
 setup(
     use_scm_version=True,
+    ext_modules=[
+        Extension(
+            "atom.distributed._shm_dp_sync",
+            sources=["atom/distributed/_shm_dp_sync.c"],
+            extra_compile_args=["-O3", "-fno-strict-aliasing"],
+            optional=True,
+        ),
+    ],
     cmdclass={
         "build_py": install_atomesh,
         "editable_wheel": editable_install_atomesh,

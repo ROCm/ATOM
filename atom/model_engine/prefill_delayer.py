@@ -139,15 +139,16 @@ fires smaller — that is a request-routing problem, out of scope here.
 
 Cross-DP comms
 --------------
-Single ``all_reduce(SUM)`` over a 14-int64 cpu buffer (gloo-safe). Booleans are
-encoded as 0/1 and read back as ``sum > 0`` (logical OR). All timing is
-tick-based (``hold_ticks``), which is deterministic across ranks — no per-rank
-wall-clock, so ranks never diverge on a timeout boundary. The cost gate's step
-times (t_decode a decode step, t_prefill a prefill step per unit of chunk cost)
-are per-rank wall-clock averages, but they cross the collective and every rank
-decides on their identical means. Fail-open on a
-collective error (a peer dying should not crash schedule()); the guarded
-DP-state barrier drives shutdown.
+Single int64 ``SUM`` reduction over the CPU buffer (routed through the bound
+``ShmDpCpuSync`` / hierarchical transport when available, else Gloo
+``all_reduce(SUM)``). Booleans are encoded as 0/1 and read back as ``sum > 0``
+(logical OR). All timing is tick-based (``hold_ticks``), which is deterministic
+across ranks — no per-rank wall-clock, so ranks never diverge on a timeout
+boundary. The cost gate's step times (t_decode a decode step, t_prefill a
+prefill step per unit of chunk cost) are per-rank wall-clock averages, but they
+cross the collective and every rank decides on their identical means. Collective
+errors propagate out of ``should_allow_prefill()`` rather than failing open, so
+a broken DP transport aborts the step instead of letting ranks diverge.
 """
 
 from __future__ import annotations
@@ -159,6 +160,8 @@ from collections.abc import Callable
 from typing import NamedTuple
 
 import torch
+
+from atom.distributed.group_agreement import group_sum_i64_inplace
 
 logger = logging.getLogger(__name__)
 
@@ -1054,21 +1057,7 @@ class PrefillDelayer:
             buf[at + _ADAPT_FIXED : at + _ADAPT_FIXED + self.dp_size] = 0
             buf[at + _ADAPT_FIXED + self._rank] = int(self._adapt_last_tokens)
             self._adapt_last_tokens = 0
-        if self.cpu_group is not None:
-            try:
-                torch.distributed.all_reduce(
-                    self._reduce_buf,
-                    op=torch.distributed.ReduceOp.SUM,
-                    group=self.cpu_group,
-                )
-            except RuntimeError:
-                logger.warning(
-                    "PrefillDelayer all_reduce failed (peer down?); admitting "
-                    "prefill and deferring to the DP-state shutdown barrier."
-                )
-                self._reset()
-                self.rank_prefill_costs = []
-                return PrefillDecision(allow=True, prefillable_ranks=0)
+        group_sum_i64_inplace(self._reduce_buf, self.cpu_group)
 
         # One readback for all slots (a single .tolist() beats per-slot .item()
         # boundary crossings on this per-tick hot path).
