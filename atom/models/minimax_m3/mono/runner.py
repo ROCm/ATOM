@@ -394,7 +394,7 @@ class MonoDecodeRunner:
                 aux.append(self.h[: res.shape[0]].clone())
         hidden = self.finish_step(res, aux_layers, aux)
         if aux_layers:
-            validate_aux_hidden_state_count(aux, aux_layers)
+            validate_aux_hidden_state_count(aux, aux_layers, 0)  # mono refuses PP
         if self.timeline is not None:
             self.timeline.step_done(res.shape[0])
         return (hidden, aux) if aux_layers else hidden

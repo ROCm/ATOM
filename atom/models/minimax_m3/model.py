@@ -1678,7 +1678,9 @@ class MiniMaxM3Model(nn.Module):
         if self.end_layer in aux_layers:
             aux_hidden_states.append(residual.clone())
         if aux_layers:
-            validate_aux_hidden_state_count(aux_hidden_states, aux_layers)
+            validate_aux_hidden_state_count(
+                aux_hidden_states, aux_layers, self.start_layer
+            )
             return hidden_states, aux_hidden_states
         return hidden_states
 

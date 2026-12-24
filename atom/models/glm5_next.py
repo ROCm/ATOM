@@ -1202,7 +1202,9 @@ class Glm5NextModel(nn.Module):
         # learned reduction here; this one has no parameters).
         hidden_states = self.norm(residual.mean(dim=-2))
         if aux_layers:
-            validate_aux_hidden_state_count(aux_hidden_states, aux_layers)
+            validate_aux_hidden_state_count(
+                aux_hidden_states, aux_layers, self.start_layer
+            )
             return hidden_states, aux_hidden_states
         return hidden_states
 

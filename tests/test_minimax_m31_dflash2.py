@@ -348,7 +348,9 @@ def test_minimax_plugin_one_based_aux_layers_materialize_six_states_and_off_is_p
     monkeypatch.setattr(
         minimax,
         "validate_aux_hidden_state_count",
-        lambda captured, configured: validated.append((len(captured), configured)),
+        lambda captured, configured, start_layer: validated.append(
+            (len(captured), configured, start_layer)
+        ),
         raising=False,
     )
     model = minimax.MiniMaxM3Model.__new__(minimax.MiniMaxM3Model)
@@ -383,7 +385,7 @@ def test_minimax_plugin_one_based_aux_layers_materialize_six_states_and_off_is_p
     for tap, layer in zip(taps, one_based, strict=True):
         assert tap.shape == (2, 4)
         assert torch.all(tap == layer * (layer + 1) / 2)
-    assert validated == [(6, one_based)]
+    assert validated == [(6, one_based, 0)]
 
     profile = next(
         profile
