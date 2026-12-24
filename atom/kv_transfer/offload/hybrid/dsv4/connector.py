@@ -67,7 +67,7 @@ from atom.kv_transfer.offload._offload_common import (
     tier_lookup_kwargs,
     tokens_to_tensor,
     validated_kv_role,
-    wait_stream_fence,
+    wait_load_fence,
 )
 from atom.kv_transfer.offload.hybrid.dsv4.codec import (
     HEADER_BYTES,
@@ -1402,7 +1402,7 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
                 loaded = False
             else:
                 # One wait covers both writes: the PAGE blocks and the SLOT.
-                wait_stream_fence(forward_fence)
+                wait_load_fence(forward_fence)
                 loaded = self._load_page(req)
                 if loaded:
                     loaded = self._load_slot(req, slot_reservation)

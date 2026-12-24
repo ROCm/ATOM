@@ -28,7 +28,7 @@ from atom.kv_transfer.offload._offload_common import (
     offload_save_abandon_timeout_s,
     pp_aware_rank_and_world,
     record_load_fence,
-    record_stream_fence,
+    record_save_fence,
 )
 from atom.kv_transfer.offload.dense.connector import (
     DenseOffloadConnector,
@@ -501,7 +501,7 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
                 self._store_failed_no_tier.add(op)
             return
         try:
-            ready_event = record_stream_fence()
+            ready_event = record_save_fence()
         except Exception:
             logger.exception(
                 "kimi_k3 offload: state store fence creation failed; failing "

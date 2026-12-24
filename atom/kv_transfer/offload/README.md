@@ -1470,16 +1470,16 @@ key unchanged. DSV4's SLOT boundary hashes start from the same `cache_seed`, as
 | Exact save generations aggregate across TP | `SaveOperationId`, aggregator | A failed or delayed rank from another save cannot commit a boundary. |
 | Dense save packs wait on the step's producer event | dense `start_load_kv`, `batched_from_gpu` | A non-final prefill chunk yields no token, so nothing else orders the save thread's pack stream after the producing kernels; `producer_fenced` in the transfer stats reports the wait was enqueued. Under PP the save frontier runs ahead of the forwards (`schedule()` advances it at dispatch), but it never covers the chunk of the batch whose metadata carries the save, and every stage takes metadata and batches in dispatch order: each records the event after enqueueing the forward of every chunk the save reads. |
 | Kimi-K3 state stores wait on the step's producer event | K3 `_start_state_stores`, `StateOffloadTier._do_store` | A checkpoint is READY once the batch carrying its slot->PAGE copy is issued, not once the copy has run, so the gather is ordered after the copy only by this event. |
-| Loads off the forward's stream wait for the forwards enqueued before them | dense / DSV4 `start_load_kv`, K3 `_start_state_loads`, `wait_stream_fence` | The previous owner of a freed block or slot may still have a forward running that writes it; see [Load fence](#load-fence). |
+| Loads off the forward's stream wait for the forwards enqueued before them | dense / DSV4 `start_load_kv`, K3 `_start_state_loads`, `wait_load_fence` | The previous owner of a freed block or slot may still have a forward running that writes it; see [Load fence](#load-fence). |
 
 ### Async save contract
 
 The dense KV save and the Kimi-K3 state store share one contract, written out
-above `record_stream_fence` in `_offload_common.py`:
+above `record_save_fence` in `_offload_common.py`:
 
 - **Fence.** One event per step, recorded on the current stream after the
-  writes the step's saves read are enqueued (`record_stream_fence`), is handed to
-  every save of the step; the save thread host-waits on it (`wait_stream_fence`)
+  writes the step's saves read are enqueued (`record_save_fence`), is handed to
+  every save of the step; the save thread host-waits on it (`wait_save_fence`)
   before it reads the source, and the KV save also passes it to `store()` for
   the pack stream. A fence that cannot be recorded fails the step's saves, and
   one that raises while waited on fails that save.
@@ -1508,7 +1508,8 @@ owner, not this one.
 
 `start_load_kv` therefore records one event on the current stream before it
 submits the step's loads (`record_load_fence`; the Kimi-K3 state loads record
-their own), and the load thread host-waits on it before it writes KV or state.
+their own), and the load thread host-waits on it (`wait_load_fence`) before it
+writes KV or state.
 
 - **Cost.** The load thread waits out the forwards queued at dispatch: at most
   the rest of one with deferred output, more on a pipeline-parallel stage or
@@ -1538,9 +1539,10 @@ corrupt write:
 - **Save fails** — `_guard` marks the request `done_save` (instead of leaving its
   blocks pinned forever); the request simply isn't persisted this time.
 - **Load fails / misses / cannot be fenced** — the worker reports
-  `failed_loading`; the scheduler wakes the seq to **recompute** into its already-allocated blocks, and
-  `load_failed` lowers the save floor so the recomputed `[hbm, lmc)` chunks get
-  stored again rather than being treated as already-persisted.
+  `failed_loading`; the scheduler wakes the seq to **recompute** into its
+  already-allocated blocks, and `load_failed` lowers the save floor so the
+  recomputed `[hbm, lmc)` chunks get stored again rather than being treated as
+  already-persisted.
 - **PAGE present, SLOT absent/corrupt/incompatible** — stateful load reports
   `failed_loading`; the PAGE prefix is not published. Missing AOS1, CRC failure,
   fingerprint/TP/boundary/size mismatch and malformed storage objects all take

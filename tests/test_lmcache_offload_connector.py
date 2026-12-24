@@ -58,7 +58,7 @@ from atom.kv_transfer.offload._block_gpu_connector import BlockGPUConnector
 from atom.kv_transfer.offload._offload_common import (
     OffloadSchedulerMixin,
     SaveLifecycle,
-    wait_stream_fence,
+    wait_save_fence,
 )
 from atom.kv_transfer.offload.dense.connector import (
     DenseOffloadConnector,
@@ -8504,7 +8504,7 @@ class TestBothSavePathsKeepTheAsyncSaveContract:
 
     def test_a_state_store_handed_no_fence_fails_before_it_reads(self):
         with pytest.raises(ValueError):
-            wait_stream_fence(None)
+            wait_save_fence(None)
         log = []
         codec = TestAStateStoreWaitsForTheCopyThatFillsItsUnits._Codec(log)
         tier = StateOffloadTier(codec)

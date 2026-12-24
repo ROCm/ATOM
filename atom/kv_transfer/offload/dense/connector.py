@@ -57,11 +57,12 @@ from atom.kv_transfer.offload._offload_common import (
     build_offload_engine,
     pp_aware_rank_and_world,
     record_load_fence,
-    record_stream_fence,
+    record_save_fence,
     salt_kwargs,
     tokens_to_tensor,
     validated_kv_role,
-    wait_stream_fence,
+    wait_load_fence,
+    wait_save_fence,
 )
 from atom.kv_transfer.offload.chunked_scheduler import (
     DENSE_PAGE_SOURCE_QUIESCENT_CHANNEL,
@@ -245,7 +246,7 @@ class DenseOffloadConnector(OffloadWorkerMixin, KVConnectorBase):
                     # rejects this step's saves; loads must still be submitted
                     # and report a terminal result.
                     try:
-                        save_ready_event = record_stream_fence()
+                        save_ready_event = record_save_fence()
                         self._save_fence_failure_logged = False
                     except Exception:
                         save_fence_failed = True
@@ -356,7 +357,7 @@ class DenseOffloadConnector(OffloadWorkerMixin, KVConnectorBase):
 
         # Ahead of the tier read too: `retrieve` reads and unpacks in one call.
         t_fence0 = time.perf_counter()
-        wait_stream_fence(forward_fence)
+        wait_load_fence(forward_fence)
         t_retrieve0 = time.perf_counter()
         fence_ms = (t_retrieve0 - t_fence0) * 1000
         self._reset_gpu_connector_transfer_stats()
@@ -431,7 +432,7 @@ class DenseOffloadConnector(OffloadWorkerMixin, KVConnectorBase):
         t_store0 = time.perf_counter()
         # Wait on the producing stream before this thread reads KV; the same
         # event is still handed to store() below.
-        wait_stream_fence(producer_event)
+        wait_save_fence(producer_event)
         self._reset_gpu_connector_transfer_stats()
         gpu_connector = self._engine.gpu_connector
         track_source = getattr(gpu_connector, "track_save_source", None)

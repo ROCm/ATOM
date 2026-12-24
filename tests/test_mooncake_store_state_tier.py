@@ -659,7 +659,7 @@ def test_a_store_dispatched_a_window_ago_packs_and_puts_nothing(k3_worker, monke
     worker, _backend, store = k3_worker()
     tier, codec = worker._state_tier, worker._state_tier.codec
     monkeypatch.setattr(
-        k3_connector, "record_stream_fence", lambda: SimpleNamespace(synchronize=int)
+        k3_connector, "record_save_fence", lambda: SimpleNamespace(synchronize=int)
     )
     packed, pack = [], codec._staged.pack_units
     monkeypatch.setattr(
