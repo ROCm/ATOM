@@ -729,6 +729,8 @@ def forward(model, positions: torch.Tensor, hidden_states: torch.Tensor, sp: Seq
                 aux_hidden_states.append(full)
     hidden = codes[:t]
     if aux_layers:
-        validate_aux_hidden_state_count(aux_hidden_states, aux_layers)
+        validate_aux_hidden_state_count(
+            aux_hidden_states, aux_layers, model.start_layer
+        )
         return hidden, aux_hidden_states
     return hidden

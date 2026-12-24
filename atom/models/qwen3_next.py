@@ -48,6 +48,7 @@ from atom.models.utils import (
     extract_layer_index,
     make_empty_intermediate_tensors_factory,
     make_layers,
+    materialize_aux_hidden_state,
     maybe_prefix,
     validate_aux_hidden_state_count,
     validate_aux_hidden_state_layers,
@@ -839,7 +840,7 @@ class Qwen3NextDecoderLayer(nn.Module):
     ) -> torch.Tensor:
         """Materialize this layer's completed post-FFN residual stream."""
         mlp_output, residual = output
-        return residual + mlp_output
+        return materialize_aux_hidden_state(mlp_output, residual)
 
     def forward(
         self,
@@ -1007,7 +1008,9 @@ class Qwen3NextModel(nn.Module):
         hidden_states, _ = self.norm(hidden_states, residual)
 
         if aux_layers:
-            validate_aux_hidden_state_count(aux_hidden_states, aux_layers)
+            validate_aux_hidden_state_count(
+                aux_hidden_states, aux_layers, self.start_layer
+            )
             return hidden_states, aux_hidden_states
         return hidden_states
 

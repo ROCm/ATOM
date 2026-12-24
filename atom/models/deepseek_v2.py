@@ -109,6 +109,7 @@ from atom.models.utils import (
     is_neox_rope_style,
     make_empty_intermediate_tensors_factory,
     make_layers,
+    materialize_aux_hidden_state,
     maybe_prefix,
     validate_aux_hidden_state_count,
     validate_aux_hidden_state_layers,
@@ -2712,9 +2713,10 @@ class DeepseekV2DecoderLayer(nn.Module):
                 f"{getattr(mlp_output, 'shape', None)} and "
                 f"{getattr(residual, 'shape', None)}"
             )
-        if self.fuse_ar_input_norm:
-            mlp_output = tensor_model_parallel_all_reduce(mlp_output)
-        return residual + mlp_output
+        all_reduce = (
+            tensor_model_parallel_all_reduce if self.fuse_ar_input_norm else None
+        )
+        return materialize_aux_hidden_state(mlp_output, residual, all_reduce)
 
 
 def use_replicated_vocab_embed(config: PretrainedConfig) -> bool:
@@ -2871,7 +2873,9 @@ class DeepseekV2Model(nn.Module):
         hidden_states, _ = self.norm(hidden_states, residual)
 
         if aux_layers:
-            validate_aux_hidden_state_count(aux_hidden_states, aux_layers)
+            validate_aux_hidden_state_count(
+                aux_hidden_states, aux_layers, self.start_layer
+            )
             return hidden_states, aux_hidden_states
         return hidden_states
 

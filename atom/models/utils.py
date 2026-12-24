@@ -291,14 +291,33 @@ def default_aux_hidden_state_layers(num_layers: int) -> tuple[int, ...]:
 
 
 def validate_aux_hidden_state_count(
-    captured: Sequence[torch.Tensor], configured_layers: Sequence[int]
+    captured: Sequence[torch.Tensor],
+    configured_layers: Sequence[int],
+    start_layer: int,
 ) -> None:
-    """Fail when a model stage did not produce every configured aux state."""
-    if len(captured) != len(configured_layers):
+    """Fail when the last stage did not produce every configured aux state it
+    owns: boundary L is layer L - 1's output, so a stage starting at
+    ``start_layer`` owns every boundary past it (the earlier ones are an
+    earlier PP stage's)."""
+    num_owned = sum(layer > start_layer for layer in configured_layers)
+    if len(captured) != num_owned:
         raise RuntimeError(
             f"captured {len(captured)} auxiliary states for "
-            f"{len(configured_layers)} configured layers"
+            f"{num_owned} configured layers after layer {start_layer}"
         )
+
+
+def materialize_aux_hidden_state(
+    mlp_output: torch.Tensor,
+    residual: torch.Tensor,
+    all_reduce: Callable[[torch.Tensor], torch.Tensor] | None = None,
+) -> torch.Tensor:
+    """A layer's completed post-FFN residual stream from its ``(mlp_output,
+    residual)``. ``all_reduce`` where the MLP left a TP-partial output for the
+    next layer's fused all-reduce + norm to reduce."""
+    if all_reduce is not None:
+        mlp_output = all_reduce(mlp_output)
+    return residual + mlp_output
 
 
 def ckpt_has_tensor_suffix(model_path: str, suffix: str) -> bool:
