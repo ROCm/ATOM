@@ -755,7 +755,7 @@ def test_only_kimi_k31_on_an_fp32_pool_leaves_mains_path(
         _has_state_fork=False,
     )
     assert builder._kda_off_main is off
-    meta = SimpleNamespace(has_state_fork=False, ssm_checkpoints=None)
+    meta = SimpleNamespace(ssm_checkpoints=None)
     assert K3._kda_route(builder, meta) == ("paged" if off else "main")
 
 

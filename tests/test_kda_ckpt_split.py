@@ -355,7 +355,7 @@ def test_the_builder_routes_the_step_once(off_main, fork, ckpt, route, k3):
     builder = kimi_builder(
         k3.builder._KimiMLAGDNCommon, _kda_off_main=off_main, _has_state_fork=fork
     )
-    meta = SimpleNamespace(has_state_fork=fork, ssm_checkpoints=ckpt)
+    meta = SimpleNamespace(ssm_checkpoints=ckpt)
     assert k3.builder._KimiMLAGDNCommon._kda_route(builder, meta) == route
 
 
@@ -363,8 +363,11 @@ def test_an_unknown_route_is_refused(k3):
     """A route only the builder knows would otherwise run from a zero state and
     never write the final state back."""
     layer = object.__new__(k3.model.KimiKDAAttention)
+    meta = SimpleNamespace(
+        non_spec_state_indices_tensor=None, non_spec_query_start_loc=None
+    )
     with pytest.raises(ValueError, match="unknown KDA prefill route"):
-        layer._settle_prefill(*[None] * 10, "spilt")
+        layer._settle_prefill(*[None] * 6, meta, None, None, None, "spilt")
 
 
 def recurrence(q, k, v, g, beta, **kw):
