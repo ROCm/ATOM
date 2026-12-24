@@ -6,10 +6,13 @@
 Loads the checkpoint's Engram tables (the same shared read-only mapping the
 server uses, `weights.shared_tensor`), page-locks this rank's head range of
 each, and reports per-rank time, memory, decode-sized gather latency and
-whether the gathered rows match the host path, as one JSON line. Run one
+whether the gathered rows match the host path, as one JSON line. This tool
+starts outside ATOM's worker launcher. For GTT backing, set both ROCr switches
+to `0` as in the examples and see `docs/environment_variables.md`. Run one
 process per rank at once to reproduce a TP job's contention:
 
     for r in 0 1; do HIP_VISIBLE_DEVICES=$r \\
+        HSA_USERPTR_FOR_PAGED_MEM=0 HSA_SVM_FOR_PAGED_MEM=0 \\
         python tools/engram/bench_uva_shard.py --model DIR --tp 2 --rank $r & done
 
 or a DP-attention job's, where every rank holds the whole tables, one copy of
@@ -17,6 +20,7 @@ them on the node (`host_memory.NodeShare`, its ranks in a gloo group on
 `--port`):
 
     for r in 0 1 2 3; do HIP_VISIBLE_DEVICES=$r \\
+        HSA_USERPTR_FOR_PAGED_MEM=0 HSA_SVM_FOR_PAGED_MEM=0 \\
         python tools/engram/bench_uva_shard.py --model DIR --dp 4 --rank $r & done
 
 A TP rank's shard is copied into page-locked memory, as the server does

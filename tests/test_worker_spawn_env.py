@@ -81,11 +81,32 @@ def test_gpu_worker_env_stages_pageable_copies_and_selects_gtt():
     assert gpu_worker_env() == {XFER: XFER_NEVER, USERPTR_VAR: "0", SVM_VAR: "0"}
 
 
-@pytest.mark.parametrize("override", [USERPTR_VAR, SVM_VAR])
-def test_gpu_worker_env_keeps_each_host_backing_override(monkeypatch, override):
-    monkeypatch.setenv(override, "1")
-    expected = {XFER: XFER_NEVER, USERPTR_VAR: "0", SVM_VAR: "0", override: "1"}
-    assert gpu_worker_env() == expected
+@pytest.mark.parametrize(
+    "userptr,svm,worker_userptr,worker_svm",
+    [
+        (None, None, "0", "0"),
+        (None, "0", None, "0"),
+        (None, "1", None, "1"),
+        ("0", None, "0", "0"),
+        ("0", "0", "0", "0"),
+        ("0", "1", "0", "1"),
+        ("1", None, "1", None),
+        ("1", "0", "1", "0"),
+        ("1", "1", "1", "1"),
+    ],
+)
+def test_gpu_worker_env_resolves_host_backing_as_a_pair(
+    monkeypatch, userptr, svm, worker_userptr, worker_svm
+):
+    if userptr is not None:
+        monkeypatch.setenv(USERPTR_VAR, userptr)
+    if svm is not None:
+        monkeypatch.setenv(SVM_VAR, svm)
+    with scoped_env(**gpu_worker_env()):
+        assert os.environ.get(USERPTR_VAR) == worker_userptr
+        assert os.environ.get(SVM_VAR) == worker_svm
+    assert os.environ.get(USERPTR_VAR) == userptr
+    assert os.environ.get(SVM_VAR) == svm
 
 
 def test_pageable_copy_env_stages_every_pageable_copy():

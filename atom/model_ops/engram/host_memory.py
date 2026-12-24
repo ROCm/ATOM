@@ -705,12 +705,12 @@ def pin_rows(
     Without `share`: each is page-locked host memory, one HIP allocation.
 
     `share`: these are whole tables every rank of `share` holds alike (DP
-    attention), one copy of them on the node (`_shared_copy`). Shared through
-    ROCr IPC, the node's first rank gets views into the one buffer it fills
-    and the node's other ranks device tensors over the buffer they attach;
-    where it cannot be shared, every rank gets views into the node's memfd
-    segments, page-locked as one range, and a failure there raises
-    `SharedTablesError` on every rank of `share`.
+    attention), one copy of them on the node (`_shared_copy`). By default each
+    rank gets views into the node's memfd segments, page-locked as one range.
+    If all ranks opt in and ROCr IPC succeeds, the first rank gets views into
+    the buffer it fills and the other ranks get device tensors over the buffer
+    they attach. An IPC failure falls back to memfd for the whole group. A
+    failure there raises `SharedTablesError` on every rank of `share`.
 
     Otherwise None, with everything taken released, on any failure -- no HIP
     runtime to allocate with, no memory, no thread to copy on -- so the group

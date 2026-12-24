@@ -397,9 +397,9 @@ DSpark proposer of a served step
   head copies, the tensors derived from the weights take 4.43 GiB at TP4 with BF16
   KV. All of it is allocated after the KV cache is sized, outside its budget.
 - **Host memory.** ATOM defaults `HSA_USERPTR_FOR_PAGED_MEM` and
-  `HSA_SVM_FOR_PAGED_MEM` to `0` before spawning native GPU workers, unless
-  the launcher supplies a value. Both settings select GTT for paged host
-  allocations. With userptr backing, page migration evicted GPU queues on
+  `HSA_SVM_FOR_PAGED_MEM` to `0` before spawning native GPU workers when
+  neither is set. Both settings select GTT for paged host allocations.
+  With userptr backing, page migration evicted GPU queues on
   gfx1250 and could stall or hang the persistent kernel. See
   [environment_variables.md](../docs/environment_variables.md).
 - **Steps it does not serve** take the production path. Top-k, a table or index
