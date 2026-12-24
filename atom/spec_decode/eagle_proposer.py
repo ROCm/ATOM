@@ -196,8 +196,9 @@ class EagleProposer(Drafter):
         ``forward_with_head``, here and in ``propose``'s other steps: its step
         already mixes the head's input, which its
         ``compute_draft_ids_from_head`` takes. On step 0 (decode or a non-PCP
-        prefill) and the draft-KV pass it takes ``selected_rows`` and returns
-        only those rows.
+        prefill) it takes ``selected_rows`` and returns only those rows; the
+        draft-KV pass also hands it ``selected_rows``, with ``head=False``, and
+        reads nothing back (only the K/V and index keys it writes).
         """
         if getattr(self.model, "draft_returns_head_input", False):
             return self.model.forward_with_head(input_ids, positions, hidden_states)
