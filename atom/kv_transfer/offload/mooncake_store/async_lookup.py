@@ -15,7 +15,7 @@ import logging
 import queue
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeout
 from contextlib import contextmanager
@@ -44,6 +44,8 @@ def _lookup_answered(_future) -> None:
 # How long the scheduler thread waits for its own advisory renewal RPC: a slow
 # Store RPC must not stall the scheduler and, through the DP lockstep, its peers.
 RENEW_TIMEOUT_S = 1.0
+KEEP_FAILED = object()
+KEEP_KEYS_PER_CALL = 4096
 
 # The alarm below sleeps on the real clock, as its condition wait does.
 _monotonic = time.monotonic
@@ -169,28 +171,78 @@ class DaemonExecutor:
 
 
 class _BackendSlot:
-    """One call at a time into the synchronous Store client; a renewal takes the
-    slot ahead of every waiting query."""
+    """One call at a time into the synchronous Store client, served by class:
+    a renewal, then a lease keeper call a gate waits on, then a query, then a
+    keeper call for the prefetch window. Each goes ahead of every lower one,
+    but a window call waiting for the slot ranks as a gate's once a query took
+    it or a gate asked the keeper (`age_window`): it lets one query go ahead
+    of it at most, and none once a gate waits behind it."""
+
+    RENEWAL, GATE, QUERY, WINDOW = 3, 2, 1, 0
 
     def __init__(self) -> None:
         self._cond = Condition()
         self._busy = False
-        self._renewals = 0
+        # Takers waiting, by class.
+        self._waiting = [0, 0, 0, 0]
+        # Bumped each time the window calls waiting were moved up to GATE.
+        self._aged = 0
 
     @contextmanager
-    def take(self, renewal: bool = False):
+    def take(self, renewal: bool = False, *, order: int | None = None, urgent=None):
+        """``urgent`` (a window call's): a gate asked the keeper after this
+        call's group was taken, so it ranks as a gate's from the start."""
+        if order is None:
+            order = self.RENEWAL if renewal else self.QUERY
         with self._cond:
-            self._renewals += renewal
-            while self._busy or (self._renewals and not renewal):
+            aged = self._aged
+            if order == self.WINDOW and urgent is not None and urgent():
+                order = self.GATE
+            self._waiting[order] += 1
+            while self._busy or any(self._waiting[order + 1 :]):
                 self._cond.wait()
-            self._renewals -= renewal
+                if order == self.WINDOW and self._aged != aged:
+                    order = self.GATE  # `_age_window` moved it up
+            self._waiting[order] -= 1
             self._busy = True
+            if order == self.QUERY:
+                self._age_window()
         try:
             yield
         finally:
             with self._cond:
                 self._busy = False
                 self._cond.notify_all()
+
+    def age_window(self) -> None:
+        """Rank the window calls waiting for the slot as gates' (a gate asked)."""
+        with self._cond:
+            self._age_window()
+
+    def _age_window(self) -> None:
+        if self._waiting[self.WINDOW]:
+            self._waiting[self.GATE] += self._waiting[self.WINDOW]
+            self._waiting[self.WINDOW] = 0
+            self._aged += 1
+            self._cond.notify_all()
+
+
+class _Keeper:
+    """The lease keeper's queues (`AsyncStoreLookup.keep_submit`)."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.gate: deque = deque()  # sids a gate holds back: served first
+        self.window: deque = deque()  # the prefetch window's sids
+        self.queued: dict = {}  # sid -> item
+        self.running: dict = {}  # sid -> when its call took the slot, or None
+        self.retired: set = set()  # in-flight calls whose lifecycle was released
+        self.done: dict = {}  # sid -> KeptLease or KEEP_FAILED
+        self.stats = {"keep_calls": 0, "keep_keys": 0, "keep_us": 0}
+        # A gate asked since the group in hand was taken: its call ranks as a gate's.
+        self.urgent = False
+        self.active = False
+        self.executor = DaemonExecutor("store-keep", limit=2)
 
 
 class AsyncStoreLookup(LookupClient):
@@ -210,7 +262,12 @@ class AsyncStoreLookup(LookupClient):
         self._stuck_renewals = []
         self._renewal_alarm = _RenewalExpiryAlarm()
         self.backend_slot = _BackendSlot()
+        self._keeper: _Keeper | None = None
         self.pending = {}
+        self._pending_seqs = {}
+        self._pending_tokens = {}
+        self._found_images: OrderedDict = OrderedDict()
+        self._keeper_images: OrderedDict = OrderedDict()
         # sid -> when its Store query was sent: the read lease the answer grants
         # runs from then, not from when the scheduler takes the answer.
         self.asked_at: OrderedDict = OrderedDict()
@@ -232,14 +289,64 @@ class AsyncStoreLookup(LookupClient):
             self._next_warning_at[what] = now + 60.0
         logger.warning("Mooncake Store %s failed; %s: %s", what, outcome, exc)
 
-    def _query(self, seq, sid):
+    def _query(self, seq, sid, token):
         with self.backend_slot.take():
             with self.lock:
+                if self._pending_tokens.get(sid) is not token:
+                    return None
                 self.asked_at[sid] = time.monotonic()
                 self.asked_at.move_to_end(sid)
                 while len(self.asked_at) > 2 * self.capacity:
                     self.asked_at.popitem(last=False)
-            return self.backend.lookup(seq, lookup_id=sid)
+            images = ()
+            try:
+                result = self.backend.lookup(seq, lookup_id=sid)
+            finally:
+                # A new query cannot publish backend images while this call
+                # holds the backend slot. Retired answers are consumed here.
+                take_images = getattr(self.backend, "take_found_images", None)
+                if take_images is not None:
+                    images = tuple(take_images(sid))
+                with self.lock:
+                    if self._pending_tokens.get(sid) is not token:
+                        self._discard_retired_query(seq)
+            with self.lock:
+                if self._pending_tokens.get(sid) is not token:
+                    self._discard_retired_query(seq)
+                    return None
+                if result is None:
+                    images = ()
+                for cache in (self._found_images, self._keeper_images):
+                    if images:
+                        cache[sid] = (seq, images)
+                        cache.move_to_end(sid)
+                        while len(cache) > self.capacity:
+                            cache.popitem(last=False)
+                    else:
+                        cache.pop(sid, None)
+                return result
+
+    @staticmethod
+    def _discard_retired_query(seq):
+        if hasattr(seq, "_store_found_images"):
+            seq._store_found_images = ()
+        if hasattr(seq, "_kv_store_chunk_hashes"):
+            del seq._kv_store_chunk_hashes
+
+    def found_images(self, sid, seq):
+        """The latest accepted ticket's images for the keeper, without taking."""
+        with self.lock:
+            answer = self._keeper_images.get(sid)
+            return answer[1] if answer is not None and answer[0] is seq else ()
+
+    def take_found_images(self, sid, seq):
+        """Take accepted images for this request's state index once."""
+        with self.lock:
+            answer = self._found_images.get(sid)
+            if answer is None or answer[0] is not seq:
+                return ()
+            del self._found_images[sid]
+            return answer[1]
 
     def query_started(self, sid):
         """When the Store query behind `sid`'s answer was sent; None if unknown."""
@@ -250,10 +357,15 @@ class AsyncStoreLookup(LookupClient):
         with self.lock:
             if self.closed or sid in self.pending or len(self.pending) >= self.capacity:
                 return False
-            future = self.executor.submit(self._query, seq, sid)
+            token = object()
+            future = self.executor.submit(self._query, seq, sid, token)
             if future is None:
                 return False
             self.pending[sid] = future
+            self._pending_seqs[sid] = seq
+            self._pending_tokens[sid] = token
+            self._found_images.pop(sid, None)
+            self._keeper_images.pop(sid, None)
             future.add_done_callback(_lookup_answered)
             return True
 
@@ -270,6 +382,8 @@ class AsyncStoreLookup(LookupClient):
                 if f is None or f.done():
                     self.discarded.remove(sid)
                     self.pending.pop(sid, None)
+                    self._pending_seqs.pop(sid, None)
+                    self._pending_tokens.pop(sid, None)
                     if f is not None and not f.cancelled():
                         try:
                             hit = f.result()
@@ -317,12 +431,18 @@ class AsyncStoreLookup(LookupClient):
         with self.lock:
             if self.pending.get(sid) is f and f.done():
                 self.pending.pop(sid)
+                self._pending_seqs.pop(sid, None)
+                self._pending_tokens.pop(sid, None)
         return result
 
     def clear_lookup_status(self, sid):
         with self.lock:
             self.asked_at.pop(sid, None)
             f = self.pending.pop(sid, None)
+            self._pending_seqs.pop(sid, None)
+            self._pending_tokens.pop(sid, None)
+            self._found_images.pop(sid, None)
+            self._keeper_images.pop(sid, None)
             if f is not None:
                 f.cancel()
             self.discarded.discard(sid)
@@ -339,6 +459,165 @@ class AsyncStoreLookup(LookupClient):
         with self.lock:
             hits, self.discarded_hits = self.discarded_hits, {}
             return hits
+
+    def peek(self, sid, *, seq=None):
+        """``(hit, asked_at)`` of `sid`'s answered lookup the scheduler has not
+        taken, without taking it; None if there is none or it hit nothing."""
+        with self.lock:
+            if seq is not None and self._pending_seqs.get(sid) is not seq:
+                return None
+            f = self.pending.get(sid)
+            asked_at = self.asked_at.get(sid)
+        if f is None or asked_at is None or not f.done() or f.cancelled():
+            return None
+        try:
+            hit = f.result()
+        except Exception:  # noqa: BLE001  # `lookup` reports it when taken
+            return None
+        return (int(hit), asked_at) if hit else None
+
+    # -- the lease keeper (``ATOM_STORE_LEASE_KEEPER``) ------------------------
+    def start_keeper(self) -> None:
+        """Renew waiting requests' read leases on a worker of its own.
+
+        Group requests under KEEP_KEYS_PER_CALL per pool. A larger request
+        is served alone, as its ordinary pre-dispatch renewal would be.
+        """
+        if self._keeper is None:
+            self._keeper = _Keeper()
+
+    def keep_submit(self, items, *, gate: bool = False) -> int:
+        """Queue keeper ``items``, ``(sid, ...)`` as `_StoreLookup.keep` takes
+        them, one per sid (the newest); a ``gate`` item goes ahead of the
+        window's, and a window call still waiting for the slot (its own,
+        maybe) then ranks as a gate's. Returns how many sids were not queued
+        or running yet."""
+        keeper = self._keeper
+        added = 0
+        with keeper.lock:
+            if self.closed:
+                return 0
+            keeper.urgent = keeper.urgent or gate
+            for item in items:
+                sid = item[0]
+                if sid in keeper.running:
+                    continue
+                if sid in keeper.queued:
+                    keeper.queued[sid] = item
+                    if gate and sid in keeper.window:
+                        keeper.window.remove(sid)
+                        keeper.gate.append(sid)
+                    continue
+                if len(keeper.queued) + len(keeper.running) >= self.capacity:
+                    continue
+                keeper.queued[sid] = item
+                (keeper.gate if gate else keeper.window).append(sid)
+                added += 1
+            if keeper.queued and not keeper.active:
+                keeper.active = keeper.executor.submit(self._keep_loop) is not None
+        if gate:
+            self.backend_slot.age_window()
+        return added
+
+    def _keep_loop(self) -> None:
+        keeper = self._keeper
+        while True:
+            with keeper.lock:
+                if self.closed or not keeper.queued:
+                    keeper.active = False
+                    return
+                gate = bool(keeper.gate)
+                keeper.urgent = False
+                fifo = keeper.gate if gate else keeper.window
+                group, budget = [], None
+                while fifo:
+                    cost, renewal = self._keep_cost(keeper.queued[fifo[0]])
+                    if budget is None:
+                        budget = min(KEEP_KEYS_PER_CALL, renewal)
+                    elif cost > budget:
+                        break
+                    sid = fifo.popleft()
+                    group.append(keeper.queued.pop(sid))
+                    keeper.running[sid] = None  # stamped once it holds the slot
+                    budget -= cost
+            kept, sent, started = {}, 0, None
+            try:
+                order = _BackendSlot.GATE if gate else _BackendSlot.WINDOW
+                with self.backend_slot.take(order=order, urgent=lambda: keeper.urgent):
+                    with keeper.lock:
+                        started = time.monotonic()
+                        keeper.running.update((item[0], started) for item in group)
+                    kept, sent = self.backend.keep(group)
+            except Exception as exc:  # noqa: BLE001  # no answer: renewed at dispatch
+                self._warn_failure("lease keeper call", "renewed at dispatch", exc)
+            with keeper.lock:
+                for item in group:
+                    keeper.running.pop(item[0], None)
+                    if item[0] not in keeper.retired and not self.closed:
+                        keeper.done[item[0]] = kept.get(item[0], KEEP_FAILED)
+                    keeper.retired.discard(item[0])
+                keeper.stats["keep_calls"] += 1
+                keeper.stats["keep_keys"] += sent
+                if started is not None:
+                    elapsed = time.monotonic() - started
+                    keeper.stats["keep_us"] += int(elapsed * 1e6)
+            try:
+                _lookup_answered(None)
+                _ring_kv_progress(None)
+            except Exception:
+                logger.exception("Mooncake Store keeper progress notification failed")
+
+    def _keep_cost(self, item) -> tuple[int, int]:
+        """`_StoreLookup.keep_cost`; a full call's budget if it fails, so the
+        item goes alone and the keeper keeps running."""
+        try:
+            return self.backend.keep_cost(item)
+        except Exception:  # an estimate only
+            logger.debug("lease keeper: no key cost for %r", item[0], exc_info=True)
+            return KEEP_KEYS_PER_CALL, KEEP_KEYS_PER_CALL
+
+    def keep_take(self):
+        """The keeper's answers since the last take, by sid: a `KeptLease`, or
+        `KEEP_FAILED` where its call raised or no pool answered."""
+        keeper = self._keeper
+        with keeper.lock:
+            done, keeper.done = keeper.done, {}
+        return done
+
+    def keep_stats(self) -> dict[str, int]:
+        """The keeper's calls, keys sent and microseconds since the last read."""
+        keeper = self._keeper
+        with keeper.lock:
+            stats = dict(keeper.stats)
+            keeper.stats = dict.fromkeys(stats, 0)
+        return stats
+
+    def keep_outstanding(self, sid) -> bool:
+        """Whether `sid` is queued for, or in, a keeper call."""
+        keeper = self._keeper
+        with keeper.lock:
+            return sid in keeper.queued or sid in keeper.running
+
+    def keep_stuck(self) -> bool:
+        """Whether a keeper call has held the backend longer than
+        `RENEW_TIMEOUT_S`: a renewal now would wait for it past its own bound."""
+        keeper = self._keeper
+        now = time.monotonic()
+        with keeper.lock:
+            return any(
+                at is not None and now - at > RENEW_TIMEOUT_S
+                for at in keeper.running.values()
+            )
+
+    def keep_forget(self, sid) -> None:
+        """Drop a request's queued item and discard its in-flight answer."""
+        keeper = self._keeper
+        with keeper.lock:
+            if keeper.queued.pop(sid, None) is not None:
+                (keeper.gate if sid in keeper.gate else keeper.window).remove(sid)
+            keeper.done.pop(sid, None)
+            if sid in keeper.running:
+                keeper.retired.add(sid)
 
     def _renew(self, seq, start, end, images=()):
         with self.backend_slot.take(renewal=True):
@@ -445,10 +724,21 @@ class AsyncStoreLookup(LookupClient):
             for f in self.pending.values():
                 f.cancel()
             self.pending.clear()
+            self._pending_seqs.clear()
+            self._pending_tokens.clear()
+            self._found_images.clear()
+            self._keeper_images.clear()
         # Daemon workers: a hung Store RPC does not hold engine exit.
         self.executor.shutdown()
         self.renew_executor.shutdown()
         self._renewal_alarm.close()
+        if self._keeper is not None:
+            with self._keeper.lock:
+                self._keeper.queued.clear()
+                self._keeper.gate.clear()
+                self._keeper.window.clear()
+                self._keeper.done.clear()
+            self._keeper.executor.shutdown()
         # And the backend's own workers (the Store's per-pool lookups).
         if self.backend is not None:
             self.backend.close()

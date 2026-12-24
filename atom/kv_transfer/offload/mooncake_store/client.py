@@ -18,8 +18,9 @@ Mooncake facts this wrapper is shaped by (v0.3.14):
 * There is no per-call timeout. A key's transfer batch waits up to a hard-coded
   60 s after it was posted and then gives up *without cancelling* the RDMA
   work, so a buffer whose key failed that way may still be read or written by
-  the NIC. Sooner, a key fails only once every transfer of it has completed or
-  failed, or before one was posted (see :func:`buffer_settled`).
+  the transport. A status-query error or partially failed submission can
+  also return before that deadline while work remains outstanding. Result
+  codes determine buffer settlement (see :func:`buffer_settled`).
 * The data, lookup, remove and ``setup`` calls release the GIL; ``close`` does
   not. A blocked call spins its thread's CPU core until the transfer is done.
 """
@@ -72,6 +73,7 @@ BATCH_WAIT_S = 60.0
 # Most keys one `batch_is_exist` call carries.
 _LOOKUP_BATCH_KEYS = 8192
 
+# These result guarantees apply to this wrapper's memory-replica configuration.
 # Failures after which Mooncake has no transfer outstanding on the key's
 # buffer, however long the call took: it never issued one (no space, missing
 # or unready object, bad arguments, a failed master RPC before the transfer),
@@ -101,17 +103,19 @@ def describe(rc: int) -> str:
 
 
 def buffer_settled(rc: int, call_seconds: float) -> bool:
-    """Whether no NIC access can still reach a buffer whose key returned ``rc``.
+    """Whether the result proves a buffer has no outstanding transport access.
 
-    ``call_seconds`` is how long the call that returned it took (see
-    :class:`CallClock`). Mooncake leaves RDMA work behind a key only when its
-    batch wait gives up, :data:`BATCH_WAIT_S` after posting it, so every result
-    of a shorter call is settled. From a longer one, a success and the failures
-    that leave no transfer behind are; TRANSFER_FAIL and any code this module
-    does not know are not.
+    Success and the known failures in ``_SETTLED_FAILURES`` prove settlement.
+    ``TRANSFER_FAIL``, ``INTERNAL_ERROR`` and unknown negative codes provide
+    no such guarantee. A failed status query or partial submission may leave
+    work outstanding even when the call returns before ``BATCH_WAIT_S``.
+
+    ``call_seconds`` remains accepted for caller compatibility and diagnostics.
+    Elapsed time alone supplies no completion evidence. ``CallRefused`` is
+    handled separately by callers because native submission never started.
     """
     rc = int(rc)
-    return call_seconds < BATCH_WAIT_S or rc >= 0 or rc in _SETTLED_FAILURES
+    return rc >= 0 or rc in _SETTLED_FAILURES
 
 
 class CallClock:
@@ -184,7 +188,14 @@ class MooncakeStoreClient:
         protocol: str,
         rdma_devices: str,
         local_segment_bytes: int = 0,
+        metrics_port: int | None = None,
     ) -> None:
+        if metrics_port is not None and (
+            type(metrics_port) is not int or not 1 <= metrics_port <= 65535
+        ):
+            raise ValueError(
+                "Mooncake client metrics_port must be an integer in 1..65535"
+            )
         self.master_server_addr = master_server_addr
         self.rdma_devices = rdma_devices
         # The segment this process mounts (`local_segment_bytes`): what keeps
@@ -202,6 +213,11 @@ class MooncakeStoreClient:
         self._counts: Counter[str] = Counter()
         self._failures: Counter[str] = Counter()
         store = _new_distributed_store()
+        metrics_options = (
+            {"enable_client_http_server": True, "client_http_port": metrics_port}
+            if metrics_port is not None
+            else {}
+        )
         # Positional: pybind requires all seven. global_segment_size=0 mounts
         # no segment, local_buffer_size=0 skips the copy-API staging buffer.
         rc = store.setup(
@@ -212,6 +228,7 @@ class MooncakeStoreClient:
             protocol,
             rdma_devices,
             master_server_addr,
+            **metrics_options,
         )
         if rc != 0:
             # The client exists from before `setup`, and so does whatever it
@@ -230,6 +247,14 @@ class MooncakeStoreClient:
                 f"local_hostname={local_hostname}"
             )
         self._store = store
+        self._get_destination_ready_supported: bool | None = None
+        if metrics_port is not None:
+            logger.info(
+                "Mooncake Store client requested native HTTP metrics on port %d "
+                "for %s; check /metrics after startup",
+                metrics_port,
+                local_hostname,
+            )
         if local_segment_bytes:
             self._mount_local_segment(int(local_segment_bytes), protocol)
 
@@ -322,6 +347,7 @@ class MooncakeStoreClient:
         sizes: list[int],
         *,
         group_ids: list[str] | None = None,
+        _profile=None,
     ) -> list[int]:
         """Store each buffer under its key; per key 0 or a negative code.
 
@@ -346,14 +372,55 @@ class MooncakeStoreClient:
                 raise CallRefused(
                     f"Mooncake Store could not group a put's keys: {exc!r}"
                 ) from exc
+        if _profile is not None:
+            return self._put_profiled(args, keys, sizes, _profile)
         codes = [int(code) for code in self._store.batch_put_from(*args)]
         self._check_length("batch_put_from", codes, keys)
         stored = sum(int(s) for s, code in zip(sizes, codes) if code == 0)
         self._count("put", keys, stored, codes, failed=lambda code: code != 0)
         return codes
 
-    def get(self, keys: list[str], ptrs: list[int], sizes: list[int]) -> list[int]:
+    def _put_profiled(self, args, keys, sizes, profile):
+        # The worker publishes after reading its buffer-safety clock.
+        returned = False
+        try:
+            profile.start()
+            try:
+                raw = self._store.batch_put_from(*args)
+                returned = True
+            finally:
+                profile.stop(returned)
+            codes = [int(code) for code in raw]
+            profile.codes(codes)
+            self._check_length("batch_put_from", codes, keys)
+            stored = sum(int(size) for size, code in zip(sizes, codes) if code == 0)
+            self._count("put", keys, stored, codes, failed=lambda code: code != 0)
+            return codes
+        except BaseException as exc:
+            profile.failed(exc, returned=returned)
+            raise
+
+    def supports_get_destination_ready(self) -> bool:
+        """Check a capability without submitting data or probing a get call."""
+        if self._get_destination_ready_supported is None:
+            probe = getattr(self._store, "supports_get_destination_ready", None)
+            self._get_destination_ready_supported = callable(probe) and probe() is True
+        return self._get_destination_ready_supported
+
+    def get(
+        self,
+        keys: list[str],
+        ptrs: list[int],
+        sizes: list[int],
+        *,
+        destination_ready: bool = False,
+    ) -> list[int]:
         """Read each object into its buffer; per key its size or a negative code.
+
+        With destination_ready, prior accesses to every destination have
+        completed. The caller holds them exclusively writable through this
+        call and retains or quarantines them if completion is uncertain.
+        Only staged relay READ copy-out may use this guarantee.
 
         Raises:
             CallRefused: Before ``batch_get_into`` was called (duplicate
@@ -362,10 +429,20 @@ class MooncakeStoreClient:
                 still be.
         """
         self._check_unique(keys)
+        if destination_ready and not self.supports_get_destination_ready():
+            raise CallRefused(
+                "Mooncake native client does not support destination_ready"
+            )
+        options = {"destination_ready": True} if destination_ready else {}
+        # A native exception may follow submission. Never retry without the
+        # keyword after TypeError or any other error.
         codes = [
             int(code)
             for code in self._store.batch_get_into(
-                list(keys), [int(p) for p in ptrs], [int(s) for s in sizes]
+                list(keys),
+                [int(p) for p in ptrs],
+                [int(s) for s in sizes],
+                **options,
             )
         ]
         self._check_length("batch_get_into", codes, keys)

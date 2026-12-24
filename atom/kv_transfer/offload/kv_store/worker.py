@@ -71,6 +71,7 @@ answers (``_put_chunks`` / ``_settle_put``, ``_get_chunks`` /
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from collections import Counter, deque
@@ -99,6 +100,7 @@ from atom.kv_transfer.offload._block_gpu_connector import (
 )
 from atom.kv_transfer.offload._offload_common import pp_aware_rank_and_world
 from atom.kv_transfer.offload.dense.connector import DenseOffloadConnector
+from atom.kv_transfer.offload.kv_store import profiling as store_profiling
 from atom.kv_transfer.offload.kv_store.client import CallRefused, KVStoreClient
 from atom.kv_transfer.offload.kv_store.keys import DIGEST_BYTES, chunk_keys
 from atom.kv_transfer.offload.kv_store.pool import (
@@ -148,7 +150,8 @@ _SAVE_PROFILE_LINE = (
     "in_place_segments=%d put_bytes=%d producer_fenced=%d "
     "exists_ms=%.2f pack_ms=%.2f put_ms=%.2f store_ms=%.2f "
     "total_ms=%.2f status=%s path=%s pieces=%d pack_gpu_ms=%.2f "
-    "slot_wait_ms=%.2f wall_ms=%.2f"
+    "slot_wait_ms=%.2f wall_ms=%.2f dp_rank=%s pid=%s "
+    "save_id=%s save_generation=%s"
 )
 
 # Experiment switch (default off): ATOM_STORE_DEFER_UNPACK=1 restores a load's
@@ -563,6 +566,12 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
     # not ruled out), see `__init__`.
     STAGES_ON_FORWARD_STREAM = True
 
+    def _profile_dp_rank(self) -> int:
+        # Object keys intentionally share a rank namespace across DP replicas.
+        # Profiling needs the owning engine as well as that object-layout rank.
+        parallel = getattr(getattr(self, "_config", None), "parallel_config", None)
+        return getattr(parallel, "data_parallel_rank", -1)
+
     def __init__(self, config: Any) -> None:
         super().__init__(config)
         if envs.ATOM_STORE_SIDE_STREAM_COPY and self.STAGES_ON_FORWARD_STREAM:
@@ -744,6 +753,8 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         run: range,
         keys: list[str],
         slots: list[Slot],
+        *,
+        _profile=None,
     ) -> Any:
         """Put chunks ``run`` of ``req`` from ``slots`` under ``keys``.
 
@@ -1002,7 +1013,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             "bytes_per_block=%d chunk=%d chunk_bytes=%d "
             "pool=%s save_slots=%d load_slots=%d gpu_staging_buffer_bytes=%d "
             "save=%s load=%s save_workers=%d load_workers=%d save_path=%s "
-            "strided_pack=%s save_window=%d",
+            "strided_pack=%s save_window=%d dp_rank=%s pid=%s",
             self.LABEL,
             rank,
             world,
@@ -1022,6 +1033,8 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             "behind_forward" if self._packs_behind_forward() else "save_thread",
             self._strided_pack(),
             pool.window("save", self.save_workers),
+            self._profile_dp_rank(),
+            os.getpid(),
         )
         if self._packs_behind_forward() and self.save_workers > 1:
             logger.warning(
@@ -1135,6 +1148,22 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         (`_packs_behind_forward`), else hand it to the save thread."""
         req._kv_store_submitted_at = time.perf_counter()
         if not self._packs_behind_forward():
+            if self._sender is None and self._profile_enabled():
+                profile = store_profiling.SaveProfile(self, req)
+                profile.mark_submit()
+                self._track_job(
+                    req.req_id,
+                    self._save_executor.submit(
+                        self._guard,
+                        "save",
+                        self._do_save_req,
+                        req,
+                        producer_event=producer_event,
+                        _profile=profile,
+                    ),
+                )
+                profile.submitted()
+                return
             super()._submit_save(req, producer_event)
             return
         end = len(req.chunk_hashes or b"") // DIGEST_BYTES
@@ -1476,16 +1505,41 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         finally:
             sender.forget_request(req)
 
-    def _do_save_req(self, req: LMCacheReqMeta, *, producer_event=None) -> None:
+    def _do_save_req(
+        self, req: LMCacheReqMeta, *, producer_event=None, _profile=None
+    ) -> None:
+        if _profile is None and self._sender is None and self._profile_enabled():
+            entered = store_profiling.monotonic_ns()
+            _profile = store_profiling.SaveProfile(self, req)
+        elif _profile is not None:
+            entered = store_profiling.monotonic_ns()
+        else:
+            self._do_save_req_impl(req, producer_event=producer_event)
+            return
+        _profile.enter(entered)
+        try:
+            self._do_save_req_impl(
+                req, producer_event=producer_event, _profile=_profile
+            )
+        finally:
+            _profile.finish()
+
+    def _do_save_req_impl(
+        self, req: LMCacheReqMeta, *, producer_event=None, _profile=None
+    ) -> None:
         ss = req.save_spec
         assert ss is not None
         self._pin_in_place_stream()
         t_total0 = time.perf_counter()
+        if _profile is not None:
+            _profile.service_started()
         chunk = self.chunk_size
         end = len(req.chunk_hashes or b"") // DIGEST_BYTES
         start = int(ss.skip_leading_tokens) // chunk
         if start >= end:
             self._record_store_terminal(req, True)
+            if _profile is not None:
+                _profile.status = "empty"
             return
         pool, client, gpu_connector = self._registered()
         deadline = self._source_read_deadline(req)
@@ -1579,7 +1633,12 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                     continue
                 t_put0 = time.perf_counter()
                 try:
-                    answer = self._put_chunks(client, req, segment, keys, slots)
+                    if _profile is None:
+                        answer = self._put_chunks(client, req, segment, keys, slots)
+                    else:
+                        answer = self._put_chunks(
+                            client, req, segment, keys, slots, _profile=_profile
+                        )
                 except CallRefused as exc:
                     # Refused before the store had the call: nothing was sent.
                     pool.release(slots)
@@ -1652,6 +1711,10 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 0.0,
                 0.0,
                 (now - (t_total0 if submitted is None else submitted)) * 1000,
+                self._profile_dp_rank(),
+                os.getpid(),
+                _profile.save_id if _profile is not None else "unrecorded",
+                getattr(req.save_operation, "generation", "unrecorded"),
             )
         self._maybe_log_store_stats()
         # The terminal goes last: anything raising before it leaves one report
@@ -1661,6 +1724,8 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             self._record_store_terminal(req, True)
         else:
             self._abort_save(req, range(start, read_from))
+        if _profile is not None:
+            _profile.status = failure or "ok"
 
     # -- the put thread: saves packed behind their forward ---------------
     def _put_piece(
@@ -1818,6 +1883,10 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 save.pack_gpu_ms,
                 (save.packed_at - save.submitted_at) * 1000,
                 (now - save.submitted_at) * 1000,
+                self._profile_dp_rank(),
+                os.getpid(),
+                "unrecorded",
+                getattr(req.save_operation, "generation", "unrecorded"),
             )
         self._maybe_log_store_stats()
         # Last, for the reason `_do_save_req` gives.
@@ -2177,7 +2246,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 "[OFFLOAD-LOAD-PROF] rank=%s req=%s hbm=%d lmc=%d retrieved=%d "
                 "status=%s chunks=%d windows=%d in_place_windows=%d total_bytes=%d "
                 "get_ms=%.2f unpack_ms=%.2f retrieve_ms=%.2f total_ms=%.2f "
-                "effective_gbps=%.2f settle_ms=%.2f unpack_runs=%d",
+                "effective_gbps=%.2f settle_ms=%.2f unpack_runs=%d dp_rank=%s pid=%s",
                 self._rank,
                 req.req_id,
                 hbm,
@@ -2195,6 +2264,8 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                 total_bytes / retrieve_ms / 1e6 if retrieve_ms > 0 else 0.0,
                 settle_ms,
                 unpack_runs,
+                self._profile_dp_rank(),
+                os.getpid(),
             )
         if self._profile_enabled() or self._defer_unpack:
             self._unpack_stats.maybe_log(
@@ -2796,7 +2867,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             "save_exists=%d save_put_chunks=%d save_held_chunks=%d "
             "save_held_bytes=%d "
             "gets=%d get_keys=%d get_bytes=%d failures=%s "
-            "quarantined_slots=save:%d,load:%d",
+            "quarantined_slots=save:%d,load:%d dp_rank=%d pid=%d",
             self._rank,
             counts.get("put_calls", 0),
             counts.get("put_keys", 0),
@@ -2811,6 +2882,8 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             failures or "-",
             pool.quarantined("save"),
             pool.quarantined("load"),
+            self._profile_dp_rank(),
+            os.getpid(),
         )
 
 

@@ -62,6 +62,9 @@ class MooncakeStoreOffloadConfig:
     # the process (hipMemcpy over PCIe), not a transfer to another process.
     # The master places objects elsewhere once it is full. 0 mounts none.
     local_segment_gib: int = 0
+    # Opt in to one native HTTP metrics endpoint per worker. The scheduler's
+    # lookup clients stay without HTTP endpoints.
+    client_metrics_port_base: int | None = None
 
     @property
     def load_pool_bytes(self) -> int:
@@ -197,6 +200,10 @@ def parse_mooncake_store_config(
             values.get("local_segment_gib", 0),
             minimum=0,
         ),
+        client_metrics_port_base=_optional_port(
+            "mooncake_store.client_metrics_port_base",
+            values.get("client_metrics_port_base"),
+        ),
     )
 
 
@@ -271,6 +278,35 @@ def check_engine_compatibility(cfg: MooncakeStoreOffloadConfig, config: Any) -> 
             f"mooncake_store.chunk_tokens={cfg.chunk_tokens} must be a multiple "
             f"of the KV cache block size {block_size}"
         )
+    if cfg.client_metrics_port_base is not None:
+        client_metrics_port(cfg.client_metrics_port_base, config, 0)
+
+
+def client_metrics_port(base: int, config: Any, tp_rank: int) -> int:
+    """A worker's HTTP port across the complete DP, PP and TP topology.
+
+    Store object ranks intentionally omit DP because replicas share objects.
+    HTTP listeners use every worker's identity, so they include DP. Separate
+    servers on one host need disjoint explicitly configured base ranges.
+    """
+    pc = config.parallel_config
+    dp_size = int(getattr(pc, "data_parallel_size", 1) or 1)
+    pp_size = int(getattr(config, "pipeline_parallel_size", 1) or 1)
+    tp_size = int(config.tensor_parallel_size)
+    dp_rank = int(getattr(pc, "data_parallel_rank", 0))
+    pp_rank = int(getattr(pc, "pipeline_parallel_rank", 0))
+    if not (
+        0 <= dp_rank < dp_size and 0 <= pp_rank < pp_size and 0 <= tp_rank < tp_size
+    ):
+        raise ValueError(
+            "Mooncake client metrics requires valid DP, PP and TP worker ranks"
+        )
+    _optional_port("mooncake_store.client_metrics_port_base", base)
+    if base + dp_size * pp_size * tp_size - 1 > 65535:
+        raise ValueError(
+            "mooncake_store.client_metrics_port_base range exceeds port 65535"
+        )
+    return base + (dp_rank * pp_size + pp_rank) * tp_size + tp_rank
 
 
 # Every bad setting is a ValueError, whatever is wrong with it, as
@@ -335,3 +371,11 @@ def _positive_seconds(name: str, value: Any) -> float:
     if not math.isfinite(seconds) or seconds <= 0:
         raise ValueError(f"{name} must be finite and > 0, got {value!r}")
     return seconds
+
+
+def _optional_port(name: str, value: Any) -> int | None:
+    if value is None:
+        return None
+    if type(value) is not int or not 1 <= value <= 65535:
+        raise ValueError(f"{name} must be an integer port in 1..65535")
+    return value

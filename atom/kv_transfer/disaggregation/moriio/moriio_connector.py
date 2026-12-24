@@ -1499,7 +1499,7 @@ class MoRIIOConnector(KVConnectorBase):
 
     def _release_unallocated_receives(self, releases: dict[ReqId, ReqMeta]) -> None:
         """Let each producer release a receive the scheduler ended before
-        allocating it (`MoRIIOConnectorScheduler._release_unallocated_receive`).
+        dispatching it (`MoRIIOConnectorScheduler._release_unallocated_receive`).
 
         No push was asked for and none will be, so the producer holds the
         prefill's blocks, and its state slot, until told: it is told as
@@ -1509,7 +1509,7 @@ class MoRIIOConnector(KVConnectorBase):
         """
         for req_id, meta in releases.items():
             logger.info(
-                "req %s: ended before its receive was allocated; releasing "
+                "req %s: ended before its receive was dispatched; releasing "
                 "transfer %s on its producer",
                 req_id,
                 meta.transfer_id,
@@ -4159,7 +4159,7 @@ class MoRIIOConnectorMetadata(ConnectorMetadata):
         # consumer the workers wait for from now (`MoRIIOConnector.
         # _note_handed_off`).
         self.handed_off_sends: set[TransferId] = set()
-        # Consumer: receives the scheduler ended before allocating them, each
+        # Consumer: receives the scheduler ended before dispatching them, each
         # with what reaches its producer, which still holds their source
         # (`MoRIIOConnector._release_unallocated_receives`).
         self.reqs_to_release: dict[ReqId, ReqMeta] = {}
@@ -4223,7 +4223,7 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
     """
 
     pp_size = 1
-    # Consumer: receives this scheduler ended before allocating them, whose
+    # Consumer: receives this scheduler ended before dispatching them, whose
     # producer still holds their source, until the next metadata hands them to
     # the worker (`_release_unallocated_receive`). None while there are none.
     _receives_to_release: dict[ReqId, ReqMeta] | None = None
@@ -4297,6 +4297,41 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         # Bidirectional transfer_id <-> request_id mapping
         self.request_id_to_transfer_id: dict[ReqId, TransferId] = {}
         self.transfer_id_to_request_id: dict[TransferId, ReqId] = {}
+
+    @property
+    def supports_pd_admission(self) -> bool:
+        """Consumers reserve destinations before publishing receive metadata.
+
+        Both transfer modes report completion through ``finished_recving``.
+        The scheduler holds admission credits until the first decode forward,
+        and holds an aborted receive's blocks and state until its worker
+        reports a terminal result. Fabric pushes with an unknown writer keep
+        waiting in ``_collect_write_reports``.
+        """
+        return not self.is_producer
+
+    @property
+    def cancels_undispatched_loads(self) -> bool:
+        return not self.is_producer
+
+    def cancel_undispatched_load(self, seq: Sequence) -> bool:
+        """Withdraw a receive only while this scheduler owns its metadata.
+
+        ``build_connector_meta`` transfers ownership to the workers. From
+        that point even a gated write or a pending read handshake must finish
+        through the ordinary terminal-report path, retaining PAGE and STATE.
+        Before it, no destination address has reached a worker, so the
+        scheduler may release the allocation and tell the producer to release
+        its source through a metadata entry with an empty destination.
+        """
+        if self.is_producer:
+            return False
+        pending = self._reqs_need_recv.get(seq.id)
+        if pending is None or pending[0] is not seq:
+            return False
+        del self._reqs_need_recv[seq.id]
+        self._release_unallocated_receive(seq)
+        return True
 
     def receive_rewrites_prefix(self, seq) -> bool:
         """A receive writes every block from the first, except under
@@ -4492,7 +4527,7 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         """
         if not envs.ATOM_MORIIO_INCREMENTAL_PUSH:
             return 0
-        if seq.has_per_req_cache and not _push_skips_held(self, seq):
+        if not _push_skips_held(self, seq):
             return 0
         return int(seq.num_cached_tokens) // self.hash_block_size
 
@@ -4568,21 +4603,21 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
 
     def _release_unallocated_receive(self, seq: Sequence) -> None:
         """Have the worker tell the producer to release a receive this
-        scheduler ended before allocating it: aborted, or refused, while it
-        waited (`Scheduler._finish_rejected_waiting`).
+        scheduler ended before allocating it, or withdrew from its receive
+        queue before building metadata (`cancel_undispatched_load`).
 
-        `update_state_after_alloc` never queued it, so its push was never asked
-        for and never will be, while the producer holds the prefill's blocks,
-        and its state slot, until a consumer releases them. The worker tells it
-        with the next metadata, as `MoRIIOConnector._fail_before_transfer` does
-        for a receive that failed before asking.
+        No worker has its destination addresses, so its push was never asked
+        for and never will be. The producer holds the prefill's blocks and its
+        state slot until a consumer releases them. The next metadata tells the
+        worker to release them, as `MoRIIOConnector._fail_before_transfer`
+        does for a receive that failed before asking.
         """
         params = seq.kv_transfer_params
         try:
             meta = MoRIIOConnectorMetadata._build_req_meta(seq.id, [], params)
         except (TypeError, ValueError):
             logger.warning(
-                "req %s: ended before its receive was allocated, but its transfer "
+                "req %s: ended before its receive was dispatched, but its transfer "
                 "params name no producer to tell; the producer releases the "
                 "source unasked (ATOM_MORIIO_ABORT_REQUEST_TIMEOUT_S)",
                 seq.id,

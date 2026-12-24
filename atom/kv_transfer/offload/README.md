@@ -664,14 +664,15 @@ reverse), fenced on the host.
   and its quiescent claim. `ATOM_STORE_PUSH_SAVE_REPORTS=0` keeps save reports
   on the poll. Without early block release (a state tier) a worker reports no
   per-chunk source-safe groups: nothing reads them.
-- A slot returns to the pool only when no GPU or NIC access can still reach
-  it. Mooncake leaves RDMA work posted only when a batch runs out its
-  hard-coded 60 s wait: any result of a call that returned sooner -- a
-  `TRANSFER_FAIL` from a dead owner after a second included -- frees its
-  slots. A `TRANSFER_FAIL` (or unknown code) from a call that took 60 s, a
-  call that raised, or a GPU copy that failed without a device fence
-  quarantines its slots for good: nothing bounds how late that work can
-  land (a NIC whose completion queue stalls holds it indefinitely, as rdma2
+- A slot returns to the pool only when no GPU or transport access can still
+  reach it. A success or a known settled failure, including `LEASE_EXPIRED`
+  after a completed read, releases its slots. `TRANSFER_FAIL`,
+  `INTERNAL_ERROR` and unknown negative codes leave completion unconfirmed
+  at every call duration. A status-query failure or partial submission can
+  leave work outstanding before the hard-coded 60 s wait expires. Those
+  results, a call that raised, or a GPU copy that failed without a device
+  fence quarantine the affected slots for good. Nothing bounds how late
+  work can land (a NIC whose completion queue stalls holds it indefinitely, as rdma2
   of pit2-p03-g23 did for the last 5 minutes of a c56 run). The startup
   probe's put and get are settled the same way. A region with no usable slot
   left fails its transfers at once (logged once as an error), and a pool with
@@ -786,6 +787,7 @@ settings. The same keys work in `kv_connector_extra_config` of
 | `mooncake_store.chunk_tokens` | 256 | Tokens per Store object; a multiple of the KV block size. |
 | `mooncake_store.load_pool_mib` | 1024 | Load region per worker, MiB. |
 | `mooncake_store.save_pool_mib` | 256 | Save region per worker, MiB. |
+| `mooncake_store.client_metrics_port_base` | unset | Opt-in native client HTTP metrics. Worker ports use `base + (DP_rank * PP_size + PP_rank) * TP_size + TP_rank`. The complete range must fit in 1–65535. Use disjoint ranges for servers sharing a host. Scheduler lookup clients keep HTTP disabled. Requires a Mooncake binding supporting `enable_client_http_server` and `client_http_port`. |
 | `mooncake_store.save_abandon_timeout_s` | 300 | Seconds before the engine reclaims an unreported save's source; must be > 0. |
 | `max_pending_saves` | unbounded | Optional cap on saves in flight across requests (one per request at most either way). |
 
@@ -806,6 +808,47 @@ at registration. `ATOM_STORE_DEFER_UNPACK=1` (default off, refused beside
 the pipeline) also reports a load once its unpacks are queued, and any load
 thread returns a window's slots once its event completed. See
 `docs/environment_variables.md` for both and the profile fields.
+
+### Waiting-request leases and lookup process
+
+`ATOM_STORE_LEASE_KEEPER=1` renews the waiting requests' Store read leases on
+one background worker before admission. Its default is off. It cannot be
+combined with `ATOM_STORE_ASYNC_RENEW`. The keeper retains separate copies of
+the state image hashes found by lookup, so admission can consume its index
+copy while a joint load's KV and state image leases are renewed together.
+
+The admission gate has a bounded wait, using `OFFLOAD_LOOKUP_DEFER_S`, for a
+fresh keeper answer. Gate probes do not start this wait. A failed or expired
+keeper request falls back to the existing pre-dispatch renewal. A keeper
+call already stuck beyond the renewal timeout allows the normal validated
+get to proceed. No keeper path returns a pending result after joint-load
+admission, so both legs remain in one metadata build.
+
+The master configuration above grants a ten-second read lease. Keeper
+answers are used for at most five seconds after the call was sent. A load
+uses an answer only for the same request object, after its preceding lookup,
+with unchanged pool taint state and every requested chunk and state image
+confirmed. The Store get still validates residency. The keeper groups up to
+4096 requested keys per pool, with an oversized request served alone. It
+uses the configured pools' existing result-merging semantics.
+
+The backend serves dispatch renewals first, then keeper calls an admission
+gate awaits, queries, and background keeper calls. A waiting background call
+is promoted after one query or when a gate needs it, preventing query bursts
+from starving it. Releasing a request discards its queued and late keeper
+answers. Keeper completion wakes the existing progress hooks.
+
+`ATOM_STORE_KEEP_REACH=1` requires the keeper and extends its waiting window
+to the eligible requests Phase 2 can reach, using the lookup depth plus its
+prefix bypass limit. It is off by default. The connector wrappers expose
+`keep_leases` only when the feature is active.
+
+`ATOM_STORE_LOOKUP_PROCESS=1` runs scheduler Store calls in a helper process
+to isolate their Python GIL activity. It is off by default and can be used
+with the keeper. Worker get and put calls keep their existing execution
+paths. These controls require workload validation before making a throughput
+or latency claim. They do not enable the save, strided-pack, or load-pipeline
+switches.
 
 ```bash
 # Store: one master, owners on NICs no prefill worker uses (here NUMA1's).
@@ -1791,7 +1834,7 @@ Connector-specific tuning (env):
 | `OFFLOAD_PUBLICATION_POLL_INTERVAL_S` | 0.01 | Finite, positive sleep interval between visibility probes; prevents busy-spinning. |
 | `OFFLOAD_COMMITTED_SIDECAR_CAPACITY` | 65536 | Positive integer bound for scheduler-session AOS1 commit discovery. Oldest commits are evicted first. |
 | `ATOM_STORE_ASYNC_RENEW` | 0 | Mooncake Store only: renew a load's read leases on the bounded renewal executor instead of blocking the scheduler. A finished renewal, a timeout, an error, a cancelled renewal, a rejected submission (full executor) or a renewal still stuck from an earlier load all dispatch the get as the synchronous path does; a renewal already queued behind a hung RPC stays parked until its own 1 s timeout. A state tier (Kimi-K3) keeps it off, with a warning: a parked renewal would hold the KV leg while the state leg lands. |
-| `OFFLOAD_PROFILE` | 0 | Emit `[OFFLOAD-SAVE-PROF]` / `[OFFLOAD-LOAD-PROF]` records with transfer counts, fast-path evidence, and outer store/retrieve wall time. |
+| `OFFLOAD_PROFILE` | 0 | Emit `[OFFLOAD-SAVE-PROF]` / `[OFFLOAD-LOAD-PROF]` records with transfer counts, fast-path evidence, and outer store/retrieve wall time. Serial Store saves also emit submission/entry/service events and per-native-put timing, described in [Store save timing](../../../docs/store-save-timing.md). |
 
 Pinned-host asynchronous copies and one batched PAGE block-ID upload per
 transfer are the built-in `BlockGPUConnector` fast path; there are no feature

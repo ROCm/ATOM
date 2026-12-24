@@ -18,9 +18,9 @@ Mooncake Store's own part:
 * one PCI-local RDMA device per worker, and the Mooncake settings that would
   undo it (``_require_rdma_environment``);
 * every rank's object of a chunk is put in the chunk's Mooncake group;
-* a slot returns to the pool only once no NIC access can still reach it:
-  Mooncake gives up on a transfer without cancelling its RDMA work, so a slot
-  whose call outlived its batch wait is quarantined for good (``_settle``);
+* a slot returns to the pool only once its transport access has ended.
+  Mooncake may return an error while work remains outstanding, so a slot
+  with unconfirmed completion is quarantined for good (``_settle``).
 * a put that leaves its slot quarantined may also still write the owner
   memory the Store took back, inside another key's object: from then on the
   worker loads nothing from the Store, and marks it tainted so that no client
@@ -54,6 +54,7 @@ from atom.kv_transfer.offload.mooncake_store import client as store_client
 from atom.kv_transfer.offload.mooncake_store.config import (
     StorePool,
     check_engine_compatibility,
+    client_metrics_port,
     parse_mooncake_store_config,
 )
 from atom.kv_transfer.offload.mooncake_store.keys import (
@@ -109,10 +110,17 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
     POOL_CLASS = TransferSlotPool
 
     def __init__(self, config: Any) -> None:
+        ready = os.environ.get("ATOM_MOONCAKE_GET_DESTINATION_READY", "0").strip()
+        if ready not in ("0", "1"):
+            raise ValueError("ATOM_MOONCAKE_GET_DESTINATION_READY must be 0 or 1")
         super().__init__(config)
         # Places the taint marker in this worker's Store; and when a load
         # next looks for one there (`_load_refusal`).
         self._taint_marker: TaintMarker | None = None
+        self._get_destination_ready_requested = ready == "1"
+        # Set only by a successful probe, whose device fence covers the
+        # allocation's first use. Later reuse waits for each unpack's event.
+        self._destination_ready_pool: TransferSlotPool | None = None
 
     # -- the backend ------------------------------------------------------
     @classmethod
@@ -159,6 +167,15 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
     ) -> store_client.MooncakeStoreClient:
         nic, store_pool = endpoint
         cfg = self._store_cfg
+        client_options = {}
+        if cfg.client_metrics_port_base is not None:
+            from aiter.dist.parallel_state import get_tp_group
+
+            client_options["metrics_port"] = client_metrics_port(
+                cfg.client_metrics_port_base,
+                self._config,
+                get_tp_group().rank_in_group,
+            )
         client = store_client.MooncakeStoreClient(
             local_hostname=cfg.local_hostname,
             metadata_server=store_pool.metadata,
@@ -166,7 +183,20 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
             protocol=cfg.protocol,
             rdma_devices=nic or "",
             local_segment_bytes=cfg.local_segment_bytes,
+            **client_options,
         )
+        if self._get_destination_ready_requested:
+            try:
+                supported = client.supports_get_destination_ready()
+            except BaseException:
+                client.close()
+                raise
+            if not supported:
+                client.close()
+                raise RuntimeError(
+                    "ATOM_MOONCAKE_GET_DESTINATION_READY=1 requires a local "
+                    "Mooncake native client supporting destination_ready"
+                )
         # Before the probe, whose put may leave a write behind.
         self._taint_marker = TaintMarker(client)
         return client
@@ -211,6 +241,7 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
         settled as a save's and a load's are, so one its failed put or get
         may still reach stays quarantined when startup gives up.
         """
+        self._destination_ready_pool = None
         key = probe_key(namespace, rank, uuid.uuid4().hex)
         nbytes = pool.chunk_bytes
         [source] = pool.acquire("save", 1)
@@ -278,6 +309,12 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
             self._release_once_device_idle(pool, leased)
             raise
         pool.release(leased)
+        if self._get_destination_ready_requested:
+            self._destination_ready_pool = pool
+            logger.info(
+                "Mooncake Store load slots enable destination_ready after "
+                "successful startup probe"
+            )
 
     @staticmethod
     def _probe_transfer(
@@ -323,18 +360,38 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
         run: range,
         keys: list[str],
         slots: list[Slot],
+        *,
+        _profile=None,
     ) -> tuple[list[int], float]:
         """Per key Mooncake's code, and how long the call took."""
         group_ids = chunk_group_ids(
             self._namespace, req.chunk_hashes, run.start, run.stop
         )
         clock = store_client.CallClock()
-        codes = client.put(
-            keys,
-            [slot.ptr for slot in slots],
-            [self._chunk_bytes] * len(slots),
-            group_ids=group_ids,
-        )
+        if _profile is None:
+            codes = client.put(
+                keys,
+                [slot.ptr for slot in slots],
+                [self._chunk_bytes] * len(slots),
+                group_ids=group_ids,
+            )
+        else:
+            native_profile = _profile.native_put(
+                run, len(keys), self._chunk_bytes * len(slots)
+            )
+            try:
+                codes = client.put(
+                    keys,
+                    [slot.ptr for slot in slots],
+                    [self._chunk_bytes] * len(slots),
+                    group_ids=group_ids,
+                    _profile=native_profile,
+                )
+                # Logging does not extend the duration used for buffer safety.
+                answer = codes, clock.seconds()
+            finally:
+                native_profile.publish()
+            return answer
         return codes, clock.seconds()
 
     def _settle_put(
@@ -366,10 +423,22 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
     ) -> tuple[list[int], float]:
         """Per key the bytes read or Mooncake's code, and how long it took."""
         clock = store_client.CallClock()
+        # This private path receives slots still leased by _do_load_req.
+        # The probe established first-use readiness and pool release occurs
+        # only after the previous unpack event or confirmed failed transfer.
+        ready = (
+            self._get_destination_ready_requested
+            and self._destination_ready_pool is self._pool
+            and self._pool is not None
+            and bool(slots)
+            and all(slot.region == "load" and slot.leased for slot in slots)
+        )
+        options = {"destination_ready": True} if ready else {}
         codes = client.get(
             keys,
             [slot.ptr for slot in slots],
             [self._chunk_bytes] * len(slots),
+            **options,
         )
         return codes, clock.seconds()
 
@@ -399,11 +468,10 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
         codes: list[int],
         call_seconds: float,
     ) -> int:
-        """Release each slot whose Store transfer is over; quarantine the rest.
+        """Release slots with confirmed completion and quarantine the rest.
 
-        ``call_seconds`` is how long the call that returned ``codes`` took: a
-        failure is unsettled only after Mooncake's batch wait ran out. Returns
-        how many slots were quarantined.
+        Result codes establish settlement. ``call_seconds`` supplies elapsed
+        time for diagnostics. Returns how many slots were quarantined.
         """
         settled: list[Slot] = []
         unsettled: list[Slot] = []
@@ -417,8 +485,8 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
             pool.quarantine(
                 unsettled,
                 reason=(
-                    f"a Store transfer gave up after {call_seconds:.0f}s with "
-                    "its RDMA work possibly still posted"
+                    f"a Store transfer returned after {call_seconds:.0f}s "
+                    "with transport completion unconfirmed"
                 ),
             )
         return len(unsettled)

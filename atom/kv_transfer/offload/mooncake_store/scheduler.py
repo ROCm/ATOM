@@ -12,7 +12,10 @@ leases a load relies on.
 
 from __future__ import annotations
 
+import bisect
+import dataclasses
 import functools
+import itertools
 import logging
 import threading
 import time
@@ -34,6 +37,8 @@ from atom.kv_transfer.offload.lookup_client import LookupPinStatus
 from atom.kv_transfer.offload.metadata import LoadSpec
 from atom.kv_transfer.offload.mooncake_store import client as store_client
 from atom.kv_transfer.offload.mooncake_store.async_lookup import (
+    KEEP_FAILED,
+    KEEP_KEYS_PER_CALL,
     AsyncStoreLookup,
     DaemonExecutor,
 )
@@ -72,6 +77,49 @@ _LOOKUP_WARNING_INTERVAL_S = 60.0
 _LOOKUP_REUSE_S = 1.0
 # Store lookups an arrival batch may queue at once (`offer_lookups`).
 _MAX_OFFERS_PER_BATCH = 64
+NOT_COVERED = object()
+_READ_LEASE_S = 10.0
+_LEASE_TRUST_S = _READ_LEASE_S - 5.0
+_GATE_MARGIN_S = 0.25
+_REFRESH_LOOKUP_S = 0.5
+_REFRESH_KEPT_S = 3.0
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class KeptLease:
+    """A renewal sent ahead of a load's dispatch (`_StoreLookup.keep`).
+
+    Per rank, the chunks of ``[0, last)`` not held (``holes``) and those
+    absent (``zeros``); each image hash's codes; the pools tainted when it was
+    sent, and when (the scheduler's ``time.monotonic()``, before the RPC).
+    """
+
+    seq: Any
+    sent_at: float
+    last: int
+    holes: tuple[tuple[int, ...], ...]
+    zeros: tuple[tuple[int, ...], ...]
+    images: dict[int, tuple[int | None, ...]]
+    tainted: frozenset[int]
+
+    @classmethod
+    def from_codes(
+        cls,
+        seq: Any,
+        sent_at: float,
+        last: int,
+        codes: list[int | None],
+        world: int,
+        images: dict[int, tuple[int | None, ...]],
+        tainted: frozenset[int],
+    ) -> KeptLease:
+        """``codes`` answer every rank's keys of chunks ``[0, last)``, rank by rank."""
+        holes, zeros = [], []
+        for rank in range(world):
+            row = codes[rank * last : (rank + 1) * last]
+            holes.append(tuple(i for i, code in enumerate(row) if code != 1))
+            zeros.append(tuple(i for i, code in enumerate(row) if code == 0))
+        return cls(seq, sent_at, last, tuple(holes), tuple(zeros), images, tainted)
 
 
 def require_monotonic_clock_id() -> str:
@@ -216,6 +264,8 @@ class _StoreLookup(StoreLookupBase):
         )
         if probe is not None and lookup_id is not None:
             found = probe.present(images, image_codes)
+            # Admission consumes the index copy. The keeper retains this copy.
+            seq._store_found_images = tuple(found)
             with self._found_lock:
                 self._found_images[lookup_id] = found
                 self._found_images.move_to_end(lookup_id)
@@ -297,6 +347,111 @@ class _StoreLookup(StoreLookupBase):
     def renew_keys(self, keys: tuple[str, ...]) -> int:
         answers = self._ask(list(keys)) if keys else None
         return sum(1 for code in answers or () if code == 1)
+
+    def renew_key_codes(self, keys: tuple[str, ...]) -> tuple[int | None, ...] | None:
+        """Per-key renewal results for the keeper, with the usual pool merging."""
+        answers = self._ask(list(keys)) if keys else []
+        return None if answers is None else tuple(answers)
+
+    def keep_cost(self, item) -> tuple[int, int]:
+        """Count keys a pool receives for this request's whole-prefix renewal."""
+        _sid, _seq, last, images = item
+        probe = self.image_probe
+        holders = len(probe.image_keys(0)) if probe is not None else 0
+        keys = max(0, int(last)) * self._world + len(images) * holders
+        return keys, KEEP_KEYS_PER_CALL
+
+    def keep(self, items) -> tuple[dict[str, KeptLease], int]:
+        """Renew ahead of dispatch what `renew` would renew at it.
+
+        ``items`` are ``(sid, seq, last_chunk, image_hashes)``: every rank's
+        chunks ``[0, last_chunk)`` and the images, in one `renew_key_codes` call, a
+        key several items share asked once. Returns each item's answer as a
+        `KeptLease` ({} when no pool answered) and the keys sent, over pools.
+        """
+        if not self._pools_to_ask() and not any(p.tainted for p in self._pools):
+            return {}, 0
+        probe = self.image_probe
+        holders = len(probe.image_keys(0)) if probe is not None else 0
+        index: dict[str, int] = {}
+        plan = []
+        for sid, seq, last, image_hashes in items:
+            hashes = prompt_chunk_hashes(seq, self._chunk_tokens)
+            last = min(int(last), len(hashes) // DIGEST_BYTES)
+            images = tuple(int(h) for h in image_hashes) if probe is not None else ()
+            asked = self._rank_keys(hashes, 0, last)
+            asked += [key for h in images for key in probe.image_keys(h)]
+            positions = [index.setdefault(key, len(index)) for key in asked]
+            plan.append((sid, seq, last, images, positions))
+        if not index:
+            return {}, 0
+        tainted = self.tainted_pools()
+        sent_at = time.monotonic()
+        sent = len(index) * len(self._pools_to_ask())
+        codes = self.renew_key_codes(tuple(index))
+        if codes is None or len(codes) != len(index):
+            return {}, sent
+        kept = {}
+        for sid, seq, last, images, positions in plan:
+            mine = [codes[position] for position in positions]
+            kv = last * self._world
+            kept[sid] = KeptLease.from_codes(
+                seq,
+                sent_at,
+                last,
+                mine[:kv],
+                self._world,
+                {
+                    h: tuple(mine[kv + i * holders : kv + (i + 1) * holders])
+                    for i, h in enumerate(images)
+                },
+                tainted,
+            )
+        return kept, sent
+
+    def kept_held_end(
+        self,
+        lease: KeptLease,
+        start: int,
+        end: int,
+        image_hashes: tuple[int, ...] = (),
+    ) -> int | object:
+        """`renew`'s answer for tokens ``[start, end)`` and the images at
+        ``image_hashes``, read off ``lease``: an image code 0 gives ``start``,
+        checked before an unanswered one, then `renewed_end`'s run.
+
+        `NOT_COVERED` where `renew` would ask a key ``lease`` did not, or would
+        answer None (an image unanswered, or unanswered keys decide the run).
+        """
+        chunk = self._chunk_tokens
+        first, last = int(start) // chunk, int(end) // chunk
+        if last > lease.last:
+            return NOT_COVERED
+        image_codes: list[int | None] = []
+        for h in image_hashes:
+            codes = lease.images.get(int(h))
+            if codes is None:
+                return NOT_COVERED
+            image_codes += codes
+        if 0 in image_codes:
+            return int(start)
+        if None in image_codes:
+            return NOT_COVERED
+        held = bound = max(0, last - first)
+        for holes, zeros in zip(lease.holes, lease.zeros):
+            i = bisect.bisect_left(holes, first)
+            if i < len(holes) and holes[i] < last:
+                held = min(held, holes[i] - first)
+            i = bisect.bisect_left(zeros, first)
+            if i < len(zeros) and zeros[i] < last:
+                bound = min(bound, zeros[i] - first)
+        if held != bound:
+            return NOT_COVERED
+        return min(int(end), (first + held) * chunk)
+
+    def tainted_pools(self) -> frozenset[int]:
+        """The pools found to carry the taint marker, by index."""
+        return frozenset(i for i, pool in enumerate(self._pools) if pool.tainted)
 
     def clear_lookup_status(self, lookup_id: str) -> None:
         """Nothing to release: a Store read lease expires by itself."""
@@ -483,6 +638,13 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
         namespace = store_namespace(config, cfg.chunk_tokens)
         # time.monotonic() of each request's last lookup; see `_ensure_lookup_pin`.
         self._looked_up_at: dict[str, float] = {}
+        self._lease_keeper = envs.ATOM_STORE_LEASE_KEEPER
+        if self._lease_keeper and envs.ATOM_STORE_ASYNC_RENEW:
+            raise ValueError(
+                "ATOM_STORE_LEASE_KEEPER cannot run beside ATOM_STORE_ASYNC_RENEW"
+            )
+        if envs.ATOM_STORE_KEEP_REACH and not self._lease_keeper:
+            raise ValueError("ATOM_STORE_KEEP_REACH requires ATOM_STORE_LEASE_KEEPER=1")
         self._async_renew = envs.ATOM_STORE_ASYNC_RENEW and self.supports_async_renew
         if envs.ATOM_STORE_ASYNC_RENEW and not self._async_renew:
             logger.warning(
@@ -490,13 +652,20 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
                 self.LABEL,
             )
         self.cancels_undispatched_loads = self._async_renew
+        lookup_type = _StoreLookup
+        if envs.ATOM_STORE_LOOKUP_PROCESS:
+            from atom.kv_transfer.offload.mooncake_store.lookup_process import (
+                RemoteStoreLookup,
+            )
+
+            lookup_type = RemoteStoreLookup
         super().__init__(
             config,
             store_cfg=cfg,
             namespace=namespace,
             world=world,
             lookup_client=AsyncStoreLookup(
-                _StoreLookup(
+                lookup_type(
                     cfg, namespace=namespace, world=world, chunk_tokens=cfg.chunk_tokens
                 )
             ),
@@ -509,6 +678,20 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
             self._clear_pending_load = self._clear_pending_load_async
             self.build_connector_meta = self._build_connector_meta_async
             self.has_pending_work = self._has_pending_work_async
+        if self._lease_keeper:
+            self._kept_leases: dict[str, KeptLease] = {}
+            self._lease_wait_since: dict[str, float] = {}
+            self._keep_failed_at: dict[str, float] = {}
+            self._keep_window: frozenset[str] = frozenset()
+            self._lookup_client.start_keeper()
+            if envs.ATOM_STORE_KEEP_REACH:
+                self.keep_leases = self._keep_leases_in_reach
+            else:
+                self.prefetch_lookups = self._prefetch_lookups_keeping
+            self.lookup_pending = self._lookup_pending_keeping
+            self.lookup_would_defer = self._lookup_would_defer_keeping
+            self._ensure_lookup_pin = self._ensure_lookup_pin_keeping
+            self._release_lookup = self._release_lookup_keeping
         # The Store reads whole chunks into fresh blocks, so an HBM hit that
         # ends inside a chunk is lowered to the chunk floor
         # (`BlockManager.lower_hit_to_chunk`). The registry holds the flag, one
@@ -692,6 +875,262 @@ class MooncakeStoreOffloadScheduler(KVStoreOffloadScheduler):
         # keys, not these blocks.
         self.cancel_pending_load(seq)
         return True
+
+    def _ensure_lookup_pin_keeping(self, seq: Any, sid: str, spec: LoadSpec) -> bool:
+        """Use a fresh complete keeper answer or the existing renewal fallback.
+
+        This backend dispatches loads through their normal terminal reports
+        even when the Store lost a key. A joint load always leaves in one build.
+        """
+        now = time.monotonic()
+        looked_up_at = self._looked_up_at.get(sid)
+        pending = self._lookup_results.get(sid)
+        if (
+            pending is not None
+            and pending[0] is seq
+            and looked_up_at is not None
+            and now - looked_up_at <= _LOOKUP_REUSE_S
+        ):
+            return True
+        start = int(spec.hbm_cached_tokens)
+        end = int(
+            spec.lmcache_cached_tokens
+            if spec.transfer_end_tokens is None
+            else spec.transfer_end_tokens
+        )
+        self._harvest_kept_leases()
+        lease = self._kept_leases.pop(sid, None)
+        self._lease_wait_since.pop(sid, None)
+        self._keep_failed_at.pop(sid, None)
+        client = self._lookup_client
+        client.keep_forget(sid)
+        if lease is not None and self._kept_lease_usable(
+            seq, lease, now, _LEASE_TRUST_S, looked_up_at
+        ):
+            held_end = client.backend.kept_held_end(
+                lease, start, end, self._load_image_hashes(seq)
+            )
+            if held_end is not NOT_COVERED and held_end >= end:
+                self._perf_bump("renew_kept")
+                return True
+        if client.keep_stuck():
+            # The existing renewal timeout dispatches the same validated get.
+            self._perf_bump("renew_keeper_stuck")
+            return True
+        self._perf_bump("renew_sync")
+        return self._renew_before_load(seq, sid, start, end)
+
+    def _prefetch_lookups_keeping(self, seqs) -> None:
+        """The class's `prefetch_lookups`, then renewals ahead of dispatch for
+        the window's waiting requests whose newest lease is getting old: a
+        lookup's past `_REFRESH_LOOKUP_S`, a kept one's past `_REFRESH_KEPT_S`.
+        """
+        seqs = list(seqs)
+        type(self).prefetch_lookups(self, seqs)
+        self._keep_window = frozenset(str(seq.id) for seq in seqs)
+        if self._do_load:
+            self._refresh_kept_leases(self._holdable(seqs))
+
+    def _keep_leases_in_reach(self, waiting, reach: int) -> None:
+        """``ATOM_STORE_KEEP_REACH``: the window is the first ``reach`` of
+        ``waiting`` the gate could hold (`_holdable`), so ready resumes take no
+        place; ``reach`` covers the heads Phase 2 walks past for their lookups,
+        so the window renews a request a pass before Phase 2 reaches it."""
+        if not self._do_load:
+            return
+        held = list(itertools.islice(self._holdable(waiting), reach))
+        self._keep_window = frozenset(sid for _, sid, _, _ in held)
+        self._refresh_kept_leases(held)
+
+    def _holdable(self, seqs):
+        """``(seq, sid, hit, lease)`` of each of ``seqs`` `_waits_for_lease`
+        could hold: WAITING, with an armed hit (`_armed_hit`)."""
+        for seq in seqs:
+            if getattr(seq, "status", None) != SequenceStatus.WAITING:
+                continue
+            sid = str(seq.id)
+            armed = self._armed_hit(seq, sid)
+            if armed is not None:
+                yield seq, sid, *armed
+
+    def _refresh_kept_leases(self, held) -> None:
+        """Renew ahead of dispatch each of ``held`` (`_holdable`'s) whose newest
+        lease is getting old: a lookup's past `_REFRESH_LOOKUP_S`, a kept one's
+        past `_REFRESH_KEPT_S`."""
+        self._harvest_kept_leases(prune=True)
+        now = time.monotonic()
+        items = []
+        for seq, sid, hit, leased_at in held:
+            if self._kept_lease_covers(seq, sid, hit, leased_at, now, _LEASE_TRUST_S):
+                if now - self._kept_leases[sid].sent_at <= _REFRESH_KEPT_S:
+                    continue
+            elif leased_at is not None and now - leased_at <= _REFRESH_LOOKUP_S:
+                continue
+            items.append(self._keep_item(seq, sid, hit))
+        if items:
+            self._perf_bump("keep_window_items", self._lookup_client.keep_submit(items))
+
+    def _lookup_pending_keeping(self, seq: Any) -> bool:
+        return type(self).lookup_pending(self, seq) or self._waits_for_lease(
+            seq, start_clock=True
+        )
+
+    def _lookup_would_defer_keeping(self, seq: Any) -> bool:
+        return type(self).lookup_would_defer(self, seq) or self._waits_for_lease(
+            seq, start_clock=False
+        )
+
+    def _waits_for_lease(self, seq: Any, *, start_clock: bool) -> bool:
+        """Whether admission passes over ``seq``: its load would rest on a lease
+        that neither its lookup (`_LOOKUP_REUSE_S`) nor a kept one
+        (`_LEASE_TRUST_S`) still vouches for, `_GATE_MARGIN_S` ahead.
+
+        Phase 2 (``start_clock``) asks the keeper for a request of the
+        window (the prefetch's, or `_keep_leases_in_reach`'s), ahead of the
+        rest of it, and starts its wait. Past
+        the window (the DP vote walks every waiting request) and for the
+        probes it only reads: such a request waits, unrefreshed and with no
+        clock, until the window takes it. The wait ends after
+        `OFFLOAD_LOOKUP_DEFER_S`, or once the refresh failed: the dispatch
+        then renews as without the keeper.
+        """
+        if getattr(seq, "status", None) != SequenceStatus.WAITING:
+            return False
+        sid = str(seq.id)
+        armed = self._armed_hit(seq, sid)
+        if armed is None:
+            return False
+        hit, leased_at = armed
+        start_clock = start_clock and sid in self._keep_window
+        now = time.monotonic()
+        trusted = _LOOKUP_REUSE_S - _GATE_MARGIN_S
+        if leased_at is not None and now - leased_at <= trusted:
+            self._lease_wait_since.pop(sid, None)
+            return False
+        self._harvest_kept_leases()
+        trust = _LEASE_TRUST_S - _GATE_MARGIN_S
+        if self._kept_lease_covers(seq, sid, hit, leased_at, now, trust):
+            self._lease_wait_since.pop(sid, None)
+            return False
+        first = self._lease_wait_since.get(sid)
+        failed = self._keep_failed_at.get(sid)
+        if first is not None and failed is not None and failed >= first:
+            return False
+        expired = first is not None and now - first > envs.OFFLOAD_LOOKUP_DEFER_S
+        if not start_clock:
+            return not expired
+        if expired:
+            self._perf_bump("lease_wait_expired")
+            return False
+        item = self._keep_item(seq, sid, hit)
+        if self._lookup_client.keep_submit([item], gate=True):
+            self._perf_bump("keep_gate_items")
+        if first is None:
+            self._lease_wait_since[sid] = now
+            self._perf_bump("lease_waited")
+        self._perf_bump("lease_wait_passes")
+        return True
+
+    def _release_lookup_keeping(self, sid: str) -> None:
+        self._kept_leases.pop(sid, None)
+        self._lease_wait_since.pop(sid, None)
+        self._keep_failed_at.pop(sid, None)
+        self._lookup_client.keep_forget(sid)
+        type(self)._release_lookup(self, sid)
+
+    def _load_image_hashes(self, seq: Any) -> tuple[int, ...]:
+        """The state images a load of ``seq`` reads beside its chunks; the
+        state tier's joint load names one."""
+        return ()
+
+    def _armed_hit(self, seq: Any, sid: str) -> tuple[int, float | None] | None:
+        """``(hit, lease)`` of the tier answer ``seq``'s coming load rests on:
+        ``lease`` is when the lookup a dispatch trusts was sent, None for a
+        remembered hit. None when no load is armed and no lookup answered."""
+        held = self._lookup_results.get(sid)
+        if held is not None:
+            if held[0] is not seq or not held[1] or sid not in self._load_specs:
+                return None
+            return int(held[1]), self._looked_up_at.get(sid)
+        memo = (self._tier_hit_memo or {}).get(sid)
+        if memo is not None and memo[0]() is seq:
+            if not memo[1] or sid not in self._load_specs:
+                return None
+            return int(memo[1]), None
+        return self._lookup_client.peek(sid, seq=seq)
+
+    def _kept_lease_usable(
+        self,
+        seq: Any,
+        lease: KeptLease,
+        now: float,
+        trust: float,
+        looked_up_at: float | None,
+    ) -> bool:
+        """Whether ``lease`` still vouches for a load of ``seq`` at ``now``: at
+        most ``trust`` old, sent after the lookup behind the hit, and no pool
+        tainted since (a tainted pool holds nothing a load may read)."""
+        return (
+            lease.seq is seq
+            and now - lease.sent_at <= trust
+            and (looked_up_at is None or lease.sent_at >= looked_up_at)
+            and lease.tainted == self._lookup_client.backend.tainted_pools()
+        )
+
+    def _kept_lease_covers(
+        self,
+        seq: Any,
+        sid: str,
+        hit: int,
+        leased_at: float | None,
+        now: float,
+        trust: float,
+    ) -> bool:
+        """Whether ``sid``'s kept lease is usable and asked chunks up to ``hit``."""
+        lease = self._kept_leases.get(sid)
+        newest = leased_at if leased_at is not None else self._looked_up_at.get(sid)
+        return (
+            lease is not None
+            and self._kept_lease_usable(seq, lease, now, trust, newest)
+            and lease.last >= int(hit) // self.chunk_size
+        )
+
+    def _keep_item(self, seq: Any, sid: str, hit: int) -> tuple:
+        """The keeper's item for ``seq``: chunks up to ``hit`` and the images its
+        lookup found; the keys are built on the keeper's thread."""
+        images = ()
+        if self._lookup_client.backend.image_probe is not None:
+            images = self._lookup_client.found_images(sid, seq)
+        return (sid, seq, int(hit) // self.chunk_size, images)
+
+    def _harvest_kept_leases(self, *, prune: bool = False) -> None:
+        """File the keeper's answers for requests still waiting, or admitted
+        and not dispatched yet. ``prune`` (once a pass) also drops leases past
+        the read lease and takes the keeper's counters."""
+        client = self._lookup_client
+        now = time.monotonic()
+        for sid, lease in client.keep_take().items():
+            if lease is KEEP_FAILED:
+                self._perf_bump("keep_failed")
+                if sid in self._lease_wait_since:
+                    self._keep_failed_at[sid] = now
+                continue
+            seq = lease.seq
+            if (
+                getattr(seq, "status", None) != SequenceStatus.WAITING
+                and self._reqs_need_recv.get(sid) is not seq
+            ):
+                continue  # dispatched, finished or aborted meanwhile
+            self._kept_leases[sid] = lease
+            self._keep_failed_at.pop(sid, None)
+        if not prune:
+            return
+        for sid, lease in list(self._kept_leases.items()):
+            if now - lease.sent_at > _READ_LEASE_S:
+                del self._kept_leases[sid]
+        for name, value in client.keep_stats().items():
+            if value:
+                self._perf_bump(name, value)
 
 
 __all__ = [

@@ -2490,12 +2490,7 @@ class Scheduler:
         if not self.waiting:
             return False
         conn = self.kv_connector
-        if conn is not None:
-            prefetch = getattr(conn, "prefetch_lookups", None)
-            if prefetch is not None:
-                prefetch(
-                    itertools.islice(self.waiting, 0, envs.OFFLOAD_ASYNC_LOOKUP_DEPTH)
-                )
+        self._prefetch_waiting_lookups()
         admission_ready = getattr(conn, "admission_ready", None)
         now = time.monotonic()
         live = set()
@@ -6030,10 +6025,16 @@ class Scheduler:
         if self.kv_connector is None or not self.waiting:
             return
         prefetch = getattr(self.kv_connector, "prefetch_lookups", None)
+        keep = getattr(self.kv_connector, "keep_leases", None)
+        if prefetch is None and keep is None:
+            return
+        depth = envs.OFFLOAD_ASYNC_LOOKUP_DEPTH
         if prefetch is not None:
             # Includes requests whose lookup will be detached: the lookup
             # still refreshes the tier's LRU (`_can_detach_tier_lookup`).
-            prefetch(itertools.islice(self.waiting, 0, envs.OFFLOAD_ASYNC_LOOKUP_DEPTH))
+            prefetch(itertools.islice(self.waiting, 0, depth))
+        if keep is not None:
+            keep(self.waiting, depth + self._prefix_bypass_limit())
 
     def _early_load_admit(
         self,
