@@ -70,8 +70,9 @@ The plugin refuses, before loading weights:
   `--enable-waterfill` also set), and `--moe-dense-tp-size`: either makes SGLang gather attention inputs
   across attention-TP ranks, which the ATOM model does not read, and round its decode-graph batch sizes up past
   `--max-running-requests`;
-- hierarchical cache, PD disaggregation, DP attention, decode context parallelism (`--dcp-size` above 1), and
-  multimodal requests (launch with `--language-model-only`).
+- hierarchical cache, DP attention, decode context parallelism (`--dcp-size` above 1), and
+  multimodal requests (launch with `--language-model-only`);
+- PD disaggregation with anything but the combination in [PD disaggregation](#pd-disaggregation-1-prefill--1-decode-server).
 
 SGLang itself refuses, before the plugin is asked: in its DeepSeek-V4.1 feature check
 (`validate_deepseek_v41_features`), two-batch overlap (`--enable-two-batch-overlap`), HiSparse, pipeline parallelism,
@@ -96,6 +97,55 @@ hands the model input embeddings for the whole batch, which a prefix hit's repla
 of. SGLang's tokenizer already refuses `input_embeds` with radix cache, and `--language-model-only` refuses multimodal
 inputs. Launch with `--disable-radix-cache` to serve such requests. `ATOM_SGLANG_V41_RADIX=0` turns SGLang's radix
 cache off for the launch, with one warning, as `--disable-radix-cache` does.
+
+## PD disaggregation (1 prefill + 1 decode server)
+
+The plugin serves DeepSeek-V4.1-Flash as one prefill server and one decode server over SGLang's Mooncake KV manager.
+SGLang keeps bootstrap, admission and the transfer; the plugin declares ATOM's buffers to it:
+
+| What | Declared as | Indexed by |
+|------|-------------|------------|
+| the pool's compressed KV sources and index planes | the pool's KV buffers, one entry per region, item length = bytes of one PAGE | SGLang page id (== ATOM PAGE id) |
+| a request's STATE slot: window rings, compressor rings, cursor | SGLang's per-request-row state component (`REQUEST_ROW`), item length = bytes of one slot | `req_pool_idx`, copied from the prefill slot into the decode slot |
+
+The decode server starts a transferred request with a plain decode row (SGLang's prebuilt batch runs no forward); the
+transferred cursor tells the pool where the request stands. A decode server's pool counts SGLang's extra
+pre-allocated request rows (`--disaggregation-decode-extra-slots`) among its STATE slots, and keeps its full token
+capacity (SGLang clamps a hybrid-SWA decode queue to the SWA token pool, which this pool does not have).
+
+Launch both servers as above with the same TP size, model and online quantization, and add:
+
+```bash
+# prefill server
+    --disaggregation-mode prefill --disaggregation-transfer-backend mooncake --disable-radix-cache
+# decode server
+    --disaggregation-mode decode --disaggregation-transfer-backend mooncake --disable-radix-cache \
+    --disaggregation-decode-retraction-backup none --skip-server-warmup
+```
+
+and send requests through SGLang's PD router (or a client that sends the same bootstrap host, port and room to both
+servers). The plugin refuses, before loading weights, a PD launch with: a transfer backend other than Mooncake; radix
+cache (also `--disaggregation-decode-enable-radix-cache`); a speculative algorithm; `--pp-size` above 1;
+`--optimistic-prefill-attempts` above 0; a decode server without `--skip-server-warmup` (SGLang's warm-up request
+carries no transferred state);
+`--enable-pd-role-switch`; `--disaggregation-enable-kv-checksum`; `SGLANG_DISAGG_STAGING_BUFFER`; HiSparse;
+`--disaggregation-decode-enable-offload-kvcache`; a decode server without `--disaggregation-decode-retraction-backup
+none` (a retracted request is aborted instead of re-entering through an extend); and what the plugin refuses for every
+launch (DP attention, a MoE all-to-all backend, decode context parallelism).
+
+- On a host without RDMA, Mooncake installs its TCP transport and, on ROCm, an intra-node GPU-to-GPU transport side by
+  side. `MC_FORCE_TCP=1 MOONCAKE_PROTOCOL=tcp` forces TCP only.
+- Do not use token-level equality with a single server as a check: greedy outputs can differ at near-tied positions,
+  as they can between two runs of one server. Use the byte check below.
+
+### Byte check
+
+An opt-in diagnostic for a single-node check; it synchronizes and copies to the host, so unset it for performance runs.
+
+| Variable | Description |
+|----------|-------------|
+| **ATOM_V41_PD_VERIFY_DIR** | The same new directory on both servers. While `<dir>/ENABLE` exists, each side writes per request and rank a SHA-256 per registered region (a page region over the request's pages, a slot region over its slot) as `<room>.tp<rank>.<role>.json`. |
+| **ATOM_V41_PD_VERIFY_MODE** | `sync` (default): the prefill side hashes before its last send after a device sync, the decode side compares after the transfer completed, before the first decode; a mismatch logs an error. `late`: no sync before the send; the prefill side hashes at transfer completion, so a send that raced the forward shows up; compare the two sets of files with `python -m atom.plugin.sglang.deepseek_v41_pd_verify <dir>`. |
 
 ## DSpark speculative decoding
 

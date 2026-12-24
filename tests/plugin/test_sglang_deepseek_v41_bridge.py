@@ -282,7 +282,6 @@ class TestLaunchContract:
         ("bag", "field", "value", "match"),
         [
             ("memory", "enable_hierarchical_cache", True, "hierarchical cache"),
-            ("disagg", "disaggregation_mode", "prefill", "PD disaggregation"),
             ("disagg", "language_model_only", False, "language-model-only"),
             ("schedule", "disable_hybrid_swa_memory", True, "hybrid-swa-memory"),
         ],
@@ -1701,11 +1700,11 @@ class TestProxyPool:
             expected += 256 * (1 + len(geometry.owners) + geometry.layers)
         assert pool.raw_arena.numel() == expected
         assert pool.get_kv_size_bytes() == expected
-        assert pool.get_contiguous_buf_infos() == (
-            [pool.raw_arena.data_ptr()],
-            [expected],
-            [1],
-        )
+        # PD: one entry per page region, one item = one PAGE's bytes of it
+        # (test_sglang_deepseek_v41_pd.py has the region contract).
+        _, lens, items = pool.get_contiguous_buf_infos()
+        assert all(n == pool.num_pages * item for n, item in zip(lens, items))
+        assert 0 <= geometry.paged_bytes - sum(items) < geometry.alignment
         assert pool.mem_usage == pytest.approx(expected / (1 << 30))
         # ATOM's cache is handed the very bytes SGLang accounts for.
         cache = builder.cache
