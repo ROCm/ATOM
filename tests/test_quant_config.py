@@ -335,6 +335,44 @@ class TestGenericParser:
                     == FP8
                 )
 
+    def test_other_moe_quant_format_keeps_global_spec_for_experts(self):
+        result = GenericParser().parse(
+            {
+                "quant_method": "mxfp8",
+                "activation_scheme": "dynamic",
+                "weight_block_size": [1, 32],
+                "moe_quant_algo": "NVFP4",
+                "moe_quant_format": "int-quantized",
+            }
+        )
+
+        assert result.global_spec.quant_dtype == FP8
+        assert result.routed_expert_spec is None
+
+    @pytest.mark.parametrize("model_class", [None, type("NoExpertPattern", (), {})])
+    def test_model_without_routed_expert_pattern_keeps_global_spec(self, model_class):
+        # SGLang's prepare helpers and most models pass no pattern: their
+        # experts load with the global spec, as before the MoE spec was parsed.
+        qcfg = QuantizationConfig(
+            FakeHFConfig(
+                torch_dtype=BF16,
+                quantization_config={
+                    "quant_method": "mxfp8",
+                    "activation_scheme": "dynamic",
+                    "weight_block_size": [1, 32],
+                    "moe_quant_algo": "NVFP4",
+                    "moe_quant_format": "nvfp4-pack-quantized",
+                },
+            ),
+        )
+        qcfg.remap_layer_name(
+            FakeHFConfig(model_type="qwen3_moe"), model_class=model_class
+        )
+
+        assert qcfg.layer_pattern_specs == []
+        experts = "model.layers.3.mlp.experts"
+        assert qcfg.get_layer_quant_config(experts).quant_dtype == FP8
+
 
 # =========================================================================
 # Tests — ModelOptParser
