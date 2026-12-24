@@ -416,6 +416,7 @@ class EagleProposer(Drafter):
                     d_positions,
                     d_hidden,
                     selected_rows=last_token_indices,
+                    head=False,
                 )
                 return
             self.model(
@@ -825,6 +826,13 @@ class EagleProposer(Drafter):
                             d_positions,
                             d_hidden,
                             selected_rows=None if i else last_token_indices,
+                            # Step 0 picks its rows straight into the step
+                            # buffer, as the index_select below does.
+                            out=(
+                                self.step.buffer("hidden_states", running_bs)
+                                if i == 0 and self._reuse_step_buffers
+                                else None
+                            ),
                         )
                         graphed_ids = None
                     else:
@@ -855,9 +863,12 @@ class EagleProposer(Drafter):
                             else None
                         )
                         if head_input is not None:
+                            # Already in the buffer when the drafter picked
+                            # its rows into `out`; copy only a state it built.
                             sample_hidden_states = (
                                 ret_hidden_states
                                 if hidden_out is None
+                                or ret_hidden_states.data_ptr() == hidden_out.data_ptr()
                                 else hidden_out.copy_(ret_hidden_states)
                             )
                         else:

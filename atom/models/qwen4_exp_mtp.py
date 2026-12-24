@@ -262,7 +262,14 @@ class Qwen4ExpMTP(nn.Module):
         return self.model(input_ids, positions, hidden_states, inputs_embeds)
 
     def forward_with_head(
-        self, input_ids, positions, hidden_states, selected_rows=None
+        self,
+        input_ids,
+        positions,
+        hidden_states,
+        selected_rows=None,
+        *,
+        head=True,
+        out=None,
     ):
         """(state, head input) of a draft step (`EagleProposer`'s
         `draft_returns_head_input`); with `selected_rows` (the first step)
@@ -270,7 +277,9 @@ class Qwen4ExpMTP(nn.Module):
         `draft_prefill_attends_selected_rows_only` every row writes its K/V
         and index keys and the rest of the layer runs on the selected rows
         only; otherwise the step runs every row and the selected rows are
-        picked from its output."""
+        picked from its output (into `out` when given). `head=False` (the
+        draft-KV pass, which reads only the K/V and index keys it writes)
+        returns `(None, None)` and skips the pick and the head's input."""
         if (
             selected_rows is not None
             and self.draft_prefill_attends_selected_rows_only
@@ -281,8 +290,12 @@ class Qwen4ExpMTP(nn.Module):
             )
         else:
             state = self.model(input_ids, positions, hidden_states)
+            if not head:
+                return None, None
             if selected_rows is not None:
-                state = torch.index_select(state, 0, selected_rows)
+                state = torch.index_select(state, 0, selected_rows, out=out)
+        if not head:
+            return None, None
         return state, self._head_input(state)
 
     def compute_draft_ids_from_head(self, head_input, *, out):

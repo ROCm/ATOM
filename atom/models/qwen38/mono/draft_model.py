@@ -73,22 +73,34 @@ class MonoDraftModel(nn.Module):
         return hidden.view(-1, p.hc_count, p.hidden_size)
 
     def forward_with_head(
-        self, input_ids, positions, hidden_states, selected_rows=None
+        self,
+        input_ids,
+        positions,
+        hidden_states,
+        selected_rows=None,
+        *,
+        head=True,
+        out=None,
     ):
         """(state, head input) of a draft step; with ``selected_rows`` (the first step) only those rows'. On a prefill
         (its first draft step and the draft-KV pass) a step of at most ``ROWS`` rows runs ``compact_forward`` over every
         row, a larger one ATOM's layer, from the attention on over the selected rows only when the wrapped drafter
-        claims ``draft_prefill_attends_selected_rows_only``."""
+        claims ``draft_prefill_attends_selected_rows_only``. ``head=False`` (the draft-KV pass, which reads only the K/V
+        and index keys it writes) returns ``(None, None)`` and skips the pick and the head's input; ``out`` takes the
+        picked rows when the step picks them."""
         n = hidden_states.shape[0]
         prefill = selected_rows is not None and get_forward_context().context.is_prefill
         if prefill and n > ROWS and self.model.draft_prefill_attends_selected_rows_only:
             p = self.model.model
             hidden = self._fc_sum(input_ids, hidden_states, None).flatten(1)
             state = p.layers[0](positions, hidden, None, selected_rows=selected_rows)
+            if not head:
+                return None, None
             state = state.view(selected_rows.numel(), p.hc_count, p.hidden_size)
             return state, self.model._head_input(state)
         if (
-            not prefill
+            head
+            and not prefill
             and n <= ROWS
             and (selected_rows is None or n == SPEC * selected_rows.numel())
         ):
@@ -102,8 +114,10 @@ class MonoDraftModel(nn.Module):
                 selected_rows,
             )
         state = self(input_ids, positions, hidden_states)
+        if not head:
+            return None, None
         if selected_rows is not None:
-            state = torch.index_select(state, 0, selected_rows)
+            state = torch.index_select(state, 0, selected_rows, out=out)
         return state, self.model._head_input(state)
 
     def compute_draft_ids_from_head(self, head_input, *, out):

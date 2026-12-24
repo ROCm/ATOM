@@ -67,11 +67,16 @@ class _HeadDrafter(_PlainDrafter):
 
     draft_returns_head_input = True
 
+    def __init__(self):
+        super().__init__()
+        self.heads = []
+
     def forward_with_head(
-        self, input_ids, positions, hidden_states, selected_rows=None
+        self, input_ids, positions, hidden_states, selected_rows=None, **kwargs
     ):
         rows = None if selected_rows is None else selected_rows.tolist()
         self.calls.append(("with_head", input_ids.shape[0], rows))
+        self.heads.append(kwargs.get("head", True))
         state = (
             hidden_states
             if selected_rows is None
@@ -200,6 +205,9 @@ def test_draft_kv_pass(m, monkeypatch, drafter_type, pcp, expected):
     p = _proposer(m, monkeypatch, drafter, is_prefill=True, pcp=pcp)
     p.compute_draft_kv(torch.arange(TOKENS), torch.randn(TOKENS, 4), [9, 8])
     assert drafter.calls == expected
+    if drafter_type is _HeadDrafter and not pcp:
+        # Only its K/V and index keys are read: no head input is built.
+        assert drafter.heads == [False]
 
 
 def _qwen_drafter(m, monkeypatch, flag, tp_size):
@@ -278,3 +286,62 @@ def test_qwen_forward_with_head(
     expected = state_in if rows is None else state_in[rows]
     torch.testing.assert_close(state, expected)
     torch.testing.assert_close(head_input, expected.sum(1))
+
+
+@pytest.mark.parametrize("claim", [True, False], ids=["selected", "declined"])
+def test_qwen_forward_without_head(m, monkeypatch, claim):
+    """The draft-KV pass (`head=False`) runs the step for its K/V and index
+    keys only: no row pick, no head input."""
+    mtp = m.qwen4_exp_mtp
+    monkeypatch.setattr(
+        mtp,
+        "get_forward_context",
+        lambda: SimpleNamespace(context=SimpleNamespace(is_prefill=True)),
+    )
+    calls = []
+
+    def model(input_ids, positions, hidden_states, selected_rows=None):
+        calls.append(None if selected_rows is None else selected_rows.tolist())
+        return hidden_states
+
+    def head_input(state):
+        raise AssertionError("the draft-KV pass must not build the head input")
+
+    drafter = SimpleNamespace(
+        model=model,
+        draft_prefill_attends_selected_rows_only=claim,
+        _head_input=head_input,
+    )
+    out = mtp.Qwen4ExpMTP.forward_with_head(
+        drafter,
+        torch.arange(TOKENS),
+        torch.arange(TOKENS),
+        torch.randn(TOKENS, 4, 3),
+        LAST,
+        head=False,
+    )
+    assert out == (None, None)
+    assert calls == [[2, 5] if claim else None]
+
+
+def test_qwen_forward_with_head_picks_into_out(m, monkeypatch):
+    """Decode step 0 picks its rows straight into the caller's buffer."""
+    mtp = m.qwen4_exp_mtp
+    monkeypatch.setattr(
+        mtp,
+        "get_forward_context",
+        lambda: SimpleNamespace(context=SimpleNamespace(is_prefill=False)),
+    )
+    state_in = torch.randn(TOKENS, 4, 3)
+    drafter = SimpleNamespace(
+        model=lambda input_ids, positions, hidden_states: hidden_states,
+        draft_prefill_attends_selected_rows_only=True,
+        _head_input=lambda state: state.sum(1),
+    )
+    buf = torch.empty(2, 4, 3)
+    state, head_input = mtp.Qwen4ExpMTP.forward_with_head(
+        drafter, torch.arange(TOKENS), torch.arange(TOKENS), state_in, LAST, out=buf
+    )
+    assert state.data_ptr() == buf.data_ptr()
+    torch.testing.assert_close(buf, state_in[LAST])
+    torch.testing.assert_close(head_input, state_in[LAST].sum(1))
