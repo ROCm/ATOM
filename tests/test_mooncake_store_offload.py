@@ -4917,15 +4917,38 @@ def test_a_side_stream_load_takes_the_event_the_steps_saves_get(
     }
     assert by_kind["save"] == [event]
     assert by_kind["load"] == ([event] * 2 if side else [{}, {}])
+    # A step of loads only: on side streams its own event, else none recorded.
+    _dispatch_loads(worker, [_load_req(3, hbm=0, lmc=16, block_ids=[0, 1, 2, 3])])
+    wait_until(lambda: len(seen) == 4, "the next step's load")
     if side:
-        # The next step's loads get the event recorded then.
-        _dispatch_loads(worker, [_load_req(3, hbm=0, lmc=16, block_ids=[0, 1, 2, 3])])
-        wait_until(lambda: len(seen) == 4, "the next step's load")
         assert len(recorded) == 2 and seen[3][2] == {"producer_event": recorded[1]}
+    else:
+        assert len(recorded) == 1 and seen[3][2] == {}
+
+
+def test_a_side_stream_load_through_the_dispatch_unpacks_behind_the_steps_event(
+    cluster, make_worker, monkeypatch
+):
+    """The real dispatch into the real `_do_load_req`: the load lands, and its
+    unpack was handed the step's event."""
+    worker, gpu = make_worker()
+    worker._do_save_req(_save_req(7, 16))
+    sentinel = object()
+    monkeypatch.setattr(worker, "_record_step_fence", lambda: sentinel)
+    _side_stream(worker)
+    load = _load_req(7, hbm=0, lmc=16, block_ids=[0, 1, 2, 3])
+    _dispatch_loads(worker, [load])
+    finished = set()
+    wait_until(
+        lambda: finished.update(worker.get_finished().finished_loading) or finished,
+        "the load",
+    )
+    assert finished == {load.load_operation}
+    assert gpu.load_events and gpu.load_events == [sentinel] * len(gpu.load_events)
 
 
 def test_a_lost_step_fence_fails_the_loads_and_the_saves_each_on_its_path(
-    cluster, make_worker, monkeypatch
+    cluster, make_worker, monkeypatch, caplog
 ):
     """An event the dispatch could not record fails the step's loads (unread,
     re-prefill) and its saves (rejected before they are submitted)."""
@@ -4950,6 +4973,9 @@ def test_a_lost_step_fence_fails_the_loads_and_the_saves_each_on_its_path(
     assert failed == {load.load_operation}
     assert rejected == [save.req_id]
     assert gpu.calls == []
+    # The load's own refusal, not a raise caught by `_guard`.
+    assert "its load fence could not be recorded" in caplog.text
+    assert "_do_load_req failed" not in caplog.text
 
 
 def test_a_fenced_load_waits_for_its_fence_on_every_unpack_stream(

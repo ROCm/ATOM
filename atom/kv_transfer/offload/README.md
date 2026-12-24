@@ -771,8 +771,9 @@ worker stages its packs and unpacks on per-thread side streams instead of the
 forward's. A DWDP prefill forward is long, and a copy queued behind it on the
 forward's stream waits for all of it. On a side stream a pack waits only for
 its producer event, and an unpack only for the forwards enqueued before its load
-was dispatched: the step's load fence, which the dense dispatch records
-(`record_load_fence`) and the unpack waits on device-side. A step of middle
+was dispatched: the step's fence, the one event the dense dispatch records per
+step for its loads and saves (`_record_step_fence`), which the unpack waits on
+device-side. A step of middle
 prefill chunks returns to the host at enqueue, so a request aborted or preempted
 after it can free blocks that chunk still writes, and the next load may get them.
 
