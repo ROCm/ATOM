@@ -41,6 +41,7 @@ from atom.kv_transfer.offload.chunked_scheduler import (
 )
 from atom.kv_transfer.offload.metadata import LMCacheOffloadMetadata
 from atom.kv_transfer.offload.mp import deployment
+from atom.kv_transfer.offload.mp.chunk_hashes import HashedPrompt
 from atom.kv_transfer.offload.mp.deployment import (
     _logical_block_size,
     _make_worker_adapter,
@@ -227,11 +228,15 @@ class LMCacheMPConnector(KVConnectorBase):
             )
 
         adapter = _make_worker_adapter(self._config, rank)
+        replication_kwargs = deployment.engine_group_replication_kwargs(
+            self._config, requested_replication
+        )
         groups = [
             EngineGroupInfo(
                 engine_group_id=0,
                 layer_indices=layer_indices,
                 tokens_per_block=self.block_size,
+                **replication_kwargs,
             )
             for layer_indices in views.layer_groups
         ]
@@ -321,12 +326,15 @@ class LMCacheMPConnector(KVConnectorBase):
                 num_blocks=num_blocks,
                 images=images,
             )
+            replication_kwargs = deployment.engine_group_replication_kwargs(
+                self._config, requested_replication
+            )
             adapter.register_kv_caches(
                 {
                     f"native_state.{i}": tensor
                     for i, tensor in enumerate(layout.tensors)
                 },
-                engine_group_infos=layout.engine_group_infos(),
+                engine_group_infos=layout.engine_group_infos(**replication_kwargs),
             )
         except Exception:
             adapter.shutdown()
@@ -624,6 +632,14 @@ class LMCacheMPConnector(KVConnectorBase):
             raise ValueError("checkpoint PAGE units must not overlap KV PAGE blocks")
         return self._native_layout.transfer_block_ids(pages, unit_ids, count)
 
+    def _spec_prompt_fields(self, req: MPReqMeta, end: int) -> dict[str, Any]:
+        if isinstance(req.token_ids, HashedPrompt):
+            return {
+                "token_ids": [],
+                "chunk_hashes": req.token_ids.prefix(end, int(self.chunk_size)),
+            }
+        return {"token_ids": token_list(req.token_ids)}
+
     def _submit_load(self, req: MPReqMeta, event: Any) -> None:
         assert req.load_spec is not None
         completion = req.load_operation or req.req_id
@@ -652,7 +668,7 @@ class LMCacheMPConnector(KVConnectorBase):
                     f"({self.chunk_size})"
                 )
             op = transfer_spec(
-                token_ids=token_list(req.token_ids),
+                **self._spec_prompt_fields(req, end),
                 block_ids=self._transfer_block_ids(req, start, end, loading=True),
                 start=start,
                 end=end,
@@ -738,7 +754,7 @@ class LMCacheMPConnector(KVConnectorBase):
             return
         try:
             op = transfer_spec(
-                token_ids=token_list(req.token_ids),
+                **self._spec_prompt_fields(req, end),
                 block_ids=self._transfer_block_ids(req, start, end, loading=False),
                 start=start,
                 end=end,

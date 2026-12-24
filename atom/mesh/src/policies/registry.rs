@@ -34,10 +34,11 @@ pub struct PolicyRegistry {
     /// including one picked by a worker hint.
     session_affinity: SessionSettings,
 
-    /// The main policy's `dp_sticky` migrate_gap (`--dp-sticky-migrate-gap`
-    /// under `--policy dp_sticky`; None when the main policy is not
-    /// `dp_sticky`), which a `dp_sticky` picked by a worker hint takes.
-    dp_sticky_migrate_gap: Option<usize>,
+    /// The main policy's `dp_sticky` migration (`--dp-sticky-migrate-gap` and
+    /// `--dp-sticky-migrate-prefix-tokens` under `--policy dp_sticky`; None
+    /// when the main policy is not `dp_sticky` or has no gap), which a
+    /// `dp_sticky` picked by a worker hint takes.
+    dp_sticky_migration: Option<super::DpStickyMigration>,
 
     /// Prefill policy for PD mode (set once at startup, lock-free reads via OnceLock)
     prefill_policy: Arc<OnceLock<Arc<dyn LoadBalancingPolicy>>>,
@@ -81,13 +82,9 @@ impl PolicyRegistry {
             SessionAffinityScope::Regular,
         );
 
-        let dp_sticky_migrate_gap = match &default_policy_config {
-            PolicyConfig::DpSticky { migrate_gap, .. } => *migrate_gap,
-            _ => None,
-        };
         Self {
             session_affinity,
-            dp_sticky_migrate_gap,
+            dp_sticky_migration: default_policy_config.dp_sticky_migration(),
             model_policies: Arc::new(DashMap::new()),
             model_worker_counts: Arc::new(DashMap::new()),
             default_policy,
@@ -247,7 +244,7 @@ impl PolicyRegistry {
         PolicyFactory::create_by_name(
             policy_type,
             &self.session_affinity,
-            self.dp_sticky_migrate_gap,
+            self.dp_sticky_migration,
         )
         .unwrap_or_else(|| {
             warn!("Unknown policy type '{}', using default", policy_type);
@@ -479,6 +476,43 @@ mod tests {
         assert!(!registry
             .on_worker_added("m", Some("dp_sticky"))
             .needs_request_text());
+    }
+
+    #[tokio::test]
+    async fn a_labelled_dp_sticky_takes_the_configured_migrate_prefix_tokens() {
+        use crate::core::DPAwareWorkerBuilder;
+        let mut config = PolicyConfig::dp_sticky();
+        if let PolicyConfig::DpSticky {
+            migrate_gap,
+            migrate_prefix_tokens,
+            ..
+        } = &mut config
+        {
+            *migrate_gap = Some(2);
+            *migrate_prefix_tokens = std::num::NonZeroU32::new(1_000);
+        }
+        let labelled = PolicyRegistry::new(config).on_worker_added("m", Some("dp_sticky"));
+        let ranks: Vec<Arc<dyn Worker>> = (0..2)
+            .map(|rank| {
+                Arc::new(DPAwareWorkerBuilder::new("http://worker:8000", rank, 2).build())
+                    as Arc<dyn Worker>
+            })
+            .collect();
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-session-id", "session".parse().unwrap());
+        let prompt = vec![1u32; 3_000];
+        let info = crate::policies::SelectWorkerInfo {
+            headers: Some(&headers),
+            tokens: Some(&prompt),
+            ..Default::default()
+        };
+        assert_eq!(labelled.select_worker(&ranks, &info).await, Some(0));
+        // Four above rank 1: past the gap of 2, within the 5 that 3,000 cached
+        // tokens make. At five the session moves.
+        (0..4).for_each(|_| ranks[0].increment_load());
+        assert_eq!(labelled.select_worker(&ranks, &info).await, Some(0));
+        ranks[0].increment_load();
+        assert_eq!(labelled.select_worker(&ranks, &info).await, Some(1));
     }
 
     #[tokio::test]
