@@ -8,9 +8,9 @@ Behind the scorer, a decode step under indexer CP launches the exchange
 (`select_exchanged_candidates`) and then the attention (`nvfp4_sparse_attention`). One
 launch of an extension (`ext_kernels`, ``minimax_m3.gfx1250.pa_exchange``) does both: its
 workgroups pick this rank's best blocks of every index head, store them into the owners'
-mailboxes, wait for the peers' words, merge them and attend. Same output, bit for bit. A
-launch is over when its last store is answered; the exchange waits for that, this launch
-attends meanwhile.
+mailboxes, wait for the peers' words, merge them and attend. Same output, bit for bit,
+up to 192 rows (past that, `_split_of`). A launch is over when its last store is
+answered; the exchange waits for that, this launch attends meanwhile.
 
 It uses `CandidateMailbox` as the exchange does, words, banks and counters, so the ranks
 need not agree on anything: a step that it does not take, on any rank, exchanges through
