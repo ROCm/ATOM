@@ -105,7 +105,9 @@ def test_sampling_optional_members_and_scalar_filters(monkeypatch, pp_size):
         )
         torch.cuda._sleep(2_000_000)
         group = runner.h2d_groups["token_inputs"]
-        t, k, p, greedy, noise = runner.prepare_sample(batch, group)
+        t, k, p, greedy, noise = runner.prepare_sample(
+            batch, group, batch.total_seqs_num
+        )
         group.publish()
         results.append(
             (
@@ -595,7 +597,7 @@ def test_producer_reentry_preserves_sources_and_first_consumer(
                 top_ps=np.array([0.7, 0.8, 0.9]) - changed * 0.1,
                 required_channel=None,
             )
-            runner.prepare_sample(batch, combined)
+            runner.prepare_sample(batch, combined, batch.total_seqs_num)
             combined.publish()
         elif producer in ("prefill_ids", "deferred_ids"):
             prefill = producer == "prefill_ids"
@@ -685,7 +687,7 @@ def test_logprob_request_indices_share_sampling_publication(monkeypatch):
             logprob_requested=tuple(i for i, enabled in enumerate(mask) if enabled),
         )
         group = runner.h2d_groups["token_inputs"]
-        runner.prepare_sample(batch, group)
+        runner.prepare_sample(batch, group, batch.total_seqs_num)
         expected = [i for i, enabled in enumerate(mask) if enabled]
         assert group.counts[group.indices["logprob_request_indices"]] == (
             3 * len(expected) or None
@@ -744,7 +746,7 @@ def test_logprob_host_rows_survive_step_and_slot_transitions(monkeypatch, pp_siz
         with monkeypatch.context() as m:
             m.setattr(torch.Tensor, "cpu", no_readback)
             m.setattr(torch.Tensor, "tolist", no_readback)
-            runner.prepare_sample(batch, group)
+            runner.prepare_sample(batch, group, batch.total_seqs_num)
         group.publish()
         if enabled:
             rows = batch.logprob_rows
@@ -800,7 +802,7 @@ def test_mixed_logprobs_score_prefill_and_ragged_decode_rows(monkeypatch, pp_siz
             logprob_requested=tuple(i for i, enabled in enumerate(mask) if enabled),
         )
         group = runner.h2d_groups["token_inputs"]
-        runner.prepare_sample(batch, group)
+        runner.prepare_sample(batch, group, batch.total_seqs_num)
         group.publish()
         if any(mask):
             # Distinct distributions make a wrong row observable in the scores.

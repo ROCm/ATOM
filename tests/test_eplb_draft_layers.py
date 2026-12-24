@@ -225,6 +225,9 @@ def test_initialize_places_the_draft_layers_only_when_asked(runtime, flag):
     # Every placed layer resolves to its placement in one lookup, by identity.
     for layer in target_layers.values():
         assert eplb._PLACED_LAYERS[layer] is manager.target
+        assert eplb.eplb_places(layer)
+    # A draft layer is placed only with include_draft_layers.
+    assert eplb.eplb_places(draft_layers[0]) is flag
     tables = eplb.eplb_route_tables(draft_layers[0], torch.device("cpu"))
     topk = torch.tensor([[3, 7]], dtype=torch.int32)
     if not flag:
@@ -269,6 +272,7 @@ def test_a_module_with_a_placed_layer_id_but_not_placed_passes_through(runtime):
         other = _Layer(layer_id=layer_id)
         assert eplb.eplb_map_logical_to_physical(other, topk) is topk
         assert eplb.eplb_route_tables(other, torch.device("cpu")) is None
+        assert not eplb.eplb_places(other) and not eplb.eplb_records(other)
         eplb.record_eplb_expert_load(other, topk)  # nothing to record into
 
 

@@ -117,6 +117,10 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
     #: draft's, set by `ModelRunner` once every builder exists.
     state_owner = None
 
+    def recapture_block_reason(self) -> str | None:
+        """Return a reason if this builder's state cannot be recaptured in place."""
+        return None
+
     @abstractmethod
     def __init__(self, block_size: int) -> None:
         """Create the builder, remember some configuration and parameters."""
@@ -578,6 +582,20 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
         Returns empty dict for builders that do not own the main KV pool.
         """
         return {}
+
+    @property
+    def has_private_kv_pools(self) -> bool:
+        """Whether live pools exist outside the runner's shared paged buffer."""
+        return False
+
+    @property
+    def kv_release_refusal(self) -> str | None:
+        """Why a KV release must keep this builder's memory resident, if it must."""
+        return None
+
+    def clear_private_kv_pools(self) -> None:
+        """Restore a live private pool to its initial contents on rollout reset."""
+        self.reset_cache_after_capture()
 
     def release_kv_pools(self) -> None:
         """Drop the backing of every pool this builder holds, keeping the

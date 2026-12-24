@@ -29,7 +29,11 @@ from atomrl.algorithms.loss_functions import asymmetric_clip_loss
 from atomrl.algorithms.rollout_correction import rollout_is_weights
 from atomrl.core.config import OptimizerConfig
 from atomrl.core.protocol import DataProto
-from atomrl.engine.training import megatron_engine, megatron_lumen_dsv4_engine
+from atomrl.engine.training import (
+    megatron_base_engine,
+    megatron_engine,
+    megatron_lumen_dsv4_engine,
+)
 from atomrl.engine.training.base_engine import EngineRegistry
 from atomrl.engine.training.megatron_base_engine import (
     MegatronBaseEngine,
@@ -44,6 +48,7 @@ from atomrl.workers.actor_worker import AtomActorWorker
 
 def test_megatron_base_grpo_applies_rollout_importance_weights() -> None:
     engine = object.__new__(MegatronBaseEngine)
+    engine.engine_config = {}
 
     def loss(ris):
         tensors = {
@@ -220,6 +225,7 @@ def test_r3_validation_accepts_uint8_ids_for_256_experts() -> None:
 
 def test_row_policy_loss_aligns_pre_shifted_response_mask_after_left_padding() -> None:
     engine = object.__new__(MegatronBaseEngine)
+    engine.engine_config = {}
     engine._vocab_size = None  # set by initialize()
     token_log_probs = torch.zeros(1, 3, requires_grad=True)
     tensors = {
@@ -255,6 +261,7 @@ def test_row_policy_loss_aligns_token_indexed_response_mask_after_left_padding()
     None
 ):
     engine = object.__new__(MegatronBaseEngine)
+    engine.engine_config = {}
     engine._vocab_size = None  # set by initialize()
     token_log_probs = torch.zeros(1, 3, requires_grad=True)
     tensors = {
@@ -512,6 +519,7 @@ def test_the_reference_kl_defaults_to_the_configs_estimator() -> None:
 
 def test_reference_weights_swap_in_and_back_bit_for_bit() -> None:
     engine = object.__new__(MegatronBaseEngine)
+    engine.engine_config = {}
     engine.module = torch.nn.Linear(4, 3)
     initial = {k: v.clone() for k, v in engine.module.state_dict().items()}
     engine.snapshot_reference_weights()
@@ -537,6 +545,7 @@ def test_reference_weights_carry_the_routers_expert_bias() -> None:
     bias is a buffer that moves every step and the top-k reads, so the
     reference has to keep the initial one; other buffers stay as they are."""
     engine = object.__new__(MegatronBaseEngine)
+    engine.engine_config = {}
     engine.module = torch.nn.Module()
     engine.module.mlp = torch.nn.Module()
     engine.module.mlp.router = torch.nn.Linear(3, 4, bias=False)
@@ -561,6 +570,247 @@ def test_reference_weights_carry_the_routers_expert_bias() -> None:
         assert torch.equal(v, trained[k])
 
 
+def test_reference_weights_on_the_host_are_pinned_next_to_a_gpu(monkeypatch) -> None:
+    pinned = []
+
+    class _Torch:
+        # The engine module's own `torch`, so no other caller of torch.empty counts.
+        cuda = SimpleNamespace(is_available=lambda: True)
+
+        def __getattr__(self, name):
+            return getattr(torch, name)
+
+        @staticmethod
+        def empty(*args, pin_memory=False, **kwargs):
+            pinned.append(pin_memory)
+            return torch.empty(*args, **kwargs)
+
+    monkeypatch.setattr(megatron_base_engine, "torch", _Torch())
+    engine = object.__new__(MegatronBaseEngine)
+    engine.engine_config = {"reference_weights_on_cpu": True}
+    engine.module = torch.nn.Linear(4, 3)
+    engine.snapshot_reference_weights()
+
+    assert pinned == [True, True]
+
+
+def test_reference_weights_on_the_host_swap_in_and_back_bit_for_bit() -> None:
+    engine = object.__new__(MegatronBaseEngine)
+    engine.engine_config = {"reference_weights_on_cpu": True}
+    engine.module = torch.nn.Linear(4, 3)
+    initial = {k: v.clone() for k, v in engine.module.state_dict().items()}
+    engine.snapshot_reference_weights()
+    held = list(engine._reference_weights.values())
+    assert all(t.device.type == "cpu" for t in held)
+    assert not {t.data_ptr() for t in held} & {
+        p.data_ptr() for p in engine.module.parameters()
+    }
+    with torch.no_grad():
+        for p in engine.module.parameters():
+            p.add_(torch.randn_like(p))
+    trained = {k: v.clone() for k, v in engine.module.state_dict().items()}
+
+    with engine.reference_weights():
+        for k, v in engine.module.state_dict().items():
+            assert torch.equal(v, initial[k])
+    for k, v in engine.module.state_dict().items():
+        assert torch.equal(v, trained[k])
+
+
+def _engine_with_grad_buffers(release: bool):
+    engine = object.__new__(MegatronBaseEngine)
+    engine.engine_config = {"release_grads_between_updates": release}
+    grad_data = torch.arange(12, dtype=torch.float32)
+    buf = SimpleNamespace(grad_data=grad_data)
+    engine._ddp = SimpleNamespace(buffers=[buf], expert_parallel_buffers=[])
+    main_grad = grad_data[4:10].view(2, 3)  # a parameter's view, as DDP hands it out
+    return engine, grad_data, main_grad
+
+
+def test_grad_buffers_are_released_and_restored_zeroed_under_their_views() -> None:
+    engine, grad_data, main_grad = _engine_with_grad_buffers(release=True)
+    engine.release_grad_buffers()
+    assert grad_data.untyped_storage().nbytes() == 0
+    engine.release_grad_buffers()  # idempotent
+    engine.restore_grad_buffers()
+    assert grad_data.untyped_storage().nbytes() == 12 * 4
+    assert torch.equal(grad_data, torch.zeros(12))
+    main_grad.add_(1.0)  # the view writes the restored storage
+    assert float(grad_data[4:10].sum()) == 6.0
+    assert float(grad_data.sum()) == 6.0
+
+
+def test_grad_buffers_stay_without_the_option() -> None:
+    engine, grad_data, _ = _engine_with_grad_buffers(release=False)
+    engine.release_grad_buffers()
+    engine.restore_grad_buffers()
+    assert torch.equal(grad_data, torch.arange(12, dtype=torch.float32))
+
+
+def _stepping_engine(skip: bool, grad: torch.Tensor):
+    engine = object.__new__(MegatronBaseEngine)
+    engine.engine_config = {"skip_nonfinite_grad": skip}
+    engine._ddp = SimpleNamespace(
+        buffers=[SimpleNamespace(grad_data=grad)], expert_parallel_buffers=[]
+    )
+    steps, sched = [], []
+    engine.optimizer = SimpleNamespace(
+        step=lambda: steps.append(1) or (True, 0.5, 0), param_groups=[{"lr": 1e-6}]
+    )
+    engine.lr_scheduler = SimpleNamespace(
+        step=lambda increment: sched.append(increment)
+    )
+    return engine, steps, sched
+
+
+def test_a_nonfinite_gradient_skips_the_update_and_holds_the_schedule() -> None:
+    engine, steps, sched = _stepping_engine(True, torch.tensor([0.1, float("nan")]))
+    ok, grad_norm, _ = engine._step_optimizer()
+    engine._sched_step()
+    assert (ok, steps, sched) == (False, [], [])
+    assert torch.isnan(torch.tensor(grad_norm))
+    assert engine._skip_metrics() == {"nonfinite_update_skipped": 1.0}
+
+    engine._ddp.buffers[0].grad_data = torch.tensor([0.1, float("inf")])
+    assert engine._step_optimizer()[0] is False
+
+    engine._ddp.buffers[0].grad_data = torch.tensor([0.1, 0.2])
+    assert engine._step_optimizer() == (True, 0.5, 0)
+    engine._sched_step()
+    assert (steps, sched) == ([1], [1])
+    assert engine._skip_metrics() == {"nonfinite_update_skipped": 0.0}
+    assert engine._nonfinite_updates_skipped == 2
+
+
+def test_the_finite_check_reads_the_buffers_a_chunk_at_a_time(monkeypatch) -> None:
+    # A whole-buffer torch.isfinite adds temporaries the size of the buffer
+    # right before the optimizer step; the check must hold one chunk's.
+    import atomrl.engine.training.megatron_base_engine as base
+
+    monkeypatch.setattr(base, "_FINITE_CHECK_CHUNK", 4)
+    masked, isfinite = [], torch.isfinite
+    monkeypatch.setattr(
+        base.torch, "isfinite", lambda t: masked.append(t.numel()) or isfinite(t)
+    )
+    grad = torch.zeros(10)
+    engine, _, _ = _stepping_engine(True, grad)
+    engine._ddp.expert_parallel_buffers = [SimpleNamespace(grad_data=torch.zeros(3))]
+    assert engine._grads_finite()
+    assert masked == [4, 4, 2, 3]
+    for i in (0, 9):  # a non-finite element in the first and in the last chunk
+        grad.zero_()
+        grad[i] = float("inf") if i else float("nan")
+        assert not engine._grads_finite()
+    grad.zero_()
+    engine._ddp.expert_parallel_buffers[0].grad_data[2] = float("nan")
+    assert not engine._grads_finite()
+
+
+def test_a_skipped_update_is_not_reported_as_a_failed_step(monkeypatch, caplog):
+    monkeypatch.setitem(
+        sys.modules,
+        "megatron.core.distributed",
+        SimpleNamespace(finalize_model_grads=lambda ddps: None),
+    )
+    engine, _, _ = _stepping_engine(True, torch.tensor([float("nan")]))
+    with caplog.at_level("WARNING"):
+        assert math.isnan(engine._optimizer_step())
+    assert "update skipped" in caplog.text
+    assert "update_successful=False" not in caplog.text
+
+    caplog.clear()
+    engine.optimizer.step = lambda: (False, 0.5, 0)
+    engine._ddp.buffers[0].grad_data = torch.tensor([0.5])
+    with caplog.at_level("WARNING"):
+        engine._optimizer_step()
+    assert "update_successful=False" in caplog.text
+
+
+def _distributed_gradient_guard(rank, init_method):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    dist.init_process_group(
+        "gloo",
+        rank=rank,
+        world_size=2,
+        init_method=init_method,
+        timeout=timedelta(seconds=20),
+    )
+    try:
+        grad = torch.tensor([float("nan") if rank else 0.5])
+        engine, steps, sched = _stepping_engine(True, grad)
+        assert engine._step_optimizer()[0] is False
+        engine._sched_step()
+        assert (steps, sched) == ([], [])
+        grad.fill_(0.5)
+        assert engine._step_optimizer()[0] is True
+        engine._sched_step()
+        assert (steps, sched) == ([1], [1])
+        assert engine._nonfinite_updates_skipped == 1
+    finally:
+        dist.destroy_process_group()
+
+
+def test_nonfinite_gradient_holds_all_ranks_and_resumes(tmp_path):
+    torch.multiprocessing.spawn(
+        _distributed_gradient_guard,
+        args=((tmp_path / "grad-sync").as_uri(),),
+        nprocs=2,
+        join=True,
+    )
+
+
+def test_without_the_option_a_nonfinite_gradient_is_applied() -> None:
+    engine, steps, sched = _stepping_engine(False, torch.tensor([float("nan")]))
+    assert engine._step_optimizer() == (True, 0.5, 0)
+    engine._sched_step()
+    assert (steps, sched) == ([1], [1])
+    assert engine._skip_metrics() == {}
+
+
+@pytest.mark.parametrize("last", [True, False])
+def test_the_pipeline_update_steps_through_the_guard(monkeypatch, caplog, last):
+    grad = torch.zeros(1)
+    base, steps, sched = _stepping_engine(True, grad)
+    engine = object.__new__(MegatronNativeEngine)
+    engine.__dict__.update(vars(base))
+    engine._pp_cfg_ready = True
+    engine._r3_enabled = False
+    engine._is_last_stage = last
+    engine._is_moe = False
+    engine._cp = 1
+    engine.module = torch.nn.Linear(1, 1)
+    engine._ddp.zero_grad_buffer = lambda: grad.zero_()
+    engine.optimizer.zero_grad = lambda: None
+    engine.get_data_parallel_size = lambda: 1
+    engine._collect_rows = lambda *args: [(0, 0, 2)]
+    engine._build_microbatches = lambda *args: [{}]
+    engine._pad_mbs_for_ep = lambda mbs: mbs
+    engine._nan_scan = lambda losses: None
+    values = iter([float("nan"), 0.25])
+
+    def schedule(**kwargs):
+        grad.fill_(next(values))
+        return []
+
+    monkeypatch.setitem(
+        sys.modules,
+        "megatron.core.pipeline_parallel",
+        SimpleNamespace(get_forward_backward_func=lambda: schedule),
+    )
+    batch = SimpleNamespace(
+        batch_size=1, meta={}, tensors={"input_ids": torch.ones(1, 2)}
+    )
+    with caplog.at_level("WARNING"):
+        assert engine._pp_update_policy(batch)["nonfinite_update_skipped"] == 1.0
+    assert "update_successful=False" not in caplog.text
+    assert (steps, sched) == ([], [])
+    assert engine._pp_update_policy(batch)["nonfinite_update_skipped"] == 0.0
+    assert (steps, sched) == ([1], [1])
+
+
 def test_reference_forward_needs_a_snapshot() -> None:
     engine = object.__new__(MegatronBaseEngine)
     engine.module = torch.nn.Linear(2, 2)
@@ -575,6 +825,7 @@ def test_overlap_param_gather_is_refused_at_the_snapshot() -> None:
     """At setup, not after the first rollout: the reference forward would
     otherwise fail only once a whole rollout had been spent."""
     engine = object.__new__(MegatronBaseEngine)
+    engine.engine_config = {}
     engine.module = torch.nn.Linear(2, 2)
     engine._overlap_param_gather = True
     with pytest.raises(NotImplementedError, match="overlap_param_gather"):
@@ -769,6 +1020,7 @@ def test_native_pp_grpo_passes_sequence_normalization_under_dp_cp(
             return True, torch.tensor(1.0), None
 
     engine = object.__new__(MegatronNativeEngine)
+    engine.engine_config = {}
 
     engine._vocab_size = None  # set by initialize()
     engine._pp = 2
@@ -1145,3 +1397,92 @@ def test_moe_dispatcher_kwargs_mori_explicit_heap_and_kernel() -> None:
     )
     assert kwargs["moe_mori_max_tokens_per_rank"] == 4096
     assert kwargs["moe_mori_kernel_type"] == "intranode"
+
+
+def test_dense_optimizer_checks_expert_grads_and_restores_both_buffers(monkeypatch):
+    from atomrl.workers.actor_worker import AtomActorWorker
+
+    actor = object.__new__(AtomActorWorker)
+    actor.config = {}
+    options = {"skip_nonfinite_grad": True, "release_grads_between_updates": True}
+    dense, expert = torch.ones(3), torch.ones(2)
+    engine, steps, sched = _stepping_engine(False, dense)
+    engine.engine_config = actor._build_engine_config(
+        "megatron_native", {"megatron_cfg": options}, {}
+    )
+    engine._ddp.expert_parallel_buffers = [SimpleNamespace(grad_data=expert)]
+    engine._nan_scan = lambda _: None
+    reduced = []
+
+    def finalize(ddps):
+        assert ddps == [engine._ddp]
+        if not reduced:
+            expert[0] = float("inf")
+        reduced.append(True)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "megatron.core.distributed",
+        SimpleNamespace(finalize_model_grads=finalize),
+    )
+    assert torch.isnan(torch.tensor(engine._optimizer_step()))
+    engine._sched_step()
+    assert not steps and not sched
+    engine.release_grad_buffers()
+    assert all(t.untyped_storage().nbytes() == 0 for t in (dense, expert))
+    engine.restore_grad_buffers()
+    for t in (dense, expert):
+        assert t.untyped_storage().nbytes() == t.numel() * t.element_size()
+        assert not t.any()
+    assert engine._optimizer_step() == 0.5
+    engine._sched_step()
+    assert (len(reduced), steps, sched) == (2, [1], [1])
+
+
+def test_drop_rope_tables_empties_megatrons_rope_cache(monkeypatch):
+    rope_mod = pytest.importorskip(
+        "megatron.core.models.common.embeddings.rotary_pos_embedding"
+    )
+    from atomrl.engine.training.megatron_base_engine import drop_rope_tables
+
+    rope = rope_mod.RotaryEmbedding(
+        kv_channels=8, rotary_percent=1.0, use_cpu_initialization=True
+    )
+    # The real table moves to the GPU on first use; the cache is what is tested.
+    monkeypatch.setattr(rope, "get_emb", lambda n, offset=0: torch.zeros(n, 1, 1, 8))
+    for n in (4, 8):
+        rope(n)
+    info = rope_mod.RotaryEmbedding.forward.cache_info
+    assert info().currsize >= 2
+    drop_rope_tables()
+    assert info().currsize == 0
+
+
+def test_drop_rope_tables_empties_yarn_rope_cache(monkeypatch):
+    # MLA models (DeepSeek-V3, Kimi-K2) build YarnRotaryEmbedding, whose
+    # forward carries its own LRU cache, separate from the base class's.
+    yarn_mod = pytest.importorskip(
+        "megatron.core.models.common.embeddings.yarn_rotary_pos_embedding"
+    )
+    from atomrl.engine.training.megatron_base_engine import drop_rope_tables
+
+    # The real table is built on the GPU (also in __init__); the cache is
+    # what is tested.
+    monkeypatch.setattr(
+        yarn_mod.YarnRotaryEmbedding,
+        "get_emb",
+        lambda self, n, offset=0: (torch.zeros(n, 1, 1, 8), 1.0),
+    )
+    rope = yarn_mod.YarnRotaryEmbedding(
+        kv_channels=8,
+        rotary_percent=1.0,
+        use_cpu_initialization=True,
+        scaling_factor=4.0,
+        original_max_position_embeddings=16,
+    )
+    for n in (4, 8):
+        rope(n)
+    info = yarn_mod.YarnRotaryEmbedding.forward.cache_info
+    assert info().currsize >= 2
+    drop_rope_tables()
+    assert info().currsize == 0

@@ -9,7 +9,7 @@ ARG VENV_PYTHON="/opt/venv/bin/python"
 # Build-time only: keep downloaded wheels out of the layers.
 ARG PIP_NO_CACHE_DIR=1
 ARG SGLANG_REPO="https://github.com/sgl-project/sglang.git"
-ARG SGLANG_REF="v0.5.22"
+ARG SGLANG_REF="v0.5.23"
 LABEL com.rocm.atom.sglang_ref="${SGLANG_REF}"
 
 ENV PATH="/opt/venv/bin:${PATH}"
@@ -61,6 +61,7 @@ RUN echo "========== [SGLANG-ATOM 2/6] Back up base image Triton ==========" && 
       echo "GPU not detectable during build; fallback AMDGPU_TARGET=${FINAL_AMDGPU_TARGET} from GPU_ARCH=${GPU_ARCH}"; \
     fi && \
     cd /app/sglang/python/sglang/kernels/aot && \
+    sed -i 's/"-std=c++17"/"-std=c++20"/' setup_rocm.py && \
     AMDGPU_TARGET="${FINAL_AMDGPU_TARGET}" "${VENV_PYTHON}" setup_rocm.py install && \
     { "${VENV_PYTHON}" -m pip show sglang-kernel || true; } && \
     echo "========== [SGLANG-ATOM 3/6] Install SGLang dependencies ==========" && \

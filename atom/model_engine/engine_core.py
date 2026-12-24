@@ -184,6 +184,9 @@ class EngineCore:
     # The reason every request ends with as soon as it comes, once the weights
     # the engine maps are gone for good (`abort_requests`); None: none does.
     _ends_new: str | None = None
+    # Sleep can release and resume each resource separately.
+    _is_rl_weights_offloaded = False
+    _is_rl_kv_offloaded = False
 
     def __init__(self, config: Config, input_address: str, output_address: str):
         self.label = "Engine Core"
@@ -204,9 +207,6 @@ class EngineCore:
         self._has_pending_utility = (
             False  # Flag to avoid checking empty queue every loop
         )
-        self._is_rl_weights_offloaded = (
-            False  # True when weights are offloaded for RL training
-        )
         # Separate from memory residency: an update in progress, or one that
         # failed after an in-place write, must not serve.
         self._weight_sync_fenced = False
@@ -214,6 +214,7 @@ class EngineCore:
         # pause_generation .. resume_generation, or a weight cache daemon's
         # weights_stopped .. weights_in_use: nothing new is scheduled.
         self._generation_paused = False
+        self.dp_group = None
         self.input_address = input_address
         self.output_address = output_address
         # Control traffic arrives on its own socket so CoreManager can keep the
@@ -316,7 +317,7 @@ class EngineCore:
                 self.runner_mgr.call_func("warmup_kv_cache", wait_out=True)
                 torch_reserved_cap.warn_unapplied("eager mode captures no CUDA graphs")
             # Fixed once the model is loaded, so asked once.
-            unavailable = (
+            runner_capabilities = (
                 ask_what_runners_cannot_take(self.runner_mgr, self.label)
                 if config.weight_sync_runner
                 else {}
@@ -364,14 +365,7 @@ class EngineCore:
             # Physical: one output per launched worker, else this waits forever.
             self.kv_aggregator = KVOutputAggregator(world_size=config.tp_world_size)
 
-        self.utility_handler = EngineUtilityHandler(
-            self.runner_mgr,
-            self.output_queue,
-            label=self.label,
-            scheduler=self.scheduler,
-            unavailable=unavailable,
-        )
-        self._weight_syncs_unavailable = unavailable
+        self._init_utility_handler(runner_capabilities)
 
         # KV cache allocated, graphs captured, BlockPool built: everything this
         # process holds for its lifetime exists, and the next thing is traffic.
@@ -439,6 +433,15 @@ class EngineCore:
         tune_gc()
         maybe_attach_gc_debug_callback(name)
 
+    def _init_utility_handler(self, runner_capabilities):
+        self.utility_handler = EngineUtilityHandler(
+            self.runner_mgr,
+            self.output_queue,
+            label=self.label,
+            scheduler=self.scheduler,
+            runner_capabilities=runner_capabilities,
+        )
+
     def _send_ready_signal(self):
         self.output_queue.put_nowait(("READY", self._ready_payload()))
 
@@ -451,16 +454,22 @@ class EngineCore:
         its owner, `BlockManager`, and gives the frontend a single number to
         compare a prompt against.
 
-        `weight_syncs_unavailable` maps each weight-sync feature this engine's
-        runners cannot take to the reason. CoreManager merges every engine's
-        and refuses such a sync before any engine runs it: under PP, one
-        stage's runners alone may be the ones that cannot.
+        `weight_syncs_unavailable` maps each weight sync or memory release this
+        engine's runners cannot take to the reason. CoreManager merges the
+        reports so a later stage can veto a reload or weight discard before
+        the first stage starts.
+
+        `prefix_resume` is what a resume at a cached prefix needs here
+        (`BlockManager.prefix_resume`), which DP routing credits by.
         """
         payload = {}
         if self.scheduler is not None:
-            payload["max_pool_tokens"] = self.scheduler.block_manager.max_pool_tokens
-        if self._weight_syncs_unavailable:
-            payload["weight_syncs_unavailable"] = self._weight_syncs_unavailable
+            block_manager = self.scheduler.block_manager
+            payload["max_pool_tokens"] = block_manager.max_pool_tokens
+            payload["prefix_resume"] = block_manager.prefix_resume
+        unavailable = self.utility_handler.runner_refusals()
+        if unavailable:
+            payload["weight_syncs_unavailable"] = unavailable
         return payload or None
 
     def _post_model_load_hook(self):
@@ -564,11 +573,12 @@ class EngineCore:
                 engine.exit()
 
     def _is_engine_held(self) -> bool:
-        """Whether this tick runs no forward: the weights are offloaded, a
+        """Whether this tick runs no forward: weights or KV are offloaded, a
         weight sync is fenced, or generation is paused. A loop that finds it
         held sleeps for ``HELD_POLL_S`` before it looks again."""
         return (
             self._is_rl_weights_offloaded
+            or self._is_rl_kv_offloaded
             or self._weight_sync_fenced
             or self._generation_paused
         )
@@ -578,10 +588,11 @@ class EngineCore:
 
         Starts no new transfer, except that with ``ATOM_STORE_ASYNC_RENEW`` the
         metadata build may dispatch the GET of a load parked on its lease
-        renewal. Runs nothing while the weights (and so the KV pool) may be
-        released.
+        renewal. Runs nothing while weights or the KV pool may be released.
         """
-        if not self._is_rl_weights_offloaded and self.has_pending_kv_work():
+        if self._is_rl_weights_offloaded or self._is_rl_kv_offloaded:
+            return
+        if self.has_pending_kv_work():
             self._advance_idle_kv_transfer(dispatch_new=False)
 
     def pause_generation(self, deadline: float) -> None:
@@ -609,6 +620,10 @@ class EngineCore:
         A single stage has nothing to wait for: its workers run the update
         after any forward they were already sent.
         """
+
+    def defer_memory_wake(self, args: dict, tags: tuple[str, ...]) -> bool:
+        """Whether to wait for a separate confirmation before resuming work."""
+        return False
 
     def prepare_kv_change(self, *, weights: bool, deadline: float) -> None:
         """Get the KV pool ready to be zeroed, freed or recomputed, or raise.
@@ -640,6 +655,9 @@ class EngineCore:
             if time.monotonic() >= deadline:
                 raise RuntimeError("KV transfers are still in flight")
             self._next_idle_kv_drain = 0.0
+            # No `schedule()` runs here either: a save waiting on a store the
+            # last forward began (`ATOM_SCHED_SAVE_PENDING_CKPT`) needs it READY.
+            self._complete_last_checkpoint_copies()
             self._advance_idle_kv_transfer(dispatch_new=False)
             time.sleep(0.01)
         if not scheduler.can_recompute_prompts and not scheduler.is_finished():
@@ -735,6 +753,12 @@ class EngineCore:
                 else:
                     self.scheduler.engine_stats.note_idle(now)
                     if self.has_pending_kv_work():
+                        # As the DP idle path: the last batch's checkpoint
+                        # copies complete in the next `schedule()`, which an
+                        # idle pass never runs; a store begun there (a save
+                        # `ATOM_SCHED_SAVE_PENDING_CKPT` waits on) would stay
+                        # pending until the next request.
+                        self._complete_last_checkpoint_copies()
                         self._advance_idle_kv_transfer()
                     else:
                         self._wait_for_input()
@@ -962,6 +986,14 @@ class EngineCore:
         self._dispatch_idle_offload_work(dispatch_new=dispatch_new)
         self._poll_kv_transfer_progress()
 
+    def _complete_last_checkpoint_copies(self) -> None:
+        """Complete the PAGE checkpoint copies the last batch issued, which
+        only a `schedule()` completes otherwise (RapidServe's prefill
+        scheduler has no block manager)."""
+        bm = self.scheduler.block_manager
+        if bm is not None:
+            bm.complete_previous_checkpoint_batch()
+
     def _drain_kv_work_at_exit(self) -> None:
         """Give in-flight KV transfers a bounded window to report back.
 
@@ -1096,7 +1128,7 @@ class EngineCore:
                     return True
                 recv_reqs.append(seq)
         if len(recv_reqs) > 0:
-            logger.debug(f"{self.label}: put {len(recv_reqs)} reqs to scheduler")
+            logger.debug("%s: put %d reqs to scheduler", self.label, len(recv_reqs))
             self.scheduler.extend(recv_reqs)
             self._ingested_seqs += len(recv_reqs)
             if self._ends_new is not None:
@@ -1204,10 +1236,11 @@ class EngineCore:
                         tracing.enqueue_many(reqs, received_at=received_at)
                         for req in reqs:
                             SchedulerMetrics.enqueue(req, received_at=received_at)
-                        req_ids = [req.id for req in reqs]
-                        logger.debug(
-                            f"{self.label}: input get {request_type} {req_ids}"
-                        )
+                        if logger.isEnabledFor(logging.DEBUG):
+                            req_ids = [req.id for req in reqs]
+                            logger.debug(
+                                "%s: input get %s %s", self.label, request_type, req_ids
+                            )
                         self.input_queue.put_nowait(reqs)
                         self._wake_event.set()
                         self._offer_tier_lookups(reqs)
@@ -1434,11 +1467,7 @@ class DPEngineCoreProc(EngineCore):
                 shutdown = shutdown or self.pull_and_process_input_queue()
                 if self._report_backlog:
                     self._report_prefill_backlog(time.monotonic())
-                local_held = (
-                    self._is_rl_weights_offloaded
-                    or self._weight_sync_fenced
-                    or self._generation_paused
-                )
+                local_held = self._is_engine_held()
                 idle_when_blocked = self._idle_when_blocked and not draining
                 # MAX-reduced: one held rank holds every rank of the group, so
                 # their forwards stay paired.
@@ -1528,7 +1557,7 @@ class DPEngineCoreProc(EngineCore):
                     # so they turn READY (reusable, evictable, storable to the
                     # CPU tier) instead of staying COPYING with their pins
                     # (`BlockManager.complete_previous_checkpoint_batch`).
-                    self.scheduler.block_manager.complete_previous_checkpoint_batch()
+                    self._complete_last_checkpoint_copies()
                     blocked = idle_when_blocked and bool(self.scheduler.waiting)
                     if self.has_pending_kv_work() or blocked:
                         # Local RPCs only. Anything that reaches schedule()

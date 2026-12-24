@@ -353,7 +353,13 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
 
         # ZMQ lookup server so the scheduler process can query our hit counts.
         try:
-            from lmcache.v1.lookup_client.factory import LookupClientFactory
+            from atom.kv_transfer.offload._lmcache_compat import import_inprocess
+
+            LookupClientFactory = import_inprocess(
+                "lmcache.v1.lookup_client.factory",
+                "lmcache.inprocess.v1.lookup_client.factory",
+                "LookupClientFactory",
+            )
 
             self._lookup_server = LookupClientFactory.create_lookup_server(
                 self._engine, meta
@@ -1923,7 +1929,13 @@ class DSV4OffloadScheduler(OffloadSchedulerMixin, KVConnectorSchedulerBase):
         world = offcfg.lmcache_replica_world_size(config)
         meta = offcfg.build_lmcache_metadata(config, cfg, world, 0)
         try:
-            from lmcache.v1.lookup_client.factory import LookupClientFactory
+            from atom.kv_transfer.offload._lmcache_compat import import_inprocess
+
+            LookupClientFactory = import_inprocess(
+                "lmcache.v1.lookup_client.factory",
+                "lmcache.inprocess.v1.lookup_client.factory",
+                "LookupClientFactory",
+            )
 
             self._lookup_client = LookupClientFactory.create_lookup_client(cfg, meta)
             logger.info(
@@ -2380,7 +2392,7 @@ class DSV4OffloadScheduler(OffloadSchedulerMixin, KVConnectorSchedulerBase):
                 seq.offload_loaded_tokens,
                 need,
                 int(self._min_load_tokens),
-                len(list(seq.block_table)),
+                len(seq.block_table),
             )
             loading_sids.add(sid)
             load_operation = LoadOperationId(seq.id, self._load_nonce)
