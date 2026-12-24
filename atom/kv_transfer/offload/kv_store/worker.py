@@ -188,9 +188,6 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
     raise ``NotImplementedError``.
     """
 
-    # Loads unpack on the forward's stream, behind the forwards enqueued on it. A
-    # backend that turns `STAGES_ON_FORWARD_STREAM` off fences its own loads.
-    _fences_kv_loads = False
     # How logs name the backend.
     LABEL = "KV store offload"
     # The backend's transfer pool (a `TransferSlotPool` naming the backend).
@@ -202,6 +199,15 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
     # those kernels hold while they wait for it: the engine hangs. A backend
     # turns this off only where it has shown not to.
     STAGES_ON_FORWARD_STREAM = True
+
+    @property
+    def _fences_kv_loads(self) -> bool:
+        """Loads that unpack on the forward's stream are ordered by it.
+
+        Off it they are handed the step's fence, which the backend's
+        `_do_load_req` must then accept and wait for: this one does not.
+        """
+        return not self.STAGES_ON_FORWARD_STREAM
 
     def __init__(self, config: Any) -> None:
         super().__init__(config)

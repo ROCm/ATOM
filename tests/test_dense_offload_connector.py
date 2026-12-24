@@ -1207,7 +1207,7 @@ def test_cpu_pin_is_retained_until_retrieve_finishes(monkeypatch):
     worker = DenseOffloadConnector(_config("kv_consumer"))
     worker.chunk_size = 8
     worker._engine = SimpleNamespace(retrieve=retrieve, lookup_unpin=pins.discard)
-    monkeypatch.setattr(dense_connector, "record_save_fence", lambda: _FORWARD_DONE)
+    monkeypatch.setattr(dense_connector, "try_record_fence", lambda *_: _FORWARD_DONE)
     try:
         worker.start_load_kv(metadata)
         worker.close()

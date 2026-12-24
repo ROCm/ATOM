@@ -1232,7 +1232,7 @@ class AtomLMCacheOffloadConnector(KVConnectorBase_V1, SupportsHMA):
         loads = getattr(metadata, "kda_loads", None)
         if tier is None or not loads:
             return
-        load_fence = record_load_fence()
+        load_fence = record_load_fence(self)
         for load in loads:
             self._kda_expect.add(load.req_id)
             tier.submit_load(load, load_fence)

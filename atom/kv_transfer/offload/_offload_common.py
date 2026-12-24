@@ -181,17 +181,34 @@ def wait_save_fence(event) -> None:
 # LMCache paths cannot rule such a kernel out, so they always wait on the host.
 
 
-def record_load_fence() -> torch.cuda.Event | None:
+def try_record_fence(owner, failure: str) -> torch.cuda.Event | None:
+    """`record_save_fence`, or None on a HIP error, logged as `failure`.
+
+    A sticky error fails every step, so each `owner` (a connector) logs each
+    `failure` once, and again only after that fence was recorded in between.
+    """
+    logged = vars(owner).setdefault("_logged_fence_failures", set())
+    try:
+        event = record_save_fence()
+    except Exception:
+        if failure not in logged:
+            logged.add(failure)
+            logger.exception(failure)
+        return None
+    logged.discard(failure)
+    return event
+
+
+def record_load_fence(owner) -> torch.cuda.Event | None:
     """An event behind every forward enqueued so far, for a step's state or DSV4 loads.
 
-    None when it cannot be recorded: each load then fails at its wait, on its
-    own thread, as any failed load does, and the step's other legs go on.
+    None when it cannot be recorded (`try_record_fence`): each load then fails at
+    its wait, on its own thread, as any failed load does, and the step's other
+    legs go on.
     """
-    try:
-        return record_save_fence()
-    except Exception:
-        logger.exception("offload: load fence creation failed; the step's loads fail")
-        return None
+    return try_record_fence(
+        owner, "offload: load fence creation failed; the step's loads fail"
+    )
 
 
 def wait_load_fence(event) -> None:

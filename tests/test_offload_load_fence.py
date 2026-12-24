@@ -5,7 +5,8 @@
 """An in-process offload load writes KV blocks or a state slot off the forward's
 stream, and their previous owner may still have a forward running that writes
 them. Every load path waits for the forwards before its dispatch, on its own
-thread, and fails (the request re-prefills) when it cannot.
+thread, and fails when it cannot: the request re-prefills, under vLLM only with
+`kv_load_failure_policy=recompute`.
 
 The Mooncake Store's state tier is covered in `test_mooncake_store_state_tier`.
 """
@@ -375,19 +376,48 @@ def test_a_steps_dense_loads_and_saves_share_one_fence(monkeypatch, save_first, 
     assert set(gpu.writes) == (set() if lost else path.writes) and gpu.misuse == []
 
 
-def test_a_lost_step_fence_is_logged_once_until_one_is_recorded(monkeypatch, caplog):
+@pytest.mark.parametrize("leg", ["dense", "k3-state", "dsv4-page", "plugin-kda"])
+def test_a_lost_fence_is_logged_once_until_one_is_recorded(
+    monkeypatch, caplog, request, leg
+):
     gpu = PendingForward(monkeypatch)
     gpu.finish()
-    worker = _dense(gpu, DenseOffloadConnector)
+    if leg == "plugin-kda":
+        connector = object.__new__(request.getfixturevalue("plugin_connector"))
+        connector._kda_expect = set()
+        connector._kda_tier = SimpleNamespace(submit_load=lambda *_: None)
+        loads = SimpleNamespace(kda_loads=[KdaLoad("r1", 77, (3, 4), (10,))])
+        dispatch, close = (lambda: connector._dispatch_kda_loads(loads)), None
+    else:
+        path = PATHS[leg](gpu)
+        dispatch = lambda: path.worker.start_load_kv(path.metadata)
+        close = path.close
+    fence = "step fence" if leg == "dense" else "load fence"
     logged = []
     for failures in (1, 1, 0, 1):
         gpu.fail_records = failures
-        metadata = LMCacheOffloadMetadata()
-        metadata.requests.append(_kv_load("r1", 10))
-        worker.start_load_kv(metadata)
-        logged.append(caplog.text.count("step fence creation failed"))
-    worker.close()
+        dispatch()
+        logged.append(caplog.text.count(f"{fence} creation failed"))
+    if close:
+        close()
     assert logged == [1, 1, 1, 2]
+
+
+def test_a_lost_fence_of_one_leg_does_not_silence_the_others(monkeypatch, caplog):
+    """The state leg records first. Its failures neither hide the KV leg's nor are
+    re-armed by the KV leg's successes."""
+    gpu = PendingForward(monkeypatch)
+    gpu.finish()
+    path = _joint(gpu, KimiK3OffloadConnector)
+    logged = []
+    for failures in (1, 1, 2, 2):
+        gpu.fail_records = failures
+        path.worker.start_load_kv(path.metadata)
+        logged.append(
+            [caplog.text.count(f"{x} fence creation failed") for x in ("load", "step")]
+        )
+    path.close()
+    assert logged == [[1, 0], [1, 0], [1, 1], [1, 1]]
 
 
 @pytest.mark.parametrize("leg", ["state", "dsv4"])
@@ -411,10 +441,16 @@ def test_a_lost_separate_load_fence_leaves_the_steps_save_alone(monkeypatch, leg
 @pytest.mark.parametrize(
     "cls", [MooncakeStoreOffloadConnector, UMBPStoreOffloadConnector]
 )
-def test_a_store_load_on_the_forwards_stream_is_not_fenced(monkeypatch, cls):
-    """The stream already orders it behind the forwards enqueued before it."""
+@pytest.mark.parametrize("on_forward_stream", [None, True, False])
+def test_a_store_load_is_fenced_only_off_the_forwards_stream(
+    monkeypatch, cls, on_forward_stream
+):
+    """The forward's stream, the default, already orders it behind the forwards
+    enqueued before it. A worker may leave that stream on its own."""
     gpu = PendingForward(monkeypatch)
     worker = cls.__new__(cls)
+    if on_forward_stream is not None:
+        worker.STAGES_ON_FORWARD_STREAM = on_forward_stream
     worker._do_load, worker._do_save = True, False
     worker._lock, worker._inflight_jobs = threading.Lock(), {}
     jobs = []
@@ -428,8 +464,9 @@ def test_a_store_load_on_the_forwards_stream_is_not_fenced(monkeypatch, cls):
     metadata = LMCacheOffloadMetadata()
     metadata.requests.append(load)
     worker.start_load_kv(metadata)
-    assert jobs == [((worker._guard, "load", worker._do_load_req, load), {})]
-    assert gpu.events == []
+    kwargs = {"producer_event": gpu.events[0]} if on_forward_stream is False else {}
+    assert jobs == [((worker._guard, "load", worker._do_load_req, load), kwargs)]
+    assert len(gpu.events) == len(kwargs)
 
 
 def test_a_load_with_nothing_to_transfer_waits_for_nothing(monkeypatch):
@@ -443,6 +480,18 @@ def test_a_load_with_nothing_to_transfer_waits_for_nothing(monkeypatch):
     worker.close()
     assert worker.get_finished().finished_loading == {load.load_operation}
     assert "wait" not in gpu.log and gpu.writes == []
+
+
+def test_a_dsv4_step_that_submits_no_load_records_no_fence(monkeypatch):
+    gpu = PendingForward(monkeypatch)
+    path = _dsv4(gpu, slot=True)
+    path.worker.start_load_kv(LMCacheOffloadMetadata())
+    # Without a staging row every SLOT load is rejected before the submit.
+    row = path.worker._slot_admission.try_acquire()
+    path.worker.start_load_kv(path.metadata)
+    path.worker._slot_admission.release(row)
+    assert _finished(path) == (set(), path.ids)
+    assert gpu.events == [] and gpu.log == []
 
 
 @pytest.fixture
