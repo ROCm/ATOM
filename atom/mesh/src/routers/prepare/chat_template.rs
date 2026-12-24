@@ -176,6 +176,11 @@ pub(crate) fn process_tool_call_arguments(messages: &mut [Value]) -> Result<(), 
                 continue;
             };
 
+            // As ATOM does: a call without arguments may come back as "".
+            if args_str.trim().is_empty() {
+                *args = json!({});
+                continue;
+            }
             // Parse JSON string to object (like Python json.loads)
             match serde_json::from_str::<Value>(args_str) {
                 Ok(parsed) => *args = parsed,
