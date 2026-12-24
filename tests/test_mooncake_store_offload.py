@@ -616,9 +616,10 @@ def test_a_pool_copied_between_ranks_keeps_the_whole_history_credit(
         local_engine_count=0,
     )
     try:
-        assert mgr._session_migrate_margin == margin
+        move = mgr._prefix_credit.move
+        assert (move is None) is (margin is None)
+        assert move is None or move.session_migrate_margin == margin
         assert mgr._prefix_credit.move_tier is None
-        assert (mgr._prefix_credit.move is None) is (margin is None)
     finally:
         mgr.close()
         mgr.ctx.term()

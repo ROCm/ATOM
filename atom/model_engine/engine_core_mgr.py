@@ -340,14 +340,13 @@ class CoreManager:
     # No prefix router, and so no backlog ledger, unless __init__ builds one.
     _prefix_router = None
     # What a cached prefix is credited by, narrowed by the engines' READY
-    # (`_narrow_prefix_credit`); immutable, replaced rather than changed.
+    # (`_narrow_prefix_credit`); immutable, replaced rather than changed. No
+    # session moves unless a pool-sharing connector sets a margin (`move`).
     _prefix_credit = PrefixCredit()
     # What `_get_dp_policy` builds its session policy with; chosen at startup
     # (`dp_routing/prefix_owner.py`).
     _session_policy = SessionPolicy
     _backlog = None
-    # No session moves unless a pool-sharing connector sets a margin.
-    _session_migrate_margin = None
     _bp_offline_batch = False
     _bp_dispatch_paused = False
     _input_send_lock = Lock()
@@ -497,11 +496,9 @@ class CoreManager:
         # this manager actually routes between eligible DP ranks.
         self._prefix_router = self._build_prefix_router(config)
         sharing = KVConnectorFactory.pool_sharing(config)
-        self._session_migrate_margin = (
-            sharing.session_migrate_margin if sharing else None
-        )
         if (
-            self._session_migrate_margin is not None
+            sharing is not None
+            and sharing.session_migrate_margin is not None
             and self._dp_session_affinity_enabled
         ):
             # Sessions may move: the answer they move by, its tier (an offload
@@ -1898,8 +1895,7 @@ class CoreManager:
             if not isinstance(policy, SessionPolicy):
                 # Moving a session is worth it only where its history moves
                 # along: the ranks share their pools, and a margin was set.
-                margin = self._session_migrate_margin
-                migrate = margin is not None
+                move = self._prefix_credit.move
                 policy = self._session_policy(
                     self._select_dp_rank_locked,
                     self._select_new_session_rank_locked,
@@ -1907,8 +1903,8 @@ class CoreManager:
                     self._dp_session_prompt_tokens,
                     self._routable_engine_count,
                     self._record_ignored_parent,
-                    rank_reqs=(lambda: self._rank_reqs) if migrate else None,
-                    margin=margin if migrate else 0.1,
+                    rank_reqs=None if move is None else lambda: self._rank_reqs,
+                    margin=0.1 if move is None else move.session_migrate_margin,
                     resumable_local=self._resumable_local,
                     moved_credit=(
                         None

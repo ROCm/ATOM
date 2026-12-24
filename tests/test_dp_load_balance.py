@@ -1577,8 +1577,9 @@ def _store_tier():
     return KVConnectorFactory.offload_tier(config)
 
 
-def _moves(tier, key="mooncake_store.session_migrate_margin"):
-    """A Store's `PoolSharing` with a margin set, as `CoreManager` keeps it."""
+def _moves(tier=None, key="mooncake_store.session_migrate_margin"):
+    """A `PoolSharing` with a margin set, as `CoreManager` keeps it: a Store's
+    with its `tier`, a copied pool's without."""
     return PoolSharing(0.25, key, tier=tier)
 
 
@@ -1640,7 +1641,6 @@ def test_a_moved_session_is_credited_only_up_to_a_restorable_state(resume, queue
     Store's `session_migrate_margin` is queued the same: the move tier is
     narrowed by READY, which here arrives after the session policy is built."""
     mgr = _make_mgr(2, session_affinity=True)
-    mgr._session_migrate_margin = 0.25
     mgr._prefix_credit = PrefixCredit(move=_moves(_store_tier()))
     (owner,) = _route(mgr, [_chain_seq(1, 8192, session="s")])
     for _rank in range(2):
@@ -1669,7 +1669,6 @@ def test_session_moves_warn_at_startup_when_no_store_load_can_restore_the_state(
     caplog, resume, warns
 ):
     mgr = _make_mgr(2, session_affinity=True)
-    mgr._session_migrate_margin = 0.25
     key = "mooncake_store.session_migrate_margin"
     mgr._prefix_credit = PrefixCredit(move=_moves(_store_tier(), key))
     with caplog.at_level("WARNING", logger="atom"):
@@ -1733,7 +1732,7 @@ def test_a_session_moved_over_a_copied_pool_is_credited_what_a_resume_restores(
     """No offload tier (umbp_pool): the moved session's matching history is
     credited as a rank's own prefix, up to where a resume restores it."""
     mgr = _make_mgr(2, session_affinity=True)
-    mgr._session_migrate_margin = 0.25
+    mgr._prefix_credit = PrefixCredit(move=_moves())
     (owner,) = _route(mgr, [_chain_seq(1, 8192, session="s")])
     mgr._record_ready_payload({"prefix_resume": resume})
     mgr._rank_reqs = [12 if r == owner else 0 for r in range(2)]
@@ -2978,7 +2977,7 @@ def test_a_pool_sharing_margin_lets_sessions_move():
     plain = _make_mgr(4, session_affinity=True)
     assert plain._get_dp_policy().rank_reqs is None
     shared = _make_mgr(4, session_affinity=True)
-    shared._session_migrate_margin = 0.25
+    shared._prefix_credit = PrefixCredit(move=_moves())
     policy = shared._get_dp_policy()
     assert policy.margin == 0.25
     assert policy.rank_reqs() is shared._rank_reqs
@@ -2993,7 +2992,7 @@ def _session_on_rank(mgr, session, reqs):
 
 def test_a_crowded_rank_moves_its_session_to_the_emptiest_over_a_shared_pool():
     mgr = _make_mgr(4, session_affinity=True)
-    mgr._session_migrate_margin = 0.25
+    mgr._prefix_credit = PrefixCredit(move=_moves())
     owner = _session_on_rank(
         mgr,
         "s",
@@ -3038,7 +3037,7 @@ def test_a_moved_session_is_charged_the_prefill_its_new_rank_runs(
     tier, history, prompt, charged
 ):
     mgr = _make_mgr(4, session_affinity=True)
-    mgr._session_migrate_margin = 0.25
+    mgr._prefix_credit = PrefixCredit(move=_moves())
     if tier:
         # As `KVConnectorFactory.pool_sharing` reads it for a Store that set
         # the margin.
@@ -3073,7 +3072,7 @@ def test_a_moved_session_is_credited_the_history_its_prompt_still_starts_with(
     tier, history, prompt, rewritten, charged
 ):
     mgr = _make_mgr(4, session_affinity=True)
-    mgr._session_migrate_margin = 0.25
+    mgr._prefix_credit = PrefixCredit(move=_moves())
     if tier:
         mgr._prefix_credit = PrefixCredit(move=_moves(_MOVE_STORE))
     (owner,) = _route(mgr, [_chain_seq("s-0", history, session="s")])
@@ -3110,7 +3109,8 @@ def test_a_session_on_its_owner_is_credited_the_history_it_reuses(
     """With or without a margin, a later turn that stays on its owner is
     credited the part of the previous prompt it still starts with."""
     mgr = _make_mgr(4, session_affinity=True)
-    mgr._session_migrate_margin = margin
+    if margin is not None:
+        mgr._prefix_credit = PrefixCredit(move=_moves())
 
     def turn(seq_id, tokens, first_block=0):
         if chained:
@@ -3147,32 +3147,49 @@ def test_session_chains_stay_within_their_budget(monkeypatch):
     first, and a session without one is credited as if it had no chain."""
     from atom.model_engine.dp_routing.policies import SessionPolicy
 
-    monkeypatch.setattr(SessionPolicy, "CHAIN_BUDGET", 20)
+    entry = SessionPolicy.CHAIN_ENTRY_COST
+    monkeypatch.setattr(SessionPolicy, "CHAIN_BUDGET", 2 * (8 + entry))
     mgr = _make_mgr(4, session_affinity=True)
-    mgr._session_migrate_margin = 0.25
+    mgr._prefix_credit = PrefixCredit(move=_moves())
     for session in ("a", "b", "c"):
         _route(mgr, [_chain_seq(f"{session}-0", 8 * 128, session=session)])
     policy = mgr._get_dp_policy()
-    assert list(policy.chains) == ["b", "c"] and policy.chain_hashes == 16
+    assert list(policy.chains) == ["b", "c"]
+    assert policy.chain_cost == 2 * (8 + entry)
     _route(mgr, [_chain_seq("b-1", 4 * 128, session="b")])
-    assert list(policy.chains) == ["c", "b"] and policy.chain_hashes == 12
+    assert list(policy.chains) == ["c", "b"]
+    assert policy.chain_cost == 8 + 4 + 2 * entry
     mgr.reset_dp_router()
-    assert not policy.chains and policy.chain_hashes == 0
+    assert not policy.chains and policy.chain_cost == 0
+
+
+def test_the_chain_budget_counts_each_kept_chain(monkeypatch):
+    """A short chain costs mostly the objects that keep it: many one-block
+    sessions stay within the budget too."""
+    from atom.model_engine.dp_routing.policies import SessionPolicy
+
+    entry = SessionPolicy.CHAIN_ENTRY_COST
+    monkeypatch.setattr(SessionPolicy, "CHAIN_BUDGET", 10 * (1 + entry))
+    mgr = _make_mgr(4, session_affinity=True)
+    for i in range(50):
+        _route(mgr, [_hashed_seq(f"{i}-0", 128, session=f"one-{i}")])
+    policy = mgr._get_dp_policy()
+    assert list(policy.chains) == [f"one-{i}" for i in range(40, 50)]
 
 
 def test_an_empty_chain_is_not_kept():
-    """A prompt under one hash block has a chain of no hashes, which the budget
-    would not count: sessions of such prompts must not pile up."""
+    """A prompt under one hash block has a chain of no hashes: nothing to
+    match a later turn with."""
     mgr = _make_mgr(4, session_affinity=True)
     for i in range(50):
         _route(mgr, [_hashed_seq(f"{i}-0", 100, session=f"short-{i}")])
     policy = mgr._get_dp_policy()
-    assert not policy.chains and policy.chain_hashes == 0
+    assert not policy.chains and policy.chain_cost == 0
     # It also replaces the session's longer chain.
     _route(mgr, [_hashed_seq("s-0", 1024, session="s")])
-    assert list(policy.chains) == ["s"] and policy.chain_hashes == 8
+    assert list(policy.chains) == ["s"]
     _route(mgr, [_hashed_seq("s-1", 100, session="s")])
-    assert not policy.chains and policy.chain_hashes == 0
+    assert not policy.chains and policy.chain_cost == 0
 
 
 @pytest.mark.parametrize(
@@ -3202,7 +3219,7 @@ def test_a_session_whose_media_changed_is_credited_no_history(
     if not chain_kept:
         monkeypatch.setattr(SessionPolicy, "CHAIN_BUDGET", 0)
     mgr = _make_mgr(4, session_affinity=True)
-    mgr._session_migrate_margin = 0.25
+    mgr._prefix_credit = PrefixCredit(move=_moves())
     (owner,) = _route(mgr, [_hashed_seq("s-0", history, old_seed, session="s")])
     rank = owner
     if moved:
@@ -3239,7 +3256,7 @@ def test_chain_overlap_needs_chains_hashed_alike():
 
 def test_a_session_stays_while_its_rank_is_within_the_margin():
     mgr = _make_mgr(4, session_affinity=True)
-    mgr._session_migrate_margin = 0.25
+    mgr._prefix_credit = PrefixCredit(move=_moves())
     # Over the mean, but by less than the margin.
     owner = _session_on_rank(mgr, "s", lambda o: [6 if r == o else 5 for r in range(4)])
     assert _route(mgr, [_FakeSeq("s-1", dp_session_id="s")]) == [owner]
@@ -3248,7 +3265,7 @@ def test_a_session_stays_while_its_rank_is_within_the_margin():
 
 def test_a_session_stays_when_no_rank_is_much_emptier():
     mgr = _make_mgr(4, session_affinity=True)
-    mgr._session_migrate_margin = 0.25
+    mgr._prefix_credit = PrefixCredit(move=_moves())
     # The owner is past the margin, but no rank is that far below the mean.
     owner = _session_on_rank(
         mgr, "s", lambda o: [20 if r == o else 10 for r in range(4)]

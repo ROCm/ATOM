@@ -120,7 +120,7 @@ class SessionPolicy(LoadPolicy):
 
     A later turn is credited the history it reuses (`_history`): the part of
     the previous prompt the new one still starts with, by the prompts' hash
-    chains, kept for the most recent sessions up to `CHAIN_BUDGET` hashes;
+    chains, kept for the most recent sessions within `CHAIN_BUDGET`;
     without one, a prompt shorter than the last was compacted and is credited
     no history. A prompt with another cache seed (its media) reuses none.
     `resumable_local` turns a prefix a rank holds into the part a resume can
@@ -138,8 +138,10 @@ class SessionPolicy(LoadPolicy):
     """
 
     stateful = True
-    # Hashes of the sessions' last prompt chains, ~8 B each.
+    # What the sessions' last prompt chains may hold, in hashes of 8 B (32 MB):
+    # each chain counts its hashes plus ~270 B for the objects that keep it.
     CHAIN_BUDGET = 1 << 22
+    CHAIN_ENTRY_COST = 34
 
     def __init__(
         self,
@@ -165,9 +167,9 @@ class SessionPolicy(LoadPolicy):
         self.resumable_local = resumable_local
         self.moved_credit = moved_credit
         # Each session's last prompt hash chain, least recently charged
-        # first, `chain_hashes` in all.
+        # first, `chain_cost` in all.
         self.chains: OrderedDict[str, Any] = OrderedDict()
-        self.chain_hashes = 0
+        self.chain_cost = 0
         # The cache seed of each session whose last prompt has media (others: -1).
         self.seeds: dict[str, int] = {}
 
@@ -263,24 +265,27 @@ class SessionPolicy(LoadPolicy):
     def _keep_chain(self, session: str, chain: Any) -> None:
         """`session`'s chain for its next turn, the oldest dropped past
         `CHAIN_BUDGET`. None forgets it, as does an empty chain (a prompt under
-        one hash block): it has no block to match, and the budget would not
-        count it."""
+        one hash block), which has no block to match."""
         old = self.chains.pop(session, None)
         if old is not None:
-            self.chain_hashes -= len(old.hashes)
+            self.chain_cost -= self._chain_cost(old)
         if chain is None or not len(chain.hashes):
             return
         self.chains[session] = chain
-        self.chain_hashes += len(chain.hashes)
-        while self.chain_hashes > self.CHAIN_BUDGET:
+        self.chain_cost += self._chain_cost(chain)
+        while self.chain_cost > self.CHAIN_BUDGET:
             _, dropped = self.chains.popitem(last=False)
-            self.chain_hashes -= len(dropped.hashes)
+            self.chain_cost -= self._chain_cost(dropped)
+
+    def _chain_cost(self, chain: Any) -> int:
+        """What keeping `chain` takes of `CHAIN_BUDGET`."""
+        return len(chain.hashes) + self.CHAIN_ENTRY_COST
 
     def reset(self) -> None:
         self.owners.clear()
         self.prompts.clear()
         self.chains.clear()
-        self.chain_hashes = 0
+        self.chain_cost = 0
         self.seeds.clear()
 
 

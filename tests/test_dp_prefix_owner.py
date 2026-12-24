@@ -300,7 +300,7 @@ def test_the_guard_reads_load_without_enabling_session_spill(monkeypatch, migrat
     so the switch does not turn that on."""
     mgr = _mgr(monkeypatch)
     if migrate:
-        mgr._session_migrate_margin = 0.25
+        mgr._prefix_credit = PrefixCredit(move=PoolSharing(0.25, _KEY))
     _, owner = _first_session(mgr)
     policy = mgr._get_dp_policy()
     assert policy.load_reqs() is mgr._rank_reqs
@@ -320,7 +320,7 @@ def test_a_session_is_not_sent_to_a_rank_its_next_turn_would_leave(
     load its history again. The extra-requests guard alone lets it through."""
     mgr = _mgr(monkeypatch, extra_reqs=16)
     if migrate:
-        mgr._session_migrate_margin = 0.1
+        mgr._prefix_credit = PrefixCredit(move=PoolSharing(0.1, _KEY))
     _, owner = _first_session(mgr)
     mgr._rank_tokens[owner] = 20_000
     mgr._rank_reqs[:] = [10 if rank == owner else 2 for rank in range(2)]
@@ -351,7 +351,6 @@ def test_a_moved_session_keeps_the_prefix_its_new_rank_holds(
     lies beyond, so a cold rank, with 256 tokens of history to load, is
     charged the whole prompt."""
     mgr = _mgr(monkeypatch)
-    mgr._session_migrate_margin = 0.1
     mgr._prefix_credit = PrefixCredit(move=PoolSharing(0.1, _KEY, tier=_STORE))
     first = _Seq(1, 256, session="s")
     assert _route(mgr, first, explicit_rank=0) == 0
@@ -539,9 +538,8 @@ def test_a_moved_session_is_credited_what_a_resume_restores_of_its_new_ranks_pre
     pool (umbp_pool, no tier): it is credited that prefix only as far as a
     resume restores it; READY arrives after the policy is built."""
     mgr = _mgr(monkeypatch)
-    mgr._session_migrate_margin = 0.1
-    if store:
-        mgr._prefix_credit = PrefixCredit(move=PoolSharing(0.1, _KEY, tier=_STORE))
+    tier = _STORE if store else None
+    mgr._prefix_credit = PrefixCredit(move=PoolSharing(0.1, _KEY, tier=tier))
     first = _Seq(1, 256, session="s")
     assert _route(mgr, first, explicit_rank=0) == 0
     _finish(mgr, first)
