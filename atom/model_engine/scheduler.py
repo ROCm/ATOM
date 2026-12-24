@@ -3093,7 +3093,7 @@ class Scheduler:
                 # the partials in waiting_requests: the backlog flag counts
                 # only the fresh requests beyond them
                 partial_requests=self._partial_prefill_count,
-                # the busy decode interval's queue (partials and requests a
+                # the when-queued decode interval's queue (partials and requests a
                 # drain holds back not counted)
                 queued_requests=admittable_waiting,
                 # read by the delayer's initial ramp only
