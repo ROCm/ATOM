@@ -3441,9 +3441,10 @@ class Scheduler:
                     seq, seq.num_cached_tokens, hit=replayed
                 )
                 num_new_tokens = seq.num_tokens - start
+                atomic_prefill = self._requires_atomic_prefill(seq)
                 # Within the decode-first reservation, like the admission below.
                 budget_remaining = self._prefill_room(
-                    num_batched_tokens, start, prefill_budget
+                    num_batched_tokens, start, prefill_budget, whole=atomic_prefill
                 )
                 chunk = self._prefill_chunk_for_budget(
                     num_new_tokens,
@@ -3451,14 +3452,14 @@ class Scheduler:
                     num_batched_tokens,
                     history_len=start,
                     # Admitted (and sized as FIRST) before it parked for the load.
-                    kind=(
-                        ChunkKind.WHOLE
-                        if self._requires_atomic_prefill(seq)
-                        else ChunkKind.NEXT
-                    ),
+                    kind=ChunkKind.WHOLE if atomic_prefill else ChunkKind.NEXT,
                 )
-                if chunk is None or self._waits_below_resume(
-                    seq, start, chunk, seq.num_cached_tokens
+                if (
+                    chunk is None
+                    or (atomic_prefill and chunk < num_new_tokens)
+                    or self._waits_below_resume(
+                        seq, start, chunk, seq.num_cached_tokens
+                    )
                 ):
                     if self._walk_past_blocked_head(seq):
                         prefix_waiters.append(seq)

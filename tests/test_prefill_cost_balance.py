@@ -379,3 +379,30 @@ def test_a_whole_prompt_above_the_target_still_runs(monkeypatch, seq_factory, pr
     batch, _ = sched.schedule()
     assert batch.total_tokens_num == prompts[0] <= sched.max_num_batched_tokens
     assert seqs[0].id in batch.req_ids
+
+
+@pytest.mark.parametrize("cached", [0, 16])
+def test_a_whole_prompt_resuming_after_its_tier_load_runs_whole(
+    monkeypatch, seq_factory, cached
+):
+    """A prompt that prefills whole and resumes after a completed tier load
+    (it holds its blocks) beside an idle peer: the cost target (floor 32 of a
+    64-token budget) is under its 48-60 remaining rows, yet the step's first
+    prefill takes the rest whole, never a shortened part of it."""
+    from test_state_checkpoint import _OffloadConnector
+
+    sched = _sched(monkeypatch, min_tokens=32, dp_size=2)
+    sched.set_prefill_delayer(_Delayer(others=[0.5]))
+    sched.kv_connector = _OffloadConnector()
+    monkeypatch.setattr(sched, "_requires_atomic_prefill", lambda seq: True)
+    seq = seq_factory(list(range(1000, 1060)))
+    bm = sched.block_manager
+    assert bm.allocate(seq, bm.can_allocate(seq))
+    seq.num_cached_tokens = cached
+    seq.offload_loaded = True  # the load landed; it resumes on its own blocks
+    sched.waiting.append(seq)
+    assert sched._is_offload_prefill_resume(seq)
+    batch, _ = sched.schedule()
+    assert seq.id in batch.req_ids
+    assert batch.total_tokens_num == 60 - seq.num_cached_tokens
+    assert seq.num_cached_tokens + batch.total_tokens_num == 60
