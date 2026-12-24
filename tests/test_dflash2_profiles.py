@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import FrozenInstanceError
+from itertools import pairwise
 
 import pytest
 
@@ -26,9 +27,16 @@ def test_profiles_are_immutable_and_declarative():
         PROFILE_CASES
     )
     assert all(isinstance(profile, DFlash2Profile) for profile in DFLASH2_PROFILES)
-    assert all("text_only" in profile.constraints for profile in DFLASH2_PROFILES)
     with pytest.raises(FrozenInstanceError):
         DFLASH2_PROFILES[0].hidden_size = 1
+
+
+@pytest.mark.parametrize("profile", DFLASH2_PROFILES, ids=list(PROFILE_CASES))
+def test_profile_taps_are_increasing_target_layers(profile):
+    # Admission matches a checkpoint's taps to these exactly.
+    taps = profile.target_layer_ids
+    assert all(left < right for left, right in pairwise(taps))
+    assert 0 <= taps[0] and taps[-1] < profile.num_target_layers
 
 
 def test_profiles_name_family_neutral_draft_model_classes():
@@ -82,6 +90,20 @@ def test_minimax_profile_accepts_vllm_normalized_text_model_type(text_model_type
     profile = resolve_dflash2_profile(draft, target)
 
     assert profile.profile_id == "minimax_m31_flash"
+
+
+def test_rope_theta_is_the_one_the_draft_builds_its_rope_with():
+    # `draft_rope_kwargs` reads no theta under `rope_scaling`: the draft would
+    # build its rope with the 10000 default, not the profile's.
+    draft, target = dflash2_profile_configs("qwen38")
+    theta = draft.rope_parameters["rope_theta"]
+    draft.rope_parameters = None
+    draft.rope_scaling = {"rope_theta": theta, "rope_type": "default"}
+    with pytest.raises(ValueError, match="rope_theta: checkpoint has 10000.0"):
+        resolve_dflash2_profile(draft, target)
+
+    draft.rope_theta = theta
+    assert resolve_dflash2_profile(draft, target).profile_id == "qwen38"
 
 
 @pytest.mark.parametrize("profile_id", PROFILE_CASES)

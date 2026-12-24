@@ -8,6 +8,7 @@ from atom import extensions
 from atom.plugin.prepare import _set_framework_backbone
 from atom.plugin.vllm.dflash2_target import register_dflash2_target_interface
 from atom.plugin.vllm.spec_decode_patch import apply_vllm_spec_decode_patch
+from atom.spec_decode.dflash2_contract import DRAFT_ARCHITECTURE as DFLASH2_ARCHITECTURE
 from atom.utils import envs
 
 register_dflash2_target_interface()
@@ -43,7 +44,7 @@ _VLLM_MODEL_REGISTRY_OVERRIDES: dict[str, str] = {
     "Qwen3NextMTP": ATOM_MOE_CAUSAL_LM_MODEL_WRAPPER,
     "Qwen3_5ForConditionalGeneration": "atom.plugin.vllm.models.qwen3_5:Qwen3_5ForConditionalGeneration",
     "Qwen3_5MoeForConditionalGeneration": "atom.plugin.vllm.models.qwen3_5:Qwen3_5MoeForConditionalGeneration",
-    "DFlash2DraftModel": ("atom.plugin.vllm.models.dflash2:DFlash2Qwen3ForCausalLM"),
+    DFLASH2_ARCHITECTURE: "atom.plugin.vllm.models.dflash2:DFlash2Qwen3ForCausalLM",
     "KimiK25ForConditionalGeneration": "atom.plugin.vllm.models.kimi_k25:KimiK25ForConditionalGeneration",
     "Glm5NextForConditionalGeneration": (
         "atom.plugin.vllm.models.glm5_next:Glm5NextForCausalLMVllm"

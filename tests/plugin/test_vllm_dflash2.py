@@ -190,6 +190,7 @@ def _exact_dflash_configs():
         hidden_size=5120,
         vocab_size=248320,
         num_hidden_layers=64,
+        num_attention_heads=24,
     )
     target = SimpleNamespace(
         architectures=["Qwen3_5ForConditionalGeneration"],

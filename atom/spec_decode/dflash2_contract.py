@@ -6,10 +6,11 @@
 
 from __future__ import annotations
 
-import itertools
 from dataclasses import dataclass
 
 import torch
+
+from atom.utils import get_hf_text_config
 
 DRAFT_ARCHITECTURE = "DFlash2DraftModel"
 MLA_GEOMETRY_FIELDS = (
@@ -62,12 +63,6 @@ class DFlash2Profile:
     # The widest block the checkpoint is published to serve; 0 is its
     # configured `block_size`.
     max_block_size: int = 0
-    constraints: tuple[str, ...] = (
-        "text_only",
-        "pipeline_parallel_size=1",
-        "prefill_context_parallel_size=1",
-        "no_mixed_prefill_decode",
-    )
 
     @property
     def target_architectures(self) -> tuple[str, ...]:
@@ -93,6 +88,8 @@ DFLASH2_PROFILES = (
         target_identities=(
             ("Qwen3_5ForConditionalGeneration", "qwen3_5", "qwen3_5_text"),
             ("Qwen3_5ForConditionalGeneration", "qwen3_5", "qwen3_5"),
+            # Native ATOM serves the text sub-config (`_MULTIMODAL_MODEL_TYPES`).
+            ("Qwen3_5ForConditionalGeneration", "qwen3_5_text", "qwen3_5_text"),
         ),
         draft_model_type="qwen3",
         hidden_size=5120,
@@ -294,15 +291,8 @@ def _require_equal(field: str, observed, expected) -> None:
         raise ValueError(f"{field}: checkpoint has {observed!r}, expected {expected!r}")
 
 
-def _get_text_config(config):
-    getter = getattr(config, "get_text_config", None)
-    if callable(getter):
-        return getter()
-    return getattr(config, "text_config", config)
-
-
 def _target_identity(target_config) -> tuple[str, str, str]:
-    text_config = _get_text_config(target_config)
+    text_config = get_hf_text_config(target_config)
     return (
         _only_architecture(target_config, "target"),
         str(getattr(target_config, "model_type", "")),
@@ -311,7 +301,7 @@ def _target_identity(target_config) -> tuple[str, str, str]:
 
 
 def _observed_geometry(draft_config, target_config) -> dict[str, object]:
-    text = _get_text_config(target_config)
+    text = get_hf_text_config(target_config)
     values = getattr(draft_config, "dflash_config", {}) or {}
     draft_model_type = str(getattr(draft_config, "model_type", ""))
     if draft_model_type == "eagle":
@@ -319,16 +309,10 @@ def _observed_geometry(draft_config, target_config) -> dict[str, object]:
         # admission. The architecture and all checkpoint geometry below remain
         # the published DFlash2 values and are still matched exactly.
         draft_model_type = "qwen3"
-    rope = (
-        getattr(draft_config, "rope_parameters", None)
-        or getattr(draft_config, "rope_scaling", None)
-        or {}
-    )
-    rope_theta = (
-        rope.get("rope_theta")
-        if isinstance(rope, dict)
-        else getattr(rope, "rope_theta", None)
-    )
+    # The theta the draft's rope is built with, not a reading of its own.
+    from atom.models.dspark_draft import draft_rope_kwargs
+
+    rope_theta = draft_rope_kwargs(draft_config, is_neox_style=True)["base"]
     mla = getattr(draft_config, "dflash2_mla", None)
     mla_geometry = (
         None if mla is None else tuple(int(mla[field]) for field in MLA_GEOMETRY_FIELDS)
@@ -350,11 +334,7 @@ def _observed_geometry(draft_config, target_config) -> dict[str, object]:
         "max_position_embeddings": int(
             getattr(draft_config, "max_position_embeddings", -1)
         ),
-        "rope_theta": float(
-            rope_theta
-            if rope_theta is not None
-            else getattr(draft_config, "rope_theta", -1)
-        ),
+        "rope_theta": float(rope_theta),
         "attention_bias": getattr(draft_config, "attention_bias", None),
         "rms_norm_eps": float(getattr(draft_config, "rms_norm_eps", -1)),
         "hidden_act": str(getattr(draft_config, "hidden_act", "")),
@@ -468,6 +448,32 @@ def dflash2_max_proposals(profile: DFlash2Profile) -> int:
     return (profile.max_block_size or profile.block_size) - 1
 
 
+def draft_modality_flags(draft_config, *, is_multimodal: bool = False) -> dict:
+    """`validate_dflash2_admission`'s ``draft_uses_mrope`` and
+    ``draft_is_multimodal`` for ``draft_config``.
+
+    A draft is multimodal where the caller's framework says so
+    (``is_multimodal``), its config carries a vision tower, or ATOM's loader
+    flattened it from a multimodal checkpoint (``_multimodal_config``).
+    """
+    rope = (
+        getattr(draft_config, "rope_parameters", None)
+        or getattr(draft_config, "rope_scaling", None)
+        or {}
+    )
+    return {
+        "draft_uses_mrope": bool(
+            getattr(draft_config, "mrope_section", None)
+            or (isinstance(rope, dict) and rope.get("mrope_section"))
+        ),
+        "draft_is_multimodal": bool(
+            is_multimodal
+            or getattr(draft_config, "vision_config", None) is not None
+            or hasattr(draft_config, "_multimodal_config")
+        ),
+    }
+
+
 def validate_dflash2_admission(
     draft_config,
     target_config,
@@ -493,16 +499,6 @@ def validate_dflash2_admission(
             "num_speculative_tokens must be between 1 and "
             f"{dflash2_max_proposals(profile)} for profile "
             f"{profile.profile_id!r}, got {proposal_count}"
-        )
-    layer_ids = profile.target_layer_ids
-    if any(a >= b for a, b in itertools.pairwise(layer_ids)):
-        raise ValueError(
-            f"target_layer_ids must be strictly increasing, got {layer_ids}"
-        )
-    target_layers = profile.num_target_layers
-    if any(not 0 <= value < target_layers for value in layer_ids):
-        raise ValueError(
-            f"target_layer_ids {layer_ids} must be in [0, {target_layers})"
         )
 
     if pipeline_parallel_size != 1:
@@ -569,7 +565,7 @@ def validate_dflash2_admission(
         conv_group_size=profile.conv_group_size,
         selector_rank=profile.selector_rank,
         selector_top_k=profile.selector_top_k,
-        target_layer_ids=layer_ids,
+        target_layer_ids=profile.target_layer_ids,
         mask_token_id=profile.mask_token_id,
         sliding_window=profile.sliding_window,
         num_attention_heads=profile.num_attention_heads,

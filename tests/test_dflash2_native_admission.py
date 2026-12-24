@@ -1,0 +1,174 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+"""Native DFlash2 admission (`Config._dflash2_admission`) on the configs a
+native launch loads: the published Qwen3.8 pair through `get_hf_config`."""
+
+import copy
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from atom.config import Config, SpeculativeConfig, get_hf_config
+
+# `Qwen/Qwen3.8-27B`'s config.json, its vision tower left out.
+_QWEN38_TARGET = {
+    "architectures": ["Qwen3_5ForConditionalGeneration"],
+    "image_token_id": 248056,
+    "language_model_only": False,
+    "model_type": "qwen3_5",
+    "text_config": {
+        "attention_bias": False,
+        "attention_dropout": 0.0,
+        "attn_output_gate": True,
+        "bos_token_id": 248044,
+        "dtype": "bfloat16",
+        "eos_token_id": 248044,
+        "full_attention_interval": 4,
+        "head_dim": 256,
+        "hidden_act": "silu",
+        "hidden_size": 5120,
+        "initializer_range": 0.02,
+        "intermediate_size": 17408,
+        "layer_types": (["linear_attention"] * 3 + ["full_attention"]) * 16,
+        "linear_conv_kernel_dim": 4,
+        "linear_key_head_dim": 128,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 48,
+        "linear_value_head_dim": 128,
+        "mamba_ssm_dtype": "float32",
+        "max_position_embeddings": 262144,
+        "model_type": "qwen3_5_text",
+        "mtp_num_hidden_layers": 1,
+        "mtp_use_dedicated_embeddings": False,
+        "num_attention_heads": 24,
+        "num_hidden_layers": 64,
+        "num_key_value_heads": 4,
+        "output_gate_type": "swish",
+        "pad_token_id": None,
+        "partial_rotary_factor": 0.25,
+        "rms_norm_eps": 1e-06,
+        "rope_parameters": {
+            "mrope_interleaved": True,
+            "mrope_section": [11, 11, 10],
+            "partial_rotary_factor": 0.25,
+            "rope_theta": 10000000,
+            "rope_type": "default",
+        },
+        "tie_word_embeddings": False,
+        "use_cache": True,
+        "vocab_size": 248320,
+    },
+    "tie_word_embeddings": False,
+    "video_token_id": 248057,
+}
+
+# `incoai/Qwen3.8-27B-DFlash2`'s config.json.
+_QWEN38_DRAFT = {
+    "architectures": ["DFlash2DraftModel"],
+    "attention_bias": False,
+    "attention_dropout": 0.0,
+    "bos_token_id": None,
+    "is_causal": False,
+    "dflash_config": {
+        "block_size": 8,
+        "conv_group_size": 16,
+        "conv_kernel_size": 2,
+        "mask_token_id": 248070,
+        "selector_rank": 256,
+        "selector_top_k": 16,
+        "target_layer_ids": [5, 19, 33, 47, 61],
+    },
+    "dtype": "bfloat16",
+    "eos_token_id": 248044,
+    "head_dim": 128,
+    "hidden_act": "silu",
+    "hidden_size": 5120,
+    "initializer_range": 0.02,
+    "intermediate_size": 17408,
+    "layer_types": ["sliding_attention"] * 5,
+    "max_position_embeddings": 262144,
+    "max_window_layers": 5,
+    "model_type": "qwen3",
+    "num_attention_heads": 32,
+    "num_hidden_layers": 5,
+    "num_key_value_heads": 8,
+    "num_target_layers": 64,
+    "pad_token_id": 248044,
+    "rms_norm_eps": 1e-06,
+    "rope_parameters": {"rope_theta": 10000000, "rope_type": "default"},
+    "sliding_window": 2048,
+    "tie_word_embeddings": False,
+    "use_cache": True,
+    "use_sliding_window": True,
+    "vocab_size": 248320,
+}
+
+
+def _checkpoint(path, config_dict):
+    path.mkdir()
+    (path / "config.json").write_text(json.dumps(config_dict))
+    return str(path)
+
+
+def _config(speculative_config, hf_config):
+    """A `Config` holding what `_dflash2_admission` reads, the CLI defaults
+    for the rest."""
+    config = Config.__new__(Config)
+    config.speculative_config = speculative_config
+    config.hf_config = hf_config
+    config.kv_transfer_config = {}
+    return config
+
+
+@pytest.fixture
+def qwen38_target(tmp_path):
+    return get_hf_config(_checkpoint(tmp_path / "target", _QWEN38_TARGET))
+
+
+def test_native_qwen38_launch_admits_the_published_pair(tmp_path, qwen38_target):
+    # Native ATOM serves the text sub-config, under the checkpoint's
+    # architecture.
+    assert qwen38_target.architectures == ["Qwen3_5ForConditionalGeneration"]
+    assert qwen38_target.model_type == "qwen3_5_text"
+    spec = SpeculativeConfig(
+        method="dflash",
+        model=_checkpoint(tmp_path / "draft", _QWEN38_DRAFT),
+        num_speculative_tokens=3,
+    )
+    assert spec.draft_model_hf_config.model_type == "qwen3"
+    assert not spec.draft_is_multimodal
+
+    geometry = _config(spec, qwen38_target)._dflash2_admission()
+
+    assert geometry.profile.profile_id == "qwen38"
+    assert geometry.proposal_count == 3
+
+
+def test_native_admission_refuses_an_mrope_draft(tmp_path, qwen38_target):
+    draft = copy.deepcopy(_QWEN38_DRAFT)
+    draft["rope_parameters"]["mrope_section"] = [11, 11, 10]
+    spec = SpeculativeConfig(
+        method="dflash",
+        model=_checkpoint(tmp_path / "draft", draft),
+        num_speculative_tokens=3,
+    )
+
+    with pytest.raises(ValueError, match="MRoPE draft"):
+        _config(spec, qwen38_target)._dflash2_admission()
+
+
+def test_native_admission_refuses_a_multimodal_draft(tmp_path, qwen38_target):
+    text = get_hf_config(_checkpoint(tmp_path / "draft", _QWEN38_DRAFT))
+    spec = SpeculativeConfig(
+        method="dflash",
+        model="draft",
+        num_speculative_tokens=3,
+        draft_model_hf_config=SimpleNamespace(text_config=text),
+    )
+    assert spec.draft_is_multimodal
+
+    with pytest.raises(ValueError, match="multimodal draft"):
+        _config(spec, qwen38_target)._dflash2_admission()

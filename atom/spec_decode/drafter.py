@@ -24,6 +24,7 @@ from atom.model_loader.loader import load_model
 from atom.model_ops.fused_moe.config import draft_model_build
 from atom.models.utils import PPMissingLayer
 from atom.spec_decode.aux_capture import aux_hook
+from atom.spec_decode.dflash2_contract import DRAFT_ARCHITECTURE as DFLASH2_ARCHITECTURE
 from atom.spec_decode.draft_graph import DraftGraph
 from atom.utils import CpuGpuBuffer, resolve_obj_by_qualname
 from atom.utils.forward_context import (
@@ -270,7 +271,7 @@ support_draft_model_arch_dict = {
     "K3DSparkGQAModel": "atom.models.kimi_k3_dspark_gqa.KimiK3DSparkGQA",
     "DFlash2DraftModel": "atom.models.muse_spark_dflash2.MuseSparkDFlash2",
     "K3DSparkGQASWAModel": "atom.models.kimi_k3_dspark_gqa.KimiK3DSparkGQASWA",
-    "DFlash2DraftModel": "atom.models.dflash2.model.DFlash2Model",
+    DFLASH2_ARCHITECTURE: "atom.models.dflash2.model.DFlash2Model",
 }
 
 

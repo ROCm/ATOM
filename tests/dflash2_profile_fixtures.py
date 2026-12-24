@@ -137,6 +137,8 @@ def dflash2_profile_configs(profile_id: str):
         hidden_size=case["hidden_size"],
         vocab_size=case["vocab_size"],
         num_hidden_layers=case["target_depth"],
+        # Declared, as `get_hf_text_config` asserts; admission does not read it.
+        num_attention_heads=None,
     )
     target = SimpleNamespace(
         architectures=[case["target_architecture"]],

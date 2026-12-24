@@ -27,6 +27,8 @@ from vllm.model_executor.models.qwen3_dflash2 import (
 from vllm.model_executor.models.utils import maybe_prefix
 
 from atom.spec_decode.dflash2_contract import (
+    DRAFT_ARCHITECTURE,
+    draft_modality_flags,
     validate_bound_dflash2_kv,
     validate_dflash2_admission,
 )
@@ -104,20 +106,11 @@ class DFlash2Qwen3ForCausalLM(VllmDFlash2Qwen3ForCausalLM):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         speculative_config = vllm_config.speculative_config
         if speculative_config is None:
-            raise ValueError("DFlash2DraftModel requires speculative_config")
+            raise ValueError(f"{DRAFT_ARCHITECTURE} requires speculative_config")
         draft_model_config = speculative_config.draft_model_config
         if draft_model_config is None:
-            raise ValueError("DFlash2DraftModel requires draft_model_config")
+            raise ValueError(f"{DRAFT_ARCHITECTURE} requires draft_model_config")
         draft_config = draft_model_config.hf_config
-        rope = (
-            getattr(draft_config, "rope_parameters", None)
-            or getattr(draft_config, "rope_scaling", None)
-            or {}
-        )
-        draft_uses_mrope = bool(
-            getattr(draft_config, "mrope_section", None)
-            or (isinstance(rope, dict) and rope.get("mrope_section"))
-        )
         parallel_config = vllm_config.parallel_config
         geometry = validate_dflash2_admission(
             draft_config,
@@ -132,8 +125,10 @@ class DFlash2Qwen3ForCausalLM(VllmDFlash2Qwen3ForCausalLM):
             decode_context_parallel_size=parallel_config.decode_context_parallel_size,
             enable_tbo=parallel_config.enable_dbo,
             kv_transfer_config=vllm_config.kv_transfer_config,
-            draft_uses_mrope=draft_uses_mrope,
-            draft_is_multimodal=draft_model_config.multimodal_config is not None,
+            **draft_modality_flags(
+                draft_config,
+                is_multimodal=draft_model_config.multimodal_config is not None,
+            ),
         )
         self._dflash2_profile = geometry.profile
         self._draft_kv_requested = speculative_config.kv_cache_dtype

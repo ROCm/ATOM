@@ -25,9 +25,11 @@ def is_dflash2_speculative_config(speculative_config) -> bool:
     """Match the DFlash2 draft from vLLM's canonical HF model config."""
     if speculative_config is None or speculative_config.method != "dflash":
         return False
+    from atom.spec_decode.dflash2_contract import DRAFT_ARCHITECTURE
+
     draft = speculative_config.draft_model_config
     architectures = tuple(draft.hf_config.architectures or ())
-    return architectures == ("DFlash2DraftModel",)
+    return architectures == (DRAFT_ARCHITECTURE,)
 
 
 def register_dflash2_target_interface() -> None:
