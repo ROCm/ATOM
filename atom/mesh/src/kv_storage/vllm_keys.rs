@@ -5,21 +5,28 @@
 //! in hex, is vLLM's block hash at a stored block's end, a chain of SHA-256 over the
 //! prompt's hash blocks from a seed, as vLLM's `hash_block_tokens` chains them
 //! (`vllm/v1/core/kv_cache_utils.py`), and the prefix names the model, the ranks and the
-//! KV cache group, as the connector's `PoolKey` builds it
-//! (`mooncake_store/layout.py`). A text prompt's keys follow from its tokens alone. One
+//! KV cache group, as the connector's `PoolKey` builds it (`mooncake_store/layout.py`,
+//! or `mooncake/store/data.py`). A text prompt's keys follow from its tokens alone. One
 //! with a LoRA, media, a cache salt or prompt embeddings is hashed with more than its
 //! tokens: nothing here tells such a prompt, and the keys its tokens give are not the
 //! engine's.
 //!
-//! # The vLLM revision this rule is of
+//! # The vLLM revisions this rule is of
 //!
-//! The rule is read from, and its test vectors are written by, vLLM commit `8a13616`, the
-//! source of the image `vllm/vllm-openai-rocm:deepseek-v41-flash-8a13616`
-//! (`tests/fixtures/kv_storage/vllm_store_keys.jsonl` by that source's own code,
-//! `vllm_store_keys_dsv41.jsonl` by engines that ran it). No other revision is verified,
-//! and the connector does not key alike in all of them. vLLM `0b3ba88`, the default
-//! `VLLM_COMMIT` of this repository's `docker/Dockerfile`, differs by its source in two
-//! ways at least:
+//! The rule is read from vLLM commit `8a13616`, the source of the image
+//! `vllm/vllm-openai-rocm:deepseek-v41-flash-8a13616`, and its test vectors are written by
+//! that source's own code (`tests/fixtures/kv_storage/vllm_store_keys.jsonl`) and by
+//! engines that ran it (`vllm_store_keys_dsv41.jsonl`).
+//!
+//! vLLM 0.31.0 (`db9527a`), which `atom/plugin/vllm/vllm-version.env` pins for this
+//! repository's CI and release image as this is written, keys a text prompt's blocks
+//! alike but for the lookahead tokens, which it does not hash: from its source the same
+//! script writes the 15 vectors without lookahead tokens as they are in the fixture, and
+//! none of the other 22. A rule for an engine of it leaves `num_lookahead_tokens` at 0:
+//! with more, the keys computed here are keys no such engine writes.
+//!
+//! No other revision is verified, and the connector does not key alike in all of them.
+//! vLLM 0.22.0 (`0b3ba88`), for one, differs by its source in two ways at least:
 //!
 //! - a stored block longer than a hash block is keyed there by all its hash blocks'
 //!   hashes, concatenated (`BlockHashListWithBlockSize`, which its
@@ -27,14 +34,15 @@
 //!   `block_size` above `hash_block_size` the keys computed here are not that
 //!   engine's;
 //! - without `PYTHONHASHSEED` its chain starts from random bytes of each process, where
-//!   `8a13616` starts from a fixed seed: no `seed` gives such an engine's keys.
+//!   the two revisions above start from a fixed seed: no `seed` gives such an engine's
+//!   keys.
 //!
 //! What else differs there was not looked for, and no vector here is of that revision.
 //! An engine at another revision is keyed by this rule only once vectors written from
-//! that revision's own code pass
-//! (`tests/fixtures/kv_storage/gen_vllm_store_keys.py`, whose reads of the source follow
-//! `8a13616`'s file layout). Keys that are not the engine's are keys no store holds, with
-//! no error: the prompts are then never found in the store.
+//! that revision's own code pass (`tests/fixtures/kv_storage/gen_vllm_store_keys.py`,
+//! which reads the connector as either of the two revisions above lays it out). Keys
+//! that are not the engine's are keys no store holds, with no error: the prompts are then
+//! never found in the store.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -81,8 +89,8 @@ pub struct VllmBlockRuleConfig {
     /// `MAX_BLOCK_SIZE`.
     pub block_size: u32,
     /// The tokens past a hash block its hash covers too, vLLM's
-    /// `num_hash_lookahead_tokens`: above 0 with some speculative decoders. At most
-    /// `MAX_NUM_LOOKAHEAD_TOKENS`.
+    /// `num_hash_lookahead_tokens`: above 0 with some speculative decoders, and 0 for a
+    /// revision that hashes none, as vLLM 0.31.0. At most `MAX_NUM_LOOKAHEAD_TOKENS`.
     #[serde(default)]
     pub num_lookahead_tokens: u32,
 }
@@ -403,7 +411,8 @@ mod tests {
     /// Keys vLLM's own code gives prompts, at the image
     /// `vllm/vllm-openai-rocm:deepseek-v41-flash-8a13616`: its request hasher from its
     /// seed's hash on, its two SHA-256 hash functions, and its Store connector's chunking
-    /// and key layout, run by `tests/fixtures/kv_storage/gen_vllm_store_keys.py`.
+    /// and key layout, run by `tests/fixtures/kv_storage/gen_vllm_store_keys.py`. The 15
+    /// cases without lookahead tokens are what vLLM 0.31.0's code gives too.
     const VECTORS: &str = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/tests/fixtures/kv_storage/vllm_store_keys.jsonl"
