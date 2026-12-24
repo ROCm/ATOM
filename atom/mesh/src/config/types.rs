@@ -301,6 +301,10 @@ pub struct RouterConfig {
     /// late (`--atom-pd-concurrent`; D needs `ATOM_PD_LATE_KV=1`).
     #[serde(default)]
     pub atom_pd_concurrent: bool,
+    /// vLLM push-KV PD (Mooncake, MoRI-IO WRITE): open D's leg after P's answer
+    /// (`--pd-decode-after-prefill`), so D picks its engine when the KV is ready.
+    #[serde(default)]
+    pub pd_decode_after_prefill: bool,
 
     pub policy: PolicyConfig,
     /// Session table settings for `dp_sticky`. Prefill and decode each get a table.
@@ -979,6 +983,7 @@ impl Default for RouterConfig {
             atom_pd_rank_mapping_policy: AtomPdRankMappingPolicy::None,
             atom_grpc_session: false,
             atom_pd_concurrent: false,
+            pd_decode_after_prefill: false,
             model_path: None,
             tokenizer_path: None,
             chat_template: None,
@@ -1177,6 +1182,12 @@ impl RouterConfig {
             shared: self.kv_share_weight,
             stored: self.kv_storage_weight,
         }
+    }
+
+    /// Whether the HTTP PD router sends a vLLM push-KV decode leg after the
+    /// prefill leg answers: `--pd-decode-after-prefill` on the vLLM backend.
+    pub fn pd_decode_after_prefill_dispatch(&self) -> bool {
+        matches!(self.backend, BackendType::Vllm) && self.pd_decode_after_prefill
     }
 
     /// Create a new configuration with mode and policy

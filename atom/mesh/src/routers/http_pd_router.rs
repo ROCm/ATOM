@@ -80,6 +80,9 @@ pub struct PDRouter {
     /// the D leg at the same time as the P leg and send P's KV metadata as a
     /// late line.
     atom_pd_concurrent: bool,
+    /// `--pd-decode-after-prefill` (vLLM backend only): a push-KV pair's D leg
+    /// is sent after P's answer, not together with P's leg.
+    pd_decode_after_prefill: bool,
     /// Where the backend takes a `url@rank` worker's rank.
     rank_carrier: RankCarrier,
 }
@@ -526,6 +529,34 @@ impl PrefillTask {
         }
     }
 
+    /// Waits for P to end: its failure, or `Ok` once it succeeded (P answered
+    /// and drained). Afterwards `race` no longer sees a failure and `detach` /
+    /// `finish` have nothing to wait for.
+    async fn completion(&mut self) -> Result<(), PrefillError> {
+        let Some(handle) = self.handle.as_mut() else {
+            return Ok(());
+        };
+        let ended = tokio::select! {
+            biased;
+            Ok(error) = &mut self.failed => Err(error),
+            ended = handle => Ok(ended),
+        };
+        match ended {
+            Err(error) => Err(error),
+            Ok(joined) => {
+                self.handle = None;
+                if let Err(error) = joined {
+                    warn!(%error, "prefill task failed");
+                }
+                // A failure sent just before the task ended wins over its end.
+                match futures_util::FutureExt::now_or_never(&mut self.failed) {
+                    Some(Ok(error)) => Err(error),
+                    _ => Ok(()),
+                }
+            }
+        }
+    }
+
     /// Lets P finish on its own (an HTTP prefill may still be draining) and
     /// returns its failure, which never resolves if P succeeds.
     fn detach(mut self) -> impl std::future::Future<Output = PrefillError> + Send + 'static {
@@ -725,6 +756,7 @@ impl PDRouter {
             policies,
             adapter,
             atom_pd_concurrent: ctx.router_config.atom_pd_concurrent_dispatch(),
+            pd_decode_after_prefill: ctx.router_config.pd_decode_after_prefill_dispatch(),
             encode_timeout: ctx.router_config.mode.encode_timeout(),
             rank_carrier: ctx.backend_profile.rank,
         })
@@ -1437,6 +1469,14 @@ impl PDRouter {
             Ok(())
         };
         let mut prefill_task = PrefillTask::spawn(work, placement.canceled.subscribe());
+        if self.pd_decode_after_prefill {
+            // D's leg waits for P's answer: P has its KV ready and holds it for
+            // D's transfer, and a DP decode server picks its engine only now.
+            if let Err(failure) = prefill_task.completion().await {
+                return failure.into_response();
+            }
+            debug!("vLLM decode leg sent after prefill completed");
+        }
 
         // D request: client sees the streamed (or buffered) response from D.
         let decode_post = match self
@@ -3115,6 +3155,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prefill_task_completion_waits_for_success_or_failure() {
+        let (_cancel_tx, canceled) = tokio::sync::watch::channel(false);
+        // A prefill that succeeds after a while: completion waits for it, and a
+        // later race / detach sees no failure.
+        let started = Instant::now();
+        let mut task = PrefillTask::spawn(
+            async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Ok(())
+            },
+            canceled.clone(),
+        );
+        assert!(task.completion().await.is_ok());
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        assert_eq!(task.race(async { 7 }).await.unwrap(), 7);
+        let failure = task.detach();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), failure)
+                .await
+                .is_err(),
+            "a succeeded prefill must not report a failure"
+        );
+        // A failing prefill: completion returns its failure.
+        let mut task = PrefillTask::spawn(
+            async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                Err(PrefillError::transport("boom"))
+            },
+            canceled,
+        );
+        let error = task.completion().await.unwrap_err();
+        assert_eq!(error.status, StatusCode::BAD_GATEWAY);
+        assert!(error.message.contains("boom"));
+    }
+
+    #[test]
+    fn pd_decode_after_prefill_is_off_by_default() {
+        assert!(!create_test_pd_router().pd_decode_after_prefill);
+    }
+
+    #[tokio::test]
     async fn truncated_worker_body_is_failure_but_unread_body_is_neutral() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         for consume in [true, false] {
@@ -4381,6 +4462,7 @@ mod tests {
             adapter,
             encode_timeout: Duration::from_secs(1),
             atom_pd_concurrent: false,
+            pd_decode_after_prefill: false,
             rank_carrier: RankCarrier::Body,
         }
     }
