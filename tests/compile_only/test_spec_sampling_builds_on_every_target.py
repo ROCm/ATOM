@@ -68,7 +68,7 @@ from atom.model_ops.spec_sampling.verify.renorm import (
     top_k_top_p_renorm_from_tile_stats as renorm,
 )
 from atom.mono.device import target
-from atom.mono.runtime.abi import KernelAbi
+from atom.mono.runtime.abi import KernelAbi, python_signature
 from atom.mono.runtime.code_objects import (
     kernel_names,
     launcher_code_objects,
@@ -96,6 +96,25 @@ ACROSS_TP_SIZES = (2, 4, 8)
 DRAFT_NUM_TOKENS = tuple(1 << i for i in range(15))
 #: The compute units a compile-only process is told (``CU_NUM``).
 NUM_COMPUTE_UNITS = 256
+
+
+def test_markov_planes_bind_zero_stride_for_one_previous_id(monkeypatch):
+    monkeypatch.setattr(planes, "compute_units", lambda _: NUM_COMPUTE_UNITS)
+    vocab_size = 64
+    base = torch.empty((1, vocab_size), dtype=torch.bfloat16)
+    prev_ids = torch.empty_strided((1,), (2**32,), dtype=torch.int32)
+    weights = torch.empty((vocab_size, 128), dtype=torch.bfloat16)
+    temperatures = torch.empty((1,), dtype=torch.float32)
+    keys = torch.empty((1, planes.plane_ids(vocab_size)), dtype=torch.int16)
+    lows = torch.empty_like(keys)
+    stats_out = torch.empty((1, planes.tile_count(vocab_size), planes.STAT_WORDS))
+
+    launcher, *args = planes.launch_args(
+        base, prev_ids, weights, weights, temperatures, keys, lows, None, stats_out
+    )
+    bound = python_signature(launcher).bind(*args).arguments
+    assert bound["prev_ids"] == prev_ids.data_ptr()
+    assert bound["prev_ids_stride"] == 0
 
 
 def _geometries():
