@@ -130,11 +130,13 @@ def _reserve_port(host: str, port: int) -> socket.socket:
     """
     lock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        lock.bind(f"\0atom-lmcache-owned-server:{host}:{port}")
+        # Keyed on the port alone, like the listener checks: 127.0.0.1 and ::1
+        # on one port are still one port to them.
+        lock.bind(f"\0atom-lmcache-owned-server:{port}")
     except OSError as exc:
         lock.close()
         raise RuntimeError(
-            f"{OWNED_SERVER_KEY}: {host}:{port} is reserved by another engine's "
+            f"{OWNED_SERVER_KEY}: port {port} is reserved by another engine's "
             "owned LMCache server; pick another lmcache.mp.port"
         ) from exc
     return lock

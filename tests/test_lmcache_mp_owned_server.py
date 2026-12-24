@@ -30,6 +30,8 @@ _FAKE = textwrap.dedent(
         sys.exit(3)
     if "--slow" in args:
         time.sleep(1.5)
+    if "--hold" in args:
+        time.sleep(120)  # until the test is done with it
     s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     s.bind((host, port)); s.listen(8)
     print("ARGS", " ".join(args), flush=True)
@@ -262,7 +264,7 @@ def _wait_starting(port, box, timeout=10.0):
                     argv = f.read().split(b"\0")
             except OSError:
                 continue
-            if b"--slow" in argv and str(port).encode() in argv and b"server" in argv:
+            if (b"--slow" in argv or b"--hold" in argv) and str(port).encode() in argv and b"server" in argv:
                 return
         time.sleep(0.02)
     pytest.fail(f"no server child started on port {port}: {box}")
@@ -294,7 +296,9 @@ def test_a_foreign_listener_mid_startup_fails_closed(fake_bin):
     fails rather than taking their listener for our server, and our child is
     not left behind."""
     port = _free_port()
-    starting, box = _start_in_thread(_cfg(fake_bin, port, ["--slow"]))
+    # --hold: the child stays alive without listening, so the startup loop
+    # meets the squatter on its next poll however loaded the host is.
+    starting, box = _start_in_thread(_cfg(fake_bin, port, ["--hold"]))
     _wait_starting(port, box)
     with socket.socket() as squatter:
         squatter.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -323,3 +327,19 @@ def test_our_listener_is_recognised_as_ours(fake_bin):
         stranger.wait()
         server.stop()
     assert mod._listener_owner(port, server.pid) is None
+
+
+def test_the_reservation_covers_the_port_on_every_host():
+    """127.0.0.1 and ::1 on one port are one port to the listener checks, so
+    they are one reservation too."""
+    from atom.kv_transfer.offload.mp import owned_server as mod
+
+    port = _free_port()
+    lock = mod._reserve_port("127.0.0.1", port)
+    try:
+        for host in ("::1", "localhost", "0.0.0.0"):
+            with pytest.raises(RuntimeError, match="reserved by another engine"):
+                mod._reserve_port(host, port)
+    finally:
+        lock.close()
+    mod._reserve_port("::1", port).close()
