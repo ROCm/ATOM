@@ -26,6 +26,7 @@ from aiter import (
 from aiter.mla import mla_decode_fwd
 from aiter.ops.triton.fp8_mqa_logits import fp8_mqa_logits
 from aiter.ops.triton.pa_mqa_logits import deepgemm_fp8_paged_mqa_logits
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 
 from atom.plugin.sglang.glm52_dsa_bridge import GLM52_GRAPH_SEQ_LEN_CAPACITY
 from atom.utils.custom_register import direct_register_custom_op
@@ -41,19 +42,7 @@ def _is_stream_capturing() -> bool:
 
 
 def _is_graph_warmup_or_capture() -> bool:
-    try:
-        from sglang.srt.model_executor.runner_utils import get_is_capture_mode
-
-        return bool(get_is_capture_mode())
-    except ImportError:
-        try:
-            from sglang.srt.model_executor.cuda_graph_runner import (
-                get_is_capture_mode,
-            )
-
-            return bool(get_is_capture_mode())
-        except ImportError:
-            return _is_stream_capturing()
+    return bool(get_is_capture_mode())
 
 
 @triton.jit
@@ -1307,12 +1296,6 @@ def _glm_live_seq_and_extend(forward_batch, bs: int):
     carries the graph-fill length on purpose.
     """
 
-    try:
-        from sglang.srt.model_executor.runner_utils.capture_mode import (
-            get_is_capture_mode,
-        )
-    except ImportError:
-        return None
     if get_is_capture_mode():
         return None
     from atom.plugin.sglang.glm52_dsa_bridge import (

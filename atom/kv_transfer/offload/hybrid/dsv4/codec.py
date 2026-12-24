@@ -1402,7 +1402,13 @@ class DSV4CheckpointStore:
             raise ValueError("engine.storage_manager must not be None")
 
         # LMCache is optional until an actual store is constructed.
-        from lmcache.utils import CacheEngineKey
+        from atom.kv_transfer.offload._lmcache_compat import import_inprocess
+
+        CacheEngineKey = import_inprocess(
+            "lmcache.utils",
+            "lmcache.inprocess.utils",
+            "CacheEngineKey",
+        )
 
         if checkpoint_codec is not None and not isinstance(
             checkpoint_codec, DSV4CheckpointCodec

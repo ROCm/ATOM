@@ -6,10 +6,16 @@
 from types import SimpleNamespace
 
 import torch
+from aiter_stub import atom_without_aiter
 from torch import nn
+from torch.multiprocessing.reductions import StorageWeakRef
 
 from atom.rollout import memory_manager
 from atom.rollout.memory_manager import MemoryManagerMixin
+
+
+class _Runner(MemoryManagerMixin, SimpleNamespace):
+    pass
 
 
 class _SparseImpl(nn.Module):
@@ -79,26 +85,38 @@ class _ValueScaledAttention(nn.Module):
 
 
 def test_release_kv_cache_drops_runner_and_module_tail_references(monkeypatch):
+    def allocate_state(entries):
+        # Both the DSpark tag view and its backing store must go.
+        store = torch.empty(4)
+        return {"dspark_ring_tag": store[:2], "dspark_ring_tag_store": store}
+
     owner = _CacheOwner()
-    runner = SimpleNamespace(
+    runner = _Runner(
         kv_cache=torch.empty(1),
-        kv_scale=torch.empty(1),
-        index_cache=torch.empty(1),
-        mamba_k_cache=torch.empty(1),
-        mamba_v_cache=torch.empty(1),
-        kpool_tail_cache=torch.empty(1),
+        attn_metadata_builder=SimpleNamespace(
+            allocate_per_req_cache=lambda entries: {"kpool_tail_cache": torch.empty(1)},
+            release_kv_pools=lambda: None,
+        ),
+        state_builder=SimpleNamespace(
+            allocate_per_req_cache=allocate_state, warmup_per_req_cache=lambda: None
+        ),
+        pool_plan=SimpleNamespace(entries={}),
         config=SimpleNamespace(num_kvcache_blocks=7),
         model=nn.Sequential(owner),
         label="test",
     )
-    runner._get_models_with_kv = lambda: [runner.model]
+    with atom_without_aiter() as load:
+        model_runner = load("atom.model_engine.model_runner").ModelRunner
+        model_runner._allocate_per_req_state(runner)
+    tags = StorageWeakRef(runner.dspark_ring_tag.untyped_storage())
     monkeypatch.setattr(memory_manager, "set_kv_cache_data", lambda _value: None)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
 
-    MemoryManagerMixin._release_kv_cache(runner)
+    runner._release_kv_cache()
 
     assert runner.kv_cache is None
     assert runner._kv_cache_num_blocks == 7
+    assert tags.expired()
     assert not hasattr(runner, "kpool_tail_cache")
     assert owner.k_cache is owner.v_cache is owner.kv_cache is None
     assert owner.kpool_tail_cache is None
@@ -113,17 +131,17 @@ def test_release_kv_cache_drops_every_view_of_the_one_pool(monkeypatch):
     """
     outer = _ValueScaledAttention()
     owner = outer.attn
-    runner = SimpleNamespace(
+    runner = _Runner(
         kv_cache=torch.empty(1),
+        attn_metadata_builder=SimpleNamespace(release_kv_pools=lambda: None),
         config=SimpleNamespace(num_kvcache_blocks=7),
         model=nn.Sequential(outer),
         label="test",
     )
-    runner._get_models_with_kv = lambda: [runner.model]
     monkeypatch.setattr(memory_manager, "set_kv_cache_data", lambda _value: None)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
 
-    MemoryManagerMixin._release_kv_cache(runner)
+    runner._release_kv_cache()
 
     assert owner.k_scale is owner.v_scale is None
     # The impl's, which no sibling `k_cache` announces.
@@ -140,18 +158,21 @@ def test_release_kv_cache_leaves_the_indexer_rebindable(monkeypatch):
     """
     owner = _CacheOwner()
     indexer = owner.indexer.k_cache
-    runner = SimpleNamespace(
+    runner = _Runner(
         kv_cache=torch.empty(1),
+        attn_metadata_builder=SimpleNamespace(release_kv_pools=lambda: None),
         config=SimpleNamespace(num_kvcache_blocks=7),
         model=nn.Sequential(owner),
         label="test",
     )
-    runner._get_models_with_kv = lambda: [runner.model]
+    indexer.kv_cache_scale = runner.kv_cache[:1]
+    pool = StorageWeakRef(runner.kv_cache.untyped_storage())
     monkeypatch.setattr(memory_manager, "set_kv_cache_data", lambda _value: None)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
 
-    MemoryManagerMixin._release_kv_cache(runner)
+    runner._release_kv_cache()
 
+    assert pool.expired()
     assert isinstance(owner.indexer.k_cache, _IndexerCache)
     assert isinstance(indexer.kv_cache, list)
     assert indexer.kv_cache[0].numel() == 0

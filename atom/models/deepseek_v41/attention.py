@@ -938,6 +938,8 @@ class Attention(nn.Module):
         else:
             attend = packed_prefill if cache.packed else sparse_attn_v4_paged_2src
             attending = flat_query
+            if cache.packed:
+                kwargs["query_tile"] = step.query_tile
         if step.decode:
             cache.write_window(self.spec.layer_id, window_kv, step)
             if cache.packed and not a8w4:

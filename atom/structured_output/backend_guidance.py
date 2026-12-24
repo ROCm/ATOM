@@ -108,7 +108,8 @@ class GrammarCompiler:
         expansion budget, as a single schema's siblings are.
         """
         if tool_format and json.loads(tool_format).get("kind") == "lark":
-            # A tool-call grammar the parser declared; no response schema.
+            # A grammar the parser declared, holding the response schema if
+            # there is one (`framed_answer_format`).
             grammar = LLMatcher.grammar_from_lark(json.loads(tool_format)["grammar"])
             return self._matcher(grammar)
         budget = expansion_budget()

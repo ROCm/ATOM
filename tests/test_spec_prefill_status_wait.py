@@ -132,7 +132,7 @@ def _runner(runner_module, monkeypatch, batch, *, builder_defers=False):
     runner._local_tbo_eligibility = lambda b: (False, False, 0, 0)
     runner._producer_graph_shapes = lambda: None
     runner._cut_ubatches = lambda m, b: m
-    runner.prepare_sample = lambda b, group: (None, None, None, True, False)
+    runner.prepare_sample = lambda b, group, *_: (None, None, None, True, False)
     runner.prepare_inputs = lambda *a, **k: events.append("metadata")
     return runner, processor, builder, events
 

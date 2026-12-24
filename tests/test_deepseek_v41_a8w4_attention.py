@@ -401,7 +401,7 @@ def test_native_and_plugin_use_same_sources_and_commit_order(
         torch.empty(10, 16, dtype=torch.uint8),
     )
     csr = tuple(torch.zeros(3, dtype=torch.int32) for _ in range(4))
-    step = SimpleNamespace(decode=decode, requests=(object(),))
+    step = SimpleNamespace(decode=decode, requests=(object(),), query_tile=1001)
     cache = SimpleNamespace(
         packed=True,
         kv_fp8=False,
@@ -473,6 +473,9 @@ def test_native_and_plugin_use_same_sources_and_commit_order(
     else:
         assert args[1] == (csa, ring)
         assert args[0].dtype == torch.bfloat16
+        # Native takes the step's prefill tile; the vLLM plugin copy keeps the
+        # kernel's default tile.
+        assert kwargs.get("query_tile") == (None if decode or plugin else 1001)
     model._use_a8w4_attention.assert_called_once()
     probed_query, probed_cache = model._use_a8w4_attention.call_args.args
     assert (

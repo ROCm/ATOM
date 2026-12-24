@@ -22,11 +22,14 @@
 //! slack ([`MoveRule`]). The load is the profile's [`LoadSignal`], the one the
 //! pool's placement reads: in-flight requests, or in a PD prefill pool the
 //! prefill load. The move costs the session the prefix its old worker's cache
-//! held.
+//! held, which the table takes to be the longest prompt the session has sent
+//! to that worker; a rule with [`MoveRule::prefix_tokens`] weighs that cost,
+//! so a session with more to lose stays through a larger difference in load.
 
 use std::{
     borrow::Cow,
     collections::HashMap,
+    num::NonZeroU32,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -123,6 +126,12 @@ struct StickyAssignment {
     /// Prompt tokens of the session's last request, when the profile sizes
     /// prompts ([`SessionProfile::sizes_prompts`]).
     prompt_tokens: Option<usize>,
+    /// The longest prompt the session has sent to its worker since it was
+    /// placed there, 0 when prompts are not sized: the prefix that worker's
+    /// cache is taken to hold for the session, which a move leaves behind. A
+    /// shorter request does not lower it; placing the session again starts
+    /// from the request that is placed.
+    held_tokens: usize,
     /// Prompt tokens of a decode-gap move, counted when the session's first
     /// request on its new worker is sent (`record_dispatch`). Placing the
     /// session again first (a failure on the new worker, or a failed prefill
@@ -135,13 +144,15 @@ impl StickyAssignment {
     /// Records the `prompt` of a request the session's worker keeps and
     /// returns its charge: what the prompt grew by since the session's last
     /// request (0 when it is the same length), or the whole prompt when it
-    /// shrank (the prefix cache may not hold it) or none is recorded.
+    /// shrank (the prefix cache may not hold it) or none is recorded. The
+    /// longest prompt the worker was sent only grows.
     fn charge_hit(&mut self, prompt: usize) -> usize {
         let cached = self
             .prompt_tokens
             .filter(|&previous| prompt >= previous)
             .unwrap_or(0);
         self.prompt_tokens = Some(prompt);
+        self.held_tokens = self.held_tokens.max(prompt);
         prompt - cached
     }
 }
@@ -175,6 +186,9 @@ struct Bound<'a> {
     inherited: bool,
     /// The workers the session failed on since its last hit.
     avoid: &'a [WorkerIdentity],
+    /// Prompt tokens the bound worker's cache is taken to hold for the
+    /// session: the longest prompt the session has sent to it.
+    cached: usize,
 }
 
 /// Session bindings and their transitions: a hit, a failure, a placement, a
@@ -255,6 +269,7 @@ impl SessionTable {
             index,
             inherited: assignment.inherited,
             avoid: &assignment.avoid,
+            cached: assignment.held_tokens,
         };
         if !stays(&bound) {
             return Lookup::Leave {
@@ -307,6 +322,7 @@ impl SessionTable {
                 entry.failed = false;
                 entry.inherited = inherited;
                 entry.prompt_tokens = prompt_tokens;
+                entry.held_tokens = prompt_tokens.unwrap_or(0);
                 entry.moved_tokens = None;
             }
             Entry::Vacant(entry) => {
@@ -320,6 +336,7 @@ impl SessionTable {
                     avoid: Vec::new(),
                     inherited,
                     prompt_tokens,
+                    held_tokens: prompt_tokens.unwrap_or(0),
                     moved_tokens: None,
                 });
             }
@@ -558,10 +575,13 @@ pub(crate) struct SessionProfile {
 
 impl SessionProfile {
     /// The table sizes each request's prompt and records it with the session:
-    /// a prefill pool charges by it, and a move rule may report the moved
-    /// prompt's size.
+    /// a prefill pool charges by it, and a move rule may weigh the prefix the
+    /// session would leave behind or report the moved prompt's size.
     fn sizes_prompts(&self) -> bool {
-        self.load.charges_prompts() || self.moves.is_some_and(|rule| rule.counts_moved_tokens)
+        self.load.charges_prompts()
+            || self
+                .moves
+                .is_some_and(|rule| rule.counts_moved_tokens || rule.prefix_tokens.is_some())
     }
 }
 
@@ -597,15 +617,20 @@ impl LoadSignal {
 
 /// When an established session moves, at its next request, to the least-loaded
 /// worker a move may pick: when its worker's load exceeds
-/// `least * factor + slack`, with the loads read by the profile's
-/// [`LoadSignal`]. The move costs the session the prefix its worker's cache
-/// held.
+/// `least * factor + slack + cached / prefix_tokens`, with the loads read by
+/// the profile's [`LoadSignal`] and `cached` the longest prompt the session
+/// has sent to its worker, which the worker's cache is taken to hold. The
+/// move costs the session that prefix.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct MoveRule {
     /// Scales the least load a move may pick. At least 1.0.
     pub factor: f64,
     /// Load the session's worker may carry above `least * factor`.
     pub slack: u64,
+    /// Cached prefix tokens that hold a session on its worker as one more unit
+    /// of slack does, so a long session stays through a difference in load
+    /// that moves a short one. `None`: the prefix does not count.
+    pub prefix_tokens: Option<NonZeroU32>,
     /// Sessions placed on their parent session's worker move too.
     pub moves_inherited: bool,
     /// A move's prompt tokens are counted when the moved request is sent
@@ -743,10 +768,11 @@ impl SessionAffinityPolicy {
     /// Whether an established session keeps the worker it is bound to. Without
     /// a [`MoveRule`]: always. With one it leaves when its worker's load
     /// exceeds the least load among the workers a move may pick times the
-    /// rule's factor, plus the rule's slack; a rule may leave inherited
-    /// sessions where they are. A move may pick a usable worker outside
-    /// `bound.avoid`, or any usable worker when every one is in it; with no
-    /// usable worker the session stays.
+    /// rule's factor, plus the rule's slack and, when the rule weighs it, the
+    /// prefix the worker's cache holds for the session; a rule may leave
+    /// inherited sessions where they are. A move may pick a usable worker
+    /// outside `bound.avoid`, or any usable worker when every one is in it;
+    /// with no usable worker the session stays.
     fn stays(&self, workers: &[Arc<dyn Worker>], bound: &Bound<'_>) -> bool {
         let Some(rule) = self.profile.moves else {
             return true;
@@ -756,7 +782,10 @@ impl SessionAffinityPolicy {
         }
         let load = self.profile.load;
         let own = load.of(workers[bound.index].as_ref()) as f64;
-        let slack = rule.slack as f64;
+        let prefix = rule
+            .prefix_tokens
+            .map_or(0.0, |tokens| bound.cached as f64 / f64::from(tokens.get()));
+        let slack = rule.slack as f64 + prefix;
         // `least * factor` is at least 0: a worker within the slack alone keeps
         // the session whatever the others carry, without reading them.
         if own <= slack {
@@ -1000,7 +1029,8 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
 
     /// A profile that sizes prompts reads a prompt that comes without tokens
     /// from the routing text: a prefill pool charges by it, and a move rule
-    /// may report the moved prompt's size.
+    /// may weigh the session's cached prefix by it or report the moved
+    /// prompt's size.
     fn needs_request_text(&self) -> bool {
         self.inner.needs_request_text() || self.profile.sizes_prompts()
     }

@@ -583,6 +583,20 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
         """
         return {}
 
+    @property
+    def has_private_kv_pools(self) -> bool:
+        """Whether live pools exist outside the runner's shared paged buffer."""
+        return False
+
+    @property
+    def kv_release_refusal(self) -> str | None:
+        """Why a KV release must keep this builder's memory resident, if it must."""
+        return None
+
+    def clear_private_kv_pools(self) -> None:
+        """Restore a live private pool to its initial contents on rollout reset."""
+        self.reset_cache_after_capture()
+
     def release_kv_pools(self) -> None:
         """Drop the backing of every pool this builder holds, keeping the
         declarations. A rollout sleep frees the runner's paged buffer, and a

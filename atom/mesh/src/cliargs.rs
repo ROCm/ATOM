@@ -300,6 +300,18 @@ pub struct CliArgs {
     #[arg(long, help_heading = "Routing Policy")]
     pub dp_sticky_migrate_gap: Option<usize>,
 
+    /// With --dp-sticky-migrate-gap: every this many tokens of the prefix a session's
+    /// worker caches (taken to be the longest prompt the session has sent to that
+    /// worker) raise that session's gap by one, so a long session, which a move costs
+    /// more, stays through a load difference that moves a short one. Must be >= 1;
+    /// unset gives every session the same gap
+    #[arg(
+        long,
+        requires = "dp_sticky_migrate_gap",
+        help_heading = "Routing Policy"
+    )]
+    pub dp_sticky_migrate_prefix_tokens: Option<std::num::NonZeroU32>,
+
     /// Enable data parallelism aware scheduling
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     pub dp_aware: bool,
@@ -700,6 +712,7 @@ impl CliArgs {
                 rebalance_factor: self.dp_sticky_rebalance_factor,
                 rebalance_slack: self.dp_sticky_rebalance_slack,
                 migrate_gap: self.dp_sticky_migrate_gap,
+                migrate_prefix_tokens: self.dp_sticky_migrate_prefix_tokens,
             },
             "cache_aware" => PolicyConfig::CacheAware {
                 cache_threshold: self.cache_threshold,
@@ -1490,6 +1503,40 @@ mod tests {
     }
 
     #[test]
+    fn dp_sticky_weighs_the_cached_prefix_only_with_a_gap() {
+        let migration = |flags: &str| {
+            let cli = Cli::try_parse_from(flags.split_whitespace()).unwrap();
+            cli.router_args
+                .parse_policy("dp_sticky")
+                .dp_sticky_migration()
+        };
+        assert_eq!(migration("atomesh --policy dp_sticky"), None);
+        assert_eq!(
+            migration("atomesh --policy dp_sticky --dp-sticky-migrate-gap 4"),
+            Some(crate::policies::DpStickyMigration {
+                gap: 4,
+                prefix_tokens: None
+            })
+        );
+        assert_eq!(
+            migration(
+                "atomesh --policy dp_sticky --dp-sticky-migrate-gap 4 \
+                 --dp-sticky-migrate-prefix-tokens 16384"
+            ),
+            Some(crate::policies::DpStickyMigration {
+                gap: 4,
+                prefix_tokens: std::num::NonZeroU32::new(16384)
+            })
+        );
+        // Without a gap no session moves, so there is nothing to weigh.
+        let alone = ["atomesh", "--dp-sticky-migrate-prefix-tokens", "16384"];
+        assert!(Cli::try_parse_from(alone).is_err());
+        // 0 tokens a unit would divide the prefix by nothing.
+        let zero = "atomesh --dp-sticky-migrate-gap 4 --dp-sticky-migrate-prefix-tokens 0";
+        assert!(Cli::try_parse_from(zero.split_whitespace()).is_err());
+    }
+
+    #[test]
     fn cli_accepts_agentic_with_its_request_weight() {
         let flags = "atomesh --pd-disaggregation --prefill-policy agentic \
                      --agentic-request-token-equivalent 256";
@@ -1561,6 +1608,7 @@ impl Default for CliArgs {
             dp_sticky_rebalance_slack: 0,
             least_load_order: LeastLoadOrder::Tokens,
             dp_sticky_migrate_gap: None,
+            dp_sticky_migrate_prefix_tokens: None,
             dp_aware: false,
             dp_aware_pools: Vec::new(),
             kv_events: false,
