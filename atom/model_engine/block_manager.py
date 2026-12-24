@@ -683,11 +683,9 @@ class BlockManager:
     def take_state_maintenance_ops(self) -> StateMaintenanceOps:
         """Drain state maintenance for the batch being built."""
         relocations = self.state.take_relocations()
-        stores = restores = ()
+        stores = restores = post_forward = ()
         if self.paged_state_checkpoints is not None:
             stores, restores = self.paged_state_checkpoints.take_checkpoint_ops()
-        post_forward = ()
-        if self.paged_state_checkpoints is not None:
             post_forward = self.paged_state_checkpoints.take_post_forward_ops()
         return StateMaintenanceOps(
             relocations=relocations,
@@ -1871,8 +1869,18 @@ class BlockManager:
         `clear_cache`, the first miss still resolves the same (a hit only grows
         by a publish of that hash), and token count and seed are unchanged.
         """
-        walk_of = self._memoised_walk if self.walk_memo else self._walk_prefix
-        return self._evaluate(seq, walk_of, False, None)
+        return self._evaluate(seq, self._memoised_walk_of(), False, None)
+
+    def new_blocks_memoized(self, seq: Sequence) -> int:
+        """The blocks `allocate` would take for `seq` past its HBM hit, as
+        `can_allocate_memoized` finds the fit; 0 when it does not fit."""
+        probe = AdmissionProbe()
+        if self._evaluate(seq, self._memoised_walk_of(), False, None, probe) < 0:
+            return 0
+        return probe.num_new_blocks
+
+    def _memoised_walk_of(self) -> Callable[[Sequence], _PrefixWalk]:
+        return self._memoised_walk if self.walk_memo else self._walk_prefix
 
     def _memoised_walk(self, seq: Sequence) -> _PrefixWalk:
         memo = self._cached_walks.get(seq)

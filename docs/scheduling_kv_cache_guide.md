@@ -64,8 +64,11 @@ The scheduler maintains two deques — `waiting` (pending prefill) and `running`
 
 ### Schedule flow
 
-`Scheduler.schedule()` first promotes completed transfers and asks the prefill
-delayer whether this tick allows prefill. It then selects work in three phases:
+`Scheduler.schedule()` first promotes completed transfers, finishes the waiting
+requests admission rejects (aborted or unschedulable, freeing any blocks they
+hold), and asks the prefill delayer whether this tick allows prefill; the
+delayer's probes read the same per-request admission decision Phase 2 acts on
+(`Scheduler._admission_decision`). It then selects work in three phases:
 
 1. Resume partial prefills from `running`, subject to the token budget,
    `long_prefill_token_threshold` and state-checkpoint chunk boundaries.
@@ -76,7 +79,10 @@ delayer whether this tick allows prefill. It then selects work in three phases:
    the joint boundary and `allocate` claims resources. Remote loads park until
    their completion; ready offload resumes retain their existing allocations.
    Local checkpoint waiters permit a bounded scan for independent work and
-   retain their relative FIFO order. See the [delayer settings](environment_variables.md#prefill-delayer-tpdcp-and-dp-attention).
+   retain their relative FIFO order. On a P/D decode, a tick the delayer holds
+   still admits the requests whose KV is received; on a P/D prefill server,
+   admission walks past a head that does not fit HBM or the step's budget yet
+   for a bounded time (`blocked_head_walk`). See the [delayer settings](environment_variables.md#prefill-delayer-tpdcp-and-dp-attention).
 3. If no prefill was selected, or mixed prefill/decode is enabled, schedule
    decode from `running` within the remaining token and request budgets. `_has_page_units(append_blocks_needed(...))`
    checks extension capacity; pressure can preempt a running request back to

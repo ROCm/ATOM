@@ -72,8 +72,10 @@ class DraftWindowStateBuilder(DraftKvBuilder):
         self._staging = None
         self._ring_columns = None  # j % ring_blocks for each table column j
         if self.has_pool:
-            # The geometry both P and D must agree on (slot size, layout id):
-            # one line per draft-holding rank, for boot gates.
+            # The geometry P and D must agree on (slot size, layout id), one
+            # line per draft-holding rank, to compare the two servers' logs.
+            # `late_anchor_tokens` is the window's; only a P/D producer files
+            # late anchors (`draft_window.state_rebuild`).
             logger.info(
                 "draft window ring: window %d read_page %d lookahead %d "
                 "block %d ring_blocks %d extra_blocks %d late_anchor_tokens %d",

@@ -1215,7 +1215,7 @@ def test_only_a_pd_decode_connector_admits_without_prefill(
     # cannot admit yet, and the Scheduler takes that walk.
     walk = sched.kv_connector.blocked_head_walk
     assert isinstance(walk, BlockedHeadWalk) is not bypasses
-    assert sched.blocked_heads is walk
+    assert sched.blocked_head_walk is walk
 
 
 @pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
@@ -1244,12 +1244,12 @@ def test_a_multi_pd_and_store_connector_passes_the_pd_hooks_on(
         connector_wrapper=wrap, role=role, options={"enabled": False}
     )
     pd = subs["pd"]
-    assert sched.blocked_heads is pd.blocked_head_walk
+    assert sched.blocked_head_walk is pd.blocked_head_walk
     if role == "kv_producer":
-        assert isinstance(sched.blocked_heads, BlockedHeadWalk)
+        assert isinstance(sched.blocked_head_walk, BlockedHeadWalk)
         assert sched.kv_connector.runs_no_prefill is None
     else:
-        assert sched.blocked_heads is None
+        assert sched.blocked_head_walk is None
         receive = sched.kv_connector.runs_no_prefill
         assert receive(request()) and not receive(seq_factory(list(range(8))))
 
@@ -1279,11 +1279,11 @@ def test_the_scheduler_picks_its_pd_admission_parts_from_its_role(build):
     keeps FIFO admission; a P/D prefill server walks past blocked heads."""
     consumer, _ = build()
     assert consumer.kv_connector.runs_no_prefill is not None
-    assert consumer.blocked_heads is None
+    assert consumer.blocked_head_walk is None
     producer, _ = build(
         kv_transfer_config={"kv_connector": "mooncake", "kv_role": "kv_producer"}
     )
-    assert isinstance(producer.blocked_heads, BlockedHeadWalk)
+    assert isinstance(producer.blocked_head_walk, BlockedHeadWalk)
 
 
 @pytest.mark.parametrize(
@@ -1381,15 +1381,16 @@ def test_a_held_tick_walks_past_at_most_the_bypass_bound_of_local_prefills(
         lambda seq: seq.id in pending or shared_prefix_pending(seq),
     )
     looked_at = []
-    runs_no_prefill = sched.kv_connector.runs_no_prefill
-    monkeypatch.setattr(
-        sched.kv_connector,
-        "runs_no_prefill",
-        lambda seq: looked_at.append(seq) or runs_no_prefill(seq),
-    )
-    # `bound` walked past; without a parked receive ahead, the next one is
-    # looked at and left in place, behind one the loop head stops first.
-    walked = locals_[: bound + (0 if parked_ahead else 1)]
+    decide = sched._admission_decision
+
+    def phase_2_decision(seq, admission):
+        if not admission.is_walk:
+            looked_at.append(seq)
+        return decide(seq, admission)
+
+    monkeypatch.setattr(sched, "_admission_decision", phase_2_decision)
+    # `bound` walked past, the next one looked at and left in place.
+    walked = locals_[: bound + 1]
 
     for _ in range(2):  # the next held tick looks no deeper
         looked_at.clear()
@@ -1406,3 +1407,53 @@ def test_a_held_tick_walks_past_at_most_the_bypass_bound_of_local_prefills(
     assert all(seq.id in batch.req_ids for seq in locals_)
     assert remote.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
     assert remote.id in set(batch.connector_meta_output.reqs_to_recv)
+
+
+@pytest.mark.parametrize("trial", range(100))
+def test_the_probes_take_what_phase_2_admits_on_a_decode(build, seq_factory, trial):
+    """Generated queues on a P/D decode: receives (parked for their load, no
+    prefill rows), local prefills, decode legs whose media stayed on the
+    prefill side (finished, not prefilled) and receives whose client left
+    while they held blocks (finished at the tick's start, which frees them),
+    in a pool tight enough that a parked receive's blocks bind.
+    The local probe, the head probe and the DP cost estimate each take exactly
+    the prefill rows Phase 2 then admits (`_admission_decision`)."""
+    import random
+
+    rng = random.Random(trial)
+    sched, request = build(
+        options={"enabled": False},
+        max_num_seqs=rng.choice([2, 4, 64]),
+        max_num_batched_tokens=rng.choice([16, 64, 256]),
+        num_kvcache_blocks=rng.choice([17, 64]),
+    )
+    for kind in rng.choices("rlma", k=rng.randint(1, 12)):
+        if kind == "l":
+            seq = seq_factory(list(range(rng.randint(1, 60))))
+        else:
+            seq = request(rng.randint(1, 40))
+        if kind == "m":
+            seq.kv_transfer_params["do_remote_prefill"] = False
+            seq.media_on_prefill_instance = True
+        sched.add(seq)
+        if kind == "a" and sched.block_manager.can_allocate(seq) >= 0:
+            assert sched.block_manager.allocate(seq)
+            seq.status = SequenceStatus.ABORTED
+    sched._finish_rejected_waiting_requests()  # as a tick does before its probes
+    limits = sched._unreserved_prefill_limits  # Phase 2's, with mixed off
+    cost = sched._estimate_prefill_chunk_cost(limits)
+    prefillable, pending, fresh, _ = sched._probe_local_prefill_work(limits)
+    head = sched._can_admit_head_prefill(limits)
+    waiting = {seq.id for seq in sched.waiting}
+    out = sched.schedule()
+    rows = []
+    if out is not None:
+        batch, seqs = out
+        rows = [
+            (seqs[req_id].num_cached_tokens, int(n))
+            for req_id, n in zip(batch.req_ids, batch.num_scheduled_tokens)
+            if req_id in waiting
+        ]
+    assert cost == pytest.approx(sum(sched._chunk_cost(*row) for row in rows))
+    assert (pending, fresh) == (sum(n for _, n in rows), len(rows))
+    assert head is prefillable is bool(rows)

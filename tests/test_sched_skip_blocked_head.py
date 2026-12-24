@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 from conftest import MockConfig
+from test_mixed_budget_consistency import _decode
 
 from atom.kv_transfer.disaggregation import blocked_head_walk
 from atom.kv_transfer.disaggregation.blocked_head_walk import BlockedHeadWalk
@@ -25,11 +26,11 @@ def _seq(n):
 def _producer(monkeypatch, sched, on):
     """`on`: the role that walks past (a P/D prefill server), whose connector
     supplies the walk (`blocked_head_walk`)."""
-    monkeypatch.setattr(sched, "blocked_heads", BlockedHeadWalk() if on else None)
+    monkeypatch.setattr(sched, "blocked_head_walk", BlockedHeadWalk() if on else None)
 
 
 def _setup(monkeypatch, on, max_s=10.0):
-    monkeypatch.setattr(blocked_head_walk, "MAX_S", max_s)
+    monkeypatch.setattr(blocked_head_walk, "WALK_PAST_MAX_S", max_s)
     # 10 blocks of 4 tokens; a running 32-token prompt holds 8 of them, so a
     # 16-token prompt does not fit now and a 4-token one does.
     sched = Scheduler(MockConfig(num_kvcache_blocks=10))
@@ -63,13 +64,13 @@ def test_on_a_request_behind_an_hbm_short_head_is_admitted(monkeypatch):
     assert _scheduled_ids(sched) == {small.id}
     # The short one keeps its place at the head.
     assert sched.waiting[0].id == big.id
-    assert big.id in sched.blocked_heads
+    assert big.id in sched.blocked_head_walk._since
 
 
 def test_past_its_window_the_short_request_blocks_again(monkeypatch):
     sched, big, small = _setup(monkeypatch, on=True, max_s=5.0)
     # Walked past since t=100; at t=200 it is 100 s past a 5 s window.
-    assert sched.blocked_heads.walk_past(big.id, 100.0)
+    assert sched.blocked_head_walk.walk_past(big.id, 100.0)
     monkeypatch.setattr(scheduler_mod.time, "monotonic", lambda: 200.0)
     assert _scheduled_ids(sched) == set()
     assert [s.id for s in sched.waiting] == [big.id, small.id]
@@ -84,18 +85,18 @@ def test_a_zero_window_walks_past_nothing(monkeypatch):
 def test_a_rejected_head_leaves_the_tracked_map(monkeypatch):
     sched, big, _small = _setup(monkeypatch, on=True)
     assert _scheduled_ids(sched)
-    assert big.id in sched.blocked_heads
+    assert big.id in sched.blocked_head_walk._since
     sched.waiting.remove(big)
     sched._finish_rejected_waiting(big)
-    assert big.id not in sched.blocked_heads
+    assert big.id not in sched.blocked_head_walk._since
 
 
 def test_the_tracked_map_drops_stale_entries(monkeypatch):
-    monkeypatch.setattr(blocked_head_walk, "TRACKED", 2)
+    monkeypatch.setattr(blocked_head_walk, "MAX_NUM_TRACKED_SEQS", 2)
     walk = BlockedHeadWalk()
     assert walk.walk_past(-1, 0.0) and walk.walk_past(-2, 0.0)
     assert walk.walk_past(7, 1000.0)
-    assert 7 in walk and -1 not in walk and -2 not in walk
+    assert list(walk._since) == [7]
 
 
 @pytest.mark.parametrize("on", [False, True])
@@ -141,16 +142,16 @@ def test_on_a_request_behind_a_head_over_the_budget_is_admitted(monkeypatch):
     sched, first, big, small = _budget_setup(monkeypatch, on=True)
     assert _scheduled_ids(sched) == {first.id, small.id}
     assert [s.id for s in sched.waiting] == [big.id]
-    assert big.id in sched.blocked_heads
+    assert big.id in sched.blocked_head_walk._since
 
 
 def test_admission_ends_the_walked_past_window(monkeypatch):
     sched, _first, big, _small = _budget_setup(monkeypatch, on=True)
     _scheduled_ids(sched)
-    assert big.id in sched.blocked_heads
+    assert big.id in sched.blocked_head_walk._since
     # The next step's budget fits it whole: admitted, its window ends.
     assert big.id in _scheduled_ids(sched)
-    assert big.id not in sched.blocked_heads
+    assert big.id not in sched.blocked_head_walk._since
 
 
 # ── an offload tier beside the P/D transport: a load parks, then lands ──────
@@ -165,7 +166,7 @@ def _offload_producer(monkeypatch, max_s=10.0):
 
     from atom.kv_transfer.disaggregation import KVConnectorOutput
 
-    monkeypatch.setattr(blocked_head_walk, "MAX_S", max_s)
+    monkeypatch.setattr(blocked_head_walk, "WALK_PAST_MAX_S", max_s)
     sched = Scheduler(
         MockConfig(
             max_num_seqs=8,
@@ -234,7 +235,7 @@ def test_a_resumed_request_whose_chunk_does_not_fit_is_walked_past(monkeypatch):
     small = _prompt(500, 8)
     sched.add(small)
     assert _admitted(sched) == [first.id, small.id]
-    assert second in sched.waiting and second.id in sched.blocked_heads
+    assert second in sched.waiting and second.id in sched.blocked_head_walk._since
 
 
 def test_a_request_parked_for_its_load_starts_a_fresh_window(monkeypatch):
@@ -246,10 +247,10 @@ def test_a_request_parked_for_its_load_starts_a_fresh_window(monkeypatch):
     first, second = _prompt(100, 40), _prompt(200, 40)
     sched.add(first)
     assert _admitted(sched) == []
-    assert sched.blocked_heads.walk_past(second.id, now[0])  # walked past at t=100
+    assert sched.blocked_head_walk.walk_past(second.id, now[0])  # walked past at t=100
     sched.add(second)
     assert _admitted(sched) == []  # admitted and parked
-    assert second.id not in sched.blocked_heads
+    assert second.id not in sched.blocked_head_walk._since
     now[0] = 200.0  # well past the first walk's 5 s window
     land(first, second)
     small = _prompt(500, 8)
@@ -296,7 +297,7 @@ def test_the_local_probe_reaches_as_far_as_admission_past_a_blocked_head(
     probe counts the same."""
     from atom.model_engine.scheduler import PrefillLimits
 
-    monkeypatch.setattr(blocked_head_walk, "MAX_S", 10.0)
+    monkeypatch.setattr(blocked_head_walk, "WALK_PAST_MAX_S", 10.0)
     sched = Scheduler(
         MockConfig(num_kvcache_blocks=200, max_num_seqs=64, max_num_batched_tokens=64)
     )
@@ -324,7 +325,7 @@ def test_entries_admission_cannot_take_still_spend_the_bound_past_a_walk(
     from atom.model_engine.scheduler import PrefillLimits
     from atom.model_engine.sequence import SequenceStatus
 
-    monkeypatch.setattr(blocked_head_walk, "MAX_S", 10.0)
+    monkeypatch.setattr(blocked_head_walk, "WALK_PAST_MAX_S", 10.0)
     sched = Scheduler(
         MockConfig(num_kvcache_blocks=200, max_num_seqs=64, max_num_batched_tokens=64)
     )
@@ -357,7 +358,7 @@ def test_the_head_probe_spends_the_bound_past_a_walk_as_admission_does(
     reports no prefill."""
     from atom.model_engine.sequence import SequenceStatus
 
-    monkeypatch.setattr(blocked_head_walk, "MAX_S", 10.0)
+    monkeypatch.setattr(blocked_head_walk, "WALK_PAST_MAX_S", 10.0)
     sched = Scheduler(MockConfig(num_kvcache_blocks=10, max_num_seqs=3))
     _producer(monkeypatch, sched, True)
     sched.add(_seq(32))  # holds 8 of the 10 blocks
@@ -378,7 +379,7 @@ def test_a_lookup_waiter_past_a_walk_is_charged_once(monkeypatch):
     """Past a walked blocked head each lookup waiter spends one of the bound
     (16), as in Phase 2, not two: eight of them and then a fitting request
     leave the probe reporting that request."""
-    monkeypatch.setattr(blocked_head_walk, "MAX_S", 10.0)
+    monkeypatch.setattr(blocked_head_walk, "WALK_PAST_MAX_S", 10.0)
     sched = Scheduler(MockConfig(num_kvcache_blocks=10, max_num_seqs=64))
     _producer(monkeypatch, sched, True)
     sched.add(_seq(32))  # holds 8 of the 10 blocks
@@ -401,7 +402,7 @@ def test_the_local_probe_walks_a_head_waiting_below_its_resume(monkeypatch, on):
     alike: the request behind it is counted and admitted."""
     from atom.model_engine.scheduler import PrefillLimits
 
-    monkeypatch.setattr(blocked_head_walk, "MAX_S", 10.0)
+    monkeypatch.setattr(blocked_head_walk, "WALK_PAST_MAX_S", 10.0)
     sched = Scheduler(MockConfig(num_kvcache_blocks=64, max_num_batched_tokens=32))
     _producer(monkeypatch, sched, on)
     head, small = _seq(12), _seq(8)
@@ -419,7 +420,7 @@ def _hbm_short_head_then_loads(monkeypatch, head, max_num_seqs=3):
     """A P/D prefill server with a bound of 3 (`max_num_seqs` 3): a running
     32-token prompt holds 8 of 10 blocks, then ``head``, three parked loads in
     flight that spend the bound, and a 4-token request that fits."""
-    monkeypatch.setattr(blocked_head_walk, "MAX_S", 10.0)
+    monkeypatch.setattr(blocked_head_walk, "WALK_PAST_MAX_S", 10.0)
     sched = Scheduler(MockConfig(num_kvcache_blocks=10, max_num_seqs=max_num_seqs))
     _producer(monkeypatch, sched, True)
     sched.add(_seq(32))
@@ -471,7 +472,7 @@ def test_a_shared_prefix_waiter_past_a_walk_is_charged_once(monkeypatch):
     another rank's pool (`shared_prefix_pending`) spends one of the bound
     (16), as in Phase 2, not two: eight of them and then a fitting request
     leave the head probe reporting that request, and admission takes it."""
-    monkeypatch.setattr(blocked_head_walk, "MAX_S", 10.0)
+    monkeypatch.setattr(blocked_head_walk, "WALK_PAST_MAX_S", 10.0)
     sched = Scheduler(MockConfig(num_kvcache_blocks=10, max_num_seqs=64))
     _producer(monkeypatch, sched, True)
     sched.add(_seq(32))  # holds 8 of the 10 blocks
@@ -498,7 +499,7 @@ def test_past_a_walk_the_local_probe_does_not_count_a_parked_waiter(monkeypatch,
     pending work, the ready request's."""
     from atom.model_engine.scheduler import PrefillLimits
 
-    monkeypatch.setattr(blocked_head_walk, "MAX_S", 10.0)
+    monkeypatch.setattr(blocked_head_walk, "WALK_PAST_MAX_S", 10.0)
     sched = Scheduler(MockConfig(num_kvcache_blocks=10, max_num_seqs=64))
     _producer(monkeypatch, sched, True)
     sched.add(_seq(32))  # holds 8 of the 10 blocks
@@ -532,7 +533,7 @@ def test_past_a_walk_the_head_probe_is_bounded_by_the_bypass_not_four_entries(
     blocked head Phase 2 is bounded only by the bypass bound (16), and so is
     the probe: four parked loads in flight between an HBM-short head and a
     fitting request leave both reaching that request."""
-    monkeypatch.setattr(blocked_head_walk, "MAX_S", 10.0)
+    monkeypatch.setattr(blocked_head_walk, "WALK_PAST_MAX_S", 10.0)
     sched = Scheduler(MockConfig(num_kvcache_blocks=10, max_num_seqs=64))
     _producer(monkeypatch, sched, True)
     sched.add(_seq(32))  # holds 8 of the 10 blocks
@@ -577,7 +578,7 @@ def test_walked_past_heads_do_not_use_up_the_estimates_reach(monkeypatch):
     """With `max_num_seqs` 3, three HBM-short heads ahead of a request that
     fits: Phase 2 walks past them and admits it, and the estimate counts it
     rather than stopping after three entries."""
-    monkeypatch.setattr(blocked_head_walk, "MAX_S", 10.0)
+    monkeypatch.setattr(blocked_head_walk, "WALK_PAST_MAX_S", 10.0)
     sched = Scheduler(MockConfig(num_kvcache_blocks=10, max_num_seqs=3))
     _producer(monkeypatch, sched, True)
     sched.add(_seq(32))
@@ -593,33 +594,40 @@ def test_walked_past_heads_do_not_use_up_the_estimates_reach(monkeypatch):
 
 @pytest.mark.parametrize("trial", range(300))
 def test_the_probes_and_the_estimate_take_what_phase_2_admits(monkeypatch, trial):
-    """Generated queues under step budgets of 16 to 128 tokens, chunked prefill
-    on or off, as a P/D prefill server (walking past blocked heads) or not:
-    requests of 1-100 tokens that fit, heads short of KV, parked loads in
-    flight, early loads still loading, requests waiting on a shared prefix and
-    requests the connector is not ready for. The local probe, the head probe
-    and the DP cost estimate each take exactly what Phase 2 then admits, row
-    for row (`_admission_walk`)."""
+    """Generated queues under step budgets of 16 to 8192 tokens, prompts of 1
+    to 8192 tokens, chunked prefill on or off, as a P/D prefill server
+    (walking past blocked heads) or not, beside decodes holding seats:
+    requests that fit, heads short of KV, parked loads in flight, early loads
+    still loading, requests waiting on a shared prefix, requests the
+    connector is not ready for, whole prompts, tier resumes that own their
+    blocks, and aborted or unschedulable requests holding blocks (finished at
+    the tick's start, which frees them). The local probe, the head probe and
+    the DP cost estimate each take exactly what Phase 2 then admits, row for
+    row (`_admission_decision`)."""
     import random
 
-    from atom.model_engine.scheduler import PrefillLimits
-
     rng = random.Random(trial)
-    monkeypatch.setattr(blocked_head_walk, "MAX_S", 1e9)
-    budget = rng.choice([16, 32, 64, 128])
-    max_num_seqs = rng.choice([3, 5, 8, 64])
+    monkeypatch.setattr(blocked_head_walk, "WALK_PAST_MAX_S", 1e9)
+    budget = rng.choice([16, 32, 64, 128, 1024, 8192])
+    max_prompt = rng.choice([100, 2000, 8192])
     sched = Scheduler(
         MockConfig(
-            num_kvcache_blocks=400,
-            max_num_seqs=max_num_seqs,
+            num_kvcache_blocks=rng.choice([400, 2500]),
+            max_num_seqs=rng.choice([3, 5, 8, 64]),
             max_num_batched_tokens=budget,
-            max_model_len=4096,
+            max_model_len=8192,
             enable_chunked_prefill=rng.random() < 0.7,
         )
     )
     _producer(monkeypatch, sched, rng.random() < 0.5)
+    for seed in range(rng.choice([0, 0, 2])):
+        _decode(sched, seed + 1)
     short, loading, sharing, unready = set(), set(), set(), set()
-    for kind in rng.choices("bslepu", weights=[2, 6, 1, 1, 1, 1], k=rng.randint(1, 20)):
+    whole, tier, rejected = set(), set(), set()
+    kinds = rng.choices(
+        "bslepuwtar", [2, 8, 1, 1, 1, 1, 1, 1, 1, 1], k=rng.randint(1, 20)
+    )
+    for kind in kinds:
         if kind in "le":
             seq = _seq(8)
             seq.status = SequenceStatus.WAITING_FOR_REMOTE_KVS
@@ -628,9 +636,26 @@ def test_the_probes_and_the_estimate_take_what_phase_2_admits(monkeypatch, trial
                 sched._early_load.entries[seq.id] = (seq, 0.0)
                 loading.add(seq.id)
             continue
-        seq = _seq(rng.randint(1, 100))
+        seq = _seq(rng.randint(1, max_prompt))
         sched.add(seq)
-        {"b": short, "p": sharing, "u": unready, "s": set()}[kind].add(seq.id)
+        if kind in "tar":
+            # It holds blocks: a tier resume owns them, and an aborted or
+            # unschedulable request still holds those it parked with.
+            if sched.block_manager.can_allocate(seq) < 0:
+                continue
+            assert sched.block_manager.allocate(seq)
+            if kind == "t":
+                seq.offload_loaded = True
+                seq.num_cached_tokens = rng.randrange(0, seq.num_tokens + 1, 4)
+                tier.add(seq.id)
+            elif kind == "a":
+                seq.status = SequenceStatus.ABORTED
+            else:
+                rejected.add(seq.id)
+            continue
+        {"b": short, "p": sharing, "u": unready, "w": whole, "s": set()}[kind].add(
+            seq.id
+        )
     evaluate = sched.block_manager._evaluate
     monkeypatch.setattr(
         sched.block_manager,
@@ -644,24 +669,31 @@ def test_the_probes_and_the_estimate_take_what_phase_2_admits(monkeypatch, trial
         sched.block_manager, "shared_prefix_pending", lambda seq: seq.id in sharing
     )
     monkeypatch.setattr(sched, "_held_at_admission_gate", lambda seq: seq.id in unready)
-    limits = sched._prefill_limits()
-    cost = sched._estimate_prefill_chunk_cost(limits)
-    prefillable, pending, fresh, _ = sched._probe_local_prefill_work(
-        PrefillLimits(limits.tokens)
+    monkeypatch.setattr(sched, "_requires_atomic_prefill", lambda seq: seq.id in whole)
+    monkeypatch.setattr(sched, "_is_offload_prefill_resume", lambda seq: seq.id in tier)
+    unschedulable_reason = sched._unschedulable_reason
+    monkeypatch.setattr(
+        sched,
+        "_unschedulable_reason",
+        lambda seq: "rejected" if seq.id in rejected else unschedulable_reason(seq),
     )
+    sched._finish_rejected_waiting_requests()  # as a tick does before its probes
+    limits = sched._unreserved_prefill_limits  # Phase 2's, with mixed off
+    cost = sched._estimate_prefill_chunk_cost(limits)
+    prefillable, pending, fresh, _ = sched._probe_local_prefill_work(limits)
     head = sched._can_admit_head_prefill(limits)
     waiting = {seq.id for seq in sched.waiting}
     out = sched.schedule()
     rows = []
     if out is not None:
-        batch, _ = out
+        batch, seqs = out
         rows = [
-            int(n)
+            (seqs[req_id].num_cached_tokens, int(n))
             for req_id, n in zip(batch.req_ids, batch.num_scheduled_tokens)
             if req_id in waiting
         ]
-    assert cost == pytest.approx(sum(sched._chunk_cost(0, n) for n in rows))
-    assert (pending, fresh) == (sum(rows), len(rows))
+    assert cost == pytest.approx(sum(sched._chunk_cost(*row) for row in rows))
+    assert (pending, fresh) == (sum(n for _, n in rows), len(rows))
     assert head is prefillable is bool(rows)
 
 
@@ -704,7 +736,7 @@ def test_past_a_walk_no_probe_counts_a_request_the_connector_is_not_ready_for(
     count only the ready request."""
     from atom.model_engine.scheduler import PrefillLimits
 
-    monkeypatch.setattr(blocked_head_walk, "MAX_S", 10.0)
+    monkeypatch.setattr(blocked_head_walk, "WALK_PAST_MAX_S", 10.0)
     sched = Scheduler(MockConfig(num_kvcache_blocks=20, max_num_seqs=64))
     _producer(monkeypatch, sched, True)
     sched.add(_seq(32))  # holds 8 of the 20 blocks
@@ -730,7 +762,7 @@ def test_the_head_probe_finds_nothing_behind_a_blocked_head_but_an_unready_one(
 ):
     """Behind an HBM-short head only a request the connector is not ready for:
     Phase 2 admits nothing, and the head probe says so."""
-    monkeypatch.setattr(blocked_head_walk, "MAX_S", 10.0)
+    monkeypatch.setattr(blocked_head_walk, "WALK_PAST_MAX_S", 10.0)
     sched = Scheduler(MockConfig(num_kvcache_blocks=20, max_num_seqs=64))
     _producer(monkeypatch, sched, True)
     sched.add(_seq(32))  # holds 8 of the 20 blocks
@@ -760,3 +792,72 @@ def test_the_admission_gate_is_the_connectors_answer():
     sched.kv_connector = SimpleNamespace(admission_ready=lambda seq: seq is not held)
     assert sched._held_at_admission_gate(held)
     assert not sched._held_at_admission_gate(_seq(4))
+
+
+@pytest.mark.parametrize("why", ["aborted", "unschedulable"])
+@pytest.mark.parametrize("chunked", [False, True])
+def test_the_probes_see_the_blocks_a_rejected_request_frees(monkeypatch, why, chunked):
+    """A waiting request admission rejects (its client left, or it can no
+    longer be scheduled) while it holds blocks is finished at the tick's
+    start, so the probes size the 4000-token prompt behind it against the
+    freed pool, as Phase 2 admits it."""
+    sched = Scheduler(
+        MockConfig(
+            num_kvcache_blocks=1750,  # 7000 tokens of 4-token blocks
+            max_num_batched_tokens=8192,
+            max_model_len=8192,
+            enable_chunked_prefill=chunked,
+        )
+    )
+    held, prompt = _seq(4000), _seq(4000)
+    sched.add(held)
+    assert sched.block_manager.allocate(held)
+    sched.add(prompt)
+    if why == "aborted":
+        held.status = SequenceStatus.ABORTED
+    else:
+        reason = sched._unschedulable_reason
+        monkeypatch.setattr(
+            sched,
+            "_unschedulable_reason",
+            lambda seq: "too long" if seq is held else reason(seq),
+        )
+    sched._finish_rejected_waiting_requests()
+    limits = sched._unreserved_prefill_limits
+    assert sched._can_admit_head_prefill(limits)
+    assert sched._probe_local_prefill_work(limits)[:3] == (True, 4000, 1)
+    cost = sched._estimate_prefill_chunk_cost(limits)
+    assert cost == sched._chunk_cost(0, 4000)
+    assert _scheduled_ids(sched) == {prompt.id}
+
+
+@pytest.mark.parametrize("tier_resume", [False, True])
+def test_a_whole_prompt_waits_for_a_step_with_room_for_all_of_it(
+    monkeypatch, tier_resume
+):
+    """With chunked prefill, a prompt that prefills whole behind one admitted
+    this step: the budget left (96 of 256) holds an aligned chunk (64) but
+    not its 120 rows, so admission and its probes leave it for the next step
+    whole, a fresh prompt or one resuming after its tier load alike."""
+    sched = Scheduler(
+        MockConfig(
+            num_kvcache_blocks=400,
+            max_num_batched_tokens=256,
+            max_model_len=4096,
+            enable_chunked_prefill=True,
+        )
+    )
+    first, whole = _seq(160), _seq(120)
+    sched.add(first)
+    sched.add(whole)
+    monkeypatch.setattr(sched, "_requires_atomic_prefill", lambda seq: seq is whole)
+    if tier_resume:
+        assert sched.block_manager.allocate(whole)
+        whole.offload_loaded = True
+        monkeypatch.setattr(
+            sched, "_is_offload_prefill_resume", lambda seq: seq is whole
+        )
+    limits = sched._unreserved_prefill_limits
+    assert sched._probe_local_prefill_work(limits)[:3] == (True, 160, 1)
+    assert sched._estimate_prefill_chunk_cost(limits) == sched._chunk_cost(0, 160)
+    assert _scheduled_ids(sched) == {first.id}

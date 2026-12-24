@@ -2240,15 +2240,16 @@ class TestInitialRampFullChunk:
         sched.add(seq_factory(list(range(10, 30))))
         assert self._report(sched, _RampDelayer())["full_chunk"] is False  # 20
 
-    def test_parked_remote_kv_reserves_slots(self, seq_factory):
-        """With 3 of the 4 slots parked for remote-KV loads, admission's probe
-        counts only the first fresh prompt, as admission would admit it."""
+    def test_parked_remote_kv_reserves_no_slot_without_a_connector(self, seq_factory):
+        """With 3 of the 4 slots parked for remote-KV loads, a server with no
+        connector still admits both fresh prompts (only a connector's match
+        parks a load), so admission's probe counts both."""
         sched = self._sched()
         sched.add(seq_factory(list(range(10, 30))))
         sched.add(seq_factory(list(range(30, 50))))
         sched._num_parked_remote_kv = 3
         report = self._report(sched, _RampDelayer())
-        assert report["full_chunk"] is False  # 20 < 32
+        assert report["full_chunk"] is True  # 20 + 20 >= 32
 
     def test_default_dp_scans_the_backlog_once(self, seq_factory):
         sched = self._sched()

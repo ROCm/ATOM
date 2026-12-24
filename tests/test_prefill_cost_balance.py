@@ -360,6 +360,7 @@ def test_costs_ride_the_delayer_reduce_on_a_stateless_gloo_group():
     [
         (35, 31),  # an 8192 budget's 4400 and 4000 tokens, scaled to 64
         (60,),  # one prompt well above the floor
+        (20, 20),  # the second fits the batch, not the target left: it waits
     ],
 )
 def test_a_whole_prompt_above_the_target_still_runs(monkeypatch, seq_factory, prompts):
@@ -386,9 +387,9 @@ def test_a_whole_prompt_resuming_after_its_tier_load_runs_whole(
     monkeypatch, seq_factory, cached
 ):
     """A prompt that prefills whole and resumes after a completed tier load
-    (it holds its blocks) beside an idle peer: the cost target (floor 32 of a
-    64-token budget) is under its 48-60 remaining rows, yet the step's first
-    prefill takes the rest whole, never a shortened part of it."""
+    (it holds its blocks) beside a peer with a small prefill: the cost target
+    (floor 32 of a 64-token budget) is under its 48-60 remaining rows, yet the
+    step's first prefill takes the rest whole, never a shortened part of it."""
     from test_state_checkpoint import _OffloadConnector
 
     sched = _sched(monkeypatch, min_tokens=32, dp_size=2)
