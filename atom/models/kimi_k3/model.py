@@ -105,13 +105,19 @@ _MOE_ROW_SHARD_MIN_TOKENS = 4096
 _MOE_ROW_SHARD_TP_SIZE = 8
 
 
+# The KDA prefill routes (`_kda_route`): row conv, gathered state and head
+# re-run; tile conv and FlashKDA on the state pool; paged, cut at the interior
+# checkpoints (`kda_ckpt_split`).
+KDA_ROUTE_MAIN = "main"
+KDA_ROUTE_PAGED = "paged"
+KDA_ROUTE_SPLIT = "split"
+
+
 def _kda_route(kda_metadata) -> str:
-    """This step's KDA prefill route: "main" (row conv, gathered state, head
-    re-run), "paged" (tile conv, FlashKDA on the state pool) or "split" (paged,
-    cut at the interior checkpoints). Kimi's own builder sets it once a step
-    (`_KimiMLAGDNCommon.finish_prefill`); any other builder's metadata (the
-    plugins') carries none and keeps main's."""
-    return getattr(kda_metadata, "kda_route", "main")
+    """This step's KDA prefill route, one of the `KDA_ROUTE_*` above. Kimi's
+    own builder sets it once a step (`_KimiMLAGDNCommon.finish_prefill`); any
+    other builder's metadata (the plugins') carries none and keeps main's."""
+    return getattr(kda_metadata, "kda_route", KDA_ROUTE_MAIN)
 
 
 @lru_cache(maxsize=32)
@@ -1820,8 +1826,9 @@ class KimiKDAAttention(nn.Module):
         output_final_state=False,
         cu_seqlens_cpu=None,
     ):
-        """The one FlashKDA call. Off main's route (paged and split) the
-        kernels read and write the pool's slots (ROCm/aiter#9375)."""
+        """Every route calls FlashKDA through here (a split step once a block).
+        Off main's route (paged and split) the kernels read and write the
+        pool's slots (ROCm/aiter#9375)."""
         return self._chunk_kimi_delta_attn(
             q=q,
             k=k,
@@ -1941,12 +1948,14 @@ class KimiKDAAttention(nn.Module):
         route,
     ) -> torch.Tensor:
         """An eager prefill's recurrence, each request's final state and the
-        step's checkpoints; returns ``[1, T, heads, head_dim]``. ``route`` is
-        the step's `_kda_route`, read once by `_forward_impl`: "split" and
-        "paged" run on the pool in place (``initial`` None), "main" on the
-        gathered initial states."""
+        step's checkpoints; returns ``(1, num_tokens, num_heads, head_dim)``.
+        ``route`` is the step's `_kda_route`, read once by `_forward_impl`:
+        split and paged run on the pool in place (``initial`` None), main on
+        the gathered initial states."""
+        if route not in (KDA_ROUTE_MAIN, KDA_ROUTE_PAGED, KDA_ROUTE_SPLIT):
+            raise ValueError(f"unknown KDA prefill route {route!r}")
         ckpt = getattr(kda_metadata, "ssm_checkpoints", None)
-        if route == "split":
+        if route == KDA_ROUTE_SPLIT:
             return run_checkpoint_split(
                 self,
                 q,
@@ -1962,7 +1971,7 @@ class KimiKDAAttention(nn.Module):
             )
         state_indices = kda_metadata.non_spec_state_indices_tensor
         query_start_loc = kda_metadata.non_spec_query_start_loc
-        if route == "paged":
+        if route == KDA_ROUTE_PAGED:
             # The kernels wrote the final states into the pool.
             kda_out = self._run_kda_paged(q, k, v, gate, beta, kda_metadata, ssm_state)
             head_states = ssm_state
@@ -1975,7 +1984,7 @@ class KimiKDAAttention(nn.Module):
                 q, k, v, gate, beta, initial, query_start_loc, True
             )
             head_states = last_state
-        if route == "main":
+        if route == KDA_ROUTE_MAIN:
             # last_state already has ssm_state's dtype (fla preserves the
             # initial_state dtype; the gathered initial is allocated as such),
             # so no .to() cast is needed.
@@ -2140,7 +2149,7 @@ class KimiKDAAttention(nn.Module):
 
         if kda_metadata.num_prefills > 0:
             route = _kda_route(kda_metadata)  # read once a layer
-            off_main = route != "main"
+            off_main = route != KDA_ROUTE_MAIN
             q, k, v = self._conv(
                 mixed_qkv, kda_metadata, conv_state, state_indices_in, off_main
             )
@@ -2487,7 +2496,7 @@ class KimiKDAAttention(nn.Module):
         if state_indices_in is None:
             state_indices_in = kda_metadata.non_spec_state_indices_tensor
         route = _kda_route(kda_metadata)
-        off_main = route != "main"
+        off_main = route != KDA_ROUTE_MAIN
         q, k, v = self._conv(
             mixed_qkv, kda_metadata, conv_state, state_indices_in, off_main
         )

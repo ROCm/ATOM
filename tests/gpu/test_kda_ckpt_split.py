@@ -9,7 +9,7 @@ with the tail off)."""
 from types import SimpleNamespace
 
 import torch
-from test_kda_ckpt_split import heads_only, step
+from test_kda_ckpt_split import heads_only, kimi_builder, step
 
 
 def rel(got, want):
@@ -21,7 +21,7 @@ def rel(got, want):
 def test_a_prompt_end_anchor_split_leaves_what_the_heads_leave(monkeypatch):
     """A fresh 300-token row beside a resumed 1025-token row anchored at 1024:
     one two-row FlashKDA block, then the 1-token tail on the token recurrence
-    (the shipped `TAIL_RECURRENT_MAX`)."""
+    (the shipped `TAIL_RECURRENT_MAX_TOKENS`)."""
     # Imported here: both reach AITER's Triton kernels, which probe the GPU's arch.
     import atom.model_ops.attentions.kimi_mla_gdn_attn as builder
     from atom.models.kimi_k3 import model
@@ -54,7 +54,8 @@ def test_a_prompt_end_anchor_split_leaves_what_the_heads_leave(monkeypatch):
     pool0 = torch.randn(8, H, K, K, device=dev) * 0.1
     conv0 = torch.randn(8, 4, D, device=dev, dtype=torch.bfloat16).transpose(-1, -2)
     batch = step(scheduled, cached=cached, slots=slots)
-    plan = SimpleNamespace(
+    plan = kimi_builder(
+        builder._KimiMLAGDNCommon,
         device=dev,
         _midstep_targets=lambda batch, grid: targets,
         _kda_off_main=True,
@@ -89,7 +90,7 @@ def test_a_prompt_end_anchor_split_leaves_what_the_heads_leave(monkeypatch):
         assert (initial is None) == split
         if split:
             blocks = ckpt["kda_split"].blocks
-            assert [(b.start, b.end, b.tail is None) for b in blocks] == [
+            assert [(b.start, b.end, b.tail_state_indices is None) for b in blocks] == [
                 (0, 1324, True),
                 (1324, 1325, False),
             ]

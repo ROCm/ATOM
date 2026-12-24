@@ -24,9 +24,9 @@ The blocks give the head path's bits when no call is segmented, every cut is on
 FlashKDA's chunk grid and the pass-C route is the same for both; elsewhere the
 segments a cut moves change the rounding (same order of error against fp32).
 
-A block of at most `TAIL_RECURRENT_MAX` tokens per row whose rows all resume a
-state -- typically the tail after a prompt-end anchor -- runs on the fp32
-token recurrence KDA decode uses instead of FlashKDA.
+A block of at most `TAIL_RECURRENT_MAX_TOKENS` tokens per row whose rows all
+resume a state -- typically the tail after a prompt-end anchor -- runs on the
+fp32 token recurrence KDA decode uses instead of FlashKDA.
 """
 
 from __future__ import annotations
@@ -47,23 +47,23 @@ from atom.model_ops.fla_ops.state_checkpoint import write_state_checkpoints
 #: the recurrence is the faster up to about 8 tokens, and 6 keeps a margin
 #: below that. Its fp32 state is also closer to an fp32 reference (tail-block
 #: error 4.40e-3 -> 3.36e-3 at 8193 tokens).
-TAIL_RECURRENT_MAX = 6
+TAIL_RECURRENT_MAX_TOKENS = 6
 #: Keys of the int32 lists `plan_checkpoint_split` adds to the step's transfer.
 _LISTS = (
     "split_slots",
-    "split_init",
+    "split_has_initial_state",
     "split_cu",
     "split_ck_rows",
     "split_ck_slots",
     "split_ck_offs",
-    "split_ck_ends",
+    "split_ck_is_end",
     "split_ck_runtime",
 )
 
 
 class SplitBlock:
-    """One recurrence call, FlashKDA or (``tail``) the token recurrence: tokens
-    ``[start, end)`` of the step."""
+    """One recurrence call, FlashKDA or (``tail_state_indices``) the token
+    recurrence: tokens ``[start, end)`` of the step."""
 
     def __init__(
         self,
@@ -74,12 +74,12 @@ class SplitBlock:
         state_indices,
         has_initial_state,
         checkpoints,
-        tail=None,
+        tail_state_indices=None,
     ):
         self.start, self.end = start, end
-        #: ``[2, rows, TAIL_RECURRENT_MAX]`` read/write state slots when the
-        #: block runs on the token recurrence, else None.
-        self.tail = tail
+        #: ``(2, num_rows, TAIL_RECURRENT_MAX_TOKENS)`` read/write state slots
+        #: when the block runs on the token recurrence, else None.
+        self.tail_state_indices = tail_state_indices
         self.cu_seqlens = cu_seqlens
         #: ``cu_seqlens`` on the host, for FlashKDA to plan from.
         self.cu_seqlens_cpu = cu_seqlens_cpu
@@ -100,10 +100,10 @@ class _HostBlock(NamedTuple):
     end: int
     #: Each row's ``(start, end)`` within the block.
     bounds: tuple[tuple[int, int], ...]
-    targets: int
-    #: The tail table's width (`TAIL_RECURRENT_MAX`) when the block runs on the
-    #: token recurrence, else 0.
-    tail: int = 0
+    num_targets: int
+    #: The tail table's width (`TAIL_RECURRENT_MAX_TOKENS`) when the block runs
+    #: on the token recurrence, else 0.
+    tail_width: int = 0
 
 
 class CheckpointSplitPlan:
@@ -114,17 +114,19 @@ class CheckpointSplitPlan:
         self.blocks, self.values = blocks, values
 
     def bind(self, tensors: dict[str, torch.Tensor]) -> CheckpointSplit:
-        init = tensors["split_init"] != 0
+        has_initial_state = tensors["split_has_initial_state"] != 0
         ck = [tensors[name] for name in _LISTS[3:]]
         blocks, row, target, tail_at = [], 0, 0, 0
         for b in self.blocks:
-            tail = None
-            if b.tail:
-                n = 2 * len(b.bounds) * b.tail
-                tail = tensors["split_tail"][tail_at : tail_at + n].view(2, -1, b.tail)
+            tail_state_indices = None
+            if b.tail_width:
+                n = 2 * len(b.bounds) * b.tail_width
+                tail_state_indices = tensors["split_tail"][tail_at : tail_at + n].view(
+                    2, -1, b.tail_width
+                )
                 tail_at += n
             rows = slice(row, row + len(b.bounds))
-            targets = slice(target, target + b.targets)
+            targets = slice(target, target + b.num_targets)
             cu_seqlens = tensors["split_cu"][row + len(blocks) :][: len(b.bounds) + 1]
             cu_seqlens_cpu = torch.tensor(
                 [0, *(e for _, e in b.bounds)], dtype=torch.int32
@@ -136,13 +138,15 @@ class CheckpointSplitPlan:
                     cu_seqlens=cu_seqlens,
                     cu_seqlens_cpu=cu_seqlens_cpu,
                     state_indices=tensors["split_slots"][rows],
-                    has_initial_state=init[rows],
-                    checkpoints=(tuple(t[targets] for t in ck) if b.targets else None),
-                    tail=tail,
+                    has_initial_state=has_initial_state[rows],
+                    checkpoints=(
+                        tuple(t[targets] for t in ck) if b.num_targets else None
+                    ),
+                    tail_state_indices=tail_state_indices,
                 )
             )
             row += len(b.bounds)
-            target += b.targets
+            target += b.num_targets
         return CheckpointSplit(blocks)
 
 
@@ -181,22 +185,24 @@ def plan_checkpoint_split(targets, batch) -> CheckpointSplitPlan | None:
         resumes = [int(cached[r] > 0 or lo > starts[r]) for r in rows]
         for r, resume in zip(rows, resumes):
             values["split_slots"].append(slots[r])
-            values["split_init"].append(resume)
+            values["split_has_initial_state"].append(resume)
         longest = max(e - s for s, e in bounds)
         # One width for every tail block: the recurrence's index stride is a
         # compile-time constant, so a width per tail length would compile a
         # kernel per length mid-serving. Each row's length comes from cu_seqlens.
-        tail = (
-            TAIL_RECURRENT_MAX if all(resumes) and longest <= TAIL_RECURRENT_MAX else 0
+        tail_width = (
+            TAIL_RECURRENT_MAX_TOKENS
+            if all(resumes) and longest <= TAIL_RECURRENT_MAX_TOKENS
+            else 0
         )
-        if tail:
+        if tail_width:
             # The recurrence reads column 0's slot and writes column t's after
             # token t; -1 skips the write (and pads past the row's length).
             idx = values.setdefault("split_tail", [])
             for r in rows:
-                idx += [slots[r]] * tail
+                idx += [slots[r]] * tail_width
             for r, (s, e) in zip(rows, bounds):
-                idx += [-1] * (e - s - 1) + [slots[r]] + [-1] * (tail - (e - s))
+                idx += [-1] * (e - s - 1) + [slots[r]] + [-1] * (tail_width - (e - s))
         if hi == starts[-1]:
             here = [t for t in targets if t[3]]
         else:
@@ -205,9 +211,9 @@ def plan_checkpoint_split(targets, batch) -> CheckpointSplitPlan | None:
             values["split_ck_rows"].append(row)
             values["split_ck_slots"].append(dst)
             values["split_ck_offs"].append(off)
-            values["split_ck_ends"].append(1)
+            values["split_ck_is_end"].append(1)
             values["split_ck_runtime"].append(runtime)
-        blocks.append(_HostBlock(lo, hi, bounds, len(here), tail))
+        blocks.append(_HostBlock(lo, hi, bounds, len(here), tail_width))
     return CheckpointSplitPlan(blocks, values)
 
 
@@ -225,7 +231,8 @@ def run_checkpoint_split(
     split: CheckpointSplit,
 ) -> torch.Tensor:
     """A split step's recurrence, final states and checkpoints, in place of
-    the eager prefill's head re-run; returns ``[1, T, heads, head_dim]``.
+    the eager prefill's head re-run; returns ``(1, num_tokens, num_heads,
+    head_dim)``.
 
     A block's checkpoints are written before the next block runs: that block
     moves the same runtime slots past them.
@@ -234,33 +241,33 @@ def run_checkpoint_split(
     beta = beta.float()  # once for every block
     query_start_loc = kda_metadata.non_spec_query_start_loc
     for block in split.blocks:
-        rows = slice(block.start, block.end)
-        if block.tail is not None:
+        tokens = slice(block.start, block.end)
+        if block.tail_state_indices is not None:
             fused_sigmoid_gating_delta_rule_update(
                 A_log=layer.A_log,
-                a=gate[:, rows],
-                b=beta[:, rows],
+                a=gate[:, tokens],
+                b=beta[:, tokens],
                 dt_bias=layer.dt_bias,
-                q=q[:, rows],
-                k=k[:, rows],
-                v=v[:, rows],
-                o=out[0, rows],
+                q=q[:, tokens],
+                k=k[:, tokens],
+                v=v[:, tokens],
+                o=out[0, tokens],
                 initial_state=ssm_state,
                 inplace_final_state=True,
                 cu_seqlens=block.cu_seqlens,
-                ssm_state_indices=block.tail[1],
-                ssm_state_indices_in=block.tail[0],
+                ssm_state_indices=block.tail_state_indices[1],
+                ssm_state_indices_in=block.tail_state_indices[0],
                 use_qk_l2norm_in_kernel=True,
                 is_kda=True,
                 lower_bound=layer._kda_gate_lower_bound,
             )
         else:
             layer._chunk_kda(
-                *(x[:, rows] for x in (q, k, v, gate, beta)),
+                *(x[:, tokens] for x in (q, k, v, gate, beta)),
                 output_final_state=False,
                 cu_seqlens=block.cu_seqlens,
                 cu_seqlens_cpu=block.cu_seqlens_cpu,
-                out=out[:, rows],
+                out=out[:, tokens],
                 state_cache=ssm_state,
                 state_indices=block.state_indices,
                 has_initial_state=block.has_initial_state,

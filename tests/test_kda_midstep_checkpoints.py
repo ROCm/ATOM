@@ -18,6 +18,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from aiter_stub import atom_without_aiter
+from test_kda_ckpt_split import kimi_builder
 from test_state_checkpoint import (
     BLOCK,
     PAGED_COPY_SPEC,
@@ -279,7 +280,8 @@ def test_the_builder_hands_the_forward_its_rows(k3_modules, heads):
 def test_checkpoint_metadata_transfers_only_small_descriptors(
     tokens, monkeypatch, k3_modules, heads
 ):
-    builder = SimpleNamespace(
+    builder = kimi_builder(
+        k3_modules.builder._KimiMLAGDNCommon,
         device="cpu",
         _midstep_targets=lambda batch, grid: [(0, 2, tokens - 512, 0, 0)],
         _kda_off_main=False,
@@ -741,18 +743,19 @@ def test_only_kimi_k31_on_an_fp32_pool_leaves_mains_path(
     layer class, keep main's prefill: the builder never routes their steps to
     the tile conv or the paged state. Neither does a pipeline stage (the P/D
     prefill runs PP8 x TP1), where the new routes were never measured."""
-    builder = SimpleNamespace(
+    K3 = k3_modules.builder._KimiMLAGDNCommon
+    builder = kimi_builder(
+        K3,
         model_runner=SimpleNamespace(
             hf_text_config=SimpleNamespace(model_type=model_type),
             has_mla_indexer=sparse,
             config=SimpleNamespace(pipeline_parallel_size=pp),
         ),
         _state_dtypes=lambda: (torch.bfloat16, ssm_dtype),
+        _has_state_fork=False,
     )
-    K3 = k3_modules.builder._KimiMLAGDNCommon
-    assert K3._kda_off_main.func(builder) is off
+    assert builder._kda_off_main is off
     meta = SimpleNamespace(has_state_fork=False, ssm_checkpoints=None)
-    builder._kda_off_main = off
     assert K3._kda_route(builder, meta) == ("paged" if off else "main")
 
 
