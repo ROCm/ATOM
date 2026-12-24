@@ -221,15 +221,13 @@ def test_the_server_dies_with_a_killed_engine(fake_bin, tmp_path):
         engine.wait()
         assert _wait_dead(server_pid), "owned server outlived its killed engine"
         # the port is free again: the next engine can own a fresh server
+        from atom.kv_transfer.offload.mp.owned_server import _listener_inodes
+
         end = time.monotonic() + 10
-        while time.monotonic() < end:
-            try:
-                socket.create_connection(("127.0.0.1", port), timeout=0.5).close()
-                time.sleep(0.1)
-            except OSError:
-                break
-        else:
-            pytest.fail("port still listening after the engine died")
+        while _listener_inodes(port):
+            if time.monotonic() > end:
+                pytest.fail("port still listening after the engine died")
+            time.sleep(0.1)
     finally:
         if engine.poll() is None:
             engine.kill()
@@ -250,19 +248,24 @@ def _start_in_thread(cfg):
     return t, box
 
 
-def _wait_reserved(port, timeout=10.0):
-    """Until some engine holds the port's reservation (its abstract socket)."""
+def _wait_starting(port, box, timeout=10.0):
+    """Until the engine on the thread has reserved the port and its (slow)
+    server child exists: it is past its pre-start checks and not listening."""
     end = time.monotonic() + timeout
     while time.monotonic() < end:
-        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        try:
-            probe.bind(f"\0atom-lmcache-owned-server:127.0.0.1:{port}")
-        except OSError:
-            return
-        finally:
-            probe.close()
+        assert "error" not in box, box["error"]
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                with open(f"/proc/{pid}/cmdline", "rb") as f:
+                    argv = f.read().split(b"\0")
+            except OSError:
+                continue
+            if b"--slow" in argv and str(port).encode() in argv and b"server" in argv:
+                return
         time.sleep(0.02)
-    pytest.fail("no engine reserved the port")
+    pytest.fail(f"no server child started on port {port}: {box}")
 
 
 def test_two_engines_on_one_port_the_second_fails(fake_bin):
@@ -271,7 +274,7 @@ def test_two_engines_on_one_port_the_second_fails(fake_bin):
     The second must fail, not later adopt the first one's server."""
     port = _free_port()
     first, box = _start_in_thread(_cfg(fake_bin, port, ["--slow"]))
-    _wait_reserved(port)
+    _wait_starting(port, box)
     with pytest.raises(RuntimeError, match="reserved by another engine"):
         start_owned_server(_cfg(fake_bin, port, True))
     first.join(30)
@@ -292,7 +295,7 @@ def test_a_foreign_listener_mid_startup_fails_closed(fake_bin):
     not left behind."""
     port = _free_port()
     starting, box = _start_in_thread(_cfg(fake_bin, port, ["--slow"]))
-    _wait_reserved(port)
+    _wait_starting(port, box)
     with socket.socket() as squatter:
         squatter.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         squatter.bind(("127.0.0.1", port))

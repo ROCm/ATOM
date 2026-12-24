@@ -206,11 +206,11 @@ def _listener_owner(port: int, pid: int) -> bool | None:
 
 
 def _listening(host: str, port: int) -> bool:
-    try:
-        with socket.create_connection((host, port), timeout=1.0):
-            return True
-    except OSError:
-        return False
+    """Whether anything LISTENs on ``port``, read from the kernel's socket
+    tables. Not a connect probe: connecting to a free port in the ephemeral
+    range can pick that same port as its source and connect to itself, which
+    reads as a listener that does not exist."""
+    return bool(_listener_inodes(port))
 
 
 def _die_with(parent: int):
