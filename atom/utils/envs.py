@@ -1214,6 +1214,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # drafter declares the write collective-free and no KV connector fences the
     # forward's writes (`after_forward`). Default off for A/B.
     "ATOM_DSPARK_CTX_KV_OVERLAP": lambda: _flag_env("ATOM_DSPARK_CTX_KV_OVERLAP"),
+    # With ATOM_DSPARK_CTX_KV_OVERLAP, on a decode step of the MiniMax-M3.1
+    # draft: the block pass waits for that context K/V write itself, a launch in
+    # front of its first K/V write (`StreamGate`, bounded), so its metadata,
+    # embedding and first projection run while the write still does. Without it
+    # the forward's stream waits ahead of the pass. The same kernels, and the
+    # same order of the two K/V writes, so the same bytes. Default off for A/B.
+    "ATOM_DSPARK_LATE_CTX_KV_JOIN": lambda: _flag_env("ATOM_DSPARK_LATE_CTX_KV_JOIN"),
     # MiniMax-M3.1 DSpark draft layers as two launches each around the production
     # paged attention (C4 round 1, `atom/model_ops/dspark_draft_mono.py`): qkv +
     # q/k norm + RoPE + K/V cache write, then gate_up + SwiGLU-OAI + down + the
@@ -1316,6 +1323,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Diagnostic: each eager local-AQ call also runs production's local top-k
     # on the same inputs and logs how the two selections differ. Default off.
     "ATOM_M3_AQ_LOCAL_CHECK": lambda: _flag_env("ATOM_M3_AQ_LOCAL_CHECK"),
+    # MiniMax-M3 gfx1250 decode graphs of 1-16 requests under indexer CP: one launch of
+    # an extension runs the QKV chain and this rank's index scores
+    # (minimax_m3/indexer_cp_qkv_score.py; `minimax_m3.gfx1250.qkv_score`). Same
+    # bytes. Needs ATOM_M3_FUSED_QKV_CHAIN and ATOM_M3_CP_SCORE_FLYDSL. Default off.
+    "ATOM_M3_QKV_SCORE": lambda: _flag_env("ATOM_M3_QKV_SCORE"),
     # MiniMax-M3 gfx1250: the fused router GEMM + top-k (aiter
     # `flydsl_moe_router_topk`) from an extension (`ext_kernels` name
     # `minimax_m3.gfx1250.moe_router`, e.g. m31f_mi455's LDS-staged router for
@@ -1373,6 +1385,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # request, top-16), us a launch at 1/2/3/4 requests: 8: 4.4/4.3/4.6/5.2,
     # 4: 3.7/4.0/4.1/4.2. Placement only: the same bytes.
     "ATOM_M3_PA_XCD_ROWS": lambda: _int_env("ATOM_M3_PA_XCD_ROWS", 0),
+    # The same launch, by itself or behind the candidate exchange
+    # (ATOM_M3_CP_PA_EXCHANGE): every XCD takes the same number of decode rows where
+    # that takes two or more off the fullest one (`sparse_attn_nvfp4._even_rows`; 8
+    # rows a request on 8 XCDs: 1-6 and 9-12 requests). Placement only: the same
+    # bytes. ATOM_M3_PA_XCD_ROWS overrides it. Off by default.
+    "ATOM_M3_PA_EVEN_XCDS": lambda: _flag_env("ATOM_M3_PA_EVEN_XCDS"),
     # MiniMax-M3 NVFP4 sparse prefill on gfx1250: aiter's K/V-reuse kernel
     # (`pa_sparse_prefill_nvfp4`: a CTA walks the union of the selected pages of
     # ATOM_M3_SPARSE_PREFILL_REUSE_TQ consecutive tokens) instead of the
@@ -2013,6 +2031,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DSPARK_JOINED_TAPS": lambda: (
         os.getenv("ATOM_DSPARK_JOINED_TAPS", "0").lower() in ("1", "true")
     ),
+    # A DSpark decode graph's hidden states and target taps read where its
+    # forward wrote them, held with the recording (`ModelRunner._graph_outputs`,
+    # `keep_taps`), instead of copied into the capture buffers: a target whose
+    # all-reduces write the taps (MiniMax-M3 at up to 128 rows), whose decode
+    # graphs then record the eager forward. The same bytes; about 74 KB a row
+    # of every recorded size at 6144 columns. Default off for A/B.
+    "ATOM_DSPARK_TAPS_BY_REF": lambda: _flag_env("ATOM_DSPARK_TAPS_BY_REF"),
+    # The taps of separate buffers joined for the FC (`DSparkDraft.concat_taps`)
+    # by `join_columns` (one launch, a workgroup a row and 4 KB tile) instead of
+    # torch.cat. The same bytes; taps it does not take keep torch.cat. Default
+    # off for A/B.
+    "ATOM_DSPARK_TAP_JOIN_LAUNCH": lambda: _flag_env("ATOM_DSPARK_TAP_JOIN_LAUNCH"),
     # The DEP8 vocab shard (25008 x 6144) of the all2all DP-sharded LM head:
     # the top row count `lm_head_wide` serves it at (its range 64..192 by
     # default); above it, and at 0 throughout, `tgemm.mm` serves the shard,

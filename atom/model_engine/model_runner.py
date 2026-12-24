@@ -189,6 +189,7 @@ from atom.utils.gc_utils import freeze_gc_heap
 from atom.utils.h2d import PublicationOwner, PublicationRegistry, h2d_producer
 from atom.utils.host_wait import wait_event
 from atom.utils.region_graph import ReqGraph, TokenGraph
+from atom.utils.residual_taps import keep_taps
 from atom.utils.selector import attn_family, get_attn_backend, has_mla_indexer
 from atom.utils.sp_wrapper import SPModelWrapper
 from atom.utils.tbo import (
@@ -1164,6 +1165,10 @@ class ModelRunner:
     # requests, ATOM_M3_INDEXER_CP_AGREE_CHECK), set by `capture_cudagraph`
     # once it recorded the local decode graphs; None keeps CP on every step.
     _index_local_gate: tuple[int, int, bool] | None = None
+    # Whether a decode graph's hidden states and the drafter's taps are read
+    # where its forward wrote them (ATOM_DSPARK_TAPS_BY_REF), set by
+    # `capture_cudagraph` for the graphs it records.
+    _graphs_hold_outputs = False
 
     def __init__(self, rank: int, config: Config):
         # This process was spawned: it loads the extensions (ATOM_EXTENSIONS) itself.
@@ -3979,6 +3984,9 @@ class ModelRunner:
         `run_lm_head`); None on a PP stage that sends them on, or a step the
         model ran whole (`_served`)."""
         self._served = None  # set below when the model serves the whole step
+        if self._graphs_hold_outputs:
+            # the last step's graph's; this step's come with its replay
+            self.drafter.take_step_taps(None)
         forward_context = get_forward_context()
         context = forward_context.context
         bs = context.scheduled_bs
@@ -4250,18 +4258,41 @@ class ModelRunner:
                     if self._served is not None:
                         return None
 
-                self.req_graph.replay(
-                    key=request_bucket(
-                        running_bs, forward_context.attn_metadata.max_seqlen_q
-                    ),
-                    # the indexer-CP gate's local recording (`_gate_index_local`)
-                    phase=INDEX_LOCAL_PHASE if forward_mode.index_local else None,
+                key = request_bucket(
+                    running_bs, forward_context.attn_metadata.max_seqlen_q
                 )
-                # Drafter aux buffers (if any) refresh on replay: their in-place
-                # copy ops were captured into the graph.
-                hidden_states = self.forward_vars["outputs"][:running_tokens]
+                # the indexer-CP gate's local recording (`_gate_index_local`)
+                phase = INDEX_LOCAL_PHASE if forward_mode.index_local else None
+                self.req_graph.replay(key=key, phase=phase)
+                hidden_states = self._graph_outputs(key, phase, running_tokens)
 
         return hidden_states
+
+    def _record_decode_graph(self, forward, key, phase, rows: int) -> None:
+        """Record a decode bucket's ``forward`` of ``rows`` rows. It writes its
+        hidden states into ``forward_vars["outputs"]`` (`forward_into`), or
+        (`_graphs_hold_outputs`) returns them, and the graph holds them and the
+        drafter's taps where the forward writes them; a tap no all-reduce of its
+        writes is copied into the drafter's capture buffer as ever."""
+        if not self._graphs_hold_outputs:
+            self.req_graph.record(forward, key=key, phase=phase)
+            return
+        with keep_taps(rows) as kept:
+            hidden_states = self.req_graph.record(forward, key=key, phase=phase)
+        taps = self.drafter.kept_taps(kept)
+        self.req_graph.hold(key, (hidden_states, taps), phase)
+        self._taps_held.append((len(kept), len(taps)))
+
+    def _graph_outputs(self, key, phase, rows: int) -> torch.Tensor:
+        """The first ``rows`` hidden states of the decode graph just replayed.
+        The drafter's taps come with them: its capture buffers refresh on the
+        replay (their in-place copies are in the graph), or it takes those the
+        graph holds (`_record_decode_graph`)."""
+        if not self._graphs_hold_outputs:
+            return self.forward_vars["outputs"][:rows]
+        hidden_states, taps = self.req_graph.held(key, phase)
+        self.drafter.take_step_taps(taps)
+        return hidden_states[:rows]
 
     def _bind_verify_head(self) -> None:
         """The verify head (`VerifyHead`): the installed model's own
@@ -5010,8 +5041,10 @@ class ModelRunner:
     def _compute_draft_kv(self, drafter, hidden_states, batch) -> None:
         """`drafter.compute_draft_kv` after the target forward: on the forward's
         stream, or forked onto `_draft_kv_overlap_stream`'s behind the forward
-        and left pending for `_join_draft_kv`. The same calls either way, so
-        the same kernels on the same inputs: the same bytes."""
+        and left pending for `_join_draft_kv`; where the draft pass waits for the
+        write itself (`DSparkProposer.late_context_gate`), posted to its gate and
+        left for `_settle_late_draft_kv`. The same calls either way, so the same
+        kernels on the same inputs: the same bytes."""
         positions = get_forward_context().context.positions
         side = self._draft_kv_overlap_stream(drafter)
         if side is None:
@@ -5027,13 +5060,20 @@ class ModelRunner:
                 t.record_stream(side)
         if envs.ATOM_DSPARK_CTX_FC_FIRST:
             drafter.model.ctx_fc_stream = main
+        late_gate = getattr(drafter, "late_context_gate", None)
+        gate = late_gate() if late_gate is not None else None
         with torch.cuda.stream(side):
             drafter.compute_draft_kv(positions, hidden_states, batch.next_token_ids)
+            if gate is not None:
+                gate.post()
         if envs.ATOM_DSPARK_CTX_FC_FIRST:
             drafter.model.ctx_fc_stream = None
         done = torch.cuda.Event()
         done.record(side)
-        self._draft_kv_pending = (main, done)
+        if gate is None:
+            self._draft_kv_pending = (main, done)
+        else:
+            self._draft_kv_late = (main, done, gate)
 
     def _join_draft_kv(self) -> None:
         """The forward's stream waits for a forked draft context K/V write
@@ -5047,6 +5087,19 @@ class ModelRunner:
         self._draft_kv_pending = None
         main, done = pending
         main.wait_event(done)
+
+    def _settle_late_draft_kv(self) -> None:
+        """A forked draft context K/V write that `_compute_draft_kv` left to the
+        draft pass: before the step's staging slot is marked done, the forward's
+        stream is behind it -- through that pass, or, where no pass waited for
+        it, by `_join_draft_kv`'s event."""
+        late = getattr(self, "_draft_kv_late", None)
+        if late is None:
+            return
+        self._draft_kv_late = None
+        main, done, gate = late
+        if gate.awaited != gate.issued:
+            main.wait_event(done)
 
     @_hands_back_dp_vote
     @_profile_runner_stage
@@ -5146,6 +5199,7 @@ class ModelRunner:
             reset_forward_context()
             # The draft K/V write read this slot's positions and slots too.
             self._join_draft_kv()
+            self._settle_late_draft_kv()
             # Mark this slot's GPU work (attention consumed its metadata) done.
             self._record_forward_vars_event()
             self._record_kv_cache_ready(batch)
@@ -5187,6 +5241,7 @@ class ModelRunner:
             self.tokenID_processor._early_taken = None
         reset_forward_context()
         self._join_draft_kv()
+        self._settle_late_draft_kv()
         self._record_forward_vars_event()
         self._record_kv_cache_ready(batch)
         if early_published:
@@ -5933,6 +5988,12 @@ class ModelRunner:
         if index_local_sizes:
             capture_passes += [(True, q, index_local_sizes) for q in q_buckets]
         index_local_start = None
+        self._graphs_hold_outputs = self._holds_graph_outputs(tr_hybrid)
+        if self._graphs_hold_outputs:
+            # the last step's may be a graph's that a sleep has released
+            self.drafter.take_step_taps(None)
+        # a decode graph's taps: held in place, and all (`_record_decode_graph`)
+        self._taps_held: list[tuple[int, int]] = []
 
         self.h2d_owner.begin()
         self.attn_metadata_builder.blank_cache_write_targets()
@@ -6026,12 +6087,20 @@ class ModelRunner:
                         if self.use_mrope
                         else positions[:running_tokens]
                     )
-                    forward_into(
-                        self.model,
-                        outputs[:running_tokens],
-                        input_ids[:running_tokens],
-                        model_positions,
-                    )
+                    if self._graphs_hold_outputs:
+                        # the forward the recording runs: with the taps kept
+                        # (`_record_decode_graph`) not the compiled one
+                        with keep_taps(running_tokens):
+                            outputs[:running_tokens] = self.model(
+                                input_ids[:running_tokens], model_positions
+                            )
+                    else:
+                        forward_into(
+                            self.model,
+                            outputs[:running_tokens],
+                            input_ids[:running_tokens],
+                            model_positions,
+                        )
                     if self.verify_head is not None:
                         # the head a step runs after this forward, warmed
                         # with it: its kernels compile here, not mid-serving
@@ -6074,11 +6143,15 @@ class ModelRunner:
                         def full_forward(n=running_tokens, pos=model_positions):
                             forward_into(self.model, outputs[:n], input_ids[:n], pos)
 
+                        def held_forward(n=running_tokens, pos=model_positions):
+                            return self.model(input_ids[:n], pos)
+
                         self.h2d_owner.check_sealed()
-                        self.req_graph.record(
-                            full_forward,
-                            key=request_bucket(bs, max_q_len),
-                            phase=INDEX_LOCAL_PHASE if index_local else None,
+                        self._record_decode_graph(
+                            held_forward if self._graphs_hold_outputs else full_forward,
+                            request_bucket(bs, max_q_len),
+                            INDEX_LOCAL_PHASE if index_local else None,
+                            running_tokens,
                         )
                     torch.cuda.synchronize()
                     # After the sync: the warmup forward's kernels must have
@@ -6137,6 +6210,14 @@ class ModelRunner:
             self._record_prefill_graphs()
         self.capture_sizes.sort()
         self.capture_sizes_np = np.asarray(self.capture_sizes, dtype=np.int32)
+        if self._taps_held:
+            held, taps = map(sum, zip(*self._taps_held))
+            logger.info(
+                "ATOM_DSPARK_TAPS_BY_REF armed: %d decode graphs keep their hidden "
+                "states and %s where the forward writes them",
+                len(self._taps_held),
+                "every tap" if held == taps else f"{held} of {taps} taps",
+            )
 
         if tr_hybrid and self.rank == 0:
             logger.info(
@@ -6206,6 +6287,28 @@ class ModelRunner:
             )
 
         return time.time() - start_time, self.capture_sizes, _pool_bytes
+
+    def _holds_graph_outputs(self, tr_hybrid: bool) -> bool:
+        """Whether the decode graphs about to be recorded keep their hidden
+        states and the drafter's taps where the forward writes them
+        (`_record_decode_graph`): ATOM_DSPARK_TAPS_BY_REF, for a drafter whose
+        taps the target's all-reduces write (`Drafter.target_writes_taps`), on
+        one PP stage, with request graphs (a token graph's recording is not one
+        step's)."""
+        if not envs.ATOM_DSPARK_TAPS_BY_REF:
+            return False
+        if tr_hybrid:
+            why = "token graphs record the decode steps"
+        elif not getattr(getattr(self, "drafter", None), "target_writes_taps", False):
+            why = "no drafter's taps are an all-reduce's output of the target"
+        elif get_pp_group().world_size > 1:
+            why = "a PP stage's drafter takes taps of other stages"
+        elif envs.ATOM_M3_LAST_AR:
+            why = "ATOM_M3_LAST_AR has the last all-reduce write the output buffer"
+        else:
+            return True
+        logger.info("ATOM_DSPARK_TAPS_BY_REF declined: %s", why)
+        return False
 
     def _record_prefill_graphs(self) -> None:
         """Record what a prefill replays: the model's token graphs, then the
@@ -6421,7 +6524,7 @@ class ModelRunner:
             replay = partial(self.req_graph.replay, key=key)
             B = bs * max_q_len
             # the rows the recorded forward writes (`capture_cudagraph`)
-            hidden = self.forward_vars["outputs"][:B]
+            hidden = self._graph_outputs(key, None, B)
             # Every row of the recording is real here: time the whole of it,
             # staged as the capture staged it (`batch_info` the real token
             # count routing reads), under the decode context the head reads.

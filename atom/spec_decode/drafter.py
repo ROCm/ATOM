@@ -4,7 +4,7 @@
 import abc
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -30,6 +30,7 @@ from atom.utils.forward_context import (
     set_forward_context,
 )
 from atom.utils.h2d import h2d_producer
+from atom.utils.residual_taps import KeptTaps
 
 if TYPE_CHECKING:
     from atom.spec_decode.dspark_lossless import DSparkLossless
@@ -100,10 +101,62 @@ def aux_capture_buffers(
     ]
 
 
+def _log_joined_taps(buffers: list[torch.Tensor]) -> None:
+    """With ``ATOM_DSPARK_JOINED_TAPS`` set: whether `aux_capture_buffers` made
+    one buffer of the taps (what `DSparkDraft.concat_taps` reads without a
+    copy), and if not, why."""
+    from atom.utils import envs
+
+    if not envs.ATOM_DSPARK_JOINED_TAPS:
+        return
+    from atom.models.dspark_draft import joined_columns
+
+    taps, (rows, hidden) = len(buffers), buffers[-1].shape
+    if taps > 1 and joined_columns(buffers) is not None:
+        logger.info(
+            f"ATOM_DSPARK_JOINED_TAPS armed: {taps} of {taps} taps in one "
+            f"[{rows}, {taps * hidden}] buffer, no concat before the projection"
+        )
+        return
+    if get_pcp_world_size() > 1:
+        why = "context parallelism gathers each tap's rows on their own"
+    elif taps == 1:
+        why = "nothing to join"
+    else:
+        absent = sum(buf.shape[0] == 0 for buf in buffers)
+        why = f"{absent} of them on an earlier PP stage"
+    logger.info(f"ATOM_DSPARK_JOINED_TAPS declined: 0 of {taps} taps joined, {why}")
+
+
+def _log_tap_join_launch(buffers: list[torch.Tensor]) -> None:
+    """With ``ATOM_DSPARK_TAP_JOIN_LAUNCH`` set: whether `join_columns` takes the
+    taps these buffers hold (`DSparkDraft.concat_taps`), and if not, why."""
+    from atom.utils import envs
+
+    if not envs.ATOM_DSPARK_TAP_JOIN_LAUNCH:
+        return
+    from atom.model_ops.join_columns import join_columns_refusal
+    from atom.models.dspark_draft import joined_columns
+
+    taps, hidden = len(buffers), buffers[-1].shape[-1]
+    if joined_columns(buffers) is not None:
+        why = "the taps already share one buffer's rows"
+    else:
+        why = join_columns_refusal(buffers)
+    if why is None:
+        logger.info(
+            f"ATOM_DSPARK_TAP_JOIN_LAUNCH armed: {taps} taps of {hidden} columns "
+            "joined in one launch before the projection"
+        )
+    else:
+        logger.info(f"ATOM_DSPARK_TAP_JOIN_LAUNCH declined: torch.cat, {why}")
+
+
 def aux_blocks(drafter: "Drafter") -> list[torch.Tensor]:
-    """The drafter's capture buffers, the leading ones replaced by the block
-    relayed from earlier PP stages (`take_relayed_aux`), if any."""
-    blocks = drafter._aux_buffers
+    """The drafter's capture buffers, or the taps this step's graph left in
+    tensors of its own (`take_step_taps`), the leading ones replaced by the
+    block relayed from earlier PP stages (`take_relayed_aux`), if any."""
+    blocks = getattr(drafter, "_step_taps", None) or drafter._aux_buffers
     if drafter._relayed_aux is not None:
         relayed = drafter._relayed_aux.shape[-1] // blocks[0].shape[-1]
         blocks = [drafter._relayed_aux, *blocks[relayed:]]
@@ -316,6 +369,12 @@ class Drafter(abc.ABC):
 
     # The leading taps' rows relayed from earlier PP stages, as one block.
     _relayed_aux: torch.Tensor | None = None
+    # This step's taps where its graph wrote them (`take_step_taps`), None: in
+    # the capture buffers.
+    _step_taps: Sequence[torch.Tensor] | None = None
+    # Whether the target took the capture buffers (`set_aux_hidden_state_rows`):
+    # an all-reduce of its writes the taps, which `keep_taps` can keep in place.
+    target_writes_taps = False
     # Whether a serial draft's steps 1+ reuse step 0's sparse top-k
     # (`EagleProposer`); read once by the attention builder.
     share_mtp_indices = False
@@ -641,6 +700,8 @@ class Drafter(abc.ABC):
             self.dtype,
             joined=_joined_taps(),
         )
+        _log_joined_taps(self._aux_buffers)
+        _log_tap_join_launch(self._aux_buffers)
         install_aux_taps(
             target_model,
             spec,
@@ -658,6 +719,7 @@ class Drafter(abc.ABC):
         )
         if rows_hook is not None:
             rows_hook(tuple(spec.layer_ids), tuple(self._aux_buffers))
+        self.target_writes_taps = rows_hook is not None
         logger.info(
             f"{type(self).__name__} aux capture on target layers: {spec.layer_ids}"
         )
@@ -704,6 +766,17 @@ class Drafter(abc.ABC):
         ``[N, k * hidden_size]`` block in ``layer_ids`` order; ``aux_for``
         serves it in place of their capture buffers, uncopied."""
         self._relayed_aux = block
+
+    def kept_taps(self, kept: KeptTaps) -> tuple[torch.Tensor, ...]:
+        """The taps of a forward recorded under `keep_taps`, in ``layer_ids``
+        order: what every replay of it hands to `take_step_taps`."""
+        return tuple(kept.of(self._aux_buffers))
+
+    def take_step_taps(self, taps: Sequence[torch.Tensor] | None) -> None:
+        """This step's taps, as `kept_taps` gave them for the graph it replays;
+        ``aux_for`` serves them in place of the capture buffers. None: a step
+        whose forward writes the capture buffers."""
+        self._step_taps = taps
 
     def anchors_to_gpu(self, anchors: list[int]) -> torch.Tensor:
         """Scheduler-supplied anchors as an int32 GPU tensor, without blocking.

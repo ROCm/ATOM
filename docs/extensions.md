@@ -57,8 +57,9 @@ ext_kernels.register("minimax_m3.gfx1250.aq", "mypackage.gfx1250.aq")  # an impo
 
 A hook imports one with `ext_kernels.load(name)` where it would import an aiter file, and
 declines on `ImportError` (no extension registered the name, or the module does not import
-on this aiter): production's path runs. `ATOM_M3_CP_PA_EXCHANGE=1` asks for its module, so
-that hook raises instead. Nothing is imported at registration. The names the
+on this aiter): production's path runs. `ATOM_M3_CP_PA_EXCHANGE=1` and
+`ATOM_M3_QKV_SCORE=1` ask for their modules, so these hooks raise instead. Nothing is
+imported at registration. The names the
 hooks ask for are listed in the module's docstring (MiniMax-M3's gfx1250 decode launches
 and the DSpark draft launches). An extension that provides kernels sets a compile cache
 factor (below) from a digest of their sources: they run inside traced and captured ops.

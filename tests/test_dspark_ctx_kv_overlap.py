@@ -19,7 +19,11 @@ log what each is asked to do:
     sub-connector that does (the P/D consumer with a UMBP pool does not);
   * the joins the draft pass and the context-only commit take come first;
   * the proposer and the MiniMax-M3.1 draft say when the write is
-    collective-free.
+    collective-free;
+  * with a draft pass that waits for the write itself
+    (ATOM_DSPARK_LATE_CTX_KV_JOIN) the write posts to its gate and nothing joins
+    the streams, but for a step whose pass did not run; the gate and its place in
+    the pass are in `test_dspark_late_ctx_kv_join.py`.
 """
 
 import ast
@@ -119,6 +123,7 @@ class _Drafter:
     it was issued on."""
 
     draft_kv_duplicates_propose = False
+    gate = None  # `late_context_gate`'s
 
     def __init__(self, log, overlappable=True):
         self.log, self.overlappable, self.calls = log, overlappable, []
@@ -126,9 +131,23 @@ class _Drafter:
     def context_kv_overlappable(self):
         return self.overlappable
 
+    def late_context_gate(self):
+        return self.gate
+
     def compute_draft_kv(self, positions, hidden_states, next_token_ids):
         self.calls.append((positions, hidden_states, next_token_ids))
         self.log.append(("draft kv", self.log.stream_now()))
+
+
+class _Gate:
+    """A `StreamGate` as the runner sees it."""
+
+    def __init__(self, log):
+        self.log, self.issued, self.awaited = log, 4, 4
+
+    def post(self):
+        self.issued += 1
+        self.log.append(("post", self.log.stream_now()))
 
 
 def _runner(rm, log, drafter, *, middle_chunk=False):
@@ -161,6 +180,8 @@ def _runner(rm, log, drafter, *, middle_chunk=False):
         # the draft pass, which joins first (`propose_draft_token_ids`)
         r._join_draft_kv()
         log.append(("propose", log.stream_now()))
+        if drafter.gate is not None:  # `_propose_with_draft`, once it ran
+            drafter.gate.awaited = drafter.gate.issued
         return "done"
 
     r.postprocess = postprocess
@@ -196,6 +217,7 @@ def step(monkeypatch, mods, cuda):
         middle_chunk=False,
         after_forward=False,
         kv_connector=None,
+        late=False,
     ):
         monkeypatch.setenv("ATOM_DSPARK_CTX_KV_OVERLAP", "1" if overlap else "0")
         if kv_connector is not None:
@@ -204,6 +226,8 @@ def step(monkeypatch, mods, cuda):
             connector[0].after_forward = lambda: None
         cuda.log.clear()
         drafter = _Drafter(cuda.log, overlappable)
+        if late:
+            drafter.gate = _Gate(cuda.log)
         runner = _runner(rm, cuda.log, drafter, middle_chunk=middle_chunk)
         batch = types.SimpleNamespace(
             is_dummy_run=False, req_ids=[], next_token_ids=None
@@ -437,3 +461,40 @@ def test_a_composite_connector_overlaps_unless_a_sub_connector_fences(
         assert write < _at(log, ("head", "main"))
         done = next(e for e in log if e[0] == "record" and e[2] == "side")
         assert _at(log, ("wait_event", "main", done[1])) < _at(log, ("propose", "main"))
+
+
+# ---- 4. a draft pass that waits for the write itself ----------------------------
+
+
+def test_a_late_join_leaves_the_order_to_the_draft_pass(step):
+    """The write posts behind itself on the side stream, is launched before the
+    pass that waits for it, and no event holds the forward's stream back."""
+    log, drafter, runner = step(overlap=True, late=True)
+    fork = _at(log, ("wait_stream", "side", "main"))
+    write, post = _at(log, ("draft kv", "side")), _at(log, ("post", "side"))
+    assert _at(log, ("forward", "main")) < fork < write < post
+    assert post < _at(log, ("head", "main")) < _at(log, ("propose", "main"))
+    assert not any(e[0] == "wait_event" for e in log)
+    assert len(drafter.calls) == 1 and drafter.gate.issued == 5
+    assert runner._draft_kv_late is None
+    # the same steps otherwise
+    on_time, _, _ = step(overlap=True)
+    names = [e[0] for e in on_time if e[0] != "wait_event"]
+    assert [e[0] for e in log if e[0] != "post"] == names
+
+
+def test_a_write_no_pass_waited_for_is_joined_by_its_event(step):
+    """A step that ends before the draft pass: the slot's done mark still stands
+    behind the write, which read that slot."""
+    log, _, runner = step(overlap=True, late=True, middle_chunk=True)
+    done = next(e for e in log if e[0] == "record" and e[2] == "side")
+    join = _at(log, ("wait_event", "main", done[1]))
+    assert ("propose", "main") not in log
+    assert _at(log, ("post", "side")) < join < _at(log, ("forward vars done", "main"))
+    assert runner._draft_kv_late is None
+
+
+def test_a_write_in_order_posts_nothing(step):
+    log, drafter, _ = step(overlap=False, late=True)
+    assert ("draft kv", "main") in log and drafter.gate.issued == 4
+    assert not any(e[0] in ("post", "wait_event") for e in log)

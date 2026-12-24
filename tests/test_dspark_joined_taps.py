@@ -3,8 +3,11 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """ATOM_DSPARK_JOINED_TAPS: the DSpark taps captured into the column blocks of
 one buffer, which the FC reads joined without a copy (`concat_taps`). CPU only:
-the buffers, the hook's row writes into them and the zero-copy join against
-`torch.cat`."""
+the buffers, the hook's row writes into them, the zero-copy join against
+`torch.cat` and the start line that says which it is."""
+
+import logging
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -88,3 +91,54 @@ def test_the_switch_reads_the_env_and_the_pcp_size(mods, monkeypatch):
     monkeypatch.setattr(drafter, "get_pcp_world_size", lambda: 1)
     monkeypatch.setenv("ATOM_DSPARK_JOINED_TAPS", "0")
     assert not drafter._joined_taps()
+
+
+@pytest.mark.parametrize(
+    "env,pcp,ids,own,line",
+    [
+        (
+            "1",
+            1,
+            (3, 17, 31),
+            (3, 17, 31),
+            f"armed: 3 of 3 taps in one [{ROWS}, {3 * H}] buffer, no concat before the projection",
+        ),
+        (
+            "1",
+            1,
+            (3, 17, 31),
+            (17, 31),
+            "declined: 0 of 3 taps joined, 1 of them on an earlier PP stage",
+        ),
+        (
+            "1",
+            2,
+            (3, 17, 31),
+            (3, 17, 31),
+            "declined: 0 of 3 taps joined, context parallelism gathers each tap's rows on their own",
+        ),
+        ("1", 1, (3,), (3,), "declined: 0 of 1 taps joined, nothing to join"),
+        ("0", 1, (3, 17, 31), (3, 17, 31), None),
+    ],
+)
+def test_the_start_says_whether_the_taps_are_joined(
+    mods, monkeypatch, caplog, env, pcp, ids, own, line
+):
+    """`arm_aux_capture`'s one line a rank, off the buffers it made."""
+    _, drafter = mods
+    monkeypatch.setenv("ATOM_DSPARK_JOINED_TAPS", env)
+    monkeypatch.setattr(drafter, "get_pcp_world_size", lambda: pcp)
+    monkeypatch.setattr(drafter, "_resolve_decoder_layers", lambda target: None)
+    monkeypatch.setattr(drafter, "tap_is_resident", lambda layers, lid: lid in own)
+    monkeypatch.setattr(drafter, "install_aux_taps", lambda *args: None)
+    self = SimpleNamespace(
+        _aux_capture_spec=lambda: drafter.AuxCaptureSpec(ids, H, lambda out, m: out),
+        max_num_tokens=ROWS,
+        device="cpu",
+        dtype=torch.bfloat16,
+    )
+    with caplog.at_level(logging.INFO, logger="atom"):
+        drafter.Drafter.arm_aux_capture(self, torch.nn.Module())
+    said = [r.message for r in caplog.records if "ATOM_DSPARK_JOINED_TAPS" in r.message]
+    assert said == ([] if line is None else [f"ATOM_DSPARK_JOINED_TAPS {line}"])
+    assert len(self._aux_buffers) == len(ids)

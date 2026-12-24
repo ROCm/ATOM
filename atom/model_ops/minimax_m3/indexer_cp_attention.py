@@ -26,9 +26,9 @@ from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
-# Rows of a step it takes: where it was measured against today's two launches (MI455X
-# TP4, 5-16 requests of 8 rows: faster at each of 40/64/96/128 rows).
-ROWS = 40, 128
+# Rows of a step it takes: where it was measured against today's launches (MI455X TP4,
+# 1-16 requests of 8 rows, 1-4 behind ATOM_M3_QKV_SCORE's launch: faster at every count).
+ROWS = 8, 128
 
 _logged: set[str] = set()
 

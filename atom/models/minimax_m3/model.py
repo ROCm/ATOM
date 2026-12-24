@@ -121,6 +121,7 @@ from atom.utils.custom_register import direct_register_custom_op
 from atom.utils.decorators import support_torch_compile
 from atom.utils.forward_context import get_forward_context
 from atom.utils.region_graph import token_graph
+from atom.utils.residual_taps import keeping_taps, tap_sink
 from atom.utils.tbo import ubatching
 
 logger = logging.getLogger("atom")
@@ -1656,7 +1657,8 @@ class MiniMaxM3MoE(nn.Module):
         """DSpark tap on this layer (``MiniMaxM3DecoderLayer.tap_via_next_ar``): the tap is
         the residual stream after the layer, which the all-reduce consuming ``output`` (the
         next layer's input AR + norm, or the final norm's) computes as its residual output.
-        Hand it the tap buffer rows the drafter's hook would have written."""
+        Hand it the tap buffer rows the drafter's hook would have written (inside
+        ``keep_taps``: their stand-in, which keeps that output instead of a copy)."""
         owner = self._owner_layer() if self._owner_layer is not None else None
         if owner is None or not owner.tap_via_next_ar(output.shape[0]):
             return output
@@ -1668,7 +1670,7 @@ class MiniMaxM3MoE(nn.Module):
         if tokens is None:
             offset = ctx.ubatch_token_offset
             tokens = slice(offset, offset + output.shape[0])
-        register_residual_tap(output, owner._tap_buf, tokens)
+        register_residual_tap(output, tap_sink(owner._tap_buf), tokens)
         _log_once(
             "tap_via_ar",
             "MiniMax-M3: DSpark taps written by the next all-reduce's residual output "
@@ -3213,9 +3215,10 @@ class MiniMaxM3DecoderLayer(nn.Module):
             and rows <= _TAP_VIA_AR_MAX_ROWS
         )
 
-    def aux_hidden_state(self, output: tuple) -> torch.Tensor:
+    def aux_hidden_state(self, output: tuple) -> torch.Tensor | None:
         """This layer's output as a DSpark draft reads it: the residual stream
-        after the layer, ``hidden + residual``.
+        after the layer, ``hidden + residual``; None where nothing is left for the
+        drafter's hook to write.
 
         ``hidden`` is TP-partial -- o_proj and the FFN skip their all-reduce,
         which the next layer's fused all-reduce RMSNorm performs -- so it is
@@ -3229,7 +3232,9 @@ class MiniMaxM3DecoderLayer(nn.Module):
         drafter's hook once (at a prefill size) and then runs without guards, so a
         size test here would be fixed at trace time. At decode sizes
         (``tap_via_next_ar``) the all-reduce that consumes this layer's output writes
-        the tap rows after the hook, and the layer's tail stays deferred into it.
+        the tap rows after the hook, and the layer's tail stays deferred into it. The
+        eager forward a decode graph records while its taps are kept (``keep_taps``,
+        ``MiniMaxM3Model.runs_eager``) knows its size here: the hook writes nothing.
         """
         if isinstance(output, sp_prefill.GatheredLayerOutput):
             return output[0]
@@ -3238,6 +3243,12 @@ class MiniMaxM3DecoderLayer(nn.Module):
             hidden_states = tp1_prefill.materialize(*hidden_states)
         reduced = bool(self.is_moe_layer and self.block_sparse_moe.tp_mega)
         if self._tap_buf is not None and not reduced:
+            if (
+                not torch.compiler.is_compiling()
+                and keeping_taps()
+                and self.tap_via_next_ar(hidden_states.shape[0])
+            ):
+                return None
             return torch.ops.aiter.minimax_m3_dspark_tap_value(
                 hidden_states, residual, self._tap_idx
             )
@@ -3560,11 +3571,26 @@ class MiniMaxM3Model(nn.Module):
     def resume_weight_memory(self) -> None:
         """Nothing to restore: only a load (`post_load`) enables the chain again."""
 
+    def _taps_via_next_ar(self, rows: int) -> bool:
+        """Whether every layer bound to a tap buffer leaves its tap to the next
+        all-reduce at ``rows`` rows (``MiniMaxM3DecoderLayer.tap_via_next_ar``)."""
+        bound = [
+            layer
+            for layer in self.layers[self.start_layer : self.end_layer]
+            if getattr(layer, "_tap_buf", None) is not None
+        ]
+        return bool(bound) and all(layer.tap_via_next_ar(rows) for layer in bound)
+
     def runs_eager(self, input_ids, positions, *args, **kwargs) -> bool:
         """`support_torch_compile` (asked outside compilation only): a CUDA-graph
         capture of a decode step the QKV chain takes -- the step's sparse-metadata
         flag and aiter's row window -- records the eager forward (the chain is not
-        in the compiled code); every other compiled step runs the compiled code."""
+        in the compiled code), and so does one whose taps are kept (`keep_taps`)
+        and all written by the next all-reduces: the compiled code, traced once at
+        a prefill size, holds the hooks' copies into the capture buffers. Every
+        other compiled step runs the compiled code."""
+        if keeping_taps() and self._taps_via_next_ar(positions.shape[-1]):
+            return True
         chain_rows = self._qkv_chain_rows
         if chain_rows is None or not get_forward_context().in_hipgraph:
             return False

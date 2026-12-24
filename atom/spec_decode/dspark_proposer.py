@@ -1,5 +1,6 @@
 import logging
 from functools import partial
+from typing import TYPE_CHECKING
 
 import torch
 import triton
@@ -23,6 +24,9 @@ from atom.utils import envs
 from atom.utils.block_convert import kv_indices_generate_triton
 from atom.utils.block_tables import block_table_state
 from atom.utils.forward_context import get_forward_context
+
+if TYPE_CHECKING:
+    from atom.model_ops.stream_gate import StreamGate
 
 logger = logging.getLogger("atom")
 
@@ -83,6 +87,9 @@ class DSparkProposer(Drafter):
     block_greedy: DraftGraph | None = None
     # The block builds its own attention metadata (`_build_paged_block_metadata`).
     reads_dense_decode_metadata = False
+    # Where the block pass waits for a step's context write itself
+    # (`_arm_context_gate`), or None.
+    context_gate: "StreamGate | None" = None
 
     def __init__(self, atom_config, device: torch.device, runner):
         super().__init__(atom_config, device, runner)
@@ -122,6 +129,34 @@ class DSparkProposer(Drafter):
         # published (0: none); consumed, and reset, by the fused branch of
         # `_build_paged_block_metadata`.
         self._alloc_published = 0
+        self.context_gate = self._arm_context_gate()
+
+    def _arm_context_gate(self) -> "StreamGate | None":
+        """The draft's gate under ATOM_DSPARK_LATE_CTX_KV_JOIN, ahead of any
+        capture, or None where the context write never runs on a stream of its
+        own or the draft's block pass cannot wait for it; logged either way."""
+        name = "ATOM_DSPARK_LATE_CTX_KV_JOIN"
+        if not envs.ATOM_DSPARK_LATE_CTX_KV_JOIN:
+            return None
+        arm = getattr(self.model, "arm_context_gate", None)
+        if self.context_kv_only:
+            why = "this drafter runs no block pass"
+        elif not envs.ATOM_DSPARK_CTX_KV_OVERLAP or not self.context_kv_overlappable():
+            why = "the context K/V write stays on the forward's stream"
+        elif arm is None or not self._fused_meta:
+            why = "the draft's block pass has no wait of its own"
+        else:
+            from atom.model_ops.stream_gate import POLLS
+
+            gate = arm(self.device, name)
+            logger.info(
+                f"{name} armed: a decode step's block pass waits for the context "
+                f"K/V write in front of its first K/V write, {POLLS} reads at "
+                "most (a wait that gives up is counted and logged)"
+            )
+            return gate
+        logger.info(f"{name} declined: joined ahead of the block pass, {why}")
+        return None
 
     def stage_sampling(self, batch, bs: int, group) -> None:
         """A fused-metadata draft's allocated pages: each request's block-table
@@ -208,6 +243,39 @@ class DSparkProposer(Drafter):
             warmup_inputs=self._block_warmup_inputs,
             variant=variant,
         )
+
+    def _warmup_draft_graphs(self, build_context, end_trace=None) -> None:
+        super()._warmup_draft_graphs(build_context, end_trace)
+        if envs.ATOM_DSPARK_LATE_CTX_KV_JOIN:
+            self._log_context_projection()
+
+    def _log_context_projection(self) -> None:
+        """One line a rank: the GEMM build aiter's tuned table gives the bf16
+        context projection at each captured size's rows. A decode step's draft
+        waits for that GEMM, and a table from AITER_CONFIG_GEMM_BF16 shows here
+        whether it was read."""
+        weight = getattr(getattr(self.model, "fc", None), "weight", None)
+        if getattr(weight, "dtype", None) != torch.bfloat16:
+            return
+        from aiter.tuned_gemm import get_GEMM_A16W16_tuned_config
+
+        n, k = weight.shape
+        dtype = str(weight.dtype)
+        rows_of: dict[str, list[int]] = {}
+        for bs in sorted(self.runner.capture_sizes):
+            rows = bs * (self.mtp_k + 1)
+            config = get_GEMM_A16W16_tuned_config(
+                M=rows, N=n, K=k, bias=False, dtype=dtype, otype=dtype
+            )
+            build = "no tuned build"
+            if config is not None:
+                build = f"{config['libtype']} {config['kernelName']}"
+            rows_of.setdefault(build, []).append(rows)
+        builds = "; ".join(
+            f"{','.join(map(str, rows))} rows {build}"
+            for build, rows in rows_of.items()
+        )
+        logger.info(f"DSpark context projection [rows, {k}] x [{n}, {k}]: {builds}")
 
     def _block_pass(self) -> DraftGraph:
         """The pass this step replays: ``block_greedy`` when it is declared
@@ -816,6 +884,20 @@ class DSparkProposer(Drafter):
         if int(getattr(self.config, "pipeline_parallel_size", 1) or 1) > 1:
             return False
         return bool(getattr(self.model, "context_kv_collective_free", False))
+
+    def late_context_gate(self) -> "StreamGate | None":
+        """The gate this step's context write posts to when the block pass waits
+        for it, or None: the runner then joins the two streams ahead of the pass
+        (`ModelRunner._compute_draft_kv`). Asked while the target's forward
+        context stands. Not a step with prefill rows: their projection can take
+        about as long as the wait is bounded to."""
+        gate = self.context_gate
+        if gate is None:
+            return None
+        forward_context = get_forward_context()
+        if forward_context.context.is_prefill or not self._fused_block(forward_context):
+            return None
+        return gate
 
     def compute_draft_kv(
         self,
@@ -1558,6 +1640,8 @@ class DSparkProposer(Drafter):
         label = pass_.label(scheduled_bs, running_bs)
         with record_function(f"propose_dspark[{label} T={T}]"):
             draft_token_ids, confidence = pass_.run(running_bs, **staged)
+        if self.context_gate is not None:
+            self.context_gate.awaited = self.context_gate.issued
 
         if self.verify_scheduler is not None:
             if confidence is not None:

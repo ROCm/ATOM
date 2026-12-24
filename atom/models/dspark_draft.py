@@ -759,11 +759,20 @@ class DSparkDraftModel(nn.Module):
         """The taps as one ``[N, target_hidden * num_taps]`` tensor, for a
         projection that wants it; no copy when they arrive already joined, as
         one tensor or as the adjacent column blocks of one buffer, in order
-        (``ATOM_DSPARK_JOINED_TAPS``, `aux_capture_buffers`)."""
+        (``ATOM_DSPARK_JOINED_TAPS``, `aux_capture_buffers`). The copy is
+        ``torch.cat``'s, or with ``ATOM_DSPARK_TAP_JOIN_LAUNCH`` one launch
+        where `join_columns` takes the taps."""
         if len(taps) == 1:
             return taps[0]
         joined = joined_columns(taps)
-        return joined if joined is not None else torch.cat(tuple(taps), dim=-1)
+        if joined is not None:
+            return joined
+        if envs.ATOM_DSPARK_TAP_JOIN_LAUNCH:
+            from atom.model_ops.join_columns import join_columns, join_columns_refusal
+
+            if join_columns_refusal(taps) is None:
+                return join_columns(taps)
+        return torch.cat(tuple(taps), dim=-1)
 
     def project_context(self, taps: Sequence[torch.Tensor]) -> torch.Tensor:
         """Fuse the target aux taps into one [N, hidden] context tensor,

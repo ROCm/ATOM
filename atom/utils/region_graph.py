@@ -465,6 +465,9 @@ class TokenGraph:
         # which of its output's tensors that was (`allocated`)
         self._recorded_in: dict[tuple, Any] = {}
         self._allocated: dict[tuple, Any] = {}
+        # (phase or None, bucket) -> what `hold` keeps with its recording, and
+        # the same without storage (`held`)
+        self._held: dict[tuple, tuple[Any, Any]] = {}
         # The pools this records into, each retired when this goes.
         self._pools: set = set()
         type(self)._live.add(self)
@@ -517,6 +520,7 @@ class TokenGraph:
         self._rows.clear()
         self._recorded_in.clear()
         self._allocated.clear()
+        self._held.clear()
         TokenGraph._sizes.clear()
         TokenGraph._pool = None
         self._buffers.clear()
@@ -534,6 +538,21 @@ class TokenGraph:
             pool = self._recorded_in[(phase, key)]
             got = self._allocated[(phase, key)] = allocated_by(value, pool)
         return got
+
+    def hold(self, key, value, phase: str | None = None) -> None:
+        """Keep ``value`` -- a tensor, or a tuple of them, that ``key``'s
+        recording allocated and writes at every replay -- as long as that
+        recording. The pool then issues their storage to no later recording, so
+        a caller may read them after a replay (`held`), until this recording's
+        or an earlier one's next replay."""
+        if not self.has(key, phase):
+            raise KeyError((phase, key))
+        self._held[(phase, key)] = value, _weak(value)
+
+    def held(self, key, phase: str | None = None):
+        """What `hold` keeps with ``key``'s recording, as a replay hands its
+        output back: without storage. None where nothing is held."""
+        return self._held.get((phase, key), (None, None))[1]
 
     @staticmethod
     def key(args, kwargs) -> tuple:
@@ -570,6 +589,7 @@ class TokenGraph:
         self._buckets[(phase, key)] = (segments, inputs, kw)
         self._recorded_in[(phase, key)] = pool
         self._allocated.pop((phase, key), None)
+        self._held.pop((phase, key), None)
         self._captured[(phase, key)] = {_phase()}
         context = getattr(forward_context.get_forward_context(), "context", None)
         if getattr(context, "step_rows", 0):

@@ -33,9 +33,7 @@ EMIT = {"emit_sparse_block_table": True, "pages_per_block": 1, "block_page_strid
 TRIPLE = ("indices", "sparse_bt", "sparse_ctx")
 TODAY = ["scorer", "exchange", "attention"]
 DECLINED = "ATOM_M3_CP_PA_EXCHANGE declined, the exchange launch stays: "
-ARMED = (
-    "ATOM_M3_CP_PA_EXCHANGE armed: decode graphs of 40 to 128 rows exchange in their"
-)
+ARMED = "ATOM_M3_CP_PA_EXCHANGE armed: decode graphs of 8 to 128 rows exchange in their"
 
 
 def _given(local):
@@ -151,11 +149,11 @@ def _layer(ext, rank=RANK, topk_cache=None):
 
 def _decode(
     layer, batch=8, pads=0, mxfp8=True, sharded=False, recorded=True, aq=None, fp32=False,
-    **metadata,
+    ql=QL, **metadata,
 ):  # fmt: skip
     """One step through `_sparse_decode`: (its result, its tensors). ``aq``: what the
     layer's QKV launch left, (scores, selection). ``fp32``: per-token scales."""
-    rows = batch * QL + pads
+    rows = batch * ql + pads
     codes = torch.full((rows, HEADS * DIM), 3, dtype=torch.uint8)
     scales = torch.zeros(rows, HEADS * DIM // 32, dtype=torch.uint8)
     if fp32:
@@ -177,7 +175,7 @@ def _decode(
         seq_lens=given.lens,
         block_table=given.table,
         index_block_table=given.index_table,
-        max_query_len=QL,
+        max_query_len=ql,
     )
     metadata = {
         "max_seq_len": MAX_SEQ,
@@ -210,7 +208,7 @@ def _same(a, b):
     return (a.data_ptr(), a.shape, a.stride()) == (b.data_ptr(), b.shape, b.stride())
 
 
-@pytest.mark.parametrize("batch, split", [(5, (4, 2, 8)), (8, (4, 2, 8)), (9, (4, 1, 8)), (16, (4, 1, 8))])  # fmt: skip
+@pytest.mark.parametrize("batch, split", [(1, (8, 1, 8)), (4, (8, 1, 8)), (5, (4, 2, 8)), (8, (4, 2, 8)), (9, (4, 1, 8)), (16, (4, 1, 8))])  # fmt: skip
 @pytest.mark.parametrize("mxfp8, pads", [(True, 0), (True, 3), (False, 0), (False, 3)])
 @pytest.mark.parametrize("sharded", [False, True])
 def test_one_launch_exchanges_and_attends(step, batch, split, mxfp8, pads, sharded):
@@ -283,7 +281,7 @@ def test_the_split_is_todays(step, monkeypatch, xcd_rows):
     monkeypatch.setattr(base, "_flydsl_prepare_explicit_plan", plan)
     monkeypatch.setattr(base, "_flydsl_plan_scratch", lambda *a, **k: (None,) * 3)
     monkeypatch.setattr(base, "flydsl_row_chunks", lambda rows, heads: [(0, rows)])
-    for batch in range(5, 17):
+    for batch in range(1, 17):
         _, given = _decode(_layer(ext), batch)
         table = torch.zeros(batch * QL, TOPK, dtype=torch.int32)
         nvfp4._flydsl_attention(
@@ -299,8 +297,8 @@ NEEDS = (
 DECLINES = {
     # what the step or the deployment has: the reason in the log
     "eager": "an eager step",
-    "few rows": "32 rows, it takes 40 to 128",
-    "many rows": "136 rows, it takes 40 to 128",
+    "few rows": "4 rows, it takes 8 to 128",
+    "many rows": "136 rows, it takes 8 to 128",
     "skip layers": "layers without an index top-k of their own reuse the selection",
     "gfx950": NEEDS,
     "no fused reduce": NEEDS,
@@ -316,11 +314,12 @@ def test_a_step_it_does_not_take_is_todays(step, case, mxfp8, pads):
         ext, lines = step(on, reduce=case != "no fused reduce", gfx950=case == "gfx950")
         ext.refusal = DECLINES[case] if case == "refused" else None
         layer = _layer(ext, topk_cache={} if case == "skip layers" else None)
-        batch = {"few rows": 4, "many rows": 17}.get(case, 8)
+        batch = {"few rows": 1, "many rows": 17}.get(case, 8)
+        ql = 4 if case == "few rows" else QL
         fp32 = case == "FP32 scales"  # scales, so an output for them
         out, _ = _decode(
-            layer, batch, pads, mxfp8 or fp32, recorded=case != "eager", fp32=fp32
-        )
+            layer, batch, pads, mxfp8 or fp32, recorded=case != "eager", fp32=fp32, ql=ql
+        )  # fmt: skip
         # what ATOM can tell by itself is told before the extension is loaded
         assert ext.loaded == (ext.asked is not None) == (on and case == "refused")
         assert ext.log[-1][1]["page_table"] == TRIPLE[1:]
@@ -331,8 +330,9 @@ def test_a_step_it_does_not_take_is_todays(step, case, mxfp8, pads):
     assert lines == [DECLINED + DECLINES[case]] and silent == []
 
 
+@pytest.mark.parametrize("batch", [1, 8])
 @pytest.mark.parametrize("error", [ImportError, AttributeError])
-def test_what_the_switch_asks_for_must_be_there(step, error):
+def test_what_the_switch_asks_for_must_be_there(step, error, batch):
     """No extension (ImportError), or one whose check does not find the aiter it is
     written for: the warm-up ends with that error, not with today's launches. A step
     the launch does not take never asks."""
@@ -342,11 +342,11 @@ def test_what_the_switch_asks_for_must_be_there(step, error):
         raise error("another aiter")
 
     ext.pa_exchange_supported = check
-    _decode(_layer(ext), batch=4)
+    _decode(_layer(ext), batch=17)
     _decode(_layer(ext), recorded=False)
     assert _kinds(ext) == TODAY * 2 and not ext.loaded and len(lines) == 2
     with pytest.raises(error):
-        _decode(_layer(ext))
+        _decode(_layer(ext), batch=batch)
     assert _kinds(ext) == [*TODAY * 2, "scorer"] and len(lines) == 2
 
 
@@ -354,10 +354,10 @@ def test_each_kind_of_reason_is_logged_once(step):
     ext, lines = step()
     for why in ("40 rows in clusters of 1", "48 rows in clusters of 1", "a query"):
         ext.refusal = why
-        for batch in (2, 4, 5, 6):
+        for batch in (17, 18, 5, 6):
             _decode(_layer(ext), batch)
     assert lines == [
-        DECLINED + "16 rows, it takes 40 to 128",
+        DECLINED + "136 rows, it takes 8 to 128",
         DECLINED + "40 rows in clusters of 1",
         DECLINED + "a query",
     ]
@@ -424,12 +424,12 @@ def test_off_does_not_ask(step, monkeypatch):
 
 def test_every_rank_chooses_alike(step):
     """The choice reads nothing of the rank (it need not: any mix of ranks is right)."""
-    for batch in (4, 5, 16):
+    for batch in (1, 16, 17):
         taken = []
         for rank in range(WORLD):
             ext, _ = step()
             _decode(_layer(ext, rank), batch)
             taken.append(_kinds(ext))
-            if batch > 4:
+            if batch < 17:
                 assert ext.log[-1][1]["rank"] == rank
-        assert taken == [["scorer", "fused"] if batch > 4 else TODAY] * WORLD
+        assert taken == [["scorer", "fused"] if batch < 17 else TODAY] * WORLD

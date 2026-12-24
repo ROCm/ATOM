@@ -31,6 +31,7 @@ that do not. Like the FP8 path it can also write o_proj's per-token FP8 input
 """
 
 import functools
+import logging
 
 import torch
 import triton
@@ -39,6 +40,8 @@ from aiter.jit.utils.chip_info import get_gfx
 
 from atom.model_ops.minimax_m3.nvfp4_kernels.nvfp4 import Nvfp4Cache
 from atom.utils import envs
+
+logger = logging.getLogger("atom")
 
 BLOCK = 128  # sparse block == cache page
 
@@ -231,6 +234,46 @@ def _prefill_reuse_impl():
     return {"impl": impl, impl: opts}
 
 
+# The most rows of an XCD that ATOM_M3_PA_EVEN_XCDS was measured with
+EVEN_ROWS_MOST = 12
+
+_even_logged: set[bool] = set()
+
+
+def _even_rows(rows: int, rows_per_request: int, xcds: int) -> int:
+    """ATOM_M3_PA_EVEN_XCDS: the consecutive decode rows an XCD takes when all of them
+    take as many, or 0 where a request's rows stay on one XCD.
+
+    The launch pads its grid to whole rounds of the XCDs and ends with the fullest one:
+    whole requests of 8 rows leave 8 rows on it at 1-8 requests and 16 at 9-16, an equal
+    share one row a request. Taken where that is at least two rows less (at 7 and 15
+    requests it is one) and at most ``EVEN_ROWS_MOST``. MI455X TP4, M3.1's decode graphs
+    of 8 rows a request behind the candidate exchange, us a layer of a whole step
+    against whole requests: 8 rows -0.60, 16 -0.50, 24 -0.71, 32 -0.47, 40 -0.75, 48
+    -0.88, 72 -0.69, 80 -0.31, 96 -0.67; 56, not taken: -0.13."""
+    even = -(-rows // xcds)
+    whole = -(-rows // (rows_per_request * xcds)) * rows_per_request
+    taken = whole - even > 1 and even <= EVEN_ROWS_MOST
+    if taken not in _even_logged:
+        _even_logged.add(taken)
+        if taken:
+            logger.info(
+                "ATOM_M3_PA_EVEN_XCDS armed: the decode rows are dealt evenly to the "
+                "XCDs (first: %d rows, %d an XCD)",
+                rows,
+                even,
+            )
+        else:
+            logger.info(
+                "ATOM_M3_PA_EVEN_XCDS declined, a request's rows stay on one XCD: %d "
+                "rows, %d on the fullest XCD, %d if dealt evenly",
+                rows,
+                whole,
+                even,
+            )
+    return even if taken else 0
+
+
 def _pa_placement(rows, num_kv_heads, rows_per_request, cluster_rows):
     """The plan-free launch's XCD placement: a request's rows (all its KV
     heads) on one XCD; with several KV heads a row, head-major and an equal
@@ -259,6 +302,14 @@ def _pa_placement(rows, num_kv_heads, rows_per_request, cluster_rows):
         # A fixed share a XCD instead of a request's rows: 1-4 requests' rows
         # then fill 2-8 XCDs instead of the first 1-4 (ATOM_M3_PA_XCD_ROWS).
         return {"xcd_rows": envs.ATOM_M3_PA_XCD_ROWS}
+    if (
+        envs.ATOM_M3_PA_EVEN_XCDS
+        and num_kv_heads == cluster_rows == 1
+        and rows_per_request > 1
+    ):
+        even = _even_rows(rows, rows_per_request, xcds)
+        if even:
+            return {"xcd_rows": even}
     return {"xcd_rows": rows_per_request * num_kv_heads}
 
 

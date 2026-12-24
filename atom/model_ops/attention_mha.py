@@ -2086,7 +2086,7 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
                 aq_local,
             )
             return q_out, index_q
-        mxfp8_qkv_norm_rope_nvfp4_insert(
+        operands = (
             x,
             x_scale.view(torch.float8_e8m0fnu),
             linear.weight,
@@ -2108,8 +2108,14 @@ class SparseMHAPagedAttentionImpl(PagedAttentionImpl):
             q_out,
             index_q,
             self.q_norm.variance_epsilon,
-            num_index_heads=self.num_idx_heads,
         )
+        if envs.ATOM_M3_QKV_SCORE:
+            # the chain and this rank's index scores in one launch, where it serves
+            from atom.model_ops.minimax_m3.indexer_cp_qkv_score import chain_and_score
+
+            if chain_and_score(self, operands, index_q):
+                return q_out, index_q
+        mxfp8_qkv_norm_rope_nvfp4_insert(*operands, num_index_heads=self.num_idx_heads)
         return q_out, index_q
 
     @mark_trace(prefix="rope_cache", torch_compile=False)

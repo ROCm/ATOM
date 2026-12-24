@@ -14,6 +14,9 @@ The names the hooks ask for:
 * ``minimax_m3.launch_a.mf``: a launch-A kernel module (``launch_a.kernel``);
 * ``minimax_m3.gfx1250.aq``: the QKV chain + indexer-CP scores launch's wrapper
   (``attention_mha``);
+* ``minimax_m3.gfx1250.qkv_score``: the same launch for a step of 1-16 requests, the
+  scores alone (``indexer_cp_qkv_score``, which raises without it:
+  ATOM_M3_QKV_SCORE=1 asks for it);
 * ``minimax_m3.gfx1250.pa_exchange``: the NVFP4 sparse attention that runs the
   indexer-CP exchange in its prologue (``indexer_cp_attention``, which raises without
   it: ATOM_M3_CP_PA_EXCHANGE=1 asks for it);

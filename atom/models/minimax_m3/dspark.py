@@ -93,12 +93,14 @@ from atom.model_ops.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
+from atom.model_ops.minimax_m3 import indexer_cp_qkv_score
 from atom.model_ops.minimax_m3.sparse_attn import (
     ASM_PAGE_SIZE,
     PAGES_PER_SPARSE_BLOCK,
     sparse_pa_per_row,
     to_page16_shuffle,
 )
+from atom.model_ops.stream_gate import StreamGate
 from atom.model_ops.triton_fused_qkv_norm_rope_cache import (
     LayersKvNormRopeCache,
     triton_fused_norm_rope_cache,
@@ -216,7 +218,7 @@ def _window_rows(
 # (the staged anchors' sources, the allocation) start wherever the runner
 # sliced them: no variant per 16-byte alignment.
 @triton.jit(
-    do_not_specialize=["bt_stride", "vocab_max", "scheduled_bs", "W"],
+    do_not_specialize=["bt_stride", "vocab_max", "scheduled_bs", "W", "gate_number"],
     do_not_specialize_on_alignment=[
         "alloc_ptr",
         "next_ids_ptr",
@@ -251,6 +253,8 @@ def _block_meta_kernel(
     SUB: tl.constexpr,  # page-16 pages an entry: ENTRY // PAGE (8 at 128 tokens)
     PAGE: tl.constexpr,  # tokens per page-16 page (ASM_PAGE_SIZE)
     H: tl.constexpr,  # KV heads on the rank: H rows per block position
+    gate_ptr=None,  # [1] int32 out: the context write the block pass waits for
+    gate_number=0,  # its number (`StreamGate.issued`)
 ):
     """One request row of the block's metadata, everything the generic torch
     path (``DSparkProposer._build_paged_block_metadata`` + ``prepare_paged_block``)
@@ -263,8 +267,12 @@ def _block_meta_kernel(
     position is ``H`` rows, position-major, over the cache view that folds the
     KV head into the page (page = phys16 * H + head), as `prepare_paged_block`
     builds them. It first stages the row's anchor id and position
-    (``stage_anchor_row``, as ``_stage_anchors_kernel``), then uses them."""
+    (``stage_anchor_row``, as ``_stage_anchors_kernel``), then uses them.
+    With a ``gate_ptr`` it also stores the number the pass's recorded wait
+    reads (`StreamGate.wait`)."""
     i = tl.program_id(0)
+    if gate_ptr is not None:
+        tl.store(gate_ptr, gate_number, mask=i == 0)
     real = i < scheduled_bs
     anchor = stage_anchor_row(
         ids_out_ptr,
@@ -344,6 +352,10 @@ def _block_embed_kernel(
 class M3DSparkAttention(nn.Module):
     """GQA attention for one draft layer, with a second entry point for the
     target-derived context rows."""
+
+    # The first layer's where the block pass waits for the step's context write
+    # itself (`MiniMaxM3DSpark.arm_context_gate`).
+    context_gate: StreamGate | None = None
 
     def __init__(
         self,
@@ -458,6 +470,14 @@ class M3DSparkAttention(nn.Module):
             kv_cache_dtype=self.kv_cache_dtype,
         )
 
+    def await_context_kv(self) -> None:
+        """Ahead of the block's K/V write: the pass waits for the step's context
+        write where that may still be running on another stream. The order of the
+        two writes decides what the cache holds: the block's first positions are
+        those of the context's rejected rows."""
+        if self.context_gate is not None:
+            self.context_gate.wait()
+
     def write_context_kv(
         self,
         ctx_hidden: torch.Tensor,  # [N, hidden] projected + normed target hidden
@@ -507,6 +527,7 @@ class M3DSparkAttention(nn.Module):
         # The block's K/V go into the cache at the block's slots (positions
         # past the allocated pages are -1, dropped), then every block position
         # decodes as its own q_len=1 row.
+        self.await_context_kv()
         q, _ = self._norm_rope_write(
             q, k, v, self.num_heads, positions, md.slot_mapping, cache
         )
@@ -674,6 +695,7 @@ class M3DSparkDecoderLayer(DSparkGQADecoderLayer):
         q = o = None
         if x_scale is not None and dspark_draft_mono.usable(self, rows, cache):
             md = get_forward_context().attn_metadata
+            attn.await_context_kv()
             o = dspark_draft_mono.pre_attend_launch(
                 attn, x, x_scale, positions, md, cache
             )
@@ -720,6 +742,8 @@ class MiniMaxM3DSpark(DSparkDraftModel):
     # Per-row MHA decode; its tables are built in `build_block_metadata` (with
     # a sliding window) or `prepare_paged_block`.
     block_attention_is_mla = False
+    # `arm_context_gate`'s, once armed.
+    context_gate: StreamGate | None = None
 
     weights_mapping: ClassVar[dict[str, str]] = {
         "language_model.model.dspark.": "",
@@ -861,6 +885,7 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         positions = self.rope_positions(positions)
         n = len(self.layers)
         if normed is not None:
+            self.layers[0].self_attn.await_context_kv()
             out = dspark_draft_mono.block_launch(
                 self.layers, normed, positions, self.final_norm
             )
@@ -1105,6 +1130,17 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             not self.fc_column_parallel or get_tensor_model_parallel_world_size() == 1
         )
 
+    def arm_context_gate(self, device, name: str) -> StreamGate:
+        """The gate the context write of a step posts to and the block pass waits
+        at, in front of its first K/V write (the first layer's: every other one
+        follows it on the pass's stream). `build_block_metadata` stores the number
+        a pass waits for. Called once, ahead of any capture."""
+        gate = self.context_gate = StreamGate(device, name)
+        self.layers[0].self_attn.context_gate = gate
+        # built here: a served step's post compiles nothing
+        gate.post()
+        return gate
+
     def _alloc_block_rows(self, P: int, T: int, device) -> None:
         """The first call is the warmup, ahead of any capture: these addresses
         are the ones every recording bakes in."""
@@ -1256,7 +1292,8 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         )
         attn_metadata.dspark_bt16_rows = self._bt16_rows[:rows]
         attn_metadata.dspark_ctx_rows = self._ctx_rows[:rows]
-        # outside the captured block: the draft launches' bounded waits
+        # outside the captured block: the launches' bounded waits
+        indexer_cp_qkv_score.poll_waits()
         dspark_draft_mono.poll_errors()
 
     def embed_block(self, input_ids, num_draft):
@@ -1339,6 +1376,12 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         rows_len = self._meta_rows_len[:rows]
         pw, pwp, tp = self._meta_widths
         next_ids, positions, anchor_rows, ids_out = stage
+        gate = getattr(self, "context_gate", None)
+        awaited = (
+            {}
+            if gate is None
+            else {"gate_ptr": gate.expected, "gate_number": gate.issued}
+        )
         _block_meta_kernel[(running_bs,)](
             anchor_positions, block_tables, block_tables.stride(0), alloc,
             next_ids, positions, anchor_rows, ids_out, int(self.vocab_size) - 1,
@@ -1347,13 +1390,16 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             T=T, TP=tp, ENTRY=entry_tokens,
             WINDOW=self.sliding_window, PW=pw, PWP=pwp,
             PAD_CTX=pad_ctx_len, SUB=entry_tokens // ASM_PAGE_SIZE, PAGE=ASM_PAGE_SIZE,
-            H=self.kv_heads_per_rank,
+            H=self.kv_heads_per_rank, **awaited,
             num_warps=4,  # [T, PW] tiles of one request row; more warps only idle
         )  # fmt: skip
         attn_metadata.dspark_bt16_rows = rows_bt
         attn_metadata.dspark_ctx_rows = rows_len
-        # outside the captured block: the draft launches' bounded waits
+        # outside the captured block: the launches' bounded waits
+        indexer_cp_qkv_score.poll_waits()
         dspark_draft_mono.poll_errors()
+        if gate is not None:
+            gate.poll_given_up()
 
     @staticmethod
     def emits_confidence(confidence_head, dspark_config) -> bool:
