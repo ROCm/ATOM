@@ -144,9 +144,15 @@ def test_pre_capture_warmup_keeps_cache_and_cleans_real_kv(
     observed = []
     modes = []
 
+    from atom.utils import gc_utils
+
+    monkeypatch.setattr(gc_utils._worker_gc_controller, "_active", True)
+    monkeypatch.setattr(gc_utils._worker_gc_controller, "_step_count", 7)
+
     def forward(batch):
         # Only KV-initialization leftovers are cleared, before the first step.
         # Every later priming step must retain the preceding steps' cache.
+        assert gc_utils.worker_gc_on_step() == 0
         assert memory["reserved"] == 103 + len(observed)
         assert runner.gpu_forward_metrics is None
         assert runner._dynamic_chunking._calibrator is None
@@ -183,6 +189,8 @@ def test_pre_capture_warmup_keeps_cache_and_cleans_real_kv(
     assert pool.data_ptr() == original_ptr and not pool.any()
     assert runner.gpu_forward_metrics is original_metrics
     assert runner._dynamic_chunking._calibrator is original_calibrator
+    assert gc_utils._worker_gc_controller._step_count == 7
+    assert gc_utils._worker_gc_controller._steps_paused == 0
     assert verify.ell_by_req == {}
     assert events[-2:] == ["clean", "reset"]
     assert collective.call_count == (1 if world_size == 2 else 0)

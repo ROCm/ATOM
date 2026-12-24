@@ -20,6 +20,7 @@ from atom.model_engine.mixed_budget import (
 )
 from atom.model_engine.scheduler import ScheduledBatch
 from atom.model_engine.sequence import Sequence, SequenceType
+from atom.utils.gc_utils import worker_gc_steps_paused
 
 logger = logging.getLogger("atom")
 
@@ -512,8 +513,9 @@ def warmup_mixed_cache(runner) -> bool:
         cuda.mem_get_info()[0] / (1 << 30),
         before["num_alloc_retries"],
     )
-    # Synthetic prefills must not consume serving-time calibration samples.
-    with runner._dynamic_chunking.pause_calibration():
+    # Synthetic prefills must not consume serving-time calibration samples
+    # or advance synchronized worker GC step counters on recapture/wake.
+    with runner._dynamic_chunking.pause_calibration(), worker_gc_steps_paused():
         try:
             # Cover the largest mixed segments and the distinct pure-decode head.
             # Priming these extrema avoids a startup sweep of growing allocations.
