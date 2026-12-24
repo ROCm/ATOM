@@ -147,6 +147,21 @@ def normalize_dflash2_text_positions(positions: torch.Tensor) -> torch.Tensor:
     return positions if positions.ndim == 1 else positions[0]
 
 
+def convolve_dflash2_side(
+    conv: nn.Module, hidden_states: torch.Tensor, delta: torch.Tensor, side: int
+) -> torch.Tensor:
+    """One side of a DFlash2 grouped convolution, ``conv.base_kernel[side]``
+    plus ``delta``, in AIter's one-launch block-local op: the native module's
+    and the vLLM plugin's ``_convolve``."""
+    return dflash2_grouped_conv(
+        hidden_states,
+        delta,
+        conv.base_kernel[side],
+        conv.block_size,
+        conv.group_size,
+    )
+
+
 class DFlash2GroupedConv(nn.Module):
     """Checkpoint-compatible dynamic two-tap convolution."""
 
@@ -179,16 +194,7 @@ class DFlash2GroupedConv(nn.Module):
             prefix=f"{prefix}.kernel_projection",
         )
 
-    def _convolve(
-        self, hidden_states: torch.Tensor, delta: torch.Tensor, side: int
-    ) -> torch.Tensor:
-        return dflash2_grouped_conv(
-            hidden_states,
-            delta,
-            self.base_kernel[side],
-            self.block_size,
-            self.group_size,
-        )
+    _convolve = convolve_dflash2_side
 
     def prepare(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         coefficients = linear_out(self.kernel_projection(hidden_states)).view(
