@@ -239,7 +239,7 @@ def _joint(gpu, cls):
     )
 
 
-def _dsv4(gpu, *, page):
+def _dsv4(gpu, *, page=False, slot=False):
     worker = _dsv4_worker([])
     worker._engine = _Engine(gpu)
     worker._slot_store.get_result = _sidecar_blob()
@@ -263,7 +263,7 @@ def _dsv4(gpu, *, page):
     metadata = LMCacheOffloadMetadata()
     for req_id in (23, 24):
         request = _load_request(req_id=req_id, page=page)
-        if page:
+        if not slot:
             request.slot_load_spec = None
         metadata.add_request(request)
     return _path(
@@ -271,7 +271,7 @@ def _dsv4(gpu, *, page):
         gpu,
         metadata,
         ids=[23, 24],
-        writes=[("kv", (20, 21))] if page else [("slot", 3)],
+        writes=[("kv", (20, 21))] * page + [("slot", 3)] * slot,
         dispatch=ONE_FENCE_TWO_LOADS,
         close=close,
         unpinned=["23", "24"],
@@ -287,7 +287,8 @@ PATHS = {
     "qwen-state": lambda gpu: _state(gpu, QwenOffloadConnector),
     "k3-joint": lambda gpu: _joint(gpu, KimiK3OffloadConnector),
     "dsv4-page": lambda gpu: _dsv4(gpu, page=True),
-    "dsv4-slot": lambda gpu: _dsv4(gpu, page=False),
+    "dsv4-slot": lambda gpu: _dsv4(gpu, slot=True),
+    "dsv4-both": lambda gpu: _dsv4(gpu, page=True, slot=True),
 }
 
 
@@ -338,13 +339,7 @@ def test_a_load_that_cannot_be_fenced_fails_and_reports(path, broken):
     assert set(path.worker._engine.unpinned) == path.unpinned
 
 
-@pytest.mark.parametrize("leg", ["kv", "state", "dsv4"])
-def test_a_lost_load_fence_leaves_the_steps_save_alone(monkeypatch, leg):
-    gpu = PendingForward(monkeypatch)
-    if leg == "dsv4":
-        path = _dsv4(gpu, page=False)
-    else:
-        path = (_kv if leg == "kv" else _state)(gpu, KimiK3OffloadConnector)
+def _add_save(path):
     save = LMCacheReqMeta(
         req_id="saved",
         token_ids=list(range(8)),
@@ -353,13 +348,60 @@ def test_a_lost_load_fence_leaves_the_steps_save_alone(monkeypatch, leg):
         save_operation=SaveOperationId("saved", 1),
     )
     path.metadata.requests.append(save)
+    return save.save_operation
+
+
+@pytest.mark.parametrize("save_first", [False, True])
+@pytest.mark.parametrize("lost", [False, True])
+def test_a_steps_dense_loads_and_saves_share_one_fence(monkeypatch, save_first, lost):
+    """Whichever needs it first records it. Lost, it fails both, and each reports."""
+    gpu = PendingForward(monkeypatch)
+    path = _kv(gpu, DenseOffloadConnector)
+    saved = _add_save(path)
+    if save_first:
+        path.metadata.requests.reverse()
+    gpu.fail_records = int(lost)  # a second record would succeed
+    path.worker.start_load_kv(path.metadata)
+    assert len(gpu.events) == 1
+    gpu.finish()
+    path.close()
+    output = path.worker.get_finished()
+    assert output.finished_saving == {saved}
+    assert path.worker._engine.stored == ([] if lost else ["saved"])
+    assert (output.failed_loading if lost else output.finished_loading) == path.ids
+    assert set(gpu.writes) == (set() if lost else path.writes) and gpu.misuse == []
+
+
+def test_a_lost_step_fence_is_logged_once_until_one_is_recorded(monkeypatch, caplog):
+    gpu = PendingForward(monkeypatch)
+    gpu.finish()
+    worker = _dense(gpu, DenseOffloadConnector)
+    logged = []
+    for failures in (1, 1, 0, 1):
+        gpu.fail_records = failures
+        metadata = LMCacheOffloadMetadata()
+        metadata.requests.append(_kv_load("r1", 10))
+        worker.start_load_kv(metadata)
+        logged.append(caplog.text.count("step fence creation failed"))
+    worker.close()
+    assert logged == [1, 1, 1, 2]
+
+
+@pytest.mark.parametrize("leg", ["state", "dsv4"])
+def test_a_lost_separate_load_fence_leaves_the_steps_save_alone(monkeypatch, leg):
+    gpu = PendingForward(monkeypatch)
+    if leg == "dsv4":
+        path = _dsv4(gpu, page=True, slot=True)
+    else:
+        path = _state(gpu, KimiK3OffloadConnector)
+    saved = _add_save(path)
     gpu.fail_records = 1  # the loads' fence, recorded first
     path.worker.start_load_kv(path.metadata)
     gpu.finish()
     path.close()
     output = path.worker.get_finished()
     assert output.failed_loading == path.ids and gpu.writes == []
-    assert output.finished_saving == {save.save_operation}
+    assert output.finished_saving == {saved}
     assert path.worker._engine.stored == ["saved"] and gpu.misuse == []
 
 

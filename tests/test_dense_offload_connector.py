@@ -469,7 +469,7 @@ def test_guard_forwards_keyword_arguments_and_logs_function_name(caplog):
         worker.close()
 
 
-def test_dense_save_fence_failure_does_not_drop_the_step_load(monkeypatch):
+def test_a_lost_step_fence_rejects_the_saves_but_not_an_empty_load(monkeypatch):
     load_operation = LoadOperationId(req_id=33, generation=1)
     save_operation = SaveOperationId(req_id=33, generation=1)
     second_save_operation = SaveOperationId(req_id=34, generation=2)
@@ -527,8 +527,8 @@ def test_dense_save_fence_failure_does_not_drop_the_step_load(monkeypatch):
         # Its load had nothing left to transfer, so it waited on no fence.
         assert output.finished_loading == {load_operation}
         assert output.failed_loading == set()
-        # The loads' fence, then the one the two saves share.
-        assert record_calls == [1, 1]
+        # One fence for the step's load and its two saves.
+        assert record_calls == [1]
         assert output.finished_saving == {save_operation, second_save_operation}
         assert (
             ConnectorCompletion("dense.page.store", save_operation, False)
@@ -642,7 +642,7 @@ def test_dense_worker_load_failure_reports_exact_operation(outcome):
                     pass
 
             worker._engine = MissEngine()
-            worker._do_load_req(request, forward_fence=_FORWARD_DONE)
+            worker._do_load_req(request, producer_event=_FORWARD_DONE)
 
         result = worker.get_finished()
 
@@ -1207,7 +1207,7 @@ def test_cpu_pin_is_retained_until_retrieve_finishes(monkeypatch):
     worker = DenseOffloadConnector(_config("kv_consumer"))
     worker.chunk_size = 8
     worker._engine = SimpleNamespace(retrieve=retrieve, lookup_unpin=pins.discard)
-    monkeypatch.setattr(dense_connector, "record_load_fence", lambda: _FORWARD_DONE)
+    monkeypatch.setattr(dense_connector, "record_save_fence", lambda: _FORWARD_DONE)
     try:
         worker.start_load_kv(metadata)
         worker.close()
@@ -1584,7 +1584,7 @@ def test_dense_worker_loads_and_stores_under_the_prompts_salt(cache_salt, config
 
     try:
         worker._engine = Engine()
-        worker._do_load_req(load, forward_fence=_FORWARD_DONE)
+        worker._do_load_req(load, producer_event=_FORWARD_DONE)
         worker._do_save_req(save, producer_event=_FORWARD_DONE)
     finally:
         worker._save_executor.shutdown(wait=True)

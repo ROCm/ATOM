@@ -691,7 +691,7 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
             )
             reserved_loads.append((req, reservation))
 
-        forward_fence = record_load_fence() if reserved_loads else None
+        load_fence = record_load_fence() if reserved_loads else None
         for req, reservation in reserved_loads:
             try:
                 self._load_executor.submit(
@@ -700,7 +700,7 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
                     self._do_load_req,
                     req,
                     reservation,
-                    forward_fence,
+                    load_fence,
                 )
             except Exception:
                 logger.exception(
@@ -1403,7 +1403,7 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
         self,
         req: LMCacheReqMeta,
         slot_reservation: _SlotLoadBatchReservation | None,
-        forward_fence,
+        producer_event,
     ) -> None:
         loaded = False
         staging_reusable = True
@@ -1417,7 +1417,7 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
             else:
                 # One wait covers both writes: the PAGE blocks and the SLOT.
                 t_fence0 = time.perf_counter()
-                wait_load_fence(forward_fence)
+                wait_load_fence(producer_event)
                 if self._profile_enabled():
                     logger.info(
                         "[OFFLOAD-LOAD-PROF] rank=%s req=%s fence_ms=%.2f",

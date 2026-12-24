@@ -1092,15 +1092,15 @@ Runs in each TP-rank worker. It does the actual byte movement.
   requires complete SLOT geometry and creates its checkpoint codec/store,
   admission pool, and fingerprint; partial initialization fails startup.
 - **`start_load_kv(metadata)`** — enqueues each load on `_load_executor` and each
-  save on `_save_executor`. Dense records one CUDA event per save-bearing step
-  on the dispatching stream and hands it to every save of that step; the save
-  thread waits for it on the host before it reads KV, and forwards it through
-  `engine.store(producer_event=...)` so `batched_from_gpu` orders its pack
-  stream after the producing forward too. A step's loads share an event of
-  their own, which each load thread waits on before it writes (see
-  [Load fence](#load-fence)). DSV4 first issues its source-safe D2D SLOT snapshot
-  on the current stream before returning; all subsequent D2H, PAGE transfer,
-  encoding, and publication work stays on the executors.
+  save on `_save_executor`. Dense records one CUDA event per step on the
+  dispatching stream and hands it to every load and save of that step
+  (`producer_event`). The save thread waits for it on the host before it reads
+  KV, and forwards it through `engine.store(producer_event=...)` so
+  `batched_from_gpu` orders its pack stream after the producing forward too. The
+  load thread waits for it before it writes (see [Load fence](#load-fence)).
+  DSV4 records an event for its loads alone, and issues its source-safe D2D SLOT
+  snapshot on the current stream before returning; all subsequent D2H, PAGE
+  transfer, encoding, and publication work stays on the executors.
 - **`_do_load_req` / `_do_save_req`** — run on the daemon threads. They call
   `engine.retrieve()` / `engine.store()`, which flow through the ATOM GPU
   connector. Stateful save performs PAGE before sidecar put. Stateful load
@@ -1475,7 +1475,7 @@ key unchanged. DSV4's SLOT boundary hashes start from the same `cache_seed`, as
 | Exact save generations aggregate across TP | `SaveOperationId`, aggregator | A failed or delayed rank from another save cannot commit a boundary. |
 | Dense save packs wait on the step's producer event | dense `start_load_kv`, `batched_from_gpu` | A non-final prefill chunk yields no token, so nothing else orders the save thread's pack stream after the producing kernels; `producer_fenced` in the transfer stats reports the wait was enqueued. Under PP the save frontier runs ahead of the forwards (`schedule()` advances it at dispatch), but it never covers the chunk of the batch whose metadata carries the save, and every stage takes metadata and batches in dispatch order: each records the event after enqueueing the forward of every chunk the save reads. |
 | Kimi-K3 state stores wait on the step's producer event | K3 `_start_state_stores`, `StateOffloadTier._do_store` | A checkpoint is READY once the batch carrying its slot->PAGE copy is issued, not once the copy has run, so the gather is ordered after the copy only by this event. |
-| Dense, MiniMax-M3, Kimi-K3, Qwen and DSV4 loads off the forward's stream wait for the forwards enqueued before them | dense / DSV4 `start_load_kv`, K3 `_start_state_loads`, `wait_load_fence` | The previous owner of a freed block or slot may still have a forward running that writes it; see [Load fence](#load-fence). |
+| Loads off the forward's stream wait for the forwards enqueued before them (exceptions under [Load fence](#load-fence)) | dense / DSV4 `start_load_kv`, K3 `_start_state_loads`, `wait_load_fence` | The previous owner of a freed block or slot may still have a forward running that writes it; see [Load fence](#load-fence). |
 
 ### Async save contract
 
@@ -1511,31 +1511,39 @@ or its state slot. That block holds no full, hashed content, so it is among the
 first the pool hands out again. Parking the request that loads covers the new
 owner, not this one.
 
-The dense `start_load_kv` (MiniMax-M3, Kimi-K3 and Qwen inherit it) and DSV4's
-therefore record one event on the current stream before they submit the step's
-loads (`record_load_fence`), the state loads (Kimi-K3, Qwen, and MiniMax-M3's
-draft window over the Mooncake Store) record their own, and the load thread
-host-waits on it (`wait_load_fence`) before it writes KV or state.
+Each load is therefore handed an event recorded on the current stream at its
+dispatch, and the load thread host-waits on it (`wait_load_fence`) before it
+writes KV or state. The dense `start_load_kv` (MiniMax-M3, Kimi-K3 and Qwen
+inherit it) records one per step for the loads and the saves together. The state
+loads (Kimi-K3, Qwen, and MiniMax-M3's draft window over the Mooncake Store) have
+one of their own (`record_load_fence`): the two legs are submitted apart, and
+the KV leg has to go out whatever becomes of the state one. DSV4's loads have
+one of their own as well, for PAGE and SLOT together.
 
 - **Cost.** The load thread waits out the forwards queued at dispatch: at most
   the rest of one with deferred output, more on a pipeline-parallel stage or
   after a run of middle prefill chunks, which return at enqueue. The runner
   thread never waits. One wait ahead of the whole load keeps it simple; the
   price is that it does not overlap the tier read. `fence_ms` in
-  `[OFFLOAD-LOAD-PROF]` is that wait. A DSV4 SLOT load holds its
-  staging row through the wait, so more of the next step's SLOT loads and saves
-  find it taken and are turned away. One row is still correct; the second only
-  avoids those extra recomputes and lost checkpoints.
-- **Failure.** If the event cannot be recorded, or the wait raises, those loads
-  report `failed_loading` and the requests recompute; the step's saves are
-  submitted as usual.
+  `[OFFLOAD-LOAD-PROF]` is that wait. A DSV4 SLOT load holds its staging row
+  through the wait. One row is still correct: a SLOT load that finds it taken
+  recomputes, and a save goes on without its sidecar. The second row, the
+  default, only makes that rarer.
+- **Failure.** A load whose wait raises reports `failed_loading` and its request
+  recomputes. An event that cannot be recorded fails everything it was for: the
+  step's dense loads and saves, each through its own path, or its state or DSV4
+  loads.
 - **On the host.** A `wait_event` left pending on a side stream can deadlock
   with a forward kernel that needs every CU co-resident.
 - **Not fenced here.** Mooncake Store and `umbp_offload` KV loads unpack on the
   forward's stream, which orders them. `lmcache_mp` hands the server an event
   recorded at dispatch, and its native state restore waits for the compute
-  stream. The vLLM plugin's KDA state loads rely on vLLM, which gives a freed
-  request's blocks back only once the steps in flight have finished.
+  stream. The vLLM plugin's KDA state loads rely on vLLM (0.24.0 and later), which
+  gives a freed request's blocks back only once the steps in flight have
+  finished -- if its top-level `kv_role` consumes KV. Under a `MultiConnector`
+  whose own role is `kv_producer` it does not, though an offload child with
+  `kv_both` still loads: those KDA loads are then unordered. The plugin's KV
+  loads run the dense connector and wait here in every mode.
 
 ### Failure handling
 

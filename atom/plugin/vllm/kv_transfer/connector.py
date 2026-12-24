@@ -496,6 +496,12 @@ class AtomLMCacheOffloadConnector(KVConnectorBase_V1, SupportsHMA):
                     DenseOffloadConnector,
                 )
 
+                # Its KV loads keep the dense connector's fence. vLLM (read at
+                # 0.31.0) holds a freed request's blocks past the steps in
+                # flight only when its own `kv_role` consumes KV. Under a
+                # MultiConnector with the outer role `kv_producer` it does not,
+                # while this connector as a `kv_both` child still loads, and a
+                # child cannot see the outer role.
                 self._worker = DenseOffloadConnector(self._config)
         else:
             if self._offload_backend == "mp":
@@ -1211,8 +1217,10 @@ class AtomLMCacheOffloadConnector(KVConnectorBase_V1, SupportsHMA):
     def _dispatch_kda_loads(self, metadata) -> None:
         """Issue this step's recurrent loads. Stores are flushed later.
 
-        Loads are on the TTFT path and write blocks of requests that are
-        parked, not blocks this forward is updating. Stores are the opposite:
+        Loads are on the TTFT path. The request that owns their blocks now is
+        parked; a forward of the previous owner is held off by vLLM, and only
+        when its top-level `kv_role` consumes KV (offload README, "Load
+        fence"). Stores read what this forward is updating:
         the page they read is written by this step's forward and, with
         speculative decoding, by ``postprocess_mamba`` after ``get_finished``.
         ``wait_for_save`` is the hook that runs after both.

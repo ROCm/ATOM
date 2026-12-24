@@ -13,8 +13,8 @@ Design:
   (``K=(nb,H,D//x,bs,x)``). We pass an ATOM ``GPUConnectorInterface``
   implementation that moves opaque per-block bytes with
   :class:`DenseKVByteCodec`.
-* **Daemon-after-forward copies** — ``start_load_kv`` records at most two CUDA
-  events per step (one for its loads, one for its saves) and otherwise only
+* **Daemon-after-forward copies** — ``start_load_kv`` records at most one CUDA
+  event per step, shared by its loads and its saves, and otherwise only
   ``submit``s to the save and load thread pools (``OFFLOAD_COPY_WORKERS`` and
   ``OFFLOAD_LOAD_WORKERS`` threads) and returns immediately, so the worker RPC
   thread is free for ``forward``; completions are polled in
@@ -31,7 +31,8 @@ Design:
   ``BlockGPUConnector.batched_from_gpu``.
 * **Forward fence for loads** — a load's blocks may have been freed by a request
   whose last forward is still running and writes them, so the load thread waits
-  for the forwards enqueued before its dispatch (``record_load_fence``).
+  for the forwards enqueued before its dispatch, on the event the step's saves
+  wait on too.
 * **Cross-process hit lookup** — scheduler (EngineCore process) queries worker hits
   via LMCache's ZMQ ``LookupClient``/``LookupServer`` (no homegrown mirror).
 """
@@ -41,6 +42,7 @@ from __future__ import annotations
 import logging
 import time
 from contextlib import nullcontext
+from functools import cache
 
 import torch
 
@@ -56,7 +58,6 @@ from atom.kv_transfer.offload._offload_common import (
     OffloadWorkerMixin,
     build_offload_engine,
     pp_aware_rank_and_world,
-    record_load_fence,
     record_save_fence,
     salt_kwargs,
     tokens_to_tensor,
@@ -215,15 +216,15 @@ class DenseOffloadConnector(OffloadWorkerMixin, KVConnectorBase):
         for lookup_id in metadata.lookup_requests_in_step:
             if str(lookup_id) not in loading_lookup_ids:
                 self._lookup_unpin(lookup_id)
-        load_kwargs = {}
-        if load_requests and self._fences_kv_loads:
-            load_kwargs["forward_fence"] = record_load_fence()
-        save_ready_event = None
-        save_fence_failed = False
+        # Recorded when the step's first load or save needs it, and shared.
+        step_fence = cache(self._record_step_fence)
         for req in metadata.requests:
             # The futures are tracked, not discarded: `wait_for_requests` fences
             # them when vLLM preempts a request and reuses its blocks.
             if req.load_spec is not None and self._do_load:
+                load_kwargs = (
+                    {"producer_event": step_fence()} if self._fences_kv_loads else {}
+                )
                 self._track_job(
                     req.req_id,
                     self._load_executor.submit(
@@ -231,33 +232,10 @@ class DenseOffloadConnector(OffloadWorkerMixin, KVConnectorBase):
                     ),
                 )
             if req.save_spec is not None and self._do_save:
-                if save_fence_failed:
+                producer_event = step_fence()
+                if producer_event is None:
                     self._record_save_failure(req, source_quiescent=True)
                     continue
-                if save_ready_event is None:
-                    # Metadata is dispatched before this step's forward, but the
-                    # scheduler's save frontier (`build_connector_meta`) covers
-                    # only chunks whose forward this worker already enqueued on
-                    # this stream (under PP, chunks of earlier batches, which a
-                    # stage takes in dispatch order), so an event recorded on
-                    # the current stream now is ordered after the kernels that
-                    # produced every token in this step's saves.
-                    # Create the shared step fence lazily so a HIP error here
-                    # rejects this step's saves; loads must still be submitted
-                    # and report a terminal result.
-                    try:
-                        save_ready_event = record_save_fence()
-                        self._save_fence_failure_logged = False
-                    except Exception:
-                        save_fence_failed = True
-                        if not getattr(self, "_save_fence_failure_logged", False):
-                            logger.exception(
-                                "LMCache offload: dense save fence creation failed req=%s",
-                                req.req_id,
-                            )
-                            self._save_fence_failure_logged = True
-                        self._record_save_failure(req, source_quiescent=True)
-                        continue
                 self._track_job(
                     req.req_id,
                     self._save_executor.submit(
@@ -265,9 +243,34 @@ class DenseOffloadConnector(OffloadWorkerMixin, KVConnectorBase):
                         "save",
                         self._do_save_req,
                         req,
-                        producer_event=save_ready_event,
+                        producer_event=producer_event,
                     ),
                 )
+
+    def _record_step_fence(self):
+        """One event behind every forward enqueued so far, for a step's loads and
+        saves: the forwards that may still write a block a load was handed, and
+        those that produced what the saves read. Metadata is dispatched before
+        the step's own forward, but the scheduler's save frontier
+        (`build_connector_meta`) covers only chunks whose forward this worker
+        already enqueued on this stream (under PP, chunks of earlier batches,
+        which a stage takes in dispatch order).
+
+        None on a HIP error: the step's saves are rejected here, and each load
+        still goes out and fails at its wait, so both report a terminal.
+        """
+        try:
+            event = record_save_fence()
+        except Exception:
+            if not getattr(self, "_step_fence_failure_logged", False):
+                logger.exception(
+                    "LMCache offload: step fence creation failed; the step's "
+                    "loads and saves fail"
+                )
+                self._step_fence_failure_logged = True
+            return None
+        self._step_fence_failure_logged = False
+        return event
 
     # -- copy daemon thread ----------------------------------------------
     def _source_group_safe(self, identity: SaveSourceGroupId) -> None:
@@ -325,7 +328,7 @@ class DenseOffloadConnector(OffloadWorkerMixin, KVConnectorBase):
                 )
         self._record_store_terminal(req, False)
 
-    def _do_load_req(self, req: LMCacheReqMeta, *, forward_fence) -> None:
+    def _do_load_req(self, req: LMCacheReqMeta, *, producer_event) -> None:
         ls = req.load_spec
         assert ls is not None
         hbm = int(ls.hbm_cached_tokens)
@@ -357,7 +360,7 @@ class DenseOffloadConnector(OffloadWorkerMixin, KVConnectorBase):
 
         # Ahead of the tier read too: `retrieve` reads and unpacks in one call.
         t_fence0 = time.perf_counter()
-        wait_load_fence(forward_fence)
+        wait_load_fence(producer_event)
         t_retrieve0 = time.perf_counter()
         fence_ms = (t_retrieve0 - t_fence0) * 1000
         self._reset_gpu_connector_transfer_stats()
