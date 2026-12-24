@@ -24,8 +24,9 @@ default is userptr-backed memfd even with both ROCr switches at `0`:
         python tools/engram/bench_uva_shard.py --model DIR --dp 4 --rank $r & done
 
 Change `ATOM_ENGRAM_DP_IPC` to `1` for every rank in the DP example to
-attempt GTT-backed ROCr IPC. Check the startup log for `shared through ROCr
-IPC` to confirm it succeeded. See `docs/environment_variables.md`.
+attempt GTT-backed ROCr IPC. For each table, confirm that the log starts with
+`engram: the node's DP tables shared through ROCr IPC,` after the log prefix.
+See `docs/environment_variables.md`.
 
 A TP rank's shard is copied into page-locked memory, as the server does
 (`host_memory.pin_rows`). `--cold` drops the engram shards from the page cache
