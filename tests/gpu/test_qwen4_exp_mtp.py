@@ -67,6 +67,31 @@ def test_rtpllm_mtp_hooks_are_instance_scoped_without_rtp_import():
     assert GatedDeltaNet._spec_conv1d_update is not _rtp_spec_conv1d_update
 
 
+def test_rtpllm_spec_conv_hook_forwards_gating_only_without_block_map(monkeypatch):
+    from atom.model_ops.attention_gdn import GatedDeltaNet
+    from atom.plugin.rtpllm.models.qwen4_exp_mtp_hooks import (
+        _rtp_spec_conv1d_update,
+    )
+
+    seen = {}
+
+    def native(self, *args, gating=None):
+        seen.update(args=args, gating=gating)
+        return "native"
+
+    monkeypatch.setattr(GatedDeltaNet, "_spec_conv1d_update", native)
+    gdn = GatedDeltaNet.__new__(GatedDeltaNet)
+    gating = object()
+    args = ("qkv", "state", "weights", SimpleNamespace(), None, True)
+    # No block map: the native conv update, gates and all.
+    assert _rtp_spec_conv1d_update(gdn, *args, gating=gating) == "native"
+    assert seen == {"args": args, "gating": gating}
+    # A block map: RTP-LLM's conv update, which computes no gates.
+    mapped = SimpleNamespace(rtp_target_verify_block_map=torch.zeros(1))
+    with pytest.raises(ValueError, match="gating"):
+        _rtp_spec_conv1d_update(gdn, *args[:3], mapped, None, False, gating=gating)
+
+
 @pytest.fixture
 def qsa_rope():
     from atom.model_ops.qwen4_exp.qsa_attention import build_qwen4_exp_rope
@@ -446,6 +471,8 @@ def test_qwen_replay_uses_shared_record_dtype_and_preserves_state_dtype(monkeypa
     qwen._state_shape_for_runner = lambda: ((3, 32), (2, 4, 4))
     qwen._replayssm_buffer_shapes = lambda: ((2, 16, 4), (2, 16, 4), (2, 16))
     qwen.num_state_layers = lambda: 2
+    # The verify route is pinned in tests/model_ops/test_replayssm_launch_config.py.
+    qwen._resolve_replayssm_route = lambda *args: None
 
     # Exercise the real allocator and byte accounting without requiring a GPU.
     zeros = torch.zeros

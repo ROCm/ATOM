@@ -500,6 +500,8 @@ def test_qwen35_decode_padding_rows_do_not_write_kv(monkeypatch):
 
 def test_decode_graph_replay_clears_padding_kv_lens(monkeypatch):
     backend = ATOMAttnBackendForSgl.__new__(ATOMAttnBackendForSgl)
+    # SGLang 0.5.23's AiterAttnBackend sets this in __init__ only.
+    backend.use_mla = False
 
     def replay_metadata(*_args):
         backend.forward_metadata = SimpleNamespace(

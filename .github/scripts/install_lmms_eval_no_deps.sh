@@ -41,11 +41,13 @@ python3 -m pip install --no-deps --force-reinstall -e "${LMMS_EVAL_SRC_DIR}"
 # Install only lmms-eval runtime dependencies that are safe to add without
 # letting pip resolve/upgrade the ROCm torch stack. Keep torch, torchvision,
 # torchaudio, transformers, vllm, numpy, and triton out of this list.
+# Pinned lmms-eval imports filelock._api, which was removed in filelock 4.
 echo "=== Installing lmms-eval helper packages with --no-deps ==="
 python3 -m pip install --no-deps \
   "accelerate>=0.29.1" \
   "av<16.0.0" \
   "datasets>=2.19.0" \
+  "filelock>=3.16,<4" \
   "evaluate>=0.4.0" \
   "jsonlines" \
   "aiohttp" \
@@ -126,6 +128,7 @@ python3 - <<'PY'
 from pathlib import Path
 import importlib.metadata as md
 import anyio
+import filelock._api
 import httpx
 import lmms_eval
 import openai

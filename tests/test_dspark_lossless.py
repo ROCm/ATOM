@@ -42,6 +42,7 @@ def m():
     with atom_without_aiter() as load:
         yield SimpleNamespace(
             lossless=load("atom.spec_decode.dspark_lossless"),
+            staging=load("atom.spec_decode.draft_q_staging"),
             draft=load("atom.models.dspark_draft"),
             v41=load("atom.models.deepseek_v41.dspark"),
             k3=load("atom.models.kimi_k3_dspark"),
@@ -51,6 +52,9 @@ def m():
             sampling_params=load("atom.sampling_params"),
             h2d=load("atom.utils.h2d"),
             utils=load("atom.utils"),
+            rejection=load("atom.model_ops.rejection_sampler"),
+            race=load("atom.model_ops.spec_sampling.draft.race_sample"),
+            race_verify=load("atom.model_ops.spec_sampling.verify.race_verify"),
         )
 
 
@@ -178,7 +182,11 @@ def test_v41_lossless_block_samples_by_the_same_answer(m, monkeypatch, tp_size):
 def test_the_work_is_allocated_for_the_op_the_draft_samples_with(m, monkeypatch, shard):
     """Nothing is allocated before the draft is loaded, when its head and so
     its op are unknown; bound, the work is the op's: one rank's for the whole
-    vocab whatever the engine's TP, the TP group's for a shard."""
+    vocab whatever the engine's TP, the TP group's for a shard. The bound state says whether the
+    ranks' ids agree (`DSparkLossless.ids_agree`): only a draft sampled
+    through the sharded op, never one over gathered logits."""
+    # The top-n op's work; the race's arming is the next test's.
+    monkeypatch.setenv("ATOM_SPEC_LOSSLESS_RACE", "0")
     real = m.lossless.dspark_markov_sample_work
     calls = []
     work = SimpleNamespace(nbytes=0)
@@ -203,7 +211,9 @@ def test_the_work_is_allocated_for_the_op_the_draft_samples_with(m, monkeypatch,
     armed = drafter(model)
     lossless = m.lossless.DSparkLossless(armed)
     assert not calls and model.draft_sampling is None
+    assert lossless.ids_agree is False
     lossless.bind_target(target_vars(m), armed)
+    assert lossless.ids_agree is (shard is not None)
     (args,) = calls
     assert args["owner"] is lossless
     assert (args["max_num_tokens"], args["vocab_size"]) == (MAX_BS, VOCAB_SIZE)
@@ -266,6 +276,7 @@ def stage(m, armed, batch, *, verifies):
         group,
         drafts_verifiable=True,
         verifies=verifies,
+        running_bs=len(batch.req_ids),
     )
     return {name: group.counts[group.indices[name]] for name in LOSSLESS}
 
@@ -297,3 +308,408 @@ def test_a_verified_step_publishes_each_requests_id_as_its_noise_stream_id(m):
     # A step that verifies nothing publishes no noise stream ids.
     counts = stage(m, armed, batch, verifies=False)
     assert counts["draft_verify_noise_stream_ids"] is None
+
+
+# ---- the race draft arms only where its layout holds -------------------------
+
+
+def test_race_arms_only_on_a_sharded_head_without_confidence_scheduling(m):
+    """The race verify reads gathered logits of a TP-sharded head and every
+    request's whole draft: a gathered / pure-DP head and the confidence
+    scheduler (q buckets, ragged verifies) keep the top-n draft."""
+    reason = m.lossless.DSparkLossless.race_unsupported_reason
+    shard = SimpleNamespace(tp_rank=0, tp_size=8, vocab_start_idx=0)
+    vocab = 8 * m.race.RACE_REF_SHARD  # DeepSeek-V4.1's, at TP8
+    assert reason(shard, False, "gfx950", 5, vocab) is None
+    assert "sharded" in reason(None, False, "gfx950", 5, vocab)
+    assert "confidence" in reason(shard, True, "gfx950", 5, vocab)
+    # only on the GPUs it was validated on
+    assert "gfx942" in reason(shard, False, "gfx942", 5, vocab)
+    assert reason(shard, False, None, 5, vocab) is not None
+    # at most the verify's slots a request (drafts + bonus); wider blocks
+    # keep the top-n draft rather than fail at arm
+    assert reason(shard, False, "gfx950", 63, vocab) is None
+    assert "64 drafts" in reason(shard, False, "gfx950", 64, vocab)
+    # only on a shard no wider than the one it pays on: TP4 and TP2 keep the
+    # top-n draft
+    for tp in (2, 4):
+        wide = SimpleNamespace(tp_rank=0, tp_size=tp, vocab_start_idx=0)
+        assert "vocab shard" in reason(wide, False, "gfx950", 5, vocab)
+
+
+@pytest.mark.parametrize(
+    "case", ["armed", "gathered", "confidence", "off", "other-gpu"]
+)
+def test_bind_target_arms_the_race_only_where_its_layout_holds(m, monkeypatch, case):
+    """`bind_target` arms the race (`_arm_race`, its work then the draft's
+    `DraftSampling.race`) only with ``ATOM_SPEC_LOSSLESS_RACE`` set, on a
+    TP-sharded head with no confidence schedule; elsewhere the draft keeps
+    the top-n draft (``race`` None) and the drafter serves on."""
+    monkeypatch.setattr(
+        m.lossless,
+        "dspark_markov_sample_work",
+        lambda *args, **kwargs: (SimpleNamespace(nbytes=0),),
+    )
+    monkeypatch.setattr(
+        m.lossless, "get_tp_group", lambda: SimpleNamespace(cpu_group=object())
+    )
+    monkeypatch.setattr(m.lossless, "race_enabled", lambda: case != "off")
+    monkeypatch.setattr(
+        m.lossless,
+        "get_gfx_runtime",
+        lambda: "gfx942" if case == "other-gpu" else "gfx950",
+    )
+    calls = []
+    race = object()
+
+    def arm(self, armed_drafter, vocab_size, shard):
+        calls.append((armed_drafter, vocab_size, shard))
+        self.race_work = race
+
+    monkeypatch.setattr(m.lossless.DSparkLossless, "_arm_race", arm)
+    vocab_shard = (
+        None
+        if case == "gathered"
+        else m.draft.VocabShard(2 * VOCAB_SIZE // TP_SIZE, 2, TP_SIZE)
+    )
+    model = FakeDraftModel(vocab_shard)
+    armed = drafter(model)
+    armed.uses_confidence_schedule = case == "confidence"
+    lossless = m.lossless.DSparkLossless(armed)
+    lossless.bind_target(target_vars(m), armed)
+    if case == "armed":
+        assert calls == [(armed, VOCAB_SIZE, vocab_shard)]
+        assert lossless.race_work is race and model.draft_sampling.race is race
+    else:
+        assert not calls
+        assert lossless.race_work is None and model.draft_sampling.race is None
+
+
+def _cpu_geometry(monkeypatch, race):
+    """`race_work` sizes its tiles by the Triton launch geometry; under the
+    CPU stand-ins (no ``triton.next_power_of_2``) one tile a row stands in."""
+    monkeypatch.setattr(
+        race,
+        "markov_launch_geometry",
+        lambda rows, vocab: SimpleNamespace(v_tiles=1, row_tiles=rows),
+    )
+
+
+def _race_work(race, race_rows, **kwargs):
+    """`race_work` on the CPU for blocks of ``race_rows`` rows."""
+    return race.race_work(
+        MTP_K,
+        race_rows,
+        2 * race_rows * MTP_K,
+        VOCAB_SIZE,
+        torch.full((MAX_BS,), -1, dtype=torch.int32),
+        torch.device("cpu"),
+        **kwargs,
+    )
+
+
+def test_race_work_is_sized_by_the_race_not_the_batch(m, monkeypatch):
+    """`race_work` sizes its buffers by the rows a block races and its store
+    by the race's slot rows, whatever `max_num_seqs`."""
+    race = m.race
+    _cpu_geometry(monkeypatch, race)
+    work = _race_work(race, 3)
+    assert work.race_rows == 3
+    assert work.records.shape == (MTP_K, 3, race.REC)
+    assert work.tile_stats.shape == (3, race.TILE_STATS)
+    assert work.store.logits.shape == (2 * 3 * MTP_K, VOCAB_SIZE)
+    assert work.store.row_stats.shape == (2 * 3 * MTP_K, 2)
+
+
+def test_race_bound_is_race_max_rows_unless_set(m, monkeypatch):
+    """Unset, the row bound is `RACE_MAX_ROWS` (the race arms on no shard
+    wider than the one it was measured on, so nothing scales it);
+    ``ATOM_SPEC_LOSSLESS_RACE_MAX_BS`` wins."""
+    race = m.race
+    monkeypatch.delenv("ATOM_SPEC_LOSSLESS_RACE_MAX_BS", raising=False)
+    assert race.race_max_rows() == race.RACE_MAX_ROWS == 16
+    monkeypatch.setenv("ATOM_SPEC_LOSSLESS_RACE_MAX_BS", "24")
+    assert race.race_max_rows() == 24
+
+
+def test_host_and_draft_race_a_block_by_one_predicate(m):
+    """The host's staging and the draft head decide "this block races" by
+    the same function over the same bound: a block of ``running_bs`` rows
+    races exactly where ``running_bs <= race_rows``."""
+    predicate = m.staging.race_takes_block
+    assert m.draft.race_takes_block is predicate
+    assert predicate(16, 16) and not predicate(17, 16)
+
+
+@pytest.mark.parametrize("env", [None, "1", "0", ""])
+def test_the_race_is_on_unless_turned_off(m, monkeypatch, env):
+    """``ATOM_SPEC_LOSSLESS_RACE`` defaults on; ``0`` (or an empty value)
+    keeps the top-n draft."""
+    if env is None:
+        monkeypatch.delenv("ATOM_SPEC_LOSSLESS_RACE", raising=False)
+    else:
+        monkeypatch.setenv("ATOM_SPEC_LOSSLESS_RACE", env)
+    assert m.race.race_enabled() is (env in (None, "1"))
+
+
+def test_race_gathers_by_the_custom_communicator_whatever_the_env(m, monkeypatch):
+    """The records take aiter's custom all-gather wherever the TP group has
+    the communicator and it takes them, ``ATOM_USE_CUSTOM_ALL_GATHER=0`` or
+    not; RCCL without one (or a disabled one, or no device communicator at
+    all, a simulated TP group) rather than assert."""
+    race = m.race
+    _cpu_geometry(monkeypatch, race)
+
+    class _Ca:
+        def __init__(self, disabled, takes):
+            self.disabled = disabled
+            self.takes = takes
+            self.seen = None
+
+        def should_custom_ag(self, inp):
+            self.seen = tuple(inp.shape)
+            return self.takes
+
+    def group(ca):
+        return SimpleNamespace(device_communicator=SimpleNamespace(ca_comm=ca))
+
+    monkeypatch.setenv("ATOM_USE_CUSTOM_ALL_GATHER", "0")
+    ca = _Ca(False, True)
+    assert race.race_custom_gather(group(ca), 16)
+    assert ca.seen == (16, race.REC)
+    assert not race.race_custom_gather(group(_Ca(False, False)), 16)
+    assert not race.race_custom_gather(group(_Ca(True, True)), 16)
+    assert not race.race_custom_gather(group(None), 16)
+    no_dc = SimpleNamespace(device_communicator=None)
+    assert not race.race_custom_gather(no_dc, 16)
+    assert not _race_work(race, 4).custom_all_gather
+    # The race's own switch sends them through RCCL, communicator or not.
+    monkeypatch.setenv("ATOM_SPEC_LOSSLESS_RACE_CUSTOM_GATHER", "0")
+    ca = _Ca(False, True)
+    assert not race.race_custom_gather(group(ca), 16)
+    assert ca.seen is None
+
+
+@pytest.mark.parametrize("custom", [False, True])
+def test_arm_race_sizes_the_race_by_its_rows_and_opens_its_verify(
+    m, monkeypatch, custom
+):
+    """`_arm_race` reads the race's row bound once, on this rank's vocab
+    shard, and sizes everything by it: the work, its store (the race's own
+    slot map, `_RACE_SLOT_OVERSUBSCRIBE` blocks of it) and the gather query
+    (`race_custom_gather`), whose all-gather the work takes; it arms the
+    host's race staging with that slot map, opens the verify's peers over the
+    TP group and warms the verify up on the race's store."""
+    lossless_mod = m.lossless
+    group = SimpleNamespace(cpu_group=object())
+    seen = {}
+    monkeypatch.setattr(lossless_mod, "get_tp_group", lambda: group)
+    monkeypatch.setattr(lossless_mod, "race_max_rows", lambda: 3)
+
+    def gather(tp_group, rows):
+        seen["gather"] = (tp_group, rows)
+        return custom
+
+    def work(*args, custom_all_gather=False):
+        seen["work"] = (args, custom_all_gather)
+        return SimpleNamespace(
+            store=[], race_rows=args[1], custom_all_gather=custom_all_gather
+        )
+
+    class _VerifyWork:
+        def __init__(self, *args):
+            seen["verify"] = args
+
+        def open_peers(self, *args):
+            seen["peers"] = args
+
+    def warmup(*args):
+        seen["warmup"] = args
+
+    monkeypatch.setattr(lossless_mod, "race_custom_gather", gather)
+    monkeypatch.setattr(lossless_mod, "race_work", work)
+    monkeypatch.setattr(lossless_mod, "RaceVerifyWork", _VerifyWork)
+    monkeypatch.setattr(lossless_mod, "race_verify_warmup", warmup)
+    armed = drafter(FakeDraftModel())
+    lossless = lossless_mod.DSparkLossless(armed)
+    shard = SimpleNamespace(tp_rank=1, tp_size=2)
+    lossless._arm_race(armed, VOCAB_SIZE, shard)
+    slots = lossless_mod._RACE_SLOT_OVERSUBSCRIBE * 3
+    assert seen["gather"] == (group, 3)
+    assert seen["work"] == (
+        (
+            MTP_K,
+            3,
+            slots * MTP_K,
+            VOCAB_SIZE // 2,
+            lossless.race_row_base.gpu,
+            armed.device,
+        ),
+        custom,
+    )
+    assert lossless.race_work.custom_all_gather is custom
+    assert lossless.race_tp == (1, 2)
+    assert lossless.staging.races
+    race_slots = lossless.staging._race.slots
+    assert (race_slots.num_slots, race_slots.rows_per_slot) == (slots, MTP_K)
+    assert lossless.staging._race.race_rows == lossless.race_work.race_rows == 3
+    assert seen["verify"] == (
+        MAX_BS * (MTP_K + 1),
+        MTP_K,
+        VOCAB_SIZE // 2,
+        armed.device,
+    )
+    assert seen["peers"] == (group.cpu_group, 1, 2)
+    assert seen["warmup"] == (
+        lossless.race_verify_work,
+        lossless.race_work.store,
+        1,
+        2,
+        True,
+        armed.device,
+    )
+
+
+def test_the_ratio_verify_hands_its_verdicts_to_the_drafter(m, monkeypatch):
+    """`RejectionSampler._verify_by_ratio` calls the drafter's
+    `after_ratio_verify` once, after the ratio verify, with the step's
+    metadata, logits and inputs, this sampler's regions and the verdict
+    tensors it returns: the sampler itself holds no draft-specific step."""
+    rs = m.rejection
+    order = []
+    monkeypatch.setattr(rs, "ratio_verify", lambda *args: order.append("ratio"))
+    ratio = SimpleNamespace(_replace=lambda **kw: ratio)
+    seen = []
+    lossless = SimpleNamespace(
+        verify_inputs=lambda bs, sampling: ratio,
+        after_ratio_verify=lambda *args: (order.append("after"), seen.append(args)),
+    )
+    sampler = SimpleNamespace(_ratio_scratch="scratch", _ratio_synthetic_rates=None)
+    metadata = SimpleNamespace(
+        cu_num_draft_tokens=torch.zeros(2, dtype=torch.int32),
+        num_spec_steps=MTP_K,
+        input_ids="input_ids",
+    )
+    logits = torch.zeros(1)
+    out, outcome = rs.RejectionSampler._verify_by_ratio(
+        sampler, metadata, logits, None, lossless
+    )
+    assert order == ["ratio", "after"]
+    ((meta, lg, rt, scratch, rates, o, oc),) = seen
+    assert meta is metadata and lg is logits and rt is ratio
+    assert scratch == "scratch" and rates is None
+    assert o is out and oc is outcome
+
+
+@pytest.mark.parametrize("case", ["top_n", "race", "none_raced"])
+def test_after_ratio_verify_hands_a_raced_verify_to_the_race_fixup(
+    m, monkeypatch, case
+):
+    """`DSparkLossless.after_ratio_verify` runs the race fix-up
+    (`race_verify_fixup`) exactly where the drafter armed a race and the
+    host staged some request of this verify as raced: on the metadata's own
+    target / bonus logits indices, this rank's race store, the staged verify
+    race rows and verify work, at the race's TP rank and size; nothing on a
+    top-n drafter, nor on a verify none of whose requests the race drew."""
+    rs = m.rejection
+    monkeypatch.setattr(rs, "ratio_verify", lambda *args: None)
+    calls = []
+    monkeypatch.setattr(
+        m.lossless, "race_verify_fixup", lambda *args: calls.append(args)
+    )
+
+    class _Ratio(SimpleNamespace):
+        def _replace(self, **kw):
+            return _Ratio(**{**vars(self), **kw})
+
+    ratio = _Ratio(
+        q_row_base="q_row_base",
+        temperatures="temperatures",
+        noise_stream_ids="noise_stream_ids",
+        step=7,
+        block=True,
+    )
+    batch_size = 2
+    metadata = SimpleNamespace(
+        cu_num_draft_tokens=torch.zeros(batch_size, dtype=torch.int32),
+        num_spec_steps=MTP_K,
+        input_ids="input_ids",
+        target_logits_indices=torch.arange(batch_size * MTP_K),
+        bonus_logits_indices=torch.arange(batch_size),
+    )
+    store = object()
+    race_rows = torch.arange(MAX_BS, dtype=torch.int32)
+    lossless = SimpleNamespace(
+        verify_inputs=lambda bs, sampling: ratio,
+        race_work=None if case == "top_n" else SimpleNamespace(store=store),
+        race_verify_work=SimpleNamespace(
+            records=torch.empty(batch_size * (MTP_K + 1), 6)
+        ),
+        race_tp=(3, 8),
+        staging=SimpleNamespace(verify_races=case != "none_raced"),
+        verify_race_row_base=SimpleNamespace(gpu=race_rows),
+    )
+    lossless.after_ratio_verify = (
+        lambda *args: m.lossless.DSparkLossless.after_ratio_verify(lossless, *args)
+    )
+    sampler = SimpleNamespace(
+        _ratio_scratch=SimpleNamespace(work=SimpleNamespace(renorm="renorm")),
+        _ratio_synthetic_rates=None,
+    )
+    logits = torch.zeros(1)
+    out, outcome = rs.RejectionSampler._verify_by_ratio(
+        sampler, metadata, logits, None, lossless
+    )
+    if case != "race":
+        assert not calls
+        return
+    (args,) = calls
+    assert args[0] is out and args[1] is outcome and args[2] is logits
+    assert args[3] is metadata.target_logits_indices
+    assert args[4] is metadata.bonus_logits_indices
+    assert args[5] == "renorm" and args[6] is store
+    assert args[7].data_ptr() == race_rows.data_ptr()
+    assert args[7].shape == (batch_size,)
+    assert args[8:13] == ("temperatures", "noise_stream_ids", 7, True, None)
+    assert args[13] is lossless.race_verify_work
+    assert args[14:] == (3, 8)
+
+
+def test_a_raced_step_publishes_the_race_rows(m, monkeypatch):
+    """With the race armed, a step publishes the race row bases beside the q
+    row bases (a verified step its verify race rows too); unarmed, neither."""
+    armed = drafter(FakeDraftModel())
+    armed.lossless = lossless = m.lossless.DSparkLossless(armed)
+    batch = scheduled_batch(m)
+    names = ("draft_race_row_base", "draft_verify_race_row_base")
+
+    def race_counts(verifies):
+        group = m.h2d.PublicationGroup(
+            None,
+            "sampling",
+            [
+                SimpleNamespace(name=name, buffer=buffer)
+                for name, buffer in armed.metadata_buffers.items()
+            ],
+        )
+        lossless.stage(
+            batch,
+            len(batch.req_ids),
+            group,
+            drafts_verifiable=True,
+            verifies=verifies,
+            running_bs=len(batch.req_ids),
+        )
+        return tuple(group.counts[group.indices[name]] for name in names)
+
+    assert race_counts(True) == (None, None)
+    lossless.staging.arm_race(
+        m.lossless.DraftQSlots(8, MTP_K),
+        MAX_BS,
+        lossless.race_row_base.np,
+        lossless.verify_race_row_base.np,
+    )
+    n = len(batch.req_ids)
+    assert race_counts(False) == (n, None)
+    assert race_counts(True) == (n, n)
+    assert (lossless.race_row_base.np[:n] >= 0).all()
