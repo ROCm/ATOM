@@ -37,7 +37,7 @@ def _config(hf=_M3, kv=_PRODUCER, pp=4, tp=1, pcp=1, dcp=1, sp=1, dp=1):
 
 @pytest.fixture(autouse=True)
 def _env(monkeypatch):
-    for name in ("ATOM_PP_IPC", "ATOM_PP_MAX_INFLIGHT"):
+    for name in ("ATOM_PP_IPC", "ATOM_PP_MAX_INFLIGHT", "GPU_STREAMOPS_CP_WAIT"):
         monkeypatch.delenv(name, raising=False)
     _arch(monkeypatch, "gfx950")
 
@@ -80,6 +80,18 @@ def test_other_arches_and_the_off_switch_keep_nccl(monkeypatch):
     _arch(monkeypatch, "gfx950")
     monkeypatch.setenv("ATOM_PP_IPC", "0")
     assert not pp_ipc.pp_ipc_enabled(_config())
+
+
+@pytest.mark.parametrize(
+    "value, expected_ipc", [("0", True), ("1", False), ("true", False), ("+02", False)]
+)
+def test_command_processor_wait_uses_nccl_and_the_stage_count(
+    monkeypatch, value, expected_ipc
+):
+    monkeypatch.setenv("GPU_STREAMOPS_CP_WAIT", value)
+    ipc = pp_ipc.pp_ipc_enabled(_config())
+    assert ipc is expected_ipc
+    assert pp_max_inflight(4, ipc) == (8 if expected_ipc else 4)
 
 
 @pytest.mark.parametrize(
