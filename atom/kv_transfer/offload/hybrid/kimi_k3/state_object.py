@@ -200,6 +200,28 @@ class StateByteCodec:
                     self._cache_keys[key] = None
             return ok
 
+    def demote(self, h: int) -> bool:
+        """The engine retired `h` (a newer image of its session landed, and
+        nothing else resumed from it): make it the first this codec evicts at
+        its cap. Not removed -- a request that shares the prefix may still
+        load it, which moves it back to the warm end."""
+        key = self.key(h)
+        with self._cache_lock:
+            if key not in self._cache_keys:
+                return False
+            self._cache_keys.move_to_end(key, last=False)
+        return True
+
+    def rewarm(self, h: int) -> bool:
+        """Undo `demote`: the engine found `h` in use again. Moves it to the
+        warm end of this codec's order; False when it is not held."""
+        key = self.key(h)
+        with self._cache_lock:
+            if key not in self._cache_keys:
+                return False
+            self._cache_keys.move_to_end(key)
+        return True
+
     def touch(self, h: int) -> TouchResult:
         """Refresh `h`'s image in LMCache's LRU, as a KV lookup does for its
         chunks; `GONE` when it is gone. A state hit is answered by

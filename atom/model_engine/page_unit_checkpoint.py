@@ -237,6 +237,11 @@ class CheckpointRecord:
     # time this one is restored; see
     # `PagedStateCheckpointCoordinator.rerank_checkpoints`.
     predecessor: int = -1
+    # The image (any tier) the storing request resumed from, or -1. Handed to
+    # the CPU tier as `StateStoreOperationId.supersedes`, where it names this
+    # image's parent (see `BlockManager.take_state_stores`). Unlike
+    # `predecessor` it is never consumed.
+    tier_supersedes: int = -1
 
 
 @dataclass(frozen=True)
@@ -534,6 +539,14 @@ class PageUnitCheckpointStore:
         checkpoint_id = self.lookup(prefix_hash)
         if checkpoint_id >= 0:
             self.records[checkpoint_id].predecessor = predecessor
+
+    def set_tier_supersedes(self, prefix_hash: int, superseded: int) -> None:
+        """Name the image `prefix_hash`'s CPU store supersedes (see the record)."""
+        checkpoint_id = self._pending_by_hash.get(prefix_hash, -1)
+        if checkpoint_id < 0:
+            checkpoint_id = self.lookup(prefix_hash)
+        if checkpoint_id >= 0:
+            self.records[checkpoint_id].tier_supersedes = int(superseded)
 
     def take_predecessor(self, prefix_hash: int) -> int:
         """The predecessor `prefix_hash`'s READY image names, once, or -1."""
@@ -835,7 +848,9 @@ class PageUnitCheckpointStore:
                 deferred.append(checkpoint_id)
                 continue
             out.append(
-                self._pin_offload_source(checkpoint_id, timeout_reclaimable=True)
+                self._pin_offload_source(
+                    checkpoint_id, timeout_reclaimable=True, name_supersedes=True
+                )
             )
         # Re-queue the deferred nominations for the next drain, once the
         # colliding in-flight generation has had a chance to settle. The drain
@@ -873,11 +888,21 @@ class PageUnitCheckpointStore:
         return self._pin_offload_source(checkpoint_id, timeout_reclaimable=False)
 
     def _pin_offload_source(
-        self, checkpoint_id: int, *, timeout_reclaimable: bool
+        self,
+        checkpoint_id: int,
+        *,
+        timeout_reclaimable: bool,
+        name_supersedes: bool = False,
     ) -> tuple[StateStoreOperationId, tuple[int, ...]]:
         record = self.records[checkpoint_id]
         self._offload_generation += 1
-        op = StateStoreOperationId(int(record.prefix_hash), self._offload_generation)
+        # Only a CPU-tier store retires older images; a lease for an external
+        # transfer (`acquire_checkpoint_source`) names none.
+        op = StateStoreOperationId(
+            int(record.prefix_hash),
+            self._offload_generation,
+            supersedes=int(record.tier_supersedes) if name_supersedes else -1,
+        )
         record.pin_count += 1
         self._offload_pins[op] = _OffloadPin(
             checkpoint_id, monotonic(), timeout_reclaimable=timeout_reclaimable
@@ -1167,6 +1192,9 @@ class PagedStateCheckpointCoordinator:
         self._max_ops_per_batch = 0
         # Published `(hash, scratch slot)` not yet begun, oldest first.
         self._scratch_queued: list[tuple[int, int]] = []
+        # hash -> the image its publishing request resumed from, for a
+        # queued scratch store (`_tier_parent`); taken when the store begins.
+        self._scratch_parent: dict[int, int] = {}
         # Scratch slots whose store rides the batch built last pass.
         self._scratch_issued: list[int] = []
         # The CPU tier beneath this one, or None. Not a member of
@@ -1202,6 +1230,8 @@ class PagedStateCheckpointCoordinator:
         # (`take_checkpoint_ops`, `publish_midstep`). Taken by
         # `rerank_checkpoints`.
         self._resumed_from: dict[int, int] = {}
+        # The CPU-tier image it was loaded from (`note_tier_resume`).
+        self._tier_resumed_from: dict[int, int] = {}
         self._stored_by: dict[int, list[int]] = {}
         self.checkpoints_demoted = 0
 
@@ -1273,6 +1303,9 @@ class PagedStateCheckpointCoordinator:
             self._scratch_queued.append((h, slot))
             if seq is not None:
                 self._stored_by.setdefault(id(seq), []).append(h)
+                parent = self._tier_parent(seq, h)
+                if parent != -1:
+                    self._scratch_parent[h] = parent
 
     def cancel_midstep(self, reservations: list[tuple]) -> None:
         """Hand back scratch slots whose forward never ran."""
@@ -1287,8 +1320,11 @@ class PagedStateCheckpointCoordinator:
                 self._scratch_queued = queued[i:]
                 return
             op = None
+            parent = self._scratch_parent.pop(h, -1)
             if not self.store.contains_or_pending(h):
                 op = self.store.begin_store(h, slot)
+            if op is not None and parent != -1:
+                self.store.set_tier_supersedes(h, parent)
             if op is None:
                 # Already stored, or no units for it: the scratch holds
                 # nothing anybody will read, and the forward that wrote it has
@@ -1432,10 +1468,34 @@ class PagedStateCheckpointCoordinator:
         if self.store.begin_restore(h, seq.state_slot) is None:
             return False
         self._resumed_from[id(seq)] = h
+        # Resumed from HBM after all: a tier load it had asked for is gone.
+        self._tier_resumed_from.pop(id(seq), None)
         predecessor = self.store.take_predecessor(h)
         if predecessor not in (-1, h) and self.store.demote(predecessor):
             self.checkpoints_demoted += 1
         return True
+
+    def note_tier_resume(self, seq: Sequence, h: int) -> None:
+        """`seq` resumes from the CPU tier's image `h`."""
+        self._tier_resumed_from[id(seq)] = int(h)
+
+    def forget_tier_resume(self, seq: Sequence) -> None:
+        """`seq`'s tier load was withdrawn or abandoned."""
+        self._tier_resumed_from.pop(id(seq), None)
+
+    def _tier_parent(self, seq: Sequence, h: int) -> int:
+        """The image (CPU tier, else HBM) `seq` resumed from, which its new
+        image `h` supersedes; -1 for none."""
+        sup = self._tier_resumed_from.get(id(seq), -1)
+        if sup == -1:
+            sup = self._resumed_from.get(id(seq), -1)
+        return -1 if sup == h else sup
+
+    def _note_tier_supersedes(self, seq: Sequence, h: int) -> None:
+        """A new image `h` of `seq` supersedes the image `seq` resumed from."""
+        sup = self._tier_parent(seq, h)
+        if sup != -1:
+            self.store.set_tier_supersedes(h, sup)
 
     def rerank_checkpoints(self, seq: Sequence) -> tuple[int, tuple[int, ...]]:
         """Re-rank `seq`'s checkpoints as its blocks are released, and return
@@ -1448,6 +1508,7 @@ class PagedStateCheckpointCoordinator:
         lands inside the successor's anchor block.
         """
         resumed = self._resumed_from.pop(id(seq), -1)
+        self._tier_resumed_from.pop(id(seq), None)
         stored = [h for h in self._stored_by.pop(id(seq), ()) if self.store.contains(h)]
         for h in stored:
             self.store.touch(h)
@@ -1498,6 +1559,7 @@ class PagedStateCheckpointCoordinator:
             self._store_ops.append(op)
             self.checkpoints_kept += 1
             self._stored_by.setdefault(id(seq), []).append(h)
+            self._note_tier_supersedes(seq, h)
         restores = self.store.take_restore_ops()
         if self._scratch_queued:
             self._take_scratch_stores(

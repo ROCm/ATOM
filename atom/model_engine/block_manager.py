@@ -5,7 +5,7 @@ import array
 import logging
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import islice
 from math import inf, isinf
 from time import monotonic
@@ -791,6 +791,10 @@ class BlockManager:
         are reserved up front. ``ref_count == 1`` blocks recycle their own unit
         and never fail.
         """
+        if self.paged_state_checkpoints is not None:
+            # Recomputed, not resumed: a tier image it loaded, or asked to
+            # load, is no ancestor of what it stores next.
+            self.paged_state_checkpoints.forget_tier_resume(seq)
         if not self.enable_prefix_caching:
             return True
         table = seq.block_table
@@ -2158,6 +2162,8 @@ class BlockManager:
             self._state_loads = [e for e in self._state_loads if e[0] != seq.id]
             if self.state_offload is not None:
                 self.state_offload.abandon_load(seq.id)
+            if self.paged_state_checkpoints is not None:
+                self.paged_state_checkpoints.forget_tier_resume(seq)
             seq.offload_joint.load_hash = -1
         if (
             self.paged_state_checkpoints is not None
@@ -2587,6 +2593,8 @@ class BlockManager:
             return False
         if not self.state_offload.request_load(seq.id, hit_hash):
             return False
+        if self.paged_state_checkpoints is not None:
+            self.paged_state_checkpoints.note_tier_resume(seq, hit_hash)
         seq.offload_joint.load_hash = hit_hash
         self._state_loads.append((seq.id, hit_hash, seq.state_slot))
         return True
@@ -2673,8 +2681,35 @@ class BlockManager:
             # report the worker's save half will never produce.
             return []
         out = self.paged_state_checkpoints.take_offload_stores(max_inflight)
-        self.state_offload.stores_attempted += len(out)
-        return out
+        # `op.supersedes` arrives as the image this store's request resumed
+        # from (its parent). Retire the parent's own parent instead: the
+        # parent was just resumed from, which is when HBM demotes its
+        # predecessor too -- once the parent is in the tier itself. A retired
+        # image other requests also resumed from, or one a load is still
+        # bringing back, stays put.
+        index = self.state_offload
+        handed = []
+        for op, units in out:
+            parent = int(op.supersedes)
+            retire = -1
+            if parent >= 0 and index.retires_superseded:
+                index.note_parent(int(op.prefix_hash), parent)
+                retire = index.parent_of(parent)
+                if (
+                    # the parent never reached the tier (its store failed,
+                    # was refused or is still in flight): the grandparent is
+                    # still the tier's fallback for this session
+                    parent not in index.hashes
+                    or retire in (int(op.prefix_hash), parent)
+                    or index.is_shared(retire)
+                    or index.is_loading(retire)
+                ):
+                    retire = -1
+            if retire != parent:
+                op = replace(op, supersedes=retire)
+            handed.append((op, units))
+        index.stores_attempted += len(handed)
+        return handed
 
     def settle_state_store(self, op, ok: bool, attempted: bool = True) -> None:
         """One store reported. Release the units, and index the hash if it landed.
@@ -2724,6 +2759,21 @@ class BlockManager:
         if ok:
             self.state_offload.stores_completed += 1
             self.state_offload.note_stored(int(op.prefix_hash))
+            # After indexing, so the index trims the retired image next. Only
+            # a demote this index accepts (not shared, no load pending) goes to
+            # the worker codec, on the next step's metadata
+            # (`publish_reorders`); the worker never demotes on its own.
+            # Checked again here: the parent may have left the index since
+            # hand-out (a touch found it gone, or this very store trimmed it),
+            # and then the grandparent is still the session's tier fallback.
+            superseded = int(op.supersedes)
+            parent = self.state_offload.parent_of(int(op.prefix_hash))
+            if (
+                superseded >= 0
+                and superseded != int(op.prefix_hash)
+                and parent in self.state_offload.hashes
+            ):
+                self.state_offload.demote(superseded)
         elif attempted:
             self.state_offload.stores_failed += 1
         else:

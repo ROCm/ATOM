@@ -33,6 +33,10 @@ _TIER_VERIFIED_MAX_S = 60.0
 _TIER_TOUCH_INTERVAL_S = 0.5
 
 
+#: Images whose resume count `StateOffloadIndex` keeps for `is_shared`.
+_USES_CAP = 1 << 14
+
+
 class StateOffloadIndex:
     """What is believed to be in LMCache, and what is being fetched back.
 
@@ -80,6 +84,26 @@ class StateOffloadIndex:
             margin = max(16, max_cpu_entries // 32)
             self._hash_cap = max(1, min(self._hash_cap, max_cpu_entries - margin))
         self.hashes_evicted = 0
+        # Resumes per image, HBM restores (`on_restore`) and landed tier loads
+        # together, whether or not the tier holds it yet: one resumed by more
+        # than one request is a shared prefix and is never demoted as
+        # superseded. Bounded, oldest use dropped first.
+        self._uses: OrderedDict[int, int] = OrderedDict()
+        # hash -> the image its storing request resumed from (bounded by
+        # `_hash_cap` plus in-flight stores: trimmed with the hash).
+        self._parent: dict[int, int] = {}
+        self.superseded_demoted = 0
+        self.superseded_rewarmed = 0
+        # Demoted and not used since (`_undemote`); demotes not yet handed to
+        # the connector, oldest first; demoted images in use again whose
+        # demote already went out, to move back in the codec.
+        self._demoted: set[int] = set()
+        self._demote_wanted: dict[int, None] = {}
+        self._rewarm_wanted: set[int] = set()
+        # Superseded images are retired only on a capped (LMCache) tier, whose
+        # codec evicts in this index's order. The Mooncake Store evicts on its
+        # own and has its own policy (`SupersededImages`).
+        self.retires_superseded = max_cpu_entries is not None and max_cpu_entries > 0
         # req_id -> hash, for loads offered and not yet settled. Keyed by
         # request because that is what comes back, on the same
         # `finished_loading`/`failed_loading` channel a KV load uses.
@@ -143,6 +167,12 @@ class StateOffloadIndex:
         """
         h = int(h)
         self.hashes.add(h)
+        # A fresh image of a demoted hash is warm again: drop a demote not yet
+        # sent, or rewarm the codec if it was.
+        self._undemote(h)
+        # ...and one the index trimmed after demoting it still has its demote
+        # queued: a fresh image must not be sent to the codec's evict end.
+        self._demote_wanted.pop(h, None)
         # Reinsert at the young end whether or not it was already present, so a
         # re-stored prefix is treated as freshly used, then trim the cold end.
         self._hash_lru.pop(h, None)
@@ -153,6 +183,7 @@ class StateOffloadIndex:
         while len(self._hash_lru) > self._hash_cap:
             old, _ = self._hash_lru.popitem(last=False)
             self.hashes.discard(old)
+            self._parent.pop(old, None)
             self._drop_touch_state(old)
             self.hashes_evicted += 1
 
@@ -160,11 +191,104 @@ class StateOffloadIndex:
         """Drop a hash whose load failed, so the next request does not retry."""
         self.hashes.discard(h)
         self._hash_lru.pop(h, None)
+        self._parent.pop(h, None)
         self._drop_touch_state(h)
         if self.retention is not None:
             self.retention.forgotten(h)
 
+    def note_parent(self, h: int, parent: int) -> None:
+        """`h` is being stored by a request that resumed from `parent`."""
+        self._parent[int(h)] = int(parent)
+        if len(self._parent) > 2 * self._hash_cap + 1024:
+            # Stores that never landed; drop what is no longer indexed.
+            for k in [k for k in self._parent if k not in self.hashes]:
+                del self._parent[k]
+
+    def parent_of(self, h: int) -> int:
+        """The image `h`'s storing request resumed from, or -1."""
+        return self._parent.get(int(h), -1)
+
+    def _count_use(self, h: int) -> None:
+        h = int(h)
+        self._uses[h] = self._uses.pop(h, 0) + 1
+        while len(self._uses) > _USES_CAP:
+            self._uses.popitem(last=False)
+
+    def is_shared(self, h: int) -> bool:
+        """Whether more than one request resumed from `h` (HBM or tier)."""
+        return self._uses.get(int(h), 0) > 1
+
+    def is_loading(self, h: int) -> bool:
+        """Whether a tier load of `h` is offered and not yet settled."""
+        return int(h) in self.pending_loads.values()
+
+    def demote(self, h: int) -> bool:
+        """A newer image of the same session landed: make `h` the first this
+        index trims, and queue the same demote for the worker codec
+        (`publish_reorders`). Not forgotten -- it is still loadable until it
+        is evicted. Refused while `h` is shared or a load of it is pending.
+
+        Decided here, not on the worker: only this index sees HBM restores
+        and offered loads, so the codec moves nothing the index would keep."""
+        h = int(h)
+        if (
+            not self.retires_superseded
+            or h in self._demoted  # already demoted: once, until used again
+            or h not in self._hash_lru
+            or self.is_shared(h)
+            or self.is_loading(h)
+        ):
+            return False
+        self._hash_lru.move_to_end(h, last=False)
+        self._demoted.add(h)
+        self._rewarm_wanted.discard(h)
+        self._demote_wanted[h] = None
+        self.superseded_demoted += 1
+        return True
+
+    def _undemote(self, h: int) -> None:
+        """A request resumes from, or loads, an image this index demoted: back
+        to the warm end here, and in the codec once the demote has gone out
+        (a demote not yet sent is just dropped)."""
+        if h not in self._demoted:
+            return
+        self._demoted.discard(h)
+        if h in self._demote_wanted:
+            del self._demote_wanted[h]
+        else:
+            self._rewarm_wanted.add(h)
+        if h in self._hash_lru:
+            self._hash_lru.move_to_end(h)
+
+    def publish_reorders(self, connector) -> None:
+        """Hand this pass's supersede demotes and rewarms to `connector`, for
+        the workers to apply before this step's loads and stores. Never
+        throttled: a dropped rewarm leaves an image in use at the evict end. A
+        connector that will not carry them turns the retirement off."""
+        if not (self._demote_wanted or self._rewarm_wanted):
+            return
+        demotes = list(self._demote_wanted)
+        rewarms = list(self._rewarm_wanted)
+        self._demote_wanted.clear()
+        self._rewarm_wanted.clear()
+        enqueue = getattr(connector, "enqueue_state_reorders", None)
+        if enqueue is not None and enqueue(demotes, rewarms):
+            self.superseded_rewarmed += len(rewarms)
+            return
+        logger.warning(
+            "state offload: %s does not carry state demotes; superseded CPU "
+            "state images are no longer retired early.",
+            type(connector).__name__,
+        )
+        self.retires_superseded = False
+        for h in self._demoted:
+            if h in self._hash_lru:
+                self._hash_lru.move_to_end(h)
+        self._demoted.clear()
+
     def _drop_touch_state(self, h: int) -> None:
+        self._demoted.discard(h)
+        self._rewarm_wanted.discard(h)
         self._touch_wanted.discard(h)
         self._touch_sent_at.pop(h, None)
         self._verified_at.pop(h, None)
@@ -324,6 +448,9 @@ class StateOffloadIndex:
             return False
         self.pending_loads[req_id] = int(h)
         self.loads_attempted += 1
+        # Its rewarm rides the same metadata as the load and is applied first,
+        # so no store queued ahead of the load evicts it.
+        self._undemote(int(h))
         return True
 
     def complete_load(self, req_id) -> None:
@@ -337,6 +464,7 @@ class StateOffloadIndex:
             if self.retention is not None:
                 self.retention.load_landed(self, req_id, h)
             self.loads_completed += 1
+            self._count_use(h)
             # The codec's `get` made this image its youngest; keep the same
             # order so the cap trims what the codec will trim.
             if h in self._hash_lru:
@@ -368,6 +496,9 @@ class StateOffloadIndex:
     def on_restore(self, h: int) -> None:
         """A request resumed from HBM image `h`. Passed on to the tier's
         retention policy, if it has one."""
+        self._count_use(h)
+        # Its prefix is in use again: its CPU image is no longer retired.
+        self._undemote(int(h))
         if self.retention is not None:
             self.retention.restored(self, int(h))
 
@@ -408,6 +539,11 @@ class StateOffloadIndex:
             # far past `indexed` means the state budget is smaller than the
             # reusable working set.
             "hashes_evicted": self.hashes_evicted,
+            # Images demoted because a newer image of the same session landed.
+            "superseded_demoted": self.superseded_demoted,
+            # Demoted images used again after the demote went out, whose
+            # rewarm was handed to the workers.
+            "superseded_rewarmed": self.superseded_rewarmed,
             # Hit refresh. `touch_misses`: images a touch found gone, which
             # left the index (one a load was already offered on also counts in
             # `loads_failed`). `loads_deferred_for_verify`: admission passes
