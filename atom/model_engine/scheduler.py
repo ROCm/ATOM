@@ -3685,8 +3685,9 @@ class Scheduler:
                 # would load; a gone image is forgotten and the retry plans
                 # without it. Base scheduler only: DecodeScheduler's
                 # `allocate_waiting` never passes `defer_unverified`, so it
-                # never holds.
+                # never holds. The heads behind it spend the bypass bound.
                 prefix_waiters.append(seq)
+                admission.has_bypass_charge = True
                 continue
             if not allocated:
                 # A state-less joint boundary could not be privatised without

@@ -1012,3 +1012,30 @@ def test_the_probes_park_behind_a_prefix_admitted_ahead_in_the_same_tick():
     ):
         sched.waiting.append(Sequence(tokens, BLOCK, has_per_req_cache=True))
     assert _probes_match_phase_2(sched)
+
+
+def test_a_request_held_for_its_image_verdict_charges_the_heads_behind_it(
+    monkeypatch,
+):
+    """A request held a pass for the state offload's verdict on its image
+    keeps its place, and every head behind it spends the bypass bound, so
+    Phase 2 admits at most `_prefix_bypass_limit` of them this pass."""
+    sched = Scheduler(
+        MockConfig(
+            num_kvcache_blocks=400,
+            max_num_seqs=64,
+            max_num_batched_tokens=4096,
+            max_model_len=4096,
+        )
+    )
+    held, ready = _seq(4), [_seq(4) for _ in range(20)]
+    for seq in (held, *ready):
+        sched.add(seq)
+    allocate = sched._allocate_admitted_prefill
+    monkeypatch.setattr(
+        sched,
+        "_allocate_admitted_prefill",
+        lambda seq, *args: None if seq is held else allocate(seq, *args),
+    )
+    assert _scheduled_ids(sched) == {seq.id for seq in ready[:16]}
+    assert sched._prefix_bypass_limit() == 16
