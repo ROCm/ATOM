@@ -480,16 +480,27 @@ impl PrefillError {
     }
 }
 
-/// A prefill leg running beside its decode: the spawned task and the failure
-/// it reports. A successful P reports nothing, so it never interrupts D.
-/// Cancel prefill on dispatch errors; successful streams can detach its drain.
+/// How long a decode server's DP size read by `--pd-decode-dp-ranks` stays fresh.
+const DECODE_DP_SIZE_RECHECK: Duration = Duration::from_secs(10);
+
 /// `--pd-decode-dp-ranks`: decode legs the router has open per DP engine of each
-/// decode server (leg sent -> response end), to send the next one to the least.
+/// decode server, to send the next one to the least. A leg counts from the moment
+/// the router opens it (just before sending it: D may still wait for admission or
+/// for the KV) until D's response ends or fails.
 struct DecodeRankLoad {
     ranks: usize,
     open: parking_lot::Mutex<HashMap<String, Vec<usize>>>,
     /// Where the scan starts: ties rotate over the engines.
     next: std::sync::atomic::AtomicUsize,
+    /// Each decode server's DP size as last read (vLLM `/metrics` engines). A server
+    /// whose size is not `ranks`, or cannot be read, gets no request.
+    dp_size: parking_lot::Mutex<HashMap<String, DecodeDpSize>>,
+}
+
+struct DecodeDpSize {
+    size: Result<usize, String>,
+    read_at: Instant,
+    rereading: bool,
 }
 
 /// One open decode leg on `rank` of the decode server `url`; dropping it closes it.
@@ -505,7 +516,94 @@ impl DecodeRankLoad {
             ranks,
             open: parking_lot::Mutex::new(HashMap::new()),
             next: std::sync::atomic::AtomicUsize::new(0),
+            dp_size: parking_lot::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// `Ok` if `worker` runs exactly `ranks` DP engines. The size is read once,
+    /// then again in the background whenever it is older than
+    /// [`DECODE_DP_SIZE_RECHECK`] (a restarted decode server may have another).
+    async fn verify(self: &Arc<Self>, worker: &dyn Worker) -> Result<(), String> {
+        let url = worker.url().to_string();
+        let api_key = worker.api_key().clone();
+        let known = {
+            let mut sizes = self.dp_size.lock();
+            sizes.get_mut(&url).map(|entry| {
+                if entry.read_at.elapsed() >= DECODE_DP_SIZE_RECHECK && !entry.rereading {
+                    entry.rereading = true;
+                    let load = self.clone();
+                    let (url, api_key) = (url.clone(), api_key.clone());
+                    tokio::spawn(async move {
+                        let size = Self::read_dp_size(&url, api_key.as_deref()).await;
+                        load.record_dp_size(&url, size);
+                    });
+                }
+                entry.size.clone()
+            })
+        };
+        let size = match known {
+            Some(size) => size,
+            None => {
+                let size = Self::read_dp_size(&url, api_key.as_deref()).await;
+                self.record_dp_size(&url, size.clone());
+                size
+            }
+        };
+        match size {
+            Ok(size) if size == self.ranks => Ok(()),
+            Ok(size) => Err(format!(
+                "--pd-decode-dp-ranks {} but decode server {} runs {} DP engines",
+                self.ranks, url, size
+            )),
+            Err(error) => Err(format!(
+                "--pd-decode-dp-ranks {}: cannot read the DP size of decode server {}: {}",
+                self.ranks, url, error
+            )),
+        }
+    }
+
+    async fn read_dp_size(url: &str, api_key: Option<&str>) -> Result<usize, String> {
+        crate::core::steps::worker::local::get_dp_info(
+            url,
+            api_key,
+            None,
+            crate::core::backend_profile::DpSizeSource::VllmMetrics,
+        )
+        .await
+        .map(|info| info.dp_size)
+    }
+
+    fn record_dp_size(&self, url: &str, size: Result<usize, String>) {
+        let mut sizes = self.dp_size.lock();
+        let changed = sizes.get(url).is_none_or(|entry| entry.size != size);
+        if changed {
+            match &size {
+                Ok(n) if *n == self.ranks => info!(
+                    decode_url = url,
+                    dp_size = n,
+                    "decode server DP size matches --pd-decode-dp-ranks"
+                ),
+                Ok(n) => error!(
+                    decode_url = url,
+                    dp_size = n,
+                    ranks = self.ranks,
+                    "decode server DP size differs from --pd-decode-dp-ranks: its requests fail"
+                ),
+                Err(e) => error!(
+                    decode_url = url,
+                    error = %e,
+                    "cannot read the decode server's DP size for --pd-decode-dp-ranks: its requests fail"
+                ),
+            }
+        }
+        sizes.insert(
+            url.to_string(),
+            DecodeDpSize {
+                size,
+                read_at: Instant::now(),
+                rereading: false,
+            },
+        );
     }
 
     /// Opens a leg on the engine of `url` with the fewest open legs.
@@ -541,6 +639,9 @@ impl Drop for DecodeRankGuard {
     }
 }
 
+/// A prefill leg running beside its decode: the spawned task and the failure
+/// it reports. A successful P reports nothing, so it never interrupts D.
+/// Cancel prefill on dispatch errors; successful streams can detach its drain.
 struct PrefillTask {
     handle: Option<tokio::task::JoinHandle<()>>,
     failed: futures_util::future::Fuse<tokio::sync::oneshot::Receiver<PrefillError>>,
@@ -1469,6 +1570,14 @@ impl PDRouter {
             Ok(guards) => guards,
             Err(response) => return response,
         };
+
+        // `--pd-decode-dp-ranks` must match D's DP size: refuse before P runs.
+        if let Some(load) = &self.decode_ranks {
+            if let Err(reason) = load.verify(decode.as_ref()).await {
+                error!(decode_url = %decode.url(), "{}", reason);
+                return error::service_unavailable("decode_dp_ranks_mismatch", reason);
+            }
+        }
 
         events::RequestPDSentEvent {
             prefill_url: prefill.url(),
@@ -3298,6 +3407,21 @@ mod tests {
         drop((a, c, d, e, other));
         assert_eq!(load.legs("http://d"), vec![0, 0, 0, 0]);
         assert_eq!(load.legs("http://d2"), vec![0, 0, 0, 0]);
+    }
+
+    #[tokio::test]
+    async fn decode_rank_load_needs_the_decode_servers_dp_size() {
+        let load = Arc::new(DecodeRankLoad::new(4));
+        let worker = BasicWorkerBuilder::new("http://127.0.0.1:9").build();
+        // Nothing listens: the size cannot be read, so the request fails.
+        let error = load.verify(&worker).await.unwrap_err();
+        assert!(error.contains("cannot read the DP size"), "{error}");
+        // A size other than --pd-decode-dp-ranks fails; the same size passes.
+        load.record_dp_size("http://127.0.0.1:9", Ok(8));
+        let error = load.verify(&worker).await.unwrap_err();
+        assert!(error.contains("runs 8 DP engines"), "{error}");
+        load.record_dp_size("http://127.0.0.1:9", Ok(4));
+        assert!(load.verify(&worker).await.is_ok());
     }
 
     #[test]
