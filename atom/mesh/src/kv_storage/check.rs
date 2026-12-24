@@ -17,7 +17,7 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use tracing::{info, warn};
 
-use super::vllm_keys::{event_hash, VllmBlockRule};
+use super::vllm_keys::{event_hash, VllmBlockRule, VllmBlockRuleConfig};
 use crate::kv_events::model::StoredBlock;
 
 /// Blocks from a chain's start the rule is held to: each hash chains the one before it, so
@@ -53,47 +53,60 @@ enum Verdict {
 /// without their tokens, or too few for the first one's lookahead tokens, as the start of
 /// a chain no longer than those.
 fn verdict(rule: &VllmBlockRule, blocks: &[StoredBlock]) -> Option<Verdict> {
-    let size = blocks.first()?.tokens.len();
-    let hash_block = rule.hash_block_tokens as usize;
-    if hash_block == 0 || size == 0 {
+    let engine_block_size = blocks.first()?.tokens.len();
+    let declared = rule.config();
+    if engine_block_size == 0 {
         return None;
     }
-    if size % hash_block != 0 {
+    if engine_block_size % declared.hash_block_size as usize != 0 {
         return Some(Verdict::Disagrees);
     }
     // Past those checked, the blocks that hold the last one's lookahead tokens: a rule's
-    // lookahead is 64 tokens at most (`VllmBlockRule::check`), so at most 64 blocks more,
-    // and under 64 tokens past those of five blocks, copied for the time of the check.
-    let ahead = (rule.lookahead_tokens as usize).div_ceil(size);
-    let taken = &blocks[..blocks.len().min(CHECK_BLOCKS + ahead)];
-    if taken.iter().any(|block| block.tokens.len() != size) {
+    // lookahead is 64 tokens at most (`vllm_keys`), so at most 64 blocks more, and under
+    // 64 tokens past those of five blocks, copied for the time of the check.
+    let num_lookahead_blocks = (declared.num_lookahead_tokens as usize).div_ceil(engine_block_size);
+    let taken = &blocks[..blocks.len().min(CHECK_BLOCKS + num_lookahead_blocks)];
+    if taken
+        .iter()
+        .any(|block| block.tokens.len() != engine_block_size)
+    {
         return None;
     }
     let tokens: Vec<u32> = (taken.iter())
         .flat_map(|block| block.tokens.iter().copied())
         .collect();
-    let sized = VllmBlockRule {
-        block_tokens: u32::try_from(size).ok()?,
-        ..rule.clone()
-    };
+    // The rule with the engine's blocks for its stored ones: no rule, and so no verdict,
+    // where they are longer than a rule's block may be.
+    let sized = VllmBlockRule::try_from(VllmBlockRuleConfig {
+        block_size: u32::try_from(engine_block_size).ok()?,
+        ..declared.clone()
+    })
+    .ok()?;
     let hashes = sized.block_hashes(&tokens, CHECK_BLOCKS);
     if hashes.is_empty() {
         return None;
     }
     let agrees = (hashes.iter().zip(taken)).all(|(hash, block)| event_hash(hash) == block.hash.0);
     Some(match agrees {
-        true => Verdict::Agrees(first_key(rule, blocks, size)),
+        true => Verdict::Agrees(first_key(rule, blocks, engine_block_size)),
         false => Verdict::Disagrees,
     })
 }
 
-/// The key of the prompt's first stored block, where `blocks`, of `size` tokens each, hold
-/// its tokens and its lookahead tokens: as many of them as that takes, which may be more
-/// than the rule is held to.
-fn first_key(rule: &VllmBlockRule, blocks: &[StoredBlock], size: usize) -> Option<String> {
-    let needed = rule.first_key_tokens().div_ceil(size);
+/// The key of the prompt's first stored block, where `blocks`, of `engine_block_size`
+/// tokens each, hold its tokens and its lookahead tokens: as many of them as that takes,
+/// which may be more than the rule is held to.
+fn first_key(
+    rule: &VllmBlockRule,
+    blocks: &[StoredBlock],
+    engine_block_size: usize,
+) -> Option<String> {
+    let needed = rule.first_key_tokens().div_ceil(engine_block_size);
     let held = blocks.get(..needed)?;
-    if held.iter().any(|block| block.tokens.len() != size) {
+    if held
+        .iter()
+        .any(|block| block.tokens.len() != engine_block_size)
+    {
         return None;
     }
     let tokens: Vec<u32> = (held.iter())
@@ -106,15 +119,19 @@ fn first_key(rule: &VllmBlockRule, blocks: &[StoredBlock], size: usize) -> Optio
 /// hold, where they are too few for its key: the blocks that continue the chain hold
 /// the rest. None where they hold them all, or not their tokens.
 fn first_tokens(rule: &VllmBlockRule, blocks: &[StoredBlock]) -> Option<First> {
-    let size = blocks.first()?.tokens.len();
-    let whole = blocks.len() * size >= rule.first_key_tokens();
-    if size == 0 || whole || blocks.iter().any(|block| block.tokens.len() != size) {
+    let engine_block_size = blocks.first()?.tokens.len();
+    let whole = blocks.len() * engine_block_size >= rule.first_key_tokens();
+    let even = (blocks.iter()).all(|block| block.tokens.len() == engine_block_size);
+    if engine_block_size == 0 || whole || !even {
         return None;
     }
     let tokens = (blocks.iter())
         .flat_map(|block| block.tokens.iter().copied())
         .collect();
-    Some(First { tokens, size })
+    Some(First {
+        tokens,
+        engine_block_size,
+    })
 }
 
 /// A declared store's rule against its readers' chains, as `/kv_storage/sources` shows it.
@@ -177,12 +194,13 @@ struct Reader {
     first: Option<First>,
 }
 
-/// The first tokens of a chain, in blocks of `size`: fewer than the first stored block's
-/// and its lookahead tokens (`VllmBlockRule::first_key_tokens`), so 65,600 at most.
+/// The first tokens of a chain, in blocks of `engine_block_size`: fewer than the first
+/// stored block's and its lookahead tokens (`VllmBlockRule::first_key_tokens`), so 65,600
+/// at most.
 #[derive(Debug)]
 struct First {
     tokens: Vec<u32>,
-    size: usize,
+    engine_block_size: usize,
 }
 
 impl State {
@@ -303,8 +321,8 @@ impl Checks {
                         source,
                         worker,
                         "The engine hashes its blocks otherwise than the declared store's rule \
-                         (hash, seed, hash_block_tokens, lookahead_tokens): the store is not \
-                         asked for the worker"
+                         (hash_algo, seed, hash_block_size, num_lookahead_tokens): the store is \
+                         not asked for the worker"
                     );
                 }
             }
@@ -333,7 +351,7 @@ impl Checks {
                 return false;
             };
             for block in blocks {
-                if block.tokens.len() != first.size {
+                if block.tokens.len() != first.engine_block_size {
                     return false;
                 }
                 if first.tokens.len() < needed {
@@ -427,6 +445,7 @@ pub(super) mod tests {
         model::{EngineHash, KvEvent},
         wire::{open, Followed},
     };
+    use crate::kv_storage::vllm_keys::HashAlgo;
 
     /// Keys an engine wrote, with the hashes its KV events carried of the same blocks
     /// (`gen_vllm_store_keys_dsv41.py`).
@@ -436,30 +455,39 @@ pub(super) mod tests {
     const ENGINE_EVENTS: &str =
         include_str!("../../tests/fixtures/kv_events/vllm_dsv41_capture.jsonl");
 
-    fn rule(hash_block: u32, block: u32, lookahead: u32) -> VllmBlockRule {
-        VllmBlockRule {
+    fn rule(hash_block_size: u32, block_size: u32, num_lookahead_tokens: u32) -> VllmBlockRule {
+        VllmBlockRule::try_from(VllmBlockRuleConfig {
             key_prefix: "m@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0".into(),
-            hash: Default::default(),
+            hash_algo: Default::default(),
             seed: "0".into(),
-            hash_block_tokens: hash_block,
-            block_tokens: block,
-            lookahead_tokens: lookahead,
-        }
+            hash_block_size,
+            block_size,
+            num_lookahead_tokens,
+        })
+        .unwrap()
     }
 
-    /// The first blocks of `tokens`, of `size` each, as an engine that hashes by `rule`
-    /// publishes them: each named by the low 64 bits of the chain's hash at its end.
+    /// `rule` with `change` made to what it declares.
+    pub(in crate::kv_storage) fn changed(
+        rule: &VllmBlockRule,
+        change: impl FnOnce(&mut VllmBlockRuleConfig),
+    ) -> VllmBlockRule {
+        let mut config = rule.config().clone();
+        change(&mut config);
+        VllmBlockRule::try_from(config).unwrap()
+    }
+
+    /// The first blocks of `tokens`, of `engine_block_size` each, as an engine that hashes
+    /// by `rule` publishes them: each named by the low 64 bits of the chain's hash at its
+    /// end.
     pub(in crate::kv_storage) fn published(
         rule: &VllmBlockRule,
         tokens: &[u32],
-        size: usize,
+        engine_block_size: usize,
     ) -> Vec<StoredBlock> {
-        let sized = VllmBlockRule {
-            block_tokens: size as u32,
-            ..rule.clone()
-        };
+        let sized = changed(rule, |rule| rule.block_size = engine_block_size as u32);
         let hashes = sized.block_hashes(tokens, usize::MAX);
-        (hashes.iter().zip(tokens.chunks_exact(size)))
+        (hashes.iter().zip(tokens.chunks_exact(engine_block_size)))
             .map(|(hash, tokens)| StoredBlock {
                 hash: EngineHash(event_hash(hash)),
                 tokens: tokens.into(),
@@ -498,14 +526,8 @@ pub(super) mod tests {
         assert_eq!(verdict(&wide, &blocks[..5]), Some(Verdict::Agrees(None)));
         // Another seed, hash block, algorithm or lookahead is another chain. So is a hash
         // block the engine's blocks are no whole number of: 5 or 32 tokens against 16.
-        let cbor = VllmBlockRule {
-            hash: crate::kv_storage::HashAlgo::Sha256Cbor,
-            ..engine.clone()
-        };
-        let reseeded = VllmBlockRule {
-            seed: "1".into(),
-            ..engine.clone()
-        };
+        let cbor = changed(&engine, |rule| rule.hash_algo = HashAlgo::Sha256Cbor);
+        let reseeded = changed(&engine, |rule| rule.seed = "1".into());
         let others = [
             reseeded,
             rule(16, 16, 0),
@@ -546,12 +568,13 @@ pub(super) mod tests {
         };
         assert_eq!(verdict(&engine, &[bare]), None);
         // A hash block's lookahead tokens are the next block's: one block alone has none.
-        let ahead = rule(8, 16, 2);
-        let blocks = published(&ahead, &tokens, 16);
+        let with_lookahead = rule(8, 16, 2);
+        let blocks = published(&with_lookahead, &tokens, 16);
         assert_eq!(blocks.len(), 3);
-        assert_eq!(verdict(&ahead, &blocks[..1]), None);
-        let first = ahead.block_keys(&tokens, 1).pop();
-        assert_eq!(verdict(&ahead, &blocks[..2]), Some(Verdict::Agrees(first)));
+        assert_eq!(verdict(&with_lookahead, &blocks[..1]), None);
+        let first = with_lookahead.block_keys(&tokens, 1).pop();
+        let agrees = Some(Verdict::Agrees(first));
+        assert_eq!(verdict(&with_lookahead, &blocks[..2]), agrees);
     }
 
     /// A hash block's lookahead tokens may span many of the engine's blocks, 64 tokens of
@@ -571,10 +594,7 @@ pub(super) mod tests {
             verdict(&engine, &blocks),
             Some(Verdict::Agrees(first.clone()))
         );
-        let reseeded = VllmBlockRule {
-            seed: "1".into(),
-            ..engine.clone()
-        };
+        let reseeded = changed(&engine, |rule| rule.seed = "1".into());
         for other in [reseeded, rule(4, 4, 63), rule(4, 4, 0)] {
             assert_eq!(
                 verdict(&other, &blocks),
@@ -609,16 +629,17 @@ pub(super) mod tests {
         for case in ENGINE_KEYS.lines() {
             let case: Value = serde_json::from_str(case).unwrap();
             let rule: VllmBlockRule = serde_json::from_value(serde_json::json!({
-                "key_prefix": case["key_prefix"], "hash": case["hash"], "seed": case["seed"],
-                "hash_block_tokens": case["hash_block_tokens"],
-                "block_tokens": case["block_tokens"],
-                "lookahead_tokens": case["lookahead_tokens"],
+                "key_prefix": case["key_prefix"], "hash_algo": case["hash_algo"],
+                "seed": case["seed"],
+                "hash_block_size": case["hash_block_size"],
+                "block_size": case["block_size"],
+                "num_lookahead_tokens": case["num_lookahead_tokens"],
             }))
             .unwrap();
             let tokens: Vec<u32> = serde_json::from_value(case["tokens"].clone()).unwrap();
             let hashes: Vec<String> = serde_json::from_value(case["event_hashes"].clone()).unwrap();
-            let size = rule.block_tokens as usize;
-            let blocks: Vec<StoredBlock> = (hashes.iter().zip(tokens.chunks_exact(size)))
+            let block_size = rule.config().block_size as usize;
+            let blocks: Vec<StoredBlock> = (hashes.iter().zip(tokens.chunks_exact(block_size)))
                 .map(|(hash, tokens)| StoredBlock {
                     hash: EngineHash(hash.parse().unwrap()),
                     tokens: tokens.into(),
@@ -631,10 +652,7 @@ pub(super) mod tests {
                 "{}",
                 case["name"]
             );
-            let reseeded = VllmBlockRule {
-                seed: "vllm-none-hash".into(),
-                ..rule
-            };
+            let reseeded = changed(&rule, |rule| rule.seed = "vllm-none-hash".into());
             assert_eq!(verdict(&reseeded, &blocks), Some(Verdict::Disagrees));
             cases += 1;
         }
@@ -646,14 +664,15 @@ pub(super) mod tests {
     #[test]
     fn the_chains_a_running_rank_published_agree_with_that_rule() {
         let case: Value = serde_json::from_str(ENGINE_KEYS.lines().next().unwrap()).unwrap();
-        let engine = VllmBlockRule {
+        let engine = VllmBlockRule::try_from(VllmBlockRuleConfig {
             key_prefix: case["key_prefix"].as_str().unwrap().into(),
-            hash: Default::default(),
+            hash_algo: Default::default(),
             seed: "0".into(),
-            hash_block_tokens: 128,
-            block_tokens: 128,
-            lookahead_tokens: 0,
-        };
+            hash_block_size: 128,
+            block_size: 128,
+            num_lookahead_tokens: 0,
+        })
+        .unwrap();
         let mut followed = Followed::new(128);
         let mut starts = 0;
         for line in ENGINE_EVENTS.lines() {
@@ -674,10 +693,7 @@ pub(super) mod tests {
                 assert!(key.is_some(), "{}", sample["name"]);
                 assert_eq!(verdict(&engine, &blocks), Some(Verdict::Agrees(key)));
                 // vLLM's default seed, which these engines' PYTHONHASHSEED replaced.
-                let unseeded = VllmBlockRule {
-                    seed: "vllm-none-hash".into(),
-                    ..engine.clone()
-                };
+                let unseeded = changed(&engine, |rule| rule.seed = "vllm-none-hash".into());
                 assert_eq!(verdict(&unseeded, &blocks), Some(Verdict::Disagrees));
                 starts += 1;
             }
@@ -768,10 +784,7 @@ pub(super) mod tests {
         // the fewest the rule can be held to: one, or two where a hash block has lookahead
         // tokens, which are the next block's.
         for (declared, whole, fewest) in [(rule(8, 64, 0), 4, 1), (rule(8, 32, 2), 3, 2)] {
-            let engine = VllmBlockRule {
-                block_tokens: 16,
-                ..declared.clone()
-            };
+            let engine = changed(&declared, |rule| rule.block_size = 16);
             let blocks = published(&engine, &tokens, 16);
             let key = declared.block_keys(&tokens, 1).pop().unwrap();
             let read = || {
@@ -803,10 +816,7 @@ pub(super) mod tests {
             assert!(!checks.continued(100.0, &declared, a, rest));
             assert!(started(&checks, 100.0, &blocks[..fewest]));
             assert!(!checks.continued(100.0, &declared, (a.0, 2), rest));
-            let reseeded = VllmBlockRule {
-                seed: "1".into(),
-                ..engine.clone()
-            };
+            let reseeded = changed(&engine, |rule| rule.seed = "1".into());
             let other = published(&reseeded, &tokens, 16);
             assert!(started(&checks, 100.0, &blocks[..fewest]));
             assert!(!started(&checks, 100.0, &other[..fewest]) && checks.disagrees(a.0));

@@ -308,13 +308,25 @@ mod tests {
     async fn a_declared_store_answers_for_the_workers_it_names() {
         use std::time::Duration;
 
-        use crate::kv_storage::{KeyRule, StorageBackend, StorageSourceConfig, VllmBlockRule};
+        use crate::kv_storage::{
+            vllm_keys::{VllmBlockRule, VllmBlockRuleConfig},
+            KeyRule, StorageBackend, StorageSourceConfig,
+        };
 
         let (workers, hits) = workers_and_hits();
         // The store's one pool holds the first 5 of the prompt's 6 blocks of 2 tokens.
         let pool = Arc::new(Pool::default());
         pool.held.store(5, Ordering::Relaxed);
         let admin = format!("http://127.0.0.1:{}", serve(pool.clone()).await);
+        let rule = VllmBlockRule::try_from(VllmBlockRuleConfig {
+            key_prefix: "model@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0".into(),
+            hash_algo: Default::default(),
+            seed: "0".into(),
+            hash_block_size: 2,
+            block_size: 2,
+            num_lookahead_tokens: 0,
+        })
+        .unwrap();
         // The tiers of that store, declared for `readers` at a weight of 1.
         let reading = |readers: &[&str]| {
             let stores = StorageSources::new(9003, Duration::from_secs(10), reqwest::Client::new());
@@ -322,14 +334,7 @@ mod tests {
                 id: "p-store".into(),
                 model: "model".into(),
                 backend: StorageBackend::MooncakeAdmin(vec![admin.clone()]),
-                key_rule: KeyRule::VllmBlock(VllmBlockRule {
-                    key_prefix: "model@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0".into(),
-                    hash: Default::default(),
-                    seed: "0".into(),
-                    hash_block_tokens: 2,
-                    block_tokens: 2,
-                    lookahead_tokens: 0,
-                }),
+                key_rule: KeyRule::VllmBlock(rule.clone()),
                 readers: readers.iter().map(|reader| reader.to_string()).collect(),
             });
             for url in URLS {

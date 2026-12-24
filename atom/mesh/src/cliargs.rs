@@ -429,8 +429,8 @@ pub struct CliArgs {
     /// for each store. For the store of vLLM's Mooncake Store connector:
     /// {"id":"p-store","model":"<served model>","backend":{"mooncake_admin":["http://<master
     /// host>:<its metrics port>"]},"key_rule":{"vllm_block":{"key_prefix":"<model
-    /// dir>@tp_rank:0@pcp0@dcp0@pp_rank:0@group:<the stored group's number>","hash":"sha256","seed":"<the
-    /// engines' PYTHONHASHSEED, else leave out>","hash_block_tokens":<N>,"block_tokens":<N>}},"readers":["http://<prefill
+    /// dir>@tp_rank:0@pcp0@dcp0@pp_rank:0@group:<the stored group's number>","hash_algo":"sha256","seed":"<the
+    /// engines' PYTHONHASHSEED, else leave out>","hash_block_size":<N>,"block_size":<N>}},"readers":["http://<prefill
     /// host>:*"]}. /kv_storage/sources shows it, the workers that read it, and its rule
     /// against the block hashes their engines publish (rule_check)
     #[arg(long = "kv-storage-source", value_parser = parse_storage_source, help_heading = "Routing Policy")]
@@ -1294,7 +1294,7 @@ mod tests {
     fn cli_kv_storage_sources_map_to_router_config() {
         let source = |id: &str| {
             format!(
-                r#"{{"id":"{id}","model":"m","backend":{{"mooncake_admin":["http://10.0.0.9:20472"]}},"key_rule":{{"vllm_block":{{"key_prefix":"m@tp_rank:0@pcp0@dcp0@pp_rank:0@group:4","seed":"0","hash_block_tokens":8,"block_tokens":128}}}},"readers":["http://10.0.0.5:*"]}}"#
+                r#"{{"id":"{id}","model":"m","backend":{{"mooncake_admin":["http://10.0.0.9:20472"]}},"key_rule":{{"vllm_block":{{"key_prefix":"m@tp_rank:0@pcp0@dcp0@pp_rank:0@group:4","seed":"0","hash_block_size":8,"block_size":128}}}},"readers":["http://10.0.0.5:*"]}}"#
             )
         };
         let (first, second) = (source("p-store"), source("q-store"));
@@ -1309,7 +1309,7 @@ mod tests {
         // One the router could not read is refused on the command line.
         for bad in [
             "{}".to_string(),
-            first.replace(r#""hash_block_tokens":8"#, r#""hash_block_tokens":5"#),
+            first.replace(r#""hash_block_size":8"#, r#""hash_block_size":5"#),
             first.replace(r#"["http://10.0.0.5:*"]"#, "[]"),
         ] {
             let args = CliArgs::try_parse_from(["atomesh", "--kv-storage-source", &bad]);

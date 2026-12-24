@@ -120,7 +120,7 @@ impl Rule {
     fn chunk_tokens(&self) -> u32 {
         match self {
             Self::Atom(report) => report.chunk_tokens,
-            Self::Vllm(rule) => rule.block_tokens,
+            Self::Vllm(rule) => rule.config().block_size,
         }
     }
 
@@ -130,7 +130,7 @@ impl Rule {
         match self {
             Self::Atom(_) => mooncake::BATCH_KEYS,
             Self::Vllm(rule) => {
-                let key = rule.key_prefix.len() + 1 + 64;
+                let key = rule.config().key_prefix.len() + 1 + 64;
                 (4096 / key).clamp(1, mooncake::BATCH_KEYS / 2)
             }
         }
@@ -307,10 +307,28 @@ mod tests {
     use crate::{
         kv_events::ChainWatch,
         kv_storage::{
-            check::{tests::published, RuleCheck, Written},
+            check::{
+                tests::{changed, published},
+                RuleCheck, Written,
+            },
+            vllm_keys::VllmBlockRuleConfig,
             KeyRule, StorageBackend, StorageSourceConfig, StorageSources,
         },
     };
+
+    /// vLLM's connector's keys under `key_prefix`, of blocks of `block_size` tokens hashed
+    /// `hash_block_size` at a time from the seed `0`.
+    fn block_rule(key_prefix: &str, hash_block_size: u32, block_size: u32) -> VllmBlockRule {
+        VllmBlockRule::try_from(VllmBlockRuleConfig {
+            key_prefix: key_prefix.into(),
+            hash_algo: Default::default(),
+            seed: "0".into(),
+            hash_block_size,
+            block_size,
+            num_lookahead_tokens: 0,
+        })
+        .unwrap()
+    }
 
     #[test]
     fn the_engine_loads_a_hit_that_adds_enough_past_its_device_cache() {
@@ -570,14 +588,7 @@ mod tests {
             };
             // A declared store of blocks of 16 too, which holds the prompt's first. Its
             // admin URL is given with a trailing slash.
-            let rule = VllmBlockRule {
-                key_prefix: "m@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0".into(),
-                hash: Default::default(),
-                seed: "0".into(),
-                hash_block_tokens: 16,
-                block_tokens: 16,
-                lookahead_tokens: 0,
-            };
+            let rule = block_rule("m@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0", 16, 16);
             let (declared_admin, _) = counted_pool(rule.block_keys(&prompt, 1), false).await;
             let declared = StorageSourceConfig {
                 id: "p-store".into(),
@@ -613,22 +624,16 @@ mod tests {
         }
     }
 
-    /// A store declared for every worker of `m`, of blocks of `block` tokens, whose pool
-    /// answers as `admin`.
-    async fn declared_store(id: &str, block: u32, admin: Arc<Admin>) -> StorageSourceConfig {
+    /// A store declared for every worker of `m`, of blocks of `block_size` tokens, whose
+    /// pool answers as `admin`.
+    async fn declared_store(id: &str, block_size: u32, admin: Arc<Admin>) -> StorageSourceConfig {
         let url = source(admin).await.admins.remove(0);
+        let key_prefix = "m@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0";
         StorageSourceConfig {
             id: id.into(),
             model: "m".into(),
             backend: StorageBackend::MooncakeAdmin(vec![url]),
-            key_rule: KeyRule::VllmBlock(VllmBlockRule {
-                key_prefix: "m@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0".into(),
-                hash: Default::default(),
-                seed: "0".into(),
-                hash_block_tokens: block,
-                block_tokens: block,
-                lookahead_tokens: 0,
-            }),
+            key_rule: KeyRule::VllmBlock(block_rule(key_prefix, block_size, block_size)),
             readers: vec!["http://*".into()],
         }
     }
@@ -726,15 +731,8 @@ mod tests {
     }
 
     /// A vLLM engine's rule of blocks of 16, hashed whole from seed "0".
-    fn block_rule() -> VllmBlockRule {
-        VllmBlockRule {
-            key_prefix: "m@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0".into(),
-            hash: Default::default(),
-            seed: "0".into(),
-            hash_block_tokens: 16,
-            block_tokens: 16,
-            lookahead_tokens: 0,
-        }
+    fn rule_of_16() -> VllmBlockRule {
+        block_rule("m@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0", 16, 16)
     }
 
     /// A store declared with `rule` to the workers of model `m`, its pools at `admins`.
@@ -761,7 +759,7 @@ mod tests {
     async fn a_declared_store_is_not_asked_for_a_reader_whose_engine_hashes_otherwise() {
         let (a, b) = ("http://a:8000", "http://b:8000");
         let prompt: Vec<u32> = (0..64).collect();
-        let rule = block_rule();
+        let rule = rule_of_16();
         let (admin, asked) = counted_pool(rule.block_keys(&prompt, usize::MAX), false).await;
         let sources = StorageSources::new(9003, Duration::from_secs(10), reqwest::Client::new());
         declare(&sources, "p-store", &rule, &[&admin]);
@@ -771,10 +769,7 @@ mod tests {
         let cached = sources.cached_tokens(&prompt, &[(a, 0), (b, 16)]).await;
         assert_eq!(cached, [Some(48), Some(48)]);
         // a's engine starts a chain as the rule hashes it, b's from another seed.
-        let reseeded = VllmBlockRule {
-            seed: "1".into(),
-            ..rule.clone()
-        };
+        let reseeded = changed(&rule, |rule| rule.seed = "1".into());
         let told = |worker: &str, rule: &VllmBlockRule| {
             let registration = sources.watches(worker).unwrap();
             sources.chain_started(worker, registration, now(), &published(rule, &prompt, 16));
@@ -820,16 +815,14 @@ mod tests {
     #[tokio::test]
     async fn a_declared_store_is_asked_for_the_blocks_its_readers_stored() {
         let a = "http://a:8000";
-        let rule = block_rule();
+        let rule = rule_of_16();
         let chain = |from: u32| -> Vec<u32> { (from..from + 32).collect() };
         let holding = pool(rule.block_keys(&chain(0), 1), false).await;
         let sources = StorageSources::new(9003, Duration::from_secs(10), reqwest::Client::new());
         declare(&sources, "p-store", &rule, &[&holding]);
         // Another prefix than the engines write under, and a pool that does not answer.
-        let misnamed = VllmBlockRule {
-            key_prefix: "m@tp_rank:0@pcp0@dcp0@pp_rank:0@group:4".into(),
-            ..rule.clone()
-        };
+        let other_group = "m@tp_rank:0@pcp0@dcp0@pp_rank:0@group:4";
+        let misnamed = changed(&rule, |rule| rule.key_prefix = other_group.into());
         let empty = pool(Vec::new(), false).await;
         declare(&sources, "misnamed", &misnamed, &[&empty]);
         declare(&sources, "down", &rule, &["http://127.0.0.1:9"]);
@@ -891,10 +884,7 @@ mod tests {
         );
         // A first stored block that comes in two stores, its tokens in the second, is
         // asked for as well: of a store declared with blocks of 32, the pool holds it.
-        let wide = VllmBlockRule {
-            block_tokens: 32,
-            ..rule.clone()
-        };
+        let wide = changed(&rule, |rule| rule.block_size = 32);
         let both = pool(wide.block_keys(&chain(2000), 1), false).await;
         declare(&sources, "wide", &wide, &[&both]);
         sources.join(a, "m");
@@ -916,10 +906,7 @@ mod tests {
     async fn a_request_that_hangs_does_not_undo_what_the_pool_answers_of_the_others() {
         let a = "http://a:8000";
         // Keys of 265 bytes: 15 a request, so the 16 chains kept take two.
-        let rule = VllmBlockRule {
-            key_prefix: format!("{}@group:0", "m".repeat(192)),
-            ..block_rule()
-        };
+        let rule = block_rule(&format!("{}@group:0", "m".repeat(192)), 16, 16);
         assert_eq!(Rule::Vllm(rule.clone()).batch_keys(), 15);
         // A pool that holds every key, and never answers a request for one key alone.
         let answer = |Query(query): Query<HashMap<String, String>>| async move {
@@ -965,7 +952,7 @@ mod tests {
     #[tokio::test]
     async fn a_pool_that_hangs_does_not_undo_what_another_answers() {
         let a = "http://a:8000";
-        let rule = block_rule();
+        let rule = rule_of_16();
         let chain = |from: u32| -> Vec<u32> { (from..from + 32).collect() };
         let holding = pool(rule.block_keys(&chain(0), 1), false).await;
         let slow = Arc::new(Admin::default());
@@ -1075,18 +1062,12 @@ mod tests {
     }
 
     /// A vLLM engine's store, of the pool at `admin`: its connector's keys of blocks of
-    /// `block` tokens, hashed `hash_block` at a time.
-    fn vllm_store(admin: String, hash_block: u32, block: u32) -> Read {
+    /// `block_size` tokens, hashed `hash_block_size` at a time.
+    fn vllm_store(admin: String, hash_block_size: u32, block_size: u32) -> Read {
+        let key_prefix = "m@tp_rank:0@pcp0@dcp0@pp_rank:0@group:4";
         Read {
             id: "p-store".into(),
-            rule: Rule::Vllm(VllmBlockRule {
-                key_prefix: "m@tp_rank:0@pcp0@dcp0@pp_rank:0@group:4".into(),
-                hash: Default::default(),
-                seed: "0".into(),
-                hash_block_tokens: hash_block,
-                block_tokens: block,
-                lookahead_tokens: 0,
-            }),
+            rule: Rule::Vllm(block_rule(key_prefix, hash_block_size, block_size)),
             admins: vec![admin],
             readable: true,
             lookups: Arc::default(),
@@ -1152,10 +1133,10 @@ mod tests {
         assert_eq!(read.lookups.in_flight.load(Ordering::Relaxed), 0);
         // A long prefix makes long keys: 15 of them fill a request's URL, five requests.
         admin.asked.store(0, Ordering::Relaxed);
-        let mut long = vllm_store(url, 2, 2);
-        if let Rule::Vllm(rule) = &mut long.rule {
-            rule.key_prefix = "p".repeat(200);
-        }
+        let long = Read {
+            rule: Rule::Vllm(block_rule(&"p".repeat(200), 2, 2)),
+            ..vllm_store(url, 2, 2)
+        };
         let cached = estimate(&long, &reqwest::Client::new(), &prompt, 0).await;
         assert_eq!(cached, Some(140));
         assert_eq!(admin.asked.load(Ordering::Relaxed), 5);

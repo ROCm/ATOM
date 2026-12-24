@@ -149,18 +149,18 @@ impl StorageSourceConfig {
         if !(1..=1024).contains(&self.readers.len()) {
             return Err("readers must list 1 to 1024 worker URLs or patterns".into());
         }
+        // The rule passed its own check when it was made (`VllmBlockRule`). The lookup asks
+        // for `keys=k1,k2`: the admin service decodes the value and then splits it at every
+        // comma, so a key with one cannot be asked for, encoded or not.
         let KeyRule::VllmBlock(rule) = &self.key_rule;
-        // The lookup asks for `keys=k1,k2`: the admin service decodes the value and then
-        // splits it at every comma, so a key with one cannot be asked for, encoded or not.
-        if rule.key_prefix.contains(',') {
+        if rule.config().key_prefix.contains(',') {
             return Err(
                 "key_rule.vllm_block: key_prefix must not hold a comma: the store cannot \
                  be asked for such a key"
                     .into(),
             );
         }
-        rule.check()
-            .map_err(|e| format!("key_rule.vllm_block: {e}"))
+        Ok(())
     }
 }
 
@@ -685,6 +685,7 @@ fn source_id(sources: &[StorageSource], namespace: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kv_storage::vllm_keys::VllmBlockRuleConfig;
 
     fn store(namespace: &str, masters: &[&str]) -> OffloadReport {
         OffloadReport {
@@ -837,20 +838,26 @@ mod tests {
         }
     }
 
+    /// vLLM's connector's keys of blocks of 16 under `key_prefix`.
+    fn block_rule(key_prefix: &str) -> VllmBlockRule {
+        VllmBlockRule::try_from(VllmBlockRuleConfig {
+            key_prefix: key_prefix.into(),
+            hash_algo: Default::default(),
+            seed: "0".into(),
+            hash_block_size: 16,
+            block_size: 16,
+            num_lookahead_tokens: 0,
+        })
+        .unwrap()
+    }
+
     /// A store declared to the router, with vLLM's connector's keys of blocks of 16.
     fn declared(id: &str, model: &str, readers: &[&str]) -> StorageSourceConfig {
         StorageSourceConfig {
             id: id.into(),
             model: model.into(),
             backend: StorageBackend::MooncakeAdmin(vec!["http://10.0.0.9:9003".into()]),
-            key_rule: KeyRule::VllmBlock(VllmBlockRule {
-                key_prefix: "m@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0".into(),
-                hash: Default::default(),
-                seed: "0".into(),
-                hash_block_tokens: 16,
-                block_tokens: 16,
-                lookahead_tokens: 0,
-            }),
+            key_rule: KeyRule::VllmBlock(block_rule("m@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0")),
             readers: readers.iter().map(|r| r.to_string()).collect(),
         }
     }
@@ -903,10 +910,11 @@ mod tests {
         // A second store of its id, and one that cannot be read, are left out.
         sources.declare(&store);
         sources.declare(&declared("other", "m", &[]));
-        let mut unkeyed = declared("unkeyed", "m", &["*"]);
-        let KeyRule::VllmBlock(rule) = &mut unkeyed.key_rule;
-        rule.hash_block_tokens = 5;
-        sources.declare(&unkeyed);
+        let unasked = StorageSourceConfig {
+            key_rule: KeyRule::VllmBlock(block_rule("m,n@group:0")),
+            ..declared("unasked", "m", &["*"])
+        };
+        sources.declare(&unasked);
         let plain = StorageSourceConfig {
             backend: StorageBackend::MooncakeAdmin(vec!["10.0.0.9:9003".into()]),
             ..declared("plain", "m", &["*"])
@@ -1109,23 +1117,28 @@ mod tests {
             {"id": "p-store", "model_id": "m",
              "backend": {"mooncake_admin": ["http://10.0.0.9:9003"]},
              "key_rule": {"vllm_block": {
-                 "key_prefix": "m@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0", "hash": "sha256",
-                 "seed": "0", "hash_block_tokens": 16, "block_tokens": 16,
-                 "lookahead_tokens": 0}},
+                 "key_prefix": "m@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0", "hash_algo": "sha256",
+                 "seed": "0", "hash_block_size": 16, "block_size": 16,
+                 "num_lookahead_tokens": 0}},
              "reader_patterns": ["http://p*"], "readers": ["http://p1:8000"]},
         ]);
         assert_eq!(shown, want);
         // As the flag and the config file give it.
-        let given = r#"{"id": "p-store", "model": "m",
+        let text = r#"{"id": "p-store", "model": "m",
             "backend": {"mooncake_admin": ["http://10.0.0.9:9003"]},
             "key_rule": {"vllm_block": {"key_prefix": "m@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0",
-                "seed": "0", "hash_block_tokens": 16, "block_tokens": 16}},
+                "seed": "0", "hash_block_size": 16, "block_size": 16}},
             "readers": ["http://p*"]}"#;
-        let given: StorageSourceConfig = serde_json::from_str(given).unwrap();
+        let given: StorageSourceConfig = serde_json::from_str(text).unwrap();
         assert_eq!(given, declared("p-store", "m", &["http://p*"]));
         assert_eq!(given.check(), Ok(()));
+        // A rule that cannot be keyed is refused as it is read, with the rule's own reason.
+        let unkeyed = text.replace(r#""hash_block_size": 16"#, r#""hash_block_size": 5"#);
+        let refused = serde_json::from_str::<StorageSourceConfig>(&unkeyed).unwrap_err();
+        let why = "block_size must be a multiple of hash_block_size";
+        assert!(refused.to_string().starts_with(why), "{refused}");
         let unknown = r#"{"id": "p", "model": "m", "backend": {"umbp_master": "10.0.0.9:50051"},
-            "key_rule": {"vllm_block": {"key_prefix": "m", "hash_block_tokens": 16, "block_tokens": 16}},
+            "key_rule": {"vllm_block": {"key_prefix": "m", "hash_block_size": 16, "block_size": 16}},
             "readers": ["*"]}"#;
         assert!(serde_json::from_str::<StorageSourceConfig>(unknown).is_err());
     }
@@ -1227,9 +1240,10 @@ mod tests {
     #[test]
     fn a_key_prefix_the_lookup_cannot_ask_for_is_refused() {
         let prefixed = |prefix: &str| {
-            let mut source = declared("p-store", "m", &["*"]);
-            let KeyRule::VllmBlock(rule) = &mut source.key_rule;
-            rule.key_prefix = prefix.into();
+            let source = StorageSourceConfig {
+                key_rule: KeyRule::VllmBlock(block_rule(prefix)),
+                ..declared("p-store", "m", &["*"])
+            };
             source.check()
         };
         for good in [
