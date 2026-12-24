@@ -188,6 +188,9 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
     raise ``NotImplementedError``.
     """
 
+    # Loads unpack on the forward's stream, behind the forwards enqueued on it. A
+    # backend that turns `STAGES_ON_FORWARD_STREAM` off fences its own loads.
+    _fences_kv_loads = False
     # How logs name the backend.
     LABEL = "KV store offload"
     # The backend's transfer pool (a `TransferSlotPool` naming the backend).

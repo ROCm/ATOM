@@ -27,7 +27,8 @@ from atom.kv_transfer.offload._offload_common import (
     max_pending_saves,
     offload_save_abandon_timeout_s,
     pp_aware_rank_and_world,
-    record_save_fence,
+    record_load_fence,
+    record_stream_fence,
 )
 from atom.kv_transfer.offload.dense.connector import (
     DenseOffloadConnector,
@@ -426,9 +427,10 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
     def _start_state_loads(self, metadata) -> None:
         """Hand this step's state loads to the tier's executor.
 
-        No producer fence, unlike the save path: a load writes the entry, the
-        owning request is parked so no forward touches it, and unpack
-        synchronizes the producing stream before it returns.
+        The load thread waits on one event recorded here before it writes: the
+        request that now owns the slot is parked, but the slot's previous owner
+        may still have a forward running that writes it. `unpack` synchronizes
+        its own stream before it returns, which covers the new owner's reads.
         """
         loads = getattr(metadata, "state_loads", None)
         if not loads:
@@ -455,6 +457,7 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
             self._fail_state_loads(loads)
             return
         deadline = self._state_transfer_deadline(metadata)
+        forward_fence = record_load_fence()
         for req_id, h, group in loads:
             # Isolate each submit (finding #4): a shut-down executor or an OS
             # thread refusal fails only this load -- settle its state leg False
@@ -463,7 +466,7 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
             # legs super() still owes.
             try:
                 self._state_tier.submit_load(
-                    req_id, int(h), int(group), deadline=deadline
+                    req_id, int(h), int(group), forward_fence, deadline=deadline
                 )
             except Exception:
                 logger.exception(
@@ -498,7 +501,7 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
                 self._store_failed_no_tier.add(op)
             return
         try:
-            ready_event = record_save_fence()
+            ready_event = record_stream_fence()
         except Exception:
             logger.exception(
                 "kimi_k3 offload: state store fence creation failed; failing "

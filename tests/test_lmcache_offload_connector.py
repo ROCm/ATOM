@@ -7,6 +7,7 @@ from __future__ import annotations
 import logging
 import sys
 import threading
+import time
 import types
 from collections import OrderedDict
 from contextlib import nullcontext
@@ -57,7 +58,7 @@ from atom.kv_transfer.offload._block_gpu_connector import BlockGPUConnector
 from atom.kv_transfer.offload._offload_common import (
     OffloadSchedulerMixin,
     SaveLifecycle,
-    wait_save_fence,
+    wait_stream_fence,
 )
 from atom.kv_transfer.offload.dense.connector import (
     DenseOffloadConnector,
@@ -4821,7 +4822,7 @@ def test_worker_completes_noop_load_when_hbm_satisfies():
         load_spec=SimpleNamespace(hbm_cached_tokens=8, lmcache_cached_tokens=8),
     )
 
-    conn._do_load_req(req)
+    conn._do_load_req(req, None, _COPY_DONE)
 
     assert conn._done_load == {321}
     assert conn._failed_load == set()
@@ -4853,7 +4854,7 @@ def test_worker_load_terminal_paths_report_exact_operation_once():
         load_operation=operation,
     )
 
-    conn._do_load_req(req)
+    conn._do_load_req(req, None, _COPY_DONE)
     conn._finish_rejected_load(req, None)
 
     output = conn.get_finished()
@@ -4923,7 +4924,7 @@ def test_worker_reports_unaligned_hbm_load_as_failed_without_exception():
         load_spec=SimpleNamespace(hbm_cached_tokens=6, lmcache_cached_tokens=12),
     )
 
-    conn._do_load_req(req)
+    conn._do_load_req(req, None, _COPY_DONE)
 
     assert conn._done_load == set()
     assert conn._failed_load == {654}
@@ -5057,7 +5058,7 @@ def test_worker_load_uses_lmcache_engine_retrieve_and_marks_done(cache_salt, con
         load_spec=SimpleNamespace(hbm_cached_tokens=4, lmcache_cached_tokens=12),
     )
 
-    conn._do_load_req(req)
+    conn._do_load_req(req, None, _COPY_DONE)
 
     assert conn._done_load == {988}
     assert conn._failed_load == set()
@@ -5103,7 +5104,7 @@ def test_worker_load_partial_retrieve_marks_failed():
         load_spec=SimpleNamespace(hbm_cached_tokens=4, lmcache_cached_tokens=12),
     )
 
-    conn._do_load_req(req)
+    conn._do_load_req(req, None, _COPY_DONE)
 
     assert conn._done_load == set()
     assert conn._failed_load == {989}
@@ -7957,7 +7958,7 @@ class TestStateLoadsAndStoresRunInSeparateLanes:
         try:
             for gen in range(4):
                 tier.submit_store(StateStoreOperationId(gen, gen + 1), (0,), _COPY_DONE)
-            tier.submit_load("r1", 77, 0)
+            tier.submit_load("r1", 77, 0, _COPY_DONE)
             assert codec.loaded.wait(
                 timeout=5
             ), "the load waited behind the store backlog"
@@ -7979,12 +7980,43 @@ class TestStateLoadsAndStoresRunInSeparateLanes:
         try:
             for gen in range(3):
                 tier.submit_store(StateStoreOperationId(gen, gen + 1), (0,), _COPY_DONE)
-            tier.submit_load("r1", 77, 0)
+            tier.submit_load("r1", 77, 0, _COPY_DONE)
             assert not codec.loaded.wait(timeout=0.2), "held by the in-flight store"
             codec.gate.set()
             assert codec.loaded.wait(timeout=5)
         finally:
             codec.gate.set()
+            tier.shutdown()
+
+    def test_a_load_waiting_on_its_fence_holds_no_lane(self, caplog):
+        """The previous owner's forward may run long after the load is
+        submitted: the wait for it neither holds up a store nor is reported as
+        time the load spent waiting for its lane."""
+        codec = self._BlockingCodec()
+        codec.gate.set()  # stores land at once
+        waiting, forward_done = threading.Event(), threading.Event()
+
+        def synchronize():
+            waiting.set()
+            assert forward_done.wait(timeout=30)
+            time.sleep(0.1)  # past `_LOAD_WAIT_WARN_MS`
+
+        tier = self._tier(codec, staging_lanes=1)
+        op = StateStoreOperationId(1, 1)
+        try:
+            with caplog.at_level(logging.WARNING):
+                tier.submit_load("r1", 77, 0, SimpleNamespace(synchronize=synchronize))
+                assert waiting.wait(timeout=30)
+                tier.submit_store(op, (0,), _COPY_DONE)
+                tier._store_executor.submit(lambda: None).result(timeout=30)
+                assert tier.take_store_reports() == ({op}, set())
+                assert not codec.loaded.is_set()
+                forward_done.set()
+                tier.drain()
+            assert tier.get_finished() == ({"r1"}, set())
+            assert "waited" not in caplog.text
+        finally:
+            forward_done.set()
             tier.shutdown()
 
     def test_the_oldest_store_age_is_visible_while_it_hangs(self):
@@ -8396,7 +8428,7 @@ class TestBothSavePathsKeepTheAsyncSaveContract:
 
     def test_a_state_store_handed_no_fence_fails_before_it_reads(self):
         with pytest.raises(ValueError):
-            wait_save_fence(None)
+            wait_stream_fence(None)
         log = []
         codec = TestAStateStoreWaitsForTheCopyThatFillsItsUnits._Codec(log)
         tier = StateOffloadTier(codec)

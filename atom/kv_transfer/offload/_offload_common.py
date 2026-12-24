@@ -131,8 +131,8 @@ def pp_aware_rank_and_world(config, tp) -> tuple[int, int]:
 #
 # * Fence. The dispatching thread records one event per step on the current
 #   stream, after the writes the step's saves read are enqueued
-#   (`record_save_fence`), and hands that event to every save of the step. The
-#   save thread host-waits on it (`wait_save_fence`) before it reads the source;
+#   (`record_stream_fence`), and hands that event to every save of the step. The
+#   save thread host-waits on it (`wait_stream_fence`) before it reads the source;
 #   the KV save also passes it to LMCache's `store()`, whose pack stream waits on
 #   it. A fence that cannot be recorded fails the step's saves before anything
 #   reads; one that raises while waited on fails that save.
@@ -144,23 +144,46 @@ def pp_aware_rank_and_world(config, tp) -> tuple[int, int]:
 #   from `_do_save_req`, or from `_guard` when it raised; with early block
 #   release on, the GPU connector reports the source per staging group, and
 #   without it (Kimi-K3) the terminal releases the source.
+#
+# -- async load fence ---------------------------------------------------------
+#
+# A load off the forward's stream writes KV blocks or a state slot whose
+# previous owner may still have a forward running that writes them: with
+# deferred output a request that ended on EOS is freed while one more forward
+# of it runs. Parking the new owner does not cover that one. So the dispatching
+# thread records one event per step, behind every forward enqueued so far
+# (`record_load_fence`), and each load thread host-waits on it
+# (`wait_stream_fence`) before it writes. On the host, never with a stream's
+# `wait_event`: a wait pending on a side stream can deadlock with a forward
+# kernel that needs every CU co-resident.
 
 
-def record_save_fence() -> torch.cuda.Event:
-    """Record a save fence on the current stream, behind the step's writes."""
+def record_stream_fence() -> torch.cuda.Event:
+    """An event on the current stream, behind the work enqueued on it so far."""
     event = torch.cuda.Event()
     event.record(torch.cuda.current_stream())
     return event
 
 
-def wait_save_fence(event) -> None:
-    """Block the save thread until the writes behind `event` have run.
+def record_load_fence() -> torch.cuda.Event | None:
+    """The fence of a step's loads, or None when it cannot be recorded: each
+    load then fails at its wait, on its own thread, and reports as any failed
+    load does, while the step's other transfers go out."""
+    try:
+        return record_stream_fence()
+    except Exception:
+        logger.exception("offload: load fence creation failed; the step's loads fail")
+        return None
 
-    Fails closed on ``None``: a save without its fence must fail rather than read
-    a source nothing ordered.
+
+def wait_stream_fence(event) -> None:
+    """Block this transfer thread until the work behind `event` has run.
+
+    Fails closed on ``None``: a transfer without its fence must fail rather than
+    touch memory nothing ordered.
     """
     if event is None:
-        raise ValueError("a save was handed no producer fence")
+        raise ValueError("a transfer was handed no stream fence")
     event.synchronize()
 
 
