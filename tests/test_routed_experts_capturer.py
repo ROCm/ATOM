@@ -93,6 +93,9 @@ def _r3_config(**overrides):
         "enable_rapidserve": False,
         "fake_eplb": False,
         "plugin_config": None,
+        "enable_dwdp": False,
+        "moe_backend": "standard",
+        "enable_expert_parallel": False,
     }
     return SimpleNamespace(**{**base, **overrides})
 
@@ -107,6 +110,8 @@ def _r3_config(**overrides):
         ({"kv_transfer_config": {"kv_connector": "moriio"}}, "KV transfer"),
         ({"enable_rapidserve": True}, "never initializes"),
         ({"fake_eplb": True}, "fake-eplb"),
+        ({"enable_dwdp": True}, "enable-dwdp"),
+        ({"moe_backend": "mega"}, "moe-backend mega"),
         ({"plugin_config": SimpleNamespace(is_plugin_mode=True)}, "plugin mode"),
     ],
 )

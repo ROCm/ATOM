@@ -20,7 +20,10 @@ from transformers import AutoConfig, GenerationConfig, PretrainedConfig
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.disaggregation.multi.multi_connector import validate_multi_config
 from atom.model_engine import per_request_state
-from atom.model_engine.capabilities import pcp_group_size_of
+from atom.model_engine.capabilities import (
+    forward_pulls_peer_weights,
+    pcp_group_size_of,
+)
 from atom.model_engine.mixed_budget import prefill_floor
 from atom.model_engine.per_request_state import StateRebuild
 from atom.model_engine.prefill_delayer import PREFILL_ADMIT_POLICIES
@@ -2520,7 +2523,9 @@ def check_return_routed_experts(config: "Config") -> None:
     """Refuse topologies that cannot assemble a full [seq_len-1] route tensor.
 
     Plugin mode, DCP / PCP, PP, Ulysses SP, KV transfer and RapidServe each
-    leave rank 0's capture without the whole step's routes or without a buffer.
+    leave rank 0's capture without the whole step's routes or without a buffer;
+    DWDP runs undeferred, which returns no routes; and TP MegaMoE routes without
+    `select_experts`, where the capture is taken.
     """
     if not config.enable_return_routed_experts:
         return
@@ -2560,6 +2565,18 @@ def check_return_routed_experts(config: "Config") -> None:
             "enable_return_routed_experts does not support RapidServe "
             "prefill/decode disaggregation; decode skips KV allocation and "
             "never initializes the process-local capture buffer"
+        )
+    if forward_pulls_peer_weights(config):
+        raise ValueError(
+            "enable_return_routed_experts does not support --enable-dwdp: its "
+            "output is not deferred, and routes are read back with deferred "
+            "output"
+        )
+    if config.moe_backend == "mega" and not config.enable_expert_parallel:
+        raise ValueError(
+            "enable_return_routed_experts does not support --moe-backend mega "
+            "without --enable-expert-parallel: TP MegaMoE routes inside its own "
+            "path, so no routes are captured"
         )
     if config.fake_eplb:
         raise ValueError(

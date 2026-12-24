@@ -259,19 +259,21 @@ class RoutedExpertsCapturer:
         # Slots past `total` are graph padding.
         rows_at = slots.reshape(-1)[:total]
         if prefix is not None:
-            p_req, p_starts, p_lens, p_slots = prefix
-            p_at = torch.from_numpy(np.asarray(p_slots))
+            prefix_req_ids, prefix_starts, prefix_lens, prefix_slots = prefix
+            prefix_rows_at = torch.from_numpy(np.asarray(prefix_slots))
             if rows_at.is_cuda:
-                p_at = p_at.pin_memory()
-            p_at = p_at.to(rows_at.device, rows_at.dtype, non_blocking=True)
-            rows_at = torch.cat([p_at, rows_at])
+                prefix_rows_at = prefix_rows_at.pin_memory()
+            prefix_rows_at = prefix_rows_at.to(
+                rows_at.device, rows_at.dtype, non_blocking=True
+            )
+            rows_at = torch.cat([prefix_rows_at, rows_at])
             if epochs is not None:
                 by_req = dict(zip(req_ids.tolist(), epochs.tolist()))
-                p_epochs = [by_req[r] for r in np.asarray(p_req).tolist()]
-                epochs = np.concatenate([np.asarray(p_epochs, np.int64), epochs])
-            req_ids = np.concatenate([p_req, req_ids])
-            starts = np.concatenate([p_starts, starts])
-            lens = np.concatenate([p_lens, lens])
+                prefix_epochs = [by_req[r] for r in np.asarray(prefix_req_ids).tolist()]
+                epochs = np.concatenate([np.asarray(prefix_epochs, np.int64), epochs])
+            req_ids = np.concatenate([prefix_req_ids, req_ids])
+            starts = np.concatenate([prefix_starts, starts])
+            lens = np.concatenate([prefix_lens, lens])
         rows = self.buffer[rows_at].to(dtype=torch.int16)
         offsets = np.zeros(len(lens) + 1, dtype=np.int64)
         np.cumsum(lens, out=offsets[1:])

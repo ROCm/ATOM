@@ -187,8 +187,9 @@ def common_refusals(
     experts in-kernel, never reaches the wrapped ``select_experts``, and the
     capture rows are not reset when a block is reused, so capture would
     return a previous request's expert ids. Refused by default, so every
-    installer built on ``common_refusals`` has it; the one launch that routes no experts (the
-    shared DSA indexer) passes ``refuse_routed_experts_capture=False``."""
+    installer built on ``common_refusals`` has it; the one launch that routes
+    no experts (the shared DSA indexer) passes
+    ``refuse_routed_experts_capture=False``."""
     tp = atom_config.tensor_parallel_size
     dpa = dp_attention_ranks(atom_config)
     if dpa not in (0, *supported_dpa):

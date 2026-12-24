@@ -644,7 +644,8 @@ class tokenIDProcessor:
         """The previous step's ids, logprobs and routes; queues this step's.
 
         Undeferred, this step's own ids and logprobs, and no routes: routed-
-        expert capture refuses every undeferred configuration.
+        expert capture refuses every configuration `defers_output` leaves
+        undeferred (PP, DWDP, a P/D producer).
         """
         if not self.is_deferred_out:
             token_ids = sampled_token_ids.tolist()
@@ -4673,8 +4674,8 @@ class ModelRunner:
                 sampled_logprobs = get_tp_group().broadcast(sampled_logprobs, src=0)
 
         # Gathered before the event, so the token copy that waits on it carries
-        # the rows too. R3 refuses PP and P/D, the only undeferred configs, and
-        # the mono models that override the step.
+        # the rows too. R3 refuses every undeferred config (PP, DWDP, a P/D
+        # producer) and the mono models that override the step.
         gpu_routes = (
             self._gather_routed_experts_step(batch)
             if self._return_routed_experts

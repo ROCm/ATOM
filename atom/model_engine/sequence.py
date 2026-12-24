@@ -753,19 +753,19 @@ class Sequence:
         if n == 0:
             return
         start = int(start)
-        have = self._routed_expert_rows
-        if start > have:
+        held_rows = self._routed_expert_rows
+        if start > held_rows:
             raise RuntimeError(
                 f"routed experts: request {self.id} got rows from position "
-                f"{start} but holds only {have}; positions {have}..{start - 1} "
-                "were never returned"
+                f"{start} but holds only {held_rows}; positions "
+                f"{held_rows}..{start - 1} were never returned"
             )
         end = start + n
         self._ensure_routed_expert_capacity(end, arr.shape[1], arr.shape[2])
         self._routed_expert_buf[start:end] = arr
         # A repeated range (stale deferred output, a resumed prefill) only
         # overwrites; dropping rows is `truncate_routed_experts`'s job.
-        self._routed_expert_rows = max(have, end)
+        self._routed_expert_rows = max(held_rows, end)
 
     def truncate_routed_experts(self, keep_rows: int) -> None:
         """Drop trailing route rows (spec reject, stop trim, or preemption)."""

@@ -23,6 +23,7 @@ def atom_config(**overrides):
         "is_multinode_tp": False,
         "enable_tbo": False,
         "enable_tbo_decode": False,
+        "enable_return_routed_experts": False,
         "compilation_config": SimpleNamespace(level=0),
         "kv_cache_dtype": "fp4",
         "index_cache_dtype": "fp4",

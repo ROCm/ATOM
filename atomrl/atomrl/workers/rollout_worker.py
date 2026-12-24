@@ -69,7 +69,6 @@ class AtomRolloutWorker(BaseWorker):
         self._kv_manager = FP8KVCacheManager(enabled=fp8_kv)
 
         r3_cfg = R3Config(
-            enabled=bool(moe.get("enabled", False)),
             record_router_logits=bool(moe.get("record_router_logits", True)),
             replay_mode=str(moe.get("replay_mode", "hard_assignment")),
         )
