@@ -1066,3 +1066,42 @@ def test_the_estimate_goes_on_past_a_request_only_the_tier_can_tell():
     assert sched._estimate_prefill_chunk_cost(limits) == sched._chunk_cost(
         0, 8
     ) + sched._chunk_cost(0, 12)
+
+
+@pytest.mark.parametrize("num_kvcache_blocks", [18, 19, 20])
+def test_the_probes_ask_checkpoint_room_after_the_admissions_ahead(
+    num_kvcache_blocks,
+):
+    """With PAGE checkpoints and checkpoint demand on, whether a request has
+    room for a checkpoint image at its demand position depends on the blocks
+    the requests ahead take. A running request holds a prefix with no
+    checkpoint; the prompt behind a 28-token request extends it. The probes
+    ask that room after the admission ahead, as Phase 2 does, and do not cut
+    the prompt at a demand position Phase 2 has no room for."""
+    from test_state_checkpoint import BLOCK, PAGED_COPY_RUNTIME, ckpt_config
+
+    sched = Scheduler(
+        ckpt_config(
+            pool_entries={"state": 4},
+            max_num_seqs=8,
+            num_kvcache_blocks=num_kvcache_blocks,
+            enable_chunked_prefill=True,
+            max_num_batched_tokens=256,
+            state_checkpoint_demand=True,
+            state_checkpoint_interval_tokens=-1,
+        ),
+        state_runtime=PAGED_COPY_RUNTIME,
+    )
+    bm = sched.block_manager
+    prefix = list(range(3, 3 + 4 * BLOCK))
+    holder = Sequence(prefix, BLOCK)
+    assert bm.allocate(holder, bm.can_allocate(holder))
+    bm.hash_blocks(holder, holder.num_tokens)
+    holder.num_cached_tokens = holder.num_tokens  # held, with no checkpoint
+    sched.waiting.append(
+        Sequence(range(5000, 5000 + 7 * BLOCK), BLOCK, has_per_req_cache=True)
+    )
+    sched.waiting.append(
+        Sequence([*prefix, *range(900, 900 + 2 * BLOCK)], BLOCK, has_per_req_cache=True)
+    )
+    assert _probes_match_phase_2(sched)

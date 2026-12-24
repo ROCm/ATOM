@@ -285,8 +285,10 @@ class BlockManager:
         # this after P/D promotion and clears it before selecting decodes.
         self.reserved_decode_blocks = 0
         # What an admission walk has virtually admitted ahead of the request
-        # it asks about (`admission_walk`): the cached-free hit blocks they
-        # claim and the state slots they take. Empty outside a walk.
+        # it asks about (`admission_walk`): the blocks they take, the
+        # cached-free hit blocks among them and the state slots. Empty outside
+        # a walk.
+        self._num_walk_blocks = 0
         self._walk_claimed_blocks: set[int] = set()
         self._num_walk_state_slots = 0
         self.min_final_prefill_rows = getattr(config, "min_final_prefill_rows", 0)
@@ -848,7 +850,9 @@ class BlockManager:
         if self.paged_state_checkpoints is None:
             return True
         return self.paged_state_checkpoints.has_available_units(
-            live_blocks + self.paged_state_checkpoints.store.units_per_checkpoint,
+            live_blocks
+            + self._num_walk_blocks
+            + self.paged_state_checkpoints.store.units_per_checkpoint,
             protected_hash=protected_hash,
         )
 
@@ -1892,6 +1896,7 @@ class BlockManager:
             yield
         finally:
             self.reserved_decode_blocks = reserved_decode_blocks
+            self._num_walk_blocks = 0
             self._walk_claimed_blocks = set()
             self._num_walk_state_slots = 0
 
@@ -1907,6 +1912,7 @@ class BlockManager:
         if probe.num_new_blocks is None:
             return
         self.reserved_decode_blocks += probe.num_new_blocks
+        self._num_walk_blocks += probe.num_new_blocks
         if seq.has_per_req_cache:
             self._num_walk_state_slots += self.state_slots_per_req
         if probe.num_cached_blocks > 0:
