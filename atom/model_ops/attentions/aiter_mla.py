@@ -1354,7 +1354,11 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
     ):
         """Plan the persistent MLA kernel's work over the ``prefix`` buffers
         (``ub{i}_`` for a micro-batch); return the plan's buffers by name.
-        ``build=False`` returns the same buffers without planning into them."""
+        ``build=False`` returns the same buffers without planning into them.
+        It is meant for ``max_q_len > 1`` (the sparse MTP verify width, its
+        only caller), where ``sparse_dcp_decode_plan`` is always None. At
+        ``max_q_len == 1`` with the sparse DCP rebuild on, the template is
+        still computed and returned, describing a plan that was not built."""
         if self.kv_shuffled:
             return {}
         assert num_reject_tokens is None or num_reject_tokens.shape[0] >= bs, (
