@@ -357,6 +357,10 @@ impl GrpcEngine {
                     bootstrap_room: (rand::random::<u32>() & (i32::MAX as u32)) as i32,
                 });
                 let payload_ref: &GenerationPayload = payload;
+                // D's leg goes out beside P's.
+                if let Some(decode_load) = loads.single_mut() {
+                    decode_load.sent();
+                }
                 let decode_opened = tokio::sync::Notify::new();
                 let prefill_leg = async {
                     let role = ProtoErrorRole::Prefill;

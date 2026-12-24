@@ -162,7 +162,7 @@ impl AtomPairs {
         payload: &GenerationPayload,
         ctx: DispatchContext<'_>,
     ) -> Result<TokenHandle, EngineError> {
-        let [mut prefill_load, decode_load] = loads;
+        let [mut prefill_load, mut decode_load] = loads;
         let prefill =
             apply_atom_pd_rank_mapping_policy(self.mapping, &self.workers, planned.clone(), decode);
         if prefill.url() != planned.url() {
@@ -174,7 +174,7 @@ impl AtomPairs {
         }
         .emit();
         let opened = self
-            .run(calls, &prefill, decode, payload, ctx, prefill_load)
+            .run(calls, &prefill, decode, payload, ctx, prefill_load, &mut decode_load)
             .await
             .inspect_err(|e| {
                 error!(prefill = prefill.url(), decode = decode.url(), error = %e, "ATOM P/D failed")
@@ -194,6 +194,7 @@ impl AtomPairs {
         payload: &GenerationPayload,
         request: DispatchContext<'_>,
         prefill_load: WorkerLoadGuard,
+        decode_load: &mut WorkerLoadGuard,
     ) -> Result<Opened, EngineError> {
         let adapter = &self.adapter_for(prefill, decode).await?;
         let ctx = adapter
@@ -225,6 +226,7 @@ impl AtomPairs {
         if plan.decode_kv.is_some() {
             // D's stream is returned only after P completes; either failing drops,
             // and so cancels, the other's call.
+            decode_load.sent();
             let (_, stream) = tokio::try_join!(
                 async {
                     run_prefill(calls, prefill, &prefill_client, prefill_request).await?;
@@ -254,6 +256,7 @@ impl AtomPairs {
             .map_err(|e| bad_gateway(format!("Prefill kv_transfer_params parse error: {e}")))?;
         adapter.enrich_decode_kv(&mut kv, &ctx).map_err(internal)?;
         decode_request.kv_transfer_params_json = Some(kv.to_string());
+        decode_load.sent();
         let Some(mut prefill_end) = prefill_end else {
             let stream = open_decode(calls, decode, &decode_client, decode_request).await?;
             return Ok(Opened::after_prefill(stream));

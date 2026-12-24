@@ -1179,8 +1179,17 @@ impl WorkerLoadGuard {
         self.unsent = true;
     }
 
-    /// The request is sent to the worker: it no longer counts as unsent.
+    /// The request is sent to the worker: it no longer counts as unsent, and its decode
+    /// cache claim, if any, now models the worker's cache.
     pub fn sent(&mut self) {
+        if let Some(lease) = self.lease.as_mut() {
+            lease.sent();
+        }
+        self.end_unsent();
+    }
+
+    /// The request no longer counts as unsent (sent, or ended unsent).
+    fn end_unsent(&mut self) {
         if std::mem::take(&mut self.unsent) {
             self.worker.release_unsent(self.kv_tokens);
         }
@@ -1214,7 +1223,7 @@ impl WorkerLoadGuard {
 impl Drop for WorkerLoadGuard {
     fn drop(&mut self) {
         self.release_prefill();
-        self.sent();
+        self.end_unsent();
         if self.kv_tokens > 0 {
             self.worker.release_kv_tokens(self.kv_tokens);
         }

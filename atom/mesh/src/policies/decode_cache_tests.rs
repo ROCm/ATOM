@@ -189,11 +189,107 @@ fn a_lease_claims_once_moves_its_claim_and_frees_it_when_dropped() {
         "a claim on its rank is kept"
     );
     lease.claim_on(workers[1].as_ref());
-    assert_eq!(units_held(&model, &workers[0], &units), (0, 2));
+    assert_eq!(
+        units_held(&model, &workers[0], &units),
+        (0, 0),
+        "a claim moved before it was sent leaves nothing cached"
+    );
     assert_eq!(units_held(&model, &workers[1], &units), (2, 2));
+    lease.sent();
     drop(lease);
     assert_eq!(units_held(&model, &workers[1], &units), (0, 2));
     assert!(model.lease(&[], &workers[0]).is_none());
+}
+
+#[test]
+fn a_lease_never_sent_caches_nothing_and_counts_toward_no_trust() {
+    let cfg = DpSessionCacheConfig {
+        unit_tokens: 1,
+        ..Default::default()
+    };
+    let model = DecodeCacheModel::new(cfg);
+    let workers = ranks(1, 32, 3);
+    let tokens = [1u32, 2, 3];
+    let units = model.units(&tokens);
+    // Another request holds the first unit and was sent: it stays held.
+    let mut other = model.lease(&tokens[..1], &workers[0]).unwrap();
+    other.claim(0);
+    other.sent();
+    let mut unsent = model.lease(&tokens, &workers[0]).unwrap();
+    unsent.claim(0);
+    assert_eq!(units_held(&model, &workers[0], &units), (3, 3));
+    drop(unsent);
+    assert_eq!(units_held(&model, &workers[0], &units), (1, 1));
+    let (instance, _) = model.instance(&workers[0]).unwrap();
+    {
+        let lru = instance.ranks[0].lock();
+        assert!(lru.free.is_empty(), "an unsent claim freed units as cached");
+        assert_eq!((lru.claimed_total, lru.vacant), (1, 2));
+    }
+    // Only the sent claim counts toward trust.
+    assert!(model.held(&workers, &[0], &units, 3).is_none());
+    let mut sent = model.lease(&tokens, &workers[0]).unwrap();
+    sent.claim(0);
+    sent.sent();
+    drop(sent);
+    assert_eq!(units_held(&model, &workers[0], &units), (1, 3));
+    assert!(model.held(&workers, &[0], &units, 3).is_some());
+}
+
+#[test]
+fn a_check_that_scanned_before_a_reset_does_not_publish_trust() {
+    let cfg = DpSessionCacheConfig {
+        unit_tokens: 1,
+        ..Default::default()
+    };
+    let model = DecodeCacheModel::new(cfg);
+    let workers = ranks(1, 32, 3);
+    let mut warm = model.lease(&[1, 2, 3], &workers[0]).unwrap();
+    warm.claim(0);
+    warm.sent();
+    let (instance, _) = model.instance(&workers[0]).unwrap();
+    // A check reads the state and finds every rank trusted ...
+    let scanned = instance.trust.load(Ordering::Acquire);
+    assert!(instance.ranks[0].lock().trusted());
+    // ... then an over-commit resets the rank before the check publishes.
+    let mut over = model
+        .lease(&(10..17).collect::<Vec<u32>>(), &workers[0])
+        .unwrap();
+    over.claim(0);
+    assert!(!instance.publish_trust(scanned));
+    assert!(!instance.trusted());
+    drop((warm, over));
+}
+
+#[test]
+fn models_of_instances_whose_workers_left_are_forgotten() {
+    let model = DecodeCacheModel::new(DpSessionCacheConfig::default());
+    let labels: HashMap<_, _> = [(MAX_POOL_TOKENS_LABEL.to_string(), "1000000".to_string())].into();
+    let worker = |url: &str| -> Arc<dyn Worker> {
+        Arc::new(
+            DPAwareWorkerBuilder::new(url, 0, 1)
+                .worker_type(WorkerType::Decode)
+                .labels(labels.clone())
+                .build(),
+        )
+    };
+    let kept = worker("grpc://kept:8000");
+    model.instance(&kept).unwrap();
+    // A rolling replacement: each instance comes up at a new URL and the last leaves.
+    let mut current = worker("grpc://decode-0:8000");
+    model.instance(&current).unwrap();
+    for generation in 1..50 {
+        let next = worker(&format!("grpc://decode-{generation}:8000"));
+        drop(std::mem::replace(&mut current, next));
+        model.instance(&current).unwrap();
+        assert!(
+            model.instances.len() <= 2,
+            "{} models kept",
+            model.instances.len()
+        );
+    }
+    assert!(model.instances.contains_key(kept.base_url()));
+    assert!(model.instances.contains_key(current.base_url()));
 }
 
 #[test]
@@ -209,9 +305,15 @@ fn an_instance_is_trusted_once_each_rank_claimed_its_capacity() {
     assert!(model.held(&workers, &all, &units, 3).is_none());
     let mut first = model.lease(&tokens, &workers[0]).unwrap();
     first.claim(0);
+    first.sent();
     assert!(model.held(&workers, &all, &units, 3).is_none());
     let mut second = model.lease(&tokens, &workers[1]).unwrap();
     second.claim(1);
+    assert!(
+        model.held(&workers, &all, &units, 3).is_none(),
+        "a claim not sent yet counts toward no trust"
+    );
+    second.sent();
     assert_eq!(model.held(&workers, &all, &units, 3), Some(vec![3, 3]));
     // An over-commit past the capacity resets the rank: untrusted again, and the claims
     // from before it release nothing.
@@ -311,6 +413,7 @@ fn sent(rank: &Arc<dyn Worker>, kv: usize) -> WorkerLoadGuard {
 fn cache_on(policy: &SessionAffinityPolicy, rank: &Arc<dyn Worker>, tokens: &[u32]) {
     let mut lease = policy.decode_lease(tokens, rank).unwrap();
     lease.claim_on(rank.as_ref());
+    lease.sent();
 }
 
 #[tokio::test]
@@ -497,9 +600,15 @@ async fn a_plan_time_lease_is_claimed_carried_by_its_guard_and_freed_with_it() {
     assert_eq!(counts(&ranks[0]), (0, 0, (0, 0)));
     assert_eq!(counts(&ranks[1]), (1, 2_048, (1, 2_048)));
     assert_eq!(units_held(&model, &ranks[1], &units), (8, 8));
-    // Dropped before it was sent: the claim ends, the prompt stays cached.
+    // Dropped before it was sent: the claim is taken back, nothing was cached.
     drop(guard);
     assert_eq!(counts(&ranks[1]), (0, 0, (0, 0)));
+    assert_eq!(units_held(&model, &ranks[1], &units), (0, 0));
+    // Sent, then ended: the prompt stays cached.
+    let mut guard = WorkerLoadGuard::new(ranks[1].clone(), None)
+        .with_lease(policy.decode_lease(&tokens, &ranks[1]));
+    guard.sent();
+    drop(guard);
     assert_eq!(units_held(&model, &ranks[1], &units), (0, 8));
 }
 
