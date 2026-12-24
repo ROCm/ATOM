@@ -158,7 +158,9 @@ def _pack(logits, vocab_start_idx: int, sampling, vocab_size: int) -> torch.Tens
     return packed
 
 
-@triton.jit
+# `N` (the rows) only scales the offsets: one compile for every row count,
+# none on a first serving step at a new one.
+@triton.jit(do_not_specialize=["N"])
 def _pick_of_ranks_kernel(
     gathered_ptr,
     out_ptr,

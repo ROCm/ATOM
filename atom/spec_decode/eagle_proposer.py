@@ -30,7 +30,11 @@ logger = logging.getLogger("atom")
 _DRAFT_SLOTS_BLOCK = 256
 
 
-@triton.jit
+# The two batch sizes are loop and mask bounds only, so one compile serves
+# them all: a specialization per value (1, multiples of 16) would compile on
+# the first serving step that brings a new one -- the draft warmup stops
+# before this launch.
+@triton.jit(do_not_specialize=["scheduled_bs", "running_bs"])
 def _draft_slots_kernel(
     kv_indices_ptr,
     kv_indptr_ptr,
@@ -944,6 +948,7 @@ class EagleProposer(Drafter):
                             from_prefill=from_prefill,
                         )
                         builder = self.runner.attn_metadata_builder
+                        has_blank_pad_rows = False
                         if (
                             has_flat_kv
                             and "slot_mapping" not in workinfos
@@ -951,7 +956,10 @@ class EagleProposer(Drafter):
                             and attn_metadata.slot_mapping.is_contiguous()
                         ):
                             # The branch below and the pad-row blanking after
-                            # it, in one launch.
+                            # it, in one launch: `slot_mapping` is the
+                            # `running_bs` rows `_enter_decode_metadata`
+                            # installed, and the kernel stores -1 in every one
+                            # past `scheduled_bs`.
                             draft_slots(
                                 attn_metadata.kv_indices,
                                 attn_metadata.kv_indptr,
@@ -959,6 +967,7 @@ class EagleProposer(Drafter):
                                 scheduled_bs,
                                 running_bs,
                             )
+                            has_blank_pad_rows = True
                         elif has_flat_kv and "slot_mapping" not in workinfos:
                             # MLA/MHA path: slot derived from flat kv_indices. Both,
                             # and the slot_mapping written below, are the ones
@@ -992,7 +1001,7 @@ class EagleProposer(Drafter):
                         # slot_mapping computed it over `running_bs` rows too, so
                         # leaving this inside was how those pad rows kept a live
                         # slot.
-                        if running_bs > scheduled_bs:
+                        if running_bs > scheduled_bs and not has_blank_pad_rows:
                             attn_metadata.slot_mapping[scheduled_bs:] = -1
 
                         input_ids = next_input_ids
