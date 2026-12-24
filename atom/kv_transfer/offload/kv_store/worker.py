@@ -202,8 +202,9 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
     # those kernels hold while they wait for it: the engine hangs. An instance
     # turns it off at init only where `_side_stream_copy` allows.
     STAGES_ON_FORWARD_STREAM = True
-    # Whether this backend may stage on side streams where no forward kernel
-    # needs every CU (`forward_shares_cus`). Off unless a backend opts in.
+    # Whether this backend may stage on side streams, where the deployment
+    # allows it (`forward_shares_cus`) and the model is validated or opted in
+    # (`_side_stream_copy`). Off unless a backend opts in.
     SIDE_STREAM_COPY_ALLOWED = False
 
     def __init__(self, config: Any) -> None:
@@ -265,7 +266,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         """Whether the copies stage on side streams: only for a backend that
         opts in, where the forward shares its CUs (a DWDP P/D prefill
         instance). There ATOM_STORE_SIDE_STREAM_COPY decides; unset, only a
-        model they were run on (`dwdp_side_copies_validated`) takes them."""
+        model they were run on (`_side_copies_validated`) takes them."""
         asked = envs.ATOM_STORE_SIDE_STREAM_COPY
         if not (self.SIDE_STREAM_COPY_ALLOWED and forward_shares_cus(config)):
             if asked:
@@ -276,10 +277,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                     self.LABEL,
                 )
             return False
-        # Not at module level: offload modules import the engine config late.
-        from atom.config import dwdp_side_copies_validated
-
-        validated = dwdp_side_copies_validated(config.hf_config)
+        validated = self._side_copies_validated(config)
         side = validated if asked is None else asked
         if side and not validated:
             logger.warning(
@@ -309,6 +307,12 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
     def _copy_widths(cls, config: Any) -> tuple[int, int]:
         """Save and load threads per worker."""
         return envs.OFFLOAD_COPY_WORKERS, envs.OFFLOAD_LOAD_WORKERS
+
+    @classmethod
+    def _side_copies_validated(cls, config: Any) -> bool:
+        """Whether side streams were run on this model, which then takes them
+        by default (ATOM_STORE_SIDE_STREAM_COPY unset)."""
+        return False
 
     @staticmethod
     def _check_engine_compatibility(store_cfg: Any, config: Any) -> None:
@@ -492,7 +496,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
     # The stream the forward runs on: seeded at registration, then reported
     # before each forward by `RapidServeModelRunner`, the one runner that picks
     # a stream per forward (`RapidServeModelRunner.prefill_forward`). Stays
-    # None for a backend that stages on side streams.
+    # None for an instance that stages on side streams.
     _forward_stream: Any = None
     # The same stream when the copies stage on side streams: only to fence
     # loads behind the forwards enqueued before them (`_load_fence`).
@@ -516,7 +520,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         try:
             event = torch.cuda.Event()
             event.record(self._load_fence_stream)
-        except Exception:  # noqa: BLE001  # the loads report the failure
+        except RuntimeError:  # a HIP error; the loads report the failure
             self._warn_rate_limited(
                 "load:fence",
                 "%s: the load fence could not be recorded; the step's loads fail",
@@ -1204,7 +1208,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
 
     def _pin_in_place_stream(self) -> None:
         """Pin the stream this thread's coming load or save stages on: the
-        forward's, as it is now (None on a side-stream backend). A runner that
+        forward's, as it is now (None on a side-stream instance). A runner that
         picks a stream per forward may move on during the transfer; the switch
         happens between transfers."""
         self._in_place_tls.pinned = self._forward_stream

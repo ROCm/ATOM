@@ -4,7 +4,7 @@
 the way DeepSeek-V4.1's are (``models/deepseek_v41/config.py``). GPU-free: it
 imports neither the model nor AITER until the architecture check needs it."""
 
-from atom.config import FP4_CACHE_DTYPES
+from atom.config import FP4_CACHE_DTYPES, _is_minimax_m3_config
 
 
 def nvfp4_pages_move(config) -> bool:
@@ -50,6 +50,17 @@ def every_attention_layer_sparse(text_config) -> bool:
         and len(freq) == layers
         and all(type(v) is int and v == 1 for v in freq)
     )
+
+
+def dwdp_side_copies_validated(hf_config) -> bool:
+    """Whether a DWDP P/D prefill of this model ran with its Mooncake Store
+    copies on side streams, which it then takes by default (others opt in with
+    ATOM_STORE_SIDE_STREAM_COPY=1): MiniMax-M3.1 only, a MiniMax-M3 whose every
+    attention layer is an indexed sparse one (run on M3.1-Flash DWDP4)."""
+    if not _is_minimax_m3_config(hf_config):
+        return False
+    text = getattr(hf_config, "text_config", None) or hf_config
+    return every_attention_layer_sparse(text)
 
 
 def _fp4_kv_refusal(config) -> str | None:

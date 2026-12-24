@@ -83,8 +83,9 @@ def forward_shares_cus(config) -> bool:
     """Whether the deployment lets kernels on another stream run beside the
     forward: a DWDP P/D prefill instance, which keeps mono, a persistent
     kernel, off (it needs DP = 1). Aggregated DWDP, which also decodes, is not
-    validated. Per model only MiniMax-M3.1 is (`dwdp_side_copies_validated`):
-    another model's forward may still need every CU co-resident."""
+    validated. It does not vouch for the model, which the backend checks
+    (`KVStoreOffloadConnector._side_copies_validated`): another model's
+    forward may still need every CU co-resident."""
     return dwdp_prefill(config)
 
 

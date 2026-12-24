@@ -2509,19 +2509,6 @@ DWDP_DENSE_DSPARK_DRAFTS = frozenset(
 )
 
 
-def dwdp_side_copies_validated(hf_config) -> bool:
-    """Whether a DWDP P/D prefill of this model ran with its KV-store copies on
-    side streams, which it then takes by default (others opt in with
-    ATOM_STORE_SIDE_STREAM_COPY=1): MiniMax-M3.1 only, a MiniMax-M3 whose every
-    attention layer is an indexed sparse one (run on M3.1-Flash DWDP4)."""
-    from atom.models.minimax_m3.config import every_attention_layer_sparse
-
-    if not _is_minimax_m3_config(hf_config):
-        return False
-    text = getattr(hf_config, "text_config", None) or hf_config
-    return every_attention_layer_sparse(text)
-
-
 def _dwdp_gfx() -> str:
     # The live GPU, not `get_gfx()`, which follows GPU_ARCHS (a build setting).
     from aiter.jit.utils.chip_info import get_gfx_runtime

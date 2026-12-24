@@ -4909,6 +4909,38 @@ def test_a_side_stream_load_is_fenced_behind_the_forwards_at_dispatch(
         assert worker._forward_stream is forward
 
 
+def test_registration_seeds_the_stream_side_stream_loads_are_fenced_on(
+    cluster, one_rank, monkeypatch
+):
+    """Under DWDP no runner reports the forward's stream (RapidServe is
+    refused): registration, on the model runner's thread, is what gives a
+    side-stream load the stream its fence is recorded on."""
+    monkeypatch.setenv("ATOM_STORE_SIDE_STREAM_COPY", "1")
+    forward = FakeStream()
+    cuda = store_worker_mod.torch.cuda
+    monkeypatch.setattr(cuda, "Event", _FenceEvent)
+    monkeypatch.setattr(cuda, "is_available", lambda: True)
+    monkeypatch.setattr(cuda, "current_stream", lambda *_args, **_kwargs: forward)
+    config = _config(
+        extra=_extra(save_pool_mib=1, load_pool_mib=1),
+        enable_dwdp=True,
+        pd_kv_role="kv_producer",
+    )
+    worker = MooncakeStoreOffloadConnector(config)
+    try:
+        assert worker.STAGES_ON_FORWARD_STREAM is False
+        worker.register_kv_caches(_kv_caches(), num_blocks=8)
+        monkeypatch.setattr(worker, "_do_load_req", lambda req: None)
+        load = _load_req(1, hbm=0, lmc=16, block_ids=[0, 1, 2, 3])
+        metadata = LMCacheOffloadMetadata()
+        metadata.add_request(load)
+        worker.start_load_kv(metadata)
+        assert load._kv_store_load_after.stream is forward
+        assert worker._forward_stream is None
+    finally:
+        worker.close()
+
+
 def test_a_load_whose_fence_cannot_be_recorded_fails_unread(
     cluster, make_worker, monkeypatch
 ):

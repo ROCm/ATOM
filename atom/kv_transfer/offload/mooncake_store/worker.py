@@ -125,6 +125,14 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
     def _copy_widths(cls, config: Any) -> tuple[int, int]:
         return store_copy_widths(config)
 
+    @classmethod
+    def _side_copies_validated(cls, config: Any) -> bool:
+        # Not at module level: the model's config module imports the engine
+        # config, which offload modules import late.
+        from atom.models.minimax_m3.config import dwdp_side_copies_validated
+
+        return dwdp_side_copies_validated(config.hf_config)
+
     @staticmethod
     def _check_engine_compatibility(store_cfg: Any, config: Any) -> None:
         check_engine_compatibility(store_cfg, config)

@@ -18,7 +18,7 @@ import pytest
 import torch
 from kv_store_test_support import CHUNK, engine_config
 
-import atom.config as atom_config
+import atom.models.minimax_m3.config as minimax_m3_config
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.offload._block_gpu_connector import BlockGPUConnector
 from atom.kv_transfer.offload.kv_store import worker as store_worker_mod
@@ -96,7 +96,7 @@ def validated(monkeypatch):
         state.seen.append(hf_config)
         return state.model
 
-    monkeypatch.setattr(atom_config, "dwdp_side_copies_validated", answer)
+    monkeypatch.setattr(minimax_m3_config, "dwdp_side_copies_validated", answer)
     return state
 
 
@@ -280,7 +280,7 @@ def _m3(**fields):
     ],
 )
 def test_side_copies_are_validated_on_minimax_m31_only(hf_config, validated_model):
-    assert atom_config.dwdp_side_copies_validated(hf_config) is validated_model
+    assert minimax_m3_config.dwdp_side_copies_validated(hf_config) is validated_model
 
 
 def _store_sub(extra):
