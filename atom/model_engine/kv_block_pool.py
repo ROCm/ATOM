@@ -193,10 +193,11 @@ class KVBlockPool(ABC):
         """Make the longest leading run of `hashes` resident in this pool.
 
         `hashes` is a chain no local block is indexed under. A backend that
-        shares content copies what other pools hold into free blocks of this
-        one and indexes them, so the next `lookup` hits; the bytes are local
-        before this returns. `tokens_of(i)` is the tokens `hashes[i]` stands
-        for. Returns how many leading hashes are now resident.
+        shares content copies what other pools, or a store under them, hold
+        into free blocks of this one and indexes them, so the next `lookup`
+        hits; the bytes are local before this returns. `tokens_of(i)` is the
+        tokens `hashes[i]` stands for. Returns how many leading hashes are now
+        resident.
         """
         return 0
 

@@ -812,9 +812,9 @@ class TestThroughBlockManager:
         assert isinstance(landed, BlockStored) and len(landed.block_hashes) == 5
 
     def test_a_media_seeded_probe_reports_no_miss(self, l1, monkeypatch, seq_factory):
-        """A media-seeded chain's blocks cannot be named by a consumer of the
-        events, so the miss its probe finds is taken off the pool and not
-        published; the same prompt without a seed is reported."""
+        """A media-seeded chain's blocks cannot be named from tokens by a
+        consumer of the events, so the miss its probe finds is taken off the
+        pool and not published; the same prompt without a seed is reported."""
         from types import SimpleNamespace
 
         from atom.distributed.kv_events import BlockRemoved
