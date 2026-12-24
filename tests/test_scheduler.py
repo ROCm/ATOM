@@ -1992,6 +1992,19 @@ class TestInitialRampFullChunk:
         sched._partial_prefill_count = 1
         return part
 
+    def test_the_local_probe_sizes_fresh_work_after_the_partial_chunks(
+        self, seq_factory
+    ):
+        """The local probe sizes waiting prompts in what the partial prefills
+        leave of the budget, as Phase 2 admits them after Phase 1."""
+        from atom.model_engine.scheduler import PrefillLimits
+
+        sched = self._sched()
+        self._partial(sched, seq_factory, 40)  # 32 rows left
+        sched.add(seq_factory(list(range(10, 30))))  # 20 rows
+        found = sched._probe_local_prefill_work(PrefillLimits(40))
+        assert found[:3] == (True, 32, 0)
+
     def test_waiting_prompts_reach_target_fill(self, seq_factory):
         sched = self._sched()
         sched.add(seq_factory(list(range(10, 30))))

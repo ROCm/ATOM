@@ -1586,9 +1586,11 @@ class Scheduler:
         flight was schedulable when it was admitted, and its tokens have not
         changed since; admission rejects any other request where it reaches
         it."""
+        aborted = SequenceStatus.ABORTED
         rejected = []
-        for seq in self.waiting:
-            if seq.status == SequenceStatus.ABORTED:
+        # A cheap pass first: most waiting requests hold no blocks.
+        for seq in [s for s in self.waiting if s.block_table or s.status is aborted]:
+            if seq.status is aborted:
                 rejected.append((seq, "aborted"))
             elif (
                 seq.block_table

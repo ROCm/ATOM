@@ -19,8 +19,6 @@ from __future__ import annotations
 #: queue again, as without the walk: requests that fit cannot keep a large one
 #: out for good.
 WALK_PAST_MAX_S = 5.0
-#: Requests tracked before stale entries are dropped.
-MAX_NUM_TRACKED_SEQS = 4096
 
 
 class BlockedHeadWalk:
@@ -39,10 +37,8 @@ class BlockedHeadWalk:
         its window on the first pass."""
         if not self.skippable(seq_id, now):
             return False
-        if len(self._since) >= MAX_NUM_TRACKED_SEQS:
-            # A safety net: every exit (admit, park, reject) forgets its entry.
-            horizon = now - 2 * WALK_PAST_MAX_S
-            self._since = {k: v for k, v in self._since.items() if v >= horizon}
+        # Kept until the request leaves the queue (`forget`): a window never
+        # restarts while it waits.
         self._since.setdefault(seq_id, now)
         return True
 

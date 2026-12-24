@@ -99,12 +99,16 @@ def test_a_rejected_head_leaves_the_tracked_map(monkeypatch):
     assert big.id not in sched.blocked_head_walk._since
 
 
-def test_the_tracked_map_drops_stale_entries(monkeypatch):
-    monkeypatch.setattr(blocked_head_walk, "MAX_NUM_TRACKED_SEQS", 2)
+def test_a_waiting_heads_window_never_restarts():
+    """However many heads are tracked, one whose window ended blocks the queue
+    until it leaves it: its window does not start again."""
     walk = BlockedHeadWalk()
-    assert walk.walk_past(-1, 0.0) and walk.walk_past(-2, 0.0)
-    assert walk.walk_past(7, 1000.0)
-    assert list(walk._since) == [7]
+    assert walk.walk_past(-1, 0.0)
+    for seq_id in range(5000):
+        walk.walk_past(seq_id, 1000.0)
+    assert not walk.walk_past(-1, 1000.0)
+    walk.forget(-1)
+    assert walk.walk_past(-1, 1000.0)
 
 
 @pytest.mark.parametrize("on", [False, True])
@@ -1039,3 +1043,26 @@ def test_a_request_held_for_its_image_verdict_charges_the_heads_behind_it(
     )
     assert _scheduled_ids(sched) == {seq.id for seq in ready[:16]}
     assert sched._prefix_bypass_limit() == 16
+
+
+def test_the_estimate_goes_on_past_a_request_only_the_tier_can_tell():
+    """With every remote-load seat taken, a request an offload tier may load
+    is uncertain: the head probe stops there, the DP cost estimate counts it
+    as a local prefill and goes on."""
+    from test_state_checkpoint import _OffloadConnector
+
+    sched = Scheduler(
+        MockConfig(num_kvcache_blocks=400, max_num_seqs=4, max_model_len=4096)
+    )
+    sched.kv_connector = _OffloadConnector()
+    sched.kv_connector.runs_no_prefill = None
+    sched._num_parked_remote_kv = 4
+    first, second = _seq(8), _seq(12)
+    sched.add(first)
+    sched.add(second)
+    limits = sched._unreserved_prefill_limits
+    walk = sched._admission_walk(limits.tokens, 0, first_only=True)
+    assert walk.uncertain and not walk.admitted
+    assert sched._estimate_prefill_chunk_cost(limits) == sched._chunk_cost(
+        0, 8
+    ) + sched._chunk_cost(0, 12)
