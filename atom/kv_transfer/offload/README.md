@@ -766,27 +766,24 @@ path, except that `ATOM_STORE_SAVE_BATCH_CHUNKS` 1-64 needs
 `OFFLOAD_COPY_WORKERS=1`. `ATOM_STORE_ASYNC_RENEW=1` (default off) moves the
 pre-load lease renewal off the scheduler thread; see the lease paragraph above.
 
-On a `--enable-dwdp` P/D prefill instance (`kv_producer`) a
-MiniMax-M3.1-Flash worker stages its packs and unpacks on per-thread side
-streams instead of the forward's (`ATOM_STORE_SIDE_STREAM_COPY=0` keeps them
-on the forward's); another model's worker, M3.1 Pro included, keeps the
-forward's stream unless `ATOM_STORE_SIDE_STREAM_COPY=1` opts it in, since side
-streams were run on M3.1-Flash only: a model whose forward needs every CU co-resident can hang there,
-and the worker warns when it opts in. A DWDP prefill forward is long, and a
-copy queued behind it on the forward's stream waits for all of it; on a side
-stream a pack waits only for its producer event and an
-unpack only for the forwards enqueued before its load. A forward kernel
-that needs every CU co-resident can hang against a copy running beside it
-(`STAGES_ON_FORWARD_STREAM`); DWDP keeps mono, such a kernel, off, and the
-prefill instance is the shape side streams were run on. Aggregated DWDP also
-runs decode steps, which no run has checked, so it stays on the forward's
-stream, as does every other deployment and UMBP. A copy on a side stream is no
-longer ordered after the forwards before it. A pack waits on its producer
-event. A load's unpack waits device-side on an event recorded on the forward's
-stream when the load is dispatched (`_load_fence`): a step of middle prefill
-chunks returns to the host at enqueue, so a request aborted (or preempted)
-after it can free blocks that chunk is still writing, and the next load may
-get them.
+On a `--enable-dwdp` P/D prefill instance (`kv_producer`) a MiniMax-M3.1-Flash
+worker stages its packs and unpacks on per-thread side streams instead of the
+forward's. A DWDP prefill forward is long, and a copy queued behind it on the
+forward's stream waits for all of it. On a side stream a pack waits only for
+its producer event, and an unpack only for the forwards enqueued before its load
+was dispatched: the step's load fence, which the dense dispatch records
+(`record_load_fence`) and the unpack waits on device-side. A step of middle
+prefill chunks returns to the host at enqueue, so a request aborted or preempted
+after it can free blocks that chunk still writes, and the next load may get them.
+
+The risk is a forward kernel that needs every CU co-resident (a persistent
+kernel, such as mono): it can wait for CUs a side-stream copy holds while the
+copy waits for it, and the engine hangs (`STAGES_ON_FORWARD_STREAM`). DWDP keeps
+mono off, and side streams were run on M3.1-Flash only, which its architecture
+declares (`registry.dwdp_side_copy_checks`). Another model, M3.1 Pro included,
+keeps the forward's stream unless `ATOM_STORE_SIDE_STREAM_COPY=1` opts it in,
+with a warning; `0` keeps M3.1-Flash there too. Aggregated DWDP, which also
+decodes, every other deployment and UMBP stay on the forward's stream.
 
 For a `--enable-dwdp` P/D prefill instance we recommend setting
 `OFFLOAD_COPY_WORKERS=2`, `OFFLOAD_LOAD_WORKERS=4` and
@@ -1551,13 +1548,17 @@ on it (`wait_load_fence`) before it writes KV or state.
   report `failed_loading` and the requests recompute; the step's saves are
   submitted as usual.
 - **On the host.** A `wait_event` left pending on a side stream can deadlock
-  with a forward kernel that needs every CU co-resident.
+  with a forward kernel that needs every CU co-resident. The one device-side
+  wait is the Mooncake Store's on side streams (below), allowed only where no
+  forward kernel needs every CU (`forward_shares_cus`).
 - **DSV4 is not fenced yet.** Its PAGE and SLOT loads (the `hybrid` layout)
   still write without waiting, so the race above remains there. One staging row
   is enough for a load that waits to be correct, but it is held through the wait,
   and more of the next step's SLOT loads and saves would find none.
 - **Not fenced here.** Mooncake Store and `umbp_offload` KV loads unpack on the
-  forward's stream, which orders them. `lmcache_mp` hands the server an event
+  forward's stream, which orders them. A Mooncake Store worker on side streams
+  (a DWDP P/D prefill) takes the step's fence instead and passes it to every
+  unpack as `producer_event`. `lmcache_mp` hands the server an event
   recorded at dispatch, and its native state restore waits for the compute
   stream. The vLLM plugin's KDA state loads rely on vLLM, which gives a freed
   request's blocks back only once the steps in flight have finished.
