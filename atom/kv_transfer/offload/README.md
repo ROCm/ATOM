@@ -1513,9 +1513,9 @@ owner, not this one.
 
 The dense `start_load_kv` (MiniMax-M3, Kimi-K3 and Qwen inherit it) and DSV4's
 therefore record one event on the current stream before they submit the step's
-loads (`record_load_fence`; the Kimi-K3 and Qwen state loads record their own),
-and the load thread host-waits on it (`wait_load_fence`) before it writes KV or
-state.
+loads (`record_load_fence`), the state loads (Kimi-K3, Qwen, and MiniMax-M3's
+draft window over the Mooncake Store) record their own, and the load thread
+host-waits on it (`wait_load_fence`) before it writes KV or state.
 
 - **Cost.** The load thread waits out the forwards queued at dispatch: at most
   the rest of one with deferred output, more on a pipeline-parallel stage or
@@ -1523,9 +1523,9 @@ state.
   thread never waits. One wait ahead of the whole load keeps it simple; the
   price is that it does not overlap the tier read. `fence_ms` in
   `[OFFLOAD-LOAD-PROF]` is that wait. A DSV4 SLOT load holds its
-  staging row through the wait, so the next step's SLOT loads and saves need
-  another one: with a single row (`OFFLOAD_SLOT_STAGING_SLOTS=1`) they would
-  mostly be turned away.
+  staging row through the wait, so more of the next step's SLOT loads and saves
+  find it taken and are turned away. One row is still correct; the second only
+  avoids those extra recomputes and lost checkpoints.
 - **Failure.** If the event cannot be recorded, or the wait raises, those loads
   report `failed_loading` and the requests recompute; the step's saves are
   submitted as usual.
