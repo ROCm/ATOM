@@ -160,6 +160,9 @@ class KimiDFlash2MLAAttention(nn.Module):
         self.w_kc = w_k.contiguous()
         self.w_vc = w_v.transpose(1, 2).contiguous()
 
+    def process_weights_after_loading(self) -> None:
+        self.absorb_kv_b_proj()
+
     def _rope_caches(self):
         rope = self.rotary_emb
         return rope.cos_cache.flatten(1), rope.sin_cache.flatten(1)
@@ -320,9 +323,3 @@ class KimiK3DFlash2(DFlash2Model):
             layer_ids,
             draft_name="Kimi DFlash2",
         )
-
-    def load_weights(self, weights) -> set[str]:
-        loaded = super().load_weights(weights)
-        for layer in self.layers:
-            layer.self_attn.absorb_kv_b_proj()
-        return loaded

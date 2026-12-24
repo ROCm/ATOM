@@ -181,3 +181,47 @@ def dflash2_profile_configs(profile_id: str):
         draft.dflash_config["attention_mode"] = "mla"
         draft.dflash2_mla = dict(zip(MLA_FIELDS, case["mla"]))
     return draft, target
+
+
+def checkpoint_weight_names(profile) -> tuple[str, ...]:
+    """The DFlash2-specific tensors a draft checkpoint of `profile` ships."""
+    names = ["fc.weight", "hidden_norm.weight", "final_norm.weight"]
+    for index in range(profile.num_hidden_layers):
+        prefix = f"layers.{index}"
+        names.extend(
+            (
+                f"{prefix}.attention_conv.base_kernel",
+                f"{prefix}.attention_conv.kernel_projection.weight",
+                f"{prefix}.mlp_conv.base_kernel",
+                f"{prefix}.mlp_conv.kernel_projection.weight",
+            )
+        )
+    names.extend(
+        (
+            "candidate_selector.predecessor_codebook",
+            "candidate_selector.successor_codebook",
+            "candidate_selector.hidden_projection.weight",
+        )
+    )
+    return tuple(names)
+
+
+def load_draft_checkpoint(model, checkpoint) -> set[str]:
+    """Load `checkpoint`, `(name, tensor)` pairs, into the draft `model` the
+    way serving does (`load_weights_into_model`); the parameters written."""
+    from atom.model_loader.loading_core import load_weights_into_model
+
+    def weights_iterator(_path, _disable_mmap, wants=None):
+        for name, tensor in checkpoint:
+            if wants is None or wants(name):
+                yield name, tensor
+
+    return load_weights_into_model(
+        model=model,
+        model_name_or_path="<synthetic>",
+        hf_config=SimpleNamespace(num_hidden_layers=len(model.layers)),
+        default_weight_loader=lambda param, weight: param.data.copy_(weight),
+        fuse_shared_expert=lambda *_: False,
+        is_rank0=lambda: True,
+        weights_iterator=weights_iterator,
+    )

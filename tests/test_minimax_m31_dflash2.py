@@ -13,7 +13,10 @@ import torch
 from aiter_stub import atom_under_stubs
 from torch import nn
 
-from tests.dflash2_profile_fixtures import dflash2_profile_configs
+from tests.dflash2_profile_fixtures import (
+    checkpoint_weight_names,
+    dflash2_profile_configs,
+)
 
 
 def _profile(contract):
@@ -261,10 +264,7 @@ def test_minimax_profile_sizes_topk32_graph_storage_without_embedding_or_head():
     assert binding.probabilities.shape == (3, 7, 32)
     assert binding.token_ids.shape == (3, 7)
 
-    model = dflash.DFlash2Model.__new__(dflash.DFlash2Model)
-    nn.Module.__init__(model)
-    model.profile = profile
-    names = set(model.checkpoint_weight_names())
+    names = set(checkpoint_weight_names(profile))
     assert "layers.4.mlp_conv.kernel_projection.weight" in names
     assert not any(name.startswith(("embed_tokens.", "lm_head.")) for name in names)
 

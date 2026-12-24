@@ -735,116 +735,9 @@ class DFlash2Model(DSparkDraftModel):
         extract = self._target_aux_extract(target_layers, ids)
         return AuxCaptureSpec(ids, hidden_size, extract)
 
-    def checkpoint_weight_names(self) -> tuple[str, ...]:
-        names = ["fc.weight", "hidden_norm.weight", "final_norm.weight"]
-        for index in range(self.profile.num_hidden_layers):
-            prefix = f"layers.{index}"
-            names.extend(
-                (
-                    f"{prefix}.attention_conv.base_kernel",
-                    f"{prefix}.attention_conv.kernel_projection.weight",
-                    f"{prefix}.mlp_conv.base_kernel",
-                    f"{prefix}.mlp_conv.kernel_projection.weight",
-                )
-            )
-        names.extend(
-            (
-                "candidate_selector.predecessor_codebook",
-                "candidate_selector.successor_codebook",
-                "candidate_selector.hidden_projection.weight",
-            )
-        )
-        return tuple(names)
-
-    def load_weights(self, weights) -> set[str]:
-        """Load an iterable of public checkpoint tensors with strict coverage."""
-        parameters = dict(self.named_parameters())
-        loaded: set[str] = set()
-        packed_expected: dict[str, set] = {}
-        for parameter_name in parameters:
-            for packed, shard_id in self.packed_modules_mapping.values():
-                if f".{packed}." in parameter_name:
-                    packed_expected.setdefault(parameter_name, set()).add(shard_id)
-        packed_loaded: dict[str, set] = {}
-        duplicate_shards: list[tuple[str, object]] = []
-        duplicate_weights: list[str] = []
-        unexpected: list[str] = []
-        for checkpoint_name, tensor in weights:
-            if any(
-                checkpoint_name.startswith(prefix)
-                for prefix in self.skip_weight_prefixes
-            ):
-                continue
-            mapped = self.weights_mapper.apply_list([checkpoint_name])
-            if not mapped:
-                continue
-            name = mapped[0]
-            shard_id = None
-            for source, (
-                packed,
-                candidate_shard,
-            ) in self.packed_modules_mapping.items():
-                marker = f".{source}."
-                if marker in name:
-                    name = name.replace(marker, f".{packed}.", 1)
-                    shard_id = candidate_shard
-                    break
-            parameter = parameters.get(name)
-            if parameter is None:
-                unexpected.append(checkpoint_name)
-                continue
-            if shard_id is None and name in loaded:
-                duplicate_weights.append(name)
-                continue
-            loader = getattr(parameter, "weight_loader", None)
-            if loader is None:
-                parameter.data.copy_(
-                    tensor.to(device=parameter.device, dtype=parameter.dtype)
-                )
-            elif shard_id is None:
-                loader(parameter, tensor)
-            else:
-                shards = packed_loaded.setdefault(name, set())
-                if shard_id in shards:
-                    duplicate_shards.append((name, shard_id))
-                    continue
-                loader(parameter, tensor, shard_id)
-                shards.add(shard_id)
-            if shard_id is None:
-                loaded.add(name)
-
-        expected = {
-            name
-            for name in parameters
-            if not any(name.startswith(prefix) for prefix in self.skip_weight_prefixes)
-        }
-        incomplete_packed = []
-        for name, expected_shards in packed_expected.items():
-            missing_shards = expected_shards - packed_loaded.get(name, set())
-            if missing_shards:
-                incomplete_packed.append((name, sorted(missing_shards, key=str)))
-            else:
-                loaded.add(name)
-        missing = sorted(expected - loaded)
-        if missing or unexpected or duplicate_shards or duplicate_weights:
-            details = []
-            for name, shards in incomplete_packed:
-                details.append(f"{name} missing packed shards {shards}")
-            for name, shard in duplicate_shards:
-                details.append(f"duplicate packed shard {shard!r} for {name}")
-            for name in duplicate_weights:
-                details.append(f"duplicate checkpoint weight {name}")
-            if missing:
-                unpacked_missing = [
-                    name for name in missing if name not in packed_expected
-                ]
-                if unpacked_missing:
-                    details.append(f"missing checkpoint weights: {unpacked_missing}")
-            if unexpected:
-                details.append(f"unexpected checkpoint weights: {sorted(unexpected)}")
-            raise ValueError("; ".join(details))
+    def process_weights_after_loading(self) -> None:
+        # `_context_kv_plan`'s weight is a copy of the loaded one.
         self._ctx_kv = None
-        return loaded
 
     def project_context(self, taps: Sequence[torch.Tensor]) -> torch.Tensor:
         return self.hidden_norm(linear_out(self.fc(self.concat_taps(taps))))
@@ -884,8 +777,8 @@ class DFlash2Model(DSparkDraftModel):
         caches)``, so one GEMM and one `write_context_rows` write every
         layer's context K/V; None where the caches are not at one fixed stride.
 
-        Built eagerly, outside capture, once per cache binding; `load_weights`
-        drops it, since the weight is a copy."""
+        Built eagerly, outside capture, once per cache binding;
+        `process_weights_after_loading` drops it, since the weight is a copy."""
         attns = [layer.self_attn for layer in self.context_layers]
         if not attns[0].kv.bound:
             return None
