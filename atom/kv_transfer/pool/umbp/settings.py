@@ -27,9 +27,9 @@ Example::
                  by default). The server's setting, repeated here because the
                  engine cannot read it: the rank then reports the store in
                  `/kv_event_sources`, and for a prompt without media reports
-                 the first block of a probe that no pool of its group could
-                 supply to it and the store did not report holding as removed
-                 from the `CPU` medium, so that a router can count what the
+                 as removed from the `CPU` medium the first block of a probe
+                 that no pool of its group could supply to it and the store
+                 did not report holding, so that a router can count what the
                  store still holds. Empty (default): no store. Refused with
                  `transport` "fabric": that report rests on one UMBP server
                  counting the leading run of keys it could load for the rank;

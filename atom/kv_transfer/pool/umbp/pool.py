@@ -586,9 +586,9 @@ class UmbpL1Pool(KVBlockPool):
         return owner in self._fetches
 
     def take_removals(self) -> list[tuple[str, list[int]]]:
-        """The first hash each probe since the last call missed (`fetch_async`),
-        as gone from the backing store, whose tier in the event stream is
-        `CPU`."""
+        """The first hash each probe since the last call did not count
+        (`fetch_async`), handed back for the backing store's tier in the event
+        stream, `CPU`."""
         misses, self._fetch_misses = self._fetch_misses, []
         return [(MEDIUM_CPU, misses)] if misses else []
 

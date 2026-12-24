@@ -335,9 +335,10 @@ class TestStoreMissesOnTheConnectorsPool:
     def test_a_short_probe_is_one_cpu_removal_taken_off_the_pool(
         self, rank, seq_factory
     ):
-        """With `store: dram`, the first block of a probe that the group could
-        not supply goes out as one `BlockRemoved` on `CPU`, and the pool keeps
-        no record of it. Without the setting the same probe reports no miss."""
+        """With `store: dram` and a prompt without media, the first block of a
+        probe that the group could not supply goes out as one `BlockRemoved`
+        on `CPU`, and the pool keeps no record of it. Without the setting the
+        same probe reports no miss."""
         holder = rank(0, store="dram")
         with_store, without = rank(1, store="dram"), rank(2)
         assert with_store.kv.umbp.reports_misses
