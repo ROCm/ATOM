@@ -96,17 +96,14 @@ def side_copies_validated(config) -> bool:
     """Whether the model declares that its DWDP P/D prefill ran with offload
     copies on side streams: its architecture's check in
     `registry.dwdp_side_copy_checks` passes on this checkpoint's HF config."""
-    import importlib
-
     from atom.models.registry import dwdp_side_copy_checks
+    from atom.utils import resolve_obj_by_qualname
 
     archs = getattr(config.hf_config, "architectures", None) or ()
     paths = [dwdp_side_copy_checks[a] for a in archs if a in dwdp_side_copy_checks]
     if not paths:
         return False
-    path = paths[0]
-    module, name = path.rsplit(".", 1)
-    return bool(getattr(importlib.import_module(module), name)(config.hf_config))
+    return bool(resolve_obj_by_qualname(paths[0])(config.hf_config))
 
 
 @dataclass(frozen=True)

@@ -1019,11 +1019,12 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         elif len(req.chunk_hashes or b"") < end * DIGEST_BYTES:
             problem = "the request carries too few chunk digests"
         # On side streams every unpack, in place or staged, waits on the fence
-        # device-side, not on the host as the dense loads do: side streams are
-        # allowed only where no forward kernel needs every CU co-resident
-        # (`forward_shares_cus`), the deadlock a pending device-side wait risks.
-        # A fence that could not be recorded fails the load, as it fails the
-        # step's saves on their own path.
+        # device-side, not on the host as the dense loads do. Side streams run
+        # only where the deployment allows them (`forward_shares_cus`) and the
+        # model was run with them, or the operator opted in and was warned that
+        # a forward kernel needing every CU co-resident can then hang. A fence
+        # that could not be recorded fails the load, as it fails the step's
+        # saves on their own path.
         if problem is None and self._fences_kv_loads and producer_event is None:
             problem = "its load fence could not be recorded"
         if problem is not None:

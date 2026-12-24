@@ -773,9 +773,9 @@ forward's stream waits for all of it. On a side stream a pack waits only for
 its producer event, and an unpack only for the forwards enqueued before its load
 was dispatched: the step's fence, the one event the dense dispatch records per
 step for its loads and saves (`_record_step_fence`), which the unpack waits on
-device-side. A step of middle
-prefill chunks returns to the host at enqueue, so a request aborted or preempted
-after it can free blocks that chunk still writes, and the next load may get them.
+device-side. A step of middle prefill chunks returns to the host at enqueue, so
+a request aborted or preempted after it can free blocks that chunk still writes,
+and the next load may get them.
 
 The risk is a forward kernel that needs every CU co-resident (a persistent
 kernel, such as mono): it can wait for CUs a side-stream copy holds while the
@@ -1561,8 +1561,9 @@ one of their own as well, for PAGE and SLOT together.
   wait belongs on the host: a `wait_event` left pending on a side stream can
   deadlock with it. The in-process LMCache paths cannot rule such a kernel out,
   so they always wait on the host. A Mooncake Store on side streams waits on the
-  GPU (below): side streams run only where no forward kernel needs every CU
-  (`forward_shares_cus`).
+  GPU (below): it gets side streams only where the deployment allows them
+  (`forward_shares_cus`) and the model was run with them, or where the operator
+  opted in (`ATOM_STORE_SIDE_STREAM_COPY=1`) and was warned it can hang.
 - **Not fenced here.** Mooncake Store and `umbp_offload` KV loads unpack on the
   forward's stream, which orders them. A Mooncake Store worker on side streams
   (a DWDP P/D prefill) takes the step's fence instead and passes it to every
