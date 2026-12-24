@@ -1506,9 +1506,9 @@ owner, not this one.
 
 The dense `start_load_kv` (MiniMax-M3, Kimi-K3 and Qwen inherit it) therefore
 records one event on the current stream before it submits the step's loads
-(`record_load_fence`; the Kimi-K3 and Qwen state loads record their own), and
-the load thread host-waits on it (`wait_load_fence`) before it writes KV or
-state.
+(`record_load_fence`), the state loads (Kimi-K3, Qwen, and MiniMax-M3's draft
+window over the Mooncake Store) record their own, and the load thread host-waits
+on it (`wait_load_fence`) before it writes KV or state.
 
 - **Cost.** The load thread waits out the forwards queued at dispatch: at most
   the rest of one with deferred output, more on a pipeline-parallel stage or
@@ -1522,9 +1522,9 @@ state.
 - **On the host.** A `wait_event` left pending on a side stream can deadlock
   with a forward kernel that needs every CU co-resident.
 - **DSV4 is not fenced yet.** Its PAGE and SLOT loads (the `hybrid` layout)
-  still write without waiting, so the race above remains there. A wait would
-  hold the SLOT staging row longer and so needs a second row; that change is
-  separate.
+  still write without waiting, so the race above remains there. One staging row
+  is enough for a load that waits to be correct, but it is held through the wait,
+  and more of the next step's SLOT loads and saves would find none.
 - **Not fenced here.** Mooncake Store and `umbp_offload` KV loads unpack on the
   forward's stream, which orders them. `lmcache_mp` hands the server an event
   recorded at dispatch, and its native state restore waits for the compute
