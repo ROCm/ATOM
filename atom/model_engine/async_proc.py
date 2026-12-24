@@ -30,7 +30,12 @@ import zmq
 import zmq.asyncio
 from aiter.dist.shm_broadcast import MessageQueue
 
-from atom.config import fly_ar_pull_default, local_device_index, quick_reduce_int4
+from atom.config import (
+    fly_ar_pull_default,
+    local_device_index,
+    quick_reduce_int4,
+    tbo_nccl_max_nchannels,
+)
 from atom.kv_transfer.disaggregation import KVConnectorOutput, KVOutputAggregator
 from atom.model_engine.block_table_codec import (
     FORWARD_RPC,
@@ -218,6 +223,7 @@ class AsyncIOProc:
             gluon_fused_ar=envs.ATOM_ENABLE_GLUON_FUSED_AR,
             mono_poll_sleep_units=config.mono_poll_sleep_units,
             fly_ar_pull=fly_ar_pull_default(config),
+            nccl_max_nchannels=tbo_nccl_max_nchannels(config),
         )
         runner_class = resolve_obj_by_qualname(runner_qualname)
         self.runners: list[object] = []

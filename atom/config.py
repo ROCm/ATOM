@@ -4623,6 +4623,29 @@ def fly_ar_pull_default(config: Config) -> bool:
     return get_gfx_runtime() == "gfx950"
 
 
+# Measured to gain; MiniMax-M3 DPA TBO does not.
+_TBO_RCCL_CAP_ARCHS = frozenset({"DeepseekV4ForCausalLM"})
+
+
+def tbo_nccl_max_nchannels(config: Config) -> int | None:
+    """``ATOM_TBO_NCCL_MAX_NCHANNELS`` for DeepSeek-V4 TBO whose MoE
+    gather/scatter runs on RCCL (DP attention, no EP) on gfx950, else None.
+    Measured on V4-Pro, prefill TBO. See rocm-systems#19167."""
+    if not (config.enable_tbo or config.enable_tbo_decode):
+        return None
+    if not config.enable_dp_attention or config.enable_expert_parallel:
+        return None
+    if config.hf_config.architectures[0] not in _TBO_RCCL_CAP_ARCHS:
+        return None
+    channels = envs.ATOM_TBO_NCCL_MAX_NCHANNELS
+    if channels <= 0:
+        return None
+    # The live GPU, not `get_gfx()`, which follows GPU_ARCHS (a build setting).
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    return channels if get_gfx_runtime() == "gfx950" else None
+
+
 _current_atom_config: Config | None = None
 
 
