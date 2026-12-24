@@ -898,11 +898,11 @@ def test_native_transfers_are_submitted_and_polled_on_the_step_thread():
 def test_a_finished_native_transfer_keeps_its_future_with_the_switch(
     monkeypatch, loading
 ):
-    """ATOM_OFFLOAD_ASYNC_PREFILL_SAVE: the report is the same; the future,
+    """OFFLOAD_MP_DEFER_EVENT_DESTROY: the report is the same; the future,
     which holds the server's imported event, waits for `_drop_held`."""
     from atom.kv_transfer.offload.mp import worker as mp_worker
 
-    monkeypatch.setattr(mp_worker.envs, "ATOM_OFFLOAD_ASYNC_PREFILL_SAVE", True)
+    monkeypatch.setattr(mp_worker.envs, "OFFLOAD_MP_DEFER_EVENT_DESTROY", True)
     monkeypatch.setattr(
         mp_worker.torch.cuda, "current_stream", lambda: SimpleNamespace(query=bool)
     )

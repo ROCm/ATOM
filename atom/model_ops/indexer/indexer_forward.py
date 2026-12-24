@@ -137,48 +137,47 @@ def sparse_attn_indexer(
     on that inner call; a decode recording keeps the work inline."""
     forward_context = get_forward_context()
     context = forward_context.context
-    if forward_context.tr_graph == "record" and context.is_prefill and is_recording():
-        return _indexer_region(
-            hidden_states,
-            k_cache_prefix,
-            kv_cache,
-            q_input,
-            k,
-            weights,
-            quant_block_size,
-            scale_fmt,
-            topk_tokens,
-            head_dim,
-            max_model_len,
-            total_seq_lens,
-            sparse_kv_indices_buffer,
-            dcp_sparse_kv_indptr_buffer,
-            dcp_owned_counts_buffer,
-            k_norm_weight,
-            k_norm_bias,
-            k_norm_eps,
-            positions,
-            cos_cache,
-            sin_cache,
-            weights_scale,
-            is_neox_style,
-            use_qk_rope_cache_fusion,
-            stable_topk,
-            kv_cache_scale,
-        )
     attn_metadata = forward_context.attn_metadata
     slot_mapping = attn_metadata.slot_mapping
-    if (
-        forward_context.tr_graph is not None
-        and context.is_prefill
-        and (live := live_prefill_rows(hidden_states.shape[0])) is not None
-    ):
-        # Later readers keep the bucket's slots.
-        hidden_states, q_input, k, weights = (
-            t[:live] for t in (hidden_states, q_input, k, weights)
-        )
-        positions = None if positions is None else positions[:live]
-        slot_mapping = slot_mapping[:live]
+    # One read of `tr_graph`, both gates under it: an eager step pays one test.
+    tr_graph = forward_context.tr_graph
+    if tr_graph is not None and context.is_prefill:
+        if tr_graph == "record" and is_recording():
+            return _indexer_region(
+                hidden_states,
+                k_cache_prefix,
+                kv_cache,
+                q_input,
+                k,
+                weights,
+                quant_block_size,
+                scale_fmt,
+                topk_tokens,
+                head_dim,
+                max_model_len,
+                total_seq_lens,
+                sparse_kv_indices_buffer,
+                dcp_sparse_kv_indptr_buffer,
+                dcp_owned_counts_buffer,
+                k_norm_weight,
+                k_norm_bias,
+                k_norm_eps,
+                positions,
+                cos_cache,
+                sin_cache,
+                weights_scale,
+                is_neox_style,
+                use_qk_rope_cache_fusion,
+                stable_topk,
+                kv_cache_scale,
+            )
+        if (live := live_prefill_rows(hidden_states.shape[0])) is not None:
+            # Later readers keep the bucket's slots.
+            hidden_states, q_input, k, weights = (
+                t[:live] for t in (hidden_states, q_input, k, weights)
+            )
+            positions = None if positions is None else positions[:live]
+            slot_mapping = slot_mapping[:live]
     # Skip for dummy runs to avoid corrupting KV cache
     if forward_context.context.is_dummy_run:
         # dummy runner

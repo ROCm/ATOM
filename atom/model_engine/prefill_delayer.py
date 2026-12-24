@@ -76,7 +76,7 @@ every rank computes the SAME FIRE/HOLD from the reduced values:
                     because the batch budget cannot take the next request
 
   if any_prefill_only_ran:                         arm decode interval
-                                                  (the busy one, local only,
+                                                  (the when-queued one, local only,
                                                   while >= 2 requests wait)
   # -- initial ramp (armed only), ahead of every admit policy (see below) --
   if G_running_dec == 0:                          re-arm the initial ramp
@@ -170,8 +170,8 @@ _STEP_EMA_WEIGHT = 0.2
 # The reduce buffer: these fixed slots, each rank's prefill cost, then the cost
 # gate's `_Gate` (`PrefillDelayer.__init__`).
 _FIXED_SLOTS = 15
-# Waiting requests on the arming tick that pick the busy decode interval.
-_BUSY_QUEUE = 2
+# Waiting requests on the arming tick that pick the when-queued decode interval.
+_MIN_QUEUED_REQUESTS = 2
 
 
 class _Gate(NamedTuple):
@@ -552,7 +552,7 @@ class PrefillDelayer:
         "max_queue_ms",
         "partial_max_ticks",
         "prefill_decode_interval",
-        "prefill_decode_interval_busy",
+        "prefill_decode_interval_when_queued",
         "prefill_ramp",
         "rank_prefill_costs",
         "stall_ticks",
@@ -574,7 +574,7 @@ class PrefillDelayer:
         token_usage_low_watermark: float | None = None,
         max_queue_ms: float | None = None,
         prefill_decode_interval: int = 0,
-        prefill_decode_interval_busy: int = 0,
+        prefill_decode_interval_when_queued: int = 0,
         prefill_ramp: bool = False,
         exchange_prefill_costs: bool = False,
         cost_gate: bool = False,
@@ -637,12 +637,12 @@ class PrefillDelayer:
             )
             prefill_decode_interval = 0
         self.prefill_decode_interval = prefill_decode_interval
-        # The interval armed instead while at least `_BUSY_QUEUE` requests wait
+        # The interval armed instead while at least `_MIN_QUEUED_REQUESTS` requests wait
         # on the arming tick (None: one interval). Local only: the queue length
         # is this rank's, and DP ranks must arm the same countdown.
-        self.prefill_decode_interval_busy = (
-            min(prefill_decode_interval, prefill_decode_interval_busy)
-            if prefill_decode_interval_busy > 0
+        self.prefill_decode_interval_when_queued = (
+            min(prefill_decode_interval, prefill_decode_interval_when_queued)
+            if prefill_decode_interval_when_queued > 0
             and prefill_decode_interval
             and self.is_local
             else None
@@ -803,7 +803,7 @@ class PrefillDelayer:
             f"token_usage_low_watermark={token_usage_low_watermark} "
             f"max_queue_ms={max_queue_ms} "
             f"prefill_decode_interval={prefill_decode_interval} "
-            f"prefill_decode_interval_busy={self.prefill_decode_interval_busy} "
+            f"prefill_decode_interval_when_queued={self.prefill_decode_interval_when_queued} "
             f"cost_gate={self._cost_gate} "
             f"admit_policy={admit_policy!r}"
         )
@@ -957,8 +957,9 @@ class PrefillDelayer:
                 mid-chunked-prefill seqs counted in `waiting_requests`; the
                 backlog flag counts only the fresh requests beyond them.
                 None falls back to 1 if `has_partial` else 0.
-            queued_requests: requests in this rank's `waiting`; picks the busy
-                interval (`prefill_decode_interval_busy`). Local, not reduced.
+            queued_requests: requests in this rank's `waiting`; picks the
+                when-queued interval (`prefill_decode_interval_when_queued`).
+                Local, not reduced.
             prefill_budget: the prefill tokens one step can admit on this rank
                 after reserving decode work. Mixed scheduling leaves a 1/8 token
                 floor when decode pages fit, or zero under page pressure.
@@ -1153,13 +1154,13 @@ class PrefillDelayer:
         # Nor does a mixed step: it decoded beside its prefill. The cost gate
         # above still times it as the prefill step it is.
         if prefill_only_n > 0:
-            busy = (
-                self.prefill_decode_interval_busy is not None
-                and self._queued_requests >= _BUSY_QUEUE
+            queued = (
+                self.prefill_decode_interval_when_queued is not None
+                and self._queued_requests >= _MIN_QUEUED_REQUESTS
             )
             self._decode_interval_remaining = (
-                self.prefill_decode_interval_busy
-                if busy
+                self.prefill_decode_interval_when_queued
+                if queued
                 else self.prefill_decode_interval
             )
 

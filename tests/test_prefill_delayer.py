@@ -985,13 +985,13 @@ class TestBusyDecodeInterval:
     def test_default_keeps_one_interval(self):
         d = make_delayer(prefill_decode_interval=12, stall_ticks=1, target_fill=0.05)
         skip_first(d)
-        assert d.prefill_decode_interval_busy is None
+        assert d.prefill_decode_interval_when_queued is None
         assert _held_passes(d, queued=5) == 12
 
-    def test_busy_interval_while_two_requests_wait(self):
+    def test_when_queued_interval_while_two_requests_wait(self):
         d = make_delayer(
             prefill_decode_interval=12,
-            prefill_decode_interval_busy=10,
+            prefill_decode_interval_when_queued=10,
             stall_ticks=1,
             target_fill=0.05,
         )
@@ -1004,17 +1004,41 @@ class TestBusyDecodeInterval:
         assert _held_passes(d, queued=2, later=0) == 10
 
     def test_capped_off_at_zero_and_local_only(self):
-        def busy(**kw):
-            return make_delayer(**kw).prefill_decode_interval_busy
+        def when_queued(**kw):
+            return make_delayer(**kw).prefill_decode_interval_when_queued
 
-        assert busy(prefill_decode_interval=12, prefill_decode_interval_busy=0) is None
-        assert busy(prefill_decode_interval=12, prefill_decode_interval_busy=20) == 12
-        assert busy(prefill_decode_interval=12, prefill_decode_interval_busy=1) == 1
+        assert (
+            when_queued(
+                prefill_decode_interval=12, prefill_decode_interval_when_queued=0
+            )
+            is None
+        )
+        assert (
+            when_queued(
+                prefill_decode_interval=12, prefill_decode_interval_when_queued=20
+            )
+            == 12
+        )
+        assert (
+            when_queued(
+                prefill_decode_interval=12, prefill_decode_interval_when_queued=1
+            )
+            == 1
+        )
         # Nothing to shorten without an interval, and DP ranks must arm the
         # same countdown while their queues differ.
-        assert busy(prefill_decode_interval=0, prefill_decode_interval_busy=10) is None
         assert (
-            busy(dp_size=2, prefill_decode_interval=12, prefill_decode_interval_busy=10)
+            when_queued(
+                prefill_decode_interval=0, prefill_decode_interval_when_queued=10
+            )
+            is None
+        )
+        assert (
+            when_queued(
+                dp_size=2,
+                prefill_decode_interval=12,
+                prefill_decode_interval_when_queued=10,
+            )
             is None
         )
 
@@ -1130,10 +1154,10 @@ def test_engine_core_passes_the_ramp_env_to_the_delayer(monkeypatch, raw, armed)
     assert d.prefill_ramp is armed
 
 
-@pytest.mark.parametrize("raw, busy", [("3", 3), ("0", None), ("", None)])
-def test_engine_core_passes_the_busy_interval_env(monkeypatch, raw, busy):
+@pytest.mark.parametrize("raw, when_queued", [("3", 3), ("0", None), ("", None)])
+def test_engine_core_passes_the_when_queued_interval_env(monkeypatch, raw, when_queued):
     d = _delayer_from_env(monkeypatch, ATOM_PREFILL_DECODE_INTERVAL_WHEN_QUEUED=raw)
-    assert d.prefill_decode_interval_busy == busy
+    assert d.prefill_decode_interval_when_queued == when_queued
 
 
 if __name__ == "__main__":

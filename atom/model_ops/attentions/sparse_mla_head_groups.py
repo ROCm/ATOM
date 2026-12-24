@@ -201,24 +201,30 @@ class SparsePrefillHeadGroups:
 # The decode split's row width: AITER's 16-head persistent kernel returns a
 # valid LSE.
 SPLIT_HEADS = 16
+# The sparse DCP decode template's row bound, whole-row or split: empty first
+# work items can hide later live work in an MLA workgroup
+# (https://github.com/wuhuikx/LLM-Booster/issues/570) until AITER reports it.
+DECODE_TEMPLATE_MAX_ROWS = 256
 
 
 class DecodeHeadSplit:
     """ATOM_MLA_DCP_DECODE_HEAD_SPLIT: the builder's whole-row sparse DCP decode
-    template plans each query row of ``heads`` heads as ``groups`` rows of 16
-    heads while they still fit one workgroup a row, so a small decode spreads
-    over ``groups`` times the CUs (accumulation order changes). The decode views
-    q and o as those rows (`rows`); the plan's work items carry the keys.
+    template plans each query row of ``num_heads`` heads as ``num_head_groups``
+    rows of 16 heads while they still fit one workgroup a row, so a small
+    decode spreads over ``num_head_groups`` times the CUs (accumulation order
+    changes). The decode views q and o as those rows (`rows`); the plan's work
+    items carry the keys.
 
     The builder sizes its persistent work buffers with `work_buffer_sizes` and
     binds the unit q / page CSR (`bind`) once its buffers exist.
     """
 
-    def __init__(self, heads, dtype_q, dtype_kv, cap, unit_rows):
-        self.heads, self.groups = heads, heads // SPLIT_HEADS
+    def __init__(self, num_heads, dtype_q, dtype_kv, max_rows, unit_rows):
+        self.num_heads = num_heads
+        self.num_head_groups = num_heads // SPLIT_HEADS
         self.dtype_q, self.dtype_kv = dtype_q, dtype_kv
-        self.cap, self.unit_rows = cap, unit_rows
-        self.qptr = self.last = None
+        self.max_rows, self.unit_rows = max_rows, unit_rows
+        self.unit_qo_indptr = self.unit_last_page_lens = None
         self._logged = set()
 
     @classmethod
@@ -241,16 +247,19 @@ class DecodeHeadSplit:
         )
         if support.supported is not True or not support.native:
             return None
-        # One work item a workgroup and at most 256 rows, as the whole-row template.
-        cap = min(256, get_mla_decode_fwd_max_splits(SPLIT_HEADS, 1, dtype_q, dtype_kv))
-        return cls(heads, dtype_q, dtype_kv, cap, unit_rows)
+        # One work item a workgroup, as the whole-row template.
+        max_rows = min(
+            DECODE_TEMPLATE_MAX_ROWS,
+            get_mla_decode_fwd_max_splits(SPLIT_HEADS, 1, dtype_q, dtype_kv),
+        )
+        return cls(heads, dtype_q, dtype_kv, max_rows, unit_rows)
 
     def work_buffer_sizes(self, rows: int):
         """The persistent work buffers a split over up to ``rows`` query rows
         fills. AITER reserves a 16-head row as many reduce tiles as a whole
-        one, so it needs about ``groups`` times the whole rows' reduce maps."""
+        one, so it needs about ``num_head_groups`` times the whole rows' reduce maps."""
         return get_mla_metadata_info_v1(
-            min(rows * self.groups, 256),
+            min(rows * self.num_head_groups, DECODE_TEMPLATE_MAX_ROWS),
             1,
             SPLIT_HEADS,
             self.dtype_q,
@@ -259,16 +268,19 @@ class DecodeHeadSplit:
             fast_mode=True,
         )
 
-    def bind(self, qptr: torch.Tensor, last: torch.Tensor) -> None:
+    def bind(
+        self, unit_qo_indptr: torch.Tensor, unit_last_page_lens: torch.Tensor
+    ) -> None:
         """The unit q / kv indptr ([0, 1, ...]) and last page lengths (all 1)
         the split rows are planned over and decoded with."""
-        self.qptr, self.last = qptr, last
+        self.unit_qo_indptr = unit_qo_indptr
+        self.unit_last_page_lens = unit_last_page_lens
 
     def groups_for(self, width: int) -> int:
         """Head groups a template planned at ``width`` rows (a captured graph's
-        width) splits each row into: ``groups`` while they fit, else 1."""
-        split = width * self.groups
-        if split > self.cap or split >= self.unit_rows:
+        width) splits each row into: ``num_head_groups`` while they fit, else 1."""
+        split = width * self.num_head_groups
+        if split > self.max_rows or split >= self.unit_rows:
             return 1
         if width not in self._logged:
             self._logged.add(width)
@@ -278,20 +290,20 @@ class DecodeHeadSplit:
                 split,
                 SPLIT_HEADS,
             )
-        return self.groups
+        return self.num_head_groups
 
     def rows(self, q: torch.Tensor, o: torch.Tensor):
         """``q`` and ``o`` as the split's 16-head rows, with the unit
         ``(qo_indptr, kv_indptr, last_page_lens)`` for them."""
-        rows = q.shape[0] * self.groups
+        rows = q.shape[0] * self.num_head_groups
         assert (
-            rows < self.qptr.numel()
+            rows < self.unit_qo_indptr.numel()
         ), f"{rows} head-split rows exceed the unit indptr"
-        qptr = self.qptr[: rows + 1]
+        qptr = self.unit_qo_indptr[: rows + 1]
         return (
             q.view(rows, SPLIT_HEADS, q.shape[-1]),
             o.view(rows, SPLIT_HEADS, o.shape[-1]),
             qptr,
             qptr,
-            self.last[:rows],
+            self.unit_last_page_lens[:rows],
         )

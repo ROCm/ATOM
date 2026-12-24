@@ -599,14 +599,14 @@ def test_threaded_save_failure_stops_the_engine_on_the_forward_thread():
         worker.close()
 
 
-# ── ATOM_OFFLOAD_ASYNC_PREFILL_SAVE: no IPC event dies on the step path ──
+# ── OFFLOAD_MP_DEFER_EVENT_DESTROY: no IPC event dies on the step path ──
 
 
 @pytest.mark.usefixtures("fake_lmcache_modules")
 @pytest.mark.parametrize("switch", [False, True])
 def test_an_inline_worker_reuses_its_fences_only_with_the_switch(monkeypatch, switch):
     monkeypatch.setattr(mp_worker.envs, "OFFLOAD_MP_TRANSFER_THREAD", False)
-    monkeypatch.setattr(mp_worker.envs, "ATOM_OFFLOAD_ASYNC_PREFILL_SAVE", switch)
+    monkeypatch.setattr(mp_worker.envs, "OFFLOAD_MP_DEFER_EVENT_DESTROY", switch)
     monkeypatch.setattr(transfer_thread.torch.cuda, "Event", _FakeEvent)
     busy = _Stream()
     monkeypatch.setattr(transfer_thread.torch.cuda, "current_stream", lambda: busy)
@@ -636,7 +636,7 @@ def test_an_inline_worker_reuses_its_fences_only_with_the_switch(monkeypatch, sw
 @pytest.mark.usefixtures("fake_lmcache_modules")
 def test_an_adapter_that_records_its_own_events_keeps_fresh_fences(monkeypatch):
     monkeypatch.setattr(mp_worker.envs, "OFFLOAD_MP_TRANSFER_THREAD", False)
-    monkeypatch.setattr(mp_worker.envs, "ATOM_OFFLOAD_ASYNC_PREFILL_SAVE", True)
+    monkeypatch.setattr(mp_worker.envs, "OFFLOAD_MP_DEFER_EVENT_DESTROY", True)
     worker = mp_worker.LMCacheMPConnector(_config())
     worker._adapter = _WorkerAdapter()
     worker._adapter._producer_events = object()
@@ -661,7 +661,7 @@ def test_finished_futures_and_retired_fences_die_only_while_the_stream_is_idle(
 ):
     import weakref
 
-    monkeypatch.setattr(mp_worker.envs, "ATOM_OFFLOAD_ASYNC_PREFILL_SAVE", True)
+    monkeypatch.setattr(mp_worker.envs, "OFFLOAD_MP_DEFER_EVENT_DESTROY", True)
     stream = _Stream()
     monkeypatch.setattr(mp_worker.torch.cuda, "current_stream", lambda: stream)
     monkeypatch.setattr(mp_worker, "_HELD_IDLE_BATCH", 2)

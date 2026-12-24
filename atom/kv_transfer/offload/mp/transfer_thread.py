@@ -69,6 +69,25 @@ def _sole_owner_refcount() -> int:
 _SOLE_OWNER_REFCOUNT = _sole_owner_refcount()
 
 
+def take_unshared(items: deque, limit: int | None = None) -> list[Any]:
+    """Up to ``limit`` items of ``items`` that nothing else holds, in one pass
+    that rotates the rest back in order.
+
+    `_SOLE_OWNER_REFCOUNT` is calibrated for ``item``'s shape here (one local
+    variable), so this is its only reader.
+    """
+    unshared = []
+    for _ in range(len(items)):
+        if limit is not None and len(unshared) >= limit:
+            break
+        item = items.popleft()
+        if sys.getrefcount(item) <= _SOLE_OWNER_REFCOUNT:
+            unshared.append(item)
+        else:
+            items.append(item)
+    return unshared
+
+
 class _ProducerFences:
     """Interprocess producer events reused across steps (forward thread only).
 
@@ -204,17 +223,8 @@ class _TransferThread:
         One LMCache still holds waits for its next submission rather than
         leave the drop to that submission, on this thread.
         """
-        unshared = []
         with self._spent_lock:
-            for _ in range(len(self._returned)):
-                if limit is not None and len(unshared) >= limit:
-                    break
-                future = self._returned.popleft()
-                if sys.getrefcount(future) <= _SOLE_OWNER_REFCOUNT:
-                    unshared.append(future)
-                else:
-                    self._returned.append(future)
-        return unshared
+            return take_unshared(self._returned, limit)
 
     def request_round(self) -> int:
         """Ask for a round after the submission in progress; its number."""

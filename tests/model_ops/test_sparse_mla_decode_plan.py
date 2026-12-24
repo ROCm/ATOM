@@ -99,6 +99,7 @@ def runtime():
     ns["sparse_dcp_decode_template_min_rows"] = lambda *a: 1
     ns.update(
         SPLIT_HEADS=stub_head_groups.SPLIT_HEADS,
+        DECODE_TEMPLATE_MAX_ROWS=stub_head_groups.DECODE_TEMPLATE_MAX_ROWS,
         _widest_work_buffers=stub_aiter_mla._widest_work_buffers,
         logger=stub_head_groups.logger,
     )
@@ -738,8 +739,11 @@ def test_builder_makes_and_binds_the_split_only_under_its_flag(runtime, flag):
         assert split is None
         return
     var = builder.model_runner.forward_vars
-    assert split.groups == 4 and split.qptr is var["sparse_cu_seqlens_q"].gpu
-    assert split.last is var["sparse_kv_last_page_lens"].gpu
+    assert (
+        split.num_head_groups == 4
+        and split.unit_qo_indptr is var["sparse_cu_seqlens_q"].gpu
+    )
+    assert split.unit_last_page_lens is var["sparse_kv_last_page_lens"].gpu
     # Off the rebuild (no whole-row template), the flag splits nothing.
     builder.sparse_dcp_metadata_rebuild = False
     assert builder._make_decode_head_split() is None
@@ -755,7 +759,7 @@ def test_head_split_plans_16_head_rows_once_and_decodes_whole_rows(runtime, max_
     assert heads == 16 and torch.equal(kvptr, torch.arange(65))
     assert kw["max_split_per_batch"] == 1
     assert md.sparse_dcp_decode_plan[:2] == (16, 64)
-    assert md.sparse_dcp_decode_plan[5].groups == 4
+    assert md.sparse_dcp_decode_plan[5].num_head_groups == 4
     prefix = "sparse_mtp_" if max_q > 1 else ""
     assert getattr(md, prefix + "work_indptr").numel() == 513
     launches = _decode_all_owners(runtime, md, layer, 16, 64)
@@ -776,7 +780,8 @@ def test_head_split_replay_at_fewer_rows_than_captured(runtime):
     # A graph captured at 32 verify rows replays 24: the split still holds.
     md.__dict__.update(builder._set_mla_persistent_worker_buffers_sparse_mtp(24, 32))
     assert (
-        md.sparse_dcp_decode_plan[0] == 24 and md.sparse_dcp_decode_plan[5].groups == 4
+        md.sparse_dcp_decode_plan[0] == 24
+        and md.sparse_dcp_decode_plan[5].num_head_groups == 4
     )
     assert int(md.sparse_mtp_work_indptr[-1]) == 24 * 4
     torch.manual_seed(5)
@@ -818,7 +823,7 @@ def test_head_split_fits_one_workgroup_a_row_at_the_captured_width(
 def test_head_split_needs_whole_16_head_rows(runtime, heads):
     builder, _, _ = setup(runtime, 16, heads=heads, head_split=True)
     split = builder.decode_head_split
-    assert (split and split.groups) == {64: 4}.get(heads)
+    assert (split and split.num_head_groups) == {64: 4}.get(heads)
 
 
 def test_head_split_logs_each_planned_width_once(runtime, caplog):

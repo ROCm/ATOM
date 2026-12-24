@@ -2141,8 +2141,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # boundary once more than 8192 are held. The vLLM plugin's off-step worker
     # holds only replaced fences; its finished futures go back to its transfer
     # thread as without the switch.
-    "ATOM_OFFLOAD_ASYNC_PREFILL_SAVE": lambda: _flag_env(
-        "ATOM_OFFLOAD_ASYNC_PREFILL_SAVE"
+    "OFFLOAD_MP_DEFER_EVENT_DESTROY": lambda: _flag_env(
+        "OFFLOAD_MP_DEFER_EVENT_DESTROY"
     ),
     # Admit a prefill without waiting for its external-tier lookup when the HBM
     # prefix leaves fewer than OFFLOAD_MIN_LOAD_TOKENS uncached, so no tier hit

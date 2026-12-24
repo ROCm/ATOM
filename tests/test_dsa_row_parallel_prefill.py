@@ -125,8 +125,8 @@ def test_rows_go_back_to_heads_in_row_order(monkeypatch):
 
 
 _SCRATCH = {
-    "group_heads": 96,
-    "kernel_heads": 96,
+    "local_heads": 96,
+    "padded_heads": 96,
     "kv_lora_rank": 512,
     "rope_dim": 64,
     "v_head_dim": 128,
@@ -141,7 +141,7 @@ def test_the_scratch_is_the_gather_at_the_cap_and_the_rows_buffers():
     got = rp.scratch_bytes(1 << 20, 8, 16384, **_SCRATCH)
     assert got == gather + per_rank + heads
     # A kernel width past the group's heads holds the padded query too.
-    padded = rp.scratch_bytes(1 << 20, 8, 16384, **{**_SCRATCH, "kernel_heads": 128})
+    padded = rp.scratch_bytes(1 << 20, 8, 16384, **{**_SCRATCH, "padded_heads": 128})
     assert padded == got + rows * 128 * 576 + rows * 32 * 512 * 2
 
 
@@ -150,9 +150,9 @@ _OK = {
     "dcp_world_size": 8,
     "kv_cache_dtype": "fp8",
     "mla_page_size": 1,
-    "indexer_fp4": True,
+    "is_indexer_fp4": True,
     "index_kpool": 1,
-    "persistent_plan": True,
+    "has_persistent_plan": True,
 }
 
 
@@ -163,9 +163,9 @@ _OK = {
         {"dcp_world_size": 1},
         {"kv_cache_dtype": "bf16"},
         {"mla_page_size": 64},
-        {"indexer_fp4": False},
+        {"is_indexer_fp4": False},
         {"index_kpool": 4},
-        {"persistent_plan": False},
+        {"has_persistent_plan": False},
     ],
 )
 def test_a_builder_that_cannot_run_it_says_why(monkeypatch, change):
@@ -980,7 +980,7 @@ def test_a_dummy_prefill_holds_the_gather_when_turned_on(
     a.qrep_num_heads, a.dcp_sparse_prefill_num_heads = 96, kernel_heads
     a.v_head_dim = 128
     gather = rp.scratch_bytes(
-        1 << 20, WORLD, 16, **{**_SCRATCH, "kernel_heads": kernel_heads}
+        1 << 20, WORLD, 16, **{**_SCRATCH, "padded_heads": kernel_heads}
     )
     kv = []
     if mode != "q":

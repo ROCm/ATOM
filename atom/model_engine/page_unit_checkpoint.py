@@ -1190,7 +1190,7 @@ class PagedStateCheckpointCoordinator:
         self._max_ops_per_batch = 0
         # Published `(hash, scratch slot, seq or None)` not yet begun, oldest
         # first; the seq only for a store policy (`ATOM_SCHED_DROP_SUPERSEDED_CKPT`).
-        self._scratch_queued: list[tuple] = []
+        self._scratch_queued: list[tuple[int, int, Sequence | None]] = []
         # Scratch slots whose store rides the batch built last pass.
         self._scratch_issued: list[int] = []
         # The CPU tier beneath this one, or None. Not a member of
@@ -1249,7 +1249,7 @@ class PagedStateCheckpointCoordinator:
         """An unbacked anchor must use the runtime slot when scratch is full."""
         if self._scratch is not None and self._scratch.has_free():
             return False
-        queued = {entry[0] for entry in self._scratch_queued}
+        queued = {h for h, _slot, _seq in self._scratch_queued}
         return any(
             pos == seq.midstep_anchor_pos
             and h not in queued
@@ -1269,7 +1269,7 @@ class PagedStateCheckpointCoordinator:
             return []
         if self._scratch is None:
             return []
-        queued = {entry[0] for entry in self._scratch_queued}
+        queued = {h for h, _slot, _seq in self._scratch_queued}
         out = []
         if len(positions) > 1:
             positions = sorted(

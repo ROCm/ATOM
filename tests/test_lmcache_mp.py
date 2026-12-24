@@ -2964,8 +2964,8 @@ def test_off_step_fences_come_from_the_bounded_event_pool(
 ):
     """The transfer thread's fences, as under `OFFLOAD_MP_TRANSFER_THREAD`: no
     event is recorded past the limit a ROCm server stream can wait on. Without
-    ATOM_OFFLOAD_ASYNC_PREFILL_SAVE the step boundary lets replaced fences go."""
-    monkeypatch.setattr(mp_worker.envs, "ATOM_OFFLOAD_ASYNC_PREFILL_SAVE", False)
+    OFFLOAD_MP_DEFER_EVENT_DESTROY the step boundary lets replaced fences go."""
+    monkeypatch.setattr(mp_worker.envs, "OFFLOAD_MP_DEFER_EVENT_DESTROY", False)
     adapter = _WorkerAdapter()
     worker = _worker(adapter)
     assert isinstance(worker._fences, transfer_thread._ProducerFences)

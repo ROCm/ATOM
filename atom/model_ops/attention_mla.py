@@ -1888,8 +1888,8 @@ class MLAAttention(nn.Module):
                 cap,
                 self.dcp_world_size,
                 num_tokens,
-                group_heads=self.qrep_num_heads,
-                kernel_heads=self.dcp_sparse_prefill_num_heads,
+                local_heads=self.qrep_num_heads,
+                padded_heads=self.dcp_sparse_prefill_num_heads,
                 kv_lora_rank=self.kv_lora_rank,
                 rope_dim=self.qk_rope_head_dim,
                 v_head_dim=self.v_head_dim,
@@ -3149,7 +3149,7 @@ class MLAAttention(nn.Module):
                 ), f"sparse DCP decode consumer differs from its template {plan[:4]}"
                 self._template_geometry_checked = True
             if rows <= q.shape[0]:
-                groups = 1 if split is None else split.groups
+                groups = 1 if split is None else split.num_head_groups
                 # Shared layers read the preceding owner's indptr; patch anyway.
                 patch_work_kv_ranges(
                     buffers[2], buffers[1], kvptr, rows * groups, groups
@@ -4047,8 +4047,9 @@ class MLAAttention(nn.Module):
         else:
             # QREP first: row-parallel needs it (`layer_blocker`), and it is
             # off without DCP, so a non-DCP prefill pays one attribute read.
+            qrep_enabled = self.qrep_enabled
             if (
-                self.qrep_enabled
+                qrep_enabled
                 and context.is_prefill
                 and isinstance(
                     attn_metadata.dcp_sparse_prefill_kv, dsa_row_parallel.DsaRowParallel
@@ -4066,7 +4067,7 @@ class MLAAttention(nn.Module):
             # Sparse prefill joins under ATOM_DCP_PREFILL_QREP (see qrep_for_step).
             # A "kv" prefill attends only this rank's heads.
             use_qrep = qrep_for_step(
-                self.qrep_enabled,
+                qrep_enabled,
                 self.use_seg_mla,
                 context.is_prefill,
                 context.is_prefill

@@ -45,6 +45,7 @@ import numpy as np
 import torch
 
 if TYPE_CHECKING:
+    from atom.model_ops.dcp_ops import DcpSparsePrefillKV
     from atom.model_ops.indexer.rows import RowSplit
 
 logger = logging.getLogger("atom")
@@ -63,9 +64,9 @@ def builder_blocker(
     dcp_world_size: int,
     kv_cache_dtype: str,
     mla_page_size: int,
-    indexer_fp4: bool,
+    is_indexer_fp4: bool,
     index_kpool: int,
-    persistent_plan: bool,
+    has_persistent_plan: bool,
 ) -> str | None:
     """Why a metadata builder cannot plan row-parallel steps, or None.
 
@@ -80,11 +81,11 @@ def builder_blocker(
         return "no sparse (DSA) attention"
     if dcp_world_size <= 1:
         return "DCP is off"
-    if not indexer_fp4:
+    if not is_indexer_fp4:
         return "a non-FP4 indexer"
     if index_kpool > 1:
         return "a pooled indexer"
-    if not persistent_plan:
+    if not has_persistent_plan:
         return "no persistent DCP sparse prefill plan"
     return dcp_sparse_prefill_kv_blocker(kv_cache_dtype, mla_page_size)
 
@@ -153,7 +154,7 @@ class DsaRowParallel:
 
     num_tokens: int
     split: "RowSplit"
-    kv: object  # dcp_ops.DcpSparsePrefillKV
+    kv: "DcpSparsePrefillKV"
     kv_base: int
     kv_indptr: torch.Tensor  # int32 [end - first + 1]
     cu_seqlens_q: torch.Tensor  # int32 [end - first + 1]
@@ -162,7 +163,7 @@ class DsaRowParallel:
     work: Mapping[str, torch.Tensor]
 
     @property
-    def rows(self) -> int:
+    def num_rows(self) -> int:
         return self.split.end - self.split.first
 
 
@@ -265,7 +266,7 @@ def prefill(layer, q, k_nope, k_rope, positions, q_scale, kv_cache, attn_metadat
     kv = dcp_gather_sparse_prefill_kv(layer.dcp_group, kv_cache, plan.kv)
     kernel_q = layer._pad_sparse_prefill_query_heads(q_out)
     o = torch.empty(
-        (plan.rows, kernel_q.shape[1], layer.kv_lora_rank),
+        (plan.num_rows, kernel_q.shape[1], layer.kv_lora_rank),
         dtype=layer.dtype,
         device=q.device,
     )
@@ -297,37 +298,37 @@ def prefill(layer, q, k_nope, k_rope, positions, q_scale, kv_cache, attn_metadat
         device=q.device,
     )
     mla._aiter_triton_bf16_bmm(
-        o.transpose(0, 1), layer.W_V_dcp, YQ=projected[:, : plan.rows]
+        o.transpose(0, 1), layer.W_V_dcp, YQ=projected[:, : plan.num_rows]
     )
     out = rows_to_heads(projected, q.shape[0], layer.dcp_group)
     return layer.o_proj(out)
 
 
 def scratch_bytes(
-    max_kv_rows: int,
-    world: int,
-    tokens: int,
+    kv_max_rows: int,
+    dcp_world_size: int,
+    num_tokens: int,
     *,
-    group_heads: int,
-    kernel_heads: int,
+    local_heads: int,
+    padded_heads: int,
     kv_lora_rank: int,
     rope_dim: int,
     v_head_dim: int,
 ) -> int:
-    """What a row-parallel step of ``tokens`` new tokens adds in one layer, for
+    """What a row-parallel step of ``num_tokens`` new tokens adds in one layer, for
     the memory profile, whose dummy run attends nothing: the fp8 gathered KV
     at the cap and this rank's share of it, then over this rank's rows the
     fp8 query (and its kernel-width copy), the bf16 output, the projected V
     sent and received, and every row of this rank's heads."""
     d = kv_lora_rank + rope_dim
-    rows = -(-tokens // world)
-    query = rows * group_heads * d + (
-        rows * kernel_heads * d if kernel_heads > group_heads else 0
+    rows = -(-num_tokens // dcp_world_size)
+    query = rows * local_heads * d + (
+        rows * padded_heads * d if padded_heads > local_heads else 0
     )
     return (
-        (max_kv_rows + -(-max_kv_rows // world)) * d
+        (kv_max_rows + -(-kv_max_rows // dcp_world_size)) * d
         + query
-        + rows * kernel_heads * kv_lora_rank * 2
-        + 2 * rows * group_heads * v_head_dim * 2
-        + tokens * (group_heads // world) * v_head_dim * 2
+        + rows * padded_heads * kv_lora_rank * 2
+        + 2 * rows * local_heads * v_head_dim * 2
+        + num_tokens * (local_heads // dcp_world_size) * v_head_dim * 2
     )

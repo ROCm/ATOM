@@ -64,12 +64,13 @@ from atom.model_ops.attentions.selection_pack import (
     pack_row_selections,
 )
 from atom.model_ops.attentions.sparse_mla_head_groups import (
-    HEADS as HEAD_GROUP_HEADS,
-)
-from atom.model_ops.attentions.sparse_mla_head_groups import (
+    DECODE_TEMPLATE_MAX_ROWS,
     DecodeHeadSplit,
     SparsePrefillHeadGroups,
     sparse_prefill_kv_granularity,
+)
+from atom.model_ops.attentions.sparse_mla_head_groups import (
+    HEADS as HEAD_GROUP_HEADS,
 )
 from atom.model_ops.fp4_mqa_ragged_metadata import Fp4MqaRaggedMetadata
 from atom.model_ops.glm5_next.geometry import (
@@ -1337,15 +1338,13 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         if not self.sparse_dcp_metadata_rebuild or self.block_size != 1:
             return None
         floor = _template_floor(heads, self.dtype_q, self.dtype_kv)
-        # Empty first items can hide subsequent live work in an MLA workgroup
-        # (https://github.com/wuhuikx/LLM-Booster/issues/570): keep one item
-        # per group and the 256-row bound until AITER reports it.
+        # One work item per group, at most `DECODE_TEMPLATE_MAX_ROWS` rows (see it).
         groups = _decode_groups(heads, 1, self.dtype_q, self.dtype_kv)
         width = max(rows, graph_rows or 0)
         if (
             floor is None
             or rows <= 0
-            or not floor <= width <= min(256, groups)
+            or not floor <= width <= min(DECODE_TEMPLATE_MAX_ROWS, groups)
             or work_indptr.numel() < groups + 1
         ):
             return None
@@ -1355,7 +1354,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             heads,
             self.dtype_q,
             self.dtype_kv,
-            1 if split is None or split.heads != heads else split.groups_for(width),
+            1 if split is None or split.num_heads != heads else split.groups_for(width),
         )
 
     def _sparse_dcp_fallback_set(self):
@@ -2930,9 +2929,9 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             dcp_world_size=self.dcp_world_size,
             kv_cache_dtype=self.model_runner.config.kv_cache_dtype,
             mla_page_size=self.block_size,
-            indexer_fp4=self._indexer_fp4,
+            is_indexer_fp4=self._indexer_fp4,
             index_kpool=self.index_kpool,
-            persistent_plan=(
+            has_persistent_plan=(
                 self.sparse_dcp_metadata_rebuild and not self.dcp_sparse_prefill_nonps
             ),
         )
