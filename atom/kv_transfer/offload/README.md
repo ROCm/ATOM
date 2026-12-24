@@ -2081,8 +2081,9 @@ a durable backend flush. PAGE transfer diagnostics remain opt-in with
 `OFFLOAD_PROFILE=1` via `[OFFLOAD-SAVE-PROF]` and `[OFFLOAD-LOAD-PROF]`.
 These records report payload/group counts, whether batched IDs and asynchronous
 host copies actually ran, and outer store/retrieve wall time; a dense load's also
-its wait for the [load fence](#load-fence), `fence_ms`. Other connector phase and
-GPU-event timings are not collected.
+its wait for the [load fence](#load-fence), `fence_ms`. DSV4 logs that wait on an
+`[OFFLOAD-LOAD-PROF]` line of its own (`rank`, `req`, `fence_ms`), ahead of the
+load's PAGE line. Other connector phase and GPU-event timings are not collected.
 
 Common diagnostics:
 

@@ -736,8 +736,9 @@ class KVConnectorFactory:
                 f"Only {free / (1 << 30):.2f}GB is free on the GPU, less than "
                 f"the {connector_bytes / (1 << 30):.2f}GB the KV connector "
                 "buffers need after the KV cache is sized; free GPU memory or "
-                "turn those buffers off (ATOM_PD_MLA_STAGING=0 / "
-                "ATOM_PD_MLA_LANDING=0)."
+                "make those buffers smaller (ATOM_PD_MLA_STAGING=0 / "
+                "ATOM_PD_MLA_LANDING=0; for DeepSeek-V4 offload a lower "
+                "OFFLOAD_SLOT_STAGING_SLOTS)."
             )
         return free_for_kv
 
