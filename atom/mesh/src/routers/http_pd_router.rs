@@ -83,6 +83,8 @@ pub struct PDRouter {
     /// `--pd-decode-after-prefill` (vLLM backend only): a push-KV pair's D leg
     /// is sent after P's answer, not together with P's leg.
     pd_decode_after_prefill: bool,
+    /// `--pd-decode-dp-ranks`: the router's own choice of D's DP engine for that leg.
+    decode_ranks: Option<Arc<DecodeRankLoad>>,
     /// Where the backend takes a `url@rank` worker's rank.
     rank_carrier: RankCarrier,
 }
@@ -481,6 +483,64 @@ impl PrefillError {
 /// A prefill leg running beside its decode: the spawned task and the failure
 /// it reports. A successful P reports nothing, so it never interrupts D.
 /// Cancel prefill on dispatch errors; successful streams can detach its drain.
+/// `--pd-decode-dp-ranks`: decode legs the router has open per DP engine of each
+/// decode server (leg sent -> response end), to send the next one to the least.
+struct DecodeRankLoad {
+    ranks: usize,
+    open: parking_lot::Mutex<HashMap<String, Vec<usize>>>,
+    /// Where the scan starts: ties rotate over the engines.
+    next: std::sync::atomic::AtomicUsize,
+}
+
+/// One open decode leg on `rank` of the decode server `url`; dropping it closes it.
+struct DecodeRankGuard {
+    load: Arc<DecodeRankLoad>,
+    url: String,
+    rank: usize,
+}
+
+impl DecodeRankLoad {
+    fn new(ranks: usize) -> Self {
+        Self {
+            ranks,
+            open: parking_lot::Mutex::new(HashMap::new()),
+            next: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Opens a leg on the engine of `url` with the fewest open legs.
+    fn open(self: &Arc<Self>, url: &str) -> DecodeRankGuard {
+        let start = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % self.ranks;
+        let mut open = self.open.lock();
+        let legs = open
+            .entry(url.to_string())
+            .or_insert_with(|| vec![0; self.ranks]);
+        let rank = (0..self.ranks)
+            .map(|i| (start + i) % self.ranks)
+            .min_by_key(|&rank| legs[rank])
+            .unwrap_or(0);
+        legs[rank] += 1;
+        DecodeRankGuard {
+            load: self.clone(),
+            url: url.to_string(),
+            rank,
+        }
+    }
+
+    #[cfg(test)]
+    fn legs(&self, url: &str) -> Vec<usize> {
+        self.open.lock().get(url).cloned().unwrap_or_default()
+    }
+}
+
+impl Drop for DecodeRankGuard {
+    fn drop(&mut self) {
+        if let Some(legs) = self.load.open.lock().get_mut(&self.url) {
+            legs[self.rank] = legs[self.rank].saturating_sub(1);
+        }
+    }
+}
+
 struct PrefillTask {
     handle: Option<tokio::task::JoinHandle<()>>,
     failed: futures_util::future::Fuse<tokio::sync::oneshot::Receiver<PrefillError>>,
@@ -757,6 +817,10 @@ impl PDRouter {
             adapter,
             atom_pd_concurrent: ctx.router_config.atom_pd_concurrent_dispatch(),
             pd_decode_after_prefill: ctx.router_config.pd_decode_after_prefill_dispatch(),
+            decode_ranks: ctx
+                .router_config
+                .pd_decode_dp_ranks_dispatch()
+                .map(|ranks| Arc::new(DecodeRankLoad::new(ranks))),
             encode_timeout: ctx.router_config.mode.encode_timeout(),
             rank_carrier: ctx.backend_profile.rank,
         })
@@ -1475,7 +1539,6 @@ impl PDRouter {
             if let Err(failure) = prefill_task.completion().await {
                 return failure.into_response();
             }
-            debug!("vLLM decode leg sent after prefill completed");
         }
 
         // D request: client sees the streamed (or buffered) response from D.
@@ -1493,6 +1556,24 @@ impl PDRouter {
             Ok(req) => req,
             Err(resp) => return resp,
         };
+        // `--pd-decode-dp-ranks`: D's engine, held open until D's response ends.
+        let decode_rank = self
+            .decode_ranks
+            .as_ref()
+            .map(|load| load.open(decode.url()));
+        let decode_post = match &decode_rank {
+            Some(leg) => decode_post.header(
+                super::ingress::DP_RANK_HEADER,
+                HeaderValue::from(leg.rank as u64),
+            ),
+            None => decode_post,
+        };
+        if self.pd_decode_after_prefill {
+            debug!(
+                decode_rank = ?decode_rank.as_ref().map(|leg| leg.rank),
+                "vLLM decode leg sent after prefill completed"
+            );
+        }
         let decode_result = match prefill_task
             .race(self.send_worker(decode_post, decode.clone(), headers))
             .await
@@ -1536,6 +1617,11 @@ impl PDRouter {
             // P keeps draining on its own; its failure still ends D's stream.
             // Execution leases can cancel P through the reservation's signal.
             let stream = abort_stream_on(res.bytes_stream(), prefill_task.detach());
+            // The decode engine's leg stays open while D streams.
+            let stream = stream.map(move |chunk| {
+                let _open = &decode_rank;
+                chunk
+            });
             self.create_streaming_response(
                 stream,
                 status,
@@ -3191,8 +3277,33 @@ mod tests {
     }
 
     #[test]
+    fn decode_rank_load_opens_the_least_loaded_engine_and_rotates_ties() {
+        let load = Arc::new(DecodeRankLoad::new(4));
+        // Empty: ties rotate over the engines.
+        let a = load.open("http://d");
+        let b = load.open("http://d");
+        let c = load.open("http://d");
+        assert_eq!((a.rank, b.rank, c.rank), (0, 1, 2));
+        assert_eq!(load.legs("http://d"), vec![1, 1, 1, 0]);
+        // The least loaded wins wherever the scan starts.
+        let d = load.open("http://d");
+        assert_eq!(d.rank, 3);
+        drop(b);
+        let e = load.open("http://d");
+        assert_eq!(e.rank, 1);
+        assert_eq!(load.legs("http://d"), vec![1, 1, 1, 1]);
+        // Servers are counted apart; closing every leg empties the counts.
+        let other = load.open("http://d2");
+        assert_eq!(load.legs("http://d2").iter().sum::<usize>(), 1);
+        drop((a, c, d, e, other));
+        assert_eq!(load.legs("http://d"), vec![0, 0, 0, 0]);
+        assert_eq!(load.legs("http://d2"), vec![0, 0, 0, 0]);
+    }
+
+    #[test]
     fn pd_decode_after_prefill_is_off_by_default() {
         assert!(!create_test_pd_router().pd_decode_after_prefill);
+        assert!(create_test_pd_router().decode_ranks.is_none());
     }
 
     #[tokio::test]
@@ -4463,6 +4574,7 @@ mod tests {
             encode_timeout: Duration::from_secs(1),
             atom_pd_concurrent: false,
             pd_decode_after_prefill: false,
+            decode_ranks: None,
             rank_carrier: RankCarrier::Body,
         }
     }
