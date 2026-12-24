@@ -677,7 +677,7 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
             )
             reserved_loads.append((req, reservation))
 
-        producer_event = record_load_fence() if reserved_loads else None
+        load_fence = record_load_fence() if reserved_loads else None
         for req, reservation in reserved_loads:
             try:
                 self._load_executor.submit(
@@ -686,7 +686,7 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
                     self._do_load_req,
                     req,
                     reservation,
-                    producer_event,
+                    load_fence,
                 )
             except Exception:
                 logger.exception(

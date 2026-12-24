@@ -1092,15 +1092,15 @@ Runs in each TP-rank worker. It does the actual byte movement.
   requires complete SLOT geometry and creates its checkpoint codec/store,
   admission pool, and fingerprint; partial initialization fails startup.
 - **`start_load_kv(metadata)`** — enqueues each load on `_load_executor` and each
-  save on `_save_executor`. Dense records one CUDA event per step
-  on the dispatching stream and hands it to every load and save of that step
+  save on `_save_executor`. Dense records one CUDA event per step on the
+  dispatching stream and hands it to every load and save of that step
   (`producer_event`). The save thread waits for it on the host before it reads
   KV, and forwards it through `engine.store(producer_event=...)` so
   `batched_from_gpu` orders its pack stream after the producing forward too. The
-  load thread waits for it before it writes (see [Load fence](#load-fence)), as
-  DSV4's does on an event of its loads' own. DSV4 first issues its source-safe D2D SLOT snapshot
-  on the current stream before returning; all subsequent D2H, PAGE transfer,
-  encoding, and publication work stays on the executors.
+  load thread waits for it before it writes (see [Load fence](#load-fence)).
+  DSV4 records an event for its loads alone, and issues its source-safe D2D SLOT
+  snapshot on the current stream before returning; all subsequent D2H, PAGE
+  transfer, encoding, and publication work stays on the executors.
 - **`_do_load_req` / `_do_save_req`** — run on the daemon threads. They call
   `engine.retrieve()` / `engine.store()`, which flow through the ATOM GPU
   connector. Stateful save performs PAGE before sidecar put. Stateful load
@@ -1470,7 +1470,7 @@ key unchanged. DSV4's SLOT boundary hashes start from the same `cache_seed`, as
 | Exact save generations aggregate across TP | `SaveOperationId`, aggregator | A failed or delayed rank from another save cannot commit a boundary. |
 | Dense save packs wait on the step's producer event | dense `start_load_kv`, `batched_from_gpu` | A non-final prefill chunk yields no token, so nothing else orders the save thread's pack stream after the producing kernels; `producer_fenced` in the transfer stats reports the wait was enqueued. Under PP the save frontier runs ahead of the forwards (`schedule()` advances it at dispatch), but it never covers the chunk of the batch whose metadata carries the save, and every stage takes metadata and batches in dispatch order: each records the event after enqueueing the forward of every chunk the save reads. |
 | Kimi-K3 state stores wait on the step's producer event | K3 `_start_state_stores`, `StateOffloadTier._do_store` | A checkpoint is READY once the batch carrying its slot->PAGE copy is issued, not once the copy has run, so the gather is ordered after the copy only by this event. |
-| Loads off the forward's stream wait for the forwards enqueued before them | dense / DSV4 `start_load_kv`, K3 `_start_state_loads`, `wait_load_fence` | The previous owner of a freed block or slot may still have a forward running that writes it; see [Load fence](#load-fence). |
+| Loads off the forward's stream wait for the forwards enqueued before them (exceptions under [Load fence](#load-fence)) | dense / DSV4 `start_load_kv`, K3 `_start_state_loads`, `wait_load_fence` | The previous owner of a freed block or slot may still have a forward running that writes it; see [Load fence](#load-fence). |
 
 ### Async save contract
 
@@ -1512,8 +1512,8 @@ writes KV or state. The dense `start_load_kv` (MiniMax-M3, Kimi-K3 and Qwen
 inherit it) records one per step for the loads and the saves together. The state
 loads (Kimi-K3, Qwen, and MiniMax-M3's draft window over the Mooncake Store) have
 one of their own (`record_load_fence`): the two legs are submitted apart, and
-the KV leg has to go out whatever becomes of the state one. So do DSV4's loads,
-one event for PAGE and SLOT.
+the KV leg has to go out whatever becomes of the state one. DSV4's loads have
+one of their own as well, for PAGE and SLOT together.
 
 - **Cost.** The load thread waits out the forwards queued at dispatch: at most
   the rest of one with deferred output, more on a pipeline-parallel stage or

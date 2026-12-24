@@ -469,7 +469,7 @@ def test_guard_forwards_keyword_arguments_and_logs_function_name(caplog):
         worker.close()
 
 
-def test_dense_save_fence_failure_does_not_drop_the_step_load(monkeypatch):
+def test_a_lost_step_fence_rejects_the_saves_but_not_an_empty_load(monkeypatch):
     load_operation = LoadOperationId(req_id=33, generation=1)
     save_operation = SaveOperationId(req_id=33, generation=1)
     second_save_operation = SaveOperationId(req_id=34, generation=2)

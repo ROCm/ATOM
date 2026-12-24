@@ -239,7 +239,7 @@ def _joint(gpu, cls):
     )
 
 
-def _dsv4(gpu, *, page):
+def _dsv4(gpu, *, page=False, slot=False):
     worker = _dsv4_worker([])
     worker._engine = _Engine(gpu)
     worker._slot_store.get_result = _sidecar_blob()
@@ -263,7 +263,7 @@ def _dsv4(gpu, *, page):
     metadata = LMCacheOffloadMetadata()
     for req_id in (23, 24):
         request = _load_request(req_id=req_id, page=page)
-        if page:
+        if not slot:
             request.slot_load_spec = None
         metadata.add_request(request)
     return _path(
@@ -271,7 +271,7 @@ def _dsv4(gpu, *, page):
         gpu,
         metadata,
         ids=[23, 24],
-        writes=[("kv", (20, 21))] if page else [("slot", 3)],
+        writes=[("kv", (20, 21))] * page + [("slot", 3)] * slot,
         dispatch=ONE_FENCE_TWO_LOADS,
         close=close,
         unpinned=["23", "24"],
@@ -287,7 +287,8 @@ PATHS = {
     "qwen-state": lambda gpu: _state(gpu, QwenOffloadConnector),
     "k3-joint": lambda gpu: _joint(gpu, KimiK3OffloadConnector),
     "dsv4-page": lambda gpu: _dsv4(gpu, page=True),
-    "dsv4-slot": lambda gpu: _dsv4(gpu, page=False),
+    "dsv4-slot": lambda gpu: _dsv4(gpu, slot=True),
+    "dsv4-both": lambda gpu: _dsv4(gpu, page=True, slot=True),
 }
 
 
@@ -371,11 +372,26 @@ def test_a_steps_dense_loads_and_saves_share_one_fence(monkeypatch, save_first, 
     assert set(gpu.writes) == (set() if lost else path.writes) and gpu.misuse == []
 
 
+def test_a_lost_step_fence_is_logged_once_until_one_is_recorded(monkeypatch, caplog):
+    gpu = PendingForward(monkeypatch)
+    gpu.finish()
+    worker = _dense(gpu, DenseOffloadConnector)
+    logged = []
+    for failures in (1, 1, 0, 1):
+        gpu.fail_records = failures
+        metadata = LMCacheOffloadMetadata()
+        metadata.requests.append(_kv_load("r1", 10))
+        worker.start_load_kv(metadata)
+        logged.append(caplog.text.count("step fence creation failed"))
+    worker.close()
+    assert logged == [1, 1, 1, 2]
+
+
 @pytest.mark.parametrize("leg", ["state", "dsv4"])
 def test_a_lost_separate_load_fence_leaves_the_steps_save_alone(monkeypatch, leg):
     gpu = PendingForward(monkeypatch)
     if leg == "dsv4":
-        path = _dsv4(gpu, page=False)
+        path = _dsv4(gpu, page=True, slot=True)
     else:
         path = _state(gpu, KimiK3OffloadConnector)
     saved = _add_save(path)
