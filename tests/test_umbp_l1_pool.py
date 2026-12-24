@@ -659,6 +659,31 @@ class TestThroughBlockManager:
         monkeypatch.setattr(bm_module, "make_block_pool", make)
         return BlockManager(cfg), BlockManager(cfg)
 
+    @pytest.fixture
+    def event_rank(self, l1, monkeypatch):
+        """`event_rank(pool_id)`: a block manager with KV events on, over its
+        own pool `pool_id` on the test's UMBP server, in the group of every
+        other pool there."""
+        from types import SimpleNamespace
+
+        cfg = MockConfig(
+            num_kvcache_blocks=32,
+            kv_cache_block_size=4,
+            enable_prefix_caching=True,
+            kv_events_config=SimpleNamespace(enable=True),
+        )
+
+        def build(pool_id):
+            def make(config, num_blocks, *, on_evict=None, on_remap=None, **_):
+                return make_pool(
+                    l1, pool_id, num_blocks, on_evict=on_evict, on_remap=on_remap
+                )
+
+            monkeypatch.setattr(bm_module, "make_block_pool", make)
+            return BlockManager(cfg)
+
+        return build
+
     def test_a_prefix_computed_on_one_rank_hits_on_another(self, ranks, seq_factory):
         rank0, rank1 = ranks
         tokens = list(range(20))
@@ -684,31 +709,13 @@ class TestThroughBlockManager:
             assert rank1.kv.is_used(block_id)
             assert rank1.kv.block(block_id).hash != -1
 
-    def test_a_copied_prefix_is_told_to_the_event_stream(
-        self, l1, monkeypatch, seq_factory
-    ):
+    def test_a_copied_prefix_is_told_to_the_event_stream(self, event_rank, seq_factory):
         """A rank reports the blocks it copied in as stored, like those it
         computed: a consumer of its events (the Atomesh router) then knows it
         holds them, and can place the blocks it computes after them."""
-        from types import SimpleNamespace
-
         from atom.distributed.kv_events import BlockStored
 
-        cfg = MockConfig(
-            num_kvcache_blocks=32,
-            kv_cache_block_size=4,
-            enable_prefix_caching=True,
-            kv_events_config=SimpleNamespace(enable=True),
-        )
-        made = iter(range(8))
-
-        def make(config, num_blocks, *, on_evict=None, on_remap=None, **_):
-            return make_pool(
-                l1, f"ev{next(made)}", num_blocks, on_evict=on_evict, on_remap=on_remap
-            )
-
-        monkeypatch.setattr(bm_module, "make_block_pool", make)
-        rank0, rank1 = BlockManager(cfg), BlockManager(cfg)
+        rank0, rank1 = event_rank("ev0"), event_rank("ev1")
         tokens = list(range(20))
         first = seq_factory(tokens)
         rank0.allocate(first, 0)
@@ -744,36 +751,17 @@ class TestThroughBlockManager:
         assert len(rank1._event_log) == 1
 
     def test_a_block_the_group_and_its_store_miss_is_told_to_the_event_stream(
-        self, l1, monkeypatch, seq_factory
+        self, event_rank, seq_factory
     ):
         """With a backing store under the pools, a rank reports the first block
-        of a probe that neither a pool of its group nor the store could supply
-        as removed from the `CPU` medium: the store evicts without telling a
-        consumer of the events (the Atomesh router), which learns here that
-        the block is gone. Without a store, nothing is reported."""
-        from types import SimpleNamespace
-
+        of a probe that no pool of its group could supply to it and the store
+        did not report holding as removed from the `CPU` medium: the store
+        evicts without telling a consumer of the events (the Atomesh router),
+        which learns here that the block is gone. Without a store, nothing is
+        reported."""
         from atom.distributed.kv_events import BlockRemoved, BlockStored
 
-        cfg = MockConfig(
-            num_kvcache_blocks=32,
-            kv_cache_block_size=4,
-            enable_prefix_caching=True,
-            kv_events_config=SimpleNamespace(enable=True),
-        )
-        made = iter(range(8))
-
-        def make(config, num_blocks, *, on_evict=None, on_remap=None, **_):
-            return make_pool(
-                l1,
-                f"miss{next(made)}",
-                num_blocks,
-                on_evict=on_evict,
-                on_remap=on_remap,
-            )
-
-        monkeypatch.setattr(bm_module, "make_block_pool", make)
-        rank0, rank1, rank2, rank3 = (BlockManager(cfg) for _ in range(4))
+        rank0, rank1, rank2, rank3 = (event_rank(f"miss{i}") for i in range(4))
         for rank in (rank1, rank3):
             rank.kv.reports_misses = True
         tokens = list(range(20))
@@ -811,28 +799,13 @@ class TestThroughBlockManager:
         (landed,) = rank3._event_log
         assert isinstance(landed, BlockStored) and len(landed.block_hashes) == 5
 
-    def test_a_media_seeded_probe_reports_no_miss(self, l1, monkeypatch, seq_factory):
+    def test_a_media_seeded_probe_reports_no_miss(self, event_rank, seq_factory):
         """A media-seeded chain's blocks cannot be named from tokens by a
         consumer of the events, so the miss its probe finds is taken off the
         pool and not published; the same prompt without a seed is reported."""
-        from types import SimpleNamespace
-
         from atom.distributed.kv_events import BlockRemoved
 
-        cfg = MockConfig(
-            num_kvcache_blocks=32,
-            kv_cache_block_size=4,
-            enable_prefix_caching=True,
-            kv_events_config=SimpleNamespace(enable=True),
-        )
-
-        def make(config, num_blocks, *, on_evict=None, on_remap=None, **_):
-            return make_pool(
-                l1, "seeded0", num_blocks, on_evict=on_evict, on_remap=on_remap
-            )
-
-        monkeypatch.setattr(bm_module, "make_block_pool", make)
-        rank = BlockManager(cfg)
+        rank = event_rank("seeded0")
         rank.kv.reports_misses = True
         tokens = list(range(20))
         seeded = seq_factory(tokens)
@@ -847,29 +820,14 @@ class TestThroughBlockManager:
         assert len(missed.block_hashes) == 1
 
     def test_removals_go_out_on_the_medium_the_pool_names(
-        self, l1, monkeypatch, seq_factory
+        self, event_rank, monkeypatch, seq_factory
     ):
         """The manager publishes what the pool hands back from `take_removals`,
         one `BlockRemoved` a pair, on the pair's medium: which tier a block
         left is the pool's to say."""
-        from types import SimpleNamespace
-
         from atom.distributed.kv_events import BlockRemoved
 
-        cfg = MockConfig(
-            num_kvcache_blocks=32,
-            kv_cache_block_size=4,
-            enable_prefix_caching=True,
-            kv_events_config=SimpleNamespace(enable=True),
-        )
-
-        def make(config, num_blocks, *, on_evict=None, on_remap=None, **_):
-            return make_pool(
-                l1, "media0", num_blocks, on_evict=on_evict, on_remap=on_remap
-            )
-
-        monkeypatch.setattr(bm_module, "make_block_pool", make)
-        rank = BlockManager(cfg)
+        rank = event_rank("media0")
         handed = [("CPU", [11]), ("DISK", [12, 13])]
         monkeypatch.setattr(rank.kv, "take_removals", lambda: handed)
         # No pool holds anything: the probe starts no copy.
