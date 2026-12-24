@@ -2,6 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 """CPU coverage of the FlyDSL weight loader and readers of its shuffled bytes."""
 
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -27,6 +28,7 @@ def _experts(moe):
     method.num_experts = 2
     layer = torch.nn.Module()
     layer.quant_method = method
+    layer.has_inplace_expert_reader = False
     layer.global_num_experts = 2
     layer.num_fused_shared_experts = 0
     layer.w13_bias = None
@@ -45,10 +47,8 @@ def _experts(moe):
         ("grouped", True),
         ("decode", False),
         ("eplb", False),
-        ("mono_tp4", False),
-        ("mono_tp8_draft", False),
-        ("mono_off", True),
-        ("ep4", True),
+        ("inplace", False),
+        ("rapidserve", False),
         ("server", False),
         ("daemon", False),
     ],
@@ -58,19 +58,12 @@ def test_flydsl_weight_pairs(modules, monkeypatch, reader, allowed):
     layer = _experts(moe)
     method = layer.quant_method
     method.use_triton = method.use_triton_decode = reader == "decode"
-    model = (
-        "deepseek_v41_text" if reader.startswith("mono") or reader == "ep4" else "other"
-    )
+    layer.has_inplace_expert_reader = reader == "inplace"
     config = SimpleNamespace(
         eplb_enable=reader == "eplb",
-        enable_expert_parallel=reader == "ep4",
-        tensor_parallel_size=8 if reader == "mono_tp8_draft" else 4,
-        hf_config=SimpleNamespace(
-            model_type="deepseek_v41_dspark" if reader == "mono_tp8_draft" else model
-        ),
+        enable_rapidserve=reader == "rapidserve",
     )
     monkeypatch.setattr(moe, "get_current_atom_config", lambda: config)
-    monkeypatch.setenv("ATOM_MONO_ENABLE", "0" if reader == "mono_off" else "1")
     monkeypatch.setenv("ATOM_PRELOAD", "1" if reader == "server" else "0")
     if reader == "daemon":
         # The daemon CLI may start without the server's environment.
@@ -83,6 +76,13 @@ def test_flydsl_weight_pairs(modules, monkeypatch, reader, allowed):
 
     def shuffle(w, scale, experts, *, is_guinterleave, gate_up, allow_relayout):
         name = "w13_weight" if gate_up else "w2_weight"
+        if not gate_up:
+            # Release the old W13 before allocating W2, not after both calls.
+            assert layer.w13_weight.data_ptr() == returned["w13_weight"].data_ptr()
+            assert (
+                layer.w13_weight_scale.data_ptr()
+                == returned["w13_weight_scale"].data_ptr()
+            )
         assert name not in returned
         assert w is getattr(layer, name)
         assert scale.data_ptr() == getattr(layer, name + "_scale").data_ptr()
@@ -99,20 +99,57 @@ def test_flydsl_weight_pairs(modules, monkeypatch, reader, allowed):
         assert getattr(layer, name).data_ptr() == tensor.data_ptr()
 
 
+@pytest.mark.parametrize(
+    "enabled,refusal,sglang,expected",
+    [
+        (True, None, False, True),
+        (True, "DSpark ragged verify", False, False),
+        (False, None, False, False),
+        (False, None, True, True),
+    ],
+)
+def test_v41_expert_readers(modules, monkeypatch, enabled, refusal, sglang, expected):
+    v41 = modules.load("atom.models.deepseek_v41.moe")
+    mono = modules.load("atom.models.deepseek_v41.mono.gfx1250")
+    target = SimpleNamespace(load_dummy=False)
+    calls = []
+    monkeypatch.setattr(v41, "get_current_atom_config", lambda: target)
+    monkeypatch.setattr(v41, "is_sglang", lambda: sglang)
+    monkeypatch.setattr(mono, "enabled", lambda: enabled)
+    monkeypatch.setattr(mono.envs, "ATOM_ENGRAM_UVA", True)
+    monkeypatch.setattr(mono.envs, "ATOM_ENGRAM_OVERLAP", True)
+    monkeypatch.setattr(
+        mono, "config_refusal", lambda cfg, dims: calls.append((cfg, dims)) or refusal
+    )
+    experts = [_experts(modules.moe) for _ in range(2)]
+    v41.mark_inplace_expert_readers(
+        [SimpleNamespace(ffn=SimpleNamespace(experts=e)) for e in experts]
+    )
+    assert all(e.has_inplace_expert_reader is expected for e in experts)
+    assert calls == ([(target, mono.Dims)] if enabled and not sglang else [])
+
+
 @pytest.mark.parametrize("stage", ["w13_weight", "w2_weight"])
 def test_readers_reject_placed_weights(modules, monkeypatch, stage):
     layer = _experts(modules.moe)
     layer.w13_weight.is_shuffled = True
     weight = getattr(layer, stage)
-    monkeypatch.setattr(modules.iod, "is_placed", lambda t: t is weight)
     planes = modules.load("atom.models.deepseek_v41.mono.gfx1250.weights.planes")
+    eplb = modules.load("atom.model_ops.eplb")
+    for module in (modules.iod, modules.moe, planes, eplb):
+        monkeypatch.setattr(module, "is_placed", lambda t: t is weight)
     with pytest.raises(planes.MonoUnsupported, match="IOD-placed"):
         planes.routed_experts(layer)
     with pytest.raises(RuntimeError, match="IOD-placed"):
         layer.quant_method._triton_views_of_flydsl_weights(layer)
 
     export = modules.load("atom.model_loader.weight_cache.export")
-    eplb = modules.load("atom.model_ops.eplb")
+    ipc = modules.load("atom.model_engine.ipc_utils")
+    exported = []
+    monkeypatch.setattr(ipc, "_export_tensor", exported.append)
+    with pytest.raises(RuntimeError, match="IOD-placed"):
+        ipc.export_model_weight_handles(layer)
+    assert all(t is not weight for t in exported)
     # Reach the CUDA-only guards without allocating device storage.
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda t: t is weight))
     with pytest.raises(RuntimeError, match="IOD-placed"):
@@ -125,3 +162,27 @@ def test_readers_reject_placed_weights(modules, monkeypatch, stage):
         export.refill(layer, plan, lambda _: pytest.fail("mapped a placed weight"))
     with pytest.raises(RuntimeError, match="IOD-placed"):
         eplb.EPLBManager.expert_weight_views(layer, 2)
+
+
+@pytest.mark.parametrize("stage", ["w13_weight", "w2_weight"])
+def test_sglang_refuses_before_copy(modules, monkeypatch, stage):
+    # Compaction does not use the SGLang scheduler or its forward context.
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.model_executor.forward_context",
+        SimpleNamespace(get_req_to_token_pool=None, get_token_to_kv_pool=None),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.srt.model_executor.forward_batch_info",
+        SimpleNamespace(ForwardMode=None),
+    )
+    bridge = modules.load("atom.plugin.sglang.deepseek_v41_bridge")
+    layer = _experts(modules.moe)
+    before = [p.data_ptr() for p in layer.parameters()]
+    monkeypatch.setattr(modules.iod, "is_placed", lambda t: t is getattr(layer, stage))
+    monkeypatch.setattr(torch.cuda, "memory_stats", dict)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    with pytest.raises(RuntimeError, match="IOD-placed"):
+        bridge.compact_v41_moe_buffers(layer)
+    assert [p.data_ptr() for p in layer.parameters()] == before

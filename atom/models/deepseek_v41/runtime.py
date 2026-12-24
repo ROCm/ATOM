@@ -31,6 +31,7 @@ from .bounded_replay import (
 from .config import validate_tbo_parallelism
 from .decoder_graph import DecoderGraph
 from .model import Block
+from .moe import mark_inplace_expert_readers
 from .multimodal import DeepseekV41MultimodalModel
 
 logger = logging.getLogger("atom")
@@ -273,6 +274,7 @@ class DeepseekV41RuntimeModel(DeepseekV41MultimodalModel):
             online_quant_config=config.online_quant_config,
             eplb_layer_end=self.eplb_layer_end,
         )
+        mark_inplace_expert_readers(self.layers)
         for i, layer in enumerate(self.layers):
             atom_config.compilation_config.static_forward_context[layer.layer_name] = (
                 layer,

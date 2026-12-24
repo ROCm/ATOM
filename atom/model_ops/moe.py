@@ -15,6 +15,7 @@ from aiter.dist.parallel_state import get_dp_group, get_pcp_group, get_tp_group
 from aiter.fused_moe import fused_moe
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.jit.utils.torch_guard import torch_compile_guard
+from aiter.ops.flydsl.iod_locality import is_placed
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.shuffle import (
     interleave_gate_up_rows,
@@ -1978,23 +1979,16 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 
         self._process_weight_layout_after_loading(layer)
 
-    def _allow_flydsl_relayout(self) -> bool:
+    def _allow_flydsl_relayout(self, layer: "FusedMoE") -> bool:
         """Only aiter's grouped MoE understands process-local IOD placement."""
-        if self.use_triton_decode or envs.ATOM_PRELOAD != "off":
+        if (
+            self.use_triton_decode
+            or layer.has_inplace_expert_reader
+            or envs.ATOM_PRELOAD != "off"
+        ):
             return False
         config = get_current_atom_config()
-        if config.eplb_enable:
-            return False
-        # Loading precedes the mono admission decision. Keep both target and
-        # draft experts in the shared shuffled layout on candidate TP ranks.
-        return not (
-            self.is_gfx1250
-            and envs.ATOM_MONO_ENABLE
-            and not config.enable_expert_parallel
-            and config.tensor_parallel_size in (4, 8)
-            and getattr(config.hf_config, "model_type", None)
-            in ("deepseek_v41", "deepseek_v41_text", "deepseek_v41_dspark")
-        )
+        return not (config.eplb_enable or config.enable_rapidserve)
 
     def _process_weight_layout_after_loading(self, layer) -> None:
         is_silu = (
@@ -2226,7 +2220,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         # shuffle weight and scale (arch-aware: gfx1250 does the GUGU row
         # interleave + WMMA tile shuffle internally, other archs use the
         # lane-level path). Both stages must honor the same in-place readers.
-        allow_relayout = self._allow_flydsl_relayout()
+        allow_relayout = self._allow_flydsl_relayout(layer)
         w13_weight, w13_scale = moe_shuffle_weight_scale(
             layer.w13_weight,
             layer.w13_weight_scale.reshape(-1, layer.w13_weight_scale.shape[-1]),
@@ -2235,6 +2229,10 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             gate_up=True,
             allow_relayout=allow_relayout,
         )
+        layer.w13_weight.data = w13_weight
+        layer.w13_weight.is_shuffled = True
+        layer.w13_weight_scale = atom_parameter(w13_scale)
+
         w2_weight, w2_scale = moe_shuffle_weight_scale(
             layer.w2_weight,
             layer.w2_weight_scale.reshape(-1, layer.w2_weight_scale.shape[-1]),
@@ -2243,17 +2241,13 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             gate_up=False,
             allow_relayout=allow_relayout,
         )
-        layer.w13_weight.data = w13_weight
         layer.w2_weight.data = w2_weight
-        layer.w13_weight.is_shuffled = True
         layer.w2_weight.is_shuffled = True
+        layer.w2_weight_scale = atom_parameter(w2_scale)
 
         # On gfx1250, GUGU interleaves stage1 bias rows to [g0, u0, g1, u1, ...].
         if self.is_gfx1250 and self.is_guinterleave and layer.w13_bias is not None:
             layer.w13_bias.data = interleave_gate_up_rows(layer.w13_bias.data)
-
-        layer.w13_weight_scale = atom_parameter(w13_scale)
-        layer.w2_weight_scale = atom_parameter(w2_scale)
 
     def routed_expert_copies(self, layer: torch.nn.Module) -> dict[str, torch.Tensor]:
         """The routed experts' weights and scales the method reads from outside
@@ -2283,7 +2277,6 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         """
         views = getattr(layer, "_triton_decode_views", None)
         if views is None:
-            from aiter.ops.flydsl.iod_locality import is_placed
             from aiter.ops.triton.utils.shuffle import moe_weight_decode_view
 
             if is_placed(layer.w13_weight) or is_placed(layer.w2_weight):
@@ -3953,6 +3946,8 @@ class FusedMoE(torch.nn.Module):
 
     # Set in __init__ for a shared expert staged into its fused slot.
     shared_expert_staging: SharedExpertStaging | None = None
+    # Set by the model before loading when another reader needs shuffled bytes.
+    has_inplace_expert_reader: bool = False
     # Set by a model that routes and places a step in one launch (V4.1's
     # `FusedRoute`): logits -> placed `(weights, ids)`, or None for a step it
     # does not take. Used where no gather comes between routing and placement.

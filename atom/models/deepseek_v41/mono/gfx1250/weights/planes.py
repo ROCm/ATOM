@@ -10,6 +10,7 @@ import logging
 
 import numpy as np
 import torch
+from aiter.ops.flydsl.iod_locality import is_placed
 
 from atom.model_ops.linear import weight_is_stored_preshuffled
 from atom.models.deepseek_v41.mono.gfx1250.abi import dims as D
@@ -41,8 +42,6 @@ ROUTED = {
 
 def routed_experts(experts) -> dict[str, torch.Tensor]:
     """A MoE layer's routed experts (its ``FusedMoE``) as the kernel reads them, refused unless in that layout."""
-    from aiter.ops.flydsl.iod_locality import is_placed
-
     method = experts.quant_method
     if (
         getattr(method, "use_triton", True)
