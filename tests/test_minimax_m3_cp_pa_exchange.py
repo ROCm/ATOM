@@ -72,7 +72,7 @@ def step(monkeypatch):
     production's launches: "scorer", "exchange", "attention" (`_layer`)."""
 
     def install(
-        on=True, reduce=True, xcd_rows=0, there=True, max_rows=256, gfx950=False
+        on=True, reduce=True, xcd_rows=0, there=True, max_rows=320, gfx950=False, most=None,
     ):  # fmt: skip
         for name, module in ATOM.items():
             monkeypatch.setitem(sys.modules, name, module)
@@ -104,6 +104,9 @@ def step(monkeypatch):
             ("ATOM_M3_PA_XCD_ROWS", xcd_rows),
         ):
             monkeypatch.setattr(am.envs, name, value, raising=False)
+        monkeypatch.delenv("ATOM_M3_CP_PA_EXCHANGE_ROWS", raising=False)
+        if most is not None:  # else the default of `envs`
+            monkeypatch.setenv("ATOM_M3_CP_PA_EXCHANGE_ROWS", str(most))
 
         def scores(index_q, *args, **kwargs):
             ext.log.append(("scorer", {}))
@@ -261,7 +264,7 @@ def test_one_launch_exchanges_and_attends(step, batch, split, mxfp8, pads, shard
 @pytest.mark.parametrize("xcd_rows", [0, 4, 16])
 def test_the_split_is_todays(step, monkeypatch, xcd_rows):
     """The launch it replaces, for the same step: `_flydsl_attention`'s call of aiter."""
-    ext, _ = step(xcd_rows=xcd_rows)
+    ext, _ = step(xcd_rows=xcd_rows, most=192)
     seen = {}
 
     def plan(**kwargs):
@@ -283,7 +286,7 @@ def test_the_split_is_todays(step, monkeypatch, xcd_rows):
     monkeypatch.setattr(base, "_flydsl_prepare_explicit_plan", plan)
     monkeypatch.setattr(base, "_flydsl_plan_scratch", lambda *a, **k: (None,) * 3)
     monkeypatch.setattr(base, "flydsl_row_chunks", lambda rows, heads: [(0, rows)])
-    for batch in range(5, 17):
+    for batch in range(5, 25):  # up to 192 rows: four workgroups a row fit 256 CUs
         _, given = _decode(_layer(ext), batch)
         table = torch.zeros(batch * QL, TOPK, dtype=torch.int32)
         nvfp4._flydsl_attention(
@@ -291,6 +294,56 @@ def test_the_split_is_todays(step, monkeypatch, xcd_rows):
             given.codes, given.scales, quantized_direct=False, rows_per_request=QL,
         )  # fmt: skip
         assert ext.log[-1][1]["split"] == ext.asked["split"] == seen["split"], batch
+
+
+@pytest.mark.parametrize("xcd_rows", [0, 4])
+@pytest.mark.parametrize("mxfp8, pads", [(True, 0), (False, 3)])
+@pytest.mark.parametrize("batch", [25, 30, 31, 32, 33, 40])
+def test_two_workgroups_a_row_where_four_do_not_fit(step, batch, mxfp8, pads, xcd_rows):
+    """Two rows a cluster, a request's rows on one XCD. From 33 requests on today has two
+    workgroups a row too, so the same bytes."""
+    ext, lines = step(most=320, xcd_rows=xcd_rows)
+    for n in (batch, batch, 24):
+        _decode(_layer(ext), n, pads, mxfp8)
+    taken, again, fewer = (got["split"] for kind, got in ext.log if kind == "fused")
+    assert taken == again == (2, 1, 8, 2) and fewer == (4, 1, xcd_rows or 8)
+    today = nvfp4.fused_reduce_split(batch * QL, torch.device("cpu"))
+    assert today[0] == (2 if batch > 32 else 4)
+    rows = f"{batch * QL} rows"
+    first = f"{rows}, 2 workgroups a row, 1 wave groups each"
+    armed = ARMED.replace("128", "320")
+    clusters = f"{rows} with 2 workgroups a row, 2 rows a cluster"
+    assert lines == [
+        f"{armed} attention (first: {first})",
+        f"ATOM_M3_CP_PA_EXCHANGE armed: {clusters}",
+    ]
+
+
+@pytest.mark.parametrize("cus", [32, 64, 128])
+def test_up_to_128_rows_the_split_is_todays_on_any_gpu(step, monkeypatch, cus):
+    ext, _ = step(most=320)
+    small = types.SimpleNamespace(multi_processor_count=cus)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: small)
+    for batch in range(5, 17):
+        _decode(_layer(ext), batch)
+        parts, _, groups, rows = nvfp4.fused_reduce_split(batch * QL, None)
+        want = (parts, groups, 8) + ((rows,) if rows > 1 else ())
+        assert ext.log[-1][1]["split"] == want, batch
+
+
+@pytest.mark.parametrize(
+    "most, batch, taken",
+    [(None, 16, True), (None, 17, False), (192, 24, True), (192, 25, False)]
+    + [(320, 40, True), (320, 41, False), (64, 16, True), (0, 17, False)],
+)
+def test_the_most_rows_it_takes(step, most, batch, taken):
+    """ATOM_M3_CP_PA_EXCHANGE_ROWS: 128 when it is not set, and never fewer."""
+    ext, lines = step(most=most, max_rows=512)
+    _decode(_layer(ext), batch)
+    end = max(128, most or 0)
+    assert _kinds(ext) == (["scorer", "fused"] if taken else TODAY)
+    if not taken:
+        assert lines == [f"{DECLINED}{batch * QL} rows, it takes 40 to {end}"]
 
 
 NEEDS = (
