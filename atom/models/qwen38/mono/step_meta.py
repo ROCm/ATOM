@@ -162,7 +162,8 @@ class GDNPools:
         if self.ssm.dtype != g.state_dtype:
             raise ValueError(
                 f"GDN state pool is {self.ssm.dtype}, mono stores the state as {g.state_dtype}: "
-                "run ATOM with a state pool dtype matching it (the checkpoint's mamba_ssm_dtype)"
+                "run ATOM with a state pool dtype matching it (mamba_ssm_dtype: the checkpoint's, "
+                "or an --hf-overrides one)"
             )
         if self.rec is not None:
             rk, ru, rg = self.rec

@@ -1244,6 +1244,10 @@ class Compressor(nn.Module):
             persistent=False,
         )
 
+    def release_kv_pool_refs(self) -> None:
+        self.kv_cache = self.kv_cache_rope = self.cache_scale = None
+        self.kv_state = self.score_state = None
+
     def project(self, x: torch.Tensor) -> torch.Tensor:
         """`[num_tokens, dim]` -> `[num_tokens, 2 * coff * head_dim]`, the kv and
         score `forward` pools. Single fused BF16 GEMM via tgemm."""
@@ -1669,6 +1673,9 @@ class Indexer(nn.Module):
             weight_scale=self._weights_scale,
         )[: weights.shape[0]]
 
+    def release_kv_pool_refs(self) -> None:
+        self.kv_cache = self.kv_scale = None
+
     @property
     def index_cache(self) -> IndexCache:
         """The keys the builder bound (`kv_cache`, and `kv_scale` under FP4) as
@@ -2050,6 +2057,10 @@ class DeepseekV4Attention(nn.Module):
         # subsequent LinearBase post-load a no-op for wo_a.
         self.wo_a.quant_type = QuantType.No
         self.wo_a.need_normalize_e4m3fn_to_e4m3fnuz = False
+
+    def release_kv_pool_refs(self) -> None:
+        self.unified_kv = self.unified_kv_rope = None
+        self.swa_plane = self.swa_plane_rope = None
 
     def _compressors_async(self) -> bool:
         """Whether the compressors run on their side streams this forward: only

@@ -44,7 +44,6 @@ the caller keeps the per-position launches.
 from __future__ import annotations
 
 import logging
-import os
 
 import torch
 import triton
@@ -63,8 +62,6 @@ BLOCK_V = 256
 BLOCK_K = 64
 RANK = 4 * BLOCK_K  # the Markov head's low rank the kernel holds in registers
 MAX_T = 8
-# CU masks the device properties do not see (atom/mono/dsa_indexer refuses the same)
-_CU_MASK_ENVS = ("ROC_GLOBAL_CU_MASK", "HSA_CU_MASK", "HIP_CU_MASK")
 GROUPS = 4  # counter groups (S): S = 4 is 6-8 us/block faster than one fold
 _E = tl.constexpr(EMPTY)
 _NH = tl.constexpr(NOHIT)
@@ -283,6 +280,7 @@ class MarkovPersistent:
         """The state for ``tp_group``, or None (on every rank) where this GPU
         or group cannot run it; collective, eager only."""
         from atom.distributed.group_agreement import group_min
+        from atom.mono.runtime.deployment import cu_mask_variables
 
         world = tp_group.world_size
         if world != 4 or not 1 <= T <= MAX_T:
@@ -300,7 +298,7 @@ class MarkovPersistent:
         # CU mask hides CUs the device properties still count, so a masked rank
         # offers 0 (no rank builds): a grid that does not fit would spin forever.
         cus = torch.cuda.get_device_properties(device).multi_processor_count
-        if any(os.environ.get(n) for n in _CU_MASK_ENVS):
+        if cu_mask_variables():
             cus = 0
         agreed = group_min(cus if state is not None else 0, tp_group.cpu_group)
         if state is not None:

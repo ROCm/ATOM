@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from qwen38_mono_helpers import _fwd, _qsa
+from qwen38_mono_helpers import _config_json, _fwd, _qsa
 
 from atom.models.qwen38.mono import config as mono_config
 from atom.models.qwen38.mono import dispatch, step_meta
@@ -118,6 +118,15 @@ def test_configuration_f_is_served_on_either_verify(native, monkeypatch, replays
     assert mono_config.config_refusal(_atom_config(kv_transfer_config=offload)) is None
 
 
+@pytest.mark.parametrize("value", ["fp16", "bf16"])
+def test_the_kda_state_switch_leaves_mono_on(native, monkeypatch, value):
+    """ATOM_GDN_SSM_DTYPE sets the Kimi / GLM KDA state pool; Qwen3.8's pool (and
+    Mono's state loads / stores) follow mamba_ssm_dtype, so the switch refuses nothing.
+    """
+    monkeypatch.setenv("ATOM_GDN_SSM_DTYPE", value)
+    assert mono_config.config_refusal(_atom_config()) is None
+
+
 @pytest.mark.parametrize(
     "name", ["LMCache_Offload", "LMCacheOffloadConnector", "LMCacheConnectorV1"]
 )
@@ -182,7 +191,6 @@ def test_a_compute_partition_is_refused(native, monkeypatch):
     [
         ("ATOM_MONO_ENABLE", "0", "ATOM_MONO_ENABLE"),
         ("ATOM_REPLAYSSM_CACHE_LEN", "128", "ATOM_REPLAYSSM_CACHE_LEN"),
-        ("ATOM_GDN_SSM_DTYPE", "fp16", "ATOM_GDN_SSM_DTYPE"),
         ("ATOM_QSA_DRAFT_KV_BF16", "0", "draft caches"),
     ],
 )
@@ -199,18 +207,26 @@ def test_engine_switches_are_checked(native, monkeypatch, env, value, reason):
     )
 
 
+@pytest.mark.parametrize("ssm", ["float32", "bfloat16"])
 def test_install_reads_a_hub_id_checkpoint_from_its_local_directory(
-    native, monkeypatch, tmp_path
+    native, monkeypatch, tmp_path, ssm
 ):
     """``--model`` may be a hub id: the installer resolves the directory once and hands it to every reader (the
-    geometry, the drafter's layer, the target's layers), and wraps the target and the drafter.
+    geometry, the drafter's layer, the target's layers), and wraps the target and the drafter. The geometry gets
+    the GDN state dtype ATOM's pool stores (``hf_config``'s, an --hf-overrides one included).
     """
 
-    hub_id, seen, families = "amd/Qwen3.8-Flash-Next-Quark-MXFP4", [], []
+    hub_id, seen, served, families = "amd/Qwen3.8-Flash-Next-Quark-MXFP4", [], [], []
     monkeypatch.setattr(
         dispatch, "local_model_dir", lambda m: str(tmp_path) if m == hub_id else m
     )
-    monkeypatch.setattr(dispatch, "load_geometry", lambda d: seen.append(d) or "geo")
+
+    def load_geometry(checkpoint, mamba_ssm_dtype):
+        seen.append(checkpoint)
+        served.append(mamba_ssm_dtype)
+        return "geo"
+
+    monkeypatch.setattr(dispatch, "load_geometry", load_geometry)
     # the target's programs and weights follow the checkpoint family the configuration names
     monkeypatch.setattr(dispatch, "checkpoint_family", lambda c: "family-of-config")
 
@@ -241,12 +257,14 @@ def test_install_reads_a_hub_id_checkpoint_from_its_local_directory(
     draft = mtp()
     draft.model = SimpleNamespace()
     drafter = SimpleNamespace(model=draft)
+    hf = SimpleNamespace(**{**_HF, "mamba_ssm_dtype": ssm})
     out = dispatch.install_mono_decode(
-        torch.nn.Module(), _atom_config(model=hub_id), drafter
+        torch.nn.Module(), _atom_config(model=hub_id, hf_config=hf), drafter
     )
     assert isinstance(out, dispatch.MonoTargetModel)
     assert isinstance(drafter.model, Wrapped) and drafter.model.draft is draft
     assert seen == [str(tmp_path)] * 3
+    assert served == [ssm]
     assert families == ["family-of-config"]
 
 
@@ -258,7 +276,7 @@ def test_install_refused_by_what_the_loaded_parts_show_leaves_both_models(
     """
 
     monkeypatch.setattr(dispatch, "local_model_dir", lambda m: m)
-    monkeypatch.setattr(dispatch, "load_geometry", lambda d: "geo")
+    monkeypatch.setattr(dispatch, "load_geometry", lambda d, *_: "geo")
 
     class Runner:
         def __init__(self, *args, **kwargs):
@@ -516,3 +534,54 @@ def test_fallback_draft_attention_keeps_the_module_outside_its_arithmetic(
     for: ATOM's module serves it, not an assertion."""
     module = _qsa_module(**fields)
     assert not step_meta.draft_attention_fused(_qsa(1), False, is_draft, 4, module)
+
+
+@pytest.mark.parametrize(
+    "ssm,refused", [("float32", False), ("bfloat16", False), ("float16", True)]
+)
+def test_the_gdn_state_dtypes_mono_serves(native, ssm, refused):
+    """The checkpoint's fp32 state, and a bf16 one (``--hf-overrides
+    '{"mamba_ssm_dtype": "bfloat16"}'``, as SGLang and TokenSpeed serve it)."""
+    hf = SimpleNamespace(**{**_HF, "mamba_ssm_dtype": ssm})
+    why = mono_config.config_refusal(_atom_config(hf_config=hf))
+    if refused:
+        assert why is not None and "GDN state dtype" in why
+    else:
+        assert why is None
+
+
+@pytest.mark.parametrize(
+    "in_file,served,want",
+    [
+        ("float32", "float32", torch.float32),
+        ("float32", "bfloat16", torch.bfloat16),
+        ("bfloat16", "bfloat16", torch.bfloat16),
+        ("bfloat16", "float32", torch.float32),
+    ],
+)
+def test_geometry_takes_the_served_gdn_state_dtype(in_file, served, want):
+    """The served ``mamba_ssm_dtype`` (``hf_config``'s: the file's, or an
+    --hf-overrides one), not the file's, is the GDN geometry's state dtype: the
+    state pool ATOM allocates (the GDN core's slot size and state loads / stores
+    follow it: tests/compile_only/test_qwen38_mono_gdn_plan.py)."""
+    from atom.models.qwen38.mono.kernels.geometry import geometry
+
+    geo = geometry(_config_json(in_file), served)
+    assert geo.gdn.state_dtype == want
+
+
+def test_geometry_refuses_another_gdn_state_dtype():
+    from atom.models.qwen38.mono.kernels.geometry import geometry
+
+    with pytest.raises(ValueError, match="mamba_ssm_dtype"):
+        geometry(_config_json("float32"), "float16")
+
+
+def test_mono_reads_the_state_pools_dtype_table():
+    """One table decides the served GDN state dtypes: the state pool's builder
+    allocates from it, and Mono's refusal and geometry read the same object."""
+    from atom.model_ops.qwen4_exp import qsa_cache_rules
+    from atom.models.qwen38.mono.kernels import geometry
+
+    assert geometry.GDN_STATE_DTYPES is qsa_cache_rules.GDN_STATE_DTYPES
+    assert mono_config.GDN_STATE_DTYPES is qsa_cache_rules.GDN_STATE_DTYPES

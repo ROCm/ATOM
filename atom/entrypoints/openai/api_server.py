@@ -70,7 +70,7 @@ from atom.model_engine.segment_tokenizer import PrefixEncoding
 from atom.model_engine.sequence import leaves_media_on_prefill, new_token_ids
 from atom.model_loader.weight_cache import session as weight_session
 from atom.multimodal.processing import prepare_multimodal_inputs
-from atom.multimodal.registry import get_native_multimodal_processor
+from atom.multimodal.registry import get_native_multimodal_processor, keeps_alpha
 from atom.observability.tracing import TraceMiddleware, set_request_id
 from atom.observability.tracing import initialize as initialize_tracing
 from atom.observability.tracing import shutdown as shutdown_tracing
@@ -81,6 +81,7 @@ from atom.structured_output.validation import (
     configure_request,
     configure_tool_call_grammar,
     declared_tool_names,
+    framed_reasoning,
     schema_from_format,
     strict_tool_schemas,
     structured_response_channel,
@@ -108,10 +109,11 @@ from .chat_encoders import (
     render_probe_prompt,
     resolve_reasoning_toggle,
     template_needs_tool_call_argument_strings,
+    template_sorts_tool_results,
     template_takes_mid_system,
 )
 from .fim import FimFormat, resolve_fim_format
-from .images import check_chat_images, load_chat_images
+from .images import check_chat_images, load_chat_images, tool_images_in_render_order
 from .logprobs import LogprobCollector, TokenBytes, special_token_ids
 from .metrics_setup import create_metrics_exporter
 from .prefix_completion import continue_prompt, take_assistant_prefix
@@ -174,6 +176,7 @@ from .serving_chat import (
     build_chat_response,
     build_chat_response_multi,
     normalize_chat_tools,
+    react_to_stop,
     request_tools,
     resolve_thinking,
     stream_chat_response,
@@ -271,6 +274,9 @@ reasoning_toggle: tuple[str, Any, Any] | None = None
 # Whether the chat template takes a system message inside the conversation
 # (`template_takes_mid_system`); resolved at startup.
 mid_system_supported: bool = True
+# Whether the chat template sorts a turn's tool results into call order
+# (`template_sorts_tool_results`); resolved at startup.
+tool_results_sorted: bool = False
 processor: Any | None = None
 model_name: str = ""
 default_chat_template_kwargs: dict[str, Any] = {}
@@ -938,6 +944,27 @@ def _prepare_multimodal_inputs(
     chat_template_kwargs: dict[str, Any],
     tools: Any = None,
 ) -> tuple[list[int], dict[str, Any]]:
+    if tool_results_sorted:
+        # The template moves tool results; the images are bound in order.
+        messages = tool_images_in_render_order(
+            messages,
+            partial(
+                apply_chat_template,
+                tokenizer,
+                custom_message_encoder,
+                **{
+                    # A client's kwarg named as a positional one would make the
+                    # call itself fail: the template does not read those.
+                    **{
+                        k: v
+                        for k, v in chat_template_kwargs.items()
+                        if k not in ("tokenizer", "custom_encoder", "messages")
+                    },
+                    "tools": tools,
+                    "preserve_tool_call_arguments": preserve_tool_call_arguments,
+                },
+            ),
+        )
     # The images arrive decoded: the processor's media loader reads any
     # source it is given, server paths included.
     conversation, media = parse_chat_messages(
@@ -950,7 +977,8 @@ def _prepare_multimodal_inputs(
                     "content": message.content,
                 }
                 for message in messages
-            ]
+            ],
+            keep_alpha=keeps_alpha(_get_engine_config()),
         )
     )
     return prepare_multimodal_inputs(
@@ -2017,18 +2045,25 @@ def _generate_nonstream(
     sampling_params: SamplingParams,
     request_id: str,
     kv_transfer_params: dict[str, Any] | None,
+    answer_stops: ReasoningChannel | None = None,
 ) -> AsyncGenerator[dict[str, Any], None]:
-    """The engine call for what ``_prepare_engine_input`` returned."""
+    """The engine call for what ``_prepare_engine_input`` returned;
+    `answer_stops` as for `generate_async`."""
     if multimodal_data is None:
         return generate_async(
             engine_input,
             sampling_params,
             request_id,
             kv_transfer_params=kv_transfer_params,
+            answer_stops=answer_stops,
         )
     # No PD handoff: `_prepare_engine_input` refused one with images.
     return generate_async_multimodal(
-        engine_input, multimodal_data, sampling_params, request_id
+        engine_input,
+        multimodal_data,
+        sampling_params,
+        request_id,
+        answer_stops=answer_stops,
     )
 
 
@@ -2673,9 +2708,18 @@ async def _configure_structured_output(
     kv_transfer=None,
     multimodal=False,
     custom_stops=False,
+    all_tools=None,
+    framed_refusal=None,
 ):
+    """``framed_refusal``: why this route cannot serve a response format on a
+    framed reasoning channel (Kimi-K3), or None when it can."""
     if schema is None and not strict_schemas:
         return
+    if schema is not None and framed_refusal and framed_reasoning(channel):
+        raise ValueError(
+            "Structured output does not yet support framed reasoning channels "
+            + framed_refusal
+        )
     try:
         await configure_request(
             engine,
@@ -2693,6 +2737,7 @@ async def _configure_structured_output(
             synthetic=synthetic_token_text is not None,
             strict_schemas=strict_schemas,
             custom_stops=custom_stops,
+            all_tools=all_tools,
         )
     except ValueError as exc:
         if schema is not None:
@@ -2714,6 +2759,7 @@ async def configure_chat_structured_output(
     kv_transfer=None,
     multimodal=False,
     custom_stops=False,
+    framed_refusal=None,
 ):
     """A chat's grammar: its response format or strict tools, else its tool calls
     held to `all_tools`, the top-level tools and those its messages declare.
@@ -2728,6 +2774,8 @@ async def configure_chat_structured_output(
         kv_transfer=kv_transfer,
         multimodal=multimodal,
         custom_stops=custom_stops,
+        all_tools=all_tools,
+        framed_refusal=framed_refusal,
     )
     if schema is None and not strict_schemas and tool_call_parser_cls is not None:
         await configure_tool_call_grammar(
@@ -2933,9 +2981,11 @@ async def _chat_completions(
 
         schema = schema_from_format(request.response_format)
         # Strict function tools are a beta feature; /v1 keeps ignoring `strict`.
+        # Decided here once, over every tool the request declares (its
+        # messages' too), for every check downstream.
         strict_schemas = {}
         if beta and request.tool_choice != "none":
-            tools = request.tools or ()
+            tools = request_tools(request)
             if any(tool["function"].get("strict") is True for tool in tools):
                 # Off the event loop: a new tool's meta-schema check takes
                 # milliseconds.
@@ -2943,6 +2993,16 @@ async def _chat_completions(
             else:
                 # Nothing to check but how `strict` is spelled.
                 strict_schemas = strict_tool_schemas(tools)
+            # A strict tool is held where the reply's calls are parsed and the
+            # prompt shows it: among the top-level tools. One a message declares
+            # (a namesake of a top-level tool too) is refused, not held where
+            # no parser reads its calls (DSML) or not held (K3).
+            declared = len(request.tools or ())
+            if any(tool["function"].get("strict") is True for tool in tools[declared:]):
+                raise ValueError(
+                    "strict function tools must be declared in the request's "
+                    "tools, not in a message's"
+                )
         if assistant_prefix is not None and (schema is not None or strict_schemas):
             # The grammar constrains the reply from its first token, and a
             # prefix has already written part of it.
@@ -3118,7 +3178,10 @@ async def _chat_completions(
                 # Also a tool-call grammar: its decode error ends the stream
                 # with an error event, not a truncated success.
                 gen = validate_chat_stream(
-                    gen, schema, strict_schemas, declared_tool_names(request.tools)
+                    gen,
+                    schema,
+                    strict_schemas,
+                    declared_tool_names(request_tools(request)),
                 )
             return StreamingResponse(
                 _client_stream(gen, request_id),
@@ -3252,7 +3315,7 @@ async def _chat_completions(
                     strict_schemas,
                     choice["message"].get("tool_calls"),
                     choice.get("finish_reason"),
-                    declared_tool_names(request.tools),
+                    declared_tool_names(request_tools(request)),
                 )
         _log_request_model("response", request_id, resp)
         # Bypass FastAPI's recursive conversion of the token ID list.
@@ -3652,9 +3715,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
         # Apply chat template
         from .protocol import ChatMessage
 
-        messages = check_chat_images(
-            [ChatMessage(**m) for m in openai_messages], tool_results=True
-        )
+        messages = check_chat_images([ChatMessage(**m) for m in openai_messages])
 
         merged_kwargs = dict(default_chat_template_kwargs)
         # The request's `thinking` was dropped on the floor here, so the model
@@ -3740,6 +3801,12 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
                     f"template rejected it ({exc})"
                 ) from exc
             raise
+        # Stop sequences end the answer, not the reasoning.
+        channel = stops_on_the_answer(
+            reasoning_channel(starts_in_reasoning, template_kwargs=merged_kwargs),
+            sampling_params,
+            tool_call_parser_cls,  # the parser this route runs, tools or not
+        )
 
         if request.stream:
             # Streaming response
@@ -3766,10 +3833,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
                 # while claiming it did not start there. Which dialect closes
                 # it is the model's, resolved at startup -- the filter used to
                 # carry none and closed on any registered dialect's marker.
-                reasoning_filter = reasoning_channel(
-                    starts_in_reasoning,
-                    template_kwargs=merged_kwargs,
-                ).stream()
+                reasoning_filter = channel.stream()
                 tool_parser = ToolCallStreamParser(
                     parser_cls=tool_call_parser_cls,
                     suppress_calls=forbids_tool_calls(request.tool_choice),
@@ -3801,6 +3865,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
                 # the client disconnects, GeneratorExit unwinds through the
                 # yields and the finally runs with this still True -> abort.
                 aborted = True
+                cut = False  # ended at a stop sequence before the engine did
 
                 try:
                     while True:
@@ -3822,13 +3887,10 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
                         # `ReasoningFilter`. Do not add a skip path back: it
                         # would feed an unseparated chain of thought straight
                         # into the tool parser.
-                        segments = reasoning_filter.process(new_text)
-                        if finished:
-                            segments.extend(
-                                reasoning_filter.flush(
-                                    stopped=ended_by_stop(engine_reason)
-                                )
-                            )
+                        # A cut seq is aborted below.
+                        segments, finished, engine_reason, cut = react_to_stop(
+                            reasoning_filter, new_text, finished, engine_reason
+                        )
 
                         for field, text in segments:
                             if not text:
@@ -3878,7 +3940,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
                             # sequence that had already ended, which is the
                             # control-path flood the flag exists to prevent.
                             # `serving_chat` already sets it here.
-                            aborted = False
+                            aborted = cut
                             for _frame in blocks.close():
                                 yield _frame
                             stop_reason = anthropic_stop_reason_with_calls(
@@ -3932,6 +3994,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
                 sampling_params,
                 request_id,
                 kv_transfer_params,
+                answer_stops=channel,
             ),
             raw_request,
             request_id,
@@ -3951,10 +4014,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
         # flattened the two into `(reasoning, content)` and lost the
         # interleaving at that line.
         events = read_whole_blocks(
-            reasoning_channel(
-                starts_in_reasoning,
-                template_kwargs=merged_kwargs,
-            ),
+            channel,
             tool_call_parser_cls,
             raw_text,
             anthropic_to_openai_tools(request.tools),
@@ -4103,9 +4163,7 @@ async def responses_create(raw_request: Request):
         validate_history_tool_calls(openai_messages)
         from .protocol import ChatMessage
 
-        messages = check_chat_images(
-            [ChatMessage(**m) for m in openai_messages], tool_results=True
-        )
+        messages = check_chat_images([ChatMessage(**m) for m in openai_messages])
 
         merged_kwargs = dict(default_chat_template_kwargs)
         if isinstance(request.tool_choice, str):
@@ -4182,9 +4240,16 @@ async def responses_create(raw_request: Request):
             tool_choice=request.tool_choice,
             kv_transfer=kv_transfer_params,
             multimodal=multimodal_data is not None,
+            # K3 learns the format from its template's instruction.
+            framed_refusal="on /v1/responses, whose text.format does not reach "
+            "the prompt",
         )
 
         _reasoning = structured_response_channel(_reasoning, schema)
+        # Stop strings end the answer, not the reasoning.
+        _reasoning = stops_on_the_answer(
+            _reasoning, sampling_params, tool_call_parser_cls
+        )
 
         if request.stream:
             seq_id, stream_collector, input_tokens = await setup_streaming_request(
@@ -4213,6 +4278,7 @@ async def responses_create(raw_request: Request):
                 output_tokens = 0
                 opened = False
                 aborted = True
+                cut = False  # ended at a stop string before the engine did
                 structured_text = []
                 try:
                     while True:
@@ -4224,16 +4290,12 @@ async def responses_create(raw_request: Request):
                         new_text = chunk_data["text"]
                         output_tokens += len(chunk_data.get("token_ids", []))
                         finished = chunk_data.get("finished", False)
+                        reason = chunk_data.get("finish_reason")
 
-                        segments = reasoning_filter.process(new_text)
-                        if finished:
-                            segments.extend(
-                                reasoning_filter.flush(
-                                    stopped=ended_by_stop(
-                                        chunk_data.get("finish_reason")
-                                    )
-                                )
-                            )
+                        # A cut seq is aborted below.
+                        segments, finished, reason, cut = react_to_stop(
+                            reasoning_filter, new_text, finished, reason
+                        )
 
                         for field, text in segments:
                             if not text:
@@ -4271,10 +4333,10 @@ async def responses_create(raw_request: Request):
                             validate_output(
                                 schema,
                                 "".join(structured_text),
-                                chunk_data.get("finish_reason"),
+                                reason,
                                 tool_calls=has_tool_calls,
                             )
-                            aborted = False
+                            aborted = cut
                             cache_read = chunk_data.get("num_cached_tokens", 0)
                             usage = {
                                 "input_tokens": input_tokens,
@@ -4285,7 +4347,7 @@ async def responses_create(raw_request: Request):
                             for _frame in emitter.finish_frames(
                                 usage=usage,
                                 has_tool_calls=has_tool_calls,
-                                finish_reason=chunk_data.get("finish_reason"),
+                                finish_reason=reason,
                             ):
                                 yield _frame
                             break
@@ -4315,6 +4377,7 @@ async def responses_create(raw_request: Request):
                 sampling_params,
                 request_id,
                 kv_transfer_params,
+                answer_stops=_reasoning,
             ),
             raw_request,
             request_id,
@@ -5010,7 +5073,7 @@ def _setup_reasoning_and_tools(args) -> None:
     global tool_call_parser_cls, required_tool_channel
     global preserve_tool_call_arguments
     global model_starts_in_reasoning, reasoning_toggle, reasoning_dialect
-    global mid_system_supported
+    global mid_system_supported, tool_results_sorted
     _template_source = chat_template_source(tokenizer, custom_message_encoder)
     _plain_probe = render_probe_prompt(tokenizer, custom_message_encoder, tools=False)
     reasoning_dialect, _dialect_stated = resolve_dialect(
@@ -5064,6 +5127,17 @@ def _setup_reasoning_and_tools(args) -> None:
             "passing them as sent."
         )
     preserve_tool_call_arguments = keeps or needs_strings
+    # Arguments as the server will send them, so the probe renders a real turn.
+    tool_results_sorted = template_sorts_tool_results(
+        tokenizer,
+        custom_message_encoder,
+        argument_strings=preserve_tool_call_arguments,
+    )
+    if tool_results_sorted:
+        logger.info(
+            "The chat template sorts tool results into call order; imaged "
+            "results are put in its render order before their images bind."
+        )
     required_tool_channel = required_call_channel(tool_call_parser_cls, tokenizer)
 
 

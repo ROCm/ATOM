@@ -65,7 +65,9 @@ _CPU_AOT_SPILLS = {("delta", 4)}
 @pytest.mark.parametrize("layer_kind", ["qsa", "mtp"])
 def test_the_indexer_addresses_the_raw_rows_the_layer_is_built_with(layer_kind):
     """The target's and the drafter's ``Indexer`` take the raw-row count from ``compose_layer`` (``Kernels.raw_rows``,
-    the count ``QSAPools`` checks the bound caches against), not from their own constants.
+    the count ``QSAPools`` checks the bound caches against), not from their own constants. 32 is a count the
+    default ``ATOM_QSA_RAW_WINDOW`` (16) cannot give: a power of two that tiles the 64-token page and holds a step's
+    ``compress_ratio + num_spec`` rows.
     """
     from atom.models.qwen38.mono.kernels.blocks.indexer import Indexer
 
@@ -74,9 +76,10 @@ def test_the_indexer_addresses_the_raw_rows_the_layer_is_built_with(layer_kind):
         Scenario(BATCHES[0], SPEC),
         geo=G,
         table_width=4096,
-        raw_rows=16,
+        raw_rows=32,
     )
-    assert [b.raw_rows for b in blocks if isinstance(b, Indexer)] == [16]
+    assert qsa_raw_rows(KV_BLOCK, G.index_compress, SPEC - 1) != 32
+    assert [b.raw_rows for b in blocks if isinstance(b, Indexer)] == [32]
 
 
 @pytest.mark.parametrize("batch", BATCHES)
