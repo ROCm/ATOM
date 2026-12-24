@@ -28,7 +28,7 @@ def test_lossless_state_owns_profile_q_rows_and_binds_target(top_k):
     state = _state(max_num_seqs=2, top_k=top_k)
     assert state.q_store.ids.shape == (42, top_k)
     assert state.q_store.probs.dtype == torch.float32
-    assert state.block_verify is False
+    assert state.ratio_spec is None
 
     bound = []
     state.bind_target(
@@ -37,6 +37,11 @@ def test_lossless_state_owns_profile_q_rows_and_binds_target(top_k):
     )
     assert bound == [state.binding]
     assert state.binding.q_store is state.q_store
+    # Token-by-token verify, ids broadcast, no forced acceptance, no race.
+    assert state.ratio_spec.block is False
+    assert state.ratio_spec.ids_agree is False
+    assert state.ratio_spec.synthetic_rates is None
+    assert state.ratio_spec.race_armed is False
 
 
 def test_q_rows_follow_request_identity_across_batch_churn():
@@ -103,8 +108,80 @@ def test_inherited_race_state_stays_unarmed():
     assert staged["draft_verify_race_row_base"] is None
     assert staged["dflash_request_seeds"] == 2
     assert state.race_work is None and not state.staging.verify_races
-    # A no-op where the race is not armed: it reads none of its arguments.
-    state.after_ratio_verify(None, None, None, None, None, None, None)
+    # The step's verify carries no race fixup where the race is not armed.
+    state.bind_target(
+        {"temperatures": SimpleNamespace(gpu=torch.ones(2))},
+        SimpleNamespace(model=SimpleNamespace(bind_dflash2_sampling=lambda _: None)),
+    )
+    step = state.verify_inputs(
+        2, SimpleNamespace(temperatures=None, top_ks=None, top_ps=None)
+    )
+    assert step.race is None
+    assert step.ratio.block is False and step.ratio.synthetic_rates is None
     state.clear_destinations()
     assert state.q_row_base.np.tolist() == [-1, -1]
     assert state.race_row_base.gpu.tolist() == [-1, -1]
+
+
+def _arm(monkeypatch, *, torch_dtype=torch.bfloat16, arch="gfx950"):
+    """`DFlash2Lossless.arm` with the flag set, on an engine whose LM head
+    emits ``torch_dtype`` logits on GPU ``arch``: ``(module, state or None)``.
+    The draft has no Markov head: only the engine's checks may refuse it."""
+    with atom_under_stubs() as load:
+        lossless = load("atom.spec_decode.dflash2_lossless")
+        dspark_lossless = load("atom.spec_decode.dspark_lossless")
+    monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")
+    monkeypatch.delenv("ATOM_ENABLE_RELAXED_MTP", raising=False)
+    monkeypatch.setattr(dspark_lossless, "AITER_TOPK_TOPP_AVAILABLE", True)
+    monkeypatch.setattr(dspark_lossless, "get_pcp_world_size", lambda: 1)
+    monkeypatch.setattr(dspark_lossless, "get_gfx_runtime", lambda: arch)
+    proposer = SimpleNamespace(
+        config=SimpleNamespace(
+            max_num_seqs=2,
+            torch_dtype=torch_dtype,
+            kv_transfer_config=None,
+            enable_rapidserve=False,
+            disagg_is_decode=False,
+            pipeline_parallel_size=1,
+            enable_mixed_prefill_decode=False,
+        ),
+        speculative_config=SimpleNamespace(synthetic_acceptance_rates=None),
+        draft_tokens_per_seq=7,
+        mtp_k=7,
+        model=SimpleNamespace(
+            supports_lossless_draft=True,
+            supports_dflash2_lossless=True,
+            candidate_selector=SimpleNamespace(top_k=16),
+        ),
+        device=torch.device("cpu"),
+        metadata_buffers={},
+    )
+    return lossless, lossless.DFlash2Lossless.arm(proposer)
+
+
+def test_arming_takes_bf16_logits_on_an_implemented_gpu(monkeypatch):
+    lossless, state = _arm(monkeypatch)
+    assert isinstance(state, lossless.DFlash2Lossless)
+
+
+@pytest.mark.parametrize(
+    "case, match",
+    [
+        ({"torch_dtype": torch.float16}, "verifies bf16 logits only"),
+        (
+            {"arch": "gfx1201"},
+            "has kernels for gfx942, gfx950, gfx1250 only; this GPU is gfx1201",
+        ),
+    ],
+    ids=["fp16-logits", "arch"],
+)
+def test_what_the_verify_does_not_take_keeps_the_greedy_pair(
+    monkeypatch, caplog, case, match
+):
+    """Logits the ratio verify cannot read, or a GPU its kernels do not run
+    on, refuse DFlash2 as they do DSpark (`engine_lossless_unsupported_reason`):
+    a warning, and the greedy pair kept."""
+    with caplog.at_level("WARNING"):
+        _, state = _arm(monkeypatch, **case)
+    assert state is None
+    assert match in caplog.text

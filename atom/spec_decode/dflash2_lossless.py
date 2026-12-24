@@ -10,16 +10,16 @@ from typing import Protocol, runtime_checkable
 import numpy as np
 import torch
 
-from atom.distributed.pcp_utils import get_pcp_world_size
-from atom.model_ops.sampler import AITER_TOPK_TOPP_AVAILABLE
 from atom.model_ops.spec_sampling.sparse_q_store import SparseQStore
+from atom.model_ops.spec_sampling.verify.ratio_verify import RatioVerifySpec
 from atom.models.dflash2.selector import DFlash2SamplingBinding
-from atom.spec_decode.draft_q_slots import DraftQSlots
-from atom.spec_decode.draft_q_staging import DraftQStaging
-from atom.spec_decode.dspark_lossless import DSparkLossless, _sampling_buffer
-from atom.utils import CpuGpuBuffer, envs
+from atom.spec_decode.dspark_lossless import (
+    DSparkLossless,
+    _sampling_buffer,
+    engine_lossless_unsupported_reason,
+)
+from atom.utils import envs
 
-_Q_SLOT_OVERSUBSCRIBE = 2
 logger = logging.getLogger("atom")
 
 
@@ -27,6 +27,7 @@ logger = logging.getLogger("atom")
 class DFlash2LosslessModel(Protocol):
     """Structural capability required by the DFlash2 sparse-q runtime."""
 
+    supports_lossless_draft: bool
     supports_dflash2_lossless: bool
     candidate_selector: object
 
@@ -38,95 +39,62 @@ class DFlash2Lossless(DSparkLossless):
 
     @classmethod
     def arm(cls, drafter):
+        """`DSparkLossless.arm` over the engine's checks alone
+        (`engine_lossless_unsupported_reason`): where the engine cannot run
+        the sampled draft, a warning and the greedy pair, which DFlash2's
+        draft runs unbound (`DFlash2Model.head_and_sample`). Refuses to start
+        under forced acceptance, which admits DFlash2's requests greedy
+        (`SpeculativeConfig.synthetic_forces_greedy`), and with relaxed MTP."""
         if not envs.ATOM_SPEC_LOSSLESS_SAMPLING:
             return None
         if not drafter.model.supports_dflash2_lossless:
             raise AssertionError(
                 "DFlash2Lossless requires the native DFlash2 lossless capability"
             )
-        if drafter.draft_tokens_per_seq != drafter.mtp_k:
-            raise ValueError("DFlash2 lossless sampling requires the full draft width")
-        if not AITER_TOPK_TOPP_AVAILABLE:
-            raise ValueError(
-                "DFlash2 lossless sampling requires aiter top-k/top-p verification"
-            )
-        if drafter.config.pipeline_parallel_size > 1:
-            raise ValueError("DFlash2 lossless sampling does not support PP")
-        if get_pcp_world_size() > 1:
-            raise ValueError("DFlash2 lossless sampling does not support PCP")
-        if drafter.config.enable_mixed_prefill_decode:
-            raise ValueError(
-                "DFlash2 lossless sampling does not support mixed prefill/decode"
-            )
-        if envs.ATOM_ENABLE_RELAXED_MTP:
-            raise ValueError(
-                "DFlash2 lossless sampling and ATOM_ENABLE_RELAXED_MTP are "
-                "mutually exclusive"
-            )
         if drafter.speculative_config.synthetic_acceptance_rates is not None:
             raise ValueError(
                 "DFlash2 lossless sampling and synthetic acceptance are "
                 "mutually exclusive"
             )
-        return cls(drafter)
+        return super().arm(drafter)
+
+    @staticmethod
+    def unsupported_reason(drafter) -> str | None:
+        # No Markov head: the selector samples on any engine that verifies.
+        return engine_lossless_unsupported_reason(drafter)
+
+    @staticmethod
+    def _q_store(drafter, num_q_slots: int) -> SparseQStore:
+        """The selector's q store: its top-k candidates a row. The tail of
+        `max_num_seqs` blocks is a fixed graph sink: rows with q_row_base=-1
+        still execute the publication stores but can never overwrite
+        request-owned q."""
+        num_q_blocks = num_q_slots + drafter.config.max_num_seqs
+        return SparseQStore.allocate(
+            num_q_blocks * drafter.draft_tokens_per_seq,
+            int(drafter.model.candidate_selector.top_k),
+            drafter.device,
+        )
 
     def __init__(self, drafter):
+        super().__init__(drafter)
         max_bs = drafter.config.max_num_seqs
-        width = drafter.draft_tokens_per_seq
-        top_k = int(drafter.model.candidate_selector.top_k)
-        device = drafter.device
-        q_slots = _Q_SLOT_OVERSUBSCRIBE * max_bs
-        # The tail is a fixed graph sink: rows with q_row_base=-1 still execute
-        # the publication stores but can never overwrite request-owned q.
-        self.q_store = SparseQStore.allocate((q_slots + max_bs) * width, top_k, device)
-        self.seed = _sampling_buffer(1, device)
-        self.q_row_base = _sampling_buffer(max_bs, device, idle=-1)
-        self.verify_q_row_base = _sampling_buffer(max_bs, device, idle=-1)
-        self.verify_noise_stream_ids = _sampling_buffer(
-            max_bs, device, dtype=torch.int64
-        )
-        self.request_seeds = CpuGpuBuffer(
-            max_bs,
-            dtype=torch.int64,
-            device=device,
-            pin_memory=torch.device(device).type != "cpu",
-            publication_group="sampling",
-        )
-        # DSpark's race draft never arms here (`bind_target` binds DFlash2's
-        # own selector), but the inherited `stage` publishes its row bases
-        # and `clear_destinations` / `after_ratio_verify` read its state.
-        self.race_row_base = _sampling_buffer(max_bs, device, idle=-1)
-        self.verify_race_row_base = _sampling_buffer(max_bs, device, idle=-1)
-        self.race_work = None
-        self.race_verify_work = None
-        self.race_tp = None
-        drafter.metadata_buffers.update(
-            {
-                "draft_seed": self.seed,
-                "draft_q_row_base": self.q_row_base,
-                "draft_verify_q_row_base": self.verify_q_row_base,
-                "draft_verify_noise_stream_ids": self.verify_noise_stream_ids,
-                "draft_race_row_base": self.race_row_base,
-                "draft_verify_race_row_base": self.verify_race_row_base,
-                "dflash_request_seeds": self.request_seeds,
-            }
-        )
-        self.block_verify = False
-        self.staging = DraftQStaging(
-            DraftQSlots(q_slots, width),
-            seed=self.seed.np,
-            q_row_base=self.q_row_base.np,
-            verify_q_row_base=self.verify_q_row_base.np,
-        )
+        self.request_seeds = _sampling_buffer(max_bs, drafter.device, dtype=torch.int64)
+        drafter.metadata_buffers["dflash_request_seeds"] = self.request_seeds
         self.binding = DFlash2SamplingBinding.allocate(
             batch=max_bs,
-            length=width,
-            top_k=top_k,
-            device=device,
+            length=drafter.draft_tokens_per_seq,
+            top_k=int(drafter.model.candidate_selector.top_k),
+            device=drafter.device,
         )
         self._logged_ratio_verify = False
 
     def bind_target(self, forward_vars, drafter) -> None:
+        # The selector's q rows are verified token by token. Each rank samples
+        # its own gathered candidates, not shown to agree, so the verified ids
+        # are broadcast. `arm` refused forced acceptance, and the race draft is
+        # DSpark's alone.
+        self.ratio_spec = RatioVerifySpec(block=False, ids_agree=False)
         self.binding.temperatures = forward_vars["temperatures"].gpu
         self.binding.seeds = self.request_seeds.gpu
         self.binding.bind_sparse_q(self.q_store, self.q_row_base.gpu)
