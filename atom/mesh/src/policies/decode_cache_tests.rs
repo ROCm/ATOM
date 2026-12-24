@@ -1503,6 +1503,7 @@ async fn the_instance_group_all_late_binds_across_decode_urls() {
     // d2 rank 1 caches the prompt.
     let mut ended = policy.decode_lease(&tokens, &workers[3]).unwrap();
     model.claim_on(&mut ended, &workers[3]);
+    ended.sent();
     drop(ended);
     let session = headers("cross", None);
     // Planned on d1 rank 0; the lease was taken in d1's model.
@@ -1522,6 +1523,7 @@ async fn the_instance_group_all_late_binds_across_decode_urls() {
     let units = model.units(&tokens);
     assert_eq!(units_held(&model, &workers[3], &units).0, units.len());
     assert_eq!(units_held(&model, &workers[1], &units), (0, 0));
+    lease.sent();
     drop(lease);
     assert_eq!(units_held(&model, &workers[3], &units), (0, units.len()));
 }

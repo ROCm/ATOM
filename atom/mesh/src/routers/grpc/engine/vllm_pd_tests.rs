@@ -1972,4 +1972,107 @@ mod late_bind {
         );
         assert!(dw.iter().all(|w| w.load() == 0));
     }
+    /// With the instance group, the planned URL going down while P runs and the cache
+    /// model still cold: D's leg goes to a live rank of the remaining URL, never back to
+    /// the planned one.
+    #[tokio::test]
+    async fn the_instance_group_moves_decode_off_a_planned_url_that_left_during_prefill() {
+        use crate::config::DpSessionCacheConfig;
+        use crate::core::steps::worker::local::MAX_POOL_TOKENS_LABEL;
+        use crate::policies::{LoadBalancingPolicy, SessionAffinityPolicy};
+
+        let p = spawn_mock(Behavior::Prefill {
+            delay_ms: 200,
+            finish_reason: "length",
+        })
+        .await;
+        let mut decodes = Vec::new();
+        for _ in 0..2 {
+            decodes.push(
+                spawn_mock(Behavior::Decode {
+                    tokens: vec![1],
+                    delay_ms: 0,
+                    then_hang: false,
+                })
+                .await,
+            );
+        }
+        let bport = spawn_bootstrap(&[(0, "eng-p")]).await;
+        let pw = prefill_worker(&p, bport);
+        let registry = Arc::new(WorkerRegistry::new());
+        let labels: std::collections::HashMap<_, _> =
+            [(MAX_POOL_TOKENS_LABEL.to_string(), "1000000".to_string())].into();
+        let mut dw: Vec<Arc<dyn Worker>> = Vec::new();
+        for d in &decodes {
+            for rank in 0..2 {
+                let worker =
+                    DPAwareWorkerBuilder::new_with_type(&d.url, rank, 2, WorkerType::Decode)
+                        .connection_mode(ConnectionMode::Grpc { port: None })
+                        .runtime_type(RuntimeType::Vllm)
+                        .labels(labels.clone())
+                        .build();
+                let worker = Arc::new(worker) as Arc<dyn Worker>;
+                registry.register(worker.clone());
+                dw.push(worker);
+            }
+        }
+        dw.sort_by_key(|w| (w.base_url().to_string(), w.dp_rank()));
+        // A cold model: the trust gate is on and nothing was claimed yet.
+        let policy = Arc::new(SessionAffinityPolicy::dp_session_with(
+            true,
+            4,
+            Some(DpSessionCacheConfig::default()),
+            true,
+        ));
+        let pairs = AtomPairs::new(registry, AtomPdRankMappingPolicy::None)
+            .with_late_binder(policy.clone())
+            .with_late_group_all(true);
+        let info = fetch_vllm_prefill_info(
+            std::slice::from_ref(&pw),
+            &reqwest::Client::new(),
+            PrefillTransport::Grpc,
+        )
+        .await
+        .unwrap();
+        let mut adapter = VllmAdapter::new(Arc::new(info));
+        adapter.pull_after_prefill = true;
+        let engine = GrpcEngine::with_atom_pairs(pairs).with_vllm_mooncake(Arc::new(adapter));
+        let plan = pair(&pw, &dw[0]);
+        let mut request = payload(false);
+        request.token_ids = (0..4_096).collect();
+        let lease = policy.decode_lease(&request.token_ids, &dw[0]);
+        assert!(lease.is_some());
+        let run = tokio::spawn(async move {
+            let ctx = DispatchContext {
+                tokenizer: &MockTokenizer::new(),
+                headers: None,
+            };
+            let loads = PlanLoads::reserve(&plan, None)
+                .with_decode_kv_tokens(4)
+                .attach_decode_lease(lease);
+            let handle = engine.dispatch(&plan, loads, &mut request, ctx).await?;
+            Ok::<_, EngineError>(collect(handle).await)
+        });
+        wait_until(|| p.request_count() == 1).await;
+        // The planned URL's ranks leave while P runs.
+        dw[0].set_healthy(false);
+        dw[1].set_healthy(false);
+        let items = run.await.unwrap().unwrap();
+        assert!(matches!(
+            items.last(),
+            Some(Ok(TokenChunk::Complete { .. }))
+        ));
+        let (planned, remaining) = if dw[0].base_url() == decodes[0].url {
+            (&decodes[0], &decodes[1])
+        } else {
+            (&decodes[1], &decodes[0])
+        };
+        assert_eq!(
+            planned.request_count(),
+            0,
+            "D's leg went to a URL that left"
+        );
+        assert_eq!(remaining.request_count(), 1);
+        assert!(dw.iter().all(|w| w.load() == 0 && w.kv_tokens() == 0));
+    }
 }
