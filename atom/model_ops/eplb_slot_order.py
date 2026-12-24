@@ -78,7 +78,8 @@ class _LiveView:
 class SlotOrderPolicy(PlacementPolicy):
     """``inner`` with its plans' slots in ``order`` within each GPU (see the
     module docstring). ``min_rows`` > 0: order from that many mean rows a
-    rank a forward, instead of asking the MoE method."""
+    rank a forward instead of at the kernel's own large-input threshold,
+    still only where the MoE method answers for a slot-ordered kernel."""
 
     def __init__(self, inner: PlacementPolicy, order: str, min_rows: int = 0):
         assert order in SLOT_ORDERS and order != "none", order
@@ -139,13 +140,17 @@ class SlotOrderPolicy(PlacementPolicy):
         return rows / forwards if forwards else 0.0
 
     def _ordering(self, ctx: PlanContext, rows: float) -> bool:
-        if rows <= 0:
+        if rows <= 0 or not ctx.moe_layers:
             return False
-        if self.min_rows > 0:
-            return rows >= self.min_rows
+        # Only a kernel that takes the slots in order answers (True/False);
+        # any other MoE backend answers None or has no query, and keeps the
+        # policy's order whatever ``min_rows`` says.
         layer = ctx.moe_layers[min(ctx.moe_layers)]
         query = getattr(layer.quant_method, "slot_ordered_route", None)
-        return bool(query is not None and query(int(rows)))
+        large = None if query is None else query(int(rows))
+        if large is None:
+            return False
+        return rows >= self.min_rows if self.min_rows > 0 else bool(large)
 
     def plan(self, monitor: Any, ctx: PlanContext) -> PlacementPlan | None:
         live = ctx.live
@@ -167,9 +172,10 @@ class SlotOrderPolicy(PlacementPolicy):
         load = self.order_load(plan) if ordering else None
         if ordering and load is None:
             ordering = False
-        return self._order(plan, live, live_rows, per_gpu, load, ordering, rows)
+        placed = set(ctx.moe_layers)
+        return self._order(plan, live, live_rows, per_gpu, load, ordering, rows, placed)
 
-    def _order(self, plan, live, live_rows, per_gpu, load, ordering, rows):
+    def _order(self, plan, live, live_rows, per_gpu, load, ordering, rows, placed):
         new_rows = plan.physical_to_logical.tolist()
         cnt = plan.replica_count.tolist()
         load_rows = None if load is None else load.to(torch.float64).cpu().tolist()
@@ -179,6 +185,13 @@ class SlotOrderPolicy(PlacementPolicy):
         layer_ids = set(plan.layer_ids)
         reordered = 0
         for layer, (new, old) in enumerate(zip(new_rows, live_rows)):
+            if layer not in placed:
+                # A row EPLB does not place (a dense layer before the first
+                # MoE one, a target layer below the draft's): the plan's row,
+                # never ordered and never added to layer_ids.
+                out_rows.append(new)
+                perms.append([])
+                continue
             same = _gpu_sets(new, per_gpu) == _gpu_sets(old, per_gpu)
             if same and (not ordering or self._ordered.get(layer) == old):
                 # The same experts a GPU, already ordered or not to be: the

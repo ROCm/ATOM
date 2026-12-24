@@ -195,20 +195,76 @@ def test_below_the_large_input_route_the_policys_order_stands():
     assert torch.equal(plan.physical_to_logical, want.physical_to_logical)
 
 
-def test_slot_order_min_rows_replaces_the_route_query():
+def test_slot_order_min_rows_replaces_the_kernels_threshold_only():
     live, load = _trivial(LOGICAL + 8), _load_of()
+    want = eplb.make_placement_policy("naive").plan(
+        _Monitor(load), _ctx(live, _Method())
+    )
     method = _Method(large=10**9)
     wrapped = eplb.make_placement_policy("naive", "hot_middle", 256)
     monitor = _Monitor(load)
     wrapped.start(monitor, live)
     monitor.forward(300)
     plan = wrapped.plan(monitor, _ctx(live, method))
-    assert method.asked == []
+    assert method.asked == [300]
     _assert_hot_middle(
         plan.physical_to_logical[0].tolist(),
         load[0].tolist(),
         plan.replica_count[0].tolist(),
     )
+    # A backend that takes no slot order (answers None) keeps the policy's
+    # order whatever slot_order_min_rows says.
+    wrapped = eplb.make_placement_policy("naive", "hot_middle", 256)
+    wrapped.start(monitor, live)
+    monitor.forward(300)
+    plan = wrapped.plan(monitor, _ctx(live, _Method()))
+    assert torch.equal(plan.physical_to_logical, want.physical_to_logical)
+
+
+def test_rows_eplb_does_not_place_are_left_alone():
+    # A dense layer before the first MoE one (row 0 here) is in the maps but
+    # not in ctx.moe_layers: never ordered, never added to layer_ids.
+    live, load = _trivial(LOGICAL + 8), _load_of()
+    method = _Method(large=1)
+    ctx = eplb_policy.PlanContext(
+        live=live,
+        moe_layers={1: SimpleNamespace(num_expert_group=1, quant_method=method)},
+        num_nodes=1,
+        dp_size=GPUS,
+    )
+    want = eplb.make_placement_policy("naive").plan(_Monitor(load), ctx)
+    wrapped = eplb.make_placement_policy("naive", "hot_middle")
+    monitor = _Monitor(load)
+    wrapped.start(monitor, live)
+    monitor.forward(700)
+    plan = wrapped.plan(monitor, ctx)
+    assert 0 not in plan.layer_ids
+    assert torch.equal(plan.physical_to_logical[0], want.physical_to_logical[0])
+    _assert_hot_middle(
+        plan.physical_to_logical[1].tolist(),
+        load[1].tolist(),
+        plan.replica_count[1].tolist(),
+    )
+    _commit(live, plan)
+
+
+def test_the_real_load_monitor_chains_the_observer():
+    live = _trivial(LOGICAL)
+    monitor = eplb.ExpertLoadMonitor(enabled=True, window_size=4)
+    seen = []
+
+    def first(counts, **kw):
+        seen.append(kw)
+
+    monitor.set_pass_observer(first)
+    wrapped = eplb.make_placement_policy("naive", "hot_middle")
+    wrapped.start(monitor, live)
+    assert monitor.pass_observer == wrapped.observe_pass
+    monitor.pass_observer(None, prefill_tokens=5, decode_tokens=0)
+    assert seen == [{"prefill_tokens": 5, "decode_tokens": 0}]
+    assert (wrapped._rows, wrapped._forwards) == (5, 1)
+    wrapped.stop(monitor)
+    assert monitor.pass_observer is first
 
 
 def test_same_experts_a_gpu_keep_their_live_order():
@@ -220,13 +276,13 @@ def test_same_experts_a_gpu_keep_their_live_order():
     monitor = _Monitor(load)
     wrapped.start(monitor, live)
     monitor.forward(700)
-    live = _commit(live, wrapped.plan(monitor, _ctx(live, _Method())))
+    live = _commit(live, wrapped.plan(monitor, _ctx(live, _Method(large=10**9))))
     hot = torch.topk(load, 2, dim=1).indices
     other = _load_of(3).clamp(max=int(load.gather(1, hot).min()) - 1)
     other.scatter_(1, hot, load.gather(1, hot))
     monitor.load = other
     monitor.forward(700)
-    plan = wrapped.plan(monitor, _ctx(live, _Method()))
+    plan = wrapped.plan(monitor, _ctx(live, _Method(large=10**9)))
     assert torch.equal(plan.physical_to_logical, live.physical_to_logical_map)
     assert torch.equal(
         _commit(live, plan).logical_to_physical_map, live.logical_to_physical_map
@@ -243,7 +299,7 @@ def test_a_live_placement_not_yet_ordered_is_ordered_in_place():
     monitor = _Monitor(load)
     wrapped.start(monitor, live)
     monitor.forward(700)
-    plan = wrapped.plan(monitor, _ctx(live, _Method()))
+    plan = wrapped.plan(monitor, _ctx(live, _Method(large=10**9)))
     new = _commit(live, plan)
     for layer in range(2):
         row = new.physical_to_logical_map[layer].tolist()
@@ -293,7 +349,7 @@ def test_a_swap_style_policy_orders_moved_and_unordered_layers():
     wrapped.start(monitor, live)
     monitor.forward(700)
     assert inner.seen == [{"prefill_tokens": 0, "decode_tokens": 700}]
-    plan = wrapped.plan(monitor, _ctx(live, _Method()))
+    plan = wrapped.plan(monitor, _ctx(live, _Method(large=10**9)))
     # Layer 1 moved no expert, but its live order is not hot-middle yet.
     assert plan.layer_ids == [0, 1]
     live = _commit(live, plan)

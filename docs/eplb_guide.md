@@ -117,8 +117,10 @@ still arriving, and no hot expert is left for last.
 - It orders only where the forwards' mean rows a rank since the last plan
   reach the large-input route of the layer's MoE kernel (asked of the
   MegaMoEV2 instance; on V4.1-Flash EP8 A8W4 from 384 rows a rank, ROCm/aiter
-  #10130), or `slot_order_min_rows`. Elsewhere, or with a kernel that does not
-  answer (any other MoE backend), the policy's order stands.
+  #10130); `slot_order_min_rows` > 0 replaces that threshold. With a kernel
+  that does not answer (any other MoE backend, whatever
+  `slot_order_min_rows` says) or below the threshold, the policy's order
+  stands. Only the layers EPLB places are ordered.
 - A layer whose GPUs keep the same experts keeps its live order, so a load
   change moves no expert within a GPU; a layer not yet ordered is ordered
   once, by local copies only (no P2P).

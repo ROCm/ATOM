@@ -646,6 +646,11 @@ def test_slot_ordered_route_is_the_instances_large_input_route(runtime):
     assert backend.slot_ordered_route(10**6) is True
     assert backend.slot_ordered_route(0) is None
     assert _events(runtime, "route") == [384, 700, LARGE_CAPACITY]
+    # EPLB asks the layer's quant method, which hands it to its backend; a
+    # backend without the query answers None.
+    ask = moe.FusedMoEMethodBase.slot_ordered_route
+    assert ask(SimpleNamespace(fused_experts=backend), 700) is True
+    assert ask(SimpleNamespace(fused_experts=object()), 700) is None
 
 
 def test_decode_m_tile_reads_the_route_the_forward_fixed(runtime, monkeypatch):
