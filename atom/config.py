@@ -4374,6 +4374,11 @@ class Config:
             ),
             # V4 splits the attention tail; CSA2 processes a ragged extend.
             (
+                family == Family.CSA2 and self.enable_tbo,
+                "DeepSeek-V4.1 prefill TBO",
+                "CSA2 mixed extends require a single unsplit step",
+            ),
+            (
                 family not in (Family.V4, Family.CSA2),
                 f"the {family} attention family",
                 "mixed prefill+decode requires DeepSeek-V4 or DeepSeek-V4.1",

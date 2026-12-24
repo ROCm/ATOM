@@ -265,6 +265,13 @@ def test_mixed_refuses_rapidserve_before_model_loading():
     cfg._validate_mixed_prefill_decode()
 
 
+def test_v41_mixed_prefill_rejects_tbo():
+    hf = _FakeHF()
+    hf.model_type = "deepseek_v41"
+    with pytest.raises(ValueError, match="DeepSeek-V4.1 prefill TBO"):
+        _FakeConfig(hf=hf, tbo=True)._validate_mixed_prefill_decode()
+
+
 @pytest.mark.parametrize("tbo,tbo_decode", [(True, False), (False, True), (True, True)])
 def test_validator_allows_only_prefill_tbo_with_mixed(tbo, tbo_decode):
     cfg = _FakeConfig(tbo=tbo, tbo_decode=tbo_decode)
