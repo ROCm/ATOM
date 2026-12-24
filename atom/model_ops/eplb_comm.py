@@ -66,8 +66,8 @@ _CCO_ALLOC_GRANULARITY = 2 << 20
 # in ``atom/model_ops/fused_moe/mori_v2_prepare_finalize.py``).
 _CCO_DEVCOMM_BYTES = 2 << 20
 # Persistent CTA count and per-iteration uint64 block size for the batched
-# direct peer-pointer Triton P2P copy kernel (kept small so background EPLB
-# copies barely contend with concurrent forward / MegaMoE compute kernels).
+# direct peer-pointer Triton P2P copy kernel. The CTA count bounds the copy's
+# CU footprint; decode ITL may still fluctuate while a rebalance copies.
 _CCO_P2P_NUM_PROGRAMS = 16
 _CCO_P2P_BLOCK_ELEMS = 1024
 # Largest RDMA memory region a slab registers. The NICs refuse a single MR
