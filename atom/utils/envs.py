@@ -1128,6 +1128,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # experts' MXFP4 A1, all-gathered in place of the bf16 rows; the experts skip both quants.
     # Every MoE output byte is the same; 0 (default) keeps the replicated front.
     "ATOM_M3_SP_MOE_FRONT": lambda: int(os.getenv("ATOM_M3_SP_MOE_FRONT", "0") or "0"),
+    # gfx1250 TP4: the TP all-reduce + residual add + RMSNorm (and its MXFP8 variant) calls of 129
+    # up to this many rows, replicated or sequence-parallel, run the wide-row launch of an extension
+    # that registers `minimax_m3.gfx1250.wide_ar_rms` (`atom/model_ops/wide_ar_rms.py`) where it
+    # serves them; calls it declines keep aiter's op. 0 (default) leaves every call to aiter.
+    "ATOM_M3_WIDE_AR_MAX_ROWS": lambda: int(
+        os.getenv("ATOM_M3_WIDE_AR_MAX_ROWS", "0") or "0"
+    ),
     # The own-row router of ATOM_M3_SP_MOE_FRONT: "gemm" (default) the tuned router GEMM of the
     # whole prefill's row count on the own rows + topk_gating; "fused" aiter's FlyDSL router GEMM
     # + top-k launch without split-K (only where it reproduces that GEMM's logits; see the PG

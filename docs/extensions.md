@@ -69,6 +69,14 @@ as for aiter. An implementation must handle unsupported shapes by delegating to
 aiter before launching any work. Without a registered, importable module ATOM
 keeps aiter. Errors after dispatch propagate; a second launch is not attempted.
 
+The optional `minimax_m3.gfx1250.wide_ar_rms` module serves the TP all-reduce + RMSNorm calls of 129 to
+`ATOM_M3_WIDE_AR_MAX_ROWS` rows: `fused_ar_rms(x, residual, weight, eps, gemma_norm, mxfp8, sp=False)` returns
+`(out, residual_out)`, or `(E4M3 out, residual_out, E8M0 scale)` with `mxfp8`, or None to decline. `sp=True` is
+passed only for the sequence-parallel helpers' calls; an extension whose `fused_ar_rms` does not take it is
+not asked for them.
+A deferred MoE tail or a residual tap registered for `x` is the module's to take; a declined call leaves both to
+aiter's entry, which ATOM then runs (`atom/model_ops/wide_ar_rms.py`).
+
 ## Keys
 
 The compile cache (`Config.compute_hash`) is keyed on an extension: it adds

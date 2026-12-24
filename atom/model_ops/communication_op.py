@@ -20,6 +20,12 @@ custom op itself still no-ops back to a plain reduce when TBO is inactive or
 
 import torch
 
+# registers its custom ops at import, not inside a traced forward
+from atom.model_ops.wide_ar_rms import (
+    wide_fused_allreduce_rmsnorm_mxfp8_op,
+    wide_fused_allreduce_rmsnorm_op,
+)
+
 
 def _tbo_aware_tp_reduce(tp_size: int) -> bool:
     """True iff a pure-TP all_reduce should route through the TBO-aware custom op.
@@ -67,6 +73,15 @@ def tensor_model_parallel_all_reduce(x: torch.Tensor) -> torch.Tensor:
     return ar(x)
 
 
+def _wide_ar_max_rows() -> int:
+    """ATOM_M3_WIDE_AR_MAX_ROWS: the largest call the wide-row all-reduce + RMSNorm of an
+    extension takes (``atom.model_ops.wide_ar_rms``); 0, the default, leaves every call to
+    aiter."""
+    from atom.utils import envs
+
+    return envs.ATOM_M3_WIDE_AR_MAX_ROWS
+
+
 def tensor_model_parallel_fused_allreduce_rmsnorm(
     x: torch.Tensor,
     residual: torch.Tensor,
@@ -85,6 +100,12 @@ def tensor_model_parallel_fused_allreduce_rmsnorm(
         _register_tbo_ops()
         return torch.ops.aiter.tbo_fused_allreduce_rmsnorm(
             x, residual, weight, eps, gemma_norm
+        )
+    wide_rows = _wide_ar_max_rows()
+    if wide_rows > 0:
+        # the row gate runs inside the op, when the call runs
+        return wide_fused_allreduce_rmsnorm_op(
+            x, residual, weight, eps, gemma_norm, wide_rows
         )
     from aiter.dist.communication_op import (
         tensor_model_parallel_fused_allreduce_rmsnorm as fused,
@@ -139,6 +160,19 @@ def tensor_model_parallel_fused_allreduce_rmsnorm_quant(
         if emit_bf16:
             return out, residual_out, scale, bf16
         return out, residual_out, scale
+    wide_rows = _wide_ar_max_rows()
+    if (
+        wide_rows > 0
+        and isinstance(quant_type, str)
+        and quant_type == "per_1x32"
+        and quant_dtype == torch.float8_e4m3fn
+        and not emit_bf16
+        and not transpose_scale
+    ):
+        # MXFP8; the row gate runs inside the op, when the call runs
+        return wide_fused_allreduce_rmsnorm_mxfp8_op(
+            x, residual, weight, eps, gemma_norm, wide_rows
+        )
     from aiter.dist.communication_op import (
         tensor_model_parallel_fused_allreduce_rmsnorm_quant as fused,
     )
@@ -156,6 +190,49 @@ def tensor_model_parallel_fused_allreduce_rmsnorm_quant(
         gemma_norm=gemma_norm,
         **dtype_kw,
     )
+
+
+def tensor_model_parallel_sp_fused_allreduce_rmsnorm(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    gemma_norm: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """aiter's ``tensor_model_parallel_sp_fused_allreduce_rmsnorm`` (a sequence-parallel residual
+    at prefill sizes, the replicated all-reduce + norm below them), with the wide-row calls
+    through the extension as in ``tensor_model_parallel_fused_allreduce_rmsnorm``."""
+    wide_rows = _wide_ar_max_rows()
+    if wide_rows > 0:
+        return wide_fused_allreduce_rmsnorm_op(
+            x, residual, weight, eps, gemma_norm, wide_rows, True
+        )
+    from aiter.dist.communication_op import (
+        tensor_model_parallel_sp_fused_allreduce_rmsnorm as fused,
+    )
+
+    return fused(x, residual, weight, eps, gemma_norm=gemma_norm)
+
+
+def tensor_model_parallel_sp_fused_allreduce_rmsnorm_mxfp8_quant(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    gemma_norm: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``tensor_model_parallel_sp_fused_allreduce_rmsnorm`` quantized to MXFP8:
+    ``(out, residual_out, scale)``, as aiter's."""
+    wide_rows = _wide_ar_max_rows()
+    if wide_rows > 0:
+        return wide_fused_allreduce_rmsnorm_mxfp8_op(
+            x, residual, weight, eps, gemma_norm, wide_rows, True
+        )
+    from aiter.dist.communication_op import (
+        tensor_model_parallel_sp_fused_allreduce_rmsnorm_mxfp8_quant as fused,
+    )
+
+    return fused(x, residual, weight, eps, gemma_norm=gemma_norm)
 
 
 def tensor_model_parallel_all_reduce_add(

@@ -23,6 +23,8 @@ The names the hooks ask for:
   post-attention launch, wrapper and kernel (``dense_mf``);
 * ``minimax_m3.gfx1250.moe_tail_ar`` / ``minimax_m3.gfx1250.kernels.moe_tail_ar``:
   the MoE tail launch, wrapper and kernel (``MiniMaxM3MoE``);
+* ``minimax_m3.gfx1250.wide_ar_rms``: the wide-row all-reduce + RMSNorm (+ MXFP8) of 129 to
+  ``ATOM_M3_WIDE_AR_MAX_ROWS`` rows (``wide_ar_rms``);
 * ``minimax_m3.gfx1250.moe_router``: the fused router GEMM + top-k, a module with
   aiter's ``flydsl_moe_router_topk`` (``moe``, ATOM_M3_EXT_ROUTER);
 * ``dspark_draft.pre`` / ``dspark_draft.post`` / ``dspark_draft.pa``: the DSpark draft
