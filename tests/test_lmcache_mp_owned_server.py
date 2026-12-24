@@ -1,0 +1,198 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+"""`lmcache.mp.owned_server`: an LMCache MP server that lives exactly as long
+as the engine's front process (CPU only; a fake `lmcache` stands in)."""
+
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import textwrap
+import time
+
+import pytest
+
+from atom.kv_transfer.offload.mp.owned_server import (
+    OWNED_SERVER_KEY,
+    start_owned_server,
+)
+
+_FAKE = textwrap.dedent(
+    """
+    import socket, sys, time
+    args = sys.argv[1:]
+    assert args[0] == "server", args
+    host = args[args.index("--host") + 1]; port = int(args[args.index("--port") + 1])
+    if "--fail" in args:
+        sys.exit(3)
+    if "--slow" in args:
+        time.sleep(1.5)
+    s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind((host, port)); s.listen(8)
+    print("ARGS", " ".join(args), flush=True)
+    while True:
+        c, _ = s.accept(); c.close()
+    """
+)
+
+
+def _free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+@pytest.fixture
+def fake_bin(tmp_path):
+    script = tmp_path / "fake_lmcache.py"
+    script.write_text(_FAKE)
+    return f"{sys.executable} {script}"
+
+
+def _cfg(fake_bin, port, value, **extra):
+    return {
+        "kv_connector": "lmcache_mp",
+        "kv_role": "offload",
+        "kv_connector_extra_config": {
+            "lmcache.mp.host": "tcp://127.0.0.1",
+            "lmcache.mp.port": port,
+            "lmcache.mp.owned_server_bin": fake_bin,
+            "lmcache.mp.owned_server_timeout": 20,
+            OWNED_SERVER_KEY: value,
+            **extra,
+        },
+    }
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    # a zombie still answers kill(0): read its state
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().split(")")[-1].split()[0] != "Z"
+    except FileNotFoundError:
+        return False
+
+
+def _wait_dead(pid, timeout=10.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if not _alive(pid):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def test_unset_or_false_starts_nothing(fake_bin):
+    assert start_owned_server(None) is None
+    assert start_owned_server("") is None
+    assert start_owned_server({"kv_connector": "lmcache_mp", "kv_role": "offload"}) is None
+    assert start_owned_server(_cfg(fake_bin, _free_port(), False)) is None
+    assert start_owned_server({"kv_connector": "moriio", "kv_role": "kv_producer"}) is None
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+@pytest.mark.parametrize("multi", [False, True])
+def test_starts_listens_and_stops(fake_bin, tmp_path, as_json, multi):
+    port = _free_port()
+    log = tmp_path / "srv.log"
+    cfg = _cfg(fake_bin, port, ["--chunk-size", "256", "--slow"],
+               **{"lmcache.mp.owned_server_log": str(log)})
+    if multi:
+        cfg = {"kv_connector": "multi",
+               "connectors": [{"kv_connector": "moriio", "kv_role": "kv_producer"}, cfg]}
+    server = start_owned_server(json.dumps(cfg) if as_json else cfg)
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=2):
+            pass
+        assert _alive(server.pid)
+    finally:
+        server.stop()
+    assert _wait_dead(server.pid)
+    server.stop()  # idempotent
+    assert f"--host 127.0.0.1 --port {port} --chunk-size 256" in log.read_text()
+
+
+def test_string_args_are_shell_split(fake_bin, tmp_path):
+    port = _free_port()
+    log = tmp_path / "srv.log"
+    server = start_owned_server(_cfg(fake_bin, port, "--l1-size-gb 64 --eviction-policy LRU",
+                                     **{"lmcache.mp.owned_server_log": str(log)}))
+    server.stop()
+    assert "--l1-size-gb 64 --eviction-policy LRU" in log.read_text()
+
+
+def test_a_listener_already_on_the_port_is_refused(fake_bin):
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        s.listen(1)
+        port = s.getsockname()[1]
+        with pytest.raises(RuntimeError, match="already has a listener"):
+            start_owned_server(_cfg(fake_bin, port, True))
+
+
+def test_a_server_that_exits_early_fails_the_start(fake_bin):
+    with pytest.raises(RuntimeError, match="exited with rc 3"):
+        start_owned_server(_cfg(fake_bin, _free_port(), ["--fail"]))
+
+
+@pytest.mark.parametrize(
+    "value,extra,match",
+    [
+        (["--port", "1"], {}, "--host/--port"),
+        (True, {"lmcache.mp.host": "tcp://10.0.0.1"}, "loopback"),
+        (True, {"lmcache.mp.server_urls": "tcp://127.0.0.1:1"}, "server_urls"),
+        (7, {}, "must be true"),
+    ],
+)
+def test_bad_configs_are_refused(fake_bin, value, extra, match):
+    with pytest.raises((ValueError, TypeError), match=match):
+        start_owned_server(_cfg(fake_bin, _free_port(), value, **extra))
+
+
+def test_the_server_dies_with_a_killed_engine(fake_bin, tmp_path):
+    """SIGKILL of the engine's front process (no atexit, no unregister) takes
+    the server with it: nothing is left holding the dead engine's pool."""
+    port = _free_port()
+    pidfile = tmp_path / "pid"
+    child = textwrap.dedent(
+        f"""
+        import json, sys, time
+        from atom.kv_transfer.offload.mp.owned_server import start_owned_server
+        s = start_owned_server(json.loads(sys.argv[1]))
+        open({str(pidfile)!r}, "w").write(str(s.pid))
+        time.sleep(600)
+        """
+    )
+    engine = subprocess.Popen(
+        [sys.executable, "-c", child, json.dumps(_cfg(fake_bin, port, True))],
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+    )
+    try:
+        end = time.monotonic() + 30
+        while not (pidfile.exists() and pidfile.read_text()):
+            assert engine.poll() is None and time.monotonic() < end
+            time.sleep(0.1)
+        server_pid = int(pidfile.read_text())
+        assert _alive(server_pid)
+        engine.send_signal(signal.SIGKILL)
+        engine.wait()
+        assert _wait_dead(server_pid), "owned server outlived its killed engine"
+        # the port is free again: the next engine can own a fresh server
+        end = time.monotonic() + 10
+        while time.monotonic() < end:
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=0.5).close()
+                time.sleep(0.1)
+            except OSError:
+                break
+        else:
+            pytest.fail("port still listening after the engine died")
+    finally:
+        if engine.poll() is None:
+            engine.kill()
