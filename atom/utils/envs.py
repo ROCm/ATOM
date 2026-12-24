@@ -2070,6 +2070,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_GREEDY_VERIFY_ROW_IDS": lambda: (
         os.getenv("ATOM_GREEDY_VERIFY_ROW_IDS", "0").lower() in ("1", "true")
     ),
+    # The logits one vector of a vocab shard's argmax launch takes
+    # (`lm_head_argmax`: a TP rank's LM head picks, a verify head's and a greedy
+    # draft's, and a DP-sharded head's `argmax` mode, which logs no start line),
+    # rounded up to a power of two. 0 (default): the whole row, up to 131072.
+    # The same ids: ties go to the lowest id within a tile and across them.
+    # Ids checked at 4096, 8192 and 16384 on a 50016-wide shard; timed at 8192.
+    "ATOM_LM_HEAD_ARGMAX_TILE": lambda: _nonnegative_int_env(
+        "ATOM_LM_HEAD_ARGMAX_TILE", 0
+    ),
+    # The TP ranks' gathered bests of an LM head pick to token ids in one launch
+    # that writes the caller's int32 ids (`dp_head_picks.source_winner`), instead
+    # of an argmax, a gather and a converting copy. With an ATOM_LM_HEAD_ARGMAX_TILE
+    # below the shard's width a row's tiles are then reduced side by side, a
+    # workgroup each, and the winner is taken over ranks and tiles at once.
+    # Default off for A/B.
+    "ATOM_LM_HEAD_ONE_LAUNCH_WINNER": lambda: _flag_env(
+        "ATOM_LM_HEAD_ONE_LAUNCH_WINNER"
+    ),
     # With ATOM_DP_LM_HEAD_PICKS, on a step whose every DP rank verifies all
     # greedy (a DP-AND voted in the step's DP sync, one more int a rank), each
     # rank reduces its vocab shard to each row's (max, id) and the group

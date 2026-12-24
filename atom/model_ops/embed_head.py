@@ -2,6 +2,8 @@
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2024-2025 ATOM Project Contributors
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
@@ -14,13 +16,22 @@ from torch import nn
 
 from atom.distributed.ulysses_sp import sp_gather_rows, sp_is_enabled
 from atom.model_ops import dp_head_picks, lm_head_stream
-from atom.model_ops.lm_head_argmax import lm_head_argmax_pack, lm_head_draw_pack
+from atom.model_ops.lm_head_argmax import (
+    argmax_tile,
+    lm_head_argmax_pack,
+    lm_head_draw_pack,
+    lm_head_tile_bests,
+    lm_head_tile_draws,
+    lm_head_winner_ids,
+)
 from atom.model_ops.utils import atom_parameter
 from atom.plugin import is_plugin_mode
 from atom.utils import envs
 from atom.utils.decorators import mark_trace
 from atom.utils.forward_context import ForwardContext, get_forward_context
 from atom.utils.tbo.ubatching import mark_dp_sync_point
+
+logger = logging.getLogger("atom")
 
 
 @triton.jit
@@ -266,6 +277,8 @@ class ParallelLMHead(VocabParallelEmbedding):
     # may take its argmax ids instead (``verify_head``); a head whose logits
     # are not (more than this projection) says False
     logits_are_head = True
+    # the TP ranks' gathered bests to ids in one launch (`argmax_of_logits`)
+    one_launch_winner = False
 
     def __init__(
         self,
@@ -286,6 +299,30 @@ class ParallelLMHead(VocabParallelEmbedding):
         self.dp_shards_vocab = not is_plugin_mode() and dp_shards_vocab(
             self.tp_size, self.num_embeddings
         )
+        if self.tp_size > 1:
+            self._arm_tp_picks()
+
+    def _arm_tp_picks(self) -> None:
+        """The switches of the TP picks (`argmax_of_logits`), each logged where
+        it is on."""
+        self.one_launch_winner = envs.ATOM_LM_HEAD_ONE_LAUNCH_WINNER
+        columns = self.num_embeddings_per_partition
+        if envs.ATOM_LM_HEAD_ARGMAX_TILE:
+            tile = argmax_tile(columns)
+            logger.info(
+                "ATOM_LM_HEAD_ARGMAX_TILE armed: a row's %d logits in %d tile(s) "
+                "of %d, %s",
+                columns,
+                triton.cdiv(columns, tile),
+                tile,
+                "side by side" if self.one_launch_winner else "one after another",
+            )
+        if self.one_launch_winner:
+            logger.info(
+                "ATOM_LM_HEAD_ONE_LAUNCH_WINNER armed: the bests of %d ranks to "
+                "token ids in one launch",
+                self.tp_size,
+            )
 
     def forward(self, x: torch.Tensor):
         if not is_plugin_mode():
@@ -373,6 +410,8 @@ class ParallelLMHead(VocabParallelEmbedding):
         vocab shard's, the TP path's) -> ``out``; ``draw``
         (``verify_ids.HeadDraw``): its drawing rows' draws instead, the same on
         every rank."""
+        if self.one_launch_winner:
+            return self._ranks_winner(logits, out, draw)
         if draw is not None:
             packed = lm_head_draw_pack(
                 logits, self.vocab_start_idx, draw, self.num_embeddings
@@ -402,6 +441,21 @@ class ParallelLMHead(VocabParallelEmbedding):
         gathered = gathered.view(self.tp_size, -1, 2)
         winner = gathered[:, :, 0].argmax(dim=0)  # [N] winning rank (ties -> lowest)
         return gathered[:, :, 1].gather(0, winner.unsqueeze(0)).squeeze(0)
+
+    def _ranks_winner(self, logits: torch.Tensor, out: torch.Tensor, draw):
+        """``argmax_of_logits`` with one launch after the all-gather, which picks
+        each row over every rank's tiles and writes ``out``: the same ids."""
+        if draw is None:
+            bests = lm_head_tile_bests(logits, self.vocab_start_idx)
+        else:
+            bests = lm_head_tile_draws(
+                logits, self.vocab_start_idx, draw, self.num_embeddings
+            )
+        use_custom = envs.ATOM_USE_CUSTOM_ALL_GATHER
+        gathered = get_tp_group().all_gather(bests, dim=0, use_custom=use_custom)
+        ids = out if out.is_contiguous() else empty_token_ids(logits)
+        lm_head_winner_ids(gathered, ids)
+        return out if ids is out else out.copy_(ids)
 
     def gather_logits(self, logits: torch.Tensor) -> torch.Tensor:
         """The full logits from this rank's [N, vocab/tp] (``forward``'s TP
