@@ -1245,8 +1245,11 @@ mod pairs {
         assert_eq!(decode.prompt_token_ids, [7, 8, 9]);
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "current_thread")]
     async fn a_relay_prefill_failure_sends_no_decode_and_ends_as_over_http() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let metrics = recorder.handle();
+        let _guard = metrics::set_default_local_recorder(&recorder);
         // Every call ends before P's Complete: the HTTP router's 502, after every retry.
         let (p, p_url) = instance(Vec::new(), false, prefill_info(2, None)).await;
         let (d, d_url) = instance(Vec::new(), false, None).await;
@@ -1259,6 +1262,16 @@ mod pairs {
         );
         assert_eq!(sent, (RetryConfig::default().max_retries as usize, 0));
         assert_eq!((pw.load(), dw.load()), (0, 0));
+        // Each prefill attempt is a recorded dispatch; the decode leg never went out.
+        let rendered = metrics.render();
+        assert!(
+            rendered.contains(r#"mesh_selected_dp_rank_total{pool="prefill","#),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains(r#"mesh_selected_dp_rank_total{pool="decode","#),
+            "a decode dispatch was recorded for a leg never sent:\n{rendered}"
+        );
     }
 
     #[tokio::test]
