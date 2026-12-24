@@ -634,15 +634,12 @@ class QuantizationConfig:
     ):
         model_type = hf_config.model_type
         weights_mapper = weights_mapper or {}
-        if self.routed_expert_spec is not None:
-            routed_expert_pattern = getattr(
-                model_class, "routed_expert_quant_pattern", None
-            )
-            if routed_expert_pattern is None:
-                raise ValueError(
-                    "checkpoint declares routed-expert quantization but the "
-                    "model does not declare routed_expert_quant_pattern"
-                )
+        # A model that declares no routed-expert pattern keeps the global spec
+        # for its experts, as before the checkpoint's MoE spec was parsed.
+        routed_expert_pattern = getattr(
+            model_class, "routed_expert_quant_pattern", None
+        )
+        if self.routed_expert_spec is not None and routed_expert_pattern is not None:
             self.layer_pattern_specs.append(
                 (routed_expert_pattern, self.routed_expert_spec)
             )

@@ -839,14 +839,9 @@ class GenericParser(QuantConfigParser):
         layer_pattern_specs: list[tuple[str, LayerQuantConfig]] = []
         routed_expert_spec = None
         moe_quant_algo = str(hf_quant_config.get("moe_quant_algo", "")).upper()
-        if moe_quant_algo == "NVFP4":
-            moe_quant_format = str(hf_quant_config.get("moe_quant_format", "")).lower()
-            if moe_quant_format != "nvfp4-pack-quantized":
-                raise ValueError(
-                    "Generic MXFP8/NVFP4 checkpoints require "
-                    "moe_quant_format='nvfp4-pack-quantized', got "
-                    f"{moe_quant_format!r}."
-                )
+        moe_quant_format = str(hf_quant_config.get("moe_quant_format", "")).lower()
+        # Any other MoE format keeps the global spec for the experts.
+        if moe_quant_algo == "NVFP4" and moe_quant_format == "nvfp4-pack-quantized":
             routed_expert_spec = _build_modelopt_layer_spec("NVFP4", hf_quant_config)
 
         return ParsedQuantConfig(
