@@ -125,6 +125,16 @@ async fn server_info(State(state): State<Arc<AppState>>) -> Response {
     }
 }
 
+/// The OpenAI server's `/kv_event_sources` (`--kv-events` on the router that
+/// registers this worker): ATOM standalone only. Not the router's own
+/// `/kv_events/sources`, the sources it follows.
+async fn worker_kv_event_sources(State(state): State<Arc<AppState>>) -> Response {
+    match &state.context.atom_bridge_runtime {
+        Some(runtime) => atom_bridge::kv_event_sources(runtime).await,
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
 async fn v1_models(State(state): State<Arc<AppState>>, req: Request) -> Response {
     state.router.get_models(req).await
 }
@@ -438,7 +448,8 @@ pub fn build_app(
         .route("/get_model_info", get(get_model_info))
         .route("/get_server_info", get(get_server_info))
         .route("/kv_transfer_info", get(kv_transfer_info))
-        .route("/server_info", get(server_info));
+        .route("/server_info", get(server_info))
+        .route("/kv_event_sources", get(worker_kv_event_sources));
 
     // Build admin routes with control plane auth if configured, otherwise use simple API key auth
     let admin_routes = Router::new()

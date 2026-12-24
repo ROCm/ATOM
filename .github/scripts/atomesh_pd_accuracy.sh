@@ -5,6 +5,12 @@
 # its requests. The servers keep running after this script returns.
 #
 # Usage: atomesh_pd_accuracy.sh MODEL_PATH [SERVER_ARGS...]
+#
+# PD_LEGS=rust serves both legs with ATOM standalone's Rust frontend
+# (USE_ATOMESH_ENTRYPOINTS=1) instead of the OpenAI server.
+# PD_TRANSFER=chunked turns on chunked transfer on the prefill, with either
+# frontend. Without it the pair takes the relay its prefill offers: early
+# handoff from the OpenAI server, the legacy relay from the Rust frontend.
 set -euo pipefail
 
 MODEL_PATH="$1"
@@ -20,6 +26,16 @@ DECODE_PORT=8020
 HANDSHAKE_PORT=6301
 MESH_BINARY="${ATOMESH_BINARY:-atom/mesh/target/release/atomesh}"
 WAIT_SECONDS="${WAIT_SECONDS:-2700}"
+PD_LEGS="${PD_LEGS:-openai}"
+PD_TRANSFER="${PD_TRANSFER:-default}"
+case "${PD_LEGS}" in
+  openai | rust) ;;
+  *) echo "PD_LEGS must be openai or rust, not '${PD_LEGS}'" >&2; exit 2 ;;
+esac
+case "${PD_TRANSFER}" in
+  default | chunked) ;;
+  *) echo "PD_TRANSFER must be default or chunked, not '${PD_TRANSFER}'" >&2; exit 2 ;;
+esac
 HOST_IP="${ATOM_HOST_IP:-$(hostname -I | awk '{print $1}')}"
 CACHE_ROOT="$(mktemp -d -t atomesh-pd-accuracy.XXXXXX)"
 
@@ -29,13 +45,24 @@ CACHE_ROOT="$(mktemp -d -t atomesh-pd-accuracy.XXXXXX)"
 start_server() {
   local role="$1" gpus="$2" port="$3" handshake_port="$4" log="$5"
   local cache="${CACHE_ROOT}/${role}"
+  local rust_frontend=0 connector="" own_args=()
+  if [[ "${PD_LEGS}" == rust ]]; then
+    rust_frontend=1
+    # A Rust-frontend server has the mesh's Prometheus exporter, on the
+    # router's default port: the three share one network namespace, so each
+    # server gets a port of its own.
+    own_args=(--prometheus-port "$((port + 21000))")
+  fi
+  if [[ "${PD_TRANSFER}" == chunked && "${role}" == kv_producer ]]; then
+    connector=",\"enable_chunked_transfer\":true"
+  fi
   mkdir -p "${cache}/home" "${cache}/torchinductor"
   HOME="${cache}/home" TORCHINDUCTOR_CACHE_DIR="${cache}/torchinductor" \
     HIP_VISIBLE_DEVICES="${gpus}" ATOM_HOST_IP="${HOST_IP}" \
-    USE_ATOMESH_ENTRYPOINTS=0 MC_DISABLE_HIP=1 PYTHONUNBUFFERED=1 \
+    USE_ATOMESH_ENTRYPOINTS="${rust_frontend}" MC_DISABLE_HIP=1 PYTHONUNBUFFERED=1 \
     python3 -m atom.entrypoints.openai_server --model "${MODEL_PATH}" \
-    --server-port "${port}" "${SERVER_ARGS[@]}" \
-    --kv-transfer-config "{\"kv_role\":\"${role}\",\"kv_connector\":\"mooncake\",\"proxy_ip\":\"${HOST_IP}\",\"handshake_port\":${handshake_port},\"protocol\":\"tcp\"}" \
+    --server-port "${port}" "${SERVER_ARGS[@]}" "${own_args[@]}" \
+    --kv-transfer-config "{\"kv_role\":\"${role}\",\"kv_connector\":\"mooncake\",\"proxy_ip\":\"${HOST_IP}\",\"handshake_port\":${handshake_port},\"protocol\":\"tcp\"${connector}}" \
     > "${log}" 2>&1 &
 }
 
@@ -57,7 +84,7 @@ wait_http() {
   done
 }
 
-echo "1P1D: prefill on GPU ${PREFILL_GPUS}, decode on GPU ${DECODE_GPUS}, router on port ${ROUTER_PORT}"
+echo "1P1D: prefill on GPU ${PREFILL_GPUS}, decode on GPU ${DECODE_GPUS}, router on port ${ROUTER_PORT}; legs ${PD_LEGS}, transfer ${PD_TRANSFER}"
 start_server kv_producer "${PREFILL_GPUS}" "${PREFILL_PORT}" "${HANDSHAKE_PORT}" "${PREFILL_LOG}"
 prefill_pid=$!
 # Every prefill rank takes a handshake port of its own, from HANDSHAKE_PORT up.

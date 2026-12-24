@@ -165,9 +165,10 @@ mesh's gRPC routing already runs.
 * `/v1/models`, `/get_model_info`, `/get_server_info`; `/health_generate`
   reports `CoreManager.is_healthy()`.
 * Sampling: `temperature`, `top_p`, `top_k`, `max_tokens`, `stop`,
-  `ignore_eos`, `n` (not streamed; greedy sampling collapses it to 1, as on
-  the OpenAI server). Penalties and `min_p` are ignored, as the OpenAI
-  server ignores them.
+  `ignore_eos`, `n` (greedy sampling collapses it to 1, as on the OpenAI
+  server, streamed or not; an `n` still above 1 after that is not
+  streamed). Penalties and `min_p` are ignored, as the OpenAI server
+  ignores them.
 * `data_parallel_rank` in the body, `--default-chat-template-kwargs` under a
   request's `chat_template_kwargs`.
 * A P/D leg behind the Atomesh router (`--pd-disaggregation --backend atom`),
@@ -188,13 +189,16 @@ mesh's gRPC routing already runs.
   `return_token_ids` its `prompt_token_ids`, unless it was sent them as
   `prompt_token_ids_b64` (the router forwards that field to the decode
   itself; the OpenAI server's `echo_ids`); `/kv_transfer_info` and
-  `/server_info` answer the router's registration and dp-aware discovery.
+  `/server_info` answer the router's registration and dp-aware discovery,
+  and `/kv_event_sources` its `--kv-events` (`CoreManager.kv_event_sources`,
+  as the OpenAI server answers it).
   A P/D leg with `n > 1` (sampled; greedy collapses it to 1) is refused: each
   sibling would hold a transfer of its own and the response names one
   handoff (the OpenAI server answers it with one, leaving the others' KV
   waiting). A prefill leg is served without streaming (the router never streams one),
   and `/generate` takes no P/D request: its response, a list, has no place
-  for the handoff.
+  for the handoff. What the router reads of an OpenAI-server worker and
+  does not get here is under [Behind the Atomesh router](#behind-the-atomesh-router).
 * DP session affinity: with `ATOM_DP_SESSION_AFFINITY`, the session and its
   parent come from the headers the OpenAI server reads
   (`x-dynamo-session-id` / `x-session-id` / `x-correlation-id`,
@@ -221,12 +225,52 @@ P/D over `/generate` (`kv_transfer_params`, or its bootstrap fields), a chat who
 tool calls the OpenAI server would hold to their schemas (Kimi-K3's
 tool-call grammar, with `ATOM_TOOL_CALL_GRAMMAR` and the structured-output
 backend; unconstrained, K3 can copy an empty call out of its history),
-streaming with `n > 1`, logprobs,
+streaming with a sampled `n > 1` (`TokenBridge` refuses it on the `n` left
+once greedy sampling has collapsed it, so a streamed decode leg runs what
+its unstreamed prefill ran), `return_token_ids` with `stream: true` (as the
+OpenAI server: the ids go in the response body, which a stream lacks),
+logprobs,
 `stop_token_ids`, structured output (`response_format` `json_object` /
 `json_schema`, `regex`, `ebnf`, `json_schema`), `return_hidden_states`, and
 an empty prompt. The structured-output refusal sits in the router, not the
 bridge: the shared prepare step drops those fields before a payload exists,
 so passing them through would answer unconstrained without saying so.
+
+### Behind the Atomesh router
+
+A P/D leg is served as the OpenAI server serves it, but the router reads
+more of an ATOM worker than its handoff, and a prefill here has one relay
+less:
+
+| The router reads | For | Here |
+|---|---|---|
+| `GET /kv_transfer_info`, `GET /server_info` | registration, `--dp-aware` | served |
+| `GET /kv_event_sources` | `--kv-events`: each DP rank's event stream, its Store and shared pool | served |
+| `GET /metrics`, `atom:scheduler_requests` | the load `power_of_two` samples for `--backend atom` | not served: `/metrics` is the mesh's own series (P1), so no load is read and the policy goes by the router's in-flight counts alone |
+| `POST /v1/pd/late_kv/chat/completions` | `--atom-pd-concurrent` | 404: the router warns once and takes the serial relay, as for a decode with `ATOM_PD_LATE_KV` off |
+| `early_handoff` in `/kv_transfer_info` | early handoff, the OpenAI server's default relay (`ATOM_PD_EARLY_HANDOFF`) | not offered, so the router never asks: every pair takes the legacy relay, where the decode is sent once the prefill has answered, unless the prefill's connector sets `enable_chunked_transfer` |
+
+* **No early handoff.** Against the OpenAI server's default, a Rust prefill
+  leg starts behind on time to first token: on OpenAI-server legs #3773
+  measured the legacy relay about 10 % above early handoff in mean TTFT and
+  16 % at p50 (1P1D at 256 concurrent, one run per arm; p99 went the other
+  way). Set `enable_chunked_transfer` on the prefill's connector to have the
+  decode sent beside the prefill. Answering early, as the gRPC Session does
+  (#4270), is not built.
+* **A decode renders the prompt it does not run.** A decode leg handed its
+  prefill's ids submits those, but only after it has rendered and tokenized
+  the chat itself; the OpenAI server skips both. With the default
+  (HuggingFace) tokenizer that is time between the prefill's answer and the
+  decode's submit that grows with the prompt, so start both legs with
+  `--fastokens-models` where prompts are long. The skip is P4.
+* **Mixing the two frontends in one pair.** On the relay the decode runs the
+  ids its prefill hands back, whichever frontend rendered them (an
+  OpenAI-server prefill's early answer carries them too). Under chunked
+  transfer the router sends the decode before the prefill has answered, so
+  each leg tokenizes its own copy of the request unless the client sent the
+  ids: a pair on two frontends then agrees only for a model whose render
+  here is checked token for token against the OpenAI server's (below), and
+  a Jinja-rendered model's is not.
 
 Checked: GSM8K (3-shot, `local-completions`) on Qwen3-30B-A3B, TP 1, against
 the Python standalone service on the same build: 0.6876 / 0.8901
@@ -251,18 +295,19 @@ submit, the finish-reason mapping); `py_bridge.rs` (the prompt hash chain is
 Python's; over a fake `TokenBridge`, a request whose client left in the queue
 or during the submit); `atom_bridge/mod.rs` (through the router, its
 dispatcher and sink over the same fake bridge: a decode's reply read after
-the opener its sent ids end on, what a prefill's response names,
-`/server_info`); `reasoning/kimi_k3.rs` (the K3 channels);
+the opener its sent ids end on, what a prefill's response names, a streamed
+`n > 1` refused only where sampling leaves it, the hash chain a prompt is
+submitted with, `/server_info`, `/kv_event_sources`); `reasoning/kimi_k3.rs` (the K3 channels);
 `render/chat_aggregator.rs` (`split_reasoning`); the rest end to end on a GPU.
 
 ### Not yet
 
 | Phase | Work |
 |---|---|
-| P1 | `/health` and `/metrics` with the engine's state and series (`get_metrics_statistics`, same metric names); `/start_profile`, `/stop_profile`, `/debug/mtp_stats`, `/debug/cache_stats` through the bridge; wait for the tokenizer before reporting ready; `ttft_s` / `tpot_s` / `latency_s` in a completion's `usage` (its render is the generate one, re-wrapped); ATOM's reasoning controls as `_chat_completions` resolves them (`thinking`, `reasoning_effort`) |
+| P1 | `/health` and `/metrics` with the engine's state and series (`get_metrics_statistics`, same metric names; the Atomesh router reads a worker's load there, `atom:scheduler_requests`); `/start_profile`, `/stop_profile`, `/debug/mtp_stats`, `/debug/cache_stats` through the bridge; wait for the tokenizer before reporting ready; `ttft_s` / `tpot_s` / `latency_s` in a completion's `usage` (its render is the generate one, re-wrapped); ATOM's reasoning controls as `_chat_completions` resolves them (`thinking`, `reasoning_effort`) |
 | P2 | logprobs and streaming `n > 1` (the streamed chat render writes one choice); structured output (`json_schema` to `SamplingParams`), and with it Kimi-K3's tool-call grammar (`configure_tool_call_grammar` -> `SamplingParams.structured_tool_format`), refused until then; OpenAI error bodies as the OpenAI server writes them |
 | P3 | `/v1/messages` (Anthropic), `/v1/responses` checked against the OpenAI server, FIM and prefix completion |
-| P4 | multimodal (images to `preprocess_fanout(multimodal_data=...)`), and its P/D handoff (`cache_seed`, `mrope_position_delta`); a decode that skips its render where it is handed its prefill's ids |
+| P4 | multimodal (images to `preprocess_fanout(multimodal_data=...)`), and its P/D handoff (`cache_seed`, `mrope_position_delta`); a decode that skips its render where it is handed its prefill's ids; a prefill's early handoff, answered when its scheduler takes the request as the gRPC Session answers it (#4270); the decode's late-KV route (`/v1/pd/late_kv/chat/completions`) |
 
 Each model served this way is checked against the OpenAI server: the prompt
 tokens (`atom/mesh/scripts/atom_token_parity.py`, #3596), the SSE and JSON of
@@ -274,7 +319,7 @@ every endpoint, GSM8K, and a concurrency sweep.
   (`routers/prepare`, `reasoning_parser`, `tool_parser`), not ATOM's Python
   ones; a model whose template or parser differs between the two can render
   or parse differently.
-* Streaming with `n > 1` is refused; the Python service streamed it.
+* Streaming with a sampled `n > 1` is refused; the Python service streamed it.
 * P/D legs are served as the OpenAI server serves them; the Python service
   served them as plain requests.
 * With `ATOM_TOOL_CALL_GRAMMAR`, a Kimi-K3 chat with tools is refused (P2):

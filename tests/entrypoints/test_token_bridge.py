@@ -141,6 +141,43 @@ def test_rust_reads_a_prompts_opener_among_every_dialects_markers():
     }
 
 
+@pytest.mark.parametrize("switch, block_size", [("1", 16), ("0", 0)])
+def test_rust_hashes_prompts_only_with_the_frontend_hash_switch(
+    monkeypatch, switch, block_size
+):
+    """`__init__` names Rust the block size it hashes each prompt's chain in
+    (`prompt_hash_block_size`, which `BridgeDispatcher` reads at launch): the
+    IO processor's with ATOM_FRONTEND_PREFIX_HASH, and 0, no chain, without
+    it, where preprocessing hashes the prompt itself."""
+    monkeypatch.setenv("ATOM_FRONTEND_PREFIX_HASH", switch)
+    chat_format = types.SimpleNamespace(
+        checks_tool_call_grammar=False, tool_parser_cls=None, encoder=None
+    )
+    monkeypatch.setattr(token_bridge, "ChatFormat", lambda *args: chat_format)
+    monkeypatch.setattr(token_bridge, "deployment_metadata", lambda *args: {})
+    engine = _Engine()
+    engine.io_processor.prefix_hash_block_size = 16
+    bridge = TokenBridge(engine, _Sink(), tokenizer=None, model="m")
+    assert bridge.prompt_hash_block_size == block_size
+    # The chain Rust then submits is keyed by that size.
+    ids = array.array("i", range(40))
+    hashes = bytes(range(16)) if block_size else None
+    assert bridge.submit_batch([(7, ids.tobytes(), {}, hashes)]) == [1]
+    if block_size:
+        assert engine.prompt.block_hashes == PrefixBlockHashes(16, -1, 40, hashes)
+    else:
+        assert engine.prompt == ids
+
+
+def test_the_router_reads_the_kv_event_sources_core_manager_reports():
+    """`/kv_event_sources`, as the OpenAI server answers it: the router's
+    `--kv-events` follows each DP rank at the source it names."""
+    bridge = _bridge()
+    sources = {"0": {"endpoint": "tcp://*:5557", "topic": "kv", "block_size": 16}}
+    bridge.engine.core_mgr.kv_event_sources = sources
+    assert json.loads(bridge.kv_event_sources()) == sources
+
+
 # ── admission ─────────────────────────────────────────────────────────────
 
 
@@ -170,6 +207,24 @@ def test_greedy_sampling_collapses_n_and_the_channel_follows_the_flag():
     assert bridge._sampling_params({}).required_channel is None
     held = bridge._sampling_params({"tool_choice_required": True})
     assert held.required_channel == "CHANNEL"
+
+
+def test_a_streamed_request_is_refused_only_with_the_siblings_sampling_leaves():
+    """The streamed render writes one choice, so a streamed request left more
+    than one sequence is refused; but on the `n` greedy sampling has
+    collapsed, as the OpenAI server collapses it, not on the `n` sent. A
+    decode leg depends on it: its prefill, sent unstreamed, has run the
+    request with `n` collapsed, and waits for the decode to pull its KV."""
+    bridge = _bridge()
+    leg = json.dumps({"do_remote_prefill": True})
+    greedy = {"stream": True, "n": 2, "temperature": 0}
+    assert _submit(bridge, 7, [1, 2], greedy) == 1
+    assert _submit(bridge, 8, [1, 2], greedy | {"kv_transfer_params": leg}) == 1
+    sampled = {"stream": True, "n": 2, "temperature": 0.5}
+    with pytest.raises(ValueError, match="streaming with n > 1"):
+        _submit(bridge, 9, [1, 2], sampled)
+    assert 9 not in bridge._seq_ids and len(bridge.engine.added) == 2
+    assert _submit(bridge, 10, [1, 2], sampled | {"stream": False}) == 2
 
 
 def test_context_fit_shrinks_a_default_and_refuses_an_overflow():

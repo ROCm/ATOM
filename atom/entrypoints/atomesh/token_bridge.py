@@ -85,6 +85,10 @@ PD_SIBLINGS_REFUSAL = (
     "n > 1 on a P/D leg is not served by the Rust frontend: a handoff names one "
     "sequence's KV"
 )
+# Like gRPC's `N_STREAMED`: the streamed render writes one choice.
+STREAMED_SIBLINGS_REFUSAL = (
+    "streaming with n > 1 is not supported by the ATOM Rust frontend yet"
+)
 # Like gRPC's `EARLY_HANDOFF`: /kv_transfer_info does not offer it here.
 EARLY_HANDOFF_REFUSAL = (
     "kv_transfer_params.early_handoff (P/D) is not served by the Rust frontend"
@@ -199,7 +203,7 @@ class TokenBridge:
         # Read by Rust: the tokens per block of the prompt hash chain it hashes
         # for the prefix cache (`submit_batch`'s `block_hashes`); 0, none.
         self.prompt_hash_block_size = (
-            getattr(engine.io_processor, "prefix_hash_block_size", 0)
+            engine.io_processor.prefix_hash_block_size
             if envs.ATOM_FRONTEND_PREFIX_HASH
             else 0
         )
@@ -298,6 +302,11 @@ class TokenBridge:
         return json.dumps(
             kv_transfer_info(self.engine.config, offers_early_handoff=False)
         )
+
+    def kv_event_sources(self) -> str:
+        """``GET /kv_event_sources``, as JSON: where each DP rank publishes
+        its KV events, which the router's ``--kv-events`` follows."""
+        return json.dumps(self.engine.core_mgr.kv_event_sources)
 
     def is_healthy(self) -> bool:
         # As /health: not once the weights are lost for good.
@@ -399,6 +408,11 @@ class TokenBridge:
             # names one handoff: the others' KV would wait for a decode that
             # never comes.
             raise ValueError(PD_SIBLINGS_REFUSAL)
+        if params.get("stream") and sampling.n > 1:
+            # On the `n` greedy sampling has collapsed, not the one sent: a
+            # streamed decode leg with a greedy `n > 1` runs, as its prefill
+            # (which the router sends unstreamed) already has.
+            raise ValueError(STREAMED_SIBLINGS_REFUSAL)
         prompt = token_ids
         if block_hashes is not None:
             # Shipped as it is where it fits the sequence (block size, seed,
@@ -556,5 +570,5 @@ def _handoff(request_output: Any) -> str | None:
     """A finished prefill's handoff for its decode, as JSON; None otherwise."""
     if not request_output.finished:
         return None
-    handoff = getattr(request_output, "kv_transfer_params_output", None)
+    handoff = request_output.kv_transfer_params_output
     return json.dumps(handoff) if handoff else None

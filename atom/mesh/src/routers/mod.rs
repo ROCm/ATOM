@@ -39,6 +39,11 @@ pub mod atom_bridge {
     pub(crate) async fn server_info(runtime: &AtomBridgeRuntime) -> Response {
         match runtime.never {}
     }
+
+    /// The bridge's `/kv_event_sources`: as `kv_transfer_info`.
+    pub(crate) async fn kv_event_sources(runtime: &AtomBridgeRuntime) -> Response {
+        match runtime.never {}
+    }
 }
 pub mod atom_worker;
 pub mod comm;

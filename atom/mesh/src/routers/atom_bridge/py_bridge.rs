@@ -107,6 +107,12 @@ pub(crate) struct BridgeRequest {
     pub top_p: f32,
     pub top_k: i32,
     pub n: i32,
+    /// The response is streamed, which writes one choice: Python refuses a
+    /// streamed request that is left more than one sequence once greedy
+    /// sampling has collapsed its `n` (`TokenBridge._admit`). Not refused
+    /// here, on the `n` as sent: a decode leg's prefill, which the router
+    /// sends unstreamed, has by then run the request with its `n` collapsed.
+    pub stream: bool,
     pub max_tokens: Option<i32>,
     pub stop: Vec<String>,
     pub ignore_eos: bool,
@@ -134,19 +140,10 @@ impl BridgeRequest {
             }
             None => payload.token_ids.clone(),
         };
-        let refused = [
-            // The prompt the engine runs: an empty text sent with its ids is
-            // not an empty prompt.
-            (token_ids.is_empty(), "the prompt is empty"),
-            (
-                payload.stream && payload.sampling.n > 1,
-                "streaming with n > 1 is not supported by the ATOM Rust frontend yet",
-            ),
-        ];
-        let frontend = refused
-            .into_iter()
-            .find_map(|(refuse, why)| refuse.then_some(why));
-        if let Some(reason) = frontend.or_else(|| super::unserved(payload)) {
+        // The prompt the engine runs: an empty text sent with its ids is not
+        // an empty prompt.
+        let empty = token_ids.is_empty().then_some("the prompt is empty");
+        if let Some(reason) = empty.or_else(|| super::unserved(payload)) {
             return Err(reason.to_string());
         }
         let stop = match &payload.stop.stop {
@@ -161,6 +158,7 @@ impl BridgeRequest {
             top_p: payload.sampling.top_p,
             top_k: payload.sampling.top_k,
             n: payload.sampling.n,
+            stream: payload.stream,
             max_tokens: payload.sampling.max_new_tokens,
             stop,
             ignore_eos: payload.sampling.ignore_eos,
@@ -176,6 +174,7 @@ impl BridgeRequest {
         params.set_item("top_p", self.top_p)?;
         params.set_item("top_k", self.top_k)?;
         params.set_item("n", self.n)?;
+        params.set_item("stream", self.stream)?;
         params.set_item("max_tokens", self.max_tokens)?;
         params.set_item("stop", PyList::new(py, &self.stop)?)?;
         params.set_item("ignore_eos", self.ignore_eos)?;

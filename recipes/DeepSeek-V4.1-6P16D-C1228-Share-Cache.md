@@ -229,8 +229,26 @@ validated equivalent. It is not a script supplied by public ATOM main.
 Untested alternative: start every P and D instance with
 `USE_ATOMESH_ENTRYPOINTS=1` (ATOM standalone with the Rust frontend), which
 renders and tokenizes each leg in Rust as ATOM renders it, and send AgentX's
-chats to the router directly. The router command above is unchanged. This
-has no GPU result for this deployment; see `docs/atomesh_rust_frontend.md`.
+chats to the router directly. The router command above is unchanged; the
+P/D command above is not the one to start that way as it stands:
+
+- Drop `--disable-uvicorn-access-log`. It is the OpenAI server's flag, and
+  the Rust frontend's launch exits on it as an unknown argument.
+- Give each instance on a host its own `--prometheus-port`. Every Rust
+  frontend binds one (29000 by default), and a second instance on the host
+  exits when the port is taken.
+- Add `--fastokens-models '*'` to P and D. A decode leg renders and
+  tokenizes the whole chat before it submits the ids its prefill ran, and
+  with the default tokenizer that time grows with the prompt.
+- Expect the legacy relay. A Rust prefill leg does not offer early handoff,
+  the OpenAI server's default, so the decode is sent once the prefill has
+  answered; chunked transfer (`"enable_chunked_transfer": true` in P's
+  Mooncake connector config) sends it beside the prefill, and is not part of
+  this recipe's measured runtime.
+
+This has no GPU result for this deployment, and the Rust frontend has no
+P/D performance figure yet: whether it gains or loses here is not known.
+See "Behind the Atomesh router" in `docs/atomesh_rust_frontend.md`.
 
 ## AgentX command
 
