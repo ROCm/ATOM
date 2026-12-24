@@ -430,15 +430,16 @@ def _mamba2_layer_cache(
 ) -> Any:
     """Per-layer mamba cache view on the hybrid req→token pool.
 
-    0.5.x exposed ``HybridReqToTokenPool.mamba2_layer_cache(model_layer_id)``.
-    1.0.0 keeps ``mamba2_layer_cache`` on ``MambaPool`` only, and that helper
-    indexes the dense mamba axis (``mamba_map[layer_id]``), not the model
-    layer id. Wait for HiCache before either path returns state.
+    0.5.x: ``HybridReqToTokenPool.mamba2_layer_cache(model_layer_id)`` — the
+    HiCache wait lived in ``mamba2_layer_index``, so a caller that only hits
+    this helper must wait here too. 1.0.0: the helper is on ``MambaPool`` and
+    takes the dense mamba index (``mamba_map[layer_id]``), not the model
+    layer id. Always wait before either path returns state.
     """
+    _wait_hicache_mamba_layer(pool, layer_id, token_to_kv_pool=token_to_kv_pool)
     cache = getattr(pool, "mamba2_layer_cache", None)
     if cache is not None:
         return cache(layer_id)
-    _wait_hicache_mamba_layer(pool, layer_id, token_to_kv_pool=token_to_kv_pool)
     return pool.mamba_pool.mamba2_layer_cache(pool.mamba_map[layer_id])
 
 

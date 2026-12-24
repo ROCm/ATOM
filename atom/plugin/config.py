@@ -35,23 +35,41 @@ def _sglang_enable_dp_attention(server_args: Any) -> bool:
     """Whether SGLang is running attention DP.
 
     Through 0.5.23 this was ``ServerArgs.enable_dp_attention``. On 1.0.0 the
-    field was removed; the width lives on ``attn_dp_size`` (and
-    ``resolved_dict`` still exposes the old name as ``attn_dp_size > 1``).
-    ``attn_dp_enabled`` is also true for elastic EP scale joiners whose own
-    ``attn_dp_size`` stays 1 while gather paths still run.
+    field was removed; prefer ``attn_dp_enabled_of(resolving_view(...))`` from
+    ``sglang.srt.runtime_context`` (also true for elastic EP scale joiners at
+    ``attn_dp_size`` 1). Fall back to ``attn_dp_enabled`` / legacy width.
     """
+    try:
+        from sglang.srt.runtime_context import attn_dp_enabled_of, resolving_view
+
+        return bool(attn_dp_enabled_of(resolving_view(server_args)))
+    except (ImportError, AttributeError, TypeError, ValueError):
+        pass
     if bool(getattr(server_args, "attn_dp_enabled", False)):
         return True
     if hasattr(server_args, "enable_dp_attention") and bool(
         server_args.enable_dp_attention
     ):
         return True
-    try:
-        from sglang.srt.server_args import resolving_view
+    return int(getattr(server_args, "attn_dp_size", 1) or 1) > 1
 
-        return int(resolving_view(server_args).attn_dp_size) > 1
+
+def _sglang_attn_dp_width(server_args: Any) -> int:
+    """Attention-DP width used for SGLang→ATOM parallel layout checks.
+
+    1.0.0 moved the width to ``attn_dp_size``; ``dp_size`` is no longer that
+    factor. Fall back to ``dp_size`` on 0.5.x where the two still align under
+    ``--enable-dp-attention``.
+    """
+    try:
+        from sglang.srt.runtime_context import resolving_view
+
+        return max(1, int(resolving_view(server_args).attn_dp_size))
     except (ImportError, AttributeError, TypeError, ValueError):
-        return int(getattr(server_args, "attn_dp_size", 1) or 1) > 1
+        pass
+    if hasattr(server_args, "attn_dp_size"):
+        return max(1, int(getattr(server_args, "attn_dp_size", 1) or 1))
+    return max(1, int(getattr(server_args, "dp_size", 1) or 1))
 
 
 def _get_sglang_tbo_flags(enable_two_batch_overlap: bool) -> tuple[bool, bool]:
@@ -755,6 +773,7 @@ def _generate_atom_config_from_sglang_config(config: Any):
     attn_tp_size = get_attention_tp_size()
     attn_tp_rank = get_attention_tp_rank()
     enable_prefill_cp, prefill_cp_mode = _get_sglang_prefill_cp_config(server_args)
+    attn_dp_width = _sglang_attn_dp_width(server_args)
     (
         atom_tensor_parallel_size,
         atom_prefill_context_parallel_size,
@@ -763,7 +782,7 @@ def _generate_atom_config_from_sglang_config(config: Any):
         sglang_aiter_rank_id,
     ) = _normalize_sglang_parallel_config(
         tp_size=server_args.tp_size,
-        dp_size=server_args.dp_size,
+        dp_size=attn_dp_width,
         tp_rank=tp_rank,
         enable_dp_attention=_sglang_enable_dp_attention(server_args),
         enable_nsa_prefill_context_parallel=enable_prefill_cp,
@@ -777,6 +796,7 @@ def _generate_atom_config_from_sglang_config(config: Any):
         "SGLang+ATOM parallel mapping: "
         f"sglang_tp_size={server_args.tp_size}, sglang_tp_rank={tp_rank}, "
         f"sglang_dp_size={server_args.dp_size}, "
+        f"sglang_attn_dp_size={attn_dp_width}, "
         f"sglang_attn_tp={attn_tp_rank}/{attn_tp_size}, "
         f"sglang_attn_cp={attn_cp_rank}/{attn_cp_size}, "
         f"atom_tp_size={atom_tensor_parallel_size}, "

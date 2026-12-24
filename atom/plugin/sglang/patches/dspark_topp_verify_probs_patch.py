@@ -81,15 +81,18 @@ PINNED_TORCH_BUILDS = (
     ("2.10.0+rocm7.2.4.git3d3aa833", "3d3aa833db84eed6b7f5595cb5f162c2f78300a4"),
 )
 # sha256 of the whitespace-normalised ``inspect.getsource`` of every SGLang
-# function this patch replaces or relies on (SGLang 1.0.0, the v1.0.0 tag). A mismatch keeps SGLang's function. Update a pin only after
-# re-running tests/plugin/test_sglang_deepseek_v41_topp_verify.py on the new
-# source.
+# function this patch replaces or relies on (SGLang 1.0.0, the v1.0.0 tag).
+# Recomputed against that tag: top-p-only dense branch is still softmax then
+# ``_dflash_top_p_renorm_prob`` (order vs top-k changed only when both apply);
+# ``_accept_sampling_core`` gained a plain split-accept arm outside top-p.
+# A mismatch keeps SGLang's function. Update a pin only after re-running
+# tests/plugin/test_sglang_deepseek_v41_topp_verify.py on the new source.
 PINNED_SOURCE_SHA256 = {
     "dspark_accept._accept_sampling_core": (
-        "7a84153e54ac4d08598d4b7a682d77bf73ff923efb94ccbfeb07f9e130df04c4"
+        "4fdba8623b3691cc0d1cacdcac4386a5706d4e7b3d1f0e31a0bb597883e8aedc"
     ),
     "dflash_utils.build_speculative_verify_target_probs": (
-        "06dcc2c890891e685e1a174190bde51028c833de8134f5b0dcf9e37fe39fdf0a"
+        "413357cc5357303ae2113cbee1a6f7069873f8cebc1525c615db9ed02db6b1b3"
     ),
     "dflash_utils._dflash_top_p_renorm_prob": (
         "cbcc1d33384960348133747d8fb230c301902d6cb8fc854d612c4361e1d5a698"

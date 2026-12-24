@@ -27,3 +27,12 @@ def test_sglang_enable_dp_attention_reads_attn_dp_size():
         )
         is True
     )
+
+
+def test_sglang_attn_dp_width_prefers_attn_dp_size():
+    """Parallel layout must use attn_dp_size, not the scheduling dp_size."""
+    assert (
+        plugin_config._sglang_attn_dp_width(SimpleNamespace(attn_dp_size=8, dp_size=1))
+        == 8
+    )
+    assert plugin_config._sglang_attn_dp_width(SimpleNamespace(dp_size=4)) == 4

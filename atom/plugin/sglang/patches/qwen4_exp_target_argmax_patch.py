@@ -69,7 +69,11 @@ def greedy_target_ids(logits, dim=-1, *, _topk_select):
 def _aiter_sampling_argmax(
     logits, out=None, workspace=None, index_dtype=torch.int64, *, _topk_select
 ):
-    """Match ``sglang.kernels.ops.sampling.argmax``'s call shape on the AITER path."""
+    """Match ``sglang.kernels.ops.sampling.argmax``'s call shape on the AITER path.
+
+    ``workspace`` is accepted for signature parity with SGLang's sampling
+    argmax and is unused: AITER ``topk_select`` does not take a workspace.
+    """
     ids = greedy_target_ids(logits, dim=-1, _topk_select=_topk_select)
     if ids.dtype != index_dtype:
         ids = ids.to(index_dtype)

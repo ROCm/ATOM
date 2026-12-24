@@ -141,6 +141,26 @@ def test_lookup_waits_without_mamba2_layer_index(gdn):
     assert waits == [3, 3, 5]
 
 
+def test_mamba2_layer_cache_waits_even_when_pool_exposes_helper(gdn):
+    """A fake that still has ``mamba2_layer_cache`` must not skip HiCache wait."""
+    waits = []
+    pool = _Pool()
+    pool.start_layer = 1
+    pool.layer_transfer_counter = SimpleNamespace(wait_until=waits.append)
+    state = pool.mamba_pool.mamba_cache
+
+    def cache(layer_id):
+        index = pool.mamba_map[layer_id]
+        return SimpleNamespace(
+            conv=[state.conv[0][index]], temporal=state.temporal[index]
+        )
+
+    pool.mamba2_layer_cache = cache
+    for layer in (4, 6):
+        gdn.attention_gdn._mamba2_layer_cache(pool, layer)
+    assert waits == [3, 5]
+
+
 def test_lookup_waits_via_layer_router(gdn, monkeypatch):
     """1.0.0 production wait is ``token_to_kv_pool.layer_router.read``."""
     import types
