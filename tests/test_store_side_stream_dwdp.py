@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """The Mooncake Store offload on a --enable-dwdp P/D prefill instance: its
-copies stage on side streams (by default for MiniMax-M3.1-Flash only; any model opts
-in with ATOM_STORE_SIDE_STREAM_COPY=1); nowhere else, aggregated DWDP
-included, and never for UMBP. CPU only."""
+copies stage on side streams (by default for MiniMax-M3.1-Flash only, which the
+model declares; any model opts in with ATOM_STORE_SIDE_STREAM_COPY=1); nowhere
+else, aggregated DWDP included, and never for UMBP. CPU only."""
 
 from __future__ import annotations
 
@@ -17,13 +18,13 @@ import pytest
 import torch
 from kv_store_test_support import CHUNK, engine_config
 
-import atom.models.minimax_m3.config as minimax_m3_config
 from atom.kv_transfer.offload._block_gpu_connector import BlockGPUConnector
 from atom.kv_transfer.offload.kv_store import worker as store_worker_mod
 from atom.kv_transfer.offload.mooncake_store.worker import (
     MooncakeStoreOffloadConnector,
 )
 from atom.kv_transfer.offload.umbp_store.worker import UMBPStoreOffloadConnector
+from atom.model_engine.capabilities import side_copies_validated
 
 _IGNORED = "ATOM_STORE_SIDE_STREAM_COPY=1 ignored"
 _UNVALIDATED = "side streams were not run on"
@@ -76,11 +77,11 @@ def validated(monkeypatch):
     """Whether the model under test is one side streams were run on."""
     state = SimpleNamespace(model=True, seen=[])
 
-    def answer(hf_config):
-        state.seen.append(hf_config)
+    def answer(config):
+        state.seen.append(config)
         return state.model
 
-    monkeypatch.setattr(minimax_m3_config, "dwdp_side_copies_validated", answer)
+    monkeypatch.setattr(store_worker_mod, "side_copies_validated", answer)
     return state
 
 
@@ -162,7 +163,10 @@ def test_in_place_copies_stage_on_side_streams_only_on_a_dwdp_prefill(
         assert (_UNVALIDATED in caplog.text) is (side and not model)
         # The model is asked about the engine's own HF config, and only where
         # the deployment allows side streams.
-        assert validated.seen == ([] if refused else [config.hf_config])
+        assert validated.seen == ([] if refused else [config])
+        # A side-stream instance takes the step's load fence; others none.
+        assert worker._fences_kv_loads is side
+        assert MooncakeStoreOffloadConnector._fences_kv_loads is False
     finally:
         worker.close()
 
@@ -187,7 +191,7 @@ def _m3(hidden_size=6144, freq=(1, 1)):
     """A MiniMax-M3 config: M3.1-Flash's width by default (M3.1 Pro: 7168)."""
     return SimpleNamespace(
         model_type="minimax_m3",
-        architectures=["MiniMaxM3ForCausalLM"],
+        architectures=["MiniMaxM3SparseForCausalLM"],
         hidden_size=hidden_size,
         num_hidden_layers=len(freq),
         sparse_attention_config={
@@ -217,7 +221,7 @@ _M3 = _m3(freq=(1, 0))  # M3's original checkpoints keep dense layers
         ),
         (_PRO, False),
         (_M3, False),
-        # Any other model.
+        # An architecture that declares no check, Flash's shape or not.
         (
             SimpleNamespace(
                 model_type="glm_moe_dsa",
@@ -233,7 +237,9 @@ _M3 = _m3(freq=(1, 0))  # M3's original checkpoints keep dense layers
 def test_side_copies_are_validated_on_minimax_m31_flash_only(
     hf_config, validated_model
 ):
-    assert minimax_m3_config.dwdp_side_copies_validated(hf_config) is validated_model
+    """The model declares it (`registry.dwdp_side_copy_checks`)."""
+    config = SimpleNamespace(hf_config=hf_config)
+    assert side_copies_validated(config) is validated_model
 
 
 @pytest.mark.parametrize(

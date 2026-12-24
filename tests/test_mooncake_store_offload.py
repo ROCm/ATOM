@@ -70,6 +70,7 @@ from atom.kv_transfer.offload.chunked_scheduler import (
     DENSE_PAGE_SOURCE_SAFE_CHANNEL,
     DENSE_PAGE_STORE_CHANNEL,
 )
+from atom.kv_transfer.offload.dense import connector as dense_connector_mod
 from atom.kv_transfer.offload.dense.connector import (
     DenseOffloadConnector,
     DenseOffloadScheduler,
@@ -4863,105 +4864,74 @@ def test_in_place_load_unpacks_each_window_once(cluster, make_in_place_worker):
     assert output.failed_loading == set()
 
 
-class _FenceEvent:
-    """`torch.cuda.Event` without a GPU: the stream it was recorded on."""
-
-    def __init__(self, *_args, **_kwargs):
-        self.stream = None
-
-    def record(self, stream=None):
-        self.stream = stream
+def _side_stream(worker):
+    """As `__init__` binds an instance that stages on side streams."""
+    worker.STAGES_ON_FORWARD_STREAM = False
+    worker._fences_kv_loads = True
 
 
-@pytest.mark.parametrize("side", [False, True])
-def test_a_side_stream_load_is_fenced_behind_the_forwards_at_dispatch(
-    cluster, make_worker, monkeypatch, side
-):
-    """A step of middle prefill chunks returns at enqueue, and a request freed
-    after it gives its blocks to the next load while that chunk still runs:
-    on side streams the load carries an event recorded on the forward's
-    stream at dispatch; on the forward's stream it needs none."""
-    monkeypatch.setattr(store_worker_mod.torch.cuda, "Event", _FenceEvent)
-    worker, _gpu = make_worker()
-    if side:
-        worker.STAGES_ON_FORWARD_STREAM = False  # as `__init__` binds it
-    forward = FakeStream()
-    worker.set_forward_stream(forward)
-    monkeypatch.setattr(worker, "_do_load_req", lambda req: None)
-    loads = [_load_req(i, hbm=0, lmc=16, block_ids=[0, 1, 2, 3]) for i in (1, 2)]
+def _dispatch_loads(worker, loads):
     metadata = LMCacheOffloadMetadata()
     for load in loads:
         metadata.add_request(load)
     worker.start_load_kv(metadata)
 
-    fences = [getattr(load, "_kv_store_load_after", None) for load in loads]
-    if side:
-        assert fences[0] is fences[1] and fences[0].stream is forward
-        assert worker._forward_stream is None
-        # The next step's loads get an event recorded then, not this one.
-        later = _load_req(3, hbm=0, lmc=16, block_ids=[0, 1, 2, 3])
-        metadata = LMCacheOffloadMetadata()
-        metadata.add_request(later)
-        worker.start_load_kv(metadata)
-        assert later._kv_store_load_after is not fences[0]
-    else:
-        assert fences == [None, None]
-        assert worker._forward_stream is forward
 
-
-def test_registration_seeds_the_stream_side_stream_loads_are_fenced_on(
-    cluster, one_rank, monkeypatch
+@pytest.mark.parametrize("side", [False, True])
+def test_a_side_stream_load_takes_the_steps_load_fence(
+    cluster, make_worker, monkeypatch, side
 ):
-    """Under DWDP no runner reports the forward's stream (RapidServe is
-    refused): registration, on the model runner's thread, is what gives a
-    side-stream load the stream its fence is recorded on."""
-    monkeypatch.setenv("ATOM_STORE_SIDE_STREAM_COPY", "1")
-    forward = FakeStream()
-    cuda = store_worker_mod.torch.cuda
-    monkeypatch.setattr(cuda, "Event", _FenceEvent)
-    monkeypatch.setattr(cuda, "is_available", lambda: True)
-    monkeypatch.setattr(cuda, "current_stream", lambda *_args, **_kwargs: forward)
-    config = _config(
-        extra=_extra(save_pool_mib=1, load_pool_mib=1),
-        enable_dwdp=True,
-        pd_kv_role="kv_producer",
+    """A step of middle prefill chunks returns at enqueue, and a request freed
+    after it gives its blocks to the next load while that chunk still runs: on
+    side streams every load of a step gets the one load fence the dense
+    dispatch records (`record_load_fence`); on the forward's stream none is
+    recorded, the stream orders the unpack."""
+    recorded = []
+
+    def record():
+        recorded.append(object())
+        return recorded[-1]
+
+    monkeypatch.setattr(dense_connector_mod, "record_load_fence", record)
+    worker, _gpu = make_worker()
+    if side:
+        _side_stream(worker)
+    seen = []
+    lock = threading.Lock()
+
+    def do_load(req, **kwargs):
+        with lock:
+            seen.append((req.req_id, kwargs))
+
+    monkeypatch.setattr(worker, "_do_load_req", do_load)
+    _dispatch_loads(
+        worker, [_load_req(i, hbm=0, lmc=16, block_ids=[0, 1, 2, 3]) for i in (1, 2)]
     )
-    worker = MooncakeStoreOffloadConnector(config)
-    try:
-        assert worker.STAGES_ON_FORWARD_STREAM is False
-        worker.register_kv_caches(_kv_caches(), num_blocks=8)
-        monkeypatch.setattr(worker, "_do_load_req", lambda req: None)
-        load = _load_req(1, hbm=0, lmc=16, block_ids=[0, 1, 2, 3])
-        metadata = LMCacheOffloadMetadata()
-        metadata.add_request(load)
-        worker.start_load_kv(metadata)
-        assert load._kv_store_load_after.stream is forward
-        assert worker._forward_stream is None
-    finally:
-        worker.close()
+    wait_until(lambda: len(seen) == 2, "both loads dispatched")
+    if side:
+        assert len(recorded) == 1
+        assert [kw for _, kw in seen] == [{"forward_fence": recorded[0]}] * 2
+        # The next step's loads get the fence recorded then.
+        _dispatch_loads(worker, [_load_req(3, hbm=0, lmc=16, block_ids=[0, 1, 2, 3])])
+        wait_until(lambda: len(seen) == 3, "the next step's load")
+        assert len(recorded) == 2 and seen[2][1] == {"forward_fence": recorded[1]}
+    else:
+        assert recorded == [] and [kw for _, kw in seen] == [{}, {}]
 
 
 def test_a_load_whose_fence_cannot_be_recorded_fails_unread(
     cluster, make_worker, monkeypatch
 ):
-    """A HIP error recording the fence fails the step's loads (re-prefill)
-    instead of dropping them or loading unfenced."""
-
-    class _BrokenEvent(_FenceEvent):
-        def record(self, stream=None):
-            raise RuntimeError("hipErrorLaunchFailure")
-
+    """A fence the dispatch could not record (`record_load_fence` gives None)
+    fails the step's loads (re-prefill) instead of loading unfenced."""
     worker, gpu = make_worker()
     # Stored first: an unfenced load would succeed and unpack.
     worker._do_save_req(_save_req(5, 16))
     gpu.calls.clear()
-    monkeypatch.setattr(store_worker_mod.torch.cuda, "Event", _BrokenEvent)
-    worker.STAGES_ON_FORWARD_STREAM = False
-    worker.set_forward_stream(FakeStream())
+    monkeypatch.setattr(dense_connector_mod, "record_load_fence", lambda: None)
+    _side_stream(worker)
     load = _load_req(5, hbm=0, lmc=16, block_ids=[0, 1, 2, 3])
-    metadata = LMCacheOffloadMetadata()
-    metadata.add_request(load)
-    worker.start_load_kv(metadata)
+    _dispatch_loads(worker, [load])
     failed = set()
     wait_until(
         lambda: failed.update(worker.get_finished().failed_loading) or failed,
@@ -4983,8 +4953,8 @@ def test_a_fenced_load_waits_for_its_fence_on_every_unpack_stream(
     # upload and the unpack is checked.
     stream.wait_event = lambda event: codec.calls.append(("wait", event))
     load = _load_req(42, hbm=8, lmc=40, block_ids=list(range(100, 110)))
-    load._kv_store_load_after = fence = object()
-    worker._do_load_req(load)
+    fence = object()
+    worker._do_load_req(load, forward_fence=fence)
     assert [call[0] for call in codec.calls] == ["wait", "prepare", "unpack"] * 2
     assert [call[1] for call in codec.calls if call[0] == "wait"] == [fence] * 2
     assert worker.get_finished().finished_loading == {load.load_operation}
@@ -4993,8 +4963,7 @@ def test_a_fenced_load_waits_for_its_fence_on_every_unpack_stream(
     staged, staged_gpu = make_worker(load_slots=4, namespace=f"{NAMESPACE}-staged")
     staged._do_save_req(_save_req(43, 32))
     load = _load_req(43, hbm=0, lmc=32, block_ids=list(range(100, 108)))
-    load._kv_store_load_after = fence
-    staged._do_load_req(load)
+    staged._do_load_req(load, forward_fence=fence)
     assert staged_gpu.load_events and staged_gpu.load_events == [fence] * len(
         staged_gpu.load_events
     )

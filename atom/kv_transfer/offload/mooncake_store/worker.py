@@ -120,14 +120,6 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
     def _parse_store_config(cls, kv_transfer_config: Any) -> Any:
         return parse_mooncake_store_config(kv_transfer_config)
 
-    @classmethod
-    def _side_copies_validated(cls, config: Any) -> bool:
-        # Not at module level: the model's config module imports the engine
-        # config, which offload modules import late.
-        from atom.models.minimax_m3.config import dwdp_side_copies_validated
-
-        return dwdp_side_copies_validated(config.hf_config)
-
     @staticmethod
     def _check_engine_compatibility(store_cfg: Any, config: Any) -> None:
         check_engine_compatibility(store_cfg, config)

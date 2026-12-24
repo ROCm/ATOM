@@ -2932,11 +2932,7 @@ class Config:
         # would take the server down at construction. It also keys on the
         # connector name, because an offload tier legally takes `kv_producer`
         # and `kv_consumer` while running the loop that counts.
-        from atom.kv_transfer.disaggregation.pd_producer import (
-            disaggregated_kv_role,
-        )
-
-        kv_role = disaggregated_kv_role(self)
+        kv_role = self.pd_kv_role
         if self.pipeline_parallel_size > 1:
             reason = (
                 f"pipeline_parallel_size is {self.pipeline_parallel_size}, which "
@@ -2976,16 +2972,13 @@ class Config:
         each run a whole forward alone on one node, as a P/D prefill instance
         (aggregated only with ATOM_DWDP_AGGREGATED). Called from
         `prepare_config`, once the DP topology is final."""
-        from atom.kv_transfer.disaggregation.pd_producer import (
-            disaggregated_kv_role,
-        )
         from atom.process_env import expandable_segments
 
         pc = self.parallel_config
         dp = pc.data_parallel_size
         local = pc.data_parallel_size_local
         spec = self.speculative_config
-        role = disaggregated_kv_role(self)
+        role = self.pd_kv_role
         # A P/D producer's DSpark drafter only writes the draft's context KV
         # for the consumer: it never proposes, so it issues no DP collective.
         dspark_producer = (
@@ -3474,6 +3467,8 @@ class Config:
             validate_multi_config(self.kv_transfer_config)
         elif isinstance(self.kv_transfer_config, dict):
             _check_connector_settings(self.kv_transfer_config)
+        # Once, before its first reader (`_resolve_throughput_step_interval`).
+        self._resolve_pd_kv_role()
         self.dspark.validate_draft_window(self)
         # after the CLI's JSON string ("{}" when unset) is parsed: the string
         # itself is truthy
@@ -3603,7 +3598,6 @@ class Config:
             # builds the model.
             self.offload_kv_encoding = snapshot_kv_encoding(self.hf_config)
         self._resolve_offload_min_load_tokens()
-        self._resolve_pd_kv_role()
         self._resolve_dynamic_chunking()
         self._resolve_tbo()
         self._check_pp_support()
@@ -4180,14 +4174,10 @@ class Config:
             raise ValueError(
                 "TBO (enable_tbo) is not supported with pipeline_parallel_size > 1."
             )
-        from atom.kv_transfer.disaggregation.pd_producer import (
-            disaggregated_kv_role,
-        )
-
         # A consumer's first decode leaves T0 plus mtp_k placeholders, not the
         # mtp_k + 1 the PP verify window assumes, and the PP loop has no
         # remote-KV path at all.
-        role = disaggregated_kv_role(self)
+        role = self.pd_kv_role
         if role == "kv_consumer":
             raise ValueError(
                 "A P/D kv_consumer is not supported with pipeline_parallel_size > 1."

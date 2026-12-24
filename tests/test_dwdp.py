@@ -87,7 +87,9 @@ def _dwdp(**overrides):
         "max_num_batched_tokens": 65536,
     }
     values.update(overrides)
-    return atom_config_double(**values)
+    config = atom_config_double(**values)
+    Config._resolve_pd_kv_role(config)  # as `__post_init__` does
+    return config
 
 
 @pytest.mark.parametrize(

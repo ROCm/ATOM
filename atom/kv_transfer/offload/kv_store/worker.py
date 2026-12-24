@@ -98,7 +98,7 @@ from atom.kv_transfer.offload.kv_store.scheduler import (
     require_monotonic_clock_id,
 )
 from atom.kv_transfer.offload.metadata import LMCacheOffloadMetadata, LMCacheReqMeta
-from atom.model_engine.capabilities import forward_shares_cus
+from atom.model_engine.capabilities import forward_shares_cus, side_copies_validated
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
@@ -112,8 +112,6 @@ _WARNING_INTERVAL_S = 30.0
 # A save stops reading its source blocks this long (at most) before the
 # scheduler may reclaim them; see `_source_read_deadline`.
 _MAX_SOURCE_READ_MARGIN_S = 60.0
-# A load whose fence could not be recorded (`_load_fence`): it fails unread.
-_LOAD_FENCE_FAILED = object()
 
 
 def _staging_buffer_bound() -> int:
@@ -191,8 +189,8 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
     raise ``NotImplementedError``.
     """
 
-    # Loads unpack on the forward's stream, behind the forwards enqueued on it. A
-    # backend that turns `STAGES_ON_FORWARD_STREAM` off fences its own loads.
+    # Loads unpack on the forward's stream, behind the forwards enqueued on it.
+    # An instance on side streams takes the step's load fence (`__init__`).
     _fences_kv_loads = False
     # How logs name the backend.
     LABEL = "KV store offload"
@@ -217,8 +215,10 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         self._check_engine_compatibility(self._store_cfg, config)
         self._require_monotonic_clock_id()
         if self._side_stream_copy(config):
-            # Bound once, before `register_kv_caches` reads it.
+            # Bound once, before `register_kv_caches` reads it. Off the forward's
+            # stream, an unpack waits on the step's load fence (`_do_load_req`).
             self.STAGES_ON_FORWARD_STREAM = False
+            self._fences_kv_loads = True
         self.chunk_size = self._store_cfg.chunk_tokens
         self._client: KVStoreClient | None = None
         self._pool: TransferSlotPool | None = None
@@ -263,7 +263,8 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         """Whether the copies stage on side streams: only for a backend that
         opts in, where the forward shares its CUs (a DWDP P/D prefill
         instance). There ATOM_STORE_SIDE_STREAM_COPY decides; unset, only a
-        model they were run on (`_side_copies_validated`) takes them."""
+        model that declares they were run on it (`side_copies_validated`)
+        takes them."""
         asked = envs.ATOM_STORE_SIDE_STREAM_COPY
         if not (self.SIDE_STREAM_COPY_ALLOWED and forward_shares_cus(config)):
             if asked:
@@ -274,7 +275,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                     self.LABEL,
                 )
             return False
-        validated = self._side_copies_validated(config)
+        validated = side_copies_validated(config)
         side = validated if asked is None else asked
         if side and not validated:
             logger.warning(
@@ -305,12 +306,6 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         """The backend's parsed settings (``chunk_tokens``, pool sizes,
         ``save_abandon_timeout_s`` and its own)."""
         raise NotImplementedError
-
-    @classmethod
-    def _side_copies_validated(cls, config: Any) -> bool:
-        """Whether side streams were run on this model, which then takes them
-        by default (ATOM_STORE_SIDE_STREAM_COPY unset)."""
-        return False
 
     @staticmethod
     def _check_engine_compatibility(store_cfg: Any, config: Any) -> None:
@@ -496,37 +491,10 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
     # a stream per forward (`RapidServeModelRunner.prefill_forward`). Stays
     # None for an instance that stages on side streams.
     _forward_stream: Any = None
-    # The same stream when the copies stage on side streams: only to fence
-    # loads behind the forwards enqueued before them (`_load_fence`).
-    _load_fence_stream: Any = None
 
     def set_forward_stream(self, stream: Any) -> None:
-        if stream is None:
-            return
-        if self.STAGES_ON_FORWARD_STREAM:
+        if stream is not None and self.STAGES_ON_FORWARD_STREAM:
             self._forward_stream = stream
-        else:
-            self._load_fence_stream = stream
-
-    def _load_fence(self) -> Any:
-        """On side streams, an event behind every forward enqueued so far, which
-        a load dispatched now unpacks after: a block it writes may have been
-        freed by a request whose last chunk is still running (a step of middle
-        prefill chunks returns at enqueue, or a preemption). If it cannot be
-        recorded, `_LOAD_FENCE_FAILED`: the loads fail and re-prefill, and the
-        step's other transfers are still submitted."""
-        try:
-            event = torch.cuda.Event()
-            event.record(self._load_fence_stream)
-        except RuntimeError:  # a HIP error; the loads report the failure
-            self._warn_rate_limited(
-                "load:fence",
-                "%s: the load fence could not be recorded; the step's loads fail",
-                self.LABEL,
-                exc_info=True,
-            )
-            return _LOAD_FENCE_FAILED
-        return event
 
     def register_kv_caches(
         self, kv_caches: dict, transfer_tensors=None, num_blocks: int | None = None
@@ -630,7 +598,6 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             # from whenever a save thread gets to it; see
             # `_source_read_deadline`. Placed here, once per save.
             received_at = time.monotonic()
-            load_fence = None
             for req in metadata.requests:
                 if req.save_spec is not None:
                     req._kv_store_dispatched_at = self._dispatch_time(
@@ -639,11 +606,6 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                         received_at,
                         f"req={req.req_id}",
                     )
-                if req.load_spec is not None and self._load_fence_stream is not None:
-                    # One event for the step's loads, recorded at dispatch.
-                    if load_fence is None:
-                        load_fence = self._load_fence()
-                    req._kv_store_load_after = load_fence
         super().start_load_kv(metadata)
 
     def _dispatch_time(
@@ -1030,7 +992,10 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         """Whether this load's terminal may skip this stage's poll."""
         return True
 
-    def _do_load_req(self, req: LMCacheReqMeta) -> None:
+    def _do_load_req(self, req: LMCacheReqMeta, *, forward_fence=None) -> None:
+        """`forward_fence`: on side streams (`_fences_kv_loads`), the step's load
+        fence (`record_load_fence`), behind every forward enqueued before this
+        load; on the forward's stream None, the stream orders the unpack."""
         ls = req.load_spec
         assert ls is not None
         self._pin_in_place_stream()
@@ -1052,11 +1017,12 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             problem = f"transfer end {end_tokens} does not cover {lmc} in chunks"
         elif len(req.chunk_hashes or b"") < end * DIGEST_BYTES:
             problem = "the request carries too few chunk digests"
-        # On side streams: every unpack, in place or staged, waits device-side
-        # for the forwards enqueued before this load (`_load_fence`). Read with
-        # a default: a load dispatched on the forward's stream carries none.
-        load_after = getattr(req, "_kv_store_load_after", None)
-        if problem is None and load_after is _LOAD_FENCE_FAILED:
+        # On side streams every unpack, in place or staged, waits on the fence
+        # device-side (`producer_event`), not on the host as the dense loads do:
+        # side streams are allowed only where no forward kernel needs every CU
+        # co-resident (`forward_shares_cus`), the deadlock a pending device-side
+        # wait risks. A fence that could not be recorded fails the load.
+        if problem is None and self._fences_kv_loads and forward_fence is None:
             problem = "its load fence could not be recorded"
         if problem is not None:
             logger.warning(
@@ -1126,7 +1092,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                         window,
                         req.block_ids,
                         pack=False,
-                        producer_event=load_after,
+                        producer_event=forward_fence,
                         chunk_stride_bytes=chunk_stride_bytes,
                     )
                     in_place_windows += 1
@@ -1136,7 +1102,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                         [index * chunk for index in window],
                         [(index + 1) * chunk for index in window],
                         block_ids=req.block_ids,
-                        producer_event=load_after,
+                        producer_event=forward_fence,
                     )
             except BaseException:
                 self._release_once_device_idle(pool, slots)
@@ -1228,7 +1194,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         Returns once the copy is done. A pack is ordered after
         ``producer_event`` like the staged pack, so the kernels that produced
         the KV finish first; an unpack on a side stream likewise after the
-        forwards enqueued before its load (`_load_fence`).
+        forwards enqueued before its load (the step's load fence).
         """
         codec = self._codec
         chunk = self.chunk_size

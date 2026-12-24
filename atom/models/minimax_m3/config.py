@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 """MiniMax-M3's startup checks on a ``Config``, run from ``Config.__post_init__``
-the way DeepSeek-V4.1's are (``models/deepseek_v41/config.py``), and the model
-facts the Mooncake Store worker asks (``dwdp_side_copies_validated``). GPU-free:
-it imports neither the model nor AITER until the architecture check needs it."""
+the way DeepSeek-V4.1's are (``models/deepseek_v41/config.py``), and the check
+``registry.dwdp_side_copy_checks`` names for it. GPU-free: it imports neither
+the model nor AITER until the architecture check needs it."""
 
-from atom.config import FP4_CACHE_DTYPES, _is_minimax_m3_config
+from atom.config import FP4_CACHE_DTYPES
 
 
 def nvfp4_pages_move(config) -> bool:
@@ -59,13 +59,10 @@ _M31_FLASH_HIDDEN_SIZE = 6144
 
 
 def dwdp_side_copies_validated(hf_config) -> bool:
-    """Whether a DWDP P/D prefill of this model ran with its Mooncake Store
-    copies on side streams, which it then takes by default (others opt in with
-    ATOM_STORE_SIDE_STREAM_COPY=1): MiniMax-M3.1-Flash only (run on DWDP4), a
-    MiniMax-M3 whose every attention layer is an indexed sparse one, at
-    Flash's hidden size."""
-    if not _is_minimax_m3_config(hf_config):
-        return False
+    """Whether a DWDP P/D prefill of this MiniMax-M3 checkpoint ran with its
+    offload copies on side streams (``registry.dwdp_side_copy_checks``):
+    MiniMax-M3.1-Flash only (run on DWDP4), every attention layer indexed sparse
+    at Flash's hidden size."""
     text = getattr(hf_config, "text_config", None) or hf_config
     flash = getattr(text, "hidden_size", None) == _M31_FLASH_HIDDEN_SIZE
     return flash and every_attention_layer_sparse(text)

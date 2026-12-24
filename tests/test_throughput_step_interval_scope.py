@@ -30,6 +30,7 @@ def _resolve(**kw) -> Config:
     cfg.kv_transfer_config = kw.pop("kv_transfer_config", {})
     cfg.enable_log_stats = kw.pop("enable_log_stats", True)
     assert not kw, f"unused: {kw}"
+    cfg._resolve_pd_kv_role()  # as `__post_init__` does first
     cfg._resolve_throughput_step_interval()
     return cfg
 

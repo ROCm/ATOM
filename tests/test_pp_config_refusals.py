@@ -26,6 +26,7 @@ def _cfg(pp=2, arch="KimiK3ForConditionalGeneration", method="dspark", **kw):
 
 
 def _check(cfg):
+    Config._resolve_pd_kv_role(cfg)  # as `__post_init__` does first
     Config._check_pp_support(cfg)
 
 
