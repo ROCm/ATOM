@@ -936,6 +936,10 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
             return set()
         return c.take_state_source_releases()
 
+    def partial_prefill_load_pending(self, seq: Any) -> bool:
+        callback = getattr(self._load_owner(seq), "partial_prefill_load_pending", None)
+        return callback(seq) if callback is not None else False
+
     def should_park_partial_prefill_for_load(self, seq: Any) -> bool:
         # Called for every running sequence, so most have no load owner -> False
         # (don't park). Parking a partial prefill to await its load is the

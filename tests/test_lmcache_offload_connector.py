@@ -111,6 +111,7 @@ from atom.kv_transfer.offload.metadata import (
 )
 from atom.model_engine.block_manager import BlockManager
 from atom.model_engine.early_load import EarlyLoadState
+from atom.model_engine.engine_stats import EngineStats
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import OffloadJointRecord, SequenceStatus
 from atom.sampling_params import SamplingParams
@@ -4641,6 +4642,52 @@ def test_unaligned_hbm_handoff_prefills_boundary_then_emits_load():
     assert seq.offload_loaded_tokens == 16
     assert str(seq.id) not in sched._handoff_loads
     assert lookup.cleared == []
+
+
+@pytest.mark.parametrize("refused, reused, tier_hit", [(False, 32, 20), (True, 16, 0)])
+def test_an_unaligned_handoff_is_accounted_once(seq_factory, refused, reused, tier_hit):
+    """The request is scheduled twice, but counted and reported to the DP router
+    once, with what it reused after its load."""
+    engine = Scheduler(
+        MockConfig(
+            enable_prefix_caching=True,
+            num_kvcache_blocks=64,
+            max_num_batched_tokens=256,
+        )
+    )
+    tier = engine.kv_connector = _scheduler()
+    tier.chunk_size = tier.resume_alignment = tier._min_load_tokens = 8
+    tier._do_save = False
+
+    def step(seq):
+        batch, _ = engine.schedule()
+        output = ScheduledBatchOutput([seq.id], [(5,)], None, None, None)
+        engine.postprocess(list(engine.running), output, batch=batch)
+
+    # Leaves 12 tokens in the pool, off the chunk grid; the tier holds 32.
+    first = seq_factory(list(range(12)), sampling_params=SamplingParams(max_tokens=1))
+    engine.add(first)
+    step(first)
+    engine.engine_stats = stats = EngineStats(enable_prefix_caching=True)
+    tier._lookup_client = _LookupClient(hit=32)
+    seq = seq_factory(list(range(40)))
+    seq.dp_est_cached_tokens = 32
+    engine.add(seq)
+    step(seq)  # prefills [12, 16)
+    assert engine.dp_reuse_reports == []
+
+    if refused:
+        tier._min_load_tokens = 40
+    else:
+        batch, _ = engine.schedule()  # parks
+        (load,) = batch.connector_meta_output.requests
+        engine._update_from_kv_xfer_finished(
+            KVConnectorOutput(finished_loading={load.load_operation})
+        )
+    assert seq.id in engine.schedule()[1]
+    assert (stats.total_requests, stats.total_full_tokens) == (1, 40)
+    assert (stats.total_cached_tokens, stats.total_offload_tokens) == (12, tier_hit)
+    assert engine.dp_reuse_reports == [(seq.id, reused)]
 
 
 def test_unaligned_handoff_skips_if_boundary_remainder_is_too_small():

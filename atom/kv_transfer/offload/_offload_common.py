@@ -620,6 +620,7 @@ class OffloadSchedulerMixin(ABC):
     # The smallest tier hit worth loading; a scheduler sets its configuration's
     # value (`offcfg.min_load_tokens`) in `__init__`.
     _min_load_tokens: int = offcfg.DEFAULT_MIN_LOAD_TOKENS
+    _handoff_loads = frozenset()  # a scheduler that starts hand-offs has its own set
     _tier_memo_steps = 32
     _tier_retry_steps = 32
     total_lookups_skipped_by_memo = 0
@@ -1102,6 +1103,10 @@ class OffloadSchedulerMixin(ABC):
         supports, and the output is wrong with no exception anywhere.
         """
         return max(int(hbm), int(lmc))
+
+    def partial_prefill_load_pending(self, seq) -> bool:
+        """Whether `seq` is still to park for a load at a chunk boundary."""
+        return str(seq.id) in self._handoff_loads
 
     def should_park_partial_prefill_for_load(self, seq) -> bool:
         if not self._do_load:
