@@ -753,12 +753,12 @@ class TestThroughBlockManager:
     def test_a_block_the_group_and_its_store_miss_is_told_to_the_event_stream(
         self, event_rank, seq_factory
     ):
-        """With a backing store under the pools, a rank reports the first block
-        of a probe that no pool of its group could supply to it and the store
-        did not report holding as removed from the `CPU` medium: the store
-        evicts without telling a consumer of the events (the Atomesh router),
-        which learns here that the block is gone. Without a store, nothing is
-        reported."""
+        """With a backing store under the pools, a rank reports, for a prompt
+        without media, as removed from the `CPU` medium the first block of a
+        probe that no pool of its group could supply to it and the store did
+        not report holding: the store evicts without telling a consumer of the
+        events (the Atomesh router), which stops counting the block here.
+        Without a store, nothing is reported."""
         from atom.distributed.kv_events import BlockRemoved, BlockStored
 
         rank0, rank1, rank2, rank3 = (event_rank(f"miss{i}") for i in range(4))
