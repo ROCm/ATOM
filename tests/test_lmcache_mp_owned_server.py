@@ -32,9 +32,10 @@ _FAKE = textwrap.dedent(
         time.sleep(1.5)
     if "--hold" in args:
         time.sleep(120)  # until the test is done with it
+    # Logged before listening: the engine may stop us as soon as we listen.
+    print("ARGS", " ".join(args), flush=True)
     s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     s.bind((host, port)); s.listen(8)
-    print("ARGS", " ".join(args), flush=True)
     while True:
         c, _ = s.accept(); c.close()
     """
