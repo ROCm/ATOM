@@ -103,6 +103,7 @@ def _config(include_draft_layers):
             rebalance_min_balancedness=2.0,
             rebalance_balancedness_agg="min",
             placement_policy="naive",
+            hot_slots_middle=False,
             rebalance_layers_per_chunk=64,
             p2p_batch_chunk_size=32,
             include_draft_layers=include_draft_layers,

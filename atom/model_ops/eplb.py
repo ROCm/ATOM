@@ -385,6 +385,56 @@ def resolve_placement_policy(name: str | None):
     return _PLACEMENT_POLICIES[key]
 
 
+def hot_slots_middle(place_layer):
+    """``place_layer`` with every GPU's slots in another order: by per-replica
+    load, the hottest expert in the middle of the GPU's slots and the lightest at
+    both ends (``EPLBConfig.hot_slots_middle``).
+
+    MegaMoE's large-input kernel takes a GPU's experts in slot order. An expert
+    with few rows is complete early, so one at the front starts the GEMM while
+    the hot experts' rows are still arriving, and one at the back leaves no long
+    unit for last. Which expert is on which GPU, and the routing to it, stay
+    ``place_layer``'s.
+    """
+
+    def place(weight_l, num_physical, num_gpus, old_p2l_layer=None):
+        phy_per_gpu = num_physical // num_gpus
+        old = held = None
+        if old_p2l_layer is not None:
+            # `biased` keeps a placement whose first slots hold its hot set:
+            # show it the live one with each GPU's most replicated experts first.
+            old = old_p2l_layer.tolist()
+            copies: dict[int, int] = {}
+            for e in old:
+                copies[e] = copies.get(e, 0) + 1
+            held = []
+            for g in range(num_gpus):
+                own = old[g * phy_per_gpu : (g + 1) * phy_per_gpu]
+                held += sorted(own, key=lambda e: (-copies[e], e))
+        p2l, phyrank, logcnt = place_layer(
+            weight_l,
+            num_physical,
+            num_gpus,
+            None if held is None else old_p2l_layer.new_tensor(held),
+        )
+        experts = p2l.tolist()
+        if experts == held:
+            # Kept: the live slots as they are, so no expert moves.
+            return _rebuild_placement_from_p2l(old_p2l_layer, weight_l.numel())
+        w, cnt = weight_l.to(torch.float32).cpu().tolist(), logcnt.tolist()
+        order: list[int] = []
+        for g in range(num_gpus):
+            own = sorted(
+                range(g * phy_per_gpu, (g + 1) * phy_per_gpu),
+                key=lambda s: (-w[experts[s]] / cnt[experts[s]], experts[s]),
+            )
+            order += own[::2][::-1] + own[1::2]
+        index = torch.tensor(order, dtype=torch.int64, device=p2l.device)
+        return p2l[index], phyrank[index], logcnt
+
+    return place
+
+
 class RebalancePolicy(PlacementPolicy):
     """`naive` / `biased`: a rebalance re-places every layer from the load
     window by `rebalance_experts`, with ``place_layer`` placing one layer, when
@@ -422,11 +472,18 @@ class RebalancePolicy(PlacementPolicy):
         )
 
 
-def make_placement_policy(name: str | None) -> PlacementPolicy:
-    """The `PlacementPolicy` named by `EPLBConfig.placement_policy`."""
+def make_placement_policy(
+    name: str | None, slots_middle: bool = False
+) -> PlacementPolicy:
+    """The `PlacementPolicy` named by `EPLBConfig.placement_policy`;
+    ``slots_middle``: `EPLBConfig.hot_slots_middle`."""
     if name == "swap":
+        assert not slots_middle, "swap orders a GPU's slots itself"
         return SwapPolicy()
-    return RebalancePolicy(resolve_placement_policy(name))
+    place_layer = resolve_placement_policy(name)
+    return RebalancePolicy(
+        hot_slots_middle(place_layer) if slots_middle else place_layer
+    )
 
 
 def _rebalance_single_layer_global(
@@ -1854,18 +1911,20 @@ class EPLBManager:
         rebalance_min_balancedness: float,
         rebalance_balancedness_agg: str,
         placement_policy: str = "naive",
+        slots_middle: bool = False,
     ):
         self.enabled = enabled
         self.rebalance_interval = int(rebalance_interval)
         self.rebalance_min_balancedness = float(rebalance_min_balancedness)
         self.rebalance_balancedness_agg = str(rebalance_balancedness_agg).lower()
         self.placement_policy = str(placement_policy).lower().strip()
+        self.slots_middle = bool(slots_middle)
         # The target model's placed layers; with ``include_draft_layers`` the
         # drafter's are a second placement (`_draft_placement`). Every one is
         # driven the same way: arm, reset, restore, the forward hooks, the
         # start placement and the schedule.
         self.target = ExpertPlacement(
-            monitor, make_placement_policy(self.placement_policy)
+            monitor, make_placement_policy(self.placement_policy, self.slots_middle)
         )
         self.placements: list[ExpertPlacement] = [self.target]
         assert self.rebalance_interval > 0, "eplb_rebalance_interval must be > 0"
@@ -3204,6 +3263,7 @@ def get_eplb_manager(
     rebalance_min_balancedness: float,
     rebalance_balancedness_agg: str,
     placement_policy: str = "naive",
+    slots_middle: bool = False,
 ) -> EPLBManager:
     global _MANAGER, _PLACED_LAYERS
     if (
@@ -3216,6 +3276,7 @@ def get_eplb_manager(
         or _MANAGER.rebalance_balancedness_agg
         != str(rebalance_balancedness_agg).lower()
         or _MANAGER.placement_policy != str(placement_policy).lower().strip()
+        or _MANAGER.slots_middle != bool(slots_middle)
     ):
         _MANAGER = EPLBManager(
             enabled=enabled,
@@ -3224,6 +3285,7 @@ def get_eplb_manager(
             rebalance_min_balancedness=rebalance_min_balancedness,
             rebalance_balancedness_agg=rebalance_balancedness_agg,
             placement_policy=placement_policy,
+            slots_middle=slots_middle,
         )
         # The layers the manager before placed route by it no more.
         _PLACED_LAYERS = {}
@@ -3244,6 +3306,7 @@ def _get_configured_eplb_manager() -> EPLBManager | None:
         rebalance_min_balancedness=cfg.eplb_config.rebalance_min_balancedness,
         rebalance_balancedness_agg=cfg.eplb_config.rebalance_balancedness_agg,
         placement_policy=cfg.eplb_config.placement_policy,
+        slots_middle=cfg.eplb_config.hot_slots_middle,
     )
 
 

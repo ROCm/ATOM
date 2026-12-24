@@ -1961,6 +1961,11 @@ class EPLBConfig:
     #               swaps across ranks from the live placement on the load
     #               since the start, then frozen for good once none gains
     placement_policy: str = "naive"
+    # naive / biased: order each GPU's slots by load, the hottest expert in the
+    # middle and the lightest at both ends. MegaMoE's large-input kernel takes
+    # experts in slot order (`eplb.hot_slots_middle`); which GPU holds an expert
+    # does not change.
+    hot_slots_middle: bool = False
     # Also place the drafter's MoE layers (DSpark / MTP): a placement of
     # their own (`ExpertPlacement`) on their own load window and count, at
     # the target's rebalance points; a permutation of the draft's experts over
@@ -2002,6 +2007,14 @@ class EPLBConfig:
         assert (
             self.placement_policy != "swap" or self.num_redundant_experts == 0
         ), "eplb.placement_policy 'swap' needs num_redundant_experts == 0"
+        if not isinstance(self.hot_slots_middle, bool):
+            raise TypeError(
+                "eplb.hot_slots_middle must be true or false, got "
+                f"{self.hot_slots_middle!r}"
+            )
+        assert not (
+            self.hot_slots_middle and self.placement_policy == "swap"
+        ), "eplb.hot_slots_middle needs placement_policy 'naive' or 'biased'"
         if not isinstance(self.include_draft_layers, bool):
             raise TypeError(
                 "eplb.include_draft_layers must be true or false, got "
