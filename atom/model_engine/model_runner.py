@@ -4536,9 +4536,9 @@ class ModelRunner:
                 _draft_lossless(self),
             )
             # PCP ranks decode redundantly but not bit-identically, so their
-            # accept counts can differ: take rank 0's spec status. TP ranks'
-            # ids are synced below.
-            if hasattr(self, "drafter") and get_pcp_world_size() > 1:
+            # accept counts can differ: take rank 0's spec status. Ids are
+            # synced below, outside this branch.
+            if get_pcp_world_size() > 1 and hasattr(self, "drafter"):
                 spec_status = get_pcp_group().broadcast(spec_status, src=0)
             num_bonus_tokens, num_reject_tokens, anchors = spec_status
             # Only a mixed step's verdict needs re-expressing in token indices; a
@@ -4557,8 +4557,8 @@ class ModelRunner:
                 sampled_tokens.contiguous(), src=0
             )
 
-        # Drafter input must agree across TP ranks. Ids only: the spec status is
-        # taken as deterministic on TP ranks' bit-identical inputs.
+        # Drafter input must agree across TP ranks. Ids only: the spec status
+        # is deterministic on TP ranks' bit-identical inputs.
         if _tp_ids_need_broadcast(
             world_size=get_tp_group().world_size,
             is_deferred_out=self.tokenID_processor.is_deferred_out,
