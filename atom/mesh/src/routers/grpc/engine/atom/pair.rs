@@ -90,10 +90,16 @@ impl AtomPairs {
         payload: &GenerationPayload,
         request: DispatchContext<'_>,
         decode_load: &mut WorkerLoadGuard,
-    ) -> Option<Arc<dyn Worker>> {
-        let binder = self.late_binder.as_ref()?;
+    ) -> Result<Option<Arc<dyn Worker>>, EngineError> {
+        let Some(binder) = self.late_binder.as_ref() else {
+            return Ok(None);
+        };
         let ranks = if planned_only {
-            vec![decode.clone()]
+            // Only the planned rank, while it can still take the request.
+            [decode.clone()]
+                .into_iter()
+                .filter(|rank| rank.is_available())
+                .collect()
         } else {
             self.instance_ranks(decode)
         };
@@ -103,17 +109,27 @@ impl AtomPairs {
             .rebind(&ranks, decode, tokens, request.headers, lease)
             .await;
         let Some(pick) = picked.and_then(|pick| ranks.get(pick)) else {
-            // No rank chosen: D stays on its planned rank, claimed there.
+            // No rank chosen: D stays on its planned rank, claimed there, if that rank is
+            // still there; else no decode can take the request.
+            if !decode.is_available() {
+                return Err(EngineError::Http {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    message: format!(
+                        "decode {} became unavailable before its leg was sent, and no other decode rank was picked",
+                        decode.url()
+                    ),
+                });
+            }
             if let Some(lease) = decode_load.lease_mut() {
                 lease.claim_on(decode.as_ref());
             }
-            return None;
+            return Ok(None);
         };
         if pick.url() == decode.url() {
-            return None;
+            return Ok(None);
         }
         decode_load.retarget(pick.clone());
-        Some(pick.clone())
+        Ok(Some(pick.clone()))
     }
 
     /// The prefills' info, with `prefill`'s, read once for all ranks of its instance;
@@ -219,7 +235,7 @@ impl AtomPairs {
         let [mut prefill_load, mut decode_load] = loads;
         // This tree's ATOM pair keeps its planned decode rank; its lease is claimed there.
         self.bind_late(decode, true, payload, ctx, &mut decode_load)
-            .await;
+            .await?;
         let prefill =
             apply_atom_pd_rank_mapping_policy(self.mapping, &self.workers, planned.clone(), decode);
         if prefill.url() != planned.url() {

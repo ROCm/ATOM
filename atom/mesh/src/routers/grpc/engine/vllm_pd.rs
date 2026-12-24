@@ -429,7 +429,8 @@ pub(crate) async fn dispatch_vllm_mooncake(
     let mut decode = decode.clone();
     if let (Some((pairs, request)), Some(load)) = (late, decode_load.as_deref_mut()) {
         let planned_only = !adapter.pull_after_prefill;
-        if let Some(moved) = (pairs.bind_late(&decode, planned_only, payload, request, load)).await
+        if let Some(moved) =
+            (pairs.bind_late(&decode, planned_only, payload, request, load)).await?
         {
             debug!(
                 request_id = %payload.request_id, planned = %decode.url(), decode = %moved.url(),

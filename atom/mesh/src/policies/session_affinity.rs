@@ -671,7 +671,10 @@ impl LateDecodeBinder for SessionAffinityPolicy {
     ) -> Option<usize> {
         let cache = self.cache.as_ref()?;
         let lease = lease?;
-        let planned = ranks.iter().position(|rank| rank.url() == planned.url());
+        // The planned rank, if it is still offered and can take the request.
+        let planned = ranks
+            .iter()
+            .position(|rank| rank.url() == planned.url() && rank.is_available());
         let key = self.binding_key(headers);
         let info = SelectWorkerInfo {
             tokens: Some(tokens),
@@ -683,8 +686,16 @@ impl LateDecodeBinder for SessionAffinityPolicy {
         let avoid = key.map(|key| self.table.avoided(key)).unwrap_or_default();
         let (units, prompt_len) = (lease.units(), tokens.len());
         let placed = self.pick_by_content(cache, ranks, &info, units, prompt_len, &avoid, true);
-        // A planned rank gone unavailable since plan time is not offered; the cost still picks.
-        let pick = placed.as_ref().map(|(pick, _, _)| *pick).or(planned)?;
+        // Without a model to pick by: the planned rank, else (gone since plan time) the
+        // least-loaded rank offered that can take the request; none when no rank can.
+        let pick = match &placed {
+            Some((pick, _, _)) => *pick,
+            None => planned.or_else(|| {
+                (0..ranks.len())
+                    .filter(|&index| ranks[index].is_available())
+                    .min_by_key(|&index| ranks[index].load())
+            })?,
+        };
         if let Some((pick, _, held)) = &placed {
             MeshMetrics::record_decode_cache_prediction(held[*pick], prompt_len);
         }

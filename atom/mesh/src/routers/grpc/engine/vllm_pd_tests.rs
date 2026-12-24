@@ -1465,6 +1465,56 @@ mod late_bind {
         assert!(dw.iter().all(|w| w.load() == 0 && w.kv_tokens() == 0));
     }
 
+    /// The planned rank going down while P runs, and the binder picking none (its model
+    /// still cold): D's leg goes nowhere, the request fails, and D's loads are released.
+    #[tokio::test]
+    async fn a_planned_rank_gone_during_prefill_with_no_pick_fails_without_sending_decode() {
+        let p = spawn_mock(Behavior::Prefill {
+            delay_ms: 200,
+            finish_reason: "length",
+        })
+        .await;
+        let d = spawn_mock(Behavior::Decode {
+            tokens: vec![1],
+            delay_ms: 0,
+            then_hang: false,
+        })
+        .await;
+        let binder = Arc::new(FixedBinder {
+            pick: None,
+            offered: Mutex::default(),
+        });
+        let (engine, pw, dw) = setup(&p, &d, Some(binder.clone()), true).await;
+        let plan = pair(&pw, &dw[0]);
+        let run = tokio::spawn(async move {
+            let ctx = DispatchContext {
+                tokenizer: &MockTokenizer::new(),
+                headers: None,
+            };
+            let loads = PlanLoads::reserve(&plan, None).with_decode_kv_tokens(4);
+            engine
+                .dispatch(&plan, loads, &mut payload(true), ctx)
+                .await
+                .map(|_| ())
+        });
+        wait_until(|| p.request_count() == 1).await;
+        dw[0].set_healthy(false);
+        let outcome = run.await.unwrap();
+        assert!(
+            matches!(outcome, Err(EngineError::Http { status, .. }) if status == http::StatusCode::SERVICE_UNAVAILABLE),
+            "{outcome:?}"
+        );
+        assert_eq!(d.request_count(), 0, "D's leg went to the rank that left");
+        assert_eq!(
+            *binder.offered.lock().unwrap(),
+            [1],
+            "only the live rank offered"
+        );
+        assert!(dw
+            .iter()
+            .all(|w| w.load() == 0 && w.kv_tokens() == 0 && w.unsent() == (0, 0)));
+    }
+
     /// D sent beside P offers the binder only its planned rank; no binder, or no pick,
     /// keeps the planned rank.
     #[tokio::test]

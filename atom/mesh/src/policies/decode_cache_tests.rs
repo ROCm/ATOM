@@ -708,6 +708,7 @@ async fn late_binding_proposes_at_plan_time_and_fixes_the_rank_at_the_decode_leg
     let tokens = prompt(9, 40_000);
     let mut ended = policy.decode_lease(&tokens, &ranks[3]).unwrap();
     ended.claim(3);
+    ended.sent();
     drop(ended);
     let session = headers("late", None);
     // Rank 3 caches it but carries three requests still prefilling; plan time counts them.
@@ -748,7 +749,7 @@ async fn late_binding_proposes_at_plan_time_and_fixes_the_rank_at_the_decode_leg
 }
 
 /// A planned rank gone unavailable is not offered: the binder still picks among the
-/// ranks it was given, and with no model to pick by, it keeps none.
+/// ranks it was given, by the model when it has one, else the least loaded.
 #[tokio::test]
 async fn a_planned_rank_no_longer_offered_still_gets_a_pick() {
     let (policy, ranks) = (by_content(true), ranks(3, 32, 10_000_000));
@@ -768,12 +769,28 @@ async fn a_planned_rank_no_longer_offered_still_gets_a_pick() {
         .await;
     assert!(matches!(pick, Some(0 | 1)), "{pick:?}");
     assert_eq!(lease.rank(), Some(pick.unwrap() + 1));
+    // A cold model: the least-loaded offered rank, never the planned one that left.
     let untrusted = SessionAffinityPolicy::dp_session_with(true, 4, Some(CFG), true);
+    let _busy = sent(&ranks[1], 10);
     let mut lease = untrusted.decode_lease(&tokens, &ranks[0]).unwrap();
     let binder = untrusted.late_binder().unwrap();
-    let none = binder
+    let pick = binder
         .rebind(
             offered,
+            &ranks[0],
+            &tokens,
+            Some(&session),
+            Some(&mut lease),
+        )
+        .await;
+    assert_eq!(pick, Some(1));
+    assert_eq!(lease.rank(), Some(2));
+    // The planned rank still offered but down, and no other rank live: no pick.
+    ranks[0].set_healthy(false);
+    let mut lease = untrusted.decode_lease(&tokens, &ranks[1]).unwrap();
+    let none = binder
+        .rebind(
+            &ranks[..1],
             &ranks[0],
             &tokens,
             Some(&session),
