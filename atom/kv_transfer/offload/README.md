@@ -1097,7 +1097,8 @@ Runs in each TP-rank worker. It does the actual byte movement.
   (`producer_event`). The save thread waits for it on the host before it reads
   KV, and forwards it through `engine.store(producer_event=...)` so
   `batched_from_gpu` orders its pack stream after the producing forward too. The
-  load thread waits for it before it writes (see [Load fence](#load-fence)). DSV4 first issues its source-safe D2D SLOT snapshot
+  load thread waits for it before it writes (see [Load fence](#load-fence)), as
+  DSV4's does on an event of its loads' own. DSV4 first issues its source-safe D2D SLOT snapshot
   on the current stream before returning; all subsequent D2H, PAGE transfer,
   encoding, and publication work stays on the executors.
 - **`_do_load_req` / `_do_save_req`** — run on the daemon threads. They call
@@ -1127,7 +1128,7 @@ Following one request end to end ties the pieces together:
    `start_load_kv` submits the load to the load daemon and returns — the RPC
    thread stays free to run `forward`.
 4. **Move.** The daemon waits for the forwards enqueued before the dispatch
-   ([Load fence](#load-fence); DSV4 does not yet), then runs
+   ([Load fence](#load-fence)), then runs
    `engine.retrieve`, which drives `BlockGPUConnector`: MemoryObj → staging
    buffer → HBM blocks (Triton unpack), bit-identical.
 5. **Wake.** Post-forward, `get_finished` returns `finished_loading` (success) or
@@ -1141,7 +1142,8 @@ For stateful DSV4, step 2 additionally requires a session-committed sidecar at
 the candidate boundary. The worker then loads in this order:
 
 ```text
-PAGE retrieve
+wait for the forwards enqueued before the dispatch
+-> PAGE retrieve
 -> AOS1 get
 -> header/boundary/fingerprint/TP/size/CRC validation
 -> SLOT H2D + scatter into destination group
@@ -1222,7 +1224,8 @@ producer event
 -> staging release/quarantine -> sidecar completion generation
 
 LOAD
-PAGE engine.retrieve
+load fence (host wait)
+-> PAGE engine.retrieve
 -> borrow StorageManager tensor -> AOS1 validation + zero-copy payload view
 -> payload-view H2D to dedicated staging row before releasing the store object
 -> scatter full SLOT to destination request group
@@ -1467,7 +1470,7 @@ key unchanged. DSV4's SLOT boundary hashes start from the same `cache_seed`, as
 | Exact save generations aggregate across TP | `SaveOperationId`, aggregator | A failed or delayed rank from another save cannot commit a boundary. |
 | Dense save packs wait on the step's producer event | dense `start_load_kv`, `batched_from_gpu` | A non-final prefill chunk yields no token, so nothing else orders the save thread's pack stream after the producing kernels; `producer_fenced` in the transfer stats reports the wait was enqueued. Under PP the save frontier runs ahead of the forwards (`schedule()` advances it at dispatch), but it never covers the chunk of the batch whose metadata carries the save, and every stage takes metadata and batches in dispatch order: each records the event after enqueueing the forward of every chunk the save reads. |
 | Kimi-K3 state stores wait on the step's producer event | K3 `_start_state_stores`, `StateOffloadTier._do_store` | A checkpoint is READY once the batch carrying its slot->PAGE copy is issued, not once the copy has run, so the gather is ordered after the copy only by this event. |
-| Dense, MiniMax-M3, Kimi-K3 and Qwen loads off the forward's stream wait for the forwards enqueued before them (DSV4's do not yet) | dense `start_load_kv`, K3 `_start_state_loads`, `wait_load_fence` | The previous owner of a freed block or slot may still have a forward running that writes it; see [Load fence](#load-fence). |
+| Loads off the forward's stream wait for the forwards enqueued before them | dense / DSV4 `start_load_kv`, K3 `_start_state_loads`, `wait_load_fence` | The previous owner of a freed block or slot may still have a forward running that writes it; see [Load fence](#load-fence). |
 
 ### Async save contract
 
@@ -1509,23 +1512,23 @@ writes KV or state. The dense `start_load_kv` (MiniMax-M3, Kimi-K3 and Qwen
 inherit it) records one per step for the loads and the saves together. The state
 loads (Kimi-K3, Qwen, and MiniMax-M3's draft window over the Mooncake Store) have
 one of their own (`record_load_fence`): the two legs are submitted apart, and
-the KV leg has to go out whatever becomes of the state one.
+the KV leg has to go out whatever becomes of the state one. So do DSV4's loads,
+one event for PAGE and SLOT.
 
 - **Cost.** The load thread waits out the forwards queued at dispatch: at most
   the rest of one with deferred output, more on a pipeline-parallel stage or
   after a run of middle prefill chunks, which return at enqueue. The runner
   thread never waits. One wait ahead of the whole load keeps it simple; the
   price is that it does not overlap the tier read. `fence_ms` in
-  `[OFFLOAD-LOAD-PROF]` is the wait of a dense load.
+  `[OFFLOAD-LOAD-PROF]` is the wait of a dense load. A DSV4 SLOT load holds its
+  staging row through the wait. One row is still correct: a SLOT load that finds
+  it taken recomputes, and a save goes on without its sidecar.
 - **Failure.** A load whose wait raises reports `failed_loading` and its request
   recomputes. An event that cannot be recorded fails everything it was for: the
-  step's dense loads and saves, each through its own path, or its state loads.
+  step's dense loads and saves, each through its own path, or its state or DSV4
+  loads.
 - **On the host.** A `wait_event` left pending on a side stream can deadlock
   with a forward kernel that needs every CU co-resident.
-- **DSV4 is not fenced yet.** Its PAGE and SLOT loads (the `hybrid` layout)
-  still write without waiting, so the race above remains there. One staging row
-  is enough for a load that waits to be correct, but it is held through the wait,
-  and more of the next step's SLOT loads and saves would find none.
 - **Not fenced here.** Mooncake Store and `umbp_offload` KV loads unpack on the
   forward's stream, which orders them. `lmcache_mp` hands the server an event
   recorded at dispatch, and its native state restore waits for the compute

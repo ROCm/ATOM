@@ -55,6 +55,14 @@ _FINGERPRINT = bytes.fromhex("00112233445566778899aabbccddeeff")
 _PAYLOAD = b"\x07\x08\x09\xff"
 
 
+@pytest.fixture(autouse=True)
+def _loads_find_the_forward_done(monkeypatch):
+    """No device here to record a load's fence on (`test_offload_load_fence.py`
+    covers it): every load finds the forwards before it finished."""
+    done = SimpleNamespace(synchronize=lambda: None)
+    monkeypatch.setattr(connector_module, "record_load_fence", lambda: done)
+
+
 def _completion_ids(output, channel: str, *, succeeded: bool) -> set:
     return {
         completion.operation_id
