@@ -198,7 +198,7 @@ class DraftMonoRunner(V41MonoDecodeRunner):
             "comb": p(comb), "pre": p(pre), "norm_w": p(norm.weight),
             "hidden": p(self.head_hidden),
             "cw": p(cw), "conf": p(self.head_conf),
-            "tl": 0,
+            "tl": 0, **{name: 0 for name in dh.RACE_ARGS},
         }  # fmt: skip
 
     def _with_optional_keys(self, plan: build_plan.StepPlan) -> build_plan.StepPlan:
