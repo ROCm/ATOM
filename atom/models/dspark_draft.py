@@ -652,6 +652,10 @@ class DSparkDraftModel(nn.Module):
     #: flag beside ``supports_lossless_draft``, set where it has been run.
     lossless_block_verify: ClassVar[bool] = False
 
+    #: The GPUs lossless sampling arms on for this flavor, where that is fewer
+    #: than its kernels are written for (`targets.IMPLEMENTED_ARCHS`, None).
+    lossless_archs: ClassVar[tuple[str, ...] | None] = None
+
     #: The buffers the block sampler samples into, set once lossless speculative
     #: sampling arms (`DSparkLossless.bind_target`), before any warmup or
     #: capture; None keeps the greedy block sampler, as does

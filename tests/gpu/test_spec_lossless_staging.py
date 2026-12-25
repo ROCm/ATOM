@@ -43,6 +43,7 @@ LOSSLESS = (
 class FakeDraftModel:
     supports_lossless_draft = True
     lossless_block_verify = False
+    lossless_archs = None
     vocab_size = VOCAB_SIZE
 
     def __init__(self):

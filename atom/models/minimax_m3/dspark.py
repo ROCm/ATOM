@@ -632,9 +632,10 @@ class MiniMaxM3DSpark(DSparkDraftModel):
 
     # `head_and_sample` samples the block through the bound `draft_sampling`, so
     # `DSparkProposer` may arm lossless sampling here; its drafts are verified
-    # as one block.
+    # as one block. It has run on MI355X only; elsewhere the greedy pair stays.
     supports_lossless_draft = True
     lossless_block_verify = True
+    lossless_archs = ("gfx950",)
 
     weights_mapping: ClassVar[dict[str, str]] = {
         "language_model.model.dspark.": "",

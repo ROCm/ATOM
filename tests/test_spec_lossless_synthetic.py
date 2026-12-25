@@ -52,6 +52,7 @@ class _LosslessDraft:
 
     supports_lossless_draft = True
     lossless_block_verify = False
+    lossless_archs = None
     vocab_size = VOCAB_SIZE
 
     def __init__(self):
@@ -83,16 +84,17 @@ def speculative_config(k, length=None, method="dspark"):
     )
 
 
-def arm(load, monkeypatch, spec, k, pcp=1, producer=False):
+def arm(load, monkeypatch, spec, k, pcp=1, producer=False, arch="gfx950"):
     """`DSparkLossless.arm` on a DSpark drafter of ``k`` draft tokens, under
-    PCP ``pcp``, a P/D producer (RapidServe prefill) where ``producer``:
+    PCP ``pcp``, a P/D producer (RapidServe prefill) where ``producer``, on
+    the GPU ``arch``:
     ``(module, armed state or None)``."""
     lossless = load("atom.spec_decode.dspark_lossless")
     # CPU stand-ins for the checks that ask the GPU build.
     monkeypatch.setattr(lossless, "get_pcp_world_size", lambda: pcp)
     monkeypatch.setattr(lossless, "sampled_weights_unsupported", lambda w1, w2: None)
     monkeypatch.setattr(lossless, "AITER_TOPK_TOPP_AVAILABLE", True)
-    monkeypatch.setattr(lossless, "get_gfx_runtime", lambda: "gfx950")
+    monkeypatch.setattr(lossless, "get_gfx_runtime", lambda: arch)
     drafter = SimpleNamespace(
         config=SimpleNamespace(
             max_num_seqs=MAX_BS,
@@ -203,6 +205,30 @@ def test_a_configuration_that_cannot_arm_refuses_forced_acceptance(
     else:
         _, armed = arm(load, monkeypatch, spec, k, pcp=2)
         assert armed is None
+
+
+@pytest.mark.parametrize("arch", ["gfx942", "gfx950", "gfx1250"])
+@pytest.mark.parametrize("forced", [False, True], ids=["real-AL", "forced-AL"])
+def test_a_draft_arms_only_on_the_gpus_it_names(
+    load, monkeypatch, caplog, forced, arch
+):
+    """MiniMax-M3.1's `lossless_archs`: on another GPU the kernels are written
+    for, a warning and the greedy pair, or under forced acceptance a startup
+    refusal."""
+    archs = load("atom.models.minimax_m3.dspark").MiniMaxM3DSpark.lossless_archs
+    monkeypatch.setattr(_LosslessDraft, "lossless_archs", archs)
+    monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")
+    k = 7
+    spec = speculative_config(k, GOLDEN_AL[k] if forced else None)
+    if arch == "gfx950":
+        assert arm(load, monkeypatch, spec, k, arch=arch)[1] is not None
+    elif forced:
+        with pytest.raises(ValueError, match="needs the sampled draft"):
+            arm(load, monkeypatch, spec, k, arch=arch)
+    else:
+        with caplog.at_level("WARNING", logger="atom"):
+            assert arm(load, monkeypatch, spec, k, arch=arch)[1] is None
+        assert f"on gfx950 only; this GPU is {arch}" in caplog.text
 
 
 @pytest.mark.parametrize("forced", [False, True], ids=["real-AL", "forced-AL"])
