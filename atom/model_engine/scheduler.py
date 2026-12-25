@@ -74,6 +74,7 @@ from atom.model_engine.sequence import (
     new_token_ids,
     resumes_offload_prefill,
 )
+from atom.model_engine.soft_seat_cap import choose_soft_seat_cap
 from atom.model_engine.state_runtime import (
     DEFAULT_STATE_RUNTIME,
     StateMaintenanceOps,
@@ -134,7 +135,7 @@ class AdmissionDecision(NamedTuple):
     admitted request's prefill takes."""
 
     action: AdmissionAction
-    reason: str = ""  # REJECT: why
+    reason: str = ""  # REJECT: why; "seat cap" on a STOP at the seat cap
     is_out_of_budget: bool = False  # BLOCKED: by the step's budget
     start: int = 0  # where its forward starts
     chunk: int = 0  # its chunk, before allocation adjusts it
@@ -153,6 +154,7 @@ class AdmissionDecision(NamedTuple):
 # for one per waiting request on every probe.
 _REQUEUE = AdmissionDecision(AdmissionAction.REQUEUE)
 _PARK_COUNTED = AdmissionDecision(AdmissionAction.PARK_COUNTED)
+_SEAT_CAP_STOP = AdmissionDecision(AdmissionAction.STOP, reason="seat cap")
 
 
 @dataclasses.dataclass
@@ -1134,7 +1136,7 @@ class Scheduler:
             prefill_token_graphs and not config.enable_mixed_prefill_decode
         )
         self.max_num_seqs = config.max_num_seqs
-        self._init_mns_soft()
+        self.soft_seat_cap = choose_soft_seat_cap(config, self.max_num_seqs)
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self._unreserved_prefill_limits = PrefillLimits(self.max_num_batched_tokens)
         # DP prefill cost balancing, on whenever DP attention runs more than
@@ -1818,7 +1820,7 @@ class Scheduler:
                     num_running=len(self.running),
                     num_parked_remote_kv=self._num_parked_remote_kv,
                     prefix_bypass_left=self._prefix_bypass_limit(),
-                    seat_cap=self._admission_seat_cap(),
+                    seat_cap=self._admission_seat_cap()[0],
                     stop_when_uncertain=stop_when_uncertain,
                     is_lookup_detach_on=self._lookup_detach_on(),
                 )
@@ -1950,7 +1952,7 @@ class Scheduler:
                 admission.prefix_bypass_left -= 1
             return _PARK_COUNTED
         if admission.num_running >= admission.seat_cap:
-            return AdmissionDecision(AdmissionAction.STOP)
+            return _SEAT_CAP_STOP
         if seq.id in self._early_load.entries and self._still_loading(seq):
             # Its early load is in flight: nothing to prefill yet.
             return _PARK_COUNTED
@@ -2538,121 +2540,13 @@ class Scheduler:
         walk = self.blocked_head_walk
         return walk is not None and walk.walk_past(seq.id, time.monotonic())
 
-    def _init_mns_soft(self) -> None:
-        """Soft seat cap (ATOM_MNS_SOFT, 0 = off) and its escapes."""
-        soft = envs.ATOM_MNS_SOFT
-        self._mns_soft = soft if 0 < soft < self.max_num_seqs else 0
-        self._mns_escape_s = max(0.0, envs.ATOM_MNS_ESCAPE_WAIT_MS) / 1000.0
-        self._mns_escape_depth = max(0, envs.ATOM_MNS_ESCAPE_DEPTH)
-        self._mns_escape_decoded = max(0, envs.ATOM_MNS_ESCAPE_DECODED_TOKENS)
-        soft2 = envs.ATOM_MNS_SOFT2
-        self._mns_soft2 = (
-            soft2
-            if self._mns_soft and self._mns_soft < soft2 < self.max_num_seqs
-            else 0
-        )
-        self._mns_escape2_s = max(0.0, envs.ATOM_MNS_ESCAPE2_WAIT_MS) / 1000.0
-        # Why the last `_admission_seat_cap` escaped: depth / age / decoded / None.
-        self._mns_why: str | None = None
-        self._mns_stats = {
-            "held_s": 0.0,
-            "since": None,
-            "blocks": 0,
-            "escapes": 0,
-            "escapes2": 0,
-            "decoded": 0,
-            "passes_escaped": 0,
-            "last_log": time.time(),
-        }
-        if self._mns_soft:
-            logger.info(
-                "Soft seat cap: new requests admitted below %d seats (max_num_seqs "
-                "%d) unless the oldest waiting request has waited >= %.0f ms, >= %d "
-                "requests wait, or every running request decoded >= %d tokens "
-                "(0 = that escape off); the escape opens seats up to %d, the rest "
-                "after %.0f ms",
-                self._mns_soft,
-                self.max_num_seqs,
-                self._mns_escape_s * 1e3,
-                self._mns_escape_depth,
-                self._mns_escape_decoded,
-                self._mns_soft2 or self.max_num_seqs,
-                self._mns_escape2_s * 1e3,
-            )
-
-    def _admission_seat_cap(self) -> int:
-        """Seats new requests may fill this pass: `max_num_seqs`, or the soft cap
-        unless the waiting queue escapes it. With a second tier the escape opens
-        seats up to `ATOM_MNS_SOFT2` only; the rest open once the oldest waiting
-        request has waited `ATOM_MNS_ESCAPE2_WAIT_MS`."""
-        if not self._mns_soft:
-            return self.max_num_seqs
-        waiting = [seq for seq in self.waiting if seq.status == SequenceStatus.WAITING]
-        arrived = [seq.arrive_time for seq in waiting if seq.arrive_time > 0]
-        age = time.time() - min(arrived) if arrived else 0.0
-        if self._mns_soft2 and 0 < self._mns_escape2_s <= age:
-            return self.max_num_seqs
-        by_depth = bool(
-            self._mns_escape_depth and len(waiting) >= self._mns_escape_depth
-        )
-        by_age = bool(self._mns_escape_s > 0 and arrived and age >= self._mns_escape_s)
-        by_decoded = bool(waiting) and self._decoded_escape()
-        self._mns_why = (
-            "depth"
-            if by_depth
-            else "age" if by_age else "decoded" if by_decoded else None
-        )
-        if self._mns_why is not None:
-            return self._mns_soft2 or self.max_num_seqs
-        return self._mns_soft
-
-    def _decoded_escape(self) -> bool:
-        """Whether every running request has generated at least
-        `ATOM_MNS_ESCAPE_DECODED_TOKENS` tokens (False when off or none runs)."""
-        n = self._mns_escape_decoded
-        if n <= 0:
-            return False
-        running = [s for s in self.running if s.status == SequenceStatus.RUNNING]
-        return bool(running) and all(s.num_completion_tokens >= n for s in running)
-
-    def _count_mns_escape(self) -> None:
-        """A seat taken past the soft cap through an escape."""
-        st = self._mns_stats
-        st["escapes"] += 1
-        if self._mns_why == "decoded":
-            st["decoded"] += 1
-        if self._mns_soft2 and len(self.running) >= self._mns_soft2:
-            st["escapes2"] += 1
-
-    def _note_mns_soft(self, held: bool, seat_cap: int) -> None:
-        """Seconds a waiting request was held by the soft cap alone, its stops and
-        the passes that escaped it; one log line a minute."""
-        st, now = self._mns_stats, time.time()
-        if held:
-            st["blocks"] += 1
-            if st["since"] is None:
-                st["since"] = now
-        elif st["since"] is not None:
-            st["held_s"] += now - st["since"]
-            st["since"] = None
-        if seat_cap > self._mns_soft:
-            st["passes_escaped"] += 1
-        if now - st["last_log"] < 60.0:
-            return
-        st["last_log"] = now
-        held_s = st["held_s"] + (now - st["since"] if st["since"] is not None else 0)
-        logger.info(
-            "[MNS soft] cap %d / max %d: held %.1f s, stops %d, passes escaped %d, "
-            "seats past the cap %d (past tier 2: %d, by decoded tokens only: %d)",
-            self._mns_soft,
-            self.max_num_seqs,
-            held_s,
-            st["blocks"],
-            st["passes_escaped"],
-            st["escapes"],
-            st["escapes2"],
-            st["decoded"],
-        )
+    def _admission_seat_cap(self) -> tuple[int, str | None]:
+        """Seats new requests may fill now: `max_num_seqs`, or what the soft
+        seat cap leaves open (`SoftSeatCap.seat_cap`), with the escape that
+        opened seats past it."""
+        if self.soft_seat_cap is None:
+            return self.max_num_seqs, None
+        return self.soft_seat_cap.seat_cap(self.waiting, self.running)
 
     def _prefix_bypass_limit(self) -> int:
         """How many heads admission walks past once a request is parked that
@@ -3640,7 +3534,7 @@ class Scheduler:
                 else len(self.waiting)
             )
             waiting_requests = admittable_waiting + self._partial_prefill_count
-            free_slots = max(0, self.max_num_seqs - len(self.running))
+            free_slots = max(0, self._admission_seat_cap()[0] - len(self.running))
             decision = self.prefill_delayer.should_allow_prefill(
                 prefillable=prefillable,
                 pending_tokens=pending_tokens,
@@ -3735,6 +3629,8 @@ class Scheduler:
         # in arrival order. Each head's answer is `_admission_decision`'s, the
         # one the prefill probes' walk reads; this loop applies it.
         heads_left = self.prefill_order.phase2_heads
+        seat_cap, seat_why = self._admission_seat_cap()
+        seats_before = len(self.running)
         # Requests that keep their place, back at the head after the pass.
         prefix_waiters: deque[Sequence] = deque()
         admission = AdmissionPass(
@@ -3743,7 +3639,7 @@ class Scheduler:
             num_running=len(self.running),
             num_parked_remote_kv=self._num_parked_remote_kv,
             prefix_bypass_left=self._prefix_bypass_limit(),
-            seat_cap=self._admission_seat_cap(),
+            seat_cap=seat_cap,
             skipped_waiting_requests=skipped_waiting_requests,
             is_no_prefill_only=no_prefill_only,
         )
@@ -3797,12 +3693,9 @@ class Scheduler:
             if action is AdmissionAction.STOP:
                 self.waiting.appendleft(seq)
                 held_by_soft_cap = (
-                    admission.seat_cap < self.max_num_seqs
-                    and len(self.running) >= admission.seat_cap
+                    decision is _SEAT_CAP_STOP and seat_cap < self.max_num_seqs
                 )
                 break
-            if self._mns_soft and len(self.running) >= self._mns_soft:
-                self._count_mns_escape()
             start, chunk = decision.start, decision.chunk
             num_new_tokens = decision.num_new_tokens
             budget_remaining = decision.budget_remaining
@@ -4024,8 +3917,10 @@ class Scheduler:
             self._commit_calibration_arm()
             self._inflight_prefix_wait.pop(seq.id, None)
 
-        if self._mns_soft:
-            self._note_mns_soft(held_by_soft_cap, admission.seat_cap)
+        if self.soft_seat_cap is not None:
+            self.soft_seat_cap.note_pass(
+                held_by_soft_cap, seat_cap, seat_why, seats_before, len(self.running)
+            )
         # The prefill order's turn after admission, with the whole step.
         num_seqs_prefill, num_batched_tokens = self.prefill_order.after_admission(
             self,
