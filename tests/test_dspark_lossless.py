@@ -146,12 +146,13 @@ def test_kimi_k3_drafts_sample_the_whole_vocab(m, module, flavor):
     assert base(FakeDraftModel()) is None
 
 
-def lm_head(weight, tp_size, tp_rank=1):
-    """A `ParallelLMHead` as the draft reads it: rank ``tp_rank``'s slice of
-    the ``(vocab_size, hidden_size)`` ``weight``; called, the gathered logits
-    (DeepSeek-V4.1's ``get_logits``)."""
+def lm_head(weight, tp_size):
+    """A `ParallelLMHead` as the draft reads it: rank 1's slice (rank 0's at
+    TP1) of the ``(vocab_size, hidden_size)`` ``weight``; called, the gathered
+    logits (DeepSeek-V4.1's ``get_logits``)."""
     shard_size = VOCAB_SIZE // tp_size
-    start = tp_rank * shard_size if tp_size > 1 else 0
+    tp_rank = 1 if tp_size > 1 else 0
+    start = tp_rank * shard_size
 
     class Head:
         def __call__(self, hidden):
@@ -162,7 +163,7 @@ def lm_head(weight, tp_size, tp_rank=1):
     head = Head()
     head.weight = weight[start : start + shard_size]
     head.vocab_start_idx = start
-    head.tp_rank = tp_rank if tp_size > 1 else 0
+    head.tp_rank = tp_rank
     head.tp_size = tp_size
     return head
 
@@ -255,7 +256,8 @@ def test_m3_lossless_block_samples_its_heads_logits(
 ):
     """MiniMax-M3.1's sampled block gets the logits and the shard its greedy
     block scores with, and its confidence head the hidden the LM head reads,
-    a row a position. Under TP its confidence head needs the gathered logits."""
+    a row a position. With the confidence head on, its greedy block gathers the
+    logits under TP, and so does its sampled block."""
     cls = m.m3.MiniMaxM3DSpark
     assert cls.supports_lossless_draft and cls.lossless_block_verify
     model, hidden, seen = sampled_block_model(

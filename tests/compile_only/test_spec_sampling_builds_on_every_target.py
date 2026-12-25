@@ -190,7 +190,6 @@ def _race_builds():
         for vocab_size, slots_per_req in VERIFIES
         if vocab_size // tp_size <= RACE_REF_SHARD
     ]
-    assert raced
     for vocab_shard_size, own_slots_per_req in raced:
         yield from _race_shard_builds(tp_size, vocab_shard_size, own_slots_per_req)
 

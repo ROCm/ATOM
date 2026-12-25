@@ -278,9 +278,17 @@ class DSparkMarkovHead(nn.Module):
     def previous_token_embeds(
         self, anchor_ids: torch.Tensor, out_ids: torch.Tensor
     ) -> torch.Tensor:
-        """``W1[x_{k-1}]`` of every position of a sampled block, ``[B, T, r]``:
-        the confidence head's input, which the greedy op hands over and the
-        sampled one does not. ``anchor_ids [B]``, ``out_ids [B, T]``."""
+        """``W1[x_{k-1}]`` of every position of a sampled block: the confidence
+        head's input, which the greedy op hands over and the sampled one does
+        not.
+
+        Args:
+            anchor_ids: (batch_size,) the token before each block.
+            out_ids:    (batch_size, num_draft) the sampled block.
+
+        Returns:
+            (batch_size, num_draft, markov_rank)
+        """
         prev_ids = torch.cat([anchor_ids[:, None], out_ids[:, :-1]], dim=1)
         return self.markov_w1(prev_ids)
 
