@@ -119,18 +119,13 @@ def _hc_in(which: str, src, ch: Channels, geo: Geometry, knobs: dict) -> HCIn:
     return HCIn(name, src, geo.hc, out, inj, hc_names(which), bf16_out=bf, **kw)
 
 
-def experts_fmt(family: str, wfmt: str | None = None) -> str:
-    """The target experts' tensor format (``moe.MXFP4`` / ``FP8BLK``; ``LineMoE``'s ``wfmt``) of ``family``'s
-    programs: ``wfmt`` if given (the family's), else the family's.
+def experts_fmt(family: str) -> str:
+    """The target experts' tensor format (``LineMoE``'s ``wfmt``) of ``family``'s programs: ``moe.FP8BLK`` for
+    block-FP8, else ``moe.MXFP4``.
     """
     from atom.models.qwen38.mono.kernels.blocks import moe
 
-    allowed = (moe.FP8BLK,) if family == FP8BLOCK else (moe.MXFP4,)
-    if wfmt is None:
-        return allowed[0]
-    if wfmt not in allowed:
-        raise ValueError(f"Qwen Mono {family}: expert format {wfmt!r} not in {allowed}")
-    return wfmt
+    return moe.FP8BLK if family == FP8BLOCK else moe.MXFP4
 
 
 def experts_gate_mode(family: str, gate_mode: GateMode | None = None) -> GateMode:
@@ -146,11 +141,12 @@ def experts_gate_mode(family: str, gate_mode: GateMode | None = None) -> GateMod
     )
     if gate_mode is None:
         return allowed[0]
-    if GateMode(gate_mode) not in allowed:
+    gate_mode = GateMode(gate_mode)
+    if gate_mode not in allowed:
         raise ValueError(
             f"Qwen Mono {family}: expert gate mode {gate_mode!r} not in {allowed}"
         )
-    return GateMode(gate_mode)
+    return gate_mode
 
 
 def mlp_blocks(
@@ -158,13 +154,12 @@ def mlp_blocks(
     geo: Geometry,
     knobs: dict,
     family: str = QUARK,
-    wfmt: str | None = None,
     gate_mode: GateMode | None = None,
 ) -> list:
     """The MLP half: h1 -> the MLP HC -> MoE (router, gathered gate_up with the fused shared
     expert, gathered down + weighted combine into the streams) -> ``h_out``. The router's select
-    stage is left out (the gathered stages select from its partials). ``family`` / ``wfmt`` / ``gate_mode``: the
-    experts' format and gate / up layout (``experts_fmt`` / ``experts_gate_mode``).
+    stage is left out (the gathered stages select from its partials). ``family`` / ``gate_mode``: the experts'
+    format and gate / up layout (``experts_fmt`` / ``experts_gate_mode``).
     """
     moe_knobs = dict(knobs.get("moe", {}))
     moe_knobs["router"] = {"select": False, **moe_knobs.get("router", {})}
@@ -177,7 +172,7 @@ def mlp_blocks(
         combine,
         knobs=moe_knobs,
         base=knobs.get("moe_base", 0),
-        wfmt=experts_fmt(family, wfmt),
+        wfmt=experts_fmt(family),
         gate_mode=experts_gate_mode(family, gate_mode),
     )
     return [_hc_in("mlp", ch.h1, ch, geo, knobs)] + moe
@@ -188,7 +183,6 @@ def delta_blocks(
     knobs: dict | None = None,
     replay: int = 0,
     family: str = QUARK,
-    wfmt: str | None = None,
     gate_mode: GateMode | None = None,
 ) -> list:
     """GDN and MoE (after Native PLE on the PLE layer). ``replay``: the ReplaySSM record capacity (0: classic
@@ -222,7 +216,7 @@ def delta_blocks(
             HCWrite(geo.hc_count, ch.inj_a, publish=ch.h1, arg="h_in"),
             **_fp8(knobs.get("out_proj", {})),
         ),
-    ] + mlp_blocks(ch, geo, knobs, family, wfmt, gate_mode)
+    ] + mlp_blocks(ch, geo, knobs, family, gate_mode)
 
 
 def qsa_blocks(
@@ -230,7 +224,6 @@ def qsa_blocks(
     knobs: dict | None = None,
     table_width: int = 2048,
     family: str = QUARK,
-    wfmt: str | None = None,
     gate_mode: GateMode | None = None,
     *,
     raw_rows_per_page: int,
@@ -308,7 +301,7 @@ def qsa_blocks(
             HCWrite(geo.hc_count, ch.inj_a, arg="h_in", publish=ch.h1),
             **_fp8(knobs.get("o_proj", {})),
         ),
-    ] + mlp_blocks(ch, geo, knobs, family, wfmt, gate_mode)
+    ] + mlp_blocks(ch, geo, knobs, family, gate_mode)
 
 
 def mtp_bf16_blocks(
@@ -476,7 +469,6 @@ def compose_layer(
     table_width: int = 2048,
     family: str = QUARK,
     replay: int = 0,
-    wfmt: str | None = None,
     gate_mode: GateMode | None = None,
     *,
     raw_rows_per_page: int,
@@ -485,8 +477,7 @@ def compose_layer(
     named as the qsa program) with the scenario's schedule (``schedules.KNOBS``) -> (blocks, Program).
     ``table_width``: QSA's block-table bucket; ``family``: the checkpoint family (``FAMILIES``: the experts' format;
     the drafter's layer is BF16 in both); ``replay``: the GDN verify's ReplaySSM record capacity (0: classic);
-    ``wfmt`` / ``gate_mode``: the target experts' format and gate / up layout (``experts_fmt`` /
-    ``experts_gate_mode``; None: the family's default).
+    ``gate_mode``: the target experts' gate / up layout (``experts_gate_mode``; None: the family's default).
     ``raw_rows_per_page``: the rows a page of the raw index-key cache keeps, which the QSA and drafter ``Indexer`` address
     (``Kernels.raw_rows_per_page``: the one count, which ``QSAPools`` also checks the bound caches against).
     """
@@ -519,12 +510,11 @@ def compose_layer(
             knobs,
             table_width,
             family,
-            wfmt,
             gate_mode,
             raw_rows_per_page=raw_rows_per_page,
         )
     elif kind == "delta":
-        blocks = delta_blocks(geo, knobs, replay, family, wfmt, gate_mode)
+        blocks = delta_blocks(geo, knobs, replay, family, gate_mode)
     else:
         raise ValueError(f"unknown Flash layer kind {kind!r}")
     sched = schedule(knobs)

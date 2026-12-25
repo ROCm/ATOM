@@ -11,8 +11,7 @@
   later layer's are not, Mono is turned off for the deployment (``MonoUnsupported``; it serves Native).
 - ``FP8BLOCK``: the block-FP8 checkpoint (``Qwen/Qwen3.8-Flash-Next-FP8``): routed experts E4M3 with 128 x 128 fp32
   block scales, read in place from ATOM's ``Fp8MoEMethod`` tensors (``moe.FP8BLK``, ``GateMode.SEPARATED``); every
-  other projection as in
-  ``QUARK`` (ATOM's online PTPC FP8 rows). The shared expert is the experts' slot E
+  other projection as in ``QUARK`` (ATOM's online PTPC FP8 rows). The shared expert is the experts' slot E
   (``weights.fp8_experts_in_place``).
 """
 

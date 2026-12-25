@@ -47,11 +47,7 @@ from atom.models.qwen38.mono.kernels.device.ops import lane_max, pin_v, traced
 from atom.models.qwen38.mono.kernels.geometry import MoEGeometry
 from atom.models.qwen38.mono.kernels.program import PlanError, Scenario, Stage
 from atom.models.qwen38.mono.kernels.target import MI355X
-from atom.models.qwen38.mono.kernels.weights.aiter_moe import (
-    PAD_ALIGN,
-    shares_scale_dword,
-)
-from atom.mono.plan.shard import padded
+from atom.models.qwen38.mono.kernels.weights.aiter_moe import shares_scale_dword
 
 WAVES = MI355X.waves
 THREADS = MI355X.threads
@@ -203,23 +199,21 @@ class LineMoE(Block):
         cbase: int | None = None,
         chunk_reg: str = "s",
         wfmt: str = M.MXFP4,
-        gate_mode: GateMode = GateMode.INTERLEAVE,
+        *,
+        gate_mode: GateMode,
     ):
+        from atom.models.qwen38.mono.kernels.weights.aiter_moe import padded
+
         if dn_issue not in ("epi", "gu"):
             raise ValueError(f"LineMoE {name}: dn_issue {dn_issue!r}")
         if wfmt not in (M.MXFP4, M.FP8BLK):
             raise ValueError(f"LineMoE {name}: unknown expert format {wfmt!r}")
-        gate_mode = GateMode(gate_mode)
         # block-FP8 experts are stored unpadded; their units are twice MXFP4's bytes (and VGPRs): half as many in
         # flight keep the bytes in flight
         fp8 = wfmt == M.FP8BLK
         # ATOM's own tensors (``GateMode.SEPARATED``: FP8BLK, or MXFP4 read in place) keep the intermediate unpadded;
         # Mono's own MXFP4 copy (``GateMode.INTERLEAVE``) pads it
-        p_ = (
-            geo.inter
-            if gate_mode == GateMode.SEPARATED
-            else padded(geo.inter, PAD_ALIGN)
-        )
+        p_ = geo.inter if gate_mode == GateMode.SEPARATED else padded(geo.inter)
         slots, tslots = geo.top_k + geo.shared, geo.experts + geo.shared
         self.name, self.geo, self.x, self.logits, self.hcw = name, geo, x, logits, hcw
         self.w13 = M.Experts(

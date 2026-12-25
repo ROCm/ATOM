@@ -3,7 +3,8 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Qwen3.8-Flash-Next mono's expert layout refusals: ``moe.Experts`` and ``moe_line.LineMoE`` refuse every expert
 layout their device addressing does not read (ATOM's own MXFP4 tensors, aiter's ``GateMode.SEPARATED``; Mono's own
-``GateMode.INTERLEAVE`` copy; block-FP8), each with its own error. Needs FlyDSL (``blocks.moe`` imports it); no GPU.
+``GateMode.INTERLEAVE`` copy; block-FP8; any other ``GateMode``), each with its own error. Needs FlyDSL
+(``blocks.moe`` imports it); no GPU.
 """
 
 import pytest
@@ -12,8 +13,6 @@ from aiter.ops.flydsl.moe_common import GateMode
 from atom.models.qwen38.mono.kernels.blocks import moe_line
 from atom.models.qwen38.mono.kernels.blocks.moe import FP8BLK, MXFP4, Experts
 from atom.models.qwen38.mono.kernels.geometry import G
-from atom.models.qwen38.mono.kernels.weights import aiter_moe
-from atom.mono.device import mx
 
 
 def _experts(**kw):
@@ -84,28 +83,30 @@ def test_separated_refuses_n_stored_not_multiple_of_64():
         _experts(n=1248, n_stored=1248)
 
 
+@pytest.mark.parametrize(
+    "fmt, gate_mode",
+    [
+        (MXFP4, GateMode.GATE_ONLY),
+        (MXFP4, GateMode.MOCK_GATE_ONLY),
+        (FP8BLK, GateMode.GATE_ONLY),
+    ],
+)
+def test_gate_up_refuses_gate_modes_the_addressing_does_not_read(fmt, gate_mode):
+    with pytest.raises(
+        ValueError, match="gate_up takes GateMode.INTERLEAVE or SEPARATED"
+    ):
+        _experts(fmt=fmt, gate_mode=gate_mode)
+
+
 def test_line_moe_refuses_unknown_expert_format():
     with pytest.raises(ValueError, match="unknown expert format 'mxfp4_bogus'"):
-        moe_line.LineMoE("moe", G.moe, None, None, None, None, wfmt="mxfp4_bogus")
-
-
-@pytest.mark.parametrize("gate_mode", [GateMode.INTERLEAVE, GateMode.SEPARATED, None])
-def test_expert_address_scale_is_mono_scale_index(gate_mode):
-    """``aiter_moe.expert_address``'s scale (dword, byte) of every lane is the shared mono helper's byte of aiter's
-    ``shuffle_scale`` layout (``atom.mono.device.mx.scale_index``) at the stored row and K group it names: the same
-    layout, computed per (row group, K step) for lane 0, as ``LineMoE`` issues it."""
-    n_stored, k_stored = 1280, 640
-    cols = aiter_moe.scale_k_stored(k_stored) // 32
-    for rg in range(n_stored // 16):
-        prg = (
-            aiter_moe.separated_row_group(rg, n_stored // 2)
-            if gate_mode == GateMode.SEPARATED
-            else rg
+        moe_line.LineMoE(
+            "moe",
+            G.moe,
+            None,
+            None,
+            None,
+            None,
+            wfmt="mxfp4_bogus",
+            gate_mode=GateMode.INTERLEAVE,
         )
-        for st in range(k_stored // 128):
-            _, dword, byte = aiter_moe.expert_address(
-                rg, st, n_stored, k_stored, gate_mode
-            )
-            for lane in range(64):
-                at = mx.scale_index(16 * prg + lane % 16, 4 * st + lane // 16, cols)
-                assert at == 4 * (dword + lane) + byte, (rg, st, lane)

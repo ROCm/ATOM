@@ -223,24 +223,16 @@ class _Wiring:
 
         class Kernels:
             def __init__(
-                self,
-                name,
-                kinds,
-                geo,
-                replay=0,
-                family=QUARK,
-                wfmt=None,
-                gate_mode=None,
+                self, name, kinds, geo, replay=0, family=QUARK, gate_mode=None
             ):
                 self.family, self.io, self.served = family, set(), set()
-                self.wfmt = recipe.experts_fmt(family, wfmt)
                 self.gate_mode = recipe.experts_gate_mode(family, gate_mode)
 
             def build(self, batch, spec, width):
                 wiring.events.append(("build", batch, spec, width))
                 # the expert format and gate / up layout this shape's programs are composed for
-                # (``compose_layer(wfmt=, gate_mode=)``)
-                wiring.layouts.append((self.wfmt, self.gate_mode))
+                # (``compose_layer(family=, gate_mode=)``)
+                wiring.layouts.append((recipe.experts_fmt(self.family), self.gate_mode))
                 self.served.add((batch, spec, width))
 
             def kernel(self, kind, batch, spec, width):
@@ -384,16 +376,13 @@ def test_the_block_fp8_runner_never_plans_atoms_mxfp4_layout(monkeypatch):
 
 @pytest.mark.parametrize("family", [QUARK, FP8BLOCK])
 def test_kernels_built_outside_the_runner_plan_the_familys_default_experts(family):
-    # (``Kernels`` holds the format and layout it is built with: nothing set by an earlier runner reaches it)
+    # (``Kernels`` holds the layout it is built with: nothing set by an earlier runner reaches it)
     from atom.models.qwen38.mono import runner
 
     kernels = runner.Kernels("Qwen mono", ("delta",), G, family=family)
-    assert kernels.wfmt == (FP8BLK if family == FP8BLOCK else MXFP4)
     assert kernels.gate_mode == (
         GateMode.SEPARATED if family == FP8BLOCK else GateMode.INTERLEAVE
     )
-    with pytest.raises(ValueError, match="expert format"):
-        runner.Kernels("Qwen mono", ("delta",), G, family=FP8BLOCK, wfmt=MXFP4)
     with pytest.raises(ValueError, match="expert gate mode"):
         runner.Kernels(
             "Qwen mono", ("delta",), G, family=FP8BLOCK, gate_mode=GateMode.INTERLEAVE

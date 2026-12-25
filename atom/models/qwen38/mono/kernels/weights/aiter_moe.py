@@ -15,9 +15,8 @@ expert ``e`` (a fused shared expert is the last slot):
 - ``w2`` [E, H, P / 2]: K (the intermediate) padded with zero codes;
 - ``w2_scale`` [E, H, P / 32];
 
-then lays them out as aiter's ``moe_shuffle_weight`` / ``moe_shuffle_scale`` do (gfx950, ``is_guinterleave=True``):
-gate / up interleaved per 16-row block, then the (16, 16) shuffle of ``atom.mono.weights.packing``'s
-``pack_a16w4_weight`` / ``pack_a16w4_scale``. After that, for an expert's [N, K] weight (``N = 2 P``
+then shuffles them in place with aiter's ``moe_shuffle_weight`` / ``moe_shuffle_scale``
+(gfx950, ``is_guinterleave=True``). After that, for an expert's [N, K] weight (``N = 2 P``
 for ``w13``, ``H`` for ``w2``) in **16-row blocks** ``b`` and **128-K steps** ``s``
 (``S = K / 128`` steps; ``w13``'s blocks interleave gate and up: block ``2 j`` is gate rows
 ``16 j ..``, block ``2 j + 1`` up rows ``16 j ..``):
@@ -29,9 +28,6 @@ for ``w13``, ``H`` for ``w2``) in **16-row blocks** ``b`` and **128-K steps** ``
   dword ``((b // 2) * S / 2 + s // 2) * 64 + l``: a dword per lane holds two blocks x two
   steps. The tensor is 2D ``[E * N, K / 32]`` uint8 (row-major in memory, as above).
 
-That is aiter's ``shuffle_scale`` byte of (row, K group), ``atom.mono.device.mx.scale_index``; ``expert_address``
-computes it per (row group, K step) for lane 0, as ``LineMoE`` issues it.
-
 Expert ``e``'s weights start at byte ``e * N * K / 2`` and its scales at ``e * N * K / 32``.
 This module builds that layout from row-major MXFP4 (``atom_experts``) and checks it (the
 ``aiter.a8w4.moe`` / ``aiter.e8m0.moe`` layouts of ``weights.source``).
@@ -40,8 +36,6 @@ This module builds that layout from row-major MXFP4 (``atom_experts``) and check
 import torch
 
 from atom.models.qwen38.mono.kernels.weights.layer import MXLinear
-from atom.mono.plan.shard import padded
-from atom.mono.weights.packing import pack_a16w4_scale, pack_a16w4_weight
 
 PAD_ALIGN = 256  # Atom pads the intermediate (and hidden) to a multiple of 256
 FP4X2 = getattr(torch, "float4_e2m1fn_x2", torch.uint8)
@@ -52,6 +46,18 @@ SCALE_K_ALIGN = (
 )
 
 
+def scale_k_stored(k_stored: int) -> int:
+    """The scale codes' stored K of a slot whose weights store K ``k_stored``: rounded up to ``SCALE_K_ALIGN``
+    (aiter's ``shuffle_scale``; not ``padded``, ATOM's intermediate padding). The one rule for the codes' slot
+    stride (``scale_slot_bytes``) and their K-step pairs (``expert_address``)."""
+    return -(-k_stored // SCALE_K_ALIGN) * SCALE_K_ALIGN
+
+
+def scale_slot_bytes(n_stored: int, k_stored: int) -> int:
+    """One expert slot's E8M0 scale codes in bytes (one a row and 32 K of ``scale_k_stored``)."""
+    return n_stored * scale_k_stored(k_stored) // 32
+
+
 def _separated(gate_mode) -> bool:
     """Whether ``gate_mode`` (aiter's ``GateMode``; None: the down projection, no gate / up) is ``SEPARATED``: gate
     rows, then up rows."""
@@ -59,19 +65,7 @@ def _separated(gate_mode) -> bool:
         return False
     from aiter.ops.flydsl.moe_common import GateMode
 
-    return GateMode(gate_mode) == GateMode.SEPARATED
-
-
-def scale_k_stored(k_stored: int) -> int:
-    """The scale codes' stored K of a slot whose weights store K ``k_stored``: rounded up to ``SCALE_K_ALIGN``
-    (aiter's ``shuffle_scale``; not ``PAD_ALIGN``, ATOM's intermediate padding). The one rule for the codes' slot
-    stride (``scale_slot_bytes``) and their K-step pairs (``expert_address``)."""
-    return padded(k_stored, SCALE_K_ALIGN)
-
-
-def scale_slot_bytes(n_stored: int, k_stored: int) -> int:
-    """One expert slot's E8M0 scale codes in bytes (one a row and 32 K of ``scale_k_stored``)."""
-    return n_stored * scale_k_stored(k_stored) // 32
+    return gate_mode == GateMode.SEPARATED
 
 
 def separated_row_group(rg, rows_per_half: int):
@@ -112,48 +106,42 @@ def shares_scale_dword(gate_mode) -> bool:
     return not _separated(gate_mode)
 
 
+def padded(n: int) -> int:
+    return -(-n // PAD_ALIGN) * PAD_ALIGN
+
+
 # ------------------------------------------------------------------ shuffles (aiter's, gfx950)
 
 
-def _interleaved_rows(x: torch.Tensor) -> torch.Tensor:
-    """[E, N, C] with gate rows ``0 .. N / 2`` and up rows ``N / 2 .. N`` -> its 16-row blocks gate / up interleaved
-    (``2 j``: gate rows ``16 j ..``; ``2 j + 1``: up rows ``16 j ..``), aiter's gfx950 ``is_guinterleave`` row order.
-    """
-    e, n, c = x.shape
-    return x.reshape(e, 2, n // 32, 16, c).transpose(1, 2).reshape(e, n, c)
-
-
 def shuffle_weight(w: torch.Tensor, gate_up: bool) -> torch.Tensor:
-    """aiter ``shuffle_weight(layout=(16, 16), is_guinterleave=True)`` of [E, N, K / 2] bytes: with ``gate_up``
-    (``GateMode.INTERLEAVE``) the 16-row blocks interleaved, then ``packing.pack_a16w4_weight``'s (16, 16) shuffle.
-    Without ``gate_up`` it is the ``GateMode.SEPARATED`` (plain ``shuffle_weight``) layout too.
-    """
+    """aiter ``shuffle_weight(layout=(16, 16), is_guinterleave=True)`` of [E, N, K / 2] bytes."""
     e, n, kb = w.shape
     w = w.view(torch.uint8)
     if gate_up:
-        w = _interleaved_rows(w)
-    return pack_a16w4_weight(w).reshape(e, n, kb)
+        x = w.reshape(e, 2, n // 32, 16, kb // 64, 4, 16).permute(0, 2, 1, 4, 5, 3, 6)
+    else:
+        x = w.reshape(e, n // 16, 16, kb // 64, 4, 16).permute(0, 1, 3, 4, 2, 5)
+    return x.contiguous().reshape(e, n, kb)
 
 
 def shuffle_scale(s: torch.Tensor, experts: int, gate_up: bool) -> torch.Tensor:
-    """aiter ``shuffle_scale(is_guinterleave=True)`` of [E * N, K / 32] codes (K / 32 % 8 == 0): with ``gate_up``
-    (``GateMode.INTERLEAVE``) the 16-row blocks interleaved, then ``packing.pack_a16w4_scale``'s shuffle. Without
-    ``gate_up`` it is the ``GateMode.SEPARATED`` (plain ``shuffle_scale``) layout too.
-    """
+    """aiter ``shuffle_scale(is_guinterleave=True)`` of [E * N, K / 32] codes (K / 32 % 8 == 0)."""
     rows, kg = s.shape
+    n = rows // experts
     s = s.view(torch.uint8)
     if kg % 8:
         raise ValueError(
             f"shuffle_scale: K / 32 = {kg} must be a multiple of 8 (pad K to 256)"
         )
-    if rows % experts or rows // experts % 32:
-        raise ValueError(
-            f"shuffle_scale: {rows} rows must be {experts} experts of a multiple of 32 rows each"
-        )
     if gate_up:
-        s = _interleaved_rows(s.reshape(experts, rows // experts, kg))
-    # (``pack_a16w4_scale`` pads the rows to 256: the layout is row-tile major, so the first ``rows`` are these)
-    return pack_a16w4_scale(s.reshape(rows, kg))[: rows * kg].reshape(rows, kg)
+        x = s.reshape(experts, 2, n // 32, 16, kg // 8, 2, 4).permute(
+            0, 2, 4, 6, 3, 5, 1
+        )
+    else:
+        x = s.reshape(experts, n // 32, 2, 16, kg // 8, 2, 4).permute(
+            0, 1, 4, 6, 3, 5, 2
+        )
+    return x.contiguous().reshape(rows, kg)
 
 
 # ------------------------------------------------------------------ Atom's tensors from row-major MXFP4
@@ -183,7 +171,7 @@ def atom_experts(
             (torch.cat((p, s.packed[None])), torch.cat((c, s.codes[None])))
             for (p, c), s in zip(mats, shared, strict=True)
         ]
-    slots, p_, dev = mats[0][0].shape[0], padded(inter, PAD_ALIGN), gate.packed.device
+    slots, p_, dev = mats[0][0].shape[0], padded(inter), gate.packed.device
     w13 = torch.zeros(slots, 2 * p_, hidden // 2, dtype=torch.uint8, device=dev)
     s13 = torch.zeros(slots, 2 * p_, hidden // 32, dtype=torch.uint8, device=dev)
     for half, (p, c) in enumerate(mats[:2]):

@@ -129,7 +129,14 @@ class Experts:
     def __post_init__(self):
         if self.gate_up != (self.gate_mode is not None):
             raise ValueError(f"{self}: gate_up takes a gate_mode, down none")
-        sep = self.gate_up and GateMode(self.gate_mode) == GateMode.SEPARATED
+        if self.gate_up and self.gate_mode not in (
+            GateMode.INTERLEAVE,
+            GateMode.SEPARATED,
+        ):
+            raise ValueError(
+                f"{self}: gate_up takes GateMode.INTERLEAVE or SEPARATED, the layouts the addressing reads"
+            )
+        sep = self.gate_mode == GateMode.SEPARATED
         if self.fmt == FP8BLK:
             if (
                 self.n != self.n_stored
@@ -1132,7 +1139,8 @@ def moe_blocks(
     knobs: dict | None = None,
     base: int = 0,
     wfmt: str = MXFP4,
-    gate_mode: GateMode = GateMode.INTERLEAVE,
+    *,
+    gate_mode: GateMode,
 ) -> list[Block]:
     """The target's MoE: the Router's GEMV (from ``x_bf16``, BF16) -> ``moe_line.LineMoE`` (the routing selected in
     every line CTA from the Router's partials; gate_up with the fused shared expert, SwiGLU, down and the weighted

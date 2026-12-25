@@ -30,7 +30,6 @@ from atom.models.qwen38.mono.kernels.recipe import (
     FP8BLOCK,
     QUARK,
     compose_layer,
-    experts_fmt,
     experts_gate_mode,
     rope_tables,
 )
@@ -78,16 +77,13 @@ class Kernels:
         device="cuda",
         replay: int = 0,
         family: str = QUARK,
-        wfmt: str | None = None,
         gate_mode: GateMode | None = None,
     ):
         self.name, self.kinds, self.geo = name, kinds, geo
-        self.family = family  # the checkpoint family (``recipe.FAMILIES``)
-        # the target experts' format and gate / up layout every program of these kernels is planned for, fixed for
-        # their lifetime: ``recipe.experts_fmt`` (Quark ``moe.MXFP4``, block-FP8 ``FP8BLK``) and
-        # ``recipe.experts_gate_mode`` (aiter's ``GateMode``: Quark ``INTERLEAVE``, Mono's own copy, or
+        self.family = family  # the checkpoint family (``recipe.FAMILIES``: the experts' format, ``experts_fmt``)
+        # the target experts' gate / up layout every program of these kernels is planned for, fixed for their
+        # lifetime: ``recipe.experts_gate_mode`` (aiter's ``GateMode``: Quark ``INTERLEAVE``, Mono's own copy, or
         # ``SEPARATED``, ATOM's MXFP4 tensors in place; block-FP8 ``SEPARATED``)
-        self.wfmt = experts_fmt(family, wfmt)
         self.gate_mode = experts_gate_mode(family, gate_mode)
         self.replay = replay  # the GDN verify's ReplaySSM record capacity (0: classic)
         self.device = torch.device(device)
@@ -122,7 +118,6 @@ class Kernels:
                 table_width=width,
                 family=self.family,
                 replay=self.replay,
-                wfmt=self.wfmt,
                 gate_mode=self.gate_mode,
                 raw_rows_per_page=self.raw_rows_per_page,
             )
@@ -372,9 +367,9 @@ class TargetRunner:
             # (one layout per program). Quark: ATOM's own MXFP4 tensors read in place (``GateMode.SEPARATED``) when
             # layer 0 holds them in that layout (``weights.native_experts``), else Mono's own copy for every layer
             # (``GateMode.INTERLEAVE``). The block-FP8 family reads ATOM's experts in place (``FP8BLK``,
-            # ``GateMode.SEPARATED``, ``fp8_experts_in_place``).
+            # ``fp8_experts_in_place``), in its one layout (None: ``recipe.experts_gate_mode``'s ``SEPARATED``).
             if fp8:
-                first, why, gate_mode = None, "", GateMode.SEPARATED
+                first, why, gate_mode = None, "", None
             else:
                 first, why = native_experts(layers[0], 0, geo, MoEArgs())
                 gate_mode = GateMode.INTERLEAVE if first is None else GateMode.SEPARATED
@@ -430,14 +425,12 @@ class TargetRunner:
                 )
             elif native:
                 logger.info(
-                    "Qwen mono: ATOM's MXFP4 experts read in place (%s) for %d layers",
-                    gate_mode,
+                    "Qwen mono: ATOM's MXFP4 experts read in place for %d layers",
                     len(self.layers),
                 )
             else:
                 logger.info(
-                    "Qwen mono: own A8W4 expert copies (%s) for %d layers (%s)",
-                    gate_mode,
+                    "Qwen mono: own A8W4 expert copies for %d layers (%s)",
                     len(self.layers),
                     why,
                 )
