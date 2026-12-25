@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from atom.config import Config, SpeculativeConfig, get_hf_config
-from atom.spec_decode.block_drafter import DFLASH2_BLOCK_DRAFTER
+from atom.spec_decode.block_drafter import DFLASH2_BLOCK_DRAFTER, DSPARK_BLOCK_DRAFTER
 from atom.spec_decode.dflash2_contract import validate_dflash2_admission
 
 # `Qwen/Qwen3.8-27B`'s config.json, its vision tower left out.
@@ -191,7 +191,7 @@ def test_speculative_config_preserves_native_dflash2_without_dspark_rewrite():
         architectures=["DFlash2DraftModel"],
         dflash_config=dflash.copy(),
     )
-    SpeculativeConfig.hf_config_override(hf, model_path=None)
+    SpeculativeConfig.hf_config_override(hf, model_path=None, method="dflash")
     assert hf.architectures == ["DFlash2DraftModel"]
     assert hf.dflash_config == dflash
     assert hf.dspark_target_layer_ids == dflash["target_layer_ids"]
@@ -208,8 +208,8 @@ def test_speculative_config_preserves_native_dflash2_without_dspark_rewrite():
 @pytest.mark.parametrize(
     ("method", "architecture"),
     [
-        ("dspark", "DFlash2DraftModel"),
         ("dflash", "K3DSparkGQAModel"),
+        ("dflash", "DSparkMiniMaxDraftModel"),
     ],
 )
 def test_dflash2_architecture_and_public_method_must_match(method, architecture):
@@ -287,3 +287,33 @@ def test_dflash2_parallel_runtime_restrictions_fail_fast(change, message):
     runtime.update(change)
     with pytest.raises(ValueError, match=message):
         validate_dflash2_admission(draft, target, 7, **runtime)
+
+
+def test_dflash2_architecture_under_dspark_is_muse_spark_draft():
+    """Muse-Spark-Open's DFlash2 draft shares the architecture name; under
+    --method dspark it stays a standalone DSpark draft, not native DFlash2."""
+    from atom.config import is_muse_dflash2_draft, spec_uses_dflash2
+
+    hf = SimpleNamespace(
+        model_type="qwen3",
+        architectures=["DFlash2DraftModel"],
+        dflash_config={
+            "block_size": 8,
+            "target_layer_ids": [5, 19, 33, 47, 61],
+            "mask_token_id": 248070,
+        },
+    )
+    SpeculativeConfig.hf_config_override(hf, model_path=None, method="dspark")
+    assert hf.dspark_with_draft
+
+    spec = SpeculativeConfig.__new__(SpeculativeConfig)
+    spec.method = "dspark"
+    spec.draft_model_hf_config = hf
+    spec.block_drafter_profile = DSPARK_BLOCK_DRAFTER
+    assert is_muse_dflash2_draft(spec)
+    assert not spec_uses_dflash2(spec)
+
+    spec.method = "dflash"
+    spec.block_drafter_profile = DFLASH2_BLOCK_DRAFTER
+    assert not is_muse_dflash2_draft(spec)
+    assert spec_uses_dflash2(spec)

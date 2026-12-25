@@ -673,11 +673,17 @@ def test_generic_checkpoint_coverage_uses_profile_layer_count(profile_id, layers
     assert not any(name.startswith(("embed_tokens.", "lm_head.")) for name in names)
 
 
-def test_native_registry_uses_only_generic_model():
+def test_arch_table_keeps_muse_and_native_profiles_build_their_own_model():
+    # The arch table's DFlash2DraftModel entry is Muse-Spark-Open's (--method
+    # dspark); --method dflash builds the resolved profile's model instead.
     drafter = _LOAD("atom.spec_decode.drafter")
+    contract = _LOAD("atom.spec_decode.dflash2_contract")
 
     assert drafter.support_draft_model_arch_dict["DFlash2DraftModel"].endswith(
-        ".DFlash2Model"
+        ".MuseSparkDFlash2"
+    )
+    assert all(
+        "muse" not in profile.model_class for profile in contract.DFLASH2_PROFILES
     )
 
 
