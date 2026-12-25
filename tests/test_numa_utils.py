@@ -235,6 +235,13 @@ def test_l3_gives_each_gpu_of_a_node_its_own_domain(l3):
     assert {gpu: bound_cpus(l3, gpu) for gpu in want} == want
 
 
+def test_without_the_switch_each_gpu_binds_its_whole_node(l3, monkeypatch):
+    """The same L3 caches, ATOM_NUMA_BIND_L3 unset: the node bind alone."""
+    monkeypatch.delenv("ATOM_NUMA_BIND_L3")
+    for gpu, bus in enumerate(HIP_BUSES):
+        assert bound_cpus(l3, gpu) == NODE_CPUS[NODE_OF_BUS[bus]]
+
+
 def test_l3_wraps_when_a_node_has_fewer_domains_than_gpus(box, monkeypatch, tmp_path):
     l3_domains(monkeypatch, tmp_path, 2)  # two domains a node for its four GPUs
     want = {1: {0, 1}, 3: {2, 3}, 5: {0, 1}, 7: {2, 3}}
