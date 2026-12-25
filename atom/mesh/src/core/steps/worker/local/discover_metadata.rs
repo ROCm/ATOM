@@ -62,7 +62,9 @@ async fn get_json_fallback(
 ) -> Result<Value, String> {
     // FIXME: This fallback logic should be removed together with /get_server_info
     // and /get_model_info endpoints in http_server.py
-    warn!(
+    // debug: vLLM serves neither endpoint, so periodic reads (--pd-decode-dp-ranks
+    // re-reads the decode DP size every 10 s) would log this on every read.
+    debug!(
         concat!(
             "Endpoint '/{}' returned 404, falling back to '/get_{}' for backward compatibility. ",
             "The '/get_{}' endpoint is deprecated and will be removed in a future version. ",

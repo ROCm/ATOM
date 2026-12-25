@@ -99,6 +99,34 @@ fn body_carries_prompt_ids(body: &Value) -> bool {
         .is_some_and(|ids| !ids.is_empty())
 }
 
+/// `--pd-decode-after-prefill` with vLLM: the prompt token ids P rendered, from its
+/// answer to `"return_token_ids": true`, or None when absent or unusable (D then
+/// renders the request itself, as without the carry).
+fn prefill_prompt_ids(body: &[u8]) -> Option<Value> {
+    let mut answer: Value = serde_json::from_slice(body).ok()?;
+    let ids = answer.as_object_mut()?.remove("prompt_token_ids")?;
+    ids.as_array()
+        .is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_u64))
+        .then_some(ids)
+}
+
+/// Moves `ids` into the decode body's `kv_transfer_params.prompt_token_ids`
+/// (vLLM's PD format: D reuses them instead of rendering `messages`). Returns
+/// how many were carried; 0 leaves the body as it was.
+fn carry_decode_prompt_ids(decode_body: &mut Value, ids: Value) -> usize {
+    let n = ids.as_array().map_or(0, Vec::len);
+    match decode_body
+        .get_mut("kv_transfer_params")
+        .and_then(Value::as_object_mut)
+    {
+        Some(kv) if n > 0 => {
+            kv.insert("prompt_token_ids".to_string(), ids);
+            n
+        }
+        _ => 0,
+    }
+}
+
 /// One newline-terminated JSON line. Compact serde output escapes every
 /// control character inside strings, so the only raw `\n` is the terminator.
 fn json_line(value: &Value) -> Result<bytes::Bytes, serde_json::Error> {
@@ -1555,8 +1583,8 @@ impl PDRouter {
     async fn dispatch_vllm_push_internal(
         &self,
         headers: Option<&HeaderMap>,
-        prefill_request_json: Value,
-        decode_request_json: Value,
+        mut prefill_request_json: Value,
+        mut decode_request_json: Value,
         context: PDRequestContext<'_>,
         placement: Arc<ReservedPair>,
         _start_time: Instant,
@@ -1584,6 +1612,16 @@ impl PDRouter {
             decode_url: decode.url(),
         }
         .emit();
+
+        // `--pd-decode-after-prefill`: D's leg is built after P answers, so P's
+        // rendered prompt ids can ride on it and D skips its own render.
+        let carry_ids = self.pd_decode_after_prefill;
+        if carry_ids {
+            if let Some(obj) = prefill_request_json.as_object_mut() {
+                obj.insert("return_token_ids".to_string(), Value::Bool(true));
+            }
+        }
+        let (ids_tx, mut ids_rx) = tokio::sync::oneshot::channel::<Value>();
 
         // Mooncake coordinates KV transfer out of band. Keep prefill owned until
         // decode succeeds, then allow its drain to complete independently.
@@ -1635,8 +1673,17 @@ impl PDRouter {
             );
             // Drain body so the connection can be reused. A 200 means P finished
             // (`max_tokens=1`) and its KV waits for D's pull, so a body-read
-            // error here does not fail the request.
-            if let Err(error) = res.drain().await {
+            // error here does not fail the request (D then renders on its own).
+            if carry_ids {
+                match res.bytes().await {
+                    Ok(body) => {
+                        if let Some(ids) = prefill_prompt_ids(&body) {
+                            let _ = ids_tx.send(ids);
+                        }
+                    }
+                    Err(error) => warn!(%error, "failed to read prefill response"),
+                }
+            } else if let Err(error) = res.drain().await {
                 warn!(%error, "failed to drain prefill response");
             }
             Ok(())
@@ -1648,6 +1695,10 @@ impl PDRouter {
             if let Err(failure) = prefill_task.completion().await {
                 return failure.into_response();
             }
+            let carried = ids_rx.try_recv().map_or(0, |ids| {
+                carry_decode_prompt_ids(&mut decode_request_json, ids)
+            });
+            debug!(carried, "prompt token ids carried from prefill to decode");
         }
 
         // D request: client sees the streamed (or buffered) response from D.
@@ -4651,6 +4702,39 @@ mod tests {
             assert_eq!(sent["authorization"], "Bearer dkey");
             assert_eq!(sent["x-request-id"], "rid-7");
         }
+    }
+
+    #[test]
+    fn prefill_prompt_ids_take_only_a_usable_list() {
+        let ids = |v: Value| prefill_prompt_ids(&serde_json::to_vec(&v).unwrap());
+        assert_eq!(
+            ids(json!({"id": "x", "prompt_token_ids": [0, 5, 129279], "choices": []})),
+            Some(json!([0, 5, 129279]))
+        );
+        assert_eq!(ids(json!({"choices": []})), None);
+        assert_eq!(ids(json!({"prompt_token_ids": null})), None);
+        assert_eq!(ids(json!({"prompt_token_ids": []})), None);
+        assert_eq!(ids(json!({"prompt_token_ids": [1, -2]})), None);
+        assert_eq!(ids(json!({"prompt_token_ids": [1, "2"]})), None);
+        assert_eq!(prefill_prompt_ids(b"not json"), None);
+    }
+
+    #[test]
+    fn carry_decode_prompt_ids_moves_them_into_kv_transfer_params() {
+        let mut body = json!({"messages": [], "kv_transfer_params": {"do_remote_prefill": true}});
+        assert_eq!(carry_decode_prompt_ids(&mut body, json!([1, 2, 3])), 3);
+        assert_eq!(
+            body["kv_transfer_params"]["prompt_token_ids"],
+            json!([1, 2, 3])
+        );
+        assert_eq!(body["kv_transfer_params"]["do_remote_prefill"], true);
+        // No kv_transfer_params object, or nothing to carry: the body is left as it was.
+        let mut plain = json!({"messages": []});
+        assert_eq!(carry_decode_prompt_ids(&mut plain, json!([1])), 0);
+        assert_eq!(plain, json!({"messages": []}));
+        let mut empty = json!({"kv_transfer_params": {}});
+        assert_eq!(carry_decode_prompt_ids(&mut empty, json!([])), 0);
+        assert_eq!(empty, json!({"kv_transfer_params": {}}));
     }
 
     #[tokio::test]
