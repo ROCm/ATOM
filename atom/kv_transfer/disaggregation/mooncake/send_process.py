@@ -44,6 +44,9 @@ SEND_PROCESS_RESERVE_BYTES = 1 << 30
 # The child's GIL switch interval: a thread an RDMA write or a socket woke takes the
 # GIL from a busy holder after this long, not CPython's 5 ms.
 SWITCH_INTERVAL_S = 0.001
+# How long a stopping send process still sends the notifications handed over:
+# under `StageLink.close`'s 5 s wait for it.
+NOTIFIER_DRAIN_S = 4.0
 # What the stage's config and registration set for the send path; the rest is
 # `_init_transfer_state`'s, as in the stage.
 STATE_KEYS = (
@@ -372,8 +375,9 @@ class ReadyTable:
 
 
 class Notifier:
-    """One thread makes the sends handed to `put`, in the order they came; the
-    first send that raises ends it, leaving its exception in `error`."""
+    """One thread makes the sends handed to `put`, in the order they came. A send
+    that raises is retried once, then dropped, as the caller's send would have
+    failed; only a failure of the loop itself ends it, leaving it in `error`."""
 
     def __init__(self, send) -> None:
         self._send = send
@@ -387,10 +391,23 @@ class Notifier:
     def put(self, addr: str, parts: list, repeat: int = 1) -> None:
         self._queue.put((addr, parts, repeat))
 
+    def close(self, timeout_s: float) -> None:
+        """Make the sends already handed over, for at most ``timeout_s``."""
+        self._queue.put(None)
+        self.thread.join(timeout_s)
+
     def _run(self) -> None:
         try:
-            while True:
-                self._send(*self._queue.get())
+            while (message := self._queue.get()) is not None:
+                # A failed send dropped its socket: the retry connects a new one.
+                for attempt in ("retrying", "dropped"):
+                    try:
+                        self._send(*message)
+                        break
+                    except Exception:
+                        logger.exception(
+                            "notification to %s failed, %s", message[0], attempt
+                        )
         except BaseException as exc:
             self.error = exc
             logger.exception("notifier failed: no further notification goes out")
@@ -594,12 +611,8 @@ def child_main(spec: SendProcessSpec, from_stage, to_stage) -> None:
     from atom.utils import enable_orphan_reaping, set_process_title
 
     enable_orphan_reaping()  # first: a dead stage takes this process with it
-    # Before `serve` builds Mooncake's engine, which reads MC_* then.
-    child_env = setup_pd_send_process(envs.ATOM_PD_SEND_CHILD_ENV)
     set_process_title(spec.label)
     logger.addFilter(_LogPrefix(f"[pd-send pp{spec.state['pp_rank']}]"))
-    if child_env:
-        logger.info("ATOM_PD_SEND_CHILD_ENV set %s", child_env)
     lock = threading.Lock()
 
     def report(kind: str, payload) -> None:
@@ -609,6 +622,10 @@ def child_main(spec: SendProcessSpec, from_stage, to_stage) -> None:
     sys.setswitchinterval(SWITCH_INTERVAL_S)
     started = time.monotonic()
     try:
+        # Before `serve` builds Mooncake's engine, which reads MC_* then.
+        child_env = setup_pd_send_process(envs.ATOM_PD_SEND_CHILD_ENV)
+        if child_env:
+            logger.info("ATOM_PD_SEND_CHILD_ENV set %s", child_env)
         torch.cuda.set_device(spec.state["_cuda_device"])
         opened: dict[bytes, int] = {}
         views = _open_views(spec, opened)
@@ -635,11 +652,14 @@ def child_main(spec: SendProcessSpec, from_stage, to_stage) -> None:
 
     def watch_notifier() -> None:
         connector._notifier.thread.join()
-        report(FATAL, f"notifier exited: {connector._notifier.error!r}")
+        if connector._notifier.error is not None:  # not a `close`
+            report(FATAL, f"notifier exited: {connector._notifier.error!r}")
 
     for watch in (watch_listener, watch_notifier):
         threading.Thread(target=watch, name="pd-send-watch", daemon=True).start()
     _follow_stage(connector, from_stage)
+    # A write-done handed over before the STOP still reaches its decode.
+    connector._notifier.close(NOTIFIER_DRAIN_S)
     os._exit(0)
 
 

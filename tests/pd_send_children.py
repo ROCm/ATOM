@@ -68,9 +68,13 @@ def stage_with_blocked_child(spec):
     send_process.StageLink(spec)
 
 
+class Gone(BaseException):
+    """What ends a notifier's loop: not a failed send, which costs one message."""
+
+
 class _NotifierFails:
-    """A served connector: its listener stays up, its notifier's first send raises,
-    naming the GIL switch interval the process runs at."""
+    """A served connector: its listener stays up, its notifier's loop dies, naming
+    the GIL switch interval and the ATOM_PD_SEND_CHILD_ENV value it runs with."""
 
     engine_id = "engine"
     _listener_error = None
@@ -83,7 +87,10 @@ class _NotifierFails:
         from atom.kv_transfer.disaggregation.mooncake.send_process import Notifier
 
         def gone(addr, parts, repeat=1):
-            raise ConnectionError(f"gone at switch interval {sys.getswitchinterval()}")
+            child_env = os.environ.get("ATOM_TEST_PD_SEND_CHILD")
+            raise Gone(
+                f"switch interval {sys.getswitchinterval()}, child env {child_env}"
+            )
 
         self._notifier = Notifier(gone)
         self._notifier.put("tcp://decode:1", [b"write_ack"])
