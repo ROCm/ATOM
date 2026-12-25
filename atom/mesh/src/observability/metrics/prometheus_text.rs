@@ -1,7 +1,14 @@
-//! An engine's `/metrics` body (Prometheus text), read with the crate's parser,
-//! `openmetrics-parser`, with which [`super::engine_metrics`] merges such bodies: the
-//! samples of the metrics a caller names, by the name the engine writes, and their
-//! labels by name.
+//! An engine's `/metrics` body (Prometheus text), read in two ways.
+//!
+//! With the crate's parser, `openmetrics-parser` ([`PrometheusText`]): the samples of
+//! the metrics a caller names, by the name the engine writes, and their labels by name.
+//!
+//! Line by line ([`descriptor`], [`Sample`]): a `# HELP` or `# TYPE` line and a sample
+//! line, each in its pieces. [`super::engine_metrics`] merges whole bodies through
+//! these, and so takes what the text format allows and the parser refuses.
+//!
+//! A sample line is split behind its metric's name by one function for both,
+//! [`split_name`].
 
 use openmetrics_parser::{
     prometheus::parse_prometheus, LabelSet, MetricsExposition, PrometheusType, PrometheusValue,
@@ -85,15 +92,11 @@ fn parser_text(body: &str, names: &[&str]) -> String {
     let mut text = String::new();
     let mut family = "";
     for line in body.lines().map(str::trim) {
-        let descriptor = line.strip_prefix("# TYPE ");
-        if descriptor.is_none() && line.starts_with('#') {
+        let type_line = line.strip_prefix("# TYPE ");
+        if type_line.is_none() && line.starts_with('#') {
             continue;
         }
-        let sample = descriptor.unwrap_or(line);
-        let name_end = sample
-            .find(|c: char| c == '{' || c.is_whitespace())
-            .unwrap_or(sample.len());
-        let (name, rest) = sample.split_at(name_end);
+        let (name, rest) = split_name(type_line.unwrap_or(line));
         if !names.contains(&name) {
             continue;
         }
@@ -101,7 +104,7 @@ fn parser_text(body: &str, names: &[&str]) -> String {
             text.push('\n');
         }
         family = name;
-        match descriptor {
+        match type_line {
             Some(_) => text.extend(["# TYPE ", &parser_name(name), " ", rest.trim_start()]),
             None => text.extend([&parser_name(name), rest]),
         }
@@ -136,6 +139,177 @@ fn one_line(error: &str) -> String {
         Some(format!("{expected} at column {column} of `{line}`"))
     };
     syntax_error().unwrap_or_else(|| lines.join(" "))
+}
+
+/// `line` split behind the name of its metric, which ends at a label block's `{` or at
+/// a blank: a sample line, and for [`parser_text`] a `# TYPE` line from behind its
+/// `# TYPE ` too. [`parser_text`] and [`Sample::parse`] split a sample line here, so
+/// that the parser's text and the line reader name its metric alike.
+fn split_name(line: &str) -> (&str, &str) {
+    let name_end = line
+        .find(|c: char| c == '{' || c.is_whitespace())
+        .unwrap_or(line.len());
+    line.split_at(name_end)
+}
+
+/// What a `# HELP` or a `# TYPE` line says of the metric it names.
+pub(crate) enum Descriptor<'a> {
+    /// The help, as written: it may be empty.
+    Help(&'a str),
+    /// The type: `counter`, `gauge`, `histogram`, `summary`, `untyped`.
+    Type(&'a str),
+}
+
+/// A `# HELP` or `# TYPE` line, from behind its `#`: the metric it names and what it
+/// says of it. None for another comment, for a name no metric has and for a `# TYPE`
+/// line without a type.
+pub(crate) fn descriptor(comment: &str) -> Option<(&str, Descriptor<'_>)> {
+    let comment = comment.trim_start();
+    let (is_type, rest) = match comment.strip_prefix("HELP") {
+        Some(rest) => (false, rest),
+        None => (true, comment.strip_prefix("TYPE")?),
+    };
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let (name, text) = rest.split_at(rest.find(char::is_whitespace).unwrap_or(rest.len()));
+    if !is_metric_name(name) {
+        return None;
+    }
+    let text = text.trim_start();
+    let descriptor = if is_type {
+        Descriptor::Type(text.split_whitespace().next()?)
+    } else {
+        Descriptor::Help(text)
+    };
+    Some((name, descriptor))
+}
+
+/// Whether `name` is a metric's: ASCII letters, digits, `_` and `:`, no digit first.
+fn is_metric_name(name: &str) -> bool {
+    let is_name_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == ':';
+    !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.chars().all(is_name_char)
+}
+
+/// A sample line, in the pieces a label is added between.
+pub(crate) struct Sample<'a> {
+    pub(crate) name: &'a str,
+    /// Its labels, each by its name and its value as written between the quotes.
+    labels: Vec<(&'a str, &'a str)>,
+    value: &'a str,
+    timestamp: Option<&'a str>,
+}
+
+impl<'a> Sample<'a> {
+    /// `line` as a sample: a metric's name, its labels in braces if it has any, a
+    /// number and, if any, a timestamp in milliseconds. None for a line that is not
+    /// one, which would make the merged text one a reader rejects.
+    pub(crate) fn parse(line: &'a str) -> Option<Self> {
+        let (name, rest) = split_name(line);
+        if !is_metric_name(name) {
+            return None;
+        }
+        // Blanks may stand between the name and the label block.
+        let (labels, rest) = match rest.trim_start().strip_prefix('{') {
+            Some(block) => labels(block)?,
+            None => (Vec::new(), rest),
+        };
+        let mut fields = rest.split_whitespace();
+        let value = fields.next().filter(|v| v.parse::<f64>().is_ok())?;
+        let timestamp = fields.next();
+        if timestamp.is_some_and(|time| time.parse::<i64>().is_err()) || fields.next().is_some() {
+            return None;
+        }
+        Some(Self {
+            name,
+            labels,
+            value,
+            timestamp,
+        })
+    }
+
+    /// The sample's line with the labels `extra` after its own. A label of its own
+    /// named as one of `extra` is written `exported_<name>`.
+    pub(crate) fn line(&self, extra: &[(String, String)]) -> String {
+        let mut line = String::from(self.name);
+        let mut separator = '{';
+        for (name, value) in &self.labels {
+            line.push(separator);
+            if extra.iter().any(|(added, _)| added == name) {
+                line.push_str("exported_");
+            }
+            line.extend([*name, "=\"", *value, "\""]);
+            separator = ',';
+        }
+        for (name, value) in extra {
+            line.push(separator);
+            line.extend([name.as_str(), "=\"", escaped(value).as_str(), "\""]);
+            separator = ',';
+        }
+        if separator == ',' {
+            line.push('}');
+        }
+        line.extend([" ", self.value]);
+        if let Some(timestamp) = self.timestamp {
+            line.extend([" ", timestamp]);
+        }
+        line
+    }
+}
+
+/// The labels of a block, from behind its `{`, each by its name and its value as
+/// written between the quotes, and what follows the block's `}`. Blanks around a name,
+/// a `=` and a `,` are taken, and a `,` after the last label, as the text format
+/// allows them and the blanks before the block. None for a block that is not one.
+fn labels(block: &str) -> Option<(Vec<(&str, &str)>, &str)> {
+    let is_name_char = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut labels = Vec::new();
+    let mut rest = block.trim_start();
+    loop {
+        if let Some(after) = rest.strip_prefix('}') {
+            return Some((labels, after));
+        }
+        let (name, after) = rest.split_at(rest.find(|c| !is_name_char(c)).unwrap_or(rest.len()));
+        if name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit()) {
+            return None;
+        }
+        let quoted = after.trim_start().strip_prefix('=')?.trim_start();
+        let value = quoted.strip_prefix('"')?;
+        let value_end = quoted_end(value)?;
+        labels.push((name, &value[..value_end]));
+        rest = value[value_end + 1..].trim_start();
+        match rest.strip_prefix(',') {
+            Some(after) => rest = after.trim_start(),
+            None if rest.starts_with('}') => {}
+            None => return None,
+        }
+    }
+}
+
+/// Where a label's value ends, from behind its opening quote: at the first `"` that no
+/// backslash escapes.
+fn quoted_end(value: &str) -> Option<usize> {
+    let mut escaped = false;
+    for (at, c) in value.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '"' => return Some(at),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// `value` as a label's value is written: `\`, `"` and a line end escaped.
+fn escaped(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
 }
 
 #[cfg(test)]
