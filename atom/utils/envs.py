@@ -317,10 +317,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # so the router keeps P's load guard for the whole prefill. Default 1; 0 =
     # never offer (legacy relay for every pair).
     "ATOM_PD_EARLY_HANDOFF": lambda: _flag_env("ATOM_PD_EARLY_HANDOFF", "1"),
-    # P/D decode instance: this many receives may pull their KV while
-    # `max_num_seqs` requests run or load, so a freed slot is refilled at once
-    # (`pd_park_ahead`). First decodes stay within `max_num_seqs`. 0 = off.
-    "ATOM_PD_PARK_AHEAD": lambda: _nonnegative_int_env("ATOM_PD_PARK_AHEAD", 0),
     # P/D producer (`kv_producer`, PP=1) whose attention keeps recurrent state
     # (Kimi-K3, GDN hybrids, DeepSeek-V4.1 CSA2): 1 = defer output like every
     # other role, holding each handoff request's T0 in flight instead of

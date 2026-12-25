@@ -17,6 +17,7 @@ _LIMITS = (
     "max_pending_kv_fraction",
     "num_reserved_decode_tokens",
 )
+_RECEIVES_AHEAD = "num_receives_ahead"
 
 
 def _fraction(name: str, value):
@@ -36,6 +37,16 @@ def _positive_int(name: str, value):
     if value is not None and (type(value) is not int or value <= 0):
         raise ValueError(f"pd_admission.{name} must be a positive integer")
     return value
+
+
+def num_receives_ahead(config) -> int:
+    """Receives a decode instance may hold past `max_num_seqs`
+    (`pd_admission`'s `num_receives_ahead`), 0 without the policy. Admission
+    and the per-request state pool both count them."""
+    options = (config.kv_transfer_config or {}).get("pd_admission") or {}
+    if not isinstance(options, dict) or not options.get("enabled"):
+        return 0  # `PdAdmissionController.from_config` refuses a malformed one
+    return _positive_int(_RECEIVES_AHEAD, options.get(_RECEIVES_AHEAD)) or 0
 
 
 @dataclass
@@ -66,7 +77,7 @@ class PdAdmissionController:
             raise ValueError("pd_admission.enabled must be a boolean")
         if not options.get("enabled", False):
             return None
-        unknown = options.keys() - {"enabled", *_LIMITS}
+        unknown = options.keys() - {"enabled", _RECEIVES_AHEAD, *_LIMITS}
         if unknown:
             raise ValueError(f"Unknown pd_admission options: {sorted(unknown)}")
         if connector is None or not connector.supports_pd_admission:
@@ -89,8 +100,8 @@ class PdAdmissionController:
             raise ValueError("pd_admission requires a single paged KV pool layout")
         block_bytes = entry_bytes[0]
         limits = [name for name in _LIMITS if name in options]
-        for name in limits:
-            if options[name] is None:
+        for name, value in options.items():
+            if value is None:
                 raise ValueError(f"pd_admission.{name} cannot be null; omit it")
         byte_limit = _positive_int(
             "max_pending_kv_bytes", options.get("max_pending_kv_bytes")
@@ -109,6 +120,12 @@ class PdAdmissionController:
                 "pd_admission.num_reserved_decode_tokens must be at least the "
                 f"{first_decode_tokens} tokens a P/D receive's first decode takes"
             )
+        receives_ahead = num_receives_ahead(config)
+        if receives_ahead and reserve_tokens is None:
+            # Its pages would be the ones the running decodes grow into.
+            raise ValueError(
+                "pd_admission.num_receives_ahead requires num_reserved_decode_tokens"
+            )
         if fraction is not None:
             if byte_limit is not None:
                 raise ValueError("Set only one PD byte limit: bytes or fraction")
@@ -120,6 +137,7 @@ class PdAdmissionController:
             block_manager,
             reserve_tokens=reserve_tokens,
             first_decode_tokens=first_decode_tokens,
+            receives_ahead=receives_ahead,
         )
 
     def __init__(
@@ -131,6 +149,7 @@ class PdAdmissionController:
         *,
         reserve_tokens=None,
         first_decode_tokens=0,
+        receives_ahead=0,
     ):
         self.max_bytes = max_bytes
         self.block_bytes = block_bytes
@@ -142,6 +161,9 @@ class PdAdmissionController:
         # the fewest any request is given: what a first decode takes.
         self.reserve_tokens = reserve_tokens
         self.first_decode_tokens = first_decode_tokens
+        # Receives that may hold their KV past `max_num_seqs`, so a slot that
+        # frees is refilled by a landed one.
+        self.receives_ahead = receives_ahead
         self.pending: dict[str, PendingReceive] = {}
         self._block_refs: dict[int, int] = {}
         # Requests deferred, once per admission wait and limit, for the metrics
@@ -150,10 +172,11 @@ class PdAdmissionController:
         self._deferred_by: dict[str, set[str]] = {}
         logger.info(
             "PD admission enabled: pending_kv_bytes=%s per D rank, "
-            "reserved_decode_tokens=%s per request, block_bytes=%d; credits held "
-            "until first forward",
+            "reserved_decode_tokens=%s per request, receives_ahead=%d, "
+            "block_bytes=%d; credits held until first forward",
             max_bytes,
             reserve_tokens,
+            receives_ahead,
             block_bytes,
         )
 

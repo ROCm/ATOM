@@ -37,11 +37,7 @@ import numpy as np
 
 from atom.config import Config
 from atom.kv_transfer.disaggregation import KVConnectorOutput, kv_config_has_producer
-from atom.kv_transfer.disaggregation.factory import pd_park_ahead
-from atom.kv_transfer.disaggregation.pd_admission import (
-    PdAdmissionController,
-    receives_remote_prefill,
-)
+from atom.kv_transfer.disaggregation.pd_admission import PdAdmissionController
 from atom.kv_transfer.disaggregation.types import produced_no_handoff
 from atom.metrics.scheduler import SchedulerMetrics
 from atom.model_engine.block_manager import (
@@ -203,9 +199,6 @@ _HOLD_WARN_S = 30.0
 _HOLD_SCAN_S = 1.0
 # Each `[PD-PRODUCER-DEFER]` warning repeats at most this often.
 _PD_DEFER_WARN_INTERVAL_S = 60.0
-# Tokens each resident request must still have room to grow by before a receive
-# parks past `max_num_seqs` (`_room_to_park_ahead`).
-_PARK_AHEAD_GROWTH_TOKENS = 512
 
 
 def defers_output(config, family=None) -> bool:
@@ -1111,6 +1104,8 @@ class Scheduler:
     # whatever `ATOM_SCHED_RETAIN_WAITING_PREFIX` says.
     uses_waiting_retention = True
     pd_admission: PdAdmissionController | None = None
+    # Receives `pd_admission` lets hold their KV past `max_num_seqs`.
+    _num_receives_ahead: int = 0
     # Who gets the prefill tokens of a step first (`prefill_order.py`); chosen
     # once in `__init__`.
     prefill_order: ArrivalOrder = ARRIVAL_ORDER
@@ -1361,8 +1356,6 @@ class Scheduler:
         self._schedule_tick: int = 0
 
         self._num_parked_remote_kv: int = 0
-        # Receives that may park past `max_num_seqs` (ATOM_PD_PARK_AHEAD).
-        self._park_ahead: int = pd_park_ahead(config)
 
         # Under PP the head keeps several batches in flight, so schedule() must
         # advance chunked-prefill progress itself rather than defer it to
@@ -1403,6 +1396,8 @@ class Scheduler:
             self.block_manager,
             first_decode_tokens=1 + self.mtp_k + decode_reach,
         )
+        if self.pd_admission is not None:
+            self._num_receives_ahead = self.pd_admission.receives_ahead
         bind_block_manager = getattr(self.kv_connector, "bind_block_manager", None)
         if callable(bind_block_manager):
             bind_block_manager(self.block_manager)
@@ -1519,17 +1514,6 @@ class Scheduler:
             and decision.prefillable_ranks > 0
             and not self.prefill_delayer.is_local
         )
-
-    def _room_to_park_ahead(self, seq: Sequence, resident: int) -> bool:
-        """Whether a receive past `max_num_seqs` leaves the `resident` requests
-        and itself room to grow. Without it the pages it pulls into are the
-        ones the running decodes take next, and one of them is preempted."""
-        bm = self.block_manager
-        # One more a request: the block its next token opens.
-        growth = (resident + 1) * (bm.num_pool_blocks(_PARK_AHEAD_GROWTH_TOKENS) + 1)
-        # In the probes' walk, less what the requests ahead take.
-        free = bm.kv.num_free - bm.reserved_decode_blocks - bm._num_walk_blocks
-        return free - bm.num_pool_blocks(len(seq)) >= growth
 
     def set_prefill_delayer(self, delayer: PrefillDelayer | None) -> None:
         self.prefill_delayer = delayer
@@ -1967,14 +1951,11 @@ class Scheduler:
             return _PARK_COUNTED
         running_full = admission.num_running >= self.max_num_seqs
         if running_full:
-            if not (self._park_ahead > 0 and receives_remote_prefill(seq)):
+            if not (self._num_receives_ahead and self._runs_no_prefill(seq)):
                 return AdmissionDecision(AdmissionAction.STOP)
-            if (
-                seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
-                and not self._still_loading(seq)
-            ):
-                # Landed ahead of a free slot: it keeps its place for the
-                # first decode while the receives behind it may start.
+            if seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS:
+                # Pulled ahead of a free slot, landed or not: it keeps its
+                # place while the receives behind it may start.
                 return _PARK_COUNTED
         if seq.id in self._early_load.entries and self._still_loading(seq):
             # Its early load is in flight: nothing to prefill yet.
@@ -2071,11 +2052,7 @@ class Scheduler:
                 needs_remote_load = False
             elif (
                 needs_remote_load
-                and seats_full
-                and (
-                    resident >= self.max_num_seqs + self._park_ahead
-                    or not self._room_to_park_ahead(seq, resident)
-                )
+                and resident >= self.max_num_seqs + self._num_receives_ahead
             ):
                 return AdmissionDecision(AdmissionAction.STOP)
             # The cache hit first, so the budget sees the real remaining count.
@@ -3966,7 +3943,7 @@ class Scheduler:
                 len(self.waiting),
                 len(self.running),
                 len(self.running) + self._num_parked_remote_kv,
-                self.max_num_seqs + self._park_ahead,
+                self.max_num_seqs + self._num_receives_ahead,
                 self._kv_usage(),
             )
 

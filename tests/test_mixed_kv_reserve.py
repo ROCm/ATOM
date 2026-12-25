@@ -1949,13 +1949,14 @@ def test_the_torch_cap_gets_the_profiled_activation_peak(monkeypatch, runner_mod
 
 @pytest.mark.parametrize("mixed", [False, True])
 @pytest.mark.parametrize("ahead", [0, 2])
-def test_get_num_blocks_sizes_a_state_slot_for_every_receive_parked_ahead(
+def test_get_num_blocks_sizes_a_state_slot_for_every_receive_ahead(
     monkeypatch, runner_module, mixed, ahead
 ):
-    """ATOM_PD_PARK_AHEAD: a receive parked past `max_num_seqs` owns a slot."""
     from atom.model_engine.kv_block import STATE_SLOT_CLASS
 
-    monkeypatch.setenv("ATOM_PD_PARK_AHEAD", str(ahead))
+    policy = {"enabled": True, "num_reserved_decode_tokens": 512}
+    if ahead:
+        policy["num_receives_ahead"] = ahead
     counts = []
     plan_pools = runner_module.plan_pools
     monkeypatch.setattr(
@@ -1969,7 +1970,7 @@ def test_get_num_blocks_sizes_a_state_slot_for_every_receive_parked_ahead(
         paged_state=True,
         daemon_extra_gib=0,
         keeps_request_state=False,
-        kv_transfer_config=_CONSUMER,
+        kv_transfer_config={**_CONSUMER, "pd_admission": policy},
         state_transfer_slots=0,
     )
     runner.config.enable_mixed_prefill_decode = mixed

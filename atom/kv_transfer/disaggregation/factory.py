@@ -82,20 +82,6 @@ def requested_state_transfer_slots(connector: dict) -> int:
     return slots
 
 
-def pd_park_ahead(config) -> int:
-    """Receives a P/D decode instance may park past `max_num_seqs`
-    (ATOM_PD_PARK_AHEAD): the scheduler admits, and the runner sizes the
-    per-request state pool, by this one count. 0 on any other instance, one
-    with an offload tier included: its parked loads resume as prefills."""
-    cfg = getattr(config, "kv_transfer_config", None) or {}
-    if (
-        KVConnectorFactory.connector_name(cfg) not in PD_TRANSFER_BACKENDS
-        or cfg.get("kv_role") != "kv_consumer"
-    ):
-        return 0
-    return envs.ATOM_PD_PARK_AHEAD
-
-
 def warn_unsized_state_transfer_slots(kv_transfer_config: dict | None, sized: int):
     """Warn when `state_transfer_slots` is set anywhere but sized no slots."""
     cfg = kv_transfer_config or {}

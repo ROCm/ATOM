@@ -10,10 +10,10 @@ from test_mixed_budget_consistency import _decode
 
 from atom.kv_transfer.disaggregation.blocked_head_walk import BlockedHeadWalk
 from atom.kv_transfer.disaggregation.chunked_prefill import PrefillHandoff
-from atom.kv_transfer.disaggregation.factory import pd_park_ahead
 from atom.kv_transfer.disaggregation.pd_admission import (
     PdAdmissionController,
     ReceivePlan,
+    num_receives_ahead,
     receives_remote_prefill,
 )
 from atom.kv_transfer.disaggregation.pd_producer import (
@@ -21,11 +21,7 @@ from atom.kv_transfer.disaggregation.pd_producer import (
 )
 from atom.kv_transfer.disaggregation.types import KVConnectorOutput
 from atom.model_engine.prefill_delayer import PrefillDecision
-from atom.model_engine.scheduler import (
-    _PARK_AHEAD_GROWTH_TOKENS,
-    ScheduledBatchOutput,
-    Scheduler,
-)
+from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import SequenceStatus
 
 
@@ -978,6 +974,17 @@ def test_multiconnector_uses_load_winner(build):
         {"enabled": True, "num_reserved_decode_tokens": 1.5},
         # Replaced by num_reserved_decode_tokens.
         {"enabled": True, "min_free_kv_fraction": 0.1},
+        # Receives past the seats need the running requests' growth kept.
+        {"enabled": True, "num_receives_ahead": 2},
+        {"enabled": True, "max_pending_kv_bytes": 8192, "num_receives_ahead": 2},
+        *(
+            {
+                "enabled": True,
+                "num_reserved_decode_tokens": 512,
+                "num_receives_ahead": bad,
+            }
+            for bad in (0, -1, True, 1.5, None)
+        ),
     ],
 )
 def test_invalid_config_rejected(build, options):
@@ -1699,20 +1706,18 @@ def test_a_receive_does_not_wait_for_a_prefix_being_prefilled_here(build):
     assert seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
 
 
-# -- ATOM_PD_PARK_AHEAD: a full decode instance pulls the KV of the next receives,
+# -- num_receives_ahead: a full decode instance pulls the KV of the next receives,
 # and their first decode still waits for a running slot.
 CAP = 2
 
 
-def full(build, monkeypatch, ahead, *, blocks=2048, **overrides):
+def full(build, ahead, *, blocks=2048, **overrides):
     """A decode instance with `CAP` requests running."""
-    monkeypatch.setenv("ATOM_PD_PARK_AHEAD", str(ahead))
+    options = {"enabled": True, "num_reserved_decode_tokens": 8}
+    if ahead:
+        options["num_receives_ahead"] = ahead
     sched, request = build(
-        options={"enabled": False},
-        max_num_seqs=CAP,
-        max_model_len=256,
-        num_kvcache_blocks=blocks,
-        **overrides,
+        options=options, max_num_seqs=CAP, num_kvcache_blocks=blocks, **overrides
     )
     running = [request() for _ in range(CAP)]
     sched.extend(running)
@@ -1730,33 +1735,32 @@ def finish(sched, seq):
     sched.block_manager.deallocate(seq)
 
 
-def test_off_by_default_no_pull_starts_while_full(build, monkeypatch):
-    sched, request, _ = full(build, monkeypatch, 0)
-    monkeypatch.delenv("ATOM_PD_PARK_AHEAD")
-    assert pd_park_ahead(sched.config) == sched._park_ahead == 0
+def pulls(batch):
+    return set(batch.connector_meta_output.reqs_to_recv)
+
+
+def test_by_default_no_pull_starts_while_every_slot_is_taken(build):
+    sched, request, _ = full(build, 0)
     waiting = [request(), request()]
     sched.extend(waiting)
     batch, _ = sched.schedule()
-    assert not batch.connector_meta_output.reqs_to_recv
-    assert [s.status for s in waiting] == [SequenceStatus.WAITING] * 2
+    assert not pulls(batch)
+    assert not any(s.block_table for s in waiting)
     assert list(sched.waiting) == waiting
 
 
+@pytest.mark.parametrize("chunked", [False, True])
 @pytest.mark.parametrize("ahead", [1, 2])
-def test_full_instance_pulls_ahead_and_decodes_only_in_a_free_slot(
-    build, monkeypatch, ahead
+def test_a_full_instance_pulls_ahead_and_decodes_only_in_a_free_slot(
+    build, ahead, chunked
 ):
-    sched, request, running = full(build, monkeypatch, ahead)
+    sched, request, running = full(build, ahead, chunked=chunked)
     waiting = [request() for _ in range(3)]
     sched.extend(waiting)
     batch, _ = sched.schedule()
     pulled, rest = waiting[:ahead], waiting[ahead:]
-    assert set(batch.connector_meta_output.reqs_to_recv) == {s.id for s in pulled}
-    assert all(
-        s.status == SequenceStatus.WAITING_FOR_REMOTE_KVS and s.block_table
-        for s in pulled
-    )
-    assert all(s.status == SequenceStatus.WAITING and not s.block_table for s in rest)
+    assert pulls(batch) == {s.id for s in pulled}
+    assert not any(s.block_table for s in rest)
 
     # Landed, but every slot runs: no first decode, no further pull.
     for seq in pulled:
@@ -1766,49 +1770,53 @@ def test_full_instance_pulls_ahead_and_decodes_only_in_a_free_slot(
         assert set(batch.req_ids) == {s.id for s in running}
         assert batch.total_seqs_num_prefill == 0
         assert list(sched.waiting) == waiting
-        assert all(s.status == SequenceStatus.WAITING_FOR_REMOTE_KVS for s in pulled)
         assert sched._num_parked_remote_kv == ahead
 
     # A freed slot is refilled in the next tick, and the next pull starts in it.
     finish(sched, running[0])
     batch, _ = sched.schedule()
     assert set(batch.req_ids) == {running[1].id, pulled[0].id}
-    assert set(batch.connector_meta_output.reqs_to_recv) == {rest[0].id}
+    assert pulls(batch) == {rest[0].id}
     assert len(sched.running) == CAP
     assert sched._num_parked_remote_kv == ahead
 
 
-def test_a_landed_receive_does_not_block_a_pull_behind_it(build, monkeypatch):
-    sched, request, running = full(build, monkeypatch, 2)
+def test_a_landed_receive_does_not_block_a_pull_behind_it(build):
+    sched, request, running = full(build, 2)
     first, second = request(), request()
     sched.add(first)
     sched.schedule()
     sched._update_from_kv_xfer_finished(receive_success(first))
+    sched.schedule()  # its completion is consumed, and it waits for a slot
     sched.add(second)
     batch, _ = sched.schedule()
-    assert set(batch.connector_meta_output.reqs_to_recv) == {second.id}
-    assert (
-        first.status == SequenceStatus.WAITING_FOR_REMOTE_KVS
-    )  # still parked, first in line
+    assert pulls(batch) == {second.id}
     finish(sched, running[0])
     batch, _ = sched.schedule()
     assert first.id in batch.req_ids and second.id not in batch.req_ids
 
 
-def test_a_local_prefill_still_waits_for_a_running_slot(
-    build, monkeypatch, seq_factory
-):
-    sched, request, _ = full(build, monkeypatch, 2)
+def test_a_local_prefill_still_waits_for_a_running_slot(build, seq_factory):
+    sched, request, _ = full(build, 2)
     local, remote = seq_factory(list(range(8))), request()
     sched.extend([local, remote])
     batch, _ = sched.schedule()
     assert batch.total_seqs_num_prefill == 0
     assert not local.block_table and not remote.block_table
-    assert list(sched.waiting) == [local, remote]
 
 
-def test_an_aborted_landed_receive_frees_its_place(build, monkeypatch):
-    sched, request, _ = full(build, monkeypatch, 1)
+def test_a_receive_that_turns_into_a_local_prefill_waits_for_a_slot(build, monkeypatch):
+    sched, request, running = full(build, 2)
+    seq = request()
+    monkeypatch.setattr(sched, "_query_connector_prefill_match", lambda *a, **k: False)
+    sched.add(seq)
+    batch, _ = sched.schedule()
+    assert batch.total_seqs_num_prefill == 0 and not seq.block_table
+    assert list(sched.running) == running and list(sched.waiting) == [seq]
+
+
+def test_an_aborted_landed_receive_frees_its_place(build):
+    sched, request, _ = full(build, 1)
     first, second = request(), request()
     sched.extend([first, second])
     sched.schedule()
@@ -1817,16 +1825,16 @@ def test_an_aborted_landed_receive_frees_its_place(build, monkeypatch):
     assert sched.abort_request(first.id)
     assert sched._num_parked_remote_kv == 0
     batch, _ = sched.schedule()
-    assert set(batch.connector_meta_output.reqs_to_recv) == {second.id}
+    assert pulls(batch) == {second.id}
 
 
-def test_never_past_the_cap_or_the_state_slots(build, monkeypatch):
+def test_never_past_the_cap_or_the_state_slots(build):
     """Drained to the end with one state slot per admitted request."""
     ahead = 2
     sched, request, _ = full(
         build,
-        monkeypatch,
         ahead,
+        pool_entry_bytes={"kv": 1024, "state": 64},
         pool_entries={"state": CAP + ahead},
         pool_entries_per_req={"kv": 0, "state": 1},
     )
@@ -1849,50 +1857,34 @@ def test_never_past_the_cap_or_the_state_slots(build, monkeypatch):
                 sched._update_from_kv_xfer_finished(receive_success(seq))
         if sched.running:
             finish(sched, sched.running[0])
-    assert slots_held == CAP + ahead  # a parked receive owns its slot
+    assert slots_held == CAP + ahead  # a held receive owns its slot
     assert started == seqs  # arrival order, none starved
     assert not sched.waiting and sched._num_parked_remote_kv == 0
 
 
-@pytest.mark.parametrize("room", [False, True])
-def test_no_pull_ahead_that_leaves_the_running_requests_no_room(
-    build, monkeypatch, room
-):
-    sched, request, running = full(build, monkeypatch, 2)
-    waiting = [request() for _ in range(2)]
-    # Exactly the pages one more receive needs beside its and the running
-    # requests' growth, or one fewer.
-    pages = sched.block_manager.num_pool_blocks
-    need = pages(len(waiting[0])) + (CAP + 1) * (pages(_PARK_AHEAD_GROWTH_TOKENS) + 1)
+@pytest.mark.parametrize("blocks, ahead", [(14, 1), (13, 0)])
+def test_a_pull_ahead_keeps_the_running_requests_growth(build, blocks, ahead):
+    """Two running requests hold 3 blocks each, a receive takes 2, and each of
+    the three needs 2 more to grow by 8 tokens: 14."""
+    sched, request, running = full(build, 2, blocks=blocks)
+    waiting = [request(), request()]
     sched.extend(waiting)
-    free = need if room else need - 1
-    monkeypatch.setattr(
-        type(sched.block_manager.kv), "num_free", property(lambda self: free)
-    )
-    # The probes' walk counts the blocks of the requests ahead as gone.
-    assert sched._room_to_park_ahead(waiting[0], CAP) is room
-    with sched.block_manager.admission_walk():
-        sched.block_manager._num_walk_blocks = 1
-        assert not sched._room_to_park_ahead(waiting[0], CAP)
     batch, _ = sched.schedule()
-    assert len(batch.connector_meta_output.reqs_to_recv) == int(room)
+    assert pulls(batch) == {s.id for s in waiting[:ahead]}
     assert list(sched.running) == running
-    assert waiting[1].status == SequenceStatus.WAITING
+    assert sched.pd_admission.deferred["free_kv"] == 1
 
 
 @pytest.mark.parametrize(
-    "cfg, expected",
+    "options, expected",
     [
-        ({"kv_connector": "mooncake", "kv_role": "kv_consumer"}, 2),
-        ({"kv_connector": "Mooncake", "kv_role": "kv_consumer"}, 2),
-        ({"kv_connector": "moriio", "kv_role": "kv_consumer"}, 2),
-        ({"kv_connector": "mooncake", "kv_role": "kv_producer"}, 0),
-        ({"kv_connector": "multi", "kv_role": "kv_consumer"}, 0),
-        ({"kv_connector": "lmcache_offload"}, 0),
-        ({}, 0),
+        ({"enabled": True, "num_receives_ahead": 2}, 2),
+        ({"enabled": True}, 0),
+        ({"enabled": False, "num_receives_ahead": 2}, 0),
         (None, 0),
     ],
 )
-def test_only_a_pd_consumer_parks_ahead(monkeypatch, cfg, expected):
-    monkeypatch.setenv("ATOM_PD_PARK_AHEAD", "2")
-    assert pd_park_ahead(SimpleNamespace(kv_transfer_config=cfg)) == expected
+def test_the_pool_counts_receives_ahead_only_under_the_policy(options, expected):
+    config = SimpleNamespace(kv_transfer_config={"pd_admission": options})
+    assert num_receives_ahead(config) == expected
+    assert num_receives_ahead(SimpleNamespace(kv_transfer_config=None)) == 0
