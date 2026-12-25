@@ -190,11 +190,14 @@ def _race_builds():
         for vocab_size, slots_per_req in VERIFIES
         if vocab_size // tp_size <= RACE_REF_SHARD
     ]
+    assert raced
     for vocab_shard_size, own_slots_per_req in raced:
         yield from _race_shard_builds(tp_size, vocab_shard_size, own_slots_per_req)
 
 
 def _race_shard_builds(tp_size, vocab_shard_size, own_slots_per_req):
+    """The race's builds over a ``vocab_shard_size``-id shard, at a drafter's
+    ``own_slots_per_req`` slots a request and at others."""
     for slots_per_req in (4, own_slots_per_req, 9, 33, 64):
         for ctas_per_slot in cta_counts(MAX_CTAS, slots_per_req):
             for block_verification in (False, True):
