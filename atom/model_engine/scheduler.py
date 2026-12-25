@@ -936,6 +936,7 @@ class Scheduler:
 
     # ATOM_POOL_ASK_ASYNC (`_early_copy_on_arrival`); set in `__init__`.
     _early_copy_at_arrival = False
+    _reserve_passes = 0  # ATOM_POOL_RESERVE_PASSES; set in `__init__`
 
     _ENGINE_LABEL = ""
     _METRICS_ROLE = ""
@@ -1304,6 +1305,9 @@ class Scheduler:
         # runs as requests arrive (`add`), and a probe is answered before the
         # pass that would wait for it.
         self._early_copy_at_arrival = envs.ATOM_POOL_ASK_ASYNC
+        # ATOM_POOL_RESERVE_PASSES, 0 with a pool that copies nothing in.
+        self._reserve_passes = self.block_manager.reserve_passes
+        self._reserve_newest = envs.ATOM_POOL_RESERVE_NEWEST
         # How long a pass with nothing to run anywhere in the group waits for
         # this rank's copies in flight (`_await_arriving_copies`); 0 = never.
         self._pool_copy_wait_s = max(0, envs.ATOM_POOL_COPY_WAIT_MS) / 1000.0
@@ -1314,6 +1318,8 @@ class Scheduler:
         # are held back for (`_land_arriving_copies`); 0 = never, a copy is
         # indexed at the top of the next pass.
         self._pool_inpass_wait_s = max(0, envs.ATOM_POOL_COPY_INPASS_WAIT_MS) / 1e3
+        if self._reserve_passes:
+            self._pool_inpass_wait_s = 0
         # When this pass's wait budget ends; None until the pass first waits.
         self._inpass_deadline: float | None = None
         # Requests whose copy in flight has had its wait: a copy that outlasts
@@ -2068,7 +2074,11 @@ class Scheduler:
                     break
                 # With early copies the rank is not blocked either: what
                 # waits lands on its own, and the group holds for it.
-                mid_copy = mid_copy or copies
+                mid_copy = mid_copy or (
+                    self.block_manager.shared_prefix_in_flight(seq)
+                    if self._reserve_passes  # else it waits for its room
+                    else copies
+                )
                 continue
             if self._head_waits_on_tier_lookup(seq):
                 # Phase 2 skips it until its lookup answers (`prefix_waiters`),
@@ -2221,6 +2231,8 @@ class Scheduler:
                     f"{self.short_lane_reserved_tokens - reserved} tokens kept, "
                     f"{self.short_lane_unused_tokens - unused} unspent"
                 )
+            if self._reserve_passes:
+                line += f" | {self.block_manager.reservation_stats()}"
             line += (
                 f" | of the rest: pool poll {times.poll * 1e3:.1f} ms, "
                 f"group reduce {times.group_reduce * 1e3:.1f} ms, "
@@ -2996,7 +3008,11 @@ class Scheduler:
         kv = self.block_manager.kv
         # With ATOM_POOL_MIDFORWARD the forward this pass sends takes the asks'
         # answers; here only when every waiting request may be waiting for one.
-        if self.asks_midforward and len(self.waiting) > kv.copies_in_flight():
+        if self.asks_midforward and (
+            self._has_admittable()
+            if self._reserve_passes  # the others may ask for nothing yet
+            else len(self.waiting) > kv.copies_in_flight()
+        ):
             kv.poll_fetches(hold_asks=True)
         else:
             kv.poll_fetches()
@@ -3081,6 +3097,8 @@ class Scheduler:
         section_started = time.perf_counter()
         if self._prefill_order == "cached_first" and len(self.waiting) > 1:
             self._order_waiting(time.time())
+        elif self._reserve_passes:
+            self._reserved_first()
         times.order += time.perf_counter() - section_started
         if self.enable_dynamic_chunking:
             self._record_prefill_supply()
@@ -3499,6 +3517,8 @@ class Scheduler:
             hbm_probe = self._reprobe_after_tier_answer(seq, hbm_probe, probed_tier_kv)
             num_cached_blocks = hbm_probe.num_cached_blocks
             if num_cached_blocks < 0:
+                if self._reserve_passes:
+                    self.block_manager.refuse_reserved(seq)
                 self.waiting.appendleft(seq)
                 break
             if (
@@ -4463,6 +4483,20 @@ class Scheduler:
         self.waiting.clear()
         self.waiting.extend(ordered)
 
+    def _reserved_first(self) -> None:
+        """ATOM_POOL_RESERVE_PASSES without the order above: the requests that
+        may be admitted now go ahead of those that wait for their room or
+        their copy, else in the order they had. Admission walks past a few
+        heads only (`_prefix_bypass_limit`): one reserved further back would
+        never run, and hold for good the room the heads wait for."""
+        pending = self.block_manager.shared_prefix_pending
+        ordered = sorted(
+            self.waiting,
+            key=lambda seq: seq.status != SequenceStatus.ABORTED and pending(seq),
+        )
+        self.waiting.clear()
+        self.waiting.extend(ordered)
+
     def _order_class(self, seq: Sequence, now: float, tier_probe) -> tuple[int, int]:
         """`seq`'s place in the "cached_first" order (`_order_waiting`), before
         the tie by queue position: its class, and within the class of requests
@@ -4473,9 +4507,12 @@ class Scheduler:
         3: does not fit the pool right now."""
         if seq.status == SequenceStatus.ABORTED or self._is_offload_prefill_resume(seq):
             return (0, 0)
+        bm = self.block_manager
+        if self._reserve_passes and bm.shared_prefix_pending(seq):
+            # Not to be admitted yet: those reserved, then the others.
+            return (3, 0 if bm.is_reserved(seq) else 1)
         if now - seq.arrive_time >= self._prefill_order_max_wait_s:
             return (1, 0)
-        bm = self.block_manager
         cached_blocks = bm.can_allocate_memoized(seq)
         if cached_blocks < 0:
             return (3, 0)
@@ -5422,6 +5459,12 @@ class Scheduler:
         pass's poll."""
         self.block_manager.kv.advance_asks()
 
+    def _has_admittable(self) -> bool:
+        """Whether this pass has work: a running prefill, or a waiting request
+        whose reservation is complete."""
+        pending = self.block_manager.shared_prefix_pending
+        return self._partial_prefill_count > 0 or not all(map(pending, self.waiting))
+
     def _early_copy_window(self):
         """The waiting requests the early pool copy looks at: the first
         `ATOM_POOL_EARLY_COPY_SCAN` of `waiting`, or with
@@ -5451,6 +5494,8 @@ class Scheduler:
         of each request, true ends the pass (a forward's reply is in).
         """
         bm = self.block_manager
+        if self._reserve_passes:
+            return self._reserve_waiting(stop)
         if (
             not self._early_pool_copy
             or not self.waiting
@@ -5485,6 +5530,63 @@ class Scheduler:
                 if started >= self._EARLY_COPY_PER_TICK:
                     break
         return started
+
+    def _reserve_waiting(self, stop=None) -> int:
+        """ATOM_POOL_RESERVE_PASSES: reserve for waiting requests, in arrival
+        order, all that each needs to run (`BlockManager.reserve`). Returns how
+        many.
+
+        Only so far ahead: a request is reserved when those that arrived
+        before it, reserved and not running yet, have less than that many full
+        passes to compute; or at any time when what is not here of its prompt,
+        copied or computed, is one pass at most. A request counts for one pass
+        at most: the rest of a longer one is computed beside the others, and it
+        would keep them all from their copies until then. The first that does
+        not fit ends the walk: nobody behind it takes the room it waits for.
+        One held at the P/D admission gate (`admission_ready`) reserves
+        nothing, and one held there again lets go of what it holds: D may have
+        room for a later one first, which needs it.
+
+        ATOM_POOL_RESERVE_NEWEST, another order: those that waited
+        ATOM_PREFILL_ORDER_MAX_WAIT_S by arrival, those reserved already, then
+        the newest first."""
+        bm = self.block_manager
+        a_pass = self.max_num_batched_tokens
+        left = self._reserve_passes * a_pass
+        ready = getattr(self.kv_connector, "admission_ready", lambda seq: True)
+        made = 0
+        for seq in self.waiting:  # all: the walk below may end before some
+            bm.redo_short_reservation(seq)
+            if (
+                bm.is_reserved(seq)
+                and not bm.shared_prefix_in_flight(seq)
+                and not ready(seq)
+            ):
+                bm.drop_reservation(seq)
+        oldest = time.time() - self._prefill_order_max_wait_s
+
+        def order(seq: Sequence) -> tuple[int, float]:
+            if not self._reserve_newest or seq.arrive_time <= oldest:
+                return (0, seq.arrive_time)
+            if bm.is_reserved(seq):
+                return (1, seq.arrive_time)
+            return (2, -seq.arrive_time)
+
+        for seq in sorted(self.waiting, key=order):
+            if not bm.is_reserved(seq):
+                if seq.status != SequenceStatus.WAITING or seq.block_table:
+                    continue
+                if stop is not None and stop():
+                    break
+                if left <= 0 and bm.missing_blocks(seq) * bm.hash_block_size > a_pass:
+                    continue
+                if not ready(seq):
+                    continue
+                if not bm.reserve(seq):
+                    break
+                made += 1
+            left -= min(a_pass, bm.reserved_new_blocks(seq) * bm.hash_block_size)
+        return made
 
     def _land_arriving_copies(self) -> int:
         """Wait, within this pass's budget, for the copies its waiting requests

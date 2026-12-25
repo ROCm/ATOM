@@ -304,6 +304,20 @@ class KVBlockPool(ABC):
         until its admission (ATOM_POOL_COPY_KEEP_LANDED_S). A no-op where
         nothing is kept."""
 
+    def reserve_for(self, owner: Hashable) -> None:
+        """Hold what the copies of `owner` bring in from now on until
+        `release_landed` (ATOM_POOL_RESERVE_PASSES)."""
+
+    def held_for(self, owner: Hashable) -> int:
+        """KV blocks held for `owner` since `reserve_for`: what landed and what
+        its copy under way writes into."""
+        return 0
+
+    def came_short(self, owner: Hashable) -> bool:
+        """Whether a copy for `owner` since `reserve_for` got fewer blocks than
+        the other pools said they had, or landed fewer than it got."""
+        return False
+
     def advance_asks(self) -> None:
         """Take in the answers of asks running off this thread
         (ATOM_POOL_ASK_ASYNC) and start the copies they allow. `poll_fetches`

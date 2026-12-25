@@ -380,6 +380,30 @@ class BlockManager:
         # Sequences whose copy's unclaimed blocks were counted.
         self._pool_copy_counted: WeakSet[Sequence] = WeakSet()
         self._shared_copy_budget = min(1.0, max(0.0, envs.ATOM_POOL_COPY_BUDGET))
+        # ATOM_POOL_RESERVE_PASSES (`reserve`): each waiting request's
+        # reservation, as (KV blocks its prompt takes in all, its prefix blocks
+        # here when it was made, claimed for it); those that made theirs a
+        # second time, or hold nothing with it (`refuse_reserved`); and since
+        # when the first in line waits for room.
+        self.reserve_passes = (
+            max(0, envs.ATOM_POOL_RESERVE_PASSES) if self.copies_shared_prefixes else 0
+        )
+        self._reservations: WeakKeyDictionary[Sequence, tuple[int, list[int]]] = (
+            WeakKeyDictionary()
+        )
+        self._reserved_again: WeakSet[Sequence] = WeakSet()
+        self._refused: WeakSet[Sequence] = WeakSet()
+        self._room_wait: tuple[int, float] | None = None
+        # For the log (`reservation_stats`), since the last line.
+        self.reservations_made = self.reservations_redone = 0
+        self.room_wait_s = self.room_wait_max_s = 0.0
+        if self.reserve_passes:
+            if envs.ATOM_POOL_ASK_ASYNC and not envs.ATOM_POOL_ASK_PROBE_ONLY:
+                raise ValueError(
+                    "ATOM_POOL_RESERVE_PASSES gets the blocks of a copy on the "
+                    "scheduler's thread: set ATOM_POOL_ASK_PROBE_ONLY=1"
+                )
+            self._shared_prefix_reask_s = 0  # held: nothing to ask for again
         # Per-request cache slot pool. Used by attention types with a
         # stateful per-request buffer (GDN recurrent state, V4 compressor
         # state). The backing tensor is pre-allocated by ModelRunner and
@@ -1531,6 +1555,10 @@ class BlockManager:
         if seq.has_per_req_cache and not self.state.has_free(self.state_slots_per_req):
             return -1
         reserved = self.reserved_decode_blocks + self._admit_headroom()
+        if self.reserve_passes:
+            if self.shared_prefix_pending(seq):
+                return -1
+            reserved = self.reserved_decode_blocks  # its room is kept for it
         if not self.enable_prefix_caching:
             num_new_blocks = self.num_pool_blocks(
                 len(seq)
@@ -1586,6 +1614,12 @@ class BlockManager:
             - self.kv.count_used(walk.ids, num_cached_blocks)
             + self.draft_lookahead_blocks(len(seq))
         )
+        if seq in self._reservations and num_new_blocks > self._to_take(seq):
+            # More than is kept free for it, as it resumes from less than it
+            # holds: not out of what is kept for the others (`refuse_reserved`).
+            reserved += sum(
+                self._to_take(other) for other in self._reservations if other is not seq
+            )
         protected_hash = (
             block_hashes[num_cached_blocks - 1] if num_cached_blocks else None
         )
@@ -1730,6 +1764,7 @@ class BlockManager:
             self.kv.shares_content
             and self.enable_prefix_caching
             and not self.copies_suppressed
+            and not self.reserve_passes  # only `reserve` asks
         ):
             self._fetch_shared_prefix(seq)
         prompt = self._prompt_hashes(seq)
@@ -1783,7 +1818,12 @@ class BlockManager:
         local = 0
         while local < n and get(chain[local]) is not None:
             local += 1
-        if local and self._refresh_local_prefix and self.copies_shared_prefixes:
+        if (
+            local
+            and self._refresh_local_prefix
+            and self.copies_shared_prefixes
+            and not self.reserve_passes  # held
+        ):
             # The copy below needs room, and so do the copies of other waiting
             # requests: what this rank already holds of the prefix is the
             # oldest copy of it here, so it would be the first to go, and the
@@ -1803,6 +1843,8 @@ class BlockManager:
             # off.
             rung, end = self._pool_ask_bounds(seq, chain, local, n, held)
             if self.state_images is not None:
+                if self.reserve_passes and rung:
+                    self.state_images.hold_here(seq.id, chain[rung - 1])
                 # Past that rung, as far as an image the pool kept for this
                 # state, which a copy may bring along (`PoolStateImages.plan`).
                 end, image = self.state_images.plan(seq, chain, local, n, rung, end)
@@ -1878,11 +1920,143 @@ class BlockManager:
             and self.kv.async_fetch
         ):
             return False
+        if self.reserve_passes:
+            return not seq.block_table and not self._reservation_ready(seq)
         self._fetch_shared_prefix(seq)
         self._ask_again_for_image(seq)
         if self.state_images is not None and self.state_images.waits(seq):
             return True  # for an image another request's copy brings in
         return self.kv.fetch_pending(seq.id)
+
+    # -- ATOM_POOL_RESERVE_PASSES: copy it, hold it, compute it ------------- #
+    def reserve(self, seq: Sequence) -> bool:
+        """Reserve all `seq` needs of the pool, or nothing (False: no room).
+
+        The need is every block of its prompt not held by a request already,
+        and its state image. The room is what is free or cached and unheld,
+        less the admission headroom and what other reservations have still to
+        take. Then its prefix here is claimed for it, the copy of the rest is
+        started, and what lands is held (`KVBlockPool.reserve_for`); the blocks
+        of its new tokens stay free, counted (`_to_take`). So it can always run,
+        and nothing it waits for is evicted (`refuse_reserved` is the exception)."""
+        refused = seq in self._refused
+        here = [] if refused else list(self._memoised_walk(seq).ids)
+        blocks = self.num_pool_blocks(len(seq)) + self.draft_lookahead_blocks(len(seq))
+        own = blocks if self.state_images is None else blocks + self.state_images.units
+        need = own - self.kv.count_used(here, len(here))
+        need += sum(map(self._to_take, self._reservations))
+        # One too large for the pool less the headroom waits for all of it.
+        headroom = min(self._admit_headroom(), self.kv.num_usable_blocks - own)
+        if not self._has_page_units(need + headroom):
+            if self._room_wait is None or self._room_wait[0] != seq.id:
+                self._room_wait = (seq.id, monotonic())
+            return False
+        if self._room_wait is not None and self._room_wait[0] == seq.id:
+            waited, self._room_wait = monotonic() - self._room_wait[1], None
+            self.room_wait_s += waited
+            self.room_wait_max_s = max(self.room_wait_max_s, waited)
+        if not self.kv.has_free(need):
+            self._ensure_page_units(need)  # colder checkpoint images make room
+        self.kv.claim_many(here)
+        self.kv.reserve_for(seq.id)
+        self._reservations[seq] = (blocks, here)
+        self.reservations_made += 1
+        if self.state_images is not None:
+            self.state_images.reserved.add(seq.id)
+        if not refused:
+            self._shared_prefix_asked.pop(seq, None)
+            self._fetch_shared_prefix(seq)
+        return True
+
+    def missing_blocks(self, seq: Sequence) -> int:
+        """Blocks of `seq`'s prompt that are not here."""
+        return self._n_hash_blocks(seq) - len(self._memoised_walk(seq).ids)
+
+    def is_reserved(self, seq: Sequence) -> bool:
+        return seq in self._reservations
+
+    def reserved_new_blocks(self, seq: Sequence) -> int:
+        """Of `seq`'s reservation, the blocks its forward is to compute (while
+        its ask is out, with all that may still be copied)."""
+        blocks, here = self._reservations[seq]
+        return blocks - len(here) - self.kv.held_for(seq.id)
+
+    def _to_take(self, seq: Sequence) -> int:
+        """Blocks `seq`'s reservation has still to take from the free ones."""
+        kv = self.kv
+        units = kv.fetch_image_units(seq.id) if kv.ask_pending(seq.id) else 0
+        return self.reserved_new_blocks(seq) + units
+
+    def reservation_stats(self) -> str:
+        blocks = sum(blocks for blocks, _ in self._reservations.values())
+        to_take = sum(map(self._to_take, self._reservations))
+        line = (
+            f"reserved: {len(self._reservations)} requests, {blocks - to_take} "
+            f"blocks held, {to_take} to take, {self.reservations_made} made "
+            f"({self.reservations_redone} once more), first in line waited "
+            f"{self.room_wait_s:.1f} s for room, {self.room_wait_max_s:.1f} s at most"
+        )
+        self.room_wait_s = self.room_wait_max_s = 0.0
+        self.reservations_made = self.reservations_redone = 0
+        return line
+
+    def _reservation_ready(self, seq: Sequence) -> bool:
+        """Whether `seq` is reserved and what was copied for it is here."""
+        return (
+            seq in self._reservations
+            and not self.shared_prefix_in_flight(seq)
+            and (seq in self._reserved_again or not self.kv.came_short(seq.id))
+        )
+
+    def redo_short_reservation(self, seq: Sequence) -> None:
+        """The one fallback: a copy brought less than the pools said (evicted
+        meanwhile, failed), or another request's the image `seq` waited for.
+        Its reservation is let go, to be made once more; the second time it
+        runs with what is here."""
+        images = self.state_images
+        if (
+            seq not in self._reservations
+            or self.kv.fetch_pending(seq.id)
+            or (images is not None and images.waits(seq))
+        ):
+            return
+        missed = images is not None and images.take_reask(seq)
+        if (missed or self.kv.came_short(seq.id)) and seq not in self._reserved_again:
+            logger.warning(
+                "Request %s: its copy brought less than the pools held; reserving "
+                "once more",
+                seq.id,
+            )
+            self.reservations_redone += 1
+            self.drop_reservation(seq)
+            self._reserved_again.add(seq)
+
+    def drop_reservation(self, seq: Sequence) -> None:
+        """Let go of all that is held for waiting `seq`."""
+        entry = self._reservations.pop(seq, None)
+        if entry is None:
+            return
+        self._reserved_again.discard(seq)
+        self.kv.free_many(reversed(entry[1]))
+        self.kv.release_landed(seq.id)
+        if self.state_images is not None:
+            self.state_images.reserved.discard(seq.id)
+            self.state_images.release_admission(seq.id)
+
+    def refuse_reserved(self, seq: Sequence) -> None:
+        """`seq` was reserved and does not fit after all: it resumes from less
+        than it holds (its state image is gone), and needs new blocks beside
+        those. Several such requests would keep each other out for good, each
+        by what it holds. So from now on it holds nothing, asks for nothing,
+        and all its blocks are kept free for it (`reserve`): then it fits. One
+        without a state slot just waits for it."""
+        no_slot = seq.has_per_req_cache and not self.state.has_free(
+            self.state_slots_per_req
+        )
+        if seq in self._reservations and not no_slot:
+            self.reservations_redone += 1
+            self.drop_reservation(seq)
+            self._refused.add(seq)
 
     def _ask_again_for_image(self, seq: Sequence) -> bool:
         """Ask other pools for `seq`'s prefix again, its image included, when
@@ -2589,6 +2763,8 @@ class BlockManager:
         # (ATOM_POOL_COPY_KEEP_LANDED_S) goes back to the cache before the
         # fresh blocks are granted.
         self._count_unclaimed_copy(seq, num_cached_blocks)
+        if self.reserve_passes:
+            self.drop_reservation(seq)
         self.kv.release_landed(seq.id)
         if self.state_images is not None:
             # Its restore holds what it resumes from now.
@@ -4458,6 +4634,8 @@ class BlockManager:
             self.kv.free(block_id)
 
     def deallocate(self, seq: Sequence):
+        if self.reserve_passes:
+            self.drop_reservation(seq)
         self.kv.release_landed(seq.id)
         # Aborted or preempted while asking other pools: no copy for it.
         self.kv.cancel_fetch(seq.id)
