@@ -183,3 +183,12 @@ def test_race_check_block_counts_ids_that_are_not_the_races():
     _check(wrong, q_store, work, rest, check)
     raced = sum(b >= 0 for b in RACE_BASE)
     assert check.stats[0] == 8 and check.stats[1] == 2 * raced * STEPS, check.stats
+
+
+def test_race_check_block_refuses_a_block_its_buffers_do_not_hold():
+    """A check sized for fewer requests than the block races is refused
+    before it launches: its ids would land past ``check.out``."""
+    ids, q_store, work, rest = _drafted(5)
+    small = race_check_buffers(work, q_store, len(TEMPS) - 1, STEPS)
+    with pytest.raises(AssertionError, match="the check holds"):
+        _check(ids, q_store, work, rest, small)
