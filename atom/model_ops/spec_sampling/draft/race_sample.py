@@ -805,6 +805,9 @@ def race_check_block(
     assert (
         num_rows <= work.race_rows
     ), f"{num_rows} rows: races at most {work.race_rows}"
+    assert (
+        num_rows <= check.out.shape[0] and num_draft <= check.out.shape[1]
+    ), f"{num_rows} x {num_draft} ids: the check holds {tuple(check.out.shape)}"
     vocab_shard = work.store.logits.shape[1]
     tp_size = 1 if tp_group is None else tp_group.world_size
     shell = work.store.logits.new_zeros(1).expand(num_rows, num_draft, vocab_shard)
@@ -845,7 +848,7 @@ def race_check_block(
     q_rows = (q_row_base[:num_rows, None] + positions).clamp(min=0).long()
     # a q row as the verify reads it: its id and its entry count too
     q_ids, q_meta = (check.q_store[k][q_rows] != q_store[k][q_rows] for k in (0, 2))
-    q_miss = (q_ids[..., 0] | q_meta.any(-1)) & has_q
+    q_miss = (q_ids[..., 0] | q_meta[..., 0]) & has_q
     miss = (((out != ids.to(out.dtype)) & raced) | q_miss).sum().float()
     d_stats = (check.row_stats[race_rows] - work.store.row_stats[race_rows]).abs()
     d_stats = torch.where(raced[..., None], d_stats, 0.0)

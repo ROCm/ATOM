@@ -167,14 +167,11 @@ def _run(rank, case):
     stride = len(Q_BASE) * VOCAB
     p = torch.Tensor.data_ptr
     args = {name: 0 for name in dh.ABI.names}
-    args.update(
-        x=p(x), w=p(w), w1=p(w1), w2=p(w2), anchor=p(anchors), ids=p(ids),
-        embeds=p(embeds), temps=p(temps), seed=p(seed), qbase=p(q_row_base),
-        qids=p(q_store[0]), qprobs=p(q_store[1]), qmeta=p(q_store[2]),
-        race_base=p(race_row_base), row_stats=p(work.store.row_stats),
-        race_logits=p(work.store.logits), nstride=stride,
-        qstride=q_store[0].stride(0), **peers.kernel_args(),
-    )  # fmt: skip
+    names = "x w w1 w2 anchor ids embeds temps seed qbase qids qprobs qmeta race_base"
+    ts = (x, w, w1, w2, anchors, ids, embeds, temps, seed, q_row_base, *q_store)
+    ts += (race_row_base, work.store.row_stats, work.store.logits)
+    args.update(zip([*names.split(), "row_stats", "race_logits"], map(p, ts)))
+    args.update(nstride=stride, qstride=q_store[0].stride(0), **peers.kernel_args())
     launch = kernels.launcher(key)
     raced = [b for b in range(requests) if RACE_BASE[b] >= 0]
     race_rows = torch.cat(
@@ -198,10 +195,8 @@ def _run(rank, case):
         torch.cuda.synchronize()
         head = ids.view(requests, WIDTH)
         check = race_check_buffers(work, q_store, len(Q_BASE), WIDTH)
-        race_check_block(
-            head, anchors, w1, w2, q_store, q_row_base[:requests], temps, seed,
-            stride, work, check, rank * SHARD, _Group(),
-        )  # fmt: skip
+        rest = (q_store, q_row_base[:requests], temps, seed, stride, work, check)
+        race_check_block(head, anchors, w1, w2, *rest, rank * SHARD, _Group())
         torch.cuda.synchronize()
         want, tol = _host_logits(
             x, w, w1, w2[rank * SHARD : (rank + 1) * SHARD], anchors, head
