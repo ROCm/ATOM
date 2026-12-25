@@ -723,6 +723,15 @@ class KVConnectorFactory:
         return total
 
     @staticmethod
+    def num_requests_ahead(config: Any) -> int:
+        """Requests the KV connector lets hold KV past `max_num_seqs`, while it
+        is received or waits for a running slot. The scheduler admits, and the
+        model runner sizes the per-request state pool, by this one count."""
+        from atom.kv_transfer.disaggregation.pd_admission import num_receives_ahead
+
+        return num_receives_ahead(config)
+
+    @staticmethod
     def connector_headroom(free: int, connector_bytes: int) -> int:
         """Free GPU bytes left for the KV cache after the connector reserve.
 

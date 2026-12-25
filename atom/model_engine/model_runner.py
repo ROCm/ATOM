@@ -61,7 +61,6 @@ from atom.kv_transfer.disaggregation import (
     kv_config_has_producer,
 )
 from atom.kv_transfer.disaggregation.factory import warn_unsized_state_transfer_slots
-from atom.kv_transfer.disaggregation.pd_admission import num_receives_ahead
 from atom.metrics.gpu import GPUForwardMetrics, record_gpu_forward
 from atom.model_engine.capabilities import dp_lockstep, forward_dp_size
 from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
@@ -2604,10 +2603,10 @@ class ModelRunner:
         # resets allocator peaks. Mixed workspace does not belong to graph pools.
         cudagraph_overhead = self._estimate_cudagraph_overhead()
         specs = self._sub_pool_specs()
-        # A receive held past `max_num_seqs` owns a state slot from its
-        # allocation on.
-        receives_ahead = num_receives_ahead(config)
-        state_requests = config.max_num_seqs + receives_ahead
+        # A request the KV connector holds past `max_num_seqs` owns a state slot
+        # from its allocation on.
+        requests_ahead = KVConnectorFactory.num_requests_ahead(config)
+        state_requests = config.max_num_seqs + requests_ahead
         if config.enable_mixed_prefill_decode:
             torch.set_default_device(None)
             old_plan = self.pool_plan
@@ -2692,8 +2691,8 @@ class ModelRunner:
                 f"--gpu-memory-utilization {config.gpu_memory_utilization:.2f}."
             )
             max_num_seqs = str(config.max_num_seqs)
-            if receives_ahead:
-                max_num_seqs += f", plus num_receives_ahead {receives_ahead}"
+            if requests_ahead:
+                max_num_seqs += f", plus {requests_ahead} the KV connector holds ahead"
             if (
                 available_for_kv_budget > free_for_kv
                 or free_for_kv <= exc.reserved_bytes
