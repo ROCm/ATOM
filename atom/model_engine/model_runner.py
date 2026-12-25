@@ -2144,6 +2144,10 @@ class ModelRunner:
                 self.device,
                 spec=lossless.ratio_spec,
                 vocab_shard_counts=lm_head_vocab_shard_counts(self.model),
+                # The width the draft's q rows are stored at (DFlash2's
+                # selector keeps its top-k, DSpark `num_q_candidates_for`):
+                # the chain's builds are keyed by it.
+                num_q_candidates=int(lossless.q_store.ids.shape[1]),
             )
         elif envs.ATOM_SPEC_LOSSLESS_SAMPLING:
             # Without a drafter there is no draft to sample, and a DSpark
