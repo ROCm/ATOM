@@ -22,9 +22,9 @@ from atom.model_ops.spec_sampling.draft.race_sample import _exp1
 from atom.model_ops.tile_argmax import argmax_lowest_id
 
 # A separate Philox key from target verification's accept/residual streams.
-# Counter identity is (request stream, draw-counter position, token id).
+# Counter identity is (noise stream id, draw-counter position, token id).
 DFLASH2_DRAW_SEED = 0x5FA5_2002_5EED_0001
-_REQUEST_COUNTER_STRIDE = 0x100000001B3
+_NOISE_STREAM_COUNTER_STRIDE = 0x100000001B3
 _DRAW_POSITION_COUNTER_STRIDE = 1 << 20
 # Fixed gfx950 defaults for published K=16/32 profiles. Draw-only and fused
 # lattice/publication launches are separate tuning decisions; runtime autotune
@@ -73,25 +73,25 @@ class CandidatePath(NamedTuple):
 
 
 def dflash2_philox_counters(
-    seeds: torch.Tensor,
+    noise_stream_ids: torch.Tensor,
     draw_counter_positions: torch.Tensor,
     token_ids: torch.Tensor,
 ) -> torch.Tensor:
-    """Philox counters keyed by request stream, draw position, and token id."""
+    """Philox counters keyed by noise stream id, draw position, and token id."""
     if (
-        seeds.ndim != 1
+        noise_stream_ids.ndim != 1
         or draw_counter_positions.ndim != 1
         or token_ids.ndim != 2
-        or draw_counter_positions.shape[0] != seeds.shape[0]
-        or token_ids.shape[0] != seeds.shape[0]
+        or draw_counter_positions.shape[0] != noise_stream_ids.shape[0]
+        or token_ids.shape[0] != noise_stream_ids.shape[0]
     ):
         raise ValueError(
             "DFlash2 Philox inputs must be [B], [B], and [B,K], got "
-            f"{tuple(seeds.shape)}, {tuple(draw_counter_positions.shape)}, "
+            f"{tuple(noise_stream_ids.shape)}, {tuple(draw_counter_positions.shape)}, "
             f"{tuple(token_ids.shape)}"
         )
     return (
-        seeds.to(torch.int64)[:, None] * _REQUEST_COUNTER_STRIDE
+        noise_stream_ids.to(torch.int64)[:, None] * _NOISE_STREAM_COUNTER_STRIDE
         + draw_counter_positions.to(torch.int64)[:, None]
         * _DRAW_POSITION_COUNTER_STRIDE
         + token_ids.to(torch.int64)
@@ -102,7 +102,7 @@ def dflash2_philox_counters(
 def _dflash2_philox_select_kernel(
     probabilities,
     candidate_ids,
-    seeds,
+    noise_stream_ids,
     draw_counter_positions,
     out,
     probability_stride,
@@ -112,7 +112,7 @@ def _dflash2_philox_select_kernel(
     top_k: tl.constexpr,
     block_k: tl.constexpr,
     draw_seed: tl.constexpr,
-    request_stride: tl.constexpr,
+    noise_stream_stride: tl.constexpr,
     draw_position_stride: tl.constexpr,
 ):
     row = tl.program_id(0)
@@ -122,11 +122,13 @@ def _dflash2_philox_select_kernel(
     mass = tl.load(
         probabilities + row * probability_stride + slots, mask=mask, other=0.0
     )
-    request = tl.load(seeds + row).to(tl.int64)
+    noise_stream = tl.load(noise_stream_ids + row).to(tl.int64)
     draw_position = tl.load(draw_counter_positions + row * draw_position_row_stride).to(
         tl.int64
     )
-    noise_base = request * request_stride + draw_position * draw_position_stride
+    noise_base = (
+        noise_stream * noise_stream_stride + draw_position * draw_position_stride
+    )
     key = _race_key(mass, draw_seed, noise_base, ids, mask)
     best, winner = argmax_lowest_id(key, ids, mask, 2147483647)
     winner_slot = tl.min(
@@ -139,7 +141,7 @@ def _dflash2_philox_select_kernel(
 def _dflash2_philox_select(
     probabilities: torch.Tensor,
     candidate_ids: torch.Tensor,
-    seeds: torch.Tensor,
+    noise_stream_ids: torch.Tensor,
     draw_counter_positions: torch.Tensor,
     out: torch.Tensor,
 ) -> None:
@@ -150,7 +152,7 @@ def _dflash2_philox_select(
     _dflash2_philox_select_kernel[(rows,)](
         probabilities,
         candidate_ids,
-        seeds,
+        noise_stream_ids,
         draw_counter_positions,
         out,
         probabilities.stride(0),
@@ -160,7 +162,7 @@ def _dflash2_philox_select(
         top_k=top_k,
         block_k=triton.next_power_of_2(top_k),
         draw_seed=DFLASH2_DRAW_SEED,
-        request_stride=_REQUEST_COUNTER_STRIDE,
+        noise_stream_stride=_NOISE_STREAM_COUNTER_STRIDE,
         draw_position_stride=_DRAW_POSITION_COUNTER_STRIDE,
         num_warps=_SELECTOR_DRAW_NUM_WARPS,
     )
@@ -171,7 +173,7 @@ def _dflash2_path_kernel(
     edge_scores,
     candidate_ids,
     temperatures,
-    seeds,
+    noise_stream_ids,
     draw_counter_positions,
     q_row_base,
     token_ids,
@@ -208,7 +210,7 @@ def _dflash2_path_kernel(
     sampled_mode: tl.constexpr,
     publish: tl.constexpr,
     draw_seed: tl.constexpr,
-    request_stride: tl.constexpr,
+    noise_stream_stride: tl.constexpr,
     draw_position_stride: tl.constexpr,
 ):
     """One request's whole lattice walk: per step, the row of the edge scores
@@ -221,7 +223,7 @@ def _dflash2_path_kernel(
     mask = slots < top_k
     if sampled_mode:
         temperature = tl.load(temperatures + row)
-        request = tl.load(seeds + row).to(tl.int64)
+        noise_stream = tl.load(noise_stream_ids + row).to(tl.int64)
         if publish:
             q_base = tl.load(q_row_base + row).to(tl.int64)
             sampled = q_base >= 0
@@ -267,7 +269,10 @@ def _dflash2_path_kernel(
                 + row * draw_position_stride_0
                 + step * draw_position_stride_1
             ).to(tl.int64)
-            noise_base = request * request_stride + draw_position * draw_position_stride
+            noise_base = (
+                noise_stream * noise_stream_stride
+                + draw_position * draw_position_stride
+            )
             key = _race_key(mass, draw_seed, noise_base, ids, mask)
             best, winner = argmax_lowest_id(key, ids, mask, 2147483647)
             chosen = tl.min(
@@ -320,9 +325,9 @@ def _dflash2_path(
     publish = sampled_mode and binding.q_store is not None
     dummy = token_ids
     if sampled_mode:
-        temperatures, seeds, draw_counter_positions = (
+        temperatures, noise_stream_ids, draw_counter_positions = (
             binding.temperatures,
-            binding.seeds,
+            binding.noise_stream_ids,
             binding.draw_counter_positions,
         )
         ids_copy, edge_logits, probabilities = (
@@ -331,7 +336,7 @@ def _dflash2_path(
             binding.probabilities,
         )
     else:
-        temperatures = seeds = draw_counter_positions = dummy
+        temperatures = noise_stream_ids = draw_counter_positions = dummy
         ids_copy = edge_logits = probabilities = dummy
     if publish:
         q_ids, q_probs, q_meta = binding.q_store
@@ -344,7 +349,7 @@ def _dflash2_path(
         edge_scores,
         candidate_ids,
         temperatures,
-        seeds,
+        noise_stream_ids,
         draw_counter_positions,
         q_row_base,
         token_ids,
@@ -378,7 +383,7 @@ def _dflash2_path(
         sampled_mode=sampled_mode,
         publish=publish,
         draw_seed=DFLASH2_DRAW_SEED,
-        request_stride=_REQUEST_COUNTER_STRIDE,
+        noise_stream_stride=_NOISE_STREAM_COUNTER_STRIDE,
         draw_position_stride=_DRAW_POSITION_COUNTER_STRIDE,
         num_warps=_SELECTOR_PATH_NUM_WARPS,
     )
@@ -389,7 +394,7 @@ class DFlash2SamplingBinding:
     """Runtime state and preallocated sparse-support publication buffers."""
 
     temperatures: torch.Tensor
-    seeds: torch.Tensor
+    noise_stream_ids: torch.Tensor
     draw_counter_positions: torch.Tensor
     candidate_ids: torch.Tensor
     edge_logits: torch.Tensor
@@ -414,7 +419,7 @@ class DFlash2SamplingBinding:
     ) -> DFlash2SamplingBinding:
         return cls(
             temperatures=torch.empty(batch, dtype=torch.float32, device=device),
-            seeds=torch.empty(batch, dtype=torch.int64, device=device),
+            noise_stream_ids=torch.empty(batch, dtype=torch.int64, device=device),
             draw_counter_positions=torch.empty(
                 batch, length, dtype=torch.int64, device=device
             ),
@@ -462,10 +467,13 @@ class DFlash2SamplingBinding:
                 f"DFlash2 temperatures need at least B={batch}, got "
                 f"{tuple(self.temperatures.shape)}"
             )
-        if self.seeds.shape[0] < batch or self.draw_counter_positions.shape[0] < batch:
+        if (
+            self.noise_stream_ids.shape[0] < batch
+            or self.draw_counter_positions.shape[0] < batch
+        ):
             raise ValueError(
-                "DFlash2 seeds/draw-counter positions need [max_B] and "
-                f"[max_B,L], got {tuple(self.seeds.shape)} and "
+                "DFlash2 noise stream ids/draw-counter positions need [max_B] and "
+                f"[max_B,L], got {tuple(self.noise_stream_ids.shape)} and "
                 f"{tuple(self.draw_counter_positions.shape)}"
             )
         if self.candidate_ids.shape[0] < batch or self.candidate_ids.shape[1:] != (
@@ -502,7 +510,7 @@ class DFlash2SamplingBinding:
             _dflash2_philox_select(
                 self.probabilities[:batch, step],
                 candidate_ids[:, step],
-                self.seeds[:batch],
+                self.noise_stream_ids[:batch],
                 self.draw_counter_positions[:batch, step],
                 candidate_slots[:, step],
             )

@@ -106,7 +106,7 @@ def test_inherited_race_state_stays_unarmed():
     )
     assert staged["draft_race_row_base"] is None
     assert staged["draft_verify_race_row_base"] is None
-    assert staged["dflash_request_seeds"] == 2
+    assert staged["draft_noise_stream_ids"] == 2
     assert state.race_work is None and not state.staging.verify_races
     # The step's verify carries no race fixup where the race is not armed.
     state.bind_target(
@@ -226,15 +226,17 @@ def test_request_proposal_and_support_ignore_unrelated_staging_steps(monkeypatch
         selector = load("atom.models.dflash2.selector")
         DFlash2Lossless = load("atom.spec_decode.dflash2_lossless").DFlash2Lossless
 
-    def full_seed_boundary(probabilities, _ids, seeds, draw_counter_positions, out):
-        folded = seeds ^ (seeds >> 32) ^ draw_counter_positions
+    def full_stream_boundary(
+        probabilities, _ids, noise_stream_ids, draw_counter_positions, out
+    ):
+        folded = noise_stream_ids ^ (noise_stream_ids >> 32) ^ draw_counter_positions
         uniforms = ((folded & 0xFFFF).float() + 0.5) / 65536.0
         chosen = torch.searchsorted(
             probabilities.cumsum(-1), uniforms[:, None], right=False
         ).squeeze(-1)
         out.copy_(chosen.to(torch.int32))
 
-    monkeypatch.setattr(selector, "_dflash2_philox_select", full_seed_boundary)
+    monkeypatch.setattr(selector, "_dflash2_philox_select", full_stream_boundary)
     proposer = SimpleNamespace(
         config=SimpleNamespace(max_num_seqs=4),
         draft_tokens_per_seq=7,
@@ -274,7 +276,7 @@ def test_request_proposal_and_support_ignore_unrelated_staging_steps(monkeypatch
             verifies=False,
             running_bs=len(req_ids),
         )
-        for buffer in (state.request_seeds, state.q_row_base):
+        for buffer in (state.noise_stream_ids, state.q_row_base):
             buffer.gpu[: len(req_ids)].copy_(
                 torch.from_numpy(buffer.np[: len(req_ids)])
             )
@@ -306,7 +308,7 @@ def test_request_proposal_and_support_ignore_unrelated_staging_steps(monkeypatch
         for row, req_id in enumerate(req_ids):
             base = int(state.q_row_base.np[row])
             result[req_id] = (
-                int(state.request_seeds.np[row]),
+                int(state.noise_stream_ids.np[row]),
                 path.token_ids[row].clone(),
                 tuple(tensor[base : base + 7].clone() for tensor in state.q_store),
             )
