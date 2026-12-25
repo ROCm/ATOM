@@ -637,7 +637,8 @@ pub(crate) fn ctx_terms(
     prompt: usize,
     cfg: &DpSessionCacheConfig,
 ) -> Vec<f64> {
-    let ms = |tokens: usize| cfg.ctx_ms_per_mtok * tokens as f64 / 1e6;
+    // Tokens in millions first, so a large slope times a token count stays finite.
+    let ms = |tokens: usize| cfg.ctx_ms_per_mtok * (tokens as f64 / 1e6);
     let mut terms = vec![0.0; workers.len()];
     let mut seen = vec![false; workers.len()];
     for first in 0..workers.len() {

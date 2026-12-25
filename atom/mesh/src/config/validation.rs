@@ -381,8 +381,8 @@ impl ConfigValidator {
             (
                 "dp_session_cache_ctx_weight",
                 cache.ctx_weight,
-                cache.ctx_weight.is_finite() && cache.ctx_weight >= 0.0,
-                "Must be a finite number >= 0",
+                (0.0..=1e6).contains(&cache.ctx_weight),
+                "Must be within [0, 1e6] rows per ms",
             ),
             (
                 "dp_session_cache_ctx_temp_ms",
@@ -393,8 +393,8 @@ impl ConfigValidator {
             (
                 "dp_session_cache_ctx_ms_per_mtok",
                 cache.ctx_ms_per_mtok,
-                cache.ctx_ms_per_mtok.is_finite() && cache.ctx_ms_per_mtok > 0.0,
-                "Must be a finite number > 0",
+                cache.ctx_ms_per_mtok > 0.0 && cache.ctx_ms_per_mtok <= 1e6,
+                "Must be within (0, 1e6] ms per million tokens",
             ),
         ] {
             if !valid {
@@ -1029,6 +1029,14 @@ mod tests {
             },
             DpSessionCacheConfig {
                 ctx_ms_per_mtok: f64::INFINITY,
+                ..Default::default()
+            },
+            DpSessionCacheConfig {
+                ctx_ms_per_mtok: 1e308,
+                ..Default::default()
+            },
+            DpSessionCacheConfig {
+                ctx_weight: 1e7,
                 ..Default::default()
             },
         ] {

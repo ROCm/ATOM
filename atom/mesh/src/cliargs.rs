@@ -776,11 +776,17 @@ impl CliArgs {
         }
     }
 
-    /// The context weight lives in the cache model's config: without the model it would be lost.
+    /// The context weight lives in the cache model's config, which only a P/D decode pool's
+    /// dp_session builds: anywhere else the weight would be lost.
     fn validate_dp_session_cache_args(&self) -> ConfigResult<()> {
-        if self.dp_session_cache_ctx_weight != 0.0 && !self.dp_session_cache_model {
+        let consumed = self.dp_session_cache_model
+            && self.pd_disaggregation
+            && self.decode_policy.as_deref() == Some("dp_session");
+        if self.dp_session_cache_ctx_weight != 0.0 && !consumed {
             return Err(ConfigError::IncompatibleConfig {
-                reason: "--dp-session-cache-ctx-weight needs --dp-session-cache-model".to_string(),
+                reason: "--dp-session-cache-ctx-weight needs --dp-session-cache-model and the \
+                         P/D decode policy dp_session"
+                    .to_string(),
             });
         }
         Ok(())
@@ -1501,13 +1507,30 @@ mod tests {
         };
         let lost = refused(&["atomesh", "--dp-session-cache-ctx-weight", "200"]);
         assert!(lost.is_some_and(|error| error.contains("--dp-session-cache-model")));
-        let with_model = [
-            "atomesh",
-            "--dp-session-cache-model",
-            "--dp-session-cache-ctx-weight",
-            "200",
-        ];
-        assert_eq!(refused(&with_model), None);
+        let weighted = "atomesh --pd-disaggregation --dp-session-cache-model \
+                        --dp-session-cache-ctx-weight 200";
+        let args = |extra: &str| -> Vec<String> {
+            format!("{weighted} {extra}")
+                .split_whitespace()
+                .map(String::from)
+                .collect()
+        };
+        let refused = |extra: &str| {
+            let args = CliArgs::try_parse_from(args(extra)).unwrap();
+            args.validate_dp_session_cache_args().is_err()
+        };
+        // The default decode policy, or a decode policy outside P/D, would drop it.
+        assert!(refused(""));
+        assert!(refused("--decode-policy cache_aware"));
+        let regular = CliArgs::try_parse_from(
+            "atomesh --decode-policy dp_session --dp-session-cache-model \
+             --dp-session-cache-ctx-weight 200"
+                .split_whitespace(),
+        )
+        .unwrap();
+        assert!(regular.validate_dp_session_cache_args().is_err());
+        // The decode pool's dp_session consumes it.
+        assert!(!refused("--decode-policy dp_session"));
     }
 
     #[test]

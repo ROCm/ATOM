@@ -1206,6 +1206,22 @@ fn a_huge_prompt_at_the_lowest_temperature_keeps_the_context_term_finite() {
 }
 
 #[test]
+fn an_extreme_context_slope_keeps_the_context_term_finite() {
+    // The bound validation accepts, and far past it: tokens are scaled before the slope.
+    for slope in [1e6, 1e308] {
+        let cfg = DpSessionCacheConfig {
+            ctx_ms_per_mtok: slope,
+            ..ctx_cfg(200.0)
+        };
+        let terms = ctx_terms(&ranks(2, 32, 1_000_000), &[2, 1], 2, &cfg);
+        assert!(
+            terms.iter().all(|term| term.is_finite()),
+            "{slope}: {terms:?}"
+        );
+    }
+}
+
+#[test]
 fn the_context_term_ranks_only_ranks_that_admit_and_keeps_the_overflow() {
     let with = |rank: RankCost, ctx: f64| RankCost { ctx, ..rank };
     // A rank without room never wins on context.
