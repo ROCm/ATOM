@@ -209,7 +209,8 @@ def test_generate_streams_each_step_a_client_keeps_up_with(serve):
     assert (complete.finish_reason, complete.completion_tokens) == ("eos", 3)
     prompt, params, kwargs = engine.preprocessed[0]
     # As /v1/completions admits ids: its default max_tokens, stops given as ids.
-    assert prompt == [1, 2, 3] and params.max_tokens == DEFAULT_MAX_TOKENS
+    assert isinstance(prompt, array.array) and list(prompt) == [1, 2, 3]
+    assert params.max_tokens == DEFAULT_MAX_TOKENS
     assert params.max_tokens_is_default and params.stop_strings is None
     assert kwargs["stop_token_sequences"] == [[9, 9]]
     assert engine.io_processor.requests == {} and engine.aborted == []

@@ -18,6 +18,7 @@ if __name__ == "__main__":
 
     setup_api_server_metrics()
 
+import array
 import asyncio
 import contextlib
 import contextvars
@@ -2762,9 +2763,9 @@ def _release_parsed_body(raw_request: Request | None) -> None:
     validated model holds its own copy (``prompt_token_ids`` as ``array("i")``),
     so the dict only gave every gen-2 pass in this process one more element
     per prompt token to visit. Nothing reads it again; a later
-    ``request.json()`` would parse the still-cached raw body anew. Frees it
-    for a stream only: FastAPI holds the dict itself until a non-streaming
-    handler returns.
+    ``request.json()`` would parse the still-cached raw body anew. Where
+    FastAPI parsed the body, this frees it for a stream only: FastAPI holds the
+    dict itself until a non-streaming handler returns.
     """
     if raw_request is not None:
         raw_request.__dict__.pop("_json", None)
@@ -3397,7 +3398,7 @@ async def _echo_text(request: CompletionRequest) -> str:
 
 
 async def _zero_token_output(
-    request: BetaCompletionRequest, prompt_or_tokens: str | list[int]
+    request: BetaCompletionRequest, prompt_or_tokens: str | list[int] | array.array
 ) -> dict[str, Any]:
     """The output ``max_tokens: 0`` asks for, made without the engine.
 
