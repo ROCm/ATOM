@@ -15,7 +15,8 @@ the reason; an explicit per-device node list overrides the lookup.
 
 Public entry points: :func:`numa_bind_to_node` and :func:`cap_worker_threads`,
 called once at worker start. The binding's knobs live in :mod:`atom.utils.envs`
-(``ATOM_NUMA_BIND``, ``ATOM_NUMA_NODE``). The thread cap runs whether or not
+(``ATOM_NUMA_BIND``, ``ATOM_NUMA_NODE``, ``ATOM_NUMA_BIND_L3``: one L3 domain of
+the node a GPU). The thread cap runs whether or not
 the worker is bound; the launcher's ``OMP_NUM_THREADS`` / ``MKL_NUM_THREADS``
 override it.
 """
@@ -71,6 +72,28 @@ def pci_numa_node(bdf: str) -> int | None:
     except (OSError, ValueError) as e:
         raise RuntimeError(f"cannot read the NUMA node of {bdf} ({path}): {e}") from e
     return node if node >= 0 else None
+
+
+def _place_on_node(bdf: str) -> int:
+    """``bdf``'s place, by PCI address, among the PCI functions of its vendor
+    and class that sysfs puts on its NUMA node: the node's GPUs, numbered the
+    same in every process on the host, whatever its visible-device mask."""
+
+    def key(device: Path) -> tuple[str, ...]:
+        return tuple(
+            (device / name).read_text().strip()
+            for name in ("vendor", "class", "numa_node")
+        )
+
+    mine = key(PCI_SYSFS_ROOT / bdf)
+    peers = []
+    for device in PCI_SYSFS_ROOT.iterdir():
+        try:
+            if key(device) == mine:
+                peers.append(device.name)
+        except OSError:  # a function without these attributes is no GPU
+            continue
+    return sorted(peers).index(bdf)
 
 
 def _l3_domain(cpus: set[int], index: int) -> set[int]:
@@ -165,11 +188,7 @@ def numa_bind_to_node(gpu_id: int, label: str = "") -> None:
                 f"NUMA node {node} has no CPUs allowed by the current affinity"
             )
         if envs.ATOM_NUMA_BIND_L3:
-            # shortcut: the k-th GPU among this worker's visible ordinals; a
-            # launcher giving each worker a one-GPU mask puts every worker of a
-            # node on its first domain. Count physical GPUs if one ever does.
-            local = sum(_resolve_node(i) == node for i in range(gpu_id))
-            cpus = _l3_domain(cpus, local)
+            cpus = _l3_domain(cpus, _place_on_node(gpu_pci_bdf(gpu_id)))
         bound, failed = _bind_threads(cpus)
         why = ", ".join(f"thread {tid}: {e}" for tid, e in sorted(failed.items()))
         if not bound:

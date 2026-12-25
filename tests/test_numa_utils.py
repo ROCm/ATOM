@@ -38,6 +38,16 @@ def box(tmp_path, monkeypatch):
     for bus, node in NODE_OF_BUS.items():
         (pci / bdf(bus)).mkdir(parents=True)
         (pci / bdf(bus) / "numa_node").write_text(f"{node}\n")
+        (pci / bdf(bus) / "vendor").write_text("0x1002\n")
+        (pci / bdf(bus) / "class").write_text("0x120000\n")
+    # a NIC on node 0, first in PCI order: no GPU, so it takes no L3 place
+    (pci / bdf(0x01)).mkdir()
+    for name, value in (
+        ("numa_node", "0"),
+        ("vendor", "0x15b3"),
+        ("class", "0x020700"),
+    ):
+        (pci / bdf(0x01) / name).write_text(f"{value}\n")
     tasks = tmp_path / "task"
     for tid in TIDS:
         (tasks / str(tid)).mkdir(parents=True)
@@ -187,11 +197,10 @@ def test_every_thread_refused_leaves_the_worker_unbound(box, monkeypatch, caplog
     assert all(f"thread {tid}: [Errno 1]" in caplog.text for tid in TIDS)
 
 
-def test_l3_gives_each_gpu_of_a_node_its_own_domain(box, monkeypatch, tmp_path):
-    """Node 0 holds HIP ordinals 1, 3, 5, 7 (buses 0x05, 0x15, 0x85, 0x95);
-    its CPUs 0-3 form two L3 domains {0, 1} and {2, 3}: the node's GPUs take
-    them in ordinal order, wrapping. Node 1's first GPU (ordinal 0) takes its
-    first domain {4, 5}."""
+@pytest.fixture
+def l3(box, monkeypatch, tmp_path):
+    """Two L3 domains a node: {0, 1}, {2, 3} on node 0 and {4, 5}, {6, 7} on
+    node 1."""
     cpu_root = tmp_path / "cpu"
     for cpu in range(8):
         cache = cpu_root / f"cpu{cpu}" / "cache" / "index3"
@@ -200,11 +209,35 @@ def test_l3_gives_each_gpu_of_a_node_its_own_domain(box, monkeypatch, tmp_path):
         cache.joinpath("shared_cpu_list").write_text(f"{first}-{first + 1}\n")
     monkeypatch.setattr(numa_utils, "CPU_SYSFS_ROOT", cpu_root)
     monkeypatch.setenv("ATOM_NUMA_BIND_L3", "1")
-    want = {1: {0, 1}, 3: {2, 3}, 5: {0, 1}, 7: {2, 3}, 0: {4, 5}, 2: {6, 7}}
-    for gpu, cpus in want.items():
-        box["bound"].clear()
-        numa_utils.numa_bind_to_node(gpu)
-        assert {c for _, c in box["bound"]} == {frozenset(cpus)}, gpu
+    return box
+
+
+def bound_cpus(box, gpu) -> set[int]:
+    box["bound"].clear()
+    numa_utils.numa_bind_to_node(gpu)
+    (cpus,) = {c for _, c in box["bound"]}
+    return set(cpus)
+
+
+def test_l3_gives_each_gpu_of_a_node_its_own_domain(l3):
+    """A node's GPUs take its domains in PCI order, wrapping: node 0 holds
+    buses 0x05, 0x15, 0x85, 0x95 (HIP ordinals 1, 3, 5, 7), node 1 buses
+    0x65, 0x75, 0xE5, 0xF5 (ordinals 2, 0, 6, 4)."""
+    node0 = {1: {0, 1}, 3: {2, 3}, 5: {0, 1}, 7: {2, 3}}
+    node1 = {2: {4, 5}, 0: {6, 7}, 6: {4, 5}, 4: {6, 7}}
+    want = node0 | node1
+    assert {gpu: bound_cpus(l3, gpu) for gpu in want} == want
+
+
+@pytest.mark.parametrize("visible", [[3], [5, 7], [7, 5]])
+def test_l3_place_ignores_the_visible_device_mask(l3, visible):
+    """Servers that share a node, each under its own mask, still take the
+    domains of their GPUs' PCI places: bus 0x15 (HIP 3) the second, 0x85 and
+    0x95 (HIP 5, 7) the first and second again, in either mask order."""
+    l3["visible"] = visible
+    by_hip = {3: {2, 3}, 5: {0, 1}, 7: {2, 3}}
+    got = [bound_cpus(l3, ordinal) for ordinal in range(len(visible))]
+    assert got == [by_hip[hip] for hip in visible]
 
 
 def test_l3_without_sysfs_caches_keeps_the_whole_node(box, monkeypatch, tmp_path):
