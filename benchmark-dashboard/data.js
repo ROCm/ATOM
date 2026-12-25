@@ -1,370 +1,8 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798215195126,
+  "lastUpdate": 1798215961288,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
-      {
-        "commit": {
-          "author": {
-            "name": "Lingpeng Jin",
-            "username": "valarLip",
-            "email": "103567126+valarLip@users.noreply.github.com"
-          },
-          "committer": {
-            "name": "GitHub",
-            "username": "web-flow",
-            "email": "noreply@github.com"
-          },
-          "id": "73442a394a4bb7738220d6638ae547c0c3a0e7af",
-          "message": "[Mono] Step begin's fence pushes go out back to back (TP8 step begin 7.8 -> 4.6 us served) (#4221)\n\n## Summary\n\n`mono_step_begin`'s peer fence read each rank's peer base\n(`load_ptr64(peers, p)`) right before its push. A load waits for every\nmemory access issued before it, so each read also waited for the\nprevious push's system-scope store to be acknowledged across XGMI: the 8\npushes of a TP8 step begin ran as 8 serial round trips (`s_waitcnt\nvmcnt(0)` between every two pushes in the ISA).\n\nThe step begin, and the DSA indexer's local step that shares the fence,\nnow load every rank's base once where the kernel starts through the\nexisting `device.ranks.PeerBases` (the table in one VGPR, each address\nread by `v_readlane` where it is used), so the pushes go out back to\nback. This rank's own base (its peer zeroing, epoch word and fence\nslots) comes from the same table. `fence_step` / `_fence` take the bases\ninstead of the table pointer. The fence, the epoch and the wrap-step\nzeroing are otherwise unchanged.\n\nBreakdown of the TP8 non-wrap step begin before the change (harness\nablations and an in-kernel timeline): launch floor ~3.7 us, fence ~3.3\nus (the serial pushes 3.6-4.4 us of it), CTA meet ~0.5 us.\n\n## Results\n\nTP8, non-wrap epoch step, the 8 ranks' minimum per call, median (us):\n\n| | before | after |\n|---|---|---|\n| harness, warm | 7.04 / 7.16 | 3.88 |\n| harness, cold (L2 / MALL flushed per begin) | 8.08 | 4.24 |\n| served, 133K conc 1 (V4.1 DSpark, FP8 KV) | 7.84 | 4.60 |\n| DSA indexer local step, fence branch (K3 S=24, 131K ctx) | ~9.7 | ~6.6\n|\n\nWrap steps (every 256th) are unchanged.\n\n## Test plan\n\n- [x] Compile-only: step begin TP2/4/8 x debug 0/1 and local step world\n4/8 x debug 0/1: scratch 0, no spill; no `vmcnt` wait between the TP8\npushes\n- [x] `step_begin_stress` (TP8, 2000 steps): fence and graph modes 0 bad\nsteps on every rank; the no-fence positive control reports 27-482 bad\nsteps a rank; debug mode names the absent rank\n- [x] Epoch stress (TP8 V4.1 mono layers, widths 48 <-> 6): the epoch\nclear against a whole clear every step, 600 steps across 3 wraps, 0\ndiffering; positive controls (frozen epoch, poisoned pairs) 23/24 and\n24/24 differing, negative control 0/24\n- [x] DSA indexer local step (TP8, K3 / GLM shapes, local and fence\nbranches incl. the 8192 / 8193 boundary): outputs bit-equal to the base\non every rank; a debug-build skipped-rank control trips the fence and\nrecovers\n- [x] TP8 V4.1 server: GSM8K (3-shot, 8 concurrent) 0.9242, DSpark\nacceptance 49.33%, paired against two base runs within noise\n- [x] CPU: `tests/test_mono_runtime.py`, `test_dsa_indexer_hook.py`,\n`test_dsa_indexer_plan.py`, `test_mono_poll_sleep_units.py`,\n`test_deepseek_v41_mono_review_invariants.py`",
-          "timestamp": "2026-12-04T14:59:02Z",
-          "url": "https://github.com/ROCm/ATOM/commit/73442a394a4bb7738220d6638ae547c0c3a0e7af"
-        },
-        "date": 1796404213839,
-        "tool": "customBiggerIsBetter",
-        "benches": [
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 1024/1024 c=16 throughput (tok/s)",
-            "value": 419.28,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47360213038 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261203@sha256:f795aab13631d037de2e89ce43392efb3994c6207063137386993ea750720012"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 1024/1024 c=16 Total Tput (tok/s)",
-            "value": 843.02,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47360213038 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261203@sha256:f795aab13631d037de2e89ce43392efb3994c6207063137386993ea750720012"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 1024/1024 c=16 TTFT (ms)",
-            "value": 352.32,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47360213038 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261203@sha256:f795aab13631d037de2e89ce43392efb3994c6207063137386993ea750720012"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 1024/1024 c=16 TPOT (ms)",
-            "value": 35.31,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47360213038 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261203@sha256:f795aab13631d037de2e89ce43392efb3994c6207063137386993ea750720012"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 1024/1024 c=16 _gpu_count",
-            "value": 4,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 1024/1024 c=16 _tp",
-            "value": 4,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 1024/1024 c=32 throughput (tok/s)",
-            "value": 797.3,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47360213038 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261203@sha256:f795aab13631d037de2e89ce43392efb3994c6207063137386993ea750720012"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 1024/1024 c=32 Total Tput (tok/s)",
-            "value": 1592.08,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47360213038 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261203@sha256:f795aab13631d037de2e89ce43392efb3994c6207063137386993ea750720012"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 1024/1024 c=32 TTFT (ms)",
-            "value": 391.55,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47360213038 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261203@sha256:f795aab13631d037de2e89ce43392efb3994c6207063137386993ea750720012"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 1024/1024 c=32 TPOT (ms)",
-            "value": 37.57,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47360213038 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261203@sha256:f795aab13631d037de2e89ce43392efb3994c6207063137386993ea750720012"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 1024/1024 c=32 _gpu_count",
-            "value": 4,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 1024/1024 c=32 _tp",
-            "value": 4,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 1024/1024 c=4 throughput (tok/s)",
-            "value": 118.39,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47360213038 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261203@sha256:f795aab13631d037de2e89ce43392efb3994c6207063137386993ea750720012"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 1024/1024 c=4 Total Tput (tok/s)",
-            "value": 237.95,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47360213038 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261203@sha256:f795aab13631d037de2e89ce43392efb3994c6207063137386993ea750720012"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 1024/1024 c=4 TTFT (ms)",
-            "value": 323.16,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47360213038 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261203@sha256:f795aab13631d037de2e89ce43392efb3994c6207063137386993ea750720012"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 1024/1024 c=4 TPOT (ms)",
-            "value": 31.31,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47360213038 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261203@sha256:f795aab13631d037de2e89ce43392efb3994c6207063137386993ea750720012"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 1024/1024 c=4 _gpu_count",
-            "value": 4,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 1024/1024 c=4 _tp",
-            "value": 4,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 1024/1024 c=64 throughput (tok/s)",
-            "value": 1347.59,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47360213038 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261203@sha256:f795aab13631d037de2e89ce43392efb3994c6207063137386993ea750720012"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 1024/1024 c=64 Total Tput (tok/s)",
-            "value": 2695.79,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47360213038 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261203@sha256:f795aab13631d037de2e89ce43392efb3994c6207063137386993ea750720012"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 1024/1024 c=64 TTFT (ms)",
-            "value": 452.05,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47360213038 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261203@sha256:f795aab13631d037de2e89ce43392efb3994c6207063137386993ea750720012"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 1024/1024 c=64 TPOT (ms)",
-            "value": 44.25,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47360213038 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261203@sha256:f795aab13631d037de2e89ce43392efb3994c6207063137386993ea750720012"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 1024/1024 c=64 _gpu_count",
-            "value": 4,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 1024/1024 c=64 _tp",
-            "value": 4,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 1024/1024 c=8 throughput (tok/s)",
-            "value": 230.83,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47360213038 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261203@sha256:f795aab13631d037de2e89ce43392efb3994c6207063137386993ea750720012"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 1024/1024 c=8 Total Tput (tok/s)",
-            "value": 459.95,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47360213038 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261203@sha256:f795aab13631d037de2e89ce43392efb3994c6207063137386993ea750720012"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 1024/1024 c=8 TTFT (ms)",
-            "value": 327.21,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47360213038 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261203@sha256:f795aab13631d037de2e89ce43392efb3994c6207063137386993ea750720012"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 1024/1024 c=8 TPOT (ms)",
-            "value": 32.56,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47360213038 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261203@sha256:f795aab13631d037de2e89ce43392efb3994c6207063137386993ea750720012"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 1024/1024 c=8 _gpu_count",
-            "value": 4,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 1024/1024 c=8 _tp",
-            "value": 4,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 8192/1024 c=16 throughput (tok/s)",
-            "value": 292.09,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47360213038 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261203@sha256:f795aab13631d037de2e89ce43392efb3994c6207063137386993ea750720012"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 8192/1024 c=16 Total Tput (tok/s)",
-            "value": 2636,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47360213038 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261203@sha256:f795aab13631d037de2e89ce43392efb3994c6207063137386993ea750720012"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 8192/1024 c=16 TTFT (ms)",
-            "value": 793.94,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47360213038 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261203@sha256:f795aab13631d037de2e89ce43392efb3994c6207063137386993ea750720012"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 8192/1024 c=16 TPOT (ms)",
-            "value": 49.55,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47360213038 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261203@sha256:f795aab13631d037de2e89ce43392efb3994c6207063137386993ea750720012"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 8192/1024 c=16 _gpu_count",
-            "value": 4,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 8192/1024 c=16 _tp",
-            "value": 4,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 8192/1024 c=32 throughput (tok/s)",
-            "value": 537.95,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47360213038 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261203@sha256:f795aab13631d037de2e89ce43392efb3994c6207063137386993ea750720012"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 8192/1024 c=32 Total Tput (tok/s)",
-            "value": 4810.52,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47360213038 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261203@sha256:f795aab13631d037de2e89ce43392efb3994c6207063137386993ea750720012"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 8192/1024 c=32 TTFT (ms)",
-            "value": 1035.63,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47360213038 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261203@sha256:f795aab13631d037de2e89ce43392efb3994c6207063137386993ea750720012"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 8192/1024 c=32 TPOT (ms)",
-            "value": 54.43,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47360213038 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261203@sha256:f795aab13631d037de2e89ce43392efb3994c6207063137386993ea750720012"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 8192/1024 c=32 _gpu_count",
-            "value": 4,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 8192/1024 c=32 _tp",
-            "value": 4,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 8192/1024 c=4 throughput (tok/s)",
-            "value": 88.42,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47360213038 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261203@sha256:f795aab13631d037de2e89ce43392efb3994c6207063137386993ea750720012"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 8192/1024 c=4 Total Tput (tok/s)",
-            "value": 794.81,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47360213038 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261203@sha256:f795aab13631d037de2e89ce43392efb3994c6207063137386993ea750720012"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 8192/1024 c=4 TTFT (ms)",
-            "value": 604.5,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47360213038 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261203@sha256:f795aab13631d037de2e89ce43392efb3994c6207063137386993ea750720012"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 8192/1024 c=4 TPOT (ms)",
-            "value": 43.14,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47360213038 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261203@sha256:f795aab13631d037de2e89ce43392efb3994c6207063137386993ea750720012"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 8192/1024 c=4 _gpu_count",
-            "value": 4,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 8192/1024 c=4 _tp",
-            "value": 4,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 8192/1024 c=64 throughput (tok/s)",
-            "value": 903.65,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47360213038 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261203@sha256:f795aab13631d037de2e89ce43392efb3994c6207063137386993ea750720012"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 8192/1024 c=64 Total Tput (tok/s)",
-            "value": 8145.33,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47360213038 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261203@sha256:f795aab13631d037de2e89ce43392efb3994c6207063137386993ea750720012"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 8192/1024 c=64 TTFT (ms)",
-            "value": 1502.99,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47360213038 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261203@sha256:f795aab13631d037de2e89ce43392efb3994c6207063137386993ea750720012"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 8192/1024 c=64 TPOT (ms)",
-            "value": 65.91,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47360213038 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261203@sha256:f795aab13631d037de2e89ce43392efb3994c6207063137386993ea750720012"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 8192/1024 c=64 _gpu_count",
-            "value": 4,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 8192/1024 c=64 _tp",
-            "value": 4,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 8192/1024 c=8 throughput (tok/s)",
-            "value": 175.74,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47360213038 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261203@sha256:f795aab13631d037de2e89ce43392efb3994c6207063137386993ea750720012"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 8192/1024 c=8 Total Tput (tok/s)",
-            "value": 1563.29,
-            "unit": "tok/s",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47360213038 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261203@sha256:f795aab13631d037de2e89ce43392efb3994c6207063137386993ea750720012"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 8192/1024 c=8 TTFT (ms)",
-            "value": 671.22,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47360213038 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261203@sha256:f795aab13631d037de2e89ce43392efb3994c6207063137386993ea750720012"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 8192/1024 c=8 TPOT (ms)",
-            "value": 43.9,
-            "unit": "ms",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47360213038 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 7.2.4 | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261203@sha256:f795aab13631d037de2e89ce43392efb3994c6207063137386993ea750720012"
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 8192/1024 c=8 _gpu_count",
-            "value": 4,
-            "unit": ""
-          },
-          {
-            "name": "ATOM-SGLang::GLM-5.2-FP4-MTP3-tp4 8192/1024 c=8 _tp",
-            "value": 4,
-            "unit": ""
-          }
-        ]
-      },
       {
         "commit": {
           "author": {
@@ -216253,6 +215891,368 @@ window.BENCHMARK_DATA = {
             "value": 0.8976,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51806542468 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612231524 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.1751 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "ZhangLirong",
+            "username": "ZhangLirong-amd",
+            "email": "lirzhang@amd.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "614bd44c2491437c4d4f30d7162510db28fdc9c5",
+          "message": "[qwen38 mono] Follow-up to #4708: GateMode for the gate/up layout, drop ATOM_QWEN38_MONO_NATIVE_EXPERTS (#4830)\n\nFollow-up to #4708 (squash 81d774bbe9), as asked in https://github.com/ROCm/ATOM/pull/4708#issuecomment-8057252726. Names and the env var only: **no kernel arithmetic change, no weight layout change**; ATOM's MXFP4 experts are still read in place, and Mono's own copy (the fallback) is still built by main's `aiter_moe.shuffle_weight` / `shuffle_scale`, unchanged.\n\n## 1. One name for the gate / up layout: aiter's `GateMode`\n\n- `moe.MXFP4_ATOM` and its branches are gone. The experts' tensor format is the family's: `recipe.experts_fmt(family)` (`moe.MXFP4` for Quark, `moe.FP8BLK` for block-FP8), and the `wfmt` parameter is gone from `Kernels`, `compose_layer` and `qsa_blocks` / `delta_blocks` / `mlp_blocks`.\n- The layout is `aiter.ops.flydsl.moe_common.GateMode`: `INTERLEAVE` for Mono's own padded copy, `SEPARATED` for ATOM's MXFP4 tensors read in place and for FP8BLK. `recipe.experts_gate_mode(family, gate_mode)` is the one place that checks it per family (block-FP8 only `SEPARATED`) and converts it with `GateMode(...)`; everything else compares members. It is carried by `Experts.gate_mode` (gate_up only; `None` for down, whose bytes are the same in both layouts, as aiter's `moe_shuffle_weight` ignores `is_guinterleave` without `gate_up`), `_GPlan.gate_mode`, `LineMoE(gate_mode=)` and `moe_blocks(gate_mode=)` (keyword-only, no default: the recipe always passes it), `compose_layer(gate_mode=)`, `Kernels.gate_mode`, `aiter_moe.expert_address(..., gate_mode)` and `shares_scale_dword(gate_mode)`. `Experts` refuses any other `GateMode` member (`GATE_ONLY`, `MOCK_GATE_ONLY`) for gate_up. `gate_then_up_row_group` is `separated_row_group`.\n- `TargetRunner` decides it once from layer 0 (`weights.native_experts`) and passes the `GateMode` to `Kernels` (block-FP8 passes `None`, its family's one layout). The startup log lines are main's.\n\n## 2. `ATOM_QWEN38_MONO_NATIVE_EXPERTS` deleted\n\nRemoved from `atom/utils/envs.py`, `weights.native_experts`, `docs/environment_variables.md`, `recipes/Qwen3.8-Flash-Next-Mono-Program.md`, `families.py`, the `weights.py` docstring and the tests (`=0` refusal case dropped). The fallback to Mono's own copy is decided by layer 0's tensors only, each reason logged as before.\n\n## Names reused\n\n| concept | #4708 name | name in the repo now used |\n|---|---|---|\n| gate / up layout | `MXFP4_ATOM`, `is_gate_then_up` | aiter `GateMode` (`aiter/ops/flydsl/moe_common.py:66`), as `atom/model_ops/moe.py` and `deepseek_v4/mono/weights.py` use it; ATOM side `Mxfp4MoEMethod.is_guinterleave` (unchanged in `native_experts`) |\n| stored row group of `SEPARATED` | `gate_then_up_row_group` | `separated_row_group` (no helper exists in ATOM or aiter) |\n| shared expert slot E | `slots = experts + 1` | unchanged (ATOM's fused shared expert, last slot) |\n\nLooked at and not reused: aiter's `moe_shuffle_weight` / `moe_shuffle_scale` for Mono's own copy. Switching `atom_experts` to them (as `Mxfp4MoEMethod` does) changes how the fallback copy is built, not a name, so it is not in this PR; main's `shuffle_weight` / `shuffle_scale` stay as they are.\n\n## 3. Program `.text` digests\n\ngfx950 AOT build (no GPU), each program built through `recipe.compose_layer(kind, Scenario(b, SPEC), G, table_width=4096, family, replay=16, raw_rows_per_page=qsa_raw_rows_per_page(...))`, then `plan` / `build` / `compile_traced`; SHA-256 over the `SHF_EXECINSTR` sections of the code object (one code object per program). 81d774bbe9 builds the in-place MXFP4 programs with `wfmt=MXFP4_ATOM`, this change with `gate_mode=GateMode.SEPARATED`.\n\n| program | 81d774bbe9 `.text` sha256 | this change `.text` sha256 |\n|---|---|---|\n| FP8BLK delta B1 | `b3511e49df615aa5…` | same |\n| FP8BLK delta B2 | `aca35e180ab623e9…` | same |\n| FP8BLK delta B3 | `afdb04d030a7c34d…` | same |\n| FP8BLK delta B4 | `69fa0a6b34647c1c…` | same |\n| FP8BLK qsa B1 | `c1101b79e0b782d4…` | same |\n| FP8BLK qsa B2 | `d5a7dd6f8ea0ab2f…` | same |\n| FP8BLK qsa B3 | `440abf289f4dd772…` | same |\n| FP8BLK qsa B4 | `ad4b7082b151c7f5…` | same |\n| MXFP4 in place delta B1 | `23c15c2e44e82eda…` | same |\n| MXFP4 in place delta B2 | `ff334b0068be64d6…` | same |\n| MXFP4 in place delta B3 | `ba58cf016dfeee7c…` | same |\n| MXFP4 in place delta B4 | `d15a6e60581bcdc3…` | same |\n| MXFP4 in place qsa B1 | `aaed0d4f55e6d46c…` | same |\n| MXFP4 in place qsa B2 | `6adb06d9a6531a19…` | same |\n| MXFP4 in place qsa B3 | `28172060630a8f14…` | same |\n| MXFP4 in place qsa B4 | `704a8de493ce9bbc…` | same |\n\nAll 16 full 64-hex `.text` digests are equal. The whole-ELF sha256 differs, because the program's digest (which hashes its Python plan, names included) is part of the kernel symbol name in the ELF's string / symbol tables; the instructions are the same bytes.",
+          "timestamp": "2026-12-25T16:03:12Z",
+          "url": "https://github.com/ROCm/ATOM/commit/614bd44c2491437c4d4f30d7162510db28fdc9c5"
+        },
+        "date": 1798215960254,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 1024/1024 c=16 throughput (tok/s)",
+            "value": 1566.69,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51807832570 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223"
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 1024/1024 c=16 Total Tput (tok/s)",
+            "value": 3150.05,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51807832570 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223"
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 1024/1024 c=16 TTFT (ms)",
+            "value": 132.37,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51807832570 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223"
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 1024/1024 c=16 TPOT (ms)",
+            "value": 9.86,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51807832570 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223"
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 1024/1024 c=16 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 1024/1024 c=16 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 1024/1024 c=32 throughput (tok/s)",
+            "value": 2359.57,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51807832570 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223"
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 1024/1024 c=32 Total Tput (tok/s)",
+            "value": 4711.67,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51807832570 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223"
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 1024/1024 c=32 TTFT (ms)",
+            "value": 158.67,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51807832570 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223"
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 1024/1024 c=32 TPOT (ms)",
+            "value": 13.1,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51807832570 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223"
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 1024/1024 c=32 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 1024/1024 c=32 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 1024/1024 c=4 throughput (tok/s)",
+            "value": 586.3,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51807832570 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223"
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 1024/1024 c=4 Total Tput (tok/s)",
+            "value": 1178.34,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51807832570 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223"
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 1024/1024 c=4 TTFT (ms)",
+            "value": 104.36,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51807832570 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223"
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 1024/1024 c=4 TPOT (ms)",
+            "value": 6.5,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51807832570 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223"
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 1024/1024 c=4 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 1024/1024 c=4 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 1024/1024 c=64 throughput (tok/s)",
+            "value": 3600.79,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51807832570 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223"
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 1024/1024 c=64 Total Tput (tok/s)",
+            "value": 7203.21,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51807832570 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223"
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 1024/1024 c=64 TTFT (ms)",
+            "value": 202.29,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51807832570 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223"
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 1024/1024 c=64 TPOT (ms)",
+            "value": 17.14,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51807832570 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223"
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 1024/1024 c=64 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 1024/1024 c=64 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 1024/1024 c=8 throughput (tok/s)",
+            "value": 945.99,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51807832570 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223"
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 1024/1024 c=8 Total Tput (tok/s)",
+            "value": 1884.99,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51807832570 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223"
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 1024/1024 c=8 TTFT (ms)",
+            "value": 116.76,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51807832570 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223"
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 1024/1024 c=8 TPOT (ms)",
+            "value": 8.17,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51807832570 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223"
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 1024/1024 c=8 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 1024/1024 c=8 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 8192/1024 c=16 throughput (tok/s)",
+            "value": 1312.89,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51807832570 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223"
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 8192/1024 c=16 Total Tput (tok/s)",
+            "value": 11848.54,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51807832570 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223"
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 8192/1024 c=16 TTFT (ms)",
+            "value": 394.54,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51807832570 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223"
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 8192/1024 c=16 TPOT (ms)",
+            "value": 11.4,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51807832570 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223"
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 8192/1024 c=16 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 8192/1024 c=16 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 8192/1024 c=32 throughput (tok/s)",
+            "value": 1854.7,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51807832570 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223"
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 8192/1024 c=32 Total Tput (tok/s)",
+            "value": 16585.28,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51807832570 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223"
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 8192/1024 c=32 TTFT (ms)",
+            "value": 545.14,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51807832570 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223"
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 8192/1024 c=32 TPOT (ms)",
+            "value": 16.26,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51807832570 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223"
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 8192/1024 c=32 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 8192/1024 c=32 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 8192/1024 c=4 throughput (tok/s)",
+            "value": 540.11,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51807832570 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223"
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 8192/1024 c=4 Total Tput (tok/s)",
+            "value": 4855.27,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51807832570 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223"
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 8192/1024 c=4 TTFT (ms)",
+            "value": 229.91,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51807832570 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223"
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 8192/1024 c=4 TPOT (ms)",
+            "value": 6.99,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51807832570 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223"
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 8192/1024 c=4 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 8192/1024 c=4 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 8192/1024 c=64 throughput (tok/s)",
+            "value": 2519.97,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51807832570 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223"
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 8192/1024 c=64 Total Tput (tok/s)",
+            "value": 22714.46,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51807832570 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223"
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 8192/1024 c=64 TTFT (ms)",
+            "value": 849.75,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51807832570 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223"
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 8192/1024 c=64 TPOT (ms)",
+            "value": 24.06,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51807832570 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223"
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 8192/1024 c=64 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 8192/1024 c=64 _tp",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 8192/1024 c=8 throughput (tok/s)",
+            "value": 854.41,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51807832570 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223"
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 8192/1024 c=8 Total Tput (tok/s)",
+            "value": 7600.4,
+            "unit": "tok/s",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51807832570 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223"
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 8192/1024 c=8 TTFT (ms)",
+            "value": 290.34,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51807832570 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223"
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 8192/1024 c=8 TPOT (ms)",
+            "value": 8.89,
+            "unit": "ms",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51807832570 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223"
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 8192/1024 c=8 _gpu_count",
+            "value": 4,
+            "unit": ""
+          },
+          {
+            "name": "ATOM-vLLM::Qwen3.5-397B-A17B-MXFP4-tp4 8192/1024 c=8 _tp",
+            "value": 4,
+            "unit": ""
           }
         ]
       }
