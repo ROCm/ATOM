@@ -626,6 +626,7 @@ impl LoadBalancingPolicy for SessionAffinityPolicy {
         let Some(key) = self.binding_key(headers) else {
             return;
         };
+        MeshMetrics::record_session_dispatch(pool);
         if let Some(reason) = self
             .table
             .record_dispatch(key, WorkerIdentity::from_worker(worker))

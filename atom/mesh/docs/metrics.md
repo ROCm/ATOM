@@ -67,6 +67,7 @@ skipped after a failed prefill adds none.
 | `mesh_route_prefix_match_ratio` | Histogram, ratio 0 to 1 | `pool`, `policy` | `cache_aware` branches `affinity` and `relocate`; every `agentic` branch except `unmatched`. |
 | `mesh_route_selected_worker_active_requests` | Histogram, active requests | `pool`, `policy`, `branch` | Every selection that picks a worker, before the router adds the request (see [below](#selected-workers-active-requests)). |
 | `mesh_session_worker_change_total` | Counter, requests | `pool`, `reason`: `rebind`, `expired`, `rebalance`, `full`, `rank_mapping` | A `dp_sticky` or `dp_session` session request is sent to a different worker (URL and DP rank) than the session's previous request (see [below](#worker-changes)). |
+| `mesh_session_dispatch_total` | Counter, requests | `pool` | A `dp_sticky` or `dp_session` request with a session ID is sent; the denominator of the worker change rate. |
 | `mesh_selected_dp_rank_total` | Counter, dispatches | `pool`, `worker` (base URL), `dp_rank` (rank or `none`) | HTTP routers send a request, after DP rank mapping (see [below](#dp-ranks)). |
 | `mesh_route_cache_tokens_total` | Counter, tokens | `pool` (`regular` or `prefill`), `kind`: `prompt`, `cached` | HTTP routers; the response reported cached tokens. Any policy (see [below](#router-estimate-and-engine-reported-cached-tokens)). |
 | `mesh_route_cache_estimate_tokens_total` | Counter, tokens | `pool`, `kind`: `prompt`, `estimated`, `actual` | The same, when the policy also estimated a hit on the worker the prompt ran on: `cache_aware` and `agentic`. |
@@ -344,16 +345,15 @@ sum by (pool) (rate(mesh_route_branch_total{policy="dp_sticky",branch="hit"}[5m]
   / sum by (pool) (rate(mesh_route_branch_total{policy="dp_sticky",branch=~"hit|new|inherit|rebind|expired|rebalance"}[5m]))
 ```
 
-Session worker changes per session request, over the `dp_sticky` and
-`dp_session` decisions of requests with a session ID (the counter covers both
-policies). `dp_session`'s `overflow` is left out of the denominator: it also
-takes requests without a session, and a session it keeps on its rank changes
-no worker.
+Session worker changes per session request, over the requests with a session
+ID that `dp_sticky` or `dp_session` dispatched (`mesh_session_dispatch_total`
+is counted at the same point as the changes, whichever branch placed the
+request):
 
 ```promql
 sum by (pool, reason) (rate(mesh_session_worker_change_total[5m]))
   / ignoring (reason) group_left
-    sum by (pool) (rate(mesh_route_branch_total{policy=~"dp_sticky|dp_session",branch=~"hit|new|inherit|rebind|expired|rebalance|full"}[5m]))
+    sum by (pool) (rate(mesh_session_dispatch_total[5m]))
 ```
 
 Engine-reported cache hit rate, and the router's estimate bias:

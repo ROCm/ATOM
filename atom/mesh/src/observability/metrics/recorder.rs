@@ -498,6 +498,11 @@ impl MeshMetrics {
         .increment(1);
     }
 
+    /// Record a session request dispatched by `dp_sticky` or `dp_session`.
+    pub fn record_session_dispatch(pool: &'static str) {
+        counter!(names::SESSION_DISPATCH_TOTAL, "pool" => pool).increment(1);
+    }
+
     /// Record the worker and DP rank a request was finally dispatched to.
     pub fn record_selected_dp_rank(pool: &'static str, base_url: &str, dp_rank: Option<usize>) {
         let dp_rank: metrics::SharedString = match dp_rank {

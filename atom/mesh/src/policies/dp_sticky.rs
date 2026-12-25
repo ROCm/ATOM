@@ -1592,6 +1592,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_dispatches_count_an_overflowing_rebind_and_skip_sessionless_requests() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let policy = SessionAffinityPolicy::dp_session();
+        let ranks = decode_ranks(2, 1, 1_000);
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-correlation-id", "s".parse().unwrap());
+        let (first, _) = place_session(&policy, &ranks, "s", 100).await;
+        let first = first.unwrap();
+        policy.on_dispatch("decode", Some(&headers), &ranks[first]);
+        // Its rank leaves and the other is full: the retry moves under `overflow`.
+        ranks[first].set_healthy(false);
+        let other = 1 - first;
+        let _held = run(&ranks[other], 100);
+        assert_eq!(
+            place_session(&policy, &ranks, "s", 100).await,
+            (Some(other), "overflow")
+        );
+        policy.on_dispatch("decode", Some(&headers), &ranks[other]);
+        // A request without a session overflows too, and is no session dispatch.
+        let info = SelectWorkerInfo::default();
+        let (sessionless, decision) = policy.select_with_decision(&ranks, &info).await;
+        assert_eq!(decision.branch, "overflow");
+        policy.on_dispatch("decode", None, &ranks[sessionless.unwrap()]);
+
+        let rendered = handle.render();
+        assert_eq!(
+            worker_changes(&rendered),
+            [r#"mesh_session_worker_change_total{pool="decode",reason="rebind"} 1"#]
+        );
+        assert!(
+            rendered
+                .lines()
+                .any(|line| line == r#"mesh_session_dispatch_total{pool="decode"} 2"#),
+            "{rendered}"
+        );
+    }
+
+    #[tokio::test]
     async fn dp_session_leaves_a_request_no_rank_has_room_for_to_its_rank_s_engine() {
         let policy = SessionAffinityPolicy::dp_session();
         let ranks = decode_ranks(2, 1, 1_000);
