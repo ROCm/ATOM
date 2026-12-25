@@ -140,7 +140,7 @@ def check_fused_tail(replay, device):
 def check_gate(fork, mixed, device):
     """A fork or a mixed batch keeps the separate launches."""
     builder = _builder(True, True, device)
-    builder._fork_slots = [(5, 3)] if fork else []
+    builder._has_state_fork = fork
     seen = {}
 
     def prepare(batch, attn_metadata, **kwargs):

@@ -1883,7 +1883,7 @@ class GDNStateMixin(PoolRowsMixin):
         fused_spec_tail = (
             self._fused_spec_tail
             and batch.total_seqs_num == num_decodes
-            and not getattr(self, "_fork_slots", None)
+            and not self._has_state_fork
         )
         gdn_metadata = self.prepare_gdn_metadata(
             batch,
