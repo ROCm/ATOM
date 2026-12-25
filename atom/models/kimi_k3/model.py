@@ -1948,7 +1948,9 @@ class KimiKDAAttention(nn.Module):
         route,
     ) -> torch.Tensor:
         """A prefill's recurrence, each request's final state and the step's
-        checkpoints; returns ``(1, num_tokens, num_heads, head_dim)``.
+        checkpoints; returns ``(1, rows, num_heads, head_dim)``: every row of
+        ``q``, or on the checkpoint-head path (`_prefill_kda`) the step's own
+        tokens, which a padded replay's caller pads back to the bucket.
         ``route`` is the step's `_kda_route`, read once a layer by the caller:
         split and paged run on the pool in place (``initial`` None), main on
         the gathered initial states."""
