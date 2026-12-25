@@ -145,7 +145,12 @@ def test_a_failed_report_stops_the_stage_at_once(logged):
     """`on_error` runs from the thread itself: no forward needs to come by."""
     make, log, sockets = logged
     stopped = threading.Event()
-    reporter = make(on_error=stopped.set)
+
+    def on_error():
+        stopped.set()
+        time.sleep(0.2)  # the thread closes its socket only after this returns
+
+    reporter = make(on_error=on_error)
     bad = Gate(error=RuntimeError("device fault"))
     reporter.after(bad, ack(log, 0))
     reporter.complete([1])
@@ -155,6 +160,7 @@ def test_a_failed_report_stops_the_stage_at_once(logged):
         reporter.check()
     with pytest.raises(RuntimeError, match="reporter failed"):
         reporter.complete([2])
+    reporter.close(5)
     assert log == [] and sockets[0].closed
 
 

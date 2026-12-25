@@ -33,6 +33,8 @@ def test_a_failed_megamoe_close_still_releases_everything(monkeypatch):
         kv_cache=object(),
         model=object(),
         sp_mega_moe=SimpleNamespace(close=lambda: calls.append("sp_close")),
+        _pp_reporter=None,
+        _pp_kv_push=None,
     )
 
     with pytest.raises(RuntimeError, match="close failed"):
