@@ -2231,7 +2231,9 @@ class UmbpL1Pool(KVBlockPool):
 
             # The calls release the GIL; a few at once overlap their RPCs and
             # their copies, which UMBP runs outside its lock.
-            self._executor = ThreadPoolExecutor(4, thread_name_prefix="umbp-fetch")
+            self._executor = ThreadPoolExecutor(
+                max(1, envs.ATOM_POOL_FETCH_THREADS), thread_name_prefix="umbp-fetch"
+            )
         return self._executor
 
     def close(self) -> None:
