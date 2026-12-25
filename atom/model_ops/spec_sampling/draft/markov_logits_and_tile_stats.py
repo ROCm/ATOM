@@ -18,8 +18,8 @@ where a narrower one's busiest CU moves fewer bytes, by the CTAs a CU holds
 (`balanced_cta_grid`). A lane holds `LANE_IDS` ids of a token on either wave, and so
 the W2 rows' registers ``markov_rank / 2`` VGPRs. A group's ``W1[prev]`` rows
 (the MFMAs' B operand, every wave's), its base logits (the MFMAs'
-accumulators' first value; a token's CTA tiles one copy through the token's
-own resource, whatever the token stride, the tokens shared out over the
+accumulators' first value; raw DMA for in-bounds copies on gfx1250, or a
+buffer resource for each token's CTA tiles, the tokens shared out over the
 waves as the W1 rows are: the first two groups' over every wave, a later
 group's over the older wave of each SIMD, the younger's GEMV beside its
 copies, `_num_copy_waves`) and its tokens' temperatures (the epilogue's
@@ -47,9 +47,10 @@ A build is a dtype each of the base logits (bf16, fp16 or fp32,
 of the tables' dtype, the base widened to fp32 exactly, so l is fp32 in every
 build and everything past the GEMV reads it alike. Tables of
 `TABLE_OFFSET_BYTES` or more are read from 64-bit bases
-(``tables_int64_base``), not at 32-bit offsets from the table's: a W1 row's
-copy and a tile's W2 rows through their own resources, a streamed group's
-``W1[prev]`` quads by each lane's global loads (`b_quad`). The lanes' ids
+(``tables_int64_base``). A W1 copy uses its row address directly where raw
+DMA is enabled and the row is whole and contiguous, or through its own
+resource otherwise. A tile's W2 rows use their own resource, and a streamed
+group's ``W1[prev]`` quads use per-lane global loads (`b_quad`). The lanes' ids
 and K columns are `markov_tile_gemv`'s.
 
 Per (token, id), each ``[num_tokens, plane_ids]`` int16 (`plane_ids` the
@@ -449,11 +450,10 @@ def _copy_w1(
     `_copy_prev_ids`), into the LDS rows ``embedding_buffer`` by async
     copies (`_w1_copies`), a word a lane, row by row: unrolled where
     ``is_unrolled`` (copies a later trip reads), else a runtime loop (copies
-    the barrier right behind them waits for); each row's id read off its
-    lane as the copy's scalar offset; where the last copy runs past the row,
-    or the rows are strided, the table bounds the resource (``w1_rows``
-    rows); from 64-bit bases (``tables.tables_int64_base``) each row's own
-    resource bounds it."""
+    the barrier right behind them waits for). Each row's id comes from its
+    lane. Whole contiguous rows use raw DMA when enabled on gfx1250. The
+    buffer path uses the row id for its offset, with table bounds for
+    ragged or strided rows and a per-row resource for 64-bit bases."""
     whole = (
         tables.layout == "c"
         and 2 * wave_of(None) * _w1_copies(tables.markov_rank) == tables.markov_rank
@@ -483,9 +483,9 @@ def _copy_w1(
 
 def _copy_wave_w1_row(copy_sources, j, tables: Tables, lane, wave, num_copy_waves: int):
     """`_copy_w1`'s row ``j`` of this wave (slot ``num_copy_waves j +
-    wave``), its id lane ``j`` of ``lane_prev_ids``, by `copy_w1_row`:
-    through the table's resource ``w1_rsrc``, its id's row the copies'
-    scalar offset, or from 64-bit bases through its own resource."""
+    wave``), its id lane ``j`` of ``lane_prev_ids``. Copy directly from the
+    row address when raw DMA is enabled, or use `copy_w1_row` with the
+    table's resource or a per-row resource for 64-bit bases."""
     w1, w1_rsrc, lane_prev_ids, embedding_buffer, has_async_rows = copy_sources
     copies = _w1_copies(tables.markov_rank)
     lane_byte_offset = lane * 4
@@ -538,7 +538,7 @@ def _base_token_words(num_waves: int, logits: LogitFormat) -> int:
 
 
 #: The bytes a lane's async copy moves at most (a dword quad); a piece it
-#: does not divide moves a dword a copy (no copy of two dwords exists).
+#: does not divide uses dword copies in this kernel.
 _DMA_PIECE = 16
 
 
@@ -618,9 +618,10 @@ def _copy_base_logits(
     over ``num_copy_waves`` waves (``16 group + num_copy_waves j + wave``),
     a copy of the CTA's ``num_waves`` tiles of it, every lane a piece (in
     copies of `_DMA_PIECE` bytes a lane, or of a dword where the piece is 8
-    bytes), through the token's own resource from the CTA's first id
-    (`logits.shard_resource`), so no offset grows with the batch, and every
-    wave reads it. The group's first token's address is one 64-bit product a
+    bytes). On gfx1250, a wholly in-bounds copy can use raw DMA. The buffer
+    path uses the token's own resource from the CTA's first id
+    (`logits.shard_resource`) and zero-fills tails. Every wave reads the
+    result. The group's first token's address is one 64-bit product a
     group, a token's another past it, of the row stride in bytes, a 32-bit
     argument (`launch_args` holds it under 2^31). Tokens past the batch read
     0, ids past the vocabulary 0. Through LDS, not registers: a register
@@ -1161,6 +1162,7 @@ def build_tile_stats(
     num_waves: int,
     has_run_maxima: bool,
     has_planes: bool,
+    direct_singleton: bool = False,
 ):
     """The launcher for a Markov rank ``markov_rank`` (any: `resident`, else
     streamed), int64 previous ids where ``int64_prev_ids``; ``layout`` the
@@ -1169,11 +1171,15 @@ def build_tile_stats(
     the tables read from 64-bit bases (`TABLE_OFFSET_BYTES`); ``num_waves`` a
     CTA's waves, a tile each (`balanced_cta_grid`); ``has_run_maxima``: it stores
     ``run_max_keys`` too; ``has_planes``: it stores the key and low planes
-    (else the statistics alone, and no run maxima)."""
+    (else the statistics alone, and no run maxima). ``direct_singleton``
+    keeps the rank-256 singleton on the direct stores and buffer inputs."""
     assert markov_rank >= 1 and layout in ROW_LAYOUTS, (markov_rank, layout)
     assert table_dtype in TABLE_DTYPES.values(), table_dtype
     assert has_planes or not has_run_maxima
-    assert num_waves in _fitting_wave_counts(markov_rank, layout, logits, has_planes), (
+    has_optimized_planes = has_planes and not direct_singleton
+    assert num_waves in _fitting_wave_counts(
+        markov_rank, layout, logits, has_optimized_planes
+    ), (
         markov_rank,
         num_waves,
     )
@@ -1187,7 +1193,9 @@ def build_tile_stats(
     embedding_buffer_words, base_buffer_words = _buffer_words(
         markov_rank, layout, logits, num_waves
     )
-    lds_struct = _lds_layout(markov_rank, layout, logits, num_waves, has_planes)
+    lds_struct = _lds_layout(
+        markov_rank, layout, logits, num_waves, has_optimized_planes
+    )
 
     name = logits_and_tile_stats_symbol(
         markov_rank,
@@ -1199,10 +1207,11 @@ def build_tile_stats(
         num_waves,
         has_run_maxima,
         has_planes,
+        direct_singleton=direct_singleton,
     )
     epilogue_stores = _epilogue_stores(has_planes, has_run_maxima)
-    use_async_copy = _use_async_copy(has_planes)
-    is_staged = _is_staged(markov_rank, num_waves, has_planes)
+    use_async_copy = _use_async_copy(has_optimized_planes)
+    is_staged = _is_staged(markov_rank, num_waves, has_optimized_planes)
 
     @flyc.kernel(name=name, known_block_size=[threads, 1, 1])
     def kernel(
@@ -1368,7 +1377,8 @@ def build_tile_stats(
             ``group``'s were read from; the temperature wave's, its
             temperatures. Every wave reads them past the next trip's barrier,
             which the issuing wave enters only after its own copies landed
-            (its ``vector_memory_landed`` ahead of it), as every wave reads
+            (``lds_dma_landed`` on the raw DMA path, ``vector_memory_landed``
+            on the buffer-only path), as every wave reads
             every token's tiles. ``is_pipelined_trip``: a pipelined trip's, the
             SIMD's younger wave's GEMV beside them -- a copy wave's share
             alone (`_num_copy_waves`); else every wave's share, as the copies
@@ -1687,6 +1697,7 @@ def build_tile_stats(
                 [fx.Vector(value) for value in carried],
                 group_scale(last_group),
             )
+
             staging = staging_of(last_group)
             if const_expr(is_staged):
                 # Finish reading the stage before the final epilogue reuses it.
@@ -2028,7 +2039,15 @@ def balanced_cta_grid(
 
 
 def tile_stats_launcher(
-    markov_w1, markov_w2, id_dtype, logits, num_waves, has_run_maxima, has_planes
+    markov_w1,
+    markov_w2,
+    id_dtype,
+    logits,
+    num_waves,
+    has_run_maxima,
+    has_planes,
+    *,
+    direct_singleton=False,
 ):
     """Construct the same specialization for occupancy, precompile and launch."""
     rank = markov_w2.shape[1]
@@ -2042,6 +2061,7 @@ def tile_stats_launcher(
         num_waves,
         has_run_maxima,
         has_planes,
+        direct_singleton,
     )
 
 
@@ -2078,6 +2098,10 @@ def launch_args(
     assert base_logits.stride(1) == 1
     has_planes = keys is not None
     has_run_maxima = run_max_keys is not None
+    # A rank-256 singleton has no groups over which to amortize staging.
+    direct_singleton = (
+        num_tokens == 1 and markov_rank == 256 and _use_async_copy(has_planes)
+    )
     assert (lows is not None) == has_planes and (has_planes or not has_run_maxima)
     planes = [(keys, num_plane_ids), (lows, num_plane_ids)] if has_planes else []
     if has_run_maxima:
@@ -2105,6 +2129,7 @@ def launch_args(
                 num_waves,
                 has_run_maxima,
                 has_planes,
+                direct_singleton=direct_singleton,
             ),
             base_logits.data_ptr(),
             base_logits.stride(0),
@@ -2141,9 +2166,17 @@ def launch_args(
             logits,
             layout,
             ctas_per_cu,
-            has_planes=has_planes,
+            has_planes=has_planes and not direct_singleton,
         )
     )
+
+
+def pack_previous_ids(prev_ids: torch.Tensor, num_tokens: int) -> torch.Tensor:
+    """Keep the live previous IDs addressable with a 32-bit byte offset."""
+    live_span = ((num_tokens - 1) * prev_ids.stride(0) + 1) * prev_ids.element_size()
+    if live_span >= PREVIOUS_ID_BUFFER_BYTES:
+        return prev_ids[:num_tokens].contiguous()
+    return prev_ids
 
 
 def markov_logits_and_tile_stats(
@@ -2161,10 +2194,7 @@ def markov_logits_and_tile_stats(
     """Launch over ``base_logits`` ``[num_tokens, vocab_size]`` (`LOGIT_DTYPES`,
     ids ``vocab_start`` on of W2) into ``keys``, ``lows``, ``run_max_keys``
     and ``stats`` (`launch_args`)."""
-    num_tokens = base_logits.shape[0]
-    prev_id_span = ((num_tokens - 1) * prev_ids.stride(0) + 1) * prev_ids.element_size()
-    if prev_id_span >= PREVIOUS_ID_BUFFER_BYTES:
-        prev_ids = prev_ids[:num_tokens].contiguous()
+    prev_ids = pack_previous_ids(prev_ids, base_logits.shape[0])
     _run_compiled(
         *launch_args(
             base_logits,

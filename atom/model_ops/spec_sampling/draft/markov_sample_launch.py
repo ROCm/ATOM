@@ -388,6 +388,10 @@ def logits_and_sample(markov_inputs: tuple, inputs: QSampleInputs, work, tp_rank
     statistics -- its planes unless the sampling's form (`sample_args`,
     taken first) is ``survivors``, its run maxima where it is ``fused`` --
     then the sampling's."""
+    # Statistics and survivor recomputation must bind the same previous-ID view.
+    base, prev_ids, markov_w1, markov_w2 = markov_inputs
+    prev_ids = planes.pack_previous_ids(prev_ids, base.shape[0])
+    markov_inputs = (base, prev_ids, markov_w1, markov_w2)
     form, launches = sample_args(markov_inputs, inputs, work, tp_rank)
     has_planes = form != "survivors"
     markov_logits_and_tile_stats(

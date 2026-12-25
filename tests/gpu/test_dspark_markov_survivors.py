@@ -36,6 +36,7 @@ from atom.model_ops.spec_sampling.draft.dspark_markov_sample import (
     dspark_markov_sample,
 )
 from atom.model_ops.spec_sampling.draft.markov_logits_and_tile_stats import (
+    PREVIOUS_ID_BUFFER_BYTES,
     plane_ids,
 )
 from atom.model_ops.spec_sampling.draft.markov_survivors import (
@@ -165,6 +166,32 @@ def _assert_forms_agree(runs):
     for tensor, survivors_tensor in zip(store, survivors_store):
         assert torch.equal(tensor, survivors_tensor)
     assert not torch.equal(planes, survivors_planes), "the survivors form never ran"
+
+
+def test_survivors_share_packed_previous_ids_with_statistics(monkeypatch):
+    num_tokens = 2048
+    (base, prev_ids, w1, w2), filters, rows, seed = _flagged_batch(
+        num_tokens, VOCAB_SIZE, 43, markov_rank=256
+    )
+    prev_ids = prev_ids.to(torch.int32)
+    wrap_token = num_tokens // 2
+    prev_ids[0], prev_ids[wrap_token] = 0, 1
+    rows[wrap_token] = wrap_token
+    stride = PREVIOUS_ID_BUFFER_BYTES // (wrap_token * prev_ids.element_size())
+    storage = torch.empty(
+        (num_tokens - 1) * stride + 1, dtype=prev_ids.dtype, device=base.device
+    )
+    strided_ids = storage[::stride]
+    strided_ids.copy_(prev_ids)
+    taken = forms_taken(monkeypatch)
+
+    ref_drafts, ref_store, _ = _call((base, prev_ids, w1, w2), filters, rows, seed, 48)
+    drafts, store, _ = _call((base, strided_ids, w1, w2), filters, rows, seed, 48)
+
+    assert taken == ["survivors", "survivors"]
+    assert torch.equal(drafts, ref_drafts)
+    for actual, expected in zip(store, ref_store):
+        assert torch.equal(actual, expected)
 
 
 @pytest.mark.parametrize(
