@@ -2451,6 +2451,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_POOL_COPY_HOLDS_PREFILL": lambda: (
         os.getenv("ATOM_POOL_COPY_HOLDS_PREFILL", "1") == "1"
     ),
+    # With ATOM_POOL_ASK_ASYNC: only the probe runs on the ask threads, and the
+    # pass that takes in its answer gets the blocks itself. A grant sent beside
+    # the scheduler's claims and releases evicts prefix blocks they have just
+    # used, before UMBP hears of it: the prefix then has a hole, and its next
+    # turn recomputes everything behind it. 0 (default): both run there.
+    "ATOM_POOL_ASK_PROBE_ONLY": lambda: _flag_env("ATOM_POOL_ASK_PROBE_ONLY"),
     # A pool the DP ranks share: on a pass where no rank of the group has
     # anything to run and this rank's waiting requests are all mid-copy, wait
     # this long at most (milliseconds) for those copies and admit what landed
