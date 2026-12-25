@@ -130,7 +130,7 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
         # their PAGE units now. A *worker-process* field: writing a scheduler-only
         # attribute from here (as the earlier code did) raised AttributeError on
         # the no-tier store path and took the whole step's KV loads/saves down
-        # with it (super()._start_legs never ran).
+        # with it (super().start_load_kv never ran).
         self._store_failed_no_tier: set[StateStoreOperationId] = set()
         # Touch verdicts since the last `get_finished`.
         self._touch_verdicts: dict[StateTouchId, TouchResult] = {}

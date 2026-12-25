@@ -399,9 +399,9 @@ class KdaStateTier:
     def submit_load(self, load: KdaLoad, producer_event) -> None:
         """Restore the boundary state named by *load* into its blocks.
 
-        ``producer_event`` is the step's ``ForwardFence``: the blocks' previous
-        owner may still have a forward running that writes them. None, when it
-        could not be recorded, fails the load.
+        ``producer_event`` is the event of the step's ``ForwardFence``: the
+        blocks' previous owner may still have a forward running that writes
+        them. None, when it could not be recorded, fails the load.
         """
         self._track(
             f"load:{load.req_id}",

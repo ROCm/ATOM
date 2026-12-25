@@ -209,11 +209,12 @@ class DenseOffloadConnector(OffloadWorkerMixin, KVConnectorBase):
         self._start_legs(metadata)
 
     def _start_legs(self, metadata) -> None:
-        """Submit the step's transfers. Metadata is dispatched before the step's
-        own forward, but the scheduler's save frontier (`build_connector_meta`)
+        """Submit the step's transfers. This may run before the step's own
+        forward, but the scheduler's save frontier (`build_connector_meta`)
         covers only chunks whose forward this worker already enqueued on this
         stream (under PP, chunks of earlier batches, which a stage takes in
-        dispatch order), so `forward_fence` is behind all the saves read."""
+        dispatch order), so `forward_fence` is behind every write the saves
+        read."""
         load_requests = [
             req
             for req in metadata.requests

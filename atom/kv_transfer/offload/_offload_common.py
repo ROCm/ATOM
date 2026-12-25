@@ -180,8 +180,8 @@ class ForwardFence:
     def record(self) -> torch.cuda.Event | None:
         """The step's event, recorded on the current stream by its first call.
 
-        None, for the whole step, on a HIP error: the saves are rejected and the
-        loads that wait on it fail at their wait, so each reports a terminal.
+        None, for the whole step, on a HIP error: the saves that need it are
+        rejected and the loads fail at their wait, so each reports a terminal.
         """
         if self._recorded:
             return self._event
@@ -194,8 +194,8 @@ class ForwardFence:
             if not self._failure_logged:
                 self._failure_logged = True
                 logger.exception(
-                    "offload: forward fence creation failed; the step's saves "
-                    "fail, and so do its loads that wait on it"
+                    "offload: forward fence creation failed; the step's loads "
+                    "and saves that wait on it fail"
                 )
             return None
         self._failure_logged = False
@@ -204,7 +204,7 @@ class ForwardFence:
 
 
 def wait_forward_fence(producer_event, transfer: str) -> None:
-    """Block the thread of a `transfer` until the forwards behind the event ran.
+    """Block the thread of a `transfer` until the forwards ahead of its event ran.
 
     Fails closed on ``None``: without its fence a save would read a source nothing
     ordered, and a load write memory a forward may still write.

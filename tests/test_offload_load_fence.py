@@ -4,9 +4,9 @@
 
 """An in-process offload load writes KV blocks or a state slot off the forward's
 stream, and their previous owner may still have a forward running that writes
-them. Every load path waits for the forwards before its dispatch, on its own
-thread, and fails when it cannot: the request re-prefills, under vLLM only with
-`kv_load_failure_policy=recompute`.
+them. Every load path off that stream waits for the forwards before its
+dispatch, on its own thread, and fails when it cannot: the request re-prefills,
+under vLLM only with `kv_load_failure_policy=recompute`.
 
 The Mooncake Store's state tier is covered in `test_mooncake_store_state_tier`.
 """

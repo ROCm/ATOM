@@ -982,8 +982,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             return
 
         if self._fences_kv_loads:
-            # On the host, ahead of the store read: a backend whose unpacks wait
-            # on the event themselves drops this wait.
+            # On the host, ahead of the store read.
             wait_forward_fence(producer_event, "load")
         pool, client, gpu_connector = self._registered()
         windows = _head_first_windows(
