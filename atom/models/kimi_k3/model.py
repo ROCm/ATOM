@@ -1445,9 +1445,7 @@ def _kda_recurrence(
     the TR-graph break of a split KDA layer, whose launches follow each
     request's rows and state slots. It runs every row of the bucket: the KDA
     metadata names the requests' rows and slots alone, so the kernels skip the
-    pad rows past them. `_prefill_recurrence` zeroes the output rows there:
-    they still reach o_proj and the MoE router, so the zeroing is not dead
-    work."""
+    pad rows past them, and the output rows there are don't-care."""
     self = get_current_atom_config().compilation_config.static_forward_context[
         layer_name
     ]
@@ -1948,10 +1946,11 @@ class KimiKDAAttention(nn.Module):
         route,
     ) -> torch.Tensor:
         """A prefill's recurrence, each request's final state and the step's
-        checkpoints; returns ``(1, rows, num_heads, head_dim)``, at most ``q``'s
-        rows with the step's first. On the checkpoint-head path (`_prefill_kda`)
-        the rows past the step's may be fewer than ``q``'s or the heads' re-run
-        rows; a padded replay's caller pads them and zeroes them.
+        checkpoints; returns ``(1, num_rows, num_heads, head_dim)``, at most
+        ``q``'s rows with the step's first. On the checkpoint-head path
+        (`_prefill_kda`) the rows past the step's may be fewer than ``q``'s or
+        the heads' re-run rows; a padded replay's caller appends zero rows up
+        to ``q``'s.
         ``route`` is the step's `_kda_route`, read once a layer by the caller:
         split and paged run on the pool in place (``initial`` None), main on
         the gathered initial states."""
@@ -2535,10 +2534,10 @@ class KimiKDAAttention(nn.Module):
         short = mixed_qkv.shape[0] - kda_out.shape[0]
         if short > 0:
             # The checkpoint-head path (`_prefill_kda`) may return fewer rows.
-            kda_out = torch.cat((kda_out, kda_out.new_empty(short, *kda_out.shape[1:])))
-        # A replayed bucket's rows past the step's are discarded, but they still
-        # pass o_proj and the MoE router: zeros on every route, not garbage.
-        kda_out[kda_metadata.num_actual_tokens :].zero_()
+            # No kernel writes the rows appended here, so they are zeros rather
+            # than uninitialized memory; the kernels' own pad rows are
+            # don't-care (`_kda_recurrence`).
+            kda_out = torch.cat((kda_out, kda_out.new_zeros(short, *kda_out.shape[1:])))
         # `_kda_recurrence` returns this tensor itself, and `_project_out`'s
         # o_norm reads it (on a replay, the copy the region's step makes).
         assert kda_out.dtype == mixed_qkv.dtype, (

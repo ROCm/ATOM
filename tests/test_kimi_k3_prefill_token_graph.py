@@ -1197,15 +1197,9 @@ def test_a_padded_kda_split_makes_the_kernel_calls_forward_impl_makes(
 
     layer = _kda_layer(model, split_calls, fused)
     split_cache = _kda_step(monkeypatch, model, layer, metadata, split_calls)
-    recurrences = []
-    project_out = layer._project_out
-    layer._project_out = lambda out, g: recurrences.append(out) or project_out(out, g)
     # Whatever the pad rows hold reaches no real row.
     hidden[rows:] = float("nan")
     split = layer._forward_prefill_split(hidden, scale)
-    # The recurrence's pad rows are zeros, whatever the kernel left there.
-    assert recurrences[0].shape[0] == bucket
-    assert not recurrences[0][rows:].any()
 
     assert split.shape == (bucket, HIDDEN)
     assert eager.abs().sum() > 0
@@ -1272,8 +1266,8 @@ def test_a_padded_kda_split_off_mains_route_makes_forward_impls_calls(
 ):
     """A Kimi-K3.1 step the builder routed off main's path (paged, or the
     checkpoint split) replays as the eager forward runs it: the tile conv on
-    the pool, no gathered initial state, the same recurrence call, the real
-    rows' output the eager step's and the pad rows zero."""
+    the pool, no gathered initial state, the same recurrence call and the real
+    rows' output the eager step's."""
     model = _kimi_model()
     rows, bucket = 5, 8
     torch.manual_seed(4)
@@ -1311,15 +1305,9 @@ def test_a_padded_kda_split_off_mains_route_makes_forward_impls_calls(
         kernels = sys.modules["atom.model_ops.kimi_k3"]
         kernels.gather_kda_initial_state = None  # off main's route: never called
         if padded:
-            recurrences = []
-            project_out = layer._project_out
-            layer._project_out = lambda out, g, seen=recurrences, inner=project_out: (
-                seen.append(out) or inner(out, g)
-            )
             x = hidden.clone()
             x[rows:] = float("nan")
             outputs.append((layer._forward_prefill_split(x, None), calls))
-            assert not recurrences[0][rows:].any()
         else:
             outputs.append((layer._forward_impl(hidden[:rows].clone(), None), calls))
     (eager, eager_calls), (split, split_calls) = outputs
@@ -1334,8 +1322,8 @@ def test_a_padded_kda_split_pads_the_checkpoint_head_paths_rows(monkeypatch):
     """The checkpoint-head path (`_prefill_kda`, a step with `kda_tokens`)
     returns the step's rows and then its heads', which may be fewer than the
     bucket's (here, with no heads, the step's alone): a replay pads them back
-    to the bucket's, its real rows the eager forward's, and writes the same
-    checkpoints."""
+    to the bucket's with zeros, as no kernel writes those rows, its real rows
+    the eager forward's, and writes the same checkpoints."""
     model = _kimi_model()
     rows, bucket = 5, 8
     torch.manual_seed(4)
@@ -1374,9 +1362,15 @@ def test_a_padded_kda_split_pads_the_checkpoint_head_paths_rows(monkeypatch):
     eager = layer._forward_impl(hidden[:rows].clone(), None)
     layer = head_path(_kda_layer(model, calls))
     _kda_step(monkeypatch, model, layer, metadata, calls)
+    recurrences = []
+    project_out = layer._project_out
+    layer._project_out = lambda out, g: recurrences.append(out) or project_out(out, g)
     hidden[rows:] = float("nan")
     split = layer._forward_prefill_split(hidden, None)
 
+    (recurrence,) = recurrences
+    assert recurrence.shape[0] == bucket
+    assert not recurrence[rows:].any()
     assert split.shape == (bucket, HIDDEN)
     torch.testing.assert_close(split[:rows], eager, rtol=1e-5, atol=1e-5)
     assert len(writes) == 2
