@@ -215,6 +215,23 @@ def test_off_where_a_hit_cannot_be_replayed(monkeypatch, overrides):
     assert state_replay_tokens(_config(**overrides)) == 0
 
 
+@pytest.mark.parametrize("connector", [None, "AtomLMCacheOffloadConnector"])
+def test_off_in_plugin_mode_without_reading_the_connector(monkeypatch, connector):
+    """The name is the host framework's: ATOM's registry need not know it."""
+    from atom.plugin import prepare
+
+    monkeypatch.setenv("ATOM_DSV4_STATE_REPLAY", "1")
+    kv = connector and {"kv_connector": connector, "kv_role": "kv_both"}
+    config = _config(kv_transfer_config=kv)
+    if connector:
+        with pytest.raises(ValueError, match="unknown KV connector"):
+            state_replay_tokens(config)
+    else:
+        assert state_replay_tokens(config) > 0
+    monkeypatch.setattr(prepare, "_CURRENT_FRAMEWORK", "vllm")
+    assert state_replay_tokens(config) == 0
+
+
 def test_off_by_default(monkeypatch):
     monkeypatch.delenv("ATOM_DSV4_STATE_REPLAY", raising=False)
     assert state_replay_tokens(_config()) == 0
