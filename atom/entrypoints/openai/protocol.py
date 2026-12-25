@@ -84,9 +84,7 @@ def _dump_token_ids(ids: Any) -> Any:
 
 
 def _dump_kv_transfer_params(params: dict[str, Any]) -> dict[str, Any]:
-    if "prompt_token_ids" not in params:
-        return params
-    return {**params, "prompt_token_ids": _dump_token_ids(params["prompt_token_ids"])}
+    return {key: _dump_token_ids(value) for key, value in params.items()}
 
 
 # A request's JSON token ids: validated as a list, held packed, dumped as a list.
@@ -138,7 +136,6 @@ def resolve_prompt_token_ids(
         return None
 
     if from_kv is not None:
-        from_kv = pack_token_ids(from_kv)
         # No field validates these ids; the sign check boxes none of them.
         if (
             not isinstance(from_kv, array.array)
@@ -574,7 +571,7 @@ class CompletionRequest(BaseModel):
             return ids
         if self.prompt is None:
             raise ValueError("either 'prompt' or 'prompt_token_ids' is required")
-        if not isinstance(self.prompt, str):
+        if isinstance(self.prompt, list):
             # OpenAI-spec `prompt` as an array of token ids: same meaning as
             # prompt_token_ids, so take the pre-tokenized path.
             if not self.prompt:

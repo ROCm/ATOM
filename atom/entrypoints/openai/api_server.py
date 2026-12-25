@@ -1567,22 +1567,12 @@ async def generate_async(
     raise_for_server_abort(finish_reason)
     decoded = decode and not sampling_params.logprobs
     text = delivered_text(all_token_ids) if decoded else ""
-    num_tokens_input = (
-        seq.num_prompt_tokens
-        if seq is not None
-        else len(
-            tokenizer.encode(prompt_or_tokens)
-            if isinstance(prompt_or_tokens, str)
-            else prompt_or_tokens
-        )
-    )
-
     response = {
         "text": text,
         "token_ids": all_token_ids,
         "logprobs": all_logprobs,
         "finish_reason": finish_reason,
-        "num_tokens_input": num_tokens_input,
+        "num_tokens_input": seq.num_prompt_tokens,
         "num_tokens_output": len(all_token_ids),
         **timing.usage(time.time()),
         "num_cached_tokens": num_cached_tokens_seen,

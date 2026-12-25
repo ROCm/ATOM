@@ -7,7 +7,6 @@
 import array
 import asyncio
 import base64
-import builtins
 import gc
 import json
 from types import SimpleNamespace
@@ -457,12 +456,9 @@ class TestPackedJsonIds:
         with pytest.raises(ValueError, match="non-negative integers"):
             resolve_prompt_token_ids(None, {"prompt_token_ids": ids})
 
-    def test_validated_ids_are_packed_without_a_second_scan(self, monkeypatch):
-        def scan(*_args):
-            raise AssertionError("scanned validated ids")
-
-        monkeypatch.setattr(builtins, "min", scan)
-        assert isinstance(pack_token_ids([1, 2]), array.array)
+    def test_packed_ids_are_not_copied(self):
+        ids = array.array("i", PROMPT_IDS)
+        assert pack_token_ids(ids) is ids
 
     @pytest.mark.parametrize("kv_ids", [PROMPT_IDS, array.array("i", PROMPT_IDS)])
     @pytest.mark.parametrize("top", [PROMPT_IDS, array.array("i", PROMPT_IDS)])

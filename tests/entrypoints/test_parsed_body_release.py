@@ -324,17 +324,20 @@ def test_every_route_packs_the_ids_echoed_in_kv_transfer_params(
         (ChatCompletionRequest, {"messages": [{"role": "user", "content": "x"}]}),
     ],
 )
-def test_the_request_log_records_packed_ids_as_lists(monkeypatch, request_type, prompt):
+@pytest.mark.parametrize("echoed", [{"prompt_token_ids": [5, 6]}, {}])
+def test_the_request_log_records_packed_ids_as_lists(
+    monkeypatch, request_type, prompt, echoed
+):
     lines = []
     monkeypatch.setattr(
         api_server, "_request_logger", SimpleNamespace(info=lines.append)
     )
     monkeypatch.setattr(api_server, "_get_engine_max_model_len", lambda: None)
-    kv = {"do_remote_prefill": True, "prompt_token_ids": [5, 6]}
+    kv = {"do_remote_prefill": True, **echoed}
     request = request_type(**prompt, prompt_token_ids=[5, 6], kv_transfer_params=kv)
     api_server._validate_kv_transfer_params(request.kv_transfer_params)
-    held = request.kv_transfer_params["prompt_token_ids"]
-    assert isinstance(held, array.array)
+    held = request.kv_transfer_params.get("prompt_token_ids")
+    assert isinstance(held, array.array) == bool(echoed)
     api_server._log_request_model("request", "r", request)
     data = json.loads(lines[0])["data"]
     assert data["prompt_token_ids"] == [5, 6]
