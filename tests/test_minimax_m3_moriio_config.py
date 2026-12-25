@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 from transformers import PretrainedConfig
 
+from atom.kv_transfer.disaggregation.host_framework import HOST_FRAMEWORK_CONNECTOR
 from atom.models.minimax_m3.config import validate_runtime_config
 
 
@@ -74,13 +75,9 @@ def test_moriio_inside_multi_still_enforces_the_layout():
         )
 
 
-def test_plugin_mode_skips_moriio_check(monkeypatch):
-    from atom import config as config_module
-
-    monkeypatch.setattr(config_module, "is_plugin_mode", lambda: True)
-    check(kv_cache_dtype="auto", index_cache_dtype="auto")
+def test_a_host_frameworks_connector_is_not_held_to_moriios_layout():
     check(
         kv_cache_dtype="auto",
         index_cache_dtype="auto",
-        kv_transfer_config={"kv_connector": "NixlConnector"},
+        kv_transfer_config={"kv_connector": HOST_FRAMEWORK_CONNECTOR},
     )

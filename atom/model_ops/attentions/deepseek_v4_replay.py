@@ -63,14 +63,9 @@ def state_replay_tokens(config) -> int:
     model's own DSpark layers, and a single-rank prefill (context parallel splits the query axis the
     floors are indexed by). It replays a prefix-cache hit, so it also needs the
     prefix cache, and no KV connector but LMCache MP offload (`_connector_replays`).
-    Off in plugin mode: the host framework's scheduler does not replay, and its
-    connector's name is its own to resolve: ATOM's registry may not know it, or
-    may know it as another backend.
     """
     if not envs.ATOM_DSV4_STATE_REPLAY:
         return 0
-    from atom.plugin.prepare import is_plugin_mode
-
     reason = None
     hf = config.hf_config
     arches = getattr(hf, "architectures", None) or []
@@ -78,8 +73,6 @@ def state_replay_tokens(config) -> int:
     method = (spec.method or "") if spec is not None else ""
     if not any(str(a).startswith("DeepseekV4For") for a in arches):
         reason = f"architecture {arches} is not the DeepSeek-V4 trunk"
-    elif is_plugin_mode():
-        reason = "plugin mode"
     elif not set(getattr(hf, "compress_ratios", ()) or ()) <= {0, 4, 128}:
         reason = "compress ratios other than 4 / 128"
     elif method not in ("", "mtp", "dspark"):

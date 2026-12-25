@@ -102,16 +102,10 @@ def _mha_page_region_refusal(config) -> str | None:
     """Why MiniMax-M3 cannot run over a transport declaring
     ``restricts_mha_page_regions``, or None. Only fp8 KV with fp8 index keys and
     no speculative draft has been validated on that path."""
-    from atom.config import is_plugin_mode
     from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 
-    if (
-        is_plugin_mode()
-        or config.kv_cache_dtype in FP4_CACHE_DTYPES
-        or not config.kv_transfer_config
-    ):
-        # an FP4 KV keeps its own transport rules (`_fp4_kv_refusal`), and plugin
-        # mode runs the host framework's connector rather than ATOM's transports.
+    if config.kv_cache_dtype in FP4_CACHE_DTYPES or not config.kv_transfer_config:
+        # an FP4 KV keeps its own transport rules (`_fp4_kv_refusal`)
         return None
     restrictors = KVConnectorFactory.topology_mha_page_region_restrictors(config)
     if not restrictors:

@@ -19,6 +19,7 @@ from types import SimpleNamespace
 import pytest
 from conftest import MockConfig
 
+from atom.kv_transfer.disaggregation.host_framework import HOST_FRAMEWORK_CONNECTOR
 from atom.model_engine.block_manager import BlockManager
 from atom.model_engine.page_unit_checkpoint import PagedStateCheckpointSpec
 from atom.model_engine.scheduler import (
@@ -198,6 +199,7 @@ def test_a_dspark_draft_counts_as_one_more_layer(monkeypatch):
         # blocks it reads; LMCache MP offload alone is the one that knows.
         {"kv_transfer_config": {"kv_connector": "moriio", "kv_role": "kv_both"}},
         {"kv_transfer_config": {"kv_connector": "lmcache_offload"}},
+        {"kv_transfer_config": {"kv_connector": HOST_FRAMEWORK_CONNECTOR}},
         # P/D plus LMCache MP offload: the P/D leg's loads do not know either.
         {
             "kv_transfer_config": {
@@ -213,23 +215,6 @@ def test_a_dspark_draft_counts_as_one_more_layer(monkeypatch):
 def test_off_where_a_hit_cannot_be_replayed(monkeypatch, overrides):
     monkeypatch.setenv("ATOM_DSV4_STATE_REPLAY", "1")
     assert state_replay_tokens(_config(**overrides)) == 0
-
-
-@pytest.mark.parametrize("connector", [None, "AtomLMCacheOffloadConnector"])
-def test_off_in_plugin_mode_without_reading_the_connector(monkeypatch, connector):
-    """The name is the host framework's: ATOM's registry need not know it."""
-    from atom.plugin import prepare
-
-    monkeypatch.setenv("ATOM_DSV4_STATE_REPLAY", "1")
-    kv = connector and {"kv_connector": connector, "kv_role": "kv_both"}
-    config = _config(kv_transfer_config=kv)
-    if connector:
-        with pytest.raises(ValueError, match="unknown KV connector"):
-            state_replay_tokens(config)
-    else:
-        assert state_replay_tokens(config) > 0
-    monkeypatch.setattr(prepare, "_CURRENT_FRAMEWORK", "vllm")
-    assert state_replay_tokens(config) == 0
 
 
 def test_off_by_default(monkeypatch):

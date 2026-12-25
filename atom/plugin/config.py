@@ -366,7 +366,14 @@ def _vllm_kv_transfer_config(config: Any) -> dict:
     and vLLM spells it as a pydantic model, so the two only meet here. Returns
     an empty dict when vLLM configured no transport, which is what every reader
     already treats as "off".
+
+    The connector's own name stays on vLLM's side, and `kv_connector` is
+    `HOST_FRAMEWORK_CONNECTOR`: ATOM's registry does not know vLLM's names, or
+    knows one as a backend of its own (`LMCacheMPConnector`). The rest, `kv_role`
+    above all, is vLLM's.
     """
+    from atom.kv_transfer.disaggregation.host_framework import HOST_FRAMEWORK_CONNECTOR
+
     kv_transfer_config = getattr(config, "kv_transfer_config", None)
     if kv_transfer_config is None:
         return {}
@@ -403,7 +410,7 @@ def _vllm_kv_transfer_config(config: Any) -> dict:
     # `EngineCore` sets `kv_transfer_enabled` from one.
     if not translated.get("kv_connector"):
         return {}
-    return translated
+    return {**translated, "kv_connector": HOST_FRAMEWORK_CONNECTOR}
 
 
 # vLLM online FP8 flags -> ATOM QuarkOnlineParser format strings
@@ -598,12 +605,11 @@ def _generate_atom_config_from_vllm_config(config: Any) -> PluginConfig:
 
     if is_deepseek_v41_vllm_config(config):
         kv_cache_dtype = v41_kv_cache_dtype(config)
-        # A naming boundary, not a workaround. V4.1's transport is a vLLM
-        # connector, gated by vLLM name in `enforce_deepseek_v41_constraints`
-        # and handed its own view of the config by vLLM. The model's validator
-        # resolves names through ATOM's connector registry, where every vLLM
-        # name is unknown, and `atom/models` carries no vLLM knowledge, so it
-        # is not given one.
+        # V4.1's transport is gated by its vLLM name in
+        # `enforce_deepseek_v41_constraints`, and vLLM hands it its own view of
+        # the config. The model's validator admits a few of ATOM's own transports
+        # and no other, `HOST_FRAMEWORK_CONNECTOR` included, so it is not given
+        # one.
         kv_transfer_config = {}
 
     return Config(

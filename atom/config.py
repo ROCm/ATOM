@@ -4248,11 +4248,6 @@ class Config:
             )
 
     def _resolve_offload_min_load_tokens(self) -> None:
-        if is_plugin_mode():
-            # The connector's name is the host framework's to resolve: ATOM's
-            # registry may not know it, or may know it as another backend.
-            # The vLLM plugin's own connector reads its `OffloadConfigShim`.
-            return
         # Resolve once before spawning workers, identically for CLI and API.
         self.offload_min_load_tokens = KVConnectorFactory.resolve_min_load_tokens(self)
 

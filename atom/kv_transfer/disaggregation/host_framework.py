@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+"""A host framework's KV connector, as ATOM's connector registry knows it.
+
+A plugin's `Config` names it `HOST_FRAMEWORK_CONNECTOR`, whatever the host calls it
+(`atom.plugin.config`): the host resolves, builds and runs it, and its names are not
+ATOM's. The registry then answers as for any backend: not a P/D transport, not an
+offload tier, and none of the capabilities one declares.
+"""
+
+from atom.kv_transfer.disaggregation.base import (
+    KVConnectorBase,
+    KVConnectorSchedulerBase,
+)
+
+HOST_FRAMEWORK_CONNECTOR = "host_framework"
+
+
+def _refuse(cls, config):
+    raise RuntimeError(
+        f"{HOST_FRAMEWORK_CONNECTOR!r} stands for the KV connector of the framework "
+        "ATOM is plugged into, which builds it; ATOM has none of that name"
+    )
+
+
+class HostFrameworkConnector(KVConnectorBase):
+    __new__ = _refuse
+
+
+class HostFrameworkConnectorScheduler(KVConnectorSchedulerBase):
+    __new__ = _refuse

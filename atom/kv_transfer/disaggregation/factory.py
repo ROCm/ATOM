@@ -21,6 +21,7 @@ from atom.kv_transfer.disaggregation.base import (
     KVConnectorBase,
     KVConnectorSchedulerBase,
 )
+from atom.kv_transfer.disaggregation.host_framework import HOST_FRAMEWORK_CONNECTOR
 from atom.kv_transfer.offload import register_backends
 from atom.kv_transfer.offload.config import DEFAULT_MIN_LOAD_TOKENS, connector_extras
 from atom.kv_transfer.offload.tier import OffloadTierProfile
@@ -338,7 +339,10 @@ class KVConnectorFactory:
                     f"settings; name {owner!r}"
                 )
             available = sorted(
-                name for name in cls._registry if name.casefold() not in cls._internal
+                name
+                for name in cls._registry
+                if name.casefold() not in cls._internal
+                and name != HOST_FRAMEWORK_CONNECTOR
             )
             raise ValueError(
                 f"{path} has unknown KV connector {value!r}; available: {available}"
@@ -434,12 +438,10 @@ class KVConnectorFactory:
         else the configured offload tier's own default, else
         `DEFAULT_MIN_LOAD_TOKENS`.
 
-        `Config` calls it once for native ATOM and keeps it in
-        `offload_min_load_tokens`, which stays None in plugin mode; under the vLLM
-        plugin each `AtomLMCacheOffloadConnector` calls it, through its
-        `OffloadConfigShim`. It is never written into the process environment, so
-        another engine in the process keeps its own. A ``multi`` runs at most one
-        offload tier, so this reads that leaf, not the P/D transport beside it.
+        Called once, by `Config`, which keeps it in `offload_min_load_tokens`;
+        it is never written into the process environment, so another engine in
+        the process keeps its own. A ``multi`` runs at most one offload tier, so
+        this reads that leaf, not the P/D transport beside it.
         """
         override = envs.OFFLOAD_MIN_LOAD_TOKENS
         if override is not None:
@@ -866,6 +868,19 @@ KVConnectorFactory.register(
     worker_class="MultiConnector",
     scheduler_module="atom.kv_transfer.disaggregation.multi.multi_connector",
     scheduler_class="MultiConnectorScheduler",
+)
+
+# What a plugin's `Config` names in place of the host framework's connector. Not
+# listed as available: no command line names it, and building it is refused.
+KVConnectorFactory.register(
+    HOST_FRAMEWORK_CONNECTOR,
+    worker_module="atom.kv_transfer.disaggregation.host_framework",
+    worker_class="HostFrameworkConnector",
+    scheduler_module="atom.kv_transfer.disaggregation.host_framework",
+    scheduler_class="HostFrameworkConnectorScheduler",
+    # The host's transport reads none of ATOM's region maps or staging pools.
+    reads_block_regions=False,
+    requires_pd_staging=False,
 )
 
 
