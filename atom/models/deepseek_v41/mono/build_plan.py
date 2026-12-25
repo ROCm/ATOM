@@ -362,9 +362,10 @@ class StepPlan:
         """Whether an s-row step's last stage pushes its collapsed columns
         (``LayerPostBuild.collapse_out``): where the step's draft head build
         lands them (``draft_head_key``'s ``layer_pushes``). A lossless step
-        whose block samples its ids skips that head
-        (``dispatch.head_and_sample``): its last stage pushes them all the
-        same, and the column gather collapses the step."""
+        whose block samples its ids takes the race build where one serves
+        it (``dispatch.head_and_sample``, ``runner.race_head``), else skips
+        the head: its last stage pushes them all the same, and the column
+        gather collapses the step."""
         key = self.draft_head_key(s)
         return key is not None and key.layer_pushes
 
