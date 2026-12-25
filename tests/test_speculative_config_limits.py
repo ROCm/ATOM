@@ -44,6 +44,8 @@ def test_dflash2_up_to_its_published_ceiling_does_not_warn(caplog):
     max_proposals = dflash2_max_proposals(profile)
     assert max_proposals > profile.block_size - 1
     geometry = SimpleNamespace(profile=profile, block_size=profile.block_size)
+    # Even a draft config that names its training block stays quiet.
+    draft_cfg = SimpleNamespace(dspark_block_size=profile.block_size - 1)
     with caplog.at_level(logging.WARNING, logger="atom"):
-        _warn_past_dspark_training_block(max_proposals, SimpleNamespace(), geometry)
+        _warn_past_dspark_training_block(max_proposals, draft_cfg, geometry)
     assert not caplog.records
