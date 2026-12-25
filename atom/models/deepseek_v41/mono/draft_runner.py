@@ -68,6 +68,9 @@ class DraftMonoRunner(V41MonoDecodeRunner):
     # (``_with_optional_keys``)
     optional_launches = V41MonoDecodeRunner.optional_launches + ("heads",)
     heads = None
+    # the race head's arguments (`_race_head_args`) of the `DraftSampling`
+    # they were bound from: (sampling, arguments)
+    _race_bound = None
     audit_path = "V4.1 mono draft"
 
     def __init__(self, draft, plan: build_plan.StepPlan, derived=None) -> None:
@@ -209,7 +212,7 @@ class DraftMonoRunner(V41MonoDecodeRunner):
             "comb": p(comb), "pre": p(pre), "norm_w": p(norm.weight),
             "hidden": p(self.head_hidden),
             "cw": p(cw), "conf": p(self.head_conf),
-            "tl": 0, **{name: 0 for name in dh.RACE_ARGS},
+            "tl": 0,
         }  # fmt: skip
 
     def _with_optional_keys(self, plan: build_plan.StepPlan) -> build_plan.StepPlan:
@@ -230,6 +233,32 @@ class DraftMonoRunner(V41MonoDecodeRunner):
             out.update(self.head_weights)
         return out
 
+    def _race_head_args(self, sampling) -> dict | None:
+        """The race build's arguments (``draft_head.RACE_ABI``) bar the
+        anchors and the peer buffer's, from ``sampling``'s buffers
+        (``DraftSampling``, bound once and baked into the recording); None
+        where it holds no race work or a race store past
+        ``RACE_LOGITS_WORDS``."""
+        race = sampling.race
+        if race is None or race.store.logits.numel() > RACE_LOGITS_WORDS:
+            return None
+        q_ids, q_probs, q_meta = sampling.q_store
+        p = torch.Tensor.data_ptr
+        return dict(
+            self.head_args,
+            temps=p(sampling.temperatures),
+            seed=p(sampling.seed),
+            q_row_base=p(sampling.q_row_base),
+            q_ids=p(q_ids),
+            q_probs=p(q_probs),
+            q_meta=p(q_meta),
+            race_row_base=p(race.row_base),
+            row_stats=p(race.store.row_stats),
+            race_logits=p(race.store.logits),
+            position_stride=sampling.position_stride,
+            stride_q=q_ids.stride(0),
+        )
+
     def race_head(self, anchor_ids, sampling):
         """``head`` with the block raced (``DraftHeadBuild.race``): the ids
         drawn from ``sampling``'s (``DraftSampling``) temperatures and seed,
@@ -239,36 +268,23 @@ class DraftMonoRunner(V41MonoDecodeRunner):
         serves the step or the race does not take the block (past
         ``race_rows``, or a race store past ``RACE_LOGITS_WORDS``): the
         caller takes the model's."""
-        race = sampling.race
+        bound = self._race_bound
+        if bound is None or bound[0] is not sampling:
+            bound = self._race_bound = (sampling, self._race_head_args(sampling))
+        args = bound[1]
         requests = anchor_ids.numel()
         rows = requests * self.width
-        key = self.plan.draft_race_key(rows)
+        key = self.plan.draft_head_key(rows, race=True)
         if (
             key is None
-            or race is None
+            or args is None
             # the decision the staging takes (`race_takes_block`)
-            or not race_takes_block(requests, race.race_rows)
+            or not race_takes_block(requests, sampling.race.race_rows)
             or anchor_ids.dtype != torch.int32
-            or race.store.logits.numel() > RACE_LOGITS_WORDS
         ):
             return None
-        q_ids, q_probs, q_meta = sampling.q_store
-        p = torch.Tensor.data_ptr
-        race_args = {
-            "temps": p(sampling.temperatures),
-            "seed": p(sampling.seed),
-            "qbase": p(sampling.q_row_base),
-            "qids": p(q_ids),
-            "qprobs": p(q_probs),
-            "qmeta": p(q_meta),
-            "race_base": p(race.row_base),
-            "row_stats": p(race.store.row_stats),
-            "race_logits": p(race.store.logits),
-            # ``DSparkMarkovHead.sample_block``'s noise counter stride
-            "nstride": sampling.q_row_base.shape[0] * key.vocab_shard_size * key.tp,
-            "qstride": q_ids.stride(0),
-        }
-        return self._launch_head(anchor_ids, key, race_args)
+        args = dict(args)
+        return self._launch_head(anchor_ids, requests, rows, key, args, dh.RACE_ABI)
 
     def head(self, anchor_ids):
         """After ``backbone``: the block's ids [B, width], each position's
@@ -282,13 +298,14 @@ class DraftMonoRunner(V41MonoDecodeRunner):
         key = self.plan.draft_head_key(rows)
         if key is None or anchor_ids.dtype != torch.int32:
             return None
-        return self._launch_head(anchor_ids, key, {})
+        args = dict(self.head_args)
+        return self._launch_head(anchor_ids, requests, rows, key, args, dh.ABI)
 
-    def _launch_head(self, anchor_ids, key, extra):
-        requests = anchor_ids.numel()
-        rows = requests * self.width
+    def _launch_head(self, anchor_ids, requests, rows, key, args, abi):
+        """``key``'s launch on ``anchor_ids``' ``requests`` (``rows`` rows),
+        ``args`` (a copy of the bound arguments, ``abi``'s) completed by the
+        anchors and the peer buffer's."""
         launcher = self.kernels[rows][key]
-        args = dict(self.head_args, **extra)
         args["anchor"] = anchor_ids.data_ptr()
         peers = self.peers.kernel_args()
         args["sym"], args["peers"], args["rank"] = (
@@ -296,7 +313,7 @@ class DraftMonoRunner(V41MonoDecodeRunner):
             peers["peers"],
             peers["rank"],
         )
-        _run_compiled(launcher, *dh.ABI.pack(args), torch.cuda.current_stream())
+        _run_compiled(launcher, *abi.pack(args), torch.cuda.current_stream())
         conf = self.head_conf
         return (
             self.head_ids[:rows].view(requests, self.width),

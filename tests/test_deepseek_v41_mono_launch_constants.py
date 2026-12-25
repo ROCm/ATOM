@@ -142,12 +142,15 @@ def test_the_target_and_the_draft_fix_the_engines_pool(mods, monkeypatch, name):
     monkeypatch.setattr(mods.runner, "deploy_ranks", lambda: (tp, dp))
     spec = mods.config.dspark_block_size
     engine = SimpleNamespace(
-        index_cache_dtype="fp4", index_cache_layout=mods.fp4_mfma,
-        enable_expert_parallel=ranks.get("ep_on", False), kv_cache_dtype="fp8",
-        max_model_len=1 << 20, kv_cache_block_size=128,
+        index_cache_dtype="fp4",
+        index_cache_layout=mods.fp4_mfma,
+        enable_expert_parallel=ranks.get("ep_on", False),
+        kv_cache_dtype="fp8",
+        max_model_len=1 << 20,
+        kv_cache_block_size=128,
         speculative_config=SimpleNamespace(num_speculative_tokens=spec),
         dspark=SimpleNamespace(confidence_schedule=False),
-    )  # fmt: skip
+    )
     deploy = mods.runner.engine_deploy(engine, ranks.get("mega", False))
     pool = mods.bp.deploy_pool(mods.config, deploy)
     for of in (mods.bp.of_target_config, mods.bp.of_draft_config):
@@ -158,7 +161,8 @@ def test_the_target_and_the_draft_fix_the_engines_pool(mods, monkeypatch, name):
 
 def test_the_draft_runners_head_args_are_the_heads_abi(mods):
     """`DraftMonoRunner._bind_head`'s arguments: every ABI one the runner owns
-    (not the anchor or the peer buffer's, set at the call), the race's 0."""
+    (not the anchor or the peer buffer's, set at the call); the race build's
+    own (`dh.RACE_ARGS`) are bound per sampling (`_race_head_args`)."""
     dh, ns, t = mods.dr.dh, SimpleNamespace, torch.zeros
     w = lambda *shape: ns(weight=t(*shape))
     markov = ns(markov_w1=w(64, 8), markov_w2=w(64, 8))
@@ -167,4 +171,4 @@ def test_the_draft_runners_head_args_are_the_heads_abi(mods):
     me.res_ffn = me.ffn_out = t(1)
     mods.dr.DraftMonoRunner._bind_head(me, ns(head=w(64, 32), mtp=[layer]))
     assert set(me.head_args) == set(dh.ABI.names) - {"anchor", "sym", "peers", "rank"}
-    assert all(me.head_args[name] == 0 for name in dh.RACE_ARGS)
+    assert not set(me.head_args) & set(dh.RACE_ARGS)

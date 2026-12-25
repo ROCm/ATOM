@@ -161,7 +161,7 @@ def test_the_race_head_builds_are_the_heads_raced(flash_config, monkeypatch):
     """Under the lossless race (``ATOM_SPEC_LOSSLESS_SAMPLING`` and
     ``ATOM_SPEC_LOSSLESS_RACE``) the draft head's race builds are its head
     builds up to the race's batch with ``race`` set, each in its step's
-    kernels; ``ATOM_SPEC_LOSSLESS_RACE_HEAD=0`` or no race: none."""
+    kernels; no race: none."""
     deploy = bp.Deploy(tp=8, kv_fp8=True, embed_peer=True)
     monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")
     monkeypatch.setenv("ATOM_SPEC_LOSSLESS_RACE", "1")
@@ -175,14 +175,11 @@ def test_the_race_head_builds_are_the_heads_raced(flash_config, monkeypatch):
     assert list(plan.draft_race_keys) == want and want
     for key in want:
         s = key.requests * plan.block_rows
-        assert plan.draft_race_key(s) == key and key in plan.kernels(s)
-    assert plan.draft_race_key(5 * plan.block_rows) is None
-    monkeypatch.setenv("ATOM_SPEC_LOSSLESS_RACE_HEAD", "0")
-    assert not bp.of_draft_config(flash_config, deploy).draft_race_keys
-    monkeypatch.delenv("ATOM_SPEC_LOSSLESS_RACE_HEAD")
+        assert plan.draft_head_key(s, race=True) == key and key in plan.kernels(s)
+    assert plan.draft_head_key(5 * plan.block_rows, race=True) is None
     monkeypatch.setenv("ATOM_SPEC_LOSSLESS_RACE", "0")
     assert not bp.of_draft_config(flash_config, deploy).draft_race_keys
-    # both default on: unset, the race head builds are planned
+    # the race defaults on: unset, the race head builds are planned
     monkeypatch.delenv("ATOM_SPEC_LOSSLESS_RACE")
     assert list(bp.of_draft_config(flash_config, deploy).draft_race_keys) == want
 
@@ -343,7 +340,7 @@ def test_a_steps_kernels_are_every_build_its_forward_launches(flash_config, depl
             plan.engram_gate_key(s),
             plan.draft_ctx_key(s),
             plan.draft_head_key(s),
-            plan.draft_race_key(s),
+            plan.draft_head_key(s, race=True),
         )
         want |= {key for key in side if key is not None}
         for shape, key, post in zip(

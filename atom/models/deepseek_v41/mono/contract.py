@@ -569,7 +569,7 @@ def check_draft_head(keys: tuple) -> None:
     """``keys``: the draft head's build and (``layer_pushes``) its step's
     last stage's K2 build (``collapse_out``), whose CG pushes it lands."""
     key, last_post = keys
-    reader = (dh.build_draft_head(key), dh.ABI)
+    reader = (dh.build_draft_head(key), dh.abi_for(key))
     if last_post is None:
         check_traced(*reader, draft_head_regions(key), require_epoch=True)
         return
@@ -636,7 +636,7 @@ def width_jobs(plan: bp.StepPlan, s: int) -> list[tuple]:
     ctx = plan.draft_ctx_key(s)
     if ctx is not None:
         jobs.append((check_draft_ctx, (ctx, tap_writer(ctx.taps_from_peers))))
-    for head in (plan.draft_head_key(s), plan.draft_race_key(s)):
+    for head in (plan.draft_head_key(s), plan.draft_head_key(s, race=True)):
         if head is not None:
             last = plan.stage_post_keys(s)[-1] if head.layer_pushes else None
             jobs.append((check_draft_head, (head, last)))
@@ -657,9 +657,12 @@ def deployed_jobs(config, sizes) -> list[tuple]:
                 # the head's race builds, which the plan holds only where this
                 # process arms the race (``bp._draft_race_keys``): checked
                 # whatever the environment
-                plan = replace(
-                    plan, draft_race_keys=bp.race_head_keys(plan.draft_head_keys)
+                races = bp.race_head_keys(
+                    plan.draft_head_keys,
+                    deploy.confidence_schedule,
+                    deploy.num_speculative_tokens,
                 )
+                plan = replace(plan, draft_race_keys=races)
             plan = plan.with_scratch_placed()
             widths = plan_widths(plan, sizes)
             if not widths:

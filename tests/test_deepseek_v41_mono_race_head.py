@@ -6,7 +6,7 @@ CPU job under the stand-ins: the blocks it takes
 (``DraftMonoRunner.race_head``), what refuses it for the loaded draft
 (``DraftMonoRunner._head_refusal``), and a sampled block's route to it
 (``MonoDraftModel.head_and_sample``). Its ids against race_sample's are the
-served ``ATOM_SPEC_LOSSLESS_RACE_CHECK``'s, its builds
+``ATOM_MONO_CHECK``'s (``check.race_head_diff``), its builds
 tests/gpu/models/deepseek_v41/test_mono_build_plan.py's."""
 
 import dataclasses
@@ -44,6 +44,31 @@ def dispatch(monkeypatch):
         yield load("atom.models.deepseek_v41.mono.dispatch")
 
 
+def _runner(dr, race_keys, launched):
+    """A draft runner as ``race_head`` / ``head`` read it: its race builds
+    by rows, its bound plain arguments, its launch recorded."""
+
+    def launch(anchors, requests, rows, key, args, abi):
+        launched.append((key, args, abi))
+        return "ids"
+
+    me = SimpleNamespace(
+        width=WIDTH,
+        plan=SimpleNamespace(
+            draft_head_key=lambda rows, race=False: race_keys.get(rows)
+        ),
+        head_args={
+            name: i + 1
+            for i, name in enumerate(dr.dh.ABI.names)
+            if name not in ("anchor", "sym", "peers", "rank")
+        },
+        _race_bound=None,
+        _launch_head=launch,
+    )
+    me._race_head_args = lambda s: dr.DraftMonoRunner._race_head_args(me, s)
+    return me
+
+
 def _sampling(race_rows=4, q_rows=24, num_race_rows=12):
     """A `DraftSampling` as the race head reads it."""
     store = SimpleNamespace(
@@ -64,6 +89,7 @@ def _sampling(race_rows=4, q_rows=24, num_race_rows=12):
         temperatures=torch.ones(8),
         seed=torch.zeros(1, dtype=torch.int32),
         q_row_base=torch.zeros(8, dtype=torch.int32),
+        position_stride=8 * 64 * 8,
     )
 
 
@@ -82,17 +108,13 @@ def test_the_race_head_takes_a_block_its_build_and_the_race_serve(
     dr, monkeypatch, case
 ):
     """A block of up to the race's rows whose request count has a race build
-    launches it with the race's arguments; any other, or a race store whose
-    logits' word offsets pass int32 (``RACE_LOGITS_WORDS``): None, the
-    model's sampler."""
+    launches it with the plain head's arguments and the race's
+    (``RACE_ABI``); any other, or a race store whose logits' word offsets
+    pass int32 (``RACE_LOGITS_WORDS``): None, the model's sampler."""
     key = SimpleNamespace(vocab_shard_size=64, tp=8)
     keys = {2 * WIDTH: key, 6 * WIDTH: key}
     launched = []
-    me = SimpleNamespace(
-        width=WIDTH,
-        plan=SimpleNamespace(draft_race_key=keys.get),
-        _launch_head=lambda anchors, k, extra: launched.append((k, extra)) or "ids",
-    )
+    me = _runner(dr, keys, launched)
     sampling = _sampling(race_rows=4)
     anchors = torch.zeros(2, dtype=torch.int32)
     if case == "no race build":
@@ -111,20 +133,56 @@ def test_the_race_head_takes_a_block_its_build_and_the_race_serve(
         assert got is None and not launched
         return
     assert got == "ids"
-    [(k, extra)] = launched
-    assert k is key and set(extra) == set(dr.dh.RACE_ARGS)
+    [(k, args, abi)] = launched
+    assert k is key and abi is dr.dh.RACE_ABI
+    # every argument but the anchors and the peer buffer's (``_launch_head``)
+    assert set(args) == set(abi.names) - {"anchor", "sym", "peers", "rank"}
+    assert all(args[name] == value for name, value in me.head_args.items())
     q_ids, q_probs, q_meta = sampling.q_store
-    assert extra["qids"] == q_ids.data_ptr() and extra["qstride"] == 3
-    assert extra["qprobs"] == q_probs.data_ptr()
-    assert extra["qmeta"] == q_meta.data_ptr()
+    assert args["q_ids"] == q_ids.data_ptr() and args["stride_q"] == 3
+    assert args["q_probs"] == q_probs.data_ptr()
+    assert args["q_meta"] == q_meta.data_ptr()
     race = sampling.race
-    assert extra["race_logits"] == race.store.logits.data_ptr()
-    assert extra["row_stats"] == race.store.row_stats.data_ptr()
+    assert args["race_logits"] == race.store.logits.data_ptr()
+    assert args["row_stats"] == race.store.row_stats.data_ptr()
     # the race rows: the race's own slot map's, not the q rows
-    assert extra["race_base"] == race.row_base.data_ptr()
-    assert extra["qbase"] == sampling.q_row_base.data_ptr()
-    # race_sample's position stride: every q row's whole vocab
-    assert extra["nstride"] == 8 * 64 * 8
+    assert args["race_row_base"] == race.row_base.data_ptr()
+    assert args["q_row_base"] == sampling.q_row_base.data_ptr()
+    # the noise counter's stride, the sampling's own (``position_stride``)
+    assert args["position_stride"] == sampling.position_stride
+
+
+def test_the_race_heads_arguments_are_bound_once_a_sampling(dr):
+    """The race head's pointers are bound once a ``DraftSampling`` (its
+    buffers are bound once and baked into the recording) and a launch
+    takes a copy of them; another sampling binds its own."""
+    key = SimpleNamespace(vocab_shard_size=64, tp=8)
+    launched = []
+    me = _runner(dr, {2 * WIDTH: key}, launched)
+    bound = []
+    me._race_head_args = lambda s: bound.append(s) or {"of": id(s)}
+    sampling, other = _sampling(), _sampling()
+    anchors = torch.zeros(2, dtype=torch.int32)
+    for s in (sampling, sampling, other, other):
+        dr.DraftMonoRunner.race_head(me, anchors, s)
+    assert bound == [sampling, other]
+    copies = [args for _, args, _ in launched]
+    assert copies[0] == copies[1] == {"of": id(sampling)}
+    assert copies[0] is not copies[1] and copies[0] is not me._race_bound[1]
+
+
+def test_the_plain_head_launches_its_own_arguments(dr):
+    """A greedy block's head launches the plain ABI (``draft_head.ABI``, no
+    race argument) on a copy of its bound arguments."""
+    key = SimpleNamespace()
+    launched = []
+    me = _runner(dr, {}, launched)
+    me.plan.draft_head_key = {2 * WIDTH: key}.get
+    assert dr.DraftMonoRunner.head(me, torch.zeros(2, dtype=torch.int32)) == "ids"
+    [(k, args, abi)] = launched
+    assert k is key and abi is dr.dh.ABI
+    assert args == me.head_args and args is not me.head_args
+    assert not set(dr.dh.RACE_ARGS) & set(abi.names)
 
 
 @pytest.mark.parametrize(
@@ -177,10 +235,11 @@ def test_a_race_head_needs_the_markov_table_of_the_whole_vocab(
         assert why is None
 
 
-@pytest.mark.parametrize("route", ["race head", "race head refuses", "greedy"])
-def test_a_sampled_block_asks_the_race_head_a_greedy_one_the_head(dispatch, route):
-    """On a served block a sampled block's ids are the race head's; where it
-    refuses the block, the model's sampler's; a greedy block's the head's."""
+def _draft_model(route, check=None):
+    """A ``MonoDraftModel`` as ``head_and_sample`` reads it, on a served
+    block: its runner's race head (refusing the block on ``route`` "race
+    head refuses") and plain head, the model's own sampler, every call
+    recorded; ``check`` its ``ATOM_MONO_CHECK`` race check."""
     calls = []
     got = ("ids", "embeds", "hidden", "conf")
 
@@ -203,9 +262,17 @@ def test_a_sampled_block_asks_the_race_head_a_greedy_one_the_head(dispatch, rout
     me = SimpleNamespace(
         _served=True,
         _mono=SimpleNamespace(runner=runner),
-        _race_check=None,
+        _check_race=check,
         model=SimpleNamespace(draft_sampling=object(), head_and_sample=model_sample),
     )
+    return me, calls
+
+
+@pytest.mark.parametrize("route", ["race head", "race head refuses", "greedy"])
+def test_a_sampled_block_asks_the_race_head_a_greedy_one_the_head(dispatch, route):
+    """On a served block a sampled block's ids are the race head's; where it
+    refuses the block, the model's sampler's; a greedy block's the head's."""
+    me, calls = _draft_model(route)
     out = dispatch.MonoDraftModel.head_and_sample(
         me, "out", torch.zeros(2, dtype=torch.int32), WIDTH, greedy=route == "greedy"
     )
@@ -218,13 +285,35 @@ def test_a_sampled_block_asks_the_race_head_a_greedy_one_the_head(dispatch, rout
         assert calls == ["head"] and out == ("ids", "conf")
 
 
-def test_the_race_check_skips_a_recorded_block(dispatch, monkeypatch):
-    """``ATOM_SPEC_LOSSLESS_RACE_CHECK`` checks eager blocks alone: inside a
-    recording it touches nothing (no buffers, launches or collective)."""
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-    me = SimpleNamespace(_race_checked=0)
-    dispatch.MonoDraftModel._check_race(me, None, None, None)
-    assert me._race_checked == 0 and not hasattr(me, "_race_check_bufs")
+@pytest.mark.parametrize(
+    "route, recording, checked",
+    [
+        ("race head", False, True),
+        ("race head", True, False),
+        ("race head refuses", False, False),
+        ("greedy", False, False),
+    ],
+)
+def test_the_mono_check_checks_each_eager_race_head_block(
+    dispatch, monkeypatch, route, recording, checked
+):
+    """``ATOM_MONO_CHECK`` (``check.check_race_head``) checks a block the
+    race head drafted, eager only: not one inside a recording (nothing of
+    the check recorded), one the head refused (the model's sampler drew it)
+    nor a greedy block (the plain head: no race store)."""
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: recording)
+    seen = []
+    me, _ = _draft_model(route, check=lambda *args: seen.append(args))
+    anchors = torch.zeros(2, dtype=torch.int32)
+    dispatch.MonoDraftModel.head_and_sample(
+        me, "out", anchors, WIDTH, greedy=route == "greedy"
+    )
+    if checked:
+        [(model, ids, got_anchors, sampling)] = seen
+        assert model is me.model and ids == "ids" and got_anchors is anchors
+        assert sampling is me.model.draft_sampling
+    else:
+        assert not seen
 
 
 @pytest.mark.parametrize("refused", [False, True])

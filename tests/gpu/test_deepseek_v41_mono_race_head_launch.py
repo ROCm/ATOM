@@ -3,9 +3,9 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """The fused race draft head (``draft_head``'s ``DraftHeadBuild.race``)
 launched on two real TP ranks, held to race_sample's race of the logits it
-stored (``race_sample.race_check_block``, what the served
-``MonoDraftModel._check_race`` compares): the ids bit for bit, the row max
-``M`` exactly, ``log Z`` and q(x) within float rounding, every rank alike.
+stored (``check.race_head_diff``, what ``ATOM_MONO_CHECK`` compares on a
+served block): the ids and q rows bit for bit, the row max ``M`` exactly,
+``log Z`` and q(x) within float rounding, every rank alike.
 The stored logits are held to the host's ``bf16(x . W) + W1[x_{j-1}] . W2``,
 the q rows and ``(M, log Z)`` to the rows the requests own exactly.
 
@@ -25,6 +25,7 @@ mailboxes a real ``PeerBuffer`` over HIP IPC. Two cases:
 import math
 import os
 import tempfile
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -117,12 +118,9 @@ def _host_logits(x, w, w1, w2_own, anchors, ids):
 def _run(rank, case):
     from aiter.ops.flydsl.kernels.tensor_shim import _run_compiled
 
-    from atom.model_ops.spec_sampling.draft.race_sample import (
-        race_check_block,
-        race_check_buffers,
-        race_work,
-    )
+    from atom.model_ops.spec_sampling.draft.race_sample import race_work
     from atom.model_ops.spec_sampling.sparse_q_store import SparseQStore
+    from atom.models.deepseek_v41.mono.check import race_head_diff
     from atom.models.deepseek_v41.mono.kernels import draft_head as dh
     from atom.models.deepseek_v41.mono.kernels.peer_layout import peer_bytes
     from atom.mono.runtime import kernels
@@ -166,12 +164,14 @@ def _run(rank, case):
     # race_sample's position stride: every q row base's whole vocab
     stride = len(Q_BASE) * VOCAB
     p = torch.Tensor.data_ptr
-    args = {name: 0 for name in dh.ABI.names}
-    names = "x w w1 w2 anchor ids embeds temps seed qbase qids qprobs qmeta race_base"
+    args = {name: 0 for name in dh.RACE_ABI.names}
+    names = "x w w1 w2 anchor ids embeds temps seed q_row_base q_ids q_probs q_meta"
     ts = (x, w, w1, w2, anchors, ids, embeds, temps, seed, q_row_base, *q_store)
     ts += (race_row_base, work.store.row_stats, work.store.logits)
-    args.update(zip([*names.split(), "row_stats", "race_logits"], map(p, ts)))
-    args.update(nstride=stride, qstride=q_store[0].stride(0), **peers.kernel_args())
+    names = [*names.split(), "race_row_base", "row_stats", "race_logits"]
+    args.update(zip(names, map(p, ts)))
+    args.update(position_stride=stride, stride_q=q_store[0].stride(0))
+    args.update(peers.kernel_args())
     launch = kernels.launcher(key)
     raced = [b for b in range(requests) if RACE_BASE[b] >= 0]
     race_rows = torch.cat(
@@ -191,12 +191,18 @@ def _run(rank, case):
         seed.fill_(s)
         torch.cuda.synchronize()
         dist.barrier()
-        _run_compiled(launch, *dh.ABI.pack(args), torch.cuda.current_stream())
+        _run_compiled(launch, *dh.RACE_ABI.pack(args), torch.cuda.current_stream())
         torch.cuda.synchronize()
         head = ids.view(requests, WIDTH)
-        check = race_check_buffers(work, q_store, len(Q_BASE), WIDTH)
-        rest = (q_store, q_row_base[:requests], temps, seed, stride, work, check)
-        race_check_block(head, anchors, w1, w2, *rest, rank * SHARD, _Group())
+        sampling = SimpleNamespace(
+            race=work,
+            q_store=q_store,
+            q_row_base=q_row_base,
+            temperatures=temps,
+            seed=seed,
+            position_stride=stride,
+        )
+        diff = race_head_diff(head, anchors, w1, w2, sampling, rank * SHARD, _Group())
         torch.cuda.synchronize()
         want, tol = _host_logits(
             x, w, w1, w2[rank * SHARD : (rank + 1) * SHARD], anchors, head
@@ -206,14 +212,11 @@ def _run(rank, case):
         out.append(
             {
                 "ids": cpu(head),
-                "check ids": cpu(check.out[:requests]),
                 "q ids": cpu(q_store[0][:, 0]),
                 "q probs": cpu(q_store[1][:, 0]),
                 "q meta": cpu(q_store[2]),
                 "row stats": cpu(work.store.row_stats),
-                "check q probs": cpu(check.q_store[1][:, 0]),
-                "check row stats": cpu(check.row_stats),
-                "stats": cpu(check.stats),
+                "diff": tuple(diff),
                 # how far past its tolerance the stored logits are (<= 0: within)
                 "l excess": float(((got - want[raced]).abs() - tol[raced]).max()),
                 "l stored": bool(torch.isfinite(got).all()),
@@ -261,18 +264,20 @@ def _check_against_race_sample(got, case):
     q_dead[q_live] = False
     race_dead = torch.ones(RACE_SLOTS * WIDTH, dtype=torch.bool)
     race_dead[race_live] = False
-    # the requests with a race row: race_sample's check compares those
-    raced = torch.tensor([RACE_BASE[b] >= 0 for b in range(requests)])
     for k, s in enumerate(seeds):
         for r in range(TP):
             g = got[r][k]
             at = f"seed {s} rank {r}"
             ids = g["ids"]
             assert ((ids >= 0) & (ids < VOCAB)).all(), f"{at}: ids {ids}"
-            assert torch.equal(ids[raced], g["check ids"][raced]), (
-                f"{at}: head ids {ids.tolist()} != race_check_block's "
-                f"{g['check ids'].tolist()}"
-            )
+            # race_sample's race of the logits the head stored: the ids and q
+            # rows bit for bit at every race row, M exactly, log Z and q(x) to
+            # fp32 rounding
+            differ, compared, d_max, d_log_z, d_q = g["diff"]
+            assert differ == 0 and compared == race_live.numel(), f"{at}: {g['diff']}"
+            assert d_max == 0, f"{at}: max |M diff| {d_max}"
+            assert d_log_z <= LOGZ_TOL, f"{at}: max |log Z diff| {d_log_z}"
+            assert d_q <= Q_TOL, f"{at}: max |q(x) diff| {d_q}"
             assert g["l stored"], f"{at}: a logits row not stored"
             assert (
                 g["l excess"] <= 0
@@ -283,18 +288,10 @@ def _check_against_race_sample(got, case):
             assert (g["q meta"][q_live] == torch.tensor([1, 0])).all(), f"{at}"
             assert (g["q meta"][q_dead] == -1).all(), f"{at}: q meta off the q rows"
             assert (g["q ids"][q_dead] == -1).all(), f"{at}: q ids off the q rows"
-            # (M, log Z) at the race rows alone; M race_sample's exactly
-            stats, want = g["row stats"], g["check row stats"]
+            # (M, log Z) at the race rows alone
+            stats = g["row stats"]
             assert stats[race_dead].isnan().all(), f"{at}: stats off the race rows"
-            assert torch.equal(stats[race_live, 0], want[race_live, 0]), f"{at}: M"
-            dlogz = (stats[race_live, 1] - want[race_live, 1]).abs().max()
-            assert dlogz <= LOGZ_TOL, f"{at}: max |log Z diff| {dlogz}"
-            # q(x) at the q rows that have race rows, race_sample's
-            dq = (g["q probs"][q_live] - g["check q probs"][q_live]).abs().max()
-            assert dq <= Q_TOL, f"{at}: max |q(x) diff| {dq}"
-            # race_check_block's own tally agrees: no id differs
-            assert g["stats"][0] == 0, g["stats"]
-            assert g["stats"][1] == race_live.numel(), g["stats"]
+            assert not stats[race_live].isnan().any(), f"{at}: a race row unwritten"
             # a greedy request's q row: q(x) 1
             for b, t in enumerate(temps):
                 if q_both[b] >= 0 and t == 0:
@@ -308,7 +305,7 @@ def _check_against_race_sample(got, case):
 RANDOM = {"temps": (1.0, 0.6, 0.0, 0.8), "seeds": (1234, -77), "gap": None}
 
 
-def test_race_head_launch_matches_race_check_block():
+def test_race_head_launch_matches_race_sample():
     got = _launch(RANDOM)
     _check_against_race_sample(got, RANDOM)
     # the request with a q row and no race row: its q row left as it was

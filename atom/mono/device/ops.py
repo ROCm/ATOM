@@ -600,6 +600,7 @@ def rms_rstd(total, n: int, eps: float):
 
 
 LOG2E = 1.4426950408889634
+LN2 = 0.6931471805599453
 
 
 def exp_f32(x):

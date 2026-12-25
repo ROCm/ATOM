@@ -148,30 +148,27 @@ def test_the_draft_plan_builds_no_run(mods, s):
 
 @pytest.mark.parametrize("tp", [8, 4])
 def test_a_lossless_off_draft_plan_holds_no_race_head_build(mods, monkeypatch, tp):
-    """``build_plan._draft_race_keys``: ``ATOM_SPEC_LOSSLESS_RACE`` and ``ATOM_SPEC_LOSSLESS_RACE_HEAD`` default on,
-    so with ``ATOM_SPEC_LOSSLESS_SAMPLING`` unset (its default, lossless off) only that switch keeps the race builds
+    """``build_plan._draft_race_keys``: ``ATOM_SPEC_LOSSLESS_RACE`` defaults on, so with ``ATOM_SPEC_LOSSLESS_SAMPLING`` unset (its default, lossless off) only that switch keeps the race builds
     out of the draft plan: none is planned or compiled, and the draft head keeps its greedy builds alone.
     """
     for name in (
         "ATOM_SPEC_LOSSLESS_SAMPLING",
         "ATOM_SPEC_LOSSLESS_RACE",
-        "ATOM_SPEC_LOSSLESS_RACE_HEAD",
         "ATOM_SPEC_LOSSLESS_RACE_MAX_BS",
     ):
         monkeypatch.delenv(name, raising=False)
     draft = ci_deploy.plan(mods, {"tp": tp}, draft=True)
     assert draft.draft_head_keys and not draft.draft_race_keys
     s = draft.draft_head_keys[0].requests * draft.block_rows
-    assert draft.draft_race_key(s) is None
+    assert draft.draft_head_key(s, race=True) is None
     assert not any(getattr(k, "race", False) for k in draft.kernels(s))
-    assert not draft.peer_key(s).race_head
+    assert not draft.peer_key(s).has_race_head
 
 
 def _race_on(monkeypatch):
     monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")
     for name in (
         "ATOM_SPEC_LOSSLESS_RACE",
-        "ATOM_SPEC_LOSSLESS_RACE_HEAD",
         "ATOM_SPEC_LOSSLESS_RACE_MAX_BS",
     ):
         monkeypatch.delenv(name, raising=False)
@@ -185,17 +182,19 @@ def test_only_a_race_draft_plan_lays_out_the_race_records(mods, monkeypatch, tp8
     race = ci_deploy.plan(mods, {"tp": 8}, draft=True)
     assert race.draft_race_keys
     s = race.draft_race_keys[0].requests * race.block_rows
-    assert race.draft_race_key(s) is not None
+    assert race.draft_head_key(s, race=True) is not None
+    # a step of a part block runs no draft head, raced or not
+    assert race.draft_head_key(s + 1, race=True) is None
     monkeypatch.delenv("ATOM_SPEC_LOSSLESS_SAMPLING")
     off = ci_deploy.plan(mods, {"tp": 8}, draft=True)
     assert not off.draft_race_keys
     pl = mods.pl.peer_layout
     race_layout = pl(race.peer_key(s))
-    assert race.peer_key(s).race_head
+    assert race.peer_key(s).has_race_head
     assert race_layout.bytes("mtopr") > 0 and race_layout.bytes("mrankr") > 0
     for plan in (off, tp8):
         pk = plan.peer_key(s)
-        assert not pk.race_head
+        assert not pk.has_race_head
         layout = pl(pk)
         assert layout.bytes("mtopr") == layout.bytes("mrankr") == 0
     off_layout = pl(off.peer_key(s))
@@ -204,23 +203,20 @@ def test_only_a_race_draft_plan_lays_out_the_race_records(mods, monkeypatch, tp8
     assert race_layout.bytes("mtopr") == 2 * race_layout.bytes("mtop")
 
 
-@pytest.mark.parametrize(
-    "switch", ["ATOM_SPEC_LOSSLESS_RACE_HEAD", "ATOM_SPEC_LOSSLESS_RACE"]
-)
-def test_a_race_switch_off_keeps_race_builds_out_of_the_tp8_draft_plan(
-    mods, monkeypatch, switch
+def test_the_race_switch_off_keeps_race_builds_out_of_the_tp8_draft_plan(
+    mods, monkeypatch
 ):
-    """``build_plan._draft_race_keys``: with lossless sampling on at TP8, either kill switch at 0 plans no race
-    build, compiles none and lays out no race records; the draft head keeps its greedy builds.
+    """``build_plan._draft_race_keys``: with lossless sampling on at TP8, ``ATOM_SPEC_LOSSLESS_RACE=0`` plans no
+    race build, compiles none and lays out no race records; the draft head keeps its greedy builds.
     """
     _race_on(monkeypatch)
-    monkeypatch.setenv(switch, "0")
+    monkeypatch.setenv("ATOM_SPEC_LOSSLESS_RACE", "0")
     draft = ci_deploy.plan(mods, {"tp": 8}, draft=True)
     assert draft.draft_head_keys and not draft.draft_race_keys
     s = draft.draft_head_keys[0].requests * draft.block_rows
-    assert draft.draft_race_key(s) is None
+    assert draft.draft_head_key(s, race=True) is None
     assert not any(getattr(k, "race", False) for k in draft.kernels(s))
-    assert not draft.peer_key(s).race_head
+    assert not draft.peer_key(s).has_race_head
 
 
 def _draft_plan_of(m, tp: int, **deploy):
@@ -254,9 +250,9 @@ def test_a_deployment_the_race_cannot_arm_on_plans_no_race_build(
     draft = _draft_plan_of(mods, 8, **deploy)
     assert draft.draft_head_keys and not draft.draft_race_keys
     s = draft.draft_head_keys[0].requests * draft.block_rows
-    assert draft.draft_race_key(s) is None
+    assert draft.draft_head_key(s, race=True) is None
     assert not any(getattr(k, "race", False) for k in draft.kernels(s))
-    assert not draft.peer_key(s).race_head
+    assert not draft.peer_key(s).has_race_head
 
 
 @pytest.mark.parametrize("confidence_schedule", [False, True])
@@ -318,7 +314,7 @@ def test_a_tp4_draft_plan_holds_no_race_build(mods, monkeypatch):
     draft = ci_deploy.plan(mods, {"tp": 4}, draft=True)
     assert draft.draft_head_keys and not draft.draft_race_keys
     s = draft.draft_head_keys[0].requests * draft.block_rows
-    assert not draft.peer_key(s).race_head
+    assert not draft.peer_key(s).has_race_head
 
 
 # -- kernels and scratch ------------------------------------------------------------------------------------------

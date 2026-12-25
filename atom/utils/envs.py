@@ -1128,21 +1128,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SPEC_LOSSLESS_RACE_MAX_BS": lambda: _optional_int_env(
         "ATOM_SPEC_LOSSLESS_RACE_MAX_BS", min_value=1
     ),
-    # Under ATOM_SPEC_LOSSLESS_RACE, the V4.1 mono draft races its block in its
-    # fused draft head (the tail, LM head, Markov race and confidence head in
-    # one launch; mono/kernels/draft_head.py ``race``) wherever that head
-    # serves the step. On by default; "0" keeps race_sample's launches.
-    # Read when the draft's mono plan is made.
-    "ATOM_SPEC_LOSSLESS_RACE_HEAD": lambda: _flag_env(
-        "ATOM_SPEC_LOSSLESS_RACE_HEAD", "1"
-    ),
-    # Debug: after each fused race head, race_sample's launches race the
-    # logits it stored (race_check_block) and tally the ids / row max / log Z
-    # / q(x) differences at its race rows, logged every
-    # ATOM_SPEC_LOSSLESS_RACE_CHECK eager blocks. Unset: off.
-    "ATOM_SPEC_LOSSLESS_RACE_CHECK": lambda: _optional_int_env(
-        "ATOM_SPEC_LOSSLESS_RACE_CHECK", min_value=1
-    ),
     # Under ATOM_SPEC_LOSSLESS_RACE, the race's per-position records (an
     # 8-word record a row) cross the TP ranks by aiter's custom all-gather
     # wherever the TP group's communicator takes them, whatever

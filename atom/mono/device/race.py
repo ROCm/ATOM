@@ -77,6 +77,24 @@ def philox4x32(c0, c1, k0, k1, c2=0, c3=0):
     return c0, c1
 
 
+def philox_word(seed, counter):
+    """``tl.randint(seed, counter)``: the first word of Philox4x32-10 at the
+    Int64 ``counter``'s (low, high) words under the sign-extended Int32
+    ``seed``."""
+    lo, hi = i64_words(counter)
+    return philox4x32(lo, hi, seed, seed >> 31)[0]
+
+
+def split_word(word):
+    """A whole 32-bit word as its half and ``x``: ``up`` where its sign bit
+    is set, and ``x`` = (k + 1/2) 2^-32 for k the word (``~word`` where
+    ``up``), so ``x`` is U = (word + 1/2) 2^-32 in the lower half and 1 - U
+    in the upper, rounded to fp32."""
+    up = word < fx.Int32(0)
+    k = up.select(word ^ fx.Int32(-1), word)
+    return up, (k.to(fx.Float32) + fx.Float32(0.5)) * fx.Float32(2.0**-32)
+
+
 def _fma(a, b, c):
     return fmath.fma(fx.Float32(a), fx.Float32(b), fx.Float32(c))
 
@@ -97,11 +115,10 @@ def exp_var(word, bits: int = 24):
         kk = (word >> 8) & 0xFFFFFF
         up = kk >= fx.Int32(1 << 23)
         k = up.select(fx.Int32(0xFFFFFF) - kk, kk)
+        x = (k.to(fx.Float32) + fx.Float32(0.5)) * fx.Float32(2.0**-24)
     else:
         assert bits == 32, bits
-        up = ((word >> 31) & 1) == fx.Int32(1)
-        k = up.select(fx.Int32(-1) - word, word)
-    x = (k.to(fx.Float32) + fx.Float32(0.5)) * fx.Float32(2.0**-bits)
+        up, x = split_word(word)
     lg = -hw_log2(up.select(fx.Float32(1.0) - x, x))
     ser = _fma(
         x,

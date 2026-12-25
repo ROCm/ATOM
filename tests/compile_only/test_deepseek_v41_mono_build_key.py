@@ -161,7 +161,8 @@ BUILDS = {
     ),
     "dh": (
         dh.build_draft_head,
-        dh.ABI,
+        # a race build takes the race's arguments too (``dh.RACE_ABI``)
+        dh.abi_for,
         dh.DraftHeadBuild(
             requests=1, positions=5, vocab_shard_size=2048, hidden=4096, rank_r=256
         ),
@@ -206,6 +207,8 @@ CASES = [(b, f) for b, (_, _, _, other) in BUILDS.items() for f in sorted(other)
 
 def _compile(build: str, key) -> None:
     builder, abi = BUILDS[build][:2]
+    if callable(abi):
+        abi = abi(key)
     with compile_only():
         builder(key)(*abi.zeros())
 
@@ -359,7 +362,7 @@ def test_a_race_head_build_is_refused_where_it_cannot_race():
     assert (race_v41.k_split, race_v41.task_rows) == (1, dh.RACE_TASK_ROWS)
     assert race_v41.tasks == -(-16160 // dh.RACE_TASK_ROWS)
     assert race_v41.refusal() is None
-    # ``race_rows`` publishes row r from CTA r: more rows than tasks (possible
+    # ``race_reduce_rows`` publishes row r from CTA r: more rows than tasks (possible
     # without ``from_state``, which refuses it itself) is refused
     many_rows = dh.DraftHeadBuild(
         requests=4, positions=5, vocab_shard_size=1024, hidden=256, rank_r=32, tp=2
@@ -367,7 +370,7 @@ def test_a_race_head_build_is_refused_where_it_cannot_race():
     assert many_rows.num_tokens > many_rows.tasks and many_rows.refusal() is None
     assert (
         dataclasses.replace(many_rows, race=True).refusal()
-        == "race: a row's record a CTA (``race_rows``)"
+        == "race: a row's record a CTA (``race_reduce_rows``)"
     )
     key = dh.DraftHeadBuild(race=True, **dp_attention)
     assert key.peer.dp_attention

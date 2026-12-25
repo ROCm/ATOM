@@ -85,7 +85,7 @@ from atom.mono.device.ops import (
     xshfl,
 )
 from atom.mono.device.pointers import ld_inv_i32
-from atom.mono.device.race import philox4x32
+from atom.mono.device.race import philox_word
 from atom.sampling_params import SAMPLER_EPS
 
 #: The head blocks one pass of `merge_heads` takes (a lane each of a wave64,
@@ -338,9 +338,7 @@ def _unit_interval(word):
 def _uniform(seed, counter):
     """`tl.rand(seed, counter)`: Philox under the sign-extended seed, at the
     int64 counter's two words."""
-    lo, hi = i64_words(counter)
-    c0, _ = philox4x32(lo, hi, seed, seed >> 31)
-    return _unit_interval(c0)
+    return _unit_interval(philox_word(seed, counter))
 
 
 def _split_mass_limbs(mass):

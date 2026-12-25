@@ -51,7 +51,7 @@ GEMM's order: ids agree except where two candidates are within that rounding.
 ``race``: the lossless race draft (``spec_sampling.draft.race_sample``) in
 the same launch, its numerics op for op. A request's Markov logits ``l =
 val`` (as above) are stored at its race row (``race_logits``, row
-``race_base[b] + j``, this rank's shard; none where it has no race row). A
+``race_row_base[b] + j``, this rank's shard; none where it has no race row). A
 task (one block of ``RACE_TASK_ROWS`` ids, a wave a row group, no K split
 (``DraftHeadBuild.shape``): ``race_sample``'s tile of ``BLOCK_V`` ids) keys
 each id on its own max m, ``(l - m) / T - log E`` (``race_noise``: E the
@@ -64,12 +64,12 @@ max) / T`` (max the rank's), every rank's pick each rank's by ``(max - M) /
 T`` (M the row's), before they compare, so the argmax is a draw from
 ``softmax(l / T)`` at any sampled temperature. After the last position CTA r
 writes row r's one-entry q row (the draft, ``q(x) = exp((l_x - M) / T - log
-Z)``) at its q row and ``(M, log Z)`` at its race row (``race_rows``), as
+Z)``) at its q row and ``(M, log Z)`` at its race row (``race_reduce_rows``), as
 ``race_sample._publish`` does. Given the same logits and seed the ids are
 ``race_sample``'s bit for bit, M the same, ``log Z`` and q(x) to fp32
 rounding (their sums run in another order). The records cross in MTOP /
 MRANK (the (key, id) pairs) and MTOPR / MRANKR (the rest), which only a race
-plan's peer layout holds (``PeerKey.race_head``).
+plan's peer layout holds (``PeerKey.has_race_head``).
 """
 
 from dataclasses import dataclass, field
@@ -90,8 +90,8 @@ from atom.models.deepseek_v41.mono.kernels.mhc_cols import (
     settled8,
 )
 from atom.models.deepseek_v41.mono.kernels.peer_layout import (
-    HEAD_RACE_REST,
     HEAD_TAG,
+    RACE_REST_PAIRS_PER_RECORD,
     PeerKey,
     WriterGroup,
     peer_layout,
@@ -100,6 +100,7 @@ from atom.models.deepseek_v41.mono.kernels.peer_layout import (
 from atom.models.deepseek_v41.mono.sources import SOURCES
 from atom.mono.device.hand_off import WITHIN_LAUNCH, load_hand_off, store_hand_off
 from atom.mono.device.ops import (
+    LN2,
     LOG2E,
     bf2_f32,
     bf16_words,
@@ -107,7 +108,6 @@ from atom.mono.device.ops import (
     div_rn,
     hw_exp2,
     hw_log2,
-    i64_words,
     kernel_symbol,
     launcher,
     ld_i32,
@@ -118,7 +118,7 @@ from atom.mono.device.ops import (
     words4,
     xshfl,
 )
-from atom.mono.device.race import exp_var, philox4x32
+from atom.mono.device.race import exp_var, philox_word
 from atom.mono.device.ranks import group_view
 from atom.mono.device.select import u32_lt
 from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
@@ -143,7 +143,7 @@ from atom.mono.plan.build_key import key_tuple, parallel_tag
 from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
 from atom.mono.plan.trace import enter_stage
 from atom.mono.runtime.abi import KernelAbi
-from atom.mono.runtime.kernels import builds
+from atom.mono.runtime.kernels import AbiOfKey, builds
 
 _CURRENT_STREAM = fx.Stream(None)
 
@@ -154,35 +154,46 @@ _CURRENT_STREAM = fx.Stream(None)
 # HC], comb [rows, HC, HC] and next pre [rows, HC] mixes (fp32), the final
 # norm's weight [K] (bf16), and [rows, K] the collapsed rows out (bf16); x is
 # then where the normed rows land (device scope). Else 0.
-# ``race``'s arguments (else 0): ``temps`` [requests] fp32 the requests'
-# temperatures, ``seed`` [1] int32 the step's noise seed, ``qbase``
-# [requests] int32 each request's first q row (< 0: none), ``qids`` /
-# ``qprobs`` [q rows, ``qstride``] int32 / fp32 and ``qmeta`` [q rows, 2]
-# int32 the draft's sparse q store, ``race_base`` [requests] int32 each
-# request's first race row (< 0: none), ``row_stats`` [race rows, 2] fp32 and
-# ``race_logits`` [race rows, vocab] fp32 the race store's (``RaceStore``:
-# (M, log Z), this rank's shard of l), ``nstride`` a position's noise counter
-# stride (``race_sample``'s ``position_stride``)
 ABI = KernelAbi(
     (
         "x", "w", "w1", "w2", "anchor", "ids", "embeds", "res", "sub", "post",
-        "comb", "pre", "norm_w", "hidden", "cw", "conf", "temps", "seed",
-        "qbase", "qids", "qprobs", "qmeta", "race_base", "row_stats",
-        "race_logits", "nstride", "qstride", "sym", "peers", "rank", "tl",
+        "comb", "pre", "norm_w", "hidden", "cw", "conf", "sym", "peers",
+        "rank", "tl",
     )
 )  # fmt: skip
+# A ``race`` build's arguments past the plain head's (``RACE_ABI``, last, so
+# the plain head's kernargs are main's): ``temps`` [requests] fp32 the
+# requests' temperatures, ``seed`` [1] int32 the step's noise seed,
+# ``q_row_base`` [requests] int32 each request's first q row (< 0: none),
+# ``q_ids`` / ``q_probs`` [q rows, ``stride_q``] int32 / fp32 and ``q_meta``
+# [q rows, 2] int32 the draft's sparse q store, ``race_row_base`` [requests]
+# int32 each request's first race row (< 0: none), ``row_stats`` [race rows,
+# 2] fp32 and ``race_logits`` [race rows, vocab] fp32 the race store's
+# (``RaceStore``: (M, log Z), this rank's shard of l), ``position_stride`` a
+# position's noise counter stride (``DraftSampling.position_stride``)
+RACE_ARGS = (
+    "temps",
+    "seed",
+    "q_row_base",
+    "q_ids",
+    "q_probs",
+    "q_meta",
+    "race_row_base",
+    "row_stats",
+    "race_logits",
+    "position_stride",
+    "stride_q",
+)
+RACE_ABI = KernelAbi(ABI.names + RACE_ARGS)
 # The draft GEMM reuses the target head shard while it fits in MALL.
 REUSE_HEAD_WEIGHT = True
 
-# the race arguments: the ABI's from ``temps`` up to ``sym``
-RACE_ARGS = ABI.names[ABI.names.index("temps") : ABI.names.index("sym")]
 # LDS words a wave's race candidate (``race``): the key, the id, l at the id,
 # the sum exp
-REC = 4
+RACE_CANDIDATE_WORDS = 4
 # LDS words a request's race factors (``race_info``): 1 / T, T, its first q
 # row, its first race row, greedy
-RACE_INFO = 5
-LN2 = 0.6931471805599453
+RACE_INFO_WORDS = 5
 # ids a race task: ``race_sample``'s tile (``BLOCK_V``), a block of WAVES row
 # groups, a wave each
 RACE_TASK_ROWS = WAVES * RG
@@ -239,17 +250,17 @@ class DraftHeadBuild:
     direct: ClassVar[bool] = False
 
     @property
-    def rec(self) -> int:
+    def best_words(self) -> int:
         """LDS words a wave's best: a (key, id) pair, a race candidate
-        (``REC``)."""
-        return REC if self.race else 2
+        (``RACE_CANDIDATE_WORDS``)."""
+        return RACE_CANDIDATE_WORDS if self.race else 2
 
     @property
     def peer(self) -> PeerKey:
         """The step's peer layout (``peer_layout``); a race build's with its
-        records' rest (``PeerKey.race_head``)."""
+        records' rest (``PeerKey.has_race_head``)."""
         return PeerKey.of(
-            self.num_tokens, self.tp, self.ep, self.moe_tp, race_head=self.race
+            self.num_tokens, self.tp, self.ep, self.moe_tp, has_race_head=self.race
         )
 
     def refusal(self) -> str | None:
@@ -277,7 +288,7 @@ class DraftHeadBuild:
         if self.layer_pushes and not self.gather_cols:
             return "the last stage's pushes are gathered columns"
         if self.race and self.num_tokens > self.tasks:
-            return "race: a row's record a CTA (``race_rows``)"
+            return "race: a row's record a CTA (``race_reduce_rows``)"
         if self.race and self.task_rows != RACE_TASK_ROWS:
             return "race: a task one race tile (race_sample's BLOCK_V = WAVES RG ids)"
         if self.race and self.peer.dp_attention:
@@ -413,8 +424,11 @@ class DraftHeadBuild:
     @property
     def _tail(self) -> int:
         # ``race``: each request's race factors and its waves' maxes
-        info = RACE_INFO + WAVES if self.race else 0
-        return self.requests * (self.rw + WAVES * self.rec + 1 + info) + self.num_tokens
+        info = RACE_INFO_WORDS + WAVES if self.race else 0
+        return (
+            self.requests * (self.rw + WAVES * self.best_words + 1 + info)
+            + self.num_tokens
+        )
 
     @property
     def a_base(self) -> int:
@@ -431,7 +445,7 @@ class DraftHeadBuild:
 
     @property
     def a_prev(self) -> int:
-        return self.a_red + self.requests * WAVES * self.rec
+        return self.a_red + self.requests * WAVES * self.best_words
 
     @property
     def a_ids(self) -> int:
@@ -447,7 +461,7 @@ class DraftHeadBuild:
     def a_tmax(self) -> int:
         """``race``: each request's waves' max ``l`` (``race_position``); the
         rank reduce's waves' maxes."""
-        return self.a_info + self.requests * RACE_INFO
+        return self.a_info + self.requests * RACE_INFO_WORDS
 
     @property
     def a_stage(self) -> int:
@@ -800,9 +814,7 @@ def race_noise(counter, seed):
     ``noise_offset + row V + id``): E = ``exp_var(word, bits=32)`` of the
     first word of Philox4x32-10 at the counter's two words under the
     sign-extended ``seed`` (``race_sample._race_noise``, bit for bit)."""
-    lo, hi = i64_words(counter)
-    word, _ = philox4x32(lo, hi, seed, seed >> 31)
-    return fx.Float32(-hw_log2(exp_var(word, bits=32)))
+    return fx.Float32(-hw_log2(exp_var(philox_word(seed, counter), bits=32)))
 
 
 def race_rel(d, info):
@@ -839,14 +851,6 @@ def cand_xshfl(r, off):
     return [xshfl(v, off) for v in r]
 
 
-def f32_bits(v):
-    return fx.Float32(v).bitcast(fx.Int32)
-
-
-def bits_f32(w):
-    return fx.Int32(w).bitcast(fx.Float32)
-
-
 def lds_cand(c, at):
     """A candidate and its sum exp from LDS words ``at`` .. + 3 (key, id,
     ``l``, sum exp: ``lds_cand_put``)."""
@@ -865,11 +869,11 @@ def lds_cand_put(c, at, cand, z):
 
 
 def red_wave_cands(c, at):
-    """The waves' candidates and sums at LDS ``at`` + w ``REC``, reduced in
-    wave order."""
+    """The waves' candidates and sums at LDS ``at`` + w
+    ``RACE_CANDIDATE_WORDS``, reduced in wave order."""
     cand, z = lds_cand(c, at)
     for w in range_constexpr(1, WAVES):
-        other, zw = lds_cand(c, at + REC * w)
+        other, zw = lds_cand(c, at + RACE_CANDIDATE_WORDS * w)
         cand = take_race(cand, other)
         z = z + zw
     return cand, z
@@ -885,11 +889,15 @@ def lds_max(c, at):
 
 def rec_put(c, pair, rest, at, cand, m, z):
     """A record into slot ``at`` of a (key, id) region ``pair`` and its rest's
-    ``rest`` (``peer_layout.HEAD_RACE_REST`` pairs a slot): (key, id), then
-    (max ``l``, ``l`` at the id), (sum exp, 0)."""
-    c["mailbox"].put_words(pair, at * 2, [f32_bits(cand[2]), cand[1]])
-    c["mailbox"].put_words(rest, at * HEAD_RACE_REST, [f32_bits(m), f32_bits(cand[3])])
-    c["mailbox"].put_words(rest, at * HEAD_RACE_REST + 2, [f32_bits(z), fx.Int32(0)])
+    ``rest`` (``peer_layout.RACE_REST_PAIRS_PER_RECORD`` pairs a slot): (key,
+    id), then (max ``l``, ``l`` at the id), (sum exp, 0)."""
+    key, m, logit, z = (
+        fx.Float32(v).bitcast(fx.Int32) for v in (cand[2], m, cand[3], z)
+    )
+    rest_at = at * RACE_REST_PAIRS_PER_RECORD
+    c["mailbox"].put_words(pair, at * 2, [key, cand[1]])
+    c["mailbox"].put_words(rest, rest_at, [m, logit])
+    c["mailbox"].put_words(rest, rest_at + 2, [z, fx.Int32(0)])
 
 
 def rec_specs(pair, rest, at, live=None):
@@ -897,8 +905,8 @@ def rec_specs(pair, rest, at, live=None):
     tail = () if live is None else (live,)
     return [
         (pair, at * 2, 2) + tail,
-        (rest, at * HEAD_RACE_REST, 2) + tail,
-        (rest, at * HEAD_RACE_REST + 2, 2) + tail,
+        (rest, at * RACE_REST_PAIRS_PER_RECORD, 2) + tail,
+        (rest, at * RACE_REST_PAIRS_PER_RECORD + 2, 2) + tail,
     ]
 
 
@@ -906,7 +914,8 @@ def rec_of(got):
     """(key, id, max ``l``, ``l`` at the id, sum exp) of ``rec_specs``'
     polled words."""
     (k, i), (m, l), (z, _) = got[0], got[1], got[2]
-    return bits_f32(k), fx.Int32(i), bits_f32(m), bits_f32(l), bits_f32(z)
+    k, m, l, z = (fx.Int32(w).bitcast(fx.Float32) for w in (k, m, l, z))
+    return k, fx.Int32(i), m, l, z
 
 
 @traced
@@ -919,18 +928,18 @@ def race_info(c):
         a = c["args"]
         t = fx.Float32(bo.buffer_load(rsrc(a["temps"]), tid, vec_width=1, dtype=T.f32))
         greedy = t <= fx.Float32(p.greedy_eps)
-        at = p.a_info + tid * RACE_INFO
+        at = p.a_info + tid * RACE_INFO_WORDS
         fx.ptr_store(fx.Float32(1.0) / t, c["ldsf"] + at)
         fx.ptr_store(t, c["ldsf"] + (at + 1))
-        fx.ptr_store(ld_i32(a["qbase"], tid), c["lds"] + (at + 2))
-        fx.ptr_store(ld_i32(a["race_base"], tid), c["lds"] + (at + 3))
+        fx.ptr_store(ld_i32(a["q_row_base"], tid), c["lds"] + (at + 2))
+        fx.ptr_store(ld_i32(a["race_row_base"], tid), c["lds"] + (at + 3))
         fx.ptr_store(greedy.select(fx.Int32(1), fx.Int32(0)), c["lds"] + (at + 4))
 
 
 def info_of(c, b):
     """Request b's race factors (``race_info``): (1 / T, T, first q row, first
     race row, greedy)."""
-    at = c["key"].a_info + b * RACE_INFO
+    at = c["key"].a_info + b * RACE_INFO_WORDS
     return (
         fx.ptr_load(c["ldsf"] + at),
         fx.ptr_load(c["ldsf"] + (at + 1)),
@@ -984,7 +993,7 @@ def race_position(c, j):
     m = lds_max(c, p.a_tmax + b * WAVES)
     # each id keyed on the task's max: (l - m) / T - log E (``race_sample``)
     row_v = fx.Int64(b) * fx.Int64(p.vocab_shard_size * p.tp)
-    counter0 = fx.Int64(j) * c["nstride"] + row_v
+    counter0 = fx.Int64(j) * c["position_stride"] + row_v
     best, z = None, fx.Float32(0.0)
     for e in range_constexpr(4):
         rel = race_rel(ls[e] - m, info)
@@ -1004,7 +1013,9 @@ def race_position(c, j):
         best = take_race(best, cand_xshfl(best, off))
         z = z + xshfl(z, off)
     if lane < p.requests:
-        lds_cand_put(c, p.a_red + (lane * WAVES + c["wave"]) * REC, best, z)
+        lds_cand_put(
+            c, p.a_red + (lane * WAVES + c["wave"]) * RACE_CANDIDATE_WORDS, best, z
+        )
     if const_expr(p.confidence):
         # as ``position``: task 0's ``embeds`` stores drained before its pushes
         rocdl.s_waitcnt(vmcnt=0)
@@ -1027,7 +1038,7 @@ def race_task_push(c, j, m):
     enter_stage("dh.task_push")
     p, tid = c["key"], c["tid"]
     if tid < p.requests:
-        cand, z = red_wave_cands(c, p.a_red + tid * WAVES * REC)
+        cand, z = red_wave_cands(c, p.a_red + tid * WAVES * RACE_CANDIDATE_WORDS)
         at = (tid * p.positions + j) * p.tasks + c["t"]
         rec_put(c, c["mtop"], c["mtopr"], at, cand, m, z)
 
@@ -1070,7 +1081,7 @@ def race_rank_reduce(c, j):
             cand = take_race(cand, cand_xshfl(cand, off))
             z = z + xshfl(z, off)
         if c["lane"] == 0:
-            lds_cand_put(c, p.a_red + c["wave"] * REC, cand, z)
+            lds_cand_put(c, p.a_red + c["wave"] * RACE_CANDIDATE_WORDS, cand, z)
         gpu.barrier()
         if tid == 0:
             cand, z = red_wave_cands(c, p.a_red)
@@ -1094,8 +1105,8 @@ def race_pick(c, j):
     got = c["mailbox"].poll(
         rec_specs(c["mrank"], c["mrankr"], (i % tp) * p.num_tokens + row)[:2]
     )
-    key, ii = bits_f32(got[0][0]), fx.Int32(got[0][1])
-    rank_max = bits_f32(got[1][0])
+    key, ii = fx.Int32(got[0][0]).bitcast(fx.Float32), fx.Int32(got[0][1])
+    rank_max = fx.Int32(got[1][0]).bitcast(fx.Float32)
     row_max = rank_max
     for k in range_constexpr(tp.bit_length() - 1):
         row_max = fx.max(row_max, xshfl(row_max, 1 << k))
@@ -1108,7 +1119,7 @@ def race_pick(c, j):
 
 
 @traced
-def race_rows(c):
+def race_reduce_rows(c):
     """``race``, past the last position: CTA r < rows its row r from every
     rank's record (MRANK / MRANKR): the winner (as ``race_pick``), ``l`` at
     it, the row's max M and ``log Z`` (``race_publish``). Off the positions'
@@ -1154,11 +1165,11 @@ def race_publish(c, j, cand, row_max, z, info):
         q_row = qb + j
         rel = race_rel(cand[3] - row_max, info) - log_z
         q_x = greedy.select(fx.Float32(1.0), hw_exp2(rel * fx.Float32(LOG2E)))
-        qs = q_row * c["qstride"]
-        bo.buffer_store(cand[1], rsrc(a["qids"]), qs)
-        bo.buffer_store(q_x, rsrc(a["qprobs"]), qs)
+        qs = q_row * c["stride_q"]
+        bo.buffer_store(cand[1], rsrc(a["q_ids"]), qs)
+        bo.buffer_store(q_x, rsrc(a["q_probs"]), qs)
         meta = fx.Vector.from_elements([fx.Int32(1), fx.Int32(0)], fx.Int32)
-        bo.buffer_store(meta, rsrc(a["qmeta"]), q_row * 2)
+        bo.buffer_store(meta, rsrc(a["q_meta"]), q_row * 2)
     if rb >= fx.Int32(0):
         stats = fx.Vector.from_elements(
             [fx.Float32(row_max), fx.Float32(log_z)], fx.Float32
@@ -1234,7 +1245,77 @@ def confidence(c):
         confidence_row(c, c["t"])
 
 
-@builds(DraftHeadBuild, ABI)
+def head_body(key, smem_type, peer, attn_ranks, points, a):
+    """``key``'s kernel over its arguments ``a`` (``abi_for(key)``'s, by
+    name), its LDS ``smem_type`` and its peer layout ``peer``."""
+    tid = fx.thread_idx.x
+    smem = fx.SharedAllocator().allocate(smem_type).peek()
+    lds, tls = smem.words.ptr, smem.tls.ptr
+    sym = a["sym"]
+    bases, rank, _ = group_view(a["peers"], sym, a["rank"], attn_ranks)
+    c = {
+        "key": key,
+        "tid": tid,
+        "lane": tid % 64,
+        "wave": tid // 64,
+        # this rank's vocab shard's first id (the runner's ``_head_refusal``)
+        "t": fx.block_idx.x,
+        "first": rank * key.vocab_shard_size,
+        "rank": rank,
+        "lds": lds,
+        "ldsf": fx.recast_iter(fx.Float32, lds),
+        "args": a,
+        "r_w": rsrc(a["w"], key.vocab_shard_size * key.hidden * 2),
+        "r_w2": rsrc(a["w2"]),
+        "mailbox": Mailbox(HEAD_TAG, epoch=step_epoch(sym)),
+        "mtop": preg(sym, peer, "mtop"),
+        "mrank": preg(sym, peer, "mrank"),
+        "mrank_fan": [preg(base, peer, "mrank") for base in bases],
+        "hxr": preg(sym, peer, "hxr"),
+    }
+    if const_expr(key.gather_cols):
+        c["cg"] = preg(sym, peer, "cg")
+        c["cg_fan"] = [preg(base, peer, "cg") for base in bases]
+    if const_expr(key.race):
+        c["mtopr"] = preg(sym, peer, "mtopr")
+        c["mrankr"] = preg(sym, peer, "mrankr")
+        c["mrankr_fan"] = [preg(base, peer, "mrankr") for base in bases]
+        c["seed"] = uniform(ld_i32(a["seed"], 0))
+        c["r_logits"] = rsrc(a["race_logits"])
+        c["position_stride"] = fx.Int64(a["position_stride"])
+        c["stride_q"] = fx.Int32(a["stride_q"])
+    c["stamp"] = lambda k: stamp(key.timeline, tls, tid, k)
+    stamp_begin(key.timeline, tls, tid, points)
+    if const_expr(key.from_state):
+        tail(c)
+    c["stamp"](1)
+    enter_stage("dh.dot")
+    dots(c, base_put)
+    c["stamp"](2)
+    if const_expr(key.w2_lds):
+        gpu.barrier()  # every wave past x
+        w2_tile(c)
+    anchors(c)
+    if const_expr(key.race):
+        race_info(c)
+    gpu.barrier()
+    c["stamp"](3)
+    positions(c)
+    ids_out(c)
+    if const_expr(key.race):
+        race_reduce_rows(c)
+    if const_expr(key.confidence):
+        confidence(c)
+    stamp_flush(key.timeline, tls, a["tl"], tid, fx.block_idx.x, points)
+
+
+def abi_for(key: DraftHeadBuild) -> KernelAbi:
+    """The arguments ``key``'s launcher takes: the plain head's, a race
+    build's past them (``kernels.abi`` reads it)."""
+    return RACE_ABI if key.race else ABI
+
+
+@builds(DraftHeadBuild, AbiOfKey(abi_for))
 def build_draft_head(key: DraftHeadBuild):
     assert key.refusal() is None, key.refusal()
     keyed = key_tuple(key, SOURCES)
@@ -1266,93 +1347,39 @@ def build_draft_head(key: DraftHeadBuild):
         tl=int(key.timeline),
         **marks,
     )
+    if key.race:
+        return build_race_head(key, name, keyed, Smem, peer, attn_ranks, points)
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def draft_head(
         x: Int64, w: Int64, w1: Int64, w2: Int64, anchor: Int64, ids: Int64,
         embeds: Int64, res: Int64, sub: Int64, post: Int64, comb: Int64,
         pre: Int64, norm_w: Int64, hidden: Int64, cw: Int64, conf: Int64,
-        temps: Int64, seed: Int64, qbase: Int64, qids: Int64, qprobs: Int64,
-        qmeta: Int64, race_base: Int64, row_stats: Int64, race_logits: Int64,
-        nstride: Int64, qstride: Int32, sym: Int64, peers: Int64, rank: Int32,
-        tl: Int64,
+        sym: Int64, peers: Int64, rank: Int32, tl: Int64,
     ):  # fmt: skip
-        tid = fx.thread_idx.x
-        smem = fx.SharedAllocator().allocate(Smem).peek()
-        lds, tls = smem.words.ptr, smem.tls.ptr
-        bases, rank, _ = group_view(peers, sym, rank, attn_ranks)
-        c = {
-            "key": key,
-            "tid": tid,
-            "lane": tid % 64,
-            "wave": tid // 64,
-            # this rank's vocab shard's first id (the runner's ``_head_refusal``)
-            "t": fx.block_idx.x,
-            "first": rank * key.vocab_shard_size,
+        args = {
+            "x": x,
+            "w": w,
+            "w1": w1,
+            "w2": w2,
+            "anchor": anchor,
+            "ids": ids,
+            "embeds": embeds,
+            "res": res,
+            "sub": sub,
+            "post": post,
+            "comb": comb,
+            "pre": pre,
+            "norm_w": norm_w,
+            "hidden": hidden,
+            "cw": cw,
+            "conf": conf,
+            "sym": sym,
+            "peers": peers,
             "rank": rank,
-            "lds": lds,
-            "ldsf": fx.recast_iter(fx.Float32, lds),
-            "args": {
-                "x": x,
-                "w": w,
-                "w1": w1,
-                "anchor": anchor,
-                "ids": ids,
-                "embeds": embeds,
-                "res": res,
-                "sub": sub,
-                "post": post,
-                "comb": comb,
-                "pre": pre,
-                "norm_w": norm_w,
-                "hidden": hidden,
-                "cw": cw,
-                "conf": conf,
-            },
-            "r_w": rsrc(w, key.vocab_shard_size * key.hidden * 2),
-            "r_w2": rsrc(w2),
-            "mailbox": Mailbox(HEAD_TAG, epoch=step_epoch(sym)),
-            "mtop": preg(sym, peer, "mtop"),
-            "mrank": preg(sym, peer, "mrank"),
-            "mrank_fan": [preg(base, peer, "mrank") for base in bases],
-            "hxr": preg(sym, peer, "hxr"),
+            "tl": tl,
         }
-        if const_expr(key.gather_cols):
-            c["cg"] = preg(sym, peer, "cg")
-            c["cg_fan"] = [preg(base, peer, "cg") for base in bases]
-        if const_expr(key.race):
-            c["args"].update(temps=temps, qbase=qbase, qids=qids, qprobs=qprobs)
-            c["args"].update(qmeta=qmeta, race_base=race_base, row_stats=row_stats)
-            c["mtopr"] = preg(sym, peer, "mtopr")
-            c["mrankr"] = preg(sym, peer, "mrankr")
-            c["mrankr_fan"] = [preg(base, peer, "mrankr") for base in bases]
-            c["seed"] = uniform(ld_i32(seed, 0))
-            c["r_logits"] = rsrc(race_logits)
-            c["nstride"] = fx.Int64(nstride)
-            c["qstride"] = fx.Int32(qstride)
-        c["stamp"] = lambda k: stamp(key.timeline, tls, tid, k)
-        stamp_begin(key.timeline, tls, tid, points)
-        if const_expr(key.from_state):
-            tail(c)
-        c["stamp"](1)
-        enter_stage("dh.dot")
-        dots(c, base_put)
-        c["stamp"](2)
-        if const_expr(key.w2_lds):
-            gpu.barrier()  # every wave past x
-            w2_tile(c)
-        anchors(c)
-        if const_expr(key.race):
-            race_info(c)
-        gpu.barrier()
-        c["stamp"](3)
-        positions(c)
-        ids_out(c)
-        if const_expr(key.race):
-            race_rows(c)
-        if const_expr(key.confidence):
-            confidence(c)
-        stamp_flush(key.timeline, tls, tl, tid, fx.block_idx.x, points)
+        head_body(key, Smem, peer, attn_ranks, points, args)
         _ = keyed
 
     @launcher(name)
@@ -1360,18 +1387,162 @@ def build_draft_head(key: DraftHeadBuild):
         x: Int64, w: Int64, w1: Int64, w2: Int64, anchor: Int64, ids: Int64,
         embeds: Int64, res: Int64, sub: Int64, post: Int64, comb: Int64,
         pre: Int64, norm_w: Int64, hidden: Int64, cw: Int64, conf: Int64,
-        temps: Int64, seed: Int64, qbase: Int64, qids: Int64, qprobs: Int64,
-        qmeta: Int64, race_base: Int64, row_stats: Int64, race_logits: Int64,
-        nstride: Int64, qstride: Int32, sym: Int64, peers: Int64, rank: Int32,
-        tl: Int64,
+        sym: Int64, peers: Int64, rank: Int32, tl: Int64,
         stream: fx.Stream = _CURRENT_STREAM,
     ):  # fmt: skip
         _ = keyed
         draft_head(
             x, w, w1, w2, anchor, ids, embeds, res, sub, post, comb, pre, norm_w,
-            hidden, cw, conf, temps, seed, qbase, qids, qprobs, qmeta, race_base,
-            row_stats, race_logits, nstride, qstride, sym, peers, rank, tl,
+            hidden, cw, conf, sym, peers, rank, tl,
         ).launch(grid=(key.tasks,), block=(THREADS,), stream=stream)  # fmt: skip
 
     ABI.check(draft_head, launch)
+    return launch
+
+
+def build_race_head(key, name, keyed, smem_type, peer, attn_ranks, points):
+    """A ``race`` build's launcher (``build_draft_head``): the plain head's
+    arguments, then ``RACE_ARGS`` (``RACE_ABI``)."""
+
+    @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
+    def race_head(
+        x: Int64,
+        w: Int64,
+        w1: Int64,
+        w2: Int64,
+        anchor: Int64,
+        ids: Int64,
+        embeds: Int64,
+        res: Int64,
+        sub: Int64,
+        post: Int64,
+        comb: Int64,
+        pre: Int64,
+        norm_w: Int64,
+        hidden: Int64,
+        cw: Int64,
+        conf: Int64,
+        sym: Int64,
+        peers: Int64,
+        rank: Int32,
+        tl: Int64,
+        temps: Int64,
+        seed: Int64,
+        q_row_base: Int64,
+        q_ids: Int64,
+        q_probs: Int64,
+        q_meta: Int64,
+        race_row_base: Int64,
+        row_stats: Int64,
+        race_logits: Int64,
+        position_stride: Int64,
+        stride_q: Int32,
+    ):
+        args = {
+            "x": x,
+            "w": w,
+            "w1": w1,
+            "w2": w2,
+            "anchor": anchor,
+            "ids": ids,
+            "embeds": embeds,
+            "res": res,
+            "sub": sub,
+            "post": post,
+            "comb": comb,
+            "pre": pre,
+            "norm_w": norm_w,
+            "hidden": hidden,
+            "cw": cw,
+            "conf": conf,
+            "sym": sym,
+            "peers": peers,
+            "rank": rank,
+            "tl": tl,
+            "temps": temps,
+            "seed": seed,
+            "q_row_base": q_row_base,
+            "q_ids": q_ids,
+            "q_probs": q_probs,
+            "q_meta": q_meta,
+            "race_row_base": race_row_base,
+            "row_stats": row_stats,
+            "race_logits": race_logits,
+            "position_stride": position_stride,
+            "stride_q": stride_q,
+        }
+        head_body(key, smem_type, peer, attn_ranks, points, args)
+        _ = keyed
+
+    @launcher(name)
+    def launch(
+        x: Int64,
+        w: Int64,
+        w1: Int64,
+        w2: Int64,
+        anchor: Int64,
+        ids: Int64,
+        embeds: Int64,
+        res: Int64,
+        sub: Int64,
+        post: Int64,
+        comb: Int64,
+        pre: Int64,
+        norm_w: Int64,
+        hidden: Int64,
+        cw: Int64,
+        conf: Int64,
+        sym: Int64,
+        peers: Int64,
+        rank: Int32,
+        tl: Int64,
+        temps: Int64,
+        seed: Int64,
+        q_row_base: Int64,
+        q_ids: Int64,
+        q_probs: Int64,
+        q_meta: Int64,
+        race_row_base: Int64,
+        row_stats: Int64,
+        race_logits: Int64,
+        position_stride: Int64,
+        stride_q: Int32,
+        stream: fx.Stream = _CURRENT_STREAM,
+    ):
+        _ = keyed
+        race_head(
+            x,
+            w,
+            w1,
+            w2,
+            anchor,
+            ids,
+            embeds,
+            res,
+            sub,
+            post,
+            comb,
+            pre,
+            norm_w,
+            hidden,
+            cw,
+            conf,
+            sym,
+            peers,
+            rank,
+            tl,
+            temps,
+            seed,
+            q_row_base,
+            q_ids,
+            q_probs,
+            q_meta,
+            race_row_base,
+            row_stats,
+            race_logits,
+            position_stride,
+            stride_q,
+        ).launch(grid=(key.tasks,), block=(THREADS,), stream=stream)
+
+    RACE_ABI.check(race_head, launch)
     return launch

@@ -283,11 +283,14 @@ class MonoDraftModel(nn.Module):
         # the target's mono context write (``MonoDecodeModel.write_context``),
         # set at install; None: the draft's own
         self.context_writer = None
-        # debug (``ATOM_SPEC_LOSSLESS_RACE_CHECK``): every fused race head
-        # checked against race_sample's race of its s (``_check_race``)
-        self._race_check = envs.ATOM_SPEC_LOSSLESS_RACE_CHECK
-        self._race_check_bufs = None
-        self._race_checked = 0
+        # debug (``ATOM_MONO_CHECK``): each eager fused race head against
+        # race_sample's race of the logits it stored (``check.check_race_head``)
+        self._check_race = None
+        if envs.ATOM_MONO_CHECK:
+            # imported to check alone: it loads the original modules' kernels
+            from atom.models.deepseek_v41.mono import check
+
+            self._check_race = check.check_race_head
 
     @property
     def _orig_mod(self) -> nn.Module:
@@ -358,66 +361,18 @@ class MonoDraftModel(nn.Module):
             )
             if got is not None:
                 ids, embeds, hidden, conf = got
-                if samples and self._race_check is not None:
-                    self._check_race(ids, anchor_ids, sampling)
+                if (
+                    samples
+                    and self._check_race is not None
+                    # eager only: nothing of the check recorded into a graph
+                    and not torch.cuda.is_current_stream_capturing()
+                ):
+                    self._check_race(self.model, ids, anchor_ids, sampling)
                 if conf is None:
                     conf = self.model.mtp[-1].confidence_head(hidden, embeds)
                 return ids, conf
             out = runner.normed_rows(out, anchor_ids.numel())
         return self.model.head_and_sample(out, anchor_ids, num_draft, greedy=greedy)
-
-    def _check_race(self, ids, anchor_ids, sampling) -> None:
-        """``ATOM_SPEC_LOSSLESS_RACE_CHECK``: race_sample's race of the logits
-        the fused head stored at its race rows
-        (``race_sample.race_check_block``), its ids, ``(M, log Z)`` and q(x)
-        tallied against the head's there; the tallies logged every that many
-        blocks. Eager only: a block run inside a recording is not checked
-        (no buffers, launches or collective recorded into the graph)."""
-        if torch.cuda.is_current_stream_capturing():
-            return
-        from aiter.dist.parallel_state import get_tp_group
-
-        from atom.model_ops.spec_sampling.draft.race_sample import (
-            race_check_block,
-            race_check_buffers,
-        )
-
-        markov = self.model.mtp[-1].markov_head
-        race, (bs, width) = sampling.race, ids.shape
-        if self._race_check_bufs is None:
-            self._race_check_bufs = race_check_buffers(
-                race, sampling.q_store, self._max_requests, width
-            )
-        shard = self.model.lossless_sample_shard()
-        vocab = markov.markov_w2.weight.shape[0]
-        race_check_block(
-            ids,
-            anchor_ids,
-            markov.markov_w1.weight,
-            markov.markov_w2.weight,
-            sampling.q_store,
-            sampling.q_row_base[:bs],
-            sampling.temperatures[:bs],
-            sampling.seed,
-            sampling.q_row_base.shape[0] * vocab,
-            race,
-            self._race_check_bufs,
-            0 if shard is None else shard.vocab_start_idx,
-            get_tp_group(),
-        )
-        self._race_checked += 1
-        if self._race_checked % self._race_check == 0:
-            miss, n, dmax, dlogz, dq = self._race_check_bufs.stats.tolist()
-            logger.info(
-                "race head check: %d / %d ids differ, max |M diff| %.3g, "
-                "max |log Z diff| %.3g, max |q(x) diff| %.3g (%d blocks)",
-                int(miss),
-                int(n),
-                dmax,
-                dlogz,
-                dq,
-                self._race_checked,
-            )
 
     def __getattr__(self, name: str):
         try:

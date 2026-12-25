@@ -115,7 +115,7 @@ def test_only_a_race_head_layout_holds_the_race_records(pl):
     for tp, ep, moe_tp in DEPLOYMENTS:
         for rows in ROWS:
             plain = pl.PeerKey.of(rows, tp, ep, moe_tp)
-            race = pl.PeerKey.of(rows, tp, ep, moe_tp, race_head=True)
+            race = pl.PeerKey.of(rows, tp, ep, moe_tp, has_race_head=True)
             lp, lr = pl.peer_layout(plain), pl.peer_layout(race)
             for name in race_regions:
                 assert lp.bytes(name) == 0, (plain, name)
@@ -123,11 +123,15 @@ def test_only_a_race_head_layout_holds_the_race_records(pl):
             for name, (off, nbytes) in lp.items():
                 if name not in race_regions and nbytes:
                     assert lr[name] == (off, nbytes), (race, name)
+            # the race records are the top-k's, written by the same ranks
+            writers = {name: w for _, name, _, w in pl._regions(race)}
+            assert writers["mtopr"] == writers["mtop"], race
+            assert writers["mrankr"] == writers["mrank"], race
     # TP8, 6 rows: MTOP / MRANK at 2 pairs (8 B each) a slot, the race rest 4
-    pk = pl.PeerKey.of(6, 8, 1, 1, race_head=True)
+    pk = pl.PeerKey.of(6, 8, 1, 1, has_race_head=True)
     layout = pl.peer_layout(pk)
     assert layout.bytes("mrank") == 8 * 6 * 2 * 8
-    assert layout.bytes("mrankr") == 8 * 6 * pl.HEAD_RACE_REST * 8
+    assert layout.bytes("mrankr") == 8 * 6 * pl.RACE_REST_PAIRS_PER_RECORD * 8
     assert layout.bytes("mtopr") == 2 * layout.bytes("mtop")
 
 

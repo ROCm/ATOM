@@ -32,8 +32,9 @@ TAP_PLANES = 3
 SLICE_PART = 4 * (4 + 2) + 1  # ``attn_pre.PART``: the mixes, then the squares
 # pairs a race build's record takes past its (key, id) pair in MTOP / MRANK
 # (a race draft head's: the max l, l at the id, the sum exp, a pad), in
-# MTOPR / MRANKR, which only a race plan's layout holds (``PeerKey.race_head``)
-HEAD_RACE_REST = 4
+# MTOPR / MRANKR, which only a race plan's layout holds
+# (``PeerKey.has_race_head``)
+RACE_REST_PAIRS_PER_RECORD = 4
 
 
 def tapg_pair(plane, tokens: int, t, col):
@@ -55,9 +56,10 @@ class PeerGroup(Enum):
     zeroes them whole only where the epoch wraps.
     STEP: every step's, the epoch word first (``EPOCH_AT``); MOE: the mono MoE's (none under ``experts_mega``);
     SHARD: a column-sharded seam's and residual's; TOK_PAR: token-parallel
-    K1's; RACE: the draft head's race records' rest (``PeerKey.race_head``);
-    PLAIN: plain words, never zeroed (past every tagged region, so no
-    step's zeroed range reaches them, and no tagged pair lies in them)."""
+    K1's; RACE: the draft head's race records' rest
+    (``PeerKey.has_race_head``); PLAIN: plain words, never zeroed (past every
+    tagged region, so no step's zeroed range reaches them, and no tagged
+    pair lies in them)."""
 
     STEP = 0
     MOE = 1
@@ -90,16 +92,21 @@ class PeerKey:
     # the draft head's race records' rest (MTOPR / MRANKR): only in the layout
     # of a plan holding the draft head's race builds, past every
     # other tagged region, so every other launch's layout is this one's prefix
-    race_head: bool = False
+    has_race_head: bool = False
 
     @classmethod
     def of(
-        cls, rows: int, tp: int, ep: int = 1, moe_tp: int = 1, race_head: bool = False
+        cls,
+        rows: int,
+        tp: int,
+        ep: int = 1,
+        moe_tp: int = 1,
+        has_race_head: bool = False,
     ) -> "PeerKey":
         """At attention TP ``tp``, expert parallel ``ep`` and DP attention's
-        MoE TP ``moe_tp`` (``StepPlan.moe_dims``); ``race_head``: with the
+        MoE TP ``moe_tp`` (``StepPlan.moe_dims``); ``has_race_head``: with the
         race records' rest."""
-        return cls(rows, Dims(tp), Dims(tp * moe_tp, ep, moe_tp > 1), race_head)
+        return cls(rows, Dims(tp), Dims(tp * moe_tp, ep, moe_tp > 1), has_race_head)
 
     @property
     def dp_attention(self) -> bool:
@@ -131,7 +138,7 @@ def _regions(pk: PeerKey) -> list[tuple[PeerGroup, str, int, WriterGroup]]:
     row = tokens * HIDDEN // 2
     slices = HIDDEN // SLICE_COLS
     split = ip.split_tp(a.tp)
-    race = pk.race_head and not dpa
+    race = pk.has_race_head and not dpa
     G, W = PeerGroup, WriterGroup
 
     def only(served: bool, pairs: int) -> int:
@@ -149,8 +156,8 @@ def _regions(pk: PeerKey) -> list[tuple[PeerGroup, str, int, WriterGroup]]:
         # a split row's answers in its ``plain_layout`` IXSEL, [token]
         # [source rank] (``index_score.stage_imerge``)
         (G.STEP, "ixrdy", only(split, tokens * a.tp), W.ATTN),
-        # the draft head's (key, id) bests (``draft_head``): its tasks' on this
-        # rank [row][task], every rank's [source rank][row]
+        # the draft head's (key, id) bests (``draft_head``): its tasks' on
+        # this rank [row][task], every rank's [source rank][row]
         (G.STEP, "mtop", tokens * BLOCKS * 2, W.SELF),
         (G.STEP, "mrank", a.tp * tokens * 2, W.ATTN),
         # the draft head's rows of x landed (``draft_head.tail_row``), a flag
@@ -193,12 +200,22 @@ def _regions(pk: PeerKey) -> list[tuple[PeerGroup, str, int, WriterGroup]]:
         (G.TOK_PAR, "nbg", only(not dpa, row), W.ATTN),
         (G.TOK_PAR, "iwg", only(not dpa, tokens * ip.HEADS), W.ATTN),
         # a race build's records past their (key, id) pair in MTOP / MRANK
-        # (``HEAD_RACE_REST`` pairs a slot, the same [row][task] / [source
-        # rank][row]): only a race plan's (``PeerKey.race_head``), never under
-        # DP attention (X8D, plain words, lies past them), past every other
-        # tagged region, so no other launch's offsets move
-        (G.RACE, "mtopr", only(race, tokens * BLOCKS * HEAD_RACE_REST), W.SELF),
-        (G.RACE, "mrankr", only(race, a.tp * tokens * HEAD_RACE_REST), W.ATTN),
+        # (``RACE_REST_PAIRS_PER_RECORD`` pairs a slot, the same [row][task] /
+        # [source rank][row]): only a race plan's (``PeerKey.has_race_head``),
+        # never under DP attention (X8D, plain words, lies past them), past
+        # every other tagged region, so no other launch's offsets move
+        (
+            G.RACE,
+            "mtopr",
+            only(race, tokens * BLOCKS * RACE_REST_PAIRS_PER_RECORD),
+            W.SELF,
+        ),
+        (
+            G.RACE,
+            "mrankr",
+            only(race, a.tp * tokens * RACE_REST_PAIRS_PER_RECORD),
+            W.ATTN,
+        ),
         # DP attention (``moe.x8_dispatch``): every rank's MoE rows as MXFP8,
         # put by their owner as plain words (X8_WORDS, then the codes), two
         # copies by the layer's parity, each read past its row's X8R flag
