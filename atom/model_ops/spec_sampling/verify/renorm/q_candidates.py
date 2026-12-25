@@ -13,18 +13,15 @@ import functools
 from typing import NamedTuple
 
 import flydsl.expr as fx
-from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Float32, Int32, Int64
 
-from atom.model_ops.spec_sampling.hand_off import HandOffAccess
 from atom.model_ops.spec_sampling.sparse_q_store import (
     q_or_zero_if_invalid,
     q_words,
 )
 from atom.model_ops.spec_sampling.verify.layout import (
     THREADS,
-    LogitFormat,
     at_group,
     cta_waves,
     group_tile,
@@ -33,12 +30,12 @@ from atom.model_ops.spec_sampling.verify.layout import (
     tile_reduce_lanes,
 )
 from atom.model_ops.spec_sampling.verify.logits import (
-    logit_offset,
-    logit_type,
     max_key,
+    q_candidate_logit_where,
     tile_of_id,
 )
 from atom.model_ops.spec_sampling.verify.pending_floor_queue import store_pending
+from atom.mono.device.hand_off import HandOffAccess
 from atom.mono.device.ops import (
     bound,
     close_dma_group,
@@ -54,34 +51,6 @@ from atom.mono.device.ops import (
     wave_offsets,
     wave_sum,
 )
-from atom.mono.device.pointers import g_ld
-
-
-def _logit_where(token_logits, token_id, in_count, geometry, fmt: LogitFormat):
-    """``token_id``'s logit of ``fmt`` as f32 where ``in_count``,
-    ``token_logits`` its token's ``(first logit's address, vocab shard
-    stride)``; elsewhere 0. One shard: through the token's resource, an off
-    lane's index past it (no access). More: at the lane's own address
-    (`logits.logit_offset`), as a token's shards may lie further apart than
-    a resource reaches; an off lane reads the token's first logit. The
-    renorm's `_uniform_logit_where` is its read of one uniform id, masked by
-    a resource of no extent instead."""
-    base, vocab_shard_stride = token_logits
-    if const_expr(geometry.num_vocab_shards > 1):
-        offset = logit_offset(token_id, geometry, vocab_shard_stride)
-        at = in_count.select(offset, Int64(0))
-        logit = Float32(g_ld(base + at * fmt.bytes, logit_type(fmt), fmt.bytes))
-        return in_count.select(logit, Float32(0.0))
-    extent = geometry.vocab_size
-    logits = rsrc(base, extent * fmt.bytes)
-    return Float32(
-        bo.buffer_load(
-            logits,
-            in_count.select(token_id, extent),
-            vec_width=1,
-            dtype=logit_type(fmt),
-        )
-    )
 
 
 def _thread_share_location(q_row, first, num_q_candidates: int):
@@ -183,10 +152,10 @@ def _copy_thread_share_words(
     ptr, at, park, tid, q_entries_per_thread: int, num_q_candidates: int
 ):
     """`_load_thread_share_words`' words copied into the LDS array ``park``
-    instead, a word a lane a copy (`ops.lds_dma`), entry ``e`` of every
-    thread one run of lanes (`parked_q_candidate_words`' layout): no register
-    holds them. The copies closed as a group (`ops.close_dma_group`), so a
-    wait for any load this wave issues past them covers them too."""
+    instead, a word a lane a copy (`ops.lds_dma`), entry ``e`` of
+    every thread one run of lanes (`parked_q_candidate_words`' layout): no
+    register holds them. The copies closed as a group (`ops.close_dma_group`),
+    so a wait for any load this wave issues past them covers them too."""
     wave_size = wave_of(None)
     wave = uniform_below(tid // wave_size, cta_waves(wave_size))
     if const_expr(q_ragged(num_q_candidates)):
@@ -234,24 +203,41 @@ def issue_q_candidate_loads(q, span, ctx, probs_park=None) -> QCandidateLoads:
     return QCandidateLoads(has_q, q_row, at, ids, probs, ld_i32(q_meta, 2 * q_row))
 
 
+def q_candidate_count(loads: QCandidateLoads, num_q_candidates: int):
+    """A slot's stored q's entries (uniform) once the row's count
+    `issue_q_candidate_loads` issued lands: 0 for a slot without one."""
+    stored = fx.min(fx.max(uniform(loads.count_word), 0), num_q_candidates)
+    return loads.has_q.select(stored, Int32(0))
+
+
+def q_candidate_read_id(token_id, vocab_size):
+    """The id a stored entry's logit is read at: its stored id, within the
+    vocab."""
+    return fx.min(fx.max(token_id, 0), vocab_size - 1)
+
+
 @traced
 def gather_q_candidate_logits(
     loads: QCandidateLoads, token_logits, ctx, is_filtered: bool = False
 ):
-    """The stored q's logits at its ids, once the words `issue_q_candidate_loads`
-    issued land: its `QCandidates`. A slot without one counts 0 and reads no
+    """The stored q's logits at its ids, read off its token's logits
+    ``token_logits`` (`logits.q_candidate_logit_where`, each by its entry)
+    once the words `issue_q_candidate_loads` issued land: its `QCandidates`.
+    A slot without one counts 0 and reads no
     logit. ``is_filtered`` (a filtered renorm's, its window counts in flight
     under the gather): over vocab shards, each id's address computed and its
     load issued before the next id's, so no two addresses are held at once."""
     tid, num_q_candidates, q_entries_per_thread, vocab_size, geometry, fmt = ctx
-    stored = fx.min(fx.max(uniform(loads.count_word), 0), num_q_candidates)
-    q_count = loads.has_q.select(stored, Int32(0))
+    q_count = q_candidate_count(loads, num_q_candidates)
     first = tid * q_entries_per_thread
     logits = []
     for e in range_constexpr(q_entries_per_thread):
-        at_id = fx.min(fx.max(loads.ids[e], 0), vocab_size - 1)
+        at_id = q_candidate_read_id(loads.ids[e], vocab_size)
+        entry = first + e
         logits.append(
-            _logit_where(token_logits, at_id, first + e < q_count, geometry, fmt)
+            q_candidate_logit_where(
+                token_logits, entry, at_id, entry < q_count, geometry, fmt
+            )
         )
         if const_expr(is_filtered and geometry.num_vocab_shards > 1):
             rocdl.sched_barrier(0)

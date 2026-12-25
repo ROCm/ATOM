@@ -158,7 +158,7 @@ from atom.model_ops.eplb import (
     with_eplb_forward_monitor,
 )
 from atom.model_ops.indexer.schedule import skips_index_topk
-from atom.model_ops.rejection_sampler import RejectionSampler, VerifySampling
+from atom.model_ops.rejection_sampler import RejectionSampler, StepSampling
 from atom.model_ops.required_channel import DeviceChannel
 from atom.model_ops.sampler import sampler_from_config
 from atom.model_ops.verify_head import (
@@ -310,10 +310,11 @@ def _tp_ids_need_broadcast(
     the ids feed the next forward (`_needs_id_sync`) and the ranks do not
     already hold the same ids. They do on an overridden step (``served``: its
     broadcast would also wait for the work it queued after them), on a verify
-    head's step that says so (``VerifyHead.ids_agree``: picked over every
-    rank's vocab shard alike), on an all-greedy step (`_greedy_ids_agree`) and
-    on a step whose rejection sampler says so (``sampler_ids_agree``, its
-    `RejectionSampler.ids_agree`, which a PCP / SP run never arms)."""
+    head's step that says so (``VerifyHead.ids_agree``: sharded picks or a
+    fused ratio verify with identical draft rows), on an all-greedy step
+    (`_greedy_ids_agree`) and on a step whose rejection sampler says so
+    (``sampler_ids_agree``, its `RejectionSampler.ids_agree`, which a PCP / SP
+    run never arms)."""
     ids_agree = (
         served
         or verify_ids_agree
@@ -395,11 +396,11 @@ class tokenIDProcessor:
 
         # Every D2H queued on this stream must keep its GPU source referenced
         # until the copy is known to have completed (its event waited on). The
-        # sources are fresh default-stream tensors and the caching allocator
-        # does not see the side-stream read: a dropped source goes to the next
-        # allocation, and a late copy then reads the next step's data. A source
-        # at a fixed address (a drafter's own buffer) its next writer waits on
-        # the copy's own event instead (`await_draft_ids_copy`).
+        # allocator does not see the side-stream read of fresh tensors.
+        # Eager verify heads reuse ids and status in place. Their status copy
+        # follows the ids on this stream, and the next output step receives
+        # it before run_lm_head (prepare_input_ids or take_deferred_spec_status).
+        # The drafter waits on its own copy event (await_draft_ids_copy).
         self.async_copy_stream = torch.cuda.Stream(runner.device)
         self.zero_spec_counts = torch.zeros(
             2 * self._output_request_capacity, dtype=torch.int32, device=device
@@ -432,8 +433,8 @@ class tokenIDProcessor:
                 else None
             )
             copy_done.record(self.async_copy_stream)
-        # The sampled ids and logprobs are fresh every step; the entry holds
-        # them until recv_async_output has waited on copy_done.
+        # Keep the sources alive until recv_async_output waits on copy_done.
+        # In-place reuse also needs the ordering described at async_copy_stream.
         cpu_tensor_handle.append((cpu_tensor, copy_done, (gpu_tensor, gpu_logprobs)))
         self.logprobs_cpu.append(cpu_logprobs)
 
@@ -1022,6 +1023,26 @@ def _any_greedy(batch: ScheduledBatch, all_greedy: bool) -> bool:
         return True
     temperatures = batch.temperatures[: batch.total_seqs_num]
     return bool(is_greedy(temperatures).any())
+
+
+def _step_sampling(
+    batch: ScheduledBatch,
+    temperatures: torch.Tensor,
+    top_ks: int | torch.Tensor | None,
+    top_ps: float | torch.Tensor | None,
+    all_greedy: bool,
+    needs_independent_noise: bool,
+) -> StepSampling:
+    """The step's sampling (`prepare_sample`'s), made once a step for its
+    LM head and its postprocess."""
+    return StepSampling(
+        temperatures,
+        top_ks,
+        top_ps,
+        all_greedy,
+        _any_greedy(batch, all_greedy),
+        needs_independent_noise,
+    )
 
 
 class ModelRunner:
@@ -2110,7 +2131,7 @@ class ModelRunner:
                 int(self.drafter.model.vocab_size),
                 config.torch_dtype,
                 self.device,
-                block=lossless.block_verify,
+                spec=lossless.ratio_spec,
                 vocab_shard_counts=lm_head_vocab_shard_counts(self.model),
             )
         elif envs.ATOM_SPEC_LOSSLESS_SAMPLING:
@@ -3586,7 +3607,8 @@ class ModelRunner:
                 drafts_verifiable=not batch.is_dummy_run
                 and not self._is_pure_middle_chunk(batch),
                 # Only a forward whose verify reads q looks it up: the gate
-                # `RejectionSampler.verify` asks `verify_inputs` under.
+                # `RejectionSampler.verify` and the verify head's ratio verify
+                # (`VerifyHead.verify_step`) ask `verify_inputs` under.
                 verifies=RejectionSampler.verifies_by_ratio(all_greedy, lossless)
                 and self._verifies_drafts(batch, batch.total_tokens_num_prefill > 0),
                 # The rows the step's draft block runs: the race draft races a
@@ -4144,8 +4166,8 @@ class ModelRunner:
         """The verify head (`VerifyHead`): the installed model's own
         (`verify_head`) where it has one, else, for a drafted model whose
         logits are its LM head of the final tokens, the picks on that head: the
-        mono launch where every TP rank serves it (`atom.mono.lm_head`), ATOM's
-        Triton picks (`ArgmaxVerifyHead`) on the steps it does not."""
+        mono launch where every TP rank serves it (`atom.mono.lm_head`),
+        ATOM's Triton picks (`ArgmaxVerifyHead`) on the steps it does not."""
         self.verify_head = getattr(self.model, "verify_head", None)
         if self.verify_head is not None:
             return
@@ -4170,9 +4192,9 @@ class ModelRunner:
             lambda: self.forward_vars["input_ids"].gpu,
             max_num_tokens,
         )
-        # the launch's kernels (FlyDSL) loaded only where the deployment takes
-        # it: the same answer on every rank, so none enters the bind's
-        # collective alone
+        # Resolve the head lazily so fallback skips its FlyDSL imports.
+        # This local check assumes identical devices, masks and settings
+        # on every TP rank. Binding then agrees on the local build results.
         if mono_head_refusal(get_tp_group().world_size) is not None:
             self.verify_head = picks
             return
@@ -4314,29 +4336,26 @@ class ModelRunner:
         return self.model.compute_logits(hidden_states)
 
     def run_lm_head(
-        self, batch: ScheduledBatch, hidden_states: torch.Tensor, all_greedy: bool
+        self,
+        batch: ScheduledBatch,
+        hidden_states: torch.Tensor,
+        sampling: StepSampling,
     ) -> LmHeadOutput:
         """The step's LM head, after the forward and outside its graph, on the
-        forward's stream: the verify head's verify where its ids stand for
-        the step, else the logits (or fp32 greedy ids on a decode the DP-sharded
-        head serves under `ATOM_DP_LM_HEAD_MODE=argmax`; neither on a step the
-        model ran whole, `_served`). A step that verifies by the probability
-        ratio (`RejectionSampler.verifies_by_ratio`) reads the logits."""
+        forward's stream: the verify head's verify where it stands for the
+        step (`VerifyHead.verify_step`), else the logits (or fp32 greedy ids on a
+        decode the DP-sharded head serves under `ATOM_DP_LM_HEAD_MODE=argmax`;
+        neither on a step the model ran whole, `_served`)."""
         if self._served is not None:
             return LmHeadOutput(None, None)
-        head = self.verify_head
-        if (
-            head is not None
-            and not RejectionSampler.verifies_by_ratio(
-                all_greedy, _draft_lossless(self)
-            )
-            and head.samples_step(
+        if self.verify_head is not None:
+            verified = self.verify_head.verify_step(
                 batch,
                 get_forward_context().spec_decode_metadata,
-                hidden_states.shape[0],
+                hidden_states,
+                sampling,
+                _draft_lossless(self),
             )
-        ):
-            verified = head.sample_token_ids(hidden_states)
             if verified is not None:
                 return LmHeadOutput(verified, None)
         return LmHeadOutput(None, self.compute_logits(hidden_states))
@@ -4345,21 +4364,15 @@ class ModelRunner:
     def postprocess(
         self,
         batch: ScheduledBatch,
-        temperatures: torch.Tensor,
-        top_ks: int | torch.Tensor | None,
-        top_ps: float | torch.Tensor | None,
-        all_greedy: bool,
+        # the step's sampling (`_step_sampling`), its LM head's too
+        sampling: StepSampling,
         lm_head_output: LmHeadOutput,
         # the forward's (`run_model`): the drafter's input
         hidden_states: torch.Tensor | None,
-        needs_independent_noise: bool = False,
     ) -> ScheduledBatchOutput:
         spec_decode_metadata = get_forward_context().spec_decode_metadata
         bs = batch.total_seqs_num
         verified, logits = lm_head_output
-        any_greedy = _any_greedy(batch, all_greedy)
-        # Set where the rejection sampler's ids agree on every TP rank
-        # (`RejectionSampler.ids_agree`).
         sampler_ids_agree = False
         # Keep probability payloads available on every participating rank.
         need_logprobs = batch.any_logprobs
@@ -4386,12 +4399,12 @@ class ModelRunner:
             logits = logits[:bs]
             sampled_tokens = self.sampler(
                 logits,
-                temperatures,
-                top_ks,
-                top_ps,
-                all_greedy,
-                needs_independent_noise=needs_independent_noise,
-                any_greedy=any_greedy,
+                sampling.temperatures,
+                sampling.top_ks,
+                sampling.top_ps,
+                sampling.all_greedy,
+                needs_independent_noise=sampling.needs_independent_noise,
+                any_greedy=sampling.any_greedy,
             )
             # Prefill has zero bonus/rejection counts, in the same contiguous
             # layout as verification. Slice before reshaping to avoid row gaps.
@@ -4402,11 +4415,8 @@ class ModelRunner:
             # segment's last row.
             anchors = None
         elif verified is not None:
-            # The verify head picked every token and verified the drafts on them
-            # (`sample_token_ids`: greedy, or samples seeded alike on every
-            # rank), as the rejection sampler would. The next ids are gathered
-            # below from those ids (rank 0's where broadcast), as on the logits
-            # path.
+            # Both verify rules return ids and status for the scheduled requests.
+            # Where TP broadcasts ids, the next step uses rank 0's ids.
             sampled_tokens = verified.token_ids[:bs]
             spec_status = verified.spec_status[:, :bs]
             num_bonus_tokens, num_reject_tokens, anchors = spec_status
@@ -4427,19 +4437,12 @@ class ModelRunner:
         else:
             assert logits is not None
             sampler_ids_agree = RejectionSampler.ids_agree(
-                all_greedy, _draft_lossless(self)
+                sampling.all_greedy, _draft_lossless(self)
             )
             sampled_tokens, spec_status = self.rejection_sampler.verify(
                 spec_decode_metadata,
                 logits,
-                VerifySampling(
-                    temperatures,
-                    top_ks,
-                    top_ps,
-                    all_greedy,
-                    any_greedy,
-                    needs_independent_noise,
-                ),
+                sampling,
                 self.sampler,
                 _draft_lossless(self),
             )
@@ -4473,7 +4476,7 @@ class ModelRunner:
             has_drafter=hasattr(self, "drafter"),
             served=self._served is not None,
             verify_ids_agree=verified is not None and self.verify_head.ids_agree,
-            all_greedy=all_greedy,
+            all_greedy=sampling.all_greedy,
             spec_decode_metadata=spec_decode_metadata,
             sampler_ids_agree=sampler_ids_agree,
         ):
@@ -4827,15 +4830,14 @@ class ModelRunner:
                 draft_token_ids=None,
             )
 
+        sampling = _step_sampling(
+            batch, temperatures, top_ks, top_ps, all_greedy, needs_independent_noise
+        )
         fwd_output = self.postprocess(
             batch,
-            temperatures,
-            top_ks,
-            top_ps,
-            all_greedy,
-            self.run_lm_head(batch, hidden_states, all_greedy),
+            sampling,
+            self.run_lm_head(batch, hidden_states, sampling),
             hidden_states,
-            needs_independent_noise=needs_independent_noise,
         )
 
         reset_forward_context()
@@ -6152,21 +6154,15 @@ class RapidServeModelRunner(ModelRunner):
             if self.spec_status_deferred:
                 self.tokenID_processor.take_deferred_spec_status()
             self._settle_target_pcp_split()
-            lm_head_output = self.run_lm_head(batch, hidden_states, all_greedy)
+            sampling = _step_sampling(
+                batch, temperatures, top_ks, top_ps, all_greedy, needs_independent_noise
+            )
+            lm_head_output = self.run_lm_head(batch, hidden_states, sampling)
         self._model_fwd_event.record(stream)
         torch.cuda.current_stream().wait_event(self._model_fwd_event)
 
         # postprocess (sampling + async CPU copy) always runs on default stream.
-        fwd_output = self.postprocess(
-            batch,
-            temperatures,
-            top_ks,
-            top_ps,
-            all_greedy,
-            lm_head_output,
-            hidden_states,
-            needs_independent_noise=needs_independent_noise,
-        )
+        fwd_output = self.postprocess(batch, sampling, lm_head_output, hidden_states)
 
         self._record_forward_vars_event()
         reset_forward_context()
