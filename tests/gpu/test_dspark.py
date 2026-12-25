@@ -22,7 +22,7 @@ import atom.spec_decode.drafter as mod_drafter
 import atom.utils.forward_context as forward_context_mod
 from atom.config import SpeculativeConfig
 from atom.model_ops import layernorm, linear, swiglu_oai
-from atom.model_ops.spec_sampling.draft.dspark_markov_sample import MarkovWork
+from atom.model_ops.spec_sampling.draft.markov_sample_launch import MarkovWork
 from atom.model_ops.v4_kernels.dspark_fp8_indices import DSparkIndexBuffers
 from atom.models.deepseek_v4_dspark import (
     DSparkConfidenceHead,
@@ -125,6 +125,7 @@ def test_the_sampled_block_chains_positions_through_the_shared_head(monkeypatch)
         top_p=per_req,
         seed=None,
         work=(None,) * len(MarkovWork._fields),
+        race=None,
     )
     calls = []
     # The op's own parameters, as its fake (which torch requires to match) has
@@ -164,6 +165,7 @@ def test_a_sharded_sampled_block_keeps_the_whole_vocabs_counters(monkeypatch):
         top_p=per_req,
         seed=None,
         work=(None,) * len(MarkovWork._fields),
+        race=None,
     )
     shard = VocabShard(vocab_size // world, 1, world)
     calls = []

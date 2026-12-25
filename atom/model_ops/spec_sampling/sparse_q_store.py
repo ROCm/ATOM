@@ -27,13 +27,17 @@ thread only where it holds entries of the q row (`load_q_row_words_if_owned`).
 
 from typing import NamedTuple
 
-import flydsl.expr as fx
 import torch
-from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, range_constexpr
-from flydsl.expr.typing import Float32, Int32, Int64, T
+from flydsl.expr.typing import Int32, Int64
 
 from atom.model_ops.spec_sampling.verify.layout import q_ragged
+from atom.mono.device.hand_off import (
+    ACROSS_LAUNCHES,
+    load_for,
+    load_word_run,
+    words_as_f32,
+)
 from atom.mono.device.ops import rsrc, traced
 
 # How many entries of each draft token's q the store keeps. The draft samples
@@ -53,35 +57,22 @@ def q_or_zero_if_invalid(prob):
     return ((prob >= 0.0) & (prob <= 1.0)).select(prob, type(prob)(0.0))
 
 
-def q_words(ptr, first, q_entries_per_thread: int, nbytes=None, ragged: bool = False):
-    """``q_entries_per_thread`` consecutive words of a store's tensor from
-    word ``first``, as a verify kernel reads a q row's share (``nbytes`` the
-    resource's bytes, reads past it 0; None: unbounded), in loads of 4, 2 and
-    1 words. ``ragged``: the share may run past the resource's end, so a word
-    a load, each past it 0 and each before it read."""
+def q_words(
+    ptr,
+    first,
+    q_entries_per_thread: int,
+    nbytes=None,
+    ragged: bool = False,
+):
+    """Read the draft's q row from an earlier launch. On a ragged row
+    read one word at a time so only the tail beyond the resource is zero."""
     r = rsrc(ptr, nbytes)
     if const_expr(ragged):
         return [
-            Int32(bo.buffer_load(r, first + e, vec_width=1, dtype=T.i32))
+            Int32(load_for(ACROSS_LAUNCHES, r, first + e, 1))
             for e in range_constexpr(q_entries_per_thread)
         ]
-    words = []
-    e = 0
-    while e < q_entries_per_thread:
-        words_per_load = (
-            4
-            if q_entries_per_thread - e >= 4
-            else (2 if q_entries_per_thread - e >= 2 else 1)
-        )
-        word_offset = first if e == 0 else first + e
-        v = bo.buffer_load(r, word_offset, vec_width=words_per_load, dtype=T.i32)
-        if const_expr(words_per_load == 1):
-            words.append(Int32(v))
-        else:
-            v = fx.Vector(v)
-            words += [Int32(v[k]) for k in range_constexpr(words_per_load)]
-        e += words_per_load
-    return words
+    return load_word_run(ACROSS_LAUNCHES, r, first, q_entries_per_thread)
 
 
 def load_q_row_words_if_owned(q_row_ptr, first, thread_has_entries, q_row_geometry):
@@ -101,10 +92,6 @@ def load_q_row_words_if_owned(q_row_ptr, first, thread_has_entries, q_row_geomet
         num_q_candidates * 4,
         q_ragged(num_q_candidates),
     )
-
-
-def words_as_f32(words):
-    return [w.bitcast(Float32) for w in words]
 
 
 @traced

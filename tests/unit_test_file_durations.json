@@ -182,7 +182,6 @@
  "tests/test_dcp_sparse_prefill_kv.py": 2.24,
  "tests/test_decode_token_layout.py": 0.27,
  "tests/test_deepseek_v41_a8w4_attention.py": 0.37,
- "tests/test_deepseek_v41_gfx1250.py": 1.84,
  "tests/test_deepseek_v41_mono_attention_plan.py": 0.44,
  "tests/test_deepseek_v41_mono_hi_aux_tap_key.py": 0.11,
  "tests/test_deepseek_v41_mono_hi_band_plan.py": 0.05,
