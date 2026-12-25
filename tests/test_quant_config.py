@@ -14,6 +14,7 @@
 import contextlib
 import enum
 import importlib.util
+import logging
 import os
 import sys
 import types
@@ -372,6 +373,43 @@ class TestGenericParser:
         assert qcfg.layer_pattern_specs == []
         experts = "model.layers.3.mlp.experts"
         assert qcfg.get_layer_quant_config(experts).quant_dtype == FP8
+
+    def test_unclaimed_routed_expert_spec_warns_once_naming_the_model(
+        self, monkeypatch, caplog
+    ):
+        monkeypatch.setattr(_m, "_UNCLAIMED_ROUTED_EXPERT_SPEC_WARNED", False)
+        source = {
+            "quant_method": "mxfp8",
+            "activation_scheme": "dynamic",
+            "weight_block_size": [1, 32],
+            "moe_quant_algo": "NVFP4",
+            "moe_quant_format": "nvfp4-pack-quantized",
+        }
+        no_pattern = type("NoExpertPattern", (), {})
+
+        def remap(model_class):
+            qcfg = QuantizationConfig(
+                FakeHFConfig(torch_dtype=BF16, quantization_config=source)
+            )
+            qcfg.remap_layer_name(
+                FakeHFConfig(model_type="qwen3_moe"), model_class=model_class
+            )
+            return qcfg
+
+        with caplog.at_level(logging.WARNING, logger="atom"):
+            # No class named (the SGLang helpers): the spec waits for a later
+            # remap that names one, silently.
+            assert remap(None).routed_expert_spec is not None
+            assert not caplog.records
+            # remap_layer_name runs more than once per process.
+            for _ in range(2):
+                assert remap(no_pattern).routed_expert_spec is None
+
+        warnings = [
+            r for r in caplog.records if "routed_expert_quant_pattern" in r.getMessage()
+        ]
+        assert len(warnings) == 1
+        assert "NoExpertPattern" in warnings[0].getMessage()
 
 
 # =========================================================================

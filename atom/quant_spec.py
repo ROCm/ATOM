@@ -836,7 +836,6 @@ class GenericParser(QuantConfigParser):
             ),
         )
 
-        layer_pattern_specs: list[tuple[str, LayerQuantConfig]] = []
         routed_expert_spec = None
         moe_quant_algo = str(hf_quant_config.get("moe_quant_algo", "")).upper()
         moe_quant_format = str(hf_quant_config.get("moe_quant_format", "")).lower()
@@ -846,7 +845,6 @@ class GenericParser(QuantConfigParser):
 
         return ParsedQuantConfig(
             global_spec=global_spec,
-            layer_pattern_specs=layer_pattern_specs,
             exclude_layers=exclude,
             routed_expert_spec=routed_expert_spec,
         )

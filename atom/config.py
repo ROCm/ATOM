@@ -59,6 +59,11 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("atom")
 
+# `QuantizationConfig.remap_layer_name` runs more than once per process (a
+# plugin remaps, then the model constructor again): warn about a routed-expert
+# spec no model class claims only the first time.
+_UNCLAIMED_ROUTED_EXPERT_SPEC_WARNED = False
+
 
 @dataclass
 class KVCacheTensor:
@@ -624,6 +629,36 @@ class QuantizationConfig:
             if exclude not in self.exclude_layers:
                 self.exclude_layers.append(exclude)
 
+    def _install_routed_expert_spec(self, model_class: type | None) -> None:
+        """Route the checkpoint's routed-expert spec to ``model_class``'s
+        ``routed_expert_quant_pattern``.
+
+        A model class that declares no pattern keeps the global spec for its
+        experts, as before the checkpoint's MoE spec was parsed: the spec is
+        dropped, with a warning naming the class. Without a model class (the
+        SGLang helpers remap names only) the spec is kept for a later call
+        that names the class, and nothing is said.
+        """
+        global _UNCLAIMED_ROUTED_EXPERT_SPEC_WARNED
+        if self.routed_expert_spec is None or model_class is None:
+            return
+        routed_expert_pattern = getattr(
+            model_class, "routed_expert_quant_pattern", None
+        )
+        if routed_expert_pattern is not None:
+            self.layer_pattern_specs.append(
+                (routed_expert_pattern, self.routed_expert_spec)
+            )
+        elif not _UNCLAIMED_ROUTED_EXPERT_SPEC_WARNED:
+            _UNCLAIMED_ROUTED_EXPERT_SPEC_WARNED = True
+            logger.warning(
+                "The checkpoint quantizes its routed experts on their own, but "
+                "%s declares no routed_expert_quant_pattern: its experts use "
+                "the global quantization instead.",
+                model_class.__name__,
+            )
+        self.routed_expert_spec = None
+
     def remap_layer_name(
         self,
         hf_config: PretrainedConfig,
@@ -634,16 +669,7 @@ class QuantizationConfig:
     ):
         model_type = hf_config.model_type
         weights_mapper = weights_mapper or {}
-        # A model that declares no routed-expert pattern keeps the global spec
-        # for its experts, as before the checkpoint's MoE spec was parsed.
-        routed_expert_pattern = getattr(
-            model_class, "routed_expert_quant_pattern", None
-        )
-        if self.routed_expert_spec is not None and routed_expert_pattern is not None:
-            self.layer_pattern_specs.append(
-                (routed_expert_pattern, self.routed_expert_spec)
-            )
-            self.routed_expert_spec = None
+        self._install_routed_expert_spec(model_class)
         self.packed_modules_mapping = (
             packed_modules_mapping if packed_modules_mapping is not None else {}
         )
