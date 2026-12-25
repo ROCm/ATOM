@@ -2,12 +2,9 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """The instruction set of the target a kernel is traced for. A primitive with
-more than one implementation (``ops.permlane_swap``, ``ops.mfma_bf16`` /
-``ops.mfma_f16``, ``ops.mma_bf16`` / ``ops.mma_f16``, ``ops.lds_dma``,
-``ops.ordered_barrier``, ``ops.vector_memory_landed``,
-``pointers.waitcnt_vm``, ``halves.udot2``) picks its own by it while it traces: a
-gfx950 build traces the instructions it always has, a build for a target
-without them (gfx942) that target's forms of the same result. Its wave
+more than one implementation picks its own by it while it traces: a gfx950
+build traces the instructions it always has, a build for a target without
+them (gfx942) that target's forms of the same result. Its wave
 (`wave_size`) is every cross-lane primitive's default wave.
 
 A kernel whose LDS is sized by the target (a fewer-copies histogram where
@@ -32,6 +29,9 @@ LDS_PER_CU = {
     "gfx1201": 64 * 1024,
     "gfx1250": 320 * 1024,
 }
+#: Last-level cache capacity available to a reused weight shard.
+MALL_BYTES = {"gfx950": 256 * 1024 * 1024}
+
 #: The targets with each cross-row lane swap, by its offset:
 #: v_permlane16_swap (16) and v_permlane32_swap (32).
 PERMLANE_SWAP_ARCHS = {
@@ -47,16 +47,19 @@ MFMA_16X16X32_F16_ARCHS = frozenset({"gfx950"})
 WMMA_16X16X32_BF16_ARCHS = frozenset({"gfx1250"})
 #: The wave32 targets with v_wmma_f32_16x16x32_f16 (likewise).
 WMMA_16X16X32_F16_ARCHS = frozenset({"gfx1250"})
-#: The targets with v_dot2_u32_u16.
-DOT2_U32_U16_ARCHS = frozenset({"gfx942", "gfx950"})
+#: The targets with v_dot2_u32_u16 and v_dot2_i32_i16 (LLVM's Dot2Insts).
+DOT2_ARCHS = frozenset({"gfx942", "gfx950"})
+#: The targets with v_bitop3_b32: any bitwise function of three words, one
+#: instruction.
+BITOP3_ARCHS = frozenset({"gfx950", "gfx1250"})
 #: The gfx940 family: gfx9 targets whose cache policy is LLVM's
 #: SC0 / NT / SC1 CPol (gfx90a and older have GLC / SLC instead).
 GFX940_FAMILY_ARCHS = frozenset({"gfx940", "gfx941", "gfx942", "gfx950"})
 #: The gfx12 targets.
 GFX12_ARCHS = frozenset({"gfx1200", "gfx1201", "gfx1250"})
-#: The targets whose waits count loads, stores and LDS apart
-#: (``s_wait_loadcnt`` / ``s_wait_storecnt`` / ``s_wait_dscnt``) and whose
-#: barrier is a signal and a wait: gfx12.
+#: The targets whose waits count loads, stores, LDS and async LDS copies
+#: apart (``s_wait_loadcnt`` / ``s_wait_storecnt`` / ``s_wait_dscnt`` /
+#: ``s_wait_asynccnt``) and whose barrier is a signal and a wait: gfx12.
 SPLIT_COUNTER_ARCHS = GFX12_ARCHS
 #: The VGPRs a lane can hold, by target (CDNA's arch and acc together).
 VGPRS_PER_LANE = {"gfx942": 512, "gfx950": 512, "gfx1201": 256, "gfx1250": 1024}
@@ -64,6 +67,13 @@ VGPRS_PER_LANE = {"gfx942": 512, "gfx950": 512, "gfx1201": 256, "gfx1250": 1024}
 LDS_DMA_BYTES = {
     "gfx942": (1, 2, 4),
     "gfx950": (1, 2, 4, 12, 16),
+}
+#: The bytes a lane one global LDS DMA moves, by target: gfx9's
+#: ``global_load_lds_*``, gfx1250's ``global_load_async_to_lds_b*``.
+GLOBAL_LDS_DMA_BYTES = {
+    "gfx942": (1, 2, 4),
+    "gfx950": (1, 2, 4, 12, 16),
+    "gfx1250": (1, 4, 8, 16),
 }
 
 
@@ -126,6 +136,13 @@ def wave_size() -> int:
     return 64 if arch().startswith("gfx9") else 32
 
 
+def has_vop3_literal() -> bool:
+    """Whether the target's VOP3 encoding takes a 32-bit literal operand
+    (gfx10 and up); gfx9's takes inline constants alone, any other constant
+    a register."""
+    return not arch().startswith("gfx9")
+
+
 def has_permlane_swap(off: int) -> bool:
     """Whether the target has the lane swap of offset ``off`` (16 or 32)."""
     return arch() in PERMLANE_SWAP_ARCHS[off]
@@ -151,8 +168,12 @@ def vgprs_per_lane() -> int:
     return VGPRS_PER_LANE[arch()]
 
 
-def has_dot2_u32_u16() -> bool:
-    return arch() in DOT2_U32_U16_ARCHS
+def has_dot2() -> bool:
+    return arch() in DOT2_ARCHS
+
+
+def has_bitop3() -> bool:
+    return arch() in BITOP3_ARCHS
 
 
 def has_split_counters() -> bool:
@@ -164,6 +185,12 @@ def has_split_counters() -> bool:
 def has_lds_dma(size: int) -> bool:
     """Whether the target has an LDS DMA of ``size`` bytes a lane."""
     return size in LDS_DMA_BYTES.get(arch(), ())
+
+
+def has_global_lds_dma(size: int) -> bool:
+    """Whether the target has a global LDS DMA of ``size`` bytes a lane
+    (`GLOBAL_LDS_DMA_BYTES`)."""
+    return size in GLOBAL_LDS_DMA_BYTES.get(arch(), ())
 
 
 def cta_lds_bytes() -> int:
