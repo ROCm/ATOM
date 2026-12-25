@@ -98,12 +98,9 @@ _libc_getenv.restype = ctypes.c_char_p
 
 
 def _getenv(name: str) -> str | None:
-    """The process's value of ``name``. ``os.environ`` is a copy taken as the
-    interpreter started: a variable a library sets later through C
-    ``setenv`` (rocprofiler-register, as HIP initializes) is only in the C
-    environment, which a spawned child inherits all the same."""
-    if name in os.environ:
-        return os.environ[name]
+    """The process's value of ``name``, as a spawned child inherits it: the C
+    environment, which also holds what a library set through C ``setenv``
+    after the interpreter started (``os.environ`` does not see that)."""
     value = _libc_getenv(os.fsencode(name))
     return None if value is None else os.fsdecode(value)
 
