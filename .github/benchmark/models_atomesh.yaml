@@ -1013,6 +1013,52 @@ models:
           name: glm-52-mxfp4-1p1d-cpp4-dcp4-agentic-mcstore-1m-c128
           concurrency: [128]
 
+        # The InferenceX agentic point (glm5.2-fp4-mi355x-atom-disagg-agentic-mtp):
+        # checkpoint precision (no online quant), MTP acceptance pinned at the
+        # golden 2.99, atomesh over gRPC, the Store's async renew / batched save /
+        # orphan co-evict, and a decode sized for MTP3 verify rows: at most
+        # 128 seqs x (3+1) = 512 rows a step, so warmup reserves activations for
+        # 512 tokens instead of 2048 and the KV budget takes 0.96 of HBM.
+        - <<: *glm52_agentic_mcstore_cpp4_dcp4
+          name: glm-52-mxfp4-1p1d-cpp4-dcp4-agentic-mcstore-infx-1m-c112
+          display_topology: 1P1D-CPP4-DCP4-TP1-TP4-MCSTORE-INFX
+          concurrency: [112]
+          server:
+            common_args:
+              <<: *glm52_agentic_lmcache_cpp4_dcp4_args
+              online_quant_config: ""
+          decode:
+            workers: 1
+            tp: 4
+            cudagraph: >-
+              [1,2,4,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120,128,136,144,152,160,168,176,184,192,200,208,216,224,232,240,248,256]
+            extra_args: "--decode-context-parallel-size 4 --cudagraph-mode FULL --gpu-memory-utilization 0.96 --max-num-batched-tokens 512 --timeout-keep-alive 900"
+          env:
+            common:
+              <<: *glm52_agentic_lmcache_cpp4_dcp4_env_common
+              ATOMESH_GRPC: "1"
+              AITER_QUICK_REDUCE_QUANTIZATION: "NONE"
+              HSA_ENABLE_IPC_MODE_LEGACY: "1"
+              ATOM_MOONCAKE_MATCHED_RAILS: "auto"
+              NCCL_IB_DISABLE: "1"
+              # The Store's page-cache dropper evicts the model every 45 s while
+              # mmap'd workers fault it back from NFS (decode drains of 5,000+ s);
+              # whole-file reads make each shard one sequential read.
+              ATOM_DISABLE_MMAP: "true"
+            prefill:
+              <<: *glm52_agentic_mcstore_cpp4_dcp4_env_prefill
+              OFFLOAD_LOAD_WORKERS: "1"
+              ATOM_STORE_ASYNC_RENEW: "1"
+              ATOM_STORE_SAVE_BATCH_CHUNKS: "16"
+              ATOM_STORE_COEVICT_ORPHANS: "1"
+              # Walking every model under ATOMESH_MODEL_ROOT over NFS takes 30+ min;
+              # drop only this model's page cache.
+              MOONCAKE_STORE_PAGE_CACHE_DROP_DIRS: "${ATOMESH_MODEL_ROOT}/amd/GLM-5.2-MXFP4"
+              MC_MAX_MR_SIZE: "1073741824"
+            decode:
+              <<: *glm52_cpp4_dcp4_decode_env
+              ATOM_MONO_ENABLE: "0"
+
         # The same cells on two nodes that each give the job only GPUs 0-3
         # with their NUMA node's memory and NICs (rdma0-3): the other half of
         # each node belongs to another job. Prefill on the first node, decode
