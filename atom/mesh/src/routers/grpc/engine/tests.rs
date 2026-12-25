@@ -880,7 +880,7 @@ mod e_engine_dispatch {
 
     /// Each worker a request is sent to is counted, as the HTTP routers count theirs.
     #[tokio::test]
-    async fn test_dispatch_counts_each_worker_it_sends_to() {
+    async fn test_dispatch_counts_no_worker_it_cannot_reach() {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
         let _recorder = metrics::set_default_local_recorder(&recorder);
@@ -902,14 +902,12 @@ mod e_engine_dispatch {
             let sent = Dispatcher::dispatch(&e, plan, loads, &mut payload, context());
             assert!(sent.await.is_err(), "no worker answers");
         }
+        // No connection, no call: nothing was sent.
         let rendered = handle.render();
-        for line in [
-            r#"mesh_selected_dp_rank_total{pool="regular",worker="http://w:8000",dp_rank="none"} 1"#,
-            r#"mesh_selected_dp_rank_total{pool="prefill",worker="http://p:8000",dp_rank="none"} 1"#,
-            r#"mesh_selected_dp_rank_total{pool="decode",worker="http://d:8000",dp_rank="none"} 1"#,
-        ] {
-            assert!(rendered.contains(line), "missing {line} in\n{rendered}");
-        }
+        assert!(
+            !rendered.contains("mesh_selected_dp_rank_total"),
+            "{rendered}"
+        );
     }
 
     #[tokio::test]

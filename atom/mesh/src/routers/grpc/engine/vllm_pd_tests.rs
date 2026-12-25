@@ -1345,6 +1345,51 @@ async fn a_generic_pairs_decode_lease_is_sent_only_with_its_call() {
     }
 }
 
+/// A single worker and both legs of a generic pair are each counted once their call
+/// reaches the worker.
+#[tokio::test(flavor = "current_thread")]
+async fn dispatch_counts_each_worker_its_calls_reach() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let p = spawn_mock(Behavior::Prefill {
+        delay_ms: 0,
+        finish_reason: "length",
+    })
+    .await;
+    let d = spawn_mock(Behavior::Decode {
+        tokens: vec![1],
+        delay_ms: 0,
+        then_hang: false,
+    })
+    .await;
+    let pw = prefill_worker(&p, spawn_bootstrap(&[(0, "eng-p")]).await);
+    let (dw, single) = (decode_worker(&d), grpc_worker(&d.url, WorkerType::Regular));
+    let plans = [
+        PlacementPlan::Single {
+            worker: single,
+            policy_name: "test",
+            prefill_tokens: 0,
+        },
+        pair(&pw, &dw),
+    ];
+    for plan in &plans {
+        collect(
+            dispatch(&GrpcEngine::new(), plan, &mut payload(true))
+                .await
+                .unwrap(),
+        )
+        .await;
+    }
+    let rendered = handle.render();
+    for (pool, url) in [("regular", &d.url), ("prefill", &p.url), ("decode", &d.url)] {
+        let line = format!(
+            r#"mesh_selected_dp_rank_total{{pool="{pool}",worker="{url}",dp_rank="none"}} 1"#
+        );
+        assert!(rendered.contains(&line), "missing {line} in\n{rendered}");
+    }
+}
+
 mod late_bind {
     use super::*;
     use crate::config::types::AtomPdRankMappingPolicy;
@@ -1728,7 +1773,7 @@ mod late_bind {
             pick: Some(1),
             offered: Mutex::default(),
         });
-        let (engine, pw, dw) = setup(&p, &d, Some(binder), true).await;
+        let (engine, pw, dw, _) = setup(&p, &d, Some(binder), true).await;
         let plan = pair(&pw, &dw[0]);
         crate::observability::route_trace::sampled(async {
             let handle = dispatch(&engine, &plan, &mut payload(false)).await.unwrap();
