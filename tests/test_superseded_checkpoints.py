@@ -21,7 +21,6 @@ from atom.model_engine.page_unit_checkpoint import (
 )
 from atom.model_engine.supersede import SupersedePolicy
 
-
 BS = 4  # tokens per prompt-chain block
 
 

@@ -1303,9 +1303,7 @@ class PagedStateCheckpointCoordinator:
         """
         policy = self.store.policy
         for slot, pos, h in reservations:
-            self._scratch_queued.append(
-                (h, slot, seq if policy is not None else None)
-            )
+            self._scratch_queued.append((h, slot, seq if policy is not None else None))
             if seq is not None:
                 self._stored_by.setdefault(id(seq), []).append(h)
                 self._note_queued(seq, h, pos)
