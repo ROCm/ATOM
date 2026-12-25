@@ -1495,6 +1495,19 @@ def is_muse_dflash2_draft(speculative_config: Any) -> bool:
     return "DFlash2DraftModel" in (getattr(draft, "architectures", None) or ())
 
 
+def muse_dflash2_target_refusal(speculative_config: Any, hf_config: Any) -> str | None:
+    """Why a Muse DFlash2 draft (`is_muse_dflash2_draft`) cannot serve
+    `hf_config`, or None: the name is Muse-Spark-Open's draft only beside a
+    Muse Spark target; any other DFlash2 draft is native DFlash2."""
+    if not is_muse_dflash2_draft(speculative_config) or is_muse_spark_hf(hf_config):
+        return None
+    return (
+        "a DFlash2DraftModel draft under --method "
+        f"{speculative_config.method} is Muse-Spark-Open's and needs a Muse "
+        "Spark target; serve native DFlash2 with --method dflash."
+    )
+
+
 def spec_uses_dflash2(speculative_config: Any) -> bool:
     """Whether the configured speculative drafter is DFlash2."""
     profile = resolve_block_drafter_profile(speculative_config)
@@ -1869,7 +1882,9 @@ class SpeculativeConfig:
         is_dflash2 = self.method == "dflash" and architectures == (
             DFLASH2_ARCHITECTURE,
         )
-        if self.method == "dflash" and not is_dflash2:
+        if self.method == "dflash" and not is_dflash2 and not is_plugin_mode():
+            # In a plugin the host owns its own "dflash" (vLLM's DFlash v1);
+            # only the native drafter is bound to DFlash2DraftModel.
             raise ValueError(
                 "--method dflash requires draft architecture "
                 f"{DFLASH2_ARCHITECTURE}, got {architectures}."
@@ -3893,6 +3908,11 @@ class Config:
         self._resolve_dcp_comm_backend()
 
         if self.speculative_config is not None:
+            refusal = muse_dflash2_target_refusal(
+                self.speculative_config, self.hf_config
+            )
+            if refusal is not None:
+                raise ValueError(refusal)
             block_profile = self.speculative_config.block_drafter_profile
             dflash2_geometry = (
                 self._dflash2_admission()

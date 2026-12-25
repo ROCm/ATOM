@@ -806,10 +806,8 @@ class DSparkProposer(Drafter):
     @classmethod
     def aux_capture_spec(cls, config) -> AuxCaptureSpec | None:
         """Default DSpark aux-capture spec, from config alone (None if no DSpark)."""
-        spec_cfg = config.speculative_config
-        if spec_cfg is None:
-            return None
-        if spec_cfg.block_drafter_profile is None:
+        spec_cfg = getattr(config, "speculative_config", None)
+        if spec_cfg is None or spec_cfg.block_drafter_profile is None:
             return None
         draft_cfg = spec_cfg.draft_model_hf_config
         layer_ids = tuple(
