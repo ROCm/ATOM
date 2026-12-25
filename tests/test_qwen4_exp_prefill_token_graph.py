@@ -379,6 +379,14 @@ class _ForwardLayer:
         return torch.ones_like(query)
 
 
+# A sequence-parallel forward's sharding: its projections as the layer's own,
+# the all-gather and reduce-scatter around them out of these tests.
+_SHARD = SimpleNamespace(
+    project_input=lambda proj, x: proj(x),
+    project_scatter=lambda proj, x: proj(x),
+)
+
+
 def _qsa_forward_step(monkeypatch, m, step):
     """A ``step`` ("eager", "padded" or "recording") prefill of 8 rows with
     an 8-row bucket recorded, the QSA forward's kernels as identities and
@@ -409,7 +417,7 @@ def _no_takes_region(monkeypatch, *modules):
         monkeypatch.setattr(module, "takes_region", asked)
 
 
-@pytest.mark.parametrize("rows", [None, "shard"])
+@pytest.mark.parametrize("rows", [None, _SHARD], ids=["None", "shard"])
 @pytest.mark.parametrize("step", ["eager", "padded", "recording"])
 def test_the_qsa_forward_takes_the_eager_region_only_when_it_must(
     monkeypatch, m, rows, step
@@ -454,7 +462,7 @@ def test_the_direct_qsa_core_matches_the_region_path_bit_for_bit(monkeypatch, m)
     assert torch.equal(out_direct, out_region)
 
 
-@pytest.mark.parametrize("rows", [None, "shard"])
+@pytest.mark.parametrize("rows", [None, _SHARD], ids=["None", "shard"])
 @pytest.mark.parametrize("step", ["eager", "padded", "recording"])
 def test_a_qsa_layer_that_cannot_record_calls_its_core_directly(
     monkeypatch, m, rows, step

@@ -47,9 +47,12 @@ from atom.model_ops.qwen4_exp.qsa_attention import (
 from atom.model_ops.qwen4_exp.sp_sdma import (
     PendingReduceScatter,
     chunk_count,
+    local_routing,
+    projection_overlap,
 )
 from atom.model_ops.topK import (
     is_rocm_aiter_fusion_shared_expert_enabled_for_quant_config,
+    reassign_gathered_shared_ids,
 )
 from atom.model_ops.utils import atom_parameter
 from atom.models.qwen3_next import Qwen3NextMLP, mamba_v2_sharded_weight_loader
@@ -389,6 +392,47 @@ class Qwen4ExpSparseMoeBlock(nn.Module):
         install_stacked_expert_loaders(self.experts)
         self._single_token_ok: bool | None = None
 
+    def sp_router(self):
+        """A row-local router for sequence parallelism: `rows -> (topk_weights,
+        topk_ids)` as this block's forward routes them, so each rank routes its
+        own rows before the all-gather and `forward_routed` runs the experts on
+        the gathered ones. None where the forward does more than route each row
+        and run the experts (an unfused shared expert, EP, DP or PCP gathers,
+        SP MegaMoE, the comm-fused backend, simulated routing, an all-reduce of
+        the experts' output)."""
+        ex = self.experts
+        parallel = ex.moe_parallel_config
+        if (
+            not self.fuse_shared
+            or ex.use_ep
+            or ex.dp_size > 1
+            or parallel.pcp_merge
+            or parallel.dp_logical_ratio > 1
+            or ex.sp_mega_moe is not None
+            or ex._comm_fused_moe is not None
+            or ex.balance_router_logits is not None
+            or ex.reduce_results
+        ):
+            return None
+
+        def route(rows: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            # As forward_impl without its fused placement: `_run_experts` places.
+            weights, ids, _ = ex._route(rows, self.gate(rows), False)
+            return weights, ids
+
+        return route
+
+    def forward_routed(
+        self,
+        hidden_states: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        """This rank's partial sum of the experts on `hidden_states`, routed
+        by `sp_router` on the ranks that owned the rows."""
+        reassign_gathered_shared_ids(self.experts, topk_ids)
+        return self.experts._run_experts(hidden_states, topk_weights, topk_ids)
+
     def _single_token_supported(self) -> bool:
         """Whether `moe_decode_single_token` can read these experts.
 
@@ -661,23 +705,32 @@ class Qwen4ExpLinearAttention(nn.Module):
         self,
         hidden_states: torch.Tensor,
         quantized: tuple[torch.Tensor, torch.Tensor] | None = None,
+        rows: "_SequenceParallel | None" = None,
     ) -> torch.Tensor:
         """`quantized` is an optional `(fp8, scale)` copy of `hidden_states`
-        that the FP8 QKVZ projection takes instead of quantizing it again."""
+        that the FP8 QKVZ projection takes instead of quantizing it again.
+        With `rows` (the decoder's token sharding) the first projection reads
+        its input through `rows.project_input` and the output is
+        reduce-scattered to this rank's rows (`rows.project_scatter`)."""
         num_tokens = hidden_states.shape[0]
         v_heads = self.num_v_heads // self.tp_size
         if self.quantized_inputs:
-            qkvz = (
-                self.in_proj_qkvz(hidden_states)
-                if quantized is None
-                else self.in_proj_qkvz(quantized[0], x_scale=quantized[1])
-            )
+            if quantized is not None:
+                qkvz = self.in_proj_qkvz(quantized[0], x_scale=quantized[1])
+            elif rows is not None:
+                qkvz = rows.project_input(self.in_proj_qkvz, hidden_states)
+            else:
+                qkvz = self.in_proj_qkvz(hidden_states)
             mixed_qkv, z = qkvz.split(
                 [self.conv_dim // self.tp_size, self.value_dim // self.tp_size], dim=-1
             )
             b, a = self.in_proj_ba(hidden_states).chunk(2, dim=-1)
         else:
-            projected = self.in_proj_qkvzba(hidden_states)
+            projected = (
+                self.in_proj_qkvzba(hidden_states)
+                if rows is None
+                else rows.project_input(self.in_proj_qkvzba, hidden_states)
+            )
             mixed_qkv, z, b, a = projected.split(
                 [
                     self.conv_dim // self.tp_size,
@@ -695,9 +748,13 @@ class Qwen4ExpLinearAttention(nn.Module):
             x, x_scale = self.norm.forward_quant(
                 core_attn_out, z, self.out_proj.params_dtype
             )
+            if rows is not None:
+                return rows.project_scatter(self.out_proj, x, x_scale)
             return self.out_proj(x, x_scale=x_scale)
-        core_attn_out = self.norm(core_attn_out, z)
-        return self.out_proj(core_attn_out)
+        x = self.norm(core_attn_out, z)
+        if rows is not None:
+            return rows.project_scatter(self.out_proj, x)
+        return self.out_proj(x)
 
 
 class _SequenceParallel(TpRowShard):
@@ -720,7 +777,9 @@ class _SequenceParallel(TpRowShard):
 
     With `sdma` (`sp_sdma.SdmaCollectives`), the decoder's reduce-scatters
     and all-gathers run on the copy engines, overlapped with the
-    hyper-connections between them (`mix_gather`).
+    hyper-connections between them (`mix_gather`); around attention, also
+    with the sub-layer's input and output projections (`project_input`,
+    `project_scatter`).
     """
 
     def __init__(self, num_tokens: int, tp_size: int, tp_rank: int, sdma=None) -> None:
@@ -735,6 +794,15 @@ class _SequenceParallel(TpRowShard):
         self.sdma = sdma if sdma is not None and sdma.fits(self.chunk) else None
         if self.sdma is not None:
             self.sdma_chunks = chunk_count(self.chunk)
+        # Each SDMA overlap is taken from the row count where it pays.
+        self.overlap_projections = self.sdma is not None and projection_overlap(
+            self.chunk, self.sdma.world
+        )
+        self.route_locally = self.sdma is not None and local_routing(
+            self.chunk, self.sdma.world
+        )
+        # The all-gather `mix_gather(defer_wait=True)` left for `project_input`.
+        self._ag_writer = None
 
     def gather(self, x: torch.Tensor) -> torch.Tensor:
         """This rank's rows -> all `[T, ...]` rows."""
@@ -761,12 +829,22 @@ class _SequenceParallel(TpRowShard):
             return pending[0].result(), pending[1]
         return pending
 
-    def mix_gather(self, hc, streams: torch.Tensor, pending):
+    def mix_gather(
+        self, hc, streams: torch.Tensor, pending, *, defer_wait=False, route=None
+    ):
         """`hc.mix_fused(streams, pending)` on this rank's rows, the mixed rows
         all-gathered. Over SDMA, each chunk of the reduce-scatter in `pending`
         is mixed as soon as it has landed and its rows pushed to the peers
-        while the next chunk is mixed."""
+        while the next chunk is mixed. With `defer_wait`, the peers' rows of
+        the result are complete only once the sub-layer's first projection
+        reads them through `project_input`.
+
+        With `route` (a MoE block's `sp_router`; over SDMA only), this rank's
+        mixed rows are also routed, range by range under the all-gather, and
+        the routes gathered: the result is then
+        `(mixed, residuals, (weights, ids))`."""
         if self.sdma is None:
+            assert route is None, "routes are gathered under the SDMA all-gather"
             mixed, residuals = hc.mix_fused(streams, pending)
             return self.gather(mixed), residuals
         block = None if pending is None else pending[0]
@@ -780,6 +858,7 @@ class _SequenceParallel(TpRowShard):
             self.chunk, self.num_tokens, per_chunk * (len(bounds) - 1)
         )
         h_out = streams if pending is None else torch.empty_like(streams)
+        routes = []
         raw_out = None
         if hc.block_inject_weight is not None:
             raw_out = streams.new_empty(streams.shape[0], hc.hc_count)
@@ -795,7 +874,88 @@ class _SequenceParallel(TpRowShard):
                     raw_out=raw_out,
                 )
                 writer.push(a, b)
+                if route is not None:
+                    # A router may return views of a buffer it reuses per call
+                    # (AITER's fused shared-expert top-k): keep a copy.
+                    routes.append(tuple(t.clone() for t in route(writer.rows(a, b))))
+        if route is not None:
+            assert not defer_wait, "routes are gathered with a waited all-gather"
+            gathered_routes = self._gather_routes(routes)
+            return writer.finish(), (h_out, raw_out), gathered_routes
+        if defer_wait:
+            assert self._ag_writer is None, "an all-gather is still unconsumed"
+            self._ag_writer = writer
+            return writer.finish(wait=False), (h_out, raw_out)
         return writer.finish(), (h_out, raw_out)
+
+    def _gather_routes(self, routes) -> tuple[torch.Tensor, torch.Tensor]:
+        """This rank's routes, one `(weights, ids)` per row range, gathered as
+        one row per token. The bytes travel as f32 words: the collective only
+        copies them, so any bit pattern (ids included) arrives unchanged."""
+        weights = torch.cat([w for w, _ in routes])
+        ids = torch.cat([i for _, i in routes])
+        rows = weights.shape[0]
+        parts = [
+            t.contiguous().view(torch.uint8).view(rows, -1) for t in (weights, ids)
+        ]
+        split = parts[0].shape[1]
+        packed = torch.cat(parts, dim=1)
+        assert packed.shape[1] % 4 == 0, packed.shape
+        gathered = self.gather(packed.view(torch.float32)).view(torch.uint8)
+        return (
+            gathered[:, :split].contiguous().view(weights.dtype),
+            gathered[:, split:].contiguous().view(ids.dtype),
+        )
+
+    def project_input(self, proj, x: torch.Tensor) -> torch.Tensor:
+        """`proj(x)` for the first reader of a `mix_gather(defer_wait=True)`
+        result: this rank's rows first, the peers' rows once they have landed,
+        so the all-gather's last transfer runs under the projection. Every op
+        is row-wise, so the rows are those of `proj(x)`; with
+        `supports_rows_out` each range is written in place. Later readers of
+        `x` see every row."""
+        writer, self._ag_writer = self._ag_writer, None
+        if writer is None:
+            return proj(x)
+        own = (self.start, min(self.start + self.chunk, self.num_tokens))
+        rest = [(0, min(own[0], self.num_tokens)), (own[1], self.num_tokens)]
+        # A row range of `out` must start 16-byte aligned for the FP8 GEMM.
+        in_place = proj.supports_rows_out() and proj.weight.shape[0] % 8 == 0
+        out = None
+        for i, (a, b) in enumerate([own, *rest]):
+            if i == 1:
+                writer.wait()
+            if b <= a:
+                continue
+            if in_place:
+                if out is None:
+                    out = x.new_empty(x.shape[0], proj.weight.shape[0])
+                proj(x[a:b], out=out[a:b])
+                continue
+            y = proj(x[a:b])
+            if out is None:
+                out = y.new_empty(x.shape[0], *y.shape[1:])
+            out[a:b] = y
+        return out
+
+    def project_scatter(self, proj, x: torch.Tensor, x_scale=None):
+        """`scatter(proj(x, x_scale))` of a row-parallel output projection.
+        Over SDMA the projection runs in row chunks, each pushed as soon as it
+        is computed (the peers' rows first), so the transfers run under the
+        projection of the rest."""
+
+        # As the layer would call it: `x_scale` only for a quantized input.
+        def call(r0: int, r1: int) -> torch.Tensor:
+            if x_scale is None:
+                return proj(x[r0:r1])
+            return proj(x[r0:r1], x_scale=x_scale[r0:r1])
+
+        if not self.overlap_projections:
+            return self.scatter(call(0, x.shape[0]))
+
+        return self.sdma.reduce_scatter(
+            call, self.chunk, self.sdma_chunks, num_tokens=self.num_tokens
+        )
 
     @classmethod
     def maybe(cls, num_tokens: int, sdma=None) -> "_SequenceParallel | None":
@@ -934,8 +1094,12 @@ class Qwen4ExpDecoderLayer(nn.Module):
         # gathered rows itself, as the unsharded path does at that size.
         quant_dtype = None if sp is not None else self._attn_input_quant_dtype()
         if sp is not None:
+            # The sub-layer's first projection waits for the peers' rows.
             mixed, (hidden_states, raw) = sp.mix_gather(
-                self.attn_hyper_connection, hidden_states, pending
+                self.attn_hyper_connection,
+                hidden_states,
+                pending,
+                defer_wait=sp.overlap_projections,
             )
             quantized = None
         elif quant_dtype is None:
@@ -950,21 +1114,25 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 )
             )
         if self.layer_type == "linear_attention":
-            sub_output = self.linear_attn(mixed, quantized)
+            sub_output = self.linear_attn(mixed, quantized, rows=sp)
         else:
             sub_output = self.self_attn(positions, mixed, quantized, rows=sp)
-        if sp is not None:
-            sub_output = sp.scatter(sub_output)
-        elif self.tp_size > 1:
+        # With `sp` the sub-layer returns its output reduce-scattered.
+        if sp is None and self.tp_size > 1:
             sub_output = tensor_model_parallel_all_reduce(sub_output)
         if sp is not None:
-            mixed, (hidden_states, raw) = sp.mix_gather(
-                self.mlp_hyper_connection, hidden_states, (sub_output, raw)
+            # Over SDMA each rank routes its own rows while they are
+            # all-gathered; RCCL's blocking all-gather has nothing to overlap.
+            route = self.mlp.sp_router() if sp.route_locally else None
+            mixed, (hidden_states, raw), *routes = sp.mix_gather(
+                self.mlp_hyper_connection, hidden_states, (sub_output, raw), route=route
             )
-            return hidden_states, (
-                sp.scatter(self.mlp(mixed, reduce_results=False)),
-                raw,
+            moe_out = (
+                self.mlp.forward_routed(mixed, *routes[0])
+                if routes
+                else self.mlp(mixed, reduce_results=False)
             )
+            return hidden_states, (sp.scatter(moe_out), raw)
         mixed, (hidden_states, raw) = self.mlp_hyper_connection.mix_fused(
             hidden_states, (sub_output, raw)
         )
@@ -1058,12 +1226,11 @@ class Qwen4ExpDecoderLayer(nn.Module):
         if sp is not None:
             mixed = sp.gather(mixed)
         if self.layer_type == "linear_attention":
-            sub_output = self.linear_attn(mixed)
+            sub_output = self.linear_attn(mixed, rows=sp)
         else:
             sub_output = self.self_attn(positions, mixed, rows=sp)
-        if sp is not None:
-            sub_output = sp.scatter(sub_output)
-        elif self.tp_size > 1:
+        # With `sp` the sub-layer returns its output reduce-scattered.
+        if sp is None and self.tp_size > 1:
             sub_output = tensor_model_parallel_all_reduce(sub_output)
         hidden_states = self.attn_hyper_connection.combine(sub_output, residual)
 

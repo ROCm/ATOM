@@ -682,13 +682,16 @@ class Qwen4ExpAttention(nn.Module):
         """`quantized` is an optional `(fp8, scale)` copy of `hidden_states`
         that an FP8 `qkv_proj` takes instead of quantizing it again; the
         indexer still reads the BF16 `hidden_states`. `rows`: the decoder's
-        token sharding, see `_select_tokens`."""
+        token sharding, see `_select_tokens`; `qkv_proj` reads its input
+        through `rows.project_input` and the output is reduce-scattered to
+        this rank's rows (`rows.project_scatter`)."""
         num_tokens = hidden_states.shape[0]
-        qkv = (
-            self.qkv_proj(hidden_states)
-            if quantized is None
-            else self.qkv_proj(quantized[0], x_scale=quantized[1])
-        )
+        if quantized is not None:
+            qkv = self.qkv_proj(quantized[0], x_scale=quantized[1])
+        elif rows is not None:
+            qkv = rows.project_input(self.qkv_proj, hidden_states)
+        else:
+            qkv = self.qkv_proj(hidden_states)
         gate, q, k, v = qkv.split(
             [self.q_size, self.q_size, self.kv_size, self.kv_size], -1
         )
@@ -718,8 +721,12 @@ class Qwen4ExpAttention(nn.Module):
             gated, gated_scale = sigmoid_mul_quant(
                 attn_out.reshape(num_tokens, -1), gate, self.o_proj.params_dtype
             )
+            if rows is not None:
+                return rows.project_scatter(self.o_proj, gated, gated_scale)
             return self.o_proj(gated, x_scale=gated_scale)
         gated = sigmoid_mul(attn_out.reshape(num_tokens, -1), gate)
+        if rows is not None:
+            return rows.project_scatter(self.o_proj, gated)
         return self.o_proj(gated)
 
     def _core(self, query, key, value, hidden_states, positions, rows=None):
