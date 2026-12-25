@@ -136,6 +136,16 @@ class RayWorkerRoleConfig:
     process_on_nodes: list[int] | None = None
     max_colocate_count: int = 1
     topology_tags: dict[str, str] = field(default_factory=dict)
+    # Placement for a worker that holds several GPUs, runs on its own image or
+    # keeps its own environment, such as an actor on another framework driving
+    # a node's trainer GPUs from one process. GPUs per worker (0 keeps the
+    # pool's share, at most one; above one, a whole number), custom Ray
+    # resources per worker (for example {"jax_trainer": 4}, which
+    # `ray start --resources` gives that image's nodes), and a Ray runtime_env
+    # for the worker, under the launch hook's patch.
+    gpus_per_worker: float = 0.0
+    resources: dict[str, float] = field(default_factory=dict)
+    runtime_env: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass

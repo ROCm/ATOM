@@ -7,7 +7,8 @@
 Every trainer (RLTrainer, AsyncRLTrainer, OPDTrainer, SpecDistillTrainer)
 calls ``check_setup`` before any model loads: an option set on a path that
 would ignore it, or apply it wrongly, is refused, and so is a reference-KL
-estimator the loss cannot form.
+estimator the loss cannot form. So is an option the configured actor class
+does not declare it serves (``ACTOR_NEEDS``).
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from atomrl.core.config import MEGATRON_NATIVE_ONLY_OPTIONS, AtomRLConfig
+from atomrl.core.types import TrainingBackend
 
 
 @dataclass(frozen=True)
@@ -30,6 +32,11 @@ class TrainerPath:
     trainer: str
     megatron_native: bool = False
     rollout: str = ""
+    # What the configured actor class declares it serves (its ``capabilities``),
+    # or None for the built-in torch actor, whose options OPTIONS keys on the
+    # training backend.
+    actor_capabilities: frozenset[str] | None = None
+    actor: str = ""
 
     @property
     def on_ray(self) -> bool:
@@ -45,6 +52,18 @@ class Option:
 
 def _megatron_native(_cfg: AtomRLConfig, path: TrainerPath) -> bool:
     return path.trainer == "rl" and path.megatron_native
+
+
+def _actor_serves(capability: str) -> Callable[[AtomRLConfig, TrainerPath], bool]:
+    """Honoured by RLTrainer's built-in actor under megatron_native, or by an
+    actor class that declares ``capability``."""
+
+    def honoured(cfg: AtomRLConfig, path: TrainerPath) -> bool:
+        if path.actor_capabilities is None:
+            return _megatron_native(cfg, path)
+        return path.trainer == "rl" and capability in path.actor_capabilities
+
+    return honoured
 
 
 def _capped_prompts(cfg: AtomRLConfig, path: TrainerPath) -> bool:
@@ -125,13 +144,15 @@ OPTIONS: dict[str, Option] = {
     ),
     "policy.lr_warmup_init": Option(
         lambda cfg: cfg.policy.lr_warmup_init != 0.0,
-        _megatron_native,
-        "RLTrainer with policy.training_backend='megatron_native'",
+        _actor_serves("lr_warmup_init"),
+        "RLTrainer with policy.training_backend='megatron_native', or an actor "
+        "class that declares lr_warmup_init",
     ),
     "policy.training.megatron_cfg.freeze_moe_router": Option(
         lambda cfg: cfg.policy.training.megatron_cfg.freeze_moe_router,
-        _megatron_native,
-        "RLTrainer with policy.training_backend='megatron_native'",
+        _actor_serves("freeze_moe_router"),
+        "RLTrainer with policy.training_backend='megatron_native', or an actor "
+        "class that declares freeze_moe_router",
     ),
     "policy.max_prompt_length": Option(
         lambda cfg: cfg.policy.max_prompt_length > 0,
@@ -143,10 +164,12 @@ OPTIONS: dict[str, Option] = {
     ),
     "algorithm.force_on_policy_ratio": Option(
         lambda cfg: cfg.algorithm.force_on_policy_ratio,
-        lambda cfg, path: _megatron_native(cfg, path) and path.on_ray,
+        lambda cfg, path: _actor_serves("force_on_policy_ratio")(cfg, path)
+        and path.on_ray,
         "RLTrainer's Ray controller path (controller.ray.enabled) with "
         "policy.training_backend='megatron_native', whose training forward "
-        "gives the old log-probs",
+        "gives the old log-probs, or an actor class that declares "
+        "force_on_policy_ratio",
     ),
     "rollout_correction.rollout_is_batch_normalize with "
     "algorithm.force_on_policy_ratio": Option(
@@ -211,7 +234,94 @@ OPTIONS: dict[str, Option] = {
         "policy.max_total_sequence_length, answered with an empty response, "
         "does not have; set max_prompt_length below it",
     ),
+    "assembly.role_impl_keys.actor": Option(
+        lambda cfg: _actor_key(cfg) != "actor.default",
+        lambda cfg, path: path.trainer == "rl" and path.on_ray,
+        "RLTrainer's Ray controller path (controller.ray.enabled), which builds "
+        "its actor group from the registry",
+    ),
 }
+
+
+def _actor_key(cfg: AtomRLConfig) -> str:
+    keys = getattr(getattr(cfg, "assembly", None), "role_impl_keys", None) or {}
+    return str(keys.get("actor", "actor.default"))
+
+
+def _reference_kl(cfg: AtomRLConfig) -> bool:
+    return cfg.algorithm.reference_kl_coeff > 0.0
+
+
+# For an actor class that declares its capabilities: what each option needs it
+# to declare, besides those OPTIONS keys on a capability (``_actor_serves``).
+# Its loss family (``loss:<algorithm.name>``) and its weight-sync sender are
+# checked as well, and policy.training_backend, which only the built-in actor
+# reads, is refused unless left at its default.
+ACTOR_NEEDS: dict[str, tuple[Callable[[AtomRLConfig], bool], str]] = {
+    "controller.ray.ref_in_actor": (
+        lambda cfg: bool(cfg.controller.ray.ref_in_actor and _reference_kl(cfg)),
+        "ref_in_actor",
+    ),
+    "controller.ray.fuse_actor_ref": (
+        lambda cfg: bool(cfg.controller.ray.fuse_actor_ref and _reference_kl(cfg)),
+        "fuse_actor_ref",
+    ),
+    "moe.r3": (
+        lambda cfg: bool(cfg.moe.r3.enabled or cfg.moe.r3.rollout_replay),
+        "r3",
+    ),
+    "algorithm.score_centering.enabled": (
+        lambda cfg: bool(cfg.algorithm.score_centering.enabled),
+        "score_centering",
+    ),
+    "quantization.training.fp8": (
+        lambda cfg: bool(cfg.quantization.training.fp8),
+        "fp8_training",
+    ),
+}
+
+
+def _weight_sync_senders(cfg: AtomRLConfig) -> set[str]:
+    """The actor capabilities, any one of which serves ``weight_sync.backend``."""
+    backend = str(cfg.weight_sync.backend)
+    if backend == "auto":
+        # CUDA IPC to a replica on each actor's GPU, or else files.
+        return {"weight_sync:ipc", "weight_sync:shared_folder"}
+    return {f"weight_sync:{backend}"}
+
+
+def refuse_actor_gaps(cfg: AtomRLConfig, path: TrainerPath) -> None:
+    """Raise for every option set in ``cfg`` that the actor class of ``path``
+    does not declare it serves; a no-op for the built-in torch actor."""
+    capabilities = path.actor_capabilities
+    if capabilities is None:
+        return
+    gaps = [
+        f"{name} needs {capability!r}"
+        for name, (is_set, capability) in ACTOR_NEEDS.items()
+        if is_set(cfg) and capability not in capabilities
+    ]
+    loss = f"loss:{str(cfg.algorithm.name).lower()}"
+    if loss not in capabilities:
+        gaps.append(f"algorithm.name={cfg.algorithm.name!r} needs {loss!r}")
+    backend = str(cfg.policy.training_backend)
+    if backend != TrainingBackend.FSDP2.value:
+        gaps.append(
+            f"policy.training_backend={backend!r} picks the built-in actor's "
+            "engine, which this actor class replaces; leave it unset"
+        )
+    if path.on_ray:
+        senders = _weight_sync_senders(cfg)
+        if not senders & capabilities:
+            gaps.append(
+                f"weight_sync.backend={cfg.weight_sync.backend!r} needs one of "
+                f"{sorted(senders)}"
+            )
+    if gaps:
+        raise ValueError(
+            f"the actor class {path.actor or '(configured)'} does not serve this "
+            "run: " + "; ".join(gaps) + f". It declares {sorted(capabilities)}."
+        )
 
 
 def refuse_unhonoured(cfg: AtomRLConfig, path: TrainerPath) -> None:
@@ -229,10 +339,11 @@ def refuse_unhonoured(cfg: AtomRLConfig, path: TrainerPath) -> None:
 
 def check_setup(cfg: AtomRLConfig, path: TrainerPath) -> None:
     """What every trainer refuses before a model loads: an option ``path``
-    does not honour (``OPTIONS``), and, where the algorithm adds the reference
-    KL to its loss (``kl_coeff`` above 0), a ``kl_penalty`` that loss cannot
-    form."""
+    does not honour (``OPTIONS``), one its actor class does not declare it
+    serves (``ACTOR_NEEDS``), and, where the algorithm adds the reference KL to
+    its loss (``kl_coeff`` above 0), a ``kl_penalty`` that loss cannot form."""
     refuse_unhonoured(cfg, path)
+    refuse_actor_gaps(cfg, path)
     if cfg.algorithm.reference_kl_coeff > 0.0:
         from atomrl.algorithms.loss_functions import reference_kl_kind
 

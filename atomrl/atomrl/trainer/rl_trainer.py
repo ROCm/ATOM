@@ -593,8 +593,10 @@ class RLTrainer:
     launch_hook: LaunchHook = NULL_LAUNCH_HOOK
     _insight_sync_id: int = 0
 
-    def __init__(self, config: AtomRLConfig) -> None:
+    def __init__(self, config: AtomRLConfig, actor_cls: type | None = None) -> None:
         self.config = config
+        if actor_cls is not None:
+            self._actor_cls = actor_cls
         self.global_step: int = 0
         self.last_metrics: dict[str, float] = {}
         self.callbacks: list[Callback] = []
@@ -637,7 +639,7 @@ class RLTrainer:
         self._ref_wg: RayWorkerGroup | None = None
         self._ref_in_actor = False
         self._in_loss_rollout_is: dict[str, Any] | None = None
-        self._actor_mp: int = 1  # Megatron model-parallel size (TP*PP*CP)
+        self._actor_mp: int = 1  # model-parallel size (Megatron's TP*PP*CP)
         self._actor_dp_size: int = (
             0  # data-parallel size (0 => not queried; fallback below)
         )
@@ -989,6 +991,45 @@ class RLTrainer:
         except (AttributeError, TypeError, ValueError):
             tp = pp = cp = 1
         return max(1, tp * pp * cp)
+
+    def _set_actor_mesh(self, actor_role: Any) -> None:
+        """Model parallelism (TP/PP/CP) makes the actor world a DP x (TP,PP,CP)
+        mesh. All model-parallel members of one DP shard must
+        receive the SAME data shard, so we build ``mesh_mapping`` from each
+        actor's real DP rank (robust to Megatron's rank ordering) and normalize
+        the loss by pure DP size (num_workers // (tp*pp*cp)), not num_workers.
+        The built-in actor's mesh follows from its training backend; an actor
+        class that declares capabilities reports its own."""
+        infos = None
+        if self._actor_capabilities is None:
+            self._actor_mp = self._compute_actor_mp()
+            if self._actor_mp > 1:
+                infos = self._actor_wg.execute_all_sync("get_mp_info")
+        else:
+            infos = self._actor_wg.execute_all_sync("get_mp_info")
+            self._actor_mp = self._reported_actor_mp(infos)
+        if self._actor_mp > 1:
+            mesh = [int(info["dp_rank"]) for info in infos]
+            self._actor_dp_size = int(infos[0]["dp_size"])
+            actor_role.mesh_mapping = mesh
+            logger.info(
+                "Model-parallel=%d: actor DP=%d, mesh_mapping=%s",
+                self._actor_mp,
+                self._actor_dp_size,
+                mesh,
+            )
+
+    @staticmethod
+    def _reported_actor_mp(infos: list[dict[str, Any]]) -> int:
+        """Workers per DP shard, from each actor worker's ``get_mp_info``."""
+        dp_sizes = {int(info["dp_size"]) for info in infos}
+        dp = dp_sizes.pop() if len(dp_sizes) == 1 else 0
+        if dp < 1 or len(infos) % dp:
+            raise ValueError(
+                f"{len(infos)} actor workers report DP sizes "
+                f"{sorted({int(info['dp_size']) for info in infos})}"
+            )
+        return len(infos) // dp
 
     def _critic_config_dict(self) -> dict[str, Any]:
         """The config the trainer builds its ``CriticWorker`` from."""
@@ -1722,7 +1763,11 @@ class RLTrainer:
 
         fp8_sync = self.config.weight_sync.resolve_fp8_quantize()
         separated = getattr(self, "_rollout_wg", None) is not None
-        if separated or not self._ipc_endpoints_match_actors(mgr):
+        if (
+            separated
+            or not self._actor_sends_ipc
+            or not self._ipc_endpoints_match_actors(mgr)
+        ):
             if fp8_sync:
                 # The safetensors fallback exports BF16 through disk and has no
                 # quantization hook, so honouring fp8_quantize here would silently
@@ -2155,6 +2200,7 @@ class RLTrainer:
                 pool=rollout_pool,
                 num_workers=rollout_role.num_workers,
                 worker_kwargs={},
+                **self._role_placement(rollout_role),
             )
             self._rollout_wg.start()
             logger.info(
@@ -2164,12 +2210,15 @@ class RLTrainer:
 
         use_ref = kl_coeff > 0.0
         self._ref_in_actor = bool(use_ref and ray_cfg.ref_in_actor)
+        actor_cls = self._actor_cls
         if self._ref_in_actor:
-            if not self._megatron_native:
+            if not self._actor_holds_reference:
                 raise ValueError(
                     "controller.ray.ref_in_actor runs the reference forward through "
-                    "the actor's Megatron model; policy.training_backend="
-                    f"{self.config.policy.training_backend!r}"
+                    "the actor's own model, which the built-in actor holds only "
+                    "under Megatron; policy.training_backend="
+                    f"{self.config.policy.training_backend!r}, actor "
+                    f"{actor_cls.__name__}"
                 )
             if ray_cfg.fuse_actor_ref:
                 raise ValueError(
@@ -2181,7 +2230,7 @@ class RLTrainer:
                     "controller.ray.fuse_actor_ref requires actor/ref num_workers to match."
                 )
             fused_cls = create_fused_worker_cls(
-                {"actor": AtomActorWorker, "ref": RefPolicyWorker},
+                {"actor": actor_cls, "ref": RefPolicyWorker},
                 name="ActorRefFusedWorker",
             )
             fused_wg = RayWorkerGroup(
@@ -2193,6 +2242,7 @@ class RLTrainer:
                 detached=actor_role.detached,
                 role="actor+ref",
                 launch_hook=self.launch_hook,
+                **self._role_placement(actor_role),
             )
             fused_wg.start()
             self._rendezvous_ray_group(fused_wg)
@@ -2208,7 +2258,7 @@ class RLTrainer:
             self._ref_wg.setup_dispatch_collect_info()
         else:
             self._actor_wg = RayWorkerGroup(
-                worker_cls=AtomActorWorker,
+                worker_cls=actor_cls,
                 pool=actor_pool,
                 num_workers=actor_workers,
                 worker_kwargs={"config": cfg_dict},
@@ -2216,6 +2266,7 @@ class RLTrainer:
                 detached=actor_role.detached,
                 role="actor",
                 launch_hook=self.launch_hook,
+                **self._role_placement(actor_role),
             )
             self._actor_wg.start()
             self._rendezvous_ray_group(self._actor_wg)
@@ -2228,23 +2279,7 @@ class RLTrainer:
                 # Before _try_resume_ray_checkpoint: the reference is the initial model.
                 self._actor_wg.call_all("snapshot_reference_weights")
 
-        # Megatron model-parallel (TP/PP/CP): the actor world is a
-        # DP x (TP,PP,CP) mesh. All model-parallel members of one DP shard must
-        # receive the SAME data shard, so we build ``mesh_mapping`` from each
-        # actor's real DP rank (robust to Megatron's rank ordering) and normalize
-        # the loss by pure DP size (num_workers // (tp*pp*cp)), not num_workers.
-        self._actor_mp = self._compute_actor_mp()
-        if self._actor_mp > 1 and self._actor_wg is not None:
-            infos = self._actor_wg.execute_all_sync("get_mp_info")
-            mesh = [int(info["dp_rank"]) for info in infos]
-            self._actor_dp_size = int(infos[0]["dp_size"])
-            actor_role.mesh_mapping = mesh
-            logger.info(
-                "Megatron model-parallel=%d: actor DP=%d, mesh_mapping=%s",
-                self._actor_mp,
-                self._actor_dp_size,
-                mesh,
-            )
+        self._set_actor_mesh(actor_role)
 
         self._try_resume_ray_checkpoint()
 
@@ -2266,6 +2301,7 @@ class RLTrainer:
                 detached=ref_role.detached,
                 role="ref",
                 launch_hook=self.launch_hook,
+                **self._role_placement(ref_role),
             )
             self._ref_wg.start()
             self._rendezvous_ray_group(self._ref_wg)
@@ -5611,7 +5647,8 @@ class RLTrainer:
         rollout_log_probs: torch.Tensor,
         response_mask: torch.Tensor,
     ) -> dict[str, float]:
-        """NeMo-RL's ``token_mult_prob_error``: mean of exp(|logp_train - logp_rollout|).
+        """NeMo-RL's ``token_mult_prob_error``: mean of exp(|logp_train - logp_rollout|),
+        and the largest |logp_train - logp_rollout|, which no mean shows.
 
         Same frame and width handling as ``_mismatch_by_response_position``.
         The rollout is read as reported, exact zeros included, as NeMo-RL does:
@@ -5629,10 +5666,10 @@ class RLTrainer:
         delta = (
             rollout_log_probs[..., :width].float() - old_log_probs[..., :width].float()
         )
+        gap = delta[mask].abs()
         return {
-            "rollout_corr/token_mult_prob_error": float(
-                torch.exp(delta[mask].abs()).mean()
-            )
+            "rollout_corr/token_mult_prob_error": float(torch.exp(gap).mean()),
+            "rollout_corr/max_abs_diff": float(gap.max()),
         }
 
     @staticmethod
@@ -5673,6 +5710,9 @@ class RLTrainer:
         n = self._actor_wg.num_workers
         batch.meta.setdefault("global_batch_size", batch.batch_size)
         self._balance_rows_across_workers(batch, n)
+        # Actors get CPU tensors and place them themselves: a CUDA tensor pickles
+        # with its device, which an actor without torch's CUDA cannot restore.
+        batch = batch.cpu()
 
         import ray
 
@@ -5928,7 +5968,11 @@ class RLTrainer:
         """Whether the actors train with megatron_native, the one backend whose
         update holds the reference policy in place and forms the old log-probs
         and the rollout IS in its own forward (``controller.ray.ref_in_actor``,
-        ``algorithm.force_on_policy_ratio``)."""
+        ``algorithm.force_on_policy_ratio``). ``policy.training_backend`` picks
+        the built-in actor's engine; an actor class that declares capabilities
+        trains with its own."""
+        if self._actor_capabilities is not None:
+            return False
         backend = str(self.config.policy.training_backend).lower().replace("-", "_")
         return backend == "megatron_native"
 
@@ -5953,7 +5997,65 @@ class RLTrainer:
 
     @property
     def _trainer_path(self) -> TrainerPath:
-        return TrainerPath("rl", self._megatron_native, self._rollout_kind)
+        return TrainerPath(
+            "rl",
+            self._megatron_native,
+            self._rollout_kind,
+            actor_capabilities=self._actor_capabilities,
+            actor=self._actor_cls.__name__,
+        )
+
+    @functools.cached_property
+    def _actor_cls(self) -> type:
+        """The actor worker class ``assembly.role_impl_keys.actor`` names: the
+        built-in torch actor by default, or one from the worker-role registry,
+        which other packages extend through entry points. A trainer built by
+        the runtime assembler is given the class the assembler resolved."""
+        assembly = getattr(self.config, "assembly", None)
+        key = str((getattr(assembly, "role_impl_keys", None) or {}).get("actor", ""))
+        if key in ("", "actor.default"):
+            return AtomActorWorker
+        from atomrl.controller.worker_group_factory import resolve_worker_class
+
+        return resolve_worker_class(key)
+
+    @property
+    def _actor_capabilities(self) -> frozenset[str] | None:
+        """What the actor class declares it serves, or None for the built-in
+        torch actor, whose options follow from the training backend."""
+        declared = getattr(self._actor_cls, "capabilities", None)
+        return None if declared is None else frozenset(declared)
+
+    @property
+    def _actor_holds_reference(self) -> bool:
+        capabilities = self._actor_capabilities
+        if capabilities is None:
+            return self._megatron_native
+        return "ref_in_actor" in capabilities
+
+    @property
+    def _actor_sends_ipc(self) -> bool:
+        capabilities = self._actor_capabilities
+        return capabilities is None or "weight_sync:ipc" in capabilities
+
+    @property
+    def _sync_before_first_rollout(self) -> bool:
+        """Whether a fresh start syncs the actor's weights before it rolls out.
+
+        The built-in actor and the rollout load one checkpoint; an actor on
+        another framework holds its own conversion of it, so the rollout never
+        samples from weights the actor does not hold.
+        """
+        return self._actor_capabilities is not None
+
+    @staticmethod
+    def _role_placement(role: Any) -> dict[str, Any]:
+        """A role's placement fields, as RayWorkerGroup takes them."""
+        return {
+            "gpus_per_worker": float(getattr(role, "gpus_per_worker", 0.0) or 0.0),
+            "resources": dict(getattr(role, "resources", None) or {}),
+            "runtime_env": dict(getattr(role, "runtime_env", None) or {}),
+        }
 
     def _force_on_policy_ratio(self) -> bool:
         """Whether ``algorithm.force_on_policy_ratio`` is on, handing rollout IS
@@ -6008,6 +6110,12 @@ class RLTrainer:
                     "Resume: syncing restored actor weights to Ray rollout before first rollout."
                 )
                 self._sync_weights_ipc()
+        elif use_ray_rollout and self._sync_before_first_rollout:
+            logger.info(
+                "Syncing the actor's initial weights to the Ray rollout before the "
+                "first rollout."
+            )
+            self._sync_weights_ipc()
 
         # Policy version loaded in the rollout engine, counted in optimizer steps.
         rollout_version = start_step
