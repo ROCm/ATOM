@@ -154,6 +154,7 @@ def test_middle_prefill_draft_preserves_position_axes(
         model=draft_model,
         prepare_inputs=lambda _: torch.tensor([tokens - 1], device=device),
         aux_for=lambda _: None,
+        _draft_returns_head_input=False,
         runner=SimpleNamespace(
             tokenID_processor=SimpleNamespace(
                 input_ids=SimpleNamespace(gpu=torch.arange(tokens + 1, device=device))
@@ -519,7 +520,7 @@ def test_mtp_shared_projection_uses_full_width_hidden_norm():
     from atom.models.qwen4_exp_mtp import Qwen4ExpMultiTokenPredictor
 
     class IdentityDecoder(torch.nn.Module):
-        def forward(self, positions, hidden, input_ids):
+        def forward(self, positions, hidden, input_ids, selected_rows=None):
             return hidden
 
     torch.manual_seed(17)

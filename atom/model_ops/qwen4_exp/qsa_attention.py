@@ -82,7 +82,12 @@ from atom.model_ops.qwen4_exp.qsa_cache_rules import (
 from atom.plugin.prepare import is_plugin_mode
 from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
-from atom.utils.region_graph import eager_region, on_scheduled_rows, takes_region
+from atom.utils.region_graph import (
+    eager_region,
+    on_scheduled_rows,
+    scheduled_rows,
+    takes_region,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -602,8 +607,12 @@ class Qwen4ExpAttention(nn.Module):
         qsa,
         rows=None,
         out: torch.Tensor | None = None,
+        selected_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Update both index caches, then return the per-token selection.
+
+        `selected_rows`: every row updates the index caches, but only
+        these rows (indices into the forward's rows) are scored and selected.
 
         The indexer is replicated, so with `rows` (the caller's token sharding:
         `start`, `chunk`, `num_tokens` and a row `gather`) each rank scores and
@@ -665,6 +674,22 @@ class Qwen4ExpAttention(nn.Module):
             )
 
         allow_flydsl = get_forward_context().context.is_prefill
+        if selected_rows is not None:
+            # One selected row per request: a decode-shaped batch, which the
+            # FlyDSL prefill scorer must not take.
+            return qsa_select_paged_tokens(
+                index_q.index_select(0, selected_rows),
+                self.compressed_key_cache,
+                qsa.block_tables,
+                qsa.token_to_req.index_select(0, selected_rows),
+                qsa.logical_positions.index_select(0, selected_rows),
+                qsa.seq_lens,
+                self.indexer.token_topk,
+                self.indexer.compress_ratio,
+                max_seq_len=qsa.max_seq_len,
+                allow_flydsl=False,
+                compressed_k_scale=self.compressed_key_scale,
+            )
         if rows is None:
             return qsa_select_paged_tokens(
                 index_q,
@@ -713,11 +738,14 @@ class Qwen4ExpAttention(nn.Module):
         hidden_states: torch.Tensor,
         quantized: tuple[torch.Tensor, torch.Tensor] | None = None,
         rows=None,
+        selected_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """`quantized` is an optional `(fp8, scale)` copy of `hidden_states`
         that an FP8 `qkv_proj` takes instead of quantizing it again; the
         indexer still reads the BF16 `hidden_states`. `rows`: the decoder's
-        token sharding, see `_select_tokens`."""
+        token sharding, see `_select_tokens`. `selected_rows` (the MTP
+        draft's prefill): every row writes its K/V and index keys, only the
+        selected rows attend, and the output has one row per entry."""
         num_tokens = hidden_states.shape[0]
         qkv = (
             self.qkv_proj(hidden_states)
@@ -736,7 +764,14 @@ class Qwen4ExpAttention(nn.Module):
             k.view(num_tokens, self.num_kv_heads, self.head_dim),
         )
         value = v.view(num_tokens, self.num_kv_heads, self.head_dim)
-        if not (self.may_take_region and takes_region(num_tokens)):
+        if selected_rows is not None:
+            assert rows is None, "selected_rows runs without token sharding"
+            attn_out = self._core_selected_rows(
+                query, key, value, hidden_states, positions, selected_rows
+            )
+            gate = gate.index_select(0, selected_rows)
+            num_tokens = selected_rows.shape[0]
+        elif not (self.may_take_region and takes_region(num_tokens)):
             # Nothing records and every row is scheduled: the region and the
             # row cut would only call `_core_rows` on these tensors.
             attn_out = self._core_rows(
@@ -811,6 +846,41 @@ class Qwen4ExpAttention(nn.Module):
                     ),
                 )
         return attn_out
+
+    def _core_selected_rows(
+        self, query, key, value, hidden_states, positions, selected_rows
+    ):
+        """`_core_rows` with the cache writes over every scheduled
+        row and the selection and attention over the `selected_rows` only.
+        Each row's attention reads only the caches, so the selected rows
+        select what the full pass selects for them up to the index scorer's
+        FP32 rounding (the scorer kernel follows the row count, and the
+        selected rows, one per request, never take the FlyDSL prefill scorer,
+        so the full pass and the selected rows can be scored by different
+        kernels); the attention output can differ in the last BF16 bit (the
+        KV split count follows the row count)."""
+        live = scheduled_rows(hidden_states.shape[0])
+        if live != hidden_states.shape[0]:
+            query, key, value, hidden_states = (
+                t[:live] for t in (query, key, value, hidden_states)
+            )
+            positions = positions[..., :live]
+        qsa = get_forward_context().attn_metadata.qsa_metadata
+        if qsa is None:
+            out = self._profile_attention(query, key, value, hidden_states, positions)
+            return out.index_select(0, selected_rows)
+        qsa = qsa.for_tokens(live)
+        self._store_kv(key, value, qsa.slot_mapping)
+        selected = self._select_tokens(
+            hidden_states, positions, qsa, selected_rows=selected_rows
+        )
+        return self._attend(
+            query.index_select(0, selected_rows),
+            selected,
+            qsa.block_tables,
+            qsa.token_to_req.index_select(0, selected_rows),
+            None,
+        )
 
     def _flydsl_attention(self, query, key, value, plan, qsa):
         """aiter FlyDSL sparse attention for an eager prefill, or None for the
