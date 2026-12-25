@@ -36,7 +36,8 @@ RACE_SLOTS = 3
 Q_SLOTS = 3
 #: What the stores start filled with: rows nothing writes compare alike.
 UNWRITTEN = -7
-# |log Z| and |q(x)| differences (``test_deepseek_v41_mono_race_head_launch``'s)
+# |log Z| and |q(x)| differences: the two races sum the same fp32 terms in
+# another order (seen: 2.4e-7 and 2.8e-9)
 LOGZ_TOL = 2e-5
 Q_TOL = 1e-5
 
@@ -96,9 +97,9 @@ def _drafted(seed):
     return ids, q_store, work, (anchor, w1, w2, q_row_base, temps, seed_t, stride)
 
 
-def _check(ids, q_store, work, rest, check=None):
+def _check(ids, q_store, work, rest, check=None, group=None):
     """`race_check_block` of the block, tallied into ``check`` (new buffers
-    where None)."""
+    where None), its records crossing ``group`` (none where None)."""
     anchor, w1, w2, q_row_base, temps, seed_t, stride = rest
     if check is None:
         check = race_check_buffers(work, q_store, len(TEMPS), STEPS)
@@ -115,7 +116,7 @@ def _check(ids, q_store, work, rest, check=None):
         work,
         check,
         0,
-        None,
+        group,
     )
     torch.cuda.synchronize()
     return check
@@ -131,13 +132,14 @@ def _rows(bases):
     ).to(DEV)
 
 
+@pytest.mark.parametrize("group", [None, _OneRank()], ids=["no group", "tp group"])
 @pytest.mark.parametrize("seed", [1234, -77])
-def test_race_check_block_redraws_race_sample_blocks_ids_and_stores(seed):
+def test_race_check_block_redraws_race_sample_blocks_ids_and_stores(seed, group):
     ids, q_store, work, rest = _drafted(seed)
     raced = torch.tensor([b >= 0 for b in RACE_BASE], device=DEV)
     assert ((ids[raced] >= 0) & (ids[raced] < VOCAB)).all(), ids
     before = [t.clone() for t in (*q_store, work.store.logits, work.store.row_stats)]
-    check = _check(ids, q_store, work, rest)
+    check = _check(ids, q_store, work, rest, group=group)
     # the tally: no id differs, every race row checked, M the same, log Z and
     # q(x) to fp32 rounding
     miss, checked, dm, dlogz, dq = check.stats.tolist()
