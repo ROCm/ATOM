@@ -77,7 +77,7 @@ from typing import Any
 
 import torch
 
-from atom.kv_transfer.offload._offload_common import wait_forward_fence
+from atom.kv_transfer.offload._offload_common import wait_producer_fence
 from atom.model_engine.state_offload import StateOffloadIndex
 from atom.plugin.vllm.kv_transfer.boundary_planner import (
     NULL_BLOCK_ID,
@@ -399,7 +399,7 @@ class KdaStateTier:
     def submit_load(self, load: KdaLoad, producer_event) -> None:
         """Restore the boundary state named by *load* into its blocks.
 
-        ``producer_event`` is the event of the step's ``ForwardFence``: the
+        ``producer_event`` is the event of the step's ``ProducerFence``: the
         blocks' previous owner may still have a forward running that writes
         them. None, when it could not be recorded, fails the load.
         """
@@ -452,7 +452,7 @@ class KdaStateTier:
         ok = False
         try:
             if load.block_ids and all(b > NULL_BLOCK_ID for b in load.block_ids):
-                wait_forward_fence(producer_event, "load")
+                wait_producer_fence(producer_event, "load")
                 ok = bool(self._codec.get(int(load.prefix_hash), load.block_ids))
         except Exception:  # a failed load is a normal path
             # LMCache's LRU can drop bytes under a hash the index still

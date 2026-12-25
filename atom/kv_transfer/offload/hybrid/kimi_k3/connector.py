@@ -422,7 +422,7 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
     def _start_state_loads(self, metadata) -> None:
         """Hand this step's state loads to the tier's executor.
 
-        The load thread waits on the step's `forward_fence` before it writes: the
+        The load thread waits on the step's `producer_fence` before it writes: the
         request that now owns the slot is parked, but the slot's previous owner
         may still have a forward running that writes it. `unpack` synchronizes
         its own stream before it returns, which covers the new owner's reads.
@@ -452,7 +452,7 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
             self._fail_state_loads(loads)
             return
         deadline = self._state_transfer_deadline(metadata)
-        producer_event = self.forward_fence.record()
+        producer_event = self.producer_fence.record()
         for req_id, h, group in loads:
             # Isolate each submit (finding #4): a shut-down executor or an OS
             # thread refusal fails only this load -- settle its state leg False
@@ -477,7 +477,7 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
         of the KV pool and pinned by the engine, so the packer gathers straight
         from where they sit. A checkpoint is READY once the batch carrying its
         slot->PAGE copy was issued, not once the copy ran, so every store waits
-        on the step's `forward_fence`, which is behind that copy too.
+        on the step's `producer_fence`, which is behind that copy too.
 
         A store with no tier is reported failed rather than dropped -- the
         engine holds those units pinned against a report, and silence would
@@ -495,7 +495,7 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
             for op, _units in stores:
                 self._store_failed_no_tier.add(op)
             return
-        producer_event = self.forward_fence.record()
+        producer_event = self.producer_fence.record()
         if producer_event is None:
             for op, _units in stores:
                 self._store_failed_no_tier.add(op)

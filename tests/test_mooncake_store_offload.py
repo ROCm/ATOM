@@ -4876,7 +4876,7 @@ def _dispatch_loads(worker, loads):
 
 
 def _fence_events(monkeypatch, *, fail=False):
-    """The events the worker's `forward_fence` records, in order. `fail`: every
+    """The events the worker's `producer_fence` records, in order. `fail`: every
     record raises, as on a sticky HIP error. A host wait marks its event."""
     events = []
 
@@ -4902,7 +4902,7 @@ def test_a_side_stream_load_takes_the_event_the_steps_saves_get(
 ):
     """A step of middle prefill chunks returns at enqueue, and a request freed
     after it gives its blocks to the next load while that chunk still runs: on
-    side streams every load of a step gets the step's one `forward_fence` event,
+    side streams every load of a step gets the step's one `producer_fence` event,
     the one its saves get; on the forward's stream the loads get none, the
     stream orders the unpack."""
     recorded = _fence_events(monkeypatch)
@@ -4963,7 +4963,7 @@ def test_a_side_stream_load_waits_for_the_steps_event_on_the_gpu_not_the_host(
     assert gpu.load_events and gpu.load_events == [events[0]] * len(gpu.load_events)
 
 
-def test_a_lost_step_fence_fails_the_loads_and_the_saves_each_on_its_path(
+def test_a_lost_producer_fence_fails_the_loads_and_the_saves_each_on_its_path(
     cluster, make_worker, monkeypatch, caplog
 ):
     """An event the dispatch could not record fails the step's loads (unread,
@@ -4990,7 +4990,7 @@ def test_a_lost_step_fence_fails_the_loads_and_the_saves_each_on_its_path(
     assert rejected == [save.req_id]
     assert gpu.calls == []
     # The load's own refusal, not a raise caught by `_guard`.
-    assert "its load fence could not be recorded" in caplog.text
+    assert "its producer fence could not be recorded" in caplog.text
     assert "_do_load_req failed" not in caplog.text
 
 

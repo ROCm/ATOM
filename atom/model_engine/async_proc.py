@@ -264,7 +264,7 @@ class AsyncIOProc:
         import torch
 
         # The runner's device, which only the runner's thread set: on this
-        # thread the current stream, which a load fence is recorded on, would
+        # thread the current stream, which a producer fence is recorded on, would
         # otherwise be cuda:0's on every rank. Bound before the first meta, a
         # failure reported like one of the meta's.
         device_bound = False

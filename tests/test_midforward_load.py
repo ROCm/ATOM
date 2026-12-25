@@ -497,7 +497,7 @@ def test_a_wake_runs_a_pass_while_a_forward_is_awaited_and_only_then():
 def test_the_side_channel_binds_the_runners_device_before_its_first_meta(
     monkeypatch,
 ):
-    """A load fence `start_load_kv` records on this thread takes its current
+    """A producer fence `start_load_kv` records on this thread takes its current
     stream: without the runner's device bound here it is cuda:0's on every
     rank, and the load waits on another GPU's stream."""
     import torch

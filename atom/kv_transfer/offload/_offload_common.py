@@ -129,9 +129,9 @@ def pp_aware_rank_and_world(config, tp) -> tuple[int, int]:
 # (`StateOffloadTier`) both copy device memory a forward wrote, from a thread of
 # their own. Both follow one contract:
 #
-# * Fence. Every save of a step is handed the step's one event (`ForwardFence`),
+# * Fence. Every save of a step is handed the step's one event (`ProducerFence`),
 #   behind the writes the step's saves read. The save thread host-waits on it
-#   (`wait_forward_fence`) before it reads the source; the KV save also passes it
+#   (`wait_producer_fence`) before it reads the source; the KV save also passes it
 #   to LMCache's `store()`, whose pack stream waits on it. A fence that cannot be
 #   recorded fails the step's saves before anything reads; one that raises while
 #   waited on fails that save.
@@ -145,7 +145,7 @@ def pp_aware_rank_and_world(config, tp) -> tuple[int, int]:
 #   without it (Kimi-K3) the terminal releases the source.
 
 
-# -- forward fence ------------------------------------------------------------
+# -- producer fence -----------------------------------------------------------
 #
 # A load off the forward's stream needs the same event: it writes KV blocks or a
 # state slot whose previous owner may still have a forward running that writes
@@ -157,7 +157,7 @@ def pp_aware_rank_and_world(config, tp) -> tuple[int, int]:
 # LMCache paths cannot rule such a kernel out, so they always wait on the host.
 
 
-class ForwardFence:
+class ProducerFence:
     """One connector step's event, behind every forward enqueued before it.
 
     `start_load_kv` resets it, and the step's first leg that needs it records it.
@@ -181,7 +181,7 @@ class ForwardFence:
         """The step's event, recorded on the current stream by its first call.
 
         None, for the whole step, on a HIP error: the saves that need it are
-        rejected and the loads fail at their wait, so each reports a terminal.
+        rejected and the loads that wait on it fail, so each reports a terminal.
         """
         if self._recorded:
             return self._event
@@ -194,7 +194,7 @@ class ForwardFence:
             if not self._failure_logged:
                 self._failure_logged = True
                 logger.exception(
-                    "offload: forward fence creation failed; the step's loads "
+                    "offload: producer fence creation failed; the step's loads "
                     "and saves that wait on it fail"
                 )
             return None
@@ -203,14 +203,14 @@ class ForwardFence:
         return event
 
 
-def wait_forward_fence(producer_event, transfer: str) -> None:
+def wait_producer_fence(producer_event, transfer: str) -> None:
     """Block the thread of a `transfer` until the forwards ahead of its event ran.
 
     Fails closed on ``None``: without its fence a save would read a source nothing
     ordered, and a load write memory a forward may still write.
     """
     if producer_event is None:
-        raise ValueError(f"a {transfer} was handed no forward fence")
+        raise ValueError(f"a {transfer} was handed no producer fence")
     producer_event.synchronize()
 
 
@@ -393,7 +393,7 @@ class OffloadWorkerMixin:
             thread_name_prefix=f"{thread_name_prefix}-load",
             initializer=one_omp_thread,
         )
-        self.forward_fence = ForwardFence()
+        self.producer_fence = ProducerFence()
         self._lock = threading.Lock()
         self._done_save: set[SaveCompletionId] = set()
         self._done_load: set[LoadCompletionId] = set()

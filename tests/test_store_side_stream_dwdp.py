@@ -164,7 +164,7 @@ def test_in_place_copies_stage_on_side_streams_only_on_a_dwdp_prefill(
         # The model is asked about the engine's own HF config, and only where
         # the deployment allows side streams.
         assert validated.seen == ([] if refused else [config])
-        # A side-stream instance takes the step's load fence; others none.
+        # A side-stream instance takes the step's producer fence; others none.
         assert worker._fences_kv_loads is side
         assert MooncakeStoreOffloadConnector.STAGES_ON_FORWARD_STREAM is True
     finally:
