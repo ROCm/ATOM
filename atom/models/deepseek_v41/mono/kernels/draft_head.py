@@ -174,10 +174,8 @@ ABI = KernelAbi(
 # The draft GEMM reuses the target head shard while it fits in MALL.
 REUSE_HEAD_WEIGHT = True
 
-RACE_ARGS = (
-    "temps", "seed", "qbase", "qids", "qprobs", "qmeta", "race_base",
-    "row_stats", "race_logits", "nstride", "qstride",
-)  # fmt: skip
+# the race arguments: the ABI's from ``temps`` up to ``sym``
+RACE_ARGS = ABI.names[ABI.names.index("temps") : ABI.names.index("sym")]
 # LDS words a wave's race candidate (``race``): the key, the id, l at the id,
 # the sum exp
 REC = 4
@@ -1323,10 +1321,8 @@ def build_draft_head(key: DraftHeadBuild):
             c["cg"] = preg(sym, peer, "cg")
             c["cg_fan"] = [preg(base, peer, "cg") for base in bases]
         if const_expr(key.race):
-            c["args"].update(
-                temps=temps, qbase=qbase, qids=qids, qprobs=qprobs, qmeta=qmeta,
-                race_base=race_base, row_stats=row_stats,
-            )  # fmt: skip
+            c["args"].update(temps=temps, qbase=qbase, qids=qids, qprobs=qprobs)
+            c["args"].update(qmeta=qmeta, race_base=race_base, row_stats=row_stats)
             c["mtopr"] = preg(sym, peer, "mtopr")
             c["mrankr"] = preg(sym, peer, "mrankr")
             c["mrankr_fan"] = [preg(base, peer, "mrankr") for base in bases]
