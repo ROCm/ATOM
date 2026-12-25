@@ -3191,14 +3191,29 @@ class RLTrainer:
         metadata_path = Path(actor_dir).parent / f"checkpoint_{step}.pt"
         metadata_payload = CheckpointManager.load(metadata_path)
         metadata = metadata_payload.get("state_dict", {})
-        expected_actor_commits = metadata.get("actor_checkpoint_manifest")
-        actual_actor_commits = self._actor_wg.execute_all_sync(
-            "get_checkpoint_commit", actor_dir
-        )
-        if expected_actor_commits != actual_actor_commits:
-            raise RuntimeError(
-                "controller/actor checkpoint transaction mismatch; refusing resume"
+        if "actor_checkpoint_manifest" not in metadata:
+            # Checkpoints written before per-rank commit files existed carry no
+            # manifest; there is nothing to cross-check them against.
+            logger.warning(
+                "Checkpoint %s has no actor commit manifest; skipping the "
+                "controller/actor transaction check.",
+                metadata_path,
             )
+        else:
+            expected_actor_commits = [
+                # The Megatron dist-checkpoint save path reports plain ``True``
+                # and writes no per-rank commit file.
+                None if commit is True else commit
+                for commit in metadata["actor_checkpoint_manifest"]
+            ]
+            actual_actor_commits = self._actor_wg.execute_all_sync(
+                "get_checkpoint_commit", actor_dir
+            )
+            if expected_actor_commits != actual_actor_commits:
+                raise RuntimeError(
+                    "controller/actor checkpoint transaction mismatch; "
+                    "refusing resume"
+                )
         saved_rollout_version = int(metadata.get("rollout_weight_version", 0) or 0)
         if saved_rollout_version < 0:
             raise ValueError(
@@ -7034,6 +7049,17 @@ class RLTrainer:
                 metrics.update(async_metrics)
             t_sync = time.time()
             syncing = sync_now and getattr(self.config.weight_sync, "enabled", True)
+            if syncing and float(metrics.get("optimizer_step_applied", 1.0)) < 0.5:
+                # Co-training rejected this update (non-finite gradient or an
+                # empty draft batch). Neither the policy nor the draft changed,
+                # so publishing would only advance the joint version without
+                # new weights.
+                logger.warning(
+                    "step %d: optimizer step skipped; not publishing a new "
+                    "rollout weight version.",
+                    step,
+                )
+                syncing = False
             if syncing:
                 sync_id = self._insight_sync_id
                 self._insight_sync_id += 1

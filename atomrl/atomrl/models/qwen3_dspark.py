@@ -84,6 +84,17 @@ class Qwen3DSparkAttention(nn.Module):
         self.register_buffer("inv_freq", inv_freq, persistent=False)
         self._softmax_scale = head_dim**-0.5
 
+    def _apply(self, fn, *args, **kwargs):
+        # ``Module.to(dtype=bf16)`` also casts floating buffers. Rounding
+        # ``inv_freq`` to bf16 perturbs RoPE phases by several radians at long
+        # positions and no longer matches serving, so keep it in fp32 and only
+        # follow device moves.
+        inv_freq = self.inv_freq
+        module = super()._apply(fn, *args, **kwargs)
+        if not inv_freq.is_meta:
+            self.inv_freq = inv_freq.to(device=self.inv_freq.device)
+        return module
+
     def _apply_rope_by_position(self, x: Tensor, position_ids: Tensor) -> Tensor:
         if position_ids.shape != (x.shape[0], x.shape[-2]):
             raise ValueError("Qwen3 DSpark position_ids must match [batch, sequence]")

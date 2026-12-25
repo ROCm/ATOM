@@ -205,3 +205,41 @@ def test_on_step_end_still_saves_only_on_the_interval(tmp_path) -> None:
         "checkpoint_2.pt",
         "checkpoint_4.pt",
     ]
+
+
+@pytest.mark.parametrize(
+    ("saved_manifest", "actual_commits"),
+    [
+        (None, [None]),  # written before per-rank commit files existed
+        ([True], [None]),  # Megatron dist-checkpoint save writes no commit file
+    ],
+)
+def test_ray_resume_accepts_checkpoints_without_rank_commit_files(
+    tmp_path, saved_manifest, actual_commits
+) -> None:
+    from atomrl.trainer.rl_trainer import RLTrainer
+
+    step_dir = tmp_path / "global_step_4"
+    (step_dir / "actor").mkdir(parents=True)
+    state = {"step": 4, "rollout_weight_version": 3}
+    if saved_manifest is not None:
+        state["actor_checkpoint_manifest"] = saved_manifest
+    CheckpointManager.save(state, step_dir / "checkpoint_4.pt", step=4)
+    (tmp_path / "latest_checkpointed_iteration.txt").write_text("4")
+    trainer = object.__new__(RLTrainer)
+    trainer.config = SimpleNamespace(
+        checkpointing=SimpleNamespace(checkpoint_dir=str(tmp_path), resume=True),
+        policy=SimpleNamespace(draft=SimpleNamespace(enabled=False)),
+    )
+    trainer._actor_wg = SimpleNamespace(
+        execute_all_sync=lambda method, *_args, **_kwargs: (
+            actual_commits if method == "get_checkpoint_commit" else [4]
+        )
+    )
+    trainer._rollout_weight_version = 0
+    trainer._pending_rollout_weight_version = None
+    trainer._joint_resume_refit_required = False
+
+    trainer._try_resume_ray_checkpoint()
+
+    assert trainer._rollout_weight_version == 3

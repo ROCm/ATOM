@@ -921,10 +921,13 @@ class DSparkModel(nn.Module):
             2,
             safe_label_indices,
         )
+        # ``loss_mask`` is predictor-indexed: ``loss_mask[t] == 1`` means token
+        # ``t + 1`` is a response token. The label of slot k is token
+        # ``anchor + k + 1``, so its gate lives at ``anchor + k``.
         target_loss_mask = torch.gather(
             loss_mask.unsqueeze(1).expand(-1, num_anchors, -1),
             2,
-            safe_label_indices,
+            (safe_label_indices - 1).clamp(min=0),
         )
         eval_bool = (
             block_keep_mask.unsqueeze(-1) & valid_label_mask & (target_loss_mask > 0.5)

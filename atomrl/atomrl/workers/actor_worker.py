@@ -2267,7 +2267,11 @@ class AtomActorWorker(BaseWorker):
                 stack_experts=stack_experts, stage_on_gpu=False
             )
         policy_model_type = str(
-            getattr(getattr(self._engine.module, "config", None), "model_type", "")
+            getattr(
+                getattr(getattr(self._engine, "module", None), "config", None),
+                "model_type",
+                "",
+            )
             or ""
         )
         gather_s = 0.0

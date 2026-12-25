@@ -707,3 +707,38 @@ def test_official_checkpoint_import_keeps_strict_coverage(tmp_path, failure):
 
     with pytest.raises(RuntimeError):
         load_dspark_from_hf(_tiny_model(), str(tmp_path))
+
+
+def test_label_gate_uses_predictor_indexed_loss_mask():
+    # ``loss_mask[t] == 1`` means token ``t + 1`` is a response token, so with
+    # response tokens 3..7 the mask is 1 on predictors 2..6. Anchor 2 predicts
+    # tokens 3..5; the final response token 7 is labelled by slot 4 of anchor 6.
+    model = _tiny_model(block_size=3, anchor_num=1)
+    input_ids = torch.arange(10).unsqueeze(0)
+    loss_mask = torch.zeros(1, 10)
+    loss_mask[0, 2:7] = 1.0
+    metadata = model.prepare_loss_metadata(
+        input_ids,
+        loss_mask,
+        4.0,
+        anchors=torch.tensor([[6]]),
+        block_keep_mask=torch.tensor([[True]]),
+    )
+    # Anchor 6 labels tokens 7, 8, 9. Only token 7 is a response token.
+    assert metadata["eval_mask"][0, 0].tolist() == [1.0, 0.0, 0.0]
+
+
+def test_attention_inv_freq_stays_fp32_after_bf16_cast():
+    attention = Qwen3DSparkAttention(
+        hidden_size=32,
+        num_heads=4,
+        num_kv_heads=2,
+        head_dim=8,
+        rms_norm_eps=1e-6,
+        rope_theta=1_000_000.0,
+        max_position_embeddings=128,
+    )
+    expected = attention.inv_freq.clone()
+    attention.to(dtype=torch.bfloat16)
+    assert attention.inv_freq.dtype == torch.float32
+    assert torch.equal(attention.inv_freq, expected)
