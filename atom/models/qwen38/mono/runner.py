@@ -19,7 +19,8 @@ import logging
 
 import torch
 
-from atom.models.qwen38.mono.config import BATCHES, SPEC
+from atom.model_ops.qwen4_exp.qsa_cache_rules import qsa_raw_rows_per_page
+from atom.models.qwen38.mono.config import BATCHES, KV_BLOCK, SPEC
 from atom.models.qwen38.mono.kernels.blocks.moe import MoEArgs
 from atom.models.qwen38.mono.kernels.layer import LayerKernel
 from atom.models.qwen38.mono.kernels.prep import VerifyPrep, fused_puts
@@ -86,6 +87,12 @@ class Kernels:
         self.served: set[tuple] = set()
         # shapes a step asked for that were not built (warned once)
         self._unbuilt: set[tuple] = set()
+        # rows a page of the raw index-key cache keeps (``qsa_cache_rules.qsa_raw_rows_per_page``, as ATOM's KV spec sized the
+        # caches): decided once here; the programs are built with it (``compose_layer``) and ``QSAPools`` checks the
+        # bound caches against it, so no step reads the environment
+        self.raw_rows_per_page = qsa_raw_rows_per_page(
+            KV_BLOCK, geo.index_compress, SPEC - 1
+        )
 
     def kernel(self, kind: str, batch: int, spec: int, width: int):
         key = (kind, batch, spec, width)
@@ -102,6 +109,7 @@ class Kernels:
                 table_width=width,
                 family=self.family,
                 replay=self.replay,
+                raw_rows_per_page=self.raw_rows_per_page,
             )
             lk = LayerKernel(program, blocks)
             self.kernels[key] = (lk, lk.kernel.buffers(self.device))
@@ -457,8 +465,17 @@ class TargetRunner:
             return GDNPools(self.geo.gdn, c.k_cache, c.v_cache, rec, gdn.write_pos)
         q = self._qsa_layers.get(i)
         if q is not None:
-            return QSAPools(self.geo, q.k_cache, q.v_cache, q.raw_key_cache, q.compressed_key_cache,
-                            q.k_scale_cache, q.v_scale_cache, rope_positions=q.rope_position_cache)  # fmt: skip
+            return QSAPools(
+                self.geo,
+                q.k_cache,
+                q.v_cache,
+                q.raw_key_cache,
+                q.compressed_key_cache,
+                q.k_scale_cache,
+                q.v_scale_cache,
+                rope_positions=q.rope_position_cache,
+                raw_rows_per_page=self.kernels.raw_rows_per_page,
+            )
         raise NotImplementedError(
             f"Qwen mono: layer {i} pools (GDN and QSA layers are wired)"
         )

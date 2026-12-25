@@ -200,6 +200,8 @@ def test_qsa_rope_cache_matches_implicit_positions(monkeypatch, qsa_rope, is_dra
             compressed_key_cache=torch.zeros(
                 pages, block // ratio, 1, 128, device=device, dtype=torch.bfloat16
             ),
+            cache_page_size=block,
+            is_raw_key_windowed=False,
             compressed_key_scale=None,
             rope_position_cache=(
                 torch.zeros(pages, block, 1, 3, device=device, dtype=torch.int64)

@@ -13,9 +13,12 @@ sparse approximation.
 Three paged caches per layer, all riding the SAME block table as the main pool:
 
   * `k_cache` / `v_cache` -- the ordinary BF16 K/V, one row per token;
-  * `raw_key_cache` -- the indexer's key BEFORE normalization, one row per
-    token. It has to be cached raw because a group's mean must be taken over
-    raw keys, and a group can straddle a prefill chunk boundary;
+  * `raw_key_cache` -- the indexer's key BEFORE normalization. It has to be
+    cached raw because a group's mean must be taken over raw keys, and a
+    group can straddle a prefill chunk boundary. Only an open group reads it,
+    so a page keeps a window of `raw_rows_per_page` rows
+    (`qsa_raw_rows_per_page`; token `t` in row `t % raw_rows_per_page`), or
+    one row per token with the window off;
   * `compressed_key_cache` -- the pooled, normalized, rotated group key, one
     row per COMPLETE group, i.e. `block_size / compress_ratio` rows per block.
 
@@ -68,10 +71,12 @@ from atom.model_ops.qwen4_exp.ops.qsa import (
     qsa_sparse_paged_gqa,
     qsa_store_quantized_rows,
     qsa_store_rows,
+    qsa_store_window_rows,
 )
 from atom.model_ops.qwen4_exp.qsa_cache_rules import (
     QSA_ROWS,
     qsa_cache_formats,
+    qsa_raw_rows_per_page,
     qsa_row_space,
 )
 from atom.plugin.prepare import is_plugin_mode
@@ -492,6 +497,10 @@ class Qwen4ExpAttention(nn.Module):
         self.v_cache: torch.Tensor | None = None
         self.raw_key_cache: torch.Tensor | None = None
         self.compressed_key_cache: torch.Tensor | None = None
+        # Tokens a page, and whether the raw cache keeps only a window of
+        # each page (`qsa_cache_rules.qsa_raw_rows_per_page`): fixed by `bind_caches`.
+        self.cache_page_size = 0
+        self.is_raw_key_windowed = False
         # Only allocated for multimodal serving; None means group positions are
         # derived arithmetically, which is exact while all three mRoPE rows
         # hold the linear position (i.e. text).
@@ -535,6 +544,15 @@ class Qwen4ExpAttention(nn.Module):
         self.v_cache = v_cache
         self.raw_key_cache = raw_key_cache
         self.compressed_key_cache = compressed_key_cache
+        self.cache_page_size, self.is_raw_key_windowed = 0, False
+        if compressed_key_cache is not None:
+            # The compressed cache keeps one row a group of `compress_ratio`
+            # tokens; a raw cache with fewer rows than the page's tokens
+            # keeps a window of each page.
+            self.cache_page_size = (
+                compressed_key_cache.shape[1] * self.indexer.compress_ratio
+            )
+            self.is_raw_key_windowed = raw_key_cache.shape[1] != self.cache_page_size
         self.rope_position_cache = rope_position_cache
         self.k_scale_cache = k_scale_cache
         self.v_scale_cache = v_scale_cache
@@ -597,7 +615,9 @@ class Qwen4ExpAttention(nn.Module):
         its leading columns; the returned selection is then a view of it.
         """
         index_q, raw_key = self.indexer.project_qk(hidden_states, positions)
-        qsa_store_rows(self.raw_key_cache, qsa.slot_mapping, raw_key)
+        page_size, windowed = self.cache_page_size, self.is_raw_key_windowed
+        if not windowed:
+            qsa_store_rows(self.raw_key_cache, qsa.slot_mapping, raw_key)
         if self.rope_position_cache is not None:
             qsa_store_rows(
                 self.rope_position_cache,
@@ -615,7 +635,22 @@ class Qwen4ExpAttention(nn.Module):
             position_cache=self.rope_position_cache,
             # Draft RoPE is one ahead of its logical cache slots.
             rope_position_offset=int(get_forward_context().context.is_draft),
+            page_size=page_size,
+            step_raw_key=raw_key if windowed else None,
         )
+        if windowed:
+            # Stored after the pooling, which read this step's rows from
+            # `raw_key` and the earlier steps' from the window. A long prefill
+            # chunk's rows share window rows: only each request's newest
+            # window rows of the step are kept.
+            qsa_store_window_rows(
+                self.raw_key_cache,
+                qsa.slot_mapping,
+                qsa.token_to_req,
+                qsa.logical_positions,
+                page_size,
+                raw_key,
+            )
         normalized = self.indexer.normalize_compressed_keys(pooled, first_positions)
         if self.compressed_key_scale is None:
             qsa_store_rows(
@@ -861,7 +896,14 @@ class Qwen4ExpAttention(nn.Module):
         self.bind_caches(
             k_cache,
             v_cache,
-            query.new_zeros((pages, block, 1, self.indexer.index_head_dim)),
+            query.new_zeros(
+                (
+                    pages,
+                    qsa_raw_rows_per_page(block, ratio),
+                    1,
+                    self.indexer.index_head_dim,
+                )
+            ),
             compressed,
             torch.zeros((pages, block, 1, 3), device=device, dtype=torch.int64),
             k_scale_cache=k_scale,
