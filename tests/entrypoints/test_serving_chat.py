@@ -336,9 +336,10 @@ class TestStreamingRoleChunkContent:
     payload and asserts the first emitted SSE chunk includes content="".
     """
 
-    def test_single_stream_role_chunk_has_empty_content(self):
+    @pytest.mark.parametrize("stream_interval", [0, 20])
+    def test_single_stream_role_chunk_has_empty_content(self, stream_interval):
         async def run():
-            collector = StreamOutputCollector("req-1")
+            collector = StreamOutputCollector("req-1", stream_interval=stream_interval)
             collector.put_nowait({"text": "Hi", "token_ids": [1], "finished": True})
             gen = stream_chat_response(
                 request_id="req-1",
@@ -360,9 +361,10 @@ class TestStreamingRoleChunkContent:
         assert delta["role"] == "assistant"
         assert delta["content"] == ""
 
-    def test_fanout_stream_role_chunks_have_empty_content(self):
+    @pytest.mark.parametrize("stream_interval", [0, 20])
+    def test_fanout_stream_role_chunks_have_empty_content(self, stream_interval):
         async def run():
-            collector = StreamOutputCollector("req-2")
+            collector = StreamOutputCollector("req-2", stream_interval=stream_interval)
             # Empty text + finished=False means each pending chunk triggers
             # *only* the role-announcement yield (no content/finish chunks
             # in between), so the first two yields are guaranteed to be

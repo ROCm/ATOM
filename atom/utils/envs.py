@@ -55,10 +55,10 @@ def _flag_env(name: str, default: str = "0") -> bool:
     return bool(raw) and raw not in ("0", "false", "no", "off")
 
 
-def _optional_flag_env(name: str) -> bool | None:
-    """Unset or empty reads as None (the caller picks the default); a set value
-    is read as by `_flag_env`."""
-    if os.getenv(name, "").strip() == "":
+def _optional_flag_env(name: str, *, empty_is_unset: bool = True) -> bool | None:
+    """Use the caller's default (None) when unset or, by default, empty.
+    Interpret a set value with `_flag_env`."""
+    if name not in os.environ or (empty_is_unset and not os.environ[name].strip()):
         return None
     return _flag_env(name)
 
@@ -913,6 +913,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Fused decode for measured model/deployment/step geometries. Unsupported
     # configurations and forwards keep the production path. 0 disables it.
     "ATOM_MONO_ENABLE": lambda: os.getenv("ATOM_MONO_ENABLE", "1") == "1",
+    # Qwen3.8 Mono: the target's MoE reads ATOM's own MXFP4 expert tensors in
+    # place, so Mono keeps no ~1.6 GB/layer copy and the KV pool gets it back.
+    # 0: Mono's own padded, gate/up interleaved copy.
+    "ATOM_QWEN38_MONO_NATIVE_EXPERTS": lambda: os.getenv(
+        "ATOM_QWEN38_MONO_NATIVE_EXPERTS", "1"
+    )
+    == "1",
     # GLM-5.2 mono: run the "full" indexer layers (18 of 78) through the fused
     # MonoKernel (atom/models/glm52/mono/kernels/{kernel,layout,op}.py, built
     # with with_indexer=True), which does index Q/K/W projection, paged FP8
@@ -1115,12 +1122,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SPEC_LOSSLESS_SAMPLING": lambda: _flag_env("ATOM_SPEC_LOSSLESS_SAMPLING"),
     # Under ATOM_SPEC_LOSSLESS_SAMPLING, draft a small block by an exponential
     # race over the whole vocab (q dense) and verify it from that dense q,
-    # instead of the top-n draft. On by default wherever it applies (gfx950,
-    # RACE_ARCHS; a draft that keeps its LM head TP-sharded over vocab shards
-    # of at most 16160 ids, i.e. DSv4.1 at TP8 -- TP4 and TP2 use the top-n
-    # draft; no confidence scheduler); "0" keeps the top-n draft. Read when
-    # the drafter binds its target (DSparkLossless.bind_target, after load). See race_sample.py.
-    "ATOM_SPEC_LOSSLESS_RACE": lambda: _flag_env("ATOM_SPEC_LOSSLESS_RACE", "1"),
+    # instead of the top-n draft. Unset selects the qualified architectures.
+    # Zero or an empty value keeps top-n. The drafter checks the shard and scheduler
+    # when binding its target.
+    "ATOM_SPEC_LOSSLESS_RACE": lambda: _optional_flag_env(
+        "ATOM_SPEC_LOSSLESS_RACE", empty_is_unset=False
+    ),
     # The most rows a block races under ATOM_SPEC_LOSSLESS_RACE; a larger block
     # takes the top-n draft. Unset: race_sample.RACE_MAX_ROWS (16 rows,
     # measured on DSv4.1's 16160-id vocab shard at TP8, the widest shard the
@@ -1165,6 +1172,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_ENABLE_GDN_DECODE_LOSSY_FAST": lambda: (
         os.getenv("ATOM_ENABLE_GDN_DECODE_LOSSY_FAST", "0").lower() == "1"
     ),
+    # Native GDN layer, pure speculative-decode step under ReplaySSM: compute
+    # the gates in the conv launch (`causal_conv1d_update(gating=...)`) rather
+    # than in a separate `fused_gdn_gating` launch. Same values; 0 restores
+    # the separate launch.
+    "ATOM_GDN_FUSED_GATE": lambda: _flag_env("ATOM_GDN_FUSED_GATE", "1"),
     # --- ReplaySSM (linear-attention state) ---
     # Cache the SSM *inputs* (k, u, g) instead of one full recurrent state per
     # speculative token.  The state pool stops scaling with the MTP window --
@@ -1419,6 +1431,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Qwen QSA: the MTP draft layer keeps BF16 KV / index caches while the
     # target's are FP8 / FP4 (an FP8 draft KV lowers the acceptance length).
     "ATOM_QSA_DRAFT_KV_BF16": lambda: _flag_env("ATOM_QSA_DRAFT_KV_BF16", "1"),
+    # Qwen QSA: rows a page of the raw index-key cache keeps
+    # (`qsa_cache_rules.qsa_raw_rows_per_page`). A raw key is read only to pool its
+    # compression group, so a page keeps a window of this many rows (token t
+    # in row t % window) instead of one row a token; 0 keeps every token.
+    "ATOM_QSA_RAW_WINDOW": lambda: _int_env("ATOM_QSA_RAW_WINDOW", 16),
     # Qwen3.8-Flash-Next under TP: forwards with at least this many tokens
     # (eager prefill) keep the hyper-connection residual streams token-sharded
     # across the TP ranks (reduce-scatter + all-gather instead of all-reduce),
@@ -1442,6 +1459,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # SGLang / RTP-LLM plugins' graphs (no `in_hipgraph`) keep the five. 0
     # keeps the five-launch path everywhere.
     "ATOM_QWEN4_EXP_HC_MFMA": lambda: _flag_env("ATOM_QWEN4_EXP_HC_MFMA", "1"),
+    # Qwen3.8-Flash-Next MTP drafter at TP1 (non-PCP prefill): the first draft
+    # step writes every row's draft K/V and index keys and runs the selection,
+    # attention, MoE and head on each sequence's last row only (the only
+    # rows it samples). Same caches as the full pass, the same selection up
+    # to the index scorer's rounding; 0 runs
+    # the step on every row. TP>1 keeps
+    # the full step and its sequence parallelism (ATOM_QWEN4_EXP_SP_MIN_TOKENS).
+    "ATOM_QWEN4_EXP_MTP_PREFILL_LAST_ROWS": lambda: _flag_env(
+        "ATOM_QWEN4_EXP_MTP_PREFILL_LAST_ROWS", "1"
+    ),
     # Use gluon pa decode for some models
     "ATOM_USE_GLUON_PA_DECODE": lambda: (
         os.getenv("ATOM_USE_GLUON_PA_DECODE", "0") == "1"
@@ -1940,6 +1967,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # where Qwen Mono serves the deployment (`atom/models/qwen38/mono/ple.py`),
     # which ignores it.
     "ATOM_ENGRAM_UVA": lambda: os.getenv("ATOM_ENGRAM_UVA", "1") == "1",
+    # Opt in to ROCr IPC for the node's shared DP Engram tables.
+    "ATOM_ENGRAM_DP_IPC": lambda: _flag_env("ATOM_ENGRAM_DP_IPC"),
     # Where the compressed-vocab table is cached between runs. The table is
     # reproducible from the tokenizer, so this only trades startup time for
     # disk; point it at shared storage to let several servers build it once.

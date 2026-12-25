@@ -3,6 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Runner wiring only; storage and protocol tests do not require this import."""
 
+import itertools
 import sys
 import weakref
 from types import SimpleNamespace
@@ -112,23 +113,23 @@ def test_postprocess_submits_prefill_or_final_broadcast_counts(
         structured_output=None,
         _pp_last_async_out=False,
     )
+    batch = SimpleNamespace(
+        total_seqs_num=bs,
+        is_mixed=False,
+        temperatures=np.ones(bs, np.float32),
+        return_logprobs=[False] * bs,
+        any_logprobs=False,
+        required_channel=None,
+        structured_requests=None,
+        num_spec_step=2 if verified else 0,
+    )
     with pytest.raises(StatusSubmitted):
         runner_module.ModelRunner.postprocess(
             runner,
-            SimpleNamespace(
-                total_seqs_num=bs,
-                is_mixed=False,
-                temperatures=np.ones(bs, np.float32),
-                return_logprobs=[False] * bs,
-                any_logprobs=False,
-                required_channel=None,
-                structured_requests=None,
-                num_spec_step=2 if verified else 0,
+            batch,
+            runner_module._step_sampling(
+                batch, torch.ones(bs), None, None, True, False
             ),
-            torch.ones(bs),
-            None,
-            None,
-            True,
             runner_module.LmHeadOutput(None, torch.zeros(4, 8)),
             hidden_states=None,
         )
@@ -184,7 +185,12 @@ def test_a_filtered_batch_reaches_one_law_for_every_sample(
     ratio_verify = mock.Mock(side_effect=_Reached)
     monkeypatch.setattr(rejection_module, "ratio_verify", ratio_verify)
     lossless = (
-        SimpleNamespace(verify_inputs=mock.Mock(), ids_agree=False) if armed else None
+        SimpleNamespace(
+            verify_inputs=mock.Mock(),
+            ratio_spec=rejection_module.RatioVerifySpec(False, False),
+        )
+        if armed
+        else None
     )
     rejection = runner_module.RejectionSampler()
     rejection.forward = mock.Mock(side_effect=_Reached)
@@ -202,22 +208,23 @@ def test_a_filtered_batch_reaches_one_law_for_every_sample(
     )
     # A filtered batch is not the fused picks' (`Sampler.verify_picks`) path.
     runner.sampler.fuses_verify_picks = mock.Mock(return_value=False)
+    batch = SimpleNamespace(
+        total_seqs_num=bs,
+        temperatures=np.ones(bs, np.float32),
+        return_logprobs=[False] * bs,
+        any_logprobs=False,
+        required_channel=None,
+        structured_requests=None,
+        num_spec_step=2 if verified else 0,
+    )
+    sampling = runner_module._step_sampling(
+        batch, temperatures, top_ks, top_ps, all_greedy, False
+    )
     with pytest.raises(_Reached):
         runner_module.ModelRunner.postprocess(
             runner,
-            SimpleNamespace(
-                total_seqs_num=bs,
-                temperatures=np.ones(bs, np.float32),
-                return_logprobs=[False] * bs,
-                any_logprobs=False,
-                required_channel=None,
-                structured_requests=None,
-                num_spec_step=2 if verified else 0,
-            ),
-            temperatures,
-            top_ks,
-            top_ps,
-            all_greedy,
+            batch,
+            sampling,
             runner_module.LmHeadOutput(None, torch.zeros(4, 8)),
             hidden_states=None,
         )
@@ -228,8 +235,9 @@ def test_a_filtered_batch_reaches_one_law_for_every_sample(
     assert ratio_verify.called is by_ratio
     assert rejection.forward.called is not by_ratio
     if by_ratio:
-        passed_bs, sampling = lossless.verify_inputs.call_args.args
-        assert passed_bs == bs and sampling.temperatures is temperatures
+        passed_bs, passed_sampling = lossless.verify_inputs.call_args.args
+        assert passed_bs == bs and passed_sampling is sampling
+        assert sampling.temperatures is temperatures
         assert sampling.top_ks is top_ks and sampling.top_ps is top_ps
         assert not runner.sampler.called
         assert not runner.sampler.sample_verification_tokens.called
@@ -518,7 +526,14 @@ def test_an_armed_runner_binds_the_draft_and_arms_the_ratio_verify(
 
     top_ks = SimpleNamespace(gpu=torch.zeros(4, dtype=torch.int32), np=np.zeros(4))
     lossless = (
-        SimpleNamespace(bind_target=mock.Mock(), block_verify=block) if armed else None
+        SimpleNamespace(
+            bind_target=mock.Mock(),
+            ratio_spec=sys.modules[
+                runner_module.RejectionSampler.__module__
+            ].RatioVerifySpec(block, True),
+        )
+        if armed
+        else None
     )
     model = SimpleNamespace(vocab_size=160)
     runner = SimpleNamespace(
@@ -538,7 +553,13 @@ def test_an_armed_runner_binds_the_draft_and_arms_the_ratio_verify(
     lossless.bind_target.assert_called_once_with(runner.forward_vars, runner.drafter)
     runner.sampler.keep_ties.assert_called_once_with(top_ks.gpu)
     runner.rejection_sampler.arm_ratio.assert_called_once_with(
-        8, 3, 160, torch.bfloat16, "cpu", block=block, vocab_shard_counts=(1,)
+        8,
+        3,
+        160,
+        torch.bfloat16,
+        "cpu",
+        spec=lossless.ratio_spec,
+        vocab_shard_counts=(1,),
     )
 
 
@@ -605,6 +626,140 @@ def test_a_middle_stage_waits_for_the_relayed_aux_where_it_packs_it(monkeypatch,
     assert runner_module.ModelRunner.run_model(runner, torch.zeros(4)) is None
     aux = ["wait aux", ("pack", "aux in", 4)] if relay else []
     assert seen == ["received", *aux, (out, "aux out" if relay else None)]
+
+
+@pytest.mark.parametrize("delegated", [False, True])
+def test_the_post_forward_stores_go_to_the_state_owner(delegated):
+    """`_run_post_forward_state_stores` hands the batch's post-forward stores
+    to the builder holding the state (a draft's, where it delegates), and
+    does nothing for a batch without any."""
+    copies = []
+
+    def copier(name):
+        return lambda stores, restores, descriptor_slot: copies.append(
+            (name, stores, restores)
+        )
+
+    owner = SimpleNamespace(execute_paged_state_copies=copier("owner"))
+    builder = SimpleNamespace(
+        state_owner=owner if delegated else None,
+        execute_paged_state_copies=copier("builder"),
+    )
+    runner = SimpleNamespace(attn_metadata_builder=builder, _fv_ring=[{}])
+    runner.state_builder = runner_module.ModelRunner.state_builder.fget(runner)
+    runner._post_forward_descriptor_slots = lambda: (
+        runner_module.ModelRunner._post_forward_descriptor_slots(runner)
+    )
+    runner._post_forward_steps = 0
+    run = runner_module.ModelRunner._run_post_forward_state_stores
+    run(runner, SimpleNamespace(state_maintenance_ops=None))
+    run(
+        runner,
+        SimpleNamespace(state_maintenance_ops=SimpleNamespace(post_forward_stores=())),
+    )
+    assert copies == []
+    ops = SimpleNamespace(post_forward_stores=("store",))
+    run(runner, SimpleNamespace(state_maintenance_ops=ops))
+    assert copies == [("owner" if delegated else "builder", ("store",), ())]
+
+
+@pytest.mark.parametrize("ring", [1, 4])
+def test_post_forward_copies_never_stage_through_builds_slot(ring):
+    """Uploaded after the forward, a post-forward copy's descriptor never uses
+    `build()`'s slot 0 (the next step's pre-forward restore would wait out this
+    forward), and consecutive steps rotate through at least two slots."""
+    slots = []
+    owner = SimpleNamespace(
+        execute_paged_state_copies=lambda stores, restores, descriptor_slot: (
+            slots.append(descriptor_slot)
+        )
+    )
+    builder = SimpleNamespace(state_owner=owner)
+    runner = SimpleNamespace(attn_metadata_builder=builder, _fv_ring=[{}] * ring)
+    runner.state_builder = runner_module.ModelRunner.state_builder.fget(runner)
+    runner._post_forward_descriptor_slots = lambda: (
+        runner_module.ModelRunner._post_forward_descriptor_slots(runner)
+    )
+    runner._post_forward_steps = 0
+    ops = SimpleNamespace(post_forward_stores=("store",))
+    for _ in range(2 * max(2, ring)):
+        runner_module.ModelRunner._run_post_forward_state_stores(
+            runner, SimpleNamespace(state_maintenance_ops=ops)
+        )
+    assert 0 not in slots
+    assert all(a != b for a, b in itertools.pairwise(slots))
+    assert len(set(slots)) == max(2, ring)
+
+
+@pytest.mark.parametrize(
+    "page, late, reserves",
+    [
+        (True, 16, True),  # PAGE checkpoints and a late window: a P/D producer
+        (False, 16, False),  # no PAGE checkpoints
+        (True, 0, False),  # no late window: every other role (`state_rebuild`)
+        (True, None, False),  # no rebuilt state at all
+    ],
+)
+@pytest.mark.parametrize("ring", [1, 4])
+def test_the_post_forward_descriptors_are_reserved_where_late_anchors_are_filed(
+    page, late, reserves, ring
+):
+    """`_reserve_post_forward_descriptors` (at KV allocation) pins exactly the
+    slots the post-forward stores rotate through on a server that can file a
+    late anchor (a late window, which only a P/D producer's `state_rebuild`
+    sets), and none elsewhere: a slot reserved late would allocate, and
+    synchronize, inside a serving step."""
+    from atom.model_engine.per_request_state import StateRebuild
+
+    reserved = []
+    runner = SimpleNamespace(
+        state_runtime=SimpleNamespace(checkpoint_spec=object() if page else None),
+        config=SimpleNamespace(
+            state_rebuild=(
+                None
+                if late is None
+                else StateRebuild(
+                    tokens=64, resume_read_tokens=48, late_anchor_tokens=late
+                )
+            ),
+        ),
+        state_builder=SimpleNamespace(
+            reserve_checkpoint_descriptors=lambda slots: reserved.append(list(slots))
+        ),
+        _fv_ring=[{}] * ring,
+    )
+    runner._post_forward_descriptor_slots = lambda: (
+        runner_module.ModelRunner._post_forward_descriptor_slots(runner)
+    )
+    runner_module.ModelRunner._reserve_post_forward_descriptors(runner)
+    want = runner_module.ModelRunner._post_forward_descriptor_slots(runner)
+    assert reserved == ([want] if reserves else [])
+    assert len(want) == max(2, ring)
+
+
+def test_a_restore_after_a_post_forward_copy_does_not_wait_for_it():
+    """Descriptor staging: a pending upload on a post-forward slot leaves
+    `build()`'s slot 0 free to hand out without synchronizing that upload's
+    fence (which was recorded after the previous step's forward)."""
+    from atom.model_ops.attentions.pool_layout.paged_state_copy import (
+        DescriptorStaging,
+    )
+
+    staging = DescriptorStaging(4, "cpu")
+    synced = []
+    post = runner_module.POST_FORWARD_DESCRIPTOR_BASE
+    staging.rows(post)
+    host, device, _ = staging._slots[post]
+    staging._slots[post] = (
+        host,
+        device,
+        SimpleNamespace(record=lambda: None, synchronize=lambda: synced.append(post)),
+    )
+    staging.upload(post, 1)  # the post-forward copy, after its forward
+    staging.rows(0)  # the next step's pre-forward restore
+    assert synced == []
+    staging.rows(post)  # only its own slot's next use waits for it
+    assert synced == [post]
 
 
 class _NoCopyTensor:
@@ -686,3 +841,37 @@ def test_host_mirror_lookup_works_for_multi_element_tensors():
 
     gc.collect()
     assert key not in ot._HOST_MIRRORS
+
+
+@pytest.mark.parametrize("agrees", [False, True])
+def test_shared_head_only_binds_picks_and_leaves_ratio_to_the_sampler(
+    monkeypatch, agrees
+):
+    m = runner_module
+    spec = sys.modules[m.RejectionSampler.__module__].RatioVerifySpec(
+        True, agrees, (0.5,) * 5
+    )
+    lossless = SimpleNamespace(ratio_spec=spec)
+    runner = SimpleNamespace(
+        model=SimpleNamespace(),
+        drafter=SimpleNamespace(lossless=lossless),
+        rejection_sampler=object(),
+        config=SimpleNamespace(
+            speculative_config=None, max_num_seqs=8, max_num_batched_tokens=128
+        ),
+        device="cpu",
+    )
+    bind = mock.Mock()
+    monkeypatch.setattr(m, "argmax_lm_head", lambda model: object())
+    monkeypatch.setattr(
+        m,
+        "IdVerifiers",
+        SimpleNamespace(from_spec=lambda *args: SimpleNamespace(num_tokens_per_req=6)),
+    )
+    monkeypatch.setattr(m, "ArgmaxVerifyHead", lambda *args: object())
+    monkeypatch.setattr(m, "get_tp_group", lambda: SimpleNamespace(world_size=8))
+    monkeypatch.setattr(m, "mono_head_refusal", lambda tp: None)
+    monkeypatch.setattr(m, "resolve_obj_by_qualname", lambda name: bind)
+    m.ModelRunner._bind_verify_head(runner)
+    bind.assert_called_once_with(mock.ANY, 48)
+    assert m.RejectionSampler.ids_agree(False, lossless) is agrees

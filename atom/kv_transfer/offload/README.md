@@ -134,7 +134,7 @@ Four rules carry the module:
 | `kv_store/scheduler.py`, `kv_store/worker.py` | The scheduler (digest-carrying requests, paced save retries, lookup helpers) and worker (windowed put/get through the pool, completion protocol) every KV-store backend extends. |
 | `mooncake_store/config.py` | The `mooncake_store.*` settings (per-NIC Store pools included), the startup refusals (layouts other than dense, M3 PAGE, V4.1 PAGE and Kimi-K3, DCP > 1, odd chunks), and the worker and scheduler classes for a layout (`store_worker_class`, `store_scheduler_class`). |
 | `mooncake_store/layouts.py` | Which layouts this connector moves (dense, M3 PAGE, V4.1 replay PAGE, Kimi-K3's dense KV). |
-| `mooncake_store/state_tier.py` | The per-request state tier on the Store: `StoreStateCodec` (checkpoint images over HBM lanes, GPUDirect), `StoreImageProbe` (image keys asked in the KV lookup), and the K3 tier's scheduler and worker over the Store's connector. |
+| `mooncake_store/state_tier.py` | The per-request state tier on the Store: `StoreStateCodec` (checkpoint images over pinned host lanes for TCP or HBM lanes for RDMA), `StoreImageProbe` (image keys asked in the KV lookup), and the K3 tier's scheduler and worker over the Store's connector. |
 | `mooncake_store/keys.py` | The `atomkv1-` namespace prefix, Mooncake groups, and the taint marker key. |
 | `mooncake_store/nic.py` | One PCI-local RDMA device per worker. |
 | `mooncake_store/client.py` | Pure zero-copy `MooncakeDistributedStore` client, result codes, per-call counters. |
@@ -1514,8 +1514,9 @@ load thread host-waits on it (`wait_producer_fence`) before it writes KV or
 state. `start_load_kv` resets the connector's `ProducerFence`, and the first leg
 of the step that needs the event records it on the current stream. All the
 others get the same one: the dense KV loads and saves (MiniMax-M3, Kimi-K3 and
-Qwen inherit them), the state loads and stores (Kimi-K3, Qwen, and MiniMax-M3's
-draft window over the Mooncake Store), DSV4's PAGE and SLOT loads and its saves
+Qwen inherit them), the state loads and stores (Kimi-K3, Qwen, and the draft
+windows of MiniMax-M3 and Muse Spark over the Mooncake Store), the SWA tails
+Muse Spark saves out of window images, DSV4's PAGE and SLOT loads and its saves
 without a SLOT snapshot, and the KDA state loads of the vLLM plugin's in-process
 backend, whose KV loads run the dense connector.
 
@@ -1540,9 +1541,10 @@ backend, whose KV loads run the dense connector.
   deadlock with it. The in-process LMCache paths cannot rule such a kernel out,
   so they always wait on the host.
 - **Not fenced here.** Mooncake Store and `umbp_offload` KV loads unpack on the
-  forward's stream, which orders them. `lmcache_mp` hands the server an event
-  recorded at dispatch, and its native state restore waits for the compute
-  stream.
+  forward's stream, which orders them. So does Muse Spark's SWA tail load, or it
+  starts once the last unpack of the request's KV has run there. `lmcache_mp`
+  hands the server an event recorded at dispatch, and its native state restore
+  waits for the compute stream.
 - **Under vLLM.** vLLM (0.24.0 and later) itself gives a freed request's blocks
   back only once the steps in flight have finished, but only if its top-level
   `kv_role` consumes KV. Under a `MultiConnector` whose own role is `kv_producer`

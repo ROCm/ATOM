@@ -512,10 +512,13 @@ RUN echo "========== [ATOM] LMCache HIP cuda_ops (${LMCACHE_TAG}, inprocess=${LM
     "${VENV_PYTHON}" -m pip install "prometheus_client==0.25.0" && \
     # cufile-python (from common.txt) ships a top-level `tests` package that
     # shadows ATOM's tests/.
-    rm -rf "$("${VENV_PYTHON}" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/tests" && \
-    "${VENV_PYTHON}" -c "import torch; \
+    rm -rf "$("${VENV_PYTHON}" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/tests"
+
+# Both LMCache wheels install into the same package. Check the installed
+# package with isolated Python so a source checkout cannot shadow it.
+RUN "${VENV_PYTHON}" -I -c "import torch; \
       torch.cuda.is_available = lambda: True; \
-      import lmcache, lmcache.cuda_ops; \
+      import lmcache, lmcache.cuda_ops, lmcache.lmcache_native; \
       from lmcache.integration.atom import AtomMPSchedulerAdapter, lmcache_chunk_hashes; \
       from lmcache.inprocess.v1.cache_engine import LMCacheEngineBuilder; \
       from lmcache.v1.memory_management import MemoryFormat; \

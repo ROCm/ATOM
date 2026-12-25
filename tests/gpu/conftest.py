@@ -28,6 +28,23 @@ def gpu_host():
         pytest.fail(f"tests/gpu runs on a GPU host: {missing}", pytrace=False)
 
 
+@pytest.fixture(scope="session", autouse=True)
+def gpu_profiler(gpu_host):
+    """Run torch.profiler once with GPU activity before any test.
+
+    Under ROCm 10.3 the first profile of a process decides whether GPU
+    tracing is set up: after a CPU-only profile (test_output_transfer,
+    test_sampler_greedy_rows) a later CUDA one records nothing, so
+    test_dcp_topk's launch count reads 0 when it shares a worker with them.
+    A GPU profile first keeps both kinds working for the whole process.
+    """
+    from torch.profiler import ProfilerActivity, profile
+
+    with profile(activities=[ProfilerActivity.CUDA]):
+        torch.ones(1, device="cuda").add_(1)
+        torch.cuda.synchronize()
+
+
 def pytest_runtest_setup(item):
     # The arch first: a test for another arch skips whatever its GPU count.
     arch = item.get_closest_marker("arch")
