@@ -77,7 +77,7 @@ fn units_two_prompts_share_stay_held_until_both_end() {
     lru.claim(&[1, 2, 3]);
     lru.claim(&[1, 2, 4]);
     assert_eq!(
-        (lru.held[&1], lru.held[&2], lru.held[&3], lru.vacant),
+        (lru.held[&1].0, lru.held[&2].0, lru.held[&3].0, lru.vacant),
         (2, 2, 1, 12)
     );
     lru.release(&[1, 2, 3], now);
@@ -184,7 +184,7 @@ fn a_lease_claims_once_moves_its_claim_and_frees_it_when_dropped() {
     lease.claim(0);
     let (instance, _) = model.instance(&workers[0]).unwrap();
     assert_eq!(
-        instance.ranks[0].lock().held[&units[0]],
+        instance.ranks[0].lock().held[&units[0]].0,
         1,
         "a claim on its rank is kept"
     );
@@ -237,6 +237,61 @@ fn a_lease_never_sent_caches_nothing_and_counts_toward_no_trust() {
 }
 
 #[test]
+fn an_unsent_claim_dropped_last_leaves_a_cached_prefix_cached() {
+    let cfg = DpSessionCacheConfig {
+        unit_tokens: 1,
+        ..Default::default()
+    };
+    let tokens = [10u32, 11];
+    let claim = |model: &DecodeCacheModel, worker: &Arc<dyn Worker>, sent: bool| {
+        let mut lease = model.lease(&tokens, worker).unwrap();
+        lease.claim(0);
+        if sent {
+            lease.sent();
+        }
+        lease
+    };
+    // A sent request ended, then one claims the prefix and is never sent.
+    let model = DecodeCacheModel::new(cfg);
+    let workers = ranks(1, 32, 8);
+    let units = model.units(&tokens);
+    drop(claim(&model, &workers[0], true));
+    drop(claim(&model, &workers[0], false));
+    assert_eq!(units_held(&model, &workers[0], &units), (0, 2));
+    // Both in flight, either one ending first.
+    for sent_first in [true, false] {
+        let model = DecodeCacheModel::new(cfg);
+        let workers = ranks(1, 32, 8);
+        let sent = claim(&model, &workers[0], true);
+        let unsent = claim(&model, &workers[0], false);
+        if sent_first {
+            drop((sent, unsent));
+        } else {
+            drop((unsent, sent));
+        }
+        assert_eq!(
+            units_held(&model, &workers[0], &units),
+            (0, 2),
+            "{sent_first}"
+        );
+    }
+    // Unsent before the sent one claims: the sent claim still caches the prefix.
+    let model = DecodeCacheModel::new(cfg);
+    let workers = ranks(1, 32, 8);
+    let unsent = claim(&model, &workers[0], false);
+    let sent = claim(&model, &workers[0], true);
+    drop((sent, unsent));
+    assert_eq!(units_held(&model, &workers[0], &units), (0, 2));
+    // Only unsent claims: nothing cached, and the room comes back.
+    let model = DecodeCacheModel::new(cfg);
+    let workers = ranks(1, 32, 8);
+    drop(claim(&model, &workers[0], false));
+    assert_eq!(units_held(&model, &workers[0], &units), (0, 0));
+    let (instance, _) = model.instance(&workers[0]).unwrap();
+    assert_eq!(instance.ranks[0].lock().vacant, 8);
+}
+
+#[test]
 fn a_check_that_scanned_before_a_reset_does_not_publish_trust() {
     let cfg = DpSessionCacheConfig {
         unit_tokens: 1,
@@ -273,11 +328,21 @@ fn models_of_instances_whose_workers_left_are_forgotten() {
                 .build(),
         )
     };
+    let unlabelled = |url: &str| -> Arc<dyn Worker> {
+        Arc::new(
+            DPAwareWorkerBuilder::new(url, 0, 1)
+                .worker_type(WorkerType::Decode)
+                .build(),
+        )
+    };
     let kept = worker("grpc://kept:8000");
     model.instance(&kept).unwrap();
-    // A rolling replacement: each instance comes up at a new URL and the last leaves.
+    // A rolling replacement: each instance comes up at a new URL and the last leaves,
+    // labelled or not.
     let mut current = worker("grpc://decode-0:8000");
     model.instance(&current).unwrap();
+    let mut current_unlabelled = unlabelled("grpc://bare-0:8000");
+    assert!(model.instance(&current_unlabelled).is_none());
     for generation in 1..50 {
         let next = worker(&format!("grpc://decode-{generation}:8000"));
         drop(std::mem::replace(&mut current, next));
@@ -287,6 +352,10 @@ fn models_of_instances_whose_workers_left_are_forgotten() {
             "{} models kept",
             model.instances.len()
         );
+        let next = unlabelled(&format!("grpc://bare-{generation}:8000"));
+        drop(std::mem::replace(&mut current_unlabelled, next));
+        assert!(model.instance(&current_unlabelled).is_none());
+        assert_eq!(model.unlabelled.len(), 1);
     }
     assert!(model.instances.contains_key(kept.base_url()));
     assert!(model.instances.contains_key(current.base_url()));
