@@ -6,8 +6,9 @@
 The runner decides per step (`ForwardMode.decide` for the target, the draft
 pass's own recordings for the drafter); this counts the outcome, so "no eager
 decode steps" is read off the server's /metrics instead of inferred from a
-batch-size histogram and the capture ladder. One TP rank records, so a count is
-steps, not steps times ranks.
+batch-size histogram and the capture ladder. TP rank 0 of each PP stage
+records, labelled by `pp_rank`, so one stage's count is steps, not steps times
+ranks. A draft observation is one proposal, not one draft pass.
 """
 
 from prometheus_client import Counter
@@ -18,19 +19,19 @@ _GRAPH = ("true", "false")
 
 
 class ForwardDispatchMetrics:
-    def __init__(self, *, dp_rank=0, engine_role="default", registry=None):
+    def __init__(self, *, dp_rank=0, pp_rank=0, engine_role="default", registry=None):
         self.steps = Counter(
             "atom:forward_steps",
-            "Real forward passes by model (target, or the drafter's declared "
-            "pass), step phase and whether they replayed a captured CUDA graph; "
-            "excludes dummy DP steps.",
-            ["dp_rank", "engine_role", "model", "phase", "cudagraph"],
+            "Real forwards by model (target forward, or one draft proposal), "
+            "step phase and whether they replayed a captured CUDA graph; "
+            "excludes dummy DP steps and steps a whole-step override served.",
+            ["dp_rank", "pp_rank", "engine_role", "model", "phase", "cudagraph"],
             registry=registry,
         )
         # Every series exists from startup, so a zero reads as zero, not absent.
         self._series = {
             (model, phase, graph): self.steps.labels(
-                str(dp_rank), engine_role, model, phase, graph
+                str(dp_rank), str(pp_rank), engine_role, model, phase, graph
             )
             for model in _MODELS
             for phase in _PHASES

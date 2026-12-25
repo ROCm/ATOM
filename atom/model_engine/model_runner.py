@@ -1335,6 +1335,7 @@ class ModelRunner:
         self.dispatch_metrics = (
             ForwardDispatchMetrics(
                 dp_rank=config.parallel_config.data_parallel_rank,
+                pp_rank=config.parallel_config.pipeline_parallel_rank,
                 engine_role=(
                     ("decode" if config.disagg_is_decode else "prefill")
                     if config.enable_rapidserve
@@ -3905,17 +3906,6 @@ class ModelRunner:
             dp_rank=dp_rank,
         )
 
-        # Read like `gpu_forward_metrics`: set after the initialization
-        # warmup, and absent on a runner built without `__init__`.
-        dispatch_metrics = getattr(self, "dispatch_metrics", None)
-        if (
-            dispatch_metrics is not None
-            and batch is not None
-            and not batch.is_dummy_run
-            and bs > 0
-        ):
-            dispatch_metrics.record("target", is_prefill, forward_mode.replays_graph)
-
         # PCP+TBO prefill: per-group round-robin stripe before UBatchWrapper (see
         # _apply_pcp_balanced_stripe). _pcp_tbo_balanced also gates the per-group
         # output restore further below.
@@ -3945,6 +3935,10 @@ class ModelRunner:
                 self._served = self._step_override(input_ids, context.running_bs, batch)
             if self._served is not None:
                 return None
+
+        # After the override: a step it served ran neither path, so it is
+        # left out.
+        self._record_target_dispatch(batch)
 
         if not forward_mode.use_cudagraph:
             # prefill, or a decode no request graph serves (enforce_eager / DP
@@ -4118,6 +4112,22 @@ class ModelRunner:
                 hidden_states = self.forward_vars["outputs"][:running_tokens]
 
         return hidden_states
+
+    def _record_target_dispatch(self, batch) -> None:
+        """Count a real target forward of the current step in
+        `dispatch_metrics` (TP rank 0)."""
+        # Read like `gpu_forward_metrics`: set after the initialization
+        # warmup, and absent on a runner built without `__init__`.
+        dispatch_metrics = getattr(self, "dispatch_metrics", None)
+        if dispatch_metrics is None or batch is None or batch.is_dummy_run:
+            return
+        context = get_forward_context().context
+        if context.scheduled_bs > 0:
+            dispatch_metrics.record(
+                "target",
+                context.is_prefill,
+                context.forward_mode.replays_graph(self._tr_hybrid_active()),
+            )
 
     def _bind_verify_head(self) -> None:
         """The verify head (`VerifyHead`): the installed model's own
@@ -5089,6 +5099,8 @@ class ModelRunner:
             and not align_only
             and not batch.is_dummy_run
             and batch.req_ids
+            # the whole-step override already drafted; `propose` returns them
+            and getattr(self, "_served", None) is None
         ):
             # Read before `propose`, which retargets the context to the block.
             dispatch_metrics.record(

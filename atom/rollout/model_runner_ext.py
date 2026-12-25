@@ -389,6 +389,7 @@ class RLHFModelRunner(
         context = forward_context.context
 
         if context.is_prefill:
+            self._record_target_dispatch(batch)
             metrics = self.gpu_forward_metrics
             with metrics.measure(batch) if metrics is not None else nullcontext():
                 positions = context.positions

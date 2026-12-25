@@ -9,6 +9,7 @@ from unittest import mock
 
 import numpy as np
 import pytest
+import torch
 from aiter_stub import atom_without_aiter
 from prometheus_client import CollectorRegistry
 
@@ -23,9 +24,19 @@ PREFILL_BUCKETS = (256, 512, 1024, 2048)
 
 
 @pytest.fixture(scope="module")
-def Drafter():
+def modules():
     with atom_without_aiter() as load:
-        yield load("atom.spec_decode.drafter").Drafter
+        yield types.SimpleNamespace(
+            drafter=load("atom.spec_decode.drafter"),
+            runner=load("atom.model_engine.model_runner"),
+            forward_context=load("atom.utils.forward_context"),
+            rollout=load("atom.rollout.model_runner_ext"),
+        )
+
+
+@pytest.fixture(scope="module")
+def Drafter(modules):
+    return modules.drafter.Drafter
 
 
 def _samples(registry):
@@ -95,6 +106,17 @@ def test_every_series_reads_zero_before_any_step():
     assert len(samples) == 8 and set(samples.values()) == {0.0}
 
 
+def test_each_pp_stage_counts_under_its_own_pp_rank():
+    registry = CollectorRegistry()
+    ForwardDispatchMetrics(pp_rank=1, registry=registry)
+    assert {
+        s.labels["pp_rank"]
+        for metric in registry.collect()
+        for s in metric.samples
+        if s.name == "atom:forward_steps_total"
+    } == {"1"}
+
+
 def test_each_forward_lands_in_its_own_series():
     registry = CollectorRegistry()
     metrics = ForwardDispatchMetrics(registry=registry)
@@ -114,7 +136,7 @@ def test_decodes_on_the_ladder_replay_and_past_it_run_eagerly():
     metrics = ForwardDispatchMetrics(registry=registry)
     for bs in range(1, int(LADDER[-1]) + 2):
         mode = _decode(bs)
-        metrics.record("target", mode.is_prefill, mode.replays_graph)
+        metrics.record("target", mode.is_prefill, mode.replays_graph(tr_hybrid=False))
     samples = _samples(registry)
     assert samples[("target", "decode", "true")] == LADDER[-1]
     assert samples[("target", "decode", "false")] == 1
@@ -128,9 +150,9 @@ def test_a_prefill_that_replays_its_token_graph_counts_as_a_replay():
     for tokens, buckets in ((142, PREFILL_BUCKETS), (4096, PREFILL_BUCKETS)):
         mode = _prefill(tokens, buckets)
         assert not mode.use_cudagraph
-        metrics.record("target", mode.is_prefill, mode.replays_graph)
+        metrics.record("target", mode.is_prefill, mode.replays_graph(tr_hybrid=False))
     mode = _prefill(142, ())
-    metrics.record("target", mode.is_prefill, mode.replays_graph)
+    metrics.record("target", mode.is_prefill, mode.replays_graph(tr_hybrid=False))
     samples = _samples(registry)
     assert samples[("target", "prefill", "true")] == 1
     assert samples[("target", "prefill", "false")] == 2
@@ -153,3 +175,196 @@ def test_a_draft_replays_only_where_every_declared_pass_was_recorded(Drafter):
     assert not Drafter.draft_replays(both, 8)
     assert not Drafter.draft_replays(drafter(_Pass({4}), _Pass({2})), 4)
     assert not Drafter.draft_replays(drafter(), 4)
+
+
+def test_a_hybrid_decode_whose_token_bucket_was_skipped_counts_as_eager():
+    """Under TR_HYBRID no request graph is recorded: a ladder decode replays
+    only its token bucket, and one whose bucket capture skipped runs eagerly."""
+    mode = _decode(2)
+    assert mode.use_cudagraph and not mode.token_graph
+    assert not mode.replays_graph(tr_hybrid=True)
+    assert mode.replays_graph(tr_hybrid=False)
+    hybrid_replay = _prefill(142, PREFILL_BUCKETS)
+    assert hybrid_replay.replays_graph(tr_hybrid=True)
+
+
+def _run_model(
+    modules,
+    monkeypatch,
+    *,
+    tr_hybrid,
+    use_cudagraph,
+    token_graph,
+    dummy=False,
+    scheduled_bs=2,
+    served=False,
+):
+    """Drive the real `ModelRunner.run_model` on the CPU; returns the recorder."""
+    fc = modules.forward_context
+    mode = mock.Mock(
+        unsafe=True,  # its `assert_shape_contract` is a method, not a check
+        use_cudagraph=use_cudagraph,
+        token_graph=token_graph,
+        is_prefill=False,
+        running_tokens=scheduled_bs,
+        scheduled_tokens=scheduled_bs,
+        pcp_groups=None,
+        sync=types.SimpleNamespace(prefill_across_dp=(False,)),
+    )
+    mode.replays_graph = lambda tr: fc.ForwardMode.replays_graph(mode, tr)
+    ctx = types.SimpleNamespace(
+        context=types.SimpleNamespace(
+            scheduled_bs=scheduled_bs,
+            running_bs=scheduled_bs,
+            is_prefill=False,
+            positions=torch.arange(scheduled_bs),
+            forward_mode=mode,
+        ),
+        attn_metadata=types.SimpleNamespace(max_seqlen_q=1),
+        ubatch_slices=None,
+    )
+    runner_module = modules.runner
+    monkeypatch.setattr(runner_module, "get_forward_context", lambda: ctx)
+    monkeypatch.setattr(
+        runner_module, "get_pp_group", lambda: types.SimpleNamespace(world_size=1)
+    )
+    runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
+    runner.dispatch_metrics = mock.Mock()
+    runner._step_override = mock.Mock(return_value=object() if served else None)
+    runner.sp_mega_moe = None
+    runner.config = types.SimpleNamespace(prefill_context_parallel_size=1)
+    runner._detailed_label_suffix = lambda batch: ""
+    runner._tr_hybrid_active = lambda: tr_hybrid
+    runner._dynamic_chunking = mock.Mock()
+    runner.model = lambda ids, pos: torch.zeros(ids.shape[0], 1)
+    runner.req_graph = mock.Mock()
+    runner._padded_inputs = lambda mode: (
+        torch.arange(scheduled_bs),
+        torch.arange(scheduled_bs),
+    )
+    runner.forward_vars = {"outputs": torch.zeros(scheduled_bs, 1)}
+    batch = types.SimpleNamespace(
+        is_dummy_run=dummy,
+        produces_output=lambda: True,
+        total_tokens_num=scheduled_bs,
+        total_seqs_num_prefill=0,
+        total_seqs_num_decode=scheduled_bs,
+        num_spec_step=0,
+        context_lens=np.full(scheduled_bs, 8),
+    )
+    runner.run_model(torch.arange(scheduled_bs), batch)
+    return runner
+
+
+@pytest.mark.parametrize(
+    "tr_hybrid,use_cudagraph,token_graph,replayed",
+    [
+        (False, True, False, True),  # request graph replay
+        (False, False, False, False),  # eager decode
+        (True, True, True, True),  # token bucket replay
+        (True, True, False, False),  # ladder decode, token bucket skipped
+    ],
+)
+def test_run_model_counts_one_real_target_forward_as_it_ran(
+    modules, monkeypatch, tr_hybrid, use_cudagraph, token_graph, replayed
+):
+    runner = _run_model(
+        modules,
+        monkeypatch,
+        tr_hybrid=tr_hybrid,
+        use_cudagraph=use_cudagraph,
+        token_graph=token_graph,
+    )
+    runner.dispatch_metrics.record.assert_called_once_with("target", False, replayed)
+
+
+@pytest.mark.parametrize(
+    "kwargs", [{"dummy": True}, {"scheduled_bs": 0}, {"served": True}]
+)
+def test_run_model_skips_dummy_empty_and_override_served_steps(
+    modules, monkeypatch, kwargs
+):
+    runner = _run_model(
+        modules,
+        monkeypatch,
+        tr_hybrid=False,
+        use_cudagraph=True,
+        token_graph=False,
+        **kwargs,
+    )
+    runner.dispatch_metrics.record.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "align_only,dummy,req_ids,served,counted",
+    [
+        (False, False, ["a"], False, True),
+        (True, False, ["a"], False, False),
+        (False, True, ["a"], False, False),
+        (False, False, [], False, False),
+        (False, False, ["a"], True, False),
+    ],
+)
+def test_one_draft_proposal_is_counted_once(
+    modules, monkeypatch, align_only, dummy, req_ids, served, counted
+):
+    runner_module = modules.runner
+    fc = types.SimpleNamespace(
+        context=types.SimpleNamespace(
+            is_prefill=False, running_bs=4, positions=torch.arange(1)
+        )
+    )
+    monkeypatch.setattr(runner_module, "get_forward_context", lambda: fc)
+    monkeypatch.setattr(runner_module, "get_pcp_world_size", lambda: 1)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
+    drafter = mock.Mock(spec=modules.drafter.Drafter, verify_scheduler=None)
+    drafter.draft_replays.return_value = True
+    drafter.propose.return_value = torch.zeros(1, 1)
+    runner = types.SimpleNamespace(
+        drafter=drafter,
+        dispatch_metrics=mock.Mock(),
+        _served=object() if served else None,
+        _commit_target_step=lambda *a: torch.arange(1),
+        tokenID_processor=types.SimpleNamespace(
+            prepare_draft_ids=lambda batch, drafts: drafts,
+            await_draft_ids_copy=lambda stream: None,
+        ),
+    )
+    batch = types.SimpleNamespace(
+        is_mixed=False, is_dummy_run=dummy, req_ids=req_ids, next_token_ids=None
+    )
+    runner_module.ModelRunner.propose_draft_token_ids(
+        runner, batch, None, None, torch.zeros(1), None, None, align_only=align_only
+    )
+    if counted:
+        runner.dispatch_metrics.record.assert_called_once_with("draft", False, True)
+        drafter.draft_replays.assert_called_once_with(4)
+    else:
+        runner.dispatch_metrics.record.assert_not_called()
+
+
+def test_a_hidden_state_extraction_prefill_is_counted(modules, monkeypatch):
+    """The extraction prefill runs the model itself, before the base
+    `run_model`; it is a real target forward all the same."""
+    mode = _prefill(142, ())
+    ctx = types.SimpleNamespace(
+        context=types.SimpleNamespace(
+            scheduled_bs=1,
+            is_prefill=True,
+            positions=torch.arange(142),
+            forward_mode=mode,
+        )
+    )
+    monkeypatch.setattr(modules.rollout, "get_forward_context", lambda: ctx)
+    monkeypatch.setattr(modules.runner, "get_forward_context", lambda: ctx)
+    cls = modules.rollout.RLHFModelRunner
+    runner = object.__new__(cls)
+    runner._extract_mode = True
+    runner._use_hook_capture = False
+    runner._aux_layer_ids = []
+    runner.gpu_forward_metrics = None
+    runner.dispatch_metrics = mock.Mock()
+    runner._tr_hybrid_active = lambda: False
+    runner.model = lambda ids, pos, **kw: torch.zeros(ids.shape[0], 1)
+    cls.run_model(runner, torch.arange(142), types.SimpleNamespace(is_dummy_run=False))
+    runner.dispatch_metrics.record.assert_called_once_with("target", True, False)

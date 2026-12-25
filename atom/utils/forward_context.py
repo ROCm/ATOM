@@ -201,12 +201,13 @@ class ForwardMode:
     # each striped and reindexed on its own. None unless a PCP prefill splits.
     pcp_groups: "tuple[PcpBalGroup, ...] | None" = None
 
-    @property
-    def replays_graph(self) -> bool:
-        """Whether the target forward replays a recording: a request graph, or
-        the token-graph bucket the step pads to (its attention may run eagerly
-        inside it)."""
-        return self.use_cudagraph or self.token_graph
+    def replays_graph(self, tr_hybrid: bool) -> bool:
+        """Whether the target forward replays a recording: the token-graph
+        bucket the step pads to (its attention may run eagerly inside it), or,
+        outside TR_HYBRID, a request graph. Under TR_HYBRID no request graph is
+        recorded, so a ladder decode whose token bucket was skipped runs eagerly
+        (`ModelRunner.run_model`)."""
+        return self.token_graph or (self.use_cudagraph and not tr_hybrid)
 
     @property
     def decode_ubatch_slices(self) -> "tuple[UBatchSlice, ...] | None":

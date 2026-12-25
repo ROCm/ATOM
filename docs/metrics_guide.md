@@ -172,15 +172,15 @@ individual step timestamps or request records.
 
 ### Forward dispatch
 
-Counted on TP rank 0 of each DP rank (and of each PP stage), always on.
-Labels: `dp_rank`, `engine_role`, `model`, `phase`, `cudagraph`.
+Counted on TP rank 0 of each DP rank and of each PP stage, always on.
+Labels: `dp_rank`, `pp_rank`, `engine_role`, `model`, `phase`, `cudagraph`.
 
 | Metric | Type / unit | Definition |
 | --- | --- | --- |
-| `atom:forward_steps_total` | Counter, forwards | Real forwards (no dummy steps). `model="target"`: the target forward, `cudagraph="true"` when it replayed a captured request graph or a token-graph bucket (`ForwardMode.replays_graph`). `model="draft"`: the drafter's declared passes, `cudagraph="true"` when every one replayed at the step's batch (`Drafter.draft_replays`). `phase` is the target step's. Startup warmup and capture forwards are not counted. |
+| `atom:forward_steps` | Counter, forwards | Real forwards (no dummy steps). `model="target"`: the target forward, `cudagraph="true"` when it replayed a token-graph bucket or, outside TR_HYBRID, a captured request graph (`ForwardMode.replays_graph`). `model="draft"`: one observation per proposal, not per draft pass; `cudagraph="true"` when the drafter declares recordings and every one is recorded at the step's batch (`Drafter.draft_replays`). `phase` is the target step's: a mixed prefill+decode step counts as `prefill`. Startup warmup, capture and the mixed-mode memory profile and cache warmup are not counted, nor is a step a whole-step override (`StepOverrideModel`) serves. Every PP stage counts the target forward; only the last stage drafts. |
 
-`atom:forward_steps_total{model="target",phase="decode",cudagraph="false"}` is
-the number of eager decode steps.
+`atom:forward_steps_total{model="target",phase="decode",cudagraph="false",pp_rank="0"}`
+is the number of eager decode steps.
 
 ### Prefix cache and KV reuse
 
@@ -331,5 +331,6 @@ it on the event loop before rendering in a worker thread.
 | `entrypoints/openai/streaming_dispatch.py` | Streaming delivery, observation timing and live stream silence. |
 | `metrics/scheduler.py` | Scheduler observations using standard Histograms. |
 | `metrics/gpu.py` | Bounded device-event lifecycle and standard Histograms. |
+| `metrics/dispatch.py` | Graph-or-eager count of each real forward (`atom:forward_steps`). |
 | `metrics/histogram.py` | Shared latency bounds and the weighted ITL extension. |
 | `.github/scripts/atomesh/observability/` | Prometheus collection and HTML reporting. |
