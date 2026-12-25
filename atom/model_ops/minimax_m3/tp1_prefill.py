@@ -63,7 +63,8 @@ def kernels_available() -> bool:
 def _deployment(atom_config) -> bool:
     """The switch is on for a TP1 P/D prefill producer, not in plugin mode: its
     attention forward is patched, and its connector is the host framework's,
-    which ATOM's registry does not know."""
+    resolved by its registry: ATOM's may not know the name, or may know it as
+    another backend."""
     from atom.kv_transfer.disaggregation.pd_producer import pd_producer_configured
     from atom.plugin.prepare import is_plugin_mode
 

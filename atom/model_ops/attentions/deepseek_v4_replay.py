@@ -63,8 +63,9 @@ def state_replay_tokens(config) -> int:
     model's own DSpark layers, and a single-rank prefill (context parallel splits the query axis the
     floors are indexed by). It replays a prefix-cache hit, so it also needs the
     prefix cache, and no KV connector but LMCache MP offload (`_connector_replays`).
-    Off in plugin mode: the host framework's scheduler does not replay, and
-    ATOM's registry does not know its connector.
+    Off in plugin mode: the host framework's scheduler does not replay, and its
+    connector is resolved by its own registry: ATOM's may not know the name, or
+    may know it as another backend.
     """
     if not envs.ATOM_DSV4_STATE_REPLAY:
         return 0
