@@ -247,8 +247,10 @@ def _build_main(path: str) -> int:
 
 
 def _builders() -> int:
-    """The build processes a rank starts: the host's CPUs shared over its
-    GPUs' ranks (a trace holds a CPU), at most 4."""
+    """The build processes one preloader starts: the host's CPUs shared over
+    its GPUs' ranks (a trace holds a CPU), at most 4. A rank may run several
+    preloaders at once (V4.1's target and draft, beside its standalone
+    indexer's), each with this many."""
     per_rank = (os.cpu_count() or 1) // (8 * max(torch.cuda.device_count(), 1))
     return max(1, min(4, per_rank))
 
