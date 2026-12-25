@@ -54,10 +54,10 @@ val`` (as above) are stored at its race row (``race_logits``, row
 ``race_base[b] + j``, this rank's shard; none where it has no race row). A
 task (one block of ``RACE_TASK_ROWS`` ids, a wave a row group, no K split
 (``DraftHeadBuild.shape``): ``race_sample``'s tile of ``BLOCK_V`` ids) keys
-each id
-on its own max m, ``(l - m) / T - log E`` (``race_noise``: E the exponential
-variable of the id's whole Philox word at the draft's noise counter,
-``exp_var(word, bits=32)``; ``(l - m)`` itself for a greedy request, T <= ``greedy_eps``), and hands on a record:
+each id on its own max m, ``(l - m) / T - log E`` (``race_noise``: E the
+exponential variable of the id's whole Philox word at the draft's noise
+counter, ``exp_var(word, bits=32)``; ``(l - m)`` itself for a greedy request,
+T <= ``greedy_eps``), and hands on a record:
 its best (key, id) -- the larger key, then the lower id -- ``l`` there, m and
 ``sum exp((l - m) / T)``. The rank's reduce moves each task's key by ``(m -
 max) / T`` (max the rank's), every rank's pick each rank's by ``(max - M) /
@@ -175,18 +175,9 @@ ABI = KernelAbi(
 REUSE_HEAD_WEIGHT = True
 
 RACE_ARGS = (
-    "temps",
-    "seed",
-    "qbase",
-    "qids",
-    "qprobs",
-    "qmeta",
-    "race_base",
-    "row_stats",
-    "race_logits",
-    "nstride",
-    "qstride",
-)
+    "temps", "seed", "qbase", "qids", "qprobs", "qmeta", "race_base",
+    "row_stats", "race_logits", "nstride", "qstride",
+)  # fmt: skip
 # LDS words a wave's race candidate (``race``): the key, the id, l at the id,
 # the sum exp
 REC = 4
@@ -916,13 +907,8 @@ def rec_specs(pair, rest, at, live=None):
 def rec_of(got):
     """(key, id, max ``l``, ``l`` at the id, sum exp) of ``rec_specs``'
     polled words."""
-    return (
-        bits_f32(got[0][0]),
-        fx.Int32(got[0][1]),
-        bits_f32(got[1][0]),
-        bits_f32(got[1][1]),
-        bits_f32(got[2][0]),
-    )
+    (k, i), (m, l), (z, _) = got[0], got[1], got[2]
+    return bits_f32(k), fx.Int32(i), bits_f32(m), bits_f32(l), bits_f32(z)
 
 
 @traced
@@ -999,9 +985,8 @@ def race_position(c, j):
     gpu.barrier()
     m = lds_max(c, p.a_tmax + b * WAVES)
     # each id keyed on the task's max: (l - m) / T - log E (``race_sample``)
-    counter0 = fx.Int64(j) * c["nstride"] + fx.Int64(b) * fx.Int64(
-        p.vocab_shard_size * p.tp
-    )
+    row_v = fx.Int64(b) * fx.Int64(p.vocab_shard_size * p.tp)
+    counter0 = fx.Int64(j) * c["nstride"] + row_v
     best, z = None, fx.Float32(0.0)
     for e in range_constexpr(4):
         rel = race_rel(ls[e] - m, info)
@@ -1339,14 +1324,9 @@ def build_draft_head(key: DraftHeadBuild):
             c["cg_fan"] = [preg(base, peer, "cg") for base in bases]
         if const_expr(key.race):
             c["args"].update(
-                temps=temps,
-                qbase=qbase,
-                qids=qids,
-                qprobs=qprobs,
-                qmeta=qmeta,
-                race_base=race_base,
-                row_stats=row_stats,
-            )
+                temps=temps, qbase=qbase, qids=qids, qprobs=qprobs, qmeta=qmeta,
+                race_base=race_base, row_stats=row_stats,
+            )  # fmt: skip
             c["mtopr"] = preg(sym, peer, "mtopr")
             c["mrankr"] = preg(sym, peer, "mrankr")
             c["mrankr_fan"] = [preg(base, peer, "mrankr") for base in bases]
