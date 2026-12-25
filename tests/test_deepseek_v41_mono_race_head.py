@@ -152,6 +152,19 @@ def test_the_race_head_takes_a_block_its_build_and_the_race_serve(
     assert args["position_stride"] == sampling.position_stride
 
 
+def test_a_dropped_head_races_no_block_and_binds_nothing(dr):
+    """A runner whose draft head was dropped (``_keep_planned_head``: no
+    ``head_args`` bound, its plan without race builds) hands a sampled block
+    back to the model's sampler: None, nothing bound or launched."""
+    launched = []
+    me = _runner(dr, {}, launched)
+    del me.head_args
+    got = dr.DraftMonoRunner.race_head(
+        me, torch.zeros(2, dtype=torch.int32), _sampling()
+    )
+    assert got is None and not launched and me._race_bound is None
+
+
 def test_the_race_heads_arguments_are_bound_once_a_sampling(dr):
     """The race head's pointers are bound once a ``DraftSampling`` (its
     buffers are bound once and baked into the recording) and a launch

@@ -268,16 +268,19 @@ class DraftMonoRunner(V41MonoDecodeRunner):
         serves the step or the race does not take the block (past
         ``race_rows``, or a race store past ``RACE_LOGITS_WORDS``): the
         caller takes the model's."""
+        requests = anchor_ids.numel()
+        rows = requests * self.width
+        # no race build where the plan holds none: the head dropped
+        # (``_keep_planned_head``) binds no arguments
+        key = self.plan.draft_head_key(rows, race=True)
+        if key is None or sampling.race is None:
+            return None
         bound = self._race_bound
         if bound is None or bound[0] is not sampling:
             bound = self._race_bound = (sampling, self._race_head_args(sampling))
         args = bound[1]
-        requests = anchor_ids.numel()
-        rows = requests * self.width
-        key = self.plan.draft_head_key(rows, race=True)
         if (
-            key is None
-            or args is None
+            args is None
             # the decision the staging takes (`race_takes_block`)
             or not race_takes_block(requests, sampling.race.race_rows)
             or anchor_ids.dtype != torch.int32
