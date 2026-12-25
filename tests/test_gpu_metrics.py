@@ -3,6 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """Device event lifecycle and worker telemetry routing, without a GPU."""
 
+import logging
 from queue import Queue
 from types import SimpleNamespace
 
@@ -440,3 +441,25 @@ def test_invalid_device_duration_is_logged_and_does_not_poison_histograms(
     complete_event(metrics)
     values = histogram_values_by_name(metrics)
     assert values["steps"]["sum"] == values["prefill_requests"]["sum"] == 0.008
+
+
+@pytest.mark.parametrize("on", ["1", "0"])
+def test_launch_log_names_the_pass_and_is_off_by_default(monkeypatch, caplog, on):
+    monkeypatch.setenv("ATOM_FORWARD_LAUNCH_LOG", on)
+    monkeypatch.setattr(logging.getLogger("atom"), "propagate", True)
+    metrics = GPUForwardMetrics(Event, dp_rank=1)
+    with metrics.measure(batch(dummy=True)):  # counted: the other rank ran one
+        pass
+    with metrics.measure(batch(prefill=1, decode=0)):
+        pass
+    complete_event(metrics)
+    with caplog.at_level(logging.INFO, logger="atom"):
+        metrics.poll()
+    lines = [m for m in caplog.messages if m.startswith("fwd launch: ")]
+    assert not metrics.launches
+    if on == "0":
+        assert not lines
+        return
+    (line,) = lines
+    assert line.startswith("fwd launch: dp1 n=2 t0=")
+    assert " gpu=8.0 done_at_return=0 rows=0 reqs=1" in line

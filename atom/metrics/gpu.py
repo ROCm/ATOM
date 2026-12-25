@@ -2,6 +2,7 @@
 
 import logging
 import math
+import time
 from collections import OrderedDict, deque
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -10,6 +11,7 @@ from functools import wraps
 from prometheus_client import Histogram
 
 from atom.metrics.histogram import LATENCY_BUCKETS
+from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
@@ -63,6 +65,28 @@ class GPUForwardMetrics:
         ).labels(**labels)
         self.max_requests = max_requests
         self.requests = OrderedDict()
+        # ATOM_FORWARD_LAUNCH_LOG: `passes` counts dummy forwards too, so under
+        # DP lockstep the same number names the same pass on every rank.
+        self.launch_log = envs.ATOM_FORWARD_LAUNCH_LOG
+        self.dp_rank = dp_rank
+        self.passes = 0
+        self.launches = deque()  # one entry per `pending` entry, log on only
+
+    def _log_launch(self, launch, gpu_s):
+        n, t0, host, cpu, done, rows, reqs = launch
+        logger.info(
+            "fwd launch: dp%d n=%d t0=%.6f host=%.1f cpu=%.1f gpu=%.1f "
+            "done_at_return=%d rows=%d reqs=%d",
+            self.dp_rank,
+            n,
+            t0,
+            host * 1e3,
+            cpu * 1e3,
+            gpu_s * 1e3,
+            done,
+            rows,
+            reqs,
+        )
 
     def _discard_request(self, req_id):
         state = self.requests.pop(req_id, None)
@@ -100,6 +124,7 @@ class GPUForwardMetrics:
             if not end.query():
                 break
             self.pending.popleft()
+            launch = self.launches.popleft() if self.launch_log else None
             seconds = start.elapsed_time(end) / 1000
             if not math.isfinite(seconds) or seconds < 0:
                 logger.warning(
@@ -113,6 +138,8 @@ class GPUForwardMetrics:
                 self.free.append((start, end))
                 continue
             self.steps.observe(seconds)
+            if launch is not None:
+                self._log_launch(launch, seconds)
             for state in requests:
                 state.pending -= 1
                 if not state.valid:
@@ -127,6 +154,7 @@ class GPUForwardMetrics:
     @contextmanager
     def measure(self, batch):
         self.poll()
+        self.passes += 1
         if batch is None or batch.is_dummy_run or not batch.req_ids:
             yield
             return
@@ -141,10 +169,22 @@ class GPUForwardMetrics:
             if self.free
             else (self.event_factory(), self.event_factory())
         )
+        if self.launch_log:
+            t0, w0, c0 = time.time(), time.perf_counter(), time.thread_time()
         start.record()
         try:
             yield
             end.record()
+            if self.launch_log:
+                launch = (
+                    self.passes,
+                    t0,
+                    time.perf_counter() - w0,
+                    time.thread_time() - c0,
+                    end.query(),
+                    getattr(batch, "total_tokens_num", 0),
+                    len(batch.req_ids),
+                )
         except BaseException:
             for state in requests:
                 self._discard_request(state.req_id)
@@ -153,6 +193,8 @@ class GPUForwardMetrics:
             self.free.append((start, end))
             raise
         self.pending.append((start, end, requests))
+        if self.launch_log:
+            self.launches.append(launch)
 
 
 def record_gpu_forward(func):
