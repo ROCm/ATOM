@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from transformers import PretrainedConfig
 
 from atom.model_ops.minimax_m3 import tp1_prefill as T
 
@@ -59,6 +60,71 @@ def test_path_needs_the_switch_a_tp1_producer_and_the_ops(ops, monkeypatch, over
     monkeypatch.setenv("ATOM_M3_TP1_PREFILL", "1")
     monkeypatch.setattr(T, "kernels_available", lambda: False)
     assert not T.path_enabled(_deployment(**over))
+
+
+_VLLM_CONNECTOR = {"kv_connector": "AtomLMCacheOffloadConnector", "kv_role": "kv_both"}
+
+
+@pytest.mark.parametrize("kv", [_VLLM_CONNECTOR, _PRODUCER])
+def test_path_is_off_in_plugin_mode_without_reading_the_connector(ops, monkeypatch, kv):
+    """The name is the host framework's: ATOM's registry need not know it."""
+    from atom.plugin import prepare
+
+    deployment = _deployment(kv_transfer_config=kv)
+    monkeypatch.setattr(prepare, "_CURRENT_FRAMEWORK", "vllm")
+    assert T.path_enabled(deployment) is False
+    assert T.model_enabled(deployment, 6144) is False
+
+
+def test_an_unknown_connector_still_raises_outside_plugin_mode(ops):
+    with pytest.raises(ValueError, match="unknown KV connector"):
+        T.path_enabled(_deployment(kv_transfer_config=_VLLM_CONNECTOR))
+
+
+@pytest.mark.parametrize("framework", ["vllm", "atom"])
+@pytest.mark.parametrize("min_load", [None, "256"])
+def test_config_and_its_compile_key_take_the_host_frameworks_connector(
+    monkeypatch, framework, min_load
+):
+    """Any model at TP1, not only M3: the path is a factor of every key, and the
+    offload load threshold, when not set, follows the connector."""
+    from atom import config as config_module
+    from atom.plugin import prepare
+
+    hf = PretrainedConfig(
+        architectures=["Qwen3ForCausalLM"],
+        num_hidden_layers=2,
+        num_attention_heads=8,
+        num_key_value_heads=8,
+        hidden_size=64,
+        max_position_embeddings=4096,
+    )
+    hf.model_type = "qwen3"
+    monkeypatch.setattr(config_module, "get_hf_config", lambda *a, **kw: hf)
+    monkeypatch.setattr(config_module, "get_generation_config", lambda _: None)
+    monkeypatch.setattr(config_module, "QuantizationConfig", lambda *a, **kw: None)
+    monkeypatch.setattr(prepare, "_CURRENT_FRAMEWORK", framework)
+    monkeypatch.setenv("ATOM_M3_TP1_PREFILL", "1")
+    if min_load is None:
+        monkeypatch.delenv("OFFLOAD_MIN_LOAD_TOKENS", raising=False)
+    else:  # `Config` does not look at the connector; its key does
+        monkeypatch.setenv("OFFLOAD_MIN_LOAD_TOKENS", min_load)
+
+    def start():
+        return config_module.Config(
+            model="unused-local-config",
+            enforce_eager=True,
+            compilation_config=config_module.CompilationConfig(
+                level=0, use_cudagraph=False
+            ),
+            kv_transfer_config=dict(_VLLM_CONNECTOR),
+        ).compute_hash()
+
+    if framework == "atom":
+        with pytest.raises(ValueError, match="unknown KV connector"):
+            start()
+    else:
+        assert start()
 
 
 @pytest.mark.parametrize(

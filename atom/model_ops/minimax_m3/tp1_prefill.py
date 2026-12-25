@@ -61,11 +61,15 @@ def kernels_available() -> bool:
 
 
 def _deployment(atom_config) -> bool:
-    """The switch is on for a TP1 P/D prefill producer."""
+    """The switch is on for a TP1 P/D prefill producer, not in plugin mode: its
+    attention forward is patched, and its connector is the host framework's,
+    which ATOM's registry does not know."""
     from atom.kv_transfer.disaggregation.pd_producer import pd_producer_configured
+    from atom.plugin.prepare import is_plugin_mode
 
     return (
         bool(envs.ATOM_M3_TP1_PREFILL)
+        and not is_plugin_mode()
         and atom_config.tensor_parallel_size == 1
         and pd_producer_configured(atom_config)
     )
@@ -78,10 +82,9 @@ def path_enabled(atom_config) -> bool:
 
 def model_enabled(atom_config, hidden_size: int) -> bool:
     """Whether a MiniMax-M3 model runs its stage's layers here: `path_enabled`,
-    hidden 6144, and no DP, DP attention, PCP, Ulysses SP, indexer CP or plugin
-    mode (whose attention forward is patched). Logs when only the ops miss."""
+    hidden 6144, and no DP, DP attention, PCP, Ulysses SP or indexer CP. Logs
+    when only the ops miss."""
     from atom.distributed.indexer_cp import indexer_cp_enabled
-    from atom.plugin.prepare import is_plugin_mode
 
     if not _deployment(atom_config):
         return False
@@ -96,7 +99,6 @@ def model_enabled(atom_config, hidden_size: int) -> bool:
         and atom_config.prefill_context_parallel_size == 1
         and atom_config.sequence_parallel_size == 1
         and not indexer_cp_enabled()
-        and not is_plugin_mode()
     )
 
 

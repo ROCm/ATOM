@@ -4248,6 +4248,10 @@ class Config:
             )
 
     def _resolve_offload_min_load_tokens(self) -> None:
+        if is_plugin_mode():
+            # The connector is the host framework's, which ATOM's registry does
+            # not know; ATOM's own reads its `OffloadConfigShim`.
+            return
         # Resolve once before spawning workers, identically for CLI and API.
         self.offload_min_load_tokens = KVConnectorFactory.resolve_min_load_tokens(self)
 
