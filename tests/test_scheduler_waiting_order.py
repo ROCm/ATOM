@@ -300,6 +300,18 @@ class TestPartialReserve:
         assert list(batch2.num_scheduled_tokens) == [BUDGET]
         assert short in sched.waiting
 
+    def test_no_reserve_while_the_soft_seat_cap_holds(self, seq_factory, monkeypatch):
+        # One seat under ATOM_MNS_SOFT=1, escapes off: the long prefill holds it,
+        # so no budget is left to a head Phase 2 would not admit.
+        monkeypatch.setenv("ATOM_MNS_SOFT", "1")
+        monkeypatch.setenv("ATOM_MNS_ESCAPE_WAIT_MS", "0")
+        monkeypatch.setenv("ATOM_MNS_ESCAPE_DEPTH", "0")
+        sched = _reserve_sched(128)
+        long_seq, short, batch2 = _long_then_short(sched, seq_factory)
+        assert list(batch2.req_ids) == [long_seq.id]
+        assert list(batch2.num_scheduled_tokens) == [BUDGET]
+        assert short in sched.waiting
+
     def test_no_reserve_when_the_head_cannot_be_allocated(self, seq_factory):
         sched = _reserve_sched(128)
         sched.block_manager.can_allocate_memoized = lambda seq: -1

@@ -230,7 +230,7 @@ def load_wait_tradeoff(scheduler, loading: list) -> tuple[int, int]:
     """
     targets = {id(seq) for seq in loading if scheduler._still_loading(seq)}
     cost = len(scheduler.running)
-    slots = scheduler.max_num_seqs - len(scheduler.running)
+    slots = scheduler._admission_seat_cap()[0] - len(scheduler.running)
     if not targets or slots <= 0:
         return 0, cost
     budget = scheduler.max_num_batched_tokens

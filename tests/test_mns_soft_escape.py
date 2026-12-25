@@ -7,6 +7,7 @@ decoded far enough); off by default."""
 
 import time
 
+import pytest
 from conftest import MockConfig
 
 from atom.model_engine.scheduler import Scheduler
@@ -14,7 +15,11 @@ from atom.model_engine.sequence import Sequence
 
 
 def scheduler(**overrides):
-    return Scheduler(MockConfig(**{"num_kvcache_blocks": 40, **overrides}))
+    return Scheduler(
+        MockConfig(
+            **{"num_kvcache_blocks": 40, "enable_rapidserve": False, **overrides}
+        )
+    )
 
 
 def seq(n, first=10):
@@ -75,7 +80,7 @@ def test_soft_cap_holds_a_young_fourth(monkeypatch):
     assert len(admit(sched, *three)) == 3
     (fourth,) = _fresh(seq(4, 900))
     assert fourth.id not in admit(sched, fourth)
-    assert sched._mns_stats["blocks"] >= 1
+    assert sched.soft_seat_cap.stats["blocks"] >= 1
 
 
 def test_prefill_probe_stops_at_the_soft_cap(monkeypatch):
@@ -96,7 +101,7 @@ def test_age_escape_opens_the_fourth_seat(monkeypatch):
     fourth = seq(4, 900)
     fourth.arrive_time = time.time() - 1.0
     assert fourth.id in admit(sched, fourth)
-    assert sched._mns_stats["escapes"] == 1
+    assert sched.soft_seat_cap.stats["escapes"] == 1
 
 
 def test_depth_escape_opens_the_fourth_seat(monkeypatch):
@@ -107,13 +112,13 @@ def test_depth_escape_opens_the_fourth_seat(monkeypatch):
     waiters = _fresh(seq(4, 900), seq(4, 1000))
     got = admit(sched, *waiters)
     assert waiters[0].id in got and waiters[1].id not in got  # 4 = max_num_seqs
-    assert sched._mns_stats["escapes"] == 1
+    assert sched.soft_seat_cap.stats["escapes"] == 1
 
 
 def test_soft_cap_at_or_above_max_is_off(monkeypatch):
     _soft(monkeypatch, soft=4)
     sched = scheduler(max_num_seqs=4)
-    assert sched._mns_soft == 0
+    assert sched.soft_seat_cap is None
     four = _fresh(*(seq(4, 10 + 100 * i) for i in range(4)))
     assert len(admit(sched, *four)) == 4
 
@@ -123,7 +128,7 @@ def test_second_tier_off_by_default(monkeypatch):
     monkeypatch.delenv("ATOM_MNS_SOFT2", raising=False)
     monkeypatch.delenv("ATOM_MNS_ESCAPE2_WAIT_MS", raising=False)
     sched = scheduler(max_num_seqs=6)
-    assert sched._mns_soft2 == 0
+    assert sched.soft_seat_cap.soft2 == 0
     three = _fresh(*(seq(4, 10 + 100 * i) for i in range(3)))
     assert len(admit(sched, *three)) == 3
     old = [seq(4, 900 + 100 * i) for i in range(3)]
@@ -136,7 +141,7 @@ def test_second_tier_first_escape_stops_at_soft2(monkeypatch):
     _soft(monkeypatch, soft=3, wait_ms=800, depth=0)
     _tier2(monkeypatch, soft2=4, wait2_ms=2000)
     sched = scheduler(max_num_seqs=6)
-    assert sched._mns_soft2 == 4
+    assert sched.soft_seat_cap.soft2 == 4
     three = _fresh(*(seq(4, 10 + 100 * i) for i in range(3)))
     assert len(admit(sched, *three)) == 3
     old = [seq(4, 900 + 100 * i) for i in range(2)]
@@ -144,7 +149,10 @@ def test_second_tier_first_escape_stops_at_soft2(monkeypatch):
         s.arrive_time = time.time() - 1.0  # past 800 ms, not past 2 s
     got = admit(sched, *old)
     assert old[0].id in got and old[1].id not in got
-    assert sched._mns_stats["escapes"] == 1 and sched._mns_stats["escapes2"] == 0
+    assert (
+        sched.soft_seat_cap.stats["escapes"] == 1
+        and sched.soft_seat_cap.stats["escapes2"] == 0
+    )
 
 
 def test_second_tier_age_opens_seats_past_soft2(monkeypatch):
@@ -158,25 +166,25 @@ def test_second_tier_age_opens_seats_past_soft2(monkeypatch):
     late.arrive_time = time.time() - 3.0
     got = admit(sched, late)
     assert four[3].id in got and late.id in got
-    assert sched._mns_stats["escapes2"] == 1
+    assert sched.soft_seat_cap.stats["escapes2"] == 1
 
 
 def test_second_tier_out_of_range_is_off(monkeypatch):
     _soft(monkeypatch, soft=3)
     for bad in (3, 6, 2):
         _tier2(monkeypatch, soft2=bad)
-        assert scheduler(max_num_seqs=6)._mns_soft2 == 0
+        assert scheduler(max_num_seqs=6).soft_seat_cap.soft2 == 0
 
 
 def test_decoded_escape_off_by_default(monkeypatch):
     _soft(monkeypatch, soft=1, wait_ms=0, depth=0)
     sched = scheduler(max_num_seqs=2)
-    assert sched._mns_escape_decoded == 0
+    assert sched.soft_seat_cap.escape_decoded == 0
     first = _running_one(sched)
     _decode(first, 5000)
     (second,) = _fresh(seq(4, 500))
     assert second.id not in admit(sched, second)
-    assert sched._mns_stats["decoded"] == 0
+    assert sched.soft_seat_cap.stats["decoded"] == 0
 
 
 def test_decoded_escape_below_threshold_holds(monkeypatch):
@@ -184,10 +192,10 @@ def test_decoded_escape_below_threshold_holds(monkeypatch):
     sched = scheduler(max_num_seqs=2)
     first = _running_one(sched)
     _decode(first, 599)
-    assert not sched._decoded_escape()
+    assert not sched.soft_seat_cap.decoded_escape(sched.running)
     (second,) = _fresh(seq(4, 500))
     assert second.id not in admit(sched, second)
-    assert sched._mns_stats["decoded"] == 0
+    assert sched.soft_seat_cap.stats["decoded"] == 0
 
 
 def test_decoded_escape_at_threshold_opens_the_seat(monkeypatch):
@@ -195,11 +203,11 @@ def test_decoded_escape_at_threshold_opens_the_seat(monkeypatch):
     sched = scheduler(max_num_seqs=2)
     first = _running_one(sched)
     _decode(first, 600)
-    assert sched._decoded_escape()
+    assert sched.soft_seat_cap.decoded_escape(sched.running)
     (second,) = _fresh(seq(4, 500))
     assert second.id in admit(sched, second)
-    assert sched._mns_stats["escapes"] == 1
-    assert sched._mns_stats["decoded"] == 1
+    assert sched.soft_seat_cap.stats["escapes"] == 1
+    assert sched.soft_seat_cap.stats["decoded"] == 1
 
 
 def test_decoded_escape_needs_every_running_request(monkeypatch):
@@ -209,7 +217,7 @@ def test_decoded_escape_needs_every_running_request(monkeypatch):
     assert len(admit(sched, a, b)) == 2
     _decode(a, 80)
     _decode(b, 10)
-    assert not sched._decoded_escape()
+    assert not sched.soft_seat_cap.decoded_escape(sched.running)
     (third,) = _fresh(seq(4, 900))
     assert third.id not in admit(sched, third)
     _decode(b, 40)
@@ -219,12 +227,11 @@ def test_decoded_escape_needs_every_running_request(monkeypatch):
 def test_decoded_escape_needs_a_waiter_and_a_runner(monkeypatch):
     _soft(monkeypatch, soft=1, wait_ms=0, depth=0, decoded=10)
     sched = scheduler(max_num_seqs=2)
-    assert not sched._decoded_escape()
+    assert not sched.soft_seat_cap.decoded_escape(sched.running)
     first = _running_one(sched)
     _decode(first, 20)
-    assert sched._decoded_escape()
-    assert sched._admission_seat_cap() == sched._mns_soft
-    assert sched._mns_why is None
+    assert sched.soft_seat_cap.decoded_escape(sched.running)
+    assert sched._admission_seat_cap() == (1, None)
 
 
 def test_age_escape_is_not_counted_as_decoded(monkeypatch):
@@ -233,6 +240,98 @@ def test_age_escape_is_not_counted_as_decoded(monkeypatch):
     _running_one(sched)
     old = seq(4, 500)
     old.arrive_time = time.time() - 1.0
+    sched.add(old)
+    assert sched._admission_seat_cap() == (2, "age")
+    assert old.id in admit(sched)
+    assert sched.soft_seat_cap.stats["decoded"] == 0
+
+
+def test_placeholders_do_not_count_as_decoded(monkeypatch):
+    """Speculative placeholders trail the committed tokens until verified; the
+    decoded escape counts only committed ones."""
+    _soft(monkeypatch, soft=1, wait_ms=0, depth=0, decoded=3)
+    sched = scheduler(max_num_seqs=2)
+    first = _running_one(sched)
+    _decode(first, 3)  # one committed token, two placeholders (as postprocess)
+    first.num_placeholder_tokens = 2
+    (second,) = _fresh(seq(4, 500))
+    assert second.id not in admit(sched, second)
+    first.num_placeholder_tokens = 0  # verified: three committed
+    assert second.id in admit(sched)
+    assert sched.soft_seat_cap.stats["decoded"] == 1
+
+
+def test_a_refused_admission_is_not_counted(monkeypatch):
+    """A seat past the cap counts once, when the request joins `running`, not
+    on every admission attempt an allocation refusal sends back."""
+    _soft(monkeypatch, soft=1, wait_ms=800, depth=0)
+    sched = scheduler(max_num_seqs=2)
+    _running_one(sched)
+    real, refusals = sched._allocate_admitted_prefill, [False, False]
+    sched._allocate_admitted_prefill = lambda *a: (
+        refusals.pop() if refusals else real(*a)
+    )
+    old = seq(4, 500)
+    old.arrive_time = time.time() - 1.0
+    assert old.id not in admit(sched, old)
+    assert old.id not in admit(sched)
+    assert old.id in admit(sched)
+    assert sched.soft_seat_cap.stats["escapes"] == 1
+
+
+def test_a_tier2_age_pass_after_a_decoded_one_is_not_decoded(monkeypatch):
+    _soft(monkeypatch, soft=1, wait_ms=0, depth=0, decoded=10)
+    _tier2(monkeypatch, soft2=2, wait2_ms=1000)
+    sched = scheduler(max_num_seqs=3)
+    first = _running_one(sched)
+    _decode(first, 10)
+    (second,) = _fresh(seq(4, 500))
+    assert second.id in admit(sched, second)  # decoded escape, up to tier 2
+    stats = sched.soft_seat_cap.stats
+    assert stats["decoded"] == 1
+    old = seq(4, 900)
+    old.arrive_time = time.time() - 2.0  # past the tier-2 wait
     assert old.id in admit(sched, old)
-    assert sched._mns_why == "age"
-    assert sched._mns_stats["decoded"] == 0
+    assert stats["decoded"] == 1 and stats["escapes"] == 2 and stats["escapes2"] == 1
+
+
+def test_second_tier_wait_zero_never_opens_past_soft2(monkeypatch):
+    _soft(monkeypatch, soft=1, wait_ms=800, depth=0)
+    _tier2(monkeypatch, soft2=2, wait2_ms=0)
+    sched = scheduler(max_num_seqs=3)
+    _running_one(sched)
+    old = [seq(4, 500), seq(4, 900)]
+    for s in old:
+        s.arrive_time = time.time() - 3600.0
+    got = admit(sched, *old)
+    assert old[0].id in got and old[1].id not in got
+    assert old[1].id not in admit(sched)  # still held: 0 = never past tier 2
+
+
+def test_startup_line_says_never_past_tier2_at_wait_zero(monkeypatch, caplog):
+    _soft(monkeypatch, soft=1)
+    _tier2(monkeypatch, soft2=2, wait2_ms=0)
+    with caplog.at_level("INFO", logger="atom"):
+        scheduler(max_num_seqs=3)
+    assert "up to 2, the rest never" in caplog.text
+    caplog.clear()
+    monkeypatch.delenv("ATOM_MNS_SOFT2")
+    with caplog.at_level("INFO", logger="atom"):
+        scheduler(max_num_seqs=3)
+    assert "Soft seat cap" in caplog.text and "the rest" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "config, what",
+    [
+        ({"enable_rapidserve": True}, "--enable-rapidserve"),
+        (
+            {"kv_transfer_config": {"kv_connector": "mooncake", "kv_role": "kv_both"}},
+            "prefill/decode disaggregation",
+        ),
+    ],
+)
+def test_refuses_a_server_it_does_not_apply_to(monkeypatch, config, what):
+    _soft(monkeypatch, soft=1)
+    with pytest.raises(ValueError, match=f"ATOM_MNS_SOFT does not apply with {what}"):
+        scheduler(max_num_seqs=2, **config)
