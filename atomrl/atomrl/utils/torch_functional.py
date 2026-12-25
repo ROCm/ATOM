@@ -231,3 +231,48 @@ def clip_by_value(x: torch.Tensor, min_val: float, max_val: float) -> torch.Tens
         torch.min(x, torch.tensor(max_val, device=x.device, dtype=x.dtype)),
         torch.tensor(min_val, device=x.device, dtype=x.dtype),
     )
+
+
+def mm_bf16_f32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """``a @ b`` for bf16 ``a`` [m, k] and ``b`` [k, n], accumulated and returned in fp32: what
+    an fp32 GEMM gives for operands that hold bf16 values, at the bf16 GEMM's speed."""
+    if a.is_cuda:
+        return torch.mm(a, b, out_dtype=torch.float32)
+    return a.float() @ b.float()
+
+
+def mm_f32_bf16(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """``a @ b`` for fp32 ``a`` and bf16 ``b`` as two bf16 GEMMs: ``a`` split into a bf16 head and
+    the bf16 rounding of what it leaves, 16 of fp32's 24 mantissa bits."""
+    hi = a.to(torch.bfloat16)
+    lo = (a - hi.float()).to(torch.bfloat16)
+    return mm_bf16_f32(hi, b).add_(mm_bf16_f32(lo, b))
+
+
+class _LinearBf16F32(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, weight):
+        flat = x.reshape(-1, x.shape[-1]).to(torch.bfloat16)
+        w = weight.to(torch.bfloat16)
+        ctx.save_for_backward(flat, w)
+        ctx.x_shape, ctx.x_dtype, ctx.w_dtype = x.shape, x.dtype, weight.dtype
+        return mm_bf16_f32(flat, w.t()).view(*x.shape[:-1], w.shape[0])
+
+    @staticmethod
+    def backward(ctx, grad):
+        flat, w = ctx.saved_tensors
+        g = grad.reshape(-1, grad.shape[-1]).float()
+        grad_x = grad_w = None
+        if ctx.needs_input_grad[0]:
+            grad_x = mm_f32_bf16(g, w).view(ctx.x_shape).to(ctx.x_dtype)
+        if ctx.needs_input_grad[1]:
+            grad_w = mm_f32_bf16(g.t(), flat).to(ctx.w_dtype)
+        return grad_x, grad_w
+
+
+def linear_bf16_f32(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """``F.linear(x.float(), weight.float())`` for ``x`` and ``weight`` that hold bf16 values (of
+    any storage dtype): one bf16 GEMM accumulating in fp32. Its gradients are fp32 gradients
+    split in two bf16 halves (``mm_f32_bf16``). Values that are not bf16 are rounded to it.
+    """
+    return _LinearBf16F32.apply(x, weight)
