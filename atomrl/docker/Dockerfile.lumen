@@ -28,7 +28,8 @@ RUN rm -rf /workspace/Lumen && \
 
 # AITER is supplied by rocm/atom-dev:latest outside the bind-mounted checkout.
 # Reuse that checkout when it is already at the upstream ref; otherwise refresh
-# it in place. This keeps the image build aligned with Dockerfile.dev and avoids
+# it in place, with its submodules, and drop the kernels the base compiled for
+# its old revision. This keeps the image build aligned with Dockerfile.dev and avoids
 # cloning the large AITER repository and its composable-kernel submodule twice.
 ARG AITER_REPOSITORY=https://github.com/ROCm/aiter.git
 ARG AITER_REF=main
@@ -48,9 +49,12 @@ RUN set -eux; \
             rm -rf "${AITER_DIR}"; \
             git clone --depth=1 --branch "${AITER_REF}" "${AITER_REPOSITORY}" "${AITER_DIR}"; \
         fi; \
+        git -C "${AITER_DIR}" submodule update --init --recursive; \
+        rm -rf "${AITER_DIR}"/aiter/jit/*.so "${AITER_DIR}"/aiter/jit/build; \
     fi; \
     flydsl_site="$(python -c 'import site; print(site.getsitepackages()[0])')"; \
     find "${flydsl_site}" -maxdepth 1 -iname 'flydsl*' -exec rm -rf {} +; \
+    export AITER_USE_SYSTEM_TRITON=1; \
     pip install -r "${AITER_DIR}/requirements.txt"; \
     pip install --no-build-isolation --no-deps -e "${AITER_DIR}"
 
@@ -83,14 +87,27 @@ RUN pip install --upgrade "setuptools>=77" setuptools-scm
 
 # Lumen + AtomRL dependencies. Install the two distributions separately so
 # ATOM's inference package does not absorb AtomRL's Ray/OmegaConf dependencies.
-RUN pip install --no-deps -r /workspace/ATOM/atomrl/lumen/requirements.txt && \
-    pip install --no-cache-dir "protobuf>=7.36.1" && \
+# The base's PyTorch requires a Triton build the base does not ship, so pip
+# replaces it with a CUDA wheel whenever a resolution reaches torch, as
+# Accelerate's does. Ray and OmegaConf are resolved on their own, Accelerate
+# and AtomRL go in without their dependencies, and the comparison at the end
+# fails the build if anything here replaced PyTorch.
+RUN set -eux; \
+    torch_before="$(python -c 'import torch; print(torch.__version__)')"; \
+    pip install --no-deps -r /workspace/ATOM/atomrl/lumen/requirements.txt; \
+    pip install --no-cache-dir "protobuf>=7.36.1"; \
     pip install datasets "math_verify[antlr4_13_2]" safetensors \
-        pytest pytest-xdist && \
-    pip install --no-deps 'peft==0.21.2' 'accelerate==1.15.0' && \
-    cd /workspace/ATOM && \
-    pip install --no-build-isolation --no-deps -e . && \
-    LUMEN_BUILD_EXTENSIONS=1 pip install --no-build-isolation -e ./atomrl
+        pytest pytest-xdist; \
+    pip install "ray[default]>=2.9" "omegaconf>=2.3,<2.4"; \
+    pip install --no-deps "accelerate>=1.16,<2" 'peft==0.21.2'; \
+    cd /workspace/ATOM; \
+    pip install --no-build-isolation --no-deps -e .; \
+    LUMEN_BUILD_EXTENSIONS=1 pip install --no-build-isolation --no-deps -e ./atomrl; \
+    torch_after="$(python -c 'import torch; print(torch.__version__)')"; \
+    if [ "${torch_before}" != "${torch_after}" ]; then \
+      echo "FATAL: PyTorch changed: ${torch_before} -> ${torch_after}" >&2; \
+      exit 1; \
+    fi
 
 # Environment
 ENV PYTHONPATH="/workspace/ATOM/atomrl:${PYTHONPATH}"
