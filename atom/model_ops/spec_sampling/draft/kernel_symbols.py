@@ -33,6 +33,8 @@ def logits_and_tile_stats_symbol(
     num_waves: int,
     has_run_maxima: bool,
     has_planes: bool,
+    *,
+    direct_singleton: bool = False,
 ) -> str:
     """`markov_logits_and_tile_stats`' build: ``markov_rank`` the Markov rank
     (any; W2's K), ``int64_prev_ids`` int64 previous ids, ``logit_dtype`` /
@@ -40,7 +42,8 @@ def logits_and_tile_stats_symbol(
     ``tables_int64_base`` the tables read from each row's 64-bit base,
     ``row_layout`` the tables' row layout (`ROW_LAYOUTS`), ``num_waves`` a
     CTA's waves, ``has_run_maxima`` the run maxima stored, ``has_planes`` the
-    key and low planes stored."""
+    key and low planes stored. The optional ``direct_singleton`` key marks
+    a build with buffer input copies and direct output stores without LDS staging."""
     return kernel_symbol(
         "markov_logits_and_tile_stats",
         markov_rank=markov_rank,
@@ -52,6 +55,7 @@ def logits_and_tile_stats_symbol(
         num_waves=num_waves,
         has_run_maxima=has_run_maxima,
         has_planes=has_planes,
+        **({"direct_singleton": True} if direct_singleton else {}),
     )
 
 

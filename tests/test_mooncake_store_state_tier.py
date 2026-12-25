@@ -49,6 +49,7 @@ from atom.kv_transfer.offload import config as offcfg
 from atom.kv_transfer.offload._offload_common import StateOffloadFace
 from atom.kv_transfer.offload.chunked_scheduler import DENSE_PAGE_SOURCE_SAFE_CHANNEL
 from atom.kv_transfer.offload.hybrid.kimi_k3 import connector as k3_connector
+from atom.kv_transfer.offload.hybrid.kimi_k3 import staging as staging_mod
 from atom.kv_transfer.offload.hybrid.kimi_k3.connector import STATE_TOUCH_CHANNEL
 from atom.kv_transfer.offload.hybrid.kimi_k3.staging import StagedTransfer
 from atom.kv_transfer.offload.hybrid.kimi_k3.state_object import TouchResult
@@ -203,6 +204,29 @@ def test_the_k3_scheduler_hosts_the_state_face_and_both_save_gates(cluster):
             map(str, range(scheduler._max_pending_saves))
         )
         assert not scheduler._may_emit_save()
+    finally:
+        scheduler.close()
+
+
+def test_the_k3_scheduler_lets_a_finished_requests_state_slot_go_early(cluster):
+    """A store's image is read from the coordinator's PAGE units, not from the
+    request's slot, so the slot need not wait out the KV save queue (the Store
+    is slow, the slots few). Only with a checkpoint coordinator behind it, and
+    only for a request that has per-request state."""
+    scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config())
+    try:
+        stateful = SimpleNamespace(has_per_req_cache=True)
+        stateless = SimpleNamespace(has_per_req_cache=False)
+        assert not scheduler.can_partially_deallocate_state(stateful), "unbound"
+        scheduler._block_manager = SimpleNamespace(paged_state_checkpoints=None)
+        assert not scheduler.can_partially_deallocate_state(stateful), "no PAGE ckpt"
+        scheduler._block_manager = SimpleNamespace(paged_state_checkpoints=object())
+        assert scheduler.can_partially_deallocate_state(stateful)
+        assert not scheduler.can_partially_deallocate_state(stateless)
+        # The KV blocks are still held whole: the Store state tier has not run
+        # early block release, only this.
+        assert not scheduler._early_release
+        assert scheduler.protected_block_ids(stateful) is None
     finally:
         scheduler.close()
 
@@ -1572,3 +1596,126 @@ def test_a_step_whose_only_work_is_a_retired_image_reaches_the_worker(
         assert connector_metadata_has_work(meta)
     finally:
         scheduler.close()
+
+
+@pytest.mark.parametrize(
+    "protocol,pin_failure", [("tcp", False), ("tcp", True), ("rdma", False)]
+)
+def test_state_lanes_match_transport(monkeypatch, protocol, pin_failure):
+    allocations = []
+    calls = []
+    empty = torch.empty
+
+    def allocate(shape, *, dtype, device, pin_memory=False):
+        allocations.append((torch.device(device).type, pin_memory))
+        if pin_memory and pin_failure:
+            raise RuntimeError("no pinned memory")
+        return empty(shape, dtype=dtype, device="cpu")
+
+    monkeypatch.setattr(torch, "empty", allocate)
+    worker = object.__new__(store_k3.MooncakeStoreStateConnector)
+    worker._codec = SimpleNamespace(device=torch.device("cuda:0"))
+    worker._namespace = "test-state"
+    worker._store_cfg = SimpleNamespace(protocol=protocol)
+    worker._client = SimpleNamespace(
+        register=lambda ptr, size: calls.append(("register", ptr, size)),
+        unregister=lambda ptr: calls.append(("unregister", ptr)),
+    )
+    codec = worker._make_state_codec(None, None, 1024, LAYOUT_ID, 0, 1)
+    assert codec._staged.device == torch.device("cuda:0")
+    expected = [("cpu", True)] if protocol == "tcp" else [("cuda", False)]
+    if pin_failure:
+        expected.append(("cpu", False))
+    assert allocations == expected
+    ptr = codec._lanes.data_ptr()
+    codec.close()
+    assert calls == [
+        ("register", ptr, 1024 * store_k3.STATE_LANES),
+        ("unregister", ptr),
+    ]
+
+
+class _FakeTensor:
+    """A fake uint8 memory view for exercising `StagedTransfer` on CPU."""
+
+    def __init__(self, *, is_cuda=False, pinned=False, device="cpu"):
+        self.is_cuda = is_cuda
+        self._pinned = pinned
+        self.device = torch.device(device)
+        self.copy_calls: list[tuple[object, bool]] = []
+
+    def is_pinned(self) -> bool:
+        return self._pinned
+
+    def copy_(self, src, non_blocking=False):
+        self.copy_calls.append((src, non_blocking))
+        return self
+
+
+def _cpu_transfer(monkeypatch) -> StagedTransfer:
+    transfer = StagedTransfer(torch.device("cpu"), staging_buffer_bytes=64)
+    monkeypatch.setattr(staging_mod, "memory_object_as_uint8", lambda obj, nbytes: obj)
+    return transfer
+
+
+@pytest.mark.parametrize("pinned,expected", [(True, True), (False, False)])
+def test_staged_transfer_pack_sets_non_blocking_for_pinned_host(
+    monkeypatch, pinned, expected
+):
+    transfer = _cpu_transfer(monkeypatch)
+    transfer.ensure_buffer = lambda _buf, nbytes: torch.zeros(nbytes, dtype=torch.uint8)
+    dst = _FakeTensor(is_cuda=False, pinned=pinned)
+    transfer._gather(4, dst, lambda _buf: None)
+    assert len(dst.copy_calls) == 1
+    assert dst.copy_calls[0][1] is expected
+
+
+@pytest.mark.parametrize("pinned,expected", [(True, True), (False, False)])
+def test_staged_transfer_unpack_sets_non_blocking_for_pinned_host(
+    monkeypatch, pinned, expected
+):
+    transfer = _cpu_transfer(monkeypatch)
+    src = _FakeTensor(is_cuda=False, pinned=pinned)
+    device_buf = _FakeTensor(is_cuda=False, pinned=False)
+    transfer.ensure_buffer = lambda _buf, _nbytes: device_buf
+    monkeypatch.setitem(
+        sys.modules,
+        "atom.kv_transfer.offload.dense.triton_kv_staging",
+        SimpleNamespace(fused_unpack_chunk_major=lambda *_a, **_k: None),
+    )
+    transfer.unpack(src, [torch.zeros(4, dtype=torch.uint8)])
+    assert device_buf.copy_calls == [(src, expected)]
+
+
+def _raising_launch(*_a, **_k):
+    raise KeyboardInterrupt
+
+
+@pytest.mark.parametrize("direct", [True, False])
+def test_staged_transfer_pack_drains_on_base_exception(monkeypatch, direct):
+    transfer = _cpu_transfer(monkeypatch)
+    transfer.ensure_buffer = lambda _buf, nbytes: torch.zeros(nbytes, dtype=torch.uint8)
+    drains = []
+    monkeypatch.setattr(transfer, "_drain_device", lambda: drains.append(True))
+    dst = _FakeTensor(is_cuda=direct, pinned=False, device="cpu")
+    with pytest.raises(KeyboardInterrupt):
+        transfer._gather(4, dst, _raising_launch)
+    assert drains == [True]
+
+
+@pytest.mark.parametrize("direct", [True, False])
+def test_staged_transfer_unpack_drains_on_base_exception(monkeypatch, direct):
+    transfer = _cpu_transfer(monkeypatch)
+    src = _FakeTensor(is_cuda=direct, pinned=False, device="cpu")
+    device_buf = _FakeTensor(is_cuda=False, pinned=False)
+    transfer.ensure_buffer = lambda _buf, _nbytes: device_buf
+    monkeypatch.setitem(
+        sys.modules,
+        "atom.kv_transfer.offload.dense.triton_kv_staging",
+        SimpleNamespace(fused_unpack_chunk_major=_raising_launch),
+    )
+    drains = []
+    monkeypatch.setattr(transfer, "_drain_device", lambda: drains.append(True))
+    with pytest.raises(KeyboardInterrupt):
+        transfer.unpack(src, [torch.zeros(4, dtype=torch.uint8)])
+    assert drains == [True]

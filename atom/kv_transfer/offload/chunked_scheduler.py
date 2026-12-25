@@ -16,6 +16,8 @@ from atom.kv_transfer.disaggregation.types import (
     SaveOperationId,
     SaveSourceGroupId,
 )
+from atom.kv_transfer.offload import _f1_tuning as f1t
+from atom.kv_transfer.offload import _l1_stats
 from atom.kv_transfer.offload import config as offcfg
 from atom.kv_transfer.offload._offload_common import (
     OffloadSchedulerMixin,
@@ -152,6 +154,15 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
         self._ensure_save_retry_state()
         self._save_nonce = 0
         self._load_nonce = 0
+        # Save admission budget (see `_f1_tuning`): saves held back because
+        # the blocks unfinished saves pin would exceed the budget; finished
+        # requests' held tails dropped as stale; the first time each was held.
+        self.f1_budget_skips = 0
+        self.f1_budget_skipped_tokens = 0
+        self.f1_stale_dropped = 0
+        self.f1_stale_dropped_tokens = 0
+        self.f1_pinned_peak = 0
+        self._f1_held_since: dict[str, float] = {}
         self._load_lifecycles: dict[str, object] = {}
         self._active_load_operations: dict[str, tuple[object, LoadOperationId]] = {}
         self._lookup_in_step: list[str] = []
@@ -497,6 +508,19 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
     # off through a prefill to the next chunk boundary.
     lowers_hbm_hit_to_chunk = False
 
+    def peek_prefix_for_order(self, seq):
+        sid = str(seq.id)
+        held = self._lookup_results.get(sid)
+        if held is not None and held[0] is seq:
+            return int(held[1] or 0)
+        memo = (self._tier_hit_memo or {}).get(sid)
+        if memo is not None and memo[0]() is seq and memo[2] > 0:
+            return int(memo[1] or 0)
+        client = self._lookup_client
+        peek = getattr(client, "peek_hit", None) if client is not None else None
+        client_hit = int(peek(sid)) if peek is not None else 0
+        return max(self.held_tier_hit(seq), client_hit)
+
     def held_tier_hit(self, seq) -> int:
         """The tier hit armed for `seq`'s coming load, 0 when none.
 
@@ -766,6 +790,84 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
         finishes (late save)."""
         return False
 
+    def pinned_save_blocks(self) -> int:
+        """Distinct KV blocks an unfinished save still keeps out of the pool.
+
+        The union of the refcount leases (taken at request teardown, or by a
+        late save re-acquiring a finished request's prefix) and the source
+        blocks of every in-flight operation not yet known source-safe. A block several
+        saves read counts once. Owners that still run are included: their
+        blocks become leases the moment they finish.
+        """
+        pinned: set[int] = set()
+        for leased in self._save_lease_blocks.values():
+            pinned.update(leased)
+        for operation in self._save_inflight.values():
+            blocks = self._save_operation_blocks.get(operation)
+            if not blocks:
+                continue
+            safe = self._save_operation_safe.get(operation)
+            if safe:
+                pinned.update(b for b in blocks.values() if b not in safe)
+            else:
+                pinned.update(blocks.values())
+        n = len(pinned)
+        self.f1_pinned_peak = max(self.f1_pinned_peak, n)
+        return n
+
+    def _f1_save_budget_blocks(self) -> int | None:
+        """The pin budget in blocks, or None while there is no pool to size it."""
+        fraction = f1t.SAVE_PIN_FRACTION
+        if fraction is None:
+            return None
+        manager = getattr(self, "_block_manager", None)
+        stats = getattr(getattr(manager, "kv", None), "eviction_stats", None)
+        if not callable(stats):
+            return None
+        total = int(stats().get("blocks_total", 0))
+        return (
+            max(f1t.SAVE_PIN_MIN_BLOCKS, int(total * fraction)) if total > 0 else None
+        )
+
+    def _f1_hold_back_save(
+        self, sid: str, seq, saved: int, aligned: int, state: dict
+    ) -> bool:
+        """Whether to hold back the save of ``[saved, aligned)`` this step.
+
+        ``state`` carries the budget and the running pinned total of one
+        `build_connector_meta` pass. Held back means: nothing emitted and the
+        watermark untouched, so the next pass reconsiders the same range, or
+        the late save of the finished request takes it over. The one save that
+        is larger than the whole budget goes out alone, when nothing else is
+        pinned, or its request could never be saved at all.
+        """
+        budget = state["budget"]
+        if budget is None:
+            return False
+        if state["pinned"] is None:
+            state["pinned"] = self.pinned_save_blocks()
+        need = -(-(aligned - saved) // self.virtual_block_size)
+        pinned = state["pinned"]
+        if pinned + need <= budget or pinned == 0:
+            state["pinned"] = pinned + need
+            self._f1_held_since.pop(sid, None)
+            return False
+        self.f1_budget_skips += 1
+        self.f1_budget_skipped_tokens += aligned - saved
+        if getattr(seq, "_offload_finished", False):
+            # The stale clock starts when a FINISHED request's tail is first held
+            # (time a running request spent waiting for budget does not count).
+            now = time.monotonic()
+            since = self._f1_held_since.setdefault(sid, now)
+            if now - since > f1t.STALE_HELD_SAVE_S:
+                # Its blocks are almost certainly recycled; stop revisiting it. The
+                # normal retire path also hands back the suffix leased at teardown.
+                self._f1_held_since.pop(sid, None)
+                self.f1_stale_dropped += 1
+                self.f1_stale_dropped_tokens += aligned - saved
+                self._retire_finished_save(sid, seq)
+        return True
+
     def _new_load_operation(self, seq) -> LoadOperationId:
         operation = LoadOperationId(seq.id, self._load_nonce)
         self._load_nonce += 1
@@ -1032,8 +1134,26 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
         if tracker_sids and self._save_rr_last in self._save_tracker:
             start = (tracker_sids.index(self._save_rr_last) + 1) % len(tracker_sids)
             tracker_sids = tracker_sids[start:] + tracker_sids[:start]
+        # Finished requests first: their blocks no longer belong to anything
+        # that runs, and their tail is lost for good once the blocks are
+        # recycled. A running request's next chunk can wait for the next step.
+        f1_state = {"budget": self._f1_save_budget_blocks(), "pinned": None}
+        held_since = getattr(self, "_f1_held_since", None)
+        if held_since:
+            # every way a tracker entry leaves (retire, abandon, reclaim, teardown)
+            # also leaves a held-since stamp behind: prune here, one dict lookup each
+            for held in [h for h in held_since if h not in self._save_tracker]:
+                del held_since[held]
+        if f1_state["budget"] is not None:
+            tracker_sids.sort(
+                key=lambda sid: not getattr(
+                    self._save_tracker[sid][0], "_offload_finished", False
+                )
+            )
         for sid in tracker_sids:
-            entry = self._save_tracker[sid]
+            entry = self._save_tracker.get(sid)
+            if entry is None:
+                continue  # dropped by the budget pass earlier in this loop
             if not self._do_save:
                 continue
             if not self._may_emit_save():
@@ -1053,6 +1173,8 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
             if aligned <= saved:
                 continue
             if self._defer_decode_save(seq):
+                continue
+            if self._f1_hold_back_save(sid, seq, saved, aligned, f1_state):
                 continue
             logger.debug(
                 "[OFFLOAD-SAVE-EMIT] seq=%s computed=%d num_prompt=%d aligned=%d saved=%d",
@@ -1731,6 +1853,7 @@ class ChunkedOffloadSchedulerBase(OffloadSchedulerMixin, KVConnectorSchedulerBas
             self._active_load_operations.pop(sid, None)
         elif active is not None:
             return False
+        _l1_stats.mark(sid, "quorum")
         self._finish_load_statistics(req_id, succeeded=True)
         self._load_save_floors.pop(sid, None)
         return True
