@@ -236,9 +236,14 @@ class PublicationOwner:
                     )
                 raise PublicationError("publish on the owner's current compute stream")
 
+    @property
+    def can_begin(self) -> bool:
+        """Whether the previous publication left this slot ready for reuse."""
+        return self._state in ("idle", "sealed")
+
     def begin(self):
         """Wait for source reuse BEFORE producer writes; start a new epoch."""
-        if self._state not in ("idle", "sealed"):
+        if not self.can_begin:
             raise PublicationError(f"cannot begin: owner is {self._state}")
         stream = self._current_stream()
         if self.completion is not None:

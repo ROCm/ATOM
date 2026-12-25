@@ -12,7 +12,7 @@ from dataclasses import dataclass, replace
 from time import monotonic
 
 from atom.kv_transfer.disaggregation.types import StateStoreOperationId
-from atom.model_engine.block_pool import BlockPool
+from atom.model_engine.block_pool import BlockPool, RetainingBlockPool
 from atom.model_engine.sequence import Sequence
 from atom.model_engine.state_cache import KEEP_SETTLED, KEEP_SNAPSHOT
 from atom.model_ops.attentions.pool_layout.sub_pool_spec import page_entry_bytes
@@ -281,6 +281,13 @@ class PageUnitCheckpointStore:
     ):
         self.pool = pool
         pool.stamp_release = True
+        # Queue-aware retention orders the victims only over a pool built
+        # with it (`RetainingBlockPool`). Chosen here, so a store over a plain
+        # pool runs the plain victim order at its own cost.
+        self.retaining = isinstance(pool, RetainingBlockPool)
+        if self.retaining:
+            self._next_victim = self._next_victim_by_claim
+            self._colder_victim = self._colder_victim_by_claim
         self.spec = spec
         # Whether anything downstream can carry a store. False leaves the
         # offload queue permanently empty and takes no pins, which is what a
@@ -394,6 +401,25 @@ class PageUnitCheckpointStore:
         """
         return next(self._evictable(protected), -1)
 
+    def _next_victim_by_claim(self, protected: int = -1) -> int:
+        """`_next_victim` with queue-aware retention on (`retaining`): a
+        checkpoint whose boundary hash a waiting request will resume from is
+        passed over while an unclaimed one is eligible, and among claimed ones
+        the request served last loses first. Never passes over every eligible
+        checkpoint, so `ensure_free_units` reaches the same answer.
+        """
+        rank_of = self.pool.retention
+        if not rank_of:
+            return next(self._evictable(protected), -1)
+        victim, victim_rank = -1, -1
+        for checkpoint_id in self._evictable(protected):
+            rank = rank_of.get(self.records[checkpoint_id].prefix_hash)
+            if rank is None:
+                return checkpoint_id
+            if rank > victim_rank:
+                victim, victim_rank = checkpoint_id, rank
+        return victim
+
     def has_available_units(
         self, count: int, protected_hash: int | None = None
     ) -> bool:
@@ -429,7 +455,10 @@ class PageUnitCheckpointStore:
         `BlockPool._take_free`'s order, and a checkpoint last used before the
         next such block was released is evicted instead
         (`_colder_victim`): both kinds of reusable content compete in one
-        LRU. Each eviction returns a whole image's units, so the loop
+        LRU. With queue-aware retention on (`retaining`) claims come
+        first -- unclaimed content of either kind, then a later request's
+        before an earlier one's -- and time decides only between equal claims.
+        Each eviction returns a whole image's units, so the loop
         overshoots by at most one checkpoint.
 
         Unreachable counts are refused before anything is spent. The loop
@@ -470,6 +499,29 @@ class PageUnitCheckpointStore:
             return -1
         victim = self._next_victim()
         return victim if victim >= 0 and self._lru[victim] < released else -1
+
+    def _colder_victim_by_claim(self) -> int:
+        """`_colder_victim` with queue-aware retention on (`retaining`):
+        unclaimed content goes before claimed content of either kind, a later
+        claim before an earlier one, and only equal claims are weighed by
+        time."""
+        rank_of = self.pool.retention
+        if not rank_of:
+            return PageUnitCheckpointStore._colder_victim(self)
+        released = self.pool.next_reusable_release()
+        if released is None or not self._lru:
+            return -1
+        block = self.pool.next_reusable_rank()
+        if block is None and next(iter(self._lru.values())) >= released:
+            return -1  # no image is older than an unclaimed block
+        block = -1 if block is None else block
+        victim = self._next_victim()
+        if victim < 0:
+            return -1
+        image = rank_of.get(self.records[victim].prefix_hash, -1)
+        if image != block:
+            return victim if (image < 0 or image > block >= 0) else -1
+        return victim if self._lru[victim] < released else -1
 
     def touch(self, prefix_hash: int) -> None:
         """Mark `prefix_hash`'s READY image as used now."""
@@ -1137,6 +1189,9 @@ class PagedStateCheckpointCoordinator:
         # Boundaries whose forward is in the batch being built, held back from
         # that batch's drain; see `checkpoint_when_scheduled`.
         self._staged: dict[tuple[int, int], tuple[Sequence, int, int, int]] = {}
+        # Boundaries the batch being built reaches, copied right after its
+        # forward (`checkpoint_after_forward`).
+        self._after_forward: dict[tuple[int, int], tuple[Sequence, int]] = {}
         self._store_ops: list[CheckpointStoreOp] = []
         # External loads write temporary PAGE images before a runner gathers
         # them into an Active Slot. Owners include a transfer generation, so a
@@ -1344,6 +1399,37 @@ class PagedStateCheckpointCoordinator:
         if self.applies(seq) and seq.state_slot >= 0:
             self._staged[(id(seq), h)] = (seq, h, -1, seq.num_forwards + 1)
 
+    def checkpoint_after_forward(self, seq: Sequence, h: int) -> None:
+        """File a boundary the batch being built reaches, to be copied right
+        after that batch's forward, on its stream (`take_post_forward_ops`).
+
+        Neither the next batch's drain (`checkpoint`, `checkpoint_when_scheduled`)
+        nor retire can carry it when nothing may be scheduled after this batch
+        before the slot is released: a P/D producer whose last prefill ends the
+        request, the decode pulling its KV while the producer has no other work."""
+        if self.applies(seq) and seq.state_slot >= 0:
+            self._after_forward[(id(seq), h)] = (seq, h)
+
+    def take_post_forward_ops(self) -> tuple[CheckpointStoreOp, ...]:
+        """The batch being built's post-forward stores; units reserved now,
+        published by the drain after it (`complete_previous_batch`)."""
+        filed, self._after_forward = self._after_forward, {}
+        ops = []
+        for seq, h in filed.values():
+            if seq.state_slot < 0:
+                continue
+            if self.store.contains_or_pending(h):
+                self._stored_by.setdefault(id(seq), []).append(h)
+                continue
+            op = self.store.begin_store(h, seq.state_slot)
+            if op is None:
+                self.checkpoints_dropped += 1
+                continue
+            ops.append(op)
+            self.checkpoints_kept += 1
+            self._stored_by.setdefault(id(seq), []).append(h)
+        return tuple(ops)
+
     def _supersede(self, seq_id: int) -> None:
         """Drop this seq's earlier pending boundaries; the slot has moved on.
 
@@ -1363,7 +1449,7 @@ class PagedStateCheckpointCoordinator:
         that is about to go back on the free list, so all of them die with it.
         """
         seq_id = id(seq)
-        for filed in (self._pending, self._staged):
+        for filed in (self._pending, self._staged, self._after_forward):
             for key in [k for k in filed if k[0] == seq_id]:
                 del filed[key]
         self.store.cancel_queued_restore(seq.state_slot)
@@ -1385,8 +1471,10 @@ class PagedStateCheckpointCoordinator:
             self.checkpoints_demoted += 1
         return True
 
-    def rerank_checkpoints(self, seq: Sequence) -> None:
-        """Re-rank `seq`'s checkpoints as its blocks are released.
+    def rerank_checkpoints(self, seq: Sequence) -> tuple[int, tuple[int, ...]]:
+        """Re-rank `seq`'s checkpoints as its blocks are released, and return
+        `(resumed, stored)`: the HBM image it resumed from (-1 for none) and
+        the images it left that HBM still holds.
 
         Its stored images become as warm as its prefix. The image it resumed
         from is superseded, but is demoted only when a successor is restored
@@ -1399,6 +1487,13 @@ class PagedStateCheckpointCoordinator:
             self.store.touch(h)
             if resumed != -1 and h != resumed:
                 self.store.set_predecessor(h, resumed)
+        return resumed, tuple(stored)
+
+    def restored_more_than_once(self, prefix_hash: int) -> bool:
+        """Whether `prefix_hash`'s HBM image was restored by more than one
+        request (a shared prefix): the one `demote` refuses to demote."""
+        checkpoint_id = self.store.lookup(prefix_hash)
+        return checkpoint_id >= 0 and self.store.records[checkpoint_id].restores > 1
 
     def take_checkpoint_ops(
         self,

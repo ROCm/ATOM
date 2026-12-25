@@ -302,7 +302,7 @@ def test_the_sampled_block_feeds_the_confidence_head_its_w1_rows(monkeypatch, sh
         return torch.zeros(B, T)
 
     monkeypatch.setattr(markov, "sample_block", sample_block)
-    group = SimpleNamespace(world_size=2)
+    group = SimpleNamespace(rank_in_group=1, world_size=2)
     monkeypatch.setattr(v41_dspark, "get_tp_group", lambda: group)
     monkeypatch.setattr(
         v41_dspark.tgemm, "mm", lambda x, w: torch.zeros(x.shape[0], w.shape[0])
@@ -317,6 +317,7 @@ def test_the_sampled_block_feeds_the_confidence_head_its_w1_rows(monkeypatch, sh
         mtp=[SimpleNamespace(markov_head=markov, confidence_head=confidence)],
         draft_sampling="bound",
         _sharded_markov_sample=lambda: sharded,
+        lossless_sample_shard=lambda: cls.lossless_sample_shard(model),
     )
     ids, _ = cls._head_and_sample_q(
         model, torch.zeros(B * T, dim), torch.zeros(B, T, dim), torch.tensor([7, 8])
@@ -326,7 +327,7 @@ def test_the_sampled_block_feeds_the_confidence_head_its_w1_rows(monkeypatch, sh
     assert sampling == "bound"
     if sharded:
         assert shape == (B, T, V // 2)
-        assert (shard.start, shard.group) == (V // 2, group)
+        assert shard == (V // 2, 1, 2)
     else:
         assert shape == (B, T, V) and shard is None
     prev = torch.tensor([[7, 1, 2], [8, 4, 5]])

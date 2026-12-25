@@ -35,6 +35,10 @@ COLLECTIVE_RPC_PROTOCOL_VERSION = 1
 # over the trainer's RDMA group.
 WEIGHT_RELOAD_FEATURE = "weight_reload"
 RDMA_WEIGHT_RECEIVE_FEATURE = "rdma_weight_receive"
+# Releases that free storage. A resident sleep can keep even weights that
+# cannot be reloaded.
+KV_RELEASE_FEATURE = "kv_release"
+WEIGHT_RELEASE_FEATURE = "weight_release"
 
 
 def pcp_group_size_of(config) -> int:
@@ -46,6 +50,31 @@ def pcp_group_size_of(config) -> int:
         int(getattr(config, "prefill_context_parallel_size", 1) or 1),
         int(getattr(config, "sequence_parallel_size", 1) or 1),
     )
+
+
+def forward_dp_size(config) -> int:
+    """DP ranks one forward runs together: 1 under DWDP, whose engines never
+    wait on a peer, else every DP rank."""
+    if config.enable_dwdp:
+        return 1
+    return config.parallel_config.data_parallel_size
+
+
+def dp_lockstep(config) -> bool:
+    """Whether the DP engines step together, one collective every step."""
+    return forward_dp_size(config) > 1
+
+
+def peers_share_memory(config) -> bool:
+    """Whether every DP engine reads its peers' memory as it runs (DWDP: the
+    experts of every layer), so one engine's death stops them all."""
+    return config.enable_dwdp
+
+
+def forward_pulls_peer_weights(config) -> bool:
+    """Whether every forward pulls weights from the peers (DWDP), so a forward
+    run only to surface output deferred from the last one costs a whole pull."""
+    return config.enable_dwdp
 
 
 @dataclass(frozen=True)

@@ -1,11 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""The shared mono LM head is bound (``bind_verify_head``) for at most the
-widest verify step measured to beat ATOM's picks on its shard's shape
-(``serves.measured_max_rows``), so wider steps take ATOM's picks; a shape
-with no measured crossover keeps the runner's own width; a cap below one
-request (``rq`` rows) binds nothing."""
+"""Picks-only binding caps shared buffers at the measured crossover.
+A cap below one request keeps the fallback. Without a measurement the
+head keeps the runner's width."""
 
 from types import SimpleNamespace
 
@@ -26,20 +24,36 @@ def bound_rows(monkeypatch):
     ``rq`` rows a request; None where it keeps the fallback."""
     seen = []
 
-    def bind(weight, bias, norm, tp, max_rows, verifiers, input_ids):
+    def bind(
+        weight,
+        bias,
+        norm,
+        tp,
+        max_rows,
+        verifiers,
+        input_ids,
+    ):
         seen.append(max_rows)
-        return SimpleNamespace(max_rows=max_rows, open_peers=lambda g, r: None)
+        return SimpleNamespace(
+            max_num_tokens=max_rows,
+            open_peers=lambda group, rank: None,
+            prepare=lambda group: None,
+        )
 
     monkeypatch.setattr(head.MonoLmHead, "bind", staticmethod(bind))
     monkeypatch.setattr(head, "bind_agreed", lambda bind, cpu_group: bind())
-    monkeypatch.setattr(head, "MonoArgmaxVerifyHead", lambda h, fb, g: h)
+    monkeypatch.setattr(head, "MonoArgmaxVerifyHead", lambda h, fb: h)
 
     def ask(runner_rows, tp=4, shape=(50016, 6144), rq=8):
         group = SimpleNamespace(world_size=tp, cpu_group=None, rank_in_group=0)
         monkeypatch.setattr(head, "get_tp_group", lambda: group)
         fallback = SimpleNamespace(
-            lm_head=SimpleNamespace(weight=SimpleNamespace(shape=shape), bias=None),
-            verifiers=SimpleNamespace(rq=rq),
+            lm_head=SimpleNamespace(
+                weight=SimpleNamespace(shape=shape),
+                bias=None,
+                num_embeddings=shape[0] * tp,
+            ),
+            verifiers=SimpleNamespace(num_tokens_per_req=rq),
             input_ids=None,
         )
         seen.clear()

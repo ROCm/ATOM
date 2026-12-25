@@ -307,6 +307,10 @@ class FakeStore:
         self.calls.append(("remove", key, force))
         return 0 if self.objects.pop(key, None) is not None else -704
 
+    def batch_remove(self, keys, force=False):
+        self.calls.append(("batch_remove", list(keys), force))
+        return [0 if self.objects.pop(key, None) is not None else -704 for key in keys]
+
     def close(self):
         self.closed = True
         self._maybe_raise("close")
@@ -1997,7 +2001,9 @@ def test_async_key_snapshot_asks_the_same_keys_as_the_synchronous_renew(
     backend = scheduler._lookup_client.backend
     asked = []
     monkeypatch.setattr(
-        backend, "_exists_on", lambda pools, keys: asked.append(tuple(keys)) or []
+        backend,
+        "_exists_on",
+        lambda pools, keys, method="exists": asked.append((method, tuple(keys))) or [],
     )
     try:
         seq = _seq(70, num_tokens)
@@ -2005,6 +2011,8 @@ def test_async_key_snapshot_asks_the_same_keys_as_the_synchronous_renew(
         sync_asked, asked[:] = asked[:], []
         backend.renew_keys(backend.renew_key_snapshot(seq, start, end))
         assert asked == sync_asked
+        # Both renew paths ask with the leasing `exists`.
+        assert all(method == "exists" for method, _ in sync_asked + asked)
         chunk = backend._chunk_tokens
         if start // chunk < min(end // chunk, num_tokens // chunk):
             assert sync_asked  # the comparison is not vacuous
@@ -5300,8 +5308,10 @@ def test_scheduler_binds_the_cancelling_abort_only_for_such_a_connector(
         if flag is None
         else SimpleNamespace(
             cancels_undispatched_loads=flag,
-            # Keeps ATOM's own pool, as `KVConnectorSchedulerBase` does.
+            # Keeps ATOM's own pool and FIFO admission, as
+            # `KVConnectorSchedulerBase` does.
             make_block_pool=lambda *args, **kwargs: None,
+            blocked_head_walk=None,
         )
     )
     monkeypatch.setattr(fc, "get_kvconnector", lambda role, config: connector)
