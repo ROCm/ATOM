@@ -45,8 +45,10 @@ impl KvTiers {
 
     /// What each worker's engine will take the leading tokens of `tokens` from, in the
     /// order of `workers`; None for a worker the index knows nothing of. A tier the weights
-    /// count for nothing is not asked, and holds no tokens: the index leaves it out of its
-    /// walk, and the stores are asked, once a call, only where what they hold counts.
+    /// count for nothing holds no tokens, and is not asked: the index leaves it out of its
+    /// walk (it still walks the share groups where the tier below them counts, to place
+    /// that tier's tokens), and the stores are asked, once a call, only where what they
+    /// hold counts.
     pub(crate) async fn tiered_hits(
         &self,
         tokens: &[u32],
@@ -243,6 +245,7 @@ mod tests {
             Some(TieredHit {
                 device,
                 shared,
+                dram: 0,
                 stored: Some(0),
             })
         };
@@ -318,11 +321,13 @@ mod tests {
 
         let unweighed = TierWeights {
             shared: 0.0,
+            dram: 0.0,
             stored: 0.0,
         };
         // A share group counted and no store: no store is asked either.
         let shared_alone = TierWeights {
             shared: 0.9,
+            dram: 0.0,
             stored: 0.0,
         };
         for weights in [unweighed, shared_alone] {
@@ -333,6 +338,7 @@ mod tests {
 
         let weighed = TierWeights {
             shared: 0.0,
+            dram: 0.0,
             stored: 0.5,
         };
         let got = tiers(weighed).tiered_hits(&prompt, &workers).await;
