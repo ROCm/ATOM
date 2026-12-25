@@ -1508,10 +1508,11 @@ slot. That block holds no full, hashed content, so it is among the first the poo
 hands out again. Parking the request that loads covers the new owner, not this
 one.
 
-Each load is therefore handed the event the step's saves get (all but a DSV4
-save with a SLOT snapshot, which waits on the snapshot's own event), and the
-load thread host-waits on it (`wait_producer_fence`) before it writes KV or
-state. `start_load_kv` resets the connector's `ProducerFence`, and the first leg
+Each such load is therefore handed the event the step's saves get, and the load
+thread host-waits on it (`wait_producer_fence`) before it writes KV or state. Two
+saves wait on an event of their own: a DSV4 save with a SLOT snapshot on the
+snapshot's, and the vLLM plugin's KDA state stores on one recorded after the
+step's forward. `start_load_kv` resets the connector's `ProducerFence`, and the first leg
 of the step that needs the event records it on the current stream. All the
 others get the same one: the dense KV loads and saves (MiniMax-M3, Kimi-K3 and
 Qwen inherit them), the state loads and stores (Kimi-K3, Qwen, and the draft
