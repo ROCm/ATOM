@@ -163,9 +163,10 @@ def test_atoms_own_experts_build_with_no_more_spill_than_the_copy(
         assert line.w2.gate_mode is None and line.w2.k_stored == G.moe.inter
 
 
+@pytest.mark.parametrize("kind", ["delta", "qsa"])
 @pytest.mark.parametrize("gate_mode", [GateMode.INTERLEAVE, GateMode.SEPARATED])
 def test_kernels_compose_every_program_for_their_expert_layout(
-    gate_mode, tmp_path, monkeypatch
+    gate_mode, kind, tmp_path, monkeypatch
 ):
     # the real ``Kernels.kernel``, the one the runner's programs come from (the runner wiring tests stand in for
     # ``Kernels``): its gate / up layout must reach ``compose_layer``, else the in-place experts are bound to programs
@@ -186,14 +187,14 @@ def test_kernels_compose_every_program_for_their_expert_layout(
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     kernels = runner.Kernels(
         "Qwen mono",
-        ("delta",),
+        (kind,),
         G,
         device="cpu",
         replay=REPLAY,
         family=QUARK,
         gate_mode=gate_mode,
     )
-    kernels.kernel("delta", BATCHES[0], SPEC, 4096)
+    kernels.kernel(kind, BATCHES[0], SPEC, 4096)
     (blocks,) = composed
     lines = _lines(blocks)
     assert lines
@@ -204,6 +205,7 @@ def test_kernels_compose_every_program_for_their_expert_layout(
             assert line.w2.k_stored == G.moe.inter
         else:
             assert line.w13.n_stored > 2 * G.moe.inter
+            assert line.w2.k_stored > G.moe.inter
 
 
 class _Wiring:
