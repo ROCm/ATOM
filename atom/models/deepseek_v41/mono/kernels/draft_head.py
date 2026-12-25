@@ -53,8 +53,7 @@ val`` (as above) are stored at its race row (``race_logits``, row
 task (one block: ``race_sample``'s tile of ``BLOCK_V`` = VT ids) keys each id
 on its own max m, ``(l - m) / T - log E`` (``race_noise``: E the exponential
 variable of the id's whole Philox word at the draft's noise counter,
-``exp_var32``; ``(l - m)``
-itself for a greedy request, T <= ``greedy_eps``), and hands on a record:
+``exp_var(word, bits=32)``; ``(l - m)`` itself for a greedy request, T <= ``greedy_eps``), and hands on a record:
 its best (key, id) -- the larger key, then the lower id -- ``l`` there, m and
 ``sum exp((l - m) / T)``. The rank's reduce moves each task's key by ``(m -
 max) / T`` (max the rank's), every rank's pick each rank's by ``(max - M) /
@@ -114,7 +113,7 @@ from atom.mono.device.ops import (
     words4,
     xshfl,
 )
-from atom.mono.device.race import exp_var32, philox4x32
+from atom.mono.device.race import exp_var, philox4x32
 from atom.mono.device.ranks import group_view
 from atom.mono.device.select import u32_lt
 from atom.mono.device.stamps import stamp, stamp_begin, stamp_flush
@@ -735,12 +734,12 @@ def positions(c):
 # ---------------------------------------------------------------- the race
 def race_noise(counter, seed):
     """-log2(E) of an id's noise at its ``counter`` (Int64; ``race_sample``'s
-    ``noise_offset + row V + id``): E = ``exp_var32`` of the first word of
-    Philox4x32-10 at the counter's two words under the sign-extended
-    ``seed`` (``race_sample._race_noise``, bit for bit)."""
+    ``noise_offset + row V + id``): E = ``exp_var(word, bits=32)`` of the
+    first word of Philox4x32-10 at the counter's two words under the
+    sign-extended ``seed`` (``race_sample._race_noise``, bit for bit)."""
     lo, hi = i64_words(counter)
     word, _ = philox4x32(lo, hi, seed, seed >> 31)
-    return fx.Float32(-hw_log2(exp_var32(word)))
+    return fx.Float32(-hw_log2(exp_var(word, bits=32)))
 
 
 def race_rel(d, info):

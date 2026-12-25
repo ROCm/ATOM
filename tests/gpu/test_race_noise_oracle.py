@@ -4,8 +4,8 @@
 """The race draft's Triton noise (``race_sample._race_noise`` /
 ``_race_keys``) against a torch oracle written from the spec:
 Philox4x32-10 at the counter's (low, high) words under the sign-extended
-seed, ``race.exp_var32`` of its whole first word, the key ``fma(-log2 E,
-ln 2, rel)`` on ``rel = (l - m) / T`` (``rel`` itself greedy); the noise's
+seed, ``race.exp_var(word, bits=32)`` of its whole first word, the key
+``fma(-log2 E, ln 2, rel)`` on ``rel = (l - m) / T`` (``rel`` itself greedy); the noise's
 reach over the word's 32 bits; and the oracle race's argmax a draw from
 softmax(rel). The Philox is the tests' one (`philox_reference`)."""
 
@@ -31,8 +31,8 @@ def fma32(a, b, c):
 
 
 def exp_var(word):
-    """``atom.mono.device.race.exp_var32`` from its spec, ``word`` int64
-    tensors of u32 words."""
+    """``atom.mono.device.race.exp_var(word, bits=32)`` from its spec,
+    ``word`` int64 tensors of u32 words."""
     up = word >= (1 << 31)
     x = (torch.where(up, MASK - word, word).float() + 0.5) * 2.0**-32
     lg = -torch.log2(torch.where(up, 1.0 - x, x))

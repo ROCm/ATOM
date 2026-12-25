@@ -74,6 +74,25 @@ MAX_RANKS = 8
 SLOTS = 64
 
 
+def race_deploy_unsupported_reason(
+    confidence_schedule: bool, num_spec_steps: int
+) -> str | None:
+    """Why the race verify cannot take a deployment (None: it can): every
+    request verifies all its drafts, so no DSpark confidence scheduler (its q
+    buckets and ragged verifies shorten them), and at most `SLOTS` slots
+    (drafts + bonus) a request. The one set of deployment terms the arming
+    (``DSparkLossless.race_unsupported_reason``) and the mono plan's race
+    builds (``build_plan._draft_race_keys``) read."""
+    if confidence_schedule:
+        return "the DSpark confidence scheduler"
+    if num_spec_steps + 1 > SLOTS:
+        return (
+            f"{num_spec_steps} drafts a request: its verify takes at most "
+            f"{SLOTS - 1}"
+        )
+    return None
+
+
 class _Address:
     """A device address as a Triton pointer argument."""
 

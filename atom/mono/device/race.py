@@ -81,40 +81,27 @@ def _fma(a, b, c):
     return fmath.fma(fx.Float32(a), fx.Float32(b), fx.Float32(c))
 
 
-def exp_var(word):
+def exp_var(word, bits: int = 24):
     """E = -log2 U (an exponential variable, in log2 units), U = (k + 1/2)
-    2^-24 for the word's top 24 bits k: in (0, 1) exactly. The upper half
-    works from x = 1 - U (exact, below 1/2): -log2(1 - x) by its series below
-    2^-5, else the log of 1 - x."""
-    kk = (word >> 8) & 0xFFFFFF
-    up = kk >= fx.Int32(1 << 23)
-    x = (
-        up.select(fx.Int32(0xFFFFFF) - kk, kk).to(fx.Float32) + fx.Float32(0.5)
-    ) * fx.Float32(2.0**-24)
-    lg = -hw_log2(up.select(fx.Float32(1.0) - x, x))
-    ser = _fma(
-        x,
-        _fma(
-            x,
-            _fma(x, _fma(x, fx.Float32(0.2), fx.Float32(0.25)), fx.Float32(1 / 3)),
-            fx.Float32(0.5),
-        ),
-        fx.Float32(1.0),
-    )
-    return (up & (x < fx.Float32(2.0**-5))).select(x * ser * fx.Float32(LOG2E), lg)
+    2^-bits for k the word's top ``bits`` bits: in (0, 1) exactly. The upper
+    half works from x = 1 - U (exact, below 1/2): -log2(1 - x) by its series
+    below 2^-5, else the log of 1 - x.
 
-
-def exp_var32(word):
-    """`exp_var` over the whole 32-bit word: E = -log2 U, U = (k + 1/2) 2^-32
-    for the word k, the upper half (the word's sign bit set) from x = 1 - U
-    with ``~word`` in place of k, x rounded to fp32 (exact up to 2^24 / 2^32,
-    where the far tails lie). Its E spans about 26 nats (ln(E_max / E_min)),
-    where `exp_var`'s top 24 bits span about 20: a race keyed by it reaches
-    ids that far below the row's max."""
-    up = ((word >> 31) & 1) == fx.Int32(1)
-    x = (
-        up.select(fx.Int32(-1) - word, word).to(fx.Float32) + fx.Float32(0.5)
-    ) * fx.Float32(2.0**-32)
+    ``bits`` 24 (the mono heads' race): x is exact in fp32. ``bits`` 32 (the
+    V4.1 draft head's race, ``race_sample._exp_var``): the whole word, the
+    upper half (the sign bit set) from ``~word``, x rounded to fp32 (exact up
+    to 2^24 / 2^32, where the far tails lie); its E spans about 26 nats
+    (ln(E_max / E_min)) where 24 bits span about 20, so a race keyed by it
+    reaches ids that far below the row's max."""
+    if bits == 24:
+        kk = (word >> 8) & 0xFFFFFF
+        up = kk >= fx.Int32(1 << 23)
+        k = up.select(fx.Int32(0xFFFFFF) - kk, kk)
+    else:
+        assert bits == 32, bits
+        up = ((word >> 31) & 1) == fx.Int32(1)
+        k = up.select(fx.Int32(-1) - word, word)
+    x = (k.to(fx.Float32) + fx.Float32(0.5)) * fx.Float32(2.0**-bits)
     lg = -hw_log2(up.select(fx.Float32(1.0) - x, x))
     ser = _fma(
         x,

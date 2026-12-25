@@ -298,6 +298,34 @@ def test_the_engine_deploy_carries_the_confidence_scheduler_to_the_draft_plan(
     assert bool(draft.draft_race_keys) is not confidence_schedule
 
 
+@pytest.mark.parametrize(
+    "module, term",
+    [
+        (
+            "atom.model_ops.spec_sampling.verify.race_verify",
+            "race_deploy_unsupported_reason",
+        ),
+        (
+            "atom.model_ops.spec_sampling.draft.race_sample",
+            "race_shard_unsupported_reason",
+        ),
+    ],
+    ids=["deploy", "shard"],
+)
+def test_a_race_term_added_where_the_arming_reads_it_reaches_the_draft_plan(
+    mods, monkeypatch, module, term
+):
+    """The draft plan's race builds (``build_plan._draft_race_keys`` / ``race_head_keys``) read the race's deployment
+    and shard terms from the functions ``DSparkLossless.race_unsupported_reason`` reads: a term added there leaves
+    the TP8 plan without race builds."""
+    import importlib
+
+    _race_on(monkeypatch)
+    assert _draft_plan_of(mods, 8).draft_race_keys
+    monkeypatch.setattr(importlib.import_module(module), term, lambda *_: "a new term")
+    assert not _draft_plan_of(mods, 8).draft_race_keys
+
+
 def test_a_tp4_draft_plan_holds_no_race_build(mods, monkeypatch):
     """The race arms on a vocab shard of at most ``race_sample.RACE_REF_SHARD`` ids (TP8's): a TP4 lossless draft
     plan holds no race build and lays out no race records."""

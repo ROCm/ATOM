@@ -1087,23 +1087,27 @@ def _draft_race_keys(heads: tuple, deploy: Deploy) -> tuple:
     """The race builds of the head builds ``heads`` up to the race draft's
     batch (``race_sample.race_max_rows``), where the lossless race draft can
     arm on ``deploy`` (``ATOM_SPEC_LOSSLESS_SAMPLING`` and
-    ``ATOM_SPEC_LOSSLESS_RACE`` on, no confidence scheduler, at most
-    ``race_verify.SLOTS - 1`` drafts a request: the deployment's terms of
-    ``DSparkLossless.race_unsupported_reason``; its shard and GPU terms are
-    ``race_head_keys``' and the mono plan's); a request count its build
-    refuses left out."""
+    ``ATOM_SPEC_LOSSLESS_RACE`` on, and the deployment terms
+    ``race_verify.race_deploy_unsupported_reason`` gives
+    ``DSparkLossless.race_unsupported_reason`` too: no confidence scheduler,
+    at most ``race_verify.SLOTS - 1`` drafts a request; its shard and GPU
+    terms are ``race_head_keys``' and the mono plan's); a request count its
+    build refuses left out."""
     from atom.utils import envs
 
     if not (envs.ATOM_SPEC_LOSSLESS_SAMPLING and envs.ATOM_SPEC_LOSSLESS_RACE):
         return ()
     if not envs.ATOM_SPEC_LOSSLESS_RACE_HEAD:
         return ()
-    if deploy.confidence_schedule:
-        return ()
     # imported here: the race verify's module imports Triton
-    from atom.model_ops.spec_sampling.verify.race_verify import SLOTS
+    from atom.model_ops.spec_sampling.verify import race_verify
 
-    if deploy.num_speculative_tokens + 1 > SLOTS:
+    if (
+        race_verify.race_deploy_unsupported_reason(
+            deploy.confidence_schedule, deploy.num_speculative_tokens
+        )
+        is not None
+    ):
         return ()
     return race_head_keys(heads)
 
@@ -1111,25 +1115,23 @@ def _draft_race_keys(heads: tuple, deploy: Deploy) -> tuple:
 def race_head_keys(heads: tuple) -> tuple:
     """The race builds of the head builds ``heads`` up to the race draft's
     batch (``race_sample.race_max_rows``) on a vocab shard the race arms on
-    (at most ``race_sample.RACE_REF_SHARD`` ids, as
-    ``DSparkLossless.race_unsupported_reason``), whatever arms them
+    (``race_sample.race_shard_unsupported_reason``, which
+    ``DSparkLossless.race_unsupported_reason`` reads too), whatever arms them
     (``_draft_race_keys``, the served plan's; ``contract.deployed_jobs``
     checks them in every deployment); a request count its build refuses
     left out."""
     # imported here: the race draft's module imports Triton
-    from atom.model_ops.spec_sampling.draft.race_sample import (
-        RACE_REF_SHARD,
-        race_max_rows,
-    )
+    from atom.model_ops.spec_sampling.draft import race_sample
     from atom.spec_decode.draft_q_staging import race_takes_block
 
-    race_rows = race_max_rows()
+    race_rows = race_sample.race_max_rows()
     builds = (
         replace(key, race=True, greedy_eps=SAMPLER_EPS)
         for key in heads
         # the race work's bound, by the one predicate the staging and the
         # draft head take (`race_takes_block`)
-        if key.vocab <= RACE_REF_SHARD and race_takes_block(key.requests, race_rows)
+        if race_sample.race_shard_unsupported_reason(key.vocab) is None
+        and race_takes_block(key.requests, race_rows)
     )
     return tuple(key for key in builds if key.refusal() is None)
 

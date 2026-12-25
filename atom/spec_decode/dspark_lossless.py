@@ -27,10 +27,10 @@ from atom.model_ops.spec_sampling.draft.dspark_markov_sample import (
 )
 from atom.model_ops.spec_sampling.draft.race_sample import (
     RACE_ARCHS,
-    RACE_REF_SHARD,
     race_custom_gather,
     race_enabled,
     race_max_rows,
+    race_shard_unsupported_reason,
     race_work,
 )
 from atom.model_ops.spec_sampling.sparse_q_store import (
@@ -38,9 +38,9 @@ from atom.model_ops.spec_sampling.sparse_q_store import (
     num_q_candidates_for,
 )
 from atom.model_ops.spec_sampling.targets import IMPLEMENTED_ARCHS
-from atom.model_ops.spec_sampling.verify.race_verify import SLOTS as RACE_VERIFY_SLOTS
 from atom.model_ops.spec_sampling.verify.race_verify import (
     RaceVerifyWork,
+    race_deploy_unsupported_reason,
     race_verify_fixup,
     race_verify_warmup,
 )
@@ -321,26 +321,19 @@ class DSparkLossless:
         """Why the race draft cannot arm here (None: it can). Its verify
         reads the gathered ``[N, 1, V]`` logits of a TP head the draft keeps
         sharded, every request verifying all its drafts, at most
-        ``RACE_VERIFY_SLOTS`` slots (drafts + bonus) a request; it pays only
-        on a vocab shard no wider than `RACE_REF_SHARD` ids (DeepSeek-V4.1 at
-        TP8: at TP4 and TP2 its c1 ITL was level or slower than the top-n
-        draft's); and it runs on the GPUs it was validated on (`RACE_ARCHS`,
+        ``race_verify.SLOTS`` slots (drafts + bonus) a request
+        (``race_deploy_unsupported_reason``); it pays only on a vocab shard no
+        wider than ``race_sample.RACE_REF_SHARD`` ids
+        (``race_shard_unsupported_reason``; DeepSeek-V4.1 at TP8: at TP4 and
+        TP2 its c1 ITL was level or slower than the top-n draft's); and it runs on the GPUs it was validated on (`RACE_ARCHS`,
         ``arch`` this one)."""
         if shard is None:
             return "a draft that does not keep its LM head TP-sharded"
-        vocab_shard = vocab_size // shard.tp_size
-        if vocab_shard > RACE_REF_SHARD:
-            return (
-                f"a {vocab_shard}-id vocab shard: it pays on shards of at most "
-                f"{RACE_REF_SHARD} ids"
-            )
-        if confidence_schedule:
-            return "the DSpark confidence scheduler"
-        if num_spec_steps + 1 > RACE_VERIFY_SLOTS:
-            return (
-                f"{num_spec_steps} drafts a request: its verify takes at most "
-                f"{RACE_VERIFY_SLOTS - 1}"
-            )
+        reason = race_shard_unsupported_reason(
+            vocab_size // shard.tp_size
+        ) or race_deploy_unsupported_reason(confidence_schedule, num_spec_steps)
+        if reason is not None:
+            return reason
         if arch not in RACE_ARCHS:
             return (
                 f"this GPU ({arch}): it is validated on "

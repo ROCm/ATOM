@@ -106,6 +106,21 @@ def race_enabled() -> bool:
     return envs.ATOM_SPEC_LOSSLESS_RACE
 
 
+def race_shard_unsupported_reason(vocab_shard: int) -> str | None:
+    """Why the race cannot arm on a vocab shard of ``vocab_shard`` ids (None:
+    it can): it pays only on shards no wider than `RACE_REF_SHARD` ids
+    (DeepSeek-V4.1 at TP8; at TP4 and TP2 its c1 ITL was level or slower
+    than the top-n draft's). The one bound the arming
+    (``DSparkLossless.race_unsupported_reason``) and the mono plan's race
+    builds (``build_plan.race_head_keys``) read."""
+    if vocab_shard > RACE_REF_SHARD:
+        return (
+            f"a {vocab_shard}-id vocab shard: it pays on shards of at most "
+            f"{RACE_REF_SHARD} ids"
+        )
+    return None
+
+
 def race_max_rows() -> int:
     """The most rows a block races: ``ATOM_SPEC_LOSSLESS_RACE_MAX_BS`` where
     set, else `RACE_MAX_ROWS`, measured on the `RACE_REF_SHARD`-id shard. The
@@ -210,7 +225,11 @@ def _exp1(r):
     """Exp(1) of a Philox word: U = (r + 1/2) / 2^32, E = -log U, the upper
     half taken as -log1p(-b), b = 1 - U, so E keeps its relative precision
     where it is small (the race's far tail). The ratio verify's noise
-    (``race_verify``); the draft's is `_race_noise`."""
+    (``race_verify``); the draft's is `_race_noise`. The verify keeps its own
+    transform: its residual keys are in natural-log units (``-log E``) and
+    are main's verify draws for a seed, which `_exp_var`'s log2 rounding
+    would move, while `_exp_var` is pinned op for op to the fused draft
+    head's ``exp_var(word, bits=32)``."""
     ru = r.to(tl.uint32, bitcast=True)
     hi = ru >= 0x80000000
     v = (
@@ -229,9 +248,9 @@ _LN2 = tl.constexpr(0.6931471805599453)
 
 @triton.jit
 def _exp_var(word):
-    """``atom.mono.device.race.exp_var32`` of a Philox word, op for op: E =
-    -log2 U (an exponential variable in log2 units), U = (k + 1/2) 2^-32 for
-    the whole word k, so E spans about 26 nats (as `_exp1`'s does); the upper
+    """``atom.mono.device.race.exp_var(word, bits=32)`` of a Philox word, op
+    for op: E = -log2 U (an exponential variable in log2 units), U = (k +
+    1/2) 2^-32 for the whole word k, so E spans about 26 nats (as `_exp1`'s does); the upper
     half from x = 1 - U (``~word`` for k), by its series below 2^-5."""
     w = word.to(tl.int32, bitcast=True)
     up = w < 0
@@ -246,16 +265,13 @@ def _exp_var(word):
 @triton.jit
 def _race_noise(seed, offsets):
     """-log2(E) of each id's noise at its int64 counter ``offsets``: E =
-    `_exp_var` of the first word of Philox4x32-10 at the counter's (low,
-    high) words under the sign-extended int32 ``seed`` -- the fused draft
-    head's (``draft_head.race_noise``), bit for bit. ``E ln 2`` is Exp(1), so
+    `_exp_var` of ``tl.randint(seed, offsets)``, the first word of
+    Philox4x32-10 at the counter's (low, high) words under the sign-extended
+    int32 ``seed`` -- the fused draft head's (``draft_head.race_noise``), bit
+    for bit. ``E ln 2`` is Exp(1), so
     ``-log E`` is a standard Gumbel up to the constant ``log ln 2``, which no
     race key's order sees."""
-    lo = (offsets & 0xFFFFFFFF).to(tl.uint32)
-    hi = ((offsets >> 32) & 0xFFFFFFFF).to(tl.uint32)
-    zero = lo * 0
-    word, _, _, _ = tl.philox(seed, lo, hi, zero, zero)
-    return -tl.log2(_exp_var(word))
+    return -tl.log2(_exp_var(tl.randint(seed, offsets)))
 
 
 @triton.jit
