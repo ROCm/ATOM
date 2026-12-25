@@ -6,8 +6,8 @@
 A runner's ``StepKernels`` builds its keys (``kernels.launcher``) where the
 runner is created, and FlyDSL traces every key before its disk cache can hit:
 seconds a key, on every rank, at every start. ``aot_preload`` builds them in
-the background from the model's install instead, and a start whose entries
-are on disk loads their objects without a trace. What it needs of a runner's
+the background instead, from the model's install or the runner's bind, and a
+start whose entries are on disk loads their objects without a trace. What it needs of a runner's
 keys is what ``kernels`` already holds -- every key type's builder and
 arguments (``@builds``) -- and what the JIT key holds besides the key: the
 sources its builds are keyed on (``build_key.source_digest``). So one
