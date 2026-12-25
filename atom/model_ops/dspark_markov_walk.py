@@ -369,6 +369,47 @@ def walk_refusal(
     return None
 
 
+def _tables_refusal(markov_w1, markov_w2, vocab_end: int) -> str | None:
+    """Why the walk cannot read these Markov tables, or None: W1 and W2 are
+    the whole ``[V, r]`` tables (W1 is read at any rank's id, W2 at this
+    shard's), bf16 or fp16, the rank axis contiguous, as
+    `dspark_markov_argmax.markov_weights_unsupported` asks of the
+    per-position ops; ``vocab_end``: the ids they must cover."""
+    if markov_w1.dim() != 2 or markov_w1.shape != markov_w2.shape:
+        return (
+            f"Markov tables {tuple(markov_w1.shape)} / {tuple(markov_w2.shape)}: "
+            "two [V, r] tables"
+        )
+    if markov_w1.dtype is not markov_w2.dtype or markov_w1.dtype not in (
+        torch.bfloat16,
+        torch.float16,
+    ):
+        return f"Markov tables are {markov_w1.dtype} / {markov_w2.dtype}"
+    if markov_w1.stride(1) != 1 or markov_w2.stride(1) != 1:
+        return "Markov tables are not contiguous along the rank axis"
+    if markov_w2.shape[0] < vocab_end:
+        return (
+            f"Markov tables of {markov_w2.shape[0]} ids, ids up to {vocab_end - 1}: "
+            "the walk reads the whole tables, not a shard of them"
+        )
+    return None
+
+
+def _usable_cus(device) -> int:
+    """The CUs a launch may count on: none under a CU mask, which hides CUs
+    the device properties still count."""
+    if cu_mask_variables():
+        return 0
+    return torch.cuda.get_device_properties(device).multi_processor_count
+
+
+def _lds_bytes(device) -> int:
+    """The LDS a program may use on ``device`` (Triton's own launch limit)."""
+    return triton.runtime.driver.active.utils.get_device_properties(device.index)[
+        "max_shared_mem"
+    ]
+
+
 def _launch(
     base_logits,
     anchor_ids,
@@ -462,9 +503,12 @@ def markov_walk(
     positions (128 KiB at Markov rank 512, which gfx950 holds and gfx942 does
     not); ``trace``: int64 [T * 4 + T * num_tiles] clock stamps.
 
-    Raises ValueError where `walk_refusal` refuses, on this rank only: a
-    caller that may decline decides before, alike on every rank (the walk of
-    the ranks that launch would wait for this one)."""
+    ``markov_w1`` / ``markov_w2``: the whole ``[V, r]`` tables, not a shard.
+
+    Raises ValueError where `walk_refusal` refuses or the tables do not fit,
+    on this rank only: a caller that may decline decides before, alike on
+    every rank (the walk of the ranks that launch would wait for this
+    one)."""
     grid, args, kwargs = _launch(
         base_logits,
         anchor_ids,
@@ -478,20 +522,17 @@ def markov_walk(
         trace,
     )
     device = base_logits.device
-    # a CU mask hides CUs the device properties still count
-    num_cus = (
-        0
-        if cu_mask_variables()
-        else torch.cuda.get_device_properties(device).multi_processor_count
-    )
     tile = lds = 0
     if w2_resident:
         tile = kwargs["RANK_P2"] * BLOCK_V * markov_w2.element_size()
-        lds = triton.runtime.driver.active.utils.get_device_properties(device.index)[
-            "max_shared_mem"
-        ]
+        lds = _lds_bytes(device)
     num_rows, _, vocab_size = base_logits.shape
-    why = walk_refusal(num_rows, vocab_start + vocab_size, grid[0], num_cus, tile, lds)
+    vocab_end = vocab_start + vocab_size
+    why = walk_refusal(
+        num_rows, vocab_end, grid[0], _usable_cus(device), tile, lds
+    ) or _tables_refusal(
+        markov_w1, markov_w2, max(vocab_end, addresses.numel() * vocab_size)
+    )
     if why is not None:
         raise ValueError(f"DSpark Markov walk: {why}")
     _markov_walk_kernel[grid](*args, **kwargs)

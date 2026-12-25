@@ -93,26 +93,75 @@ def test_walk_refuses_launches_past_its_limits():
         )
 
 
+def _shard(num_rows=1):
+    shard_size = VOCAB_SIZE // TP_SIZE
+    return (
+        torch.empty(num_rows, NUM_DRAFT, shard_size, dtype=torch.bfloat16),
+        torch.zeros(num_rows, dtype=torch.int64),
+        torch.empty(num_rows, NUM_DRAFT + 1, dtype=torch.int64),
+        torch.zeros(TP_SIZE, dtype=torch.int64),
+    )
+
+
 def test_markov_walk_refuses_before_it_launches(monkeypatch):
     """`markov_walk`'s own checks, on CPU tensors: a CU mask refuses before
-    any device query, and the ids end at the shard's ``vocab_start``."""
+    any device query, the ids end at the shard's ``vocab_start``, the
+    W2-resident tile against the GPU's LDS, and the whole tables."""
     from atom.model_ops import dspark_markov_walk as walk
 
-    monkeypatch.setenv("HSA_CU_MASK", "0:0-15")
     shard_size = VOCAB_SIZE // TP_SIZE
-    base = torch.empty(1, NUM_DRAFT, shard_size, dtype=torch.bfloat16)
-    anchors = torch.zeros(1, dtype=torch.int64)
-    out = torch.empty(1, NUM_DRAFT + 1, dtype=torch.int64)
+    base, anchors, out, addresses = _shard()
     w = torch.empty(16, MARKOV_RANK, dtype=torch.bfloat16)
-    addresses = torch.zeros(TP_SIZE, dtype=torch.int64)
 
-    def walk_from(vocab_start):
+    def walk_from(vocab_start, w1=w, w2=w, resident=False):
         walk.markov_walk(
-            base, anchors, out, w, w, vocab_start, addresses, 0, w2_resident=False
+            base, anchors, out, w1, w2, vocab_start, addresses, 0, w2_resident=resident
         )
 
-    with pytest.raises(ValueError, match="usable CUs"):
+    with monkeypatch.context() as m:
+        m.setenv("HSA_CU_MASK", "0:0-15")
+        with pytest.raises(ValueError, match="usable CUs"):
+            walk_from(7 * shard_size)
+        # a shard of 20480 ids starting past 2**18 - 1 - 20480
+        with pytest.raises(ValueError, match="ids"):
+            walk_from((1 << 18) - shard_size)
+    # an MI300X-like GPU: 304 CUs, 64 KiB of LDS
+    monkeypatch.setattr(walk, "_usable_cus", lambda device: 304)
+    monkeypatch.setattr(walk, "_lds_bytes", lambda device: 64 << 10)
+    with pytest.raises(ValueError, match="LDS"):
+        walk_from(0, resident=True)
+    # the streamed arm passes the limits; this rank's [V/tp, r] shard of the
+    # tables, a transposed table and fp32 tables do not
+    with pytest.raises(ValueError, match="whole tables"):
         walk_from(7 * shard_size)
-    # a shard of 20480 ids starting past 2**18 - 1 - 20480
-    with pytest.raises(ValueError, match="ids"):
-        walk_from((1 << 18) - shard_size)
+    # whole [V, r] tables as broadcast views (no 160 MiB copies)
+    table = torch.empty(1, MARKOV_RANK, dtype=torch.bfloat16).expand(VOCAB_SIZE, -1)
+    by_rank = torch.empty(VOCAB_SIZE, 1, dtype=torch.bfloat16).expand(-1, MARKOV_RANK)
+    with pytest.raises(ValueError, match="rank axis"):
+        walk_from(0, table, by_rank)
+    with pytest.raises(ValueError, match="float32"):
+        walk_from(0, table.float(), table.float())
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["anchors", "base stride", "out stride", "tp rank"],
+)
+def test_launch_refuses_inputs_the_kernel_misreads(case):
+    from atom.model_ops import dspark_markov_walk as walk
+
+    base, anchors, out, addresses = _shard(2)
+    tp_rank = 0
+    if case == "anchors":
+        anchors = torch.zeros(1, dtype=torch.int64)
+    if case == "base stride":
+        base = torch.empty(2, NUM_DRAFT, 2 * base.shape[2], dtype=torch.bfloat16)[
+            ..., ::2
+        ]
+    if case == "out stride":
+        out = torch.empty(NUM_DRAFT + 1, 2, dtype=torch.int64).t()
+    if case == "tp rank":
+        tp_rank = TP_SIZE
+    w = torch.empty(16, MARKOV_RANK, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="contiguous"):
+        walk._launch(base, anchors, out, w, w, 0, addresses, tp_rank, True, None)
