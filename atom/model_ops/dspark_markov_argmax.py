@@ -90,6 +90,10 @@ _MAX_INT32 = 2**31 - 1
 PREVIOUS_ID_BUFFER_BYTES = 2**32
 # An id block is one of these two; both ends of this op index with it.
 _ID_DTYPES = (torch.int32, torch.int64)
+#: The first previous-ID element offset whose last ID exceeds the buffer.
+_PREVIOUS_ID_SPAN_LIMITS = {
+    dtype: PREVIOUS_ID_BUFFER_BYTES // dtype.itemsize - 1 for dtype in _ID_DTYPES
+}
 
 
 @triton.jit
@@ -336,17 +340,17 @@ def check_markov_inputs(
     num_rows, vocab_size = base_logits.shape
     vocab_size *= tp_size
     rank = markov_w2.shape[1]
-    prev_dtype = prev_ids.dtype
-    if prev_ids.shape != (num_rows,) or prev_dtype not in _ID_DTYPES:
+    if prev_ids.shape != (num_rows,) or prev_ids.dtype not in _ID_DTYPES:
         raise ValueError(
-            f"prev_ids {tuple(prev_ids.shape)} {prev_dtype} is not the "
+            f"prev_ids {tuple(prev_ids.shape)} {prev_ids.dtype} is not the "
             f"[{num_rows}] int32 or int64 an id block is made of"
         )
-    if sampled:
-        # The whole last ID must fit the resource, including its byte width.
-        limit = PREVIOUS_ID_BUFFER_BYTES // (8 if prev_dtype == torch.int64 else 4)
-        if (num_rows - 1) * prev_ids.stride(0) >= limit - 1:
-            raise ValueError(f"{op}: prev_ids must span less than 4 GiB")
+    if (
+        sampled
+        and (num_rows - 1) * prev_ids.stride(0)
+        >= _PREVIOUS_ID_SPAN_LIMITS[prev_ids.dtype]
+    ):
+        raise ValueError(f"{op}: prev_ids must span less than 4 GiB")
     if markov_w2.shape[0] != vocab_size:
         raise ValueError(
             f"markov_w2 covers {markov_w2.shape[0]} ids but base_logits has "
