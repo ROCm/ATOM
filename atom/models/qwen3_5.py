@@ -1,3 +1,4 @@
+import array
 import logging
 from typing import ClassVar
 
@@ -166,7 +167,7 @@ def get_qwen3_5_text_config(atom_config: Config):
 
 
 def build_qwen3_5_mrope_input_positions(
-    input_tokens: list[int],
+    input_tokens: list[int] | array.array,
     image_grid_thw,
     video_grid_thw,
     image_token_id: int,
@@ -193,7 +194,7 @@ def build_qwen3_5_mrope_input_positions(
 
 def _get_qwen3_5_mrope_input_positions(
     atom_config: Config,
-    input_tokens: list[int],
+    input_tokens: list[int] | array.array,
     multimodal_data: dict,
 ) -> tuple[np.ndarray | None, int]:
     """Return Qwen3.5 request-level MRoPE positions when applicable."""
@@ -892,7 +893,7 @@ class _Qwen3_5MultimodalBase(nn.Module):
     @staticmethod
     def get_mrope_input_positions(
         atom_config: Config,
-        input_tokens: list[int],
+        input_tokens: list[int] | array.array,
         multimodal_data: dict,
     ) -> tuple[np.ndarray | None, int]:
         return _get_qwen3_5_mrope_input_positions(

@@ -318,8 +318,8 @@ class TestCompletionRequest:
         """OpenAI's `prompt` may be an array of token ids; it must take the
         pre-tokenized path, exactly as `prompt_token_ids` does."""
         req = CompletionRequest.model_validate({"prompt": [128000, 9906, 1917]})
-        assert req.prompt == [128000, 9906, 1917]
-        assert req.get_prompt_or_tokens() == [128000, 9906, 1917]
+        assert list(req.prompt) == [128000, 9906, 1917]
+        assert list(req.get_prompt_or_tokens()) == [128000, 9906, 1917]
 
     def test_prompt_token_array_takes_same_path_as_prompt_token_ids(self):
         by_prompt = CompletionRequest.model_validate({"prompt": [1, 2, 3]})
@@ -443,7 +443,7 @@ class TestPromptTokenIds:
 
     def test_completion_prompt_or_tokens_prefers_ids(self):
         request = CompletionRequest(prompt="ignored", prompt_token_ids=[1, 2])
-        assert request.get_prompt_or_tokens() == [1, 2]
+        assert list(request.get_prompt_or_tokens()) == [1, 2]
 
     def test_completion_requires_one_of_the_two(self):
         with pytest.raises(ValueError, match="'prompt' or 'prompt_token_ids'"):

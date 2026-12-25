@@ -728,6 +728,19 @@ def test_zero_max_tokens_counts_the_fill_in_the_middle_prompt(no_generation):
     assert body["usage"]["prompt_tokens"] == len(rendered)
 
 
+@pytest.mark.parametrize(
+    "prompt, message",
+    [({}, "needs a 'prompt'"), ({"prompt": [5, 6]}, "as text, not token IDs")],
+)
+def test_fill_in_the_middle_says_what_is_wrong_with_its_prompt(
+    monkeypatch, prompt, message
+):
+    monkeypatch.setattr(api_server, "fim_format", DEEPSEEK_FIM)
+    request = BetaCompletionRequest(model="m", suffix="s", **prompt)
+    with pytest.raises(ValueError, match=message):
+        api_server._fill_in_the_middle_prompt(request)
+
+
 def test_zero_max_tokens_answers_every_choice(no_generation):
     body = _beta_complete(prompt="p", echo=True, max_tokens=0, n=2, temperature=0.7)
     assert [c["text"] for c in body["choices"]] == ["p", "p"]

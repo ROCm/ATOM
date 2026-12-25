@@ -133,7 +133,7 @@ def test_request_is_validated_before_kv_arrives_and_enqueued_after(server):
     # nothing until the KV metadata was in.
     assert server.events == ["validated", "kv_sent", "enqueue"]
     sent, options = server.generate[0]
-    assert sent == PROMPT_IDS
+    assert list(sent) == PROMPT_IDS
     assert options["kv_transfer_params"] == KV
     assert server.templates == 0
     assert response.json()["choices"][0]["message"]["content"] == "hello"
@@ -155,7 +155,7 @@ def test_echoed_ids_in_kv_line_are_reused_without_tokenizing(server):
     response = _post([line, _kv_line({**KV, "prompt_token_ids": PROMPT_IDS})])
     assert response.status_code == 200, response.text
     sent, options = server.generate[0]
-    assert sent == PROMPT_IDS
+    assert list(sent) == PROMPT_IDS
     assert "prompt_token_ids" not in options["kv_transfer_params"]
     assert server.templates == 0
 

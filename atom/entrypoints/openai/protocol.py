@@ -15,11 +15,13 @@ from typing import Annotated, Any
 import numpy as np
 from fastapi import HTTPException
 from pydantic import (
+    AfterValidator,
     BaseModel,
     BeforeValidator,
     ConfigDict,
     Field,
     NonNegativeInt,
+    PlainSerializer,
     PrivateAttr,
     TypeAdapter,
     ValidationError,
@@ -61,6 +63,43 @@ PromptTokenIds = list[NonNegativeInt]
 _PROMPT_TOKEN_IDS_ADAPTER = TypeAdapter(PromptTokenIds)
 
 
+def pack_token_ids(ids: Any) -> Any:
+    """A list of token ids as ``array("i")``, the type a ``Sequence`` stores.
+
+    A request carries its whole prompt's ids for as long as it is in flight,
+    and a gen-2 GC pass visits every element of a list, delivering no output
+    meanwhile. A pass visits an array's type only. Ids `PromptTokenIds`
+    converts (``5.0``, ``"5"``) are packed converted. Anything an int32 array
+    cannot hold is returned as it came.
+    """
+    if not isinstance(ids, list) or not ids:
+        return ids
+    try:
+        return array.array("i", ids)
+    except OverflowError:
+        return ids
+    except TypeError:
+        try:
+            return array.array("i", _PROMPT_TOKEN_IDS_ADAPTER.validate_python(ids))
+        except (OverflowError, ValidationError):
+            return ids
+
+
+def _dump_token_ids(ids: Any) -> Any:
+    return ids.tolist() if isinstance(ids, array.array) else ids
+
+
+def _dump_kv_transfer_params(params: dict[str, Any]) -> dict[str, Any]:
+    return {key: _dump_token_ids(value) for key, value in params.items()}
+
+
+# A request's JSON token ids: validated as a list, held packed, dumped as a list.
+_PACK, _UNPACK = AfterValidator(pack_token_ids), PlainSerializer(_dump_token_ids)
+PackedPromptTokenIds = Annotated[PromptTokenIds, _PACK, _UNPACK]
+# `api_server._validate_kv_transfer_params` packs the ids they may echo.
+KvTransferParams = Annotated[dict[str, Any], PlainSerializer(_dump_kv_transfer_params)]
+
+
 def check_media_handoff(
     kv_transfer_params: dict[str, Any], max_model_len: int | None
 ) -> None:
@@ -94,28 +133,30 @@ def resolve_prompt_token_ids(
 
     On a chat decode leg whose prefill kept the image, these are the
     prefill's ids, image placeholders expanded. Reject empty lists and
-    conflicting IDs between the two locations. The top-level IDs may be the
-    ``array("i")`` decoded from ``prompt_token_ids_b64``; they are returned
-    as they are.
+    conflicting IDs between the two locations. IDs a request holds packed
+    (`pack_token_ids`) are returned as they are.
     """
     from_kv = (kv_transfer_params or {}).get("prompt_token_ids")
     if prompt_token_ids is None and from_kv is None:
         return None
 
     if from_kv is not None:
-        try:
-            from_kv = _PROMPT_TOKEN_IDS_ADAPTER.validate_python(from_kv)
-        except ValidationError as e:
-            raise ValueError(
-                "kv_transfer_params['prompt_token_ids'] must be a list of "
-                f"non-negative integers: {e.errors()[0]['msg']}"
-            ) from e
-        top = (
-            prompt_token_ids.tolist()
-            if isinstance(prompt_token_ids, array.array)
-            else prompt_token_ids
-        )
-        if top is not None and from_kv != top:
+        # No field validates these ids; the sign check boxes none of them.
+        if (
+            not isinstance(from_kv, array.array)
+            or np.frombuffer(from_kv, np.int32).min() < 0
+        ):
+            try:
+                from_kv = pack_token_ids(
+                    _PROMPT_TOKEN_IDS_ADAPTER.validate_python(_dump_token_ids(from_kv))
+                )
+            except ValidationError as e:
+                raise ValueError(
+                    "kv_transfer_params['prompt_token_ids'] must be a list of "
+                    f"non-negative integers: {e.errors()[0]['msg']}"
+                ) from e
+        # Packed on both sides: an array never equals a list.
+        if prompt_token_ids is not None and from_kv != pack_token_ids(prompt_token_ids):
             raise ValueError(
                 "prompt_token_ids and kv_transfer_params['prompt_token_ids'] "
                 "disagree; a request cannot carry two different prompts"
@@ -413,13 +454,13 @@ class ChatCompletionRequest(BaseModel):
     frequency_penalty: float | None = 0.0
     n: int | None = 1
     # Optional KV-transfer metadata for P/D disaggregation.
-    kv_transfer_params: dict[str, Any] | None = None
+    kv_transfer_params: KvTransferParams | None = None
     # Where an encoder-only server keeps this request's image embeddings.
     ec_transfer_params: dict[str, Any] | None = None
     data_parallel_rank: int | None = None
     # Pre-tokenized prompt (an image decode leg's has its prefill's image
     # placeholders expanded); messages are still required and validated.
-    prompt_token_ids: PromptTokenIds | None = None
+    prompt_token_ids: PackedPromptTokenIds | None = None
     # The same prompt as base64(uint32 LE); see `decode_prompt_token_ids_b64`.
     # Never dumped: decoded into `_b64_prompt_ids` and dropped. `Any`, so with
     # ATOM_PROMPT_IDS_B64=0 no value is refused that was ignored before.
@@ -448,7 +489,7 @@ class ChatCompletionRequest(BaseModel):
             self.prompt_token_ids_b64 = None
             return self
         ids = decode_prompt_token_ids_b64(encoded)
-        if self.prompt_token_ids is not None and self.prompt_token_ids != ids.tolist():
+        if self.prompt_token_ids is not None and self.prompt_token_ids != ids:
             raise ValueError(
                 f"prompt_token_ids and {PROMPT_TOKEN_IDS_B64} disagree; "
                 "a request cannot carry two different prompts"
@@ -465,8 +506,6 @@ class ChatCompletionRequest(BaseModel):
         self, media_decode_leg: bool = False
     ) -> PromptTokenIds | array.array | None:
         """This request's pre-tokenized prompt, or None to render+tokenize.
-
-        An ``array("i")`` when it came as ``prompt_token_ids_b64``.
 
         ``media_decode_leg``: a remote-prefill leg whose messages carry media.
         Its ``prompt_token_ids_b64`` is the client body's, forwarded unchanged,
@@ -508,7 +547,7 @@ class CompletionRequest(BaseModel):
     # may also be an array of token ids; that form is accepted and routed to the
     # pre-tokenized path (see get_prompt_or_tokens). The nested
     # array-of-token-arrays (batch) form is not supported.
-    prompt: str | list[int] | None = None
+    prompt: Annotated[str | list[int] | None, _PACK, _UNPACK] = None
     temperature: float | None = DEFAULT_TEMPERATURE
     top_k: int | None = DEFAULT_TOP_K
     top_p: float | None = DEFAULT_TOP_P
@@ -518,19 +557,19 @@ class CompletionRequest(BaseModel):
     ignore_eos: bool | None = False
     stream: bool | None = False
     # Optional KV-transfer metadata for P/D disaggregation.
-    kv_transfer_params: dict[str, Any] | None = None
+    kv_transfer_params: KvTransferParams | None = None
     # Optional DPA routing hint inserted by atomesh for DP-aware workers.
     data_parallel_rank: int | None = None
     n: int | None = 1
     # See `ChatCompletionRequest` for both of these.
-    prompt_token_ids: PromptTokenIds | None = None
+    prompt_token_ids: PackedPromptTokenIds | None = None
     return_token_ids: bool | None = None
 
-    def get_prompt_token_ids(self) -> PromptTokenIds | None:
+    def get_prompt_token_ids(self) -> PromptTokenIds | array.array | None:
         """This request's pre-tokenized prompt, or None to tokenize `prompt`."""
         return resolve_prompt_token_ids(self.prompt_token_ids, self.kv_transfer_params)
 
-    def get_prompt_or_tokens(self) -> "str | PromptTokenIds":
+    def get_prompt_or_tokens(self) -> str | PromptTokenIds | array.array:
         """Return pre-tokenized IDs when supplied, otherwise require text."""
         ids = self.get_prompt_token_ids()
         if ids is not None:

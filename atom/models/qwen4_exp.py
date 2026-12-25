@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
+import array
 import itertools
 from typing import Any, ClassVar
 
@@ -1248,7 +1249,7 @@ class Qwen4ExpForConditionalGeneration(nn.Module):
     @staticmethod
     def get_mrope_input_positions(
         atom_config: Config,
-        input_tokens: list[int],
+        input_tokens: list[int] | array.array,
         multimodal_data: dict,
     ) -> tuple[np.ndarray | None, int]:
         """Per-request T/H/W positions for an image or video prompt.
