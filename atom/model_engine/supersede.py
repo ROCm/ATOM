@@ -15,14 +15,14 @@ store's own `unindex`.
 
 from __future__ import annotations
 
-from typing import Any
 from weakref import WeakKeyDictionary
 
 from atom.model_engine.page_unit_checkpoint import READY, PageUnitCheckpointStore
+from atom.model_engine.sequence import Sequence
 from atom.utils import envs
 
-# `_positions`' value for a seq not cached yet: no chain is None.
-_NO_POSITIONS = (None, -1, None)
+# `_positions`' value for a seq not cached yet: its list is no seq's chain.
+_NO_POSITIONS: tuple[list[int], int, dict[int, int]] = ([], -1, {})
 
 # The `checkpoint_fates` keys `stats` adds, summed across ranks by `LLMEngine`.
 SUPERSEDE_STATS = (
@@ -58,7 +58,7 @@ class SupersedePolicy:
         # through a free (the same object): stores queued before it begin
         # after it, and a re-admission that resumes from this image does not
         # queue it again.
-        self._anchor_hash: WeakKeyDictionary = WeakKeyDictionary()
+        self._anchor_hash: WeakKeyDictionary[Sequence, int] = WeakKeyDictionary()
         # Checkpoint id -> (its request's chain positions, cut): the
         # prompt-chain hashes at positions below the cut, in front of its
         # boundary, filed when its store begins. Once it is READY, every other
@@ -70,7 +70,7 @@ class SupersedePolicy:
         # built once per chain so a begun store reads its cut without
         # `chain.index` or a prefix copy; rebuilt if the list changes.
         self._positions: WeakKeyDictionary[
-            Any, tuple[list[int], int, dict[int, int]]
+            Sequence, tuple[list[int], int, dict[int, int]]
         ] = WeakKeyDictionary()
         self._anchors: set[int] = set()
         self.superseded = 0
