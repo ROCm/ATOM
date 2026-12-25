@@ -994,9 +994,10 @@ class DeepseekV41DSpark(DSparkDraftModel):
         out_ids = markov.sample_block(
             base_logits, anchor_ids, self.draft_sampling, shard
         )
-        confidence = self.mtp[-1].confidence_head(
-            hc_hidden, markov.previous_token_embeds(anchor_ids, out_ids)
-        )
+        # The confidence head reads W1[x_{k-1}], which the greedy op hands over
+        # and the sampled one does not.
+        prev_ids = torch.cat([anchor_ids[:, None], out_ids[:, :-1]], dim=1)
+        confidence = self.mtp[-1].confidence_head(hc_hidden, markov.markov_w1(prev_ids))
         return out_ids, confidence
 
     def _fused_markov(self) -> bool:
@@ -1030,7 +1031,8 @@ class DeepseekV41DSpark(DSparkDraftModel):
         samples; else None: both blocks gather the logits."""
         if not self._sharded_markov_sample():
             return None
-        return VocabShard.of_head(self.head)
+        tp = get_tp_group()
+        return VocabShard(self.head.vocab_start_idx, tp.rank_in_group, tp.world_size)
 
     def _dp_markov_sample_pad(self, normed, hc_hidden, anchor_ids) -> "int | None":
         """The GEMM row pad of the DP-vocab-sharded greedy block, or None to
