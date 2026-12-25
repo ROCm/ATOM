@@ -104,7 +104,7 @@ def test_gpu_selector_duplicate_ids_keep_the_slot_with_the_winning_race_key():
         batch=1, length=1, top_k=4, device="cuda"
     )
     binding.temperatures.fill_(1.0)
-    binding.seeds.fill_(17)
+    binding.noise_stream_ids.fill_(17)
     binding.draw_counter_positions.fill_(23)
     edges = torch.full((1, 1, 4, 4), -100.0, device="cuda")
     edges[..., 1] = -5.0
@@ -215,7 +215,9 @@ def test_gpu_sampling_storage_refreshes_on_hip_graph_replay(top_k):
     store = SparseQStore.allocate(28, top_k, "cuda")
     binding.bind_sparse_q(store, torch.tensor([0, 7], dtype=torch.int32, device="cuda"))
     binding.temperatures.copy_(torch.tensor([0.5, 2.0], device="cuda"))
-    binding.seeds.copy_(torch.tensor([7, 11], dtype=torch.int64, device="cuda"))
+    binding.noise_stream_ids.copy_(
+        torch.tensor([7, 11], dtype=torch.int64, device="cuda")
+    )
     binding.draw_counter_positions.copy_(
         torch.arange(7, device="cuda").expand(2, -1)
         + torch.tensor([[10], [20]], device="cuda")
@@ -235,7 +237,7 @@ def test_gpu_sampling_storage_refreshes_on_hip_graph_replay(top_k):
 
     candidates.add_(1000)
     edges.neg_()
-    binding.seeds.add_(17)
+    binding.noise_stream_ids.add_(17)
     graph.replay()
     torch.cuda.synchronize()
     torch.testing.assert_close(binding.candidate_ids, candidates)
@@ -264,7 +266,7 @@ def test_gpu_selector_draws_from_shared_philox_exponential_race():
         batch=batch, length=length, top_k=top_k, device="cuda"
     )
     binding.temperatures.copy_(torch.tensor([0.4, 0.9, 1.7], device="cuda"))
-    binding.seeds.copy_(torch.tensor([19, 41, 73], device="cuda"))
+    binding.noise_stream_ids.copy_(torch.tensor([19, 41, 73], device="cuda"))
     binding.draw_counter_positions.copy_(
         torch.arange(length, device="cuda").expand(batch, -1)
         + torch.tensor([[100], [200], [300]], device="cuda")
@@ -283,7 +285,7 @@ def test_gpu_selector_draws_from_shared_philox_exponential_race():
         logits = edges[rows, step, previous].float()
         q = torch.softmax(logits / binding.temperatures[:, None], dim=-1)
         counters = mod.dflash2_philox_counters(
-            binding.seeds,
+            binding.noise_stream_ids,
             binding.draw_counter_positions[:, step],
             candidate_ids[:, step],
         )
@@ -309,7 +311,7 @@ def test_gpu_rejected_position_redrafts_with_the_same_noise():
         batch=batch, length=length, top_k=top_k, device="cuda"
     )
     binding.temperatures.fill_(1.0)
-    binding.seeds.copy_(torch.arange(batch, device="cuda") + 701)
+    binding.noise_stream_ids.copy_(torch.arange(batch, device="cuda") + 701)
     binding.draw_counter_positions.copy_(
         torch.tensor([901, 902], device="cuda").expand(batch, -1)
     )
@@ -326,7 +328,7 @@ def test_gpu_rejected_position_redrafts_with_the_same_noise():
     first_slots = first.candidate_slots.clone()
     first_tokens = first.token_ids.clone()
     counters = mod.dflash2_philox_counters(
-        binding.seeds, binding.draw_counter_positions[:, 0], candidates[:, 0]
+        binding.noise_stream_ids, binding.draw_counter_positions[:, 0], candidates[:, 0]
     )
     first_draw = triton_rand(mod.DFLASH2_DRAW_SEED, counters).clone()
 
@@ -349,7 +351,7 @@ def test_gpu_rejected_position_redrafts_with_the_same_noise():
     redraft_draw = triton_rand(
         mod.DFLASH2_DRAW_SEED,
         mod.dflash2_philox_counters(
-            binding.seeds,
+            binding.noise_stream_ids,
             binding.draw_counter_positions[:, 0],
             candidates[:, 0],
         ),
@@ -389,7 +391,7 @@ def _per_step_sample_and_publish(mod, binding, candidate_ids, edge_scores):
         mod._dflash2_philox_select(
             probabilities[:, step],
             candidate_ids[:, step],
-            binding.seeds[:batch],
+            binding.noise_stream_ids[:batch],
             binding.draw_counter_positions[:batch, step],
             chosen,
         )
@@ -432,7 +434,7 @@ def test_gpu_fused_path_matches_per_step_walk(batch, top_k):
     binding.temperatures.copy_(
         torch.rand(batch + 3, generator=generator, device="cuda") * 1.5 + 0.2
     )
-    binding.seeds.copy_(
+    binding.noise_stream_ids.copy_(
         torch.randint(0, 1 << 40, (batch + 3,), generator=generator, device="cuda")
     )
     binding.draw_counter_positions.copy_(
@@ -504,7 +506,7 @@ def test_gpu_dflash2_ratio_matches_dense_sequential_reference_for_mixed_rows():
     temperatures = torch.linspace(0.35, 1.8, batch, device="cuda")
     temperatures[0] = SAMPLER_EPS
     binding.temperatures.copy_(temperatures)
-    binding.seeds.copy_(torch.arange(batch, device="cuda") * 17 + 5)
+    binding.noise_stream_ids.copy_(torch.arange(batch, device="cuda") * 17 + 5)
     binding.draw_counter_positions.copy_(
         torch.arange(length, device="cuda").expand(batch, -1)
         + torch.arange(batch, device="cuda")[:, None] * 11
@@ -553,7 +555,7 @@ def test_gpu_dflash2_proposal_and_ratio_output_follow_target_distribution():
     temperature = 0.8
     temperatures = torch.full((batch,), temperature, device="cuda")
     binding.temperatures.copy_(temperatures)
-    binding.seeds.copy_(torch.arange(batch, device="cuda") + 1009)
+    binding.noise_stream_ids.copy_(torch.arange(batch, device="cuda") + 1009)
     binding.draw_counter_positions.copy_(
         torch.arange(length, device="cuda").expand(batch, -1) + 500
     )

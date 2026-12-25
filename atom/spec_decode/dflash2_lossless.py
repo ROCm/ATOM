@@ -79,8 +79,12 @@ class DFlash2Lossless(DSparkLossless):
     def __init__(self, drafter):
         super().__init__(drafter)
         max_bs = drafter.config.max_num_seqs
-        self.request_seeds = _sampling_buffer(max_bs, drafter.device, dtype=torch.int64)
-        drafter.metadata_buffers["dflash_request_seeds"] = self.request_seeds
+        # Each request's proposal noise stream: its id, the Philox counter's
+        # high part (`DFLASH2_DRAW_SEED` is the key).
+        self.noise_stream_ids = _sampling_buffer(
+            max_bs, drafter.device, dtype=torch.int64
+        )
+        drafter.metadata_buffers["draft_noise_stream_ids"] = self.noise_stream_ids
         self.binding = DFlash2SamplingBinding.allocate(
             batch=max_bs,
             length=drafter.draft_tokens_per_seq,
@@ -96,7 +100,7 @@ class DFlash2Lossless(DSparkLossless):
         # DSpark's alone.
         self.ratio_spec = RatioVerifySpec(block=False, ids_agree=False)
         self.binding.temperatures = forward_vars["temperatures"].gpu
-        self.binding.seeds = self.request_seeds.gpu
+        self.binding.noise_stream_ids = self.noise_stream_ids.gpu
         self.binding.bind_sparse_q(self.q_store, self.q_row_base.gpu)
         drafter.model.bind_dflash2_sampling(self.binding)
 
@@ -118,14 +122,15 @@ class DFlash2Lossless(DSparkLossless):
             verifies=verifies,
             running_bs=running_bs,
         )
-        # Request identity alone selects the request's proposal stream. The
-        # draw-counter position and candidate token id form the Philox counter
-        # in dflash2_selector, so unrelated/dummy staging epochs must not
-        # perturb this value. `self.seed` remains the ratio verifier's per-
-        # forward accept/residual stream and is deliberately not folded in.
+        # Request identity alone selects the request's proposal noise stream;
+        # with the draw-counter position and candidate token id it forms the
+        # Philox counter in `atom.models.dflash2.selector`, so unrelated or
+        # dummy staging epochs must not perturb it. `self.seed` remains the
+        # ratio verifier's per-forward accept/residual stream and is
+        # deliberately not folded in.
         request_ids = np.asarray(batch.req_ids[:bs], dtype=np.int64)
-        self.request_seeds.np[:bs] = request_ids
-        group.set_counts({"dflash_request_seeds": bs or None})
+        self.noise_stream_ids.np[:bs] = request_ids
+        group.set_counts({"draft_noise_stream_ids": bs or None})
 
     def verify_inputs(self, *args, **kwargs):
         if not self._logged_ratio_verify:

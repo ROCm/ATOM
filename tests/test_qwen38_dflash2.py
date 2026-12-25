@@ -1193,17 +1193,21 @@ def test_dspark_block_head_without_sampling_binding_is_greedy():
     assert confidence is None
 
 
-def _cpu_philox_boundary(probabilities, _ids, seeds, draw_counter_positions, out):
-    uniforms = (((seeds ^ draw_counter_positions) & 0xFFFF).float() + 0.5) / 65536.0
+def _cpu_philox_boundary(
+    probabilities, _ids, noise_stream_ids, draw_counter_positions, out
+):
+    uniforms = (
+        ((noise_stream_ids ^ draw_counter_positions) & 0xFFFF).float() + 0.5
+    ) / 65536.0
     chosen = torch.searchsorted(
         probabilities.cumsum(-1), uniforms[:, None], right=False
     ).squeeze(-1)
     out.copy_(chosen.to(torch.int32))
 
 
-def _cpu_philox_uniforms(seeds, draw_counter_positions):
+def _cpu_philox_uniforms(noise_stream_ids, draw_counter_positions):
     return (
-        ((seeds[:, None] ^ draw_counter_positions) & 0xFFFF).float() + 0.5
+        ((noise_stream_ids[:, None] ^ draw_counter_positions) & 0xFFFF).float() + 0.5
     ) / 65536.0
 
 
@@ -1259,7 +1263,7 @@ def test_sampled_head_uses_draw_counter_positions_and_publishes_support(
     )
     model.candidate_selector = lambda ids, scores, hidden, anchors: edges
     temperatures = torch.tensor([0.25, 3.0])
-    seeds = torch.tensor([123, 456], dtype=torch.int64)
+    noise_stream_ids = torch.tensor([123, 456], dtype=torch.int64)
     draw_counter_positions = torch.arange(7).expand(2, -1) + torch.tensor([[10], [20]])
     binding = mod.DFlash2SamplingBinding.allocate(
         batch=2,
@@ -1268,7 +1272,7 @@ def test_sampled_head_uses_draw_counter_positions_and_publishes_support(
         device="cpu",
     )
     binding.temperatures.copy_(temperatures)
-    binding.seeds.copy_(seeds)
+    binding.noise_stream_ids.copy_(noise_stream_ids)
     binding.draw_counter_positions.copy_(draw_counter_positions)
     model.bind_dflash2_sampling(binding)
 
@@ -1280,7 +1284,7 @@ def test_sampled_head_uses_draw_counter_positions_and_publishes_support(
         candidate_ids,
         edges,
         greedy=False,
-        uniforms=_cpu_philox_uniforms(seeds, draw_counter_positions),
+        uniforms=_cpu_philox_uniforms(noise_stream_ids, draw_counter_positions),
         temperature=temperatures,
     )
     torch.testing.assert_close(token_ids, expected.token_ids.to(torch.int32))
@@ -1291,7 +1295,7 @@ def test_sampled_head_uses_draw_counter_positions_and_publishes_support(
         binding.candidate_slots, expected.candidate_slots.to(torch.int32)
     )
     torch.testing.assert_close(binding.temperatures, temperatures)
-    torch.testing.assert_close(binding.seeds, seeds)
+    torch.testing.assert_close(binding.noise_stream_ids, noise_stream_ids)
     torch.testing.assert_close(binding.draw_counter_positions, draw_counter_positions)
     assert binding.edge_logits.shape == binding.probabilities.shape == (2, 7, 4)
     torch.testing.assert_close(
@@ -1315,7 +1319,7 @@ def test_mixed_greedy_sampled_batch_publishes_exact_sorted_sparse_q(monkeypatch)
     q_row_base = torch.tensor([0, -1], dtype=torch.int32)
     binding.bind_sparse_q(store, q_row_base)
     binding.temperatures.copy_(torch.tensor([0.7, 1e-6]))
-    binding.seeds.copy_(torch.tensor([101, 202], dtype=torch.int64))
+    binding.noise_stream_ids.copy_(torch.tensor([101, 202], dtype=torch.int64))
     binding.draw_counter_positions.copy_(
         torch.arange(length).expand(batch, -1) + torch.tensor([[40], [80]])
     )
@@ -1359,7 +1363,7 @@ def test_sparse_q_publication_follows_persistent_bases_across_batch_churn(
     bases = torch.tensor([0, length], dtype=torch.int32)
     binding.bind_sparse_q(store, bases)
     binding.temperatures.fill_(0.8)
-    binding.seeds.copy_(torch.tensor([11, 29]))
+    binding.noise_stream_ids.copy_(torch.tensor([11, 29]))
     binding.draw_counter_positions.copy_(torch.arange(length).expand(batch, -1))
     edges = torch.zeros(batch, length, top_k, top_k)
 
