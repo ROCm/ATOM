@@ -137,6 +137,12 @@ def _select_sum(view: Any, ids: Any) -> Any:
 # ===================================================================
 
 
+# Producer write-thread poll intervals: wake immediately on WRITE_REQ, poll
+# in-flight pushes/handshakes every 0.5 ms, sleep up to 50 ms when idle.
+_WRITE_POLL_ACTIVE_S = 0.0005
+_WRITE_POLL_IDLE_S = 0.05
+
+
 class MoRIIOConnector(KVConnectorBase):
     """Worker-side KV cache connector for disaggregated P/D inference.
 
@@ -162,6 +168,8 @@ class MoRIIOConnector(KVConnectorBase):
     _cuda_device: int | None = None
     _gated_recvs: tuple | deque = ()
     _recv_fences: tuple | dict = ()
+    _write_thread: threading.Thread | None = None
+    _write_thread_stop: threading.Event | None = None
 
     def __init__(self, config: Config) -> None:
         self.tp_rank = get_tp_group().rank_in_group
@@ -319,12 +327,16 @@ class MoRIIOConnector(KVConnectorBase):
         self._failed_before_read: set[ReqId] = set()
 
         # Serial WRITE mode, producer side. The listener thread only queues
-        # requests; the worker thread, which owns every RDMA call, drains them,
-        # waits out each consumer's handshake, and tracks the writes in flight.
-        self._write_requests: queue.Queue[dict[str, Any]] = queue.Queue()
+        # requests; the dedicated producer write thread drains them, waits out
+        # each consumer's handshake, launches writes, polls completion, and
+        # sends WRITE_DONE off the worker main thread (keeping async_proc_aggregation
+        # and DP _sync_dp_state free of KV-transfer stalls).
+        self._write_requests: queue.Queue[dict[str, Any] | None] = queue.Queue()
         self._pending_writes: list[tuple[dict[str, Any], float]] = []
         self._write_handshakes: dict[EngineId, Future[set[str]]] = {}
         self._sending_writes: dict[int, tuple[list[Any], dict[str, Any]]] = {}
+        self._write_thread: threading.Thread | None = None
+        self._write_thread_stop = threading.Event()
         # Transfers asked for: None while queued or pushing, else when the push
         # was reported (monotonic). The source blocks go once it is, so a
         # second ask for the same transfer must not push again.
@@ -642,6 +654,8 @@ class MoRIIOConnector(KVConnectorBase):
         self._start_handshake_listener(metadata)
 
     def _start_handshake_listener(self, metadata: MoRIIOAgentMetadata) -> None:
+        if self.is_producer:
+            self._start_write_thread()
         ready_event = threading.Event()
         self._handshake_listener_thread = threading.Thread(
             target=self._handshake_listener,
@@ -657,6 +671,95 @@ class MoRIIOConnector(KVConnectorBase):
             name="moriio-handshake-listener",
         )
         self._handshake_listener_thread.start()
+
+    def _start_write_thread(self) -> None:
+        """Start the dedicated producer write thread once KV caches are registered."""
+        if self._write_thread is not None and self._write_thread.is_alive():
+            return
+        device_id = self._cuda_device
+        if device_id is None:
+            import torch
+
+            if torch.cuda.is_available():
+                device_id = torch.cuda.current_device()
+        self._write_thread_stop = threading.Event()
+        self._write_thread = threading.Thread(
+            target=self._write_worker_loop,
+            args=(device_id,),
+            daemon=True,
+            name="moriio-write-worker",
+        )
+        self._write_thread.start()
+
+    def _write_worker_loop(self, device_id: int | None) -> None:
+        """Drain WRITE_REQ, issue pushes, and report completions off the worker
+        main thread so P steps and DP _sync_dp_state never stall on KV writes."""
+        if device_id is not None:
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    torch.cuda.set_device(device_id)
+            except Exception:
+                logger.exception(
+                    "MoRIIO write thread: failed to bind device %d", device_id
+                )
+        stop = self._write_thread_stop
+        while stop is None or not stop.is_set():
+            timeout = (
+                _WRITE_POLL_ACTIVE_S
+                if (self._pending_writes or self._sending_writes)
+                else _WRITE_POLL_IDLE_S
+            )
+            first: dict[str, Any] | None = None
+            try:
+                item = self._write_requests.get(timeout=timeout)
+                if item is None:
+                    break
+                first = item
+            except queue.Empty:
+                pass
+            if stop is not None and stop.is_set():
+                break
+            try:
+                self._service_write_requests(first)
+            except Exception:
+                if (
+                    first is not None
+                    and self._is_valid_write_request(first)
+                    and int(first["transfer_id"]) not in self._write_ids
+                ):
+                    try:
+                        self._accept_write_request(first)
+                    except Exception:
+                        logger.exception(
+                            "MoRIIO write thread: failed to retain WRITE_REQ %s",
+                            first.get("transfer_id"),
+                        )
+                logger.exception(
+                    "MoRIIO write thread: unhandled error servicing writes"
+                )
+
+    def close(self) -> None:
+        """Stop the producer write thread and shut down the handshake executor."""
+        stop = self._write_thread_stop
+        thread = self._write_thread
+        if stop is not None:
+            stop.set()
+        if thread is not None:
+            self._write_requests.put(None)
+            thread.join(timeout=2.0)
+            if not thread.is_alive():
+                self._write_thread = None
+            else:
+                logger.warning(
+                    "MoRIIO write thread %s did not exit within timeout; "
+                    "keeping reference to prevent concurrent inline writes",
+                    thread.name,
+                )
+        executor = getattr(self, "_handshake_executor", None)
+        if executor is not None:
+            executor.shutdown(wait=False)
 
     def _register_regions(self, transfer_tensors: Any) -> MoRIIOAgentMetadata:
         """Register a backend's PAGE and full-SLOT regions for RDMA.
@@ -2046,72 +2149,98 @@ class MoRIIOConnector(KVConnectorBase):
             for session, slot_bytes in sessions
         ]
 
-    def _service_write_requests(self) -> None:
+    def _service_write_requests(
+        self, first_request: dict[str, Any] | None = None
+    ) -> None:
         """Start queued pushes and report the ones that have finished.
 
-        Runs on the worker thread from ``get_finished``, which the engine keeps
-        calling while finished prefills hold deferred blocks, so a request is
-        served even when no batch is running.
+        Normally driven by the dedicated producer write thread
+        (``_write_worker_loop``) so P steps and DP ``_sync_dp_state`` never
+        block on batch building, session import, or write submission. When no
+        write thread is running (e.g. unit tests that construct the connector
+        without registering caches), ``get_finished`` calls this inline.
         """
+        if first_request is not None and self._is_valid_write_request(first_request):
+            self._accept_write_request(first_request)
         while True:
             try:
                 request = self._write_requests.get_nowait()
             except queue.Empty:
                 break
+            if request is None:
+                break
             if self._is_valid_write_request(request):
                 self._accept_write_request(request)
         self._forget_finished_writes()
 
+        pending = self._pending_writes
+        self._pending_writes = []
         waiting: list[tuple[dict[str, Any], float]] = []
         now = time.time()
-        for request, queued_at in self._pending_writes:
-            deadline = request.get("deadline")
-            if deadline is not None and now > float(deadline):
-                logger.error(
-                    "transfer %s: the consumer's push deadline passed before "
-                    "the push could start",
-                    request["transfer_id"],
-                )
-                self._finish_write(request, ok=False)
-                continue
-            ready = self._write_target_ready(request)
-            if ready is None:
-                if time.monotonic() - queued_at > self._handshake_timeout_s:
+        next_idx = 0
+        try:
+            for i, (request, queued_at) in enumerate(pending):
+                next_idx = i
+                deadline = request.get("deadline")
+                if deadline is not None and now > float(deadline):
                     logger.error(
-                        "transfer %s: no handshake with the consumer after %.0fs",
+                        "transfer %s: the consumer's push deadline passed before "
+                        "the push could start",
                         request["transfer_id"],
-                        self._handshake_timeout_s,
                     )
+                    next_idx = i + 1
                     self._finish_write(request, ok=False)
-                else:
-                    waiting.append((request, queued_at))
-                continue
-            if not ready:
-                self._finish_write(request, ok=False)
-                continue
-            if self._has_transfer_slots and not self._state_source_ready(request):
-                if time.monotonic() - queued_at > self._handshake_timeout_s:
-                    logger.error(
-                        "transfer %s: its state never reached transfer slot %s",
+                    continue
+                ready = self._write_target_ready(request)
+                if ready is None:
+                    if time.monotonic() - queued_at > self._handshake_timeout_s:
+                        logger.error(
+                            "transfer %s: no handshake with the consumer after %.0fs",
+                            request["transfer_id"],
+                            self._handshake_timeout_s,
+                        )
+                        next_idx = i + 1
+                        self._finish_write(request, ok=False)
+                    else:
+                        next_idx = i + 1
+                        waiting.append((request, queued_at))
+                    continue
+                if not ready:
+                    next_idx = i + 1
+                    self._finish_write(request, ok=False)
+                    continue
+                if self._has_transfer_slots and not self._state_source_ready(request):
+                    if time.monotonic() - queued_at > self._handshake_timeout_s:
+                        logger.error(
+                            "transfer %s: its state never reached transfer slot %s",
+                            request["transfer_id"],
+                            request.get("src_slot_index"),
+                        )
+                        next_idx = i + 1
+                        self._finish_write(request, ok=False)
+                    else:
+                        next_idx = i + 1
+                        waiting.append((request, queued_at))
+                    continue
+                next_idx = i + 1
+                try:
+                    statuses = self._write_blocks(
+                        request, self._write_engine_id(request)
+                    )
+                except Exception:
+                    logger.exception(
+                        "transfer %s: could not push KV to the consumer",
                         request["transfer_id"],
-                        request.get("src_slot_index"),
                     )
+                    self._forget_peer(self._write_engine_id(request))
                     self._finish_write(request, ok=False)
-                else:
-                    waiting.append((request, queued_at))
-                continue
-            try:
-                statuses = self._write_blocks(request, self._write_engine_id(request))
-            except Exception:
-                logger.exception(
-                    "transfer %s: could not push KV to the consumer",
-                    request["transfer_id"],
+                    continue
+                self._sending_writes[int(request["transfer_id"])] = (
+                    statuses,
+                    request,
                 )
-                self._forget_peer(self._write_engine_id(request))
-                self._finish_write(request, ok=False)
-                continue
-            self._sending_writes[int(request["transfer_id"])] = (statuses, request)
-        self._pending_writes = waiting
+        finally:
+            self._pending_writes = waiting + pending[next_idx:] + self._pending_writes
 
         for transfer_id, (statuses, request) in list(self._sending_writes.items()):
             # The consumer frees its blocks once told, so every write must
@@ -2661,9 +2790,11 @@ class MoRIIOConnector(KVConnectorBase):
         Called by the worker each step via ``async_proc_aggregation``.
         """
         if self.is_producer:
-            # Before done_sending is read below, so a push that finishes this
-            # step releases its blocks this step.
-            self._service_write_requests()
+            if self._write_thread is None:
+                # Inline fallback when no write thread is running (e.g. unit
+                # tests that construct the connector without calling
+                # register_kv_caches).
+                self._service_write_requests()
         else:
             self._start_gated_recvs()
             self._issue_ready_reads()
