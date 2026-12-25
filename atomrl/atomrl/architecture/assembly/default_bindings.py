@@ -27,6 +27,7 @@ def register_default_bindings() -> None:
     this module, so importing trainers/engines at module top creates a circular
     import. Importing them lazily here breaks that cycle.
     """
+    from atomrl.architecture.abc.weight_sync import register_builtin_backends
     from atomrl.engine.inference.atom_engine import AtomEngine
     from atomrl.engine.training.fsdp_backend import FSDP2Backend
     from atomrl.trainer.async_trainer import AsyncRLTrainer
@@ -50,6 +51,7 @@ def register_default_bindings() -> None:
     _ensure(training_backend_registry, "fsdp", FSDP2Backend)
     _ensure(training_backend_registry, "fsdp2", FSDP2Backend)
     _ensure(inference_backend_registry, "atom", AtomEngine)
+    register_builtin_backends()
 
     _ensure(trainer_registry, "trainer.rl", RLTrainer)
     _ensure(trainer_registry, "trainer.async", AsyncRLTrainer)

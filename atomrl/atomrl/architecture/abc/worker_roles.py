@@ -6,23 +6,225 @@
 
 from __future__ import annotations
 
+import inspect
 from abc import ABC, abstractmethod
+from typing import Any
 
 from atomrl.core.protocol import DataProto
 
+ACTOR_CONTRACT_VERSION = 1
+
+# The trainer contract: every call RLTrainer's Ray controller makes on an actor,
+# with the arguments it passes (positional, keyword), so that a conformance test
+# can bind them to an actor class's signatures. A class that implements another
+# framework's actor does not inherit from ActorWorkerABC; it declares
+# ``capabilities`` and passes ``actor_contract_gaps``. Every batch holds CPU
+# tensors, which the actor places on its own devices.
+_BATCH = object()  # a DataProto
+ACTOR_CALLS: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = {
+    "init_model": ((), {"forward_only": False}),
+    "get_node_ip": ((), {}),
+    "find_free_port": ((), {}),
+    "setup_distributed": (
+        (),
+        {
+            "rank": 0,
+            "world_size": 1,
+            "master_addr": "127.0.0.1",
+            "master_port": 0,
+            "local_rank": 0,
+            "timeout_s": 600,
+        },
+    ),
+    "get_dp_rank": ((), {}),
+    "get_is_collect": ((), {}),
+    "get_colocation_info": ((), {}),
+    "get_mp_info": ((), {}),
+    # meta: algorithm, algo_config, temperature, calculate_entropy,
+    # batch_num_tokens, dp_size, global_batch_size, max_token_len_per_gpu.
+    "compute_log_probs": ((_BATCH,), {}),
+    "compute_ref_log_probs": ((_BATCH,), {}),
+    # Returns the metrics the driver reduces: sums with their counts
+    # (ppo_kl_sum and ppo_kl_tok, rollout_corr_kl_*, mismatch_*), and loss, lr
+    # and grad_norm.
+    "update_policy": ((_BATCH,), {}),
+    "reset_memory_stats": ((), {}),
+    "get_memory_stats": ((), {}),
+    "free_cached_memory": ((), {}),
+    # The weights as CPU tensors by name, for a rollout engine the driver holds
+    # itself (a transport other than ray_http). Every worker is called at once,
+    # and the driver keeps the first one's.
+    "get_state_dict": ((), {}),
+    "save_checkpoint": (("<step dir>/actor",), {"global_step": 1}),
+    "load_checkpoint": (("<step dir>/actor",), {}),
+    "prune_checkpoints": (("<checkpoint root>", 1), {}),
+    # Insight.
+    "get_process_info": ((None, None), {}),
+    "wall_time_ns": ((), {}),
+}
+# The calls a capability brings in.
+CAPABILITY_CALLS: dict[str, dict[str, tuple[tuple[Any, ...], dict[str, Any]]]] = {
+    "ref_in_actor": {"snapshot_reference_weights": ((), {})},
+    "weight_sync:ipc": {
+        "update_weights_ipc_send": (
+            (),
+            {
+                "bucket_size_mb": 512,
+                "use_shm": False,
+                "version": 1,
+                "fp8_quantize": False,
+            },
+        ),
+    },
+    "weight_sync:shared_folder": {
+        "export_state_dict_safetensors": ((), {"sync_dir": "<dir>"}),
+    },
+    "weight_sync:rdma": {
+        "get_rdma_rendezvous": (("<interface>",), {}),
+        "rdma_preflight": (("<interface>", "<hca>"), {}),
+        "init_rdma_weight_group": (("127.0.0.1", 0, 2, "<group>", 600), {}),
+        "send_weights_rdma": (
+            (),
+            {
+                "version": 1,
+                "bucket_size_mb": 1024,
+                "fp8_quantize": False,
+                "integrity_check": False,
+            },
+        ),
+        "destroy_rdma_weight_group": ((), {}),
+    },
+    # The sender half of a generic weight-sync backend (abc/weight_sync.py).
+    "weight_sync:generic": {
+        "weight_sync_setup": (("<backend>", [{"ranks": 1}], {}), {}),
+        "weight_sync_connect": ((), {}),
+        "weight_sync_prepare": ((1,), {}),
+        "weight_sync_send": ((1,), {}),
+        "weight_sync_close": ((), {}),
+    },
+}
+# What the built-in torch actor serves. It declares no capabilities; the trainer
+# checks its options from the training backend.
+BUILTIN_ACTOR_CAPABILITIES = frozenset(
+    {"ref_in_actor", "weight_sync:ipc", "weight_sync:shared_folder", "weight_sync:rdma"}
+)
+
+
+def actor_capabilities(cls: type) -> frozenset[str]:
+    declared = getattr(cls, "capabilities", None)
+    return BUILTIN_ACTOR_CAPABILITIES if declared is None else frozenset(declared)
+
+
+def actor_calls(cls: type) -> dict[str, tuple[tuple[Any, ...], dict[str, Any]]]:
+    """Every call the controller may make on an actor of class ``cls``: the
+    common ones and those its capabilities bring in."""
+    calls = dict(ACTOR_CALLS)
+    for capability in sorted(actor_capabilities(cls)):
+        calls.update(CAPABILITY_CALLS.get(capability, {}))
+    return calls
+
+
+def actor_contract_gaps(cls: type) -> list[str]:
+    """What ``cls`` lacks of the trainer contract: each call it does not
+    implement, or whose signature does not take the arguments the controller
+    passes. Empty for a conforming actor class."""
+    gaps = []
+    for name, (args, kwargs) in actor_calls(cls).items():
+        method = getattr(cls, name, None)
+        if not callable(method):
+            gaps.append(f"{name}: missing")
+            continue
+        try:
+            signature = inspect.signature(method)
+        except (TypeError, ValueError):
+            continue
+        try:
+            signature.bind(None, *args, **kwargs)
+        except TypeError as exc:
+            gaps.append(
+                f"{name}{signature}: the controller passes {args} {kwargs}: {exc}"
+            )
+    return gaps
+
 
 class ActorWorkerABC(ABC):
+    """The trainer contract's common calls, for an actor class that inherits.
+
+    ``ACTOR_CALLS`` lists them with the arguments the controller passes, and
+    ``CAPABILITY_CALLS`` the calls each capability adds.
+    """
+
+    capabilities: frozenset[str] = frozenset()
+
     @abstractmethod
-    def init_model(self) -> None: ...
+    def init_model(self, forward_only: bool = False) -> None: ...
+
+    @abstractmethod
+    def get_node_ip(self) -> str: ...
+
+    @abstractmethod
+    def find_free_port(self) -> int: ...
+
+    @abstractmethod
+    def setup_distributed(
+        self,
+        rank: int,
+        world_size: int,
+        master_addr: str,
+        master_port: int,
+        local_rank: int = 0,
+        timeout_s: int = 7200,
+    ) -> bool: ...
+
+    @abstractmethod
+    def get_dp_rank(self) -> int: ...
+
+    @abstractmethod
+    def get_is_collect(self) -> bool: ...
+
+    @abstractmethod
+    def get_colocation_info(self) -> dict[str, Any]: ...
+
+    @abstractmethod
+    def get_mp_info(self) -> dict[str, Any]: ...
 
     @abstractmethod
     def compute_log_probs(self, batch: DataProto) -> DataProto: ...
 
     @abstractmethod
-    def train_step(self, batch: DataProto) -> dict[str, float]: ...
+    def compute_ref_log_probs(self, batch: DataProto) -> DataProto: ...
 
     @abstractmethod
-    def get_state_dict(self) -> dict: ...
+    def update_policy(self, batch: DataProto) -> dict[str, float]: ...
+
+    @abstractmethod
+    def reset_memory_stats(self) -> bool: ...
+
+    @abstractmethod
+    def get_memory_stats(self) -> dict[str, float]: ...
+
+    @abstractmethod
+    def free_cached_memory(self) -> dict[str, float]: ...
+
+    @abstractmethod
+    def get_state_dict(self) -> dict[str, Any]: ...
+
+    @abstractmethod
+    def save_checkpoint(self, local_path: str, global_step: int = 0) -> None: ...
+
+    @abstractmethod
+    def load_checkpoint(self, local_path: str) -> int: ...
+
+    @abstractmethod
+    def prune_checkpoints(self, root: str, max_to_keep: int) -> list[str]: ...
+
+    @abstractmethod
+    def get_process_info(
+        self, attempt_dir: str | None = None, attempt_token: str | None = None
+    ) -> dict[str, Any]: ...
+
+    @abstractmethod
+    def wall_time_ns(self) -> int: ...
 
 
 class CriticWorkerABC(ABC):

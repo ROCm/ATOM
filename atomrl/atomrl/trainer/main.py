@@ -122,9 +122,7 @@ def main() -> None:
 
     algo_name = config.algorithm.name.lower()
     if config.assembly.use_new_assembler:
-        assembler = RuntimeAssembler(config)
-        graph = assembler.build_graph()
-        trainer = graph["trainer_cls"](config)
+        trainer = RuntimeAssembler(config).build_trainer()
     else:
         from atomrl.trainer.async_trainer import AsyncRLTrainer
         from atomrl.trainer.rl_trainer import RLTrainer

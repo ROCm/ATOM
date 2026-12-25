@@ -35,6 +35,9 @@ _PHASE_KEYS = {
     "timing/weight_sync_rdma_recv_verify_s": "verify",
     # Shared folder
     "timing/weight_sync_export_s": "transfer",
+    # A generic backend (architecture/abc/weight_sync.py); its send is the
+    # transfer, as IPC's is, and its receive overlaps the send, so stays raw.
+    "timing/weight_sync_prepare_s": "pack",
 }
 _FIELD_KEYS = {
     "weight_sync/bytes": "bytes",
@@ -46,11 +49,11 @@ _WEIGHT_SYNC_PREFIXES = ("timing/weight_sync", "weight_sync/", "mem/weight_sync"
 
 
 def weight_sync_backend(metrics: Mapping[str, Any]) -> str:
-    """Which path produced a sync's metrics."""
-    if metrics.get("weight_sync/backend_rdma"):
-        return BACKEND_RDMA
-    if metrics.get("weight_sync/backend_shared_folder"):
-        return BACKEND_SHARED_FOLDER
+    """Which path produced a sync's metrics: the backend its
+    ``weight_sync/backend_<name>`` flag names, else IPC by its keys."""
+    for key, value in metrics.items():
+        if key.startswith("weight_sync/backend_") and value:
+            return key.removeprefix("weight_sync/backend_")
     if (
         "timing/weight_sync_gather_s" in metrics
         or "timing/weight_sync_send_s" in metrics
