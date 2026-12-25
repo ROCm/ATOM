@@ -44,7 +44,7 @@ from atom.spec_decode.draft_q_staging import race_takes_block
 from atom.utils import envs
 
 if TYPE_CHECKING:
-    from atom.model_ops.spec_sampling.draft.dspark_markov_sample import MarkovWork
+    from atom.model_ops.spec_sampling.draft.markov_sample_launch import MarkovWork
     from atom.model_ops.spec_sampling.sparse_q_store import SparseQStore
     from atom.quant_spec import LayerQuantConfig
 
@@ -76,8 +76,8 @@ class DraftSampling:
     #: [1] int32, the Philox key. Must hold the same value on every TP rank.
     seed: torch.Tensor
     #: The sampled op's work buffers, allocated once for the max batch
-    #: (`dspark_markov_sample_work`) and for the op the block calls: a TP
-    #: group's where it samples a vocab shard
+    #: (`markov_sample_launch.dspark_markov_sample_work`) and for the op the
+    #: block calls: a TP group's where it samples a vocab shard
     #: (`DSparkDraftModel.lossless_sample_shard`), this rank's own where it
     #: samples the whole vocab. So the draft step allocates nothing and the
     #: profiling run sees them.
@@ -629,6 +629,10 @@ class DSparkDraftModel(nn.Module):
     """What a DSpark draft model must provide to ``DSparkProposer``."""
 
     supports_block_graph = True
+    # Whether `write_context_kv` is a fixed-shape, side-effect-only pass whose
+    # addresses stay stable across decode steps, so the proposer may record it
+    # per request bucket and replay it after the target graph.
+    supports_context_kv_graph = False
     # Whether the block attends through MLA decode, whose persistent metadata
     # the proposer plans. A draft that attends its block another way (MiniMax-
     # M3.1's per-row MHA decode) builds what it reads itself: in

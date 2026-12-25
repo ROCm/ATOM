@@ -332,7 +332,7 @@ def test_a_template_that_takes_one_system_message_is_not_blamed_on_a_mid_one(
     rendered, monkeypatch
 ):
     # Nothing follows the user turn, so folding could not help: the original
-    # error stands rather than the 400 Claude Code would resend on.
+    # error stands (a 400) rather than the one Claude Code would resend on.
     monkeypatch.setattr(api_server, "mid_system_supported", True)
     monkeypatch.setattr(
         api_server,
@@ -343,8 +343,8 @@ def test_a_template_that_takes_one_system_message_is_not_blamed_on_a_mid_one(
         AnthropicMessage(role="system", content="lead"),
         AnthropicMessage(role="user", content="a"),
     )
-    assert reply.status_code == 500
-    assert "Unexpected role" not in _error(reply)
+    assert reply.status_code == 400
+    assert _error(reply) == "System message must be at the beginning."
 
 
 def test_only_system_messages_are_not_blamed_on_a_mid_one(rendered, monkeypatch):
@@ -357,5 +357,5 @@ def test_only_system_messages_are_not_blamed_on_a_mid_one(rendered, monkeypatch)
         _recording(rendered, lambda roles: bool(roles)),
     )
     reply = _messages(AnthropicMessage(role="system", content="x"))
-    assert reply.status_code == 500
-    assert "Unexpected role" not in _error(reply)
+    assert reply.status_code == 400
+    assert _error(reply) == "System message must be at the beginning."

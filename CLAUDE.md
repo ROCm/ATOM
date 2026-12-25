@@ -24,10 +24,11 @@ is for -- the CPU suite on one without the GPU stack, the compile-only suite
 with the stack and no GPU visible, the GPU suite with a GPU and the stack --
 none skips a test for a missing GPU or GPU stack: a GPU test in the CPU suite
 fails there, `tests/compile_only/conftest.py` fails its suite where the stack
-is missing or a GPU is visible, and `tests/gpu/conftest.py` fails the GPU
-suite on a host without a GPU or the stack. (A CPU-suite test run on a host
-with AITER is in none of these: there `aiter_stub.atom_without_aiter` skips
-rather than mix the real AITER with its stand-ins.) A test that needs several
+is missing and, on any host, a test of it that initializes CUDA, and
+`tests/gpu/conftest.py` fails the GPU suite on a host without a GPU or the
+stack. (A CPU-suite test run on a host with AITER is in none of these: there
+`aiter_stub.atom_without_aiter` skips rather than mix the real AITER with its
+stand-ins.) A test that needs several
 GPUs in one process is marked `multi_gpu(n)`.
 
 ## Running
@@ -69,10 +70,13 @@ Key entry points:
   forward's hidden states (a decode graph records the forward alone); the head
   runs after it, eagerly, on the forward's stream (`ModelRunner.run_lm_head` ->
   `LmHeadOutput`, handed to `postprocess`): a verify head's token ids where they
-  stand for the step, else `ModelRunner.compute_logits` (a lossless drafter's
-  sampled step, `RejectionSampler.verifies_by_ratio`, the one answer
-  `RejectionSampler.verify` dispatches on, and a masked rollout vocabulary
-  take the logits). The verify head
+  stand for the step, on a lossless drafter's sampled step
+  (`RejectionSampler.verifies_by_ratio`, the one answer
+  `RejectionSampler.verify` dispatches on) its verify by the probability ratio
+  where `VerifyHead.verify_step` can use the V4.1 mono head on the
+  scheduled requests' verify tokens, else `ModelRunner.compute_logits` (such
+  a step the head does not verify, and a masked rollout vocabulary take the
+  logits). The verify head
   (`atom/model_ops/verify_head.py` `VerifyHead`, bound by
   `ModelRunner._bind_verify_head`: the model's own `verify_head`, else for a
   drafted model whose `ParallelLMHead.logits_are_head` the shared mono LM head
@@ -140,17 +144,20 @@ Key entry points:
   gated on every rank on the step's first `prepare`, then a read-only
   `StepLaunchers` the forward looks each key up in; `kernels(step)` raising
   anything but `MonoUnsupported` raises on every rank; a step taken instead
-  from an `aot_preload.AotPreloader` where one holds its keys: built from the
-  model's install by CPU child processes into aiter's FlyDSL AOT cache and
-  gated there, the model supplying its `AotKernels` -- cache name, sources,
-  entry key, builder, ABI, as V4.1's `indexer_aot`), the routing wrapper's
+  from an `aot_preload.AotPreloader` where one holds its keys. CPU child
+  processes populate aiter's FlyDSL AOT cache from an `AotKernels` description
+  of sources, entry key, builder and ABI. The V4.1 indexer starts
+  its preloader at install. The LM head starts its preloader with an `AotFamily`
+  selecting picks or ratio by key at bind (`MonoLmHead.prepare`) and gates
+  the results on every TP rank. The runtime also provides the routing wrapper's
   lazy runner (`route`), debug wait reports, kernel argument tables, compile-only
   builds and their traced hand-offs (`compile.trace` / `compile.check_traced`),
-  the refusals every model shares (`deployment`), a built kernel's code
-  objects (`code_objects`, the one runtime module that reads them through
-  FlyDSL: the ELF objects of a launcher's last compile, read for their
-  metadata -- names, resources, scratch -- and the gate's verdict on them;
-  `COMPILED_CODE`, the `CompiledCode` every runner hands its `StepKernels`;
+  deployment checks (`deployment`), including fallback for resident kernels
+  under a CU mask (`cu_mask_variables`) or CU-limited RapidServe streams,
+  and compiled kernels (`code_objects` is the only runtime module that
+  reads ELF objects through FlyDSL, using the last compile for names,
+  resources, scratch and the build gate's verdict;
+  each runner gives its `StepKernels` the `CompiledCode` in `COMPILED_CODE`;
   a launch's residency, `compute_units` / `launcher_ctas_per_cu` (HIP's
   occupancy of the compiled launch, `compiled_ctas_per_cu`: the device's own
   allocation rules, no model of them; needs the GPU);
@@ -167,18 +174,22 @@ Key entry points:
   launches with a handful of VGPRs -- `step_begin`, the DSA indexer's
   `local_step`, the NUMA probe -- are not gated, nothing in them can spill; a
   build key's verdict `code_objects.gate_refusal(key)`, taken by
-  `StepKernels`, which also gates the mono LM head as a drafted model's
-  verify head and V4.1's launches beside the layers; the prebuilt gfx1250
-  step objects are held to the same rule when they load: a kernel refused on any
-  rank sends its whole step to the original path, nothing rebuilt or left
-  out; `code_objects.compile_gated` in GLM-5.2's op), check-mode
-  comparison (`compare`), the dual-copy scratch's calibration (`numa`: which
-  copy, one per I/O die, each XCD reads; hi's `dual` runs it on its own
-  probe); `plan/`: the execution model and task placement, build
-  keys, a TP rank's share of the widths (`shard`: a model's `Dims` and its TP
-  refusal), mailbox region layout (`layout`), int / traced arithmetic (`arith`)
-  and the hand-off contract a trace is held to (`check.check`); `device/`: the tagged
-  mailbox and its `publish`, the TP group's peer bases and all-reduce sum
+  `StepKernels`, which also gates V4.1's launches beside the layers; the
+  prebuilt gfx1250 step objects are held to the same rule when they load: a
+  kernel refused on any rank sends its whole step to the original path, nothing
+  rebuilt or left out; the mono LM head gates its own builds a width at a
+  time, every width at its bind (`MonoLmHead.prepare`, from its
+  `AotPreloader`, `lm_head/aot.py`): a width refused on any rank takes the
+  original head alone; `code_objects.compile_gated` in GLM-5.2, standalone Race
+  and survivors warmup), check-mode comparison (`compare`), the dual-copy
+  scratch's calibration (`numa` selects the copy each XCD reads, one per I/O
+  die; hi's `dual` uses its own probe);
+  `plan/`: execution and task placement, build keys, each TP rank's share
+  of the widths (`shard`, a model's `Dims` and its TP refusal), mailbox
+  layout (`layout`), int / traced arithmetic (`arith`) and hand-off checks
+  on a trace (`check.check`);
+  `device/`: reader scopes and data transfers (`hand_off`), tagged
+  mailboxes and `publish`, the TP group's peer bases and all-reduce sum
   (`ranks`), FP8 / MX codes, FP4 tile loads and the scaled MFMA (`mx`), a CTA's
   dual copy (`numa`), the producer / consumer FP8 GEMV of one CTA: weight rows
   against every token tile over the whole K, no cross-wave reduce, the token
@@ -196,7 +207,9 @@ Key entry points:
   the lossless sampling kernels'), a stage's
   kernel arguments read at its start off the kernarg segment, by the stage's own
   table, none held from the kernel's entry for it (`kernargs`: `arg_fields`,
-  `stage_args`, `read_stage_args`; the offsets `runtime.abi.kernarg_fields`; V4.1's layer kernel's
+  `stage_args`, `read_stage_args`, a context's `arg_views` the arguments made
+  of a buffer argument where the stage reads it, the mono LM head's ratio
+  build's regions; the offsets `runtime.abi.kernarg_fields`; V4.1's layer kernel's
   `*_ARGS` tables) and wave / math primitives), a model's
   kernels in `atom/models/<model>/mono/kernels/` and every build key a
   deployment runs in its `build_plan.py` (MiniMax-M3, `M3Plan`; DeepSeek-V4.1 and
@@ -210,9 +223,11 @@ Key entry points:
   the runner's once at install, `runner.target_plan` / `draft_runner.draft_plan`,
   the routing wrapper's row bound its `max_rows`; a step's every build
   `StepPlan.kernels`, the launches beside the layers among them from the
-  config and the deployment (`lm_head_keys` at the verify widths of
-  `Deploy.num_speculative_tokens`, `engram_eps`, `draft_ctx_eps`,
-  `draft_head_keys`), a runner keeping each only where every rank binds it
+  config and the deployment (`engram_eps`, `draft_ctx_eps`,
+  `draft_head_keys`; the LM head's `lm_head_keys` at the verify widths of
+  `Deploy.num_speculative_tokens`, with `Deploy.ratio_spec` its ratio builds
+  `lm_head_ratio_keys`, planned there but built and gated by the head
+  itself), a runner keeping each only where every rank binds it
   to the loaded modules alike; the draft's last stage collapses out only
   where its draft head build lands it, `StepPlan.collapse_out`; the forward
   launches each by its key method); K1 and
@@ -236,15 +251,45 @@ Key entry points:
   from the bound layers' method, `weights.experts_on_mega`); and the launches beside the layers, each
   falling back to the original path where not built (`compress_launch`,
   `engram_launch`, `head_launch`, `draft_ctx_launch`; `head_launch` binds the
-  shared mono LM head over V4.1's norm and head). The shared mono LM head
+  shared mono LM head over V4.1's norm and head). The shared dot streams
+  weights by default. V4.1 opts into reuse on its target and draft builds
+  (`reuse_weight`). On gfx950 a bf16 shard that fits in the 256 MiB MALL
+  then uses default loads (`dot.weight_cache_modifier`, `target.MALL_BYTES`).
+  The shared mono LM head
   (`atom/mono/lm_head/`): a vocab-parallel bf16 head's picks in one launch
   (`kernel`: an optional final RMSNorm, the shard's dot (`dot`), each row's
   greedy id or temperature sample over every TP rank (`argmax`), a top-p row's
   sample within its top-p (`top_p`: `top_p_candidates`, else `top_p_scan`)), its hand-offs
   tagged with the verify launch count so nothing zeroes its own peer buffer
-  between launches; `head` binds it as V4.1's head and, for any drafted model
-  whose head is a `ParallelLMHead` (`ModelRunner._bind_verify_head`,
-  `bind_verify_head`), in front of ATOM's Triton picks. Kimi-K3 runs K1 (the attention seam through
+  between launches. V4.1 can fuse the projection and ratio verification of a
+  sampled step when draft ids agree across TP ranks (`ratio_launch` binds the verify arguments and
+  checks the ABI, `ratio_plan` gives each filter variant a `RatioVerifyBuild`
+  with the sampler's conditional rates under forced acceptance,
+  `filter_variant_builds`; which CTAs run its stages, `cta_plan`;
+  the flags past the head's regions, the logits and statistics in its peer
+  buffer's plain part, the head's own scratch; `ratio` the launch's stages;
+  a token's stored q's logits handed over the ranks by hosts on CTAs the
+  tile statistics do not run on, `ratio_q_logits`), each rank over its own
+  vocab shard, the ids alike on every rank (`MonoLmHead.launch_ratio`; V4.1's planned as
+  `StepPlan.lm_head_ratio_keys`). The model config and bound weights use the same
+  `lm_head.plan.VerifyHeadPlan` to enumerate widths. Each width admits picks
+  independently of the full set of ratio variants. The head's picks
+  and ratio builds at every width are built in the background by CPU child
+  processes (`aot`: the head's `AotFamily`) and gated on every rank at its
+  bind (`MonoLmHead.prepare`). Each width admitted for either mode gets its
+  verifier at bind. V4.1 checks the scheduled width against the head even
+  when the layers ran at a padded graph width. The V4.1 ratio head plans
+  through `build_plan.ratio_schedule` independently of the layer and picks
+  limits. A step with staged race rows passes `VerifyStep.race`
+  to either verify. The drafter reports whether it armed Race in
+  `RatioVerifySpec.race_armed`. The head plan resolves `RatioVerifyBuild.race`
+  once for all widths and filters. The kernel name records `race_chain`
+  for ordinary verification, `race_anchor` for a dense verdict completed by
+  `RaceVerify.fixup`, or `race_fused` for `ratio_race.dense_verdict` inside
+  the head after the slot renorms.
+  The generic
+  `bind_verify_head` binds only picks for a drafted model
+  with a `ParallelLMHead`, in front of ATOM's Triton picks. Kimi-K3 runs K1 (the attention seam through
   the KDA recurrence) and K2 (`o_proj` + the latent MoE) on its KDA layers, on
   a plain decode or a uniform speculative verify of at most 64 rows (16-row
   token groups past 16), with or without ReplaySSM. The MLA layers keep

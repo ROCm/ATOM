@@ -22,7 +22,8 @@ picks the mapping used for every tensor after it.
 
 import logging
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any
+from dataclasses import dataclass, field
+from typing import Any, Literal
 
 import torch
 from torch import nn
@@ -37,6 +38,34 @@ _PLAIN_FLOAT_DTYPES = frozenset({torch.float32, torch.bfloat16, torch.float16})
 LOAD_NAMES_ATTR = "_atom_load_names"
 
 logger = logging.getLogger("atom")
+
+
+@dataclass(frozen=True)
+class Write:
+    """One parameter a checkpoint tensor is written into, and of which kind:
+    through its loader with a packed shard id ("packed"), per expert and
+    shard, staged where batching allows ("expert"), into one slot of a merged
+    expert parameter ("merged"), or as it is ("generic")."""
+
+    param_name: str
+    param: nn.Parameter = field(compare=False, repr=False)
+    kind: Literal["packed", "expert", "merged", "generic"] = "generic"
+    # "packed" and "expert" writes only.
+    shard_id: int | str | tuple[int, ...] | None = None
+    # "expert" and "merged" writes only.
+    expert_id: int | None = None
+
+
+@dataclass(frozen=True)
+class Route:
+    """Where `WeightDispatcher.dispatch` sends one checkpoint tensor."""
+
+    writes: tuple[Write, ...] = ()
+    # Rewritten names that match no parameter (`dropped_ckpt_keys`).
+    dropped: tuple[str, ...] = ()
+    # Fused-expert `(parameter, shard_id)` entries, offered to the model's
+    # loader first; `writes` and `dropped` apply only if it takes none.
+    fused_candidates: tuple[tuple[str, str], ...] = ()
 
 
 class WeightDispatcher:
@@ -106,19 +135,57 @@ class WeightDispatcher:
         self._param_names: dict[int, str] | None = None
 
     def dispatch(self, orig_ckpt_name: str, name: str, tensor: torch.Tensor) -> None:
-        if not self._dispatch_packed(orig_ckpt_name, name, tensor):
-            self._dispatch_expert(orig_ckpt_name, name, tensor)
+        """Write the checkpoint tensor *orig_ckpt_name*, rewritten to *name*,
+        where its route sends it: a stacked fused-expert tensor to the model's
+        fused-expert loader first, anything else into the parameters the route
+        names."""
+        route = self._route(name)
+        for param_name, shard_id in route.fused_candidates:
+            if self._write_fused(name, param_name, shard_id, tensor):
+                return
+        self.dropped_ckpt_keys.extend((orig_ckpt_name, n) for n in route.dropped)
+        for write in route.writes:
+            self._write(orig_ckpt_name, write, tensor)
+
+    def route(self, name: str) -> Route:
+        """Where `dispatch` sends the checkpoint tensor whose rewritten name is
+        *name*, without writing it. Only for a dispatcher with no fused-expert
+        loader, as a checkpoint-format sync builds its own: whether such a
+        loader takes a stacked tensor only running it tells."""
+        if self.load_fused_expert_weights_fn is not None:
+            raise RuntimeError(
+                "A dispatcher with a fused-expert loader cannot say where a "
+                "tensor goes without writing it: only the loader tells whether "
+                "it takes a stacked one."
+            )
+        return self._route(name)
+
+    def _route(self, name: str) -> Route:
+        """The one routing decision, ordered: packed rules, then the fused,
+        per-expert, merged and generic paths."""
+        packed = self._route_packed(name)
+        if packed is not None:
+            return packed
+        if not self.has_expert_mapping:
+            return self._route_generic(name)
+        fused_candidates = self._fused_candidates(name)
+        matched, rest = self._route_per_expert(name)
+        if not matched:
+            rest = self._route_merged_or_generic(name)
+        return Route(
+            writes=rest.writes,
+            dropped=rest.dropped,
+            fused_candidates=fused_candidates,
+        )
 
     # ── packed modules ────────────────────────────────────────────────────
 
-    def _dispatch_packed(
-        self, orig_ckpt_name: str, name: str, tensor: torch.Tensor
-    ) -> bool:
-        """True when a packed rule claimed this tensor, handled or abandoned.
+    def _route_packed(self, name: str) -> Route | None:
+        """The writes of the packed rule that claims this tensor, or None.
 
-        Abandoned counts as claimed: a rule that matched but whose target
-        parameter is missing stops the search rather than falling through to
-        the expert paths, which is what the original `break` did.
+        A rule that matched but whose target parameter is missing still claims
+        it, with nothing to write: the search stops there rather than falling
+        through to the expert paths, which is what the original `break` did.
         """
         for k in self.packed_modules_mapping:
             # We handle the experts below in expert_params_mapping
@@ -131,6 +198,7 @@ class WeightDispatcher:
             if k not in name:
                 continue
             packed_value = self.packed_modules_mapping[k]
+            writes, dropped = [], []
             # Handle both tuple (fuse parameter) and list (shard parameter)
             if isinstance(packed_value, list):
                 # Checkpoint has fused weight, split into separate params
@@ -138,39 +206,51 @@ class WeightDispatcher:
                     param_name = name.replace(k, target_name)
                     if "output_scale" in param_name:
                         continue
-                    param = self._parameter(orig_ckpt_name, param_name, tensor)
+                    param = self._find_parameter(param_name)
                     if param is None:
-                        continue
-                    self.submit(param.weight_loader, param, tensor, shard_idx)
-                    self._record(param_name)
+                        dropped.append(param_name)
+                    else:
+                        writes.append(
+                            Write(param_name, param, "packed", shard_id=shard_idx)
+                        )
             else:
                 # Checkpoint has separate weights, load into fused param
                 v, shard_id = packed_value
                 param_name = name.replace(k, v)
                 # FIXME output_scale has a value, so accuracy is incorrect. this should be loaded and used in llfp4.
                 if "output_scale" not in param_name:
-                    param = self._parameter(orig_ckpt_name, param_name, tensor)
+                    param = self._find_parameter(param_name)
                     if param is None:
-                        return True
-                    self.submit(param.weight_loader, param, tensor, shard_id)
-                    self._record(param_name)
-            return True
-        return False
+                        dropped.append(param_name)
+                    else:
+                        writes.append(
+                            Write(param_name, param, "packed", shard_id=shard_id)
+                        )
+            return Route(writes=tuple(writes), dropped=tuple(dropped))
+        return None
 
     # ── expert paths ──────────────────────────────────────────────────────
 
-    def _dispatch_expert(
-        self, orig_ckpt_name: str, name: str, tensor: torch.Tensor
-    ) -> None:
+    def _fused_candidates(self, name: str) -> tuple[tuple[str, str], ...]:
+        """All routed experts of a layer arriving as one stacked tensor: the
+        `(parameter, shard_id)` entries the model's loader is offered, in order."""
         self._detect_fused_expert_format(name)
-        if not self.has_expert_mapping:
-            self._dispatch_generic(orig_ckpt_name, name, tensor)
-            return
-        if self._dispatch_fused_expert(name, tensor):
-            return
-        matched, name = self._dispatch_per_expert(name, tensor)
-        if not matched:
-            self._dispatch_merged_or_generic(orig_ckpt_name, name, tensor)
+        mapping = self._fused_expert_params_mapping
+        if not (
+            self._is_fused_expert
+            and self.load_fused_expert_weights_fn is not None
+            and mapping
+        ):
+            return ()
+        candidates = []
+        for mapping_entry in mapping:
+            param_name, weight_name, shard_id = mapping_entry[:3]
+            if weight_name not in name:
+                continue
+            name_mapped = name.replace(weight_name, param_name)
+            if name_mapped in self.params_dict:
+                candidates.append((name_mapped, shard_id))
+        return tuple(candidates)
 
     def _detect_fused_expert_format(self, name: str) -> None:
         if self.detect_fused_expert_fn is None or self._is_fused_expert:
@@ -179,66 +259,84 @@ class WeightDispatcher:
         if self._is_fused_expert and self.get_fused_expert_mapping_fn is not None:
             self._fused_expert_params_mapping = self.get_fused_expert_mapping_fn()
 
-    def _dispatch_fused_expert(self, name: str, tensor: torch.Tensor) -> bool:
-        """All routed experts of a layer arriving as one stacked tensor."""
-        if not (
-            self._is_fused_expert
-            and self.load_fused_expert_weights_fn is not None
-            and self._fused_expert_params_mapping
+    def _write_fused(
+        self, name: str, name_mapped: str, shard_id: str, tensor: torch.Tensor
+    ) -> bool:
+        """Offer the stacked tensor *name* (rewritten) to the model's loader;
+        True if it wrote it."""
+        # Writes the routed experts straight into the fused parameter, so
+        # the staging pool must not also own it -- see ExpertStagingPool's
+        # ownership rule.
+        self.staging_pool.decline(self.params_dict[name_mapped])
+        if self.on_fused_param is not None:
+            self.on_fused_param(self.params_dict[name_mapped])
+
+        # Generic call - model provides implementation details
+        num_experts = getattr(self.hf_config, "n_routed_experts", 0) or getattr(
+            self.hf_config, "num_experts", 0
+        )
+        if self.load_fused_expert_weights_fn(
+            name,  # Checkpoint name, as rewritten
+            name_mapped,  # Mapped parameter name
+            self.params_dict,
+            tensor,
+            shard_id,
+            num_experts,
         ):
-            return False
-        for mapping_entry in self._fused_expert_params_mapping:
-            param_name, weight_name, shard_id = mapping_entry[:3]
-            if weight_name not in name:
-                continue
-            name_mapped = name.replace(weight_name, param_name)
-            if name_mapped not in self.params_dict:
-                continue
-
-            # Writes the routed experts straight into the fused parameter, so
-            # the staging pool must not also own it -- see ExpertStagingPool's
-            # ownership rule.
-            self.staging_pool.decline(self.params_dict[name_mapped])
-            if self.on_fused_param is not None:
-                self.on_fused_param(self.params_dict[name_mapped])
-
-            # Generic call - model provides implementation details
-            num_experts = getattr(self.hf_config, "n_routed_experts", 0) or getattr(
-                self.hf_config, "num_experts", 0
-            )
-            if self.load_fused_expert_weights_fn(
-                name,  # Original checkpoint name
-                name_mapped,  # Mapped parameter name
-                self.params_dict,
-                tensor,
-                shard_id,
-                num_experts,
-            ):
-                self._record(name_mapped)
-                return True
+            self._record(name_mapped)
+            return True
         return False
 
-    def _dispatch_per_expert(self, name: str, tensor: torch.Tensor) -> tuple[bool, str]:
-        """One tensor per (expert, shard); the batched staging path.
-
-        Returns the rewritten name alongside the verdict: the expert prefix is
-        substituted in place, and the merged/generic fallbacks below work on
-        the substituted name.
-        """
+    def _route_per_expert(self, name: str) -> tuple[bool, Route]:
+        """One tensor per (expert, shard); the batched staging path. False
+        with no route when no expert prefix matches."""
         for wm_name in self.expert_weight_prefixes:
             if wm_name not in name:
                 continue
             pm_name, expert_id, shard_id = self.expert_index[wm_name]
             name = name.replace(wm_name, pm_name)
             if name.endswith((".bias", "_bias")) and name not in self.params_dict:
-                return True, name
+                return True, Route()
             if "mtp" in name and not self.spec_decode:
-                return True, name
+                return True, Route()
             param = self.params_dict.get(name)
             if param is None:
                 # Parameter absent from model (e.g. weight scales for an
                 # unquantized drafter MTP block); skip silently.
-                return True, name
+                return True, Route()
+            return True, Route(
+                writes=(
+                    Write(
+                        name, param, "expert", shard_id=shard_id, expert_id=expert_id
+                    ),
+                )
+            )
+        return False, Route()
+
+    def _route_merged_or_generic(self, name: str) -> Route:
+        if "mtp" in name and not self.spec_decode:
+            return Route()
+        if merged_target := extract_expert_target_and_id(name):
+            fused_name, expert_id = merged_target
+            param = self._find_parameter(fused_name)
+            if param is None:
+                return Route(dropped=(fused_name,))
+            return Route(
+                writes=(Write(fused_name, param, "merged", expert_id=expert_id),)
+            )
+        return self._route_generic(name)
+
+    def _route_generic(self, name: str) -> Route:
+        param = self._find_parameter(name)
+        if param is None:
+            return Route(dropped=(name,))
+        return Route(writes=(Write(name, param),))
+
+    def _write(self, orig_ckpt_name: str, write: Write, tensor: torch.Tensor) -> None:
+        """Hand one routed write to its loader, through `submit`."""
+        name, param = write.param_name, write.param
+        if write.kind == "expert":
+            shard_id, expert_id = write.shard_id, write.expert_id
             batching_excluded = (
                 self.batching_excluded is not None and self.batching_excluded(param)
             )
@@ -254,56 +352,39 @@ class WeightDispatcher:
                 self.submit(
                     param.weight_loader, param, tensor, name, shard_id, expert_id
                 )
-            self._record(name)
-            return True, name
-        return False, name
-
-    def _dispatch_merged_or_generic(
-        self, orig_ckpt_name: str, name: str, tensor: torch.Tensor
-    ) -> None:
-        if "mtp" in name and not self.spec_decode:
-            return
-        if merged_target := extract_expert_target_and_id(name):
-            fused_name, expert_id = merged_target
-            param = self._parameter(orig_ckpt_name, fused_name, tensor)
-            if param is None:
-                return
-            # Merged loader writes expert slots directly; same ownership rule
-            # as the fused path above.
-            self.staging_pool.decline(param)
-            weight_loader = getattr(param, "weight_loader", self.default_weight_loader)
-            self.submit(
-                weight_loader,
-                param,
-                tensor,
-                "",  # use merged moe loader
-                "",
-                expert_id,
-            )
-            self._record(fused_name)
-            return
-        self._dispatch_generic(orig_ckpt_name, name, tensor)
-
-    def _dispatch_generic(
-        self, orig_ckpt_name: str, name: str, tensor: torch.Tensor
-    ) -> None:
-        param = self._parameter(orig_ckpt_name, name, tensor)
-        if param is None:
-            return
-        weight_loader = getattr(param, "weight_loader", self.default_weight_loader)
-        self.submit(weight_loader, param, tensor)
+        else:
+            self._prepare(orig_ckpt_name, name, param, tensor)
+            if write.kind == "packed":
+                self.submit(param.weight_loader, param, tensor, write.shard_id)
+            else:
+                weight_loader = getattr(
+                    param, "weight_loader", self.default_weight_loader
+                )
+                if write.kind == "merged":
+                    # Merged loader writes expert slots directly; same
+                    # ownership rule as the fused path above.
+                    self.staging_pool.decline(param)
+                    # "", "": use merged moe loader
+                    self.submit(weight_loader, param, tensor, "", "", write.expert_id)
+                else:
+                    self.submit(weight_loader, param, tensor)
         self._record(name)
 
     # ── helpers ───────────────────────────────────────────────────────────
 
-    def _parameter(
-        self, orig_ckpt_name: str, param_name: str, tensor: torch.Tensor
-    ) -> nn.Parameter | None:
+    def _find_parameter(self, param_name: str) -> nn.Parameter | None:
         try:
-            param = self.model.get_parameter(param_name)
+            return self.model.get_parameter(param_name)
         except AttributeError:
-            self.dropped_ckpt_keys.append((orig_ckpt_name, param_name))
             return None
+
+    def _prepare(
+        self,
+        orig_ckpt_name: str,
+        param_name: str,
+        param: nn.Parameter,
+        tensor: torch.Tensor,
+    ) -> None:
         self._note_precision_change(orig_ckpt_name, param, tensor)
         # Loaders are handed `(param, tensor)` and nothing else, so a failure
         # inside one can only report shapes, leaving the weight to be identified
@@ -311,7 +392,6 @@ class WeightDispatcher:
         # parameter is dispatched by a single task, so this is safe to write
         # here and read from the worker.
         setattr(param, LOAD_NAMES_ATTR, (param_name, orig_ckpt_name))
-        return param
 
     def _note_precision_change(
         self, orig_ckpt_name: str, param: nn.Parameter, tensor: torch.Tensor
