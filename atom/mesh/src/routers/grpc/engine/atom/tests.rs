@@ -679,7 +679,7 @@ async fn a_running_pair_holds_its_prompt_on_the_decode_rank_s_kv() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     };
 
-    let policy = SessionAffinityPolicy::dp_session();
+    let policy = SessionAffinityPolicy::dp_session(false, 0);
     let prompt = [7u32, 8, 9];
     let info = SelectWorkerInfo {
         tokens: Some(&prompt),

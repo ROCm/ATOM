@@ -298,6 +298,19 @@ pub struct CliArgs {
     #[arg(long, default_value_t = 0, help_heading = "Routing Policy")]
     pub dp_sticky_rebalance_slack: u64,
 
+    /// dp_session: a decode rank's room (max_num_seqs, max_pool_tokens) counts only the
+    /// requests sent to its engine, not those still prefilling (gRPC vLLM Mooncake with
+    /// ATOMESH_VLLM_PD_PULL_AFTER_PREFILL only; elsewhere every request is counted); the
+    /// least-loaded pick still counts every request placed on the rank
+    #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
+    pub dp_session_sent_room: bool,
+
+    /// dp_session: a session leaves its decode rank only once the rank holds this many
+    /// requests past max_num_seqs (a move costs the session's decode prefix); a move's
+    /// destination still needs a free seat
+    #[arg(long, default_value_t = 0, help_heading = "Routing Policy")]
+    pub dp_session_stay_slack: usize,
+
     /// Enable data parallelism aware scheduling
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     pub dp_aware: bool,
@@ -667,7 +680,10 @@ impl CliArgs {
                 rebalance_factor: self.dp_sticky_rebalance_factor,
                 rebalance_slack: self.dp_sticky_rebalance_slack,
             },
-            "dp_session" => PolicyConfig::DpSession,
+            "dp_session" => PolicyConfig::DpSession {
+                sent_room: self.dp_session_sent_room,
+                stay_slack: self.dp_session_stay_slack,
+            },
             "cache_aware" => PolicyConfig::CacheAware {
                 cache_threshold: self.cache_threshold,
                 balance_abs_threshold: self.balance_abs_threshold,
@@ -1277,6 +1293,42 @@ mod tests {
     }
 
     #[test]
+    fn dp_session_counts_sent_room_and_stay_slack_only_when_asked() {
+        let parse = |flags: &str| {
+            let cli = Cli::try_parse_from(flags.split_whitespace()).unwrap();
+            cli.router_args.parse_policy("dp_session")
+        };
+        let off = parse("atomesh --pd-disaggregation --decode-policy dp_session");
+        assert!(matches!(
+            off,
+            PolicyConfig::DpSession {
+                sent_room: false,
+                stay_slack: 0
+            }
+        ));
+        // Off writes the config it wrote before the flags existed.
+        let json = serde_json::to_string(&off).unwrap();
+        assert_eq!(json, r#"{"type":"dp_session"}"#);
+        let on = parse(
+            "atomesh --pd-disaggregation --decode-policy dp_session --dp-session-sent-room \
+             --dp-session-stay-slack 4",
+        );
+        let json = serde_json::to_string(&on).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"dp_session","sent_room":true,"stay_slack":4}"#
+        );
+        let parsed: PolicyConfig = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            parsed,
+            PolicyConfig::DpSession {
+                sent_room: true,
+                stay_slack: 4
+            }
+        ));
+    }
+
+    #[test]
     fn dp_sticky_rebalances_only_when_asked() {
         let parse = |flags: &str| {
             let cli = Cli::try_parse_from(flags.split_whitespace()).unwrap();
@@ -1349,6 +1401,8 @@ impl Default for CliArgs {
             agentic_request_token_equivalent: crate::policies::DEFAULT_REQUEST_TOKEN_EQUIVALENT,
             dp_sticky_rebalance_factor: None,
             dp_sticky_rebalance_slack: 0,
+            dp_session_sent_room: false,
+            dp_session_stay_slack: 0,
             dp_aware: false,
             kv_events: false,
             kv_event_source: Vec::new(),

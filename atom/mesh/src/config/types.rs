@@ -500,7 +500,16 @@ pub enum PolicyConfig {
     /// A DP-attention decode's rank per session (`--dp-aware`), kept while the rank
     /// has room for the request; new sessions go to the least loaded rank with room.
     #[serde(rename = "dp_session")]
-    DpSession,
+    DpSession {
+        /// Room counts only the requests sent to a rank's engine, not those still
+        /// prefilling (default: false, every request placed on the rank)
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        sent_room: bool,
+        /// Requests past `max_num_seqs` a session's rank may hold before the session
+        /// leaves it (default: 0, it leaves once the rank has no free seat)
+        #[serde(default, skip_serializing_if = "is_zero")]
+        stay_slack: usize,
+    },
 
     #[serde(rename = "cache_aware")]
     CacheAware {
@@ -573,6 +582,10 @@ fn default_load_factor() -> f64 {
     1.25
 }
 
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
 impl PolicyConfig {
     /// `dp_sticky` with its defaults: load-aware prefill placement, no rebalancing.
     pub fn dp_sticky() -> Self {
@@ -589,7 +602,7 @@ impl PolicyConfig {
             PolicyConfig::Random => "random",
             PolicyConfig::RoundRobin => "round_robin",
             PolicyConfig::DpSticky { .. } => "dp_sticky",
-            PolicyConfig::DpSession => "dp_session",
+            PolicyConfig::DpSession { .. } => "dp_session",
             PolicyConfig::CacheAware { .. } => "cache_aware",
             PolicyConfig::PowerOfTwo { .. } => "power_of_two",
             PolicyConfig::PrefixHash { .. } => "prefix_hash",

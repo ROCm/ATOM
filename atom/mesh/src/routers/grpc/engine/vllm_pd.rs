@@ -366,6 +366,7 @@ pub(crate) async fn dispatch_vllm_mooncake(
     decode: &Arc<dyn Worker>,
     payload: &GenerationPayload,
     prefill_load: Option<WorkerLoadGuard>,
+    mut decode_load: Option<&mut WorkerLoadGuard>,
 ) -> Result<TokenHandle, EngineError> {
     let ctx = adapter
         .prepare_pair(prefill.as_ref(), decode.as_ref())
@@ -377,6 +378,14 @@ pub(crate) async fn dispatch_vllm_mooncake(
             ))
         })?;
     let pair = downcast(&ctx).map_err(|e| EngineError::Prefill(e.to_string()))?;
+    // Pulling after prefill, D's engine has none of the request until its leg is
+    // sent (`dp_session`'s sent room): from before the first await, connections
+    // included.
+    if adapter.pull_after_prefill {
+        if let Some(load) = decode_load.as_deref_mut() {
+            load.mark_unsent();
+        }
+    }
     let prefill_client = vllm_client(prefill, "prefill").await?;
     let decode_client = vllm_client(decode, "decode").await?;
 
@@ -412,6 +421,9 @@ pub(crate) async fn dispatch_vllm_mooncake(
             );
             return Err(error);
         }
+    }
+    if let Some(load) = decode_load {
+        load.sent();
     }
     let mut decode_call = VllmCall::new(decode_client, decode_req);
     // Armed once prefill finished, when a KV wait timeout is set.
