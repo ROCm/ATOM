@@ -753,8 +753,9 @@ class RaceCheck(NamedTuple):
     out: torch.Tensor  # (max_num_seqs, num_draft) int32 the reference ids
     q_store: tuple  # (ids, probs, meta) like the draft's SparseQStore
     row_stats: torch.Tensor  # (num_race_rows, 2) fp32 like `RaceStore.row_stats`
-    #: (5,) fp32: id mismatches, race rows checked, max |M diff|, max |log Z
-    #: diff|, max |q(x) diff|
+    #: (5,) fp32: positions whose id, or q row's id or entry count, is not the
+    #: race's; race rows checked; max |M diff|, max |log Z diff|, max |q(x)
+    #: diff|
     stats: torch.Tensor
 
 
@@ -833,7 +834,10 @@ def race_check_block(
     has_q = raced & (q_row_base[:num_rows] >= 0)[:, None]
     race_rows = (race_base[:, None] + positions).clamp(min=0).long()
     q_rows = (q_row_base[:num_rows, None] + positions).clamp(min=0).long()
-    miss = ((out != ids.to(out.dtype)) & raced).sum().float()
+    # a q row as the verify reads it: its id and its entry count too
+    q_ids, q_meta = (check.q_store[k][q_rows] != q_store[k][q_rows] for k in (0, 2))
+    q_miss = (q_ids[..., 0] | q_meta.any(-1)) & has_q
+    miss = (((out != ids.to(out.dtype)) & raced) | q_miss).sum().float()
     d_stats = (check.row_stats[race_rows] - work.store.row_stats[race_rows]).abs()
     d_stats = torch.where(raced[..., None], d_stats, 0.0)
     dq = (check.q_store[1][q_rows, 0] - q_store[1][q_rows, 0]).abs()

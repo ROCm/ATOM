@@ -161,16 +161,25 @@ def test_race_check_block_redraws_race_sample_blocks_ids_and_stores(seed, group)
 
 
 def test_race_check_block_counts_ids_that_are_not_the_races():
+    """A position counts once where its drafted id, or its q row's id or entry
+    count, is not the race's; only at race rows."""
     ids, q_store, work, rest = _drafted(99)
     wrong = ids.clone()
-    # request 0 (sampled, a race row) at two positions; request 1 (no race
-    # row) everywhere: only the first two are counted
+    # request 0 (sampled, race row 5, q row 10) at positions 1 and 3; request 1
+    # (no race row) everywhere: only the first two are counted
     wrong[0, 1] = (wrong[0, 1] + 1) % VOCAB
     wrong[0, 3] = (wrong[0, 3] + 1) % VOCAB
     wrong[1] = (wrong[1] + 1) % VOCAB
+    # request 0's q row at position 2 a wrong id, request 3's (q row 5) at
+    # position 0 a wrong count, request 0's at position 3 both (already
+    # counted by its drafted id); request 1's q row (no race row): not read
+    q_store[0][12, 0] += 1
+    q_store[2][5, 0] = 0
+    q_store[0][13, 0] += 1
+    q_store[0][0, 0] += 1
     check = _check(wrong, q_store, work, rest)
-    assert check.stats[0] == 2, check.stats
+    assert check.stats[0] == 4, check.stats
     # the tally adds up over blocks
     _check(wrong, q_store, work, rest, check)
     raced = sum(b >= 0 for b in RACE_BASE)
-    assert check.stats[0] == 4 and check.stats[1] == 2 * raced * STEPS, check.stats
+    assert check.stats[0] == 8 and check.stats[1] == 2 * raced * STEPS, check.stats
