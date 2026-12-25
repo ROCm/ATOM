@@ -9,10 +9,9 @@ epilogue's), loaded 16 bytes a thread in batches, and a logit's 16-bit order
 key."""
 
 import flydsl.expr as fx
-from aiter.ops.flydsl.kernels import buffer_ops as bo
-from flydsl.expr.typing import T
 
-from atom.mono.device.ops import CM_DEV, ld_f32, pin_v
+from atom.mono.device.hand_off import WITHIN_LAUNCH, load_hand_off
+from atom.mono.device.ops import ld_f32, pin_v
 from atom.mono.device.select import INT_MIN, order_key
 from atom.mono.plan.execution import THREADS
 
@@ -46,7 +45,7 @@ def row_sampling(ctx, row):
 
 def slice_span(p, j):
     """Helper j's quads [j Q / H, (j + 1) Q / H) of a token's Q, H helpers."""
-    quads = p.vocab // 8
+    quads = p.vocab_shard_size // 8
     return j * quads // p.helpers, (j + 1) * quads // p.helpers
 
 
@@ -66,11 +65,10 @@ def _quad(ctx, r, i, span):
     first, end = span
     q = first + fx.Int32(i * THREADS) + pin_v(ctx["tid"])
     ok = q < end
-    q = fx.min(q, fx.Int32(p.vocab // 8 - 1))
-    w = bo.buffer_load(
-        ctx["r_lg"], r * (p.vocab // 2) + q * 4, vec_width=4, dtype=T.i32,
-        cache_modifier=CM_DEV,
-    )  # fmt: skip
+    q = fx.min(q, fx.Int32(p.vocab_shard_size // 8 - 1))
+    w = load_hand_off(
+        WITHIN_LAUNCH, ctx["r_lg"], r * (p.vocab_shard_size // 2) + q * 4, 4
+    )
     return fx.Vector(w), q, ok
 
 

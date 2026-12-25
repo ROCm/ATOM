@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+import numpy as np
 import torch
 import triton
 import triton.language as tl
@@ -22,6 +23,19 @@ _BLOCK_BYTES = 1024
 # eight warps this used to run, 45 GB/s at 8192x1. Two warps keeps the tile
 # where every other part of this file already assumes it.
 _NUM_WARPS = 2
+
+
+def _jit_with_options(**options):
+    """``triton.jit(**options)`` that also accepts a plain one-arg stub."""
+
+    def decorate(function):
+        try:
+            jit = triton.jit(**options)
+        except TypeError:
+            return triton.jit(function)
+        return jit(function)
+
+    return decorate
 
 
 @dataclass(frozen=True)
@@ -154,6 +168,329 @@ def _unpack_chunk_major_kernel(
     )
     data = tl.load(src, mask=mask)
     tl.store(dst, data, mask=mask)
+
+
+@_jit_with_options(
+    do_not_specialize=[
+        "host_addr",
+        "tile_byte_off",
+        "o_ptrs",
+        "o_bytes",
+        "o_prefix",
+        "o_counts",
+        "o_offsets",
+        "o_bases",
+        "o_ids",
+        "o_job",
+        "o_pos",
+    ]
+)
+def _host_chunk_major_kernel(
+    host_addr,
+    blob,
+    tile_byte_off,
+    o_ptrs,
+    o_bytes,
+    o_prefix,
+    o_counts,
+    o_offsets,
+    o_bases,
+    o_ids,
+    o_job,
+    o_pos,
+    NUM_SEGMENTS: tl.constexpr,
+    BLOCK_BYTES: tl.constexpr,
+    PACK: tl.constexpr,
+):
+    """The chunk-major pack (PACK) or unpack kernel against a pinned host buffer.
+
+    Same arithmetic as ``_pack_chunk_major_kernel`` / ``_unpack_chunk_major_kernel``.
+    ``host_addr`` is the integer address of a mapped (pinned) host buffer that the
+    kernel reads or writes over PCIe. All metadata is one device blob: an int64
+    region (segment pointers/sizes/prefixes, then per group counts, offsets, output
+    bases, block ids) and, from byte ``tile_byte_off``, an int32 tile table; every
+    array is addressed as ``base + element offset``, so a launch needs no views.
+    """
+    host = host_addr.to(tl.pointer_type(tl.uint8))
+    meta = blob.to(tl.pointer_type(tl.int64))
+    tiles = (blob + tile_byte_off).to(tl.pointer_type(tl.int32))
+    pid = tl.program_id(0)
+    job = tl.load(tiles + o_job + pid)
+    tile = tl.load(tiles + o_pos + pid)
+    chunk_id = job // NUM_SEGMENTS
+    seg_id = job - chunk_id * NUM_SEGMENTS
+
+    nblocks = tl.load(meta + o_counts + chunk_id).to(tl.int64)
+    seg_bytes = tl.load(meta + o_bytes + seg_id).to(tl.int64)
+    nbytes = nblocks * seg_bytes
+    offsets = tile.to(tl.int64) * BLOCK_BYTES + tl.arange(0, BLOCK_BYTES).to(tl.int64)
+    mask = offsets < nbytes
+
+    local_block = offsets // seg_bytes
+    byte_in_block = offsets - local_block * seg_bytes
+    block_offset = tl.load(meta + o_offsets + chunk_id).to(tl.int64)
+    physical_block = tl.load(
+        meta + o_ids + block_offset + local_block,
+        mask=mask,
+        other=0,
+    ).to(tl.int64)
+
+    seg_addr = tl.load(meta + o_ptrs + seg_id)
+    gpu = (seg_addr + physical_block * seg_bytes + byte_in_block).to(
+        tl.pointer_type(tl.uint8)
+    )
+    pinned = (
+        host
+        + tl.load(meta + o_bases + chunk_id).to(tl.int64)
+        + tl.load(meta + o_prefix + seg_id).to(tl.int64) * nblocks
+        + offsets
+    )
+    if PACK:
+        data = tl.load(gpu, mask=mask)
+        tl.store(pinned, data, mask=mask)
+    else:
+        data = tl.load(pinned, mask=mask)
+        tl.store(gpu, data, mask=mask)
+
+
+@dataclass(frozen=True)
+class _HostGroupMeta:
+    o_counts: int
+    o_offsets: int
+    o_bases: int
+    o_ids: int
+    o_job: int
+    o_pos: int
+    chunk_count: int
+    total_bytes: int
+    num_tiles: int
+
+
+@dataclass(frozen=True)
+class PreparedHostGroups:
+    """Metadata of several windows in one device blob (one upload), for the host kernels."""
+
+    device: torch.device
+    blob: torch.Tensor
+    tile_byte_off: int
+    num_segments: int
+    o_ptrs: int
+    o_bytes: int
+    o_prefix: int
+    groups: tuple[_HostGroupMeta, ...]
+
+    @property
+    def group_count(self) -> int:
+        return len(self.groups)
+
+
+def host_segment_meta(
+    segment_tensors: Sequence[torch.Tensor],
+    segment_block_bytes: Sequence[int],
+    device: torch.device,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+    """Segment pointers, per-block sizes and prefix offsets as int64 arrays, and bytes per block.
+
+    Constant for a codec's lifetime: compute once and pass to ``prepare_host_groups``.
+    """
+    ptrs, sizes, prefixes, per_block = _segment_meta_values(
+        segment_tensors, segment_block_bytes, device
+    )
+    return (
+        np.asarray(ptrs, dtype=np.int64),
+        np.asarray(sizes, dtype=np.int64),
+        np.asarray(prefixes, dtype=np.int64),
+        int(per_block),
+    )
+
+
+def prepare_host_groups(
+    seg_meta: tuple[np.ndarray, np.ndarray, np.ndarray, int],
+    groups: Sequence[tuple[Sequence[int], Sequence[int]]],
+    device: torch.device,
+) -> PreparedHostGroups:
+    """Build the metadata of ``groups`` (one window each: chunk block counts, flat block ids).
+
+    numpy only on the host side and ONE pinned ``non_blocking`` upload, so it neither
+    drains the stream nor hands the GIL to another thread more than a couple of times.
+    """
+    device = torch.device(device)
+    if device.type != "cuda":
+        raise ValueError("host-mapped chunk-major metadata requires CUDA/HIP")
+    ptrs, sizes, prefixes, per_block = seg_meta
+    nseg = int(ptrs.size)
+    parts64: list[np.ndarray] = [ptrs, sizes, prefixes]
+    off64 = 3 * nseg
+    parts32: list[np.ndarray] = []
+    off32 = 0
+    metas: list[_HostGroupMeta] = []
+    for chunk_block_counts, block_ids in groups:
+        counts = np.asarray(chunk_block_counts, dtype=np.int64)
+        ids = np.asarray(block_ids, dtype=np.int64)
+        if counts.size and int(counts.min()) < 0:
+            raise ValueError("chunk block count must be non-negative")
+        if int(ids.size) != int(counts.sum()):
+            raise ValueError("block_ids length does not match chunk block counts")
+        starts = np.cumsum(counts) - counts
+        bases = starts * per_block
+        total_bytes = int(counts.sum()) * per_block
+        # One job per (chunk, segment), chunk-major, as the kernel derives from its job id.
+        job_nbytes = np.repeat(counts, nseg) * np.tile(sizes, counts.size)
+        tiles = (job_nbytes + _BLOCK_BYTES - 1) // _BLOCK_BYTES
+        num_tiles = int(tiles.sum())
+        jobs = np.repeat(np.arange(tiles.size, dtype=np.int32), tiles)
+        tile_starts = np.cumsum(tiles) - tiles
+        pos = (
+            np.arange(num_tiles, dtype=np.int64) - np.repeat(tile_starts, tiles)
+        ).astype(np.int32)
+        o_counts = off64
+        o_offsets = o_counts + counts.size
+        o_bases = o_offsets + counts.size
+        o_ids = o_bases + counts.size
+        parts64 += [counts, starts, bases, ids]
+        off64 = o_ids + ids.size
+        o_job = off32
+        o_pos = o_job + num_tiles
+        parts32 += [jobs, pos]
+        off32 = o_pos + num_tiles
+        metas.append(
+            _HostGroupMeta(
+                o_counts,
+                o_offsets,
+                o_bases,
+                o_ids,
+                o_job,
+                o_pos,
+                int(counts.size),
+                total_bytes,
+                num_tiles,
+            )
+        )
+    i64 = np.concatenate(parts64)
+    i32 = np.concatenate(parts32) if parts32 else np.empty(0, dtype=np.int32)
+    n64, n32 = int(i64.size) * 8, int(i32.size) * 4
+    host = torch.empty(max(n64 + n32, 8), dtype=torch.uint8, pin_memory=True)
+    view = host.numpy()
+    view[:n64].view(np.int64)[:] = i64
+    if n32:
+        view[n64 : n64 + n32].view(np.int32)[:] = i32
+    blob = host.to(device=device, non_blocking=True)
+    return PreparedHostGroups(
+        device=device,
+        blob=blob,
+        tile_byte_off=n64,
+        num_segments=nseg,
+        o_ptrs=0,
+        o_bytes=nseg,
+        o_prefix=2 * nseg,
+        groups=tuple(metas),
+    )
+
+
+def _launch_prepared_host(
+    pack: bool,
+    prepared: PreparedHostGroups,
+    group_index: int,
+    host_buf: torch.Tensor,
+) -> None:
+    """Run the chunk-major kernel against a pinned host buffer, on the current stream.
+
+    The kernel dereferences the buffer's address directly, so the bytes cross
+    PCIe inside the kernel (comparable to ``hipMemcpyAsync``)
+    and no GPU staging buffer, per-chunk copy or per-group stream handshake is
+    needed: one launch moves a whole window. ``host_buf`` must be a uint8
+    tensor in page-locked memory (``pin_memory=True`` / ``hipHostMalloc``);
+    pageable memory faults on the GPU.
+    """
+    if not isinstance(prepared, PreparedHostGroups):
+        raise TypeError("invalid prepared host chunk-major metadata")
+    if host_buf.device.type != "cpu" or host_buf.dtype != torch.uint8:
+        raise TypeError("host_buf must be a CPU uint8 tensor")
+    if not host_buf.is_contiguous():
+        raise ValueError("host_buf must be contiguous")
+    if not host_buf.is_pinned():
+        raise ValueError("host_buf must be page-locked (pinned) memory")
+    index = int(group_index)
+    if index < 0 or index >= prepared.group_count:
+        raise ValueError("prepared group_index is out of range")
+    group = prepared.groups[index]
+    if int(host_buf.numel()) < group.total_bytes:
+        raise ValueError("host_buf is smaller than chunk-major staging output")
+    if group.total_bytes == 0 or group.num_tiles == 0:
+        return
+    _host_chunk_major_kernel[(group.num_tiles,)](
+        int(host_buf.data_ptr()),
+        prepared.blob,
+        prepared.tile_byte_off,
+        prepared.o_ptrs,
+        prepared.o_bytes,
+        prepared.o_prefix,
+        group.o_counts,
+        group.o_offsets,
+        group.o_bases,
+        group.o_ids,
+        group.o_job,
+        group.o_pos,
+        NUM_SEGMENTS=prepared.num_segments,
+        BLOCK_BYTES=_BLOCK_BYTES,
+        PACK=pack,
+        num_warps=_NUM_WARPS,
+    )
+
+
+def fused_unpack_chunk_major_prepared_host(
+    prepared: PreparedHostGroups, group_index: int, host_buf: torch.Tensor
+) -> None:
+    """Pinned host chunk-major buffer -> KV blocks, one kernel."""
+    _launch_prepared_host(False, prepared, group_index, host_buf)
+
+
+def fused_pack_chunk_major_prepared_host(
+    prepared: PreparedHostGroups, group_index: int, host_buf: torch.Tensor
+) -> None:
+    """KV blocks -> pinned host chunk-major buffer, one kernel."""
+    _launch_prepared_host(True, prepared, group_index, host_buf)
+
+
+def _pinned_empty(shape, dtype) -> torch.Tensor | None:
+    try:
+        return torch.empty(shape, dtype=dtype, pin_memory=True)
+    except RuntimeError:
+        # Pinned host memory is an optimization; platforms without a pinned
+        # allocator (CPU-only builds) use the pageable synchronous path.
+        return None
+
+
+def _upload_async(
+    values: list[int] | torch.Tensor, device: torch.device, dtype: torch.dtype
+) -> torch.Tensor:
+    """Host values to a device tensor without draining the current stream.
+
+    ``torch.tensor(...).to(device)`` from pageable memory is a synchronous
+    copy: the host returns only once the stream has run everything queued
+    before it. Called from a copy thread on the forward's stream, that is a
+    wait for the whole in-flight forward step (a long decode step or a large
+    prefill), once per window. Here the values are staged in pinned
+    memory and copied with ``non_blocking=True``, which only enqueues. The
+    caching host allocator holds the pinned block until the copy's recorded
+    event completes, so the buffer outlives the transfer without an event of
+    our own. Behind a busy stream, a pageable copy waits for the queued work
+    while a pinned copy only enqueues.
+    """
+    if isinstance(values, torch.Tensor):
+        host = _pinned_empty(values.shape, dtype)
+        if host is None:
+            return values.to(device=device, non_blocking=False)
+        host.copy_(values)
+    else:
+        host = _pinned_empty((len(values),), dtype)
+        if host is None:
+            return torch.tensor(values, dtype=dtype).to(
+                device=device, non_blocking=False
+            )
+        if len(values):
+            host.numpy()[:] = np.asarray(values, dtype=np.int64)
+    return host.to(device=device, non_blocking=True)
 
 
 def _device_i64(values: list[int], device: torch.device) -> torch.Tensor:
@@ -400,10 +737,8 @@ def prepare_chunk_major_groups(
         ), (job_span, pos_span, num_tiles) in zip(group_slices, tile_spans)
     ]
 
-    metadata = torch.tensor(values, dtype=torch.int64).to(
-        device=device, non_blocking=False
-    )
-    tile_table = tile_table.to(device=device, non_blocking=False)
+    metadata = _upload_async(values, device, torch.int64)
+    tile_table = _upload_async(tile_table, device, torch.int32)
     return PreparedChunkMajorGroups(
         device=device,
         metadata=metadata,

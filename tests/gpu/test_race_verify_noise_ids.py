@@ -1,10 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""The race verify's Philox draws, through the helpers `_race_decide` and
-`_race_pass` draw with (`race_verify._accept_coins`,
-`race_verify._residual_noise`), against an independent Philox4x32-10
-(`philox_reference`):
+"""Check both the FlyDSL Race stages and the Triton reference against
+an independent Philox4x32-10 (`philox_reference`).
 
 - the accept coins are keyed (step, `ACCEPT_PURPOSE`) at the counter
   (0, position, id low, id high), the residual race (step,
@@ -19,14 +17,20 @@
 
 import itertools
 
+import flydsl.compiler as flyc
+import flydsl.expr as fx
 import numpy as np
 import pytest
 import torch
 import triton
 import triton.language as tl
+from aiter.ops.flydsl.kernels import buffer_ops as bo
+from flydsl.expr.typing import Int32, Int64
 from philox_reference import philox_word, uint_to_uniform_float
 
-from atom.model_ops.spec_sampling.verify.race_verify import (
+from atom.model_ops.spec_sampling.verify import race_stages as race
+from atom.mono.device.ops import kernel_symbol, rsrc
+from gpu.race_oracle import (
     ACCEPT_PURPOSE,
     RESIDUAL_PURPOSE,
     _accept_coins,
@@ -38,6 +42,35 @@ NUM_SLOTS = 6
 NUM_IDS = 512
 VOCAB_SIZE = 129280
 STREAMS = [0, 1, 2**37, 2**37 + 1, 2**58, 2**59 + 2**37, 2**63 - 1, -(2**63), -1]
+
+
+_STREAM = fx.Stream(None)
+
+
+@flyc.kernel(
+    name=kernel_symbol("test_dense_race_noise"), known_block_size=[NUM_IDS, 1, 1]
+)
+def _words(out: Int64, ids: Int64, step: Int32, base: Int32):
+    request = fx.block_idx.x
+    slot = fx.block_idx.y
+    gid = fx.thread_idx.x
+    a = {"noise_stream_ids": ids, "step": step}
+    stream = race._stream(a, request)
+    word = race._word(a, stream, race.RESIDUAL_PURPOSE, slot, base + gid)
+    row = request * (NUM_SLOTS + 1)
+    bo.buffer_store(word, rsrc(out), (row + slot) * NUM_IDS + gid)
+    if slot == 0:
+        coin = race._word(a, stream, race.ACCEPT_PURPOSE, gid, Int32(0))
+        bo.buffer_store(coin, rsrc(out), (row + NUM_SLOTS) * NUM_IDS + gid)
+
+
+@flyc.jit
+def _run_words(
+    out: Int64, ids: Int64, step: Int32, base: Int32, stream: fx.Stream = _STREAM
+):
+    _words(out, ids, step, base).launch(
+        grid=(len(STREAMS), NUM_SLOTS, 1), block=(NUM_IDS,), stream=stream
+    )
 
 
 @triton.jit
@@ -91,9 +124,23 @@ def test_draws_match_an_independent_philox(step, gid_base):
     key, the slot or position alone in the counter's second word, the id's
     two words whole."""
     coins, noise = _draws(STREAMS, step=step, gid_base=gid_base)
+    ids = torch.tensor(STREAMS, device=DEV, dtype=torch.int64)
+    raw = torch.empty(
+        (len(STREAMS), NUM_SLOTS + 1, NUM_IDS), device=DEV, dtype=torch.int32
+    )
+    _run_words(
+        raw.data_ptr(),
+        ids.data_ptr(),
+        step,
+        gid_base,
+        stream=torch.cuda.current_stream(),
+    )
+    words = raw.cpu().numpy().view(np.uint32)
+    np.testing.assert_array_equal(words[:, :NUM_SLOTS], noise)
     offs = np.arange(NUM_IDS)
     for r, stream in enumerate(STREAMS):
         want = philox_word(step, ACCEPT_PURPOSE, 0, offs, stream)
+        np.testing.assert_array_equal(words[r, NUM_SLOTS], want)
         np.testing.assert_array_equal(
             coins[r], uint_to_uniform_float(want), err_msg=str(stream)
         )
