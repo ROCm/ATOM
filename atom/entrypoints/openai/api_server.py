@@ -1424,7 +1424,7 @@ def _nonstream_response(body: dict[str, Any], final_output: dict[str, Any]):
 
 
 async def generate_async(
-    prompt_or_tokens: str | list[int] | PrefixEncoding,
+    prompt_or_tokens: str | list[int] | array.array | PrefixEncoding,
     sampling_params: SamplingParams,
     request_id: str,
     kv_transfer_params: dict[str, Any] | None = None,
@@ -1615,7 +1615,7 @@ async def generate_async(
 
 
 async def generate_async_multimodal(
-    token_ids: list[int],
+    token_ids: list[int] | array.array,
     multimodal_data: dict[str, Any],
     sampling_params: SamplingParams,
     request_id: str,
@@ -1729,7 +1729,7 @@ async def generate_async_multimodal(
 
 
 async def generate_async_fanout(
-    prompt_or_tokens: str | list[int],
+    prompt_or_tokens: str | list[int] | array.array,
     sampling_params: SamplingParams,
     request_id: str,
     kv_transfer_params: dict[str, Any] | None = None,
@@ -2085,7 +2085,7 @@ def _with_kv_transfer_params(response: dict, final_output: dict) -> dict:
 
 
 async def setup_streaming_request(
-    prompt_or_tokens: str | list[int] | PrefixEncoding,
+    prompt_or_tokens: str | list[int] | array.array | PrefixEncoding,
     sampling_params: SamplingParams,
     request_id: str,
     kv_transfer_params: dict[str, Any] | None = None,
@@ -2292,7 +2292,7 @@ async def _run_nonstream_with_disconnect(agen, raw_request, request_id):
 
 
 async def setup_streaming_request_fanout(
-    prompt_or_tokens: str | list[int],
+    prompt_or_tokens: str | list[int] | array.array,
     sampling_params: SamplingParams,
     request_id: str,
     kv_transfer_params: dict[str, Any] | None = None,

@@ -2,6 +2,7 @@
 # Copyright (C) 2024-2025, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2024-2025 ATOM Project Contributors
 
+import array
 import itertools
 import logging
 import time
@@ -815,7 +816,7 @@ class InputOutputProcessor:
 
     def preprocess(
         self,
-        prompt_or_tokens: str | list[int] | PrefixEncoding,
+        prompt_or_tokens: str | list[int] | array.array | PrefixEncoding,
         sampling_params: SamplingParams,
         stream_callback=None,
         kv_transfer_params=None,
@@ -903,7 +904,7 @@ class InputOutputProcessor:
 
     def preprocess_fanout(
         self,
-        prompt_or_tokens: str | list[int] | PrefixEncoding,
+        prompt_or_tokens: str | list[int] | array.array | PrefixEncoding,
         sampling_params: SamplingParams,
         stream_callback=None,
         stream_callbacks: list | None = None,
