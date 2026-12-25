@@ -200,7 +200,8 @@ class EagleProposer(Drafter):
         ever loads a ring slot.
 
         A draft model that sets ``draft_returns_head_input`` (Qwen3.8's MTP
-        drafter and its mono wrapper) returns ``(state, head input)`` from
+        drafter; its mono wrapper, installed later, keeps the contract)
+        returns ``(state, head input)`` from
         ``forward_with_head``, here and in ``propose``'s other steps: its step
         already mixes the head's input, which its
         ``compute_draft_ids_from_head`` takes. On step 0 (decode or a non-PCP

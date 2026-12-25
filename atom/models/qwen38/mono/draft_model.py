@@ -3,9 +3,10 @@
 """Qwen3.8's MTP drafter on mono: ``dispatch.install_mono_decode`` wraps the loaded ``Qwen4ExpMTP``
 (``MonoDraftModel``), as V4.1's wraps its DSpark model, and every other attribute passes through to it.
 
-A draft step returns the complete hyper-connection state and the head input (``EagleProposer``'s
-``draft_returns_head_input``), the first step's MLP runs on each request's last row only (``selected_rows``), and the
-draft ids come from the certificate heads (``heads``). A step of at most ``ROWS`` rows runs ``draft_fallback.forward``
+A draft step returns the complete hyper-connection state and the head input (the contract the wrapped drafter claims
+with ``draft_returns_head_input``, which ``EagleProposer`` reads once, before this wrapper is installed), the first
+step's MLP runs on each request's last row only (``selected_rows``), and the draft ids come from the certificate heads
+(``heads``). A step of at most ``ROWS`` rows runs ``draft_fallback.forward``
 (the mono draft program, ``draft_runner.DraftRunner``, when it serves the step, else the fallback draft), a prefill
 of at most ``ROWS`` rows ``draft_fallback.compact_forward``, anything larger ATOM's own layer, which with the wrapped
 drafter's ``draft_prefill_attends_selected_rows_only`` (``ATOM_QWEN4_EXP_MTP_PREFILL_LAST_ROWS``) runs the first draft
@@ -24,8 +25,6 @@ ROWS = SPEC * max(BATCHES)  # the widest step the program and the fallback draft
 
 class MonoDraftModel(nn.Module):
     """The loaded ``Qwen4ExpMTP`` with its draft steps on mono."""
-
-    draft_returns_head_input = True
 
     def __init__(self, draft: nn.Module, runner) -> None:
         super().__init__()
@@ -72,12 +71,12 @@ class MonoDraftModel(nn.Module):
             hidden = p.layers[0](positions, hidden, None)
         return hidden.view(-1, p.hc_count, p.hidden_size)
 
-    def _attends_selected_rows_only(self, n: int) -> bool:
-        """Whether a step of ``n`` rows runs ATOM's layer from the attention on over ``selected_rows`` only: a prefill
-        past ``ROWS`` rows (up to it ``compact_forward`` serves it) whose wrapped drafter claims
+    def _attends_selected_rows_only(self, num_tokens: int) -> bool:
+        """Whether a step of ``num_tokens`` rows runs ATOM's layer from the attention on over ``selected_rows`` only:
+        a prefill past ``ROWS`` rows (up to it ``compact_forward`` serves it) whose wrapped drafter claims
         ``draft_prefill_attends_selected_rows_only``."""
         return (
-            n > ROWS
+            num_tokens > ROWS
             and self.model.draft_prefill_attends_selected_rows_only
             and get_forward_context().context.is_prefill
         )
@@ -116,7 +115,7 @@ class MonoDraftModel(nn.Module):
                 selected_rows,
             )
             return (state if out is None else out.copy_(state)), head_input
-        if prefill and n > ROWS and self.model.draft_prefill_attends_selected_rows_only:
+        if selected_rows is not None and self._attends_selected_rows_only(n):
             state = self._layer_on_selected_rows(
                 input_ids, positions, hidden_states, selected_rows
             )

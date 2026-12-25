@@ -394,3 +394,48 @@ def test_qwen_forward_with_head_writes_out(m, monkeypatch, claim, is_prefill, se
     assert state is buf
     torch.testing.assert_close(buf, expected)
     torch.testing.assert_close(head_input, expected.sum(1))
+
+
+@pytest.mark.parametrize("claims", [True, False], ids=["claims", "plain"])
+def test_the_proposer_reads_the_claim_off_its_drafter(m, claims):
+    """The real `_declare_draft_graphs` reads the drafter's
+    `draft_returns_head_input` once; a plain `nn.Module`, whose lookup of the
+    missing attribute raises, does not claim. `mtp_k == 1` returns right after
+    the read."""
+    drafter = _HeadDrafter() if claims else _PlainDrafter()
+    proposer = SimpleNamespace(
+        runner=SimpleNamespace(use_mrope=False), mtp_k=1, model=drafter
+    )
+    assert m.eagle_proposer.EagleProposer._declare_draft_graphs(proposer) == ()
+    assert proposer._draft_returns_head_input is claims
+
+
+def test_a_claiming_drafters_mid_step_runs_its_head(m):
+    """Steps 1+ of a claiming drafter, as a captured draft graph records them
+    and as a batch that is not captured runs them on every step:
+    `_step_forward` calls `forward_with_head` on every row, `_step_head`
+    copies the state's running rows into the step buffer and takes the ids
+    from `compute_draft_ids_from_head`."""
+    proposer_cls = m.eagle_proposer.EagleProposer
+    drafter = _HeadDrafter()
+    p = SimpleNamespace(
+        model=drafter, _draft_returns_head_input=True, _reuse_step_buffers=True
+    )
+    rows, running_bs = 4, 3
+    state_in = torch.randn(rows, 4)
+    fwd_out = proposer_cls._step_forward(
+        p,
+        running_bs,
+        input_ids=torch.zeros(rows, dtype=torch.int32),
+        positions=torch.arange(rows),
+        hidden_states=state_in,
+    )
+    assert drafter.calls == [("with_head", rows, None)]
+    hidden_buf = torch.full((running_bs, 4), float("nan"))
+    ids_buf = torch.zeros(running_bs, dtype=torch.int32)
+    hidden, ids = proposer_cls._step_head(
+        p, fwd_out, running_bs, input_ids=ids_buf, hidden_states=hidden_buf
+    )
+    assert hidden is hidden_buf and ids is ids_buf
+    torch.testing.assert_close(hidden_buf, state_in[:running_bs])
+    assert ids_buf.tolist() == [7] * running_bs
