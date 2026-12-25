@@ -1140,8 +1140,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 8-word record a row) cross the TP ranks by aiter's custom all-gather
     # wherever the TP group's communicator takes them, whatever
     # ATOM_USE_CUSTOM_ALL_GATHER says (race_sample.race_custom_gather). On by
-    # default; "0" sends them through RCCL. Read when the drafter binds its
-    # target.
+    # default; "0" sends them through RCCL. A block the fused V4.1 draft head
+    # races crosses the ranks inside that launch and reads neither. Read when
+    # the drafter binds its target.
     "ATOM_SPEC_LOSSLESS_RACE_CUSTOM_GATHER": lambda: _flag_env(
         "ATOM_SPEC_LOSSLESS_RACE_CUSTOM_GATHER", "1"
     ),

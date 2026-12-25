@@ -60,6 +60,7 @@ from atom.mono.device.hand_off import (
 )
 from atom.mono.device.lane_max import intrinsic_lane_max
 from atom.mono.device.ops import (
+    LN2,
     LOG2E,
     ballot,
     butterflies,
@@ -85,7 +86,7 @@ from atom.mono.device.ops import (
     xshfl,
 )
 from atom.mono.device.pointers import ld_inv_i32
-from atom.mono.device.race import philox4x32
+from atom.mono.device.race import philox_word
 from atom.sampling_params import SAMPLER_EPS
 
 #: The head blocks one pass of `merge_heads` takes (a lane each of a wave64,
@@ -114,7 +115,6 @@ _WEIGHT_SUM_SLOT, _BEST_KEY_SLOT, _INVERTED_ID_SLOT, _KEPT_COUNT_SLOT = range(4)
 #: (`top_k_radix_select.cta_waves`) each.
 RACE_SLOTS = 4
 _TO_UNIT = 4.6566127342e-10
-_LN2 = 0.6931471805599453
 #: How far below the token's max, in nats of l / T, a stored id may lie.
 MAX_GAP = 19.0
 #: The CTAs of a CTA-a-token build (``fused``, `survivor_select_and_sample`)
@@ -338,9 +338,7 @@ def _unit_interval(word):
 def _uniform(seed, counter):
     """`tl.rand(seed, counter)`: Philox under the sign-extended seed, at the
     int64 counter's two words."""
-    lo, hi = i64_words(counter)
-    c0, _ = philox4x32(lo, hi, seed, seed >> 31)
-    return _unit_interval(c0)
+    return _unit_interval(philox_word(seed, counter))
 
 
 def _split_mass_limbs(mass):
@@ -632,7 +630,7 @@ def _sample_kept_id(kept, weight, global_id, in_wave, noise_inputs, reduction_co
     samples from."""
     seed, noise_base = noise_inputs
     uniform_noise = _uniform(seed, noise_base + Int64(global_id))
-    exponential = -hw_log2(uniform_noise) * Float32(_LN2)
+    exponential = -hw_log2(uniform_noise) * Float32(LN2)
     key = kept.select(weight / exponential, Float32(-1.0))
     total, best, sampled_id = _race_round(
         kept.select(weight, Float32(0.0)), key, global_id, reduction_context

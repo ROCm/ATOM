@@ -75,6 +75,12 @@ class DraftSampling:
     q_row_base: torch.Tensor
     #: [1] int32, the Philox key. Must hold the same value on every TP rank.
     seed: torch.Tensor
+    #: The noise counter's stride a block position, ``q_row_base``'s rows
+    #: (the buffers' max batch, not a step's) times the whole vocab: the
+    #: uniform a (position, row, id) samples does not move with the batch,
+    #: and no two positions of one block share one. Every sampler of the
+    #: block keys on it (`sample_block`, the V4.1 mono draft's race head).
+    position_stride: int
     #: The sampled op's work buffers, allocated once for the max batch
     #: (`markov_sample_launch.dspark_markov_sample_work`) and for the op the
     #: block calls: a TP group's where it samples a vocab shard
@@ -368,20 +374,16 @@ class DSparkMarkovHead(nn.Module):
         the whole vocab. Lossless only: a greedy flavor that shards its head
         runs its own loop.
         """
-        bs, num_draft, vocab = base_logits.shape
+        bs, num_draft, _ = base_logits.shape
         if shard is not None:
             assert sampling is not None, "only the sampled block keeps a shard"
-            vocab *= shard.tp_size
         if sampling is not None:
             # Imported here for the reason `sample_next` gives.
             from atom.model_ops.spec_sampling.draft.dspark_markov_sample import (
                 sample_position,
             )
 
-            # The noise counter stride is the buffer's max batch, not this
-            # step's, so the uniform a (position, row, id) samples does not move
-            # with the batch, and no two positions of one block share one.
-            position_stride = sampling.q_row_base.shape[0] * vocab
+            position_stride = sampling.position_stride
         out_ids = anchor_ids.new_empty(bs, num_draft + 1)
         out_ids[:, 0] = anchor_ids
         race = None if sampling is None else sampling.race

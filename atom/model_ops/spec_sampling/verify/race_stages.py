@@ -49,7 +49,7 @@ from atom.mono.device.ops import (
     wave_of,
     xshfl,
 )
-from atom.mono.device.race import philox4x32
+from atom.mono.device.race import philox4x32, split_word
 from atom.mono.device.ranks import rank_bases
 from atom.sampling_params import SAMPLER_EPS
 
@@ -86,9 +86,8 @@ def _word(got, stream, purpose, position, gid):
 
 
 def _noise(word):
-    """Log2 of the exponential in race_sample._exp1, retaining all 32 bits."""
-    high = word < 0
-    v = (high.select(word ^ Int32(-1), word).to(Float32) + 0.5) * (2.0**-32)
+    """Log2 of the exponential in race_oracle._exp1, retaining all 32 bits."""
+    high, v = split_word(word)
     small = v * (1.0 + v * (0.5 + v * (1.0 / 3.0)))
     e = -hw_log2(high.select(1.0 - v, v)) * (1.0 / LOG2E)
     return hw_log2((high & (v < 0.00390625)).select(small, e))
