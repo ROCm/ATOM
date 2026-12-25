@@ -2650,7 +2650,7 @@ async def openai_http_error_handler(request: Request, exc: HTTPException):
 
 
 @app.exception_handler(ValueError)
-async def value_error_handler(request: Request, exc: ValueError):
+async def value_error_handler(request: Request, exc: ValueError | TemplateError):
     return JSONResponse(
         status_code=400,
         content={
@@ -3336,7 +3336,9 @@ async def _chat_completions(
         # The same 400 body as any other, but with OpenAI's
         # context_length_exceeded code, which Codex reads.
         return await value_error_handler(raw_request, e)
-    except ValueError as e:
+    except (ValueError, TemplateError) as e:
+        # A chat template that refuses the request (its raise_exception or
+        # Jinja's own errors) is a 400, as on vLLM.
         logger.error(f"Validation error in {route}: {e}")
         raise HTTPException(status_code=400, detail=str(e))
     except ServerAborted:
@@ -3796,7 +3798,8 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
             # startup probe let through (mid_system_supported), yet refused on
             # this request's shape. Claude Code answers this 400 by resending
             # with them folded into user turns -- so only when they are what
-            # the template refused.
+            # the template refused; otherwise the template's own error, as a
+            # 400 below.
             if await asyncio.to_thread(
                 _renders_without_mid_system,
                 messages,
@@ -4054,7 +4057,10 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
     except _ClientDisconnected:
         # Client hung up; seq already aborted + popped. Nothing to return.
         return JSONResponse(status_code=499, content={"detail": "client disconnected"})
-    except ValueError as exc:
+    except (ValueError, TemplateError) as exc:
+        if isinstance(exc, TemplateError):
+            # A broken server template refuses every request: leave a trace.
+            logger.warning("Chat template refused anthropic_messages: %s", exc)
         message = (
             anthropic_context_length_message(
                 exc.prompt_tokens, exc.max_tokens, exc.limit
@@ -4425,7 +4431,9 @@ async def responses_create(raw_request: Request):
 
     except _ClientDisconnected:
         return JSONResponse(status_code=499, content={"detail": "client disconnected"})
-    except ValueError as exc:
+    except (ValueError, TemplateError) as exc:
+        if isinstance(exc, TemplateError):
+            logger.warning("Chat template refused responses_create: %s", exc)
         return await value_error_handler(raw_request, exc)
     except ServerAborted as exc:
         return await openai_http_error_handler(raw_request, exc)
