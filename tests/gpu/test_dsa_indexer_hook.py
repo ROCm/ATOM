@@ -12,6 +12,7 @@ import pytest
 import torch
 
 from atom.mono.dsa_indexer import bind, dispatch
+from atom.mono.runtime.deployment import CU_MASK_VARIABLES
 
 
 class _Indexer:
@@ -340,7 +341,7 @@ def test_runner_buffers_cover_every_reachable_layout(
     ],
 )
 def test_dual_grid_device_guard(monkeypatch, arch, cus, expected):
-    for name in ("ROC_GLOBAL_CU_MASK", "HSA_CU_MASK", "HIP_CU_MASK"):
+    for name in CU_MASK_VARIABLES:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(

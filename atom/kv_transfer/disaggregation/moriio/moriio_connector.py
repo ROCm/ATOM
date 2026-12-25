@@ -39,6 +39,7 @@ from atom.kv_transfer.disaggregation.moriio.moriio_common import (
     get_port_offset,
 )
 from atom.kv_transfer.disaggregation.moriio.moriio_engine import MoRIIOWrapper
+from atom.kv_transfer.disaggregation.pd_admission import set_pd_admission_hooks
 from atom.kv_transfer.disaggregation.types import (
     ConnectorMetadata,
     EngineId,
@@ -2239,6 +2240,7 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
         self.is_producer = (
             kv_transfer_config.get("kv_role", "kv_producer") == "kv_producer"
         )
+        set_pd_admission_hooks(self)
         self.handshake_port = get_open_port()
         self.base_handshake_port = kv_transfer_config.get(
             "handshake_port", MoRIIOConstants.DEFAULT_HANDSHAKE_PORT

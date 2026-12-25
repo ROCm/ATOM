@@ -160,10 +160,7 @@ def _postprocess(runner, batch):
     with mock.patch.object(mod, "get_forward_context", lambda: mod_fc):
         return runner.postprocess(
             batch,
-            torch.ones(2),
-            None,
-            None,
-            True,
+            mod._step_sampling(batch, torch.ones(2), None, None, True, False),
             mod.LmHeadOutput(None, runner.compute_logits(hidden)),
             hidden_states=hidden,
         )
@@ -187,9 +184,9 @@ def test_the_argmax_heads_ids_skip_the_sampler(monkeypatch, ids_head):
     )
     fc = SimpleNamespace(spec_decode_metadata=None)
     monkeypatch.setattr(mod, "get_forward_context", lambda: fc)
-    out = runner.postprocess(
-        _batch(), torch.zeros(2), None, None, True, mod.LmHeadOutput(None, head), None
-    )
+    batch = _batch()
+    sampling = mod._step_sampling(batch, torch.zeros(2), None, None, True, False)
+    out = runner.postprocess(batch, sampling, mod.LmHeadOutput(None, head), None)
     assert sampler.called is not ids_head
     ids = prepare.call_args.args[1]
     assert ids.dtype == torch.int32 and ids.tolist() == [3, 1]
