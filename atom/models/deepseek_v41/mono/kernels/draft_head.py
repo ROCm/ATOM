@@ -52,8 +52,9 @@ GEMM's order: ids agree except where two candidates are within that rounding.
 the same launch, its numerics op for op. A request's Markov logits ``l =
 val`` (as above) are stored at its race row (``race_logits``, row
 ``race_base[b] + j``, this rank's shard; none where it has no race row). A
-task (one block of ``RACE_TASK_ROWS`` ids, a wave a row group:
-``race_sample``'s tile of ``BLOCK_V`` ids) keys each id
+task (one block of ``RACE_TASK_ROWS`` ids, a wave a row group, no K split
+(``DraftHeadBuild.shape``): ``race_sample``'s tile of ``BLOCK_V`` ids) keys
+each id
 on its own max m, ``(l - m) / T - log E`` (``race_noise``: E the exponential
 variable of the id's whole Philox word at the draft's noise counter,
 ``exp_var(word, bits=32)``; ``(l - m)`` itself for a greedy request, T <= ``greedy_eps``), and hands on a record:
@@ -128,6 +129,7 @@ from atom.mono.lm_head.dot import (
     LDS_BYTES,
     RG,
     UNIT,
+    TaskShape,
     dot_layout,
     dots,
     lds_quad,
@@ -138,7 +140,7 @@ from atom.mono.lm_head.dot import (
     task_shape,
 )
 from atom.mono.plan.build_key import key_tuple, parallel_tag
-from atom.mono.plan.execution import THREADS, WAVES
+from atom.mono.plan.execution import BLOCKS, THREADS, WAVES
 from atom.mono.plan.trace import enter_stage
 from atom.mono.runtime.abi import KernelAbi
 from atom.mono.runtime.kernels import builds
@@ -287,10 +289,8 @@ class DraftHeadBuild:
             return "the last stage's pushes are gathered columns"
         if self.race and self.num_tokens > self.tasks:
             return "race: a row's record a CTA (``race_rows``)"
-        if self.race and (self.k_split > 1 or self.task_rows != RACE_TASK_ROWS):
-            return (
-                "race: a task one race tile (race_sample's BLOCK_V), a wave a row group"
-            )
+        if self.race and self.task_rows != RACE_TASK_ROWS:
+            return "race: a task one race tile (race_sample's BLOCK_V = WAVES RG ids)"
         if self.race and self.peer.dp_attention:
             return "race: its records' rest past every tagged region, not DP's"
         return None
@@ -315,19 +315,30 @@ class DraftHeadBuild:
         return -(-self.own_quads // THREADS)
 
     @property
+    def shape(self) -> TaskShape:
+        """The dot's task geometry (``dot.task_shape``); a race build's a wave
+        a row group (no K split), so its task is ``race_sample``'s tile
+        (``RACE_TASK_ROWS``)."""
+        shape = task_shape(self.vocab_shard_size, self.hidden)
+        if self.race and shape.k_split > 1:
+            blocks = -(-self.vocab_shard_size // (RACE_TASK_ROWS * BLOCKS))
+            return TaskShape(WAVES, blocks, 1)
+        return shape
+
+    @property
     def row_groups_per_block(self) -> int:
-        """The dot's row groups a block (``dot.task_shape``)."""
-        return task_shape(self.vocab_shard_size, self.hidden)[0]
+        """The dot's row groups a block (``shape``)."""
+        return self.shape.row_groups_per_block
 
     @property
     def blocks(self) -> int:
-        """The dot's blocks a task (``dot.task_shape``)."""
-        return task_shape(self.vocab_shard_size, self.hidden)[1]
+        """The dot's blocks a task (``shape``)."""
+        return self.shape.blocks
 
     @property
     def k_split(self) -> int:
-        """The dot's waves a row group, each a K split (``dot.task_shape``)."""
-        return task_shape(self.vocab_shard_size, self.hidden)[2]
+        """The dot's waves a row group, each a K split (``shape``)."""
+        return self.shape.k_split
 
     @property
     def task_rows(self) -> int:
@@ -336,6 +347,8 @@ class DraftHeadBuild:
 
     @property
     def tasks(self) -> int:
+        if self.race:
+            return -(-self.vocab_shard_size // self.task_rows)
         return task_count(self.vocab_shard_size, self.hidden)
 
     @property
