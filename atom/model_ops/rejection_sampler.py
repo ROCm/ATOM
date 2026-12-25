@@ -12,6 +12,7 @@ from torch import nn
 
 from atom.model_ops.spec_sampling.sparse_q_store import num_q_candidates_for
 from atom.model_ops.spec_sampling.verify.ratio_verify import (
+    RatioVerifySpec,
     ratio_verify,
     ratio_verify_scratch,
     warmup_ratio_verify,
@@ -45,7 +46,8 @@ else:
 # unconditional rates the config carries.
 _SYNTHETIC_COND_CACHE: dict[tuple[tuple[float, ...], torch.device], torch.Tensor] = {}
 # Base seed for the per-step synthetic RNG. The forced accept/reject sample MUST be
-# identical on every TP rank: sampled_tokens is broadcast from rank 0 while
+# identical on every TP rank: sampled_tokens is broadcast from rank 0 (unless
+# `RejectionSampler.ids_agree` says every rank already holds the same ids) while
 # num_bonus_tokens stays local, so a per-rank torch.rand would desync the two and
 # make the anchor gather read a rejected (-1) column -> the draft model then
 # embeds an invalid id (HSA out-of-bounds). A dedicated device generator re-seeded
@@ -108,11 +110,15 @@ def _get_synthetic_cond_rates(
     return tensor
 
 
-def synthetic_cond_rates(rates: tuple[float, ...]) -> tuple[float, ...]:
+def synthetic_cond_rates(
+    rates: tuple[float, ...] | list[float] | None,
+) -> tuple[float, ...] | None:
     """`_get_synthetic_cond_rates`' conditional rates as host floats, each
     rounded to fp32 as the device tensor holds it: what the probability-ratio
     verify builds its forced accept decision on
     (`RatioVerifyInputs.synthetic_rates`)."""
+    if rates is None:
+        return None
     cond: list[float] = []
     prev = 1.0
     for rate in rates:
@@ -121,9 +127,10 @@ def synthetic_cond_rates(rates: tuple[float, ...]) -> tuple[float, ...]:
     return tuple(float(r) for r in torch.tensor(cond, dtype=torch.float32).tolist())
 
 
-class VerifySampling(NamedTuple):
-    """A verified step's sampling parameters, as the runner staged them
-    (`ModelRunner.prepare_sample`)."""
+class StepSampling(NamedTuple):
+    """A step's sampling parameters, as the runner staged them
+    (`ModelRunner.prepare_sample`): what its sampler, its verify and its
+    verify head's verify by the ratio take."""
 
     #: [batch_size] fp32, clamped to `SAMPLER_EPS`.
     temperatures: torch.Tensor
@@ -154,14 +161,6 @@ class RejectionSampler(nn.Module):
         # lockstep across TP ranks (SPMD), so the forced accept/reject pattern is
         # identical on every rank while still varying step to step.
         self._synthetic_step = 0
-        # The conditional rates a probability-ratio verify keeps its drafts by
-        # under forced acceptance (`RatioVerifyInputs.synthetic_rates`): the
-        # whole verify runs and only its accept decision follows them.
-        self._ratio_synthetic_rates = (
-            synthetic_cond_rates(self.synthetic_acceptance_rates)
-            if self.synthetic_acceptance_rates is not None
-            else None
-        )
         # The probability-ratio verify's preallocated scratch (`arm_ratio`);
         # None while not armed.
         self._ratio_scratch = None
@@ -173,7 +172,7 @@ class RejectionSampler(nn.Module):
         vocab_size: int,
         logits_dtype: torch.dtype,
         device,
-        block: bool = False,
+        spec: RatioVerifySpec,
         vocab_shard_counts: tuple[int, ...] = (1,),
     ) -> None:
         """Arm the probability-ratio verify for up to ``max_bs`` requests of
@@ -183,12 +182,10 @@ class RejectionSampler(nn.Module):
         allocate its scratch before the KV cache is sized, so the budget and
         the profiling run see it and no verify allocates, and compile every
         build a verify of ``logits_dtype`` at the store's ``num_q_candidates``
-        can launch (`warmup_ratio_verify`: each filter variant and vocab
-        shard count, the statistics at every share). ``block``: the verifies
-        will take the block rule (`RatioVerifyInputs.block`); and this
-        sampler's forced acceptance, if any
-        (`RatioVerifyInputs.synthetic_rates`). No warmup or
-        capture forward verifies, so without this the first sampled verify
+        can launch (`warmup_ratio_verify`: each filter variant and vocab shard
+        count, the statistics at every share). The draft's ``spec`` fixes the
+        rule and conditional acceptance rates for warmup and serving. No warmup
+        or capture forward verifies, so without this the first sampled verify
         would compile.
         Only a drafter whose logits and vocab the verify takes arms
         (`lossless_unsupported_reason`)."""
@@ -201,9 +198,9 @@ class RejectionSampler(nn.Module):
             num_q_candidates_for(vocab_size),
             logits_dtype,
             self._ratio_scratch,
-            block,
+            spec.block,
             vocab_shard_counts,
-            self._ratio_synthetic_rates,
+            spec.synthetic_rates,
         )
 
     @staticmethod
@@ -212,14 +209,34 @@ class RejectionSampler(nn.Module):
         lossless drafter (``lossless``, its `DSparkLossless`, None without
         one) that is not all greedy. The one answer `verify` dispatches on,
         the LM head gives such a step logits on rather than a verify head's
-        ids, and the draft publishes the verify's q rows on."""
+        ids -- unless the verify head verifies it by the ratio itself
+        (`VerifyHead.verify_step`, the same verify over the logits
+        it makes), `verify` then not called -- and the draft publishes the
+        verify's q rows on."""
         return not all_greedy and lossless is not None
+
+    @staticmethod
+    def ids_agree(all_greedy: bool, lossless) -> bool:
+        """Whether `verify` hands every TP rank the same ids for such a step,
+        as a verify head that says so (`VerifyHead.ids_agree`): the runner
+        then broadcasts none. A step verified by the probability ratio
+        (`verifies_by_ratio`): each rank reads the logits bit for bit (the
+        head all-gathers its vocab shards) and the q rows every rank stored
+        alike (`dspark_markov_sample_tp`), with the same Philox step and noise
+        streams, and the verify's kernels count in integers and sum floats in
+        a fixed order. Race reduces stripe records in a fixed tree and
+        adds shard masses in rank order (``race_stages``). Agreement holds only
+        where the draft says its ranks agree (`RatioVerifySpec.ids_agree`: the
+        sharded op); a draft over gathered logits keeps the broadcast."""
+        return RejectionSampler.verifies_by_ratio(all_greedy, lossless) and bool(
+            lossless.ratio_spec.ids_agree
+        )
 
     def verify(
         self,
         metadata: SpecDecodeMetadata,
         logits: torch.Tensor,
-        sampling: VerifySampling,
+        sampling: StepSampling,
         sampler,
         lossless,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -240,7 +257,7 @@ class RejectionSampler(nn.Module):
         self,
         metadata: SpecDecodeMetadata,
         logits: torch.Tensor,
-        sampling: VerifySampling,
+        sampling: StepSampling,
         lossless,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """The probability-ratio verify (`ratio_verify`) on the drafter's
@@ -260,21 +277,24 @@ class RejectionSampler(nn.Module):
         verify_outcome = torch.empty(
             (3, batch_size), dtype=torch.int32, device=logits.device
         )
-        ratio = lossless.verify_inputs(batch_size, sampling)
+        step = lossless.verify_inputs(batch_size, sampling)
         ratio_verify(
             output_token_ids,
             verify_outcome,
             cu_num_draft_tokens,
             metadata.input_ids,
             logits,
-            # The verify's partials go to the work regions this sampler owns
-            # (`arm_ratio`), its accept decision this sampler's forced
-            # acceptance where it has one.
-            ratio._replace(
-                scratch=self._ratio_scratch,
-                synthetic_rates=self._ratio_synthetic_rates,
-            ),
+            # The logits path uses the sampler's own work regions (`arm_ratio`).
+            step.ratio._replace(scratch=self._ratio_scratch),
             metadata.num_spec_steps,
+        )
+        step.finish(
+            logits,
+            metadata.target_logits_indices,
+            metadata.bonus_logits_indices,
+            self._ratio_scratch.work.renorm,
+            output_token_ids,
+            verify_outcome,
         )
         return output_token_ids, verify_outcome
 
@@ -282,7 +302,7 @@ class RejectionSampler(nn.Module):
         self,
         metadata: SpecDecodeMetadata,
         logits: torch.Tensor,
-        sampling: VerifySampling,
+        sampling: StepSampling,
         sampler,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """`forward`'s verify: on a sampled batch, against the target's own

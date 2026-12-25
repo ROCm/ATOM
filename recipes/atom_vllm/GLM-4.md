@@ -85,6 +85,8 @@ vllm bench serve \
 ### Optional: Enable Profiling
 If you want to collect profiling trace, you can use the same API as default vLLM to add `--profiler-config "$profiler_config"` to the `vllm serve` command above.
 
+Start the server with `ROCPROFILER_REGISTER_ENABLED=1`: the image sets it to 0, and at 0 the trace has no GPU kernels.
+
 ```bash
 profiler_config=$(printf '{"profiler":"torch","torch_profiler_dir":"%s","torch_profiler_with_stack":true,"torch_profiler_record_shapes":true}' \
     "${your-profiler-dir}")

@@ -7,6 +7,7 @@ ATOM (AiTer Optimized Model) uses a prefill-first scheduler by default (mixed of
 | Component | File | Purpose |
 |---|---|---|
 | `Scheduler` | `atom/model_engine/scheduler.py` | Orchestrates prefill/decode scheduling, preemption, and postprocessing |
+| `capture_aux` | `atom/spec_decode/aux_capture.py` | Runtime aux capture for compiled target forwards |
 | `profile_mixed_memory` | `atom/model_engine/mixed_profile.py` | Mixed attention workspace profiling before KV sizing |
 | `EngineStats` | `atom/model_engine/engine_stats.py` | MTP acceptance, prefix-cache hit, and throughput statistics |
 | `ScheduledBatch` | `atom/model_engine/scheduler.py` | Immutable snapshot of a scheduled batch sent to the model runner |
@@ -63,8 +64,11 @@ The scheduler maintains two deques — `waiting` (pending prefill) and `running`
 
 ### Schedule flow
 
-`Scheduler.schedule()` first promotes completed transfers and asks the prefill
-delayer whether this tick allows prefill. It then selects work in three phases:
+`Scheduler.schedule()` first promotes completed transfers, finishes the aborted
+head and the waiting requests the connector aborted in place
+(`take_aborted_waiting`), and asks the prefill delayer whether this tick allows prefill; the
+delayer's probes read the same per-request admission decision Phase 2 acts on
+(`Scheduler._admission_decision`). It then selects work in three phases:
 
 1. Resume partial prefills from `running`, subject to the token budget,
    `long_prefill_token_threshold` and state-checkpoint chunk boundaries.
@@ -75,7 +79,10 @@ delayer whether this tick allows prefill. It then selects work in three phases:
    the joint boundary and `allocate` claims resources. Remote loads park until
    their completion; ready offload resumes retain their existing allocations.
    Local checkpoint waiters permit a bounded scan for independent work and
-   retain their relative FIFO order. See the [delayer settings](environment_variables.md#prefill-delayer-tpdcp-and-dp-attention).
+   retain their relative FIFO order. On a P/D decode, a tick the delayer holds
+   still admits the requests whose KV is received; on a P/D prefill server,
+   admission walks past a head that does not fit HBM or the step's budget yet
+   for a bounded time (`blocked_head_walk`). See the [delayer settings](environment_variables.md#prefill-delayer-tpdcp-and-dp-attention).
 3. If no prefill was selected, or mixed prefill/decode is enabled, schedule
    decode from `running` within the remaining token and request budgets. `_has_page_units(append_blocks_needed(...))`
    checks extension capacity; pressure can preempt a running request back to
@@ -183,7 +190,7 @@ The scheduler fully deallocates the victim's blocks and re-prefills it from `wai
 - **No offload tier:** `_behind_settled_resumes()` returns `0`, so the victim goes to the front of `waiting`, as `appendleft` did.
 - **With an offload tier:** the victim is inserted behind the *leading run of settled offload resumes*, i.e. the requests at the head of `waiting` that are back in `WAITING` after a load that finished (or failed) and still holding blocks (`_is_offload_prefill_resume`). Those resumes already hold blocks, and a preempted head that cannot allocate stops admission, so putting the victim in front of them could starve the very resume whose blocks it needs. Requests still in `WAITING_FOR_REMOTE_KVS` (load in flight) inside that run are skipped over and do not end it, but the position is only advanced past them when a settled resume sits behind them; the scan stops at the first queued request that is neither. The victim therefore ends up ahead of all waiters outside that leading run (fresh requests, in-flight loads with no settled resume behind them, failed loads that kept no blocks); an in-flight load sandwiched between two settled resumes stays in front of it.
 
-**Parked partial prefills** follow the same rule. `_park_ready_offload_partial_prefills` moves a running sequence that the connector asks to park for a load (`should_park_partial_prefill_for_load`, e.g. a partial prefill that has reached a handoff boundary with a load pending) back to `waiting` as `WAITING_FOR_REMOTE_KVS`. It is inserted at `_behind_settled_resumes()` (parked requests keep their relative order), which is behind the leading settled resumes only when the connector is an offload tier and index 0 otherwise, instead of always at the front, so that they do not hide a settled resume from the admission probe, which reads only the first few queue entries.
+**Parked partial prefills** follow the same rule. `_park_ready_offload_partial_prefills` moves a running sequence that the connector asks to park for a load (`should_park_partial_prefill_for_load`, e.g. a partial prefill that has reached a handoff boundary with a load pending) back to `waiting` as `WAITING_FOR_REMOTE_KVS`. It is inserted at `_behind_settled_resumes()` (parked requests keep their relative order), which is behind the leading settled resumes only when the connector is an offload tier and index 0 otherwise, instead of always at the front, so that they do not stand in front of a settled resume, as admission and its probes read the queue in order.
 
 Settled resumes are promoted ahead of other waiters once, when a load completes or fails (`_prioritize_ready_remote_kv_requests`). Event-free ticks do not re-sort `waiting` (except `ATOM_SCHED_SHORTEST_FIRST_AGE_S`, whose sort runs every tick, keeps parked loads behind and keeps a preemption victim ahead of the requests it sorts); `preempt` and parking are the paths that insert at the head, and they queue behind the resumes.
 
@@ -453,7 +460,7 @@ Independently of the transfer, a model may ask that the forward finishing a prom
 
 *Rebuilt boundary* (a per-request state that holds only a request's trailing positions: the DSpark draft's window ring under `--dspark-config '{"draft_window_state": true}'`, which its state provider declares as a `StateRebuild`, `Config.state_rebuild`; None for every other config). Such a state is not the request's history: it holds the last `StateRebuild.tokens` positions (the ring's `ring_tokens`), and a prefill writes them from the target's hidden states row by row, so a forward starting at least that far before the prompt's end has written all of it by that end, with no image restored. An offload joint boundary (`BlockManager._joint_kv_boundary`) takes such a boundary in place of the furthest rung when it reaches further: `_rebuild_boundary` is the furthest boundary on the joint chunk grid that is `StateRebuild.tokens` or more before the end and past the blocks the HBM hit still holds, so every block the forward writes is the request's own. The request loads the tier's KV up to it and resumes there on a fresh state slot: the resume hash is none, the state leg is the forward itself (`OffloadJointRecord.rebuilds_state`), and the joint funnel and the `joint kv:` log line count it as `state_rebuilt`. Until the forward has passed the boundary plus `StateRebuild.resume_read_tokens` (the rows a resume from a checkpoint reads back: the draft's window), a resume would still read the fresh slot's previous occupant's rows, so no checkpoint is cut or kept below that point (`OffloadJointRecord.state_floor`, which `checkpoint_cut` and `checkpointers_at` read through `BlockManager.state_floor`); a cut may land on it. The floor outlives the boundary when the load lands and goes with it everywhere else (`drop_boundary`, `reset_joint`). A target's own state (`STATE_MODEL_TYPES`: GDN, KDA, the V4 compressor ring) is the request's history and is never rebuilt this way.
 
-An image holds part of a slot, not all of it (`PagedStateCheckpointSpec.image_bytes`, sized from `AttentionMetadataBuilder.checkpoint_image_bytes`). A resumer starts at the boundary the checkpoint was taken on, and a compressor that pools `ratio` tokens with no overlap begins its first pool exactly there — so every row it reads is one it writes, and the checkpoint owes it nothing. DeepSeek-V4's HCA state is 52% of a slot and entirely dead on that argument, which is what `EntryField.in_checkpoint=False` declares; the sliding windows next to it are a sliding window, so every row a window position reaches is carried. The rows *between* them are not: a class interleaves its layers' windows so one index formula can serve every layer of it, and the rows that construction skips are reachable by no `(layer, position)` pair at all, so nothing writes or reads them (`UnifiedPoolGeometry.entry_row_runs`). Leaving them out costs 17.3% of the entry on the DSpark configuration and makes the image no longer a subsequence of the slot's rows — which is why a reader at the wrong version would gather every window row shifted. Both rules are named in `layout_id` (`nocopy=`, `entry=packed`) and fenced by its version, because two workers disagreeing about either would read one image at two layouts. It holds only while every ratio the model declares divides the quantity a checkpoint is aligned to -- `kv_cache_block_size * decode_context_parallel_size`, not `block_size` -- which `_assert_ratios_divide_the_alignment` enforces at startup against `hf_config.compress_ratios`. Nothing downstream has to cooperate, which is what makes a decode boundary checkpointable at all — see below. The bytes still need a forward to move them, so `checkpoint` records the intent and keeps the record invisible in `COPYING` state. When the next real batch is built, `BlockManager.take_state_maintenance_ops` is the only drain: it returns one typed `StateMaintenanceOps` containing Active Slot relocations, checkpoint stores and checkpoint restores. `ScheduledBatch.state_maintenance_ops` carries that bundle, and `AttentionMetadataBuilder.build` issues every operation on the compute stream before the forward — one place every execution path passes through exactly once per batch. An empty batch does not drain the bundle. Publishing the checkpoint only after its store has ridden a real batch stops a resumer claiming bytes that do not exist yet.
+An image holds part of a slot, not all of it (`PagedStateCheckpointSpec.image_bytes`, sized from `AttentionMetadataBuilder.checkpoint_image_bytes`). A resumer starts at the boundary the checkpoint was taken on, and a compressor that pools `ratio` tokens with no overlap begins its first pool exactly there — so every row it reads is one it writes, and the checkpoint owes it nothing. DeepSeek-V4's HCA state is 52% of a slot and entirely dead on that argument, which is what `EntryField.in_checkpoint=False` declares; the sliding windows next to it are a sliding window, so every row a window position reaches is carried. The rows *between* them are not: a class interleaves its layers' windows so one index formula can serve every layer of it, and the rows that construction skips are reachable by no `(layer, position)` pair at all, so nothing writes or reads them (`UnifiedPoolGeometry.entry_row_runs`). Leaving them out costs 17.3% of the entry on the DSpark configuration and makes the image no longer a subsequence of the slot's rows — which is why a reader at the wrong version would gather every window row shifted. Both rules are named in `layout_id` (`nocopy=`, `entry=packed`) and fenced by its version, because two workers disagreeing about either would read one image at two layouts. It holds only while every ratio the model declares divides the quantity a checkpoint is aligned to -- `kv_cache_block_size * decode_context_parallel_size`, not `block_size` -- which `_assert_ratios_divide_the_alignment` enforces at startup against `hf_config.compress_ratios`. Nothing downstream has to cooperate, which is what makes a decode boundary checkpointable at all — see below. The bytes still need a forward to move them, so `checkpoint` records the intent and keeps the record invisible in `COPYING` state. When the next real batch is built, `BlockManager.take_state_maintenance_ops` is the only drain: it returns one typed `StateMaintenanceOps` containing Active Slot relocations, checkpoint stores and checkpoint restores. `ScheduledBatch.state_maintenance_ops` carries that bundle, and `AttentionMetadataBuilder.build` issues every operation except the post-forward stores on the compute stream before the forward — one place every execution path passes through exactly once per batch. The post-forward stores (`StateMaintenanceOps.post_forward_stores`, a P/D producer's late prompt-end anchor) run on the same stream right after the forward and its draft KV writes (`ModelRunner._run_post_forward_state_stores`). An empty batch does not drain the bundle. Publishing the checkpoint only after its store has ridden a real batch stops a resumer claiming bytes that do not exist yet.
 
 Under fork, when no second group is free the request can adopt the checkpoint group, spending it rather than sharing it. Copy never adopts PAGE fragments as an Active Slot: a hit first obtains a complete contiguous Active Slot and then gathers the checkpoint into it; without a free Active Slot, admission waits.
 
@@ -897,6 +904,7 @@ def num_tokens(self, value):
 | `atom/model_engine/scheduler.py` | `Scheduler`, `ScheduledBatch`, `ScheduledBatchOutput` — scheduling algorithm, postprocessing |
 | `atom/model_engine/engine_stats.py` | `EngineStats` — speculative-decode acceptance, prefix-cache hit, and throughput statistics |
 | `atom/model_engine/mixed_profile.py` | Real mixed attention workspace profiling before KV sizing |
+| `atom/spec_decode/aux_capture.py` | Runtime aux capture for compiled target forwards |
 | `atom/model_engine/block_manager.py` | `Block`, `BlockManager` — paged KV cache block pool, allocation/deallocation, prefix caching with xxhash64 |
 | `atom/model_engine/sequence.py` | `Sequence`, `SequenceStatus`, `SequenceType` — request lifecycle, token management, timing |
 | `atom/model_engine/request.py` | `RequestOutput` — streaming output dataclass with `request_id`, `output_tokens`, `finished`, `finish_reason` |
@@ -906,9 +914,10 @@ def num_tokens(self, value):
 ## Mixed prefill and decode on DeepSeek V4
 
 `--enable-mixed-prefill-decode` packs a batch as `[prefill | decode]`.
-The feature requires chunked prefill and supports DSpark.
-Other attention families, chunked prefill off, M-RoPE, TBO (including decode
-TBO), PCP, DCP, EPLB, TR_HYBRID graph modes, speculative methods other than
+The feature requires chunked prefill and supports DSpark and prefill TBO
+(`--enable-tbo`). Decode TBO (`--enable-tbo all`) remains refused.
+Other attention families, chunked prefill off, M-RoPE, PCP, DCP, EPLB,
+TR_HYBRID graph modes, speculative methods other than
 DSpark, and speculative decoding with pipeline parallelism are rejected at
 startup. RapidServe and P/D producer transports also reject the flag. For
 speculative decoding, any `kv_producer` role (including offload and nested
@@ -994,6 +1003,18 @@ The common builder exposes query lengths and decode spans. On a mixed step,
 the runner publishes decode-local query metadata in the main bank; V4 publishes
 the prefill spans independently in its private bank.
 
+TBO splits mixed batches only when the cut lies inside prefill. Its first
+microbatch is pure prefill and the second holds the remaining prefill tokens
+and every decode token. Both use the same carrier construction and SWA-mask
+rules as an unsplit mixed batch. Segment state is checked when that carrier
+is built, rather than repeatedly in every model layer.
+The builder stages, publishes, and finishes both segments before launching
+the TBO workers. Prefill microbatch metadata lives in the private prefill
+bank; the last mixed microbatch reuses the already-built decode metadata.
+DSpark aux hooks share one live-context rule for draft suppression, offsets,
+and token permutations. Eager fixed-buffer taps write directly; compiled
+target regions use an opaque operation so replay reads the current destination.
+
 ### Startup memory profiling
 
 Dummy warmup does not exercise V4 attention because KV has not been bound.
@@ -1030,6 +1051,11 @@ segment. The maximum layouts run at long context in a separate cold-cache
 pass that measures retained priming cache. Intermediate pure-decode probes
 run only at short context; their transient workspace does not scale with
 history length.
+When TBO is enabled, each profiling and serving-priming sequence runs both the
+configured mode and its unsplit fallback: a decode-only DP peer can veto
+splitting without reducing the token budget. Both modes retain cache in the
+same cold-cache priming pass, so their combined retained cache is budgeted.
+Both TBO flags are restored on exit, including when a forward fails.
 
 Old history can share a read-only zero page during this allocation profile;
 current writes use private pages and state slots. Temporary KV bindings are

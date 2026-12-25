@@ -160,7 +160,8 @@ class DraftMonoRunner(V41MonoDecodeRunner):
             )
         loaded = (w.shape[0], w.shape[1], w1.shape[1], float(norm.eps), True)
         if any(
-            (k.vocab, k.hidden, k.rank_r, k.eps, k.confidence) != loaded for k in keys
+            (k.vocab_shard_size, k.hidden, k.rank_r, k.eps, k.confidence) != loaded
+            for k in keys
         ):
             return f"(vocab, hidden, rank, eps, confidence) {loaded}, not the config's"
         return None

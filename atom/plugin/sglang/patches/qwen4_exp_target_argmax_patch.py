@@ -23,7 +23,12 @@ from atom.plugin.sglang.patches import qwen4_exp_rocm_patch
 
 logger = logging.getLogger(__name__)
 _TARGET = "sglang.srt.speculative.eagle_utils.eagle_sample"
-# Audited eagle_sample from SGLang release/v0.5.22 (baa9befa38).
+# Audited eagle_sample from SGLang v0.5.23. Against v0.5.22 the signature,
+# defaults and both greedy `torch.argmax(next_token_logits, dim=-1)` sites are
+# unchanged; the only difference is that the in-function imports of
+# chain_speculative_sampling_triton, tree_speculative_sampling_target_only and
+# top_k/top_p_renorm_prob moved to module-level globals, which the private
+# globals forward read-only (no STORE_GLOBAL).
 # On SGLang upgrades, manually review the function body, globals and hook contract
 # before updating this pin; changing only the hash is not a compatibility check.
 # Unknown bodies fall back to upstream. For the optional local source test, point
@@ -33,7 +38,7 @@ _TARGET = "sglang.srt.speculative.eagle_utils.eagle_sample"
 # sglang.kernels.ops.sampling.argmax once SGLANG_REF includes it.
 # Upstream route: https://github.com/sgl-project/sglang/pull/52766
 _EAGLE_SOURCE_SHA256 = (
-    "e77f221bb2d593781da8b847f5f0bef3bf08473b98a5ab0ec16d85c37e80d999"
+    "b497c62acadc5e7105795ba587b99276fecbb8cbe79e4a79ed975e1e1123147b"
 )
 _registered = False
 
@@ -133,18 +138,13 @@ def register_qwen4_exp_target_argmax():
     global _registered
     if _registered:
         return
-    try:
-        from sglang.srt.plugins.hook_registry import HookRegistry, HookType
-        from sglang.srt.speculative import eagle_utils
-    except ImportError:
-        logger.warning(
-            "Qwen4Exp target argmax: SGLang hooks unavailable; using upstream"
-        )
-        return
+    from sglang.srt.plugins.hook_registry import HookRegistry, HookType
+    from sglang.srt.speculative import eagle_utils
+
     _registered = True
-    if not getattr(eagle_utils, "_is_hip", False):
+    if not eagle_utils._is_hip:
         return
-    original = getattr(eagle_utils, "eagle_sample", None)
+    original = eagle_utils.eagle_sample
     patched = getattr(HookRegistry, "_patched", None)
     hooks = getattr(HookRegistry, "_hooks", None)
     if patched is None or hooks is None:
@@ -171,7 +171,7 @@ def register_qwen4_exp_target_argmax():
                 warned = True
             return current(verify_input, batch, logits_output, *args, **kwargs)
         if (
-            not qwen4_exp_rocm_patch._qwen4_exp_hip
+            not qwen4_exp_rocm_patch._qwen4_exp_loaded
             or batch.forward_mode.is_idle()
             or not batch.sampling_info.is_all_greedy
             or verify_input.tree_topk != 1

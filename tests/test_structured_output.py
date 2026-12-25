@@ -1030,6 +1030,43 @@ def test_a_call_cannot_open_in_a_free_body_after_any_whitespace(controller):
     assert not accepts(controller, compiled, nested)
 
 
+@pytest.mark.parametrize("target", ["#/$defs/X/default", "#/$defs/X/enum/0"])
+def test_a_ref_into_a_literal_carries_what_its_target_refers_to(controller, target):
+    """DSML's lexeme reads a ref's target as the schema it makes it, as K3's
+    does: the `#/$defs/Y` the target holds is carried, and the call compiles."""
+    x = {"default": {"$ref": "#/$defs/Y"}, "enum": [{"$ref": "#/$defs/Y"}]}
+    parameters = _strict_object(
+        {"a": {"$ref": target}},
+        **{"$defs": {"X": x, "Y": {"type": "integer"}}},
+    )
+    assert controller.compile(None, _strict_spec(parameters))
+
+
+def test_a_pointer_crosses_arrays_by_their_indices_only():
+    from atom.structured_output.schema import node_at
+
+    root = {"a": [{"b": 1}, {"b": 2}]}
+    assert node_at(["a", "1", "b"], root) == 2
+    # As llguidance reads an index: `+` and leading zeros are fine.
+    assert node_at(["a", "01", "b"], root) == node_at(["a", "+1", "b"], root) == 2
+    for part in ("-1", "1_0", " 1", "\u00b2"):  # only Python's int() reads these
+        assert node_at(["a", part], root) is None
+    # An index past what int() reads (4,300 digits) names nothing, no error.
+    assert node_at(["a", "1" * 4301], root) is None
+    assert node_at(["a", "0" * 4300 + "1", "b"], root) == 2
+
+
+def test_a_ref_into_a_definition_carries_what_its_other_branches_name(controller):
+    """`#/$defs/L/anyOf/0` carries all of `L`, and `M` that its other branch
+    names: the lexeme's safety check resolves every ref it carries."""
+    defs = {
+        "L": {"anyOf": [{"type": "integer"}, {"$ref": "#/$defs/M"}]},
+        "M": {"type": "string"},
+    }
+    parameters = _strict_object({"a": {"$ref": "#/$defs/L/anyOf/0"}}, **{"$defs": defs})
+    assert controller.compile(None, _strict_spec(parameters))
+
+
 def test_parameters_taking_one_enum_share_its_rule():
     """An enum behind a reference is one rule, not a copy per parameter."""
     from atom.structured_output.dsml_grammar import dsml_grammar

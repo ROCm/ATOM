@@ -18,7 +18,7 @@ import pytest
 import torch
 from torch import nn
 
-from atom.model_ops.rejection_sampler import VerifySampling
+from atom.model_ops.rejection_sampler import StepSampling
 from atom.model_ops.spec_sampling import sparse_q_store
 from atom.model_ops.spec_sampling.targets import IMPLEMENTED_ARCHS
 from atom.model_ops.spec_sampling.verify.layout import TILE
@@ -76,6 +76,9 @@ def proposer(
     monkeypatch.setattr(dspark_lossless, "get_gfx_runtime", lambda: "gfx950")
     prop = DSparkProposer.__new__(DSparkProposer)
     prop._fused_meta = False  # the generic block metadata path
+    # no confidence schedule (`uses_confidence_schedule`, read where the race
+    # arms; this stand-in's whole-vocab draft then takes the top-n draft)
+    prop._confidence_schedule = False
     prop.config = SimpleNamespace(
         max_num_seqs=MAX_BS,
         pipeline_parallel_size=pp,
@@ -155,6 +158,7 @@ def stage(prop, scheduled_batch, *, verifiable=True, verifies=True):
         g,
         drafts_verifiable=verifiable,
         verifies=verifies,
+        running_bs=len(scheduled_batch.req_ids),
     )
     return {name: g.counts[g.indices[name]] for name in LOSSLESS}
 
@@ -356,7 +360,7 @@ def test_the_rejection_sampler_owns_the_verify_scratch_and_warmup(
         VOCAB_SIZE,
         torch.bfloat16,
         "cpu",
-        block=block,
+        spec=rs_mod.RatioVerifySpec(block, True),
         vocab_shard_counts=vocab_shard_counts,
     )
     renorm = sampler._ratio_scratch.work.renorm
@@ -520,8 +524,8 @@ def test_the_verify_reads_the_store_and_each_requests_first_q_row(monkeypatch):
     stage(prop, batch([1, 2]))
     stage(prop, batch([2, 1]))
     temps, top_ks, top_ps = torch.ones(2), 5, torch.tensor([0.9, 0.7])
-    sampling = VerifySampling(temps, top_ks, top_ps, False, False, False)
-    ratio = prop.lossless.verify_inputs(2, sampling)
+    sampling = StepSampling(temps, top_ks, top_ps, False, False, False)
+    ratio = prop.lossless.verify_inputs(2, sampling).ratio
     # The sparse store itself; the verify borrows nothing of the draft's.
     assert ratio.q_store is prop.lossless.q_store
     # The step the last stage published: this forward's draft and verify key.
