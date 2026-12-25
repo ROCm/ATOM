@@ -64,15 +64,12 @@ def test_a_pause_leaves_the_collector_as_it_found_it(enabled):
     """A recorder pauses inside `ModelRunner`'s pause: turning the collector on
     there would leave the rest of that capture unguarded."""
     (gc.enable if enabled else gc.disable)()
-    try:
-        with gc_paused():
-            assert not gc.isenabled()
-        assert gc.isenabled() is enabled
-        with pytest.raises(RuntimeError), gc_paused():
-            raise RuntimeError
-        assert gc.isenabled() is enabled
-    finally:
-        gc.enable()
+    with gc_paused():
+        assert not gc.isenabled()
+    assert gc.isenabled() is enabled
+    with pytest.raises(RuntimeError), gc_paused():
+        raise RuntimeError
+    assert gc.isenabled() is enabled
 
 
 def test_freezing_takes_the_live_heap_out_of_the_collectors_reach():
