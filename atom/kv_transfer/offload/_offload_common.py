@@ -161,8 +161,8 @@ class ForwardFence:
     """One connector step's event, behind every forward enqueued before it.
 
     `start_load_kv` resets it, and the step's first leg that needs it records it.
-    Every leg, loads and saves of KV and of state, is handed that one event: no
-    forward is enqueued between them.
+    Every leg that needs it, loads and saves of KV and of state, is handed that
+    one event: no forward is enqueued between them.
     """
 
     __slots__ = ("_event", "_failure_logged", "_recorded")

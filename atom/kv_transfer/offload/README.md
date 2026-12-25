@@ -1093,14 +1093,15 @@ Runs in each TP-rank worker. It does the actual byte movement.
   admission pool, and fingerprint; partial initialization fails startup.
 - **`start_load_kv(metadata)`** — enqueues each load on `_load_executor` and each
   save on `_save_executor`. One CUDA event per step (`ForwardFence`), recorded on
-  the dispatching stream, goes to every load and save of that step
-  (`producer_event`). A dense save thread waits for it on the host before it reads
-  KV, and forwards it through `engine.store(producer_event=...)` so
-  `batched_from_gpu` orders its pack stream after the producing forward too. The
-  load thread waits for it before it writes (see [Load fence](#load-fence)).
-  DSV4 also issues its source-safe D2D SLOT snapshot on the current stream, with
-  an event of its own, before returning; all subsequent D2H, PAGE transfer,
-  encoding, and publication work stays on the executors.
+  the dispatching stream, goes to every load and save of that step that needs it
+  (`producer_event`); a Store or UMBP load does not. A dense save thread waits for
+  it on the host before it reads KV, and forwards it through
+  `engine.store(producer_event=...)` so `batched_from_gpu` orders its pack stream
+  after the producing forward too. The load thread waits for it before it writes
+  (see [Load fence](#load-fence)). DSV4 also issues its source-safe D2D SLOT
+  snapshot on the current stream before returning, and that save waits on the
+  snapshot's own event; all subsequent D2H, PAGE transfer, encoding, and
+  publication work stays on the executors.
 - **`_do_load_req` / `_do_save_req`** — run on the daemon threads. They call
   `engine.retrieve()` / `engine.store()`, which flow through the ATOM GPU
   connector. Stateful save performs PAGE before sidecar put. Stateful load

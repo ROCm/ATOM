@@ -1346,9 +1346,8 @@ class AtomLMCacheOffloadConnector(KVConnectorBase_V1, SupportsHMA):
 
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs: Any) -> None:
         metadata = self._get_connector_metadata()
-        inner = getattr(metadata, "inner", None)
-        if inner is not None:
-            self._worker.start_load_kv(inner)
+        # On every step: it also starts the fence the KDA loads wait on.
+        self._worker.start_load_kv(metadata.inner)
         self._dispatch_kda_loads(metadata)
         self._stash_kda_stores(metadata)
         # ``kv_connector_no_forward`` builds a context with no attention

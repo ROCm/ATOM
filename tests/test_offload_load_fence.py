@@ -21,7 +21,11 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
-from test_lmcache_offload_v4_page_slot import _load_request, _sidecar_blob
+from test_lmcache_offload_v4_page_slot import (
+    _load_request,
+    _save_request,
+    _sidecar_blob,
+)
 from test_lmcache_offload_v4_page_slot import _worker as _dsv4_worker
 from wait_helpers import WAIT_S, wait_until
 
@@ -30,8 +34,9 @@ from atom.kv_transfer.disaggregation.types import (
     SaveOperationId,
     StateStoreOperationId,
 )
-from atom.kv_transfer.offload._offload_common import ForwardFence
+from atom.kv_transfer.offload._offload_common import ForwardFence, wait_forward_fence
 from atom.kv_transfer.offload.dense.connector import DenseOffloadConnector
+from atom.kv_transfer.offload.hybrid.dsv4.connector import DSV4_PAGE_SAVE_CHANNEL
 from atom.kv_transfer.offload.hybrid.kimi_k3.connector import (
     STATE_INDEX_CHANNEL,
     KimiK3OffloadConnector,
@@ -373,9 +378,12 @@ def _add_save(path):
     return save.save_operation
 
 
-@pytest.mark.parametrize("save_first", [False, True])
 @pytest.mark.parametrize("lost", [False, True])
-@pytest.mark.parametrize("leg", ["dense", "k3-joint", "dsv4-both"])
+@pytest.mark.parametrize(
+    "leg, save_first",
+    # K3's state loads and DSV4's loads always go out ahead of the saves.
+    [("dense", False), ("dense", True), ("k3-joint", False), ("dsv4-both", False)],
+)
 def test_a_steps_loads_and_saves_share_one_fence(monkeypatch, leg, save_first, lost):
     """Whichever needs it first records it. Lost, it fails all, and each reports."""
     gpu = PendingForward(monkeypatch)
@@ -397,10 +405,31 @@ def test_a_steps_loads_and_saves_share_one_fence(monkeypatch, leg, save_first, l
     assert path.worker._engine.stored == ([] if lost else ["saved"])
     assert (output.failed_loading if lost else output.finished_loading) == path.ids
     assert set(gpu.writes) == (set() if lost else path.writes) and gpu.misuse == []
+    reported = {(c.channel, c.succeeded) for c in output.connector_completions}
     if leg == "k3-joint":
         assert codec.stored == ([] if lost else [(4, 5)])
-        reported = {(c.channel, c.succeeded) for c in output.connector_completions}
         assert (STATE_INDEX_CHANNEL, not lost) in reported
+    if leg == "dsv4-both":
+        assert (DSV4_PAGE_SAVE_CHANNEL, not lost) in reported
+
+
+def test_a_dsv4_save_waits_on_its_snapshot_not_on_the_steps_fence(monkeypatch):
+    """The snapshot is gathered after the loads' event was recorded, and the save
+    reads the row it fills."""
+    gpu = PendingForward(monkeypatch)
+    gpu.finish()
+    path = _dsv4(gpu, page=True)
+    path.metadata.add_request(_save_request())
+    saves, submit = [], path.worker._save_executor.submit
+    path.worker._save_executor.submit = lambda *args: (
+        saves.append(args),
+        submit(*args),
+    )
+    path.worker.start_load_kv(path.metadata)
+    path.close()
+    fence, snapshot = gpu.events
+    ((_run, _req, producer_event, row, *_),) = saves
+    assert producer_event is snapshot is row.ready_event and fence is not snapshot
 
 
 @pytest.mark.parametrize("leg", ["dense", "k3-joint", "dsv4-page"])
@@ -416,6 +445,46 @@ def test_a_lost_fence_is_logged_once_until_one_is_recorded(monkeypatch, caplog, 
         logged.append(caplog.text.count("forward fence creation failed"))
     path.close()
     assert logged == [1, 1, 1, 2] and len(gpu.events) == 4
+
+
+def test_a_lost_fence_stays_lost_for_the_step(monkeypatch):
+    """No leg gets the last step's event, or one a later attempt recorded."""
+    gpu = PendingForward(monkeypatch)
+    fence = ForwardFence()
+    first = fence.record()
+    assert first is fence.record() is gpu.events[0]
+    fence.reset()
+    gpu.fail_records = 1
+    assert [fence.record(), fence.record()] == [None, None]
+    fence.reset()
+    assert fence.record() is gpu.events[2]
+    for transfer in ("load", "save"):
+        with pytest.raises(ValueError, match=f"a {transfer} was handed no"):
+            wait_forward_fence(None, transfer)
+
+
+def test_the_kv_leg_goes_out_when_a_state_leg_raises(monkeypatch):
+    gpu = PendingForward(monkeypatch)
+    gpu.finish()
+    path = _joint(gpu, KimiK3OffloadConnector)
+
+    def raises(_metadata):
+        raise MemoryError
+
+    path.worker._start_state_loads = raises
+    with pytest.raises(MemoryError):
+        path.worker.start_load_kv(path.metadata)
+    path.close()
+    assert gpu.writes == [("kv", (10, 11))]
+
+
+def test_a_dense_save_without_a_fence_reads_nothing(monkeypatch):
+    path = _kv(PendingForward(monkeypatch), DenseOffloadConnector)
+    _add_save(path)
+    with pytest.raises(ValueError, match="no forward fence"):
+        path.worker._do_save_req(path.metadata.requests[-1], producer_event=None)
+    path.close()
+    assert path.worker._engine.stored == []
 
 
 @pytest.mark.parametrize(
