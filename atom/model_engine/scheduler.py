@@ -1307,6 +1307,7 @@ class Scheduler:
         self._early_copy_at_arrival = envs.ATOM_POOL_ASK_ASYNC
         # ATOM_POOL_RESERVE_PASSES, 0 with a pool that copies nothing in.
         self._reserve_passes = self.block_manager.reserve_passes
+        self._reserve_newest = envs.ATOM_POOL_RESERVE_NEWEST
         # How long a pass with nothing to run anywhere in the group waits for
         # this rank's copies in flight (`_await_arriving_copies`); 0 = never.
         self._pool_copy_wait_s = max(0, envs.ATOM_POOL_COPY_WAIT_MS) / 1000.0
@@ -5544,7 +5545,11 @@ class Scheduler:
         not fit ends the walk: nobody behind it takes the room it waits for.
         One held at the P/D admission gate (`admission_ready`) reserves
         nothing, and one held there again lets go of what it holds: D may have
-        room for a later one first, which needs it."""
+        room for a later one first, which needs it.
+
+        ATOM_POOL_RESERVE_NEWEST, another order: those that waited
+        ATOM_PREFILL_ORDER_MAX_WAIT_S by arrival, those reserved already, then
+        the newest first."""
         bm = self.block_manager
         a_pass = self.max_num_batched_tokens
         left = self._reserve_passes * a_pass
@@ -5558,7 +5563,16 @@ class Scheduler:
                 and not ready(seq)
             ):
                 bm.drop_reservation(seq)
-        for seq in sorted(self.waiting, key=lambda seq: seq.arrive_time):
+        oldest = time.time() - self._prefill_order_max_wait_s
+
+        def order(seq: Sequence) -> tuple[int, float]:
+            if not self._reserve_newest or seq.arrive_time <= oldest:
+                return (0, seq.arrive_time)
+            if bm.is_reserved(seq):
+                return (1, seq.arrive_time)
+            return (2, -seq.arrive_time)
+
+        for seq in sorted(self.waiting, key=order):
             if not bm.is_reserved(seq):
                 if seq.status != SequenceStatus.WAITING or seq.block_table:
                     continue

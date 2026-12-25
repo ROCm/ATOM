@@ -2545,6 +2545,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # _ORDER_PROBE_COPIES, _REFRESH_LOCAL_PREFIX, _COPY_INPASS_WAIT_MS and
     # _EARLY_COPY with its _SCAN and _FIFO, which do nothing with it. 0: off.
     "ATOM_POOL_RESERVE_PASSES": lambda: _int_env("ATOM_POOL_RESERVE_PASSES", 0),
+    # With ATOM_POOL_RESERVE_PASSES, 1: the newest waiting request reserves
+    # first, not the oldest: in a long queue its prefix is the one still in some
+    # pool's HBM. One that waited ATOM_PREFILL_ORDER_MAX_WAIT_S goes before them.
+    "ATOM_POOL_RESERVE_NEWEST": lambda: _flag_env("ATOM_POOL_RESERVE_NEWEST"),
     # Share of the KV pool's usable blocks a prefill admission leaves free or
     # cached once the request has taken its blocks (`BlockManager._evaluate`).
     # A prefill engine whose pool is a write-back L1 cache (a UMBP pool shared

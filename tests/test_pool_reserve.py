@@ -73,10 +73,10 @@ class Rank:
         self.arrived = time.time()
         self.sent = []  # finished prompts whose blocks D has not taken yet
 
-    def add(self, *seqs):
+    def add(self, *seqs, waited=0):
         for seq in seqs:
             self.arrived += 1
-            seq.arrive_time = self.arrived
+            seq.arrive_time = self.arrived - waited
             self.sched.add(seq)
 
     def asks(self):
@@ -193,6 +193,7 @@ def make(monkeypatch):
 
 
 ON_OFF = pytest.mark.parametrize("passes", [0, 3], ids=["off", "on"])
+ORDERS = pytest.mark.parametrize("newest", [0, 1], ids=["arrival", "newest"])
 
 
 # -- three ways to lose a whole prefix ---------------------------------------- #
@@ -285,16 +286,44 @@ def test_full_of_long_prompts_each_runs_whole_and_none_deadlocks(make, seq_facto
     assert b.drained() == {s.id: 24 for s in seqs}
 
 
-def test_the_first_in_line_gets_the_room_the_others_wait_behind(make, seq_factory):
+@ORDERS
+def test_the_newest_is_reserved_first_after_one_that_waited_too_long(
+    make, seq_factory, newest
+):
+    _, b = make(passes=2, blocks=400, RESERVE_NEWEST=newest)
+    b.sched.max_num_seqs = 0
+    running = [b.kv.pop() for _ in range(400)]  # every block taken
+    for block_id in running:
+        b.kv.allocate(block_id)
+    seqs = [seq_factory(prompt(i, 6)) for i in range(1, 6)]  # 1.5 passes each
+    b.add(*seqs)
+    seqs[1].arrive_time -= 1000
+    assert not b.bm._reservations
+    for block_id in running:
+        b.kv.free(block_id)
+    b.step()
+    ahead = [1, 4] if newest else [0, 1]
+    assert [i for i, s in enumerate(seqs) if b.bm.is_reserved(s)] == ahead
+    later = seq_factory(prompt(6, 6))  # two passes are held already
+    b.add(later)
+    b.step()
+    assert not b.bm.is_reserved(later) and len(b.bm._reservations) == 2
+
+
+@ORDERS
+def test_the_first_in_line_gets_the_room_the_others_wait_behind(
+    make, seq_factory, newest
+):
     """A prompt that needs most of the pool against a stream of short ones: it
-    is reserved as soon as what holds the pool is done, none behind it first."""
-    store, b = make(passes=8)
+    is reserved as soon as what holds the pool is done, none behind it first.
+    With the newest first, once it waited too long."""
+    store, b = make(passes=8, RESERVE_NEWEST=newest)
     put(store, seq_factory(prompt(1, 50)))
     ahead = [seq_factory(prompt(i, 6)) for i in (2, 3, 4)]
     b.add(*ahead)
     b.step(pull=False)
     long = seq_factory(prompt(1, 50) + [7, 8])
-    b.add(long)
+    b.add(long, waited=1000 * newest)
     later, n = [], 0
     while long.id not in b.hits:
         n += 1
@@ -309,16 +338,20 @@ def test_the_first_in_line_gets_the_room_the_others_wait_behind(make, seq_factor
     assert all(s.id in b.hits for s in later)
 
 
-def test_a_stream_of_small_requests_does_not_starve_a_long_one(make, seq_factory):
+@ORDERS
+def test_a_stream_of_small_requests_does_not_starve_a_long_one(
+    make, seq_factory, newest
+):
     """Small ones may be reserved past the passes ahead, but the long one is
-    measured against what arrived before it alone."""
-    store, b = make(passes=1, blocks=400)
+    measured against what arrived before it alone. With the newest first, once
+    it waited too long."""
+    store, b = make(passes=1, blocks=400, RESERVE_NEWEST=newest)
     put(store, seq_factory(prompt(1, 50)))
     first = seq_factory(prompt(2, 20))  # five passes of work
     long = seq_factory(prompt(1, 50) + [7, 8])
     b.add(first)
     b.step()
-    b.add(long)
+    b.add(long, waited=1000 * newest)
     for n in range(40):
         b.add(seq_factory(prompt(10 + n, PASS)))  # one pass each: at capacity
         b.step()
@@ -405,21 +438,36 @@ def test_the_default_order_reaches_one_reserved_behind_many_that_wait(
     b.drained()
 
 
-def test_one_held_at_the_admission_gate_reserves_nothing(make, seq_factory):
-    """D has room for the third first: the two before it must not hold the room
-    it needs here."""
-    store, b = make(passes=3)
+def test_the_default_order_reaches_the_newest_reserved_first(make, seq_factory):
+    """Thirty wait, and the newest hold the pool: behind more heads than
+    admission walks past."""
+    store, b = make(passes=3, blocks=100, RESERVE_NEWEST=1)
+    b.sched._prefill_order = "fcfs"
+    for i in range(1, 31):
+        put(store, seq_factory(prompt(i, 24)))
+    seqs = [seq_factory(prompt(i, 24) + [7, 8]) for i in range(1, 31)]
+    b.sched.waiting.extend(seqs)
+    for i, s in enumerate(seqs):
+        s.arrive_time = b.arrived - 31 + i
+    assert b.drained() == {s.id: 24 for s in seqs}
+
+
+@ORDERS
+def test_one_held_at_the_admission_gate_reserves_nothing(make, seq_factory, newest):
+    """D has room for one of the three first: the two others must not hold the
+    room it needs here."""
+    store, b = make(passes=3, RESERVE_NEWEST=newest)
     for i in (1, 2, 3):
         put(store, seq_factory(prompt(i, 24)))
     seqs = [seq_factory(prompt(i, 24) + [7, 8]) for i in (1, 2, 3)]
-    ready = {seqs[2].id}
+    first = seqs[0 if newest else 2]
+    ready = {first.id}
     b.sched.kv_connector = _ConnectorStub()
     b.sched.kv_connector.admission_ready = lambda seq: seq.id in ready
     b.add(*seqs)
-    assert [b.bm.is_reserved(s) for s in seqs] == [False, False, True]
-    assert b.until(seqs[2], passes=6) and b.hits == {seqs[2].id: 24}
+    assert [s for s in seqs if b.bm.is_reserved(s)] == [first]
+    assert b.until(first, passes=6) and b.hits == {first.id: 24}
     ready.update(s.id for s in seqs)
-    b.until(seqs[1])
     assert b.drained() == {s.id: 24 for s in seqs}
 
 
@@ -513,12 +561,20 @@ def test_one_refused_for_want_of_a_state_slot_keeps_what_it_holds(
     assert b.hits[seq.id] == 24
 
 
+@ORDERS
 @pytest.mark.parametrize("seed", range(12))
-def test_random_load_with_images_gone_never_stops(make, seq_factory, resumes_at, seed):
+def test_random_load_with_images_gone_never_stops(
+    make, seq_factory, resumes_at, seed, newest
+):
     """Prompts up to most of the pool, a third of them resuming from less than
     is here, turns of one session at once, no headroom to hide behind."""
     rng = random.Random(seed)
-    store, b = make(passes=rng.choice([1, 3, 24]), headroom=rng.choice([0, 0.15]))
+    store, b = make(
+        rng.choice([1, 3, 24]),
+        headroom=rng.choice([0, 0.15]),
+        RESERVE_NEWEST=newest,
+    )
+    b.arrived -= 90 * newest  # the first 30 waited too long
     size = {i: rng.randint(28, 42) for i in range(1, 4)}
     size |= {i: rng.randint(4, 20) for i in range(4, 8)}
     for i, n in size.items():
@@ -694,10 +750,16 @@ def test_the_grant_must_be_on_this_thread(make):
         make(passes=3, ASK_PROBE_ONLY=0)
 
 
+@ORDERS
 @pytest.mark.parametrize("seed", range(12))
-def test_random_load_every_request_runs_on_all_the_pools_had(make, seq_factory, seed):
+def test_random_load_every_request_runs_on_all_the_pools_had(
+    make, seq_factory, seed, newest
+):
     rng = random.Random(seed)
-    store, b = make(passes=rng.choice([1, 2, 4]), headroom=rng.choice([0, 0.15]))
+    store, b = make(
+        rng.choice([1, 2, 4]), headroom=rng.choice([0, 0.15]), RESERVE_NEWEST=newest
+    )
+    b.arrived -= 90 * newest  # the first 30 waited too long
     size = {i: rng.randint(4, 40) for i in range(1, 7)}
     for i, n in size.items():
         put(store, seq_factory(prompt(i, n)))
