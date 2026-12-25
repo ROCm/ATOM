@@ -22,11 +22,7 @@ import time
 import uuid
 from datetime import timedelta
 
-from atom.process_env import (
-    clear_inherited_rocprofiler_env,
-    gpu_worker_env,
-    scoped_env,
-)
+from atom.process_env import gpu_worker_env, scoped_env
 from atom.utils import envs, get_mp_context, shutdown_all_processes
 
 logger = logging.getLogger("atom")
@@ -212,7 +208,6 @@ def serve_remote_tp_ranks(engine_args) -> int:
     config.parallel_config.tensor_parallel_rank = start
 
     ctx = get_mp_context()
-    clear_inherited_rocprofiler_env()
     procs = []
     for rank in ranks:
         label = f"ModelRunner{rank}/{proc_num}"

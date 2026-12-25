@@ -74,7 +74,7 @@ from atom.multimodal.registry import get_native_multimodal_processor, keeps_alph
 from atom.observability.tracing import TraceMiddleware, set_request_id
 from atom.observability.tracing import initialize as initialize_tracing
 from atom.observability.tracing import shutdown as shutdown_tracing
-from atom.process_env import clear_inherited_rocprofiler_env, scoped_env
+from atom.process_env import scoped_env
 from atom.sampling_params import RequiredChannel, is_greedy
 from atom.structured_output import is_structured
 from atom.structured_output.validation import (
@@ -5263,7 +5263,6 @@ def _start_frontend_workers(args) -> None:
         engine.core_mgr._flush_stream_batch_fn, hub.flush
     )
     ctx = multiprocessing.get_context("spawn")
-    clear_inherited_rocprofiler_env()
     processes = []
     with _frontend_allocator_env() as allocator:
         for index in range(args.api_server_count):
