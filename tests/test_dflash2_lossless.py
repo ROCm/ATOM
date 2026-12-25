@@ -219,3 +219,142 @@ def test_arm_ratio_compiles_the_verify_at_the_stores_q_width(
         else num_q_candidates
     )
     assert warmed_candidates == expected
+
+
+def test_request_proposal_and_support_ignore_unrelated_staging_steps(monkeypatch):
+    with atom_under_stubs() as load:
+        selector = load("atom.models.dflash2.selector")
+        DFlash2Lossless = load("atom.spec_decode.dflash2_lossless").DFlash2Lossless
+
+    def full_seed_boundary(probabilities, _ids, seeds, draw_counter_positions, out):
+        folded = seeds ^ (seeds >> 32) ^ draw_counter_positions
+        uniforms = ((folded & 0xFFFF).float() + 0.5) / 65536.0
+        chosen = torch.searchsorted(
+            probabilities.cumsum(-1), uniforms[:, None], right=False
+        ).squeeze(-1)
+        out.copy_(chosen.to(torch.int32))
+
+    monkeypatch.setattr(selector, "_dflash2_philox_select", full_seed_boundary)
+    proposer = SimpleNamespace(
+        config=SimpleNamespace(max_num_seqs=4),
+        draft_tokens_per_seq=7,
+        model=SimpleNamespace(candidate_selector=SimpleNamespace(top_k=16)),
+        device=torch.device("cpu"),
+        metadata_buffers={},
+    )
+    state = DFlash2Lossless(proposer)
+    state.bind_target(
+        {"temperatures": SimpleNamespace(gpu=torch.full((4,), 0.8))},
+        SimpleNamespace(
+            model=SimpleNamespace(bind_dflash2_sampling=lambda _binding: None)
+        ),
+    )
+
+    class Group:
+        def set_counts(self, _counts):
+            pass
+
+    epoch = 0
+
+    def stage(req_ids, *, drafts=True):
+        nonlocal epoch
+        # The proposal stream must ignore this global staging epoch. Use int64
+        # here so a stale shift/xor dependency cannot be hidden by int32 overflow.
+        state.seed = SimpleNamespace(np=np.asarray([epoch], dtype=np.int64))
+        epoch += 1
+        state.stage(
+            SimpleNamespace(
+                req_ids=req_ids,
+                temperatures=np.full(len(req_ids), 0.8, dtype=np.float32),
+                is_final_chunk=None,
+            ),
+            len(req_ids),
+            Group(),
+            drafts_verifiable=drafts,
+            verifies=False,
+            running_bs=len(req_ids),
+        )
+        for buffer in (state.request_seeds, state.q_row_base):
+            buffer.gpu[: len(req_ids)].copy_(
+                torch.from_numpy(buffer.np[: len(req_ids)])
+            )
+
+    def publish(req_ids):
+        stage(req_ids)
+        state.staging.consume()
+        state.binding.draw_counter_positions[: len(req_ids)].copy_(
+            torch.stack(
+                [torch.arange(7, dtype=torch.int64) + req_id * 10 for req_id in req_ids]
+            )
+        )
+        candidates = torch.stack(
+            [
+                torch.arange(7 * 16, dtype=torch.int64).view(7, 16) + req_id * 1000
+                for req_id in req_ids
+            ]
+        )
+        edges = torch.stack(
+            [
+                torch.arange(7 * 16 * 16, dtype=torch.float32).view(7, 16, 16)
+                * (req_id + 1)
+                / 1000
+                for req_id in req_ids
+            ]
+        )
+        path = state.binding.sample_and_publish(candidates, edges)
+        result = {}
+        for row, req_id in enumerate(req_ids):
+            base = int(state.q_row_base.np[row])
+            result[req_id] = (
+                int(state.request_seeds.np[row]),
+                path.token_ids[row].clone(),
+                tuple(tensor[base : base + 7].clone() for tensor in state.q_store),
+            )
+        return result
+
+    first = publish([11, 29])
+    stage([101])
+    state.staging.consume()
+    stage([202], drafts=False)  # dummy/align-only stage still advances its epoch
+    state.staging.consume()
+    reordered = publish([29, 11])
+
+    for req_id in (11, 29):
+        assert reordered[req_id][0] == first[req_id][0]
+        torch.testing.assert_close(reordered[req_id][1], first[req_id][1])
+        for actual, expected in zip(reordered[req_id][2], first[req_id][2]):
+            torch.testing.assert_close(actual, expected)
+
+
+def test_sampled_dflash_ratio_path_logs_first_runtime_hit(caplog):
+    with atom_under_stubs() as load:
+        StepSampling = load("atom.model_ops.rejection_sampler").StepSampling
+    state = _state(max_num_seqs=2)
+    state.bind_target(
+        {"temperatures": SimpleNamespace(gpu=torch.ones(2))},
+        SimpleNamespace(
+            model=SimpleNamespace(bind_dflash2_sampling=lambda _binding: None)
+        ),
+    )
+
+    class Group:
+        def set_counts(self, _counts):
+            pass
+
+    state.stage(
+        SimpleNamespace(
+            req_ids=[1],
+            temperatures=np.asarray([0.8], dtype=np.float32),
+            is_final_chunk=None,
+        ),
+        1,
+        Group(),
+        drafts_verifiable=True,
+        verifies=True,
+        running_bs=1,
+    )
+    with caplog.at_level("INFO"):
+        sampling = StepSampling(torch.ones(1), None, None, False, False, False)
+        state.verify_inputs(1, sampling)
+        state.verify_inputs(1, sampling)
+    assert caplog.messages.count("DFlash2 sparse-q ratio verification active") == 1

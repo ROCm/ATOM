@@ -12,6 +12,8 @@ from types import SimpleNamespace
 import pytest
 
 from atom.config import Config, SpeculativeConfig, get_hf_config
+from atom.spec_decode.block_drafter import DFLASH2_BLOCK_DRAFTER
+from atom.spec_decode.dflash2_contract import validate_dflash2_admission
 
 # `Qwen/Qwen3.8-27B`'s config.json, its vision tower left out.
 _QWEN38_TARGET = {
@@ -172,3 +174,116 @@ def test_native_admission_refuses_a_multimodal_draft(tmp_path, qwen38_target):
 
     with pytest.raises(ValueError, match="multimodal draft"):
         _config(spec, qwen38_target)._dflash2_admission()
+
+
+def test_speculative_config_preserves_native_dflash2_without_dspark_rewrite():
+    dflash = {
+        "block_size": 8,
+        "target_layer_ids": [5, 19, 33, 47, 61],
+        "mask_token_id": 248070,
+        "conv_kernel_size": 2,
+        "conv_group_size": 16,
+        "selector_rank": 256,
+        "selector_top_k": 16,
+    }
+    hf = SimpleNamespace(
+        model_type="qwen3",
+        architectures=["DFlash2DraftModel"],
+        dflash_config=dflash.copy(),
+    )
+    SpeculativeConfig.hf_config_override(hf, model_path=None)
+    assert hf.architectures == ["DFlash2DraftModel"]
+    assert hf.dflash_config == dflash
+    assert hf.dspark_target_layer_ids == dflash["target_layer_ids"]
+    assert not getattr(hf, "dspark_with_draft", False)
+
+    spec = SpeculativeConfig.__new__(SpeculativeConfig)
+    spec.method = "dflash"
+    spec.draft_model_hf_config = hf
+    spec.block_drafter_profile = DFLASH2_BLOCK_DRAFTER
+    assert spec.use_block_drafter_with_draft()
+    assert not spec.use_dspark()
+
+
+@pytest.mark.parametrize(
+    ("method", "architecture"),
+    [
+        ("dspark", "DFlash2DraftModel"),
+        ("dflash", "K3DSparkGQAModel"),
+    ],
+)
+def test_dflash2_architecture_and_public_method_must_match(method, architecture):
+    hf = SimpleNamespace(
+        model_type="qwen3",
+        architectures=[architecture],
+        dflash_config={
+            "block_size": 8,
+            "target_layer_ids": [5, 19, 33, 47, 61],
+            "mask_token_id": 248070,
+            "conv_kernel_size": 2,
+            "conv_group_size": 16,
+            "selector_rank": 256,
+            "selector_top_k": 16,
+        },
+    )
+    with pytest.raises(ValueError, match="method dflash|DFlash2DraftModel"):
+        SpeculativeConfig(
+            method=method,
+            model="draft",
+            num_speculative_tokens=7,
+            draft_model_hf_config=hf,
+        )
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"pipeline_parallel_size": 2}, "pipeline parallel"),
+        ({"prefill_context_parallel_size": 2}, "PCP|prefill context"),
+        ({"enable_mixed_prefill_decode": True}, "mixed prefill"),
+    ],
+)
+def test_dflash2_parallel_runtime_restrictions_fail_fast(change, message):
+    draft = SimpleNamespace(
+        architectures=["DFlash2DraftModel"],
+        model_type="qwen3",
+        hidden_size=5120,
+        vocab_size=248320,
+        num_hidden_layers=5,
+        num_attention_heads=32,
+        num_key_value_heads=8,
+        head_dim=128,
+        intermediate_size=17408,
+        num_target_layers=64,
+        layer_types=["sliding_attention"] * 5,
+        sliding_window=2048,
+        max_position_embeddings=262144,
+        rope_parameters={"rope_theta": 10000000, "rope_type": "default"},
+        attention_bias=False,
+        rms_norm_eps=1e-6,
+        hidden_act="silu",
+        dflash_config={
+            "block_size": 8,
+            "target_layer_ids": [5, 19, 33, 47, 61],
+            "mask_token_id": 248070,
+            "conv_kernel_size": 2,
+            "conv_group_size": 16,
+            "selector_rank": 256,
+            "selector_top_k": 16,
+        },
+    )
+    target = SimpleNamespace(
+        architectures=["Qwen3_5ForConditionalGeneration"],
+        model_type="qwen3_5",
+        hidden_size=5120,
+        vocab_size=248320,
+        num_hidden_layers=64,
+    )
+    runtime = {
+        "pipeline_parallel_size": 1,
+        "prefill_context_parallel_size": 1,
+        "enable_mixed_prefill_decode": False,
+    }
+    runtime.update(change)
+    with pytest.raises(ValueError, match=message):
+        validate_dflash2_admission(draft, target, 7, **runtime)
