@@ -208,7 +208,7 @@ def test_the_layout_id_tells_page_fields_apart(other):
 
 
 @pytest.mark.parametrize(
-    "window, block_size, ratio, num_spec, rows",
+    "window, block_size, ratio, num_spec, raw_rows_per_page",
     [
         (None, 64, 4, 3, 16),  # the default window, MTP 3
         ("16", 64, 4, 0, 16),
@@ -230,13 +230,13 @@ def test_the_layout_id_tells_page_fields_apart(other):
     ],
 )
 def test_the_raw_key_window_rows_a_page(
-    monkeypatch, window, block_size, ratio, num_spec, rows
+    monkeypatch, window, block_size, ratio, num_spec, raw_rows_per_page
 ):
     if window is None:
         monkeypatch.delenv("ATOM_QSA_RAW_WINDOW", raising=False)
     else:
         monkeypatch.setenv("ATOM_QSA_RAW_WINDOW", window)
-    assert qsa_raw_rows_per_page(block_size, ratio, num_spec) == rows
+    assert qsa_raw_rows_per_page(block_size, ratio, num_spec) == raw_rows_per_page
 
 
 @pytest.mark.parametrize(
