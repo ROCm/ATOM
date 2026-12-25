@@ -2650,7 +2650,7 @@ async def openai_http_error_handler(request: Request, exc: HTTPException):
 
 
 @app.exception_handler(ValueError)
-async def value_error_handler(request: Request, exc: ValueError):
+async def value_error_handler(request: Request, exc: ValueError | TemplateError):
     return JSONResponse(
         status_code=400,
         content={
