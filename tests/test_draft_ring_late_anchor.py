@@ -506,7 +506,7 @@ def test_a_post_forward_store_whose_slot_was_released_copies_nothing():
     coordinator = bm.paged_state_checkpoints
     seq = _admitted_on_a_slot(bm, list(range(100, 300)))
     h = 0xA11C
-    coordinator.checkpoint_after_forward(seq, h)
+    coordinator.checkpoint_after_forward(seq, h, 256)
     seq.state_slot = -1
     assert coordinator.take_post_forward_ops() == ()
     assert not coordinator.store.contains_or_pending(h)
@@ -521,10 +521,10 @@ def test_a_post_forward_store_of_a_held_image_is_shared_not_dropped():
     first = _admitted_on_a_slot(bm, list(range(100, 300)))
     second = _admitted_on_a_slot(bm, list(range(1000, 1200)))
     h = 0xA11C
-    coordinator.checkpoint_after_forward(first, h)
+    coordinator.checkpoint_after_forward(first, h, 256)
     assert len(coordinator.take_post_forward_ops()) == 1
     dropped = coordinator.checkpoints_dropped
-    coordinator.checkpoint_after_forward(second, h)
+    coordinator.checkpoint_after_forward(second, h, 256)
     assert coordinator.take_post_forward_ops() == ()
     assert coordinator.checkpoints_dropped == dropped
     assert h in coordinator._stored_by[id(second)]
@@ -537,13 +537,13 @@ def test_a_post_forward_store_is_kept_or_counted_dropped(monkeypatch):
     coordinator = bm.paged_state_checkpoints
     seq = _admitted_on_a_slot(bm, list(range(100, 300)))
     kept, dropped = coordinator.checkpoints_kept, coordinator.checkpoints_dropped
-    coordinator.checkpoint_after_forward(seq, 0xA11C)
+    coordinator.checkpoint_after_forward(seq, 0xA11C, 256)
     assert len(coordinator.take_post_forward_ops()) == 1
     assert coordinator._stored_by[id(seq)] == [0xA11C]
     assert coordinator.checkpoints_kept == kept + 1
 
     monkeypatch.setattr(coordinator.store, "begin_store", lambda h, slot: None)
-    coordinator.checkpoint_after_forward(seq, 0xA11D)
+    coordinator.checkpoint_after_forward(seq, 0xA11D, 256)
     assert coordinator.take_post_forward_ops() == ()
     assert coordinator._stored_by[id(seq)] == [0xA11C]
     assert coordinator.checkpoints_kept == kept + 1

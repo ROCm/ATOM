@@ -134,6 +134,25 @@ def test_a_deeper_image_on_the_same_chain_releases_the_interior_one():
     assert c.store.pool.num_free == free0 - c.store.units_per_checkpoint
 
 
+def test_a_post_forward_late_anchor_supersedes_and_is_superseded():
+    """A late anchor copied right after its forward (`checkpoint_after_forward`,
+    a P/D producer's last prefill) is filed as the request's anchor: it
+    releases the earlier turn's interior anchor and a deeper one releases it."""
+    c = coordinator()
+    chain = [10, 11, 12, 13, 14, 15]
+    drop_superseded(c, lambda s: chain)
+    land(c, seq(), 11)  # turn 1's anchor at block 2
+    late = seq(slot=6)
+    late.checkpoint_end_pos = blocks(13) * BS
+    c.checkpoint_after_forward(late, 13, late.checkpoint_end_pos)
+    (_op,) = c.take_post_forward_ops()
+    c.complete_previous_batch()
+    assert c.store.contains(13) and not c.store.contains(11)
+    land(c, seq(), 15)  # turn 3's anchor: 13 is interior now
+    assert not c.store.contains(13)
+    assert c.checkpoint_fates()["checkpoints_superseded"] == 2
+
+
 def test_a_superseded_image_is_released_through_unindex(monkeypatch):
     """The policy releases through the store's own `unindex`, the path every
     other release takes, rather than a copy of it."""

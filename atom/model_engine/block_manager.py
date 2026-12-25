@@ -3119,7 +3119,7 @@ class BlockManager:
             return
         chain = self._chain_to(seq, [], anchor // self.hash_block_size)
         h = chain[-1] if chain else seq.cache_seed
-        self.paged_state_checkpoints.checkpoint_after_forward(seq, h)
+        self.paged_state_checkpoints.checkpoint_after_forward(seq, h, anchor)
         seq.last_checkpoint_pos = anchor
 
     def _late_anchor_covers(

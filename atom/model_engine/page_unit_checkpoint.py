@@ -1436,9 +1436,10 @@ class PagedStateCheckpointCoordinator:
             self._staged[(id(seq), h)] = (seq, h, -1, seq.num_forwards + 1)
             self._note_queued(seq, h, boundary_blocks)
 
-    def checkpoint_after_forward(self, seq: Sequence, h: int) -> None:
-        """File a boundary the batch being built reaches, to be copied right
-        after that batch's forward, on its stream (`take_post_forward_ops`).
+    def checkpoint_after_forward(self, seq: Sequence, h: int, pos: int) -> None:
+        """File a boundary the batch being built reaches, ``pos`` tokens in, to
+        be copied right after that batch's forward, on its stream
+        (`take_post_forward_ops`). A store policy hears of it as of any store.
 
         Neither the next batch's drain (`checkpoint`, `checkpoint_when_scheduled`)
         nor retire can carry it when nothing may be scheduled after this batch
@@ -1446,6 +1447,9 @@ class PagedStateCheckpointCoordinator:
         request, the decode pulling its KV while the producer has no other work."""
         if self.applies(seq) and seq.state_slot >= 0:
             self._after_forward[(id(seq), h)] = (seq, h)
+            policy = self.store.policy
+            if policy is not None:
+                policy.on_queued(seq, h, pos)
 
     def take_post_forward_ops(self) -> tuple[CheckpointStoreOp, ...]:
         """The batch being built's post-forward stores; units reserved now,
@@ -1462,6 +1466,8 @@ class PagedStateCheckpointCoordinator:
             if op is None:
                 self.checkpoints_dropped += 1
                 continue
+            if self.store.policy is not None:
+                self.store.policy.on_store_begun(seq, h)
             ops.append(op)
             self.checkpoints_kept += 1
             self._stored_by.setdefault(id(seq), []).append(h)
