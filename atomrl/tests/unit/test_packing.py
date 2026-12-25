@@ -240,6 +240,46 @@ class TestPackedTokenLogProbs:
         finally:
             packing.reset_env_cache()
 
+    def test_every_scoring_path_uses_the_rollout_vocabulary(self, monkeypatch):
+        """Packed, unpacked, score-centering and trainer paths agree under a mask."""
+        monkeypatch.setenv("ATOMRL_CONSISTENT", "0")
+        monkeypatch.setenv("ATOMRL_TRAIN_VOCAB_MASK", "5")
+        packing.reset_env_cache()
+        try:
+            from atomrl.trainer.rl_trainer import RLTrainer
+
+            torch.manual_seed(0)
+            logits = torch.randn(4, 8)
+            logits[:, 5:] = 20  # a padded tail that would dominate unmasked
+            ids = torch.tensor([0, 3, 2, 4])
+            cu = torch.tensor([0, 4], dtype=torch.int32)
+            expected = torch.log_softmax(logits[:3, :5].float(), -1)[
+                torch.arange(3), ids[1:]
+            ]
+
+            packed = packed_token_log_probs(logits, ids, cu)
+            unpacked = packing.sampled_token_log_probs(logits[:3], ids[1:])
+            trainer = RLTrainer._fused_token_log_probs(
+                logits.unsqueeze(0), ids.unsqueeze(0)
+            )[0]
+            centered, _ = packing.packed_selected_log_probs(
+                logits,
+                ids,
+                cu,
+                torch.zeros(3, 1, dtype=torch.long),
+                vocab_size=None,
+            )
+            paths = {
+                "packed": packed,
+                "unpacked": unpacked,
+                "trainer": trainer,
+                "score_centering": centered,
+            }
+            for name, got in paths.items():
+                torch.testing.assert_close(got.float(), expected, msg=name)
+        finally:
+            packing.reset_env_cache()
+
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="fused path needs a GPU")
 class TestFusedPackedTokenLogProbs:

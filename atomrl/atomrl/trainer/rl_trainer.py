@@ -4645,11 +4645,15 @@ class RLTrainer:
         [S, V] logit tensor to float32 and is numerically stable for bf16.
         Matches VERL's ``logprobs_from_logits_v2`` bf16 path.
         """
+        from atomrl.engine.training.packing import sampled_token_log_softmax
+
         logits_shifted = logits[:, :-1]  # [B, S-1, V]  bf16 view
         targets = target_ids[:, 1:].unsqueeze(-1)  # [B, S-1, 1]
         lp_parts = []
         for i in range(logits_shifted.shape[0]):
-            row_lp = torch.nn.functional.log_softmax(logits_shifted[i], dim=-1)
+            # Over the vocabulary rollout sampled from (the full one when the
+            # rollout did not blank a padded tail).
+            row_lp = sampled_token_log_softmax(logits_shifted[i])
             lp_parts.append(row_lp.gather(-1, targets[i]).squeeze(-1))
         return torch.stack(lp_parts, dim=0).float()  # [B, S-1]
 

@@ -51,6 +51,7 @@ from atomrl.engine.training.base_engine import (
     _sent_itemsize,
 )
 from atomrl.engine.training.fsdp_backend import FSDP2Backend
+from atomrl.engine.training.packing import sampled_token_log_probs
 from atomrl.utils.fsdp_utils import (
     _clip_cpu_sharded_grad_norm_,
     fsdp2_clip_grad_norm_,
@@ -66,7 +67,6 @@ from atomrl.utils.lr_scheduler import (
 from atomrl.utils.torch_functional import (
     calculate_sum_pi_squared_from_logits,
     entropy_from_logits,
-    logprobs_from_logits,
 )
 
 logger = logging.getLogger(__name__)
@@ -477,7 +477,7 @@ class FSDP2Engine(BaseEngine):
         shift_logits = logits[:, :-1].contiguous()
         shift_labels = input_ids[:, 1:].contiguous()
 
-        log_probs = logprobs_from_logits(shift_logits, shift_labels)
+        log_probs = sampled_token_log_probs(shift_logits, shift_labels)
         result: dict[str, torch.Tensor] = {"log_probs": log_probs}
 
         meta = micro_batch.get("meta", {}) if isinstance(micro_batch, dict) else {}

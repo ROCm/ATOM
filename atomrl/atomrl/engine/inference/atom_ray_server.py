@@ -16,6 +16,7 @@ speculative-distillation teacher, which only publishes hidden states.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import logging
 import os
@@ -2079,20 +2080,26 @@ class ATOMReplicaManager(EngineStatsPollMixin):
             server.prepare_joint_weight_update.remote(version)
             for server in self.servers
         ]
+        reload_refs: list = []
         try:
             ray.get(prepare_refs, timeout=timeout_s)
-            ray.get(
-                [
-                    server.reload_joint_weights_from_path.remote(version_dir, version)
-                    for server in self.servers
-                ],
-                timeout=timeout_s,
-            )
+            reload_refs = [
+                server.reload_joint_weights_from_path.remote(version_dir, version)
+                for server in self.servers
+            ]
+            ray.get(reload_refs, timeout=timeout_s)
             statuses = ray.get(
                 [server.get_joint_weight_status.remote() for server in self.servers],
                 timeout=timeout_s,
             )
         except BaseException:
+            if reload_refs:
+                # Let every replica settle before the caller may delete the
+                # version directory a slower one is still reading.
+                with contextlib.suppress(Exception):
+                    ray.wait(
+                        reload_refs, num_returns=len(reload_refs), timeout=timeout_s
+                    )
             fence_refs = [
                 server.fail_joint_weight_update.remote() for server in self.servers
             ]

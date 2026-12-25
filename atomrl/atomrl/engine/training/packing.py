@@ -329,6 +329,14 @@ def sampled_token_log_softmax(
     return F.log_softmax(values, dim=-1)
 
 
+def sampled_token_log_probs(
+    logits: torch.Tensor, labels: torch.Tensor, *, temperature: float = 1.0
+) -> torch.Tensor:
+    """``log_softmax(logits)[labels]`` over the vocabulary rollout sampled from."""
+    log_probs = sampled_token_log_softmax(logits, temperature=temperature)
+    return log_probs.gather(-1, labels.unsqueeze(-1)).squeeze(-1)
+
+
 def packed_token_log_probs(
     logits: torch.Tensor,
     packed_ids: torch.Tensor,
@@ -374,12 +382,15 @@ def packed_token_log_probs(
 
     # ATOM rollout records torch.log_softmax(logits.float()) after blanking the
     # padded lm_head tail (logits[..., true_vocab_size:] = -inf; 151669 of 151936
-    # rows on Qwen3-8B). The fused cross-entropy rounds about 1e-6 away from that
-    # and keeps the tail in its denominator, so consistency runs take the
-    # chunked float32 path with the same mask.
-    consistent, _, use_masked_scoring = _sampled_logprob_settings(logits.shape[-1])
+    # rows on Qwen3-8B). Bit-exact consistency runs take the chunked float32
+    # path with the same mask. Otherwise the fused kernel is kept: it rounds
+    # about 1e-6 away from the float32 reference, and a masked run blanks the
+    # tail in its (private or consumable) input so the denominator matches.
+    consistent, vocab_mask, use_masked_scoring = _sampled_logprob_settings(
+        logits.shape[-1]
+    )
 
-    if logits.is_cuda and not consistent and not use_masked_scoring:
+    if logits.is_cuda and not consistent:
         # Fused path: AITER's Triton cross-entropy over the full (total_tokens, V)
         # buffer, the same kernel Lumen's vocab-parallel loss uses. The forward
         # computes the loss and writes dlogits into its input in place, so the
@@ -398,6 +409,8 @@ def packed_token_log_probs(
             kernel_input = logits
         else:
             kernel_input = logits.clone()
+        if use_masked_scoring:
+            kernel_input[:, vocab_mask:] = float("-inf")
         targets = torch.empty_like(packed_ids)
         targets[:-1] = packed_ids[1:]
         targets[-1] = 0  # position is dropped by not_last
@@ -487,7 +500,7 @@ class _SelectedLogProbs(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, logits, ids, temperature, chunk_rows):
+    def forward(ctx, logits, ids, temperature, chunk_rows, mask_from=0):
         rows = logits.shape[0]
         cdt = torch.promote_types(logits.dtype, torch.float32)
         out = torch.empty(ids.shape, dtype=cdt, device=logits.device)
@@ -497,17 +510,24 @@ class _SelectedLogProbs(torch.autograd.Function):
             z = logits[start:end].to(cdt)
             if temperature != 1.0:
                 z = z / temperature
+            if mask_from:
+                # The padded lm_head tail rollout never sampled from. ``z`` may
+                # still be a view of the caller's logits.
+                if temperature == 1.0 and logits.dtype == cdt:
+                    z = z.clone()
+                z[:, mask_from:] = float("-inf")
             lse[start:end] = torch.logsumexp(z, dim=-1)
             out[start:end] = z.gather(-1, ids[start:end]) - lse[start:end, None]
         ctx.save_for_backward(logits, ids, lse)
         ctx.temperature = temperature
         ctx.chunk_rows = chunk_rows
+        ctx.mask_from = mask_from
         return out
 
     @staticmethod
     def backward(ctx, g_out):
         logits, ids, lse = ctx.saved_tensors
-        t, chunk_rows = ctx.temperature, ctx.chunk_rows
+        t, chunk_rows, mask_from = ctx.temperature, ctx.chunk_rows, ctx.mask_from
         grad = torch.empty_like(logits)
         rows = logits.shape[0]
         for start in range(0, rows, chunk_rows):
@@ -515,6 +535,10 @@ class _SelectedLogProbs(torch.autograd.Function):
             z = logits[start:end].to(lse.dtype)
             if t != 1.0:
                 z = z / t
+            if mask_from:
+                if t == 1.0 and logits.dtype == lse.dtype:
+                    z = z.clone()
+                z[:, mask_from:] = float("-inf")
             g = g_out[start:end].to(lse.dtype)
             # d/dz_j sum_m g_m (z_{id_m} - lse) = sum_m g_m 1[j=id_m] - softmax_j sum_m g_m
             # One chunk-sized buffer: reuse z when it is already a private copy.
@@ -525,7 +549,7 @@ class _SelectedLogProbs(torch.autograd.Function):
             if t != 1.0:
                 gz.div_(t)
             grad[start:end] = gz.to(grad.dtype)
-        return grad, None, None, None
+        return grad, None, None, None, None
 
 
 def selected_log_probs(
@@ -555,8 +579,11 @@ def selected_log_probs(
             f"{int(vocab_size)}-token vocab: these logits are not full-vocab "
             "(parallel_output=True?)."
         )
+    # The same effective vocabulary rollout sampled from as the other scoring
+    # paths (the padded tail is blanked), whatever ``vocab_size`` checks.
+    _, mask_from, _ = _sampled_logprob_settings(logits.shape[-1])
     return _SelectedLogProbs.apply(
-        logits, ids.long(), float(temperature), int(chunk_rows)
+        logits, ids.long(), float(temperature), int(chunk_rows), mask_from
     )
 
 

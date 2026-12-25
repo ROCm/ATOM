@@ -12,6 +12,7 @@ useful failure.
 import logging
 
 from atom.model_engine.capabilities import (
+    CHECKPOINT_FORMAT_WEIGHT_UPDATE_FEATURE,
     COLLECTIVE_RPC_PROTOCOL_VERSION,
     DRAFT_WEIGHT_RELOAD_FEATURE,
     KV_RELEASE_FEATURE,
@@ -29,7 +30,12 @@ logger = logging.getLogger("atom")
 
 
 class CapabilityProviderMixin:
-    """Lets a ModelRunner describe itself to a negotiating caller."""
+    """Lets a ModelRunner describe itself to a negotiating caller.
+
+    Its host gives it the weight-sync refusals it reports: ``_reload_refusal`` and
+    ``_checkpoint_format_refusal`` (``ReloadPolicyMixin``) and
+    ``_rdma_receive_refusal`` (``RDMAWeightReceiverMixin``).
+    """
 
     def get_worker_capabilities(self) -> dict:
         """Report this rank's protocol version, position, and what it supports,
@@ -75,6 +81,9 @@ class CapabilityProviderMixin:
         # rest would put a refusal in every plain run's READY.
         if getattr(self, "drafter", None) is not None:
             report(DRAFT_WEIGHT_RELOAD_FEATURE, self._draft_reload_refusal())
+        report(
+            CHECKPOINT_FORMAT_WEIGHT_UPDATE_FEATURE, self._checkpoint_format_refusal()
+        )
         # A resident sleep is allowed but frees neither resource. Only a
         # sleep that discards weights needs a way to rewrite them on wake.
         if not sleep_keeps_memory_resident(self):

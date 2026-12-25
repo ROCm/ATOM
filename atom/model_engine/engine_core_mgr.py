@@ -30,7 +30,6 @@ from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.disaggregation.pd_producer import disaggregated_kv_role
 from atom.kv_transfer.offload.tier import OffloadTierProfile, PrefixResume
 from atom.model_engine.capabilities import (
-    WEIGHT_RELOAD_FEATURE,
     pcp_group_size_of,
     peers_share_memory,
 )
@@ -77,6 +76,7 @@ from atom.model_engine.engine_utility import (
     WEIGHT_UPDATE_UTILITY_CMDS,
     completes_weight_sync,
     kv_change,
+    weight_sync_feature,
 )
 from atom.model_engine.prefix_hash import hash_block_size_for, take_shipped_chains
 from atom.model_engine.request import RequestOutput, server_abort
@@ -2539,7 +2539,7 @@ class CoreManager:
             finally:
                 self._group_command_lock.release()
         if cmd in WEIGHT_UPDATE_UTILITY_CMDS:
-            self._refuse_what_an_engine_cannot_take(cmd, owns_sync)
+            self._refuse_what_an_engine_cannot_take(cmd, kwargs, owns_sync)
             # Re-entrant, so the weight_sync_session() a bucket belongs to
             # takes it again rather than waiting on itself.
             with self._weight_sync_lock:
@@ -2625,15 +2625,18 @@ class CoreManager:
         """Return the first refusal for this feature across all engines at startup."""
         return self._weight_syncs_unavailable.get(feature)
 
-    def _refuse_what_an_engine_cannot_take(self, cmd: str, in_session: bool) -> None:
-        """Refuse a reload some engine's runners cannot take, before any
-        engine runs it: each engine refuses only what its own cannot, so under
-        PP the head would have written by the time a later stage refused.
+    def _refuse_what_an_engine_cannot_take(
+        self, cmd: str, args: dict, in_session: bool
+    ) -> None:
+        """Refuse an update whose capability (`weight_sync_feature`) some
+        engine's runners lack, before any engine runs it: each engine refuses
+        only what its own cannot, so under PP the head would have written by
+        the time a later stage refused.
 
         Not a weight stream: its trainer is already broadcasting, so each
         engine takes it in and refuses it there.
         """
-        reason = self.runner_refusal(WEIGHT_RELOAD_FEATURE)
+        reason = self.runner_refusal(weight_sync_feature(cmd, args))
         if cmd == RECEIVE_WEIGHTS_RDMA_CMD or reason is None:
             return
         if in_session:

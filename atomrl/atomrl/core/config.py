@@ -513,6 +513,9 @@ class PolicyDraftConfig:
     confidence_loss_alpha: float = 1.0
     loss_decay_gamma: float = 4.0
     share_policy_embed_and_head: bool = True
+    # Refuse to train unless flex attention is compiled (otherwise the draft
+    # attention falls back to an eager path that is much slower).
+    require_compiled_flex: bool = False
 
     def __post_init__(self) -> None:
         if not self.enabled:
