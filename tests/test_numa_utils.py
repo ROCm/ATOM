@@ -185,3 +185,30 @@ def test_every_thread_refused_leaves_the_worker_unbound(box, monkeypatch, caplog
     assert preferred == []
     assert "NUMA bind (rank 0) failed for gpu 0, left unbound" in caplog.text
     assert all(f"thread {tid}: [Errno 1]" in caplog.text for tid in TIDS)
+
+
+def test_l3_gives_each_gpu_of_a_node_its_own_domain(box, monkeypatch, tmp_path):
+    """Node 0 holds HIP ordinals 1, 3, 5, 7 (buses 0x05, 0x15, 0x85, 0x95);
+    its CPUs 0-3 form two L3 domains {0, 1} and {2, 3}: the node's GPUs take
+    them in ordinal order, wrapping. Node 1's first GPU (ordinal 0) takes its
+    first domain {4, 5}."""
+    cpu_root = tmp_path / "cpu"
+    for cpu in range(8):
+        cache = cpu_root / f"cpu{cpu}" / "cache" / "index3"
+        cache.mkdir(parents=True)
+        first = cpu - cpu % 2
+        cache.joinpath("shared_cpu_list").write_text(f"{first}-{first + 1}\n")
+    monkeypatch.setattr(numa_utils, "CPU_SYSFS_ROOT", cpu_root)
+    monkeypatch.setenv("ATOM_NUMA_BIND_L3", "1")
+    want = {1: {0, 1}, 3: {2, 3}, 5: {0, 1}, 7: {2, 3}, 0: {4, 5}, 2: {6, 7}}
+    for gpu, cpus in want.items():
+        box["bound"].clear()
+        numa_utils.numa_bind_to_node(gpu)
+        assert {c for _, c in box["bound"]} == {frozenset(cpus)}, gpu
+
+
+def test_l3_without_sysfs_caches_keeps_the_whole_node(box, monkeypatch, tmp_path):
+    monkeypatch.setattr(numa_utils, "CPU_SYSFS_ROOT", tmp_path / "none")
+    monkeypatch.setenv("ATOM_NUMA_BIND_L3", "1")
+    numa_utils.numa_bind_to_node(1)
+    assert bound_node(box) == 0
