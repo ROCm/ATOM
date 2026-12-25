@@ -39,6 +39,11 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("atom")
 
+# Parameters derived after the load (FusedMoE shuffle output buffers,
+# weight_scale params merged from several checkpoint scales): no checkpoint
+# tensor names them, so a coverage check does not ask for them.
+POST_LOAD_PARAM_SUFFIXES = ("_shuffled", "_packed", "_meta_for_quant")
+
 
 def rank_tag() -> str:
     """`rank_N` for log lines, or `rank_?` before the process group exists.
@@ -533,14 +538,10 @@ def _report_coverage(
     }
     expected_param_names = {n for n in params_dict if kept is None or not kept(n)}
     unloaded = sorted(expected_param_names - loaded_param_names)
-    # Filter known-OK skips: post-load-derived params (e.g. FusedMoE shuffle
-    # output buffers, weight_scale params merged from multiple checkpoint scales).
-    # Heuristic: anything ending in `_shuffled`, `_packed`, etc. Conservative
-    # default = report everything else.
-    suppressed_suffixes = ("_shuffled", "_packed", "_meta_for_quant")
-    truly_unloaded = [
-        n for n in unloaded if not any(n.endswith(s) for s in suppressed_suffixes)
-    ]
+    # Filter known-OK skips: post-load-derived params. Heuristic: anything
+    # ending in one of `POST_LOAD_PARAM_SUFFIXES`. Conservative default =
+    # report everything else.
+    truly_unloaded = [n for n in unloaded if not n.endswith(POST_LOAD_PARAM_SUFFIXES)]
     # Only report from rank 0 (other ranks have the same view).
     if truly_unloaded and is_rank0():
         sample = truly_unloaded[:20]

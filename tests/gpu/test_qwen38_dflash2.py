@@ -823,6 +823,11 @@ def _synthetic_weight_model(mod):
     model.layers = nn.ModuleList([layer])
     model.candidate_selector = nn.Module()
     model.candidate_selector.predecessor_codebook = nn.Parameter(torch.zeros(3, 2))
+    model.profile = next(
+        value
+        for value in mod.dflash2_contract.DFLASH2_PROFILES
+        if value.profile_id == "qwen38"
+    )
     return model
 
 
@@ -855,6 +860,9 @@ def test_synthetic_checkpoint_loader_maps_packed_weights_and_reports_gaps(caplog
         "layers.0.mlp.gate_up_proj.weight",
         "candidate_selector.predecessor_codebook",
     }
+    model.check_checkpoint_coverage(
+        [name for name, _ in model.named_parameters()], loaded
+    )
     torch.testing.assert_close(model.fc.weight, torch.full((2, 2), 1.0))
     torch.testing.assert_close(model.final_norm.weight, torch.full((2,), 2.0))
     torch.testing.assert_close(
@@ -880,6 +888,11 @@ def test_synthetic_checkpoint_loader_maps_packed_weights_and_reports_gaps(caplog
     assert "candidate_selector.predecessor_codebook" not in loaded
     assert "NOT loaded" in caplog.text and "predecessor_codebook" in caplog.text
     assert "silently dropped" in caplog.text and "not_a_real_weight" in caplog.text
+    # The DFlash2 load refuses the missing weight the loader only warns about.
+    with pytest.raises(ValueError, match="'qwen38'.*predecessor_codebook"):
+        model.check_checkpoint_coverage(
+            [name for name, _ in model.named_parameters()], loaded
+        )
 
 
 def test_shared_target_embedding_and_head_identity_and_global_logits_api():

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -644,7 +645,9 @@ def test_glm53_flash_full_synthetic_checkpoint_loads_all_five_layers():
 
     loaded = load_draft_checkpoint(model, checkpoint)
 
-    assert loaded == {name for name, _ in model.named_parameters()}
+    expected = {name for name, _ in model.named_parameters()}
+    assert loaded == expected
+    model.check_checkpoint_coverage(expected, loaded)
     assert len(model.layers) == 5
     assert all(
         torch.count_nonzero(param) == param.numel() for param in model.parameters()
@@ -668,6 +671,9 @@ def test_glm53_flash_full_synthetic_checkpoint_reports_every_missing_weight(capl
         parameter = {"norm.weight": "final_norm.weight"}.get(missing_name, missing_name)
         assert expected - loaded == {parameter}
         assert "NOT loaded" in caplog.text and parameter in caplog.text
+        # The DFlash2 load refuses what the loader only warns about.
+        with pytest.raises(ValueError, match="'glm53_flash'.*" + re.escape(parameter)):
+            model.check_checkpoint_coverage(expected, loaded)
 
 
 def test_glm53_flash_full_synthetic_checkpoint_reports_unexpected_weights(caplog):

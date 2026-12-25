@@ -6,7 +6,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from typing import ClassVar
 
 import torch
@@ -17,6 +17,7 @@ from aiter.ops.unified_attention import unified_attention
 from aiter.rotary_embedding import get_rope
 from torch import nn
 
+from atom.model_loader.loading_core import POST_LOAD_PARAM_SUFFIXES
 from atom.model_loader.weight_names import WeightsMapper
 from atom.model_ops.dflash2_kv_write import (
     dflash2_norm_rope_cache,
@@ -744,6 +745,38 @@ class DFlash2Model(DSparkDraftModel):
     def process_weights_after_loading(self) -> None:
         # `_context_kv_plan`'s weight is a copy of the loaded one.
         self._ctx_kv = None
+
+    def check_checkpoint_coverage(
+        self, param_names: Iterable[str], loaded: set[str]
+    ) -> None:
+        """Refuse a draft checkpoint that left one of the draft's own
+        parameters unwritten.
+
+        ``param_names`` are the draft's parameters before the load, ``loaded``
+        the ones the load wrote (`Drafter.load_weights`), both as the model
+        names them (``qkv_proj``, not the checkpoint's ``q_proj``). The loader
+        only warns about such a gap (`loading_core._report_coverage`) and the
+        parameter keeps its uninitialized storage, so the draft would serve
+        proposals from it. Not the checkpoint's to supply: what the draft
+        shares with its target (`skip_weight_prefixes`, bound by
+        `share_with_target`) and what is derived after the load
+        (`POST_LOAD_PARAM_SUFFIXES`). A packed parameter counts as loaded once
+        any of its shards is.
+        """
+        shared = tuple(self.skip_weight_prefixes)
+        missing = [
+            name
+            for name in param_names
+            if name not in loaded
+            and not name.startswith(shared)
+            and not name.endswith(POST_LOAD_PARAM_SUFFIXES)
+        ]
+        if missing:
+            raise ValueError(
+                f"DFlash2 profile {self.profile.profile_id!r}: the draft "
+                f"checkpoint does not supply {len(missing)} of the draft's own "
+                f"parameters; first missing: {', '.join(missing[:8])}"
+            )
 
     def project_context(self, taps: Sequence[torch.Tensor]) -> torch.Tensor:
         return self.hidden_norm(linear_out(self.fc(self.concat_taps(taps))))

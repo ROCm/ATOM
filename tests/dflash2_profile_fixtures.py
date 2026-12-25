@@ -206,7 +206,7 @@ def checkpoint_weight_names(profile) -> tuple[str, ...]:
     return tuple(names)
 
 
-def load_draft_checkpoint(model, checkpoint) -> set[str]:
+def load_draft_checkpoint(model, checkpoint, load_dummy=None) -> set[str]:
     """Load `checkpoint`, `(name, tensor)` pairs, into the draft `model` the
     way serving does (`load_weights_into_model`); the parameters written."""
     from atom.model_loader.loading_core import load_weights_into_model
@@ -220,8 +220,124 @@ def load_draft_checkpoint(model, checkpoint) -> set[str]:
         model=model,
         model_name_or_path="<synthetic>",
         hf_config=SimpleNamespace(num_hidden_layers=len(model.layers)),
+        load_dummy=load_dummy,
         default_weight_loader=lambda param, weight: param.data.copy_(weight),
         fuse_shared_expert=lambda *_: False,
         is_rank0=lambda: True,
         weights_iterator=weights_iterator,
     )
+
+
+def synthetic_draft_checkpoint(model_class, profile):
+    """A tiny `model_class` draft with `profile`'s parameter surface (its layer
+    count, its GQA or MLA attention) and the checkpoint that fills every one of
+    its parameters, `(name, tensor)` pairs named as the published checkpoint
+    names them (``q_proj``, ``norm.weight``)."""
+    import torch
+    from torch import nn
+
+    model = model_class.__new__(model_class)
+    nn.Module.__init__(model)
+    model.profile = profile
+    checkpoint = []
+
+    def parameter(owner, name, shape=(2, 2)):
+        value = nn.Parameter(torch.zeros(shape))
+        setattr(owner, name, value)
+        return value
+
+    def module(owner, name, *params):
+        child = nn.Module()
+        setattr(owner, name, child)
+        for param in params:
+            parameter(child, param)
+        return child
+
+    def direct(name, param):
+        checkpoint.append((name, torch.full_like(param, len(checkpoint) + 1)))
+
+    def packed(param, sources):
+        # `sources`: (checkpoint name, shard id) per shard, in the order the
+        # model's weight loader lays them out.
+        shard_ids = [shard_id for _name, shard_id in sources]
+        width = param.shape[0] // len(sources)
+
+        def load(target, value, shard_id):
+            offset = shard_ids.index(shard_id) * width
+            target.data[offset : offset + width].copy_(value)
+
+        param.weight_loader = load
+        for name, _shard_id in sources:
+            checkpoint.append(
+                (name, torch.full_like(param[:width], len(checkpoint) + 1))
+            )
+
+    for name in ("fc", "hidden_norm", "final_norm"):
+        module(model, name, "weight")
+    direct("fc.weight", model.fc.weight)
+    direct("hidden_norm.weight", model.hidden_norm.weight)
+    direct("norm.weight", model.final_norm.weight)
+
+    model.layers = nn.ModuleList()
+    for index in range(profile.num_hidden_layers):
+        prefix = f"layers.{index}"
+        layer = nn.Module()
+        model.layers.append(layer)
+        attn = layer.self_attn = nn.Module()
+        if profile.mla_geometry is None:
+            qkv = parameter(module(attn, "qkv_proj"), "weight", (6, 2))
+            packed(
+                qkv,
+                [(f"{prefix}.self_attn.{s}_proj.weight", s) for s in ("q", "k", "v")],
+            )
+            owned = ("o_proj", "q_norm", "k_norm")
+        else:
+            fused = parameter(module(attn, "fused_qkv_a_proj"), "weight", (4, 2))
+            packed(
+                fused,
+                [
+                    (f"{prefix}.self_attn.q_a_proj.weight", 0),
+                    (f"{prefix}.self_attn.kv_a_proj_with_mqa.weight", 1),
+                ],
+            )
+            owned = ("q_a_layernorm", "q_b_proj", "kv_a_layernorm", "kv_b_proj")
+            owned += ("o_proj",)
+        for name in owned:
+            direct(
+                f"{prefix}.self_attn.{name}.weight",
+                module(attn, name, "weight").weight,
+            )
+        for name in ("input_layernorm", "post_attention_layernorm"):
+            direct(f"{prefix}.{name}.weight", module(layer, name, "weight").weight)
+        mlp = layer.mlp = nn.Module()
+        gate_up = parameter(module(mlp, "gate_up_proj"), "weight", (4, 2))
+        packed(
+            gate_up,
+            [
+                (f"{prefix}.mlp.gate_proj.weight", 0),
+                (f"{prefix}.mlp.up_proj.weight", 1),
+            ],
+        )
+        direct(
+            f"{prefix}.mlp.down_proj.weight", module(mlp, "down_proj", "weight").weight
+        )
+        for name in ("attention_conv", "mlp_conv"):
+            conv = module(layer, name, "base_kernel")
+            module(conv, "kernel_projection", "weight")
+            direct(f"{prefix}.{name}.base_kernel", conv.base_kernel)
+            direct(
+                f"{prefix}.{name}.kernel_projection.weight",
+                conv.kernel_projection.weight,
+            )
+
+    selector = module(
+        model, "candidate_selector", "predecessor_codebook", "successor_codebook"
+    )
+    module(selector, "hidden_projection", "weight")
+    for name in ("predecessor_codebook", "successor_codebook"):
+        direct(f"candidate_selector.{name}", getattr(selector, name))
+    direct(
+        "candidate_selector.hidden_projection.weight",
+        selector.hidden_projection.weight,
+    )
+    return model, checkpoint
