@@ -1345,6 +1345,51 @@ async fn a_generic_pairs_decode_lease_is_sent_only_with_its_call() {
     }
 }
 
+/// A single worker and both legs of a generic pair are each counted once their call
+/// reaches the worker.
+#[tokio::test(flavor = "current_thread")]
+async fn dispatch_counts_each_worker_its_calls_reach() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _recorder = metrics::set_default_local_recorder(&recorder);
+    let p = spawn_mock(Behavior::Prefill {
+        delay_ms: 0,
+        finish_reason: "length",
+    })
+    .await;
+    let d = spawn_mock(Behavior::Decode {
+        tokens: vec![1],
+        delay_ms: 0,
+        then_hang: false,
+    })
+    .await;
+    let pw = prefill_worker(&p, spawn_bootstrap(&[(0, "eng-p")]).await);
+    let (dw, single) = (decode_worker(&d), grpc_worker(&d.url, WorkerType::Regular));
+    let plans = [
+        PlacementPlan::Single {
+            worker: single,
+            policy_name: "test",
+            prefill_tokens: 0,
+        },
+        pair(&pw, &dw),
+    ];
+    for plan in &plans {
+        collect(
+            dispatch(&GrpcEngine::new(), plan, &mut payload(true))
+                .await
+                .unwrap(),
+        )
+        .await;
+    }
+    let rendered = handle.render();
+    for (pool, url) in [("regular", &d.url), ("prefill", &p.url), ("decode", &d.url)] {
+        let line = format!(
+            r#"mesh_selected_dp_rank_total{{pool="{pool}",worker="{url}",dp_rank="none"}} 1"#
+        );
+        assert!(rendered.contains(&line), "missing {line} in\n{rendered}");
+    }
+}
+
 mod late_bind {
     use super::*;
     use crate::config::types::AtomPdRankMappingPolicy;
@@ -1685,5 +1730,85 @@ mod late_bind {
             .await
             .unwrap();
         assert_eq!(d.request(0).data_parallel_rank, Some(1));
+    }
+
+    /// The route log and mesh_selected_dp_rank_total name the rank each leg is sent to:
+    /// for a decode moved by its late binder, the bound rank, once.
+    #[tokio::test]
+    async fn a_pair_records_the_ranks_its_legs_are_sent_to() {
+        #[derive(Clone, Default)]
+        struct Lines(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Lines {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+
+        let p = spawn_mock(Behavior::Prefill {
+            delay_ms: 0,
+            finish_reason: "length",
+        })
+        .await;
+        let d = spawn_mock(Behavior::Decode {
+            tokens: vec![1],
+            delay_ms: 0,
+            then_hang: false,
+        })
+        .await;
+        let binder = Arc::new(FixedBinder {
+            pick: Some(1),
+            offered: Mutex::default(),
+        });
+        let (engine, pw, dw, _) = setup(&p, &d, Some(binder), true).await;
+        let plan = pair(&pw, &dw[0]);
+        crate::observability::route_trace::sampled(async {
+            let handle = dispatch(&engine, &plan, &mut payload(false)).await.unwrap();
+            collect(handle).await;
+        })
+        .await;
+
+        let rendered = handle.render();
+        let counted = |pool: &str, url: &str, rank: &str| {
+            let line = format!(
+                r#"mesh_selected_dp_rank_total{{pool="{pool}",worker="{url}",dp_rank="{rank}"}} "#
+            );
+            rendered
+                .lines()
+                .find_map(|l| l.strip_prefix(line.as_str()))
+                .map(str::to_owned)
+        };
+        assert_eq!(
+            counted("prefill", &p.url, "none").as_deref(),
+            Some("1"),
+            "{rendered}"
+        );
+        assert_eq!(
+            counted("decode", &d.url, "1").as_deref(),
+            Some("1"),
+            "{rendered}"
+        );
+        assert_eq!(counted("decode", &d.url, "0"), None, "{rendered}");
+        let text = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        let decode_line =
+            regex::Regex::new(r#"Selected worker.*\bpool="decode".*\bdp_rank=(\d+)"#).unwrap();
+        let bound: Vec<_> = (text.lines())
+            .filter_map(|line| decode_line.captures(line))
+            .map(|c| c[1].to_string())
+            .collect();
+        assert_eq!(bound, ["1"], "{text}");
     }
 }
