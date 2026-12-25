@@ -27,6 +27,7 @@
 
 from __future__ import annotations
 
+import logging
 import typing
 from abc import abstractmethod
 from collections.abc import Callable, Generator
@@ -34,6 +35,8 @@ from contextlib import AbstractContextManager, nullcontext
 from typing import Any
 
 import torch
+
+logger = logging.getLogger(__name__)
 
 
 def _sent_itemsize(dtype: torch.dtype, keep_fp32: bool) -> int:
@@ -155,6 +158,15 @@ class BaseEngine:
             else:
                 self.optimizer_zero_grad()
                 draft_trainer.zero_grad()
+                logger.warning(
+                    "Joint policy+draft optimizer step skipped on every rank "
+                    "(this rank: policy grad norm=%s, draft grad norm=%s). The "
+                    "step is atomic: a non-finite gradient on either side, or a "
+                    "draft gradient of exactly 0 (for example no valid anchors "
+                    "in the whole global batch), skips both optimizers.",
+                    float(policy_grad_norm),
+                    float(draft_grad_norm),
+                )
             self.last_optimizer_step_applied = step_applied
             if self.is_mp_src_rank_with_outputs():
                 metrics = outputs.setdefault("metrics", {})
