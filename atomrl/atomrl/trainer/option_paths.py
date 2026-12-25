@@ -16,6 +16,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from atomrl.core.config import MEGATRON_NATIVE_ONLY_OPTIONS, AtomRLConfig
+from atomrl.moe.r3_scope import r3_requested
 
 
 @dataclass(frozen=True)
@@ -203,7 +204,7 @@ OPTIONS: dict[str, Option] = {
     ),
     "moe.r3 with policy.max_prompt_length at policy.max_total_sequence_length": Option(
         lambda cfg: bool(
-            (cfg.moe.r3.enabled or cfg.moe.r3.rollout_replay)
+            r3_requested(cfg.moe.r3)
             and 0 < cfg.policy.max_total_sequence_length <= cfg.policy.max_prompt_length
         ),
         _never,

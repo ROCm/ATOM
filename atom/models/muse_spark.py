@@ -91,8 +91,15 @@ def _slot_moe_unsupported(experts, atom_config) -> str | None:
     - prefill context parallel shards the experts over the TP x PCP ranks but
       the slots are reduced over the TP group only, and decode context parallel
       reaches MHA metadata that indexes the DCP-local block tables by global
-      positions.
+      positions;
+    - routed-expert capture takes one row per token, and would see ``top_k``.
     """
+    if atom_config.enable_return_routed_experts:
+        return (
+            "Muse Spark does not support --enable-return-routed-experts: its "
+            "top_k-expanded slots do not match the one row per token that "
+            "routed-expert capture records. Run without it."
+        )
     if getattr(experts.quant_method, "use_triton", False) or getattr(
         experts.quant_method, "use_triton_ep", False
     ):

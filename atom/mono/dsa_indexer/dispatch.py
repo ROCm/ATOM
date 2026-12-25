@@ -37,7 +37,12 @@ def config_refusal(atom_config) -> str | None:
     checks = [(envs.ATOM_MONO_ENABLE, "switched off")]
     # no model weights are sharded by the kernel: any TP shards (``dims``)
     checks += common_refusals(
-        atom_config, lambda *_: None, (1, 2, 4, 8), refuse_decode_cp=False
+        atom_config,
+        lambda *_: None,
+        (1, 2, 4, 8),
+        refuse_decode_cp=False,
+        # its launch routes no experts, so capture is untouched by it
+        refuse_routed_experts_capture=False,
     )
     checks += resident_grid_refusals(atom_config, connectors=("lmcache_mp",))
     return first_refusal(checks)

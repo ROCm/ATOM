@@ -56,6 +56,8 @@ def make_runner(
     # rank here, which never splits.
     monkeypatch.setattr(aiter_mla, "tp_indexer_qsplit_world", lambda config, **kw: 1)
     runner = ModelRunner.__new__(ModelRunner)
+    runner._return_routed_experts = False
+    runner._routed_experts_capturer = None
     # No MLA layer: a cached sparse prefill keeps the dense prefix metadata.
     runner.model = torch.nn.Module()
     runner.device = torch.device("cuda", 0)

@@ -207,7 +207,7 @@ example 8's two-node ATOM config), after the history was regrouped:
 
 Example 8 with ATOM previously ran out of trainer memory on a config written for one
 colocated node. Its new config is the vLLM two-node config with the rollout on ATOM and
-R3 off, since ATOM does not support routing replay; that is also why its `k3_kl` is about
+R3 off, since ATOM did not support routing replay when this was run; that is also why its `k3_kl` is about
 twice the vLLM example's.
 
 ## Stability across builds

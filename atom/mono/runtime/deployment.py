@@ -136,6 +136,7 @@ def common_refusals(
     refuse_prefill_tbo: bool = True,
     refuse_weight_updates: bool = True,
     fabric_peer_buffers: bool = False,
+    refuse_routed_experts_capture: bool = True,
 ) -> list[tuple[bool, str]]:
     """``(holds, why not)`` of the conditions every mono model needs: ``dims``
     (the model's ``Dims``) shards at this TP, which is one of ``supported_tp``,
@@ -181,7 +182,16 @@ def common_refusals(
     updates (``_takes_weight_updates``). A model whose mono path re-derives
     what it caches after a sync and audits its weight pointers at bind
     (DeepSeek-V4.1 gfx950, ``deepseek_v41/mono/weight_refresh``) passes
-    ``refuse_weight_updates=False``."""
+    ``refuse_weight_updates=False``.
+
+    ``refuse_routed_experts_capture`` keeps routed-expert capture
+    (``enable_return_routed_experts``) refused: a mono kernel routes its
+    experts in-kernel, never reaches the wrapped ``select_experts``, and the
+    capture rows are not reset when a block is reused, so capture would
+    return a previous request's expert ids. Refused by default, so every
+    installer built on ``common_refusals`` has it; the one launch that routes
+    no experts (the shared DSA indexer) passes
+    ``refuse_routed_experts_capture=False``."""
     tp = atom_config.tensor_parallel_size
     dpa = dp_attention_ranks(atom_config)
     if dpa not in (0, *supported_dpa):
@@ -214,6 +224,11 @@ def common_refusals(
         (not atom_config.enable_tbo_decode, "decode TBO"),
         (not (refuse_prefill_tbo and atom_config.enable_tbo), "prefill TBO"),
         (not (is_vllm() or is_sglang()), "plugin mode"),
+        (
+            not refuse_routed_experts_capture
+            or not atom_config.enable_return_routed_experts,
+            "routed-expert capture",
+        ),
         (
             not refuse_weight_updates or not _takes_weight_updates(atom_config),
             "rollout weight updates (mono caches copies a sync cannot reach)",

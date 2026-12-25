@@ -104,6 +104,7 @@ def _atom_config(**overrides):
         "dspark": SimpleNamespace(confidence_schedule=False, ragged=False),
         "hf_config": SimpleNamespace(**_HF),
         "max_model_len": 1 << 20,
+        "enable_return_routed_experts": False,
     }
     fields.update(overrides)
     return SimpleNamespace(**fields)

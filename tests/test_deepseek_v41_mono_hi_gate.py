@@ -698,6 +698,7 @@ def _v41_atom_config(**overrides):
         "decode_context_parallel_size": 1,
         "prefill_context_parallel_size": 1,
         "enable_tbo": False,
+        "enable_return_routed_experts": False,
         "enable_tbo_decode": False,
         "eplb_enable": False,
         "compilation_config": SimpleNamespace(level=0, cudagraph_mode=mode),
