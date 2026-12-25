@@ -1467,7 +1467,14 @@ def test_the_probes_take_what_phase_2_admits_on_a_decode(build, seq_factory, tri
         num_kvcache_blocks=rng.choice([17, 64]),
         prefix=rng.random() < 0.5,
         speculative_config=rng.choice(
-            [None, SimpleNamespace(num_speculative_tokens=3, use_dspark=lambda: True)]
+            [
+                None,
+                SimpleNamespace(
+                    num_speculative_tokens=3,
+                    use_dspark=lambda: True,
+                    block_drafter_profile=DSPARK_BLOCK_DRAFTER,
+                ),
+            ]
         ),
     )
     bm = sched.block_manager
@@ -1574,7 +1581,9 @@ def test_the_probes_leave_a_receives_lookahead_to_its_first_decode(
         num_kvcache_blocks=num_kvcache_blocks,
         max_num_batched_tokens=64,
         speculative_config=SimpleNamespace(
-            num_speculative_tokens=3, use_dspark=lambda: True
+            num_speculative_tokens=3,
+            use_dspark=lambda: True,
+            block_drafter_profile=DSPARK_BLOCK_DRAFTER,
         ),
     )
     assert sched.block_manager.draft_lookahead_blocks(8) == 1
