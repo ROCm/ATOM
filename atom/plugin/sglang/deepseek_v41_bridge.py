@@ -2675,8 +2675,7 @@ def record_deepseek_v41_prefill_token_graphs(model_runner) -> tuple[int, ...]:
     from aiter.dist.parallel_state import graph_capture
 
     from atom.plugin.sglang.runtime.context import plugin_runtime_scope
-    from atom.utils import envs
-    from atom.utils.region_graph import TokenGraph
+    from atom.utils.region_graph import TokenGraph, prefill_token_graph_sizes
 
     builder = get_deepseek_v41_builder()
     wrapper = model_runner.model
@@ -2694,10 +2693,7 @@ def record_deepseek_v41_prefill_token_graphs(model_runner) -> tuple[int, ...]:
         )
         return ()
     limit = _prefill_chunk_budget(builder)
-    sizes = sorted(
-        {int(n) for n in envs.ATOM_TOKEN_GRAPH_SIZES if 0 < int(n) <= limit},
-        reverse=True,
-    )
+    sizes = sorted(prefill_token_graph_sizes(limit), reverse=True)
     if not sizes:
         return ()
     ids = _PREFILL_GRAPHS.ids_buffer(sizes[0], builder.cache.backing.device)

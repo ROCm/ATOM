@@ -14,6 +14,7 @@ import torch
 
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.model_hooks import CaptureBatch, DecodeRound
+from atom.model_engine.prefill_delayer import decode_yields_to_group_prefill
 from atom.model_engine.state_runtime import StateTransfer
 from atom.model_loader.weight_utils import local_model_dir
 from atom.model_ops.attentions.backends import (
@@ -59,7 +60,7 @@ from atom.utils.region_graph import prefill_token_graph_sizes
 from atom.utils.tbo import NUM_TBO_UBATCHES
 
 from .a8w4_attention import configured_a8w4_attention
-from .cache import PagedAttentionCache
+from .cache import PagedAttentionCache, zero_floor_resume
 from .checkpoints import StateCopies
 from .metadata import (
     RequestSpan,
@@ -123,29 +124,6 @@ class DeepseekV41Backend(AttentionBackend):
     @staticmethod
     def get_builder_cls():
         return DeepseekV41MetadataBuilder
-
-
-def decode_yields_to_group_prefill(config) -> bool:
-    """Whether, under DP attention, a decode-only rank gives its step to a group
-    prefill, so a prefill token-graph replay is shared only with idle padding
-    ranks and never with a rank that decodes. Mirrors the scheduler's rule:
-    separate prefill/decode phases with recorded prefill graphs
-    (`Scheduler._yields_decode_to_group_prefill`) acting on the PrefillDelayer's
-    group decision (`Scheduler._should_yield_decode_to_group_prefill`, and the
-    `yield_decode` return in `Scheduler._schedule`), which
-    `EngineCore._init_prefill_delayer` builds unless the delayer is off or
-    rapidserve is on. The recorded prefill graphs are the capture's own buckets.
-
-    If the scheduler ever lets a decode-only rank run beside a peer's prefill
-    under this configuration, that rank would replay the captured preparation
-    over decode rows and write wrong cache state. The gate must then be
-    tightened with it. `test_dpa_prefill_capture_gate_matches_the_scheduler`
-    (tests/test_scheduler.py) fails when the two disagree."""
-    return (
-        not config.enable_mixed_prefill_decode
-        and envs.ATOM_ENABLE_PREFILL_DELAYER
-        and not config.enable_rapidserve
-    )
 
 
 # Where the fused SWA window producer was measured (`_prefill_window_fusion`).
@@ -278,11 +256,13 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             and _gfx_runtime() == "gfx950"
             and self._decoder_replays
             and not model_runner.enforce_eager
+            # V4.1 refuses data parallel without DP attention at startup
+            # (`deepseek_v41/config.py`), so several ranks are DP attention.
+            # A rank that decodes beside a peer's prefill would replay the
+            # captured preparation over decode rows and write wrong cache
+            # state; the scheduler's own yield rule says when none does.
             and (
-                not (
-                    config.enable_dp_attention
-                    and config.parallel_config.data_parallel_size > 1
-                )
+                config.parallel_config.data_parallel_size == 1
                 or decode_yields_to_group_prefill(config)
             )
             else frozenset()
@@ -504,9 +484,8 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
     ):
         """Pad both boundaries at stable addresses through one step publication.
 
-        A resume whose floors are all zero keeps zero bounds, as
-        `publish_replay_layout` does on every other path."""
-        if cached_until is not None and floors is not None and not np.any(floors):
+        The bounds follow `zero_floor_resume`, as on every other path."""
+        if cached_until is not None and zero_floor_resume(floors):
             cached_until = np.zeros_like(cached_until)
         return tuple(
             self._stage(
@@ -937,26 +916,25 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         )
         # The step's one upload, after everything below is staged into it.
         group = self._step_group("step_metadata")
-        bounded_end = (
-            self._bounded_producer_end
-            if is_prefill
-            and not tentative
-            and running_tokens in self._bounded_producer_buckets
-            else 0
-        )
+        bounded_end = 0
+        if is_prefill and self._in_bounded_bucket(running_tokens):
+            bounded_end = self._bounded_producer_end
         # One layout for every request composition in this token bucket: the
         # padded request metadata fixes the history/current boundary and the
         # scale-plane base. The compressor and scheduler plans keep running_bs,
         # and the early query producer already staged this prefix width.
-        attention_bs = self.query_metadata_bs(
-            running_bs, running_tokens, is_prefill=bool(bounded_end)
+        query_metadata_bs = (
+            self.query_metadata_bs(running_bs, running_tokens, is_prefill=True)
+            if bounded_end
+            else running_bs
         )
-        # The target reads one slot per attention row. DSpark reads one per
-        # padded request. Publish both views from the same fixed-address table.
+        # A recorded bucket's target reads one slot per attention row, DSpark
+        # one per padded request: both views come from the same fixed-address
+        # table. Every other step lays out running_bs rows, as on main.
         state_slot_out = self._populate_state_slot_mappings(
             SimpleNamespace(state_slots_committed=[span.slot for span in spans]),
             len(spans),
-            max(attention_bs, running_bs),
+            max(query_metadata_bs, running_bs) if bounded_end else running_bs,
             publication_group=group,
         )
         # One plan per ratio for the whole batch, into the fixed-address
@@ -996,7 +974,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             tentative=verifying,
             is_prefill=is_prefill,
             buffers=self.model_runner.forward_vars,
-            running_bs=attention_bs,
+            running_bs=query_metadata_bs,
             running_tokens=running_tokens,
             max_q_len=max_q_len,
             state_slot_out=state_slot_out,
@@ -1013,15 +991,16 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             start_histories=histories,
             publication_group=group,
             query_prefix_ready=True,
-            replay_layout=(
+            published_bounds=(
                 self._stage_prefill_replay_layout(
-                    floors, cached_until, attention_bs, publication_group=group
+                    floors, cached_until, query_metadata_bs, publication_group=group
                 )
                 if bounded_end
                 else None
             ),
         )
-        step.bounded_producer_end = bounded_end
+        if bounded_end:
+            step.bounded_producer_end = bounded_end
         step.prefill_window_fusion = self._prefill_window_fusion and is_prefill
         step.request_resumes = resumes
         if not step.decode:
@@ -1049,7 +1028,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             cache,
             step,
             rows,
-            state_slot_out=state_slot_out[:running_bs],
+            state_slot_out=state_slot_out[:running_bs] if bounded_end else step.slots,
             dummy=batch.is_dummy_run,
             token_mask=token_mask,
             served_by_round=service,
@@ -1278,8 +1257,13 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
                 histories[k] = mapping.advance_history(None, compressed)[0]
         return resumes, floors, cached, histories
 
+    def _in_bounded_bucket(self, running_tokens):
+        """Whether a prefill of this many tokens replays a recorded bucket of the
+        bounded-replay capture: the one place that decides it."""
+        return running_tokens in self._bounded_producer_buckets
+
     def query_metadata_bs(self, running_bs, running_tokens, *, is_prefill=False):
-        if is_prefill and running_tokens in self._bounded_producer_buckets:
+        if is_prefill and self._in_bounded_bucket(running_tokens):
             return min(self.max_bs, running_tokens)
         return running_bs
 
@@ -1793,7 +1777,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
                     if isinstance(layer, Attention) and (
                         layer.spec.layer_id < self._bounded_producer_end
                     ):
-                        layer.bind_fused_prefill_graph(restore)
+                        layer.bind_prefill_graph_preparation(restore)
             yield
 
     def build_for_token_graph_capture(self, tokens):

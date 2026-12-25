@@ -443,8 +443,15 @@ def test_prefill_capture_preserves_primed_mixed_cache(
     events = []
     runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
     runner.config = SimpleNamespace(disagg_is_decode=False)
+
+    @contextmanager
+    def recording():
+        events.append("recording")
+        yield
+        events.append("recorded")
+
     runner.attn_metadata_builder = SimpleNamespace(
-        supports_token_graph=True, token_graph_recording=nullcontext
+        supports_token_graph=True, token_graph_recording=recording
     )
     runner._record_tr_graphs = lambda: events.append("token")
     runner._record_prefill_req_graphs = lambda: events.append("request")
@@ -453,7 +460,9 @@ def test_prefill_capture_preserves_primed_mixed_cache(
 
     with retain_eager_cache(primed):
         runner._record_prefill_graphs()
-    assert events == (["token", "request"] if primed else ["token", "request", "empty"])
+    # The builder's recording wraps the token graphs alone, not the request graphs.
+    recorded = ["recording", "token", "recorded", "request"]
+    assert events == (recorded if primed else [*recorded, "empty"])
 
 
 @pytest.mark.parametrize("previous_sizes", [[0], [1, 2, 4]])

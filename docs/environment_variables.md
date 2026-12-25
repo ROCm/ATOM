@@ -122,7 +122,7 @@ make duplicate prefill useful. Pure-attention models do not use checkpoint waits
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| **ATOM_ENABLE_PREFILL_DELAYER** | bool | true | Master switch for the prefill coalescer. |
+| **ATOM_ENABLE_PREFILL_DELAYER** | bool | true | Master switch for the prefill coalescer. DeepSeek-V4.1 under DP attention with several ranks records its prefill preparation in the token graph only with it on, because a decode-only rank then yields to a group prefill; off, that preparation stays an eager break. |
 | **ATOM_PREFILL_DELAYER_TARGET_FILL** | float | 0.9 | Release once accumulated pending tokens reach `target_fill × prefill_budget` (averaged across prefillable ranks). Each rank's prefill budget excludes tokens reserved for decode when mixed prefill/decode is enabled. In (0, 1]; higher = fewer, larger prefills at some TTFT cost. Clamped to (0, 1]. |
 | **ATOM_PREFILL_DELAYER_TTFT_MAX_TICKS** | int | 200 | Max consecutive scheduler ticks a held prefill waits before force-release. Values `< 1` clamped to 1. |
 | **ATOM_PREFILL_DELAYER_PARTIAL_MAX_TICKS** | int | 100 | Tighter bound for a held mid-chunked-prefill (it holds allocated KV). Values `< 1` clamped to 1. |

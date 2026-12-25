@@ -10,7 +10,7 @@ import numpy as np
 import torch
 
 
-def check_prefill_attention_graph_fixes_only_prefill_request_capacity(
+def check_prefill_graph_fixes_only_prefill_request_capacity(
     monkeypatch, cache_dtype, phase, bounded, publication
 ):
     from atom.model_ops.attentions.deepseek_v41.backend import (
@@ -39,7 +39,7 @@ def check_prefill_attention_graph_fixes_only_prefill_request_capacity(
     builder.max_bs = 4
     builder._bounded_producer_end = 20 if bounded else 0
     builder._bounded_producer_buckets = frozenset({8}) if bounded else frozenset()
-    # DPA enables producer fusion while leaving the attention graph disabled.
+    # DPA enables producer fusion; the capture is the bucket set above.
     builder._prefill_window_fusion = True
     builder.cache = PagedAttentionCache(geo, 4, 4, device, max_tokens=8)
     builder.model_runner = SimpleNamespace(
@@ -295,7 +295,7 @@ def check_prefill_replay_boundaries_publish_before_layers(monkeypatch, publicati
             running_tokens=8,
             floors=np.asarray(floors, np.int32),
             cached_until=np.asarray(cached, np.int32),
-            replay_layout=layout,
+            published_bounds=layout,
         )
         if group is not None:
             group.publish()

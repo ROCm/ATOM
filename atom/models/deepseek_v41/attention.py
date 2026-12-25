@@ -716,12 +716,14 @@ class Attention(nn.Module):
         qr_scale = torch.empty(
             (*q.shape[:-1], q.shape[-1] // 32), dtype=torch.uint8, device=q.device
         )
-        self._prepare_fused_rows(q, kv, qr, qr_scale, cache, step, rope, a8w4)
+        self._prepare_fused_attention_body(
+            q, kv, qr, qr_scale, cache, step, rope, a8w4
+        )
         return qr, qr_scale.view(torch.float8_e8m0fnu)
 
-    def _prepare_fused_attention_rows(
-        self, q, kv, qr, qr_scale, cache, step, rope, a8w4
-    ):
+    def _fused_window(self, q, kv, qr, qr_scale, cache, step, rope):
+        """The fused producer's call, written in place into the caller's
+        graph-owned Q planes; its KV source and window."""
         _, _, source, window = cache.norm_rope_quant_window(
             self.spec.layer_id,
             self.qk_norm,
@@ -731,6 +733,12 @@ class Attention(nn.Module):
             step,
             q_out=(qr, qr_scale.view(torch.float8_e8m0fnu)),
         )
+        return source, window
+
+    def _prepare_fused_attention_rows(
+        self, q, kv, qr, qr_scale, cache, step, rope, a8w4
+    ):
+        source, window = self._fused_window(q, kv, qr, qr_scale, cache, step, rope)
         self._stage_attention_inputs(cache, step, (a8w4, None, source, window))
 
     @eager_region(live=_live_step)
@@ -747,71 +755,50 @@ class Attention(nn.Module):
             self._zero_mxfp8(qr, qr_scale)
             return
         # q_out is written in place; keep the caller's graph-owned Q views.
-        _, _, source, window = cache.norm_rope_quant_window(
-            self.spec.layer_id,
-            self.qk_norm,
-            q,
-            kv,
-            rope,
-            step,
-            q_out=(qr, qr_scale.view(torch.float8_e8m0fnu)),
-        )
+        source, window = self._fused_window(q, kv, qr, qr_scale, cache, step, rope)
         step.attention_inputs = a8w4, None, source, window
 
-    _prepare_fused_rows = _prepare_fused_attention_live
+    _prepare_fused_attention_body = _prepare_fused_attention_live
 
     def _prepare_bounded_attention(self, query, kv_normed, cache, step, rope, queries):
-        return Attention._prepare_attention(
-            self,
-            query,
-            kv_normed,
-            cache,
-            step,
-            rope,
-            queries,
-            bounded_producer=self.spec.layer_id < step.bounded_producer_end,
-        )
+        """A bounded-replay layer's preparation while a token bucket records:
+        FP8 and A8W4 prefill stage their inputs at the bucket's request width
+        for the live step; every other cache keeps `_prepare_attention`'s split.
 
-    def bind_fused_prefill_graph(self, restore):
+        Bound only while recording, for layers below the last KV source, and
+        recording runs prefill steps without bounded query rows, so none of
+        those three is checked here. The A8W4 decision is made here, in the
+        captured caller, because gfx950's AITER eligibility does not depend on
+        the token count; `_prepare_attention` decides inside the live region
+        because FP4 auto eligibility can change with live query dimensions."""
+        a8w4 = self._use_a8w4_attention(query, cache)
+        if not (cache.kv_fp8 or a8w4):
+            return Attention._prepare_attention(
+                self, query, kv_normed, cache, step, rope, queries
+            )
+        inputs = self._attention_inputs(
+            query, kv_normed, cache, step, rope, None, a8w4=a8w4
+        )
+        self._stage_attention_inputs(cache, step, inputs)
+        return None
+
+    def bind_prefill_graph_preparation(self, restore):
         """Record this layer's captured preparation while `restore` is open."""
         methods = {
-            "_prepare_fused_rows": self._prepare_fused_attention_rows,
+            "_prepare_fused_attention_body": self._prepare_fused_attention_rows,
             "_prepare_attention": self._prepare_bounded_attention,
         }
         for name, method in methods.items():
-            if name in self.__dict__:
-                restore.callback(setattr, self, name, self.__dict__[name])
-            else:
-                restore.callback(delattr, self, name)
+            restore.callback(delattr, self, name)
             setattr(self, name, method)
 
-    def _prepare_attention(
-        self, query, kv_normed, cache, step, rope, queries, *, bounded_producer=False
-    ):
+    def _prepare_attention(self, query, kv_normed, cache, step, rope, queries):
         """Capture fixed-shape preparation; stage variable sources live.
 
         A token bucket fixes ordinary BF16/fallback Q and current-KV buffers.
-        Bounded replay's early layers also fix their request capacity per
-        token bucket. Otherwise quantized prefill's SWA source addresses, and
-        bounded replay's query rows, still need live preparation.
+        Quantized prefill also stages per-request SWA history, and bounded
+        replay may change the query rows, so those paths need live preparation.
         """
-        if bounded_producer and not step.decode and queries is None:
-            a8w4 = self._use_a8w4_attention(query, cache)
-            if cache.kv_fp8 or a8w4:
-                query_fp8 = cache.query_fp8(query, a8w4=a8w4)
-                source, window = cache.rope_quant_window(
-                    self.spec.layer_id,
-                    query,
-                    kv_normed,
-                    rope,
-                    step,
-                    query_fp8,
-                    a8w4=a8w4,
-                )
-                self._stage_attention_inputs(
-                    cache, step, (a8w4, query_fp8, source, window)
-                )
-                return None
         if queries is not None or (
             not step.decode and (cache.kv_fp8 or (cache.packed and self._a8w4_on))
         ):

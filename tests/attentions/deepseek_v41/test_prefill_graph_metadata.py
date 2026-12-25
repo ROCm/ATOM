@@ -36,12 +36,10 @@ def backend_imports():
         ("fp8", False, True, "plugin_config", False, 0),
         ("fp4", True, True, "disagg_is_decode", False, 0),
         # Under DPA a decoding rank must never share a prefill replay, so the
-        # preparation is captured only where decode ranks yield to group prefill.
-        ("fp8", True, True, "mixed_prefill", True, 0),
+        # preparation is captured only where decode ranks yield to group prefill:
+        # with the delayer off they do not. (V4.1 refuses mixed prefill/decode,
+        # rapidserve and data parallel without DP attention at startup.)
         ("fp4", True, True, "delayer_off", True, 0),
-        ("fp8", True, True, "rapidserve", True, 0),
-        ("fp8", True, True, "single_rank_mixed_prefill", True, 20),
-        ("fp8", False, True, "mixed_prefill", True, 20),
         ("fp4", False, True, "delayer_off", True, 20),
         ("fp8", False, True, "enable_tbo", False, 0),
         ("fp8", False, True, "other_arch", False, 0),
@@ -90,12 +88,9 @@ def test_native_prefill_capture_policy(
             plugin_config=None,
             disagg_is_decode=False,
             enable_dp_attention=dpa,
-            enable_mixed_prefill_decode=exclusion
-            in ("mixed_prefill", "single_rank_mixed_prefill"),
-            enable_rapidserve=exclusion == "rapidserve",
-            parallel_config=SimpleNamespace(
-                data_parallel_size=1 if exclusion == "single_rank_mixed_prefill" else 2
-            ),
+            enable_mixed_prefill_decode=False,
+            enable_rapidserve=False,
+            parallel_config=SimpleNamespace(data_parallel_size=2 if dpa else 1),
             enable_decoder_swa_bounded_replay=decoder_replay,
             kv_cache_dtype=dtype,
             index_cache_dtype="fp8",
@@ -113,10 +108,7 @@ def test_native_prefill_capture_policy(
         "a8w4_off",
         "other_arch",
         "gfx1250",
-        "mixed_prefill",
-        "single_rank_mixed_prefill",
         "delayer_off",
-        "rapidserve",
     ):
         setattr(runner.config, exclusion, True)
     monkeypatch.setenv(
@@ -145,8 +137,7 @@ def test_native_prefill_capture_policy(
     assert builder._bounded_producer_end == bounded_end
     assert builder._bounded_producer_buckets == ({16} if bounded_end else set())
     # Nothing but a recording changes how a layer runs: MLA is never captured.
-    assert layer._prepare_fused_rows == layer._prepare_fused_attention_live
-    assert not hasattr(layer, "_attend_dispatch")
+    assert layer._prepare_fused_attention_body == layer._prepare_fused_attention_live
     if bounded_end:
         original = layer._prepare_attention
         for fail in (False, True):
@@ -155,19 +146,64 @@ def test_native_prefill_capture_policy(
                 builder.token_graph_recording(),
             ):
                 assert layer._prepare_attention == layer._prepare_bounded_attention
-                assert layer._prepare_fused_rows == layer._prepare_fused_attention_rows
-                assert tail._prepare_fused_rows == tail._prepare_fused_attention_live
+                assert (
+                    layer._prepare_fused_attention_body
+                    == layer._prepare_fused_attention_rows
+                )
+                assert (
+                    tail._prepare_fused_attention_body
+                    == tail._prepare_fused_attention_live
+                )
                 if fail:
                     raise RuntimeError("recording failed")
             assert layer._prepare_attention == original
-            assert "_prepare_fused_rows" not in vars(layer)
+            assert "_prepare_fused_attention_body" not in vars(layer)
         assert builder.query_metadata_bs(1, 16, is_prefill=True) == 2
         assert builder.query_metadata_bs(1, 15, is_prefill=True) == 1
         assert builder.query_metadata_bs(1, 16, is_prefill=False) == 1
     else:
         with builder.token_graph_recording():
-            assert layer._prepare_fused_rows == layer._prepare_fused_attention_live
+            assert (
+                layer._prepare_fused_attention_body
+                == layer._prepare_fused_attention_live
+            )
         assert builder.query_metadata_bs(1, 16, is_prefill=True) == 1
+
+
+@pytest.mark.parametrize(
+    "kv_fp8,a8w4,staged_inputs",
+    [(True, False, True), (False, True, True), (False, False, False)],
+    ids=["fp8", "a8w4", "bf16-or-fp4"],
+)
+def test_bounded_attention_stages_quantized_prefill_inputs(
+    monkeypatch, kv_fp8, a8w4, staged_inputs
+):
+    """The method bound while recording stages `(a8w4, query_fp8, source,
+    window)` for an FP8 or A8W4 cache and leaves any other cache to
+    `_prepare_attention`'s own split."""
+    from atom.models.deepseek_v41.attention import Attention
+
+    staged, fallback = [], []
+    owner = SimpleNamespace(
+        _use_a8w4_attention=lambda query, cache: cache.a8w4,
+        _attention_inputs=lambda *args, a8w4: (a8w4, "query_fp8", "source", "window"),
+        _stage_attention_inputs=lambda cache, step, inputs: staged.append(inputs),
+    )
+    monkeypatch.setattr(
+        Attention,
+        "_prepare_attention",
+        lambda self, *args: fallback.append(args) or "split",
+    )
+    cache = SimpleNamespace(kv_fp8=kv_fp8, a8w4=a8w4)
+    result = Attention._prepare_bounded_attention(
+        owner, "query", "kv", cache, "step", "rope", None
+    )
+    if staged_inputs:
+        assert result is None and not fallback
+        assert staged == [(a8w4, "query_fp8", "source", "window")]
+    else:
+        assert result == "split" and not staged
+        assert fallback == [("query", "kv", cache, "step", "rope", None)]
 
 
 @pytest.mark.parametrize("tokens", [3, 8])
@@ -273,14 +309,14 @@ def test_startup_dummy_verify_stands_on_its_batch_prefix(prefix):
 )
 @pytest.mark.parametrize("bounded", [False, True])
 @pytest.mark.parametrize("publication", ["unbound", "direct"])
-def test_prefill_attention_graph_fixes_only_prefill_request_capacity(
+def test_prefill_graph_fixes_only_prefill_request_capacity(
     monkeypatch, cache_dtype, phase, bounded, publication
 ):
     from tests.attentions.deepseek_v41.prefill_graph_checks import (
-        check_prefill_attention_graph_fixes_only_prefill_request_capacity,
+        check_prefill_graph_fixes_only_prefill_request_capacity,
     )
 
-    check_prefill_attention_graph_fixes_only_prefill_request_capacity(
+    check_prefill_graph_fixes_only_prefill_request_capacity(
         monkeypatch, cache_dtype, phase, bounded, publication
     )
 

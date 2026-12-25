@@ -160,6 +160,8 @@ from typing import NamedTuple
 
 import torch
 
+from atom.utils import envs
+
 logger = logging.getLogger(__name__)
 
 _DEBUG = os.environ.get("ATOM_PREFILL_DELAYER_DEBUG", "0").lower() in ("1", "true")
@@ -168,6 +170,28 @@ _STEP_EMA_WEIGHT = 0.2
 # The reduce buffer: these fixed slots, each rank's prefill cost, then the cost
 # gate's `_Gate` (`PrefillDelayer.__init__`).
 _FIXED_SLOTS = 15
+
+
+def phases_are_separate(config) -> bool:
+    """The scheduler's half of the decode-yield rule: prefill and decode run as
+    separate phases, not mixed in one batch."""
+    return not config.enable_mixed_prefill_decode
+
+
+def prefill_delayer_enabled(config) -> bool:
+    """The engine's half: it builds a `PrefillDelayer` (the switch on, no
+    rapidserve), whose group decision lets a decode-only rank yield."""
+    return bool(envs.ATOM_ENABLE_PREFILL_DELAYER) and not config.enable_rapidserve
+
+
+def decode_yields_to_group_prefill(config) -> bool:
+    """Whether, under DP attention, a decode-only rank gives its step to a
+    group prefill (`Scheduler._should_yield_decode_to_group_prefill`), so a
+    prefill token-graph replay is shared only with idle padding ranks and never
+    with a rank that decodes. The scheduler and `EngineCore._init_prefill_delayer`
+    each take their half of the rule from here; a capture that depends on it
+    (DeepSeek-V4.1's) takes it whole."""
+    return phases_are_separate(config) and prefill_delayer_enabled(config)
 
 
 class _Gate(NamedTuple):

@@ -57,7 +57,11 @@ from atom.model_engine.early_load import EarlyLoadState
 from atom.model_engine.engine_stats import EngineStats
 from atom.model_engine.mixed_budget import decode_seats, prefill_floor
 from atom.model_engine.multimodal_runtime import prefill_media_payload
-from atom.model_engine.prefill_delayer import PrefillDecision, PrefillProbe
+from atom.model_engine.prefill_delayer import (
+    PrefillDecision,
+    PrefillProbe,
+    phases_are_separate,
+)
 from atom.model_engine.prefill_order import (
     ARRIVAL_ORDER,
     ArrivalOrder,
@@ -1037,7 +1041,7 @@ class Scheduler:
     ):
         # Separate phases yield decode only for buckets the runners recorded.
         self._yields_decode_to_group_prefill = (
-            prefill_token_graphs and not config.enable_mixed_prefill_decode
+            prefill_token_graphs and phases_are_separate(config)
         )
         self.max_num_seqs = config.max_num_seqs
         self.max_num_batched_tokens = config.max_num_batched_tokens

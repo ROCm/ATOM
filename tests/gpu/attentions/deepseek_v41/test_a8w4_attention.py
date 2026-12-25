@@ -26,6 +26,17 @@ from atom.model_ops.attentions.pool_layout.v41_pool_geometry import (
 from atom.model_ops.blockscale import quantize_fp4, quantize_fp8
 from atom.model_ops.deepseek_v41.rotary import RotaryEmbedding
 
+# Every method the fused A8W4 path reaches, for the stand-in owners that run it.
+FUSED_ATTENTION_METHODS = (
+    "_a8w4_fusions",
+    "_attend_fused_a8w4",
+    "_fused_output_buffers",
+    "_fused_window",
+    "_prepare_fused_attention",
+    "_prepare_fused_attention_body",
+    "_prepare_fused_attention_live",
+)
+
 
 def mxfp8(planes):
     data, scale = planes
@@ -263,14 +274,7 @@ def test_fused_a8w4_attention_matches_dequantized_attention(
         .flatten(1)
         .unflatten(-1, (64, 512)),
     )
-    for name in (
-        "_attend",
-        "_attend_fused_a8w4",
-        "_fused_output_buffers",
-        "_prepare_fused_attention",
-        "_prepare_fused_attention_live",
-        "_a8w4_fusions",
-    ):
+    for name in ("_attend", *FUSED_ATTENTION_METHODS):
         setattr(owner, name, getattr(Attention, name).__get__(owner))
     assert owner._a8w4_fusions(q_lora, case.cache, case.rope, None) == (True, norm_rope)
 
@@ -609,13 +613,7 @@ def test_native_token_graph_replays_different_request_counts(
         setattr(owner, name, MethodType(getattr(Attention, name), owner))
 
     if fused_a8w4:
-        for name in (
-            "_a8w4_fusions",
-            "_attend_fused_a8w4",
-            "_fused_output_buffers",
-            "_prepare_fused_attention",
-            "_prepare_fused_attention_live",
-        ):
+        for name in FUSED_ATTENTION_METHODS:
             setattr(owner, name, MethodType(getattr(Attention, name), owner))
 
     preparation_calls = []

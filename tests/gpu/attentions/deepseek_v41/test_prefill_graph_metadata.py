@@ -12,14 +12,14 @@ import pytest
 )
 @pytest.mark.parametrize("bounded", [False, True])
 @pytest.mark.parametrize("publication", ["packed"])
-def test_prefill_attention_graph_fixes_only_prefill_request_capacity(
+def test_prefill_graph_fixes_only_prefill_request_capacity(
     monkeypatch, cache_dtype, phase, bounded, publication
 ):
     from tests.attentions.deepseek_v41.prefill_graph_checks import (
-        check_prefill_attention_graph_fixes_only_prefill_request_capacity,
+        check_prefill_graph_fixes_only_prefill_request_capacity,
     )
 
-    check_prefill_attention_graph_fixes_only_prefill_request_capacity(
+    check_prefill_graph_fixes_only_prefill_request_capacity(
         monkeypatch, cache_dtype, phase, bounded, publication
     )
 

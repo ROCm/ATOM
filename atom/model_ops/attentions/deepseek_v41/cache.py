@@ -67,6 +67,12 @@ def cut_slab(allocate, sizes, align=1):
     return slab, tuple(slab[start : start + size] for start, size in zip(starts, sizes))
 
 
+def zero_floor_resume(floors) -> bool:
+    """A prefill resume whose floors are all zero keeps zero bounds, as on main,
+    fused or not: the one place that rule lives."""
+    return floors is None or not np.any(floors)
+
+
 class PagedAttentionCache:
     def _allocate_backing(self, size, device):
         """BF16's flat arena, or a frontend-owned slab for source buffers.
@@ -484,7 +490,7 @@ class PagedAttentionCache:
         finals=None,
         start_histories=None,
         lean=False,
-        replay_layout=None,
+        published_bounds=None,
     ):
         """`floors`, `cached_until`, `finals`, `start_histories`: per request,
         on the host, `BatchStep`'s `request_*` and `start_histories`; None for
@@ -554,8 +560,8 @@ class PagedAttentionCache:
             np.ones(count, np.bool_) if finals is None else np.asarray(finals)
         )
         step.start_histories = start_histories
-        if replay_layout is not None:
-            step.swa_replay_start, step.swa_cached_until = replay_layout
+        if published_bounds is not None:
+            step.swa_replay_start, step.swa_cached_until = published_bounds
         self._reserve_prefill_window(step)
         # Per-forward and layer-invariant, so built here rather than by the
         # first layer to want one, exactly as V4 builds its own three. Triton,
@@ -571,7 +577,7 @@ class PagedAttentionCache:
             return step
         self._reserve_indptrs(step.running_tokens)
         # Before the indptrs, which count each row's window from its floor.
-        if replay_layout is None:
+        if published_bounds is None:
             self.publish_replay_layout(
                 step, count if running_bs is None else running_bs
             )
@@ -587,10 +593,9 @@ class PagedAttentionCache:
         step.swa_replay_start = step.swa_cached_until = zeros
         if floors is not None:
             step.swa_replay_start = floors
-        elif step.request_floors.any() and not step.decode:
+        elif not zero_floor_resume(step.request_floors) and not step.decode:
             # One row per batch row, padding included, so every cache and
-            # both window producers read the same shape. A resume whose floors
-            # are all zero keeps the zeros, as on main, fused or not.
+            # both window producers read the same shape.
             count = len(step.request_floors)
             bounds = np.zeros((2, running_bs), dtype=np.int32)
             bounds[0, :count] = step.request_floors
