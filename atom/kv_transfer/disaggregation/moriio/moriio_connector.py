@@ -2384,9 +2384,9 @@ class MoRIIOConnector(KVConnectorBase):
 
         def post(lo: int, hi: int) -> Any:
             return self.moriio_wrapper.write_remote_data_status(
-                sizes[lo:hi].tolist(),
-                l_offs[lo:hi].tolist(),
-                r_offs[lo:hi].tolist(),
+                sizes[lo:hi],
+                l_offs[lo:hi],
+                r_offs[lo:hi],
                 session,
             )
 
@@ -4223,6 +4223,7 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
     """
 
     pp_size = 1
+    takes_first_token_late = True
     # Consumer: receives this scheduler ended before dispatching them, whose
     # producer still holds their source, until the next metadata hands them to
     # the worker (`_release_unallocated_receive`). None while there are none.

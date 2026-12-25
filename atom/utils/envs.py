@@ -361,6 +361,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # of their own as they arrive, and report each push as it lands, instead
     # of from the engine step's get_finished. Off by default.
     "ATOM_MORIIO_WRITE_THREAD": lambda: _flag_env("ATOM_MORIIO_WRITE_THREAD", "0"),
+    # FABRIC pushes give mori their segment arrays as they are, without the GIL,
+    # instead of as Python lists converted under it (0.1-0.2 us a segment);
+    # lists again, with a warning, on a mori that cannot be called so
+    # (`moriio/batch_buffers.py`).
+    "ATOM_MORIIO_PUSH_BUFFERS": lambda: _flag_env("ATOM_MORIIO_PUSH_BUFFERS", "0"),
     # MoRIIO P/D with protocol fabric, prefill side: post a push at most
     # this many copy segments at a time, taking turns with the other pushes,
     # so no post holds the pushing thread long (~13 ms at the default). 0
@@ -1197,6 +1202,28 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # draft layer (ATOM_DSPARK_DRAFT_LAUNCHES) needs. gfx950 folds without it
     # (aiter's pull AR). Default off for A/B.
     "ATOM_DSPARK_FUSED_AR": lambda: _flag_env("ATOM_DSPARK_FUSED_AR"),
+    # A DSpark P/D producer returns its sampled token in the final prefill step
+    # (the path that waits for the ids on the host) instead of a later one. The
+    # draft context K/V, commit and transfer-ready event are as before, and so
+    # are consumers and PP stages. Off by default.
+    "ATOM_DSPARK_PD_IMMEDIATE_OUTPUT": lambda: _flag_env(
+        "ATOM_DSPARK_PD_IMMEDIATE_OUTPUT"
+    ),
+    # With ATOM_DSPARK_PD_IMMEDIATE_OUTPUT: a pass that finishes prompts replies
+    # when it is launched, as a pass of middle chunks does, so the engine
+    # schedules and prepares the next one while the device runs it. The sampled
+    # ids follow in a message of their own and only the output that carries them
+    # waits for it (`model_engine.first_tokens`). One stage, one runner a DP
+    # rank. 0 (default): the reply waits for the ids.
+    "ATOM_DSPARK_PD_REPLY_AT_LAUNCH": lambda: _flag_env(
+        "ATOM_DSPARK_PD_REPLY_AT_LAUNCH"
+    ),
+    # With it: how many ms before the end expected of such a pass the next one
+    # is scheduled, so that it still takes in what arrives and lands meanwhile.
+    # Must cover the engine's work between two passes. 0: at once.
+    "ATOM_DSPARK_PD_SCHEDULE_LEAD_MS": lambda: float(
+        os.getenv("ATOM_DSPARK_PD_SCHEDULE_LEAD_MS", "45")
+    ),
     # MiniMax-M3.1 DSpark draft context rows: project only the K/V rows of each
     # layer's `qkv_proj` (a row view of the same weight), not the query that the
     # context write drops. Default off for A/B.
@@ -1760,6 +1787,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_ENABLE_METRICS_DEVICE_TIMER": lambda: (
         os.getenv("ATOM_ENABLE_METRICS_DEVICE_TIMER", "0") == "1"
     ),
+    # One log line per target forward (needs the device timer): the wall clock
+    # at its launch, host launch time (wall and thread CPU) and GPU time. Off by default.
+    "ATOM_FORWARD_LAUNCH_LOG": lambda: _flag_env("ATOM_FORWARD_LAUNCH_LOG"),
     # Unset reads as None, and so does empty: `ATOM_TORCH_PROFILER_DIR=` is
     # how a launcher clears the variable inline, and Config would otherwise
     # abort startup on os.makedirs("") for the empty path.
@@ -2409,6 +2439,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # N > 0 bounds at N on any engine whose tier counts its lanes; unset, 0 or
     # -1: seats alone.
     "ATOM_MAX_PARKED_LOADS": _max_parked_loads_env,
+    # A P/D producer whose per-request state holds only trailing positions (a
+    # DSpark draft window ring): the forward that finishes a prompt runs to its
+    # end instead of stopping at the last block boundary for the checkpoint, and
+    # the image of that boundary is copied behind it, out of a ring that still
+    # holds every row a resume there reads. A prompt it cannot do that for keeps
+    # its last block in a forward of its own. 0 (default): every prompt does.
+    "ATOM_PREFILL_JOIN_LAST_BLOCK": lambda: _flag_env("ATOM_PREFILL_JOIN_LAST_BLOCK"),
     # Memoise a waiting request's prefix walk across the per-tick probes (the
     # delayer, the DP chunk-cost estimate; `BlockManager.can_allocate_memoized`).
     # "0" re-walks every tick.

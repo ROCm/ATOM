@@ -16,8 +16,10 @@ import threading
 from typing import Any
 
 import msgpack
+import numpy as np
 import zmq
 
+from atom.kv_transfer.disaggregation.moriio import batch_buffers
 from atom.kv_transfer.disaggregation.moriio.moriio_common import (
     MoRIIOConstants,
     Role,
@@ -25,7 +27,7 @@ from atom.kv_transfer.disaggregation.moriio.moriio_common import (
     get_role,
 )
 from atom.kv_transfer.disaggregation.types import RemoteAllocInfo
-from atom.utils import make_zmq_path, make_zmq_socket
+from atom.utils import envs, make_zmq_path, make_zmq_socket
 
 if _MORIIO_AVAILABLE:
     from mori.io import EngineDesc, MemoryDesc, MemoryLocationType
@@ -188,9 +190,25 @@ class MoRIIOWrapper:
 
         Unlike :meth:`write_remote_data`, the status is not parked on
         ``transfer_status``, so per-request tracking stays with the caller.
+        Sizes and offsets are lists, or numpy arrays, which with
+        ATOM_MORIIO_PUSH_BUFFERS go to mori as they are (`batch_buffers`).
         """
         assert self.local_memory_registered, "You have not register local memory data!"
         assert self.moriio_engine is not None, "MoRIIO engine must be set first"
+        if isinstance(transfer_size_byte, np.ndarray):
+            if envs.ATOM_MORIIO_PUSH_BUFFERS:
+                status = batch_buffers.batch_write(
+                    session,
+                    local_offset,
+                    remote_offset,
+                    transfer_size_byte,
+                    self.moriio_engine.allocate_transfer_uid,
+                )
+                if status is not None:
+                    return status
+            transfer_size_byte = transfer_size_byte.tolist()
+            local_offset = local_offset.tolist()
+            remote_offset = remote_offset.tolist()
         return session.batch_write(
             local_offset,
             remote_offset,

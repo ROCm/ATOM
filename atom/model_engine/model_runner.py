@@ -65,6 +65,7 @@ from atom.kv_transfer.disaggregation.factory import warn_unsized_state_transfer_
 from atom.metrics.gpu import GPUForwardMetrics, record_gpu_forward
 from atom.metrics.pp_stage import PPStageMetrics, worker_engine_role
 from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
+from atom.model_engine.first_tokens import TOKEN_LATER
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.kv_cache_binding import kv_cache_bindings
 from atom.model_engine.mixed_budget import max_schedulable_decode_bs
@@ -78,6 +79,7 @@ from atom.model_engine.model_setup import (
 )
 from atom.model_engine.output_transfer import D2HQueue
 from atom.model_engine.page_unit_checkpoint import (
+    STORES_BEHIND_DESCRIPTORS,
     PagedStateCheckpointSpec,
     published_page_unit_bytes,
 )
@@ -1151,6 +1153,10 @@ class ModelRunner:
     # Rank 0's channel to send a decode step's output before the step returns
     # (`_early_output_step`); set by the worker process.
     early_output_sink = None
+    # Rank 0's `first_tokens.FirstTokenSender` (ATOM_DSPARK_PD_REPLY_AT_LAUNCH),
+    # set by the worker process: a pass that finishes prompts may reply when it
+    # is launched (`_first_tokens_follow`).
+    first_token_sink = None
     # `ATOM_M3_DEVICE_VERDICT` / `ATOM_DSPARK_EARLY_OUTPUT`, read at `__init__`:
     # the device verdict off, on one engine only, or on a DP group too.
     _device_verdict_on = False
@@ -4799,6 +4805,14 @@ class ModelRunner:
                 # target step's commit, which reads no sampled id; no drafts.
                 self._commit_target_step(batch, anchors)
             return pending
+        if (
+            getattr(self, "first_token_sink", None) is not None
+            and constraints is None
+            and self._first_tokens_follow(batch, spec_decode_metadata)
+        ):
+            return self._reply_ahead_of_first_tokens(
+                batch, sampled_tokens, hidden_states, num_reject_tokens, anchors
+            )
         # The ids about to leave must belong to a step the model still stands behind (a step that timed out raises here).
         if self._settle_outputs is not None:
             self._settle_outputs(self.tokenID_processor.is_deferred_out)
@@ -4896,6 +4910,54 @@ class ModelRunner:
         errors = constraint_errors(self)
         self._pp_pending_out.append((list(batch.req_ids), cpu, done, errors))
         return PP_OUTPUT_PENDING
+
+    def _first_tokens_follow(self, batch: ScheduledBatch, spec_decode_metadata) -> bool:
+        """Whether this step replies now and its sampled ids follow
+        (ATOM_DSPARK_PD_REPLY_AT_LAUNCH): the engine tagged the batch
+        (`HeldFirstTokens.offer`), and this runner reads the ids on the host for
+        the reply alone -- a producer that neither defers them nor drafts."""
+        return bool(
+            batch.first_tokens_tag is not None
+            and spec_decode_metadata is None
+            and not batch.any_logprobs
+            and not self.tokenID_processor.is_deferred_out
+            and self._served is None
+            and self._settle_outputs is None
+            and getattr(getattr(self, "drafter", None), "context_kv_only", False)
+            and get_tp_group().world_size == 1
+            and get_pcp_world_size() == 1
+            and not sp_is_enabled()
+        )
+
+    def _reply_ahead_of_first_tokens(
+        self, batch, sampled_tokens, hidden_states, num_reject_tokens, anchors
+    ) -> ScheduledBatchOutput:
+        """The reply of a step whose ids are still on the device. Their copy to
+        the host is queued here, on the forward's stream: nothing the next
+        forward writes, a replayed graph's own buffers included, comes before
+        it. `forward` ends the step as after any other reply."""
+        self._defer_pp_last_output(batch, sampled_tokens)
+        landed = self._pp_pending_out[-1][2]
+        self._draft_or_commit(batch, hidden_states, None, num_reject_tokens, anchors)
+        bs = batch.total_seqs_num
+        out = ScheduledBatchOutput(
+            req_ids=list(batch.req_ids),
+            token_ids=[(TOKEN_LATER,)] * bs,
+            draft_token_ids=None,
+            num_rejected=np.zeros(bs, dtype=np.int32),
+            num_bonus=np.zeros(bs, dtype=np.int32),
+        )
+        out.first_tokens_tag = batch.first_tokens_tag
+        sync = self.step_dp_sync
+        out.first_tokens_rows = int(
+            batch.total_tokens_num
+            if sync is None
+            else max(sync.scheduled_tokens_per_dp_rank)
+        )
+        self.first_token_sink.put(
+            batch.first_tokens_tag, landed, self.pp_collect_output
+        )
+        return out
 
     def set_pp_async_out(self) -> bool:
         """The last stage's engine loop runs: defer sampled ids from now on."""
@@ -5128,6 +5190,12 @@ class ModelRunner:
         prepare_token_constraints(
             self, batch, get_forward_context().spec_decode_metadata
         )
+        # `ATOM_DSPARK_PD_REPLY_AT_LAUNCH` (getattr as below).
+        first_token_sink = getattr(self, "first_token_sink", None)
+        if first_token_sink is not None:
+            # The last pass's ids, unless they have left: every rank is past
+            # it (the DP metadata gather above), so they are here or about to be.
+            first_token_sink.deliver()
         hidden_states = self.run_model(input_ids, batch)
         # rccl DP sync: the next step's metadata gather waits on the GPU for the
         # last point a stage with cross-rank work records (`mark_dp_sync_point`):
@@ -5177,6 +5245,17 @@ class ModelRunner:
         )
         if run_compute_draft_kv:
             self._compute_draft_kv(drafter, hidden_states, batch)
+        # getattr: a batch double may lack it, as `pool_progress_stamp` below.
+        stores = getattr(batch, "stores_behind_forward", ())
+        if stores:
+            # Right behind the state's last write: before a draft pass or the
+            # next batch writes it again, and before the fences below.
+            if not run_compute_draft_kv:
+                raise RuntimeError("a checkpoint behind a forward that wrote no state")
+            self._join_draft_kv()
+            self.state_builder.execute_paged_state_copies(
+                stores, (), descriptor_slot=STORES_BEHIND_DESCRIPTORS
+            )
         # Every KV write of this forward is enqueued; sampling is not needed.
         self._kv_after_forward()
         if pp_non_last or self._is_pure_middle_chunk(batch):

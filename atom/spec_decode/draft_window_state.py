@@ -17,7 +17,10 @@ import numpy as np
 import torch
 
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
-from atom.model_engine.page_unit_checkpoint import checkpoint_copy_ops_per_batch
+from atom.model_engine.page_unit_checkpoint import (
+    STORES_BEHIND_DESCRIPTORS,
+    checkpoint_copy_ops_per_batch,
+)
 from atom.model_engine.state_runtime import StateTransfer
 from atom.model_ops.attentions.pool_layout.layer_major_page_unit_geometry import (
     layer_major_page_unit_bases,
@@ -211,6 +214,8 @@ class DraftWindowStateBuilder(DraftKvBuilder):
         plan.write_descriptor(rows, slots, units)
         rows[:, 1] = rows[:, 0]
         launch_copy_descriptor(staging.upload(0, plan.num_spans), plan)
+        if envs.ATOM_PREFILL_JOIN_LAST_BLOCK:
+            staging.reserve([STORES_BEHIND_DESCRIPTORS])
 
     def state_transfer(self) -> StateTransfer:
         window = self.window

@@ -34,6 +34,7 @@ from atom.model_engine.engine_utility import (
     EngineUtilityHandler,
     ask_what_runners_cannot_take,
 )
+from atom.model_engine.first_tokens import HeldFirstTokens, held_first_tokens
 from atom.model_engine.prefill_backlog import prefill_backlog
 from atom.model_engine.prefix_hash import attach_shipped_chains
 from atom.model_engine.scheduler import DecodeScheduler, PrefillScheduler, Scheduler
@@ -175,6 +176,9 @@ class EngineCore:
     # The reason every request ends with as soon as it comes, once the weights
     # the engine maps are gone for good (`abort_requests`); None: none does.
     _ends_new: str | None = None
+    # ATOM_DSPARK_PD_REPLY_AT_LAUNCH: the finished prompts whose sampled ids are
+    # still on the device. None: every reply carries its ids.
+    first_tokens: HeldFirstTokens | None = None
 
     def __init__(self, config: Config, input_address: str, output_address: str):
         self.label = "Engine Core"
@@ -350,6 +354,8 @@ class EngineCore:
         if self.kv_transfer_enabled:
             # Physical: one output per launched worker, else this waits forever.
             self.kv_aggregator = KVOutputAggregator(world_size=config.tp_world_size)
+            self.first_tokens = held_first_tokens(self, config)
+            self.runner_mgr.first_tokens = self.first_tokens
 
         self.utility_handler = EngineUtilityHandler(
             self.runner_mgr,
@@ -827,6 +833,9 @@ class EngineCore:
             dp_vote = getattr(self, "_outgoing_dp_vote", None)
             if dp_vote is not None:
                 scheduled_batch.dp_vote = dp_vote
+            first_tokens = getattr(self, "first_tokens", None)
+            if first_tokens is not None:
+                first_tokens.offer(scheduled_batch, seqs)
             fwd_out = self.runner_mgr.call_func(
                 "forward", scheduled_batch, wait_out=True
             )
@@ -857,7 +866,28 @@ class EngineCore:
             return False
 
         self._postprocess(seqs.values(), fwd_out, scheduled_batch)
+        if getattr(fwd_out, "first_tokens_tag", None) is not None:
+            self._await_schedule_time()
         return True
+
+    def _await_schedule_time(self) -> None:
+        """After a pass that replied at its launch: leave the next one open to
+        what arrives and lands until it has to be scheduled
+        (`HeldFirstTokens.schedule_at`), doing meanwhile what the engine's
+        thread does under a forward. Each rank for itself: the state vote that
+        follows pairs the group's passes as it always does."""
+        until = self.first_tokens.schedule_at()
+        if until is None:
+            return
+        started = time.monotonic()
+        self.runner_mgr.run_beside_forward(until, self.first_tokens.none_out)
+        self.first_tokens.waited(time.monotonic() - started)
+        # What the workers reported since the launch, for the pass to come.
+        self._poll_kv_transfer_progress()
+        for hook in self.step_hooks:
+            resumed = getattr(hook, "on_schedule_resumed", None)
+            if resumed is not None:
+                resumed()
 
     def _wait_for_kv_progress(self) -> None:
         # Work queued before the event was cleared must also prevent sleeping.
@@ -883,6 +913,8 @@ class EngineCore:
             stream_output_queue=self.stream_output_queue,
             batch=batch,
         )
+        if getattr(fwd_out, "first_tokens_tag", None) is not None:
+            finished_seqs = self._hold_first_tokens(fwd_out, finished_seqs)
 
         # Send stream outputs to main process via output_queue
         try:
@@ -898,6 +930,17 @@ class EngineCore:
             self.output_queue.put_nowait(finished_seqs)
         # A chance for the sender before a switch interval (`yield_gil`).
         yield_gil()
+
+    def _hold_first_tokens(self, fwd_out, finished_seqs: list) -> list:
+        """Keep back the outputs of the prompts this pass finished until their
+        ids are here (`HeldFirstTokens`); the finished requests that leave now."""
+        streams = []
+        while not self.stream_output_queue.empty():
+            streams.append(self.stream_output_queue.get_nowait())
+        ready, finished_seqs = self.first_tokens.hold(fwd_out, streams, finished_seqs)
+        for outputs in ready:
+            self.stream_output_queue.put_nowait(outputs)
+        return finished_seqs
 
     def has_pending_kv_work(self) -> bool:
         """True while KV transfer work outlives the scheduler queues.
@@ -983,6 +1026,13 @@ class EngineCore:
         if not self.kv_transfer_enabled:
             return
         deadline = time.monotonic() + KV_SHUTDOWN_DRAIN_TIMEOUT_S
+        first_tokens = getattr(self, "first_tokens", None)
+        if first_tokens is not None and not first_tokens.wait_none_out(
+            KV_SHUTDOWN_DRAIN_TIMEOUT_S
+        ):
+            logger.warning(
+                "%s: exiting with first tokens still on the device", self.label
+            )
         try:
             while self.has_pending_kv_work():
                 if time.monotonic() >= deadline:

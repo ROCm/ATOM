@@ -77,6 +77,7 @@ from atom.utils import envs, get_hf_text_config, tracepoints
 from atom.utils.selector import attn_family
 
 if TYPE_CHECKING:
+    from atom.model_engine.page_unit_checkpoint import CheckpointStoreOp
     from atom.model_engine.prefill_delayer import PrefillDelayer
 
 logger = logging.getLogger("atom")
@@ -112,6 +113,13 @@ def defers_output(config, family=None) -> bool:
         return False
     if not kv_config_has_producer(getattr(config, "kv_transfer_config", {}) or {}):
         return True
+    # ATOM_DSPARK_PD_IMMEDIATE_OUTPUT: a DSpark producer returns its token in
+    # the step that samples it. The scheduler and the runner both ask here, so
+    # placeholders and token ownership agree.
+    if envs.ATOM_DSPARK_PD_IMMEDIATE_OUTPUT:
+        spec = getattr(config, "speculative_config", None)
+        if spec is not None and spec.use_dspark():
+            return False
     if family is None:
         family = attn_family(get_hf_text_config(config.hf_config))
     return not family.has_recurrent_state
@@ -235,6 +243,12 @@ class ScheduledBatch:
     pool_progress_stamp: int | None = None
     # The PP head's number for the batch while tracepoints are armed, else 0.
     trace_seq = 0
+    # ATOM_DSPARK_PD_REPLY_AT_LAUNCH: the pass may reply when it is launched and
+    # send its ids after, under this tag (`first_tokens.HeldFirstTokens.offer`).
+    first_tokens_tag: int | None = None
+    # ATOM_PREFILL_JOIN_LAST_BLOCK: the checkpoint stores that run behind this
+    # batch's forward, where `state_maintenance_ops` run ahead of it.
+    stores_behind_forward: tuple[CheckpointStoreOp, ...] = ()
 
     def __init__(
         self,
@@ -656,6 +670,7 @@ class ScheduledBatch:
             "total_seqs_num_decode",
             "connector_meta_output",
             "state_maintenance_ops",
+            "stores_behind_forward",
             "finished_recving_kv_req_ids",
             "remote_kv_block_ids",
             "pp_completion_ack",
@@ -834,6 +849,12 @@ class ScheduledBatchOutput:
     alive until the transport thread replaces its previous result, putting
     pinned-memory allocator work on the next result's serialization path.
     """
+
+    # ATOM_DSPARK_PD_REPLY_AT_LAUNCH: the batch's tag on a reply whose ids
+    # (`first_tokens.TOKEN_LATER`) follow in a message of their own, and the most
+    # tokens a DP rank runs in the pass. None: the ids are here.
+    first_tokens_tag: int | None = None
+    first_tokens_rows: int = 0
 
     def __init__(
         self,
@@ -1096,6 +1117,15 @@ class Scheduler:
         )
         self.block_manager.draft_lookahead = self.draft_lookahead
         self.is_deferred_out = defers_output(config)
+        if envs.ATOM_PREFILL_JOIN_LAST_BLOCK:
+            if not is_pd_producer or self.is_deferred_out or pp_size > 1:
+                why = "not a one-stage P/D producer returning its token in the step"
+            else:
+                why = self.block_manager.join_last_block()
+            logger.info(
+                "ATOM_PREFILL_JOIN_LAST_BLOCK: %s",
+                f"off, {why}" if why else "on, prompts end in one forward",
+            )
         if self.use_spec and pp_size > 1:
             logger.info(
                 "Speculative decoding: verifying locally under pipeline "
@@ -4310,6 +4340,11 @@ class Scheduler:
             remote_kv_seq_blocks=remote_kv_seq_blocks,
             state_maintenance_ops=self.block_manager.take_state_maintenance_ops(),
         )
+        if self.block_manager.behind_end_tokens:
+            # After the drain above, whose copies run ahead of this forward.
+            batch.stores_behind_forward = self._stores_behind_forward(
+                prefill_seqs, prefill_tokens, prefill_cached
+            )
         self._consume_state_forks(scheduled_seqs)
         if self.advance_on_schedule:
             # Advance only after the batch snapshots the old token cursors.
@@ -4317,6 +4352,26 @@ class Scheduler:
                 prefill_seqs, prefill_tokens, is_final_chunk
             )
         return batch, scheduled_seqs
+
+    def _stores_behind_forward(
+        self, prefill_seqs, num_scheduled_tokens, num_cached_tokens
+    ) -> tuple[CheckpointStoreOp, ...]:
+        """ATOM_PREFILL_JOIN_LAST_BLOCK: the checkpoint stores of the prompts
+        this batch finishes in a forward that runs past their last block
+        boundary, one a prompt. Asks what the cut asked, over the chunks as
+        settled (`BlockManager.boundary_behind_end`)."""
+        ops = []
+        for seq, start, chunk in zip(
+            prefill_seqs, num_cached_tokens, num_scheduled_tokens
+        ):
+            if self._requires_atomic_prefill(seq):
+                continue  # Runs whole, cut nowhere: it keeps no checkpoint.
+            ops.append(
+                self.block_manager.store_behind_forward(
+                    seq, _cut_floor(seq, start, start), start + int(chunk)
+                )
+            )
+        return tuple(op for op in ops if op is not None)
 
     @staticmethod
     def _consume_state_forks(scheduled_seqs: dict[int, Sequence]) -> None:
@@ -5170,7 +5225,8 @@ class Scheduler:
 
         1. A checkpoint can only be kept where a forward ends exactly on a rung
            of the ladder — otherwise the state is ahead of the hash it would be
-           filed under. So land chunks on that grid (plus, at most once, a
+           filed under (`BlockManager.boundary_behind_end` has the exception).
+           So land chunks on that grid (plus, at most once, a
            position this seq itself was seen to want), shortening to the
            previous rung; `BlockManager.checkpoint_cut` owns the arithmetic, so
            that it cannot drift from the rule deciding what actually gets kept.
@@ -7055,7 +7111,11 @@ class Scheduler:
             if num_tokens - seq.num_prompt_tokens >= 1 and seq.first_token_time == 0.0:
                 seq.first_token_time = time.time()
                 tracing.first_token(seq)
-                if tracepoints.ON:
+                # Not here for an id still on the device: `HeldFirstTokens` does.
+                if (
+                    tracepoints.ON
+                    and getattr(fwd_output, "first_tokens_tag", None) is None
+                ):
                     tracepoints.note(tracepoints.D_FIRST, seq.id)
 
             # Counted here, not from `len(token_ids)` above: `new_tokens` is

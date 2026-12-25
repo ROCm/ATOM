@@ -713,6 +713,10 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
         return result
 
     @property
+    def takes_first_token_late(self) -> bool:
+        return all(c.takes_first_token_late for c in self._connectors)
+
+    @property
     def supports_pd_admission(self) -> bool:
         # The PD leg must win remote-prefill lookups before a cache tier can
         # arm another load into the same destination table.

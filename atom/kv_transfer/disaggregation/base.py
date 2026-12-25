@@ -153,6 +153,10 @@ class KVConnectorSchedulerBase(ABC):
     # skips the call for an aborted in-flight load unless this is True.
     cancels_undispatched_loads = False
     is_producer: bool
+    # Whether a producer's first token may be filled into
+    # `Sequence.kv_transfer_params_output` after `request_finished`: that dict is
+    # the one place this connector puts it (`model_engine.first_tokens`).
+    takes_first_token_late: bool = False
     # A tier holding what HBM evicted rather than a copy of it is asked only
     # past the HBM hit, which the scheduler then probes before every lookup
     # (`Sequence.offload_hbm_probe_tokens`).
