@@ -15,9 +15,10 @@ expert ``e`` (a fused shared expert is the last slot):
 - ``w2`` [E, H, P / 2]: K (the intermediate) padded with zero codes;
 - ``w2_scale`` [E, H, P / 32];
 
-then shuffles them in place with aiter's ``moe_shuffle_weight`` / ``moe_shuffle_scale``
-(gfx950, ``is_guinterleave=True``). After that, for an expert's [N, K] weight (``N = 2 P``
-for ``w13``, ``H`` for ``w2``) in **16-row blocks** ``b`` and **128-K steps** ``s``
+then lays them out as aiter's ``moe_shuffle_weight`` / ``moe_shuffle_scale`` do (gfx950,
+``is_guinterleave=True``) with this module's ``shuffle_weight`` / ``shuffle_scale`` below.
+After that, for an expert's [N, K] weight (``N = 2 P`` for ``w13``, ``H`` for ``w2``) in
+**16-row blocks** ``b`` and **128-K steps** ``s``
 (``S = K / 128`` steps; ``w13``'s blocks interleave gate and up: block ``2 j`` is gate rows
 ``16 j ..``, block ``2 j + 1`` up rows ``16 j ..``):
 
