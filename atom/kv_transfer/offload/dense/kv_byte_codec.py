@@ -58,6 +58,20 @@ class _PreparedDenseBlockIdGroups:
         return int(getattr(self._triton_metadata, "upload_count", 0))
 
 
+@dataclass(frozen=True)
+class _PreparedHostBlockIdGroups:
+    """Validated dense groups plus their blob of host-kernel metadata."""
+
+    _codec: DenseKVByteCodec
+    _stream: Any
+    _groups: tuple[tuple[tuple[int, ...], ...], ...]
+    _host: Any
+
+    @property
+    def group_count(self) -> int:
+        return len(self._groups)
+
+
 class DenseKVByteCodec:
     """Per-block byte mover between paged GPU KV tensors and flat buffers."""
 
@@ -444,6 +458,96 @@ class DenseKVByteCodec:
                     index,
                     device_buf,
                 )
+
+    def _host_segment_meta(self):
+        meta = getattr(self, "_host_seg_meta", None)
+        if meta is None:
+            meta = self._fused_kv_staging.host_segment_meta(
+                self._segments, self._seg_block_bytes, self.device
+            )
+            self._host_seg_meta = meta
+        return meta
+
+    def prepare_host_block_id_groups(
+        self,
+        group_block_ids: Sequence[Sequence[Sequence[int]]],
+        *,
+        device: torch.device | str,
+        stream: torch.cuda.Stream,
+    ) -> _PreparedHostBlockIdGroups:
+        """Validate one block-id group per window and upload all their metadata
+        for the host-mapped kernels in one pinned, non-blocking copy."""
+        normalized_groups = []
+        triton_groups = []
+        for block_id_groups in group_block_ids:
+            groups, flat_block_ids, chunk_block_counts = (
+                self._normalize_block_id_groups(block_id_groups, reject_repeated=True)
+            )
+            normalized_groups.append(tuple(tuple(block_ids) for block_ids in groups))
+            triton_groups.append((chunk_block_counts, flat_block_ids))
+        target = torch.device(device)
+        if target.type == "cuda" and target.index is None:
+            target = self.device
+        if target != self.device:
+            raise ValueError("prepared block IDs require the dense codec device")
+        if self._fused_kv_staging is None or not hasattr(
+            self._fused_kv_staging, "prepare_host_groups"
+        ):
+            raise RuntimeError(
+                "DenseKVByteCodec requires the host-mapped staging kernels"
+            )
+        if stream is None or torch.device(stream.device) != target:
+            raise ValueError("prepared block IDs require an explicit matching stream")
+        with self._device_ctx(), torch.cuda.stream(stream):
+            host = self._fused_kv_staging.prepare_host_groups(
+                self._host_segment_meta(), triton_groups, target
+            )
+        return _PreparedHostBlockIdGroups(self, stream, tuple(normalized_groups), host)
+
+    def _validate_host_owner(self, owner, group_index, stream) -> int:
+        if (
+            not isinstance(owner, _PreparedHostBlockIdGroups)
+            or owner._codec is not self
+        ):
+            raise ValueError("prepared block IDs belong to a different dense codec")
+        if stream is not owner._stream:
+            raise ValueError("prepared block IDs must use their preparation stream")
+        index = operator.index(group_index)
+        if isinstance(group_index, bool) or index < 0 or index >= owner.group_count:
+            raise ValueError("prepared group_index is out of range")
+        return index
+
+    def chunk_major_host_buffer_to_gpu_prepared(
+        self,
+        host_buf: torch.Tensor,
+        owner: _PreparedHostBlockIdGroups,
+        group_index: int,
+        *,
+        stream: torch.cuda.Stream | None = None,
+    ) -> None:
+        """Unpack a pinned host chunk-major buffer into the KV blocks, in one
+        kernel that reads it over PCIe; no GPU staging buffer. Enqueue only."""
+        index = self._validate_host_owner(owner, group_index, stream)
+        with self._device_ctx(), torch.cuda.stream(stream):
+            self._fused_kv_staging.fused_unpack_chunk_major_prepared_host(
+                owner._host, index, host_buf
+            )
+
+    def gpu_to_chunk_major_host_buffer_prepared(
+        self,
+        host_buf: torch.Tensor,
+        owner: _PreparedHostBlockIdGroups,
+        group_index: int,
+        *,
+        stream: torch.cuda.Stream | None = None,
+    ) -> None:
+        """Pack KV blocks into a pinned host chunk-major buffer, in one kernel
+        that writes it over PCIe; no GPU staging buffer. Enqueue only."""
+        index = self._validate_host_owner(owner, group_index, stream)
+        with self._device_ctx(), torch.cuda.stream(stream):
+            self._fused_kv_staging.fused_pack_chunk_major_prepared_host(
+                owner._host, index, host_buf
+            )
 
 
 class _nullctx:

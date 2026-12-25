@@ -63,6 +63,7 @@ from atom.kv_transfer.disaggregation.mooncake.endpoint import (
 )
 from atom.model_engine.arg_utils import EngineArgs
 from atom.model_engine.llm_engine import load_tokenizer
+from atom.model_engine.muse_admission_policy import STREAM_INTERVAL, is_muse_spark
 from atom.model_engine.per_request_state import STATE_MODEL_TYPES
 from atom.model_engine.recapture import DEFAULT_CAPTURE_TIMEOUT_S
 from atom.model_engine.request import RequestOutput, server_abort
@@ -774,14 +775,48 @@ def _coerce_n(requested_n: int | None, temperature: float | None) -> int:
     return n
 
 
+#: Model types whose generation routes (completions, chat, messages and
+#: responses) run greedy: ``temperature=0.0`` and, on the routes that take ``n``,
+#: one choice, as the outputs would otherwise be identical siblings. Muse's
+#: verify head implements the greedy pick path (its temperature scaling at
+#: ``T > 0`` differs), so the routes pin greedy sampling instead.
+_GREEDY_MODEL_TYPES = frozenset({"muse_spark", "muse_spark_text"})
+_greedy_sampling_logged = False
+
+
+def _serves_greedy_sampling() -> bool:
+    """Whether the served model runs its generation routes greedy."""
+    config = _get_engine_config()
+    hf_config = getattr(config, "hf_config", None)
+    return getattr(hf_config, "model_type", None) in _GREEDY_MODEL_TYPES
+
+
+def _admitted_temperature(requested: float | None) -> float | None:
+    """The temperature a generation route admits a request with: the one it
+    asked for, or 0.0 where the served model runs greedy. Every route that builds
+    SamplingParams takes its temperature through here."""
+    global _greedy_sampling_logged
+    if not _serves_greedy_sampling():
+        return requested
+    if not _greedy_sampling_logged:
+        logger.info(
+            "greedy sampling backend: completions, chat, messages and responses "
+            "run at temperature=0.0"
+        )
+        _greedy_sampling_logged = True
+    return 0.0
+
+
 def request_sampling_params(
     request: ChatCompletionRequest | CompletionRequest, **chat_fields
 ) -> SamplingParams:
     """The SamplingParams the completions and chat routes admit `request` with: its
     sampling fields, with the request model's defaults, and its effective n.
-    `chat_fields` are the ones only the chat route sets."""
+    A model in ``_GREEDY_MODEL_TYPES`` runs greedy (``temperature=0.0`` and one
+    choice). `chat_fields` are the ones only the chat route sets."""
+    temperature = _admitted_temperature(request.temperature)
     return _build_sampling_params(
-        temperature=request.temperature,
+        temperature=temperature,
         # 0 (only /beta/completions takes it) is answered without the engine.
         max_tokens=max(request.get_max_tokens(), 1),
         max_tokens_is_default=not any(
@@ -792,7 +827,7 @@ def request_sampling_params(
         ignore_eos=request.ignore_eos,
         top_k=request.top_k,
         top_p=request.top_p,
-        n=_coerce_n(request.n, request.temperature),
+        n=_coerce_n(request.n, temperature),
         **chat_fields,
     )
 
@@ -2081,6 +2116,16 @@ def _with_kv_transfer_params(response: dict, final_output: dict) -> dict:
     return response
 
 
+def _stream_interval() -> int:
+    """Token ids a stream's collector buffers before it publishes a delta.
+
+    Muse Spark coalesces (``STREAM_INTERVAL``); every other model, and a server
+    whose engine is not up, publishes each delta as it arrives (0).
+    """
+    hf_config = getattr(getattr(engine, "config", None), "hf_config", None)
+    return STREAM_INTERVAL if is_muse_spark(hf_config) else 0
+
+
 async def setup_streaming_request(
     prompt_or_tokens: str | list[int] | PrefixEncoding,
     sampling_params: SamplingParams,
@@ -2100,7 +2145,9 @@ async def setup_streaming_request(
     response generator does not have to re-tokenize the prompt on the event
     loop. ``decode=False`` leaves the chunks without text: token ids only.
     """
-    stream_collector = StreamOutputCollector(request_id)
+    stream_collector = StreamOutputCollector(
+        request_id, stream_interval=_stream_interval()
+    )
     stream_loop = asyncio.get_running_loop()
     _stream_loops[request_id] = stream_loop
     _request_start_times[request_id] = time.time()
@@ -2311,7 +2358,9 @@ async def setup_streaming_request_fanout(
     n = int(sampling_params.n)
     assert n >= 1
 
-    shared_collector = StreamOutputCollector(request_id)
+    shared_collector = StreamOutputCollector(
+        request_id, stream_interval=_stream_interval()
+    )
     stream_loop = asyncio.get_running_loop()
     _stream_loops[request_id] = stream_loop
     _request_start_times[request_id] = time.time()
@@ -3768,7 +3817,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
             model_top_k = DEFAULT_TOP_K
 
         sampling_params = _build_sampling_params(
-            temperature=(
+            temperature=_admitted_temperature(
                 request.temperature
                 if request.temperature is not None
                 else model_temperature
@@ -4213,7 +4262,7 @@ async def responses_create(raw_request: Request):
             else DEFAULT_MAX_OUTPUT_TOKENS
         )
         sampling_params = _build_sampling_params(
-            temperature=(
+            temperature=_admitted_temperature(
                 request.temperature
                 if request.temperature is not None
                 else model_temperature
