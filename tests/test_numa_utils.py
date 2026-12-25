@@ -67,6 +67,7 @@ def box(tmp_path, monkeypatch):
     )
     monkeypatch.setenv("ATOM_NUMA_BIND", "1")
     monkeypatch.delenv("ATOM_NUMA_NODE", raising=False)
+    monkeypatch.delenv("ATOM_NUMA_BIND_L3", raising=False)  # the L3 cases set it
     state["pci"] = pci
     return state
 
