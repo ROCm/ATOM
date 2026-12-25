@@ -52,8 +52,8 @@ def pool_backend(monkeypatch):
 
 @pytest.mark.parametrize("role", ["worker", "scheduler"])
 def test_a_host_frameworks_connector_declares_nothing_and_is_never_built(role):
-    """Every registry question gets the answer of a transport that is neither P/D
-    nor an offload tier; ATOM itself has no such connector to build or to offer."""
+    """The registry answers as for a transport that is neither P/D nor an offload
+    tier; ATOM itself has no such connector to build or to offer."""
     config = _config({"kv_connector": HOST_FRAMEWORK_CONNECTOR, "kv_role": "kv_both"})
 
     assert _names(config) == [HOST_FRAMEWORK_CONNECTOR]
@@ -61,6 +61,8 @@ def test_a_host_frameworks_connector_declares_nothing_and_is_never_built(role):
     assert not KVConnectorFactory.is_offload_backend(HOST_FRAMEWORK_CONNECTOR)
     assert not KVConnectorFactory.reads_page_images(HOST_FRAMEWORK_CONNECTOR)
     assert not KVConnectorFactory.topology_reads_block_regions(config)
+    assert not KVConnectorFactory.topology_region_readers_copy_whole_blocks(config)
+    assert KVConnectorFactory.pool_sharing(config) is None
     assert not KVConnectorFactory.topology_uses_pd_staging(config.kv_transfer_config)
     assert not KVConnectorFactory.topology_moves_nvfp4_pages(config)
     assert not KVConnectorFactory.topology_moves_own_dtype_draft(config)

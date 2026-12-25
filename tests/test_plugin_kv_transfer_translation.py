@@ -31,7 +31,6 @@ from atom.kv_transfer.disaggregation.host_framework import HOST_FRAMEWORK_CONNEC
 from atom.kv_transfer.disaggregation.pd_producer import pd_roles
 from atom.kv_transfer.disaggregation.types import kv_config_has_producer
 from atom.kv_transfer.offload.config import DEFAULT_MIN_LOAD_TOKENS
-from atom.model_ops.minimax_m3 import tp1_prefill
 
 SOURCE = Path(__file__).resolve().parents[1] / "atom/plugin/config.py"
 
@@ -177,6 +176,8 @@ def test_the_registry_answers_for_a_vllm_connector_without_its_name(
     load threshold left to the connector: an answer, and one of no transport of
     ATOM's own. What only asks whether there is a transport, or a producer, is
     answered from the rest of the config."""
+    from atom.model_ops.minimax_m3 import tp1_prefill
+
     monkeypatch.delenv("OFFLOAD_MIN_LOAD_TOKENS", raising=False)
     monkeypatch.setenv("ATOM_M3_TP1_PREFILL", "1")
     monkeypatch.setattr(tp1_prefill, "kernels_available", lambda: True)

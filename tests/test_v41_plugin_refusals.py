@@ -3,10 +3,9 @@
 
 Both of these exist because the model's own `validate_runtime_config` cannot
 see the setting in plugin mode: the ATOM `Config` the plugin builds never
-carries the pipeline/context parallel sizes, and the connector name it does
-carry is resolved through ATOM's registry rather than the one vLLM actually
-dispatches on. A check that is never asked the question passes, so the server
-starts and fails later somewhere that does not name the cause.
+carries the pipeline/context parallel sizes, and for V4.1 it carries no KV
+transport at all. A check that is never asked the question passes, so the
+server starts and fails later somewhere that does not name the cause.
 
 `atom/plugin/vllm/platform.py` imports vLLM at module scope, so the refusals
 are extracted and executed on their own, which is also what lets CPU CI
@@ -101,13 +100,13 @@ def test_a_config_without_parallel_sizes_is_not_refused():
 @pytest.mark.parametrize(
     "connector",
     [
-        # The one the model's own check admits, because ATOM registers it as an
-        # alias of `lmcache_mp`. On this path it is vLLM's connector, and ATOM's
-        # STATE checkpoint is not what runs.
+        # The one the model's own check would admit, because ATOM registers it
+        # as an alias of `lmcache_mp`. On this path it is vLLM's connector, and
+        # ATOM's STATE checkpoint is not what runs.
         "LMCacheMPConnector",
         "lmcache_mp",
-        # vLLM's own names, which ATOM's registry does not know: left to it,
-        # these raise "unknown KV connector" instead of being refused.
+        # vLLM's own names. The model's check is never handed one, so this
+        # refusal is the only gate.
         "NixlConnector",
         "OffloadingConnector",
         "MooncakeConnector",
