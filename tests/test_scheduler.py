@@ -502,10 +502,13 @@ class TestGroupPrefillTick:
         )
         sched = Scheduler(config, prefill_token_graphs=True)
         assert sched._yields_decode_to_group_prefill is phases_are_separate(config)
-        assert prefill_delayer_enabled(config) is (delayer_env == "1" and not rapidserve)
+        assert prefill_delayer_enabled(config) is (
+            delayer_env == "1" and not rapidserve
+        )
         assert decode_yields_to_group_prefill(config) is (
             not mixed and delayer_env == "1" and not rapidserve
         )
+
 
 # ── add / extend / query ───────────────────────────────────────────────────
 

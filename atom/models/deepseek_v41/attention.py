@@ -716,9 +716,7 @@ class Attention(nn.Module):
         qr_scale = torch.empty(
             (*q.shape[:-1], q.shape[-1] // 32), dtype=torch.uint8, device=q.device
         )
-        self._prepare_fused_attention_body(
-            q, kv, qr, qr_scale, cache, step, rope, a8w4
-        )
+        self._prepare_fused_attention_body(q, kv, qr, qr_scale, cache, step, rope, a8w4)
         return qr, qr_scale.view(torch.float8_e8m0fnu)
 
     def _fused_window(self, q, kv, qr, qr_scale, cache, step, rope):
