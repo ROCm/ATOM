@@ -5,7 +5,8 @@
 vocab shard of 20480 ids, Markov rank 512): the ids of the whole-vocab greedy
 chain (`dspark_markov_argmax` per position) for 1 and 4 requests, with random,
 tied and NaN logits, both wait arms and both W2 arms, over several launches on
-one workspace (the step tags and the slot parity) and from a CUDA graph. The
+one workspace (the step tags and the slot parity), exact ties across tiles
+(the lowest id) and from a CUDA graph. The
 checks run in a child process, so a walk that hangs ends only itself. The
 cross-rank exchange at TP 8 is plugin_poc's op test
 (``op_tests/test_k3_markov_walk.py``)."""
@@ -97,15 +98,18 @@ def _logits(mode, num_rows, generator, device):
 
 
 def _check(poll_loads, resident):
+    import triton
+
     from atom.model_ops import dspark_markov_walk as walk
+    from atom.model_ops.dspark_markov_stage1 import BLOCK_V
 
     device = torch.device("cuda", 0)
-    num_tiles = V // 128
+    num_tiles = triton.cdiv(V, BLOCK_V)
     assert num_tiles <= torch.cuda.get_device_properties(0).multi_processor_count
     g = torch.Generator(device=device).manual_seed(5)
     w1 = (torch.randn(V, RANK, generator=g, device=device) * 0.05).to(torch.bfloat16)
     w2 = (torch.randn(V, RANK, generator=g, device=device) * 0.05).to(torch.bfloat16)
-    words = walk._HEAD_WORDS + 2 * 256 * walk.MAX_ROWS
+    words = walk._HEAD_WORDS + 2 * triton.next_power_of_2(num_tiles) * walk.MAX_ROWS
     workspace = torch.zeros(words, dtype=torch.int64, device=device)
     addresses = torch.tensor([workspace.data_ptr()], dtype=torch.int64, device=device)
     bad = []
@@ -123,6 +127,31 @@ def _check(poll_loads, resident):
                     torch.equal(out[:, 0], anchors) and torch.equal(out[:, 1:], ref)
                 ):
                     bad.append(f"B{num_rows} {mode} launch {launch}")
+    # exact ties in three tiles (W2 = 0: no bias): the lowest id wins
+    rows = walk.MAX_ROWS
+    base = torch.zeros(rows, T, V, device=device)
+    want = torch.empty(rows, T, dtype=torch.int64, device=device)
+    for k in range(T):
+        for row in range(rows):
+            col = (row + k) % BLOCK_V
+            for tied_tile in (1, 2, 5):
+                base[row, k, tied_tile * BLOCK_V + col] = 3.0 + k
+            want[row, k] = BLOCK_V + col
+    anchors = torch.arange(rows, device=device)
+    out = torch.full((rows, T + 1), -1, dtype=torch.int64, device=device)
+    zero_bias = torch.zeros_like(w2)
+    _walk(
+        base.to(torch.bfloat16),
+        anchors,
+        w1,
+        zero_bias,
+        addresses,
+        out,
+        poll_loads,
+        resident,
+    )
+    if not torch.equal(out[:, 1:], want):
+        bad.append("exact ties: not the lowest id")
     # replayed from a graph, fresh inputs each replay
     base = _logits("random", walk.MAX_ROWS, g, device)
     anchors = torch.randint(0, V, (walk.MAX_ROWS,), generator=g, device=device)

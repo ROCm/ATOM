@@ -17,8 +17,8 @@ TP 8 and rank 512: one program a V tile of this rank's vocab shard, as stage 1
 tiles it, and a position is
 
 1. the tile's biased logits and their (max, lowest id): stage 1's GEMV and
-   epilogue (`_walk_logits` is `markov_logits_tile` with ``x_{k-1}`` in
-   registers; ``W2_RESIDENT`` reads the tile's W2 once for all T positions);
+   epilogue (`markov_logits_tile_of`, ``x_{k-1}`` in registers; ``W2_RESIDENT``
+   reads the tile's W2 once for all T positions instead);
 2. that pair as one tagged word to the tile's slot on every rank, at once;
 3. every program waits for every rank's every tile, reduces each rank's tiles
    as stage 2 does (`argmax_lowest_id`'s rule, an all-miss row answering 0)
@@ -58,6 +58,7 @@ Waits poll this rank's own uncached memory, one of two ways the caller picks:
 import triton
 import triton.language as tl
 
+from atom.model_ops.dspark_markov_stage1 import markov_logits_tile_of
 from atom.model_ops.tile_argmax import argmax_lowest_id
 
 _ID_BITS = 18
@@ -105,51 +106,6 @@ def _is_nan(word):
     """Whether the fp32 of a `_pack` word is a NaN: all exponent bits and a
     mantissa bit set."""
     return ((word >> 32) & 0x7FFFFFFF) > 0x7F800000
-
-
-@triton.jit
-def _walk_logits(
-    prev,
-    base_ptr,
-    w1_ptr,
-    w2_ptr,
-    offs_row,
-    offs_v,
-    row_mask,
-    v_mask,
-    rank,
-    stride_base_row,
-    stride_w1_vocab,
-    stride_w2_vocab,
-    vocab_offset,
-    BLOCK_ROW: tl.constexpr,
-    BLOCK_V: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-):
-    """`markov_logits_tile` with ``prev`` in registers and no embed store."""
-    acc = tl.zeros((BLOCK_ROW, BLOCK_V), dtype=tl.float32)
-    for k in range(tl.cdiv(rank, BLOCK_K)):
-        offs_k = k * BLOCK_K + tl.arange(0, BLOCK_K)
-        k_mask = offs_k < rank
-        embed = tl.load(
-            w1_ptr + prev[:, None].to(tl.int64) * stride_w1_vocab + offs_k[None, :],
-            mask=row_mask[:, None] & k_mask[None, :],
-            other=0.0,
-        )
-        w2 = tl.load(
-            w2_ptr
-            + (vocab_offset + offs_v[None, :]).to(tl.int64) * stride_w2_vocab
-            + offs_k[:, None],
-            mask=v_mask[None, :] & k_mask[:, None],
-            other=0.0,
-        )
-        acc = tl.dot(embed, w2, acc)
-    base = tl.load(
-        base_ptr + offs_row[:, None].to(tl.int64) * stride_base_row + offs_v[None, :],
-        mask=row_mask[:, None] & v_mask[None, :],
-        other=0.0,
-    )
-    return tl.where(v_mask[None, :], base.to(tl.float32) + acc, float("-inf"))
 
 
 @triton.jit
@@ -258,11 +214,13 @@ def _markov_walk_kernel(
                 v_mask[None, :], tl.dot(embed, w2_all), float("-inf")
             ) + base.to(tl.float32)
         else:
-            vals = _walk_logits(
+            vals = markov_logits_tile_of(
                 prev,
                 base_ptr + k * stride_base_pos,
                 w1_ptr,
                 w2_ptr,
+                base_ptr,  # no embed store (STORE_EMBED False)
+                tile,
                 offs_row,
                 offs_v,
                 row_mask,
@@ -270,11 +228,13 @@ def _markov_walk_kernel(
                 rank,
                 stride_base_row,
                 stride_w1_vocab,
+                0,
                 stride_w2_vocab,
                 vocab_offset,
                 BLOCK_ROW,
                 BLOCK_V,
                 BLOCK_K,
+                False,
             )
         tile_max, tile_idx = argmax_lowest_id(
             vals, offs_v[None, :], v_mask[None, :], 2147483647
