@@ -5308,8 +5308,10 @@ def test_scheduler_binds_the_cancelling_abort_only_for_such_a_connector(
         if flag is None
         else SimpleNamespace(
             cancels_undispatched_loads=flag,
-            # Keeps ATOM's own pool, as `KVConnectorSchedulerBase` does.
+            # Keeps ATOM's own pool and FIFO admission, as
+            # `KVConnectorSchedulerBase` does.
             make_block_pool=lambda *args, **kwargs: None,
+            blocked_head_walk=None,
         )
     )
     monkeypatch.setattr(fc, "get_kvconnector", lambda role, config: connector)

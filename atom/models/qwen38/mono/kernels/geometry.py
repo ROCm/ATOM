@@ -21,6 +21,8 @@ from pathlib import Path
 
 import torch
 
+from atom.model_ops.qwen4_exp.qsa_cache_rules import GDN_STATE_DTYPES
+
 
 @dataclass(frozen=True)
 class GDNGeometry:
@@ -208,6 +210,8 @@ class Geometry:
         )
     )
     ple_layers: tuple = (1,)  # 0-based
+    # the GDN recurrent state's storage dtype (``mamba_ssm_dtype``, ATOM's state pool)
+    ssm_dtype: torch.dtype = torch.float32
 
     @property
     def hc_width(self) -> int:
@@ -236,7 +240,7 @@ class Geometry:
 
     @property
     def gdn(self) -> GDNGeometry:
-        """The recurrent state is stored fp32 (the checkpoint's ``mamba_ssm_dtype``, ATOM's state pool)."""
+        """The recurrent state is stored in ``ssm_dtype`` (the served ``mamba_ssm_dtype``, ATOM's state pool)."""
         return GDNGeometry(
             self.gdn_k_heads,
             self.gdn_v_heads,
@@ -244,7 +248,7 @@ class Geometry:
             self.gdn_v_dim,
             self.conv_kernel,
             self.eps,
-            torch.float32,
+            self.ssm_dtype,
         )
 
     @property
@@ -323,14 +327,16 @@ _REQUIRED = {
     "indexer_kv_heads": 1,
     "output_gate_type": "sigmoid",
     "hidden_act": "silu",
-    "mamba_ssm_dtype": "float32",
 }
 
 
-def geometry(config: dict) -> Geometry:
+def geometry(config: dict, mamba_ssm_dtype: str) -> Geometry:
     """The ``Geometry`` of an HF ``config.json`` dict (or its ``text_config``); ``ValueError`` on any per-layer size
-    other than :data:`G`'s."""
+    other than :data:`G`'s. ``mamba_ssm_dtype``: the GDN state dtype ATOM serves (``hf_config.mamba_ssm_dtype``,
+    the checkpoint's or an ``--hf-overrides`` one), one of the state pool's ``GDN_STATE_DTYPES``.
+    """
     text = config.get("text_config", config)
+    ssm = mamba_ssm_dtype
     bad = {
         key: (text[key], getattr(G, name))
         for key, name in _FIXED.items()
@@ -343,6 +349,8 @@ def geometry(config: dict) -> Geometry:
             if text.get(key) != want
         }
     )
+    if ssm not in GDN_STATE_DTYPES:
+        bad["mamba_ssm_dtype"] = (ssm, tuple(GDN_STATE_DTYPES))
     rope = text.get("rope_parameters", {})
     rotary = int(
         text["head_dim"]
@@ -362,6 +370,7 @@ def geometry(config: dict) -> Geometry:
         experts=int(text["num_experts"]),
         layer_types=tuple(text["layer_types"]),
         ple_layers=tuple(i - 1 for i in text.get("ple_layer_ids", ())),
+        ssm_dtype=GDN_STATE_DTYPES[ssm],
     )
     if len(geo.layer_types) != geo.layers:
         raise ValueError(f"{len(geo.layer_types)} layer_types for {geo.layers} layers")
@@ -370,6 +379,9 @@ def geometry(config: dict) -> Geometry:
     return geo
 
 
-def load_geometry(checkpoint) -> Geometry:
-    """The served geometry, read from ``config.json`` in the local ``checkpoint`` directory."""
-    return geometry(json.loads((Path(checkpoint) / "config.json").read_text()))
+def load_geometry(checkpoint, mamba_ssm_dtype: str) -> Geometry:
+    """The served geometry, read from ``config.json`` in the local ``checkpoint`` directory
+    (``mamba_ssm_dtype``: the served state dtype, see :func:`geometry`)."""
+    return geometry(
+        json.loads((Path(checkpoint) / "config.json").read_text()), mamba_ssm_dtype
+    )

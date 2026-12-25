@@ -21,7 +21,7 @@
 #
 # Starts from grpo_qwen3_30b_a3b_atom_ep8_2node_longrun.yaml (example
 # grpo-qwen3moe-atom-2node: 8 trainer GPUs + 8 ATOM GPUs, RDMA weight sync) and
-# follows NeMo-RL v0.8's grpo-qwen3-30ba3b-4n4g-async-1off recipe, the GB200 row
+# follows NeMo-RL v0.8's grpo-qwen3-30ba3b-4n4g-async-1off recipe
 # with the same 8 + 8 split:
 #   64 prompts x 32 generations = 2048 samples, one optimizer step per step,
 #   trajectories at most one step old (controller.ray.one_step_off_policy),
