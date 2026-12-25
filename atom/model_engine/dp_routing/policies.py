@@ -123,7 +123,7 @@ class SessionPolicy(LoadPolicy):
     chains, kept for the most recent sessions within `CHAIN_BUDGET`;
     without one, a prompt shorter than the last was compacted and is credited
     no history. A prompt with another cache seed (its media) reuses none; the
-    seeds of the `MEDIA_SESSIONS` most recent media sessions are kept, an
+    seeds of the `MAX_MEDIA_SESSIONS` most recent media sessions are kept, an
     older one is credited nothing on its next turn.
     `resumable_local` turns a prefix a rank holds into the part a resume can
     restore its per-request state at (`OffloadTierProfile.resumable_local`,
@@ -145,7 +145,7 @@ class SessionPolicy(LoadPolicy):
     CHAIN_BUDGET = 1 << 22
     CHAIN_ENTRY_COST = 34
     # Sessions whose last prompt's cache seed is kept, ~190 B each (12 MB).
-    MEDIA_SESSIONS = 1 << 16
+    MAX_MEDIA_SESSIONS = 1 << 16
 
     def __init__(
         self,
@@ -271,14 +271,14 @@ class SessionPolicy(LoadPolicy):
 
     def _keep_seed(self, session: str, seed: int) -> None:
         """`session`'s cache seed for its next turn (-1, no media, keeps none).
-        Past `MEDIA_SESSIONS` the oldest media session's whole history goes:
+        Past `MAX_MEDIA_SESSIONS` the oldest media session's whole history goes:
         with its seed alone dropped, a text turn would be credited the media
         prompt."""
         self.seeds.pop(session, None)
         if seed == -1:
             return
         self.seeds[session] = seed
-        if len(self.seeds) > self.MEDIA_SESSIONS:
+        if len(self.seeds) > self.MAX_MEDIA_SESSIONS:
             self._forget(next(iter(self.seeds)))
 
     def _keep_chain(self, session: str, chain: Any) -> None:

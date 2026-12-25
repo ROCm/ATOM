@@ -3238,7 +3238,7 @@ def test_the_kept_media_history_is_bounded(monkeypatch):
     not credited the media prompt."""
     from atom.model_engine.dp_routing.policies import SessionPolicy
 
-    monkeypatch.setattr(SessionPolicy, "MEDIA_SESSIONS", 8)
+    monkeypatch.setattr(SessionPolicy, "MAX_MEDIA_SESSIONS", 8)
     mgr = _make_mgr(4, session_affinity=True)
     owners = [
         _route(mgr, [_hashed_seq(f"{i}-0", 1024, 7, session=f"m-{i}")])[0]
