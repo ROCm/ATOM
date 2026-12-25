@@ -581,13 +581,20 @@ def test_expert_address_reads_every_used_unit_and_code(atom):
     ``GateMode.SEPARATED``; down K 640, its scale codes' K padded to 768) and in Mono's own padded copy
     (``GateMode.INTERLEAVE``) alike. Also the dword sharing the line's gate_up issue relies on
     (``shares_scale_dword``)."""
-    from aiter_stub import atom_without_aiter
+    from aiter_stub import atom_under_stubs
 
     gen = torch.Generator().manual_seed(0)
     slots, inter, hidden = 2, 640, 256
     m = _row_major_experts(slots, inter, hidden, gen)
     held = _held(m, slots, inter, hidden, atom)
-    with atom_without_aiter() as load:
+    try:  # aiter's enum module imports with or without a GPU
+        from aiter.ops.flydsl.moe_common import GateMode
+    except ImportError:  # the CPU job, no AITER: its stand-in
+        GateMode = None
+    if GateMode is not None:
+        _expert_address_reads(m, held, slots, inter, hidden, GateMode)
+        return
+    with atom_under_stubs() as load:
         modes = load("aiter.ops.flydsl.moe_common").GateMode
         _expert_address_reads(m, held, slots, inter, hidden, modes)
 
