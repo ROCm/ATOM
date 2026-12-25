@@ -1197,6 +1197,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # draft layer (ATOM_DSPARK_DRAFT_LAUNCHES) needs. gfx950 folds without it
     # (aiter's pull AR). Default off for A/B.
     "ATOM_DSPARK_FUSED_AR": lambda: _flag_env("ATOM_DSPARK_FUSED_AR"),
+    # A DSpark P/D producer returns its sampled token in the final prefill step
+    # (the path that waits for the ids on the host) instead of a later one. The
+    # draft context K/V, commit and transfer-ready event are as before, and so
+    # are consumers and PP stages. Off by default.
+    "ATOM_DSPARK_PD_IMMEDIATE_OUTPUT": lambda: _flag_env(
+        "ATOM_DSPARK_PD_IMMEDIATE_OUTPUT"
+    ),
     # MiniMax-M3.1 DSpark draft context rows: project only the K/V rows of each
     # layer's `qkv_proj` (a row view of the same weight), not the query that the
     # context write drops. Default off for A/B.

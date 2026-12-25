@@ -112,6 +112,13 @@ def defers_output(config, family=None) -> bool:
         return False
     if not kv_config_has_producer(getattr(config, "kv_transfer_config", {}) or {}):
         return True
+    # ATOM_DSPARK_PD_IMMEDIATE_OUTPUT: a DSpark producer returns its token in
+    # the step that samples it. The scheduler and the runner both ask here, so
+    # placeholders and token ownership agree.
+    if envs.ATOM_DSPARK_PD_IMMEDIATE_OUTPUT:
+        spec = getattr(config, "speculative_config", None)
+        if spec is not None and spec.use_dspark():
+            return False
     if family is None:
         family = attn_family(get_hf_text_config(config.hf_config))
     return not family.has_recurrent_state
