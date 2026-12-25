@@ -698,15 +698,28 @@ that it computes the same keys. A server whose ranks keep their blocks in a
 shared UMBP L1 pool (`umbp_pool`) also reports `kv_pool`, the same for every
 rank: `backend`, the UMBP server's `address`, the share `group` as the pools
 derive it (the setting itself with `ipc` when it is set), the `transport`,
-`share_ratio` and `fetch`. With `transport` `ipc`, ranks on one node that
-report one `address` and `group` are a share group. With `fabric`, a share
-group spans the trays whose L1 services peer: its ranks report one `group`,
-and each tray its own `address`. A rank with
+`share_ratio` and `fetch`, and `store` when the connector's `store` setting
+names the backing store the UMBP server keeps under its pools (`dram`, for a
+server run with `UMBP_L1_DRAM_STORE=1`, which needs a Mori that includes
+ROCm/mori#1107: an older server keeps no such store). With `transport` `ipc`,
+ranks on one node that report one `address` and `group` are a share group.
+With `fabric`, a share group spans the trays whose L1 services peer: its ranks
+report one `group`, and each tray its own `address`, and no `store`: the
+connector refuses the setting with `fabric`, where a probe's count is put
+together from several trays and the report below is not checked. A rank with
 `fetch` on copies the prefix it misses from the other pools of its group
 before it computes it. A rank with `fetch` off copies nothing in, but its pool
 still publishes its blocks, and the other ranks of its group copy from it. A
 rank with a `share_ratio` below 1 keeps some blocks private, and its events do
-not say which.
+not say which. A server that keeps a backing store serves a rank's loads from
+it whatever the `store` setting: a rank with `fetch` on also loads from it
+what no pool of its group can supply. The setting adds what the rank reports:
+the `kv_pool.store` field, and, for a prompt without media, a `BlockRemoved`
+with `medium` `CPU` for the first block of a probe that no pool of the group
+could supply to this rank and the store did not report holding. A prompt with
+media is not reported: its hash chain is seeded by the media, and no consumer
+can name its blocks from tokens. The store evicts on its own and reports to
+nobody outside its server.
 An ATOMesh router counts for a rank with `fetch` on what its engine will copy
 in from its group, as the engine does it: the blocks the other ranks' pools
 hold in a row from the first its own device misses (one probe; what a pool
