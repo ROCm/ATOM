@@ -2532,6 +2532,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_POOL_COPY_BUDGET": lambda: _finite_float_env(
         "ATOM_POOL_COPY_BUDGET", 0.0, allow_zero=True
     ),
+    # A pool the DP ranks share: a waiting request reserves all it needs, once,
+    # or nothing (`BlockManager.reserve`): its prefix blocks here are held, all
+    # missing ones are copied in and held, and the blocks of its new tokens are
+    # kept free for it, until its admission takes them or it goes. In arrival
+    # order; the first that does not fit keeps those behind it waiting. The
+    # value is how many full passes of new tokens the reserved requests may
+    # have before no more are reserved for a copy, each counted for one pass at
+    # most. What they hold is no longer there for the prefixes of later turns:
+    # keep it small (3; at 24 a long queue took most of the pool). Replaces
+    # ATOM_POOL_COPY_REASK_S, _COPY_BUDGET, _COPY_KEEP_LANDED_S,
+    # _ORDER_PROBE_COPIES, _REFRESH_LOCAL_PREFIX, _COPY_INPASS_WAIT_MS and
+    # _EARLY_COPY with its _SCAN and _FIFO, which do nothing with it. 0: off.
+    "ATOM_POOL_RESERVE_PASSES": lambda: _int_env("ATOM_POOL_RESERVE_PASSES", 0),
     # Share of the KV pool's usable blocks a prefill admission leaves free or
     # cached once the request has taken its blocks (`BlockManager._evaluate`).
     # A prefill engine whose pool is a write-back L1 cache (a UMBP pool shared
