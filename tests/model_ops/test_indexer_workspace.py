@@ -10,8 +10,10 @@ import torch
 
 from atom.distributed.dcp_layout import dcp_local_index, dcp_owner_rank
 from atom.model_ops.indexer.workspace import (
+    ROW_ALIGN,
     ConcatKeyWorkspace,
     aligned_spans,
+    band_offsets,
     concat_passes,
     dcp_gather_index,
 )
@@ -93,3 +95,43 @@ def test_passes_refuse_a_request_past_the_key_workspace():
         concat_passes(
             cu, np.array([0, 10, 410]), ends, np.zeros(2, np.int32), 300, 4096
         )
+
+
+def test_aligned_spans_and_band_offsets_fast_path():
+    def _ref(vis, cap):
+        bands, offs, first, used = [], [], 0, 0
+        for i, v in enumerate(int(x) for x in vis):
+            span = (v + ROW_ALIGN - 1) // ROW_ALIGN * ROW_ALIGN
+            if i > first and used + span > cap:
+                bands.append((first, i))
+                first, used = i, 0
+            offs.append(used)
+            used += span
+        return tuple(bands + ([(first, len(vis))] if len(vis) else [])), offs
+
+    for dt in (np.int32, np.int64):
+        a = np.asarray([0, 1, 63, 64, 65, 4096, 131072], dt)
+        assert np.array_equal(aligned_spans(a), (a + 63) // 64 * 64)
+    assert aligned_spans(65) == 128
+    v = np.random.default_rng(42).integers(0, 1024, size=40, dtype=np.int32)
+    tot = int(((v.astype(np.int64) + 63) // 64 * 64).sum())
+    a0, a1 = np.empty(0, np.int32), np.array([1, 64, 33, 60], np.int32)
+    for vis, cap in [
+        (a0, 0),
+        (np.array([0], np.int32), 0),
+        (a1, 256),
+        (a1, 255),
+        (v, tot),
+        (v, 4096),
+    ]:
+        out = np.full(len(vis) + 4, -777, np.int32)
+        rb, ro = _ref(vis, cap)
+        assert band_offsets(vis, cap, out) == rb and out[: len(vis)].tolist() == ro
+        assert np.all(out[len(vis) :] == -777)
+    for arr, cap, m in [
+        ([65], 64, "128"),
+        ([130, 10], 128, "192"),
+        ([10, 130], 128, "192"),
+    ]:
+        with pytest.raises(ValueError, match=f"{m}-element row exceeds the {cap}"):
+            band_offsets(np.array(arr, np.int32), cap, np.empty(4, np.int32))

@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from atom.utils.h2d import PublicationError, PublicationOwner
+from atom.utils.packed_h2d import _PREFIX_CACHE
 from tests.test_h2d_publication import _publish, buffer, setup
 
 
@@ -68,7 +69,7 @@ def test_mixed_bytes_padding_dynamic_counts_and_graph_replay():
             expected[i][: (count or 0) * member.bytes_per_count] = 71 + step + i
             assert torch.equal(output.cpu().flatten(), expected[i])
             assert b.gpu.data_ptr() == pointers[i]
-    assert len(group._backend.prefixes) <= 4
+    assert len(group._backend.prefixes) <= _PREFIX_CACHE
 
 
 def test_packed_arena_reuse_and_atomic_validation():

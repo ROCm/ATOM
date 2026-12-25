@@ -440,3 +440,61 @@ def test_an_all_zero_write_from_drops_nothing():
     )
     for ratio, _ in RATIOS_OVERLAP:
         assert a[ratio].num_compress == b[ratio].num_compress
+
+
+# -- power-of-2 & ratio-1 fast paths (masks and key_rope positions) --
+
+
+def test_pow2_and_ratio1_fast_paths_and_key_rope():
+    def _kr(n):
+        a = np.full(n, 99, dtype=np.int64)
+        t = torch.from_numpy(a)
+        return type("_KR", (), {"np": a, "copy_to_gpu": lambda s, k=None: t[:k]})()
+
+    ratios = [(1, False), (2, False), (3, False), (4, True), (8, False), (128, False)]
+    ext, ctx = np.array([1, 5, 13, 7], np.int32), np.array([10, 520, 260, 15], np.int32)
+    wf = np.array([0, 518, 256, 0], np.int32)
+    for rbs, ql, ex, w_from in [(None, None, 0, wf), (8, 4, 3, None)]:
+        e = np.full(4, ql, np.int32) if rbs else ext
+        bs = {
+            r: {"compress": _FakeBuf(256), "write": _FakeBuf(256), "key_rope": _kr(256)}
+            for r, _ in ratios
+        }
+        kw = {
+            "plan_buffers": bs,
+            "running_bs": rbs,
+            "max_q_len": ql,
+            "write_from": w_from,
+        }
+        plans = make_compress_plans(e, ctx, ratios, extra_write=ex, **kw)
+        for r, ov in ratios:
+            kp, cr, wr, rag = r * (2 if ov else 1), [], [], 0
+            for b, (q, cl) in enumerate(zip(e.tolist(), ctx.tolist())):
+                for j in range(q):
+                    pos = cl - q + j
+                    row = [rag, b, pos, max(kp - 1 - j, 0)]
+                    if (pos + 1) % r == 0 and (w_from is None or pos >= int(w_from[b])):
+                        cr.append(row)
+                    if pos + kp + ex >= cl:
+                        wr.append(row)
+                    rag += 1
+            p, cnp = plans[r], plans[r].compress_plan_gpu.numpy()
+            assert p.num_compress == len(cr) and p.num_write == len(wr)
+            assert cnp[: len(cr)].tolist() == cr
+            assert p.write_plan_gpu.numpy()[: len(wr)].tolist() == wr
+            kr_exp = (cnp[:, 2].astype(np.int64) // r) * r
+            assert np.array_equal(p.key_rope_positions_gpu.numpy(), kr_exp)
+    sent, cb = np.array([-129, -128, -4, -1, 0, 1, 7, 127, 128], np.int32), _FakeBuf(9)
+    cb.np[:, 2] = sent
+
+    def pub(b, n):
+        return b.copy_to_gpu(n)
+
+    for r in (1, 2, 3, 4, 8, 128):
+        got = _cp._prepare_key_rope_positions({r: {"key_rope": _kr(9)}}, r, cb, 9, pub)
+        assert np.array_equal(got.numpy(), (sent.astype(np.int64) // r) * r)
+    with pytest.warns(RuntimeWarning, match="divide by zero"):
+        _cp._prepare_key_rope_positions({0: {"key_rope": _kr(1)}}, 0, cb, 1, pub)
+    b0 = {0: {"compress": _FakeBuf(64), "write": _FakeBuf(64)}}
+    with pytest.warns(RuntimeWarning, match="remainder"):
+        make_compress_plans(ext, ctx, [(0, False)], plan_buffers=b0, extra_write=0)

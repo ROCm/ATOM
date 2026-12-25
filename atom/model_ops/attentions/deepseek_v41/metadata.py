@@ -229,10 +229,22 @@ def visible_buffer_name(ratio):
     return f"v41_index_visible_{ratio}"
 
 
-def stage_positions(requests, buffers, cu, lengths, running_tokens, ratios, planners):
+def stage_positions(
+    requests,
+    buffers,
+    cu,
+    lengths,
+    running_tokens,
+    ratios,
+    planners,
+    *,
+    publication_group=None,
+    buffer_prefix="",
+):
     """Stage what a step's rows owe their positions: the positions, each
-    ratio's visible counts, and the planners' tables laid out over them.
-    Returns ``(starts, planner rows, planner host data)``."""
+    ratio's visible counts, and the planners' tables laid out over them,
+    counting the planner buffers into ``publication_group`` (or publishing them
+    directly when ungrouped). Returns ``(starts, planned views, planned host)``."""
     scheduled_bs, scheduled_tokens = len(requests), int(lengths.sum())
     positions = buffers["positions"]
     starts = np.asarray([span.position for span in requests], dtype=positions.np.dtype)
@@ -251,13 +263,31 @@ def stage_positions(requests, buffers, cu, lengths, running_tokens, ratios, plan
         # the int32 the scorer reads and spares an expression's temporaries.
         visible = buffers[visible_buffer_name(ratio)].np[:running_tokens]
         np.add(positions.np[:running_tokens], 1, out=visible)
-        np.floor_divide(visible, ratio, out=visible)
+        if ratio != 1:
+            np.floor_divide(visible, ratio, out=visible)
     # Planners read the rows staged above and publish with them.
-    planned, planned_host = {}, {}
+    planned_counts, planned_host = {}, {}
     for planner in planners:
         plan = planner(buffers, running_tokens)
-        planned.update(plan.rows)
+        planned_counts.update(plan.rows)
         planned_host.update(plan.host)
+    if not planned_counts:
+        return starts, {}, planned_host
+    if publication_group is not None:
+        publication_group.set_counts(
+            {f"{buffer_prefix}{name}": count for name, count in planned_counts.items()}
+        )
+        planned = {
+            name: publication_group.members[
+                publication_group.indices[f"{buffer_prefix}{name}"]
+            ].destination[:count]
+            for name, count in planned_counts.items()
+        }
+    else:
+        planned = {
+            name: buffers[name].copy_to_gpu(count)
+            for name, count in planned_counts.items()
+        }
     return starts, planned, planned_host
 
 
@@ -279,6 +309,7 @@ def prepare_batch_step(
     publication_group=None,
     query_prefix_ready=False,
     planners=(),
+    defer_positions=False,
 ):
     """Stage request metadata using the same persistent buffers/layout as V4.
 
@@ -288,10 +319,14 @@ def prepare_batch_step(
     that is the width its kernels run; the backing token map uses V4's -1
     padding sentinel and block-table stride stays fixed across steps.
     `planners` are called as `planner(buffers, running_tokens)` once the rows
-    are staged, return a `StepPlan`, and need the serving buffers.
+    are staged, return a `StepPlan`, and need the serving buffers. When
+    ``defer_positions`` is True (requires ``publication_group``), staging of
+    positions, visibility, and `planners` is skipped for `_settle_heads`.
     With ``publication_group`` the step is only counted into it: the caller
     publishes the group before any GPU use.
     """
+    if defer_positions and publication_group is None:
+        raise ValueError("defer_positions requires a publication_group")
     scheduled_bs = len(requests)
     lengths = np.asarray([span.length for span in requests], dtype=np.int32)
     scheduled_tokens = int(lengths.sum())
@@ -351,10 +386,21 @@ def prepare_batch_step(
         )
     else:
         del required["batch_id_per_q_token"]
-    starts, planned, planned_host = stage_positions(
-        requests, buffers, cu.np, lengths, running_tokens, ratios, planners
-    )
-    required.update(planned)
+    if defer_positions:
+        starts = np.empty(0, dtype=buffers["positions"].np.dtype)
+        planned, planned_host = {}, {}
+    else:
+        starts, planned, planned_host = stage_positions(
+            requests,
+            buffers,
+            cu.np,
+            lengths,
+            running_tokens,
+            ratios,
+            planners,
+            publication_group=publication_group,
+            buffer_prefix=buffer_prefix,
+        )
     if state_slot_out is None:
         # Isolated eager cache callers have no metadata builder. Serving passes
         # the already-published V4 state_slot_out view; it is never restaged here.
@@ -399,20 +445,22 @@ def prepare_batch_step(
         ("cu_seqlens_q", cu, running_bs + 1),
         ("batch_id_per_q_token", batches, running_tokens),
     ):
-        if name in published:
-            # A TBO microbatch's `ub{i}_` group published its own copy.
-            published[name] = staged.gpu[:count]
-        else:
+        if name not in published:
             published[name] = (
                 staged.gpu[:count] if query_prefix_ready else staged.copy_to_gpu(count)
             )
     if "block_tables" not in published:
         published["block_tables"] = tables.publish(running_bs)
+    slots = (
+        state_slot_out
+        if state_slot_out.shape[0] == running_bs
+        else state_slot_out[:running_bs]
+    )
     return BatchStep(
         requests,
         published["positions"],
         published["cu_seqlens_q"],
-        state_slot_out[:running_bs],
+        slots,
         published["batch_id_per_q_token"],
         published["block_tables"],
         scheduled_tokens=scheduled_tokens,
@@ -425,6 +473,6 @@ def prepare_batch_step(
         is_prefill=is_prefill,
         visible={ratio: published[visible_buffer_name(ratio)] for ratio in ratios},
         request_positions=starts,
-        planned={name: published[name] for name in planned},
+        planned=planned,
         planned_host=planned_host,
     )

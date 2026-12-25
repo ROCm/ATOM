@@ -410,3 +410,68 @@ def test_a_half_staged_step_that_is_sealed_leaves_the_owner_usable_a_failed_one_
     owner.fail()  # a real step half published
     with pytest.raises(PublicationError, match="cannot begin: owner is failed"):
         owner.begin()
+
+
+def test_set_counts_valid_and_atomic_on_unknown_member():
+    owner, (a, b, c) = PublicationOwner("cpu"), (buffer(16), buffer(16), buffer(16))
+    g = owner.group("t", (owner.bind(a, "a"), owner.bind(b, "b"), owner.bind(c, "c")))
+    owner.begin()
+    a.cpu.fill_(11)
+    c.cpu.fill_(33)
+    g.set_counts({"a": 4, "c": 8})
+    with pytest.raises(KeyError, match=r"not members: \['missing'\]"):
+        g.set_counts({"b": 6, "missing": 1})
+    assert g.counts == [4, None, 8]
+    g.publish()
+    assert torch.all(a.gpu[:4] == 11) and torch.all(b.gpu == 0)
+    assert torch.all(c.gpu[:8] == 33)
+
+
+def test_packed_h2d_helpers_single_active_and_prefix_fifo():
+    from types import SimpleNamespace as NS
+
+    import numpy as np
+    from aiter_stub import atom_without_aiter
+
+    from atom.utils.h2d import RowPlan
+
+    with atom_without_aiter() as load:
+        ph = load("atom.utils.packed_h2d")
+        assert all(ph._pad16(n) == -(-n // 16) * 16 for n in range(65))
+        got = [ph._single_active(x) for x in ([], [None, 0], [None, 5, 0], [3, 4])]
+        assert got == [-1, -1, 1, -1]
+        cap, step, copies, launches = ph._PREFIX_CACHE, ph._PLANNED_DMA_STEP, [], [0]
+        assert cap == 64
+
+        class _K:
+            def __getitem__(self, g):
+                launches[0] += 1
+                return lambda *a, **k: None
+
+        arena, pc, k = (cap + 2) * step, ph.PackedCopy(), _K()
+        host = torch.zeros(arena, dtype=torch.uint8)
+        m0 = NS(bytes_per_count=4, _copy=lambda c: copies.append((0, c)))
+        m1 = NS(bytes_per_count=4, _copy=lambda c: copies.append((1, c)))
+        pc.capacity, pc.header_bytes, pc.row_header_bytes = arena, 32, 64
+        pc.members, pc.host, pc.device = (m0, m1), host, host.clone()
+        pc.arena, pc.payload = host.numpy(), memoryview(host.numpy())
+        pc.header = host[:32].view(torch.int64).numpy()
+        pc.row_header = host[:64].view(torch.int64).numpy()
+        pc.sources = (memoryview(np.zeros(arena, np.uint8)),) * 2
+        pc.rows = (np.zeros((2, 16), np.uint8), None)
+        pc.pitches = torch.tensor([16, 0], dtype=torch.int64)
+        pc.destinations = torch.zeros(2, dtype=torch.int64)
+        pc.wide = torch.ones(2, dtype=torch.int32)
+        pc.plans, pc.prefixes, pc.planned_prefixes = [None, None], {}, {}
+        pc.kernel = pc.launch = pc.row_kernel = pc.row_launch = k
+        rp = RowPlan(np.array([0], np.int32), 16)
+        assert not pc.submit([4, 0]) and copies == [(0, 4)] and launches == [0]
+        pc.plan_rows(0, rp)
+        assert not pc.submit([0, 4]) and copies == [(0, 4), (1, 4)] and launches == [0]
+        for j in range(1, cap + 2):
+            pc.submit([4 * j, 4])
+            pc.plan_rows(0, rp)
+            pc.submit([1, (j - 1) * (step // 4) + 1])
+        assert len(pc.prefixes) == cap and 64 not in pc.prefixes and 80 in pc.prefixes
+        assert len(pc.planned_prefixes) == cap
+        assert step not in pc.planned_prefixes and 2 * step in pc.planned_prefixes
