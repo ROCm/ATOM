@@ -87,7 +87,7 @@ class PendingForward:
         self.events: list[_Event] = []
         self.log: list[str] = []
         self.writes: list = []
-        # What broke the contract; every test asserts it stays empty.
+        # What broke the contract; empty when nothing did.
         self.misuse: list[str] = []
         self.fail_records = 0
         self.fail_waits = False
@@ -594,7 +594,7 @@ def plugin_connector(monkeypatch):
 
 def _plugin(cls, gpu, tier):
     """The connector over its dense worker, and a step of it: `kda_loads`, and
-    with them one KV load."""
+    optionally KV loads."""
     connector = object.__new__(cls)
     connector._worker = _dense(gpu, DenseOffloadConnector)
     connector._kda_tier = tier

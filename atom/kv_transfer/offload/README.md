@@ -1094,7 +1094,7 @@ Runs in each TP-rank worker. It does the actual byte movement.
 - **`start_load_kv(metadata)`** — enqueues each load on `_load_executor` and each
   save on `_save_executor`. One CUDA event per step (`ProducerFence`), recorded on
   the dispatching stream, goes to every load and save of that step that needs it
-  (`producer_event`); a Store or UMBP load does not. A dense save thread waits for
+  (`producer_event`); a Store or UMBP KV load does not. A dense save thread waits for
   it on the host before it reads KV, and forwards it through
   `engine.store(producer_event=...)` so `batched_from_gpu` orders its pack stream
   after the producing forward too. The load thread waits for it before it writes
