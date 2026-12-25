@@ -11,10 +11,12 @@ request's last chunk -- otherwise waits out CPython's switch interval (5 ms).
 
 import queue
 import threading
+import time
 from types import SimpleNamespace
 
 from aiter_stub import stubbed_aiter
 from conftest import MockConfig
+from test_dwdp import _engine_core, ec
 
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import Sequence
@@ -163,10 +165,24 @@ def _run_turn(sched, finish):
     return seq
 
 
+class _TakenQueue(queue.Queue):
+    """Records each item inside the locked dequeue, so a reader paused right
+    after `get()` cannot hide that it already took an item."""
+
+    def _init(self, maxsize):
+        super()._init(maxsize)
+        self.taken = []
+
+    def _get(self):
+        item = super()._get()
+        self.taken.append(item)
+        return item
+
+
 def test_finished_step_is_sent_before_its_blocks_are_freed(monkeypatch):
     monkeypatch.setattr(engine_core, "STREAM_HANDOFF_TIMEOUT_S", 5.0)
     sched = _scheduler()
-    output_queue = queue.Queue()
+    output_queue = _TakenQueue()
     core = EngineCore.__new__(EngineCore)
     core._report_backlog = False
     core.scheduler = sched
@@ -175,11 +191,9 @@ def test_finished_step_is_sent_before_its_blocks_are_freed(monkeypatch):
     core.runner_mgr = None
     core._release_request_resources = lambda seqs: None
 
-    sent = []
-
     def sender():
-        while (item := output_queue.get()) is not None:
-            sent.append(item)
+        while output_queue.get() is not None:
+            time.sleep(0.01)  # a slow sender, paused right after each removal
 
     reader = threading.Thread(target=sender, daemon=True)
     reader.start()
@@ -188,7 +202,7 @@ def test_finished_step_is_sent_before_its_blocks_are_freed(monkeypatch):
     deallocate = sched.block_manager.deallocate
 
     def recording_deallocate(seq):
-        seen_at_free.append(list(sent))
+        seen_at_free.append(list(output_queue.taken))
         deallocate(seq)
 
     monkeypatch.setattr(sched.block_manager, "deallocate", recording_deallocate)
@@ -204,7 +218,7 @@ def test_finished_step_is_sent_before_its_blocks_are_freed(monkeypatch):
     ((seq_id, output),) = before_free[0][1]
     assert seq_id == seq.id and output.finished
     # The finished seq itself still follows the free, which mutates it.
-    assert sent[-1] == [seq]
+    assert output_queue.taken[-2:] == [[seq], None]
 
     # Same tokens and the same pool as the default path.
     reference = _scheduler()
@@ -223,3 +237,14 @@ def test_finished_step_is_sent_before_its_blocks_are_freed(monkeypatch):
     assert _pool_state(sched.block_manager.kv) == _pool_state(
         reference.block_manager.kv
     )
+
+
+def test_engine_core_init_wires_the_switch(monkeypatch):
+    monkeypatch.setenv("ATOM_STREAM_BEFORE_FREE", "1")
+    core, _ = _engine_core(monkeypatch)
+    assert isinstance(core.stream_output_queue, ec.StreamSender)
+    assert core.stream_output_queue.output_queue is core.output_queue
+
+    monkeypatch.setenv("ATOM_STREAM_BEFORE_FREE", "0")
+    core, _ = _engine_core(monkeypatch)
+    assert type(core.stream_output_queue) is queue.Queue

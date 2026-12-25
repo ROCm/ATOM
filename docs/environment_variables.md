@@ -757,7 +757,7 @@ use different `group`s.
 
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
-| **ATOM_STREAM_BEFORE_FREE** | bool | 0 | `1`: the engine sends a step's stream outputs to the output thread from inside `Scheduler.postprocess`, before it frees the blocks of the requests the step finished (`engine_core.StreamSender`), and on a step that finished a request hands the sender the GIL for up to 2 ms. A finished request's last chunk then no longer waits for its own block-table free, which grows with the request's length. Scheduler state is unchanged; only the send moves earlier. `0`: the outputs wait in a local queue until `postprocess` returns. Off by default; no A/B attached. |
+| **ATOM_STREAM_BEFORE_FREE** | bool | 0 | `1`: the engine queues a step's stream outputs for the output thread from inside `Scheduler.postprocess`, before it frees the blocks of the requests the step finished (`engine_core.StreamSender`). On a step that finished a request it then hands the sender the GIL until the sender has taken everything queued, for at most 2 ms (a cap on the engine stall, not a measured value). What this guarantees is the enqueue before the free: a sender still busy with earlier messages after 2 ms sends the last chunk after the free, and the socket send is never waited for. It helps when a finished request's block free is long (it grows with the request's length) and the sender is idle at that step. Scheduler state is unchanged; only the send moves earlier. `0`: the outputs wait in a local queue until `postprocess` returns. Off by default until a same-node A/B shows lower last-chunk latency without worse ITL. |
 
 ## Garbage collection
 

@@ -114,7 +114,8 @@ def yield_gil() -> None:
 
 
 # How long `StreamSender` waits for the sender to take a finished step's
-# outputs. Past it the free goes ahead and the outputs follow it.
+# outputs. Past it the free goes ahead and the outputs follow it. A cap on
+# the engine thread's stall, not a measured value.
 STREAM_HANDOFF_TIMEOUT_S = 0.002
 
 
@@ -123,12 +124,15 @@ class StreamSender:
     stream outputs straight on `output_queue` and lets the sender run.
 
     `postprocess` queues a step's outputs and only then frees the blocks of the
-    requests that step finished, one `BlockPool.free` a block. Parked in a
-    local queue until `postprocess` returned, a finished request's last chunk
-    waited out its own free (milliseconds at a few hundred thousand tokens).
-    Sent at the put, it goes out while the free runs. Only the stream outputs
-    move: the finished `Sequence`s are still queued after `postprocess`, which
-    mutates them, so scheduler state at the next `schedule()` is unchanged.
+    requests that step finished, one `BlockPool.free_many` call a request whose
+    time grows with its block count. Parked in a local queue until
+    `postprocess` returned, a finished request's last chunk waited out its own
+    free. Here it is enqueued before the free, and the engine waits up to
+    `STREAM_HANDOFF_TIMEOUT_S` for the sender to take it; a sender still busy
+    past that sends it after the free. The socket send itself is not waited
+    for. Only the stream outputs move: the finished `Sequence`s are still
+    queued after `postprocess`, which mutates them, so scheduler state at the
+    next `schedule()` is unchanged.
     """
 
     __slots__ = ("output_queue",)
@@ -147,6 +151,8 @@ class StreamSender:
         if any(output.finished for _, output in stream_outputs):
             # One yield is a race: a sender not yet waiting for the GIL misses
             # it and then sits a switch interval behind the free.
+            # FIFO, and the engine thread (blocked here) is the queue's producer:
+            # it is empty exactly when this message and those ahead of it are taken.
             deadline = time.monotonic() + STREAM_HANDOFF_TIMEOUT_S
             while self.output_queue.qsize() and time.monotonic() < deadline:
                 yield_gil()

@@ -461,12 +461,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # as is, on any role. Needs ATOM_ENABLE_PREFILL_DELAYER=0: the delayer is
     # on by default with DP > 1 and turns this off (warning only when it was
     # set explicitly). DP=1 never reads it (no DP group to vote with).
-    # 1: the engine sends a step's stream outputs from inside postprocess, before
-    # it frees the finished requests' blocks (engine_core.StreamSender).
-    "ATOM_STREAM_BEFORE_FREE": lambda: _flag_env("ATOM_STREAM_BEFORE_FREE", "0"),
     "ATOM_DP_IDLE_WHEN_BLOCKED": lambda: _optional_flag_env(
         "ATOM_DP_IDLE_WHEN_BLOCKED"
     ),
+    # 1: the engine queues a step's stream outputs for the output thread from
+    # inside postprocess, before it frees the finished requests' blocks
+    # (engine_core.StreamSender). Off until a same-node A/B shows a gain.
+    "ATOM_STREAM_BEFORE_FREE": lambda: _flag_env("ATOM_STREAM_BEFORE_FREE", "0"),
     # --- DP prefill cost balancing (DP attention with more than one rank) ---
     # Under DP attention every rank prefills in the same lockstep step and the
     # step lasts as long as the slowest rank. With the same token budget, a rank
