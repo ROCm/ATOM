@@ -1287,3 +1287,60 @@ async fn pull_after_prefill_counts_decode_unsent_until_its_leg_is_sent() {
         assert_eq!((dw.load(), dw.kv_tokens(), dw.unsent()), (0, 0, (0, 0)));
     }
 }
+
+/// The generic pair's decode lease counts as sent only once D's call starts: a decode
+/// that cannot be reached leaves the cache model untrusted and caching nothing.
+#[tokio::test]
+async fn a_generic_pairs_decode_lease_is_sent_only_with_its_call() {
+    use crate::core::steps::worker::local::MAX_POOL_TOKENS_LABEL;
+    use crate::policies::DecodeCacheModel;
+
+    let tokens = payload(true).token_ids;
+    let labels = [(MAX_POOL_TOKENS_LABEL.to_string(), tokens.len().to_string())].into();
+    let modelled: Arc<dyn Worker> = Arc::new(
+        BasicWorkerBuilder::new("grpc://modelled:8000")
+            .worker_type(WorkerType::Decode)
+            .labels(labels)
+            .build(),
+    );
+    for reachable in [false, true] {
+        let p = spawn_mock(Behavior::Prefill {
+            delay_ms: 0,
+            finish_reason: "length",
+        })
+        .await;
+        let d = spawn_mock(Behavior::Decode {
+            tokens: vec![1],
+            delay_ms: 0,
+            then_hang: false,
+        })
+        .await;
+        let pw = prefill_worker(&p, spawn_bootstrap(&[(0, "eng-p")]).await);
+        let dw = if reachable {
+            decode_worker(&d)
+        } else {
+            grpc_worker("grpc://127.0.0.1:1", WorkerType::Decode)
+        };
+        let model = DecodeCacheModel::new(crate::config::DpSessionCacheConfig {
+            unit_tokens: 1,
+            ..Default::default()
+        });
+        let mut lease = model.lease(&tokens, &modelled).unwrap();
+        lease.claim_on(modelled.as_ref());
+        let plan = pair(&pw, &dw);
+        let loads = PlanLoads::reserve(&plan, None).attach_decode_lease(Some(lease));
+        let ctx = DispatchContext {
+            tokenizer: &MockTokenizer::new(),
+            headers: None,
+        };
+        let outcome = GrpcEngine::new()
+            .dispatch(&plan, loads, &mut payload(true), ctx)
+            .await;
+        if let Ok(handle) = outcome {
+            collect(handle).await;
+        }
+        let units = model.units(&tokens);
+        let held = model.held(std::slice::from_ref(&modelled), &[0], &units, tokens.len());
+        assert_eq!(held, reachable.then(|| vec![tokens.len()]), "{reachable}");
+    }
+}

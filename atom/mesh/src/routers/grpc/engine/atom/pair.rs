@@ -226,14 +226,16 @@ impl AtomPairs {
         if plan.decode_kv.is_some() {
             // D's stream is returned only after P completes; either failing drops,
             // and so cancels, the other's call.
-            decode_load.sent();
             let (_, stream) = tokio::try_join!(
                 async {
                     run_prefill(calls, prefill, &prefill_client, prefill_request).await?;
                     drop(prefill_load);
                     Ok::<_, EngineError>(())
                 },
-                open_decode(calls, decode, &decode_client, decode_request),
+                async {
+                    decode_load.sent();
+                    open_decode(calls, decode, &decode_client, decode_request).await
+                },
             )?;
             return Ok(Opened::after_prefill(stream));
         }
@@ -256,14 +258,18 @@ impl AtomPairs {
             .map_err(|e| bad_gateway(format!("Prefill kv_transfer_params parse error: {e}")))?;
         adapter.enrich_decode_kv(&mut kv, &ctx).map_err(internal)?;
         decode_request.kv_transfer_params_json = Some(kv.to_string());
-        decode_load.sent();
         let Some(mut prefill_end) = prefill_end else {
+            decode_load.sent();
             let stream = open_decode(calls, decode, &decode_client, decode_request).await?;
             return Ok(Opened::after_prefill(stream));
         };
         // D receives while P still prefills. P failing first ends the pair with P's
         // error; leaving here drops `prefill_end`, which hangs up on P.
-        let opening = open_decode(calls, decode, &decode_client, decode_request);
+        // D counts as sent once its call starts: P may fail before this is polled.
+        let opening = async {
+            decode_load.sent();
+            open_decode(calls, decode, &decode_client, decode_request).await
+        };
         tokio::pin!(opening);
         let stream = loop {
             tokio::select! {

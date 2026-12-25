@@ -52,8 +52,9 @@ pub(crate) fn prompt_units(tokens: &[u32], unit_tokens: usize) -> Arc<[u64]> {
 /// One rank's modelled cache, in units.
 struct RankLru {
     capacity: usize,
-    /// Units in-flight requests hold, with how many hold each.
-    held: UnitMap<u32>,
+    /// Units in-flight requests hold, with how many hold each and whether the rank caches
+    /// the unit whatever they do: it was cached before, or a sent request holds it.
+    held: UnitMap<(u32, bool)>,
     /// Freed units still cached, with their place in `free`.
     free_of: UnitMap<u64>,
     /// Freed units by the order they were freed in: the first is evicted next.
@@ -108,16 +109,18 @@ impl RankLru {
     fn claim(&mut self, units: &[u64]) -> bool {
         let mut new = 0;
         for &unit in units {
-            if let Some(count) = self.held.get_mut(&unit) {
+            if let Some((count, _)) = self.held.get_mut(&unit) {
                 *count += 1;
                 continue;
             }
-            if let Some(seq) = self.free_of.remove(&unit) {
-                self.free.remove(&seq);
-            } else {
-                new += 1;
-            }
-            self.held.insert(unit, 1);
+            let cached = match self.free_of.remove(&unit) {
+                Some(seq) => self.free.remove(&seq).is_some(),
+                None => {
+                    new += 1;
+                    false
+                }
+            };
+            self.held.insert(unit, (1, cached));
         }
         let take = new.min(self.vacant.max(0) as usize);
         self.vacant -= take as isize;
@@ -130,13 +133,37 @@ impl RankLru {
         true
     }
 
+    /// `units` of a claim were sent: the rank caches them from now on.
+    fn sent(&mut self, units: &[u64]) {
+        self.claimed_total += units.len() as u64;
+        for unit in units {
+            if let Some((_, cached)) = self.held.get_mut(unit) {
+                *cached = true;
+            }
+        }
+    }
+
     /// Frees `units` of an ended request, last unit first, so its tail is evicted first.
     fn release(&mut self, units: &[u64], now: Instant) {
+        self.unhold(units, now, false);
+    }
+
+    /// Takes back the claim of `units` by a request that was never sent: its units held by
+    /// no one else leave the rank unless the rank cached them anyway.
+    fn abandon(&mut self, units: &[u64], now: Instant) {
+        self.unhold(units, now, true);
+    }
+
+    fn unhold(&mut self, units: &[u64], now: Instant, abandoned: bool) {
         for &unit in units.iter().rev() {
             match self.held.get_mut(&unit) {
-                Some(count) if *count > 1 => *count -= 1,
-                Some(_) => {
+                Some((count, _)) if *count > 1 => *count -= 1,
+                Some(&mut (_, cached)) => {
                     self.held.remove(&unit);
+                    if abandoned && !cached {
+                        self.vacant += 1;
+                        continue;
+                    }
                     let seq = self.next_seq;
                     self.next_seq += 1;
                     self.free.insert(seq, (unit, now));
@@ -148,21 +175,6 @@ impl RankLru {
         if self.vacant < 0 {
             let owed = self.vacant.unsigned_abs();
             self.vacant += (owed - self.evict(owed)) as isize;
-        }
-    }
-
-    /// Takes back the claim of `units` by a request that was never sent: its units held
-    /// by no one else leave the rank, as nothing cached them.
-    fn abandon(&mut self, units: &[u64]) {
-        for &unit in units {
-            match self.held.get_mut(&unit) {
-                Some(count) if *count > 1 => *count -= 1,
-                Some(_) => {
-                    self.held.remove(&unit);
-                    self.vacant += 1;
-                }
-                None => {}
-            }
         }
     }
 
@@ -280,18 +292,19 @@ impl InstanceCache {
         }
     }
 
-    /// A claim of `units` on `rank` was sent: it counts toward the rank's trust.
-    fn count_sent(&self, rank: usize, units: usize, epoch: u64) {
+    /// A claim of `units` on `rank` was sent: it counts toward the rank's trust, and the
+    /// rank caches its units.
+    fn count_sent(&self, rank: usize, units: &[u64], epoch: u64) {
         let mut lru = self.ranks[rank].lock();
         if lru.epoch == epoch {
-            lru.claimed_total += units as u64;
+            lru.sent(units);
         }
     }
 
     fn abandon(&self, rank: usize, units: &[u64], epoch: u64) {
         let mut lru = self.ranks[rank].lock();
         if lru.epoch == epoch {
-            lru.abandon(units);
+            lru.abandon(units, Instant::now());
         }
     }
 
@@ -303,7 +316,7 @@ impl InstanceCache {
         (self.ranks.iter())
             .map(|rank| {
                 let lru = rank.lock();
-                unit(12, lru.held.capacity())
+                unit(16, lru.held.capacity())
                     + unit(16, lru.free_of.capacity())
                     + lru.free.len() * 32 * 2
             })
@@ -365,7 +378,7 @@ impl CacheLease {
         let epoch = self.instance.claim(rank, &self.units);
         self.claimed = Some((rank, epoch));
         if self.sent {
-            self.instance.count_sent(rank, self.units.len(), epoch);
+            self.instance.count_sent(rank, &self.units, epoch);
         }
     }
 
@@ -380,7 +393,7 @@ impl CacheLease {
             return;
         }
         if let Some((rank, epoch)) = self.claimed {
-            self.instance.count_sent(rank, self.units.len(), epoch);
+            self.instance.count_sent(rank, &self.units, epoch);
         }
     }
 
@@ -408,8 +421,9 @@ impl Drop for CacheLease {
 pub struct DecodeCacheModel {
     cfg: DpSessionCacheConfig,
     instances: DashMap<String, Arc<InstanceCache>>,
-    /// Instances without a `max_pool_tokens` label, warned about once.
-    unlabelled: DashMap<String, ()>,
+    /// Instances without a `max_pool_tokens` label, warned about once while a worker of
+    /// theirs is in the pool.
+    unlabelled: DashMap<String, Weak<dyn Worker>>,
     /// Off in tests that replay against a model from its first request.
     trust_gate: bool,
 }
@@ -439,14 +453,16 @@ impl DecodeCacheModel {
     }
 
     /// Units a rank of `worker`'s instance models: its `max_pool_tokens` in units, scaled.
-    fn capacity(&self, worker: &dyn Worker) -> Option<usize> {
+    fn capacity(&self, worker: &Arc<dyn Worker>) -> Option<usize> {
         let pool = worker.metadata().labels.get(MAX_POOL_TOKENS_LABEL);
         let Some(pool) = pool.and_then(|pool| pool.parse::<usize>().ok()) else {
             if self
                 .unlabelled
-                .insert(worker.base_url().to_string(), ())
+                .insert(worker.base_url().to_string(), Arc::downgrade(worker))
                 .is_none()
             {
+                self.unlabelled
+                    .retain(|_, worker| worker.strong_count() > 0);
                 warn!(
                     decode = worker.base_url(),
                     "no max_pool_tokens label: dp_session places it without the cache model"
@@ -461,7 +477,7 @@ impl DecodeCacheModel {
     /// `worker`'s instance model and DP rank, a new model when the instance is new or was
     /// registered again (another capacity, DP size or worker at a rank).
     pub(crate) fn instance(&self, worker: &Arc<dyn Worker>) -> Option<(Arc<InstanceCache>, usize)> {
-        let capacity = self.capacity(worker.as_ref())?;
+        let capacity = self.capacity(worker)?;
         let size = worker.dp_size().unwrap_or(1).max(1);
         let rank = worker.dp_rank().unwrap_or(0);
         if rank >= size {
