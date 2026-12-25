@@ -210,6 +210,27 @@ def test_late_anchor_runs_the_prompt_in_one_forward_and_keeps_the_anchor(schedul
     assert [t[2] for t in late] == [1, 1]
 
 
+def test_a_late_anchor_is_the_policys_anchor_and_a_deeper_turn_supersedes_it(
+    monkeypatch,
+):
+    """`file_late_anchor` hands the store policy (`ATOM_SCHED_DROP_SUPERSEDED_CKPT`)
+    the anchor's position in tokens, so the late anchor is filed as the
+    request's prompt-end anchor, and the next turn's deeper anchor on the same
+    chain releases it."""
+    monkeypatch.setenv("ATOM_SCHED_DROP_SUPERSEDED_CKPT", "1")
+    bm = _bm(16)
+    paged = bm.paged_state_checkpoints
+    first = list(range(100, 100 + 200))  # anchor at 192, tail 8
+    _resumed, anchor, forwards, stored = _run_turn(bm, first)
+    assert (anchor, forwards, stored) == (192, 1, True)  # filed late
+    h = bm.full_prompt_chain(Sequence(first, BLOCK))[anchor // BLOCK - 1]
+    assert paged.store.lookup(h) in paged.store.policy._anchors
+    resumed, *_ = _run_turn(bm, first + list(range(5000, 5000 + 40)))
+    assert resumed == anchor
+    assert not paged.store.contains(h)
+    assert paged.checkpoint_fates()["checkpoints_superseded"] == 1
+
+
 def test_a_tail_past_the_late_window_is_still_cut():
     bm = _bm(4)  # tail 8 > 4
     _resumed, anchor, forwards, stored = _run_turn(bm, list(range(100, 300)))
