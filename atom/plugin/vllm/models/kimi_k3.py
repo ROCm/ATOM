@@ -678,9 +678,6 @@ class KimiK3ForConditionalGenerationVllm(ATOMForConditionalGeneration, IsHybrid)
             return "<|kimi_image_placeholder|>"
         raise ValueError(f"Unsupported modality: {modality}")
 
-    def load_weights(self, weights):
-        return self.model.load_weights(weights)
-
     @classmethod
     def get_mamba_state_dtype_from_config(
         cls,

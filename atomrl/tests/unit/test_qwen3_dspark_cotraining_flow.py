@@ -326,6 +326,7 @@ def _controller(monkeypatch, *, fail_draft: bool = False):
     trainer = object.__new__(RLTrainer)
     trainer.config = SimpleNamespace(
         policy=SimpleNamespace(
+            training_backend="fsdp2",
             draft=SimpleNamespace(enabled=True),
             generation=SimpleNamespace(
                 vllm_cfg=SimpleNamespace(

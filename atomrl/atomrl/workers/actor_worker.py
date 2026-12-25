@@ -16,12 +16,14 @@ import sys
 import time
 from collections.abc import Mapping
 from contextlib import nullcontext
+from dataclasses import fields
 from pathlib import Path
 from typing import Any
 
 import torch
 import torch.nn.functional as F
 
+from atomrl.algorithms.advantage_estimators import aligned_response_mask
 from atomrl.algorithms.loss_functions import (
     asymmetric_clip_loss,
     policy_gradient_loss,
@@ -30,6 +32,7 @@ from atomrl.algorithms.loss_functions import (
     sft_loss,
 )
 from atomrl.algorithms.score_centering import NO_SCORE_CENTERING, ScoreCentering
+from atomrl.core.config import MEGATRON_NATIVE_ONLY_OPTIONS, MegatronConfig
 from atomrl.core.protocol import DataProto
 from atomrl.core.types import AlgorithmName, TrainingBackend
 from atomrl.engine.training.base_engine import BaseEngine, EngineRegistry
@@ -56,6 +59,14 @@ from atomrl.workers.numa_affinity import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Defaults of the megatron_native-only options, for an engine config built from
+# a partial megatron_cfg.
+_NATIVE_ONLY_DEFAULTS = {
+    f.name: f.default
+    for f in fields(MegatronConfig)
+    if f.name in MEGATRON_NATIVE_ONLY_OPTIONS
+}
 
 
 def _atom_policy_weight_name(name: str, model_type: str) -> str:
@@ -462,6 +473,30 @@ class AtomActorWorker(BaseWorker):
                         if is_dataclass(meg_cfg)
                         else dict(vars(meg_cfg))
                     )
+            native = backend in ("megatron_native", "megatron-native")
+            if not native:
+                # overlap_grad_reduce has its own warning below.
+                ignored = [
+                    name
+                    for name in MEGATRON_NATIVE_ONLY_OPTIONS
+                    if name != "overlap_grad_reduce" and meg_cfg.get(name)
+                ]
+                if ignored:
+                    logger.warning(
+                        "Ignoring %s for %s. These settings require megatron_native.",
+                        ", ".join(ignored),
+                        backend,
+                    )
+            overlap = meg_cfg.get("overlap_grad_reduce", False)
+            # Only native defers DDP synchronization until the last backward.
+            # Other loops can start reduction before all microbatches contribute.
+            if overlap and not native:
+                logger.warning(
+                    "Ignoring overlap_grad_reduce for %s: only megatron_native "
+                    "synchronizes on the last backward.",
+                    backend,
+                )
+                overlap = False
             r3_cfg = get_nested_config(self.config, "moe", "r3", default={}) or {}
             if not isinstance(r3_cfg, dict):
                 from dataclasses import asdict, is_dataclass
@@ -591,7 +626,13 @@ class AtomActorWorker(BaseWorker):
                 "use_distributed_optimizer": meg_cfg.get(
                     "use_distributed_optimizer", False
                 ),
-                "grad_reduce_in_fp32": meg_cfg.get("grad_reduce_in_fp32", False),
+                # Native has always reduced in FP32, even for a partial config.
+                "grad_reduce_in_fp32": meg_cfg.get("grad_reduce_in_fp32", native),
+                **{
+                    name: meg_cfg.get(name, default)
+                    for name, default in _NATIVE_ONLY_DEFAULTS.items()
+                },
+                "overlap_grad_reduce": overlap,
                 "attention_softmax_in_fp32": meg_cfg.get(
                     "attention_softmax_in_fp32", False
                 ),
@@ -957,18 +998,25 @@ class AtomActorWorker(BaseWorker):
             torch.cuda.reset_peak_memory_stats()
         return True
 
-    def free_cached_memory(self) -> dict[str, float]:
+    def free_cached_memory(
+        self, release_runtime_caches: bool = False
+    ) -> dict[str, float]:
         """Give the allocator's unused cached segments back to the driver.
 
         FSDP2 sharding frees the pre-shard full-precision weights, but they stay
         in the caching allocator until the first micro-batch calls
         ``empty_cache()``. A colocated rollout engine that budgets its KV cache
         from ``mem_get_info`` sees that cache as occupied, so it has to be
-        returned before the engine is created.
+        returned before the engine is created. ``release_runtime_caches`` first
+        drops the engine's rebuildable caches (rotary tables and, under native
+        FP8, TE's FP8 weight copies); the trainer asks for it only with
+        ``release_grads_between_updates``.
         """
         if not torch.cuda.is_available():
             return {"reserved_before_bytes": 0.0, "reserved_after_bytes": 0.0}
         before = float(torch.cuda.memory_reserved())
+        if release_runtime_caches and self._engine is not None:
+            self._engine.release_runtime_caches()
         gc.collect()
         torch.cuda.empty_cache()
         return {
@@ -1097,8 +1145,8 @@ class AtomActorWorker(BaseWorker):
                 mask = mask[:, 1:]
             mask = mask[..., :L]
         else:
-            am = data.get("attention_mask")
-            mask = am.to(dev)[..., :L].float() if am is not None else None
+            am = aligned_response_mask(data, L)
+            mask = am.to(dev).float() if am is not None else None
 
         old_logp = old_logp.to(dev)[..., :L]
         adv = adv.to(dev)

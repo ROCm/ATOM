@@ -40,10 +40,11 @@ from torch import nn
 
 from atom.config import QuantizationConfig
 from atom.spec_decode.draft_kv import DraftKvPoolSpec
+from atom.spec_decode.draft_q_staging import race_takes_block
 from atom.utils import envs
 
 if TYPE_CHECKING:
-    from atom.model_ops.spec_sampling.draft.dspark_markov_sample import MarkovWork
+    from atom.model_ops.spec_sampling.draft.markov_sample_launch import MarkovWork
     from atom.model_ops.spec_sampling.sparse_q_store import SparseQStore
     from atom.quant_spec import LayerQuantConfig
 
@@ -64,7 +65,8 @@ class DraftSampling:
     """
 
     #: [slots * T, K] -- q, the distribution each draft token was sampled from
-    #: (its top K entries; see `SparseQStore`), one block of T rows per live
+    #: (its top K entries; see `SparseQStore`; a race-drafted row holds the
+    #: draft's one entry, its q dense in `race`), one block of T rows per live
     #: request. Read a step later by the accept kernel, so it outlives the pass
     #: and cannot live in the graph's private pool.
     q_store: "SparseQStore"
@@ -74,8 +76,8 @@ class DraftSampling:
     #: [1] int32, the Philox key. Must hold the same value on every TP rank.
     seed: torch.Tensor
     #: The sampled op's work buffers, allocated once for the max batch
-    #: (`dspark_markov_sample_work`) and for the op the block calls: a TP
-    #: group's where it samples a vocab shard
+    #: (`markov_sample_launch.dspark_markov_sample_work`) and for the op the
+    #: block calls: a TP group's where it samples a vocab shard
     #: (`DSparkDraftModel.lossless_sample_shard`), this rank's own where it
     #: samples the whole vocab. So the draft step allocates nothing and the
     #: profiling run sees them.
@@ -90,6 +92,10 @@ class DraftSampling:
     #: [max_bs] fp32, the request's top-p, over the unfiltered q and
     #: intersected with top-k (aiter's rule); 1.0 is off.
     top_p: torch.Tensor
+    #: The race draft's work (`race_sample.RaceWork`) where it is armed
+    #: (``ATOM_SPEC_LOSSLESS_RACE``): a block of up to `race_max_rows` rows
+    #: samples by `race_sample_block` instead of `sample_position`, q dense.
+    race: object = None
 
 
 class VocabShard(NamedTuple):
@@ -319,6 +325,9 @@ class DSparkMarkovHead(nn.Module):
             x_k      <- argmax(logits_k)                      (``sampling`` None)
             x_k      <- sampled from the top of softmax(logits_k / T),
                         that q stored at q_store[base + k]     (lossless)
+            x_k      <- raced over all of softmax(logits_k / T), the one
+                        entry (x_k, q(x_k)) at q_store[base + k] and the
+                        dense logits at sampling.race          (race, small B)
 
         Kimi-K3's loop: one for greedy and lossless, so the column convention
         and the noise counters cannot drift apart. V4, V4.1 and MiniMax-M3.1
@@ -352,6 +361,35 @@ class DSparkMarkovHead(nn.Module):
             position_stride = sampling.q_row_base.shape[0] * vocab
         out_ids = anchor_ids.new_empty(bs, num_draft + 1)
         out_ids[:, 0] = anchor_ids
+        race = None if sampling is None else sampling.race
+        # A block of up to the race's rows races; a larger one takes the
+        # top-n draft below. The host stages race rows by the same predicate
+        # over the same bound (`race_takes_block`, `DraftQStaging.stage`, by
+        # the step's `running_bs`, this ``bs``).
+        if race is not None and race_takes_block(bs, race.race_rows):
+            from aiter.dist.parallel_state import get_tp_group
+
+            from atom.model_ops.spec_sampling.draft.race_sample import (
+                race_sample_block,
+            )
+
+            # Armed only on a TP-sharded head (`DSparkLossless.bind_target`).
+            race_sample_block(
+                base_logits,
+                out_ids[:, 0],
+                self.markov_w1.weight,
+                self.markov_w2.weight,
+                out_ids[:, 1:],
+                sampling.q_store,
+                sampling.q_row_base[:bs],
+                sampling.temperatures[:bs],
+                sampling.seed,
+                position_stride,
+                race,
+                shard.vocab_start_idx,
+                get_tp_group(),
+            )
+            return out_ids[:, 1:]
         for k in range(num_draft):
             if sampling is None:
                 # Greedy: temperature/sampling is applied by the target's

@@ -762,6 +762,7 @@ def test_separated_one_step_publishes_versioned_joint_snapshot(tmp_path, monkeyp
     trainer._last_weight_sync_metrics = {}
     trainer.config = SimpleNamespace(
         policy=SimpleNamespace(
+            training_backend="fsdp2",
             model_name=str(tmp_path / "model"),
             draft=SimpleNamespace(enabled=True),
             generation=SimpleNamespace(
@@ -972,6 +973,7 @@ def _controller(
     trainer = object.__new__(RLTrainer)
     trainer.config = SimpleNamespace(
         policy=SimpleNamespace(
+            training_backend="fsdp2",
             draft=SimpleNamespace(enabled=True),
             generation=SimpleNamespace(
                 vllm_cfg=SimpleNamespace(

@@ -22,7 +22,7 @@ import atom.spec_decode.drafter as mod_drafter
 import atom.utils.forward_context as forward_context_mod
 from atom.config import SpeculativeConfig
 from atom.model_ops import layernorm, linear, swiglu_oai
-from atom.model_ops.spec_sampling.draft.dspark_markov_sample import MarkovWork
+from atom.model_ops.spec_sampling.draft.markov_sample_launch import MarkovWork
 from atom.model_ops.v4_kernels.dspark_fp8_indices import DSparkIndexBuffers
 from atom.models.deepseek_v4_dspark import (
     DSparkConfidenceHead,
@@ -125,6 +125,7 @@ def test_the_sampled_block_chains_positions_through_the_shared_head(monkeypatch)
         top_p=per_req,
         seed=None,
         work=(None,) * len(MarkovWork._fields),
+        race=None,
     )
     calls = []
     # The op's own parameters, as its fake (which torch requires to match) has
@@ -164,6 +165,7 @@ def test_a_sharded_sampled_block_keeps_the_whole_vocabs_counters(monkeypatch):
         top_p=per_req,
         seed=None,
         work=(None,) * len(MarkovWork._fields),
+        race=None,
     )
     shard = VocabShard(vocab_size // world, 1, world)
     calls = []
@@ -945,6 +947,7 @@ def _proposer_with_graph_bs(
         vocab_size=1024, window_size=window, supports_block_graph=True
     )
     p.runner = types.SimpleNamespace(
+        capture_vote=lambda: None,
         capture_sizes=list(_GRAPH_BS),
         attn_metadata_builder=types.SimpleNamespace(
             row_ids=torch.arange(p.config.max_num_seqs + 1, dtype=torch.int32)
@@ -1330,7 +1333,7 @@ def test_the_warm_marks_its_context_as_a_draft(monkeypatch):
     """A capture bakes every Python branch taken while it is made.
 
     `is_draft` gates the aux-capture hook away from the draft's own forward
-    (`Drafter._make_aux_hook`), and the draft shares the target's embedding --
+    (`install_aux_taps`), and the draft shares the target's embedding --
     so a warm that leaves it False records that hook copying the draft's own
     embedding over the buffer it exists to protect, on every replay after.
     """

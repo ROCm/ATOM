@@ -359,6 +359,10 @@ class FSDP2Engine(BaseEngine):
                     if not forward_only:
                         loss.backward()
 
+            # Padding micro-batches only keep the collectives aligned; their
+            # rows are copies, so per-row outputs must not grow the batch.
+            if mb.get("_padding_micro_batch"):
+                meta = {k: v for k, v in meta.items() if k != "model_output"}
             output_lst.append(meta)
 
             # verl-aligned (VERL_EMPTY_CACHE_PER_MICRO_BATCH): free the allocator's
@@ -660,6 +664,7 @@ class FSDP2Engine(BaseEngine):
                         dummy["response_mask"] = torch.zeros_like(
                             dummy["response_mask"]
                         )
+                    dummy["_padding_micro_batch"] = True
                     if isinstance(dummy.get("draft_loss_mask"), torch.Tensor):
                         dummy["draft_loss_mask"] = torch.zeros_like(
                             dummy["draft_loss_mask"]

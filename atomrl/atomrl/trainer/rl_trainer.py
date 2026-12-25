@@ -905,29 +905,8 @@ class RLTrainer:
         if getattr(self.config, "critic", None) and self.config.critic.enabled:
             from atomrl.workers import CriticWorker
 
-            critic_config_dict = {
-                "critic": {
-                    "model_name": self.config.critic.model_name
-                    or self.config.policy.model_name,
-                    "training_backend": self.config.critic.training_backend,
-                    "learning_rate": self.config.critic.learning_rate,
-                    "weight_decay": self.config.critic.weight_decay,
-                    "max_grad_norm": self.config.critic.max_grad_norm,
-                    "value_clip_ratio": self.config.critic.value_clip_ratio,
-                },
-                "policy": {
-                    "model_name": self.config.critic.model_name
-                    or self.config.policy.model_name,
-                    "training": (
-                        vars(self.config.policy.training)
-                        if hasattr(self.config.policy.training, "__dict__")
-                        else {}
-                    ),
-                    "seed": getattr(self.config, "seed", 42),
-                },
-            }
             self._critic_worker = CriticWorker(
-                self._rank, self._world_size, critic_config_dict
+                self._rank, self._world_size, self._critic_config_dict()
             )
             self._critic_worker.init_model()
             logger.info("[rank %d] CriticWorker initialized.", self._rank)
@@ -1047,6 +1026,31 @@ class RLTrainer:
             tp = pp = cp = 1
         return max(1, tp * pp * cp)
 
+    def _critic_config_dict(self) -> dict[str, Any]:
+        """The config the trainer builds its ``CriticWorker`` from."""
+        return {
+            "critic": {
+                "model_name": self.config.critic.model_name
+                or self.config.policy.model_name,
+                "training_backend": self.config.critic.training_backend,
+                "learning_rate": self.config.critic.learning_rate,
+                "weight_decay": self.config.critic.weight_decay,
+                "max_grad_norm": self.config.critic.max_grad_norm,
+                "value_clip_ratio": self.config.critic.value_clip_ratio,
+                "allow_log_prob_values": self.config.critic.allow_log_prob_values,
+            },
+            "policy": {
+                "model_name": self.config.critic.model_name
+                or self.config.policy.model_name,
+                "training": (
+                    vars(self.config.policy.training)
+                    if hasattr(self.config.policy.training, "__dict__")
+                    else {}
+                ),
+                "seed": getattr(self.config, "seed", 42),
+            },
+        }
+
     def _setup_ray_vllm_rollout(self, model_name: str, vcfg: Any) -> None:
         """Build verl-style colocated vLLM rollout replicas + client (ray_http)."""
         from atomrl.engine.inference.vllm_http_engine import VLLMHttpEngine
@@ -1108,6 +1112,10 @@ class RLTrainer:
             logger.info(
                 "vLLM replicas will be placed on rollout workers (separation mode)."
             )
+        elif self._releases_memory_for_rollout:
+            # DDP released its storage, but the actor allocator can still hold
+            # those blocks when the colocated replica sizes its KV cache.
+            self._release_actor_cached_memory(release_runtime_caches=True)
         mgr = VLLMReplicaManager(
             colocation_wg,
             model_name,
@@ -1145,9 +1153,12 @@ class RLTrainer:
             weight_backend,
         )
 
-    def _release_actor_cached_memory(self) -> None:
+    def _release_actor_cached_memory(
+        self, release_runtime_caches: bool = False
+    ) -> None:
         """Drop the actors' cached-but-unused device memory before a colocated
-        rollout engine wakes.
+        rollout engine wakes; with ``release_runtime_caches``, also the engines'
+        rotary tables and FP8 weight copies (``free_cached_memory``).
 
         Both engines wake into what the driver reports free. ATOM subtracts
         everything occupied on the device (``non_torch``) from
@@ -1160,7 +1171,9 @@ class RLTrainer:
         """
         if self._actor_wg is None:
             return
-        stats = self._actor_wg.execute_all_sync("free_cached_memory")
+        stats = self._actor_wg.execute_all_sync(
+            "free_cached_memory", release_runtime_caches=release_runtime_caches
+        )
         freed_gb = sum(
             (s.get("reserved_before_bytes", 0.0) - s.get("reserved_after_bytes", 0.0))
             for s in stats
@@ -1325,6 +1338,30 @@ class RLTrainer:
             )
         self._last_rollout_spec_snapshot = after
         return rollout
+
+    @property
+    def _releases_memory_for_rollout(self) -> bool:
+        """``release_grads_between_updates`` (megatron_native) also hands a
+        colocated rollout the actors' allocator cache, rotary tables and FP8
+        weight copies, before it is set up and before every weight sync."""
+        if not self._megatron_native:
+            return False
+        meg = self.config.policy.training.megatron_cfg
+        return bool(meg.release_grads_between_updates)
+
+    def _release_actor_memory_for_colocated_rollout(self) -> None:
+        """With ``release_grads_between_updates``, release the actors' device
+        memory before a weight sync wakes or reloads a rollout on their GPUs.
+        Each sync path calls this once, right before that point, so the cache,
+        rotary tables and FP8 weight copies do not sit under a KV cache sized
+        with the gradients released. A rollout on its own workers wakes into its
+        own memory, so nothing is released for it. Without the option the sync
+        paths release nothing here; the CUDA IPC sync still empties the
+        allocator cache itself (``_sync_weights_ipc``)."""
+        if getattr(self, "_rollout_wg", None) is None and (
+            self._releases_memory_for_rollout
+        ):
+            self._release_actor_cached_memory(release_runtime_caches=True)
 
     def _setup_ray_atom_rollout(
         self, model_name: str, vcfg: Any, atom_cfg: Any
@@ -1737,6 +1774,43 @@ class RLTrainer:
             tensors, rollout_ragged, seq_mask, prompt_lengths, response_mask
         )
         return tensors
+
+    def _mask_nonfinite_rollout_logprobs(
+        self,
+        response_mask: torch.Tensor,
+        old_log_probs: torch.Tensor | None,
+        rollout_lp: torch.Tensor | None,
+    ) -> tuple[
+        torch.Tensor, torch.Tensor | None, torch.Tensor | None, dict[str, float]
+    ]:
+        """With ``mask_nonfinite_rollout_logprobs`` (megatron_native), drop the
+        response tokens whose rollout log-prob is not finite and give them a
+        finite stand-in, before the batch is built: sequence IS reduces a whole
+        row and the loss divides by the global token count, so both must see
+        the same mask. Bypass mode aliases old and rollout log-probs, so the
+        alias is replaced too. Returns the response mask and the old and
+        rollout log-probs the step trains on, and the share of response tokens
+        dropped as a metric."""
+        meg = self.config.policy.training.megatron_cfg
+        if (
+            rollout_lp is None
+            or not self._megatron_native
+            or not meg.mask_nonfinite_rollout_logprobs
+        ):
+            return response_mask, old_log_probs, rollout_lp, {}
+        bad = ~torch.isfinite(rollout_lp)
+        kept = response_mask.masked_fill(bad, 0)
+        clean = rollout_lp.masked_fill(bad, 0.0)
+        if old_log_probs is rollout_lp:
+            old_log_probs = clean
+        count = response_mask.sum()
+        dropped = float((count - kept.sum()) / count.clamp_min(1))
+        return (
+            kept,
+            old_log_probs,
+            clean,
+            {"rollout_corr/nonfinite_rollout_logprob_frac": dropped},
+        )
 
     def _attach_score_centering_head(
         self,
@@ -2164,7 +2238,11 @@ class RLTrainer:
         # 0) return the actors' training-peak allocator cache first: the receivers
         # allocate their reload buffers as soon as they start, in their own
         # processes, and cannot reclaim it (204 of 206 GB on MI300X otherwise).
-        self._actor_wg.execute_all_sync("free_cached_memory")
+        # The engines' runtime caches go too with release_grads_between_updates.
+        self._actor_wg.execute_all_sync(
+            "free_cached_memory",
+            release_runtime_caches=self._releases_memory_for_rollout,
+        )
         # 1) wake weight memory before loading (only when sleep is in use).
         if sleeping:
             rollout_engine.wake(tags=["weights"])
@@ -2333,6 +2411,7 @@ class RLTrainer:
             raise RuntimeError("RDMA weight group is not initialized")
         rollout_engine = self._ray_vllm_engine
         sleeping = bool(getattr(rollout_engine, "enable_sleep", False))
+        self._release_actor_memory_for_colocated_rollout()
         if sleeping:
             rollout_engine.wake(tags=["weights"])
 
@@ -2571,6 +2650,8 @@ class RLTrainer:
             int(export_meta["total_bytes"]) / 1e9,
         )
 
+        # After the export, whose gathers stay in the actors' cache.
+        self._release_actor_memory_for_colocated_rollout()
         if sleeping:
             rollout_engine.wake(tags=["weights"])
         separated = getattr(self, "_rollout_wg", None) is not None
@@ -3483,6 +3564,7 @@ class RLTrainer:
         if cpu_state is None:
             return
         torch.cuda.empty_cache()
+        self._release_actor_memory_for_colocated_rollout()
 
         sync_dir = Path(
             os.environ.get(
@@ -6544,7 +6626,7 @@ class RLTrainer:
         update holds the reference policy in place and forms the old log-probs
         and the rollout IS in its own forward (``controller.ray.ref_in_actor``,
         ``algorithm.force_on_policy_ratio``)."""
-        backend = str(self.config.policy.training_backend).replace("-", "_")
+        backend = str(self.config.policy.training_backend).lower().replace("-", "_")
         return backend == "megatron_native"
 
     @functools.cached_property
@@ -6812,6 +6894,14 @@ class RLTrainer:
                 for i in range(response_mask.shape[0])
             ]
 
+            (
+                response_mask,
+                old_log_probs,
+                rollout_lp,
+                nonfinite_metrics,
+            ) = self._mask_nonfinite_rollout_logprobs(
+                response_mask, old_log_probs, rollout_lp
+            )
             tensors = self._rollout_batch_tensors(
                 sequences=sequences,
                 seq_mask=seq_mask,
@@ -7001,6 +7091,7 @@ class RLTrainer:
                 _t = metrics.pop(f"{_src}_tok", None)
                 if _s is not None and _t:
                     metrics[_dst] = _s / _t
+            metrics.update(nonfinite_metrics)
             self._finalize_score_centering_metrics(metrics)
             self._finalize_mismatch_metrics(metrics)
             self._enforce_mismatch_guard(

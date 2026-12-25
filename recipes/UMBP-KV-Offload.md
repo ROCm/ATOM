@@ -171,9 +171,9 @@ starts from an empty pool.
 
 `share_ratio` 0 selects the offload tier. Its settings are plain keys beside
 `address` (table below); `address` is the one setting both modes share.
-`namespace`, `group`, `fetch`, `placement` and `session_migrate_margin` belong
-to the shared pool and are refused at `share_ratio` 0; the offload's keys are
-refused above 0.
+`namespace`, `group`, `fetch`, `store`, `placement` and
+`session_migrate_margin` belong to the shared pool and are refused at
+`share_ratio` 0; the offload's keys are refused above 0.
 
 Offload only, on an aggregated instance: a `multi` connector with a P/D
 connector beside the offload tier is refused at startup, and so is a second

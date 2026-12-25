@@ -932,6 +932,262 @@ def test_a_megatron_native_option_passes_on_megatron_native(field) -> None:
 
 
 @pytest.mark.parametrize(
+    ("mode", "backend"),
+    [
+        ("sequence", "megatron_native"),
+        ("token", "megatron_native"),
+        ("bypass", "megatron_native"),
+        ("force", "megatron_native"),
+        ("sequence", "Megatron_Native"),
+        ("bypass", "Megatron-Native"),
+    ],
+)
+def test_native_masks_bad_rollout_before_is_and_token_count(mode, backend) -> None:
+    from atomrl.algorithms.rollout_correction import rollout_is_weights
+
+    trainer = _force_on_policy_trainer()
+    trainer.config.policy.training_backend = backend
+    trainer.config.policy.training.megatron_cfg.mask_nonfinite_rollout_logprobs = True
+    mask = torch.tensor([[0, 1, 1, 1]])
+    rollout = torch.tensor([[float("inf"), -2.0, float("nan"), -3.0]])
+    old = torch.tensor([[0.0, -2.0, -1.0, -3.0]])
+    if mode == "bypass":
+        old = rollout
+    elif mode == "force":
+        old = None
+    kept, old_lp, rollout_lp, metrics = trainer._mask_nonfinite_rollout_logprobs(
+        mask, old, rollout
+    )
+    assert mask.tolist() == [[0, 1, 1, 1]]  # the caller's mask is not changed
+    assert kept.tolist() == [[0, 1, 0, 1]]
+    assert torch.isfinite(rollout_lp).all()
+    assert metrics == {
+        "rollout_corr/nonfinite_rollout_logprob_frac": pytest.approx(1 / 3)
+    }
+    if mode == "bypass":
+        assert old_lp is rollout_lp
+    else:
+        assert old_lp is old
+    batch = trainer._rollout_batch_tensors(
+        sequences=torch.ones(1, 5, dtype=torch.long),
+        seq_mask=torch.ones(1, 5),
+        prompt_lengths=[2],
+        response_mask=kept,
+        old_log_probs=old_lp,
+        ref_log_probs=None,
+        rewards=torch.ones(1),
+        rollout_lp=rollout_lp,
+        rollout_ragged={},
+    )
+    updated = batch["response_mask"]
+    assert updated is kept
+    assert torch.isfinite(batch["rollout_log_probs"]).all()
+    if old is not None:
+        ratio = batch["old_log_probs"] - batch["rollout_log_probs"]
+        weights, _ = rollout_is_weights(
+            ratio, updated, "sequence" if mode == "sequence" else "token"
+        )
+        assert weights.tolist() == [[0, 1, 0, 1]]
+
+
+@pytest.mark.parametrize(
+    ("backend", "on"), [("fsdp2", True), ("megatron_native", False)]
+)
+def test_rollout_log_probs_are_left_alone_without_native_masking(backend, on):
+    trainer = _force_on_policy_trainer()
+    trainer.config.policy.training_backend = backend
+    trainer.config.policy.training.megatron_cfg.mask_nonfinite_rollout_logprobs = on
+    mask = torch.tensor([[1, 1]])
+    rollout = torch.tensor([[float("nan"), -1.0]])
+    kept, old_lp, rollout_lp, metrics = trainer._mask_nonfinite_rollout_logprobs(
+        mask, rollout, rollout
+    )
+    assert (kept, old_lp, rollout_lp, metrics) == (mask, rollout, rollout, {})
+    assert kept is mask and old_lp is rollout and rollout_lp is rollout
+
+
+@pytest.mark.parametrize(
+    "separate, release, backend, expected",
+    [
+        (False, True, "megatron_native", ["free_cached_memory", "create"]),
+        (True, True, "megatron_native", ["create"]),
+        (False, False, "megatron_native", ["create"]),
+        (False, True, "fsdp2", ["create"]),
+    ],
+)
+def test_vllm_reclaims_released_colocated_gradients_before_create(
+    monkeypatch, separate, release, backend, expected
+):
+    from atomrl.engine.inference import vllm_ray_server
+
+    events = []
+    trainer = _force_on_policy_trainer()
+    trainer.config.policy.training_backend = backend
+    trainer.config.policy.training.megatron_cfg.release_grads_between_updates = release
+    trainer._actor_wg = SimpleNamespace(
+        execute_all_sync=lambda op, **k: events.append(op) or [{}]
+    )
+    trainer._rollout_wg = object() if separate else None
+
+    class Created(Exception):
+        pass
+
+    class Manager:
+        def __init__(self, group, *args, **kwargs):
+            assert group is (trainer._rollout_wg if separate else trainer._actor_wg)
+
+        def create(self):
+            events.append("create")
+            raise Created
+
+    monkeypatch.setattr(vllm_ray_server, "VLLMReplicaManager", Manager)
+    with pytest.raises(Created):
+        trainer._setup_ray_vllm_rollout(
+            "model", trainer.config.policy.generation.vllm_cfg
+        )
+    assert events == expected
+
+
+@pytest.mark.parametrize("trainer", ["async", "opd", "spec_distill"])
+@pytest.mark.parametrize(
+    "field",
+    [
+        "reference_weights_on_cpu",
+        "release_grads_between_updates",
+        "skip_nonfinite_grad",
+        "mask_nonfinite_rollout_logprobs",
+        "ddp_bucket_size",
+        "overlap_grad_reduce",
+        "apply_rope_fusion",
+        "bias_activation_fusion",
+    ],
+)
+def test_native_override_is_not_ignored_by_other_trainers(trainer, field):
+    from atomrl.core.config import AtomRLConfig
+    from atomrl.trainer.option_paths import TrainerPath, check_setup
+
+    cfg = AtomRLConfig()
+    cfg.policy.training_backend = "megatron_native"
+    setattr(
+        cfg.policy.training.megatron_cfg,
+        field,
+        1024 if field == "ddp_bucket_size" else True,
+    )
+    if field == "ddp_bucket_size":
+        cfg.policy.training.megatron_cfg.overlap_grad_reduce = True
+    if field == "mask_nonfinite_rollout_logprobs":
+        cfg.policy.generation.vllm_cfg.calculate_log_probs = True
+    with pytest.raises(ValueError, match=field):
+        check_setup(cfg, TrainerPath(trainer))
+    check_setup(cfg, TrainerPath("rl", megatron_native=True, rollout="ray_http"))
+
+
+def test_ddp_bucket_size_is_refused_without_overlap_grad_reduce():
+    """megatron-core's DistributedDataParallel sets bucket_size to None when
+    overlap_grad_reduce is off, so the option alone would do nothing."""
+    from atomrl.core.config import AtomRLConfig
+    from atomrl.trainer.option_paths import TrainerPath, check_setup
+
+    cfg = AtomRLConfig()
+    cfg.policy.training_backend = "megatron_native"
+    cfg.policy.training.megatron_cfg.ddp_bucket_size = 1024
+    path = TrainerPath("rl", megatron_native=True, rollout="ray_http")
+    with pytest.raises(ValueError, match="overlap_grad_reduce"):
+        check_setup(cfg, path)
+    cfg.policy.training.megatron_cfg.overlap_grad_reduce = True
+    check_setup(cfg, path)
+
+
+@pytest.mark.parametrize(
+    ("given", "spelled", "generation"),
+    [
+        ("Megatron_Native", "megatron_native", "vllm"),
+        ("megatron-native", "megatron_native", "vllm"),
+        ("FSDP2", "fsdp2", "vllm"),
+        ("fsdp", "fsdp2", "vllm"),
+        ("FSDP", "fsdp2", "vllm"),
+        ("megatron_native", "megatron_native", "VLLM"),
+    ],
+)
+def test_the_training_backend_is_spelled_one_way(given, spelled, generation):
+    from dataclasses import replace
+
+    from atomrl.algorithms.score_centering import validate_score_centering
+    from atomrl.core.config import AtomRLConfig, PolicyConfig, ScoreCenteringConfig
+    from atomrl.core.types import TrainingBackend
+
+    assert PolicyConfig(training_backend=given).training_backend == spelled
+    assert PolicyConfig(generation_backend=generation).generation_backend == "vllm"
+    assert (
+        PolicyConfig(training_backend=TrainingBackend.MEGATRON_NATIVE).training_backend
+        == "megatron_native"
+    )
+    cfg = AtomRLConfig()
+    cfg.algorithm.name = "dapo"
+    cfg.policy.generation_backend = "vllm"
+    cfg.policy.generation.vllm_cfg.calculate_log_probs = True
+    cfg.policy.generation.vllm_cfg.transport = "ray_http"
+    cfg.controller.ray.enabled = True
+    cfg.algorithm.score_centering = ScoreCenteringConfig(enabled=True)
+    cfg.policy = replace(
+        cfg.policy, training_backend=given, generation_backend=generation
+    )
+    validate_score_centering(cfg)
+
+
+def test_rollout_log_prob_masking_is_refused_with_score_centering():
+    from atomrl.core.config import AtomRLConfig, ScoreCenteringConfig
+    from atomrl.trainer.option_paths import TrainerPath, check_setup
+
+    cfg = AtomRLConfig()
+    cfg.policy.training_backend = "megatron_native"
+    cfg.controller.ray.enabled = True
+    cfg.policy.training.megatron_cfg.mask_nonfinite_rollout_logprobs = True
+    cfg.policy.generation.vllm_cfg.calculate_log_probs = True
+    path = TrainerPath("rl", megatron_native=True, rollout="ray_http")
+    check_setup(cfg, path)
+    cfg.algorithm.score_centering = ScoreCenteringConfig(enabled=True)
+    with pytest.raises(ValueError, match="score_centering.enabled=false"):
+        check_setup(cfg, path)
+
+
+def test_rollout_log_prob_masking_is_refused_without_rollout_log_probs():
+    """Only the ray_http rollout with calculate_log_probs returns rollout
+    log-probs; without them the option alone would mask nothing."""
+    from atomrl.core.config import AtomRLConfig
+    from atomrl.trainer.option_paths import TrainerPath, check_setup
+
+    cfg = AtomRLConfig()
+    cfg.policy.training_backend = "megatron_native"
+    cfg.controller.ray.enabled = True
+    cfg.policy.training.megatron_cfg.mask_nonfinite_rollout_logprobs = True
+    path = TrainerPath("rl", megatron_native=True, rollout="ray_http")
+    with pytest.raises(ValueError, match="calculate_log_probs=true"):
+        check_setup(cfg, path)
+    cfg.policy.generation.vllm_cfg.calculate_log_probs = True
+    check_setup(cfg, path)
+    fifo = TrainerPath("rl", megatron_native=True, rollout="fifo")
+    with pytest.raises(ValueError, match="transport=ray_http"):
+        check_setup(cfg, fifo)
+
+
+def test_cpu_reference_requires_in_actor_placement():
+    from atomrl.core.config import AtomRLConfig
+    from atomrl.trainer.option_paths import TrainerPath, check_setup
+
+    cfg = AtomRLConfig()
+    cfg.policy.training_backend = "megatron_native"
+    cfg.controller.ray.enabled = True
+    cfg.algorithm.grpo.kl_coeff = 0.1
+    cfg.policy.training.megatron_cfg.reference_weights_on_cpu = True
+    path = TrainerPath("rl", megatron_native=True, rollout="ray_http")
+    with pytest.raises(ValueError, match="ref_in_actor"):
+        check_setup(cfg, path)
+    cfg.controller.ray.ref_in_actor = True
+    check_setup(cfg, path)
+
+
+@pytest.mark.parametrize(
     ("ray", "backend", "transports", "kind"),
     [
         (True, "atom", {"atom_cfg": "ray_http"}, "ray_http"),
@@ -959,6 +1215,14 @@ def test_the_ray_setup_picks_its_rollout_from_the_rollout_kind() -> None:
     source = inspect.getsource(RLTrainer._setup_ray_controller)
     assert 'self._rollout_kind == "ray_http"' in source
     assert ".transport" not in source
+
+
+def test_the_ray_step_masks_rollout_log_probs_and_reports_the_fraction() -> None:
+    """The helper's tests call it directly; this pins where the step uses it."""
+    source = inspect.getsource(RLTrainer._train_with_ray_controller)
+    mask = source.index("self._mask_nonfinite_rollout_logprobs(")
+    assert mask < source.index("self._rollout_batch_tensors(")
+    assert "metrics.update(nonfinite_metrics)" in source
 
 
 @pytest.mark.parametrize(
@@ -3126,3 +3390,30 @@ def test_default_shards_keep_prompt_groups(rows, group_size, split):
         shard, metrics = trainer._rollout_shard(torch.ones(rows, 4), group_size)
         assert shard == expected
         assert not metrics
+
+
+def test_megatron_native_only_options_are_listed_once() -> None:
+    """Both MegatronConfig classes declare each megatron_native-only option
+    alike, the trainer gates each one, and the actor worker passes each on
+    with the dataclass default."""
+    from dataclasses import fields
+
+    from atomrl.core.config import MEGATRON_NATIVE_ONLY_OPTIONS, MegatronConfig
+    from atomrl.engine.training.config import MegatronConfig as EngineMegatronConfig
+    from atomrl.trainer.option_paths import OPTIONS
+    from atomrl.workers import actor_worker
+
+    def declared(cls) -> dict:
+        return {
+            f.name: (f.type, f.default)
+            for f in fields(cls)
+            if f.name in MEGATRON_NATIVE_ONLY_OPTIONS
+        }
+
+    assert set(declared(MegatronConfig)) == set(MEGATRON_NATIVE_ONLY_OPTIONS)
+    assert declared(EngineMegatronConfig) == declared(MegatronConfig)
+    for name in MEGATRON_NATIVE_ONLY_OPTIONS:
+        assert f"policy.training.megatron_cfg.{name}" in OPTIONS
+    assert actor_worker._NATIVE_ONLY_DEFAULTS == {
+        name: default for name, (_, default) in declared(MegatronConfig).items()
+    }

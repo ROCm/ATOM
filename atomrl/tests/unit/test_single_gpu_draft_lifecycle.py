@@ -551,6 +551,7 @@ def _sleeping_controller(
     trainer = object.__new__(RLTrainer)
     trainer.config = SimpleNamespace(
         policy=SimpleNamespace(
+            training_backend="fsdp2",
             draft=SimpleNamespace(enabled=True),
             generation=SimpleNamespace(
                 vllm_cfg=SimpleNamespace(
@@ -625,7 +626,9 @@ def test_lifecycle_helper_releases_actor_cache_before_rollout_and_sleeps_after()
     events: list[str] = []
     trainer = object.__new__(RLTrainer)
     trainer.config = SimpleNamespace(
-        policy=SimpleNamespace(draft=SimpleNamespace(enabled=True))
+        policy=SimpleNamespace(
+            training_backend="fsdp2", draft=SimpleNamespace(enabled=True)
+        )
     )
     trainer._release_actor_cached_memory = lambda: events.append("release_actor_cache")
     trainer._collect_rollout_batch = lambda *_: events.append("rollout") or ("batch",)
@@ -639,7 +642,9 @@ def test_lifecycle_helper_does_not_return_to_training_when_sleep_fails():
     events: list[str] = []
     trainer = object.__new__(RLTrainer)
     trainer.config = SimpleNamespace(
-        policy=SimpleNamespace(draft=SimpleNamespace(enabled=True))
+        policy=SimpleNamespace(
+            training_backend="fsdp2", draft=SimpleNamespace(enabled=True)
+        )
     )
     trainer._release_actor_cached_memory = lambda: events.append("release_actor_cache")
     trainer._collect_rollout_batch = lambda *_: events.append("rollout") or ("batch",)
@@ -661,7 +666,9 @@ def test_policy_only_rollout_does_not_add_actor_cache_release():
     events: list[str] = []
     trainer = object.__new__(RLTrainer)
     trainer.config = SimpleNamespace(
-        policy=SimpleNamespace(draft=SimpleNamespace(enabled=False))
+        policy=SimpleNamespace(
+            training_backend="fsdp2", draft=SimpleNamespace(enabled=False)
+        )
     )
     trainer._release_actor_cached_memory = lambda: events.append("release_actor_cache")
     trainer._collect_rollout_batch = lambda *_: events.append("rollout") or ("batch",)
