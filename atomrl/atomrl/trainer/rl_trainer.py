@@ -2688,7 +2688,7 @@ class RLTrainer:
         start = step * num_prompts
         return self._get_prompts_range(start, num_prompts)
 
-    def _init_greso(self, group_size):
+    def _init_greso(self, group_size, *, supported=True):
         dapo = getattr(self.config.algorithm, "dapo", None)
         cfg = getattr(dapo, "prefilter", None)
         if not cfg or not cfg.enabled:
@@ -2704,6 +2704,10 @@ class RLTrainer:
             raise ValueError(
                 "GRESO requires DAPO filter_groups, a dataset and group size >= 2"
             )
+        if not supported:
+            raise ValueError("GRESO requires Ray rollout via vLLM or ATOM on Ray")
+        if dapo.filter_groups.metric != "acc":
+            raise ValueError("GRESO requires filter_groups.metric=acc")
         self._prefilter = GRESOPrefilter(cfg, self.config.seed)
         saved = getattr(self, "_saved_greso", None)
         if saved is not None:
@@ -2723,10 +2727,26 @@ class RLTrainer:
             self.config.reward.dataset,
             len(self._dataset),
             getattr(self._dataset, "_fingerprint", None),
-            self._prompt_perm,
+            self._prompt_perm is not None,
+            self.config.reward.shuffle_seed
+            if self.config.reward.shuffle_seed is not None
+            else self.config.seed,
         )
 
+    def _collect_one_step(self, step, group_size):
+        batch = self._collect_rollout_batch(step, group_size)
+        if self._prefilter is None:
+            return batch
+        # Return the completed batch's state before take() starts prefetch.
+        metrics = self._prefilter.end_step()
+        return batch, metrics, self._snapshot_greso()
+
     def _greso_state(self):
+        if getattr(self, "_greso_boundary", None) is not None:
+            return self._greso_boundary
+        return self._snapshot_greso()
+
+    def _snapshot_greso(self):
         with self._prefilter.lock:
             return {
                 "dataset": self._greso_dataset(),
@@ -3741,12 +3761,7 @@ class RLTrainer:
 
             uids = [i // g for i in range(seqs.shape[0])]
             if sampler is not None:
-                observed_accs = list(accs)
-                if self._is_distributed and not self._use_ray_controller:
-                    shared = [observed_accs]
-                    torch.distributed.broadcast_object_list(shared, src=0)
-                    observed_accs = shared[0]
-                sampler.observe(sample_ids, observed_accs)
+                sampler.observe(sample_ids, list(accs))
             keep_mask, kept_uids = filter_groups_keep_mask(accs, uids)
             kept_idx = [i for i, k in enumerate(keep_mask.tolist()) if k]
             if observed:
@@ -6083,7 +6098,6 @@ class RLTrainer:
         total_steps = int(self.config.num_training_steps)
         start_step = self._resume_step
         self._prompt_cursor = self._resume_prompt_cursor(start_step, num_generations)
-        self._init_greso(num_generations)
         use_ray_rollout = bool(
             (
                 getattr(self, "_ray_use_vllm", False)
@@ -6091,6 +6105,7 @@ class RLTrainer:
             )
             and self._ray_vllm_engine is not None
         )
+        self._init_greso(num_generations, supported=use_ray_rollout)
         if start_step > 0:
             logger.info(
                 "Skipping global steps 1..%d (resuming from checkpoint).", start_step
@@ -6108,7 +6123,7 @@ class RLTrainer:
             from atomrl.trainer.one_step_off_policy import OneStepOffPolicyRollout
 
             self._rollout_pipeline = OneStepOffPolicyRollout(
-                lambda s: self._collect_rollout_batch(s, num_generations),
+                lambda s: self._collect_one_step(s, num_generations),
                 total_steps,
                 observer=self.observer,
             )
@@ -6163,6 +6178,9 @@ class RLTrainer:
                     step,
                     rollout_version,
                 )
+                if pipeline_mode == "one_step" and self._prefilter is not None:
+                    rollout, prefilter_metrics, self._greso_boundary = rollout
+                    async_metrics.update(prefilter_metrics)
                 (
                     sequences,
                     seq_mask,
@@ -6620,7 +6638,7 @@ class RLTrainer:
                 response_lengths,
             )
 
-            if getattr(self, "_prefilter", None) is not None:
+            if pipeline_mode != "one_step" and self._prefilter is not None:
                 metrics.update(self._prefilter.end_step())
             self.last_metrics = metrics
             for k, v in metrics.items():

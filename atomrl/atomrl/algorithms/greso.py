@@ -1,4 +1,7 @@
 # SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
 """History-based DAPO selection. Inputs are dataset indices, never group UIDs."""
 
 import random
@@ -8,12 +11,6 @@ from threading import RLock
 
 class GRESOPrefilter:
     def __init__(self, config, seed: int):
-        if not (
-            0 < config.p_e_min <= config.p_e_init <= 1
-            and 0 < config.p_e_step <= 1
-            and 0 <= config.target_zero_var_ratio <= 1
-        ):
-            raise ValueError("Invalid GRESO exploration parameters")
         self.config = config
         self.rng = random.Random(seed)
         self.history = {}  # positive streak = all correct, negative = all wrong

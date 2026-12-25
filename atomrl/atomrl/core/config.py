@@ -588,6 +588,14 @@ class GRESOConfig:
     p_e_step: float = 0.01
     separate_easy_hard: bool = True
 
+    def __post_init__(self):
+        if not (
+            0 < self.p_e_min <= self.p_e_init <= 1
+            and 0 < self.p_e_step <= 1
+            and 0 <= self.target_zero_var_ratio <= 1
+        ):
+            raise ValueError("Invalid GRESO exploration parameters")
+
 
 @dataclass
 class DAPOConfig:
