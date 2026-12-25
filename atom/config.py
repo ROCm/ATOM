@@ -1945,6 +1945,15 @@ class DSparkConfig:
         return cls(**cfg)
 
 
+EPLB_COMMUNICATORS = (
+    "rccl",
+    "mori_io_fabric",
+    "mori_io_rdma",
+    "mori_cco",
+    "symm_mem",
+)
+
+
 @dataclass
 class EPLBConfig:
     """EPLB sub-config (vLLM-style: enable + config object)."""
@@ -1969,6 +1978,23 @@ class EPLBConfig:
     # the target's rebalance points; a permutation of the draft's experts over
     # its slots (the draft keeps no redundant slots).
     include_draft_layers: bool = False
+    # Expert weight migration transport backend:
+    #   "rccl"           -> torch.distributed batch_isend_irecv on a dedicated
+    #                       RCCL migration group (default, synchronous only)
+    #   "symm_mem"       -> automatic MoRI symmetric-memory selection:
+    #                       mori_cco -> mori_io_fabric -> mori_io_rdma
+    #   "mori_cco"       -> MoRI CCO symmetric window (DevCommHandle flat LSA VA
+    #                       batched Triton peer-pointer P2P copy, single LSA/fabric)
+    #   "mori_io_fabric" -> MoRIIO BackendType.FABRIC over fabric_alloc
+    #                       symmetric VMM buffers (intra-node & cross-node
+    #                       Helios scale-up fabric)
+    #   "mori_io_rdma"   -> MoRIIO BackendType.RDMA sender-push batch_write over
+    #                       a single pre-registered staging slab (IB/RoCE)
+    communicator: str = "rccl"
+    # Run expert weight transfers on a background thread/stream (one layer per
+    # step) and commit in-place on the main thread. Requires a non-RCCL
+    # communicator ('symm_mem', 'mori_cco', 'mori_io_fabric', or 'mori_io_rdma').
+    use_async: bool = False
 
     def __post_init__(self):
         self.load_window_size = int(self.load_window_size)
@@ -2010,6 +2036,20 @@ class EPLBConfig:
                 "eplb.include_draft_layers must be true or false, got "
                 f"{self.include_draft_layers!r}"
             )
+        self.communicator = str(self.communicator).lower().strip()
+        assert self.communicator in set(EPLB_COMMUNICATORS), (
+            f"eplb.communicator must be one of {EPLB_COMMUNICATORS}, "
+            f"got {self.communicator!r}"
+        )
+        if not isinstance(self.use_async, bool):
+            raise TypeError(
+                f"eplb.use_async must be true or false, got {self.use_async!r}"
+            )
+        assert not (self.use_async and self.communicator == "rccl"), (
+            "eplb.use_async=True cannot run with communicator='rccl' "
+            "(background RCCL P2P collides with forward collectives / HIP graphs); "
+            "use 'symm_mem', 'mori_cco', 'mori_io_fabric', or 'mori_io_rdma'."
+        )
 
     @classmethod
     def from_dict(cls, cfg: dict | None) -> "EPLBConfig":

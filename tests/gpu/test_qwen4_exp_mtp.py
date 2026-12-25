@@ -67,6 +67,31 @@ def test_rtpllm_mtp_hooks_are_instance_scoped_without_rtp_import():
     assert GatedDeltaNet._spec_conv1d_update is not _rtp_spec_conv1d_update
 
 
+def test_rtpllm_spec_conv_hook_forwards_gating_only_without_block_map(monkeypatch):
+    from atom.model_ops.attention_gdn import GatedDeltaNet
+    from atom.plugin.rtpllm.models.qwen4_exp_mtp_hooks import (
+        _rtp_spec_conv1d_update,
+    )
+
+    seen = {}
+
+    def native(self, *args, gating=None):
+        seen.update(args=args, gating=gating)
+        return "native"
+
+    monkeypatch.setattr(GatedDeltaNet, "_spec_conv1d_update", native)
+    gdn = GatedDeltaNet.__new__(GatedDeltaNet)
+    gating = object()
+    args = ("qkv", "state", "weights", SimpleNamespace(), None, True)
+    # No block map: the native conv update, gates and all.
+    assert _rtp_spec_conv1d_update(gdn, *args, gating=gating) == "native"
+    assert seen == {"args": args, "gating": gating}
+    # A block map: RTP-LLM's conv update, which computes no gates.
+    mapped = SimpleNamespace(rtp_target_verify_block_map=torch.zeros(1))
+    with pytest.raises(ValueError, match="gating"):
+        _rtp_spec_conv1d_update(gdn, *args[:3], mapped, None, False, gating=gating)
+
+
 @pytest.fixture
 def qsa_rope():
     from atom.model_ops.qwen4_exp.qsa_attention import build_qwen4_exp_rope
@@ -129,6 +154,7 @@ def test_middle_prefill_draft_preserves_position_axes(
         model=draft_model,
         prepare_inputs=lambda _: torch.tensor([tokens - 1], device=device),
         aux_for=lambda _: None,
+        _draft_returns_head_input=False,
         runner=SimpleNamespace(
             tokenID_processor=SimpleNamespace(
                 input_ids=SimpleNamespace(gpu=torch.arange(tokens + 1, device=device))
@@ -175,6 +201,8 @@ def test_qsa_rope_cache_matches_implicit_positions(monkeypatch, qsa_rope, is_dra
             compressed_key_cache=torch.zeros(
                 pages, block // ratio, 1, 128, device=device, dtype=torch.bfloat16
             ),
+            cache_page_size=block,
+            is_raw_key_windowed=False,
             compressed_key_scale=None,
             rope_position_cache=(
                 torch.zeros(pages, block, 1, 3, device=device, dtype=torch.int64)
@@ -492,7 +520,7 @@ def test_mtp_shared_projection_uses_full_width_hidden_norm():
     from atom.models.qwen4_exp_mtp import Qwen4ExpMultiTokenPredictor
 
     class IdentityDecoder(torch.nn.Module):
-        def forward(self, positions, hidden, input_ids):
+        def forward(self, positions, hidden, input_ids, selected_rows=None):
             return hidden
 
     torch.manual_seed(17)

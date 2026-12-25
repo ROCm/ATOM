@@ -27,6 +27,7 @@ from atom.plugin.config import (
     generate_atom_config_for_plugin_mode,
     get_sglang_server_args,
 )
+from atom.plugin.sglang.models.base_model_wrapper import LogitsHeadAdapter
 from atom.plugin.sglang.runtime import (
     SGLangForwardBatchMetadata,
     SGLangPluginRuntime,
@@ -89,18 +90,12 @@ def _install_deepseek_v4_mtp_adapters(model: nn.Module) -> None:
             patch_deepseek_v4_attention_for_sglang(module)
 
 
-class _DeepseekV4MTPLogitsHeadAdapter(nn.Module):
+class _DeepseekV4MTPLogitsHeadAdapter(LogitsHeadAdapter, nn.Module):
     """Expose ``DeepseekV4MTP.compute_logits`` as an SGLang lm_head."""
 
     def __init__(self, model: nn.Module) -> None:
         super().__init__()
         self.model = model
-
-    def set_lora(self, *args, **kwargs) -> None:
-        return None
-
-    def apply_lora(self, *args, **kwargs) -> None:
-        return None
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         logits = self.model.compute_logits(hidden_states)

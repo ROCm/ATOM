@@ -210,7 +210,7 @@ changes: the chain build under `RatioVerifyInputs.synthetic_rates`
 (`first_forced_rejection`) keeps a draft while the request's accept uniform at
 that position (`philox_uniform` on the verify's step and the request's noise
 stream id, alike on every TP rank; for a sampled request the race drafted,
-the race verify's accept coin, `race_verify._accept_coins`, under its own
+the race verify's accept coin, `race_stages._inputs`, under its own
 purpose) is below the position's conditional rate,
 for greedy rows, sampled rows, rows without `q` and block-verified requests
 alike. At the first draft it does not keep, a greedy row emits the target

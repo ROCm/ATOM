@@ -1036,7 +1036,7 @@ class EngineArgs:
                 '  - "rebalance_interval": int, forward-pass interval for '
                 "EPLB rebalance gating.\n"
                 '  - "rebalance_layers_per_chunk": int, MoE layers migrated '
-                "per EPLB rebalance chunk.\n"
+                "per EPLB rebalance chunk (ignored with use_async).\n"
                 '  - "num_redundant_experts": int, extra physical expert '
                 "slots per MoE layer for EPLB replicas.\n"
                 '  - "rebalance_min_balancedness": float, skip EPLB '
@@ -1044,7 +1044,7 @@ class EngineArgs:
                 '  - "rebalance_balancedness_agg": "min"|"mean", layer '
                 "aggregation used by the EPLB balancedness gate.\n"
                 '  - "p2p_batch_chunk_size": int, P2P batch chunk size used '
-                "while migrating expert weights.\n"
+                'while migrating expert weights (communicator="rccl" only).\n'
                 '  - "placement_policy": "naive"|"biased"|"swap", how to '
                 "place experts: 'naive' (spread the redundant budget), "
                 "'biased' (fully replicate top-K hottest experts to all "
@@ -1056,6 +1056,15 @@ class EngineArgs:
                 "place the drafter's MoE layers (DSpark / MTP) on their own "
                 "load, by the same schedule: a permutation of the draft's "
                 "experts over its slots, no redundant ones.\n"
+                '  - "communicator": "rccl"|"symm_mem"|"mori_cco"|'
+                '"mori_io_fabric"|"mori_io_rdma" (default "rccl"), expert '
+                "weight-migration transport backend. 'symm_mem' auto-selects "
+                "mori_cco -> mori_io_fabric -> mori_io_rdma in lockstep "
+                "across EP ranks.\n"
+                '  - "use_async": bool (default false), overlap expert weight '
+                "transfers on a background thread/stream (2-slot ping-pong) "
+                "with main-thread forward passes and commit 1 layer/step. "
+                "Requires a non-'rccl' communicator.\n"
                 "Example:\n"
                 """  '{"num_redundant_experts": 8, "placement_policy": """
                 """"biased"}'"""
