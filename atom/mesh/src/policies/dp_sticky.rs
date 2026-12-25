@@ -51,12 +51,14 @@ use rand::seq::IteratorRandom;
 
 use super::{
     agentic::{AgenticCost, Candidate},
+    decode_cache::DecodeCacheModel,
     get_healthy_worker_indices,
     session_affinity::{PrefillProfile, SessionAffinityPolicy, SessionProfile},
     LoadBalancingPolicy, RouteDecision, SelectWorkerInfo, DEFAULT_REQUEST_TOKEN_EQUIVALENT,
     NO_HEALTHY_WORKERS, TEXT_BYTES_PER_TOKEN,
 };
 use crate::{
+    config::DpSessionCacheConfig,
     core::{
         steps::worker::local::{MAX_NUM_SEQS_LABEL, MAX_POOL_TOKENS_LABEL},
         Worker,
@@ -149,6 +151,20 @@ impl SessionAffinityPolicy {
                 key: dp_session_id,
             },
         )
+    }
+
+    /// `dp_session` placing by a decode cache model when `cache` is set;
+    /// [`Self::dp_session`] without one.
+    pub(crate) fn dp_session_with(
+        sent_room: bool,
+        stay_slack: usize,
+        cache: Option<DpSessionCacheConfig>,
+    ) -> Self {
+        let policy = Self::dp_session(sent_room, stay_slack);
+        match cache {
+            Some(cache) => policy.with_decode_cache(Arc::new(DecodeCacheModel::new(cache))),
+            None => policy,
+        }
     }
 
     /// `dp_sticky` for a PD prefill pool: as [`Self::dp_sticky`], but a new

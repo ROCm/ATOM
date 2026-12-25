@@ -162,7 +162,7 @@ impl AtomPairs {
         payload: &GenerationPayload,
         ctx: DispatchContext<'_>,
     ) -> Result<TokenHandle, EngineError> {
-        let [mut prefill_load, decode_load] = loads;
+        let [mut prefill_load, mut decode_load] = loads;
         let prefill =
             apply_atom_pd_rank_mapping_policy(self.mapping, &self.workers, planned.clone(), decode);
         if prefill.url() != planned.url() {
@@ -174,7 +174,7 @@ impl AtomPairs {
         }
         .emit();
         let opened = self
-            .run(calls, &prefill, decode, payload, ctx, prefill_load)
+            .run(calls, &prefill, decode, payload, ctx, prefill_load, &mut decode_load)
             .await
             .inspect_err(|e| {
                 error!(prefill = prefill.url(), decode = decode.url(), error = %e, "ATOM P/D failed")
@@ -194,6 +194,7 @@ impl AtomPairs {
         payload: &GenerationPayload,
         request: DispatchContext<'_>,
         prefill_load: WorkerLoadGuard,
+        decode_load: &mut WorkerLoadGuard,
     ) -> Result<Opened, EngineError> {
         let adapter = &self.adapter_for(prefill, decode).await?;
         let ctx = adapter
@@ -231,7 +232,10 @@ impl AtomPairs {
                     drop(prefill_load);
                     Ok::<_, EngineError>(())
                 },
-                open_decode(calls, decode, &decode_client, decode_request),
+                async {
+                    decode_load.sent();
+                    open_decode(calls, decode, &decode_client, decode_request).await
+                },
             )?;
             return Ok(Opened::after_prefill(stream));
         }
@@ -255,12 +259,17 @@ impl AtomPairs {
         adapter.enrich_decode_kv(&mut kv, &ctx).map_err(internal)?;
         decode_request.kv_transfer_params_json = Some(kv.to_string());
         let Some(mut prefill_end) = prefill_end else {
+            decode_load.sent();
             let stream = open_decode(calls, decode, &decode_client, decode_request).await?;
             return Ok(Opened::after_prefill(stream));
         };
         // D receives while P still prefills. P failing first ends the pair with P's
         // error; leaving here drops `prefill_end`, which hangs up on P.
-        let opening = open_decode(calls, decode, &decode_client, decode_request);
+        // D counts as sent once its call starts: P may fail before this is polled.
+        let opening = async {
+            decode_load.sent();
+            open_decode(calls, decode, &decode_client, decode_request).await
+        };
         tokio::pin!(opening);
         let stream = loop {
             tokio::select! {
