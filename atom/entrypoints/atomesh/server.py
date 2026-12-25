@@ -153,12 +153,19 @@ MESH_TOOL_CALL_PARSERS = {
 def _mesh_reasoning_parser(dialect: Any) -> str | None:
     """The router's parser for ATOM's reasoning dialect, or None to leave it
     to the router. The `<think>` one starts outside reasoning: whether a
-    request's prompt opened the block is decided per request."""
+    request's prompt opened the block is decided per request. MiniMax-M3's
+    is the one the router reads from the closer itself
+    (`reasoning::marker_parser_name`), as for an ATOM gRPC worker: its choice
+    by model name is MiniMax-M2's, which never sees `</mm:think>`."""
     from atom.entrypoints.openai import kimi_k3_tokens
-    from atom.entrypoints.openai.reasoning_dialects import THINK_END_MARKER
+    from atom.entrypoints.openai.reasoning_dialects import (
+        MM_THINK_END_MARKER,
+        THINK_END_MARKER,
+    )
 
     return {
         kimi_k3_tokens.THINK_END: "kimi_k3",
+        MM_THINK_END_MARKER: f"atom_markers:{MM_THINK_END_MARKER}",
         THINK_END_MARKER: "qwen3",
     }.get(dialect.think_end_marker)
 
