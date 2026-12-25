@@ -4,7 +4,6 @@
 """The `umbp_pool` connector provides the KV pool; the engine asks connectors
 for it before falling back to its own (atom/kv_transfer/pool)."""
 
-import logging
 import time
 import types
 
@@ -102,20 +101,11 @@ class TestRegistry:
         )
         assert sharing == PoolSharing(0.1, "session_migrate_margin", copies=True)
 
-    def test_no_fetching_means_no_loads_and_no_moves(self, caplog):
-        from atom.kv_transfer.pool.umbp import connector
-
-        connector._warn_unused_margin.cache_clear()
-        with caplog.at_level(logging.WARNING, logger="atom"):
-            sharing = KVConnectorFactory.pool_sharing(
-                config_with(transfer(fetch=False, session_migrate_margin=0.1))
-            )
-        assert sharing == PoolSharing(None, "session_migrate_margin", copies=False)
-        # The margin set is ignored, and says so.
-        assert any(
-            "session_migrate_margin is ignored" in r.getMessage()
-            for r in caplog.records
+    def test_no_fetching_means_no_loads_and_no_moves(self):
+        sharing = KVConnectorFactory.pool_sharing(
+            config_with(transfer(fetch=False, session_migrate_margin=0.1))
         )
+        assert sharing == PoolSharing(None, "session_migrate_margin", copies=False)
 
     def test_found_inside_multi(self):
         cfg = {

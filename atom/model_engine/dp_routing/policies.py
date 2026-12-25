@@ -19,6 +19,7 @@ from atom.kv_transfer.offload.tier import (
     PrefixResume,
 )
 from atom.model_engine.dp_routing.route import Route
+from atom.model_engine.prefix_hash import chain_overlap_tokens
 
 logger = logging.getLogger("atom")
 
@@ -49,37 +50,6 @@ class LoadPolicy:
 
     def reset(self) -> None:
         pass
-
-
-def tier_move_credit(
-    tier: OffloadTierProfile, held: int, history: int, prompt: int
-) -> int:
-    """The prefill a session moved to a rank holding `held` tokens of its
-    prompt skips where `tier` loads its `history`: the part of `held` a resume
-    restores, plus what the tier loads past it, as shared-prefix routing
-    credits a tier hit (`PrefixSpreadRouter._credit`)."""
-    local = tier.resumable_local(held)
-    loaded = tier.loadable_tokens(local, min(history, prompt), prompt, resident=held)
-    return tier.credited_tokens(local, loaded, resident=held)
-
-
-def chain_overlap_tokens(old: Any, new: Any) -> int | None:
-    """Tokens two prompts' hash chains share from their start, or None when
-    either has no chain or their block sizes differ. A chained hash covers its
-    whole prefix, so the shared blocks are a prefix and bisect."""
-    if old is None or new is None:
-        return None
-    if old.hash_block_size != new.hash_block_size:
-        return None
-    a, b = old.hashes, new.hashes
-    lo, hi = 0, min(len(a), len(b))
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        if a[mid - 1] == b[mid - 1]:
-            lo = mid
-        else:
-            hi = mid - 1
-    return lo * int(new.hash_block_size)
 
 
 def narrowed_move_tier(
@@ -131,12 +101,12 @@ class SessionPolicy(LoadPolicy):
     the history. A moved session is credited the
     prefill its new rank skips (`_moved_credit`): the rank's own cached
     prefix where the policy knows it (`_local_prefix`) and that history;
-    `moved_credit(held, history, prompt)` is that credit where a tier loads
-    the history past the rank's own `held` prefix (`tier_move_credit`, read
-    per placement so the READY narrowing applies); None credits what a
-    resume restores of the longer of the two, an estimate for a copied pool
-    (umbp_pool), whose blocks still in the old owner's private part are
-    recomputed.
+    `move_credit(held, history, num_prompt)` is that credit where a tier
+    loads the history past the rank's own `held` prefix
+    (`PrefixCredit.move_credit`, read per placement so the READY narrowing
+    applies); None credits what a resume restores of the longer of the two,
+    an estimate for a copied pool (umbp_pool), whose blocks still in the old
+    owner's private part are recomputed.
     """
 
     stateful = True
@@ -158,7 +128,7 @@ class SessionPolicy(LoadPolicy):
         rank_reqs: Callable[[], list[int]] | None = None,
         margin: float = 0.1,
         resumable_local: Callable[[int], int] = int,
-        moved_credit: Callable[[int, int, int], int] | None = None,
+        move_credit: Callable[[int, int, int], int] | None = None,
     ) -> None:
         super().__init__(lightest)
         self.select_session = select_session
@@ -169,7 +139,7 @@ class SessionPolicy(LoadPolicy):
         self.rank_reqs = rank_reqs
         self.margin = margin
         self.resumable_local = resumable_local
-        self.moved_credit = moved_credit
+        self.move_credit = move_credit
         # Each session's last prompt hash chain, least recently charged
         # first, `chain_cost` in all.
         self.chains: OrderedDict[str, Any] = OrderedDict()
@@ -194,34 +164,33 @@ class SessionPolicy(LoadPolicy):
         """`seq`'s prompt prefix `rank` already holds; unknown here, so 0."""
         return 0
 
-    def _history(self, session: str, seq: Any, prompt: int) -> int:
+    def _history(self, session: str, seq: Any) -> int:
         """The previous prompt's tokens `seq`'s prompt reuses (class docstring)."""
         if self.seeds.get(session, -1) != seq.cache_seed:
             # Every block hash covers the seed: no old block matches.
             return 0
+        num_prompt = seq.num_prompt_tokens
         history = self.prompts.get(session, 0)
         old = self.chains.get(session)
         shared = chain_overlap_tokens(old, seq.prompt_hash_chain)
         if shared is None:
-            return 0 if prompt < history else history
+            return 0 if num_prompt < history else history
         if shared < len(old.hashes) * old.hash_block_size:
             # Diverged inside the old prompt's full blocks.
             return min(history, shared)
-        return min(history, prompt)
+        return min(history, num_prompt)
 
     def _owner_credit(self, session: str, seq: Any) -> int:
         """The prefill a later turn on its owner skips (class docstring)."""
-        prompt = seq.num_prompt_tokens
-        return self.resumable_local(self._history(session, seq, prompt))
+        return self.resumable_local(self._history(session, seq))
 
     def _moved_credit(self, session: str, seq: Any, rank: int) -> int:
         """The prefill a session moved to `rank` skips (class docstring)."""
-        prompt = seq.num_prompt_tokens
-        history = self._history(session, seq, prompt)
+        history = self._history(session, seq)
         held = self._local_prefix(seq, rank)
-        if self.moved_credit is None:
+        if self.move_credit is None:
             return self.resumable_local(max(held, history))
-        return self.moved_credit(held, history, prompt)
+        return self.move_credit(held, history, seq.num_prompt_tokens)
 
     def select(self, seq: Any, explicit_rank: int | None) -> Route:
         session = getattr(seq, "dp_session_id", None)
@@ -377,9 +346,17 @@ class PrefixCredit:
         """The part of `tokens` of a rank's own history a resume restores."""
         return self.profile.resumable_local(tokens)
 
-    def move_credit(self, held: int, history: int, prompt: int) -> int:
-        """`tier_move_credit` through `move_tier`."""
-        return tier_move_credit(self.move_tier, held, history, prompt)
+    def move_credit(self, held: int, history: int, num_prompt: int) -> int:
+        """The prefill a session moved to a rank holding `held` tokens of its
+        prompt skips where `move_tier` loads its `history`: the part of `held`
+        a resume restores, plus what the tier loads past it, as shared-prefix
+        routing credits a tier hit (`PrefixSpreadRouter._credit`)."""
+        tier = self.move_tier
+        local = tier.resumable_local(held)
+        loaded = tier.loadable_tokens(
+            local, min(history, num_prompt), num_prompt, resident=held
+        )
+        return tier.credited_tokens(local, loaded, resident=held)
 
     def narrowed(
         self,

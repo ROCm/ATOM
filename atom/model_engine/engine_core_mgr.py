@@ -906,10 +906,10 @@ class CoreManager:
         policy built before READY sees the narrowing."""
         return self._prefix_credit.resumable_local(tokens)
 
-    def _move_credit(self, held: int, history: int, prompt: int) -> int:
+    def _move_credit(self, held: int, history: int, num_prompt: int) -> int:
         """`PrefixCredit.move_credit`, read per placement like
         `_resumable_local`."""
-        return self._prefix_credit.move_credit(held, history, prompt)
+        return self._prefix_credit.move_credit(held, history, num_prompt)
 
     def _wait_for_all_ready_signals(self):
         """Wait for READY signals from all DP ranks in parallel (no timeout)."""
@@ -1906,7 +1906,7 @@ class CoreManager:
                     rank_reqs=None if move is None else lambda: self._rank_reqs,
                     margin=0.1 if move is None else move.session_migrate_margin,
                     resumable_local=self._resumable_local,
-                    moved_credit=(
+                    move_credit=(
                         None
                         if self._prefix_credit.move_tier is None
                         else self._move_credit

@@ -3275,7 +3275,7 @@ def test_a_session_that_dropped_its_media_is_credited_again():
 
 
 def test_chain_overlap_needs_chains_hashed_alike():
-    from atom.model_engine.dp_routing.policies import chain_overlap_tokens
+    from atom.model_engine.prefix_hash import chain_overlap_tokens
 
     a = _chain_seq(1, 1024).prompt_hash_chain
     assert chain_overlap_tokens(a, _chain_seq(2, 512).prompt_hash_chain) == 512
