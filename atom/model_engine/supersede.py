@@ -7,8 +7,8 @@ anchor once a deeper image on the same prompt chain is READY.
 `attach_supersede_policy` builds one `SupersedePolicy` when the switch is on and
 hangs it on `PageUnitCheckpointStore.policy`; off, that is None and neither the
 store nor `PagedStateCheckpointCoordinator` does anything here. The coordinator
-calls `on_queued` when it queues a store and `on_store_begun` when it begins
-one; the store calls `on_ready`, `on_offload_settled`, `on_offload_reclaimed`
+calls `on_queued` when it queues a store (`_note_queued`) and `on_store_begun`
+when it begins one (`_begin_store`); the store calls `on_ready`, `on_offload_settled`, `on_offload_reclaimed`
 and `on_release` at those points of a record's life. Releasing an image is the
 store's own `unindex`.
 """
@@ -41,12 +41,9 @@ class SupersedePolicy:
         self,
         store: PageUnitCheckpointStore,
         chain_of,
-        block_size: int,
         restored_are_anchors: bool,
     ) -> None:
         self.store = store
-        # Tokens per prompt-chain block, to place a boundary store's blocks.
-        self.block_size = block_size
         # Whether an image loaded back from the CPU tier counts as an anchor
         # (`on_adopted`): only when the tier can hold nothing but prompt-end
         # anchors and decode images (no interval grid, no demand rung).
@@ -243,13 +240,9 @@ class SupersedePolicy:
         self._supersede_after_offload.discard(checkpoint_id)
 
 
-def attach_supersede_policy(
-    coordinator, chain_of, block_size: int, restored_are_anchors: bool
-) -> None:
+def attach_supersede_policy(coordinator, chain_of, restored_are_anchors: bool) -> None:
     """Hang a `SupersedePolicy` on `coordinator`'s store when
     `ATOM_SCHED_DROP_SUPERSEDED_CKPT` is on."""
     if envs.ATOM_SCHED_DROP_SUPERSEDED_CKPT:
         store = coordinator.store
-        store.policy = SupersedePolicy(
-            store, chain_of, block_size, restored_are_anchors
-        )
+        store.policy = SupersedePolicy(store, chain_of, restored_are_anchors)

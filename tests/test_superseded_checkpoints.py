@@ -22,22 +22,23 @@ from atom.model_engine.page_unit_checkpoint import (
 from atom.model_engine.supersede import SupersedePolicy
 
 
+BS = 4  # tokens per prompt-chain block
+
+
 def coordinator(units=40):
     c = PagedStateCheckpointCoordinator(
         BlockPool(units),
         PagedStateCheckpointSpec(10, 25, "layout-v1", image_bytes=25),
         enabled=True,
+        hash_block_size=BS,
     )
     return c
-
-
-BS = 4  # tokens per prompt-chain block
 
 
 def drop_superseded(c, chain_of, restored_are_anchors=False):
     """Switch `ATOM_SCHED_DROP_SUPERSEDED_CKPT` on, as `BlockManager` does."""
     c.store.policy = SupersedePolicy(
-        c.store, chain_of, BS, restored_are_anchors=restored_are_anchors
+        c.store, chain_of, restored_are_anchors=restored_are_anchors
     )
 
 
@@ -401,7 +402,7 @@ def test_the_block_manager_wires_the_full_chain(monkeypatch, seq_factory):
     policy = bm.paged_state_checkpoints.store.policy
     assert policy.chain_of(s) == bm.full_prompt_chain(s)
     assert len(bm.full_prompt_chain(s)) == 5
-    assert policy.block_size == bm.hash_block_size
+    assert bm.paged_state_checkpoints.hash_block_size == bm.hash_block_size
 
 
 def test_off_the_store_carries_no_policy(monkeypatch):

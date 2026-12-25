@@ -1178,10 +1178,15 @@ class PagedStateCheckpointCoordinator:
         offload=None,
         readable_midstep: bool = False,
         decode_keep: str = KEEP_SETTLED,
+        hash_block_size: int = 1,
     ) -> None:
         self.enabled = enabled
         self.readable_midstep = bool(readable_midstep)
         self.decode_keep = decode_keep
+        # Tokens per prompt-chain block (`BlockManager.hash_block_size`), the
+        # unit of `checkpoint`'s `boundary_blocks`: a store policy hears every
+        # position in tokens (`_note_queued`).
+        self.hash_block_size = hash_block_size
         # The state pool scratch slots are borrowed from, and how many stores
         # one batch's copy descriptor has room for. Set by
         # `attach_midstep_scratch`; a readable coordinator without them
@@ -1296,13 +1301,14 @@ class PagedStateCheckpointCoordinator:
         `take_checkpoint_ops` and READY one batch after that, the same two
         steps `checkpoint`'s boundaries take.
         """
-        policy = self.store.policy if seq is not None else None
+        policy = self.store.policy
         for slot, pos, h in reservations:
-            self._scratch_queued.append((h, slot, seq if policy else None))
+            self._scratch_queued.append(
+                (h, slot, seq if policy is not None else None)
+            )
             if seq is not None:
                 self._stored_by.setdefault(id(seq), []).append(h)
-            if policy is not None:
-                policy.on_queued(seq, h, pos)
+                self._note_queued(seq, h, pos)
 
     def cancel_midstep(self, reservations: list[tuple]) -> None:
         """Hand back scratch slots whose forward never ran."""
@@ -1318,7 +1324,7 @@ class PagedStateCheckpointCoordinator:
                 return
             op = None
             if not self.store.contains_or_pending(h):
-                op = self.store.begin_store(h, slot)
+                op = self._begin_store(seq, h, slot)
             if op is None:
                 # Already stored, or no units for it: the scratch holds
                 # nothing anybody will read, and the forward that wrote it has
@@ -1330,8 +1336,6 @@ class PagedStateCheckpointCoordinator:
             self._scratch_issued.append(slot)
             self.checkpoints_kept += 1
             budget -= 1
-            if seq is not None:
-                self.store.policy.on_store_begun(seq, h)
 
     def resumable_hit(
         self,
@@ -1412,17 +1416,32 @@ class PagedStateCheckpointCoordinator:
         if self.applies(seq) and seq.state_slot >= 0:
             self._supersede(id(seq))
             self._pending[(id(seq), h)] = (seq, h, step, seq.num_forwards)
-            self._note_queued(seq, h, boundary_blocks)
+            self._note_queued(seq, h, boundary_blocks * self.hash_block_size)
 
-    def _note_queued(self, seq: Sequence, h: int, boundary_blocks: int) -> None:
+    def _note_queued(self, seq: Sequence, h: int, pos: int) -> None:
+        """Tell a store policy that a store of `seq`'s boundary `h`, ``pos``
+        tokens in, is queued. Every path that queues a store calls this, as
+        every path that begins one calls `_begin_store`."""
         policy = self.store.policy
         if policy is not None:
-            policy.on_queued(seq, h, boundary_blocks * policy.block_size)
+            policy.on_queued(seq, h, pos)
 
-    def checkpoint_when_scheduled(
-        self, seq: Sequence, h: int, boundary_blocks: int
-    ) -> None:
-        """File a boundary whose forward is in the batch being built.
+    def _begin_store(
+        self, seq: Sequence | None, h: int, src_slot: int
+    ) -> CheckpointStoreOp | None:
+        """`PageUnitCheckpointStore.begin_store` of `seq`'s boundary `h`, a
+        store policy told of it once begun. Every path that begins a store
+        calls this; a scratch store queued without its request (no policy, or
+        `publish_midstep` given none) tells the policy nothing."""
+        op = self.store.begin_store(h, src_slot)
+        policy = self.store.policy
+        if op is not None and policy is not None and seq is not None:
+            policy.on_store_begun(seq, h)
+        return op
+
+    def checkpoint_when_scheduled(self, seq: Sequence, h: int, pos: int) -> None:
+        """File a boundary whose forward is in the batch being built, ``pos``
+        tokens in.
 
         That batch's own drain must not take it: its copy runs before the
         forward that fills the slot. Staged here, it becomes pending once the
@@ -1434,7 +1453,7 @@ class PagedStateCheckpointCoordinator:
         """
         if self.applies(seq) and seq.state_slot >= 0:
             self._staged[(id(seq), h)] = (seq, h, -1, seq.num_forwards + 1)
-            self._note_queued(seq, h, boundary_blocks)
+            self._note_queued(seq, h, pos)
 
     def checkpoint_after_forward(self, seq: Sequence, h: int, pos: int) -> None:
         """File a boundary the batch being built reaches, ``pos`` tokens in, to
@@ -1447,9 +1466,7 @@ class PagedStateCheckpointCoordinator:
         request, the decode pulling its KV while the producer has no other work."""
         if self.applies(seq) and seq.state_slot >= 0:
             self._after_forward[(id(seq), h)] = (seq, h)
-            policy = self.store.policy
-            if policy is not None:
-                policy.on_queued(seq, h, pos)
+            self._note_queued(seq, h, pos)
 
     def take_post_forward_ops(self) -> tuple[CheckpointStoreOp, ...]:
         """The batch being built's post-forward stores; units reserved now,
@@ -1462,12 +1479,10 @@ class PagedStateCheckpointCoordinator:
             if self.store.contains_or_pending(h):
                 self._stored_by.setdefault(id(seq), []).append(h)
                 continue
-            op = self.store.begin_store(h, seq.state_slot)
+            op = self._begin_store(seq, h, seq.state_slot)
             if op is None:
                 self.checkpoints_dropped += 1
                 continue
-            if self.store.policy is not None:
-                self.store.policy.on_store_begun(seq, h)
             ops.append(op)
             self.checkpoints_kept += 1
             self._stored_by.setdefault(id(seq), []).append(h)
@@ -1561,12 +1576,10 @@ class PagedStateCheckpointCoordinator:
             if build and not self._scratch.has_free():
                 self.checkpoints_dropped += 1
                 continue
-            op = self.store.begin_store(h, src_slot)
+            op = self._begin_store(seq, h, src_slot)
             if op is None:
                 self.checkpoints_dropped += 1
                 continue
-            if self.store.policy is not None:
-                self.store.policy.on_store_begun(seq, h)
             if build:
                 scratch = self._scratch.pop()
                 self._scratch_issued.append(scratch)
