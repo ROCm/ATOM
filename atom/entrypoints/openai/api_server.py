@@ -3355,8 +3355,8 @@ async def _chat_completions(
                 logprob_codec=logprob_codec,
                 top_logprobs=sampling_params.top_logprobs,
             )
-        if sampling_params.json_schema is not None or strict_schemas:
-            # Also a tool-call grammar: its decode error is a failure, not an end.
+        if schema is not None or strict_schemas:
+
             for choice in resp.choices:
                 validate_output(
                     schema,

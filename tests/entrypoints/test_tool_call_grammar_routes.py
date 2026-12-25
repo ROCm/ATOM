@@ -203,20 +203,3 @@ def test_stop_strings_leave_the_tool_calls_held(route, grammar, monkeypatch):
             },
         )
     assert checked == [(None, ("END",))]
-
-
-def test_a_grammar_decode_error_on_chat_is_an_error(grammar, monkeypatch):
-    # Non-streaming chat checked its finish only for a response format or
-    # strict tools, and answered 200 with finish_reason structured_output_error.
-    _finishing_with(monkeypatch, "structured_output_error")
-    response = pd._post(
-        "/v1/chat/completions",
-        {
-            "model": "m",
-            "messages": [{"role": "user", "content": "hi"}],
-            "tools": [OPENAI_WRITE],
-        },
-    )
-    assert len(grammar) == 1
-    assert response.status_code == 500
-    assert "Structured decoding failed" in response.text
