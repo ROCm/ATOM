@@ -5,8 +5,8 @@
 """The registered :class:`ModelSpec` entries.
 
 Separate from ``model_registry`` so the registry carries no bridge imports.
-Registration order is resolution order, most specific first: DSv4, DeepSeek-V3,
-any other config with routed experts, dense catch-all.
+Registration order is resolution order, most specific first: DeepSeek-V4.1,
+DSv4, DeepSeek-V3, any other config with routed experts, dense catch-all.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ import itertools
 from collections.abc import Mapping
 from typing import Any
 
-from atomrl.engine.training.bridges import dsv3, dsv4, gpt
+from atomrl.engine.training.bridges import dsv3, dsv4, dsv41, gpt
 from atomrl.engine.training.model_registry import (
     MODEL_REGISTRY,
     ModelCaps,
@@ -30,14 +30,21 @@ def _effective_num_experts(hf: Mapping[str, Any], ec: Mapping[str, Any]) -> int:
     return int(ec.get("num_experts") or hf_num_experts(hf) or 0)
 
 
-def _export_dsv4(engine, **_):
+def _export_dsv4(engine, expert_tp_slice: tuple[int, int] | None = None, **_):
     """Gathers like Qwen3-MoE but renames to the DSv4 *checkpoint* names, which
-    the rollout feeds straight to vLLM's ``load_weights``."""
+    the rollout feeds straight to vLLM's ``load_weights``.
+
+    With ``expert_tp_slice`` every routed expert comes out as that rollout TP
+    rank's slice, its name marked by ``dsv4.mark_tp_sliced_experts`` (an unmarked
+    name is a whole tensor -- the PP group may have declined the slice)."""
     named = itertools.chain(
-        engine._full_megatron_named_params_moe(),
+        engine._full_megatron_named_params_moe(expert_tp_slice=expert_tp_slice),
         engine._router_bias_buffers(),
     )
-    return dsv4.megatron_to_dsv4_native(named)
+    native = dsv4.megatron_to_dsv4_native(named)
+    if expert_tp_slice is None:
+        return native
+    return dsv4.mark_tp_sliced_experts(native, lambda: engine._applied_expert_tp_slice)
 
 
 def _export_dsv3(engine, **_):
@@ -76,6 +83,38 @@ def _dense_dims(hf: Mapping[str, Any]) -> gpt.GPTDims:
         ffn=hf["intermediate_size"],
         vocab=hf["vocab_size"],
     )
+
+
+# --- DeepSeek-V4.1 -----------------------------------------------------------
+# First: "deepseek_v41" also matches DSv4's detection. Not a GPTModel -- the
+# release-checked PyTorch backbone with Megatron's MoE, loaded straight from the
+# released FP8 / FP4 checkpoint -- so it builds its own model, and like DSv4 it
+# reads a tensor as one sequence. Its wrapper batches a packed microbatch's
+# sequences by padding them (``DSV41MegatronModel.forward``).
+DSV41 = MODEL_REGISTRY.register(
+    ModelSpec(
+        name="deepseek_v41",
+        detect=lambda hf, ec: dsv41.is_dsv41(hf),
+        caps=ModelCaps(
+            supports_hf_bridge=False,
+            supports_dynamic_batch=True,
+            builds_own_config=True,
+            # The EP microbatch lockstep lives on the pipeline path.
+            requires_pipeline_forward=True,
+            packed_stream_is_single_sequence=True,
+            # A layer's MoE runs three times in an update with part recompute.
+            replays_routes_in_forward=True,
+            pads_packed_sequences=True,
+        ),
+        language_config=dsv41.language_config,
+        build_config=dsv41.build_dsv41_config,
+        build_model=dsv41.build_dsv41_model,
+        output_head=dsv41.output_head,
+        export_weights=dsv41.export_dsv41,
+        export_local_weights=dsv41.export_local_dsv41,
+        export_peer_weight_rounds=dsv41.export_peer_rounds_dsv41,
+    )
+)
 
 
 # --- DeepSeek-V4 -------------------------------------------------------------

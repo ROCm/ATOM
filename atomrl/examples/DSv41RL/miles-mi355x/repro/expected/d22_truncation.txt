@@ -1,0 +1,5 @@
+R3 acc mean 0.6191 first5 0.4859 last5 0.7641; clip mean 0.4596 first5 0.5984 last5 0.3297; len mean 1500; pearson(acc,1-clip) 0.884
+R1 acc mean 0.6928 first5 0.5375 last5 0.8406; clip mean 0.3492 first5 0.5500 last5 0.1719; len mean 1313; acc_unclipped mean 0.9669 last5 0.9882; pearson(acc,1-clip) 0.913
+   R1-R3: mean d_acc +0.0737, mean d_(1-clip) +0.1103, pearson(d_acc, d_(1-clip)) 0.588, slope 0.393, intercept at d_(1-clip)=0 +0.0303
+R2 acc mean 0.6771 first5 0.5328 last5 0.8125; clip mean 0.3767 first5 0.5578 last5 0.1906; len mean 1352; acc_unclipped mean 0.9711 last5 0.9764; pearson(acc,1-clip) 0.886
+   R2-R3: mean d_acc +0.0580, mean d_(1-clip) +0.0829, pearson(d_acc, d_(1-clip)) 0.480, slope 0.359, intercept at d_(1-clip)=0 +0.0282

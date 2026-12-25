@@ -555,6 +555,18 @@ class ParallelLMHead(VocabParallelEmbedding):
     def local_logits(self, x: torch.Tensor, out: torch.Tensor | None = None):
         """``x``'s logits over this rank's vocab shard [N, vocab/tp] (into
         ``out`` where given)."""
+        import os
+
+        if os.environ.get("KL_EXACT") == "1":
+            from kl_fixed_bf import fixed
+
+            if self.bias is not None:
+                raise ValueError("Unexpected output bias")
+            result = fixed(x.contiguous(), self.weight, torch.bfloat16)
+            if out is not None:
+                out.copy_(result)
+                return out
+            return result
         return tgemm.mm(x, self.weight, self.bias, out=out)
 
     def argmax_of_logits(

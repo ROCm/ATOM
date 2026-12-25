@@ -30,6 +30,7 @@ def _dispatch(kind, kernel, gfx="gfx1250", **overrides):
         "pa_sparse_prefill_opus": kernel,
         "pa_decode_sparse": kernel,
         "_sparse_attn_v4_paged_2src_triton": kernel,
+        "_fixed_csa": lambda q: 0,
     }
     namespace.update(overrides)
     exec(  # noqa: S102 -- execute the checked-in dispatcher, without GPU imports

@@ -1,0 +1,83 @@
+{
+  "older_configs": {
+    "q4g10": {
+      "log": "f-2n-q4g10.log",
+      "sha256": "b0efda8e397bd3f7cb4a76117f60f1201117612c3b1b9f865113e5515c5b4420",
+      "steps": 10,
+      "wall_2_7_s": 217.66666666666666,
+      "median_2_6": {
+        "timing_s/update_actor": 86.6997,
+        "streamed_adam/io_wait_s": 36.0002,
+        "timing_s/gen": 40.0363,
+        "perf/total_num_tokens": 221639.0
+      }
+    },
+    "x2": {
+      "log": "f-2n-x2.log",
+      "sha256": "d31f096dca2f2ccc9ebb1f1d912b2e2b426e7c541e7d0ea8dc95297b7d47582d",
+      "steps": 7,
+      "wall_2_7_s": 237.66666666666666,
+      "median_2_6": {
+        "timing_s/update_actor": 134.438,
+        "streamed_adam/io_wait_s": 83.3743,
+        "timing_s/gen": 39.65,
+        "perf/total_num_tokens": 222091.0
+      }
+    },
+    "x3": {
+      "log": "f-2n-x3.log",
+      "sha256": "2074afbe1c052ee0ded79ccf8b2f490b1543ce530f71e9704e5d0b8fb5dacc3e",
+      "steps": 7,
+      "wall_2_7_s": 314.5,
+      "median_2_6": {
+        "timing_s/update_actor": 87.1895,
+        "streamed_adam/io_wait_s": 35.9648,
+        "timing_s/gen": 160.33,
+        "perf/total_num_tokens": 222038.0
+      }
+    },
+    "fs2": {
+      "log": "f-2n-fs2.log",
+      "sha256": "535fe47c0a0b5e04959625cc76bdf45678d940d28f391d314a1f582a67c9518d",
+      "steps": 7,
+      "wall_2_7_s": 420.0,
+      "median_2_6": {
+        "timing_s/update_actor": 163.16,
+        "streamed_adam/io_wait_s": 82.7461,
+        "timing_s/gen": 158.675,
+        "perf/total_num_tokens": 218009.0
+      }
+    }
+  },
+  "launcher_s": 13394.9,
+  "step_residual": 1.5103608464799965,
+  "observed_not_timed": 20.362999999999374,
+  "post_eval_step41_gen_s": 60.034,
+  "sensitivity": {
+    "median": {
+      "s": 140.613
+    },
+    "mean": {
+      "s": 142.54074025974026
+    },
+    "callback": {
+      "s": 142.80519480519482
+    },
+    "all_no_eval": {
+      "s": 147.68721957001588
+    },
+    "all_timed": {
+      "s": 152.5766875
+    },
+    "launcher": {
+      "s": 167.43625
+    }
+  },
+  "control_ranges": {
+    "time_s": [
+      132.09,
+      213.617
+    ],
+    "mean_of_counters": 83.59363116883117
+  }
+}

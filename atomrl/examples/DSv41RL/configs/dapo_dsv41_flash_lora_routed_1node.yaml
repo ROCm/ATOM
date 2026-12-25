@@ -1,0 +1,232 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+# DeepSeek-V4.1-Flash LoRA DAPO on ONE node (8 x MI355X) with verl #8403's algorithm and
+# workload, the routed experts adapted as well (verl adapts them too):
+#   128 prompts x 8, one optimizer step a step; prompts and responses up to 2048, thinking
+#   template; sampling at temperature 1.0, top_p 1.0; clip 0.2 / 0.28, clip_ratio_c 10,
+#   token-mean, advantages not divided by the group std, no KL, no entropy; Adam lr 3e-5
+#   constant, betas 0.9 / 0.95, no weight decay, no warmup, grad clip 1.0; DAPO reward with
+#   max_resp_len 8192 and a 4096 overlong buffer (no penalty within 2K); old-policy log-probs
+#   recomputed each step, no rollout importance sampling; LoRA rank 32 / alpha 32 on layers
+#   20-39: attention, shared expert and the 384 routed experts.
+# Layout: PP1 x EP8 training, every layer recomputed, rows packed to 10240 tokens a pass
+# (20480 for the log-prob pass); two TP4 ATOM replicas with expert parallelism, colocated,
+# the adapters sent unmerged (native LoRA).
+# Measured: 210.6 s a step, the mean of steps 2-6 over three 7-step runs (210.4-210.9);
+# validation accuracy 51.2% -> 67.5% in 25 steps (README.md).
+
+cluster:
+  num_nodes: 1
+  gpus_per_node: 8
+
+controller:
+  ray:
+    enabled: true
+    fuse_actor_ref: false
+    actor:
+      num_workers: 8
+      dispatch_mode: dp_compute_proto
+      process_on_nodes: [8]
+
+policy:
+  model_name: "${oc.env:DATA_ROOT}/models/DeepSeek-V4.1-Flash"
+  training_backend: megatron_native
+  generation_backend: atom
+  max_total_sequence_length: 4096
+  max_response_length: 2048
+  train_global_batch_size: 1024         # 128 prompts x 8 generations
+  gen_batch_size: 128
+  train_micro_batch_size: 1
+  max_token_len_per_gpu: 4096
+  learning_rate: 3.0e-5
+  lr_warmup_steps: 0
+  weight_decay: 0.0
+  max_grad_norm: 1.0
+  lr_decay_style: constant
+  training:
+    optimizer_dtype: bf16
+    megatron_cfg:
+      release_grads_between_updates: true  # the colocated rollout wakes into them
+      use_distributed_optimizer: true
+      tensor_model_parallel_size: 1
+      pipeline_model_parallel_size: 1
+      context_parallel_size: 1
+      expert_model_parallel_size: 8
+      deterministic_mode: true
+      recompute_granularity: full
+      # Each layer recomputed whole, not its parts again inside the full recompute.
+      dsv41_recompute_parts: false
+      moe_grouped_gemm: true
+      moe_token_dispatcher_type: alltoall
+      moe_permute_fusion: true
+      moe_aux_loss_coeff: 0.0
+      log_probs_chunk_size: 1024
+      # Rows packed up to max_tokens_per_gpu a training pass and log_prob_max_tokens_per_gpu
+      # a log-prob pass; the allocator cache emptied between passes.
+      enable_dynamic_batch: true
+      max_tokens_per_gpu: 10240
+      log_prob_max_tokens_per_gpu: 20480
+      empty_cache_between_passes: true
+      # Kernels: sparse attention, the hyper-connection (mHC) mix, BF16 GEMMs for the
+      # attention projections; the log-prob pass takes the same attention and mHC paths.
+      dsv41_sparse_attention_kernel: true
+      dsv41_mhc_kernel: true
+      dsv41_bf16_gemm: true
+      dsv41_logprob_attention: reference
+      dsv41_logprob_mhc: reference
+      dsv41_quant_points:
+        window_kv_fp8: false
+        compressed_kv_fp4: false
+        indexer_fp4: false
+        attn_out_fp8: true
+        linear_act_fp8: false
+      # LoRA with the base frozen (models.deepseek_v41.lora). ffn.experts adapts the routed
+      # experts: one A and B per layer shared by the experts, plus each expert's own.
+      # merge: false sends the adapters alone, which ATOM's native LoRA serves.
+      dsv41_lora:
+        rank: 32
+        alpha: 32
+        layers: [20, 40]
+        merge: false
+        targets:
+          - attn.wq_a
+          - attn.wkv
+          - attn.wq_b
+          - attn.wo_a
+          - attn.wo_b
+          - ffn.shared_experts.w1
+          - ffn.shared_experts.w3
+          - ffn.shared_experts.w2
+          - ffn.experts
+    fsdp_cfg:
+      param_offload: false
+      optimizer_offload: false
+  generation:
+    chat_template_kwargs:
+      thinking_mode: thinking
+    atom_cfg:
+      transport: ray_http
+      tensor_parallel_size: 4
+      kv_cache_dtype: bf16
+      # 0.85 leaves too little KV cache for 512 sequences once the routed adapters are loaded.
+      gpu_memory_utilization: 0.86
+      sleep_keeps_weights: true
+      enable_prefix_caching: false
+      online_quant_config: {}
+      engine_kwargs:
+        index_cache_dtype: fp8
+        # The KV pool stays through a sleep (~5 GB a GPU), as in the full-parameter config.
+        sleep_keeps_kv_cache: true
+        kv_cache_block_size: 16
+        enable_expert_parallel: true
+        compilation_config:
+          level: 0
+          cudagraph_capture_sizes: [1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64, 96, 128, 192, 256, 384, 512]
+        lora_config:
+          rank: 32
+          alpha: 32
+          layers: [20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39]
+          targets:
+            - attn.wq_a
+            - attn.wkv
+            - attn.wq_b
+            - attn.wo_a
+            - attn.wo_b
+            - ffn.shared_experts.w1
+            - ffn.shared_experts.w3
+            - ffn.shared_experts.w2
+            - ffn.experts
+    vllm_cfg:
+      transport: ray_http
+      ray_http_start_server: false
+      gpu_memory_utilization: 0.70
+      max_model_len: 4096
+      dtype: bfloat16
+      enforce_eager: false
+      enable_chunked_prefill: true
+      max_num_batched_tokens: 8192
+      max_num_seqs: 512
+      quantization: ""
+      calculate_log_probs: true
+      enable_sleep_mode: true
+      update_weights_bucket_megabytes: 512
+      temperature: 1.0
+      top_p: 1.0
+      top_k: -1
+
+moe:
+  r3:
+    rollout_replay: false
+
+algorithm:
+  name: dapo
+  adv_estimator: grpo
+  use_kl_in_reward: false
+  loss_agg_mode: token-mean
+  # true: rows whose advantage is zero everywhere are neither trained nor given old-policy
+  # log-probs (dapo_dsv41_flash_lora_routed_zeroadv_1node.yaml).
+  skip_zero_advantage: false
+  dapo:
+    num_generations: 8
+    kl_coeff: 0.0
+    clip_ratio_low: 0.2
+    clip_ratio_high: 0.28
+    clip_ratio_c: 10.0
+    dynamic_sampling: false
+    norm_adv_by_std: false
+    token_level_pg: true
+    overlong_reward_shaping: true
+    max_resp_len: 8192
+    filter_groups:
+      enable: false
+      metric: acc
+      max_num_gen_batches: 10
+    overlong_buffer:
+      enable: true
+      len: 4096
+      penalty_factor: 1.0
+      log: false
+
+quantization:
+  rollout:
+    precision: bf16
+  training:
+    fp8: null
+  rollout_correction:
+    rollout_is: null
+    rollout_is_threshold: 2.0
+    rollout_is_batch_normalize: false
+
+reward:
+  # DAPO-Math-17k, each problem once, less the 256 kept for validation (prepare_data.py)
+  dataset: "${oc.env:DATA_ROOT}/data/dsv41rl/dapo17k_train.parquet"
+  shuffle: true
+  shuffle_seed: 10086
+
+# 128 of the validation problems x 8 samples, verl #8403's evaluation; the full run of the
+# example evaluates before step 1 and after step 25.
+val_dataset: "${oc.env:DATA_ROOT}/data/dsv41rl/dapo17k_heldout128.parquet"
+val_steps: 0
+val_before_train: false
+val_batch_size: 0
+eval:
+  enabled: false
+  num_samples: 0
+  num_generations: 8
+  temperature: 1.0
+  top_p: 1.0
+
+checkpointing:
+  checkpoint_dir: ""
+  save_steps: 1000
+  save_total_limit: 0
+  resume: false
+
+logger:
+  wandb_enabled: false
+  log_interval: 1
+
+num_training_steps: 7
+seed: 10086

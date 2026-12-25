@@ -1028,6 +1028,9 @@ class ScheduledBatchOutput:
     Attributes:
         token_ids: Mapping of request ID -> accepted token IDs.
         draft_token_ids: Speculative draft tokens (one row per request).
+        routed_experts: ``[(req_id, start, rows)]``, the experts each MoE layer
+            chose at the positions from ``start`` of the forwards behind this
+            output (``Config.enable_return_routed_experts``), else None.
         num_rejected: Per-request count of rejected speculative tokens.
         num_bonus: Per-request count of bonus accepted tokens.
         is_deferred_out: Whether output was deferred from a previous step.
@@ -1065,6 +1068,7 @@ class ScheduledBatchOutput:
         # (main-process) scheduler so the NEXT step can size each request's
         # verification to ell_r+1. None when DSpark scheduling is off.
         self.dspark_ell = dspark_ell
+        self.routed_experts = None
         # O(1) lookup: req_id -> index (lazy-built on first access)
         self._req_id_to_idx: dict[int, int] | None = None
 
@@ -6599,6 +6603,14 @@ class Scheduler:
         draft_token_ids = fwd_output.draft_token_ids
         is_deferred_out = fwd_output.is_deferred_out
         token_logprobs = fwd_output.logprobs
+        # Before the tokens: a request they finish has its last rows already.
+        routed_experts = getattr(fwd_output, "routed_experts", None)
+        if routed_experts:
+            by_id = running_by_id or {seq.id: seq for seq in self.running}
+            for req_id, start, rows in routed_experts:
+                seq = by_id.get(req_id)
+                if seq is not None:
+                    seq.routed_experts_chunks.append((start, rows))
         # update token_ids with the actual sampled token ids
 
         finished_seqs = []

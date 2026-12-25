@@ -1,0 +1,4 @@
+first5->last5  m355 0.486->0.764  r1 0.538->0.841 r2 0.533->0.812
+81-step mean  r3 0.619 r1 0.693 r2 0.677
+steps 76-80 mean (chart labels)  m355 0.764 atomrl 0.827
+wrote miles-convergence.svg

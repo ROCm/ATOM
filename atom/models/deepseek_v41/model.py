@@ -143,6 +143,14 @@ class Block(nn.Module):
             and self.ffn.takes_mxfp8_input()
         )
 
+    def after_weight_update(self):
+        """A weight sync rewrote `hc_*_fn`: re-pack them, in place, into the
+        buffers the forwards and their captured graphs read."""
+        for sublayer in ("attn", "ffn"):
+            packed = getattr(self, f"hc_{sublayer}_fn_packed")
+            if packed is not None:
+                packed.copy_(pack_mhc_fn(getattr(self, f"hc_{sublayer}_fn")))
+
     def attention_forward(self, normed, cache, step, rope):
         """Keep BF16 for auxiliary readers and reuse the optional QKV quant."""
         if isinstance(normed, tuple):

@@ -1460,11 +1460,14 @@ def test_the_capture_block_tells_a_failure_before_graph_capture_is_left():
         n
         for n in ast.walk(fn)
         if isinstance(n, ast.With)
-        and any(ast.unparse(item.context_expr) == "graph_capture()" for item in n.items)
+        and any(
+            ast.unparse(item.context_expr) == "self._graph_capture()"
+            for item in n.items
+        )
     )
     assert [ast.unparse(item.context_expr) for item in block.items] == [
         "pause_gc()",
-        "graph_capture()",
+        "self._graph_capture()",
         "self._recapture.voter.failure_told()",
         "self.capture_profiler",
     ]

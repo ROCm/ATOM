@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""What a weight sync wrote, the same on the direct, SHM and IPC paths.
+"""What a weight sync wrote, the same on the direct, SHM and both IPC paths.
 
 The engine fences serving from a sync's first update to its FINISH. Once a
 sync has failed or been abandoned the weights are not whole, and the engine
@@ -28,7 +28,7 @@ from atom.rollout.weight_updater import WeightUpdaterMixin
 HIDDEN = 4
 EXPERTS = 2
 INTERMEDIATE = 2
-PATHS = ["direct", "shm", "ipc"]
+PATHS = ["direct", "shm", "ipc", "ipc_tensors"]
 
 
 class _Runner(WeightUpdaterMixin):
@@ -208,6 +208,22 @@ def _shm_segment(flat):
         shm.unlink()
 
 
+@contextlib.contextmanager
+def _own_gpu_tensors(tensors):
+    """The runner's GPU is ``"this gpu"``, and a handle opens to the tensor of
+    *tensors* it names."""
+    from atom.rollout import weight_sync
+
+    with (
+        mock.patch.object(weight_sync, "device_key", lambda device: "this gpu"),
+        mock.patch.object(
+            weight_sync, "rebuild_ipc_handle", lambda h, device_id=None: tensors[h]
+        ),
+        mock.patch.object(torch.cuda, "ipc_collect", lambda: None),
+    ):
+        yield
+
+
 def _sync(runner, path, buckets, *, require_full=False):
     """One sync of *buckets*, each a checkpoint dict; the direct path sends
     each bucket as its own update, so as a sync of its own."""
@@ -215,6 +231,13 @@ def _sync(runner, path, buckets, *, require_full=False):
         last = i == len(buckets) - 1
         if path == "direct":
             runner.update_weights(list(bucket.items()), require_full=require_full)
+            continue
+        if path == "ipc_tensors":
+            # A handle stands for the sender's tensor it names. Another GPU's
+            # would fail to open: only the runner's own are.
+            handles = {"this gpu": [(n, n) for n in bucket], "other gpu": [("x", "x")]}
+            with _own_gpu_tensors(bucket):
+                runner.update_weights_from_ipc_tensors(handles, last, require_full)
             continue
         flat, meta = _staged(bucket)
         if path == "shm":
@@ -236,6 +259,60 @@ def test_a_full_sync_completes_where_the_weights_are_not_whole(path):
     runner = _Runner(_dense_model())
     _sync(runner, path, [_dense_checkpoint()], require_full=True)
     assert runner.model.attn.qkv_proj.weight.eq(1.0).all()
+    assert runner._sync is None
+
+
+@pytest.mark.parametrize("path", PATHS)
+def test_a_name_the_load_renames_reaches_its_parameter(path):
+    """DeepSeek-V4.1's router bias ships as `.gate.bias` and loads as
+    `.gate.e_score_correction_bias`; a sync sent the checkpoint's name."""
+    from atom.model_loader.weight_names import WeightsMapper
+
+    model = _dense_model()
+    model.mlp = nn.Module()
+    model.mlp.gate = nn.Module()
+    model.mlp.gate.e_score_correction_bias = _param(4)
+    model.weights_mapper = WeightsMapper(
+        orig_to_new_suffix={".gate.bias": ".gate.e_score_correction_bias"}
+    )
+    runner = _Runner(model)
+    ckpt = {
+        **_dense_checkpoint(),
+        "mlp.gate.bias": torch.full((4,), 3.0, dtype=torch.bfloat16),
+    }
+    _sync(runner, path, [ckpt], require_full=True)
+    assert model.mlp.gate.e_score_correction_bias.eq(3.0).all()
+
+
+def _one_shard_merged_model():
+    """A fused [wkv; wgate] that holds the first shard alone, as a ratio-1
+    DeepSeek-V4.1 compressor does; the mapping names both."""
+
+    def loader(param, loaded, shard_id):
+        param.data.copy_(loaded)
+
+    compressor = nn.Module()
+    compressor.wkv_gate = nn.Module()
+    compressor.wkv_gate.weight = _param(4, HIDDEN)
+    compressor.wkv_gate.weight_loader = loader
+    compressor.wkv_gate.output_sizes = [4]
+    model = nn.Module()
+    model.compressor = compressor
+    model.packed_modules_mapping = {
+        "compressor.wkv": ("compressor.wkv_gate", 0),
+        "compressor.wgate": ("compressor.wkv_gate", 1),
+    }
+    return model
+
+
+@pytest.mark.parametrize("path", PATHS)
+def test_a_merged_parameter_is_whole_with_the_shards_it_holds(path):
+    """A full sync after a weight-discarding sleep failed on every ratio-1
+    compressor, waiting for a gate no checkpoint has."""
+    runner = _Runner(_one_shard_merged_model())
+    ckpt = {"compressor.wkv.weight": torch.full((4, HIDDEN), 2.0, dtype=torch.bfloat16)}
+    _sync(runner, path, [ckpt], require_full=True)
+    assert runner.model.compressor.wkv_gate.weight.eq(2.0).all()
     assert runner._sync is None
 
 
@@ -633,6 +710,19 @@ def test_a_prequantised_scale_is_refused_before_its_batch_writes(path):
     assert runner.model.attn.o_proj.weight.eq(0).all()
 
 
+@pytest.mark.parametrize("path", PATHS)
+def test_an_fp8_tensor_for_a_bf16_parameter_is_refused_before_it_writes(path):
+    """A checkpoint's FP8 dense weight, sent to the BF16 one
+    ATOM_NATIVE_GROUP32_BF16 loads: cast as it stood, it lost its scale."""
+    runner = _Runner(_dense_model())
+    incoming = {
+        "attn.o_proj.weight": torch.full((HIDDEN, 4), 2.0).to(torch.float8_e4m3fn),
+    }
+    with pytest.raises(WeightReloadRefused, match="without its scale"):
+        _sync(runner, path, [incoming])
+    assert runner.model.attn.o_proj.weight.eq(0).all()
+
+
 def _padded_gate_model():
     """Qwen3-Next's router: the routed experts' rows and the shared expert's
     gate in one parameter, padded past both, with a loader that needs the
@@ -728,6 +818,7 @@ def test_a_shared_expert_fused_into_the_routed_buffer_is_written_there():
         ("no segment", "atom-no-such-segment"),
         ("corrupt bucket", "out of bounds"),
         ("ipc handle", "handle is gone"),
+        ("ipc tensor handle", "handle is gone"),
     ],
 )
 def test_a_bucket_that_cannot_be_read_fences_no_engine(monkeypatch, unreadable, reason):
@@ -746,6 +837,15 @@ def test_a_bucket_that_cannot_be_read_fences_no_engine(monkeypatch, unreadable, 
 
         monkeypatch.setattr(weight_sync, "rebuild_ipc_handle", gone)
         reply = send("update_weights_ipc", ipc_handle=None, **args)
+    elif unreadable == "ipc tensor handle":
+
+        def gone(*_, **__):
+            raise RuntimeError("the sender's handle is gone")
+
+        monkeypatch.setattr(weight_sync, "device_key", lambda device: "gpu")
+        monkeypatch.setattr(weight_sync, "rebuild_ipc_handle", gone)
+        handles = {"gpu": [(name, name) for name in meta]}
+        reply = send("update_weights_ipc_tensors", handles=handles, **args)
     elif unreadable == "no segment":
         reply = send("update_weights_shm", shm_name="atom-no-such-segment", **args)
     else:
@@ -774,7 +874,13 @@ def test_the_writes_land_before_the_sync_completes(monkeypatch):
     monkeypatch.setattr(
         runner,
         "_apply_named_tensors",
-        lambda *_: {"updated": 0, "skipped": 0, "ignored_scales": 0, "unwritten": []},
+        lambda *_: {
+            "updated": 0,
+            "skipped": 0,
+            "ignored_scales": 0,
+            "elsewhere": 0,
+            "unwritten": [],
+        },
     )
 
     runner.update_weights([], clear_kv_cache=False)
@@ -836,11 +942,12 @@ def test_fp8_wo_a_still_refuses_weight_reload():
 
 
 def _expert_parallel_moe():
-    """Refused at its first expert tensor, after the dense ones ahead of it
-    were written."""
+    """Expert-parallel with a fused shared expert, whose slot a sync would
+    address by its global id."""
     model = _dense_model()
     model.experts = nn.Module()
     model.experts.expert_map = torch.tensor([0, -1], dtype=torch.int32)
+    model.experts.num_fused_shared_experts = 1
     return model
 
 
@@ -857,7 +964,7 @@ _unreloadable = pytest.mark.parametrize(
         (_mla_model, _MLA_CONFIG, "MLA"),
         (_dense_model, _config(prefill_context_parallel_size=2), "prefill"),
         (_int8_model, None, "format a full-precision write cannot produce"),
-        (_expert_parallel_moe, None, "expert-parallel"),
+        (_expert_parallel_moe, None, "expert-parallel with a fused shared"),
         (_redundant_expert_moe, None, "redundant expert"),
     ],
     ids=["mla", "pcp", "int8", "ep", "redundant-experts"],

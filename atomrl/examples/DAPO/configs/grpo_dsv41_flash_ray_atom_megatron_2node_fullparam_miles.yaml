@@ -1,0 +1,173 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+# DeepSeek-V4.1-Flash full-parameter GRPO on two nodes (16 MI355X), the training side of the
+# comparison with Miles' DSv4.1 recipe (full parameters).
+#
+#   * Training: Megatron-Native PP2 x EP8 (TP1: the non-expert weights replicate over DP),
+#     full recompute; every parameter trains but the indexers and the router's gate (Miles:
+#     --moe-router-freeze-gate --freeze-e-score-correction-bias); BF16 parameters, fp32 gradients,
+#     fp32 master and BF16 moments of the routed experts streamed from node-local NVMe each step
+#     (~272 GB a rank), the trainer's parameters parked in host memory during the rollout.
+#   * Algorithm as Miles: GRPO (group mean / std), clip 0.2 / 0.28, no KL, no entropy, loss averaged
+#     over each response's tokens then over responses, one optimizer step a rollout of 16 prompts x 8,
+#     Adam 0.9 / 0.98, wd 0.1, lr 1e-6 constant without warmup, clip 1.0; thinking template,
+#     temperature 0.8, 2K responses, no overlong penalty, no rollout correction.
+#   * Rollout: four TP4 ATOM replicas, colocated. Until ATOM serves BF16 experts and takes a full
+#     sync, the sync leaves the experts out (`dsv41_sync_routed_experts: false`) and ATOM serves the
+#     release's FP4 experts: the training side's time and memory are what this measures then.
+#     ATOM's sleep moves its weights to host memory and keeps the KV pool on the device, so its
+#     budget is kept small: the trainer peaks at ~230 GiB a card.
+#
+# Kept as the record of the runs that used it. It does not run on this tree: ATOM refuses a sync, and a sleep
+# that releases the weights, where it serves FP4 experts, and refuses to release V4.1's KV pools since #4593.
+# Run `../../DSv41RL/configs/grpo_dsv41_flash_fullparam_2node.yaml`.
+
+cluster:
+  num_nodes: 2
+  gpus_per_node: 8
+
+controller:
+  ray:
+    enabled: true
+    fuse_actor_ref: false
+    actor:
+      num_workers: 16
+      dispatch_mode: dp_compute_proto
+      process_on_nodes: [8, 8]
+
+policy:
+  model_name: "${oc.env:DATA_ROOT}/models/DeepSeek-V4.1-Flash"
+  training_backend: megatron_native
+  generation_backend: atom
+  max_total_sequence_length: 3072
+  max_response_length: 2048
+  train_global_batch_size: 128          # 16 prompts x 8 generations, one optimizer step
+  gen_batch_size: 16
+  train_micro_batch_size: 1
+  max_token_len_per_gpu: 3072
+  learning_rate: 1.0e-6
+  lr_warmup_steps: 0
+  weight_decay: 0.1
+  max_grad_norm: 1.0
+  adam_beta1: 0.9
+  adam_beta2: 0.98
+  lr_decay_style: constant
+  training:
+    optimizer_dtype: bf16
+    megatron_cfg:
+      release_grads_between_updates: true  # the colocated rollout wakes into them
+      use_distributed_optimizer: true
+      tensor_model_parallel_size: 1
+      pipeline_model_parallel_size: 2
+      context_parallel_size: 1
+      expert_model_parallel_size: 8
+      deterministic_mode: true
+      recompute_granularity: full
+      moe_grouped_gemm: true
+      moe_token_dispatcher_type: alltoall
+      moe_aux_loss_coeff: 0.0
+      log_probs_chunk_size: 1024
+      enable_dynamic_batch: false
+      dsv41_train_routed_experts: true
+      dsv41_sync_routed_experts: false
+      moe_router_freeze_gate: true
+      offload_params_during_rollout: true
+      expert_optimizer_stream:
+        dir: optstate  # local NVMe
+        master: disk
+        moments: disk
+        moment_dtype: bf16
+        check: true
+      dsv41_quant_points:
+        window_kv_fp8: false
+        compressed_kv_fp4: false
+        indexer_fp4: false
+        attn_out_fp8: true
+        linear_act_fp8: false
+    fsdp_cfg:
+      param_offload: false
+      optimizer_offload: false
+  generation:
+    chat_template_kwargs:
+      thinking_mode: thinking
+    atom_cfg:
+      transport: ray_http
+      tensor_parallel_size: 4
+      kv_cache_dtype: bf16
+      gpu_memory_utilization: 0.40
+      sleep_keeps_weights: true
+      enable_prefix_caching: false
+      online_quant_config: {}
+      engine_kwargs:
+        index_cache_dtype: fp8
+        kv_cache_block_size: 16
+        compilation_config:
+          level: 0
+    vllm_cfg:
+      transport: ray_http
+      ray_http_start_server: false
+      gpu_memory_utilization: 0.40
+      max_model_len: 3072
+      dtype: bfloat16
+      enforce_eager: true
+      enable_chunked_prefill: true
+      max_num_batched_tokens: 8192
+      max_num_seqs: 32
+      quantization: ""
+      calculate_log_probs: true
+      enable_sleep_mode: true
+      update_weights_bucket_megabytes: 512
+      temperature: 0.8
+      top_p: 1.0
+      top_k: -1
+
+moe:
+  r3:
+    rollout_replay: false
+
+algorithm:
+  name: grpo
+  adv_estimator: grpo
+  use_kl_in_reward: false
+  loss_agg_mode: seq-mean-token-mean
+  clip_ratio_high: 0.28
+  grpo:
+    num_generations: 8
+    kl_coeff: 0.0
+    clip_ratio: 0.2
+
+quantization:
+  rollout:
+    precision: bf16
+  training:
+    fp8: null
+  rollout_correction:
+    rollout_is: ""
+
+reward:
+  dataset: "${oc.env:DATA_ROOT}/data_cached/dsv41/dapo-math-17k.filtered.parquet"
+  shuffle: true
+  shuffle_seed: 10086
+
+val_dataset: ""
+val_steps: 0
+val_before_train: false
+val_batch_size: 0
+eval:
+  enabled: false
+  num_samples: 0
+
+checkpointing:
+  checkpoint_dir: ""
+  save_steps: 1000
+  save_total_limit: 0
+  resume: false
+
+logger:
+  wandb_enabled: false
+  log_interval: 1
+
+num_training_steps: 5
+seed: 10086

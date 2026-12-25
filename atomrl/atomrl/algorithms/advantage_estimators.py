@@ -363,8 +363,9 @@ def compute_dapo_advantage(batch: DataProto, config: AtomRLConfig) -> DataProto:
         row_mask = torch.ones(rewards.shape[0], dtype=torch.bool, device=rewards.device)
 
     mean = grouped.mean(dim=1, keepdim=True)
-    std_safe = grouped.std(dim=1, keepdim=True).clamp_min(1e-8)
-    adv = (grouped - mean) / std_safe
+    adv = grouped - mean
+    if getattr(cfg, "norm_adv_by_std", True):
+        adv = adv / grouped.std(dim=1, keepdim=True).clamp_min(1e-8)
     adv_flat = adv.reshape(-1)
 
     batch.tensors["advantages"] = adv_flat

@@ -150,6 +150,7 @@ def main() -> None:
                 checkpoint_dir=config.checkpointing.checkpoint_dir,
                 save_interval=config.checkpointing.save_steps,
                 save_total_limit=config.checkpointing.save_total_limit,
+                save_optimizer=config.checkpointing.save_optimizer,
             )
         )
 

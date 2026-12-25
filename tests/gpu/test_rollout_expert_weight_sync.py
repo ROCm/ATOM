@@ -340,17 +340,49 @@ def test_a_quantized_expert_buffer_is_refused_rather_than_miscopied():
     assert _expert_bytes(moe) == before, "refused before anything was written"
 
 
-def test_an_expert_parallel_layer_is_refused():
-    """Expert ids then address local slots, and only some arrive here."""
-    moe = _FusedMoEDouble(
-        expert_map=torch.tensor([0, 1, -1, -1], dtype=torch.int32, device=DEVICE)
+def _expert_parallel_layer(rank):
+    """EP2 rank *rank* of the layer: half the experts, in its local slots."""
+    local = NUM_EXPERTS // 2
+    expert_map = torch.full((NUM_EXPERTS,), -1, dtype=torch.int32, device=DEVICE)
+    expert_map[rank * local : (rank + 1) * local] = torch.arange(
+        local, dtype=torch.int32, device=DEVICE
     )
+    moe = _FusedMoEDouble(expert_map=expert_map)
+    moe.w13_weight = nn.Parameter(moe.w13_weight.data[:local].clone(), False)
+    moe.w2_weight = nn.Parameter(moe.w2_weight.data[:local].clone(), False)
+    moe.local_num_experts = local
+    moe.use_ep = True
+    return moe
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_an_expert_parallel_rank_writes_the_experts_it_holds(rank):
+    """Expert ids address its local slots through expert_map; the other rank's
+    experts are neither written here nor stale here."""
+    tensors = _trainer_tensors(12)
+    reference = _load_from_scratch(tensors)
+    local = NUM_EXPERTS // 2
+    moe = _expert_parallel_layer(rank)
+
+    accounted = _Runner(_ModelDouble(moe)).update_weights(tensors)
+
+    # Each rank accounts for every expert, so EP ranks sent one batch agree.
+    assert accounted == 3 * NUM_EXPERTS
+    held = slice(rank * local, (rank + 1) * local)
+    assert torch.equal(moe.w13_weight.data, reference.w13_weight.data[held])
+    assert torch.equal(moe.w2_weight.data, reference.w2_weight.data[held])
+
+
+def test_an_expert_parallel_layer_refuses_a_tensor_of_every_expert():
+    """A fused 3D tensor covers every expert; the layer holds half of them."""
+    moe = _expert_parallel_layer(1)
     runner = _Runner(_ModelDouble(moe))
     before = _expert_bytes(moe)
+    gate_up = torch.zeros(NUM_EXPERTS, 2 * INTERMEDIATE, HIDDEN, dtype=torch.bfloat16)
 
-    with pytest.raises(WeightReloadRefused, match="expert-parallel"):
-        runner.update_weights(_trainer_tensors(12))
-    assert _expert_bytes(moe) == before, "refused before anything was written"
+    with pytest.raises(NotImplementedError, match="expert-parallel"):
+        runner.update_weights([("layers.0.mlp.experts.gate_up_proj", gate_up)])
+    assert _expert_bytes(moe) == before
 
 
 def test_redundant_expert_replicas_are_refused():

@@ -559,6 +559,8 @@ class Sequence:
         # consumer that needs a list, and it converts at its own boundary.
         self.logprobs: array.array = array.array("d")
         self.top_logprobs = sampling_params.top_logprobs
+        # `(start, rows)` per forward that ran it (`Config.enable_return_routed_experts`).
+        self.routed_experts_chunks: list[tuple[int, np.ndarray]] = []
         self.structured_cursor = 0
         self.structured_started = False
         self.json_schema = sampling_params.json_schema
@@ -685,6 +687,22 @@ class Sequence:
     @property
     def completion_token_ids(self):
         return self.token_ids[self.num_prompt_tokens : self.num_tokens]
+
+    def routed_experts(self) -> np.ndarray | None:
+        """``[num_tokens - 1, layers, top_k]`` int16: at each position but the
+        last, the experts each MoE layer chose; None where none were recorded.
+        A position run twice (a preempted request's recompute) keeps the later
+        rows; one no forward ran is -1."""
+        if not self.routed_experts_chunks:
+            return None
+        n = self.num_tokens - 1
+        shape = self.routed_experts_chunks[0][1].shape[1:]
+        out = np.full((n, *shape), -1, dtype=np.int16)
+        for start, rows in self.routed_experts_chunks:
+            end = min(start + len(rows), n)
+            if end > start:
+                out[start:end] = rows[: end - start]
+        return out
 
     # @property
     # def num_blocks(self):

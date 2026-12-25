@@ -10,7 +10,7 @@ import sys
 import types
 from pathlib import Path
 
-from atomrl.trainer.rl_trainer import _hf_metadata_dir
+from atomrl.trainer.rl_trainer import _hf_metadata_dir, _place_hf_metadata
 
 FILES = ["config.json", "tokenizer.json"]
 
@@ -43,3 +43,26 @@ def test_unresolvable_hub_id_falls_back_to_the_name(monkeypatch) -> None:
     monkeypatch.setitem(sys.modules, "huggingface_hub", hub)
 
     assert _hf_metadata_dir("Qwen/Qwen3-0.6B", FILES) == Path("Qwen/Qwen3-0.6B")
+
+
+def test_metadata_goes_in_over_a_read_only_copy_and_another_models_goes(
+    tmp_path: Path,
+) -> None:
+    """The sync directory outlives a run: an earlier one copied a read-only tokenizer in and left
+    a vocab.json this model has not got. Synced twice from a read-only source, the tokenizer goes
+    in writable each time, and the stale file goes."""
+    src, sync = tmp_path / "model", tmp_path / "sync"
+    src.mkdir()
+    sync.mkdir()
+    (src / "tokenizer.json").write_text("this model's")
+    (sync / "tokenizer.json").write_text("an earlier run's")
+    (sync / "vocab.json").write_text("another model's")
+    for path in (src / "tokenizer.json", sync / "tokenizer.json"):
+        path.chmod(0o444)
+
+    for _ in range(2):
+        _place_hf_metadata(src, sync, ["tokenizer.json", "vocab.json"])
+
+    assert (sync / "tokenizer.json").read_text() == "this model's"
+    assert (sync / "tokenizer.json").stat().st_mode & 0o200
+    assert not (sync / "vocab.json").exists()

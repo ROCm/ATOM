@@ -660,6 +660,11 @@ def _sparse_attn_v4_paged_2src_triton(
         if use_csa_fast_kernel
         else 1
     )
+    fixed = _fixed_csa(q)
+    if fixed:
+        use_csa_fast_kernel = True
+        num_splits = fixed
+        prefix_block_k = block_k
     if num_splits > 1:
         head_blocks = triton.cdiv(H, block_h)
         part_acc = torch.empty(
@@ -947,7 +952,8 @@ def sparse_attn_v4_paged_2src(
     # OPUS uses Q's strides for output stores. A different Q layout uses
     # Triton, which writes the caller's buffer without an output temporary.
     if (
-        not envs.ATOM_FORCE_ATTN_TRITON
+        not _fixed_csa(q)
+        and not envs.ATOM_FORCE_ATTN_TRITON
         and _HAS_OPUS
         and (out is None or out.stride() == q.stride())
     ):
@@ -992,3 +998,30 @@ def sparse_attn_v4_paged_2src(
         softmax_scale,
         out=out,
     )
+
+
+def _fixed_csa(q):
+    import os
+
+    fixed = int(os.environ.get("KL_CSA_SPLITS", "0"))
+    if not fixed:
+        return 0
+    if (
+        fixed not in (1, 4)
+        or tuple(q.shape[-2:]) != (16, 512)
+        or q.dtype != torch.bfloat16
+    ):
+        raise RuntimeError("Unexpected shape, dtype or split in CSA2 experiment")
+    return fixed
+
+
+# KL=0 (atomrl/examples/DSv41RL/kl0): with KL_CSA_PF=1, a call made while a CUDA graph is being
+# captured (the decode graphs) goes to the prefetching CSA kernel, which is byte-equal to the
+# KL_CSA_SPLITS=1 kernel above; eager calls (prefill, training) keep it. Needs the kl0 runtime
+# directory on PYTHONPATH.
+if __import__("os").environ.get("KL_CSA_PF") == "1":
+    import sys as _sys
+
+    import pf29hook
+
+    pf29hook.install(_sys.modules[__name__])

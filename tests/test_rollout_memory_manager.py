@@ -84,6 +84,15 @@ class _ValueScaledAttention(nn.Module):
         self.attn = _CacheOwner()
 
 
+def test_clear_kv_cache_without_a_shared_pool():
+    """A runner whose attention builders own every pool (DeepSeek-V4.1) never
+    sets `kv_cache`; the clear that ends every weight sync must still pass."""
+    runner = SimpleNamespace(
+        label="test", attn_metadata_builder=SimpleNamespace(has_private_kv_pools=False)
+    )
+    assert MemoryManagerMixin.clear_kv_cache(runner) is True
+
+
 def test_release_kv_cache_drops_runner_and_module_tail_references(monkeypatch):
     def allocate_state(entries):
         # Both the DSpark tag view and its backing store must go.

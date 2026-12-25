@@ -61,6 +61,26 @@ def test_source_schema_and_explicit_owner_slices(schema):
         build_weight_manifest(schema, tp_size=16)
 
 
+def test_bf16_routed_experts_schema(schema):
+    """BF16 routed experts: each projection one unscaled BF16 tensor; every
+    other tensor as in the native schema."""
+    config = get_hf_config(str(FIXTURES))
+    config.expert_dtype = "bf16"
+    bf16 = checkpoint_schema(config)
+    scales = {n for n in schema if ".experts." in n and n.endswith(".scale")}
+    assert scales and set(schema) - set(bf16) == scales and set(bf16) <= set(schema)
+    w1 = bf16["layers.0.ffn.experts.383.w1.weight"]
+    w2 = bf16["layers.0.ffn.experts.383.w2.weight"]
+    assert (w1.shape, w1.dtype, w1.block) == ((2304, 5120), "BF16", None)
+    assert (w2.shape, w2.dtype, w2.tp_axis) == ((5120, 2304), "BF16", 1)
+    for name in set(bf16) - {n.removesuffix(".scale") + ".weight" for n in scales}:
+        assert bf16[name] == schema[name], name
+    tp_only = {
+        e.source.name: e for e in build_weight_manifest(bf16, tp_rank=7, tp_size=8)
+    }
+    assert tp_only["layers.0.ffn.experts.383.w2.weight"].shape == (5120, 288)
+
+
 def test_fp4ptpc_schema_converts_exactly_the_published_linears(schema):
     """The published conversion: every native 32x32 FP8 linear except the
     manifest's keep rules (`mtp.`, `.wo_a`; the engram tables are 1x32), 290

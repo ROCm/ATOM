@@ -20,6 +20,7 @@ from atom.model_engine.llm_engine import LLMEngine
 from atom.rollout.weight_sync import (
     _abort_weight_sync,
     load_weights_via_ipc,
+    load_weights_via_ipc_tensors,
     load_weights_via_shm,
 )
 
@@ -239,6 +240,11 @@ class AsyncLLMEngine(LLMEngine):
             )
         else:
             load_weights_via_shm(self.core_mgr, weights, bucket_size_mb)
+
+    def load_weights_from_ipc_tensors(self, rounds) -> int:
+        """Load weights straight from the sender's GPU tensors, per GPU; see
+        `atom.rollout.weight_sync.load_weights_via_ipc_tensors`."""
+        return load_weights_via_ipc_tensors(self.core_mgr, rounds)
 
     def configure_hidden_states(self, aux_layer_ids, mooncake_config):
         """Configure hidden states extraction on all model runners.

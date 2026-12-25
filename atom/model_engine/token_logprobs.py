@@ -108,7 +108,14 @@ def _score_rows(logits, rows, ids, k):
     logits.
     """
     selected = logits[rows].float()
-    normalizer = torch.logsumexp(selected, dim=(1, 2))
+    import os
+
+    if os.environ.get("KL_EXACT") == "1":
+        from kl_normalizer import normalizer as logz
+
+        normalizer = logz(selected.flatten(1))
+    else:
+        normalizer = torch.logsumexp(selected, dim=(1, 2))
     vocab_shard_size = selected.shape[2]
     token_logits = selected[
         torch.arange(selected.shape[0], device=selected.device),

@@ -1,0 +1,77 @@
+# excerpt of the T-arm variants' config-load check (rep_tm.py G0): every CFG_ line and the summary of all 74 checks;
+# T = the T arm's 70-step config, F-100 = the F arm's 100-step config
+CFG_OK c10 loads: num_training_steps=70
+CFG_OK low loads: num_training_steps=70
+CFG_OK noclip loads: num_training_steps=70
+CFG_OK sym loads: num_training_steps=70
+CFG_OK lr loads: num_training_steps=100
+CFG_OK c12 loads: num_training_steps=70
+CFG_OK tplain loads: num_training_steps=100
+CFG_OK fplain loads: num_training_steps=100
+CFG_OK T loads: num_training_steps=70
+CFG_OK F-100 loads: num_training_steps=100
+CFG_OK c10 rollout_is_threshold: '10.0' -> parsed (upper, lower) (10.0, None) (want '10.0' -> (10.0, None))
+CFG_OK c10 rollout_is: 'token' (want 'token')
+CFG_OK c10 algorithm.dapo.clip_ratio_low/high: 0.2 / 0.28 (want 0.2 / 0.28; the loss reads algorithm.dapo first: actor_worker _cfg)
+CFG_OK c10 algorithm.clip_ratio_low/high (unified, must stay unset): None / None
+CFG_OK c10 policy.learning_rate: 3e-05 (want 3e-05)
+CFG_OK c10 algorithm.old_log_prob_from_update: False (want False)
+CFG_OK c10 num_training_steps: 70 (want 70)
+CFG_OK c10 differs from T only in its own keys: quantization.rollout_correction.rollout_is_threshold: '2.0' -> '10.0'
+CFG_OK low rollout_is_threshold: '0.5_10.0' -> parsed (upper, lower) (10.0, 0.5) (want '0.5_10.0' -> (10.0, 0.5))
+CFG_OK low rollout_is: 'token' (want 'token')
+CFG_OK low algorithm.dapo.clip_ratio_low/high: 0.2 / 0.28 (want 0.2 / 0.28; the loss reads algorithm.dapo first: actor_worker _cfg)
+CFG_OK low algorithm.clip_ratio_low/high (unified, must stay unset): None / None
+CFG_OK low policy.learning_rate: 3e-05 (want 3e-05)
+CFG_OK low algorithm.old_log_prob_from_update: False (want False)
+CFG_OK low num_training_steps: 70 (want 70)
+CFG_OK low differs from T only in its own keys: quantization.rollout_correction.rollout_is_threshold: '2.0' -> '0.5_10.0'
+CFG_OK noclip rollout_is_threshold: '2.0' -> parsed (upper, lower) (2.0, None) (want '2.0' -> (2.0, None))
+CFG_OK noclip rollout_is: 'token' (want 'token')
+CFG_OK noclip algorithm.dapo.clip_ratio_low/high: 1.0 / 1000.0 (want 1.0 / 1000.0; the loss reads algorithm.dapo first: actor_worker _cfg)
+CFG_OK noclip algorithm.clip_ratio_low/high (unified, must stay unset): None / None
+CFG_OK noclip policy.learning_rate: 3e-05 (want 3e-05)
+CFG_OK noclip algorithm.old_log_prob_from_update: False (want False)
+CFG_OK noclip num_training_steps: 70 (want 70)
+CFG_OK noclip differs from T only in its own keys: algorithm.dapo.clip_ratio_high: 0.28 -> 1000.0; algorithm.dapo.clip_ratio_low: 0.2 -> 1.0
+CFG_OK sym rollout_is_threshold: '2.0' -> parsed (upper, lower) (2.0, None) (want '2.0' -> (2.0, None))
+CFG_OK sym rollout_is: 'token' (want 'token')
+CFG_OK sym algorithm.dapo.clip_ratio_low/high: 0.2 / 0.2 (want 0.2 / 0.2; the loss reads algorithm.dapo first: actor_worker _cfg)
+CFG_OK sym algorithm.clip_ratio_low/high (unified, must stay unset): None / None
+CFG_OK sym policy.learning_rate: 3e-05 (want 3e-05)
+CFG_OK sym algorithm.old_log_prob_from_update: False (want False)
+CFG_OK sym num_training_steps: 70 (want 70)
+CFG_OK sym differs from T only in its own keys: algorithm.dapo.clip_ratio_high: 0.28 -> 0.2
+CFG_OK lr rollout_is_threshold: '2.0' -> parsed (upper, lower) (2.0, None) (want '2.0' -> (2.0, None))
+CFG_OK lr rollout_is: 'token' (want 'token')
+CFG_OK lr algorithm.dapo.clip_ratio_low/high: 0.2 / 0.28 (want 0.2 / 0.28; the loss reads algorithm.dapo first: actor_worker _cfg)
+CFG_OK lr algorithm.clip_ratio_low/high (unified, must stay unset): None / None
+CFG_OK lr policy.learning_rate: 1.5e-05 (want 1.5e-05)
+CFG_OK lr algorithm.old_log_prob_from_update: False (want False)
+CFG_OK lr num_training_steps: 100 (want 100)
+CFG_OK lr differs from T only in its own keys: num_training_steps: 70 -> 100; policy.learning_rate: 3e-05 -> 1.5e-05
+CFG_OK c12 rollout_is_threshold: '1.2' -> parsed (upper, lower) (1.2, None) (want '1.2' -> (1.2, None))
+CFG_OK c12 rollout_is: 'token' (want 'token')
+CFG_OK c12 algorithm.dapo.clip_ratio_low/high: 0.2 / 0.28 (want 0.2 / 0.28; the loss reads algorithm.dapo first: actor_worker _cfg)
+CFG_OK c12 algorithm.clip_ratio_low/high (unified, must stay unset): None / None
+CFG_OK c12 policy.learning_rate: 3e-05 (want 3e-05)
+CFG_OK c12 algorithm.old_log_prob_from_update: False (want False)
+CFG_OK c12 num_training_steps: 70 (want 70)
+CFG_OK c12 differs from T only in its own keys: quantization.rollout_correction.rollout_is_threshold: '2.0' -> '1.2'
+CFG_OK tplain rollout_is_threshold: '2.0' -> parsed (upper, lower) (2.0, None) (want '2.0' -> (2.0, None))
+CFG_OK tplain rollout_is: 'token' (want 'token')
+CFG_OK tplain algorithm.dapo.clip_ratio_low/high: 0.2 / 0.28 (want 0.2 / 0.28; the loss reads algorithm.dapo first: actor_worker _cfg)
+CFG_OK tplain algorithm.clip_ratio_low/high (unified, must stay unset): None / None
+CFG_OK tplain policy.learning_rate: 3e-05 (want 3e-05)
+CFG_OK tplain algorithm.old_log_prob_from_update: False (want False)
+CFG_OK tplain num_training_steps: 100 (want 100)
+CFG_OK tplain differs from T only in its own keys: num_training_steps: 70 -> 100
+CFG_OK fplain rollout_is_threshold: '2.0' -> parsed (upper, lower) (2.0, None) (want '2.0' -> (2.0, None))
+CFG_OK fplain rollout_is: None (want None)
+CFG_OK fplain algorithm.dapo.clip_ratio_low/high: 0.2 / 0.28 (want 0.2 / 0.28; the loss reads algorithm.dapo first: actor_worker _cfg)
+CFG_OK fplain algorithm.clip_ratio_low/high (unified, must stay unset): None / None
+CFG_OK fplain policy.learning_rate: 3e-05 (want 3e-05)
+CFG_OK fplain algorithm.old_log_prob_from_update: True (want True)
+CFG_OK fplain num_training_steps: 100 (want 100)
+CFG_OK fplain differs from F-100 only in its own keys: identical
+CFGCHECK_SUMMARY ok=74 bad=0

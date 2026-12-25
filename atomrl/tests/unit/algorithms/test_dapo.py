@@ -48,6 +48,25 @@ def test_dapo_uses_dapo_estimator_even_when_recipe_says_grpo() -> None:
     assert out.tensors["advantages"][1] < 0
 
 
+def test_advantages_need_not_be_divided_by_the_group_std() -> None:
+    cfg = AtomRLConfig()
+    cfg.algorithm.dapo.num_generations = 4
+    cfg.algorithm.dapo.overlong_reward_shaping = False
+    rewards = torch.tensor([1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0])
+
+    scaled = DAPOAlgorithm(cfg).compute_advantages(
+        DataProto(tensors={"rewards": rewards.clone()})
+    )
+    cfg.algorithm.dapo.norm_adv_by_std = False
+    centred = DAPOAlgorithm(cfg).compute_advantages(
+        DataProto(tensors={"rewards": rewards.clone()})
+    )
+
+    want = torch.tensor([0.75, -0.25, -0.25, -0.25, 0.5, 0.5, -0.5, -0.5])
+    assert torch.allclose(centred.tensors["advantages"], want)
+    assert torch.allclose(scaled.tensors["advantages"][:4], want[:4] / 0.5)
+
+
 def test_asymmetric_clip() -> None:
     cfg = AtomRLConfig()
     algo = DAPOAlgorithm(cfg)

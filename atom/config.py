@@ -2119,6 +2119,46 @@ class DCPConfig:
         return cls(**cfg)
 
 
+@dataclass
+class LoRAConfig:
+    """Static LoRA adapters a model allocates beside its base weights.
+
+    Each target projection gets a BF16 adapter, ``A`` [rank, in] and ``B``
+    [out, rank], that adds ``(alpha / rank) * (x Aᵀ) Bᵀ`` to its output. Both
+    start at zero, so the model computes what its checkpoint does until a
+    weight sync writes them, and a sync then takes the adapters alone: the
+    base stays as loaded. ``targets`` are the projections' checkpoint names
+    relative to a layer (``attn.wq_b``); None takes every one the model can
+    adapt. ``layers`` are the decoder layers that carry them, by index; None
+    is every layer, and a layer left out computes exactly as without
+    adapters. Only models that declare adapters take this (DeepSeek-V4.1)."""
+
+    rank: int
+    alpha: float
+    targets: tuple[str, ...] | None = None
+    layers: tuple[int, ...] | None = None
+
+    def __post_init__(self):
+        self.rank = int(self.rank)
+        self.alpha = float(self.alpha)
+        if self.rank <= 0:
+            raise ValueError(f"lora_config.rank must be positive, got {self.rank}")
+        if self.targets is not None:
+            self.targets = tuple(self.targets)
+            if not self.targets:
+                raise ValueError("lora_config.targets must name at least one")
+        if self.layers is not None:
+            self.layers = tuple(sorted({int(i) for i in self.layers}))
+            if not self.layers or self.layers[0] < 0:
+                raise ValueError(
+                    f"lora_config.layers must name layers by index, got {self.layers}"
+                )
+
+    @property
+    def scale(self) -> float:
+        return self.alpha / self.rank
+
+
 def qrep_unsupported_reason(dcp_size: int, mxfp4_bmm: bool) -> str | None:
     """Why DCP query replication cannot run here, or None if it can.
 
@@ -2691,6 +2731,9 @@ class Config:
     # will not get it back. That is why it is opt-in. No effect under
     # `enforce_eager`, where there are no graphs to keep valid.
     sleep_keeps_memory_resident: bool = False
+    # LoRA adapters on the base weights (`LoRAConfig`, or its fields as a
+    # dict); None serves the checkpoint alone.
+    lora_config: LoRAConfig | dict | None = None
     hf_config: PretrainedConfig = field(init=False)
     generation_config: GenerationConfig = field(init=False)
     parallel_config: ParallelConfig = field(default_factory=ParallelConfig)
@@ -2839,6 +2882,33 @@ class Config:
     # EPLB master switch + sub-config
     eplb_enable: bool = False
     eplb_config: EPLBConfig = field(default_factory=EPLBConfig)
+    # A zero-copy IPC sync closes each round's handles on a worker thread once the round's
+    # copies are done, instead of before the round returns: closing (hipIpcCloseMemHandle, a
+    # few ms a storage on a busy host) took 2.4-8 s of DeepSeek-V4.1's two-node sync. The
+    # sender's memory a round mapped stays allocated until its handle closes.
+    close_ipc_handles_in_background: bool = False
+    # Parameters a weight-discarding sleep keeps, in pinned host memory, by
+    # substring of their names: the frozen ones an RL trainer's sync never
+    # sends (e.g. "attn.indexer.", "ffn.gate."). A full sync owes none of them.
+    sleep_keep_params: tuple[str, ...] = ()
+    # The wake after a weight-discarding sleep leaves the discarded parameters
+    # unallocated, and each sync batch allocates the ones it writes. Memory a
+    # co-located trainer freed a moment before the wake is handed out only once
+    # the driver is done with it (~20 GB/s on MI355X), so allocating every
+    # weight at the wake waited for all of it; spread over the sync, the wait
+    # hides behind the sync's own copies.
+    allocate_weights_on_sync: bool = False
+    # A rollout sleep leaves the KV pool allocated, whatever it releases of the
+    # weights; the wake of the KV cache only recaptures the graphs (the wake of
+    # the weights alone does not, whatever it allocates). Freeing and reallocating it
+    # landed on memory a co-located trainer had just freed and waited for the
+    # driver (up to 30 s a wake on DeepSeek-V4.1); kept, it costs its size
+    # through training, so size the pool for it (gpu_memory_utilization).
+    sleep_keeps_kv_cache: bool = False
+    # Return each request's routed experts (`routed_experts` in its result):
+    # for every position the model ran, the experts each MoE layer chose, as an
+    # RL trainer replays them (atom/model_ops/routed_experts.py).
+    enable_return_routed_experts: bool = False
 
     # only use for plugin mode
     plugin_config: PluginConfig | None = None
@@ -3418,6 +3488,10 @@ class Config:
             self.dcp_config = DCPConfig(**self.dcp_config.__dict__)
         else:
             raise TypeError("dcp_config must be DCPConfig or dict")
+        if isinstance(self.lora_config, dict):
+            self.lora_config = LoRAConfig(**self.lora_config)
+        elif not isinstance(self.lora_config, (LoRAConfig, type(None))):
+            raise TypeError("lora_config must be LoRAConfig, dict or None")
         # assert os.path.isdir(self.model)
 
         # The forced-acceptance schedule spends its whole budget on the first
@@ -4016,6 +4090,7 @@ class Config:
         self.state_rebuild = per_request_state.state_rebuild(self)
 
         self._validate_mixed_prefill_decode()
+        self._validate_routed_experts()
 
     def _check_kv_cache_dtype(self) -> None:
         """Validate FP4 support and report performance guidance before sizing."""
@@ -4354,6 +4429,41 @@ class Config:
         )
         self.enable_dynamic_chunking = False
 
+    def _validate_routed_experts(self) -> None:
+        """Refuse what returned routed experts cannot cover: a position no
+        forward runs has no routing, and a placement they do not undo turns
+        the ids physical."""
+        if not self.enable_return_routed_experts:
+            return
+        refused = [
+            name
+            for name, used in (
+                (
+                    "prefix caching, which runs no forward over a cached prefix",
+                    self.enable_prefix_caching,
+                ),
+                (
+                    (
+                        "DeepSeek-V4.1 decoder SWA bounded replay, which runs a "
+                        "prompt's decoder over its last rows alone "
+                        "(--no-decoder-swa-bounded-replay)"
+                    ),
+                    self.min_final_prefill_rows > 0,
+                ),
+                ("speculative decoding", self.speculative_config is not None),
+                ("EPLB", self.eplb_enable or self.fake_eplb),
+                ("TBO", self.enable_tbo or self.enable_tbo_decode),
+                ("pipeline parallelism", self.pipeline_parallel_size > 1),
+                ("--enable-dp-attention", self.enable_dp_attention),
+                ("RapidServe", self.enable_rapidserve),
+            )
+            if used
+        ]
+        if refused:
+            raise ValueError(
+                "enable_return_routed_experts does not support " + "; ".join(refused)
+            )
+
     def _validate_mixed_prefill_decode(self) -> None:
         """Validate mixed batching capabilities before loading the model."""
         if not self.enable_mixed_prefill_decode:
@@ -4540,6 +4650,9 @@ class Config:
 
         factors.append(vllm_factors)
         factors.append(self.tensor_parallel_size)
+        # BF16 linears in place of the native group32 FP8 ones.
+        if envs.ATOM_NATIVE_GROUP32_BF16:
+            factors.append("native_group32_bf16")
         # PCP changes the compiled graph: when pcp>1 the indexer runs through the
         # opaque `sparse_attn_indexer_pcp` op and takes the round-robin all-gather
         # / separate-rope path. A pcp1 vs pcp2 run over the same model+source otherwise hashes
@@ -4601,6 +4714,12 @@ class Config:
         # writes in both V4 and V4.1. Hash the same snapshot their caches use.
         if self.index_cache_layout is not None:
             factors.append(("index_cache_layout", self.index_cache_layout))
+        # A LoRA adapter on a linear a compiled region runs is traced with it:
+        # the rank sizes the factors the graph takes, and alpha / rank is a
+        # constant in it, so another adapter must not load this artifact.
+        lora = getattr(self, "lora_config", None)
+        if lora is not None:
+            factors.append(("lora", lora.rank, lora.alpha, lora.targets, lora.layers))
         # Vocab-embedding replication (ATOM_REPLICATE_VOCAB_EMBED) changes both the
         # embed weight shape ([vocab] vs [vocab/tp]) and the embed op (local
         # F.embedding vs masked-embedding + all-reduce), so it alters the compiled

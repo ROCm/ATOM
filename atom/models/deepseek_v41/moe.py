@@ -154,6 +154,12 @@ class MoE(V4MoE):
     def router_logits(self, x: torch.Tensor) -> torch.Tensor:
         """The gate: at decode widths the fixed-order router GEMV that the mono
         decode's MoE kernel runs too, else the gate's own GEMM."""
+        import os
+
+        if os.environ.get("KL_EXACT") == "1":
+            from kl_gate import fixed_logits
+
+            return fixed_logits(x, self.gate.weight)
         if router_supported(x, self.gate.weight):
             return fixed_order_router_logits(x, self.gate.weight)
         return self.gate(x)

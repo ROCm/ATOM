@@ -62,7 +62,8 @@ def quantization_format(config) -> Literal["native", "fp4ptpc"]:
     other, which V4.1 has no reader for.
 
     Native: FP8 32x32 dense linears and FP4 routed experts, both scaled by
-    e8m0. FP4PTPC (`w8a8_fp8`): the native checkpoint with the linears
+    e8m0; the routed experts may instead be BF16 (`expert_dtype: bf16`), as a
+    full-parameter trainer holds them. FP4PTPC (`w8a8_fp8`): the native checkpoint with the linears
     `layers.converted_linear_config` covers stored as per-channel FP8 (an F32
     `[N, 1]` `weight_scale`); its routed experts, `wo_a`, engram tables and
     draft stay native.
@@ -78,8 +79,10 @@ def quantization_format(config) -> Literal["native", "fp4ptpc"]:
         raise ValueError("DeepSeek-V4.1 native scales must be ue8m0")
     if config.get("activation_scheme") != "dynamic":
         raise ValueError("DeepSeek-V4.1 requires dynamic FP8 activations")
-    if config.get("expert_dtype") != "fp4":
-        raise ValueError("DeepSeek-V4.1 routed experts must use native fp4 weights")
+    if config.get("expert_dtype") not in ("fp4", "bf16"):
+        raise ValueError("DeepSeek-V4.1 routed experts must be native fp4 or bf16")
+    if method == FP4PTPC_METHOD and config["expert_dtype"] != "fp4":
+        raise ValueError("FP4PTPC keeps the native fp4 routed experts")
     return "fp4ptpc" if method == FP4PTPC_METHOD else "native"
 
 
@@ -291,6 +294,8 @@ def normalize_hf_config(raw: dict) -> DeepseekV41TextConfig:
             "weight_block_size": [32, 32],
         }
     text["fp4ptpc"] = fp4ptpc
+    # V4's routed-expert detection (`make_v4_quant_config`) reads this first.
+    text["expert_dtype"] = text["quantization_config"]["expert_dtype"]
     text.pop("model_type")
     config = DeepseekV41TextConfig(**text)
     required_positive = (

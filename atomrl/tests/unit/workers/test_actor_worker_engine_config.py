@@ -909,3 +909,159 @@ def test_actor_releases_engine_caches_before_allocator_cleanup(monkeypatch):
         calls.clear()
         worker.free_cached_memory()
         assert calls == ["gc", "empty"]
+
+
+def test_dsv41_quant_points_reach_the_engine() -> None:
+    """The V4.1 bridge reads them from the engine config; left out of it, every
+    run trained with the release's quantization points whatever it set."""
+    worker = object.__new__(AtomActorWorker)
+    worker.config = {}
+    points = {"window_kv_fp8": False, "linear_act_fp8": False}
+
+    engine_config = worker._build_engine_config(
+        "megatron_native", {"megatron_cfg": {"dsv41_quant_points": points}}, {}
+    )
+
+    assert engine_config["dsv41_quant_points"] == points
+
+
+def test_dsv41_lora_reaches_the_engine() -> None:
+    worker = object.__new__(AtomActorWorker)
+    worker.config = {}
+    spec = {"rank": 16, "alpha": 32, "merge": False}
+
+    engine_config = worker._build_engine_config(
+        "megatron_native", {"megatron_cfg": {"dsv41_lora": spec}}, {}
+    )
+
+    assert engine_config["dsv41_lora"] == spec
+
+
+@pytest.mark.parametrize("value", [None, True])
+def test_the_dsv41_kv_gradient_path_reaches_the_engine(value) -> None:
+    worker = object.__new__(AtomActorWorker)
+    worker.config = {}
+    meg = {} if value is None else {"dsv41_deterministic_kv_grad": value}
+
+    engine_config = worker._build_engine_config(
+        "megatron_native", {"megatron_cfg": meg}, {}
+    )
+
+    assert engine_config["dsv41_deterministic_kv_grad"] is bool(value)
+
+
+@pytest.mark.parametrize("value,want", [(None, True), (False, False)])
+def test_the_dsv41_stable_topk_reaches_the_engine(value, want) -> None:
+    worker = object.__new__(AtomActorWorker)
+    worker.config = {}
+    meg = {} if value is None else {"dsv41_stable_topk": value}
+
+    engine_config = worker._build_engine_config(
+        "megatron_native", {"megatron_cfg": meg}, {}
+    )
+
+    assert engine_config["dsv41_stable_topk"] is want
+
+
+@pytest.mark.parametrize(
+    "key", ["dsv41_train_routed_experts", "moe_router_freeze_gate"]
+)
+@pytest.mark.parametrize("value,want", [(None, False), (True, True)])
+def test_full_parameter_switches_reach_the_engine(key, value, want) -> None:
+    worker = object.__new__(AtomActorWorker)
+    worker.config = {}
+    meg = {} if value is None else {key: value}
+
+    engine_config = worker._build_engine_config(
+        "megatron_native", {"megatron_cfg": meg}, {}
+    )
+
+    assert engine_config[key] is want
+
+
+@pytest.mark.parametrize("value,want", [(None, True), (False, False)])
+def test_the_expert_sync_switch_reaches_the_engine(value, want) -> None:
+    worker = object.__new__(AtomActorWorker)
+    worker.config = {}
+    meg = {} if value is None else {"dsv41_sync_routed_experts": value}
+
+    engine_config = worker._build_engine_config(
+        "megatron_native", {"megatron_cfg": meg}, {}
+    )
+
+    assert engine_config["dsv41_sync_routed_experts"] is want
+
+
+def test_the_expert_optimizer_stream_reaches_the_engine() -> None:
+    worker = object.__new__(AtomActorWorker)
+    worker.config = {}
+    stream = {"dir": "/mnt/x", "master": "host"}
+
+    engine_config = worker._build_engine_config(
+        "megatron_native", {"megatron_cfg": {"expert_optimizer_stream": stream}}, {}
+    )
+
+    assert engine_config["expert_optimizer_stream"] == stream
+
+
+@pytest.mark.parametrize("value,want", [(None, True), (False, False)])
+def test_the_dsv41_part_recompute_reaches_the_engine(value, want) -> None:
+    worker = object.__new__(AtomActorWorker)
+    worker.config = {}
+    meg = {} if value is None else {"dsv41_recompute_parts": value}
+
+    engine_config = worker._build_engine_config(
+        "megatron_native", {"megatron_cfg": meg}, {}
+    )
+
+    assert engine_config["dsv41_recompute_parts"] is want
+
+
+@pytest.mark.parametrize("value", [None, True])
+def test_compiling_the_dsv41_hc_split_reaches_the_engine(value) -> None:
+    worker = object.__new__(AtomActorWorker)
+    worker.config = {}
+    meg = {} if value is None else {"dsv41_compile_hc": value}
+
+    engine_config = worker._build_engine_config(
+        "megatron_native", {"megatron_cfg": meg}, {}
+    )
+
+    assert engine_config["dsv41_compile_hc"] is bool(value)
+
+
+@pytest.mark.parametrize("value,want", [(None, "reference"), ("atom", "atom")])
+def test_the_dsv41_log_prob_attention_reaches_the_engine(value, want) -> None:
+    worker = object.__new__(AtomActorWorker)
+    worker.config = {}
+    meg = {} if value is None else {"dsv41_logprob_attention": value}
+
+    engine_config = worker._build_engine_config(
+        "megatron_native", {"megatron_cfg": meg}, {}
+    )
+
+    assert engine_config["dsv41_logprob_attention"] == want
+
+
+@pytest.mark.parametrize("value", [None, True])
+def test_emptying_the_cache_between_passes_reaches_the_engine(value) -> None:
+    worker = object.__new__(AtomActorWorker)
+    worker.config = {}
+    meg = {} if value is None else {"empty_cache_between_passes": value}
+
+    engine_config = worker._build_engine_config(
+        "megatron_native", {"megatron_cfg": meg}, {}
+    )
+
+    assert engine_config["empty_cache_between_passes"] is bool(value)
+
+
+def test_microbatches_per_schedule_reaches_the_engine() -> None:
+    worker = object.__new__(AtomActorWorker)
+    worker.config = {}
+
+    engine_config = worker._build_engine_config(
+        "megatron_native", {"megatron_cfg": {"microbatches_per_schedule": 1}}, {}
+    )
+
+    assert engine_config["microbatches_per_schedule"] == 1

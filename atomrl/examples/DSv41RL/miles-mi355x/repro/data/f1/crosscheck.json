@@ -1,0 +1,41 @@
+{
+  "matched_requests": 13312,
+  "eval_requests": 3072,
+  "train_requests": 10240,
+  "blocks": [
+    5543.0,
+    5453.0
+  ],
+  "seconds": 10996.0,
+  "outer_s_per_step": 142.80519480519482,
+  "omitted_s_per_step": 0.26445454545453734,
+  "max_request_latency_median_s": 29.07,
+  "gen_minus_max_median_s": 3.413499999999999,
+  "min_max_gap": [
+    -0.5409999999999968,
+    1.100999999999999
+  ],
+  "eval_by_round": [
+    {
+      "step": 0,
+      "reqs": 1024,
+      "inp": 176096,
+      "reply": 1544247,
+      "cap": 501
+    },
+    {
+      "step": 40,
+      "reqs": 1024,
+      "inp": 176096,
+      "reply": 1280633,
+      "cap": 295
+    },
+    {
+      "step": 80,
+      "reqs": 1024,
+      "inp": 176096,
+      "reply": 1039033,
+      "cap": 154
+    }
+  ]
+}

@@ -12,6 +12,7 @@ from pathlib import Path
 from atomrl.insight.api.stages import TIMING_TO_STAGE
 from atomrl.insight.core.semconv import (
     BACKEND_IPC,
+    BACKEND_IPC_TENSORS,
     BACKEND_RDMA,
     BACKEND_SHARED_FOLDER,
     PHASES,
@@ -59,6 +60,11 @@ SHARED_FOLDER = {
     "weight_sync/bytes": 6.1e10,
     "weight_sync/backend_shared_folder": 1.0,
 }
+IPC_TENSORS = {
+    "timing/weight_sync_ipc_tensors_s": 1.5,
+    "weight_sync/bytes": 2.9e11,
+    "weight_sync/ipc_tensor_rounds": 3.0,
+}
 
 
 def test_ipc_keys() -> None:
@@ -96,6 +102,14 @@ def test_shared_folder_keys() -> None:
     assert mapped["fields"] == {"bytes": 6.1e10}
 
 
+def test_the_ipc_tensor_path_maps_its_time_to_transfer() -> None:
+    mapped = map_weight_sync(IPC_TENSORS)
+    assert mapped["backend"] == BACKEND_IPC_TENSORS
+    assert mapped["phases"] == {"transfer": 1.5}
+    assert mapped["fields"] == {"bytes": 2.9e11}
+    assert mapped["raw"] == {"weight_sync/ipc_tensor_rounds": 3.0}
+
+
 def test_other_metrics_are_ignored() -> None:
     assert map_weight_sync({"loss": 1.0})["raw"] == {}
     assert set(PHASES) >= {"gather", "pack", "transfer", "install", "verify"}
@@ -105,7 +119,13 @@ def test_the_trainer_emits_no_unlisted_weight_sync_literal() -> None:
     """A new literal key in the trainer must be mapped here or listed as raw."""
     source = Path(rl_trainer.__file__).read_text(encoding="utf-8")
     literals = set(re.findall(r'"((?:timing/|mem/)?weight_sync[\w/]*)"', source))
-    known = set(IPC) | set(RDMA) | set(SHARED_FOLDER) | {"timing/weight_sync_s"}
+    known = (
+        set(IPC)
+        | set(RDMA)
+        | set(SHARED_FOLDER)
+        | set(IPC_TENSORS)
+        | {"timing/weight_sync_s"}
+    )
     known_prefixes = (
         "timing/weight_sync_sender_",
         "timing/weight_sync_recv_",

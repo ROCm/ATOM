@@ -1,0 +1,98 @@
+--- a/miles_plugins/optimizers/nvme_stream.py
++++ b/miles_plugins/optimizers/nvme_stream.py
+@@ -218,7 +218,14 @@
+                 self.offsets[segment].append(at)
+                 at += _align(entry.main_param.numel() * dtypes[segment].itemsize)
+         self.nbytes = at
+-        self.fd = _allocate_file(path, at)
++        split = self.offsets["exp_avg"][0]
++        assert self.dtypes["main"] == torch.float32 and self.dtypes["exp_avg"] == torch.bfloat16
++        self.mainfd = os.memfd_create("miles-main", flags=os.MFD_CLOEXEC)
++        os.ftruncate(self.mainfd, split)
++        self.fd = os.open(os.path.dirname(path), os.O_TMPFILE | os.O_RDWR | os.O_CLOEXEC, 0o600)
++        _reserve(self.fd, at-split)
++        self.main_bytes = split
++        self.io = [0,0,0,0]
+         self.moments_ready = False
+ 
+     def _tensors(self, segment: str):
+@@ -232,7 +239,16 @@
+             for tensor, offset in self._tensors(segment):
+                 if not to_disk:
+                     _resize(tensor, tensor.numel())
+-                moved += self._stager.transfer(self.fd, offset, tensor, self.dtypes[segment], to_disk=to_disk)
++                is_main = segment == 'main'
++                fd = self.mainfd if is_main else self.fd
++                pos = offset if is_main else offset-self.main_bytes
++                assert pos >= 0
++                begin = time.monotonic_ns()
++                size = self._stager.transfer(fd, pos, tensor, self.dtypes[segment], to_disk=to_disk)
++                i = 0 if is_main else 2
++                self.io[i] += size
++                self.io[i+1] += time.monotonic_ns()-begin
++                moved += size
+                 if to_disk:
+                     _resize(tensor, 0)
+         return moved
+@@ -315,7 +331,7 @@
+ 
+         total_gb = sum(b.nbytes for b in self.buckets) / 1024**3
+         logger.info(
+-            f"NVMe optimizer state store: {len(self.buckets)} buckets, {total_gb:.1f} GB at "
++            f"Optimizer store (FP32 main in host memory, BF16 moments on NVMe): {len(self.buckets)} buckets, {total_gb:.1f} GB at "
+             f"{self.dir} (moments stored as {moments})"
+         )
+ 
+@@ -401,6 +417,7 @@
+         started = time.monotonic()
+         read = written = 0
+         _rd=_wr=0
++        for b in self.buckets: b.io=[0,0,0,0]
+         for bucket in self.buckets:
+             _a=time.monotonic_ns()
+             read += bucket.fetch()
+@@ -411,7 +428,8 @@
+             _a=time.monotonic_ns()
+             written += bucket.flush()
+             _wr+=time.monotonic_ns()-_a
+-        _audit.event("nvme",read=read,written=written,read_ns=_rd,write_ns=_wr)
++        total=[sum(b.io[i] for b in self.buckets) for i in range(4)]
++        _audit.event("nvme",read=read,written=written,read_ns=_rd,write_ns=_wr,host_bytes=total[0],host_ns=total[1],moment_bytes=total[2],moment_ns=total[3])
+         if self._fp32_adam is not None:
+             self._sync_lr_wd(self._fp32_adam, self._fp32_group_indices)
+             self._fp32_adam.step()
+@@ -433,8 +451,7 @@
+                 source_shard = entry.model_param.view(-1)[param_range.start : param_range.end]
+                 entry.main_param.copy_(source_shard)
+             written += bucket.flush(segments=("main",))
+-            os.fdatasync(bucket.fd)
+-            os.posix_fadvise(bucket.fd, 0, bucket.offsets["exp_avg"][0], os.POSIX_FADV_DONTNEED)
++            assert not bucket.moments_ready
+         return written
+ 
+     @torch.no_grad()
+@@ -447,6 +464,7 @@
+ 
+     @torch.no_grad()
+     def save_to(self, base_dir: str) -> None:
++        raise RuntimeError("This isolated host/NVMe layout is for a fresh run with saving disabled")
+         dirpath = os.path.join(base_dir, self.relative_dir)
+         os.makedirs(dirpath, exist_ok=True)
+         manifest = {
+@@ -486,6 +504,7 @@
+             logger.warning(f"no NVMe optimizer state at {dirpath}; starting from a fresh optimizer state")
+             return False
+ 
++        raise RuntimeError("Resuming optimizer state is unsupported for this separate layout")
+         with open(os.path.join(dirpath, "manifest.json")) as f:
+             manifest = json.load(f)
+ 
+@@ -545,7 +564,7 @@
+         )
+         written = store.initialize_main_from_model_params()
+         logger.info(
+-            f"NVMe optimizer main-param initialization: wrote {written / 1024**3:.1f} GB " f"directly to {store.dir}"
++            f"Host main-param initialization: wrote {written / 1024**3:.1f} GB " f"directly to {store.dir}"
+         )
+         _bind(dist_opt, store)
+ 

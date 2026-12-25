@@ -1,0 +1,16 @@
+--- a/atomrl/atomrl/engine/training/megatron_base_engine.py
++++ b/atomrl/atomrl/engine/training/megatron_base_engine.py
+@@ -378,6 +378,13 @@
+     def device(self) -> torch.device:
+         return self.hidden.device
+ 
++    def detach(self) -> HeadLogits:
++        """The same logits off the autograd graph (`_row_entropy_nograd`, force_on_policy_ratio's
++        entropy); nothing is materialized."""
++        return HeadLogits(
++            self.hidden.detach(), self.weight.detach(), self.temperature, self.bf16
++        )
++
+     def __getitem__(self, rows) -> HeadLogits:
+         if not isinstance(rows, slice):
+             raise TypeError("HeadLogits slices positions only")

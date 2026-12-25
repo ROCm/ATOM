@@ -109,6 +109,38 @@ def _dapo_scorer(responses, ground_truths, reward_cfg):
     return compute_math_reward(responses, ground_truths)
 
 
+@REWARD_REGISTRY.decorator("miles_math")
+def _miles_math_scorer(responses, ground_truths, reward_cfg):
+    """Miles' ``--rm-type math`` (``miles_math_utils``): the last ``\\boxed{}`` of
+    the whole response, reasoning included, graded by ``grade_answer_verl``, 1 / 0.
+    Logs the ``dapo`` scorer's accuracy on the same responses beside it."""
+    from atomrl.rewards.miles_math_utils import extract_answer, grade_answer_verl
+
+    details = []
+    for response, gt in zip(responses, ground_truths):
+        acc = bool(grade_answer_verl(response, gt))
+        pred = extract_answer(response)
+        details.append(
+            {
+                "score": 1.0 if acc else 0.0,
+                "acc": acc,
+                "pred": "[INVALID]" if pred is None else pred,
+            }
+        )
+    rewards = torch.tensor([d["score"] for d in details], dtype=torch.float32)
+    if details:
+        dapo, _ = compute_math_reward(responses, ground_truths)
+        dapo_acc = [float(r) > 0 for r in dapo]
+        logger.info(
+            "miles_math: n=%d acc=%.6f dapo_acc=%.6f both=%.6f",
+            len(details),
+            sum(d["acc"] for d in details) / len(details),
+            sum(dapo_acc) / len(details),
+            sum(d["acc"] and a for d, a in zip(details, dapo_acc)) / len(details),
+        )
+    return rewards, details
+
+
 @REWARD_REGISTRY.decorator("hf_math_verify")
 def _hf_math_verify_scorer(responses, ground_truths, reward_cfg):
     """NeMo-RL's Math-Verify check, 1 / 0, in ``reward.num_workers`` processes."""

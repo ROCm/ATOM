@@ -221,6 +221,31 @@ def v41_mhc_pre_delayed(
             options["w_preshuffle_bf16"] = True
             if fuse_quant:
                 options.update(_row_major_scale_options())
+            # Single split across decode AND training. Separate values for prefill
+            # and decode do not define a common map for teacher forcing.
+            import os
+
+            fixed = int(os.environ.get("KL_MHC_SPLIT", "0"))
+            if fixed:
+                if fixed not in (1, 8):
+                    raise ValueError("Invalid mHC split")
+                if (
+                    os.environ.get("KL_MHC_K12", "0") == "1"
+                    and fixed == 8
+                    and 1 <= rows <= 512
+                    and hidden == 5120
+                    and hc_mult == 4
+                ):
+                    # KL_MHC_K12=1 (off by default): at these widths k12 (K1+K2) is byte-equal to the
+                    # generic split-8 launch below (checked byte for byte); wider calls, such as
+                    # training packs, keep that launch.
+                    from mhc30_k12 import seam as kernel
+                else:
+                    from aiter.ops import mega_mhc as core
+
+                    options["workspace"] = core._prepare_scratch(
+                        residual.device, rows, hidden, fixed
+                    )
     new_residual, post, comb, normed, pre = kernel(
         residual.view(rows, hc_mult, hidden),
         hc_fn,

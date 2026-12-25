@@ -1,0 +1,4 @@
+change_as_in_miles,phase,before_s,after_s,delta_s,how_measured,source
+expert fp32 master weights on NVMe instead of host memory,update,86.7,134.4,47.7,2 nodes 7 steps median of steps 2-6 on the 204 s configuration,f-2n-q4g10 vs f-2n-x2
+trainer weights offloaded to NVMe instead of pinned host memory during generation,whole step,2.5,28.0,25,disk benchmark 614 GB per node write then read back (27.8-29.1 s) vs pinned host memory (2-3 s),f-x1-401981
+generation without CUDA graph (Miles keeps decode CUDA graphs on),generation,40.0,160.3,120.3,2 nodes 7 steps median of steps 2-6 on the 204 s configuration,f-2n-q4g10 vs f-2n-x3

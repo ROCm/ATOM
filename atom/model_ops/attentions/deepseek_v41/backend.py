@@ -689,11 +689,19 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             "a release frees"
         )
 
+    def holds_kv_pools(self):
+        return self.cache is not None
+
     def release_kv_pools(self):
         # Release PAGE/STATE views only. Runner-owned forward buffers and
         # ubatch indptrs are persistent, already counted in the KV budget.
         # H2D publication retains their fixed addresses across sleep/wake.
         self.cache = self.copies = None
+        # The last forward's Engram step views the STATE cursor, and with it
+        # holds the whole arena.
+        staging = None if self.engram is None else self.engram.host.overlap
+        if staging is not None:
+            staging.step = None
 
     def recapture_block_reason(self) -> str | None:
         if self.cache is None:

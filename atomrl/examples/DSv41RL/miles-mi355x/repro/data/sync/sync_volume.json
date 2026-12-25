@@ -1,0 +1,701 @@
+{
+ "note": "weight-sync publications per run: logical bytes summed over the 16 training ranks, buckets per rank",
+ "runs": {
+  "prefix/m20261215083337": [
+   {
+    "version": 1,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 2,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 3,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 4,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   }
+  ],
+  "dprime1/m20261217040038": [
+   {
+    "version": 1,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 2,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 3,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 4,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   }
+  ],
+  "dprime2/m20261217050719": [
+   {
+    "version": 1,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 2,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 3,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 4,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   }
+  ],
+  "dprime3/m20261217061818": [
+   {
+    "version": 1,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 2,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 3,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 4,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   }
+  ],
+  "dprime4/m20261217152350": [
+   {
+    "version": 1,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 2,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 3,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 4,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   }
+  ],
+  "l1r128a/m20261218192637": [
+   {
+    "version": 1,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 2,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 3,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 4,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   }
+  ],
+  "l1r128b/m20261218200300": [
+   {
+    "version": 1,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 2,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 3,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 4,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   }
+  ],
+  "dprimemf128a/m20261218230134": [
+   {
+    "version": 1,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 2,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 3,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 4,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   }
+  ],
+  "dprimemf128b/m20261218233501": [
+   {
+    "version": 1,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 2,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 3,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 4,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   }
+  ],
+  "tunebase1/m20261218161906": [
+   {
+    "version": 1,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 2,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 3,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 4,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   }
+  ],
+  "tunebase2/m20261218165132": [
+   {
+    "version": 1,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 2,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 3,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 4,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   }
+  ],
+  "tunewb4a/m20261218154745": [
+   {
+    "version": 1,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 258,
+    "ranks": 16
+   },
+   {
+    "version": 2,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 258,
+    "ranks": 16
+   },
+   {
+    "version": 3,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 258,
+    "ranks": 16
+   },
+   {
+    "version": 4,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 258,
+    "ranks": 16
+   }
+  ],
+  "tunewb4b/m20261218172458": [
+   {
+    "version": 1,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 258,
+    "ranks": 16
+   },
+   {
+    "version": 2,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 258,
+    "ranks": 16
+   },
+   {
+    "version": 3,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 258,
+    "ranks": 16
+   },
+   {
+    "version": 4,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 258,
+    "ranks": 16
+   }
+  ],
+  "pairdev/m20261216131046": [
+   {
+    "version": 1,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 2,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 3,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   }
+  ],
+  "pairdev/m20261216134046": [
+   {
+    "version": 1,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 2,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 3,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 4,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   }
+  ],
+  "pairdevr1/m20261216143455": [
+   {
+    "version": 1,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 2,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 3,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 4,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   }
+  ],
+  "pairdevr2/m20261216160323": [
+   {
+    "version": 1,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 2,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 3,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 4,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   }
+  ],
+  "pairdevr3/m20261216170120": [
+   {
+    "version": 1,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 2,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 3,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 4,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   }
+  ],
+  "pairdevr4/m20261216182138": [
+   {
+    "version": 1,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 2,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 3,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 4,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   }
+  ],
+  "pairdevr5/m20261216193850": [
+   {
+    "version": 1,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 2,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 3,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 4,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   }
+  ],
+  "pairdevr6/m20261216204759": [
+   {
+    "version": 1,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 2,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 3,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 4,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   }
+  ],
+  "pairdevr7/m20261216221318": [
+   {
+    "version": 1,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 2,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 3,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 4,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   }
+  ],
+  "pairdevr8/m20261216233636": [
+   {
+    "version": 1,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 2,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 3,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 4,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   }
+  ],
+  "gend1/m20261217043357": [
+   {
+    "version": 1,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 2,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 3,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   },
+   {
+    "version": 4,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 1056,
+    "ranks": 16
+   }
+  ],
+  "l4wb4a/m20261219001247": [
+   {
+    "version": 1,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 258,
+    "ranks": 16
+   },
+   {
+    "version": 2,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 258,
+    "ranks": 16
+   },
+   {
+    "version": 3,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 258,
+    "ranks": 16
+   },
+   {
+    "version": 4,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 258,
+    "ranks": 16
+   }
+  ],
+  "l4wb4b/m20261219022841": [
+   {
+    "version": 1,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 258,
+    "ranks": 16
+   },
+   {
+    "version": 2,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 258,
+    "ranks": 16
+   },
+   {
+    "version": 3,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 258,
+    "ranks": 16
+   },
+   {
+    "version": 4,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 258,
+    "ranks": 16
+   }
+  ],
+  "d22_r3/m20261220012150": [
+   {
+    "version": 1,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 258,
+    "ranks": 16
+   },
+   {
+    "version": 2,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 258,
+    "ranks": 16
+   },
+   {
+    "version": 3,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 258,
+    "ranks": 16
+   },
+   {
+    "version": 4,
+    "logical_bytes": 17661447871488,
+    "buckets_per_rank": 258,
+    "ranks": 16
+   }
+  ]
+ }
+}

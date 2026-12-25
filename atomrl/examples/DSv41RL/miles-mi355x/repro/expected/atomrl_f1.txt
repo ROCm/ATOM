@@ -1,0 +1,17 @@
+steps 2-3 wall: 214.0 / 153.0, mean 183.50 s
+steps 2-3 phases: generation 35.4, old 38.7, fb 25.2, adam 47.5, sync 36.3
+steps 2-3 switch (wall - sum of phases): 0.46 s
+old-policy forward step 2 / 3: 68.6 / 8.8 s
+
+steady (steps 2-79 without 40, n=77): timer median 140.613 s
+  audit.json steady median total_s 140.613 s
+  steps 4-80 timer median 140.613 s (same value)
+  phase medians: generation 32.4, old 5.4, fb 21.9, adam 47.2, sync 33.7
+  mean reply 1323 tokens; 35.8% at the 2048 cap; input + output per step 190856 tokens
+  outside the step timer (crosscheck): 0.26 s per step
+  window sensitivity: 140.6-167.4 s per step (median 140.6, mean 142.5, callback 142.8, all_no_eval 147.7, all_timed 152.6, launcher 167.4)
+  validation: step=0 acc=0.4922; step=40 acc=0.6943; step=80 acc=0.8037
+
+steps 4-24: wall median 145.00 s
+  output tokens mean 191141
+  output tokens steps 4-24 vs steps 2-3: -5.0%
