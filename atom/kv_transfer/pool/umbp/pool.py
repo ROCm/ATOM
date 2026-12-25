@@ -77,7 +77,7 @@ import threading
 import time
 from collections import Counter, OrderedDict, deque
 from collections.abc import Callable, Hashable, Iterable, Sequence
-from itertools import islice, pairwise
+from itertools import groupby, islice, pairwise
 from typing import Any
 
 from atom.kv_transfer.pool.umbp.settings import UmbpPoolSettings
@@ -927,8 +927,66 @@ class UmbpL1Pool(KVBlockPool):
         return block
 
     def claim_many(self, block_ids: Iterable[int]) -> None:
+        """`claim` of each, in one loop: an admission claims every cached block
+        of its prefix (thousands) between two forwards."""
+        if self._asks and not self._probe_only:
+            for block_id in block_ids:
+                self.claim(block_id)
+            return
+        blocks, used, index = self.blocks, self._used, self._hash_to_block_id
+        granted, stash, released = self._granted, self._stash_view(), self._released
+        kind, kinds, slots = self._op_hold, self._op_kinds, self._op_slots
         for block_id in block_ids:
-            self.claim(block_id)
+            block = blocks[block_id]
+            if block_id in used:
+                block.ref_count += 1
+                continue
+            assert block.ref_count == 0
+            assert block_id not in granted and block_id not in stash
+            block.ref_count = 1
+            used.add(block_id)
+            h = block.hash
+            if h != -1 and index.get(h) == block_id:
+                self._cached_free -= 1
+                released.pop(block_id, None)
+            kinds.append(kind)
+            slots.append(block_id)
+
+    def _stash_view(self):
+        """The stash for membership tests: it is a deque, scanned per test."""
+        return frozenset(self._stash)
+
+    def free_many(self, block_ids: Iterable[int]) -> None:
+        """`free` of each, in this order, in one loop."""
+        if self._asks and not self._probe_only:
+            for block_id in block_ids:
+                self.free(block_id)
+            return
+        blocks, used, index = self.blocks, self._used, self._hash_to_block_id
+        raw, landing, released = (
+            self._raw_unit_owner,
+            self._fetch_destinations,
+            self._released,
+        )
+        kind, kinds, slots = self._op_release, self._op_kinds, self._op_slots
+        stamp = self.stamp_release
+        for block_id in block_ids:
+            if block_id in raw or block_id in landing:
+                self.free(block_id)  # raises
+                continue
+            block = blocks[block_id]
+            block.ref_count -= 1
+            if block.ref_count:
+                continue
+            used.remove(block_id)
+            h = block.hash
+            if h != -1 and index.get(h) == block_id:
+                self._cached_free += 1
+                if stamp:
+                    released.pop(block_id, None)
+                    released[block_id] = time.monotonic()
+            kinds.append(kind)
+            slots.append(block_id)
 
     def free(self, block_id: int) -> None:
         if block_id in self._raw_unit_owner:
@@ -2855,8 +2913,28 @@ class UmbpBlockPool(KVBlockPool):
         return self.private.claim(block_id)
 
     def claim_many(self, block_ids: Iterable[int]) -> None:
-        for block_id in block_ids:
-            self.claim(block_id)
+        for umbp, ids in self._runs(block_ids):
+            if umbp:
+                self.umbp.claim_many(ids)
+            else:
+                for block_id in ids:
+                    self.private.claim(block_id)
+
+    def free_many(self, block_ids: Iterable[int]) -> None:
+        for umbp, ids in self._runs(block_ids):
+            if umbp:
+                self.umbp.free_many(ids)
+            else:
+                for block_id in ids:
+                    self.private.free(block_id)
+
+    def _runs(self, block_ids: Iterable[int]):
+        """`block_ids` cut into runs that lie in one part, in order, with that
+        part's own ids."""
+        offset = self.offset
+        for umbp, run in groupby(block_ids, self._is_umbp):
+            ids = list(run)
+            yield umbp, [i - offset for i in ids] if umbp else ids
 
     def free(self, block_id: int) -> None:
         if self._is_umbp(block_id):

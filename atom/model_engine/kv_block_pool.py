@@ -175,6 +175,11 @@ class KVBlockPool(ABC):
     def claim_many(self, block_ids: Iterable[int]) -> None:
         """`claim` each of `block_ids`, in order."""
 
+    def free_many(self, block_ids: Iterable[int]) -> None:
+        """`free` each of `block_ids`, in order."""
+        for block_id in block_ids:
+            self.free(block_id)
+
     @abstractmethod
     def free(self, block_id: int) -> None:
         """Drop one share of `block_id`."""
