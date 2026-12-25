@@ -23,24 +23,26 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import signal
-import socket
 import subprocess
 import sys
-import time
 from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 
 import pytest
 import requests
-import torch
 
 from tests.plugin.dflash2_tp4_helpers import (
+    accepted_per_position,
     accepted_values,
+    assert_semantic_state,
     completion,
+    free_port,
+    gfx950_tp4_available,
+    metric_sum,
     speculative_config,
+    wait_ready,
 )
 
 _OPT_IN = os.getenv("ATOM_RUN_GLM53_DFLASH2_TP4_INTEGRATION") == "1"
@@ -57,15 +59,6 @@ _VLLM_DRAFT_KV_DTYPE = {
 _TIMEOUT = int(os.getenv("ATOM_GLM53_DFLASH2_TIMEOUT", "2400"))
 
 
-def _gfx950_tp4_available() -> bool:
-    if not torch.cuda.is_available() or torch.cuda.device_count() < 4:
-        return False
-    return all(
-        "gfx950" in torch.cuda.get_device_properties(index).gcnArchName
-        for index in range(4)
-    )
-
-
 _ENABLED = (
     _OPT_IN
     and bool(_TARGET)
@@ -73,7 +66,7 @@ _ENABLED = (
     and _WIDTH in {1, 3, 7}
     and _ACCEPTED in accepted_values(_WIDTH)
     and _DRAFT_KV_DTYPE in {"bf16", "fp8"}
-    and _gfx950_tp4_available()
+    and gfx950_tp4_available()
 )
 pytestmark = pytest.mark.skipif(
     not _ENABLED,
@@ -82,67 +75,6 @@ pytestmark = pytest.mark.skipif(
         "drafts 0..S|real and draft KV bf16|fp8, and expose four gfx950 GPUs"
     ),
 )
-
-
-def _free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
-def _wait_ready(process: subprocess.Popen, base_url: str, log_path: Path) -> None:
-    deadline = time.monotonic() + _TIMEOUT
-    while time.monotonic() < deadline:
-        if process.poll() is not None:
-            log = log_path.read_text(encoding="utf-8", errors="replace")
-            raise RuntimeError(
-                f"vLLM exited with {process.returncode} before readiness:\n"
-                f"{log[-8000:]}"
-            )
-        try:
-            response = requests.get(f"{base_url}/health", timeout=2)
-            if response.status_code == 200:
-                return
-        except (requests.ConnectionError, requests.Timeout):
-            pass
-        time.sleep(2)
-    raise TimeoutError(f"vLLM was not ready after {_TIMEOUT}s; log={log_path}")
-
-
-def _metric_sum(metrics: str, name: str) -> float | None:
-    pattern = (
-        rf"^{re.escape(name)}(?:_total)?(?:\{{[^}}]*\}})?" r"\s+([0-9eE+.\-]+)\s*$"
-    )
-    values = [
-        float(match.group(1)) for match in re.finditer(pattern, metrics, re.MULTILINE)
-    ]
-    return sum(values) if values else None
-
-
-def _per_position(metrics: str) -> dict[int, float]:
-    result: dict[int, float] = {}
-    pattern = (
-        r"vllm:spec_decode_num_accepted_tokens_per_pos(?:_total)?"
-        r"\{([^}]*)\}\s+([0-9eE+.\-]+)"
-    )
-    for match in re.finditer(pattern, metrics):
-        position = re.search(r'position="(\d+)"', match.group(1))
-        if position:
-            index = int(position.group(1))
-            result[index] = result.get(index, 0.0) + float(match.group(2))
-    return result
-
-
-def _assert_semantic_state(actual: dict, reference: dict) -> None:
-    """Output and next-token logprobs are the committed target-state oracle."""
-    actual_choice, reference_choice = actual["choices"][0], reference["choices"][0]
-    assert actual_choice["text"] == reference_choice["text"]
-    actual_logprobs = actual_choice.get("logprobs") or {}
-    reference_logprobs = reference_choice.get("logprobs") or {}
-    assert actual_logprobs.get("tokens") == reference_logprobs.get("tokens")
-    assert actual_logprobs.get("token_logprobs") == pytest.approx(
-        reference_logprobs.get("token_logprobs"), abs=5e-2
-    )
 
 
 def _common_command(port: int) -> list[str]:
@@ -201,7 +133,7 @@ def _server(command: list[str], log_path: Path):
         )
     try:
         port = int(command[command.index("--port") + 1])
-        _wait_ready(process, f"http://127.0.0.1:{port}", log_path)
+        wait_ready(process, f"http://127.0.0.1:{port}", log_path, timeout=_TIMEOUT)
         yield f"http://127.0.0.1:{port}"
     finally:
         if process.poll() is None:
@@ -237,8 +169,8 @@ def test_real_tp4_capture_draft_verify_and_state_settlement(tmp_path):
     assert target_config.get_text_config().index_topk == 2048
 
     speculative = speculative_config(_WIDTH, _DRAFT_KV_DTYPE, _ACCEPTED, _DRAFT)
-    reference_port = _free_port()
-    dflash_port = _free_port()
+    reference_port = free_port()
+    dflash_port = free_port()
     reference_log = Path(
         os.getenv(
             "ATOM_GLM53_REFERENCE_LOG",
@@ -290,9 +222,9 @@ def test_real_tp4_capture_draft_verify_and_state_settlement(tmp_path):
         next_step = _completion(base_url, committed_prompt, max_tokens=8)
         assert first["usage"]["prompt_tokens"] > 2048
         assert second["usage"]["prompt_tokens"] > 2048
-        _assert_semantic_state(first, reference_first)
-        _assert_semantic_state(second, reference_second)
-        _assert_semantic_state(next_step, reference_next)
+        assert_semantic_state(first, reference_first)
+        assert_semantic_state(second, reference_second)
+        assert_semantic_state(next_step, reference_next)
 
         if _ACCEPTED == "real":
             sampled = _completion(
@@ -307,10 +239,10 @@ def test_real_tp4_capture_draft_verify_and_state_settlement(tmp_path):
         metrics_response = requests.get(f"{base_url}/metrics", timeout=30)
         metrics_response.raise_for_status()
         metrics = metrics_response.text
-        num_drafts = _metric_sum(metrics, "vllm:spec_decode_num_drafts")
-        draft_tokens = _metric_sum(metrics, "vllm:spec_decode_num_draft_tokens")
-        accepted_tokens = _metric_sum(metrics, "vllm:spec_decode_num_accepted_tokens")
-        prefix_hits = _metric_sum(metrics, "vllm:prefix_cache_hits")
+        num_drafts = metric_sum(metrics, "vllm:spec_decode_num_drafts")
+        draft_tokens = metric_sum(metrics, "vllm:spec_decode_num_draft_tokens")
+        accepted_tokens = metric_sum(metrics, "vllm:spec_decode_num_accepted_tokens")
+        prefix_hits = metric_sum(metrics, "vllm:prefix_cache_hits")
         assert num_drafts is not None and num_drafts > 1
         assert draft_tokens is not None and draft_tokens >= num_drafts * _WIDTH
         assert accepted_tokens is not None
@@ -334,7 +266,7 @@ def test_real_tp4_capture_draft_verify_and_state_settlement(tmp_path):
         else:
             expected = int(_ACCEPTED)
             assert accepted_tokens == pytest.approx(num_drafts * expected)
-            per_position = _per_position(metrics)
+            per_position = accepted_per_position(metrics)
             assert set(range(_WIDTH)) <= set(per_position)
             for position in range(_WIDTH):
                 expected_count = num_drafts if position < expected else 0
