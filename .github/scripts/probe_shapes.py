@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: MIT
-"""Send three synthetic requests to the accuracy server after scoring is complete."""
+"""Collect a bounded synthetic trace on the accuracy server after scoring."""
 
 import json
 import os
+import random
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
 
@@ -26,6 +27,27 @@ def call(path, payload=None):
         return json.loads(data)
     finally:
         conn.close()
+
+
+def sample_r1(model):
+    # Use identical token IDs in both jobs so tokenizer and chat-template
+    # differences cannot affect the shape comparison. Avoid special tokens.
+    prompt = random.Random(0).choices(range(1000, 30000), k=8192)
+    result = call(
+        "/v1/completions",
+        {
+            "model": model,
+            "prompt": prompt,
+            "max_tokens": 1024,
+            "temperature": 0,
+            "ignore_eos": True,
+        },
+    )
+    usage = result.get("usage") or {}
+    lengths = usage.get("prompt_tokens"), usage.get("completion_tokens")
+    print("R1 8k1k probe, prompt and completion tokens:", *lengths, flush=True)
+    if not result.get("choices") or lengths != (8192, 1024):
+        raise RuntimeError(f"Expected R1 8k1k completion, got token counts {lengths}")
 
 
 def probe():
@@ -55,6 +77,9 @@ def probe():
 
     call("/start_profile", {})
     try:
+        if os.getenv("ATOM_R1_8K1K_PROBE") == "true":
+            sample_r1(model)
+            return
         sample(0)
         with ThreadPoolExecutor(max_workers=2) as pool:
             list(pool.map(sample, [1, 2]))

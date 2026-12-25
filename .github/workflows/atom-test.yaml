@@ -179,6 +179,13 @@ jobs:
       - id: load
         env:
           EVENT_NAME: ${{ github.event_name }}
+          # The non-speculative control is normally a main-only accuracy test.
+          # Allow it alongside the PR's MTP case only for a requested, gated pair.
+          PROFILE_R1_PAIR: >-
+            ${{ github.event_name == 'pull_request'
+                && github.event.pull_request.head.repo.full_name == github.repository
+                && contains(github.event.pull_request.body, '[kernel-shapes:DeepSeek-R1-0528-FP4]')
+                && contains(github.event.pull_request.body, '[kernel-shapes:DeepSeek-R1-0528-FP4 MTP]') }}
         run: |
           python3 << 'PY'
           import json, os
@@ -188,7 +195,12 @@ jobs:
           current = level_map.get(event, "pr")
           allowed = {"pr": {"pr"}, "main": {"pr", "main"}, "nightly": {"pr", "main", "nightly"}}[current]
           models = json.load(open(".github/benchmark/models_accuracy.json", encoding="utf-8"))
-          filtered = [m for m in models if m.get("test_level", "nightly") in allowed]
+          r1_pair = os.environ.get("PROFILE_R1_PAIR") == "true" and event == "pull_request"
+          filtered = [
+              m for m in models
+              if m.get("test_level", "nightly") in allowed
+              or (r1_pair and m["model_name"] == "DeepSeek-R1-0528-FP4")
+          ]
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               f.write(f"models_json={json.dumps(filtered)}\n")
           print(f"Event={event} level={current}: {len(filtered)}/{len(models)} models")
@@ -878,10 +890,15 @@ jobs:
           if-no-files-found: ignore
 
       # Opt-in only. Reuse the approved accuracy job's live server after scoring.
-      - name: Profile a short synthetic workload
+      - name: Profile a bounded synthetic workload
         if: success() && env.COLLECT_PR_SHAPES == 'true'
         timeout-minutes: 12
-        run: docker exec "$CONTAINER_NAME" python3 .github/scripts/probe_shapes.py
+        env:
+          ATOM_R1_8K1K_PROBE: >-
+            ${{ matrix.model_name == 'DeepSeek-R1-0528-FP4'
+                || matrix.model_name == 'DeepSeek-R1-0528-FP4 MTP' }}
+        run: |
+          docker exec -e ATOM_R1_8K1K_PROBE "$CONTAINER_NAME" python3 .github/scripts/probe_shapes.py
 
       - name: Copy profiler files before container cleanup
         if: always() && env.COLLECT_PR_SHAPES == 'true'
