@@ -331,6 +331,12 @@ class AttentionMetadataBuilder(ABC, Generic[T]):
         """
         return []
 
+    def swa_window_tokens(self) -> int:
+        """Tokens the SWA window pool's pages cover, 0 without one: the
+        scheduler's `SwaWindowManager` is built from it and the pool's entry
+        count (`swa_window_pool.SWA_POOL_CLASS`)."""
+        return 0
+
     def allocate_per_req_cache(self, entries: dict[str, int]) -> dict[str, object]:
         """Allocate this backend's per-request state.
 

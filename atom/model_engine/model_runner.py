@@ -105,6 +105,7 @@ from atom.model_engine.sequence import (
 )
 from atom.model_engine.state_offload import state_tier_capability
 from atom.model_engine.state_runtime import StateRuntime
+from atom.model_engine.swa_window_pool import SWA_POOL_CLASS
 from atom.model_engine.token_constraints import (
     TokenConstraints,
     apply_required_channel,
@@ -2336,7 +2337,13 @@ class ModelRunner:
         refuses a model whose `model_type` is missing from the per-req-cache
         set, the other refuses P/D for it.
         """
-        return [s.name for s in self._sub_pool_specs() if s.pool is Pool.STATE]
+        # The SWA window pool is sized as a STATE class but is not a per-request
+        # slot: requests own no entry of it, `SwaWindowManager` hands pages out.
+        return [
+            s.name
+            for s in self._sub_pool_specs()
+            if s.pool is Pool.STATE and s.name != SWA_POOL_CLASS
+        ]
 
     def _estimate_cudagraph_overhead(self):
         """Estimate GPU memory consumed by CUDA graph capture.
@@ -2862,6 +2869,12 @@ class ModelRunner:
             "state_transfer_slots": config.state_transfer_slots,
             "state_runtime": state_runtime.to_wire(),
             "keeps_request_state": self._keeps_request_state(),
+            # The window the SWA pool's pages cover, for the scheduler's manager.
+            "swa_window_tokens": (
+                self.attn_metadata_builder.swa_window_tokens()
+                if plan.entries.get(SWA_POOL_CLASS)
+                else 0
+            ),
         }
 
     def _bind_state_transfer_slots(self, config) -> None:
