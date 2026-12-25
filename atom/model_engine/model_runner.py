@@ -2796,7 +2796,7 @@ class ModelRunner:
         # KV in the pool. Per-req block usage = ceil(ctx_len/block_size).
         # Active Slots are reserved; PAGE checkpoints borrow from the paged pool.
         max_model_len = config.max_model_len
-        cap = config.max_num_seqs
+        cap = state_requests
         dcp_w = max(1, getattr(config, "decode_context_parallel_size", 1) or 1)
         pct_lines = []
         for pct in (10, 30, 50, 70, 90, 100):

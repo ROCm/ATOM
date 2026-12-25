@@ -193,7 +193,7 @@ Summed across DP ranks by `LLMEngine.get_metrics_statistics()`.
 | Metric | Type / unit | Definition |
 | --- | --- | --- |
 | `atom:requests_running` / `atom:requests_waiting` | Gauge, requests | Requests running / waiting across DP ranks. |
-| `atom:requests_parked_kv_load` | Gauge, requests | Requests parked for an external KV load. |
+| `atom:requests_parked_kv_load` | Gauge, requests | Requests parked for an external KV load. With `pd_admission`'s `num_receives_ahead`, also the P/D receives that have landed and wait for a running slot. |
 | `atom:requests_partial_prefill` | Gauge, requests | Requests currently in chunked prefill. |
 | `atom:kv_cache_blocks_used` / `_free` / `_total` / `_indexed` | Gauge, blocks | Aggregate KV block pool. `indexed` = blocks reachable by prefix hash; it spans both in-use and free blocks and is **not** an occupancy figure. |
 | `atom:kv_cache_usage_ratio` | Gauge, ratio | Fraction of KV blocks currently allocated. |
