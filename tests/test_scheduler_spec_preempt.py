@@ -1,13 +1,18 @@
 # SPDX-License-Identifier: MIT
 """A speculative preemption may replay only finalized host token IDs."""
 
+import logging
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from conftest import MockConfig
 
-from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
+from atom.model_engine.scheduler import (
+    ScheduledBatchOutput,
+    Scheduler,
+    _log_preemption,
+)
 from atom.model_engine.sequence import Sequence
 from atom.sampling_params import SamplingParams
 
@@ -60,6 +65,20 @@ def test_preempt_before_first_deferred_output_drops_all_placeholders():
     assert list(seq.token_ids) == [10, 11, 12, 13]
     assert seq.num_tokens == seq.num_finalized_tokens == 4
     assert not seq.output_tokens
+
+
+def test_preemptions_are_logged_the_first_ones_and_every_hundredth(caplog, monkeypatch):
+    monkeypatch.setattr(logging.getLogger("atom"), "propagate", True)
+    sched, seq = setup_request()
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        preempt(sched, seq)
+        assert f"Preempted request {seq.id}" in caplog.text
+        assert "its 4 tokens" in caplog.text
+        assert "(preemption 1, 1 waiting)" in caplog.text
+        for total, logged in ((16, True), (17, False), (99, False), (200, True)):
+            caplog.clear()
+            _log_preemption(seq, total, 0)
+            assert bool(caplog.records) is logged
 
 
 def test_preempt_middle_prefill_never_strips_prompt_tokens():
