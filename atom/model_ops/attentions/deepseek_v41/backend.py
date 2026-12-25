@@ -643,12 +643,16 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         # The STATE slot travels as one slot-indexed region the connector
         # writes straight across (`src_slot * unit` to `dst_slot * unit`). The
         # consumer posts the write only once its device ran the in-flight step
-        # of the slot's previous tenant (`MooncakeConnector._post_write_requests`).
+        # of the slot's previous tenant
+        # (`MooncakeConnector._post_queued_write_requests`,
+        # `MoRIIOConnector._start_gated_recvs`).
         from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 
         states = self.cache.state_regions
+        # MoRIIO is admitted only with `moriio_backend` fabric
+        # (`validate_runtime_config`), which moves these in the PAGE batch.
         p_d = any(
-            name == "mooncake"
+            name in ("mooncake", "moriio")
             for name, _ in (KVConnectorFactory.leaf_connectors(runner.config) or [])
         )
         return KVTransferTensors(

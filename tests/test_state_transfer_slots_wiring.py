@@ -505,10 +505,12 @@ def registered_worker(transfer_slots: int, *, live: int = 6):
         v_cache=None,
         per_request_state=False,
     )
-    conn.register_kv_caches({"layer_0": state, "layer_1": mla})
-    conn._handshake_listener_thread.join(timeout=5)
-    conn._handshake_executor.shutdown(wait=False)
-    conn.zmq_context.term()
+    try:
+        conn.register_kv_caches({"layer_0": state, "layer_1": mla})
+        conn._handshake_listener_thread.join(timeout=5)
+    finally:
+        conn.close()
+        conn.zmq_context.term()
     return conn
 
 
@@ -519,6 +521,12 @@ def test_registering_the_caches_locates_the_transfer_slots(transfer_slots):
     assert conn._has_transfer_slots is (transfer_slots > 0)
     bound = vars(conn).get("get_finished")
     assert (bound == conn._get_finished_forgetting_stages) is (transfer_slots > 0)
+    assert conn._write_thread is None
+    assert not [
+        t
+        for t in threading.enumerate()
+        if t.name == "moriio-write-worker" and t.is_alive()
+    ]
 
 
 def test_transfer_slots_start_past_the_live_ones():

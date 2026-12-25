@@ -388,6 +388,22 @@ def validate_runtime_config(config):
     leaves = KVConnectorFactory.leaf_connectors(config)
     names = None if leaves is None else sorted(name for name, _ in leaves)
     is_multi = KVConnectorFactory.connector_name(config.kv_transfer_config) == "multi"
+    moriio_non_write_consumer = False
+    if leaves:
+        for leaf_name, leaf in leaves:
+            if (
+                leaf_name == "moriio"
+                and str(leaf.kv_transfer_config.get("moriio_backend", "rdma")).lower()
+                == "fabric"
+                and leaf.kv_transfer_config.get("kv_role") == "kv_consumer"
+            ):
+                from atom.utils import envs
+
+                mode = envs.ATOM_MORIIO_MODE or leaf.kv_transfer_config.get(
+                    "moriio_mode", "read"
+                )
+                if str(mode).lower() != "write":
+                    moriio_non_write_consumer = True
 
     unsupported = []
     graph_mode = getattr(config.compilation_config, "cudagraph_mode", None)
@@ -427,16 +443,20 @@ def validate_runtime_config(config):
             # `lmcache_mp` checkpoints STATE through the backend's PAGE-backed
             # copies; Mooncake P/D moves whole PAGE units plus the request's one
             # STATE slot (`get_kv_transfer_tensors`), and the Mooncake Store
-            # restores PAGE bytes and rebuilds the state by replay. MoRI-IO and
-            # in-process offload read SLOT codecs this runtime does not publish.
+            # restores PAGE bytes and rebuilds the state by replay. MoRI-IO over
+            # RDMA and in-process offload read SLOT codecs this runtime does not
+            # publish.
             # P/D with CPU offload composes one Mooncake leg and one offload tier.
             # A shared UMBP L1 pool (`umbp_pool`) moves PAGEs and replays STATE,
             # like the Store; it provides the pool, so it stands alone. The UMBP
             # offload tier (`umbp_offload`, which `umbp_pool` at share_ratio 0
             # resolves to) stores PAGEs like the Store and likewise stands alone.
+            # MoRIIO with `moriio_backend` fabric moves the PAGE units and the
+            # STATE slot in one batch, like Mooncake; it also provides the pool.
             (
                 "KV transfer other than lmcache_mp, mooncake_store, mooncake, "
-                "umbp_pool (multi: mooncake plus one offload tier)"
+                "umbp_pool or moriio with moriio_backend fabric (multi: "
+                "mooncake plus one offload tier)"
             ),
             names is None
             or any(
@@ -447,8 +467,15 @@ def validate_runtime_config(config):
                     "mooncake_store",
                     "umbp_offload",
                     "umbp_pool",
+                    "moriio",
                 )
                 for name in names
+            )
+            or any(
+                name == "moriio"
+                and str(leaf.kv_transfer_config.get("moriio_backend", "rdma")).lower()
+                != "fabric"
+                for name, leaf in leaves or ()
             )
             or (
                 is_multi
@@ -457,17 +484,24 @@ def validate_runtime_config(config):
             ),
         ),
         (
-            # Mooncake defaults a missing role to producer, but producer
-            # detection (`kv_config_has_producer`) reads only an explicit one:
-            # an implicit producer would keep deferred output and decode T0
-            # into the slot before handing it over.
-            "Mooncake P/D without an explicit kv_role",
+            # Mooncake and MoRIIO default a missing role to producer, but
+            # producer detection (`kv_config_has_producer`) reads only an
+            # explicit one: an implicit producer would keep deferred output and
+            # decode T0 into the slot before handing it over.
+            "Mooncake or MoRIIO P/D without an explicit kv_role",
             any(
-                name == "mooncake"
+                name in ("mooncake", "moriio")
                 and leaf.kv_transfer_config.get("kv_role")
                 not in ("kv_producer", "kv_consumer")
                 for name, leaf in leaves or ()
             ),
+        ),
+        (
+            # MoRIIO defaults a missing `moriio_mode` to `read`, whereas
+            # `moriio_backend` `fabric` serves consumer `write` mode only
+            # (`validate_fabric_config`), checked here before loading weights.
+            "MoRIIO fabric consumer without moriio_mode write",
+            moriio_non_write_consumer,
         ),
         (
             # The Store moves V4.1's PAGEs and relies on replay to rebuild the

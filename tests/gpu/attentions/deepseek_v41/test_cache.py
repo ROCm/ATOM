@@ -253,8 +253,9 @@ def test_lmcache_mp_aliases_the_checkpoint_image_in_state_copies_order(
 
 
 @pytest.mark.parametrize("dtype", ["bf16", "fp4", "fp8"])
-def test_pd_transfer_publishes_the_state_slot(small_config, dtype):
-    """Mooncake P/D: PAGE units plus the whole STATE slot, slot-indexed.
+@pytest.mark.parametrize("connector", ["mooncake", "moriio"])
+def test_pd_transfer_publishes_the_state_slot(small_config, dtype, connector):
+    """Mooncake and MoRIIO P/D: PAGE units plus the whole STATE slot, slot-indexed.
 
     The connector writes `src_slot * unit` to `dst_slot * unit`, and sends the
     consumer's slot only when `slot_regions` is non-empty. Encoder bounded
@@ -269,9 +270,12 @@ def test_pd_transfer_publishes_the_state_slot(small_config, dtype):
     cache = PagedAttentionCache(geo, 8, 4, "cpu")
     builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
     builder._prefill_window_fusion = False
+    kv_cfg = {"kv_connector": connector, "kv_role": "kv_consumer"}
+    if connector == "moriio":
+        kv_cfg.update({"moriio_backend": "fabric", "moriio_mode": "write"})
     builder.model_runner = SimpleNamespace(
         config=SimpleNamespace(
-            kv_transfer_config={"kv_connector": "mooncake", "kv_role": "kv_consumer"},
+            kv_transfer_config=kv_cfg,
             tensor_parallel_size=2,
         ),
         state_runtime=SimpleNamespace(checkpoint_spec=None),
@@ -285,6 +289,9 @@ def test_pd_transfer_publishes_the_state_slot(small_config, dtype):
         assert not region.reverse_indexed
         for slot in range(4):
             assert region.unit_addr(slot) == view[slot].data_ptr()
+
+    builder.model_runner.config.kv_transfer_config = {"kv_connector": "lmcache_mp"}
+    assert builder.get_kv_transfer_tensors().slot_regions == []
 
 
 @pytest.mark.parametrize("packed", [False, True])
