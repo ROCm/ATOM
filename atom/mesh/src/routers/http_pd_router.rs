@@ -1401,6 +1401,7 @@ impl PDRouter {
                         ctx,
                         started,
                         correlation,
+                        profile.push.kv_wait,
                     )
                     .await
                 }
@@ -1584,7 +1585,7 @@ impl PDRouter {
                 status
             );
             return self
-                .handle_decode_error_response(res, &context, decode_guard, decode)
+                .handle_decode_error_response(res, &context, decode_guard, decode, kv_wait)
                 .await;
         }
 
@@ -1642,6 +1643,7 @@ impl PDRouter {
         ctx: PairCtx,
         _start_time: Instant,
         correlation_id: Option<String>,
+        kv_wait: Option<Duration>,
     ) -> Response {
         if decode_request_json["kv_transfer_params"]["chunked_transfer"] == true {
             return self
@@ -1743,9 +1745,30 @@ impl PDRouter {
             Ok(req) => req,
             Err(resp) => return resp,
         };
+        // A streamed decode's one KV wait deadline, as the push path's: from P's
+        // answer (its prefill finished) to D's headers and first bytes. A P that
+        // handed off early has not finished, so it is not limited.
+        let mut kv_wait = kv_wait
+            .filter(|_| context.is_stream && prefill_end.is_none())
+            .map(|limit| (kv_wait_deadline(std::future::ready(()), limit), limit));
         let decode_send = self.send_worker(decode_post, decode.clone(), headers);
         let decode_result = match prefill_end {
-            None => decode_send.await,
+            None => match kv_wait.as_mut() {
+                None => decode_send.await,
+                // D's request is dropped, which aborts D; P already finished.
+                Some((deadline, limit)) => tokio::select! {
+                    biased;
+                    sent = decode_send => sent,
+                    () = deadline => {
+                        let message = kv_wait_timed_out(decode.url(), *limit);
+                        return error::create_error(
+                            StatusCode::GATEWAY_TIMEOUT,
+                            "decode_kv_wait_timeout",
+                            message,
+                        );
+                    }
+                },
+            },
             // A P still prefilling ends with D's request if D did not answer
             // with success (the unused end is dropped here).
             Some(end) => match Self::send_decode_during_early_prefill(
@@ -1778,7 +1801,7 @@ impl PDRouter {
             }
         };
 
-        self.finish_decode_response(res, context, decode, decode_guard)
+        self.finish_decode_response(res, context, decode, decode_guard, kv_wait)
             .await
     }
 
@@ -2090,7 +2113,7 @@ impl PDRouter {
             drop((head, kv_line, prefill_flow, prefill_end));
             events::RequestReceivedEvent {}.emit();
             return self
-                .finish_decode_response(res, context, decode, decode_guard)
+                .finish_decode_response(res, context, decode, decode_guard, None)
                 .await;
         }
 
@@ -2156,7 +2179,7 @@ impl PDRouter {
             }
         };
         events::RequestReceivedEvent {}.emit();
-        self.finish_decode_response(res, context, decode, decode_guard)
+        self.finish_decode_response(res, context, decode, decode_guard, None)
             .await
     }
 
@@ -2335,7 +2358,7 @@ impl PDRouter {
                 return PrefillError::from_response(response).await.into_response();
             }
         };
-        self.finish_decode_response(res, context, decode, decode_guard)
+        self.finish_decode_response(res, context, decode, decode_guard, None)
             .await
     }
 
@@ -2345,6 +2368,7 @@ impl PDRouter {
         context: PDRequestContext<'_>,
         decode: Arc<dyn Worker>,
         decode_guard: WorkerLoadGuard,
+        kv_wait: Option<(futures_util::future::BoxFuture<'static, ()>, Duration)>,
     ) -> Response {
         let status = res.status();
 
@@ -2355,14 +2379,21 @@ impl PDRouter {
                 status
             );
             return self
-                .handle_decode_error_response(res, &context, decode_guard, decode)
+                .handle_decode_error_response(res, &context, decode_guard, decode, kv_wait)
                 .await;
         }
 
         if context.is_stream {
             let response_headers = header_utils::preserve_response_headers(res.headers());
+            let stream = res.bytes_stream();
+            let stream = match kv_wait {
+                Some((deadline, limit)) => {
+                    limit_kv_wait(stream, deadline, limit, decode.url().to_string()).left_stream()
+                }
+                None => stream.right_stream(),
+            };
             self.create_streaming_response(
-                res.bytes_stream(),
+                stream,
                 status,
                 None,
                 false,
@@ -2393,13 +2424,44 @@ impl PDRouter {
         context: &PDRequestContext<'_>,
         decode_guard: WorkerLoadGuard,
         decode: Arc<dyn Worker>,
+        kv_wait: Option<(futures_util::future::BoxFuture<'static, ()>, Duration)>,
     ) -> Response {
         let status = res.status();
+        let response_headers = header_utils::preserve_response_headers(res.headers());
+        // A streamed decode's KV wait deadline also bounds an error body's
+        // first bytes: D answering error headers and then stalling must not
+        // hold its guard past the limit.
+        let body = match kv_wait {
+            None => res.bytes().await,
+            Some((deadline, limit)) => {
+                let mut chunks = Box::pin(res.bytes_stream());
+                let mut next = tokio::select! {
+                    biased;
+                    first = chunks.next() => first,
+                    () = deadline => {
+                        let message = kv_wait_timed_out(decode.url(), limit);
+                        return error::create_error(
+                            StatusCode::GATEWAY_TIMEOUT,
+                            "decode_kv_wait_timeout",
+                            message,
+                        );
+                    }
+                };
+                let mut body = Vec::new();
+                loop {
+                    match next {
+                        None => break Ok(bytes::Bytes::from(body)),
+                        Some(Err(e)) => break Err(e),
+                        Some(Ok(chunk)) => body.extend_from_slice(&chunk),
+                    }
+                    next = chunks.next().await;
+                }
+            }
+        };
 
         if context.is_stream {
             // Handle streaming error response
-            let response_headers = header_utils::preserve_response_headers(res.headers());
-            let error_payload = match res.bytes().await {
+            let error_payload = match body {
                 Ok(error_body) => {
                     if let Ok(error_json) = serde_json::from_slice::<Value>(&error_body) {
                         json!({ "message": error_json, "status": status.as_u16() })
@@ -2427,7 +2489,7 @@ impl PDRouter {
             )
         } else {
             // Handle non-streaming error response
-            match res.bytes().await {
+            match body {
                 Ok(error_body) => {
                     // Try to parse error message from body, fallback to status-based error
                     let error_message = if let Ok(error_json) =
@@ -2567,7 +2629,7 @@ impl PDRouter {
             }
             Err(DispatchError::Decode(res, decode_guard)) => {
                 return self
-                    .handle_decode_error_response(res, &context, decode_guard, decode)
+                    .handle_decode_error_response(res, &context, decode_guard, decode, None)
                     .await;
             }
         };
@@ -3155,8 +3217,11 @@ impl RouterTrait for PDRouter {
 mod tests {
     use super::*;
     use crate::core::{
-        placement::backend::sglang::SglangAdapter, BasicWorkerBuilder, DPAwareWorkerBuilder,
-        WorkerType,
+        placement::backend::{
+            sglang::SglangAdapter,
+            vllm::{VllmAdapter, VllmPrefillInfo},
+        },
+        BasicWorkerBuilder, DPAwareWorkerBuilder, WorkerType,
     };
     use crate::protocols::chat::ChatCompletionRequest;
     use crate::routers::prepare::inference::InferenceRequest;
@@ -3930,6 +3995,7 @@ mod tests {
                 ctx,
                 started,
                 None,
+                None,
             )
             .await;
         let status = response.status();
@@ -3945,6 +4011,113 @@ mod tests {
             prefill,
             decode,
         }
+    }
+
+    /// vLLM Mooncake D mock: notes when D's request came (`head_at`).
+    async fn vllm_decode_mock(state: Shared) -> String {
+        serve(axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                let state = state.clone();
+                async move {
+                    let mut st = state.lock().unwrap();
+                    st.head_at = Some(Instant::now());
+                    st.plain_hits += 1;
+                    st.plain_bodies.push(body);
+                    axum::Json(json!({"ok": true}))
+                }
+            }),
+        ))
+        .await
+    }
+
+    async fn run_vllm_mooncake(prefill_url: &str, decode_url: &str, pull: bool) -> StatusCode {
+        let mut router = create_test_pd_router();
+        let mut info = VllmPrefillInfo::default();
+        info.bootstrap_addrs
+            .insert(prefill_url.to_string(), "http://p:8998".to_string());
+        info.engine_ids.insert(
+            prefill_url.to_string(),
+            HashMap::from([(0, "engine-p".to_string())]),
+        );
+        router.backend = BackendType::Vllm;
+        router.adapter = Arc::new(VllmAdapter::new(Arc::new(info)).with_pull_after_prefill(pull));
+        let prefill: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(prefill_url)
+                .worker_type(WorkerType::Prefill {
+                    bootstrap_port: None,
+                })
+                .build(),
+        );
+        let decode: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new(decode_url)
+                .worker_type(WorkerType::Decode)
+                .build(),
+        );
+        let placement = router
+            .reserve_pair(
+                PlacementPlan::Pair {
+                    prefill,
+                    decode,
+                    prefill_policy: "round_robin",
+                    decode_policy: "round_robin",
+                    prefill_tokens: 0,
+                    decode_tokens: None,
+                },
+                None,
+            )
+            .unwrap();
+        let context = PDRequestContext {
+            route: "/v1/chat/completions",
+            batch_size: None,
+            is_stream: false,
+            return_logprob: false,
+            request_text: None,
+            tokens: None,
+            media_count: 0,
+            model_id: None,
+            headers: None,
+        };
+        let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+        router
+            .execute_reserved(None, body, context, placement)
+            .await
+            .status()
+    }
+
+    /// `pull_after_prefill` sends D only after P answered, with the pair's own
+    /// Mooncake params; without it D is sent beside P, as before.
+    #[tokio::test]
+    async fn vllm_mooncake_pull_after_prefill_sends_decode_after_prefill_answered() {
+        for pull in [false, true] {
+            let state: Shared = Default::default();
+            let p = prefill_mock(state.clone(), 100, StatusCode::OK).await;
+            let d = vllm_decode_mock(state.clone()).await;
+            assert_eq!(run_vllm_mooncake(&p, &d, pull).await, StatusCode::OK);
+            let st = state.lock().unwrap();
+            assert_eq!(st.plain_hits, 1);
+            let after_prefill = st
+                .prefill_replied
+                .is_some_and(|replied| replied <= st.head_at.unwrap());
+            assert_eq!(after_prefill, pull, "pull={pull}");
+            let kv = &st.plain_bodies[0]["kv_transfer_params"];
+            assert_eq!(kv["do_remote_prefill"], true);
+            assert_eq!(kv["remote_engine_id"], "engine-p");
+            assert_eq!(kv["remote_bootstrap_addr"], "http://p:8998");
+            assert_eq!(
+                kv["transfer_id"],
+                st.prefill_bodies[0]["kv_transfer_params"]["transfer_id"]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn vllm_mooncake_pull_after_prefill_never_sends_decode_after_prefill_failed() {
+        let state: Shared = Default::default();
+        let p = prefill_mock(state.clone(), 10, StatusCode::INTERNAL_SERVER_ERROR).await;
+        let d = vllm_decode_mock(state.clone()).await;
+        assert!(!run_vllm_mooncake(&p, &d, true).await.is_success());
+        assert_eq!(state.lock().unwrap().plain_hits, 0);
     }
 
     #[tokio::test]
