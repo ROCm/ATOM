@@ -381,7 +381,12 @@ def test_a_race_head_holds_its_mailbox_contract():
     from atom.models.deepseek_v41.mono import contract
 
     key = dh.DraftHeadBuild(
-        requests=4, positions=5, vocab_shard_size=16160, hidden=5120, rank_r=256,
-        tp=8, race=True,
-    )  # fmt: skip
+        requests=4,
+        positions=5,
+        vocab_shard_size=16160,
+        hidden=5120,
+        rank_r=256,
+        tp=8,
+        race=True,
+    )
     contract.check_draft_head((key, None))
