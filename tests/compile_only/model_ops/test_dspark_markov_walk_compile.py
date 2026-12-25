@@ -5,9 +5,10 @@
 at the Kimi-K3.1 DSpark draft's shapes (vocab 163840 over TP8, Markov rank
 512, 7 positions) with the arguments plugin_poc's k3-markov-shard-provider
 launches it with (option ``draft_markov_walk``): one request and
-``MAX_ROWS``, both wait arms. Nothing in ATOM launches the kernel; its ids
-are checked against the per-position ops on GPUs by plugin_poc's op test
-(``op_tests/test_k3_markov_walk.py``)."""
+``MAX_ROWS``, both wait arms, both W2 arms and the clock stamps. Nothing in
+ATOM launches the kernel; its ids are checked against the per-position chain
+on one GPU by tests/gpu/model_ops/test_dspark_markov_walk.py, and across 8
+GPUs by plugin_poc's op test (``op_tests/test_k3_markov_walk.py``)."""
 
 import pytest
 import torch
@@ -23,9 +24,18 @@ def _own_cache(monkeypatch, tmp_path):
     monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path))
 
 
-@pytest.mark.parametrize("num_rows", [1, 4])
-@pytest.mark.parametrize("poll_loads", [False, True])
-def test_walk_compiles_at_the_k3_draft_shapes(num_rows, poll_loads):
+@pytest.mark.parametrize(
+    "num_rows, poll_loads, resident, trace",
+    [
+        (1, False, True, False),
+        (4, False, True, False),
+        (1, True, True, False),
+        (4, True, True, False),
+        (4, True, False, False),  # W2 streamed per position (`_walk_logits`)
+        (1, True, True, True),  # the clock stamps
+    ],
+)
+def test_walk_compiles_at_the_k3_draft_shapes(num_rows, poll_loads, resident, trace):
     import triton
 
     from atom.model_ops import dspark_markov_walk as walk
@@ -81,8 +91,8 @@ def test_walk_compiles_at_the_k3_draft_shapes(num_rows, poll_loads):
         "BLOCK_K": BLOCK_K,
         "BLOCK_TILE": triton.next_power_of_2(num_tiles),
         "RANK_P2": MARKOV_RANK,
-        "W2_RESIDENT": True,
-        "TRACE": False,
+        "W2_RESIDENT": resident,
+        "TRACE": trace,
         "POLL_LOADS": poll_loads,
         "num_warps": geometry.num_warps,
         "num_stages": 2,

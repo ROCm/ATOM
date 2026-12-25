@@ -10,8 +10,10 @@ rank's address) and the checks.
 
 ATOM samples the block one position at a time (`dspark_markov_argmax`, stage 1
 over V tiles and stage 2; over a vocab shard `dspark_markov_argmax_tp` adds the
-exchange of each rank's ``(max, id)``). This kernel walks all ``T`` positions
-in one launch: one program a V tile of this rank's vocab shard, as stage 1
+exchange of each rank's ``(max, id)``), or in one launch where
+`dspark_markov_persistent` fits (MiniMax-M3.1: TP 4, Markov rank 256 held in
+registers). This kernel walks all ``T`` positions in one launch at Kimi-K3.1's
+TP 8 and rank 512: one program a V tile of this rank's vocab shard, as stage 1
 tiles it, and a position is
 
 1. the tile's biased logits and their (max, lowest id): stage 1's GEMV and
@@ -302,7 +304,7 @@ def _markov_walk_kernel(
         # pick over the ranks
         # Unmasked, the lanes past the mailbox re-reading a live slot: a masked
         # atomic is a divergent branch, and with the cross-warp sum below the
-        # loop became irreducible and a wave never met its barrier (run 6).
+        # loop became irreducible and a wave never met its barrier.
         slots = (
             ws_ptr
             + MBOX
