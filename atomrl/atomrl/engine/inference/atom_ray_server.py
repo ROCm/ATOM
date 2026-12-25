@@ -122,6 +122,12 @@ class ATOMRayServer:
         kwargs = dict(self.engine_kwargs)
         kwargs.setdefault("model", self.model_name)
         self._normalize_speculative_config(kwargs)
+        if self.draft_cotraining_enabled and "speculative_config" not in kwargs:
+            raise ValueError(
+                "draft co-training needs a speculative draft in the rollout "
+                "engine (method / draft_model / num_speculative_tokens); "
+                "without one a joint weight publication can never complete"
+            )
         kwargs.setdefault("master_addr", self._get_node_ip())
         kwargs.setdefault("port", self._get_free_port())
         self._pin_cudagraph_mode(kwargs)
@@ -350,6 +356,11 @@ class ATOMRayServer:
             "kv_residency_ready": self._kv_residency_ready,
             "sleep_incomplete": self._sleep_incomplete,
         }
+
+    def get_weight_sync_status(self) -> list[dict]:
+        """Per-engine fence state, including any scope still held inconsistent
+        (a stuck ``joint_draft_pending`` shows up here)."""
+        return self.engine.get_weight_sync_status()
 
     def prepare_joint_weight_update(self, version: int) -> bool:
         """Fence generation before a manager starts a multi-replica reload."""

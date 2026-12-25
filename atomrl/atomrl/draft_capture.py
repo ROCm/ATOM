@@ -134,6 +134,10 @@ def _post_layer_residual(module: nn.Module, output: Any) -> torch.Tensor:
     if isinstance(auxiliary, torch.Tensor):
         return auxiliary
     if isinstance(output, torch.Tensor):
+        if output.dim() == 4 and output.shape[0] == 2:
+            # ATOMRL_CONSISTENT layers return torch.stack((hidden, residual)):
+            # the un-normed residual stream HF Qwen3 emits is their sum.
+            return output[0] + output[1]
         return output
     raise DraftCaptureError(
         f"layer {type(module).__name__} did not expose a tensor residual stream"

@@ -562,20 +562,31 @@ class _AtomicEngine(BaseEngine):
 
 
 @pytest.mark.parametrize(
-    ("policy_finite", "draft_finite", "expected_steps"),
-    [(True, True, 1), (False, True, 0), (True, False, 0), (True, 0.0, 0)],
+    ("policy_finite", "draft_finite", "policy_steps", "draft_steps"),
+    [
+        (True, True, 1, 1),
+        # A bad policy gradient skips both: one bad batch updates neither.
+        (False, True, 0, 0),
+        # The draft never gates the policy: a non-finite or empty (exactly 0)
+        # draft gradient skips only the draft.
+        (True, False, 1, 0),
+        (True, 0.0, 1, 0),
+    ],
 )
-def test_atomic_policy_and_draft_step(policy_finite, draft_finite, expected_steps):
+def test_draft_gradient_never_blocks_the_policy_step(
+    policy_finite, draft_finite, policy_steps, draft_steps
+):
     engine = _AtomicEngine(policy_finite, draft_finite)
     output = engine.train_batch({}, lambda *_: None)
     policy_scheduler_epoch = engine.policy_scheduler.last_epoch
     engine.lr_scheduler = engine.policy_scheduler
     FSDP2Engine.lr_scheduler_step(engine)
 
-    assert engine.policy_steps == expected_steps
-    assert engine.draft_steps == expected_steps
-    assert engine.last_optimizer_step_applied is bool(expected_steps)
-    assert output["metrics"]["optimizer_step_applied"] == float(expected_steps)
+    assert engine.policy_steps == policy_steps
+    assert engine.draft_steps == draft_steps
+    assert engine.last_optimizer_step_applied is bool(policy_steps)
+    assert output["metrics"]["optimizer_step_applied"] == float(policy_steps)
+    assert output["metrics"]["draft/optimizer_step_applied"] == float(draft_steps)
     assert output["metrics"]["grad_norm"] == pytest.approx(
         1.0 if policy_finite else float("nan"), nan_ok=True
     )
@@ -587,9 +598,13 @@ def test_atomic_policy_and_draft_step(policy_finite, draft_finite, expected_step
         ),
         nan_ok=True,
     )
-    assert engine.draft_trainer.scheduler.last_epoch == expected_steps
-    assert engine.policy_scheduler.last_epoch == policy_scheduler_epoch + expected_steps
-    if not expected_steps:
+    assert engine.draft_trainer.scheduler.last_epoch == draft_steps
+    assert engine.policy_scheduler.last_epoch == policy_scheduler_epoch + policy_steps
+    # One joint version per applied policy step; the draft counter follows its
+    # own optimizer.
+    assert engine.draft_trainer.joint_local_version == policy_steps
+    assert engine.draft_trainer.completed_steps == draft_steps
+    if not draft_steps:
         assert engine.draft_trainer.weight_provider._snapshot is None
 
 
@@ -614,9 +629,8 @@ def test_draft_train_batch_exception_releases_snapshot_and_gradients():
     )
 
 
-def test_draft_optimizer_exception_leaves_policy_and_schedulers_untouched():
+def test_draft_optimizer_exception_after_policy_step_is_fail_stop():
     engine = _AtomicEngine()
-    policy_scheduler_epoch = engine.policy_scheduler.last_epoch
     draft_scheduler_epoch = engine.draft_trainer.scheduler.last_epoch
 
     def fail_draft_step():
@@ -624,16 +638,15 @@ def test_draft_optimizer_exception_leaves_policy_and_schedulers_untouched():
 
     engine.draft_trainer.apply_optimizer_step = fail_draft_step
 
-    with pytest.raises(RuntimeError, match="draft optimizer failed"):
+    with pytest.raises(RuntimeError, match="restart worker from the last checkpoint"):
         engine.train_batch({}, lambda *_: None)
 
-    assert engine.policy_steps == 0
+    assert engine.policy_steps == 1
     assert engine.draft_steps == 0
-    assert engine.policy_scheduler.last_epoch == policy_scheduler_epoch
     assert engine.draft_trainer.scheduler.last_epoch == draft_scheduler_epoch
 
 
-def test_policy_optimizer_exception_after_draft_step_is_fail_stop():
+def test_policy_optimizer_exception_leaves_the_draft_untouched():
     engine = _AtomicEngine()
     draft_scheduler_epoch = engine.draft_trainer.scheduler.last_epoch
 
@@ -642,11 +655,12 @@ def test_policy_optimizer_exception_after_draft_step_is_fail_stop():
 
     engine.optimizer_apply_step = fail_policy_step
 
-    with pytest.raises(RuntimeError, match="restart worker from the last checkpoint"):
+    with pytest.raises(ValueError, match="policy optimizer failed"):
         engine.train_batch({}, lambda *_: None)
 
-    assert engine.draft_steps == 1
+    assert engine.draft_steps == 0
     assert engine.draft_trainer.scheduler.last_epoch == draft_scheduler_epoch
+    assert engine.draft_trainer.joint_local_version == 0
 
 
 def test_disabled_engine_behavior_is_unchanged():
@@ -733,6 +747,106 @@ def test_online_draft_rejects_sft():
             {"log_probs": torch.ones(1, 1)},
             {"attention_mask": torch.ones(1, 2)},
         )
+
+
+def _nested_draft_config(**overrides):
+    values = {
+        "architectures": ["Qwen3DSparkModel"],
+        "hidden_size": 4,
+        "vocab_size": 11,
+        "num_attention_heads": 2,
+        "num_key_value_heads": 1,
+        "head_dim": 2,
+        "num_hidden_layers": 1,
+        "intermediate_size": 8,
+        "block_size": 3,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 10000,
+        "max_position_embeddings": 64,
+        "markov_rank": 2,
+        "dflash_config": {"target_layer_ids": [0, 2], "mask_token_id": 10},
+    }
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def test_nested_dflash_config_taps_are_validated_against_the_policy_taps():
+    from atomrl.draft_trainer import _validate_geometry
+
+    policy_config = SimpleNamespace(hidden_size=4, vocab_size=11, num_hidden_layers=3)
+
+    _validate_geometry(_nested_draft_config(), policy_config, (0, 2))
+    with pytest.raises(ValueError, match="do not match"):
+        _validate_geometry(_nested_draft_config(), policy_config, (1, 2))
+
+
+def _build_from_hf_config(monkeypatch, hf_config, factory=None):
+    monkeypatch.setattr(
+        "huggingface_hub.snapshot_download", lambda **kwargs: "/snapshots/draft"
+    )
+    return build_qwen3_dspark_trainer(
+        _Policy(),
+        SimpleNamespace(
+            hidden_size=4,
+            vocab_size=11,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=2,
+            num_hidden_layers=3,
+            intermediate_size=8,
+            rms_norm_eps=1e-6,
+            rope_theta=10000,
+            max_position_embeddings=64,
+        ),
+        _draft_config(model_name="draft", target_layer_ids=[0, 2], num_anchors=2),
+        total_steps=1,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        config_loader=lambda path: hf_config,
+        model_factory=factory or (lambda **kwargs: _Draft()),
+        checkpoint_loader=lambda model, path: None,
+        optimizer_builder=lambda model, config, *, total_steps, learning_rate=None: (
+            torch.optim.SGD(model.parameters(), lr=0.1),
+            torch.optim.lr_scheduler.LambdaLR(
+                torch.optim.SGD(model.parameters(), lr=0.1), lambda _: 1.0
+            ),
+        ),
+        world_size=2,
+        fsdp_config={
+            "param_dtype": "bf16",
+            "reduce_dtype": "fp32",
+            "param_offload": False,
+            "reshard_after_forward": False,
+            "strategy": "replicate",
+        },
+        distributed_wrapper=lambda model, config: model,
+    )
+
+
+def test_nested_dflash_config_mask_token_reaches_the_model(monkeypatch):
+    seen = {}
+
+    def factory(**kwargs):
+        seen.update(kwargs)
+        return _Draft()
+
+    trainer = _build_from_hf_config(monkeypatch, _nested_draft_config(), factory)
+
+    assert trainer.mask_token_id == 10
+    assert seen["mask_token_id"] == 10
+    assert seen["markov_rank"] == 2
+
+
+def test_builder_refuses_a_draft_without_a_mask_token(monkeypatch):
+    config = _nested_draft_config(dflash_config={"target_layer_ids": [0, 2]})
+
+    with pytest.raises(ValueError, match="mask_token_id"):
+        _build_from_hf_config(monkeypatch, config)
+
+
+def test_builder_refuses_a_draft_without_a_block_size(monkeypatch):
+    with pytest.raises(ValueError, match="block_size"):
+        _build_from_hf_config(monkeypatch, _nested_draft_config(block_size=None))
 
 
 def test_builder_strictly_validates_geometry_loads_and_full_shards(monkeypatch):
@@ -971,6 +1085,7 @@ def test_builder_keeps_local_checkpoint_directory(tmp_path):
             num_hidden_layers=1,
             intermediate_size=8,
             target_layer_ids=[0, 2],
+            block_size=3,
             mask_token_id=10,
         ),
         model_factory=_DraftBuilder,

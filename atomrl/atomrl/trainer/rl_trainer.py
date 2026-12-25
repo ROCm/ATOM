@@ -2096,16 +2096,17 @@ class RLTrainer:
             if (
                 not one_step
                 or backend != "shared_folder"
-                or workers != 4
-                or replicas != 4
+                or workers < 1
+                or workers != replicas
                 or tp != 1
                 or dp != 1
                 or manager_actor_wg is not self._rollout_wg
             ):
                 raise ValueError(
                     "separated online draft co-training currently requires the "
-                    "one-step 4-trainer + 4-rollout topology, ATOM TP=1/DP=1, "
-                    "and weight_sync.backend='shared_folder'; got "
+                    "one-step topology with as many ATOM replicas as trainer "
+                    "workers, ATOM TP=1/DP=1, and "
+                    "weight_sync.backend='shared_folder'; got "
                     f"one_step={one_step}, actors={workers}, replicas={replicas}, "
                     f"TP={tp}, DP={dp}, backend={backend!r}"
                 )

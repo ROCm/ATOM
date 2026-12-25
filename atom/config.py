@@ -1409,7 +1409,7 @@ def _normalize_specforge_qwen_dspark_config(hf_config: PretrainedConfig) -> bool
     if (
         getattr(hf_config, "model_type", None) != "qwen3"
         or dflash.get("projector_type") != "dspark"
-        or not getattr(hf_config, "target_layer_ids", None)
+        or not _standalone_dspark_field(hf_config, "dspark_target_layer_ids")
     ):
         return False
     hf_config.architectures = ["Qwen3DSparkModel"]

@@ -249,6 +249,29 @@ def test_direct_tensor_layer_output_is_accepted() -> None:
     assert capture.batch is not None
 
 
+class _StackedResidualLayer(nn.Module):
+    """ATOMRL_CONSISTENT layers emit torch.stack((hidden, residual))."""
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return torch.stack((hidden_states + 1, hidden_states * 0 + 10), dim=0)
+
+
+def test_consistent_stacked_layer_output_captures_hidden_plus_residual() -> None:
+    _, _, packed = _packed_inputs()
+    model = _ToyQwenForCausalLM()
+    model.model.layers[0] = _StackedResidualLayer()
+    service = DraftCaptureService(model, target_layer_ids=[0])
+
+    with service.capture(packed, torch.ones(2, 5)) as capture:
+        embedded = model.embed_tokens(packed.input_ids)
+        stacked = model.model.layers[0](embedded)
+        model.model.norm(stacked[0] + stacked[1])
+
+    assert capture.batch is not None
+    assert capture.batch.aux_hidden_states.shape[-1] == embedded.shape[-1]
+    torch.testing.assert_close(capture.batch.aux_hidden_states, embedded + 11)
+
+
 def test_hook_registration_failure_cleans_up_partial_registration(
     monkeypatch,
 ) -> None:

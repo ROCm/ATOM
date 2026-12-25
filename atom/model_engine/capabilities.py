@@ -35,6 +35,8 @@ COLLECTIVE_RPC_PROTOCOL_VERSION = 1
 # over the trainer's RDMA group.
 WEIGHT_RELOAD_FEATURE = "weight_reload"
 RDMA_WEIGHT_RECEIVE_FEATURE = "rdma_weight_receive"
+# A joint target+draft publication needs the draft to be reloadable too.
+DRAFT_WEIGHT_RELOAD_FEATURE = "draft_weight_reload"
 # Releases that free storage. A resident sleep can keep even weights that
 # cannot be reloaded.
 KV_RELEASE_FEATURE = "kv_release"

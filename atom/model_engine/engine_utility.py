@@ -12,6 +12,7 @@ from typing import ClassVar
 import numpy as np
 
 from atom.model_engine.capabilities import (
+    DRAFT_WEIGHT_RELOAD_FEATURE,
     KV_RELEASE_FEATURE,
     RDMA_WEIGHT_RECEIVE_FEATURE,
     WEIGHT_RELEASE_FEATURE,
@@ -410,7 +411,10 @@ class EngineUtilityHandler:
             return
         if cmd in WEIGHT_UPDATE_UTILITY_CMDS:
             starts_sync = not self._continues_weight_sync(cmd, args)
-            scope = self._weight_scope(cmd, args)
+            # A continuing bucket keeps its sync's scope. Its own `scope` field
+            # may be malformed (the refusal above is bypassed for it), and
+            # parsing it here would raise out of the engine core's busy loop.
+            scope = self._weight_scope(cmd, args) if starts_sync else self._sync_scope
             fenced = engine._weight_sync_fenced
             # Local success is not global success: another DP engine
             # can still fail this bucket. Stay fenced until CoreManager
@@ -540,6 +544,16 @@ class EngineUtilityHandler:
                 elif self._sync_joint_draft_pending:
                     self._add_inconsistent_scope(engine, _JOINT_DRAFT_PENDING)
                     remaining = self._inconsistent_scopes(engine)
+                else:
+                    # A plain policy sync abandons a joint publication whose
+                    # draft half never came; it must not stay fenced forever.
+                    # The engine carries no version: any draft-scope FINISH
+                    # also clears the marker, and the server's `proposed`
+                    # version check (ATOMRayServer) is what keeps a stale draft
+                    # from standing in for the awaited one.
+                    remaining = self._remove_inconsistent_scope(
+                        engine, _JOINT_DRAFT_PENDING
+                    )
                 self._sync_joint_draft_pending = False
                 # A sync confirms the writes. Only wake confirms that module
                 # hooks have rebound their storage and clears the sleep hold.
@@ -604,6 +618,16 @@ class EngineUtilityHandler:
             return None
         if cmd == RECEIVE_WEIGHTS_RDMA_CMD:
             return self._runner_capabilities.get(RDMA_WEIGHT_RECEIVE_FEATURE)
+        if (
+            scope == "policy"
+            and isinstance(args, dict)
+            and args.get("joint_draft_pending")
+        ):
+            draft_refusal = self._runner_capabilities.get(DRAFT_WEIGHT_RELOAD_FEATURE)
+            if draft_refusal is not None:
+                # The policy half would arm the joint fence, and only a draft
+                # sync that cannot happen here would lift it.
+                return f"cannot start a joint publication: {draft_refusal}"
         return self._runner_capabilities.get(WEIGHT_RELOAD_FEATURE)
 
     def _prepare_engine(self, engine, cmd: str, change: str | None, args) -> str | None:

@@ -912,6 +912,61 @@ def test_joint_policy_commit_keeps_engine_fenced_until_draft_commits():
     assert not engine._rl_weights_inconsistent
 
 
+def test_joint_publication_is_refused_when_the_draft_cannot_be_reloaded():
+    """Arming the joint fence is only safe when a draft sync can lift it."""
+    from atom.model_engine.capabilities import DRAFT_WEIGHT_RELOAD_FEATURE
+
+    h, mgr, out = _handler(replies=_TWO_RANKS_OK)
+    h._runner_capabilities = {DRAFT_WEIGHT_RELOAD_FEATURE: "drafter is not Qwen3"}
+    engine = _Engine()
+
+    (reply,) = _process_one(
+        h,
+        out,
+        engine,
+        "update_weights_shm",
+        {**_bucket("p1", True, "s1"), "joint_draft_pending": True},
+    )
+
+    assert "joint" in reply["error"] and "not Qwen3" in reply["error"]
+    assert [call[0] for call in mgr.calls].count("update_weights_from_shm") == 0
+    assert not engine._weight_sync_fenced
+
+
+def test_a_plain_policy_sync_abandons_an_unfinished_joint_publication():
+    h, _mgr, out = _handler(replies=_TWO_RANKS_OK)
+    engine = _Engine()
+    _process_one(
+        h,
+        out,
+        engine,
+        "update_weights_shm",
+        {**_bucket("p1", True, "s1"), "joint_draft_pending": True},
+    )
+    _process_one(
+        h,
+        out,
+        engine,
+        "finish_weight_sync",
+        {"sync_id": "s1", "completed_request_id": "p1"},
+    )
+    assert engine._weight_sync_fenced, "the draft half has not arrived"
+
+    # The draft never comes (e.g. co-training was turned off); a plain policy
+    # sync must not leave the engine fenced for good.
+    _process_one(h, out, engine, "update_weights_shm", _bucket("p2", True, "s2"))
+    _process_one(
+        h,
+        out,
+        engine,
+        "finish_weight_sync",
+        {"sync_id": "s2", "completed_request_id": "p2"},
+    )
+
+    assert not engine._weight_sync_fenced
+    assert engine._rl_inconsistent_weight_scopes == set()
+
+
 def test_policy_only_sync_without_joint_flag_still_unfences():
     h, _mgr, out = _handler(replies=_TWO_RANKS_OK)
     engine = _Engine()
@@ -1011,6 +1066,23 @@ def test_mixed_weight_scopes_cannot_continue_the_same_sync():
     )
     assert "scope" in reply["error"] and "draft" in reply["error"]
     assert [call[0] for call in mgr.calls].count("update_weights_from_shm") == 0
+    assert engine._weight_sync_fenced
+
+
+def test_malformed_scope_on_a_continuing_bucket_is_refused_not_raised():
+    h, mgr, out = _handler(replies=_TWO_RANKS_OK)
+    engine = _Engine()
+    _process_one(h, out, engine, "update_weights_shm", _bucket("p1", False))
+
+    (reply,) = _process_one(
+        h,
+        out,
+        engine,
+        "update_weights_shm",
+        {**_bucket("p2", False), "scope": "bogus"},
+    )
+
+    assert "scope" in reply["error"]
     assert engine._weight_sync_fenced
 
 

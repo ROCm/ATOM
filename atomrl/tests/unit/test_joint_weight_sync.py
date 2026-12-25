@@ -1411,7 +1411,7 @@ def test_joint_sync_rejects_separated_rollout_before_refs(monkeypatch):
     trainer, events = _controller()
     trainer._rollout_wg = object()
 
-    with pytest.raises(ValueError, match="one-step 4-trainer"):
+    with pytest.raises(ValueError, match="one-step topology"):
         trainer._sync_weights_ipc()
 
     assert events == []

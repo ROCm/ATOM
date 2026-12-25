@@ -54,6 +54,78 @@ def test_actor_views_and_ack_order(monkeypatch):
     assert events == ["ack", "a", "sync", "ack", "b", "flushed", "ack"]
 
 
+@pytest.mark.parametrize("cotraining", [True, False])
+def test_server_passes_the_joint_flag_to_the_engine_over_ipc(monkeypatch, cotraining):
+    from atomrl.engine.inference.atom_ray_server import ATOMRayServer
+
+    source = torch.arange(8, dtype=torch.uint8)
+    meta = {"shape": (4,), "dtype": torch.uint8, "offset": 4}
+    socket = Mock()
+    socket.recv_pyobj.side_effect = [
+        "handle",
+        {"bucket_meta": {"a": meta}, "is_last": True, "version": 7},
+    ]
+    ctx = Mock()
+    ctx.socket.return_value = socket
+    monkeypatch.setattr(zmq, "Context", lambda: ctx)
+    monkeypatch.setitem(
+        sys.modules,
+        "atom.rollout.weight_sync",
+        SimpleNamespace(rebuild_ipc_handle=lambda handle, device_id: source),
+    )
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda dev: None)
+    monkeypatch.setattr(torch.cuda, "ipc_collect", lambda: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    seen = {}
+
+    def load(weights, **kwargs):
+        seen.update(kwargs)
+        list(weights)
+
+    server = object.__new__(ATOMRayServer)
+    server.engine_kwargs = {"tensor_parallel_size": 1}
+    server.draft_cotraining_enabled = cotraining
+    server.engine = SimpleNamespace(load_weights=load)
+
+    server._update_weights_from_ipc_sync(version=7)
+
+    assert seen["joint_draft_pending"] is cotraining
+
+
+@pytest.mark.parametrize("cotraining", [True, False])
+def test_server_passes_the_joint_flag_to_the_engine_over_shm(monkeypatch, cotraining):
+    from atomrl.engine.inference import atom_ray_server
+    from atomrl.engine.inference.atom_ray_server import ATOMRayServer
+
+    socket = Mock()
+    socket.recv_pyobj.side_effect = [
+        {"name": "segment", "size": 1 << 20},
+        {"bucket_meta": {}, "is_last": True, "version": 7},
+    ]
+    ctx = Mock()
+    ctx.socket.return_value = socket
+    monkeypatch.setattr(zmq, "Context", lambda: ctx)
+    monkeypatch.setattr(
+        atom_ray_server.shared_memory,
+        "SharedMemory",
+        lambda name: SimpleNamespace(buf=None, close=lambda: None),
+    )
+    seen = {}
+
+    def load(weights, **kwargs):
+        seen.update(kwargs)
+
+    server = object.__new__(ATOMRayServer)
+    server.draft_cotraining_enabled = cotraining
+    server.engine = SimpleNamespace(load_weights=load)
+    server._get_zmq_handle = lambda: "ipc://unused"
+
+    server._update_weights_from_shm_sync(version=7)
+
+    assert seen["joint_draft_pending"] is cotraining
+    assert seen["mode"] == "shm"
+
+
 def _inputs():
     # Two direct sends followed by repeated reuse of a single actor slot.
     for i, size in enumerate([400000, 400000, 170000, 180000, 190000, 16]):

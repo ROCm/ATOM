@@ -120,8 +120,14 @@ class BaseEngine:
                 outputs.setdefault("metrics", {})["grad_norm"] = grad_norm
             return outputs
 
+        # The draft never gates the policy. Speculative decoding is lossless, so
+        # a stale draft costs only acceptance; a skipped policy update costs RL
+        # progress. Only a non-finite POLICY gradient skips the policy (and then
+        # the draft too, so one bad batch updates neither); a bad or empty DRAFT
+        # gradient skips just the draft, and the policy is published with the
+        # previous draft at the new version.
         self.optimizer_zero_grad()
-        step_applied = False
+        policy_applied = False
         try:
             draft_trainer.begin_train_batch()
             outputs = self.forward_backward_batch(
@@ -129,51 +135,69 @@ class BaseEngine:
             )
             policy_grad_norm = torch.as_tensor(self.optimizer_grad_norm())
             draft_grad_norm = torch.as_tensor(draft_trainer.compute_grad_norm())
-            step_applied = bool(
-                torch.isfinite(policy_grad_norm)
-                and torch.isfinite(draft_grad_norm)
-                and draft_grad_norm > 0
+            policy_ok = bool(torch.isfinite(policy_grad_norm))
+            # Exactly 0 means no valid anchor in the whole global batch.
+            draft_ok = (
+                policy_ok
+                and bool(torch.isfinite(draft_grad_norm))
+                and bool(draft_grad_norm > 0)
             )
             if torch.distributed.is_available() and torch.distributed.is_initialized():
-                decision_device = policy_grad_norm.device
                 decision = torch.tensor(
-                    int(step_applied), device=decision_device, dtype=torch.int32
+                    [int(policy_ok), int(draft_ok)],
+                    device=policy_grad_norm.device,
+                    dtype=torch.int32,
                 )
                 torch.distributed.all_reduce(
                     decision, op=torch.distributed.ReduceOp.MIN
                 )
-                step_applied = bool(decision.item())
-            if step_applied:
-                draft_trainer.apply_optimizer_step()
-                try:
-                    self.optimizer_apply_step()
-                except BaseException as exc:
-                    raise RuntimeError(
-                        "Policy optimizer failed after the draft optimizer updated; "
-                        "the worker is in fail-stop state and must restart worker "
-                        "from the last checkpoint."
-                    ) from exc
-                draft_trainer.record_joint_step()
-                draft_trainer.step_scheduler()
+                policy_ok, draft_ok = bool(decision[0]), bool(decision[1])
+                draft_ok = draft_ok and policy_ok
+            policy_applied = policy_ok
+            if policy_ok:
+                # Policy first: its failure leaves the draft untouched, so a
+                # failed step never leaves a half-applied pair.
+                self.optimizer_apply_step()
+                if draft_ok:
+                    try:
+                        draft_trainer.apply_optimizer_step()
+                    except BaseException as exc:
+                        raise RuntimeError(
+                            "Draft optimizer failed after the policy optimizer "
+                            "updated; the worker is in fail-stop state and must "
+                            "restart worker from the last checkpoint."
+                        ) from exc
+                    draft_trainer.step_scheduler()
+                else:
+                    draft_trainer.zero_grad()
+                    logger.warning(
+                        "Draft optimizer step skipped on every rank (this rank: "
+                        "draft grad norm=%s; non-finite, or exactly 0 for example "
+                        "with no valid anchors in the global batch). The policy "
+                        "step was applied and is published with the previous draft.",
+                        float(draft_grad_norm),
+                    )
+                # One joint version per applied policy step, whether or not the
+                # draft moved with it.
+                draft_trainer.record_joint_step(draft_applied=draft_ok)
             else:
                 self.optimizer_zero_grad()
                 draft_trainer.zero_grad()
                 logger.warning(
-                    "Joint policy+draft optimizer step skipped on every rank "
-                    "(this rank: policy grad norm=%s, draft grad norm=%s). The "
-                    "step is atomic: a non-finite gradient on either side, or a "
-                    "draft gradient of exactly 0 (for example no valid anchors "
-                    "in the whole global batch), skips both optimizers.",
+                    "Policy and draft optimizer steps skipped on every rank "
+                    "(this rank: policy grad norm=%s, draft grad norm=%s): the "
+                    "policy gradient is non-finite.",
                     float(policy_grad_norm),
                     float(draft_grad_norm),
                 )
-            self.last_optimizer_step_applied = step_applied
+            self.last_optimizer_step_applied = policy_applied
             if self.is_mp_src_rank_with_outputs():
                 metrics = outputs.setdefault("metrics", {})
                 assert "grad_norm" not in metrics
                 metrics["grad_norm"] = float(policy_grad_norm)
                 metrics["draft/grad_norm"] = float(draft_grad_norm)
-                metrics["optimizer_step_applied"] = float(step_applied)
+                metrics["optimizer_step_applied"] = float(policy_applied)
+                metrics["draft/optimizer_step_applied"] = float(draft_ok)
             return outputs
         except BaseException:
             self.optimizer_zero_grad()
@@ -181,7 +205,7 @@ class BaseEngine:
             self.last_optimizer_step_applied = False
             raise
         finally:
-            draft_trainer.finish_train_batch(step_applied=step_applied)
+            draft_trainer.finish_train_batch(step_applied=policy_applied)
 
     def infer_batch(
         self,

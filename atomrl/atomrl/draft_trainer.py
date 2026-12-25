@@ -1321,8 +1321,11 @@ class DraftTrainer:
             )
         return tuple(name for name, _ in self.model.named_parameters())
 
-    def record_joint_step(self) -> None:
-        self.completed_steps += 1
+    def record_joint_step(self, *, draft_applied: bool = True) -> None:
+        """One joint version per applied policy step; the draft's own optimizer
+        step count moves only when the draft stepped too."""
+        if draft_applied:
+            self.completed_steps += 1
         self.joint_local_version += 1
 
     def begin_train_batch(self) -> None:
@@ -1451,6 +1454,19 @@ def _config_value(config: Any, name: str, default: Any = None) -> Any:
     return getattr(config, name, default)
 
 
+def _draft_field(config: Any, canonical: str) -> Any:
+    """A DSpark field under any name the serving side (atom.config) accepts.
+
+    Checkpoints spell the tap ids / mask token / Markov rank as top-level
+    names, ``dspark_*`` names or under ``dflash_config``. Reading only the
+    top level would train a draft with a different tap set or mask token than
+    ATOM later serves it with.
+    """
+    from atom.config import _standalone_dspark_field
+
+    return _standalone_dspark_field(config, canonical)
+
+
 def _validate_geometry(
     draft_config: Any, policy_config: Any, target_layer_ids: tuple[int, ...]
 ) -> None:
@@ -1473,7 +1489,7 @@ def _validate_geometry(
         )
     configured_taps = tuple(
         int(value)
-        for value in (_config_value(draft_config, "target_layer_ids", ()) or ())
+        for value in (_draft_field(draft_config, "dspark_target_layer_ids") or ())
     )
     if configured_taps and configured_taps != target_layer_ids:
         raise ValueError(
@@ -1554,19 +1570,30 @@ def build_qwen3_dspark_trainer(
         "head_dim",
         hf_config.hidden_size // hf_config.num_attention_heads,
     )
-    if _config_value(hf_config, "mask_token_id") is None:
-        logger.warning(
-            "draft config declares no mask_token_id; assuming the Qwen3 DSpark "
-            "default 151669. A checkpoint that trained with another id would "
-            "train and serve with the wrong mask embedding."
+    raw_mask_token_id = _draft_field(hf_config, "dspark_noise_token_id")
+    if raw_mask_token_id is None:
+        # ATOM refuses to serve such a draft; training one would only produce
+        # weights that cannot be served with the mask embedding they learned.
+        raise ValueError(
+            "draft config declares no mask_token_id (top-level, "
+            "dspark_noise_token_id or dflash_config.mask_token_id)"
         )
-    mask_token_id = int(_config_value(hf_config, "mask_token_id", 151669))
+    mask_token_id = int(raw_mask_token_id)
     if mask_token_id < 0 or mask_token_id >= int(hf_config.vocab_size):
         raise ValueError(
             f"draft mask_token_id={mask_token_id} is outside vocab_size="
             f"{hf_config.vocab_size}"
         )
-    checkpoint_block_size = int(_config_value(hf_config, "block_size", 7))
+    checkpoint_block_size = _config_value(hf_config, "block_size", None)
+    if (
+        not isinstance(checkpoint_block_size, int)
+        or isinstance(checkpoint_block_size, bool)
+        or checkpoint_block_size <= 0
+    ):
+        raise ValueError(
+            "draft config block_size must be a positive integer, "
+            f"got {checkpoint_block_size!r}"
+        )
     model_kwargs = {
         "hidden_dim": int(hf_config.hidden_size),
         "vocab_size": int(hf_config.vocab_size),
@@ -1593,7 +1620,7 @@ def build_qwen3_dspark_trainer(
             _config_value(hf_config, "max_position_embeddings", 40960)
         ),
         "anchor_num": int(draft_config.num_anchors),
-        "markov_rank": int(_config_value(hf_config, "markov_rank", 256)),
+        "markov_rank": int(_draft_field(hf_config, "dspark_markov_rank") or 0),
         "enable_confidence_head": True,
         "mask_token_id": mask_token_id,
         "require_compiled_flex": bool(

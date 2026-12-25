@@ -13,6 +13,7 @@ import logging
 
 from atom.model_engine.capabilities import (
     COLLECTIVE_RPC_PROTOCOL_VERSION,
+    DRAFT_WEIGHT_RELOAD_FEATURE,
     KV_RELEASE_FEATURE,
     RDMA_WEIGHT_RECEIVE_FEATURE,
     WEIGHT_RELEASE_FEATURE,
@@ -67,6 +68,10 @@ class CapabilityProviderMixin:
         reload_refusal = self._reload_refusal()
         report(WEIGHT_RELOAD_FEATURE, reload_refusal)
         report(RDMA_WEIGHT_RECEIVE_FEATURE, self._rdma_receive_refusal())
+        # Only a runner that drafts has a draft to reload; reporting it for the
+        # rest would put a refusal in every plain run's READY.
+        if getattr(self, "drafter", None) is not None:
+            report(DRAFT_WEIGHT_RELOAD_FEATURE, self._draft_reload_refusal())
         # A resident sleep is allowed but frees neither resource. Only a
         # sleep that discards weights needs a way to rewrite them on wake.
         if not sleep_keeps_memory_resident(self):
@@ -83,6 +88,22 @@ class CapabilityProviderMixin:
             "features": sorted(features),
             "unavailable": unavailable,
         }
+
+    def _draft_reload_refusal(self) -> str | None:
+        """Why this rank cannot reload a draft in place, or None when it can.
+
+        A joint (target + draft) publication starts with the policy half, so a
+        rank that cannot take the draft half must refuse before the policy half
+        arms the joint fence it could never lift.
+        """
+        probe = getattr(self, "_draft_model_for_update", None)
+        if not callable(probe):
+            return "this runner has no draft weight update path"
+        try:
+            probe()
+        except Exception as exc:  # any reason the draft cannot be reloaded
+            return str(exc)
+        return None
 
     def _holds_fp8_weights(self) -> bool:
         """Whether any loaded parameter is one a weight update requantizes.
