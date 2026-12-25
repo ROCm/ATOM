@@ -42,7 +42,10 @@ from spec_lossless_reference import (
     tables,
 )
 
-from atom.model_ops.dspark_markov_argmax import dspark_markov_argmax
+from atom.model_ops.dspark_markov_argmax import (
+    PREVIOUS_ID_BUFFER_BYTES,
+    dspark_markov_argmax,
+)
 from atom.model_ops.spec_sampling.draft import (
     kernel_symbols,
     markov_sample_launch,
@@ -51,11 +54,11 @@ from atom.model_ops.spec_sampling.draft import (
 from atom.model_ops.spec_sampling.draft import markov_logits_and_tile_stats as planes
 from atom.model_ops.spec_sampling.draft.dspark_markov_sample import (
     dspark_markov_sample,
+    dspark_markov_sample_tp,
 )
 from atom.model_ops.spec_sampling.draft.markov_logits_and_tile_stats import (
     GROUP_TOKENS,
     MASKED_KEY,
-    PREVIOUS_ID_BUFFER_BYTES,
     STAT_WORDS,
     markov_logits_and_tile_stats,
     max_cta_waves,
@@ -136,9 +139,8 @@ def _assert_tokens(
             assert out[token_idx].item() == argmax[token_idx].item(), token_idx
 
 
-def test_the_sampled_op_checks_its_tables_as_the_greedy_one_does():
-    """Both ops index W2 by the logits' column: a table of another vocab must
-    raise in the sampled op too, not read the wrong rows."""
+def test_the_sampled_ops_check_tables_and_previous_id_span():
+    """Reject an incompatible vocabulary or previous-ID address range before launch."""
     num_tokens, vocab_size = 5, 64
     base, prev_ids, w1, w2 = _tables(num_tokens, vocab_size, 16, "cpu")
     store = SparseQStore.allocate(num_tokens, 8, "cpu")
@@ -164,6 +166,26 @@ def test_the_sampled_op_checks_its_tables_as_the_greedy_one_does():
         dspark_markov_sample(
             base, prev_ids, w1[:-1], w2, _ids(num_tokens, "cpu"), *rest
         )
+    for dtype, size in ((torch.int32, 4), (torch.int64, 8)):
+        stride = PREVIOUS_ID_BUFFER_BYTES // ((num_tokens - 1) * size)
+        wide_ids = torch.empty_strided(
+            (num_tokens,), (stride,), dtype=dtype, device="cpu"
+        )
+        with pytest.raises(ValueError, match="prev_ids must span less than 4 GiB"):
+            dspark_markov_sample(base, wide_ids, w1, w2, _ids(num_tokens, "cpu"), *rest)
+        tp_work = work._replace(sample_peer_bases=torch.zeros(2))
+        with pytest.raises(ValueError, match="prev_ids must span less than 4 GiB"):
+            dspark_markov_sample_tp(
+                base[:, : vocab_size // 2],
+                wide_ids,
+                w1,
+                w2,
+                _ids(num_tokens, "cpu"),
+                *rest[: -len(work)],
+                *tp_work,
+                0,
+                0,
+            )
 
 
 #: (base logits, Markov tables) formats the op reads (`LOGIT_DTYPES`,

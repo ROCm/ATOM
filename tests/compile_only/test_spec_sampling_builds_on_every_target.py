@@ -241,6 +241,7 @@ def _compile_planes(arch, markov_rank):
                 num_waves,
                 has_run_maxima,
                 True,
+                use_async_copy=arch == "gfx1250",
             )
             _compile_launcher(launcher)
             _check_plane_staging(launcher, arch, markov_rank, num_waves)

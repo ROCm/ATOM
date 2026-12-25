@@ -87,6 +87,7 @@ from atom.model_ops.tile_argmax import argmax_lowest_id, argmax_of_tiles
 # the pointer, so a tensor whose largest element offset does not fit is
 # handed to torch instead of silently wrapping.
 _MAX_INT32 = 2**31 - 1
+PREVIOUS_ID_BUFFER_BYTES = 2**32
 # An id block is one of these two; both ends of this op index with it.
 _ID_DTYPES = (torch.int32, torch.int64)
 
@@ -321,20 +322,31 @@ def check_markov_inputs(
     markov_w1: torch.Tensor,
     markov_w2: torch.Tensor,
     out: torch.Tensor,
+    *,
+    tp_size: int = 1,
+    sampled: bool = False,
 ) -> None:
     """Raise ``ValueError`` unless the inputs are a ``[B, V]`` logits block,
     ``[B]`` previous and output ids, and ``[V, r]`` W1 / W2 tables over the
-    same V. Both ops index W2 by the logits' column, so a table of another
-    vocab would read the wrong rows or past the end."""
+    same vocabulary. A sharded head supplies its local logits and whole
+    tables. The sampled op also requires the previous-ID view to fit in
+    its 32-bit byte-addressed buffer."""
     if base_logits.dim() != 2 or markov_w1.dim() != 2 or markov_w2.dim() != 2:
         raise ValueError(f"{op} expects 2-D base_logits/w1/w2")
     num_rows, vocab_size = base_logits.shape
+    vocab_size *= tp_size
     rank = markov_w2.shape[1]
-    if prev_ids.shape != (num_rows,) or prev_ids.dtype not in _ID_DTYPES:
+    prev_dtype = prev_ids.dtype
+    if prev_ids.shape != (num_rows,) or prev_dtype not in _ID_DTYPES:
         raise ValueError(
-            f"prev_ids {tuple(prev_ids.shape)} {prev_ids.dtype} is not the "
+            f"prev_ids {tuple(prev_ids.shape)} {prev_dtype} is not the "
             f"[{num_rows}] int32 or int64 an id block is made of"
         )
+    if sampled:
+        # The whole last ID must fit the resource, including its byte width.
+        limit = PREVIOUS_ID_BUFFER_BYTES // (8 if prev_dtype == torch.int64 else 4)
+        if (num_rows - 1) * prev_ids.stride(0) >= limit - 1:
+            raise ValueError(f"{op}: prev_ids must span less than 4 GiB")
     if markov_w2.shape[0] != vocab_size:
         raise ValueError(
             f"markov_w2 covers {markov_w2.shape[0]} ids but base_logits has "

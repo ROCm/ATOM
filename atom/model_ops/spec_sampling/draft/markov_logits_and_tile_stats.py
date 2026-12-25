@@ -150,6 +150,7 @@ from atom.mono.device.ops import (
     lds_dma,
     lds_dma_landed,
     lds_reads_returned,
+    lds_struct,
     mma_layout,
     permlane_swap,
     pin_s,
@@ -221,14 +222,11 @@ KERNEL_ARGS = (
 )
 _CURRENT_STREAM = fx.Stream(None)
 
-#: Pack previous-ID views whose byte span no longer fits a buffer resource.
-PREVIOUS_ID_BUFFER_BYTES = 2**32
-
 
 @functools.cache
-def _use_async_copy(has_planes: bool, direct_singleton: bool = False) -> bool:
+def _use_async_copy(has_planes: bool) -> bool:
     """Raw DMA is available for gfx1250 plane builds with the async route."""
-    return has_planes and not direct_singleton and target.arch() == "gfx1250"
+    return has_planes and target.arch() == "gfx1250"
 
 
 #: Words past a staged plane row (a token's CTA ids of one plane) in LDS: a
@@ -1014,8 +1012,8 @@ def _epilogue(
         tile_first_global_id,
     ) = epilogue_context
     keys_out, lows_out, run_max_keys, stats, num_tiles = outputs
-    first_token, tokens_in_group, plane_words_per_token, stats_words_per_token = (
-        _group_output_layout(group, num_tokens, num_tiles)
+    first_token, tokens_in_group, plane_words_per_token, _ = _group_output_layout(
+        group, num_tokens, num_tiles
     )
     live = token_in_group < tokens_in_group
     if const_expr(staging is not None):
@@ -1082,15 +1080,20 @@ def _epilogue(
         word = _stage_stat_word(num_waves, row, wave)
         st128(stage + 4 * word, stat)
     else:
-        stats_rsrc, num_stats_words = _group_output_resource(
-            stats, first_token, tokens_in_group, stats_words_per_token
+        # Keep the direct store's original extent expression so LLVM can
+        # merge the common and rare paths' statistics stores on CDNA.
+        num_stats_words = tokens_in_group * num_tiles * STAT_WORDS
+        stats_rsrc = rsrc(
+            stats + Int64(first_token) * Int64(num_tiles * STAT_WORDS * 4),
+            num_stats_words * 4,
         )
+        lead = live & (lane < 16)
         store_kept(
             stat,
             stats_rsrc,
             num_stats_words,
             (token_in_group * num_tiles + tile) * STAT_WORDS,
-            live & (lane < 16),
+            lead,
         )
 
 
@@ -1137,9 +1140,7 @@ def _lds_layout(
     }
     if _is_staged(markov_rank, num_waves, use_async_copy):
         fields["stage"] = fx.Array[Int32, 2 * _stage_words(num_waves), 16]
-    return fx.struct(
-        type("LdsLayout", (), {"__annotations__": fields, "__module__": __name__})
-    )
+    return lds_struct("LdsLayout", fields)
 
 
 def _fitting_wave_counts(
@@ -1171,6 +1172,8 @@ def build_tile_stats(
     num_waves: int,
     has_run_maxima: bool,
     has_planes: bool,
+    *,
+    use_async_copy: bool,
     direct_singleton: bool = False,
 ):
     """The launcher for a Markov rank ``markov_rank`` (any: `resident`, else
@@ -1185,7 +1188,6 @@ def build_tile_stats(
     assert markov_rank >= 1 and layout in ROW_LAYOUTS, (markov_rank, layout)
     assert table_dtype in TABLE_DTYPES.values(), table_dtype
     assert has_planes or not has_run_maxima
-    use_async_copy = _use_async_copy(has_planes, direct_singleton)
     assert num_waves in _fitting_wave_counts(
         markov_rank, layout, logits, use_async_copy
     ), (
@@ -2054,6 +2056,7 @@ def tile_stats_launcher(
     has_run_maxima,
     has_planes,
     *,
+    use_async_copy: bool = False,
     direct_singleton=False,
 ):
     """Construct the same specialization for occupancy, precompile and launch."""
@@ -2068,7 +2071,8 @@ def tile_stats_launcher(
         num_waves,
         has_run_maxima,
         has_planes,
-        direct_singleton,
+        use_async_copy=use_async_copy,
+        direct_singleton=direct_singleton,
     )
 
 
@@ -2107,10 +2111,9 @@ def launch_args(
     has_run_maxima = run_max_keys is not None
     # The rank-256 singleton is faster with direct stores. The measured
     # rank-512 singleton benefits from the async and staged path.
-    direct_singleton = (
-        num_tokens == 1 and markov_rank == 256 and _use_async_copy(has_planes)
-    )
-    use_async_copy = _use_async_copy(has_planes, direct_singleton)
+    capable = _use_async_copy(has_planes)
+    direct_singleton = num_tokens == 1 and markov_rank == 256 and capable
+    use_async_copy = capable and not direct_singleton
     assert (lows is not None) == has_planes and (has_planes or not has_run_maxima)
     planes = [(keys, num_plane_ids), (lows, num_plane_ids)] if has_planes else []
     if has_run_maxima:
@@ -2138,6 +2141,7 @@ def launch_args(
                 num_waves,
                 has_run_maxima,
                 has_planes,
+                use_async_copy=use_async_copy,
                 direct_singleton=direct_singleton,
             ),
             base_logits.data_ptr(),
@@ -2195,7 +2199,7 @@ def markov_logits_and_tile_stats(
     """Launch over ``base_logits`` ``[num_tokens, vocab_size]`` (`LOGIT_DTYPES`,
     ids ``vocab_start`` on of W2) into ``keys``, ``lows``, ``run_max_keys``
     and ``stats`` (`launch_args`). The caller keeps the live previous IDs
-    within `PREVIOUS_ID_BUFFER_BYTES`."""
+    within the sampled op's 4 GiB byte-offset limit."""
     _run_compiled(
         *launch_args(
             base_logits,

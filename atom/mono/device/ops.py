@@ -1360,6 +1360,20 @@ def words4(ptr, at, cache_modifier=0):
     )
 
 
+def lds_struct(name, fields):
+    """An LDS struct of the given named fields, in order."""
+    return fx.struct(
+        type(name, (), {"__annotations__": fields, "__module__": __name__})
+    )
+
+
+def lds_union(name, members):
+    """An LDS union of the given named member structs."""
+    return fx.union(
+        type(name, (), {"__annotations__": members, "__module__": __name__})
+    )
+
+
 def lds_bytes(struct) -> int:
     """The LDS an ``fx.struct`` class takes, alignment included."""
     return struct.__dsl_size_of__()
