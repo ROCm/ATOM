@@ -1945,3 +1945,58 @@ def test_the_torch_cap_gets_the_profiled_activation_peak(monkeypatch, runner_mod
     monkeypatch.setenv("ATOM_TORCH_CAP_HEADROOM_GIB", "6")
     runner._cap_torch_allocator(5 << 30)
     assert seen == [(6.0, 12 << 30, 5 << 30)]
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("ahead", [0, 2])
+def test_get_num_blocks_sizes_a_state_slot_for_every_receive_ahead(
+    monkeypatch, runner_module, mixed, ahead
+):
+    from atom.model_engine.kv_block import STATE_SLOT_CLASS
+
+    policy = {"enabled": True, "num_reserved_decode_tokens": 512}
+    if ahead:
+        policy["num_receives_ahead"] = ahead
+    counts = []
+    plan_pools = runner_module.plan_pools
+    monkeypatch.setattr(
+        runner_module,
+        "plan_pools",
+        lambda specs, total, n: counts.append(n) or plan_pools(specs, total, n),
+    )
+    runner, _ = _budgeted_runner(
+        monkeypatch,
+        runner_module,
+        paged_state=True,
+        daemon_extra_gib=0,
+        keeps_request_state=False,
+        kv_transfer_config={**_CONSUMER, "pd_admission": policy},
+        state_transfer_slots=0,
+    )
+    runner.config.enable_mixed_prefill_decode = mixed
+    result = runner.get_num_blocks()
+    assert counts == [runner.config.max_num_seqs + ahead] * (1 + mixed)
+    assert result["pool_entries"][STATE_SLOT_CLASS] == 4 + ahead
+
+
+@pytest.mark.parametrize("ahead", [0, 2])
+def test_an_out_of_memory_hint_counts_the_receives_ahead(
+    monkeypatch, runner_module, ahead
+):
+    policy = {"enabled": True, "num_reserved_decode_tokens": 512}
+    if ahead:
+        policy["num_receives_ahead"] = ahead
+    runner, _ = _budgeted_runner(
+        monkeypatch,
+        runner_module,
+        paged_state=True,
+        daemon_extra_gib=0,
+        keeps_request_state=False,
+        kv_transfer_config={**_CONSUMER, "pd_admission": policy},
+    )
+    runner.config.enable_mixed_prefill_decode = False
+    runner.config.max_num_seqs = 1 << 30  # its state alone is past the budget
+    with pytest.raises(RuntimeError, match="reduce --max-num-seqs") as refused:
+        runner.get_num_blocks()
+    counted = "plus 2 the KV connector holds ahead" in str(refused.value)
+    assert counted == bool(ahead)

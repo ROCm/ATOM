@@ -10,7 +10,8 @@ There are exactly two pools, distinguished by what their size scales with:
               sliding window, the DeepSeek-V4 compressor ring, GDN/Mamba
               recurrent state. Classification follows the scaling, not the
               addressing: what puts a class in STATE is that its total is
-              `max_num_seqs * per_req`, whatever the rows are indexed by.
+              `requests * per_req`, whatever the rows are indexed by:
+              `max_num_seqs`, plus those the KV connector holds ahead.
 
 A pool is a budget region, not a single entry size. Inside one pool there can
 be several **entry classes**, each with its own index space, its own bytes
@@ -216,7 +217,8 @@ def plan_pools(
 
     Pure function — no CUDA, no config, no env. The STATE floor is reserved
     first because a request cannot run without it; the PAGE pool absorbs what
-    is left.
+    is left. ``max_num_seqs`` is the requests that hold state at once, those the
+    KV connector holds ahead of a running slot included.
 
     Raises `InsufficientPoolBudget` if the floor leaves nothing to page with.
     """

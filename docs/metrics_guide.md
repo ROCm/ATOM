@@ -109,7 +109,7 @@ Observed in each scheduler; exported per DP rank. All carry
 | `atom:prefill_request_context_tokens` | Gauge, tokens | Full input length (`num_prompt_tokens`), including cached prefixes, recorded at first real local prefill dispatch. Once per request sequence across chunks and preemption. Additional labels: `request_id`, `sequence_id`, `started_at` (Unix seconds). |
 | `atom:decode_context_tokens` | Histogram, tokens | Sum of the decode rows' logical sequence lengths per real forward. |
 | `atom:decode_request_context_tokens` | Gauge, tokens | Exact logical context length at the first real decode dispatch. One sample per request sequence, preserved across preemption. Additional labels: `request_id`, `sequence_id`, `started_at` (Unix seconds). |
-| `atom:scheduler_requests` | Gauge, requests | Requests by scheduler state. Label `state`: `running`, `waiting` (excludes KV waits), `waiting_kv` (external KV load or shared-cache prefill wait). |
+| `atom:scheduler_requests` | Gauge, requests | Requests by scheduler state. Label `state`: `running`, `waiting` (excludes KV waits), `waiting_kv` (external KV load or shared-cache prefill wait; with `pd_admission`'s `num_receives_ahead`, also a landed P/D receive's wait for a running slot). |
 | `atom:scheduler_kv_cache_blocks` | Gauge, blocks | KV block pool by state. Label `state`: `used`, `evictable`, `vacant`, `total`, where `used + evictable + vacant = total`. |
 
 Batch context histograms use fixed buckets through 8,589,934,592 tokens
@@ -193,7 +193,7 @@ Summed across DP ranks by `LLMEngine.get_metrics_statistics()`.
 | Metric | Type / unit | Definition |
 | --- | --- | --- |
 | `atom:requests_running` / `atom:requests_waiting` | Gauge, requests | Requests running / waiting across DP ranks. |
-| `atom:requests_parked_kv_load` | Gauge, requests | Requests parked for an external KV load. |
+| `atom:requests_parked_kv_load` | Gauge, requests | Requests parked for an external KV load. With `pd_admission`'s `num_receives_ahead`, also the P/D receives that have landed and wait for a running slot. |
 | `atom:requests_partial_prefill` | Gauge, requests | Requests currently in chunked prefill. |
 | `atom:kv_cache_blocks_used` / `_free` / `_total` / `_indexed` | Gauge, blocks | Aggregate KV block pool. `indexed` = blocks reachable by prefix hash; it spans both in-use and free blocks and is **not** an occupancy figure. |
 | `atom:kv_cache_usage_ratio` | Gauge, ratio | Fraction of KV blocks currently allocated. |

@@ -37,6 +37,7 @@ import numpy as np
 
 from atom.config import Config
 from atom.kv_transfer.disaggregation import KVConnectorOutput, kv_config_has_producer
+from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 from atom.kv_transfer.disaggregation.pd_admission import PdAdmissionController
 from atom.kv_transfer.disaggregation.types import produced_no_handoff
 from atom.kv_transfer.offload import _l1_stats
@@ -1400,6 +1401,8 @@ class Scheduler:
         self._schedule_tick: int = 0
 
         self._num_parked_remote_kv: int = 0
+        # Requests the KV connector lets hold KV past `max_num_seqs`.
+        self._num_requests_ahead = KVConnectorFactory.num_requests_ahead(config)
 
         # Under PP the head keeps several batches in flight, so schedule() must
         # advance chunked-prefill progress itself rather than defer it to
@@ -1882,7 +1885,7 @@ class Scheduler:
                 for seq in self.waiting:
                     if (
                         admission.num_batched_tokens >= budget
-                        # Past here the decision only rejects, parks or stops.
+                        # Past here no request takes prefill rows.
                         or admission.num_running >= self.max_num_seqs
                     ):
                         break
@@ -1992,7 +1995,12 @@ class Scheduler:
                 admission.prefix_bypass_left -= 1
             return _PARK_COUNTED
         if admission.num_running >= self.max_num_seqs:
-            return AdmissionDecision(AdmissionAction.STOP)
+            if not (self._num_requests_ahead and self._runs_no_prefill(seq)):
+                return AdmissionDecision(AdmissionAction.STOP)
+            if seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS:
+                # Pulled ahead of a free slot, landed or not: it keeps its
+                # place while the receives behind it may start.
+                return _PARK_COUNTED
         if seq.id in self._early_load.entries and self._still_loading(seq):
             # Its early load is in flight: nothing to prefill yet.
             return _PARK_COUNTED
@@ -2064,9 +2072,8 @@ class Scheduler:
             return AdmissionDecision(AdmissionAction.REJECT, reason=_NO_MEDIA_REJECTION)
 
         bm = self.block_manager
-        seats_full = (
-            admission.num_running + admission.num_parked_remote_kv >= self.max_num_seqs
-        )
+        resident = admission.num_running + admission.num_parked_remote_kv
+        seats_full = resident >= self.max_num_seqs
         if offload_resume:
             # It owns its blocks: nothing to allocate or probe. A replayed hit
             # resumes as one: the forward replays below where the load left
@@ -2083,7 +2090,10 @@ class Scheduler:
                     if admission.stop_when_uncertain:
                         return AdmissionDecision(AdmissionAction.STOP)
                 needs_remote_load = False
-            elif needs_remote_load and seats_full:
+            elif (
+                needs_remote_load
+                and resident >= self.max_num_seqs + self._num_requests_ahead
+            ):
                 return AdmissionDecision(AdmissionAction.STOP)
             # The cache hit first, so the budget sees the real remaining count.
             if admission.is_walk:
@@ -3799,11 +3809,14 @@ class Scheduler:
             admission.num_batched_tokens = num_batched_tokens
             admission.num_running = len(self.running)
             admission.num_parked_remote_kv = self._num_parked_remote_kv
-            if self._muse_admission:
-                if len(self.running) >= self.max_num_seqs:
-                    break
+            running_full = len(self.running) >= self.max_num_seqs
+            if self._muse_admission and not running_full:
                 seq = self.admission_policy.take_shortest(self)
+            elif self._muse_admission and not self._num_requests_ahead:
+                break
             else:
+                # Arrival order; for Muse Spark, only the KV pulls of a full
+                # instance, which its shortest-first order is not for.
                 seq = self.waiting.popleft()
             heads_left -= 1
             decision = self._admission_decision(seq, admission)
@@ -4087,7 +4100,7 @@ class Scheduler:
                 len(self.waiting),
                 len(self.running),
                 len(self.running) + self._num_parked_remote_kv,
-                self.max_num_seqs,
+                self.max_num_seqs + self._num_requests_ahead,
                 self._kv_usage(),
             )
 
