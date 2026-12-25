@@ -1945,6 +1945,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # where Qwen Mono serves the deployment (`atom/models/qwen38/mono/ple.py`),
     # which ignores it.
     "ATOM_ENGRAM_UVA": lambda: os.getenv("ATOM_ENGRAM_UVA", "1") == "1",
+    # Opt in to ROCr IPC for the node's shared DP Engram tables.
+    "ATOM_ENGRAM_DP_IPC": lambda: _flag_env("ATOM_ENGRAM_DP_IPC"),
     # Where the compressed-vocab table is cached between runs. The table is
     # reproducible from the tokenizer, so this only trades startup time for
     # disk; point it at shared storage to let several servers build it once.

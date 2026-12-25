@@ -1498,13 +1498,8 @@ def test_tp_shards_are_not_shared(monkeypatch):
 
 
 class FakeNodeShare:
-    """A `NodeShare` without a process group. Its first `all_gather` (the
-    ranks' `/proc` domains) answers `domains` (a peer's, by rank; this rank's
-    own by default), the second `handles` (a peer's ROCr IPC handle of its
-    node's tables; None by default, no IPC: the memfd segments), the third
-    `peers` (a peer's `(pid, fd)` segment), each with this rank's input in its
-    own slot; `agree` answers its input, except on its `refuse_agreement`-th
-    call (a peer's refusal)."""
+    """Return peers' domains, IPC handles when enabled, and memfd segments.
+    Peers follow this rank's IPC setting. `agree` can model a peer refusal."""
 
     def __init__(
         self, rank=0, peers=None, domains=None, refuse_agreement=None, handles=None
@@ -1521,8 +1516,11 @@ class FakeNodeShare:
     def all_gather(self, value):
         self.gathers += 1
         if self.gathers == 1:
-            answer = {r: self.domains.get(r, value) for r in self.peers}
-        elif self.gathers == 2:
+            domain, self.ipc_enabled = value
+            answer = {
+                r: (self.domains.get(r, domain), self.ipc_enabled) for r in self.peers
+            }
+        elif self.gathers == 2 and self.ipc_enabled:
             answer = {r: self.handles.get(r) for r in self.peers}
         else:
             answer = self.peers
@@ -1571,6 +1569,7 @@ def record_mappings(monkeypatch):
 def shared_cudart(monkeypatch):
     """The memfd segments' runtime: registration through `FakeCudart`, and no
     ROCr IPC handle on this rank, whatever this machine has."""
+    monkeypatch.delenv("ATOM_ENGRAM_DP_IPC", raising=False)
     cudart = FakeCudart()
     monkeypatch.setattr(torch.cuda, "cudart", lambda: cudart)
     monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
@@ -1581,6 +1580,9 @@ def shared_cudart(monkeypatch):
 def test_a_shared_copy_holds_the_sources_each_on_its_own_page(
     monkeypatch, shared_cudart
 ):
+    monkeypatch.setattr(
+        _host_memory, "_shared_ipc", lambda *args: pytest.fail("IPC needs opt-in")
+    )
     opened = record_mappings(monkeypatch)
     sources = shared_sources()
     views = _host_memory.pin_rows(sources, share=FakeNodeShare())
@@ -1604,6 +1606,7 @@ HANDLE = bytes(range(32))
 def ipc(monkeypatch):
     """ROCr IPC as a GTT buffer's would answer: this rank's handle `HANDLE`,
     a peer's attach at a device address, recorded with every detach."""
+    monkeypatch.setenv("ATOM_ENGRAM_DP_IPC", "1")
     calls = {"attach": [], "detach": [], "device_bytes": []}
     allocator = FakeHostAllocator()
     monkeypatch.setattr(_host_memory, "_host_allocator", lambda: allocator)
@@ -1681,6 +1684,7 @@ def test_a_node_without_a_handle_sends_every_rank_to_the_memfd_segments(
     or a rank cannot fill or attach the buffer (its refusal at the agreement):
     every rank, on every node, takes the memfd segments, and a buffer this
     rank allocated to export goes back at once."""
+    monkeypatch.setenv("ATOM_ENGRAM_DP_IPC", "1")
     allocator = FakeHostAllocator()
     monkeypatch.setattr(_host_memory, "_host_allocator", lambda: allocator)
     monkeypatch.setattr(_host_memory, "_ipc_export", lambda ptr, nbytes: HANDLE)
@@ -1701,6 +1705,18 @@ def test_a_node_without_a_handle_sends_every_rank_to_the_memfd_segments(
     del view, views
     gc.collect()
     assert opened[0].base is None
+
+
+def test_a_peer_without_ipc_opt_in_keeps_the_group_on_memfd(monkeypatch):
+    monkeypatch.setenv("ATOM_ENGRAM_DP_IPC", "1")
+    monkeypatch.setattr(
+        _host_memory, "_shared_ipc", lambda *args: pytest.fail("a peer opted out")
+    )
+    expected = object()
+    monkeypatch.setattr(_host_memory, "_stitched_copy", lambda *args: expected)
+    share = FakeNodeShare(rank=0, peers={1: None})
+    monkeypatch.setattr(share, "all_gather", lambda local: [local, (local[0], False)])
+    assert _host_memory.pin_rows(shared_sources(), share=share) is expected
 
 
 def test_segment_bounds_cut_at_pages_and_cover_the_layout():
@@ -1861,8 +1877,8 @@ def _fill_from_file_mapped_sources(tmp_path, share):
 def test_the_ipc_owner_drops_the_checkpoint_pages_it_fills_from(
     monkeypatch, ipc, tmp_path
 ):
-    """The node's first rank fills the whole layout itself on the default
-    route, and drops each source's pages as it copies them."""
+    """With IPC enabled, the owner fills the whole layout and drops each
+    source's pages as it copies them."""
     share = FakeNodeShare(rank=0, peers={1: None})
     views = _fill_from_file_mapped_sources(tmp_path, share)
     assert ipc["attach"] == [] and len(ipc["allocator"].live) == 1
