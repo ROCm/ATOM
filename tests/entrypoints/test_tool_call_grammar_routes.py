@@ -10,13 +10,17 @@ step only records what it was asked to hold.
 
 import asyncio
 import json
+from types import SimpleNamespace
 
 import pytest
 
 from atom.entrypoints.openai import api_server
 from atom.entrypoints.openai.serving_anthropic import anthropic_to_openai_tool_choice
 from atom.entrypoints.openai.tool_parser.kimi_k3_tool_parser import KimiK3Parser
-from atom.structured_output.validation import TOOL_CALL_GRAMMAR_SCHEMA
+from atom.structured_output.validation import (
+    TOOL_CALL_GRAMMAR_SCHEMA,
+    validate_execution_options,
+)
 
 from . import test_pd_messages_responses as pd
 
@@ -106,19 +110,6 @@ class TestMessages:
         assert grammar[0]["tools"] == [OPENAI_WRITE]
         assert grammar[0]["tool_choice"] == "required"
 
-    def test_stop_sequences_reach_the_grammar_check(self, grammar, monkeypatch):
-        # The check runs before stops move to the answer: one with stops it
-        # cannot run is refused there, as on chat.
-        seen_stops = []
-
-        async def configure(engine, config, params, channel, **kwargs):
-            seen_stops.append(params.stop_strings)
-            return False
-
-        monkeypatch.setattr(api_server, "configure_tool_call_grammar", configure)
-        pd._messages(tools=[ANTHROPIC_WRITE], stop_sequences=["END"])
-        assert seen_stops == [["END"]]
-
     @pytest.mark.parametrize("stream", [False, True])
     def test_a_grammar_decode_error_is_an_error(self, grammar, monkeypatch, stream):
         _finishing_with(monkeypatch, "structured_output_error")
@@ -178,6 +169,40 @@ class TestResponses:
         )
         assert response.status_code == 500
         assert "Structured decoding failed" in response.json()["error"]["message"]
+
+
+@pytest.mark.parametrize("route", ["chat", "messages", "responses"])
+def test_stop_strings_leave_the_tool_calls_held(route, grammar, monkeypatch):
+    # Stop strings are read on the answer, before the tool calls; the engine
+    # no longer carries them, so the grammar's execution check admits them.
+    # They used to turn the tool-call grammar off.
+    checked = []
+
+    async def configure(engine, config, params, channel, **kwargs):
+        validate_execution_options(SimpleNamespace(), params)
+        checked.append((params.stop_strings, channel.stops))
+        return True
+
+    monkeypatch.setattr(api_server, "configure_tool_call_grammar", configure)
+    # The stub tokenizer has no special tokens: no stop stays on the engine.
+    monkeypatch.setattr(api_server, "_special_ids", lambda _tokenizer: frozenset())
+    if route == "messages":
+        pd._messages(tools=[ANTHROPIC_WRITE], stop_sequences=["END"])
+    elif route == "responses":
+        pd._responses(
+            {"model": "m", "input": "hi", "tools": [RESPONSES_WRITE], "stop": ["END"]}
+        )
+    else:
+        pd._post(
+            "/v1/chat/completions",
+            {
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [OPENAI_WRITE],
+                "stop": ["END"],
+            },
+        )
+    assert checked == [(None, ("END",))]
 
 
 def test_a_grammar_decode_error_on_chat_is_an_error(grammar, monkeypatch):

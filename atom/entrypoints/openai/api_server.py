@@ -2769,10 +2769,13 @@ async def configure_chat_structured_output(
     multimodal=False,
     custom_stops=False,
     framed_refusal=None,
+    tool_grammar=True,
 ):
     """A chat's grammar: its response format or strict tools, else its tool calls
     held to `all_tools`, the top-level tools and those its messages declare.
-    `custom_stops`: stops given as ids, which `sampling_params` does not carry."""
+    `custom_stops`: stops given as ids, which `sampling_params` does not carry.
+    `tool_grammar=False`: the route sets the tool-call grammar itself, once its
+    stop strings are read on the answer (`configure_chat_tool_grammar`)."""
     await _configure_structured_output(
         sampling_params,
         schema,
@@ -2786,6 +2789,36 @@ async def configure_chat_structured_output(
         all_tools=all_tools,
         framed_refusal=framed_refusal,
     )
+    if tool_grammar:
+        await configure_chat_tool_grammar(
+            sampling_params,
+            schema,
+            channel,
+            all_tools=all_tools,
+            tool_choice=tool_choice,
+            strict_schemas=strict_schemas,
+            kv_transfer=kv_transfer,
+            multimodal=multimodal,
+            custom_stops=custom_stops,
+        )
+
+
+async def configure_chat_tool_grammar(
+    sampling_params,
+    schema,
+    channel,
+    *,
+    all_tools,
+    tool_choice,
+    strict_schemas=None,
+    kv_transfer=None,
+    multimodal=False,
+    custom_stops=False,
+):
+    """Tool calls held to `all_tools` (ATOM_TOOL_CALL_GRAMMAR), for a request
+    without a response format or strict tools. Run after `stops_on_the_answer`,
+    the stop strings it moved off `sampling_params` do not refuse the grammar:
+    they cut the answer, not the calls."""
     if schema is None and not strict_schemas and tool_call_parser_cls is not None:
         await configure_tool_call_grammar(
             engine,
@@ -3131,6 +3164,7 @@ async def _chat_completions(
             strict_schemas=strict_schemas,
             kv_transfer=request.kv_transfer_params,
             multimodal=_has_multimodal_content(messages),
+            tool_grammar=False,
         )
 
         _reasoning = structured_response_channel(
@@ -3141,6 +3175,16 @@ async def _chat_completions(
             _reasoning,
             sampling_params,
             tool_parser_for_request(tool_call_parser_cls, request.tools),
+        )
+        await configure_chat_tool_grammar(
+            sampling_params,
+            schema,
+            _reasoning,
+            all_tools=request_tools(request),
+            tool_choice=request.tool_choice,
+            strict_schemas=strict_schemas,
+            kv_transfer=request.kv_transfer_params,
+            multimodal=_has_multimodal_content(messages),
         )
 
         # Streaming
@@ -3810,24 +3854,21 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
                     f"template rejected it ({exc})"
                 ) from exc
             raise
-        channel = reasoning_channel(starts_in_reasoning, template_kwargs=merged_kwargs)
+        # Stop sequences end the answer, not the reasoning.
+        channel = stops_on_the_answer(
+            reasoning_channel(starts_in_reasoning, template_kwargs=merged_kwargs),
+            sampling_params,
+            tool_call_parser_cls,  # the parser this route runs, tools or not
+        )
         # Tool calls held to their schemas, as on chat (ATOM_TOOL_CALL_GRAMMAR).
-        openai_tools = anthropic_to_openai_tools(request.tools)
-        await configure_chat_structured_output(
+        await configure_chat_tool_grammar(
             sampling_params,
             None,
             channel,
-            tools=openai_tools,
-            all_tools=openai_tools,
+            all_tools=anthropic_to_openai_tools(request.tools),
             tool_choice=anthropic_to_openai_tool_choice(request.tool_choice),
             kv_transfer=kv_transfer_params,
             multimodal=multimodal_data is not None,
-        )
-        # Stop sequences end the answer, not the reasoning.
-        channel = stops_on_the_answer(
-            channel,
-            sampling_params,
-            tool_call_parser_cls,  # the parser this route runs, tools or not
         )
 
         if request.stream:
@@ -4257,12 +4298,11 @@ async def responses_create(raw_request: Request):
         _reasoning = reasoning_channel(
             starts_in_reasoning, template_kwargs=merged_kwargs
         )
-        await configure_chat_structured_output(
+        await _configure_structured_output(
             sampling_params,
             schema,
             _reasoning,
             tools=openai_tools,
-            all_tools=openai_tools,
             tool_choice=request.tool_choice,
             kv_transfer=kv_transfer_params,
             multimodal=multimodal_data is not None,
@@ -4275,6 +4315,16 @@ async def responses_create(raw_request: Request):
         # Stop strings end the answer, not the reasoning.
         _reasoning = stops_on_the_answer(
             _reasoning, sampling_params, tool_call_parser_cls
+        )
+        # Tool calls held to their schemas, as on chat (ATOM_TOOL_CALL_GRAMMAR).
+        await configure_chat_tool_grammar(
+            sampling_params,
+            schema,
+            _reasoning,
+            all_tools=openai_tools,
+            tool_choice=request.tool_choice,
+            kv_transfer=kv_transfer_params,
+            multimodal=multimodal_data is not None,
         )
 
         if request.stream:
