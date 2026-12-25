@@ -198,7 +198,8 @@ class GDNAttentionMetadata:
     # token, so `spec_state_indices_tensor` collapses to a single slot per
     # request and `slot_idx` (1-D) addresses both the checkpoint pool and the
     # record buffers.  `write_pos` is the per-slot committed-record cursor,
-    # advanced once per forward by `replayssm_commit` (never by a layer).
+    # advanced once per forward by `replayssm_commit`, or by the fused spec
+    # decode tail under ATOM_GDN_FUSED_SPEC_TAIL (never by a layer).
     replayssm: bool = False
     slot_idx: torch.Tensor | None = None  # shape: [batch,]
     write_pos: torch.Tensor | None = None  # shape: [num_slots,]
@@ -1816,7 +1817,8 @@ class GDNStateMixin(PoolRowsMixin):
         is_prefill: bool,
         commit: bool = True,
     ) -> None:
-        """Fill the ReplaySSM fields and move the record cursor exactly once.
+        """Fill the ReplaySSM fields and move the record cursor exactly once;
+        with ``commit`` false the caller moves it (`_spec_decode_tail`).
 
         The cursor advance is a *forward-level* action, not a layer-level one:
         every linear-attention layer in the step must see the same `write_pos`,

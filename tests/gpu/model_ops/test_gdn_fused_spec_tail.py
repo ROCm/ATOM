@@ -5,11 +5,10 @@
 
 Two builders run the same spec decode steps, one per path, and every buffer
 the step leaves behind -- masks, query start loc, accepted counts, the
-ReplaySSM record cursors -- must match bit for bit; a fork or a mixed batch
-keeps the separate launches. Here on the GPU (the compiled kernel); the CPU
-variant (Triton's interpreter) is
-tests/compile_only/model_ops/test_gdn_fused_spec_tail.py, whose child process
-loads this file and runs `check_fused_tail` and `check_gate` on the CPU.
+ReplaySSM record cursors -- must match bit for bit. Here on the GPU (the
+compiled kernel); tests/compile_only/model_ops/test_gdn_fused_spec_tail.py
+loads this file in a child process and runs `check_fused_tail` under Triton's
+interpreter. Which steps take the tail: tests/test_gdn_fused_spec_tail_gate.py.
 """
 
 from types import SimpleNamespace
@@ -137,37 +136,6 @@ def check_fused_tail(replay, device):
     assert addresses == [t.data_ptr() for t in buffers]
 
 
-def check_gate(fork, mixed, device):
-    """A fork or a mixed batch keeps the separate launches."""
-    builder = _builder(True, True, device)
-    builder._has_state_fork = fork
-    seen = {}
-
-    def prepare(batch, attn_metadata, **kwargs):
-        seen.update(kwargs)
-        return SimpleNamespace(spec_query_start_loc=attn_metadata.cu_seqlens_q)
-
-    def fused_tail(*args):
-        raise AssertionError("the fused tail ran")
-
-    # Instance attributes over the methods: this builder only.
-    builder.prepare_gdn_metadata = prepare
-    builder._spec_decode_tail = fused_tail
-    batch = SimpleNamespace(total_seqs_num=3 if mixed else 2, total_seqs_num_decode=2)
-    attn_metadata = SimpleNamespace(
-        cu_seqlens_q=torch.tensor([0, 5, 10, 11], dtype=torch.int32, device=device)
-    )
-    builder._attach_gdn_decode_metadata(
-        batch, attn_metadata, prepare_block_tables=False
-    )
-    assert seen["fused_spec_tail"] is False
-
-
 @pytest.mark.parametrize("replay", [True, False])
 def test_fused_tail_matches_the_separate_launches(replay):
     check_fused_tail(replay, "cuda")
-
-
-@pytest.mark.parametrize("fork, mixed", [(True, False), (False, True)])
-def test_a_fork_or_a_mixed_batch_keeps_the_separate_launches(fork, mixed):
-    check_gate(fork, mixed, "cuda")
