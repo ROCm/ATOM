@@ -1931,6 +1931,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # overriding the detected node, e.g. ATOM_NUMA_NODE="0,0,0,0,1,1,1,1". A
     # single value applies to every GPU; an index past the list takes its last.
     "ATOM_NUMA_NODE": lambda: os.getenv("ATOM_NUMA_NODE", ""),
+    # With ATOM_NUMA_BIND: narrow each worker to one L3 domain (CCD) of its
+    # node, the k-th domain for the node's k-th GPU, so no two workers share a
+    # core or an L3 and a worker's main thread always wakes on a warm L3.
+    "ATOM_NUMA_BIND_L3": lambda: os.getenv("ATOM_NUMA_BIND_L3", "0") == "1",
     # PP-boundary hidden_states/residual are TP-replicated; when on, each rank
     # sends only its 1/tp_size slice and the receiver all-gathers, cutting PP
     # link traffic by tp_size. Default on; set "0" for full-tensor sends.
