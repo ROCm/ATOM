@@ -617,7 +617,11 @@ def test_ipc_sync_refuses_fp8_quantize_on_the_safetensors_fallback() -> None:
         _ray_rollout_mgr=SimpleNamespace(num_replicas=4, servers=[]),
         _actor_wg=SimpleNamespace(num_workers=8),
         _rollout_wg=SimpleNamespace(),  # separated -> fallback
-        config=SimpleNamespace(weight_sync=WeightSyncConfig(fp8_quantize=True)),
+        _ray_vllm_engine=SimpleNamespace(enable_sleep=False),
+        config=SimpleNamespace(
+            weight_sync=WeightSyncConfig(fp8_quantize=True),
+            policy=SimpleNamespace(draft=SimpleNamespace(enabled=False)),
+        ),
     )
 
     with pytest.raises(RuntimeError, match="safetensors weight-sync fallback"):

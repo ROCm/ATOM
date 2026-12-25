@@ -48,11 +48,12 @@ def test_actor_cache_is_freed_before_receivers_start(monkeypatch) -> None:
     t.config = SimpleNamespace(
         weight_sync=SimpleNamespace(backend="auto", resolve_fp8_quantize=lambda: False),
         policy=SimpleNamespace(
+            draft=SimpleNamespace(enabled=False),
             generation=SimpleNamespace(
                 vllm_cfg=SimpleNamespace(
                     update_weights_bucket_megabytes=512, use_shm=False
                 )
-            )
+            ),
         ),
     )
     t._ray_rollout_mgr = SimpleNamespace(servers=[_Server(), _Server()], num_replicas=2)
@@ -60,6 +61,9 @@ def test_actor_cache_is_freed_before_receivers_start(monkeypatch) -> None:
     t._rollout_wg = None
     t._ray_vllm_engine = SimpleNamespace(enable_sleep=False)
     t.global_step = 0
+    t._rollout_weight_version = 0
+    t._pending_rollout_weight_version = None
+    t._joint_resume_refit_required = False
     monkeypatch.setattr(
         RLTrainer, "_ipc_endpoints_match_actors", lambda self, mgr: True
     )

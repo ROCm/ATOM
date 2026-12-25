@@ -162,23 +162,28 @@ def test_rank_local_checkpoint_serializes_ranks_with_barriers(
     )
     worker.rank = 1
     worker.world_size = 2
-    barriers = []
+    phase_gathers = []
+
+    def gather(output, obj, *, group=None):
+        if isinstance(obj, str):  # a host name: the rank-to-node layout
+            output[:] = ["node-a", "node-a"]
+        else:  # a phase's failure report: no rank failed
+            phase_gathers.append(obj)
+
     monkeypatch.setenv("ATOMRL_CHECKPOINT_FORMAT", "rank_local")
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    # The control group is a gloo group on a real run; a test has no process group.
     monkeypatch.setattr(
-        torch.distributed,
-        "all_gather_object",
-        lambda output, _, *, group=None: output.__setitem__(
-            slice(None),
-            ["node-a", "node-a"],
-        ),
+        "atomrl.workers.actor_worker.create_checkpoint_control_group",
+        lambda world_size: None,
     )
-    monkeypatch.setattr(torch.distributed, "barrier", lambda: barriers.append(1))
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
 
     assert worker.save_checkpoint(str(tmp_path), global_step=3)
 
-    assert len(barriers) == 2
+    # One writer per node per phase: two phases, each ending in a failure gather.
+    assert len(phase_gathers) == 2
     assert (tmp_path / "model_world_size_2_rank_1.pt").is_file()
 
 
@@ -196,23 +201,28 @@ def test_rank_local_checkpoint_saves_one_rank_per_node_in_parallel(
     )
     worker.rank = 1
     worker.world_size = 4
-    barriers = []
+    phase_gathers = []
+
+    def gather(output, obj, *, group=None):
+        if isinstance(obj, str):  # a host name: the rank-to-node layout
+            output[:] = ["node-a", "node-a", "node-b", "node-b"]
+        else:  # a phase's failure report: no rank failed
+            phase_gathers.append(obj)
+
     monkeypatch.setenv("ATOMRL_CHECKPOINT_FORMAT", "rank_local")
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    # The control group is a gloo group on a real run; a test has no process group.
     monkeypatch.setattr(
-        torch.distributed,
-        "all_gather_object",
-        lambda output, _, *, group=None: output.__setitem__(
-            slice(None),
-            ["node-a", "node-a", "node-b", "node-b"],
-        ),
+        "atomrl.workers.actor_worker.create_checkpoint_control_group",
+        lambda world_size: None,
     )
-    monkeypatch.setattr(torch.distributed, "barrier", lambda: barriers.append(1))
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
 
     assert worker.save_checkpoint(str(tmp_path), global_step=3)
 
-    assert len(barriers) == 2
+    # One writer per node per phase: two phases, each ending in a failure gather.
+    assert len(phase_gathers) == 2
     assert (tmp_path / "model_world_size_4_rank_1.pt").is_file()
 
 
