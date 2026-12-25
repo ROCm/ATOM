@@ -571,6 +571,9 @@ class KVConnectorOutput:
     # Final P/D metadata travels with successful receive completion. The TP
     # aggregator validates agreement and discards it on any worker failure.
     received_handoffs: dict[ReqId, PrefillHandoff] = field(default_factory=dict)
+    # P/D producer: per sending request, how many leading source blocks no
+    # decode rank reads.
+    unread_prefix: dict[ReqId, int] = field(default_factory=dict)
 
     def is_empty(self) -> bool:
         """Return True if no transfers finished on this worker."""
@@ -583,6 +586,7 @@ class KVConnectorOutput:
             and not self.failed_loading
             and not self.connector_completions
             and not self.received_handoffs
+            and not self.unread_prefix
         )
 
     def __repr__(self) -> str:

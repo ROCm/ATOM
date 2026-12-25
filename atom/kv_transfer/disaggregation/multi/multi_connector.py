@@ -404,6 +404,7 @@ class MultiConnector(KVConnectorBase):
         save_now: list = []
         completions: set = set()
         received_handoffs = {}
+        unread_prefix = {}
         for c in self._connectors:
             o = _normalize_finished(c.get_finished())
             recv |= o.finished_recving
@@ -414,6 +415,7 @@ class MultiConnector(KVConnectorBase):
             save_now.extend(o.finished_saving)
             completions |= o.connector_completions
             received_handoffs.update(o.received_handoffs)
+            unread_prefix.update(o.unread_prefix)
 
         return KVConnectorOutput(
             finished_sending=set(send_now),
@@ -424,6 +426,7 @@ class MultiConnector(KVConnectorBase):
             failed_loading=load_failed,
             connector_completions=completions,
             received_handoffs=received_handoffs,
+            unread_prefix=unread_prefix,
         )
 
     def get_finished_recv_blocks(self) -> list[int]:
@@ -951,6 +954,15 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
         return any(
             hasattr(c, "should_defer_free") and c.should_defer_free(seq)
             for c in self._connectors
+        )
+
+    def deferring_legs(self, seq: Any) -> tuple[str, ...]:
+        """Every sub's legs still holding `seq`'s blocks."""
+        return tuple(
+            leg
+            for connector in self._connectors
+            if callable(legs := getattr(connector, "deferring_legs", None))
+            for leg in legs(seq)
         )
 
     def protected_block_ids(self, seq: Any):

@@ -318,6 +318,38 @@ class _InheritingPDSched(KVConnectorSchedulerBase):
 _InheritingPDSched.__abstractmethods__ = frozenset()
 
 
+class _DeferringSub(_InheritingPDSched):
+    """A sub keeping the base `deferring_legs`, deferring what `holds` names."""
+
+    def __init__(self, is_producer=False, is_offload=False):
+        super().__init__((0, False))
+        self.is_producer, self.is_offload, self.holds = is_producer, is_offload, set()
+
+    def should_defer_free(self, seq):
+        return seq.id in self.holds
+
+
+@pytest.mark.parametrize(
+    ("send", "save", "legs"),
+    [
+        (True, False, ("send",)),
+        (False, True, ("save",)),
+        (True, True, ("send", "save")),
+        (False, False, ()),
+    ],
+    ids=["send-only", "save-only", "both", "neither"],
+)
+def test_deferring_legs_names_each_sub_that_holds_the_source(send, save, legs):
+    seq = SimpleNamespace(id=21)
+    pd = _DeferringSub(is_producer=True)
+    offload = _DeferringSub(is_offload=True)
+    if send:
+        pd.holds.add(seq.id)
+    if save:
+        offload.holds.add(seq.id)
+    assert _sched([pd, offload]).deferring_legs(seq) == legs
+
+
 def test_base_cancel_undispatched_load_defaults_to_false():
     assert KVConnectorSchedulerBase.cancels_undispatched_loads is False
     pd = _InheritingPDSched((32, True))
