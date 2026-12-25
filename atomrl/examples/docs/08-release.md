@@ -23,9 +23,13 @@ bash examples/run.sh prepare 1        # models and data, once (§8.4.3)
 bash examples/run.sh 1                # run example 1 and judge it against §8.5.1
 ```
 
-The image is built from this repository (§8.4.2 builds the same one locally). To switch
-examples, change the final digit; `bash examples/run.sh suite --tier t1`
-runs all eight one after another. `examples/run.sh` is the launcher for every example
+The examples use 261125 by default. Section 8.4.2 also shows how to build
+from your checkout with the 261209b dependencies and AITER `9afd8548`.
+To switch examples, change the final digit.
+`bash examples/run.sh suite --tier t1`
+runs every t1 example one after another: the eight DAPO examples, the one-node
+fully async and SDDD smokes, the quick start, and the plugin examples, each on its own
+image; `bash examples/run.sh list` shows the tier of each. `examples/run.sh` is the launcher for every example
 in this repository; [harness/README.md](../harness/README.md) describes it in full.
 
 The image supplies the environment; the checkout you just cloned supplies the code. The
@@ -67,21 +71,26 @@ part of the public reproduction path.
 
 ### 8.1.1 Pinned versions
 
-The release build copies ATOM, AtomRL, and Lumen from the current checkout. AITER and
-MORI come from their official ROCm repositories at the exact commits in
-`release/versions.env`. A result is therefore identified by the image digest and the
-current checkout commit. Every run prints both.
+With the default 261125 image, `run.sh` mounts your AtomRL checkout, including
+Lumen. ATOM comes from the image unless you pass `--atom-src`.
 
-| Component | Repository | Branch | Commit |
+For new builds, [`release/versions.env`](../../release/versions.env) pins the
+261209b dependencies with AITER moved to `9afd8548` (ROCm/aiter#9702). The
+build updates the base image's AITER checkout in place, takes ATOM, AtomRL
+and Lumen from the current checkout, and inherits MORI from the base image.
+
+**Component sources when running with the default 261125 image**
+
+| Component | Repository | Source | Revision |
 |---|---|---|---|
-| ATOM + AtomRL | current repository | current branch | your checkout |
-| Lumen | `atomrl/lumen` | in-tree | current checkout |
+| ATOM | `ROCm/ATOM` | baked into 261125 | `4f40b7e87` |
+| AtomRL | `atomrl/` | mounted | your checkout |
+| Lumen | `atomrl/atomrl/lumen` | mounted with AtomRL | your checkout |
 | AITER | `ROCm/aiter` | detached | `c813348adc36` |
 | MORI | `rocm/atom-dev:vllm-v0.31.0-nightly_20261119` | installed package | `amd_mori_nightly 1.2.6.dev20261119` |
 
-Both external dependencies are checked out by SHA before their submodules are
-initialized. Docker build arguments may override the repositories or SHAs explicitly;
-the defaults never follow mutable `main` or `HEAD`.
+The [validation record](../../release/VALIDATION.md) lists the two images and
+the tests run on each.
 
 ⚠️ **Swapping ATOM yourself needs two settings that AtomRL supplies rather than
 inherit**:
@@ -103,9 +112,11 @@ inherit**:
   the variable is working by `chi2_token`. ATOM's own fix is not in the pinned commit
   yet; drop this once it is.
 
-Both are inert on ATOM builds that predate the corresponding field. What the failures
-look like and why is in the comments of
-[`release/versions.env`](../../release/versions.env).
+Both are inert on ATOM builds that predate the corresponding field. What the
+`ATOM_FORCE_ATTN_TRITON` failure looks like and why is in
+[`release/VALIDATION.md`](../../release/VALIDATION.md); the `cudagraph_mode=FULL`
+failure is described with `_pin_cudagraph_mode` in
+[`atom_ray_server.py`](../../atomrl/engine/inference/atom_ray_server.py).
 
 Sleep is **not** pinned: it follows ATOM's own default, which releases the rollout's
 weights, graphs and KV pool. AtomRL used to force `sleep_keeps_memory_resident=true`
@@ -113,14 +124,13 @@ here; that pin was removed on 2026-09-16 after the failure it guarded against st
 reproducing. Releasing costs one graph recapture per step, about 1 s (2–3%), and does
 not move the published metrics.
 
-The base image is the published `rocm/atom-dev:vllm-v0.31.0-nightly_20261119`, with
+The 261125 image uses `rocm/atom-dev:vllm-v0.31.0-nightly_20261119`, with
 PyTorch `2.10.0+rocm7.2.4` and vLLM
 `0.31.1.dev0+gdb9527a46.d20261119.rocm724`. The validated additions are
 NVIDIA megatron-core `0.18.2`, ROCm Apex `daed8525`, ROCm
 TransformerEngine `6e541a10`, and flash-attention `2.8.3` (CK, built against the image's torch). On 261125 the base's own Apex 1.10.0 shadows the
 `daed8525` build, so that is the one imported
 ([VALIDATION](../../release/VALIDATION.md)).
-The full list is in [`release/versions.env`](../../release/versions.env).
 
 The container prints the HEAD of all four source trees at startup. To verify the
 software stack:
@@ -288,7 +298,9 @@ Pull it:
 docker pull rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261125
 ```
 
-That is what `run.sh` uses. Or build the same image from this repository:
+For a local build, use the current checkout and the dependency pins in
+[`release/versions.env`](../../release/versions.env): those of 261209b, with
+AITER moved to `9afd8548`.
 
 ```bash
 git clone -b main https://github.com/ROCm/ATOM.git
@@ -297,7 +309,7 @@ TAG=atomrl:release-base bash release/build_image.sh       # 45-60 min, mostly Tr
 TAG=atomrl:release-base OUT_TAG=atomrl:release bash release/precompile_kernels.sh
 ```
 
-and pass `--image release=atomrl:release` to `run.sh` (or set
+Pass `--image release=atomrl:release` to `run.sh` to select the local build (or set
 `images: {release: atomrl:release}` in a site file).
 
 `precompile_kernels.sh` needs a GPU: aiter kernels are only compiled on first use and
@@ -427,10 +439,9 @@ atomrl/output/regression/<timestamp>-<id>/             # summary.json, summary.m
 
 `DATA_ROOT` comes from the environment unless the site file sets `data_root`.
 
-The other trees in the image are editable installs too. `--atom-src` mounts an ATOM
-checkout over the image's; unlike AtomRL, ATOM, Lumen and aiter are what the reference
-values are pinned to, so a result from a swapped tree is no longer comparable with
-§8.5.1.
+The launcher mounts AtomRL and its Lumen package together. Use `--atomrl-src`
+to select both. ATOM comes from the image unless you pass `--atom-src`.
+Record the source revisions when comparing results with §8.5.1.
 
 ### 8.4.5 The manual command, without the launcher
 

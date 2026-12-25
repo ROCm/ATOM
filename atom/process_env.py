@@ -29,6 +29,7 @@ write is AITER's, not ATOM's, which is why the rule's scan does not list it.
 
 from __future__ import annotations
 
+import ctypes
 import logging
 import os
 from collections.abc import Iterator, Mapping
@@ -47,6 +48,16 @@ _METRICS_DIR_ENV = "PROMETHEUS_MULTIPROC_DIR"
 # Whether ROCr takes the driver's recommended SDMA engine for a GPU-to-GPU
 # copy, read once, as a process opens the GPU (``gpu_worker_env``).
 _SDMA_ENGINE_ENV = "HSA_ENABLE_SDMA_RECOMMENDED_ENG"
+# What rocprofiler-register exports through C setenv as HIP initializes in a
+# process (ROCm 10.3, rocprofiler-sdk); a GPU worker starts without them
+# (``gpu_worker_env``).
+_ROCPROFILER_INHERITED_ENVS = (
+    "ROCPROFILER_REGISTER_LIBRARY",
+    "HSA_TOOLS_ROCPROFILER_V1_TOOLS",
+)
+# ROCr reads these together as the worker opens the GPU.
+_USERPTR_FOR_PAGED_MEM_ENV = "HSA_USERPTR_FOR_PAGED_MEM"
+_SVM_FOR_PAGED_MEM_ENV = "HSA_SVM_FOR_PAGED_MEM"
 # The size, in MiB, from which HIP copies between pageable host memory and a
 # GPU (either direction) by registering the caller's own pages rather than
 # through its staging buffer, read once, as a process opens the GPU
@@ -81,24 +92,41 @@ def expandable_segments() -> bool:
     return on
 
 
+_libc_getenv = ctypes.CDLL(None).getenv
+_libc_getenv.argtypes = [ctypes.c_char_p]
+_libc_getenv.restype = ctypes.c_char_p
+
+
+def _getenv(name: str) -> str | None:
+    """The process's value of ``name``, as a spawned child inherits it: the C
+    environment, which also holds what a library set through C ``setenv``
+    after the interpreter started (``os.environ`` does not see that)."""
+    value = _libc_getenv(os.fsencode(name))
+    return None if value is None else os.fsdecode(value)
+
+
 def _apply(values: Mapping[str, str | None]) -> None:
     for name, value in values.items():
         if value is None:
+            # pop unsets only a name os.environ holds; unsetenv also removes
+            # one set through C setenv after start (_getenv).
             os.environ.pop(name, None)
+            os.unsetenv(name)
         else:
             os.environ[name] = value
 
 
 @contextmanager
 def scoped_env(**values: str | None) -> Iterator[None]:
-    """Inside: each variable named set to its value (None: unset); on exit,
-    raised or not, each as it was before (one unset before is unset again).
+    """Inside: each variable named set to its value (None: unset, from the C
+    environment too); on exit, raised or not, each as it was before (one unset
+    before is unset again), a value set through C ``setenv`` included.
 
     For one thread at a time: the environment is the process's, and a block
     restores what it saw on entry, so overlapping blocks on several threads
     undo each other's values. Threads that need a value share one block
     around all of them."""
-    before = {name: os.environ.get(name) for name in values}
+    before = {name: _getenv(name) for name in values}
     try:
         _apply(values)
         yield
@@ -143,19 +171,42 @@ def pageable_copy_env() -> dict[str, str]:
     }
 
 
-def gpu_worker_env(*, dwdp: bool = False) -> dict[str, str]:
+def gpu_worker_env(*, dwdp: bool = False) -> dict[str, str | None]:
     """What a GPU worker (a model runner, a diffusion rank) starts with, for
     ``scoped_env`` around its spawn: values its interpreter reads as it
     starts -- AITER opens the GPU on import, before the worker's own setup
     (``setup_model_runner_process``, ``setup_diffusion_worker_process``):
-    ``pageable_copy_env``, and under DWDP the SDMA engine choice below.
+    ``pageable_copy_env``, the two ROCr switches that select driver-owned GTT
+    for pinned allocations, and under DWDP the SDMA engine choice below.
 
     Under DWDP (``dwdp``), ``HSA_ENABLE_SDMA_RECOMMENDED_ENG=0`` unless the
     launcher set it: with the driver's per-pair recommended engine, a GPU
     pulling experts from several peers can put two of the pulls on one SDMA
     engine; ROCr's own round-robin spreads them. Only GPU-to-GPU copies are
-    affected."""
-    env = pageable_copy_env()
+    affected.
+
+    Without ``ROCPROFILER_REGISTER_LIBRARY`` and
+    ``HSA_TOOLS_ROCPROFILER_V1_TOOLS``: with rocprofiler-sdk (ROCm 10.3), a
+    process that opens the GPU sets both through C ``setenv`` -- the API
+    server does, on ``import aiter`` -- and a worker that inherits them loads
+    the SDK while torch is still being imported, after which
+    ``torch.profiler`` there records no HIP event (traces hold CPU ops only).
+    AITER drops the same two for its tuner's workers
+    (``aiter.utility.mp_tuner.clear_inherited_rocprofiler_env``); ROCm's own
+    fix is ROCm/rocm-systems#17494."""
+    env: dict[str, str | None] = dict(pageable_copy_env())
+    env.update(dict.fromkeys(_ROCPROFILER_INHERITED_ENVS))
+    userptr = os.environ.get(_USERPTR_FOR_PAGED_MEM_ENV)
+    svm = os.environ.get(_SVM_FOR_PAGED_MEM_ENV)
+    # Select GTT by default and when the launcher only disables userptr.
+    # With an explicit SVM setting alone, keep ROCr's userptr default:
+    # injecting userptr=0 can select SVM pointers that KFD rejects for AQL.
+    if svm is None and userptr in (None, "0"):
+        userptr = svm = "0"
+    if userptr is not None:
+        env[_USERPTR_FOR_PAGED_MEM_ENV] = userptr
+    if svm is not None:
+        env[_SVM_FOR_PAGED_MEM_ENV] = svm
     if dwdp:
         env[_SDMA_ENGINE_ENV] = os.environ.get(_SDMA_ENGINE_ENV, "0")
     return env
