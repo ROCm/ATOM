@@ -566,15 +566,35 @@ pub(crate) struct RankCost {
     pub kv: usize,
     /// The rank admits the request: a free seat, or the stay bar when it is warm.
     pub admits: bool,
+    /// The context term in rows ([`ctx_terms`]); 0 when it is off.
+    pub ctx: f64,
 }
 
-/// The least `rows + (top - held) / row_tokens` among ranks that admit the request, else among
-/// all (an overflow: `true`); ties to the least `kv`, then at random or (`lowest`) the first.
+/// The least `rows + (top - held) / row_tokens + ctx` among ranks that admit the request, else
+/// among all (an overflow: `true`); ties to the least `kv`, then at random or (`lowest`) the first.
 pub(crate) fn cost_pick(
     ranks: &[RankCost],
     row_tokens: usize,
     lowest: bool,
 ) -> Option<(usize, bool)> {
+    let (ties, overflow) = least_cost(ranks, row_tokens, true)?;
+    let pick = if lowest {
+        ties.first()
+    } else {
+        ties.choose(&mut rand::rng())
+    };
+    pick.map(|rank| (rank.index, overflow))
+}
+
+/// The context term made `pick`: the cost without it would never pick that rank.
+pub(crate) fn ctx_changed(ranks: &[RankCost], row_tokens: usize, pick: usize) -> bool {
+    least_cost(ranks, row_tokens, false)
+        .is_some_and(|(ties, _)| ties.iter().all(|rank| rank.index != pick))
+}
+
+/// The ranks [`cost_pick`] picks among, with the context term or without, and whether it
+/// overflows.
+fn least_cost(ranks: &[RankCost], row_tokens: usize, ctx: bool) -> Option<(Vec<&RankCost>, bool)> {
     let top = ranks.iter().map(|rank| rank.held).max()?;
     let open: Vec<&RankCost> = ranks.iter().filter(|rank| rank.admits).collect();
     let overflow = open.is_empty();
@@ -583,7 +603,14 @@ pub(crate) fn cost_pick(
     } else {
         open
     };
-    let cost = |rank: &RankCost| rank.rows as f64 + (top - rank.held) as f64 / row_tokens as f64;
+    let cost = |rank: &RankCost| {
+        let cost = rank.rows as f64 + (top - rank.held) as f64 / row_tokens as f64;
+        if ctx {
+            cost + rank.ctx
+        } else {
+            cost
+        }
+    };
     let best = pool
         .iter()
         .map(|rank| cost(rank))
@@ -594,16 +621,78 @@ pub(crate) fn cost_pick(
         .filter(|rank| cost(rank) <= best + 1e-9)
         .collect();
     let least_kv = near.iter().map(|rank| rank.kv).min()?;
-    let ties: Vec<&RankCost> = near
-        .into_iter()
-        .filter(|rank| rank.kv == least_kv)
+    let ties = near.into_iter().filter(|rank| rank.kv == least_kv);
+    Some((ties.collect(), overflow))
+}
+
+/// The context term of each of `workers`, in rows: `ctx_weight` times how much the smooth max of
+/// its decode instance's context costs (`ctx_ms_per_mtok` per million `kv` tokens a rank) rises
+/// when the `prompt` lands on it. Lockstep ranks step at the busiest one's pace: a rank below it
+/// rises less, by its share of the smooth max, but not by nothing. Every rank of the instance in
+/// `workers` counts, candidate or not. `prompt` is the whole prompt, cached or not (a rank's work
+/// grows with its whole context); what a cached prefix saves is `(top - held) / row_tokens`'s.
+pub(crate) fn ctx_terms(
+    workers: &[Arc<dyn Worker>],
+    kv: &[usize],
+    prompt: usize,
+    cfg: &DpSessionCacheConfig,
+) -> Vec<f64> {
+    // Tokens in millions first, so a large slope times a token count stays finite.
+    let ms = |tokens: usize| cfg.ctx_ms_per_mtok * (tokens as f64 / 1e6);
+    let mut terms = vec![0.0; workers.len()];
+    let mut seen = vec![false; workers.len()];
+    for first in 0..workers.len() {
+        if seen[first] {
+            continue;
+        }
+        let base = workers[first].base_url();
+        let instance: Vec<usize> = (first..workers.len())
+            .filter(|&index| workers[index].base_url() == base)
+            .collect();
+        let costs: Vec<f64> = instance.iter().map(|&index| ms(kv[index])).collect();
+        let rises = smooth_max_rises(&costs, ms(prompt), cfg.ctx_temp_ms);
+        for (&index, rise) in instance.iter().zip(rises) {
+            seen[index] = true;
+            terms[index] = cfg.ctx_weight * rise;
+        }
+    }
+    terms
+}
+
+/// For each value, how much the smooth max `temp * ln(sum(exp(values / temp)))` rises when that
+/// value grows by `add`; a large `add / temp` in log space, so nothing overflows (as
+/// `atom/model_engine/dp_routing/share_cache.py` `_smooth_max_rises` computes it).
+pub(crate) fn smooth_max_rises(values: &[f64], add: f64, temp: f64) -> Vec<f64> {
+    let top = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let weights: Vec<f64> = (values.iter())
+        .map(|value| ((value - top) / temp).exp())
         .collect();
-    let pick = if lowest {
-        ties.first()
-    } else {
-        ties.choose(&mut rand::rng())
+    let total: f64 = weights.iter().sum();
+    let grow = add / temp;
+    let rise = |value: f64, weight: f64| {
+        if add <= 0.0 {
+            return 0.0;
+        }
+        if grow <= 32.0 {
+            return temp * (weight / total * grow.exp_m1()).ln_1p();
+        }
+        // ln(1 - p + p e^grow) = ln(e^stay + e^moved), p = weight / total
+        let rest = total - weight;
+        if rest <= 0.0 {
+            return add;
+        }
+        let moved = (value - top) / temp - total.ln() + grow;
+        let stay = rest.ln() - total.ln();
+        let (high, low) = if moved >= stay {
+            (moved, stay)
+        } else {
+            (stay, moved)
+        };
+        temp * (high + (low - high).exp().ln_1p())
     };
-    pick.map(|rank| (rank.index, overflow))
+    (values.iter().zip(&weights))
+        .map(|(&value, &weight)| rise(value, weight))
+        .collect()
 }
 
 #[cfg(test)]

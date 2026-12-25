@@ -1679,6 +1679,76 @@ mod late_bind {
         );
     }
 
+    /// The late binder offers the policy the instance's available ranks: the context term's
+    /// maximum is over them. Busy rank 2 left: without it rank 0 looks the busiest, and a
+    /// move to rank 1 is worth rank 0's two cached rows.
+    #[tokio::test]
+    async fn the_late_binder_s_context_maximum_is_over_the_available_ranks() {
+        use crate::core::steps::worker::local::MAX_POOL_TOKENS_LABEL;
+        use crate::core::WorkerLoadGuard;
+        use crate::policies::{DecodeCacheModel, LoadBalancingPolicy, SessionAffinityPolicy};
+
+        let labels: std::collections::HashMap<_, _> =
+            [(MAX_POOL_TOKENS_LABEL.to_string(), "20000000".to_string())].into();
+        let ranks: Vec<Arc<dyn Worker>> = (0..3)
+            .map(|rank| {
+                let worker = DPAwareWorkerBuilder::new_with_type(
+                    "grpc://decode:8000",
+                    rank,
+                    3,
+                    WorkerType::Decode,
+                )
+                .connection_mode(ConnectionMode::Grpc { port: None })
+                .runtime_type(RuntimeType::Vllm)
+                .labels(labels.clone())
+                .build();
+                Arc::new(worker) as Arc<dyn Worker>
+            })
+            .collect();
+        let registry = Arc::new(WorkerRegistry::new());
+        for rank in &ranks {
+            registry.register(rank.clone());
+        }
+        let cfg = crate::config::DpSessionCacheConfig {
+            ctx_weight: 200.0,
+            ctx_temp_ms: 0.5,
+            ctx_ms_per_mtok: 1.0,
+            ..Default::default()
+        };
+        let model = DecodeCacheModel::new(cfg).without_trust_gate();
+        let policy = Arc::new(
+            SessionAffinityPolicy::dp_session(true, 4).with_decode_cache(Arc::new(model), true),
+        );
+        let pairs = AtomPairs::new(registry, AtomPdRankMappingPolicy::None)
+            .with_late_binder(policy.clone());
+        let mut request = payload(true);
+        request.token_ids = (0..32_768).map(|token| token + 1_000).collect();
+        let tokens = &request.token_ids;
+        // Rank 0 caches the prompt.
+        let mut cached = policy.decode_lease(tokens, &ranks[0]).unwrap();
+        cached.claim(0);
+        cached.sent();
+        drop(cached);
+        let _running: Vec<_> = [2_500_000, 1_500_000, 3_500_000]
+            .iter()
+            .zip(&ranks)
+            .map(|(&kv, rank)| WorkerLoadGuard::new(rank.clone(), None).with_kv_tokens(kv))
+            .collect();
+        ranks[2].set_healthy(false);
+        let mut load = WorkerLoadGuard::new(ranks[0].clone(), None)
+            .unsent()
+            .with_lease(policy.decode_lease(tokens, &ranks[0]));
+        let ctx = DispatchContext {
+            tokenizer: &MockTokenizer::new(),
+            headers: None,
+        };
+        let moved = pairs
+            .bind_late(&ranks[0], false, &request, ctx, &mut load)
+            .await
+            .unwrap();
+        assert_eq!(moved.and_then(|rank| rank.dp_rank()), Some(1));
+    }
+
     /// D sent beside P offers the binder only its planned rank; no binder, or no pick,
     /// keeps the planned rank.
     #[tokio::test]

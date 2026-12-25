@@ -333,6 +333,20 @@ pub struct CliArgs {
     #[arg(long, default_value_t = 1.0, help_heading = "Routing Policy")]
     pub dp_session_cache_pool_scale: f64,
 
+    /// dp_session cache model: add this many rows per ms the decode instance's smooth-max
+    /// context cost rises with the request on a rank (DP ranks step at the busiest one's
+    /// pace); 0 leaves context out of the cost
+    #[arg(long, default_value_t = 0.0, help_heading = "Routing Policy")]
+    pub dp_session_cache_ctx_weight: f64,
+
+    /// dp_session cache model: smooth-max temperature of the context term, in ms
+    #[arg(long, default_value_t = 0.5, help_heading = "Routing Policy")]
+    pub dp_session_cache_ctx_temp_ms: f64,
+
+    /// dp_session cache model: decode step ms per million context tokens on a rank
+    #[arg(long, default_value_t = 1.0, help_heading = "Routing Policy")]
+    pub dp_session_cache_ctx_ms_per_mtok: f64,
+
     /// dp_session: fix the decode rank when the decode leg is sent, after the prefill answered
     /// (gRPC vLLM Mooncake with ATOMESH_VLLM_PD_PULL_AFTER_PREFILL=1; other gRPC pairs keep
     /// the planned rank and claim its cache lease there: the ATOM pair and the generic pair
@@ -720,6 +734,9 @@ impl CliArgs {
                         row_tokens: self.dp_session_cache_row_tokens,
                         warm_tokens: self.dp_session_cache_warm_tokens,
                         pool_scale: self.dp_session_cache_pool_scale,
+                        ctx_weight: self.dp_session_cache_ctx_weight,
+                        ctx_temp_ms: self.dp_session_cache_ctx_temp_ms,
+                        ctx_ms_per_mtok: self.dp_session_cache_ctx_ms_per_mtok,
                     })
                 }),
                 late_bind: self.dp_session_late_bind,
@@ -759,11 +776,28 @@ impl CliArgs {
         }
     }
 
+    /// The context weight lives in the cache model's config, which only a P/D decode pool's
+    /// dp_session builds: anywhere else the weight would be lost.
+    fn validate_dp_session_cache_args(&self) -> ConfigResult<()> {
+        let consumed = self.dp_session_cache_model
+            && self.pd_disaggregation
+            && self.decode_policy.as_deref() == Some("dp_session");
+        if self.dp_session_cache_ctx_weight != 0.0 && !consumed {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: "--dp-session-cache-ctx-weight needs --dp-session-cache-model and the \
+                         P/D decode policy dp_session"
+                    .to_string(),
+            });
+        }
+        Ok(())
+    }
+
     pub fn to_router_config(
         &self,
         prefill_urls: Vec<(String, Option<u16>)>,
     ) -> ConfigResult<RouterConfig> {
         self.validate_tls_args()?;
+        self.validate_dp_session_cache_args()?;
 
         // Determine routing mode based on PD disaggregation flag
         let encode = EncodeConfig {
@@ -1436,6 +1470,70 @@ mod tests {
     }
 
     #[test]
+    fn dp_session_cache_context_term_is_off_unless_asked_and_needs_the_cache_model() {
+        use crate::config::DpSessionCacheConfig;
+        // A config written before the context fields reads as the term off and writes the same.
+        let old = r#"{"unit_tokens":256,"row_tokens":8192,"warm_tokens":4096,"pool_scale":0.95}"#;
+        let cfg: DpSessionCacheConfig = serde_json::from_str(old).unwrap();
+        let ctx =
+            |cfg: &DpSessionCacheConfig| (cfg.ctx_weight, cfg.ctx_temp_ms, cfg.ctx_ms_per_mtok);
+        assert_eq!(ctx(&cfg), (0.0, 0.5, 1.0));
+        assert_eq!(serde_json::to_string(&cfg).unwrap(), old);
+        let flags =
+            "atomesh --pd-disaggregation --decode-policy dp_session --dp-session-cache-model \
+                     --dp-session-cache-ctx-weight 200 --dp-session-cache-ctx-temp-ms 0.25 \
+                     --dp-session-cache-ctx-ms-per-mtok 1.0235";
+        let cli = Cli::try_parse_from(flags.split_whitespace()).unwrap();
+        let PolicyConfig::DpSession {
+            cache: Some(cache), ..
+        } = cli.router_args.parse_policy("dp_session")
+        else {
+            panic!("dp_session with the cache model");
+        };
+        assert_eq!(ctx(&cache), (200.0, 0.25, 1.0235));
+        let json = serde_json::to_string(&cache).unwrap();
+        let tail = r#""ctx_weight":200.0,"ctx_temp_ms":0.25,"ctx_ms_per_mtok":1.0235}"#;
+        assert!(json.ends_with(tail), "{json}");
+        assert_eq!(
+            serde_json::from_str::<DpSessionCacheConfig>(&json).unwrap(),
+            *cache
+        );
+        // Without the model the weight would be dropped: refused.
+        let refused = |flags: &[&str]| {
+            let args = CliArgs::try_parse_from(flags).unwrap();
+            args.to_router_config(Vec::new())
+                .err()
+                .map(|error| error.to_string())
+        };
+        let lost = refused(&["atomesh", "--dp-session-cache-ctx-weight", "200"]);
+        assert!(lost.is_some_and(|error| error.contains("--dp-session-cache-model")));
+        let weighted = "atomesh --pd-disaggregation --dp-session-cache-model \
+                        --dp-session-cache-ctx-weight 200";
+        let args = |extra: &str| -> Vec<String> {
+            format!("{weighted} {extra}")
+                .split_whitespace()
+                .map(String::from)
+                .collect()
+        };
+        let refused = |extra: &str| {
+            let args = CliArgs::try_parse_from(args(extra)).unwrap();
+            args.validate_dp_session_cache_args().is_err()
+        };
+        // The default decode policy, or a decode policy outside P/D, would drop it.
+        assert!(refused(""));
+        assert!(refused("--decode-policy cache_aware"));
+        let regular = CliArgs::try_parse_from(
+            "atomesh --decode-policy dp_session --dp-session-cache-model \
+             --dp-session-cache-ctx-weight 200"
+                .split_whitespace(),
+        )
+        .unwrap();
+        assert!(regular.validate_dp_session_cache_args().is_err());
+        // The decode pool's dp_session consumes it.
+        assert!(!refused("--decode-policy dp_session"));
+    }
+
+    #[test]
     fn cli_accepts_agentic_with_its_request_weight() {
         let flags = "atomesh --pd-disaggregation --prefill-policy agentic \
                      --agentic-request-token-equivalent 256";
@@ -1479,6 +1577,9 @@ impl Default for CliArgs {
             dp_session_cache_warm_tokens: 4096,
             dp_session_cache_unit_tokens: 256,
             dp_session_cache_pool_scale: 1.0,
+            dp_session_cache_ctx_weight: 0.0,
+            dp_session_cache_ctx_temp_ms: 0.5,
+            dp_session_cache_ctx_ms_per_mtok: 1.0,
             dp_session_late_bind: false,
             dp_aware: false,
             kv_events: false,

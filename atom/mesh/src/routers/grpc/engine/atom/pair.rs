@@ -73,7 +73,9 @@ impl AtomPairs {
         self
     }
 
-    /// The healthy ranks of `decode`'s instance, by DP rank.
+    /// The available ranks of `decode`'s instance, by DP rank. The context term's maximum
+    /// is over these, as at plan time over the planner's healthy ranks: an unavailable
+    /// rank's KV is not known to still be running.
     fn instance_ranks(&self, decode: &Arc<dyn Worker>) -> Vec<Arc<dyn Worker>> {
         let base = base_url(decode);
         let mut ranks: Vec<_> = (self.workers.get_decode_workers().into_iter())
@@ -110,7 +112,8 @@ impl AtomPairs {
         let picked = binder
             .rebind(&ranks, decode, tokens, request.headers, lease)
             .await;
-        let Some(pick) = picked.and_then(|pick| ranks.get(pick)) else {
+        let picked = picked.and_then(|pick| ranks.get(pick));
+        let Some(pick) = picked.filter(|rank| rank.is_available()) else {
             // No rank chosen: D stays on its planned rank, claimed there, if that rank is
             // still there; else no decode can take the request.
             if !decode.is_available() {
