@@ -1679,6 +1679,12 @@ def test_sampled_dflash_ratio_path_logs_first_runtime_hit(caplog):
         metadata_buffers={},
     )
     state = DFlash2Lossless(proposer)
+    state.bind_target(
+        {"temperatures": types.SimpleNamespace(gpu=torch.ones(2))},
+        types.SimpleNamespace(
+            model=types.SimpleNamespace(bind_dflash2_sampling=lambda _binding: None)
+        ),
+    )
 
     class Group:
         def set_counts(self, _counts):
@@ -1697,9 +1703,9 @@ def test_sampled_dflash_ratio_path_logs_first_runtime_hit(caplog):
         running_bs=1,
     )
     with caplog.at_level("INFO"):
-        from atom.model_ops.rejection_sampler import VerifySampling
+        from atom.model_ops.rejection_sampler import StepSampling
 
-        sampling = VerifySampling(torch.ones(1), None, None, False, False, False)
+        sampling = StepSampling(torch.ones(1), None, None, False, False, False)
         state.verify_inputs(1, sampling)
         state.verify_inputs(1, sampling)
     assert caplog.messages.count("DFlash2 sparse-q ratio verification active") == 1
