@@ -1787,7 +1787,7 @@ def test_a_landed_receive_does_not_block_a_pull_behind_it(build):
     sched.add(first)
     sched.schedule()
     sched._update_from_kv_xfer_finished(receive_success(first))
-    sched.schedule()  # its completion is consumed, and it waits for a slot
+    sched.schedule()  # landed, and every slot is taken
     sched.add(second)
     batch, _ = sched.schedule()
     assert pulls(batch) == {second.id}
