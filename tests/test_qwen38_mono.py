@@ -132,6 +132,13 @@ def test_qwen35_gdn_state_dtype_follows_checkpoint(checkpoint_dtype, expected):
     )
 
 
+def test_qwen35_gdn_state_dtype_defaults_to_model_dtype_when_undeclared():
+    assert _qwen35_gdn_builder(None)._state_dtypes() == (
+        torch.bfloat16,
+        torch.bfloat16,
+    )
+
+
 def test_qwen35_gdn_state_dtype_rejects_unknown_name():
     with pytest.raises(ValueError, match="mamba_ssm_dtype"):
         _qwen35_gdn_builder("float16")._state_dtypes()

@@ -587,6 +587,10 @@ class GDNStateMixin(PoolRowsMixin):
                 "bfloat16": torch.bfloat16,
                 "bf16": torch.bfloat16,
             }
+            if requested is None:
+                # No declared recurrence dtype: keep the state at the model
+                # dtype, as before this was configurable.
+                return (config.torch_dtype, config.torch_dtype)
             temporal_dtype = aliases.get(str(requested).lower())
             if temporal_dtype is None:
                 raise ValueError(

@@ -417,3 +417,16 @@ def test_private_unreloadable_parameter_refuses_before_any_draft_write():
         runner.update_draft_weights(list(_checkpoint().items()))
 
     assert draft.fc.weight.equal(before)
+
+
+def test_policy_names_already_in_the_runtime_namespace_are_not_remapped():
+    """Checkpoint-to-runtime mappings substitute substrings and are not
+    idempotent: a name the runtime already holds must reach its parameter
+    as sent instead of being rewritten to ``language_model.language_model...``."""
+    runner = _Runner()
+    runner.model.weights_mapping = {"lm_head.": "language_model.lm_head."}
+    fresh = torch.full_like(runner.model.lm_head.weight, 3.0)
+
+    runner.update_weights([("lm_head.weight", fresh)])
+
+    assert torch.equal(runner.model.lm_head.weight, fresh)

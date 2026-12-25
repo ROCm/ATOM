@@ -1508,8 +1508,18 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                     complete,
                 )
         else:
+            # The checkpoint-to-runtime mappings substitute substrings and are
+            # not idempotent, so a name already in the runtime namespace is
+            # left as it is.
             named_tensors = [
-                (self._normalize_policy_weight_name(name), tensor)
+                (
+                    (
+                        name
+                        if name in param_to_module
+                        else self._normalize_policy_weight_name(name)
+                    ),
+                    tensor,
+                )
                 for name, tensor in named_tensors
             ]
         sync = self._open_sync()
