@@ -2245,13 +2245,18 @@ class MooncakeConnector(KVConnectorBase):
         self._dispatch_ready_chunked_requests()
 
     def record_kv_cache_ready(self, req_ids: list[ReqId]) -> None:
-        """Record when this prefill batch's KV writes become visible to staging."""
+        """Record when this prefill batch's KV writes have landed: staging
+        reads wait on it, and with ATOM_PD_SLOT_WRITE_READY so does the read
+        of a request's slot and `swa_block_regions` rows, staging or not."""
         if (
             not self.is_producer
             or (
                 self._index_staging_pool_size == 0
                 and self._kv_staging is None
-                and not (self._has_slot_regions and envs.ATOM_PD_SLOT_WRITE_READY)
+                and not (
+                    envs.ATOM_PD_SLOT_WRITE_READY
+                    and (self._has_slot_regions or self._swa_block_regions)
+                )
             )
             or not req_ids
         ):
@@ -4741,6 +4746,17 @@ class MooncakeConnector(KVConnectorBase):
             for sb, db in zip(src_swa_block_ids, dst_swa_block_ids)
             if sb >= 0 and db >= 0
         ]
+        if (
+            live
+            and self._swa_block_regions
+            and kv_cache_ready_event is not None
+            and envs.ATOM_PD_SLOT_WRITE_READY
+        ):
+            # The pages go ahead; these rows are read once their last write landed.
+            if not batch.flush():
+                logger.error("[PRODUCER] block transfer failed for req %s", req_id)
+                return False
+            kv_cache_ready_event.synchronize()
         for region_idx, src_region in enumerate(self._swa_block_regions):
             dst_region = consumer_swa_regions[swa_cmap[region_idx]]
             if not batch.add(
