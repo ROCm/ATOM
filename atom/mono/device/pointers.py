@@ -20,7 +20,7 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from atom.mono.device import target
-from atom.mono.device.ops import traced
+from atom.mono.device.ops import lds_lane_byte, traced
 
 DPP_ROW_NEWBCAST = 0x150  # + n: lane n of each 16-lane row to the row
 # the s_waitcnt vmcnt field's largest count (gfx9)
@@ -39,6 +39,20 @@ def lds_ptr(addr):
 
 def g_ptr(addr):
     return _llvm.inttoptr(_ir.Type.parse("!llvm.ptr<1>"), raw(fx.Int64(addr)))
+
+
+def async_lds_copy(address, lds, size: int, offset: int = 0):
+    """Copy this lane's 4 or 16 bytes from an in-bounds global address on gfx1250.
+
+    The destination is the wave-uniform LDS base plus lane times size.
+    The instruction's offset advances both addresses. The caller selects
+    the target and waits with ops.async_lds_copies_landed before publishing.
+    """
+    load = {
+        4: _rocdl.global_load_async_to_lds_b32,
+        16: _rocdl.global_load_async_to_lds_b128,
+    }[size]
+    load(g_ptr(address), lds_ptr(lds_lane_byte(lds, size)), offset)
 
 
 def g_ld_words(addr, num_words: int, alignment: int):

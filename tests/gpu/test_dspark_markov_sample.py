@@ -46,6 +46,7 @@ from atom.model_ops.spec_sampling.draft.dspark_markov_sample import (
 from atom.model_ops.spec_sampling.draft.markov_logits_and_tile_stats import (
     GROUP_TOKENS,
     MASKED_KEY,
+    PREVIOUS_ID_BUFFER_BYTES,
     STAT_WORDS,
     TABLE_OFFSET_BYTES,
     cta_grid,
@@ -222,7 +223,7 @@ def test_previous_id_prefetch_offsets_past_two_gib():
         "c",
     )
     assert (groups_per_cta, num_token_ctas) == (2, 1)  # Group 1 uses prefetch.
-    stride = (1 << 31) // (GROUP_TOKENS * prev_ids.element_size())
+    stride = _unpacked_previous_id_stride(num_tokens, prev_ids.element_size())
     _assert_strided_previous_ids(base, prev_ids, w1, w2, stride)
 
 
@@ -243,7 +244,7 @@ def test_previous_id_first_group_offsets_past_two_gib():
     # The second CTA's scalar ID loads start at 2 GiB, below the pack limit.
     assert (groups_per_cta, num_token_ctas) == (1, 2)
     assert resident(markov_rank)
-    stride = (1 << 31) // (GROUP_TOKENS * prev_ids.element_size())
+    stride = _unpacked_previous_id_stride(num_tokens, prev_ids.element_size())
     _assert_strided_previous_ids(base, prev_ids, w1, w2, stride)
 
 
@@ -272,8 +273,14 @@ def test_previous_id_buffer_offsets_past_four_gib(markov_rank):
     base, prev_ids, w1, w2 = tables(num_tokens, vocab_size, markov_rank)
     # An i32 buffer offset would wrap the last ID's address to the first.
     prev_ids[0], prev_ids[-1] = 0, 1
-    stride = (1 << 32) // ((num_tokens - 1) * prev_ids.element_size())
+    stride = PREVIOUS_ID_BUFFER_BYTES // ((num_tokens - 1) * prev_ids.element_size())
     _assert_strided_previous_ids(base, prev_ids, w1, w2, stride)
+
+
+def _unpacked_previous_id_stride(num_tokens, element_bytes):
+    stride = (1 << 31) // (GROUP_TOKENS * element_bytes)
+    assert ((num_tokens - 1) * stride + 1) * element_bytes < PREVIOUS_ID_BUFFER_BYTES
+    return stride
 
 
 def _assert_strided_previous_ids(base, prev_ids, w1, w2, stride):

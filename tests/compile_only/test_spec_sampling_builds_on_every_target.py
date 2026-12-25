@@ -173,6 +173,7 @@ def _chain_builds(*filters):
 def _compile_planes(arch, markov_rank):
     """Compile the Markov planes and check the LDS and copy instruction paths."""
     count = 0
+    num_copy_checks = 0
     for num_waves in planes._fitting_wave_counts(markov_rank, ROW_LAYOUT, LOGIT_FORMAT):
         for has_run_maxima in (False, True):
             launcher = planes._build(
@@ -193,8 +194,11 @@ def _compile_planes(arch, markov_rank):
                 and not has_run_maxima
             ):
                 _check_plane_copy_instructions(launcher, arch, num_waves)
+                num_copy_checks += 1
             count += 1
     assert count, markov_rank
+    if markov_rank == 256:
+        assert num_copy_checks == 1, arch
 
 
 def _check_plane_staging(launcher, arch, markov_rank, num_waves):

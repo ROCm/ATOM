@@ -117,7 +117,6 @@ from atom.mono.device.halves import ashr2, hi_u, lo_u, umax2
 from atom.mono.device.kernargs import arg_fields, stage_args
 from atom.mono.device.ops import (
     async_lds_copies_landed,
-    async_lds_copy,
     ballot,
     byte_perm,
     close_dma_group,
@@ -140,6 +139,7 @@ from atom.mono.device.ops import (
     xshfl,
 )
 from atom.mono.device.pointers import (
+    async_lds_copy,
     g_ld_words,
     ld128,
     raw,
@@ -250,16 +250,23 @@ def _stage_stat_row_words(num_waves: int) -> int:
     return num_waves * STAT_WORDS + STAGE_ROW_SKEW
 
 
-def _stage_plane_word(num_waves, plane_index, token, word_in_row):
-    return (plane_index * GROUP_TOKENS + token) * _stage_row_words(
+def _stage_row(token_in_group):
+    """Keep inactive lanes' LDS accesses inside the stage's token rows."""
+    return fx.min(token_in_group, GROUP_TOKENS - 1)
+
+
+def _stage_plane_word(num_waves: int, plane_index, row, word_in_row):
+    """The word offset of a plane entry in an in-range stage row."""
+    return (plane_index * GROUP_TOKENS + row) * _stage_row_words(
         num_waves
     ) + word_in_row
 
 
-def _stage_stat_word(num_waves, token, cta_tile):
+def _stage_stat_word(num_waves: int, row, cta_tile):
+    """The word offset of a tile's statistics in an in-range stage row."""
     return (
         2 * GROUP_TOKENS * _stage_row_words(num_waves)
-        + fx.min(token, GROUP_TOKENS - 1) * _stage_stat_row_words(num_waves)
+        + row * _stage_stat_row_words(num_waves)
         + cta_tile * STAT_WORDS
     )
 
@@ -621,13 +628,10 @@ def _copy_prev_ids(
         token_idx = _group_token(
             group, num_tokens, num_waves * (lane % tokens_per_wave), wave
         )
+        byte = _prev_id_words(token_idx, prev_ids_stride, int64_prev_ids) * 4
         if const_expr(target.has_async_lds_load()):
-            # The token is clamped into the batch. Form the raw address
-            # without the buffer instruction's 32-bit byte displacement.
-            byte = _prev_id_words(Int64(token_idx), prev_ids_stride, int64_prev_ids) * 4
-            async_lds_copy(prev_ids + byte, destination, 4)
+            async_lds_copy(prev_ids + fx.Uint32(byte).to(Int64), destination, 4)
         else:
-            byte = _prev_id_words(token_idx, prev_ids_stride, int64_prev_ids) * 4
             lds_dma(rsrc(prev_ids), byte, destination, 4)
 
 
@@ -640,8 +644,9 @@ def _first_prev_ids(sources, group, wave, num_waves: int, tables: Tables) -> lis
     ids = []
     for j in range_constexpr(_w1_rows(tables.markov_rank, tables.layout, num_waves)):
         token_idx = _group_token(group, num_tokens, num_waves * j, wave)
-        word_offset = _prev_id_words(Int64(token_idx), prev_ids_stride, int64_prev_ids)
-        ids.append(scalar_load(prev_ids + word_offset * 4, Int32))
+        # The launcher packs wide views so the byte displacement fits in u32.
+        byte = _prev_id_words(token_idx, prev_ids_stride, int64_prev_ids) * 4
+        ids.append(scalar_load(prev_ids + fx.Uint32(byte).to(Int64), Int32))
     # the scheduler moves nothing across: one scalar wait for all, where
     # they are read
     rocdl.sched_barrier(0)
@@ -1360,6 +1365,15 @@ class Staging(NamedTuple):
     num_waves: int
 
 
+def _group_output_layout(group, num_tokens, num_tiles):
+    """The group's first token, live token count, and row widths in words."""
+    first_token = GROUP_TOKENS * group
+    tokens_in_group = fx.min(num_tokens - first_token, GROUP_TOKENS)
+    plane_words_per_token = num_tiles * (tile_ids() // 2)
+    stats_words_per_token = num_tiles * STAT_WORDS
+    return first_token, tokens_in_group, plane_words_per_token, stats_words_per_token
+
+
 def _group_output_resource(output, first_token, tokens_in_group, words_per_token):
     """A buffer resource for this group's live rows and its extent in words."""
     num_words = tokens_in_group * words_per_token
@@ -1401,10 +1415,9 @@ def _epilogue(
         tile_first_global_id,
     ) = epilogue_context
     keys_out, lows_out, run_max_keys, stats, num_tiles = outputs
-    # a token's plane words: two ids a word of the tiles' (`plane_ids`)
-    plane_words_per_token = num_tiles * (tile_ids() // 2)
-    first_token = GROUP_TOKENS * group
-    tokens_in_group = fx.min(num_tokens - first_token, GROUP_TOKENS)
+    first_token, tokens_in_group, plane_words_per_token, stats_words_per_token = (
+        _group_output_layout(group, num_tokens, num_tiles)
+    )
     live = token_in_group < tokens_in_group
     lane_tile_ids = _lane_tile_ids(lane)
     if fixed:
@@ -1426,7 +1439,7 @@ def _epilogue(
         stage, wave, num_waves = staging
         # a tile past the vocabulary (token past the group's) writes the last
         # row's ids of its own, past the planes: `flush` stores none of them
-        row = fx.min(token_in_group, GROUP_TOKENS - 1)
+        row = _stage_row(token_in_group)
         word_in_row = (wave * tile_ids() + 8 * (lane // 16)) // 2
         for plane_idx, half in enumerate((keys, lows)):
             for j in range_constexpr(2):
@@ -1471,11 +1484,11 @@ def _epilogue(
     if const_expr(staging is not None):
         # both lane groups hold the token's statistics: each writes them
         # (one value a word), to its token's row of the stage's statistics
-        word = _stage_stat_word(num_waves, token_in_group, wave)
+        word = _stage_stat_word(num_waves, row, wave)
         st128(stage + 4 * word, stat)
     else:
         stats_rsrc, num_stats_words = _group_output_resource(
-            stats, first_token, tokens_in_group, num_tiles * STAT_WORDS
+            stats, first_token, tokens_in_group, stats_words_per_token
         )
         lead = live & (lane < 16)
         _store(
@@ -1879,9 +1892,12 @@ def _build(
             two at four waves. A lane stores a quad of eight IDs. Stores
             outside the batch or plane extent are dropped."""
             stage = stage_of(group)
-            first_token = GROUP_TOKENS * group
-            tokens_in_group = fx.min(num_tokens - first_token, GROUP_TOKENS)
-            plane_words_per_token = num_tiles * (tile_ids() // 2)
+            (
+                first_token,
+                tokens_in_group,
+                plane_words_per_token,
+                stats_words_per_token,
+            ) = _group_output_layout(group, num_tokens, num_tiles)
             # a row's quads (8 ids each), a lane each: a store covers
             # ``wave_size / quads_per_row`` rows
             quads_per_row = num_waves * tile_ids() // 8
@@ -1911,10 +1927,10 @@ def _build(
             tokens_per_wave = GROUP_TOKENS // num_waves
             stat_token = num_waves * (lane // num_waves) + wave
             cta_tile = lane % num_waves
-            word = _stage_stat_word(num_waves, stat_token, cta_tile)
+            word = _stage_stat_word(num_waves, _stage_row(stat_token), cta_tile)
             stat = ld128(stage + 4 * word)
             stats_rsrc, num_stats_words = _group_output_resource(
-                stats, first_token, tokens_in_group, num_tiles * STAT_WORDS
+                stats, first_token, tokens_in_group, stats_words_per_token
             )
             _store(
                 stat,
