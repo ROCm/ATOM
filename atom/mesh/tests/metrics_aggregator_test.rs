@@ -144,9 +144,10 @@ sglang:gen_throughput{model_name="meta-llama/Llama-3.1-8B-Instruct"} 86.50814177
 sglang:num_queue_reqs{model_name="meta-llama/Llama-3.1-8B-Instruct"} 2826.0
 "###;
 
-/// An engine's whole body from two workers: every line of it is in the merged text as
-/// the engine wrote it, a descriptor once and a sample once a worker, and each family's
-/// lines are together, the first worker's samples before the second's.
+/// An engine's whole body from two workers: every line of it is in the merged text, a
+/// descriptor once, as the engine wrote it, and a sample once a worker, with the
+/// worker's label added, and each family's lines are together, the first worker's
+/// samples before the second's.
 #[test]
 fn test_real() {
     let result = aggregate_metrics(vec![pack("worker1", SGLANG), pack("worker2", SGLANG)]);
@@ -170,7 +171,7 @@ fn test_real() {
 /// A metric keeps the name its engine writes, colons and all, as do a label's value
 /// and the help, and a value its notation.
 #[test]
-fn a_line_is_passed_as_the_engine_wrote_it() {
+fn a_name_a_label_value_and_a_value_are_passed_as_the_engine_wrote_them() {
     let body = "# HELP vllm:prompt_tokens_total Number of prefill tokens processed: all sources.\n\
                 # TYPE vllm:prompt_tokens_total counter\n\
                 vllm:prompt_tokens_total{engine=\"0\",model_name=\"org/model:v1\"} 8.128902e+06\n\
@@ -185,7 +186,8 @@ fn a_line_is_passed_as_the_engine_wrote_it() {
                     atom:requests_running{source=\"w1\"} 9.0\n";
     assert_eq!(aggregate_metrics(vec![pack("w1", body)]), expected);
 
-    // Without a label to add, a sample is the engine's own.
+    // Without a label to add, this body comes out as it went in: none of its samples
+    // has a blank or a comma that is not written.
     let unlabelled = MetricPack {
         labels: vec![],
         metrics_text: body.to_string(),
@@ -279,6 +281,39 @@ fn a_histogram_and_a_summary_keep_their_series_in_one_family() {
     );
 }
 
+/// A family's type holds for the samples behind its `# HELP` line where an engine tells
+/// the type first: the series of such a histogram are samples of the one family, each
+/// pack's together. It does not hold behind the `# HELP` line of another family: what
+/// is named like a series there is a family of its own.
+#[test]
+fn a_type_is_kept_past_the_help_of_its_own_family_alone() {
+    let body = "# TYPE h histogram\n\
+                # HELP h Told after its type.\n\
+                h_bucket{le=\"+Inf\"} 2\n\
+                h_sum 0.7\n\
+                h_count 2\n\
+                # HELP g Without a type.\n\
+                g 1\n\
+                g_sum 5\n";
+    let expected = "# HELP h Told after its type.\n\
+                    # TYPE h histogram\n\
+                    h_bucket{le=\"+Inf\",source=\"w1\"} 2\n\
+                    h_sum{source=\"w1\"} 0.7\n\
+                    h_count{source=\"w1\"} 2\n\
+                    h_bucket{le=\"+Inf\",source=\"w2\"} 2\n\
+                    h_sum{source=\"w2\"} 0.7\n\
+                    h_count{source=\"w2\"} 2\n\
+                    # HELP g Without a type.\n\
+                    g{source=\"w1\"} 1\n\
+                    g{source=\"w2\"} 1\n\
+                    g_sum{source=\"w1\"} 5\n\
+                    g_sum{source=\"w2\"} 5\n";
+    assert_eq!(
+        aggregate_metrics(vec![pack("w1", body), pack("w2", body)]),
+        expected
+    );
+}
+
 /// What costs a strict parser the whole body costs the merged text nothing: a
 /// histogram with a negative sum, as vLLM has written after requests ended in an
 /// error, a type the parser does not know, a sample given twice, and a blank inside a
@@ -311,8 +346,9 @@ fn a_body_a_strict_parser_rejects_is_merged() {
 }
 
 /// A line that is no sample is left out, and the samples beside it are kept: an error
-/// page, a value that is no number, a label block that is none, more than a value and a
-/// timestamp. So is a comment that tells neither a help nor a type.
+/// page, a value that is no number, a label block that is none, a label's name that is
+/// none, more than a value and a timestamp. So is a comment that tells neither a help
+/// nor a type.
 #[test]
 fn a_line_that_is_no_sample_is_left_out() {
     let kept = "up{engine=\"0\"} 1\n";
@@ -331,6 +367,7 @@ fn a_line_that_is_no_sample_is_left_out() {
         r#"down{engine="0"}} 1"#,
         r#"down{engine=0} 1"#,
         r#"down{="0"} 1"#,
+        r#"down{0engine="0"} 1"#,
         r#"down{engine="0" model_name="m"} 1"#,
         r#"down{engine="0\"} 1"#,
         r#"down{,} 1"#,
@@ -350,11 +387,12 @@ fn a_line_that_is_no_sample_is_left_out() {
     }
 }
 
-/// A sample's labels are passed as written: an escaped quote and backslash, a brace
-/// and a comma inside a value, text that is not ASCII, a comma after the last label.
-/// So are a special value and a timestamp. The value of the label added is escaped.
+/// A sample's label values are passed as written: an escaped quote and backslash, a
+/// brace and a comma inside a value, text that is not ASCII. So are a special value and
+/// a timestamp. A comma after the last label is taken and not written. The value of the
+/// label added is escaped.
 #[test]
-fn labels_values_and_timestamps_are_passed_as_written() {
+fn label_values_values_and_timestamps_are_passed_as_written() {
     let body =
         "m{path=\"C:\\\\dir\\\\\\\"x\\\"\",note=\"a,b}c{d\",zh=\"模型\",} NaN 1700000000000\n\
                 m{le=\"+Inf\"} +Inf\n\

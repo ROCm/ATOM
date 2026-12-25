@@ -614,28 +614,27 @@ impl<'a> PDRequestContext<'a> {
 impl PDRouter {
     async fn proxy_to_first_prefill_worker(
         &self,
-        endpoint: &str,
+        route: &str,
         headers: Option<Vec<(String, String)>>,
     ) -> Response {
         let workers = self.worker_registry.get_prefill_workers();
-        // The worker's instance: a DP rank's own URL is `url@rank`, which is no address.
-        let first_worker_url = workers.first().map(|w| w.base_url().to_string());
-
-        if let Some(worker_url) = first_worker_url {
-            self.proxy_to_worker(worker_url, endpoint, headers).await
-        } else {
-            error::service_unavailable("no_prefill_servers", "No prefill servers available")
+        match workers.first() {
+            Some(worker) => self.proxy_to_worker(worker.as_ref(), route, headers).await,
+            None => {
+                error::service_unavailable("no_prefill_servers", "No prefill servers available")
+            }
         }
     }
 
+    /// The answer of `worker`'s engine to a GET of `route`.
     async fn proxy_to_worker(
         &self,
-        worker_url: String,
-        endpoint: &str,
+        worker: &dyn Worker,
+        route: &str,
         headers: Option<Vec<(String, String)>>,
     ) -> Response {
-        let url = format!("{}/{}", worker_url, endpoint);
-        let mut request_builder = self.client.get(&url);
+        // At the worker's instance: a DP rank's own URL is `url@rank`, which is no address.
+        let mut request_builder = self.client.get(worker.endpoint_url(route));
 
         if let Some(headers) = headers {
             for (name, value) in headers {
@@ -2991,9 +2990,8 @@ impl RouterTrait for PDRouter {
     }
 
     async fn get_server_info(&self, _req: Request<Body>) -> Response {
-        // Get info from the first decode server to match sglang's server info format
-        // Note: We use decode workers for server info to match expected format
-        self.proxy_to_first_prefill_worker("get_server_info", None)
+        // The first prefill worker's engine answers.
+        self.proxy_to_first_prefill_worker("/get_server_info", None)
             .await
     }
 
@@ -3002,7 +3000,7 @@ impl RouterTrait for PDRouter {
         let headers = header_utils::copy_request_headers(&req);
 
         // Proxy to first prefill worker
-        self.proxy_to_first_prefill_worker("v1/models", Some(headers))
+        self.proxy_to_first_prefill_worker("/v1/models", Some(headers))
             .await
     }
 
@@ -3011,7 +3009,7 @@ impl RouterTrait for PDRouter {
         let headers = header_utils::copy_request_headers(&req);
 
         // Proxy to first prefill worker
-        self.proxy_to_first_prefill_worker("get_model_info", Some(headers))
+        self.proxy_to_first_prefill_worker("/get_model_info", Some(headers))
             .await
     }
 
@@ -4361,16 +4359,21 @@ mod tests {
     }
 
     /// What the router asks of a worker's engine, it asks at the URL of the worker's
-    /// instance: the ranks of a DP-aware instance are workers at `url@rank`.
+    /// instance: the ranks of a DP-aware instance are workers at `url@rank`. Each route
+    /// the router passes on reaches the engine's route of that name.
     #[tokio::test]
     async fn the_engines_of_dp_ranks_are_asked_at_their_instances_urls() {
         use axum::routing::get;
 
-        // An instance that answers `answer` at `/get_server_info` and `/health_generate`.
-        let instance = |answer: &'static str| async move {
-            let app = axum::Router::new()
-                .route("/get_server_info", get(move || async move { answer }))
-                .route("/health_generate", get(move || async move { answer }));
+        // An instance that answers each route the router passes on with `name` and the
+        // route's own name, and `/health_generate` with `name`.
+        let passed_on = ["/get_server_info", "/v1/models", "/get_model_info"];
+        let instance = |name: &'static str| async move {
+            let mut app =
+                axum::Router::new().route("/health_generate", get(move || async move { name }));
+            for route in passed_on {
+                app = app.route(route, get(move || async move { format!("{name}{route}") }));
+            }
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let base_url = format!("http://{}", listener.local_addr().unwrap());
             tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -4389,13 +4392,20 @@ mod tests {
             }
         }
 
-        let response = router.get_server_info(Request::new(Body::empty())).await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        assert_eq!(&body[..], b"prefill");
-        let response = router.health_generate(Request::new(Body::empty())).await;
+        let request = || Request::new(Body::empty());
+        let responses = [
+            router.get_server_info(request()).await,
+            router.get_models(request()).await,
+            router.get_model_info(request()).await,
+        ];
+        for (route, response) in passed_on.into_iter().zip(responses) {
+            assert_eq!(response.status(), StatusCode::OK, "{route}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(&body[..], format!("prefill{route}").as_bytes(), "{route}");
+        }
+        let response = router.health_generate(request()).await;
         assert_eq!(response.status(), StatusCode::OK);
     }
 

@@ -622,10 +622,10 @@ available through the router's `/engine_metrics` endpoint, which scrapes the
 `/metrics` of each worker instance once (the DP ranks of an instance, registered
 as `url@rank`, share it), injects `worker_addr`, the instance's URL, and merges
 the Prometheus text without changing worker metric names: `vllm:...`,
-`atom:...` and `sglang:...` keep their colons, and a sample is passed as the
-engine wrote it. Each metric family is listed once, with every instance's
-samples. A sample that already has a `worker_addr` label keeps it as
-`exported_worker_addr`.
+`atom:...` and `sglang:...` keep their colons, and a sample keeps its name, its
+label values and its value as the engine wrote them. Each metric family is
+listed once, with every instance's samples. A sample that already has a
+`worker_addr` label keeps it as `exported_worker_addr`.
 
 | Layer | Prefix | Description |
 |-------|--------|-------------|

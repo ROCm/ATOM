@@ -20,7 +20,7 @@ use crate::{
             traits::PdPlanner,
             types::{PlacementPlan, Protocol, RequestDescriptor},
         },
-        ConnectionMode, RetryExecutor, WorkerLoadGuard, WorkerRegistry, WorkerType,
+        ConnectionMode, RetryExecutor, Worker, WorkerLoadGuard, WorkerRegistry, WorkerType,
         UNKNOWN_MODEL_ID,
     },
     observability::{
@@ -194,24 +194,24 @@ impl Router {
         response
     }
 
-    /// The URL of the instance that serves the first healthy worker. Not the worker's
-    /// own: a DP rank's is `url@rank`, which is no address.
-    fn select_first_worker(&self) -> Result<String, String> {
+    /// The first healthy worker.
+    fn select_first_worker(&self) -> Result<Arc<dyn Worker>, String> {
         let workers = self.worker_registry.get_all();
-        let healthy_workers: Vec<_> = workers.iter().filter(|w| w.is_healthy()).collect();
-        if healthy_workers.is_empty() {
-            Err("No workers are available".to_string())
-        } else {
-            Ok(healthy_workers[0].base_url().to_string())
-        }
+        workers
+            .into_iter()
+            .find(|worker| worker.is_healthy())
+            .ok_or_else(|| "No workers are available".to_string())
     }
 
-    async fn proxy_get_request(&self, req: Request<Body>, endpoint: &str) -> Response {
+    /// The answer of the first healthy worker's engine to a GET of `route`.
+    async fn proxy_get_request(&self, req: Request<Body>, route: &str) -> Response {
         let headers = header_utils::copy_request_headers(&req);
 
         match self.select_first_worker() {
-            Ok(worker_url) => {
-                let mut request_builder = self.client.get(format!("{}/{}", worker_url, endpoint));
+            Ok(worker) => {
+                // At the worker's instance: a DP rank's own URL is `url@rank`, which is
+                // no address.
+                let mut request_builder = self.client.get(worker.endpoint_url(route));
                 for (name, value) in headers {
                     if header_utils::should_forward_request_header(&name) {
                         request_builder = request_builder.header(name, value);
@@ -528,19 +528,19 @@ impl RouterTrait for Router {
     }
 
     async fn health_generate(&self, req: Request<Body>) -> Response {
-        self.proxy_get_request(req, "health_generate").await
+        self.proxy_get_request(req, "/health_generate").await
     }
 
     async fn get_server_info(&self, req: Request<Body>) -> Response {
-        self.proxy_get_request(req, "get_server_info").await
+        self.proxy_get_request(req, "/get_server_info").await
     }
 
     async fn get_models(&self, req: Request<Body>) -> Response {
-        self.proxy_get_request(req, "v1/models").await
+        self.proxy_get_request(req, "/v1/models").await
     }
 
     async fn get_model_info(&self, req: Request<Body>) -> Response {
-        self.proxy_get_request(req, "get_model_info").await
+        self.proxy_get_request(req, "/get_model_info").await
     }
 
     async fn get_response(
@@ -628,14 +628,24 @@ mod tests {
         }
     }
 
+    /// A round-robin router over the workers of `worker_registry`.
+    fn create_test_router(worker_registry: Arc<WorkerRegistry>) -> Router {
+        let policy_registry = Arc::new(PolicyRegistry::new(
+            crate::config::types::PolicyConfig::RoundRobin,
+        ));
+        Router {
+            worker_registry,
+            policies: Arc::new(PolicyRegistryAdapter::new(policy_registry)),
+            client: Client::new(),
+            retry_config: RetryConfig::default(),
+            rank_carrier: RankCarrier::Body,
+        }
+    }
+
     fn create_test_regular_router() -> Router {
         use crate::core::WorkerType;
 
         let worker_registry = Arc::new(WorkerRegistry::new());
-        let policy_registry = Arc::new(PolicyRegistry::new(
-            crate::config::types::PolicyConfig::RoundRobin,
-        ));
-
         let worker1 = BasicWorkerBuilder::new("http://worker1:8080")
             .worker_type(WorkerType::Regular)
             .build();
@@ -645,13 +655,7 @@ mod tests {
         worker_registry.register(Arc::new(worker1));
         worker_registry.register(Arc::new(worker2));
 
-        Router {
-            worker_registry,
-            policies: Arc::new(PolicyRegistryAdapter::new(policy_registry)),
-            client: Client::new(),
-            retry_config: RetryConfig::default(),
-            rank_carrier: RankCarrier::Body,
-        }
+        create_test_router(worker_registry)
     }
 
     fn create_test_unhealthy_router() -> Router {
@@ -678,9 +682,9 @@ mod tests {
         let result = router.select_first_worker();
 
         assert!(result.is_ok());
-        let url = result.unwrap();
+        let worker = result.unwrap();
         // DashMap doesn't guarantee order, so just check we get one of the workers
-        assert!(url == "http://worker1:8080" || url == "http://worker2:8080");
+        assert!(worker.url() == "http://worker1:8080" || worker.url() == "http://worker2:8080");
     }
 
     #[test]
@@ -689,10 +693,7 @@ mod tests {
         let result = router.select_first_worker();
 
         assert!(result.is_ok());
-        let url = result.unwrap();
-
-        let worker = router.worker_registry.get_by_url(&url).unwrap();
-        assert!(worker.is_healthy());
+        assert!(result.unwrap().is_healthy());
     }
 
     #[test]
@@ -709,29 +710,29 @@ mod tests {
 
     #[test]
     fn test_select_first_worker_empty_registry() {
-        let worker_registry = Arc::new(WorkerRegistry::new());
-        let policy_registry = Arc::new(PolicyRegistry::new(
-            crate::config::types::PolicyConfig::RoundRobin,
-        ));
-        let router = Router {
-            worker_registry,
-            policies: Arc::new(PolicyRegistryAdapter::new(policy_registry)),
-            client: Client::new(),
-            retry_config: RetryConfig::default(),
-            rank_carrier: RankCarrier::Body,
-        };
+        let router = create_test_router(Arc::new(WorkerRegistry::new()));
         let result = router.select_first_worker();
         assert!(result.is_err());
     }
 
     /// What the router asks of the first worker's engine, it asks at the URL of the
     /// worker's instance: the ranks of a DP-aware instance are workers at `url@rank`.
+    /// Each route the router passes on reaches the engine's route of that name.
     #[tokio::test]
     async fn the_first_workers_engine_is_asked_at_its_instances_url() {
-        use crate::core::{DPAwareWorkerBuilder, Worker};
+        use crate::core::DPAwareWorkerBuilder;
 
-        let model_info = || async { "the engine's model info" };
-        let app = axum::Router::new().route("/get_model_info", axum::routing::get(model_info));
+        // An instance that answers each route with the route's own name.
+        let routes = [
+            "/get_model_info",
+            "/get_server_info",
+            "/v1/models",
+            "/health_generate",
+        ];
+        let mut app = axum::Router::new();
+        for route in routes {
+            app = app.route(route, axum::routing::get(move || async move { route }));
+        }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let instance = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -742,23 +743,21 @@ mod tests {
             assert_eq!(worker.url(), format!("{instance}@{rank}"));
             worker_registry.register(Arc::new(worker));
         }
-        let policy_registry = Arc::new(PolicyRegistry::new(
-            crate::config::types::PolicyConfig::RoundRobin,
-        ));
-        let router = Router {
-            worker_registry,
-            policies: Arc::new(PolicyRegistryAdapter::new(policy_registry)),
-            client: Client::new(),
-            retry_config: RetryConfig::default(),
-            rank_carrier: RankCarrier::Body,
-        };
-        assert_eq!(router.select_first_worker().unwrap(), instance);
-        let response = router.get_model_info(Request::new(Body::empty())).await;
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        assert_eq!(&body[..], b"the engine's model info");
+        let router = create_test_router(worker_registry);
+        let request = || Request::new(Body::empty());
+        let responses = [
+            router.get_model_info(request()).await,
+            router.get_server_info(request()).await,
+            router.get_models(request()).await,
+            router.health_generate(request()).await,
+        ];
+        for (route, response) in routes.into_iter().zip(responses) {
+            assert_eq!(response.status(), StatusCode::OK, "{route}");
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(&body[..], route.as_bytes(), "{route}");
+        }
     }
 
     #[test]

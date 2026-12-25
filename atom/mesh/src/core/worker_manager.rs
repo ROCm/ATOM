@@ -3,7 +3,7 @@
 //! Provides worker lifecycle operations and fan-out request utilities.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
     time::Duration,
 };
@@ -30,7 +30,8 @@ use crate::{
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_CONCURRENT: usize = 32;
+/// The requests of one fan-out that are under way at a time.
+pub(crate) const MAX_CONCURRENT: usize = 32;
 
 /// Result of a fan-out request to a single instance
 struct WorkerResponse {
@@ -38,14 +39,19 @@ struct WorkerResponse {
     result: Result<reqwest::Response, reqwest::Error>,
 }
 
-/// The instances behind `workers`, each once with its API key: the DP ranks of an
-/// instance (`url@rank`) are workers of one server, which is reached at its base URL.
-fn instances(workers: &[Arc<dyn Worker>]) -> Vec<(String, Option<String>)> {
-    let mut seen = HashSet::new();
-    workers
-        .iter()
-        .filter(|worker| seen.insert(worker.base_url().to_string()))
-        .map(|worker| (worker.base_url().to_string(), worker.api_key().clone()))
+/// The instances behind `workers`, in the order of their base URLs, each once with the
+/// API key of the first of its workers: the DP ranks of an instance (`url@rank`) are
+/// workers of one server, which is reached at its base URL.
+pub(crate) fn instances(workers: &[Arc<dyn Worker>]) -> Vec<(String, Option<String>)> {
+    let mut instances = BTreeMap::new();
+    for worker in workers {
+        instances
+            .entry(worker.base_url())
+            .or_insert_with(|| worker.api_key());
+    }
+    instances
+        .into_iter()
+        .map(|(base_url, api_key)| (base_url.to_string(), api_key.clone()))
         .collect()
 }
 
@@ -1088,6 +1094,23 @@ atom:scheduler_requests{dp_rank="1",engine_role="default",state="waiting_kv"} 0.
         let cached = cacheable_loads(&loads);
         assert_eq!(cached.get("http://ok"), Some(&3));
         assert!(!cached.contains_key("http://down"));
+    }
+
+    /// The instances of a set of workers come in the order of their base URLs, whatever
+    /// order the workers are in, each once with the API key of the first of its workers.
+    #[test]
+    fn instances_are_in_the_order_of_their_urls_each_with_its_first_workers_key() {
+        let rank = |rank, key| DPAwareWorkerBuilder::new("http://b", rank, 2).api_key(key);
+        let workers: Vec<Arc<dyn Worker>> = vec![
+            Arc::new(rank(1, "key-1").build()),
+            Arc::new(BasicWorkerBuilder::new("http://a").build()),
+            Arc::new(rank(0, "key-0").build()),
+        ];
+        let want = [
+            ("http://a".to_string(), None),
+            ("http://b".to_string(), Some("key-1".to_string())),
+        ];
+        assert_eq!(instances(&workers), want);
     }
 
     /// The ranks of a DP instance are workers `url@rank` of one server: a flush goes to
