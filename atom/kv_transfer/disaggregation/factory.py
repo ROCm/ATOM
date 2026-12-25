@@ -436,10 +436,10 @@ class KVConnectorFactory:
 
         `Config` calls it once for native ATOM and keeps it in
         `offload_min_load_tokens`, which stays None in plugin mode; under the vLLM
-        plugin each connector's `OffloadConfigShim` calls it. It is never written
-        into the process environment, so another engine in the process keeps its
-        own. A ``multi`` runs at most one offload tier, so this reads that leaf, not
-        the P/D transport beside it.
+        plugin each `AtomLMCacheOffloadConnector` calls it, through its
+        `OffloadConfigShim`. It is never written into the process environment, so
+        another engine in the process keeps its own. A ``multi`` runs at most one
+        offload tier, so this reads that leaf, not the P/D transport beside it.
         """
         override = envs.OFFLOAD_MIN_LOAD_TOKENS
         if override is not None:

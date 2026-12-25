@@ -107,7 +107,7 @@ def test_config_and_its_compile_key_take_the_host_frameworks_connector(
     monkeypatch.setenv("ATOM_M3_TP1_PREFILL", "1")
     if min_load is None:
         monkeypatch.delenv("OFFLOAD_MIN_LOAD_TOKENS", raising=False)
-    else:  # `Config` does not look at the connector; its key does
+    else:  # `Config` itself does not raise then; its key does
         monkeypatch.setenv("OFFLOAD_MIN_LOAD_TOKENS", min_load)
 
     def start():

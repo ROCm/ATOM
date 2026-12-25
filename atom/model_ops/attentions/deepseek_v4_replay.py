@@ -64,7 +64,7 @@ def state_replay_tokens(config) -> int:
     floors are indexed by). It replays a prefix-cache hit, so it also needs the
     prefix cache, and no KV connector but LMCache MP offload (`_connector_replays`).
     Off in plugin mode: the host framework's scheduler does not replay, and its
-    connector is resolved by its own registry: ATOM's may not know the name, or
+    connector's name is its own to resolve: ATOM's registry may not know it, or
     may know it as another backend.
     """
     if not envs.ATOM_DSV4_STATE_REPLAY:
