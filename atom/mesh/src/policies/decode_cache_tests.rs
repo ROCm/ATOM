@@ -437,10 +437,10 @@ const CFG: DpSessionCacheConfig = DpSessionCacheConfig {
 };
 
 /// `dp_session(true, 4)` placing by a model that is trusted from its first request.
-fn by_content() -> SessionAffinityPolicy {
+fn by_content(late_bind: bool) -> SessionAffinityPolicy {
     let model = DecodeCacheModel::new(CFG).without_trust_gate();
     SessionAffinityPolicy::dp_session(true, 4)
-        .with_decode_cache(Arc::new(model))
+        .with_decode_cache(Arc::new(model), late_bind)
         .with_lowest_ties()
 }
 
@@ -487,7 +487,7 @@ fn cache_on(policy: &SessionAffinityPolicy, rank: &Arc<dyn Worker>, tokens: &[u3
 
 #[tokio::test]
 async fn a_warm_session_stays_unless_another_rank_is_more_than_its_cached_rows_lighter() {
-    let (policy, ranks) = (by_content(), ranks(4, 32, 10_000_000));
+    let (policy, ranks) = (by_content(false), ranks(4, 32, 10_000_000));
     let turn = |len| prompt(1, len);
     let session = headers("s", None);
     assert_eq!(
@@ -515,7 +515,7 @@ async fn a_warm_session_stays_unless_another_rank_is_more_than_its_cached_rows_l
 
 #[tokio::test]
 async fn a_cold_session_goes_to_the_least_loaded_rank() {
-    let (policy, ranks) = (by_content(), ranks(4, 32, 10_000_000));
+    let (policy, ranks) = (by_content(false), ranks(4, 32, 10_000_000));
     let session = headers("c", None);
     assert_eq!(
         place(&policy, &ranks, &session, &prompt(2, 20_000)).await,
@@ -531,7 +531,7 @@ async fn a_cold_session_goes_to_the_least_loaded_rank() {
 
 #[tokio::test]
 async fn a_child_goes_to_the_rank_holding_its_tree_prefix() {
-    let (policy, ranks) = (by_content(), ranks(4, 32, 10_000_000));
+    let (policy, ranks) = (by_content(false), ranks(4, 32, 10_000_000));
     let parent = prompt(3, 30_000);
     cache_on(&policy, &ranks[2], &parent);
     let mut child = parent[..20_000].to_vec();
@@ -547,7 +547,7 @@ async fn a_child_goes_to_the_rank_holding_its_tree_prefix() {
 
 #[tokio::test]
 async fn warm_ranks_keep_the_stay_slack_cold_ranks_need_a_seat_and_none_overflows() {
-    let (policy, ranks) = (by_content(), ranks(2, 2, 10_000_000));
+    let (policy, ranks) = (by_content(false), ranks(2, 2, 10_000_000));
     let session = headers("w", None);
     assert_eq!(
         place(&policy, &ranks, &session, &prompt(5, 4_096)).await,
@@ -583,7 +583,7 @@ async fn warm_ranks_keep_the_stay_slack_cold_ranks_need_a_seat_and_none_overflow
 
 #[tokio::test]
 async fn untrusted_models_and_prompts_without_tokens_place_as_dp_session_does() {
-    let policy = SessionAffinityPolicy::dp_session_with(true, 4, Some(CFG));
+    let policy = SessionAffinityPolicy::dp_session_with(true, 4, Some(CFG), false);
     let ranks = ranks(4, 32, 10_000_000);
     let _load: Vec<_> = ranks[1..].iter().map(|rank| sent(rank, 10)).collect();
     let parent = headers("p", None);
@@ -600,7 +600,7 @@ async fn untrusted_models_and_prompts_without_tokens_place_as_dp_session_does() 
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
     let metrics = recorder.handle();
     let _recorder = metrics::set_default_local_recorder(&recorder);
-    let content = by_content();
+    let content = by_content(false);
     let info = SelectWorkerInfo {
         headers: Some(&parent),
         ..Default::default()
@@ -616,21 +616,37 @@ async fn untrusted_models_and_prompts_without_tokens_place_as_dp_session_does() 
 }
 
 #[tokio::test]
-async fn without_the_model_there_is_no_lease() {
+async fn without_the_model_there_is_no_lease_and_no_late_binder() {
     let ranks = ranks(2, 32, 10_000_000);
-    let off = PolicyFactory::create_from_config(&PolicyConfig::DpSession {
-        sent_room: true,
-        stay_slack: 4,
-        cache: None,
-    });
-    assert!(off.decode_lease(&prompt(7, 1_000), &ranks[0]).is_none());
-    let on = PolicyFactory::create_from_config(&PolicyConfig::DpSession {
+    for config in [
+        PolicyConfig::DpSession {
+            sent_room: true,
+            stay_slack: 4,
+            cache: None,
+            late_bind: false,
+        },
+        // Validation refuses late binding without the model; built anyway, it is off.
+        PolicyConfig::DpSession {
+            sent_room: true,
+            stay_slack: 4,
+            cache: None,
+            late_bind: true,
+        },
+    ] {
+        let policy = PolicyFactory::create_from_config(&config);
+        assert!(policy.decode_lease(&prompt(7, 1_000), &ranks[0]).is_none());
+        assert!(policy.late_binder().is_none());
+    }
+    let late = PolicyConfig::DpSession {
         sent_room: true,
         stay_slack: 4,
         cache: Some(Box::new(CFG)),
-    });
-    let lease = on.decode_lease(&prompt(7, 1_000), &ranks[0]).unwrap();
-    assert_eq!(lease.rank(), Some(0), "claimed where it was planned");
+        late_bind: true,
+    };
+    let policy = PolicyFactory::create_from_config(&late);
+    assert!(policy.late_binder().is_some());
+    let lease = policy.decode_lease(&prompt(7, 1_000), &ranks[0]).unwrap();
+    assert_eq!(lease.rank(), None, "late binding claims at the decode leg");
 }
 
 #[tokio::test]
@@ -640,6 +656,7 @@ async fn off_configs_decide_the_off_trace_as_dp_session_does() {
         sent_room: true,
         stay_slack: 4,
         cache: None,
+        late_bind: false,
     });
     let (built, _) = off_trace(off.as_ref()).await;
     let (direct, _) = off_trace(&SessionAffinityPolicy::dp_session(true, 4)).await;
@@ -652,21 +669,24 @@ async fn off_configs_decide_the_off_trace_as_dp_session_does() {
 
 #[tokio::test]
 async fn a_plan_time_lease_is_claimed_carried_by_its_guard_and_freed_with_it() {
-    let (policy, ranks) = (by_content(), ranks(2, 32, 10_000_000));
+    let (policy, ranks) = (by_content(false), ranks(2, 32, 10_000_000));
     let tokens = prompt(8, 2_048);
     let model = policy.decode_cache().unwrap().clone();
     let units = model.units(&tokens);
     let lease = policy.decode_lease(&tokens, &ranks[1]);
     assert_eq!(lease.as_ref().and_then(CacheLease::rank), Some(1));
-    let guard = WorkerLoadGuard::new(ranks[0].clone(), None)
+    let mut guard = WorkerLoadGuard::new(ranks[1].clone(), None)
         .with_kv_tokens(tokens.len())
         .unsent()
         .with_lease(lease);
     assert_eq!(units_held(&model, &ranks[1], &units), (8, 8));
+    // Retarget moves every charge; the lease keeps its claim.
+    guard.retarget(ranks[0].clone());
     let counts = |rank: &Arc<dyn Worker>| (rank.load(), rank.kv_tokens(), rank.unsent());
-    // Moving the guard moves every charge; the lease keeps its claim.
+    assert_eq!(counts(&ranks[0]), (1, 2_048, (1, 2_048)));
+    assert_eq!(counts(&ranks[1]), (0, 0, (0, 0)));
+    assert_eq!(guard.lease_mut().and_then(|lease| lease.rank()), Some(1));
     let guard = guard.moved_to(ranks[1].clone());
-    assert_eq!(counts(&ranks[0]), (0, 0, (0, 0)));
     assert_eq!(counts(&ranks[1]), (1, 2_048, (1, 2_048)));
     assert_eq!(units_held(&model, &ranks[1], &units), (8, 8));
     // Dropped before it was sent: the claim is taken back, nothing was cached.
@@ -681,6 +701,145 @@ async fn a_plan_time_lease_is_claimed_carried_by_its_guard_and_freed_with_it() {
     assert_eq!(units_held(&model, &ranks[1], &units), (0, 8));
 }
 
+#[tokio::test]
+async fn late_binding_proposes_at_plan_time_and_fixes_the_rank_at_the_decode_leg() {
+    let (policy, ranks) = (by_content(true), ranks(4, 32, 10_000_000));
+    let model = policy.decode_cache().unwrap().clone();
+    let tokens = prompt(9, 40_000);
+    let mut ended = policy.decode_lease(&tokens, &ranks[3]).unwrap();
+    ended.claim(3);
+    ended.sent();
+    drop(ended);
+    let session = headers("late", None);
+    // Rank 3 caches it but carries three requests still prefilling; plan time counts them.
+    let _prefilling = [
+        sent(&ranks[3], 10).unsent(),
+        sent(&ranks[3], 10).unsent(),
+        sent(&ranks[3], 10).unsent(),
+    ];
+    let (planned, branch) = place(&policy, &ranks, &session, &tokens).await;
+    assert_eq!((planned, branch), (0, "new"));
+    assert_eq!(
+        place(&policy, &ranks, &session, &tokens).await.1,
+        "new",
+        "nothing bound yet"
+    );
+    let mut lease = policy.decode_lease(&tokens, &ranks[planned]).unwrap();
+    let binder = policy.late_binder().unwrap();
+    // The decode leg counts only what the engines were sent: rank 3 wins.
+    let pick = binder
+        .rebind(
+            &ranks,
+            &ranks[planned],
+            &tokens,
+            Some(&session),
+            Some(&mut lease),
+        )
+        .await;
+    assert_eq!(pick, Some(3));
+    assert_eq!(lease.rank(), Some(3));
+    let units = model.units(&tokens);
+    assert_eq!(units_held(&model, &ranks[3], &units), (156, 156));
+    assert_eq!(place(&policy, &ranks, &session, &tokens).await.1, "moved");
+    // Without a lease (no model for the instance) the binder keeps the planned rank.
+    let none = binder
+        .rebind(&ranks, &ranks[0], &tokens, Some(&session), None)
+        .await;
+    assert_eq!(none, None);
+}
+
+/// A planned rank gone unavailable is not offered: the binder still picks among the
+/// ranks it was given, by the model when it has one, else the least loaded.
+#[tokio::test]
+async fn a_planned_rank_no_longer_offered_still_gets_a_pick() {
+    let (policy, ranks) = (by_content(true), ranks(3, 32, 10_000_000));
+    let tokens = prompt(11, 2_000);
+    let session = headers("gone", None);
+    let mut lease = policy.decode_lease(&tokens, &ranks[0]).unwrap();
+    let binder = policy.late_binder().unwrap();
+    let offered = &ranks[1..];
+    let pick = binder
+        .rebind(
+            offered,
+            &ranks[0],
+            &tokens,
+            Some(&session),
+            Some(&mut lease),
+        )
+        .await;
+    assert!(matches!(pick, Some(0 | 1)), "{pick:?}");
+    assert_eq!(lease.rank(), Some(pick.unwrap() + 1));
+    // A cold model: the least-loaded offered rank, never the planned one that left.
+    let untrusted = SessionAffinityPolicy::dp_session_with(true, 4, Some(CFG), true);
+    let _busy = sent(&ranks[1], 10);
+    let mut lease = untrusted.decode_lease(&tokens, &ranks[0]).unwrap();
+    let binder = untrusted.late_binder().unwrap();
+    let pick = binder
+        .rebind(
+            offered,
+            &ranks[0],
+            &tokens,
+            Some(&session),
+            Some(&mut lease),
+        )
+        .await;
+    assert_eq!(pick, Some(1));
+    assert_eq!(lease.rank(), Some(2));
+    // The planned rank still offered but down, and no other rank live: no pick.
+    ranks[0].set_healthy(false);
+    let mut lease = untrusted.decode_lease(&tokens, &ranks[1]).unwrap();
+    let none = binder
+        .rebind(
+            &ranks[..1],
+            &ranks[0],
+            &tokens,
+            Some(&session),
+            Some(&mut lease),
+        )
+        .await;
+    assert_eq!(none, None);
+}
+
+/// The planned rank leaving while the binder waits for the assignment lock: it is not
+/// picked once the lock is taken.
+#[tokio::test]
+async fn a_planned_rank_that_leaves_during_the_lock_wait_is_not_picked() {
+    let policy = SessionAffinityPolicy::dp_session_with(true, 4, Some(CFG), true);
+    let ranks = ranks(2, 32, 10_000_000);
+    let _busy = sent(&ranks[1], 10);
+    let tokens = prompt(12, 3_000);
+    let session = headers("waits", None);
+    let mut lease = policy.decode_lease(&tokens, &ranks[0]).unwrap();
+    let binder = policy.late_binder().unwrap();
+    let locked = policy.assign_lock.lock().await;
+    let (pick, ()) = tokio::join!(
+        binder.rebind(&ranks, &ranks[0], &tokens, Some(&session), Some(&mut lease)),
+        async {
+            tokio::task::yield_now().await;
+            ranks[0].set_healthy(false);
+            drop(locked);
+        }
+    );
+    assert_eq!((pick, lease.rank()), (Some(1), Some(1)));
+}
+
+#[tokio::test]
+async fn an_untrusted_late_binder_keeps_the_planned_rank_and_claims_it() {
+    let policy = SessionAffinityPolicy::dp_session_with(true, 4, Some(CFG), true);
+    let ranks = ranks(2, 32, 10_000_000);
+    let _load = sent(&ranks[1], 10);
+    let tokens = prompt(10, 3_000);
+    let session = headers("u", None);
+    let (planned, branch) = place(&policy, &ranks, &session, &tokens).await;
+    assert_eq!((planned, branch), (0, "new"));
+    let mut lease = policy.decode_lease(&tokens, &ranks[planned]).unwrap();
+    let binder = policy.late_binder().unwrap();
+    let pick = binder
+        .rebind(&ranks, &ranks[1], &tokens, Some(&session), Some(&mut lease))
+        .await;
+    assert_eq!((pick, lease.rank()), (Some(1), Some(1)));
+}
+
 /// `tests/fixtures/dp_session_cache/parity.json`: a synthetic trace and the decisions the
 /// replay's rule made on it.
 #[derive(serde::Deserialize)]
@@ -693,6 +852,7 @@ struct Parity {
     /// (0 plan, 1 decode leg, 2 end, request).
     events: Vec<(u8, usize)>,
     plan: Vec<(usize, String)>,
+    late: Vec<usize>,
 }
 
 #[derive(serde::Deserialize)]
@@ -743,44 +903,71 @@ async fn the_cost_placement_decides_the_parity_trace_as_the_replayed_rule() {
         warm_tokens: c.warm_tokens,
         pool_scale: c.pool_scale,
     };
-    let ranks = ranks(c.ranks, c.seats, c.pool_tokens);
-    let model = DecodeCacheModel::new(cfg).without_trust_gate();
-    let policy = SessionAffinityPolicy::dp_session(true, c.stay_slack)
-        .with_decode_cache(Arc::new(model))
-        .with_lowest_ties();
-    let mut held: HashMap<usize, WorkerLoadGuard> = HashMap::new();
-    let mut planned = Vec::new();
-    for &(kind, request) in &trace.events {
-        let tokens = trace.tokens(request);
-        let session = headers(&format!("s{}", trace.requests[request].0), None);
-        match kind {
-            0 => {
-                let (pick, branch) = place(&policy, &ranks, &session, &tokens).await;
-                planned.push(format!("{:?}", (pick, branch)));
-                let lease = policy.decode_lease(&tokens, &ranks[pick]);
-                let guard = WorkerLoadGuard::new(ranks[pick].clone(), None)
-                    .with_kv_tokens(tokens.len())
-                    .unsent()
-                    .with_lease(lease);
-                held.insert(request, guard);
-            }
-            1 => held.get_mut(&request).unwrap().sent(),
-            _ => {
-                held.remove(&request);
+    for late in [false, true] {
+        let ranks = ranks(c.ranks, c.seats, c.pool_tokens);
+        let model = DecodeCacheModel::new(cfg).without_trust_gate();
+        let policy = SessionAffinityPolicy::dp_session(true, c.stay_slack)
+            .with_decode_cache(Arc::new(model), late)
+            .with_lowest_ties();
+        let mut held: HashMap<usize, (WorkerLoadGuard, usize)> = HashMap::new();
+        let (mut planned, mut legs) = (Vec::new(), Vec::new());
+        for &(kind, request) in &trace.events {
+            let tokens = trace.tokens(request);
+            let session = headers(&format!("s{}", trace.requests[request].0), None);
+            match kind {
+                0 => {
+                    let (pick, branch) = place(&policy, &ranks, &session, &tokens).await;
+                    planned.push((pick, branch.to_string()));
+                    let lease = policy.decode_lease(&tokens, &ranks[pick]);
+                    let guard = WorkerLoadGuard::new(ranks[pick].clone(), None)
+                        .with_kv_tokens(tokens.len())
+                        .unsent()
+                        .with_lease(lease);
+                    held.insert(request, (guard, pick));
+                }
+                1 => {
+                    let (guard, plan) = held.get_mut(&request).unwrap();
+                    if late {
+                        let binder = policy.late_binder().unwrap();
+                        let lease = guard.lease_mut();
+                        let planned_rank = &ranks[*plan];
+                        let bound =
+                            binder.rebind(&ranks, planned_rank, &tokens, Some(&session), lease);
+                        let pick = bound.await.unwrap();
+                        if pick != *plan {
+                            guard.retarget(ranks[pick].clone());
+                        }
+                        legs.push(pick);
+                    }
+                    guard.sent();
+                }
+                _ => {
+                    held.remove(&request);
+                }
             }
         }
+        let (got, want): (Vec<String>, Vec<String>) = if late {
+            let show = |picks: &[usize]| picks.iter().map(usize::to_string).collect();
+            (show(&legs), show(&trace.late))
+        } else {
+            let show = |picks: &[(usize, String)]| picks.iter().map(|p| format!("{p:?}")).collect();
+            (show(&planned), show(&trace.plan))
+        };
+        assert_eq!(got.len(), want.len());
+        let first = got.iter().zip(&want).position(|(g, w)| g != w);
+        let differ = got.iter().zip(&want).filter(|(g, w)| g != w).count();
+        assert_eq!(
+            differ, 0,
+            "late {late}: first differs at decision {first:?}"
+        );
     }
-    let want: Vec<String> = trace.plan.iter().map(|p| format!("{p:?}")).collect();
-    assert_eq!(planned.len(), want.len());
-    let first = planned.iter().zip(&want).position(|(g, w)| g != w);
-    assert_eq!(first, None, "first differs at decision {first:?}");
 }
 
 /// Run with `--profile ci -- --ignored`: a debug build's timing says nothing.
 #[tokio::test]
 #[ignore = "timing; run optimized"]
 async fn a_170k_prompt_over_16_warm_ranks_is_placed_within_half_a_millisecond() {
-    let (policy, ranks) = (by_content(), ranks(16, 32, 6_694_816));
+    let (policy, ranks) = (by_content(false), ranks(16, 32, 6_694_816));
     // Every rank's modelled pool is full of other prompts' freed units.
     for (rank, worker) in ranks.iter().enumerate() {
         for other in 0..40 {

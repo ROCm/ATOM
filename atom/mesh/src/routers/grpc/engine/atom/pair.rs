@@ -31,6 +31,7 @@ use crate::core::placement::backend::BackendAdapter;
 use crate::core::placement::PlacementPlan;
 use crate::core::{Worker, WorkerLoadGuard, WorkerRegistry};
 use crate::observability::events::{Event, RequestPDSentEvent};
+use crate::policies::LateDecodeBinder;
 use crate::routers::grpc::engine::worker_client_cache::{get_grpc_client_from_worker, GrpcClient};
 use crate::routers::grpc::engine::DispatchContext;
 use crate::routers::prepare::generation_payload::GenerationPayload;
@@ -50,6 +51,8 @@ pub(crate) struct AtomPairs {
     decodes_read: RwLock<HashSet<String>>,
     mapping: AtomPdRankMappingPolicy,
     workers: Arc<WorkerRegistry>,
+    /// Fixes D's rank when D's leg is sent (`--dp-session-late-bind`); None keeps the plan's.
+    late_binder: Option<Arc<dyn LateDecodeBinder>>,
 }
 
 impl AtomPairs {
@@ -59,7 +62,75 @@ impl AtomPairs {
             decodes_read: RwLock::default(),
             mapping,
             workers,
+            late_binder: None,
         }
+    }
+
+    pub(crate) fn with_late_binder(mut self, binder: Arc<dyn LateDecodeBinder>) -> Self {
+        self.late_binder = Some(binder);
+        self
+    }
+
+    /// The healthy ranks of `decode`'s instance, by DP rank.
+    fn instance_ranks(&self, decode: &Arc<dyn Worker>) -> Vec<Arc<dyn Worker>> {
+        let base = base_url(decode);
+        let mut ranks: Vec<_> = (self.workers.get_decode_workers().into_iter())
+            .filter(|rank| base_url(rank) == base && rank.is_available())
+            .collect();
+        ranks.sort_by_key(|rank| rank.dp_rank());
+        ranks
+    }
+
+    /// Under late binding, where D's leg goes among its instance's ranks (`planned_only`:
+    /// D's rank alone), its lease claimed there; Some only for another rank, D's load moved.
+    pub(crate) async fn bind_late(
+        &self,
+        decode: &Arc<dyn Worker>,
+        planned_only: bool,
+        payload: &GenerationPayload,
+        request: DispatchContext<'_>,
+        decode_load: &mut WorkerLoadGuard,
+    ) -> Result<Option<Arc<dyn Worker>>, EngineError> {
+        let Some(binder) = self.late_binder.as_ref() else {
+            return Ok(None);
+        };
+        let ranks = if planned_only {
+            // Only the planned rank, while it can still take the request.
+            [decode.clone()]
+                .into_iter()
+                .filter(|rank| rank.is_available())
+                .collect()
+        } else {
+            self.instance_ranks(decode)
+        };
+        let lease = decode_load.lease_mut();
+        let tokens = &payload.token_ids;
+        let picked = binder
+            .rebind(&ranks, decode, tokens, request.headers, lease)
+            .await;
+        let Some(pick) = picked.and_then(|pick| ranks.get(pick)) else {
+            // No rank chosen: D stays on its planned rank, claimed there, if that rank is
+            // still there; else no decode can take the request.
+            if !decode.is_available() {
+                return Err(EngineError::Http {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    message: format!(
+                        "decode {} became unavailable before its leg was sent, and no other decode rank was picked",
+                        decode.url()
+                    ),
+                });
+            }
+            if let Some(lease) = decode_load.lease_mut() {
+                lease.claim_on(decode.as_ref());
+            }
+            return Ok(None);
+        };
+        // The same worker object: a replacement registered at D's URL is another worker.
+        if std::ptr::addr_eq(Arc::as_ptr(pick), Arc::as_ptr(decode)) {
+            return Ok(None);
+        }
+        decode_load.retarget(pick.clone());
+        Ok(Some(pick.clone()))
     }
 
     /// The prefills' info, with `prefill`'s, read once for all ranks of its instance;
@@ -163,6 +234,9 @@ impl AtomPairs {
         ctx: DispatchContext<'_>,
     ) -> Result<TokenHandle, EngineError> {
         let [mut prefill_load, mut decode_load] = loads;
+        // This tree's ATOM pair keeps its planned decode rank; its lease is claimed there.
+        self.bind_late(decode, true, payload, ctx, &mut decode_load)
+            .await?;
         let prefill =
             apply_atom_pd_rank_mapping_policy(self.mapping, &self.workers, planned.clone(), decode);
         if prefill.url() != planned.url() {

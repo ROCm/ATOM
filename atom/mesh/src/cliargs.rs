@@ -333,6 +333,14 @@ pub struct CliArgs {
     #[arg(long, default_value_t = 1.0, help_heading = "Routing Policy")]
     pub dp_session_cache_pool_scale: f64,
 
+    /// dp_session: fix the decode rank when the decode leg is sent, after the prefill answered
+    /// (gRPC vLLM Mooncake with ATOMESH_VLLM_PD_PULL_AFTER_PREFILL=1; other gRPC pairs keep
+    /// the planned rank and claim its cache lease there: the ATOM pair and the generic pair
+    /// before either leg starts, vLLM without pull when its decode leg is sent; needs
+    /// --dp-session-cache-model and --dp-session-sent-room)
+    #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
+    pub dp_session_late_bind: bool,
+
     /// Enable data parallelism aware scheduling
     #[arg(long, default_value_t = false, help_heading = "Routing Policy")]
     pub dp_aware: bool,
@@ -713,6 +721,7 @@ impl CliArgs {
                         pool_scale: self.dp_session_cache_pool_scale,
                     })
                 }),
+                late_bind: self.dp_session_late_bind,
             },
             "cache_aware" => PolicyConfig::CacheAware {
                 cache_threshold: self.cache_threshold,
@@ -1335,6 +1344,7 @@ mod tests {
                 sent_room: false,
                 stay_slack: 0,
                 cache: None,
+                late_bind: false,
             }
         ));
         // Off writes the config it wrote before the flags existed.
@@ -1356,12 +1366,13 @@ mod tests {
                 sent_room: true,
                 stay_slack: 4,
                 cache: None,
+                late_bind: false,
             }
         ));
     }
 
     #[test]
-    fn dp_session_cache_model_is_off_unless_asked() {
+    fn dp_session_cache_model_and_late_binding_are_off_unless_asked() {
         let policy = |flags: &str| {
             let cli = Cli::try_parse_from(flags.split_whitespace()).unwrap();
             serde_json::to_string(&cli.router_args.parse_policy("dp_session")).unwrap()
@@ -1374,13 +1385,14 @@ mod tests {
             r#"{"type":"dp_session","sent_room":true,"stay_slack":4}"#
         );
         let on = policy(&format!(
-            "{b3g} --dp-session-cache-model \
+            "{b3g} --dp-session-cache-model --dp-session-late-bind \
              --dp-session-cache-row-tokens 8192 --dp-session-cache-pool-scale 0.95"
         ));
         let cache =
             r#""cache":{"unit_tokens":256,"row_tokens":8192,"warm_tokens":4096,"pool_scale":0.95}"#;
-        let expected =
-            format!(r#"{{"type":"dp_session","sent_room":true,"stay_slack":4,{cache}}}"#);
+        let expected = format!(
+            r#"{{"type":"dp_session","sent_room":true,"stay_slack":4,{cache},"late_bind":true}}"#
+        );
         assert_eq!(on, expected);
         let parsed: PolicyConfig = serde_json::from_str(&on).unwrap();
         assert_eq!(serde_json::to_string(&parsed).unwrap(), expected);
@@ -1466,6 +1478,7 @@ impl Default for CliArgs {
             dp_session_cache_warm_tokens: 4096,
             dp_session_cache_unit_tokens: 256,
             dp_session_cache_pool_scale: 1.0,
+            dp_session_late_bind: false,
             dp_aware: false,
             kv_events: false,
             kv_event_source: Vec::new(),

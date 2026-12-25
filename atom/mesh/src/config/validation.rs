@@ -142,6 +142,7 @@ impl ConfigValidator {
         }
 
         Self::validate_compatibility(config)?;
+        Self::validate_dp_session_late_bind(config)?;
         Self::validate_dp_session_cache_model(config)?;
 
         let retry_cfg = config.effective_retry_config();
@@ -237,9 +238,9 @@ impl ConfigValidator {
     fn validate_policy(policy: &PolicyConfig) -> ConfigResult<()> {
         match policy {
             PolicyConfig::Random | PolicyConfig::RoundRobin => {}
-            PolicyConfig::DpSession { cache, .. } => {
-                Self::validate_dp_session_cache(cache.as_deref())?
-            }
+            PolicyConfig::DpSession {
+                cache, late_bind, ..
+            } => Self::validate_dp_session_cache(cache.as_deref(), *late_bind)?,
             PolicyConfig::DpSticky {
                 rebalance_factor: Some(factor),
                 ..
@@ -345,8 +346,16 @@ impl ConfigValidator {
         Ok(())
     }
 
-    fn validate_dp_session_cache(cache: Option<&DpSessionCacheConfig>) -> ConfigResult<()> {
+    fn validate_dp_session_cache(
+        cache: Option<&DpSessionCacheConfig>,
+        late_bind: bool,
+    ) -> ConfigResult<()> {
         let Some(cache) = cache else {
+            if late_bind {
+                return Err(ConfigError::IncompatibleConfig {
+                    reason: "--dp-session-late-bind needs --dp-session-cache-model".to_string(),
+                });
+            }
             return Ok(());
         };
         for (field, value) in [
@@ -366,6 +375,63 @@ impl ConfigValidator {
                 field: "dp_session_cache_pool_scale".to_string(),
                 value: cache.pool_scale.to_string(),
                 reason: "Must be a finite number > 0".to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Late binding runs only in the gRPC P/D pairs, on a decode rank no prefill is tied to.
+    /// It moves the rank only on vLLM Mooncake with pull-after-prefill; the ATOM pair keeps it.
+    fn validate_dp_session_late_bind(config: &RouterConfig) -> ConfigResult<()> {
+        let late = |policy: Option<&PolicyConfig>| {
+            matches!(
+                policy,
+                Some(PolicyConfig::DpSession {
+                    late_bind: true,
+                    ..
+                })
+            )
+        };
+        let main = &config.policy;
+        let (decode, others) = match &config.mode {
+            RoutingMode::PrefillDecode { encode, .. } => (
+                late(Some(config.mode.get_decode_policy(main))),
+                late(Some(config.mode.get_prefill_policy(main)))
+                    || (!encode.urls.is_empty() && late(Some(config.mode.get_encode_policy(main)))),
+            ),
+            RoutingMode::Regular { .. } => (false, late(Some(main))),
+        };
+        if others {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: "--dp-session-late-bind binds only a P/D decode pool's rank: set \
+                         --decode-policy dp_session and another --prefill-policy"
+                    .to_string(),
+            });
+        }
+        if decode
+            && !(matches!(config.connection_mode, ConnectionMode::Grpc { .. })
+                && matches!(config.backend, BackendType::Atom | BackendType::Vllm)
+                && !config.grpc_prefill_on_decode_rank())
+        {
+            return Err(ConfigError::IncompatibleConfig {
+                reason:
+                    "--dp-session-late-bind needs gRPC ATOM or vLLM workers and no prefill rank mapping"
+                        .to_string(),
+            });
+        }
+        // At the decode leg the request itself is still unsent on its planned rank; a room
+        // that counted it would charge that rank for it twice.
+        if decode
+            && matches!(
+                config.mode.get_decode_policy(main),
+                PolicyConfig::DpSession {
+                    sent_room: false,
+                    ..
+                }
+            )
+        {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: "--dp-session-late-bind needs --dp-session-sent-room".to_string(),
             });
         }
         Ok(())
@@ -849,32 +915,54 @@ mod tests {
     }
 
     #[test]
-    fn dp_session_cache_model_needs_grpc_pd_and_positive_values() {
-        let dp = |cache: Option<DpSessionCacheConfig>| PolicyConfig::DpSession {
+    fn dp_session_cache_model_and_late_binding_need_grpc_pd() {
+        let dp = |cache: Option<DpSessionCacheConfig>, late_bind: bool| PolicyConfig::DpSession {
             sent_room: true,
             stay_slack: 4,
             cache: cache.map(Box::new),
+            late_bind,
         };
-        let config = |policy: PolicyConfig| RouterConfig {
+        let pd = |prefill: Option<PolicyConfig>, decode: PolicyConfig| RouterConfig {
             mode: RoutingMode::PrefillDecode {
                 prefill_urls: Vec::new(),
                 decode_urls: Vec::new(),
-                prefill_policy: None,
-                decode_policy: Some(policy),
+                prefill_policy: prefill,
+                decode_policy: Some(decode),
                 encode: Default::default(),
             },
             connection_mode: ConnectionMode::Grpc { port: None },
+            backend: BackendType::Atom,
             ..Default::default()
         };
         let model = Some(DpSessionCacheConfig::default());
-        config(dp(model)).validate().unwrap();
-        config(dp(None)).validate().unwrap();
+        pd(None, dp(model, true)).validate().unwrap();
+        pd(None, dp(model, false)).validate().unwrap();
+        pd(None, dp(None, false)).validate().unwrap();
         let refused = |config: RouterConfig| config.validate().unwrap_err().to_string();
-        let mut http = config(dp(model));
+        assert!(refused(pd(None, dp(None, true))).contains("--dp-session-cache-model"));
+        let mut http = pd(None, dp(model, true));
         http.connection_mode = ConnectionMode::Http;
-        assert!(refused(http).contains("needs gRPC"));
+        assert!(refused(http).contains("gRPC ATOM"));
+        let mut vllm = pd(None, dp(model, true));
+        vllm.backend = BackendType::Vllm;
+        vllm.validate().unwrap();
+        let mut idx2idx = pd(None, dp(model, true));
+        idx2idx.atom_pd_rank_mapping_policy = AtomPdRankMappingPolicy::Idx2Idx;
+        assert!(refused(idx2idx).contains("no prefill rank mapping"));
+        let counting_unsent = PolicyConfig::DpSession {
+            sent_room: false,
+            stay_slack: 4,
+            cache: model.map(Box::new),
+            late_bind: true,
+        };
+        assert!(refused(pd(None, counting_unsent)).contains("--dp-session-sent-room"));
+        let on_prefill = pd(Some(dp(model, true)), dp(None, false));
+        assert!(refused(on_prefill).contains("decode pool"));
+        let mut http_model = pd(None, dp(model, false));
+        http_model.connection_mode = ConnectionMode::Http;
+        assert!(refused(http_model).contains("--dp-session-cache-model needs gRPC"));
         let regular = RouterConfig {
-            policy: dp(model),
+            policy: dp(model, false),
             ..Default::default()
         };
         assert!(refused(regular).contains("decode pool"));
@@ -892,7 +980,7 @@ mod tests {
                 ..Default::default()
             },
         ] {
-            assert!(refused(config(dp(Some(bad)))).contains("dp_session_cache_"));
+            assert!(refused(pd(None, dp(Some(bad), false))).contains("dp_session_cache_"));
         }
     }
 
