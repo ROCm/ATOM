@@ -265,8 +265,7 @@ def test_only_a_pp_head_with_the_channel_receives(addr, ends, monkeypatch):
         )
 
     for plain in (config(0, ""), config(1, addr), SimpleNamespace()):
-        gate = stage_memory_gate(plain)
-        assert gate._receiver is None and not gate.stops(drainable=True)
+        assert stage_memory_gate(plain) is None
     monkeypatch.setenv("ATOM_METRICS_UPDATE_INTERVAL_S", "1")
     gate = stage_memory_gate(config(0, addr))
     ends.append(gate._receiver)
@@ -275,10 +274,12 @@ def test_only_a_pp_head_with_the_channel_receives(addr, ends, monkeypatch):
     assert gate._receiver._sock.closed
 
 
-def test_reports_are_stale_within_ten_seconds_whatever_the_metrics_interval(
-    addr, ends, monkeypatch
+@pytest.mark.parametrize("interval, stale_s", [("2", 10.0), ("30", 60.0)])
+def test_reports_are_stale_no_sooner_than_two_metrics_pushes(
+    addr, ends, monkeypatch, interval, stale_s
 ):
-    monkeypatch.setenv("ATOM_METRICS_UPDATE_INTERVAL_S", "30")
+    """A healthy rank reports once per interval: the bound never runs out first."""
+    monkeypatch.setenv("ATOM_METRICS_UPDATE_INTERVAL_S", interval)
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(
             pipeline_parallel_rank=0, pp_stage_memory_addr=addr
@@ -286,7 +287,51 @@ def test_reports_are_stale_within_ten_seconds_whatever_the_metrics_interval(
     )
     gate = stage_memory_gate(config)
     ends.append(gate._receiver)
-    assert gate._stale_s == 10.0
+    assert gate._stale_s == stale_s
+
+
+def test_a_healthy_report_after_the_drain_reopens_past_the_stale_bound():
+    gate = StageMemoryGate(stale_s=0.05)
+    gate.update(report_of(1, TOTAL))  # past its margin, sent with work in flight
+    assert gate.stops(drainable=True)
+    assert gate.stops(drainable=False)  # waits for the post-drain report
+    gate.update(report_of(1, 200 * GIB))  # drained: back under its plan
+    time.sleep(0.06)
+    assert not gate.stops(drainable=False)
+
+
+def test_a_report_sent_while_an_admitted_request_ran_waits_for_the_next_drain():
+    """Over plan within its margin with nothing in flight, the head admits one;
+    the rank then reports past its margin while that request runs, and nothing
+    consults the gate until it is done: the next request waits for a report
+    sent after this drain, it does not fail on that in-flight one."""
+    gate = StageMemoryGate(stale_s=0.05)
+    gate.update(report_of(1, AT_PLAN + GIB))
+    assert not gate.stops(drainable=False)  # admitted: the pipeline was empty
+    time.sleep(0.01)
+    gate.update(report_of(1, 268 * GIB))  # sent while it ran
+    assert gate.stops(drainable=False)
+    gate.update(report_of(1, 268 * GIB))  # sent after the drain
+    with pytest.raises(RuntimeError, match=r"PP stage 1 \(TP rank 0\)"):
+        gate.stops(drainable=False)
+
+
+def test_a_request_parked_on_a_kv_load_holds_the_stop():
+    """It resumes without the gate: with a rank over its plan, nothing more is
+    admitted while it is parked, as while one runs."""
+    sched = Scheduler(MockConfig(num_kvcache_blocks=100))
+    sched.stage_memory = StageMemoryGate()
+    sched.stage_memory.update(report_of(1, AT_PLAN + GIB))  # within its margin
+    assert not sched._stage_memory_stops()
+    sched._num_parked_remote_kv = 1
+    assert sched._stage_memory_stops()
+    sched._num_parked_remote_kv = 0
+    assert not sched._stage_memory_stops()
+
+
+def test_a_scheduler_off_a_pp_head_has_no_gate():
+    sched = Scheduler(MockConfig(num_kvcache_blocks=100))
+    assert sched.stage_memory is None and not sched._stage_memory_stops()
 
 
 def test_a_runner_off_pp_sends_nothing(runner_module, allocated):

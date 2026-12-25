@@ -30,7 +30,7 @@ _GIB = float(1 << 30)
 # The channel is read at most this often, however often the gate is consulted.
 _TAKE_EVERY_S = 0.05
 # A rank is silent once its latest report is this many metrics pushes old,
-# within these bounds whatever the interval.
+# within these bounds, and never under two pushes.
 _STALE_PUSHES = 5
 _STALE_FLOOR_S = 5.0
 _STALE_CEILING_S = 10.0
@@ -155,6 +155,8 @@ class StageMemoryGate:
             )
         if past:
             return True
+        # This admission is work in flight: a later drain starts its own wait.
+        self._drained_at = None
         if now - self._stuck_logged_at >= _LOG_EVERY_S:
             self._stuck_logged_at = now
             logger.error(
@@ -200,20 +202,20 @@ class StageMemoryGate:
             self.update(StageMemoryReport.from_wire(wire), sent_at)
 
 
-def stage_memory_gate(config) -> StageMemoryGate:
+def stage_memory_gate(config) -> StageMemoryGate | None:
     """The scheduler's gate: on a PP head with a stage memory channel, one fed by
-    every stage rank's reports; elsewhere one only `update` feeds."""
+    every stage rank's reports; None elsewhere."""
+    # The scheduler's config doubles carry no parallel_config, as at its other reads.
     pc = getattr(config, "parallel_config", None)
     addr = getattr(pc, "pp_stage_memory_addr", "")
-    if not addr or getattr(pc, "pipeline_parallel_rank", 0) != 0:
-        return StageMemoryGate()
+    if not addr or pc.pipeline_parallel_rank != 0:
+        return None
     from atom.distributed.pp_transport import PPStageMemoryReceiver
 
-    stale_s = min(
-        max(_STALE_FLOOR_S, _STALE_PUSHES * envs.ATOM_METRICS_UPDATE_INTERVAL_S),
-        _STALE_CEILING_S,
-    )
-    return StageMemoryGate(PPStageMemoryReceiver(addr), stale_s)
+    interval = envs.ATOM_METRICS_UPDATE_INTERVAL_S
+    stale_s = min(max(_STALE_FLOOR_S, _STALE_PUSHES * interval), _STALE_CEILING_S)
+    # Never before a healthy rank's next push: one interval past it at least.
+    return StageMemoryGate(PPStageMemoryReceiver(addr), max(stale_s, 2 * interval))
 
 
 __all__ = ["StageMemoryGate", "stage_memory_gate"]

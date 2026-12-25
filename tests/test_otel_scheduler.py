@@ -207,7 +207,7 @@ def test_engine_teardown_always_flushes_traces(monkeypatch, engine_kind, failure
         publish_kv_events=lambda: cleanup("publish"),
         shutdown_kv_events=lambda: cleanup("shutdown"),
         close_kv_connector=lambda: None,
-        stage_memory=SimpleNamespace(close=lambda: None),
+        stage_memory=None,  # ATOM_KV_MEMORY_PLAN off
     )
     core.runner_mgr = SimpleNamespace(call_func=lambda *a, **k: None)
     core.is_head = engine_kind == "pp_head"

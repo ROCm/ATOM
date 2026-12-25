@@ -99,6 +99,8 @@ class StagePlan:
     non_torch: int
     margin: int
     kv_bytes: int
+    # Free blocks the CUDA graphs' pools keep after startup (`graph_pool_free`).
+    graph_pool_free: int = 0
 
     def predicted_peak(self, device_used: int, cached_free: int) -> int:
         """The stage at its worst step from now: what the device holds plus the
@@ -129,11 +131,13 @@ class StageMemoryReport:
     # torch's mallocs that freed its cache to retry (a device sync), and that failed.
     alloc_retries: int = 0
     ooms: int = 0
+    graph_pool_free: int = 0
 
     @property
     def next_step_peak(self) -> int:
-        """Live bytes plus the worst step's workspace: the stage's next step at most."""
-        return self.allocated + self.non_torch + self.workspace
+        """Live bytes, the graph pools' free blocks their replays fill, and the
+        worst step's workspace: the stage's next step at most."""
+        return self.allocated + self.graph_pool_free + self.non_torch + self.workspace
 
     @property
     def headroom(self) -> int:
@@ -178,6 +182,16 @@ class DeviceMemory:
         return self.reserved + self.non_torch(non_torch_fallback)
 
 
+def graph_pool_free() -> int:
+    """Free blocks of every pool but the default one (the CUDA graphs'): an eager
+    step cannot allocate from them, and a replay fills them."""
+    return sum(
+        seg["total_size"] - seg["allocated_size"]
+        for seg in torch.cuda.memory_snapshot()
+        if tuple(seg["segment_pool_id"]) != (0, 0)
+    )
+
+
 def read_device_memory(device=None) -> DeviceMemory:
     free, total = torch.cuda.mem_get_info(device)
     stats = torch.cuda.memory_stats(device)
@@ -197,6 +211,7 @@ __all__ = [
     "MemoryPlan",
     "StageMemoryReport",
     "StagePlan",
+    "graph_pool_free",
     "margin_floor",
     "measured_margin",
     "read_device_memory",

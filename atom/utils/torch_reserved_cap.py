@@ -21,6 +21,9 @@ logger = logging.getLogger("atom")
 
 GIB = 1 << 30
 
+# Whether `apply` left a cap set, whoever asked for it (the switch, or a memory plan).
+_capped = False
+
 
 def cap_fraction(
     total: int,
@@ -48,6 +51,7 @@ def apply(
     """Set the fraction for `headroom_gib` (0: off); return it, or None.
     `room`: the activation peak torch must still fit; `cached`: free eager cache
     torch already holds for it (a primed mixed prefill-decode cache)."""
+    global _capped
     if headroom_gib <= 0:
         return None
     import torch
@@ -63,6 +67,7 @@ def apply(
     if fraction is None:
         # A capture rerun (e.g. after a rollout wake) must not keep an older cap.
         torch.cuda.set_per_process_memory_fraction(1.0, device)
+        _capped = False
         logger.warning(
             "ATOM_TORCH_CAP_HEADROOM_GIB=%g: no cap (torch reserved %.2f GiB, %.2f GiB of it "
             "primed eager cache, free %.2f GiB; profiled activation peak %.2f GiB, 0 = none "
@@ -75,6 +80,7 @@ def apply(
         )
         return None
     torch.cuda.set_per_process_memory_fraction(fraction, device)
+    _capped = True
     logger.info(
         "Torch allocator capped at %.2f GiB (%.4f of %.2f GiB): %.2f GiB stays free beside "
         "the %.2f GiB outside torch (ATOM_TORCH_CAP_HEADROOM_GIB)",
@@ -88,11 +94,13 @@ def apply(
 
 
 def lift(device=None) -> None:
-    """Lift a cap an earlier capture set (the switch on): no cap while capturing."""
-    if envs.ATOM_TORCH_CAP_HEADROOM_GIB > 0:
+    """Lift the cap an earlier `apply` set: no cap while capturing."""
+    global _capped
+    if _capped:
         import torch
 
         torch.cuda.set_per_process_memory_fraction(1.0, device)
+        _capped = False
 
 
 def warn_unapplied(why: str) -> None:

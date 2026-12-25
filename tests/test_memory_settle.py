@@ -39,8 +39,8 @@ def _settling_runner(runner_module, monkeypatch, used, free_valid=True):
         allocated=used - 8 * GIB,
     )
     monkeypatch.setattr(runner_module, "read_device_memory", lambda device: reading)
+    monkeypatch.setattr(runner_module, "graph_pool_free", lambda: 0)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a: None)
-    monkeypatch.setattr(torch.cuda, "empty_cache", lambda *a: None)
     runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
     runner.device = "cpu"
     runner.rank = 0
@@ -70,6 +70,49 @@ def test_startup_fails_closed_when_the_worst_step_would_not_fit(
         runner._settle_memory_plan("the eager cache warmup")
     # settled once: a recapture after sleep never refuses
     runner._settle_memory_plan("CUDA graph capture")
+
+
+def test_the_remedy_names_a_utilization_that_shrinks_the_pool_by_the_shortfall(
+    runner_module, monkeypatch
+):
+    # 1.5 GiB short: the pool shrinks by it once the cap is under the 250 GiB
+    # planned peak by that much, 248.5 / 288 -> 0.86, whatever sized the pool.
+    floor = margin_floor(288 * GIB)
+    runner = _settling_runner(
+        runner_module, monkeypatch, 288 * GIB - floor - 10 * GIB + 3 * GIB // 2
+    )
+    with pytest.raises(RuntimeError, match="at most 0.86$"):
+        runner._settle_memory_plan("CUDA graph capture")
+
+
+def test_the_settle_keeps_the_primed_cache(runner_module, monkeypatch):
+    """Its free blocks are credited, not thrown away for the reading."""
+    runner = _settling_runner(runner_module, monkeypatch, 240 * GIB)
+    emptied = []
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: emptied.append(1))
+    runner._settle_memory_plan("CUDA graph capture")
+    assert emptied == []
+
+
+def test_a_graph_pool_larger_than_its_estimate_fails_closed(runner_module, monkeypatch):
+    """288 GiB, 2.88 GiB margin, 272 GiB live, 6 GiB workspace, and 8 GiB of graph
+    pool blocks free: an eager step cannot allocate from those, so it reaches
+    286 GiB and leaves 2 GiB; served, the pool's blocks count in the report."""
+    total = 288 * GIB
+    reading = DeviceMemory(
+        total=total, free=8 * GIB, reserved=272 * GIB, allocated=264 * GIB
+    )
+    runner = _settling_runner(runner_module, monkeypatch, 240 * GIB)
+    monkeypatch.setattr(runner_module, "read_device_memory", lambda device: reading)
+    monkeypatch.setattr(runner_module, "graph_pool_free", lambda: 8 * GIB)
+    runner.memory_plan = replace(
+        runner.memory_plan, workspace=6 * GIB, non_torch=0, planned_peak=270 * GIB
+    )
+    with pytest.raises(RuntimeError, match="short of the margin"):
+        runner._settle_memory_plan("CUDA graph capture")
+    report = StageMemoryReport.from_wire(runner.memory_report())
+    assert report.graph_pool_free == 8 * GIB
+    assert report.next_step_peak == 286 * GIB
 
 
 def test_a_stage_within_plan_reports_its_live_bytes(runner_module, monkeypatch):
@@ -191,6 +234,42 @@ def test_one_torch_cap_keeps_the_larger_of_its_headroom_and_the_margin(
         )
     runner._cap_torch_allocator()
     assert seen["headroom"] == want
+
+
+def test_a_plan_cap_with_the_switch_at_zero_is_lifted_for_a_recapture(
+    runner_module, monkeypatch
+):
+    """The plan's margin set the cap: a recapture runs uncapped, then caps again."""
+    from atom.utils import torch_reserved_cap
+
+    monkeypatch.delenv("ATOM_TORCH_CAP_HEADROOM_GIB", raising=False)
+    monkeypatch.setattr(torch_reserved_cap, "_capped", False)
+    monkeypatch.setattr(
+        torch.cuda, "mem_get_info", lambda device=None: (40 * GIB, 200 * GIB)
+    )
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device=None: 150 * GIB)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device=None: 150 * GIB)
+    fractions = []
+    monkeypatch.setattr(
+        torch.cuda,
+        "set_per_process_memory_fraction",
+        lambda fraction, device=None: fractions.append(fraction),
+    )
+    runner = runner_module.ModelRunner.__new__(runner_module.ModelRunner)
+    runner.profiled_activation_bytes = GIB
+    runner.memory_plan = StagePlan(
+        total=200 * GIB,
+        planned_peak=150 * GIB,
+        workspace=GIB,
+        non_torch=GIB,
+        margin=2 * GIB,
+        kv_bytes=GIB,
+    )
+    capped = pytest.approx((200 - 10 - 2) / 200)
+    assert runner._cap_torch_allocator() == capped
+    torch_reserved_cap.lift()  # `capture_cudagraph`'s first step
+    assert runner._cap_torch_allocator() == capped  # captured, or failed to eager
+    assert fractions == [capped, 1.0, capped]
 
 
 def test_no_report_before_a_plan(runner_module):

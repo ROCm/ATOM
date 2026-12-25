@@ -1376,7 +1376,7 @@ class Scheduler:
         self._inflight_token_block: set[int] = set()
         # PP head under ATOM_KV_MEMORY_PLAN: while a stage rank's next step could
         # pass its memory plan, admit nothing new (`stage_memory`), reopening as
-        # work drains. Elsewhere nothing feeds it and it never stops admission.
+        # work drains. None elsewhere: no gate.
         self.stage_memory = stage_memory_gate(config)
         # Seqs whose last chunk ended on a state-checkpoint rung not yet filed,
         # by that chunk's end; prefill skips them. Under PP the next chunk would
@@ -6199,7 +6199,15 @@ class Scheduler:
     def _stage_memory_stops(self) -> bool:
         """`stage_memory`: a stage rank over its plan stops admission while work
         in flight can drain it (`StageMemoryGate.stops`)."""
-        return self.stage_memory.stops(bool(self.running or self._inflight_token_block))
+        if self.stage_memory is None:
+            return False
+        # A request parked on a KV load is admitted work too: it resumes past
+        # this check (`offload_resume`), so one parked counts as one running.
+        return self.stage_memory.stops(
+            bool(
+                self.running or self._inflight_token_block or self._num_parked_remote_kv
+            )
+        )
 
     def mark_pp_inflight(self, batch: ScheduledBatch) -> None:
         """Head: block re-scheduling of seqs whose token is now in flight.

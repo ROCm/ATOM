@@ -820,7 +820,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 1: size the KV pool from a measured memory plan (`memory_plan.MemoryPlan`)
     # instead of the fixed 2% safety formula, check at startup's end that the worst
     # step keeps the plan's margin free, and on a PP head gate admission on every
-    # stage's live bytes (`stage_memory`). 0 (default): the formula, no gate.
+    # stage's live bytes (`stage_memory`). 0 (default): the formula, no gate; off
+    # until a GPU run and a block-count A/B against the formula back it.
     "ATOM_KV_MEMORY_PLAN": lambda: _flag_env("ATOM_KV_MEMORY_PLAN", "0"),
     # GiB a stage's memory plan keeps above its idle next-step peak once startup
     # is over (`ModelRunner._settle_memory_plan`), so live bytes that move a
@@ -830,7 +831,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # allocator so the device keeps this many GiB free beside what lives
     # outside torch (RCCL, ROCr scratch, HIP graphs): past the cap the
     # allocator frees its unused blocks and retries, instead of growing its
-    # cache to the device's end. 0 (default): no cap. Changes the memory
+    # cache to the device's end. 0 (default): no cap, unless ATOM_KV_MEMORY_PLAN
+    # is on, whose margin then sets it. Changes the memory
     # policy (atom/utils/torch_reserved_cap.py). Applied after ATOM's CUDA-graph
     # capture only: not in plugin mode or under --enforce-eager.
     "ATOM_TORCH_CAP_HEADROOM_GIB": lambda: float(

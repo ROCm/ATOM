@@ -72,6 +72,7 @@ from atom.model_engine.memory_plan import (
     MemoryPlan,
     StageMemoryReport,
     StagePlan,
+    graph_pool_free,
     measured_margin,
     read_device_memory,
     settled_planned_peak,
@@ -2722,6 +2723,9 @@ class ModelRunner:
             # per-request pools. Rounded UP to the next 0.01 so the printed value
             # is actually sufficient, not the exact threshold.
             min_util = (fixed_overhead + exc.reserved_bytes) / total
+            if memory is not None and min_util * total > total - memory.margin:
+                # The plan's budget never passes total - margin, at any utilization.
+                min_util = (fixed_overhead + exc.reserved_bytes + memory.margin) / total
             min_util_hint = math.ceil(min_util * 100) / 100
             base_msg = (
                 f"Per-request cache tensor "
@@ -2742,8 +2746,15 @@ class ModelRunner:
                     if connector_bytes
                     else ""
                 )
+                physically = (
+                    "physically free on the GPU"
+                    if memory is None
+                    else "free for KV once the memory plan's workspace, reserves and "
+                    f"margin are kept, of {memory.free / (1 << 30):.2f}GB free on "
+                    "the GPU"
+                )
                 fix_msg = (
-                    f" Only {free / (1 << 30):.2f}GB is physically free on the GPU "
+                    f" Only {free / (1 << 30):.2f}GB is {physically} "
                     f"({connector_note}other processes may be holding memory); "
                     f"raising --gpu-memory-utilization will NOT help. Free GPU memory "
                     f"or reduce --max-num-seqs (currently {config.max_num_seqs})."
@@ -5837,26 +5848,37 @@ class ModelRunner:
             return
         self._memory_plan_settled = True
         torch.cuda.synchronize()
-        torch.cuda.empty_cache()
+        # No empty_cache: the primed eager cache must survive startup, and its
+        # free blocks are credited below; the graph pools' are not, eager steps
+        # cannot allocate from them.
         reading = read_device_memory(self.device)
+        plan = self.memory_plan = replace(plan, graph_pool_free=graph_pool_free())
+        cached_free = max(reading.cached_free - plan.graph_pool_free, 0)
         used = reading.device_used(plan.non_torch)
-        predicted = plan.predicted_peak(used, reading.cached_free)
-        shortfall = plan.startup_shortfall(used, reading.cached_free)
+        predicted = plan.predicted_peak(used, cached_free)
+        shortfall = plan.startup_shortfall(used, cached_free)
         gib = 1 << 30
         logger.info(
             f"{self.label}: memory plan after {after}: "
             f"planned_peak={plan.planned_peak / gib:.2f}GB, "
             f"device_used={used / gib:.2f}GB, predicted_peak={predicted / gib:.2f}GB, "
-            f"margin={plan.margin / gib:.2f}GB, total={plan.total / gib:.2f}GB"
+            f"margin={plan.margin / gib:.2f}GB, total={plan.total / gib:.2f}GB, "
+            f"graph_pool_free={plan.graph_pool_free / gib:.2f}GB"
             + ("" if reading.free is not None else " (driver free reading invalid)")
         )
         if shortfall:
+            # The KV pool gives up the shortfall once the utilization cap is below
+            # the plan's peak by it, whichever of the cap or free HBM sized it.
+            util = math.floor((plan.planned_peak - shortfall) / plan.total * 100) / 100
+            remedy = (
+                f"set --gpu-memory-utilization to at most {util:.2f}"
+                if shortfall < plan.kv_bytes and util > 0
+                else "the whole KV pool is smaller than that; free GPU memory"
+            )
             raise RuntimeError(
                 f"{self.label}: after {after} this stage's worst step would leave "
                 f"{(plan.total - predicted) / gib:.2f}GB of HBM free, "
-                f"{shortfall / gib:.2f}GB short of the margin it keeps; lower "
-                f"--gpu-memory-utilization by at least "
-                f"{math.ceil(shortfall / plan.total * 100) / 100:.2f}"
+                f"{shortfall / gib:.2f}GB short of the margin it keeps; {remedy}"
             )
         idle = self._stage_memory_report(reading)
         slack = int(envs.ATOM_STAGE_MEMORY_SLACK_GIB * gib)
@@ -5892,6 +5914,7 @@ class ModelRunner:
             non_torch=reading.non_torch(plan.non_torch),
             alloc_retries=reading.alloc_retries,
             ooms=reading.ooms,
+            graph_pool_free=plan.graph_pool_free,
         )
 
     def memory_report(self) -> dict:
