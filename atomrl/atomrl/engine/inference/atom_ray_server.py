@@ -984,6 +984,7 @@ class ATOMRayServer:
                     bucket_size_mb=public_bucket_mb,
                     num_gpus=num_gpus,
                     mode="ipc",
+                    joint_draft_pending=self.draft_cotraining_enabled,
                 )
             if pending_ack or last_bucket_seen:
                 socket.send(b"")
@@ -1070,6 +1071,7 @@ class ATOMRayServer:
                     weights(),
                     bucket_size_mb=bucket_size_mb,
                     mode="shm",
+                    joint_draft_pending=self.draft_cotraining_enabled,
                 )
             socket.send(b"")
         finally:
@@ -1464,6 +1466,7 @@ class ATOMRayServer:
                         weights(policy),
                         bucket_size_mb=max(2048, -(-policy[3] // (1 << 20))),
                         mode="shm",
+                        joint_draft_pending=True,
                     )
                     self._complete_weight_update("policy", version)
                     self._begin_weight_update("draft", version)

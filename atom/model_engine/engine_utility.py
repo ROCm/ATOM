@@ -31,6 +31,9 @@ from atom.utils import envs
 logger = logging.getLogger("atom")
 
 _WEIGHT_SCOPES = frozenset({"policy", "draft"})
+# Held in the engine's inconsistent-scope set between the policy and draft
+# commits of one joint version. Not a scope a caller can name.
+_JOINT_DRAFT_PENDING = "joint_draft_pending"
 
 
 # Commands whose senders never wait, so their handlers answer nothing and a
@@ -283,6 +286,11 @@ class EngineUtilityHandler:
         # written nothing leaves the fence as it was.
         self._fenced_before_sync = False
         self._sync_wrote = False
+        # Whether the policy sync in progress is the first half of a joint
+        # target+draft version: its commit must leave the engine fenced until
+        # the draft half commits, or a refused draft sync would serve the new
+        # target with the old draft.
+        self._sync_joint_draft_pending = False
         # The (group, version) of the weight stream awaiting FINISH, and the
         # last version of each group FINISH committed, which the runners count
         # as used up; see RDMAWeightReceiverMixin.receive_weights_rdma.
@@ -401,6 +409,9 @@ class EngineUtilityHandler:
             if starts_sync:
                 self._fenced_before_sync = fenced
                 self._sync_wrote = False
+                self._sync_joint_draft_pending = scope == "policy" and bool(
+                    args.get("joint_draft_pending")
+                )
             self._weight_sync_in_progress = True
         if refusal is None:
             reply = self._execute_utility_command(cmd, args)
@@ -509,6 +520,14 @@ class EngineUtilityHandler:
                     self._committed_stream_versions[group] = version
                     self._awaiting_finish_stream = None
                 remaining = self._remove_inconsistent_scope(engine, self._sync_scope)
+                if self._sync_scope == "draft":
+                    remaining = self._remove_inconsistent_scope(
+                        engine, _JOINT_DRAFT_PENDING
+                    )
+                elif self._sync_joint_draft_pending:
+                    self._add_inconsistent_scope(engine, _JOINT_DRAFT_PENDING)
+                    remaining = self._inconsistent_scopes(engine)
+                self._sync_joint_draft_pending = False
                 engine._weight_sync_fenced = bool(remaining)
                 engine._is_rl_weights_offloaded = False
                 self._sync_scope = None

@@ -856,6 +856,73 @@ def test_draft_buckets_use_global_fence_finish_and_failure_flow():
     assert engine._weight_sync_fenced and engine._rl_weights_inconsistent
 
 
+def test_joint_policy_commit_keeps_engine_fenced_until_draft_commits():
+    """The policy half of a joint version must not unfence the engine: a draft
+    sync refused before it writes would otherwise serve the new target with
+    the old draft."""
+    h, mgr, out = _handler(replies=_TWO_RANKS_OK)
+    engine = _Engine()
+    _process_one(
+        h,
+        out,
+        engine,
+        "update_weights_shm",
+        {**_bucket("p1", True, "s1"), "joint_draft_pending": True},
+    )
+    _process_one(
+        h,
+        out,
+        engine,
+        "finish_weight_sync",
+        {"sync_id": "s1", "completed_request_id": "p1"},
+    )
+    assert engine._weight_sync_fenced, "draft half has not committed"
+    assert engine._rl_weights_inconsistent
+
+    # The draft sync is refused before writing anything: still fenced.
+    mgr._replies = _ONE_RANK_FAILED
+    _process_one(
+        h,
+        out,
+        engine,
+        "update_draft_weights_ipc",
+        {**_bucket("d1", False, "s2"), "expected_names": ["fc.weight"]},
+    )
+    assert engine._weight_sync_fenced
+
+    mgr._replies = _TWO_RANKS_OK
+    _process_one(
+        h,
+        out,
+        engine,
+        "update_draft_weights_shm",
+        {**_bucket("d2", True, "s3"), "expected_names": ["fc.weight"]},
+    )
+    _process_one(
+        h,
+        out,
+        engine,
+        "finish_weight_sync",
+        {"sync_id": "s3", "completed_request_id": "d2"},
+    )
+    assert not engine._weight_sync_fenced
+    assert not engine._rl_weights_inconsistent
+
+
+def test_policy_only_sync_without_joint_flag_still_unfences():
+    h, _mgr, out = _handler(replies=_TWO_RANKS_OK)
+    engine = _Engine()
+    _process_one(h, out, engine, "update_weights_shm", _bucket("p1", True, "s1"))
+    _process_one(
+        h,
+        out,
+        engine,
+        "finish_weight_sync",
+        {"sync_id": "s1", "completed_request_id": "p1"},
+    )
+    assert not engine._weight_sync_fenced
+
+
 @pytest.mark.parametrize(
     ("failed_cmd", "repair_cmd", "remaining", "final_cmd"),
     [
@@ -1043,7 +1110,8 @@ def test_weight_sync_status_reports_inconsistent_scopes():
 def test_complete_draft_sync_invalidates_prefix_and_kv_state():
     dropped = []
     scheduler = SimpleNamespace(
-        block_manager=SimpleNamespace(clear_cache=lambda: dropped.append(True))
+        admission_closed=False,
+        block_manager=SimpleNamespace(clear_cache=lambda: dropped.append(True)),
     )
     mgr, out = _RunnerMgr(replies=_TWO_RANKS_OK), queue.Queue()
     h = EngineUtilityHandler(mgr, out, label="test", scheduler=scheduler)

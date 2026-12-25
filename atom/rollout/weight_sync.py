@@ -27,8 +27,13 @@ def _scope_metadata(
     expected_names,
     *,
     first_bucket: bool,
+    joint_draft_pending: bool = False,
 ) -> dict:
     metadata = {"scope": scope}
+    if joint_draft_pending and scope == "policy":
+        # The engine keeps serving fenced after this policy sync commits, until
+        # the draft half of the same joint version commits too.
+        metadata["joint_draft_pending"] = True
     if first_bucket and expected_names is not None:
         metadata["expected_names"] = list(expected_names)
     return metadata
@@ -133,6 +138,7 @@ def load_weights_via_shm(
     *,
     scope: str = "policy",
     expected_names=None,
+    joint_draft_pending: bool = False,
 ):
     """Load weights from a generator/iterator using shared memory.
 
@@ -186,7 +192,12 @@ def load_weights_via_shm(
                     shm_name=shm_name,
                     bucket_meta=bucket_meta,
                     is_last=False,
-                    **_scope_metadata(scope, expected_names, first_bucket=first_bucket),
+                    **_scope_metadata(
+                        scope,
+                        expected_names,
+                        first_bucket=first_bucket,
+                        joint_draft_pending=joint_draft_pending,
+                    ),
                 )
                 first_bucket = False
                 total_params += len(bucket_meta)
@@ -221,7 +232,12 @@ def load_weights_via_shm(
                 shm_name=shm_name,
                 bucket_meta=bucket_meta,
                 is_last=True,
-                **_scope_metadata(scope, expected_names, first_bucket=first_bucket),
+                **_scope_metadata(
+                    scope,
+                    expected_names,
+                    first_bucket=first_bucket,
+                    joint_draft_pending=joint_draft_pending,
+                ),
             )
             first_bucket = False
             completed = True
@@ -249,6 +265,7 @@ def load_weights_via_ipc(
     *,
     scope: str = "policy",
     expected_names=None,
+    joint_draft_pending: bool = False,
 ):
     """Load weights using CUDA IPC for zero-copy GPU-to-GPU transfer.
 
@@ -368,7 +385,10 @@ def load_weights_via_ipc(
                         bucket_meta=bucket_meta,
                         is_last=False,
                         **_scope_metadata(
-                            scope, expected_names, first_bucket=first_bucket
+                            scope,
+                            expected_names,
+                            first_bucket=first_bucket,
+                            joint_draft_pending=joint_draft_pending,
                         ),
                     )
                 else:
@@ -378,7 +398,10 @@ def load_weights_via_ipc(
                         bucket_meta=bucket_meta,
                         is_last=False,
                         **_scope_metadata(
-                            scope, expected_names, first_bucket=first_bucket
+                            scope,
+                            expected_names,
+                            first_bucket=first_bucket,
+                            joint_draft_pending=joint_draft_pending,
                         ),
                     )
                 first_bucket = False
@@ -417,7 +440,12 @@ def load_weights_via_ipc(
                     ipc_handles=per_gpu_ipc_handles,
                     bucket_meta=bucket_meta,
                     is_last=True,
-                    **_scope_metadata(scope, expected_names, first_bucket=first_bucket),
+                    **_scope_metadata(
+                        scope,
+                        expected_names,
+                        first_bucket=first_bucket,
+                        joint_draft_pending=joint_draft_pending,
+                    ),
                 )
             else:
                 core_mgr.broadcast_utility_command_sync(
@@ -425,7 +453,12 @@ def load_weights_via_ipc(
                     ipc_handle=ipc_handle,
                     bucket_meta=bucket_meta,
                     is_last=True,
-                    **_scope_metadata(scope, expected_names, first_bucket=first_bucket),
+                    **_scope_metadata(
+                        scope,
+                        expected_names,
+                        first_bucket=first_bucket,
+                        joint_draft_pending=joint_draft_pending,
+                    ),
                 )
             first_bucket = False
             completed = True
