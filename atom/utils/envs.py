@@ -1920,17 +1920,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # sends only its 1/tp_size slice and the receiver all-gathers, cutting PP
     # link traffic by tp_size. Default on; set "0" for full-tensor sends.
     "ATOM_PP_SEND_ALLGATHER": lambda: os.getenv("ATOM_PP_SEND_ALLGATHER", "1") == "1",
-    # Batches the PP head keeps in flight, middle prefill chunks included,
-    # before it waits for the oldest to come back. At the default (the stage
-    # count), one slow batch stalls the head while the stages ahead of it
-    # drain. Unset or 0 means pipeline_parallel_size (twice it over the IPC
-    # boundary below); negative is an error.
     # Host waits on GPU work (atom/utils/host_wait.py). 1: GPU workers and P/D send
     # processes take hipDeviceScheduleBlockingSync before their first queue.
     "ATOM_HIP_BLOCKING_SYNC": lambda: _flag_env("ATOM_HIP_BLOCKING_SYNC", "0"),
     # > 0: background event waits (P/D send relay) poll query() with this many us
     # of sleep in between; 0 = synchronize().
     "ATOM_HOST_WAIT_POLL_US": lambda: _int_env("ATOM_HOST_WAIT_POLL_US", 0),
+    # Batches the PP head keeps in flight, middle prefill chunks included,
+    # before it waits for the oldest to come back. At the default (the stage
+    # count), one slow batch stalls the head while the stages ahead of it
+    # drain. Unset or 0 means pipeline_parallel_size (twice it over the IPC
+    # boundary below); negative is an error.
     "ATOM_PP_MAX_INFLIGHT": lambda: (
         _optional_int_env("ATOM_PP_MAX_INFLIGHT", min_value=0) or 0
     ),

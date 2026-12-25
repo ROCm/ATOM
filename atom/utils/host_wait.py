@@ -18,40 +18,49 @@ HIP_DEVICE_SCHEDULE_BLOCKING_SYNC = 0x4
 
 
 def _hip_library():
-    from atom.mono.runtime.hip_ipc import load_runtime
+    from atom.utils.hip_runtime import hip_runtime
 
-    return load_runtime()
+    return hip_runtime()
 
 
 def set_hip_blocking_sync(lib=None) -> bool:
     """Set hipDeviceScheduleBlockingSync on every visible device, keeping the
-    current one; it covers queues created afterwards. True if every device took it."""
+    current one. True if every device took it; raises if the current device
+    cannot be selected again."""
     if lib is None:
         lib = _hip_library()
     count, current = ctypes.c_int(), ctypes.c_int()
-    if lib.hipGetDeviceCount(ctypes.byref(count)) or lib.hipGetDevice(
-        ctypes.byref(current)
+    if (
+        lib is None
+        or lib.hipGetDeviceCount(ctypes.byref(count))
+        or lib.hipGetDevice(ctypes.byref(current))
     ):
         logger.warning("ATOM_HIP_BLOCKING_SYNC: no HIP device; waits keep spinning")
         return False
-    refused = [
-        device
-        for device in range(count.value)
-        if lib.hipSetDevice(device)
-        or lib.hipSetDeviceFlags(HIP_DEVICE_SCHEDULE_BLOCKING_SYNC)
-    ]
-    lib.hipSetDevice(current.value)
+    try:
+        refused = [
+            device
+            for device in range(count.value)
+            if lib.hipSetDevice(device)
+            or lib.hipSetDeviceFlags(HIP_DEVICE_SCHEDULE_BLOCKING_SYNC)
+        ]
+    finally:
+        restored = lib.hipSetDevice(current.value)
+    if refused:
+        # A refused call stays HIP's last error, which torch raises at its next launch.
+        lib.hipGetLastError()
+    if restored:
+        raise RuntimeError(
+            f"ATOM_HIP_BLOCKING_SYNC: hipSetDevice({current.value}) failed "
+            f"with HIP error {restored}"
+        )
     if refused:
         logger.warning(
             "ATOM_HIP_BLOCKING_SYNC: devices %s refused; their waits keep spinning",
             refused,
         )
     else:
-        logger.info(
-            "ATOM_HIP_BLOCKING_SYNC: flag set on %d devices; queues created "
-            "before this call keep spinning",
-            count.value,
-        )
+        logger.info("ATOM_HIP_BLOCKING_SYNC: flag set on %d devices", count.value)
     return not refused
 
 

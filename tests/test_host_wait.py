@@ -70,10 +70,12 @@ def test_query_error_propagates():
 class FakeHip:
     """libamdhip64's device calls, with per-device refusals."""
 
-    def __init__(self, count: int, refuse=(), current: int = 0):
+    def __init__(self, count: int, refuse=(), current: int = 0, fail_restore=False):
         self.count, self.refuse, self.current = count, set(refuse), current
+        self.fail_restore = fail_restore
         self.flags = {}
         self.calls = []
+        self.last_error = 0
 
     @staticmethod
     def _set(ref, value):
@@ -89,15 +91,23 @@ class FakeHip:
 
     def hipSetDevice(self, device):
         self.calls.append(("set", device))
+        if self.fail_restore and len(self.calls) > 2 * self.count:
+            self.last_error = 101
+            return 101  # only the final selection, the restore, fails
         self.current = device
         return 0
 
     def hipSetDeviceFlags(self, flags):
         self.calls.append(("flags", self.current, flags))
         if self.current in self.refuse:
-            return 1
+            self.last_error = 708
+            return 708
         self.flags[self.current] = flags
         return 0
+
+    def hipGetLastError(self):
+        error, self.last_error = self.last_error, 0
+        return error
 
 
 def test_blocking_sync_on_every_device_current_kept():
@@ -114,6 +124,23 @@ def test_blocking_sync_reports_a_refusal():
     assert not host_wait.set_hip_blocking_sync(hip)
     assert hip.flags == {0: host_wait.HIP_DEVICE_SCHEDULE_BLOCKING_SYNC}
     assert hip.current == 0
+    assert hip.last_error == 0  # cleared: torch would raise it at its next launch
+
+
+def test_a_failed_restore_of_the_current_device_raises():
+    hip = FakeHip(count=2, current=0, fail_restore=True)
+    with pytest.raises(
+        RuntimeError, match=r"hipSetDevice\(0\) failed with HIP error 101"
+    ):
+        host_wait.set_hip_blocking_sync(hip)
+    assert hip.current == 1
+
+
+def test_no_hip_runtime_keeps_spinning(monkeypatch):
+    monkeypatch.setenv("ATOM_HIP_BLOCKING_SYNC", "1")
+    monkeypatch.setattr(host_wait, "_hip_library", lambda: None)
+    host_wait.maybe_set_hip_blocking_sync()
+    assert host_wait.set_hip_blocking_sync(None) is False
 
 
 def test_switch_off_loads_nothing(monkeypatch):
@@ -139,3 +166,11 @@ def test_an_empty_poll_knob_synchronizes(monkeypatch):
     ev = FakeEvent(polls=3)
     host_wait.wait_event(ev)
     assert (ev.synchronized, ev.queries) == (1, 0)
+
+
+def test_the_flag_goes_to_the_runtime_torch_runs(monkeypatch):
+    from atom.utils import hip_runtime
+
+    runtime = object()
+    monkeypatch.setattr(hip_runtime, "hip_runtime", lambda: runtime)
+    assert host_wait._hip_library() is runtime
