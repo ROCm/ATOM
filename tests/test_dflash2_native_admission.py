@@ -292,7 +292,11 @@ def test_dflash2_parallel_runtime_restrictions_fail_fast(change, message):
 def test_dflash2_architecture_under_dspark_is_muse_spark_draft():
     """Muse-Spark-Open's DFlash2 draft shares the architecture name; under
     --method dspark it stays a standalone DSpark draft, not native DFlash2."""
-    from atom.config import is_muse_dflash2_draft, spec_uses_dflash2
+    from atom.config import (
+        is_muse_dflash2_draft,
+        muse_dflash2_target_refusal,
+        spec_uses_dflash2,
+    )
 
     hf = SimpleNamespace(
         model_type="qwen3",
@@ -312,8 +316,33 @@ def test_dflash2_architecture_under_dspark_is_muse_spark_draft():
     spec.block_drafter_profile = DSPARK_BLOCK_DRAFTER
     assert is_muse_dflash2_draft(spec)
     assert not spec_uses_dflash2(spec)
+    muse = SimpleNamespace(model_type="muse_spark_text", architectures=[])
+    qwen = SimpleNamespace(model_type="qwen3", architectures=["Qwen3ForCausalLM"])
+    assert muse_dflash2_target_refusal(spec, muse) is None
+    assert "--method dflash" in muse_dflash2_target_refusal(spec, qwen)
 
     spec.method = "dflash"
     spec.block_drafter_profile = DFLASH2_BLOCK_DRAFTER
     assert not is_muse_dflash2_draft(spec)
     assert spec_uses_dflash2(spec)
+    assert muse_dflash2_target_refusal(spec, qwen) is None
+
+
+def test_plugin_mode_leaves_the_hosts_own_dflash_method(monkeypatch):
+    """In a plugin, "dflash" with another draft is the host's (vLLM's DFlash
+    v1): ATOM builds no DFlash2 profile for it rather than refusing it."""
+    import atom.config as config_mod
+
+    monkeypatch.setattr(config_mod, "is_plugin_mode", lambda: True)
+    hf = SimpleNamespace(
+        model_type="qwen3",
+        architectures=["DFlashDraftModel"],
+        dflash_config={"target_layer_ids": [1, 2], "mask_token_id": 7},
+    )
+    spec = SpeculativeConfig(
+        method="dflash",
+        model="draft",
+        num_speculative_tokens=7,
+        draft_model_hf_config=hf,
+    )
+    assert spec.block_drafter_profile is None
