@@ -3,8 +3,10 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """CPU coverage of the FlyDSL weight loader and readers of its shuffled bytes."""
 
+import runpy
 import sys
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -16,7 +18,7 @@ def modules():
     with atom_under_stubs() as load:
         yield SimpleNamespace(
             moe=load("atom.model_ops.moe"),
-            iod=load("aiter.ops.flydsl.iod_locality"),
+            iod=load("atom.model_ops.iod_placement"),
             load=load,
         )
 
@@ -98,6 +100,36 @@ def test_flydsl_weight_pairs(modules, monkeypatch, reader, allowed):
     assert len(returned) == 4
     for name, tensor in returned.items():
         assert getattr(layer, name).data_ptr() == tensor.data_ptr()
+
+
+def test_aiter_without_iod_locality(modules, monkeypatch):
+    # The ATOM image's own AITER may predate the module; ATOM still has to
+    # import there, and shuffle a pair as the two calls did.
+    old_shuffle = SimpleNamespace(
+        moe_shuffle_weight=Mock(return_value="weight"),
+        moe_shuffle_scale=Mock(return_value="scale"),
+    )
+    monkeypatch.setitem(sys.modules, "aiter.ops.shuffle", old_shuffle)
+    name = "aiter.ops.flydsl.iod_locality"
+    monkeypatch.setitem(sys.modules, name, None)
+    old = runpy.run_path(modules.iod.__file__)
+    assert old["is_placed"](torch.zeros(1)) is False
+    assert old["moe_shuffle_weight_scale"](
+        "w", "s", 2, is_guinterleave=True, gate_up=True, allow_relayout=True
+    ) == ("weight", "scale")
+    old_shuffle.moe_shuffle_weight.assert_called_once_with(
+        "w", experts_cnt=2, is_guinterleave=True, gate_up=True
+    )
+    old_shuffle.moe_shuffle_scale.assert_called_once_with(
+        "s", 2, is_guinterleave=True, gate_up=True
+    )
+
+    # A dependency missing inside a newer AITER is an error, not an old AITER.
+    broken = ModuleType(name)
+    broken.__getattr__ = Mock(side_effect=ModuleNotFoundError("flydsl", name="flydsl"))
+    monkeypatch.setitem(sys.modules, name, broken)
+    with pytest.raises(ModuleNotFoundError, match="flydsl"):
+        runpy.run_path(modules.iod.__file__)
 
 
 @pytest.mark.parametrize(

@@ -766,7 +766,7 @@ def compact_v41_moe_buffers(model: Any, role: str = "target") -> int:
     the layer's current tensors, so it keeps none of the old ones alive."""
     import gc
 
-    from aiter.ops.flydsl.iod_locality import is_placed
+    from atom.model_ops.iod_placement import is_placed
 
     def stranded() -> int:
         stats = torch.cuda.memory_stats()

@@ -15,13 +15,11 @@ from aiter.dist.parallel_state import get_dp_group, get_pcp_group, get_tp_group
 from aiter.fused_moe import fused_moe
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.jit.utils.torch_guard import torch_compile_guard
-from aiter.ops.flydsl.iod_locality import is_placed
 from aiter.ops.flydsl.moe_common import GateMode
 from aiter.ops.shuffle import (
     interleave_gate_up_rows,
     moe_shuffle_scale,
     moe_shuffle_weight,
-    moe_shuffle_weight_scale,
 )
 from aiter.ops.topk import _FLYDSL_HERD_MAX_M, _FLYDSL_HERD_MIN_M, _FLYDSL_USE_HERD
 from torch import nn
@@ -85,6 +83,7 @@ from atom.model_ops.fused_moe.routed_rows import (
 )
 from atom.model_ops.fused_moe.shared_expert_dispatch import remap_topk_to_dispatch
 from atom.model_ops.fused_moe.shared_expert_staging import SharedExpertStaging
+from atom.model_ops.iod_placement import is_placed, moe_shuffle_weight_scale
 from atom.model_ops.topK import (
     init_aiter_topK_meta_data,
     is_rocm_aiter_fuse_routed_scaling_factor,
@@ -1981,7 +1980,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         self._process_weight_layout_after_loading(layer)
 
     def _allow_flydsl_relayout(self, layer: "FusedMoE") -> bool:
-        """Only aiter's grouped MoE understands process-local IOD placement."""
+        """AITER's grouped GEMMs and MegaMoE S1F can read IOD-placed pairs."""
         if (
             self.use_triton_decode
             or layer.has_inplace_expert_reader
@@ -2245,6 +2244,10 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         layer.w2_weight.data = w2_weight
         layer.w2_weight.is_shuffled = True
         layer.w2_weight_scale = atom_parameter(w2_scale)
+
+        if self.is_gfx1250 and allow_relayout:
+            # Permission alone does not imply that AITER placed either pair.
+            _log_iod_layout(is_placed(layer.w13_weight), is_placed(layer.w2_weight))
 
         # On gfx1250, GUGU interleaves stage1 bias rows to [g0, u0, g1, u1, ...].
         if self.is_gfx1250 and self.is_guinterleave and layer.w13_bias is not None:
@@ -2902,6 +2905,11 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 
 
 _MEGA_MOE_QUANTS = ("a8w4", "a4w4")
+
+
+@cache
+def _log_iod_layout(w13: bool, w2: bool) -> None:
+    logger.info("MXFP4 MoE: IOD placement W13=%s W2=%s", w13, w2)
 
 
 @cache

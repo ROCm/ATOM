@@ -48,7 +48,7 @@ def _check_ipc_layout(t: torch.Tensor) -> None:
     # Both first export and checkpoint refill send bytes without the daemon's
     # address-keyed placement record. A refill reuses the old export plan.
     if t.is_cuda:
-        from aiter.ops.flydsl.iod_locality import is_placed
+        from atom.model_ops.iod_placement import is_placed
 
         if is_placed(t):
             raise RuntimeError("weight cache cannot export IOD-placed MoE weights")

@@ -10,8 +10,8 @@ import logging
 
 import numpy as np
 import torch
-from aiter.ops.flydsl.iod_locality import is_placed
 
+from atom.model_ops.iod_placement import is_placed
 from atom.model_ops.linear import weight_is_stored_preshuffled
 from atom.models.deepseek_v41.mono.gfx1250.abi import dims as D
 from atom.mono.runtime.consensus import MonoUnsupported
