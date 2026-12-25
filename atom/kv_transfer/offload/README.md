@@ -252,6 +252,10 @@ For a large L1 and a high-concurrency DP-attention deployment, add:
 - Leave `--max-gpu-workers` at its default. Per-thread lazy initialisation
   with many GPU workers stalled the server past the client heartbeat.
 
+`"lmcache.mp.owned_server"` in `kv_connector_extra_config` (`true`, or the
+arguments above without `--host` / `--port`) makes the engine start the server
+itself and stop it when it exits.
+
 For example, add the following settings to a DSv4 launch that publishes the
 native-state contract:
 
