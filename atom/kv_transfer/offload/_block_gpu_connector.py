@@ -880,6 +880,7 @@ class BlockGPUConnector:
         stage_b: _PipelineStage,
         stage_b_enqueued: Callable[[_TransferGroup, Any], None] | None = None,
         block_id_owner: Any | None = None,
+        host_wait_free: bool = False,
     ) -> None:
         """Drive an event-synced two-stage staging pipeline.
 
@@ -913,6 +914,7 @@ class BlockGPUConnector:
             release_buffer=self._release_staging_buffer_if_requested,
             recover_buffer=recover,
             stage_b_enqueued=stage_b_enqueued,
+            host_wait_free=host_wait_free,
         )
 
     def from_gpu(self, memory_obj: Any, start: int, end: int, **kwargs) -> None:
@@ -958,7 +960,13 @@ class BlockGPUConnector:
                     state, groups, "gpu_to_chunk_major_device_buffer"
                 )
             )
-            copy_stream = pack_stage.stream if _SINGLE_STREAM else state.copy_stream
+            # The device -> host copies go on a stream of their own when the
+            # pack stays on the forward's: a copy in the forward's queue holds
+            # every later forward kernel for its PCIe time. The pack stays
+            # there; the copy waits for it by event, and the next group's pack
+            # waits for the copy on the host (`host_wait_free`).
+            dma_stream = getattr(state, "dma_stream", state.copy_stream)
+            copy_stream = pack_stage.stream if _SINGLE_STREAM else dma_stream
             self._run_staged_pipeline(
                 state,
                 groups,
@@ -973,6 +981,7 @@ class BlockGPUConnector:
                 ),
                 stage_b_enqueued=self._queue_source_safe_group,
                 block_id_owner=block_id_owner,
+                host_wait_free=dma_stream is not state.copy_stream,
             )
 
     def batched_to_gpu(

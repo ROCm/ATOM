@@ -47,7 +47,6 @@ from flydsl.expr.typing import Int32, Int64, T
 from atom.models.deepseek_v41.mono.kernels import attn_pre as k1
 from atom.models.deepseek_v41.mono.kernels import layer as kl
 from atom.models.deepseek_v41.mono.kernels import moe as k2b
-from atom.models.deepseek_v41.mono.kernels.attn_pre import lds_union
 from atom.models.deepseek_v41.mono.kernels.debug import mailbox
 from atom.models.deepseek_v41.mono.kernels.dims import HIDDEN
 from atom.models.deepseek_v41.mono.kernels.moe import RED_COLS, RED_TASKS
@@ -58,6 +57,7 @@ from atom.mono.device.ops import (
     bf_lo,
     kernel_symbol,
     launcher,
+    lds_union,
     own_kernarg_s32,
     own_kernarg_s64,
     pin_v,

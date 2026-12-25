@@ -113,6 +113,11 @@ class VocabShard(NamedTuple):
     tp_rank: int
     tp_size: int
 
+    @classmethod
+    def of_head(cls, head) -> "VocabShard":
+        """This rank's slice of ``head`` (a `ParallelLMHead`)."""
+        return cls(head.vocab_start_idx, head.tp_rank, head.tp_size)
+
 
 class ConcatenatedLinears(NamedTuple):
     """Several linears' weights concatenated along the output rows: one GEMM
@@ -276,6 +281,23 @@ class DSparkMarkovHead(nn.Module):
         )
         return logits_bias, markov_embed
 
+    def previous_token_embeds(
+        self, anchor_ids: torch.Tensor, out_ids: torch.Tensor
+    ) -> torch.Tensor:
+        """``W1[x_{k-1}]`` of every position of a sampled block: the confidence
+        head's input, which the greedy op hands over and the sampled one does
+        not.
+
+        Args:
+            anchor_ids: (batch_size,) the token before each block.
+            out_ids:    (batch_size, num_draft) the sampled block.
+
+        Returns:
+            (batch_size, num_draft, markov_rank)
+        """
+        prev_ids = torch.cat([anchor_ids[:, None], out_ids[:, :-1]], dim=1)
+        return self.markov_w1(prev_ids)
+
     def sample_next(
         self, token_ids: torch.Tensor, base_logits: torch.Tensor, out: torch.Tensor
     ) -> torch.Tensor:
@@ -339,11 +361,12 @@ class DSparkMarkovHead(nn.Module):
         and the noise counters cannot drift apart. V4, V4.1 and MiniMax-M3.1
         keep their own greedy loops, because their confidence head reads each
         position's ``W1[x_{k-1}]``, which the sampled op does not produce
-        (V4.1's sampled block takes this loop and gathers those rows after
-        it). Lossless, each row writes its q straight into the row block its
-        request owns (``sampling.q_row_base``), which the accept kernel reads a
-        step later. The branch on ``sampling`` is python, so a recording holds
-        one side; an armed drafter records both (`DSparkProposer.block_greedy`).
+        (V4.1's and MiniMax-M3.1's sampled blocks take this loop and gather
+        those rows after it, `previous_token_embeds`). Lossless, each row
+        writes its q straight into the row block its request owns
+        (``sampling.q_row_base``), which the accept kernel reads a step later.
+        The branch on ``sampling`` is python, so a recording holds one side; an
+        armed drafter records both (`DSparkProposer.block_greedy`).
 
         ``shard``: ``base_logits`` is this rank's ``[B, T, V / tp]`` slice of a
         sharded LM head, which the sampled op keeps sharded
@@ -631,6 +654,10 @@ class DSparkDraftModel(nn.Module):
     """What a DSpark draft model must provide to ``DSparkProposer``."""
 
     supports_block_graph = True
+    # Whether `write_context_kv` is a fixed-shape, side-effect-only pass whose
+    # addresses stay stable across decode steps, so the proposer may record it
+    # per request bucket and replay it after the target graph.
+    supports_context_kv_graph = False
     # Whether the block attends through MLA decode, whose persistent metadata
     # the proposer plans. A draft that attends its block another way (MiniMax-
     # M3.1's per-row MHA decode) builds what it reads itself: in
