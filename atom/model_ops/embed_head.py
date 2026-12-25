@@ -16,11 +16,8 @@ from atom.config import get_current_atom_config
 from atom.distributed.pcp_utils import get_pcp_world_size
 from atom.distributed.ulysses_sp import sp_gather_rows, sp_is_enabled
 from atom.model_engine.capabilities import dp_lockstep
-from atom.model_ops.lm_head_argmax import (
-    lm_head_argmax_pack,
-    lm_head_sample_pack,
-    pick_of_ranks,
-)
+from atom.model_ops.dspark_markov_argmax import argmax_gather
+from atom.model_ops.lm_head_argmax import lm_head_argmax_pack, lm_head_sample_pack
 from atom.model_ops.utils import atom_parameter
 from atom.plugin import is_plugin_mode
 from atom.utils import envs
@@ -588,12 +585,14 @@ class ParallelLMHead(VocabParallelEmbedding):
     def _ids_of_ranks(self, packed: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
         """``out`` <- ``_best_of_ranks(packed)``; at TP > 1 into a contiguous
         int32 ``out``, the pick and the cast in one launch past the gather
-        (``pick_of_ranks``, same ids) instead of argmax, gather and copy."""
+        (``argmax_gather``, the same ids) instead of argmax, gather and copy."""
         if not (self.tp_size > 1 and out.is_contiguous() and out.dtype == torch.int32):
             return out.copy_(self._best_of_ranks(packed))
         use_custom = envs.ATOM_USE_CUSTOM_ALL_GATHER
         gathered = get_tp_group().all_gather(packed, dim=0, use_custom=use_custom)
-        return pick_of_ranks(gathered, self.tp_size, out.view(-1))
+        ids = out.view(-1)
+        argmax_gather(gathered.view(self.tp_size, ids.shape[0], 2), ids)
+        return out
 
     def _best_of_ranks(self, packed: torch.Tensor) -> torch.Tensor:
         """The ids [N] (fp32) of the ranks' packed bests [N, 2] (value, id)."""

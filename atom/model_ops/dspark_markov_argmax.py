@@ -198,7 +198,15 @@ def _dspark_markov_argmax_stage2(
     tl.store(out_ptr + row * stride_out, winner.to(out_ptr.dtype.element_ty))
 
 
-@triton.jit
+# One wavefront a program, one row a lane: a launch of up to 64 rows is the one
+# program it was, a larger one spreads over cdiv(num_rows, 64) programs.
+# Fixed, like the warp count, so the launch never recompiles for a row count.
+_ARGMAX_GATHER_BLOCK_ROW = 64
+
+
+# `num_rows` only bounds the mask and scales the offsets: one compile serves
+# every row count, so a serving step at a new batch size compiles nothing.
+@triton.jit(do_not_specialize=["num_rows"])
 def _argmax_gather_kernel(
     pairs_ptr,
     out_ptr,
@@ -249,7 +257,7 @@ def argmax_gather(pairs: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
         raise ValueError(f"out {tuple(out.shape)} is not [{num_rows}]")
     if num_rows:
         pairs = pairs if pairs.is_contiguous() else pairs.contiguous()
-        block_row = min(1024, triton.next_power_of_2(num_rows))
+        block_row = _ARGMAX_GATHER_BLOCK_ROW
         _argmax_gather_kernel[(triton.cdiv(num_rows, block_row),)](
             pairs,
             out,
@@ -257,7 +265,7 @@ def argmax_gather(pairs: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
             out.stride(0),
             NUM_J=num_j,
             BLOCK_ROW=block_row,
-            num_warps=1 if block_row <= 64 else 4,
+            num_warps=1,
         )
     return out
 
