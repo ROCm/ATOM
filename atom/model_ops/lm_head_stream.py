@@ -25,6 +25,9 @@ a group of 2, 3 or 5 waves shares a block and splits the tiles), x streamed thro
 over the weight at every row count.
 Served on ``WIDE_SHAPES`` at ``WIDE_ROWS``, where it was checked bit-identical to ``tgemm.mm`` (the gluon a16w16
 kernel there) and measured faster.
+
+With ATOM_LM_HEAD_WIDE_SPLIT the replicated head also takes 193..384 rows, as two launches over the halves of the rows
+(checked bit-identical to ``tgemm.mm`` at 15 row counts of that range, on graph replay too).
 """
 
 import ctypes
@@ -69,10 +72,13 @@ WIDE_SHAPES = {(200064, 6144): (1, 192), (25008, 6144): (64, 192)}
 # row counts where it is faster are a measurement's (b1204/opd3).
 DEP8_SHARD = (25008, 6144)
 WIDE_ROWS = (1, 192)  # the kernel's (lm_head_wide_launch's MMAX)
+# The replicated head above WIDE_ROWS: two launches of the wide kernel over the halves of the rows
+# (ATOM_LM_HEAD_WIDE_SPLIT). Rows are independent in it, so the bytes are those of one launch.
+SPLIT_SHAPE = (200064, 6144)
 # A/B switch (read at call time; a module attribute, not an env flag): False keeps tgemm.mm.
 _STREAM = True
 # Calls served, counted per call (a graph recording counts its captures).
-LMH_STATS = {"lmh_stream": 0, "lmh_wide": 0}
+LMH_STATS = {"lmh_stream": 0, "lmh_wide": 0, "lmh_wide_split": 0}
 _lib = None
 _lib_failed = False
 _lib_wide = None
@@ -195,6 +201,16 @@ def _wide(x: torch.Tensor, w: torch.Tensor, bias) -> bool:
     return max(rows[0], WIDE_ROWS[0]) <= x.shape[0] <= top and _common(x, w, bias)
 
 
+def _wide_split(x: torch.Tensor, w: torch.Tensor, bias) -> bool:
+    if tuple(w.shape) != SPLIT_SHAPE or x.dim() != 2:
+        return False
+    if not WIDE_ROWS[1] < x.shape[0] <= 2 * WIDE_ROWS[1]:
+        return False
+    from atom.utils import envs
+
+    return envs.ATOM_LM_HEAD_WIDE_SPLIT and _common(x, w, bias)
+
+
 def _usable(x: torch.Tensor, w: torch.Tensor, bias) -> bool:
     return (
         bias is None
@@ -227,11 +243,14 @@ def _cus(dev) -> "int | None":
 
 
 def mm(x: torch.Tensor, w: torch.Tensor, bias=None) -> "torch.Tensor | None":
-    """``tgemm.mm(x, w, bias)`` bit for bit in one streamed launch, or None when not served."""
+    """``tgemm.mm(x, w, bias)`` bit for bit in one streamed launch (two for the split wide head), or None when not
+    served."""
     if not _STREAM:
         return None
     if _wide(x, w, bias):
         return _mm_wide(x, w)
+    if _wide_split(x, w, bias):
+        return _mm_wide_split(x, w)
     if not _usable(x, w, bias):
         return None
     ncta = _cus(x.device)
@@ -263,27 +282,52 @@ def mm(x: torch.Tensor, w: torch.Tensor, bias=None) -> "torch.Tensor | None":
 
 
 def _mm_wide(x: torch.Tensor, w: torch.Tensor) -> "torch.Tensor | None":
-    ncta = _cus(x.device)
-    if ncta is None or _load_wide() is None:
+    if _cus(x.device) is None or _load_wide() is None:
         return None
-    m, k = x.shape
-    n = w.shape[0]
-    out = torch.empty(m, n, dtype=torch.bfloat16, device=x.device)
+    out = torch.empty(x.shape[0], w.shape[0], dtype=torch.bfloat16, device=x.device)
+    if not _launch_wide(x, w, out):
+        return None
+    LMH_STATS["lmh_wide"] += 1
+    return out
+
+
+def _mm_wide_split(x: torch.Tensor, w: torch.Tensor) -> "torch.Tensor | None":
+    """The wide head over the two halves of 193..384 rows, into one output.
+
+    The first half is whole 16-row token tiles, so that only the second one
+    has a partial tile.
+    """
+    if _cus(x.device) is None or _load_wide() is None:
+        return None
+    m = x.shape[0]
+    top = -(-m // 32) * 16
+    out = torch.empty(m, w.shape[0], dtype=torch.bfloat16, device=x.device)
+    if not _launch_wide(x[:top], w, out[:top]):
+        return None
+    if not _launch_wide(x[top:], w, out[top:]):
+        return None
+    if not LMH_STATS["lmh_wide_split"]:
+        logger.info(f"LM head wide: {m} rows in two launches (ATOM_LM_HEAD_WIDE_SPLIT)")
+    LMH_STATS["lmh_wide_split"] += 1
+    return out
+
+
+def _launch_wide(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor) -> bool:
+    """One launch of the wide head into ``out``; False when it was refused."""
     rc = _lib_wide.lm_head_wide_launch(
         x.data_ptr(),
-        m,
+        x.shape[0],
         x.stride(0),
         w.data_ptr(),
-        n,
-        k,
+        w.shape[0],
+        x.shape[1],
         out.data_ptr(),
         out.stride(0),
-        ncta,
+        _cus(x.device),
         ctypes.c_void_p(torch.cuda.current_stream(x.device).cuda_stream),
     )
     if rc == -1:  # the shape check refused before any launch
-        return None
+        return False
     if rc != 0:
         raise RuntimeError(f"LM head wide launch failed ({rc}) after its checks passed")
-    LMH_STATS["lmh_wide"] += 1
-    return out
+    return True

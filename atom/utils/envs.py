@@ -2080,6 +2080,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_LM_HEAD_WIDE_SHARD_MAX_ROWS": lambda: int(
         os.getenv("ATOM_LM_HEAD_WIDE_SHARD_MAX_ROWS", "192")
     ),
+    # The replicated full-vocabulary head (200064 x 6144) at 193..384 rows on
+    # gfx1250: two launches of the wide head, which stops at 192 rows, over the
+    # halves of the rows, instead of tgemm.mm's 128-row tiles; the same bytes. A
+    # DP decode rank's DSpark draft head (7 rows a request) passes 192 rows at
+    # 28 requests. Opt-in.
+    "ATOM_LM_HEAD_WIDE_SPLIT": lambda: _flag_env("ATOM_LM_HEAD_WIDE_SPLIT"),
     # The DP-sharded decode head (ATOM_DP_LM_HEAD_MODE allgather / all2all /
     # argmax) serves a step only while its DP-agreed padded height (each rank's
     # running_tokens) is at most this many rows; a taller step runs the
