@@ -376,22 +376,23 @@ def responses_to_openai_messages(request: ResponsesRequest) -> list[dict]:
             )
         elif item_type == "function_call":
             call_id = item.get("call_id") or item.get("id") or ""
-            messages.append(
-                {
-                    "role": "assistant",
-                    "content": None,
-                    "tool_calls": [
-                        {
-                            "id": call_id,
-                            "type": "function",
-                            "function": {
-                                "name": item.get("name") or "",
-                                "arguments": item.get("arguments") or "",
-                            },
-                        }
-                    ],
-                }
-            )
+            call = {
+                "id": call_id,
+                "type": "function",
+                "function": {
+                    "name": item.get("name") or "",
+                    "arguments": item.get("arguments") or "",
+                },
+            }
+            # Parallel calls are consecutive items of one assistant turn, after
+            # its reasoning or text: one message, its results answer it in order.
+            if messages and messages[-1].get("role") == "assistant":
+                turn = messages[-1]
+                turn["tool_calls"] = [*(turn.get("tool_calls") or ()), call]
+            else:
+                messages.append(
+                    {"role": "assistant", "content": None, "tool_calls": [call]}
+                )
             if item.get("output") is not None:
                 messages.append(
                     {
