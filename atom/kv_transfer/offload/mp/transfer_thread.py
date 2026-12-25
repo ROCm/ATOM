@@ -15,9 +15,11 @@ Two things never happen on this thread:
 - Dropping the last reference to an interprocess event. On ROCm that destroy
   waits for the process's GPU work and takes a device-wide lock, which would
   stall the forward thread's own event calls. Arguments of finished calls are
-  handed back through `take_spent` and dropped on the forward thread.
+  handed back through `take_spent` and dropped on the forward thread, or under
+  OFFLOAD_MP_OFF_STEP on an `_EventReaper` thread.
 
-Given a ``poll`` callable (the vLLM plugin's worker), the thread also polls
+Given a ``poll`` callable (the vLLM plugin's worker, and native ATOM's under
+OFFLOAD_MP_OFF_STEP), the thread also polls
 pending transfers: whenever its queue runs dry, when the forward thread asks
 (`look`, `fence`), and every `_IDLE_POLL_S` while transfers are in flight. An
 asked-for round runs after the submission in progress, whatever is still
@@ -27,8 +29,9 @@ forward thread milliseconds under its own launch pressure. A failed round stops
 the polling; the forward thread raises the failure on every step. A future a
 poll finished holds the server's imported IPC event, so it is handed back
 (`hand_back`) for the forward thread to drop once nothing else holds it
-(`take_returned`): LMCache keeps each future until its next submission, on this
-thread. Native ATOM polls on its forward thread.
+(`take_returned`), or to pass to the reaper or hold (OFFLOAD_MP_KEEP_IPC_EVENTS)
+under OFFLOAD_MP_OFF_STEP: LMCache keeps each future until its next submission,
+on this thread. Otherwise native ATOM polls on its forward thread.
 """
 
 from __future__ import annotations
@@ -107,10 +110,14 @@ class _ProducerFences:
         if drop is None:
             self._retired = [event for event in self._retired if not event.query()]
             return
-        done = [event for event in self._retired if event.query()]
-        if done:
-            self._retired = [event for event in self._retired if not event.query()]
-            drop(done)
+        # One query per event: one completing between two scans would be in
+        # neither list and die here, on the forward thread.
+        pending, done = [], []
+        for event in self._retired:
+            (done if event.query() else pending).append(event)
+        event = None  # not left holding the last one handed to ``drop``
+        self._retired = pending
+        drop(done)
 
 
 class _EventReaper:

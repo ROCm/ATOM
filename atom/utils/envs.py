@@ -2082,10 +2082,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "OFFLOAD_MP_REUSE_FENCES": lambda: _flag_env("OFFLOAD_MP_REUSE_FENCES"),
     # lmcache_mp: native PAGE-only workers submit and poll their transfers on
     # the transfer thread, and destroy spent interprocess events on a reaper
-    # thread: nothing of a transfer runs on the forward thread.
+    # thread: none is submitted, polled or destroyed on the forward thread.
     "OFFLOAD_MP_OFF_STEP": lambda: _flag_env("OFFLOAD_MP_OFF_STEP"),
     # With OFFLOAD_MP_OFF_STEP: hold up to this many spent interprocess events
-    # instead of destroying them (0: destroy them on the reaper thread).
+    # instead of destroying them (0: destroy them on the reaper thread); past
+    # the cap the oldest is destroyed on the forward thread.
     "OFFLOAD_MP_KEEP_IPC_EVENTS": lambda: max(
         0, _int_env_or_default("OFFLOAD_MP_KEEP_IPC_EVENTS", 0)
     ),

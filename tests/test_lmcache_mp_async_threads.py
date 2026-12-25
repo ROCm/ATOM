@@ -653,6 +653,23 @@ def test_fences_hand_completed_retired_events_to_a_drop():
     assert taken == [done]
 
 
+def test_fences_query_each_retired_event_once():
+    """An event completing between two queries stays retired on this sweep and
+    reaches ``drop`` exactly once on the next, never dying in between."""
+    _Held.dropped_on = []
+    done, late = _Held(), _Held()
+    answers = iter([False, True])
+    late.query = lambda: next(answers)
+    fences = transfer_thread._ProducerFences(slots=2)
+    fences._retired = [done, late]
+    del done, late
+    taken = []
+    fences.release_retired(taken.extend)
+    assert len(taken) == 1 and len(fences._retired) == 1 and _Held.dropped_on == []
+    fences.release_retired(taken.extend)
+    assert len(taken) == 2 and fences._retired == [] and _Held.dropped_on == []
+
+
 @pytest.mark.usefixtures("fake_lmcache_modules")
 @pytest.mark.parametrize("on", [False, True])
 def test_off_step_switch_builds_the_page_worker_off_step_with_a_reaper(monkeypatch, on):

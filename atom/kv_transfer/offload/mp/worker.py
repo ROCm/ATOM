@@ -10,9 +10,11 @@ without knowing which model or attention implementation produced them.
 
 Transfers are submitted and polled on the forward thread. Under
 OFFLOAD_MP_TRANSFER_THREAD the transfer thread submits them. A frontend whose
-forward thread cannot afford either (the vLLM plugin) builds the worker with
-``transfers_off_step``: the transfer thread submits and polls, and `fence`
-waits on its rounds.
+forward thread cannot afford either (the vLLM plugin, native ATOM under
+OFFLOAD_MP_OFF_STEP) builds the worker with ``transfers_off_step``: the
+transfer thread submits and polls, and `fence` waits on its rounds. Native ATOM
+under OFFLOAD_MP_OFF_STEP also destroys spent interprocess events on a reaper
+thread, or holds them (OFFLOAD_MP_KEEP_IPC_EVENTS).
 """
 
 from __future__ import annotations
@@ -88,8 +90,8 @@ _TRANSFER_DRAIN_TIMEOUT_S = 60.0
 # longer.
 _LAST_LOOK_WAIT_S = 0.001
 # A handed-back future holds the server's imported IPC event, which is
-# destroyed only on the forward thread at a step boundary, while its stream is
-# idle. A stream that is never idle (async scheduling) drops a batch per call
+# destroyed on the forward thread at a step boundary, while its stream is idle
+# (unless a reaper or OFFLOAD_MP_KEEP_IPC_EVENTS takes it). A stream that is never idle (async scheduling) drops a batch per call
 # once this many are held.
 _RETURNED_FUTURES_CAP = 8192
 _RETURNED_FUTURES_BATCH = 64
@@ -527,8 +529,8 @@ class LMCacheMPConnector(KVConnectorBase):
             raise RuntimeError(
                 f"LMCache MP adapter {type(adapter).__name__} records producer "
                 "events at submission, so its transfers cannot leave the "
-                "forward thread, and this frontend's preemption fence needs "
-                "them to"
+                "forward thread, which the vLLM plugin's preemption fence "
+                "needs; in native ATOM, unset OFFLOAD_MP_OFF_STEP"
             )
 
     def _submit_kwargs(self) -> dict[str, Any]:

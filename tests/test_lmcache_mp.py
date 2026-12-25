@@ -2966,7 +2966,9 @@ def test_off_step_transfers_refuse_an_adapter_that_records_its_own_event(
     before the server registration, which is shut down again."""
     adapter = _WorkerAdapter()
     adapter._producer_events = object()
-    with pytest.raises(RuntimeError, match="records producer events at submission"):
+    with pytest.raises(
+        RuntimeError, match="records producer events at submission.*OFFLOAD_MP_OFF_STEP"
+    ):
         _register_checkpointed(monkeypatch, adapter, off_step=True)
     assert adapter.registered is None
     assert adapter.shutdown_called
