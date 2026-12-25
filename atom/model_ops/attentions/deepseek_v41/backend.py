@@ -336,10 +336,14 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
                 self.config,
                 self.max_num_batched_tokens,
                 self.device,
-                # a persistent single-launch decode step (gfx1250 mono) cannot
-                # share the GPU with a side-stream collective: decided here,
-                # before the staging's storage and IPC registration
-                side_stream_collective=not self.single_step_planned,
+                # Decline the private-stream spin all-gather for both the
+                # persistent single-launch decode step and compact TP4 (where
+                # main-stream spin Lamport custom_all_reduce can otherwise
+                # deadlock against a concurrent side-stream prefill collective).
+                side_stream_collective=not (
+                    self.single_step_planned
+                    or getattr(model_runner, "_compact_tp4", False)
+                ),
             )
 
     step_planners = ()

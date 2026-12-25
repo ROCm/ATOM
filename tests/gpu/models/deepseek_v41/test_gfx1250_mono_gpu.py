@@ -263,8 +263,9 @@ def test_a_width_refused_at_startup_starts_no_watch_and_keeps_no_runner(monkeypa
 
 
 @pytest.mark.parametrize("planned", [True, False])
+@pytest.mark.parametrize("compact_tp4", [False, True])
 def test_the_builder_declines_the_side_stream_collective_when_a_step_is_planned(
-    monkeypatch, planned
+    monkeypatch, planned, compact_tp4
 ):
     from atom.model_ops.attentions.deepseek_v41 import backend
 
@@ -317,11 +318,13 @@ def test_the_builder_declines_the_side_stream_collective_when_a_step_is_planned(
         "ScoreWorkspace",
         lambda *a, **k: SimpleNamespace(packed=True, capacity=1),
     )
+    if compact_tp4:
+        runner._compact_tp4 = True
     monkeypatch.setattr(backend, "local_model_dir", lambda m: "dir")
     monkeypatch.setattr(backend, "EngramInputPreparer", preparer)
     monkeypatch.setattr(backend, "_single_step_planned", lambda r: planned)
     builder_cls(runner)
-    assert got == {"side_stream_collective": not planned}
+    assert got == {"side_stream_collective": not (planned or compact_tp4)}
 
 
 def _preparing_runner(monkeypatch):
