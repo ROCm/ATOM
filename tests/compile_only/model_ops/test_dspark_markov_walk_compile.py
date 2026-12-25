@@ -72,6 +72,9 @@ def test_walk_refuses_launches_past_its_limits():
     assert "ids" in walk.walk_refusal(1, 1 << 18, tiles, 256)
     assert "resident" in walk.walk_refusal(1, VOCAB_SIZE, tiles, tiles - 1)
     assert "resident" in walk.walk_refusal(1, VOCAB_SIZE, tiles, 0)  # a CU mask
+    # the 128 KiB W2 tile at rank 512: gfx950's LDS holds it, gfx942's does not
+    assert walk.walk_refusal(1, VOCAB_SIZE, tiles, 256, 128 << 10, 160 << 10) is None
+    assert "LDS" in walk.walk_refusal(1, VOCAB_SIZE, tiles, 304, 128 << 10, 64 << 10)
     # out without the anchor column
     base = torch.empty(1, NUM_DRAFT, shard_size, dtype=torch.bfloat16)
     w = torch.empty(16, MARKOV_RANK, dtype=torch.bfloat16)
@@ -88,3 +91,28 @@ def test_walk_refuses_launches_past_its_limits():
             True,
             None,
         )
+
+
+def test_markov_walk_refuses_before_it_launches(monkeypatch):
+    """`markov_walk`'s own checks, on CPU tensors: a CU mask refuses before
+    any device query, and the ids end at the shard's ``vocab_start``."""
+    from atom.model_ops import dspark_markov_walk as walk
+
+    monkeypatch.setenv("HSA_CU_MASK", "0:0-15")
+    shard_size = VOCAB_SIZE // TP_SIZE
+    base = torch.empty(1, NUM_DRAFT, shard_size, dtype=torch.bfloat16)
+    anchors = torch.zeros(1, dtype=torch.int64)
+    out = torch.empty(1, NUM_DRAFT + 1, dtype=torch.int64)
+    w = torch.empty(16, MARKOV_RANK, dtype=torch.bfloat16)
+    addresses = torch.zeros(TP_SIZE, dtype=torch.int64)
+
+    def walk_from(vocab_start):
+        walk.markov_walk(
+            base, anchors, out, w, w, vocab_start, addresses, 0, w2_resident=False
+        )
+
+    with pytest.raises(ValueError, match="usable CUs"):
+        walk_from(7 * shard_size)
+    # a shard of 20480 ids starting past 2**18 - 1 - 20480
+    with pytest.raises(ValueError, match="ids"):
+        walk_from((1 << 18) - shard_size)

@@ -203,6 +203,7 @@ def _check_ranks(rank, world, store, result):
     dist.destroy_process_group()
 
 
+@pytest.mark.arch("gfx950")  # the W2-resident tile: 128 KiB of LDS
 @pytest.mark.multi_gpu(4)
 def test_walk_across_ranks_matches_the_whole_vocab_chain():
     world = 4
@@ -231,16 +232,18 @@ def test_walk_across_ranks_matches_the_whole_vocab_chain():
         assert not bad, bad
 
 
-def test_walk_ids_match_the_per_position_chain():
-    for resident in (True, False):
-        child = subprocess.run(
-            [sys.executable, __file__, str(int(resident))],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=600,
-        )
-        assert child.returncode == 0, (resident, child.stderr[-3000:])
+@pytest.mark.parametrize(
+    "resident", [pytest.param(True, marks=pytest.mark.arch("gfx950")), False]
+)
+def test_walk_ids_match_the_per_position_chain(resident):
+    child = subprocess.run(
+        [sys.executable, __file__, str(int(resident))],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=600,
+    )
+    assert child.returncode == 0, child.stderr[-3000:]
 
 
 if __name__ == "__main__":

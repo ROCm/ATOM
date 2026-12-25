@@ -336,13 +336,19 @@ def workspace_words(tp_size: int, num_tiles: int) -> int:
 
 
 def walk_refusal(
-    num_rows: int, vocab_end: int, num_tiles: int, num_cus: int
+    num_rows: int,
+    vocab_end: int,
+    num_tiles: int,
+    num_cus: int,
+    w2_tile_bytes: int = 0,
+    lds_bytes: int = 0,
 ) -> str | None:
     """Why the kernel cannot walk a block of ``num_rows`` requests over a shard
     whose ids end at ``vocab_end`` in ``num_tiles`` programs on a GPU of
     ``num_cus`` CUs, or None. Past these limits a walk gives wrong ids (a row
     or an id its word cannot hold) or never ends (a program that waits for one
-    not yet resident)."""
+    not yet resident). ``w2_tile_bytes``: the W2-resident arm's tile, which
+    must fit the GPU's ``lds_bytes`` (0: the streamed arm)."""
     if not 1 <= num_rows <= MAX_ROWS:
         return f"{num_rows} rows: the mailbox holds 1 to {MAX_ROWS}"
     if vocab_end > _ID_MASK.value:
@@ -354,6 +360,11 @@ def walk_refusal(
         return (
             f"{num_tiles} programs on {num_cus} usable CUs: every program waits "
             "for every other, so all must be resident at once, one a CU"
+        )
+    if w2_tile_bytes > lds_bytes:
+        return (
+            f"a {w2_tile_bytes >> 10} KiB W2-resident tile in {lds_bytes >> 10} "
+            "KiB of LDS: walk with W2 streamed (w2_resident=False)"
         )
     return None
 
@@ -447,9 +458,9 @@ def markov_walk(
     ``base_logits`` [B, T, V / tp]: this rank's shard (vocab contiguous), ids
     ``vocab_start`` on; ``addresses`` [tp] int64 on the device: every rank's
     workspace (`workspace_words`), by TP rank. Every rank of the group launches
-    it at the same point. ``w2_resident``: hold the tile's W2 on chip for all T
-    positions (Markov rank 512 needs gfx950's LDS); ``trace``: int64
-    [T * 4 + T * num_tiles] clock stamps.
+    it at the same point. ``w2_resident``: hold the tile's W2 in LDS for all T
+    positions (128 KiB at Markov rank 512, which gfx950 holds and gfx942 does
+    not); ``trace``: int64 [T * 4 + T * num_tiles] clock stamps.
 
     Raises ValueError where `walk_refusal` refuses, on this rank only: a
     caller that may decline decides before, alike on every rank (the walk of
@@ -466,14 +477,21 @@ def markov_walk(
         w2_resident,
         trace,
     )
+    device = base_logits.device
     # a CU mask hides CUs the device properties still count
     num_cus = (
         0
         if cu_mask_variables()
-        else torch.cuda.get_device_properties(base_logits.device).multi_processor_count
+        else torch.cuda.get_device_properties(device).multi_processor_count
     )
+    tile = lds = 0
+    if w2_resident:
+        tile = kwargs["RANK_P2"] * BLOCK_V * markov_w2.element_size()
+        lds = triton.runtime.driver.active.utils.get_device_properties(device.index)[
+            "max_shared_mem"
+        ]
     num_rows, _, vocab_size = base_logits.shape
-    why = walk_refusal(num_rows, vocab_start + vocab_size, grid[0], num_cus)
+    why = walk_refusal(num_rows, vocab_start + vocab_size, grid[0], num_cus, tile, lds)
     if why is not None:
         raise ValueError(f"DSpark Markov walk: {why}")
     _markov_walk_kernel[grid](*args, **kwargs)
