@@ -132,7 +132,7 @@ def server(monkeypatch):
     return engine
 
 
-def _decode_leg_body(path, ids, i, field="prompt_token_ids"):
+def _decode_leg_body(path, ids, i, field="prompt_token_ids", stream=True):
     """A decode leg as the PD router sends it: the prefill's kv_transfer_params,
     with its echoed prompt ids."""
     num_blocks = -(-len(ids) // BLOCK)
@@ -155,7 +155,7 @@ def _decode_leg_body(path, ids, i, field="prompt_token_ids"):
     }
     body = {
         "model": "m",
-        "stream": True,
+        "stream": stream,
         "max_tokens": 64,
         "kv_transfer_params": kv,
     }
@@ -209,8 +209,9 @@ async def _open_stream(path, body, sent, i):
         ("/beta/completions", "prompt"),
     ],
 )
+@pytest.mark.parametrize("stream", [True, False])
 def test_in_flight_decode_leg_holds_no_token_sized_list(
-    server, monkeypatch, path, field
+    server, monkeypatch, path, field, stream
 ):
     mgr = server.core_mgr
     prompts = []
@@ -224,7 +225,9 @@ def test_in_flight_decode_leg_holds_no_token_sized_list(
 
     async def run():
         ids = list(range(3, NUM_PROMPT_TOKENS + 3))
-        bodies = [_decode_leg_body(path, ids, i, field) for i in range(IN_FLIGHT)]
+        bodies = [
+            _decode_leg_body(path, ids, i, field, stream) for i in range(IN_FLIGHT)
+        ]
         del ids
         sent = [[] for _ in range(IN_FLIGHT)]
         streams = [
@@ -243,7 +246,9 @@ def test_in_flight_decode_leg_holds_no_token_sized_list(
                 callback(RequestOutput(seq_id, [5, 6], False))
             api_server.flush_stream_batch()
             await asyncio.sleep(0.01)
-        assert all(m["type"] == "http.response.start" for m in (s[0] for s in sent))
+        # A reply that does not stream sends nothing until it is whole.
+        assert [bool(s) for s in sent] == [stream] * IN_FLIGHT
+        assert all(s[0]["type"] == "http.response.start" for s in sent if s)
 
         gc.collect()
         # Each request is in flight: its Sequence, callback, stream and
@@ -253,8 +258,8 @@ def test_in_flight_decode_leg_holds_no_token_sized_list(
             for obj in gc.get_objects()
             if type(obj) is list and len(obj) >= NUM_PROMPT_TOKENS
         ]
-        for stream in streams:
-            stream.cancel()
+        for task in streams:
+            task.cancel()
         await asyncio.gather(*streams, return_exceptions=True)
         return token_sized
 
@@ -281,9 +286,11 @@ def test_every_route_releases_the_parsed_body(server, monkeypatch, path, body):
     release = api_server._release_parsed_body
 
     def spy(raw_request):
-        assert "_json" in raw_request.__dict__  # the route's body was parsed
+        parsed = raw_request.__dict__["_json"]  # the route's body was parsed
+        assert parsed
         release(raw_request)
-        released.append("_json" not in raw_request.__dict__)
+        # FastAPI holds the dict too, so it must be emptied, not only dropped.
+        released.append("_json" not in raw_request.__dict__ and not parsed)
         raise RuntimeError("released")
 
     monkeypatch.setattr(api_server, "_release_parsed_body", spy)
@@ -315,6 +322,15 @@ def test_every_route_packs_the_ids_echoed_in_kv_transfer_params(
     with pytest.raises(RuntimeError, match="packed"):
         asyncio.run(_open_stream(path, data, [], 0))
     assert held == [array.array("i", [5, 6, 7])]
+
+
+@pytest.mark.parametrize("path, body", ROUTES[:4])
+@pytest.mark.parametrize("ids", [["a"], [1, -2], [1.5], 7, []])
+def test_malformed_ids_echoed_in_kv_transfer_params_are_a_400(server, path, body, ids):
+    sent = []
+    data = {"model": "m", **body, "kv_transfer_params": {"prompt_token_ids": ids}}
+    asyncio.run(_open_stream(path, json.dumps(data).encode(), sent, 0))
+    assert sent[0]["status"] == 400
 
 
 @pytest.mark.parametrize(

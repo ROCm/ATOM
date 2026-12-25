@@ -2743,22 +2743,19 @@ async def configure_chat_structured_output(
 
 
 def _release_parsed_body(raw_request: Request | None) -> None:
-    """Drop the parsed JSON body Starlette caches on ``raw_request``.
+    """Empty the parsed JSON body Starlette caches on ``raw_request``.
 
-    FastAPI validates a route's pydantic body from ``await request.json()``,
-    and Starlette keeps that dict as ``Request._json`` for as long as the
-    request lives -- for a stream, the whole decode. A pre-tokenized prompt is
-    a JSON list there, one boxed int per prompt token (and a second one when
-    the router echoes the prefill's ids in ``kv_transfer_params``). The
-    validated model holds its own copy (``prompt_token_ids`` as ``array("i")``),
-    so the dict only gave every gen-2 pass in this process one more element
-    per prompt token to visit. Nothing reads it again; a later
-    ``request.json()`` would parse the still-cached raw body anew. Where
-    FastAPI parsed the body, this frees it for a stream only: FastAPI holds the
-    dict itself until a non-streaming handler returns.
+    Starlette keeps the dict as ``Request._json`` for as long as the request
+    lives, and FastAPI, which validates a route's model from it, until the
+    handler returns: for the whole generation. A pre-tokenized prompt is a
+    JSON list there, one boxed int per prompt token (and a second one when the
+    router echoes the prefill's ids in ``kv_transfer_params``), and every gen-2
+    pass in this process visits each of them. The validated model holds its
+    own copy, packed. A later ``request.json()`` parses the still-cached raw
+    body anew.
     """
     if raw_request is not None:
-        raw_request.__dict__.pop("_json", None)
+        raw_request.__dict__.pop("_json", {}).clear()
 
 
 @app.post("/v1/chat/completions")
@@ -4058,7 +4055,6 @@ async def responses_create(raw_request: Request):
                 }
             },
         )
-    _release_parsed_body(raw_request)  # `body` is this handler's own now
     if not isinstance(body, dict):
         return JSONResponse(
             status_code=400,
@@ -4070,6 +4066,9 @@ async def responses_create(raw_request: Request):
                 }
             },
         )
+
+    body = dict(body)  # this handler's own: the release empties the parsed one
+    _release_parsed_body(raw_request)
 
     # PD handoff metadata rather than a Responses parameter: take it out before
     # the body is checked against the Responses schema.
