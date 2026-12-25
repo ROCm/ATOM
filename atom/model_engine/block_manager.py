@@ -4,7 +4,8 @@
 import array
 import logging
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from itertools import islice
 from math import inf, isinf
@@ -110,8 +111,8 @@ def _make_block_stored(
     )
 
 
-def _make_block_removed(hashes: list[int]) -> BlockRemoved:
-    return BlockRemoved(block_hashes=hashes, medium=MEDIUM_GPU)
+def _make_block_removed(hashes: list[int], medium: str = MEDIUM_GPU) -> BlockRemoved:
+    return BlockRemoved(block_hashes=hashes, medium=medium)
 
 
 def _make_all_cleared() -> AllBlocksCleared:
@@ -283,9 +284,26 @@ class BlockManager:
         # Admission protects the mixed tick's decodes. The scheduler updates
         # this after P/D promotion and clears it before selecting decodes.
         self.reserved_decode_blocks = 0
+        # What an admission walk has virtually admitted ahead of the request
+        # it asks about (`admission_walk`): the blocks they take, the
+        # cached-free hit blocks among them and the state slots. Empty outside
+        # a walk.
+        self._num_walk_blocks = 0
+        self._walk_claimed_block_ids: set[int] = set()
+        self._num_walk_state_slots = 0
         self.min_final_prefill_rows = getattr(config, "min_final_prefill_rows", 0)
         self.state_replay_tokens = getattr(config, "state_replay_tokens", 0)
         self.state_rebuild: StateRebuild | None = config.state_rebuild
+        # How far past the prompt-end anchor a forward may run and still file
+        # it (`StateRebuild.late_anchor_tokens`, `_late_anchor`): set only on a
+        # P/D producer (`draft_window.state_rebuild`); 0: the prefill is cut
+        # onto the anchor.
+        self.late_anchor_tokens = (
+            0 if self.state_rebuild is None else self.state_rebuild.late_anchor_tokens
+        )
+        # Whether `file_late_anchor` can ever file anything: the scheduler
+        # skips its per-row call otherwise.
+        self.files_late_anchors = self.late_anchor_tokens > 0
         self.enable_prefix_caching = config.enable_prefix_caching
         # Each seq's prompt-block hash chain, as `(cache_seed, chain)`
         # (`_prompt_hashes`). Content hashes only: pool hits and resource fit
@@ -673,14 +691,16 @@ class BlockManager:
     def take_state_maintenance_ops(self) -> StateMaintenanceOps:
         """Drain state maintenance for the batch being built."""
         relocations = self.state.take_relocations()
-        stores = restores = ()
+        stores = restores = post_forward = ()
         if self.paged_state_checkpoints is not None:
             stores, restores = self.paged_state_checkpoints.take_checkpoint_ops()
+            post_forward = self.paged_state_checkpoints.take_post_forward_ops()
         return StateMaintenanceOps(
             relocations=relocations,
             checkpoint_stores=stores,
             checkpoint_restores=restores,
             block_copies=self.kv.take_block_copies(),
+            post_forward_stores=post_forward,
         )
 
     def state_checkpoint_fates(self) -> dict[str, int]:
@@ -830,7 +850,9 @@ class BlockManager:
         if self.paged_state_checkpoints is None:
             return True
         return self.paged_state_checkpoints.has_available_units(
-            live_blocks + self.paged_state_checkpoints.store.units_per_checkpoint,
+            live_blocks
+            + self._num_walk_blocks
+            + self.paged_state_checkpoints.store.units_per_checkpoint,
             protected_hash=protected_hash,
         )
 
@@ -1493,9 +1515,11 @@ class BlockManager:
         # rollback set to.
         if block_hashes is not None:
             block_hashes.clear()
-        if seq.has_per_req_cache and not self.state.has_free(self.state_slots_per_req):
+        if seq.has_per_req_cache and not self.state.has_free(
+            self._num_walk_state_slots + self.state_slots_per_req
+        ):
             return -1
-        reserved = self.reserved_decode_blocks
+        reserved = self.reserved_decode_blocks + self._num_walk_blocks
         if not self.enable_prefix_caching:
             num_new_blocks = self.num_pool_blocks(
                 len(seq)
@@ -1548,6 +1572,10 @@ class BlockManager:
             - self.kv.count_used(walk.ids, num_cached_blocks)
             + self.draft_lookahead_blocks(len(seq))
         )
+        if self._walk_claimed_block_ids:
+            num_new_blocks -= len(
+                self._walk_claimed_block_ids.intersection(walk.ids[:num_cached_blocks])
+            )
         protected_hash = (
             block_hashes[num_cached_blocks - 1] if num_cached_blocks else None
         )
@@ -1643,7 +1671,11 @@ class BlockManager:
             return decision
         protected = decision.boundary_hash if decision.state_from_hbm else None
         if self._has_page_units(
-            num_new_blocks + extra + self.reserved_decode_blocks, protected
+            num_new_blocks
+            + extra
+            + self.reserved_decode_blocks
+            + self._num_walk_blocks,
+            protected,
         ):
             return decision
         reason = (
@@ -1676,7 +1708,8 @@ class BlockManager:
         )
 
     def _fetch_shared_prefix(self, seq: Sequence) -> None:
-        """Have the pool bring in what other pools hold of `seq`'s prompt.
+        """Have the pool bring in `seq`'s prompt from the group's pools or the
+        store under them.
 
         Once per sequence and cache seed, before its first walk: the blocks
         arrive free and indexed, so the walk that follows hits them like any
@@ -1706,8 +1739,23 @@ class BlockManager:
             started = self.kv.fetch_async(seq.id, chain[local:], tokens_of)
             if started and self._events_enabled:
                 self._shared_fetches[seq.id] = (seq, local, chain)
+            self._record_pool_removals(seq.cache_seed)
             return
         self.kv.fetch(chain[local:], tokens_of)
+
+    def _record_pool_removals(self, cache_seed: int) -> None:
+        """Publish what the pool found gone from a tier it does not evict
+        itself (`KVBlockPool.take_removals`): one BlockRemoved for each, on
+        the medium the pool names. Such a tier tells nobody what it drops, so
+        a consumer that counted a block there learns here that it is gone.
+        The pool's record is taken either way; nothing is published with
+        events off, or for a media-seeded chain: no consumer can name its
+        blocks from tokens."""
+        removals = self.kv.take_removals()
+        if self._event_log is None or cache_seed != -1:
+            return
+        for medium, hashes in removals:
+            self._event_log.append(_make_block_removed(hashes, medium))
 
     def poll_shared_fetches(self) -> None:
         """Index what finished background copies brought in, and report those
@@ -1722,9 +1770,10 @@ class BlockManager:
     def _record_fetched(
         self, seq: Sequence, first: int, chain: list[int], indexed
     ) -> None:
-        """One BlockStored for each run of blocks a copy from other pools
-        indexed in a row, as `hash_blocks` reports a forward's: `indexed` are
-        their positions past block `first` of `seq`'s `chain`, in order."""
+        """One BlockStored for each run of blocks a copy from the group's
+        pools or the store under them indexed in a row, as `hash_blocks`
+        reports a forward's: `indexed` are their positions past block `first`
+        of `seq`'s `chain`, in order."""
         hbs = self.hash_block_size
         run: list[int] = []
         for i in (*indexed, None):
@@ -1744,16 +1793,13 @@ class BlockManager:
                 run.append(i)
 
     def shared_prefix_pending(self, seq: Sequence) -> bool:
-        """Whether `seq` should wait for its prefix to arrive from other pools.
+        """Whether `seq` should wait for its prefix to arrive from the group's
+        pools or the store under them.
 
         Starts the copy on the first ask (`_fetch_shared_prefix`, which a
         walk would otherwise start), so the scheduler can ask before probing.
         """
-        if not (
-            self.kv.shares_content
-            and self.enable_prefix_caching
-            and self.kv.async_fetch
-        ):
+        if not self.fetches_shared_prefix:
             return False
         self._fetch_shared_prefix(seq)
         return self.kv.fetch_pending(seq.id)
@@ -1844,7 +1890,9 @@ class BlockManager:
             return None
         return walk
 
-    def can_allocate_memoized(self, seq: Sequence) -> int:
+    def can_allocate_memoized(
+        self, seq: Sequence, probe: AdmissionProbe | None = None
+    ) -> int:
         """`can_allocate(seq, record=False)` for the delayer and the DP chunk
         cost, with the walk memoised per seq. The same `_evaluate`, so state
         room, the gates, the replay, checkpoint demand/end, the used hit blocks
@@ -1856,9 +1904,64 @@ class BlockManager:
         `_RECENT_INDEX_CHANGES` since the last check re-walks), no
         `clear_cache`, the first miss still resolves the same (a hit only grows
         by a publish of that hash), and token count and seed are unchanged.
+        `probe`: filled with the fit, as `can_allocate`'s.
         """
-        walk_of = self._memoised_walk if self.walk_memo else self._walk_prefix
-        return self._evaluate(seq, walk_of, False, None)
+        return self._evaluate(seq, self._memoised_walk_of(), False, None, probe)
+
+    @property
+    def fetches_shared_prefix(self) -> bool:
+        """Whether `shared_prefix_pending` can hold a request: a prefix copied
+        in asynchronously from other pools."""
+        return bool(
+            self.kv.shares_content
+            and self.enable_prefix_caching
+            and self.kv.async_fetch
+        )
+
+    @contextmanager
+    def admission_walk(self) -> Iterator[None]:
+        """Within it, `can_allocate` and `can_allocate_memoized` answer as if
+        the requests passed to `take_for_walk` were admitted."""
+        try:
+            yield
+        finally:
+            self._num_walk_blocks = 0
+            self._walk_claimed_block_ids = set()
+            self._num_walk_state_slots = 0
+
+    def take_for_walk(
+        self,
+        seq: Sequence,
+        probe: AdmissionProbe | None = None,
+        *,
+        is_lookahead_now: bool = True,
+    ) -> None:
+        """Take what `allocate` would for `seq`: its new blocks, the
+        cached-free blocks of its hit (once, whoever shares them) and its state
+        slots. `probe`: its fit where the caller lowered its hit. `is_lookahead_now`
+        False: the draft lookahead `can_allocate` charged waits for a later
+        allocation (a receive's first decode), so this pass leaves it free."""
+        if probe is None:
+            probe = AdmissionProbe()
+            probe.num_cached_blocks = self._evaluate(
+                seq, self._memoised_walk_of(), False, None, probe
+            )
+        if probe.num_new_blocks is None:
+            return
+        num_new_blocks = probe.num_new_blocks
+        if not is_lookahead_now:
+            num_new_blocks -= self.draft_lookahead_blocks(len(seq))
+        self._num_walk_blocks += num_new_blocks
+        if seq.has_per_req_cache:
+            self._num_walk_state_slots += self.state_slots_per_req
+        if probe.num_cached_blocks > 0:
+            ids = self._memoised_walk_of()(seq).ids[: probe.num_cached_blocks]
+            self._walk_claimed_block_ids.update(
+                block_id for block_id in ids if not self.kv.is_used(block_id)
+            )
+
+    def _memoised_walk_of(self) -> Callable[[Sequence], _PrefixWalk]:
+        return self._memoised_walk if self.walk_memo else self._walk_prefix
 
     def _memoised_walk(self, seq: Sequence) -> _PrefixWalk:
         memo = self._cached_walks.get(seq)
@@ -2081,11 +2184,14 @@ class BlockManager:
         in_use = 0
         for i in range(lowered, probe.num_cached_blocks):
             block_id = self.kv.lookup(chain[i])
-            if block_id != -1 and self.kv.is_used(block_id):
+            if block_id != -1 and (
+                self.kv.is_used(block_id) or block_id in self._walk_claimed_block_ids
+            ):
                 in_use += 1
         demand = probe.num_new_blocks + in_use
         protected = chain[lowered - 1] if lowered else None
-        if not self._has_page_units(demand + self.reserved_decode_blocks, protected):
+        reserved = self.reserved_decode_blocks + self._num_walk_blocks
+        if not self._has_page_units(demand + reserved, protected):
             return False
         probe.num_cached_blocks = lowered
         probe.num_new_blocks = demand
@@ -3008,6 +3114,74 @@ class BlockManager:
             seq.last_checkpoint_pos = pos
         return True
 
+    def file_late_anchor(self, seq: Sequence, start: int, end: int) -> None:
+        """As a prefill chunk over `[start, end)` is scheduled: file the
+        prompt-end anchor it runs past (`_late_anchor`), copied right after
+        this batch's forward (`checkpoint_after_forward`). Not the next batch
+        and not retire: the chunk may end the request, and on a P/D producer
+        the decode can pull its KV and release the slot before anything else
+        is scheduled."""
+        anchor = self._late_anchor(seq, start, end)
+        if not anchor:
+            return
+        chain = self._chain_to(seq, [], anchor // self.hash_block_size)
+        h = chain[-1] if chain else seq.cache_seed
+        self.paged_state_checkpoints.checkpoint_after_forward(seq, h)
+        seq.last_checkpoint_pos = anchor
+
+    def _late_anchor_covers(
+        self, seq: Sequence, anchor: int, start: int, end: int
+    ) -> bool:
+        """Whether a forward over `[start, end)` can file the prompt-end
+        anchor `anchor` it ran past (`LATE_ANCHOR_BLOCKS`): the
+        only class that applies is the PAGE copy class, whose image of the slot
+        still holds every row a resume from `anchor` reads, within
+        `late_anchor_tokens` (`DraftWindow.late_anchor_tokens`).
+
+        Decided per prompt, not per chunk: the whole tail past the anchor must
+        fit the bound. Without the cut at the anchor, the forward that runs
+        past it may end anywhere up to the prompt's end (its chunk follows
+        the step budget), and the image is copied right after that forward,
+        so the rows it wrote past the anchor must not have overwritten the
+        ones a resume reads. The forward must also start at or before the
+        anchor, so the slot holds the rows below it.
+        A prompt with a checkpoint of its own anywhere past the anchor (the
+        interval grid or a demand point, up to and at its end) keeps the cut at
+        the anchor: that checkpoint would supersede the late one, and an
+        identical resend needs the anchor. And only a P/D producer takes the
+        late anchor (`late_anchor_tokens` is 0 elsewhere,
+        `draft_window.state_rebuild`): the ring holds the 2 extra blocks that
+        make room for it only on a P/D pair (`draft_window`), where both sides
+        must agree on the geometry, and the cut it saves is a forward of the
+        prefill server's pipeline. Its image is copied right after the
+        forward that runs past it (`file_late_anchor`), so it holds wherever
+        the request ends."""
+        prompt_end = seq.num_prompt_tokens
+        if not (
+            self.late_anchor_tokens
+            and anchor
+            and start <= anchor < end <= prompt_end
+            and prompt_end - anchor <= self.late_anchor_tokens
+            and anchor == seq.checkpoint_end_pos
+        ):
+            return False
+        applicable = [c for c in self.state_caches if c.applies(seq)]
+        if applicable != [self.paged_state_checkpoints] or (
+            self.paged_state_checkpoints.readable_midstep
+        ):
+            return False
+        hbs = self.hash_block_size
+        tail = range((anchor // hbs + 1) * hbs, prompt_end, hbs)
+        return not any(self.checkpointers_at(seq, pos) for pos in (*tail, prompt_end))
+
+    def _late_anchor(self, seq: Sequence, start: int, pos: int) -> int:
+        """The prompt-end anchor a forward over `[start, pos)` files, or 0:
+        one it ran past within `late_anchor_tokens` and has not filed yet."""
+        anchor = seq.checkpoint_end_pos
+        if anchor <= seq.last_checkpoint_pos:
+            return 0
+        return anchor if self._late_anchor_covers(seq, anchor, start, pos) else 0
+
     def hash_decode_blocks(
         self,
         seq: Sequence,
@@ -3641,6 +3815,7 @@ class BlockManager:
         error, no warning, and a hit rate that quietly collapses. Their
         `state_floor` too: a cut may land on it, never below.
         """
+        forward_start = start
         start = max(start, self.state_floor(seq) - 1)
         applicable = [c for c in self.state_caches if c.applies(seq)]
         if all(c.readable_midstep for c in applicable):
@@ -3661,6 +3836,10 @@ class BlockManager:
         # on the same terms — see `_record_checkpoint_end`, which applies the
         # `successor_room` test that makes it keepable.
         anchor = seq.checkpoint_end_pos
+        if self._late_anchor_covers(seq, anchor, forward_start, end):
+            # Filed from this forward's end (`_late_anchor`): no cut, so the
+            # prompt's tail runs in the same forward.
+            anchor = 0
         # The earliest candidate strictly inside the chunk. Taking the latest
         # instead is what a single-position ladder could afford and this one
         # cannot: with the anchor at 36 and a rung at 32, `max` cuts at 36 and
@@ -4394,9 +4573,9 @@ class BlockManager:
         producer (Mooncake/MoriIO decode side). Called by the KVConnector
         worker once the transfer completes so external KV-cache consumers
         (LMCache, etc.) can track them, and for each run of blocks a copy from
-        the pools of this rank's share group indexed (`_record_fetched`). The
-        KV now sits in this engine's HBM, so the medium is GPU like any block
-        computed here.
+        the pools of this rank's share group or the store under them indexed
+        (`_record_fetched`). The KV now sits in this engine's HBM, so the
+        medium is GPU like any block computed here.
 
         `token_offset` is the sequence position of the first remote block;
         `cache_seed` is the seq's (see `_make_block_stored`)."""

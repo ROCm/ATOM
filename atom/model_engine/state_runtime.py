@@ -274,6 +274,11 @@ class StateMaintenanceOps:
     # (source, destination) paged blocks whose whole content is copied before
     # the batch: a private block demoted into the shared part of a split pool.
     block_copies: tuple[tuple[int, int], ...] = ()
+    # PAGE checkpoint stores the runner copies right after this batch's
+    # forward (and its draft KV writes), on the same stream: a boundary that
+    # forward reaches, filed with nothing left to schedule after it (a P/D
+    # producer's late prompt-end anchor, `BlockManager.file_late_anchor`).
+    post_forward_stores: tuple[CheckpointStoreOp, ...] = ()
 
     @property
     def empty(self) -> bool:
@@ -282,6 +287,7 @@ class StateMaintenanceOps:
             or self.checkpoint_stores
             or self.checkpoint_restores
             or self.block_copies
+            or self.post_forward_stores
         )
 
 

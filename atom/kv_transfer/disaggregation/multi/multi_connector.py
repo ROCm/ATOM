@@ -57,6 +57,7 @@ from __future__ import annotations
 
 import copy
 import logging
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from atom.kv_transfer.disaggregation.base import (
@@ -71,6 +72,7 @@ from atom.kv_transfer.disaggregation.types import (
 )
 
 if TYPE_CHECKING:
+    from atom.kv_transfer.disaggregation.blocked_head_walk import BlockedHeadWalk
     from atom.model_engine.kv_block_pool import KVBlockPool, KVPoolMemory
 
 logger = logging.getLogger("atom")
@@ -463,6 +465,21 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
     def chunk_size(self):
         tier = self._prefetch_tier()
         return 0 if tier is None else tier.chunk_size
+
+    @property
+    def blocked_head_walk(self) -> BlockedHeadWalk | None:
+        """The first sub's walk; None when no sub walks past a blocked head."""
+        walks = (c.blocked_head_walk for c in self._connectors)
+        return next((walk for walk in walks if walk is not None), None)
+
+    @property
+    def runs_no_prefill(self) -> Callable[[Any], bool] | None:
+        """Any sub's answer; None when no sub has one."""
+        hooks = [c.runs_no_prefill for c in self._connectors]
+        hooks = [hook for hook in hooks if hook is not None]
+        if not hooks:
+            return None
+        return lambda seq: any(hook(seq) for hook in hooks)
 
     @property
     def supports_early_load(self):
@@ -1011,6 +1028,13 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
 
     def admission_ready(self, seq: Any) -> bool:
         return all(connector.admission_ready(seq) for connector in self._connectors)
+
+    def take_aborted_waiting(self) -> list[Any]:
+        return [
+            seq
+            for connector in self._connectors
+            for seq in connector.take_aborted_waiting()
+        ]
 
     def abort_send(self, seq: Any) -> None:
         for connector in self._connectors:
