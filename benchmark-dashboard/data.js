@@ -1,211 +1,8 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798222697700,
+  "lastUpdate": 1798238867670,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
-      {
-        "commit": {
-          "author": {
-            "email": "lirzhang@amd.com",
-            "name": "ZhangLirong",
-            "username": "ZhangLirong-amd"
-          },
-          "committer": {
-            "email": "noreply@github.com",
-            "name": "GitHub",
-            "username": "web-flow"
-          },
-          "distinct": true,
-          "id": "a00322369c6477ce4f392a92708e6afb68159c96",
-          "message": "feat(moe): ATOM_MEGA_MOE_QUANT selects MegaMoE a8w4 or a4w4 activations (#4177)\n\n## Why\n\n`MegaMxfp4MoEMethod` hard-codes `mega_quant = \"a8w4\"`, so the MXFP4\nexperts on `--moe-backend mega` always quantize their activations to\nMXFP8 inside the MegaMoEV2 dispatch. AITER's MegaMoEV2 already builds\na4w4 (MXFP4 activations) for the same weights and layout, and\nROCm/aiter#8623 (merged) added its fused a4w4 routes (`FUSED_QUANTS =\n(\"a8w4\", \"a4w4\")`) with tuned EP4/EP8 DeepSeek-V4.1-Flash a4w4 configs,\nbut ATOM cannot select it.\n\nWith MXFP4 activations the dispatch moves roughly half the bytes and\nGEMM1 runs FP4 x FP4 instead of FP8 x FP4. GEMM2's input stays MXFP8 on\nAITER's fused small- and large-input routes, which V4.1-Flash uses; only\nthe staged route runs GEMM2 on MXFP4. MegaMoE is the bulk of a P/D\nprefill step on V4.1-Flash.\n\n## What changed\n\n- `ATOM_MEGA_MOE_QUANT` = `auto` (default) | `a8w4` | `a4w4`, registered\nin `atom/utils/envs.py` and documented in\n`docs/environment_variables.md`. `auto` is the method's own choice,\n`a8w4`, so nothing changes unless the variable is set.\n- `MegaMxfp4MoEMethod.mega_quant()` reads it at build time. Both\nconsumers call it: the `MegaFusedExperts` instances\n(`init_prepare_finalize`) and AITER's fused-route query behind\n`shared_stream_allowed`. The shared-expert stream decision is therefore\nmade for the layout the instances actually run. Any other value raises\n`ValueError` at model build.\n- The expert weights and their MegaMoE layout are unchanged\n(`build_mega_weights` is the same for both formats).\n- Scope: the variable covers only the steps MegaMoE runs. DeepSeek-V4.1\nmono decode steps that the mono MoE serves keep A8W4: the mono K2b MoE\nbinds A8W4 (MXFP8 activations) only. Wider mono steps run their MoE on\nMegaMoE (`experts_mega`) and follow this variable. Each process reads\nits own environment, so the variable must be set the same on every\nrank/node (EP ranks built with different formats cannot exchange\ntokens).\n- SP: the variable applies to the non-SP MegaMoE path only. Under\nUlysses SP (`-sp > 1`) `mega` runs SP MegaMoE, which does not read it;\nSP MegaMoE's one-time setup (`initialize_sp_mega_moe`, after its `mega`\n+ `-sp > 1` guard) logs a non-`auto` value once as a warning and keeps\nstarting. The shared MXFP4 method factory (`_mxfp4_moe_method_cls`) is\nunchanged from main.\n- Docs: the `ATOM_MEGA_MOE_QUANT` row in\n`docs/environment_variables.md`; the `build_mega_weights` layout comment\nnow covers both formats; the V4.1 P/D recipe's stack table points at\nthis PR.\n\nRelation to other PRs:\n- #3726 (closed 11-30) proposed the same switch as `ATOM_MEGA_QUANT`,\ntogether with an FP4 combine wire. The combine wire was the accuracy\nconcern raised in review. This PR only switches the activation format\nand leaves the combine alone.\n- #3930 derives `mega_quant(moe)` from the checkpoint's declared\nactivation quant (a4w4 for MiniMax-M3.1). The two PRs touch the same\nlines. If #3930 lands after this, its `auto` must return the\ncheckpoint's answer, and only an explicit `a8w4`/`a4w4` overrides it.\n\n## Tests\n\n- `tests/test_mega_moe_quant.py` (new, 12 cases, CPU, imported against\nthe stand-in AITER so Pre Checkin runs it):\n  - unset → a8w4;\n- `auto`/`a8w4`/`a4w4`/`\" A4W4 \"` reach both the instances and the\nfused-route query;\n  - an unknown value fails before any instance is built;\n  - the variable is registered and documented;\n- SP MegaMoE's setup (`initialize_sp_mega_moe`) with `-sp > 1` and\n`a4w4` warns once; with `-sp > 1` and `auto` it does not warn; with\n`a4w4` but no SP it returns before the warning.\n- On origin/main 10 of the 12 fail; the two no-warning cases are guards\nand pass there too. All 12 pass with the change.\n- black 26.10.1 and ruff 0.17.5 are clean on the changed files. CPU runs\nat `c034360fd`: `test_mega_moe_quant`, `test_envs`,\n`model_ops/test_sp_mega_moe`, `model_ops/test_sp_moe_dispatch`,\n`model_ops/test_v41_eplb_layer_layout`: 188 passed, 1 skipped (needs\nAITER); the same plus `model_ops/test_mori_shared_fusion_gate` on this\nhead merged with current origin/main (no conflicts): 224 passed, 1\nskipped. Full CPU suite: see the \"CPU suite\" line below. The later heads\nchange only docs and the recipe; `test_envs` + `test_mega_moe_quant`\npass on them (153 passed).\n\n## Results (MI355X, DeepSeek-V4.1-Flash)\n\n### At this PR's code\n\nTree: this PR at `c034360fd` merged onto main `394e4e915`, no other open\nPRs. The later heads change only docs and the recipe. Both modes ran on\nthe same files; only the variable differs. Details: [validation\ncomment](https://github.com/ROCm/ATOM/pull/4177#issuecomment-7417452072).\n\n- GSM8K and decode: single-node DEP8, DSpark draft, image\n`rocm/atom-dev:nightly_202612011644` (aiter `3a124681d`, FlyDSL 0.5.3;\naiter main pins 0.5.5) with aiter main `ab1d4e690`'s `aiter/ops/flydsl`\n+ `aiter/aot/flydsl` mounted over it.\n- Full GSM8K 1319q, 5-shot, flexible-extract: a8w4 (default) 0.9295 ±\n0.0071, a4w4 0.9204 ± 0.0075. The −0.9 pp is within one combined SE (1.0\npp).\n- Decode step, a4w4 vs a8w4: −0.7% at 576 rows/rank (fused large-input\nroute), −3.0% at 240 rows/rank (fused small-input route).\n- Prefill: P-only DEP2, same image with the pre-merge #9148 MegaMoE\nfiles (head `8567e84a7`), not aiter main. MegaMoE large-route µs per\nlayer, a4w4 vs a8w4: −8.5% at 16K tokens/rank, −9.3% at 8K. Indicative\nonly, because those files differ from aiter main.\n\n### Earlier stack (2026-11-30, pre-`shared_in`)\n\nMeasured on our P/D stack before `shared_in`, with an earlier local form\nof the same switch:\n\n| | a8w4 | a4w4 | Δ |\n|---|---|---|---|\n| P prefill, DEP4/EP4 + EPLB, 16K tokens/rank: MegaMoE per layer (rank\n0, 20-layer mean) | 8.01 ms | 6.50 ms | −18.8% |\n| same, whole 16K forward (wall, max over 4 ranks) | 286.9 ms | 255.3 ms\n| −11.0% |\n| D decode, DEP8, 276 tokens/rank: target-layer MegaMoE µs/layer,\nuniform / zipf 1.2 (aiter main) | 209.4 / 245.1 | 198.9 / 230.0 | −5.0%\n/ −6.2% |\n| GSM8K, full 1319, 5-shot, greedy (flexible-extract), DEP4 | 93.10% ±\n0.70 | 93.10% ± 0.70 | 0.00 pp (strict-match 93.18 vs 93.03) |\n| DSpark natural acceptance length | 3.55 | 3.57 | — |\n\n- The MoE output error against an fp32 reference grows about 3× with\na4w4 (relL2 0.013–0.044 → 0.041–0.153 on real activations; deepest\nlayers worst). GSM8K does not show it, but long-context and long-output\ntasks were not run. This is why the switch is opt-in and the docs ask\nfor per-model accuracy validation.\n\nCPU suite (taken at an earlier head of this PR):\n- Same CPU suites on origin/main and this branch\n(`/shared_nfs/lirzhang/venv_cpu`, torch 2.15 CPU, no AITER):\n`tests/test_envs.py` 141 passed; `tests/model_ops` 1062 passed / 155\nskipped; `test_process_env_rule` 30, `test_dp_dummy_moe` 20,\n`test_aiter_stub` 9, `test_deepseek_v41_mono_eplb_gate` 4 passed —\nidentical to main. `test_mega_mxfp4_method.py` /\n`test_mega_decode_capacity.py` skip without AITER (GPU CI covers them);\n`tests/models/deepseek_v41` has 1 collection error on main and here\nalike (PIL missing in the venv).",
-          "timestamp": "2026-12-05T10:33:43+08:00",
-          "tree_id": "1ca6bd26d708add22ebca0f429c7d9c4b847b13d",
-          "url": "https://github.com/ROCm/ATOM/commit/a00322369c6477ce4f392a92708e6afb68159c96"
-        },
-        "date": 1796441689764,
-        "tool": "customBiggerIsBetter",
-        "benches": [
-          {
-            "name": "ATOM::DeepSeek-R1-0528 MTP accuracy (GSM8K)",
-            "value": 0.9515,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47468276235 | Threshold: 0.94 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: Same base model as DeepSeek-R1-0528 FP8 | Docker: rocm/atom-dev:nightly_202612041506 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9492 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
-          },
-          {
-            "name": "ATOM::DeepSeek-R1-0528 MTP MTP acceptance (%)",
-            "value": 67.33,
-            "unit": "%",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47468276235 | Threshold: 0.94 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: Same base model as DeepSeek-R1-0528 FP8 | Docker: rocm/atom-dev:nightly_202612041506 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9492 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
-          },
-          {
-            "name": "ATOM::DeepSeek-R1-0528 MTP avg toks/fwd (tok/fwd)",
-            "value": 3.02,
-            "unit": "tok/fwd"
-          },
-          {
-            "name": "ATOM::DeepSeek-R1-0528-FP4 accuracy (GSM8K)",
-            "value": 0.9378,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47468276235 | Threshold: 0.93 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (deepseek-ai/DeepSeek-R1-0528 is natively FP8) | Docker: rocm/atom-dev:nightly_202612041506 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9356 | fewshot: 3 | Model: /models/amd/DeepSeek-R1-0528-MXFP4-MTP-MoEFP4"
-          },
-          {
-            "name": "ATOM::DeepSeek-R1-0528-FP4 MTP accuracy (GSM8K)",
-            "value": 0.9371,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47468276235 | Threshold: 0.93 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (deepseek-ai/DeepSeek-R1-0528 is natively FP8) | Docker: rocm/atom-dev:nightly_202612041506 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9348 | fewshot: 3 | Model: /models/amd/DeepSeek-R1-0528-MXFP4-MTP-MoEFP4"
-          },
-          {
-            "name": "ATOM::DeepSeek-R1-0528-FP4 MTP MTP acceptance (%)",
-            "value": 64.74,
-            "unit": "%",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47468276235 | Threshold: 0.93 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (deepseek-ai/DeepSeek-R1-0528 is natively FP8) | Docker: rocm/atom-dev:nightly_202612041506 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9348 | fewshot: 3 | Model: /models/amd/DeepSeek-R1-0528-MXFP4-MTP-MoEFP4"
-          },
-          {
-            "name": "ATOM::DeepSeek-R1-0528-FP4 MTP avg toks/fwd (tok/fwd)",
-            "value": 2.94,
-            "unit": "tok/fwd"
-          },
-          {
-            "name": "ATOM::DeepSeek-V4.1-Flash DSpark accuracy (GSM8K)",
-            "value": 0.9219,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47468276235 | Threshold: 0.91 | Baseline: 0.9224 | BaselineModel: deepseek-ai/DeepSeek-V4.1-Flash | BaselineNote: The V4.1 runtime rejects a KV cache other than bf16/fp8/fp4, an index plane other than fp8/fp4, and any DSpark that is not 5 tokens on a bf16 or fp8 cache (atom/models/deepseek_v41/config.py); the cache here is the MXFP8 pool (1.84x the rows of bf16) and the FP4 index plane. The baseline below was measured on the bf16 pool; the fp8 pool's full 3-shot runs since, 0.9174 / 0.9204 / 0.9212 flexible-extract at TP4 (the last two with mono decode), sit inside the same spread, so it stands for both. Nothing pins the compilation level or max-num-seqs, so this runs at the server's own defaults, level 3 and 512 sequences. The baseline below was measured at 512 but at level 0, because the development box resolves torch's Triton specialization hook to neither name it has been given: Inductor then drops a hand-written Triton kernel silently and the model emits repeated tokens out of whatever the allocator last held, which tests/test_triton_inductor_pairing.py states at the kernel level and is red there. That is a property of one torch/Triton pair, not of this model, so the first CI runs are what confirm the number at level 3 — until then read the baseline as level 0's. Baseline is the mean of three full 1319-question 3-shot runs on this branch, each on a fresh server: 0.9189 / 0.9212 / 0.9272 flexible-extract (strict within 0.0015 of flexible every time), mean 0.9224. Treat the 0.83pp they span as a lower bound on the noise, not the noise itself — an earlier build of this same branch gave 0.9143 / 0.9143 / 0.9151, three runs inside 0.08pp, and reading that as a variance would have been wrong. This model is known to depend on memory layout, and DSpark verifies every draft token against the target, so draft quality moves which batch shapes run rather than what the answer is. The 0.91 bar leaves 1.24pp; a single red is noise until a rerun agrees with it, and a real regression shows up as two. DSpark acceptance was 48.87% to 49.57% across 155 healthy TP4 FP8-KV runs on the dashboard. The 47.4% floor follows #1557 (healthy minimum minus 1.5 percentage points, rounded to 0.1). | Docker: rocm/atom-dev:nightly_202612041506 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9219 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-V4.1-Flash"
-          },
-          {
-            "name": "ATOM::DeepSeek-V4.1-Flash DSpark MTP acceptance (%)",
-            "value": 49.34,
-            "unit": "%",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47468276235 | Threshold: 0.91 | Baseline: 0.9224 | BaselineModel: deepseek-ai/DeepSeek-V4.1-Flash | BaselineNote: The V4.1 runtime rejects a KV cache other than bf16/fp8/fp4, an index plane other than fp8/fp4, and any DSpark that is not 5 tokens on a bf16 or fp8 cache (atom/models/deepseek_v41/config.py); the cache here is the MXFP8 pool (1.84x the rows of bf16) and the FP4 index plane. The baseline below was measured on the bf16 pool; the fp8 pool's full 3-shot runs since, 0.9174 / 0.9204 / 0.9212 flexible-extract at TP4 (the last two with mono decode), sit inside the same spread, so it stands for both. Nothing pins the compilation level or max-num-seqs, so this runs at the server's own defaults, level 3 and 512 sequences. The baseline below was measured at 512 but at level 0, because the development box resolves torch's Triton specialization hook to neither name it has been given: Inductor then drops a hand-written Triton kernel silently and the model emits repeated tokens out of whatever the allocator last held, which tests/test_triton_inductor_pairing.py states at the kernel level and is red there. That is a property of one torch/Triton pair, not of this model, so the first CI runs are what confirm the number at level 3 — until then read the baseline as level 0's. Baseline is the mean of three full 1319-question 3-shot runs on this branch, each on a fresh server: 0.9189 / 0.9212 / 0.9272 flexible-extract (strict within 0.0015 of flexible every time), mean 0.9224. Treat the 0.83pp they span as a lower bound on the noise, not the noise itself — an earlier build of this same branch gave 0.9143 / 0.9143 / 0.9151, three runs inside 0.08pp, and reading that as a variance would have been wrong. This model is known to depend on memory layout, and DSpark verifies every draft token against the target, so draft quality moves which batch shapes run rather than what the answer is. The 0.91 bar leaves 1.24pp; a single red is noise until a rerun agrees with it, and a real regression shows up as two. DSpark acceptance was 48.87% to 49.57% across 155 healthy TP4 FP8-KV runs on the dashboard. The 47.4% floor follows #1557 (healthy minimum minus 1.5 percentage points, rounded to 0.1). | Docker: rocm/atom-dev:nightly_202612041506 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9219 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-V4.1-Flash"
-          },
-          {
-            "name": "ATOM::DeepSeek-V4.1-Flash DSpark avg toks/fwd (tok/fwd)",
-            "value": 3.47,
-            "unit": "tok/fwd"
-          },
-          {
-            "name": "ATOM::GLM-5.3-Flash-kpool-16shot accuracy (GSM8K)",
-            "value": 0.9682,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47468276235 | Threshold: 0.94 | Baseline: 0.9682 | BaselineModel: zai-org/GLM-5.3-Flash | BaselineNote: Guards the POOLED (kpool) indexer path. 16-shot prompts run 1939-3591 tokens (mean 2728), so all but one of the 1319 questions exceed index_topk=2048 and pooled scoring plus pooled top-k decide what the model attends to. The GLM-5.3-Flash entry above does NOT cover this: at or below index_topk the indexer selects every token, attention_mla runs dense, and the pooled selection is computed but never used -- a short-context score only shows the pooled writes did no harm. KV is fp8: aiter's bf16 MLA decode misreads KV past 4 GiB inside a layer (ROCm/ATOM#3120), which a long-running server reaches and a GSM8K run does not. fp8 measured 2026-11-10 with this exact command: flexible-extract 0.9682 and 0.9697 over two runs. bf16, measured 2026-08-28: flexible-extract=0.9659, strict-match=0.9666, matching the 0.9682/0.9689 of the dense 3-shot entry within run-to-run spread (two runs of identical code disagree on ~28 of 1319 questions in each direction). Needs --max-model-len 8192, not 4096: lm_eval samples its shots at random, the longest prompt is 3591 tokens, and 3591 + max_gen_toks 512 overflows a 4096 cap -- 4 requests then 400 and lm_eval aborts the whole eval after its retries. The short-context GLM-5.3-Flash entry (max-model-len 2048, 3-shot) was removed in favour of this one: below index_topk the indexer selects every token and attention_mla runs dense, so that entry exercised a strict subset of this path while costing a second 8-GPU nightly. Threshold stays at 0.94. This entry is test_level pr, so every unrelated PR runs it on 8 GPUs; repeat bf16 runs of IDENTICAL code have landed at 0.9613/0.9629/0.9644/0.9659, so a 0.96 threshold is cleared by 0.0013 in the worst case and would fail roughly one PR in four on unchanged code -- a gate that flaky trains people to re-run until green and stops carrying information. Baseline is 0.9682, the lower of the two fp8 runs. | Docker: rocm/atom-dev:nightly_202612041506 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9689 | fewshot: 16 | Model: /models/zai-org/GLM-5.3-Flash"
-          },
-          {
-            "name": "ATOM::Kimi-K3 DSpark PP2 accuracy (GSM8K)",
-            "value": 0.9598,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47468276235 | Threshold: 0.94 | Baseline: 0.95 | BaselineModel: moonshotai/Kimi-K3 + Inferact/Kimi-K3-DSpark | BaselineNote: The only pipeline-parallel accuracy case: Kimi-K3 pp2 x tp4 with DSpark (7 tokens) and prefix caching on, which together exercise the PP-only paths -- the undeferred verify window, the cross-stage aux relay, the checkpoint hold and a KDA state fork landing on a verify step. Eager because PP decode has no CUDA graphs yet, hence the longer timeout. ptpc_fp8 online quant on the target only, as the Kimi-K3 TP8 case runs it (that case has no drafter); \"context_proj\" and \"layers\" (the draft's unprefixed module names, which no target module matches) keep the DSpark draft in BF16 as the Kimi-K3 DSpark TP8 case runs it. Spec decode is lossless, so baseline and threshold match Kimi-K3. | Docker: rocm/atom-dev:nightly_202612041506 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9606 | fewshot: 3 | Model: /models/moonshotai/Kimi-K3"
-          },
-          {
-            "name": "ATOM::Kimi-K3 DSpark PP2 MTP acceptance (%)",
-            "value": 51.5,
-            "unit": "%",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47468276235 | Threshold: 0.94 | Baseline: 0.95 | BaselineModel: moonshotai/Kimi-K3 + Inferact/Kimi-K3-DSpark | BaselineNote: The only pipeline-parallel accuracy case: Kimi-K3 pp2 x tp4 with DSpark (7 tokens) and prefix caching on, which together exercise the PP-only paths -- the undeferred verify window, the cross-stage aux relay, the checkpoint hold and a KDA state fork landing on a verify step. Eager because PP decode has no CUDA graphs yet, hence the longer timeout. ptpc_fp8 online quant on the target only, as the Kimi-K3 TP8 case runs it (that case has no drafter); \"context_proj\" and \"layers\" (the draft's unprefixed module names, which no target module matches) keep the DSpark draft in BF16 as the Kimi-K3 DSpark TP8 case runs it. Spec decode is lossless, so baseline and threshold match Kimi-K3. | Docker: rocm/atom-dev:nightly_202612041506 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9606 | fewshot: 3 | Model: /models/moonshotai/Kimi-K3"
-          },
-          {
-            "name": "ATOM::Kimi-K3 DSpark PP2 avg toks/fwd (tok/fwd)",
-            "value": 4.61,
-            "unit": "tok/fwd"
-          },
-          {
-            "name": "ATOM::Kimi-K3.1-Pro accuracy (GSM8K)",
-            "value": 0.978,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47468276235 | Threshold: 0.96 | Baseline: 0.97 | BaselineModel: moonshotai/Kimi-K3.1-Pro | BaselineNote: Kimi-K3.1-Pro, TP8 DCP8, BF16 MLA KV, FP8 index cache, mono decode on, at the server's default compilation level and graph mode. Measured GSM8K 5-shot flexible-extract 0.9765 / 0.9757 on MI355X with the recipes/Kimi-K3.1.md launch (which also pins level 0, FULL graphs, 2048 batched tokens, 0.85 memory and AITER_CUSTOM_AR_MAX_SIZE); CI runs 3-shot at the defaults, so baseline 0.97 and threshold 0.96 until the first CI run reports its own value. | Docker: rocm/atom-dev:nightly_202612041506 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9788 | fewshot: 3 | Model: /models/moonshotai/Kimi-K3.1-Pro"
-          },
-          {
-            "name": "ATOM::Kimi-K3.1-Pro DSpark accuracy (GSM8K)",
-            "value": 0.975,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47468276235 | Threshold: 0.96 | Baseline: 0.97 | BaselineModel: moonshotai/Kimi-K3.1-Pro + Inferact/Kimi-K3.1-DSpark | BaselineNote: Kimi-K3.1-Pro with the Inferact/Kimi-K3.1-DSpark draft (7 tokens; ReplaySSM is on by default with speculative decoding). Measured GSM8K 5-shot flexible-extract 0.9742 / 0.9735 on MI355X (with level 0, FULL graphs and AITER_CUSTOM_AR_MAX_SIZE, which CI leaves at their defaults); spec-decode is lossless w.r.t. the target, so it shares the target's baseline and threshold. Acceptance over that run 31.3% (3.19 tokens a forward); mtp_accept_threshold 0.25 catches a broken draft, which GSM8K alone cannot. | Docker: rocm/atom-dev:nightly_202612041506 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.975 | fewshot: 3 | Model: /models/moonshotai/Kimi-K3.1-Pro"
-          },
-          {
-            "name": "ATOM::Kimi-K3.1-Pro DSpark MTP acceptance (%)",
-            "value": 45.53,
-            "unit": "%",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47468276235 | Threshold: 0.96 | Baseline: 0.97 | BaselineModel: moonshotai/Kimi-K3.1-Pro + Inferact/Kimi-K3.1-DSpark | BaselineNote: Kimi-K3.1-Pro with the Inferact/Kimi-K3.1-DSpark draft (7 tokens; ReplaySSM is on by default with speculative decoding). Measured GSM8K 5-shot flexible-extract 0.9742 / 0.9735 on MI355X (with level 0, FULL graphs and AITER_CUSTOM_AR_MAX_SIZE, which CI leaves at their defaults); spec-decode is lossless w.r.t. the target, so it shares the target's baseline and threshold. Acceptance over that run 31.3% (3.19 tokens a forward); mtp_accept_threshold 0.25 catches a broken draft, which GSM8K alone cannot. | Docker: rocm/atom-dev:nightly_202612041506 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.975 | fewshot: 3 | Model: /models/moonshotai/Kimi-K3.1-Pro"
-          },
-          {
-            "name": "ATOM::Kimi-K3.1-Pro DSpark avg toks/fwd (tok/fwd)",
-            "value": 4.19,
-            "unit": "tok/fwd"
-          },
-          {
-            "name": "ATOM::Llama-3.3-70B-Instruct-MXFP4-Preview accuracy (GSM8K)",
-            "value": 0.9007,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47468276235 | Threshold: 0.88 | Baseline: 0.9 | BaselineModel: meta-llama/Llama-3.3-70B-Instruct | BaselineNote: HF page inaccessible; needs CI measurement of baseline | Docker: rocm/atom-dev:nightly_202612041506 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.6149 | fewshot: 3 | Model: /models/amd/Llama-3.3-70B-Instruct-MXFP4-Preview"
-          },
-          {
-            "name": "ATOM::MiniMax-M3-MXFP4 accuracy (GSM8K)",
-            "value": 0.9401,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47468276235 | Threshold: 0.93 | Baseline: 0.9363 | BaselineModel: amd/MiniMax-M3-MXFP4 | BaselineNote: FP4 M3 tp8. GSM8K 5-shot chat (apply_chat_template + fewshot_as_multiturn, num_concurrent=32, max_gen_toks=16384) | Docker: rocm/atom-dev:nightly_202612041506 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.9401 | fewshot: 5 | Model: /models/amd/MiniMax-M3-MXFP4"
-          },
-          {
-            "name": "ATOM::Qwen3-235B-A22B-Instruct-2507-FP8 accuracy (GSM8K)",
-            "value": 0.9014,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47468276235 | Threshold: 0.87 | Baseline: 0.909 | BaselineModel: Qwen/Qwen3-235B-A22B-Instruct-2507 | BaselineNote: HF: amd/Qwen3-235B-A22B-Instruct-2507-MXFP4 card shows baseline=0.909 | Docker: rocm/atom-dev:nightly_202612041506 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.8901 | fewshot: 3 | Model: /models/Qwen/Qwen3-235B-A22B-Instruct-2507-FP8"
-          },
-          {
-            "name": "ATOM::Qwen3-Next-80B-A3B-Thinking accuracy (GSM8K)",
-            "value": 0.6884,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47468276235 | Threshold: 0.65 | Baseline: 0.69 | BaselineModel: Qwen/Qwen3-Next-80B-A3B-Thinking | BaselineNote: No public GSM8K baseline; HF card has no GSM8K | Docker: rocm/atom-dev:nightly_202612041506 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.7953 | fewshot: 3 | Model: /models/Qwen/Qwen3-Next-80B-A3B-Thinking"
-          },
-          {
-            "name": "ATOM::Qwen3.5-397B-A17B-FP8 MTP accuracy (GSM8K)",
-            "value": 0.8787,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47468276235 | Threshold: 0.85 | Baseline: 0.9538 | BaselineModel: Qwen/Qwen3.5-397B-A17B-FP8 | BaselineNote: Same base model as Qwen3.5-397B-A17B-FP8; MTP3 | Docker: rocm/atom-dev:nightly_202612041506 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.8658 | fewshot: 3 | Model: /models/Qwen/Qwen3.5-397B-A17B-FP8"
-          },
-          {
-            "name": "ATOM::Qwen3.5-397B-A17B-FP8 MTP MTP acceptance (%)",
-            "value": 85.03,
-            "unit": "%",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47468276235 | Threshold: 0.85 | Baseline: 0.9538 | BaselineModel: Qwen/Qwen3.5-397B-A17B-FP8 | BaselineNote: Same base model as Qwen3.5-397B-A17B-FP8; MTP3 | Docker: rocm/atom-dev:nightly_202612041506 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.8658 | fewshot: 3 | Model: /models/Qwen/Qwen3.5-397B-A17B-FP8"
-          },
-          {
-            "name": "ATOM::Qwen3.5-397B-A17B-FP8 MTP avg toks/fwd (tok/fwd)",
-            "value": 3.55,
-            "unit": "tok/fwd"
-          },
-          {
-            "name": "ATOM::Qwen3.5-397B-A17B-MXFP4 accuracy (GSM8K)",
-            "value": 0.8552,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47468276235 | Threshold: 0.835 | Baseline: 0.9538 | BaselineModel: Qwen/Qwen3.5-397B-A17B-FP8 | BaselineNote: CI baseline=0.8605. HF card reports 0.9538 but uses chat API with reasoning_parser | Docker: rocm/atom-dev:nightly_202612041506 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.8415 | fewshot: 3 | Model: /models/amd/Qwen3.5-397B-A17B-MXFP4"
-          },
-          {
-            "name": "ATOM::Qwen3.5-397B-A17B-MXFP4 MTP accuracy (GSM8K)",
-            "value": 0.8544,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47468276235 | Threshold: 0.835 | Baseline: 0.9538 | BaselineModel: Qwen/Qwen3.5-397B-A17B-FP8 | BaselineNote: CI baseline=0.8605. HF card reports 0.9538 but uses chat API with reasoning_parser | Docker: rocm/atom-dev:nightly_202612041506 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.8453 | fewshot: 3 | Model: /models/amd/Qwen3.5-397B-A17B-MXFP4"
-          },
-          {
-            "name": "ATOM::Qwen3.5-397B-A17B-MXFP4 MTP MTP acceptance (%)",
-            "value": 85.04,
-            "unit": "%",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47468276235 | Threshold: 0.835 | Baseline: 0.9538 | BaselineModel: Qwen/Qwen3.5-397B-A17B-FP8 | BaselineNote: CI baseline=0.8605. HF card reports 0.9538 but uses chat API with reasoning_parser | Docker: rocm/atom-dev:nightly_202612041506 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.8453 | fewshot: 3 | Model: /models/amd/Qwen3.5-397B-A17B-MXFP4"
-          },
-          {
-            "name": "ATOM::Qwen3.5-397B-A17B-MXFP4 MTP avg toks/fwd (tok/fwd)",
-            "value": 3.55,
-            "unit": "tok/fwd"
-          },
-          {
-            "name": "ATOM::gpt-oss-120b accuracy (GSM8K)",
-            "value": 0.8939,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47468276235 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612041506 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1448 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
-          },
-          {
-            "name": "ATOM::gpt-oss-120b (2 GPUs) accuracy (GSM8K)",
-            "value": 0.8984,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47468276235 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612041506 | GPU: AMD Radeon Graphics | VRAM: 288GB | ROCm: 7.2.4 | strict-match: 0.1736 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
-          }
-        ]
-      },
       {
         "commit": {
           "author": {
@@ -216123,6 +215920,58 @@ window.BENCHMARK_DATA = {
             "value": 0.9773,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51811522059 | Threshold: 0.96 | Baseline: 0.9757 | BaselineModel: Qwen/Qwen3.8-Flash-Next-FP8 | BaselineNote: MI308 SGLang-ATOM Qwen3.8-Flash-Next TP2+EP on gfx942 192 GiB. Same 5-shot chat GSM8K bar as the MI355 Flash entry; BF16 KV and page-size 64 are required. | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261223 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | strict-match: 0.9719 | fewshot: 5 | Model: /models/Qwen/Qwen3.8-Flash-Next-FP8"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "ZhangLirong",
+            "username": "ZhangLirong-amd",
+            "email": "lirzhang@amd.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "614bd44c2491437c4d4f30d7162510db28fdc9c5",
+          "message": "[qwen38 mono] Follow-up to #4708: GateMode for the gate/up layout, drop ATOM_QWEN38_MONO_NATIVE_EXPERTS (#4830)\n\nFollow-up to #4708 (squash 81d774bbe9), as asked in https://github.com/ROCm/ATOM/pull/4708#issuecomment-8057252726. Names and the env var only: **no kernel arithmetic change, no weight layout change**; ATOM's MXFP4 experts are still read in place, and Mono's own copy (the fallback) is still built by main's `aiter_moe.shuffle_weight` / `shuffle_scale`, unchanged.\n\n## 1. One name for the gate / up layout: aiter's `GateMode`\n\n- `moe.MXFP4_ATOM` and its branches are gone. The experts' tensor format is the family's: `recipe.experts_fmt(family)` (`moe.MXFP4` for Quark, `moe.FP8BLK` for block-FP8), and the `wfmt` parameter is gone from `Kernels`, `compose_layer` and `qsa_blocks` / `delta_blocks` / `mlp_blocks`.\n- The layout is `aiter.ops.flydsl.moe_common.GateMode`: `INTERLEAVE` for Mono's own padded copy, `SEPARATED` for ATOM's MXFP4 tensors read in place and for FP8BLK. `recipe.experts_gate_mode(family, gate_mode)` is the one place that checks it per family (block-FP8 only `SEPARATED`) and converts it with `GateMode(...)`; everything else compares members. It is carried by `Experts.gate_mode` (gate_up only; `None` for down, whose bytes are the same in both layouts, as aiter's `moe_shuffle_weight` ignores `is_guinterleave` without `gate_up`), `_GPlan.gate_mode`, `LineMoE(gate_mode=)` and `moe_blocks(gate_mode=)` (keyword-only, no default: the recipe always passes it), `compose_layer(gate_mode=)`, `Kernels.gate_mode`, `aiter_moe.expert_address(..., gate_mode)` and `shares_scale_dword(gate_mode)`. `Experts` refuses any other `GateMode` member (`GATE_ONLY`, `MOCK_GATE_ONLY`) for gate_up. `gate_then_up_row_group` is `separated_row_group`.\n- `TargetRunner` decides it once from layer 0 (`weights.native_experts`) and passes the `GateMode` to `Kernels` (block-FP8 passes `None`, its family's one layout). The startup log lines are main's.\n\n## 2. `ATOM_QWEN38_MONO_NATIVE_EXPERTS` deleted\n\nRemoved from `atom/utils/envs.py`, `weights.native_experts`, `docs/environment_variables.md`, `recipes/Qwen3.8-Flash-Next-Mono-Program.md`, `families.py`, the `weights.py` docstring and the tests (`=0` refusal case dropped). The fallback to Mono's own copy is decided by layer 0's tensors only, each reason logged as before.\n\n## Names reused\n\n| concept | #4708 name | name in the repo now used |\n|---|---|---|\n| gate / up layout | `MXFP4_ATOM`, `is_gate_then_up` | aiter `GateMode` (`aiter/ops/flydsl/moe_common.py:66`), as `atom/model_ops/moe.py` and `deepseek_v4/mono/weights.py` use it; ATOM side `Mxfp4MoEMethod.is_guinterleave` (unchanged in `native_experts`) |\n| stored row group of `SEPARATED` | `gate_then_up_row_group` | `separated_row_group` (no helper exists in ATOM or aiter) |\n| shared expert slot E | `slots = experts + 1` | unchanged (ATOM's fused shared expert, last slot) |\n\nLooked at and not reused: aiter's `moe_shuffle_weight` / `moe_shuffle_scale` for Mono's own copy. Switching `atom_experts` to them (as `Mxfp4MoEMethod` does) changes how the fallback copy is built, not a name, so it is not in this PR; main's `shuffle_weight` / `shuffle_scale` stay as they are.\n\n## 3. Program `.text` digests\n\ngfx950 AOT build (no GPU), each program built through `recipe.compose_layer(kind, Scenario(b, SPEC), G, table_width=4096, family, replay=16, raw_rows_per_page=qsa_raw_rows_per_page(...))`, then `plan` / `build` / `compile_traced`; SHA-256 over the `SHF_EXECINSTR` sections of the code object (one code object per program). 81d774bbe9 builds the in-place MXFP4 programs with `wfmt=MXFP4_ATOM`, this change with `gate_mode=GateMode.SEPARATED`.\n\n| program | 81d774bbe9 `.text` sha256 | this change `.text` sha256 |\n|---|---|---|\n| FP8BLK delta B1 | `b3511e49df615aa5…` | same |\n| FP8BLK delta B2 | `aca35e180ab623e9…` | same |\n| FP8BLK delta B3 | `afdb04d030a7c34d…` | same |\n| FP8BLK delta B4 | `69fa0a6b34647c1c…` | same |\n| FP8BLK qsa B1 | `c1101b79e0b782d4…` | same |\n| FP8BLK qsa B2 | `d5a7dd6f8ea0ab2f…` | same |\n| FP8BLK qsa B3 | `440abf289f4dd772…` | same |\n| FP8BLK qsa B4 | `ad4b7082b151c7f5…` | same |\n| MXFP4 in place delta B1 | `23c15c2e44e82eda…` | same |\n| MXFP4 in place delta B2 | `ff334b0068be64d6…` | same |\n| MXFP4 in place delta B3 | `ba58cf016dfeee7c…` | same |\n| MXFP4 in place delta B4 | `d15a6e60581bcdc3…` | same |\n| MXFP4 in place qsa B1 | `aaed0d4f55e6d46c…` | same |\n| MXFP4 in place qsa B2 | `6adb06d9a6531a19…` | same |\n| MXFP4 in place qsa B3 | `28172060630a8f14…` | same |\n| MXFP4 in place qsa B4 | `704a8de493ce9bbc…` | same |\n\nAll 16 full 64-hex `.text` digests are equal. The whole-ELF sha256 differs, because the program's digest (which hashes its Python plan, names included) is part of the kernel symbol name in the ELF's string / symbol tables; the instructions are the same bytes.",
+          "timestamp": "2026-12-25T16:03:12Z",
+          "url": "https://github.com/ROCm/ATOM/commit/614bd44c2491437c4d4f30d7162510db28fdc9c5"
+        },
+        "date": 1798238866783,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOM-vLLM::GLM-4.7-FP8 MTP TP4 accuracy (GSM8K)",
+            "value": 0.9424,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51811961926 | Threshold: 0.92 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9416 | fewshot: 3 | Model: /models/zai-org/GLM-4.7-FP8"
+          },
+          {
+            "name": "ATOM-vLLM::GLM-4.7-FP8 MTP TP8 accuracy (GSM8K)",
+            "value": 0.9492,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51811961926 | Threshold: 0.92 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9447 | fewshot: 3 | Model: /models/zai-org/GLM-4.7-FP8"
+          },
+          {
+            "name": "ATOM-vLLM::GLM-4.7-FP8 TP4 accuracy (GSM8K)",
+            "value": 0.9462,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51811961926 | Threshold: 0.92 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9454 | fewshot: 3 | Model: /models/zai-org/GLM-4.7-FP8"
+          },
+          {
+            "name": "ATOM-vLLM::GLM-4.7-FP8 TP8 accuracy (GSM8K)",
+            "value": 0.9249,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51811961926 | Threshold: 0.92 | Baseline: 0.9386 | BaselineModel: zai-org/GLM-4.7-FP8 | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9196 | fewshot: 3 | Model: /models/zai-org/GLM-4.7-FP8"
+          },
+          {
+            "name": "ATOM-vLLM::GLM-5.1-FP8 TP8 accuracy (GSM8K)",
+            "value": 0.9469,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51811961926 | Threshold: 0.88 | Baseline: 0.9545 | BaselineModel: zai-org/GLM-5.1 | BaselineNote: CI uses 3-shot, not comparable to HF 5-shot baseline | Docker: rocm/atom-dev:vllm-v0.31.0-nightly_20261223 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9454 | fewshot: 20 | Model: /models/zai-org/GLM-5.1-FP8"
           }
         ]
       }
