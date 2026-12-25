@@ -32,6 +32,7 @@ between can be handed their memory.
 """
 
 import functools
+import gc
 import inspect
 import threading
 import warnings
@@ -252,6 +253,24 @@ class _Recorder:
         return _Segments(self._steps, weak)
 
 
+@contextmanager
+def _gc_paused():
+    """No garbage collection while a graph is recorded.
+
+    A dead `CUDAGraph` synchronizes the device and a dead Triton kernel unloads
+    its module; HIP refuses both during a capture and invalidates it. A dead
+    tensor that another stream used then aborts the process: the allocator
+    throws from its free."""
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if enabled:
+            gc.enable()
+
+
+@_gc_paused()
 def _record_segments(fn: Callable, *args, pool=None, **kwargs) -> tuple[_Segments, Any]:
     """Run ``fn(*args, **kwargs)`` once under capture and return its segments
     and the output of that run. Call on a capture stream (not the default
@@ -465,6 +484,7 @@ def release_eager_cache() -> None:
         torch.cuda.empty_cache()
 
 
+@_gc_paused()
 def _record_whole(fn: Callable, *args, pool=None, **kwargs) -> tuple[_Segments, Any]:
     """`_record_segments` with no break: every region is recorded inline, as a
     whole-forward capture records it."""
