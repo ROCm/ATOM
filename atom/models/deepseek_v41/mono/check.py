@@ -381,13 +381,13 @@ class RaceHeadDiff(NamedTuple):
 
     #: positions whose id at a race row, or whose q row's id or meta words
     #: (entry count, the draft's entry), are not the race's
-    ids_differ: int
+    num_differing_positions: int
     #: positions at a race row: the ones compared
-    race_positions: int
+    num_race_positions: int
     #: the largest |M diff|, |log Z diff| and |q(x) diff| there
-    row_max: float
-    log_z: float
-    q_x: float
+    max_row_max_diff: float
+    max_log_z_diff: float
+    max_q_x_diff: float
 
 
 def race_head_diff(

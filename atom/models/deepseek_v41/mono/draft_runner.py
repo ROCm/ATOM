@@ -237,10 +237,9 @@ class DraftMonoRunner(V41MonoDecodeRunner):
         """The race build's arguments (``draft_head.RACE_ABI``) bar the
         anchors and the peer buffer's, from ``sampling``'s buffers
         (``DraftSampling``, bound once and baked into the recording); None
-        where it holds no race work or a race store past
-        ``RACE_LOGITS_WORDS``."""
+        for a race store past ``RACE_LOGITS_WORDS``."""
         race = sampling.race
-        if race is None or race.store.logits.numel() > RACE_LOGITS_WORDS:
+        if race.store.logits.numel() > RACE_LOGITS_WORDS:
             return None
         q_ids, q_probs, q_meta = sampling.q_store
         p = torch.Tensor.data_ptr

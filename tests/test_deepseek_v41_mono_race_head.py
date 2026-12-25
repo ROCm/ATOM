@@ -148,6 +148,9 @@ def test_the_race_head_takes_a_block_its_build_and_the_race_serve(
     # the race rows: the race's own slot map's, not the q rows
     assert args["race_row_base"] == race.row_base.data_ptr()
     assert args["q_row_base"] == sampling.q_row_base.data_ptr()
+    # the race's temperatures and seed, the sampling's own
+    assert args["temps"] == sampling.temperatures.data_ptr()
+    assert args["seed"] == sampling.seed.data_ptr()
     # the noise counter's stride, the sampling's own (``position_stride``)
     assert args["position_stride"] == sampling.position_stride
 
@@ -379,3 +382,29 @@ def test_the_agreed_plan_drops_the_race_builds_where_a_rank_lost_the_head(
         assert got == Plan((head,), (race,))
     else:
         assert got == Plan((), ())
+
+
+@pytest.mark.parametrize("mono_check", [True, False])
+def test_the_draft_model_binds_the_race_check_under_the_mono_check(
+    dispatch, monkeypatch, mono_check
+):
+    """``MonoDraftModel.__init__`` reads ``ATOM_MONO_CHECK``: set, its race
+    head check is ``check.check_race_head``; unset, None. ``check`` stood in
+    (its import loads the original modules' kernels)."""
+    package = "atom.models.deepseek_v41.mono"
+    check = types.ModuleType(f"{package}.check")
+    check.check_race_head = lambda *args: None
+    monkeypatch.setitem(sys.modules, check.__name__, check)
+    # the package's namespace is put back by ``atom_under_stubs``
+    sys.modules[package].check = check
+    if mono_check:
+        monkeypatch.setenv("ATOM_MONO_CHECK", "1")
+    else:
+        monkeypatch.delenv("ATOM_MONO_CHECK", raising=False)
+    # the draft's plan: only its request count is read at construction
+    plan = SimpleNamespace(max_rows=6, block_rows=6)
+    me = dispatch.MonoDraftModel(torch.nn.Module(), plan)
+    if mono_check:
+        assert me._check_race is check.check_race_head
+    else:
+        assert me._check_race is None

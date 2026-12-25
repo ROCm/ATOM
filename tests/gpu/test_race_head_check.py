@@ -112,8 +112,10 @@ def test_the_check_finds_a_race_sample_block_its_own(seed):
     # the same race on the same logits: the same ids and M; log Z and q(x)
     # to fp32 rounding (the stored logits' sums are not the fused tile's)
     got = _diff(ids, sampling, *tables)
-    assert got._replace(log_z=0.0, q_x=0.0) == RaceHeadDiff(0, RACED, 0.0, 0.0, 0.0)
-    assert got.log_z <= 1e-6 and got.q_x <= 1e-6, got
+    assert got._replace(max_log_z_diff=0.0, max_q_x_diff=0.0) == RaceHeadDiff(
+        0, RACED, 0.0, 0.0, 0.0
+    )
+    assert got.max_log_z_diff <= 1e-6 and got.max_q_x_diff <= 1e-6, got
     # the block's own stores untouched: the check reads the logits and writes
     # its own copies alone
     after = (*sampling.q_store, store.logits, store.row_stats)
@@ -148,10 +150,11 @@ def test_the_check_reports_each_difference_in_its_own_field():
     q_probs[10, 0] += 0.125
     stats[17] += 8.0
     got = _diff(wrong, sampling, *tables)
-    assert got.ids_differ == 4 and got.race_positions == RACED, got
-    assert got.row_max == pytest.approx(0.5, abs=1e-5), got
-    assert got.log_z == pytest.approx(0.25, abs=1e-5), got
-    assert got.q_x == pytest.approx(0.125, abs=1e-5), got
+    assert got.num_differing_positions == 4, got
+    assert got.num_race_positions == RACED, got
+    assert got.max_row_max_diff == pytest.approx(0.5, abs=1e-5), got
+    assert got.max_log_z_diff == pytest.approx(0.25, abs=1e-5), got
+    assert got.max_q_x_diff == pytest.approx(0.125, abs=1e-5), got
 
 
 def test_the_check_refuses_a_block_past_the_races_rows():
