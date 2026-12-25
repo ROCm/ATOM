@@ -3814,11 +3814,14 @@ class Scheduler:
             admission.num_batched_tokens = num_batched_tokens
             admission.num_running = len(self.running)
             admission.num_parked_remote_kv = self._num_parked_remote_kv
-            if self._muse_admission:
-                if len(self.running) >= self.max_num_seqs:
-                    break
+            running_full = len(self.running) >= self.max_num_seqs
+            if self._muse_admission and not running_full:
                 seq = self.admission_policy.take_shortest(self)
+            elif self._muse_admission and not self._num_requests_ahead:
+                break
             else:
+                # Arrival order; for Muse Spark, only the KV pulls of a full
+                # instance, which its shortest-first order is not for.
                 seq = self.waiting.popleft()
             heads_left -= 1
             decision = self._admission_decision(seq, admission)

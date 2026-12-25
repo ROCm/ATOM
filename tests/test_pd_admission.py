@@ -1739,8 +1739,10 @@ def pulls(batch):
     return set(batch.connector_meta_output.reqs_to_recv)
 
 
-def test_by_default_no_pull_starts_while_every_slot_is_taken(build):
+@pytest.mark.parametrize("muse", [False, True])
+def test_by_default_no_pull_starts_while_every_slot_is_taken(build, muse):
     sched, request, _ = full(build, 0)
+    sched._muse_admission = muse
     waiting = [request(), request()]
     sched.extend(waiting)
     batch, _ = sched.schedule()
@@ -1749,12 +1751,15 @@ def test_by_default_no_pull_starts_while_every_slot_is_taken(build):
     assert list(sched.waiting) == waiting
 
 
+@pytest.mark.parametrize("muse", [False, True])
 @pytest.mark.parametrize("chunked", [False, True])
 @pytest.mark.parametrize("ahead", [1, 2])
 def test_a_full_instance_pulls_ahead_and_decodes_only_in_a_free_slot(
-    build, ahead, chunked
+    build, ahead, chunked, muse
 ):
+    """Muse Spark's own admission order, too, applies to free slots only."""
     sched, request, running = full(build, ahead, chunked=chunked)
+    sched._muse_admission = muse
     waiting = [request() for _ in range(3)]
     sched.extend(waiting)
     batch, _ = sched.schedule()
