@@ -321,7 +321,6 @@ impl GrpcEngine {
         let (prefill_load, mut loads) = loads.take_prefill();
         let handle = match placement {
             PlacementPlan::Single { worker, .. } => {
-                record_dispatch(metrics_labels::WORKER_REGULAR, worker);
                 self.dispatch_one(worker, payload, ProtoErrorRole::Worker, ctx, None)
                     .await
             }
@@ -361,8 +360,6 @@ impl GrpcEngine {
                     bootstrap_room: (rand::random::<u32>() & (i32::MAX as u32)) as i32,
                 });
                 let payload_ref: &GenerationPayload = payload;
-                record_dispatch(metrics_labels::WORKER_PREFILL, prefill);
-                record_dispatch(metrics_labels::WORKER_DECODE, decode);
                 // This pair keeps its planned decode rank; under late binding its lease is
                 // claimed there.
                 if let (Some(pairs), Some(load)) = (self.atom_pairs.as_deref(), loads.single_mut())
@@ -420,8 +417,15 @@ impl GrpcEngine {
         let mut client = get_grpc_client_from_worker(worker)
             .await
             .map_err(|_| EngineError::ConnectionAcquireFailed(worker.url().to_string()))?;
-        // The request goes out once its call starts below, so its load counts as sent.
+        // The request goes out once its call starts below: it is recorded, and its load
+        // counts as sent, only then.
         let sent = || {
+            let pool = match role {
+                ProtoErrorRole::Worker => metrics_labels::WORKER_REGULAR,
+                ProtoErrorRole::Prefill => metrics_labels::WORKER_PREFILL,
+                ProtoErrorRole::Decode => metrics_labels::WORKER_DECODE,
+            };
+            record_dispatch(pool, worker);
             if let Some(load) = load {
                 load.sent();
             }
