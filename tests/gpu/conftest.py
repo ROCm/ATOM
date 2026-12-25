@@ -35,6 +35,9 @@ def gpu_profiler(gpu_host):
     The first profile in a process decides whether kineto registers its GPU
     tracer. After a CPU-only one, every later profile records no GPU event, so
     a test that counts launches would depend on what its worker ran before.
+
+    This is a PyTorch bug in 2.13 to 2.15, fixed in 2.16 by
+    pytorch/pytorch#202625: remove this fixture once the CI image has it.
     """
     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]):
         pass
