@@ -1,10 +1,11 @@
 # DFlash2 fused KV write benchmark — gfx950
 
-- ATOM commit: `a5a12919b`
-- AIter commit: `c2f0c639c5b323a9ecf0304daa3692bf51aa4830`
+- ATOM commit: `df2e218c2`
+- AIter commit: `d311c9ab8c8c98567fb9cf798105f965ed7fd18f` (`rocm/atom-dev:latest`)
 - GPU: AMD Instinct MI350X (`gfx950`)
 - Command: `python benchmarks/dflash2_kv_write.py --warmup 50 --iterations 200`
 - Matrix: 48 of 48 correctness-gated cells completed
+- Runs: four back-to-back processes on one GPU of a shared host; the third is recorded
 
 Each cell compares the fused DFlash2 kernel with the existing ATOM RMSNorm,
 AIter RoPE and `reshape_and_cache_flash` path before either implementation is
@@ -14,12 +15,20 @@ graph replay.
 
 ## Measured speedup
 
-- All cells: **1.95–15.58x**
-- Eager: **2.32–15.58x**
-- HIP graph replay: **1.95–13.91x**
-- MHA: **2.30–15.58x**
-- MLA: **1.95–12.63x**
-- One layer: **1.95–3.38x**
-- Five layers: **6.51–15.58x**
+- All cells: **2.18–22.59x**
+- Eager: **2.18–13.59x**
+- HIP graph replay: **2.52–22.59x**
+- MHA: **2.49–22.59x**
+- MLA: **2.18–13.16x**
+- One layer: **2.18–4.81x**
+- Five layers: **10.03–22.59x**
+
+The runs did not all agree. The third and fourth agreed within 6% on every
+cell. The first run's first HIP graph cell (MHA, BF16, dim 64, 8 rows, one
+layer) measured 0.95x, and its other cells were 0.64–1.20x of the third's
+speedup. The second run's eager cells were within 10% of the third's, but its
+graph cells reached only 0.26–0.38x of the third's speedup, down to 0.80x;
+the host was shared with other jobs during these runs. Read these ranges as
+one run on that host, not as a bound.
 
 Raw per-cell timings are in `dflash2_kv_write_gfx950.jsonl`.
