@@ -22,7 +22,7 @@ from atom.kv_transfer.disaggregation.types import (
 )
 from atom.kv_transfer.offload import config as offcfg
 from atom.kv_transfer.offload._block_gpu_connector import BlockGPUConnector
-from atom.kv_transfer.offload.dense import connector as dense_connector
+from atom.kv_transfer.offload._offload_common import ForwardFence
 from atom.kv_transfer.offload.dense.connector import (
     DenseOffloadConnector,
     DenseOffloadScheduler,
@@ -1207,7 +1207,7 @@ def test_cpu_pin_is_retained_until_retrieve_finishes(monkeypatch):
     worker = DenseOffloadConnector(_config("kv_consumer"))
     worker.chunk_size = 8
     worker._engine = SimpleNamespace(retrieve=retrieve, lookup_unpin=pins.discard)
-    monkeypatch.setattr(dense_connector, "try_record_fence", lambda *_: _FORWARD_DONE)
+    monkeypatch.setattr(ForwardFence, "record", lambda _self: _FORWARD_DONE)
     try:
         worker.start_load_kv(metadata)
         worker.close()

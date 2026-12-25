@@ -21,7 +21,7 @@ Design:
   while different requests can use the configured worker pool in parallel;
   completions are polled in ``get_finished``.
 * **Forward fence for loads** — the load thread waits for the forwards enqueued
-  before its dispatch (``record_load_fence``) before it writes PAGE or SLOT: the
+  before its dispatch (``forward_fence``) before it writes PAGE or SLOT: the
   previous owner of either may still have one running.
 * **Cross-process hit lookup** — scheduler (EngineCore process) queries worker hits
   via LMCache's ZMQ ``LookupClient``/``LookupServer`` (no homegrown mirror).
@@ -61,13 +61,12 @@ from atom.kv_transfer.offload._offload_common import (
     build_offload_engine,
     max_pending_saves,
     pp_aware_rank_and_world,
-    record_load_fence,
     salt_kwargs,
     tier_cache_salt,
     tier_lookup_kwargs,
     tokens_to_tensor,
     validated_kv_role,
-    wait_load_fence,
+    wait_forward_fence,
 )
 from atom.kv_transfer.offload.hybrid.dsv4.codec import (
     HEADER_BYTES,
@@ -619,6 +618,7 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
     def start_load_kv(self, metadata) -> None:
         if not isinstance(metadata, LMCacheOffloadMetadata):
             return
+        self.forward_fence.reset()
         load_requests = [
             req
             for req in metadata.requests
@@ -677,7 +677,6 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
             )
             reserved_loads.append((req, reservation))
 
-        load_fence = record_load_fence(self) if reserved_loads else None
         for req, reservation in reserved_loads:
             try:
                 self._load_executor.submit(
@@ -686,7 +685,7 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
                     self._do_load_req,
                     req,
                     reservation,
-                    load_fence,
+                    self.forward_fence.record(),
                 )
             except Exception:
                 logger.exception(
@@ -695,7 +694,6 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
                 )
                 self._finish_rejected_load(req, reservation)
 
-        save_ready_event = None
         for req in metadata.requests:
             if (
                 getattr(req, "save_spec", None) is not None
@@ -731,26 +729,12 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
                     producer_event is None
                     and getattr(req, "save_spec", None) is not None
                 ):
-                    if save_ready_event is None:
-                        # PAGE-only and SLOT-admission-failure saves still need
-                        # the forward producer fence before asynchronous store.
-                        try:
-                            candidate_event = torch.cuda.Event()
-                            candidate_event.record(torch.cuda.current_stream())
-                            save_ready_event = candidate_event
-                        except Exception:
-                            logger.exception(
-                                "LMCache offload: PAGE save fence creation failed "
-                                "req=%s",
-                                req.req_id,
-                            )
-                            self._finish_rejected_save(
-                                req,
-                                None,
-                                slot_snapshot,
-                            )
-                            continue
-                    producer_event = save_ready_event
+                    # PAGE-only and SLOT-admission-failure saves still need the
+                    # forward producer fence before asynchronous store.
+                    producer_event = self.forward_fence.record()
+                    if producer_event is None:
+                        self._finish_rejected_save(req, None, slot_snapshot)
+                        continue
                 try:
                     self._save_executor.submit(
                         self._run_save_req,
@@ -1402,7 +1386,7 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
                 loaded = False
             else:
                 # One wait covers both writes: the PAGE blocks and the SLOT.
-                wait_load_fence(producer_event)
+                wait_forward_fence(producer_event, "load")
                 loaded = self._load_page(req)
                 if loaded:
                     loaded = self._load_slot(req, slot_reservation)
