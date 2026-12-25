@@ -77,7 +77,10 @@ from atom.kv_transfer.offload._block_gpu_connector import (
     _DEFAULT_GPU_STAGING_BYTES,
     BlockGPUConnector,
 )
-from atom.kv_transfer.offload._offload_common import pp_aware_rank_and_world
+from atom.kv_transfer.offload._offload_common import (
+    pp_aware_rank_and_world,
+    wait_forward_fence,
+)
 from atom.kv_transfer.offload.dense.connector import DenseOffloadConnector
 from atom.kv_transfer.offload.kv_store.client import CallRefused, KVStoreClient
 from atom.kv_transfer.offload.kv_store.keys import DIGEST_BYTES, chunk_keys
@@ -202,11 +205,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
 
     @property
     def _fences_kv_loads(self) -> bool:
-        """Loads that unpack on the forward's stream are ordered by it.
-
-        Off it they are handed the step's fence, which the backend's
-        `_do_load_req` must then accept and wait for: this one does not.
-        """
+        """Loads that unpack on the forward's stream are ordered by it."""
         return not self.STAGES_ON_FORWARD_STREAM
 
     def __init__(self, config: Any) -> None:
@@ -947,7 +946,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         """Whether this load's terminal may skip this stage's poll."""
         return True
 
-    def _do_load_req(self, req: LMCacheReqMeta) -> None:
+    def _do_load_req(self, req: LMCacheReqMeta, *, producer_event=None) -> None:
         ls = req.load_spec
         assert ls is not None
         self._pin_in_place_stream()
@@ -982,6 +981,9 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             self._report_load_terminal(req, ok=False)
             return
 
+        if self._fences_kv_loads:
+            # On the host, ahead of the store read.
+            wait_forward_fence(producer_event, "load")
         pool, client, gpu_connector = self._registered()
         windows = _head_first_windows(
             first, end, pool.window("load", self.load_workers)

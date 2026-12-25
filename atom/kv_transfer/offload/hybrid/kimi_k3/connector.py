@@ -27,8 +27,6 @@ from atom.kv_transfer.offload._offload_common import (
     max_pending_saves,
     offload_save_abandon_timeout_s,
     pp_aware_rank_and_world,
-    record_load_fence,
-    record_save_fence,
 )
 from atom.kv_transfer.offload.dense.connector import (
     DenseOffloadConnector,
@@ -299,15 +297,12 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
         return codec
 
     # -- per-step ----------------------------------------------------------
-    def start_load_kv(self, metadata) -> None:
-        if not isinstance(metadata, LMCacheOffloadMetadata):
-            super().start_load_kv(metadata)
-            return
+    def _start_legs(self, metadata) -> None:
         # The arm + three state helpers run before super() so the KV leg is
         # submitted against a park that already exists. None of them may skip
         # super(): _JointPark's correctness -- and the refutation of the
         # "park leaks on abort" candidate -- both rest on "the KV leg always
-        # reports", which holds only while super().start_load_kv() cannot be
+        # reports", which holds only while super()._start_legs() cannot be
         # skipped. `ThreadPoolExecutor.submit` raises RuntimeError if the
         # executor was shut down by a racing close() or the OS refuses a thread,
         # and ModelRunner.process_kvconnector_output has no handler -- so each
@@ -326,7 +321,7 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
             self._start_state_loads(metadata)
             self._start_state_stores(metadata)
         finally:
-            super().start_load_kv(metadata)
+            super()._start_legs(metadata)
 
     def _touch_states(self, metadata) -> None:
         """Refresh the voted state images and record whether each is still
@@ -427,12 +422,10 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
     def _start_state_loads(self, metadata) -> None:
         """Hand this step's state loads to the tier's executor.
 
-        The load thread waits on one event recorded here before it writes: the
+        The load thread waits on the step's `forward_fence` before it writes: the
         request that now owns the slot is parked, but the slot's previous owner
         may still have a forward running that writes it. `unpack` synchronizes
         its own stream before it returns, which covers the new owner's reads.
-        The event is not the KV leg's: that leg records its own in `super()`,
-        which has to run whatever becomes of the state legs.
         """
         loads = getattr(metadata, "state_loads", None)
         if not loads:
@@ -459,7 +452,7 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
             self._fail_state_loads(loads)
             return
         deadline = self._state_transfer_deadline(metadata)
-        forward_fence = record_load_fence(self)
+        producer_event = self.forward_fence.record()
         for req_id, h, group in loads:
             # Isolate each submit (finding #4): a shut-down executor or an OS
             # thread refusal fails only this load -- settle its state leg False
@@ -468,7 +461,7 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
             # legs super() still owes.
             try:
                 self._state_tier.submit_load(
-                    req_id, int(h), int(group), forward_fence, deadline=deadline
+                    req_id, int(h), int(group), producer_event, deadline=deadline
                 )
             except Exception:
                 logger.exception(
@@ -484,7 +477,7 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
         of the KV pool and pinned by the engine, so the packer gathers straight
         from where they sit. A checkpoint is READY once the batch carrying its
         slot->PAGE copy was issued, not once the copy ran, so every store waits
-        on one event recorded on the current stream here, behind that copy.
+        on the step's `forward_fence`, which is behind that copy too.
 
         A store with no tier is reported failed rather than dropped -- the
         engine holds those units pinned against a report, and silence would
@@ -502,14 +495,8 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
             for op, _units in stores:
                 self._store_failed_no_tier.add(op)
             return
-        try:
-            ready_event = record_save_fence()
-        except Exception:
-            logger.exception(
-                "kimi_k3 offload: state store fence creation failed; failing "
-                "%d store(s).",
-                len(stores),
-            )
+        producer_event = self.forward_fence.record()
+        if producer_event is None:
             for op, _units in stores:
                 self._store_failed_no_tier.add(op)
             return
@@ -523,7 +510,7 @@ class KimiK3OffloadConnector(DenseOffloadConnector):
                 self._state_tier.submit_store(
                     op,
                     tuple(int(u) for u in unit_ids),
-                    ready_event,
+                    producer_event,
                     deadline=deadline,
                 )
             except Exception:
