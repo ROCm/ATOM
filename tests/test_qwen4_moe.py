@@ -231,3 +231,22 @@ def test_the_mfma_route_is_bound_for_the_target_geometry_on_gfx950(monkeypatch):
     hc.post_load()
     assert hc._mfma.hc_norm.weight is copy
     assert torch.equal(copy, torch.full_like(copy, 2))
+
+
+@pytest.mark.parametrize(
+    "switch,arch", [("1", "gfx942"), ("1", "gfx1250"), ("0", "gfx950")]
+)
+def test_the_gluon_up_mix_is_off_unless_switched_on_gfx950(monkeypatch, switch, arch):
+    """`_up_gluon` gives no Gluon up + gated mean off gfx950 or with
+    ATOM_QWEN4_EXP_HC_UP_GLUON=0, so `_mix_fused` keeps `tgemm.mm` +
+    `hc_gated_mean` there (the gfx950 dispatch is
+    tests/gpu/test_qwen4_exp_hc_up_gluon.py)."""
+    with atom_without_aiter() as load:
+        module = load("atom.model_ops.qwen4_exp.hyperconnection")
+    monkeypatch.setattr(module, "get_gfx_runtime", lambda: arch)
+    monkeypatch.setenv("ATOM_QWEN4_EXP_HC_UP_GLUON", switch)
+    module._up_gluon.cache_clear()
+    try:
+        assert module._up_gluon() is None
+    finally:
+        module._up_gluon.cache_clear()

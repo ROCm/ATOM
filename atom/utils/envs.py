@@ -1430,7 +1430,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # so the replicated HC norm/GEMM work is split TP ways. The target model
     # additionally never shards forwards of at most HC_QUANT_ROWS_MAX (1024)
     # tokens, so they keep the fused HC FP8 quant (except the graph-captured
-    # mixes ATOM_QWEN4_EXP_HC_MFMA covers); the MTP drafter (no fused quant)
+    # mixes ATOM_QWEN4_EXP_HC_MFMA covers and, on gfx950, the mixes of 160+
+    # tokens ATOM_QWEN4_EXP_HC_UP_GLUON covers); the MTP drafter (no fused quant)
     # follows this value alone. 0 disables.
     "ATOM_QWEN4_EXP_SP_MIN_TOKENS": lambda: _nonnegative_int_env(
         "ATOM_QWEN4_EXP_SP_MIN_TOKENS", 1024
@@ -1447,6 +1448,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # SGLang / RTP-LLM plugins' graphs (no `in_hipgraph`) keep the five. 0
     # keeps the five-launch path everywhere.
     "ATOM_QWEN4_EXP_HC_MFMA": lambda: _flag_env("ATOM_QWEN4_EXP_HC_MFMA", "1"),
+    # Qwen3.8-Flash-Next on gfx950: hyper-connection mixes of at least
+    # HC_UP_GLUON_ROWS_MIN (160) tokens run the up GEMM and the gated mean as
+    # one Gluon launch (`hc_gluon_gfx950`), with no fused FP8 activation. 0
+    # keeps the GEMM + gated-mean launches.
+    "ATOM_QWEN4_EXP_HC_UP_GLUON": lambda: _flag_env("ATOM_QWEN4_EXP_HC_UP_GLUON", "1"),
     # Use gluon pa decode for some models
     "ATOM_USE_GLUON_PA_DECODE": lambda: (
         os.getenv("ATOM_USE_GLUON_PA_DECODE", "0") == "1"
