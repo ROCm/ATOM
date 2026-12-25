@@ -770,19 +770,21 @@ async fn decode_rank_servers_each_take_their_own_pairs() {
 }
 
 /// `dispatch_vllm_mooncake` for one pair, under a pair policy with the KV
-/// wait limit given.
+/// wait limit given, pulling after prefill when `pull`.
 async fn dispatch_with_kv_wait(
     prefill: &Arc<dyn Worker>,
     decode: &Arc<dyn Worker>,
     stream: bool,
     kv_wait: Duration,
+    pull: bool,
 ) -> Result<TokenHandle, EngineError> {
     let policy = PushPairPolicy {
         kv_wait: Some(kv_wait),
         abort_released_prefill: false,
     };
     let adapter = VllmAdapter::new(grpc_prefill_info(std::slice::from_ref(prefill)).await)
-        .with_pair_policy(policy);
+        .with_pair_policy(policy)
+        .with_pull_after_prefill(pull);
     static TOKENIZER: std::sync::LazyLock<MockTokenizer> =
         std::sync::LazyLock::new(MockTokenizer::new);
     let ctx = DispatchContext {
@@ -795,28 +797,37 @@ async fn dispatch_with_kv_wait(
 }
 
 /// A streamed decode that has not answered within the KV wait limit after
-/// its prefill finished is aborted, and the request fails.
+/// its prefill finished is aborted, and the request fails, pushed or pulled
+/// after prefill (decode sent only once prefill finished).
 #[tokio::test]
 async fn kv_wait_limit_aborts_a_streamed_decode_that_never_answers() {
-    let p = spawn_mock(Behavior::Prefill {
-        delay_ms: 0,
-        finish_reason: "length",
-    })
-    .await;
-    let d = spawn_mock(Behavior::Hang).await;
-    let bport = spawn_bootstrap(&[(0, "eng-p")]).await;
-    let (pw, dw) = (prefill_worker(&p, bport), decode_worker(&d));
+    for pull in [false, true] {
+        let p = spawn_mock(Behavior::Prefill {
+            delay_ms: 0,
+            finish_reason: "length",
+        })
+        .await;
+        let d = spawn_mock(Behavior::Hang).await;
+        let bport = spawn_bootstrap(&[(0, "eng-p")]).await;
+        let (pw, dw) = (prefill_worker(&p, bport), decode_worker(&d));
 
-    let dispatched = dispatch_with_kv_wait(&pw, &dw, true, Duration::from_millis(100));
-    match tokio::time::timeout(Duration::from_secs(5), dispatched)
-        .await
-        .expect("the KV wait limit never fired")
-    {
-        Err(EngineError::DecodeError(m)) => assert!(m.contains("did not answer within"), "{m}"),
-        Err(other) => panic!("expected the KV wait error, got {other:?}"),
-        Ok(_) => panic!("decode never answers"),
+        let dispatched = dispatch_with_kv_wait(&pw, &dw, true, Duration::from_millis(100), pull);
+        match tokio::time::timeout(Duration::from_secs(5), dispatched)
+            .await
+            .unwrap_or_else(|_| panic!("the KV wait limit never fired, pull={pull}"))
+        {
+            Err(EngineError::DecodeError(m)) => {
+                assert!(m.contains("did not answer within"), "{m}")
+            }
+            Err(other) => panic!("expected the KV wait error, got {other:?}"),
+            Ok(_) => panic!("decode never answers"),
+        }
+        assert!(
+            d.aborted("req-1").await,
+            "decode must be aborted, pull={pull}"
+        );
+        assert_eq!(d.request_count(), 1, "pull={pull}");
     }
-    assert!(d.aborted("req-1").await, "decode must be aborted");
 }
 
 /// A non-streamed decode answers only with its whole reply, so a reply
@@ -837,7 +848,7 @@ async fn kv_wait_limit_does_not_cut_a_long_non_streamed_decode() {
     let bport = spawn_bootstrap(&[(0, "eng-p")]).await;
     let (pw, dw) = (prefill_worker(&p, bport), decode_worker(&d));
 
-    let handle = dispatch_with_kv_wait(&pw, &dw, false, Duration::from_millis(100))
+    let handle = dispatch_with_kv_wait(&pw, &dw, false, Duration::from_millis(100), false)
         .await
         .expect("a long non-streamed decode must not be cut by the KV wait limit");
     let items = collect(handle).await;

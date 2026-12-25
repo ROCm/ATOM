@@ -1585,7 +1585,7 @@ impl PDRouter {
                 status
             );
             return self
-                .handle_decode_error_response(res, &context, decode_guard, decode)
+                .handle_decode_error_response(res, &context, decode_guard, decode, kv_wait)
                 .await;
         }
 
@@ -2379,7 +2379,7 @@ impl PDRouter {
                 status
             );
             return self
-                .handle_decode_error_response(res, &context, decode_guard, decode)
+                .handle_decode_error_response(res, &context, decode_guard, decode, kv_wait)
                 .await;
         }
 
@@ -2424,13 +2424,44 @@ impl PDRouter {
         context: &PDRequestContext<'_>,
         decode_guard: WorkerLoadGuard,
         decode: Arc<dyn Worker>,
+        kv_wait: Option<(futures_util::future::BoxFuture<'static, ()>, Duration)>,
     ) -> Response {
         let status = res.status();
+        let response_headers = header_utils::preserve_response_headers(res.headers());
+        // A streamed decode's KV wait deadline also bounds an error body's
+        // first bytes: D answering error headers and then stalling must not
+        // hold its guard past the limit.
+        let body = match kv_wait {
+            None => res.bytes().await,
+            Some((deadline, limit)) => {
+                let mut chunks = Box::pin(res.bytes_stream());
+                let mut next = tokio::select! {
+                    biased;
+                    first = chunks.next() => first,
+                    () = deadline => {
+                        let message = kv_wait_timed_out(decode.url(), limit);
+                        return error::create_error(
+                            StatusCode::GATEWAY_TIMEOUT,
+                            "decode_kv_wait_timeout",
+                            message,
+                        );
+                    }
+                };
+                let mut body = Vec::new();
+                loop {
+                    match next {
+                        None => break Ok(bytes::Bytes::from(body)),
+                        Some(Err(e)) => break Err(e),
+                        Some(Ok(chunk)) => body.extend_from_slice(&chunk),
+                    }
+                    next = chunks.next().await;
+                }
+            }
+        };
 
         if context.is_stream {
             // Handle streaming error response
-            let response_headers = header_utils::preserve_response_headers(res.headers());
-            let error_payload = match res.bytes().await {
+            let error_payload = match body {
                 Ok(error_body) => {
                     if let Ok(error_json) = serde_json::from_slice::<Value>(&error_body) {
                         json!({ "message": error_json, "status": status.as_u16() })
@@ -2458,7 +2489,7 @@ impl PDRouter {
             )
         } else {
             // Handle non-streaming error response
-            match res.bytes().await {
+            match body {
                 Ok(error_body) => {
                     // Try to parse error message from body, fallback to status-based error
                     let error_message = if let Ok(error_json) =
@@ -2598,7 +2629,7 @@ impl PDRouter {
             }
             Err(DispatchError::Decode(res, decode_guard)) => {
                 return self
-                    .handle_decode_error_response(res, &context, decode_guard, decode)
+                    .handle_decode_error_response(res, &context, decode_guard, decode, None)
                     .await;
             }
         };
