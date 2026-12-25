@@ -85,7 +85,7 @@ from atom.model_ops.indexer.schedule import skips_index_topk
 from atom.model_ops.layernorm import RMSNorm
 from atom.model_ops.linear import use_triton_gemm
 from atom.model_ops.mla_fused.q_out_writer import select_decode_q_writer
-from atom.model_ops.sparse_mla_work_plan import patch_work_kv_ranges
+from atom.model_ops.sparse_mla_work_plan import patch_work_kv_ranges, take_written
 from atom.model_ops.triton_fused_mla_ctx_kv import fused_mla_ctx_norm_rope_cache
 from atom.model_ops.triton_fused_qkv_quant import (
     fused_kv_per_tensor_quant,
@@ -3151,9 +3151,11 @@ class MLAAttention(nn.Module):
             if rows <= q.shape[0]:
                 groups = 1 if split is None else split.groups
                 # Shared layers read the preceding owner's indptr; patch anyway.
-                patch_work_kv_ranges(
-                    buffers[2], buffers[1], kvptr, rows * groups, groups
-                )
+                # A layer whose indexer wrote the ranges (`take_written`) skips it.
+                if not take_written(attn_metadata):
+                    patch_work_kv_ranges(
+                        buffers[2], buffers[1], kvptr, rows * groups, groups
+                    )
                 return buffers, plan
             # An unpadded drafter holds fewer rows than the template: rebuild
             # into the step's fallback set and keep the template for later layers.
