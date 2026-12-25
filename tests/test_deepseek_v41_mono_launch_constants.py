@@ -146,6 +146,7 @@ def test_the_target_and_the_draft_fix_the_engines_pool(mods, monkeypatch, name):
         enable_expert_parallel=ranks.get("ep_on", False), kv_cache_dtype="fp8",
         max_model_len=1 << 20, kv_cache_block_size=128,
         speculative_config=SimpleNamespace(num_speculative_tokens=spec),
+        dspark=SimpleNamespace(confidence_schedule=False),
     )  # fmt: skip
     deploy = mods.runner.engine_deploy(engine, ranks.get("mega", False))
     pool = mods.bp.deploy_pool(mods.config, deploy)

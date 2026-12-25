@@ -32,7 +32,11 @@ and id, ``l`` there, its shard's max ``l`` and ``sum exp((l - max) / T)``),
 from which every rank alike takes the winner, the row's max ``M``, ``log Z``
 and ``q(x) = exp((l_x - M) / T - log Z)``. No rank ever holds a q row: the
 verify reads this rank's shard of ``l`` back (`RaceStore.logits`, by race
-row) with ``(M, log Z)``, and forms ``q`` by the same expression.
+row) with ``(M, log Z)``, and forms ``q`` by the same expression. The fused
+V4.1 draft head (``deepseek_v41/mono/kernels/draft_head``, ``race``) races
+the same way on tasks that are these tiles (``BLOCK_V`` ids of the shard
+each): from the same logits and seed it draws the same ids bit for bit
+(`race_check_block` checks it, ``ATOM_SPEC_LOSSLESS_RACE_CHECK``).
 
 Per position one launch (`_race_step`): the previous position's winner from
 the ranks' records, the Markov GEMV, ``l`` stored, each tile's race best and
@@ -256,7 +260,8 @@ def _race_noise(seed, offsets):
     """-log2(E) of each id's noise at its int64 counter ``offsets``: E =
     `_exp_var` of ``tl.randint(seed, offsets)``, the first word of
     Philox4x32-10 at the counter's (low, high) words under the sign-extended
-    int32 ``seed``. ``E ln 2`` is Exp(1), so
+    int32 ``seed`` -- the fused draft head's (``draft_head.race_noise``), bit
+    for bit. ``E ln 2`` is Exp(1), so
     ``-log E`` is a standard Gumbel up to the constant ``log ln 2``, which no
     race key's order sees."""
     return -tl.log2(_exp_var(tl.randint(seed, offsets)))

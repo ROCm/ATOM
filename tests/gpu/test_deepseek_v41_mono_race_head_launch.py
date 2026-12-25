@@ -3,7 +3,8 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """The fused race draft head (``draft_head``'s ``DraftHeadBuild.race``)
 launched on two real TP ranks, held to race_sample's race of the logits it
-stored (``race_sample.race_check_block``): the ids bit for bit, the row max
+stored (``race_sample.race_check_block``, what the served
+``MonoDraftModel._check_race`` compares): the ids bit for bit, the row max
 ``M`` exactly, ``log Z`` and q(x) within float rounding, every rank alike.
 The stored logits are held to the host's ``bf16(x . W) + W1[x_{j-1}] . W2``,
 the q rows and ``(M, log Z)`` to the rows the requests own exactly.
