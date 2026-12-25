@@ -112,8 +112,8 @@ def _make_block_stored(
     )
 
 
-def _make_block_removed(hashes: list[int]) -> BlockRemoved:
-    return BlockRemoved(block_hashes=hashes, medium=MEDIUM_GPU)
+def _make_block_removed(hashes: list[int], medium: str = MEDIUM_GPU) -> BlockRemoved:
+    return BlockRemoved(block_hashes=hashes, medium=medium)
 
 
 def _make_all_cleared() -> AllBlocksCleared:
@@ -1717,7 +1717,8 @@ class BlockManager:
         )
 
     def _fetch_shared_prefix(self, seq: Sequence) -> None:
-        """Have the pool bring in what other pools hold of `seq`'s prompt.
+        """Have the pool bring in `seq`'s prompt from the group's pools or the
+        store under them.
 
         Once per sequence and cache seed, before its first walk: the blocks
         arrive free and indexed, so the walk that follows hits them like any
@@ -1747,8 +1748,23 @@ class BlockManager:
             started = self.kv.fetch_async(seq.id, chain[local:], tokens_of)
             if started and self._events_enabled:
                 self._shared_fetches[seq.id] = (seq, local, chain)
+            self._record_pool_removals(seq.cache_seed)
             return
         self.kv.fetch(chain[local:], tokens_of)
+
+    def _record_pool_removals(self, cache_seed: int) -> None:
+        """Publish what the pool found gone from a tier it does not evict
+        itself (`KVBlockPool.take_removals`): one BlockRemoved for each, on
+        the medium the pool names. Such a tier tells nobody what it drops, so
+        a consumer that counted a block there learns here that it is gone.
+        The pool's record is taken either way; nothing is published with
+        events off, or for a media-seeded chain: no consumer can name its
+        blocks from tokens."""
+        removals = self.kv.take_removals()
+        if self._event_log is None or cache_seed != -1:
+            return
+        for medium, hashes in removals:
+            self._event_log.append(_make_block_removed(hashes, medium))
 
     def poll_shared_fetches(self) -> None:
         """Index what finished background copies brought in, and report those
@@ -1763,9 +1779,10 @@ class BlockManager:
     def _record_fetched(
         self, seq: Sequence, first: int, chain: list[int], indexed
     ) -> None:
-        """One BlockStored for each run of blocks a copy from other pools
-        indexed in a row, as `hash_blocks` reports a forward's: `indexed` are
-        their positions past block `first` of `seq`'s `chain`, in order."""
+        """One BlockStored for each run of blocks a copy from the group's
+        pools or the store under them indexed in a row, as `hash_blocks`
+        reports a forward's: `indexed` are their positions past block `first`
+        of `seq`'s `chain`, in order."""
         hbs = self.hash_block_size
         run: list[int] = []
         for i in (*indexed, None):
@@ -1785,7 +1802,8 @@ class BlockManager:
                 run.append(i)
 
     def shared_prefix_pending(self, seq: Sequence) -> bool:
-        """Whether `seq` should wait for its prefix to arrive from other pools.
+        """Whether `seq` should wait for its prefix to arrive from the group's
+        pools or the store under them.
 
         Starts the copy on the first ask (`_fetch_shared_prefix`, which a
         walk would otherwise start), so the scheduler can ask before probing.
@@ -4566,9 +4584,9 @@ class BlockManager:
         producer (Mooncake/MoriIO decode side). Called by the KVConnector
         worker once the transfer completes so external KV-cache consumers
         (LMCache, etc.) can track them, and for each run of blocks a copy from
-        the pools of this rank's share group indexed (`_record_fetched`). The
-        KV now sits in this engine's HBM, so the medium is GPU like any block
-        computed here.
+        the pools of this rank's share group or the store under them indexed
+        (`_record_fetched`). The KV now sits in this engine's HBM, so the
+        medium is GPU like any block computed here.
 
         `token_offset` is the sequence position of the first remote block;
         `cache_seed` is the seq's (see `_make_block_stored`)."""
