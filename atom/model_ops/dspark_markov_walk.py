@@ -3,10 +3,12 @@
 # Copyright (c) 2026 ATOM Project Contributors
 
 """The greedy DSpark Markov block under TP in one persistent launch (the K3.1
-draft's: TP up to 8, Markov rank up to 512, up to ``MAX_ROWS`` requests). The
-kernel only; a caller (plugin_poc ``k3-markov-shard-provider``, option
-``draft_markov_walk``) owns the workspace (`SymmetricPeerBuffer` words, every
-rank's address) and the checks.
+draft's: TP up to 8, Markov rank up to 512, up to ``MAX_ROWS`` requests): the
+kernel and `markov_walk`, its launcher, which refuses a launch past the
+kernel's limits. Nothing in ATOM calls it; plugin_poc's
+``k3-markov-shard-provider`` (option ``draft_markov_walk``) owns the workspace
+(a `SymmetricPeerBuffer` of `workspace_words` words a rank, every rank's
+address) and decides, alike on every rank, which blocks the walk serves.
 
 ATOM samples the block one position at a time (`dspark_markov_argmax`, stage 1
 over V tiles and stage 2; over a vocab shard `dspark_markov_argmax_tp` adds the
@@ -29,42 +31,50 @@ tiles it, and a position is
 The same ids as the per-position ops, bit for bit: the same tile GEMV (same
 tiles, MFMA shape and K order), the same reductions on the same values.
 
-Protocol. A word is ``(fp32 bits << 32) | (tag << 18) | id`` (ids < 2**18 - 1;
-the tile sentinel is ``0x3FFFF``) written by one 64-bit atomic, so a reader
-sees all of it or none. ``tag`` is the walk step (``epoch + k + 1``, the
-epoch kept in this rank's workspace, ``T`` more each launch on every rank)
-mod 2**14. Slots are double-buffered by the step's parity: no program can
-write step ``t + 2`` before every program of every rank read step ``t`` (that
-write follows its own step ``t + 1`` wait, which needs every program's step
-``t + 1`` word, each sent after that program's step ``t`` reads), so a slot
-holds step ``t`` or ``t - 2`` and an equal tag is exact. That needs every
-slot written every step, so a tile sends all ``MAXR`` rows whatever ``B``
-is: a row left unwritten while ``B`` was small would keep an old tag that
-can equal a later step's (mod 2**14) and pass a wait. The writes are the
-tiles' sends. All ranks launch it at the same point of the block (the call is
-TP-uniform), as they do the all-gathers it replaces. Every program must be
-resident at once: the caller keeps the grid within the CU count.
+Protocol. A word is ``(fp32 bits << 32) | (tag << _ID_BITS) | id`` (ids
+below ``_ID_MASK``, the code of a tile no id hit) written by one 64-bit
+atomic, so a reader sees all of it or none. ``tag`` is the walk step
+(``epoch + k + 1``, the epoch kept in this rank's workspace, ``T`` more each
+launch on every rank) mod 2**14. Slots are double-buffered by the step's
+parity: no program can write step ``t + 2`` before every program of every rank
+read step ``t`` (that write follows its own step ``t + 1`` wait, which needs
+every program's step ``t + 1`` word, each sent after that program's step ``t``
+reads), so a slot holds step ``t`` or ``t - 2`` and an equal tag is exact.
+That needs every slot written every step, so a tile sends all ``MAXR`` rows
+whatever ``B`` is: a row left unwritten while ``B`` was small would keep an
+old tag that can equal a later step's (mod 2**14) and pass a wait. The writes
+are the tiles' sends. All ranks launch it at the same point of the block (the
+call is TP-uniform), as they do the all-gathers it replaces. Every program
+waits for every other, so all must be resident at once: `markov_walk` refuses
+a grid of more V tiles than the GPU has CUs (`walk_refusal`).
 
-Waits poll this rank's own uncached memory, one of two ways the caller picks:
-
-- relaxed system-scope atomics (the default): Triton 3.8 dropped `volatile`
-  from a spin loop's loads and a walk hung;
-- ``POLL_LOADS``: volatile ``.cv`` loads. On MI355X (image rocm/atom-dev
-  nightly_202612141535), at TP8 and one request, a block took 57 us with
-  them and 3.35 ms with the atomics; plugin_poc's Kimi-K3.1 C1 recipe sets
-  them (``draft_markov_walk_poll_loads``).
+Waits poll this rank's own workspace with volatile ``.cv`` loads through raw
+addresses (off a pointer argument Triton 3.8 made them buffer loads without
+``volatile`` and a walk hung). Relaxed system-scope atomic polls also work, but
+on MI355X (rocm/atom-dev nightly_202612221444) at TP8 and one request a block
+took 3.4 ms with them against 54 us with the loads, slower than the
+per-position ops (96 us), so the kernel has none.
 """
 
+from __future__ import annotations
+
+import torch
 import triton
 import triton.language as tl
 
-from atom.model_ops.dspark_markov_stage1 import markov_logits_tile_of
+from atom.model_ops.dspark_markov_stage1 import (
+    BLOCK_K,
+    BLOCK_V,
+    markov_launch_geometry,
+    markov_logits_tile_of,
+)
 from atom.model_ops.tile_argmax import argmax_lowest_id
+from atom.mono.runtime.deployment import cu_mask_variables
 
-_ID_BITS = 18
-_ID_MASK = (1 << _ID_BITS) - 1  # also the tile sentinel's code
-_TAG_MASK = (1 << 14) - 1
-_SENTINEL = 2147483647
+_ID_BITS = tl.constexpr(18)  # a word's id field
+_ID_MASK = tl.constexpr((1 << _ID_BITS.value) - 1)  # a tile no id hit; ids below
+_TAG_MASK = tl.constexpr((1 << 14) - 1)
+_SENTINEL = tl.constexpr(2147483647)  # `argmax_lowest_id`'s no-hit id
 # rows of one launch: every program holds the whole [rows, ranks, tiles] mailbox
 MAX_ROWS = 4
 _HEAD_WORDS = 64  # word 0: the epoch
@@ -72,7 +82,7 @@ _HEAD_WORDS = 64  # word 0: the epoch
 
 @triton.jit
 def _pack(val, idx, tag):
-    lo = (tag << 18) | idx.to(tl.int64)
+    lo = (tag << _ID_BITS) | idx.to(tl.int64)
     return (val.to(tl.int32, bitcast=True).to(tl.int64) << 32) | lo
 
 
@@ -142,7 +152,6 @@ def _markov_walk_kernel(
     RANK_P2: tl.constexpr,
     W2_RESIDENT: tl.constexpr,
     TRACE: tl.constexpr,
-    POLL_LOADS: tl.constexpr = False,  # poll with volatile .cv loads
 ):
     tile = tl.program_id(0)
     offs_row = tl.arange(0, BLOCK_ROW)
@@ -189,7 +198,7 @@ def _markov_walk_kernel(
     for k in range(num_draft):
         step = epoch + k + 1
         par = step & 1
-        tag = step & 16383
+        tag = step & _TAG_MASK
         if TRACE:
             _stamp_first(trace_ptr + k * 4, tile)
         # 1. the tile: stage 1
@@ -237,9 +246,9 @@ def _markov_walk_kernel(
                 False,
             )
         tile_max, tile_idx = argmax_lowest_id(
-            vals, offs_v[None, :], v_mask[None, :], 2147483647
+            vals, offs_v[None, :], v_mask[None, :], _SENTINEL
         )
-        code = tl.where(tile_idx != 2147483647, tile_idx + vocab_offset, 262143)
+        code = tl.where(tile_idx != _SENTINEL, tile_idx + vocab_offset, _ID_MASK)
         # 2. the tile's word to its slot on every rank (one scalar address a
         # rank: a vector of peer bases is the compiler's to get wrong)
         word = _pack(tile_max, code, tag)
@@ -259,11 +268,10 @@ def _markov_walk_kernel(
             )
         if TRACE:
             tl.store(trace_ptr + num_draft * 4 + k * num_tiles + tile, _now(tile))
-        # 3. every rank's every tile (polls are atomics: a compiler may not
-        # hoist or cache them), each rank's stage 2, `_argmax_gather_kernel`'s
-        # pick over the ranks
-        # Unmasked, the lanes past the mailbox re-reading a live slot: a masked
-        # atomic is a divergent branch, and with the cross-warp sum below the
+        # 3. every rank's every tile, each rank's stage 2,
+        # `_argmax_gather_kernel`'s pick over the ranks. The polls are
+        # unmasked, the lanes past the mailbox re-reading a live slot: a masked
+        # poll is a divergent branch, and with the cross-warp sum below the
         # loop became irreducible and a wave never met its barrier.
         slots = (
             ws_ptr
@@ -271,25 +279,21 @@ def _markov_walk_kernel(
             + ((par * NR + m_rank_c) * BLOCK_TILE + m_tile_c) * MAXR
             + m_row_c
         )
-        if POLL_LOADS:
+        words = tl.load(slots, volatile=True, cache_modifier=".cv")
+        while (
+            tl.sum((live & (((words >> _ID_BITS) & _TAG_MASK) != tag)).to(tl.int32)) > 0
+        ):
             words = tl.load(slots, volatile=True, cache_modifier=".cv")
-            while tl.sum((live & (((words >> 18) & 16383) != tag)).to(tl.int32)) > 0:
-                words = tl.load(slots, volatile=True, cache_modifier=".cv")
-        else:
-            none = tl.zeros([ROWS, NR_P2, BLOCK_TILE], dtype=tl.int64)
-            words = tl.atomic_add(slots, none, sem="relaxed", scope="sys")
-            while tl.sum((live & (((words >> 18) & 16383) != tag)).to(tl.int32)) > 0:
-                words = tl.atomic_add(slots, none, sem="relaxed", scope="sys")
         if TRACE:
             _stamp_first(trace_ptr + k * 4 + 1, tile)
         # stage 2 a rank: (max, lowest id) over its tiles, an all-miss row 0
         t_vals = tl.where(t_mask, _val(words), float("-inf"))
-        t_ids = (words & 262143).to(tl.int32)
-        t_ids = tl.where(t_mask & (t_ids != 262143), t_ids, 2147483647)
+        t_ids = (words & _ID_MASK).to(tl.int32)
+        t_ids = tl.where(t_mask & (t_ids != _ID_MASK), t_ids, _SENTINEL)
         best = tl.max(t_vals, axis=2)
         hit = (t_vals == best[:, :, None]) & t_mask
-        winner = tl.min(tl.where(hit, t_ids, 2147483647), axis=2)
-        winner = tl.where(winner == 2147483647, 0, winner)
+        winner = tl.min(tl.where(hit, t_ids, _SENTINEL), axis=2)
+        winner = tl.where(winner == _SENTINEL, 0, winner)
         per_rank = (best.to(tl.int32, bitcast=True).to(tl.int64) << 32) | winner.to(
             tl.int64
         )
@@ -320,3 +324,156 @@ def _markov_walk_kernel(
         # every program read the epoch before its first word, which this
         # program waited for
         tl.atomic_xchg(ws_ptr, epoch + num_draft, sem="relaxed", scope="sys")
+
+
+def workspace_words(tp_size: int, num_tiles: int) -> int:
+    """The int64 words of one rank's workspace for a shard of ``num_tiles`` V
+    tiles: `_HEAD_WORDS` (word 0 the epoch), then the mailbox
+    [parity][rank][tile, padded to a power of 2][`MAX_ROWS`]. Uncached or
+    fine-grained memory every rank can write, zeroed once before the first
+    launch."""
+    return _HEAD_WORDS + 2 * tp_size * triton.next_power_of_2(num_tiles) * MAX_ROWS
+
+
+def walk_refusal(
+    num_rows: int, vocab_end: int, num_tiles: int, num_cus: int
+) -> str | None:
+    """Why the kernel cannot walk a block of ``num_rows`` requests over a shard
+    whose ids end at ``vocab_end`` in ``num_tiles`` programs on a GPU of
+    ``num_cus`` CUs, or None. Past these limits a walk gives wrong ids (a row
+    or an id its word cannot hold) or never ends (a program that waits for one
+    not yet resident)."""
+    if not 1 <= num_rows <= MAX_ROWS:
+        return f"{num_rows} rows: the mailbox holds 1 to {MAX_ROWS}"
+    if vocab_end > _ID_MASK.value:
+        return (
+            f"ids up to {vocab_end - 1}: a word holds {_ID_BITS.value}-bit ids "
+            f"below {_ID_MASK.value}"
+        )
+    if num_tiles > num_cus:
+        return (
+            f"{num_tiles} programs on {num_cus} usable CUs: every program waits "
+            "for every other, so all must be resident at once, one a CU"
+        )
+    return None
+
+
+def _launch(
+    base_logits,
+    anchor_ids,
+    out_ids,
+    markov_w1,
+    markov_w2,
+    vocab_start: int,
+    addresses,
+    tp_rank: int,
+    w2_resident: bool,
+    trace,
+):
+    """`markov_walk`'s grid, arguments and keyword arguments (the compile-only
+    test builds them too)."""
+    num_rows, num_draft, vocab_size = base_logits.shape
+    tp_size = addresses.numel()
+    if not (
+        anchor_ids.shape == (num_rows,)
+        and out_ids.shape == (num_rows, num_draft + 1)
+        and base_logits.stride(2) == 1
+        and out_ids.stride(1) == 1
+        and 0 <= tp_rank < tp_size
+    ):
+        raise ValueError(
+            f"DSpark Markov walk: base {tuple(base_logits.shape)}, anchors "
+            f"{tuple(anchor_ids.shape)}, out {tuple(out_ids.shape)} (vocab and "
+            f"positions contiguous), rank {tp_rank} of {tp_size}"
+        )
+    num_tiles = triton.cdiv(vocab_size, BLOCK_V)
+    geometry = markov_launch_geometry(num_rows, vocab_size)
+    args = (
+        base_logits,
+        anchor_ids,
+        out_ids,
+        markov_w1,
+        markov_w2,
+        addresses,
+        addresses if trace is None else trace,
+        tp_rank,
+        num_rows,
+        num_draft,
+        vocab_size,
+        markov_w2.shape[1],
+        num_tiles,
+        base_logits.stride(0),
+        base_logits.stride(1),
+        anchor_ids.stride(0),
+        out_ids.stride(0),
+        markov_w1.stride(0),
+        markov_w2.stride(0),
+        vocab_start,
+    )
+    kwargs = {
+        "MBOX": _HEAD_WORDS,
+        "NR": tp_size,
+        "NR_P2": triton.next_power_of_2(tp_size),
+        "MAXR": MAX_ROWS,
+        "ROWS": triton.next_power_of_2(num_rows),
+        "BLOCK_ROW": geometry.block_row,
+        "BLOCK_V": BLOCK_V,
+        "BLOCK_K": BLOCK_K,
+        "BLOCK_TILE": triton.next_power_of_2(num_tiles),
+        "RANK_P2": triton.next_power_of_2(markov_w2.shape[1]),
+        "W2_RESIDENT": w2_resident,
+        "TRACE": trace is not None,
+        "num_warps": geometry.num_warps,
+        "num_stages": 2,
+    }
+    return (num_tiles,), args, kwargs
+
+
+def markov_walk(
+    base_logits: torch.Tensor,
+    anchor_ids: torch.Tensor,
+    out_ids: torch.Tensor,
+    markov_w1: torch.Tensor,
+    markov_w2: torch.Tensor,
+    vocab_start: int,
+    addresses: torch.Tensor,
+    tp_rank: int,
+    *,
+    w2_resident: bool = True,
+    trace: torch.Tensor | None = None,
+) -> None:
+    """One rank's walk of a block, on the current stream: ``out_ids``
+    [B, T + 1] gets ``anchor_ids`` [B], then the block's T greedy ids.
+    ``base_logits`` [B, T, V / tp]: this rank's shard (vocab contiguous), ids
+    ``vocab_start`` on; ``addresses`` [tp] int64 on the device: every rank's
+    workspace (`workspace_words`), by TP rank. Every rank of the group launches
+    it at the same point. ``w2_resident``: hold the tile's W2 on chip for all T
+    positions (Markov rank 512 needs gfx950's LDS); ``trace``: int64
+    [T * 4 + T * num_tiles] clock stamps.
+
+    Raises ValueError where `walk_refusal` refuses, on this rank only: a
+    caller that may decline decides before, alike on every rank (the walk of
+    the ranks that launch would wait for this one)."""
+    grid, args, kwargs = _launch(
+        base_logits,
+        anchor_ids,
+        out_ids,
+        markov_w1,
+        markov_w2,
+        vocab_start,
+        addresses,
+        tp_rank,
+        w2_resident,
+        trace,
+    )
+    # a CU mask hides CUs the device properties still count
+    num_cus = (
+        0
+        if cu_mask_variables()
+        else torch.cuda.get_device_properties(base_logits.device).multi_processor_count
+    )
+    num_rows, _, vocab_size = base_logits.shape
+    why = walk_refusal(num_rows, vocab_start + vocab_size, grid[0], num_cus)
+    if why is not None:
+        raise ValueError(f"DSpark Markov walk: {why}")
+    _markov_walk_kernel[grid](*args, **kwargs)
