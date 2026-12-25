@@ -28,7 +28,10 @@ cell. The first run's first HIP graph cell (MHA, BF16, dim 64, 8 rows, one
 layer) measured 0.95x, and its other cells were 0.64–1.20x of the third's
 speedup. The second run's eager cells were within 10% of the third's, but its
 graph cells reached only 0.26–0.38x of the third's speedup, down to 0.80x;
-the host was shared with other jobs during these runs. Read these ranges as
-one run on that host, not as a bound.
+the host was shared with other jobs during these runs. Two later runs on
+another GPU of the same host, same commit and image, measured some one-layer
+HIP graph cells below 1x (down to 0.64x) while their eager cells stayed at
+2.23x or more. Read these ranges as one run on that host, not as a bound;
+one-layer graph cells are not a reliable win there.
 
 Raw per-cell timings are in `dflash2_kv_write_gfx950.jsonl`.
