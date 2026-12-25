@@ -135,6 +135,96 @@ def test_an_mla_builder_under_dcp_returns_no_slots(m, monkeypatch, dcp_rank):
     assert slot_mapping.tolist() == [UNTOUCHED] * 4
 
 
+def _advance_kv_indptr(
+    kv_indptr,
+    cu_seqlens_q,
+    sparse_kv_indptr,
+    positions,
+    context_lens,
+    running_bs,
+    index_topk,
+    position_stride,
+    **constexprs,
+):
+    """`mtp_prepare_decode_mla_kernel` (dense) in torch: `kv_indptr +=
+    cu_seqlens_q` and the fused position / length bumps."""
+    assert not constexprs["IS_SPARSE"]
+    kv_indptr += cu_seqlens_q
+    if constexprs["UPDATE_POSITIONS"]:
+        positions[: running_bs * position_stride : position_stride] += 1
+    if constexprs["UPDATE_CONTEXT_LENS"]:
+        context_lens += 1
+
+
+def _rebuild_kv_indices(block_tables, kv_indices, kv_indptr, ratio, max_ctx_len):
+    """`kv_indices_generate_triton` in torch: each row's table entries, laid
+    out at its `kv_indptr` range."""
+    assert ratio == 1
+    for r in range(block_tables.shape[0]):
+        start, end = int(kv_indptr[r]), int(kv_indptr[r + 1])
+        kv_indices[start:end] = block_tables[r, : end - start]
+    return kv_indices
+
+
+def test_the_mla_builder_writes_the_slots_after_advancing_the_kv_layout(m, monkeypatch):
+    """Through the real `prepare_mtp_decode`: the slots are read off the
+    `kv_indptr` the step advanced (pad tail closed, `+= cu_seqlens_q`) and the
+    `kv_indices` rebuilt from it, so each real row writes its new token's
+    slot. Read any earlier and a row gets the verify layout's entry instead,
+    which here is always another token's slot."""
+    bs, running_bs = 3, 4
+    num_kv_tokens = [5, 6, 4]  # each sequence's KV after the drafter's reject rebase
+    num_blocks_per_seq = max(num_kv_tokens) + 1
+    block_tables = torch.arange(
+        running_bs * num_blocks_per_seq, dtype=torch.int32
+    ).view(running_bs, num_blocks_per_seq)
+    block_tables = block_tables * 10 + 1_000
+    kv_indptr = torch.zeros(running_bs + 1, dtype=torch.int32)
+    kv_indptr[1 : bs + 1] = torch.tensor(num_kv_tokens, dtype=torch.int32).cumsum(0)
+    kv_indptr[bs + 1 :] = 999  # a stale pad entry, which the step closes
+    # The verify layout the step starts from, and no entry past it.
+    kv_indices = torch.full((64,), -7, dtype=torch.int32)
+    _rebuild_kv_indices(block_tables[:bs], kv_indices, kv_indptr[: bs + 1], 1, 0)
+    slot_mapping = torch.full((running_bs + 2,), UNTOUCHED, dtype=torch.int64)
+    positions = torch.tensor([40, 50, 30, 0], dtype=torch.int64)
+    var = _buffers(
+        kv_indptr=kv_indptr,
+        cu_seqlens_q=torch.arange(running_bs + 1, dtype=torch.int32),
+        context_lens=torch.tensor(num_kv_tokens + [1], dtype=torch.int32),
+        block_tables=block_tables,
+        kv_indices=kv_indices,
+        slot_mapping=slot_mapping,
+    )
+    builder = _mla_builder(m, var)
+    builder.is_sparse = False
+    builder.block_size = 1
+    builder.block_ratio = 1
+    builder._publishes_dcp_local_lens = False
+    builder._mtp_fuse_block = 8
+    builder.set_mla_persistent_worker_buffers = lambda *args, **kwargs: {}
+    _run_context(monkeypatch, m.aiter_mla)
+    monkeypatch.setattr(
+        m.aiter_mla,
+        "mtp_prepare_decode_mla_kernel",
+        {(1,): _advance_kv_indptr},
+    )
+    monkeypatch.setattr(m.aiter_mla, "kv_indices_generate_triton", _rebuild_kv_indices)
+
+    out = builder.prepare_mtp_decode(
+        bs,
+        1,
+        num_blocks_per_seq,
+        positions,
+        update_context_lens=True,
+        positions_out=positions,
+    )
+
+    assert out["slot_mapping"].data_ptr() == slot_mapping.data_ptr()
+    new_tokens = [int(block_tables[r, n]) for r, n in enumerate(num_kv_tokens)]
+    assert slot_mapping.tolist() == new_tokens + [-1, UNTOUCHED, UNTOUCHED]
+    assert positions.tolist() == [41, 51, 31, 1]
+
+
 # --- the drafter: `_propose` and `_enter_decode_metadata` ---------------------
 
 _HIDDEN = 4
