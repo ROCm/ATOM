@@ -89,6 +89,7 @@ from atom.models.deepseek_v41.mono.kernels.mhc_cols import (
     seam_mixes,
     settled8,
 )
+from atom.models.deepseek_v41.mono.kernels.moe import LN2
 from atom.models.deepseek_v41.mono.kernels.peer_layout import (
     HEAD_RACE_REST,
     HEAD_TAG,
@@ -97,6 +98,7 @@ from atom.models.deepseek_v41.mono.kernels.peer_layout import (
     peer_layout,
     step_epoch,
 )
+from atom.models.deepseek_v41.mono.kernels.sparse_mla_rowgroup_ops import as_f32, bits
 from atom.models.deepseek_v41.mono.sources import SOURCES
 from atom.mono.device.hand_off import WITHIN_LAUNCH, load_hand_off, store_hand_off
 from atom.mono.device.ops import (
@@ -182,7 +184,6 @@ REC = 4
 # LDS words a request's race factors (``race_info``): 1 / T, T, its first q
 # row, its first race row, greedy
 RACE_INFO = 5
-LN2 = 0.6931471805599453
 # ids a race task: ``race_sample``'s tile (``BLOCK_V``), a block of WAVES row
 # groups, a wave each
 RACE_TASK_ROWS = WAVES * RG
@@ -839,14 +840,6 @@ def cand_xshfl(r, off):
     return [xshfl(v, off) for v in r]
 
 
-def f32_bits(v):
-    return fx.Float32(v).bitcast(fx.Int32)
-
-
-def bits_f32(w):
-    return fx.Int32(w).bitcast(fx.Float32)
-
-
 def lds_cand(c, at):
     """A candidate and its sum exp from LDS words ``at`` .. + 3 (key, id,
     ``l``, sum exp: ``lds_cand_put``)."""
@@ -887,9 +880,9 @@ def rec_put(c, pair, rest, at, cand, m, z):
     """A record into slot ``at`` of a (key, id) region ``pair`` and its rest's
     ``rest`` (``peer_layout.HEAD_RACE_REST`` pairs a slot): (key, id), then
     (max ``l``, ``l`` at the id), (sum exp, 0)."""
-    c["mailbox"].put_words(pair, at * 2, [f32_bits(cand[2]), cand[1]])
-    c["mailbox"].put_words(rest, at * HEAD_RACE_REST, [f32_bits(m), f32_bits(cand[3])])
-    c["mailbox"].put_words(rest, at * HEAD_RACE_REST + 2, [f32_bits(z), fx.Int32(0)])
+    c["mailbox"].put_words(pair, at * 2, [bits(cand[2]), cand[1]])
+    c["mailbox"].put_words(rest, at * HEAD_RACE_REST, [bits(m), bits(cand[3])])
+    c["mailbox"].put_words(rest, at * HEAD_RACE_REST + 2, [bits(z), fx.Int32(0)])
 
 
 def rec_specs(pair, rest, at, live=None):
@@ -906,7 +899,7 @@ def rec_of(got):
     """(key, id, max ``l``, ``l`` at the id, sum exp) of ``rec_specs``'
     polled words."""
     (k, i), (m, l), (z, _) = got[0], got[1], got[2]
-    return bits_f32(k), fx.Int32(i), bits_f32(m), bits_f32(l), bits_f32(z)
+    return as_f32(k), fx.Int32(i), as_f32(m), as_f32(l), as_f32(z)
 
 
 @traced
@@ -1094,8 +1087,8 @@ def race_pick(c, j):
     got = c["mailbox"].poll(
         rec_specs(c["mrank"], c["mrankr"], (i % tp) * p.num_tokens + row)[:2]
     )
-    key, ii = bits_f32(got[0][0]), fx.Int32(got[0][1])
-    rank_max = bits_f32(got[1][0])
+    key, ii = as_f32(got[0][0]), fx.Int32(got[0][1])
+    rank_max = as_f32(got[1][0])
     row_max = rank_max
     for k in range_constexpr(tp.bit_length() - 1):
         row_max = fx.max(row_max, xshfl(row_max, 1 << k))
