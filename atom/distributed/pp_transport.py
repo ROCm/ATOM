@@ -12,11 +12,15 @@
 #                                                the request lifecycle / next
 #                                                step. Sent for every batch that
 #                                                produces output or carries
-#                                                `pp_completion_ack`.
+#                                                `pp_completion_ack` (with
+#                                                ATOM_PP_RUNNER_REPORTS: by the
+#                                                runner, `PPReporter`).
 #   kv_status  (stages -> head):                 KV offload load/save completion
 #                                                status, so the head can
 #                                                aggregate across all PP stages:
-#                                                each downstream stage's poll,
+#                                                each downstream stage's poll
+#                                                (or its runner's push,
+#                                                `PPKVStatusPush`),
 #                                                and where stages push, every
 #                                                stage's load terminals.
 #
@@ -31,11 +35,18 @@ import logging
 import os
 import pickle
 import threading
+import time
+from collections import deque
 from typing import Any
 
 import zmq
 
 logger = logging.getLogger("atom")
+
+
+def completion_payload(req_ids: Any, out: Any = None) -> bytes:
+    """A completion as the head takes it (`recv_completion`)."""
+    return pickle.dumps((tuple(req_ids), out))
 
 
 class PPStageTransport:
@@ -55,6 +66,8 @@ class PPStageTransport:
             terminals (`PPKVStatusPusher`, stage 0's included). The head binds a
             PULL socket; each sender connects a PUSH socket. Empty = disabled.
         ctx: optional shared zmq.Context (one is created if omitted).
+        sends_completions: False where the last stage's runner sends them
+            (`PPReporter`): this end then has no completion socket.
     """
 
     def __init__(
@@ -65,6 +78,7 @@ class PPStageTransport:
         token_addr: str,
         kv_status_addr: str = "",
         ctx: zmq.Context | None = None,
+        sends_completions: bool = True,
     ):
         assert pp_size >= 2, "PPStageTransport is only used when pp_size >= 2"
         assert len(meta_addrs) == pp_size
@@ -107,7 +121,7 @@ class PPStageTransport:
             # Receive the scheduled batch from the head.
             self._meta_recv = self._ctx.socket(zmq.PULL)
             self._meta_recv.bind(meta_addrs[pp_rank])
-            if self.is_last:
+            if self.is_last and sends_completions:
                 self._token_send = self._ctx.socket(zmq.PUSH)
                 self._token_send.connect(token_addr)
             # Send KV offload status back to the head.
@@ -179,8 +193,10 @@ class PPStageTransport:
 
     def send_completion(self, req_ids: Any, out: Any = None) -> None:
         """Last stage: report a finished batch, with its sampled output if any."""
-        assert self._token_send is not None, "send_completion only valid on last stage"
-        self._token_send.send(pickle.dumps((tuple(req_ids), out)), copy=False)
+        assert (
+            self._token_send is not None
+        ), "send_completion only valid on a last stage that sends completions"
+        self._token_send.send(completion_payload(req_ids, out), copy=False)
 
     def close(self) -> None:
         for sock in self._meta_send:
@@ -240,3 +256,42 @@ class PPKVStatusPusher:
     def close(self) -> None:
         with self._lock:
             self._sock.close(linger=1000)
+
+
+class PPKVStatusPush:
+    """A one-rank stage's KV status pushed by its runner: deduplicated as the
+    core's poll is, never dropped (a refused push goes out before the next)."""
+
+    def __init__(self, pp_rank: int, kv_status_addr: str) -> None:
+        from atom.kv_transfer.disaggregation.aggregator import KVOutputAggregator
+
+        self._pusher = PPKVStatusPusher(pp_rank, kv_status_addr)
+        self._unique = KVOutputAggregator(world_size=1)
+        self._unsent: deque = deque()
+
+    def push(self, output: Any) -> None:
+        output = self._unique.aggregate([output])
+        if not output.is_empty():
+            self._unsent.append(output)
+        self._flush()
+
+    def _flush(self) -> None:
+        while self._unsent and self._pusher.try_send(self._unsent[0]):
+            self._unsent.popleft()
+
+    def close(self, timeout: float = 2.0) -> None:
+        """Send what the pipe refused (no later push would), `timeout` s at most,
+        the head's exit drain (`KV_SHUTDOWN_DRAIN_TIMEOUT_S`): the socket's
+        linger cannot deliver what is still here."""
+        deadline = time.monotonic() + timeout
+        self._flush()
+        while self._unsent and time.monotonic() < deadline:
+            time.sleep(0.01)
+            self._flush()
+        if self._unsent:
+            logger.warning(
+                "PP stage %d: %d KV status report(s) unsent at close",
+                self._pusher.pp_rank,
+                len(self._unsent),
+            )
+        self._pusher.close()
