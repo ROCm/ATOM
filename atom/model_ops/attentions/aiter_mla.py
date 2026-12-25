@@ -1269,10 +1269,10 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
     def _sparse_mtp_work_buffer_sizes(self, max_seqlen_qo: int):
         """The sparse_mtp_* work buffers: MTP verify plans each token of up to
         max_bs requests as a q_len=1 row, its template possibly head-split."""
-        rows = self.max_bs * max_seqlen_qo
+        num_rows = self.max_bs * max_seqlen_qo
         return _widest_work_buffers(
             get_mla_metadata_info_v1(
-                rows,
+                num_rows,
                 1,  # max_seqlen_qo=1 for per-token
                 self._sparse_mtp_num_heads(),
                 self.dtype_q,
@@ -1281,7 +1281,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 fast_mode=True,
                 **_mla_seg_meta_kwargs(),
             ),
-            self._head_split_sizes(rows),
+            self._head_split_sizes(num_rows),
         )
 
     def _make_decode_head_split(self):
@@ -1310,9 +1310,9 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 var["sparse_cu_seqlens_q"].gpu, var["sparse_kv_last_page_lens"].gpu
             )
 
-    def _head_split_sizes(self, rows: int):
+    def _head_split_sizes(self, num_rows: int):
         split = self.decode_head_split
-        return None if split is None else split.work_buffer_sizes(rows)
+        return None if split is None else split.work_buffer_sizes(num_rows)
 
     def _active_work_indptr(self, work_indptr, heads, max_q_len):
         # AITER launches one worker per entry minus one. Only sparse DCP sizes
