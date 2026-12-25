@@ -105,8 +105,8 @@ stop the server and replace `--moe-runner-backend auto` with
 `--moe-runner-backend triton`, keeping `--ep-size 1`. On SGLang `v1.0.0` the
 former `triton_kernel` choice is just `triton`
 ([GPT-OSS override](https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/srt/arg_groups/model_overrides/gpt_oss.py#L104)).
-This recipe keeps `--ep-size 1` for the explicit `triton` runner as the
-validated layout from [#2065](https://github.com/ROCm/ATOM/issues/2065);
+This recipe keeps `--ep-size 1` for the explicit `triton` runner, the layout
+tracked in [#2065](https://github.com/ROCm/ATOM/issues/2065);
 SGLang `v1.0.0` no longer asserts `ep_size == 1` for that backend at
 startup (the old `triton_kernel` check is gone). Prefer `--attn-dp-size`
 over the removed `--enable-dp-attention` pair when enabling attention DP.

@@ -5,7 +5,8 @@ warm the eager prefill path up before the first request.
 
 ``Scheduler.init_all_cuda_graphs`` captures the target's graphs, then the
 draft worker's (which checks the memory left first); SGLang calls it with
-graphs off too (``--disable-cuda-graph``), and then captures nothing. The
+graphs off too (``--disable-decode-cuda-graph --disable-prefill-cuda-graph``
+on 1.0.0), and then captures nothing. The
 wrapper calls the original unchanged and then, on a V4.1 target runner that
 captured decode graphs, records the runtime model's token-graph unit at the
 prefill buckets (`deepseek_v41_bridge.record_deepseek_v41_prefill_token_graphs`,

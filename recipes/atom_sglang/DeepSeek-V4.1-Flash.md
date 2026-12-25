@@ -171,8 +171,9 @@ buckets (`ATOM_TOKEN_GRAPH_SIZES` up to the chunk size; 256 to 3072 tokens by de
 smallest bucket that holds it and replays the recording; a larger step runs eagerly. A radix hit step pads on the rows
 ATOM runs (its new rows plus 128 replay rows per hit). Without decode CUDA graphs no prefill token graphs are recorded
 (one log line says so). With DSpark they are recorded only under decoder SWA bounded replay (the default).
-To run without decode graphs, replace `--cuda-graph-backend-decode full` with `disabled`; do not add the deprecated
-`--disable-cuda-graph` flag.
+To run without decode graphs, replace `--cuda-graph-backend-decode full` with `disabled`; do not add the
+`--disable-cuda-graph` flag, which SGLang `v1.0.0` removed (use `--disable-decode-cuda-graph --disable-prefill-cuda-graph`
+for SGLang-side graphs).
 
 With or without graphs, ATOM then runs one eager prefill at the chunk budget (`--chunked-prefill-size`, at most the
 builder's budget; split over two sequences under DSpark), as native ATOM's start-up warm-up does, on the graph-capture
