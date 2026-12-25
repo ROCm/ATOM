@@ -26,7 +26,8 @@ from atom.utils import envs
 logger = logging.getLogger("atom")
 
 # the modules registering the V4.1 runners' key types (``kernels.builds``):
-# every build ``StepPlan.kernels`` names
+# every build ``StepPlan.kernels`` names, which leaves out the LM head's (the
+# head preloads and gates its own: ``MonoLmHead.prepare``)
 # (tests/compile_only/test_deepseek_v41_mono_runner_aot.py)
 BUILDERS = tuple(
     f"atom.models.deepseek_v41.mono.kernels.{name}"
@@ -43,17 +44,16 @@ BUILDERS = tuple(
         "layer_run",
         "moe",
     )
-) + ("atom.mono.lm_head.kernel",)
+)
 
 # the variables the sources read beyond ``ROCM_PATH`` and the poll spacing:
 # none reaches a runner build (the gfx1250 runner's, its XNACK report among
 # them, and the hi path's, the contract harness's model path), but aiter's
 # cache keys every variable its sources read by name, so a new one there is
 # declared here (tests/compile_only/test_mono_runner_aot_builders.py)
-ENV = ("ARCH", "HSA_CU_MASK", "HSA_XNACK", "MODEL", "SLOAD_INV")
+ENV = ("ARCH", "HSA_CU_MASK", "HSA_XNACK", "MODEL")
 
-# filed under the sources every V4.1 build's JIT key carries (``sources``:
-# the LM head's, ``mono``, among them)
+# filed under the sources every V4.1 build's JIT key carries (``sources``)
 KERNELS = aot_keys.step_kernels(
     "V4.1 mono", "atom_v41_mono_runner", SOURCE_PATHS, BUILDERS, ENV
 )

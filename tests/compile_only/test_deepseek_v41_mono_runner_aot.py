@@ -110,8 +110,11 @@ def keys() -> list:
 
 def test_the_builders_register_every_key_type(keys):
     kinds = {_kind(key) for key in keys}
-    # the runners' heads among them: the LM head's, the draft's
-    assert {"LmHeadBuild", "DraftHeadBuild"} <= {k.rsplit(".", 1)[1] for k in kinds}
+    names = {k.rsplit(".", 1)[1] for k in kinds}
+    # the draft's head among them; not the LM head's, which preloads and gates
+    # its own (``MonoLmHead.prepare``)
+    assert "DraftHeadBuild" in names
+    assert not names & {"PicksBuild", "RatioHeadBuild"}
     assert kinds - set(_run(REGISTERED, *runner_aot.BUILDERS)) == set()
 
 
