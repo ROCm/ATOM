@@ -172,13 +172,21 @@ def shard_best(logits: torch.Tensor, vocab_offset: int) -> torch.Tensor:
 
 
 def source_winner(
-    gathered: torch.Tensor, dp: int, total_rows: int, start: int, rows: int
+    gathered: torch.Tensor,
+    dp: int,
+    total_rows: int,
+    start: int,
+    rows: int,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """int32 ``[rows]``: rows ``start ..`` of ``gathered`` (``[dp * total_rows,
-    2]``, rank-major, every shard's `shard_best`) picked over the shards in
-    vocab order."""
+    """int32 ``[rows]`` (``out`` where given, contiguous): rows ``start ..`` of
+    ``gathered`` (``[dp * total_rows, 2]``, rank-major, every shard's
+    `shard_best`) picked over the shards in vocab order. The TP LM head's picks
+    take it too, a source a rank's tile (`lm_head_argmax.lm_head_winner_ids`)."""
     assert gathered.is_contiguous() and gathered.numel() == dp * total_rows * 2
-    out = torch.empty(rows, dtype=torch.int32, device=gathered.device)
+    if out is None:
+        out = torch.empty(rows, dtype=torch.int32, device=gathered.device)
+    assert out.shape == (rows,) and out.dtype == torch.int32 and out.is_contiguous()
     if rows == 0:
         return out
     _source_winner_kernel[(rows,)](
