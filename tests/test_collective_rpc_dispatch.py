@@ -1070,7 +1070,7 @@ def test_mixed_weight_scopes_cannot_continue_the_same_sync():
 
 
 def test_malformed_scope_on_a_continuing_bucket_is_refused_not_raised():
-    h, mgr, out = _handler(replies=_TWO_RANKS_OK)
+    h, _mgr, out = _handler(replies=_TWO_RANKS_OK)
     engine = _Engine()
     _process_one(h, out, engine, "update_weights_shm", _bucket("p1", False))
 

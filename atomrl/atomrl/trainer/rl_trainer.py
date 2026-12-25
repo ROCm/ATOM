@@ -702,9 +702,16 @@ class RLTrainer:
                 f"{configured} does not match tokenizer vocabulary {vocab_size}"
             )
         self.config.policy.training.sampled_logprob_vocab_size = vocab_size
-        from atomrl.engine.training.packing import configure_sampled_logprob_vocab
+        # Only the ATOM rollout engine blanks the padded vocabulary tail
+        # (``true_vocab_size``); other backends sample from the full logits, so
+        # masking the trainer would make it disagree with them and would route
+        # packed scoring off the fused kernel for no benefit.
+        if self._gen_backend == "atom":
+            from atomrl.engine.training.packing import (
+                configure_sampled_logprob_vocab,
+            )
 
-        configure_sampled_logprob_vocab(vocab_size)
+            configure_sampled_logprob_vocab(vocab_size)
         self._tokenizer = tokenizer
 
     def setup(self) -> None:

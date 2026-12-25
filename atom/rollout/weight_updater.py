@@ -10,6 +10,7 @@ import torch
 
 from atom.model_engine.collective_rpc import WeightReloadRefused
 from atom.model_loader.weight_names import (
+    WeightsMapper,
     have_shared_expert,
     shared_expert_prefixes,
     shared_expert_slot_name,
@@ -287,14 +288,21 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         return name
 
     def _normalize_policy_weight_name(self, name: str) -> str:
-        """Apply the checkpoint-to-runtime namespace declared by the policy."""
+        """Apply the checkpoint-to-runtime namespace declared by the policy.
+
+        Only the two renames the loader's ``CheckpointNameRewriter`` applies
+        to names (the declared ``WeightsMapper``, then ``weights_mapping``),
+        built the same way ``make_checkpoint_writer`` builds them, so a model
+        that declares neither is left untouched and one that declares them
+        resolves a name exactly as the loader does.
+        """
         model = self._sync_target_model()
         mapper = getattr(model, "hf_to_atom_mapper", None)
         if isinstance(mapper, dict):
-            for source, target in mapper.items():
-                if source in name:
-                    name = name.replace(source, target)
-        elif callable(getattr(mapper, "_map_name", None)):
+            mapper = WeightsMapper(orig_to_new_prefix=mapper)
+        elif not isinstance(mapper, WeightsMapper):
+            mapper = getattr(model, "weights_mapper", None)
+        if mapper is not None:
             name = mapper._map_name(name) or name
         for source, target in getattr(model, "weights_mapping", {}).items():
             if source in name:

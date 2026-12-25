@@ -26,8 +26,11 @@ from atomrl.trainer.option_paths import check_setup, refuse_unhonoured
 from atomrl.trainer.rl_trainer import RLTrainer
 
 
+@pytest.mark.parametrize(
+    ("backend", "expected_mask"), [("atom", 248077), ("vllm", 0), ("hf", 0)]
+)
 def test_configure_tokenizer_propagates_sampled_logprob_vocab(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, backend: str, expected_mask: int
 ) -> None:
     from atomrl.engine.training import packing
 
@@ -42,6 +45,7 @@ def test_configure_tokenizer_propagates_sampled_logprob_vocab(
             return 248077
 
     trainer = object.__new__(RLTrainer)
+    trainer._gen_backend = backend
     trainer.config = SimpleNamespace(
         policy=SimpleNamespace(training=SimpleNamespace(sampled_logprob_vocab_size=0))
     )
@@ -53,7 +57,7 @@ def test_configure_tokenizer_propagates_sampled_logprob_vocab(
         assert trainer._tokenizer.pad_token == "<eos>"
         assert trainer._tokenizer.padding_side == "left"
         assert trainer.config.policy.training.sampled_logprob_vocab_size == 248077
-        assert packing._consistency_env() == (False, 248077)
+        assert packing._consistency_env() == (False, expected_mask)
     finally:
         packing.reset_env_cache()
 

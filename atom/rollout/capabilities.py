@@ -19,7 +19,10 @@ from atom.model_engine.capabilities import (
     WEIGHT_RELEASE_FEATURE,
     WEIGHT_RELOAD_FEATURE,
 )
-from atom.model_engine.collective_rpc import COLLECTIVE_RPC_METHODS
+from atom.model_engine.collective_rpc import (
+    COLLECTIVE_RPC_METHODS,
+    WeightReloadRefused,
+)
 from atom.rollout.memory_manager import kv_release_refusal, sleep_keeps_memory_resident
 
 logger = logging.getLogger("atom")
@@ -101,7 +104,7 @@ class CapabilityProviderMixin:
             return "this runner has no draft weight update path"
         try:
             probe()
-        except Exception as exc:  # any reason the draft cannot be reloaded
+        except WeightReloadRefused as exc:
             return str(exc)
         return None
 
