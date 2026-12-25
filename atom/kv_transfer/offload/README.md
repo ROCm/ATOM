@@ -1500,12 +1500,13 @@ the host wait.
 
 A load is dispatched before the step's forward (in vLLM 0.29.0 and later, after
 it unless the step also has synchronous loads) and writes on a stream of its
-own, so nothing on the device orders it after the forwards already queued. One of those may still write the load's
-destination. With deferred output (the default) the scheduler learns that a
-request sampled EOS one forward late: the request is freed while one more forward
-of it runs and writes its tail block, or its state slot. That block holds no
-full, hashed content, so it is among the first the pool hands out again. Parking
-the request that loads covers the new owner, not this one.
+own, so nothing on the device orders it after the forwards already queued. One of
+those may still write the load's destination. With deferred output (the default)
+the scheduler learns that a request sampled EOS one forward late: the request is
+freed while one more forward of it runs and writes its tail block, or its state
+slot. That block holds no full, hashed content, so it is among the first the pool
+hands out again. Parking the request that loads covers the new owner, not this
+one.
 
 Each load is therefore handed the event the step's saves get (all but a DSV4
 save with a SLOT snapshot, which waits on the snapshot's own event), and the
@@ -2077,8 +2078,7 @@ a durable backend flush. PAGE transfer diagnostics remain opt-in with
 These records report payload/group counts, whether batched IDs and asynchronous
 host copies actually ran, and outer store/retrieve wall time; a dense load's also
 its wait for the [producer fence](#producer-fence-for-loads), `fence_ms`. Other
-connector phase and
-GPU-event timings are not collected.
+connector phase and GPU-event timings are not collected.
 
 Common diagnostics:
 
