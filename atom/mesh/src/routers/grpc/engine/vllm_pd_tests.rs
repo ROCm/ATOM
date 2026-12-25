@@ -1707,6 +1707,49 @@ async fn a_vllm_pair_tells_each_leg_s_policy_of_its_send_and_its_failure() {
     }
 }
 
+/// Pulling after prefill, a prefill that fails before D's leg is sent is told to its
+/// policy as on the push path; D's policy hears nothing, as D was never sent.
+#[tokio::test]
+async fn pulling_after_prefill_a_failed_prefill_is_told_to_its_policy() {
+    use crate::core::placement::test_support::MockPolicySource;
+
+    let p = spawn_mock(Behavior::PrefillStatus { delay_ms: 20 }).await;
+    let d = spawn_mock(Behavior::Hang).await;
+    let bport = spawn_bootstrap(&[(0, "eng-p")]).await;
+    let (pw, dw) = (prefill_worker(&p, bport), decode_worker(&d));
+    let engine = engine_pulling_after_prefill(std::slice::from_ref(&pw)).await;
+    let (prefill_hooks, decode_hooks) = (Arc::new(Hooks::default()), Arc::new(Hooks::default()));
+    let policies = MockPolicySource::new()
+        .with_prefill(prefill_hooks.clone())
+        .with_decode(decode_hooks.clone());
+    let plan = pair(&pw, &dw);
+    let tokenizer = MockTokenizer::new();
+    let ctx = DispatchContext {
+        tokenizer: &tokenizer,
+        headers: None,
+        model_id: None,
+        policies: Some(&policies),
+    };
+    let result = engine
+        .dispatch(
+            &plan,
+            PlanLoads::reserve(&plan, None),
+            &mut payload(true),
+            ctx,
+        )
+        .await;
+    assert!(result.is_err());
+    assert_eq!(
+        prefill_hooks.told(),
+        vec![
+            ("sent", pw.url().to_string()),
+            ("failed", pw.url().to_string())
+        ]
+    );
+    assert_eq!(decode_hooks.told(), Vec::new());
+    assert_eq!(d.request_count(), 0);
+}
+
 #[tokio::test]
 async fn a_vllm_pair_counts_both_legs_as_sent() {
     let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();

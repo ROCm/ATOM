@@ -456,6 +456,8 @@ pub(crate) async fn dispatch_vllm_mooncake(
                 request_id = %payload.request_id, prefill = %prefill.url(), %error,
                 "vLLM prefill failed; decode not sent"
             );
+            // As on the push path: P failed before its answer, told to its policy.
+            dispatch.failed(prefill, &error);
             return Err(error);
         }
     }
