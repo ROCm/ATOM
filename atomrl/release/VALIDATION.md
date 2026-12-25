@@ -2,15 +2,244 @@
 
 Results behind the reference values in
 [`examples/docs/08-release.md`](../examples/docs/08-release.md) §8.5 and the catalog in
-[`examples/README.md`](../examples/README.md). Every result below was judged by
-`examples/run.sh` (before 2026-11-17 by its predecessor `release/run_example.sh`, with the
-same references and tolerances) on 8× MI355X (gfx950) nodes, seed 10086, DAPO metrics read
-at step 1.
+[`examples/README.md`](../examples/README.md). The historical example runs used
+eight MI355X GPUs (gfx950) per node and seed 10086. The launcher
+`examples/run.sh` judged the examples and read DAPO metrics at step 1.
+Before 2026-11-17, `release/run_example.sh` used the same references and
+tolerances. The image inspections and CPU install checks below are separate.
 
-Reproduce: `bash examples/run.sh suite` (one node), plus `--site <two-host site>` for the
-two-node tier.
+The catalog defaults to 261125. Run `bash examples/run.sh suite` from
+`atomrl/` for today's suite. Add `--site <two-host site>` for the two-node
+tier. The current suite also includes cases added after the 261125 results.
 
 ## Current release
+
+The release recipe uses the dependencies from
+`rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261209b` (image ID `dce01c330c81`),
+with AITER moved from that image's `b50e5d39` to `9afd8548`. AITER `9afd8548`
+includes ROCm/aiter#9702, which masks the ragged blockscale scale prefetches
+whose out-of-bounds reads crashed DAPO examples 3 and 4 on gfx950. The
+recipe's AITER step updates the inherited checkout in place when the SHA differs.
+Building from a checkout installs that checkout's ATOM, AtomRL and Lumen sources.
+When building from a `git archive` export, set `ATOM_COMMIT` to the exported
+revision so the image records its source.
+
+The 261209 build log (step 5/17, image ID `620f49fcd21c`) records
+`export AITER_USE_SYSTEM_TRITON=1` before the editable install of AITER
+`b50e5d39`. The 261209b image inherits that layer and updates the ATOM
+checkout to `05d76146e` with the recipe changes. Its layer history shows
+the same export and install.
+
+The base (`rocm/atom-dev:vllm-v0.31.0-nightly_20261208`), the 261209 build
+and 261209b all have Triton `3.9.0+amd.rocm7.2.0.git24d5394c` with identical
+SHA-256 hashes of the installed Triton `RECORD` text after CRLF to LF conversion
+(`72760d267bda4564e8f6f83c17bb900ee97395c853ea4b4e5268696bc14f8e17`).
+On 2026-12-15, a CPU-only container started from 261209b ran the two
+AITER pip commands from `docker/Dockerfile.release` in this change, with
+`AITER_USE_SYSTEM_TRITON=1` and the image's own AITER checkout `b50e5d39`
+already present. The installer reported that it kept the system Triton. Before
+and after the editable install, the version and normalized hash matched the base above.
+The raw `RECORD` SHA-256 was unchanged as well
+(`ac4a03a23484beb544e2374cb0274dbd45b7481e03c4e48c98148fb8da439182`).
+This checks the install on the existing release without rebuilding the image.
+
+The release also retains FlyDSL 0.5.5 and `amd_mori_nightly` 1.2.6.dev20261206 from the base.
+These checks used the existing images.
+
+On 8 MI355X GPUs, the 261209b unit suite passed 1,454 tests with 11 skipped.
+The quickstart also passed. Both checks used the AtomRL sources from the
+261209b image. To select that image for `suite --tier t0` and
+`run quickstart-grpo-qwen3-0.6b`, pass
+`--image release=rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261209b`
+to `examples/run.sh`. Use `--atomrl-src` to match the source revision.
+
+### Results
+
+On 2026-12-16, DAPO examples 1–7 and 9 were judged on 8 MI355X GPUs with the
+261209b image after its AITER checkout was moved to `9afd8548` with the AITER
+commands of `docker/Dockerfile.release`; Triton 3.9.0 and torch 2.10.0 stayed those
+of the image. The move did not empty the image's `AITER_JIT_DIR`
+(`/opt/atomrl/aiter-jit`), which still held five modules the 261209b image had
+compiled for `b50e5d39` (`module_aiter_core`, `module_gemm_common`,
+`module_quant`, `module_rmsnorm` and `module_rmsnorm_quant`), and these runs
+loaded them. All eight pass, one run each. ATOM came from the image
+(`05d76146e`, no `--atom-src`) and AtomRL from this change (`--atomrl-src`)
+on main with ROCm/ATOM#4523.
+
+| Example | Verdict | `k3_kl` | Reference | Δ | Wall clock |
+|---|---|---|---|---|---|
+| 1 DAPO Qwen3-8B, vLLM BF16 | PASS | 0.00119 | 0.00110 ±30% | +8.3% | 4.1 min |
+| 2 DAPO Qwen3-8B, vLLM FP8 rollout | PASS | 0.00473 | 0.00481 ±30% | −1.7% | 2.8 min |
+| 3 DAPO Qwen3-8B, FP8 end to end | PASS | 0.00367 | 0.00410 ±35% | −10.4% | 2.9 min |
+| 4 DAPO Qwen3-8B, ATOM FP8 | PASS | 0.00284 | 0.00399 ±50% | −28.9% | 12.6 min |
+| 5 DAPO Qwen3-8B, ATOM BF16 | PASS | 0.00119 | 0.000954 ±50% | +24.9% | 9.1 min |
+| 6 DAPO Qwen3-30B-A3B, vLLM | PASS | 0.00153 | 0.00144 ±50% | +6.3% | 8.1 min |
+| 7 DAPO Qwen3-30B-A3B, Megatron EP=8 | PASS | 0.00176 | 0.00161 ±50% | +9.2% | 7.8 min |
+| 9 DAPO Qwen3-30B-A3B, ATOM | PASS | 0.00153 | 0.00153 ±50% | −0.2% | 17.3 min |
+
+With the image's AITER `b50e5d39`, example 9's step-1 `k3_kl` was 0.00234 and
+0.00236 in two runs, above its band; those runs used this change before its
+rebase onto main.
+
+On 2026-12-17, the move was repeated with those five modules and AITER's
+`aiter/jit` kernels removed, so every AITER module was compiled at `9afd8548`
+when first used (image `e07377ff32c4`). With AtomRL from this change, examples
+3 and 4 ran on 8 MI355X GPUs, and example 8 and the fully async vLLM example on
+two nodes of 8 MI355X GPUs connected by RoCE. All four pass, one run each. The
+wall clocks include compiling the AITER modules.
+
+| Example | Verdict | `k3_kl` | Reference | Δ | Wall clock |
+|---|---|---|---|---|---|
+| 3 DAPO Qwen3-8B, FP8 end to end | PASS | 0.00366 | 0.00410 ±35% | −10.8% | 4.3 min |
+| 4 DAPO Qwen3-8B, ATOM FP8 | PASS | 0.00298 | 0.00399 ±50% | −25.4% | 13.4 min |
+| 8 GRPO Qwen3-30B-A3B, two nodes | PASS | 0.000813 | 0.00082 ×/÷3 | −0.8% | 20.9 min |
+| DAPO Qwen3-30B-A3B fully async, vLLM, two nodes | PASS | 0.00167 | 0.00156 ×/÷3 | +7.3% | 15.8 min |
+
+On that image, the quick-start example did not reach its second step within a
+10-minute budget, most of which went to compiling AITER modules, and the GPU
+unit suite did not finish within 22 minutes.
+
+The same day, that image was given the AITER kernels that
+`release/precompile_kernels.sh` bakes, built at `9afd8548` (image
+`746db4f70e99`), as the release recipe does after `build_image.sh`. With AtomRL
+from this change, the t0 tier (the GPU unit suite), example 9 and the
+quick-start example ran on 8 MI355X GPUs, one run each. Example 9 and the
+quick-start example pass. The unit suite passed 2,218 tests, skipped 12 and
+failed one: `tests/integration/test_lumen_attn_e2e.py` loads the model in
+`/dev/shm/atomrl_weight_sync` when that directory holds a `config.json`, and an
+earlier test of the suite had left a DeepSeek V4.1 configuration there, which
+`AutoModelForCausalLM` does not accept. Run alone in a new container with
+`MODEL_PATH` set to Qwen3-8B-Base, the test passes.
+
+| Example | Verdict | `k3_kl` | Reference | Δ | Wall clock |
+|---|---|---|---|---|---|
+| t0 GPU unit suite | FAIL, 1 of 2,219 (see above) | | | | 34.0 min |
+| 9 DAPO Qwen3-30B-A3B, ATOM | PASS | 0.00141 | 0.00153 ±50% | −7.8% | 18.4 min |
+| Quick start, GRPO Qwen3-0.6B | PASS | | | | 15.4 min |
+
+The same day, the four release-image examples of tiers t1 and t2 that the runs
+above do not cover ran once each, with AtomRL from this change. The one-node
+fully async vLLM example and the SDDD smoke ran on 8 MI355X GPUs on image
+`746db4f70e99`. The two ATOM examples ran on two nodes of 8 MI355X GPUs
+connected by RoCE, on the image whose AITER modules are compiled at `9afd8548`
+when first used, built the same way on each node (`e07377ff32c4` and
+`3a742416abe2`). All four pass, one run each. The wall clocks of the two-node
+examples include compiling the AITER modules.
+
+| Example | Verdict | `k3_kl` | Reference | Δ | Wall clock |
+|---|---|---|---|---|---|
+| DAPO Qwen3-30B-A3B fully async, vLLM, one node | PASS | 0.00164 | 0.00157 ×/÷3 | +4.3% | 12.9 min |
+| SDDD Eagle3 smoke | PASS | loss 39.1, position 0: 13.5 | bounds 29–60, 10–20 | | 0.8 min |
+| DAPO Qwen3-30B-A3B fully async, ATOM, two nodes | PASS | 0.00171 | 0.00157 ×/÷3 | +8.8% | 29.3 min |
+| GRPO Qwen3-30B-A3B, ATOM, two nodes | PASS | 0.00184 | 0.0017 ×/÷3 | +8.4% | 30.4 min |
+
+On 2026-12-17, the release recipe at `9d82aa8` (since then,
+`docker/Dockerfile.release` and `release/` have changed only in this file and in
+which commit `release/build_image.sh` records) was built without
+GPUs with `release/build_image.sh` on its default base (registry digest
+`sha256:d25fe72536cb…`) in 26 minutes, and given its AITER kernels with
+`release/precompile_kernels.sh` (image `3ac805a6b8e5`). A first build stopped
+in the AtomRL step: AtomRL's requirement `accelerate>=1.16`, added on main, let
+pip replace the base's ROCm build of PyTorch with `2.16.0+cu132` from PyPI,
+because the base's PyTorch requires a Triton build that the base does not ship,
+and the Apex build then failed. The recipe now installs Accelerate and AtomRL
+without their dependencies and stops if PyTorch changes. In the image, AITER is
+at `9afd8548`, PyTorch `2.10.0+rocm7.2.4` and Triton 3.9.0 are the base's, and
+ATOM and AtomRL are `9d82aa8`. With AtomRL from `9d82aa8`, examples 1, 2,
+5, 6 and 7 ran on that image on 8 MI355X GPUs. Examples 1, 2, 5 and 6 pass, one
+run each. Example 7 fails in both of its runs on its step-1 entropy, which is
+below the catalog's band of 0.59–1.25; its `k3_kl` is inside its band.
+
+| Example | Verdict | `k3_kl` | Reference | Δ | Wall clock |
+|---|---|---|---|---|---|
+| 1 DAPO Qwen3-8B, vLLM BF16 | PASS | 0.00107 | 0.00110 ±30% | −2.6% | 3.9 min |
+| 2 DAPO Qwen3-8B, vLLM FP8 rollout | PASS | 0.00476 | 0.00481 ±30% | −1.0% | 3.8 min |
+| 5 DAPO Qwen3-8B, ATOM BF16 | PASS | 0.00107 | 0.000954 ±50% | +11.7% | 9.1 min |
+| 6 DAPO Qwen3-30B-A3B, vLLM | PASS | 0.00158 | 0.00144 ±50% | +9.6% | 9.1 min |
+| 7 DAPO Qwen3-30B-A3B, Megatron EP=8 | FAIL, entropy 0.569 | 0.00160 | 0.00161 ±50% | −0.6% | 7.9 min |
+| 7, second run | FAIL, entropy 0.551 | 0.00154 | 0.00161 ±50% | −4.2% | 7.9 min |
+
+Example 7's entropy moves with the ATOM sources, which this change does not
+touch, and from run to run. Its band in the catalog is 0.92 ±36% (0.589 to
+1.251). On the same image with the same AtomRL and ATOM replaced through
+`--atom-src`, example 7 passed in every run with the ATOM of the 261209b image
+(`05d76146e`, 0.657) and with main's ATOM at `e8f2357d2`, `69cdc3e1`,
+`dc4ab7ae`, `cb2ebb33`, `b7065c48`, `ef1818e2`, `3381c7e0`, `10fb33f8d` and
+`ba306b728`. With main's ATOM at `9b009e92` it failed in its first run (0.567)
+and passed in the next two; with the image's own ATOM, `cb55b491`, it failed
+in both runs above (0.569 and 0.551) and passed in the next three (0.681, 0.772
+and 0.796), and with the same commit through `--atom-src` it passed three times
+(0.832, 0.591 and 1.072). On image `746db4f70e99`, whose ATOM is `05d76146e`, it
+passed twice (0.693 and 0.682). Revisions near the band's
+floor were run again on 2026-12-18, interleaved:
+
+| ATOM | Runs | Step-1 entropy | Verdict |
+|---|---|---|---|
+| `cb2ebb33` | 4 | 0.679, 0.664, 0.835, 0.647 | 4 PASS |
+| `b7065c48` | 2 | 0.636, 0.833 | 2 PASS |
+| `ef1818e2` (ROCm/ATOM#4457) | 5 | 0.618, 0.614, 0.634, 0.682, 0.648 | 5 PASS |
+| `3381c7e0` (ROCm/ATOM#4201) | 4 | 0.595, 0.670, 0.683, 0.600 | 4 PASS |
+| `10fb33f8d` | 2 | 0.613, 0.666 | 2 PASS |
+| `ba306b728` | 2 | 0.641, 0.637 | 2 PASS |
+| `9b009e92` | 3 | 0.567, 0.681, 0.676 | 1 FAIL, 2 PASS |
+| `cb55b491`, the image's own ATOM | 5 | 0.569, 0.551, 0.681, 0.772, 0.796 | 2 FAIL, 3 PASS |
+| `cb55b491` through `--atom-src` | 3 | 0.832, 0.591, 1.072 | 3 PASS |
+
+`e8f2357d2`, `69cdc3e1` and `dc4ab7ae` ran once each (0.753, 0.768 and 0.844).
+The revisions with ROCm/ATOM#4457 and ROCm/ATOM#4201 pass in every run, two
+runs at `3381c7e0` within 0.011 of the floor, and so do `10fb33f8d` and
+`ba306b728`, the two changes to `atom/` between `3381c7e0` and `9b009e92`. No
+revision fails in every run: `9b009e92` failed once in three runs, and
+`cb55b491`, which main reached 17 `atom/` commits after `9b009e92`, failed its
+first two runs as the image's own ATOM and passed the next three, and all three
+through `--atom-src`. Across all these runs the step-1 entropy spans 0.551 to
+1.072, so a single run near the band's floor can fail on run-to-run spread
+alone. `k3_kl` stayed inside its band in every run.
+
+On 2026-12-17, the Kimi K3 SDDD example's Dockerfile, which runs the release
+AITER step with its own pin `c813348a`, was built without GPUs. Its default base,
+`rocm/atom-dev:latest` as present on the build node (image ID `ea74fa0b05d8`,
+AITER `b9e08dac`), fails the `apt-get install` step, which this change does not
+touch: the image's `rccl` does not satisfy its `rocm-hip`. With that step
+removed (the four packages it installs are already the newest in that image),
+the AITER step moved the checkout to `c813348a` with its submodules, removed
+the 146 kernels the base had compiled, and kept Triton 3.8.0 with its `RECORD`
+SHA-256 unchanged (`9c9a56216461ad91…`); `import aiter, triton, torch` works
+in that layer. The next step then stopped the build as intended:
+`pip install -e ./atomrl` replaced the ROCm build of PyTorch 2.10.0 with
+`2.16.0+cu132` from PyPI, which the Dockerfile's PyTorch check refused. That
+step now installs AtomRL without its dependencies, as the release recipe now
+does. On 2026-12-18 the Dockerfile as of `1b6177661`, which differs from this
+change's only in running `apt-get install` when one of its four packages is
+missing, built on the same base in 4 minutes (image `523e1e15ef70`): apt did
+not run, PyTorch stayed `2.10.0+rocm7.2.4.git3d3aa833` across the AtomRL step,
+Accelerate is 1.16.0, and the image's own checks passed (ROCm PyTorch; ATOM and
+AtomRL from the checkout; Ray, OmegaConf, ZeroMQ and Mooncake import;
+`selfcheck/preflight.py`). On `rocm/atom-dev:vllm-latest` (`de0921825d3e`), the
+AITER step fails with the Dockerfile from main as with this one:
+`pip install -r requirements.txt` replaces the base's FlyDSL 0.5.3 with 0.5.0
+and leaves an installation pip cannot uninstall, and AITER `c813348a`'s
+`setup.py` then fails to reinstall FlyDSL 0.5.0 for the editable install. On
+its default base the example builds only with the `apt-get install` step
+skipped, as above.
+
+On 2026-12-18, `docker/Dockerfile.lumen` as of `4ecfb4afe`, which installs
+Accelerate and AtomRL without their dependencies, was built without GPUs on its
+default base `rocm/atom-dev:latest` (image ID `ea74fa0b05d8`) in 3 minutes
+(image `ff16af7cb748`). PyTorch stayed `2.10.0+rocm7.2.4.git3d3aa833` across the
+AtomRL step and the image's ROCm check passed; Accelerate is 1.16.0.
+This change leaves `docker/Dockerfile.lumenrelease` as it is on main. Built
+without GPUs on its Python 3.10 base, its MORI step, the same as on main,
+fails in pip's isolated build, and Accelerate 1.16, which AtomRL requires,
+does not install on Python 3.10.
+
+Every t0, t1 and t2 example on the release image has a run at `9afd8548` above.
+The four plugin examples of tier t1, which use their own images, and the long-tier
+examples were not run. The references come from
+the 261125 runs with AITER `c813348a`, and example 4's `k3_kl` has moved with
+the AITER revision before (see the notes below).
+
+## Previous release: 261125
 
 | | |
 |---|---|
@@ -212,7 +441,7 @@ twice the vLLM example's.
 
 ## Stability across builds
 
-DAPO `k3_kl` on every image built so far from the ATOM repository, against the reference:
+Historical DAPO `k3_kl` measurements through 261125, compared with the reference:
 
 | # | Reference (n runs) | 2026-11-16, local build | 2026-11-17, local build | 2026-11-17, published | 2026-11-19, published | 2026-11-26, local build |
 |---|---|---|---|---|---|---|
@@ -240,14 +469,18 @@ deviation of a run from that mean.
 |---|---|---|---|---|---|
 | 1 | 0.00112 / 0.00107 / 0.00112 | 0.00110 | 2.6% | 0.628 | ±30% / ±25% |
 | 2 | 0.00471 / 0.00485 / 0.00485 | 0.00481 | 2.0% | 0.791 | ±30% / ±25% |
-| 3 | 0.00481 / 0.00373 / 0.00375 | 0.00410 | 17.2% | 0.790 | ±30% / ±25% |
+| 3 | 0.00481 / 0.00373 / 0.00375 | 0.00410 | 17.2% | 0.790 | ±35% / ±25% |
 | 4 | 0.00460 / 0.00339 / 0.00426 / 0.00499 / 0.00271 | 0.00399 | 32.1% | 0.599 | ±50% / ±50% |
-| 5 | 0.000841 / 0.000993 / 0.00103 | 0.000954 | 11.8% | 0.667 | ±50% / ±60% |
+| 5 | 0.000841 / 0.000993 / 0.00103 | 0.000954 | 11.8% | 0.85 | ±50% / ±55% |
 | 6 | 0.00136 / 0.00157 / 0.00138 | 0.00144 | 9.2% | 0.620 | ±50% / ±60% |
-| 7 | 0.00166 / 0.00160 / 0.00157 | 0.00161 | 3.2% | 0.68 | ±50% / ±60% |
+| 7 | 0.00166 / 0.00160 / 0.00157 | 0.00161 | 3.2% | 0.92 | ±50% / ±36% |
 | 9 | 0.00158 / 0.00146 / 0.00154 | 0.00153 | 4.7% | 0.683 | ±50% / ±60% |
 
-Example 7's entropy reference is 0.68 since 2026-11-26 (Current release above).
+The references and tolerances are the catalog's (`examples/DAPO/examples.yaml`).
+It later widened two `entropy` checks for step-1 noise: example 5's to
+0.85 ±55% (0.667, 0.67, 0.78 and 1.27 across runs of the same code) and
+example 7's to 0.92 ±36%, 0.589 to 1.251 (0.597 to 1.243 on the pinned model
+and the 261125 stack).
 
 `rollout_corr/k3_kl` is the primary criterion; `entropy` is a coarse secondary check;
 `rollout_corr/kl` must stay within a factor of 10 of its reference. A run also needs
@@ -268,6 +501,7 @@ position 0 and 36.0–44.2 in total.
 
 | Date | Image | Change | Result |
 |---|---|---|---|
+| 2026-12-16 | `atomrl:…-261209b` with AITER `9afd8548` (local) | AITER `9afd8548` (ROCm/aiter#9702) on the 261209b image | DAPO examples 1–7 and 9: 8 / 8 PASS |
 | 2026-11-26 | `atomrl:…-261125` (local build) | flash-attention 2.8.3 and `ATOM_COMMIT` added to the first build; GRPO two-node launcher and config changes, the RDMA reload check, example 7's entropy band; Megatron native keeps TE's fused attention | 16 / 16 PASS (example 7 again on the final image) |
 | 2026-11-25 | `atomrl:…-261125` (local build) | Base `vllm-v0.31.0-nightly_20261119` (ROCm 7.2.4, vLLM 0.31), AITER `c813348a`, megatron-core 0.18.2; four recipe fixes (base pin, `MORI_SHA`, entrypoint, megatron-core) | 13 / 16 PASS (first build); example 7 entropy; GRPO two-node: no `flash_attn`, `expandable_segments`, AITER custom all-gather |
 | 2026-11-19 | `atomrl:…-261119` (published) | AITER `2037a7711` (ROCm/aiter#7640) and flydsl 0.5.0; ATOM with ROCm/ATOM#3058 baked in, so the ATOM two-node examples need no `--atom-src` | 16 / 16 PASS |
@@ -298,7 +532,7 @@ Findings from those rounds that still apply:
   trains well. Training quality is measured by the long runs in
   [asynchronous training](../atomrl-docs/docs/source/advance/async_training.md#results) and
   [FlowGRPO](../examples/FlowGRPO/README.md).
-- The current release was run once per example; spreads come from 2026-09-21.
+- The 261125 results report one run per example. Spreads come from 2026-09-21.
 - Example 4 sat below the 0.00271–0.00499 range of its reference runs on every image built
   from the ATOM repository before 261125: 0.00253–0.00268 with AITER `ff745fb09` and
   0.00204–0.00256 over three runs with `2037a7711`; with `c813348a` it gave 0.00282 and 0.00261, inside
