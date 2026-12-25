@@ -931,8 +931,8 @@ class PassTimes:
 def _log_preemption(seq: Sequence, total: int, num_waiting: int) -> None:
     """Say that a request gave its KV back; the first 16, then every 100th.
 
-    No other log line names it: on a P/D decode engine it is a prefill
-    of the context on the decode side, which slows every DP rank.
+    No other log line names it. On a P/D decode engine the context is then
+    prefilled again on the decode side, less what the prefix cache still holds.
     """
     if total > 16 and total % 100:
         return
