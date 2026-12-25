@@ -491,5 +491,5 @@ class TestStructuredResponsesSeeding:
         sent, _kwargs = server.generate[0]
         assert configured == ['{"type": "object"}']
         # The engine is handed the encoded ids, and does not tokenize again.
-        assert sent == [0] * LONG_PROMPT_TOKENS
+        assert list(sent) == [0] * LONG_PROMPT_TOKENS
         assert seeds[0] == "<long prompt>"

@@ -335,7 +335,7 @@ class TestResponsesEndpoint:
         response = _responses({"input": _user_image()})
 
         assert response.status_code == 200, response.text
-        assert [(t, d) for t, d, _kw in server.multimodal] == [(TOKENS, DATA)]
+        assert [(list(t), d) for t, d, _kw in server.multimodal] == [(TOKENS, DATA)]
         assert server.generate == []
         conversation, media = server.prepared[0]
         assert conversation[-1]["content"] == [
@@ -350,7 +350,7 @@ class TestResponsesEndpoint:
         assert response.status_code == 200, response.text
         assert "response.completed" in response.text
         prompt, kwargs = server.setup[0]
-        assert prompt == TOKENS
+        assert list(prompt) == TOKENS
         assert kwargs["multimodal_data"] == DATA
 
     @pytest.mark.parametrize("kind", ["function_call", "custom_tool_call"])
@@ -434,7 +434,7 @@ class TestMessagesEndpoint:
         response = _messages([{"type": "text", "text": "what?"}, _base64_image()])
 
         assert response.status_code == 200, response.text
-        assert [(t, d) for t, d, _kw in server.multimodal] == [(TOKENS, DATA)]
+        assert [(list(t), d) for t, d, _kw in server.multimodal] == [(TOKENS, DATA)]
         assert server.generate == []
         conversation, media = server.prepared[0]
         assert conversation[-1]["content"] == [
@@ -456,10 +456,10 @@ class TestMessagesEndpoint:
         if stream:
             assert "event: message_stop" in response.text
             prompt, kwargs = server.setup[0]
-            assert prompt == TOKENS
+            assert list(prompt) == TOKENS
             assert kwargs["multimodal_data"] == DATA
         else:
-            assert [(t, d) for t, d, _kw in server.multimodal] == [(TOKENS, DATA)]
+            assert [(list(t), d) for t, d, _kw in server.multimodal] == [(TOKENS, DATA)]
         conversation, _media = server.prepared[0]
         assert conversation[-1]["role"] == "tool"
         assert conversation[-1]["content"] == [{"type": "image"}]

@@ -112,6 +112,7 @@ def server(monkeypatch):
         encode=lambda text, **_kw: [1, 2],
         decode=lambda _ids, **_kw: "tail",
         eos_token_id=2,
+        apply_chat_template=lambda _messages, **_kw: "x",
     )
     monkeypatch.setattr(api_server, "tokenizer", tokenizer)
     config = MockConfig(
@@ -120,6 +121,7 @@ def server(monkeypatch):
     config.enable_rapidserve = False
     config.end_token_ids = [2]
     config.enable_dp_attention = True
+    config.generation_config = None
     engine = SimpleNamespace(
         io_processor=InputOutputProcessor(config, tokenizer, BLOCK),
         core_mgr=_core_mgr(),
@@ -167,6 +169,15 @@ def _decode_leg_body(path, ids, i, field="prompt_token_ids", stream=True):
     return json.dumps(body).encode()
 
 
+def _text_body(path, stream):
+    """A request whose prompt the server tokenizes itself."""
+    if path == "/v1/responses":
+        body = {"input": "x", "max_output_tokens": 64}
+    else:
+        body = {"messages": [{"role": "user", "content": "x"}], "max_tokens": 64}
+    return json.dumps({"model": "m", "stream": stream, **body}).encode()
+
+
 async def _open_stream(path, body, sent, i):
     chunks = [{"type": "http.request", "body": body, "more_body": False}]
 
@@ -207,10 +218,12 @@ async def _open_stream(path, body, sent, i):
         ("/v1/completions", "prompt"),
         ("/beta/completions", "prompt_token_ids"),
         ("/beta/completions", "prompt"),
+        ("/v1/messages", None),
+        ("/v1/responses", None),
     ],
 )
 @pytest.mark.parametrize("stream", [True, False])
-def test_in_flight_decode_leg_holds_no_token_sized_list(
+def test_an_in_flight_request_holds_no_token_sized_list(
     server, monkeypatch, path, field, stream
 ):
     mgr = server.core_mgr
@@ -218,15 +231,26 @@ def test_in_flight_decode_leg_holds_no_token_sized_list(
     preprocess = server.io_processor.preprocess
 
     def spy(prompt, *args, **kwargs):
-        prompts.append(type(prompt))
+        prompts.append(type(getattr(prompt, "token_ids", prompt)))
         return preprocess(prompt, *args, **kwargs)
 
     monkeypatch.setattr(server.io_processor, "preprocess", spy)
 
+    monkeypatch.setattr(
+        api_server.tokenizer,
+        "encode",
+        lambda text, **_kw: list(range(3, NUM_PROMPT_TOKENS + 3)),
+    )
+
     async def run():
         ids = list(range(3, NUM_PROMPT_TOKENS + 3))
         bodies = [
-            _decode_leg_body(path, ids, i, field, stream) for i in range(IN_FLIGHT)
+            (
+                _text_body(path, stream)
+                if field is None
+                else _decode_leg_body(path, ids, i, field, stream)
+            )
+            for i in range(IN_FLIGHT)
         ]
         del ids
         sent = [[] for _ in range(IN_FLIGHT)]

@@ -17,6 +17,7 @@ producer/consumer workers, CPU buffers in place of HBM and the NIC).
 import asyncio
 import json
 import time
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -1827,12 +1828,20 @@ def test_p_answers_when_scheduled_and_ends_the_body_when_the_prefill_ends(
             "dp_rank": 2,
         }
         body = {"kv_transfer_params": kv, "prompt_token_ids": out["prompt_token_ids"]}
-        response = api._nonstream_response(body, out)
+
+        class Sent(dict):
+            "A body a weak reference can watch."
+
+        sent = Sent(body)
+        held = weakref.ref(sent)
+        response = api._nonstream_response(sent, out)
+        del sent
         assert response.headers[api.EARLY_HANDOFF_HEADER] == "1"
         assert response.media_type == "application/x-ndjson"
         it = response.body_iterator
         line1 = await it.__anext__()
         assert json.loads(line1) == body
+        assert held() is None, "the prefill still runs: its ids are not kept"
         line2 = asyncio.ensure_future(it.__anext__())
         await asyncio.sleep(0.05)
         assert not line2.done(), "line 2 must wait for the end of the prefill"

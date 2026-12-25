@@ -939,7 +939,7 @@ def _prepare_multimodal_inputs(
     messages: list[Any],
     chat_template_kwargs: dict[str, Any],
     tools: Any = None,
-) -> tuple[list[int], dict[str, Any]]:
+) -> tuple[list[int] | array.array, dict[str, Any]]:
     # The images arrive decoded: the processor's media loader reads any
     # source it is given, server paths included.
     conversation, media = parse_chat_messages(
@@ -955,7 +955,7 @@ def _prepare_multimodal_inputs(
             ]
         )
     )
-    return prepare_multimodal_inputs(
+    token_ids, multimodal_data = prepare_multimodal_inputs(
         _get_engine_config(),
         _get_multimodal_processor(),
         conversation,
@@ -963,6 +963,7 @@ def _prepare_multimodal_inputs(
         chat_template_kwargs,
         tools=tools,
     )
+    return pack_token_ids(token_ids), multimodal_data
 
 
 # ── Batched stream dispatch ──────────────────────────────────────────────
@@ -1374,8 +1375,11 @@ def _nonstream_response(body: dict[str, Any], final_output: dict[str, Any]):
         return JSONResponse(content=body)
 
     async def lines():
+        nonlocal body
         try:
-            yield json.dumps(body, separators=(",", ":")) + "\n"
+            line = json.dumps(body, separators=(",", ":")) + "\n"
+            body = None  # it may echo the prompt's ids, and the prefill still runs
+            yield line
             done = await asyncio.shield(early.task)
             yield json.dumps({EARLY_HANDOFF_DONE_KEY: done}) + "\n"
         except BaseException:
@@ -1927,7 +1931,7 @@ def _prepare_prompt(
     *,
     tools,
     preserve_tool_call_arguments: bool,
-) -> tuple[PrefixEncoding | list[int], str]:
+) -> tuple[PrefixEncoding | list[int] | array.array, str]:
     """Render and tokenize the engine's way, in one executor step for
     ``/v1/messages`` and ``/v1/responses``.
 
@@ -1944,7 +1948,10 @@ def _prepare_prompt(
         preserve_tool_call_arguments=preserve_tool_call_arguments,
         **template_kwargs,
     )
-    return engine.io_processor.encode_prompt(prompt), prompt
+    encoded = engine.io_processor.encode_prompt(prompt)
+    if isinstance(encoded, PrefixEncoding):
+        return encoded._replace(token_ids=pack_token_ids(encoded.token_ids)), prompt
+    return pack_token_ids(encoded), prompt
 
 
 def _renders_without_mid_system(
@@ -1980,7 +1987,7 @@ async def _prepare_engine_input(
     *,
     tools,
     kv_transfer_params: dict[str, Any] | None,
-) -> tuple[PrefixEncoding | list[int], dict[str, Any] | None, bool]:
+) -> tuple[PrefixEncoding | list[int] | array.array, dict[str, Any] | None, bool]:
     """``(engine_input, multimodal_data, starts_in_reasoning)`` for
     ``/v1/messages`` and ``/v1/responses``: a request with images prepared as
     on the chat path, one without through ``_prepare_prompt``."""
