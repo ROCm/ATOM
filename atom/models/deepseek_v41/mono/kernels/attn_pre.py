@@ -124,6 +124,8 @@ from atom.mono.device.ops import (
     ld_dev,
     ld_f32,
     ld_i32,
+    lds_struct,
+    lds_union,
     load_ptr64,
     pin_v,
     rows_to_lds,
@@ -3042,20 +3044,6 @@ def run_attn_pre(
             nbg = preg(c["sym"], pl, "nbg")
             for t in range(first_task(bid, NORM0), s, BLOCKS):
                 normed_row_from(c, nbg, t, own_n)
-
-
-def lds_struct(name, fields):
-    """An ``fx.struct`` of ``fields`` (name -> array type), in that order."""
-    return fx.struct(
-        type(name, (), {"__annotations__": fields, "__module__": __name__})
-    )
-
-
-def lds_union(name, members):
-    """An ``fx.union`` of ``members`` (name -> struct)."""
-    return fx.union(
-        type(name, (), {"__annotations__": members, "__module__": __name__})
-    )
 
 
 def iw_lds(key: AttnPreBuild, lds: dict):

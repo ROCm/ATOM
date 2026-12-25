@@ -36,8 +36,11 @@ sizes:
 
 import json
 import os
+import re
 import subprocess
 import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 import torch
@@ -93,8 +96,13 @@ from atom.model_ops.spec_sampling.verify.renorm import (
     top_k_top_p_renorm_from_tile_stats as renorm,
 )
 from atom.mono.device import target
-from atom.mono.runtime.abi import KernelAbi
-from atom.mono.runtime.code_objects import kernel_names, launcher_refusal
+from atom.mono.runtime.abi import KernelAbi, python_signature
+from atom.mono.runtime.code_objects import (
+    kernel_names,
+    launcher_code_objects,
+    launcher_refusal,
+    launcher_resources,
+)
 
 #: A deployment's LM head logits: the verify takes bf16 alone.
 LOGIT_FORMAT = logit_format(torch.bfloat16)
@@ -121,6 +129,26 @@ NUM_COMPUTE_UNITS = 256
 #: (`shares_rows`: the 16-byte global LDS DMA, the blocks in a CU's LDS);
 #: none elsewhere, where the batches take another form.
 SURVIVORS_GROUPS = ("survivors", "survivor_sample")
+
+
+def test_markov_planes_bind_zero_stride_for_one_previous_id(monkeypatch):
+    monkeypatch.setattr(planes, "compute_units", lambda _: NUM_COMPUTE_UNITS)
+    monkeypatch.setattr(planes, "balanced_cta_grid", lambda *args, **kwargs: (1, 1, 1))
+    vocab_size = 64
+    base = torch.empty((1, vocab_size), dtype=torch.bfloat16)
+    prev_ids = torch.empty_strided((1,), (2**32,), dtype=torch.int32)
+    weights = torch.empty((vocab_size, 128), dtype=torch.bfloat16)
+    temperatures = torch.empty((1,), dtype=torch.float32)
+    keys = torch.empty((1, planes.plane_ids(vocab_size)), dtype=torch.int16)
+    lows = torch.empty_like(keys)
+    stats_out = torch.empty((1, planes.tile_count(vocab_size), planes.STAT_WORDS))
+
+    launcher, *args = planes.launch_args(
+        base, prev_ids, weights, weights, temperatures, keys, lows, None, stats_out
+    )
+    bound = python_signature(launcher).bind(*args).arguments
+    assert bound["prev_ids"] == prev_ids.data_ptr()
+    assert bound["prev_ids_stride"] == 0
 
 
 def _geometries():
@@ -195,11 +223,15 @@ def _race_builds():
                     )
 
 
-def _plane_builds(markov_rank):
-    """The Markov planes' launchers of a drafter of ``markov_rank``."""
-    for num_waves in planes._fitting_wave_counts(markov_rank, ROW_LAYOUT, LOGIT_FORMAT):
+def _compile_planes(arch, markov_rank):
+    """Compile the Markov planes and check the LDS and copy instruction paths."""
+    count = 0
+    num_copy_checks = 0
+    for num_waves in planes._fitting_wave_counts(
+        markov_rank, ROW_LAYOUT, LOGIT_FORMAT, use_async_copy=arch == "gfx1250"
+    ):
         for has_run_maxima in (False, True):
-            yield planes.build_tile_stats(
+            launcher = planes.build_tile_stats(
                 markov_rank,
                 False,
                 ROW_LAYOUT,
@@ -209,7 +241,160 @@ def _plane_builds(markov_rank):
                 num_waves,
                 has_run_maxima,
                 True,
+                use_async_copy=arch == "gfx1250",
             )
+            _compile_launcher(launcher)
+            _check_plane_staging(launcher, arch, markov_rank, num_waves)
+            if (
+                markov_rank == 256
+                and num_waves == planes.max_cta_waves(markov_rank)
+                and not has_run_maxima
+            ):
+                _check_plane_copy_instructions(launcher, arch, num_waves)
+                num_copy_checks += 1
+            count += 1
+    assert count, markov_rank
+    if markov_rank == 256:
+        assert num_copy_checks == 1, arch
+    if markov_rank == 256 or arch == "gfx1250":
+        _check_singleton_dispatch(arch, markov_rank)
+
+
+def _check_singleton_dispatch(arch, rank):
+    """Check the launch selector and emitted code with a CTA on every CU."""
+    num_waves = planes.max_cta_waves(rank)
+    vocab_size = NUM_COMPUTE_UNITS * num_waves * planes.tile_ids()
+    weights = torch.empty((vocab_size, rank), dtype=torch.bfloat16, device="meta")
+    cases = (1, 2) if arch == "gfx1250" and rank == 256 else (1,)
+    balanced_cta_grid = planes.balanced_cta_grid
+    routes = []
+
+    def record_grid(*args, **kwargs):
+        routes.append(kwargs["use_async_copy"])
+        return balanced_cta_grid(*args, **kwargs)
+
+    for num_tokens in cases:
+        direct_singleton = arch == "gfx1250" and rank == 256 and num_tokens == 1
+        use_async_copy = arch == "gfx1250" and not direct_singleton
+        base = torch.empty(
+            (num_tokens, vocab_size), dtype=torch.bfloat16, device="meta"
+        )
+        ids = torch.empty(num_tokens, dtype=torch.int32, device="meta")
+        temperatures = torch.empty(num_tokens, dtype=torch.float32, device="meta")
+        keys = torch.empty(
+            (num_tokens, planes.plane_ids(vocab_size)), dtype=torch.int16, device="meta"
+        )
+        lows = torch.empty_like(keys)
+        stats_out = torch.empty(
+            (num_tokens, planes.tile_count(vocab_size), planes.STAT_WORDS),
+            device="meta",
+        )
+        routes.clear()
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(planes, "compute_units", lambda _: NUM_COMPUTE_UNITS)
+            patch.setattr(planes, "balanced_cta_grid", record_grid)
+            launch, *_ = planes.launch_args(
+                base, ids, weights, weights, temperatures, keys, lows, None, stats_out
+            )
+        assert routes == [use_async_copy]
+        _compile_launcher(launch)
+        (symbol,) = kernel_names(launch)
+        assert ("_direct_singleton1" in symbol) == direct_singleton, symbol
+        _check_plane_staging(
+            launch, arch, rank, num_waves, direct_singleton=direct_singleton
+        )
+        if arch == "gfx1250" and rank == 256:
+            _check_plane_copy_instructions(
+                launch, arch, num_waves, direct_singleton=direct_singleton
+            )
+
+
+def _check_plane_staging(
+    launcher, arch, markov_rank, num_waves, *, direct_singleton=False
+):
+    """Check the compiled LDS allocation for the staged and direct epilogues."""
+    embedding_words, base_words = planes._buffer_words(
+        markov_rank, ROW_LAYOUT, LOGIT_FORMAT, num_waves
+    )
+    temperature_words = 2 * target.wave_size()
+    input_buffers = (
+        max(2 * embedding_words, 1),
+        2 * base_words,
+        temperature_words,
+        num_waves * temperature_words if embedding_words else 1,
+    )
+    input_bytes = sum(16 * ((words + 3) // 4) for words in input_buffers)
+    (resources,) = launcher_resources(launcher)
+    layout = planes._lds_layout(
+        markov_rank,
+        ROW_LAYOUT,
+        LOGIT_FORMAT,
+        num_waves,
+        arch == "gfx1250" and not direct_singleton,
+    )
+    declared_bytes = planes.lds_bytes(layout)
+    emitted_bytes = resources["lds"]
+    if (
+        arch == "gfx1250"
+        and not direct_singleton
+        and num_waves == planes.max_cta_waves(markov_rank)
+    ):
+        # The expected layout is independent of the staging gate.
+        expected_bytes = input_bytes + 8 * planes._stage_words(num_waves)
+        assert declared_bytes == expected_bytes, (
+            num_waves,
+            declared_bytes,
+            expected_bytes,
+        )
+        assert emitted_bytes == expected_bytes, (
+            num_waves,
+            emitted_bytes,
+            expected_bytes,
+        )
+    else:
+        assert declared_bytes == input_bytes, (num_waves, declared_bytes, input_bytes)
+        assert emitted_bytes == input_bytes, (num_waves, emitted_bytes, input_bytes)
+
+
+def _check_plane_copy_instructions(
+    launcher, arch, num_waves, *, direct_singleton=False
+):
+    """Check the widest production rank-256 build's input-copy routes."""
+    assert num_waves == 8
+    (code_object,) = launcher_code_objects(launcher)
+    rocm = Path(os.environ.get("ROCM_PATH") or "/opt/rocm")
+    with TemporaryDirectory() as tmp:
+        binary = Path(tmp) / "markov.hsaco"
+        binary.write_bytes(code_object)
+        asm = subprocess.check_output(
+            [rocm / "llvm/bin/llvm-objdump", "-d", f"--mcpu={arch}", binary],
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=30,
+        )
+    if arch == "gfx1250":
+        if direct_singleton:
+            assert "global_load_async_to_lds_" not in asm
+        else:
+            # Prologue, first prefetch, and trip-loop prefetch each emit one
+            # base-logit quad and six dword copies: four W1, one ID, one temperature.
+            assert asm.count("global_load_async_to_lds_b128") >= 3, asm.count(
+                "global_load_async_to_lds_b128"
+            )
+            assert asm.count("global_load_async_to_lds_b32") >= 18, asm.count(
+                "global_load_async_to_lds_b32"
+            )
+            assert asm.count("s_wait_asynccnt") >= 2
+        # Buffer copies load through a descriptor into VGPRs, then store
+        # those same registers to LDS.
+        assert re.search(
+            r"\bbuffer_load_b128\s+(v\[\d+:\d+\]),[^\n]*\n"
+            r"(?:[^\n]*\n){0,4}\s*ds_store_b128\s+[^,\n]+,\s*\1(?=\s)",
+            asm,
+        )
+    else:
+        assert "global_load_async_to_lds_" not in asm
+        assert re.search(r"\bbuffer_load_dword(?:x4)?\b[^\n]*\blds\b", asm)
 
 
 def _fused_builds(vocab_size):
@@ -345,7 +530,6 @@ BUILDS = {
     "stats": _stats_builds,
     "renorm": _renorm_builds,
     "chain": _chain_builds,
-    "planes": _plane_builds,
     "fused": _fused_builds,
     "split": _split_builds,
     "across": _across_builds,
@@ -385,15 +569,19 @@ def _groups():
     return groups
 
 
+def _compile_launcher(launcher):
+    refusal = launcher_refusal(launcher, KernelAbi.of_launcher(launcher))
+    assert refusal is None, (kernel_names(launcher), refusal)
+    print("BUILT " + ",".join(kernel_names(launcher)), flush=True)
+
+
 def _compile_group(arch, name, *args):
     """This process's builds (``BUILDS[name](*args)``) for the target
     ``arch``, each compiled and held to the build gate; a line a build."""
     assert target.arch() == arch, (target.arch(), arch)
     count = 0
     for launcher in BUILDS[name](*args):
-        refusal = launcher_refusal(launcher, KernelAbi.of_launcher(launcher))
-        assert refusal is None, (kernel_names(launcher), refusal)
-        print("BUILT " + ",".join(kernel_names(launcher)), flush=True)
+        _compile_launcher(launcher)
         count += 1
     assert count or name in SURVIVORS_GROUPS or name == "race", (name, args)
 
@@ -427,4 +615,9 @@ def test_every_deployed_build_compiles_on_each_target(arch, group):
 
 
 if __name__ == "__main__":
-    _compile_group(*json.loads(sys.argv[1]))
+    arch, name, *args = json.loads(sys.argv[1])
+    assert target.arch() == arch, (target.arch(), arch)
+    if name == "planes":
+        _compile_planes(arch, *args)
+    else:
+        _compile_group(arch, name, *args)

@@ -163,6 +163,11 @@ def _lds_dma_issued(r, byte, lds, size, aux, offset, base):
     )
 
 
+def lds_lane_byte(lds, size: int):
+    """Byte address of this lane's slot in a wave's LDS destination."""
+    return fx.Int32(fx.ptrtoint(lds)) + fx.Int32(gpu.lane_id()) * size
+
+
 def _lds_copy(r, byte, lds, size, aux, offset, base):
     """``lds_dma``'s copy through registers: the lane's ``size`` bytes (a
     multiple of 4) at byte ``base`` + ``byte`` + ``offset`` of ``r`` by a
@@ -179,7 +184,7 @@ def _lds_copy(r, byte, lds, size, aux, offset, base):
         as_ir_value(fx.Int32(base)),
         aux=aux,
     )
-    at = fx.Int32(fx.ptrtoint(lds)) + fx.Int32(gpu.lane_id()) * size + offset
+    at = lds_lane_byte(lds, size) + offset
     llvm.store(
         v, llvm.inttoptr(ir.Type.parse("!llvm.ptr<3>"), as_ir_value(at)), alignment=4
     )
@@ -1352,6 +1357,20 @@ def words4(ptr, at, cache_modifier=0):
         bo.buffer_load(
             rsrc(ptr), at, vec_width=4, dtype=T.i32, cache_modifier=cache_modifier
         )
+    )
+
+
+def lds_struct(name, fields):
+    """An LDS struct of the given named fields, in order."""
+    return fx.struct(
+        type(name, (), {"__annotations__": fields, "__module__": __name__})
+    )
+
+
+def lds_union(name, members):
+    """An LDS union of the given named member structs."""
+    return fx.union(
+        type(name, (), {"__annotations__": members, "__module__": __name__})
     )
 
 
