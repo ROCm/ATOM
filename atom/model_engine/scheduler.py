@@ -242,6 +242,9 @@ class ScheduledBatch:
     pool_progress_stamp: int | None = None
     # The PP head's number for the batch while tracepoints are armed, else 0.
     trace_seq = 0
+    # ATOM_DSPARK_PD_REPLY_AT_LAUNCH: the pass may reply when it is launched and
+    # send its ids after, under this tag (`first_tokens.HeldFirstTokens.offer`).
+    first_tokens_tag: int | None = None
 
     def __init__(
         self,
@@ -841,6 +844,12 @@ class ScheduledBatchOutput:
     alive until the transport thread replaces its previous result, putting
     pinned-memory allocator work on the next result's serialization path.
     """
+
+    # ATOM_DSPARK_PD_REPLY_AT_LAUNCH: the batch's tag on a reply whose ids
+    # (`first_tokens.TOKEN_LATER`) follow in a message of their own, and the most
+    # tokens a DP rank runs in the pass. None: the ids are here.
+    first_tokens_tag: int | None = None
+    first_tokens_rows: int = 0
 
     def __init__(
         self,
@@ -7062,7 +7071,11 @@ class Scheduler:
             if num_tokens - seq.num_prompt_tokens >= 1 and seq.first_token_time == 0.0:
                 seq.first_token_time = time.time()
                 tracing.first_token(seq)
-                if tracepoints.ON:
+                # Not here for an id still on the device: `HeldFirstTokens` does.
+                if (
+                    tracepoints.ON
+                    and getattr(fwd_output, "first_tokens_tag", None) is None
+                ):
                     tracepoints.note(tracepoints.D_FIRST, seq.id)
 
             # Counted here, not from `len(token_ids)` above: `new_tokens` is

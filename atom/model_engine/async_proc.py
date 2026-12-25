@@ -50,6 +50,7 @@ from atom.model_engine.collective_rpc import (
     checked_timeout,
     is_plain_rpc_value,
 )
+from atom.model_engine.first_tokens import FirstTokens, FirstTokenSender
 from atom.process_env import setup_model_runner_process
 from atom.utils import (
     engine_process_name,
@@ -143,6 +144,9 @@ class AsyncIOProc:
     # apart from the RPC loop's, and the failure the RPC loop raises for it.
     _kv_meta_lock = nullcontext()
     _side_kv_error: BaseException | None = None
+    # ATOM_DSPARK_PD_REPLY_AT_LAUNCH: sends the ids of a pass that replied when
+    # it was launched (`_bind_first_token_sink`).
+    _first_tokens: FirstTokenSender | None = None
 
     def __init__(
         self,
@@ -245,6 +249,8 @@ class AsyncIOProc:
                 target=self.recv_side_kv, args=(side_kv_addr,), daemon=True
             ).start()
         self._bind_early_output_sink()
+        if output_addr is not None and envs.ATOM_DSPARK_PD_REPLY_AT_LAUNCH:
+            self._bind_first_token_sink(output_addr)
         self.busy_loop()
 
     def _bind_early_output_sink(self) -> None:
@@ -264,10 +270,22 @@ class AsyncIOProc:
             if hasattr(runner, "early_output_sink"):
                 runner.early_output_sink = self.primary_output.send
 
+    def _bind_first_token_sink(self, output_addr: str) -> None:
+        """`ATOM_DSPARK_PD_REPLY_AT_LAUNCH`: give the runner a sender for the
+        sampled ids of a pass whose reply has gone ahead of them. A socket of
+        its own to the primary channel, since they leave from another thread
+        too; the manager takes them by their type (`FirstTokens`), so nothing
+        depends on which of the two sockets it reads first."""
+        self._first_tokens = FirstTokenSender(PushSender(output_addr).send)
+        for runner in self.runners:
+            runner.first_token_sink = self._first_tokens
+
     def exit(self):
         if not getattr(self, "still_running", True):
             return
         self.still_running = False
+        if self._first_tokens is not None:
+            self._first_tokens.stop()
         logger.debug(f"{self.label}: Shutting down runner...")
         for el in self.runners:
             el.exit()
@@ -337,6 +355,10 @@ class AsyncIOProc:
                 raise RuntimeError(
                     f"{self.label}: KV connector metadata sent beside a forward failed"
                 ) from self._side_kv_error
+            if self._first_tokens is not None and self._first_tokens.error is not None:
+                raise RuntimeError(
+                    f"{self.label}: a pass's sampled ids could not be sent"
+                ) from self._first_tokens.error
             payload = (
                 args[0] if len(args) == 1 and isinstance(args[0], RpcPayload) else None
             )
@@ -490,6 +512,9 @@ class AsyncIOProcManager:
         *args: Additional arguments forwarded to the runner constructor.
     """
 
+    # ATOM_DSPARK_PD_REPLY_AT_LAUNCH: the engine's `HeldFirstTokens`, given the
+    # ids that follow a reply on the thread that receives them.
+    first_tokens = None
     # The TP ranks on other nodes (tp_multinode.RemoteRanks), if any.
     remote_ranks = None
     # One PUSH socket per worker's side channel (`send_side_kv`), if any.
@@ -735,10 +760,22 @@ class AsyncIOProcManager:
                     continue
                 obj = output_socket.recv(copy=False)
                 obj = pickle.loads(obj)
+                if isinstance(obj, FirstTokens):
+                    self._first_tokens_arrived(obj)
+                    continue
                 self.outputs_queue.put_nowait(obj)
         finally:
             output_socket.close(linger=0)
             logger.debug(f"{self.label}: output thread exit")
+
+    def _first_tokens_arrived(self, tokens: FirstTokens) -> None:
+        try:
+            self.first_tokens.arrived(tokens)
+        except Exception as exc:
+            # Its requests would never be answered: end the engine, whose
+            # thread waits on this queue, as a worker's death does.
+            logger.exception(f"{self.label}: first tokens could not be handed out")
+            self.outputs_queue.put_nowait(SystemExit(f"first tokens: {exc}"))
 
     def process_kv_output_sockets(self, output_address: str, worker_id: int):
         """Receive KV output from each worker's dedicated channel."""
@@ -1047,6 +1084,22 @@ class AsyncIOProcManager:
         if self.while_forward is not None and not self._wake_queued:
             self._wake_queued = True
             self.outputs_queue.put_nowait(_WAKE)
+
+    def run_beside_forward(self, until: float, over) -> None:
+        """Engine thread, with no call outstanding while the device still runs
+        the last forward: until `time.monotonic()` reaches ``until``, or
+        ``over()``, call `while_forward` each time `wake` is called."""
+        while not over() and (left := until - time.monotonic()) > 0:
+            try:
+                out = self.outputs_queue.get(timeout=min(left, 0.005))
+            except queue.Empty:
+                continue
+            if isinstance(out, SystemExit):
+                raise out
+            if out is not _WAKE:
+                raise RuntimeError(f"{self.label}: a reply nothing waits for: {out!r}")
+            self._wake_queued = False
+            self.while_forward()
 
     def reply_arrived(self) -> bool:
         """Whether the reply a `call_func` waits for is already queued (a

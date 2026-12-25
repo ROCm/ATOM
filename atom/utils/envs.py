@@ -1209,6 +1209,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DSPARK_PD_IMMEDIATE_OUTPUT": lambda: _flag_env(
         "ATOM_DSPARK_PD_IMMEDIATE_OUTPUT"
     ),
+    # With ATOM_DSPARK_PD_IMMEDIATE_OUTPUT: a pass that finishes prompts replies
+    # when it is launched, as a pass of middle chunks does, so the engine
+    # schedules and prepares the next one while the device runs it. The sampled
+    # ids follow in a message of their own and only the output that carries them
+    # waits for it (`model_engine.first_tokens`). One stage, one runner a DP
+    # rank. 0 (default): the reply waits for the ids.
+    "ATOM_DSPARK_PD_REPLY_AT_LAUNCH": lambda: _flag_env(
+        "ATOM_DSPARK_PD_REPLY_AT_LAUNCH"
+    ),
+    # With it: how many ms before the end expected of such a pass the next one
+    # is scheduled, so that it still takes in what arrives and lands meanwhile.
+    # Must cover the engine's work between two passes. 0: at once.
+    "ATOM_DSPARK_PD_SCHEDULE_LEAD_MS": lambda: float(
+        os.getenv("ATOM_DSPARK_PD_SCHEDULE_LEAD_MS", "45")
+    ),
     # MiniMax-M3.1 DSpark draft context rows: project only the K/V rows of each
     # layer's `qkv_proj` (a row view of the same weight), not the query that the
     # context write drops. Default off for A/B.

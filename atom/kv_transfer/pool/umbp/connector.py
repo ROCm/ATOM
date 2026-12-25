@@ -124,6 +124,7 @@ class UmbpPoolConnectorScheduler(KVConnectorSchedulerBase):
     """Scheduler side: the block pool."""
 
     is_producer = False
+    takes_first_token_late = True
 
     def __init__(self, config: Any) -> None:
         self.config = config

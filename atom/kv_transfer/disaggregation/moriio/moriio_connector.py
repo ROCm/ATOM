@@ -4223,6 +4223,7 @@ class MoRIIOConnectorScheduler(KVConnectorSchedulerBase):
     """
 
     pp_size = 1
+    takes_first_token_late = True
     # Consumer: receives this scheduler ended before dispatching them, whose
     # producer still holds their source, until the next metadata hands them to
     # the worker (`_release_unallocated_receive`). None while there are none.
