@@ -217,7 +217,8 @@ def plan_pools(
 
     Pure function — no CUDA, no config, no env. The STATE floor is reserved
     first because a request cannot run without it; the PAGE pool absorbs what
-    is left.
+    is left. ``max_num_seqs`` is the requests that hold state at once, those the
+    KV connector holds ahead of a running slot included.
 
     Raises `InsufficientPoolBudget` if the floor leaves nothing to page with.
     """

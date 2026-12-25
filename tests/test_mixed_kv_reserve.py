@@ -1977,3 +1977,26 @@ def test_get_num_blocks_sizes_a_state_slot_for_every_receive_ahead(
     result = runner.get_num_blocks()
     assert counts == [runner.config.max_num_seqs + ahead] * (1 + mixed)
     assert result["pool_entries"][STATE_SLOT_CLASS] == 4 + ahead
+
+
+@pytest.mark.parametrize("ahead", [0, 2])
+def test_an_out_of_memory_hint_counts_the_receives_ahead(
+    monkeypatch, runner_module, ahead
+):
+    policy = {"enabled": True, "num_reserved_decode_tokens": 512}
+    if ahead:
+        policy["num_receives_ahead"] = ahead
+    runner, _ = _budgeted_runner(
+        monkeypatch,
+        runner_module,
+        paged_state=True,
+        daemon_extra_gib=0,
+        keeps_request_state=False,
+        kv_transfer_config={**_CONSUMER, "pd_admission": policy},
+    )
+    runner.config.enable_mixed_prefill_decode = False
+    runner.config.max_num_seqs = 1 << 30  # its state alone is past the budget
+    with pytest.raises(RuntimeError, match="reduce --max-num-seqs") as refused:
+        runner.get_num_blocks()
+    counted = "plus 2 the KV connector holds ahead" in str(refused.value)
+    assert counted == bool(ahead)
