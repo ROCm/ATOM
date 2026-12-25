@@ -21,10 +21,17 @@ case's host work, so the copy under test cannot run before the next
 allocation is written. The positive controls strip the holds (and the wait in
 `clean()`) and show each scenario does race; without them a pass would say
 nothing.
+
+A trial counts only if the copy stream was still parked once the source was
+overwritten. A host stall longer than the spin kernel, or a copy stream that
+came to share the default stream's hardware queue, ends the spin first: then
+nothing raced, and the trial is run again on a new stream. Stale data fails a
+test from any trial.
 """
 
 from __future__ import annotations
 
+import gc
 import time
 from types import SimpleNamespace
 
@@ -42,11 +49,23 @@ NUM_SPEC = 3
 GOOD = 2
 STALE = 16385
 TRIALS = 20
+MAX_TRIES = 3 * TRIALS
 # ~20 ms on MI355X; one case's host work takes well under 1 ms.
 BLOCK_CYCLES = 50_000_000
 
 _COPY_STREAM = None
 _FORWARD_DONE = None
+_SPIN_DONE = None
+
+
+@pytest.fixture(autouse=True)
+def _no_gc():
+    """A full collection late in the suite outlasts the spin kernel."""
+    enabled = gc.isenabled()
+    gc.disable()
+    yield
+    if enabled:
+        gc.enable()
 
 
 def _copy_stream():
@@ -116,8 +135,45 @@ def _verify_scheduler(proc):
 
 
 def _block_copy_stream(proc):
+    global _SPIN_DONE
+    if _SPIN_DONE is None:
+        _SPIN_DONE = torch.cuda.Event()
     with torch.cuda.stream(proc.async_copy_stream):
         torch.cuda._sleep(BLOCK_CYCLES)
+        _SPIN_DONE.record()
+
+
+def _parked():
+    return not _SPIN_DONE.query()
+
+
+def _overwritten_while_parked():
+    """Whether the default stream's work so far ran before the parked copy."""
+    written = torch.cuda.Event()
+    written.record()
+    written.synchronize()
+    return _parked()
+
+
+def _stale_reads(trial):
+    """How many trials read stale data, out of TRIALS that staged the race."""
+    global _COPY_STREAM
+    proc = _processor()
+    stale = staged = 0
+    for _ in range(MAX_TRIES):
+        good, raced = trial(proc)
+        stale += not good
+        staged += raced
+        if staged == TRIALS:
+            return stale
+        if not raced:
+            _COPY_STREAM = None
+            proc = _processor()
+    pytest.fail(
+        f"only {staged} of {MAX_TRIES} trials overwrote the source before the "
+        f"spin kernel ended ({stale} read stale data): the host stalls, or the "
+        "copy stream shares the default stream's hardware queue"
+    )
 
 
 def _fresh(shape, dtype):
@@ -143,8 +199,10 @@ def _spec_status_trial(proc):
     proc.spec_status_queue.send(verdict[:2], ready=ready)
     del verdict
     _next_step_allocations()
+    raced = _overwritten_while_parked()
     num_rejected, num_bonus = proc.recv_spec_status()
-    return bool((num_rejected == GOOD).all() and (num_bonus == GOOD).all())
+    good = bool((num_rejected == GOOD).all() and (num_bonus == GOOD).all())
+    return good, raced
 
 
 def _sampled_ids_trial(proc):
@@ -155,9 +213,10 @@ def _sampled_ids_trial(proc):
     proc.send_to_cpu_async(sampled, proc.token_ids_cpu, ready)
     del sampled
     _next_step_allocations()
+    raced = _overwritten_while_parked()
     got = proc.recv_async_output(proc.token_ids_cpu)
     proc.recv_logprobs()
-    return bool((got == GOOD).all())
+    return bool((got == GOOD).all()), raced
 
 
 def _logprobs_trial(proc):
@@ -169,8 +228,9 @@ def _logprobs_trial(proc):
     proc.send_to_cpu_async(sampled, proc.token_ids_cpu, ready, gpu_logprobs=logprobs)
     del sampled, logprobs
     _next_step_allocations()
+    raced = _overwritten_while_parked()
     proc.recv_async_output(proc.token_ids_cpu)
-    return all(v == GOOD for v in proc.recv_logprobs())
+    return all(v == GOOD for v in proc.recv_logprobs()), raced
 
 
 def _draft_ids_trial(proc):
@@ -180,7 +240,8 @@ def _draft_ids_trial(proc):
     proc.send_draft_token_ids_to_cpu(draft)
     del draft
     _next_step_allocations()
-    return bool((proc.recv_draft_token_ids() == GOOD).all())
+    raced = _overwritten_while_parked()
+    return bool((proc.recv_draft_token_ids() == GOOD).all()), raced
 
 
 def _owned_draft_ids_trial(proc, fence=True):
@@ -194,19 +255,19 @@ def _owned_draft_ids_trial(proc, fence=True):
     if fence:
         proc.await_draft_ids_copy(torch.cuda.current_stream())
     owned.fill_(STALE)  # the next draft pass
-    return bool((proc.recv_draft_token_ids() == GOOD).all())
+    # Fenced, the rewrite itself waits for the copy: only the host can be late.
+    raced = _parked() if fence else _overwritten_while_parked()
+    return bool((proc.recv_draft_token_ids() == GOOD).all()), raced
 
 
 def test_the_next_draft_pass_waits_for_a_fixed_buffers_copy():
-    proc = _processor()
-    bad = sum(not _owned_draft_ids_trial(proc) for _ in range(TRIALS))
+    bad = _stale_reads(_owned_draft_ids_trial)
     assert bad == 0, f"{bad}/{TRIALS} copies read the next pass's ids"
 
 
 def test_without_the_fence_a_fixed_buffer_races():
     """Positive control: unfenced, the next pass overtakes the late copy."""
-    proc = _processor()
-    bad = sum(not _owned_draft_ids_trial(proc, fence=False) for _ in range(TRIALS))
+    bad = _stale_reads(lambda proc: _owned_draft_ids_trial(proc, fence=False))
     assert bad > 0, "no copy read the rewritten buffer: nothing here races"
 
 
@@ -224,9 +285,10 @@ def _ell_trial(proc):
     _record_fresh_ell(vs)
     assert vs._ell_last_slot == 0
     _next_step_allocations()
+    raced = _overwritten_while_parked()
     event, cpu_buf, _ = vs._ell_pending[-1]
     event.synchronize()
-    return bool((cpu_buf == GOOD).all())
+    return bool((cpu_buf == GOOD).all()), raced
 
 
 def _ell_oneoff_trial(proc):
@@ -237,11 +299,13 @@ def _ell_oneoff_trial(proc):
     _record_fresh_ell(vs)
     vs._ell_stage_idx = 0
     _record_fresh_ell(vs)
-    assert vs._ell_last_slot is None
+    if vs._ell_last_slot is not None:
+        assert not _parked(), "a slot was handed out while its copy was queued"
     _next_step_allocations()
+    raced = _overwritten_while_parked()
     event, cpu_buf, _ = vs._ell_pending[-1]
     event.synchronize()
-    return bool((cpu_buf == GOOD).all())
+    return bool((cpu_buf == GOOD).all()), raced
 
 
 def _clean_trial(proc):
@@ -263,11 +327,15 @@ def _clean_trial(proc):
         proc._draft_token_ids_queue._pending[0].tensor_view,
     ]
     del sampled, logprobs, verdict, draft
+    raced = _parked()
     proc.clean()
+    waited = not _parked()
     nxt = _next_step_allocations()
+    if not waited:
+        raced = _overwritten_while_parked()
     torch.cuda.synchronize()
     del nxt
-    return all(bool((h == GOOD).all()) for h in host)
+    return all(bool((h == GOOD).all()) for h in host), raced
 
 
 TRIAL_FNS = {
@@ -308,9 +376,7 @@ def _remove_holds(monkeypatch):
 
 @pytest.mark.parametrize("path", list(TRIAL_FNS))
 def test_a_late_copy_still_reads_its_own_step(path):
-    proc = _processor()
-    trial = TRIAL_FNS[path]
-    bad = sum(not trial(proc) for _ in range(TRIALS))
+    bad = _stale_reads(TRIAL_FNS[path])
     assert bad == 0, f"{path}: {bad}/{TRIALS} copies read the next step's tensor"
 
 
@@ -324,9 +390,7 @@ def test_without_the_hold_the_scenario_races(monkeypatch, path):
         )
     else:
         _remove_holds(monkeypatch)
-    proc = _processor()
-    trial = TRIAL_FNS[path]
-    bad = sum(not trial(proc) for _ in range(TRIALS))
+    bad = _stale_reads(TRIAL_FNS[path])
     assert bad > 0, (
         f"{path}: no copy read a reused block with the holds removed, so "
         "nothing here exercises the race and the test above proves nothing"
