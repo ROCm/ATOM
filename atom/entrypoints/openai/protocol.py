@@ -69,7 +69,7 @@ def pack_token_ids(ids: Any) -> Any:
     A request carries its whole prompt's ids for as long as it is in flight,
     and a gen-2 GC pass visits every element of a list, delivering no output
     meanwhile. A pass visits an array's type only. Anything an int32 array
-    cannot hold is returned as it came, for the checks that refuse it.
+    cannot hold is returned as it came.
     """
     if not isinstance(ids, list) or not ids:
         return ids
