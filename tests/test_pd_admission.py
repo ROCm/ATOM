@@ -1877,9 +1877,15 @@ def test_a_pull_ahead_keeps_the_running_requests_growth(build, blocks, ahead):
         ({"enabled": True}, 0),
         ({"enabled": False, "num_receives_ahead": 2}, 0),
         (None, 0),
+        (["enabled"], 0),
     ],
 )
 def test_the_pool_counts_receives_ahead_only_under_the_policy(options, expected):
     config = SimpleNamespace(kv_transfer_config={"pd_admission": options})
     assert num_receives_ahead(config) == expected
     assert num_receives_ahead(SimpleNamespace(kv_transfer_config=None)) == 0
+
+
+def test_a_policy_that_is_no_object_is_refused_by_name(build):
+    with pytest.raises(TypeError, match="pd_admission must be an object"):
+        build(options=["enabled"])
