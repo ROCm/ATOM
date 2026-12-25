@@ -73,3 +73,14 @@ def get_dcp_local_seq_lens(seq_lens, dcp_size, dcp_rank, cp_kv_cache_interleave_
         cp_kv_cache_interleave_size,
     )
     return base + remainder
+
+
+def dcp_padded_shard_size(num_keys, dcp_size, cp_kv_cache_interleave_size=1):
+    """Each rank's shard of ``num_keys`` keys, padded to the largest rank's.
+
+    A shard takes ``S`` keys from each ``S * W`` super-block, the last partial
+    super-block counted whole, so every rank's is ``ceil(num_keys / (S*W)) * S``
+    long. For ``S == 1`` this reduces to ``ceil(num_keys / dcp_size)``.
+    """
+    super_block = cp_kv_cache_interleave_size * dcp_size
+    return (num_keys + super_block - 1) // super_block * cp_kv_cache_interleave_size

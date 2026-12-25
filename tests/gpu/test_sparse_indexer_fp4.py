@@ -609,6 +609,7 @@ def test_dcp_prefill_stages_each_micro_batch_from_its_own_buffers(monkeypatch):
     copy, and two prefills through `prepare_prefill` fill them in place --
     every set's gather index, staging slots and staged block tables out of
     that set's own buffer, none regrown, none bound to a publication group."""
+    from atom.distributed.dcp_layout import dcp_padded_shard_size
     from atom.model_ops.attentions import aiter_mla
     from atom.model_ops.indexer.workspace import dcp_gather_index
     from atom.utils.tbo import cut_prefill_ubatches
@@ -627,13 +628,15 @@ def test_dcp_prefill_stages_each_micro_batch_from_its_own_buffers(monkeypatch):
     )
     var = runner.forward_vars
     block, cols = runner.block_size, builder.block_table_cols
-    S = builder.cp_kv_cache_interleave_size
+    interleave = builder.cp_kv_cache_interleave_size
     # One request's keys at the model length, its shard's read slots on top,
     # and a staged table row for each request the step can run.
-    keys = runner.config.max_model_len
+    num_keys = runner.config.max_model_len
     shapes = {
-        "dcp_gather_index": (keys,),
-        "dcp_indexer_fp4_slots": (keys + -(-keys // (S * world)) * S,),
+        "dcp_gather_index": (num_keys,),
+        "dcp_indexer_fp4_slots": (
+            num_keys + dcp_padded_shard_size(num_keys, world, interleave),
+        ),
         "dcp_indexer_fp4_block_tables": (runner.max_bs, cols),
     }
     prefixes = ("", "ub0_", "ub1_")
@@ -673,9 +676,9 @@ def test_dcp_prefill_stages_each_micro_batch_from_its_own_buffers(monkeypatch):
             committed = "cu_seqlens_k" if meta.has_cached else "cu_seqlens_q"
             g_cu = var[p + committed].np[: n + 1].astype(np.int64)
             g_lens = np.diff(g_cu)
-            lpad = -(-g_lens // (S * world)) * S
+            lpad = dcp_padded_shard_size(g_lens, world, interleave)
             cu_pad = np.r_[0, lpad.cumsum()]
-            gather = dcp_gather_index([(0, n)], g_cu, cu_pad, world, S)[0]
+            gather = dcp_gather_index([(0, n)], g_cu, cu_pad, world, interleave)[0]
             index = meta.dcp_indexer_gather_index
             assert index.data_ptr() == homes[p + "dcp_gather_index"].gpu.data_ptr()
             assert index.cpu().tolist() == gather.gather_index.tolist(), p

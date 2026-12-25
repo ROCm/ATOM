@@ -22,6 +22,7 @@ from aiter.ops.attention import (
 )
 
 from atom.config import kv_cache_torch_dtype
+from atom.distributed.dcp_layout import dcp_padded_shard_size
 from atom.distributed.dcp_utils import (
     NONPS_MAX_Q_ROWS,
     get_dcp_rank,
@@ -876,16 +877,24 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             if self.dcp_world_size > 1:
                 # A DCP prefill's per-key indexer metadata: an entry per
                 # committed key of the step, past `upload_numpy`'s pageable
-                # limit from 128K keys. Sized for one request at the model
-                # length (`_dcp_prefill_staging` regrows them past it).
-                keys = config.max_model_len
-                mla_metadata["dcp_gather_index"] = CpuGpuBuffer(keys, **i32_kwargs)
+                # limit from 128K keys for the gather index (from about 87K
+                # at DCP2 for the slot list, a shard's read slots on top).
+                # Sized for one request at the model length: a step of
+                # several cached requests whose keys together pass it
+                # regrows them by design (`_dcp_prefill_staging`, doubling),
+                # rather than pin a multiple of the model length on every
+                # rank.
+                num_keys = config.max_model_len
+                mla_metadata["dcp_gather_index"] = CpuGpuBuffer(num_keys, **i32_kwargs)
                 if self._indexer_fp4:
                     # Each key's staging slot and its shard's read slot.
-                    S = self.cp_kv_cache_interleave_size
-                    shard = cdiv(keys, S * self.dcp_world_size) * S
+                    shard_size = dcp_padded_shard_size(
+                        num_keys,
+                        self.dcp_world_size,
+                        self.cp_kv_cache_interleave_size,
+                    )
                     mla_metadata["dcp_indexer_fp4_slots"] = CpuGpuBuffer(
-                        keys + shard, **i32_kwargs
+                        num_keys + shard_size, **i32_kwargs
                     )
                     # Each request's row of the staged keys' block tables, at
                     # the block tables' width: past the pageable limit from
@@ -2309,11 +2318,12 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         )
         # Upload both slot lists together; derive the layout-specific metadata
         # once per forward, rather than rebuilding it in every layer.
-        n_read, n = len(read), len(read) + len(stage)
-        staged = self._dcp_prefill_staging(f"{prefix}dcp_indexer_fp4_slots", n)
-        staged.np[:n_read] = read
-        staged.np[n_read:n] = stage
-        slots = staged.copy_to_gpu(n)
+        num_read_slots = len(read)
+        num_slots = num_read_slots + len(stage)
+        staged = self._dcp_prefill_staging(f"{prefix}dcp_indexer_fp4_slots", num_slots)
+        staged.np[:num_read_slots] = read
+        staged.np[num_read_slots:num_slots] = stage
+        slots = staged.copy_to_gpu(num_slots)
         lut = getattr(self, "_fp4_scale_row_lut", None)
         if lut is not None:
             parts = decompose_slots_triton(slots, 0, block, lut)[:3]
@@ -3396,12 +3406,13 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
     def _dcp_shard_lengths(self, attn_metadata, bs, prefix):
         """Each request's committed keys (`g_cu`, `g_lens`) and its shard,
         padded to the interleave super-block (`lpad`, cumulated `cu_pad`)."""
-        W, S = self.dcp_world_size, self.cp_kv_cache_interleave_size
         var = self.model_runner.forward_vars
         committed = "cu_seqlens_k" if attn_metadata.has_cached else "cu_seqlens_q"
         g_cu = var[prefix + committed].np[: bs + 1].astype(np.int64)
         g_lens = g_cu[1:] - g_cu[:bs]
-        lpad = ((g_lens + S * W - 1) // (S * W)) * S
+        lpad = dcp_padded_shard_size(
+            g_lens, self.dcp_world_size, self.cp_kv_cache_interleave_size
+        )
         cu_pad = np.zeros(bs + 1, dtype=np.int64)
         np.cumsum(lpad, out=cu_pad[1:])
         return g_cu, g_lens, lpad, cu_pad
@@ -3419,11 +3430,11 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         W, S = self.dcp_world_size, self.cp_kv_cache_interleave_size
         gathers = dcp_gather_index(ranges, g_cu, cu_pad, W, S)
         ends = np.cumsum([0] + [len(g.gather_index) for g in gathers]).tolist()
-        rows = ends[-1]
-        staged = self._dcp_prefill_staging(f"{prefix}dcp_gather_index", rows)
+        num_keys = ends[-1]
+        staged = self._dcp_prefill_staging(f"{prefix}dcp_gather_index", num_keys)
         for g, lo, hi in zip(gathers, ends[:-1], ends[1:]):
             staged.np[lo:hi] = g.gather_index
-        index = staged.copy_to_gpu(rows)
+        index = staged.copy_to_gpu(num_keys)
         return [
             DcpGather(
                 g.local_total,
@@ -3433,13 +3444,15 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             for g, lo, hi in zip(gathers, ends[:-1], ends[1:])
         ]
 
-    def _dcp_prefill_staging(self, name: str, rows: int) -> CpuGpuBuffer:
-        """The ``name`` buffer of `forward_vars`, claimed for its first `rows`
-        rows this forward. Sized at construction: the per-key buffers for one
-        request at the model length, the staged block tables for `max_bs`
-        requests. A step that needs more rows regrows it, to at least twice
-        its rows, rather than pin a fresh block every step as `upload_numpy`
-        would.
+    def _dcp_prefill_staging(self, name: str, num_rows: int) -> CpuGpuBuffer:
+        """The ``name`` buffer of `forward_vars`, claimed for its first
+        `num_rows` rows this forward. Sized at construction: the per-key
+        buffers for one request at the model length, the staged block tables
+        for `max_bs` requests. A step that needs more rows regrows it, to at
+        least twice its rows, rather than pin a fresh block every step as
+        `upload_numpy` would. A regrown buffer keeps the original's device and
+        host pinning, as `CpuGpuBuffer.clone` does; a step of several cached
+        requests reaches the regrow in normal serving.
 
         These buffers are not bound to a publication group, so nothing here
         waits before the caller rewrites the host rows. They rely on
@@ -3452,12 +3465,12 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         var = self.model_runner.forward_vars
         buf = var[name]
         capacity = buf.cpu.shape[0]
-        if rows > capacity:
-            capacity = max(rows, 2 * capacity)
-            logger.warning(
+        if num_rows > capacity:
+            capacity = max(num_rows, 2 * capacity)
+            logger.info(
                 "DCP prefill staging %s: %d rows past its %d, regrown to %d",
                 name,
-                rows,
+                num_rows,
                 buf.cpu.shape[0],
                 capacity,
             )
@@ -3465,7 +3478,8 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 capacity,
                 *buf.cpu.shape[1:],
                 dtype=buf.cpu.dtype,
-                device=self.device,
+                device=buf.gpu.device,
+                pin_memory=buf.cpu.is_pinned(),
             )
         return buf
 
