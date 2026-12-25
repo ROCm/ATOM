@@ -242,6 +242,18 @@ def test_an_in_flight_request_holds_no_token_sized_list(
         lambda text, **_kw: list(range(3, NUM_PROMPT_TOKENS + 3)),
     )
 
+    def token_sized_lists():
+        return [
+            obj
+            for obj in gc.get_objects()
+            if type(obj) is list and len(obj) >= NUM_PROMPT_TOKENS
+        ]
+
+    # Whatever other tests of this process keep alive, held here so that no list
+    # of a request can take its id.
+    kept = token_sized_lists()
+    others = {id(obj) for obj in kept}
+
     async def run():
         ids = list(range(3, NUM_PROMPT_TOKENS + 3))
         bodies = [
@@ -277,11 +289,7 @@ def test_an_in_flight_request_holds_no_token_sized_list(
         gc.collect()
         # Each request is in flight: its Sequence, callback, stream and
         # Request are all alive. None of them may hold a list per token.
-        token_sized = [
-            len(obj)
-            for obj in gc.get_objects()
-            if type(obj) is list and len(obj) >= NUM_PROMPT_TOKENS
-        ]
+        token_sized = [len(obj) for obj in token_sized_lists() if id(obj) not in others]
         for task in streams:
             task.cancel()
         await asyncio.gather(*streams, return_exceptions=True)

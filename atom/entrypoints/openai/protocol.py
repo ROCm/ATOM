@@ -96,7 +96,6 @@ def _dump_kv_transfer_params(params: dict[str, Any]) -> dict[str, Any]:
 # A request's JSON token ids: validated as a list, held packed, dumped as a list.
 _PACK, _UNPACK = AfterValidator(pack_token_ids), PlainSerializer(_dump_token_ids)
 PackedPromptTokenIds = Annotated[PromptTokenIds, _PACK, _UNPACK]
-PackedTokenPrompt = Annotated[list[int], _PACK, _UNPACK]
 # `api_server._validate_kv_transfer_params` packs the ids they may echo.
 KvTransferParams = Annotated[dict[str, Any], PlainSerializer(_dump_kv_transfer_params)]
 
@@ -548,7 +547,7 @@ class CompletionRequest(BaseModel):
     # may also be an array of token ids; that form is accepted and routed to the
     # pre-tokenized path (see get_prompt_or_tokens). The nested
     # array-of-token-arrays (batch) form is not supported.
-    prompt: str | PackedTokenPrompt | None = None
+    prompt: Annotated[str | list[int] | None, _PACK, _UNPACK] = None
     temperature: float | None = DEFAULT_TEMPERATURE
     top_k: int | None = DEFAULT_TOP_K
     top_p: float | None = DEFAULT_TOP_P

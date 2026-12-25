@@ -485,6 +485,12 @@ class TestPackedJsonIds:
         for dump in dumps:
             assert dump["kv_transfer_params"] == {"prompt_token_ids": PROMPT_IDS}
 
+    def test_a_malformed_prompt_is_refused_by_its_type_alone(self):
+        with pytest.raises(ValidationError) as refused:
+            CompletionRequest.model_validate({"prompt": [[1, 2]]})
+        locs = [error["loc"] for error in refused.value.errors()]
+        assert locs == [("prompt", "str"), ("prompt", "list[int]", 0)]
+
     def test_packed_ids_are_not_copied(self):
         ids = array.array("i", PROMPT_IDS)
         assert pack_token_ids(ids) is ids
