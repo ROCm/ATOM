@@ -129,7 +129,7 @@ def test_the_epoch_gate_is_off_for_a_kernel_zeroed_every_step():
 class _Key:
     tokens: int = dataclasses.field(metadata={"sym": "s"})
     eps: float
-    heads: object = None
+    heads: object | None = None
 
 
 def test_key_tuple_names_every_field_then_the_sources():
@@ -144,6 +144,25 @@ def test_key_tuple_names_every_field_then_the_sources():
 def test_an_object_field_cannot_be_keyed():
     with pytest.raises(TypeError, match="_Key.heads"):
         key_tuple(_Key(4, 1e-6, object()), "abc")
+
+
+@dataclasses.dataclass(frozen=True)
+class _Part:
+    width: int
+
+
+def test_an_absent_part_gives_no_pair_and_a_present_one_spreads():
+    assert key_tuple(_Key(4, 1e-6), "abc") == (
+        ("tokens", 4),
+        ("eps", 1e-6),
+        ("sources", "abc"),
+    )
+    assert key_tuple(_Key(4, 1e-6, _Part(3)), "abc") == (
+        ("tokens", 4),
+        ("eps", 1e-6),
+        ("heads.width", 3),
+        ("sources", "abc"),
+    )
 
 
 def test_source_digest_follows_only_its_own_paths(tmp_path, monkeypatch):
@@ -210,3 +229,8 @@ def test_w8_offset_indexes_the_production_preshuffle(rows, k):
 )
 def test_parallel_tag_names_every_deployment_apart(ranks, tag):
     assert build_key.parallel_tag(*ranks) == tag
+
+
+def test_none_cannot_hide_a_required_scalar_from_the_cache():
+    with pytest.raises(TypeError, match="_Key.tokens"):
+        key_tuple(_Key(None, 1e-6), "abc")

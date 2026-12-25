@@ -169,9 +169,9 @@ ATOM_MESH_BUILD=1 ATOM_MESH_FEATURES=ext-proc python -m pip install -e .
 ```
 
 `ATOM_MESH_FEATURES` accepts Cargo's comma- or space-separated feature list and
-defaults to empty. Both `docker/Dockerfile` and `docker/atom_release.dockerfile`
-accept `--build-arg ATOM_MESH_FEATURES=ext-proc` for the same opt-in. The build
-image must provide `protoc` either way, for `smg-grpc-client`.
+defaults to empty. `docker/atom_release.dockerfile` accepts
+`--build-arg ATOM_MESH_FEATURES=ext-proc` for the same opt-in. The build image
+must provide `protoc`, for `smg-grpc-client`.
 
 ## Usage
 
@@ -219,10 +219,13 @@ session to a DP worker, placing a new session on the worker with the fewest
 in-flight requests. `--dp-sticky-migrate-gap N` (unset: off) also moves an
 established session to the least-loaded worker once its own worker carries N
 or more in-flight requests more, at the cost of the prefix its old worker
-cached; see [session affinity](docs/metrics.md#session-affinity). A
-`dp_sticky` that a worker's `policy` label selects takes the gap only when the
-main `--policy` is `dp_sticky`; under another main policy it never moves
-sessions.
+cached; see [session affinity](docs/metrics.md#session-affinity). With
+`--dp-sticky-migrate-prefix-tokens T`, every T tokens of that prefix (the
+longest prompt the session has sent to its worker) raise the session's gap by
+one, so a long session stays through a load difference that moves a short
+one. A `dp_sticky` that a worker's `policy` label selects takes the gap and
+the prefix tokens only when the main `--policy` is `dp_sticky`; under another
+main policy it never moves sessions.
 
 ATOM workers need `--backend atom`, in regular mode as in PD mode. Without it
 the router keys an image chat as it would for SGLang: two chats that differ only

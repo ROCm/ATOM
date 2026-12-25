@@ -118,7 +118,7 @@ def test_a_prefix_another_rank_holds_is_waited_for_then_hit(
     sched.add(seq)
     # The prefill-delayer probe starts the copy and, like Phase 2, does not
     # count a head that waits for one as prefillable work.
-    assert not sched._can_admit_head_prefill()
+    assert not sched._can_admit_head_prefill(sched._prefill_limits())
     assert pool.fetch_pending(seq.id)
 
     # Phase 2 parks it while the copy is in flight.
@@ -134,6 +134,42 @@ def test_a_prefix_another_rank_holds_is_waited_for_then_hit(
     assert seq.status == SequenceStatus.RUNNING
     assert seq.num_cached_tokens == 20
     assert pool.umbp.blocks_fetched == 5
+
+
+def test_the_probes_charge_a_gated_request_whose_prefix_is_being_copied(
+    ranks, monkeypatch, seq_factory
+):
+    """Phase 2 parks a request for its prefix copy before it asks the
+    connector's admission gate, and that park makes the heads behind it spend
+    the bypass bound, one here. A second gated request spends it, so Phase 2
+    stops at the third, and the probes count no row of it: skipping the first
+    at the gate would charge nothing and reach the third."""
+    peer = BlockManager(_config(), kv_connector=ranks())
+    computed = seq_factory(PROMPT)
+    peer.allocate(computed, 0)
+    peer.hash_blocks(computed, len(PROMPT))
+    settle(peer.kv.umbp)
+
+    sched = _scheduler(monkeypatch, ranks(), max_num_seqs=1)
+    pool = sched.block_manager.kv
+    copies = pool.umbp._client = _HeldCopies(pool.umbp._client)
+    copying, gated = seq_factory(PROMPT + [1, 2]), seq_factory([1, 2, 3])
+    local = seq_factory([4, 5, 6])
+    monkeypatch.setattr(
+        sched.kv_connector,
+        "admission_ready",
+        lambda seq: seq is local,
+    )
+    for seq in (copying, gated, local):
+        sched.add(seq)
+    try:
+        assert not sched._can_admit_head_prefill(sched._prefill_limits())
+        assert pool.fetch_pending(copying.id)
+        _, scheduled = sched.schedule()
+        assert not scheduled
+        assert list(sched.waiting) == [copying, gated, local]
+    finally:
+        copies.go.set()
 
 
 def test_a_scheduling_pass_reports_the_prefix_it_copied_in(

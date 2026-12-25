@@ -8,7 +8,8 @@
   width): the kernels' metadata args (``step_meta.meta_buffers``). Every served shape is built at startup
   (``build``): one that does not build stops the server; a step never builds.
 - ``Layer``: one decoder layer on its kind's kernel, reading and writing ATOM's pools in place. Its weights are bound
-  once (Mono's own A8W4 experts in place, the rest packed from the checkpoint); a pointer table per (shape, input,
+  once (the experts in place: Mono's own A8W4 copies, or ATOM's block-FP8 tensors; the rest packed from the
+  checkpoint); a pointer table per (shape, input,
   output) is built on the first eager step that needs it, so a graph capture must follow an eager warm-up with the same
   buffers, as ATOM's does.
 - ``TargetRunner``: the 48 target layers for the served verify steps; the PLE layer's PLE block runs Native first.
@@ -18,12 +19,14 @@ import logging
 
 import torch
 
-from atom.models.qwen38.mono.config import BATCHES, SPEC
+from atom.model_ops.qwen4_exp.qsa_cache_rules import qsa_raw_rows_per_page
+from atom.models.qwen38.mono.config import BATCHES, KV_BLOCK, SPEC
 from atom.models.qwen38.mono.kernels.blocks.moe import MoEArgs
 from atom.models.qwen38.mono.kernels.layer import LayerKernel
 from atom.models.qwen38.mono.kernels.prep import VerifyPrep, fused_puts
 from atom.models.qwen38.mono.kernels.program import Scenario
 from atom.models.qwen38.mono.kernels.recipe import (
+    FP8BLOCK,
     QUARK,
     compose_layer,
     rope_tables,
@@ -37,12 +40,17 @@ from atom.models.qwen38.mono.step_meta import (
     target_puts,
     verify_step,
 )
-from atom.models.qwen38.mono.weights import load_layer, own_experts
+from atom.models.qwen38.mono.weights import (
+    fp8_experts_in_place,
+    load_layer,
+    own_experts,
+)
 from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
 
-AITER_LAYOUTS = ("aiter.a8w4.moe", "aiter.e8m0.moe")  # expert weights bound in place
+# expert weights bound in place (Mono's A8W4 copies; ATOM's block-FP8 tensors)
+AITER_LAYOUTS = ("aiter.a8w4.moe", "aiter.e8m0.moe", "aiter.fp8blk.moe", "f32.blk.moe")
 
 
 def qsa_module(layer):
@@ -58,9 +66,16 @@ class Kernels:
     """The layer kernels of one runner's kinds, their buffers and the step's metadata args."""
 
     def __init__(
-        self, name: str, kinds: tuple[str, ...], geo, device="cuda", replay: int = 0
+        self,
+        name: str,
+        kinds: tuple[str, ...],
+        geo,
+        device="cuda",
+        replay: int = 0,
+        family: str = QUARK,
     ):
         self.name, self.kinds, self.geo = name, kinds, geo
+        self.family = family  # the checkpoint family (``recipe.FAMILIES``)
         self.replay = replay  # the GDN verify's ReplaySSM record capacity (0: classic)
         self.device = torch.device(device)
         self.kernels = {}  # (kind, batch, spec, width) -> (LayerKernel, Buffers)
@@ -72,6 +87,12 @@ class Kernels:
         self.served: set[tuple] = set()
         # shapes a step asked for that were not built (warned once)
         self._unbuilt: set[tuple] = set()
+        # rows a page of the raw index-key cache keeps (``qsa_cache_rules.qsa_raw_rows_per_page``, as ATOM's KV spec sized the
+        # caches): decided once here; the programs are built with it (``compose_layer``) and ``QSAPools`` checks the
+        # bound caches against it, so no step reads the environment
+        self.raw_rows_per_page = qsa_raw_rows_per_page(
+            KV_BLOCK, geo.index_compress, SPEC - 1
+        )
 
     def kernel(self, kind: str, batch: int, spec: int, width: int):
         key = (kind, batch, spec, width)
@@ -86,8 +107,9 @@ class Kernels:
                 sc,
                 geo=self.geo,
                 table_width=width,
-                family=QUARK,
+                family=self.family,
                 replay=self.replay,
+                raw_rows_per_page=self.raw_rows_per_page,
             )
             lk = LayerKernel(program, blocks)
             self.kernels[key] = (lk, lk.kernel.buffers(self.device))
@@ -175,7 +197,8 @@ class Layer:
     def __init__(self, q, kernels: Kernels, experts: dict | None = None):
         self.index, self.kind, self.q = q.index, q.kind, q
         self.kernels = kernels
-        # the expert blocks' args (MoEArgs names) -> Mono's own A8W4 tensors
+        # the expert blocks' args (MoEArgs names) -> Mono's own A8W4 tensors, or ATOM's block-FP8 ones extended by
+        # the shared expert's slot
         self.experts = experts or {}
         self.bound: dict[str, torch.Tensor] = {}
         self.tables = {}
@@ -291,17 +314,38 @@ class Layer:
         lk.kernel.launch(self._table(key, lk, h_in, out, pools), bufs, layer=self.index)
 
 
+def _fused_moe(layer, index: int):
+    """Decoder layer ``layer``'s routed ``FusedMoE`` (its shared expert a separate module: not fused)."""
+    from atom.mono.runtime.consensus import MonoUnsupported
+
+    # (``Qwen4ExpSparseMoeBlock``: ``shared_expert`` is None where the shared expert is fused into the experts)
+    if layer.mlp.shared_expert is None:
+        raise MonoUnsupported(
+            f"layer {index}: the shared expert is fused into the routed FusedMoE"
+        )
+    return layer.mlp.experts
+
+
 class TargetRunner:
     """The target's decoder layers for a served MTP verify step (``step_meta.verify_step``: 1-4 requests x ``SPEC``
     rows). The step's embedding and GDN metadata come from one launch (``prep.VerifyPrep``) into the first layer's
     input; the layers alternate between two registered buffers."""
 
-    def __init__(self, model, atom_config, geo, checkpoint: str, replay: int = 0):
+    def __init__(
+        self,
+        model,
+        atom_config,
+        geo,
+        checkpoint: str,
+        replay: int = 0,
+        family: str = QUARK,
+    ):
         from atom.models.qwen38.mono.kernels import dual
 
         self.model, self.geo = model, geo
         inner = model.model
         layers = inner.layers
+        fp8 = family == FP8BLOCK
         # the PLE layer: ATOM's PLE prelude, then the layer's delta program on its output
         self.ple_layers = frozenset(geo.ple_layers)
         with torch.device("cpu"):  # (see ``Kernels.serves``)
@@ -309,23 +353,41 @@ class TargetRunner:
                 "Qwen mono: dual-copy mailboxes %s",
                 "available" if dual.available() else "unavailable",
             )
-            self.kernels = Kernels("Qwen mono", ("delta", "qsa"), geo, replay=replay)
+            self.kernels = Kernels(
+                "Qwen mono", ("delta", "qsa"), geo, replay=replay, family=family
+            )
             logger.info(
-                "Qwen mono: GDN verify %s",
+                "Qwen mono: GDN verify %s; checkpoint family %s",
                 f"ReplaySSM ({replay} records)" if replay else "classic",
+                family,
             )
             self.layers = []
             for i in range(geo.layers):
                 kind = "qsa" if geo.layer_kind(i) == "qsa" else "delta"
-                q = load_layer(i, checkpoint, geo, kind, experts=False)
-                experts = own_experts(i, checkpoint, geo, MoEArgs())
+                q = load_layer(
+                    i,
+                    checkpoint,
+                    geo,
+                    kind,
+                    experts=False,
+                    ba_ptpc=not fp8,
+                    shared_expert=not fp8,
+                )
+                if fp8:
+                    moe = _fused_moe(layers[i], i)
+                    experts = fp8_experts_in_place(i, checkpoint, geo, moe, MoEArgs())
+                else:
+                    experts = own_experts(i, checkpoint, geo, MoEArgs())
                 self.layers.append(Layer(q, self.kernels, experts))
                 logger.info("Qwen mono: layer %d (%s) loaded", i, kind)
             for a, b in zip(self.layers, self.layers[1:]):
                 a.next = b
-            logger.info(
-                "Qwen mono: own A8W4 expert copies for %d layers", len(self.layers)
+            where = (
+                "ATOM's block-FP8 experts in place (+ the shared expert's slot)"
+                if fp8
+                else "own A8W4 expert copies"
             )
+            logger.info("Qwen mono: %s for %d layers", where, len(self.layers))
             rows = SPEC * max(BATCHES)
             width = inner.hc_count * inner.config.hidden_size
             self.io = [
@@ -346,6 +408,13 @@ class TargetRunner:
                     self._qsa_layers[i] = qsa_module(layers[i])
             for b in BATCHES:
                 self.kernels.build(b, SPEC, self.width)
+        if fp8:
+            # Bind (pack) every layer's weights now, before ATOM sizes the KV pool from the free memory: the first
+            # served step would otherwise allocate them after the pool took it all (ATOM's warm-up before the sizing
+            # is a prefill, which Mono never serves). The Quark family keeps binding on its first step, as before.
+            for layer in self.layers:
+                lk, _ = self.kernels.kernel(layer.kind, 1, SPEC, self.width)
+                layer.bind(lk.blocks)
         logger.info("Qwen mono: %d layers, batches %s, table width %d, served %s",
                     len(self.layers), BATCHES, self.width, sorted(self.kernels.served))  # fmt: skip
 
@@ -396,8 +465,17 @@ class TargetRunner:
             return GDNPools(self.geo.gdn, c.k_cache, c.v_cache, rec, gdn.write_pos)
         q = self._qsa_layers.get(i)
         if q is not None:
-            return QSAPools(self.geo, q.k_cache, q.v_cache, q.raw_key_cache, q.compressed_key_cache,
-                            q.k_scale_cache, q.v_scale_cache, rope_positions=q.rope_position_cache)  # fmt: skip
+            return QSAPools(
+                self.geo,
+                q.k_cache,
+                q.v_cache,
+                q.raw_key_cache,
+                q.compressed_key_cache,
+                q.k_scale_cache,
+                q.v_scale_cache,
+                rope_positions=q.rope_position_cache,
+                raw_rows_per_page=self.kernels.raw_rows_per_page,
+            )
         raise NotImplementedError(
             f"Qwen mono: layer {i} pools (GDN and QSA layers are wired)"
         )

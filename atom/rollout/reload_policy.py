@@ -7,6 +7,7 @@ formats a reload can rewrite."""
 
 import torch
 
+from atom.model_ops.fused_moe.expert_layout import is_expert_parallel
 from atom.rollout.weight_sync_record import is_calibrated
 
 
@@ -106,12 +107,6 @@ def synced_experts_refusal(module: torch.nn.Module) -> str | None:
     scheme allows it (``FusedMoE.synced_experts_refusal``), or None."""
     ask = getattr(module, "synced_experts_refusal", None)
     return ask() if callable(ask) else None
-
-
-def is_expert_parallel(module: torch.nn.Module) -> bool:
-    return getattr(module, "expert_map", None) is not None or bool(
-        getattr(module, "num_redundant_experts", 0)
-    )
 
 
 class ReloadPolicyMixin:
