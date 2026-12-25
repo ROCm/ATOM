@@ -45,6 +45,10 @@ from tempfile import TemporaryDirectory
 import pytest
 import torch
 
+from atom.model_ops.dspark_markov_argmax import (
+    PREVIOUS_ID_BUFFER_BYTES,
+    check_markov_inputs,
+)
 from atom.model_ops.spec_sampling.draft import markov_logits_and_tile_stats as planes
 from atom.model_ops.spec_sampling.draft.markov_candidate_tiles import (
     candidate_tiles_launcher,
@@ -149,6 +153,24 @@ def test_markov_planes_bind_zero_stride_for_one_previous_id(monkeypatch):
     bound = python_signature(launcher).bind(*args).arguments
     assert bound["prev_ids"] == prev_ids.data_ptr()
     assert bound["prev_ids_stride"] == 0
+
+
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_sampled_markov_previous_id_span_boundary(dtype):
+    base = torch.empty((2, 1), dtype=torch.bfloat16, device="meta")
+    weights = torch.empty((1, 1), dtype=torch.bfloat16, device="meta")
+    out = torch.empty(2, dtype=dtype, device="meta")
+    word_limit = PREVIOUS_ID_BUFFER_BYTES // out.element_size()
+    fits = torch.empty_strided((2,), (word_limit - 2,), dtype=dtype, device="meta")
+    too_wide = torch.empty_strided((2,), (word_limit - 1,), dtype=dtype, device="meta")
+
+    check_markov_inputs(
+        "sampled_markov", base, fits, weights, weights, out, sampled=True
+    )
+    with pytest.raises(ValueError, match="prev_ids must span less than 4 GiB"):
+        check_markov_inputs(
+            "sampled_markov", base, too_wide, weights, weights, out, sampled=True
+        )
 
 
 def _geometries():
