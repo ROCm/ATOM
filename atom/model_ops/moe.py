@@ -3953,6 +3953,10 @@ class FusedMoE(torch.nn.Module):
         quant_config: Quantization configure.
     """
 
+    # A model routing outside FusedMoE records its original, unexpanded ids.
+    ep_load: Callable[[torch.Tensor], None] | None = None
+    ep_load_external_top_k: int = 0
+
     # Set in __init__ for a shared expert staged into its fused slot.
     shared_expert_staging: SharedExpertStaging | None = None
     # Set by a model that routes and places a step in one launch (V4.1's
@@ -6419,6 +6423,9 @@ class FusedMoE(torch.nn.Module):
             topk_weights, topk_ids = self.quant_method.place_experts(
                 self, topk_weights, topk_ids, gathered
             )
+        ep_load = getattr(self, "ep_load", None)
+        if ep_load is not None and not self.ep_load_external_top_k:
+            ep_load(topk_ids)
         # Only Mxfp4MoEMethod takes a shared output (combine_accepts_shared).
         shared_kwargs = (
             {}

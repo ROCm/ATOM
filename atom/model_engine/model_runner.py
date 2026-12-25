@@ -986,6 +986,9 @@ def _profile_runner_stage(method):
                 f" prefill={batch.total_seqs_num_prefill}"
                 f" decode={batch.total_seqs_num_decode}"
             )
+            dump = getattr(self, "ep_load_dump", None)
+            if dump is not None and not batch.is_dummy_run:
+                stage_label += f" ep_load_id={dump.forward_id}"
         with record_function(stage_label):
             return method(self, *args, **kwargs)
 
@@ -1074,6 +1077,15 @@ class ModelRunner:
     def __init__(self, rank: int, config: Config):
         # This process was spawned: it loads the extensions (ATOM_EXTENSIONS) itself.
         extensions.load_extensions()
+        ep_load_dump_dir = envs.ATOM_EP_LOAD_DUMP_DIR
+        if ep_load_dump_dir:
+            if getattr(self.forward, "__func__", None) is not ModelRunner.forward:
+                raise ValueError(
+                    "ATOM_EP_LOAD_DUMP_DIR requires the standard ModelRunner.forward "
+                    "and does not support RapidServe"
+                )
+            if config.enable_tbo or config.enable_tbo_decode:
+                raise ValueError("ATOM_EP_LOAD_DUMP_DIR does not support TBO")
         self.config = config
         self.structured_output = None
         self.structured_compile_executor = None
@@ -1277,12 +1289,18 @@ class ModelRunner:
         self._refuse_unrelayed_pp_taps(drafter)
         installer = mono_decode_installers.get(hf_config.architectures[0])
         if installer is not None:
-            self.model = resolve_obj_by_qualname(installer)(
+            decode_model = resolve_obj_by_qualname(installer)(
                 self.model,
                 config,
                 drafter,
                 metadata_builder=self.attn_metadata_builder,
             )
+            if ep_load_dump_dir and decode_model is not self.model:
+                raise ValueError(
+                    "ATOM_EP_LOAD_DUMP_DIR does not support installed mono-decode "
+                    "wrappers, including whole-layer and gfx1250 decode"
+                )
+            self.model = decode_model
         self._bind_verify_head()
         self._init_dp_argmax_head()
         # A model that can run a whole decode step itself (sampling and
@@ -1292,6 +1310,8 @@ class ModelRunner:
             if isinstance(self.model, StepOverrideModel)
             else None
         )
+        if ep_load_dump_dir and self._step_override is not None:
+            raise ValueError("ATOM_EP_LOAD_DUMP_DIR does not support StepOverride")
         self._served = None
         self._bind_draft_state()
         # what it checks just before ids are handed out (``postprocess``): a step it served that went wrong raises
@@ -1306,6 +1326,11 @@ class ModelRunner:
             # Before warmup's memory profile, so the KV budget counts them.
             self.attn_metadata_builder.build_mixed_prefill_banks()
         self.forward_done_event = torch.cuda.Event()
+        self.ep_load_dump = None
+        if ep_load_dump_dir:
+            from atom.model_ops.ep_load import EPLoadDump
+
+            self.ep_load_dump = EPLoadDump(ep_load_dump_dir, self.model, config)
         initialize_eplb_runtime(self)
         if config.enable_dwdp:
             from atom.model_ops.fused_moe.dwdp import init_dwdp_runtime
@@ -1615,6 +1640,14 @@ class ModelRunner:
         if not self.still_running:
             return
         self.still_running = False
+        dump = getattr(self, "ep_load_dump", None)
+        if dump is not None:
+            try:
+                dump.close()
+            except Exception:
+                logger.exception(
+                    "Failed to close EP load dump; output may be incomplete"
+                )
         self.vision_embeddings.clear()
         if self.structured_compile_executor is not None:
             self.structured_compile_executor.shutdown(wait=True, cancel_futures=True)
@@ -4709,10 +4742,15 @@ class ModelRunner:
         prepare_token_constraints(
             self, batch, get_forward_context().spec_decode_metadata
         )
+        dump = getattr(self, "ep_load_dump", None)
+        if dump is not None:
+            dump.counts.zero_()
         hidden_states = self.run_model(input_ids, batch)
         # The status this step deferred (`prepare_model`), after the launch.
         if self.spec_status_deferred:
             self.tokenID_processor.take_deferred_spec_status()
+        if dump is not None and not batch.is_dummy_run:
+            dump.submit(batch)
         self._settle_target_pcp_split()
         # The drafter reads the relayed aux from here on (draft K/V, propose).
         self._finish_pp_aux()
