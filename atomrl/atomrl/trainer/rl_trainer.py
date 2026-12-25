@@ -2728,9 +2728,11 @@ class RLTrainer:
             len(self._dataset),
             getattr(self._dataset, "_fingerprint", None),
             self._prompt_perm is not None,
-            self.config.reward.shuffle_seed
-            if self.config.reward.shuffle_seed is not None
-            else self.config.seed,
+            (
+                self.config.reward.shuffle_seed
+                if self.config.reward.shuffle_seed is not None
+                else self.config.seed
+            ),
         )
 
     def _collect_one_step(self, step, group_size):
