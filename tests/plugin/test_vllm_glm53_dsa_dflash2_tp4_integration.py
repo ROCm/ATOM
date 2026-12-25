@@ -28,11 +28,16 @@ from pathlib import Path
 import pytest
 import requests
 
-from tests.plugin import test_vllm_glm53_dflash2_tp4_integration as _helpers
 from tests.plugin.dflash2_tp4_helpers import (
+    accepted_per_position,
     accepted_values,
+    assert_semantic_state,
     completion,
+    free_port,
+    gfx950_tp4_available,
+    metric_sum,
     speculative_config,
+    wait_ready,
 )
 
 _OPT_IN = os.getenv("ATOM_RUN_GLM53_DSA_DFLASH2_TP4_INTEGRATION") == "1"
@@ -56,7 +61,7 @@ _ENABLED = (
     and _WIDTH in {1, 3, 7}
     and _ACCEPTED in accepted_values(_WIDTH)
     and _DRAFT_KV_DTYPE in {"bf16", "fp8"}
-    and _helpers._gfx950_tp4_available()
+    and gfx950_tp4_available()
 )
 pytestmark = pytest.mark.skipif(
     not _ENABLED,
@@ -66,18 +71,6 @@ pytestmark = pytest.mark.skipif(
         "gfx950 GPUs"
     ),
 )
-
-
-def _assert_semantic_state(actual: dict, reference: dict) -> None:
-    """Next-token behavior is the observable digest of target committed state."""
-    actual_choice, reference_choice = actual["choices"][0], reference["choices"][0]
-    assert actual_choice["text"] == reference_choice["text"]
-    actual_logprobs = actual_choice.get("logprobs") or {}
-    reference_logprobs = reference_choice.get("logprobs") or {}
-    assert actual_logprobs.get("tokens") == reference_logprobs.get("tokens")
-    assert actual_logprobs.get("token_logprobs") == pytest.approx(
-        reference_logprobs.get("token_logprobs"), abs=5e-2
-    )
 
 
 def _common_command(port: int) -> list[str]:
@@ -155,8 +148,7 @@ def _server(command: list[str], log_path: Path):
         )
     try:
         port = int(command[command.index("--port") + 1])
-        _helpers._TIMEOUT = _TIMEOUT
-        _helpers._wait_ready(process, f"http://127.0.0.1:{port}", log_path)
+        wait_ready(process, f"http://127.0.0.1:{port}", log_path, timeout=_TIMEOUT)
         yield f"http://127.0.0.1:{port}"
     finally:
         if process.poll() is None:
@@ -195,8 +187,8 @@ def test_real_tp4_dsa_capture_verify_commit_relocate_and_restore(tmp_path):
 
     speculative = speculative_config(_WIDTH, _VLLM_DRAFT_KV_DTYPE, _ACCEPTED, _DRAFT)
 
-    reference_port = _helpers._free_port()
-    dflash_port = _helpers._free_port()
+    reference_port = free_port()
+    dflash_port = free_port()
     reference_log = Path(
         os.getenv(
             "ATOM_GLM53_DSA_REFERENCE_LOG",
@@ -245,21 +237,17 @@ def test_real_tp4_dsa_capture_verify_commit_relocate_and_restore(tmp_path):
         next_step = _completion(base_url, committed_prompt, max_tokens=8)
         assert first["usage"]["prompt_tokens"] > 2048
         assert second["usage"]["prompt_tokens"] > 2048
-        _assert_semantic_state(first, reference_first)
-        _assert_semantic_state(second, reference_second)
-        _assert_semantic_state(next_step, reference_next)
+        assert_semantic_state(first, reference_first)
+        assert_semantic_state(second, reference_second)
+        assert_semantic_state(next_step, reference_next)
 
         metrics_response = requests.get(f"{base_url}/metrics", timeout=30)
         metrics_response.raise_for_status()
         metrics = metrics_response.text
-        num_drafts = _helpers._metric_sum(metrics, "vllm:spec_decode_num_drafts")
-        draft_tokens = _helpers._metric_sum(
-            metrics, "vllm:spec_decode_num_draft_tokens"
-        )
-        accepted_tokens = _helpers._metric_sum(
-            metrics, "vllm:spec_decode_num_accepted_tokens"
-        )
-        prefix_hits = _helpers._metric_sum(metrics, "vllm:prefix_cache_hits")
+        num_drafts = metric_sum(metrics, "vllm:spec_decode_num_drafts")
+        draft_tokens = metric_sum(metrics, "vllm:spec_decode_num_draft_tokens")
+        accepted_tokens = metric_sum(metrics, "vllm:spec_decode_num_accepted_tokens")
+        prefix_hits = metric_sum(metrics, "vllm:prefix_cache_hits")
         assert num_drafts is not None and num_drafts > 1
         assert draft_tokens is not None and draft_tokens >= num_drafts * _WIDTH
         assert accepted_tokens is not None
@@ -270,7 +258,7 @@ def test_real_tp4_dsa_capture_verify_commit_relocate_and_restore(tmp_path):
         else:
             expected = int(_ACCEPTED)
             assert accepted_tokens == pytest.approx(num_drafts * expected)
-            per_position = _helpers._per_position(metrics)
+            per_position = accepted_per_position(metrics)
             assert set(range(_WIDTH)) <= set(per_position)
             for position in range(_WIDTH):
                 expected_count = num_drafts if position < expected else 0
