@@ -1948,9 +1948,10 @@ class KimiKDAAttention(nn.Module):
         route,
     ) -> torch.Tensor:
         """A prefill's recurrence, each request's final state and the step's
-        checkpoints; returns ``(1, rows, num_heads, head_dim)``: every row of
-        ``q``, or on the checkpoint-head path (`_prefill_kda`) the step's own
-        tokens, which a padded replay's caller pads back to the bucket.
+        checkpoints; returns ``(1, rows, num_heads, head_dim)``, at most ``q``'s
+        rows with the step's first. On the checkpoint-head path (`_prefill_kda`)
+        the rows past the step's may be fewer than ``q``'s or the heads' re-run
+        rows; a padded replay's caller pads them and zeroes them.
         ``route`` is the step's `_kda_route`, read once a layer by the caller:
         split and paged run on the pool in place (``initial`` None), main on
         the gathered initial states."""
@@ -2533,7 +2534,7 @@ class KimiKDAAttention(nn.Module):
         ).squeeze(0)
         short = mixed_qkv.shape[0] - kda_out.shape[0]
         if short > 0:
-            # The checkpoint-head path (`_prefill_kda`) returns fewer rows.
+            # The checkpoint-head path (`_prefill_kda`) may return fewer rows.
             kda_out = torch.cat((kda_out, kda_out.new_empty(short, *kda_out.shape[1:])))
         # A replayed bucket's rows past the step's are discarded, but they still
         # pass o_proj and the MoE router: zeros on every route, not garbage.
