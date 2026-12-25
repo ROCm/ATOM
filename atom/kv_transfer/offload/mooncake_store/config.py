@@ -11,8 +11,10 @@ same dict, so both sides agree on the chunk size and on the Store they address.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
+from numbers import Real
 from typing import Any, NamedTuple
 
 from atom.kv_transfer.offload import config as offcfg
@@ -53,6 +55,11 @@ class MooncakeStoreOffloadConfig:
     load_pool_mib: int
     save_pool_mib: int
     save_abandon_timeout_s: float
+    # With DP session affinity, a session moves off its owner once the owner
+    # holds max(1, margin x mean) requests above the per-rank mean and another
+    # rank is as far below it, and loads its history from the Store; None
+    # keeps sessions pinned.
+    session_migrate_margin: float | None = None
 
     @property
     def load_pool_bytes(self) -> int:
@@ -181,7 +188,26 @@ def parse_mooncake_store_config(
             "mooncake_store.save_abandon_timeout_s",
             values.get("save_abandon_timeout_s", 300.0),
         ),
+        session_migrate_margin=_margin(
+            "mooncake_store.session_migrate_margin",
+            values.get("session_migrate_margin"),
+        ),
     )
+
+
+def pool_sharing(kv_transfer_config: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """What DP routing may count on (`KVConnectorFactory.pool_sharing`): every
+    rank loads from the one Store, so a session may move off a crowded owner
+    once a margin is set. None without one, which leaves routing as it was.
+    The role and the shared pool are the factory's to check, as for any
+    offload tier it loads from (`KVConnectorFactory.offload_tier`)."""
+    margin = parse_mooncake_store_config(kv_transfer_config).session_migrate_margin
+    if margin is None:
+        return None
+    return {
+        "session_migrate_margin": margin,
+        "margin_key": "mooncake_store.session_migrate_margin",
+    }
 
 
 def store_state_tier(config: Any) -> bool:
@@ -321,3 +347,15 @@ def _choice(name: str, value: Any, choices: tuple[str, ...]) -> str:
     if value not in choices:
         raise ValueError(f"{name} must be one of {list(choices)}, got {value!r}")
     return value
+
+
+def _margin(name: str, value: Any) -> float | None:
+    if value is None:
+        return None
+    number = isinstance(value, Real) and not isinstance(value, bool)
+    if not number:
+        raise ValueError(f"{name} must be a number")
+    margin = float(value)
+    if not math.isfinite(margin) or margin < 0:
+        raise ValueError(f"{name} must be finite and >= 0, got {value!r}")
+    return margin

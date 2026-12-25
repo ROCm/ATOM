@@ -418,7 +418,8 @@ class PrefixSpreadRouter:
         KV evictions: a rank may no longer hold what it is listed with, and
         the request then prefills what it was routed for. Unlike `_rank_hits`
         it lists no prefix that is still being prefilled: a session that moves
-        for one stays on that rank for good, so it moves only for a prefill
+        for one stays on that rank until it is crowded (a connector's
+        `session_migrate_margin`) or for good, so it moves only for a prefill
         that finished."""
         hits: dict[int, int] = {}
         path = self._path(seq.prompt_hash_chain)
