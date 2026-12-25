@@ -4,10 +4,14 @@
 
 import pytest
 import torch
+from aiter.ops.triton.utils import fast_launch
 
-from atom.model_ops import embed_head
-from atom.model_ops.dspark_markov_argmax import _argmax_gather_kernel, argmax_gather
-from atom.model_ops.lm_head_argmax import lm_head_argmax_pack
+from atom.model_ops import embed_head, lm_head_argmax
+from atom.model_ops.lm_head_argmax import (
+    _argmax_gather_kernel,
+    argmax_gather,
+    lm_head_argmax_pack,
+)
 
 
 def _reference(logits: torch.Tensor, vocab_start_idx: int) -> torch.Tensor:
@@ -58,9 +62,9 @@ def test_vocab_larger_than_one_block_is_fused():
 
 
 def _torch_best_of_ranks(gathered: torch.Tensor, tp_size: int) -> torch.Tensor:
-    """`ParallelLMHead._best_of_ranks` past its all-gather: argmax over the
-    ranks (the first maximum, so the lowest rank on a tie), then that rank's
-    id, as int32."""
+    """The TP pick in torch, past the all-gather: argmax over the ranks (the
+    first maximum, so the lowest rank on a tie), then that rank's id, as
+    int32."""
     gathered = gathered.view(tp_size, -1, 2)
     winner = gathered[:, :, 0].argmax(dim=0)
     return gathered[:, :, 1].gather(0, winner.unsqueeze(0)).squeeze(0).to(torch.int32)
@@ -75,7 +79,7 @@ def _gathered(values, ids) -> torch.Tensor:
 
 
 class _GatheredGroup:
-    """The TP group as `ParallelLMHead._ids_of_ranks` sees it: its all-gather
+    """The TP group as `ParallelLMHead._best_of_ranks` sees it: its all-gather
     hands back every rank's pack, rank major."""
 
     def __init__(self, gathered: torch.Tensor):
@@ -86,29 +90,28 @@ class _GatheredGroup:
         return self.gathered
 
 
-def _ids_of_ranks(gathered, tp_size, out, monkeypatch) -> torch.Tensor:
-    """`ParallelLMHead._ids_of_ranks` at ``tp_size`` past a simulated
-    all-gather of ``gathered``; the eager `_best_of_ranks` fallback fails the
-    test, so the ids come from `argmax_gather`."""
+def _best_of_ranks(gathered, tp_size, out, monkeypatch) -> torch.Tensor:
+    """`ParallelLMHead._best_of_ranks` at ``tp_size`` past a simulated
+    all-gather of ``gathered`` (at TP 1, its one pack)."""
     head = embed_head.ParallelLMHead.__new__(embed_head.ParallelLMHead)
     torch.nn.Module.__init__(head)
     head.tp_size = tp_size
 
-    def fallback(packed):
-        raise AssertionError("_ids_of_ranks fell back to _best_of_ranks")
+    def tp_group():
+        assert tp_size > 1, "TP 1 gathers nothing"
+        return _GatheredGroup(gathered)
 
-    head._best_of_ranks = fallback
-    monkeypatch.setattr(embed_head, "get_tp_group", lambda: _GatheredGroup(gathered))
-    return head._ids_of_ranks(gathered[: gathered.shape[0] // tp_size], out)
+    monkeypatch.setattr(embed_head, "get_tp_group", tp_group)
+    return head._best_of_ranks(gathered[: gathered.shape[0] // tp_size], out)
 
 
 def _compiled(kernel) -> int:
     return sum(len(c[0]) for c in kernel.device_caches.values())
 
 
-@pytest.mark.parametrize("tp_size", [2, 8])
+@pytest.mark.parametrize("tp_size", [1, 2, 8])
 @pytest.mark.parametrize("num_tokens", [1, 5, 37, 200])
-def test_ids_of_ranks_is_the_argmax_of_the_full_logits(
+def test_best_of_ranks_is_the_argmax_of_the_full_logits(
     tp_size, num_tokens, monkeypatch
 ):
     """Each rank packs its vocab shard, as at TP > 1; the pick over the
@@ -129,7 +132,7 @@ def test_ids_of_ranks_is_the_argmax_of_the_full_logits(
     gathered = torch.cat(packs, dim=0)
     out = torch.full((num_tokens,), -7, dtype=torch.int32, device="cuda")
 
-    picked = _ids_of_ranks(gathered, tp_size, out, monkeypatch)
+    picked = _best_of_ranks(gathered, tp_size, out, monkeypatch)
 
     assert picked is out
     expected = logits.argmax(dim=-1).to(torch.int32)
@@ -140,7 +143,7 @@ def test_ids_of_ranks_is_the_argmax_of_the_full_logits(
 
 
 @pytest.mark.parametrize("tp_size", [2, 8])
-def test_ids_of_ranks_ties_go_to_the_lowest_rank(tp_size, monkeypatch):
+def test_best_of_ranks_ties_go_to_the_lowest_rank(tp_size, monkeypatch):
     last = tp_size - 1
     # Row 0: every rank ties. Row 1: ranks 1 and the last tie above the rest.
     # Row 2: the last rank alone is largest. Row 3: rank 0 alone is largest.
@@ -154,14 +157,14 @@ def test_ids_of_ranks_ties_go_to_the_lowest_rank(tp_size, monkeypatch):
     gathered = _gathered(values, ids)
     out = torch.empty(4, dtype=torch.int32, device="cuda")
 
-    _ids_of_ranks(gathered, tp_size, out, monkeypatch)
+    _best_of_ranks(gathered, tp_size, out, monkeypatch)
 
     assert out.tolist() == [0, 1001, last * 1000 + 2, 3]
     assert out.tolist() == _torch_best_of_ranks(gathered, tp_size).tolist()
 
 
 @pytest.mark.parametrize("tp_size", [2, 8])
-def test_ids_of_ranks_all_minus_inf_rows(tp_size, monkeypatch):
+def test_best_of_ranks_all_minus_inf_rows(tp_size, monkeypatch):
     """A row -inf on every rank takes rank 0's id, as argmax does; a row
     -inf on rank 0 alone takes the largest finite value's."""
     inf = float("inf")
@@ -170,34 +173,62 @@ def test_ids_of_ranks_all_minus_inf_rows(tp_size, monkeypatch):
     gathered = _gathered(values, ids)
     out = torch.empty(2, dtype=torch.int32, device="cuda")
 
-    _ids_of_ranks(gathered, tp_size, out, monkeypatch)
+    _best_of_ranks(gathered, tp_size, out, monkeypatch)
 
     assert out.tolist() == [0, (tp_size - 1) * 1000 + 1]
     assert out.tolist() == _torch_best_of_ranks(gathered, tp_size).tolist()
 
 
-def test_ids_of_ranks_ids_up_to_two_to_the_24_are_exact(monkeypatch):
+@pytest.mark.parametrize("tp_size", [1, 2])
+def test_best_of_ranks_ids_up_to_two_to_the_24_are_exact(tp_size, monkeypatch):
     """The packed fp32 ids carry every id below 2^24 exactly into int32."""
-    ids = [[(1 << 24) - 1, 3], [7, (1 << 24) - 2]]
-    gathered = _gathered([[2.0, 1.0], [1.0, 2.0]], ids)
+    ids = [[(1 << 24) - 1, 3], [7, (1 << 24) - 2]][:tp_size]
+    values = [[2.0, 1.0], [1.0, 2.0]][:tp_size]
+    gathered = _gathered(values, ids)
     out = torch.empty(2, dtype=torch.int32, device="cuda")
 
-    _ids_of_ranks(gathered, 2, out, monkeypatch)
+    _best_of_ranks(gathered, tp_size, out, monkeypatch)
 
-    assert out.tolist() == [(1 << 24) - 1, (1 << 24) - 2]
+    expected = [(1 << 24) - 1, 3] if tp_size == 1 else [(1 << 24) - 1, (1 << 24) - 2]
+    assert out.tolist() == expected
 
 
-def test_argmax_gather_compiles_once_for_every_row_count():
-    """The row count is not specialized and the launch shape does not follow
-    it: a serving step with a new one compiles nothing."""
+@pytest.mark.parametrize("tp_size", [1, 2])
+def test_best_of_ranks_writes_a_strided_out(tp_size, monkeypatch):
+    """`out` is any strided integer column: its neighbours stay as they are."""
+    values = [[1.0, 4.0, 2.0], [3.0, 0.0, 2.0]][:tp_size]
+    ids = [[10, 11, 12], [20, 21, 22]][:tp_size]
+    gathered = _gathered(values, ids)
+    block = torch.full((3, 3), -1, dtype=torch.int64, device="cuda")
+
+    _best_of_ranks(gathered, tp_size, block[:, 1], monkeypatch)
+
+    assert block[:, 1].tolist() == ([10, 11, 12] if tp_size == 1 else [20, 11, 12])
+    assert (block[:, 0] == -1).all() and (block[:, 2] == -1).all()
+
+
+def test_argmax_gather_launches_through_fast_launch_and_compiles_once():
+    """The row count is not specialized, the launch shape does not follow it
+    and the grid is an integer: a serving step with a new row count compiles
+    nothing, and a launch whose key it has seen skips Triton's dispatch."""
     max_tokens = 2048
     out = torch.empty(max_tokens, dtype=torch.int32, device="cuda")
     gathered = torch.zeros(2 * max_tokens, 2, device="cuda")
-    argmax_gather(gathered[: 2 * 3].view(2, 3, 2), out[:3])
+    lm_head_argmax._argmax_gather_launch.clear()
+    with fast_launch.recording() as first:
+        argmax_gather(gathered[: 2 * 3].view(2, 3, 2), out[:3])
+    assert [name for name, _ in first] == ["_argmax_gather_kernel"]
     compiled = _compiled(_argmax_gather_kernel)
+    # 1, multiples of 16 and the rest: each a key of its own.
     for num_tokens in (1, 16, 17, 32, 64, 65, 128, 600, max_tokens):
         argmax_gather(
             gathered[: 2 * num_tokens].view(2, num_tokens, 2), out[:num_tokens]
         )
+    with fast_launch.recording() as again:
+        for num_tokens in (5, 48, 63, 129, 1000):
+            argmax_gather(
+                gathered[: 2 * num_tokens].view(2, num_tokens, 2), out[:num_tokens]
+            )
     torch.cuda.synchronize()
+    assert again == []
     assert _compiled(_argmax_gather_kernel) == compiled

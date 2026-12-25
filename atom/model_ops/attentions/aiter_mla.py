@@ -109,6 +109,7 @@ from atom.utils import CpuGpuBuffer, envs, upload_numpy
 from atom.utils.block_convert import (
     decompose_slots_triton,
     kv_indices_generate_triton,
+    mla_draft_kv_write_slots,
     mtp_prepare_decode_mla_kernel,
 )
 from atom.utils.block_tables import block_table_state
@@ -1545,6 +1546,9 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
           - (fused position update) ``positions += 1`` when ``positions_out`` is
             given, and ``context_lens += 1`` when ``update_context_lens`` is set.
 
+        Returns the step's draft KV write slots under ``slot_mapping`` (-1 on
+        a pad row; ``_draft_kv_write_slots``), except under DCP.
+
         ``fuse_mtp_decode_position_update`` makes EagleProposer route the
         per-step position/context bumps through here instead of launching them
         as separate kernels. ``last_token_indices`` is accepted for signature
@@ -1694,7 +1698,32 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             result = self.set_mla_persistent_worker_buffers(
                 bs, max_seqlen_q, only_update, num_reject_tokens
             )
+        slot_mapping = self._draft_kv_write_slots(bs, running_bs)
+        if slot_mapping is not None:
+            result["slot_mapping"] = slot_mapping
         return result
+
+    def _draft_kv_write_slots(self, bs: int, running_bs: int) -> torch.Tensor | None:
+        """Where each of the step's `running_bs` rows writes its draft token's
+        KV: `mla_draft_kv_write_slots` over the `kv_indices` / `kv_indptr` this
+        step just advanced, into the step's `slot_mapping` rows, -1 on a pad row.
+
+        None under DCP: a rank holds only the tokens it owns, its `kv_indptr`
+        grew for those alone, and a last index would aim the draft at a stale
+        slot. `EagleProposer._propose` derives that rank's slots itself.
+        """
+        if self.dcp_world_size > 1:
+            return None
+        var = self.model_runner.forward_vars
+        # A dummy run writes nowhere: a warmup's rows are fabricated, and an
+        # idle rank's are padding (`draft_kv_write_slots` callers do the same).
+        dummy = get_forward_context().context.is_dummy_run
+        return mla_draft_kv_write_slots(
+            var["kv_indices"].gpu,
+            var["kv_indptr"].gpu[: running_bs + 1],
+            var["slot_mapping"].gpu[:running_bs],
+            0 if dummy else bs,
+        )
 
     def sub_pool_specs(self) -> list[SubPoolSpec]:
         """One paged KV pool: a single packed tensor per layer (k_c + k_pe; V

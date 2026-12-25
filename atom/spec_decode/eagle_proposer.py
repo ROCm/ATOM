@@ -3,8 +3,6 @@ import logging
 
 import torch
 import torch.nn.functional as F
-import triton
-import triton.language as tl
 from torch import nn
 from torch.profiler import record_function
 
@@ -26,47 +24,6 @@ from atom.utils import envs
 from atom.utils.forward_context import get_forward_context
 
 logger = logging.getLogger("atom")
-
-_DRAFT_SLOTS_BLOCK = 256
-
-
-# The two batch sizes are loop and mask bounds only, so one compile serves
-# them all: a specialization per value (1, multiples of 16) would compile on
-# the first serving step that brings a new one -- the draft warmup stops
-# before this launch.
-@triton.jit(do_not_specialize=["scheduled_bs", "running_bs"])
-def _draft_slots_kernel(
-    kv_indices_ptr,
-    kv_indptr_ptr,
-    slot_ptr,
-    scheduled_bs,
-    running_bs,
-    BLOCK: tl.constexpr,
-):
-    """``slot[r] = kv_indices[kv_indptr[r + 1] - 1]`` for a real row, -1 (no KV
-    write) for a pad row past ``scheduled_bs``: what the mid-step's eager
-    subtract, cast, gather and copy write, in one launch."""
-    offs = tl.arange(0, BLOCK)
-    for start in tl.range(0, running_bs, BLOCK):
-        r = start + offs
-        live = r < running_bs
-        real = r < scheduled_bs
-        end = tl.load(kv_indptr_ptr + 1 + r, mask=live & real, other=1)
-        slot = tl.load(kv_indices_ptr + (end - 1), mask=live & real, other=-1)
-        tl.store(slot_ptr + r, slot, mask=live)
-
-
-def draft_slots(kv_indices, kv_indptr, slot_mapping, scheduled_bs, running_bs):
-    """Each draft row's KV write slot into ``slot_mapping[:running_bs]``
-    (``_draft_slots_kernel``)."""
-    _draft_slots_kernel[(1,)](
-        kv_indices,
-        kv_indptr,
-        slot_mapping,
-        scheduled_bs,
-        running_bs,
-        BLOCK=_DRAFT_SLOTS_BLOCK,
-    )
 
 
 def _pcp_active_for_draft_model(draft_model: nn.Module) -> bool:
@@ -554,6 +511,7 @@ class EagleProposer(Drafter):
         positions,
         last_token_indices,
         num_reject_tokens,
+        positions_out=None,
     ):
         """Rewrite the target's attn_metadata to one row per sequence.
 
@@ -566,6 +524,11 @@ class EagleProposer(Drafter):
         ``prepare_mtp_decode`` still wants) and the per-sequence positions. Every
         buffer below is installed, so the loop reads it back from there rather
         than holding a second name for it.
+
+        ``positions_out``: where 1-D positions are selected to (the mid-step's
+        staged buffer, which the stage after step 0 then has nothing to copy
+        into); None allocates, as warmup needs, whose ``positions`` already is
+        that buffer.
         """
         fc = get_forward_context()
         attn_metadata, context = fc.attn_metadata, fc.context
@@ -622,17 +585,9 @@ class EagleProposer(Drafter):
             # Their WRITES are neutralized below.
             kv_indptr[1 : scheduled_bs + 1] -= torch.cumsum(num_reject_tokens, dim=0)
         if positions.ndim == 1:
-            # Straight into the mid-step's staged buffer, so the stage that
-            # follows step 0 has nothing to copy (it skips a source that
-            # already is its buffer).
-            staged = (
-                self.step.buffer("positions", running_bs)
-                if self.step is not None and positions.dtype == torch.int64
-                else None
+            positions = torch.index_select(
+                positions, 0, last_token_indices, out=positions_out
             )
-            if staged is not None and staged.data_ptr() == positions.data_ptr():
-                staged = None  # warmup hands the buffer itself in
-            positions = torch.index_select(positions, 0, last_token_indices, out=staged)
         else:
             # MRoPE positions keep the token axis last (e.g.
             # [3, num_tokens] for Qwen3.5), so select columns
@@ -929,6 +884,13 @@ class EagleProposer(Drafter):
                                 positions,
                                 last_token_indices,
                                 num_reject_tokens,
+                                # Straight into the pass's buffer: the stage
+                                # below skips a source that already is it.
+                                positions_out=(
+                                    self.step.buffer("positions", running_bs)
+                                    if self.step is not None
+                                    else None
+                                ),
                             )
                             # From here the loop owns the pass's positions buffer.
                             # `prepare_mtp_decode` derives each step's SWA extents
@@ -948,32 +910,13 @@ class EagleProposer(Drafter):
                             from_prefill=from_prefill,
                         )
                         builder = self.runner.attn_metadata_builder
-                        has_blank_pad_rows = False
-                        if (
-                            has_flat_kv
-                            and "slot_mapping" not in workinfos
-                            and getattr(builder, "dcp_world_size", 1) == 1
-                            and attn_metadata.slot_mapping.is_contiguous()
-                        ):
-                            # The branch below and the pad-row blanking after
-                            # it, in one launch: `slot_mapping` is the
-                            # `running_bs` rows `_enter_decode_metadata`
-                            # installed, and the kernel stores -1 in every one
-                            # past `scheduled_bs`.
-                            draft_slots(
-                                attn_metadata.kv_indices,
-                                attn_metadata.kv_indptr,
-                                attn_metadata.slot_mapping,
-                                scheduled_bs,
-                                running_bs,
-                            )
-                            has_blank_pad_rows = True
-                        elif has_flat_kv and "slot_mapping" not in workinfos:
-                            # MLA/MHA path: slot derived from flat kv_indices. Both,
-                            # and the slot_mapping written below, are the ones
-                            # `_enter_decode_metadata` installed -- no backend
-                            # returns them, so this branch is exactly the case where
-                            # `attn_metadata` still holds them.
+                        if has_flat_kv and "slot_mapping" not in workinfos:
+                            # MLA under DCP: the one flat-KV builder that returns
+                            # no slots (the others hand theirs back, -1 on a pad
+                            # row, `prepare_mtp_decode`'s contract). Derived from
+                            # the flat kv_indices; both, and the slot_mapping
+                            # written below, are the ones `_enter_decode_metadata`
+                            # installed.
                             raw_slots = attn_metadata.kv_indices[
                                 attn_metadata.kv_indptr[1 : running_bs + 1] - 1
                             ]
@@ -992,17 +935,12 @@ class EagleProposer(Drafter):
                                 )
                             else:
                                 attn_metadata.slot_mapping[:] = raw_slots
-                        # A pad row's slot is some real sequence's, and the draft
-                        # writes KV through it. -1 is this path's existing "skip"
-                        # sentinel (the DCP branch above emits it too), and the aiter
-                        # cache kernels honour it.
-                        #
-                        # Outside the branch above: a backend that RETURNS a
-                        # slot_mapping computed it over `running_bs` rows too, so
-                        # leaving this inside was how those pad rows kept a live
-                        # slot.
-                        if running_bs > scheduled_bs and not has_blank_pad_rows:
-                            attn_metadata.slot_mapping[scheduled_bs:] = -1
+                            # A pad row's slot is some real sequence's, and the
+                            # draft writes KV through it. -1 is this path's
+                            # existing "skip" sentinel (the DCP branch above emits
+                            # it too), and the aiter cache kernels honour it.
+                            if running_bs > scheduled_bs:
+                                attn_metadata.slot_mapping[scheduled_bs:] = -1
 
                         input_ids = next_input_ids
                         hidden_states = sample_hidden_states

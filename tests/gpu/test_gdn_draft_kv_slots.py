@@ -132,3 +132,36 @@ def test_the_kernel_matches_the_reference():
     got = torch.full((len(TABLES),), 7, dtype=torch.int64, device="cuda")
     gdn_attn.draft_kv_write_slots(ctx.cuda(), tables.cuda(), BLOCK, got, 3)
     assert got.cpu().tolist() == ref.tolist() == expected()
+
+
+def test_a_dummy_mid_step_writes_no_kv():
+    """The MHA builder's dummy run (`skip_update`, the kernel GDN's slots go
+    through): no length or position is touched, and every one of the step's
+    rows gets -1, which is what the drafter installs; the buffer past them
+    stays as it is."""
+    tables = torch.tensor(TABLES, dtype=torch.int32, device="cuda")
+    ctx = torch.tensor(CTX, dtype=torch.int32, device="cuda")
+    positions = torch.arange(len(TABLES), dtype=torch.int64, device="cuda")
+    slots = torch.full((len(TABLES) + 2,), 7, dtype=torch.int64, device="cuda")
+    rows = len(TABLES)
+    gdn_attn._mtp_prepare_decode_metadata_kernel[(1,)](
+        ctx,
+        tables,
+        slots,
+        positions,
+        positions,
+        slots,
+        rows,
+        3,
+        True,  # skip_update: a dummy run
+        True,  # update_context_lens
+        True,  # update_positions
+        False,  # select_positions
+        BLOCK,
+        tables.stride(0),
+        1,
+        BLOCK=128,
+    )
+    assert slots.cpu().tolist() == [-1] * rows + [7, 7]
+    assert ctx.cpu().tolist() == CTX
+    assert positions.cpu().tolist() == list(range(rows))

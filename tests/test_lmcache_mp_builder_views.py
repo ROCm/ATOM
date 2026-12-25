@@ -191,6 +191,7 @@ def mla_builder_cls():
             "atom.utils.block_convert",
             decompose_slots_triton=noop,
             kv_indices_generate_triton=noop,
+            mla_draft_kv_write_slots=noop,
             mtp_prepare_decode_mla_kernel=noop,
         ),
         "atom.utils.block_tables": _module(
