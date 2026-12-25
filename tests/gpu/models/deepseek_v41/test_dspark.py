@@ -302,8 +302,6 @@ def test_the_sampled_block_feeds_the_confidence_head_its_w1_rows(monkeypatch, sh
         return torch.zeros(B, T)
 
     monkeypatch.setattr(markov, "sample_block", sample_block)
-    group = SimpleNamespace(rank_in_group=1, world_size=2)
-    monkeypatch.setattr(v41_dspark, "get_tp_group", lambda: group)
     monkeypatch.setattr(
         v41_dspark.tgemm, "mm", lambda x, w: torch.zeros(x.shape[0], w.shape[0])
     )
@@ -311,6 +309,8 @@ def test_the_sampled_block_feeds_the_confidence_head_its_w1_rows(monkeypatch, sh
         get_logits=lambda x: torch.zeros(x.shape[0], V),
         weight=torch.zeros(V // 2, dim),
         vocab_start_idx=V // 2,
+        tp_rank=1,
+        tp_size=2,
     )
     model = SimpleNamespace(
         head=head,

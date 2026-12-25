@@ -1108,8 +1108,7 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         samples; else None: both blocks gather the logits."""
         if not self._sharded_markov_sample():
             return None
-        head = self.lm_head
-        return VocabShard(head.vocab_start_idx, head.tp_rank, head.tp_size)
+        return VocabShard.of_head(self.lm_head)
 
     def _head_and_sample_q(self, hidden, anchor_ids, num_draft):
         """The lossless block: each x_k sampled from, and its q published to,
@@ -1127,11 +1126,9 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         )
         confidence = None
         if self.emit_confidence:
-            # W1[x_{k-1}], which the greedy op hands over and the sampled one
-            # does not.
-            prev_ids = torch.cat([anchor_ids[:, None], out_ids[:, :-1]], dim=1)
             confidence = self.confidence_head(
-                hidden.view(bs, num_draft, -1), markov.markov_w1(prev_ids)
+                hidden.view(bs, num_draft, -1),
+                markov.previous_token_embeds(anchor_ids, out_ids),
             )
         return out_ids, confidence
 

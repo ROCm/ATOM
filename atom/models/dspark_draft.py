@@ -107,6 +107,11 @@ class VocabShard(NamedTuple):
     tp_rank: int
     tp_size: int
 
+    @classmethod
+    def of_head(cls, head) -> "VocabShard":
+        """This rank's slice of ``head`` (a `ParallelLMHead`)."""
+        return cls(head.vocab_start_idx, head.tp_rank, head.tp_size)
+
 
 class ConcatenatedLinears(NamedTuple):
     """Several linears' weights concatenated along the output rows: one GEMM
@@ -270,6 +275,15 @@ class DSparkMarkovHead(nn.Module):
         )
         return logits_bias, markov_embed
 
+    def previous_token_embeds(
+        self, anchor_ids: torch.Tensor, out_ids: torch.Tensor
+    ) -> torch.Tensor:
+        """``W1[x_{k-1}]`` of every position of a sampled block, ``[B, T, r]``:
+        the confidence head's input, which the greedy op hands over and the
+        sampled one does not. ``anchor_ids [B]``, ``out_ids [B, T]``."""
+        prev_ids = torch.cat([anchor_ids[:, None], out_ids[:, :-1]], dim=1)
+        return self.markov_w1(prev_ids)
+
     def sample_next(
         self, token_ids: torch.Tensor, base_logits: torch.Tensor, out: torch.Tensor
     ) -> torch.Tensor:
@@ -334,11 +348,11 @@ class DSparkMarkovHead(nn.Module):
         keep their own greedy loops, because their confidence head reads each
         position's ``W1[x_{k-1}]``, which the sampled op does not produce
         (V4.1's and MiniMax-M3.1's sampled blocks take this loop and gather
-        those rows after it). Lossless, each row writes its q straight into the
-        row block its request owns (``sampling.q_row_base``), which the accept
-        kernel reads a step later. The branch on ``sampling`` is python, so a
-        recording holds one side; an armed drafter records both
-        (`DSparkProposer.block_greedy`).
+        those rows after it, `previous_token_embeds`). Lossless, each row
+        writes its q straight into the row block its request owns
+        (``sampling.q_row_base``), which the accept kernel reads a step later.
+        The branch on ``sampling`` is python, so a recording holds one side; an
+        armed drafter records both (`DSparkProposer.block_greedy`).
 
         ``shard``: ``base_logits`` is this rank's ``[B, T, V / tp]`` slice of a
         sharded LM head, which the sampled op keeps sharded
