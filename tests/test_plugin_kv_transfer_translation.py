@@ -13,7 +13,7 @@ with no `model_dump`, so the field-by-field branch is the one that runs, and
 its defaults alone -- a load-failure policy and an empty extra-config --
 produced a truthy dict for a configuration naming no connector at all.
 
-What it reports is that there is a connector, never which: the name is vLLM's.
+The connector's name is not carried: it is vLLM's.
 
 No vLLM here, so CPU CI collects it: the translation is executed by AST extraction,
 and `Config` built through the plugin with the one vLLM import stubbed.

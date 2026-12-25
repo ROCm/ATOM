@@ -4,10 +4,10 @@
 
 """A host framework's KV connector, as ATOM's connector registry knows it.
 
-A plugin's `Config` names it `HOST_FRAMEWORK_CONNECTOR`, whatever the host calls it
-(`atom.plugin.config`): the host resolves, builds and runs it, and its names are not
-ATOM's. The registry then answers as for any backend: not a P/D transport, not an
-offload tier, and none of the capabilities one declares.
+The vLLM plugin's `Config` names it `HOST_FRAMEWORK_CONNECTOR`, whatever vLLM calls it
+(`atom.plugin.config`; DeepSeek-V4.1's carries no transport): vLLM resolves, builds and
+runs it, and its names are not ATOM's. The registry then answers as for any backend:
+not a P/D transport, not an offload tier, and none of the capabilities one declares.
 """
 
 from atom.kv_transfer.disaggregation.base import (

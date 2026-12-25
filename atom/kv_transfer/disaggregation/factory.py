@@ -870,8 +870,8 @@ KVConnectorFactory.register(
     scheduler_class="MultiConnectorScheduler",
 )
 
-# What a plugin's `Config` names in place of the host framework's connector. Not
-# listed as available: no command line names it, and building it is refused.
+# What the vLLM plugin's `Config` names in place of vLLM's connector. Not listed as
+# available: ATOM cannot build it.
 KVConnectorFactory.register(
     HOST_FRAMEWORK_CONNECTOR,
     worker_module="atom.kv_transfer.disaggregation.host_framework",

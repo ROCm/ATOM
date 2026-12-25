@@ -626,11 +626,11 @@ def _generate_atom_config_from_vllm_config(config: Any) -> PluginConfig:
         num_kvcache_blocks=vllm_cache_config.num_gpu_blocks,
         kv_cache_dtype=kv_cache_dtype,
         enable_prefix_caching=vllm_cache_config.enable_prefix_caching,
-        # That vLLM has a KV transport (not which), carried across so a model's
-        # own `validate_runtime_config` can gate on it. Without this the gate
-        # reads an empty dict in plugin mode and admits every connector
-        # silently -- the check passes because it was never asked the question.
-        # V4.1 is the exception above: its gate is the platform's.
+        # vLLM's KV transport, carried across so a model's own
+        # `validate_runtime_config` can gate on it. Without this the gate reads
+        # an empty dict in plugin mode and admits every connector silently --
+        # the check passes because it was never asked the question. V4.1 is
+        # the exception above: its gate is the platform's.
         kv_transfer_config=kv_transfer_config,
         port=None,
         torch_profiler_dir=None,

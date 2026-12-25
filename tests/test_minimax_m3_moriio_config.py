@@ -50,6 +50,7 @@ def test_other_layouts_over_moriio_are_refused(kw, match):
         {"kv_transfer_config": None},
         {"kv_transfer_config": {}},
         {"kv_transfer_config": {"kv_connector": "mooncake"}},
+        {"kv_transfer_config": {"kv_connector": HOST_FRAMEWORK_CONNECTOR}},
     ],
 )
 def test_the_layout_is_only_held_to_moriio(kw):
@@ -73,11 +74,3 @@ def test_moriio_inside_multi_still_enforces_the_layout():
             kv_transfer_config=multi,
             speculative_config=SimpleNamespace(draft_kv_dtype="bf16"),
         )
-
-
-def test_a_host_frameworks_connector_is_not_held_to_moriios_layout():
-    check(
-        kv_cache_dtype="auto",
-        index_cache_dtype="auto",
-        kv_transfer_config={"kv_connector": HOST_FRAMEWORK_CONNECTOR},
-    )
