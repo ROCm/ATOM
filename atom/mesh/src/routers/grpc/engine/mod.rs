@@ -86,6 +86,18 @@ impl PlanLoads {
         }
     }
 
+    /// D's load also holds the prompt's `tokens` of KV, which `dp_session` bounds a
+    /// decode rank by.
+    pub(crate) fn with_decode_kv_tokens(self, tokens: usize) -> Self {
+        match self {
+            Self::Pair { prefill, decode } => Self::Pair {
+                prefill,
+                decode: decode.with_kv_tokens(tokens),
+            },
+            single => single,
+        }
+    }
+
     /// P's load, for P's leg, and the loads left.
     fn take_prefill(self) -> (Option<WorkerLoadGuard>, Self) {
         match self {

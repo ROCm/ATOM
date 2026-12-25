@@ -211,6 +211,8 @@ pub mod labels {
     pub const AFFINITY_REBIND: &str = "rebind";
     pub const AFFINITY_EXPIRED: &str = "expired";
     pub const AFFINITY_REBALANCE: &str = "rebalance";
+    pub const AFFINITY_FULL: &str = "full";
+    pub const AFFINITY_OVERFLOW: &str = "overflow";
     pub const WORKER_CHANGE_RANK_MAPPING: &str = "rank_mapping";
     pub const DP_RANK_NONE: &str = "none";
     pub const CACHE_PROMPT: &str = "prompt";
@@ -280,6 +282,7 @@ pub mod names {
     pub const ROUTE_SELECTED_WORKER_ACTIVE_REQUESTS: &str =
         "mesh_route_selected_worker_active_requests";
     pub const SESSION_WORKER_CHANGE_TOTAL: &str = "mesh_session_worker_change_total";
+    pub const SESSION_DISPATCH_TOTAL: &str = "mesh_session_dispatch_total";
     pub const SELECTED_DP_RANK_TOTAL: &str = "mesh_selected_dp_rank_total";
     pub const ROUTE_CACHE_TOKENS_TOTAL: &str = "mesh_route_cache_tokens_total";
     pub const ROUTE_CACHE_ESTIMATE_TOKENS_TOTAL: &str = "mesh_route_cache_estimate_tokens_total";
@@ -515,6 +518,12 @@ pub const METRIC_INVENTORY: &[MetricSpec] = &[
         name: names::SESSION_WORKER_CHANGE_TOTAL,
         kind: MetricKind::Counter,
         help: "Session requests dispatched to a different worker (URL and DP rank) than the previous request, by pool, reason (rebind/expired/rank_mapping)",
+        status: MetricStatus::Active,
+    },
+    MetricSpec {
+        name: names::SESSION_DISPATCH_TOTAL,
+        kind: MetricKind::Counter,
+        help: "Session requests dispatched by dp_sticky or dp_session, by pool: the denominator of the worker change rate",
         status: MetricStatus::Active,
     },
     MetricSpec {

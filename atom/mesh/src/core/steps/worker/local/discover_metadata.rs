@@ -42,6 +42,9 @@ pub struct ServerInfo {
     pub max_prefill_tokens: Option<usize>,
     pub max_running_requests: Option<usize>,
     pub max_num_reqs: Option<usize>,
+    /// ATOM: a DP rank's request slots and KV pool in tokens.
+    pub max_num_seqs: Option<usize>,
+    pub max_pool_tokens: Option<usize>,
 }
 
 /// Model information returned from /model_info endpoint.
