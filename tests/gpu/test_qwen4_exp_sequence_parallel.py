@@ -55,6 +55,8 @@ def _indexer_layer(qsa_attention, device, pages, block, ratio):
         compressed_key_cache=torch.zeros(
             pages, block // ratio, 1, 128, device=device, dtype=torch.bfloat16
         ),
+        cache_page_size=block,
+        is_raw_key_windowed=False,
         compressed_key_scale=None,
         rope_position_cache=None,
     )
@@ -79,6 +81,13 @@ def _clone_caches(layer):
     ],
 )
 @pytest.mark.parametrize("world", [2, 4, 8])
+# Skipped, not xfailed: a failure here is often a segfault that takes the
+# xdist worker down, which no xfail absorbs.
+@pytest.mark.skip(
+    reason="its rank threads trace the same FlyDSL launcher concurrently on "
+    "first call, which FlyDSL 0.5.5 does not support (ROCm/FlyDSL#1623, fix "
+    "in ROCm/FlyDSL#1628); re-enable once the image carries the fix"
+)
 @torch.inference_mode()
 def test_select_tokens_row_sharded_matches_replicated(
     ranks, monkeypatch, world, is_prefill

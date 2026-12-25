@@ -336,6 +336,11 @@ class RMSNorm(nn.Module):
         if self.use_fused_quant:
             self.online_quantize_activation()
 
+    def checkpoint_sync_refusal(self) -> str | None:
+        """`atom.rollout.checkpoint_sync`: the post-load hook realigns only the
+        activation quant scheme, nothing a sync writes."""
+        return None
+
     def online_quantize_activation(self):
         """Realign the fused RMSNorm activation quant scheme with online quant.
 

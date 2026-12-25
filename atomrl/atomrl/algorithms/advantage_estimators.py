@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import logging
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 import numpy as np
 import torch
@@ -67,23 +67,80 @@ def register_adv_est(name: str) -> Callable:
 # ---------------------------------------------------------------------------
 
 
-def _masked_whiten(values: Tensor, mask: Tensor, shift_mean: bool = True) -> Tensor:
-    """Whiten *values* using only the entries where *mask* is nonzero."""
+def _masked_whiten(
+    values: Tensor, mask: Tensor, shift_mean: bool = True, *, distributed: bool = False
+) -> Tensor:
+    """Whiten valid returns over the original batch, even on an empty shard."""
     valid = values[mask.bool()]
-    if valid.numel() < 2:
-        return values
-    mean = valid.mean() if shift_mean else 0.0
-    std = valid.std().clamp(min=1e-8)
-    return (values - mean) / std * mask.float()
+    if distributed:
+        # All ranks join both reductions. Center before squaring to preserve
+        # the sample variance when rewards have a large common offset.
+        valid = valid.double()
+        stats = torch.stack((valid.sum(), valid.new_tensor(valid.numel())))
+        torch.distributed.all_reduce(stats)
+        if stats[1] < 2:
+            return values
+        mean = stats[0] / stats[1]
+        squares = (valid - mean).square().sum()
+        torch.distributed.all_reduce(squares)
+        std = (squares / (stats[1] - 1)).sqrt()
+    else:
+        if valid.numel() < 2:
+            return values
+        mean, std = valid.mean(), valid.std()
+    centered = values - mean if shift_mean else values
+    return centered / std.clamp(min=1e-8) * mask.float()
 
 
-def _response_mask_from_batch(batch: DataProto) -> Tensor | None:
-    """Return ``response_mask`` if available, else fall back to ``attention_mask``."""
-    if "response_mask" in batch.tensors:
-        return batch.tensors["response_mask"].to(dtype=torch.bool)
-    if "attention_mask" in batch.tensors:
-        return batch.tensors["attention_mask"].to(dtype=torch.bool)
-    return None
+def _sharded(batch: DataProto) -> bool:
+    return bool(batch.meta.get("balanced_data_parallel"))
+
+
+# Response-aligned tensors whose width the attention mask fallback aligns to.
+_RESPONSE_TENSORS = (
+    "log_probs",
+    "old_log_probs",
+    "ref_log_probs",
+    "advantages",
+    "returns",
+    "values",
+)
+
+
+def aligned_response_mask(
+    tensors: Mapping[str, Tensor], width: int | None = None
+) -> Tensor | None:
+    """Return ``response_mask`` if present, else the aligned ``attention_mask``.
+
+    The attention mask is ``[B, S]``; the response tensors (log-probs,
+    advantages, values, returns) are ``[B, S-1]``, and their column t is token
+    t + 1. The fallback keeps the attention mask's last ``width`` columns, which
+    drops column 0; a mask already ``width`` wide is returned as it is. ``width``
+    defaults to that of the batch's token-level log-probs, advantages, returns
+    or values; with none of them, the attention mask is returned whole. The
+    dtype is left to the caller.
+    """
+    if "response_mask" in tensors:
+        return tensors["response_mask"]
+    mask = tensors.get("attention_mask")
+    if mask is None:
+        return None
+    if width is None:
+        widths = (
+            tensors[k].shape[-1]
+            for k in _RESPONSE_TENSORS
+            if k in tensors and tensors[k].dim() > 1
+        )
+        width = next(widths, mask.shape[-1])
+    return mask[..., -width:]
+
+
+def _response_mask_from_batch(
+    batch: DataProto, width: int | None = None
+) -> Tensor | None:
+    """Return the boolean response mask of ``aligned_response_mask``."""
+    mask = aligned_response_mask(batch.tensors, width)
+    return None if mask is None else mask.to(dtype=torch.bool)
 
 
 def _last_token_indices(attention_mask: Tensor) -> Tensor:
@@ -196,11 +253,12 @@ def compute_grpo_advantage(batch: DataProto, config: AtomRLConfig) -> DataProto:
     adv = (grouped - mean) / std
     adv_flat = adv.reshape(-1)
     batch.tensors["advantages"] = adv_flat
-    logger.debug(
-        "GRPO advantages: mean=%.6f std=%.6f",
-        adv_flat.mean().item(),
-        adv_flat.std().item(),
-    )
+    if logger.isEnabledFor(logging.DEBUG):
+        logger.debug(
+            "GRPO advantages: mean=%.6f std=%.6f",
+            adv_flat.mean().item(),
+            adv_flat.std().item(),
+        )
     return batch
 
 
@@ -292,7 +350,12 @@ def compute_dapo_advantage(batch: DataProto, config: AtomRLConfig) -> DataProto:
 
     if cfg.dynamic_sampling:
         keep = std > 1e-6
-        if not torch.any(keep):
+        # A shard can contain only constant groups while another has signal.
+        # Fall back only when the entire rollout would otherwise be empty.
+        any_kept = keep.any().int()
+        if batch.meta.get("balanced_data_parallel"):
+            torch.distributed.all_reduce(any_kept, op=torch.distributed.ReduceOp.MAX)
+        if not any_kept:
             logger.warning("DAPO dynamic sampling removed all groups; keeping all.")
             keep = torch.ones_like(keep, dtype=torch.bool)
         row_mask = keep.unsqueeze(-1).expand(-1, g).reshape(-1)
@@ -342,7 +405,7 @@ def compute_gae_advantage(batch: DataProto, config: AtomRLConfig) -> DataProto:
 
     values = batch.tensors["values"]
     # Prefer response_mask, fall back to attention_mask
-    mask = _response_mask_from_batch(batch)
+    mask = _response_mask_from_batch(batch, values.shape[-1])
     if mask is None:
         raise KeyError("GAE requires 'response_mask' or 'attention_mask' for masking.")
     mask_f = mask.to(dtype=torch.float32)
@@ -370,10 +433,11 @@ def compute_gae_advantage(batch: DataProto, config: AtomRLConfig) -> DataProto:
     )
     batch.tensors["advantages"] = adv
     batch.tensors["returns"] = ret
-    mb = mask.bool()
-    adv_mean = float((adv * mask_f).sum() / mask_f.sum().clamp(min=1.0))
-    adv_std = float(torch.std(adv[mb])) if int(mask_f.sum()) > 0 else 0.0
-    logger.debug("GAE: adv_mean=%.6f adv_std=%.6f", adv_mean, adv_std)
+    if logger.isEnabledFor(logging.DEBUG):
+        mb = mask.bool()
+        adv_mean = float((adv * mask_f).sum() / mask_f.sum().clamp(min=1.0))
+        adv_std = float(torch.std(adv[mb])) if int(mask_f.sum()) > 0 else 0.0
+        logger.debug("GAE: adv_mean=%.6f adv_std=%.6f", adv_mean, adv_std)
     return batch
 
 
@@ -409,14 +473,15 @@ def compute_reinforce_plus_plus_advantage(
         returns[:, step] = torch.where(valid, running, 0.0)
 
     # Apply masked whitening (zero-mean, unit-var within response_mask)
-    advantages = _masked_whiten(returns, response_mask_f, shift_mean=True)
+    advantages = _masked_whiten(returns, response_mask_f, distributed=_sharded(batch))
 
     batch.tensors["advantages"] = advantages
-    logger.debug(
-        "REINFORCE++ advantages: mean=%.6f std=%.6f",
-        advantages[response_mask].mean().item() if response_mask.any() else 0.0,
-        advantages[response_mask].std().item() if response_mask.any() else 0.0,
-    )
+    if logger.isEnabledFor(logging.DEBUG):
+        logger.debug(
+            "REINFORCE++ advantages: mean=%.6f std=%.6f",
+            advantages[response_mask].mean().item() if response_mask.any() else 0.0,
+            advantages[response_mask].std().item() if response_mask.any() else 0.0,
+        )
     return batch
 
 
@@ -459,14 +524,17 @@ def compute_rloo_advantage(batch: DataProto, config: AtomRLConfig) -> DataProto:
     # Scatter to token level and apply masked whitening
     # Expand [B] -> [B, T] using response_mask
     adv_tokens = adv_flat.unsqueeze(-1) * response_mask_f
-    advantages = _masked_whiten(adv_tokens, response_mask_f, shift_mean=True)
+    advantages = _masked_whiten(
+        adv_tokens, response_mask_f, distributed=_sharded(batch)
+    )
 
     batch.tensors["advantages"] = advantages
-    logger.debug(
-        "RLOO advantages: mean=%.6f std=%.6f",
-        adv_flat.mean().item(),
-        adv_flat.std().item(),
-    )
+    if logger.isEnabledFor(logging.DEBUG):
+        logger.debug(
+            "RLOO advantages: mean=%.6f std=%.6f",
+            adv_flat.mean().item(),
+            adv_flat.std().item(),
+        )
     return batch
 
 
@@ -539,7 +607,9 @@ def compute_gdpo_advantage(batch: DataProto, config: AtomRLConfig) -> DataProto:
     if mask is not None and mask.dim() > 1:
         mask_f = mask.float()
         advantages = normed.unsqueeze(-1) * mask_f
-        advantages = _masked_whiten(advantages, mask_f, shift_mean=True) * mask_f
+        advantages = (
+            _masked_whiten(advantages, mask_f, distributed=_sharded(batch)) * mask_f
+        )
     else:
         advantages = normed
     batch.tensors["advantages"] = advantages
@@ -611,7 +681,7 @@ def compute_reinforce_pp_baseline_advantage(
 
         if mask_f is not None and mask_f.dim() > 1:
             adv = scores.unsqueeze(-1).expand_as(mask_f) * mask_f
-            adv = _masked_whiten(adv, mask_f, shift_mean=True) * mask_f
+            adv = _masked_whiten(adv, mask_f, distributed=_sharded(batch)) * mask_f
         else:
             adv = scores
 
@@ -707,8 +777,12 @@ def compute_gpg_advantage(batch: DataProto, config: AtomRLConfig) -> DataProto:
 
     with torch.no_grad():
         bsz = scores.shape[0]
+        population = bsz
         m = torch.count_nonzero(scores)
-        alpha = float(bsz) / max(int(m.item()), 1)
+        if batch.meta.get("balanced_data_parallel"):
+            torch.distributed.all_reduce(m)
+            population = batch.meta["global_batch_size"]
+        alpha = float(population) / max(int(m.item()), 1)
 
         for i in range(bsz):
             id2score[index[i]].append(scores[i])

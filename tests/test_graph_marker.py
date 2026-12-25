@@ -3,9 +3,11 @@
 
 import runpy
 import warnings
+from types import SimpleNamespace
 
 import pytest
 import torch
+from aiter_stub import atom_under_stubs
 from torch._inductor.utils import run_and_get_code
 
 from atom.utils.graph_marker import (
@@ -44,6 +46,27 @@ def test_marker_preserves_identity_and_views(enabled):
     assert y is x
     y.add_(1)
     torch.testing.assert_close(base[1::2], torch.arange(1.0, 32, 2) + 1)
+
+
+def test_eager_linear_keeps_gemm_metadata_with_out(monkeypatch):
+    with atom_under_stubs() as load:
+        linear = load("atom.model_ops.linear")
+        group = SimpleNamespace(rank_in_group=0, world_size=1)
+        monkeypatch.setattr(linear, "get_tp_group", lambda: group)
+        layer = linear.ReplicatedLinear(128, 64, prefix="down_proj")
+        x = torch.empty(8, 128, dtype=torch.bfloat16)
+        out = torch.empty(8, 64, dtype=torch.bfloat16)
+        activities = [torch.profiler.ProfilerActivity.CPU]
+        with torch.profiler.profile(activities=activities) as p:
+            layer(x)
+            layer(x, out=None)
+            layer(x, out=out)
+
+    names = [e.name for e in p.events() if e.name.startswith("down_proj")]
+    expected = (
+        "down_proj[M=8,N=64,K=128,a=torch.bfloat16,w=torch.bfloat16,o=torch.bfloat16]"
+    )
+    assert names == [expected] * 3
 
 
 @pytest.mark.parametrize("strided", [False, True])

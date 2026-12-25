@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 import torch
 
-from atom.sampling_params import RequiredChannel
+from atom.sampling_params import SAMPLER_EPS, RequiredChannel
 from atom.utils import CpuGpuBuffer
 from atom.utils.h2d import PublicationError
 from atom.utils.tbo.ubatching import sync_dp_metadata
@@ -32,6 +32,7 @@ def runner_with_buffers(monkeypatch, pp_size=1, speculative=False, builder_cls=N
         hf_config=SimpleNamespace(hidden_size=8),
         torch_dtype=torch.float32,
         prefill_context_parallel_size=1,
+        enable_dwdp=False,
     )
     runner.attn_family = SimpleNamespace(has_recurrent_state=False)
     runner.model = SimpleNamespace()
@@ -78,8 +79,6 @@ def runner_with_buffers(monkeypatch, pp_size=1, speculative=False, builder_cls=N
 
 @pytest.mark.parametrize("pp_size", [1, 2])
 def test_sampling_optional_members_and_scalar_filters(monkeypatch, pp_size):
-    from atom.model_ops.sampler import SAMPLER_EPS
-
     runner = runner_with_buffers(monkeypatch, pp_size)
     results = []
     cases = (
@@ -106,7 +105,9 @@ def test_sampling_optional_members_and_scalar_filters(monkeypatch, pp_size):
         )
         torch.cuda._sleep(2_000_000)
         group = runner.h2d_groups["token_inputs"]
-        t, k, p, greedy, noise = runner.prepare_sample(batch, group)
+        t, k, p, greedy, noise = runner.prepare_sample(
+            batch, group, batch.total_seqs_num
+        )
         group.publish()
         results.append(
             (
@@ -596,7 +597,7 @@ def test_producer_reentry_preserves_sources_and_first_consumer(
                 top_ps=np.array([0.7, 0.8, 0.9]) - changed * 0.1,
                 required_channel=None,
             )
-            runner.prepare_sample(batch, combined)
+            runner.prepare_sample(batch, combined, batch.total_seqs_num)
             combined.publish()
         elif producer in ("prefill_ids", "deferred_ids"):
             prefill = producer == "prefill_ids"
@@ -686,7 +687,7 @@ def test_logprob_request_indices_share_sampling_publication(monkeypatch):
             logprob_requested=tuple(i for i, enabled in enumerate(mask) if enabled),
         )
         group = runner.h2d_groups["token_inputs"]
-        runner.prepare_sample(batch, group)
+        runner.prepare_sample(batch, group, batch.total_seqs_num)
         expected = [i for i, enabled in enumerate(mask) if enabled]
         assert group.counts[group.indices["logprob_request_indices"]] == (
             3 * len(expected) or None
@@ -745,7 +746,7 @@ def test_logprob_host_rows_survive_step_and_slot_transitions(monkeypatch, pp_siz
         with monkeypatch.context() as m:
             m.setattr(torch.Tensor, "cpu", no_readback)
             m.setattr(torch.Tensor, "tolist", no_readback)
-            runner.prepare_sample(batch, group)
+            runner.prepare_sample(batch, group, batch.total_seqs_num)
         group.publish()
         if enabled:
             rows = batch.logprob_rows
@@ -801,7 +802,7 @@ def test_mixed_logprobs_score_prefill_and_ragged_decode_rows(monkeypatch, pp_siz
             logprob_requested=tuple(i for i, enabled in enumerate(mask) if enabled),
         )
         group = runner.h2d_groups["token_inputs"]
-        runner.prepare_sample(batch, group)
+        runner.prepare_sample(batch, group, batch.total_seqs_num)
         group.publish()
         if any(mask):
             # Distinct distributions make a wrong row observable in the scores.
@@ -810,7 +811,7 @@ def test_mixed_logprobs_score_prefill_and_ragged_decode_rows(monkeypatch, pp_siz
                 [[1] * 4, [2] * 4, [0, 1, 2, 3], [4, 5, 0, 0]], device="cuda"
             )
             values, _, _ = gather_token_logprobs(
-                logits, ids, batch, rows=batch.logprob_rows
+                logits.unsqueeze(1), ids, batch, rows=batch.logprob_rows
             )
             model_rows = torch.tensor(
                 [[0] * 4, [1] * 4, [2, 3, 4, 5], [6, 7, 7, 7]], device="cuda"

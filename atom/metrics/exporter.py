@@ -120,6 +120,11 @@ class _AtomMetricsCollector:
                 snapshot.get("kv_blocks_indexed", 0),
             ),
             (
+                "atom:cudagraph_degraded_engines",
+                "Engines serving eagerly because recording their CUDA graphs failed.",
+                snapshot.get("graphs_degraded_engines", 0),
+            ),
+            (
                 "atom:kv_cache_usage_ratio",
                 "Fraction of KV-cache blocks currently allocated.",
                 snapshot.get("kv_cache_usage_ratio", 0),
@@ -133,6 +138,11 @@ class _AtomMetricsCollector:
                 "atom:kv_cache_blocks_deferred_free",
                 "Physical KV blocks of finished or aborted requests held whole until every connector releases them: a P/D decode pull, a whole-request offload save, or a load still writing into their blocks. Early-release offload leases are excluded. Shared prefix blocks are counted once.",
                 snapshot.get("kv_blocks_deferred_free", 0),
+            ),
+            (
+                "atom:state_slots_deferred_free",
+                "Per-request state slots held by finished or aborted requests that wait with their KV blocks (see atom:requests_deferred_free). Slots a connector lets go of early are not counted.",
+                snapshot.get("state_slots_deferred_free", 0),
             ),
         )
         for name, documentation, value in gauges:
@@ -304,7 +314,9 @@ class _AtomMetricsCollector:
                 (
                     "Current estimated uncached prefill-token debt per "
                     "data-parallel rank; later sticky turns charge only positive "
-                    "prompt growth."
+                    "prompt growth, plus, for a state resumed only at a "
+                    "checkpoint or replayed below the hit, the part of the "
+                    "previous prompt a resume cannot restore."
                 ),
                 dp_router.get("queued_prefill_tokens_per_rank", []),
             ),

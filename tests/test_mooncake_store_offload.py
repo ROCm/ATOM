@@ -307,6 +307,10 @@ class FakeStore:
         self.calls.append(("remove", key, force))
         return 0 if self.objects.pop(key, None) is not None else -704
 
+    def batch_remove(self, keys, force=False):
+        self.calls.append(("batch_remove", list(keys), force))
+        return [0 if self.objects.pop(key, None) is not None else -704 for key in keys]
+
     def close(self):
         self.closed = True
         self._maybe_raise("close")
@@ -1997,7 +2001,9 @@ def test_async_key_snapshot_asks_the_same_keys_as_the_synchronous_renew(
     backend = scheduler._lookup_client.backend
     asked = []
     monkeypatch.setattr(
-        backend, "_exists_on", lambda pools, keys: asked.append(tuple(keys)) or []
+        backend,
+        "_exists_on",
+        lambda pools, keys, method="exists": asked.append((method, tuple(keys))) or [],
     )
     try:
         seq = _seq(70, num_tokens)
@@ -2005,6 +2011,8 @@ def test_async_key_snapshot_asks_the_same_keys_as_the_synchronous_renew(
         sync_asked, asked[:] = asked[:], []
         backend.renew_keys(backend.renew_key_snapshot(seq, start, end))
         assert asked == sync_asked
+        # Both renew paths ask with the leasing `exists`.
+        assert all(method == "exists" for method, _ in sync_asked + asked)
         chunk = backend._chunk_tokens
         if start // chunk < min(end // chunk, num_tokens // chunk):
             assert sync_asked  # the comparison is not vacuous
@@ -3403,6 +3411,28 @@ def test_load_starts_at_the_hbm_frontier_and_honours_the_transfer_end(
     assert worker.get_finished().finished_loading == {request.load_operation}
 
 
+def test_a_failing_load_timing_stat_does_not_lose_the_terminal(
+    cluster, make_worker, monkeypatch, caplog
+):
+    worker, _ = make_worker()
+    request = _load_req(33, hbm=0, lmc=16, block_ids=[0, 1, 2, 3])
+    request._l1_submit_t, request._l1_start_t = 1.0, 2.0
+
+    def refuse(_seconds):
+        raise RuntimeError("stat sink failed")
+
+    monkeypatch.setattr(store_worker_mod._l1_stats.LOAD_QUEUE, "add", refuse)
+    with caplog.at_level(logging.DEBUG, logger="atom"):
+        worker._report_load_terminal(request, True)
+
+    assert worker.get_finished().finished_loading == {request.load_operation}
+    [record] = [
+        r for r in caplog.records if "load timing stats dropped" in r.getMessage()
+    ]
+    assert record.getMessage().startswith(worker.LABEL)
+    assert record.exc_info is not None and record.exc_info[0] is RuntimeError
+
+
 def test_load_with_nothing_to_load_is_done(cluster, make_worker):
     worker, gpu = make_worker()
     request = _load_req(32, hbm=16, lmc=16, block_ids=[0, 1, 2, 3])
@@ -4337,11 +4367,13 @@ def test_the_kv_budget_holds_back_the_transfer_pool_it_allocates(
     monkeypatch.delenv("OFFLOAD_GPU_STAGING_MAX_BYTES", raising=False)
     config = _config(extra=_extra(save_pool_mib=3, load_pool_mib=5))
     # Asked through the factory, before any connector exists, as the model
-    # runner sizes the KV cache: both regions and the base's alignment, and a
-    # staging buffer for each of the one save and one load thread.
+    # runner sizes the KV cache: a staging buffer for each of the one save and
+    # one load thread. The default TCP pool lives in host-pinned memory, so
+    # only the staging buffers come out of the HBM budget; its backing
+    # allocation is still pool_bytes (checked on registration below).
     reserve = KVConnectorFactory.kv_budget_reserve_bytes(config)
     pool_bytes = (3 + 5) * (1 << 20) + (2 << 20)
-    assert reserve == pool_bytes + 2 * (48 << 20)
+    assert reserve == 2 * (48 << 20)
     # Beside a P/D connector that reserves nothing, under `multi`, as
     # ATOM_KV_OFFLOAD composes it.
     multi = copy.copy(config)
@@ -4383,7 +4415,6 @@ def test_the_kv_budget_holds_back_a_staging_buffer_per_copy_thread(
     monkeypatch.setenv("OFFLOAD_GPU_STAGING_CHUNKS", "1000000")
     monkeypatch.delenv("OFFLOAD_GPU_STAGING_MAX_BYTES", raising=False)
     config = _registering_config()
-    pool_bytes = 2 * (1 << 20) + (2 << 20)
 
     def registered_buffer_bytes() -> int:
         worker = MooncakeStoreOffloadConnector(config)
@@ -4395,12 +4426,14 @@ def test_the_kv_budget_holds_back_a_staging_buffer_per_copy_thread(
             worker.close()
 
     reserve = KVConnectorFactory.kv_budget_reserve_bytes(config)
-    assert reserve == pool_bytes + 5 * (48 << 20)
+    # The default TCP pool is host-pinned, so the HBM budget holds back the
+    # staging buffers only; the pool's own backing lives in host RAM.
+    assert reserve == 5 * (48 << 20)
     assert registered_buffer_bytes() == 48 << 20
     # A bound set in the environment is the one held back. 128-byte chunks.
     monkeypatch.setenv("OFFLOAD_GPU_STAGING_MAX_BYTES", "1000")
     reserve = KVConnectorFactory.kv_budget_reserve_bytes(config)
-    assert reserve == pool_bytes + 5 * 1000
+    assert reserve == 5 * 1000
     assert registered_buffer_bytes() == 7 * 128
     # One that cannot hold a chunk refuses to start.
     monkeypatch.setenv("OFFLOAD_GPU_STAGING_MAX_BYTES", "100")
@@ -5300,8 +5333,10 @@ def test_scheduler_binds_the_cancelling_abort_only_for_such_a_connector(
         if flag is None
         else SimpleNamespace(
             cancels_undispatched_loads=flag,
-            # Keeps ATOM's own pool, as `KVConnectorSchedulerBase` does.
+            # Keeps ATOM's own pool and FIFO admission, as
+            # `KVConnectorSchedulerBase` does.
             make_block_pool=lambda *args, **kwargs: None,
+            blocked_head_walk=None,
         )
     )
     monkeypatch.setattr(fc, "get_kvconnector", lambda role, config: connector)

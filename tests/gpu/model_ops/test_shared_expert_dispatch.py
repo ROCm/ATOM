@@ -21,6 +21,10 @@ from atom.quant_spec import LayerQuantConfig, fuses_ptpc_shared_into_online_ptpc
 
 
 class _FakeMoELayer(SimpleNamespace):
+    # EPLB resolves a layer's placement by module identity (`_PLACED_LAYERS`),
+    # as for the nn.Module layers it stands in for; SimpleNamespace's
+    # field-wise __eq__ would leave it unhashable.
+    __hash__ = object.__hash__
     shared_dispatch_base = FusedMoE.shared_dispatch_base
     shared_expert_weight = FusedMoE.shared_expert_weight
 
@@ -58,6 +62,8 @@ def _dispatch_layer(*, ep_rank: int = 1) -> _FakeMoELayer:
         e_score_correction_bias=None,
         shared_expert_scoring_func=None,
     )
+    # As FusedMoE.__init__ decides it.
+    ns.routing_folds_routed_scale = moe_module.routing_folds_routed_scale(ns)
     return ns
 
 
@@ -90,6 +96,7 @@ def test_select_experts_keeps_shared_out_of_router_and_eplb(monkeypatch):
 
     def fake_select_experts(**kwargs):
         captured["num_fused_shared_experts"] = kwargs["num_fused_shared_experts"]
+        captured["fold_routed_scale"] = kwargs["fold_routed_scale"]
         return routed_weights, routed_ids
 
     def fake_map_and_record(received_layer, received_ids, gathered):
@@ -118,6 +125,8 @@ def test_select_experts_keeps_shared_out_of_router_and_eplb(monkeypatch):
     weights, ids = Mxfp4MoEMethod.place_experts(method, layer, weights, ids)
 
     assert captured["num_fused_shared_experts"] == 0
+    # The shared column comes later, but the routed scale is still folded.
+    assert captured["fold_routed_scale"] is True
     # Rows no gather moved: the replica spread mixes in this rank.
     assert captured["eplb_mapped"] is False
     assert ids.tolist() == [[0, 5, 9]]
@@ -138,6 +147,7 @@ def test_eplb_appends_unscaled_shared_weight(monkeypatch):
 
     def fake_select_experts(**kwargs):
         captured["scale"] = kwargs["routed_scaling_factor"]
+        captured["fold_routed_scale"] = kwargs["fold_routed_scale"]
         # The second row is a pad row: routed to -1 throughout.
         return (
             torch.tensor([[1.5, 0.5], [0.0, 0.0]]),
@@ -145,8 +155,10 @@ def test_eplb_appends_unscaled_shared_weight(monkeypatch):
         )
 
     monkeypatch.setattr(FusedMoE, "select_experts", fake_select_experts)
-    # The CPU twin of the Triton kernel; no EPLB metadata, so no remap.
+    # The CPU twin of the Triton kernel; the layer is not placed
+    # (`_PLACED_LAYERS`), so no remap: only the shared expert is appended.
     monkeypatch.setattr(eplb_module, "_EPLB_HAS_TRITON", False)
+    monkeypatch.setattr(eplb_module, "_PLACED_LAYERS", {})
     monkeypatch.setattr(
         moe_module, "is_rocm_aiter_fuse_routed_scaling_factor", lambda: True
     )
@@ -161,6 +173,8 @@ def test_eplb_appends_unscaled_shared_weight(monkeypatch):
     assert weights.tolist() == [[1.5, 0.5, 1.0], [0.0, 0.0, 0.0]]
     assert ids.tolist() == [[0, 4, 8], [-1, -1, -1]]
     assert captured["scale"] == 2.0
+    # Passing the factor is not enough: the route must also be told to fold it.
+    assert captured["fold_routed_scale"] is True
 
 
 def _parallel_config(

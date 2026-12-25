@@ -28,7 +28,9 @@ import logging
 import torch
 from torch import nn
 
+from atom.model_ops.rejection_sampler import StepSampling
 from atom.model_ops.verify_head import VerifyHead
+from atom.model_ops.verify_ids import VerifyOutput
 from atom.models.deepseek_v41.mono import decode_step, hi_gate
 from atom.models.deepseek_v41.mono.config import (
     STANDALONE_DPA,
@@ -44,7 +46,6 @@ from atom.models.deepseek_v41.mono.weight_refresh import (
     refresh_model_copies,
     refresh_pending_noise_rows,
 )
-from atom.mono.runtime.consensus import MonoUnsupported
 from atom.mono.runtime.deployment import _takes_weight_updates, dp_attention_ranks
 from atom.mono.runtime.route import LazyRunner
 from atom.utils.forward_context import get_forward_context, pass_scheduled_tokens_gpu
@@ -60,23 +61,42 @@ def step_supported(rows: int, plan, embeds: bool = False) -> bool:
 
 
 class MonoVerifyHead(VerifyHead):
-    """The mono LM head launch as the verify head (``atom.mono.lm_head``)
-    on a step the mono kernels serve (``serves_step(rows)``), by
-    ``runner()``'s launch: temperature and top-p rows drawn in it, every row's id
-    picked over every rank's vocab shard alike on every rank."""
+    """Verify the final hidden states from either the native or mono layers.
+    The runner prepares picks and ratio widths independently of the layers.
+    No runner or refused head means the step uses logits."""
 
     samples = ids_agree = True
+    scheduled_rows_only = True
 
-    def __init__(self, serves_step, runner) -> None:
-        self.serves_step, self.runner = serves_step, runner
+    def __init__(self, runner) -> None:
+        self.runner = runner
 
-    def draws_top_p(self, rows: int) -> bool:
-        return self.serves_step(rows)
+    def _head(self):
+        runner = self.runner()
+        return None if runner is None else runner.lm_head
+
+    def _picks_head(self, num_tokens: int):
+        head = self._head()
+        return head if head is not None and head.serves(num_tokens) else None
+
+    def samples_top_p(self, num_tokens: int) -> bool:
+        return self._picks_head(num_tokens) is not None
 
     def sample_token_ids(self, hidden: torch.Tensor):
-        if not self.serves_step(hidden.shape[0]):
+        head = self._picks_head(hidden.shape[0])
+        if head is None:
             return None
-        return self.runner().sample_token_ids(hidden)
+        return head.launch(hidden.contiguous())
+
+    def _verify_ratio(
+        self, hidden: torch.Tensor, batch_size: int, sampling: StepSampling, lossless
+    ) -> VerifyOutput | None:
+        head = self._head()
+        if head is None or not head.verifies_ratio(hidden.shape[0]):
+            return None
+        return head.launch_ratio(
+            hidden.contiguous(), lossless.verify_inputs(batch_size, sampling)
+        )
 
 
 class MonoDecodeModel(nn.Module):
@@ -134,7 +154,7 @@ class MonoDecodeModel(nn.Module):
             ),
             "V4.1 mono decode",
         )
-        self.verify_head = MonoVerifyHead(self.serves_step, lambda: self._mono.runner)
+        self.verify_head = MonoVerifyHead(lambda: self._mono.runner)
 
     @property
     def _orig_mod(self) -> nn.Module:
@@ -164,10 +184,9 @@ class MonoDecodeModel(nn.Module):
         )
 
     def serves_step(self, rows: int, embeds: bool = False) -> bool:
-        """Whether the mono kernels serve this forward's ``rows``-row step:
-        the decision ``forward`` takes, which the step's head and the draft's
-        context write take again after it (a replayed graph does not call
-        ``forward``)."""
+        """Whether the mono layers serve this forward's ``rows``-row step.
+        The draft context write repeats this check because a replayed
+        graph skips the forward call."""
         return (
             step_supported(rows, self._plan, embeds)
             and self.layer_rows_supported(rows)
@@ -383,11 +402,9 @@ def install_mono_decode(
     from atom.models.deepseek_v41.mono import gfx1250
 
     if gfx1250.enabled():
-        from atom.models.deepseek_v41.mono.gfx1250.dispatch import (
-            install_single_step,
-        )
+        from atom.models.deepseek_v41.mono.gfx1250.dispatch import install_single_step
 
-        return install_single_step(model, atom_config, drafter)
+        return install_single_step(model, atom_config, drafter, metadata_builder)
     dp_ranks = dp_attention_ranks(atom_config)
     standalone = _standalone_indexer(atom_config, dp_ranks)
     # DP attention widths the layers do not serve (DP4): native layers with a
@@ -426,25 +443,16 @@ def install_mono_decode(
         strict=_takes_weight_updates(atom_config),
         models=(model, None if drafter is None else drafter.model),
     )
-    # The decoder layers on the high-interactivity monokernels where they serve
-    # this deployment (``hi_gate``: ATOM_DSV41_MONO_HI, "auto" by default); any
-    # other takes ATOM's mono decode below, unchanged.
-    # A mismatch only the loaded model shows (``MonoUnsupported``, agreed over
-    # the TP group before anything is built: ``install_hi``) falls back as the
-    # gate's refusals do, on every rank.
+    # The decoder layers on the high-interactivity monokernels only when asked
+    # for (``hi_gate``: ATOM_DSV41_MONO_HI=1, off by default); a deployment or
+    # a loaded model they do not serve (``MonoUnsupported``, agreed over the TP
+    # group before anything is built: ``install_hi``) is then an error.
     if hi_gate.decide(atom_config, drafter, metadata_builder, dp_ranks):
         from atom.models.deepseek_v41.mono.hi_dispatch import install_hi
 
-        try:
-            return install_hi(
-                model, atom_config, drafter, metadata_builder, plan, drafted, derived
-            )
-        except MonoUnsupported as why:
-            if hi_gate.mode() == "1":
-                raise
-            hi_gate.log_once(logging.INFO, "V4.1 mono hi off: %s", why)
-            # nothing of the hook's is bound: neither its entries nor its audit
-            derived = DerivedWeights(strict=derived.strict, models=derived.models)
+        return install_hi(
+            model, atom_config, drafter, metadata_builder, plan, drafted, derived
+        )
     why = atom_refusal(atom_config)
     if why is not None:
         logger.info("V4.1 mono decode off: %s", why)

@@ -36,10 +36,12 @@ from atom.kv_transfer.disaggregation.types import (
 from atom.kv_transfer.offload import config as offcfg
 from atom.kv_transfer.offload.load_math import (
     chunk_floor,
+    load_start,
     loadable_hit,
     tier_load_tokens,
 )
 from atom.utils import envs
+from atom.utils.omp_threads import one_omp_thread
 
 logger = logging.getLogger("atom")
 _VALID_KV_ROLES = {"offload", "kv_both", "kv_producer", "kv_consumer"}
@@ -217,11 +219,16 @@ def build_offload_engine(
     ``EC_TD`` record with shape ``(1, nbytes)``, so allocation, eviction and
     cleanup agree on its record dimension. Request token coverage is separate.
     """
-    from lmcache.v1.cache_engine import LMCacheEngineBuilder
-
+    from atom.kv_transfer.offload._lmcache_compat import import_inprocess
     from atom.kv_transfer.offload.metadata import (
         ATOMRawBytesLMCacheMetadata,
         opaque_record_format,
+    )
+
+    LMCacheEngineBuilder = import_inprocess(
+        "lmcache.v1.cache_engine",
+        "lmcache.inprocess.v1.cache_engine",
+        "LMCacheEngineBuilder",
     )
 
     if cfg is None:
@@ -311,8 +318,19 @@ class OffloadWorkerMixin:
         # private `_max_workers`.
         self.save_workers = n_save
         self.load_workers = n_load
+        # A save or a load hashes tokens and moves bytes; its torch CPU ops are
+        # a mask's fill and sum and, in a DeepSeek-V4 save, one host copy of
+        # the SLOT frame (a load borrows the stored frame and copies it to the
+        # device). Left at torch's default, the first of those over
+        # more than ATen's grain size (32768 elements: a prompt that long)
+        # gives the thread an OpenMP team of torch's intra-op size, whose idle
+        # workers busy-wait in every rank at once: a token-keyed save then
+        # stalls the decode steps beside it, and under GNU libgomp a tier load
+        # whose team is the process's only one takes twice as long.
         self._save_executor = ThreadPoolExecutor(
-            max_workers=n_save, thread_name_prefix=f"{thread_name_prefix}-save"
+            max_workers=n_save,
+            thread_name_prefix=f"{thread_name_prefix}-save",
+            initializer=one_omp_thread,
         )
         # The engine decided whether rings are consumed (`progress_doorbell.serve`):
         # its channel's address, or None.
@@ -321,7 +339,9 @@ class OffloadWorkerMixin:
         else:
             load_pool = ThreadPoolExecutor
         self._load_executor = load_pool(
-            max_workers=n_load, thread_name_prefix=f"{thread_name_prefix}-load"
+            max_workers=n_load,
+            thread_name_prefix=f"{thread_name_prefix}-load",
+            initializer=one_omp_thread,
         )
         self._lock = threading.Lock()
         self._done_save: set[SaveCompletionId] = set()
@@ -1042,7 +1062,7 @@ class OffloadSchedulerMixin(ABC):
         lmc: int,
         chunk: int,
     ) -> bool:
-        boundary = ((hbm + chunk - 1) // chunk) * chunk
+        boundary = load_start(hbm, chunk)
         remaining_after_boundary = lmc - boundary
         min_load = int(self._min_load_tokens)
         if boundary <= hbm or not tier_load_tokens(hbm, lmc, chunk, min_load):
@@ -1170,6 +1190,29 @@ class OffloadSchedulerMixin(ABC):
         seq.offload_loaded_tokens = hbm
         self._perf_bump("skip_" + reason)
         self._perf_bump("skip_tokens_" + reason, max(0, lmc - hbm))
+        if reason.startswith("joint_"):
+            # A joint boundary the KV leg then refused costs the whole prompt
+            # (the scheduler disowns it and recomputes from 0): report it at
+            # INFO, the first few of each reason and then one in a hundred,
+            # since DEBUG is off in every serving run.
+            n = self.__dict__.setdefault("_joint_skip_logged", collections.Counter())
+            n[reason] += 1
+            if n[reason] <= 10 or n[reason] % 100 == 0:
+                oj = getattr(seq, "offload_joint", None)
+                logger.info(
+                    "offload: joint boundary refused seq=%s reason=%s (#%d) "
+                    "hbm=%d lmc=%d need=%d joint=%d kv=%d claim=%d prompt=%d",
+                    seq.id,
+                    reason,
+                    n[reason],
+                    hbm,
+                    lmc,
+                    need,
+                    int(getattr(oj, "boundary_tokens", 0) or 0),
+                    int(getattr(oj, "kv_tokens", 0) or 0),
+                    int(getattr(oj, "claim_tokens", 0) or 0),
+                    int(getattr(seq, "num_prompt_tokens", 0) or 0),
+                )
         min_load = int(self._min_load_tokens)
         logger.debug(
             "[OFFLOAD-LOAD-SKIP] seq=%s hbm_cached=%d lmc_cached=%d "

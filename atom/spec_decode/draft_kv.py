@@ -1,6 +1,6 @@
 import logging
 from dataclasses import dataclass
-from functools import partial
+from functools import cache, partial
 
 import numpy as np
 import torch
@@ -388,8 +388,15 @@ class DraftKvBuilder(PoolRowsMixin):
             layer_num=module.layer_num,
             k_cache=k_cache,
             v_cache=v_cache,
-            k_scale=getattr(module, "k_scale", None),
-            v_scale=getattr(module, "v_scale", None),
+            # Per-tensor scales are immutable model constants. The compute
+            # module keeps them, while a serialized KV page owns only its
+            # per-page data, including scale planes on layouts that have them.
+            k_scale=(
+                None if self._kv_scale is not None else getattr(module, "k_scale", None)
+            ),
+            v_scale=(
+                None if self._kv_scale is not None else getattr(module, "v_scale", None)
+            ),
         )
 
     def get_kv_transfer_tensors(self):
@@ -414,6 +421,15 @@ class DraftKvBuilder(PoolRowsMixin):
             # otherwise replicated target must disable whole-object collapse.
             tp_replication_factor=1,
         )
+
+
+@cache
+def _ring_tag_writer():
+    """`dspark_fused_prep.write_ring_tags`, imported once: it needs Triton,
+    which this module does not."""
+    from atom.spec_decode.dspark_fused_prep import write_ring_tags
+
+    return write_ring_tags
 
 
 class DraftRingKvBuilder(DraftKvBuilder):
@@ -467,6 +483,12 @@ class DraftRingKvBuilder(DraftKvBuilder):
                 "by the Kimi-K3 MLA/GDN builders; "
                 f"{type(runner.attn_metadata_builder).__name__} allocated none"
             )
+        if layer == 0:
+            # Load the context tag write's kernel now: no warmup or capture
+            # pass writes context, so the first request would pay it. One row
+            # with no slot: only the dump element is written.
+            one = torch.full((1,), -1, dtype=torch.int64, device=kv.device)
+            _ring_tag_writer()(runner.dspark_ring_tag_store, one, one + 1)
         k_cache, v_cache = self.ring.kv_page_view(kv, layer)
         check_cache = getattr(module, "check_cache", None)
         if check_cache is not None:
@@ -529,11 +551,7 @@ class DraftRingKvBuilder(DraftKvBuilder):
             positions = positions.index_select(0, idx_d)
         with record_function(f"draft_kv_ring[bs={scheduled_bs} tok={num_rows}]"):
             model.write_context_kv(taps, positions, slots)
-            store = runner.dspark_ring_tag_store
-            dump = store.shape[0] - 1
-            store.index_copy_(
-                0, torch.where(slots >= 0, slots, dump), positions.to(torch.int32)
-            )
+            _ring_tag_writer()(runner.dspark_ring_tag_store, slots, positions)
 
     def prepare_block(
         self, model, anchor_positions, block_positions, slots, scheduled_bs: int

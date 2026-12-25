@@ -986,9 +986,9 @@ def _load_hf_config(model: str, trust_remote_code: bool) -> PretrainedConfig:
             hf_config.architectures = original_arch
         flatten_dsa_config(hf_config)
         # Propagate top-level token IDs if missing in text config
-        for field in ("bos_token_id", "eos_token_id", "pad_token_id"):
-            if getattr(hf_config, field, None) is None and field in config_dict:
-                setattr(hf_config, field, config_dict[field])
+        for token_key in ("bos_token_id", "eos_token_id", "pad_token_id"):
+            if getattr(hf_config, token_key, None) is None and token_key in config_dict:
+                setattr(hf_config, token_key, config_dict[token_key])
         if not hasattr(hf_config, "text_config"):
             hf_config.text_config = hf_config
         # Store full multimodal config (with vision_config) for vision encoder init
@@ -1029,9 +1029,9 @@ def _load_hf_config(model: str, trust_remote_code: bool) -> PretrainedConfig:
         # source-specific fields would be dropped. Re-inject them so V4-only
         # attrs (compress_ratios, num_hash_layers, hc_mult, swiglu_limit, ...)
         # remain accessible via getattr(hf_config, field) downstream.
-        for field, value in config_dict.items():
-            if not hasattr(hf_config, field):
-                setattr(hf_config, field, value)
+        for key, value in config_dict.items():
+            if not hasattr(hf_config, key):
+                setattr(hf_config, key, value)
         return hf_config
     try:
         hf_config = AutoConfig.from_pretrained(
@@ -1379,6 +1379,7 @@ _STANDALONE_DSPARK_ARCHS: frozenset[str] = frozenset(
         "DSparkMiniMaxDraftModel",
         "K3DSparkGQAModel",
         "K3DSparkGQASWAModel",
+        "DFlash2DraftModel",
     }
 )
 # Where the standalone drafts name each field ATOM reads, in lookup order:
@@ -1607,6 +1608,24 @@ class SpeculativeConfig:
         """Whether the draft's weights are a checkpoint of their own (an Eagle3
         head, a DSpark draft given with --draft-model), not inside the target's."""
         return self.method == "eagle3" or self.use_dspark_with_draft()
+
+    def synthetic_forces_greedy(self) -> bool:
+        """Whether forced acceptance admits every request greedy (`LLMEngine`).
+
+        It does wherever the draft is greedy: the forced verify then emits the
+        target argmax at a rejection, whatever the request's sampling. A DSpark
+        draft that samples (``ATOM_SPEC_LOSSLESS_SAMPLING``) keeps each
+        request's sampling instead, as vLLM's and SGLang's forced acceptance
+        do: the draft samples from it and the probability-ratio verify runs in
+        full, only its accept decision following the configured rates
+        (`chain_speculative_sampling_from_renorm`'s ``synthetic_rates``). A
+        drafter that cannot arm the sampled draft refuses to start under
+        forced acceptance (`DSparkLossless.arm`; a P/D producer, which verifies
+        nothing, still starts): unset the flag to force the greedy pair.
+        """
+        if self.synthetic_acceptance_rates is None:
+            return False
+        return not (envs.ATOM_SPEC_LOSSLESS_SAMPLING and self.use_dspark())
 
     def _resolve_synthetic_acceptance(self) -> None:
         """Validate the forced-acceptance knobs and resolve to per-position rates.
@@ -1847,10 +1866,13 @@ class DSparkConfig:
         graphs at warmup). Without an explicit profile, use the synthetic stub.
       - calibration_profile: JSON file containing model/runtime-bound SPS and
         STS measurements. Takes precedence over automatic calibration.
-      - draft_window_state: keep a sliding-window draft's KV (MiniMax-M3.1's)
-        as one ring per request, held as per-request state, instead of pages
-        beside the target's (`atom/spec_decode/draft_window.py`). Both sides of
-        a P/D pair set it.
+      - draft_window_state: keep a sliding-window draft's KV (MiniMax-M3.1's,
+        Muse Spark's) as one ring per request, held as per-request state,
+        instead of pages beside the target's (`atom/spec_decode/draft_window.py`).
+        Both sides of a P/D pair set it. Unset, Muse Spark's draft keeps its ring
+        wherever nothing refuses it (P/D, LMCache and pipeline parallelism under
+        an offload tier do; the Mooncake Store moves the ring) and MiniMax-M3.1's
+        keeps pages; false keeps pages for either.
     """
 
     confidence_schedule: bool = False
@@ -1863,7 +1885,7 @@ class DSparkConfig:
     # Native V4.1 draft attention: fp8 reads MXFP8 windows with OPUS A8W8;
     # auto retains the existing BF16 path, independently of target CSA precision.
     draft_kv_dtype: str = "auto"
-    draft_window_state: bool = False
+    draft_window_state: bool | None = None
 
     def __post_init__(self):
         if self.draft_kv_dtype not in ("auto", "fp8"):
@@ -1924,6 +1946,15 @@ class DSparkConfig:
         return cls(**cfg)
 
 
+EPLB_COMMUNICATORS = (
+    "rccl",
+    "mori_io_fabric",
+    "mori_io_rdma",
+    "mori_cco",
+    "symm_mem",
+)
+
+
 @dataclass
 class EPLBConfig:
     """EPLB sub-config (vLLM-style: enable + config object)."""
@@ -1943,6 +1974,28 @@ class EPLBConfig:
     #               swaps across ranks from the live placement on the load
     #               since the start, then frozen for good once none gains
     placement_policy: str = "naive"
+    # Also place the drafter's MoE layers (DSpark / MTP): a placement of
+    # their own (`ExpertPlacement`) on their own load window and count, at
+    # the target's rebalance points; a permutation of the draft's experts over
+    # its slots (the draft keeps no redundant slots).
+    include_draft_layers: bool = False
+    # Expert weight migration transport backend:
+    #   "rccl"           -> torch.distributed batch_isend_irecv on a dedicated
+    #                       RCCL migration group (default, synchronous only)
+    #   "symm_mem"       -> automatic MoRI symmetric-memory selection:
+    #                       mori_cco -> mori_io_fabric -> mori_io_rdma
+    #   "mori_cco"       -> MoRI CCO symmetric window (DevCommHandle flat LSA VA
+    #                       batched Triton peer-pointer P2P copy, single LSA/fabric)
+    #   "mori_io_fabric" -> MoRIIO BackendType.FABRIC over fabric_alloc
+    #                       symmetric VMM buffers (intra-node & cross-node
+    #                       Helios scale-up fabric)
+    #   "mori_io_rdma"   -> MoRIIO BackendType.RDMA sender-push batch_write over
+    #                       a single pre-registered staging slab (IB/RoCE)
+    communicator: str = "rccl"
+    # Run expert weight transfers on a background thread/stream (one layer per
+    # step) and commit in-place on the main thread. Requires a non-RCCL
+    # communicator ('symm_mem', 'mori_cco', 'mori_io_fabric', or 'mori_io_rdma').
+    use_async: bool = False
 
     def __post_init__(self):
         self.load_window_size = int(self.load_window_size)
@@ -1979,6 +2032,25 @@ class EPLBConfig:
         assert (
             self.placement_policy != "swap" or self.num_redundant_experts == 0
         ), "eplb.placement_policy 'swap' needs num_redundant_experts == 0"
+        if not isinstance(self.include_draft_layers, bool):
+            raise TypeError(
+                "eplb.include_draft_layers must be true or false, got "
+                f"{self.include_draft_layers!r}"
+            )
+        self.communicator = str(self.communicator).lower().strip()
+        assert self.communicator in set(EPLB_COMMUNICATORS), (
+            f"eplb.communicator must be one of {EPLB_COMMUNICATORS}, "
+            f"got {self.communicator!r}"
+        )
+        if not isinstance(self.use_async, bool):
+            raise TypeError(
+                f"eplb.use_async must be true or false, got {self.use_async!r}"
+            )
+        assert not (self.use_async and self.communicator == "rccl"), (
+            "eplb.use_async=True cannot run with communicator='rccl' "
+            "(background RCCL P2P collides with forward collectives / HIP graphs); "
+            "use 'symm_mem', 'mori_cco', 'mori_io_fabric', or 'mori_io_rdma'."
+        )
 
     @classmethod
     def from_dict(cls, cfg: dict | None) -> "EPLBConfig":
@@ -2462,6 +2534,59 @@ def _aiter_has_tp_small_moe() -> bool:
     return all(hasattr(MegaMoeTP, name) for name in entries)
 
 
+# Below this per-forward token budget a DWDP forward cannot hide the pull of
+# the peers' experts (12-08, M3.1-Flash on MI355X: 32K prompts at MNBT 32K left
+# 0.36 s of waiting per forward, MNBT 64K under 25 ms).
+DWDP_MIN_BATCHED_TOKENS = 65536
+# The DSpark drafts DWDP takes, by their normalized architecture: those whose
+# layers have no MoE (a dense MLP each). A draft MoE layer would hold one EP
+# slice with nothing staging the rest; DeepSeek-V4 / V4.1's DSpark blocks are
+# MoE. Deliberately not `_STANDALONE_DSPARK_ARCHS`, though the same today: a
+# standalone draft with MoE layers added there must stay refused here.
+DWDP_DENSE_DSPARK_DRAFTS = frozenset(
+    {
+        "DSparkMiniMaxDraftModel",
+        "K3DSparkModel",
+        "K3DSparkGQAModel",
+        "K3DSparkGQASWAModel",
+    }
+)
+
+
+def _dwdp_gfx() -> str:
+    # The live GPU, not `get_gfx()`, which follows GPU_ARCHS (a build setting).
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+
+    return get_gfx_runtime()
+
+
+def is_muse_spark_hf(hf_config) -> bool:
+    """Whether ``hf_config`` describes a Muse Spark model."""
+    return getattr(hf_config, "model_type", "") in (
+        "muse_spark",
+        "muse_spark_text",
+    ) or "MuseSparkForConditionalGeneration" in (
+        getattr(hf_config, "architectures", None) or ()
+    )
+
+
+def _muse_attn_backend_hash_factor(backend: str, hf_config):
+    """Compile-hash factor for ``Config.muse_attn_backend``.
+
+    Keyed for Muse Spark models (their attention path depends on it) and for
+    any explicit non-default backend; a non-Muse model on the default ``auto``
+    keeps its existing cache hash so unrelated compile caches do not invalidate."""
+    if backend == "auto":
+        if hf_config is None:
+            # Before hf_config is populated we cannot tell a non-Muse model
+            # apart from a Muse one: keep the factor rather than risk a stale
+            # non-Muse artefact for Muse.
+            return ("muse_attn_backend", backend)
+        if not is_muse_spark_hf(hf_config):
+            return None
+    return ("muse_attn_backend", backend)
+
+
 @dataclass
 class Config:
     model: str
@@ -2488,6 +2613,22 @@ class Config:
     # (models/deepseek_v41/bounded_replay.py). On by default;
     # --no-decoder-swa-bounded-replay turns it off. No effect on other models.
     enable_decoder_swa_bounded_replay: bool = True
+    # Muse Spark hybrid KV: the sliding-window layers keep only their window in a small second pool (atom/model_engine/swa_window.py).
+    # On by default where it applies (swa_hybrid_reason says why not); --no-muse-swa-hybrid-kv forces the single-pool layout.
+    muse_swa_hybrid_kv: bool = True
+    # Muse Spark gfx950 FP8 attention backend: "auto" (FlyDSL when available and eligible, else the Triton/Gluon path),
+    # "flydsl" (FlyDSL only) or "legacy" (Triton/Gluon path, A/B control).
+    muse_attn_backend: str = "auto"
+    # With that layout, the unified pool: the windows a finished request leaves for its conversation's next turn are kept as checkpoints in the paged
+    # pool (PAGE units that compete with the prefix cache's blocks in one LRU) instead of as retained tails the SWA pool is sized for; the SWA pool then
+    # only serves the running requests (model_engine/swa_window_checkpoint.py). On by default where the hybrid layout applies; --no-swa-window-checkpoint keeps retained tails.
+    swa_window_checkpoint: bool = True
+    # With that checkpoint and the Mooncake Store offload, the SWA tails the Store keeps beside the KV chunks are read out of the window images in the paged pool
+    # (kv_transfer/offload/muse_swa.py) instead of out of window pages the SWA pool keeps pinned for each save: the pool then reserves no holds. On with the
+    # checkpoint; --no-swa-tail-from-image keeps the held windows. No effect without --swa-window-checkpoint.
+    swa_tail_from_image: bool = True
+    # `PagedStateCheckpointSpec` of those checkpoints: the runner sizes it, `EngineCore` carries it to the scheduler (None: no checkpoints).
+    swa_window_checkpoint_spec: Any = None
     # The fewest rows the forward that finishes a prompt runs: one that resumes
     # closer to the prompt's end starts that much earlier, recomputing rows
     # the cache already holds (`BlockManager.replay_start`). Set by the model,
@@ -2542,8 +2683,8 @@ class Config:
     # Sleep (`release_memory`) normally frees the weights and the KV pool and
     # recaptures the decode CUDA graphs on wake. Set this to keep both
     # allocated instead, so the addresses the graphs captured stay valid and
-    # nothing is recaptured -- recapture is what faults under
-    # PYTORCH_CUDA_ALLOC_CONF=expandable_segments.
+    # nothing is recaptured -- recapture is what faults under expandable
+    # segments.
     #
     # The cost is that sleep no longer returns that memory to the allocator, so
     # a colocated trainer that sleeps the rollout engine to get its memory back
@@ -2580,14 +2721,16 @@ class Config:
     enable_chunked_prefill: bool = True
     enable_log_stats: bool = True
     enable_request_context_metrics: bool = False
-    # --sampler-independent-noise: draw a fresh exponential noise row per
-    # stochastic row of an unfiltered temperature batch instead of broadcasting
+    # --sampler-independent-noise: sample a fresh exponential noise row per
+    # stochastic token of an unfiltered temperature batch instead of broadcasting
     # one row, so ordinary n=1 requests (not only fan-out siblings and
     # speculative verification) are sampled independently. Off by default; the
     # option costs a (num_tokens, vocab_size) float32 allocation per sampler
-    # call and changes the RNG stream. The top-k/top-p path already draws
-    # per-row noise, so the option is inert there by design; greedy rows never
-    # draw noise. Native ATOM engine only.
+    # call and changes the RNG stream. The top-k/top-p path already samples
+    # per-token noise, so the option is inert there by design; greedy tokens never
+    # sample noise. The lossless verify (ATOM_SPEC_LOSSLESS_SAMPLING) samples
+    # every request on its own noise stream, keyed by its request id, whether
+    # this is on or off. Native ATOM engine only.
     sampler_independent_noise: bool = False
     # Seconds between engine-status lines. Validated > 0 by EngineStats.
     throughput_log_interval: float = 10.0
@@ -2630,6 +2773,10 @@ class Config:
     dp_logical_size: int = 0
     master_addr: str = "127.0.0.1"
     enable_dp_attention: bool = False
+    # Distributed Weight Data Parallelism: the DP engines (TP 1, pure DP) run
+    # every step on their own, with no cross-rank collective in the forward.
+    # See `_init_dwdp`.
+    enable_dwdp: bool = False
     # DP request-routing strategy used by CoreManager to pick an engine rank:
     # "round_robin" | "least_requests" (default) | "least_tokens" |
     # "prefix_spread". Only has an effect when more than one DP engine rank is
@@ -2907,6 +3054,144 @@ class Config:
                 }
             )
         )
+
+    def _init_dwdp(self) -> None:
+        """Validate DWDP: pure-DP engines (TP 1, no DP attention, no EP) that
+        each run a whole forward alone on one node, as a P/D prefill instance
+        (aggregated only with ATOM_DWDP_AGGREGATED). Called from
+        `prepare_config`, once the DP topology is final."""
+        from atom.kv_transfer.disaggregation.pd_producer import (
+            disaggregated_kv_role,
+        )
+        from atom.process_env import expandable_segments
+
+        pc = self.parallel_config
+        dp = pc.data_parallel_size
+        local = pc.data_parallel_size_local
+        spec = self.speculative_config
+        role = disaggregated_kv_role(self)
+        # A P/D producer's DSpark drafter only writes the draft's context KV
+        # for the consumer: it never proposes, so it issues no DP collective.
+        dspark_producer = (
+            spec is not None and role == "kv_producer" and spec.use_dspark()
+        )
+        draft = spec.draft_model_hf_config.architectures[0] if dspark_producer else None
+        checks = (
+            (dp < 2, f"--data-parallel-size {dp}: DWDP needs at least 2 engines"),
+            (self.tensor_parallel_size != 1, "--tensor-parallel-size must be 1"),
+            (self.enable_dp_attention, "--enable-dp-attention is not supported"),
+            (self.enable_expert_parallel, "expert parallelism is not supported"),
+            (self.pipeline_parallel_size != 1, "pipeline parallelism is not supported"),
+            (
+                self.prefill_context_parallel_size != 1
+                or self.decode_context_parallel_size != 1
+                or self.sequence_parallel_size != 1,
+                "PCP / DCP / SP are not supported",
+            ),
+            (
+                spec is not None and not dspark_producer,
+                (
+                    "speculative decoding is supported only as a P/D kv_producer "
+                    "with a DSpark drafter"
+                ),
+            ),
+            (
+                dspark_producer and self.dspark.draft_window_state,
+                "--dspark-config draft_window_state is not supported",
+            ),
+            (
+                dspark_producer and draft not in DWDP_DENSE_DSPARK_DRAFTS,
+                (
+                    f"the DSpark draft {draft} has MoE layers, or is not known "
+                    "to have none; supported drafts: "
+                    f"{', '.join(sorted(DWDP_DENSE_DSPARK_DRAFTS))}"
+                ),
+            ),
+            (self.eplb_enable, "EPLB is not supported"),
+            (self.enable_tbo or self.enable_tbo_decode, "TBO is not supported"),
+            (self.moe_backend == "mega", "--moe-backend mega is not supported"),
+            (self.enable_mixed_prefill_decode, "mixed prefill/decode is not supported"),
+            (
+                local != dp,
+                (
+                    "DWDP runs on one node: --data-parallel-size-local must equal "
+                    "--data-parallel-size"
+                ),
+            ),
+            (role == "kv_consumer", "a P/D decode instance cannot run DWDP"),
+            (
+                role != "kv_producer" and not envs.ATOM_DWDP_AGGREGATED,
+                (
+                    "DWDP serves P/D prefill (kv_role kv_producer): aggregated, "
+                    "every decode step pulls every peer's experts; set "
+                    "ATOM_DWDP_AGGREGATED=1 to run it anyway"
+                ),
+            ),
+            (
+                envs.ATOM_USE_TRITON_MOE or envs.ATOM_USE_TRITON_MOE_A4W4,
+                (
+                    "ATOM_USE_TRITON_MOE / ATOM_USE_TRITON_MOE_A4W4 read their own "
+                    "expert layouts, which the staged expert table does not replace"
+                ),
+            ),
+            (self.enable_rapidserve, "RapidServe is not supported"),
+            (self.dp_logical_size > 0, "simulated DP is not supported"),
+            (self.weight_sync_runner, "the weight-sync runner is not supported"),
+            (is_plugin_mode(), "plugin mode is not supported"),
+            (
+                not self.enforce_eager,
+                (
+                    "--enforce-eager is required: the expert prefetch is not "
+                    "captured in CUDA graphs"
+                ),
+            ),
+            (
+                expandable_segments(),
+                "expandable segments cannot be shared over CUDA IPC",
+            ),
+            (
+                envs.ATOM_DP_LM_HEAD_MODE == "argmax",
+                "ATOM_DP_LM_HEAD_MODE=argmax shards the LM head across DP",
+            ),
+            (
+                self.dp_share_cache_lockstep,
+                "--dp-share-cache-lockstep models engines that step together",
+            ),
+        )
+        for bad, reason in checks:
+            if bad:
+                raise ValueError(f"--enable-dwdp: {reason}.")
+        # MXFP4 experts only, checked once the layers are built (`dwdp.py`).
+        gfx = _dwdp_gfx()
+        if gfx != "gfx950":
+            raise ValueError(f"--enable-dwdp: validated on gfx950 only, not {gfx}.")
+        if envs.ATOM_DP_DISPATCH_DEPTH > 0:
+            logger.warning(
+                "--enable-dwdp: ATOM_DP_DISPATCH_DEPTH paces dispatch for "
+                "lockstep DP engines; it has no use here."
+            )
+        if self.max_num_batched_tokens < DWDP_MIN_BATCHED_TOKENS:
+            logger.warning(
+                "--enable-dwdp: --max-num-batched-tokens %d; every forward pulls "
+                "every peer's experts once, which a forward of fewer than about "
+                "%d tokens does not hide.",
+                self.max_num_batched_tokens,
+                DWDP_MIN_BATCHED_TOKENS,
+            )
+        # Mono's own deployment check (`data_parallel_size == 1`) keeps it off
+        # here; its programs would bypass the staging in FusedMoE.
+        if envs.is_set("ATOM_MONO_ENABLE") and envs.ATOM_MONO_ENABLE:
+            logger.warning(
+                "--enable-dwdp: ATOM_MONO_ENABLE=1 has no effect; mono needs DP = 1."
+            )
+        elif not envs.is_set("ATOM_MONO_ENABLE"):
+            logger.info("--enable-dwdp: mono stays off; it needs DP = 1.")
+        # The workers default it to 0 (`process_env.gpu_worker_env`).
+        if os.environ.get("HSA_ENABLE_SDMA_RECOMMENDED_ENG", "0") != "0":
+            logger.warning(
+                "--enable-dwdp: HSA_ENABLE_SDMA_RECOMMENDED_ENG is set; expert "
+                "pulls from several peers may share an SDMA engine."
+            )
 
     def _init_sequence_parallel(self) -> None:
         """Validate Ulysses SP, which runs over AITER's PCP process group."""
@@ -3274,6 +3559,11 @@ class Config:
         elif isinstance(self.kv_transfer_config, dict):
             _check_connector_settings(self.kv_transfer_config)
         self.dspark.validate_draft_window(self)
+        from atom.spec_decode.draft_window import ring_checkpoint_interval
+
+        self.state_checkpoint_interval_tokens = ring_checkpoint_interval(
+            self, self.state_checkpoint_interval_tokens
+        )
         # after the CLI's JSON string ("{}" when unset) is parsed: the string
         # itself is truthy
         self.mono_poll_sleep_units = _resolve_mono_poll_sleep_units(
@@ -3347,6 +3637,11 @@ class Config:
         if not is_plugin_mode():
             if self.torch_profiler_dir is not None:
                 os.makedirs(self.torch_profiler_dir, exist_ok=True)
+                if os.environ.get("ROCPROFILER_REGISTER_ENABLED") == "0":
+                    logger.warning(
+                        "ROCPROFILER_REGISTER_ENABLED=0: the torch profiler "
+                        "trace will have no GPU kernels; set it to 1 to profile"
+                    )
             assert self.torch_profiler_dir is None or os.path.isdir(
                 self.torch_profiler_dir
             ), f"torch_profiler_dir {self.torch_profiler_dir} is not a valid directory"
@@ -3652,6 +3947,15 @@ class Config:
                 spec.draft_kv_dtype != self.kv_cache_dtype
                 and self.kv_transfer_config
                 and not (is_m3 and draft_owns_kv_pool(self) and draft_dtype_moves(self))
+                and not (
+                    "DFlash2DraftModel"
+                    in getattr(spec.draft_model_hf_config, "architectures", ())
+                    and self.kv_cache_dtype == "fp8"
+                    and spec.draft_kv_dtype == "bf16"
+                    and draft_owns_kv_pool(self)
+                    and self.kv_transfer_config.get("kv_connector") == "mooncake_store"
+                    and self.kv_transfer_config.get("kv_role") == "offload"
+                )
             ):
                 # Not verified: no other KV connector or offload path (save,
                 # restore, P/D transfer) has run with a draft whose dtype differs
@@ -4084,9 +4388,9 @@ class Config:
                 "producer scheduling disables verification but mixed profiling uses the configured draft width",
             ),
             (
-                self.enable_tbo or self.enable_tbo_decode,
-                "TBO",
-                "mixed microbatch splitting is not enabled; disable both TBO modes",
+                self.enable_tbo_decode,
+                "decode TBO",
+                "mixed batching is validated with prefill TBO only; use --enable-tbo without all",
             ),
             # Only the V4 builder implements `prepare_mixed`. Compared by
             # family, not `is_mla`: V4 is its own family despite its latent
@@ -4286,6 +4590,13 @@ class Config:
         # graphs (early + late layers) instead of one; both compile under the
         # `backbone` tag, so the flag must key the artifacts.
         factors.append(getattr(self, "enable_decoder_swa_bounded_replay", True))
+        factors.append(getattr(self, "muse_swa_hybrid_kv", True))
+        muse_backend_factor = _muse_attn_backend_hash_factor(
+            getattr(self, "muse_attn_backend", "auto"),
+            getattr(self, "hf_config", None),
+        )
+        if muse_backend_factor is not None:
+            factors.append(muse_backend_factor)
         # The resolved layout changes traced Q-scale shapes and compressor
         # writes in both V4 and V4.1. Hash the same snapshot their caches use.
         if self.index_cache_layout is not None:

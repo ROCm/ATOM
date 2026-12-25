@@ -53,6 +53,8 @@ class RLHFModelRunner(
     def __init__(self, rank: int, config):
         if config.sequence_parallel_size > 1:
             raise ValueError("RLHF rollout does not support Ulysses SP (-sp).")
+        if not config.weight_sync_runner:
+            raise ValueError("RLHFModelRunner requires weight_sync_runner=True")
         # 0 -- the default -- means "this checkpoint's vocabulary is not
         # padded", which is the right answer for almost every model and costs
         # one comparison per step.
@@ -62,6 +64,13 @@ class RLHFModelRunner(
         self._init_memory_manager()
         super().__init__(rank, config)
         self._check_true_vocab_size(config)
+
+    def resume_memory(self, tags: list[str] | None = None) -> dict[str, bool]:
+        """Resume released GPU memory and report whether CUDA graphs are still
+        in a retryable failed-capture state so the engine utility handler can
+        clear its degraded fault when wake re-captures every rank's graphs."""
+        super().resume_memory(tags=tags)
+        return {"graphs_failed": self._recapture.graphs_failed is not None}
 
     def _check_true_vocab_size(self, config) -> None:
         """Refuse a value that would mask nothing, rather than mask nothing.
@@ -113,8 +122,16 @@ class RLHFModelRunner(
         the verify.
         """
         logits = super().compute_logits(hidden_states)
-        if self._true_vocab_size > 0 and logits.shape[-1] > self._true_vocab_size:
-            logits[..., self._true_vocab_size :] = float("-inf")
+        if self._true_vocab_size <= 0:
+            return logits
+        # (num_tokens, num_vocab_shards, vocab_shard_size)
+        # (`ParallelLMHead.forward`): the tail lies in each shard from the true
+        # vocabulary's end, or the shard's start past it, on.
+        vocab_shard_size = logits.shape[2]
+        for shard in range(logits.shape[1]):
+            first_padded_id = max(self._true_vocab_size - shard * vocab_shard_size, 0)
+            if first_padded_id < vocab_shard_size:
+                logits[:, shard, first_padded_id:] = float("-inf")
         return logits
 
     def _bind_verify_head(self) -> None:

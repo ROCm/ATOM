@@ -893,6 +893,15 @@ def weight_is_stored_preshuffled(
     return False
 
 
+def _needs_weight_shuffle(layer: "LinearBase") -> bool:
+    """Use the same 2D weight layout at load and after a checkpoint sync."""
+    return layer.weight.dim() == 2 and weight_is_stored_preshuffled(
+        layer.quant_type,
+        layer.params_dtype,
+        needs_preshuffled_weight=getattr(layer, "needs_preshuffled_weight", False),
+    )
+
+
 class LinearBase(nn.Module):
     def __init__(
         self,
@@ -1590,20 +1599,11 @@ class LinearBase(nn.Module):
             if self.weight.dim() == 2 and not use_fp4_non_shuffle_triton_gemm():
                 shuffle_weights(self.weight)
             # self.weight_scale.data = fp4_utils.e8m0_shuffle(self.weight_scale.data)
-        else:
-            need_shuffle = weight_is_stored_preshuffled(
-                self.quant_type,
-                self.params_dtype,
-                needs_preshuffled_weight=getattr(
-                    self, "needs_preshuffled_weight", False
-                ),
-            )
-            if need_shuffle and self.weight.dim() == 2:
-                self.is_output_padded = self._maybe_pad_a8w8_preshuffle_output()
-                shuffle_weights(self.weight)
-            elif self._maybe_pad_unquantized_output():
-                self.is_output_padded = True
-                # self.weight_scale.data = fp4_utils.e8m0_shuffle(self.weight_scale.data)
+        elif _needs_weight_shuffle(self):
+            self.is_output_padded = self._maybe_pad_a8w8_preshuffle_output()
+            shuffle_weights(self.weight)
+        elif self._maybe_pad_unquantized_output():
+            self.is_output_padded = True
         # shuffle weight scale once so no reshuffling for every gemm
         self.fp4_n32k4_scale = False
         if self.quant_type.value == QuantType.per_1x32.value and (
@@ -1623,6 +1623,34 @@ class LinearBase(nn.Module):
                 if self.params_dtype == dtypes.fp4x2 and self.weight.dim() == 2:
                     check_mxfp4_preshuffle_k(getattr(self, "prefix", ""), self.weight)
                 self.weight_scale.data = fp4_utils.e8m0_shuffle(self.weight_scale.data)
+
+    def checkpoint_sync_refusal(self) -> str | None:
+        """`atom.rollout.checkpoint_sync`: why `finish_checkpoint_sync` cannot
+        restore the layout `process_weights_after_loading` gave this layer."""
+        if (
+            type(self).process_weights_after_loading
+            is not LinearBase.process_weights_after_loading
+        ):
+            return f"{type(self).__name__} post-processes its weights its own way"
+        if self.quant_config is not None and self.quant_config.online_quant:
+            return (
+                "quantized online at load, which a checkpoint-format sync does not redo"
+            )
+        if self.is_output_padded:
+            return "its output rows were padded at load"
+        if self.quant_type.value == QuantType.No.value:
+            return None
+        if self.quant_type.value != QuantType.per_1x128.value:
+            return f"{self.quant_type} weights are not restored by a checkpoint-format sync"
+        if self.need_normalize_e4m3fn_to_e4m3fnuz:
+            return "converted to e4m3fnuz at load, which doubles its scale"
+        return None
+
+    def finish_checkpoint_sync(self) -> None:
+        """`atom.rollout.checkpoint_sync`: the layout the load gave this
+        weight, from the same decision, over the row-major bytes a sync wrote."""
+        if self.weight.numel() and _needs_weight_shuffle(self):
+            shuffle_weights(self.weight)
 
     def _maybe_pad_unquantized_output(self) -> bool:
         """Zero-pad an unquantised 2D weight's output rows to a multiple of
@@ -1705,6 +1733,7 @@ class LinearBase(nn.Module):
         x: torch.Tensor,
         x_scale: torch.Tensor | None = None,
         otype=dtypes.bf16,
+        out: torch.Tensor | None = None,
     ) -> str:
         k = x.shape[-1]
         m = x.numel() // k
