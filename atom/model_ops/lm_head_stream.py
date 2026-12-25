@@ -25,6 +25,9 @@ a group of 2, 3 or 5 waves shares a block and splits the tiles), x streamed thro
 over the weight at every row count.
 Served on ``WIDE_SHAPES`` at ``WIDE_ROWS``, where it was checked bit-identical to ``tgemm.mm`` (the gluon a16w16
 kernel there) and measured faster.
+
+With ATOM_LM_HEAD_WIDE_SPLIT the replicated head also takes 193..384 rows, as two launches over the halves of the rows
+(checked bit-identical to ``tgemm.mm`` at 15 row counts of that range, on graph replay too).
 """
 
 import ctypes
@@ -240,7 +243,8 @@ def _cus(dev) -> "int | None":
 
 
 def mm(x: torch.Tensor, w: torch.Tensor, bias=None) -> "torch.Tensor | None":
-    """``tgemm.mm(x, w, bias)`` bit for bit in one streamed launch, or None when not served."""
+    """``tgemm.mm(x, w, bias)`` bit for bit in one streamed launch (two for the split wide head), or None when not
+    served."""
     if not _STREAM:
         return None
     if _wide(x, w, bias):
