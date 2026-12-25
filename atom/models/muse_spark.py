@@ -5,7 +5,7 @@
 """Muse Spark Open, served text-only (``MuseSparkForConditionalGeneration``).
 
 The text stack differs from a plain MoE decoder in five places, all written
-out in eager torch here (accuracy first, no fusions yet):
+out below:
 
 * The residual stream is fp32, and each sub-block joins it through a
   norm-preserving gated residual (``alpha * stream + beta * branch``) after a
@@ -25,16 +25,20 @@ out in eager torch here (accuracy first, no fusions yet):
 * Logits are an fp32 lm_head times ``output_multiplier``, then a tanh softcap.
 """
 
+import logging
 from typing import ClassVar
 
 import torch
 import torch.nn.functional as F
+from aiter import QuantType
 from aiter.dist.communication_op import (
     tensor_model_parallel_all_gather,
     tensor_model_parallel_all_reduce,
 )
 from aiter.dist.parallel_state import get_pp_group, get_tensor_model_parallel_world_size
+from aiter.jit.utils.chip_info import get_gfx
 from aiter.rotary_embedding import get_rope
+from aiter.tuned_gemm import tgemm
 from torch import nn
 
 from atom.config import Config
@@ -55,6 +59,7 @@ from atom.models.muse_spark_math import (
     post_expert_combine,
     residual_gate_coeffs,
 )
+from atom.models.muse_spark_ps11 import MuseSparkPs11Attention, use_muse_ps11
 from atom.models.utils import IntermediateTensors, make_layers, maybe_prefix
 from atom.utils import envs
 from atom.utils.decorators import support_torch_compile
@@ -219,6 +224,7 @@ class MuseSparkAttention(nn.Module):
         self.norm_eps = config.rms_norm_eps
         self.qk_scale = config.qk_scale_factor
 
+        self.register_buffer("qkvg_weight", None, persistent=False)
         self.qkv_proj = QKVParallelLinear(
             hidden_size=config.hidden_size,
             head_size=self.head_dim,
@@ -257,6 +263,33 @@ class MuseSparkAttention(nn.Module):
             else None
         )
         sliding = config.layer_types[layer_num] == "sliding_attention"
+        has_rope_tables = (
+            self.rotary_emb is not None
+            and hasattr(self.rotary_emb, "cos_cache")
+            and hasattr(self.rotary_emb, "sin_cache")
+            and self.rotary_emb.cos_cache.dtype == torch.bfloat16
+        )
+        # `--kv-cache-dtype fp8` on gfx1250: the PS11 FP8 cache. The impl takes
+        # the [q | k | v | gate] projection and returns the gated output.
+        self.use_ps11 = use_muse_ps11(atom_config)
+        if self.use_ps11 and not (
+            self.head_dim == 64
+            and atom_config.torch_dtype == torch.bfloat16
+            and atom_config.sequence_parallel_size == 1
+            and (self.rotary_emb is None or has_rope_tables)
+        ):
+            raise ValueError(
+                "Muse Spark's FP8 KV (PS11) needs head_dim 64, BF16 activations, "
+                "BF16 RoPE tables and no sequence parallelism"
+            )
+        attention_kwargs = {}
+        if self.use_ps11:
+            attention_kwargs = {
+                "impl_cls": MuseSparkPs11Attention,
+                "rotary_emb": self.rotary_emb,
+                "muse_q_scale": self.qk_scale,
+                "muse_norm_eps": self.norm_eps,
+            }
         self.attn = Attention(
             self.num_heads,
             self.head_dim,
@@ -265,8 +298,30 @@ class MuseSparkAttention(nn.Module):
             kv_cache_dtype=atom_config.kv_cache_dtype,
             layer_num=layer_num,
             per_layer_sliding_window=config.sliding_window if sliding else None,
-            rotary_emb=None,
             prefix=f"{prefix}.attn",
+            **attention_kwargs,
+        )
+
+    def process_weights_after_loading(self) -> None:
+        qkv, gate = self.qkv_proj, self.gate_proj
+        if not (
+            get_gfx() == "gfx1250"
+            and qkv.weight.is_cuda
+            and qkv.weight.dtype == gate.weight.dtype == torch.bfloat16
+            and qkv.quant_type.value == gate.quant_type.value == QuantType.No.value
+            and not (qkv.quant_config and qkv.quant_config.online_quant)
+            and (self.q_size + 2 * self.kv_size) % 128 == self.q_size % 128 == 0
+        ):
+            return
+        # Keep the original checkpoint shard loaders. Both parameters now view
+        # their own rows of the one allocation used by the fused projection.
+        if self.qkvg_weight is None:
+            self.qkvg_weight = torch.cat((qkv.weight.data, gate.weight.data))
+        else:
+            self.qkvg_weight[: qkv.weight.size(0)].copy_(qkv.weight)
+            self.qkvg_weight[qkv.weight.size(0) :].copy_(gate.weight)
+        qkv.weight.data, gate.weight.data = self.qkvg_weight.split(
+            [qkv.weight.size(0), gate.weight.size(0)]
         )
 
     def _head_rms(self, x: torch.Tensor) -> torch.Tensor:
@@ -276,10 +331,29 @@ class MuseSparkAttention(nn.Module):
         )
 
     def forward(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
-        qkv = self.qkv_proj(x)
+        if self.qkvg_weight is not None:
+            projected = tgemm.mm(x, self.qkvg_weight, otype=x.dtype)
+            # torch.split, not projected.split: warmup compiles under the
+            # default-device TorchFunctionMode, where Dynamo records the method
+            # as torch.Tensor.split. The AOTAutograd cache rejects that, so no
+            # compiled artifact (and no --mark-trace layer label) is saved.
+            qkv, gate = torch.split(
+                projected, [self.q_size + 2 * self.kv_size, self.q_size], -1
+            )
+        else:
+            qkv = self.qkv_proj(x)
+            gate = self.gate_proj(x)
         q, k, v = torch.split(qkv, [self.q_size, self.kv_size, self.kv_size], dim=-1)
-        gate = self.gate_proj(x)
         dtype = x.dtype
+        if self.use_ps11:
+            # Norms, scale, RoPE, FP8 cache write and the output gate all run in
+            # the attention (`MuseSparkPs11Attention`).
+            qkvg = (
+                projected
+                if self.qkvg_weight is not None
+                else torch.cat((qkv, gate), dim=-1)
+            )
+            return self.o_proj(self.attn(q, k, v, positions, qkv=qkvg))
         q = (self._head_rms(q).to(dtype) * self.qk_scale).contiguous()
         k = self._head_rms(k).to(dtype).contiguous()
         if self.rotary_emb is not None:
@@ -423,6 +497,28 @@ class MuseSparkTextModel(nn.Module):
         self.norm = MuseRMSNorm(
             config.hidden_size, config.rms_norm_eps, gain_center=0.0
         )
+
+        ps11 = [
+            layer.self_attn.attn.impl
+            for layer in self.layers[self.start_layer : self.end_layer]
+            if layer.self_attn.use_ps11
+        ]
+        if ps11:
+            from atom.models.muse_spark_ps11 import ps11_paged_prefill
+
+            sliding = sum(impl.ps11_window >= 0 for impl in ps11)
+            logging.getLogger(__name__).info(
+                "Muse PS11 FP8 attention: %d full + %d sliding layers, block %d, "
+                "prefill %s",
+                len(ps11) - sliding,
+                sliding,
+                atom_config.kv_cache_block_size,
+                (
+                    "paged fmha_fwd_mxfp8_asm"
+                    if ps11_paged_prefill()
+                    else "gather + FlyDSL a8w8"
+                ),
+            )
 
     def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)

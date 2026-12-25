@@ -2582,6 +2582,12 @@ class Config:
     # (models/deepseek_v41/bounded_replay.py). On by default;
     # --no-decoder-swa-bounded-replay turns it off. No effect on other models.
     enable_decoder_swa_bounded_replay: bool = True
+    # Dense MHA models that mix sliding-window and full-attention layers keep
+    # only the window of the sliding layers in a small second pool
+    # (model_engine/swa_window_pool.py). On by default where it applies
+    # (`swa_pool_refusal` and the attention builder say why not);
+    # --no-swa-window-kv-pool keeps the single pool. No effect on other models.
+    swa_window_kv_pool: bool = True
     # The fewest rows the forward that finishes a prompt runs: one that resumes
     # closer to the prompt's end starts that much earlier, recomputing rows
     # the cache already holds (`BlockManager.replay_start`). Set by the model,
@@ -3741,6 +3747,23 @@ class Config:
                     )
                     self.kv_cache_dtype = "bf16"
 
+        # Muse Spark's FP8 KV is AITER's PS11 cache (`models/muse_spark_ps11.py`),
+        # whose 256-token page is the scheduler block: the V4 override's mechanism.
+        if (
+            self.hf_config.model_type == "muse_spark_text"
+            and self.kv_cache_dtype == "fp8"
+        ):
+            from atom.models.muse_spark_ps11 import PS11_PAGE, use_muse_ps11
+
+            if use_muse_ps11(self) and self.kv_cache_block_size != PS11_PAGE:
+                logger.warning(
+                    "Muse Spark FP8 KV (PS11) pages %d tokens: --block-size %d -> %d",
+                    PS11_PAGE,
+                    self.kv_cache_block_size,
+                    PS11_PAGE,
+                )
+                self.kv_cache_block_size = PS11_PAGE
+
         # GLM-5.3-Flash's indexer caches one pooled key per `index_kpool`
         # tokens, so a KV block of B tokens needs only B // index_kpool index
         # rows. Those rows are what `deepgemm_fp8_paged_mqa_logits` pages over,
@@ -3891,10 +3914,24 @@ class Config:
 
             # An M3 DSpark draft beside an NVFP4 KV moves as bytes of its own: Mooncake
             # P/D's pair_units refuses other draft units; the PAGE namespace hashes its dtype.
+            # So does Muse Spark's BF16 DFlash2 draft beside the PS11 FP8 cache, whose
+            # pages the dense codec moves as opaque bytes.
+            muse_ps11_draft = False
+            if self.hf_config.model_type == "muse_spark_text":
+                from atom.models.muse_spark_ps11 import use_muse_ps11
+
+                muse_ps11_draft = (
+                    use_muse_ps11(self)
+                    and draft_owns_kv_pool(self)
+                    and getattr(spec.draft_model_hf_config, "architectures", None)
+                    == ["DFlash2DraftModel"]
+                    and KVConnectorFactory.topology_moves_own_dtype_draft(self)
+                )
             if (
                 spec.draft_kv_dtype != self.kv_cache_dtype
                 and self.kv_transfer_config
                 and not (is_m3 and draft_owns_kv_pool(self) and draft_dtype_moves(self))
+                and not muse_ps11_draft
             ):
                 # Not verified: no other KV connector or offload path (save,
                 # restore, P/D transfer) has run with a draft whose dtype differs
@@ -4529,6 +4566,9 @@ class Config:
         # graphs (early + late layers) instead of one; both compile under the
         # `backbone` tag, so the flag must key the artifacts.
         factors.append(getattr(self, "enable_decoder_swa_bounded_replay", True))
+        # The sliding layers of a dense MHA model write and read a second pool
+        # through their own slot mapping and block tables.
+        factors.append(getattr(self, "swa_window_kv_pool", True))
         # The resolved layout changes traced Q-scale shapes and compressor
         # writes in both V4 and V4.1. Hash the same snapshot their caches use.
         if self.index_cache_layout is not None:
