@@ -358,6 +358,14 @@ impl GrpcEngine {
                     bootstrap_room: (rand::random::<u32>() & (i32::MAX as u32)) as i32,
                 });
                 let payload_ref: &GenerationPayload = payload;
+                // This pair keeps its planned decode rank; under late binding its lease is
+                // claimed there.
+                if let (Some(pairs), Some(load)) = (self.atom_pairs.as_deref(), loads.single_mut())
+                {
+                    pairs
+                        .bind_late(decode, true, payload_ref, ctx, load)
+                        .await?;
+                }
                 let decode_opened = tokio::sync::Notify::new();
                 let prefill_leg = async {
                     let role = ProtoErrorRole::Prefill;

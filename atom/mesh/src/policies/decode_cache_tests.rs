@@ -800,6 +800,29 @@ async fn a_planned_rank_no_longer_offered_still_gets_a_pick() {
     assert_eq!(none, None);
 }
 
+/// The planned rank leaving while the binder waits for the assignment lock: it is not
+/// picked once the lock is taken.
+#[tokio::test]
+async fn a_planned_rank_that_leaves_during_the_lock_wait_is_not_picked() {
+    let policy = SessionAffinityPolicy::dp_session_with(true, 4, Some(CFG), true);
+    let ranks = ranks(2, 32, 10_000_000);
+    let _busy = sent(&ranks[1], 10);
+    let tokens = prompt(12, 3_000);
+    let session = headers("waits", None);
+    let mut lease = policy.decode_lease(&tokens, &ranks[0]).unwrap();
+    let binder = policy.late_binder().unwrap();
+    let locked = policy.assign_lock.lock().await;
+    let (pick, ()) = tokio::join!(
+        binder.rebind(&ranks, &ranks[0], &tokens, Some(&session), Some(&mut lease)),
+        async {
+            tokio::task::yield_now().await;
+            ranks[0].set_healthy(false);
+            drop(locked);
+        }
+    );
+    assert_eq!((pick, lease.rank()), (Some(1), Some(1)));
+}
+
 #[tokio::test]
 async fn an_untrusted_late_binder_keeps_the_planned_rank_and_claims_it() {
     let policy = SessionAffinityPolicy::dp_session_with(true, 4, Some(CFG), true);

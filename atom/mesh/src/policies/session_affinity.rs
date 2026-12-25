@@ -327,7 +327,7 @@ pub struct SessionAffinityPolicy {
     /// Serializes count -> choose -> insert for a session without a usable
     /// binding, so a burst of new sessions does not land on one worker and the
     /// inner policy's pick is the one that is bound.
-    assign_lock: tokio::sync::Mutex<()>,
+    pub(super) assign_lock: tokio::sync::Mutex<()>,
     /// `dp_session`'s decode cache model: with it, every request is placed by the cost.
     cache: Option<Arc<DecodeCacheModel>>,
     /// The decode leg fixes the rank (`LateDecodeBinder`); plan time only proposes one.
@@ -671,10 +671,6 @@ impl LateDecodeBinder for SessionAffinityPolicy {
     ) -> Option<usize> {
         let cache = self.cache.as_ref()?;
         let lease = lease?;
-        // The planned rank, if it is still offered and can take the request.
-        let planned = ranks
-            .iter()
-            .position(|rank| rank.url() == planned.url() && rank.is_available());
         let key = self.binding_key(headers);
         let info = SelectWorkerInfo {
             tokens: Some(tokens),
@@ -682,6 +678,11 @@ impl LateDecodeBinder for SessionAffinityPolicy {
             ..Default::default()
         };
         let _assign_guard = self.assign_lock.lock().await;
+        // The planned rank, if it is still offered and can take the request; read under
+        // the lock, as a rank can leave while this waits for it.
+        let planned = ranks
+            .iter()
+            .position(|rank| rank.url() == planned.url() && rank.is_available());
         let now = Instant::now();
         let avoid = key.map(|key| self.table.avoided(key)).unwrap_or_default();
         let (units, prompt_len) = (lease.units(), tokens.len());
@@ -696,6 +697,10 @@ impl LateDecodeBinder for SessionAffinityPolicy {
                     .min_by_key(|&index| ranks[index].load())
             })?,
         };
+        // The pick commits only while its rank can still take the request.
+        if !ranks[pick].is_available() {
+            return None;
+        }
         if let Some((pick, _, held)) = &placed {
             MeshMetrics::record_decode_cache_prediction(held[*pick], prompt_len);
         }
