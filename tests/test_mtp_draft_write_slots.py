@@ -248,6 +248,7 @@ def _drafter(m, monkeypatch, *, dcp_world_size, dcp_rank, context_lens, kv):
     p.mtp_k = 2
     p.step = _Step()
     p._reuse_step_buffers = False
+    p._draft_returns_head_input = False
     p.runner = SimpleNamespace(
         forward_vars=var,
         attn_metadata_builder=builder,
