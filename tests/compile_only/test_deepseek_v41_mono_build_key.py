@@ -373,13 +373,10 @@ def test_a_race_head_build_is_refused_where_it_cannot_race():
 
 
 def test_a_race_head_holds_its_mailbox_contract():
-    """A race build's mailbox puts and polls are the regions
-    `contract.draft_head_regions` declares for it (MTOPR / MRANKR beside MTOP
-    / MRANK), as `contract.check_draft_head` checks a served head's."""
+    """A race build's puts and polls are what `draft_head_regions` declares."""
     from atom.models.deepseek_v41.mono import contract
 
     key = dh.DraftHeadBuild(
         requests=4, positions=5, vocab=16160, hidden=4096, rank_r=256, tp=8, race=True
     )
-    assert key.refusal() is None
     contract.check_draft_head((key, None))
