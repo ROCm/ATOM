@@ -77,6 +77,8 @@ def test_a_request_from_the_input_thread_wakes_an_idle_loop(idle, monkeypatch):
     monkeypatch.setattr(core, "make_zmq_socket", lambda *a, **k: nullcontext(sock))
     monkeypatch.setattr(core.zmq, "Poller", lambda: poller)
     seq = core.Sequence([1, 2, 3], block_size=4)
+    woken = []  # by a hook that takes requests in while a forward runs
+    engine.wake_forward = lambda: woken.append(True)
     inputs = threading.Thread(
         target=engine.process_input_sockets, args=("input", "control"), daemon=True
     )
@@ -87,7 +89,7 @@ def test_a_request_from_the_input_thread_wakes_an_idle_loop(idle, monkeypatch):
         assert waits.get(timeout=5) == (LONG_WAIT_S, False)  # idle: asleep
         frames.put(pickle.dumps((core.EngineCoreRequestType.ADD, [seq])))
         assert waits.get(timeout=5) == (LONG_WAIT_S, False)  # stepped, asleep again
-        assert stepped == [[seq.id]]
+        assert stepped == [[seq.id]] and len(woken) == 1
     finally:
         frames.put(pickle.dumps((core.EngineCoreRequestType.SHUTDOWN, None)))
         inputs.join(5)

@@ -159,6 +159,12 @@ class EngineCore:
     # `schedule()`, `on_forward_done(seconds)` after a real forward or a DP
     # dummy forward (`atom.kv_transfer.engine_step_hooks`). None by default.
     step_hooks: tuple = ()
+    # Any thread: a request has arrived, for a hook that takes requests in while
+    # a forward runs (`PoolMidForward`). None: they wait for the next step.
+    wake_forward = None
+    # Set by such a hook when it took the workers' completion answer during the
+    # forward: the poll that follows that forward is then skipped.
+    _kv_polled_midforward = False
     # ATOM_DP_STATE_VOTE_PIGGYBACK (`DPEngineCoreProc`): the state-vote flags
     # the next forward carries to the DP metadata gather, and the group's
     # flags the last forward brought back. None without the piggyback.
@@ -841,7 +847,14 @@ class EngineCore:
                 )
 
         # Aggregate KV transfer status from all workers (only when PD disaggregation is active)
-        kv_progress = self._poll_kv_transfer_progress()
+        # Not where the forward's wait already took the answer: the one it
+        # requested comes after this forward, and what it reports sent must not
+        # be applied ahead of this batch's postprocess.
+        if has_seqs and getattr(self, "_kv_polled_midforward", False):
+            self._kv_polled_midforward = False
+            kv_progress = False
+        else:
+            kv_progress = self._poll_kv_transfer_progress()
 
         if not has_seqs:
             logger.debug("%s: Empty scheduled batch, skipping postprocess", self.label)
@@ -1205,6 +1218,8 @@ class EngineCore:
                         )
                         self.input_queue.put_nowait(reqs)
                         self._wake_event.set()
+                        if self.wake_forward is not None:
+                            self.wake_forward()
                         self._offer_tier_lookups(reqs)
                     elif request_type == EngineCoreRequestType.DP_PREFIX_CREDIT:
                         self.input_queue.put_nowait((request_type, reqs))

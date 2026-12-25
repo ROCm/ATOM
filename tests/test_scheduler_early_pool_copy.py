@@ -143,6 +143,13 @@ def test_one_tick_starts_a_bounded_number_of_copies(monkeypatch, seq_factory):
     assert pool.asked == [seq.id for seq in seqs]
 
 
+def test_a_reply_that_comes_in_ends_the_early_copy(monkeypatch, seq_factory):
+    sched, _, pool, seqs = _make(monkeypatch, seq_factory, n=3)
+
+    assert sched._early_copy_shared_prefixes(stop=lambda: len(pool.asked) > 1) == 2
+    assert pool.asked == [seq.id for seq in seqs[:2]]
+
+
 def test_group_stops_holding_for_a_copy_that_does_not_land(monkeypatch, seq_factory):
     monkeypatch.setattr(Scheduler, "_ARRIVING_MAX_TICKS", 2)
     sched, delayer, _, _ = _make(monkeypatch, seq_factory)

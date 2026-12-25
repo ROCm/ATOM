@@ -348,6 +348,9 @@ class UmbpL1Pool(KVBlockPool):
     # copying out of it.
     read_by_other_pools = True
 
+    # See `on_async_done`.
+    _async_done = None
+
     def __init__(
         self,
         client,
@@ -1590,6 +1593,7 @@ class UmbpL1Pool(KVBlockPool):
             asking,
             leg,
         )
+        self._watch(future)
 
     # -- ATOM_POOL_ASK_ASYNC: the ask off the scheduler's thread ------------ #
     # An ask is two RPCs: the probe of what other pools hold, then the grant
@@ -1647,6 +1651,7 @@ class UmbpL1Pool(KVBlockPool):
             ask.future = self._ask_executor_pool().submit(
                 self._ask_job, keys, reserved, image, candidates
             )
+        self._watch(ask.future)
         ask.submit_seconds = time.perf_counter() - asked
 
     def _ask_job(self, keys: list[bytes], room: int, image=None, candidates=()):
@@ -1727,15 +1732,33 @@ class UmbpL1Pool(KVBlockPool):
             else (0, 0)
         )
 
-    def advance_asks(self) -> None:
+    def copies_in_flight(self) -> int:
+        return len(self._asks) + len(self._fetches)
+
+    def advance_asks(self, grants: bool = True) -> None:
         """Commit the asks whose probe and grant have answered: the copies of
         those that got blocks start here. Called at each pass's poll and by
-        the PP head while its pipeline is full."""
+        the PP head while its pipeline is full. Not ``grants``: only those that
+        need no block, whose requests this very pass can admit."""
         if not self._asks:
             return
-        for owner in [o for o, ask in self._asks.items() if ask.future.done()]:
+        done = [o for o, ask in self._asks.items() if ask.future.done()]
+        if not grants:
+            done = [o for o in done if self._needs_no_grant(self._asks[o])]
+        for owner in done:
             commit = self._commit_probe if self._probe_only else self._commit_ask
             commit(owner, self._asks.pop(owner))
+
+    def _needs_no_grant(self, ask: _Ask) -> bool:
+        """Whether an answered ATOM_POOL_ASK_PROBE_ONLY ask copies nothing: no
+        pool has more of the prefix, the probe failed, or its request is gone."""
+        if not self._probe_only:
+            return False
+        answer, error, _ = ask.future.result()
+        if ask.abandoned or error is not None:
+            return True
+        available, chosen, _ = answer
+        return available <= 0 and chosen is None
 
     def _commit_ask(self, owner: Hashable, ask: _Ask) -> None:
         committing = time.perf_counter()
@@ -1918,6 +1941,13 @@ class UmbpL1Pool(KVBlockPool):
                 f"by UMBP {sum(theirs.values())})"
             )
 
+    def on_async_done(self, callback: Callable[[], None]) -> None:
+        self._async_done = callback
+
+    def _watch(self, future) -> None:
+        if (done := self._async_done) is not None:
+            future.add_done_callback(lambda _: done())
+
     def cancel_fetch(self, owner: Hashable) -> None:
         """`owner` no longer needs its prefix: an ask still in flight starts no
         copy, and its blocks go back. A copy already running lands as before."""
@@ -1997,14 +2027,17 @@ class UmbpL1Pool(KVBlockPool):
             wait((future,), timeout=timeout_s)
         return future.done()
 
-    def poll_fetches(self, new_pass: bool = True) -> None:
+    def poll_fetches(self, new_pass: bool = True, hold_asks: bool = False) -> None:
         """Index what finished copies brought in; release the rest."""
         self._check_fetch_state()
         if new_pass:
             self._pass += 1
             if self._landed:
                 self._expire_landed()
-        self.advance_asks()
+        # `hold_asks`: the pass has work without them, and the forward it sends
+        # takes their answers (`PoolMidForward`): a grant evicts at UMBP, up to
+        # hundreds of ms, with no forward running here.
+        self.advance_asks(grants=not hold_asks)
         if not self._fetches:
             return
         done = [o for o, entry in self._fetches.items() if entry[0].done()]
@@ -3039,11 +3072,18 @@ class UmbpBlockPool(KVBlockPool):
     def wait_fetch(self, owner: Hashable, timeout_s: float) -> bool:
         return self.umbp.wait_fetch(owner, timeout_s)
 
-    def poll_fetches(self, new_pass: bool = True) -> None:
-        self.umbp.poll_fetches(new_pass)
+    def poll_fetches(self, new_pass: bool = True, hold_asks: bool = False) -> None:
+        self.umbp.poll_fetches(new_pass, hold_asks)
+
+    def copies_in_flight(self) -> int:
+        """Requests with an ask or a copy that has not landed."""
+        return self.umbp.copies_in_flight()
 
     def advance_asks(self) -> None:
         self.umbp.advance_asks()
+
+    def on_async_done(self, callback: Callable[[], None]) -> None:
+        self.umbp.on_async_done(callback)
 
     def cancel_fetch(self, owner: Hashable) -> None:
         self.umbp.cancel_fetch(owner)

@@ -881,7 +881,17 @@ class PassTimes:
     one engine-status window: in all, and in the sections that grow with the
     waiting queue or wait on the pool's server."""
 
-    __slots__ = ("admission", "copy_landing", "early_copy", "order", "passes", "total")
+    __slots__ = (
+        "admission",
+        "copy_landing",
+        "early_copy",
+        "flush",
+        "group_reduce",
+        "order",
+        "passes",
+        "poll",
+        "total",
+    )
 
     def __init__(self):
         self.reset()
@@ -898,6 +908,12 @@ class PassTimes:
         self.copy_landing = 0.0
         # Phase 2, with the asks and the waits admission itself makes.
         self.admission = 0.0
+        # The pool's poll at the top (asks committed, copies indexed) and its
+        # last flush.
+        self.poll = 0.0
+        self.flush = 0.0
+        # The delayer's decision: under DP, the wait for the slowest rank.
+        self.group_reduce = 0.0
 
 
 class Scheduler:
@@ -1280,6 +1296,9 @@ class Scheduler:
         # prefill for a rank whose waiting requests are all mid-copy.
         self._early_pool_copy = envs.ATOM_POOL_EARLY_COPY
         self._early_copy_scan = max(0, envs.ATOM_POOL_EARLY_COPY_SCAN)
+        # Set by `PoolMidForward`, where a forward or a DP dummy follows every
+        # pass: it commits the pool's answered asks while that runs.
+        self.asks_midforward = False
         self._early_copy_fifo = envs.ATOM_POOL_EARLY_COPY_FIFO
         # ATOM_POOL_ASK_ASYNC: an ask no longer blocks, so the early copy also
         # runs as requests arrive (`add`), and a probe is answered before the
@@ -2202,6 +2221,11 @@ class Scheduler:
                     f"{self.short_lane_reserved_tokens - reserved} tokens kept, "
                     f"{self.short_lane_unused_tokens - unused} unspent"
                 )
+            line += (
+                f" | of the rest: pool poll {times.poll * 1e3:.1f} ms, "
+                f"group reduce {times.group_reduce * 1e3:.1f} ms, "
+                f"pool flush {times.flush * 1e3:.1f} ms"
+            )
             logger.info(line)
         if self._short_lane > 0:
             self._short_lane_reported = (
@@ -2969,7 +2993,14 @@ class Scheduler:
         started = time.perf_counter()
         # Prefixes other pools copied in since the last pass become hits now,
         # before any walk of this one.
-        self.block_manager.kv.poll_fetches()
+        kv = self.block_manager.kv
+        # With ATOM_POOL_MIDFORWARD the forward this pass sends takes the asks'
+        # answers; here only when every waiting request may be waiting for one.
+        if self.asks_midforward and len(self.waiting) > kv.copies_in_flight():
+            kv.poll_fetches(hold_asks=True)
+        else:
+            kv.poll_fetches()
+        self._pass_times.poll += time.perf_counter() - started
         try:
             result = self._schedule()
         finally:
@@ -2981,7 +3012,9 @@ class Scheduler:
         # Here for the same reason as the tick: what this pass decided about
         # blocks reaches the pool's backend once, whichever return was taken.
         kv = self.block_manager.kv
+        flushing = time.perf_counter()
         kv.flush()
+        self._pass_times.flush += time.perf_counter() - flushing
         if result is not None and getattr(kv, "fences_pipeline_progress", False):
             batch = result[0]
             if batch is not None:
@@ -3136,6 +3169,7 @@ class Scheduler:
             )
             waiting_requests = len(self.waiting) + self._partial_prefill_count
             free_slots = max(0, self.max_num_seqs - len(self.running))
+            reducing = time.perf_counter()
             decision = self.prefill_delayer.should_allow_prefill(
                 prefillable=prefillable,
                 pending_tokens=pending_tokens,
@@ -3174,6 +3208,7 @@ class Scheduler:
                 read_kv_usage=self._kv_usage,
                 prefill_budget=limits.tokens,
             )
+            times.group_reduce += time.perf_counter() - reducing
         else:
             decision = PrefillDecision(allow=True, prefillable_ranks=0)
             prefill_cost = 0.0
@@ -5397,7 +5432,7 @@ class Scheduler:
             ]
         return itertools.islice(self.waiting, 0, self._early_copy_scan)
 
-    def _early_copy_shared_prefixes(self) -> int:
+    def _early_copy_shared_prefixes(self, stop=None) -> int:
         """Start copying in the prefixes other ranks' pools hold for waiting
         requests, on any tick (HOLD or FIRE). Returns how many copies started.
 
@@ -5412,7 +5447,8 @@ class Scheduler:
         Nothing else moves earlier: the request keeps its place in `waiting`,
         is not prefillable while its copy is in flight
         (`_can_admit_head_prefill`), and prefills when a FIRE admits it. Local
-        to this rank: no collective, no step type changes.
+        to this rank: no collective, no step type changes. `stop`: asked ahead
+        of each request, true ends the pass (a forward's reply is in).
         """
         bm = self.block_manager
         if (
@@ -5432,6 +5468,8 @@ class Scheduler:
         for seq in self._early_copy_window():
             if seq.status != SequenceStatus.WAITING:
                 continue
+            if stop is not None and stop():
+                break
             if budget and backlog >= budget:
                 break
             # ATOM_POOL_ADMIT_HEADROOM: a copy takes free blocks as an

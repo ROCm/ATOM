@@ -30,6 +30,7 @@ from test_umbp_ask_async import _Jobs
 from test_umbp_l1_pool import UNIT, FakeL1, cache, make_pool, settle, toks
 
 from atom.kv_transfer.offload.mooncake_store import state_tier as store_tier
+from atom.kv_transfer.pool.midforward import pool_midforward_hook
 from atom.kv_transfer.pool.umbp import pool as umbp_pool
 from atom.kv_transfer.pool.umbp.pool import (
     FabricFetchInDoubtError,
@@ -1168,6 +1169,73 @@ def test_a_request_waiting_for_an_image_another_copy_dropped_asks_itself(
     assert fates["image_fetches_untried"] == int(dropped == "untried")
     assert fates["image_fetches_failed"] == 0
     assert fates["state_offload_loads_failed"] == 0
+
+
+@pytest.mark.parametrize("dp", [1, 2])
+def test_a_pair_over_one_image_gets_in_with_the_pools_work_under_a_forward(
+    pools, monkeypatch, dp
+):
+    """ATOM_POOL_MIDFORWARD: `second` waits for the image `first` asked for, so
+    neither can be scheduled until that ask gets its blocks. Under DP the dummy
+    behind the empty pass takes the answer (`PoolMidForward`); one engine sends
+    nothing behind it, so its passes take the answers themselves."""
+    for name, value in {
+        "ATOM_POOL_MIDFORWARD": "1",
+        "ATOM_POOL_ASK_ASYNC": "1",
+        "ATOM_POOL_ASK_PROBE_ONLY": "1",
+        "ATOM_POOL_EARLY_COPY": "1",
+        "ATOM_POOL_COPY_INPASS_WAIT_MS": "0",
+    }.items():
+        monkeypatch.setenv(name, value)
+    sched = Scheduler(
+        MockConfig(
+            kv_cache_block_size=BLOCK,
+            num_kvcache_blocks=48,
+            enable_prefix_caching=True,
+            pool_entries={"state": 4},
+            state_checkpoint_interval_tokens=-1,
+            state_rebuild=REBUILD,
+            state_checkpoint_demand=False,
+            max_num_seqs=8,
+        ),
+        state_runtime=StateRuntime(
+            transfer=StateTransfer.copy(SPEC.layout_id), checkpoint_spec=SPEC
+        ),
+    )
+    p = sched.block_manager
+    _two_images_in_the_store(p)
+    mgr = SimpleNamespace(
+        while_forward=None,
+        wake=lambda: None,
+        reply_arrived=lambda: False,
+        _pending_kv_aggregation=object(),
+    )
+    engine = SimpleNamespace(
+        label="test",
+        runner_mgr=mgr,
+        scheduler=sched,
+        pull_and_process_input_queue=lambda: False,
+        _collect_kv_transfer_progress=lambda: None,
+    )
+    config = SimpleNamespace(
+        kv_transfer_config={"kv_role": "kv_producer"},
+        parallel_config=SimpleNamespace(data_parallel_size=dp),
+    )
+    # No blocks granted ahead: a full batch's would be this whole small pool.
+    pool_midforward_hook(engine, config)._spare = 0
+    first, second = _seq(TOKENS[:40] + [7] * 8), _seq(TOKENS[:40] + [8] * 8)
+    sched.add(first)
+    sched.add(second)
+    deadline = time.monotonic() + 10
+    waited = False
+    while first.status == SequenceStatus.WAITING:
+        assert time.monotonic() < deadline, "never admitted"
+        scheduled = _prefills(sched.schedule())
+        waited |= p.state_images.waits(second)
+        if scheduled or dp > 1:
+            mgr.forward_sent()
+        time.sleep(0.001)
+    assert waited and first.num_cached_tokens == 36
 
 
 def test_a_second_ask_counts_the_first_copy_as_copied(pools):
