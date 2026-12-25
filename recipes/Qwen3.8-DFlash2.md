@@ -117,7 +117,7 @@ vllm serve "${TARGET_MODEL}" \
   --port "${API_PORT}" \
   --tensor-parallel-size 1 \
   --trust-remote-code \
-  --kv-cache-dtype bf16 \
+  --kv-cache-dtype auto \
   --max-model-len 32768 \
   --max-num-seqs 32 \
   --max-num-batched-tokens 8192 \
@@ -321,7 +321,7 @@ vllm serve "${TARGET_MODEL}" \
   --port "${PLUGIN_TARGET_PORT}" \
   --tensor-parallel-size 1 \
   --trust-remote-code \
-  --kv-cache-dtype bf16 \
+  --kv-cache-dtype auto \
   --max-model-len 32768 \
   --max-num-seqs 32 \
   --max-num-batched-tokens 8192 \
@@ -349,7 +349,7 @@ vllm serve "${TARGET_MODEL}" \
   --port "${PLUGIN_DFLASH_PORT}" \
   --tensor-parallel-size 1 \
   --trust-remote-code \
-  --kv-cache-dtype bf16 \
+  --kv-cache-dtype auto \
   --max-model-len 32768 \
   --max-num-seqs 32 \
   --max-num-batched-tokens 8192 \
