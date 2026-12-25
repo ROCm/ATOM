@@ -55,23 +55,31 @@ def gluon_takes_pool_dtype_q(
     `DSparkGQABlockAttention.__call__` passes it: q and the pool in
     ``kv_dtype``, the pool's head and entry sizes, a FLASH-layout (unshuffled)
     pool, one query row per sequence, a sliding window where the read has one
-    (``window_left >= 0``), and no softcap, ALiBi slopes or qq bias.
+    (``window_left >= 0``), and no softcap, ALiBi slopes or qq bias. A gate that
+    takes no ``sliding_window`` is asked without it.
     """
-    return bool(
-        ua.unified_attention_gluon_supported(
-            q_dtype=kv_dtype,
-            kv_cache_dtype=kv_dtype,
-            head_size=head_size,
-            block_size=block_size,
-            head_size_v=head_size,
-            shuffled_kv_cache=False,
-            softcap=0.0,
-            use_alibi_slopes=False,
-            use_qq_bias=False,
-            all_decode=True,
-            sliding_window=window_left >= 0,
-        )
-    )
+    supported = ua.unified_attention_gluon_supported
+    kwargs = {
+        "q_dtype": kv_dtype,
+        "kv_cache_dtype": kv_dtype,
+        "head_size": head_size,
+        "block_size": block_size,
+        "head_size_v": head_size,
+        "shuffled_kv_cache": False,
+        "softcap": 0.0,
+        "use_alibi_slopes": False,
+        "use_qq_bias": False,
+        "all_decode": True,
+    }
+    if window_left >= 0:
+        kwargs["sliding_window"] = True
+    try:
+        return bool(supported(**kwargs))
+    except TypeError:
+        if "sliding_window" not in kwargs:
+            raise
+        kwargs.pop("sliding_window")
+        return bool(supported(**kwargs))
 
 
 def _check_pool(read, k_cache, v_cache) -> None:
