@@ -376,10 +376,12 @@ def test_a_race_head_build_is_refused_where_it_cannot_race():
 
 
 def test_a_race_head_holds_its_mailbox_contract():
-    """A race build's puts and polls are what `draft_head_regions` declares."""
+    """A race build's puts and polls are what `draft_head_regions` declares,
+    at DSv4.1's TP8 shard (the race's geometry: no K split)."""
     from atom.models.deepseek_v41.mono import contract
 
     key = dh.DraftHeadBuild(
-        requests=4, positions=5, vocab=16160, hidden=4096, rank_r=256, tp=8, race=True
-    )
+        requests=4, positions=5, vocab_shard_size=16160, hidden=5120, rank_r=256,
+        tp=8, race=True,
+    )  # fmt: skip
     contract.check_draft_head((key, None))
