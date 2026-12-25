@@ -439,11 +439,21 @@ def test_recording_goes_on_after_a_holder_goes_without_release(context):
     assert second.has(TokenGraph.key((held,), {}))
 
 
-@pytest.mark.parametrize("record", [_record_segments, region_graph._record_whole])
+def _record_fixed(forward, x):
+    graph = region_graph.FixedGraph()
+    output = graph.record(lambda: forward(x), key=0)
+    return SimpleNamespace(replay=lambda: graph.replay(0)), output
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize(
+    "record", [_record_segments, region_graph._record_whole, _record_fixed]
+)
 @torch.inference_mode()
-def test_a_recording_collects_no_garbage(context, record):
+def test_a_recording_collects_no_garbage(context, record, enabled):
     """A graph only the collector can free, with a collection due inside the
-    recording: freeing it there would invalidate the recording."""
+    recording: freeing it there would invalidate the recording. A collector the
+    caller had turned off stays off."""
     x = torch.randn(8, 16, device="cuda")
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -470,11 +480,15 @@ def test_a_recording_collects_no_garbage(context, record):
             dead = weakref.ref(graph)
             del graph, cycle
             context.main_stream = stream
+            if not enabled:
+                gc.disable()
             segments, _ = record(forward, x)
+            left_enabled = gc.isenabled()
     finally:
+        gc.enable()
         gc.set_threshold(*threshold)
     assert alive == [True]
-    assert gc.isenabled()
+    assert left_enabled is enabled
     with torch.cuda.stream(stream):
         got = segments.replay().clone()
     torch.cuda.current_stream().wait_stream(stream)
