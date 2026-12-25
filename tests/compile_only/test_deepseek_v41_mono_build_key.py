@@ -338,9 +338,9 @@ def test_a_head_task_is_one_race_tile():
 
 def test_a_race_head_build_is_refused_where_it_cannot_race():
     """A race build races one `race_sample` tile a task and sits outside DP
-    attention's layout: a shard of two blocks a task (DSv4.1 at TP2), a row
-    group of K-split waves and a DP attention key are refused; the same keys
-    without the race are not refused for it."""
+    attention's layout: a shard of two blocks a task (DSv4.1 at TP2) and a DP
+    attention key are refused; the same keys without the race are not
+    refused for it. A K split the plain head takes, the race build does not."""
     common = {"requests": 4, "positions": 5, "hidden": 4096, "rank_r": 256}
     two_blocks = dict(vocab_shard_size=64640, tp=2, **common)
     dp_attention = dict(vocab_shard_size=16160, tp=1, moe_tp=2, **common)
@@ -348,14 +348,17 @@ def test_a_race_head_build_is_refused_where_it_cannot_race():
     assert race_tp8.blocks == 1 and race_tp8.refusal() is None
     key = dh.DraftHeadBuild(race=True, **two_blocks)
     assert key.blocks == 2
-    tile = "race: a task one race tile (race_sample's BLOCK_V), a wave a row group"
+    tile = "race: a task one race tile (race_sample's BLOCK_V = WAVES RG ids)"
     assert key.refusal() == tile
     assert dh.DraftHeadBuild(**two_blocks).refusal() is None
-    # a measured K split (``lm_head.tuning``) puts two waves on a row group
-    split = dh.DraftHeadBuild(
-        race=True, **dict(two_blocks, vocab_shard_size=16160, tp=8, hidden=5120)
-    )
-    assert split.k_split == 2 and split.refusal() == tile
+    # DSv4.1 at TP8: its measured K split (``lm_head.tuning``) is the plain
+    # head's; a race build keeps a wave a row group, a task one tile
+    v41 = dict(two_blocks, vocab_shard_size=16160, tp=8, hidden=5120)
+    assert dh.DraftHeadBuild(**v41).k_split == 2
+    race_v41 = dh.DraftHeadBuild(race=True, **v41)
+    assert (race_v41.k_split, race_v41.task_rows) == (1, dh.RACE_TASK_ROWS)
+    assert race_v41.tasks == -(-16160 // dh.RACE_TASK_ROWS)
+    assert race_v41.refusal() is None
     # ``race_rows`` publishes row r from CTA r: more rows than tasks (possible
     # without ``from_state``, which refuses it itself) is refused
     many_rows = dh.DraftHeadBuild(
