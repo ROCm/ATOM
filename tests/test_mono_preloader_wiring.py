@@ -44,9 +44,10 @@ def _record_step_kernels(monkeypatch, module):
     monkeypatch.setattr(module, "StepMailboxes", lambda *args, **kwargs: None)
 
 
+@pytest.mark.parametrize("draft_kv", ["bf16", "fp8"])
 @pytest.mark.parametrize("standalone", [False, True])
 def test_v41_install_starts_a_preloader_for_the_target_and_the_draft(
-    load, monkeypatch, standalone
+    load, monkeypatch, standalone, draft_kv
 ):
     module = load("atom.models.deepseek_v41.mono.dispatch")
     aot = load("atom.models.deepseek_v41.mono.runner_aot")
@@ -80,16 +81,22 @@ def test_v41_install_starts_a_preloader_for_the_target_and_the_draft(
     gpu = SimpleNamespace(gpu=None)
     staged = {"outputs": None, "temperatures": gpu, "top_ps": gpu, "input_ids": gpu}
     builder = SimpleNamespace(model_runner=SimpleNamespace(forward_vars=staged))
-    drafter = SimpleNamespace(model=SimpleNamespace(block_backbone=None))
+    draft = SimpleNamespace(block_backbone=None, draft_kv_dtype=draft_kv)
+    drafter = SimpleNamespace(model=draft)
     decoder = module.install_mono_decode(
         object(), object(), drafter, metadata_builder=builder
     )
-    assert started == [("target", "V4.1 mono"), ("draft", "V4.1 mono draft")]
     # the target's widths the native layers take are not preloaded: at TP2,
     # those from 40 rows with the standalone indexer (``layer_rows_supported``)
     assert takes["target"](39) and takes["target"](40) == (not standalone)
-    assert takes["draft"] is None
     assert decoder.kwargs["preloader"] == "target preloader"
+    if draft_kv == "fp8":
+        # its blocks stay on the native path (``draft_blocks_served``)
+        assert started == [("target", "V4.1 mono")]
+        assert drafter.model.args[3] is None
+        return
+    assert started == [("target", "V4.1 mono"), ("draft", "V4.1 mono draft")]
+    assert takes["draft"] is None
     assert drafter.model.args[3] == "draft preloader"
 
 

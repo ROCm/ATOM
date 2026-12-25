@@ -60,20 +60,23 @@ KERNELS = aot_keys.step_kernels(
 
 
 def graph_rows(config, block_rows: int = 0) -> list[int]:
-    """The rows of the decode graphs: each batch size of the capture ladder
-    (``Config.capture_sizes``: the declared list, else the default one) times
-    a request's rows. The DSpark draft's (``block_rows``): its block, a
-    graph's requests one each (``MonoDraftModel.block_backbone``). The
-    target's: its draft tokens and one, and the declared list taken as rows
-    too (``indexer_dispatch.graph_widths``)."""
-    sizes = getattr(config, "capture_sizes", None) or []
+    """The rows of the decode graphs: each captured batch size
+    (``aot_keys.capture_sizes``: those the scheduler fills) times a
+    request's rows. The DSpark draft's (``block_rows``): its block, a graph's
+    requests one each (``MonoDraftModel.block_backbone``). The target's: its
+    draft tokens and one, and the declared list taken as rows too
+    (``indexer_dispatch.graph_widths``), up to the batches the scheduler
+    fills."""
+    sizes = aot_keys.capture_sizes(config)
     if block_rows:
-        return sorted({int(s) * block_rows for s in sizes})
+        return sorted({s * block_rows for s in sizes})
     from atom.models.deepseek_v41.mono.indexer_dispatch import graph_widths
 
-    spec = config.speculative_config
-    per = 1 + ((spec.num_speculative_tokens or 0) if spec is not None else 0)
-    return sorted({int(s) * per for s in sizes} | set(graph_widths(config)))
+    per = aot_keys.request_rows(config)
+    most = aot_keys.max_requests(config) * per
+    return sorted(
+        {s * per for s in sizes} | {w for w in graph_widths(config) if w <= most}
+    )
 
 
 def plan_widths(plan, sizes) -> list[int]:

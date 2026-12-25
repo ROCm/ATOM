@@ -15,6 +15,7 @@ tests/test_mono_aot_keys.py."""
 import pickle
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -89,9 +90,13 @@ def _run(script: str, *args: str, data: bytes = b"") -> list[str]:
     return done.stdout.decode().splitlines()
 
 
+def _widths(plan) -> list[int]:
+    return runner_aot.plan_widths(plan, range(1, plan.max_rows + 1))
+
+
 @pytest.fixture(scope="module")
-def keys() -> list:
-    """The preloaders' keys at every deployment and width, each once."""
+def plans() -> list:
+    """The target and DSpark draft plans at every deployment."""
     config = get_hf_config(str(FIXTURE))
     taps = {
         "aux_ids": tuple(config.dspark_target_layer_ids),
@@ -100,12 +105,34 @@ def keys() -> list:
     plans = [bp.of_target_config(config, bp.Deploy(**d, **taps)) for d in TARGETS[:2]]
     plans += [bp.of_target_config(config, bp.Deploy(**d)) for d in TARGETS[2:]]
     plans += [bp.of_draft_config(config, bp.Deploy(**d)) for d in DRAFTS]
+    return plans
+
+
+@pytest.fixture(scope="module")
+def keys(plans) -> list:
+    """The preloaders' keys at every deployment and width, each once."""
     held = {}
     for plan in plans:
-        widths = runner_aot.plan_widths(plan, range(1, plan.max_rows + 1))
-        for key in runner_aot.preload_keys(plan, widths):
+        for key in runner_aot.preload_keys(plan, _widths(plan)):
             held.setdefault(key, None)
     return list(held)
+
+
+def test_a_bound_runners_keys_are_preloaded(plans):
+    """The keys a runner's ``StepKernels`` asks for once bound
+    (``_bind_after_handshake``: its scratch placed, then the peer embedding
+    bound where TP > 1 without DP attention, or not) are among its
+    preloader's at every width: none is left to build at its first step."""
+    for plan in plans:
+        widths = _widths(plan)
+        held = set(runner_aot.preload_keys(plan, widths))
+        placed = plan.with_scratch_placed()
+        bound = (True, False) if plan.tp > 1 and plan.dp == 1 else (False,)
+        for peer in bound:
+            runner = replace(placed, embed_peer=peer)
+            for w in widths:
+                missing = {k for k in runner.kernels(w) if k is not None} - held
+                assert not missing, (plan.tp, plan.dp, peer, w, missing)
 
 
 def test_the_builders_register_every_key_type(keys):

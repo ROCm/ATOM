@@ -117,16 +117,36 @@ def request_rows(config) -> int:
     return 1 + ((spec.num_speculative_tokens or 0) if spec is not None else 0)
 
 
+def max_requests(config) -> int:
+    """The widest decode batch the scheduler fills
+    (``mixed_budget.max_schedulable_decode_bs``): ``ModelRunner`` captures no
+    graph past it."""
+    from atom.model_engine.mixed_budget import max_schedulable_decode_bs
+
+    return max_schedulable_decode_bs(
+        config.max_num_seqs, config.max_num_batched_tokens, request_rows(config)
+    )
+
+
+def capture_sizes(config) -> list[int]:
+    """The capture ladder's batch sizes (``Config.capture_sizes``: the declared
+    list, else the default one) ``ModelRunner`` captures: those up to
+    ``max_requests``."""
+    most = max_requests(config)
+    return [int(s) for s in getattr(config, "capture_sizes", None) or [] if s <= most]
+
+
 def graph_rows(config) -> list[int]:
-    """The rows of the decode graphs: each batch size of the capture ladder
-    (``Config.capture_sizes``: the declared list, else the default one) times
-    a request's rows (``request_rows``), and a declared list taken as rows
-    too where it is whole requests (as ``indexer_dispatch.graph_widths``)."""
+    """The rows of the decode graphs: each captured batch size
+    (``capture_sizes``) times a request's rows (``request_rows``), and a
+    declared list taken as rows too where it is whole requests the scheduler
+    fills (as ``indexer_dispatch.graph_widths``)."""
     per = request_rows(config)
-    sizes = getattr(config, "capture_sizes", None) or []
+    most = max_requests(config)
     declared = config.compilation_config.cudagraph_capture_sizes or []
     return sorted(
-        {int(s) * per for s in sizes} | {int(s) for s in declared if s % per == 0}
+        {s * per for s in capture_sizes(config)}
+        | {int(s) for s in declared if s % per == 0 and s // per <= most}
     )
 
 

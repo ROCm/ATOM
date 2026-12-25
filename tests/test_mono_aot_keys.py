@@ -149,7 +149,7 @@ def test_plan_widths():
     assert runner_aot.plan_widths(_plan(40, 5), [6, 12, 48, 3]) == [5, 10, 40]
 
 
-def _config(capture_sizes, spec_tokens, declared=None):
+def _config(capture_sizes, spec_tokens, declared=None, seqs=512, tokens=16384):
     spec = (
         None
         if spec_tokens is None
@@ -159,6 +159,8 @@ def _config(capture_sizes, spec_tokens, declared=None):
         capture_sizes=capture_sizes,
         speculative_config=spec,
         compilation_config=types.SimpleNamespace(cudagraph_capture_sizes=declared),
+        max_num_seqs=seqs,
+        max_num_batched_tokens=tokens,
     )
 
 
@@ -168,6 +170,24 @@ def test_graph_rows_take_the_capture_ladder_in_rows():
     assert runner_aot.graph_rows(_config([1, 2], None)) == [1, 2]
     # a declared list is the ladder, also taken as rows where whole requests
     assert runner_aot.graph_rows(_config([1, 12], 5, [1, 12])) == [6, 12, 72]
+
+
+def test_graph_rows_stop_at_the_batches_the_scheduler_fills():
+    """``ModelRunner`` captures no batch past ``max_schedulable_decode_bs``:
+    here 32 tokens of 4 rows a request, 8 requests."""
+    ladder = [1, 2, 4, 8, 16, 64]
+    config = _config(ladder, 3, ladder, tokens=32)
+    assert aot_keys.max_requests(config) == 8
+    assert aot_keys.capture_sizes(config) == [1, 2, 4, 8]
+    for rows in (
+        runner_aot.graph_rows(config),
+        runner_aot.graph_rows(config, 4),
+        aot_keys.graph_rows(config),
+    ):
+        assert rows == [4, 8, 16, 32]
+    # bound by the sequences as well: 2 requests
+    config = _config(ladder, 3, ladder, seqs=2)
+    assert runner_aot.graph_rows(config) == aot_keys.graph_rows(config) == [4, 8]
 
 
 def test_switched_off_or_no_width_starts_none(monkeypatch):
@@ -312,6 +332,7 @@ def test_any_runners_graph_rows_are_the_v41_targets():
         _config([1, 2, 4], 5),
         _config([1, 2], None),
         _config([1, 12], 5, [1, 12]),
+        _config([1, 2, 4, 8, 16, 64], 3, [1, 2, 4, 8, 16, 64], tokens=32),
     ):
         assert aot_keys.graph_rows(config) == runner_aot.graph_rows(config)
 

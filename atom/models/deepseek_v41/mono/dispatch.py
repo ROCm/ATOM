@@ -60,6 +60,13 @@ def step_supported(rows: int, plan, embeds: bool = False) -> bool:
     return decode_step.step_supported(rows, plan.max_rows, dp=plan.dp, embeds=embeds)
 
 
+def draft_blocks_served(draft) -> bool:
+    """Whether the mono kernels may take the DSpark draft's blocks: not with
+    an FP8 draft KV (``--dspark-config '{"draft_kv_dtype": "fp8"}'``), which
+    its blocks keep on the native path (``MonoDraftModel.block_backbone``)."""
+    return draft.draft_kv_dtype != "fp8"
+
+
 def layer_rows_supported(plan, rows: int, standalone_indexer: bool) -> bool:
     """At TP2 without DP attention, FP4 decode steps from 40 rows are
     faster on the native layers with the standalone indexer around them."""
@@ -326,7 +333,7 @@ class MonoDraftModel(nn.Module):
         requests = input_ids.numel()
         rows = requests * width
         fits = (
-            self.model.draft_kv_dtype != "fp8"
+            draft_blocks_served(self.model)
             and 0 < requests <= self._max_requests
             and width == self.model.block_size
         )
@@ -477,7 +484,12 @@ def install_mono_decode(
         lambda rows: layer_rows_supported(plan, rows, standalone),
     )
     if draft is not None:
-        draft_preloader = runner_aot.start(drafted, atom_config, "V4.1 mono draft")
+        # none for a draft whose blocks stay native (``draft_blocks_served``)
+        draft_preloader = (
+            runner_aot.start(drafted, atom_config, "V4.1 mono draft")
+            if draft_blocks_served(draft)
+            else None
+        )
         draft = drafter.model = MonoDraftModel(draft, drafted, derived, draft_preloader)
     # the forward's output buffer and the step's staged sampling and input ids
     # (one slot: mono refuses pipeline parallel, whose forward_vars ring would
