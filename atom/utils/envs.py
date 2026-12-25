@@ -1870,12 +1870,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Value per id. The server offers to read them (GetServerInfo's
     # `packed_int_lists`) and packs its own for a client whose Session call says
     # it reads them. "0": neither, as an older server.
-    # 1: a packed metadata group uploads nothing; its scatter kernel reads the
-    # pinned host arena in place (atom/utils/packed_h2d.py).
-    "ATOM_PACKED_H2D_ZEROCOPY": lambda: _flag_env("ATOM_PACKED_H2D_ZEROCOPY", "0"),
     "ATOM_GRPC_PACKED_INT_LISTS": lambda: (
         os.getenv("ATOM_GRPC_PACKED_INT_LISTS", "1") == "1"
     ),
+    # 1: a packed metadata group uploads nothing; its scatter kernel reads the
+    # pinned host arena in place (atom/utils/packed_h2d.py). A publish with one
+    # active member still copies that member directly, as with 0.
+    "ATOM_PACKED_H2D_ZEROCOPY": lambda: _flag_env("ATOM_PACKED_H2D_ZEROCOPY", "0"),
     # Read a chat request's `prompt_token_ids_b64` (base64 of
     # `array("I", ids).tobytes()`, uint32 little-endian) instead of a JSON id
     # list. A P/D prefill leg (`do_remote_decode`) whose ids came this way does

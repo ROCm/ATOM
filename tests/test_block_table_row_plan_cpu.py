@@ -554,6 +554,7 @@ class _ScatterEmulator:
     def __init__(self, packed):
         self.packed = packed
         self.calls = {"plain": 0, "planned": 0}
+        self.mapped = None  # zero copy: the device address of the host arena
 
     def kernel(self, planned):
         emulator = self
@@ -578,6 +579,9 @@ class _ScatterEmulator:
         if self.packed is None:
             return  # the compile launch in `PackedCopy.create`: an empty header
         self.calls["planned" if planned else "plain"] += 1
+        if self.mapped is not None:  # zero copy reads the pinned arena in place
+            assert arena == self.mapped
+            arena = self.packed.host
         a = arena.numpy()
         members = self.packed.members
         m = len(members)
@@ -597,20 +601,28 @@ class _ScatterEmulator:
                 target[row * pitch : row * pitch + row_bytes] = block
 
 
-def test_the_real_packed_transport_carries_the_plans(monkeypatch):
+@pytest.mark.parametrize("zero_copy", ["0", "1"])
+def test_the_real_packed_transport_carries_the_plans(monkeypatch, zero_copy):
     """The real `PublicationGroup` and `PackedCopy` (Triton stubbed, both
     scatter kernels emulated from the uploaded arena) under scheduler churn
     with the real changed-row rule: `set_row_plan`, `plan_rows`,
     `_submit_planned` with its header and row map, and the plain `submit`
     restored after each planned publish. The destination equals the host
-    after every publish."""
+    after every publish. With ATOM_PACKED_H2D_ZEROCOPY=1 there is no device
+    arena and both kernels read the host arena at the device address HIP
+    reports for it, here one that differs from the host address."""
     from aiter_stub import atom_under_stubs
 
+    from atom.model_ops.engram import host_memory
     from atom.utils import block_tables
 
     with atom_under_stubs() as load:
         packed_h2d = load("atom.utils.packed_h2d")
     monkeypatch.setattr(packed_h2d, "torch", _CpuTorch())
+    monkeypatch.setenv("ATOM_PACKED_H2D_ZEROCOPY", zero_copy)
+    monkeypatch.setattr(
+        host_memory, "device_address", lambda host, base, **_: host + (1 << 40)
+    )
     monkeypatch.setattr(block_tables, "PLAN_MAX_CHANGED_FRACTION", 0.5)
     columns, capacity = 96, 48
     table = CpuGpuBuffer(
@@ -625,11 +637,17 @@ def test_the_real_packed_transport_carries_the_plans(monkeypatch):
     members += [owner.bind(b, f"o{i}") for i, b in enumerate(others)]
     group = owner.group("step", members)
     scatter = _ScatterEmulator(None)
-    monkeypatch.setattr(packed_h2d, "scatter_packed_words", scatter.kernel(False))
-    monkeypatch.setattr(packed_h2d, "scatter_packed_rows", scatter.kernel(True))
+    for suffix in ("", "_from_host"):
+        for planned, name in ((False, "words"), (True, "rows")):
+            monkeypatch.setattr(
+                packed_h2d, f"scatter_packed_{name}{suffix}", scatter.kernel(planned)
+            )
     packed, why = packed_h2d.PackedCopy.create(group.members, _PackedDevice())
     assert packed is not None, why
     assert packed.row_kernel is not None  # compiled when the group is created
+    assert (packed.device is None) == (zero_copy == "1")
+    if zero_copy == "1":
+        scatter.mapped = packed.host.data_ptr() + (1 << 40)
     scatter.packed = packed
     group._backend, group.transport = packed, "packed"
     state = block_table_state(table)

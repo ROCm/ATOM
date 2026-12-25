@@ -307,7 +307,7 @@ def test_zero_copy_scatter_reads_the_pinned_arena_and_matches_the_h2d_path(
     monkeypatch,
 ):
     """ATOM_PACKED_H2D_ZEROCOPY=1: the scatter reads the pinned arena in place,
-    so nothing is uploaded to the device arena. Over many steps of changing
+    so there is no device arena and nothing is uploaded. Over many steps of changing
     counts and bytes, with the GPU held back so each scatter runs long after
     the host returned, its destinations equal the H2D path's byte for byte
     (the owner's completion fences the arena's reuse, as it fences the H2D)."""
@@ -332,7 +332,7 @@ def test_zero_copy_scatter_reads_the_pinned_arena_and_matches_the_h2d_path(
         group = owner.group("mixed", members)
         assert group.use_packed() == "packed"
         assert group._backend.zero_copy == (zero_copy == "1")
-        group._backend.device.fill_(0xA5)
+        assert (group._backend.device is None) == (zero_copy == "1")
         sides.append((owner, buffers, members, group, []))
     generator = torch.Generator().manual_seed(0)
     capacities = [m.capacity for m in sides[0][2]]
@@ -365,6 +365,3 @@ def test_zero_copy_scatter_reads_the_pinned_arena_and_matches_the_h2d_path(
     for step, (a, b) in enumerate(zip(h2d, zero)):
         for i, (x, y) in enumerate(zip(a, b)):
             assert torch.equal(x, y), f"step {step} member {i}"
-    # The zero-copy side never wrote its device arena; the H2D side did.
-    assert torch.all(sides[1][3]._backend.device == 0xA5)
-    assert not torch.all(sides[0][3]._backend.device == 0xA5)

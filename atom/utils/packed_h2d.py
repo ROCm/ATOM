@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: MIT
-"""Pack metadata into one pinned arena, upload once, scatter to stable addresses."""
+"""Pack metadata into one pinned arena, upload once, scatter to stable addresses.
+With ATOM_PACKED_H2D_ZEROCOPY=1 nothing is uploaded: the scatter reads the
+pinned arena in place."""
 
 import numpy as np
 import torch
@@ -91,7 +93,7 @@ def scatter_packed_rows(arena, destinations, wide, pitches, WORDS: tl.constexpr)
 @triton.jit
 def scatter_packed_words_from_host(arena_addr, destinations, wide, WORDS: tl.constexpr):
     """`scatter_packed_words` reading the pinned host arena in place, through
-    its address (pinned host memory is device-mapped at the same address)."""
+    its device address (`PackedCopy.create` asks HIP for it)."""
     scatter_packed_words(
         arena_addr.to(tl.pointer_type(tl.uint8)), destinations, wide, WORDS
     )
@@ -156,7 +158,26 @@ class PackedCopy:
         result.host = torch.empty(
             capacity, dtype=torch.uint8, device="cpu", pin_memory=True
         )
-        result.device = torch.empty(capacity, dtype=torch.uint8, device=device)
+        # ATOM_PACKED_H2D_ZEROCOPY: no H2D and no device arena, the scatter
+        # reads the pinned arena in place. The arena stays borrowed until the
+        # owner's completion event, for the scatter's read as for the H2D's, so
+        # its reuse is fenced alike.
+        result.zero_copy = envs.ATOM_PACKED_H2D_ZEROCOPY
+        if result.zero_copy:
+            from atom.model_ops.engram.host_memory import device_address
+
+            result.device = None
+            # Not always the host address: ROCm may map pinned memory elsewhere.
+            result.scatter_source = device_address(
+                result.host.data_ptr(),
+                result.host.untyped_storage().data_ptr(),
+                identity_without_hip=True,
+            )
+            result.launch = scatter_packed_words_from_host
+        else:
+            result.device = torch.empty(capacity, dtype=torch.uint8, device=device)
+            result.scatter_source = result.device
+            result.launch = scatter_packed_words
         result.header = result.host[: result.header_bytes].view(torch.int64).numpy()
         result.payload = memoryview(result.host.numpy())
         # Byte views avoid typed copies canonicalizing bool or casting BF16.
@@ -175,16 +196,6 @@ class PackedCopy:
             device=device,
         )
         result.prefixes = {}
-        # ATOM_PACKED_H2D_ZEROCOPY: no H2D, the scatter reads the pinned arena in
-        # place. The arena stays borrowed until the owner's completion event,
-        # for the scatter's read as for the H2D's, so its reuse is fenced alike.
-        result.zero_copy = envs.ATOM_PACKED_H2D_ZEROCOPY
-        if result.zero_copy:
-            result.scatter_source = result.host.data_ptr()
-            result.launch = scatter_packed_words_from_host
-        else:
-            result.scatter_source = result.device
-            result.launch = scatter_packed_words
         result.kernel = None
         # The planned path (`plan_rows`, `_submit_planned`).
         result.capacity = capacity
