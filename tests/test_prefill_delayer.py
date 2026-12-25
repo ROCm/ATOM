@@ -963,6 +963,18 @@ def test_host_writes_and_collective_share_storage_across_ticks(exchange_costs):
     assert [row[0] for row in snapshots] == [1, 1]
 
 
+def test_a_rank_never_reports_less_than_its_chunk_costs():
+    """An odd chunk costs half a unit more than a whole number. Cut to an int, the
+    group's target would lie below the costliest rank's own chunk, which then
+    loses its last token to it (`Scheduler._prefill_room`)."""
+    d = make_delayer(exchange_prefill_costs=True)
+    d.cpu_group = object()  # The other rank reports nothing.
+    cost = 5001 * (1_150_000 + 0 + 5001 / 2)
+    assert cost % 1 == 0.5
+    call(d, pending_tokens=5001, prefill_cost=cost, reduce=lambda *a, **k: None)
+    assert d.rank_prefill_costs == [cost + 0.5]
+
+
 @pytest.mark.parametrize(
     "kw", [{"prefill_decode_interval": 0}, {"prefill_ramp": False}, {"ended": True}]
 )

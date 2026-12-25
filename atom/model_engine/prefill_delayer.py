@@ -145,6 +145,7 @@ DP-state barrier drives shutdown.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import time
 from collections.abc import Callable
@@ -1012,7 +1013,7 @@ class PrefillDelayer:
             self._reduce_np[13] = 1 if full else 0
         if self._cost_slots:
             self._reduce_np[_FIXED_SLOTS : self._gate_at] = 0
-            self._reduce_np[_FIXED_SLOTS + self._rank] = int(prefill_cost)
+            self._reduce_np[_FIXED_SLOTS + self._rank] = math.ceil(prefill_cost)
         # one scheduler step since the previous decision (0: none yet, or untimed)
         step_s = 0.0
         if self._cost_gate:
