@@ -1887,6 +1887,33 @@ def test_get_num_blocks_checks_the_connector_reserve_on_the_agreed_free(
         runner.get_num_blocks()
 
 
+def test_the_connector_reserve_is_asked_with_the_entry_sizes(
+    monkeypatch, runner_module
+):
+    """A connector staging whole entries prices them from the config alone."""
+    gib = 1 << 30
+    runner, _ = _budgeted_runner(
+        monkeypatch,
+        runner_module,
+        paged_state=True,
+        daemon_extra_gib=0,
+        keeps_request_state=False,
+    )
+    asked = []
+
+    def reserve(config):
+        asked.append(dict(config.pool_entry_bytes))
+        return 2 * gib
+
+    monkeypatch.setattr(
+        runner_module.KVConnectorFactory, "kv_budget_reserve_bytes", reserve
+    )
+    result = runner.get_num_blocks()
+    assert asked == [result["pool_entry_bytes"]]
+    # The same budget as without a reserve holds 60 blocks less those 2 GiB.
+    assert result["num_kvcache_blocks"] == 58
+
+
 _PRODUCER = {"kv_connector": "mooncake", "kv_role": "kv_producer"}
 _CONSUMER = {"kv_connector": "mooncake", "kv_role": "kv_consumer"}
 

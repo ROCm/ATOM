@@ -148,6 +148,20 @@ class LMCacheOffloadConnector(KVConnectorBase):
         """
         return getattr(self._impl, "_state_tier", None)
 
+    @classmethod
+    def kv_budget_reserve_bytes(cls, config) -> int:
+        """The DSV4 impl's SLOT staging rows; no other impl declares a reserve.
+
+        Asked of this class before any connector is built, hence by ``config``.
+        """
+        if select_variant(config) != "hybrid":
+            return 0
+        from atom.kv_transfer.offload.hybrid.dsv4.connector import (
+            DSV4OffloadConnector,
+        )
+
+        return DSV4OffloadConnector.kv_budget_reserve_bytes(config)
+
     def register_kv_caches(
         self, kv_caches, transfer_tensors=None, num_blocks=None
     ) -> None:

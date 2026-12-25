@@ -1092,13 +1092,16 @@ Runs in each TP-rank worker. It does the actual byte movement.
   requires complete SLOT geometry and creates its checkpoint codec/store,
   admission pool, and fingerprint; partial initialization fails startup.
 - **`start_load_kv(metadata)`** — enqueues each load on `_load_executor` and each
-  save on `_save_executor`. Dense records one CUDA event per save-bearing step
-  on the dispatching stream and hands it to every save of that step; the save
-  thread forwards it through `engine.store(producer_event=...)` so
-  `batched_from_gpu` can order its pack stream after the producing forward
-  without a host sync. DSV4 first issues its source-safe D2D SLOT snapshot
-  on the current stream before returning; all subsequent D2H, PAGE transfer,
-  encoding, and publication work stays on the executors.
+  save on `_save_executor`. One CUDA event per step (`ProducerFence`), recorded on
+  the dispatching stream, goes to every load and save of that step that needs it
+  (`producer_event`); a Store or UMBP load does not. A dense save thread waits for
+  it on the host before it reads KV, and forwards it through
+  `engine.store(producer_event=...)` so `batched_from_gpu` orders its pack stream
+  after the producing forward too. The load thread waits for it before it writes
+  (see [Producer fence for loads](#producer-fence-for-loads)). DSV4 also issues
+  its source-safe D2D SLOT snapshot on the current stream before returning, and
+  that save waits on the snapshot's own event; all subsequent D2H, PAGE
+  transfer, encoding, and publication work stays on the executors.
 - **`_do_load_req` / `_do_save_req`** — run on the daemon threads. They call
   `engine.retrieve()` / `engine.store()`, which flow through the ATOM GPU
   connector. Stateful save performs PAGE before sidecar put. Stateful load
@@ -1125,9 +1128,10 @@ Following one request end to end ties the pieces together:
    load actually dispatched) and emits an `LMCacheReqMeta`; the worker's
    `start_load_kv` submits the load to the load daemon and returns — the RPC
    thread stays free to run `forward`.
-4. **Move.** The daemon runs `engine.retrieve`, which drives
-   `BlockGPUConnector`: MemoryObj → staging buffer → HBM blocks (Triton
-   unpack), bit-identical.
+4. **Move.** The daemon waits for the forwards enqueued before the dispatch
+   ([Producer fence for loads](#producer-fence-for-loads)), then runs
+   `engine.retrieve`, which drives `BlockGPUConnector`: MemoryObj → staging
+   buffer → HBM blocks (Triton unpack), bit-identical.
 5. **Wake.** Post-forward, `get_finished` returns `finished_loading` (success) or
    `failed_loading` (recompute). The scheduler wakes the seq, which prefills only
    the still-uncached **suffix**.
@@ -1139,7 +1143,8 @@ For stateful DSV4, step 2 additionally requires a session-committed sidecar at
 the candidate boundary. The worker then loads in this order:
 
 ```text
-PAGE retrieve
+wait for the forwards enqueued before the dispatch
+-> PAGE retrieve
 -> AOS1 get
 -> header/boundary/fingerprint/TP/size/CRC validation
 -> SLOT H2D + scatter into destination group
@@ -1178,7 +1183,7 @@ rather than the P/D decode-jump in `Scheduler.schedule()`.
 ```mermaid
 flowchart LR
     A["seq.num_cached_tokens<br/>advances"] --> B["scheduler:<br/>SaveSpec(skip_leading_tokens)<br/>new chunk-aligned tokens only"]
-    B --> C["worker _do_save_req:<br/>engine.store(tokens, mask, block_ids,<br/>producer_event=step fence)"]
+    B --> C["worker _do_save_req:<br/>engine.store(tokens, mask, block_ids,<br/>producer_event=producer fence)"]
     C --> D["batched_from_gpu"]
     subgraph PIPE_S["BlockGPUConnector (2-stage)"]
         direction LR
@@ -1220,7 +1225,8 @@ producer event
 -> staging release/quarantine -> sidecar completion generation
 
 LOAD
-PAGE engine.retrieve
+producer fence (host wait)
+-> PAGE engine.retrieve
 -> borrow StorageManager tensor -> AOS1 validation + zero-copy payload view
 -> payload-view H2D to dedicated staging row before releasing the store object
 -> scatter full SLOT to destination request group
@@ -1317,9 +1323,14 @@ slot_staging_HBM = OFFLOAD_SLOT_STAGING_SLOTS * slot_bytes
 slot_bytes       = sum(r.unit_bytes for r in swa_block_regions)
 ```
 
-The default is one row. Raising it allows a load reservation and one or more
-concurrent save snapshots to coexist, but memory grows linearly with the full
-request-state slot. If no row is free, save still stores PAGE but does not
+The default is two rows: one step's SLOT loads, which hold theirs from dispatch
+until the last of them lands, the wait for the
+[producer fence](#producer-fence-for-loads) included, plus one other holder -- a
+save, or the next step's loads. They still run out when a step brings SLOT loads
+and saves, or several saves, or when a load outlasts the next step. More rows let more save snapshots coexist, but memory grows linearly with
+the full request-state slot (26 MiB a row per rank on V4-Pro). The model runner
+holds the rows back from the KV budget (`kv_budget_reserve_bytes`), but not the
+PAGE staging buffers. If no row is free, save still stores PAGE but does not
 commit that SLOT boundary; load fails before touching PAGE and recomputes.
 
 Worker save admission is separately bounded before operation metadata, a SLOT
@@ -1465,15 +1476,16 @@ key unchanged. DSV4's SLOT boundary hashes start from the same `cache_seed`, as
 | Exact save generations aggregate across TP | `SaveOperationId`, aggregator | A failed or delayed rank from another save cannot commit a boundary. |
 | Dense save packs wait on the step's producer event | dense `start_load_kv`, `batched_from_gpu` | A non-final prefill chunk yields no token, so nothing else orders the save thread's pack stream after the producing kernels; `producer_fenced` in the transfer stats reports the wait was enqueued. Under PP the save frontier runs ahead of the forwards (`schedule()` advances it at dispatch), but it never covers the chunk of the batch whose metadata carries the save, and every stage takes metadata and batches in dispatch order: each records the event after enqueueing the forward of every chunk the save reads. |
 | Kimi-K3 state stores wait on the step's producer event | K3 `_start_state_stores`, `StateOffloadTier._do_store` | A checkpoint is READY once the batch carrying its slot->PAGE copy is issued, not once the copy has run, so the gather is ordered after the copy only by this event. |
+| Loads off the forward's stream wait for the forwards enqueued before them (exceptions under [Producer fence for loads](#producer-fence-for-loads)) | dense / DSV4 `start_load_kv`, K3 `_start_state_loads`, the vLLM plugin's `_dispatch_kda_loads`, `wait_producer_fence` | The previous owner of a freed block or slot may still have a forward running that writes it; see [Producer fence for loads](#producer-fence-for-loads). |
 
 ### Async save contract
 
 The dense KV save and the Kimi-K3 state store share one contract, written out
-above `record_save_fence` in `_offload_common.py`:
+above `ProducerFence` in `_offload_common.py`:
 
 - **Fence.** One event per step, recorded on the current stream after the
-  writes the step's saves read are enqueued (`record_save_fence`), is handed to
-  every save of the step; the save thread host-waits on it (`wait_save_fence`)
+  writes the step's saves read are enqueued (`ProducerFence`), is handed to every
+  save of the step; the save thread host-waits on it (`wait_producer_fence`)
   before it reads the source, and the KV save also passes it to `store()` for
   the pack stream. A fence that cannot be recorded fails the step's saves, and
   one that raises while waited on fails that save.
@@ -1489,6 +1501,60 @@ above `record_save_fence` in `_offload_common.py`:
 KV chunk packing and state image packing stay separate, and both saves keep
 the host wait.
 
+### Producer fence for loads
+
+A load is dispatched before the step's forward (in vLLM 0.29.0 and later, after
+it unless the step also has synchronous loads) and writes on a stream of its
+own, so nothing on the device orders it after the forwards already queued. One of
+those may still write the load's destination. With deferred output (the default)
+the scheduler learns that a request sampled EOS one forward late: the request is
+freed while one more forward of it runs and writes its tail block, or its state
+slot. That block holds no full, hashed content, so it is among the first the pool
+hands out again. Parking the request that loads covers the new owner, not this
+one.
+
+Each load is therefore handed the event the step's saves get (all but a DSV4
+save with a SLOT snapshot, which waits on the snapshot's own event), and the
+load thread host-waits on it (`wait_producer_fence`) before it writes KV or
+state. `start_load_kv` resets the connector's `ProducerFence`, and the first leg
+of the step that needs the event records it on the current stream. All the
+others get the same one: the dense KV loads and saves (MiniMax-M3, Kimi-K3 and
+Qwen inherit them), the state loads and stores (Kimi-K3, Qwen, and MiniMax-M3's
+draft window over the Mooncake Store), DSV4's PAGE and SLOT loads and its saves
+without a SLOT snapshot, and the KDA state loads of the vLLM plugin's in-process
+backend, whose KV loads run the dense connector.
+
+- **Cost.** The load thread waits out the forwards queued at dispatch: at most
+  the rest of one with deferred output, more on a pipeline-parallel stage or
+  after a run of middle prefill chunks, which return at enqueue. vLLM 0.29.0 and
+  later starts its async loads once the step's own forward is launched, unless the
+  step also has synchronous loads, so in the plugin they then wait for that
+  forward too; a step with no scheduled tokens has none. The runner
+  thread never waits. One wait ahead of the whole load keeps it simple; the
+  price is that it does not overlap the tier read. `fence_ms` in
+  `[OFFLOAD-LOAD-PROF]` is that wait. A DSV4 SLOT load holds its staging row
+  through the wait. One row is still correct: a SLOT load that finds it taken
+  recomputes, and a save goes on without its sidecar. The second row, the
+  default, only makes that rarer.
+- **Failure.** A load whose wait raises reports `failed_loading` and its request
+  recomputes (under vLLM with `kv_load_failure_policy` `recompute`; its default,
+  `fail`, ends the request with an error). An event that cannot be recorded fails
+  every load and save of the step that needs it, of KV and of state, each through
+  its own path. It is logged once until a step records one again.
+- **On the host.** Wherever a forward kernel may need every CU co-resident, the
+  wait belongs on the host: a `wait_event` left pending on a side stream can
+  deadlock with it. The in-process LMCache paths cannot rule such a kernel out,
+  so they always wait on the host.
+- **Not fenced here.** Mooncake Store and `umbp_offload` KV loads unpack on the
+  forward's stream, which orders them. `lmcache_mp` hands the server an event
+  recorded at dispatch, and its native state restore waits for the compute
+  stream.
+- **Under vLLM.** vLLM (0.24.0 and later) itself gives a freed request's blocks
+  back only once the steps in flight have finished, but only if its top-level
+  `kv_role` consumes KV. Under a `MultiConnector` whose own role is `kv_producer`
+  it does not, though an offload child with `kv_both` still loads, and the child
+  cannot see the outer role. So the plugin's in-process loads always wait.
+
 ### Failure handling
 
 Every failure degrades to "lose this offload opportunity," never to a hang or a
@@ -1496,10 +1562,11 @@ corrupt write:
 
 - **Save fails** — `_guard` marks the request `done_save` (instead of leaving its
   blocks pinned forever); the request simply isn't persisted this time.
-- **Load fails / misses** — the worker reports `failed_loading`; the scheduler
-  wakes the seq to **recompute** into its already-allocated blocks, and
-  `load_failed` lowers the save floor so the recomputed `[hbm, lmc)` chunks get
-  stored again rather than being treated as already-persisted.
+- **Load fails / misses / cannot be fenced** — the worker reports
+  `failed_loading`; the scheduler wakes the seq to **recompute** into its
+  already-allocated blocks, and `load_failed` lowers the save floor so the
+  recomputed `[hbm, lmc)` chunks get stored again rather than being treated as
+  already-persisted.
 - **PAGE present, SLOT absent/corrupt/incompatible** — stateful load reports
   `failed_loading`; the PAGE prefix is not published. Missing AOS1, CRC failure,
   fingerprint/TP/boundary/size mismatch and malformed storage objects all take
@@ -1798,7 +1865,7 @@ Connector-specific tuning (env):
 | `OFFLOAD_GPU_STAGING_CHUNKS` | 48 MiB worth, clamped to `[2, 64]` | Chunks per bounded GPU staging buffer. Unset, the count is derived from a byte target so geometries with different bytes-per-chunk get the same buffer size. Sizes **each** buffer — load and save own separate ones, so resident HBM ≈ `(OFFLOAD_LOAD_WORKERS + OFFLOAD_COPY_WORKERS) × chunks × chunk_bytes`. |
 | `OFFLOAD_GPU_STAGING_MAX_BYTES` | — (48 MiB for `mooncake_store`) | Hard cap on staging bytes (clamps the chunk count). |
 | `OFFLOAD_RELEASE_GPU_STAGING_AFTER_TRANSFER` | 0 | Free the staging buffer after each transfer (lower idle HBM, higher churn). |
-| `OFFLOAD_SLOT_STAGING_SLOTS` | 1 | DSV4 only: number of persistent full-SLOT GPU staging rows. Must be at least 1; HBM cost is this value × `slot_bytes`. |
+| `OFFLOAD_SLOT_STAGING_SLOTS` | 2 | DSV4 only: number of persistent full-SLOT GPU staging rows. Must be at least 1; HBM cost is this value × `slot_bytes`. |
 | `OFFLOAD_PUBLICATION_TIMEOUT_S` | 5.0 | Finite, nonnegative maximum wait after PAGE or AOS1 submission for session visibility. `0` performs exactly one immediate probe. |
 | `OFFLOAD_PUBLICATION_POLL_INTERVAL_S` | 0.01 | Finite, positive sleep interval between visibility probes; prevents busy-spinning. |
 | `OFFLOAD_COMMITTED_SIDECAR_CAPACITY` | 65536 | Positive integer bound for scheduler-session AOS1 commit discovery. Oldest commits are evicted first. |
@@ -1835,7 +1902,7 @@ LMCache must be built from source for ROCm first — see
 export LMCACHE_LOCAL_CPU=True
 export LMCACHE_MAX_LOCAL_CPU_SIZE=200          # GiB CPU tier
 export LMCACHE_CHUNK_SIZE=256
-export OFFLOAD_SLOT_STAGING_SLOTS=1            # required full-SLOT staging
+export OFFLOAD_SLOT_STAGING_SLOTS=2            # required full-SLOT staging
 # Optional NVMe L3 tier:
 # export LMCACHE_LOCAL_DISK=/nvme/lmcache
 # export LMCACHE_MAX_LOCAL_DISK_SIZE=2000
@@ -2015,9 +2082,11 @@ visible through LMCache `contains` within the bounded policy; it does not claim
 a durable backend flush. PAGE transfer diagnostics remain opt-in with
 `OFFLOAD_PROFILE=1` via `[OFFLOAD-SAVE-PROF]` and `[OFFLOAD-LOAD-PROF]`.
 These records report payload/group counts, whether batched IDs and asynchronous
-host copies actually ran, and outer store/retrieve wall time. Connector phase
-and GPU-event timings are not collected.
-
+host copies actually ran, and outer store/retrieve wall time; a dense load's also
+its wait for the [producer fence](#producer-fence-for-loads), `fence_ms`. DSV4
+logs that wait on an `[OFFLOAD-LOAD-PROF]` line of its own (`rank`, `req`,
+`fence_ms`), ahead of the load's PAGE line. Other connector phase and GPU-event
+timings are not collected.
 Common diagnostics:
 
 - **No PAGE+SLOT registration line:** the model did not expose DSV4
@@ -2236,7 +2305,7 @@ python3 multi-round-qa.py \
   recomputes.
 - **Full-SLOT staging consumes persistent HBM.** Cost is
   `OFFLOAD_SLOT_STAGING_SLOTS × slot_bytes`, in addition to the PAGE staging
-  buffers. The default one-row pool can skip a boundary under contention.
+  buffers. The default two-row pool can skip a boundary under contention.
 - **Per-block staging cost.** The codec stages KV one block at a time through the
   bounded buffer. For very long prefixes this dominates reload latency; a
   bulk/contiguous copy path would cut it substantially. The Triton fused

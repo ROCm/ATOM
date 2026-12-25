@@ -496,6 +496,13 @@ class AtomLMCacheOffloadConnector(KVConnectorBase_V1, SupportsHMA):
                     DenseOffloadConnector,
                 )
 
+                # Its KV loads keep the dense connector's fence, and the KDA
+                # loads share it (`_dispatch_kda_loads`). vLLM (read at
+                # 0.31.0) holds a freed request's blocks past the steps in
+                # flight only when its own `kv_role` consumes KV. Under a
+                # MultiConnector with the outer role `kv_producer` it does not,
+                # while this connector as a `kv_both` child still loads, and a
+                # child cannot see the outer role.
                 self._worker = DenseOffloadConnector(self._config)
         else:
             if self._offload_backend == "mp":
@@ -1211,23 +1218,23 @@ class AtomLMCacheOffloadConnector(KVConnectorBase_V1, SupportsHMA):
     def _dispatch_kda_loads(self, metadata) -> None:
         """Issue this step's recurrent loads. Stores are flushed later.
 
-        Loads are on the TTFT path and write blocks of requests that are
-        parked, not blocks this forward is updating. Stores are the opposite:
-        the page they read is written by this step's forward and, with
-        speculative decoding, by ``postprocess_mamba`` after ``get_finished``.
-        ``wait_for_save`` is the hook that runs after both.
+        Loads are on the TTFT path. The request that owns their blocks now is
+        parked, but the previous owner may still have a forward running that
+        writes them, so each waits before it writes, on the ``producer_fence``
+        of this step's ``self._worker.start_load_kv``.
+        Stores are the opposite: the page they read is written by this step's
+        forward and, with speculative decoding, by ``postprocess_mamba`` after
+        ``get_finished``. ``wait_for_save`` is the hook that runs after both.
         """
         tier = self._kda_tier
         if tier is None:
             return
-        for load in getattr(metadata, "kda_loads", None) or ():
+        for load in metadata.kda_loads:
             self._kda_expect.add(load.req_id)
-            tier.submit_load(load)
+            tier.submit_load(load, self._worker.producer_fence.record())
 
     def _stash_kda_stores(self, metadata) -> None:
-        stores = getattr(metadata, "kda_stores", None) or ()
-        if stores:
-            self._pending_kda_stores.extend(stores)
+        self._pending_kda_stores.extend(metadata.kda_stores)
 
     def _flush_kda_stores(self) -> None:
         """D2H the stashed boundary pages, fenced to the compute stream now.
@@ -1339,9 +1346,8 @@ class AtomLMCacheOffloadConnector(KVConnectorBase_V1, SupportsHMA):
 
     def start_load_kv(self, forward_context: "ForwardContext", **kwargs: Any) -> None:
         metadata = self._get_connector_metadata()
-        inner = getattr(metadata, "inner", None)
-        if inner is not None:
-            self._worker.start_load_kv(inner)
+        # On every step: it also starts the fence the KDA loads wait on.
+        self._worker.start_load_kv(metadata.inner)
         self._dispatch_kda_loads(metadata)
         self._stash_kda_stores(metadata)
         # ``kv_connector_no_forward`` builds a context with no attention

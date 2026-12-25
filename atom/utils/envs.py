@@ -2129,7 +2129,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "OFFLOAD_RELEASE_GPU_STAGING_AFTER_TRANSFER": lambda: _flag_env(
         "OFFLOAD_RELEASE_GPU_STAGING_AFTER_TRANSFER"
     ),
-    # DSV4 SLOT sidecar staging rows; None means unset (1). A
+    # DSV4 SLOT sidecar staging rows; None means unset (2). A
     # kv_connector_extra_config "slot_sidecar_staging_slots" takes precedence.
     "OFFLOAD_SLOT_STAGING_SLOTS": lambda: _optional_int_env(
         "OFFLOAD_SLOT_STAGING_SLOTS"

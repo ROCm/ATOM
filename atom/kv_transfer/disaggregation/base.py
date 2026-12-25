@@ -45,8 +45,9 @@ class KVConnectorBase(ABC):
 
         The model runner holds them back from the KV cache budget (see
         :meth:`KVConnectorFactory.kv_budget_reserve_bytes`). It asks before
-        any connector is built, so the answer comes from ``config`` alone.
-        Backends that allocate nothing in ``register_kv_caches`` keep 0.
+        any connector is built, so the answer comes from ``config`` alone, on
+        which it has set ``pool_entry_bytes`` (bytes per entry of each pool
+        class). Backends that allocate nothing in ``register_kv_caches`` keep 0.
         """
         return 0
 
