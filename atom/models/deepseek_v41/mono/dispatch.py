@@ -28,7 +28,9 @@ import logging
 import torch
 from torch import nn
 
+from atom.model_ops.rejection_sampler import StepSampling
 from atom.model_ops.verify_head import VerifyHead
+from atom.model_ops.verify_ids import VerifyOutput
 from atom.models.deepseek_v41.mono import decode_step, hi_gate
 from atom.models.deepseek_v41.mono.config import (
     STANDALONE_DPA,
@@ -59,23 +61,42 @@ def step_supported(rows: int, plan, embeds: bool = False) -> bool:
 
 
 class MonoVerifyHead(VerifyHead):
-    """The mono LM head launch as the verify head (``atom.mono.lm_head``)
-    on a step the mono kernels serve (``serves_step(num_tokens)``), by
-    ``runner()``'s launch: temperature and top-p tokens sampled in it, every
-    token's id picked over every rank's vocab shard alike on every rank."""
+    """Verify the final hidden states from either the native or mono layers.
+    The runner prepares picks and ratio widths independently of the layers.
+    No runner or refused head means the step uses logits."""
 
     samples = ids_agree = True
+    scheduled_rows_only = True
 
-    def __init__(self, serves_step, runner) -> None:
-        self.serves_step, self.runner = serves_step, runner
+    def __init__(self, runner) -> None:
+        self.runner = runner
+
+    def _head(self):
+        runner = self.runner()
+        return None if runner is None else runner.lm_head
+
+    def _picks_head(self, num_tokens: int):
+        head = self._head()
+        return head if head is not None and head.serves(num_tokens) else None
 
     def samples_top_p(self, num_tokens: int) -> bool:
-        return self.serves_step(num_tokens)
+        return self._picks_head(num_tokens) is not None
 
     def sample_token_ids(self, hidden: torch.Tensor):
-        if not self.serves_step(hidden.shape[0]):
+        head = self._picks_head(hidden.shape[0])
+        if head is None:
             return None
-        return self.runner().sample_token_ids(hidden)
+        return head.launch(hidden.contiguous())
+
+    def _verify_ratio(
+        self, hidden: torch.Tensor, batch_size: int, sampling: StepSampling, lossless
+    ) -> VerifyOutput | None:
+        head = self._head()
+        if head is None or not head.verifies_ratio(hidden.shape[0]):
+            return None
+        return head.launch_ratio(
+            hidden.contiguous(), lossless.verify_inputs(batch_size, sampling)
+        )
 
 
 class MonoDecodeModel(nn.Module):
@@ -133,7 +154,7 @@ class MonoDecodeModel(nn.Module):
             ),
             "V4.1 mono decode",
         )
-        self.verify_head = MonoVerifyHead(self.serves_step, lambda: self._mono.runner)
+        self.verify_head = MonoVerifyHead(lambda: self._mono.runner)
 
     @property
     def _orig_mod(self) -> nn.Module:
@@ -163,10 +184,9 @@ class MonoDecodeModel(nn.Module):
         )
 
     def serves_step(self, rows: int, embeds: bool = False) -> bool:
-        """Whether the mono kernels serve this forward's ``rows``-row step:
-        the decision ``forward`` takes, which the step's head and the draft's
-        context write take again after it (a replayed graph does not call
-        ``forward``)."""
+        """Whether the mono layers serve this forward's ``rows``-row step.
+        The draft context write repeats this check because a replayed
+        graph skips the forward call."""
         return (
             step_supported(rows, self._plan, embeds)
             and self.layer_rows_supported(rows)

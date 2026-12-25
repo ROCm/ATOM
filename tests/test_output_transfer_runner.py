@@ -113,23 +113,23 @@ def test_postprocess_submits_prefill_or_final_broadcast_counts(
         structured_output=None,
         _pp_last_async_out=False,
     )
+    batch = SimpleNamespace(
+        total_seqs_num=bs,
+        is_mixed=False,
+        temperatures=np.ones(bs, np.float32),
+        return_logprobs=[False] * bs,
+        any_logprobs=False,
+        required_channel=None,
+        structured_requests=None,
+        num_spec_step=2 if verified else 0,
+    )
     with pytest.raises(StatusSubmitted):
         runner_module.ModelRunner.postprocess(
             runner,
-            SimpleNamespace(
-                total_seqs_num=bs,
-                is_mixed=False,
-                temperatures=np.ones(bs, np.float32),
-                return_logprobs=[False] * bs,
-                any_logprobs=False,
-                required_channel=None,
-                structured_requests=None,
-                num_spec_step=2 if verified else 0,
+            batch,
+            runner_module._step_sampling(
+                batch, torch.ones(bs), None, None, True, False
             ),
-            torch.ones(bs),
-            None,
-            None,
-            True,
             runner_module.LmHeadOutput(None, torch.zeros(4, 8)),
             hidden_states=None,
         )
@@ -185,7 +185,12 @@ def test_a_filtered_batch_reaches_one_law_for_every_sample(
     ratio_verify = mock.Mock(side_effect=_Reached)
     monkeypatch.setattr(rejection_module, "ratio_verify", ratio_verify)
     lossless = (
-        SimpleNamespace(verify_inputs=mock.Mock(), ids_agree=False) if armed else None
+        SimpleNamespace(
+            verify_inputs=mock.Mock(),
+            ratio_spec=rejection_module.RatioVerifySpec(False, False),
+        )
+        if armed
+        else None
     )
     rejection = runner_module.RejectionSampler()
     rejection.forward = mock.Mock(side_effect=_Reached)
@@ -203,22 +208,23 @@ def test_a_filtered_batch_reaches_one_law_for_every_sample(
     )
     # A filtered batch is not the fused picks' (`Sampler.verify_picks`) path.
     runner.sampler.fuses_verify_picks = mock.Mock(return_value=False)
+    batch = SimpleNamespace(
+        total_seqs_num=bs,
+        temperatures=np.ones(bs, np.float32),
+        return_logprobs=[False] * bs,
+        any_logprobs=False,
+        required_channel=None,
+        structured_requests=None,
+        num_spec_step=2 if verified else 0,
+    )
+    sampling = runner_module._step_sampling(
+        batch, temperatures, top_ks, top_ps, all_greedy, False
+    )
     with pytest.raises(_Reached):
         runner_module.ModelRunner.postprocess(
             runner,
-            SimpleNamespace(
-                total_seqs_num=bs,
-                temperatures=np.ones(bs, np.float32),
-                return_logprobs=[False] * bs,
-                any_logprobs=False,
-                required_channel=None,
-                structured_requests=None,
-                num_spec_step=2 if verified else 0,
-            ),
-            temperatures,
-            top_ks,
-            top_ps,
-            all_greedy,
+            batch,
+            sampling,
             runner_module.LmHeadOutput(None, torch.zeros(4, 8)),
             hidden_states=None,
         )
@@ -229,8 +235,9 @@ def test_a_filtered_batch_reaches_one_law_for_every_sample(
     assert ratio_verify.called is by_ratio
     assert rejection.forward.called is not by_ratio
     if by_ratio:
-        passed_bs, sampling = lossless.verify_inputs.call_args.args
-        assert passed_bs == bs and sampling.temperatures is temperatures
+        passed_bs, passed_sampling = lossless.verify_inputs.call_args.args
+        assert passed_bs == bs and passed_sampling is sampling
+        assert sampling.temperatures is temperatures
         assert sampling.top_ks is top_ks and sampling.top_ps is top_ps
         assert not runner.sampler.called
         assert not runner.sampler.sample_verification_tokens.called
@@ -519,7 +526,14 @@ def test_an_armed_runner_binds_the_draft_and_arms_the_ratio_verify(
 
     top_ks = SimpleNamespace(gpu=torch.zeros(4, dtype=torch.int32), np=np.zeros(4))
     lossless = (
-        SimpleNamespace(bind_target=mock.Mock(), block_verify=block) if armed else None
+        SimpleNamespace(
+            bind_target=mock.Mock(),
+            ratio_spec=sys.modules[
+                runner_module.RejectionSampler.__module__
+            ].RatioVerifySpec(block, True),
+        )
+        if armed
+        else None
     )
     model = SimpleNamespace(vocab_size=160)
     runner = SimpleNamespace(
@@ -539,7 +553,13 @@ def test_an_armed_runner_binds_the_draft_and_arms_the_ratio_verify(
     lossless.bind_target.assert_called_once_with(runner.forward_vars, runner.drafter)
     runner.sampler.keep_ties.assert_called_once_with(top_ks.gpu)
     runner.rejection_sampler.arm_ratio.assert_called_once_with(
-        8, 3, 160, torch.bfloat16, "cpu", block=block, vocab_shard_counts=(1,)
+        8,
+        3,
+        160,
+        torch.bfloat16,
+        "cpu",
+        spec=lossless.ratio_spec,
+        vocab_shard_counts=(1,),
     )
 
 
@@ -821,3 +841,37 @@ def test_host_mirror_lookup_works_for_multi_element_tensors():
 
     gc.collect()
     assert key not in ot._HOST_MIRRORS
+
+
+@pytest.mark.parametrize("agrees", [False, True])
+def test_shared_head_only_binds_picks_and_leaves_ratio_to_the_sampler(
+    monkeypatch, agrees
+):
+    m = runner_module
+    spec = sys.modules[m.RejectionSampler.__module__].RatioVerifySpec(
+        True, agrees, (0.5,) * 5
+    )
+    lossless = SimpleNamespace(ratio_spec=spec)
+    runner = SimpleNamespace(
+        model=SimpleNamespace(),
+        drafter=SimpleNamespace(lossless=lossless),
+        rejection_sampler=object(),
+        config=SimpleNamespace(
+            speculative_config=None, max_num_seqs=8, max_num_batched_tokens=128
+        ),
+        device="cpu",
+    )
+    bind = mock.Mock()
+    monkeypatch.setattr(m, "argmax_lm_head", lambda model: object())
+    monkeypatch.setattr(
+        m,
+        "IdVerifiers",
+        SimpleNamespace(from_spec=lambda *args: SimpleNamespace(num_tokens_per_req=6)),
+    )
+    monkeypatch.setattr(m, "ArgmaxVerifyHead", lambda *args: object())
+    monkeypatch.setattr(m, "get_tp_group", lambda: SimpleNamespace(world_size=8))
+    monkeypatch.setattr(m, "mono_head_refusal", lambda tp: None)
+    monkeypatch.setattr(m, "resolve_obj_by_qualname", lambda name: bind)
+    m.ModelRunner._bind_verify_head(runner)
+    bind.assert_called_once_with(mock.ANY, 48)
+    assert m.RejectionSampler.ids_agree(False, lossless) is agrees
