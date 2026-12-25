@@ -1641,7 +1641,7 @@ mod tests {
         let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
         let handle = recorder.handle();
         let _recorder = metrics::set_default_local_recorder(&recorder);
-        let policy = SessionAffinityPolicy::dp_session();
+        let policy = SessionAffinityPolicy::dp_session(false, 0);
         let ranks = decode_ranks(2, 1, 1_000);
         let mut headers = http::HeaderMap::new();
         headers.insert("x-correlation-id", "s".parse().unwrap());
@@ -1863,6 +1863,53 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// The CLI's two options reach the policy the factory builds: an unsent request
+    /// frees its seat for admission, and the slack keeps a session but admits no one.
+    #[tokio::test]
+    async fn dp_session_cli_options_reach_the_built_policy() {
+        use clap::Parser;
+        let build = |flags: &str| {
+            let cli = crate::cliargs::Cli::try_parse_from(
+                format!("atomesh --pd-disaggregation --decode-policy dp_session {flags}")
+                    .split_whitespace(),
+            )
+            .unwrap();
+            crate::policies::PolicyFactory::create_from_config(
+                &cli.router_args.parse_policy("dp_session"),
+            )
+        };
+        let (off, on) = (
+            build(""),
+            build("--dp-session-sent-room --dp-session-stay-slack 1"),
+        );
+        let ranks = decode_ranks(1, 2, 1_000);
+        let tokens = vec![0u32; 100];
+        let info = SelectWorkerInfo {
+            tokens: Some(&tokens),
+            ..Default::default()
+        };
+        let session = headers("s");
+        let session_info = SelectWorkerInfo {
+            headers: Some(&session),
+            tokens: Some(&tokens),
+            ..Default::default()
+        };
+        for policy in [&off, &on] {
+            assert_eq!(policy.select_worker(&ranks, &session_info).await, Some(0));
+        }
+        {
+            let _unsent = [pending(&ranks[0], 100), pending(&ranks[0], 100)];
+            assert!(!off.has_room(ranks[0].as_ref(), &info));
+            assert!(on.has_room(ranks[0].as_ref(), &info));
+        }
+        let _sent = [run(&ranks[0], 100), run(&ranks[0], 100)];
+        assert!(!on.has_room(ranks[0].as_ref(), &info));
+        for (policy, branch) in [(&off, "overflow"), (&on, "hit")] {
+            let (_, decision) = policy.select_with_decision(&ranks, &session_info).await;
+            assert_eq!(decision.branch, branch);
         }
     }
 

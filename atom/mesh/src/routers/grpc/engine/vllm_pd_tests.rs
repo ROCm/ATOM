@@ -1247,7 +1247,7 @@ async fn pull_after_prefill_counts_decode_unsent_until_its_leg_is_sent() {
         .await;
         let d = spawn_mock(Behavior::Decode {
             tokens: vec![1, 2],
-            delay_ms: 0,
+            delay_ms: 300,
             then_hang: false,
         })
         .await;
@@ -1278,6 +1278,10 @@ async fn pull_after_prefill_counts_decode_unsent_until_its_leg_is_sent() {
             // D was sent beside P; it may even have answered already.
             assert_eq!(dw.unsent(), (0, 0));
         }
+        // D got Generate and answers 300 ms later: sent, still loaded with its KV.
+        wait_until(|| d.request_count() == 1).await;
+        wait_until(|| dw.unsent() == (0, 0)).await;
+        assert_eq!((dw.load(), dw.kv_tokens()), (1, 4));
         let items = run.await.unwrap().unwrap();
         assert_eq!(partial_ids(&items), vec![1, 2]);
         assert_eq!((dw.load(), dw.kv_tokens(), dw.unsent()), (0, 0, (0, 0)));
