@@ -3255,9 +3255,11 @@ def test_the_kept_media_history_is_bounded(monkeypatch):
         assert _route(mgr, [turn]) == [owners[i]]
         return mgr._rank_tokens[owners[i]] - queued
 
-    assert charged(49, 7) == 1152 - 1024  # kept
+    assert charged(42, 7) == 1152 - 1024  # kept, and now the newest
     assert charged(0, -1) == 1152  # evicted, back as text
     assert charged(1, 7) == 1152  # evicted, the same media again
+    # The least recently charged went for it: m-43, not m-42.
+    assert list(policy.seeds) == kept[2:] + ["m-42", "m-1"]
 
 
 def test_a_session_that_dropped_its_media_is_credited_again():
