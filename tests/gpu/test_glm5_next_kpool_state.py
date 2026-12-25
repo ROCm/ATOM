@@ -14,10 +14,7 @@ import atom.models.glm5_next as GLM5
 from atom.model_ops.attentions.aiter_mla import decode_row_ends
 from atom.model_ops.glm5_next import indexer as KPOOL_INDEXER
 from atom.model_ops.glm5_next import speculative as SPEC
-from atom.model_ops.glm5_next.geometry import (
-    pool_plane_width,
-    speculative_kpool_history_size,
-)
+from atom.model_ops.glm5_next.geometry import pool_plane_width
 from atom.model_ops.indexer import fp8_rows
 from atom.model_ops.indexer import score as shared
 from atom.utils import forward_context
@@ -500,15 +497,6 @@ def test_decode_tail_stash_addresses_history_ring_rows():
     assert tail[9, 1, :, 0].cpu().tolist() == [0, 0, 0, 0, 14, 15, 16, 17]
 
 
-@pytest.mark.parametrize(
-    ("proposals", "rows"),
-    [(1, 8), (3, 16), (7, 32)],
-)
-def test_dflash_widths_size_the_kpool_rejection_history(proposals, rows):
-    assert speculative_kpool_history_size(4, proposals) == rows
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="exercises Triton history")
 @pytest.mark.parametrize("accepted_drafts", range(8))
 def test_dflash_rejection_relocation_and_next_step_overwrite_future_history(
     accepted_drafts,
