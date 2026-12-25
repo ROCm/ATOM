@@ -4,8 +4,8 @@
 
 """gfx950 benchmark for fused DFlash2 KV materialization versus ATOM/AIter ops.
 
-No result is checked in. Run this entrypoint on gfx950 and retain its JSONL
-stdout as review evidence.
+Run this entrypoint on gfx950; it prints one JSON line per cell. The checked-in
+result is `dflash2_kv_write_gfx950.md` with its raw `dflash2_kv_write_gfx950.jsonl`.
 """
 
 from __future__ import annotations
