@@ -549,11 +549,8 @@ reverse).
   With `ATOM_STORE_COEVICT_ORPHANS=1` (opt-in, default off) the lookup asks
   every chunk key with the lease-free `batch_probe_key` instead, computes the
   hit the same way, and then leases only every rank's chunks `[0, hit)` (and
-  the state images, or with `ATOM_STORE_STATE_LEASE_USED=1` those a load can
-  use) with `batch_is_exist`; a chunk key no pool answered in either
-  pass leaves the lookup `None`, and so does an unanswered image key, except
-  with `ATOM_STORE_STATE_LEASE_USED=1`: the images are then asked in calls of
-  their own, and one left unanswered finds no image and keeps the KV hit. When some rank truncated the hit and every
+  the state images) with `batch_is_exist`; a key no pool answered in either
+  pass leaves the lookup `None`. When some rank truncated the hit and every
   pool answered, the objects of chunks past the hit -- which no prompt can
   load -- are removed (non-force, on a background worker) once that hole was
   seen at least 35 s earlier by lookups at most 70 s apart; a hole found
@@ -1800,7 +1797,6 @@ Connector-specific tuning (env):
 | `OFFLOAD_COMMITTED_SIDECAR_CAPACITY` | 65536 | Positive integer bound for scheduler-session AOS1 commit discovery. Oldest commits are evicted first. |
 | `ATOM_STORE_ASYNC_RENEW` | 0 | Mooncake Store only: renew a load's read leases on the bounded renewal executor instead of blocking the scheduler. A finished renewal, a timeout, an error, a cancelled renewal, a rejected submission (full executor) or a renewal still stuck from an earlier load all dispatch the get as the synchronous path does; a renewal already queued behind a hung RPC stays parked until its own 1 s timeout. A state tier (Kimi-K3) keeps it off, with a warning: a parked renewal would hold the KV leg while the state leg lands. |
 | `ATOM_STORE_COEVICT_ORPHANS` | 0 | Mooncake Store only: lookups probe without a lease, lease only the hit's chunks, and remove the rank objects past a truncated hit once its hole was seen 35 s (see the lookup bullet). Needs the `batch_probe_key` and `batch_remove` bindings. |
-| `ATOM_STORE_STATE_LEASE_USED` | 0 | Mooncake Store state tier only: lookups probe the state images without a lease, then lease the two rightmost at or below the KV hit and those past it, not every image of the prefix. An unanswered image call keeps the KV hit. Needs the `batch_probe_key` binding. Off by default; the default can be reconsidered once this version is validated in a live run. |
 | `ATOM_STORE_STATE_DROP_SUPERSEDED` | 0 | Mooncake Store state tier only: retire and remove (non-force) the state image a request resumed from once its newer image is fresh in the Store; shared prefixes stay. Off with more than one DP rank on the namespace. Servers of the same model and layout on one Store master share the namespace too, and nothing detects that. |
 | `OFFLOAD_PROFILE` | 0 | Emit `[OFFLOAD-SAVE-PROF]` / `[OFFLOAD-LOAD-PROF]` records with transfer counts, fast-path evidence, and outer store/retrieve wall time. |
 

@@ -1950,9 +1950,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the hit, and remove the rank objects past a hit some rank truncated.
     # Needs the batch_probe_key and batch_remove bindings.
     "ATOM_STORE_COEVICT_ORPHANS": lambda: _flag_env("ATOM_STORE_COEVICT_ORPHANS"),
-    # Mooncake Store with a state tier: a lookup leases only the state images
-    # its load can use, not every image of the prefix.
-    "ATOM_STORE_STATE_LEASE_USED": lambda: _flag_env("ATOM_STORE_STATE_LEASE_USED"),
     # Running-plus-queued save bound. None means unset: the connector then
     # derives max(2, 2 * OFFLOAD_COPY_WORKERS) and the scheduler's state tier
     # uses 2. A kv_connector_extra_config "max_pending_saves" takes precedence.
