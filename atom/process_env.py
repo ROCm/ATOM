@@ -354,7 +354,16 @@ def _is_deepseek_v41_model(
     if not isinstance(model, str) or not model:
         return False
     cfg_path = os.path.join(model, "config.json")
-    if os.path.isfile(cfg_path):
+    if not os.path.isfile(cfg_path):
+        try:
+            from huggingface_hub import try_to_load_from_cache
+
+            cached = try_to_load_from_cache(model, "config.json")
+            if isinstance(cached, str) and os.path.isfile(cached):
+                cfg_path = cached
+        except Exception:
+            cfg_path = ""
+    if cfg_path and os.path.isfile(cfg_path):
         try:
             with open(cfg_path, encoding="utf-8") as fh:
                 data = json.load(fh)
@@ -462,7 +471,6 @@ def dsv41_gfx1250_default_env(
                 "ATOM_SHM_DP_COLLECTIVES": "1" if single_node else "0",
                 "AITER_DEP4_PHASE2": "1",
                 "AITER_MOE_LOC": "1",
-                "AITER_MOE_LOC_PW": "1024",
                 "AITER_MEGA_EVENTLESS_SHARED": "0",
                 "AITER_COMBINE_FAST_SYNC": "1",
                 "AITER_COMBINE_ADAPTIVE_BLOCK": "1",
@@ -477,13 +485,10 @@ def dsv41_gfx1250_default_env(
                 "MORI_GPU_ARCHS": "gfx1250",
                 "FLYDSL_GPU_ARCH": "gfx1250",
                 "AITER_MEGA_S1F": "1",
-                "AITER_S1F_MAX_RECV": "0",
                 "ATOM_ENGRAM_UVA": "1",
                 "ATOM_GC_THRESHOLD": "20000,50,50",
                 "ATOM_DISABLE_MMAP": "true",
                 "AITER_REUSE_IDENTICAL_COMM_GROUPS": "1",
-                "AITER_CUSTOM_AR_MIN_SIZE": "131072",
-                "AITER_CUSTOM_AR_MAX_SIZE": "8388608",
                 "HIP_FORCE_DEV_KERNARG": "1",
                 "HSA_ENABLE_SCRATCH_ASYNC_RECLAIM": "0",
                 "HSA_ENABLE_SDMA": "1",
@@ -500,9 +505,7 @@ def dsv41_gfx1250_default_env(
             and not _env_flag_on(env_view.get("ATOM_ENABLE_RELAXED_MTP"), default=False)
         ):
             candidates["ATOM_SPEC_LOSSLESS_SAMPLING"] = "1"
-        if (dp_load_balance or "least_loaded") == "least_loaded" and not _env_flag_on(
-            env_view.get("ATOM_FRONTEND_PREFIX_HASH"), default=False
-        ):
+        if (dp_load_balance or "").strip() not in ("prefix_spread", "share_cache"):
             candidates["ATOM_DP_SESSION_AFFINITY"] = "1"
 
     elif int(tp_size or 1) == 4 and int(pp_size or 1) == 1:

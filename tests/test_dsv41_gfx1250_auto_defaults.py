@@ -39,7 +39,8 @@ def test_dep4_single_node_defaults_and_prefill_iod_off(tmp_path):
         max_num_seqs=64,
         speculative_method="dspark",
         num_speculative_tokens=5,
-        environ={},
+        dp_load_balance="least_requests",
+        environ={"ATOM_FRONTEND_PREFIX_HASH": "1"},
     )
     assert env_c128["AITER_DEP4_PHASE2"] == "1"
     assert env_c128["ATOM_SHM_DP_COLLECTIVES"] == "1"
@@ -53,6 +54,19 @@ def test_dep4_single_node_defaults_and_prefill_iod_off(tmp_path):
     assert env_c128["ATOM_SPEC_LOSSLESS_SAMPLING"] == "1"
     assert env_c128["ATOM_DP_SESSION_AFFINITY"] == "1"
     assert env_c128["HSA_ENABLE_SCRATCH_ASYNC_RECLAIM"] == "0"
+    for incompatible_lb in ("share_cache", "prefix_spread"):
+        env_lb = dsv41_gfx1250_default_env(
+            model=model_dir,
+            gfx_arch="gfx1250",
+            tp_size=4,
+            enable_expert_parallel=True,
+            enable_dp_attention=True,
+            kv_cache_dtype="fp4",
+            max_num_seqs=64,
+            dp_load_balance=incompatible_lb,
+            environ={},
+        )
+        assert "ATOM_DP_SESSION_AFFINITY" not in env_lb
     for untouched_or_dead in (
         "ATOM_PREFILL_ADMIT",
         "ATOM_PREFILL_ADMIT_VERSION",
@@ -70,6 +84,10 @@ def test_dep4_single_node_defaults_and_prefill_iod_off(tmp_path):
         "AITER_TDM_COMPACT_ROUTE_SPEC",
         "ATOM_ENGRAM_UVA_COPY",
         "ATOM_DSV41_ROPE_HEAD_BLOCK",
+        "AITER_MOE_LOC_PW",
+        "AITER_S1F_MAX_RECV",
+        "AITER_CUSTOM_AR_MIN_SIZE",
+        "AITER_CUSTOM_AR_MAX_SIZE",
     ):
         assert untouched_or_dead not in env_c128
 
