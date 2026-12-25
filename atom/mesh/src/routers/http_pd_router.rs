@@ -633,7 +633,6 @@ impl PDRouter {
         route: &str,
         headers: Option<Vec<(String, String)>>,
     ) -> Response {
-        // At the worker's instance: a DP rank's own URL is `url@rank`, which is no address.
         let mut request_builder = self.client.get(worker.endpoint_url(route));
 
         if let Some(headers) = headers {
@@ -2923,7 +2922,6 @@ impl RouterTrait for PDRouter {
             Err(err) => return placement_err_to_response(err, None),
         };
 
-        // At the workers' instances: a DP rank's own URL is `url@rank`, which is no address.
         let (prefill_result, decode_result) = tokio::join!(
             self.client
                 .get(prefill.endpoint_url("/health_generate"))

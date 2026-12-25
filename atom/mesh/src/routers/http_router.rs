@@ -209,8 +209,6 @@ impl Router {
 
         match self.select_first_worker() {
             Ok(worker) => {
-                // At the worker's instance: a DP rank's own URL is `url@rank`, which is
-                // no address.
                 let mut request_builder = self.client.get(worker.endpoint_url(route));
                 for (name, value) in headers {
                     if header_utils::should_forward_request_header(&name) {
