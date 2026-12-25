@@ -30,6 +30,32 @@ def _patch_work_kv_ranges(work_info, items, kv_indptr, BLOCK: tl.constexpr):
     tl.store(info + 5, tl.load(kv_indptr + row + 1, mask=live) - first, mask=live)
 
 
+# Set on the step's metadata by a DSA indexer launch that already wrote this
+# layer's template item ranges (`decode_template_target`); the layer's decode
+# takes it back (`take_written`) and skips its own patch.
+WRITTEN = "sparse_dcp_work_ranges_written"
+
+
+def decode_template_target(attn_metadata, rows: int):
+    """``(work_info_set, items, groups)`` of the whole-row sparse DCP decode
+    template a ``rows``-row decode step's layer patches
+    (`MLAAttention._sparse_dcp_decode_work_buffers`): ``items`` work items,
+    ``groups`` consecutive ones a query row (one item a row here: ``rows``,
+    1). None where the layer patches none: no template, or one over another
+    row count. For a kernel that writes the same ranges in place of
+    `patch_work_kv_ranges`."""
+    plan = getattr(attn_metadata, "sparse_dcp_decode_plan", None)
+    if plan is None or plan[0] != rows:
+        return None
+    prefix = "sparse_mtp_" if attn_metadata.max_seqlen_q > 1 else ""
+    return getattr(attn_metadata, f"{prefix}work_info_set"), rows, 1
+
+
+def take_written(attn_metadata) -> bool:
+    """Whether the layer's indexer wrote its template ranges; clears it."""
+    return attn_metadata.__dict__.pop(WRITTEN, False)
+
+
 def patch_work_kv_ranges(
     work_info_set: torch.Tensor,
     work_indptr: torch.Tensor,
