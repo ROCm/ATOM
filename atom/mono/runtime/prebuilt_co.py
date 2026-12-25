@@ -81,9 +81,9 @@ _ATTR_CLUSTER = 4  # hipLaunchAttributeClusterDimension
 def _hip():
     """The HIP runtime this process already runs (torch's: its streams and device memory are what a launch names); a
     process without one, or one without cluster launches, is refused."""
-    from atom.model_ops.engram.host_memory import _mapped_libraries
+    from atom.utils.hip_runtime import mapped_libraries
 
-    paths = _mapped_libraries("libamdhip64.so")
+    paths = mapped_libraries("libamdhip64.so")
     if not paths:
         raise MonoUnsupported("prebuilt objects: no HIP runtime in this process")
     vp, u = ctypes.c_void_p, ctypes.c_uint
