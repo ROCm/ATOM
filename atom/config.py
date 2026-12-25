@@ -1482,6 +1482,19 @@ def spec_uses_block_drafter(speculative_config: Any) -> bool:
     return resolve_block_drafter_profile(speculative_config) is not None
 
 
+def is_muse_dflash2_draft(speculative_config: Any) -> bool:
+    """Whether the draft is Muse-Spark-Open's DFlash2 (--method dspark), which
+    shares its architecture name with the native DFlash2 drafter (--method
+    dflash, `spec_uses_dflash2`)."""
+    if (
+        speculative_config is None
+        or getattr(speculative_config, "method", None) == "dflash"
+    ):
+        return False
+    draft = getattr(speculative_config, "draft_model_hf_config", None)
+    return "DFlash2DraftModel" in (getattr(draft, "architectures", None) or ())
+
+
 def spec_uses_dflash2(speculative_config: Any) -> bool:
     """Whether the configured speculative drafter is DFlash2."""
     profile = resolve_block_drafter_profile(speculative_config)
@@ -1844,16 +1857,18 @@ class SpeculativeConfig:
                 self.draft_model_hf_config, "quantization_config", None
             ):
                 self.draft_model_hf_config.quantization_config = root_qc
-        self.hf_config_override(self.draft_model_hf_config, self.model)
+        self.hf_config_override(
+            self.draft_model_hf_config, self.model, method=self.method
+        )
         architectures = tuple(
             getattr(self.draft_model_hf_config, "architectures", ()) or ()
         )
-        is_dflash2 = architectures == (DFLASH2_ARCHITECTURE,)
-        if is_dflash2 and self.method != "dflash":
-            raise ValueError(
-                f"draft architecture {DFLASH2_ARCHITECTURE} requires public method "
-                f"dflash, got method {self.method!r}."
-            )
+        # The architecture name is shared: under --method dspark it is the
+        # Muse-Spark-Open DFlash2 draft (a standalone DSpark draft), under
+        # --method dflash the native DFlash2 drafter.
+        is_dflash2 = self.method == "dflash" and architectures == (
+            DFLASH2_ARCHITECTURE,
+        )
         if self.method == "dflash" and not is_dflash2:
             raise ValueError(
                 "--method dflash requires draft architecture "
@@ -1890,11 +1905,16 @@ class SpeculativeConfig:
 
     @staticmethod
     def hf_config_override(
-        hf_config: PretrainedConfig, model_path: str | None = None
+        hf_config: PretrainedConfig,
+        model_path: str | None = None,
+        *,
+        method: str | None = None,
     ) -> None:
         # Eagle3 architecture mapping (architecture-level, not model_type)
         arch = (getattr(hf_config, "architectures", None) or [""])[0]
-        if arch == DFLASH2_ARCHITECTURE:
+        # Native DFlash2 only under --method dflash; otherwise the same name is
+        # Muse-Spark-Open's DFlash2, normalized as a standalone DSpark draft.
+        if arch == DFLASH2_ARCHITECTURE and method == "dflash":
             _normalize_dflash2_config(hf_config)
             return
         # The Kimi-K3 DSpark GQA draft (a SpecForge DFlash checkpoint).
@@ -4123,8 +4143,7 @@ class Config:
                 and self.kv_transfer_config
                 and not (is_m3 and draft_owns_kv_pool(self) and draft_dtype_moves(self))
                 and not (
-                    "DFlash2DraftModel"
-                    in getattr(spec.draft_model_hf_config, "architectures", ())
+                    is_muse_dflash2_draft(spec)
                     and self.kv_cache_dtype == "fp8"
                     and spec.draft_kv_dtype == "bf16"
                     and draft_owns_kv_pool(self)

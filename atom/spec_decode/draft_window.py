@@ -181,7 +181,8 @@ def windowed_draft(config: Any) -> DraftWindow | None:
     from atom.plugin import is_plugin_mode
 
     spec = config.speculative_config
-    if is_plugin_mode() or spec is None:
+    if is_plugin_mode() or spec is None or getattr(spec, "method", None) == "dflash":
+        # Native DFlash2 shares Muse's architecture name but reads no ring.
         return None
     # The draft's architecture is the gate: every one in the table is DSpark.
     draft = spec.draft_model_hf_config
