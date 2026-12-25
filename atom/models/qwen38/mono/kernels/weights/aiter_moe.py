@@ -146,6 +146,10 @@ def shuffle_scale(s: torch.Tensor, experts: int, gate_up: bool) -> torch.Tensor:
         raise ValueError(
             f"shuffle_scale: K / 32 = {kg} must be a multiple of 8 (pad K to 256)"
         )
+    if rows % experts or rows // experts % 32:
+        raise ValueError(
+            f"shuffle_scale: {rows} rows must be {experts} experts of a multiple of 32 rows each"
+        )
     if gate_up:
         s = _interleaved_rows(s.reshape(experts, rows // experts, kg))
     # (``pack_a16w4_scale`` pads the rows to 256: the layout is row-tile major, so the first ``rows`` are these)

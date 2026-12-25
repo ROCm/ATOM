@@ -689,6 +689,16 @@ def test_expert_layout_checks_of_atoms_own_tensors(part, hidden):
         check(w, w_spec)
 
 
+@pytest.mark.parametrize("rows", [2 * 48, 2 * 32 + 1])
+def test_shuffle_scale_refuses_rows_off_its_32_row_tiles(rows):
+    """``aiter_moe.shuffle_scale`` shuffles each expert's codes in 32-row tiles: a row count not ``experts`` x a
+    multiple of 32 is refused, never packed across experts."""
+    s = torch.zeros(rows, 8, dtype=torch.uint8)
+    for gate_up in (True, False):
+        with pytest.raises(ValueError, match="multiple of 32 rows"):
+            aiter_moe.shuffle_scale(s, 2, gate_up)
+
+
 @pytest.fixture
 def moe_mod():
     """``atom.model_ops.moe`` (its real ``Mxfp4MoEMethod``); on the CPU job, loaded against AITER's stand-ins, as
