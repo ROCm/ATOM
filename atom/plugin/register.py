@@ -792,18 +792,31 @@ def _patch_sglang_dsv4_spec_cuda_graph() -> None:
         original_draft_extend_for_decode = EagleDraftWorker._draft_extend_for_decode
         import inspect
 
-        decode_accepts_plan = (
-            "kv_loc_plan"
-            in inspect.signature(original_draft_extend_for_decode).parameters
+        decode_params = inspect.signature(original_draft_extend_for_decode).parameters
+        decode_accepts_plan = "kv_loc_plan" in decode_params
+        decode_accepts_iteration_ids = "iteration_ids" in decode_params
+        decode_accepts_varkw = any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in decode_params.values()
         )
 
-        def _draft_extend_for_decode(self, batch, batch_result, *, kv_loc_plan=None):
+        def _draft_extend_for_decode(
+            self,
+            batch,
+            batch_result,
+            *,
+            kv_loc_plan=None,
+            iteration_ids=None,
+            **extra_kwargs,
+        ):
             def _call_original():
+                call_kwargs = dict(extra_kwargs) if decode_accepts_varkw else {}
                 if decode_accepts_plan:
-                    return original_draft_extend_for_decode(
-                        self, batch, batch_result, kv_loc_plan=kv_loc_plan
-                    )
-                return original_draft_extend_for_decode(self, batch, batch_result)
+                    call_kwargs["kv_loc_plan"] = kv_loc_plan
+                if decode_accepts_iteration_ids:
+                    call_kwargs["iteration_ids"] = iteration_ids
+                return original_draft_extend_for_decode(
+                    self, batch, batch_result, **call_kwargs
+                )
 
             try:
                 is_glm52 = _is_glm52_nextn_runner(getattr(self, "draft_runner", None))
