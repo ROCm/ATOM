@@ -35,7 +35,9 @@ def test_ep_load_graph_replay(tmp_path, monkeypatch):
         layer.layer_id = None
         layer.top_k = 1
         layer.ep_load_external_top_k = 8
-        dump = ep_load.EPLoadDump(tmp_path, layer, config)
+        dump = ep_load.EPLoadDump(layer, config)
+        # Counters are captured before any profile window opens.
+        assert not dump.active
         # Simulate a shared column, padding and non-contiguous ownership.
         ids.fill_(-1)
         ids[:, 8] = 0
@@ -43,6 +45,8 @@ def test_ep_load_graph_replay(tmp_path, monkeypatch):
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             layer.ep_load(ids)
+        # A profile window: replays outside it write nothing.
+        dump.start(tmp_path / f"rank_{rank}")
         for i, n in enumerate([3, 1, 2, 3]):
             valid.fill_(n)
             batch.total_tokens_num = batch.total_seqs_num_decode = n

@@ -2,10 +2,15 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""Per-forward expert counts for plain EP. Independent of EPLB and torch.profiler."""
+"""Per-forward expert counts for plain EP, recorded inside a torch profile window.
+
+Independent of EPLB. The counters exist when ``--torch-profiler-dir`` is set and
+are only read and written out between ``start_profiler`` and ``stop_profiler``.
+"""
 
 import json
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
@@ -16,6 +21,14 @@ import triton.language as tl
 
 from atom.utils.custom_register import direct_register_custom_op
 from atom.utils.forward_context import pass_scheduled_tokens_gpu
+
+
+class EPLoadUnsupported(ValueError):
+    """The model or configuration cannot be recorded; the dump stays off."""
+
+
+class NoEPLayers(EPLoadUnsupported):
+    """The model has no EP MoE layers (nothing to record)."""
 
 
 @triton.jit
@@ -74,9 +87,13 @@ record_ep_load = direct_register_custom_op(
 
 
 class EPLoadDump:
-    """One writer per EP worker. No collective or per-layer host transfer."""
+    """One writer per EP worker. No collective or per-layer host transfer.
 
-    def __init__(self, directory, model, config):
+    Built once at startup (the counting kernel is part of the captured graphs),
+    then ``start`` / ``close`` bracket one profile window. Outside a window
+    nothing is copied, written or labelled."""
+
+    def __init__(self, model, config):
         from atom.models.utils import extract_layer_index
 
         layers = {}
@@ -92,23 +109,25 @@ class EPLoadDump:
                 or config.eplb_enable
                 or config.fake_eplb
             ):
-                raise ValueError(
-                    "ATOM_EP_LOAD_DUMP_DIR requires plain EP with replicated routes"
+                raise EPLoadUnsupported(
+                    "needs plain EP with replicated routes (no DP attention, "
+                    "pipeline parallelism, PCP merge or EPLB)"
                 )
             index = layer.layer_id
             if index is None:
                 index = extract_layer_index(layer.prefix)
             if index in layers:
-                raise ValueError(f"Duplicate EP layer {index}")
+                raise EPLoadUnsupported(f"duplicate EP layer {index}")
             layers[index] = layer
         if not layers:
-            raise ValueError("ATOM_EP_LOAD_DUMP_DIR requires EP MoE layers")
+            raise NoEPLayers("the model has no EP MoE layers")
 
         first = next(iter(layers.values()))
         width = first.expert_layout.routed_physical_per_rank
         self.counts = torch.zeros(
             (len(layers), width), dtype=torch.int32, device=first.expert_map.device
         )
+        hooks = []
         metadata = []
         for row, (index, layer) in enumerate(sorted(layers.items())):
             mapping = layer.expert_map[: layer.expert_layout.num_routed]
@@ -118,10 +137,18 @@ class EPLoadDump:
                 if slot >= 0
             )
             if [slot for slot, _ in local] != list(range(width)):
-                raise ValueError(f"Unexpected EP expert map at layer {index}")
+                raise EPLoadUnsupported(f"unexpected EP expert map at layer {index}")
             top_k = layer.ep_load_external_top_k or layer.top_k
-            layer.ep_load = partial(
-                record_ep_load, expert_map=mapping, counts=self.counts[row], top_k=top_k
+            hooks.append(
+                (
+                    layer,
+                    partial(
+                        record_ep_load,
+                        expert_map=mapping,
+                        counts=self.counts[row],
+                        top_k=top_k,
+                    ),
+                )
             )
             metadata.append(
                 {
@@ -130,20 +157,19 @@ class EPLoadDump:
                     "expert_ids": [expert for _, expert in local],
                 }
             )
+        # Hook only once every layer passed, so a refusal leaves the model as it was.
+        for layer, hook in hooks:
+            layer.ep_load = hook
 
-        path = Path(directory)
-        path.mkdir(parents=True, exist_ok=True)
-        self.file = (path / f"rank_{first.ep_rank}-{os.getpid()}.jsonl").open(
-            "x", buffering=1
-        )
-        self.file.write(
-            json.dumps(
-                {"rank": first.ep_rank, "ep_size": first.ep_size, "layers": metadata}
-            )
-            + "\n"
-        )
+        self.header = {
+            "rank": first.ep_rank,
+            "ep_size": first.ep_size,
+            "layers": metadata,
+        }
+        self.active = False
         self.forward_id = 0
-        self.writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ep-load")
+        self.file = None
+        self.writer = None
         self.slots = [
             (
                 torch.empty_like(self.counts, device="cpu", pin_memory=True),
@@ -152,6 +178,21 @@ class EPLoadDump:
             )
             for _ in range(2)
         ]
+
+    def start(self, directory):
+        """Open this window's file in ``directory`` and begin recording."""
+        if self.active:
+            return
+        path = Path(directory)
+        path.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        self.file = (path / f"ep_load_{stamp}_{time.time_ns()}.jsonl").open(
+            "x", buffering=1
+        )
+        self.file.write(json.dumps(self.header) + "\n")
+        self.forward_id = 0
+        self.writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ep-load")
+        self.active = True
 
     def _write(self, finished, host, record):
         finished.synchronize()
@@ -181,8 +222,13 @@ class EPLoadDump:
         self.forward_id += 1
 
     def close(self):
+        """End the window (also called at runner exit). Safe to repeat."""
+        if not self.active:
+            return
+        self.active = False
         self.writer.shutdown()
         self.file.close()
-        for _, _, pending in self.slots:
-            if pending is not None:
-                pending.result()
+        pending = [p for _, _, p in self.slots if p is not None]
+        self.slots = [(host, finished, None) for host, finished, _ in self.slots]
+        for p in pending:
+            p.result()

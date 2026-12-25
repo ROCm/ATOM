@@ -319,54 +319,61 @@ combine knob as a quality/throughput tradeoff.
 
 ## EP expert load dump
 
-Set `ATOM_EP_LOAD_DUMP_DIR` to a fresh directory before starting the server.
-The default is empty (off). Use this to check routing skew on plain expert
-parallelism with replicated router inputs and fixed expert ownership.
-Collection works independently of the torch profiler and leaves routing and
-expert placement unchanged.
+Starts with the torch profiler, with no environment variable. Launch the
+server with `--torch-profiler-dir DIR`, expert parallelism and your usual TP
+settings, then use `/start_profile` and `/stop_profile` as usual. Each EP
+worker records per-forward expert counts inside that window, next to its trace.
+Use this to check routing skew on plain expert parallelism with replicated
+router inputs and fixed expert ownership. It uses no EPLB machinery and needs
+no EPLB configuration; it leaves routing and expert placement unchanged.
 
 ```bash
-export ATOM_EP_LOAD_DUMP_DIR="$(mktemp -d)"
-# Launch the server with --enable-expert-parallel and your usual TP settings.
-# After the workload, run either command from the ATOM checkout.
-python tools/analyze_ep_load.py "$ATOM_EP_LOAD_DUMP_DIR" > load.csv
-python tools/analyze_ep_load.py "$ATOM_EP_LOAD_DUMP_DIR" --trace-dir "$TRACE_DIR" > timed.csv
+# Launch with --torch-profiler-dir "$TRACE_DIR" and expert parallelism.
+# Run /start_profile, the workload, then /stop_profile. After that, from the
+# ATOM checkout:
+python tools/analyze_ep_load.py "$TRACE_DIR" > load.csv
+python tools/analyze_ep_load.py "$TRACE_DIR" --timing > timed.csv
 ```
 
-Each EP worker writes `rank_<rank>-<pid>.jsonl`. The first line lists the EP
-rank, group size and ordered layers. Each layer lists its checkpoint
-`layer_id`, routed `top_k` and global `expert_ids` in local slot order. Each
-subsequent line is one target forward, starting at `forward_id=0`. The
-`prefill` and `decode` fields count requests. `tokens` counts scheduled rows,
-including speculative verification rows. `counts[i][j]` counts assignments to
-expert `layers[i].expert_ids[j]`. Dummy forwards, graph padding, shared columns
-and draft passes are excluded.
+Each EP worker writes `$TRACE_DIR/rank_<rank>/ep_load_<time>.jsonl` for the
+window. The first line lists the EP rank, group size and ordered layers. Each
+layer lists its checkpoint `layer_id`, routed `top_k` and global `expert_ids`
+in local slot order. Each subsequent line is one target forward in the window,
+starting at `forward_id=0`. The `prefill` and `decode` fields count requests.
+`tokens` counts scheduled rows, including speculative verification rows.
+`counts[i][j]` counts assignments to expert `layers[i].expert_ids[j]`. Dummy
+forwards, graph padding, shared columns and draft passes are excluded. Use one
+profile window per directory: a second window in the same `rank_<rank>/` makes
+the analyzer refuse the directory.
 
 The CSV gives each rank's routed rows, active experts, busiest expert and
 peak expert load. `max_over_mean` divides the busiest rank's load by the
 rank mean for this forward and layer. A value of 1 means equal load. The
 analyzer checks the route total against `tokens * top_k` for each layer.
 
-For timing, point `--trace-dir` at the same run's torch profiler directory
-with one Chrome trace (`.json` or `.json.gz`) per available `rank_N/`.
-`ATOM::forward` carries the matching `ep_load_id`. The analyzer follows
-launch correlations, including graph launches, and uses the counter kernels
-in layer order as boundaries. `kernel_us` sums matching GPU durations in
-each interval. The default regex targets MoE GEMMs. Use `--kernel REGEX`
-to select a particular kernel family. Untraced rows have empty timing
-fields. A missing layer marker fails the join.
+With `--timing` the analyzer also reads the single Chrome trace (`.json` or
+`.json.gz`) in each `rank_N/`. `ATOM::forward` carries the matching
+`ep_load_id`. The analyzer follows launch correlations, including graph
+launches, and uses the counter kernels in layer order as boundaries.
+`kernel_us` sums matching GPU durations in each interval. The default regex
+targets MoE GEMMs. Use `--kernel REGEX` to select a particular kernel family.
+A missing layer marker fails the join.
 
 This diagnostic targets the standard model runner and FusedMoE with
 one ordered visit per layer, including Muse Spark's preselected routes.
 DP dispatch, pipeline parallelism, PCP merge and dynamic EPLB are outside
-its scope. The runner rejects RapidServe, prefill or decode TBO, installed
-mono-decode wrappers (including whole-layer decode), and StepOverride
-(including gfx1250 whole-step decode) when the dump is enabled.
-Enabling it adds one counting kernel per routed layer, one
-asynchronous copy per target forward and a bounded background file writer.
-A slow disk can stall the runner when both buffers are busy. Use an
-uninstrumented run for baseline performance.
+its scope. When `--torch-profiler-dir` is set and the runner uses RapidServe,
+prefill or decode TBO, an installed mono-decode wrapper (including whole-layer
+decode) or StepOverride (including gfx1250 whole-step decode), or the model has
+EP layers in a configuration above that scope, the server starts as usual with
+the dump off and logs why.
 
+With `--torch-profiler-dir` set, the counting kernel is part of each captured
+graph and runs on every forward, in or out of a profile window; outside a
+window nothing is copied, written or labelled. Inside a window it adds one
+asynchronous copy per target forward and a bounded background file writer. A
+slow disk can stall the runner when both buffers are busy. Use a run without
+`--torch-profiler-dir` for baseline performance.
 ## EPLB
 
 Applies with `--enable-eplb`; the schedule itself is set by `--eplb-config`

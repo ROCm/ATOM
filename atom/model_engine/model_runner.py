@@ -957,7 +957,7 @@ def _profile_runner_stage(method):
                 f" decode={batch.total_seqs_num_decode}"
             )
             dump = getattr(self, "ep_load_dump", None)
-            if dump is not None and not batch.is_dummy_run:
+            if dump is not None and dump.active and not batch.is_dummy_run:
                 stage_label += f" ep_load_id={dump.forward_id}"
         with record_function(stage_label):
             return method(self, *args, **kwargs)
@@ -1014,15 +1014,16 @@ class ModelRunner:
     def __init__(self, rank: int, config: Config):
         # This process was spawned: it loads the extensions (ATOM_EXTENSIONS) itself.
         extensions.load_extensions()
-        ep_load_dump_dir = envs.ATOM_EP_LOAD_DUMP_DIR
-        if ep_load_dump_dir:
+        # EP expert-load dump: built at startup under --torch-profiler-dir and
+        # recorded only inside a profile window. A runner it cannot serve skips
+        # it (`ep_load_skip`) rather than failing a profiled server.
+        ep_load_wanted = config.torch_profiler_dir is not None
+        ep_load_skip = None
+        if ep_load_wanted:
             if getattr(self.forward, "__func__", None) is not ModelRunner.forward:
-                raise ValueError(
-                    "ATOM_EP_LOAD_DUMP_DIR requires the standard ModelRunner.forward "
-                    "and does not support RapidServe"
-                )
-            if config.enable_tbo or config.enable_tbo_decode:
-                raise ValueError("ATOM_EP_LOAD_DUMP_DIR does not support TBO")
+                ep_load_skip = "RapidServe replaces ModelRunner.forward"
+            elif config.enable_tbo or config.enable_tbo_decode:
+                ep_load_skip = "TBO is not supported"
         self.config = config
         self.structured_output = None
         self.structured_compile_executor = None
@@ -1227,10 +1228,10 @@ class ModelRunner:
                 drafter,
                 metadata_builder=self.attn_metadata_builder,
             )
-            if ep_load_dump_dir and decode_model is not self.model:
-                raise ValueError(
-                    "ATOM_EP_LOAD_DUMP_DIR does not support installed mono-decode "
-                    "wrappers, including whole-layer and gfx1250 decode"
+            if ep_load_wanted and decode_model is not self.model:
+                ep_load_skip = (
+                    "installed mono-decode wrappers (including whole-layer and "
+                    "gfx1250 decode) are not supported"
                 )
             self.model = decode_model
         self._bind_verify_head()
@@ -1242,8 +1243,8 @@ class ModelRunner:
             if isinstance(self.model, StepOverrideModel)
             else None
         )
-        if ep_load_dump_dir and self._step_override is not None:
-            raise ValueError("ATOM_EP_LOAD_DUMP_DIR does not support StepOverride")
+        if ep_load_wanted and self._step_override is not None:
+            ep_load_skip = "StepOverride is not supported"
         self._served = None
         self._bind_draft_state()
         # what it checks just before ids are handed out (``postprocess``): a step it served that went wrong raises
@@ -1259,10 +1260,17 @@ class ModelRunner:
             self.attn_metadata_builder.build_mixed_prefill_banks()
         self.forward_done_event = torch.cuda.Event()
         self.ep_load_dump = None
-        if ep_load_dump_dir:
-            from atom.model_ops.ep_load import EPLoadDump
+        if ep_load_wanted and ep_load_skip is None:
+            from atom.model_ops.ep_load import EPLoadDump, EPLoadUnsupported, NoEPLayers
 
-            self.ep_load_dump = EPLoadDump(ep_load_dump_dir, self.model, config)
+            try:
+                self.ep_load_dump = EPLoadDump(self.model, config)
+            except NoEPLayers as e:
+                logger.info("EP expert-load dump off: %s", e)
+            except EPLoadUnsupported as e:
+                ep_load_skip = str(e)
+        if ep_load_skip is not None:
+            logger.warning("EP expert-load dump off: %s", ep_load_skip)
         initialize_eplb_runtime(self)
         # Weights as loaded and processed, before warmup or cudagraph capture
         # run any kernel: the reference every later point is compared with.
@@ -1686,6 +1694,10 @@ class ModelRunner:
                 on_trace_ready=_on_trace_ready,
             )
             self.profiler.__enter__()
+            # Same window as the trace; a graph-capture profile runs no forward.
+            dump = getattr(self, "ep_load_dump", None)
+            if dump is not None and not worker_name.startswith("capture_graph"):
+                dump.start(self.profiler_dir)
             logger.info(
                 "Rank %d: profiler started "
                 "(record_shapes=%s, with_stack=%s, profile_memory=%s, dir=%s)",
@@ -1707,6 +1719,15 @@ class ModelRunner:
             return {"trace_dir": self.profiler_dir, "elapsed": 0.0}
         t0 = time.monotonic()
         logger.info("Rank %d: stopping profiler...", self.rank)
+        dump = getattr(self, "ep_load_dump", None)
+        if dump is not None:
+            try:
+                dump.close()
+            except Exception:
+                logger.exception(
+                    "Rank %d: failed to close EP load dump; output may be incomplete",
+                    self.rank,
+                )
         try:
             self.profiler.__exit__(None, None, None)
         except Exception:
@@ -4612,13 +4633,13 @@ class ModelRunner:
             self, batch, get_forward_context().spec_decode_metadata
         )
         dump = getattr(self, "ep_load_dump", None)
-        if dump is not None:
+        if dump is not None and dump.active:
             dump.counts.zero_()
         hidden_states = self.run_model(input_ids, batch)
         # The status this step deferred (`prepare_model`), after the launch.
         if self.spec_status_deferred:
             self.tokenID_processor.take_deferred_spec_status()
-        if dump is not None and not batch.is_dummy_run:
+        if dump is not None and dump.active and not batch.is_dummy_run:
             dump.submit(batch)
         self._settle_target_pcp_split()
         # The drafter reads the relayed aux from here on (draft K/V, propose).

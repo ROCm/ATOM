@@ -3,7 +3,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""Stream ATOM_EP_LOAD_DUMP_DIR into per-forward, per-layer, per-rank CSV."""
+"""Stream the EP expert-load dumps in a torch profiler directory into a per-forward,
+per-layer, per-rank CSV."""
 
 import argparse
 import bisect
@@ -82,16 +83,18 @@ def trace_times(path, kernel, num_layers):
     return {fid: (batches[fid], times[fid]) for fid in batches}
 
 
-def analyze(directory, trace_dir=None, kernel=MOE_GEMM):
+def analyze(directory, timing=False, kernel=MOE_GEMM):
     with ExitStack() as stack:
         workers = {}
-        for path in sorted(directory.glob("rank_*.jsonl")):
+        for path in sorted(directory.glob("rank_*/ep_load_*.jsonl")):
             stream = stack.enter_context(path.open())
             meta = json.loads(next(stream))
             rank = meta["rank"]
+            if path.parent.name != f"rank_{rank}":
+                raise ValueError(f"{path}: dump is for EP rank {rank}")
             if rank in workers:
                 raise ValueError(
-                    f"Multiple dumps for rank {rank}. Use one run per directory."
+                    f"Multiple dumps for rank {rank}. Use one profile window per directory."
                 )
             workers[rank] = meta, stream
         if not workers or set(workers) != set(
@@ -107,15 +110,19 @@ def analyze(directory, trace_dir=None, kernel=MOE_GEMM):
                 raise ValueError("Inconsistent rank metadata")
 
         traces = {}
-        if trace_dir:
+        if timing:
             for rank in sorted(workers):
-                paths = list((trace_dir / f"rank_{rank}").glob("*.json*"))
+                paths = [
+                    p
+                    for p in (directory / f"rank_{rank}").glob("*")
+                    if p.suffix == ".json" or p.name.endswith(".json.gz")
+                ]
                 if len(paths) > 1:
                     raise ValueError(f"Select one trace for rank {rank}")
                 if paths:
                     traces[rank] = trace_times(paths[0], kernel, len(layers))
             if not traces:
-                raise ValueError(f"No rank_*/ trace files in {trace_dir}")
+                raise ValueError(f"No rank_*/ trace files in {directory}")
 
         streams = [map(json.loads, workers[r][1]) for r in range(size)]
         for fid, records in enumerate(zip(*streams, strict=True)):
@@ -180,11 +187,15 @@ def analyze(directory, trace_dir=None, kernel=MOE_GEMM):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("directory", type=Path)
     parser.add_argument(
-        "--trace-dir",
+        "directory",
         type=Path,
-        help="Torch profiler root containing rank_N directories",
+        help="The --torch-profiler-dir the server ran with (holds rank_N/)",
+    )
+    parser.add_argument(
+        "--timing",
+        action="store_true",
+        help="Also join each rank_N/ Chrome trace to sum kernel durations",
     )
     parser.add_argument(
         "--kernel",
@@ -194,7 +205,7 @@ def main():
     )
     args = parser.parse_args()
     writer = None
-    for row in analyze(args.directory, args.trace_dir, args.kernel):
+    for row in analyze(args.directory, args.timing, args.kernel):
         if writer is None:
             writer = csv.DictWriter(sys.stdout, fieldnames=list(row))
             writer.writeheader()

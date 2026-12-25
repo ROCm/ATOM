@@ -23,7 +23,8 @@ def _dump(directory):
                 }
             ],
         }
-        with (directory / f"rank_{rank}-1.jsonl").open("w") as f:
+        (directory / f"rank_{rank}").mkdir()
+        with (directory / f"rank_{rank}" / "ep_load_1.jsonl").open("w") as f:
             print(json.dumps(meta), file=f)
             for fid in range(2):
                 active = (0, 1, 3, 4)[rank]
@@ -74,25 +75,24 @@ def test_load_and_partial_trace(tmp_path):
                 "args": {"correlation": 42},
             }
         )
-    (tmp_path / "rank_0").mkdir()
     path = tmp_path / "rank_0" / "trace.json"
     path.write_text(json.dumps({"traceEvents": events}))
-    joined = list(analyze(tmp_path, tmp_path, re.compile("moe_gemm")))
+    joined = list(analyze(tmp_path, True, re.compile("moe_gemm")))
     assert joined[4]["kernel_us"] == 4
     assert joined[4]["kernel_count"] == 2
     assert all(r["kernel_us"] is None for i, r in enumerate(joined) if i != 4)
     path.write_text(path.read_text().replace("tokens=1", "tokens=2"))
     with pytest.raises(ValueError, match="Trace batch mismatch"):
-        list(analyze(tmp_path, tmp_path))
+        list(analyze(tmp_path, True))
     events.pop(2)
     path.write_text(json.dumps({"traceEvents": events}))
     with pytest.raises(ValueError, match="incomplete layer markers"):
-        list(analyze(tmp_path, tmp_path, re.compile("moe_gemm")))
+        list(analyze(tmp_path, True, re.compile("moe_gemm")))
 
 
 def test_reject_inconsistent_dumps(tmp_path):
     _dump(tmp_path)
-    path = tmp_path / "rank_3-1.jsonl"
+    path = tmp_path / "rank_3" / "ep_load_1.jsonl"
     lines = path.read_text().splitlines()
     bad = json.loads(lines[1])
     bad["counts"][0][0] += 1
