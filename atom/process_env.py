@@ -146,6 +146,34 @@ def pageable_copy_env() -> dict[str, str]:
     }
 
 
+# What rocprofiler-register exports as HIP initializes in a process
+# (``clear_inherited_rocprofiler_env``).
+_ROCPROFILER_INHERITED_ENVS = (
+    "ROCPROFILER_REGISTER_LIBRARY",
+    "HSA_TOOLS_ROCPROFILER_V1_TOOLS",
+)
+
+
+def clear_inherited_rocprofiler_env() -> None:
+    """Called right before a spawn: drop what rocprofiler-register exported as
+    HIP initialized in this process, so the child does not inherit it.
+
+    With rocprofiler-sdk (ROCm 10.3), opening the GPU sets
+    ``ROCPROFILER_REGISTER_LIBRARY`` and ``HSA_TOOLS_ROCPROFILER_V1_TOOLS`` with
+    C ``setenv``. A child spawned with them loads the SDK while torch is still
+    being imported, and ``torch.profiler`` there records no HIP event: the
+    model runners' traces hold CPU ops only (no kernel, cuda_runtime or ac2g).
+    Python read the environment at start, so the values are not in
+    ``os.environ`` and popping them alone does nothing; ``os.unsetenv`` removes
+    them from the environment a spawn starts the child with. The parent's own
+    profiler is unaffected: its SDK is already loaded. AITER clears the same
+    two for its tuner's workers (``aiter.utility.mp_tuner``); ROCm's own fix is
+    ROCm/rocm-systems#17494."""
+    for name in _ROCPROFILER_INHERITED_ENVS:
+        os.environ.pop(name, None)
+        os.unsetenv(name)
+
+
 def gpu_worker_env(*, dwdp: bool = False) -> dict[str, str]:
     """What a GPU worker (a model runner, a diffusion rank) starts with, for
     ``scoped_env`` around its spawn: values its interpreter reads as it

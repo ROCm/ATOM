@@ -33,7 +33,11 @@ from atom.diffusion.engine.protocol import (
     OutputType,
     RequestType,
 )
-from atom.process_env import gpu_worker_env, scoped_env
+from atom.process_env import (
+    clear_inherited_rocprofiler_env,
+    gpu_worker_env,
+    scoped_env,
+)
 from atom.utils import get_open_port, get_open_zmq_ipc_path, make_zmq_socket
 
 logger = logging.getLogger(__name__)
@@ -100,6 +104,7 @@ class DiffusionCoreManager:
         log_level = self.config.log_level
         if log_level is not None:
             worker_env["ATOM_LOG_LEVEL"] = log_level
+        clear_inherited_rocprofiler_env()
         with scoped_env(**worker_env):
             for rank in range(self.config.num_gpus):
                 process = context.Process(

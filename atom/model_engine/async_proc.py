@@ -47,6 +47,7 @@ from atom.model_engine.collective_rpc import (
     is_plain_rpc_value,
 )
 from atom.process_env import (
+    clear_inherited_rocprofiler_env,
     gpu_worker_env,
     scoped_env,
     setup_model_runner_process,
@@ -547,6 +548,7 @@ class AsyncIOProcManager:
             side_kv_addrs = [get_open_zmq_ipc_path() for _ in side_kv_addrs]
 
         worker_env = gpu_worker_env(dwdp=args[0].enable_dwdp)
+        clear_inherited_rocprofiler_env()
         for i in range(self.local_proc_num):
             label = f"ModelRunner{i}/{proc_num}"
             process = ctx.Process(

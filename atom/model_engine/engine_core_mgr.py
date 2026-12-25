@@ -82,6 +82,7 @@ from atom.model_engine.prefix_hash import hash_block_size_for, take_shipped_chai
 from atom.model_engine.request import RequestOutput, server_abort
 from atom.model_engine.sequence import Sequence
 from atom.observability import tracing
+from atom.process_env import clear_inherited_rocprofiler_env
 from atom.structured_output import is_structured
 from atom.utils import (
     envs,
@@ -2990,6 +2991,7 @@ def launch_engine_core(
         f"{(local_dp_rank + 1) * config.tp_world_size - 1}"
     )
 
+    clear_inherited_rocprofiler_env()
     process = multiprocessing.Process(
         target=EngineCore.run_engine,
         name=f"EngineCore-DP{dp_rank}",
@@ -3109,6 +3111,7 @@ class DisaggCoreManager(CoreManager):
 
         from atom.model_engine.engine_core import DecodeEngineCore, PrefillEngineCore
 
+        clear_inherited_rocprofiler_env()
         prefill_proc = multiprocessing.Process(
             target=PrefillEngineCore.run_engine,
             name="PrefillEngineCore",
