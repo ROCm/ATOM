@@ -2295,6 +2295,8 @@ def _non_mla_draft(monkeypatch, module, cls_name, *, dcp, max_model_len, block_s
         # M3.1's constructor reads `atom_config.dspark` unconditionally
         # (`MiniMaxM3DSpark.emits_confidence`); the K3 GQA draft ignores it.
         dspark=types.SimpleNamespace(confidence_schedule=False),
+        # And the DP size, which its sharded Markov block holds rows for.
+        parallel_config=types.SimpleNamespace(data_parallel_size=1),
     )
     return getattr(mod, cls_name)(atom_config), hf
 
