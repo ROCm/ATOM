@@ -115,6 +115,7 @@ python -m atom.entrypoints.openai_server \
 Tips:
 - `MORI_SHMEM_MODE=ISOLATION` is required when using `--enable-expert-parallel`.
 - `TORCH_NCCL_BLOCKING_WAIT=1` is recommended for the non-EP path (all_gather/reduce_scatter).
+- DeepSeek-V4 TBO with DP attention on gfx950 sets `NCCL_MAX_NCHANNELS=64` unless you set it: RCCL 2.32 (ROCm 10.3) holds a whole CU per channel, which starves the other ubatch's compute ([rocm-systems#19167](https://github.com/ROCm/rocm-systems/issues/19167)). `ATOM_TBO_NCCL_MAX_NCHANNELS=0` keeps RCCL's count.
 - `--torch-profiler-dir ./log` can be added to collect traces for performance analysis, with `ROCPROFILER_REGISTER_ENABLED=1`: the image sets 0, and at 0 the trace has no GPU kernels.
 
 ## Performance baseline

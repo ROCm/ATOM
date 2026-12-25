@@ -229,6 +229,7 @@ def setup_model_runner_process(
     gluon_fused_ar: bool,
     mono_poll_sleep_units: int | None,
     fly_ar_pull: bool = False,
+    nccl_max_nchannels: int | None = None,
 ) -> None:
     """A model runner worker (``AsyncIOProc``), before it builds its runner:
     torch.distributed's rendezvous, AITER's all-reduce options, which its
@@ -236,7 +237,8 @@ def setup_model_runner_process(
     fused all-reduce; the FlyDSL pull all-reduce unless ``AITER_FLY_AR_PULL`` is
     set), and the Mono mailbox retry spacing, which
     ``atom.mono.polling`` reads once, when the runner's model code imports it
-    (``Config.mono_poll_sleep_units``; None: as inherited)."""
+    (``Config.mono_poll_sleep_units``; None: as inherited), and
+    ``NCCL_MAX_NCHANNELS`` unless set (``tbo_nccl_max_nchannels``)."""
     os.environ["MASTER_ADDR"] = master_addr
     os.environ["MASTER_PORT"] = master_port
     if quick_reduce_int4:
@@ -248,6 +250,9 @@ def setup_model_runner_process(
         os.environ["AITER_FLY_AR_PULL"] = "1"
     if mono_poll_sleep_units is not None:
         os.environ[polling_env.ENV] = str(mono_poll_sleep_units)
+    if nccl_max_nchannels is not None and "NCCL_MAX_NCHANNELS" not in os.environ:
+        logger.info("TBO: NCCL_MAX_NCHANNELS=%d", nccl_max_nchannels)
+        os.environ["NCCL_MAX_NCHANNELS"] = str(nccl_max_nchannels)
 
 
 def setup_weight_cache_rank_process(*, master_addr: str, master_port: str) -> None:

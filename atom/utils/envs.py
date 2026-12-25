@@ -1923,6 +1923,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     #             cross-rank enqueue order consistent (hang-free).
     #   "inline": run the AR on the current stream, no overlap. Plan-A baseline.
     "ATOM_TBO_TP_AR_MODE": lambda: os.getenv("ATOM_TBO_TP_AR_MODE", "overlap"),
+    # NCCL_MAX_NCHANNELS for DeepSeek-V4 DPA TBO on gfx950 unless the user sets
+    # it; "0" keeps RCCL's count. See atom.config.tbo_nccl_max_nchannels.
+    "ATOM_TBO_NCCL_MAX_NCHANNELS": lambda: _int_env("ATOM_TBO_NCCL_MAX_NCHANNELS", 64),
     # --- NUMA binding ---
     # Master switch: pin each GPU worker to its GPU-local NUMA node's CPU cores
     # and preferred memory (the node sysfs gives the GPU's PCI address). Default
