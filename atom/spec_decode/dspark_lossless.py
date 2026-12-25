@@ -108,12 +108,6 @@ def lossless_unsupported_reason(drafter) -> str | None:
             f"has kernels for {', '.join(IMPLEMENTED_ARCHS)} only; this GPU is "
             f"{arch}."
         )
-    archs = drafter.model.lossless_archs
-    if archs is not None and arch not in archs:
-        return (
-            f"has run {type(drafter.model).__name__} on {', '.join(archs)} only; "
-            f"this GPU is {arch}."
-        )
     head = drafter.model.markov_head
     weights = [head.markov_w1.weight, head.markov_w2.weight]
     if weights[0].is_meta:

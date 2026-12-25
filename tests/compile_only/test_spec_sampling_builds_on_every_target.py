@@ -76,6 +76,7 @@ from atom.model_ops.spec_sampling.sparse_q_store import num_q_candidates_for
 from atom.model_ops.spec_sampling.targets import (
     IMPLEMENTED_ARCHS,
     RACE_ARCHS,
+    RACE_REF_SHARD,
 )
 from atom.model_ops.spec_sampling.verify import (
     chain_speculative_sampling_from_renorm,
@@ -184,10 +185,17 @@ def _race_builds():
     if target.arch() not in RACE_ARCHS:
         return
     tp_size = max(ACROSS_TP_SIZES)
-    # only DeepSeek-V4.1's shards are narrow enough to race
-    vocab_size, v41_slots_per_req = VERIFIES[0]
-    vocab_shard_size = vocab_size // tp_size
-    for slots_per_req in (4, v41_slots_per_req, 9, 33, 64):
+    raced = [
+        (vocab_size // tp_size, slots_per_req)
+        for vocab_size, slots_per_req in VERIFIES
+        if vocab_size // tp_size <= RACE_REF_SHARD
+    ]
+    for vocab_shard_size, own_slots_per_req in raced:
+        yield from _race_shard_builds(tp_size, vocab_shard_size, own_slots_per_req)
+
+
+def _race_shard_builds(tp_size, vocab_shard_size, own_slots_per_req):
+    for slots_per_req in (4, own_slots_per_req, 9, 33, 64):
         for ctas_per_slot in cta_counts(MAX_CTAS, slots_per_req):
             for block_verification in (False, True):
                 for forced_acceptance in (False, True):

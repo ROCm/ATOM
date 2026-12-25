@@ -632,10 +632,9 @@ class MiniMaxM3DSpark(DSparkDraftModel):
 
     # `head_and_sample` samples the block through the bound `draft_sampling`, so
     # `DSparkProposer` may arm lossless sampling here; its drafts are verified
-    # as one block. It has run on MI355X only; elsewhere the greedy pair stays.
+    # as one block.
     supports_lossless_draft = True
     lossless_block_verify = True
-    lossless_archs = ("gfx950",)
 
     weights_mapping: ClassVar[dict[str, str]] = {
         "language_model.model.dspark.": "",
@@ -1103,11 +1102,6 @@ class MiniMaxM3DSpark(DSparkDraftModel):
             is None
         )
 
-    def _block_shard_logits(self, hidden, bs, num_draft) -> torch.Tensor:
-        """The block's base logits ``[bs, num_draft, V / tp]`` on this rank's
-        vocab shard."""
-        return tgemm.mm(hidden, self.lm_head.weight).view(bs, num_draft, -1)
-
     def lossless_sample_shard(self) -> VocabShard | None:
         """This rank's slice of the LM head where the greedy block keeps the
         head sharded (`_sharded_markov_sample`), which the lossless block then
@@ -1126,7 +1120,7 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         if shard is None:
             base_logits = self.lm_head(hidden).view(bs, num_draft, -1)
         else:
-            base_logits = self._block_shard_logits(hidden, bs, num_draft)
+            base_logits = tgemm.mm(hidden, self.lm_head.weight).view(bs, num_draft, -1)
         markov = self.markov_head
         out_ids = markov.sample_block(
             base_logits, anchor_ids, self.draft_sampling, shard
@@ -1146,7 +1140,7 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         (`dspark_markov_block_argmax_tp`); the same ids as the whole-vocab op."""
         bs = anchor_ids.shape[0]
         head, markov = self.lm_head, self.markov_head
-        base_logits = self._block_shard_logits(hidden, bs, num_draft)
+        base_logits = tgemm.mm(hidden, head.weight).view(bs, num_draft, -1)
         # Sized with the block buffers ahead of graph capture; a forward that
         # runs before them (the profile pass) sizes it on first use.
         if self._mk_packed is None:
