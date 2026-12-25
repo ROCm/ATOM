@@ -111,10 +111,15 @@ def _l3_domain(cpus: set[int], index: int) -> set[int]:
     return domains[sorted(domains)[index % len(domains)]]
 
 
+def _explicit_nodes() -> list[str]:
+    """The ``ATOM_NUMA_NODE`` list, one node a local GPU index; empty unset."""
+    return [x for x in envs.ATOM_NUMA_NODE.split(",") if x.strip() != ""]
+
+
 def _resolve_node(gpu_id: int) -> int | None:
     """Explicit ``ATOM_NUMA_NODE`` wins; else the node of the GPU's PCI
     address (``pci_numa_node``). None where the platform reports no node."""
-    explicit = [x for x in envs.ATOM_NUMA_NODE.split(",") if x.strip() != ""]
+    explicit = _explicit_nodes()
     if explicit:
         idx = gpu_id if gpu_id < len(explicit) else len(explicit) - 1
         return int(explicit[idx])
@@ -187,7 +192,11 @@ def numa_bind_to_node(gpu_id: int, label: str = "") -> None:
             raise RuntimeError(
                 f"NUMA node {node} has no CPUs allowed by the current affinity"
             )
-        if envs.ATOM_NUMA_BIND_L3:
+        if envs.ATOM_NUMA_BIND_L3 and _explicit_nodes():
+            # a GPU's place is counted on the node sysfs gives it, which an
+            # explicit ATOM_NUMA_NODE overrides: keep the whole node
+            logger.info(f"NUMA bind{tag}: ATOM_NUMA_NODE is set, so no L3 domain")
+        elif envs.ATOM_NUMA_BIND_L3:
             cpus = _l3_domain(cpus, _place_on_node(gpu_pci_bdf(gpu_id)))
         bound, failed = _bind_threads(cpus)
         why = ", ".join(f"thread {tid}: {e}" for tid, e in sorted(failed.items()))
