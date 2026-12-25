@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from atom.model_engine.block_table_codec import (
+    KEEP_BATCHES,
     BlockTableDelta,
     BlockTableDeltaDecoder,
     BlockTableDeltaEncoder,
@@ -184,15 +185,61 @@ class TestDisturbedTables:
         assert list(wire.base_lengths) == [0]
         assert [list(r) for r in decoded.block_tables] == [[8, 9]]
 
-    def test_a_request_absent_for_a_step_is_resent_whole(self):
+    def test_a_request_absent_for_a_step_still_travels_as_appends(self):
         encoder, decoder = BlockTableDeltaEncoder(), BlockTableDeltaDecoder()
         rows = {7: new_block_table([1, 2]), 8: new_block_table([3, 4])}
         round_trip(encoder, decoder, [7, 8], list(rows.values()))
         round_trip(encoder, decoder, [8], [rows[8]])  # 7 preempted
+        rows[7].append(5)
+
+        wire, decoded = round_trip(encoder, decoder, [7, 8], list(rows.values()))
+        assert list(wire.base_lengths) == [2, 2]
+        assert [list(r) for r in decoded.block_tables] == [[1, 2, 5], [3, 4]]
+
+    def test_a_request_absent_longer_than_the_window_is_resent_whole(self):
+        encoder, decoder = BlockTableDeltaEncoder(), BlockTableDeltaDecoder()
+        rows = {7: new_block_table([1, 2]), 8: new_block_table([3, 4])}
+        round_trip(encoder, decoder, [7, 8], list(rows.values()))
+        for _ in range(KEEP_BATCHES):
+            round_trip(encoder, decoder, [8], [rows[8]])
 
         wire, decoded = round_trip(encoder, decoder, [7, 8], list(rows.values()))
         assert list(wire.base_lengths) == [0, 2]
         assert [list(r) for r in decoded.block_tables] == [[1, 2], [3, 4]]
+        assert len(encoder._published) == len(decoder._rows) == 2
+
+    def test_alternating_request_sets_travel_as_appends(self):
+        """Pipeline parallelism keeps several batches in flight, and a request
+        decodes in only one of them, so consecutive batches hold disjoint
+        requests."""
+        encoder, decoder = BlockTableDeltaEncoder(), BlockTableDeltaDecoder()
+        sets = ([1, 2], [3, 4])
+        rows = {r: new_block_table([10 * r]) for r in (1, 2, 3, 4)}
+        for step in range(8):
+            ids = sets[step % 2]
+            for r in ids:
+                rows[r].append(10 * r + step + 1)
+            wire, decoded = round_trip(encoder, decoder, ids, [rows[r] for r in ids])
+            assert list(wire.base_lengths) == (
+                [0, 0] if step < 2 else [len(rows[r]) - 1 for r in ids]
+            )
+            assert [list(r) for r in decoded.block_tables] == [
+                list(rows[r]) for r in ids
+            ]
+
+    def test_seq_keeps_counting_across_whole_tables(self):
+        """Whole tables clear both caches and the decoder's continuity check;
+        the encoder keeps numbering, and a later gap still raises."""
+        encoder, decoder = BlockTableDeltaEncoder(), BlockTableDeltaDecoder()
+        row = new_block_table([1, 2])
+        assert round_trip(encoder, decoder, [7], [row])[0].seq == 1
+        whole = make_batch([7], [row])
+        whole.block_tables = [list(row)]  # not BlockTables: sent whole
+        round_trip(encoder, decoder, [7], whole.block_tables)
+        assert round_trip(encoder, decoder, [7], [row])[0].seq == 2
+        encoder.encode(make_batch([7], [row]))  # never reaches this decoder
+        with pytest.raises(RuntimeError, match="missed a batch"):
+            round_trip(encoder, decoder, [7], [row])
 
 
 # ── rows the previous batch still holds ────────────────────────────────────
