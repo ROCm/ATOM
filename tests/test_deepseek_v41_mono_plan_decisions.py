@@ -7,9 +7,10 @@ scratch, the Engram projection's host layers (layer 0 hosts the first Engram lay
 next one's: 0 -> 1, 1 -> 14) with the gate alone (``engram_gate_key``) that follows, and the layer kernel's
 ``plain_lists`` and ``split_projection``.
 
-The plans are the CI deployment's (fp8 KV, FP4 index in the MFMA layout, a 1M context, the DSpark taps and drafted
-tokens) over the V4.1-Flash fixture config, at TP8 and TP4. Nothing is compiled: a plan's keys derive from the config
-alone, so the file needs no FlyDSL and runs under the CPU job's stand-ins (``aiter_stub``).
+The plans are the CI deployment's (``ci_deploy``) over the V4.1-Flash fixture
+config, at TP8 and TP4. Nothing is compiled: a plan's keys derive from the
+config alone, so the file needs no FlyDSL and runs under the CPU job's
+stand-ins (``aiter_stub``).
 
 Values are the fixture's: Engram layers 1 and 14, compressing layers 2, 8, 14 (ratio 2) and 20 (ratio 1), indexer
 layers 24, 28, 32, 36, DSpark taps on 37-39.
@@ -22,6 +23,7 @@ from types import SimpleNamespace
 
 import pytest
 from aiter_stub import atom_without_aiter
+from models.deepseek_v41 import ci_deploy
 
 FIXTURE = Path(__file__).parent / "models" / "deepseek_v41" / "fixtures"
 LAYERS = 40
@@ -50,25 +52,14 @@ def mods():
         )
 
 
-def _plan(m, tp: int, draft: bool = False):
-    """The CI deployment's target (or DSpark draft) plan over the fixture, scratch placed."""
-    deploy = m.bp.Deploy(
-        tp=tp, kv_fp8=True, index_fp4=True, index_layout=m.fp4_mfma,
-        max_model_len=1 << 20, aux_ids=tuple(m.config.dspark_target_layer_ids),
-        num_speculative_tokens=m.config.dspark_block_size,
-    )  # fmt: skip
-    of = m.bp.of_draft_config if draft else m.bp.of_target_config
-    return of(m.config, deploy).with_scratch_placed()
-
-
 @pytest.fixture(scope="module")
 def tp8(mods):
-    return _plan(mods, 8)
+    return ci_deploy.plan(mods, {"tp": 8}, draft=False)
 
 
 @pytest.fixture(scope="module")
 def tp4(mods):
-    return _plan(mods, 4)
+    return ci_deploy.plan(mods, {"tp": 4}, draft=False)
 
 
 def _builds(plan, s: int) -> dict:
@@ -147,7 +138,7 @@ def test_the_draft_plan_builds_no_run(mods, s):
     """The DSpark draft's own layers are ``runnable`` builds, but ``run_build`` keeps run builds out of the draft
     plan: its step never launches one, and a refused build would send the whole draft step to the original path.
     """
-    draft = _plan(mods, 8, draft=True)
+    draft = ci_deploy.plan(mods, {"tp": 8}, draft=True)
     builds = _builds(draft, s)
     assert any(mods.lr.runnable(b) for b in builds.values())
     assert all(draft.run_build(b) is None for b in builds.values())
