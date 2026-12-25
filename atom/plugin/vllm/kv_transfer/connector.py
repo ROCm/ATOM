@@ -1220,7 +1220,7 @@ class AtomLMCacheOffloadConnector(KVConnectorBase_V1, SupportsHMA):
 
         Loads are on the TTFT path. The request that owns their blocks now is
         parked, but the previous owner may still have a forward running that
-        writes them, so each waits before it writes, on the ``forward_fence``
+        writes them, so each waits before it writes, on the ``producer_fence``
         of this step's ``self._worker.start_load_kv``.
         Stores are the opposite: the page they read is written by this step's
         forward and, with speculative decoding, by ``postprocess_mamba`` after
@@ -1231,7 +1231,7 @@ class AtomLMCacheOffloadConnector(KVConnectorBase_V1, SupportsHMA):
             return
         for load in metadata.kda_loads:
             self._kda_expect.add(load.req_id)
-            tier.submit_load(load, self._worker.forward_fence.record())
+            tier.submit_load(load, self._worker.producer_fence.record())
 
     def _stash_kda_stores(self, metadata) -> None:
         self._pending_kda_stores.extend(metadata.kda_stores)

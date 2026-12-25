@@ -18,7 +18,7 @@ from atom.kv_transfer.disaggregation.types import (
     KVTransferRegion,
     SaveOperationId,
 )
-from atom.kv_transfer.offload._offload_common import ForwardFence
+from atom.kv_transfer.offload._offload_common import ProducerFence
 from atom.kv_transfer.offload.hybrid.dsv4 import connector as connector_module
 from atom.kv_transfer.offload.hybrid.dsv4.codec import (
     HEADER_BYTES,
@@ -487,7 +487,7 @@ def _worker(
     staging_slots: int = 1,
 ) -> LMCacheOffloadConnector:
     connector = LMCacheOffloadConnector.__new__(LMCacheOffloadConnector)
-    connector.forward_fence = ForwardFence()
+    connector.producer_fence = ProducerFence()
     connector._lock = threading.Lock()
     connector._done_load = _OrderedSet(order, "done")
     connector._failed_load = _OrderedSet(order, "failed")

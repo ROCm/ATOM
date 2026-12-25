@@ -47,7 +47,7 @@ class StagedTransfer:
     callers make the source safe by different means:
 
     * KV -- `connector.py` records the fence commit 7427e05e added to fix KV
-      corruption on reload on the RPC thread (`forward_fence`), and
+      corruption on reload on the RPC thread (`producer_fence`), and
       `_do_save_req` `synchronize()`s it (`producer_event`) before it reads.
     * State -- the PAGE units are reserved out of the KV pool and
       engine-pinned for the whole transfer, so nothing writes them after the

@@ -34,7 +34,7 @@ from atom.kv_transfer.disaggregation.types import (
     SaveOperationId,
     StateStoreOperationId,
 )
-from atom.kv_transfer.offload._offload_common import ForwardFence, wait_forward_fence
+from atom.kv_transfer.offload._offload_common import ProducerFence, wait_producer_fence
 from atom.kv_transfer.offload.dense.connector import DenseOffloadConnector
 from atom.kv_transfer.offload.hybrid.dsv4.connector import DSV4_PAGE_SAVE_CHANNEL
 from atom.kv_transfer.offload.hybrid.kimi_k3.connector import (
@@ -442,7 +442,7 @@ def test_a_lost_fence_is_logged_once_until_one_is_recorded(monkeypatch, caplog, 
     for failures in (1, 1, 0, 1):
         gpu.fail_records = failures
         path.worker.start_load_kv(path.metadata)
-        logged.append(caplog.text.count("forward fence creation failed"))
+        logged.append(caplog.text.count("producer fence creation failed"))
     path.close()
     assert logged == [1, 1, 1, 2] and len(gpu.events) == 4
 
@@ -450,7 +450,7 @@ def test_a_lost_fence_is_logged_once_until_one_is_recorded(monkeypatch, caplog, 
 def test_a_lost_fence_stays_lost_for_the_step(monkeypatch):
     """No leg gets the last step's event, or one a later attempt recorded."""
     gpu = PendingForward(monkeypatch)
-    fence = ForwardFence()
+    fence = ProducerFence()
     first = fence.record()
     assert first is fence.record() is gpu.events[0]
     fence.reset()
@@ -460,7 +460,7 @@ def test_a_lost_fence_stays_lost_for_the_step(monkeypatch):
     assert fence.record() is gpu.events[2]
     for transfer in ("load", "save"):
         with pytest.raises(ValueError, match=f"a {transfer} was handed no"):
-            wait_forward_fence(None, transfer)
+            wait_producer_fence(None, transfer)
 
 
 def test_the_kv_leg_goes_out_when_a_state_leg_raises(monkeypatch):
@@ -481,7 +481,7 @@ def test_the_kv_leg_goes_out_when_a_state_leg_raises(monkeypatch):
 def test_a_dense_save_without_a_fence_reads_nothing(monkeypatch):
     path = _kv(PendingForward(monkeypatch), DenseOffloadConnector)
     _add_save(path)
-    with pytest.raises(ValueError, match="no forward fence"):
+    with pytest.raises(ValueError, match="no producer fence"):
         path.worker._do_save_req(path.metadata.requests[-1], producer_event=None)
     path.close()
     assert path.worker._engine.stored == []
@@ -503,7 +503,7 @@ def test_a_store_load_is_fenced_only_off_the_forwards_stream(
         worker.STAGES_ON_FORWARD_STREAM = on_forward_stream
     worker._do_load, worker._do_save = True, False
     worker._lock, worker._inflight_jobs = threading.Lock(), {}
-    worker.forward_fence, worker.chunk_size = ForwardFence(), 8
+    worker.producer_fence, worker.chunk_size = ProducerFence(), 8
     worker._in_place_tls = threading.local()
 
     class Reached(Exception):
@@ -542,7 +542,7 @@ def test_a_store_load_is_fenced_only_off_the_forwards_stream(
             load_done.result(timeout=WAIT_S)
     assert ("wait" in gpu.log) is fenced and gpu.misuse == []
     if fenced:
-        with pytest.raises(ValueError, match="no forward fence"):
+        with pytest.raises(ValueError, match="no producer fence"):
             worker._do_load_req(load, producer_event=None)
 
 

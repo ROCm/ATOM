@@ -22,7 +22,7 @@ from atom.kv_transfer.disaggregation.types import (
 )
 from atom.kv_transfer.offload import config as offcfg
 from atom.kv_transfer.offload._block_gpu_connector import BlockGPUConnector
-from atom.kv_transfer.offload._offload_common import ForwardFence
+from atom.kv_transfer.offload._offload_common import ProducerFence
 from atom.kv_transfer.offload.dense.connector import (
     DenseOffloadConnector,
     DenseOffloadScheduler,
@@ -469,7 +469,7 @@ def test_guard_forwards_keyword_arguments_and_logs_function_name(caplog):
         worker.close()
 
 
-def test_a_lost_step_fence_rejects_the_saves_but_not_an_empty_load(monkeypatch):
+def test_a_lost_producer_fence_rejects_the_saves_but_not_an_empty_load(monkeypatch):
     load_operation = LoadOperationId(req_id=33, generation=1)
     save_operation = SaveOperationId(req_id=33, generation=1)
     second_save_operation = SaveOperationId(req_id=34, generation=2)
@@ -1207,7 +1207,7 @@ def test_cpu_pin_is_retained_until_retrieve_finishes(monkeypatch):
     worker = DenseOffloadConnector(_config("kv_consumer"))
     worker.chunk_size = 8
     worker._engine = SimpleNamespace(retrieve=retrieve, lookup_unpin=pins.discard)
-    monkeypatch.setattr(ForwardFence, "record", lambda _self: _FORWARD_DONE)
+    monkeypatch.setattr(ProducerFence, "record", lambda _self: _FORWARD_DONE)
     try:
         worker.start_load_kv(metadata)
         worker.close()
