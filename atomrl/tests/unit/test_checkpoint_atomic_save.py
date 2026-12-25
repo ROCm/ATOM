@@ -26,7 +26,8 @@ def test_failed_save_keeps_the_previous_checkpoint(tmp_path, monkeypatch) -> Non
     CheckpointManager.save({"a": 1}, path, step=1)
 
     def torn_write(payload, target):
-        open(target, "wb").write(b"truncated")
+        with open(target, "wb") as handle:
+            handle.write(b"truncated")
         raise OSError("disk full")
 
     monkeypatch.setattr(torch, "save", torn_write)

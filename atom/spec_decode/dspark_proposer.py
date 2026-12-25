@@ -85,6 +85,8 @@ def flat_token_positions(positions: torch.Tensor) -> torch.Tensor:
     if positions.dim() == 2 and positions.shape[0] == 3:
         return positions[0]
     return positions.reshape(-1)
+
+
 @triton.jit(do_not_specialize=["scheduled_bs", "entry_tokens", "ncols", "pad_ctx_len"])
 def _stage_block_kernel(
     slots_out,  # [running_bs, T] int64

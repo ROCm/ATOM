@@ -1754,7 +1754,10 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                 if name in loaded
             }
             params = {n: p for n, p in model.named_parameters() if id(p) in held}
-        static = tuple(getattr(self.config, "weight_update_static_prefixes", ()) or ())
+        static = tuple(
+            getattr(getattr(self, "config", None), "weight_update_static_prefixes", ())
+            or ()
+        )
         if static:
             params = {
                 name: param
