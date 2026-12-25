@@ -1,15 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""The V4.1 model's packed-module rules against the checkpoint schema, and the
-draft's expert mapping; both modules build AITER-backed layers. The schema, the
-checkpoint reader and the shard maps are checked in
-tests/models/deepseek_v41/test_weights.py."""
+"""The V4.1 model's packed-module rules against the checkpoint schema; the
+model module builds AITER-backed layers. The schema, the checkpoint reader and
+the shard maps are checked in tests/models/deepseek_v41/test_weights.py."""
 
 import itertools
-from types import SimpleNamespace
-
-import pytest
 
 from atom.config import get_hf_config
 from atom.models.deepseek_v41.weights import checkpoint_schema
@@ -47,16 +43,3 @@ def test_packed_rules_claim_exactly_their_own_checkpoint_tensors():
     assert "layers.2.attn.compressor.wkv.weight" not in claims["attn.wkv"]
     assert "layers.2.attn.wq_b.weight" in schema
     assert "layers.2.attn.wq_b.weight" not in claims["attn.wq_a"]
-
-
-@pytest.mark.parametrize("fused", [True, False])
-def test_draft_expert_mapping_covers_a_fused_shared_expert(fused):
-    from atom.models.deepseek_v41.dspark import DeepseekV41DSpark
-
-    draft = SimpleNamespace(
-        config=SimpleNamespace(dspark_n_routed_experts=128, n_shared_experts=1),
-        disable_fused_shared_loading=not fused,
-    )
-    mapping = DeepseekV41DSpark.get_expert_mapping(draft)
-    expert_ids = {expert_id for _, _, expert_id, _ in mapping}
-    assert expert_ids == set(range(129 if fused else 128))

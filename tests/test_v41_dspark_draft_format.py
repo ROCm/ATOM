@@ -202,3 +202,14 @@ def test_draft_block_stage0_main_proj_uses_converted_linear_config(
         assert spec_out == native
         assert spec_out.quant_type == layers.QuantType.per_1x32
         assert spec_out.weight_block_size == (32, 32)
+
+
+@pytest.mark.parametrize("fused", [True, False])
+def test_draft_expert_mapping_covers_a_fused_shared_expert(dspark, fused):
+    draft = SimpleNamespace(
+        config=SimpleNamespace(dspark_n_routed_experts=128, n_shared_experts=1),
+        disable_fused_shared_loading=not fused,
+    )
+    mapping = dspark.DeepseekV41DSpark.get_expert_mapping(draft)
+    expert_ids = {expert_id for _, _, expert_id, _ in mapping}
+    assert expert_ids == set(range(129 if fused else 128))

@@ -138,7 +138,7 @@ def _speculative_algorithm():
 class DeepseekV4ForCausalLMDSpark(nn.Module):
     """SGLang's DSpark draft contract, backed by ATOM's ``DeepseekV41DSpark``."""
 
-    # ATOM owns the draft's quantization (block-32 FP8 dense, FP4 experts).
+    # ATOM owns the draft's quantization (block-32 FP8 dense, or per-channel FP8 when fp4ptpc_draft is set; FP4 experts).
     sglang_skip_quant_config = True
     # The block's row 0 is the bonus token: SGLang samples five rows from it.
     sample_from_anchor = True
