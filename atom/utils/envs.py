@@ -1165,6 +1165,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_ENABLE_GDN_DECODE_LOSSY_FAST": lambda: (
         os.getenv("ATOM_ENABLE_GDN_DECODE_LOSSY_FAST", "0").lower() == "1"
     ),
+    # Native GDN layer, pure speculative-decode step under ReplaySSM: compute
+    # the gates in the conv launch (`causal_conv1d_update(gating=...)`) rather
+    # than in a separate `fused_gdn_gating` launch. Same values; 0 restores
+    # the separate launch.
+    "ATOM_GDN_FUSED_GATE": lambda: _flag_env("ATOM_GDN_FUSED_GATE", "1"),
     # --- ReplaySSM (linear-attention state) ---
     # Cache the SSM *inputs* (k, u, g) instead of one full recurrent state per
     # speculative token.  The state pool stops scaling with the MTP window --
