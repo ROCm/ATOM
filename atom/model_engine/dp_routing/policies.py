@@ -122,7 +122,9 @@ class SessionPolicy(LoadPolicy):
     the previous prompt the new one still starts with, by the prompts' hash
     chains, kept for the most recent sessions within `CHAIN_BUDGET`;
     without one, a prompt shorter than the last was compacted and is credited
-    no history. A prompt with another cache seed (its media) reuses none.
+    no history. A prompt with another cache seed (its media) reuses none; the
+    seeds of the `MEDIA_SESSIONS` most recent media sessions are kept, an
+    older one is credited nothing on its next turn.
     `resumable_local` turns a prefix a rank holds into the part a resume can
     restore its per-request state at (`OffloadTierProfile.resumable_local`,
     narrowed by the engines' READY). On its owner the credit is that part of
@@ -142,6 +144,8 @@ class SessionPolicy(LoadPolicy):
     # each chain counts its hashes plus ~270 B for the objects that keep it.
     CHAIN_BUDGET = 1 << 22
     CHAIN_ENTRY_COST = 34
+    # Sessions whose last prompt's cache seed is kept, ~190 B each (12 MB).
+    MEDIA_SESSIONS = 1 << 16
 
     def __init__(
         self,
@@ -170,8 +174,9 @@ class SessionPolicy(LoadPolicy):
         # first, `chain_cost` in all.
         self.chains: OrderedDict[str, Any] = OrderedDict()
         self.chain_cost = 0
-        # The cache seed of each session whose last prompt has media (others: -1).
-        self.seeds: dict[str, int] = {}
+        # The cache seed of each session whose last prompt has media (others:
+        # -1), least recently charged first.
+        self.seeds: OrderedDict[str, int] = OrderedDict()
 
     def _relieve(self, owner: int) -> int | None:
         """The rank a session on crowded `owner` moves to, or None."""
@@ -226,8 +231,7 @@ class SessionPolicy(LoadPolicy):
         credit = None
         if explicit_rank is not None:
             if owner is not None and owner != explicit_rank:
-                self.prompts.pop(session, None)
-                self._keep_chain(session, None)
+                self._forget(session)
             elif owner is not None:
                 credit = self._owner_credit(session, seq)
             owner = explicit_rank
@@ -256,11 +260,26 @@ class SessionPolicy(LoadPolicy):
         if session:
             self.prompts[session] = int(getattr(seq, "num_prompt_tokens", 0) or 0)
             self._keep_chain(session, seq.prompt_hash_chain)
-            if seq.cache_seed != -1:
-                self.seeds[session] = seq.cache_seed
-            else:
-                self.seeds.pop(session, None)
+            self._keep_seed(session, seq.cache_seed)
         return credit
+
+    def _forget(self, session: str) -> None:
+        """Drop `session`'s history; its owner stays."""
+        self.prompts.pop(session, None)
+        self._keep_chain(session, None)
+        self.seeds.pop(session, None)
+
+    def _keep_seed(self, session: str, seed: int) -> None:
+        """`session`'s cache seed for its next turn (-1, no media, keeps none).
+        Past `MEDIA_SESSIONS` the oldest media session's whole history goes:
+        with its seed alone dropped, a text turn would be credited the media
+        prompt."""
+        self.seeds.pop(session, None)
+        if seed == -1:
+            return
+        self.seeds[session] = seed
+        if len(self.seeds) > self.MEDIA_SESSIONS:
+            self._forget(next(iter(self.seeds)))
 
     def _keep_chain(self, session: str, chain: Any) -> None:
         """`session`'s chain for its next turn, the oldest dropped past

@@ -3232,6 +3232,34 @@ def test_a_session_whose_media_changed_is_credited_no_history(
     assert mgr._rank_tokens[rank] - queued == charged
 
 
+def test_the_kept_media_history_is_bounded(monkeypatch):
+    """Sessions with media that never return must not pile up. The oldest one
+    past the bound loses its history, not its owner: returning as text it is
+    not credited the media prompt."""
+    from atom.model_engine.dp_routing.policies import SessionPolicy
+
+    monkeypatch.setattr(SessionPolicy, "MEDIA_SESSIONS", 8)
+    mgr = _make_mgr(4, session_affinity=True)
+    owners = [
+        _route(mgr, [_hashed_seq(f"{i}-0", 1024, 7, session=f"m-{i}")])[0]
+        for i in range(50)
+    ]
+    policy = mgr._get_dp_policy()
+    kept = [f"m-{i}" for i in range(42, 50)]
+    assert list(policy.seeds) == list(policy.chains) == list(policy.prompts) == kept
+    assert len(policy.owners) == 50
+
+    def charged(i, cache_seed):
+        queued = mgr._rank_tokens[owners[i]]
+        turn = _hashed_seq(f"{i}-1", 1152, cache_seed, session=f"m-{i}")
+        assert _route(mgr, [turn]) == [owners[i]]
+        return mgr._rank_tokens[owners[i]] - queued
+
+    assert charged(49, 7) == 1152 - 1024  # kept
+    assert charged(0, -1) == 1152  # evicted, back as text
+    assert charged(1, 7) == 1152  # evicted, the same media again
+
+
 def test_a_session_that_dropped_its_media_is_credited_again():
     """The first text turn after an image reuses nothing; the next one reuses
     that text turn."""

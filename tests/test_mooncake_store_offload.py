@@ -575,6 +575,51 @@ def test_a_moved_session_is_credited_through_the_store_tier(
         mgr.ctx.term()
 
 
+@pytest.mark.parametrize("margin, moves", [(None, False), (0, True), (0.2, True)])
+def test_a_store_margin_of_zero_moves_sessions_too(monkeypatch, margin, moves):
+    """Through the manager's startup, 0 is a margin and not "unset": with loads
+    [2, 0] a session leaves rank 0."""
+    from atom.config import KVEventsConfig
+    from atom.model_engine.engine_core_mgr import CoreManager
+
+    monkeypatch.setenv("ATOM_DP_SESSION_AFFINITY", "1")
+    kvc = {"kv_connector": "mooncake_store", "kv_role": "kv_both", **_extra()}
+    if margin is not None:
+        kvc["mooncake_store.session_migrate_margin"] = margin
+    mgr = CoreManager.__new__(CoreManager)
+    mgr._init_shared_state(
+        SimpleNamespace(
+            dp_load_balance="least_tokens",
+            keep_finished_outputs=False,
+            asyncio_mode=False,
+            kv_events_config=KVEventsConfig(),
+            kv_transfer_config=kvc,
+            offload_min_load_tokens=512,
+            enable_dwdp=False,
+        ),
+        label="test",
+        local_engine_count=2,
+    )
+
+    def turn(seq_id, rank=None):
+        seq = SimpleNamespace(
+            id=seq_id,
+            num_prompt_tokens=1024,
+            dp_session_id="s",
+            dp_parent_session_id=None,
+            prompt_hash_chain=None,
+            cache_seed=-1,
+        )
+        with mgr._lb_lock:
+            route = mgr._select_dp_rank_for_seq_locked(seq, rank)
+            mgr._charge_seq_load_locked(seq, route.rank, credit=route.credit)
+        return route.rank
+
+    assert turn("s-0", rank=0) == 0
+    mgr._rank_reqs[:] = [2, 0]
+    assert turn("s-1") == (1 if moves else 0)
+
+
 @pytest.mark.parametrize("margin", [0.2, None])
 @pytest.mark.parametrize("beside_a_store", [False, True])
 def test_a_pool_copied_between_ranks_keeps_the_whole_history_credit(
