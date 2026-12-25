@@ -46,7 +46,12 @@ from atom.kv_transfer.offload.pp_load_fanout import (
     PPLoadReceiver,
     load_fanout_addr,
     load_id,
+    loads_only,
     offload_metas,
+)
+from atom.model_engine.page_unit_checkpoint import (
+    CheckpointRestoreOp,
+    CheckpointStoreOp,
 )
 from atom.model_engine.scheduler import Scheduler
 from atom.model_engine.sequence import Sequence, new_block_table
@@ -395,6 +400,90 @@ def test_a_load_whose_state_slot_or_units_a_batch_in_flight_uses_waits(stage_soc
         head.close()
 
 
+def _store(slot, units=(), *, scratch=-1):
+    return CheckpointStoreOp(slot, tuple(units), 0, "page", scratch_slot=scratch)
+
+
+def _restore(slot, units=()):
+    return CheckpointRestoreOp(slot, tuple(units), 0, "page")
+
+
+# Each way a batch in flight can touch load 7's state slot 3 or its block 21.
+_TOUCHES = {
+    "state_slots": {"state_slots": [[3]]},
+    "state_fork_srcs": {"state_fork_srcs": [3]},
+    "state_save_all": {"state_save_all": [[(3, 0)]]},
+    "relocations": {"ops": StateMaintenanceOps(relocations=((9, 3),))},
+    "checkpoint_store_slot": {
+        "ops": StateMaintenanceOps(checkpoint_stores=(_store(3),))
+    },
+    "checkpoint_store_scratch": {
+        "ops": StateMaintenanceOps(checkpoint_stores=(_store(9, scratch=3),))
+    },
+    "checkpoint_store_units": {
+        "ops": StateMaintenanceOps(checkpoint_stores=(_store(9, [21]),))
+    },
+    "checkpoint_restore_slot": {
+        "ops": StateMaintenanceOps(checkpoint_restores=(_restore(3),))
+    },
+    "checkpoint_restore_units": {
+        "ops": StateMaintenanceOps(checkpoint_restores=(_restore(9, [21]),))
+    },
+    "block_copies": {"ops": StateMaintenanceOps(block_copies=((20, 21),))},
+    "post_forward_store_slot": {
+        "ops": StateMaintenanceOps(post_forward_stores=(_store(3),))
+    },
+    "post_forward_store_units": {
+        "ops": StateMaintenanceOps(post_forward_stores=(_store(9, [21]),))
+    },
+}
+
+
+@pytest.mark.parametrize("touch", sorted(_TOUCHES))
+def test_a_load_a_batch_in_flight_touches_waits_until_it_retires(stage_sock, touch):
+    """The batch's table is unchanged, so only its state work holds the load:
+    sent once the batch retires."""
+    fields = dict(_TOUCHES[touch])
+    batch = _batch(rows=[[1, 2]])
+    batch.state_maintenance_ops = fields.pop("ops", StateMaintenanceOps())
+    vars(batch).update(fields)
+    in_flight = [batch]
+    head = _head_to(in_flight)
+    try:
+        head.publish(batch)
+        meta = LMCacheOffloadMetadata()
+        meta.requests = [_load(7, [21])]
+        meta.state_loads = [(7, 0xABC, 3)]
+        assert _sent_ahead(head, meta, stage_sock) == []
+        assert meta.fanned_out_loads == frozenset()
+        in_flight.clear()
+        assert _sent_ahead(head, meta, stage_sock) == [[("load", 7), ("state_load", 7)]]
+    finally:
+        head.close()
+
+
+def test_a_load_sent_ahead_keeps_the_schedulers_state_dispatch_stamp(stage_sock):
+    """The state tier's read window counts from the scheduler's stamp, on the
+    copy sent ahead and on what the receiving stage starts from it."""
+    head = _head_to([])
+    try:
+        meta = LMCacheOffloadMetadata()
+        meta.requests = [_load(7, [30])]
+        meta.state_loads = [(7, 0xABC, 3)]
+        meta.state_dispatched_at, meta.state_dispatch_clock = 12.5, "clock-a"
+        head.publish(SimpleNamespace(req_ids=[], connector_meta_output=meta))
+        assert stage_sock.poll(1000)
+        sent = pickle.loads(stage_sock.recv())
+        started = loads_only(sent, {LoadOperationId(7, 0)})
+        for out in (sent, started):
+            assert (out.state_dispatched_at, out.state_dispatch_clock) == (
+                12.5,
+                "clock-a",
+            )
+    finally:
+        head.close()
+
+
 def test_a_footprint_reads_a_scheduled_batch():
     sched = _pp_scheduler()
     sched.add(Sequence(token_ids=list(range(40)), block_size=16))
@@ -595,3 +684,88 @@ def test_the_head_counts_each_load_it_sends_ahead_or_holds_and_why(stage_sock):
 
 def test_the_load_id_is_the_one_a_load_reports_under():
     assert load_id(_load(7, [1])) == LoadOperationId(7, 0)
+
+
+# --- the receiver's failures and shutdown ------------------------------------
+
+
+class _BlockedStart:
+    """A `start_load_kv` that blocks until released, then raises or returns."""
+
+    def __init__(self, fail):
+        self.entered, self.release, self.fail = (
+            threading.Event(),
+            threading.Event(),
+            fail,
+        )
+
+    def __call__(self, meta):
+        self.entered.set()
+        self.release.wait(10)
+        if self.fail:
+            raise ValueError("start failed")
+
+
+def _receiver_with_load_in_start(addr, fail):
+    start = _BlockedStart(fail)
+    receiver = PPLoadReceiver(addr, start)
+    sock = zmq.Context.instance().socket(zmq.PUSH)
+    sock.connect(addr)
+    meta = LMCacheOffloadMetadata()
+    meta.requests = [_load(7, [30])]
+    sock.send(pickle.dumps(meta))
+    assert start.entered.wait(5)
+    return receiver, start, sock
+
+
+def _batch_naming_load_7():
+    meta = LMCacheOffloadMetadata()
+    meta.requests = [_load(7, [30])]
+    meta.fanned_out_loads = frozenset({LoadOperationId(7, 0)})
+    return meta
+
+
+@pytest.mark.parametrize("call", ["dispatch", "status_poll"])
+def test_a_load_start_that_fails_while_the_batch_waits_fails_the_runner(call):
+    """The batch's dispatch (or the status poll) queued behind a start that then
+    raises sees the failure, not a load marked started and skipped."""
+    receiver, start, sock = _receiver_with_load_in_start("inproc://plf-fail", True)
+    connector = _Connector()
+    if call == "dispatch":
+        run = lambda: receiver.skipping_started(connector.start_load_kv)(
+            _batch_naming_load_7()
+        )
+    else:
+        run = receiver.locked(lambda: KVConnectorOutput())
+    errors = []
+
+    def runner():
+        try:
+            run()
+        except RuntimeError as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=runner, daemon=True)
+    try:
+        thread.start()
+        time.sleep(0.1)
+        assert thread.is_alive(), "the runner waits on the receiver's lock"
+        start.release.set()
+        thread.join(5)
+        assert [type(e.__cause__) for e in errors] == [ValueError]
+        assert connector.starts == []
+    finally:
+        start.release.set()
+        receiver.close()
+        sock.close(linger=0)
+
+
+def test_closing_the_receiver_under_a_load_start_fails_rather_than_returning():
+    receiver, start, sock = _receiver_with_load_in_start("inproc://plf-close", False)
+    try:
+        with pytest.raises(RuntimeError, match="still runs"):
+            receiver.close(timeout=0.2)
+    finally:
+        start.release.set()
+        receiver.close()
+        sock.close(linger=0)

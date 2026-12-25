@@ -80,6 +80,9 @@ def loads_only(meta, ids):
         out.requests = [r for r in offload.requests if _is_load(r, ids)]
         joint = {r.req_id for r in out.requests}
         out.state_loads = [e for e in offload.state_loads if e[0] in joint]
+        # The state tier's read window counts from the scheduler's stamp.
+        out.state_dispatched_at = offload.state_dispatched_at
+        out.state_dispatch_clock = offload.state_dispatch_clock
         return out
 
     return _project(meta, keep, lambda _other: None)
@@ -125,7 +128,7 @@ class Footprint:
         ops = batch.state_maintenance_ops
         for pair in ops.relocations:
             slots.update(pair)
-        for op in ops.checkpoint_stores:
+        for op in (*ops.checkpoint_stores, *ops.post_forward_stores):
             slots.update((op.src_slot, op.scratch_slot, op.step_slot))
             units.update(op.unit_ids)
         for op in ops.checkpoint_restores:
@@ -271,14 +274,15 @@ class PPLoadReceiver:
     ahead on its own thread, even while the runner's thread runs a forward.
 
     `lock` is taken by this thread's `start_load_kv` and by the runner's
-    `process_kvconnector_output` and `_finished_kv_transfers`, which reach the
-    joint park and the state tier as a loads-only `start_load_kv` does. The
-    connector calls a forward makes unlocked do not: `set_forward_stream` swaps
-    the stream under `_queued_unpacks_lock`, which load threads already read
-    beside it, and `after_forward`, `publish_prefill_chunks` and
-    `record_kv_cache_ready` act only on the P/D connector, which no loads-only
-    metadata reaches. A failure to start loads here is raised on the runner's
-    thread at its next dispatch, as it would have been raised there.
+    `process_kvconnector_output` and `async_proc_aggregation` (its KV status
+    poll), which reach the joint park and the state tier as a loads-only
+    `start_load_kv` does. The connector calls a forward makes unlocked do not
+    need it: `set_forward_stream` is one attribute store, which a load reads
+    once when it stages its unpack (it gets either stream), and
+    `after_forward`, `publish_prefill_chunks` and `record_kv_cache_ready` act
+    only on the P/D connector, which no loads-only metadata reaches. A failure
+    to start loads here is set under `lock` and raised on the runner's thread
+    at its next locked call, before it can skip a load marked started.
     """
 
     def __init__(self, addr: str, start_load_kv: Callable[[Any], None]):
@@ -315,21 +319,29 @@ class PPLoadReceiver:
                         for r in offload.requests:
                             if r.load_spec is not None and self._first(load_id(r)):
                                 fresh.add(load_id(r))
-                    if fresh:
-                        with torch.inference_mode():
-                            self._start_load_kv(loads_only(meta, fresh))
+                    try:
+                        if fresh:
+                            with torch.inference_mode():
+                                self._start_load_kv(loads_only(meta, fresh))
+                    except Exception as exc:
+                        self._error = exc  # before a dispatch can take the lock
+                        raise
         except Exception as exc:  # raised on the runner's thread
             logger.exception("PP load fan-out: starting loads sent ahead failed")
             self._error = exc
+
+    def _raise_if_failed(self) -> None:
+        """The caller holds `lock`."""
+        if self._error is not None:
+            raise RuntimeError("PP load fan-out failed") from self._error
 
     def skipping_started(self, dispatch: Callable[[Any], None]) -> Callable:
         """`dispatch` (the runner's connector dispatch) without the loads
         already started from their copy sent ahead."""
 
         def dispatch_rest(meta) -> None:
-            if self._error is not None:
-                raise RuntimeError("PP load fan-out failed") from self._error
             with self.lock:
+                self._raise_if_failed()
                 started = {
                     ident
                     for offload in offload_metas(meta)
@@ -345,12 +357,18 @@ class PPLoadReceiver:
 
         def locked_call(*args):
             with self.lock:
+                self._raise_if_failed()
                 return call(*args)
 
         return locked_call
 
-    def close(self) -> None:
+    def close(self, timeout: float = 5.0) -> None:
+        """Stop the thread; raise if a load start outlives `timeout`, so the
+        caller does not tear the connector down under it."""
         self._closed.set()
-        self._thread.join(timeout=5)
-        if not self._thread.is_alive():
-            self._sock.close(linger=0)
+        self._thread.join(timeout=timeout)
+        if self._thread.is_alive():
+            raise RuntimeError(
+                f"PP load fan-out: a load start still runs after {timeout} s"
+            )
+        self._sock.close(linger=0)

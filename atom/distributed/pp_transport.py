@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Pipeline-parallel inter-stage CPU transport.
 #
-# Each PP stage runs as its own EngineCore process. Three control channels run
+# Each PP stage runs as its own EngineCore process. Four control channels run
 # over ZMQ (CPU); the hidden-state tensors themselves go GPU-to-GPU over NCCL
 # (see pp_comm.py), never here.
 #
