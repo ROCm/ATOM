@@ -8,12 +8,16 @@ The vLLM plugin's `Config` names it `HOST_FRAMEWORK_CONNECTOR`, whatever vLLM ca
 (`atom.plugin.config`; DeepSeek-V4.1's carries no transport): vLLM resolves, builds and
 runs it, and its names are not ATOM's. The registry then answers as for any backend:
 not a P/D transport, not an offload tier, and none of the capabilities one declares.
+
+Importing this module registers it. `_vllm_kv_transfer_config` does so before it names
+it; native ATOM never does.
 """
 
 from atom.kv_transfer.disaggregation.base import (
     KVConnectorBase,
     KVConnectorSchedulerBase,
 )
+from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 
 HOST_FRAMEWORK_CONNECTOR = "host_framework"
 
@@ -31,3 +35,15 @@ class HostFrameworkConnector(KVConnectorBase):
 
 class HostFrameworkConnectorScheduler(KVConnectorSchedulerBase):
     __new__ = _refuse
+
+
+KVConnectorFactory.register(
+    HOST_FRAMEWORK_CONNECTOR,
+    worker_module="atom.plugin.host_framework",
+    worker_class="HostFrameworkConnector",
+    scheduler_module="atom.plugin.host_framework",
+    scheduler_class="HostFrameworkConnectorScheduler",
+    # The host's transport reads none of ATOM's region maps or staging pools.
+    reads_block_regions=False,
+    requires_pd_staging=False,
+)

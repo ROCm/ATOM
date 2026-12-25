@@ -27,10 +27,10 @@ from types import SimpleNamespace
 import pytest
 from transformers import PretrainedConfig
 
-from atom.kv_transfer.disaggregation.host_framework import HOST_FRAMEWORK_CONNECTOR
 from atom.kv_transfer.disaggregation.pd_producer import pd_roles
 from atom.kv_transfer.disaggregation.types import kv_config_has_producer
 from atom.kv_transfer.offload.config import DEFAULT_MIN_LOAD_TOKENS
+from atom.plugin.host_framework import HOST_FRAMEWORK_CONNECTOR
 
 SOURCE = Path(__file__).resolve().parents[1] / "atom/plugin/config.py"
 

@@ -34,8 +34,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from atom.kv_transfer.disaggregation.host_framework import HOST_FRAMEWORK_CONNECTOR
 from atom.model_ops.attentions.aiter_mla import AiterMLAMetadataBuilder
+from atom.plugin.host_framework import HOST_FRAMEWORK_CONNECTOR
 
 
 def _fp4_builder(kv_transfer_config, *, hf_config=None):

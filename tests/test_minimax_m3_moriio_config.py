@@ -7,8 +7,8 @@ from types import SimpleNamespace
 import pytest
 from transformers import PretrainedConfig
 
-from atom.kv_transfer.disaggregation.host_framework import HOST_FRAMEWORK_CONNECTOR
 from atom.models.minimax_m3.config import validate_runtime_config
+from atom.plugin.host_framework import HOST_FRAMEWORK_CONNECTOR
 
 
 def check(**kw):

@@ -19,7 +19,6 @@ from types import SimpleNamespace
 import pytest
 from conftest import MockConfig
 
-from atom.kv_transfer.disaggregation.host_framework import HOST_FRAMEWORK_CONNECTOR
 from atom.model_engine.block_manager import BlockManager
 from atom.model_engine.page_unit_checkpoint import PagedStateCheckpointSpec
 from atom.model_engine.scheduler import (
@@ -30,6 +29,7 @@ from atom.model_engine.scheduler import (
 from atom.model_engine.sequence import Replay, Sequence, SequenceStatus
 from atom.model_engine.state_runtime import StateRuntime, StateTransfer
 from atom.model_ops.attentions.deepseek_v4_replay import state_replay_tokens
+from atom.plugin.host_framework import HOST_FRAMEWORK_CONNECTOR
 
 BLOCK = 4
 REPLAY = 3 + 2 * 2

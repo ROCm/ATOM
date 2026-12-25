@@ -15,8 +15,8 @@ import pytest
 
 from atom.kv_transfer.disaggregation.base import KVConnectorBase
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
-from atom.kv_transfer.disaggregation.host_framework import HOST_FRAMEWORK_CONNECTOR
 from atom.kv_transfer.disaggregation.pd_producer import pd_roles
+from atom.plugin.host_framework import HOST_FRAMEWORK_CONNECTOR
 
 
 def _config(kv_transfer_config, *, hf_config=None):
@@ -53,7 +53,7 @@ def pool_backend(monkeypatch):
 @pytest.mark.parametrize("role", ["worker", "scheduler"])
 def test_a_host_frameworks_connector_declares_nothing_and_is_never_built(role):
     """The registry answers as for a transport that is neither P/D nor an offload
-    tier; ATOM itself has no such connector to build or to offer."""
+    tier; ATOM itself has no such connector to build."""
     config = _config({"kv_connector": HOST_FRAMEWORK_CONNECTOR, "kv_role": "kv_both"})
 
     assert _names(config) == [HOST_FRAMEWORK_CONNECTOR]
@@ -71,9 +71,6 @@ def test_a_host_frameworks_connector_declares_nothing_and_is_never_built(role):
     assert not KVConnectorFactory.loads_early(config)
     with pytest.raises(RuntimeError, match="the framework ATOM is plugged into"):
         KVConnectorFactory.create_connector(config, role=role)
-    with pytest.raises(ValueError, match="available: ") as unknown:
-        KVConnectorFactory.canonical_name("NoSuchConnector")
-    assert HOST_FRAMEWORK_CONNECTOR not in str(unknown.value)
 
 
 @pytest.mark.parametrize("kv_transfer_config", [None, {}])
