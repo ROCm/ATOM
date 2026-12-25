@@ -1,6 +1,8 @@
 # DFlash2 fused KV write benchmark — gfx950
 
-- ATOM commit: `df2e218c2`
+- ATOM: PR #4125 (DFlash2) on main `7e080a74f`, measured 2026-12-25; the
+  kernel (`atom/model_ops/dflash2_kv_write.py`) and the benchmark script are
+  unchanged since then
 - AIter commit: `d311c9ab8c8c98567fb9cf798105f965ed7fd18f` (`rocm/atom-dev:latest`)
 - GPU: AMD Instinct MI350X (`gfx950`)
 - Command: `python benchmarks/dflash2_kv_write.py --warmup 50 --iterations 200`
