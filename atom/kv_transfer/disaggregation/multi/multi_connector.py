@@ -834,6 +834,13 @@ class MultiConnectorScheduler(KVConnectorSchedulerBase):
             return c.adjust_prefill_chunk_after_alloc(seq, chunk)
         return chunk
 
+    def cap_resumed_prefill_chunk(self, seq: Any, start: int, chunk: int) -> int:
+        # The hand-off boundary lives with the load's owner, as above.
+        c = self._load_owner(seq)
+        if c is not None and hasattr(c, "cap_resumed_prefill_chunk"):
+            return c.cap_resumed_prefill_chunk(seq, start, chunk)
+        return chunk
+
     def enqueue_state_loads(self, loads) -> bool:
         """First sub that can carry them owns them; False if none can.
 

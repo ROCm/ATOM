@@ -52,7 +52,6 @@ from atom.kv_transfer.disaggregation.types import (
     connector_metadata_has_work,
 )
 from atom.kv_transfer.offload import _block_gpu_connector
-from atom.kv_transfer.offload import _offload_common as offload_common
 from atom.kv_transfer.offload import config as offcfg
 from atom.kv_transfer.offload._block_gpu_connector import BlockGPUConnector
 from atom.kv_transfer.offload._offload_common import (
@@ -4644,17 +4643,14 @@ def test_unaligned_hbm_handoff_prefills_boundary_then_emits_load():
     assert lookup.cleared == []
 
 
-@pytest.mark.parametrize("keep", [False, True])
-def test_a_prefill_past_its_handoff_boundary_hands_off_again(monkeypatch, keep):
-    """OFFLOAD_KEEP_UNALIGNED_HIT: a hand-off prefill that ran past its boundary
-    (to an unaligned 10) hands off at the next one, 12, then loads; off, the
-    whole tier hit is dropped."""
-    monkeypatch.setattr(offload_common.envs, "OFFLOAD_KEEP_UNALIGNED_HIT", keep)
+def _overshot_handoff(keep: bool, min_load: int = 4):
+    """A hand-off armed at an HBM prefix of 6 (boundary 8, tier hit 24, chunk
+    4) whose prefill then ran to an unaligned 10."""
     sched = _scheduler()
+    sched._keep_unaligned_hit = keep
     sched.chunk_size = 4
-    sched._min_load_tokens = 4
-    lookup = _LookupClient(hit=24)
-    sched._lookup_client = lookup
+    sched._min_load_tokens = min_load
+    sched._lookup_client = _LookupClient(hit=24)
     seq = SimpleNamespace(
         id=659,
         num_prompt_tokens=28,
@@ -4668,8 +4664,19 @@ def test_a_prefill_past_its_handoff_boundary_hands_off_again(monkeypatch, keep):
     assert sched.should_park_for_load_after_alloc(seq) is False
     assert seq.offload_handoff_boundary_tokens == 8
     sched.build_connector_meta()
-
+    seq.num_cached_tokens = 7
+    # Resumed at 7: cut at the boundary 8 only with the switch on.
+    assert sched.cap_resumed_prefill_chunk(seq, 7, 8) == (1 if keep else 8)
     seq.num_cached_tokens = 10
+    return sched, seq
+
+
+@pytest.mark.parametrize("keep", [False, True])
+def test_a_prefill_past_its_handoff_boundary_hands_off_again(keep):
+    """OFFLOAD_KEEP_UNALIGNED_HIT: a hand-off prefill that ran past its boundary
+    (to an unaligned 10) hands off at the next one, 12, then loads; off, the
+    whole tier hit is dropped."""
+    sched, seq = _overshot_handoff(keep)
     assert sched.should_park_partial_prefill_for_load(seq) is False
     if not keep:
         assert str(seq.id) not in sched._handoff_loads
@@ -4678,7 +4685,7 @@ def test_a_prefill_past_its_handoff_boundary_hands_off_again(monkeypatch, keep):
         return
     assert str(seq.id) in sched._handoff_loads
     assert seq.offload_handoff_boundary_tokens == 12
-    assert sched.adjust_prefill_chunk_after_alloc(seq, 8) == 2
+    assert sched.cap_resumed_prefill_chunk(seq, 10, 8) == 2
     sched.build_connector_meta()
 
     seq.num_cached_tokens = 12
@@ -4688,6 +4695,20 @@ def test_a_prefill_past_its_handoff_boundary_hands_off_again(monkeypatch, keep):
     assert load.load_spec.lmcache_cached_tokens == 24
     assert seq.offload_loaded_tokens == 24
     assert "skip_unaligned_hbm_prefill" not in sched._perf_counters
+    # Once the load is armed, resumed chunks are no longer cut.
+    assert sched.cap_resumed_prefill_chunk(seq, 12, 8) == 8
+
+
+def test_a_prefill_past_its_handoff_boundary_drops_a_hit_below_min_load():
+    """The restart needs a loadable remainder: past the next boundary 12 only
+    12 tokens of the 24-token hit are left, one below the minimum load of 13,
+    so the hit is dropped as without the switch."""
+    sched, seq = _overshot_handoff(True, min_load=13)
+    assert sched.should_park_partial_prefill_for_load(seq) is False
+    assert str(seq.id) not in sched._handoff_loads
+    assert str(seq.id) not in sched._load_specs
+    assert sched._perf_counters["skip_tokens_unaligned_hbm_prefill"] == 14
+    assert "handoff_restarted" not in sched._perf_counters
 
 
 def test_unaligned_handoff_skips_if_boundary_remainder_is_too_small():

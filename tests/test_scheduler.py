@@ -20,7 +20,6 @@ from atom.kv_transfer.disaggregation.types import (
     SaveOperationId,
 )
 from atom.kv_transfer.offload._offload_common import OffloadSchedulerMixin
-from atom.model_engine import scheduler as sched_mod
 from atom.model_engine.early_load import EarlyLoadState
 from atom.model_engine.engine_stats import EngineStats
 from atom.model_engine.prefill_delayer import (
@@ -1525,20 +1524,17 @@ class TestSchedule:
         assert seq.num_cached_tokens == 6, "precondition: the load was applied"
         assert seq.prefix_cache_hit_tokens == 6
 
-    @pytest.mark.parametrize("keep", [False, True])
-    def test_a_resumed_handoff_prefill_stops_at_its_boundary(
-        self, seq_factory, monkeypatch, keep
-    ):
-        """An unaligned hand-off admitted with less budget than the gap to its
-        boundary (8 of 12) resumes only up to it with OFFLOAD_KEEP_UNALIGNED_HIT;
-        off, its next chunk crosses it, and the connector drops the tier hit."""
-        monkeypatch.setattr(sched_mod.envs, "OFFLOAD_KEEP_UNALIGNED_HIT", keep)
+    def test_a_resumed_handoff_prefill_stops_at_its_boundary(self, seq_factory):
+        """A hand-off admitted with less budget than the gap to its boundary
+        (8 of 12) resumes only up to it, and the pending-work probe sizes that
+        resumed chunk the same way, so a waiter that fits the rest of the
+        budget is admitted beside it."""
 
         class _Connector(_ConnectorStub):
             is_offload = True
 
-            def adjust_prefill_chunk_after_alloc(self, seq, chunk):
-                return max(1, min(chunk, 12 - seq.num_cached_tokens))
+            def cap_resumed_prefill_chunk(self, seq, start, chunk):
+                return min(chunk, 12 - start) if seq is handoff else chunk
 
             def should_park_partial_prefill_for_load(self, seq):
                 return False
@@ -1552,16 +1548,21 @@ class TestSchedule:
             )
         )
         sched.kv_connector = _Connector()
-        seq = seq_factory(list(range(20)))
-        sched.add(seq)
+        handoff = seq_factory(list(range(20)))
+        sched.add(handoff)
         batch1, _ = sched.schedule()
         assert list(batch1.num_scheduled_tokens) == [8]
-        seq.num_cached_tokens = 8
-        seq.is_partial_prefill = True
-        sched._partial_prefill_count += 1
+        _step(sched, batch1, [handoff.id])
+        assert handoff.is_partial_prefill and handoff.num_cached_tokens == 8
 
+        waiter = seq_factory(list(range(100, 104)))
+        sched.add(waiter)
+        assert sched._partial_prefill_chunks(8) == [(8, 4)]
+        probe = sched._probe_local_prefill_work(sched._prefill_limits())
+        assert probe[1:3] == (8, 1), "the waiter counts as admitted"
         batch2, _ = sched.schedule()
-        assert list(batch2.num_scheduled_tokens) == [4 if keep else 8]
+        assert list(batch2.req_ids) == [handoff.id, waiter.id]
+        assert list(batch2.num_scheduled_tokens) == [4, 4]
 
     def test_partial_prefill_ready_for_offload_load_moves_to_waiting(self):
         class _Connector(_ConnectorStub):

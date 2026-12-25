@@ -620,6 +620,8 @@ class OffloadSchedulerMixin(ABC):
     # The smallest tier hit worth loading; a scheduler sets its configuration's
     # value (`offcfg.min_load_tokens`) in `__init__`.
     _min_load_tokens: int = offcfg.DEFAULT_MIN_LOAD_TOKENS
+    # OFFLOAD_KEEP_UNALIGNED_HIT, read once in `_init_offload_statistics`.
+    _keep_unaligned_hit = False
     _tier_memo_steps = 32
     _tier_retry_steps = 32
     total_lookups_skipped_by_memo = 0
@@ -668,6 +670,7 @@ class OffloadSchedulerMixin(ABC):
         # tier hit instead of a fresh external-tier lookup.
         self.total_lookups_skipped_by_memo = 0
         self._init_tier_hit_memo()
+        self._keep_unaligned_hit = envs.OFFLOAD_KEEP_UNALIGNED_HIT
         # Early block-release observability. Populated by layouts that support
         # exact source-block leases; unsupported layouts leave these at 0.
         self.total_early_released_blocks = 0  # freed at request-finish, not save-gated
@@ -1103,6 +1106,23 @@ class OffloadSchedulerMixin(ABC):
         """
         return max(int(hbm), int(lmc))
 
+    def cap_resumed_prefill_chunk(self, seq, start: int, chunk: int) -> int:
+        """A resumed prefill chunk from `start`, cut at its unaligned hand-off's
+        boundary (OFFLOAD_KEEP_UNALIGNED_HIT); unchanged for any other request.
+
+        Admission cuts the hand-off's first chunk there, but a step with less
+        prefill budget left than the gap to the boundary admits a shorter one,
+        and the next chunk would cross it: the HBM prefix then ends inside a
+        chunk again and the whole tier hit is dropped. Reads state only, so the
+        scheduler's preview and its execution get the same cut.
+        """
+        if not self._keep_unaligned_hit or str(seq.id) not in self._handoff_loads:
+            return chunk
+        boundary = getattr(seq, "offload_handoff_boundary_tokens", None)
+        if boundary is None or boundary <= seq.num_cached_tokens:
+            return chunk
+        return min(chunk, int(boundary) - start)
+
     def should_park_partial_prefill_for_load(self, seq) -> bool:
         if not self._do_load:
             return False
@@ -1124,7 +1144,7 @@ class OffloadSchedulerMixin(ABC):
         if not should_load:
             if (
                 reason == "unaligned_hbm_prefill"
-                and envs.OFFLOAD_KEEP_UNALIGNED_HIT
+                and self._keep_unaligned_hit
                 and self._maybe_start_unaligned_handoff(seq, load_spec, hbm, lmc, chunk)
             ):
                 # The prefill ran past its boundary: hand off at the next one
