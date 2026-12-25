@@ -683,6 +683,20 @@ class UmbpL1Pool(KVBlockPool):
         self._published_hashes.pop(block_id, None)
         return gone
 
+    def _forget_all(self, block_ids: Sequence[int]) -> list[int]:
+        """`_forget` of every block one UMBP call took, in this order; the
+        hashes and image unit keys that call destroyed.
+
+        Named before any is forgotten: the eviction callback of a boundary
+        block spills its image (`spill_units`), which takes over the keys of an
+        older copy, whose units this same call may have taken too. By then
+        those say nothing here, though UMBP evicted them under their keys.
+        """
+        gone = [h for h in map(self._content_hash, block_ids) if h != -1]
+        for block_id in block_ids:
+            self._forget(block_id)
+        return gone
+
     def _check_evicted(self, mine: list[int], theirs: list[bytes]) -> None:
         if sorted(mine) != sorted(_hash(k) for k in theirs):
             raise RuntimeError(
@@ -862,8 +876,7 @@ class UmbpL1Pool(KVBlockPool):
             slots, evicted = self._reserve(count, need)
         else:
             slots, evicted = self._client.allocate(self.pool_id, count, need)
-        gone = [h for h in map(self._forget, slots) if h != -1]
-        self._check_evicted(gone, evicted)
+        self._check_evicted(self._forget_all(slots), evicted)
         self._stash.extend(slots)
         return bool(slots)
 
@@ -1117,6 +1130,8 @@ class UmbpL1Pool(KVBlockPool):
         # What UMBP destroyed to make room comes first, and on its own: a
         # fetch that stops early (a copy or a lower tier failed) has emptied
         # destinations it then did not fill, so they are not among `slots`.
+        # Each found before any is forgotten (`_forget_all`).
+        emptied = []
         for key in evicted:
             block_id = index.get(_hash(key))
             if block_id is None:
@@ -1126,7 +1141,8 @@ class UmbpL1Pool(KVBlockPool):
                     f"UMBP pool {self.pool_id}: local view diverged "
                     f"(UMBP evicted a block this view does not hold free)"
                 )
-            self._forget(block_id)
+            emptied.append(block_id)
+        self._forget_all(emptied)
         for i, block_id in enumerate(slots):
             h = hashes[i]
             current = index.get(h)
