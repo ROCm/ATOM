@@ -79,6 +79,7 @@ from atom.model_engine.model_setup import (
 )
 from atom.model_engine.output_transfer import D2HQueue
 from atom.model_engine.page_unit_checkpoint import (
+    STORES_BEHIND_DESCRIPTORS,
     PagedStateCheckpointSpec,
     published_page_unit_bytes,
 )
@@ -5244,6 +5245,17 @@ class ModelRunner:
         )
         if run_compute_draft_kv:
             self._compute_draft_kv(drafter, hidden_states, batch)
+        # getattr: a batch double may lack it, as `pool_progress_stamp` below.
+        stores = getattr(batch, "stores_behind_forward", ())
+        if stores:
+            # Right behind the state's last write: before a draft pass or the
+            # next batch writes it again, and before the fences below.
+            if not run_compute_draft_kv:
+                raise RuntimeError("a checkpoint behind a forward that wrote no state")
+            self._join_draft_kv()
+            self.state_builder.execute_paged_state_copies(
+                stores, (), descriptor_slot=STORES_BEHIND_DESCRIPTORS
+            )
         # Every KV write of this forward is enqueued; sampling is not needed.
         self._kv_after_forward()
         if pp_non_last or self._is_pure_middle_chunk(batch):

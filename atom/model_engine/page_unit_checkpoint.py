@@ -196,6 +196,12 @@ def published_page_unit_bytes(builder) -> int:
     return published
 
 
+#: The descriptor buffer of the stores that run behind a forward
+#: (`ScheduledBatch.stores_behind_forward`): the step's own, 0, may still be on
+#: its way up when they are laid out, and an offload tier counts its from 1.
+STORES_BEHIND_DESCRIPTORS = 1 << 16
+
+
 def checkpoint_copy_ops_per_batch(max_num_seqs: int) -> int:
     """PAGE checkpoint copies one batch's descriptor holds, stores and restores.
 
@@ -1227,6 +1233,7 @@ class PagedStateCheckpointCoordinator:
         self._resumed_from: dict[int, int] = {}
         self._stored_by: dict[int, list[int]] = {}
         self.checkpoints_demoted = 0
+        self.checkpoints_behind_end = 0  # `store_behind_forward`
         # The pool's image layer, where images that leave HBM are kept
         # (`pool_state_images.PoolStateImages`); its counters fold into
         # `checkpoint_fates`.
@@ -1538,6 +1545,31 @@ class PagedStateCheckpointCoordinator:
         stores, self._store_ops = self._store_ops, []
         return tuple(stores), restores
 
+    def store_behind_forward(
+        self, seq: Sequence, h: int, boundary_blocks: int
+    ) -> CheckpointStoreOp | None:
+        """Begin the store of a boundary `seq`'s forward in the batch being
+        built runs past; None when `h` is stored already or finds no units.
+
+        The copy runs behind that forward, out of the slot as the forward
+        leaves it, so only for a state that still holds the boundary whole there
+        (`BlockManager.boundary_behind_end`). Asked after the batch's own drain
+        (`take_checkpoint_ops`), whose copies run ahead of the forward; READY
+        when theirs are.
+        """
+        if not self.applies(seq) or seq.state_slot < 0:
+            return None
+        op = None
+        if not self.store.contains_or_pending(h):
+            op = self.store.begin_store(h, seq.state_slot, boundary_blocks)
+            if op is None:
+                self.checkpoints_dropped += 1
+                return None
+            self.checkpoints_kept += 1
+            self.checkpoints_behind_end += 1
+        self._stored_by.setdefault(id(seq), []).append(h)
+        return op
+
     def complete_previous_batch(self) -> None:
         self.store.complete_inflight()
         # The batch that carried these stores has been issued.
@@ -1737,6 +1769,8 @@ class PagedStateCheckpointCoordinator:
             "checkpoints_orphaned": self.checkpoints_orphaned,
             "checkpoints_demoted": self.checkpoints_demoted,
         }
+        if self.checkpoints_behind_end:
+            fates["checkpoints_behind_end"] = self.checkpoints_behind_end
         # `getattr`, not a direct call: `attach_offload` accepts anything that
         # answers `hashes`, and the tests attach a double that does not carry
         # counters. A missing `stats` means "no numbers to fold", not an error.

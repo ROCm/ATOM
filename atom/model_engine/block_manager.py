@@ -511,6 +511,9 @@ class BlockManager:
         self._state_checkpoint_cache: StateCheckpointCache = (
             self.paged_state_checkpoints or self.state
         )
+        # How far past a boundary a forward may end and still leave the state a
+        # resume there reads (`join_last_block`); 0: a forward ends on it.
+        self.behind_end_tokens = 0
         if self.num_state_transfer_slots:
             # `deallocate` then hands a transfer slot back to its own list.
             self.state.release_many = self._release_live_or_transfer_slots
@@ -3953,6 +3956,10 @@ class BlockManager:
         if not candidates:
             return 0
         target = min(candidates)
+        if self.behind_end_tokens and target == self.boundary_behind_end(
+            seq, start, end
+        ):
+            return 0  # Its image is copied behind the forward instead.
         # Beating the grid means an off-grid position chose this cut and the
         # grid would not have. `target < end` is the other half: at `end` the
         # chunk is not shortened and the cut cost nothing, and counting those
@@ -3971,6 +3978,60 @@ class BlockManager:
             else:
                 self.chunks_cut_for_end += 1
         return target
+
+    def join_last_block(self) -> str | None:
+        """ATOM_PREFILL_JOIN_LAST_BLOCK: let the forward that finishes a prompt
+        pass its last block boundary (`boundary_behind_end`). Returns why not,
+        else None."""
+        cache, rebuild = self.paged_state_checkpoints, self.state_rebuild
+        if cache is None or not cache.enabled or self.state_caches != (cache,):
+            return "no PAGE checkpoints of a per-request state"
+        if cache.readable_midstep:
+            return "the state is read inside a forward, which is never cut"
+        if self.state_offload is not None:
+            return "an offload tier takes the checkpoints"
+        if rebuild is None:
+            return "the state is not one of trailing positions alone"
+        spare = rebuild.tokens - rebuild.resume_read_tokens
+        if spare <= 0:
+            return "the state holds no position past what a resume reads"
+        self.behind_end_tokens = spare
+        return None
+
+    def boundary_behind_end(self, seq: Sequence, start: int, end: int) -> int:
+        """The prompt-end anchor a forward over `(start, end]` may run past, its
+        image copied behind it, or 0.
+
+        The state holds the last `StateRebuild.tokens` positions of a request,
+        and a resume reads `resume_read_tokens` back from where it resumes. A
+        forward that ends at most the difference past the anchor has written over
+        none of those, so the state it leaves serves the anchor as well as the
+        prompt's end; the positions above the anchor lie where the oldest ones
+        did, which no resume there reads. Only the forward that finishes a
+        first-time prompt: any other ends on its boundary (`checkpoint_cut`).
+        `start` is the cut's floor, as `checkpoint_cut` takes it.
+        """
+        anchor = seq.checkpoint_end_pos
+        if (
+            anchor
+            and end - anchor <= self.behind_end_tokens
+            and max(start, self.state_floor(seq) - 1) < anchor < end
+            and end == seq.num_tokens == seq.num_prompt_tokens
+            and seq.checkpoint_demand_pos <= anchor
+        ):
+            return anchor
+        return 0
+
+    def store_behind_forward(self, seq: Sequence, start: int, end: int):
+        """The store op of the anchor `seq`'s forward over `(start, end]` in the
+        batch being built runs past (`boundary_behind_end`), or None."""
+        pos = self.boundary_behind_end(seq, start, end)
+        if not pos:
+            return None
+        blocks = pos // self.hash_block_size
+        h = self._chain_to(seq, [], blocks)[-1]
+        seq.last_checkpoint_pos = pos
+        return self.paged_state_checkpoints.store_behind_forward(seq, h, blocks)
 
     def checkpoint_funnel(self) -> dict[str, int]:
         """Every stage a wanted checkpoint passes through, in order.

@@ -2439,6 +2439,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # N > 0 bounds at N on any engine whose tier counts its lanes; unset, 0 or
     # -1: seats alone.
     "ATOM_MAX_PARKED_LOADS": _max_parked_loads_env,
+    # A P/D producer whose per-request state holds only trailing positions (a
+    # DSpark draft window ring): the forward that finishes a prompt runs to its
+    # end instead of stopping at the last block boundary for the checkpoint, and
+    # the image of that boundary is copied behind it, out of a ring that still
+    # holds every row a resume there reads. A prompt it cannot do that for keeps
+    # its last block in a forward of its own. 0 (default): every prompt does.
+    "ATOM_PREFILL_JOIN_LAST_BLOCK": lambda: _flag_env("ATOM_PREFILL_JOIN_LAST_BLOCK"),
     # Memoise a waiting request's prefix walk across the per-tick probes (the
     # delayer, the DP chunk-cost estimate; `BlockManager.can_allocate_memoized`).
     # "0" re-walks every tick.
