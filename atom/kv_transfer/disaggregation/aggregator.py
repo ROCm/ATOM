@@ -228,15 +228,23 @@ class KVOutputAggregator:
                 )
 
         done_sending, _ = self._sending.drain()
+        done_recving, failed_recving = self._receiving.drain()
+        done_saving, _ = self._saving.drain()
+        done_loading, failed_loading = self._loading.drain()
+        done_connector_keys, failed_connector_keys = self._connector_completions.drain()
         unread_prefix = {
             req_id: min(self._unread_prefix.pop(req_id).values())
             for req_id, workers in list(self._unread_prefix.items())
             if len(workers) == self._world_size
         }
-        done_recving, failed_recving = self._receiving.drain()
-        done_saving, _ = self._saving.drain()
-        done_loading, failed_loading = self._loading.drain()
-        done_connector_keys, failed_connector_keys = self._connector_completions.drain()
+        # A retired send (chunked Mooncake retires through `pd_source_safe`)
+        # closes reports some worker never completed.
+        for req_id in done_sending | {
+            key[1]
+            for key in done_connector_keys | failed_connector_keys
+            if key[0] == "pd_source_safe"
+        }:
+            self._unread_prefix.pop(req_id, None)
         connector_completions = {
             ConnectorCompletion(
                 channel=key[0],

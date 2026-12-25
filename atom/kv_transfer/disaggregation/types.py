@@ -572,7 +572,7 @@ class KVConnectorOutput:
     # aggregator validates agreement and discards it on any worker failure.
     received_handoffs: dict[ReqId, PrefillHandoff] = field(default_factory=dict)
     # P/D producer: per sending request, how many leading source blocks no
-    # decode rank reads (ATOM_PD_FREE_UNREAD_PREFIX).
+    # decode rank reads.
     unread_prefix: dict[ReqId, int] = field(default_factory=dict)
 
     def is_empty(self) -> bool:

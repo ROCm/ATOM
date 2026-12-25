@@ -1512,10 +1512,11 @@ class EngineUtilityHandler:
             }
             if kv_pool is not None:
                 reusable = kv_pool.num_reusable_free
-                # Finished or aborted requests held whole until every connector
+                # Finished or aborted requests held until every connector
                 # releases them: a P/D decode pull, a whole-request offload
                 # save, or a load still writing into their blocks. Early-release
-                # offload leases are excluded.
+                # offload leases are excluded, and so are the leading blocks a
+                # P/D source returned early (gone from its table).
                 deferred_free = self.scheduler.deferred_free_blocks.values()
                 result |= {
                     "kv_blocks_used": kv_pool.num_used,
@@ -1526,10 +1527,7 @@ class EngineUtilityHandler:
                     "kv_blocks_vacant": kv_pool.num_free - reusable,
                     "requests_deferred_free": len(deferred_free),
                     "kv_blocks_deferred_free": physical_block_count(
-                        (
-                            seq.block_table[seq.released_prefix_blocks :]
-                            for seq in deferred_free
-                        ),
+                        (seq.block_table for seq in deferred_free),
                         kv_pool.num_blocks,
                     ),
                 }

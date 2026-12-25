@@ -3096,17 +3096,22 @@ class Scheduler:
 
     def _release_unread_prefix(self, req_id, blocks: int) -> None:
         """Free the first ``blocks`` source blocks of a finished request no decode
-        reads, while only its P/D send holds it (a pending save reads them all)."""
+        reads, while only its P/D send holds it (a pending save reads them all).
+        Once per request: the table no longer starts at block 0 afterwards."""
         seq = self._deferred_sequence(req_id)
         if (
             seq is None
             or blocks <= 0
-            or seq.released_prefix_blocks
+            or getattr(seq, "_unread_prefix_released", False)
             or getattr(seq, "_awaiting_aborted_load_cleanup", False)
             or self.kv_connector.deferring_legs(seq) != ("send",)
         ):
             return
+        # A stall-escaped save reads as no save leg; drop it, as `preempt` does,
+        # so it cannot later read blocks this hands back.
+        self._connector_release_stalled_save(seq)
         self.block_manager.release_unread_prefix(seq, blocks)
+        seq._unread_prefix_released = True
 
     def _save_abandon_timeout_s(self) -> float:
         """Seconds a deferred save may sit before reclamation, or 0 to disable.

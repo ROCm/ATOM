@@ -486,9 +486,6 @@ class Sequence:
         # `new_block_table` is main's: an array("i") rather than a list,
         # because every forward marshals these into the int32 buffer.
         self.block_table = new_block_table()
-        # Leading blocks of the table already back in the pool: a finished P/D
-        # source no decode reads (`BlockManager.release_unread_prefix`).
-        self.released_prefix_blocks = 0
         # Per-request state slots (filled by BlockManager.allocate()), indexing
         # the per-req cache tensors owned by ModelRunner (e.g. mamba_k_cache for
         # GDN). Empty = unallocated.

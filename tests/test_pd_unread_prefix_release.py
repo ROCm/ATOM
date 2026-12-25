@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""ATOM_PD_FREE_UNREAD_PREFIX on the producer's scheduler: a finished source the
+"""Unread-prefix release on the producer's scheduler: a finished source the
 decode skips the first k blocks of gives those k back once every decode rank
 asked, while its send holds the rest; the send's release frees only the rest."""
 
@@ -15,7 +15,10 @@ from conftest import MockConfig
 from atom.kv_transfer.disaggregation.aggregator import KVOutputAggregator
 from atom.kv_transfer.disaggregation.base import KVConnectorSchedulerBase
 from atom.kv_transfer.disaggregation.multi.multi_connector import MultiConnector
-from atom.kv_transfer.disaggregation.types import KVConnectorOutput
+from atom.kv_transfer.disaggregation.types import (
+    ConnectorCompletion,
+    KVConnectorOutput,
+)
 from atom.model_engine.engine_utility import EngineUtilityHandler
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import Sequence
@@ -36,6 +39,7 @@ class _Producer(KVConnectorSchedulerBase):
     def __init__(self):
         self.sending: set[str] = set()
         self.saving: set[str] = set()
+        self.stalled_releases: list = []
 
     def get_num_new_matched_tokens(self, seq):
         return 0, False
@@ -51,6 +55,9 @@ class _Producer(KVConnectorSchedulerBase):
         self.sending.discard(str(req_id))
 
     def source_blocks_released(self, seq): ...
+    def release_stalled_save(self, seq):
+        self.stalled_releases.append(seq.id)
+
     def should_defer_free(self, seq):
         return str(seq.id) in self.sending | self.saving
 
@@ -119,14 +126,17 @@ def test_a_send_only_source_frees_its_unread_prefix_and_keeps_it_hashed():
     # Still hashed and indexed: a later prompt over the same prefix hits them.
     assert all(pool.lookup(pool.block(b).hash) == b for b in table[:2])
     assert _refs(pool, table[2:]) == [1] * len(table[2:])
-    assert list(seq.block_table) == table and seq.id in sched.deferred_free_blocks
+    # The table keeps only what the source still holds.
+    assert list(seq.block_table) == table[2:] and seq.id in sched.deferred_free_blocks
+    # A save escaped through its stall must not read the returned blocks later.
+    assert sched.kv_connector.stalled_releases == [seq.id]
 
     _report(sched, finished_sending={seq.id})
 
     assert pool.num_free == start and pool.num_used == 0
     assert _refs(pool, table) == [0] * len(table)  # each block freed once
     assert seq.id not in sched.deferred_free_blocks
-    assert not seq.block_table and seq.released_prefix_blocks == 0
+    assert not seq.block_table
 
 
 def test_a_new_prompt_over_the_released_prefix_still_hits_it():
@@ -230,7 +240,8 @@ def test_nothing_is_freed_unless_only_the_send_holds_the_source(before, blocks):
 
     assert pool.num_free == free
     assert _refs(pool, table) == refs
-    assert seq.released_prefix_blocks == 0
+    assert list(seq.block_table) == ([] if before is _sent else table)
+    assert sched.kv_connector.stalled_releases == []
 
 
 def test_a_second_report_frees_nothing_more():
@@ -238,12 +249,13 @@ def test_a_second_report_frees_nothing_more():
     pool = sched.block_manager.kv
     start = pool.num_free
     seq = _finished(sched)
+    table = list(seq.block_table)
     _report(sched, unread_prefix={seq.id: 2})
     free = pool.num_free
 
     _report(sched, unread_prefix={seq.id: 3})
 
-    assert pool.num_free == free and seq.released_prefix_blocks == 2
+    assert pool.num_free == free and list(seq.block_table) == table[2:]
     _report(sched, finished_sending={seq.id})
     assert pool.num_free == start and pool.num_used == 0
 
@@ -291,6 +303,43 @@ def test_the_tp_aggregator_reports_the_fewest_once_every_worker_did():
 
     assert out.unread_prefix == {7: 2}
     assert agg.aggregate([KVConnectorOutput()] * 2).unread_prefix == {}
+    assert not agg._unread_prefix
+
+
+def _sent_by_both(req_id):
+    return [KVConnectorOutput(finished_sending={req_id})] * 2
+
+
+def _source_safe_on_both(req_id):
+    done = ConnectorCompletion("pd_source_safe", req_id, True)
+    return [KVConnectorOutput(connector_completions={done})] * 2
+
+
+@pytest.mark.parametrize("retire", [_sent_by_both, _source_safe_on_both])
+def test_a_retired_send_drops_a_report_only_some_workers_made(retire):
+    agg = KVOutputAggregator(world_size=2)
+    agg.aggregate([KVConnectorOutput(unread_prefix={7: 4}), KVConnectorOutput()])
+
+    agg.aggregate(retire(7))
+
+    assert not agg._unread_prefix
+    late = agg.aggregate([KVConnectorOutput(), KVConnectorOutput(unread_prefix={7: 2})])
+    assert late.unread_prefix == {}
+
+
+def test_a_last_report_with_the_send_completion_is_still_emitted():
+    agg = KVOutputAggregator(world_size=2)
+    agg.aggregate([KVConnectorOutput(unread_prefix={7: 4}), KVConnectorOutput()])
+
+    out = agg.aggregate(
+        [
+            KVConnectorOutput(finished_sending={7}),
+            KVConnectorOutput(finished_sending={7}, unread_prefix={7: 2}),
+        ]
+    )
+
+    assert out.unread_prefix == {7: 2} and out.finished_sending == {7}
+    assert not agg._unread_prefix
 
 
 def test_a_multi_connector_carries_its_producers_unread_prefix():

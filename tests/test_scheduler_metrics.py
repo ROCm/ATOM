@@ -345,9 +345,7 @@ def test_deferred_free_counts_shared_blocks_once():
         handler = EngineUtilityHandler(None, Queue(), scheduler=scheduler)
         assert handler.collect_metrics()["kv_blocks_deferred_free"] == 0
         scheduler.deferred_free_blocks = {
-            seq_id: SimpleNamespace(
-                block_table=new_block_table(table), released_prefix_blocks=0
-            )
+            seq_id: SimpleNamespace(block_table=new_block_table(table))
             for seq_id, table in enumerate(tables)
         }
         ranks[rank] = handler.collect_metrics()
