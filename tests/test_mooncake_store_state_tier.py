@@ -47,9 +47,8 @@ from atom.kv_transfer.disaggregation.types import (
     StateTouchId,
 )
 from atom.kv_transfer.offload import config as offcfg
-from atom.kv_transfer.offload._offload_common import StateOffloadFace
+from atom.kv_transfer.offload._offload_common import ForwardFence, StateOffloadFace
 from atom.kv_transfer.offload.chunked_scheduler import DENSE_PAGE_SOURCE_SAFE_CHANNEL
-from atom.kv_transfer.offload.hybrid.kimi_k3 import connector as k3_connector
 from atom.kv_transfer.offload.hybrid.kimi_k3.connector import STATE_TOUCH_CHANNEL
 from atom.kv_transfer.offload.hybrid.kimi_k3.staging import StagedTransfer
 from atom.kv_transfer.offload.hybrid.kimi_k3.state_object import TouchResult
@@ -652,15 +651,14 @@ def _state_meta(dispatched_at, *, stores=(), loads=()):
     return meta
 
 
-def test_a_store_dispatched_a_window_ago_packs_and_puts_nothing(k3_worker, monkeypatch):
+def test_a_store_dispatched_a_window_ago_packs_and_puts_nothing(
+    k3_worker, monkeypatch, forward_done
+):
     """The read window counts from the scheduler's stamp, where the engine's
     reclaim clock starts: a store a PP stage receives that late reads nothing,
     since the engine may have given its units to another request."""
     worker, _backend, store = k3_worker()
     tier, codec = worker._state_tier, worker._state_tier.codec
-    monkeypatch.setattr(
-        k3_connector, "record_save_fence", lambda: SimpleNamespace(synchronize=int)
-    )
     packed, pack = [], codec._staged.pack_units
     monkeypatch.setattr(
         codec._staged, "pack_units", lambda *a: (packed.append(a[1]), pack(*a))[1]
@@ -739,9 +737,9 @@ def test_a_stalled_save_is_called_stalled_inside_the_stores_window(cluster):
 
 @pytest.fixture
 def forward_done(monkeypatch):
-    """The state loads of a test about something else find their fence done."""
+    """The state transfers of a test about something else find their fence done."""
     done = SimpleNamespace(synchronize=lambda: None)
-    monkeypatch.setattr(k3_connector, "record_load_fence", lambda _owner: done)
+    monkeypatch.setattr(ForwardFence, "record", lambda _self: done)
 
 
 @pytest.mark.parametrize("broken", [None, "record", "wait"])

@@ -999,9 +999,10 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
 
     def _do_load_req(self, req: LMCacheReqMeta, *, producer_event=None) -> None:
         """`producer_event`: on side streams (`_fences_kv_loads`), the step's
-        fence, the event its saves get too, behind every forward enqueued
-        before this load; on the forward's stream None, the stream orders the
-        unpack."""
+        `forward_fence`, the event its saves get too, behind every forward
+        enqueued before this load; on the forward's stream None, the stream
+        orders the unpack. Waited for on the GPU by each unpack, not here: a
+        host wait would hold the store read behind the forward."""
         ls = req.load_spec
         assert ls is not None
         self._pin_in_place_stream()

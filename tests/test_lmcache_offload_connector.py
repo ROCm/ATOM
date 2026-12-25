@@ -56,9 +56,10 @@ from atom.kv_transfer.offload import _block_gpu_connector
 from atom.kv_transfer.offload import config as offcfg
 from atom.kv_transfer.offload._block_gpu_connector import BlockGPUConnector
 from atom.kv_transfer.offload._offload_common import (
+    ForwardFence,
     OffloadSchedulerMixin,
     SaveLifecycle,
-    wait_save_fence,
+    wait_forward_fence,
 )
 from atom.kv_transfer.offload.dense.connector import (
     DenseOffloadConnector,
@@ -4880,6 +4881,7 @@ def test_worker_unpins_only_lookups_without_an_emitted_load():
             self.unpinned.append(lookup_id)
 
     conn = LMCacheOffloadConnector.__new__(LMCacheOffloadConnector)
+    conn.forward_fence = ForwardFence()
     conn._do_load = True
     conn._do_save = False
     conn._engine = _Engine()
@@ -7137,6 +7139,7 @@ def _k3_worker(*, tier: bool = True) -> KimiK3OffloadConnector:
     phantom state-restore success. `tier=False` exercises that path.
     """
     c = KimiK3OffloadConnector.__new__(KimiK3OffloadConnector)
+    c.forward_fence = ForwardFence()
     c._joint_park = _JointPark()
     c._state_tier = SimpleNamespace(loads_unreported=set) if tier else None
     c._do_load = True
@@ -7780,6 +7783,7 @@ class TestCodecRefresh:
 
 def _touch_worker(tier):
     c = KimiK3OffloadConnector.__new__(KimiK3OffloadConnector)
+    c.forward_fence = ForwardFence()
     c._state_tier = tier
     c._touch_verdicts = {}
     c._warned_touch_failure = False
@@ -7821,8 +7825,7 @@ class TestConnectorTouches:
         )
         assert _reported(worker) == set(), "drained once"
 
-    def test_start_load_kv_touches(self, monkeypatch):
-        monkeypatch.setattr(DenseOffloadConnector, "start_load_kv", lambda s, m: None)
+    def test_start_load_kv_touches(self):
         worker = _touch_worker(
             SimpleNamespace(
                 codec=SimpleNamespace(touch=lambda h: TouchResult.REFRESHED)
@@ -8456,11 +8459,11 @@ class TestBothSavePathsKeepTheAsyncSaveContract:
             worker.start_load_kv(metadata)
         finally:
             self._join(worker)
-        state_fence, kv_fence = events
-        assert state_fence.stream is stream and kv_fence.stream is stream
-        assert submitted == [(op, (4, 5), state_fence)]
-        assert stored == [kv_fence]
-        assert log == ["record", "submit_store", "record", "synchronize", "store"]
+        (fence,) = events
+        assert fence.stream is stream
+        assert submitted == [(op, (4, 5), fence)]
+        assert stored == [fence]
+        assert log == ["record", "submit_store", "synchronize", "store"]
         assert terminals == [True]
 
     def test_a_kv_fence_that_raises_fails_the_save_once_before_it_reads(self):
@@ -8504,7 +8507,7 @@ class TestBothSavePathsKeepTheAsyncSaveContract:
 
     def test_a_state_store_handed_no_fence_fails_before_it_reads(self):
         with pytest.raises(ValueError):
-            wait_save_fence(None)
+            wait_forward_fence(None, "save")
         log = []
         codec = TestAStateStoreWaitsForTheCopyThatFillsItsUnits._Codec(log)
         tier = StateOffloadTier(codec)

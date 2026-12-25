@@ -17,11 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from time import monotonic
 from typing import Any
 
-from atom.kv_transfer.offload._offload_common import (
-    SaveLifecycle,
-    wait_load_fence,
-    wait_save_fence,
-)
+from atom.kv_transfer.offload._offload_common import SaveLifecycle, wait_forward_fence
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +38,6 @@ class StateOffloadTier:
         self,
         codec,
         *,
-        max_workers: int = 1,
         staging_lanes: int = 2,
     ) -> None:
         self.codec = codec
@@ -52,10 +47,10 @@ class StateOffloadTier:
         # store stuck in gather/D2H blocked every later load. Submit order
         # cannot overtake work already queued.
         self._load_executor = ThreadPoolExecutor(
-            max_workers=max_workers, thread_name_prefix="state-load"
+            max_workers=1, thread_name_prefix="state-load"
         )
         self._store_executor = ThreadPoolExecutor(
-            max_workers=max_workers, thread_name_prefix="state-store"
+            max_workers=1, thread_name_prefix="state-store"
         )
         # `staging_lanes` gates *concurrency* between the load and store lanes,
         # not standing HBM. `StagedTransfer._tls = threading.local()` keys the
@@ -122,7 +117,7 @@ class StateOffloadTier:
             oldest = min(self._store_submitted_at.values())
         return max(0.0, monotonic() - oldest)
 
-    def submit_store(self, op, unit_ids, ready_event, deadline=None) -> None:
+    def submit_store(self, op, unit_ids, producer_event, deadline=None) -> None:
         """Pack the checkpoint image in `unit_ids` for the tier, under `op`.
 
         `op` is a `StateStoreOperationId`; the bytes are keyed by
@@ -130,8 +125,8 @@ class StateOffloadTier:
         two attempts at one prefix write the same entry but settle their own
         pins.
 
-        `ready_event` is ordered after the copy that filled the units, and the
-        store waits on it before the packer reads them. The units are pinned by
+        `producer_event` is behind the copy that filled the units, and the store
+        waits on it before the packer reads them. The units are pinned by
         the engine for the length of this transfer, so nothing writes them after
         that copy. Past `deadline` (monotonic) the codec starts no read of
         them: the engine may have handed them to another request.
@@ -140,16 +135,16 @@ class StateOffloadTier:
             self._store_submitted_at[op] = monotonic()
         self._register(
             self._store_executor.submit(
-                self._do_store, op, unit_ids, ready_event, deadline
+                self._do_store, op, unit_ids, producer_event, deadline
             )
         )
 
     def submit_load(
-        self, req_id: str, h: int, slot: int, forward_fence, deadline=None
+        self, req_id: str, h: int, slot: int, producer_event, deadline=None
     ) -> None:
         """Fetch `h` into pool slot `slot` for the parked request `req_id`.
 
-        `forward_fence` is behind every forward enqueued before this load; the
+        `producer_event` is behind every forward enqueued before this load; the
         load waits on it, as the slot's previous owner may still have one running.
         Its own lane, so a load is never behind a backlog of stores. What the
         two lanes still share is the staging-memory budget; see `__init__`.
@@ -165,7 +160,7 @@ class StateOffloadTier:
                 req_id,
                 h,
                 slot,
-                forward_fence,
+                producer_event,
                 self._lane_clock(),
                 deadline,
             )
@@ -183,12 +178,12 @@ class StateOffloadTier:
             now = monotonic() if self._fence_since is None else self._fence_since
             return now - self._fence_waited_s
 
-    def _wait_forward_fence(self, forward_fence) -> None:
-        """`wait_load_fence` on the load thread, off the lane clock."""
+    def _wait_off_the_clock(self, producer_event) -> None:
+        """`wait_forward_fence` on the load thread, off the lane clock."""
         with self._lock:
             since = self._fence_since = monotonic()
         try:
-            wait_load_fence(forward_fence)
+            wait_forward_fence(producer_event, "load")
         finally:
             with self._lock:
                 self._fence_waited_s += monotonic() - since
@@ -221,7 +216,7 @@ class StateOffloadTier:
         # No thread reaches the codec any more: it may let its buffers go.
         self.codec.close()
 
-    def _do_store(self, op, unit_ids, ready_event, deadline) -> None:
+    def _do_store(self, op, unit_ids, producer_event, deadline) -> None:
         # `release_source` fires from `codec.put` once `pack`'s gather+D2H
         # drain, before `batched_put`: the GPU has stopped reading the units, so
         # they go back now instead of staying out of the pool across the CPU
@@ -233,7 +228,7 @@ class StateOffloadTier:
         )
         stored = False
         try:
-            wait_save_fence(ready_event)
+            wait_forward_fence(producer_event, "save")
             with self._staging_budget:
                 stored = bool(
                     self.codec.put(
@@ -304,9 +299,9 @@ class StateOffloadTier:
         req_id: str,
         h: int,
         slot: int,
-        forward_fence,
-        submitted_at=None,
-        deadline=None,
+        producer_event,
+        submitted_at: float,
+        deadline,
     ) -> None:
         # The bytes land in the committed slot, where the resuming request
         # reads them.
@@ -318,7 +313,7 @@ class StateOffloadTier:
         ok = False
         try:
             # Before the lane, so a store is never held behind this wait.
-            self._wait_forward_fence(forward_fence)
+            self._wait_off_the_clock(producer_event)
             with self._staging_budget:
                 # Measure the wait *after* acquiring the lane, not before. The
                 # semaphore acquire is the lane contention this metric exists to
@@ -327,15 +322,14 @@ class StateOffloadTier:
                 # `submitted_at` above the `with` timed only the executor-queue
                 # wait and was structurally blind to the acquire -- the one thing
                 # it was added to see. Now `waited_ms` spans both.
-                if submitted_at is not None:
-                    waited_ms = max(0.0, self._lane_clock() - submitted_at) * 1000.0
-                    if waited_ms >= _LOAD_WAIT_WARN_MS:
-                        logger.warning(
-                            "state offload: a state load waited %.0fms for its "
-                            "lane (oldest store outstanding %.1fs). This is TTFT.",
-                            waited_ms,
-                            self.oldest_store_age_s(),
-                        )
+                waited_ms = max(0.0, self._lane_clock() - submitted_at) * 1000.0
+                if waited_ms >= _LOAD_WAIT_WARN_MS:
+                    logger.warning(
+                        "state offload: a state load waited %.0fms for its "
+                        "lane (oldest store outstanding %.1fs). This is TTFT.",
+                        waited_ms,
+                        self.oldest_store_age_s(),
+                    )
                 ok = bool(self.codec.get(h, slot, deadline=deadline))
         except Exception:  # a failed load is a normal path
             # Same reasoning as `_do_store`, and here a miss is expected:

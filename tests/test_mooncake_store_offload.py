@@ -4875,23 +4875,38 @@ def _dispatch_loads(worker, loads):
     worker.start_load_kv(metadata)
 
 
+def _fence_events(monkeypatch, *, fail=False):
+    """The events the worker's `forward_fence` records, in order. `fail`: every
+    record raises, as on a sticky HIP error. A host wait marks its event."""
+    events = []
+
+    class Event:
+        host_waited = False
+
+        def record(self, _stream):
+            if fail:
+                raise RuntimeError("sticky HIP error")
+            events.append(self)
+
+        def synchronize(self):
+            self.host_waited = True
+
+    monkeypatch.setattr(torch.cuda, "Event", Event)
+    monkeypatch.setattr(torch.cuda, "current_stream", object)
+    return events
+
+
 @pytest.mark.parametrize("side", [False, True])
 def test_a_side_stream_load_takes_the_event_the_steps_saves_get(
     cluster, make_worker, monkeypatch, side
 ):
     """A step of middle prefill chunks returns at enqueue, and a request freed
     after it gives its blocks to the next load while that chunk still runs: on
-    side streams every load of a step gets the one event the dense dispatch
-    records for the step (`_record_step_fence`), the one its saves get; on the
-    forward's stream the loads get none, the stream orders the unpack."""
-    recorded = []
-
-    def record():
-        recorded.append(object())
-        return recorded[-1]
-
+    side streams every load of a step gets the step's one `forward_fence` event,
+    the one its saves get; on the forward's stream the loads get none, the
+    stream orders the unpack."""
+    recorded = _fence_events(monkeypatch)
     worker, _gpu = make_worker()
-    monkeypatch.setattr(worker, "_record_step_fence", record)
     if side:
         _side_stream(worker)
     seen = []
@@ -4915,25 +4930,26 @@ def test_a_side_stream_load_takes_the_event_the_steps_saves_get(
         kind: [kw for k, _, kw in seen if k == kind] for kind in ("load", "save")
     }
     assert by_kind["save"] == [event]
-    assert by_kind["load"] == ([event] * 2 if side else [{}, {}])
+    unfenced = {"producer_event": None}
+    assert by_kind["load"] == [event if side else unfenced] * 2
     # A step of loads only: on side streams its own event, else none recorded.
     _dispatch_loads(worker, [_load_req(3, hbm=0, lmc=16, block_ids=[0, 1, 2, 3])])
     wait_until(lambda: len(seen) == 4, "the next step's load")
     if side:
         assert len(recorded) == 2 and seen[3][2] == {"producer_event": recorded[1]}
     else:
-        assert len(recorded) == 1 and seen[3][2] == {}
+        assert len(recorded) == 1 and seen[3][2] == unfenced
 
 
-def test_a_side_stream_load_through_the_dispatch_unpacks_behind_the_steps_event(
+def test_a_side_stream_load_waits_for_the_steps_event_on_the_gpu_not_the_host(
     cluster, make_worker, monkeypatch
 ):
-    """The real dispatch into the real `_do_load_req`: the load lands, and its
-    unpack was handed the step's event."""
+    """The real dispatch into the real `_do_load_req`: the load lands, its
+    unpack was handed the step's event, and the load thread never waited for
+    it. A host wait would hold the store read behind the forward."""
     worker, gpu = make_worker()
     worker._do_save_req(_save_req(7, 16))
-    sentinel = object()
-    monkeypatch.setattr(worker, "_record_step_fence", lambda: sentinel)
+    events = _fence_events(monkeypatch)
     _side_stream(worker)
     load = _load_req(7, hbm=0, lmc=16, block_ids=[0, 1, 2, 3])
     _dispatch_loads(worker, [load])
@@ -4943,7 +4959,8 @@ def test_a_side_stream_load_through_the_dispatch_unpacks_behind_the_steps_event(
         "the load",
     )
     assert finished == {load.load_operation}
-    assert gpu.load_events and gpu.load_events == [sentinel] * len(gpu.load_events)
+    assert len(events) == 1 and not events[0].host_waited
+    assert gpu.load_events and gpu.load_events == [events[0]] * len(gpu.load_events)
 
 
 def test_a_lost_step_fence_fails_the_loads_and_the_saves_each_on_its_path(
@@ -4955,7 +4972,7 @@ def test_a_lost_step_fence_fails_the_loads_and_the_saves_each_on_its_path(
     # Stored first: an unfenced load would succeed and unpack.
     worker._do_save_req(_save_req(5, 16))
     gpu.calls.clear()
-    monkeypatch.setattr(worker, "_record_step_fence", lambda: None)
+    _fence_events(monkeypatch, fail=True)
     rejected = []
     monkeypatch.setattr(
         worker, "_record_save_failure", lambda req, **_kw: rejected.append(req.req_id)

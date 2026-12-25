@@ -4,9 +4,9 @@
 
 """An in-process offload load writes KV blocks or a state slot off the forward's
 stream, and their previous owner may still have a forward running that writes
-them. Every load path waits for the forwards before its dispatch, on its own
-thread, and fails when it cannot: the request re-prefills, under vLLM only with
-`kv_load_failure_policy=recompute`.
+them. Every load path off that stream waits for the forwards before its
+dispatch, on its own thread, and fails when it cannot: the request re-prefills,
+under vLLM only with `kv_load_failure_policy=recompute`.
 
 The Mooncake Store's state tier is covered in `test_mooncake_store_state_tier`.
 """
@@ -21,16 +21,30 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
-from test_lmcache_offload_v4_page_slot import _load_request, _sidecar_blob
+from test_lmcache_offload_v4_page_slot import (
+    _load_request,
+    _save_request,
+    _sidecar_blob,
+)
 from test_lmcache_offload_v4_page_slot import _worker as _dsv4_worker
 from wait_helpers import WAIT_S, wait_until
 
-from atom.kv_transfer.disaggregation.types import LoadOperationId, SaveOperationId
+from atom.kv_transfer.disaggregation.types import (
+    LoadOperationId,
+    SaveOperationId,
+    StateStoreOperationId,
+)
+from atom.kv_transfer.offload._offload_common import ForwardFence, wait_forward_fence
 from atom.kv_transfer.offload.dense.connector import DenseOffloadConnector
-from atom.kv_transfer.offload.hybrid.kimi_k3.connector import KimiK3OffloadConnector
+from atom.kv_transfer.offload.hybrid.dsv4.connector import DSV4_PAGE_SAVE_CHANNEL
+from atom.kv_transfer.offload.hybrid.kimi_k3.connector import (
+    STATE_INDEX_CHANNEL,
+    KimiK3OffloadConnector,
+)
 from atom.kv_transfer.offload.hybrid.kimi_k3.state_tier import StateOffloadTier
 from atom.kv_transfer.offload.hybrid.m3.connector import M3OffloadConnector
 from atom.kv_transfer.offload.hybrid.qwen.connector import QwenOffloadConnector
+from atom.kv_transfer.offload.kv_store.keys import DIGEST_BYTES
 from atom.kv_transfer.offload.metadata import (
     LMCacheOffloadMetadata,
     LMCacheReqMeta,
@@ -152,9 +166,15 @@ class _Engine:
 class _StateCodec:
     def __init__(self, gpu) -> None:
         self.gpu = gpu
+        self.stored = []
 
     def get(self, _h, slot, deadline=None) -> bool:
         self.gpu.write(("state", slot))
+        return True
+
+    def put(self, _h, unit_ids, on_source_released, deadline=None) -> bool:
+        self.stored.append(unit_ids)
+        on_source_released()
         return True
 
     def close(self) -> None:
@@ -171,8 +191,11 @@ def _kv_load(req_id, block):
     )
 
 
-def _path(worker, gpu, metadata, *, ids, writes, dispatch, close=None, unpinned=()):
+def _path(
+    worker, gpu, metadata, *, ids, writes, dispatch, lanes=1, close=None, unpinned=()
+):
     return SimpleNamespace(
+        lanes=lanes,
         worker=worker,
         gpu=gpu,
         metadata=metadata,
@@ -228,7 +251,7 @@ def _state(gpu, cls):
 
 
 def _joint(gpu, cls):
-    """One request restoring both legs, each with a fence of its own."""
+    """One request restoring both legs, each on a load thread of its own."""
     metadata = LMCacheOffloadMetadata()
     metadata.requests.append(_kv_load("r1", 10))
     metadata.state_loads = [("r1", 77, 3)]
@@ -238,7 +261,8 @@ def _joint(gpu, cls):
         metadata,
         ids=[metadata.requests[0].load_operation],
         writes=[("state", 3), ("kv", (10, 11))],
-        dispatch=["record", "submit", "record", "submit"],
+        dispatch=ONE_FENCE_TWO_LOADS,
+        lanes=2,
         unpinned=["r1"],
     )
 
@@ -316,18 +340,17 @@ def test_a_load_writes_nothing_until_the_forwards_before_it_finish(path):
     path.worker.start_load_kv(path.metadata)
     # The dispatch came back with the forward still running; now each load
     # thread waits for it.
-    lanes = path.dispatch.count("record")
     wait_until(
-        lambda: gpu.log.count("wait") >= lanes or gpu.misuse or gpu.writes,
+        lambda: gpu.log.count("wait") >= path.lanes or gpu.misuse or gpu.writes,
         "the loads' wait",
     )
     assert gpu.writes == [] and gpu.misuse == []
     gpu.finish()
     assert _finished(path) == (path.ids, set())
     assert set(gpu.writes) == path.writes and gpu.misuse == []
-    # Recorded before the loads were handed over, once per leg.
+    # Recorded once, before the loads were handed over.
     assert [e for e in gpu.log if e in ("record", "submit")] == path.dispatch
-    assert len(gpu.events) == lanes
+    assert len(gpu.events) == 1
 
 
 @pytest.mark.parametrize("broken", ["record", "wait"])
@@ -355,13 +378,21 @@ def _add_save(path):
     return save.save_operation
 
 
-@pytest.mark.parametrize("save_first", [False, True])
 @pytest.mark.parametrize("lost", [False, True])
-def test_a_steps_dense_loads_and_saves_share_one_fence(monkeypatch, save_first, lost):
-    """Whichever needs it first records it. Lost, it fails both, and each reports."""
+@pytest.mark.parametrize(
+    "leg, save_first",
+    # K3's state loads and DSV4's loads always go out ahead of the saves.
+    [("dense", False), ("dense", True), ("k3-joint", False), ("dsv4-both", False)],
+)
+def test_a_steps_loads_and_saves_share_one_fence(monkeypatch, leg, save_first, lost):
+    """Whichever needs it first records it. Lost, it fails all, and each reports."""
     gpu = PendingForward(monkeypatch)
-    path = _kv(gpu, DenseOffloadConnector)
+    path = PATHS[leg](gpu)
     saved = _add_save(path)
+    if leg == "k3-joint":
+        op = StateStoreOperationId(79, 1)
+        path.metadata.state_stores = [(op, (4, 5))]
+        codec = path.worker._state_tier.codec
     if save_first:
         path.metadata.requests.reverse()
     gpu.fail_records = int(lost)  # a second record would succeed
@@ -374,68 +405,86 @@ def test_a_steps_dense_loads_and_saves_share_one_fence(monkeypatch, save_first, 
     assert path.worker._engine.stored == ([] if lost else ["saved"])
     assert (output.failed_loading if lost else output.finished_loading) == path.ids
     assert set(gpu.writes) == (set() if lost else path.writes) and gpu.misuse == []
+    reported = {(c.channel, c.succeeded) for c in output.connector_completions}
+    if leg == "k3-joint":
+        assert codec.stored == ([] if lost else [(4, 5)])
+        assert (STATE_INDEX_CHANNEL, not lost) in reported
+    if leg == "dsv4-both":
+        assert (DSV4_PAGE_SAVE_CHANNEL, not lost) in reported
 
 
-@pytest.mark.parametrize("leg", ["dense", "k3-state", "dsv4-page", "plugin-kda"])
-def test_a_lost_fence_is_logged_once_until_one_is_recorded(
-    monkeypatch, caplog, request, leg
-):
+def test_a_dsv4_save_waits_on_its_snapshot_not_on_the_steps_fence(monkeypatch):
+    """The snapshot is gathered after the loads' event was recorded, and the save
+    reads the row it fills."""
     gpu = PendingForward(monkeypatch)
     gpu.finish()
-    if leg == "plugin-kda":
-        connector = object.__new__(request.getfixturevalue("plugin_connector"))
-        connector._kda_expect = set()
-        connector._kda_tier = SimpleNamespace(submit_load=lambda *_: None)
-        loads = SimpleNamespace(kda_loads=[KdaLoad("r1", 77, (3, 4), (10,))])
-        dispatch, close = (lambda: connector._dispatch_kda_loads(loads)), None
-    else:
-        path = PATHS[leg](gpu)
-        dispatch = lambda: path.worker.start_load_kv(path.metadata)
-        close = path.close
-    fence = "step fence" if leg == "dense" else "load fence"
+    path = _dsv4(gpu, page=True)
+    path.metadata.add_request(_save_request())
+    saves, submit = [], path.worker._save_executor.submit
+    path.worker._save_executor.submit = lambda *args: (
+        saves.append(args),
+        submit(*args),
+    )
+    path.worker.start_load_kv(path.metadata)
+    path.close()
+    fence, snapshot = gpu.events
+    ((_run, _req, producer_event, row, *_),) = saves
+    assert producer_event is snapshot is row.ready_event and fence is not snapshot
+
+
+@pytest.mark.parametrize("leg", ["dense", "k3-joint", "dsv4-page"])
+def test_a_lost_fence_is_logged_once_until_one_is_recorded(monkeypatch, caplog, leg):
+    """Each step records anew."""
+    gpu = PendingForward(monkeypatch)
+    gpu.finish()
+    path = PATHS[leg](gpu)
     logged = []
     for failures in (1, 1, 0, 1):
         gpu.fail_records = failures
-        dispatch()
-        logged.append(caplog.text.count(f"{fence} creation failed"))
-    if close:
-        close()
-    assert logged == [1, 1, 1, 2]
+        path.worker.start_load_kv(path.metadata)
+        logged.append(caplog.text.count("forward fence creation failed"))
+    path.close()
+    assert logged == [1, 1, 1, 2] and len(gpu.events) == 4
 
 
-def test_a_lost_fence_of_one_leg_does_not_silence_the_others(monkeypatch, caplog):
-    """The state leg records first. Its failures neither hide the KV leg's nor are
-    re-armed by the KV leg's successes."""
+def test_a_lost_fence_stays_lost_for_the_step(monkeypatch):
+    """No leg gets the last step's event, or one a later attempt recorded."""
+    gpu = PendingForward(monkeypatch)
+    fence = ForwardFence()
+    first = fence.record()
+    assert first is fence.record() is gpu.events[0]
+    fence.reset()
+    gpu.fail_records = 1
+    assert [fence.record(), fence.record()] == [None, None]
+    fence.reset()
+    assert fence.record() is gpu.events[2]
+    for transfer in ("load", "save"):
+        with pytest.raises(ValueError, match=f"a {transfer} was handed no"):
+            wait_forward_fence(None, transfer)
+
+
+def test_the_kv_leg_goes_out_when_a_state_leg_raises(monkeypatch):
     gpu = PendingForward(monkeypatch)
     gpu.finish()
     path = _joint(gpu, KimiK3OffloadConnector)
-    logged = []
-    for failures in (1, 1, 2, 2):
-        gpu.fail_records = failures
+
+    def raises(_metadata):
+        raise MemoryError
+
+    path.worker._start_state_loads = raises
+    with pytest.raises(MemoryError):
         path.worker.start_load_kv(path.metadata)
-        logged.append(
-            [caplog.text.count(f"{x} fence creation failed") for x in ("load", "step")]
-        )
     path.close()
-    assert logged == [[1, 0], [1, 0], [1, 1], [1, 1]]
+    assert gpu.writes == [("kv", (10, 11))]
 
 
-@pytest.mark.parametrize("leg", ["state", "dsv4"])
-def test_a_lost_separate_load_fence_leaves_the_steps_save_alone(monkeypatch, leg):
-    gpu = PendingForward(monkeypatch)
-    if leg == "dsv4":
-        path = _dsv4(gpu, page=True, slot=True)
-    else:
-        path = _state(gpu, KimiK3OffloadConnector)
-    saved = _add_save(path)
-    gpu.fail_records = 1  # the loads' fence, recorded first
-    path.worker.start_load_kv(path.metadata)
-    gpu.finish()
+def test_a_dense_save_without_a_fence_reads_nothing(monkeypatch):
+    path = _kv(PendingForward(monkeypatch), DenseOffloadConnector)
+    _add_save(path)
+    with pytest.raises(ValueError, match="no forward fence"):
+        path.worker._do_save_req(path.metadata.requests[-1], producer_event=None)
     path.close()
-    output = path.worker.get_finished()
-    assert output.failed_loading == path.ids and gpu.writes == []
-    assert output.finished_saving == {saved}
-    assert path.worker._engine.stored == ["saved"] and gpu.misuse == []
+    assert path.worker._engine.stored == []
 
 
 @pytest.mark.parametrize(
@@ -446,13 +495,29 @@ def test_a_store_load_is_fenced_only_off_the_forwards_stream(
     monkeypatch, cls, on_forward_stream
 ):
     """The forward's stream, the default, already orders it behind the forwards
-    enqueued before it. A worker may leave that stream on its own."""
+    enqueued before it. A worker that leaves that stream is handed the step's
+    fence and reads the store with the forward still running: every unpack waits
+    for the fence on the GPU, not the load thread. Without a fence it fails
+    before it reads."""
     gpu = PendingForward(monkeypatch)
     worker = cls.__new__(cls)
     if on_forward_stream is not None:
         worker.STAGES_ON_FORWARD_STREAM = on_forward_stream
     worker._do_load, worker._do_save = True, False
     worker._lock, worker._inflight_jobs = threading.Lock(), {}
+    worker.forward_fence, worker.chunk_size = ForwardFence(), 8
+    worker._in_place_tls = threading.local()
+
+    class Reached(Exception):
+        pass
+
+    def registered():
+        # Where the store read begins.
+        raise Reached
+
+    worker._registered = registered
+    terminals = []
+    worker._report_load_terminal = lambda _req, ok: terminals.append(ok)
     jobs = []
 
     def submit(*args, **kwargs):
@@ -461,12 +526,24 @@ def test_a_store_load_is_fenced_only_off_the_forwards_stream(
 
     worker._load_executor = SimpleNamespace(submit=submit)
     load = _kv_load("r1", 10)
+    load.chunk_hashes = bytes(DIGEST_BYTES)
     metadata = LMCacheOffloadMetadata()
     metadata.requests.append(load)
     worker.start_load_kv(metadata)
-    kwargs = {"producer_event": gpu.events[0]} if on_forward_stream is False else {}
+    fenced = on_forward_stream is False
+    assert len(gpu.events) == int(fenced)
+    kwargs = {"producer_event": gpu.events[0] if fenced else None}
     assert jobs == [((worker._guard, "load", worker._do_load_req, load), kwargs)]
-    assert len(gpu.events) == len(kwargs)
+    # The forward is still running: no host wait ahead of the store read.
+    with ThreadPoolExecutor(max_workers=1) as thread:
+        load_done = thread.submit(worker._do_load_req, load, **kwargs)
+        with pytest.raises(Reached):
+            load_done.result(timeout=WAIT_S)
+    gpu.finish()
+    assert "wait" not in gpu.log and gpu.misuse == [] and terminals == []
+    if fenced:
+        worker._do_load_req(load, producer_event=None)
+        assert terminals == [False]
 
 
 def test_a_load_with_nothing_to_transfer_waits_for_nothing(monkeypatch):
@@ -524,12 +601,45 @@ def plugin_connector(monkeypatch):
         delattr(sys.modules[package], name)
 
 
+def _plugin(cls, gpu, tier):
+    """The connector over its dense worker, and a step of it: `kda_loads`, and
+    with them one KV load."""
+    connector = object.__new__(cls)
+    connector._worker = _dense(gpu, DenseOffloadConnector)
+    connector._kda_tier = tier
+    connector._kda_expect, connector._kda_dense_done = set(), set()
+    connector._kda_results, connector._kda_join_waiting = {}, {}
+    connector._kda_error_blocks, connector._kda_error_reqs = set(), set()
+    connector._worker_state_load_failed = {}
+    connector._pending_kda_stores, connector._pending_release_ids = [], []
+    metadata_cls = sys.modules[cls.__module__].AtomOffloadMetadata
+
+    def step(kda_loads, kv_loads=()):
+        inner = LMCacheOffloadMetadata()
+        inner.requests.extend(kv_loads)
+        metadata = metadata_cls(inner, kda_loads=kda_loads)
+        connector._get_connector_metadata = lambda: metadata
+        connector.start_load_kv(SimpleNamespace(attn_metadata=None))
+
+    return connector, step
+
+
+def test_the_plugin_without_a_state_tier_starts_no_state_load(
+    monkeypatch, plugin_connector
+):
+    gpu = PendingForward(monkeypatch)
+    connector, step = _plugin(plugin_connector, gpu, None)
+    step([KdaLoad("r1", 77, (3, 4), (10,))])
+    connector._worker.close()
+    assert connector._kda_expect == set() and gpu.events == []
+
+
 @pytest.mark.parametrize("broken", [None, "record", "wait"])
 def test_the_plugins_state_loads_wait_for_the_forwards_before_them(
     monkeypatch, plugin_connector, broken
 ):
     """vLLM holds a freed request's blocks back only in some roles, so the
-    plugin's KDA leg fences its loads as the native state tier does."""
+    plugin's KDA leg waits on its worker's fence as the native state tier does."""
     gpu = PendingForward(monkeypatch)
     gpu.fail_records = int(broken == "record")
     gpu.fail_waits = broken == "wait"
@@ -540,23 +650,21 @@ def test_the_plugins_state_loads_wait_for_the_forwards_before_them(
 
     tier = KdaStateTier(SimpleNamespace(get=get))
     gpu.watch(tier._load_executor)
-    connector = object.__new__(plugin_connector)
-    connector._kda_tier = tier
-    connector._kda_expect, connector._kda_dense_done = set(), set()
-    connector._kda_results, connector._kda_join_waiting = {}, {}
-    connector._kda_error_blocks, connector._kda_error_reqs = set(), set()
-    connector._worker_state_load_failed = {}
-    connector._dispatch_kda_loads(SimpleNamespace(kda_loads=[]))
+    connector, step = _plugin(plugin_connector, gpu, tier)
+    step([])
     assert gpu.events == []
     loads = [KdaLoad("r1", 77, (3, 4), (10,)), KdaLoad("r2", 78, (5, 6), (20,))]
     try:
-        connector._dispatch_kda_loads(SimpleNamespace(kda_loads=loads))
+        step(loads, [_kv_load("r3", 30)])
         if broken is None:
-            wait_until(lambda: "wait" in gpu.log or gpu.writes, "the fence wait")
+            wait_until(
+                lambda: gpu.log.count("wait") == 2 or gpu.writes, "the fence waits"
+            )
             # The KV half has landed; the requests stay parked for this one.
             assert gpu.writes == [] and connector._join_kda({"r1", "r2"}) == set()
             gpu.finish()
         tier.close()
+        connector._worker.close()
     finally:
         gpu.finish()
     # Either way both requests wake, a failed one with the KV it invalidates.
@@ -564,8 +672,9 @@ def test_the_plugins_state_loads_wait_for_the_forwards_before_them(
     assert connector._kda_expect == set()
     assert connector._kda_error_reqs == ({"r1", "r2"} if broken else set())
     assert connector._kda_error_blocks == ({10, 20} if broken else set())
-    assert gpu.writes == ([] if broken else [("state", (3, 4)), ("state", (5, 6))])
-    assert gpu.misuse == []
+    written = {("state", (3, 4)), ("state", (5, 6)), ("kv", (30, 31))}
+    assert set(gpu.writes) == (set() if broken else written) and gpu.misuse == []
+    # One event for the KV load and both state loads.
     dispatched = [e for e in gpu.log if e in ("record", "submit")]
-    assert dispatched == ONE_FENCE_TWO_LOADS[broken == "record" :]
+    assert dispatched == ["record", *["submit"] * 3][broken == "record" :]
     assert len(gpu.events) == 1
