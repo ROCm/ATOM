@@ -217,7 +217,8 @@ def _exp1(r):
     where it is small (the race's far tail). The race verify's residual
     noise as the host oracle draws it (``race_stages._noise`` is its log2 on
     the device); the draft's is `_race_noise`, whose `_exp_var` is pinned op
-    for op to the device ``exp_var(word, bits=32)``."""
+    for op to the device
+    ``atom.mono.device.race.exp_var(word, bits=32)``."""
     ru = r.to(tl.uint32, bitcast=True)
     hi = ru >= 0x80000000
     v = (
@@ -787,7 +788,7 @@ def race_check_block(
     tp_group,
 ) -> None:
     """A debug check of a draft that stored its Markov logits ``l`` at its
-    race rows of ``work.store`` (the fused V4.1 draft head's race): the race
+    race rows of ``work.store`` (a fused draft head's race): the race
     of `race_sample_block` on those logits (``LOGITS_GIVEN``), its ids, q rows
     and ``(M, log Z)`` into ``check``'s buffers, tallied against the draft's
     at the race rows (``check.stats``). Given the same logits and seed the two
