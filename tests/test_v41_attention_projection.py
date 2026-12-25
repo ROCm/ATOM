@@ -11,6 +11,8 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from atom.model_ops.lora import add_grouped_lora
+
 
 @pytest.mark.parametrize("fused_attention", [False, True])
 @pytest.mark.parametrize("fused_woa", [False, True])
@@ -47,6 +49,7 @@ def test_attention_output_projection(fused_attention, fused_woa, leading_shape):
         "inverse_rope_group_quant": inverse,
         "batched_gemm_a8w8_mxscale_bpreshuffle": plain,
         "batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant": fused,
+        "add_grouped_lora": add_grouped_lora,
     }
     exec(  # noqa: S102 - execute production methods without GPU-only imports.
         compile(ast.Module(body=methods, type_ignores=[]), str(source), "exec"),

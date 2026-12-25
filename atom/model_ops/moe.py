@@ -83,6 +83,10 @@ from atom.model_ops.fused_moe.routed_rows import (
 )
 from atom.model_ops.fused_moe.shared_expert_dispatch import remap_topk_to_dispatch
 from atom.model_ops.fused_moe.shared_expert_staging import SharedExpertStaging
+from atom.model_ops.routed_expert_lora import (
+    fused_moe_with_adapters,
+    has_routed_adapters,
+)
 from atom.model_ops.topK import (
     init_aiter_topK_meta_data,
     is_rocm_aiter_fuse_routed_scaling_factor,
@@ -2613,6 +2617,20 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 "swiglu_limit": getattr(layer, "swiglu_limit", 10.0),
             }
 
+        if has_routed_adapters(layer):
+            # `unsupported_experts` refused these at startup.
+            assert self.fused_experts is None and x_scale is None
+            return fused_moe_with_adapters(
+                layer,
+                x,
+                topk_weights,
+                topk_ids,
+                expert_mask=layer.expert_mask,
+                num_local_tokens=scheduled_tokens_gpu,
+                swiglu_limit=moe_extra_args["swiglu_limit"],
+                hidden_pad=self.hidden_pad,
+                intermediate_pad=self.intermediate_pad or 0,
+            )
         if self.fused_experts is None:
             # Serves prefill as well as decode: the gfx1250 gluon kernel's
             # prefill bug is fixed, and process_weights_after_loading no longer

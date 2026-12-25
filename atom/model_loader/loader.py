@@ -253,6 +253,9 @@ def initialize_dummy_weights(model: nn.Module, mode: str) -> None:
                 data.view(torch.uint8).zero_()
             continue
         # mode == "xavier"
+        if ".lora_" in name:  # an adapter starts at zero, as under a real load
+            data.zero_()
+            continue
         dt = data.dtype
         if "input_scale" in name:
             data.fill_(1.0)

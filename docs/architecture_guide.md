@@ -333,8 +333,9 @@ runners report it as its own capability, ``checkpoint_format_weight_update``,
 which CoreManager and each engine check as they check a full-precision reload.
 A runner leaves the capability out of its report, and refuses such a sync
 before writing, under prefill context parallelism or pipeline parallelism, when
-a layer cannot restore its load-time layout after it, or when the checkpoint
-directory holds no safetensors. It also refuses one before writing when a
+the model carries LoRA adapters (a sync then writes those alone), when a layer
+cannot restore its load-time layout after it, or when the checkpoint directory
+holds no safetensors. It also refuses one before writing when a
 checkpoint tensor routes to a parameter the model does not have, and an update
 in the other format than the sync it is writing, either way round. A
 checkpoint-format sync completes only once every checkpoint tensor the load

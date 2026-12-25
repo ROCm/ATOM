@@ -8,6 +8,7 @@ import torch
 import torch.distributed as dist
 
 from atom.distributed.group_agreement import group_max_each
+from atom.model_ops.lora import carries_adapters
 from atom.process_env import expandable_segments
 from atom.rollout.weight_sync_record import is_calibrated
 from atom.utils.forward_context import reset_forward_context, set_kv_cache_data
@@ -58,6 +59,22 @@ def kv_release_refusal(runner) -> str | None:
     if runner.config.kv_transfer_config:
         return "a KV connector holds registrations for the pool"
     return runner.attn_metadata_builder.kv_release_refusal
+
+
+def weight_release_refusal(runner) -> str | None:
+    """Why *runner* must refuse a weight release before it touches storage. A
+    sleep that keeps the weights resident releases none."""
+    model = getattr(runner, "model", None)
+    if model is None or sleep_keeps_memory_resident(runner):
+        return None
+    if not carries_adapters(model):
+        return None
+    return (
+        "a weight sync of a model with LoRA adapters writes the adapters alone, so "
+        "its base has to stay as loaded. Keep the weights resident "
+        "(Config.sleep_keeps_memory_resident, with CUDA graphs) or release only the "
+        "KV cache"
+    )
 
 
 def _world_cpu_group():
@@ -244,6 +261,11 @@ class MemoryManagerMixin:
             reason = kv_release_refusal(self)
             if reason is not None:
                 raise RuntimeError(f"cannot release KV memory: {reason}")
+
+        if "weights" in tags:
+            reason = weight_release_refusal(self)
+            if reason is not None:
+                raise RuntimeError(f"cannot release the weights: {reason}")
 
         # Synchronize ALL GPU streams before releasing memory to prevent
         # use-after-free: the tokenIDProcessor.async_copy_stream may have
