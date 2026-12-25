@@ -619,6 +619,10 @@ pub struct DpSessionCacheConfig {
         skip_serializing_if = "is_default_ctx_ms_per_mtok"
     )]
     pub ctx_ms_per_mtok: f64,
+    /// Every decode worker (all URLs' DP ranks) is one lockstep instance: one context smooth
+    /// max, and late binding over all of them (`--dp-session-instance-group all`)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub group_all: bool,
 }
 
 impl Default for DpSessionCacheConfig {
@@ -631,6 +635,7 @@ impl Default for DpSessionCacheConfig {
             ctx_weight: 0.0,
             ctx_temp_ms: default_ctx_temp_ms(),
             ctx_ms_per_mtok: default_ctx_ms_per_mtok(),
+            group_all: false,
         }
     }
 }

@@ -55,6 +55,8 @@ pub(crate) struct AtomPairs {
     workers: Arc<WorkerRegistry>,
     /// Fixes D's rank when D's leg is sent (`--dp-session-late-bind`); None keeps the plan's.
     late_binder: Option<Arc<dyn LateDecodeBinder>>,
+    /// Late binding picks among every decode worker, not only the planned one's URL's ranks.
+    late_group_all: bool,
 }
 
 impl AtomPairs {
@@ -65,6 +67,7 @@ impl AtomPairs {
             mapping,
             workers,
             late_binder: None,
+            late_group_all: false,
         }
     }
 
@@ -73,15 +76,32 @@ impl AtomPairs {
         self
     }
 
-    /// The available ranks of `decode`'s instance, by DP rank. The context term's maximum
-    /// is over these, as at plan time over the planner's healthy ranks: an unavailable
-    /// rank's KV is not known to still be running.
+    /// Late binding over every decode worker (`--dp-session-instance-group all`).
+    pub(crate) fn with_late_group_all(mut self, all: bool) -> Self {
+        self.late_group_all = all;
+        self
+    }
+
+    /// The available ranks of `decode`'s instance (with `late_group_all`, every decode
+    /// worker of `decode`'s model and connection mode, as the planner's decode pool), by
+    /// URL and DP rank. The context term's maximum is over these, as at plan time over the
+    /// planner's healthy ranks: an unavailable rank's KV is not known to still be running.
     fn instance_ranks(&self, decode: &Arc<dyn Worker>) -> Vec<Arc<dyn Worker>> {
         let base = base_url(decode);
+        let same_pool = |rank: &Arc<dyn Worker>| {
+            rank.model_id() == decode.model_id()
+                && std::mem::discriminant(rank.connection_mode())
+                    == std::mem::discriminant(decode.connection_mode())
+        };
         let mut ranks: Vec<_> = (self.workers.get_decode_workers().into_iter())
-            .filter(|rank| base_url(rank) == base && rank.is_available())
+            .filter(|rank| {
+                // A worker at the planned URL may be another model's, registered there since.
+                same_pool(rank)
+                    && (self.late_group_all || base_url(rank) == base)
+                    && rank.is_available()
+            })
             .collect();
-        ranks.sort_by_key(|rank| rank.dp_rank());
+        ranks.sort_by_key(|rank| (base_url(rank), rank.dp_rank()));
         ranks
     }
 

@@ -549,6 +549,20 @@ impl DecodeCacheModel {
         Some(held)
     }
 
+    /// Claims `lease` on `worker`, moving it to `worker`'s instance model first when that is
+    /// another one (late binding across decode URLs); without a model for it, released.
+    pub(crate) fn claim_on(&self, lease: &mut CacheLease, worker: &Arc<dyn Worker>) {
+        let Some((instance, rank)) = self.instance(worker) else {
+            lease.release();
+            return;
+        };
+        if !Arc::ptr_eq(&instance, &lease.instance) {
+            lease.release();
+            lease.instance = instance;
+        }
+        lease.claim(rank);
+    }
+
     /// Forgets every instance: each is untrusted again until its ranks claim their capacity.
     pub(crate) fn clear(&self) {
         self.instances.clear();
@@ -647,7 +661,7 @@ pub(crate) fn ctx_terms(
         }
         let base = workers[first].base_url();
         let instance: Vec<usize> = (first..workers.len())
-            .filter(|&index| workers[index].base_url() == base)
+            .filter(|&index| cfg.group_all || workers[index].base_url() == base)
             .collect();
         let costs: Vec<f64> = instance.iter().map(|&index| ms(kv[index])).collect();
         let rises = smooth_max_rises(&costs, ms(prompt), cfg.ctx_temp_ms);

@@ -438,6 +438,7 @@ const CFG: DpSessionCacheConfig = DpSessionCacheConfig {
     ctx_weight: 0.0,
     ctx_temp_ms: 0.5,
     ctx_ms_per_mtok: 1.0,
+    group_all: false,
 };
 
 /// `dp_session(true, 4)` placing by a model that is trusted from its first request.
@@ -1443,4 +1444,86 @@ async fn a_context_term_change_is_counted_once_where_the_pick_binds() {
             assert_eq!(changed() - before, 1, "the decode leg");
         }
     }
+}
+
+/// Two decode URLs, `count` labelled ranks each, numbered from 0 per URL (vLLM hybrid LB).
+fn two_urls(count: usize, seats: usize, pool: usize) -> Vec<Arc<dyn Worker>> {
+    let labels: HashMap<_, _> = [
+        (MAX_NUM_SEQS_LABEL.to_string(), seats.to_string()),
+        (MAX_POOL_TOKENS_LABEL.to_string(), pool.to_string()),
+    ]
+    .into();
+    ["grpc://d1:8200", "grpc://d2:8200"]
+        .into_iter()
+        .flat_map(|url| {
+            let labels = labels.clone();
+            (0..count).map(move |rank| {
+                let worker = DPAwareWorkerBuilder::new(url, rank, count)
+                    .worker_type(WorkerType::Decode)
+                    .labels(labels.clone())
+                    .build();
+                Arc::new(worker) as Arc<dyn Worker>
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn the_instance_group_all_takes_one_smooth_max_over_every_decode_url() {
+    let workers = two_urls(2, 32, 1_000);
+    let kv = [4_000_000, 3_900_000, 1_000_000, 900_000];
+    let all = DpSessionCacheConfig {
+        group_all: true,
+        ..ctx_cfg(200.0)
+    };
+    let terms = ctx_terms(&workers, &kv, 20_000, &all);
+    let pooled = smooth_max_rises(&kv.map(ms), ms(20_000), 0.5);
+    for (term, rise) in terms.iter().zip(pooled) {
+        assert!(
+            (term - 200.0 * rise).abs() <= 1e-9 * term.abs().max(1.0),
+            "{terms:?}"
+        );
+    }
+    // Per URL (the default), d2's busiest rank sets d2's own max.
+    let per_url = ctx_terms(&workers, &kv, 20_000, &ctx_cfg(200.0));
+    assert!(per_url[2] > 100.0 * terms[2], "{per_url:?} {terms:?}");
+}
+
+/// With the group, the decode leg binds across URLs: the lease moves to the picked worker's
+/// own URL model and claims its per-URL rank there.
+#[tokio::test]
+async fn the_instance_group_all_late_binds_across_decode_urls() {
+    let cfg = DpSessionCacheConfig {
+        group_all: true,
+        ..CFG
+    };
+    let (policy, workers) = (by_cfg(cfg, true), two_urls(2, 32, 10_000_000));
+    let model = policy.decode_cache().unwrap().clone();
+    let tokens = prompt(5, 40_000);
+    // d2 rank 1 caches the prompt.
+    let mut ended = policy.decode_lease(&tokens, &workers[3]).unwrap();
+    model.claim_on(&mut ended, &workers[3]);
+    ended.sent();
+    drop(ended);
+    let session = headers("cross", None);
+    // Planned on d1 rank 0; the lease was taken in d1's model.
+    let mut lease = policy.decode_lease(&tokens, &workers[0]).unwrap();
+    let binder = policy.late_binder().unwrap();
+    let pick = binder
+        .rebind(
+            &workers,
+            &workers[0],
+            &tokens,
+            Some(&session),
+            Some(&mut lease),
+        )
+        .await;
+    assert_eq!(pick, Some(3));
+    assert_eq!(lease.rank(), Some(1));
+    let units = model.units(&tokens);
+    assert_eq!(units_held(&model, &workers[3], &units).0, units.len());
+    assert_eq!(units_held(&model, &workers[1], &units), (0, 0));
+    lease.sent();
+    drop(lease);
+    assert_eq!(units_held(&model, &workers[3], &units), (0, units.len()));
 }

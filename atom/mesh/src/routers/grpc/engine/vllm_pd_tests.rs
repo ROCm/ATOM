@@ -1881,4 +1881,233 @@ mod late_bind {
             .collect();
         assert_eq!(bound, ["1"], "{text}");
     }
+
+    /// With the instance group, the binder is offered every decode URL's ranks, and D's leg
+    /// goes to the picked worker's own URL with its per-URL rank.
+    #[tokio::test]
+    async fn the_instance_group_all_sends_decode_to_another_url() {
+        let p = spawn_mock(Behavior::Prefill {
+            delay_ms: 0,
+            finish_reason: "length",
+        })
+        .await;
+        let mut decodes = Vec::new();
+        for _ in 0..2 {
+            let d = spawn_mock(Behavior::Decode {
+                tokens: vec![1],
+                delay_ms: 0,
+                then_hang: false,
+            })
+            .await;
+            decodes.push(d);
+        }
+        let bport = spawn_bootstrap(&[(0, "eng-p")]).await;
+        let pw = prefill_worker(&p, bport);
+        let registry = Arc::new(WorkerRegistry::new());
+        let mut dw: Vec<Arc<dyn Worker>> = Vec::new();
+        for d in &decodes {
+            for rank in 0..2 {
+                let worker =
+                    DPAwareWorkerBuilder::new_with_type(&d.url, rank, 2, WorkerType::Decode)
+                        .connection_mode(ConnectionMode::Grpc { port: None })
+                        .runtime_type(RuntimeType::Vllm)
+                        .build();
+                let worker = Arc::new(worker) as Arc<dyn Worker>;
+                registry.register(worker.clone());
+                dw.push(worker);
+            }
+        }
+        dw.sort_by_key(|w| (w.base_url().to_string(), w.dp_rank()));
+        // Another model's decode and an HTTP decode are not in this request's pool.
+        for (url, model, mode) in [
+            (
+                "grpc://other:1",
+                "other-model",
+                ConnectionMode::Grpc { port: None },
+            ),
+            ("http://http-decode:1", "", ConnectionMode::Http),
+        ] {
+            let mut builder = DPAwareWorkerBuilder::new_with_type(url, 0, 1, WorkerType::Decode)
+                .connection_mode(mode)
+                .runtime_type(RuntimeType::Vllm);
+            if !model.is_empty() {
+                builder = builder.model_id(model);
+            }
+            registry.register(Arc::new(builder.build()) as Arc<dyn Worker>);
+        }
+        let binder = Arc::new(FixedBinder {
+            pick: Some(3),
+            offered: Mutex::default(),
+        });
+        let pairs = AtomPairs::new(registry, AtomPdRankMappingPolicy::None)
+            .with_late_binder(binder.clone())
+            .with_late_group_all(true);
+        let info = fetch_vllm_prefill_info(
+            std::slice::from_ref(&pw),
+            &reqwest::Client::new(),
+            PrefillTransport::Grpc,
+        )
+        .await
+        .unwrap();
+        let mut adapter = VllmAdapter::new(Arc::new(info));
+        adapter.pull_after_prefill = true;
+        let engine = GrpcEngine::with_atom_pairs(pairs).with_vllm_mooncake(Arc::new(adapter));
+        let plan = pair(&pw, &dw[0]);
+        let items = collect(dispatch(&engine, &plan, &mut payload(false)).await.unwrap()).await;
+        assert!(matches!(
+            items.last(),
+            Some(Ok(TokenChunk::Complete { .. }))
+        ));
+        assert_eq!(*binder.offered.lock().unwrap(), [4]);
+        let (planned, picked) = if dw[0].base_url() == decodes[0].url {
+            (&decodes[0], &decodes[1])
+        } else {
+            (&decodes[1], &decodes[0])
+        };
+        assert_eq!(planned.request_count(), 0);
+        assert_eq!(picked.request(0).data_parallel_rank, Some(1));
+        assert_eq!(
+            kv(&picked.request(0))["transfer_id"],
+            kv(&p.request(0))["transfer_id"]
+        );
+        assert!(dw.iter().all(|w| w.load() == 0));
+    }
+    /// With the instance group, the planned URL going down while P runs and the cache
+    /// model still cold: D's leg goes to a live rank of the remaining URL, never back to
+    /// the planned one, even when another model's worker is registered at the planned
+    /// rank's address meanwhile; with no rank of the request's model left, a 503.
+    #[tokio::test]
+    async fn the_instance_group_moves_decode_off_a_planned_url_that_left_during_prefill() {
+        // (another model at the planned address, the remaining URL up)
+        for (reused, remaining_up) in [(false, true), (true, true), (true, false)] {
+            planned_url_leaves_during_prefill(reused, remaining_up).await;
+        }
+    }
+
+    async fn planned_url_leaves_during_prefill(reused: bool, remaining_up: bool) {
+        use crate::config::DpSessionCacheConfig;
+        use crate::core::steps::worker::local::MAX_POOL_TOKENS_LABEL;
+        use crate::policies::{LoadBalancingPolicy, SessionAffinityPolicy};
+
+        let case = (reused, remaining_up);
+        let p = spawn_mock(Behavior::Prefill {
+            delay_ms: 200,
+            finish_reason: "length",
+        })
+        .await;
+        let mut decodes = Vec::new();
+        for _ in 0..2 {
+            decodes.push(
+                spawn_mock(Behavior::Decode {
+                    tokens: vec![1],
+                    delay_ms: 0,
+                    then_hang: false,
+                })
+                .await,
+            );
+        }
+        let bport = spawn_bootstrap(&[(0, "eng-p")]).await;
+        let pw = prefill_worker(&p, bport);
+        let registry = Arc::new(WorkerRegistry::new());
+        let labels: std::collections::HashMap<_, _> =
+            [(MAX_POOL_TOKENS_LABEL.to_string(), "1000000".to_string())].into();
+        let decode_rank = |url: &str, rank: usize, model: &str| -> Arc<dyn Worker> {
+            Arc::new(
+                DPAwareWorkerBuilder::new_with_type(url, rank, 2, WorkerType::Decode)
+                    .connection_mode(ConnectionMode::Grpc { port: None })
+                    .runtime_type(RuntimeType::Vllm)
+                    .model_id(model)
+                    .labels(labels.clone())
+                    .build(),
+            )
+        };
+        let mut dw: Vec<Arc<dyn Worker>> = Vec::new();
+        for d in &decodes {
+            for rank in 0..2 {
+                let worker = decode_rank(&d.url, rank, "a");
+                registry.register(worker.clone());
+                dw.push(worker);
+            }
+        }
+        dw.sort_by_key(|w| (w.base_url().to_string(), w.dp_rank()));
+        // A cold model: the trust gate is on and nothing was claimed yet.
+        let policy = Arc::new(SessionAffinityPolicy::dp_session_with(
+            true,
+            4,
+            Some(DpSessionCacheConfig::default()),
+            true,
+        ));
+        let pairs = AtomPairs::new(registry.clone(), AtomPdRankMappingPolicy::None)
+            .with_late_binder(policy.clone())
+            .with_late_group_all(true);
+        let info = fetch_vllm_prefill_info(
+            std::slice::from_ref(&pw),
+            &reqwest::Client::new(),
+            PrefillTransport::Grpc,
+        )
+        .await
+        .unwrap();
+        let mut adapter = VllmAdapter::new(Arc::new(info));
+        adapter.pull_after_prefill = true;
+        let engine = GrpcEngine::with_atom_pairs(pairs).with_vllm_mooncake(Arc::new(adapter));
+        let plan = pair(&pw, &dw[0]);
+        let mut request = payload(false);
+        request.token_ids = (0..4_096).collect();
+        let lease = policy.decode_lease(&request.token_ids, &dw[0]);
+        assert!(lease.is_some());
+        let run = tokio::spawn(async move {
+            let ctx = DispatchContext {
+                tokenizer: &MockTokenizer::new(),
+                headers: None,
+            };
+            let loads = PlanLoads::reserve(&plan, None)
+                .with_decode_kv_tokens(4)
+                .attach_decode_lease(lease);
+            let handle = engine.dispatch(&plan, loads, &mut request, ctx).await?;
+            Ok::<_, EngineError>(collect(handle).await)
+        });
+        wait_until(|| p.request_count() == 1).await;
+        // The planned URL's ranks leave while P runs.
+        dw[0].set_healthy(false);
+        dw[1].set_healthy(false);
+        let mut other_model = None;
+        if reused {
+            // Another model comes up at the planned rank's address.
+            registry.remove(&registry.reserve_id_for_url(dw[0].url()));
+            let worker = decode_rank(dw[0].base_url(), 0, "b");
+            registry.register(worker.clone());
+            other_model = Some(worker);
+        }
+        if !remaining_up {
+            dw[2].set_healthy(false);
+            dw[3].set_healthy(false);
+        }
+        let outcome = run.await.unwrap();
+        let (planned, remaining) = if dw[0].base_url() == decodes[0].url {
+            (&decodes[0], &decodes[1])
+        } else {
+            (&decodes[1], &decodes[0])
+        };
+        assert_eq!(
+            planned.request_count(),
+            0,
+            "{case:?}: D's leg went to a URL that left, or to another model there"
+        );
+        if remaining_up {
+            let items = outcome.unwrap();
+            assert!(
+                matches!(items.last(), Some(Ok(TokenChunk::Complete { .. }))),
+                "{case:?}"
+            );
+            assert_eq!(remaining.request_count(), 1, "{case:?}");
+        } else {
+            assert!(
+                matches!(outcome, Err(EngineError::Http { status, .. }) if status == http::StatusCode::SERVICE_UNAVAILABLE),
+                "{case:?}: {outcome:?}"
+            );
+            assert_eq!(remaining.request_count(), 0, "{case:?}");
+        }
+        assert!(dw.iter().all(|w| w.load() == 0 && w.kv_tokens() == 0));
+        assert!(other_model.is_none_or(|w| w.load() == 0));
+    }
 }
