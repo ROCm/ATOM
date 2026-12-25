@@ -51,7 +51,7 @@ BUILDERS = tuple(
 # them, and the hi path's, the contract harness's model path), but aiter's
 # cache keys every variable its sources read by name, so a new one there is
 # declared here (tests/compile_only/test_mono_runner_aot_builders.py)
-ENV = ("ARCH", "HSA_CU_MASK", "HSA_XNACK", "MODEL")
+ENV = ("ARCH", "HSA_XNACK", "MODEL")
 
 # filed under the sources every V4.1 build's JIT key carries (``sources``)
 KERNELS = aot_keys.step_kernels(
@@ -106,9 +106,10 @@ def preloader(plan, widths) -> AotPreloader:
     return AotPreloader(KERNELS, preload_keys(plan, widths))
 
 
-def start(plan, config, what: str) -> AotPreloader | NoPreload | None:
+def start(plan, config, what: str, takes=None) -> AotPreloader | NoPreload | None:
     """``plan``'s preloader at the widths of ``config``'s graphs it runs
-    (``graph_rows``), started; None where it is switched off or runs no
+    (``graph_rows``) and its model routes to its runner (``takes(rows)``;
+    None: every one), started; None where it is switched off or runs no
     width; a ``NoPreload`` where it cannot start (logged), so the rank still
     votes with its peers (``aot_keys.start``): the runner then builds every
     step where it is created, as without it."""
@@ -116,6 +117,7 @@ def start(plan, config, what: str) -> AotPreloader | NoPreload | None:
         return None
     try:
         widths = plan_widths(plan, graph_rows(config, plan.block_rows))
+        widths = [w for w in widths if takes is None or takes(w)]
         return preloader(plan, widths).start() if widths else None
     except Exception:
         logger.exception("%s: AOT preload not started; built at creation", what)

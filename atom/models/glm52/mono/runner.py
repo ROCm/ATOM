@@ -343,11 +343,13 @@ def _gate_shared(op, gated: dict | None) -> None:
     they were 75 compiles of one kernel: FlyDSL traces a launcher at every
     compile, even on a disk-cache hit (~0.6 s each, ~46 s a width at TP8).
     ``gated`` is one runner's: its process's environment, which the build
-    also reads, does not change under it."""
-    build = getattr(op, "build_args", None)
-    if gated is None or build is None:
+    also reads, does not change under it; None (an op outside a runner): its
+    own gated. An op held to a table must name its build: one that did not
+    would compile every layer again."""
+    if gated is None:
         _gate(op)
         return
+    build = op.build_args
     launch = gated.get(build)
     if launch is not None:
         op.launch = launch

@@ -44,24 +44,30 @@ def _record_step_kernels(monkeypatch, module):
     monkeypatch.setattr(module, "StepMailboxes", lambda *args, **kwargs: None)
 
 
-def test_v41_install_starts_a_preloader_for_the_target_and_the_draft(load, monkeypatch):
+@pytest.mark.parametrize("standalone", [False, True])
+def test_v41_install_starts_a_preloader_for_the_target_and_the_draft(
+    load, monkeypatch, standalone
+):
     module = load("atom.models.deepseek_v41.mono.dispatch")
     aot = load("atom.models.deepseek_v41.mono.runner_aot")
     gfx1250 = load("atom.models.deepseek_v41.mono.gfx1250")
 
     def plan(name):
-        return lambda *args: SimpleNamespace(name=name)
+        return lambda *args: SimpleNamespace(name=name, tp=2, dp=1)
 
-    started = []
+    started, takes = [], {}
 
-    def start(plan, config, what):
+    def start(plan, config, what, rows=None):
         started.append((plan.name, what))
+        takes[plan.name] = rows
         return f"{plan.name} preloader"
 
     monkeypatch.setattr(aot, "start", start)
     monkeypatch.setattr(gfx1250, "enabled", lambda: False)
     monkeypatch.setattr(module, "dp_attention_ranks", lambda config: 1)
-    monkeypatch.setattr(module, "_standalone_indexer", lambda *args: False)
+    monkeypatch.setattr(module, "_standalone_indexer", lambda *args: standalone)
+    monkeypatch.setattr(module, "_index_deployment", lambda *args: (None, "index"))
+    monkeypatch.setattr(module, "_with_indexer", lambda decoder, *args: decoder)
     monkeypatch.setattr(module, "config_refusal", lambda *args, **kwargs: None)
     monkeypatch.setattr(module, "atom_refusal", lambda config: None)
     monkeypatch.setattr(module, "target_plan", plan("target"))
@@ -79,8 +85,24 @@ def test_v41_install_starts_a_preloader_for_the_target_and_the_draft(load, monke
         object(), object(), drafter, metadata_builder=builder
     )
     assert started == [("target", "V4.1 mono"), ("draft", "V4.1 mono draft")]
+    # the target's widths the native layers take are not preloaded: at TP2,
+    # those from 40 rows with the standalone indexer (``layer_rows_supported``)
+    assert takes["target"](39) and takes["target"](40) == (not standalone)
+    assert takes["draft"] is None
     assert decoder.kwargs["preloader"] == "target preloader"
     assert drafter.model.args[3] == "draft preloader"
+
+
+def test_v41_model_routes_the_rows_its_preload_takes(load):
+    module = load("atom.models.deepseek_v41.mono.dispatch")
+    plan = SimpleNamespace(tp=2, dp=1, max_rows=48, block_rows=0)
+    model = module.MonoDecodeModel(
+        None, None, plan, None, None, derived=object(), index_workspace=object()
+    )
+    rows = (39, 40, 48)
+    routed = [model.layer_rows_supported(r) for r in rows]
+    assert routed == [module.layer_rows_supported(plan, r, True) for r in rows]
+    assert routed == [True, False, False]
 
 
 def test_v41_models_hand_their_preloader_to_their_runners(load, monkeypatch):

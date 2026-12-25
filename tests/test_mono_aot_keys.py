@@ -232,6 +232,23 @@ def test_started_on_the_widths_the_plan_runs(monkeypatch):
     assert seen == [[6, 12]]
 
 
+def test_started_on_the_widths_its_model_routes_to_it(monkeypatch):
+    """Not the widths its model leaves to the native layers (``takes``)."""
+    monkeypatch.setattr(runner_aot.envs, "ATOM_MONO_AOT_PRELOAD", True, raising=False)
+    seen = []
+
+    def fake(plan, widths):
+        seen.append(widths)
+        return types.SimpleNamespace(start=lambda: "started")
+
+    monkeypatch.setattr(runner_aot, "preloader", fake)
+    config = _config([1, 2, 4, 8], 5)
+    assert runner_aot.start(_plan(48), config, "t", lambda rows: rows < 40) == "started"
+    assert seen == [[6, 12, 24]]
+    assert runner_aot.start(_plan(48), config, "t", lambda rows: False) is None
+    assert seen == [[6, 12, 24]]
+
+
 def test_the_draft_graphs_are_its_blocks(monkeypatch):
     """The DSpark draft's graphs: a batch size's requests, a block of rows
     each -- not the target's rows floored to blocks, which left out 5
