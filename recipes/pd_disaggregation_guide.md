@@ -297,24 +297,36 @@ TP on prefill and decode, and `"moriio_mode": "write"` on the consumer; RDMA
 MoRIIO and `multi` with MoRIIO are refused) are admitted, and `kv_role` must be
 explicit on both sides. Prefill and decode must run the same model and spec
 config: the handshaking peer (the consumer on Mooncake, the producer on MoRIIO
-fabric write mode) refuses a peer whose slot layout differs on first contact,
+fabric write mode via `MoRIIOFabricConnector._execute_handshake`) validates the
+peer's descriptor, vPOD, and PAGE/SLOT layout on first contact and records an
+incompatible or RDMA peer so later requests are refused without re-handshaking,
 before anything is written (DSpark widens the rings).
 
-Both Mooncake and MoRIIO consumers ask the producer to write only after their
-own device has finished everything already launched (all models): with deferred
-output the step after a request's last one is still running and writes the slot
-and blocks it just freed, and an RDMA or fabric copy into them is ordered
-against no stream. Measured on DeepSeek-V4-Flash 1P1D over Mooncake (gsm8k, each
-received slot compared with what the producer sent): 33 of 1231 transfers
-arrived partly overwritten without the wait, 0 of 1225 with it. Mooncake polls
-per-request stream events off the engine loop (`_record_write_fence` /
-`_post_queued_write_requests`); MoRIIO records an event on the runner's stream
-in `start_load_kv` (`_record_recv_fence` / `_start_gated_recvs`) and dispatches
-`WRITE_REQ` once it completes, so a burst of new requests adds at most about
-one decode step to TTFT.
+Both Mooncake and MoRIIO fabric consumers ask the producer to write only after
+their own device has finished everything already launched (all models): with
+deferred output the step after a request's last one is still running and writes
+the slot and blocks it just freed, and an RDMA or fabric copy into them is
+ordered against no stream. Measured on DeepSeek-V4-Flash 1P1D over Mooncake
+(gsm8k, each received slot compared with what the producer sent): 33 of 1231
+transfers arrived partly overwritten without the wait, 0 of 1225 with it.
+Mooncake polls per-request stream events off the engine loop
+(`_record_write_fence` / `_post_queued_write_requests`); MoRIIO fabric records
+one event per step on the runner's stream in `start_load_kv`
+(`record_stream_fence` / `MoRIIOFabricConnector._start_gated_recvs`, leaving
+RDMA MoRIIO consumers unchanged) and dispatches each queued batch of `WRITE_REQ`
+messages once it completes.
 
-Validated 1P1D: each side one TP2 instance on MI355X, DeepSeek-V4.1-Flash-1017,
-bf16 KV, fp4 index, decoder and encoder SWA bounded replay on, DSpark 5.
+Validated 1P1D setups:
+- **Mooncake (RDMA):** each side one TP2 instance on MI355X,
+  DeepSeek-V4.1-Flash-1017, bf16 KV, fp4 index, decoder and encoder SWA bounded
+  replay on, DSpark 5.
+- **MoRIIO fabric (UALoE):** two MI455X nodes, each side one DEP4 instance
+  (TP1 DP4 EP4, `--enable-dp-attention --enable-expert-parallel`),
+  DeepSeek-V4.1-Flash, bf16 KV, fp4 index, decoder and encoder SWA bounded
+  replay on, GSM8K 3-shot 0.921 strict / 0.922 flexible. Producer uses
+  `{"kv_role": "kv_producer", "kv_connector": "moriio", "moriio_backend": "fabric", "handshake_port": 7301}`
+  and consumer uses
+  `{"kv_role": "kv_consumer", "kv_connector": "moriio", "moriio_backend": "fabric", "moriio_mode": "write", "handshake_port": 7301}`.
 
 ### Step 1: Start Producer (prefill node)
 

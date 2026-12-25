@@ -391,13 +391,13 @@ def test_mp_store_and_mooncake_are_the_kv_transfers_admitted():
         mp.setattr(envs, "ATOM_MORIIO_MODE", "write")
         validate_runtime_config(runtime_config(kv_transfer_config=cons))
         mp.setattr(envs, "ATOM_MORIIO_MODE", "read")
-        with pytest.raises(ValueError, match="without moriio_mode write"):
+        with pytest.raises(ValueError, match="moriio_mode='write'"):
             validate_runtime_config(
                 runtime_config(kv_transfer_config={**cons, "moriio_mode": "write"})
             )
     for bad_cfg, pattern in (
-        (cons, "without moriio_mode write"),
-        ({**cons, "moriio_mode": "read"}, "without moriio_mode write"),
+        (cons, "moriio_mode='write'"),
+        ({**cons, "moriio_mode": "read"}, "moriio_mode='write'"),
         (fab, "without an explicit kv_role"),
         (
             {

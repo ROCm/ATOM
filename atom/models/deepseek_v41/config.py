@@ -388,22 +388,6 @@ def validate_runtime_config(config):
     leaves = KVConnectorFactory.leaf_connectors(config)
     names = None if leaves is None else sorted(name for name, _ in leaves)
     is_multi = KVConnectorFactory.connector_name(config.kv_transfer_config) == "multi"
-    moriio_non_write_consumer = False
-    if leaves:
-        for leaf_name, leaf in leaves:
-            if (
-                leaf_name == "moriio"
-                and str(leaf.kv_transfer_config.get("moriio_backend", "rdma")).lower()
-                == "fabric"
-                and leaf.kv_transfer_config.get("kv_role") == "kv_consumer"
-            ):
-                from atom.utils import envs
-
-                mode = envs.ATOM_MORIIO_MODE or leaf.kv_transfer_config.get(
-                    "moriio_mode", "read"
-                )
-                if str(mode).lower() != "write":
-                    moriio_non_write_consumer = True
 
     unsupported = []
     graph_mode = getattr(config.compilation_config, "cudagraph_mode", None)
@@ -467,15 +451,9 @@ def validate_runtime_config(config):
                     "mooncake_store",
                     "umbp_offload",
                     "umbp_pool",
-                    "moriio",
+                    "moriio_fabric",
                 )
                 for name in names
-            )
-            or any(
-                name == "moriio"
-                and str(leaf.kv_transfer_config.get("moriio_backend", "rdma")).lower()
-                != "fabric"
-                for name, leaf in leaves or ()
             )
             or (
                 is_multi
@@ -490,18 +468,11 @@ def validate_runtime_config(config):
             # decode T0 into the slot before handing it over.
             "Mooncake or MoRIIO P/D without an explicit kv_role",
             any(
-                name in ("mooncake", "moriio")
+                name in ("mooncake", "moriio_fabric")
                 and leaf.kv_transfer_config.get("kv_role")
                 not in ("kv_producer", "kv_consumer")
                 for name, leaf in leaves or ()
             ),
-        ),
-        (
-            # MoRIIO defaults a missing `moriio_mode` to `read`, whereas
-            # `moriio_backend` `fabric` serves consumer `write` mode only
-            # (`validate_fabric_config`), checked here before loading weights.
-            "MoRIIO fabric consumer without moriio_mode write",
-            moriio_non_write_consumer,
         ),
         (
             # The Store moves V4.1's PAGEs and relies on replay to rebuild the

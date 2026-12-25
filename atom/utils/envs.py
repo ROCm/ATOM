@@ -340,8 +340,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # MoRIIO P/D: log the layers a receive left unchanged (debugging). With
     # moriio_backend fabric (set on both prefill and decode): compare a digest
-    # of every PAGE region's blocks between the producer's source and the
-    # consumer's destination; SLOT regions are not digested.
+    # of every PAGE region's blocks and every SLOT region's slot between the
+    # producer's source and the consumer's destination.
     "ATOM_MORIIO_VERIFY": lambda: _flag_env("ATOM_MORIIO_VERIFY", "0"),
     # MoRIIO P/D with moriio_backend fabric: one INFO line per request push on
     # the prefill with its size and timings.

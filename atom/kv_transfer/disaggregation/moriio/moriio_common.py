@@ -13,19 +13,13 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections.abc import Mapping
 from enum import Enum
-from typing import Optional
+from typing import Any
 
 import msgspec
 
-from atom.kv_transfer.disaggregation.utils import (  # noqa: F401
-    MAX_RDMA_CHUNK_BYTES,
-    chunk_tensor_for_rdma,
-)
-
 logger = logging.getLogger("atom")
-
-_chunk_tensor_for_rdma = chunk_tensor_for_rdma
 
 # ---------------------------------------------------------------------------
 # MoRIIO availability check
@@ -59,7 +53,7 @@ class MoRIIOAgentMetadata(
 
     engine_id: str
     agent_metadata: bytes
-    kv_caches_base_addr: Optional[list[int]] = None
+    kv_caches_base_addr: list[int] | None = None
     num_blocks: int = 0
     block_len: int = 0
     attn_backend_name: str = "aiter"
@@ -125,7 +119,7 @@ class _RoleManager:
     instead of accessing this class directly.
     """
 
-    _instance: Optional[_RoleManager] = None
+    _instance: _RoleManager | None = None
     _lock = threading.Lock()
 
     def __init__(self) -> None:
@@ -188,5 +182,41 @@ class MoRIIOConstants:
     HANDSHAKE_RECV_TIMEOUT_S = 30.0
 
 
+DEFAULT_KV_ROLE = "kv_producer"
+
+
+def resolve_moriio_mode(
+    kv_transfer_config: Mapping[str, Any] | None,
+    env_mode: str | None = None,
+) -> str:
+    """``"read"`` or ``"write"``: which side posts the transfer verbs.
+
+    Only the consumer's mode matters: it either pulls with reads or asks for a
+    push, and the producer serves both.
+    """
+    if env_mode is None:
+        from atom.utils import envs
+
+        env_mode = envs.ATOM_MORIIO_MODE
+    mode = env_mode or (kv_transfer_config or {}).get("moriio_mode", "read")
+    mode = str(mode).lower()
+    if mode not in ("read", "write"):
+        raise ValueError(f"moriio_mode must be 'read' or 'write', got {mode!r}")
+    return mode
+
+
 def get_port_offset(dp_rank: int, tp_rank: int, tp_size: int = 1) -> int:
     return (dp_rank) * tp_size + tp_rank
+
+
+def __getattr__(name: str):
+    if name in (
+        "MAX_RDMA_CHUNK_BYTES",
+        "chunk_tensor_for_rdma",
+        "_chunk_tensor_for_rdma",
+    ):
+        from atom.kv_transfer.disaggregation import utils
+
+        target = "chunk_tensor_for_rdma" if name == "_chunk_tensor_for_rdma" else name
+        return getattr(utils, target)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

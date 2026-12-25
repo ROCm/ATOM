@@ -645,14 +645,14 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         # consumer posts the write only once its device ran the in-flight step
         # of the slot's previous tenant
         # (`MooncakeConnector._post_queued_write_requests`,
-        # `MoRIIOConnector._start_gated_recvs`).
+        # `MoRIIOFabricConnector._start_gated_recvs`).
         from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
 
         states = self.cache.state_regions
-        # MoRIIO is admitted only with `moriio_backend` fabric
-        # (`validate_runtime_config`), which moves these in the PAGE batch.
+        # MoRIIO is admitted only with `moriio_backend` fabric (`moriio_fabric`),
+        # which moves these in the PAGE batch.
         p_d = any(
-            name in ("mooncake", "moriio")
+            name in ("mooncake", "moriio_fabric")
             for name, _ in (KVConnectorFactory.leaf_connectors(runner.config) or [])
         )
         return KVTransferTensors(
@@ -671,6 +671,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
                 if p_d
                 else []
             ),
+            slot_tensor_views=([state for _, state in states] if p_d else []),
             num_slots=self.cache.num_slots if p_d else 0,
             tp_replication_factor=tp_size,
             native_state_tp_replication_factor=tp_size,

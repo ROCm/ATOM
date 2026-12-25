@@ -255,7 +255,7 @@ def test_lmcache_mp_aliases_the_checkpoint_image_in_state_copies_order(
 @pytest.mark.parametrize("dtype", ["bf16", "fp4", "fp8"])
 @pytest.mark.parametrize("connector", ["mooncake", "moriio"])
 def test_pd_transfer_publishes_the_state_slot(small_config, dtype, connector):
-    """Mooncake and MoRIIO P/D: PAGE units plus the whole STATE slot, slot-indexed.
+    """Mooncake and MoRIIO fabric P/D: PAGE units plus the whole STATE slot, slot-indexed.
 
     The connector writes `src_slot * unit` to `dst_slot * unit`, and sends the
     consumer's slot only when `slot_regions` is non-empty. Encoder bounded

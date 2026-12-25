@@ -2485,12 +2485,17 @@ def _m3_pull_mxfp8() -> bool:
 def _check_connector_settings(kv_transfer_config: dict) -> None:
     """Refuse at startup a setting the backend a connector resolves to refuses.
 
-    A backend that resolves by its settings (`umbp_pool` at share_ratio 0) takes
-    only its resolved mode's settings. An unnamed or unknown connector is not
-    judged here: the factory says so when it builds it.
+    A backend that resolves by its settings (`umbp_pool` at share_ratio 0,
+    `moriio` with `moriio_backend` `fabric`) takes only its resolved mode's
+    settings. An unknown connector is not judged here: the factory says so
+    when it builds it.
     """
+    if not kv_transfer_config:
+        return
     try:
-        name = KVConnectorFactory.canonical_name(kv_transfer_config.get("kv_connector"))
+        name = KVConnectorFactory.canonical_name(
+            kv_transfer_config.get("kv_connector", "moriio")
+        )
     except ValueError:
         return
     KVConnectorFactory.resolve_backend(name, kv_transfer_config)
@@ -3558,6 +3563,7 @@ class Config:
             validate_multi_config(self.kv_transfer_config)
         elif isinstance(self.kv_transfer_config, dict):
             _check_connector_settings(self.kv_transfer_config)
+        KVConnectorFactory.validate_config(self)
         self.dspark.validate_draft_window(self)
         from atom.spec_decode.draft_window import ring_checkpoint_interval
 
@@ -3938,7 +3944,6 @@ class Config:
                 own_pool=draft_owns_kv_pool(self),
                 requested=spec.kv_cache_dtype,
             )
-            from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
             from atom.models.minimax_m3.config import draft_dtype_moves
 
             # An M3 DSpark draft beside an NVFP4 KV moves as bytes of its own: Mooncake
