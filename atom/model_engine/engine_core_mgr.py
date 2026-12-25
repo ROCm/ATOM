@@ -45,6 +45,7 @@ from atom.model_engine.collective_rpc import (
 )
 from atom.model_engine.dp_routing.backlog import BacklogLedger
 from atom.model_engine.dp_routing.policies import (
+    KvLoadPolicy,
     LoadPolicy,
     PrefixCredit,
     PrefixPolicy,
@@ -119,6 +120,7 @@ DP_LB_STRATEGIES = (
     "least_tokens",
     "share_cache",
     "prefix_spread",
+    "least_kv",
 )
 DP_LB_DEFAULT = "least_requests"
 
@@ -452,8 +454,8 @@ class CoreManager:
         # load at all, but the inherited output thread still calls
         # _release_seq() on every finished sequence, so these MUST exist.
         # Strategy: "round_robin" | "least_requests" | "least_tokens" |
-        # "prefix_spread" (validated at the CLI by argparse
-        # choices=DP_LB_STRATEGIES).
+        # "prefix_spread" | "share_cache" | "least_kv" (validated at the CLI by
+        # argparse choices=DP_LB_STRATEGIES).
         self._dp_lb_strategy = config.dp_load_balance
         # Token-equivalent weight of one in-flight request for "least_tokens".
         # Read once here: this is a construction-time config value (CoreManager
@@ -532,6 +534,19 @@ class CoreManager:
         # what dispatch added, and only for ranks that were actually charged.
         self._seq_load = {}
         self._lb_lock = Lock()
+        if self._dp_lb_strategy == "least_kv":
+            if self._dp_session_affinity_enabled and self._routable_engine_count > 1:
+                # Affinity places every session itself; least_kv would never run.
+                raise ValueError(
+                    "--dp-load-balance least_kv and ATOM_DP_SESSION_AFFINITY=1 "
+                    "are two routing policies; set only one"
+                )
+            self._dp_policy = KvLoadPolicy(
+                lambda: self._rank_reqs,
+                self._routable_engine_count,
+                config.max_num_seqs,
+                lambda: self.max_pool_tokens,
+            )
         # --- Backpressure (lazy) DP dispatch --------------------------------
         # ATOM_DP_DISPATCH_DEPTH > 0 holds load-balanced seqs in _bp_pending and
         # releases them to the lightest rank only up to that in-flight cap. A
@@ -1895,7 +1910,8 @@ class CoreManager:
                     margin=margin if migrate else 0.1,
                     resumable_local=self._resumable_local,
                 )
-        elif policy is None or type(policy) is not LoadPolicy:
+        elif type(policy) not in (LoadPolicy, KvLoadPolicy):
+            # KvLoadPolicy ("least_kv") is built at init, from the config.
             policy = LoadPolicy(self._select_dp_rank_locked)
         self._dp_policy = policy
         return policy
@@ -1943,7 +1959,8 @@ class CoreManager:
         """Record a seq's in-flight load on dp_rank. Caller must hold _lb_lock."""
         req_cost = 1
         prompt_tokens = int(getattr(seq, "num_prompt_tokens", 0) or 0)
-        tok_cost = max(0, prompt_tokens - self._get_dp_policy().charge(seq, credit))
+        credit = self._get_dp_policy().charge(seq, credit, dp_rank)
+        tok_cost = max(0, prompt_tokens - credit)
         self._rank_reqs[dp_rank] += req_cost
         self._rank_tokens[dp_rank] += tok_cost
         self._seq_load[seq.id] = (dp_rank, req_cost, tok_cost)
@@ -2016,6 +2033,7 @@ class CoreManager:
         """``_release_load`` for a caller that already holds ``_lb_lock``."""
         if self._backlog is not None:
             self._backlog.release(seq_id)
+        self._get_dp_policy().uncharge(seq_id)
         entry = self._seq_load.pop(seq_id, None)
         if entry is None:
             return

@@ -158,8 +158,8 @@ class PrefixOwnerSessionPolicy(SessionPolicy):
             self.index.indexed_tokens,
         )
 
-    def charge(self, seq: Any, credit: int) -> int:
-        credit = super().charge(seq, credit)
+    def charge(self, seq: Any, credit: int, rank: int) -> int:
+        credit = super().charge(seq, credit, rank)
         # In flight until its prefill completes; no credit rides on it.
         self.index.charge(seq.id, 0)
         return credit
