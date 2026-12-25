@@ -1934,6 +1934,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_PP_MAX_INFLIGHT": lambda: (
         _optional_int_env("ATOM_PP_MAX_INFLIGHT", min_value=0) or 0
     ),
+    # PP head loop: lagged forward reply, one idle wait on every head event, no
+    # idle flush over IPC. Off by default.
+    "ATOM_PP_HEAD_LEAN_LOOP": lambda: _flag_env("ATOM_PP_HEAD_LEAN_LOOP", "0"),
+    # The PP head's GIL switch interval in seconds; unset or 0 keeps CPython's 5 ms.
+    "ATOM_PP_HEAD_SWITCH_INTERVAL": lambda: _finite_float_env(
+        "ATOM_PP_HEAD_SWITCH_INTERVAL", 0.0, allow_zero=True
+    ),
     # PP stage boundary over HIP IPC (`pp_ipc.py`) on a MiniMax-M3 P/D prefill
     # producer at PP4 with one rank a stage on gfx950; 0 keeps NCCL everywhere.
     "ATOM_PP_IPC": lambda: os.getenv("ATOM_PP_IPC", "1") == "1",

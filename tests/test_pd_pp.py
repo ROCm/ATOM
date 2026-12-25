@@ -2195,6 +2195,7 @@ def _fake_head(batch, *, launches=1, pp_size=4, pp_max_inflight=4):
 
     head = SimpleNamespace(
         _in_flight=deque(),
+        _lean_head=False,
         _defer_prefix_hash=False,
         pp_size=pp_size,
         pp_max_inflight=pp_max_inflight,
@@ -2441,6 +2442,7 @@ def _head_for_batch(batch, *, dynamic_chunking_active=False):
     PPEngineCoreProc = _pp_engine_core_cls()
     head = SimpleNamespace(
         _in_flight=deque(),
+        _lean_head=False,
         _defer_prefix_hash=False,
         pp_size=2,
         pp_max_inflight=2,

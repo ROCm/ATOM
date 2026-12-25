@@ -8,6 +8,8 @@
 
 import logging
 import queue
+import sys
+import threading
 import time
 from collections import deque
 
@@ -36,6 +38,21 @@ logger = logging.getLogger("atom")
 # Collect poll timeout when the step made no other progress: bounds both
 # new-request admission latency and busy-spinning while batches are in flight.
 _PP_IDLE_POLL_MS = 1
+# ATOM_PP_HEAD_LEAN_LOOP's idle wait: completions, stage reports and new input
+# end it at once; only state nothing signals (tier lookups, timers) waits it out.
+_PP_HEAD_IDLE_WAIT_MS = 5
+
+
+class _WakingEvent(threading.Event):
+    """A `threading.Event` whose `set` also ends the head's idle wait."""
+
+    def __init__(self, wake):
+        super().__init__()
+        self._wake = wake
+
+    def set(self) -> None:
+        super().set()
+        self._wake()
 
 
 def pp_max_inflight(pp_size: int, ipc_boundary: bool = False) -> int:
@@ -48,6 +65,10 @@ class PPEngineCoreProc(EngineCore):
     # Its own stage loops run no step hooks.
     runs_step_hooks = False
     _pending_wake: tuple[str, tuple[str, ...]] | None = None
+    # An IPC stage boundary: no stage holds a deferred send to flush.
+    _pp_ipc = False
+    # ATOM_PP_HEAD_LEAN_LOOP on the head.
+    _lean_head = False
 
     def __init__(self, config, input_address, output_address):
         pc = config.parallel_config
@@ -56,6 +77,7 @@ class PPEngineCoreProc(EngineCore):
         self.is_head = self.pp_rank == 0
         self.is_last = self.pp_rank == self.pp_size - 1
         ipc = pp_ipc_enabled(config)
+        self._pp_ipc = ipc
         self.pp_max_inflight = pp_max_inflight(self.pp_size, ipc)
         # Over the IPC boundary the last stage collects a batch's sampled ids
         # after launching the next forward (`_downstream_busy_loop`).
@@ -69,6 +91,13 @@ class PPEngineCoreProc(EngineCore):
             kv_status_addr=getattr(pc, "pp_kv_status_addr", ""),
         )
         self._in_flight: deque = deque()
+        self._lean_head = self.is_head and envs.ATOM_PP_HEAD_LEAN_LOOP
+        if self._lean_head:
+            # Input and utility commands end the head's idle wait, and so do the
+            # worker KV replies that report progress; an empty reply does not.
+            self._wake_event = _WakingEvent(self.pp_transport.wake)
+            self.runner_mgr.kv_progress_event = None
+            self.runner_mgr.on_kv_progress = self._wake_event.set
         # Stage load terminals land any time: the head also polls between launches.
         self._stages_push_load_terminals = stages_push_load_terminals(config)
         self._pending_prefix_hash: deque = deque()
@@ -101,6 +130,11 @@ class PPEngineCoreProc(EngineCore):
             tracing.shutdown()
 
     def _head_busy_loop(self):
+        # The Store lookup thread answers admissions; at CPython's 5 ms it waits
+        # that long for each GIL hand-back while the head is busy.
+        switch_interval = envs.ATOM_PP_HEAD_SWITCH_INTERVAL
+        if switch_interval > 0:
+            sys.setswitchinterval(switch_interval)
         shutdown = False
         metrics_interval = envs.ATOM_METRICS_UPDATE_INTERVAL_S
         next_metrics_push = 0.0
@@ -130,7 +164,10 @@ class PPEngineCoreProc(EngineCore):
         finally:
             self._drain_kv_work_at_exit()
             try:
-                self.runner_mgr.call_func("flush_pp_send", wait_out=True)
+                # Over IPC no stage defers a send, and with the lagged reply the
+                # flush would first wait for a forward a stopped stage never ends.
+                if not (self._lean_head and self._pp_ipc):
+                    self.runner_mgr.call_func("flush_pp_send", wait_out=True)
             except Exception:
                 logger.exception("flush_pp_send during shutdown failed")
             try:
@@ -258,7 +295,12 @@ class PPEngineCoreProc(EngineCore):
             self.pp_transport.send_metadata(scheduled_batch)
             tracing.record_forward(scheduled_batch, seqs)
             self.scheduler.metrics.record_forward(scheduled_batch, seqs)
-            self.runner_mgr.call_func("forward", scheduled_batch, wait_out=True)
+            if self._lean_head:
+                # Waits for the previous forward's reply: the worker always has
+                # the next one queued, and no batch is formed earlier than that.
+                self.runner_mgr.call_func("forward", scheduled_batch, reply_lag=1)
+            else:
+                self.runner_mgr.call_func("forward", scheduled_batch, wait_out=True)
             self.scheduler.mark_pp_inflight(scheduled_batch)
             self._in_flight.append((scheduled_batch, seqs, needs_output))
             launched += 1
@@ -270,15 +312,21 @@ class PPEngineCoreProc(EngineCore):
                 self._poll_kv_transfer_progress()
 
         # Flush deferred send when idle — otherwise it dangles until next forward.
-        if launched == 0:
+        if launched == 0 and not (self._lean_head and self._pp_ipc):
             self.runner_mgr.call_func("flush_pp_send", wait_out=True)
 
+        idle_poll_ms = 0 if launched else _PP_IDLE_POLL_MS
+        if self._lean_head and not launched:
+            # Before the ingest below, so a KV report that ends the wait reaches
+            # the next schedule(); an already pending one ends it at once.
+            self.pp_transport.wait_head(_PP_HEAD_IDLE_WAIT_MS)
+            idle_poll_ms = 0
         self._poll_kv_transfer_progress()
         # The head is the only stage that sizes chunks, so it is also the one
         # that adopts a model calibrated from the prefills it launched.
         self._poll_dynamic_chunking_calibration()
 
-        self._collect_pp_completions(0 if launched else _PP_IDLE_POLL_MS)
+        self._collect_pp_completions(idle_poll_ms)
 
     def _collect_pp_completions(self, poll_ms: int) -> None:
         """Retire in-flight batches from the FIFO head as the last stage

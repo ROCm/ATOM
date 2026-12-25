@@ -28,6 +28,7 @@
 # so connect-before-bind is fine; ZMQ queues at the sender).
 
 import logging
+import os
 import pickle
 import threading
 from typing import Any
@@ -80,6 +81,7 @@ class PPStageTransport:
         self._token_send: zmq.Socket | None = None
         self._kv_status_recv: zmq.Socket | None = None
         self._kv_status_send: zmq.Socket | None = None
+        self._wake_fd: int | None = None
 
         if self.is_head:
             # One PUSH per downstream stage (metadata fan-out).
@@ -94,6 +96,13 @@ class PPStageTransport:
             if kv_status_addr:
                 self._kv_status_recv = self._ctx.socket(zmq.PULL)
                 self._kv_status_recv.bind(kv_status_addr)
+            # One wait for every head event: completions, KV status, `wake()`.
+            self._wake_fd = os.eventfd(0, os.EFD_NONBLOCK | os.EFD_CLOEXEC)
+            self._head_poller = zmq.Poller()
+            self._head_poller.register(self._token_recv, zmq.POLLIN)
+            if self._kv_status_recv is not None:
+                self._head_poller.register(self._kv_status_recv, zmq.POLLIN)
+            self._head_poller.register(self._wake_fd, zmq.POLLIN)
         else:
             # Receive the scheduled batch from the head.
             self._meta_recv = self._ctx.socket(zmq.PULL)
@@ -122,6 +131,23 @@ class PPStageTransport:
         if timeout_ms is not None and not self._token_recv.poll(timeout_ms):
             return None
         return pickle.loads(self._token_recv.recv())
+
+    def wait_head(self, timeout_ms: int) -> bool:
+        """Head: block until a completion, a KV status report or a `wake()`
+        arrives, at most `timeout_ms`; True if one did. Consumes only wakes."""
+        ready = dict(self._head_poller.poll(timeout_ms))
+        if self._wake_fd in ready:
+            try:
+                os.eventfd_read(self._wake_fd)
+            except BlockingIOError:
+                pass
+        return bool(ready)
+
+    def wake(self) -> None:
+        """Head: end a `wait_head` now; from any thread."""
+        fd = self._wake_fd
+        if fd is not None:
+            os.eventfd_write(fd, 1)
 
     def recv_kv_status(self, timeout_ms: int = 0) -> list[tuple[int, Any]]:
         """Head: drain all pending KV offload status messages.
@@ -168,6 +194,9 @@ class PPStageTransport:
         ):
             if sock is not None:
                 sock.close(linger=0)
+        if self._wake_fd is not None:
+            os.close(self._wake_fd)
+            self._wake_fd = None
         if self._owns_ctx:
             self._ctx.term()
 

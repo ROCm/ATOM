@@ -641,6 +641,7 @@ def test_the_head_takes_kv_reports_between_the_launches_of_a_step(pushes):
     )
     head = SimpleNamespace(
         _in_flight=deque(),
+        _lean_head=False,
         _stages_push_load_terminals=pushes,
         pp_max_inflight=3,
         kv_transfer_enabled=True,
