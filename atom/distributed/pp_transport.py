@@ -35,6 +35,7 @@ import logging
 import os
 import pickle
 import threading
+import time
 from collections import deque
 from typing import Any
 
@@ -272,8 +273,25 @@ class PPKVStatusPush:
         output = self._unique.aggregate([output])
         if not output.is_empty():
             self._unsent.append(output)
+        self._flush()
+
+    def _flush(self) -> None:
         while self._unsent and self._pusher.try_send(self._unsent[0]):
             self._unsent.popleft()
 
-    def close(self) -> None:
+    def close(self, timeout: float = 2.0) -> None:
+        """Send what the pipe refused (no later push would), `timeout` s at most,
+        the head's exit drain (`KV_SHUTDOWN_DRAIN_TIMEOUT_S`): the socket's
+        linger cannot deliver what is still here."""
+        deadline = time.monotonic() + timeout
+        self._flush()
+        while self._unsent and time.monotonic() < deadline:
+            time.sleep(0.01)
+            self._flush()
+        if self._unsent:
+            logger.warning(
+                "PP stage %d: %d KV status report(s) unsent at close",
+                self._pusher.pp_rank,
+                len(self._unsent),
+            )
         self._pusher.close()

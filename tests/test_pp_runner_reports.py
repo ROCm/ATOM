@@ -38,6 +38,55 @@ def _batch(rid, output=True, ack=False):
     )
 
 
+# -- who reports, decided at init ----------------------------------------------
+
+
+class _Built(Exception):
+    pass
+
+
+@pytest.mark.parametrize("ipc", [True, False], ids=["ipc", "nccl"])
+@pytest.mark.parametrize("switch", ["1", "0"], ids=["on", "off"])
+@pytest.mark.parametrize("rank", [0, 1, 2], ids=["head", "middle", "last"])
+@pytest.mark.parametrize("status_addr", ["ipc://kv", ""], ids=["status", "nostatus"])
+def test_init_gives_each_report_exactly_one_sender(
+    ipc, switch, rank, status_addr, monkeypatch
+):
+    # The module itself is gone from sys.modules once the AITER stub is lifted.
+    module = PPEngineCoreProc.__init__.__globals__
+    monkeypatch.setenv("ATOM_PP_RUNNER_REPORTS", switch)
+    monkeypatch.setitem(module, "pp_ipc_enabled", lambda config: ipc)
+    monkeypatch.setattr(module["EngineCore"], "__init__", lambda *a: None)
+    transports = []
+
+    def transport(*args, **kwargs):
+        transports.append(kwargs)
+        raise _Built
+
+    monkeypatch.setitem(module, "PPStageTransport", transport)
+    pc = SimpleNamespace(
+        pipeline_parallel_rank=rank,
+        pp_meta_addrs=["a", "b", "c"],
+        pp_token_addr="t",
+        pp_kv_status_addr=status_addr,
+    )
+    config = SimpleNamespace(parallel_config=pc, pipeline_parallel_size=3)
+    proc = PPEngineCoreProc.__new__(PPEngineCoreProc)
+    with pytest.raises(_Built):
+        PPEngineCoreProc.__init__(proc, config, None, None)
+    runner_reports = ipc and switch == "1"
+    loop_sends = transports[0]["sends_completions"]
+    if rank == 2:
+        # The last stage's completions: its runner or its loop, never both.
+        assert proc.pp_runner_reports == runner_reports
+        assert loop_sends != proc.pp_runner_reports
+        assert proc.pp_last_async_out == ipc
+    else:
+        assert not proc.pp_runner_reports and not proc.pp_last_async_out
+    # The runner pushes KV status only past the head, with somewhere to push it.
+    assert proc.pp_kv_push == (runner_reports and rank > 0 and bool(status_addr))
+
+
 # -- the stage loop -----------------------------------------------------------
 
 
@@ -186,8 +235,19 @@ def test_a_pushing_runner_pushes_at_each_forward_end_and_poll():
 # -- PPKVStatusPush -------------------------------------------------------------
 
 
-def test_a_refused_push_goes_out_before_the_next_and_repeats_are_dropped():
+def _push(try_send):
+    from collections import deque
+
+    from atom.kv_transfer.disaggregation.aggregator import KVOutputAggregator
+
     push = PPKVStatusPush.__new__(PPKVStatusPush)
+    push._pusher = SimpleNamespace(try_send=try_send, pp_rank=1, close=lambda: None)
+    push._unique = KVOutputAggregator(world_size=1)
+    push._unsent = deque()
+    return push
+
+
+def test_a_refused_push_goes_out_before_the_next_and_repeats_are_dropped():
     sent, accept = [], [False]
 
     def try_send(output):
@@ -195,16 +255,35 @@ def test_a_refused_push_goes_out_before_the_next_and_repeats_are_dropped():
             sent.append(output.finished_sending)
         return accept[0]
 
-    from collections import deque
-
-    from atom.kv_transfer.disaggregation.aggregator import KVOutputAggregator
-
-    push._pusher = SimpleNamespace(try_send=try_send)
-    push._unique = KVOutputAggregator(world_size=1)
-    push._unsent = deque()
+    push = _push(try_send)
     push.push(KVConnectorOutput(finished_sending={"a"}))
     assert sent == []
     accept[0] = True
     push.push(KVConnectorOutput(finished_sending={"b"}))
     push.push(KVConnectorOutput())
     assert sent == [{"a"}, {"b"}]
+
+
+def test_close_sends_a_refused_final_push_once_the_pipe_takes_it():
+    """No push follows the last one: close drains it, bounded."""
+    sent, refusals = [], [3]
+
+    def try_send(output):
+        if refusals[0]:
+            refusals[0] -= 1
+            return False
+        sent.append(output.finished_sending)
+        return True
+
+    push = _push(try_send)
+    push.push(KVConnectorOutput(finished_sending={"last"}))
+    assert sent == []
+    push.close(5)
+    assert sent == [{"last"}]
+
+
+def test_close_gives_up_on_a_pipe_that_stays_full(caplog):
+    push = _push(lambda output: False)
+    push.push(KVConnectorOutput(finished_sending={"last"}))
+    push.close(0.05)
+    assert "1 KV status report(s) unsent at close" in caplog.text
