@@ -3083,6 +3083,30 @@ def v4_dual_stream_decode_token_threshold(exchanges_tokens: bool) -> int:
     return V4_DUAL_STREAM_DECODE_TOKEN_THRESHOLD
 
 
+@lru_cache(1)
+def _aiter_moe_mxfp8_at_every_m() -> bool:
+    """Whether aiter's fused_moe quantizes MXFP4 experts' input to MXFP8 at
+    every token count: gfx950 with gate/up interleaved and
+    ``AITER_BF16_FP8_MOE_BOUND=0``, as the V4 recipes run. The routed rows can
+    then travel in MXFP8 (FusedMoE ``mxfp4_fp8_activations``): the experts'
+    numerics are unchanged and a DP gather moves half bf16's bytes."""
+    from aiter import ActivationType
+    from aiter.fused_moe import resolve_activation_dtype
+    from aiter.ops.flydsl.moe_common import GateMode
+
+    if not envs.ATOM_MOE_GU_ITLV:
+        return False
+    q_dtype_a = resolve_activation_dtype(
+        QuantType.per_1x32,
+        dtypes.fp4x2,
+        activation=ActivationType.Silu,
+        gate_mode=GateMode.INTERLEAVE,
+        M=None,
+        gfx=get_gfx_runtime(),
+    )
+    return q_dtype_a == dtypes.fp8
+
+
 class MoE(nn.Module):
     """Mixture-of-Experts: top-k routed experts (FusedMoE) + 1 shared expert.
 
@@ -3175,7 +3199,9 @@ class MoE(nn.Module):
             # default) to avoid padding the MoE intermediate up to 512.
             pad_align=128,
             enable_comm_fused=True,
-            mxfp4_fp8_activations=args.moe_fp8_activations,
+            mxfp4_fp8_activations=(
+                args.moe_fp8_activations or _aiter_moe_mxfp8_at_every_m()
+            ),
             enable_eplb=enable_eplb,
         )
         self.experts.swiglu_limit = args.swiglu_limit
