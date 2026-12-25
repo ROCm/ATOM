@@ -135,6 +135,31 @@ resharding. The model/hash/KV/index/draft contract must still match. Missing
 PAGE identities or schema differences fail registration. Native completion
 covers every destination part before ATOM may use the copied prefix.
 
+## Optional prefill slot reservations
+
+The producer can overlap dirty L1 eviction writes with work on other slots.
+Deploy the matching L1 server and Python binding from
+[ROCm/mori#1258](https://github.com/ROCm/mori/pull/1258) first. This requires
+`reserve` and `wait_writable`, including the `drop_queued` argument for
+best-effort saves. Both options default to off.
+
+* Set `ATOM_UMBP_RESERVE=1` on the PP4 MoRIIO producer with FABRIC,
+  `share_ratio=1` and decode context parallelism of one. The pool still
+  holds all prompt slots up front. Probe and victim selection still run
+  synchronously. For each prefill chunk the scheduler hook waits for
+  outstanding slots through the end of the chunk. A final producer decode
+  step waits for the entire table. The fetch worker waits on destinations
+  before copying.
+* Add `ATOM_UMBP_RESERVE_BEST_EFFORT=1` to allow an imminent compute or
+  fetch to skip old cache saves that the writer has not claimed. A skipped
+  save may lower the future prefix hit rate. Active reads still finish.
+  Release, clear and shutdown do not request cancellation.
+
+On uncertain copy completion, stop using the pool. Releasing a slot without
+confirming completion can expose new KV to an earlier transfer. The decode
+consumer continues to use the existing allocation API. Neither option changes
+the scheduler policy or requires a change to the router.
+
 ## Final canonical validation
 
 The integration contains main `43ef299b4b4e9e87a8d555b9d7a394d0a47dc1cf`.

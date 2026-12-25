@@ -111,6 +111,35 @@ class FabricFetchInDoubtError(RuntimeError):
     """A FABRIC destination may still be written; its slots must stay held."""
 
 
+def _wait_writable(client, pool_id, groups, reason, *, best_effort=False):
+    """Wait on a private snapshot. Fetch threads never edit scheduler state."""
+    started = time.perf_counter()
+    for ticket, slots in groups.items():
+        # Only an imminent overwrite may forgo a queued cache save. MORI
+        # still fences reads already in progress before returning success.
+        if best_effort and reason in ("compute", "fetch"):
+            client.wait_writable(pool_id, ticket, slots, drop_queued=True)
+        else:
+            client.wait_writable(pool_id, ticket, slots)
+    elapsed = time.perf_counter() - started
+    if elapsed >= 0.005:
+        logger.info(
+            "UMBP reserve wait pool=%s path=%s tickets=%d slots=%d ms=%.3f",
+            pool_id,
+            reason,
+            len(groups),
+            sum(map(len, groups.values())),
+            elapsed * 1e3,
+        )
+
+
+def _fetch_reserved(client, pool_id, keys, ids, groups, *, best_effort=False):
+    # Fetch can start H2D before admission or even before this pass ends.
+    # The existing server-side check for prior owner-stream writes still applies.
+    _wait_writable(client, pool_id, groups, "fetch", best_effort=best_effort)
+    return client.fetch(pool_id, keys, dst_slots=ids)
+
+
 def _load_client_module():
     try:
         import mori_umbp_l1
@@ -366,6 +395,13 @@ class UmbpL1Pool(KVBlockPool):
         self._grant_batch = max(1, grant_batch)
         self._stash: deque[int] = deque()
         self._granted: set[int] = set()
+        # Only the scheduler touches this map. An entry stays until the old
+        # bytes are safe to overwrite, including while a fetch owns the slot.
+        self._reservation_for: dict[int, int] = {}
+        self._fetch_destinations: set[int] = set()
+        self._reservation_block_size = 0
+        self._reserve_best_effort = False
+        self._reserve_calls = self._reserved_dirty = 0
         # Hold / release / publish transitions UMBP has not been told yet.
         self._op_kinds: list[int] = []
         self._op_slots: list[int] = []
@@ -566,6 +602,8 @@ class UmbpL1Pool(KVBlockPool):
     def publish(self, block_id: int, h: int, token_ids: array.array) -> None:
         if self._null_slot and not block_id:
             raise AssertionError("the null page (block 0) is never published")
+        if block_id in self._reservation_for or block_id in self._fetch_destinations:
+            raise RuntimeError(f"UMBP: publishing unfenced reserved slot {block_id}")
         if self._asks:
             self._note_touch(block_id)
         block = self.blocks[block_id]
@@ -598,6 +636,8 @@ class UmbpL1Pool(KVBlockPool):
         self._defer(self._op_publish, block_id, _key(h))
 
     def clear_index(self) -> None:
+        if self.reservations_enabled:
+            self._drain_reservations()
         self.flush()
         self._client.clear(self.pool_id)
         self._hash_to_block_id.clear()
@@ -661,6 +701,10 @@ class UmbpL1Pool(KVBlockPool):
         self._check_fetch_state()
         if not self._op_kinds:
             return
+        # A cancelled prompt can return untouched tail slots. Batch their
+        # fences before Apply releases any of them back to MORI.
+        if self._reservation_for:
+            self._fence(set(self._op_slots), "release")
         kinds, slots, keys = self._op_kinds, self._op_slots, self._op_keys
         self._op_kinds, self._op_slots, self._op_keys = [], [], []
         # Stamped now, which is after every forward that could still be writing
@@ -671,6 +715,139 @@ class UmbpL1Pool(KVBlockPool):
         self.owner_progress_stamp = stamp
 
     # ---------------------------- allocation ------------------------------- #
+    @property
+    def reservations_enabled(self) -> bool:
+        return self._reservation_block_size > 0
+
+    def enable_reservations(self, block_size: int) -> None:
+        if (
+            not self._fabric
+            or block_size <= 0
+            or not all(
+                callable(getattr(self._client, name, None))
+                for name in ("reserve", "wait_writable")
+            )
+        ):
+            raise RuntimeError(
+                "ATOM_UMBP_RESERVE requires MORI FABRIC reservation support"
+            )
+        self._reservation_block_size = block_size
+        self._reserve_best_effort = os.getenv("ATOM_UMBP_RESERVE_BEST_EFFORT") == "1"
+        logger.info(
+            "UMBP reserve enabled pool=%s block_size=%d best_effort=%d",
+            self.pool_id,
+            block_size,
+            self._reserve_best_effort,
+        )
+
+    def _groups(self, slots: Iterable[int]) -> dict[int, list[int]]:
+        groups: dict[int, list[int]] = {}
+        pending = self._reservation_for
+        for slot in slots:
+            ticket = pending.get(slot)
+            if ticket is not None:
+                groups.setdefault(ticket, []).append(slot)
+        return groups
+
+    def _fence(self, slots: Iterable[int], reason: str) -> None:
+        self._check_fetch_state()
+        groups = self._groups(slots)
+        if not groups:
+            return
+        try:
+            _wait_writable(
+                self._client,
+                self.pool_id,
+                groups,
+                reason,
+                best_effort=self._reserve_best_effort,
+            )
+        except Exception as exc:
+            self._fetch_error = FabricFetchInDoubtError(
+                f"UMBP pool {self.pool_id}: {reason} reservation wait failed; "
+                "keeping slots held. Stop serving."
+            )
+            raise self._fetch_error from exc
+        for ids in groups.values():
+            for slot in ids:
+                del self._reservation_for[slot]
+
+    def wait_for_batch(self, seqs, widths) -> None:
+        """Fresh prefill writes and all preceding reads must be ready.
+
+        The producer only writes draft context KV to the target's slots. A
+        possible q=1 decode on the producer fences its whole table instead.
+        """
+        self._check_fetch_state()
+        if not self._reservation_for and not self._fetch_destinations:
+            return
+        from atom.model_engine.sequence import SequenceType
+
+        size = self._reservation_block_size
+        needed = set()
+        for seq, width in zip(seqs.values(), widths, strict=True):
+            table = seq.block_table
+            if seq.type == SequenceType.PREFILL:
+                end = int(seq.num_cached_tokens) + int(width)
+                count = (end + size - 1) // size
+                if count > len(table):
+                    raise RuntimeError(f"UMBP: short prefill block table for {seq.id}")
+                needed.update(islice(table, count))
+            else:
+                needed.update(table)
+        if not needed.isdisjoint(self._fetch_destinations):
+            raise RuntimeError("UMBP: scheduled a context with an unindexed fetch")
+        self._fence(needed, "compute")
+
+    def _drain_reservations(self) -> None:
+        self._check_fetch_state()
+        if self._fetches:
+            from concurrent.futures import wait
+
+            # A clear or shutdown must not republish a late copy, even
+            # transiently. Only release its destinations after fetch has ended.
+            self._clear_generation += 1
+            wait([entry[0] for entry in self._fetches.values()])
+            self.poll_fetches(new_pass=False)
+        self._fence(self._reservation_for, "drain")
+
+    def _reserve(self, count: int, need: int):
+        try:
+            slots, evicted, ticket, dirty = self._client.reserve(
+                self.pool_id, count, need
+            )
+            granted = set(slots)
+            if (
+                len(granted) != len(slots)
+                or len(slots) > count
+                or any(i < 0 or i >= self.num_blocks for i in slots)
+                or not granted.isdisjoint(self._used)
+                or not granted.isdisjoint(self._granted)
+                or not granted.isdisjoint(self._stash)
+                or any(i in self._reservation_for for i in slots)
+                or (dirty and ticket <= 0)
+                or not granted.issuperset(dirty)
+                or len(dirty) != len(set(dirty))
+            ):
+                raise ValueError("invalid UMBP reservation grant")
+            self._reservation_for.update(dict.fromkeys(dirty, ticket))
+        except Exception as exc:
+            self._fetch_error = FabricFetchInDoubtError(
+                f"UMBP pool {self.pool_id}: reservation failed. Stop serving."
+            )
+            raise self._fetch_error from exc
+        self._reserve_calls += 1
+        self._reserved_dirty += len(dirty)
+        if self._reserve_calls == 1 or self._reserve_calls % 256 == 0:
+            logger.info(
+                "UMBP reserve pool=%s calls=%d dirty_total=%d pending=%d",
+                self.pool_id,
+                self._reserve_calls,
+                self._reserved_dirty,
+                len(self._reservation_for),
+            )
+        return slots, evicted
+
     def _refill(self, need: int) -> bool:
         """Get blocks from UMBP: `need` of them even if that evicts content,
         and up to a batch more as long as they cost nothing."""
@@ -680,9 +857,11 @@ class UmbpL1Pool(KVBlockPool):
         if need <= 0:
             return False
         self.flush()
-        slots, evicted = self._client.allocate(
-            self.pool_id, min(max(need, self._grant_batch), available), need
-        )
+        count = min(max(need, self._grant_batch), available)
+        if self.reservations_enabled:
+            slots, evicted = self._reserve(count, need)
+        else:
+            slots, evicted = self._client.allocate(self.pool_id, count, need)
         gone = [h for h in map(self._forget, slots) if h != -1]
         self._check_evicted(gone, evicted)
         self._stash.extend(slots)
@@ -738,6 +917,8 @@ class UmbpL1Pool(KVBlockPool):
             raise AssertionError(
                 f"block {block_id} is a reserved raw unit; use release_units"
             )
+        if block_id in self._fetch_destinations:
+            raise RuntimeError(f"UMBP: fetch still owns destination slot {block_id}")
         if self._asks:
             self._note_touch(block_id)
         block = self.blocks[block_id]
@@ -802,6 +983,11 @@ class UmbpL1Pool(KVBlockPool):
             self.allocate(block_id)
             self._raw_unit_owner[block_id] = (owner, piece_index)
             unit_ids.append(block_id)
+        if self._reservation_for:
+            # A raw unit is written as soon as it is handed out (a draft window
+            # checkpoint image, a state transfer): wait for what UMBP is still
+            # saving there first, as a prefill chunk does (ATOM_UMBP_RESERVE).
+            self._fence(unit_ids, "compute")
         return unit_ids
 
     def _check_unit_owner(self, ids: list[int], owner: Hashable, verb: str) -> None:
@@ -1255,9 +1441,35 @@ class UmbpL1Pool(KVBlockPool):
         seconds the ask took, and of them the grant's. With an image `leg`,
         `ids` and `keys` end with its units, past its `kv_blocks`."""
         n = len(ids)
-        future = self._fetch_executor().submit(
-            self._client.fetch, self.pool_id, keys[:n], dst_slots=ids
-        )
+        # ATOM_UMBP_RESERVE (ROCm/ATOM#4616): a destination UMBP may still be
+        # saving is waited for on the fetch thread, before the copy writes it.
+        groups = self._groups(ids) if self._reservation_for else None
+        if self.reservations_enabled:
+            self._fetch_destinations.update(ids)
+        try:
+            if groups:
+                future = self._fetch_executor().submit(
+                    _fetch_reserved,
+                    self._client,
+                    self.pool_id,
+                    keys[:n],
+                    ids,
+                    groups,
+                    best_effort=self._reserve_best_effort,
+                )
+            else:
+                future = self._fetch_executor().submit(
+                    self._client.fetch, self.pool_id, keys[:n], dst_slots=ids
+                )
+        except Exception as exc:
+            if not self.reservations_enabled:
+                raise
+            # submit() can enqueue a copy and then fail to start a thread.
+            # Without a tracked future, even a drain cannot prove completion.
+            self._fetch_error = FabricFetchInDoubtError(
+                f"UMBP: cannot confirm fetch submission for pool {self.pool_id}"
+            )
+            raise self._fetch_error from exc
         kv = n if leg is None else leg.kv_blocks
         self._fetches[owner] = (
             future,
@@ -1657,6 +1869,12 @@ class UmbpL1Pool(KVBlockPool):
                 slots, copied, copied_bytes = [], 0, 0
                 raised = True
             del self._fetches[owner]
+            if self.reservations_enabled:
+                self._fetch_destinations.difference_update(ids)
+                # The worker waited for ALL destinations, even if the fetch
+                # returned a short prefix. No one else could reuse a held id.
+                for block_id in ids:
+                    self._reservation_for.pop(block_id, None)
             # Content from before a clear is not indexed again.
             landed = len(slots) if generation == self._clear_generation else 0
             index = self._hash_to_block_id
@@ -1779,6 +1997,8 @@ class UmbpL1Pool(KVBlockPool):
         return self._executor
 
     def close(self) -> None:
+        if self.reservations_enabled:
+            self._drain_reservations()
         for owner in list(self._landed):
             self.release_landed(owner)
         try:
