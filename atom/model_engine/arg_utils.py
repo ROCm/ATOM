@@ -517,7 +517,8 @@ class EngineArgs:
             "excludes ATOM_DP_SESSION_AFFINITY. "
             "'least_kv': the rank least full after the request, by the fuller "
             "of its request slots (in-flight / max_num_seqs) and its KV pool "
-            "(in-flight requests' prompt + max_tokens over the pool). "
+            "(in-flight requests' prompt + max_tokens over the smallest pool "
+            "any rank reported); excludes ATOM_DP_SESSION_AFFINITY. "
             "Has no effect when data_parallel_size == 1.",
         )
         parser.add_argument(

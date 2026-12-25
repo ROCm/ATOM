@@ -216,7 +216,7 @@ class _AtomMetricsCollector:
                 "atom:dp_route_load_balanced",
                 (
                     "Number of sessionless requests placed by round_robin, "
-                    "least_requests or least_tokens (not by the offline "
+                    "least_requests, least_tokens or least_kv (not by the offline "
                     "backpressure pool). 0 under prefix_spread, whose placements "
                     "are atom:dp_prefix_route."
                 ),
