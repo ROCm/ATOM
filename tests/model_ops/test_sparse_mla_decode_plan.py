@@ -488,6 +488,27 @@ def layer_scan_runner(layers, **fields):
     )
 
 
+def verify_builder(layers, dense, sparse, forward_vars=None, **fields):
+    """A sparse MTP builder over `layer_scan_runner` (``layers``, and the
+    runner's ``forward_vars``) whose dense and sparse plan calls append their
+    arguments to ``dense`` and ``sparse``; selection and index rows are no-ops.
+    ``fields`` add what the caller's own path reads (a step's ``block_ratio``,
+    a capture's DCP and capture fields)."""
+    builder = object.__new__(stub_aiter_mla.AiterMLAMetadataBuilder)
+    builder.__dict__.update(
+        is_sparse=True,
+        _attach_selection=lambda md: None,
+        set_mla_persistent_worker_buffers=lambda *a, **kw: dense.append((a, kw)) or {},
+        _set_mla_persistent_worker_buffers_sparse_mtp=lambda *a: sparse.append(a) or {},
+        _build_token_block_tables=lambda *a: None,
+        _decode_index_rows=lambda *a: None,
+        _mtp_index_rows=lambda rows: None,
+        **fields,
+    )
+    builder.model_runner = layer_scan_runner(layers, forward_vars=forward_vars)
+    return builder
+
+
 @DENSE_PLAN_READERS
 def test_finish_decode_plans_verify_at_the_captured_width(
     monkeypatch, layers, reads_dense
@@ -496,22 +517,11 @@ def test_finish_decode_plans_verify_at_the_captured_width(
     # The real finish_decode, its parent and the KV-index kernel stubbed.
     monkeypatch.setattr(cls.__mro__[1], "finish_decode", lambda *a: None)
     monkeypatch.setattr(stub_aiter_mla, "kv_indices_generate_triton", lambda *a: None)
-    calls = []
+    sparse = []
     dense = []
-    builder = object.__new__(cls)
-    builder.__dict__.update(
-        is_sparse=True,
-        block_ratio=1,
-        _attach_selection=lambda md: None,
-        set_mla_persistent_worker_buffers=lambda *a, **kw: dense.append((a, kw)) or {},
-        _set_mla_persistent_worker_buffers_sparse_mtp=lambda *a: calls.append(a) or {},
-        _build_token_block_tables=lambda *a: None,
-        _decode_index_rows=lambda *a: None,
-        _mtp_index_rows=lambda rows: None,
-    )
     # Only a dense MLA layer on the persistent kernel reads the verify-width
     # dense plan; without one its buffers come unplanned.
-    builder.model_runner = layer_scan_runner(layers)
+    builder = verify_builder(layers, dense, sparse, block_ratio=1)
     batch = SimpleNamespace(
         total_seqs_num_decode=3, total_tokens_num_decode=12, total_tokens_num=12
     )
@@ -520,7 +530,7 @@ def test_finish_decode_plans_verify_at_the_captured_width(
     )
     # Three requests verify 4 tokens each in a graph captured for 4 requests.
     builder.finish_decode(batch, md, 4, 16, 4)
-    assert calls == [(12, 16)]
+    assert sparse == [(12, 16)]
     assert dense == [((4, 4), {"build": reads_dense})]
 
 
@@ -548,9 +558,11 @@ def test_capture_plans_the_dense_verify_set_as_a_step_does(layers, reads_dense):
     var["positions"] = SimpleNamespace(copy_to_gpu=lambda n: torch.zeros(n))
     sparse = []
     dense = []
-    builder = object.__new__(stub_aiter_mla.AiterMLAMetadataBuilder)
-    builder.__dict__.update(
-        is_sparse=True,
+    builder = verify_builder(
+        layers,
+        dense,
+        sparse,
+        forward_vars=var,
         dcp_world_size=1,
         _publishes_dcp_local_lens=False,
         _indexer_fp4=False,
@@ -558,14 +570,7 @@ def test_capture_plans_the_dense_verify_set_as_a_step_does(layers, reads_dense):
         kv_format=None,
         _check_metadata_writable=lambda *a: None,
         publish_capture_layout=lambda *a: None,
-        set_mla_persistent_worker_buffers=lambda *a, **kw: dense.append((a, kw)) or {},
-        _set_mla_persistent_worker_buffers_sparse_mtp=lambda *a: sparse.append(a) or {},
-        _build_token_block_tables=lambda *a: None,
-        _attach_selection=lambda md: None,
-        _decode_index_rows=lambda *a: None,
-        _mtp_index_rows=lambda rows: None,
     )
-    builder.model_runner = layer_scan_runner(layers, forward_vars=var)
     builder.build_for_cudagraph_capture(bs)
     # The graph's dense set is planned exactly where a verify step plans it.
     assert sparse == [(num_tokens,)]
