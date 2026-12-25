@@ -4959,14 +4959,21 @@ def _get_current_atom_config_from_vllm_forward_context() -> Config | None:
         return None
 
 
-def get_current_atom_config() -> Config:
+def maybe_get_current_atom_config() -> Config | None:
+    """The current ATOM config, or None where none is set (a model vLLM builds
+    without ATOM). Looks where `get_current_atom_config` does."""
     # Try to get the atom config from forward context first in vLLM plugin mode.
     if is_vllm():
         forward_atom_config = _get_current_atom_config_from_vllm_forward_context()
         if forward_atom_config is not None:
             return forward_atom_config
-    assert _current_atom_config is not None, "Current atom config is not set"
     return _current_atom_config
+
+
+def get_current_atom_config() -> Config:
+    atom_config = maybe_get_current_atom_config()
+    assert atom_config is not None, "Current atom config is not set"
+    return atom_config
 
 
 @contextmanager
