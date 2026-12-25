@@ -97,7 +97,7 @@ fi
 
 cd "$ATOMRL_DIR"
 set +e
-python3 -u -m atomrl.trainer.main --config "$CONFIG" "${OVERRIDES[@]}" \
+python3 -u -m atomrl.trainer.main --config "$CONFIG" ${OVERRIDES[@]+"${OVERRIDES[@]}"} \
   2>&1 | tee "$LOG_DIR/trainer.log"
 STATUS=${PIPESTATUS[0]}
 set -e

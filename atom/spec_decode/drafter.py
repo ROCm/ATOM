@@ -718,6 +718,13 @@ class Drafter(abc.ABC):
             and not bool(getattr(self.config, "enable_tbo", False))
             and not bool(getattr(self.config, "enable_tbo_decode", False))
         )
+        if native_capture and any(
+            lid < 0 or lid >= len(layers) for lid in spec.layer_ids
+        ):
+            # The native path writes decoder-layer outputs only: an embedding
+            # (-1) tap or an out-of-range id would leave a zero buffer for the
+            # draft to read. The hook path validates the ids and handles -1.
+            native_capture = False
         if native_capture:
             native_bind(tuple(spec.layer_ids), tuple(self._aux_buffers))
         else:

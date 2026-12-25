@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 import random
 import re
 import socket
@@ -194,7 +195,11 @@ class CheckpointManager:
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = {"step": int(step), "state_dict": state_dict}
-        torch.save(payload, path)
+        # Write beside the target and rename, so a crash mid-write never leaves
+        # a truncated file under the final (commit-marker) name.
+        temporary = path.with_name(f".{path.name}.tmp")
+        torch.save(payload, temporary)
+        os.replace(temporary, path)
         logger.info("Saved checkpoint to %s (step=%d)", path, step)
 
     @staticmethod

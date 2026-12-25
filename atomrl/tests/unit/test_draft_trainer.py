@@ -1023,3 +1023,17 @@ def test_actor_draft_fsdp_config_uses_engine_resolved_settings():
         "param_offload": False,
     }
     assert policy_fsdp["optimizer_offload"] is True
+
+
+def test_policy_lm_head_snapshot_owns_its_storage_when_dtype_matches():
+    # An unsharded FSDP2 parameter is a reusable all-gather buffer, so a
+    # same-dtype snapshot must not alias the policy tensor.
+    policy = _Policy()
+    provider = PolicyWeightProvider(policy, target_dtype=torch.float32)
+    head = provider.parameter_resolver(policy)
+
+    snapshot = provider.snapshot()
+
+    assert snapshot.dtype == head.dtype
+    assert snapshot.data_ptr() != head.data_ptr()
+    assert torch.equal(snapshot, head)

@@ -1107,7 +1107,9 @@ class ATOMRayServer:
         if self.engine is None:
             raise RuntimeError("ATOMRayServer.launch() must be called first.")
         self._ensure_joint_weight_state()
-        requested = {"weights", "kv_cache"} if tags is None else set(tags)
+        # An empty list has always meant "everything", as it did before the
+        # residency flags existed.
+        requested = set(tags) if tags else {"weights", "kv_cache"}
         missing: list[str] = []
         if "weights" in requested and not self._weights_residency_ready:
             missing.append("weights")

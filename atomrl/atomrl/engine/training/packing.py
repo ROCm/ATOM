@@ -117,7 +117,12 @@ class PackingContext:
 
 def patch_qwen35_gdn_for_packing() -> None:
     """Pass packed sequence boundaries into Qwen3.5 recurrent GDN layers."""
-    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5GatedDeltaNet
+    try:
+        from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5GatedDeltaNet
+    except ImportError:
+        # This transformers build has no Qwen3.5: nothing to patch, and every
+        # other architecture must still construct its engine.
+        return
 
     original = Qwen3_5GatedDeltaNet.forward
     if getattr(original, "_atomrl_packing_patch", False):

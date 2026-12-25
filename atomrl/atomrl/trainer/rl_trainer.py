@@ -1293,9 +1293,16 @@ class RLTrainer:
                 message = (
                     f"speculative counters before rollout step {step} regressed: {exc}"
                 )
-                logger.error(message)
-                self._ray_vllm_engine.sleep()
-                raise RuntimeError(message) from exc
+                if not self.config.policy.draft.enabled:
+                    # Speculative statistics are only telemetry here: a server
+                    # whose counters restarted must not end a run that never
+                    # asked for draft co-training.
+                    logger.warning("%s; skipping this step's spec metrics", message)
+                    previous_after = None
+                else:
+                    logger.error(message)
+                    self._ray_vllm_engine.sleep()
+                    raise RuntimeError(message) from exc
         generation_start = time.time()
         rollout = self._collect_rollout_batch(step, num_generations)
         self._last_sync_rollout_gen_time = time.time() - generation_start
@@ -1303,12 +1310,19 @@ class RLTrainer:
         self._ray_vllm_engine.sleep()
         try:
             self._last_rollout_spec_metrics = self._rollout_spec_metrics(before, after)
-        except RuntimeError:
+        except RuntimeError as exc:
             self._last_rollout_spec_metrics = {
                 "rollout/spec_enabled": 0.0,
                 "rollout/spec_valid": 0.0,
             }
-            raise
+            if self.config.policy.draft.enabled:
+                raise
+            logger.warning(
+                "speculative counters regressed during rollout step %d: %s; "
+                "skipping its spec metrics",
+                step,
+                exc,
+            )
         self._last_rollout_spec_snapshot = after
         return rollout
 
@@ -1845,6 +1859,10 @@ class RLTrainer:
             except Exception as exc:  # noqa: BLE001 - drain every peer first
                 if first_error is None:
                     first_error = exc
+                    # A failed receiver parks its sender in recv(); give the
+                    # peers a bounded window to unwind instead of waiting out
+                    # the whole transfer deadline before the error surfaces.
+                    deadline = min(deadline, time.monotonic() + 30.0)
 
         # Ask only timed-out tasks to cancel, then give actor methods and their
         # ZMQ timeout handlers a bounded chance to unwind.
@@ -1885,15 +1903,19 @@ class RLTrainer:
             joint = bool(self.config.policy.draft.enabled)
             if joint:
                 self._mark_joint_weight_sync_fail_stop(reason)
-            for ref in pending:
-                try:
-                    ray.cancel(ref, force=True)
-                except Exception:
-                    logger.warning(
-                        "Could not force-cancel fail-stop %s task",
-                        phase,
-                        exc_info=True,
-                    )
+            if joint:
+                # Only a joint sync has a fail-stop contract (the run restarts
+                # its actors); a plain policy sync must not have its trainer
+                # actors killed because a transfer ran long.
+                for ref in pending:
+                    try:
+                        ray.cancel(ref, force=True)
+                    except Exception:
+                        logger.warning(
+                            "Could not force-cancel fail-stop %s task",
+                            phase,
+                            exc_info=True,
+                        )
             if joint:
                 raise RuntimeError(
                     f"joint weight sync entered fail-stop: {reason}; restart actor "

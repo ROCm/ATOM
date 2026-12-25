@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import shutil
 import typing
@@ -215,9 +216,10 @@ class CheckpointCallback(Callback):
             "actor_checkpoint_manifest": actor_checkpoint_manifest,
         }
         self._manager.save(meta, step_dir / f"checkpoint_{global_step}.pt", global_step)
-        (ckpt_root / "latest_checkpointed_iteration.txt").write_text(
-            str(global_step), encoding="utf-8"
-        )
+        tracker = ckpt_root / "latest_checkpointed_iteration.txt"
+        tracker_tmp = tracker.with_name(f".{tracker.name}.tmp")
+        tracker_tmp.write_text(str(global_step), encoding="utf-8")
+        os.replace(tracker_tmp, tracker)
         logger.info(
             "Saved Ray checkpoint to %s (global_step=%d)", step_dir, global_step
         )

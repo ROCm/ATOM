@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import re
 import shutil
@@ -17,6 +18,8 @@ from typing import Any
 
 import torch
 from torch import nn
+
+logger = logging.getLogger(__name__)
 
 DRAFT_CHECKPOINT_VERSION = 4
 DISTRIBUTED_DRAFT_CHECKPOINT_VERSION = 1
@@ -118,7 +121,10 @@ class PolicyWeightProvider:
                 head = head.to(dtype=self.target_dtype).full_tensor()
                 self._snapshot = head.detach()
             else:
-                self._snapshot = head.detach().to(dtype=self.target_dtype)
+                # ``copy=True``: an unsharded FSDP2 parameter is the all-gather
+                # buffer, which is freed and reallocated between micro-batches,
+                # so the snapshot must own its storage.
+                self._snapshot = head.detach().to(dtype=self.target_dtype, copy=True)
             self.snapshot_count += 1
         return self._snapshot
 
@@ -1548,6 +1554,12 @@ def build_qwen3_dspark_trainer(
         "head_dim",
         hf_config.hidden_size // hf_config.num_attention_heads,
     )
+    if _config_value(hf_config, "mask_token_id") is None:
+        logger.warning(
+            "draft config declares no mask_token_id; assuming the Qwen3 DSpark "
+            "default 151669. A checkpoint that trained with another id would "
+            "train and serve with the wrong mask embedding."
+        )
     mask_token_id = int(_config_value(hf_config, "mask_token_id", 151669))
     if mask_token_id < 0 or mask_token_id >= int(hf_config.vocab_size):
         raise ValueError(
@@ -1568,7 +1580,15 @@ def build_qwen3_dspark_trainer(
         "ffn_dim": int(hf_config.intermediate_size),
         "head_dim": int(head_dim),
         "rms_norm_eps": float(_config_value(hf_config, "rms_norm_eps", 1e-6)),
-        "rope_theta": float(_config_value(hf_config, "rope_theta", 1_000_000.0)),
+        "rope_theta": float(
+            _config_value(
+                hf_config,
+                "rope_theta",
+                (_config_value(hf_config, "rope_parameters", None) or {}).get(
+                    "rope_theta", 1_000_000.0
+                ),
+            )
+        ),
         "max_position_embeddings": int(
             _config_value(hf_config, "max_position_embeddings", 40960)
         ),
