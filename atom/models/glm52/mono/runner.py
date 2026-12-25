@@ -180,6 +180,8 @@ class _GlmLayerOp:
         launches_per_step: int,
         attention_weight: AttentionWeight,
         refresh_quantizes_q: bool,
+        *,
+        gated: dict | None = None,
     ) -> None:
         from atom.models.glm52.mono.kernels.op import Glm5MonoKernel
 
@@ -209,7 +211,7 @@ class _GlmLayerOp:
             # no ``rope_dtype`` argument, so only this site sets it.
             rope_dtype="bf16",
         )
-        _gate(self.op)
+        _gate_shared(self.op, gated)
 
     def close(self) -> None:
         self.op.close()
@@ -281,6 +283,7 @@ class _GlmFusedLayerOp:
         launches_per_step: int,
         *,
         attention_weight: AttentionWeight,
+        gated: dict | None = None,
     ) -> None:
         from atom.models.glm52.mono.kernels.tp4_op import Glm5TP4MonoKernel
 
@@ -313,7 +316,7 @@ class _GlmFusedLayerOp:
             native_fp4_mfma=True,
             indexer_cp=indexer_cp,
         )
-        _gate(self.op)
+        _gate_shared(self.op, gated)
 
     def close(self) -> None:
         self.op.close()
@@ -330,6 +333,29 @@ def _gate(op) -> None:
     except Exception:
         op.close()
         raise
+
+
+def _gate_shared(op, gated: dict | None) -> None:
+    """``op`` held to the gate (``_gate``) once a build: where ``gated`` (the
+    runner's launchers that passed it, by ``op.build_args``) holds ``op``'s
+    build, ``op`` launches that launcher, with no compile; else ``op``'s own is
+    gated and kept there. A width's layers on one runtime are one build, so
+    they were 75 compiles of one kernel: FlyDSL traces a launcher at every
+    compile, even on a disk-cache hit (~0.6 s each, ~46 s a width at TP8).
+    ``gated`` is one runner's: its process's environment, which the build
+    also reads, does not change under it; None (an op outside a runner): its
+    own gated. An op held to a table must name its build: one that did not
+    would compile every layer again."""
+    if gated is None:
+        _gate(op)
+        return
+    build = op.build_args
+    launch = gated.get(build)
+    if launch is not None:
+        op.launch = launch
+        return
+    _gate(op)
+    gated[build] = op.launch
 
 
 def _publish_selected_indices(
@@ -473,6 +499,9 @@ class Glm52MonoRunner:
         # share scratch/peer-buffer/step with `_GlmLayerOp` -- see
         # `_GlmFusedLayerOp`'s docstring.
         self._fused_runtimes: dict[int, object] = {}
+        # Every launcher an op passed the build gate with, by its build
+        # (``op.build_args``): an op of the same build launches it (``_gate_shared``).
+        self._gated: dict[tuple, object] = {}
         # Launches per decode step on each runtime, per chunk width -- the
         # number the ops of that width were BUILT with, which `forward` must
         # then consume exactly. Kept per width because the fused indexer can
@@ -767,6 +796,7 @@ class Glm52MonoRunner:
                             fused_runtime,
                             launches_per_step=fused_layer_count,
                             attention_weight=self._attention,
+                            gated=self._gated,
                         )
                         if fused_runtime is None:
                             fused_runtime = fused_owned.op
@@ -830,6 +860,7 @@ class Glm52MonoRunner:
                         launches_per_step=base_launches,
                         attention_weight=self._attention,
                         refresh_quantizes_q=_refresh_quantizes_q(layer),
+                        gated=self._gated,
                     )
                     if runtime is None:
                         runtime = owned.op

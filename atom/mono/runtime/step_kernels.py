@@ -66,10 +66,11 @@ class StepKernels:
     (``gate_refusal(key)``) and its kernels' names (``kernel_names(launcher)``)
     -- ``code_objects.COMPILED_CODE``.
 
-    ``preloader`` (``aot_preload.AotPreloader``, or None) holds kernels built
-    in the background: a step whose every key it holds past the gate on
-    every rank is taken from it, without a build; one it refused on any rank
-    is refused; else the step is built here."""
+    ``preloader`` (``aot_preload.AotPreloader``; ``aot_preload.NoPreload``
+    where it did not start, which holds nothing yet takes the votes; or None)
+    holds kernels built in the background: a step whose every key it holds
+    past the gate on every rank is taken from it, without a build; one it
+    refused on any rank is refused; else the step is built here."""
 
     def __init__(
         self,

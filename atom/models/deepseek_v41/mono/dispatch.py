@@ -60,6 +60,19 @@ def step_supported(rows: int, plan, embeds: bool = False) -> bool:
     return decode_step.step_supported(rows, plan.max_rows, dp=plan.dp, embeds=embeds)
 
 
+def draft_blocks_served(draft) -> bool:
+    """Whether the mono kernels may take the DSpark draft's blocks: not with
+    an FP8 draft KV (``--dspark-config '{"draft_kv_dtype": "fp8"}'``), which
+    its blocks keep on the native path (``MonoDraftModel.block_backbone``)."""
+    return draft.draft_kv_dtype != "fp8"
+
+
+def layer_rows_supported(plan, rows: int, standalone_indexer: bool) -> bool:
+    """At TP2 without DP attention, FP4 decode steps from 40 rows are
+    faster on the native layers with the standalone indexer around them."""
+    return not (plan.tp == 2 and plan.dp == 1 and rows >= 40 and standalone_indexer)
+
+
 class MonoVerifyHead(VerifyHead):
     """Verify the final hidden states from either the native or mono layers.
     The runner prepares picks and ratio widths independently of the layers.
@@ -121,6 +134,7 @@ class MonoDecodeModel(nn.Module):
         derived: DerivedWeights | None = None,
         *,
         index_workspace=None,
+        preloader=None,
     ) -> None:
         super().__init__()
         self.model = model
@@ -151,6 +165,7 @@ class MonoDecodeModel(nn.Module):
                 draft_context,
                 self.mono_derived,
                 index_workspace=index_workspace,
+                preloader=preloader,
             ),
             "V4.1 mono decode",
         )
@@ -232,14 +247,9 @@ class MonoDecodeModel(nn.Module):
         return 0 < rows <= self._plan.max_rows and self.layer_rows_supported(rows)
 
     def layer_rows_supported(self, rows: int) -> bool:
-        """At TP2 without DP attention, FP4 decode steps from 40 rows are
-        faster on the native layers with the standalone indexer around them."""
-        return not (
-            self._plan.tp == 2
-            and self._plan.dp == 1
-            and rows >= 40
-            and self._standalone_indexer
-        )
+        """Whether the mono layers, not the native ones, take a ``rows``-row
+        step (``layer_rows_supported``)."""
+        return layer_rows_supported(self._plan, rows, self._standalone_indexer)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.model.compute_logits(hidden_states)
@@ -266,7 +276,11 @@ class MonoDraftModel(nn.Module):
     (``build_plan.widest_step``)."""
 
     def __init__(
-        self, draft: nn.Module, plan, derived: DerivedWeights | None = None
+        self,
+        draft: nn.Module,
+        plan,
+        derived: DerivedWeights | None = None,
+        preloader=None,
     ) -> None:
         super().__init__()
         self.model = draft
@@ -274,7 +288,8 @@ class MonoDraftModel(nn.Module):
         self.mono_derived = derived
         self._max_requests = plan.max_rows // plan.block_rows
         self._mono = LazyRunner(
-            lambda: DraftMonoRunner(draft, plan, derived), "V4.1 mono draft"
+            lambda: DraftMonoRunner(draft, plan, derived, preloader),
+            "V4.1 mono draft",
         )
         # the last block's backbone ran on the mono kernels: its head may too
         # (a pass's head follows its backbone, recorded or not)
@@ -318,7 +333,7 @@ class MonoDraftModel(nn.Module):
         requests = input_ids.numel()
         rows = requests * width
         fits = (
-            self.model.draft_kv_dtype != "fp8"
+            draft_blocks_served(self.model)
             and 0 < requests <= self._max_requests
             and width == self.model.block_size
         )
@@ -457,8 +472,25 @@ def install_mono_decode(
     if why is not None:
         logger.info("V4.1 mono decode off: %s", why)
         return model
+    # every captured width's runner kernels, built in the background from now
+    # on (``runner_aot``); a runner builds a step it misses where it is created
+    from atom.models.deepseek_v41.mono import runner_aot
+
+    preloader = runner_aot.start(
+        plan,
+        atom_config,
+        "V4.1 mono",
+        # not the steps the native layers take (``MonoDecodeModel.serves_step``)
+        lambda rows: layer_rows_supported(plan, rows, standalone),
+    )
     if draft is not None:
-        draft = drafter.model = MonoDraftModel(draft, drafted, derived)
+        # none for a draft whose blocks stay native (``draft_blocks_served``)
+        draft_preloader = (
+            runner_aot.start(drafted, atom_config, "V4.1 mono draft")
+            if draft_blocks_served(draft)
+            else None
+        )
+        draft = drafter.model = MonoDraftModel(draft, drafted, derived, draft_preloader)
     # the forward's output buffer and the step's staged sampling and input ids
     # (one slot: mono refuses pipeline parallel, whose forward_vars ring would
     # swap them)
@@ -472,6 +504,7 @@ def install_mono_decode(
         (staged["temperatures"].gpu, staged["top_ps"].gpu, staged["input_ids"].gpu),
         derived=derived,
         index_workspace=None if index is None else index[1],
+        preloader=preloader,
     )
     if draft is not None:
         draft.context_writer = decoder.write_context

@@ -920,6 +920,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "ATOM_QWEN38_MONO_NATIVE_EXPERTS", "1"
     )
     == "1",
+    # Mono runners whose kernels go through the AOT cache, built in the
+    # background and loaded without a trace: DeepSeek-V4.1's target and DSpark
+    # draft runners from the model's install; Kimi-K3's, MiniMax-M3's and the
+    # standalone DSA indexer's from the runner's bind. 0: every step's kernels
+    # are built (traced) where the runner first prepares them. V4.1's
+    # standalone indexer preloads either way (``indexer_dispatch``).
+    "ATOM_MONO_AOT_PRELOAD": lambda: os.getenv("ATOM_MONO_AOT_PRELOAD", "1") == "1",
     # GLM-5.2 mono: run the "full" indexer layers (18 of 78) through the fused
     # MonoKernel (atom/models/glm52/mono/kernels/{kernel,layout,op}.py, built
     # with with_indexer=True), which does index Q/K/W projection, paged FP8

@@ -275,6 +275,7 @@ def _build_ready_runner(
     runner._base_launches = {}
     runner._fused_launches = {}
     runner._fused_runtimes = {}
+    runner._gated = {}
     runner._refused = set()
     runner._announced = set()
     runner._attention = None
@@ -344,6 +345,20 @@ def test_switched_on_builds_fused_only_for_full_layers(monkeypatch):
     assert len(runner._fused_ops) == 2
     full_layer_indices = {0, 1}
     assert {layer_idx for layer_idx, _ in runner._fused_ops} == full_layer_indices
+
+
+def test_every_op_built_shares_the_runners_gated_launchers(monkeypatch):
+    # Fused and base ops alike take the runner's one table, so a width's
+    # layers of one build are gated once (``_gate_shared``).
+    _RecordingOp.instances = []
+    monkeypatch.setattr(runner_mod, "_GlmLayerOp", _RecordingOp)
+    monkeypatch.setattr(runner_mod, "_GlmFusedLayerOp", _RecordingOp)
+    runner = _build_ready_runner(
+        monkeypatch, fused_indexer_on=True, full_layers=2, shared_layers=1
+    )
+    assert runner._build(rows=1) is True
+    assert len(_RecordingOp.instances) == 5  # 2 fused, 3 base
+    assert all(op.kwargs["gated"] is runner._gated for op in _RecordingOp.instances)
 
 
 def test_bf16_attention_builds_only_the_external_indexer_path(monkeypatch):

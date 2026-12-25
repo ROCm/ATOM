@@ -12,7 +12,10 @@ process holds only after that trace: minutes of the server's start.
 So the kernels go through aiter's FlyDSL AOT cache (``FlyDSLAotCache``): an
 entry is built once (trace, compile, ``export_to_c``) and a process loads its
 object without tracing. The owning component starts its ``AotPreloader``
-at install or bind. Child processes build the entries
+at install or bind: V4.1's indexer and runners at the model's install, before
+the warmup and the graph capture; the LM head, and Kimi-K3's, MiniMax-M3's and
+the DSA indexer's runners, whose plans need the bound weights, at their bind.
+Child processes build the entries
 (``COMPILE_ONLY``, CPU placeholders, for the target
 ``aiter.jit.utils.chip_info`` names: no GPU, and no GIL shared with the
 warmup) and hold each to the build gate, its verdict kept next to the entry
@@ -23,9 +26,10 @@ No collective: under DP attention the ranks reach the runner's creation at
 different steps.
 
 A preloader takes one ``AotKernels`` description or an ``AotFamily`` that
-selects it by key. The indexer uses one description and the LM head selects
-between picks and ratio. ``StepKernels`` uses a preloaded step if every key
-passes the gate. A refusal rejects the step. A missing key
+selects it by key. The indexer and the runners (``aot_keys``) use one
+description each, and the LM head selects between picks and ratio.
+``StepKernels`` uses a preloaded step if every key passes the gate. A
+refusal rejects the step. A missing key
 (another plan, a failed build, no verdict, a build past ``BUILD_TIMEOUT_S``)
 is built where the runner is created, as without it.
 """
@@ -257,8 +261,10 @@ def _build_main(path: str) -> int:
 
 
 def _builders() -> int:
-    """The build processes a rank starts: the host's CPUs shared over its
-    GPUs' ranks (a trace holds a CPU), at most 4."""
+    """The build processes one preloader starts: the host's CPUs shared over
+    its GPUs' ranks (a trace holds a CPU), at most 4. A rank may run several
+    preloaders at once (V4.1's target and draft, beside its standalone
+    indexer's and its LM head's), each with this many."""
     per_rank = (os.cpu_count() or 1) // (8 * max(torch.cuda.device_count(), 1))
     return max(1, min(4, per_rank))
 
@@ -392,6 +398,21 @@ class AotPreloader:
     def names(self, keys) -> list:
         """The kernel names of ``keys``, every one held."""
         return sorted({n for key in keys for n in self.verdicts[key][1]})
+
+
+class NoPreload:
+    """A rank's preloader where its own could not start (``aot_keys.start``,
+    the V4.1 ``runner_aot.start``), which may be on that rank alone: it holds
+    no key, so the rank's ``StepKernels`` still takes each step's vote with
+    its peers (not held) and every rank builds the step at its prepare. A
+    None there skips the vote its peers take, and the group's collectives
+    pair up wrong."""
+
+    def launchers(self, keys):
+        return None
+
+    def names(self, keys) -> list:
+        return []
 
 
 if __name__ == "__main__":

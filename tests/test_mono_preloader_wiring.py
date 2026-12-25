@@ -1,0 +1,203 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""Every mono runner's preloader reaches its ``StepKernels``: V4.1's target
+and DSpark draft's from ``install_mono_decode`` through their models
+(``MonoDecodeModel``, ``MonoDraftModel``) and runners, Kimi-K3's,
+MiniMax-M3's and the standalone DSA indexer's from their bind
+(``runner_aot.start``). A hop dropped keeps the output right and traces every
+step where the runner is created again: only a start's time shows it. The
+runners are made with their bind stubbed, or without their ``__init__``, and
+bound on stand-ins, against AITER's and FlyDSL's: nothing launches."""
+
+from types import SimpleNamespace
+
+import pytest
+from aiter_stub import atom_under_stubs, stubbed_flydsl
+
+
+@pytest.fixture
+def load(monkeypatch):
+    """The modules under test against the stand-ins, dropped again after the
+    test. Their kernel modules register their build keys' builders at import
+    (``runtime.kernels.builds``, once a key type), so each test registers into
+    a copy of the registry (as tests/test_deepseek_v41_mono_indexer_dispatch.py's
+    ``indexer_module``)."""
+    from atom.mono.runtime import kernels
+
+    monkeypatch.setattr(kernels, "_BINDINGS", dict(kernels._BINDINGS))
+    with atom_under_stubs() as load, stubbed_flydsl():
+        yield load
+
+
+class Recorded:
+    """A stand-in class that keeps the arguments it was made with."""
+
+    def __init__(self, *args, **kwargs):
+        self.args, self.kwargs = args, kwargs
+        self.write_context = None
+
+
+def _record_step_kernels(monkeypatch, module):
+    """``module``'s ``StepKernels`` recorded, its mailboxes none."""
+    monkeypatch.setattr(module, "StepKernels", Recorded)
+    monkeypatch.setattr(module, "StepMailboxes", lambda *args, **kwargs: None)
+
+
+@pytest.mark.parametrize("draft_kv", ["bf16", "fp8"])
+@pytest.mark.parametrize("standalone", [False, True])
+def test_v41_install_starts_a_preloader_for_the_target_and_the_draft(
+    load, monkeypatch, standalone, draft_kv
+):
+    module = load("atom.models.deepseek_v41.mono.dispatch")
+    aot = load("atom.models.deepseek_v41.mono.runner_aot")
+    gfx1250 = load("atom.models.deepseek_v41.mono.gfx1250")
+
+    def plan(name):
+        return lambda *args: SimpleNamespace(name=name, tp=2, dp=1)
+
+    started, takes = [], {}
+
+    def start(plan, config, what, rows=None):
+        started.append((plan.name, what))
+        takes[plan.name] = rows
+        return f"{plan.name} preloader"
+
+    monkeypatch.setattr(aot, "start", start)
+    monkeypatch.setattr(gfx1250, "enabled", lambda: False)
+    monkeypatch.setattr(module, "dp_attention_ranks", lambda config: 1)
+    monkeypatch.setattr(module, "_standalone_indexer", lambda *args: standalone)
+    monkeypatch.setattr(module, "_index_deployment", lambda *args: (None, "index"))
+    monkeypatch.setattr(module, "_with_indexer", lambda decoder, *args: decoder)
+    monkeypatch.setattr(module, "config_refusal", lambda *args, **kwargs: None)
+    monkeypatch.setattr(module, "atom_refusal", lambda config: None)
+    monkeypatch.setattr(module, "target_plan", plan("target"))
+    monkeypatch.setattr(module, "draft_plan", plan("draft"))
+    monkeypatch.setattr(module, "DerivedWeights", lambda **kwargs: None)
+    monkeypatch.setattr(module, "_takes_weight_updates", lambda config: False)
+    monkeypatch.setattr(module.hi_gate, "decide", lambda *args: False)
+    monkeypatch.setattr(module, "MonoDecodeModel", Recorded)
+    monkeypatch.setattr(module, "MonoDraftModel", Recorded)
+    gpu = SimpleNamespace(gpu=None)
+    staged = {"outputs": None, "temperatures": gpu, "top_ps": gpu, "input_ids": gpu}
+    builder = SimpleNamespace(model_runner=SimpleNamespace(forward_vars=staged))
+    draft = SimpleNamespace(block_backbone=None, draft_kv_dtype=draft_kv)
+    drafter = SimpleNamespace(model=draft)
+    decoder = module.install_mono_decode(
+        object(), object(), drafter, metadata_builder=builder
+    )
+    # the target's widths the native layers take are not preloaded: at TP2,
+    # those from 40 rows with the standalone indexer (``layer_rows_supported``)
+    assert takes["target"](39) and takes["target"](40) == (not standalone)
+    assert decoder.kwargs["preloader"] == "target preloader"
+    if draft_kv == "fp8":
+        # its blocks stay on the native path (``draft_blocks_served``)
+        assert started == [("target", "V4.1 mono")]
+        assert drafter.model.args[3] is None
+        return
+    assert started == [("target", "V4.1 mono"), ("draft", "V4.1 mono draft")]
+    assert takes["draft"] is None
+    assert drafter.model.args[3] == "draft preloader"
+
+
+def test_v41_model_routes_the_rows_its_preload_takes(load):
+    module = load("atom.models.deepseek_v41.mono.dispatch")
+    plan = SimpleNamespace(tp=2, dp=1, max_rows=48, block_rows=0)
+    model = module.MonoDecodeModel(
+        None, None, plan, None, None, derived=object(), index_workspace=object()
+    )
+    rows = (39, 40, 48)
+    routed = [model.layer_rows_supported(r) for r in rows]
+    assert routed == [module.layer_rows_supported(plan, r, True) for r in rows]
+    assert routed == [True, False, False]
+
+
+def test_v41_models_hand_their_preloader_to_their_runners(load, monkeypatch):
+    module = load("atom.models.deepseek_v41.mono.dispatch")
+    monkeypatch.setattr(module, "V41MonoDecodeRunner", Recorded)
+    monkeypatch.setattr(module, "DraftMonoRunner", Recorded)
+    plan = SimpleNamespace(max_rows=40, block_rows=5)
+    model = module.MonoDecodeModel(
+        None, None, plan, None, None, derived=object(), preloader="target"
+    )
+    assert model._mono._create().kwargs["preloader"] == "target"
+    draft = module.MonoDraftModel(None, plan, object(), "draft")
+    assert draft._mono._create().args[3] == "draft"
+
+
+def test_v41_runners_keep_their_preloader(load, monkeypatch):
+    runner = load("atom.models.deepseek_v41.mono.runner")
+    draft = load("atom.models.deepseek_v41.mono.draft_runner")
+    target = runner.V41MonoDecodeRunner
+    monkeypatch.setattr(target, "_bind_agreed", lambda self, bind: None)
+    # the bind (stubbed) sets it
+    monkeypatch.setattr(target, "_eplb_follow", None, raising=False)
+    # the class's own None would hide a store dropped
+    made = target(None, None, SimpleNamespace(), None, None, preloader="target")
+    assert made.preloader == "target"
+    plan = SimpleNamespace(block_rows=5)
+    assert draft.DraftMonoRunner(None, plan, None, "draft").preloader == "draft"
+
+
+def test_v41_runner_binds_its_step_kernels_on_its_preloader(load, monkeypatch):
+    module = load("atom.models.deepseek_v41.mono.runner")
+    _record_step_kernels(monkeypatch, module)
+    monkeypatch.setattr(module, "_ROW_BUFFERS", ())
+    monkeypatch.setattr(module, "replace", lambda plan, **changes: plan)
+    runner = object.__new__(module.V41MonoDecodeRunner)
+    runner._place_index_outputs = lambda plain: None
+    runner.peers = SimpleNamespace(check_ranks=lambda *args: None)
+    runner.plan = SimpleNamespace(
+        max_rows=8,
+        kernels=None,
+        post_key=lambda rows: SimpleNamespace(peer_ranks=()),
+    )
+    runner.embed_peer = runner.scratch = None
+    runner._launch_scratch = lambda: ()
+    runner._audit_bound = lambda: None
+    runner.debug = False
+    runner.preloader = "target"
+    runner._bind_after_handshake({}, "group")
+    assert runner.kernels.args[1] == "group" and runner.kernels.args[4] == "target"
+
+
+def test_k3_runner_binds_its_step_kernels_on_its_preloader(load, monkeypatch):
+    module = load("atom.models.kimi_k3.mono.runner")
+    _record_step_kernels(monkeypatch, module)
+    monkeypatch.setattr(
+        module.runner_aot, "start", lambda plan, rows: ("k3", plan, rows)
+    )
+    runner = object.__new__(module.K3MonoDecodeRunner)
+    runner.peers = SimpleNamespace(plain=None)
+    runner.scratch = runner.queue = runner.ix = None
+    runner.plan = SimpleNamespace(kernels=None)
+    runner.max_rows = 64
+    runner.debug = False
+    runner._bind_after_handshake("group")
+    assert runner.kernels.args[4] == ("k3", runner.plan, 64)
+
+
+def test_m3_runner_binds_its_step_kernels_on_its_preloader(load, monkeypatch):
+    module = load("atom.models.minimax_m3.mono.runner")
+    _record_step_kernels(monkeypatch, module)
+    monkeypatch.setattr(module.runner_aot, "start", lambda plan: ("m3", plan))
+    runner = object.__new__(module.MonoDecodeRunner)
+    runner.peers = None
+    runner.fused_shared = next(iter(module.SCRATCH_OF))
+    runner.attn_mxfp8 = runner.debug = False
+    runner.scratch1 = runner.scratch4 = range(1 << 40)
+    runner.plan = SimpleNamespace(kernels=None)
+    runner._bind_after_handshake("group")
+    assert runner.kernels.args[4] == ("m3", runner.plan)
+
+
+def test_dsa_indexer_runner_binds_its_step_kernels_on_its_preloader(load, monkeypatch):
+    module = load("atom.mono.dsa_indexer.runner")
+    _record_step_kernels(monkeypatch, module)
+    monkeypatch.setattr(module.runner_aot, "start", lambda runner: ("dsa", runner))
+    runner = object.__new__(module.IndexerRunner)
+    runner.peers = SimpleNamespace(plain=None)
+    runner.scratch = None
+    runner.attach = lambda *args: None
+    runner._bind_after_handshake("group")
+    assert runner.kernels.args[4] == ("dsa", runner)

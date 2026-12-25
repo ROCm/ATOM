@@ -54,11 +54,17 @@ def _binding(key) -> tuple[Callable, KernelAbi | AbiOfKey]:
     return binding
 
 
+def build(key):
+    """``key``'s launcher, built afresh (its registered builder's): an AOT
+    build's (``aot_keys``), which holds its own."""
+    builder, _ = _binding(key)
+    return builder(key)
+
+
 @functools.cache
 def launcher(key):
     """``key``'s launcher, built on its first call and held after."""
-    builder, _ = _binding(key)
-    return builder(key)
+    return build(key)
 
 
 def abi(key) -> KernelAbi:

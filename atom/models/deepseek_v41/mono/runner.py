@@ -185,6 +185,8 @@ class V41MonoDecodeRunner:
     # (None: not served): served on every rank of the group or on none, their
     # builds the plan's where served (``_with_optional_keys``)
     optional_launches = ("lm_head", "engram", "draft_ctx")
+    # the background build of the plan's keys (``runner_aot``): none
+    preloader = None
     # the embedding read from every rank's vocab shard (``_bind_embedding``);
     # None: the module's own
     embed_peer = None
@@ -203,6 +205,7 @@ class V41MonoDecodeRunner:
     def __init__(
         self, model, drafter, plan: build_plan.StepPlan, outputs, verify_inputs,
         draft_context: bool = True, derived=None, *, index_workspace=None,
+        preloader=None,
     ) -> None:  # fmt: skip
         # the deployment's plan (``target_plan``); the forward's output buffer;
         # the step's staged (temperatures, top-p, input ids) the mono LM head
@@ -217,6 +220,8 @@ class V41MonoDecodeRunner:
         # the standalone indexer's buffers (``indexer_workspace``), whose
         # logits this runner's steps use too (None: its own)
         self.index_workspace = index_workspace
+        # the background build of the plan's keys (``runner_aot``), or None
+        self.preloader = preloader
         # a refused bind leaves nothing registered (its EPLB gates')
         with nullcontext() if derived is None else derived.scoped():
             self._bind_agreed(lambda: self._bind(model, drafter))
@@ -296,7 +301,9 @@ class V41MonoDecodeRunner:
             *self._launch_scratch(),
             debug=self.debug,
         )
-        self.kernels = StepKernels(self.plan.kernels, group, "V4.1 mono", COMPILED_CODE)
+        self.kernels = StepKernels(
+            self.plan.kernels, group, "V4.1 mono", COMPILED_CODE, self.preloader
+        )
         self._audit_bound()
 
     def _audit_bound(self) -> None:
