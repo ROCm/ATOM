@@ -95,7 +95,9 @@ impl AtomPairs {
         };
         let mut ranks: Vec<_> = (self.workers.get_decode_workers().into_iter())
             .filter(|rank| {
-                (self.late_group_all && same_pool(rank) || base_url(rank) == base)
+                // A worker at the planned URL may be another model's, registered there since.
+                same_pool(rank)
+                    && (self.late_group_all || base_url(rank) == base)
                     && rank.is_available()
             })
             .collect();

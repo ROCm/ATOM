@@ -1974,13 +1974,22 @@ mod late_bind {
     }
     /// With the instance group, the planned URL going down while P runs and the cache
     /// model still cold: D's leg goes to a live rank of the remaining URL, never back to
-    /// the planned one.
+    /// the planned one, even when another model's worker is registered at the planned
+    /// rank's address meanwhile; with no rank of the request's model left, a 503.
     #[tokio::test]
     async fn the_instance_group_moves_decode_off_a_planned_url_that_left_during_prefill() {
+        // (another model at the planned address, the remaining URL up)
+        for (reused, remaining_up) in [(false, true), (true, true), (true, false)] {
+            planned_url_leaves_during_prefill(reused, remaining_up).await;
+        }
+    }
+
+    async fn planned_url_leaves_during_prefill(reused: bool, remaining_up: bool) {
         use crate::config::DpSessionCacheConfig;
         use crate::core::steps::worker::local::MAX_POOL_TOKENS_LABEL;
         use crate::policies::{LoadBalancingPolicy, SessionAffinityPolicy};
 
+        let case = (reused, remaining_up);
         let p = spawn_mock(Behavior::Prefill {
             delay_ms: 200,
             finish_reason: "length",
@@ -2002,16 +2011,20 @@ mod late_bind {
         let registry = Arc::new(WorkerRegistry::new());
         let labels: std::collections::HashMap<_, _> =
             [(MAX_POOL_TOKENS_LABEL.to_string(), "1000000".to_string())].into();
+        let decode_rank = |url: &str, rank: usize, model: &str| -> Arc<dyn Worker> {
+            Arc::new(
+                DPAwareWorkerBuilder::new_with_type(url, rank, 2, WorkerType::Decode)
+                    .connection_mode(ConnectionMode::Grpc { port: None })
+                    .runtime_type(RuntimeType::Vllm)
+                    .model_id(model)
+                    .labels(labels.clone())
+                    .build(),
+            )
+        };
         let mut dw: Vec<Arc<dyn Worker>> = Vec::new();
         for d in &decodes {
             for rank in 0..2 {
-                let worker =
-                    DPAwareWorkerBuilder::new_with_type(&d.url, rank, 2, WorkerType::Decode)
-                        .connection_mode(ConnectionMode::Grpc { port: None })
-                        .runtime_type(RuntimeType::Vllm)
-                        .labels(labels.clone())
-                        .build();
-                let worker = Arc::new(worker) as Arc<dyn Worker>;
+                let worker = decode_rank(&d.url, rank, "a");
                 registry.register(worker.clone());
                 dw.push(worker);
             }
@@ -2024,7 +2037,7 @@ mod late_bind {
             Some(DpSessionCacheConfig::default()),
             true,
         ));
-        let pairs = AtomPairs::new(registry, AtomPdRankMappingPolicy::None)
+        let pairs = AtomPairs::new(registry.clone(), AtomPdRankMappingPolicy::None)
             .with_late_binder(policy.clone())
             .with_late_group_all(true);
         let info = fetch_vllm_prefill_info(
@@ -2057,11 +2070,19 @@ mod late_bind {
         // The planned URL's ranks leave while P runs.
         dw[0].set_healthy(false);
         dw[1].set_healthy(false);
-        let items = run.await.unwrap().unwrap();
-        assert!(matches!(
-            items.last(),
-            Some(Ok(TokenChunk::Complete { .. }))
-        ));
+        let mut other_model = None;
+        if reused {
+            // Another model comes up at the planned rank's address.
+            registry.remove(&registry.reserve_id_for_url(dw[0].url()));
+            let worker = decode_rank(dw[0].base_url(), 0, "b");
+            registry.register(worker.clone());
+            other_model = Some(worker);
+        }
+        if !remaining_up {
+            dw[2].set_healthy(false);
+            dw[3].set_healthy(false);
+        }
+        let outcome = run.await.unwrap();
         let (planned, remaining) = if dw[0].base_url() == decodes[0].url {
             (&decodes[0], &decodes[1])
         } else {
@@ -2070,9 +2091,23 @@ mod late_bind {
         assert_eq!(
             planned.request_count(),
             0,
-            "D's leg went to a URL that left"
+            "{case:?}: D's leg went to a URL that left, or to another model there"
         );
-        assert_eq!(remaining.request_count(), 1);
+        if remaining_up {
+            let items = outcome.unwrap();
+            assert!(
+                matches!(items.last(), Some(Ok(TokenChunk::Complete { .. }))),
+                "{case:?}"
+            );
+            assert_eq!(remaining.request_count(), 1, "{case:?}");
+        } else {
+            assert!(
+                matches!(outcome, Err(EngineError::Http { status, .. }) if status == http::StatusCode::SERVICE_UNAVAILABLE),
+                "{case:?}: {outcome:?}"
+            );
+            assert_eq!(remaining.request_count(), 0, "{case:?}");
+        }
         assert!(dw.iter().all(|w| w.load() == 0 && w.kv_tokens() == 0));
+        assert!(other_model.is_none_or(|w| w.load() == 0));
     }
 }
