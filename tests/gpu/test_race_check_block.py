@@ -192,3 +192,13 @@ def test_race_check_block_refuses_a_block_its_buffers_do_not_hold():
     small = race_check_buffers(work, q_store, len(TEMPS) - 1, STEPS)
     with pytest.raises(AssertionError, match="the check holds"):
         _check(ids, q_store, work, rest, small)
+
+
+def test_race_check_block_checks_a_block_narrower_than_its_buffers():
+    """Buffers wider than the block's drafts: only the block's positions are
+    compared, so the check of a correct block counts nothing."""
+    ids, q_store, work, rest = _drafted(7)
+    wide = race_check_buffers(work, q_store, len(TEMPS), STEPS + 2)
+    check = _check(ids, q_store, work, rest, wide)
+    raced = sum(b >= 0 for b in RACE_BASE)
+    assert check.stats[0] == 0 and check.stats[1] == raced * STEPS, check.stats
