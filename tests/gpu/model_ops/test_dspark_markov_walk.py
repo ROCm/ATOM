@@ -6,14 +6,16 @@ vocab shard of 20480 ids, Markov rank 512): the ids of the whole-vocab greedy
 chain (`dspark_markov_argmax` per position) for 1 and 4 requests, with random,
 tied and NaN logits, both wait arms and both W2 arms, over several launches on
 one workspace (the step tags and the slot parity), exact ties across tiles
-(the lowest id) and from a CUDA graph. The
-checks run in a child process, so a walk that hangs ends only itself. The
-cross-rank exchange at TP 8 is plugin_poc's op test
-(``op_tests/test_k3_markov_walk.py``)."""
+(the lowest id) and from a CUDA graph; and on 4 GPUs (``multi_gpu``), the
+exchange across ranks through peer memory, its ties and NaNs included. The
+checks run in child processes, so a walk that hangs ends only itself."""
 
+import os
 import subprocess
 import sys
+import tempfile
 
+import pytest
 import torch
 
 V, RANK, T = 20480, 512, 7
@@ -30,9 +32,22 @@ def _reference(base, anchors, w1, w2):
     return out
 
 
-def _walk(base, anchors, w1, w2, addresses, out, poll_loads, resident):
-    """One launch; ``addresses``: the one rank's workspace address (made
-    outside any capture)."""
+def _walk(
+    base,
+    anchors,
+    w1,
+    w2,
+    addresses,
+    out,
+    poll_loads,
+    resident,
+    tp_rank=0,
+    tp_size=1,
+    vocab_offset=0,
+):
+    """One launch of this rank's walk over its vocab shard ``base``;
+    ``addresses``: every rank's workspace address (made outside any
+    capture)."""
     import triton
 
     from atom.model_ops import dspark_markov_walk as walk
@@ -53,7 +68,7 @@ def _walk(base, anchors, w1, w2, addresses, out, poll_loads, resident):
         w2,
         addresses,
         addresses,
-        0,
+        tp_rank,
         num_rows,
         num_draft,
         vocab_size,
@@ -65,10 +80,10 @@ def _walk(base, anchors, w1, w2, addresses, out, poll_loads, resident):
         out.stride(0),
         w1.stride(0),
         w2.stride(0),
-        0,
+        vocab_offset,
         MBOX=walk._HEAD_WORDS,
-        NR=1,
-        NR_P2=1,
+        NR=tp_size,
+        NR_P2=triton.next_power_of_2(tp_size),
         MAXR=walk.MAX_ROWS,
         ROWS=triton.next_power_of_2(num_rows),
         BLOCK_ROW=geometry.block_row,
@@ -169,6 +184,109 @@ def _check(poll_loads, resident):
     assert not bad, bad
 
 
+def _check_ranks(rank, world, store, result, poll_loads):
+    """TP ``world``: each rank walks its 20480-id shard of a ``world`` x 20480
+    vocab, exchanging words with every other rank through peer memory, and
+    every rank must give the whole-vocab chain's ids. Ties across ranks' shards
+    (W2 = 0) and a NaN column on one rank decide by the cross-rank pick."""
+    import torch.distributed as dist
+    import triton
+
+    from atom.model_ops import dspark_markov_walk as walk
+    from atom.model_ops.dspark_markov_stage1 import BLOCK_V
+    from atom.mono.runtime.peer_memory import SymmetricPeerBuffer
+
+    dist.init_process_group(
+        "gloo", init_method=f"file://{store}", rank=rank, world_size=world
+    )
+    torch.cuda.set_device(rank)
+    device = torch.device("cuda", rank)
+    vocab = V * world
+    lo = rank * V
+    num_tiles = triton.cdiv(V, BLOCK_V)
+    words = (
+        walk._HEAD_WORDS + 2 * world * triton.next_power_of_2(num_tiles) * walk.MAX_ROWS
+    )
+    peer = SymmetricPeerBuffer(8 * words, rank, world, dist.group.WORLD)
+    peer.storage[: 8 * words].zero_()
+    torch.cuda.synchronize()
+    dist.barrier()
+    g = torch.Generator(device=device).manual_seed(11)  # the same tables on every rank
+    w1 = (torch.randn(vocab, RANK, generator=g, device=device) * 0.05).to(
+        torch.bfloat16
+    )
+    w2 = (torch.randn(vocab, RANK, generator=g, device=device) * 0.05).to(
+        torch.bfloat16
+    )
+    bad = []
+    for case in range(6):
+        num_rows = 1 if case % 2 == 0 else walk.MAX_ROWS
+        base = (torch.randn(num_rows, T, vocab, generator=g, device=device) * 3).to(
+            torch.bfloat16
+        )
+        table = w2
+        if case == 2:  # a NaN column in rank 1's shard
+            base[:, 2, V + 777] = float("nan")
+        if case == 3:  # exact ties in every rank's shard: the lowest id, rank 0's
+            base = torch.zeros(num_rows, T, vocab, device=device)
+            for r in range(world):
+                base[:, :, r * V + 5 * BLOCK_V + 7] = 4.0
+            base, table = base.to(torch.bfloat16), torch.zeros_like(w2)
+        anchors = torch.randint(0, vocab, (num_rows,), generator=g, device=device)
+        out = torch.full((num_rows, T + 1), -1, dtype=torch.int64, device=device)
+        dist.barrier()
+        _walk(
+            base[..., lo : lo + V],
+            anchors,
+            w1,
+            table,
+            peer.addresses,
+            out,
+            poll_loads,
+            True,
+            rank,
+            world,
+            lo,
+        )
+        torch.cuda.synchronize()
+        if not torch.equal(out[:, 1:], _reference(base, anchors, w1, table)):
+            bad.append(f"case {case}: ids differ from the whole-vocab chain")
+    with open(f"{result}.{rank}", "w") as f:
+        f.write("\n".join(bad))
+    dist.barrier()
+    dist.destroy_process_group()
+
+
+@pytest.mark.multi_gpu(4)
+@pytest.mark.parametrize("poll_loads", [False, True])
+def test_walk_across_ranks_matches_the_whole_vocab_chain(poll_loads):
+    world = 4
+    with tempfile.TemporaryDirectory() as tmp:
+        store, result = os.path.join(tmp, "store"), os.path.join(tmp, "result")
+        procs = [
+            subprocess.Popen(
+                [sys.executable, __file__, "ranks", str(r), str(world), store, result]
+                + [str(int(poll_loads))],
+                env=os.environ.copy(),
+            )
+            for r in range(world)
+        ]
+        try:
+            codes = [p.wait(timeout=600) for p in procs]
+        finally:
+            # a hang (or one rank's failure) must not leave the others spinning
+            for p in procs:
+                if p.poll() is None:
+                    p.kill()
+                    p.wait()
+        assert codes == [0] * world, codes
+        bad = []
+        for r in range(world):
+            with open(f"{result}.{r}") as f:
+                bad += [line for line in f.read().splitlines() if line]
+        assert not bad, bad
+
+
 def test_walk_ids_match_the_per_position_chain():
     for poll_loads in (False, True):
         for resident in (True, False):
@@ -183,4 +301,8 @@ def test_walk_ids_match_the_per_position_chain():
 
 
 if __name__ == "__main__":
-    _check(bool(int(sys.argv[1])), bool(int(sys.argv[2])))
+    if sys.argv[1] == "ranks":
+        rank, world, store, result, poll_loads = sys.argv[2:7]
+        _check_ranks(int(rank), int(world), store, result, bool(int(poll_loads)))
+    else:
+        _check(bool(int(sys.argv[1])), bool(int(sys.argv[2])))

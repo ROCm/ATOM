@@ -31,7 +31,7 @@ def _own_cache(monkeypatch, tmp_path):
         (4, False, True, False),
         (1, True, True, False),
         (4, True, True, False),
-        (4, True, False, False),  # W2 streamed per position (`_walk_logits`)
+        (4, True, False, False),  # W2 streamed per position (`markov_logits_tile_of`)
         (1, True, True, True),  # the clock stamps
     ],
 )
