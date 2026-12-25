@@ -31,9 +31,12 @@ def _patch_work_kv_ranges(work_info, items, kv_indptr, BLOCK: tl.constexpr):
 
 
 # Set on the step's metadata by a DSA indexer launch that already wrote this
-# layer's template item ranges (`decode_template_target`); the layer's decode
-# takes it back (`take_written`) and skips its own patch.
+# layer's template item ranges (`mark_written`); the layer's decode takes it
+# back (`take_written`) and skips its own patch.
 WRITTEN = "sparse_dcp_work_ranges_written"
+# Whether any launch in this process has marked a step: until one does, a
+# layer's decode patches without looking for the mark.
+WRITER_ACTIVE = False
 
 
 def decode_template_target(attn_metadata, rows: int):
@@ -41,14 +44,24 @@ def decode_template_target(attn_metadata, rows: int):
     template a ``rows``-row decode step's layer patches
     (`MLAAttention._sparse_dcp_decode_work_buffers`): ``items`` work items,
     ``groups`` consecutive ones a query row (one item a row here: ``rows``,
-    1). None where the layer patches none: no template, or one over another
-    row count. For a kernel that writes the same ranges in place of
-    `patch_work_kv_ranges`."""
-    plan = getattr(attn_metadata, "sparse_dcp_decode_plan", None)
+    1). None without a template over exactly ``rows`` rows (the layer then
+    rebuilds, or patches a template over fewer rows). For a kernel that writes
+    the same ranges in place of `patch_work_kv_ranges`, then `mark_written`."""
+    plan = attn_metadata.sparse_dcp_decode_plan
     if plan is None or plan[0] != rows:
         return None
     prefix = "sparse_mtp_" if attn_metadata.max_seqlen_q > 1 else ""
     return getattr(attn_metadata, f"{prefix}work_info_set"), rows, 1
+
+
+def mark_written(attn_metadata) -> None:
+    """For a kernel that wrote the ranges `decode_template_target` named for
+    this step's layer: that layer's decode skips its `patch_work_kv_ranges`.
+    Called once per layer and step, after the launch, and only where
+    `decode_template_target` gave a target for the step's rows."""
+    global WRITER_ACTIVE
+    WRITER_ACTIVE = True
+    attn_metadata.__dict__[WRITTEN] = True
 
 
 def take_written(attn_metadata) -> bool:
