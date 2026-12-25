@@ -185,3 +185,37 @@ def test_what_the_verify_does_not_take_keeps_the_greedy_pair(
         _, state = _arm(monkeypatch, **case)
     assert state is None
     assert match in caplog.text
+
+
+@pytest.mark.parametrize("num_q_candidates", [None, 16, 32])
+def test_arm_ratio_compiles_the_verify_at_the_stores_q_width(
+    monkeypatch, num_q_candidates
+):
+    """The chain's builds are keyed by the q rows' width: DFlash2's store
+    keeps its selector's top-k, so `arm_ratio` compiles at the width the
+    runner hands it (the store's), DSpark's `num_q_candidates_for` without
+    one, and no serving verify compiles."""
+    with atom_under_stubs() as load:
+        rs = load("atom.model_ops.rejection_sampler")
+    warmed = []
+    monkeypatch.setattr(rs, "warmup_ratio_verify", lambda *args: warmed.append(args))
+    # The scratch's layout asks the GPU target: a stand-in on the CPU job.
+    monkeypatch.setattr(rs, "ratio_verify_scratch", lambda *args: object())
+    vocab_size = 151936
+    kwargs = {} if num_q_candidates is None else {"num_q_candidates": num_q_candidates}
+    rs.RejectionSampler().arm_ratio(
+        2,
+        7,
+        vocab_size,
+        torch.bfloat16,
+        "cpu",
+        rs.RatioVerifySpec(block=False, ids_agree=False),
+        **kwargs,
+    )
+    ((_, _, warmed_candidates, *_),) = warmed
+    expected = (
+        rs.num_q_candidates_for(vocab_size)
+        if num_q_candidates is None
+        else num_q_candidates
+    )
+    assert warmed_candidates == expected

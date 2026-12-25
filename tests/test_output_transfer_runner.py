@@ -553,6 +553,7 @@ def test_an_armed_runner_binds_the_draft_and_arms_the_ratio_verify(
             ratio_spec=sys.modules[
                 runner_module.RejectionSampler.__module__
             ].RatioVerifySpec(block, True),
+            q_store=SimpleNamespace(ids=torch.zeros(5, 16, dtype=torch.int32)),
         )
         if armed
         else None
@@ -582,6 +583,7 @@ def test_an_armed_runner_binds_the_draft_and_arms_the_ratio_verify(
         "cpu",
         spec=lossless.ratio_spec,
         vocab_shard_counts=(1,),
+        num_q_candidates=16,
     )
 
 
