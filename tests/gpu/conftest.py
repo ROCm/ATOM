@@ -28,6 +28,18 @@ def gpu_host():
         pytest.fail(f"tests/gpu runs on a GPU host: {missing}", pytrace=False)
 
 
+@pytest.fixture(scope="session", autouse=True)
+def gpu_profiler(gpu_host):
+    """Set torch.profiler up for GPU events before any test profiles.
+
+    The first profile in a process decides whether kineto registers its GPU
+    tracer. After a CPU-only one, every later profile records no GPU event, so
+    a test that counts launches would depend on what its worker ran before.
+    """
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]):
+        pass
+
+
 def pytest_runtest_setup(item):
     # The arch first: a test for another arch skips whatever its GPU count.
     arch = item.get_closest_marker("arch")
