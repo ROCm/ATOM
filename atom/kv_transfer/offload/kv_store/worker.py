@@ -79,7 +79,7 @@ from atom.kv_transfer.offload._block_gpu_connector import (
 )
 from atom.kv_transfer.offload._offload_common import (
     pp_aware_rank_and_world,
-    wait_forward_fence,
+    wait_producer_fence,
 )
 from atom.kv_transfer.offload.dense.connector import DenseOffloadConnector
 from atom.kv_transfer.offload.kv_store.client import CallRefused, KVStoreClient
@@ -983,7 +983,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
 
         if self._fences_kv_loads:
             # On the host, ahead of the store read.
-            wait_forward_fence(producer_event, "load")
+            wait_producer_fence(producer_event, "load")
         pool, client, gpu_connector = self._registered()
         windows = _head_first_windows(
             first, end, pool.window("load", self.load_workers)

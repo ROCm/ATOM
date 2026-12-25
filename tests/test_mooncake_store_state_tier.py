@@ -47,7 +47,7 @@ from atom.kv_transfer.disaggregation.types import (
     StateTouchId,
 )
 from atom.kv_transfer.offload import config as offcfg
-from atom.kv_transfer.offload._offload_common import ForwardFence, StateOffloadFace
+from atom.kv_transfer.offload._offload_common import ProducerFence, StateOffloadFace
 from atom.kv_transfer.offload.chunked_scheduler import DENSE_PAGE_SOURCE_SAFE_CHANNEL
 from atom.kv_transfer.offload.hybrid.kimi_k3.connector import STATE_TOUCH_CHANNEL
 from atom.kv_transfer.offload.hybrid.kimi_k3.staging import StagedTransfer
@@ -739,7 +739,7 @@ def test_a_stalled_save_is_called_stalled_inside_the_stores_window(cluster):
 def forward_done(monkeypatch):
     """The state transfers of a test about something else find their fence done."""
     done = SimpleNamespace(synchronize=lambda: None)
-    monkeypatch.setattr(ForwardFence, "record", lambda _self: done)
+    monkeypatch.setattr(ProducerFence, "record", lambda _self: done)
 
 
 @pytest.mark.parametrize("broken", [None, "record", "wait"])

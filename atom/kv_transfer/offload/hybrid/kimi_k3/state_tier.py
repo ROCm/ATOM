@@ -17,7 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from time import monotonic
 from typing import Any
 
-from atom.kv_transfer.offload._offload_common import SaveLifecycle, wait_forward_fence
+from atom.kv_transfer.offload._offload_common import SaveLifecycle, wait_producer_fence
 
 logger = logging.getLogger(__name__)
 
@@ -179,11 +179,11 @@ class StateOffloadTier:
             return now - self._fence_waited_s
 
     def _wait_off_the_clock(self, producer_event) -> None:
-        """`wait_forward_fence` on the load thread, off the lane clock."""
+        """`wait_producer_fence` on the load thread, off the lane clock."""
         with self._lock:
             since = self._fence_since = monotonic()
         try:
-            wait_forward_fence(producer_event, "load")
+            wait_producer_fence(producer_event, "load")
         finally:
             with self._lock:
                 self._fence_waited_s += monotonic() - since
@@ -228,7 +228,7 @@ class StateOffloadTier:
         )
         stored = False
         try:
-            wait_forward_fence(producer_event, "save")
+            wait_producer_fence(producer_event, "save")
             with self._staging_budget:
                 stored = bool(
                     self.codec.put(
