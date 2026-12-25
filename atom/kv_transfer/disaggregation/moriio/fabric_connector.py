@@ -6,11 +6,12 @@
 
 Registered as an internal backend resolved from ``moriio`` when
 ``moriio_backend`` is ``"fabric"`` (see
-:func:`atom.kv_transfer.disaggregation.moriio.fabric.resolve_backend`).
+:func:`atom.kv_transfer.disaggregation.moriio.settings.resolve_backend`).
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import time
@@ -24,7 +25,6 @@ from atom.kv_transfer.disaggregation.moriio.fabric import (
     FabricPoolMemory,
     build_page_batch,
     pool_span,
-    validate_fabric_config,
 )
 from atom.kv_transfer.disaggregation.moriio.moriio_common import (
     _MORIIO_AVAILABLE,
@@ -32,7 +32,6 @@ from atom.kv_transfer.disaggregation.moriio.moriio_common import (
 )
 from atom.kv_transfer.disaggregation.moriio.moriio_connector import (
     MoRIIOConnector,
-    MoRIIOConnectorScheduler,
     _Region,
     _select_sum,
     _weighted_sum,
@@ -66,7 +65,6 @@ class MoRIIOFabricConnector(MoRIIOConnector):
     _write_protocol_name: str = "FABRIC"
 
     def __init__(self, config: Config) -> None:
-        validate_fabric_config(config)
         super().__init__(config)
         # Fabric pool layout: the one registered buffer's descriptor, its PAGE
         # and SLOT regions, and each region's offset in that buffer.
@@ -75,14 +73,15 @@ class MoRIIOFabricConnector(MoRIIOConnector):
         self._page_desc: bytes | None = None
         self._page_regions: list[_Region] = []
         self._page_offsets: list[int] = []
-        self._page_views: list[Any] | None = None
+        self._page_views: list[Any] = []
         self._slot_views: list[Any] | None = None
         self._has_fabric_slots: bool = False
         self._page_sessions: dict[EngineId, tuple[Any, list[_Region], list[int]]] = {}
         # Peers refused at handshake time (mismatched layout, RDMA peer,
-        # cross-vPOD); kept so later requests refuse immediately without
-        # re-handshaking every request.
-        self._incompatible_peers: dict[EngineId, str] = {}
+        # cross-vPOD) mapped to ``(reason, expires_at)`` so consecutive
+        # requests refuse immediately without re-handshaking while restarted
+        # peers recover once the cooldown expires.
+        self._incompatible_peers: dict[EngineId, tuple[str, float]] = {}
         self._transfer_stats: bool = envs.ATOM_MORIIO_TRANSFER_STATS
         # ATOM_MORIIO_VERIFY on the consumer: each pushed request's destination
         # (blocks, slot), and the producer's source PAGE + SLOT digests.
@@ -187,25 +186,16 @@ class MoRIIOFabricConnector(MoRIIOConnector):
         ]
         self._page_offsets = [int(r.base_addr) - base for r in regions + slots]
         self._has_fabric_slots = bool(slots)
-        views = [page.view for page in pages]
-        self._page_views = views if all(v is not None for v in views) else None
+        self._page_views = [page.view for page in pages]
         if slots:
             slot_views = list(tt.slot_tensor_views)
-            self._slot_views = (
-                slot_views
-                if len(slot_views) == len(slots)
-                and all(v is not None for v in slot_views)
-                else None
-            )
+            self._slot_views = slot_views if len(slot_views) == len(slots) else None
         else:
             self._slot_views = []
-        if self._verify_kv and (
-            self._page_views is None
-            or (self._has_fabric_slots and self._slot_views is None)
-        ):
-            logger.warning("ATOM_MORIIO_VERIFY: PAGE/SLOT regions without views; off")
+        if self._verify_kv and self._has_fabric_slots and self._slot_views is None:
+            logger.warning("ATOM_MORIIO_VERIFY: SLOT regions without views; off")
             self._verify_kv = False
-        self.num_blocks = int(num_blocks or tt.num_blocks)
+        self.num_blocks = int(tt.num_blocks if num_blocks is None else num_blocks)
         self.block_len = self.kv_cache_block_size
         logger.info(
             "MoRIIO fabric: registered %d PAGE regions (%d B per block) and %d "
@@ -238,7 +228,7 @@ class MoRIIOFabricConnector(MoRIIOConnector):
         if self.is_producer:
             return
         self._start_gated_recvs()
-        if metadata is None or not metadata.reqs_to_recv:
+        if not metadata.reqs_to_recv:
             return
         logger.debug("Starting KV load for %d requests", len(metadata.reqs_to_recv))
         for req_id, meta in metadata.reqs_to_recv.items():
@@ -273,21 +263,17 @@ class MoRIIOFabricConnector(MoRIIOConnector):
     def _rejects_write_request(
         self,
         req_id: ReqId,
-        meta: ReqMeta,
         src_slot: int,
         dst_slot: int,
-        remote_tp_size: int,
+        raw_remote_tp: int,
     ) -> bool:
         """Refuse fabric transfers with mismatched TP or a missing STATE slot."""
-        # Base `_request_write` substitutes `self.tp_size` when `meta.tp_size`
-        # is missing/0; fabric refuses an unadvertised producer TP size too.
-        actual_remote_tp = int(meta.tp_size or 0)
-        if actual_remote_tp != self.tp_size:
+        if raw_remote_tp != self.tp_size:
             logger.error(
                 "req %s: moriio_backend fabric needs equal TP (producer %d, "
                 "consumer %d); refusing transfer",
                 req_id,
-                actual_remote_tp,
+                raw_remote_tp,
                 self.tp_size,
             )
             return True
@@ -314,11 +300,6 @@ class MoRIIOFabricConnector(MoRIIOConnector):
     def _verify_completed_recv(self, req_id: ReqId) -> None:
         self._verify_page_landed(req_id)
 
-    def _discard_failed_recv_verify(self, req_id: ReqId) -> None:
-        self._verify_page_dst.pop(req_id, None)
-        with self._write_reports_lock:
-            self._write_page_digests.pop(req_id, None)
-
     def _discard_unawaited_write_digests(self, req_id: ReqId) -> None:
         with self._write_reports_lock:
             self._write_page_digests.pop(req_id, None)
@@ -343,8 +324,10 @@ class MoRIIOFabricConnector(MoRIIOConnector):
             self._get_or_build_page_session(expected_engine_id)
         except (ValueError, RuntimeError) as exc:
             with self._handshake_lock:
-                self._incompatible_peers[expected_engine_id] = str(exc)
-                self._write_handshakes.pop(expected_engine_id, None)
+                self._incompatible_peers[expected_engine_id] = (
+                    str(exc),
+                    time.monotonic() + self._handshake_timeout_s,
+                )
                 self.remote_moriio_metadata.pop(expected_engine_id, None)
                 self.layer_name_to_remote_kv_cache_metadata.pop(
                     expected_engine_id, None
@@ -353,21 +336,29 @@ class MoRIIOFabricConnector(MoRIIOConnector):
         return agents
 
     def _write_target_ready(self, request: dict[str, Any]) -> bool | None:
+        if not self._incompatible_peers:
+            return super()._write_target_ready(request)
         engine_id = self._write_engine_id(request)
+        reason: str | None = None
         with self._handshake_lock:
-            reason = self._incompatible_peers.get(engine_id)
-            if reason is not None:
-                self._write_handshakes.pop(engine_id, None)
-        if reason is not None:
-            logger.error(
-                "transfer %s: peer %s is incompatible (%s); refusing without "
-                "re-handshaking",
-                request["transfer_id"],
-                engine_id,
-                reason,
-            )
-            return False
-        return super()._write_target_ready(request)
+            if engine_id not in self._write_handshakes:
+                entry = self._incompatible_peers.get(engine_id)
+                if entry is not None:
+                    cached_reason, expires_at = entry
+                    if time.monotonic() < expires_at:
+                        reason = cached_reason
+                    else:
+                        self._incompatible_peers.pop(engine_id, None)
+            if reason is None:
+                return super()._write_target_ready(request)
+        logger.error(
+            "transfer %s: peer %s is incompatible (%s); refusing without "
+            "re-handshaking",
+            request["transfer_id"],
+            engine_id,
+            reason,
+        )
+        return False
 
     def _get_or_build_page_session(
         self, engine_id: str
@@ -378,7 +369,7 @@ class MoRIIOFabricConnector(MoRIIOConnector):
             cached = self._page_sessions.get(engine_id)
             if cached is not None:
                 return cached
-        remote = self.remote_moriio_metadata[engine_id]
+            remote = self.remote_moriio_metadata[engine_id]
         if remote.page_desc is None or remote.page_offsets is None:
             raise ValueError(
                 f"{engine_id} advertised no PAGE layout; both ends need "
@@ -405,7 +396,13 @@ class MoRIIOFabricConnector(MoRIIOConnector):
             raise RuntimeError(
                 f"{engine_id}'s KV pool has no fabric handle{reason_suffix}"
             )
-        session = self.moriio_wrapper.build_session(local_mem, remote_mem)
+        device_ctx = (
+            torch.cuda.device(self._cuda_device)
+            if self._cuda_device is not None
+            else contextlib.nullcontext()
+        )
+        with device_ctx:
+            session = self.moriio_wrapper.build_session(local_mem, remote_mem)
         if session is None:
             raise RuntimeError(
                 f"no FABRIC session to {engine_id} "
@@ -414,6 +411,10 @@ class MoRIIOFabricConnector(MoRIIOConnector):
             )
         entry = (session, regions, list(remote.page_offsets))
         with self._handshake_lock:
+            existing = self._page_sessions.get(engine_id)
+            if existing is not None:
+                self._retired_sessions.append(session)
+                return existing
             self._page_sessions[engine_id] = entry
         num_pages = sum(1 for r in regions if r.kind == "page")
         logger.info(
@@ -460,16 +461,20 @@ class MoRIIOFabricConnector(MoRIIOConnector):
         )
         if self._verify_kv:
             request["page_digests"] = self._region_digests(src, src_slot)
+        if not sizes:
+            return []
+        posted_at = time.monotonic() if self._transfer_stats else 0.0
+        status = self.moriio_wrapper.write_remote_data_status(
+            sizes, l_offs, r_offs, session
+        )
         if self._transfer_stats:
             request["_page_stats"] = _FabricTransferStats(
-                posted_at=time.monotonic(),
+                posted_at=posted_at,
                 num_bytes=sum(sizes),
                 num_blocks=len(dst),
                 num_segments=len(sizes),
             )
-        return [
-            self.moriio_wrapper.write_remote_data_status(sizes, l_offs, r_offs, session)
-        ]
+        return [status]
 
     def _accept_write_request(self, request: dict[str, Any]) -> None:
         if self._transfer_stats:
@@ -485,15 +490,15 @@ class MoRIIOFabricConnector(MoRIIOConnector):
         return report
 
     def _finish_write(self, request: dict[str, Any], ok: bool) -> None:
-        stats: _FabricTransferStats | None = request.get("_page_stats")
-        if self._transfer_stats and stats is not None:
-            accepted_at = request.get("_accepted_at", stats.posted_at)
-            self._log_transfer_stats(
-                int(request["transfer_id"]),
-                ok,
-                stats,
-                stats.posted_at - accepted_at,
-            )
+        if self._transfer_stats:
+            stats: _FabricTransferStats | None = request.get("_page_stats")
+            if stats is not None:
+                self._log_transfer_stats(
+                    int(request["transfer_id"]),
+                    ok,
+                    stats,
+                    stats.posted_at - request["_accepted_at"],
+                )
         super()._finish_write(request, ok)
 
     def _log_transfer_stats(
@@ -549,21 +554,33 @@ class MoRIIOFabricConnector(MoRIIOConnector):
             return
         dst, dst_slot = entry
         landed = self._region_digests(dst, dst_slot)
+        if len(landed) != len(source):
+            logger.error(
+                "[moriio-verify] req %s: producer sent %d fabric region digests, "
+                "expected %d (%d blocks, slot %d) -- decode will attend over KV "
+                "or state that is not the prompt's",
+                req_id,
+                len(source),
+                len(landed),
+                len(dst),
+                dst_slot,
+            )
+            return
         differ = [i for i, (a, b) in enumerate(zip(landed, source)) if a != b]
-        if differ or len(landed) != len(source):
+        if differ:
             logger.error(
                 "[moriio-verify] req %s: %d of %d fabric regions (%d blocks, "
                 "slot %d) differ from the producer's (first %s: %d, producer "
                 "%d) -- decode will attend over KV or state that is not the "
                 "prompt's",
                 req_id,
-                len(differ) if differ else abs(len(landed) - len(source)),
+                len(differ),
                 len(landed),
                 len(dst),
                 dst_slot,
-                self._page_regions[differ[0]].name if differ else "-",
-                landed[differ[0]] if differ else len(landed),
-                source[differ[0]] if differ else len(source),
+                self._page_regions[differ[0]].name,
+                landed[differ[0]],
+                source[differ[0]],
             )
         else:
             logger.info(
@@ -576,14 +593,7 @@ class MoRIIOFabricConnector(MoRIIOConnector):
             )
 
     def _forget_peer_sessions(self, engine_id: EngineId) -> None:
+        self._incompatible_peers.pop(engine_id, None)
         page_session = self._page_sessions.pop(engine_id, None)
         if page_session is not None:
             self._retired_sessions.append(page_session[0])
-
-
-class MoRIIOFabricConnectorScheduler(MoRIIOConnectorScheduler):
-    """Scheduler-side MoRIIO connector over the GPU scale-up fabric."""
-
-    def __init__(self, config: Config) -> None:
-        validate_fabric_config(config)
-        super().__init__(config)

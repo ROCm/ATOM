@@ -379,6 +379,10 @@ def validate_speculative_config(config):
         )
 
 
+# P/D transports that move DeepSeek-V4.1's live STATE slot alongside its PAGEs.
+V41_PD_CONNECTORS = frozenset({"mooncake", "moriio_fabric"})
+
+
 def validate_runtime_config(config):
     """Gate unimplemented execution modes before weights or pools are loaded."""
     from atom.config import CUDAGraphMode
@@ -468,7 +472,7 @@ def validate_runtime_config(config):
             # decode T0 into the slot before handing it over.
             "Mooncake or MoRIIO P/D without an explicit kv_role",
             any(
-                name in ("mooncake", "moriio_fabric")
+                name in V41_PD_CONNECTORS
                 and leaf.kv_transfer_config.get("kv_role")
                 not in ("kv_producer", "kv_consumer")
                 for name, leaf in leaves or ()

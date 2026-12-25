@@ -263,11 +263,27 @@ class ConnectorSourceTest(unittest.TestCase):
         self.assertIn("raise ValueError", check[:200])
 
     def test_env_vars_are_defined_and_documented(self):
-        moriio_source = self.source + COMMON.read_text()
+        moriio_dir = COMMON.parent
+        moriio_source = "".join(
+            p.read_text()
+            for p in (
+                moriio_dir / "moriio_connector.py",
+                COMMON,
+                moriio_dir / "settings.py",
+                moriio_dir / "fabric.py",
+                moriio_dir / "fabric_connector.py",
+            )
+        )
         self.assertNotIn("os.environ", moriio_source)
         defined = (ROOT / "atom/utils/envs.py").read_text()
         documented = (ROOT / "docs/environment_variables.md").read_text()
-        for suffix in ("MODE", "HANDSHAKE_TIMEOUT_S", "WRITE_TIMEOUT_S", "VERIFY"):
+        for suffix in (
+            "MODE",
+            "HANDSHAKE_TIMEOUT_S",
+            "WRITE_TIMEOUT_S",
+            "VERIFY",
+            "TRANSFER_STATS",
+        ):
             name = f"ATOM_MORIIO_{suffix}"
             self.assertIn(f"envs.{name}", moriio_source)
             self.assertIn(f'"{name}"', defined)

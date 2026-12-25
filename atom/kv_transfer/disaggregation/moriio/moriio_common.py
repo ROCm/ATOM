@@ -13,9 +13,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Mapping
 from enum import Enum
-from typing import Any
 
 import msgspec
 
@@ -180,29 +178,6 @@ class MoRIIOConstants:
     # Timeouts
     ABORT_REQUEST_TIMEOUT = 3600
     HANDSHAKE_RECV_TIMEOUT_S = 30.0
-
-
-DEFAULT_KV_ROLE = "kv_producer"
-
-
-def resolve_moriio_mode(
-    kv_transfer_config: Mapping[str, Any] | None,
-    env_mode: str | None = None,
-) -> str:
-    """``"read"`` or ``"write"``: which side posts the transfer verbs.
-
-    Only the consumer's mode matters: it either pulls with reads or asks for a
-    push, and the producer serves both.
-    """
-    if env_mode is None:
-        from atom.utils import envs
-
-        env_mode = envs.ATOM_MORIIO_MODE
-    mode = env_mode or (kv_transfer_config or {}).get("moriio_mode", "read")
-    mode = str(mode).lower()
-    if mode not in ("read", "write"):
-        raise ValueError(f"moriio_mode must be 'read' or 'write', got {mode!r}")
-    return mode
 
 
 def get_port_offset(dp_rank: int, tp_rank: int, tp_size: int = 1) -> int:

@@ -460,7 +460,7 @@ class KVTransferTensors:
     # for positional compatibility.
     window_export: object | None = None
     # Optional tensor views aliasing each region in `slot_regions`, one per
-    # slot region, for byte-level verification (`ATOM_MORIIO_VERIFY`).
+    # slot region, for connectors that inspect slot bytes directly.
     slot_tensor_views: list[Any] = field(default_factory=list)
     # Scheduler blocks the PAGE regions are addressed in. `init=False` because
     # a backend cannot answer it: `req.block_ids` is the scheduler's id space,

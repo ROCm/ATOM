@@ -322,8 +322,8 @@ Validated 1P1D setups:
   replay on, DSpark 5.
 - **MoRIIO fabric (UALoE):** two MI455X nodes, each side one DEP4 instance
   (TP1 DP4 EP4, `--enable-dp-attention --enable-expert-parallel`),
-  DeepSeek-V4.1-Flash, bf16 KV, fp4 index, decoder and encoder SWA bounded
-  replay on, GSM8K 3-shot 0.921 strict / 0.922 flexible. Producer uses
+  DeepSeek-V4.1-Flash, fp4 KV, fp4 index, decoder and encoder SWA bounded
+  replay on, GSM8K 3-shot 0.9128 strict / 0.9136 flexible. Producer uses
   `{"kv_role": "kv_producer", "kv_connector": "moriio", "moriio_backend": "fabric", "handshake_port": 7301}`
   and consumer uses
   `{"kv_role": "kv_consumer", "kv_connector": "moriio", "moriio_backend": "fabric", "moriio_mode": "write", "handshake_port": 7301}`.

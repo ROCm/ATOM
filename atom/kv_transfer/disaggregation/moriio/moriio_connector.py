@@ -34,13 +34,15 @@ from atom.kv_transfer.disaggregation.base import (
 )
 from atom.kv_transfer.disaggregation.moriio.moriio_common import (
     _MORIIO_AVAILABLE,
-    DEFAULT_KV_ROLE,
     MoRIIOAgentMetadata,
     MoRIIOConstants,
     get_port_offset,
-    resolve_moriio_mode,
 )
 from atom.kv_transfer.disaggregation.moriio.moriio_engine import MoRIIOWrapper
+from atom.kv_transfer.disaggregation.moriio.settings import (
+    DEFAULT_KV_ROLE,
+    resolve_moriio_mode,
+)
 from atom.kv_transfer.disaggregation.pd_admission import set_pd_admission_hooks
 from atom.kv_transfer.disaggregation.types import (
     ConnectorMetadata,
@@ -363,8 +365,8 @@ class MoRIIOConnector(KVConnectorBase):
         storage only as ``transfer_tensors`` regions, and an MHA pool whose PAGE
         regions reach beyond its K and V (MiniMax-M3's fp8 scales and indexer
         keys) would lose the rest on the per-layer path; both are registered as
-        regions instead, see :meth:`_register_regions`. An MLA or
-        per-request-state pool with such a region is refused, see
+        regions instead, see :meth:`_register_regions`. An
+        MLA or per-request-state pool with such a region is refused, see
         :func:`_moves_as_regions`.
         """
         self.kv_caches = kv_caches
@@ -868,13 +870,13 @@ class MoRIIOConnector(KVConnectorBase):
     def _rejects_write_request(
         self,
         req_id: ReqId,
-        meta: ReqMeta,
         src_slot: int,
         dst_slot: int,
-        remote_tp_size: int,
+        raw_remote_tp: int,
     ) -> bool:
         """Whether this consumer refuses the write request before sending it."""
         if self._regions is not None:
+            remote_tp_size = raw_remote_tp or self.tp_size
             has_slots = any(r.kind == "slot" for r in self._regions)
             if remote_tp_size != self.tp_size or (
                 has_slots and (src_slot < 0 or dst_slot < 0)
@@ -927,8 +929,7 @@ class MoRIIOConnector(KVConnectorBase):
 
     def _discard_failed_recv_verify(self, req_id: ReqId) -> None:
         self._discard_write_verify(req_id)
-        with self._write_reports_lock:
-            self._write_state_digests.pop(req_id, None)
+        self._discard_unawaited_write_digests(req_id)
 
     def _discard_unawaited_write_digests(self, req_id: ReqId) -> None:
         with self._write_reports_lock:
@@ -984,10 +985,9 @@ class MoRIIOConnector(KVConnectorBase):
             return
         src_slot = int(getattr(meta, "remote_slot_index", -1))
         dst_slot = int(getattr(meta, "local_slot_index", -1))
-        remote_tp_size = int(meta.tp_size or 0) or self.tp_size
-        if self._rejects_write_request(
-            req_id, meta, src_slot, dst_slot, remote_tp_size
-        ):
+        raw_remote_tp = int(meta.tp_size or 0)
+        remote_tp_size = raw_remote_tp or self.tp_size
+        if self._rejects_write_request(req_id, src_slot, dst_slot, raw_remote_tp):
             self._fail_before_transfer(req_id, meta)
             return
 
@@ -1864,7 +1864,8 @@ class MoRIIOConnector(KVConnectorBase):
             reports, self._write_reports = self._write_reports, {}
         for req_id, ok in reports.items():
             if self._awaiting_write.pop(req_id, None) is None:
-                self._discard_unawaited_write_digests(req_id)
+                if self._verify_kv:
+                    self._discard_unawaited_write_digests(req_id)
                 logger.warning("Write report for req %s, which is not waiting", req_id)
                 continue
             if ok:
@@ -2072,10 +2073,11 @@ class MoRIIOConnector(KVConnectorBase):
             if len(received_frame) != 2 or received_frame[0] != b"":
                 raise ValueError(f"unexpected frame! {received_frame = }")
             buf = received_frame[1]
-            self.layer_name_to_remote_kv_cache_metadata[expected_engine_id] = (
-                msgpack.loads(buf)
-            )
-            self.remote_moriio_metadata[expected_engine_id] = metadata
+            with self._handshake_lock:
+                self.layer_name_to_remote_kv_cache_metadata[expected_engine_id] = (
+                    msgpack.loads(buf)
+                )
+                self.remote_moriio_metadata[expected_engine_id] = metadata
             setup_agent_time = time.perf_counter()
             logger.debug(
                 "MoRIIO handshake: add agent took: %s",

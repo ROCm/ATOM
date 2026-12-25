@@ -412,6 +412,13 @@ class KVConnectorFactory:
         return cls.resolve_backend(name, kv_transfer_config)
 
     @classmethod
+    def _validate_leaf(cls, name: str, config: Any) -> None:
+        target = cls._validators.get(name)
+        if target is not None:
+            module, attr = target.split(":", 1)
+            getattr(importlib.import_module(module), attr)(config)
+
+    @classmethod
     def validate_config(cls, config: Any) -> None:
         """Run any registered config validator on each configured leaf backend."""
         kv_cfg = getattr(config, "kv_transfer_config", None)
@@ -422,10 +429,7 @@ class KVConnectorFactory:
         except ValueError:
             return
         for name, leaf_config in cls.leaf_connectors(config) or ():
-            target = cls._validators.get(name)
-            if target is not None:
-                module, attr = target.split(":", 1)
-                getattr(importlib.import_module(module), attr)(leaf_config)
+            cls._validate_leaf(name, leaf_config)
 
     @classmethod
     def pool_sharing(cls, config: Any) -> PoolSharing | None:
@@ -910,6 +914,7 @@ class KVConnectorFactory:
             ),
             kv_cfg,
         )
+        cls._validate_leaf(backend_name, config)
 
         if role == "worker":
             klass = cls._worker_class(backend_name, config)
@@ -940,18 +945,20 @@ KVConnectorFactory.register(
     # Moves an MHA pool's extra PAGE regions structurally (`_moves_as_regions`);
     # models whose config narrows that path to validated layouts check this flag.
     restricts_mha_page_regions=True,
-    resolve_backend="atom.kv_transfer.disaggregation.moriio.fabric:resolve_backend",
+    resolve_backend="atom.kv_transfer.disaggregation.moriio.settings:resolve_backend",
 )
 
 KVConnectorFactory.register(
     "moriio_fabric",
     worker_module="atom.kv_transfer.disaggregation.moriio.fabric_connector",
     worker_class="MoRIIOFabricConnector",
-    scheduler_module="atom.kv_transfer.disaggregation.moriio.fabric_connector",
-    scheduler_class="MoRIIOFabricConnectorScheduler",
+    scheduler_module="atom.kv_transfer.disaggregation.moriio.moriio_connector",
+    scheduler_class="MoRIIOConnectorScheduler",
     internal_to="moriio",
     restricts_mha_page_regions=True,
-    validate_config="atom.kv_transfer.disaggregation.moriio.fabric:validate_fabric_config",
+    validate_config=(
+        "atom.kv_transfer.disaggregation.moriio.settings:validate_fabric_config"
+    ),
 )
 
 KVConnectorFactory.register(

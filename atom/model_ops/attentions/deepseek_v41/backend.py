@@ -647,12 +647,13 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         # (`MooncakeConnector._post_queued_write_requests`,
         # `MoRIIOFabricConnector._start_gated_recvs`).
         from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+        from atom.models.deepseek_v41.config import V41_PD_CONNECTORS
 
         states = self.cache.state_regions
         # MoRIIO is admitted only with `moriio_backend` fabric (`moriio_fabric`),
         # which moves these in the PAGE batch.
         p_d = any(
-            name in ("mooncake", "moriio_fabric")
+            name in V41_PD_CONNECTORS
             for name, _ in (KVConnectorFactory.leaf_connectors(runner.config) or [])
         )
         return KVTransferTensors(

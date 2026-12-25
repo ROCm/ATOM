@@ -2485,17 +2485,14 @@ def _m3_pull_mxfp8() -> bool:
 def _check_connector_settings(kv_transfer_config: dict) -> None:
     """Refuse at startup a setting the backend a connector resolves to refuses.
 
-    A backend that resolves by its settings (`umbp_pool` at share_ratio 0,
-    `moriio` with `moriio_backend` `fabric`) takes only its resolved mode's
-    settings. An unknown connector is not judged here: the factory says so
-    when it builds it.
+    A backend that resolves by its settings (`umbp_pool` at share_ratio 0)
+    takes only its resolved mode's settings. An unknown connector is not judged
+    here: the factory says so when it builds it.
     """
     if not kv_transfer_config:
         return
     try:
-        name = KVConnectorFactory.canonical_name(
-            kv_transfer_config.get("kv_connector", "moriio")
-        )
+        name = KVConnectorFactory.canonical_name(kv_transfer_config.get("kv_connector"))
     except ValueError:
         return
     KVConnectorFactory.resolve_backend(name, kv_transfer_config)
