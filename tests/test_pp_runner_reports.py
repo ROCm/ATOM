@@ -41,10 +41,11 @@ def _batch(rid, output=True, ack=False):
 # -- the stage loop -----------------------------------------------------------
 
 
-def _run_loop(batches, *, runner_reports=False, kv_push=False):
+def _run_loop(batches, *, runner_reports=False, kv_push=False, is_last=True):
     proc = PPEngineCoreProc.__new__(PPEngineCoreProc)
-    proc.is_last = True
-    proc.pp_last_async_out = True
+    proc.is_last = is_last
+    # Only the last stage has an output to collect.
+    proc.pp_last_async_out = is_last
     proc.pp_runner_reports = runner_reports
     proc.pp_kv_push = kv_push
     proc.kv_transfer_enabled = kv_push
@@ -94,12 +95,19 @@ def test_off_the_loop_keeps_the_async_output():
     assert "start_pp_reporting" not in calls and "pp_drain_outputs" not in calls
 
 
-def test_a_pushing_stage_polls_only_off_the_forward_path():
-    _, calls = _run_loop([_batch(1), _batch(2)], kv_push=True)
+@pytest.mark.parametrize("is_last", [True, False], ids=["last", "middle"])
+def test_a_pushing_stage_polls_only_off_the_forward_path(is_last):
+    proc, calls = _run_loop([_batch(1), _batch(2)], kv_push=True, is_last=is_last)
     assert "start_pp_kv_push" in calls
     forwards = [i for i, c in enumerate(calls) if c == "forward"]
-    # No poll right behind a forward: the runner pushed at its end.
-    assert all(calls[i + 1] != "async_proc_aggregation" for i in forwards)
+    assert len(forwards) == 2
+    # No poll between back-to-back forwards: the runner pushed at each one's end.
+    # (A poll after the last one is the idle poll, when no batch is waiting.)
+    assert "async_proc_aggregation" not in calls[forwards[0] : forwards[1]]
+    if not is_last:
+        # A middle stage sends no completions and collects no output.
+        assert "set_pp_async_out" not in calls and "pp_collect_output" not in calls
+        proc.pp_transport.send_completion.assert_not_called()
 
 
 def test_the_switch_is_off_by_default(monkeypatch):
