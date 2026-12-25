@@ -674,9 +674,9 @@ def _w2_loads_past_copies(markov_rank: int, layout: str) -> int:
 def _w2_head_steps(markov_rank: int) -> int:
     """The K steps of the W2 stream issued ahead of the first group's W1
     copies, in flight while the copies' scalar-loaded ids land
-    (`_first_prev_ids`): the first half. vmcnt retires in order, so the
-    barrier past the copies waits for them too; the rest, behind the copies,
-    the first group's MFMAs follow as it lands."""
+    (`_first_prev_ids`): the first half. The prologue's vector-memory wait
+    leaves the later W2 loads in flight. Raw DMA, where enabled, has its
+    own wait before the barrier."""
     return k_steps(markov_rank) // 2
 
 
@@ -1596,9 +1596,10 @@ def build_tile_stats(
         # wave's share) and temperatures, the first group's ids by scalar
         # loads (`_first_prev_ids`), the W2 stream's head
         # (`_w2_head_steps`) while they land, its W1 rows' copies, then the
-        # rest of the stream: vmcnt retires in order, so the barrier waits for
-        # the copies and the head alone, and the first group's MFMAs follow
-        # the rest as it lands
+        # rest of the stream. The vector-memory wait leaves the W2 tail in
+        # flight. On combined-counter targets it covers the buffer copies
+        # too. On gfx1250 the raw copies have a separate async counter and
+        # wait before the barrier.
         embedding_buffer, base_buffer, temperature_buffer = buffers(first_group)
         _copy_base_logits(
             sources,

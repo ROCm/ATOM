@@ -255,9 +255,49 @@ def _compile_planes(arch, markov_rank):
     assert count, markov_rank
     if markov_rank == 256:
         assert num_copy_checks == 1, arch
+        if arch == "gfx1250":
+            _check_gfx1250_singleton_dispatch()
 
 
-def _check_plane_staging(launcher, arch, markov_rank, num_waves):
+def _check_gfx1250_singleton_dispatch():
+    """Check the rank-256 launch selector and emitted code at the widest CTA."""
+    arch, rank = "gfx1250", 256
+    num_waves = planes.max_cta_waves(rank)
+    vocab_size = num_waves * planes.tile_ids()
+    weights = torch.empty((vocab_size, rank), dtype=torch.bfloat16)
+    for num_tokens, direct_singleton in ((1, True), (2, False)):
+        base = torch.empty((num_tokens, vocab_size), dtype=torch.bfloat16)
+        ids = torch.empty(num_tokens, dtype=torch.int32)
+        temperatures = torch.empty(num_tokens, dtype=torch.float32)
+        keys = torch.empty(
+            (num_tokens, planes.plane_ids(vocab_size)), dtype=torch.int16
+        )
+        lows = torch.empty_like(keys)
+        stats_out = torch.empty(
+            (num_tokens, planes.tile_count(vocab_size), planes.STAT_WORDS)
+        )
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(planes, "compute_units", lambda _: NUM_COMPUTE_UNITS)
+            patch.setattr(
+                planes, "balanced_cta_grid", lambda *args, **kwargs: (1, num_waves, 1)
+            )
+            launch, *_ = planes.launch_args(
+                base, ids, weights, weights, temperatures, keys, lows, None, stats_out
+            )
+        _compile_launcher(launch)
+        (symbol,) = kernel_names(launch)
+        assert ("_direct_singleton1" in symbol) == direct_singleton, symbol
+        _check_plane_staging(
+            launch, arch, rank, num_waves, direct_singleton=direct_singleton
+        )
+        _check_plane_copy_instructions(
+            launch, arch, num_waves, direct_singleton=direct_singleton
+        )
+
+
+def _check_plane_staging(
+    launcher, arch, markov_rank, num_waves, *, direct_singleton=False
+):
     """Check the compiled LDS allocation for the staged and direct epilogues."""
     embedding_words, base_words = planes._buffer_words(
         markov_rank, ROW_LAYOUT, LOGIT_FORMAT, num_waves
@@ -271,10 +311,16 @@ def _check_plane_staging(launcher, arch, markov_rank, num_waves):
     )
     input_bytes = sum(16 * ((words + 3) // 4) for words in input_buffers)
     (resources,) = launcher_resources(launcher)
-    layout = planes._lds_layout(markov_rank, ROW_LAYOUT, LOGIT_FORMAT, num_waves, True)
+    layout = planes._lds_layout(
+        markov_rank, ROW_LAYOUT, LOGIT_FORMAT, num_waves, not direct_singleton
+    )
     declared_bytes = planes.lds_bytes(layout)
     emitted_bytes = resources["lds"]
-    if arch == "gfx1250" and num_waves == planes.max_cta_waves(markov_rank):
+    if (
+        arch == "gfx1250"
+        and not direct_singleton
+        and num_waves == planes.max_cta_waves(markov_rank)
+    ):
         # The expected layout is independent of the staging gate.
         expected_bytes = input_bytes + 8 * planes._stage_words(num_waves)
         assert declared_bytes == expected_bytes, (
@@ -292,7 +338,9 @@ def _check_plane_staging(launcher, arch, markov_rank, num_waves):
         assert emitted_bytes == input_bytes, (num_waves, emitted_bytes, input_bytes)
 
 
-def _check_plane_copy_instructions(launcher, arch, num_waves):
+def _check_plane_copy_instructions(
+    launcher, arch, num_waves, *, direct_singleton=False
+):
     """Check the widest production rank-256 build's input-copy routes."""
     assert num_waves == 8
     (code_object,) = launcher_code_objects(launcher)
@@ -307,17 +355,20 @@ def _check_plane_copy_instructions(launcher, arch, num_waves):
             timeout=30,
         )
     if arch == "gfx1250":
-        # Prologue, first prefetch, and trip-loop prefetch each emit one
-        # base-logit quad and six dword copies: four W1, one ID, one temperature.
-        assert asm.count("global_load_async_to_lds_b128") >= 3, asm.count(
-            "global_load_async_to_lds_b128"
-        )
-        assert asm.count("global_load_async_to_lds_b32") >= 18, asm.count(
-            "global_load_async_to_lds_b32"
-        )
-        assert asm.count("s_wait_asynccnt") >= 2
-        # The out-of-bounds route loads through a descriptor into VGPRs,
-        # then stores those same registers to LDS.
+        if direct_singleton:
+            assert "global_load_async_to_lds_" not in asm
+        else:
+            # Prologue, first prefetch, and trip-loop prefetch each emit one
+            # base-logit quad and six dword copies: four W1, one ID, one temperature.
+            assert asm.count("global_load_async_to_lds_b128") >= 3, asm.count(
+                "global_load_async_to_lds_b128"
+            )
+            assert asm.count("global_load_async_to_lds_b32") >= 18, asm.count(
+                "global_load_async_to_lds_b32"
+            )
+            assert asm.count("s_wait_asynccnt") >= 2
+        # Buffer copies load through a descriptor into VGPRs, then store
+        # those same registers to LDS.
         assert re.search(
             r"\bbuffer_load_b128\s+(v\[\d+:\d+\]),[^\n]*\n"
             r"(?:[^\n]*\n){0,4}\s*ds_store_b128\s+[^,\n]+,\s*\1(?=\s)",
