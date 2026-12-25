@@ -806,7 +806,7 @@ def race_check_block(
     vocab_shard = work.store.logits.shape[1]
     tp_size = 1 if tp_group is None else tp_group.world_size
     shell = work.store.logits.new_zeros(1).expand(num_rows, num_draft, vocab_shard)
-    out = check.out[:num_rows]
+    out = check.out[:num_rows, :num_draft]
     block = RaceBlock(
         shell,
         anchor_ids,
