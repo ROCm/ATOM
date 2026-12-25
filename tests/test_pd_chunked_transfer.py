@@ -67,7 +67,7 @@ def producer(pp_rank=0, pp_size=1, num_tokens=10):
     c = mc.MooncakeConnector.__new__(mc.MooncakeConnector)
     c.is_producer = True
     c.tp_size = c.dcp_size = 1
-    c.tp_rank = 0
+    c.tp_rank = c.dp_rank = 0
     c.pp_size, c.pp_rank = pp_size, pp_rank
     c.block_size = 4
     c._num_local_layers = 1

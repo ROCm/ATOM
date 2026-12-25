@@ -170,16 +170,18 @@ KV_CACHE_READY_EXPIRED_MAX = 1 << 16
 # How often the consumer's write-request thread polls the compute-stream events
 # its queued write requests wait for (`_wait_write_fences`).
 WRITE_FENCE_POLL_S = 0.0002
-# A producer stage's `[PD-SEND]` line comes at most this often.
+# A producer rank's `[PD-SEND]` line comes at most this often.
 SEND_STATS_INTERVAL_S = 30.0
 # `_SendStats` descriptor kinds by `_rdma_write` label; any other label is "pages".
 _WRITE_KINDS = {"landed-kv": "landed", "staged-kv": "staged", "slot": "slot"}
 
 
 class _SendStats:
-    """A producer stage's sends since its last ``[PD-SEND]`` line: transfers and
-    those that wrote pages direct from the KV pool, staging slots landed or
-    staged-direct and why, descriptors and bytes by kind; locked."""
+    """One producer rank's sends since its last ``[PD-SEND]`` line, locked:
+    write-dones, failed ones, and successful transfers that completed a write
+    of KV pages straight from the KV pool (direct); staging slots landed or
+    staged-direct and why; RDMA descriptors by kind and total bytes, of write
+    calls that completed (a call that fails counts none of its chunks)."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -209,8 +211,9 @@ class _SendStats:
             self.descriptors[_WRITE_KINDS.get(label, "pages")] += descriptors
             self.bytes += nbytes
 
-    def maybe_log(self, pp_rank: int) -> None:
-        """Log and restart the counts once ``SEND_STATS_INTERVAL_S`` passed."""
+    def maybe_log(self, conn: Any) -> None:
+        """Once ``SEND_STATS_INTERVAL_S`` passed, restart the counts, logging
+        them unless nothing was counted (an idle window is not averaged in)."""
         now = time.monotonic()
         with self._lock:
             elapsed = now - self._since
@@ -220,12 +223,16 @@ class _SendStats:
             slots, descriptors, nbytes = self.slots, self.descriptors, self.bytes
             self._since = now
             self._reset()
+        if not (transfers or nbytes or any(slots.values())):
+            return
         logger.info(
-            "[PD-SEND] pp%d %.1fs: %d transfers (%d failed, %d direct); slots %d "
+            "[PD-SEND] tp%d dp%d pp%d %.1fs: %d transfers (%d failed, %d direct); slots %d "
             "landed, %d staged (%d credit miss, %d small, %d unoffered); "
             "descriptors/s %.0f landed, %.0f staged, %.0f slot, %.0f pages; "
             "%.2f GB/s",
-            pp_rank,
+            conn.tp_rank,
+            conn.dp_rank,
+            conn.pp_rank,
             elapsed,
             transfers,
             failed,
@@ -1649,6 +1656,7 @@ class MooncakeConnector(KVConnectorBase):
         self._staging_slot_bytes: int = 0
         self._staging_pool_size: int = 0
         self._staging_slots = SlotPool()
+        self._send_stats = _SendStats()  # before any send worker races to build it
         self._index_staging_pool_size: int = 0
         self._index_staging_chunk_pages: int = 0
         self._index_staging_slots = SlotPool()
@@ -1828,7 +1836,8 @@ class MooncakeConnector(KVConnectorBase):
 
     @cached_property
     def _send_stats(self) -> _SendStats:
-        # Built on first use, by a connector made without `__init__` (tests) too.
+        # Only a connector made without `_init_transfer_state` (tests) gets here:
+        # this first use is unlocked, so the real ones build it up front.
         return _SendStats()
 
     def _rdma_chunk_units(self, unit_bytes: int) -> int:
@@ -3088,6 +3097,7 @@ class MooncakeConnector(KVConnectorBase):
                     # Expire queued lookups without depending on scheduler polling
                     # or another incoming message to wake this listener.
                     self._dispatch_ready_chunked_requests()
+                    self._log_send_stats()  # closes a window that ends idle
                     if not sock.poll(timeout=1000):
                         continue
                     parts = sock.recv_multipart()
@@ -5076,6 +5086,9 @@ class MooncakeConnector(KVConnectorBase):
                 sock.close()
                 raise
 
+    def _log_send_stats(self) -> None:
+        self._send_stats.maybe_log(self)
+
     def _notify_transfer_result(
         self,
         request_data: dict,
@@ -5089,7 +5102,7 @@ class MooncakeConnector(KVConnectorBase):
         if started_writes is None:
             started_writes = success or self._send_transfer.posted
         self._send_stats.transfer(success, success and self._send_transfer.direct)
-        self._send_stats.maybe_log(self.pp_rank)
+        self._log_send_stats()
         host = request_data.get("notify_host")
         port = request_data.get("notify_port")
         req_id = request_data.get("request_id")
