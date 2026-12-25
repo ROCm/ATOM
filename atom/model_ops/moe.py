@@ -61,6 +61,7 @@ from atom.model_ops.fused_moe.expert_layout import (
     expert_region,
     expert_shard_dim,
     expert_shard_view,
+    is_expert_parallel,
     physical_expert_id,
     shares_square_scale_block,
     zero_pad_tail,
@@ -3668,6 +3669,19 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         else:
             self._process_tensor_quant(layer)
 
+    def checkpoint_sync_refusal(self, layer: nn.Module) -> str | None:
+        """`atom.rollout.checkpoint_sync`: only the 128x128 block path keeps
+        its scales as loaded, leaving a layout `finish_checkpoint_sync` restores."""
+        if self.quant_type.value != QuantType.per_1x128.value:
+            return f"{self.quant_type} FP8 experts are not restored by a checkpoint-format sync"
+        if self.need_normalize_e4m3fn_to_e4m3fnuz:
+            return "converted to e4m3fnuz at load, which doubles their scales"
+        return None
+
+    def finish_checkpoint_sync(self, layer: nn.Module) -> None:
+        """The shuffle `_process_block_quant` gives a per_1x128 layer."""
+        shuffle_weights(layer.w13_weight, layer.w2_weight)
+
     def _process_block_quant(self, layer: nn.Module) -> None:
         assert self.quant_config.is_dynamic
         self._normalize_weights_and_scales(layer)
@@ -4443,6 +4457,36 @@ class FusedMoE(torch.nn.Module):
         if self.shared_expert_staging is not None:
             self.shared_expert_staging.fuse(self)
         self._validate_moe_backend()
+
+    def checkpoint_sync_refusal(self) -> str | None:
+        """`atom.rollout.checkpoint_sync`: what the expert layout at load
+        depends on that a sync does not redo."""
+        if is_expert_parallel(self):
+            return "expert-parallel or with redundant expert replicas"
+        if self.online_quant:
+            return (
+                "quantized online at load, which a checkpoint-format sync does not redo"
+            )
+        check = getattr(self.quant_method, "checkpoint_sync_refusal", None)
+        if not callable(check):
+            return f"{type(self.quant_method).__name__} experts have no checkpoint-format sync"
+        return check(self)
+
+    def prepare_checkpoint_sync(self) -> None:
+        """Restore the loaders lost when post-processing rewrapped the expert
+        parameters.
+
+        The shared gate bias also lives here but needs its default loader,
+        not the expert loader that requires a shard id.
+        """
+        for name, param in self.named_parameters(recurse=False):
+            if name.startswith(("w13_", "w2_")):
+                param.weight_loader = self.weight_loader
+
+    def finish_checkpoint_sync(self) -> None:
+        """`atom.rollout.checkpoint_sync`: the expert layout, once every
+        expert has been rewritten."""
+        self.quant_method.finish_checkpoint_sync(self)
 
     def _validate_moe_backend(self) -> None:
         config = get_current_atom_config()

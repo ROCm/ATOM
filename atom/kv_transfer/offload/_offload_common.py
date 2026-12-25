@@ -219,11 +219,16 @@ def build_offload_engine(
     ``EC_TD`` record with shape ``(1, nbytes)``, so allocation, eviction and
     cleanup agree on its record dimension. Request token coverage is separate.
     """
-    from lmcache.v1.cache_engine import LMCacheEngineBuilder
-
+    from atom.kv_transfer.offload._lmcache_compat import import_inprocess
     from atom.kv_transfer.offload.metadata import (
         ATOMRawBytesLMCacheMetadata,
         opaque_record_format,
+    )
+
+    LMCacheEngineBuilder = import_inprocess(
+        "lmcache.v1.cache_engine",
+        "lmcache.inprocess.v1.cache_engine",
+        "LMCacheEngineBuilder",
     )
 
     if cfg is None:

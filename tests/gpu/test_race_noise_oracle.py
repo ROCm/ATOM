@@ -6,22 +6,33 @@
 Philox4x32-10 at the counter's (low, high) words under the sign-extended
 seed, ``race.exp_var(word, bits=32)`` of its whole first word, the key
 ``fma(-log2 E, ln 2, rel)`` on ``rel = (l - m) / T`` (``rel`` itself greedy); the noise's
-reach over the word's 32 bits; and the oracle race's argmax a draw from
-softmax(rel). The Philox is the tests' one (`philox_reference`)."""
+reach over the word's 32 bits; the FlyDSL ``exp_var(word, bits=32)`` the
+fused draft head takes, bit for bit the Triton one's; and the oracle race's
+argmax a draw from softmax(rel). The Philox is the tests' one
+(`philox_reference`)."""
 
 import math
 
+import flydsl.compiler as flyc
+import flydsl.expr as fx
 import pytest
 import torch
 import triton
 import triton.language as tl
+from aiter.ops.flydsl.kernels import buffer_ops as bo
+from flydsl.expr.typing import Int64
 from philox_reference import philox
 
 from atom.model_ops.spec_sampling.draft.race_sample import _exp_var, _race_keys
+from atom.mono.device import race
+from atom.mono.device.ops import kernel_symbol, ld_i32, rsrc
 
 MASK = 0xFFFFFFFF
 LOG2E = 1.4426950408889634
 LN2 = 0.6931471805599453
+WORDS = 4096
+THREADS = 256
+_STREAM = fx.Stream(None)
 
 
 def fma32(a, b, c):
@@ -73,24 +84,65 @@ def _exp_var_kernel(w_ptr, out_ptr, N: tl.constexpr):
     tl.store(out_ptr + i, _exp_var(w))
 
 
+@flyc.kernel(name=kernel_symbol("race_exp_var32_gpu"), known_block_size=[THREADS, 1, 1])
+def _device_exp_var(src: Int64, out: Int64):
+    i = fx.block_idx.x * THREADS + fx.thread_idx.x
+    e = race.exp_var(ld_i32(src, i), bits=32)
+    bo.buffer_store(fx.Float32(e).bitcast(fx.Int32), rsrc(out), i)
+
+
+@flyc.jit
+def _device_launch(src: Int64, out: Int64, stream: fx.Stream = _STREAM):
+    _device_exp_var(src, out).launch(
+        grid=(WORDS // THREADS, 1, 1), block=(THREADS,), stream=stream
+    )
+
+
+def _words():
+    """The extreme words and random ones: (u32 words as int64, as int32 on
+    the GPU)."""
+    ends = [0, 1, 2, 2**24, 2**31 - 2, 2**31 - 1, 2**31, 2**31 + 1, MASK - 1, MASK]
+    g = torch.Generator(device="cpu").manual_seed(5)
+    words = torch.cat(
+        [torch.tensor(ends), torch.randint(0, 2**32, (WORDS - len(ends),), generator=g)]
+    )
+    return words, (words - (words >= 2**31).long() * 2**32).to(torch.int32).cuda()
+
+
+def _triton_exp_var(w32):
+    out = torch.empty(WORDS, dtype=torch.float32, device="cuda")
+    _exp_var_kernel[(1,)](w32, out, N=WORDS)
+    return out
+
+
 def test_the_noise_reaches_over_the_words_32_bits():
     """`_exp_var` on the extreme words and random ones equals the oracle bit
     for bit, and its E spans ln(E_max / E_min) > 25 nats: a race keyed by it
     reaches ids that far below the row's max (the word's top 24 bits alone
     stop near 20)."""
-    ends = [0, 1, 2, 2**24, 2**31 - 2, 2**31 - 1, 2**31, 2**31 + 1, MASK - 1, MASK]
-    g = torch.Generator(device="cpu").manual_seed(5)
-    words = torch.cat(
-        [torch.tensor(ends), torch.randint(0, 2**32, (4096 - len(ends),), generator=g)]
-    )
-    out = torch.empty(4096, dtype=torch.float32, device="cuda")
-    w32 = (words - (words >= 2**31).long() * 2**32).to(torch.int32).cuda()
-    _exp_var_kernel[(1,)](w32, out, N=4096)
+    words, w32 = _words()
+    out = _triton_exp_var(w32)
     want = exp_var(words.cuda())
     assert torch.equal(out.view(torch.int32), want.view(torch.int32))
     e = want.double()
     assert (e > 0).all()
     assert math.log(e.max().item() / e.min().item()) > 25
+
+
+def test_the_device_exp_var_of_32_bits_is_the_tritons():
+    """The FlyDSL ``race.exp_var(word, bits=32)`` (the fused draft head's
+    noise) equals `race_sample._exp_var` bit for bit on the same words."""
+    _, w32 = _words()
+    out = torch.zeros_like(w32)
+    _device_launch(
+        out=out.data_ptr(), src=w32.data_ptr(), stream=torch.cuda.current_stream()
+    )
+    torch.cuda.synchronize()
+    want = _triton_exp_var(w32)
+    same = out == want.view(torch.int32)
+    assert (
+        same.all()
+    ), f"{int((~same).sum())} words differ, first {int((~same).nonzero()[0])}"
 
 
 @pytest.mark.parametrize("seed", [12345, -7, 2**31 - 1, -(2**31)])

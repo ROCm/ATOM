@@ -3,7 +3,12 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """The selection `q_select_and_sample` runs over one CTA's
 share of a token's 16-bit keys: the token's n largest keys within reach, equal
-keys lowest id first, into LDS slots in id order (`select_top_n`).
+keys lowest id first, into LDS slots in id order (`select_top_n`; its
+survivors' alike in `survivor_select_and_sample`). Its first two passes
+alone give the cut (`radix_cut`), or a CTA's cut taken by one wave and read
+by every thread from LDS (`high_byte_cut_shared` / `low_byte_cut_shared`:
+`markov_candidate_tiles`' floor over the token's tiles' maxima,
+`survivor_select_and_sample`'s cut).
 
 A thread holds ``keys_per_thread`` consecutive ids as packed words (the low half of word
 i is id 2i), so thread order is id order. Every pass works on a word's two keys
@@ -21,10 +26,16 @@ lane of the wave has work in is skipped by the whole wave:
    ``cap`` keys and takes every key in reach (`TAKE_ALL_AT_CUT`).
 3. `write_selected_slots`: each thread's keys above the cut and at it
    (`counts_above_and_at_cut`: two packed sums, of ``key_weights`` and of ``key_weights^2``, ``key_weights = min(key +
-   1 - cut, 2)``), one block scan, then one walk writing the taken keys at
-   their slots. A thread whose keys at the cut are all taken (or none) takes
-   the keys above one threshold; the one thread whose ties the cut splits
-   walks key by key.
+   1 - cut, 2)``), one block scan, then one walk writing each taken key's
+   global id (less its slot's LDS byte address, `selected_id`) and ``key <<
+   16 | low`` at its slot. A thread whose keys at the
+   cut are all taken (or none) takes the keys above one threshold; the one
+   thread whose ties the cut splits walks key by key. Where its consumer
+   takes it there (`write_selected_slots`' ``entries``), a plane key's low
+   half is read off the token's low plane as the walk begins, past the block
+   scan's barrier: the quads of low words holding a key at or above the cut,
+   `NUM_LOW_QUADS_AHEAD` in flight, the walk issuing the next as it is past
+   one; held keys come with theirs (`HeldEntries`).
 
 A thread's keys of a token too many to hold come as `PlaneSegments`: each
 pass loops over the segments, loading one a trip (none held), and the walk
@@ -41,7 +52,7 @@ inside one launch and hand their histograms over as arrival-count words in
 a buffer of their own, zero between launches (`hist_arrive`,
 `arrived_unit_hists`: each word says itself when it is in, kept in LDS for
 the counts (`kept_unit_hists`) and added into the token's sum as it comes
-in), the CTA that stages the token's last unit zeroing them
+in), the token's last CTA to finish zeroing them
 (`clear_arrival_words`). Summed over the units
 by integer adds (any order), the histograms give the token's cut, and each
 unit's counts above and at the cut give its first slot (`unit_first`). Over
@@ -68,7 +79,6 @@ from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import Int32, Int64, T
 
 from atom.model_ops.spec_sampling.draft.unit_plan import (
-    BLOCK_IDS,
     MAX_KEYS,
     MAX_UNITS,
     THREADS,
@@ -83,33 +93,33 @@ from atom.mono.device.arrival_count import (
 )
 from atom.mono.device.halves import (
     hi_u,
+    high_halves,
     lo_u,
+    low_halves,
     mad2v,
     splat,
     sub2,
     sub_sat_u2,
     udot2,
+    umax2,
     umin2,
 )
-from atom.mono.device.lane_max import lane_max
+from atom.mono.device.hand_off import WITHIN_LAUNCH, load_hand_off
+from atom.mono.device.lane_max import intrinsic_lane_max
 from atom.mono.device.ops import (
     ballot,
     butterfly,
-    byte_perm,
     i64_words,
     ld_dev,
-    pin_s,
-    pin_v,
     readlane,
     rsrc,
     traced,
     uniform,
-    wave_incl_scan,
     wave_of,
     wave_offsets,
     wave_prefix_dpp,
 )
-from atom.mono.device.pointers import lds_ptr, lds_st_i32
+from atom.mono.device.pointers import lds_ld_i32, lds_ptr, lds_st_i32
 from atom.mono.device.queue import is_unheld, word
 from atom.mono.device.select import lds4
 from atom.mono.plan.arrival_count import ARRIVAL_UNIT
@@ -141,6 +151,16 @@ ARRIVAL_PASS_WORDS = MAX_UNITS * 256
 #: ``need`` of a token whose keys in reach are all taken: every key at the cut
 #: (reach) taken.
 TAKE_ALL_AT_CUT = 1 << 30
+#: The wave taking a CTA's cut for all its threads, which read it from LDS
+#: past a barrier (`high_byte_cut_shared`, `low_byte_cut_shared`).
+CUT_WAVE = 0
+#: The LDS words a CTA's cut is handed over in: the high cut's (its digit
+#: and need, one word), then the cut and its need.
+NUM_CUT_SLOTS = 3
+#: The quads of a thread's low plane words a slot walk keeps in flight (all
+#: of them where it holds fewer), a quad one 16-byte load of 8 keys' low
+#: halves.
+NUM_LOW_QUADS_AHEAD = 4
 
 
 def cta_waves() -> int:
@@ -157,6 +177,14 @@ def bins_per_lane() -> int:
     """A lane's bins of a 256-bin histogram read across a wave: 4 on a
     wave64, 8 on a wave32."""
     return 256 // wave_of(None)
+
+
+def lane_top_digit(lane):
+    """The top digit of lane ``lane``'s `bins_per_lane` (n) bins of a 256-bin
+    histogram read across a wave, ``255 - n lane``: its bin j's digit that
+    less j. The one digit of a lane a pick holds; the bin's digit is made
+    off the pick's j past it."""
+    return 255 - bins_per_lane() * lane
 
 
 class RadixHist(NamedTuple):
@@ -196,18 +224,17 @@ def _lane_copy(lane, copies: int):
     return lane if copies == max_copies() else lane & (copies - 1)
 
 
-def keys_per_thread(plane_ids: int) -> int:
-    """A thread's keys for ``plane_ids`` ids of a CTA: a multiple of 8 (whole
-    16-byte loads)."""
-    num_keys = -(-plane_ids // BLOCK_IDS) * 8
-    assert num_keys <= MAX_KEYS, plane_ids
-    return num_keys
+def plane_row(plane, token_idx, plane_ids):
+    """The token's row of a plane (two ids a word) as a buffer resource."""
+    return rsrc(plane + Int64(token_idx) * Int64(plane_ids) * 2, plane_ids * 2)
 
 
 def plane_words(plane, token_idx, plane_ids, first, num_keys: int, tid):
     """Thread ``tid``'s ``num_keys`` ids of the token's plane from its id
-    ``first`` (even), two a word; ids past the token read 0."""
-    plane_rsrc = rsrc(plane + Int64(token_idx) * Int64(plane_ids) * 2, plane_ids * 2)
+    ``first`` (even), two a word; ids past the token read 0. Include the
+    quad in the checked offset: gfx950 excludes the scalar offset from
+    the range check and a thread can straddle the end of the row."""
+    plane_rsrc = plane_row(plane, token_idx, plane_ids)
     offset = (first >> 1) + (num_keys // 2) * tid
     words = []
     for quad in range_constexpr(num_keys // 8):
@@ -266,10 +293,10 @@ def _lds_bins(ptr, offset):
     return words
 
 
-def _lane_bins(hist, copies: int, lane):
-    """Lane ``lane``'s bins of the 256 at ``hist`` (the sum of ``copies`` 256
-    words apart), the top first: digits ``255 - num_lane_bins lane - j``,
-    num_lane_bins the `bins_per_lane`."""
+def _lane_bins(hist, copies: int, lane, stride: int = 256):
+    """Lane ``lane``'s bins of the 256 at ``hist`` (the sum of ``copies``
+    ``stride`` words apart, a multiple of 4), the top first: digits ``255 -
+    num_lane_bins lane - j``, num_lane_bins the `bins_per_lane`."""
     num_lane_bins = bins_per_lane()
     bins = _lds_bins(hist, 256 - num_lane_bins - num_lane_bins * lane)
     for copy in range_constexpr(1, copies):
@@ -278,7 +305,7 @@ def _lane_bins(hist, copies: int, lane):
             for bin_sum, copy_bin in zip(
                 bins,
                 _lds_bins(
-                    hist, copy * 256 + (256 - num_lane_bins) - num_lane_bins * lane
+                    hist, copy * stride + (256 - num_lane_bins) - num_lane_bins * lane
                 ),
             )
         ]
@@ -311,26 +338,20 @@ def _as_count(predicate):
 def _count_keys(words, inside_of, byte: int, copy):
     """Each key whose half of ``inside_of(word)`` is nonzero into bin ``byte``
     of the key (0 its low byte) of the histogram copy at LDS byte address
-    ``copy`` (pinned).
+    ``copy``.
 
-    A key's add is one byte select (``v_perm_b32``) and one address op from
-    the copy: its byte address, the selectors, 0 and 1 are held in registers
-    (pinned), where LLVM would rebuild each at every use."""
-    selectors = [pin_s(Int32(0x0C0C0C00 | (byte + 2 * half))) for half in range(2)]
-    zero = pin_v(Int32(0))
-    one = pin_v(Int32(1))
+    A key's add is one byte extract and one address op from the copy."""
+    shifts = [8 * (byte + 2 * half) for half in range(2)]
     for i in range_constexpr(len(words)):
         key_pair = words[i]
         inside = inside_of(key_pair)
         if ballot(inside != 0) != 0:
-            if (inside & 0xFFFF) != zero:
-                lds_add(
-                    lds_ptr(copy + (byte_perm(zero, key_pair, selectors[0]) << 2)), one
-                )
+            if (inside & 0xFFFF) != 0:
+                bin_address = ((key_pair >> shifts[0]) & 0xFF) << 2
+                lds_add(lds_ptr(copy + bin_address), Int32(1))
             if fx.Uint32(inside) > fx.Uint32(0xFFFF):
-                lds_add(
-                    lds_ptr(copy + (byte_perm(zero, key_pair, selectors[1]) << 2)), one
-                )
+                bin_address = ((key_pair >> shifts[1]) & 0xFF) << 2
+                lds_add(lds_ptr(copy + bin_address), Int32(1))
 
 
 @traced
@@ -351,9 +372,7 @@ def _count(words, inside_of, byte: int, hist, lane, tid):
     `RadixHist`); then the copies folded into its `PARTS` partial histograms
     (``hist.partial_hists``), the copies zeroed. Barriers included."""
     copies, base = hist.copies, hist.base
-    copy = pin_v(
-        Int32(fx.ptrtoint(base)) + _lane_copy(lane, copies) * (4 * COPY_STRIDE)
-    )
+    copy = Int32(fx.ptrtoint(base)) + _lane_copy(lane, copies) * (4 * COPY_STRIDE)
     if const_expr(isinstance(words, PlaneSegments)):
         _count_segments(words, inside_of, byte, copy)
     else:
@@ -375,10 +394,10 @@ def _count(words, inside_of, byte: int, hist, lane, tid):
 def count_parts(words, inside_of, byte: int, hist, copies: int, lane):
     """`_count_keys` into copy ``lane % copies`` (at most `SPLIT_COPIES`) of
     the copies at ``hist``, `PART_STRIDE` words apart, which are the pass's
-    partial histograms: no fold (`hist_arrive` sums them). Then the
-    barrier."""
+    partial histograms: no fold (`hist_arrive` sums them, or a cut reads
+    them at its ``stride``). Then the barrier."""
     byte_offset = (lane % copies) * (4 * PART_STRIDE)
-    copy = pin_v(Int32(fx.ptrtoint(hist)) + byte_offset)
+    copy = Int32(fx.ptrtoint(hist)) + byte_offset
     _count_keys(words, inside_of, byte, copy)
     gpu.barrier()
 
@@ -416,52 +435,63 @@ def low_pass(words, low_bound, span, hist, lane, tid):
     _count(words, within(low_bound, span), 0, hist, lane, tid)
 
 
-def radix_digit_of_rank(hist, copies: int, need, lane):
-    """From the 256 bins at ``hist`` (the sum of ``copies`` 256 words apart):
-    (one wave-uniform word ``digit << 16 | need'``, the digit holding the
-    ``need``-th largest counted key and ``need'`` still to take within it;
-    the bins' total, uniform)."""
-    bin_counts = _lane_bins(hist, copies, lane)
-    num_lane_bins = len(bin_counts)
+def radix_digit_of_rank(hist, copies: int, need, lane, stride: int = 256):
+    """From the 256 bins at ``hist`` (the sum of ``copies`` ``stride`` words
+    apart, `_lane_bins`): (one wave-uniform word ``digit << 16 | need'``,
+    the digit holding the ``need``-th largest counted key and ``need'``
+    still to take within it; the bins' total, uniform)."""
+    bin_counts = _lane_bins(hist, copies, lane, stride)
     total = _tree_sum(bin_counts)
     inclusive = wave_prefix_dpp(total)
-    above = inclusive - total
-    pick = Int32(0)
-    for j in range_constexpr(num_lane_bins):
-        here = (above < need) & (above + bin_counts[j] >= need)
-        word = ((255 - num_lane_bins * lane - j) << 16) | (need - above)
-        pick = here.select(word, pick)
-        above = above + bin_counts[j]
+    pick = _bin_of_rank(bin_counts, need - (inclusive - total), lane)
     last = wave_of(None) - 1
-    return Int32(lane_max(fx.Uint32(pick))), uniform(readlane(inclusive, last))
+    got = Int32(intrinsic_lane_max(fx.Uint32(pick)))
+    return got, uniform(readlane(inclusive, last))
 
 
-def high_byte_cut(hist, copies: int, reach, cap, lane, with_total: bool = False):
+def _bin_of_rank(bin_counts, need, lane):
+    """The lane's word ``digit << 16 | need'`` of its bin holding the key
+    ``need`` keys down from its top bin (``bin_counts`` its bins,
+    `_lane_bins`', the top first), ``need'`` still to take within that bin;
+    0 where its bins do not hold that key. Each bin picks its need and its j,
+    the digit made off the j past the bins (`lane_top_digit`): no digit of
+    a bin is held."""
+    top_digit = lane_top_digit(lane)
+    pick_need = Int32(0)
+    # the top digit where no bin picks: the word's digit 0, the word 0
+    pick_j = top_digit
+    for j in range_constexpr(len(bin_counts)):
+        here = (need > 0) & (bin_counts[j] >= need)
+        pick_need = here.select(need, pick_need)
+        pick_j = here.select(j, pick_j)
+        need = need - bin_counts[j]
+    return ((top_digit - pick_j) << 16) | pick_need
+
+
+def high_byte_cut(
+    hist, copies: int, reach, cap, lane, stride: int = 256, with_total: bool = False
+):
     """(high_digit, high_need): the high digit of the token's cut and the keys
     still to take within it, from the first pass's bins at ``hist``
-    (`radix_digit_of_rank`'s), whose keys are those at or above each wave's
-    reach -- its block's, at most the
-    token's ``reach``: exact above reach's digit ``reach_digit``,
-    ``reach_digit``'s bin possibly holding more. Where the ``cap``-th largest
-    key lies above ``reach_digit``, its digit; else ``reach_digit``, which
-    the second pass (from ``reach``) counts exactly. ``with_total``: then
-    the bins' total too (uniform), the keys counted, every key in reach
-    among them."""
-    bin_counts = _lane_bins(hist, copies, lane)
-    num_lane_bins = len(bin_counts)
+    (`radix_digit_of_rank`'s, copies ``stride`` words apart), whose keys are
+    those at or above a reach at most the token's ``reach`` (each wave's
+    block's, or every live key's): exact above reach's digit
+    ``reach_digit``, the bins up to it possibly holding more. Where the
+    ``cap``-th largest key lies above ``reach_digit``, its digit; else
+    ``reach_digit``, which the second pass (from ``reach``) counts
+    exactly. With ``with_total`` also return the number of keys counted
+    in the first pass, an upper bound on the number in reach."""
+    bin_counts = _lane_bins(hist, copies, lane, stride)
     total = _tree_sum(bin_counts)
     inclusive = wave_prefix_dpp(total)
-    above = inclusive - total
     reach_digit = reach >> 8
-    pick = Int32(0)
+    # bin j's digit is above reach_digit where j is below the margin
+    reach_margin = lane_top_digit(lane) - reach_digit
     over = Int32(0)
-    for j in range_constexpr(num_lane_bins):
-        digit = 255 - num_lane_bins * lane - j
-        here = (above < cap) & (above + bin_counts[j] >= cap)
-        pick = here.select((digit << 16) | (cap - above), pick)
-        over = over + (digit > reach_digit).select(bin_counts[j], 0)
-        above = above + bin_counts[j]
-    got = Int32(lane_max(fx.Uint32(pick)))
+    for j in range_constexpr(len(bin_counts)):
+        over = over + (reach_margin > j).select(bin_counts[j], 0)
+    pick = _bin_of_rank(bin_counts, cap - (inclusive - total), lane)
+    got = Int32(intrinsic_lane_max(fx.Uint32(pick)))
     over = uniform(butterfly(over, wave_offsets()))
     beyond = cap < over
     high_digit = beyond.select((got >> 16) & 255, reach_digit)
@@ -487,6 +517,56 @@ def low_byte_cut(high_digit, high_need, low_got, low_total, reach, cap):
     return cut, need, low_digit, split.select(cap, cap - high_need + low_total)
 
 
+@traced
+def _uniform_word_out(word, slot, lane):
+    """A wave-uniform ``word`` (`CUT_WAVE`'s) into LDS ``slot`` from lane 0,
+    for the CTA past its next barrier (`_uniform_word_in`)."""
+    if lane == 0:
+        fx.ptr_store(Int32(word), slot)
+
+
+def _uniform_word_in(slot):
+    """The word `_uniform_word_out` put into LDS ``slot``, read past the
+    barrier: uniform (`ops.uniform`)."""
+    return uniform(fx.ptr_load(slot))
+
+
+@traced
+def high_byte_cut_shared(
+    hist, copies: int, reach, cap, cut_slots, wave, lane, stride: int = 256
+):
+    """`high_byte_cut` for the whole CTA: `CUT_WAVE` alone takes it, every
+    thread reads it from the first of the LDS words ``cut_slots``
+    (`NUM_CUT_SLOTS`) past a barrier. -> (high_digit, high_need), uniform."""
+    if wave == CUT_WAVE:
+        digit, need = high_byte_cut(hist, copies, reach, cap, lane, stride)
+        _uniform_word_out((digit << 16) | need, cut_slots, lane)
+    gpu.barrier()
+    high_cut = _uniform_word_in(cut_slots)
+    return high_cut >> 16, high_cut & 0xFFFF
+
+
+@traced
+def low_byte_cut_shared(
+    hist, copies: int, high_cut, reach, cap, cut_slots, wave, lane, stride: int = 256
+):
+    """`low_byte_cut` for the whole CTA, from the second pass's bins at
+    ``hist`` (`radix_digit_of_rank`'s) and `high_byte_cut_shared`'s
+    ``high_cut``: `CUT_WAVE` alone takes it, every thread reads it from the
+    second and third of the LDS words ``cut_slots`` past a barrier. -> (cut,
+    need), uniform."""
+    high_digit, high_need = high_cut
+    if wave == CUT_WAVE:
+        low_got, low_total = radix_digit_of_rank(hist, copies, high_need, lane, stride)
+        cut, need, _, _ = low_byte_cut(
+            high_digit, high_need, low_got, low_total, reach, cap
+        )
+        _uniform_word_out(cut, cut_slots + 1, lane)
+        _uniform_word_out(need, cut_slots + 2, lane)
+    gpu.barrier()
+    return _uniform_word_in(cut_slots + 1), _uniform_word_in(cut_slots + 2)
+
+
 def low_span(high_digit, reach):
     """(low_bound, span): the keys in reach of high digit ``high_digit``."""
     low_bound = fx.max(reach, high_digit << 8)
@@ -500,7 +580,7 @@ def counts_above_and_at_cut(words, cut):
     ``udot2`` a word; on a target without dot2 (two dependent multiply-adds a
     word there) a half's own sum, one packed multiply-add a word, at most 4 a
     word, the halves added once."""
-    has_dot2 = target.has_dot2_u32_u16()
+    has_dot2 = target.has_dot2()
     if const_expr(not has_dot2):
         assert 4 * len(words) < 2**16, len(words)
     below = splat(cut - 1)
@@ -522,86 +602,241 @@ def counts_above_and_at_cut(words, cut):
     return above, total - 2 * above
 
 
-def _store(slot, global_id, key, ids, keys):
-    fx.ptr_store(global_id, ids + slot)
-    fx.ptr_store(key, keys + slot)
+def _slot_address(ids, slot):
+    """The LDS byte address of slot ``slot`` of a selection's ``ids``."""
+    return Int32(fx.ptrtoint(ids)) + (slot << 2)
 
 
-def _store_at(address, key_byte_offset, global_id, key):
-    lds_st_i32(address, global_id)
-    lds_st_i32(address + key_byte_offset, key)
+def _slot_offset(ids, slot, id_first):
+    """`_slot_address` less the thread's first global id ``id_first``; held
+    keys' (``id_first`` None), the address."""
+    address = _slot_address(ids, slot)
+    return address if id_first is None else address - id_first
+
+
+def selected_id(ids, slot):
+    """The global id in LDS slot ``slot`` of a selection's ``ids``: the
+    slot's word is the id less the slot's LDS byte address
+    (`write_selected_slots`)."""
+    address = _slot_address(ids, slot)
+    return lds_ld_i32(address) + address
+
+
+class HeldEntries(NamedTuple):
+    """A thread's held keys' slot entries, in key order: each key's global
+    id and ``key << 16 | low`` (`write_selected_slots`' ``entries`` of a
+    token's survivors)."""
+
+    global_ids: list
+    entries: list
+
+
+class PlaneEntries(NamedTuple):
+    """A token's low plane, row index, row width and first global id."""
+
+    low_plane: object
+    token_idx: object
+    plane_ids: object
+    vocab_start: object
+
+
+class _LowQuads(NamedTuple):
+    """A slot walk's low halves of the thread's plane keys: its low words
+    from word ``offset`` of the token's low plane row ``row`` (a buffer
+    resource of ``row_words`` words), a quad read where it holds a key above
+    ``below`` (``splat(cut - 1)``) and past the row (0) elsewhere
+    (`_low_quad`); ``issued`` the first `NUM_LOW_QUADS_AHEAD`, read as the
+    walk begins."""
+
+    row: object
+    offset: object
+    row_words: object
+    below: object
+    issued: tuple
+
+
+def _low_quad(words, quad_idx: int, low_quads):
+    """Quad ``quad_idx`` of the thread's low words (`_LowQuads`): read where
+    a key of its four words of ``words`` is at or above the cut (their
+    halves' max, one saturated subtract), else past the row. As in
+    `plane_words`, check the quad's own offset against the row's end."""
+    first = 4 * quad_idx
+    key_max = umax2(
+        umax2(words[first], words[first + 1]), umax2(words[first + 2], words[first + 3])
+    )
+    has_key = sub_sat_u2(key_max, low_quads.below) != 0
+    offset = has_key.select(low_quads.offset + first, low_quads.row_words)
+    return fx.Vector(bo.buffer_load(low_quads.row, offset, vec_width=4, dtype=T.i32))
+
+
+class _EntryWalk(NamedTuple):
+    held: HeldEntries | None = None
+    plane: _LowQuads | None = None
+
+
+def _walk_entries(entries, words, cut, id_first):
+    """`write_selected_slots`' ``entries`` as its walk over ``words`` takes
+    them: a low plane's quads of the keys at or above ``cut`` read from here,
+    the first `NUM_LOW_QUADS_AHEAD` of them (`_LowQuads`); `HeldEntries` or
+    None as they are."""
+    if entries is None or isinstance(entries, HeldEntries):
+        return _EntryWalk(held=entries)
+    assert isinstance(entries, PlaneEntries)
+    low_quads = _LowQuads(
+        plane_row(entries.low_plane, entries.token_idx, entries.plane_ids),
+        (id_first - entries.vocab_start) >> 1,
+        entries.plane_ids >> 1,
+        splat(cut - 1),
+        (),
+    )
+    num_issued = min(NUM_LOW_QUADS_AHEAD, len(words) // 4)
+    issued = tuple(_low_quad(words, quad, low_quads) for quad in range(num_issued))
+    return _EntryWalk(plane=low_quads._replace(issued=issued))
+
+
+def _issued_quads(entries):
+    """The low quads a walk over ``entries`` (`_walk_entries`') starts with."""
+    return entries.plane.issued if entries.plane is not None else ()
+
+
+def _issue_next_quad(entries, words, quads, quad_idx: int):
+    """A walk's low ``quads`` once it is past quad ``quad_idx``: the quad
+    `NUM_LOW_QUADS_AHEAD` on issued, where its words have one."""
+    if entries.plane is not None and quad_idx + NUM_LOW_QUADS_AHEAD < len(words) // 4:
+        return (*quads, _low_quad(words, quad_idx + NUM_LOW_QUADS_AHEAD, entries.plane))
+    return quads
+
+
+def _slot_entry(walk, key_idx: int):
+    """The entry of the thread's key ``key_idx`` off ``walk`` = (its entries
+    as the walk takes them (`_walk_entries`), its ``words``, the low quads
+    issued, its first global id): ``key << 16 | low``, an even id's of the
+    key word's and low word's low halves, an odd id's of their high halves;
+    entries None, the key alone."""
+    entries, words, quads, _ = walk
+    if entries.held is not None:
+        return entries.held.entries[key_idx]
+    if entries.plane is None:
+        key_pair = words[key_idx // 2]
+        return lo_u(key_pair) if key_idx % 2 == 0 else hi_u(key_pair)
+    halves = high_halves if key_idx % 2 == 1 else low_halves
+    low_word = quads[key_idx // 8][(key_idx // 2) % 4]
+    return halves(words[key_idx // 2], low_word)
+
+
+def _id_word(walk, key_idx: int, slot_offset):
+    """The slot word of the thread's key ``key_idx`` off ``walk``
+    (`_slot_entry`'s): its global id less its slot's LDS byte address,
+    ``slot_offset`` (`_slot_offset`) the address less the thread's first id
+    -- a plane key's ``key_idx - slot_offset``; a held key's its global id
+    less the address."""
+    entries = walk[0]
+    if entries.held is not None:
+        return entries.held.global_ids[key_idx] - slot_offset
+    return Int32(key_idx) - slot_offset
+
+
+def _entry_byte_offset(out):
+    """A slot's entry's LDS byte address less its id word's, of the LDS
+    slots ``out`` = (ids, entries)."""
+    ids, entry_slots = out
+    return Int32(fx.ptrtoint(entry_slots)) - Int32(fx.ptrtoint(ids))
+
+
+def _store_at(slot_offset, entry_byte_offset, walk, key_idx: int):
+    """Key ``key_idx``'s slot off ``walk``, ``slot_offset`` its LDS byte
+    address less the thread's first global id (`_slot_offset`): its id word
+    (`_id_word`) at the address, its entry (`_slot_entry`)
+    ``entry_byte_offset`` past it."""
+    id_first = walk[3]
+    address = slot_offset if id_first is None else slot_offset + id_first
+    lds_st_i32(address, _id_word(walk, key_idx, slot_offset))
+    lds_st_i32(address + entry_byte_offset, _slot_entry(walk, key_idx))
 
 
 @traced
-def _write_keys_above(words, threshold, slot, out, id_first):
-    """Each key above ``threshold`` into the LDS slots ``out`` = (ids, keys)
-    from ``slot``, in id order: the slot moves by both halves' 0 / 1 at once
-    (one packed min, one dot product).
+def _write_keys_above(words, threshold, slot, out, walk_start):
+    """Each key above ``threshold`` into the LDS slots ``out`` = (ids,
+    entries) from ``slot``, in id order, off ``walk_start`` = (the entries as
+    the walk takes them, the thread's first global id): the slot moves by
+    both halves' 0 / 1 at once (the key capped at ``threshold`` + 1 less
+    ``threshold``, saturated: one packed min and one packed subtract; then
+    one dot product); past each quad of words, the next low quad in flight
+    issued (`_issue_next_quad`).
 
-    The slot is carried as its id's LDS byte address, its key's a constant
-    past it (the store's offset field): a key's store spends no address op."""
-    ids, keys = out
-    slot_address = Int32(fx.ptrtoint(ids)) + (slot << 2)
-    key_byte_offset = Int32(fx.ptrtoint(keys)) - Int32(fx.ptrtoint(ids))
+    The slot is carried as its LDS byte address less the thread's first id
+    (`_slot_offset`): a key's id word is its index less it, the index the
+    subtract's constant operand, so the walk holds no id a key; the address
+    is the thread's first id more, its entry's a constant past it (the
+    store's offset field)."""
+    entries, id_first = walk_start
+    quads = _issued_quads(entries)
+    slot_offset = _slot_offset(out[0], slot, id_first)
+    entry_byte_offset = _entry_byte_offset(out)
     below = splat(threshold)
-    zero = pin_v(Int32(0))
-    low_mask = pin_s(Int32(0xFFFF))
-    # a bound LLVM cannot see: it turns a min with 1 into compares
-    bound = pin_v(splat(Int32(1)))
-    fours = pin_s(splat(Int32(4)))
+    # 16 bits: a threshold of 0xFFFF caps every key at 0, none taken
+    past = splat(threshold + 1)
+    fours = splat(Int32(4))
     for i in range_constexpr(len(words)):
         key_pair = words[i]
-        take = sub_sat_u2(key_pair, below)
-        if ballot(take != 0) != 0:
-            low_taken = (take & 0xFFFF) != zero
-            high_taken = fx.Uint32(take) > fx.Uint32(low_mask)
-            took = umin2(take, bound)
+        took = sub_sat_u2(umin2(key_pair, past), below)
+        if ballot(took != 0) != 0:
+            low_taken = (took & 0xFFFF) != 0
+            high_taken = fx.Uint32(took) > fx.Uint32(0xFFFF)
+            walk = (entries, words, quads, id_first)
             if low_taken:
-                _store_at(
-                    slot_address, key_byte_offset, id_first + 2 * i, lo_u(key_pair)
-                )
+                _store_at(slot_offset, entry_byte_offset, walk, 2 * i)
             if high_taken:
                 # past the low half's slot: its 0 / 1 times 4
-                high_address = udot2(took, Int32(4), slot_address)
-                _store_at(
-                    high_address,
-                    key_byte_offset,
-                    id_first + (2 * i + 1),
-                    hi_u(key_pair),
-                )
-            slot_address = udot2(took, fours, slot_address)
+                high_offset = udot2(took, Int32(4), slot_offset)
+                _store_at(high_offset, entry_byte_offset, walk, 2 * i + 1)
+            slot_offset = udot2(took, fours, slot_offset)
+        if const_expr(i % 4 == 3):
+            quads = _issue_next_quad(entries, words, quads, i // 4)
 
 
 @traced
-def _write_keys_above_and_quota_at(words, cut, quota, slot, out, id_first):
+def _write_keys_above_and_quota_at(words, cut, quota, slot, out, walk_start):
     """The one thread whose keys at the cut the cut splits: each key above
-    it, and the first ``quota`` at it."""
-    ids, keys = out
+    it, and the first ``quota`` at it (`_write_keys_above`'s
+    ``walk_start``, its slot carried as `_write_keys_above` carries it)."""
+    entries, id_first = walk_start
+    quads = _issued_quads(entries)
+    slot_offset = _slot_offset(out[0], slot, id_first)
+    entry_byte_offset = _entry_byte_offset(out)
     for key_idx in range_constexpr(2 * len(words)):
         key_pair = words[key_idx // 2]
         key = lo_u(key_pair) if key_idx % 2 == 0 else hi_u(key_pair)
         tie = key == cut
         take = (key > cut) | (tie & (quota > 0))
         if take:
-            _store(slot, id_first + key_idx, key, ids, keys)
-        slot = slot + _as_count(take)
+            walk = (entries, words, quads, id_first)
+            _store_at(slot_offset, entry_byte_offset, walk, key_idx)
+        slot_offset = slot_offset + 4 * _as_count(take)
         quota = quota - _as_count(tie)
+        if const_expr(key_idx % 8 == 7):
+            quads = _issue_next_quad(entries, words, quads, key_idx // 8)
 
 
 @traced
-def write_selected_slots(words, cut, need, selection_context, split=None):
+def write_selected_slots(words, cut, need, selection_context, entries, split=None):
     """This CTA's keys among the token's n largest -- above ``cut``, or at it
     while fewer than ``need`` equal keys come first -- into LDS slots in id
-    order: global ids (the thread's first ``id_first``) in ``lds.ids``, keys
-    in ``lds.keys``; the slots are this CTA's, from 0. ``split``: a split
-    token's (``publish_counts``, num_units, this unit), its units' counts
-    above the cut and at it in ``lds.unit_counts`` (`unit_counts_out`), the
-    units before this one its bases: ``publish_counts()`` writes them in the
-    LDS phase of the CTA's own scans, one barrier for both; a
-    ``publish_counts`` of None, the caller wrote them ahead (past a
-    barrier). ``split`` None: the token's only CTA. -> (its count, its first
-    slot in the token, `unit_counts_before` or None). Ends with the
-    barrier."""
+    order: global ids in ``lds.ids`` (each less its slot's LDS byte address,
+    read by `selected_id`), entries in ``lds.entries``
+    (`q_sample_device.selected_entry`); the slots are this CTA's, from 0.
+    ``entries``: of held keys, `HeldEntries` (``id_first`` None). Of plane
+    keys (`plane_words`', the thread's first global id ``id_first``), a
+    `PlaneEntries` reads the low halves as the walk begins, producing
+    ``key << 16 | low``. None stores only the key for a later low read
+    (`selected_entry`) or an id-only consumer. ``split``: a split token's
+    (``publish_counts``, num_units, this unit), its units' counts above the
+    cut and at it in ``lds.unit_counts`` (`unit_counts_out`), the units
+    before this one its bases: ``publish_counts()`` writes them in the LDS
+    phase of the CTA's own scans, one barrier for both; a ``publish_counts``
+    of None, the caller wrote them ahead (past a barrier). ``split`` None:
+    the token's only CTA. -> (its count, its first slot in the token,
+    `unit_counts_before` or None). Ends with the barrier."""
     lane, wave, lds, id_first = selection_context
     above, ties = counts_above_and_at_cut(words, cut)
     publish = None
@@ -610,6 +845,7 @@ def write_selected_slots(words, cut, need, selection_context, split=None):
     (above_prefix, above_total), (ties_prefix, ties_total) = _block_excl_scans(
         [above, ties], lane, wave, lds.scan.ptr, publish
     )
+    walk_entries = _walk_entries(entries, words, cut, id_first)
     above_total = uniform(above_total)
     ties_total = uniform(ties_total)
     before = None
@@ -621,48 +857,58 @@ def write_selected_slots(words, cut, need, selection_context, split=None):
     ties_before = ties_base + ties_prefix
     slot = above_base + above_prefix + fx.min(ties_before, need) - first
     quota = need - ties_before
-    out = (lds.ids.ptr, lds.keys.ptr)
-    _write_thread_keys(words, cut, quota, ties, slot, out, id_first)
+    out = (lds.ids.ptr, lds.entries.ptr)
+    _write_thread_keys(words, cut, quota, ties, slot, out, (walk_entries, id_first))
     gpu.barrier()
     taken = above_total + fx.min(ties_base + ties_total, need) - fx.min(ties_base, need)
     return taken, first, before
 
 
 @traced
-def _write_thread_keys(words, cut, quota, ties, slot, out, id_first):
+def _write_thread_keys(words, cut, quota, ties, slot, out, walk_start):
     """A thread's taken keys (above ``cut``, and the first ``quota`` of its
-    ``ties`` at it) into the LDS slots ``out`` from ``slot``."""
+    ``ties`` at it) into the LDS slots ``out`` from ``slot``
+    (`_write_keys_above`'s ``walk_start``)."""
     if (quota > 0) & (quota < ties):
-        _write_keys_above_and_quota_at(words, cut, quota, slot, out, id_first)
+        _write_keys_above_and_quota_at(words, cut, quota, slot, out, walk_start)
     else:
         # all its keys at the cut taken, or none
         threshold = (quota >= ties).select(cut - 1, cut)
-        _write_keys_above(words, threshold, slot, out, id_first)
+        _write_keys_above(words, threshold, slot, out, walk_start)
 
 
 @traced
-def _write_selected_segments(keys, cut, need, selection_context):
+def _write_selected_segments(keys, cut, need, selection_context, entries):
     """`write_selected_slots` of a token's only CTA over its `PlaneSegments`
-    ``keys``, a segment a trip in id order: a segment's counts one block
-    scan, the segments before it (the trips' carried counts above and at the
-    cut) their slots' base. -> n."""
+    ``keys`` (``entries`` a low plane or None), a segment a trip in id order:
+    its counts one block scan, its low words read past it, the segments
+    before it (the trips' carried counts above and at the cut) their slots'
+    base. -> n."""
+    assert not isinstance(entries, HeldEntries), "segments are plane keys"
     lane, wave, lds, id_first = selection_context
-    out = (lds.ids.ptr, lds.keys.ptr)
+    out = (lds.ids.ptr, lds.entries.ptr)
     # (names bound out here must not be rebound in the loop body, or the
     # rewriter carries them as loop state)
     trips = num_segments(keys)
     stride = segment_ids(keys)
     for segment, bases in range(0, fx.Int64(trips), 1, init=[Int32(0), Int32(0)]):
         words = segment_words(keys, Int32(segment))
+        segment_first = id_first + Int32(segment) * stride
         above, ties = counts_above_and_at_cut(words, cut)
         (above_prefix, above_total), (ties_prefix, ties_total) = _block_excl_scans(
             [above, ties], lane, wave, lds.scan.ptr
         )
+        walk_entries = _walk_entries(entries, words, cut, segment_first)
         ties_before = bases[1] + ties_prefix
         slot = bases[0] + above_prefix + fx.min(ties_before, need)
-        segment_first = id_first + Int32(segment) * stride
         _write_thread_keys(
-            words, cut, need - ties_before, ties, slot, out, segment_first
+            words,
+            cut,
+            need - ties_before,
+            ties,
+            slot,
+            out,
+            (walk_entries, segment_first),
         )
         # the scans' words read before the next segment's
         gpu.barrier()
@@ -676,20 +922,13 @@ def _write_selected_segments(keys, cut, need, selection_context):
 
 
 @traced
-def select_top_n(words, reach, cap, hist, selection_context):
-    """The ``n = min(cap, keys in reach)`` largest keys of the CTA's token
-    (equal keys lowest id first) into LDS slots ``0 .. n`` in id order
-    (`write_selected_slots`; a token's `PlaneSegments` a segment at a time,
-    `_write_selected_segments`), the first pass already counted into
-    ``hist`` (a `RadixHist`; `high_pass`, under each wave's reach, at most
-    ``reach``). -> n.
-
-    Where the first pass counted at most ``cap`` keys (every key in reach
-    among them), every key in reach is taken (the cut ``reach``,
-    `TAKE_ALL_AT_CUT`) with no second pass: the keys, and so the slots, the
-    second pass's cut would take."""
-    lane = selection_context[0]
-    tid = (selection_context[1] << _wave_shift()) + lane
+def radix_cut(words, reach, cap, hist, lane, tid):
+    """(cut, need) of the ``n = min(cap, keys in reach)`` largest keys of the
+    CTA's token in ``words`` (held words or `PlaneSegments`): the keys above
+    the cut and the first ``need`` at it (`low_byte_cut`), the first pass
+    already counted into ``hist`` (a `RadixHist`; `high_pass`, under each
+    wave's reach, at most ``reach``). Skip the second pass when every key
+    the first pass counted fits within the cap."""
     high_digit, high_need, counted = high_byte_cut(
         hist.partial_hists, PARTS, reach, cap, lane, with_total=True
     )
@@ -704,10 +943,23 @@ def select_top_n(words, reach, cap, hist, selection_context):
         cut, need, _, _ = low_byte_cut(
             high_digit, high_need, low_got, low_total, reach, cap
         )
+    return cut, need
+
+
+@traced
+def select_top_n(words, reach, cap, hist, selection_context, entries):
+    """The ``n = min(cap, keys in reach)`` largest keys of the CTA's token
+    (equal keys lowest id first) into LDS slots ``0 .. n`` in id order, each
+    its global id and entry off ``entries`` (`write_selected_slots`; a
+    token's `PlaneSegments` a segment at a time,
+    `_write_selected_segments`), past `radix_cut`. -> n."""
+    lane = selection_context[0]
+    tid = (selection_context[1] << _wave_shift()) + lane
+    cut, need = radix_cut(words, reach, cap, hist, lane, tid)
     if const_expr(isinstance(words, PlaneSegments)):
-        taken = _write_selected_segments(words, cut, need, selection_context)
+        taken = _write_selected_segments(words, cut, need, selection_context, entries)
     else:
-        taken, _, _ = write_selected_slots(words, cut, need, selection_context)
+        taken, _, _ = write_selected_slots(words, cut, need, selection_context, entries)
     return taken
 
 
@@ -742,8 +994,7 @@ def _unit_bins(src, pass_offset, unit, lane):
     offset = pass_offset + unit * 256 + bins_per_lane() * lane
 
     def load_bins():
-        device = target.cache_policy(target.CachePolicy.DEVICE)
-        return _buffer_bins(src, offset, cache_modifier=device)
+        return _buffer_bins(src, offset)
 
     return load_bins
 
@@ -817,17 +1068,13 @@ def arrived_rescued_hists(src, rescue_units, kept, sums, lane, wave):
     gpu.barrier()
 
 
-def _buffer_bins(src, offset, **kwargs):
+def _buffer_bins(src, offset):
     """The `bins_per_lane` words from word ``offset`` of the buffer resource
     ``src``, a quad a load."""
     quads = [
         fx.Vector(
-            bo.buffer_load(
-                src,
-                offset if quad == 0 else offset + 4 * quad,
-                vec_width=4,
-                dtype=T.i32,
-                **kwargs,
+            load_hand_off(
+                WITHIN_LAUNCH, src, offset if quad == 0 else offset + 4 * quad, 4
             )
         )
         for quad in range(bins_per_lane() // 4)
@@ -843,8 +1090,8 @@ def _buffer_bins(src, offset, **kwargs):
 def clear_arrival_words(src, passes: int, num_units, lane, wave):
     """The token's ``num_units`` units' `hist_arrive` words of its ``passes``
     passes (resource ``src``, `ARRIVAL_PASS_WORDS` a pass) back to zero
-    (`zero_quad`), a wave a unit, by the CTA that stages the token's last
-    unit once every holder is past its reads (`arrived_unit_hists`)."""
+    (`zero_quad`), a wave a unit, by the token's last CTA to finish, every
+    holder past its reads of them (`arrived_unit_hists`)."""
     if wave < num_units:
         num_lane_bins = bins_per_lane()
         offset = wave * 256 + num_lane_bins * lane
@@ -899,12 +1146,12 @@ def unit_counts_out(read_bins, num_units, cut_info, unit_counts, lane, wave):
 def _lanes_before(address, num_words, lane):
     """Lane l's sum of the LDS words ``address`` .. ``address + l``
     (exclusive) of the first ``num_words`` (at most `MAX_UNITS`), lanes from
-    ``num_words`` on the total: a word a lane, one scan over the least power
-    of two lanes past `MAX_UNITS`."""
+    ``num_words`` on the total: a word a lane, one scan of the wave
+    (`ops.wave_prefix_dpp`)."""
     lane_word = (lane < num_words).select(
         fx.ptr_load(address + fx.min(lane, MAX_UNITS - 1)), 0
     )
-    return wave_incl_scan(lane_word, lane, 1 << MAX_UNITS.bit_length()) - lane_word
+    return wave_prefix_dpp(lane_word) - lane_word
 
 
 def unit_counts_before(unit_counts, num_units, lane):
@@ -936,7 +1183,7 @@ def _wave_offset(address, wave, lane):
         offset = readlane(before, wave)
         return offset, readlane(before, waves)
     wave_total = fx.ptr_load(address + lane)
-    inclusive = wave_incl_scan(wave_total, lane)
+    inclusive = wave_prefix_dpp(wave_total)
     offset = readlane(inclusive - wave_total, wave)
     return offset, readlane(inclusive, waves - 1)
 
@@ -949,7 +1196,7 @@ def _block_excl_scans(values, lane, wave, buffer, publish=None):
     the waves' totals (`_wave_offset`). ``publish()``: the caller's own LDS
     stores, issued before that barrier and read past it."""
     waves = cta_waves()
-    inclusive = [wave_incl_scan(value, lane) for value in values]
+    inclusive = [wave_prefix_dpp(value) for value in values]
     if lane == wave_of(None) - 1:
         for i in range_constexpr(len(values)):
             fx.ptr_store(inclusive[i], buffer + (i * waves + wave))

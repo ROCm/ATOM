@@ -55,10 +55,10 @@ def _flag_env(name: str, default: str = "0") -> bool:
     return bool(raw) and raw not in ("0", "false", "no", "off")
 
 
-def _optional_flag_env(name: str) -> bool | None:
-    """Unset or empty reads as None (the caller picks the default); a set value
-    is read as by `_flag_env`."""
-    if os.getenv(name, "").strip() == "":
+def _optional_flag_env(name: str, *, empty_is_unset: bool = True) -> bool | None:
+    """Use the caller's default (None) when unset or, by default, empty.
+    Interpret a set value with `_flag_env`."""
+    if name not in os.environ or (empty_is_unset and not os.environ[name].strip()):
         return None
     return _flag_env(name)
 
@@ -803,7 +803,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the process (see atom/model_ops/sparse_indexer_chunk.py).
     # It also sizes the logits workspace (counted in the KV budget) to the larger
     # of the decode and prefill planes (packed FP8 prefill rows, or with an FP4
-    # index cache at DCP 1 a step's rows at max_model_len); a lower budget adds
+    # index cache at DCP 1 a step's rows at max_model_len, a TP rank's share of
+    # them under the TP row split); a lower budget adds
     # launches.
     "ATOM_SPARSE_INDEXER_LOGITS_BUDGET_MB": lambda: int(
         os.getenv("ATOM_SPARSE_INDEXER_LOGITS_BUDGET_MB", "2048")
@@ -938,16 +939,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # leaves the fused indexer running exactly as it does with CP off.
     "ATOM_GLM52_INDEXER_CP": lambda: os.getenv("ATOM_GLM52_INDEXER_CP", "0") == "1",
     # Debug: run each mono layer next to the original one and log the difference
-    # (atom/models/minimax_m3/mono/check.py; the gfx1250 V4.1 step: the launch
-    # beside the production forward, mono/gfx1250/debug.py). Use with --enforce-eager.
+    # (atom/models/minimax_m3/mono/check.py). Use with --enforce-eager.
     "ATOM_MONO_CHECK": lambda: os.getenv("ATOM_MONO_CHECK", "0") == "1",
     # Debug: append every mono step's input tokens, positions and top-2 logits to
     # this file (rank 0; check.trace_logits). Use with --enforce-eager.
     "ATOM_MONO_TRACE": lambda: os.getenv("ATOM_MONO_TRACE"),
     # Debug: the mono layer kernels' per-phase stamps, a few steps per decode
-    # token count saved under this path prefix (mono/timeline.py; the gfx1250
-    # V4.1 step: where its time goes, averaged every 64 steps, logged and
-    # appended to <prefix>_r<rank>.jsonl). Use with --enforce-eager.
+    # token count saved under this path prefix (mono/timeline.py). Use with
+    # --enforce-eager.
     "ATOM_MONO_TIMELINE": lambda: os.getenv("ATOM_MONO_TIMELINE"),
     # Debug: the mono kernels bound every mailbox wait (10 s): a wait that gives up
     # records its region, pair and tags, and the runner raises with them at the end
@@ -1116,12 +1115,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SPEC_LOSSLESS_SAMPLING": lambda: _flag_env("ATOM_SPEC_LOSSLESS_SAMPLING"),
     # Under ATOM_SPEC_LOSSLESS_SAMPLING, draft a small block by an exponential
     # race over the whole vocab (q dense) and verify it from that dense q,
-    # instead of the top-n draft. On by default wherever it applies (gfx950,
-    # RACE_ARCHS; a draft that keeps its LM head TP-sharded over vocab shards
-    # of at most 16160 ids, i.e. DSv4.1 at TP8 -- TP4 and TP2 use the top-n
-    # draft; no confidence scheduler); "0" keeps the top-n draft. Read when
-    # the drafter binds its target (DSparkLossless.bind_target, after load). See race_sample.py.
-    "ATOM_SPEC_LOSSLESS_RACE": lambda: _flag_env("ATOM_SPEC_LOSSLESS_RACE", "1"),
+    # instead of the top-n draft. Unset selects the qualified architectures.
+    # Zero or an empty value keeps top-n. The drafter checks the shard and scheduler
+    # when binding its target.
+    "ATOM_SPEC_LOSSLESS_RACE": lambda: _optional_flag_env(
+        "ATOM_SPEC_LOSSLESS_RACE", empty_is_unset=False
+    ),
     # The most rows a block races under ATOM_SPEC_LOSSLESS_RACE; a larger block
     # takes the top-n draft. Unset: race_sample.RACE_MAX_ROWS (16 rows,
     # measured on DSv4.1's 16160-id vocab shard at TP8, the widest shard the
@@ -1173,9 +1172,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_REPLICATE_VOCAB_EMBED": lambda: (
         os.getenv("ATOM_REPLICATE_VOCAB_EMBED", "1") == "1"
     ),
+    # SGLang plugin: set to 1 to run the GDN prefill conv, SiLU, q/k/v split
+    # and q/k L2 norm in one aiter FlyDSL launch (flydsl_gdn_prefill_front) on
+    # eager extend batches. Read when each GDN layer is built.
+    "ATOM_ENABLE_GDN_PREFILL_FRONT": lambda: _flag_env(
+        "ATOM_ENABLE_GDN_PREFILL_FRONT", "0"
+    ),
     "ATOM_ENABLE_GDN_DECODE_LOSSY_FAST": lambda: (
         os.getenv("ATOM_ENABLE_GDN_DECODE_LOSSY_FAST", "0").lower() == "1"
     ),
+    # Native GDN layer, pure speculative-decode step under ReplaySSM: compute
+    # the gates in the conv launch (`causal_conv1d_update(gating=...)`) rather
+    # than in a separate `fused_gdn_gating` launch. Same values; 0 restores
+    # the separate launch.
+    "ATOM_GDN_FUSED_GATE": lambda: _flag_env("ATOM_GDN_FUSED_GATE", "1"),
     # --- ReplaySSM (linear-attention state) ---
     # Cache the SSM *inputs* (k, u, g) instead of one full recurrent state per
     # speculative token.  The state pool stops scaling with the MTP window --
@@ -1196,10 +1206,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # "auto" | "serial" | "ut" | "mm".  Resolved once per record pool
     # (`resolve_replayssm_route`): in native ATOM, "auto" takes the gfx950
-    # matrix-product verify ("mm") on its measured shape (Qwen3.8 TP1: GDN,
-    # 48 v-heads per rank, K = V = 128, 4-token window, fp32 checkpoint, BF16
-    # records, 16-record ring); the SGLang plugin takes "mm" only when set to
-    # "mm".  Elsewhere "auto" picks per step, the UT transform at windows >= 12
+    # matrix-product verify ("mm") on its measured shape (GDN, 48 v-heads per
+    # rank, K = V = 128, 4-token window, fp32 or BF16 checkpoint, BF16 records,
+    # 16-record ring): MTP 3 at TP1 on Qwen3.8-Flash-Next (fp32 state, or BF16
+    # by --hf-overrides) and on the Qwen3.5 / 3.6 / 3.8-27B models (BF16 state);
+    # the SGLang plugin takes "mm" only when set to "mm".  Elsewhere "auto" picks per step, the UT transform at windows >= 12
     # tokens (where it beats the serial kernel on gfx950) and serial below.
     "ATOM_REPLAYSSM_ROUTE": lambda: os.getenv("ATOM_REPLAYSSM_ROUTE", "auto").lower(),
     # Set to 1 to run the SGLang plugin's GDN verify under ReplaySSM (MTP
@@ -1643,6 +1654,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_IMAGE_URL_ALLOW_PRIVATE": lambda: (
         os.getenv("ATOM_IMAGE_URL_ALLOW_PRIVATE", "0").lower() == "1"
     ),
+    # Refuse chat sampling parameters outside the fixed contract
+    # (`serving_chat.FIXED_SAMPLING`) with a 400.
+    "ATOM_FIXED_SAMPLING_PARAMS": lambda: _flag_env("ATOM_FIXED_SAMPLING_PARAMS"),
     # --- Atomesh ---
     # Build atomesh when installing ATOM from source.
     "ATOM_MESH_BUILD": lambda: os.getenv("ATOM_MESH_BUILD", "0") == "1",
@@ -1947,6 +1961,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # where Qwen Mono serves the deployment (`atom/models/qwen38/mono/ple.py`),
     # which ignores it.
     "ATOM_ENGRAM_UVA": lambda: os.getenv("ATOM_ENGRAM_UVA", "1") == "1",
+    # Opt in to ROCr IPC for the node's shared DP Engram tables.
+    "ATOM_ENGRAM_DP_IPC": lambda: _flag_env("ATOM_ENGRAM_DP_IPC"),
     # Where the compressed-vocab table is cached between runs. The table is
     # reproducible from the tokenizer, so this only trades startup time for
     # disk; point it at shared storage to let several servers build it once.

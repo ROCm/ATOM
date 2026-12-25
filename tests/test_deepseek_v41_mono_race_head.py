@@ -85,7 +85,7 @@ def test_the_race_head_takes_a_block_its_build_and_the_race_serve(
     launches it with the race's arguments; any other, or a race store whose
     logits' word offsets pass int32 (``RACE_LOGITS_WORDS``): None, the
     model's sampler."""
-    key = SimpleNamespace(vocab=64, tp=8)
+    key = SimpleNamespace(vocab_shard_size=64, tp=8)
     keys = {2 * WIDTH: key, 6 * WIDTH: key}
     launched = []
     me = SimpleNamespace(
@@ -165,7 +165,7 @@ def test_a_race_head_needs_the_markov_table_of_the_whole_vocab(
         _sharded_markov_sample=lambda: True,
     )
     key = SimpleNamespace(
-        vocab=vocab, hidden=hidden, rank_r=rank_r, eps=1e-6, confidence=True
+        vocab_shard_size=vocab, hidden=hidden, rank_r=rank_r, eps=1e-6, confidence=True
     )
     me = SimpleNamespace(
         rank=1, plan=SimpleNamespace(draft_race_keys=(key,) if race else (), tp=tp)

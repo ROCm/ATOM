@@ -167,7 +167,8 @@ class DraftMonoRunner(V41MonoDecodeRunner):
             return f"Markov table of {w2.shape[0]} rows, not the shards' vocab"
         loaded = (w.shape[0], w.shape[1], w1.shape[1], float(norm.eps), True)
         if any(
-            (k.vocab, k.hidden, k.rank_r, k.eps, k.confidence) != loaded for k in keys
+            (k.vocab_shard_size, k.hidden, k.rank_r, k.eps, k.confidence) != loaded
+            for k in keys
         ):
             return f"(vocab, hidden, rank, eps, confidence) {loaded}, not the config's"
         return None
@@ -264,7 +265,7 @@ class DraftMonoRunner(V41MonoDecodeRunner):
             "row_stats": p(race.store.row_stats),
             "race_logits": p(race.store.logits),
             # ``DSparkMarkovHead.sample_block``'s noise counter stride
-            "nstride": sampling.q_row_base.shape[0] * key.vocab * key.tp,
+            "nstride": sampling.q_row_base.shape[0] * key.vocab_shard_size * key.tp,
             "qstride": q_ids.stride(0),
         }
         return self._launch_head(anchor_ids, key, race_args)

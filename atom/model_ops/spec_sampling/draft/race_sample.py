@@ -3,12 +3,13 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """The race draft: a lossless DSpark Markov block sampled with no selection.
 
-On by default under ``ATOM_SPEC_LOSSLESS_SAMPLING`` on gfx950 (`RACE_ARCHS`)
-where the draft keeps its LM head TP-sharded over vocab shards of at most
-`RACE_REF_SHARD` (16160) ids, i.e. DeepSeek-V4.1 at TP8; at TP4 and TP2 the
-top-n draft runs (`race_enabled`; ``ATOM_SPEC_LOSSLESS_RACE=0`` keeps
-`dspark_markov_sample`'s top-n q, which also drafts every block the race
-does not take). Only blocks of up to `race_max_rows` rows race: past it the
+The default targets are ``DEFAULT_RACE_ARCHS``. gfx1250 needs an explicit
+opt-in. ``race_disabled_reason`` handles the deployment switch, while
+``race_plan.race_unsupported_reason`` checks sharding and hardware. V4.1
+meets the ``RACE_REF_SHARD`` limit at TP8. At TP2 or TP4, or with
+``ATOM_SPEC_LOSSLESS_RACE=0``, the draft uses top-n sampling.
+
+Only blocks of up to `race_max_rows` rows race: past it the
 dense logits it writes and the verify reads cost more than the selection
 they save, and the block takes the top-n draft. Which blocks race is one
 predicate of the block's ``running_bs`` over one bound
@@ -69,6 +70,7 @@ from atom.model_ops.dspark_markov_stage1 import (
     markov_logits_tile_of,
 )
 from atom.model_ops.packed_argmax import EMPTY_K, pack_max_id, unpack_id
+from atom.model_ops.spec_sampling.targets import DEFAULT_RACE_ARCHS
 from atom.sampling_params import SAMPLER_EPS
 from atom.utils import envs
 
@@ -92,40 +94,32 @@ _NO_ID = tl.constexpr(2147483647)
 #: 64 rows 228 / 385 -- past 16 rows the race's launch tiles grow and its dense
 #: logits (written, then read by the verify) outweigh the selection they save.
 RACE_MAX_ROWS = 16
-#: The vocab shard `RACE_MAX_ROWS` was measured on: DSv4.1's 129280 ids at TP8.
-RACE_REF_SHARD = 16160
-
-#: The GPUs the race draft was validated on (served correctness and timing,
-#: MI355X). Its kernels are no arch-specific code, but its verify spins on
-#: system-scope flags in a peer buffer no other GPU has run; elsewhere the
-#: top-n draft runs (`DSparkLossless.race_unsupported_reason`).
-RACE_ARCHS = ("gfx950",)
 
 
-def race_enabled() -> bool:
-    return envs.ATOM_SPEC_LOSSLESS_RACE
-
-
-def race_shard_unsupported_reason(vocab_shard: int) -> str | None:
-    """Why the race cannot arm on a vocab shard of ``vocab_shard`` ids (None:
-    it can): it pays only on shards no wider than `RACE_REF_SHARD` ids
-    (DeepSeek-V4.1 at TP8; at TP4 and TP2 its c1 ITL was level or slower
-    than the top-n draft's). The one bound the arming
-    (``DSparkLossless.race_unsupported_reason``) and the mono plan's race
-    builds (``build_plan.race_head_keys``) read."""
-    if vocab_shard > RACE_REF_SHARD:
+def race_disabled_reason(arch: str | None) -> str | None:
+    """Explain the deployment switch independently of shape eligibility."""
+    enabled = envs.ATOM_SPEC_LOSSLESS_RACE
+    if enabled is None:
+        if arch in DEFAULT_RACE_ARCHS:
+            return None
+        defaults = ", ".join(DEFAULT_RACE_ARCHS)
         return (
-            f"a {vocab_shard}-id vocab shard: it pays on shards of at most "
-            f"{RACE_REF_SHARD} ids"
+            f"Race defaults to {defaults}. "
+            f"Set ATOM_SPEC_LOSSLESS_RACE=1 to enable it on {arch}"
         )
-    return None
+    return None if enabled else "ATOM_SPEC_LOSSLESS_RACE is disabled"
+
+
+def race_enabled(arch: str | None) -> bool:
+    """Whether ``race_disabled_reason`` returns None for this architecture."""
+    return race_disabled_reason(arch) is None
 
 
 def race_max_rows() -> int:
     """The most rows a block races: ``ATOM_SPEC_LOSSLESS_RACE_MAX_BS`` where
     set, else `RACE_MAX_ROWS`, measured on the `RACE_REF_SHARD`-id shard. The
     race arms only on shards no wider than that
-    (`DSparkLossless.race_unsupported_reason`), so the bound needs no
+    (`race_plan.race_unsupported_reason`), so the bound needs no
     scaling by shard width. A bound only: every request is verified by the
     draft that drew it, so it moves speed, not the distribution."""
     rows = envs.ATOM_SPEC_LOSSLESS_RACE_MAX_BS
@@ -224,12 +218,11 @@ def race_work(
 def _exp1(r):
     """Exp(1) of a Philox word: U = (r + 1/2) / 2^32, E = -log U, the upper
     half taken as -log1p(-b), b = 1 - U, so E keeps its relative precision
-    where it is small (the race's far tail). The ratio verify's noise
-    (``race_verify``); the draft's is `_race_noise`. The verify keeps its own
-    transform: its residual keys are in natural-log units (``-log E``) and
-    are main's verify draws for a seed, which `_exp_var`'s log2 rounding
-    would move, while `_exp_var` is pinned op for op to the fused draft
-    head's ``exp_var(word, bits=32)``."""
+    where it is small (the race's far tail). The race verify's residual
+    noise as the host oracle draws it (``race_stages._noise`` is its log2 on
+    the device); the draft's is `_race_noise`, whose `_exp_var` is pinned op
+    for op to the device
+    ``atom.mono.device.race.exp_var(word, bits=32)``."""
     ru = r.to(tl.uint32, bitcast=True)
     hi = ru >= 0x80000000
     v = (
@@ -766,8 +759,9 @@ class RaceCheck(NamedTuple):
     out: torch.Tensor  # (max_num_seqs, num_draft) int32 the reference ids
     q_store: tuple  # (ids, probs, meta) like the draft's SparseQStore
     row_stats: torch.Tensor  # (num_race_rows, 2) fp32 like `RaceStore.row_stats`
-    #: (5,) fp32: id mismatches, race rows checked, max |M diff|, max |log Z
-    #: diff|, max |q(x) diff|
+    #: (5,) fp32: positions whose id, or q row's id or entry count, is not the
+    #: race's; race rows checked; max |M diff|, max |log Z diff|, max |q(x)
+    #: diff|
     stats: torch.Tensor
 
 
@@ -799,7 +793,7 @@ def race_check_block(
     tp_group,
 ) -> None:
     """A debug check of a draft that stored its Markov logits ``l`` at its
-    race rows of ``work.store`` (the fused V4.1 draft head's race): the race
+    race rows of ``work.store`` (a fused draft head's race): the race
     of `race_sample_block` on those logits (``LOGITS_GIVEN``), its ids, q rows
     and ``(M, log Z)`` into ``check``'s buffers, tallied against the draft's
     at the race rows (``check.stats``). Given the same logits and seed the two
@@ -808,6 +802,9 @@ def race_check_block(
     num_rows, num_draft = ids.shape
     if num_rows == 0:
         return
+    assert (
+        num_rows <= work.race_rows
+    ), f"{num_rows} rows: races at most {work.race_rows}"
     vocab_shard = work.store.logits.shape[1]
     tp_size = 1 if tp_group is None else tp_group.world_size
     shell = work.store.logits.new_zeros(1).expand(num_rows, num_draft, vocab_shard)
@@ -846,7 +843,10 @@ def race_check_block(
     has_q = raced & (q_row_base[:num_rows] >= 0)[:, None]
     race_rows = (race_base[:, None] + positions).clamp(min=0).long()
     q_rows = (q_row_base[:num_rows, None] + positions).clamp(min=0).long()
-    miss = ((out != ids.to(out.dtype)) & raced).sum().float()
+    # a q row as the verify reads it: its id and its entry count too
+    q_ids, q_meta = (check.q_store[k][q_rows] != q_store[k][q_rows] for k in (0, 2))
+    q_miss = (q_ids[..., 0] | q_meta.any(-1)) & has_q
+    miss = (((out != ids.to(out.dtype)) & raced) | q_miss).sum().float()
     d_stats = (check.row_stats[race_rows] - work.store.row_stats[race_rows]).abs()
     d_stats = torch.where(raced[..., None], d_stats, 0.0)
     dq = (check.q_store[1][q_rows, 0] - q_store[1][q_rows, 0]).abs()

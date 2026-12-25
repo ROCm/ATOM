@@ -7,9 +7,10 @@ scratch, the Engram projection's host layers (layer 0 hosts the first Engram lay
 next one's: 0 -> 1, 1 -> 14) with the gate alone (``engram_gate_key``) that follows, and the layer kernel's
 ``plain_lists`` and ``split_projection``.
 
-The plans are the CI deployment's (fp8 KV, FP4 index in the MFMA layout, a 1M context, the DSpark taps and drafted
-tokens) over the V4.1-Flash fixture config, at TP8 and TP4. Nothing is compiled: a plan's keys derive from the config
-alone, so the file needs no FlyDSL and runs under the CPU job's stand-ins (``aiter_stub``).
+The plans are the CI deployment's (``ci_deploy``) over the V4.1-Flash fixture
+config, at TP8 and TP4. Nothing is compiled: a plan's keys derive from the
+config alone, so the file needs no FlyDSL and runs under the CPU job's
+stand-ins (``aiter_stub``).
 
 Values are the fixture's: Engram layers 1 and 14, compressing layers 2, 8, 14 (ratio 2) and 20 (ratio 1), indexer
 layers 24, 28, 32, 36, DSpark taps on 37-39.
@@ -22,6 +23,7 @@ from types import SimpleNamespace
 
 import pytest
 from aiter_stub import atom_without_aiter
+from models.deepseek_v41 import ci_deploy
 
 FIXTURE = Path(__file__).parent / "models" / "deepseek_v41" / "fixtures"
 LAYERS = 40
@@ -51,25 +53,14 @@ def mods():
         )
 
 
-def _plan(m, tp: int, draft: bool = False):
-    """The CI deployment's target (or DSpark draft) plan over the fixture, scratch placed."""
-    deploy = m.bp.Deploy(
-        tp=tp, kv_fp8=True, index_fp4=True, index_layout=m.fp4_mfma,
-        max_model_len=1 << 20, aux_ids=tuple(m.config.dspark_target_layer_ids),
-        num_speculative_tokens=m.config.dspark_block_size,
-    )  # fmt: skip
-    of = m.bp.of_draft_config if draft else m.bp.of_target_config
-    return of(m.config, deploy).with_scratch_placed()
-
-
 @pytest.fixture(scope="module")
 def tp8(mods):
-    return _plan(mods, 8)
+    return ci_deploy.plan(mods, {"tp": 8}, draft=False)
 
 
 @pytest.fixture(scope="module")
 def tp4(mods):
-    return _plan(mods, 4)
+    return ci_deploy.plan(mods, {"tp": 4}, draft=False)
 
 
 def _builds(plan, s: int) -> dict:
@@ -148,7 +139,7 @@ def test_the_draft_plan_builds_no_run(mods, s):
     """The DSpark draft's own layers are ``runnable`` builds, but ``run_build`` keeps run builds out of the draft
     plan: its step never launches one, and a refused build would send the whole draft step to the original path.
     """
-    draft = _plan(mods, 8, draft=True)
+    draft = ci_deploy.plan(mods, {"tp": 8}, draft=True)
     builds = _builds(draft, s)
     assert any(mods.lr.runnable(b) for b in builds.values())
     assert all(draft.run_build(b) is None for b in builds.values())
@@ -168,7 +159,7 @@ def test_a_lossless_off_draft_plan_holds_no_race_head_build(mods, monkeypatch, t
         "ATOM_SPEC_LOSSLESS_RACE_MAX_BS",
     ):
         monkeypatch.delenv(name, raising=False)
-    draft = _plan(mods, tp, draft=True)
+    draft = ci_deploy.plan(mods, {"tp": tp}, draft=True)
     assert draft.draft_head_keys and not draft.draft_race_keys
     s = draft.draft_head_keys[0].requests * draft.block_rows
     assert draft.draft_race_key(s) is None
@@ -191,12 +182,12 @@ def test_only_a_race_draft_plan_lays_out_the_race_records(mods, monkeypatch, tp8
     TP8 draft's. The target's layout and a lossless-off draft's keep them empty, every other region where it lies,
     and MTOP / MRANK at two pairs a slot in all three."""
     _race_on(monkeypatch)
-    race = _plan(mods, 8, draft=True)
+    race = ci_deploy.plan(mods, {"tp": 8}, draft=True)
     assert race.draft_race_keys
     s = race.draft_race_keys[0].requests * race.block_rows
     assert race.draft_race_key(s) is not None
     monkeypatch.delenv("ATOM_SPEC_LOSSLESS_SAMPLING")
-    off = _plan(mods, 8, draft=True)
+    off = ci_deploy.plan(mods, {"tp": 8}, draft=True)
     assert not off.draft_race_keys
     pl = mods.pl.peer_layout
     race_layout = pl(race.peer_key(s))
@@ -224,7 +215,7 @@ def test_a_race_switch_off_keeps_race_builds_out_of_the_tp8_draft_plan(
     """
     _race_on(monkeypatch)
     monkeypatch.setenv(switch, "0")
-    draft = _plan(mods, 8, draft=True)
+    draft = ci_deploy.plan(mods, {"tp": 8}, draft=True)
     assert draft.draft_head_keys and not draft.draft_race_keys
     s = draft.draft_head_keys[0].requests * draft.block_rows
     assert draft.draft_race_key(s) is None
@@ -255,7 +246,7 @@ def test_a_deployment_the_race_cannot_arm_on_plans_no_race_build(
     mods, monkeypatch, deploy
 ):
     """``build_plan._draft_race_keys``: with the race switches on at TP8, a deployment
-    ``DSparkLossless.race_unsupported_reason`` refuses (the confidence scheduler, more drafts than the race verify's
+    ``race_plan.race_unsupported_reason`` refuses (the confidence scheduler, more drafts than the race verify's
     slots) plans no race build, compiles none and lays out no race records; the same deployment without it does.
     """
     _race_on(monkeypatch)
@@ -301,23 +292,17 @@ def test_the_engine_deploy_carries_the_confidence_scheduler_to_the_draft_plan(
 @pytest.mark.parametrize(
     "module, term",
     [
-        (
-            "atom.model_ops.spec_sampling.verify.race_verify",
-            "race_deploy_unsupported_reason",
-        ),
-        (
-            "atom.model_ops.spec_sampling.draft.race_sample",
-            "race_shard_unsupported_reason",
-        ),
+        ("atom.model_ops.spec_sampling.verify.race_plan", "race_unsupported_reason"),
+        ("atom.model_ops.spec_sampling.draft.race_sample", "race_disabled_reason"),
     ],
-    ids=["deploy", "shard"],
+    ids=["deploy", "switch"],
 )
 def test_a_race_term_added_where_the_arming_reads_it_reaches_the_draft_plan(
     mods, monkeypatch, module, term
 ):
-    """The draft plan's race builds (``build_plan._draft_race_keys`` / ``race_head_keys``) read the race's deployment
-    and shard terms from the functions ``DSparkLossless.race_unsupported_reason`` reads: a term added there leaves
-    the TP8 plan without race builds."""
+    """The draft plan's race builds (``build_plan._draft_race_keys`` / ``race_head_keys``) read the race's static
+    terms and its switch from the functions the arming (``DSparkLossless._arm_race``) reads: a term added there
+    leaves the TP8 plan without race builds."""
     import importlib
 
     _race_on(monkeypatch)
@@ -327,10 +312,10 @@ def test_a_race_term_added_where_the_arming_reads_it_reaches_the_draft_plan(
 
 
 def test_a_tp4_draft_plan_holds_no_race_build(mods, monkeypatch):
-    """The race arms on a vocab shard of at most ``race_sample.RACE_REF_SHARD`` ids (TP8's): a TP4 lossless draft
+    """The race arms on a vocab shard of at most ``targets.RACE_REF_SHARD`` ids (TP8's): a TP4 lossless draft
     plan holds no race build and lays out no race records."""
     _race_on(monkeypatch)
-    draft = _plan(mods, 4, draft=True)
+    draft = ci_deploy.plan(mods, {"tp": 4}, draft=True)
     assert draft.draft_head_keys and not draft.draft_race_keys
     s = draft.draft_head_keys[0].requests * draft.block_rows
     assert not draft.peer_key(s).race_head

@@ -31,7 +31,7 @@ CG_PLANES = HC
 TAP_PLANES = 3
 SLICE_PART = 4 * (4 + 2) + 1  # ``attn_pre.PART``: the mixes, then the squares
 # pairs a race build's record takes past its (key, id) pair in MTOP / MRANK
-# (``draft_head``'s ``race``: the max l, l at the id, the sum exp, a pad), in
+# (a race draft head's: the max l, l at the id, the sum exp, a pad), in
 # MTOPR / MRANKR, which only a race plan's layout holds (``PeerKey.race_head``)
 HEAD_RACE_REST = 4
 
@@ -88,7 +88,7 @@ class PeerKey:
     attn: Dims
     moe: Dims
     # the draft head's race records' rest (MTOPR / MRANKR): only in the layout
-    # of a plan holding race builds (``StepPlan.draft_race_keys``), past every
+    # of a plan holding the draft head's race builds, past every
     # other tagged region, so every other launch's layout is this one's prefix
     race_head: bool = False
 

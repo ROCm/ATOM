@@ -87,8 +87,8 @@ def exp_var(word, bits: int = 24):
     half works from x = 1 - U (exact, below 1/2): -log2(1 - x) by its series
     below 2^-5, else the log of 1 - x.
 
-    ``bits`` 24 (the mono heads' race): x is exact in fp32. ``bits`` 32 (the
-    V4.1 draft head's race, ``race_sample._exp_var``): the whole word, the
+    ``bits`` 24 (the mono heads' race): x is exact in fp32. ``bits`` 32
+    (``race_sample._exp_var``'s, op for op): the whole word, the
     upper half (the sign bit set) from ``~word``, x rounded to fp32 (exact up
     to 2^24 / 2^32, where the far tails lie); its E spans about 26 nats
     (ln(E_max / E_min)) where 24 bits span about 20, so a race keyed by it

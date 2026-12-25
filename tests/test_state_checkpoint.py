@@ -2185,6 +2185,32 @@ class TestPagedCopyCheckpoint:
         with pytest.raises(AssertionError, match="No PAGE unit available"):
             bm.allocate(second, probe.num_cached_blocks)
 
+    def test_a_joint_must_fit_beside_what_an_admission_walk_took(self):
+        """A joint that fits the pool is skipped once a walk has taken the
+        room for the requests ahead."""
+        bm = self._joint_bm()
+        first, _ = self._prompt_with_a_rung_at(bm, 8)
+        bm.deallocate(first)
+        seq = stateful_seq(PROMPT)
+        decision = JointBoundaryDecision(
+            claim_tokens=0,
+            boundary_tokens=8 * BLOCK,
+            boundary_hash=bm._chain_to(seq, [], 8)[7],
+            state_from_hbm=True,
+        )
+        probe = AdmissionProbe(0, [], 1)
+        room = 1
+        while bm._has_page_units(room + 1, decision.boundary_hash):
+            room += 1
+        assert bm._fit_joint(decision, probe) == decision
+        other = Sequence([1] * BLOCK, BLOCK)
+        for taken, fits in ((room - 1, True), (room, False)):
+            with bm.admission_walk():
+                bm.take_for_walk(other, AdmissionProbe(0, [], taken))
+                fitted = bm._fit_joint(decision, probe)
+            assert (fitted == decision) is fits
+        assert fitted.skip_reason == "state_hbm_no_room"
+
     def test_a_joint_without_probe_demand_is_skipped_not_committed(self):
         """No demand means the joint never passed the fit: fail closed.
 
@@ -5618,6 +5644,12 @@ class _OffloadConnector:
 
     is_offload = True
     supports_early_load = False
+
+    def admission_ready(self, seq):
+        return True  # no admission gate, as `KVConnectorSchedulerBase`
+
+    def take_aborted_waiting(self):
+        return []  # as `KVConnectorSchedulerBase`
 
     def update_state_after_alloc(self, seq):
         pass
