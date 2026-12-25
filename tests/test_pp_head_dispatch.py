@@ -256,6 +256,24 @@ def test_shutdown_flushes_deferred_sends_only_without_ipc(ipc):
     head.scheduler.close_kv_connector.assert_called_once_with()
 
 
+@pytest.mark.parametrize("value, applied", [("0.0005", [0.0005]), ("0", [])])
+def test_the_head_loop_sets_its_switch_interval_once_when_positive(
+    value, applied, monkeypatch
+):
+    import sys
+
+    monkeypatch.setenv("ATOM_PP_HEAD_SWITCH_INTERVAL", value)
+    set_to = []
+    monkeypatch.setattr(sys, "setswitchinterval", set_to.append)
+    head = _head(ipc=True)
+    head.utility_queue = None
+    head.utility_handler = MagicMock()
+    head.pull_and_process_input_queue = lambda: True
+    head._drain_kv_work_at_exit = lambda: None
+    head._head_busy_loop()
+    assert set_to == applied
+
+
 # -- one wait for every head event --------------------------------------------
 
 
