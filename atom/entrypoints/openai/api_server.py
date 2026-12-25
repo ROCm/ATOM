@@ -82,6 +82,7 @@ from atom.structured_output.validation import (
     configure_tool_call_grammar,
     declared_tool_names,
     framed_reasoning,
+    raise_for_structured_error,
     schema_from_format,
     strict_tool_schemas,
     structured_response_channel,
@@ -160,6 +161,7 @@ from .serving_anthropic import (
     AnthropicMessagesRequest,
     anthropic_context_length_message,
     anthropic_to_openai_messages,
+    anthropic_to_openai_tool_choice,
     anthropic_to_openai_tools,
     build_anthropic_response,
     completes_a_tool_call,
@@ -3309,8 +3311,8 @@ async def _chat_completions(
                 logprob_codec=logprob_codec,
                 top_logprobs=sampling_params.top_logprobs,
             )
-        if schema is not None or strict_schemas:
-
+        if sampling_params.json_schema is not None or strict_schemas:
+            # Also a tool-call grammar: its decode error is a failure, not an end.
             for choice in resp.choices:
                 validate_output(
                     schema,
@@ -3808,9 +3810,22 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
                     f"template rejected it ({exc})"
                 ) from exc
             raise
+        channel = reasoning_channel(starts_in_reasoning, template_kwargs=merged_kwargs)
+        # Tool calls held to their schemas, as on chat (ATOM_TOOL_CALL_GRAMMAR).
+        openai_tools = anthropic_to_openai_tools(request.tools)
+        await configure_chat_structured_output(
+            sampling_params,
+            None,
+            channel,
+            tools=openai_tools,
+            all_tools=openai_tools,
+            tool_choice=anthropic_to_openai_tool_choice(request.tool_choice),
+            kv_transfer=kv_transfer_params,
+            multimodal=multimodal_data is not None,
+        )
         # Stop sequences end the answer, not the reasoning.
         channel = stops_on_the_answer(
-            reasoning_channel(starts_in_reasoning, template_kwargs=merged_kwargs),
+            channel,
             sampling_params,
             tool_call_parser_cls,  # the parser this route runs, tools or not
         )
@@ -3924,6 +3939,8 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
                                     yield _frame
 
                         if finished:
+                            # A grammar's decode error is a failure, not an end.
+                            raise_for_structured_error(engine_reason)
                             # Flush remaining tool call events
                             events = tool_parser.flush()
                             has_tool_calls = has_tool_calls or (
@@ -4009,6 +4026,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
         if final_output is None:
             raise RuntimeError("No output generated")
         input_tokens = final_output["num_tokens_input"]
+        raise_for_structured_error(final_output.get("finish_reason"))
 
         raw_text = final_output["text"]
         # Separating is unconditional -- the same call the chat path makes,
@@ -4239,11 +4257,12 @@ async def responses_create(raw_request: Request):
         _reasoning = reasoning_channel(
             starts_in_reasoning, template_kwargs=merged_kwargs
         )
-        await _configure_structured_output(
+        await configure_chat_structured_output(
             sampling_params,
             schema,
             _reasoning,
             tools=openai_tools,
+            all_tools=openai_tools,
             tool_choice=request.tool_choice,
             kv_transfer=kv_transfer_params,
             multimodal=multimodal_data is not None,
@@ -4392,6 +4411,7 @@ async def responses_create(raw_request: Request):
         if final_output is None:
             raise RuntimeError("No output generated")
         input_tokens = final_output["num_tokens_input"]
+        raise_for_structured_error(final_output.get("finish_reason"))
 
         raw_text = final_output["text"]
         events = read_whole_blocks(

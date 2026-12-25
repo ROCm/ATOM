@@ -333,6 +333,20 @@ def anthropic_to_openai_tools(tools: list[dict] | None) -> list[dict] | None:
     return result
 
 
+def anthropic_to_openai_tool_choice(tool_choice: Any) -> Any:
+    """Anthropic's `tool_choice` in Chat's spelling, for the tool-call grammar:
+    `auto` -> "auto", `any` -> "required", `tool` -> that function, `none` ->
+    "none". Absent or unknown is "auto": nothing required, nothing forbidden."""
+    kind = tool_choice.get("type") if isinstance(tool_choice, dict) else None
+    if kind == "any":
+        return "required"
+    if kind == "none":
+        return "none"
+    if kind == "tool":
+        return {"type": "function", "function": {"name": tool_choice.get("name")}}
+    return "auto"
+
+
 # ── Response Construction ──────────────────────────────────────────────
 
 
