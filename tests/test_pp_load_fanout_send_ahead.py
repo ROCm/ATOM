@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """`PPLoadFanout._send_ahead`'s one union test per load against the scan of
 every footprint it replaced, on random batches in flight and loads."""
