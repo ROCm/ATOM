@@ -42,29 +42,43 @@ from spec_lossless_reference import (
     tables,
 )
 
-from atom.model_ops.dspark_markov_argmax import dspark_markov_argmax
+from atom.model_ops.dspark_markov_argmax import (
+    PREVIOUS_ID_BUFFER_BYTES,
+    dspark_markov_argmax,
+)
 from atom.model_ops.spec_sampling.draft import (
     kernel_symbols,
     markov_sample_launch,
     q_select_and_sample,
 )
+from atom.model_ops.spec_sampling.draft import markov_logits_and_tile_stats as planes
 from atom.model_ops.spec_sampling.draft.dspark_markov_sample import (
     dspark_markov_sample,
+    dspark_markov_sample_tp,
 )
 from atom.model_ops.spec_sampling.draft.markov_logits_and_tile_stats import (
     GROUP_TOKENS,
     MASKED_KEY,
+    STAT_WORDS,
+    markov_logits_and_tile_stats,
+    max_cta_waves,
     plane_ids,
+    tile_count,
 )
 from atom.model_ops.spec_sampling.draft.markov_sample_launch import MarkovWork
 from atom.model_ops.spec_sampling.draft.markov_survivors import SURVIVORS_ARCHS
-from atom.model_ops.spec_sampling.draft.markov_tile_gemv import TABLE_OFFSET_BYTES
+from atom.model_ops.spec_sampling.draft.markov_tile_gemv import (
+    TABLE_OFFSET_BYTES,
+    resident,
+)
 from atom.model_ops.spec_sampling.draft.q_select_and_sample import (
     STAGING_TAG_WORD,
     build_stage,
 )
 from atom.model_ops.spec_sampling.draft.unit_plan import BLOCK_IDS, MAX_UNITS
 from atom.model_ops.spec_sampling.sparse_q_store import SparseQStore
+from atom.mono.runtime.abi import python_signature
+from atom.mono.runtime.code_objects import compute_units
 from atom.sampling_params import SAMPLER_EPS
 from gpu.test_dspark_markov_argmax import _ids, _tables
 from tests.test_markov_cut_rule import (
@@ -125,9 +139,8 @@ def _assert_tokens(
             assert out[token_idx].item() == argmax[token_idx].item(), token_idx
 
 
-def test_the_sampled_op_checks_its_tables_as_the_greedy_one_does():
-    """Both ops index W2 by the logits' column: a table of another vocab must
-    raise in the sampled op too, not read the wrong rows."""
+def test_the_sampled_ops_check_tables_and_previous_id_span():
+    """Reject an incompatible vocabulary or previous-ID address range before launch."""
     num_tokens, vocab_size = 5, 64
     base, prev_ids, w1, w2 = _tables(num_tokens, vocab_size, 16, "cpu")
     store = SparseQStore.allocate(num_tokens, 8, "cpu")
@@ -153,6 +166,26 @@ def test_the_sampled_op_checks_its_tables_as_the_greedy_one_does():
         dspark_markov_sample(
             base, prev_ids, w1[:-1], w2, _ids(num_tokens, "cpu"), *rest
         )
+    for dtype, size in ((torch.int32, 4), (torch.int64, 8)):
+        stride = PREVIOUS_ID_BUFFER_BYTES // ((num_tokens - 1) * size)
+        wide_ids = torch.empty_strided(
+            (num_tokens,), (stride,), dtype=dtype, device="cpu"
+        )
+        with pytest.raises(ValueError, match="prev_ids must span less than 4 GiB"):
+            dspark_markov_sample(base, wide_ids, w1, w2, _ids(num_tokens, "cpu"), *rest)
+        tp_work = work._replace(sample_peer_bases=torch.zeros(2))
+        with pytest.raises(ValueError, match="prev_ids must span less than 4 GiB"):
+            dspark_markov_sample_tp(
+                base[:, : vocab_size // 2],
+                wide_ids,
+                w1,
+                w2,
+                _ids(num_tokens, "cpu"),
+                *rest[: -len(work)],
+                *tp_work,
+                0,
+                0,
+            )
 
 
 #: (base logits, Markov tables) formats the op reads (`LOGIT_DTYPES`,
@@ -206,6 +239,149 @@ def test_the_planes_hold_the_markov_logits(vocab_size, format_name, markov_rank)
     pad = work.planes[0, :num_tokens, vocab_size:].to(torch.int32) & 0xFFFF
     assert pad.numel() == num_tokens * (plane_ids(vocab_size) - vocab_size)
     assert bool((pad == MASKED_KEY).all())
+
+
+@pytest.mark.arch("gfx942", "gfx950", "gfx1250")
+def test_previous_id_prefetch_offsets_past_two_gib(monkeypatch):
+    markov_rank = 256
+    num_tokens = GROUP_TOKENS + 1
+    num_compute_units = compute_units(torch.cuda.current_device())
+    # Make two token CTAs take two CU rounds even at the widest CTA width.
+    vocab_size = max(
+        VOCAB_SIZE, num_compute_units * max_cta_waves(markov_rank) * plane_ids(1)
+    )
+    base, prev_ids, w1, w2 = tables(num_tokens, vocab_size, markov_rank)
+    prev_ids = prev_ids.to(torch.int32)
+    stride = _unpacked_previous_id_stride(num_tokens, prev_ids.element_size())
+    # One CTA for both groups, so the second group's IDs use the prefetch.
+    _assert_strided_previous_ids(
+        monkeypatch, base, prev_ids, w1, w2, stride, expected_groups_and_ctas=(2, 1)
+    )
+
+
+@pytest.mark.arch("gfx942", "gfx950", "gfx1250")
+def test_previous_id_first_group_offsets_past_two_gib(monkeypatch):
+    markov_rank = 256
+    num_tokens, vocab_size = 2 * GROUP_TOKENS, 4096
+    base, _, w1, w2 = tables(num_tokens, vocab_size, markov_rank)
+    prev_ids = torch.arange(num_tokens, dtype=torch.int32, device=base.device)
+    assert resident(markov_rank, "c")
+    stride = _unpacked_previous_id_stride(num_tokens, prev_ids.element_size())
+    # The second CTA starts with a scalar ID load at 2 GiB.
+    _assert_strided_previous_ids(
+        monkeypatch, base, prev_ids, w1, w2, stride, expected_groups_and_ctas=(1, 2)
+    )
+
+
+@pytest.mark.arch("gfx942", "gfx950")
+@pytest.mark.parametrize("markov_rank", [77, 256], ids=["streamed", "resident"])
+def test_previous_id_buffer_offsets_past_four_gib(markov_rank, monkeypatch):
+    if markov_rank == 77:
+        num_tokens, vocab_size = 3, 513
+        assert not resident(markov_rank, "c")
+    else:
+        num_tokens = GROUP_TOKENS + 1
+        num_compute_units = compute_units(torch.cuda.current_device())
+        vocab_size = num_compute_units * max_cta_waves(markov_rank) * plane_ids(1)
+        assert resident(markov_rank, "c")
+    base, prev_ids, w1, w2 = tables(num_tokens, vocab_size, markov_rank)
+    # An i32 buffer offset would wrap the last ID's address to the first.
+    prev_ids[0], prev_ids[-1] = 0, 1
+    stride = PREVIOUS_ID_BUFFER_BYTES // ((num_tokens - 1) * prev_ids.element_size())
+    expected = (2, 1) if resident(markov_rank, "c") else None
+    _assert_strided_previous_ids(
+        monkeypatch,
+        base,
+        prev_ids,
+        w1,
+        w2,
+        stride,
+        expected_groups_and_ctas=expected,
+        expect_packed=True,
+    )
+
+
+def _unpacked_previous_id_stride(num_tokens, element_bytes):
+    stride = (1 << 31) // (GROUP_TOKENS * element_bytes)
+    assert ((num_tokens - 1) * stride + 1) * element_bytes < PREVIOUS_ID_BUFFER_BYTES
+    return stride
+
+
+def _run_markov_planes(base, prev_ids, w1, w2, temperatures):
+    num_tokens, vocab_size = base.shape
+    keys = torch.empty(
+        (num_tokens, plane_ids(vocab_size)), dtype=torch.int16, device=DEV
+    )
+    lows = torch.empty_like(keys)
+    stats = torch.empty(
+        (num_tokens, tile_count(vocab_size), STAT_WORDS),
+        dtype=torch.float32,
+        device=DEV,
+    )
+    markov_logits_and_tile_stats(
+        base, prev_ids, w1, w2, temperatures, keys, lows, None, stats
+    )
+    return keys, lows, stats.view(torch.int32)
+
+
+def _assert_strided_previous_ids(
+    monkeypatch,
+    base,
+    prev_ids,
+    w1,
+    w2,
+    stride,
+    *,
+    expected_groups_and_ctas=None,
+    expect_packed=False,
+):
+    num_tokens = base.shape[0]
+    storage = torch.empty(
+        (num_tokens - 1) * stride + 1, dtype=prev_ids.dtype, device=DEV
+    )
+    strided_ids = storage[::stride]
+    strided_ids.copy_(prev_ids)
+    temperatures = torch.linspace(0.3, 1.5, num_tokens, device=DEV)
+    reference = _run_markov_planes(base, prev_ids, w1, w2, temperatures)
+    launch_args = planes.launch_args
+    bindings = []
+
+    def record_launch_args(*args, **kwargs):
+        launch, *arguments = launch_args(*args, **kwargs)
+        bindings.append(python_signature(launch).bind(*arguments).arguments)
+        return launch, *arguments
+
+    monkeypatch.setattr(planes, "launch_args", record_launch_args)
+    launch_ids = strided_ids.contiguous() if expect_packed else strided_ids
+    actual = _run_markov_planes(base, launch_ids, w1, w2, temperatures)
+    (bound,) = bindings
+    if expected_groups_and_ctas is not None:
+        assert (
+            bound["groups_per_cta"],
+            bound["token_ctas"],
+        ) == expected_groups_and_ctas
+    if expect_packed:
+        assert bound["prev_ids"] != strided_ids.data_ptr()
+        assert bound["prev_ids_stride"] == 1
+    else:
+        assert bound["prev_ids"] == strided_ids.data_ptr()
+        assert bound["prev_ids_stride"] == stride
+    for contiguous, strided in zip(reference, actual):
+        assert torch.equal(contiguous, strided)
+
+
+@pytest.mark.arch("gfx1250")
+def test_raw_copy_with_odd_bf16_base_row_stride():
+    num_tokens = 112
+    base, prev_ids, w1, w2 = tables(num_tokens, VOCAB_SIZE, 256)
+    strided = torch.empty((num_tokens, VOCAB_SIZE + 1), dtype=base.dtype, device=DEV)
+    strided = strided[:, :VOCAB_SIZE]
+    strided.copy_(base)
+    temperatures = torch.linspace(0.3, 1.5, num_tokens, device=DEV)
+    reference = _run_markov_planes(base, prev_ids, w1, w2, temperatures)
+    actual = _run_markov_planes(strided, prev_ids, w1, w2, temperatures)
+    for contiguous, odd_stride in zip(reference, actual):
+        assert torch.equal(contiguous, odd_stride)
 
 
 def _strided(table, pad):
