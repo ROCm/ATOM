@@ -1520,6 +1520,7 @@ class TestPreparePrompt:
     def test_a_prompt_goes_to_the_engine_as_encoded(self, prepare):
         engine_input, text = prepare("x" * 50, chain=True)
         # The engine's own encoding, chain included, so preprocess reuses it.
+        assert isinstance(engine_input.token_ids, array.array)
         assert list(engine_input.token_ids) == list(range(50))
         assert engine_input.block_hashes == "chain"
         assert text == "x" * 50

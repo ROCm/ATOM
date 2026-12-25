@@ -68,15 +68,21 @@ def pack_token_ids(ids: Any) -> Any:
 
     A request carries its whole prompt's ids for as long as it is in flight,
     and a gen-2 GC pass visits every element of a list, delivering no output
-    meanwhile. A pass visits an array's type only. Anything an int32 array
+    meanwhile. A pass visits an array's type only. Ids `PromptTokenIds`
+    converts (``5.0``, ``"5"``) are packed converted. Anything an int32 array
     cannot hold is returned as it came.
     """
     if not isinstance(ids, list) or not ids:
         return ids
     try:
         return array.array("i", ids)
-    except (OverflowError, TypeError):
+    except OverflowError:
         return ids
+    except TypeError:
+        try:
+            return array.array("i", _PROMPT_TOKEN_IDS_ADAPTER.validate_python(ids))
+        except (OverflowError, ValidationError):
+            return ids
 
 
 def _dump_token_ids(ids: Any) -> Any:

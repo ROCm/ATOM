@@ -456,6 +456,14 @@ class TestPackedJsonIds:
         with pytest.raises(ValueError, match="non-negative integers"):
             resolve_prompt_token_ids(None, {"prompt_token_ids": ids})
 
+    @pytest.mark.parametrize("ids", [[5.0, 6.0], ["5", "6"]])
+    def test_ids_that_convert_are_packed_converted(self, ids):
+        assert pack_token_ids(ids) == array.array("i", [5, 6])
+
+    @pytest.mark.parametrize("ids", [["a"], [1.5], ["-1"], [str(2**31)]])
+    def test_ids_that_do_not_convert_stay_as_they_came(self, ids):
+        assert pack_token_ids(ids) is ids
+
     def test_packed_ids_are_not_copied(self):
         ids = array.array("i", PROMPT_IDS)
         assert pack_token_ids(ids) is ids
