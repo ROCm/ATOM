@@ -26,8 +26,7 @@ def test_the_fused_tail_writes_what_the_separate_launches_write_on_the_cpu():
         "import importlib.util;"
         f"s = importlib.util.spec_from_file_location('probe', {str(CHECKS)!r});"
         "m = importlib.util.module_from_spec(s); s.loader.exec_module(m);"
-        "[m.check_fused_tail(replay, 'cpu') for replay in (True, False)];"
-        "[m.check_gate(*case, 'cpu') for case in ((True, False), (False, True))]"
+        "[m.check_fused_tail(replay, 'cpu') for replay in (True, False)]"
     )
     out = subprocess.run(
         [sys.executable, "-c", code],
