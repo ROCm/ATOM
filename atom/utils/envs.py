@@ -2437,6 +2437,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # also committed while the pipeline is full. 0 (default): the ask runs on
     # the scheduler's thread.
     "ATOM_POOL_ASK_ASYNC": lambda: _flag_env("ATOM_POOL_ASK_ASYNC"),
+    # A P/D producer whose pool copies from others: the pool's bookkeeping (take
+    # requests in, free what was sent, ask other pools, index what landed, tell
+    # the service) runs on the engine thread while it waits for a forward, not
+    # between two (`kv_transfer.pool.midforward`). With synchronous asks their
+    # RPCs run there too. 0 (default): all of it between two forwards.
+    "ATOM_POOL_MIDFORWARD": lambda: _flag_env("ATOM_POOL_MIDFORWARD"),
     # PAGE checkpoint images of a draft window kept as per-request state: the
     # stage holding the ring sums each image's bytes by (region, entry) as it
     # stores it and checks a restore against those sums, counting mismatches
@@ -2451,6 +2457,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_POOL_COPY_HOLDS_PREFILL": lambda: (
         os.getenv("ATOM_POOL_COPY_HOLDS_PREFILL", "1") == "1"
     ),
+    # With ATOM_POOL_ASK_ASYNC: only the probe runs on the ask threads, and the
+    # pass that takes in its answer gets the blocks itself. A grant sent beside
+    # the scheduler's claims and releases evicts prefix blocks they have just
+    # used, before UMBP hears of it: the prefix then has a hole, and its next
+    # turn recomputes everything behind it. 0 (default): both run there.
+    "ATOM_POOL_ASK_PROBE_ONLY": lambda: _flag_env("ATOM_POOL_ASK_PROBE_ONLY"),
     # A pool the DP ranks share: on a pass where no rank of the group has
     # anything to run and this rank's waiting requests are all mid-copy, wait
     # this long at most (milliseconds) for those copies and admit what landed

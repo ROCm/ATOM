@@ -488,6 +488,9 @@ class AsyncIOProcManager:
     # each time `wake` is called meanwhile.
     while_forward = None
     _wake_queued = False
+    # Called on the calling thread by a `call_func` that waits for a forward,
+    # once, right after the forward was sent.
+    forward_sent = None
 
     # The public collective_rpc runs only these.
     _PUBLIC_RPC_METHODS: ClassVar[frozenset[str]] = COLLECTIVE_RPC_METHODS
@@ -1020,6 +1023,8 @@ class AsyncIOProcManager:
         msg = (func_name, *args)
         self.rpc_broadcast_mq.enqueue(msg)
         if wait_out:
+            if self.forward_sent is not None and func_name in _FORWARD_RPCS:
+                self.forward_sent()
             ret = self.outputs_queue.get()
             while ret is _WAKE:
                 self._wake_queued = False

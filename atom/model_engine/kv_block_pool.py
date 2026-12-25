@@ -175,6 +175,11 @@ class KVBlockPool(ABC):
     def claim_many(self, block_ids: Iterable[int]) -> None:
         """`claim` each of `block_ids`, in order."""
 
+    def free_many(self, block_ids: Iterable[int]) -> None:
+        """`free` each of `block_ids`, in order."""
+        for block_id in block_ids:
+            self.free(block_id)
+
     @abstractmethod
     def free(self, block_id: int) -> None:
         """Drop one share of `block_id`."""
@@ -289,7 +294,7 @@ class KVBlockPool(ABC):
         `poll_fetches` has what to do with it."""
         return True
 
-    def poll_fetches(self, new_pass: bool = True) -> None:
+    def poll_fetches(self, new_pass: bool = True, hold_asks: bool = False) -> None:
         """Index what finished background copies brought in. Once per
         scheduling pass, before any prefix walk (`new_pass`), and again within
         a pass by a scheduler that waited for copies it had just started."""
@@ -303,6 +308,11 @@ class KVBlockPool(ABC):
         """Take in the answers of asks running off this thread
         (ATOM_POOL_ASK_ASYNC) and start the copies they allow. `poll_fetches`
         does it too; a no-op where asking is synchronous."""
+
+    def on_async_done(self, callback: Callable[[], None]) -> None:
+        """Have `callback` called, on any thread, each time an ask or a copy
+        running off this thread ends: `poll_fetches` has something to take in.
+        A no-op where nothing runs off this thread."""
 
     def cancel_fetch(self, owner: Hashable) -> None:
         """`owner` no longer needs its prefix: an ask of other pools still in

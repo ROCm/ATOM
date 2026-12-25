@@ -1858,11 +1858,11 @@ class BlockManager:
         in a pool that keeps the newest copies of shared content, the copy to
         keep."""
         self.kv.claim_many(block_ids)
-        free = self.kv.free
         # Tail first with ATOM_POOL_COPY_TAIL_FIRST: the head of the prefix is
         # then the most recently released, the last of it to be evicted.
-        for block_id in reversed(block_ids) if self._copy_tail_first else block_ids:
-            free(block_id)
+        self.kv.free_many(
+            list(reversed(block_ids)) if self._copy_tail_first else block_ids
+        )
 
     def shared_prefix_pending(self, seq: Sequence) -> bool:
         """Whether `seq` should wait for its prefix to arrive from other pools.
@@ -4463,8 +4463,7 @@ class BlockManager:
         self.kv.cancel_fetch(seq.id)
         if self.state_images is not None:
             self.state_images.release_admission(seq.id)
-        for block_id in reversed(seq.block_table):
-            self.kv.free(block_id)
+        self.kv.free_many(list(reversed(seq.block_table)))
         seq.num_cached_tokens = 0
         # The block table is gone, so nothing of this seq is hashed any more.
         # Covers preemption too, which frees through here and re-prefills.
