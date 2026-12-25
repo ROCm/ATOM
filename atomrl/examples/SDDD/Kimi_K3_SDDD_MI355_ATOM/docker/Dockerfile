@@ -26,7 +26,8 @@ WORKDIR /opt/atomrl
 
 ARG PYTORCH_ROCM_ARCH=gfx950
 ARG AITER_REPO=https://github.com/ROCm/aiter.git
-# The AITER revision atomrl/docker/Dockerfile.release pins for this ATOM tree.
+# The AITER revision this recipe was validated with; atomrl/docker/Dockerfile.release
+# may pin a newer one.
 ARG AITER_SHA=c813348adc360f077c9bd040ee8de68bb7ade0f7
 ARG AITER_DIR=/app/aiter-test
 
@@ -43,33 +44,40 @@ RUN apt-get update && \
 COPY . /opt/atomrl/ATOM
 
 # Reuse the base image's AITER checkout when it is already at the pinned
-# revision; otherwise move that checkout to it.
+# revision; otherwise move that checkout, with its submodules, to it and drop
+# the kernels the base compiled for the old revision. Keep the base's Triton
+# when AITER runs its editable install.
 RUN set -eux; \
+    export AITER_USE_SYSTEM_TRITON=1; \
     current="$(git -C "${AITER_DIR}" rev-parse HEAD 2>/dev/null || true)"; \
     if [ "${current}" != "${AITER_SHA}" ]; then \
-      if [ -d "${AITER_DIR}/.git" ]; then \
-        git -C "${AITER_DIR}" fetch --depth=1 origin "${AITER_SHA}" && \
-        git -C "${AITER_DIR}" checkout --detach "${AITER_SHA}"; \
-      else \
-        rm -rf "${AITER_DIR}" && \
-        git clone --depth=1 "${AITER_REPO}" "${AITER_DIR}" && \
-        git -C "${AITER_DIR}" checkout --detach "${AITER_SHA}"; \
+      if [ ! -d "${AITER_DIR}/.git" ]; then \
+        rm -rf "${AITER_DIR}"; \
+        git init -q "${AITER_DIR}"; \
+        git -C "${AITER_DIR}" remote add origin "${AITER_REPO}"; \
       fi; \
+      git -C "${AITER_DIR}" fetch --depth=1 origin "${AITER_SHA}"; \
+      git -C "${AITER_DIR}" checkout --detach "${AITER_SHA}"; \
+      git -C "${AITER_DIR}" submodule update --init --recursive; \
+      rm -rf "${AITER_DIR}"/aiter/jit/*.so "${AITER_DIR}"/aiter/jit/build; \
     fi; \
     pip install -r "${AITER_DIR}/requirements.txt"; \
     pip install --no-build-isolation --no-deps -e "${AITER_DIR}"
 
-# ATOM and AtomRL from this checkout. accelerate goes in without its
-# dependencies because it would otherwise replace the ROCm build of PyTorch;
-# the comparison at the end fails the build if anything here did that.
+# ATOM and AtomRL from this checkout. Any resolution that reaches torch, as
+# Accelerate's does, would replace the ROCm build of PyTorch, so Ray and
+# OmegaConf are resolved on their own and Accelerate and AtomRL go in without
+# their dependencies; the comparison at the end fails the build if anything
+# here replaced PyTorch.
 RUN set -eux; \
     torch_before="$(python -c 'import torch; print(torch.__version__)')"; \
     pip install --upgrade "setuptools>=77,<80" setuptools-scm; \
     pip install datasets safetensors pyzmq; \
-    pip install --no-deps accelerate; \
+    pip install "ray[default]>=2.9" "omegaconf>=2.3,<2.4"; \
+    pip install --no-deps "accelerate>=1.16,<2"; \
     cd /opt/atomrl/ATOM; \
     pip install --no-build-isolation --no-deps -e .; \
-    LUMEN_BUILD_EXTENSIONS=1 pip install --no-build-isolation -e ./atomrl; \
+    LUMEN_BUILD_EXTENSIONS=1 pip install --no-build-isolation --no-deps -e ./atomrl; \
     torch_after="$(python -c 'import torch; print(torch.__version__)')"; \
     if [ "${torch_before}" != "${torch_after}" ]; then \
       echo "FATAL: PyTorch changed: ${torch_before} -> ${torch_after}" >&2; \

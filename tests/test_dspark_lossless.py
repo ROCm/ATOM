@@ -9,7 +9,8 @@ stand-ins (`aiter_stub.atom_without_aiter`).
   a whole-vocab draft's (Kimi-K3's, at any TP) this rank's own, which is what
   `dspark_markov_sample` takes; a sharded head's (DeepSeek-V4.1's where its
   greedy block keeps the head sharded) its TP group's, which is what
-  `dspark_markov_sample_tp` takes. V4.1's block samples by the same answer.
+  `dspark_markov_sample_tp` takes. V4.1's and MiniMax-M3.1's blocks sample
+  by the same answer.
 - The work's ``survivors`` form hand-offs hold the max batch's rows only
   where a batch of up to its tokens takes that form (`survivors_max_num_tokens`:
   wide enough at the draft's Markov rank, `is_survivors_batch`, and one the
@@ -61,6 +62,7 @@ def m():
             target=load("atom.mono.device.target"),
             draft=load("atom.models.dspark_draft"),
             v41=load("atom.models.deepseek_v41.dspark"),
+            m3=load("atom.models.minimax_m3.dspark"),
             k3=load("atom.models.kimi_k3_dspark"),
             k3_gqa=load("atom.models.kimi_k3_dspark_gqa"),
             scheduler=load("atom.model_engine.scheduler"),
@@ -144,64 +146,149 @@ def test_kimi_k3_drafts_sample_the_whole_vocab(m, module, flavor):
     assert base(FakeDraftModel()) is None
 
 
-@pytest.mark.parametrize("sharded", [False, True], ids=["gathered", "sharded"])
-def test_v41_samples_its_shard_where_its_greedy_block_keeps_one(
-    m, monkeypatch, sharded
+def lm_head(weight, tp_size):
+    """A `ParallelLMHead` as the draft reads it: rank 1's slice (rank 0's at
+    TP1) of the ``(vocab_size, hidden_size)`` ``weight``; called, the gathered
+    logits (DeepSeek-V4.1's ``get_logits``)."""
+    shard_size = VOCAB_SIZE // tp_size
+    tp_rank = 1 if tp_size > 1 else 0
+    start = tp_rank * shard_size
+
+    class Head:
+        def __call__(self, hidden):
+            return hidden @ weight.T
+
+        get_logits = __call__
+
+    head = Head()
+    head.weight = weight[start : start + shard_size]
+    head.vocab_start_idx = start
+    head.tp_rank = tp_rank
+    head.tp_size = tp_size
+    return head
+
+
+def sampled_block_model(
+    m, monkeypatch, module, cls, tp_size, *, sharded, confidence=True
 ):
-    group = SimpleNamespace(rank_in_group=3, world_size=4)
-    monkeypatch.setattr(m.v41, "get_tp_group", lambda: group)
-    model = SimpleNamespace(
-        head=SimpleNamespace(vocab_start_idx=48),
-        _sharded_markov_sample=lambda: sharded,
-    )
-    shard = m.v41.DeepseekV41DSpark.lossless_sample_shard(model)
-    assert shard == (m.draft.VocabShard(48, 3, 4) if sharded else None)
-
-
-@pytest.mark.parametrize("tp_size", [1, 4], ids=["gathered", "sharded"])
-def test_v41_lossless_block_samples_by_the_same_answer(m, monkeypatch, tp_size):
-    """The block hands the sampled op the logits and the shard that
-    `lossless_sample_shard` answers, the answer its work was allocated for:
-    a shard's ``(batch_size, num_draft, vocab_size / tp_size)`` slice, else
-    the gathered ``(batch_size, num_draft, vocab_size)``."""
+    """``cls`` with a sampled block bound, on random head and Markov weights
+    but for the sampled op itself, whose drafts are fixed. ``sharded``: whether
+    its greedy block keeps the head sharded. Returns the model,
+    its hidden states, and what the op and the confidence head were handed."""
     batch_size, num_draft, hidden_size = 2, 3, 8
-    shard = (
-        None if tp_size == 1 else m.draft.VocabShard(VOCAB_SIZE // tp_size, 1, tp_size)
-    )
+    monkeypatch.setattr(module, "tgemm", SimpleNamespace(mm=lambda x, w: x @ w.T))
     seen = {}
 
-    def sample_block(base_logits, anchor_ids, sampling, shard_arg):
-        seen.update(shape=tuple(base_logits.shape), sampling=sampling, shard=shard_arg)
-        return torch.zeros(batch_size, num_draft, dtype=torch.int64)
+    def sample_block(base_logits, anchor_ids, sampling, shard):
+        seen.update(
+            logits=base_logits, anchors=anchor_ids, sampling=sampling, shard=shard
+        )
+        return torch.tensor([[1, 2, 3], [4, 5, 6]])
 
-    markov = SimpleNamespace(
-        sample_block=sample_block,
-        markov_w1=lambda ids: torch.zeros(*ids.shape, 4),
-    )
-    head = SimpleNamespace(
-        weight=torch.zeros(VOCAB_SIZE // tp_size, hidden_size),
-        get_logits=lambda x: torch.zeros(x.shape[0], VOCAB_SIZE),
-    )
-    monkeypatch.setattr(m.v41, "tgemm", SimpleNamespace(mm=lambda x, w: x @ w.T))
-    sampling = object()
-    model = SimpleNamespace(
+    def confidence_head(hidden, embeds):
+        seen.update(hidden=hidden, embeds=embeds)
+        return "confidence"
+
+    markov = m.draft.DSparkMarkovHead(VOCAB_SIZE, 4)
+    monkeypatch.setattr(markov, "sample_block", sample_block)
+    head = lm_head(torch.randn(VOCAB_SIZE, hidden_size), tp_size)
+    model = object.__new__(cls)
+    torch.nn.Module.__init__(model)
+    model.__dict__.update(
+        lm_head=head,
         head=head,
-        mtp=[
-            SimpleNamespace(
-                markov_head=markov, confidence_head=lambda hidden, embeds: None
-            )
-        ],
-        draft_sampling=sampling,
-        lossless_sample_shard=lambda: shard,
+        markov_head=markov,
+        confidence_head=confidence_head,
+        mtp=[SimpleNamespace(markov_head=markov, confidence_head=confidence_head)],
+        emit_confidence=confidence,
+        draft_sampling="bound",
+        _sharded_markov_sample=lambda: sharded,
     )
-    m.v41.DeepseekV41DSpark._head_and_sample_q(
-        model,
-        torch.zeros(batch_size * num_draft, hidden_size),
-        torch.zeros(batch_size, num_draft, hidden_size),
-        torch.zeros(batch_size, dtype=torch.int64),
+    return model, torch.randn(batch_size * num_draft, hidden_size), seen
+
+
+def check_sampled_block(m, model, hidden, seen, tp_size, sharded):
+    """The op got the logits of ``hidden`` over the shard it was named, and
+    the confidence head, where it ran, W1 of each position's predecessor."""
+    head = model.lm_head
+    batch_size, num_draft = 2, 3
+    assert seen["sampling"] == "bound" and seen["anchors"].tolist() == [7, 8]
+    if sharded:
+        assert seen["shard"] == m.draft.VocabShard(VOCAB_SIZE // tp_size, 1, tp_size)
+        logits = hidden @ head.weight.T
+    else:
+        assert seen["shard"] is None
+        logits = head(hidden)
+    assert torch.equal(seen["logits"], logits.view(batch_size, num_draft, -1))
+    if "embeds" in seen:
+        prev_ids = torch.tensor([[7, 1, 2], [8, 4, 5]])
+        assert torch.equal(seen["embeds"], model.markov_head.markov_w1.weight[prev_ids])
+
+
+@pytest.mark.parametrize(
+    "tp_size, sharded",
+    [(1, False), (4, True), (4, False)],
+    ids=["gathered", "sharded", "gathered-tp4"],
+)
+def test_v41_lossless_block_samples_its_heads_logits(m, monkeypatch, tp_size, sharded):
+    """DeepSeek-V4.1's sampled block gets the logits and the shard its greedy
+    block scores with; its confidence head reads the mHC hidden, not the
+    normed one the LM head reads."""
+    cls = m.v41.DeepseekV41DSpark
+    assert cls.supports_lossless_draft and cls.lossless_block_verify
+    model, normed, seen = sampled_block_model(
+        m, monkeypatch, m.v41, cls, tp_size, sharded=sharded
     )
-    assert seen["shard"] is shard and seen["sampling"] is sampling
-    assert seen["shape"] == (batch_size, num_draft, VOCAB_SIZE // tp_size)
+    hc_hidden = torch.randn(2, 3, 8)
+    ids, conf = model._head_and_sample_q(normed, hc_hidden, torch.tensor([7, 8]))
+    assert ids.tolist() == [[1, 2, 3], [4, 5, 6]] and conf == "confidence"
+    check_sampled_block(m, model, normed, seen, tp_size, sharded)
+    assert torch.equal(seen["hidden"], hc_hidden)
+
+
+@pytest.mark.parametrize(
+    "tp_size, confidence, sharded",
+    [(1, False, False), (4, False, True), (1, True, False), (4, True, False)],
+    ids=["gathered", "sharded", "confidence", "confidence-tp4"],
+)
+def test_m3_lossless_block_samples_its_heads_logits(
+    m, monkeypatch, tp_size, confidence, sharded
+):
+    """MiniMax-M3.1's sampled block gets the logits and the shard its greedy
+    block scores with, and its confidence head the hidden the LM head reads,
+    a row a position. With the confidence head on, its greedy block gathers the
+    logits under TP, and so does its sampled block."""
+    cls = m.m3.MiniMaxM3DSpark
+    assert cls.supports_lossless_draft and cls.lossless_block_verify
+    model, hidden, seen = sampled_block_model(
+        m,
+        monkeypatch,
+        m.m3,
+        cls,
+        tp_size,
+        confidence=confidence,
+        sharded=sharded,
+    )
+    ids, conf = model.head_and_sample(hidden, torch.tensor([7, 8]), 3)
+    assert ids.tolist() == [[1, 2, 3], [4, 5, 6]]
+    check_sampled_block(m, model, hidden, seen, tp_size, sharded)
+    assert conf == ("confidence" if confidence else None)
+    assert ("hidden" in seen) == confidence
+    if confidence:
+        assert torch.equal(seen["hidden"], hidden.view(2, 3, 8))
+
+
+@pytest.mark.parametrize("bound, greedy", [(False, False), (True, True)])
+def test_m3_keeps_its_greedy_block_unless_it_samples(m, bound, greedy):
+    """Unarmed, and in the armed drafter's greedy pass, the greedy sharded
+    block drafts as before."""
+    model = SimpleNamespace(
+        draft_sampling="bound" if bound else None,
+        _sharded_markov_sample=lambda: True,
+        _head_and_sample_sharded=lambda *a: "greedy",
+    )
+    head_and_sample = m.m3.MiniMaxM3DSpark.head_and_sample
+    assert head_and_sample(model, None, None, 7, greedy=greedy) == "greedy"
 
 
 @pytest.mark.parametrize("shard", [None, (2, TP_SIZE)], ids=["whole", "shard"])

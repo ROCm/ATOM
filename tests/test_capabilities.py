@@ -92,6 +92,9 @@ class _Runner(CapabilityProviderMixin):
     def _rdma_receive_refusal(self):
         return None
 
+    def _checkpoint_format_refusal(self):
+        return None
+
 
 def _worker(rank, methods=(), features=(), version=None):
     return WorkerCapabilities(
@@ -192,6 +195,25 @@ def test_rdma_is_claimed_where_the_receiver_takes_a_stream():
     report = runner.get_worker_capabilities()
     assert "rdma_weight_receive" not in report["features"]
     assert report["unavailable"]["rdma_weight_receive"] == "pipeline_parallel_size=2"
+
+
+def test_checkpoint_format_sync_is_claimed_where_the_runner_takes_one():
+    """The runner decides, and says why where it does not take one. A weight
+    release still asks for a full-precision reload: a checkpoint-format sync
+    alone does not let a sleep discard weights."""
+    runner = _Runner()
+    runner._reload_refusal = lambda: "unreloadable weights"
+    report = runner.get_worker_capabilities()
+    assert "checkpoint_format_weight_update" in report["features"]
+    assert report["unavailable"]["weight_release"] == "unreloadable weights"
+
+    runner._checkpoint_format_refusal = lambda: "pipeline_parallel_size=2"
+    report = runner.get_worker_capabilities()
+    assert "checkpoint_format_weight_update" not in report["features"]
+    assert (
+        report["unavailable"]["checkpoint_format_weight_update"]
+        == "pipeline_parallel_size=2"
+    )
 
 
 def test_a_worker_advertises_only_the_memory_sleep_can_free():

@@ -67,8 +67,6 @@ from atom.models.deepseek_v41.mono.kernels.attn_pre import (
     attn_pre_args,
     attn_pre_context,
     attn_pre_smem,
-    lds_struct,
-    lds_union,
     run_attn_pre,
     shard_seam,
 )
@@ -106,6 +104,8 @@ from atom.mono.device.ops import (
     CM_DEV,
     kernel_symbol,
     launcher,
+    lds_struct,
+    lds_union,
     own_kernarg_s32,
     own_kernarg_s64,
     rsrc,

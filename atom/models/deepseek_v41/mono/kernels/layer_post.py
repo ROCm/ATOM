@@ -53,7 +53,6 @@ from atom.models.deepseek_v41.mono.kernels.attn_post import (
     attn_post_args,
     attn_post_context,
     attn_post_smem,
-    lds_union,
     run_attn_post,
     run_gates,
 )
@@ -95,6 +94,7 @@ from atom.mono.device.ops import (
     bf16_words,
     kernel_symbol,
     launcher,
+    lds_union,
     rsrc,
     traced,
     words4,
