@@ -332,7 +332,9 @@ computed in 64-token steps saves `[0,64)` and `[64,128)` during prefill, then
 
 `_reconcile_stalled_deferred_saves` abandons a save whose report never arrives,
 then re-asks `should_defer_free`: if the send still claims the source, the
-blocks stay put and `finished_sending` remains their only releaser. The abandon
+blocks stay put and `finished_sending` remains their releaser (except the
+leading blocks no decode reads, which a producer's `unread_prefix` report may
+return first, once only the send holds them). The abandon
 happens once (`seq._save_abandoned`); the release attempt repeats every
 interval, so a late report still collects the blocks.
 
