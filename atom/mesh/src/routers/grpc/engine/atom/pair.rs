@@ -125,7 +125,8 @@ impl AtomPairs {
             }
             return Ok(None);
         };
-        if pick.url() == decode.url() {
+        // The same worker object: a replacement registered at D's URL is another worker.
+        if std::ptr::addr_eq(Arc::as_ptr(pick), Arc::as_ptr(decode)) {
             return Ok(None);
         }
         decode_load.retarget(pick.clone());
