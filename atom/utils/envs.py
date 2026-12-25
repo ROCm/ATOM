@@ -1165,6 +1165,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_ENABLE_GDN_DECODE_LOSSY_FAST": lambda: (
         os.getenv("ATOM_ENABLE_GDN_DECODE_LOSSY_FAST", "0").lower() == "1"
     ),
+    # Native GDN layer, pure speculative-decode step under ReplaySSM: compute
+    # the gates in the conv launch (`causal_conv1d_update(gating=...)`) rather
+    # than in a separate `fused_gdn_gating` launch. Same values; 0 restores
+    # the separate launch.
+    "ATOM_GDN_FUSED_GATE": lambda: _flag_env("ATOM_GDN_FUSED_GATE", "1"),
     # --- ReplaySSM (linear-attention state) ---
     # Cache the SSM *inputs* (k, u, g) instead of one full recurrent state per
     # speculative token.  The state pool stops scaling with the MTP window --
@@ -1185,10 +1190,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # "auto" | "serial" | "ut" | "mm".  Resolved once per record pool
     # (`resolve_replayssm_route`): in native ATOM, "auto" takes the gfx950
-    # matrix-product verify ("mm") on its measured shape (Qwen3.8 TP1: GDN,
-    # 48 v-heads per rank, K = V = 128, 4-token window, fp32 checkpoint, BF16
-    # records, 16-record ring); the SGLang plugin takes "mm" only when set to
-    # "mm".  Elsewhere "auto" picks per step, the UT transform at windows >= 12
+    # matrix-product verify ("mm") on its measured shape (GDN, 48 v-heads per
+    # rank, K = V = 128, 4-token window, fp32 or BF16 checkpoint, BF16 records,
+    # 16-record ring): MTP 3 at TP1 on Qwen3.8-Flash-Next (fp32 state, or BF16
+    # by --hf-overrides) and on the Qwen3.5 / 3.6 / 3.8-27B models (BF16 state);
+    # the SGLang plugin takes "mm" only when set to "mm".  Elsewhere "auto" picks per step, the UT transform at windows >= 12
     # tokens (where it beats the serial kernel on gfx950) and serial below.
     "ATOM_REPLAYSSM_ROUTE": lambda: os.getenv("ATOM_REPLAYSSM_ROUTE", "auto").lower(),
     # Set to 1 to run the SGLang plugin's GDN verify under ReplaySSM (MTP
@@ -1939,6 +1945,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # where Qwen Mono serves the deployment (`atom/models/qwen38/mono/ple.py`),
     # which ignores it.
     "ATOM_ENGRAM_UVA": lambda: os.getenv("ATOM_ENGRAM_UVA", "1") == "1",
+    # Opt in to ROCr IPC for the node's shared DP Engram tables.
+    "ATOM_ENGRAM_DP_IPC": lambda: _flag_env("ATOM_ENGRAM_DP_IPC"),
     # Where the compressed-vocab table is cached between runs. The table is
     # reproducible from the tokenizer, so this only trades startup time for
     # disk; point it at shared storage to let several servers build it once.

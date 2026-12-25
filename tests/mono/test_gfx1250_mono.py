@@ -454,7 +454,7 @@ def test_unusable_hip_runtime_refused(monkeypatch, library, match):
         return library
 
     monkeypatch.setattr(
-        "atom.model_ops.engram.host_memory._mapped_libraries", lambda prefix: ["hip"]
+        "atom.utils.hip_runtime.mapped_libraries", lambda prefix: ["hip"]
     )
     monkeypatch.setattr(prebuilt_co.ctypes, "CDLL", load)
     with pytest.raises(MonoUnsupported, match=match):

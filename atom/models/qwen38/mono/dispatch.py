@@ -63,7 +63,7 @@ def install_mono_decode(
     why = config_refusal(atom_config)
     if why is not None:
         if refused_by_switch_only(atom_config):
-            # (an fp32 GDN state, BF16 draft caches or a record capacity Mono builds)
+            # (BF16 draft caches or a record capacity Mono builds)
             logger.warning(
                 "Qwen mono off: %s; the deployment is otherwise one Mono serves", why
             )
@@ -77,7 +77,9 @@ def install_mono_decode(
 
     # (``--model`` may be a hub id: mono reads the checkpoint's files, so resolve its directory once)
     checkpoint = local_model_dir(atom_config.model)
-    geo = load_geometry(checkpoint)
+    # the state dtype ATOM's pool stores (the checkpoint's, or an --hf-overrides one;
+    # `config_refusal` has checked it)
+    geo = load_geometry(checkpoint, atom_config.hf_config.mamba_ssm_dtype)
     # the GDN verify ATOM picked (ReplaySSM by default under MTP, classic with ATOM_ENABLE_REPLAYSSM=0)
     replay = (
         int(metadata_builder.replayssm_cache_len)
