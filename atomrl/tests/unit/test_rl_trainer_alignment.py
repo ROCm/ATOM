@@ -4,12 +4,10 @@
 
 from __future__ import annotations
 
-import ast
 import inspect
 import logging
 import math
 import sys
-import textwrap
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -3319,13 +3317,10 @@ def test_default_shards_keep_prompt_groups(rows, group_size, split):
 
 
 def test_megatron_native_only_options_are_listed_once() -> None:
-    """Both MegatronConfig classes declare each megatron_native-only option
-    alike, the trainer gates each one, and the actor worker passes each on
-    with the dataclass default."""
+    """Check trainer gates and actor defaults for each native-only option."""
     from dataclasses import fields
 
     from atomrl.core.config import MEGATRON_NATIVE_ONLY_OPTIONS, MegatronConfig
-    from atomrl.engine.training.config import MegatronConfig as EngineMegatronConfig
     from atomrl.trainer.option_paths import OPTIONS
     from atomrl.workers import actor_worker
 
@@ -3337,7 +3332,6 @@ def test_megatron_native_only_options_are_listed_once() -> None:
         }
 
     assert set(declared(MegatronConfig)) == set(MEGATRON_NATIVE_ONLY_OPTIONS)
-    assert declared(EngineMegatronConfig) == declared(MegatronConfig)
     for name in MEGATRON_NATIVE_ONLY_OPTIONS:
         assert f"policy.training.megatron_cfg.{name}" in OPTIONS
     assert actor_worker._NATIVE_ONLY_DEFAULTS == {

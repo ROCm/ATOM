@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""Compatibility imports for the canonical AtomRL configuration schema."""
+"""Frozen legacy aliases. Add new config types only to atomrl.core.config."""
 
 from atomrl.core.config import (
     AlgorithmConfig,
