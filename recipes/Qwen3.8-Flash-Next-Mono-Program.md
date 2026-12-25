@@ -26,9 +26,9 @@ state is written.
 | Draft head | 1 row: W4 global-certificate screen; 2 / 4 rows: batched W4 screen; 3 rows and others: Native argmax (all return the BF16 head's argmax) |
 | More than 4 requests, prefill, mixed steps | Native target; fallback draft (fused QSA attention; Native BF16 MLP, or ATOM's FP8 MoE on the block-FP8 checkpoint) |
 
-On the Quark checkpoint Mono reads ATOM's own MXFP4 expert tensors in place (`weights.native_experts`). It keeps
-its own padded, interleaved A8W4 copy of every target layer's experts (~1.6 GB a layer) only with
-`ATOM_QWEN38_MONO_NATIVE_EXPERTS=0`, or when layer 0's tensors are not in that layout (the startup log says why);
+On the Quark checkpoint Mono reads ATOM's own MXFP4 expert tensors in place (`weights.native_experts`, aiter's
+`GateMode.SEPARATED`). It keeps its own padded A8W4 copy (`GateMode.INTERLEAVE`) of every target layer's experts
+(~1.6 GB a layer) only when layer 0's tensors are not in that layout (the startup log says why);
 when a later layer's are not, Mono is turned off for the deployment (`MonoUnsupported`; it serves Native). On
 the block-FP8 checkpoint it reads ATOM's own shuffled block-FP8 expert tensors in place (aiter's `(16, 16)` shuffle
 is the MXFP8 unit layout the programs read), extended by one slot for the BF16 shared expert quantized to 128 x 128

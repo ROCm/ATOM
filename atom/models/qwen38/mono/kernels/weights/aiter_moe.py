@@ -1,21 +1,23 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""aiter's A8W4 MoE expert layout (gfx950): Mono's own padded, gate / up interleaved copy of the experts, and
-ATOM's own MXFP4 experts as Mono reads them in place (``expert_address``).
+"""aiter's A8W4 MoE expert layout (gfx950) in its two gate / up layouts (aiter's ``GateMode``): Mono's own padded copy
+of the experts (``GateMode.INTERLEAVE``) and ATOM's own MXFP4 experts as Mono reads them in place
+(``GateMode.SEPARATED``); ``expert_address`` addresses both.
 
-The padded, interleaved layout is the one ATOM's ``Mxfp4MoEMethod`` (``atom/model_ops/moe.py``) holds only with
+``GateMode.INTERLEAVE`` is the layout ATOM's ``Mxfp4MoEMethod`` (``atom/model_ops/moe.py``) holds only with
 ``is_guinterleave`` (MXFP8 activations, ``ATOM_MOE_GU_ITLV`` or gfx1250); on gfx950 with neither, ATOM keeps the
-intermediate unpadded and gate / up as two halves (``gate_then_up_row_group``). The interleaved layout creates, per layer,
-zero-filled tensors with the intermediate ``I`` padded to ``P`` (a multiple of 256) and every expert ``e`` (a fused
-shared expert is the last slot):
+intermediate unpadded and gate / up as two halves (``GateMode.SEPARATED``: ``separated_row_group``). Mono's own copy
+creates, per layer, zero-filled tensors with the intermediate ``I`` padded to ``P`` (a multiple of 256) and every
+expert ``e`` (a fused shared expert is the last slot):
 
 - ``w13`` [E, 2 P, H / 2]: gate rows at ``0 .. I``, up rows at ``P .. P + I``;
 - ``w13_scale`` [E, 2 P, H / 32] (E8M0, zeros in the padding);
 - ``w2`` [E, H, P / 2]: K (the intermediate) padded with zero codes;
 - ``w2_scale`` [E, H, P / 32];
 
-then shuffles them in place with aiter's ``moe_shuffle_weight`` / ``moe_shuffle_scale``
-(gfx950, ``is_guinterleave=True``). After that, for an expert's [N, K] weight (``N = 2 P``
+then lays them out as aiter's ``moe_shuffle_weight`` / ``moe_shuffle_scale`` do (gfx950, ``is_guinterleave=True``):
+gate / up interleaved per 16-row block, then the (16, 16) shuffle of ``atom.mono.weights.packing``'s
+``pack_a16w4_weight`` / ``pack_a16w4_scale``. After that, for an expert's [N, K] weight (``N = 2 P``
 for ``w13``, ``H`` for ``w2``) in **16-row blocks** ``b`` and **128-K steps** ``s``
 (``S = K / 128`` steps; ``w13``'s blocks interleave gate and up: block ``2 j`` is gate rows
 ``16 j ..``, block ``2 j + 1`` up rows ``16 j ..``):
@@ -27,6 +29,9 @@ for ``w13``, ``H`` for ``w2``) in **16-row blocks** ``b`` and **128-K steps** ``
   dword ``((b // 2) * S / 2 + s // 2) * 64 + l``: a dword per lane holds two blocks x two
   steps. The tensor is 2D ``[E * N, K / 32]`` uint8 (row-major in memory, as above).
 
+That is aiter's ``shuffle_scale`` byte of (row, K group), ``atom.mono.device.mx.scale_index``; ``expert_address``
+computes it per (row group, K step) for lane 0, as ``LineMoE`` issues it.
+
 Expert ``e``'s weights start at byte ``e * N * K / 2`` and its scales at ``e * N * K / 32``.
 This module builds that layout from row-major MXFP4 (``atom_experts``) and checks it (the
 ``aiter.a8w4.moe`` / ``aiter.e8m0.moe`` layouts of ``weights.source``).
@@ -35,6 +40,8 @@ This module builds that layout from row-major MXFP4 (``atom_experts``) and check
 import torch
 
 from atom.models.qwen38.mono.kernels.weights.layer import MXLinear
+from atom.mono.plan.shard import padded
+from atom.mono.weights.packing import pack_a16w4_scale, pack_a16w4_weight
 
 PAD_ALIGN = 256  # Atom pads the intermediate (and hidden) to a multiple of 256
 FP4X2 = getattr(torch, "float4_e2m1fn_x2", torch.uint8)
@@ -45,11 +52,21 @@ SCALE_K_ALIGN = (
 )
 
 
+def _separated(gate_mode) -> bool:
+    """Whether ``gate_mode`` (aiter's ``GateMode``; None: the down projection, no gate / up) is ``SEPARATED``: gate
+    rows, then up rows."""
+    if gate_mode is None:
+        return False
+    from aiter.ops.flydsl.moe_common import GateMode
+
+    return GateMode(gate_mode) == GateMode.SEPARATED
+
+
 def scale_k_stored(k_stored: int) -> int:
     """The scale codes' stored K of a slot whose weights store K ``k_stored``: rounded up to ``SCALE_K_ALIGN``
-    (aiter's ``shuffle_scale``; not ``padded``, ATOM's intermediate padding). The one rule for the codes' slot
+    (aiter's ``shuffle_scale``; not ``PAD_ALIGN``, ATOM's intermediate padding). The one rule for the codes' slot
     stride (``scale_slot_bytes``) and their K-step pairs (``expert_address``)."""
-    return -(-k_stored // SCALE_K_ALIGN) * SCALE_K_ALIGN
+    return padded(k_stored, SCALE_K_ALIGN)
 
 
 def scale_slot_bytes(n_stored: int, k_stored: int) -> int:
@@ -57,14 +74,15 @@ def scale_slot_bytes(n_stored: int, k_stored: int) -> int:
     return n_stored * scale_k_stored(k_stored) // 32
 
 
-def gate_then_up_row_group(rg, rows_per_half: int):
-    """The stored row group of logical row group ``rg`` (gate / up interleaved: ``2 j + half``) in gate-then-up
-    halves of ``rows_per_half`` rows each: ``half x rows_per_half / 16 + j``. Ints, tensors or traced values.
+def separated_row_group(rg, rows_per_half: int):
+    """The stored row group of logical row group ``rg`` (gate / up interleaved: ``2 j + half``) in
+    ``GateMode.SEPARATED`` halves of ``rows_per_half`` rows each: ``half x rows_per_half / 16 + j``. Ints, tensors or
+    traced values.
     """
     return (rg % 2) * (rows_per_half // 16) + rg // 2
 
 
-def expert_address(rg, st, n_stored: int, k_stored: int, is_gate_then_up: bool):
+def expert_address(rg, st, n_stored: int, k_stored: int, gate_mode):
     """Where one expert slot holds the weight unit and the scale code of its row group ``rg`` (gate_up: gate / up
     interleaved, ``2 j + half``) and K step ``st``, in aiter's A8W4 layout: -> (``unit``, ``dword``, ``byte``).
 
@@ -73,61 +91,65 @@ def expert_address(rg, st, n_stored: int, k_stored: int, is_gate_then_up: bool):
       ``scale_k_stored(k_stored) / 256`` K-step pairs per row-group pair;
     - ``byte``: the code's byte in that dword.
 
-    ``is_gate_then_up``: gate_up stored as two halves of ``n_stored / 2`` rows (ATOM's own tensors), row group ``rg``
-    at ``gate_then_up_row_group``; then the dword's other row group is a row group of the same half, not the paired
-    gate / up one (``shares_scale_dword``). ``n_stored`` / ``k_stored``: the slot's stored rows and K. Ints, tensors
-    or traced values (``LineMoE``'s issue helpers, ``moe._w_issue`` / ``_s_issue`` / ``_code``, call it).
+    ``gate_mode`` (aiter's ``GateMode``, or None for the down projection): ``SEPARATED``, gate_up stored as two halves
+    of ``n_stored / 2`` rows (ATOM's own tensors), row group ``rg`` at ``separated_row_group``; then the dword's other
+    row group is a row group of the same half, not the paired gate / up one (``shares_scale_dword``).
+    ``n_stored`` / ``k_stored``: the slot's stored rows and K. Ints, tensors or traced values (``LineMoE``'s issue
+    helpers, ``moe._w_issue`` / ``_s_issue`` / ``_code``, call it).
     """
-    prg = gate_then_up_row_group(rg, n_stored // 2) if is_gate_then_up else rg
+    prg = separated_row_group(rg, n_stored // 2) if _separated(gate_mode) else rg
     unit = prg * (k_stored // 128) + st
     dword = ((prg // 2) * (scale_k_stored(k_stored) // 256) + st // 2) * 64
     byte = 2 * (st % 2) + prg % 2
     return unit, dword, byte
 
 
-def shares_scale_dword(is_gate_then_up: bool) -> bool:
-    """Whether row groups ``2 j`` and ``2 j + 1`` (a gate / up pair) read one scale dword (``expert_address``): in the
-    interleaved layout; not in gate-then-up halves, where they lie ``n_stored / 32`` row groups apart.
+def shares_scale_dword(gate_mode) -> bool:
+    """Whether row groups ``2 j`` and ``2 j + 1`` (a gate / up pair) read one scale dword (``expert_address``): in
+    ``GateMode.INTERLEAVE`` (and the down projection, ``None``); not in ``GateMode.SEPARATED`` halves, where they lie
+    ``n_stored / 32`` row groups apart.
     """
-    return not is_gate_then_up
-
-
-def padded(n: int) -> int:
-    return -(-n // PAD_ALIGN) * PAD_ALIGN
+    return not _separated(gate_mode)
 
 
 # ------------------------------------------------------------------ shuffles (aiter's, gfx950)
 
 
+def _interleaved_rows(x: torch.Tensor) -> torch.Tensor:
+    """[E, N, C] with gate rows ``0 .. N / 2`` and up rows ``N / 2 .. N`` -> its 16-row blocks gate / up interleaved
+    (``2 j``: gate rows ``16 j ..``; ``2 j + 1``: up rows ``16 j ..``), aiter's gfx950 ``is_guinterleave`` row order.
+    """
+    e, n, c = x.shape
+    return x.reshape(e, 2, n // 32, 16, c).transpose(1, 2).reshape(e, n, c)
+
+
 def shuffle_weight(w: torch.Tensor, gate_up: bool) -> torch.Tensor:
-    """aiter ``shuffle_weight(layout=(16, 16), is_guinterleave=True)`` of [E, N, K / 2] bytes."""
+    """aiter ``shuffle_weight(layout=(16, 16), is_guinterleave=True)`` of [E, N, K / 2] bytes: with ``gate_up``
+    (``GateMode.INTERLEAVE``) the 16-row blocks interleaved, then ``packing.pack_a16w4_weight``'s (16, 16) shuffle.
+    Without ``gate_up`` it is the ``GateMode.SEPARATED`` (plain ``shuffle_weight``) layout too.
+    """
     e, n, kb = w.shape
     w = w.view(torch.uint8)
     if gate_up:
-        x = w.reshape(e, 2, n // 32, 16, kb // 64, 4, 16).permute(0, 2, 1, 4, 5, 3, 6)
-    else:
-        x = w.reshape(e, n // 16, 16, kb // 64, 4, 16).permute(0, 1, 3, 4, 2, 5)
-    return x.contiguous().reshape(e, n, kb)
+        w = _interleaved_rows(w)
+    return pack_a16w4_weight(w).reshape(e, n, kb)
 
 
 def shuffle_scale(s: torch.Tensor, experts: int, gate_up: bool) -> torch.Tensor:
-    """aiter ``shuffle_scale(is_guinterleave=True)`` of [E * N, K / 32] codes (K / 32 % 8 == 0)."""
+    """aiter ``shuffle_scale(is_guinterleave=True)`` of [E * N, K / 32] codes (K / 32 % 8 == 0): with ``gate_up``
+    (``GateMode.INTERLEAVE``) the 16-row blocks interleaved, then ``packing.pack_a16w4_scale``'s shuffle. Without
+    ``gate_up`` it is the ``GateMode.SEPARATED`` (plain ``shuffle_scale``) layout too.
+    """
     rows, kg = s.shape
-    n = rows // experts
     s = s.view(torch.uint8)
     if kg % 8:
         raise ValueError(
             f"shuffle_scale: K / 32 = {kg} must be a multiple of 8 (pad K to 256)"
         )
     if gate_up:
-        x = s.reshape(experts, 2, n // 32, 16, kg // 8, 2, 4).permute(
-            0, 2, 4, 6, 3, 5, 1
-        )
-    else:
-        x = s.reshape(experts, n // 32, 2, 16, kg // 8, 2, 4).permute(
-            0, 1, 4, 6, 3, 5, 2
-        )
-    return x.contiguous().reshape(rows, kg)
+        s = _interleaved_rows(s.reshape(experts, rows // experts, kg))
+    # (``pack_a16w4_scale`` pads the rows to 256: the layout is row-tile major, so the first ``rows`` are these)
+    return pack_a16w4_scale(s.reshape(rows, kg))[: rows * kg].reshape(rows, kg)
 
 
 # ------------------------------------------------------------------ Atom's tensors from row-major MXFP4
@@ -157,7 +179,7 @@ def atom_experts(
             (torch.cat((p, s.packed[None])), torch.cat((c, s.codes[None])))
             for (p, c), s in zip(mats, shared, strict=True)
         ]
-    slots, p_, dev = mats[0][0].shape[0], padded(inter), gate.packed.device
+    slots, p_, dev = mats[0][0].shape[0], padded(inter, PAD_ALIGN), gate.packed.device
     w13 = torch.zeros(slots, 2 * p_, hidden // 2, dtype=torch.uint8, device=dev)
     s13 = torch.zeros(slots, 2 * p_, hidden // 32, dtype=torch.uint8, device=dev)
     for half, (p, c) in enumerate(mats[:2]):
