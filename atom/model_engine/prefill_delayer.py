@@ -464,7 +464,9 @@ class _AdaptiveMean:
 
 class PrefillDecision(NamedTuple):
     """One lockstep decision, alike on every rank: whether prefill may be
-    admitted this tick, and how many ranks of the group have prefill to admit."""
+    admitted this tick, and how many ranks of the group have prefill to admit.
+    With ATOM_DP_ROBUST the count is 0 on the decision after a group prefill
+    tick that ran no prefill, so decode-only ranks do not yield on it."""
 
     allow: bool
     prefillable_ranks: int
@@ -794,7 +796,8 @@ class PrefillDelayer:
             f"max_queue_ms={max_queue_ms} "
             f"prefill_decode_interval={prefill_decode_interval} "
             f"cost_gate={self._cost_gate} "
-            f"admit_policy={admit_policy!r}"
+            f"admit_policy={admit_policy!r} "
+            f"dp_robust={self._dp_robust}"
         )
 
     @staticmethod
@@ -886,7 +889,8 @@ class PrefillDelayer:
         queued_prefill_tokens: int | None = None,
     ) -> PrefillDecision:
         """Whether this rank may admit new prefills this tick (FIRE), and how
-        many ranks have prefill to admit.
+        many ranks have prefill to admit (0 after an empty group prefill tick
+        with ATOM_DP_ROBUST, see `PrefillDecision`).
 
         MUST be called every tick on every DP rank (it runs a cross-DP
         all_reduce) so ranks stay in lockstep.

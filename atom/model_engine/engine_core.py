@@ -1336,12 +1336,6 @@ class DPEngineCoreProc(EngineCore):
         self._shutting_down = False
 
         self._init_prefill_delayer(config, self.dp_group)
-        if envs.ATOM_DP_ROBUST:
-            logger.info(
-                "%s: ATOM_DP_ROBUST on: a group prefill tick that ran no prefill "
-                "is not repeated",
-                self.label,
-            )
         # `share_cache` routing reads each rank's own prefill backlog.
         self._report_backlog = config.dp_load_balance == "share_cache"
         self._idle_when_blocked = self._resolve_idle_when_blocked(config)
