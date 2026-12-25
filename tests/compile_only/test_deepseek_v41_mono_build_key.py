@@ -246,6 +246,16 @@ def test_a_race_head_build_is_refused_where_it_cannot_race():
         key.refusal() == "race: a task one race tile (race_sample's BLOCK_V = VT ids)"
     )
     assert dh.DraftHeadBuild(**two_blocks).refusal() is None
+    # ``race_rows`` publishes row r from CTA r: more rows than tasks (possible
+    # without ``from_state``, which refuses it itself) is refused
+    many_rows = dh.DraftHeadBuild(
+        requests=4, positions=5, vocab=1024, hidden=256, rank_r=32, tp=2
+    )
+    assert many_rows.rows > many_rows.tasks and many_rows.refusal() is None
+    assert (
+        dataclasses.replace(many_rows, race=True).refusal()
+        == "race: a row's record a CTA (``race_rows``)"
+    )
     key = dh.DraftHeadBuild(race=True, **dp_attention)
     assert key.peer.dp_attention
     assert key.refusal() == "race: its records' rest past every tagged region, not DP's"

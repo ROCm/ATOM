@@ -266,6 +266,8 @@ class DraftHeadBuild:
             return "gathered columns: the tail's, the model's width, CG's ranks"
         if self.layer_pushes and not self.gather_cols:
             return "the last stage's pushes are gathered columns"
+        if self.race and self.rows > self.tasks:
+            return "race: a row's record a CTA (``race_rows``)"
         if self.race and self.blocks > 1:
             return "race: a task one race tile (race_sample's BLOCK_V = VT ids)"
         if self.race and self.peer.dp_attention:
