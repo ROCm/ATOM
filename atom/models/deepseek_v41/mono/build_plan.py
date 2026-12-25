@@ -19,6 +19,7 @@ from dataclasses import dataclass, replace
 
 from atom.model_ops.attentions.pool_layout.v41_pool_geometry import V41PoolGeometry
 from atom.model_ops.deepseek_v41.index_plane import FP4_MFMA
+from atom.model_ops.spec_sampling.verify import race_plan
 from atom.model_ops.spec_sampling.verify.ratio_verify import RatioVerifySpec
 from atom.models.deepseek_v41.config import AttentionMode, build_attention_topology
 from atom.models.deepseek_v41.mono import attention_plan as aplan
@@ -64,6 +65,7 @@ from atom.mono.lm_head.serves import SERVED_TPS
 from atom.mono.plan.layout import NUMA_PAGE
 from atom.mono.plan.shard import own_count
 from atom.mono.runtime.debug import DIAG_BYTES
+from atom.sampling_params import SAMPLER_EPS
 
 # token parallel from this many rows (and a multiple of the TP size), by TP
 # size: the sublayers' all-reduces become reduce-scatters, the per-token stages
@@ -189,9 +191,10 @@ class Deploy:
     parallel step's row gather has the custom all-gather, the check, timeline
     and debug builds, (the draft) whether its embedding is the peer gather,
     the speculative config's drafted tokens a request (0: no drafter; a
-    verify request is one row more), the pool's PAGE in tokens
-    (``kv_cache_block_size``: ``Config`` sets V4.1's to 128), and the bound
-    draft's ratio verification policy (``ratio_spec``)."""
+    verify request is one row more), whether the DSpark confidence scheduler
+    runs (``confidence_schedule``: the race draft never arms under it), the
+    pool's PAGE in tokens (``kv_cache_block_size``: ``Config`` sets V4.1's to
+    128), and the bound draft's ratio verification policy (``ratio_spec``)."""
 
     tp: int
     dp: int = 1
@@ -208,6 +211,7 @@ class Deploy:
     debug: bool = False
     embed_peer: bool = False
     num_speculative_tokens: int = 0
+    confidence_schedule: bool = False
     block_size: int = 128
     ratio_spec: RatioVerifySpec | None = None
 
@@ -275,6 +279,10 @@ class StepPlan:
     engram_eps: float | None = None
     draft_ctx_eps: tuple[float, float] | None = None
     draft_head_keys: tuple[dh.DraftHeadBuild, ...] = ()
+    # the draft head's lossless race build (``DraftHeadBuild.race``) at each
+    # request count of ``draft_head_keys`` the race draft takes
+    # (``race_sample.race_max_rows``), where the race is armed
+    draft_race_keys: tuple[dh.DraftHeadBuild, ...] = ()
 
     def tag_space_refusal(self) -> str | None:
         """Why this plan's steps do not fit the mailboxes' static tags
@@ -302,8 +310,11 @@ class StepPlan:
 
     def peer_key(self, s: int) -> PeerKey:
         """An s-row step's peer layout (``peer_layout``), every launch's: the
-        runner's buffer and what the step zeroes of it."""
-        return PeerKey.of(s, self.tp, self.ep, self.moe_tp)
+        runner's buffer and what the step zeroes of it; the race records'
+        rest (``PeerKey.race_head``) only where the plan holds race builds."""
+        return PeerKey.of(
+            s, self.tp, self.ep, self.moe_tp, race_head=bool(self.draft_race_keys)
+        )
 
     def tok_par(self, s: int) -> bool:
         """Whether an s-row step runs token parallel (``tok_par_from``); never
@@ -510,6 +521,7 @@ class StepPlan:
             self.engram_gate_key(s),
             self.draft_ctx_key(s),
             self.draft_head_key(s),
+            self.draft_race_key(s),
         ]
         return tuple(key for key in dict.fromkeys(keys) if key is not None)
 
@@ -592,6 +604,16 @@ class StepPlan:
         requests = s // self.block_rows
         return next(
             (key for key in self.draft_head_keys if key.requests == requests), None
+        )
+
+    def draft_race_key(self, s: int) -> dh.DraftHeadBuild | None:
+        """The draft head's race build at s rows (``draft_race_keys``), None
+        where it does not serve the step."""
+        if not self.block_rows or s % self.block_rows:
+            return None
+        requests = s // self.block_rows
+        return next(
+            (key for key in self.draft_race_keys if key.requests == requests), None
         )
 
     def numa(self, s: int) -> str:
@@ -1105,7 +1127,69 @@ def _draft(shapes, width, experts, topk, deploy: Deploy, config) -> StepPlan:
     (``_draft_head_keys``)."""
     pool = deploy_pool(config, deploy)
     plan = _draft_stages(shapes, width, experts, topk, deploy, pool)
-    return replace(plan, draft_head_keys=_draft_head_keys(plan, config))
+    heads = _draft_head_keys(plan, config)
+    return replace(
+        plan, draft_head_keys=heads, draft_race_keys=_draft_race_keys(heads, deploy)
+    )
+
+
+# The GPU the mono draft head's race builds are planned for (its kernels'
+# target, the race's default one: ``targets.DEFAULT_RACE_ARCHS``); the GPU
+# the draft runs on is the arming's (``DSparkLossless._arm_race``), and a
+# race build serves only a block the armed race drafts (``race_head``).
+RACE_HEAD_ARCH = "gfx950"
+
+
+def _draft_race_keys(heads: tuple, deploy: Deploy) -> tuple:
+    """The race builds of the head builds ``heads`` (``race_head_keys``)
+    where the lossless race draft can arm on ``deploy``:
+    ``ATOM_SPEC_LOSSLESS_SAMPLING`` on, the race switch on for
+    ``RACE_HEAD_ARCH`` (``race_sample.race_disabled_reason``),
+    ``ATOM_SPEC_LOSSLESS_RACE_HEAD`` on, and the deployment terms the arming
+    reads (``race_plan.race_unsupported_reason``: no confidence scheduler, at
+    most ``race_plan.SLOTS - 1`` drafts a request)."""
+    from atom.utils import envs
+
+    if not (envs.ATOM_SPEC_LOSSLESS_SAMPLING and envs.ATOM_SPEC_LOSSLESS_RACE_HEAD):
+        return ()
+    # imported here: the race draft's module imports Triton
+    from atom.model_ops.spec_sampling.draft import race_sample
+
+    if race_sample.race_disabled_reason(RACE_HEAD_ARCH) is not None:
+        return ()
+    steps = deploy.num_speculative_tokens
+    return race_head_keys(heads, deploy.confidence_schedule, steps)
+
+
+def race_head_keys(heads: tuple, confidence_schedule=False, steps=1) -> tuple:
+    """The race builds of the head builds ``heads`` up to the race draft's
+    batch (``race_sample.race_max_rows``) where
+    ``race_plan.race_unsupported_reason`` lets the race arm on
+    ``RACE_HEAD_ARCH`` (its shard at most ``RACE_REF_SHARD`` ids, so TP8;
+    ``confidence_schedule`` and ``steps`` drafts a request), whatever arms
+    them (``_draft_race_keys``, the served plan's; ``contract.deployed_jobs``
+    checks them in every deployment); a request count its build refuses left
+    out."""
+    # imported here: the race draft's module imports Triton
+    from atom.model_ops.spec_sampling.draft import race_sample
+    from atom.spec_decode.draft_q_staging import race_takes_block
+
+    def arms(key):
+        vocab = key.vocab_shard_size * key.tp
+        reason = race_plan.race_unsupported_reason(
+            key.tp, confidence_schedule, RACE_HEAD_ARCH, steps, vocab
+        )
+        return reason is None
+
+    race_rows = race_sample.race_max_rows()
+    builds = (
+        replace(key, race=True, greedy_eps=SAMPLER_EPS)
+        for key in heads
+        # the race work's bound, by the one predicate the staging and the
+        # draft head take (`race_takes_block`)
+        if arms(key) and race_takes_block(key.requests, race_rows)
+    )
+    return tuple(key for key in builds if key.refusal() is None)
 
 
 def _draft_stages(shapes, width, experts, topk, deploy: Deploy, pool) -> StepPlan:
