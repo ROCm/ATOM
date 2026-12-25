@@ -361,6 +361,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # of their own as they arrive, and report each push as it lands, instead
     # of from the engine step's get_finished. Off by default.
     "ATOM_MORIIO_WRITE_THREAD": lambda: _flag_env("ATOM_MORIIO_WRITE_THREAD", "0"),
+    # FABRIC pushes give mori their segment arrays as they are, without the GIL,
+    # instead of as Python lists converted under it (0.1-0.2 us a segment);
+    # lists again, with a warning, on a mori that cannot be called so
+    # (`moriio/batch_buffers.py`).
+    "ATOM_MORIIO_PUSH_BUFFERS": lambda: _flag_env("ATOM_MORIIO_PUSH_BUFFERS", "0"),
     # MoRIIO P/D with protocol fabric, prefill side: post a push at most
     # this many copy segments at a time, taking turns with the other pushes,
     # so no post holds the pushing thread long (~13 ms at the default). 0

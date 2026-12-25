@@ -305,17 +305,23 @@ def page_batch(
         src_blocks, dst_blocks, local_num_blocks, remote_num_blocks
     )
     run_src, run_dst, run_len = coalesce_contiguous(src, dst, np.ones_like(src))
-    local_offs, remote_offs, sizes = [], [], []
-    for i in sorted(range(len(remote_regions)), key=lambda i: remote_regions[i][0]):
-        (l_off, l_unit), (r_off, r_unit) = local_regions[i], remote_regions[i]
+    order = sorted(range(len(remote_regions)), key=lambda i: remote_regions[i][0])
+    for i in order:
+        l_unit, r_unit = local_regions[i][1], remote_regions[i][1]
         if l_unit != r_unit:
             raise ValueError(
                 f"PAGE region {i}: {l_unit} B per block here, {r_unit} B remote"
             )
-        local_offs.append(l_off + run_src * l_unit)
-        remote_offs.append(r_off + run_dst * l_unit)
-        sizes.append(run_len * l_unit)
-    return _concatenated(local_offs, remote_offs, sizes)
+    # One array operation over all regions, not three per region: numpy drops
+    # the GIL for it, and a push has hundreds of regions.
+    local = np.array([local_regions[i] for i in order], np.int64).reshape(-1, 2, 1)
+    remote = np.array([remote_regions[i] for i in order], np.int64).reshape(-1, 2, 1)
+    unit = local[:, 1]
+    return (
+        (local[:, 0] + run_src * unit).reshape(-1),
+        (remote[:, 0] + run_dst * unit).reshape(-1),
+        (run_len * unit).reshape(-1),
+    )
 
 
 def _concatenated(*columns: list[np.ndarray]) -> tuple[np.ndarray, ...]:

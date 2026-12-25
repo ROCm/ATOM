@@ -2384,9 +2384,9 @@ class MoRIIOConnector(KVConnectorBase):
 
         def post(lo: int, hi: int) -> Any:
             return self.moriio_wrapper.write_remote_data_status(
-                sizes[lo:hi].tolist(),
-                l_offs[lo:hi].tolist(),
-                r_offs[lo:hi].tolist(),
+                sizes[lo:hi],
+                l_offs[lo:hi],
+                r_offs[lo:hi],
                 session,
             )
 
