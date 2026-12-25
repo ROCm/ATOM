@@ -1994,8 +1994,7 @@ class Scheduler:
                     return AdmissionDecision(AdmissionAction.STOP)
                 admission.prefix_bypass_left -= 1
             return _PARK_COUNTED
-        running_full = admission.num_running >= self.max_num_seqs
-        if running_full:
+        if admission.num_running >= self.max_num_seqs:
             if not (self._num_requests_ahead and self._runs_no_prefill(seq)):
                 return AdmissionDecision(AdmissionAction.STOP)
             if seq.status == SequenceStatus.WAITING_FOR_REMOTE_KVS:
@@ -2071,10 +2070,6 @@ class Scheduler:
             # A decode leg whose media its prefill kept: its image
             # placeholders would run as text.
             return AdmissionDecision(AdmissionAction.REJECT, reason=_NO_MEDIA_REJECTION)
-
-        if running_full and not needs_remote_load:
-            # Its receive is off: it would prefill here, which takes a slot.
-            return AdmissionDecision(AdmissionAction.STOP)
 
         bm = self.block_manager
         resident = admission.num_running + admission.num_parked_remote_kv

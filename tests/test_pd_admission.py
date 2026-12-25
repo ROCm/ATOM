@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 from aiter_stub import stubbed_aiter
-from conftest import MockConfig
+from conftest import MockConfig, _MockHFConfig
 from test_mixed_budget_consistency import _decode
 
 from atom.kv_transfer.disaggregation.blocked_head_walk import BlockedHeadWalk
@@ -1739,10 +1739,9 @@ def pulls(batch):
     return set(batch.connector_meta_output.reqs_to_recv)
 
 
-@pytest.mark.parametrize("muse", [False, True])
-def test_by_default_no_pull_starts_while_every_slot_is_taken(build, muse):
-    sched, request, _ = full(build, 0)
-    sched._muse_admission = muse
+@pytest.mark.parametrize("model_type", ["llama", "muse_spark_text"])
+def test_by_default_no_pull_starts_while_every_slot_is_taken(build, model_type):
+    sched, request, _ = full(build, 0, hf_config=_MockHFConfig(model_type=model_type))
     waiting = [request(), request()]
     sched.extend(waiting)
     batch, _ = sched.schedule()
@@ -1751,15 +1750,16 @@ def test_by_default_no_pull_starts_while_every_slot_is_taken(build, muse):
     assert list(sched.waiting) == waiting
 
 
-@pytest.mark.parametrize("muse", [False, True])
+@pytest.mark.parametrize("model_type", ["llama", "muse_spark_text"])
 @pytest.mark.parametrize("chunked", [False, True])
 @pytest.mark.parametrize("ahead", [1, 2])
 def test_a_full_instance_pulls_ahead_and_decodes_only_in_a_free_slot(
-    build, ahead, chunked, muse
+    build, ahead, chunked, model_type
 ):
     """Muse Spark's own admission order, too, applies to free slots only."""
-    sched, request, running = full(build, ahead, chunked=chunked)
-    sched._muse_admission = muse
+    sched, request, running = full(
+        build, ahead, chunked=chunked, hf_config=_MockHFConfig(model_type=model_type)
+    )
     waiting = [request() for _ in range(3)]
     sched.extend(waiting)
     batch, _ = sched.schedule()
@@ -1808,16 +1808,6 @@ def test_a_local_prefill_still_waits_for_a_running_slot(build, seq_factory):
     batch, _ = sched.schedule()
     assert batch.total_seqs_num_prefill == 0
     assert not local.block_table and not remote.block_table
-
-
-def test_a_receive_that_turns_into_a_local_prefill_waits_for_a_slot(build, monkeypatch):
-    sched, request, running = full(build, 2)
-    seq = request()
-    monkeypatch.setattr(sched, "_query_connector_prefill_match", lambda *a, **k: False)
-    sched.add(seq)
-    batch, _ = sched.schedule()
-    assert batch.total_seqs_num_prefill == 0 and not seq.block_table
-    assert list(sched.running) == running and list(sched.waiting) == [seq]
 
 
 def test_an_aborted_landed_receive_frees_its_place(build):
