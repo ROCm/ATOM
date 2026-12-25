@@ -797,6 +797,9 @@ def race_check_block(
     num_rows, num_draft = ids.shape
     if num_rows == 0:
         return
+    assert (
+        num_rows <= work.race_rows
+    ), f"{num_rows} rows: races at most {work.race_rows}"
     vocab_shard = work.store.logits.shape[1]
     tp_size = 1 if tp_group is None else tp_group.world_size
     shell = work.store.logits.new_zeros(1).expand(num_rows, num_draft, vocab_shard)
