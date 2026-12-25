@@ -1935,7 +1935,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # node, the k-th domain for the node's k-th GPU by PCI address, so workers
     # on different GPUs of a node with as many domains as GPUs share no core
     # or L3, and a worker's main thread wakes on a warm L3. A GPU's own
-    # workers (RapidServe's prefill and decode sets) share its domain.
+    # workers (RapidServe's prefill and decode sets) share its domain. The
+    # whole node where sysfs names no L3 or ATOM_NUMA_NODE sets the nodes.
     "ATOM_NUMA_BIND_L3": lambda: os.getenv("ATOM_NUMA_BIND_L3", "0") == "1",
     # PP-boundary hidden_states/residual are TP-replicated; when on, each rank
     # sends only its 1/tp_size slice and the receiver all-gathers, cutting PP
