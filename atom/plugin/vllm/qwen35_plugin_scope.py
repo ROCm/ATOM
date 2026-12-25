@@ -6,7 +6,7 @@ Larger Qwen3.5 variants (e.g. 397B) keep the default vLLM plugin paths.
 
 from __future__ import annotations
 
-from atom.config import get_current_atom_config
+from atom.config import maybe_get_current_atom_config
 
 # Qwen3.5-35B-A3B text config fingerprint (distinct from 397B-A17B).
 _QWEN35_35B_A3B_HIDDEN = 2048
@@ -26,9 +26,8 @@ def use_qwen35_vllm_attention_patch() -> bool:
     The 397B-A17B variant is intentionally excluded: its dimensions have not
     been validated on this legacy paged-attention path.
     """
-    try:
-        atom_config = get_current_atom_config()
-    except AssertionError:  # no config set: not an ATOM-configured model
+    atom_config = maybe_get_current_atom_config()
+    if atom_config is None:  # not an ATOM-configured model
         return False
     plugin_config = getattr(atom_config, "plugin_config", None)
     if not getattr(plugin_config, "is_vllm", False):

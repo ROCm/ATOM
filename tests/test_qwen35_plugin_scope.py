@@ -49,20 +49,45 @@ def _atom_config(*, hidden: int, layers: int, experts: int):
 )
 def test_scope_matches_only_35b_a3b(monkeypatch, atom_config, expected):
     monkeypatch.setattr(
-        qwen35_plugin_scope, "get_current_atom_config", lambda: atom_config
+        qwen35_plugin_scope, "maybe_get_current_atom_config", lambda: atom_config
     )
     assert qwen35_plugin_scope.use_qwen35_vllm_attention_patch() is expected
 
 
 def test_scope_is_off_without_a_current_config(monkeypatch):
-    # The real accessor asserts when no config is set; a vLLM-built model
-    # without one keeps vLLM's attention.
+    # A vLLM-built model without an ATOM config keeps vLLM's attention; the
+    # asserting accessor stays as it was.
     import atom.config
 
     monkeypatch.setattr(atom.config, "_current_atom_config", None)
+    monkeypatch.setattr(atom.config, "is_vllm", lambda: False)
+    assert atom.config.maybe_get_current_atom_config() is None
     with pytest.raises(AssertionError):
         atom.config.get_current_atom_config()
     assert qwen35_plugin_scope.use_qwen35_vllm_attention_patch() is False
+
+
+def test_config_accessors_read_the_vllm_forward_context_first(monkeypatch):
+    import atom.config
+
+    forward_config = SimpleNamespace(name="forward")
+    global_config = SimpleNamespace(name="global")
+    monkeypatch.setattr(atom.config, "_current_atom_config", global_config)
+    monkeypatch.setattr(atom.config, "is_vllm", lambda: True)
+    monkeypatch.setattr(
+        atom.config,
+        "_get_current_atom_config_from_vllm_forward_context",
+        lambda: forward_config,
+    )
+    assert atom.config.maybe_get_current_atom_config() is forward_config
+    assert atom.config.get_current_atom_config() is forward_config
+
+    # Outside a forward, both fall back to the process-wide config.
+    monkeypatch.setattr(
+        atom.config, "_get_current_atom_config_from_vllm_forward_context", lambda: None
+    )
+    assert atom.config.maybe_get_current_atom_config() is global_config
+    assert atom.config.get_current_atom_config() is global_config
 
 
 def test_attention_new_patch_routes_only_supported_qwen35(monkeypatch):
