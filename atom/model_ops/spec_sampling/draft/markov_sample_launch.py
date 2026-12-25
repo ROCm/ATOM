@@ -390,8 +390,11 @@ def logits_and_sample(markov_inputs: tuple, inputs: QSampleInputs, work, tp_rank
     then the sampling's."""
     # Statistics and survivor recomputation must bind the same previous-ID view.
     base, prev_ids, markov_w1, markov_w2 = markov_inputs
-    prev_ids = planes.pack_previous_ids(prev_ids, base.shape[0])
-    markov_inputs = (base, prev_ids, markov_w1, markov_w2)
+    live_id_bytes = (
+        (base.shape[0] - 1) * prev_ids.stride(0) + 1
+    ) * prev_ids.element_size()
+    if live_id_bytes >= planes.PREVIOUS_ID_BUFFER_BYTES:
+        markov_inputs = (base, prev_ids.contiguous(), markov_w1, markov_w2)
     form, launches = sample_args(markov_inputs, inputs, work, tp_rank)
     has_planes = form != "survivors"
     markov_logits_and_tile_stats(

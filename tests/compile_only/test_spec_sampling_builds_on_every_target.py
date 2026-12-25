@@ -228,7 +228,7 @@ def _compile_planes(arch, markov_rank):
     count = 0
     num_copy_checks = 0
     for num_waves in planes._fitting_wave_counts(
-        markov_rank, ROW_LAYOUT, LOGIT_FORMAT, has_planes=True
+        markov_rank, ROW_LAYOUT, LOGIT_FORMAT, use_async_copy=arch == "gfx1250"
     ):
         for has_run_maxima in (False, True):
             launcher = planes.build_tile_stats(
@@ -255,44 +255,57 @@ def _compile_planes(arch, markov_rank):
     assert count, markov_rank
     if markov_rank == 256:
         assert num_copy_checks == 1, arch
-        if arch == "gfx1250":
-            _check_gfx1250_singleton_dispatch()
+    if markov_rank == 256 or arch == "gfx1250":
+        _check_singleton_dispatch(arch, markov_rank)
 
 
-def _check_gfx1250_singleton_dispatch():
-    """Check the rank-256 launch selector and emitted code at the widest CTA."""
-    arch, rank = "gfx1250", 256
+def _check_singleton_dispatch(arch, rank):
+    """Check the launch selector and emitted code with a CTA on every CU."""
     num_waves = planes.max_cta_waves(rank)
-    vocab_size = num_waves * planes.tile_ids()
-    weights = torch.empty((vocab_size, rank), dtype=torch.bfloat16)
-    for num_tokens, direct_singleton in ((1, True), (2, False)):
-        base = torch.empty((num_tokens, vocab_size), dtype=torch.bfloat16)
-        ids = torch.empty(num_tokens, dtype=torch.int32)
-        temperatures = torch.empty(num_tokens, dtype=torch.float32)
+    vocab_size = NUM_COMPUTE_UNITS * num_waves * planes.tile_ids()
+    weights = torch.empty((vocab_size, rank), dtype=torch.bfloat16, device="meta")
+    cases = (1, 2) if arch == "gfx1250" and rank == 256 else (1,)
+    balanced_cta_grid = planes.balanced_cta_grid
+    routes = []
+
+    def record_grid(*args, **kwargs):
+        routes.append(kwargs["use_async_copy"])
+        return balanced_cta_grid(*args, **kwargs)
+
+    for num_tokens in cases:
+        direct_singleton = arch == "gfx1250" and rank == 256 and num_tokens == 1
+        use_async_copy = arch == "gfx1250" and not direct_singleton
+        base = torch.empty(
+            (num_tokens, vocab_size), dtype=torch.bfloat16, device="meta"
+        )
+        ids = torch.empty(num_tokens, dtype=torch.int32, device="meta")
+        temperatures = torch.empty(num_tokens, dtype=torch.float32, device="meta")
         keys = torch.empty(
-            (num_tokens, planes.plane_ids(vocab_size)), dtype=torch.int16
+            (num_tokens, planes.plane_ids(vocab_size)), dtype=torch.int16, device="meta"
         )
         lows = torch.empty_like(keys)
         stats_out = torch.empty(
-            (num_tokens, planes.tile_count(vocab_size), planes.STAT_WORDS)
+            (num_tokens, planes.tile_count(vocab_size), planes.STAT_WORDS),
+            device="meta",
         )
+        routes.clear()
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(planes, "compute_units", lambda _: NUM_COMPUTE_UNITS)
-            patch.setattr(
-                planes, "balanced_cta_grid", lambda *args, **kwargs: (1, num_waves, 1)
-            )
+            patch.setattr(planes, "balanced_cta_grid", record_grid)
             launch, *_ = planes.launch_args(
                 base, ids, weights, weights, temperatures, keys, lows, None, stats_out
             )
+        assert routes == [use_async_copy]
         _compile_launcher(launch)
         (symbol,) = kernel_names(launch)
         assert ("_direct_singleton1" in symbol) == direct_singleton, symbol
         _check_plane_staging(
             launch, arch, rank, num_waves, direct_singleton=direct_singleton
         )
-        _check_plane_copy_instructions(
-            launch, arch, num_waves, direct_singleton=direct_singleton
-        )
+        if arch == "gfx1250" and rank == 256:
+            _check_plane_copy_instructions(
+                launch, arch, num_waves, direct_singleton=direct_singleton
+            )
 
 
 def _check_plane_staging(
@@ -312,7 +325,11 @@ def _check_plane_staging(
     input_bytes = sum(16 * ((words + 3) // 4) for words in input_buffers)
     (resources,) = launcher_resources(launcher)
     layout = planes._lds_layout(
-        markov_rank, ROW_LAYOUT, LOGIT_FORMAT, num_waves, not direct_singleton
+        markov_rank,
+        ROW_LAYOUT,
+        LOGIT_FORMAT,
+        num_waves,
+        arch == "gfx1250" and not direct_singleton,
     )
     declared_bytes = planes.lds_bytes(layout)
     emitted_bytes = resources["lds"]

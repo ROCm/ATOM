@@ -43,7 +43,7 @@ def logits_and_tile_stats_symbol(
     ``row_layout`` the tables' row layout (`ROW_LAYOUTS`), ``num_waves`` a
     CTA's waves, ``has_run_maxima`` the run maxima stored, ``has_planes`` the
     key and low planes stored. The optional ``direct_singleton`` key marks
-    the gfx1250 rank-256 singleton build with direct output stores."""
+    a build with buffer input copies and direct output stores without LDS staging."""
     return kernel_symbol(
         "markov_logits_and_tile_stats",
         markov_rank=markov_rank,

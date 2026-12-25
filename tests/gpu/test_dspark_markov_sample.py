@@ -330,7 +330,8 @@ def _assert_strided_previous_ids(
         return launch, *arguments
 
     monkeypatch.setattr(planes, "launch_args", record_launch_args)
-    actual = _run_markov_planes(base, strided_ids, w1, w2, temperatures)
+    launch_ids = strided_ids.contiguous() if expect_packed else strided_ids
+    actual = _run_markov_planes(base, launch_ids, w1, w2, temperatures)
     (bound,) = bindings
     if expected_groups_and_ctas is not None:
         assert (
