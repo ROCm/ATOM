@@ -155,6 +155,13 @@ def _overwritten_while_parked():
     return _parked()
 
 
+def _own_queue():
+    """Whether a default-stream write overtakes the parked copy stream: for a
+    trial whose own overwrite waits for the copy and so cannot tell."""
+    torch.empty(1, device=DEV).fill_(0)
+    return _overwritten_while_parked()
+
+
 def _stale_reads(trial):
     """How many trials read stale data, out of TRIALS that staged the race."""
     global _COPY_STREAM
@@ -251,12 +258,13 @@ def _owned_draft_ids_trial(proc, fence=True):
     torch.cuda.synchronize()
     owned = _fresh((BS, NUM_SPEC), torch.int32)
     _block_copy_stream(proc)
+    own_queue = _own_queue()
     proc.send_draft_token_ids_to_cpu(owned)
     if fence:
         proc.await_draft_ids_copy(torch.cuda.current_stream())
     owned.fill_(STALE)  # the next draft pass
-    # Fenced, the rewrite itself waits for the copy: only the host can be late.
-    raced = _parked() if fence else _overwritten_while_parked()
+    # Fenced, the rewrite itself waits for the copy.
+    raced = own_queue and (_parked() if fence else _overwritten_while_parked())
     return bool((proc.recv_draft_token_ids() == GOOD).all()), raced
 
 
@@ -312,6 +320,7 @@ def _clean_trial(proc):
     """clean() drops every queued entry while the copies are still parked."""
     torch.cuda.synchronize()
     _block_copy_stream(proc)
+    own_queue = _own_queue()
     sampled = _fresh((3, BS), torch.int32)
     logprobs = _fresh(BS, torch.float32)
     verdict = _fresh((3, BS), torch.int32)
@@ -327,7 +336,7 @@ def _clean_trial(proc):
         proc._draft_token_ids_queue._pending[0].tensor_view,
     ]
     del sampled, logprobs, verdict, draft
-    raced = _parked()
+    raced = own_queue and _parked()
     proc.clean()
     waited = not _parked()
     nxt = _next_step_allocations()
