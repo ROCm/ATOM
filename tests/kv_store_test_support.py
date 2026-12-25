@@ -89,6 +89,7 @@ class FakeGPUConnector:
         self.fail_from = False
         self.fail_to = False
         self.events: list = []
+        self.load_events: list = []
         self.closed = False
         self._operation = None
 
@@ -118,8 +119,9 @@ class FakeGPUConnector:
             if self._operation is not None and self.source_safe is not None:
                 self.source_safe(SaveSourceGroupId(self._operation, ((start, end),)))
 
-    def batched_to_gpu(self, slots, starts, ends, *, block_ids):
+    def batched_to_gpu(self, slots, starts, ends, *, block_ids, producer_event=None):
         self.calls.append(("to", list(starts)))
+        self.load_events.append(producer_event)
         if self.fail_to:
             raise RuntimeError("unpack failed")
         for slot, start, end in zip(slots, starts, ends, strict=True):

@@ -98,6 +98,7 @@ from atom.kv_transfer.offload.kv_store.scheduler import (
     require_monotonic_clock_id,
 )
 from atom.kv_transfer.offload.metadata import LMCacheOffloadMetadata, LMCacheReqMeta
+from atom.model_engine.capabilities import forward_shares_cus, side_copies_validated
 from atom.utils import envs
 
 logger = logging.getLogger("atom")
@@ -196,9 +197,22 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
     # instead of side streams of their own. Offload kernels on a side stream
     # run concurrently with the forward, and on ROCm a forward kernel that
     # needs every CU co-resident (a persistent kernel) can then wait for CUs
-    # those kernels hold while they wait for it: the engine hangs. A backend
-    # turns this off only where it has shown not to.
+    # those kernels hold while they wait for it: the engine hangs. An instance
+    # turns it off at init only where `_side_stream_copy` allows.
     STAGES_ON_FORWARD_STREAM = True
+    # Whether this backend may stage on side streams, where the deployment
+    # allows it (`forward_shares_cus`) and the model is validated or opted in
+    # (`_side_stream_copy`). Off unless a backend opts in.
+    SIDE_STREAM_COPY_ALLOWED = False
+
+    @property
+    def _fences_kv_loads(self) -> bool:
+        """Loads that unpack on the forward's stream are ordered by it.
+
+        Off it they are handed the step's fence, which `_do_load_req` takes as
+        `producer_event` and every unpack waits for on the GPU.
+        """
+        return not self.STAGES_ON_FORWARD_STREAM
 
     def __init__(self, config: Any) -> None:
         super().__init__(config)
@@ -206,6 +220,10 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         self._store_cfg = self._parse_store_config(kvc)
         self._check_engine_compatibility(self._store_cfg, config)
         self._require_monotonic_clock_id()
+        if self._side_stream_copy(config):
+            # Bound once, before `register_kv_caches` reads it. Off the forward's
+            # stream, an unpack waits on the step's fence (`_do_load_req`).
+            self.STAGES_ON_FORWARD_STREAM = False
         self.chunk_size = self._store_cfg.chunk_tokens
         self._client: KVStoreClient | None = None
         self._pool: TransferSlotPool | None = None
@@ -245,6 +263,47 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         self._source_read_window_s = timeout - min(
             _MAX_SOURCE_READ_MARGIN_S, timeout / 5
         )
+
+    def _side_stream_copy(self, config: Any) -> bool:
+        """Whether the copies stage on side streams: only for a backend that
+        opts in, where the forward shares its CUs (a DWDP P/D prefill
+        instance). There ATOM_STORE_SIDE_STREAM_COPY decides; unset, only a
+        model that declares they were run on it (`side_copies_validated`)
+        takes them."""
+        asked = envs.ATOM_STORE_SIDE_STREAM_COPY
+        if not (self.SIDE_STREAM_COPY_ALLOWED and forward_shares_cus(config)):
+            if asked:
+                logger.warning(
+                    "%s: ATOM_STORE_SIDE_STREAM_COPY=1 ignored; copies stage on "
+                    "the forward's stream (side streams: Mooncake Store on a "
+                    "--enable-dwdp P/D prefill instance only)",
+                    self.LABEL,
+                )
+            return False
+        validated = side_copies_validated(config)
+        side = validated if asked is None else asked
+        if side and not validated:
+            logger.warning(
+                "%s: ATOM_STORE_SIDE_STREAM_COPY=1 on a model side streams were "
+                "not run on: a forward kernel that needs every CU co-resident "
+                "can hang the engine",
+                self.LABEL,
+            )
+        elif not side and asked is None:
+            logger.info(
+                "%s: copies stay on the forward's stream: side streams are not "
+                "validated on this model (ATOM_STORE_SIDE_STREAM_COPY=1 opts in)",
+                self.LABEL,
+            )
+        elif not side:
+            logger.info(
+                "%s: copies stay on the forward's stream "
+                "(ATOM_STORE_SIDE_STREAM_COPY=0)",
+                self.LABEL,
+            )
+        if side:
+            logger.info("%s: copies stage on side streams (DWDP prefill)", self.LABEL)
+        return side
 
     # -- the backend ------------------------------------------------------
     @classmethod
@@ -435,7 +494,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
     # The stream the forward runs on: seeded at registration, then reported
     # before each forward by `RapidServeModelRunner`, the one runner that picks
     # a stream per forward (`RapidServeModelRunner.prefill_forward`). Stays
-    # None for a backend that stages on side streams.
+    # None for an instance that stages on side streams.
     _forward_stream: Any = None
 
     def set_forward_stream(self, stream: Any) -> None:
@@ -469,8 +528,8 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             virtual_block_size=self.virtual_block_size,
             source_safe_callback=self._source_group_safe,
             max_staging_bytes=_staging_buffer_bound(),
-            # Staged on the forward's stream unless the backend opts out
-            # (`STAGES_ON_FORWARD_STREAM`).
+            # Staged on the forward's stream unless this instance stages on
+            # side streams (`STAGES_ON_FORWARD_STREAM`, bound in `__init__`).
             compute_stream_provider=(
                 (lambda: self._forward_stream)
                 if self.STAGES_ON_FORWARD_STREAM
@@ -938,7 +997,12 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         """Whether this load's terminal may skip this stage's poll."""
         return True
 
-    def _do_load_req(self, req: LMCacheReqMeta) -> None:
+    def _do_load_req(self, req: LMCacheReqMeta, *, producer_event=None) -> None:
+        """`producer_event`: on side streams (`_fences_kv_loads`), the step's
+        `producer_fence`, the event its saves get too, behind every forward
+        enqueued before this load; on the forward's stream None, the stream
+        orders the unpack. Waited for on the GPU by each unpack, not here: a
+        host wait would hold the store read behind the forward."""
         ls = req.load_spec
         assert ls is not None
         self._pin_in_place_stream()
@@ -960,6 +1024,15 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
             problem = f"transfer end {end_tokens} does not cover {lmc} in chunks"
         elif len(req.chunk_hashes or b"") < end * DIGEST_BYTES:
             problem = "the request carries too few chunk digests"
+        # On side streams every unpack, in place or staged, waits on the fence
+        # device-side, not on the host as the dense loads do. Side streams run
+        # only where the deployment allows them (`forward_shares_cus`) and the
+        # model was run with them, or the operator opted in and was warned that
+        # a forward kernel needing every CU co-resident can then hang. A fence
+        # that could not be recorded fails the load, as it fails the step's
+        # saves on their own path.
+        if problem is None and self._fences_kv_loads and producer_event is None:
+            problem = "its producer fence could not be recorded"
         if problem is not None:
             logger.warning(
                 "%s: cannot load req=%s hbm=%d lmc=%d chunk=%d: %s; re-prefill",
@@ -1028,6 +1101,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                         window,
                         req.block_ids,
                         pack=False,
+                        producer_event=producer_event,
                         chunk_stride_bytes=chunk_stride_bytes,
                     )
                     in_place_windows += 1
@@ -1037,6 +1111,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
                         [index * chunk for index in window],
                         [(index + 1) * chunk for index in window],
                         block_ids=req.block_ids,
+                        producer_event=producer_event,
                     )
             except BaseException:
                 self._release_once_device_idle(pool, slots)
@@ -1106,7 +1181,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
 
     def _pin_in_place_stream(self) -> None:
         """Pin the stream this thread's coming load or save stages on: the
-        forward's, as it is now (None on a side-stream backend). A runner that
+        forward's, as it is now (None on a side-stream instance). A runner that
         picks a stream per forward may move on during the transfer; the switch
         happens between transfers."""
         self._in_place_tls.pinned = self._forward_stream
@@ -1127,7 +1202,8 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
 
         Returns once the copy is done. A pack is ordered after
         ``producer_event`` like the staged pack, so the kernels that produced
-        the KV finish first.
+        the KV finish first; an unpack on a side stream likewise after the
+        forwards enqueued before its load (the step's fence).
         """
         codec = self._codec
         chunk = self.chunk_size

@@ -19,7 +19,12 @@ from aiter_stub import atom_without_aiter, stubbed_aiter
 from conftest import MockConfig, atom_config_double
 
 from atom.config import Config
-from atom.model_engine.capabilities import dp_lockstep, forward_dp_size
+from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+from atom.model_engine.capabilities import (
+    dp_lockstep,
+    forward_dp_size,
+    forward_shares_cus,
+)
 from atom.utils.forward_context import (
     Context,
     get_forward_context,
@@ -82,7 +87,9 @@ def _dwdp(**overrides):
         "max_num_batched_tokens": 65536,
     }
     values.update(overrides)
-    return atom_config_double(**values)
+    config = atom_config_double(**values)
+    Config._resolve_pd_kv_role(config)  # as `__post_init__` does
+    return config
 
 
 @pytest.mark.parametrize(
@@ -97,6 +104,74 @@ def test_forward_dp_size(dp, dwdp, size, lockstep):
 
 def test_a_pure_dp_tp1_prefill_instance_is_accepted():
     Config._init_dwdp(_dwdp())
+
+
+def test_a_store_sub_config_keeps_the_whole_configs_role():
+    """The Store's own sub config, all its worker sees, has no P/D connector:
+    it reads the role recorded off the whole config at load."""
+    store = {
+        "kv_connector": "mooncake_store",
+        "kv_role": "offload",
+        "kv_connector_extra_config": {"mooncake_store.chunk_tokens": 256},
+    }
+    config = _dwdp(
+        kv_transfer_config={"kv_connector": "multi", "connectors": [_PRODUCER, store]}
+    )
+    leaves = dict(KVConnectorFactory.leaf_connectors(config))
+    assert config.pd_kv_role == "kv_producer"
+    assert forward_shares_cus(leaves["mooncake_store"])
+
+
+def test_only_a_dwdp_prefill_instance_shares_its_cus():
+    """Side-stream copies (`forward_shares_cus`) are validated on a DWDP P/D
+    prefill instance only; aggregated DWDP also decodes."""
+    prefill = _dwdp()
+    assert forward_shares_cus(prefill)
+    aggregated = _dwdp(kv_transfer_config=None)
+    assert aggregated.pd_kv_role is None and not forward_shares_cus(aggregated)
+    not_dwdp = atom_config_double(kv_transfer_config=_PRODUCER)
+    Config._resolve_pd_kv_role(not_dwdp)
+    assert not forward_shares_cus(not_dwdp)
+
+
+@pytest.mark.parametrize("producer", [True, False])
+def test_config_load_records_the_role(monkeypatch, producer):
+    """Through a real `Config`: the CLI's JSON string, the role read off the
+    whole `multi` before its first reader (the step-interval check, which a
+    P/D engine turns off), and kept across the pickle to the engine and worker
+    processes."""
+    import json
+    import pickle
+
+    from transformers import PretrainedConfig
+
+    import atom.config as config_module
+
+    hf = PretrainedConfig(architectures=["Qwen3ForCausalLM"], num_hidden_layers=2)
+    hf.model_type = "qwen3"
+    monkeypatch.setattr(config_module, "get_hf_config", lambda *a, **kw: hf)
+    # No checkpoint and no AITER here (as tests/test_kv_cache_dtype_config.py).
+    monkeypatch.setattr(config_module, "get_generation_config", lambda _: None)
+    monkeypatch.setattr(config_module, "QuantizationConfig", lambda *a, **kw: None)
+    store = {
+        "kv_connector": "mooncake_store",
+        "kv_role": "offload",
+        "kv_connector_extra_config": {"mooncake_store.chunk_tokens": 256},
+    }
+    kvc = {"kv_connector": "multi", "connectors": [_PRODUCER, store]}
+    config = Config(
+        model="unused-local-config",
+        enable_dwdp=True,
+        enforce_eager=True,
+        throughput_log_interval_steps=40,
+        kv_transfer_config=json.dumps(kvc if producer else store),
+    )
+    assert config.throughput_log_interval_steps == (0 if producer else 40)
+    config = pickle.loads(pickle.dumps(config))
+    leaves = dict(KVConnectorFactory.leaf_connectors(config))
+    assert config.pd_kv_role == ("kv_producer" if producer else None)
+    # Side streams for the Store's worker on the prefill only.
+    assert forward_shares_cus(leaves["mooncake_store"]) is producer
 
 
 def test_aggregated_serving_needs_its_opt_in(monkeypatch):

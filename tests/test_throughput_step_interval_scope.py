@@ -30,6 +30,7 @@ def _resolve(**kw) -> Config:
     cfg.kv_transfer_config = kw.pop("kv_transfer_config", {})
     cfg.enable_log_stats = kw.pop("enable_log_stats", True)
     assert not kw, f"unused: {kw}"
+    cfg._resolve_pd_kv_role()  # as `__post_init__` does first
     cfg._resolve_throughput_step_interval()
     return cfg
 
@@ -165,8 +166,9 @@ def test_the_line_being_off_is_not_worth_a_warning(caplog):
     assert caplog.text == ""
 
 
-def test_the_guard_runs_after_kv_transfer_config_is_parsed():
-    """It reads `kv_role` off a dict; the CLI hands `__post_init__` a string.
+def test_the_role_is_resolved_after_the_parse_and_before_the_guard():
+    """`_resolve_pd_kv_role` reads `kv_role` off the parsed dict (the CLI hands
+    `__post_init__` a string), and the guard reads the role it resolved.
 
     Asserted on `__post_init__`'s own source rather than by calling it, which
     needs the loader and the GPU. An earlier draft asserted the `AttributeError`
@@ -180,13 +182,15 @@ def test_the_guard_runs_after_kv_transfer_config_is_parsed():
     tree = ast.parse(textwrap.dedent(inspect.getsource(Config.__post_init__)))
     nodes = list(ast.walk(tree))
 
-    guard = next(
-        n.lineno
-        for n in nodes
-        if isinstance(n, ast.Call)
-        and isinstance(n.func, ast.Attribute)
-        and n.func.attr == "_resolve_throughput_step_interval"
-    )
+    def call(name):
+        return next(
+            n.lineno
+            for n in nodes
+            if isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Attribute)
+            and n.func.attr == name
+        )
+
     # Every rebind of the field, not just one parser: the JSON path has a
     # `literal_eval` fallback, and either may be the one that is kept.
     parse = max(
@@ -196,9 +200,11 @@ def test_the_guard_runs_after_kv_transfer_config_is_parsed():
         and isinstance(n.ctx, ast.Store)
         and n.attr == "kv_transfer_config"
     )
-    assert guard > parse, (
-        "_resolve_throughput_step_interval reads kv_transfer_config.kv_role, "
-        "so it must run after the CLI string has been parsed into a dict"
+    role, guard = call("_resolve_pd_kv_role"), call("_resolve_throughput_step_interval")
+    assert parse < role < guard, (
+        "_resolve_pd_kv_role reads kv_transfer_config.kv_role, so it must run after "
+        "the CLI string has been parsed into a dict, and before the step-interval "
+        "check, which reads pd_kv_role"
     )
 
 

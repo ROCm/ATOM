@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 """MiniMax-M3's startup checks on a ``Config``, run from ``Config.__post_init__``
-the way DeepSeek-V4.1's are (``models/deepseek_v41/config.py``). GPU-free: it
-imports neither the model nor AITER until the architecture check needs it."""
+the way DeepSeek-V4.1's are (``models/deepseek_v41/config.py``), and the check
+``registry.dwdp_side_copy_checks`` names for it. GPU-free: it imports neither
+the model nor AITER until the architecture check needs it."""
 
 from atom.config import FP4_CACHE_DTYPES
 
@@ -50,6 +51,21 @@ def every_attention_layer_sparse(text_config) -> bool:
         and len(freq) == layers
         and all(type(v) is int and v == 1 for v in freq)
     )
+
+
+# MiniMax-M3.1-Flash's hidden size. M3.1 Pro (7168) is all indexed sparse too,
+# but a different model, which side-stream copies were not run on.
+_M31_FLASH_HIDDEN_SIZE = 6144
+
+
+def dwdp_side_copies_validated(hf_config) -> bool:
+    """Whether a DWDP P/D prefill of this MiniMax-M3 checkpoint ran with its
+    offload copies on side streams (``registry.dwdp_side_copy_checks``):
+    MiniMax-M3.1-Flash only (run on DWDP4), every attention layer indexed sparse
+    at Flash's hidden size."""
+    text = getattr(hf_config, "text_config", None) or hf_config
+    flash = getattr(text, "hidden_size", None) == _M31_FLASH_HIDDEN_SIZE
+    return flash and every_attention_layer_sparse(text)
 
 
 def _fp4_kv_refusal(config) -> str | None:

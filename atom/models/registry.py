@@ -79,6 +79,18 @@ _BUILTIN_MONO_DECODE_INSTALLERS = dict(mono_decode_installers)
 pp_speculative_methods = {
     "KimiK3ForConditionalGeneration": ("dspark",),
 }
+# The check, per architecture, of the checkpoints whose DWDP P/D prefill ran with
+# the offload copies on side streams, which they then take by default
+# (`capabilities.side_copies_validated`). Other checkpoints and architectures
+# keep the forward's stream unless ATOM_STORE_SIDE_STREAM_COPY=1.
+dwdp_side_copy_checks = {
+    "MiniMaxM3SparseForCausalLM": (
+        "atom.models.minimax_m3.config.dwdp_side_copies_validated"
+    ),
+    "MiniMaxM3SparseForConditionalGeneration": (
+        "atom.models.minimax_m3.config.dwdp_side_copies_validated"
+    ),
+}
 
 
 def pp_speculative_method(atom_config) -> str | None:

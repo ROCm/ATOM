@@ -2730,6 +2730,9 @@ class Config:
     # every step on their own, with no cross-rank collective in the forward.
     # See `_init_dwdp`.
     enable_dwdp: bool = False
+    # The P/D role of the whole transfer config (`disaggregated_kv_role`), read
+    # once at load: a `multi` sub, all an offload worker sees, does not carry it.
+    pd_kv_role: str | None = field(default=None, init=False)
     # DP request-routing strategy used by CoreManager to pick an engine rank:
     # "round_robin" | "least_requests" (default) | "least_tokens" |
     # "prefix_spread". Only has an effect when more than one DP engine rank is
@@ -2969,11 +2972,7 @@ class Config:
         # would take the server down at construction. It also keys on the
         # connector name, because an offload tier legally takes `kv_producer`
         # and `kv_consumer` while running the loop that counts.
-        from atom.kv_transfer.disaggregation.pd_producer import (
-            disaggregated_kv_role,
-        )
-
-        kv_role = disaggregated_kv_role(self)
+        kv_role = self.pd_kv_role
         if self.pipeline_parallel_size > 1:
             reason = (
                 f"pipeline_parallel_size is {self.pipeline_parallel_size}, which "
@@ -3013,16 +3012,13 @@ class Config:
         each run a whole forward alone on one node, as a P/D prefill instance
         (aggregated only with ATOM_DWDP_AGGREGATED). Called from
         `prepare_config`, once the DP topology is final."""
-        from atom.kv_transfer.disaggregation.pd_producer import (
-            disaggregated_kv_role,
-        )
         from atom.process_env import expandable_segments
 
         pc = self.parallel_config
         dp = pc.data_parallel_size
         local = pc.data_parallel_size_local
         spec = self.speculative_config
-        role = disaggregated_kv_role(self)
+        role = self.pd_kv_role
         # A P/D producer's DSpark drafter only writes the draft's context KV
         # for the consumer: it never proposes, so it issues no DP collective.
         dspark_producer = (
@@ -3511,6 +3507,8 @@ class Config:
             validate_multi_config(self.kv_transfer_config)
         elif isinstance(self.kv_transfer_config, dict):
             _check_connector_settings(self.kv_transfer_config)
+        # Once, before its first reader (`_resolve_throughput_step_interval`).
+        self._resolve_pd_kv_role()
         self.dspark.validate_draft_window(self)
         # after the CLI's JSON string ("{}" when unset) is parsed: the string
         # itself is truthy
@@ -3619,8 +3617,7 @@ class Config:
             else torch.bfloat16
         )
 
-        # After the parse above: the P/D clause reads `kv_role` off
-        # `kv_transfer_config`, which arrives from the CLI as a string.
+        # After `_resolve_pd_kv_role` above: the P/D clause reads `pd_kv_role`.
         self._resolve_throughput_step_interval()
         if self.kv_transfer_config:
             # The offload namespace hashes the model's cache geometry. A worker
@@ -4216,14 +4213,10 @@ class Config:
             raise ValueError(
                 "TBO (enable_tbo) is not supported with pipeline_parallel_size > 1."
             )
-        from atom.kv_transfer.disaggregation.pd_producer import (
-            disaggregated_kv_role,
-        )
-
         # A consumer's first decode leaves T0 plus mtp_k placeholders, not the
         # mtp_k + 1 the PP verify window assumes, and the PP loop has no
         # remote-KV path at all.
-        role = disaggregated_kv_role(self)
+        role = self.pd_kv_role
         if role == "kv_consumer":
             raise ValueError(
                 "A P/D kv_consumer is not supported with pipeline_parallel_size > 1."
@@ -4250,6 +4243,14 @@ class Config:
     def _resolve_offload_min_load_tokens(self) -> None:
         # Resolve once before spawning workers, identically for CLI and API.
         self.offload_min_load_tokens = KVConnectorFactory.resolve_min_load_tokens(self)
+
+    def _resolve_pd_kv_role(self) -> None:
+        """The P/D role, read once off the whole parsed transfer config."""
+        from atom.kv_transfer.disaggregation.pd_producer import (
+            disaggregated_kv_role,
+        )
+
+        self.pd_kv_role = disaggregated_kv_role(self)
 
     def _resolve_dynamic_chunking(self) -> None:
         """Validate dynamic chunking, or turn it off where it cannot size a chunk.

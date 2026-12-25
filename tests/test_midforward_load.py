@@ -494,8 +494,52 @@ def test_a_wake_runs_a_pass_while_a_forward_is_awaited_and_only_then():
     assert passes == [0, 1, 2]
 
 
+def test_the_side_channel_binds_the_runners_device_before_its_first_meta(
+    monkeypatch,
+):
+    """A producer fence `start_load_kv` records on this thread takes its current
+    stream: without the runner's device bound here it is cuda:0's on every
+    rank, and the load waits on another GPU's stream."""
+    import torch
+
+    bound = threading.local()
+    monkeypatch.setattr(
+        torch.cuda, "set_device", lambda device: setattr(bound, "device", device)
+    )
+    proc = object.__new__(AsyncIOProc)
+    proc.label = "test-worker"
+    proc._kv_meta_lock = threading.Lock()
+    seen = queue.Queue()
+    device = torch.device("cuda", 3)
+    proc.runners = [
+        SimpleNamespace(
+            device=device,
+            process_kvconnector_output=lambda meta: seen.put(
+                getattr(bound, "device", None)
+            ),
+        )
+    ]
+    addr = get_open_zmq_ipc_path()
+    thread = threading.Thread(target=proc.recv_side_kv, args=(addr,), name="side-kv")
+    thread.start()
+    mgr = _manager()
+    ctx = zmq.Context()
+    mgr.side_kv_sockets = (make_zmq_socket(ctx, addr, zmq.PUSH, bind=True, linger=0),)
+    try:
+        mgr.send_side_kv({"load": 1})
+        assert seen.get(timeout=5) == device
+    finally:
+        proc.still_running = False
+        thread.join(timeout=5)
+        mgr.side_kv_sockets[0].close(linger=0)
+        ctx.term()
+
+
 @pytest.mark.parametrize("fail", [False, True])
-def test_the_side_channel_runs_kv_meta_off_the_rpc_thread(fail):
+def test_the_side_channel_runs_kv_meta_off_the_rpc_thread(monkeypatch, fail):
+    import torch
+
+    monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
     proc = object.__new__(AsyncIOProc)
     proc.label = "test-worker"
     proc._kv_meta_lock = threading.Lock()
@@ -507,7 +551,9 @@ def test_the_side_channel_runs_kv_meta_off_the_rpc_thread(fail):
             raise ValueError("submit failed")
 
     proc.runners = [
-        SimpleNamespace(process_kvconnector_output=process_kvconnector_output)
+        SimpleNamespace(
+            device="cuda:0", process_kvconnector_output=process_kvconnector_output
+        )
     ]
     addr = get_open_zmq_ipc_path()
     thread = threading.Thread(target=proc.recv_side_kv, args=(addr,), name="side-kv")

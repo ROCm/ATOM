@@ -4863,6 +4863,166 @@ def test_in_place_load_unpacks_each_window_once(cluster, make_in_place_worker):
     assert output.failed_loading == set()
 
 
+def _side_stream(worker):
+    """As `__init__` binds an instance that stages on side streams."""
+    worker.STAGES_ON_FORWARD_STREAM = False
+
+
+def _dispatch_loads(worker, loads):
+    metadata = LMCacheOffloadMetadata()
+    for load in loads:
+        metadata.add_request(load)
+    worker.start_load_kv(metadata)
+
+
+def _fence_events(monkeypatch, *, fail=False):
+    """The events the worker's `producer_fence` records, in order. `fail`: every
+    record raises, as on a sticky HIP error. A host wait marks its event."""
+    events = []
+
+    class Event:
+        host_waited = False
+
+        def record(self, _stream):
+            if fail:
+                raise RuntimeError("sticky HIP error")
+            events.append(self)
+
+        def synchronize(self):
+            self.host_waited = True
+
+    monkeypatch.setattr(torch.cuda, "Event", Event)
+    monkeypatch.setattr(torch.cuda, "current_stream", object)
+    return events
+
+
+@pytest.mark.parametrize("side", [False, True])
+def test_a_side_stream_load_takes_the_event_the_steps_saves_get(
+    cluster, make_worker, monkeypatch, side
+):
+    """A step of middle prefill chunks returns at enqueue, and a request freed
+    after it gives its blocks to the next load while that chunk still runs: on
+    side streams every load of a step gets the step's one `producer_fence` event,
+    the one its saves get; on the forward's stream the loads get none, the
+    stream orders the unpack."""
+    recorded = _fence_events(monkeypatch)
+    worker, _gpu = make_worker()
+    if side:
+        _side_stream(worker)
+    seen = []
+    lock = threading.Lock()
+
+    def job(kind):
+        def run(req, **kwargs):
+            with lock:
+                seen.append((kind, req.req_id, kwargs))
+
+        return run
+
+    monkeypatch.setattr(worker, "_do_load_req", job("load"))
+    monkeypatch.setattr(worker, "_do_save_req", job("save"))
+    loads = [_load_req(i, hbm=0, lmc=16, block_ids=[0, 1, 2, 3]) for i in (1, 2)]
+    _dispatch_loads(worker, [*loads, _save_req(9, 16)])
+    wait_until(lambda: len(seen) == 3, "the step's loads and save dispatched")
+    assert len(recorded) == 1
+    event = {"producer_event": recorded[0]}
+    by_kind = {
+        kind: [kw for k, _, kw in seen if k == kind] for kind in ("load", "save")
+    }
+    assert by_kind["save"] == [event]
+    unfenced = {"producer_event": None}
+    assert by_kind["load"] == [event if side else unfenced] * 2
+    # A step of loads only: on side streams its own event, else none recorded.
+    _dispatch_loads(worker, [_load_req(3, hbm=0, lmc=16, block_ids=[0, 1, 2, 3])])
+    wait_until(lambda: len(seen) == 4, "the next step's load")
+    if side:
+        assert len(recorded) == 2 and seen[3][2] == {"producer_event": recorded[1]}
+    else:
+        assert len(recorded) == 1 and seen[3][2] == unfenced
+
+
+def test_a_side_stream_load_waits_for_the_steps_event_on_the_gpu_not_the_host(
+    cluster, make_worker, monkeypatch
+):
+    """The real dispatch into the real `_do_load_req`: the load lands, its
+    unpack was handed the step's event, and the load thread never waited for
+    it. A host wait would hold the store read behind the forward."""
+    worker, gpu = make_worker()
+    worker._do_save_req(_save_req(7, 16))
+    events = _fence_events(monkeypatch)
+    _side_stream(worker)
+    load = _load_req(7, hbm=0, lmc=16, block_ids=[0, 1, 2, 3])
+    _dispatch_loads(worker, [load])
+    finished = set()
+    wait_until(
+        lambda: finished.update(worker.get_finished().finished_loading) or finished,
+        "the load",
+    )
+    assert finished == {load.load_operation}
+    assert len(events) == 1 and not events[0].host_waited
+    assert gpu.load_events and gpu.load_events == [events[0]] * len(gpu.load_events)
+
+
+def test_a_lost_producer_fence_fails_the_loads_and_the_saves_each_on_its_path(
+    cluster, make_worker, monkeypatch, caplog
+):
+    """An event the dispatch could not record fails the step's loads (unread,
+    re-prefill) and its saves (rejected before they are submitted)."""
+    worker, gpu = make_worker()
+    # Stored first: an unfenced load would succeed and unpack.
+    worker._do_save_req(_save_req(5, 16))
+    gpu.calls.clear()
+    _fence_events(monkeypatch, fail=True)
+    rejected = []
+    monkeypatch.setattr(
+        worker, "_record_save_failure", lambda req, **_kw: rejected.append(req.req_id)
+    )
+    _side_stream(worker)
+    load = _load_req(5, hbm=0, lmc=16, block_ids=[0, 1, 2, 3])
+    save = _save_req(6, 16)
+    _dispatch_loads(worker, [load, save])
+    failed = set()
+    wait_until(
+        lambda: failed.update(worker.get_finished().failed_loading) or failed,
+        "the load's failure",
+    )
+    assert failed == {load.load_operation}
+    assert rejected == [save.req_id]
+    assert gpu.calls == []
+    # The load's own refusal, not a raise caught by `_guard`.
+    assert "its producer fence could not be recorded" in caplog.text
+    assert "_do_load_req failed" not in caplog.text
+
+
+def test_a_fenced_load_waits_for_its_fence_on_every_unpack_stream(
+    cluster, make_in_place_worker, make_worker
+):
+    """In place and staged, every window's unpack waits device-side on the
+    load's fence before it writes a block."""
+    worker, _gpu, codec, stream = make_in_place_worker(save_slots=8, load_slots=8)
+    worker._do_save_req(_save_req(42, 40))
+    codec.calls.clear()
+    # The wait lands in the codec's trace, so its order against the block-ID
+    # upload and the unpack is checked.
+    stream.wait_event = lambda event: codec.calls.append(("wait", event))
+    load = _load_req(42, hbm=8, lmc=40, block_ids=list(range(100, 110)))
+    fence = object()
+    worker._do_load_req(load, producer_event=fence)
+    assert [call[0] for call in codec.calls] == ["wait", "prepare", "unpack"] * 2
+    assert [call[1] for call in codec.calls if call[0] == "wait"] == [fence] * 2
+    assert worker.get_finished().finished_loading == {load.load_operation}
+
+    # Its own namespace: the chunk hashes repeat, and the sizes differ.
+    staged, staged_gpu = make_worker(load_slots=4, namespace=f"{NAMESPACE}-staged")
+    staged._do_save_req(_save_req(43, 32))
+    load = _load_req(43, hbm=0, lmc=32, block_ids=list(range(100, 108)))
+    staged._do_load_req(load, producer_event=fence)
+    assert staged_gpu.load_events and staged_gpu.load_events == [fence] * len(
+        staged_gpu.load_events
+    )
+    assert staged.get_finished().finished_loading == {load.load_operation}
+
+
 class _UnreadBlock:
     def __int__(self):
         raise AssertionError("a block outside the copied windows was read")

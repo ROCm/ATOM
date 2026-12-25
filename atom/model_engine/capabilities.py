@@ -77,6 +77,35 @@ def forward_pulls_peer_weights(config) -> bool:
     return config.enable_dwdp
 
 
+def dwdp_prefill(config) -> bool:
+    """Whether this engine is a DWDP P/D prefill instance (`kv_producer`), not
+    an aggregated one (ATOM_DWDP_AGGREGATED), which also decodes."""
+    return config.enable_dwdp and config.pd_kv_role == "kv_producer"
+
+
+def forward_shares_cus(config) -> bool:
+    """Whether the deployment lets kernels on another stream run beside the
+    forward: a DWDP P/D prefill instance, which keeps mono, a persistent
+    kernel, off (it needs DP = 1). Aggregated DWDP, which also decodes, is not
+    validated. It does not vouch for the model (`side_copies_validated`):
+    another model's forward may still need every CU co-resident."""
+    return dwdp_prefill(config)
+
+
+def side_copies_validated(config) -> bool:
+    """Whether the model declares that its DWDP P/D prefill ran with offload
+    copies on side streams: its architecture's check in
+    `registry.dwdp_side_copy_checks` passes on this checkpoint's HF config."""
+    from atom.models.registry import dwdp_side_copy_checks
+    from atom.utils import resolve_obj_by_qualname
+
+    archs = getattr(config.hf_config, "architectures", None) or ()
+    paths = [dwdp_side_copy_checks[a] for a in archs if a in dwdp_side_copy_checks]
+    if not paths:
+        return False
+    return bool(resolve_obj_by_qualname(paths[0])(config.hf_config))
+
+
 @dataclass(frozen=True)
 class WorkerCapabilities:
     """One rank's view of itself."""

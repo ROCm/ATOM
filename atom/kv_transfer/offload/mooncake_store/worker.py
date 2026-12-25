@@ -107,6 +107,7 @@ class MooncakeStoreOffloadConnector(KVStoreOffloadConnector):
 
     LABEL = "Mooncake Store offload"
     POOL_CLASS = TransferSlotPool
+    SIDE_STREAM_COPY_ALLOWED = True
 
     def __init__(self, config: Any) -> None:
         super().__init__(config)
