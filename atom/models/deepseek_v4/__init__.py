@@ -1843,6 +1843,8 @@ class DeepseekV4Attention(nn.Module):
         # Cache the runtime architecture outside compiled code so _attn_post
         # can use static flags without tracing GPU detection.
         arch = get_gfx_runtime()
+        # Exact match: gfx1250-strict (A0) keeps the BF16 wo_a path validated
+        # there; the preshuffle/mxscale BMM is not verified on A0.
         self._is_gfx1250 = arch == "gfx1250"
         self._is_gfx950 = arch == "gfx950"
         self._is_preshuffle = (

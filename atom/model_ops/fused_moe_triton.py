@@ -23,6 +23,7 @@ from math import prod
 import torch
 import triton
 from aiter import ActivationType
+from aiter.jit.utils.build_targets import is_gfx1250_family
 from aiter.ops.triton.fusions.fused_clamp_act_mul import fused_clamp_act_mul
 from aiter.ops.triton.utils._triton.arch_info import get_arch
 
@@ -69,7 +70,7 @@ def _mx_scale_kwidth(act_quant) -> int:
     ``_process_weight_layout_after_loading`` states the same rule inline; it
     only ever feeds a8w4/a4w4, so it can hardcode 4 on gfx1250.
     """
-    if get_arch() != "gfx1250":
+    if not is_gfx1250_family(get_arch()):
         return 8
     return 8 if act_quant == MoEActivationQuant.BF16 else 4
 
@@ -397,7 +398,7 @@ def _fused_experts_silu_gugu(
     # Only gfx1250's gluon kernel consumes the WMMA-preshuffled weight; the
     # CDNA triton kernel takes a plain (E, K, N) weight.
     _preshuffled = (
-        (get_arch() == "gfx1250") if preshuffled is None else bool(preshuffled)
+        is_gfx1250_family(get_arch()) if preshuffled is None else bool(preshuffled)
     )
 
     _prequant = x_scale is not None
@@ -483,7 +484,7 @@ def _fused_experts_silu_gugu(
         # bf16 tile went out through TDM. Worth revisiting with a TDM store for
         # the packed tile and a config retune for the mx epilogue -- which is
         # why it stays wired up rather than being removed.
-        _fuse_requant = get_arch() == "gfx1250"
+        _fuse_requant = is_gfx1250_family(get_arch())
         if _fuse_requant:
             interm_fp4, interm_scale = moe_gemm_a4w4(
                 x_fp4, w1, x_scale, w13_scale, out_mx_quant=True, **_gemm1_kwargs
@@ -526,7 +527,7 @@ def _fused_experts_silu_gugu(
     # K from the (already fp8) activation, N from the weight -- x16 under the
     # preshuffled layout, whose last dim is N // 16. We pass no unpadded_N /
     # unpadded_K, so it applies no further adjustment.
-    if get_arch() != "gfx1250":
+    if not is_gfx1250_family(get_arch()):
         _fuse_requant = True
     else:
         _m = (
