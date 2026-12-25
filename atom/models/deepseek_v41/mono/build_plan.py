@@ -19,7 +19,6 @@ from dataclasses import dataclass, replace
 
 from atom.model_ops.attentions.pool_layout.v41_pool_geometry import V41PoolGeometry
 from atom.model_ops.deepseek_v41.index_plane import FP4_MFMA
-from atom.model_ops.spec_sampling.targets import DEFAULT_RACE_ARCHS
 from atom.model_ops.spec_sampling.verify import race_plan
 from atom.model_ops.spec_sampling.verify.ratio_verify import RatioVerifySpec
 from atom.models.deepseek_v41.config import AttentionMode, build_attention_topology
@@ -1138,7 +1137,7 @@ def _draft(shapes, width, experts, topk, deploy: Deploy, config) -> StepPlan:
 # target, the race's default one: ``targets.DEFAULT_RACE_ARCHS``); the GPU
 # the draft runs on is the arming's (``DSparkLossless._arm_race``), and a
 # race build serves only a block the armed race drafts (``race_head``).
-RACE_HEAD_ARCH = DEFAULT_RACE_ARCHS[0]
+RACE_HEAD_ARCH = "gfx950"
 
 
 def _draft_race_keys(heads: tuple, deploy: Deploy) -> tuple:
