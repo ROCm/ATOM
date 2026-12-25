@@ -27,6 +27,7 @@ from atom.entrypoints.openai.protocol import (
     resolve_prompt_token_ids,
 )
 from atom.entrypoints.openai.reasoning import prompt_tokens_start_in_reasoning
+from atom.entrypoints.openai.serving_anthropic import AnthropicMessagesRequest
 from atom.model_engine.sequence import Sequence
 
 PROMPT_IDS = [0, 101, 102, 129279, 2**31 - 1]
@@ -463,6 +464,26 @@ class TestPackedJsonIds:
     @pytest.mark.parametrize("ids", [["a"], [1.5], ["-1"], [str(2**31)]])
     def test_ids_that_do_not_convert_stay_as_they_came(self, ids):
         assert pack_token_ids(ids) is ids
+
+    @pytest.mark.parametrize(
+        "model", [ChatCompletionRequest, CompletionRequest, AnthropicMessagesRequest]
+    )
+    def test_packed_ids_echoed_in_kv_dump_as_a_list(self, model):
+        prompt = {"prompt": "hi"} if model is CompletionRequest else {}
+        req = model.model_validate(
+            {
+                "model": "m",
+                "max_tokens": 1,
+                "messages": MESSAGES,
+                "kv_transfer_params": {"prompt_token_ids": PROMPT_IDS},
+                **prompt,
+            }
+        )
+        api_server._validate_kv_transfer_params(req.kv_transfer_params)
+        assert isinstance(req.kv_transfer_params["prompt_token_ids"], array.array)
+        dumps = (req.model_dump(), json.loads(req.model_dump_json()))
+        for dump in dumps:
+            assert dump["kv_transfer_params"] == {"prompt_token_ids": PROMPT_IDS}
 
     def test_packed_ids_are_not_copied(self):
         ids = array.array("i", PROMPT_IDS)
