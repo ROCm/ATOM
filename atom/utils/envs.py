@@ -913,6 +913,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Fused decode for measured model/deployment/step geometries. Unsupported
     # configurations and forwards keep the production path. 0 disables it.
     "ATOM_MONO_ENABLE": lambda: os.getenv("ATOM_MONO_ENABLE", "1") == "1",
+    # Qwen3.8 Mono: the target's MoE reads ATOM's own MXFP4 expert tensors in
+    # place, so Mono keeps no ~1.6 GB/layer copy and the KV pool gets it back.
+    # 0: Mono's own padded, gate/up interleaved copy.
+    "ATOM_QWEN38_MONO_NATIVE_EXPERTS": lambda: os.getenv(
+        "ATOM_QWEN38_MONO_NATIVE_EXPERTS", "1"
+    )
+    == "1",
     # Mono runners whose kernels go through the AOT cache, built in the
     # background and loaded without a trace: DeepSeek-V4.1's target and DSpark
     # draft runners from the model's install; Kimi-K3's, MiniMax-M3's and the
