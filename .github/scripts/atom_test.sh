@@ -50,6 +50,11 @@ if [ "$TYPE" == "launch" ]; then
   # Clear stale compile cache to avoid NameError from outdated generated code
   echo "Clearing compile cache..."
   rm -rf ~/.cache/atom/*
+  if [ "${ATOM_PR_SHAPES:-false}" = "true" ]; then
+    export ENABLE_TORCH_PROFILER=1
+    export ATOM_PROFILER_RECORD_SHAPES=1
+    export PYTHONPATH="$PWD/.github/scripts/torch_profile_startup${PYTHONPATH:+:$PYTHONPATH}"
+  fi
   PROFILER_ARGS=""
   if [ "${ENABLE_TORCH_PROFILER:-0}" == "1" ]; then
     PROFILER_ARGS="--torch-profiler-dir /app/trace --mark-trace"

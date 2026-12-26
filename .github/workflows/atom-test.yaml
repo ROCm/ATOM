@@ -179,6 +179,13 @@ jobs:
       - id: load
         env:
           EVENT_NAME: ${{ github.event_name }}
+          # The non-speculative control is normally a main-only accuracy test.
+          # Allow it alongside the PR's MTP case only for a requested, gated pair.
+          PROFILE_R1_PAIR: >-
+            ${{ github.event_name == 'pull_request'
+                && github.event.pull_request.head.repo.full_name == github.repository
+                && contains(github.event.pull_request.body, '[kernel-shapes:DeepSeek-R1-0528-FP4]')
+                && contains(github.event.pull_request.body, '[kernel-shapes:DeepSeek-R1-0528-FP4 MTP]') }}
         run: |
           python3 << 'PY'
           import json, os
@@ -188,7 +195,12 @@ jobs:
           current = level_map.get(event, "pr")
           allowed = {"pr": {"pr"}, "main": {"pr", "main"}, "nightly": {"pr", "main", "nightly"}}[current]
           models = json.load(open(".github/benchmark/models_accuracy.json", encoding="utf-8"))
-          filtered = [m for m in models if m.get("test_level", "nightly") in allowed]
+          r1_pair = os.environ.get("PROFILE_R1_PAIR") == "true" and event == "pull_request"
+          filtered = [
+              m for m in models
+              if m.get("test_level", "nightly") in allowed
+              or (r1_pair and m["model_name"] == "DeepSeek-R1-0528-FP4")
+          ]
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               f.write(f"models_json={json.dumps(filtered)}\n")
           print(f"Event={event} level={current}: {len(filtered)}/{len(models)} models")
@@ -320,6 +332,10 @@ jobs:
       contents: read
 
     env:
+      # Request with [kernel-shapes:MODEL_NAME] in the PR body.
+      COLLECT_PR_SHAPES: >-
+        ${{ github.event.pull_request.head.repo.full_name == github.repository
+            && contains(github.event.pull_request.body, format('[kernel-shapes:{0}]', matrix.model_name)) }}
       CONTAINER_NAME: atom_test_${{ strategy.job-index }}
 
     steps:
@@ -689,6 +705,7 @@ jobs:
           # (e.g. single-quoted JSON in --default-chat-template-kwargs) naturally.
           echo ".github/scripts/atom_test.sh launch $model_path $launch_args" | \
             docker exec \
+              -e ATOM_PR_SHAPES="$COLLECT_PR_SHAPES" \
               -e ATOM_DEBUG_DEVICE_MAPPING="${ATOM_DEBUG_DEVICE_MAPPING}" \
               -e ATOM_DIAG_DIR="${{ matrix.output_length_check && 'accuracy_test_results/diag' || '' }}" \
               -i "$CONTAINER_NAME" bash -l
@@ -871,6 +888,51 @@ jobs:
           name: diag-${{ matrix.model_name }}
           path: accuracy_test_results/diag/
           if-no-files-found: ignore
+
+      # Opt-in only. Reuse the approved accuracy job's live server after scoring.
+      - name: Profile a bounded synthetic workload
+        if: success() && env.COLLECT_PR_SHAPES == 'true'
+        timeout-minutes: 12
+        env:
+          ATOM_R1_8K1K_PROBE: >-
+            ${{ matrix.model_name == 'DeepSeek-R1-0528-FP4'
+                || matrix.model_name == 'DeepSeek-R1-0528-FP4 MTP' }}
+        run: |
+          docker exec -e ATOM_R1_8K1K_PROBE "$CONTAINER_NAME" python3 .github/scripts/probe_shapes.py
+
+      - name: Copy profiler files before container cleanup
+        if: always() && env.COLLECT_PR_SHAPES == 'true'
+        run: |
+          mkdir -p pr-traces
+          docker cp "$CONTAINER_NAME:/app/trace/." pr-traces/
+
+      - name: Upload raw profiler traces
+        if: always() && env.COLLECT_PR_SHAPES == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: pr-traces-${{ matrix.model_name }}-${{ github.run_attempt }}
+          path: pr-traces/**/*.json.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+      - name: Collect operator inputs, GPU launches and Linear shapes
+        if: always() && env.COLLECT_PR_SHAPES == 'true'
+        timeout-minutes: 15
+        env:
+          PROFILE_MODEL: ${{ matrix.model_name }}
+        run: |
+          python3 .github/scripts/extract_atom_shapes.py pr-traces pr-shapes \
+            --config "$PROFILE_MODEL" --require-profile
+
+      - name: Keep shape tables even when GPU capture is incomplete
+        if: always() && env.COLLECT_PR_SHAPES == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: pr-shapes-${{ matrix.model_name }}-${{ github.run_attempt }}
+          path: pr-shapes/
+          if-no-files-found: warn
+          retention-days: 7
 
       - name: Clean Up
         if: always()
