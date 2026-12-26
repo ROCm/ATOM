@@ -13,6 +13,7 @@ import torch
 from aiter import ActivationType, QuantType, dtypes, get_hip_quant, topk_gating
 from aiter.dist.parallel_state import get_dp_group, get_pcp_group, get_tp_group
 from aiter.fused_moe import fused_moe
+from aiter.jit.utils.build_targets import is_gfx1250_family
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.jit.utils.torch_guard import torch_compile_guard
 from aiter.ops.flydsl.moe_common import GateMode
@@ -1699,7 +1700,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         self.static_input_scales = not quant_config.is_dynamic
         self.fp8_activations = moe.mxfp4_fp8_activations
         gfx = get_gfx()
-        self.is_gfx1250 = gfx == "gfx1250"
+        self.is_gfx1250 = is_gfx1250_family(gfx)
         # aiter's gfx1250 fused_moe rejects the separated gate/up layout for every
         # G1U1 MoE, so on gfx1250 GU interleave is required, not opt-in.
         self.is_guinterleave = (

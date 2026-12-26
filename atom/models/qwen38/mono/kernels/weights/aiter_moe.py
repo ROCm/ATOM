@@ -1,22 +1,24 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""aiter's A8W4 MoE expert layout (gfx950): Mono's own padded, gate / up interleaved copy of the experts, and
-ATOM's own MXFP4 experts as Mono reads them in place (``expert_address``).
+"""aiter's A8W4 MoE expert layout (gfx950) in its two gate / up layouts (aiter's ``GateMode``): Mono's own padded copy
+of the experts (``GateMode.INTERLEAVE``) and ATOM's own MXFP4 experts as Mono reads them in place
+(``GateMode.SEPARATED``); ``expert_address`` addresses both.
 
-The padded, interleaved layout is the one ATOM's ``Mxfp4MoEMethod`` (``atom/model_ops/moe.py``) holds only with
+``GateMode.INTERLEAVE`` is the layout ATOM's ``Mxfp4MoEMethod`` (``atom/model_ops/moe.py``) holds only with
 ``is_guinterleave`` (MXFP8 activations, ``ATOM_MOE_GU_ITLV`` or gfx1250); on gfx950 with neither, ATOM keeps the
-intermediate unpadded and gate / up as two halves (``gate_then_up_row_group``). The interleaved layout creates, per layer,
-zero-filled tensors with the intermediate ``I`` padded to ``P`` (a multiple of 256) and every expert ``e`` (a fused
-shared expert is the last slot):
+intermediate unpadded and gate / up as two halves (``GateMode.SEPARATED``: ``separated_row_group``). Mono's own copy
+creates, per layer, zero-filled tensors with the intermediate ``I`` padded to ``P`` (a multiple of 256) and every
+expert ``e`` (a fused shared expert is the last slot):
 
 - ``w13`` [E, 2 P, H / 2]: gate rows at ``0 .. I``, up rows at ``P .. P + I``;
 - ``w13_scale`` [E, 2 P, H / 32] (E8M0, zeros in the padding);
 - ``w2`` [E, H, P / 2]: K (the intermediate) padded with zero codes;
 - ``w2_scale`` [E, H, P / 32];
 
-then shuffles them in place with aiter's ``moe_shuffle_weight`` / ``moe_shuffle_scale``
-(gfx950, ``is_guinterleave=True``). After that, for an expert's [N, K] weight (``N = 2 P``
-for ``w13``, ``H`` for ``w2``) in **16-row blocks** ``b`` and **128-K steps** ``s``
+then lays them out as aiter's ``moe_shuffle_weight`` / ``moe_shuffle_scale`` do (gfx950,
+``is_guinterleave=True``) with this module's ``shuffle_weight`` / ``shuffle_scale`` below.
+After that, for an expert's [N, K] weight (``N = 2 P`` for ``w13``, ``H`` for ``w2``) in
+**16-row blocks** ``b`` and **128-K steps** ``s``
 (``S = K / 128`` steps; ``w13``'s blocks interleave gate and up: block ``2 j`` is gate rows
 ``16 j ..``, block ``2 j + 1`` up rows ``16 j ..``):
 
@@ -57,14 +59,25 @@ def scale_slot_bytes(n_stored: int, k_stored: int) -> int:
     return n_stored * scale_k_stored(k_stored) // 32
 
 
-def gate_then_up_row_group(rg, rows_per_half: int):
-    """The stored row group of logical row group ``rg`` (gate / up interleaved: ``2 j + half``) in gate-then-up
-    halves of ``rows_per_half`` rows each: ``half x rows_per_half / 16 + j``. Ints, tensors or traced values.
+def _separated(gate_mode) -> bool:
+    """Whether ``gate_mode`` (aiter's ``GateMode``; None: the down projection, no gate / up) is ``SEPARATED``: gate
+    rows, then up rows."""
+    if gate_mode is None:
+        return False
+    from aiter.ops.flydsl.moe_common import GateMode
+
+    return gate_mode == GateMode.SEPARATED
+
+
+def separated_row_group(rg, rows_per_half: int):
+    """The stored row group of logical row group ``rg`` (gate / up interleaved: ``2 j + half``) in
+    ``GateMode.SEPARATED`` halves of ``rows_per_half`` rows each: ``half x rows_per_half / 16 + j``. Ints, tensors or
+    traced values.
     """
     return (rg % 2) * (rows_per_half // 16) + rg // 2
 
 
-def expert_address(rg, st, n_stored: int, k_stored: int, is_gate_then_up: bool):
+def expert_address(rg, st, n_stored: int, k_stored: int, gate_mode):
     """Where one expert slot holds the weight unit and the scale code of its row group ``rg`` (gate_up: gate / up
     interleaved, ``2 j + half``) and K step ``st``, in aiter's A8W4 layout: -> (``unit``, ``dword``, ``byte``).
 
@@ -73,23 +86,25 @@ def expert_address(rg, st, n_stored: int, k_stored: int, is_gate_then_up: bool):
       ``scale_k_stored(k_stored) / 256`` K-step pairs per row-group pair;
     - ``byte``: the code's byte in that dword.
 
-    ``is_gate_then_up``: gate_up stored as two halves of ``n_stored / 2`` rows (ATOM's own tensors), row group ``rg``
-    at ``gate_then_up_row_group``; then the dword's other row group is a row group of the same half, not the paired
-    gate / up one (``shares_scale_dword``). ``n_stored`` / ``k_stored``: the slot's stored rows and K. Ints, tensors
-    or traced values (``LineMoE``'s issue helpers, ``moe._w_issue`` / ``_s_issue`` / ``_code``, call it).
+    ``gate_mode`` (aiter's ``GateMode``, or None for the down projection): ``SEPARATED``, gate_up stored as two halves
+    of ``n_stored / 2`` rows (ATOM's own tensors), row group ``rg`` at ``separated_row_group``; then the dword's other
+    row group is a row group of the same half, not the paired gate / up one (``shares_scale_dword``).
+    ``n_stored`` / ``k_stored``: the slot's stored rows and K. Ints, tensors or traced values (``LineMoE``'s issue
+    helpers, ``moe._w_issue`` / ``_s_issue`` / ``_code``, call it).
     """
-    prg = gate_then_up_row_group(rg, n_stored // 2) if is_gate_then_up else rg
+    prg = separated_row_group(rg, n_stored // 2) if _separated(gate_mode) else rg
     unit = prg * (k_stored // 128) + st
     dword = ((prg // 2) * (scale_k_stored(k_stored) // 256) + st // 2) * 64
     byte = 2 * (st % 2) + prg % 2
     return unit, dword, byte
 
 
-def shares_scale_dword(is_gate_then_up: bool) -> bool:
-    """Whether row groups ``2 j`` and ``2 j + 1`` (a gate / up pair) read one scale dword (``expert_address``): in the
-    interleaved layout; not in gate-then-up halves, where they lie ``n_stored / 32`` row groups apart.
+def shares_scale_dword(gate_mode) -> bool:
+    """Whether row groups ``2 j`` and ``2 j + 1`` (a gate / up pair) read one scale dword (``expert_address``): in
+    ``GateMode.INTERLEAVE`` (and the down projection, ``None``); not in ``GateMode.SEPARATED`` halves, where they lie
+    ``n_stored / 32`` row groups apart.
     """
-    return not is_gate_then_up
+    return not _separated(gate_mode)
 
 
 def padded(n: int) -> int:

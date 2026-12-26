@@ -22,7 +22,8 @@ q is ``softmax(l / T)`` over the WHOLE vocab, ``l`` the Markov logits -- no
 reach cut, no top-n, no top-k / top-p on the draft side (the verify still
 filters the target: p_f is `Sampler`'s) -- and a token is drawn by the
 exponential race ``x = argmax_v ((l_v - M) / T - log E_v)``, ``E_v ~ Exp(1)``
-keyed by (seed, position, row, global id), which is a draw from q. Everything
+keyed by (seed, position, row, global id) (`_race_noise`: Philox4x32 at that
+counter), which is a draw from q. Everything
 is taken relative to a max, so it holds at any sampled temperature: a tile
 keys ``(l - m) / T - log E`` on its own max ``m``, and the tiles and then the
 ranks combine with ``(m - M) / T`` added (0 at the max). Each TP rank races
@@ -31,7 +32,12 @@ and id, ``l`` there, its shard's max ``l`` and ``sum exp((l - max) / T)``),
 from which every rank alike takes the winner, the row's max ``M``, ``log Z``
 and ``q(x) = exp((l_x - M) / T - log Z)``. No rank ever holds a q row: the
 verify reads this rank's shard of ``l`` back (`RaceStore.logits`, by race
-row) with ``(M, log Z)``, and forms ``q`` by the same expression.
+row) with ``(M, log Z)``, and forms ``q`` by the same expression. The fused
+V4.1 draft head (``deepseek_v41/mono/kernels/draft_head``, ``race``) races
+the same way on tasks that are these tiles (``BLOCK_V`` ids of the shard
+each): from the same logits and seed it draws the same ids bit for bit
+(``ATOM_MONO_CHECK`` checks it: `race_sample_block` with
+``has_stored_logits`` on the logits the head stored).
 
 Per position one launch (`_race_step`): the previous position's winner from
 the ranks' records, the Markov GEMV, ``l`` stored, each tile's race best and
@@ -210,20 +216,43 @@ def race_work(
 
 
 @triton.jit
-def _exp1(r):
-    """Exp(1) of a Philox word: U = (r + 1/2) / 2^32, E = -log U, the upper
-    half taken as -log1p(-b), b = 1 - U, so E keeps its relative precision
-    where it is small (the race's far tail)."""
-    ru = r.to(tl.uint32, bitcast=True)
-    hi = ru >= 0x80000000
-    v = (
-        tl.where(hi, 0xFFFFFFFF - ru, ru).to(tl.float32) + 0.5
-    ) * 2.3283064365386963e-10
-    e_lo = -tl.log(v)
-    e_hi = tl.where(
-        v < 0.00390625, v * (1.0 + v * (0.5 + v * 0.3333333333)), -tl.log(1.0 - v)
+def _exp_var(word):
+    """``atom.mono.device.race.exp_var(word, bits=32)`` of a Philox word, op
+    for op: E = -log2 U (an exponential variable in log2 units), U = (k +
+    1/2) 2^-32 for the whole word k, so E spans about 26 nats; the upper
+    half from x = 1 - U (``~word`` for k), by its series below 2^-5. The
+    constants are literals (log2 e here, ln 2 in `_race_keys`): a module
+    global a kernel reads is compared on every launch."""
+    w = word.to(tl.int32, bitcast=True)
+    up = w < 0
+    x = (tl.where(up, -1 - w, w).to(tl.float32) + 0.5) * 2.3283064365386963e-10
+    lg = -tl.log2(tl.where(up, 1.0 - x, x))
+    ser = tl.fma(
+        x, tl.fma(x, tl.fma(x, tl.fma(x, 0.2, 0.25), 0.3333333333333333), 0.5), 1.0
     )
-    return tl.where(hi, e_hi, e_lo)
+    return tl.where(up & (x < 0.03125), x * ser * 1.4426950408889634, lg)
+
+
+@triton.jit
+def _race_noise(seed, offsets):
+    """-log2(E) of each id's noise at its int64 counter ``offsets``: E =
+    `_exp_var` of ``tl.randint(seed, offsets)``, the first word of
+    Philox4x32-10 at the counter's (low, high) words under the sign-extended
+    int32 ``seed`` -- the fused draft head's (``draft_head.race_noise``), bit
+    for bit. ``E ln 2`` is Exp(1), so
+    ``-log E`` is a standard Gumbel up to the constant ``log ln 2``, which no
+    race key's order sees."""
+    return -tl.log2(_exp_var(tl.randint(seed, offsets)))
+
+
+@triton.jit
+def _race_keys(rel, greedy, seed, offsets):
+    """Each id's race key from ``rel = (l - m) / T`` on its tile's max m:
+    ``rel - log E`` (``fma(-log2 E, ln 2, rel)``, `_race_noise`), ``rel``
+    itself for a greedy row. Its argmax over the tile, moved by ``(m - M) /
+    T`` as the tiles and ranks combine, is a draw from ``softmax(l / T)``."""
+    noise = _race_noise(seed, offsets)
+    return tl.where(greedy[:, None], rel, tl.fma(noise, 0.6931471805599453, rel))
 
 
 @triton.jit
@@ -344,6 +373,7 @@ def _race_step(
     BLOCK_V: tl.constexpr,
     BLOCK_K: tl.constexpr,
     V_TILES_POW2: tl.constexpr,
+    HAS_STORED_LOGITS: tl.constexpr = False,
 ):
     tile = tl.program_id(0)
     row_tile = tl.program_id(1)
@@ -379,36 +409,38 @@ def _race_step(
                 row_stats_ptr,
                 stride_q,
             )
-    vals = markov_logits_tile_of(
-        prev,
-        base_ptr,
-        w1_ptr,
-        w2_ptr,
-        base_ptr,
-        tile,
-        offs_row,
-        offs_v,
-        row_mask,
-        v_mask,
-        markov_rank,
-        stride_base_row,
-        stride_w1,
-        0,
-        stride_w2,
-        vocab_offset,
-        BLOCK_ROW,
-        BLOCK_V,
-        BLOCK_K,
-        False,
-    )
     race_base = tl.load(race_row_base_ptr + offs_row, mask=row_mask, other=-1)
     race_row = (race_base + position).to(tl.int64)
     raced = row_mask & (race_base >= 0)
-    tl.store(
-        logits_store_ptr + race_row[:, None] * vocab_shard + offs_v[None, :],
-        vals,
-        mask=raced[:, None] & v_mask[None, :],
-    )
+    logits_at = logits_store_ptr + race_row[:, None] * vocab_shard + offs_v[None, :]
+    if HAS_STORED_LOGITS:
+        # ``l`` as another draft stored it (0 off a race row): the fused
+        # draft head's, raced again under ``ATOM_MONO_CHECK``
+        vals = tl.load(logits_at, mask=raced[:, None] & v_mask[None, :], other=0.0)
+    else:
+        vals = markov_logits_tile_of(
+            prev,
+            base_ptr,
+            w1_ptr,
+            w2_ptr,
+            base_ptr,
+            tile,
+            offs_row,
+            offs_v,
+            row_mask,
+            v_mask,
+            markov_rank,
+            stride_base_row,
+            stride_w1,
+            0,
+            stride_w2,
+            vocab_offset,
+            BLOCK_ROW,
+            BLOCK_V,
+            BLOCK_K,
+            False,
+        )
+        tl.store(logits_at, vals, mask=raced[:, None] & v_mask[None, :])
     # the tile's race, on its own max: (l - m) / T - log E
     lm = tl.where(v_mask[None, :], vals, float("-inf"))
     tile_max = tl.max(lm, axis=1)
@@ -420,8 +452,7 @@ def _race_step(
         + offs_row[:, None].to(tl.int64) * vocab_size
         + gid[None, :].to(tl.int64)
     )
-    e = _exp1(tl.randint(seed, offsets))
-    key = tl.where(greedy[:, None], rel, rel - tl.log(e))
+    key = _race_keys(rel, greedy, seed, offsets)
     key = tl.where(v_mask[None, :], key, float("-inf"))
     tile_key = tl.max(key, axis=1)
     hit = (key == tile_key[:, None]) & v_mask[None, :]
@@ -534,13 +565,16 @@ def race_sample_block(
     work: RaceWork,
     vocab_start: int,
     tp_group,
+    has_stored_logits: bool = False,
 ) -> None:
     """The race draft of a ``num_draft``-position block over this rank's
     vocab shard: ``out[:, k]`` drawn from ``softmax(logits_k / T)`` chained
     from ``anchor_ids``; position k's one-entry q row at ``q_row_base + k``
     and its dense q at the race row ``work.row_base + k``. Every rank writes
     the same ids, store rows and ``(M, log Z)``: the ranks' records cross by
-    the TP group's all-gather between the launches."""
+    the TP group's all-gather between the launches. ``has_stored_logits``:
+    the logits are those another draft already stored at the race rows
+    (``base_logits`` gives only the block's shape), raced again unchanged."""
     num_rows = base_logits.shape[0]
     if num_rows == 0:
         return
@@ -561,6 +595,7 @@ def race_sample_block(
         work,
         vocab_start,
         tp_group.world_size,
+        has_stored_logits,
     )
     gathered = None
     for k in range(block.num_draft):
@@ -591,8 +626,10 @@ class RaceBlock:
         work,
         vocab_start,
         tp_size,
+        has_stored_logits=False,
     ):
         self.num_rows, self.num_draft, self.vocab_shard = base_logits.shape
+        self.has_stored_logits = has_stored_logits
         self.args = (
             base_logits,
             anchor_ids,
@@ -670,6 +707,7 @@ class RaceBlock:
             BLOCK_V=BLOCK_V,
             BLOCK_K=BLOCK_K,
             V_TILES_POW2=self.v_tiles_pow2,
+            HAS_STORED_LOGITS=self.has_stored_logits,
             num_warps=geo.num_warps,
             num_stages=2,
         )

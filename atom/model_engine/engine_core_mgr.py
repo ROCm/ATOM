@@ -340,14 +340,13 @@ class CoreManager:
     # No prefix router, and so no backlog ledger, unless __init__ builds one.
     _prefix_router = None
     # What a cached prefix is credited by, narrowed by the engines' READY
-    # (`_narrow_prefix_credit`); immutable, replaced rather than changed.
+    # (`_narrow_prefix_credit`); immutable, replaced rather than changed. No
+    # session moves unless a pool-sharing connector sets a margin (`move`).
     _prefix_credit = PrefixCredit()
     # What `_get_dp_policy` builds its session policy with; chosen at startup
     # (`dp_routing/prefix_owner.py`).
     _session_policy = SessionPolicy
     _backlog = None
-    # No session moves unless a pool-sharing connector sets a margin.
-    _session_migrate_margin = None
     _bp_offline_batch = False
     _bp_dispatch_paused = False
     _input_send_lock = Lock()
@@ -461,24 +460,27 @@ class CoreManager:
         self._dp_lb_req_equiv = envs.ATOM_DP_LB_REQ_EQUIV
         self._dp_session_affinity_enabled = envs.ATOM_DP_SESSION_AFFINITY
         # Session id -> rank whose local prefix cache owns the session. Owners
-        # are immutable for the lifetime of the process: moving one turn to a
-        # light rank discards the dominant optimization in agentic workloads,
-        # namely reuse of the accumulated conversation prefix.
+        # are kept for the lifetime of the process: moving one turn to a light
+        # rank discards the dominant optimization in agentic workloads, namely
+        # reuse of the accumulated conversation prefix. The exception is a KV
+        # connector whose ranks share a pool and set `session_migrate_margin`
+        # (umbp_pool, mooncake_store): the history follows the session, so a
+        # session may move off a crowded owner (`SessionPolicy`).
         self._dp_session_owners: dict[str, int] = {}
-        # Last prompt length observed for each sticky session.  A later turn on
-        # the same owner normally reuses the old prompt, so only its positive
-        # growth is new prefill debt -- plus, for a state resumed only at a
-        # checkpoint or replayed below the hit, what a resume cannot restore
-        # of it (`_resumable_local`).
-        # Keeping this small scalar per session avoids charging the complete
-        # cached conversation on every turn.
+        # Last prompt length observed for each sticky session. A later turn is
+        # credited the part of it the new prompt still starts with
+        # (`SessionPolicy._history`), so only new or changed tokens are prefill
+        # debt, not the complete cached conversation on every turn -- plus, for
+        # a state resumed only at a checkpoint or replayed below the hit, what
+        # a resume cannot restore of it (`_resumable_local`).
         self._dp_session_prompt_tokens: dict[str, int] = {}
         self._dp_route_counters = {
             "affinity_new_total": 0,
             "affinity_owner_hit_total": 0,
-            # Kept as an explicit invariant/metric: strict affinity must leave
-            # this at zero. It makes an accidental reintroduction of spill
-            # visible in benchmark artifacts.
+            # Kept as an explicit invariant/metric: strict affinity (no
+            # connector `session_migrate_margin`) must leave this at zero. It
+            # makes an accidental reintroduction of spill visible in benchmark
+            # artifacts.
             "affinity_spill_total": 0,
             "affinity_parent_ignored_total": 0,
             "explicit_total": 0,
@@ -493,16 +495,22 @@ class CoreManager:
         # lockstep step time the request adds). Created only when
         # this manager actually routes between eligible DP ranks.
         self._prefix_router = self._build_prefix_router(config)
+        sharing = KVConnectorFactory.pool_sharing(config)
+        if (
+            sharing is not None
+            and sharing.session_migrate_margin is not None
+            and self._dp_session_affinity_enabled
+        ):
+            # Sessions may move: the answer they move by, its tier (an offload
+            # Store's; None for a copied pool) narrowed by READY with the rest
+            # of the credit.
+            self._prefix_credit = PrefixCredit(move=sharing)
         self._session_policy = session_policy(
             config,
             session_affinity=self._dp_session_affinity_enabled,
             routable_engines=self._routable_engine_count,
             load_reqs=lambda: self._rank_reqs,
             label=label,
-        )
-        sharing = KVConnectorFactory.pool_sharing(config)
-        self._session_migrate_margin = (
-            sharing.get("session_migrate_margin") if sharing else None
         )
         # The ledger holds each rank's reported prefill backlog and the charges
         # it does not cover yet (`EngineCoreRequestType.PREFILL_BACKLOG`).
@@ -897,6 +905,11 @@ class CoreManager:
         """`PrefixCredit.resumable_local`, read per placement so a session
         policy built before READY sees the narrowing."""
         return self._prefix_credit.resumable_local(tokens)
+
+    def _move_credit(self, held: int, history: int, num_prompt: int) -> int:
+        """`PrefixCredit.move_credit`, read per placement like
+        `_resumable_local`."""
+        return self._prefix_credit.move_credit(held, history, num_prompt)
 
     def _wait_for_all_ready_signals(self):
         """Wait for READY signals from all DP ranks in parallel (no timeout)."""
@@ -1360,7 +1373,7 @@ class CoreManager:
             # away from its prefix copies it from another rank's pool instead
             # of recomputing it.
             sharing = KVConnectorFactory.pool_sharing(config)
-            if sharing and sharing.get("loads"):
+            if sharing and sharing.copies:
                 tier = OffloadTierProfile(
                     loads=True, min_load_tokens=0, load_chunk_tokens=1
                 )
@@ -1882,8 +1895,7 @@ class CoreManager:
             if not isinstance(policy, SessionPolicy):
                 # Moving a session is worth it only where its history moves
                 # along: the ranks share their pools, and a margin was set.
-                margin = self._session_migrate_margin
-                migrate = margin is not None
+                move = self._prefix_credit.move
                 policy = self._session_policy(
                     self._select_dp_rank_locked,
                     self._select_new_session_rank_locked,
@@ -1891,9 +1903,14 @@ class CoreManager:
                     self._dp_session_prompt_tokens,
                     self._routable_engine_count,
                     self._record_ignored_parent,
-                    rank_reqs=(lambda: self._rank_reqs) if migrate else None,
-                    margin=margin if migrate else 0.1,
+                    rank_reqs=None if move is None else lambda: self._rank_reqs,
+                    margin=0.1 if move is None else move.session_migrate_margin,
                     resumable_local=self._resumable_local,
+                    move_credit=(
+                        None
+                        if self._prefix_credit.move_tier is None
+                        else self._move_credit
+                    ),
                 )
         elif policy is None or type(policy) is not LoadPolicy:
             policy = LoadPolicy(self._select_dp_rank_locked)

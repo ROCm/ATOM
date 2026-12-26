@@ -9,9 +9,9 @@ BF16 -> the tensor. ATOM quantizes the target's attention and GDN projections on
 bit for bit. GDN ``in_proj_b`` / ``in_proj_a`` are retained as GDNCore's bf16 b / a (``gdn_ba``): ``bf16(E4M3 x
 scale)`` where ATOM runs them FP8, as stored where it keeps them BF16 (the block-FP8 checkpoint).
 The PLE layer is loaded as a delta layer: its PLE block runs Native. Target experts: for the Quark checkpoint
-``native_experts`` binds ATOM's own MXFP4 tensors in place (intermediate unpadded, gate-then-up halves);
-``own_experts`` builds Mono's padded, interleaved A8W4 copy only with ``ATOM_QWEN38_MONO_NATIVE_EXPERTS=0`` or when
-layer 0's tensors are out of that layout (a later layer out of it turns Mono off: ``MonoUnsupported``). For the
+``native_experts`` binds ATOM's own MXFP4 tensors in place (intermediate unpadded, aiter's ``GateMode.SEPARATED``);
+``own_experts`` builds Mono's padded A8W4 copy (``GateMode.INTERLEAVE``) only when layer 0's tensors are out of that
+layout (a later layer out of it turns Mono off: ``MonoUnsupported``). For the
 block-FP8 one ``fp8_experts_in_place`` binds ATOM's own tensors, plus the shared expert as one more block-FP8 slot.
 """
 
@@ -399,23 +399,20 @@ def own_experts(
 def native_experts(
     layer, index: int, geo, args
 ) -> tuple[dict[str, torch.Tensor] | None, str]:
-    """ATOM's own expert tensors of target layer ``index`` (``layer.mlp.experts``), for Mono to read in place
-    (``ATOM_QWEN38_MONO_NATIVE_EXPERTS``, default on; the programs then plan ``moe.MXFP4_ATOM``) instead of keeping
-    its own ~1.6 GB/layer copy, which the KV pool gets back.
+    """ATOM's own expert tensors of target layer ``index`` (``layer.mlp.experts``), for Mono to read in place (the
+    programs then plan ``GateMode.SEPARATED``) instead of keeping its own ~1.6 GB/layer copy, which the KV pool gets
+    back.
 
     Read only from ATOM's ``Mxfp4MoEMethod`` itself (not a subclass: ``MegaMxfp4MoEMethod`` releases these tensors)
     on its FlyDSL fused_moe path: not gfx1250, gate / up not interleaved (``is_guinterleave``), not the Triton layout
     (``use_triton``), both weights shuffled (``w13_weight`` / ``w2_weight.is_shuffled``). It then holds E + 1 slots
-    (the shared expert fused last), the intermediate unpadded, gate-then-up rows, aiter
-    ``shuffle_weight(layout=(16, 16))`` weights (each 16-row block the same bytes as in the interleaved layout) and
+    (the shared expert fused last), the intermediate unpadded, ``GateMode.SEPARATED`` gate / up rows, aiter
+    ``shuffle_weight(layout=(16, 16))`` weights (each 16-row block the same bytes as in ``GateMode.INTERLEAVE``) and
     ``shuffle_scale`` codes (K / 32 padded to 8): ``aiter_moe.expert_address``. -> (tensors under ``args`` names, "")
     or (None, why Mono keeps its own copy).
     """
     from atom.model_ops.moe import Mxfp4MoEMethod
-    from atom.utils import envs
 
-    if not envs.ATOM_QWEN38_MONO_NATIVE_EXPERTS:
-        return None, "ATOM_QWEN38_MONO_NATIVE_EXPERTS=0"
     moe = layer.mlp.experts
     method = moe.quant_method
     if type(method) is not Mxfp4MoEMethod:

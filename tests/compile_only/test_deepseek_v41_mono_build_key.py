@@ -161,7 +161,8 @@ BUILDS = {
     ),
     "dh": (
         dh.build_draft_head,
-        dh.ABI,
+        # a race build takes the race's arguments too (``dh.RACE_ABI``)
+        dh.abi_for,
         dh.DraftHeadBuild(
             requests=1, positions=5, vocab_shard_size=2048, hidden=4096, rank_r=256
         ),
@@ -182,6 +183,8 @@ BUILDS = {
             "timeline": True,
             "ep": 2,
             "moe_tp": 2,
+            "race": True,
+            "greedy_eps": 1e-5,
         },
     ),
     "dc": (
@@ -204,6 +207,8 @@ CASES = [(b, f) for b, (_, _, _, other) in BUILDS.items() for f in sorted(other)
 
 def _compile(build: str, key) -> None:
     builder, abi = BUILDS[build][:2]
+    if callable(abi):
+        abi = abi(key)
     with compile_only():
         builder(key)(*abi.zeros())
 
@@ -287,6 +292,9 @@ def test_one_field_changed_is_a_new_binary(cache, base_entries, build, name):
     if (build, name) == ("k1", "normed_out"):
         # an indexer layer's normed rows (``AttnPreBuild.normed_out``)
         base = dataclasses.replace(base, feeds_index=True)
+    if (build, name) == ("dh", "greedy_eps"):
+        # the greedy cut is the race's (`DraftHeadBuild.race`)
+        base = dataclasses.replace(base, race=True)
     if (build, name) == ("k1", "embed_in"):
         # layer 0 reads the embedding: it owes no post to fold
         base = dataclasses.replace(base, fold=False)
@@ -321,3 +329,67 @@ def test_moe_symbol_names_its_parallel_program(fields, tag):
     """A standalone K2b's symbol tells apart the programs its key does: the MoE
     TP under DP attention (``dtp``) is not the TP attention's (``tp``)."""
     assert MoeBuild(tokens=6, **fields).parallel == tag
+
+
+def test_a_head_task_is_one_race_tile():
+    """One task of the race head (one block) is one `race_sample` tile, where
+    the head draws `race_sample`'s ids bit for bit."""
+    from atom.model_ops.dspark_markov_stage1 import BLOCK_V
+
+    assert dh.RACE_TASK_ROWS == BLOCK_V
+
+
+def test_a_race_head_build_is_refused_where_it_cannot_race():
+    """A race build races one `race_sample` tile a task and sits outside DP
+    attention's layout: a shard of two blocks a task (DSv4.1 at TP2) and a DP
+    attention key are refused; the same keys without the race are not
+    refused for it. A K split the plain head takes, the race build does not."""
+    common = {"requests": 4, "positions": 5, "hidden": 4096, "rank_r": 256}
+    two_blocks = dict(vocab_shard_size=64640, tp=2, **common)
+    dp_attention = dict(vocab_shard_size=16160, tp=1, moe_tp=2, **common)
+    race_tp8 = dh.DraftHeadBuild(vocab_shard_size=16160, tp=8, race=True, **common)
+    assert race_tp8.blocks == 1 and race_tp8.refusal() is None
+    key = dh.DraftHeadBuild(race=True, **two_blocks)
+    assert key.blocks == 2
+    tile = "race: a task one race tile (race_sample's BLOCK_V = WAVES RG ids)"
+    assert key.refusal() == tile
+    assert dh.DraftHeadBuild(**two_blocks).refusal() is None
+    # DSv4.1 at TP8: its measured K split (``lm_head.tuning``) is the plain
+    # head's; a race build keeps a wave a row group, a task one tile
+    v41 = dict(two_blocks, vocab_shard_size=16160, tp=8, hidden=5120)
+    assert dh.DraftHeadBuild(**v41).k_split == 2
+    race_v41 = dh.DraftHeadBuild(race=True, **v41)
+    assert (race_v41.k_split, race_v41.task_rows) == (1, dh.RACE_TASK_ROWS)
+    assert race_v41.tasks == -(-16160 // dh.RACE_TASK_ROWS)
+    assert race_v41.refusal() is None
+    # ``race_reduce_rows`` publishes row r from CTA r: more rows than tasks (possible
+    # without ``from_state``, which refuses it itself) is refused
+    many_rows = dh.DraftHeadBuild(
+        requests=4, positions=5, vocab_shard_size=1024, hidden=256, rank_r=32, tp=2
+    )
+    assert many_rows.num_tokens > many_rows.tasks and many_rows.refusal() is None
+    assert (
+        dataclasses.replace(many_rows, race=True).refusal()
+        == "race: a row's record a CTA (``race_reduce_rows``)"
+    )
+    key = dh.DraftHeadBuild(race=True, **dp_attention)
+    assert key.peer.dp_attention
+    assert key.refusal() == "race: its records' rest past every tagged region, not DP's"
+    assert dh.DraftHeadBuild(**dp_attention).refusal() is None
+
+
+def test_a_race_head_holds_its_mailbox_contract():
+    """A race build's puts and polls are what `draft_head_regions` declares,
+    at DSv4.1's TP8 shard (the race's geometry: no K split)."""
+    from atom.models.deepseek_v41.mono import contract
+
+    key = dh.DraftHeadBuild(
+        requests=4,
+        positions=5,
+        vocab_shard_size=16160,
+        hidden=5120,
+        rank_r=256,
+        tp=8,
+        race=True,
+    )
+    contract.check_draft_head((key, None))

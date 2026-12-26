@@ -444,7 +444,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # every decode step pulls every peer's experts. Off: DWDP is for prefill.
     "ATOM_DWDP_AGGREGATED": lambda: os.getenv("ATOM_DWDP_AGGREGATED", "0") == "1",
     # Place a new agent session on the lightest DP rank, then keep every later
-    # request on that immutable cache owner. Existing sessions never spill;
+    # request on that cache owner. Existing sessions spill only when the KV
+    # connector sets session_migrate_margin (its ranks share a pool);
     # child correlation ids are independently load-placed rather than
     # inheriting their parent's owner.
     "ATOM_DP_SESSION_AFFINITY": lambda: (
@@ -913,13 +914,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Fused decode for measured model/deployment/step geometries. Unsupported
     # configurations and forwards keep the production path. 0 disables it.
     "ATOM_MONO_ENABLE": lambda: os.getenv("ATOM_MONO_ENABLE", "1") == "1",
-    # Qwen3.8 Mono: the target's MoE reads ATOM's own MXFP4 expert tensors in
-    # place, so Mono keeps no ~1.6 GB/layer copy and the KV pool gets it back.
-    # 0: Mono's own padded, gate/up interleaved copy.
-    "ATOM_QWEN38_MONO_NATIVE_EXPERTS": lambda: os.getenv(
-        "ATOM_QWEN38_MONO_NATIVE_EXPERTS", "1"
-    )
-    == "1",
     # GLM-5.2 mono: run the "full" indexer layers (18 of 78) through the fused
     # MonoKernel (atom/models/glm52/mono/kernels/{kernel,layout,op}.py, built
     # with with_indexer=True), which does index Q/K/W projection, paged FP8
@@ -1139,8 +1133,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 8-word record a row) cross the TP ranks by aiter's custom all-gather
     # wherever the TP group's communicator takes them, whatever
     # ATOM_USE_CUSTOM_ALL_GATHER says (race_sample.race_custom_gather). On by
-    # default; "0" sends them through RCCL. Read when the drafter binds its
-    # target.
+    # default; "0" sends them through RCCL. A block the fused V4.1 draft head
+    # races crosses the ranks inside that launch and reads neither. Read when
+    # the drafter binds its target.
     "ATOM_SPEC_LOSSLESS_RACE_CUSTOM_GATHER": lambda: _flag_env(
         "ATOM_SPEC_LOSSLESS_RACE_CUSTOM_GATHER", "1"
     ),

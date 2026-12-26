@@ -1430,29 +1430,13 @@ deployment above uses vLLM + RCCL/RoCE RDMA.
 
 ### A.1 Scope and limitations
 
-ATOM and the current RDMA backend cannot be directly combined:
+Ray uses `ATOMReplicaManager` with `policy.generation_backend: atom` and `policy.generation.atom_cfg.transport: ray_http`. The default `fifo` transport uses `AtomEngine`.
 
-- `policy.generation_backend: atom` creates `ATOMReplicaManager`.
-- The current ATOM manager does not initialize the 9-rank RCCL weight group or RDMA receiver.
-- ATOM configs cannot set `weight_sync.backend: rdma`.
-- Two-node ATOM must use `shared_folder`; same-node can use `auto`.
-
-`weight_sync.backend: auto` selection rules:
-
-- Same node, ATOM TP=1, 8 replicas matching 8 actor workers: ZMQ CUDA-IPC.
-- Same node, ATOM TP=2, 4 replicas (fewer than 8 actor workers): falls back to safetensors.
-- ATOM and trainer on different nodes: falls back to safetensors.
-
-Qwen3-30B-A3B currently recommends ATOM TP=2, so the stable path is:
-
-```text
-Megatron BF16 shard
-  -> actor aggregates and converts to HF names
-  -> safetensors export
-  -> ATOM TP=2 x 4 replicas reload
-```
-
-Do not label this path as RDMA, and do not expect `NET/IB/.../GDRDMA` in the log.
+- Colocated replicas require internal DP=1. Setup rejects an actor count that is not divisible by TP. Eight actors can serve eight TP=1 replicas or four TP=2 replicas. The `auto` backend uses ZMQ CUDA-IPC.
+- Each ATOM replica exposes one receiver. The actor on its first GPU sends buckets while the other actors still participate in weight gathering. The replica distributes each bucket across its GPUs.
+- For separate training and rollout workers, explicitly select `shared_folder` with a directory accessible to both groups, or select `rdma` with an engine that supports the RDMA weight receiver. The cross-node `auto` fallback needs HTTP reload, which the ATOM manager does not implement.
+- To keep the initial Ray ATOM rollout weights, set `weight_sync.enabled: false` and either set `policy.generation.vllm_cfg.sleep_level: 1` or disable `enable_sleep_mode`. Level 1 releases only the KV cache. Level 2 discards the weights and requires synchronization, so setup rejects it when sync is off.
+- Send weights to ATOM without trainer-side FP8 quantization. Configure online quantization on the rollout side if needed.
 
 ### A.2 Deployment topology
 
@@ -1474,8 +1458,8 @@ The same GPUs alternate between rollout and training:
 2. Generates responses and records MoE router logits.
 3. ATOM sleeps to level 2, releasing reclaimable memory.
 4. Megatron uses R3 distribution replay to compute log-prob and update parameters.
-5. Actor exports HF safetensors.
-6. ATOM wakes, reloads new parameters, restores KV cache.
+5. ATOM wakes its weights. Actors gather HF-named parameters and send buckets over IPC.
+6. ATOM loads the buckets and restores the KV cache.
 
 A single node hosting ATOM CUDA graphs, Megatron parameters, and the distributed
 optimizer simultaneously has significantly higher memory pressure than the two-node
@@ -1517,7 +1501,11 @@ PY
 Expected: `atom.__file__` under `/workspace/ATOM/atom/`, not an unexpected site-packages
 version.
 
-ATOM TP>1 requires these environment variables:
+For ATOM TP>1 the Ray launcher defaults to disabling custom all-reduce.
+When disabled, it also selects RCCL for all-gather unless the driver sets
+`ATOM_USE_CUSTOM_ALL_GATHER`. The engine option `disable_custom_all_reduce`
+takes precedence over `ATOMRL_DISABLE_CUSTOM_AR`. This example sets both
+communication options explicitly for compatibility with older launchers.
 
 ```bash
 export ATOMRL_DISABLE_CUSTOM_AR=1
@@ -1573,6 +1561,8 @@ policy:
       attention_backend: flash
   generation:
     atom_cfg:
+      transport: ray_http
+      data_parallel_size: 1
       tensor_parallel_size: 2
       expert_parallel_size: 1
       kv_cache_dtype: fp8
@@ -1658,6 +1648,8 @@ export LOG=/runtime/logs/qwen3-30b-a3b-atom-smoke3.log
 export CKPT_DIR=/runtime/ckpts/qwen3-30b-a3b-atom-smoke3
 export WEIGHT_SYNC_BACKEND=auto
 export RESUME_OVERRIDE=false
+# Disable expandable segments for IPC on this ROCm stack.
+export PYTORCH_ALLOC_CONF="" PYTORCH_CUDA_ALLOC_CONF=""
 
 bash /workspace/ATOM/atomrl/examples/GRPO/run_grpo.sh
 '
@@ -1677,7 +1669,10 @@ Ray ATOM rollout ready: 4 colocated replicas
 R3Manager: router recording ENABLED
 ```
 
-With TP=2 x 4, weight sync should show safetensors export/reload logs, not RDMA logs.
+For colocated TP=2 x 4 with `auto`, check the transport used on each step.
+For CUDA IPC, check the bucket and weight counts in `ATOM online weight reload`.
+For shared memory, check the parameter count in `load_weights_via_shm: done`.
+For explicit `shared_folder`, check `reloaded weights from`.
 Each step must output `callbacks: step=N`.
 
 Check:
@@ -1685,7 +1680,7 @@ Check:
 ```bash
 source "$HOME/qwen3-rdma-node.env"
 LOG="$RUNTIME_HOST_DIR/logs/qwen3-30b-a3b-atom-smoke3.log"
-grep -aE "ATOMReplicaManager|Ray ATOM rollout ready|reloaded weights|callbacks: step=" "$LOG" | tail -30
+grep -aE "ATOMReplicaManager|Ray ATOM rollout ready|ATOM online weight reload|load_weights_via_shm: done|reloaded weights|callbacks: step=" "$LOG" | tail -30
 grep -aiE "Traceback|OutOfMemory|illegal memory access|ca_comm|=nan" "$LOG" | tail
 ```
 

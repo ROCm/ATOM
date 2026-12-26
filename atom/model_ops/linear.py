@@ -21,6 +21,7 @@ from aiter import (
 
 # import torch.distributed as dist
 from aiter.dist.parallel_state import get_tp_group
+from aiter.jit.utils.build_targets import is_gfx1250_family
 from aiter.jit.utils.torch_guard import torch_compile_guard
 from aiter.ops.quant import per_group_quant_hip
 from aiter.tuned_gemm import tgemm
@@ -86,7 +87,7 @@ def _mxfp4_n32k4_backend() -> bool:
         return False
     from aiter.jit.utils.chip_info import get_gfx_runtime
 
-    return get_gfx_runtime() == "gfx1250"
+    return is_gfx1250_family(get_gfx_runtime())
 
 
 def uses_mxfp4_n32k4_scale(layer: nn.Module) -> bool:
@@ -412,7 +413,7 @@ def use_mxfp4_preshuffle_triton_gemm(
         from aiter.jit.utils.chip_info import get_gfx_runtime
 
         arch = get_gfx_runtime()
-    return arch == "gfx1250" or (
+    return is_gfx1250_family(arch) or (
         use_triton_gemm() and gemm_afp4wfp4_preshuffle is not None
     )
 
@@ -874,7 +875,7 @@ def weight_is_stored_preshuffled(
         from aiter.jit.utils.chip_info import get_gfx
 
         gfx = get_gfx()
-        return gfx == "gfx1250" or (
+        return is_gfx1250_family(gfx) or (
             envs.ATOM_GROUP32_WEIGHT_PRESHUFFLE and gfx == "gfx950"
         )
     quant_value = quant_type.value
