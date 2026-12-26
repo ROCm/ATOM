@@ -189,7 +189,7 @@ from atom.utils.forward_context import (
     set_forward_context,
     set_kv_cache_data,
 )
-from atom.utils.gc_utils import freeze_gc_heap
+from atom.utils.gc_utils import freeze_gc_heap, gc_paused
 from atom.utils.h2d import PublicationOwner, PublicationRegistry, h2d_producer
 from atom.utils.region_graph import (
     FixedGraph,
@@ -5528,11 +5528,10 @@ class ModelRunner:
         def pause_gc():
             # No GC during capture: a finalizer's hipModuleUnload aborts it (HIP 900).
             gc.collect()
-            gc.disable()
             try:
-                yield
+                with gc_paused():
+                    yield
             finally:
-                gc.enable()
                 gc.collect()
 
         # Serving KV is already allocated. Prime before capture so request

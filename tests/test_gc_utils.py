@@ -23,6 +23,7 @@ from atom.utils.gc_utils import (
     arm_reclaim_watch,
     freeze_gc_heap,
     gc_census,
+    gc_paused,
     reclaim_watch,
     tune_gc,
     unfreeze_gc_heap,
@@ -56,6 +57,19 @@ def _leave_gc_as_found():
     gc_utils._reclaim_baseline, gc_utils._reclaim_warned = baseline, warned
     if was_enabled:
         gc.enable()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_a_pause_leaves_the_collector_as_it_found_it(enabled):
+    """A recorder pauses inside `ModelRunner`'s pause: turning the collector on
+    there would leave the rest of that capture unguarded."""
+    (gc.enable if enabled else gc.disable)()
+    with gc_paused():
+        assert not gc.isenabled()
+    assert gc.isenabled() is enabled
+    with pytest.raises(RuntimeError), gc_paused():
+        raise RuntimeError
+    assert gc.isenabled() is enabled
 
 
 def test_freezing_takes_the_live_heap_out_of_the_collectors_reach():
