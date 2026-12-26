@@ -105,8 +105,8 @@ def _token_map():
     return [i % TINY["engram_compressed_vocab_size"] for i in range(TINY["vocab_size"])]
 
 
-def _config(num_embeddings):
-    t = TINY
+def _config(num_embeddings, **settings):
+    t = {"norm_topk_prob": True, **TINY, **settings}
     return DSV41Config(
         vocab_size=t["vocab_size"],
         dim=t["dim"],
@@ -118,7 +118,7 @@ def _config(num_embeddings):
         n_activated_experts=t["n_activated_experts"],
         score_func=t["score_func"],
         route_scale=t["route_scale"],
-        norm_topk_prob=True,
+        norm_topk_prob=t["norm_topk_prob"],
         swiglu_limit=t["swiglu_limit"],
         q_lora_rank=t["q_lora_rank"],
         head_dim=t["head_dim"],
@@ -178,37 +178,14 @@ def _init(model, seed):
 
 
 @pytest.fixture
-def pair(reference, monkeypatch):
-    monkeypatch.setattr(reference, "NgramHashState", reference.NgramHashState)
+def make_pair(reference, monkeypatch):
+    """The reference and ours with the same weights, for `TINY` with some settings changed."""
     engram_ref = sys.modules["engram"]
     monkeypatch.setattr(
         engram_ref,
         "build_compressed_token_map",
         lambda tok: (_token_map(), TINY["engram_compressed_vocab_size"]),
     )
-    probe = engram_ref.EngramLayout.from_args(
-        reference.ModelArgs(**{**TINY, "engram_num_embeddings": (1,)})
-    )
-    rows = (sum(p for per_ngram in probe.primes[0] for p in per_ngram),)
-    args = reference.ModelArgs(**{**TINY, "engram_num_embeddings": rows})
-
-    previous = torch.get_default_dtype()
-    torch.set_default_dtype(torch.bfloat16)
-    try:
-        ref = reference.Transformer(args)
-    finally:
-        torch.set_default_dtype(previous)
-    with torch.no_grad():
-        _init(ref, 0)
-    # The reference holds BF16 weights here, so its linear layers take unquantized activations.
-    ours = DSV41Model(
-        _config(rows),
-        token_map=torch.tensor(_token_map()),
-        quant=QuantPoints(linear_act_fp8=False),
-    )
-    for name, t in ref.state_dict().items():
-        assert ours.state_dict()[name].dtype == t.dtype, name
-    ours.load_state_dict(ref.state_dict(), strict=True)
     monkeypatch.setattr(
         reference.ParallelHead,
         "forward",
@@ -216,21 +193,88 @@ def pair(reference, monkeypatch):
             x.float(), self.weight
         ),
     )
-    return ref, ours
+
+    def make(**settings):
+        probe = engram_ref.EngramLayout.from_args(
+            reference.ModelArgs(**{**TINY, "engram_num_embeddings": (1,)})
+        )
+        rows = (sum(p for per_ngram in probe.primes[0] for p in per_ngram),)
+        args = reference.ModelArgs(
+            **{**TINY, "engram_num_embeddings": rows, **settings}
+        )
+
+        previous = torch.get_default_dtype()
+        torch.set_default_dtype(torch.bfloat16)
+        try:
+            ref = reference.Transformer(args)
+        finally:
+            torch.set_default_dtype(previous)
+        with torch.no_grad():
+            _init(ref, 0)
+        # The reference holds BF16 weights here, so its linear layers take unquantized activations.
+        ours = DSV41Model(
+            _config(rows, **settings),
+            token_map=torch.tensor(_token_map()),
+            quant=QuantPoints(linear_act_fp8=False),
+        )
+        for name, t in ref.state_dict().items():
+            assert ours.state_dict()[name].dtype == t.dtype, name
+        ours.load_state_dict(ref.state_dict(), strict=True)
+        return ref, ours
+
+    return make
 
 
-def test_logits_match_the_reference_bit_for_bit(pair):
-    ref, ours = pair
+@pytest.fixture
+def pair(make_pair):
+    return make_pair()
+
+
+def _same_logits(ref, ours, seqlen):
     ids = torch.randint(
-        0, TINY["vocab_size"], (2, SEQLEN), generator=torch.Generator().manual_seed(1)
+        0, TINY["vocab_size"], (2, seqlen), generator=torch.Generator().manual_seed(1)
     )
 
     _, want, _ = ref(ids)
     with torch.no_grad():
         got = ours(ids)
 
-    assert got.shape == (2, SEQLEN, TINY["vocab_size"])
+    assert got.shape == (2, seqlen, TINY["vocab_size"])
     assert torch.equal(got, want), (got - want).abs().max()
+
+
+@pytest.mark.parametrize("seqlen", [SEQLEN, 3, 1])
+def test_logits_match_the_reference_bit_for_bit(pair, seqlen):
+    """One token is less than a compressed row at ratio 2: nothing to index and no compressed KV."""
+    _same_logits(*pair, seqlen)
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"score_func": "softmax"},
+        {"score_func": "sigmoid"},
+        {"norm_topk_prob": False},
+        {"swiglu_limit": 0.0},
+    ],
+    ids=lambda s: next(iter(s)) + "=" + str(next(iter(s.values()))),
+)
+def test_the_other_moe_settings_match_the_reference_too(make_pair, settings):
+    _same_logits(*make_pair(**settings), SEQLEN)
+
+
+def test_the_head_applied_to_the_returned_hidden_states_gives_the_logits(pair):
+    _, ours = pair
+    ids = torch.randint(
+        0, TINY["vocab_size"], (2, SEQLEN), generator=torch.Generator().manual_seed(5)
+    )
+
+    with torch.no_grad():
+        hidden = ours(ids, return_hidden=True)
+        logits = ours(ids)
+
+    assert hidden.dtype == torch.float32 and hidden.shape[-1] == TINY["dim"]
+    assert torch.equal(torch.nn.functional.linear(hidden, ours.head.weight), logits)
 
 
 def test_engram_hashes_match_the_reference(pair):

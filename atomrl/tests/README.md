@@ -48,6 +48,14 @@ repository root.
     `nvidia/OpenMathInstruct-2`), a writable Hugging Face cache (`HF_HOME`; a
     read-only mount fails), and takes about 18 minutes.
 
+  On a GPU, `unit/models/deepseek_v41/` needs more than either image has:
+  - `test_sparse_attention_kernel.py`, `test_mhc_kernel.py` and three cases of
+    `test_model_gpu.py` call `sparse_mla_dsv4_train(query_chunk=)` and
+    `mhc_pre_dsv4(pre_mix=)`, which come with ROCm/aiter#10302 and
+    ROCm/aiter#10303. With an older AITER they fail with a `TypeError`.
+  - `test_megatron_moe_gpu.py` needs Megatron-Core with the DeepSeek-V4 source
+    patches (`lumen/examples/dsv4/PATCHES.md`) and skips itself without them.
+
   The SonicMoE, grouped-GEMM and dispatch-overlap files listed under
   "Running" work on the release image.
 - **Import path.** The image also ships its own copy of `atom` and `atomrl`

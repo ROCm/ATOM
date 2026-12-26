@@ -10,7 +10,11 @@ import weakref
 
 import pytest
 import torch
-from atomrl.models.deepseek_v41.expert_replicas import copy_table, plan_replicas
+from atomrl.models.deepseek_v41.expert_replicas import (
+    copy_table,
+    expand_routing,
+    plan_replicas,
+)
 from atomrl.models.deepseek_v41.megatron_moe import (
     MegatronMoE,
     moe_config,
@@ -209,6 +213,118 @@ def test_a_replica_slot_loads_the_expert_it_hosts():
             "experts.linear_fc1.weight4", ep_rank=1, n_local=2, hosted=hosted
         )
     assert len([k for k in moe_keys(2, slots=2) if k.startswith("experts.")]) == 8
+
+
+class _Router(nn.Module):
+    def __init__(self, config, pg_collection, layer_number):
+        super().__init__()
+        self.n_experts = config.num_moe_experts
+
+    def routing(self, logits):
+        picked = torch.topk(logits, 2, dim=-1)[1]
+        routing_map = torch.zeros_like(logits, dtype=torch.bool).scatter(
+            1, picked, True
+        )
+        return logits.softmax(-1) * routing_map, routing_map
+
+
+class _Layer(nn.Module):
+    """What `MegatronMoE.__init__` touches of Megatron's MoE layer, routing tied scores."""
+
+    def __init__(self, config, layer_number, pg_collection):
+        super().__init__()
+        self.experts_built = config.num_moe_experts
+        self.router = _Router(config, pg_collection, layer_number)
+
+    def route(self, hidden):
+        return self.router.routing(hidden.new_zeros(len(hidden), self.router.n_experts))
+
+
+@pytest.fixture
+def megatron_stand_ins(monkeypatch):
+    """The modules `MegatronMoE.__init__` imports, for EP rank 1 of 4, and a `torch.topk` that
+    gives tied scores to the last experts."""
+
+    def module(name, **members):
+        m = types.ModuleType(name)
+        vars(m).update(members)
+        monkeypatch.setitem(sys.modules, name, m)
+        return m
+
+    parallel_state = module(
+        "megatron.core.parallel_state",
+        get_expert_model_parallel_rank=lambda: 1,
+        get_expert_model_parallel_world_size=lambda: 4,
+    )
+    for name in (
+        "megatron",
+        "megatron.core.models",
+        "megatron.core.models.gpt",
+        "megatron.core.transformer",
+    ):
+        module(name)
+    module("megatron.core", parallel_state=parallel_state)
+    module(
+        "megatron.core.models.gpt.moe_module_specs",
+        get_moe_module_spec=lambda **kw: kw,
+    )
+    module(
+        "megatron.core.process_groups_config",
+        ProcessGroupCollection=types.SimpleNamespace(
+            use_mpu_process_groups=lambda: None
+        ),
+    )
+
+    def build_module(spec, config, layer_number, pg_collection):
+        assert spec["num_experts"] == config.num_moe_experts
+        return _Layer(config, layer_number, pg_collection)
+
+    module("megatron.core.transformer.spec_utils", build_module=build_module)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: "cpu")
+    topk = torch.topk
+
+    def last_first(input, k, dim=-1, largest=True, sorted=True):
+        values, indices = topk(input.flip(dim), k, dim=dim, largest=largest)
+        return torch.return_types.topk((values, input.size(dim) - 1 - indices))
+
+    monkeypatch.setattr(torch, "topk", last_first)
+
+
+@dataclasses.dataclass
+class _TransformerConfig:
+    num_moe_experts: int = 8
+
+
+def test_the_built_router_gives_tied_scores_to_the_lowest_experts(megatron_stand_ins):
+    moe = MegatronMoE(_TransformerConfig(), layer_number=1)
+
+    _, routing_map = moe.layer.route(torch.zeros(3, 4))
+
+    assert routing_map.nonzero()[:, 1].tolist() == [0, 1] * 3
+    assert (moe.ep_rank, moe.n_local, moe.hosted) == (1, 2, ())
+
+
+def test_with_replicas_the_router_keeps_the_models_experts_and_the_layer_gets_the_physical(
+    megatron_stand_ins,
+):
+    plan = plan_replicas([50, 1, 1, 1, 1, 1, 1, 1], ep=4, slots=1)
+    moe = MegatronMoE(_TransformerConfig(), layer_number=1, replicas=plan)
+
+    probs, routing_map = moe.layer.route(torch.zeros(9, 4))
+
+    assert moe.layer.experts_built == plan.n_physical == 12
+    assert moe.layer.router.n_experts == 8
+    assert moe.hosted == plan.hosted[1] and moe.n_local == 2
+    want = expand_routing(
+        *_tied_routing(9), *copy_table(plan, device="cpu"), plan.n_physical
+    )
+    assert torch.equal(routing_map, want[0]) and torch.equal(probs, want[1])
+
+
+def _tied_routing(tokens):
+    routing_map = torch.zeros(tokens, 8, dtype=torch.bool)
+    routing_map[:, :2] = True
+    return routing_map, routing_map / 8
 
 
 def test_only_the_uneven_layers_get_replicas():

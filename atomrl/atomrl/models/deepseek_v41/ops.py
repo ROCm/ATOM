@@ -249,7 +249,8 @@ SPARSE_ATTENTION_KERNEL = False
 
 # The hyper-connections (hc_pre with the mixes and Sinkhorn of the same residual, hc_post), forward
 # and backward, run through AITER's fused kernels (`lumen.kernels.dsv41.mhc`) instead of ~100 small
-# ops a call. A log-prob forward through ATOM's seams (`LOGPROB_MHC`) is not affected.
+# ops a call. A log-prob forward through ATOM's seams (`LOGPROB_MHC`) takes only each layer's last
+# hc_post, the one after the FFN, through them.
 MHC_KERNEL = False
 
 

@@ -4,6 +4,8 @@
 
 """LoRA adapters on the V4.1 backbone, on the tiny 8-layer config, on CPU."""
 
+import types
+
 import pytest
 import torch
 from atomrl.models.deepseek_v41 import lora, ops
@@ -244,6 +246,18 @@ def test_adapters_go_out_under_the_checkpoint_name_of_their_base_weight():
     ) == ("layers.3.ffn.shared_experts.w2.lora_B.weight")
 
 
+def test_the_routed_experts_adapters_can_be_left_out():
+    model = _model()
+    lora.attach(model, SPEC)
+    model.routed = _stage()
+
+    every = lora.adapters(model)
+    dense = lora.adapters(model, routed=False)
+
+    assert [n for n, _ in dense] == [n for n, _ in every if ".ffn.experts." not in n]
+    assert 0 < len(dense) < len(every)
+
+
 class _TELinear(nn.Linear):
     """What Megatron's TE linear layers return: (output, bias)."""
 
@@ -468,6 +482,16 @@ def test_a_rank_of_zero_and_expert_replicas_are_refused():
     stage.ffn.hosted = (1,)
     with pytest.raises(ValueError, match="does not take expert replicas"):
         lora._attach_routed(stage.ffn, ROUTED, "5")
+
+
+def test_a_rank_the_grouped_gemm_cannot_take_is_refused_on_a_gpu():
+    ffn = _MegatronMoE()
+    fc1 = ffn.layer.experts.linear_fc1
+    shape = fc1.weight0.shape
+    del fc1.weight0
+    fc1.weight0 = types.SimpleNamespace(is_cuda=True, shape=shape)
+    with pytest.raises(ValueError, match="multiple of 8 on a GPU, got 4"):
+        lora._attach_routed(ffn, ROUTED, "5")
 
 
 def test_routed_expert_adapters_start_as_a_no_op():

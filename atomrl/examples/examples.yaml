@@ -21,6 +21,8 @@ images:
       TAG=atomrl:release-base OUT_TAG=atomrl:release bash atomrl/release/precompile_kernels.sh
 
 examples:
+  # Until the release AITER has ROCm/aiter#10302 and #10303, the GPU cases of
+  # tests/unit/models/deepseek_v41 fail on the release image (tests/README.md).
   - id: unit-tests
     title: "AtomRL unit tests (tests/unit, tests/integration), GPU tests included"
     tier: t0
