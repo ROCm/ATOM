@@ -589,6 +589,21 @@ def test_cleanup_send_failure_does_not_stop_terminal_deliveries(with_callback):
     assert not mgr._seq_id_to_callback
 
 
+def test_a_preloads_terminal_output_says_what_the_rank_holds():
+    from atom.model_engine.engine_core_mgr import CoreManager
+    from atom.model_engine.request import PRELOAD_REASON
+
+    mgr = CoreManager.__new__(CoreManager)
+    mgr.label = "test"
+    answered = Mock()
+    mgr._seq_id_to_callback = {5: answered}
+    preload = NS(id=5, leave_reason=PRELOAD_REASON, preloaded_tokens=4096)
+    assert mgr._deliver_terminal_output(preload)
+    (output,) = answered.call_args.args
+    assert (output.finished, output.finish_reason) == (True, PRELOAD_REASON)
+    assert output.num_cached_tokens == 4096 and output.output_tokens == []
+
+
 def test_bind_groups_matching_grammars_without_merging_request_states():
     from atom.model_engine.llm_engine import LLMEngine
 

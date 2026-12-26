@@ -143,6 +143,8 @@ class AtomEngineServicer(object):
         Packed int lists (engine_v1's Value.int_list_value) go only to a side that
         reads them: the server says it does in server_info_json's `packed_int_lists`,
         the client in the call's `atom-packed-int-lists: 1` metadata.
+        A Preload instruction (engine_v1's RequestSpec.preload) goes only to a server
+        that reads it, which says so in server_info_json's `preload`.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')

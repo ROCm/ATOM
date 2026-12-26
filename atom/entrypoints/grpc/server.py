@@ -75,6 +75,7 @@ STRUCTURED_STOPS = (
     "Structured output does not support ignore_eos or custom stop strings"
 )
 SESSION_N = "n above 1 is not served over the Session; Generate serves it unstreamed"
+PRELOAD_ALONE = "a Preload instruction carries no kv_transfer_params or grammar"
 
 
 class StepOutputs:
@@ -437,6 +438,9 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
         grammar = structured["json_schema"] or structured["structured_tool_format"]
         if grammar and (params.ignore_eos or request.stop_token_sequences):
             raise ValueError(STRUCTURED_STOPS)
+        # A Preload instruction names a prompt to load, and nothing to generate.
+        if request.preload and (kv_transfer_params is not None or grammar):
+            raise ValueError(PRELOAD_ALONE)
         params = replace(params, **structured)
         # An empty prompt buffer is an absent one, as in Generate.
         prompt = resolve_prompt_token_ids(
@@ -493,6 +497,8 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
             return
         submission.seq = seq
         session.preprocessed(submission, seq, chain)
+        if request.preload:
+            seq.preload_only = True
         api._validate_sequence_context_length(seq, params)
         if early_params is not None:
             # The handoff is answered when P's scheduler schedules the prefill, as
@@ -582,6 +588,8 @@ class AtomEngineServicer(pb_grpc.AtomEngineServicer):
             "prefix_hash_block_size": _router_hash_block_size(self.api.engine),
             # Whether a Session's client may send Value.int_list_value.
             "packed_int_lists": envs.ATOM_GRPC_PACKED_INT_LISTS,
+            # A Session reads RequestSpec.preload (a Preload instruction).
+            "preload": True,
             # What the Sessions did with both so far (`session.COUNTS`).
             "session_counts": dict(self.sessions.counts),
         }

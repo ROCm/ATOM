@@ -90,6 +90,20 @@
 //     must have had its grammar prepared on every rank first (the
 //     `prepare_structured_output` utility); a client that cannot prepare it
 //     must not send one.
+//   * preloading: a RequestSpec with `preload` set is an instruction, not a
+//     request to generate. The Core loads what its offload tier holds of the
+//     prompt into its device cache, where a later request with that prefix
+//     finds it, and ends the instruction without a forward: no StreamBatch
+//     entry, one `Completions` item whose `leave_reason` is "preload" and
+//     whose `num_cached_tokens` is what a request that goes on from the prompt
+//     would reuse from the device cache as it is when the instruction ends.
+//     It loads nothing the cache already holds, and ends having loaded
+//     nothing when the Core has no tier that loads ahead of a request's turn,
+//     or no room to. Nothing holds the prefix afterwards: it lasts as long
+//     as any cached one, until the Core's other requests take its blocks.
+//     The client decides when to send one and to which Core; it sends one
+//     only to a server that says it reads them (atom_grpc.proto's
+//     GetServerInfo: `server_info_json`'s "preload").
 //
 // What the Core derives when the client leaves it out:
 //   * block size, draft token count and per-request cache: always, from the
@@ -309,6 +323,7 @@ message RequestSpec {
   double arrive_time = 17;        // client wall clock, seconds
   PromptHashChain prompt_hash_chain = 18;  // absent: the Core hashes the prompt
   TraceContext trace = 19;        // absent: the request is not traced
+  bool preload = 20;              // a Preload instruction (REQUESTS)
 }
 
 message SubmitBatch {
