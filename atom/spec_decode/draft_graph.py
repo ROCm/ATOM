@@ -20,14 +20,47 @@ if TYPE_CHECKING:
     from atom.config import Config
 
 
-def _owned(value: Any, clones: Any) -> Any:
-    """``value`` with every tensor ``clones`` marks (``ReqGraph.allocated``:
-    in the graph pool) cloned out of it; the rest -- a staged input, a buffer
-    the model owns -- handed back as they are, as the eager pass hands them."""
+def _grow_ring_slot(slot_buf: Any, value: Any, clones: Any) -> Any:
+    """Size one reusable output slot to the largest captured batch.
+
+    Allocates outside ``torch.inference_mode`` so ``copy_`` into a slice
+    succeeds under ``inference_mode``, ``no_grad``, or eager execution.
+    """
     if isinstance(value, torch.Tensor):
-        return value.clone() if clones else value
+        if not clones:
+            return slot_buf
+        if (
+            isinstance(slot_buf, torch.Tensor)
+            and slot_buf.shape[0] >= value.shape[0]
+            and slot_buf.shape[1:] == value.shape[1:]
+            and slot_buf.dtype == value.dtype
+            and slot_buf.device == value.device
+        ):
+            return slot_buf
+        with torch.inference_mode(False):
+            return torch.empty(value.shape, dtype=value.dtype, device=value.device)
     if isinstance(value, tuple):
-        return tuple(_owned(v, c) for v, c in zip(value, clones, strict=True))
+        prev = slot_buf if isinstance(slot_buf, tuple) else (None,) * len(value)
+        return tuple(
+            _grow_ring_slot(b, v, c)
+            for b, v, c in zip(prev, value, clones, strict=True)
+        )
+    return slot_buf
+
+
+def _copy_into_ring_slot(value: Any, clones: Any, slot_buf: Any) -> Any:
+    """Copy graph-pool outputs into the leading rows of ``slot_buf``."""
+    if isinstance(value, torch.Tensor):
+        if clones:
+            view = slot_buf[: value.shape[0]]
+            view.copy_(value)
+            return view
+        return value
+    if isinstance(value, tuple):
+        return tuple(
+            _copy_into_ring_slot(v, c, b)
+            for v, c, b in zip(value, clones, slot_buf, strict=True)
+        )
     return value
 
 
@@ -87,6 +120,8 @@ class DraftGraph:
     # Keyed by `running_bs` alone: a pass drafts the same tokens per sequence
     # on every step.
     _graph: ReqGraph = field(init=False, default_factory=ReqGraph)
+    _out_ring: tuple[Any, Any] | None = field(init=False, default=None)
+    _out_slot: int = field(init=False, default=0)
 
     @property
     def name(self) -> str:
@@ -262,6 +297,8 @@ class DraftGraph:
         `bind` for the very reason that a capture must not be the thing that
         allocates them.
         """
+        self._out_ring = None
+        self._out_slot = 0
         return self._graph.release_graphs()
 
     @property
@@ -277,11 +314,10 @@ class DraftGraph:
         alike and nothing about the step needs to reach here -- see
         :meth:`is_captured`.
 
-        What leaves here is a VALUE. A replay hands back the tensors the
-        capture allocated, and the pool re-issues those addresses to sizes
-        captured later -- a reference does not hold them the way the eager
-        allocator's does: those it clones, as the recording found them
-        (``ReqGraph.allocated``); an output in a buffer the model owns is handed back as
+        Pool-allocated outputs (``ReqGraph.allocated``) are copied into one of
+        two pre-allocated ring slots (sliced along each output's leading
+        dimension) and remain valid until the second-next replay of this
+        ``DraftGraph``; an output in a buffer the model owns is handed back as
         the eager pass hands it. Only ``capture_epilogue`` can put a survivor
         in there; the eager path allocates normally and needs no copy.
         """
@@ -290,7 +326,10 @@ class DraftGraph:
         else:
             out = self._graph.replay(key=running_bs)
             if self.capture_epilogue:
-                out = _owned(out, self._graph.allocated(running_bs, out))
+                clones = self._graph.allocated(running_bs, out)
+                idx = self._out_slot
+                self._out_slot = idx ^ 1
+                out = _copy_into_ring_slot(out, clones, self._out_ring[idx])
         return (
             out
             if self.capture_epilogue
@@ -322,5 +361,11 @@ class DraftGraph:
             lambda: self._to_capture(running_bs, **staged), key=running_bs
         )
         if self.capture_epilogue:
-            # which outputs a replay copies, worked out here, not mid-serving
-            self._graph.allocated(running_bs, out)
+            # which outputs a replay copies, worked out here, not mid-serving;
+            # one 2-slot ring per DraftGraph sized to the largest captured batch.
+            clones = self._graph.allocated(running_bs, out)
+            ring = self._out_ring
+            self._out_ring = (
+                _grow_ring_slot(ring[0] if ring is not None else None, out, clones),
+                _grow_ring_slot(ring[1] if ring is not None else None, out, clones),
+            )
