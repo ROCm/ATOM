@@ -29,9 +29,9 @@ from atom.models.deepseek_v41 import lora as v41_lora
 EXPERTS, INTER, HIDDEN = 8, 64, 64
 
 
-def _routed(model, *, ep_rank=0, ep_size=1, tp_rank=0, tp_size=1):
+def _with_experts(model, *, ep_rank=0, ep_size=1, tp_rank=0, tp_size=1):
     """Give each layer's experts what the attach reads of a `FusedMoE` on this
-    rank, and attach its routed-expert adapters."""
+    rank."""
     inter = INTER // tp_size
     padded = -(-inter // 32) * 32
     local = EXPERTS // ep_size
@@ -52,7 +52,13 @@ def _routed(model, *, ep_rank=0, ep_size=1, tp_rank=0, tp_size=1):
             owned = torch.full((EXPERTS + 1,), -1, dtype=torch.int32)
             owned[ep_rank * local : (ep_rank + 1) * local] = torch.arange(local)
             experts.expert_map = owned
-        v41_lora.attach_routed_expert_lora(experts, RANK, SCALE)
+    return model
+
+
+def _routed(model, **rank):
+    """`_with_experts`, with the routed-expert adapters attached to every layer."""
+    for layer in _with_experts(model, **rank).layers:
+        v41_lora.attach_routed_expert_lora(layer.ffn.experts, RANK, SCALE)
     model.partial_sync = AdapterSync()
     return model
 
@@ -271,6 +277,28 @@ def test_startup_asks_each_layer_and_refuses_with_its_name(monkeypatch):
     with pytest.raises(ValueError, match="v41.layers.0 cannot run ffn.experts: no"):
         v41_lora.attach_adapters(_v41_model(), LoRAConfig(RANK, 1.0, targets=TARGETS))
     assert asked == ["the config"]
+
+
+def test_startup_adapts_the_experts_of_the_layers_asked_for(monkeypatch):
+    monkeypatch.setattr(v41_lora, "unsupported_reason", lambda rank: None)
+    monkeypatch.setattr(v41_lora, "get_current_atom_config", lambda: None)
+    monkeypatch.setattr(v41_lora, "unsupported_experts", lambda experts, config: None)
+    model = _with_experts(_v41_model(tp_size=1, layers=3))
+
+    v41_lora.attach_adapters(
+        model, LoRAConfig(RANK, 3.0 * RANK, targets=TARGETS, layers=[0, 2])
+    )
+
+    factors = ("lora_gate_up_A", "lora_gate_up_B", "lora_down_A", "lora_down_B")
+    for i, layer in enumerate(model.layers):
+        experts = layer.ffn.experts
+        held = [name for name in factors if hasattr(experts, name)]
+        if i == 1:
+            assert not held and not hasattr(experts, "expert_pass")
+            continue
+        assert held == list(factors)
+        assert experts.lora_scale == 3.0  # alpha / rank, not alpha
+        assert experts.expert_pass.func is rel.run_adapted_experts
 
 
 def test_a_factor_of_the_layer_is_refused_before_a_write():
