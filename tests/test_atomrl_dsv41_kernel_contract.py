@@ -16,6 +16,7 @@ import pytest
 REPO = Path(__file__).resolve().parent.parent
 MODEL = REPO / "atomrl/atomrl/models/deepseek_v41"
 SEAM = REPO / "atom/model_ops/deepseek_v41/mhc_pre_delayed.py"
+ATOM_MODEL = REPO / "atom/models/deepseek_v41/model.py"
 ATTENTION = REPO / "atom/model_ops/v4_kernels/paged_2src.py"
 
 
@@ -50,6 +51,20 @@ def _calls(function, callee):
         (len(n.args), [k.arg for k in n.keywords if k.arg])
         for n in ast.walk(function)
         if isinstance(n, ast.Call) and ast.unparse(n.func) == callee
+    ]
+
+
+def _unpacked(tree, callee):
+    """The names each ``a, b, ... = callee(...)`` unpacks into, without AtomRL's side prefix."""
+    return [
+        [
+            ast.unparse(t).removeprefix("attn_").removeprefix("ffn_")
+            for t in n.targets[0].elts
+        ]
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Assign)
+        and isinstance(n.value, ast.Call)
+        and ast.unparse(n.value.func) == callee
     ]
 
 
@@ -91,16 +106,20 @@ def test_the_hyper_connection_seam_takes_atomrls_calls():
             "hc_base",
             "norm_weight",
         ]
-    # `_forward_seams` unpacks the outputs in this order
-    assert (
-        "(residual, normed_input, next_pre_mix, post_mix, combination)"
-        in ast.get_docstring(_function(SEAM, "pre_delayed"))
-    )
 
     ((n, keywords),) = _calls(_function(MODEL / "model.py", "_seam"), "pack")
     _signature(_function(SEAM, "pack_mhc_fn")).bind(
         *range(n), **dict.fromkeys(keywords)
     )
+
+
+def test_atomrl_unpacks_the_seam_as_atoms_model_does():
+    # pre and post have one dtype and shape, so nothing else shows them swapped
+    atom = _unpacked(ast.parse(ATOM_MODEL.read_text()), "pre_delayed")
+    atomrl = _unpacked(_function(MODEL / "model.py", "_forward_seams"), "self._seam")
+
+    assert len(atom) == 2
+    assert atomrl == atom
 
 
 def test_the_sparse_attention_takes_atomrls_call():
