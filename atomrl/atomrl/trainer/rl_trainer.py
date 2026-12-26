@@ -605,13 +605,13 @@ class RLTrainer:
     def __init__(self, config: AtomRLConfig) -> None:
         self.config = config
         self.global_step: int = 0
-        # Rollout refits are independent of optimizer/global steps. A failed
-        # joint target+draft proposal remains pending and is retried in full.
+        # Rollout refits are independent of optimizer/global steps. A joint
+        # target+draft proposal stays pending until both scopes commit; a
+        # failed one is fail-stop (the run restarts and resumes via refit).
         self._rollout_weight_version: int = 0
         self._pending_rollout_weight_version: int | None = None
         self._joint_resume_refit_required = False
         self._resume_rollout_refit_completed = False
-        self._resume_rollout_refit_started = False
         self._joint_weight_sync_fail_stop = False
         self._joint_weight_sync_fail_stop_reason: str | None = None
         self.last_metrics: dict[str, float] = {}
@@ -2157,9 +2157,7 @@ class RLTrainer:
         rollout_engine = self._ray_vllm_engine
         if not bool(getattr(rollout_engine, "is_sleeping", False)):
             rollout_engine.sleep()
-        first_attempt = not getattr(self, "_resume_rollout_refit_started", False)
-        self._resume_rollout_refit_started = True
-        self._sync_weights_ipc(resume_refit=first_attempt)
+        self._sync_weights_ipc()
         self._resume_rollout_refit_completed = True
         return True
 
@@ -2222,7 +2220,7 @@ class RLTrainer:
             self._ray_vllm_engine.wake(tags=["kv_cache"])
         self._commit_rollout_weight_version(version)
 
-    def _sync_weights_ipc(self, *, resume_refit: bool = False) -> None:
+    def _sync_weights_ipc(self) -> None:
         """verl-aligned weight sync: wake weights -> ZMQ IPC -> wake KV cache.
 
         Auto uses IPC for colocated layouts that match the actors. vLLM
@@ -2320,18 +2318,18 @@ class RLTrainer:
         # Same numbering as the RDMA path, so a mismatch between the two ends is
         # an error here instead of a slow train/rollout divergence later.
         version = self._pending_rollout_weight_version
-        retrying = version is not None and not resume_refit
         if version is None:
             version = self._rollout_weight_version + 1
             self._pending_rollout_weight_version = version
-        joint_action = (
-            self._reconcile_joint_weight_status(mgr, version)
-            if joint and retrying
-            else "target"
-        )
-        if joint_action == "committed":
-            self._complete_joint_rollout_sync(version, sleeping=sleeping)
-            return
+        elif joint and not getattr(self, "_joint_resume_refit_required", False):
+            # Only a resume refit enters with a pending joint version. Anything
+            # else means an earlier joint sync in this process raised before it
+            # committed; the train loop never retries one (the run exits and
+            # resumes through the refit), so refuse rather than resend blindly.
+            raise RuntimeError(
+                f"joint weight version {version} never committed; restart actor "
+                "and rollout servers and resume from the last checkpoint"
+            )
 
         # 0) return the actors' training-peak allocator cache first: the receivers
         # allocate their reload buffers as soon as they start, in their own
@@ -2355,49 +2353,50 @@ class RLTrainer:
         # fp8_per_block model.
         send_results: list[dict] = []
         recv_results: list[dict] = []
-        if joint_action == "target":
-            recv_kw = {"prequantized_fp8": True} if fp8_sync else {}
-            recv = [
-                s.update_weights_from_ipc.remote(use_shm, version, **recv_kw)
-                for s in mgr.servers
-            ]
-            send = self._actor_wg.execute_all_async(
-                "update_weights_ipc_send",
-                bucket_size_mb=bmb,
-                use_shm=use_shm,
-                version=version,
-                fp8_quantize=fp8_sync,
-                rollout_tp=int(mgr.tensor_parallel_size),
-                is_atom=self._ray_use_atom,
+        recv_kw = {"prequantized_fp8": True} if fp8_sync else {}
+        recv = [
+            s.update_weights_from_ipc.remote(use_shm, version, **recv_kw)
+            for s in mgr.servers
+        ]
+        send = self._actor_wg.execute_all_async(
+            "update_weights_ipc_send",
+            bucket_size_mb=bmb,
+            use_shm=use_shm,
+            version=version,
+            fp8_quantize=fp8_sync,
+            rollout_tp=int(mgr.tensor_parallel_size),
+            is_atom=self._ray_use_atom,
+        )
+        try:
+            joined = self._join_weight_sync_refs(
+                [("sender", ref) for ref in send] + [("receiver", ref) for ref in recv],
+                phase="target",
             )
-            try:
-                joined = self._join_weight_sync_refs(
-                    [("sender", ref) for ref in send]
-                    + [("receiver", ref) for ref in recv],
-                    phase="target",
-                )
-            except Exception:
-                if not joint:
-                    raise
-                if self._joint_weight_sync_fail_stop:
-                    raise
-                reconciled = self._reconcile_joint_weight_status(mgr, version)
-                if reconciled == "committed":
-                    self._complete_joint_rollout_sync(version, sleeping=sleeping)
-                    return
-                if reconciled != "draft":
-                    raise
-                joint_action = "draft"
-            else:
-                for role, val in joined:
-                    if role == "sender" and isinstance(val, dict):
-                        send_results.append(val)
-                    elif role == "receiver" and isinstance(val, list):
-                        recv_results.extend(
-                            r for r in val if isinstance(r, dict) and "total_s" in r
-                        )
-                if joint:
-                    joint_action = "draft"
+        except Exception:
+            if not joint:
+                raise
+            if self._joint_weight_sync_fail_stop:
+                raise
+            # Production path: the post-update sync in train() (and the
+            # resume refit) lands here when a target sender or receiver
+            # raises. The receivers may still have committed the target
+            # (e.g. a sender failed after its last bucket was acked), so ask
+            # the servers instead of guessing: finish with the draft if they
+            # hold the target, otherwise re-raise and let the run fail.
+            reconciled = self._reconcile_joint_weight_status(mgr, version)
+            if reconciled == "committed":
+                self._complete_joint_rollout_sync(version, sleeping=sleeping)
+                return
+            if reconciled != "draft":
+                raise
+        else:
+            for role, val in joined:
+                if role == "sender" and isinstance(val, dict):
+                    send_results.append(val)
+                elif role == "receiver" and isinstance(val, list):
+                    recv_results.extend(
+                        r for r in val if isinstance(r, dict) and "total_s" in r
+                    )
 
         if joint:
             draft_recv = [
@@ -2421,6 +2420,8 @@ class RLTrainer:
             except Exception:
                 if self._joint_weight_sync_fail_stop:
                     raise
+                # Same production path for the draft phase: a reply can fail
+                # after the servers activated the joint version.
                 if self._reconcile_joint_weight_status(mgr, version) == "committed":
                     self._complete_joint_rollout_sync(version, sleeping=sleeping)
                     return
@@ -3460,7 +3461,6 @@ class RLTrainer:
             self._pending_rollout_weight_version = None
             self._joint_resume_refit_required = False
         self._resume_rollout_refit_completed = False
-        self._resume_rollout_refit_started = False
         loaded = self._actor_wg.execute_all_sync("load_checkpoint", actor_dir)
         # Checkpoint directories use verl-style 1-based global steps. The
         # internal loop is 0-based, so global_step_N resumes at internal step N

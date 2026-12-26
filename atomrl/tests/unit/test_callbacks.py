@@ -2,6 +2,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
+import re
+import shutil
 import sys
 from types import SimpleNamespace
 from unittest.mock import Mock, call
@@ -148,6 +150,125 @@ def test_ray_checkpoint_saves_rollout_weight_version(tmp_path) -> None:
         "state_dict"
     ]
     assert payload["rollout_weight_version"] == 9
+
+
+def _committed_ray_checkpoint(root, step: int) -> None:
+    step_dir = root / f"global_step_{step}"
+    (step_dir / "actor").mkdir(parents=True)
+    torch.save({}, step_dir / f"checkpoint_{step}.pt")
+
+
+def _ray_steps(root) -> list[int]:
+    return sorted(int(p.name.rsplit("_", 1)[1]) for p in root.glob("global_step_*"))
+
+
+@pytest.mark.parametrize(
+    ("limit", "during_save", "after_save"),
+    [
+        # limit - 1 old checkpoints survive the pre-save prune, so peak disk
+        # (old + the one being written) is exactly save_total_limit.
+        (3, [2, 3], [2, 3, 4]),
+        (2, [3], [3, 4]),
+        # limit=1 still keeps one committed checkpoint while writing and
+        # drops it only after the new one has committed.
+        (1, [3], [4]),
+    ],
+)
+def test_ray_checkpoint_prunes_before_saving(
+    tmp_path, limit, during_save, after_save
+) -> None:
+    for step in (1, 2, 3):
+        _committed_ray_checkpoint(tmp_path, step)
+    seen: dict[str, object] = {}
+
+    def execute_all_sync(method, *args, **kwargs):
+        if method == "save_checkpoint":
+            seen["on_disk"] = [s for s in _ray_steps(tmp_path) if s != 4]
+            return [True]
+        seen.setdefault("prune", []).append(args[1])
+        return []
+
+    actor_wg = Mock()
+    actor_wg.execute_all_sync.side_effect = execute_all_sync
+    trainer = _checkpointed_trainer(_use_ray_controller=True, _actor_wg=actor_wg)
+
+    CheckpointCallback(str(tmp_path), save_interval=1, save_total_limit=limit).save_now(
+        trainer, 4, {}
+    )
+
+    assert seen["on_disk"] == during_save
+    assert _ray_steps(tmp_path) == after_save
+    assert [c.args[0] for c in actor_wg.execute_all_sync.call_args_list] == [
+        "prune_checkpoints",
+        "save_checkpoint",
+        "prune_checkpoints",
+    ]
+    assert seen["prune"] == [max(1, limit - 1), limit]
+
+
+def test_ray_checkpoint_pre_save_prune_ignores_the_step_being_written(
+    tmp_path,
+) -> None:
+    # A leftover dir for the step being (re)written must not count against the
+    # limit, or it would evict the last committed checkpoint before the save.
+    _committed_ray_checkpoint(tmp_path, 3)
+    (tmp_path / "global_step_4" / "actor").mkdir(parents=True)
+    seen: dict[str, list[int]] = {}
+
+    def execute_all_sync(method, *args, **kwargs):
+        if method == "save_checkpoint":
+            seen["on_disk"] = _ray_steps(tmp_path)
+        return [True]
+
+    actor_wg = Mock()
+    actor_wg.execute_all_sync.side_effect = execute_all_sync
+    trainer = _checkpointed_trainer(_use_ray_controller=True, _actor_wg=actor_wg)
+
+    CheckpointCallback(str(tmp_path), save_interval=1, save_total_limit=2).save_now(
+        trainer, 4, {}
+    )
+
+    assert seen["on_disk"] == [3, 4]
+    assert _ray_steps(tmp_path) == [3, 4]
+
+
+@pytest.mark.parametrize("limit", [1, 2])
+def test_ray_checkpoint_stale_step_dir_does_not_evict_last_commit_on_actor_node(
+    tmp_path, limit
+) -> None:
+    # A save at step 4 crashed before the tracker moved; the resumed run reaches
+    # step 4 again. The actor-node prune (same filesystem here) has no exclude,
+    # so the leftover dir must be gone before it runs or it evicts step 3.
+    _committed_ray_checkpoint(tmp_path, 3)
+    (tmp_path / "latest_checkpointed_iteration.txt").write_text("3")
+    (tmp_path / "global_step_4" / "actor" / "partial").mkdir(parents=True)
+    seen: dict[str, list[int]] = {}
+
+    def execute_all_sync(method, *args, **kwargs):
+        if method == "prune_checkpoints":
+            _root, keep = args
+            dirs = sorted(
+                (int(m.group(1)), p)
+                for p in tmp_path.iterdir()
+                if (m := re.match(r"global_step_(\d+)$", p.name))
+            )
+            while len(dirs) > keep:
+                shutil.rmtree(dirs.pop(0)[1])
+            return []
+        seen["on_disk"] = _ray_steps(tmp_path)
+        assert not (tmp_path / "global_step_4" / "actor" / "partial").exists()
+        return [True]
+
+    actor_wg = Mock()
+    actor_wg.execute_all_sync.side_effect = execute_all_sync
+    trainer = _checkpointed_trainer(_use_ray_controller=True, _actor_wg=actor_wg)
+
+    CheckpointCallback(str(tmp_path), save_interval=1, save_total_limit=limit).save_now(
+        trainer, 4, {}
+    )
+
+    assert seen["on_disk"] == [3, 4]
+    assert (tmp_path / "latest_checkpointed_iteration.txt").read_text() == "4"
 
 
 @pytest.mark.parametrize(

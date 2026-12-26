@@ -576,7 +576,7 @@ def _sleeping_controller(
     return trainer, state
 
 
-def test_joint_sleep_sync_order_and_retry_same_version(monkeypatch):
+def test_joint_sleep_sync_order(monkeypatch):
     monkeypatch.setitem(sys.modules, "ray", _Ray)
     events: list[str] = []
     trainer, _state = _sleeping_controller(events)
@@ -588,7 +588,9 @@ def test_joint_sleep_sync_order_and_retry_same_version(monkeypatch):
     assert trainer._ray_vllm_engine.residency_state == "awake"
 
 
-def test_kv_wake_retry_uses_committed_pending_version_without_resend(monkeypatch):
+def test_kv_wake_failure_is_not_retried_in_process(monkeypatch):
+    # train() does not retry a failed sync: the run exits and resumes through
+    # the refit. A re-entry with the uncommitted version is refused, not resent.
     monkeypatch.setitem(sys.modules, "ray", _Ray)
     events: list[str] = []
     trainer, _state = _sleeping_controller(events, fail="kv")
@@ -599,11 +601,11 @@ def test_kv_wake_retry_uses_committed_pending_version_without_resend(monkeypatch
 
     events.clear()
     trainer._ray_rollout_mgr.fail_tag = None
-    trainer._sync_weights_ipc()
+    with pytest.raises(RuntimeError, match="version 1 never committed"):
+        trainer._sync_weights_ipc()
 
-    assert events == ["status", "wake:kv_cache"]
-    assert trainer._rollout_weight_version == 1
-    assert trainer._pending_rollout_weight_version is None
+    assert events == []
+    assert trainer._rollout_weight_version == 0
 
 
 @pytest.mark.parametrize("failure", ["target", "draft", "status", "mismatch", "kv"])

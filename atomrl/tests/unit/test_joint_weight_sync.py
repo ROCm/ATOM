@@ -1204,7 +1204,7 @@ def test_controller_drains_eight_target_pairs_then_eight_draft_pairs(monkeypatch
         ("update_weights_ipc_send", "target_recv"),
     ],
 )
-def test_controller_failure_drains_peers_and_retries_same_version(
+def test_controller_failure_drains_peers_and_refuses_an_in_process_retry(
     monkeypatch, failed_peer, peer
 ):
     monkeypatch.setitem(sys.modules, "ray", _Ray)
@@ -1227,12 +1227,16 @@ def test_controller_failure_drains_peers_and_retries_same_version(
     assert trainer._rollout_weight_version == 0
     assert trainer._pending_rollout_weight_version == 1
 
+    # train() has no retry around the sync: a failure ends the run, which
+    # resumes through the refit. Re-entering with the uncommitted version is
+    # refused instead of resending it.
     _Ray.prefer_name = None
     trainer._test_server.update_weights_from_ipc = original_target
-    trainer._sync_weights_ipc()
-    assert trainer._rollout_weight_version == 1
-    assert [version for _, version in events] == [1] * len(events)
-    assert [name for name, _ in events].count("update_weights_ipc_send") == 2
+    sent = list(events)
+    with pytest.raises(RuntimeError, match="version 1 never committed"):
+        trainer._sync_weights_ipc()
+    assert events == sent
+    assert trainer._rollout_weight_version == 0
 
 
 def test_target_error_reconciles_committed_target_and_continues_draft(monkeypatch):
@@ -1282,34 +1286,17 @@ def test_draft_error_reconciles_active_version_as_success(monkeypatch):
     assert trainer._pending_rollout_weight_version is None
 
 
-def test_pending_retry_reconciles_active_without_resend(monkeypatch):
+def test_pending_joint_version_outside_resume_refit_is_refused(monkeypatch):
     monkeypatch.setitem(sys.modules, "ray", _Ray)
     trainer, events = _controller()
     trainer._pending_rollout_weight_version = 1
-    trainer._test_joint_state.update(target=1, draft=1, active=1)
+    trainer._joint_resume_refit_required = False
 
-    trainer._sync_weights_ipc()
+    with pytest.raises(RuntimeError, match="never committed"):
+        trainer._sync_weights_ipc()
 
     assert events == []
-    assert trainer._rollout_weight_version == 1
-    assert trainer._pending_rollout_weight_version is None
-
-
-def test_pending_retry_with_target_committed_runs_draft_only(monkeypatch):
-    monkeypatch.setitem(sys.modules, "ray", _Ray)
-    trainer, events = _controller()
-    trainer._pending_rollout_weight_version = 1
-    trainer._test_joint_state.update(
-        target=1, draft=0, active=0, in_progress=True, failed=True
-    )
-
-    trainer._sync_weights_ipc()
-
-    assert [name for name, _ in events] == [
-        "update_draft_weights_ipc_send",
-        "draft_recv",
-    ]
-    assert trainer._rollout_weight_version == 1
+    assert trainer._pending_rollout_weight_version == 1
 
 
 def test_join_cancels_only_refs_still_pending_at_timeout(monkeypatch):

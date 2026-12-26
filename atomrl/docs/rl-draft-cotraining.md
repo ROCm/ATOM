@@ -24,9 +24,12 @@ the auxiliary objective cannot alter policy gradients through shared weights.
 ## Supported layouts
 
 The synchronous configs use eight colocated actor/ATOM pairs. Each actor is one
-FSDP2 data-parallel rank and each ATOM replica remains TP1/DP1. Level-2 sleep
-releases rollout weights and KV cache while training updates the policy and
-draft.
+FSDP2 data-parallel rank and each ATOM replica remains TP1/DP1. While training
+updates the policy and draft, level-2 sleep releases the target (policy)
+weights, the target and draft KV cache, and the CUDA graphs. The draft-private
+weights (the DSpark layers, a small fraction of the target) stay resident on the
+rollout GPU and are overwritten by the draft refit, so budget for them in
+`gpu_memory_utilization` alongside the actor.
 
 The asynchronous configs use four actor GPUs and four rollout GPUs with
 one-step off-policy scheduling and shared-folder weight transfer. Both layouts
@@ -35,6 +38,31 @@ include matched AR and DSpark arms.
 The example uses Qwen3-8B, GRPO, BF16 training/rollout, DAPO-Math-17k, and
 AIME-2024. The DSpark arm adds
 `deepseek-ai/dspark_qwen3_8b_block7` with separate draft optimizer settings.
+
+## Known limitations: Megatron follow-up
+
+Draft co-training supports `policy.training_backend: fsdp2` only. Config
+validation rejects `policy.draft.enabled: true` with any Megatron backend
+(`megatron`, `megatron_native`, `megatron_lumen_dsv4`). The draft path depends
+on FSDP2 in these places, which a Megatron port has to abstract:
+
+- **Draft attachment.** `AtomActorWorker` builds the draft only for
+  `fsdp`/`fsdp2`. It derives the draft's sharding from FSDP settings and sets
+  `draft_trainer` and `draft_capture_service` directly on the engine. A backend-neutral
+  `BaseEngine.attach_draft()` hook would replace this.
+- **Joint optimizer step.** `BaseEngine.train_batch` calls
+  `optimizer_grad_norm()` and `optimizer_apply_step()`, which only the FSDP
+  engine implements.
+- **Capture modules.** `draft_capture.resolve_qwen_capture_modules` expects the
+  Hugging Face Qwen layout (`embed_tokens`, `layers`, `norm`). Megatron needs a
+  resolver for each engine.
+- **Draft backend operations.** `DraftTrainer` hard-codes FSDP2 for
+  wrapping (`FSDP2Backend.apply_fsdp2`), gradient clipping
+  (`fsdp2_clip_grad_norm_`) and DTensor gathering for weight export. A draft
+  backend protocol (wrap, clip, export, checkpoint) would make these pluggable.
+- **Checkpointing.** On engines with `save_dist_checkpoint` (Megatron),
+  `AtomActorWorker.save_checkpoint` returns before the draft state is written,
+  so the draft would not be saved or resumed.
 
 ## Run
 

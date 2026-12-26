@@ -198,9 +198,29 @@ class CheckpointCallback(Callback):
         ckpt_root = Path(self.checkpoint_dir)
         step_dir = ckpt_root / f"global_step_{global_step}"
         actor_dir = step_dir / "actor"
-        # Keep the previous committed checkpoint until this generation and its
-        # controller metadata have both published successfully.
+        # Prune before writing, as the non-Ray path does: a 30B-class sharded
+        # checkpoint is hundreds of GB, so peak disk must stay at
+        # save_total_limit. Always keep at least one committed checkpoint
+        # (max(1, ...)) so a failed save still leaves something to resume from;
+        # with save_total_limit=1 the peak is therefore two checkpoints.
         ckpt_root.mkdir(parents=True, exist_ok=True)
+        tracker = ckpt_root / "latest_checkpointed_iteration.txt"
+        # A dir for this step that the tracker does not name is left over from
+        # a save that crashed before it committed (the resumed run reaches the
+        # same step again). Drop it first so the step-ordered prunes below do
+        # not count it and delete the last committed checkpoint instead. On a
+        # shared filesystem this also clears it for the actor-node prune.
+        if step_dir.is_dir() and not self._tracker_names_step(tracker, global_step):
+            shutil.rmtree(step_dir, ignore_errors=True)
+        keep_before_save = max(1, self.save_total_limit - 1)
+        self._prune_old_ray_checkpoints(
+            ckpt_root, keep=keep_before_save, exclude=step_dir
+        )
+        # Actor shards live on the training node's local filesystem while this
+        # callback runs on the controller node, so prune on the owning node too.
+        trainer._actor_wg.execute_all_sync(
+            "prune_checkpoints", str(ckpt_root), keep_before_save
+        )
         actor_dir.mkdir(parents=True, exist_ok=True)
         actor_checkpoint_manifest = trainer._actor_wg.execute_all_sync(
             "save_checkpoint", str(actor_dir), global_step=global_step
@@ -216,7 +236,6 @@ class CheckpointCallback(Callback):
             "actor_checkpoint_manifest": actor_checkpoint_manifest,
         }
         self._manager.save(meta, step_dir / f"checkpoint_{global_step}.pt", global_step)
-        tracker = ckpt_root / "latest_checkpointed_iteration.txt"
         tracker_tmp = tracker.with_name(f".{tracker.name}.tmp")
         tracker_tmp.write_text(str(global_step), encoding="utf-8")
         os.replace(tracker_tmp, tracker)
@@ -308,14 +327,24 @@ class CheckpointCallback(Callback):
             except OSError:
                 pass
 
+    @staticmethod
+    def _tracker_names_step(tracker: Path, step: int) -> bool:
+        try:
+            return int(tracker.read_text(encoding="utf-8").strip()) == step
+        except (OSError, ValueError):
+            return False
+
     def _prune_old_ray_checkpoints(
-        self, ckpt_root: Path, keep: int | None = None
+        self,
+        ckpt_root: Path,
+        keep: int | None = None,
+        exclude: Path | None = None,
     ) -> None:
         keep = self.save_total_limit if keep is None else max(0, keep)
         pattern = re.compile(r"global_step_(\d+)$")
         ckpts: list[tuple[int, Path]] = []
         for p in ckpt_root.iterdir():
-            if not p.is_dir():
+            if not p.is_dir() or p == exclude:
                 continue
             m = pattern.match(p.name)
             if m:
