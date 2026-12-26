@@ -3000,12 +3000,6 @@ def _compute_draft_kv(
         ),
         # Two taps, so the trim is checked on each; they reach the model unjoined.
         aux_for=lambda h: [h, h + 1],
-        _captures_aux=True,
-        _aux_buffers=[
-            torch.zeros(n_tok, 4),
-            torch.ones(n_tok, 4),
-        ],
-        _relayed_aux=None,
         runner=types.SimpleNamespace(
             forward_vars={"draft_ctx_slots": slots} if publish_ctx_slots else {}
         ),
@@ -3092,19 +3086,8 @@ def test_the_proposer_drops_padded_target_rows(pooled):
     assert torch.equal(first, zeros) and torch.equal(second, zeros + 1)
 
 
-def test_the_proposer_uses_all_captured_prefill_rows():
-    """Spec verification can return only anchor hidden rows while its prefill
-    positions and layer taps still cover every scheduled token."""
-    seen = _compute_draft_kv(None, 9, n_rows=3)
-
-    assert seen["pos"] == 9
-    first, second = seen["aux"]
-    assert first.shape == (9, 4)
-    assert second.shape == (9, 4)
-
-
 def test_the_proposer_flattens_batched_prefill_positions():
-    seen = _compute_draft_kv(None, 9, n_rows=3, batched_positions=True)
+    seen = _compute_draft_kv(None, 9, batched_positions=True)
 
     assert seen["pos"] == 9
     first, second = seen["aux"]

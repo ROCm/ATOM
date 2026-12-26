@@ -154,39 +154,54 @@ class _Target(nn.Module):
         self.layers = nn.ModuleList([nn.Identity()])
 
 
-class _NativeTarget(_Target):
-    def bind_dspark_aux_buffers(self, layer_ids, buffers):
-        self.bound_aux = (layer_ids, buffers)
+class _ResidualLayer(nn.Module):
+    """A Qwen-style decoder layer: returns ``(hidden, residual)`` apart, for
+    the next layer's fused add + RMSNorm, and says how they sum
+    (`Qwen3NextDecoderLayer.aux_hidden_state`)."""
+
+    def forward(self, x):
+        return x * 2, x + 1
+
+    @staticmethod
+    def aux_hidden_state(output):
+        hidden_states, residual = output
+        return hidden_states if residual is None else hidden_states + residual
 
 
-def test_native_target_receives_full_capture_buffers(monkeypatch):
+class _ResidualTarget(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.embed_tokens = nn.Identity()
+        self.layers = nn.ModuleList([_ResidualLayer()])
+
+
+@pytest.mark.parametrize("offset", [0, 2])
+def test_a_residual_layer_tap_captures_hidden_plus_residual(monkeypatch, offset):
+    """The one aux capture a Qwen target gets (it binds no buffers of its
+    own): the layer hook writes ``hidden + residual`` at this forward's rows,
+    including a TBO micro-batch's offset."""
+    _context(monkeypatch, offset=offset)
     spec = drafter_module.AuxCaptureSpec(
         layer_ids=(0,),
         hidden_size=4,
-        extract=lambda output, _module: output,
+        extract=lambda output, module: module.aux_hidden_state(output),
     )
     drafter = SimpleNamespace(
         _aux_capture_spec=lambda: spec,
         max_num_tokens=8,
         device=torch.device("cpu"),
         dtype=torch.float32,
-        config=SimpleNamespace(
-            tensor_parallel_size=1,
-            enable_tbo=False,
-            enable_tbo_decode=False,
-        ),
     )
-    monkeypatch.setattr(
-        drafter_module, "get_pp_group", lambda: SimpleNamespace(world_size=1)
-    )
-    target = _NativeTarget()
-
+    target = _ResidualTarget()
     drafter_module.Drafter.arm_aux_capture(drafter, target)
+    assert target.layers[0]._forward_hooks
 
-    layer_ids, buffers = target.bound_aux
-    assert layer_ids == (0,)
-    assert buffers == tuple(drafter._aux_buffers)
-    assert not target.layers[0]._forward_hooks
+    x = torch.arange(12.0).view(3, 4)
+    target.layers[0](x)
+
+    [rows] = drafter._aux_buffers
+    assert torch.equal(rows[offset : offset + 3], x * 3 + 1)
+    assert not rows[:offset].any() and not rows[offset + 3 :].any()
 
 
 def test_the_embedding_tap_of_a_writes_into_spec_is_copied(monkeypatch):

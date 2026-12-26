@@ -917,11 +917,7 @@ class DSparkProposer(Drafter):
         n = hidden_states.shape[0]
         n_local = pcp_aux_rows(n)
         if n_local is None:
-            if num_rows > n and self._captures_aux:
-                taps = [buffer[:num_rows] for buffer in aux_blocks(self)]
-            else:
-                taps = self.aux_for(hidden_states)
-            kw = {}
+            taps, kw = self.aux_for(hidden_states), {}
             if taps is not None:
                 taps = [h[:num_rows] for h in taps]
         else:
@@ -1176,6 +1172,9 @@ class DSparkProposer(Drafter):
         confirm (a) the rolling target-KV window is populated correctly across
         prefix-cache hits, and (b) the sampled block matches the reference.
         """
+        # One position per token, as `compute_draft_kv` reads them: the anchor
+        # gather indexes tokens, not an MRoPE target's [3, N] planes.
+        target_positions = flat_token_positions(target_positions)
         forward_context = get_forward_context()
         context = forward_context.context
         attn_metadata = forward_context.attn_metadata

@@ -667,32 +667,12 @@ class Drafter(abc.ABC):
             )
             for lid in spec.layer_ids
         ]
-        native_bind = _descend_wrappers(
-            target_model, lambda m: getattr(m, "bind_dspark_aux_buffers", None)
+        install_aux_taps(
+            target_model,
+            spec,
+            own,
+            lambda lid: self._aux_buffers[spec.layer_ids.index(lid)],
         )
-        native_capture = (
-            native_bind is not None
-            and get_pp_group().world_size == 1
-            and int(getattr(self.config, "tensor_parallel_size", 1) or 1) == 1
-            and not bool(getattr(self.config, "enable_tbo", False))
-            and not bool(getattr(self.config, "enable_tbo_decode", False))
-        )
-        if native_capture and any(
-            lid < 0 or lid >= len(layers) for lid in spec.layer_ids
-        ):
-            # The native path writes decoder-layer outputs only: an embedding
-            # (-1) tap or an out-of-range id would leave a zero buffer for the
-            # draft to read. The hook path validates the ids and handles -1.
-            native_capture = False
-        if native_capture:
-            native_bind(tuple(spec.layer_ids), tuple(self._aux_buffers))
-        else:
-            install_aux_taps(
-                target_model,
-                spec,
-                own,
-                lambda lid: self._aux_buffers[spec.layer_ids.index(lid)],
-            )
         self._captures_aux = True
         # A target that runs some layers on a subset of rows moves those
         # layers' captures to their forward rows itself. The hooks above bind
@@ -703,8 +683,7 @@ class Drafter(abc.ABC):
         if rows_hook is not None:
             rows_hook(tuple(spec.layer_ids), tuple(self._aux_buffers))
         logger.info(
-            f"{type(self).__name__} aux capture on target layers: {spec.layer_ids} "
-            f"(native={native_capture})"
+            f"{type(self).__name__} aux capture on target layers: {spec.layer_ids}"
         )
 
     @property
