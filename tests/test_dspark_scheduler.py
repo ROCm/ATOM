@@ -9,6 +9,8 @@ paper's §3.5 early-stop losslessness counterexample. The pinned ell staging
 ring's device cases are tests/gpu/test_dspark_scheduler.py.
 """
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import torch
@@ -21,6 +23,7 @@ from atom.spec_decode.block_drafter import (
     DFLASH2_BLOCK_DRAFTER,
     DSPARK_BLOCK_DRAFTER,
 )
+from atom.spec_decode.dflash2_contract import DRAFT_ARCHITECTURE
 from atom.spec_decode.dspark_scheduler import (
     apply_q_bucket,
     build_sps_table,
@@ -76,6 +79,27 @@ def test_scheduler_reads_registered_block_drafter_lookahead(profile, expected):
     assert scheduler.draft_lookahead == expected
     assert scheduler.block_manager.draft_lookahead == expected
     assert not scheduler.drafter_needs_next_token
+
+
+@pytest.mark.parametrize(
+    ("profile", "expected"),
+    [(DFLASH2_BLOCK_DRAFTER, 8), (DSPARK_BLOCK_DRAFTER, 8)],
+)
+def test_scheduler_adds_the_anchor_row_only_for_muse_dflash2(profile, expected):
+    """The DFlash2 architecture name under the DSpark profile is Muse's draft,
+    whose block backbone also writes the anchor (one more lookahead row).
+    Native DFlash2 shares the name; its bonus row is already in its profile's
+    lookahead, so it gets no second one."""
+    spec = SimpleNamespace(
+        num_speculative_tokens=7,
+        block_drafter_profile=profile,
+        draft_model_hf_config=SimpleNamespace(architectures=[DRAFT_ARCHITECTURE]),
+    )
+
+    scheduler = Scheduler(MockConfig(speculative_config=spec, num_kvcache_blocks=64))
+
+    assert scheduler.draft_lookahead == expected
+    assert scheduler.block_manager.draft_lookahead == expected
 
 
 def test_survival_is_cumprod_and_monotone():
