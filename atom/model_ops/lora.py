@@ -48,8 +48,8 @@ class LoRAConfig(ModelOption):
     are the projections' checkpoint names relative to a layer (``attn.wq_b``);
     None takes the model's defaults, which for DeepSeek-V4.1 leave out the
     routed experts (``ffn.experts``). ``layers`` are the decoder layers that
-    carry them, by index; None is every layer, and a layer left out computes
-    exactly as without adapters."""
+    carry them, by index; None is every layer. A layer left out holds no
+    adapter, but any adapter turns the monokernel decode off for all of them."""
 
     rank: int
     alpha: float
