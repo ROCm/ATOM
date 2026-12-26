@@ -4,8 +4,10 @@
 """The tests' Philox4x32-10 (`philox_reference`) against Random123's
 known-answer vectors, on CPU."""
 
+import math
+
 import torch
-from philox_reference import exponential_of_word, philox
+from philox_reference import exp_var_of_word, philox
 
 
 def test_the_reference_philox_reproduces_random123():
@@ -32,7 +34,7 @@ def test_the_reference_philox_reproduces_random123():
 
 
 def test_exponential_of_a_word_keeps_both_tails_relative():
-    """`exponential_of_word` (the race's `_exp1`) against fp64 -log U, U = (w +
+    """`exp_var_of_word` (the race's `exp_var`) against fp64 -log2 U, U = (w +
     1/2) / 2^32: fp32's relative error at both ends, also at the far tail (w
     near 2^32, E near 2^-33), which -log of `tl.rand`'s uniform resolves only
     to steps of 2^-31."""
@@ -40,6 +42,6 @@ def test_exponential_of_a_word_keeps_both_tails_relative():
         [0, 1, 1 << 20, (1 << 31) - 1, 1 << 31, 0xFFFF0000, 0xFFFFFFFE, 0xFFFFFFFF],
         dtype=torch.int64,
     )
-    want = -torch.log1p(-(1.0 - (words.double() + 0.5) / 2**32))
-    got = exponential_of_word(words).double()
+    want = -torch.log1p(-(1.0 - (words.double() + 0.5) / 2**32)) / math.log(2)
+    got = exp_var_of_word(words).double()
     torch.testing.assert_close(got, want, rtol=2e-6, atol=0)

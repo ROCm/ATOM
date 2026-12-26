@@ -18,7 +18,7 @@ import torch
 import triton
 import triton.language as tl
 
-from atom.model_ops.spec_sampling.draft.race_sample import _exp1
+from atom.model_ops.spec_sampling.draft.race_sample import exp_var
 from atom.model_ops.tile_argmax import argmax_lowest_id
 
 # A separate Philox key from target verification's accept/residual streams.
@@ -36,9 +36,11 @@ _SELECTOR_PATH_NUM_WARPS = 1
 
 @triton.jit
 def _race_key(mass, seed, noise_base, ids, mask):
-    """Philox exponential-race key owned by the DFlash2 selector; Exp(1) by the
-    race draft's `_exp1`, which keeps the race's far tail exact."""
-    return tl.where(mask, mass / _exp1(tl.randint(seed, noise_base + ids)), -1.0)
+    """Philox exponential-race key owned by the DFlash2 selector: ``mass / E``,
+    E the race draft's `exp_var` of the id's whole Philox word (Exp(1) in log2
+    units, so a constant multiple of Exp(1) that leaves the argmax's law
+    unchanged), which keeps the race's far tail exact."""
+    return tl.where(mask, mass / exp_var(tl.randint(seed, noise_base + ids)), -1.0)
 
 
 def selector_edge_scores(
