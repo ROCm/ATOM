@@ -811,7 +811,9 @@ def test_producer_abort_publishes_cancel_instead_of_dropping_claim(
     assert not connector.should_defer_free(seq)
 
 
-def test_mutable_slot_is_sent_once_after_final_metadata():
+@pytest.mark.parametrize("enabled", [False, True])
+def test_mutable_slot_is_sent_once_after_final_metadata(monkeypatch, enabled):
+    monkeypatch.setenv("ATOM_PD_SLOT_WRITE_READY", str(int(enabled)))
     c, state, req, _, dst = producer()
     state.slot_index = 0
     slot_src = (ctypes.c_ubyte * 8)(*range(1, 9))
@@ -832,6 +834,12 @@ def test_mutable_slot_is_sent_once_after_final_metadata():
         consumer_slot_base_addrs=[ctypes.addressof(slot_dst)],
         consumer_slot_bps=[4],
     )
+    # The final prefill's ready event, apart from the per-chunk ones: under
+    # ATOM_PD_SLOT_WRITE_READY the slot is read only after it.
+    waits = []
+    c._kv_cache_ready_events[state.req_id] = SimpleNamespace(
+        synchronize=lambda: waits.append(any(slot_dst))
+    )
     with ThreadPoolExecutor(1) as pool:
         publish(state, 4)
         future = pool.submit(dispatch, c, req)
@@ -843,6 +851,7 @@ def test_mutable_slot_is_sent_once_after_final_metadata():
         # Checkpointing may relocate the live state between prefill chunks.
         state.finish({"first_token_id": 42}, slot_index=1)
         future.result(timeout=5)
+    assert waits == ([False] if enabled else [])
     assert bytes(slot_dst[:4]) == bytes(slot_src[4:8])
     assert c.transfer_engine.writes.qsize() == 1
     c._notify_transfer_result.assert_called_once_with(req, success=True)
