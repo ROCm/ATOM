@@ -293,7 +293,7 @@ def test_gathered_rows_and_their_gradient_are_those_of_indexing():
 def test_the_kv_gradient_is_accumulated_outside_deterministic_mode(monkeypatch):
     """The backward of the row gather was an accumulating index_put, which on the GPU sorts the
     indices and adds the repeats of each one after another; a kv row is read by most queries, and
-    it was 74% of the GPU time of a 2K-response V4.1 update (180 s of 248 s). `index_add_` takes
+    it was 73% of the GPU time of a 2K-response V4.1 update (180 s of 248 s). `index_add_` takes
     atomics once deterministic mode is off around it; only the rounding of the sum depends on the
     order, and the forward stays deterministic, as does everything else."""
     seen, real = [], torch.Tensor.index_add_
@@ -446,6 +446,21 @@ def test_topk_is_torch_topk_when_stable_topk_is_off(monkeypatch):
     ops.topk(torch.tensor([[2.0, 1.0]]), 1, sorted=False)
 
     assert calls == [{"dim": -1, "sorted": False}]
+
+
+def test_torchs_topk_stays_its_own_when_stable_topk_is_off(monkeypatch):
+    """Patched to `ops.topk`, which then calls `torch.topk`, it would call itself."""
+    monkeypatch.setattr(ops, "STABLE_TOPK", False)
+    original = torch.topk
+
+    with ops.stable_torch_topk():
+        assert torch.topk is original
+        assert torch.topk(torch.tensor([[2.0, 1.0]]), 1).indices.tolist() == [[0]]
+
+
+def test_a_width_that_the_blocks_do_not_fill_is_refused():
+    with pytest.raises(ValueError, match="last dim 48 is not a multiple"):
+        ops.fp8_fake_quant(torch.ones(2, 48), 32)
 
 
 def test_stable_torch_topk_replaces_torch_topk_only_inside_the_block():

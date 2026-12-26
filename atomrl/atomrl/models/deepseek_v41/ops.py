@@ -121,7 +121,7 @@ class _GatherRows(torch.autograd.Function):
     """`kv[batch, idx]`, whose backward adds the kv gradient up with atomics. The backward of the
     indexing is an accumulating index_put, which on the GPU always sorts the indices and adds the
     repeats of each one after another; a kv row is read by most queries, and at 2K positions that
-    was 74% of the GPU time of a V4.1 update. `index_add_` uses atomics once torch's deterministic
+    was 73% of the GPU time of a V4.1 update. `index_add_` uses atomics once torch's deterministic
     mode is off around it. Only the rounding of that sum depends on the order; the forward stays
     deterministic, as does every other op."""
 

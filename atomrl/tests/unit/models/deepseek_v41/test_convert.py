@@ -3,6 +3,7 @@
 # Copyright (c) 2026 ATOM Project Contributors
 
 import json
+import re
 
 import pytest
 import torch
@@ -325,6 +326,22 @@ def test_a_tensor_without_a_source_is_an_error(source, tmp_path):
         load_released(
             DSV41Model(model.cfg, token_map=torch.tensor(_token_map())), str(path)
         )
+
+
+@pytest.mark.parametrize("kind", ["weight", "scale"])
+def test_a_host_table_without_a_source_is_an_error(source, kind):
+    model, _, path = source
+    index_path = path / "model.safetensors.index.json"
+    index = json.loads(index_path.read_text())
+    name = next(n for n in index["weight_map"] if n.endswith(f".engram.embed.{kind}"))
+    del index["weight_map"][name]
+    index_path.write_text(json.dumps(index))
+    fresh = DSV41Model(
+        model.cfg, token_map=torch.tensor(_token_map()), engram_on_host=True
+    )
+
+    with pytest.raises(KeyError, match=f"host engram table .* {re.escape(name)}"):
+        load_released(fresh, str(path))
 
 
 def _hf_config():
