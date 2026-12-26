@@ -542,7 +542,7 @@ examples:
       # AITER's MXFP8 GEMM table has no Qwen3-32B rows (a heuristic kernel decodes 30%
       # slower than BF16); this one is tuned for its two MLP GEMMs at TP1. Its kernels are
       # FlyDSL ones that AITER compiles when it uses them: no module needs a rebuild.
-      AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE: /opt/atomrl/ATOM/atomrl/examples/GRPOPerf/aiter/qwen3_32b_tp1_mxfp8_tuned_gemm.csv
+      AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE: "{examples}/GRPOPerf/aiter/qwen3_32b_tp1_mxfp8_tuned_gemm.csv"
     smoke:
       config: configs/grpo_qwen3_32b_onpolicy_mxfp8gen_2node.yaml
       overrides: *colocated
@@ -567,7 +567,7 @@ examples:
       # AITER's MXFP8 GEMM table has no Qwen3-32B rows (a heuristic kernel decodes 30%
       # slower than BF16); this one is tuned for its two MLP GEMMs at TP1. Its kernels are
       # FlyDSL ones that AITER compiles when it uses them: no module needs a rebuild.
-      AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE: /opt/atomrl/ATOM/atomrl/examples/GRPOPerf/aiter/qwen3_32b_tp1_mxfp8_tuned_gemm.csv
+      AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE: "{examples}/GRPOPerf/aiter/qwen3_32b_tp1_mxfp8_tuned_gemm.csv"
     smoke:
       config: configs/grpo_qwen3_32b_1stepoff_mxfp8gen_4node.yaml
       overrides: *split4

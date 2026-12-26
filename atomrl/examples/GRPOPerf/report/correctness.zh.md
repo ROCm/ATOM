@@ -13,7 +13,7 @@
 
 ## 2. 指标：NeMo-RL 的 `token_mult_prob_error`
 
-对一步里的每个回复 token（全部 2,048 条回复，不含 prompt）：
+对一步里的每个回复 token（全部 2,048 条回复，Qwen3-235B-A22B 是 512 条，不含 prompt）：
 
 $$
 \text{token\_mult\_prob\_error} = \frac{1}{N}\sum_{t}\exp\left(\left|\log p_{\text{train}}(y_t) - \log p_{\text{gen}}(y_t)\right|\right)
@@ -93,7 +93,7 @@ data["train/token_mult_prob_error"]["10"] < 1.1
 
 - **loss 和梯度范数有限**：每次计入运行的每一步（`metrics.py`）。
 - **第 1 步的参考 KL。** 第 1 步时策略就是参考模型，两者的 KL 只反映两遍前向的差别：参考前向和 log-prob 前向按训练的行顺序打包之后是 −2.4e-9，舍入误差内为 0。
-- **每步工作量相同。** 每步 2,048 条样本，NeMo-RL 配方跑的每一遍前向都跑，prompt 和回复长度上限相同。
+- **每步工作量相同。** 每步 2,048 条样本（Qwen3-235B-A22B 是 512 条），NeMo-RL 配方跑的每一遍前向都跑，prompt 和回复长度上限相同。
 - **优化的等价性。** 动到计算的 A 级改动都有测试证明结果不变（logits、梯度或导出的权重逐位相同，或对 loss 和梯度的单测）；其余只改放置、网络或显存设置。B 级 kernel 按门槛和训推差异检查过（[performance_journey.zh.md](performance_journey.zh.md) 第 3 节）。
 - `metrics.py` 在门槛旁边还输出训推之间的 KL `rollout_corr/k3_kl`。
 

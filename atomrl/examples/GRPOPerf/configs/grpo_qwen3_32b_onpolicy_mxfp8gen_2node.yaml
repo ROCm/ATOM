@@ -8,7 +8,8 @@
 # old log-probs from the training forward (force_on_policy_ratio).
 
 # Q32-ON-MX: Q32-ON with MXFP8 generation, as NeMo-RL's grpo-qwen3-32b-4n4g-mxfp8-rollout:
-# ATOM online mxfp8, attention and lm_head in BF16.
+# ATOM online mxfp8, attention and lm_head in BF16. As in Q32-ON-F8, the loss carries
+# token-level importance-sampling correction without truncation.
 #
 # Q32-ON: GRPO Qwen3-32B, on-policy, 16 GPUs on two nodes, colocated training + ATOM.
 #
@@ -17,7 +18,7 @@
 #   64 prompts x 32 generations = 2048 samples, one optimizer step per step,
 #   prompt + response <= 4096, T=1.0, top_p=1.0, Adam lr 3e-7 (2 warmup steps
 #   from 3e-8), wd 0.01, betas (0.9, 0.999), clip 1.0, symmetric PPO clip 0.2,
-#   force_on_policy_ratio, no rollout IS correction, every GPU shared.
+#   force_on_policy_ratio, every GPU shared.
 # Training: megatron_native TP=1, DP=16, BF16 gradient reduction, 16 of 64 layers recomputed, the reference
 # weights in host memory and the gradient buffers released while ATOM runs.
 # NeMo-RL's layout is TP2 x PP4 ([2,1,1,4]); TP collectives are slow on MI355X.

@@ -13,7 +13,7 @@ Correctness rests on two kinds of evidence: NeMo-RL's own gate checks every step
 
 ## 2. The metric: NeMo-RL's `token_mult_prob_error`
 
-Over every response token of a step (all 2,048 responses, prompts excluded):
+Over every response token of a step (all 2,048 responses, 512 for Qwen3-235B-A22B, prompts excluded):
 
 $$
 \text{token\_mult\_prob\_error} = \frac{1}{N}\sum_{t}\exp\left(\left|\log p_{\text{train}}(y_t) - \log p_{\text{gen}}(y_t)\right|\right)
@@ -93,7 +93,7 @@ The counted runs of the four tables; rows marked † have no passing run and lis
 
 - **Finite loss and gradient norm** at every step of every counted run (`metrics.py`).
 - **Reference KL at step 1.** At step 1 the policy is the reference model, so the KL between them measures only the difference between two forward passes: −2.4e-9, zero within rounding, with the reference and log-prob forwards packing rows in the training order.
-- **The same work per step.** 2,048 samples per step, every forward pass NeMo-RL's recipe runs, NeMo-RL's prompt and response limits.
+- **The same work per step.** 2,048 samples per step (512 for Qwen3-235B-A22B), every forward pass NeMo-RL's recipe runs, NeMo-RL's prompt and response limits.
 - **Equivalence of the optimizations.** Level-A changes that touch the computation come with a test showing the result unchanged (bit-identical logits, gradients or exported weights, or a unit test on loss and gradients); the rest change only placement, networking or memory settings. The level-B kernels were checked against the gate and the train-generation mismatch ([performance_journey.en.md](performance_journey.en.md) §3).
 - `metrics.py` also prints the train-generation KL, `rollout_corr/k3_kl`, next to the gate.
 
