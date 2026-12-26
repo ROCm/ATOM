@@ -44,7 +44,7 @@ from fastapi.exception_handlers import (
     request_validation_exception_handler,
 )
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response
 from jinja2 import TemplateError
 from pydantic import BaseModel, Field, ValidationError
 from starlette.requests import ClientDisconnect
@@ -207,6 +207,7 @@ from .serving_responses import (
 )
 from .serving_responses import stream_failure_frames as responses_stream_failure_frames
 from .sse import event_frame, iter_sse_data
+from .stream_response import ClosingStreamingResponse
 from .streaming_dispatch import (
     SYNTHETIC_TOKEN_TEXT,
     FrameWait,
@@ -666,42 +667,49 @@ async def _client_stream(
     # the middleware has already marked whether this response is eligible.
     timing = get_stream_timing()
     it = gen.__aiter__()
-    delivered = False
-    while True:
-        # The first wait is the queue, not silence: every generator awaits the
-        # collector before its opening frame.
-        with FrameWait(request_id, armed=delivered):
-            try:
-                chunk = await it.__anext__()
-            except StopAsyncIteration:
-                return
-        delivered = True
-        # Parse each complete local frame once for both logging and TTFT.
-        # After first output (or a terminal event), logging alone needs parsing.
-        if timing is not None or _request_logger is not None:
-            for data in iter_sse_data(chunk):
-                if data == "[DONE]":
-                    timing = None
-                    _log_request_event("stream_done", request_id, None)
-                else:
-                    try:
-                        payload = json.loads(data)
-                    except ValueError:
-                        # Diagnostics must not swallow malformed output.
-                        _log_request_event("stream_chunk_unparsed", request_id, data)
-                        continue
-                    _log_request_event("stream_chunk", request_id, payload)
-                    if timing is not None:
-                        if isinstance(payload, dict) and (
-                            "error" in payload or payload.get("type") == "error"
-                        ):
-                            timing = None
-                        elif has_generated_output(payload):
-                            timing.first_output(streaming=True)
-                            timing = None
-                if timing is None and _request_logger is None:
-                    break
-        yield chunk
+    try:
+        delivered = False
+        while True:
+            # The first wait is the queue, not silence: every generator awaits the
+            # collector before its opening frame.
+            with FrameWait(request_id, armed=delivered):
+                try:
+                    chunk = await it.__anext__()
+                except StopAsyncIteration:
+                    return
+            delivered = True
+            # Parse each complete local frame once for both logging and TTFT.
+            # After first output (or a terminal event), logging alone needs parsing.
+            if timing is not None or _request_logger is not None:
+                for data in iter_sse_data(chunk):
+                    if data == "[DONE]":
+                        timing = None
+                        _log_request_event("stream_done", request_id, None)
+                    else:
+                        try:
+                            payload = json.loads(data)
+                        except ValueError:
+                            # Diagnostics must not swallow malformed output.
+                            _log_request_event(
+                                "stream_chunk_unparsed", request_id, data
+                            )
+                            continue
+                        _log_request_event("stream_chunk", request_id, payload)
+                        if timing is not None:
+                            if isinstance(payload, dict) and (
+                                "error" in payload or payload.get("type") == "error"
+                            ):
+                                timing = None
+                            elif has_generated_output(payload):
+                                timing.first_output(streaming=True)
+                                timing = None
+                    if timing is None and _request_logger is None:
+                        break
+            yield chunk
+    finally:
+        # Closed however the response ends (`ClosingStreamingResponse`): close
+        # the stream this wraps too, whose `finally` ends the engine request.
+        await it.aclose()
 
 
 # ============================================================================
@@ -1445,7 +1453,7 @@ def _nonstream_response(body: dict[str, Any], final_output: dict[str, Any]):
             early.abort()
             raise
 
-    return StreamingResponse(
+    return ClosingStreamingResponse(
         lines(),
         media_type="application/x-ndjson",
         headers={EARLY_HANDOFF_HEADER: "1"},
@@ -3239,7 +3247,7 @@ async def _chat_completions(
                     strict_schemas,
                     declared_tool_names(request_tools(request)),
                 )
-            return StreamingResponse(
+            return ClosingStreamingResponse(
                 _client_stream(gen, request_id),
                 media_type="text/event-stream",
             )
@@ -3656,7 +3664,7 @@ async def _completions(
                     include_usage=include_usage,
                     usage_on_finish=usage_on_finish,
                 )
-            return StreamingResponse(
+            return ClosingStreamingResponse(
                 _client_stream(gen, request_id),
                 media_type="text/event-stream",
             )
@@ -4036,7 +4044,7 @@ async def anthropic_messages(request: AnthropicMessagesRequest, raw_request: Req
                     cleanup_stream(seq_id, aborted=aborted)
                     cleanup_request(request_id)
 
-            return StreamingResponse(
+            return ClosingStreamingResponse(
                 _client_stream(generate_anthropic_stream(), request_id),
                 media_type="text/event-stream",
                 headers={
@@ -4426,7 +4434,7 @@ async def responses_create(raw_request: Request):
                     cleanup_stream(seq_id, aborted=aborted)
                     cleanup_request(request_id)
 
-            return StreamingResponse(
+            return ClosingStreamingResponse(
                 _client_stream(generate_responses_stream(), request_id),
                 media_type="text/event-stream",
                 headers={"x-request-id": request_id},
