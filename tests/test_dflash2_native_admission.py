@@ -334,6 +334,22 @@ def test_dflash2_architecture_under_dspark_is_muse_spark_draft():
     assert muse_dflash2_target_refusal(spec, qwen) is None
 
 
+def test_config_refuses_a_dflash2_draft_under_dspark_beside_a_non_muse_target(
+    monkeypatch, tmp_path, qwen38_target
+):
+    """A launch that names the native draft under --method dspark beside its
+    own (non-Muse) target is told to use --method dflash, by `Config` itself."""
+    spec = SpeculativeConfig(
+        method="dspark",
+        model=_checkpoint(tmp_path / "draft", _QWEN38_DRAFT),
+        num_speculative_tokens=7,
+    )
+    assert spec.block_drafter_profile is DSPARK_BLOCK_DRAFTER
+
+    with pytest.raises(ValueError, match="serve native DFlash2 with --method dflash"):
+        _real_config(monkeypatch, hf_config=qwen38_target, speculative_config=spec)
+
+
 def test_dflash2_up_to_its_published_ceiling_does_not_warn(
     monkeypatch, caplog, tmp_path, qwen38_target
 ):
