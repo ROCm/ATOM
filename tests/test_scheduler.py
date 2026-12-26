@@ -1913,6 +1913,33 @@ def test_probe_walks_past_a_seq_waiting_for_an_inflight_prefix():
     assert consumer.id in sched._inflight_prefix_wait
 
 
+def test_the_delayer_sees_the_waiting_queue(seq_factory):
+    """The when-queued decode interval (ATOM_PREFILL_DECODE_INTERVAL_WHEN_QUEUED)
+    reads the queue length on the arming tick."""
+    seen = []
+
+    class _SpyDelayer(_LocalDelayer):
+        def should_allow_prefill(self, prefillable, pending_tokens, **kwargs):
+            seen.append(kwargs)
+            return super().should_allow_prefill(prefillable, pending_tokens)
+
+    sched = Scheduler(
+        MockConfig(num_kvcache_blocks=100, max_model_len=128, max_num_seqs=4)
+    )
+    part = seq_factory(list(range(100, 120)))  # a partial: not in the queue
+    sched.add(part)
+    sched.schedule()
+    part.num_cached_tokens = 8
+    part.is_partial_prefill = True
+    sched._partial_prefill_count = 1
+    sched.set_prefill_delayer(_SpyDelayer())
+    for i in range(3):
+        sched.add(seq_factory(list(range(10 * i, 10 * i + 8))))
+    sched.schedule()
+    assert seen[-1]["waiting_requests"] == 4
+    assert seen[-1]["queued_requests"] == 3
+
+
 def test_a_request_waits_only_for_a_running_producer_short_of_its_anchor():
     """The producer's prompt-end checkpoint is worth waiting for while the
     producer runs and has not reached it."""

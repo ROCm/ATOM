@@ -58,7 +58,7 @@ from atom.kv_transfer.offload.mp.native_state_layout import (
     stores_state_images,
 )
 from atom.kv_transfer.offload.mp.page_views import _build_cache_views
-from atom.kv_transfer.offload.mp.token_shipping import WorkerTokens, token_list
+from atom.kv_transfer.offload.mp.token_shipping import WorkerTokens, key_tokens
 from atom.kv_transfer.offload.mp.transfer import (
     _chunk_ranges,
     _enforce_transfer_deadline,
@@ -74,6 +74,7 @@ from atom.kv_transfer.offload.mp.transfer import (
 from atom.kv_transfer.offload.mp.transfer_thread import (
     _ProducerFences,
     _TransferThread,
+    take_unshared,
 )
 from atom.utils import envs
 
@@ -92,6 +93,11 @@ _LAST_LOOK_WAIT_S = 0.001
 # once this many are held.
 _RETURNED_FUTURES_CAP = 8192
 _RETURNED_FUTURES_BATCH = 64
+# OFFLOAD_MP_DEFER_EVENT_DESTROY: held objects dropped per step boundary while
+# the stream is idle. Each destroy waits for the process's GPU work (not timed
+# on this code), so below the held cap a request arriving at an idle engine
+# waits for at most this many.
+_HELD_IDLE_BATCH = 8
 
 
 def _takes_recorded_events(adapter: Any) -> bool:
@@ -114,6 +120,10 @@ class LMCacheMPConnector(KVConnectorBase):
     # load then names and no save may. Here the image stays in the PAGE units a
     # load fills, and the backend restores it from there.
     restores_into_slot = False
+    # OFFLOAD_MP_DEFER_EVENT_DESTROY: finished transfers' futures and replaced
+    # fences, i.e. the interprocess events they hold, kept until `_drop_held`;
+    # None when off.
+    _held: deque[Any] | None = None
 
     def __init__(self, config: Any, *, transfers_off_step: bool = False) -> None:
         _validate_mp_config(config)
@@ -171,6 +181,8 @@ class LMCacheMPConnector(KVConnectorBase):
         # `get_finished`, which swaps it out.
         self._queued_requests: dict[str, int] = {}
         self._polled = KVConnectorOutput()
+        if envs.OFFLOAD_MP_DEFER_EVENT_DESTROY:
+            self._held = deque()
 
     def register_kv_caches(
         self,
@@ -461,6 +473,9 @@ class LMCacheMPConnector(KVConnectorBase):
     def _start_transfer_thread(self, rank: int) -> None:
         off_step = self._transfers_off_step
         if not off_step and not envs.OFFLOAD_MP_TRANSFER_THREAD:
+            if self._held is not None and not _records_its_own_events(self._adapter):
+                # Reused fences inline too: no fresh interprocess event a step.
+                self._fences = _ProducerFences()
             return
         if _records_its_own_events(self._adapter):
             logger.warning(
@@ -638,7 +653,7 @@ class LMCacheMPConnector(KVConnectorBase):
                 "token_ids": [],
                 "chunk_hashes": req.token_ids.prefix(end, int(self.chunk_size)),
             }
-        return {"token_ids": token_list(req.token_ids)}
+        return {"token_ids": key_tokens(req.token_ids)}
 
     def _submit_load(self, req: MPReqMeta, event: Any) -> None:
         assert req.load_spec is not None
@@ -814,7 +829,44 @@ class LMCacheMPConnector(KVConnectorBase):
         self._flush_after_forward()
         self._settle_transfer_thread()
         if self._fences is not None:
-            self._fences.release_retired()
+            retired = self._fences.release_retired()
+            if self._held is not None and retired:
+                self._held.extend(retired)
+        self._drop_held()
+
+    def _hold(self, future: Any) -> None:
+        """Keep a finished transfer's future, and the interprocess events it
+        holds, for `_drop_held` (OFFLOAD_MP_DEFER_EVENT_DESTROY); otherwise
+        let it go now."""
+        if self._held is not None and future is not None:
+            self._held.append(future)
+
+    def _drop_held(self) -> None:
+        """Drop held futures and fences, only those nothing else holds.
+
+        Destroying an interprocess event waits for the process's GPU work. On
+        the step path -- LMCache prunes finished futures, and evicts exported
+        fences from its ring, inside the next submission, which runs before
+        the next forward is enqueued -- the GPU idles while that forward is
+        prepared. Held here, the last reference goes while the stream is idle,
+        `_HELD_IDLE_BATCH` a step boundary, or at any boundary past
+        `_RETURNED_FUTURES_CAP` held; one LMCache still holds stays for a later
+        boundary rather than be destroyed in its next submission.
+        """
+        held = self._held
+        if not held:
+            return
+        # Past the cap any boundary drops back to it: on a busy stream those
+        # destroys land on the step path again, but what is held stays bounded.
+        over = len(held) - _RETURNED_FUTURES_CAP
+        if torch.cuda.current_stream().query():
+            budget = max(_HELD_IDLE_BATCH, over)
+        elif over > 0:
+            budget = over
+        else:
+            return
+        # The taken list is the last holder; it goes when this returns.
+        take_unshared(held, budget)
 
     def _poll_entries(
         self,
@@ -877,8 +929,9 @@ class LMCacheMPConnector(KVConnectorBase):
     ) -> None:
         """Report what `_poll_entries` found terminal; called with `_lock` held.
 
-        ``retire`` takes each finished future, for a polling transfer thread
-        to hand back; without it the caller, the forward thread, drops them.
+        ``retire`` takes each finished future: a polling transfer thread hands
+        them back, the forward thread holds them (`_hold`, with
+        OFFLOAD_MP_DEFER_EVENT_DESTROY) or, without it, drops them.
         """
         for operation_id, pending, result in terminal_saves:
             self._pending_saves.pop(operation_id, None)
@@ -1003,7 +1056,9 @@ class LMCacheMPConnector(KVConnectorBase):
                 list(self._pending_loads.items()),
                 output,
             )
-            self._settle_terminal_locked(terminal_saves, terminal_loads, output)
+            self._settle_terminal_locked(
+                terminal_saves, terminal_loads, output, self._hold
+            )
             self._take_immediate_locked(output)
         return output
 

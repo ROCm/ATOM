@@ -152,7 +152,7 @@ def test_layer_checks_its_template_geometry_on_first_use(native, monkeypatch):
     monkeypatch.setattr(attention_mla, "patch_work_kv_ranges", lambda *a: None)
     q, kv = torch.empty(4, 16, 8), torch.empty(8, 1, 1, 8)
     md = SimpleNamespace(
-        sparse_dcp_decode_plan=(4, 16, q.dtype, kv.dtype, None),
+        sparse_dcp_decode_plan=(4, 16, q.dtype, kv.dtype, None, None),
         **{name: torch.empty(1) for name in attention_mla.PERSISTENT_WORK_BUFFERS},
     )
     layer._sparse_dcp_decode_work_buffers(md, q, kv, None, None, None, "")

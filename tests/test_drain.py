@@ -699,6 +699,7 @@ def test_held_back_requests_do_not_report_prefill_demand_to_the_delayer():
     assert seen[0]["pending_tokens"] == 0
     assert seen[0]["waiting_requests"] == 0
     assert seen[0]["admittable_requests"] == 0
+    assert seen[0]["queued_requests"] == 0  # the when-queued interval's queue
 
     # A preempted request that has already generated tokens is NOT held back and must still
     # be reported as prefillable so it finishes during the drain.

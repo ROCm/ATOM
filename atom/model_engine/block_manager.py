@@ -62,6 +62,7 @@ from atom.model_engine.state_runtime import (
     snap_midstep_position,
     snapped_checkpoint_interval,
 )
+from atom.model_engine.supersede import attach_supersede_policy
 from atom.model_engine.swa_window import (
     ADMIT_MULTIPLE,
     SWA_POOL_CLASS,
@@ -521,6 +522,14 @@ class BlockManager:
                 enabled=enabled,
                 readable_midstep=state_runtime.transfer.readable_midstep,
                 decode_keep=state_runtime.transfer.decode_keep,
+                hash_block_size=self.hash_block_size,
+            )
+            attach_supersede_policy(
+                self.paged_state_checkpoints,
+                self.full_prompt_chain,
+                # No interval grid and no demand rung: the tier holds no rung.
+                restored_are_anchors=self.state_checkpoint_interval_tokens <= 0
+                and not self.state_checkpoint_demand,
             )
             if self.swa_checkpoints is not None:
                 # The draft's ring checkpoints and the SWA window checkpoints are both made of this pool's units: either may be spent for
@@ -3266,7 +3275,7 @@ class BlockManager:
         if kept:
             chain = self._chain_to(seq, [], pos // self.hash_block_size)
             h = chain[-1] if chain else seq.cache_seed
-            self.paged_state_checkpoints.checkpoint_when_scheduled(seq, h)
+            self.paged_state_checkpoints.checkpoint_when_scheduled(seq, h, pos)
             seq.last_checkpoint_pos = pos
         return True
 
@@ -3282,7 +3291,7 @@ class BlockManager:
             return
         chain = self._chain_to(seq, [], anchor // self.hash_block_size)
         h = chain[-1] if chain else seq.cache_seed
-        self.paged_state_checkpoints.checkpoint_after_forward(seq, h)
+        self.paged_state_checkpoints.checkpoint_after_forward(seq, h, anchor)
         seq.last_checkpoint_pos = anchor
 
     def _late_anchor_covers(

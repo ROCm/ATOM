@@ -71,6 +71,7 @@ from atom.distributed.pcp_utils import (
     pcp_allgather_rerange_many,
     pcp_is_enabled,
 )
+from atom.model_ops import dsa_row_parallel
 from atom.model_ops.attentions.sparse_mla_head_groups import (
     PERSISTENT_WORK_BUFFERS,
     sparse_prefill_kv_granularity,
@@ -818,10 +819,16 @@ def mla_decode_is_persistent(
     )
 
 
+@mark_trace(prefix="dsa_row_parallel_prefill", torch_compile=False)
+def _dsa_row_parallel_prefill(*args):
+    return dsa_row_parallel.prefill(*args)
+
+
 class MLAAttention(nn.Module):
     # (heads, padded heads, floor) already logged, so each decode width logs once.
     _decode_widths_logged: ClassVar[set[tuple[int, int, int]]] = set()
-    # Decode q writer (`mla_fused.q_out_writer`), chosen at init; None: default.
+    # Decode q writer (`mla_fused.q_out_writer`), chosen once after the weights
+    # load (`_configure_dcp_prefill_routes`); None: default.
     _decode_q_writer = None
     # The MLA KV format's per-layer binding when it is not the FP8 pool's
     # (`Nvfp4MlaLayer` under `--kv-cache-dtype nvfp4`), set by the metadata
@@ -847,7 +854,9 @@ class MLAAttention(nn.Module):
         # main's expression (`torch.cat`, or two copies at the vLLM plugin sites).
         self._prefill_k_cat_arch = kernel_arch()
         # Set by a model whose prefill token graph records up to the attention
-        # core (`records_prefill_split`).
+        # core (`records_prefill_split`), or, on a sparse layer, replays the
+        # attention on a padded bucket's live rows (`base_attention.
+        # _attention_live_rows`).
         self.split_prefill_recording = False
         self.num_heads = num_heads
         self.head_dim = head_dim
@@ -969,7 +978,6 @@ class MLAAttention(nn.Module):
         self.use_seg_mla = (not self.use_triton_mla) and envs.ATOM_MLA_PAGE_SIZE > 1
         # Shuffled KV cache; the decode kernel follows use_triton_mla.
         self.kv_shuffled = bool(envs.ATOM_MLA_KV_SHUFFLED)
-        self._decode_q_writer = select_decode_q_writer(self)
         self.use_flydsl_gather_kv_b_proj = bool(envs.ATOM_USE_FLYDSL_GATHER_KV_B_PROJ)
         # Resolved on the first gather, when the weights and cache exist; see
         # `_kv_b_proj_gather`. None = not asked yet.
@@ -1623,6 +1631,8 @@ class MLAAttention(nn.Module):
             and self.qk_nope_head_dim <= 256
             and self.kv_lora_rank % 64 == 0
         )
+        # After the absorb decision: the NoPE q tail takes exactly that one.
+        self._decode_q_writer = select_decode_q_writer(self)
         head_major = (
             self.pbm_enabled
             and self.W_V_dcp_scale is None
@@ -1852,9 +1862,9 @@ class MLAAttention(nn.Module):
         )
 
     def _hold_dcp_sparse_prefill_scratch(self, num_tokens, device):
-        """Dummy prefill: allocate, and free, what a "kv" sparse prefill adds
-        in this layer, so the memory profile that sizes the KV cache counts it;
-        the dummy run skips the attention itself."""
+        """Dummy prefill: allocate, and free, what a "kv" (or row-parallel)
+        sparse prefill adds in this layer, so the memory profile that sizes
+        the KV cache counts it; the dummy run skips the attention itself."""
         from atom.model_ops.dcp_ops import (
             dcp_sparse_prefill_kv_blocker,
             dcp_sparse_prefill_kv_max_tokens_env,
@@ -1864,36 +1874,52 @@ class MLAAttention(nn.Module):
         )
 
         page = max(1, envs.ATOM_MLA_PAGE_SIZE)
-        mode = dcp_sparse_prefill_mode_env()
-        if (
-            mode == "q"
-            or dcp_sparse_prefill_kv_blocker(self.kv_cache_dtype, page) is not None
-        ):
+        if dcp_sparse_prefill_kv_blocker(self.kv_cache_dtype, page) is not None:
             return
         config = get_current_atom_config()
         # A real step takes up to the batch budget, more than a short dummy
         # prefill, and the gathered rows and the per-token scratch grow with it.
         num_tokens = max(num_tokens, config.max_num_batched_tokens)
-        kv_rows = dcp_sparse_prefill_kv_profile_rows(
-            mode,
-            num_tokens,
-            self.num_heads,
-            config.max_num_seqs,
-            config.kv_cache_block_size,
-            self.dcp_world_size,
-            dcp_sparse_prefill_kv_max_tokens_env(),
-        )
-        nbytes = dcp_sparse_prefill_kv_scratch_bytes(
-            num_tokens,
-            self.num_heads,
-            self.padded_num_heads,
-            self.kv_lora_rank,
-            self.qk_rope_head_dim,
-            1,  # fp8 KV, which the blocker requires
-            self.dcp_world_size,
-            kv_rows,
-        )
-        torch.empty(nbytes, dtype=torch.uint8, device=device)
+        cap = dcp_sparse_prefill_kv_max_tokens_env()
+        # A step takes one path: the larger of what each adds counts.
+        held = 0
+        if dsa_row_parallel.is_on(self):
+            held = dsa_row_parallel.scratch_bytes(
+                cap,
+                self.dcp_world_size,
+                num_tokens,
+                local_heads=self.qrep_num_heads,
+                padded_heads=self.dcp_sparse_prefill_num_heads,
+                kv_lora_rank=self.kv_lora_rank,
+                rope_dim=self.qk_rope_head_dim,
+                v_head_dim=self.v_head_dim,
+            )
+        mode = dcp_sparse_prefill_mode_env()
+        if mode != "q":
+            kv_rows = dcp_sparse_prefill_kv_profile_rows(
+                mode,
+                num_tokens,
+                self.num_heads,
+                config.max_num_seqs,
+                config.kv_cache_block_size,
+                self.dcp_world_size,
+                cap,
+            )
+            held = max(
+                held,
+                dcp_sparse_prefill_kv_scratch_bytes(
+                    num_tokens,
+                    self.num_heads,
+                    self.padded_num_heads,
+                    self.kv_lora_rank,
+                    self.qk_rope_head_dim,
+                    1,  # fp8 KV, which the blocker requires
+                    self.dcp_world_size,
+                    kv_rows,
+                ),
+            )
+        if held:
+            torch.empty(held, dtype=torch.uint8, device=device)
 
     @mark_trace(prefix="dcp_sparse_prefill_kv", torch_compile=False)
     def _dcp_sparse_prefill_kv(self, q_out, kv_cache, attn_metadata):
@@ -3104,13 +3130,15 @@ class MLAAttention(nn.Module):
     def _sparse_dcp_decode_work_buffers(
         self, attn_metadata, q, kv_buffer, qptr, kvptr, last, work_prefix
     ):
+        """The step's work buffers for q, and the builder's whole-row template
+        (`sparse_dcp_decode_plan`) when they are its, else None."""
         buffers = tuple(
             getattr(attn_metadata, f"{work_prefix}{name}")
             for name in PERSISTENT_WORK_BUFFERS
         )
         plan = attn_metadata.sparse_dcp_decode_plan
         if plan is not None:
-            rows, heads, dtype_q, dtype_kv, fallback = plan
+            rows, heads, dtype_q, dtype_kv, fallback, split = plan
             # The builder qualified this geometry and q is built at its width
             # and dtype; both are fixed, so check once per layer.
             if not self._template_geometry_checked:
@@ -3121,9 +3149,12 @@ class MLAAttention(nn.Module):
                 ), f"sparse DCP decode consumer differs from its template {plan[:4]}"
                 self._template_geometry_checked = True
             if rows <= q.shape[0]:
+                groups = 1 if split is None else split.num_head_groups
                 # Shared layers read the preceding owner's indptr; patch anyway.
-                patch_work_kv_ranges(buffers[2], buffers[1], kvptr, rows)
-                return buffers
+                patch_work_kv_ranges(
+                    buffers[2], buffers[1], kvptr, rows * groups, groups
+                )
+                return buffers, plan
             # An unpadded drafter holds fewer rows than the template: rebuild
             # into the step's fallback set and keep the template for later layers.
             buffers = fallback
@@ -3139,7 +3170,7 @@ class MLAAttention(nn.Module):
                 work_prefix=work_prefix,
                 work_buffers=buffers,
             )
-        return buffers
+        return buffers, None
 
     def decode_is_persistent(self) -> bool:
         """Whether this layer's aiter decode runs the persistent kernel over the
@@ -3336,9 +3367,10 @@ class MLAAttention(nn.Module):
             # (max_seqlen_qo=2).
             is_sparse_mtp = self.is_sparse_mla and attn_metadata.max_seqlen_q > 1
 
-            decode_work_buffers = None
+            decode_work_buffers = template = None
+            kernel_q, kernel_o = q, o
             if use_persistent_mode and self.is_sparse_mla and self.dcp_world_size > 1:
-                decode_work_buffers = self._sparse_dcp_decode_work_buffers(
+                decode_work_buffers, template = self._sparse_dcp_decode_work_buffers(
                     attn_metadata,
                     q,
                     kv_buffer,
@@ -3347,6 +3379,15 @@ class MLAAttention(nn.Module):
                     paged_kv_last_page_lens,
                     work_prefix="sparse_mtp_" if is_sparse_mtp else "",
                 )
+                if template is not None and template[5] is not None:
+                    # The template planned each row as 16-head rows (`DecodeHeadSplit`).
+                    (
+                        kernel_q,
+                        kernel_o,
+                        paged_cu_seqlens_q,
+                        paged_kv_indptr,
+                        paged_kv_last_page_lens,
+                    ) = template[5].rows(q, o)
 
             if not use_persistent_mode:
                 work_meta_data = None
@@ -3414,9 +3455,9 @@ class MLAAttention(nn.Module):
 
             seg_kv_buffer_4d = kv_buffer.view(-1, page_size, 1, q.shape[-1])
             _, final_lse = mla_decode_fwd(
-                q,
+                kernel_q,
                 seg_kv_buffer_4d,
-                o,
+                kernel_o,
                 paged_cu_seqlens_q,
                 paged_kv_indptr,
                 paged_kv_indices,
@@ -3440,7 +3481,11 @@ class MLAAttention(nn.Module):
                 cp_world_size=cp_world_size,
                 cp_rank=cp_rank,
                 causal=causal,
+                # The whole-row template keeps every row in one work item.
+                has_partials=template is None,
             )
+            if final_lse is not None and kernel_q is not q:
+                final_lse = final_lse.view(B, q.shape[1])
 
         o = self._restore_decode_query_heads(o, num_heads_q)
         if final_lse is not None:
@@ -3632,16 +3677,14 @@ class MLAAttention(nn.Module):
         )
 
     def prefill_split_supported(self) -> bool:
-        """Dense, no ``o_proj`` inside, no PCP group of more than one rank (a
-        group of one shards nothing), and the plain ``kv_b_proj`` the eager
+        """Dense, no ``o_proj`` inside, and the plain ``kv_b_proj`` the eager
         prefill uses: under ``ATOM_USE_TRITON_GEMM`` a prefill without a cached
         prefix takes the fused GEMM + split + cat instead, which the recorded
-        head would not. Kimi records no token graphs unless every MLA layer of
-        its own passes (`supports_token_graph`)."""
+        head would not. Kimi records no token graphs unless every dense MLA
+        layer of its own passes, nor under PCP (`supports_token_graph`)."""
         return (
             not self.is_sparse_mla
             and isinstance(self.o_proj, nn.Identity)
-            and not (pcp_is_enabled() and get_pcp_world_size() > 1)
             and not use_triton_gemm()
         )
 
@@ -4002,6 +4045,21 @@ class MLAAttention(nn.Module):
                     prefill_q, k_nope, k_rope, kv_cache, attn_metadata
                 )
         else:
+            # QREP first: row-parallel needs it (`layer_blocker`), and it is
+            # off without DCP, so a non-DCP prefill pays one attribute read.
+            qrep_enabled = self.qrep_enabled
+            if (
+                qrep_enabled
+                and context.is_prefill
+                and isinstance(
+                    attn_metadata.dcp_sparse_prefill_kv, dsa_row_parallel.DsaRowParallel
+                )
+            ):
+                # The step's third DCP sparse prefill transport: it projects
+                # this rank's rows from q itself.
+                return _dsa_row_parallel_prefill(
+                    self, q, k_nope, k_rope, positions, q_scale, kv_cache, attn_metadata
+                )
             # DCP Query Replication (QREP): decode produces the full group-head
             # query locally so it can skip the AllGather Q below. Correctness holds
             # even when use_qrep is False (group=False slices back to per-rank heads
@@ -4009,7 +4067,7 @@ class MLAAttention(nn.Module):
             # Sparse prefill joins under ATOM_DCP_PREFILL_QREP (see qrep_for_step).
             # A "kv" prefill attends only this rank's heads.
             use_qrep = qrep_for_step(
-                self.qrep_enabled,
+                qrep_enabled,
                 self.use_seg_mla,
                 context.is_prefill,
                 context.is_prefill
@@ -4046,8 +4104,8 @@ class MLAAttention(nn.Module):
                 and context.is_prefill
                 and self._absorb_into_q_out(kv_cache, attn_metadata.dtype_q)
             )
-            # Sparse prefill: no decode q writer, which needs shuffled KV, and
-            # sparse MLA refuses shuffled KV.
+            # Sparse prefill: decode q writers run only from decode_q_out, on
+            # decode steps.
             if absorb_into_q_out:
                 q_nope, q_rope = self._q_proj_and_k_up_proj(
                     q, x_scale=q_scale, group=use_qrep, k_up_proj=False

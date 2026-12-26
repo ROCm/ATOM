@@ -531,8 +531,9 @@ def projection(monkeypatch):
     layer.layer_num = 0
     layer.kv_format = None
     layer.kv_shuffled = envs.ATOM_MLA_KV_SHUFFLED
-    layer._decode_q_writer = writers["select_decode_q_writer"](layer)
+    layer._absorb_q_pack_enabled = False
     layer.use_seg_mla = layer._fused_q_head_pad = False
+    layer._decode_q_writer = writers["select_decode_q_writer"](layer)
     layer.dcp_world_size, layer.padded_num_heads = 1, 4
     layer.is_sparse_mla = False
     layer._k_scale, layer._q_scale = torch.tensor(0.5), torch.tensor(2.0)

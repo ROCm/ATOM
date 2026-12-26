@@ -184,6 +184,8 @@ def mla_builder_cls():
                 ATOM_USE_TRITON_MLA=False,
                 ATOM_USE_TRITON_MLA_SHUFFLE_KV=False,
                 ATOM_MLA_KV_SHUFFLED=False,
+                ATOM_MLA_SKIP_UNREAD_DENSE_PLAN=False,
+                ATOM_MLA_SPARSE_MTP_PLAN_REUSE=False,
             ),
             upload_numpy=noop,
         ),
@@ -234,6 +236,8 @@ def mla_builder_cls():
         "atom.model_ops.attentions.sparse_mla_head_groups": _module(
             "atom.model_ops.attentions.sparse_mla_head_groups",
             HEADS=128,
+            DECODE_TEMPLATE_MAX_ROWS=256,
+            DecodeHeadSplit=noop,
             SparsePrefillHeadGroups=noop,
             sparse_prefill_kv_granularity=noop,
         ),

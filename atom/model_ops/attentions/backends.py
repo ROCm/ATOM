@@ -1811,6 +1811,11 @@ class CommonAttentionBuilder(PoolRowsMixin, AttentionMetadataBuilder[T], Generic
     # alone.
     supports_token_graph = False
 
+    # The prefill buckets this backend's model records when
+    # `ATOM_TOKEN_GRAPH_SIZES` is unset (`ModelRunner.prefill_token_buckets`).
+    # None: that variable's default.
+    prefill_token_graph_sizes: tuple[int, ...] | None = None
+
     def build_for_token_graph_capture(
         self, tokens: int
     ) -> tuple[AttentionMetaData, Context]:

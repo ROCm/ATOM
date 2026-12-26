@@ -30,6 +30,7 @@ from torch import nn
 
 from atom.config import Config, QuantizationConfig, get_current_atom_config
 from atom.distributed.tp_rows import TpRowShard
+from atom.model_ops import dsa_row_parallel
 from atom.model_ops.attention_mla import (
     MLAModules,
     qrep_tp_override,
@@ -1148,22 +1149,29 @@ class KimiFullAttention(nn.Module):
             mla_modules=mla_modules,
             prefix=prefix,
         )
-        # Prefill token graphs record the MLA head (`forward_prefill_split`);
-        # ATOM's own graphs only, a plugin's host records its own way.
-        if not is_plugin_mode():
-            self.attn.impl.split_prefill_recording = True
-
         qknorm_type, qknorm_dtype = effective_layer_quant(
             quant_config, f"{prefix}.q_b_proj"
         )
         self.qknorm_e8m0_scale = _is_e8m0_blockscale(quant_config, qknorm_type)
         self.fuse_qknorm_quant = qknorm_dtype in (dtypes.fp8, dtypes.fp4x2)
+        # Prefill token graphs record the MLA head (`forward_prefill_split`),
+        # or run a sparse layer's attention on the live rows, which cuts an
+        # unscaled query alone; ATOM's own graphs only, a plugin's host records
+        # its own way.
+        if not is_plugin_mode():
+            self.attn.impl.split_prefill_recording = not (
+                self.indexer is not None and self.fuse_qknorm_quant
+            )
         self.qknorm_dtype = qknorm_dtype if self.fuse_qknorm_quant else torch.bfloat16
         self.qknorm_quant_type_value = (
             qknorm_type.value if self.fuse_qknorm_quant else QuantType.No.value
         )
         if self.indexer is not None:
             self.indexer.quantized_q = self.fuse_qknorm_quant
+        if self.indexer is not None and not self.fuse_qknorm_quant:
+            # A long sparse prefill may run row-parallel (dsa_row_parallel):
+            # q reaches the attention unscaled, so a rank projects its own rows.
+            dsa_row_parallel.opt_in(self.attn.impl)
         # input_layernorm fuses its activation quant only when BOTH consumers of
         # the normed hidden state -- fused_qkv_a_proj and g_proj -- run with the
         # same fusable RMSNorm quant scheme (else a mismatched consumer mis-GEMMs).
@@ -1937,9 +1945,13 @@ class KimiKDAAttention(nn.Module):
         ssm_state,
         route,
     ) -> torch.Tensor:
-        """An eager prefill's recurrence, each request's final state and the
-        step's checkpoints; returns ``(1, num_tokens, num_heads, head_dim)``.
-        ``route`` is the step's `_kda_route`, read once by `_forward_impl`:
+        """A prefill's recurrence, each request's final state and the step's
+        checkpoints; returns ``(1, num_rows, num_heads, head_dim)``, at most
+        ``q``'s rows with the step's first. On the checkpoint-head path
+        (`_prefill_kda`) the rows past the step's may be fewer than ``q``'s or
+        the heads' re-run rows; a padded replay's caller appends zero rows up
+        to ``q``'s.
+        ``route`` is the step's `_kda_route`, read once a layer by the caller:
         split and paged run on the pool in place (``initial`` None), main on
         the gathered initial states."""
         ckpt = getattr(kda_metadata, "ssm_checkpoints", None)
@@ -2479,13 +2491,17 @@ class KimiKDAAttention(nn.Module):
     ) -> torch.Tensor:
         """A prefill's causal conv and chunked recurrence, reading and writing
         each request's conv/ssm state slots: ``[T, heads, head_dim]``.
-        ``gate`` is ``[1, T, heads, head_dim]``, ``beta`` ``[1, T, heads]``."""
-        state_indices = kda_metadata.non_spec_state_indices_tensor
+        ``gate`` is ``[1, T, heads, head_dim]``, ``beta`` ``[1, T, heads]``.
+        The step settles as the eager forward's does (`_settle_prefill`): each
+        request's final state and the step's state checkpoints."""
         state_indices_in = kda_metadata.non_spec_state_indices_in_tensor
         if state_indices_in is None:
-            state_indices_in = state_indices
-        query_start_loc = kda_metadata.non_spec_query_start_loc
-        q, k, v = self._conv(mixed_qkv, kda_metadata, conv_state, state_indices_in)
+            state_indices_in = kda_metadata.non_spec_state_indices_tensor
+        route = _kda_route(kda_metadata)
+        off_main = route != KDA_ROUTE_MAIN
+        q, k, v = self._conv(
+            mixed_qkv, kda_metadata, conv_state, state_indices_in, off_main
+        )
         q = rearrange(q, "t (h d) -> 1 t h d", d=self.head_dim)
         k = rearrange(k, "t (h d) -> 1 t h d", d=self.head_dim)
         v = rearrange(v, "t (h d) -> 1 t h d", d=self.head_dim)
@@ -2494,26 +2510,34 @@ class KimiKDAAttention(nn.Module):
         # replacing the gather + separate zero-write.
         from atom.model_ops.kimi_k3 import gather_kda_initial_state
 
-        # Main's route only: token graphs are recorded for dense MLA, and only
-        # Kimi-K3.1 (sparse MLA, DSA indexers) leaves main's route.
-        assert _kda_route(kda_metadata) == KDA_ROUTE_MAIN, _kda_route(kda_metadata)
-        initial = gather_kda_initial_state(
-            ssm_state, state_indices_in, kda_metadata.has_initial_state
+        # None off main's path: the kernels read the pool in place.
+        initial = (
+            None
+            if off_main
+            else gather_kda_initial_state(
+                ssm_state, state_indices_in, kda_metadata.has_initial_state
+            )
         )
-        kda_out, last_state = self._run_kda(
+        kda_out = self._settle_prefill(
             q,
             k,
             v,
             gate,
             beta,
             initial,
-            query_start_loc,
-            True,
-        )
-        # last_state already has ssm_state's dtype (fla preserves the
-        # initial_state dtype; the gathered initial is allocated as such),
-        # so no .to() cast is needed.
-        ssm_state[state_indices] = last_state
+            kda_metadata,
+            mixed_qkv,
+            conv_state,
+            ssm_state,
+            route,
+        ).squeeze(0)
+        short = mixed_qkv.shape[0] - kda_out.shape[0]
+        if short > 0:
+            # The checkpoint-head path (`_prefill_kda`) may return fewer rows.
+            # No kernel writes the rows appended here, so they are zeros rather
+            # than uninitialized memory; the kernels' own pad rows are
+            # don't-care (`_kda_recurrence`).
+            kda_out = torch.cat((kda_out, kda_out.new_zeros(short, *kda_out.shape[1:])))
         # `_kda_recurrence` returns this tensor itself, and `_project_out`'s
         # o_norm reads it (on a replay, the copy the region's step makes).
         assert kda_out.dtype == mixed_qkv.dtype, (
@@ -2521,7 +2545,7 @@ class KimiKDAAttention(nn.Module):
             f"{kda_out.dtype} vs {mixed_qkv.dtype}"
         )
         assert kda_out.is_contiguous(), "KDA output must be contiguous for o_norm"
-        return kda_out.squeeze(0)
+        return kda_out
 
     def _project_out(self, out: torch.Tensor, out_gate: torch.Tensor) -> torch.Tensor:
         """A prefill's gated output norm and ``o_proj`` (its all-reduce

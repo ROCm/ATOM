@@ -1807,6 +1807,34 @@ def _unprovable_request(kind: str) -> LMCacheReqMeta:
 
 
 @pytest.mark.parametrize("kind", ["load", "save"])
+def test_a_transfer_hands_lmcache_the_cached_key_tuple(
+    fake_lmcache_modules, monkeypatch, kind
+):
+    """A transfer's spec carries the worker copy's cached tuple (`key_tokens`),
+    which LMCache's `tuple(spec.token_ids)` returns as is: no list rebuilt."""
+    monkeypatch.setattr(
+        "atom.kv_transfer.offload.mp.token_shipping.KEY_TUPLE_REUSE", True
+    )
+    import array
+
+    from atom.kv_transfer.offload.mp.token_shipping import ShippedTokens
+
+    adapter = _WorkerAdapter()
+    worker = _worker(adapter, off_step=False)
+    request = _unprovable_request(kind)
+    request.token_ids = ShippedTokens(0, 16, array.array("i", range(1000, 1016)))
+    worker._tokens.resolve(SimpleNamespace(requests=[request], token_drops=()))
+    cached = request.token_ids.as_tuple()
+    if kind == "load":
+        worker._submit_load(request, _step_event(worker))
+        op = adapter.loads[0][1]
+    else:
+        worker._submit_save(request, _step_event(worker))
+        op = adapter.saves[0][1]
+    assert op.token_ids is cached and tuple(op.token_ids) is cached
+
+
+@pytest.mark.parametrize("kind", ["load", "save"])
 def test_worker_unprovable_submission_is_never_released_on_a_clock(
     fake_lmcache_modules, monkeypatch, kind, off_step
 ):
@@ -2931,9 +2959,13 @@ def _load_step(req_id: int) -> LMCacheOffloadMetadata:
     return metadata
 
 
-def test_off_step_fences_come_from_the_bounded_event_pool(fake_lmcache_modules):
+def test_off_step_fences_come_from_the_bounded_event_pool(
+    fake_lmcache_modules, monkeypatch
+):
     """The transfer thread's fences, as under `OFFLOAD_MP_TRANSFER_THREAD`: no
-    event is recorded past the limit a ROCm server stream can wait on."""
+    event is recorded past the limit a ROCm server stream can wait on. Without
+    OFFLOAD_MP_DEFER_EVENT_DESTROY the step boundary lets replaced fences go."""
+    monkeypatch.setattr(mp_worker.envs, "OFFLOAD_MP_DEFER_EVENT_DESTROY", False)
     adapter = _WorkerAdapter()
     worker = _worker(adapter)
     assert isinstance(worker._fences, transfer_thread._ProducerFences)
@@ -2947,6 +2979,9 @@ def test_off_step_fences_come_from_the_bounded_event_pool(fake_lmcache_modules):
     assert len(adapter.loads) == steps
     assert len(events) > 2
     assert all(e.records <= transfer_thread._FENCE_MAX_RECORDS for e in events.values())
+    assert worker._fences._retired
+    worker.get_finished()
+    assert not worker._fences._retired and worker._held is None
 
 
 def test_off_step_transfers_refuse_an_adapter_that_records_its_own_event(
@@ -3209,8 +3244,9 @@ def test_the_vllm_plugin_path_resolves_shipped_tokens():
 
 
 def test_resolve_does_not_copy_the_prefix():
-    """`resolve` only extends the worker copy; the list is built where a
-    transfer is submitted, and the prefix it names survives later shipments."""
+    """`resolve` only extends the worker copy; a transfer's key tuple is built
+    where it is submitted (`key_tokens`), and the prefix it names survives
+    later shipments."""
     import array
 
     from atom.kv_transfer.offload.mp.token_shipping import TokenPrefix

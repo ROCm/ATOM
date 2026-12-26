@@ -114,8 +114,9 @@ def bare_mp_scheduler():
 
 
 def shipped_tokens(req):
-    """The token ids (a list) a worker hands the transfer for `req`: a
-    request's first shipment carries its whole prefix (`WorkerTokens`)."""
+    """The token ids of `req`'s transfer as a list (the worker hands LMCache
+    the same ids as a tuple, `key_tokens`): a request's first shipment
+    carries its whole prefix (`WorkerTokens`)."""
     import copy
 
     meta = SimpleNamespace(requests=[copy.copy(req)])

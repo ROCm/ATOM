@@ -193,6 +193,26 @@ def test_dcp8_transfers_local_pages_with_the_full_native_image(loading):
     ]
 
 
+@pytest.mark.parametrize("loading", [False, True])
+def test_a_native_transfer_hands_lmcache_the_cached_key_tuple(
+    worker, monkeypatch, loading
+):
+    """The native-state spec carries the worker copy's cached tuple too."""
+    monkeypatch.setattr(
+        "atom.kv_transfer.offload.mp.token_shipping.KEY_TUPLE_REUSE", True
+    )
+    import array
+
+    from atom.kv_transfer.offload.mp.token_shipping import ShippedTokens, WorkerTokens
+
+    req = request(loading=loading)
+    req.token_ids = ShippedTokens(0, 16, array.array("i", range(1000, 1016)))
+    WorkerTokens().resolve(SimpleNamespace(requests=[req], token_drops=()))
+    cached = req.token_ids.as_tuple()
+    (worker._submit_load if loading else worker._submit_save)(req, object())
+    assert worker.submitted[0].token_ids is cached
+
+
 def test_store_transmits_page_zero_as_real_native_unit(worker):
     req = request()
     worker._submit_save(req, object())
@@ -872,3 +892,37 @@ def test_native_transfers_are_submitted_and_polled_on_the_step_thread():
     instance.get_finished()
     assert query and all(query)
     assert threading.active_count() == threads
+
+
+@pytest.mark.parametrize("loading", [False, True])
+def test_a_finished_native_transfer_keeps_its_future_with_the_switch(
+    monkeypatch, loading
+):
+    """OFFLOAD_MP_DEFER_EVENT_DESTROY: the report is the same; the future,
+    which holds the server's imported event, waits for `_drop_held`."""
+    from atom.kv_transfer.offload.mp import worker as mp_worker
+
+    monkeypatch.setattr(mp_worker.envs, "OFFLOAD_MP_DEFER_EVENT_DESTROY", True)
+    monkeypatch.setattr(
+        mp_worker.torch.cuda, "current_stream", lambda: SimpleNamespace(query=bool)
+    )
+    instance = _make_worker()
+    req = request(loading=loading)
+    if loading:
+        req.native_state = replace(
+            req.native_state, kv_only=True, unit_ids=(), destination_slot=None
+        )
+        instance._native_layout = _make_worker(images=False)._native_layout
+        instance._submit_load(req, object())
+    else:
+        instance._submit_save(req, object())
+    instance.future.ready = True
+    output = instance.get_finished()
+    if loading:
+        assert output.finished_loading == {req.load_operation}
+    else:
+        assert (
+            ConnectorCompletion(NATIVE_STATE_MP_STORE_CHANNEL, req.save_operation, True)
+            in output.connector_completions
+        )
+    assert list(instance._held) == [instance.future]

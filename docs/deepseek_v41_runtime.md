@@ -405,7 +405,8 @@ attention and FFN through layer 39 -- records once per bucket as a `ReqGraph`
 with no Python; any other `running_bs`, a step with image rows, an FP8 index
 plane, or a decoder reading a selection carried off the encoder runs the same
 layout eagerly. The runner records the buckets after the token graphs
-(`ModelRunner._record_prefill_req_graphs`).
+(`ModelRunner._record_prefill_req_graphs`), and none on a decode instance
+(`ModelRunner._records_prefill_graphs`).
 
 Under DP attention a prefill replays too. The decoder's MoE collectives are
 sized by every rank's rows, which a tail changes. `running_bs` is the group's,

@@ -641,12 +641,17 @@ With an **fp8 Q and an fp8 KV cache**, aiter serves gqa=64 only from the
 Native sparse MLA / DSA **decode** and sparse MTP verify under DCP build one
 whole-row template per step on gfx950 when AITER confirms native support at 96
 or 128 gathered heads with BF16 or FP8 Q and KV, and the step has at least 32
-BF16 or 16 FP8 rows (`sparse_dcp_decode_template_min_rows`; a sparse verify
-counts the width its CUDA graph captured, so replay keeps the captured plan
-kind). From those rows an indexer-owner layer measured faster per layer and a
-shared IndexShare layer at most 0.8 us slower
-([#3622](https://github.com/ROCm/ATOM/pull/3622)). Fewer rows, other widths (64
-included), dtypes and arches keep the rebuild. The template uses nonempty
+BF16 rows or `ATOM_MLA_DCP_DECODE_TEMPLATE_MIN_ROWS_FP8` FP8 rows (16 by
+default; `sparse_dcp_decode_template_min_rows`; a sparse verify counts the
+width its CUDA graph captured, so replay keeps the captured plan kind). From 32
+BF16 rows an indexer-owner layer measured faster per layer and a shared
+IndexShare layer at most 0.8 us slower
+([#3622](https://github.com/ROCm/ATOM/pull/3622)). `recipes/Kimi-K3.1.md` sets
+the FP8 floor to 1: Kimi-K3.1 decode steps of 6, 8 and 12 FP8 rows measured
+0.4-0.5 ms faster with the template
+([#4579](https://github.com/ROCm/ATOM/pull/4579) at b1f002050). Fewer rows than
+the floor (BF16 or FP8), other widths (64 included), dtypes and arches keep the
+rebuild. The template uses nonempty
 placeholders and one item per workgroup, then each layer patches its current
 rank-local KV ranges. Shared IndexShare layers read the preceding owner's
 selection. Unqualified steps keep the existing rebuild path.

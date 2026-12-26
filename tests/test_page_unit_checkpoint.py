@@ -816,7 +816,7 @@ def test_a_boundary_is_stored_only_while_the_slot_holds_it(staged, forwards, kep
     c, _ = _snapshot_coordinator(1, KEEP_SETTLED)
     seq = _seq(5)
     if staged:
-        c.checkpoint_when_scheduled(seq, 101)
+        c.checkpoint_when_scheduled(seq, 101, 8)
         assert c.take_checkpoint_ops()[0] == ()  # held back from its own batch
     else:
         c.checkpoint(seq, 8, 101)
@@ -833,7 +833,7 @@ def test_a_boundary_pends_until_a_drain_turns_it_into_a_store(staged):
     seq, other = _seq(5), _seq(6)
     assert not c.has_pending(seq)
     if staged:
-        c.checkpoint_when_scheduled(seq, 101)
+        c.checkpoint_when_scheduled(seq, 101, 8)
     else:
         c.checkpoint(seq, 8, 101)
     assert c.has_pending(seq) and not c.has_pending(other)

@@ -85,6 +85,7 @@ def dcp_prefill(monkeypatch, modules):
             lambda: SimpleNamespace(
                 attn_metadata=md,
                 context=SimpleNamespace(is_prefill=True, is_dummy_run=False),
+                tr_graph=None,
             ),
         )
         x = torch.zeros(7, 4, device="cuda")
