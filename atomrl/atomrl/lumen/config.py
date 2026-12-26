@@ -188,7 +188,9 @@ class LumenConfig:
     attn_quant_type: str = "blockwise"
 
     # -- Tier 2: Norm replacement --
-    lumen_norm: bool = False
+    # True: norm modules replaced by class name. "class": affine bf16 CUDA
+    # nn.LayerNorm routed to AITER's Triton layer_norm on the class instead.
+    lumen_norm: bool | str = False
 
     # -- Tier 2: Attention patching --
     hf_attn_patch: bool = False
@@ -200,7 +202,10 @@ class LumenConfig:
     aiter_conv: bool = False
 
     # -- Tier 2: Diffusion-model attention and norm routing --
-    dit_sdpa_efficient: bool = False
+    # True: PyTorch's mem-efficient SDPA backward (flash off). "aiter_backward":
+    # unmasked calls on PyTorch's flash forward and AITER's deterministic
+    # flash-attention backward, wrapped over any other SDPA route.
+    dit_sdpa_efficient: bool | str = False
     dit_sdpa_triton_forward: bool = False
     diffusers_rmsnorm_fuse: bool = False
 
@@ -354,7 +359,18 @@ class LumenConfig:
                 "which requires BF16/FP32 masters. Disable fp8_param_manager; "
                 "MXFP4 already caches packed FP4 weights per master-weight version."
             )
-        if self.dit_sdpa_triton_forward and not self.dit_sdpa_efficient:
+        if isinstance(self.lumen_norm, str) and self.lumen_norm != "class":
+            raise ValueError(
+                f"lumen_norm must be True, False or 'class', not {self.lumen_norm!r}"
+            )
+        if isinstance(self.dit_sdpa_efficient, str) and (
+            self.dit_sdpa_efficient != "aiter_backward"
+        ):
+            raise ValueError(
+                "dit_sdpa_efficient must be True, False or 'aiter_backward', "
+                f"not {self.dit_sdpa_efficient!r}"
+            )
+        if self.dit_sdpa_triton_forward and self.dit_sdpa_efficient is not True:
             raise ValueError(
                 "dit_sdpa_triton_forward requires dit_sdpa_efficient so its "
                 "forward uses the matching efficient backward"
@@ -376,7 +392,7 @@ class LumenConfig:
             model = self._apply_lora(model)
 
         # 1. Norm patching
-        if self.lumen_norm:
+        if self.lumen_norm and self.lumen_norm != "class":
             self._patch_norms(model)
 
         # 1b. Attention patching (monkey-patch F.scaled_dot_product_attention)
@@ -402,7 +418,7 @@ class LumenConfig:
         if self.aiter_conv:
             self._patch_conv(model)
 
-        if self.dit_sdpa_efficient:
+        if self.dit_sdpa_efficient is True:
             from atomrl.lumen.ops.attention.hf_patch import prefer_efficient_backend
 
             prefer_efficient_backend()
@@ -410,10 +426,21 @@ class LumenConfig:
             from atomrl.lumen.ops.attention.hf_patch import install_triton_forward
 
             install_triton_forward()
+        # after every SDPA route above, so it wraps them
+        if self.dit_sdpa_efficient == "aiter_backward":
+            from atomrl.lumen.ops.attention.hf_patch import install_aiter_backward
+
+            install_aiter_backward()
         if self.diffusers_rmsnorm_fuse:
             from atomrl.lumen.ops.normalization.rmsnorm import patch_diffusers_rmsnorm
 
             patch_diffusers_rmsnorm()
+        if self.lumen_norm == "class":
+            from atomrl.lumen.ops.normalization.class_routes import (
+                patch_torch_layernorm,
+            )
+
+            patch_torch_layernorm()
         if self.local_shard_adamw:
             from atomrl.lumen.quantize.local_adamw import install_local_shard_adamw
 
@@ -1069,7 +1096,9 @@ class LumenConfig:
         if self.fp8_attn != "none":
             parts.append(f"fp8_attn={self.fp8_attn}")
         if self.lumen_norm:
-            parts.append("lumen_norm")
+            parts.append(
+                "lumen_norm=class" if self.lumen_norm == "class" else "lumen_norm"
+            )
         if self.hf_attn_patch:
             parts.append("hf_attn_patch")
         if self.lumen_linear:
@@ -1077,7 +1106,11 @@ class LumenConfig:
         if self.aiter_conv:
             parts.append("aiter_conv")
         if self.dit_sdpa_efficient:
-            parts.append("dit_sdpa_efficient")
+            parts.append(
+                "dit_sdpa_efficient=aiter_backward"
+                if self.dit_sdpa_efficient == "aiter_backward"
+                else "dit_sdpa_efficient"
+            )
         if self.dit_sdpa_triton_forward:
             parts.append("dit_sdpa_triton_forward")
         if self.diffusers_rmsnorm_fuse:
