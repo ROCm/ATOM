@@ -12,8 +12,8 @@
 # 0-2 and 76-93 in BF16, as NeMo-RL's grpo-qwen3-235b-16n4g-mxfp8-rollout.
 #
 # Q235-ON8: GRPO Qwen3-235B-A22B, on-policy, 64 GPUs on eight nodes (NeMo-RL's GPU
-# count), colocated training + ATOM. Q235-ON with twice the DP (expert DP 2), so each
-# GPU keeps half of Q235-ON's optimizer state; weights over CUDA IPC.
+# count), colocated training + ATOM. Expert DP is 2, so each GPU keeps half the optimizer
+# state it would on 32 GPUs, where the two sides do not fit; weights over CUDA IPC.
 #
 # NeMo-RL v0.8's grpo-qwen3-235b-16n4g recipe (64 GPUs):
 #   16 prompts x 32 generations = 512 samples, one optimizer step per step,
@@ -25,7 +25,7 @@
 # EP=8 inside each node, DP=16, full recomputation. NeMo-RL's layout is TP2 x CP2 x
 # PP4 x EP16 over 64 GPUs; EP across nodes would put the all-to-all on the
 # 400G links here.
-# Rollout: ATOM BF16, TP=8 x 8 replicas (one a node), asleep while training.
+# Rollout: ATOM MXFP8, TP=8 x 8 replicas (one a node), asleep while training.
 
 cluster:
   num_nodes: 8

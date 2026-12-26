@@ -9,8 +9,8 @@
 # without load balancing, and the MoE permutes are fused (NeMo-RL's defaults).
 
 # Q235-ON8: GRPO Qwen3-235B-A22B, on-policy, 64 GPUs on eight nodes (NeMo-RL's GPU
-# count), colocated training + ATOM. Q235-ON with twice the DP (expert DP 2), so each
-# GPU keeps half of Q235-ON's optimizer state; weights over CUDA IPC.
+# count), colocated training + ATOM. Expert DP is 2, so each GPU keeps half the optimizer
+# state it would on 32 GPUs, where the two sides do not fit; weights over CUDA IPC.
 #
 # NeMo-RL v0.8's grpo-qwen3-235b-16n4g recipe (64 GPUs):
 #   16 prompts x 32 generations = 512 samples, one optimizer step per step,

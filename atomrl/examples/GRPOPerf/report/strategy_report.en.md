@@ -101,7 +101,7 @@ Each row is the mean over steps 3–8 of its counted runs, the gate-passing ones
 
 ### 4.2 Commands
 
-From `atomrl/`. Every row also takes `--env ATOMRL_ATOM_PARALLEL_LAUNCH=1` and `--env AITER_JIT_DIR=<kernels pre-built on the node's disk>`. The Qwen3-30B-A3B rows need an expert-load file: run the row once for 1–2 steps with `--override policy.training.megatron_cfg.moe_expert_load_dump=<counts.json>`. A row takes 30–55 minutes; the 64-GPU rows longer. The `Q235-ON8` entry in the pull request still describes generation at TP8; the `tensor_parallel_size=4` override below is what Table 1 measures.
+From `atomrl/`. Every row also takes `--env ATOMRL_ATOM_PARALLEL_LAUNCH=1` and `--env AITER_JIT_DIR=<kernels pre-built on the node's disk>`. The Qwen3-30B-A3B rows need an expert-load file: run the row once for 1–2 steps with `--override policy.training.megatron_cfg.moe_expert_load_dump=<counts.json>`. A row takes 30–55 minutes; the 64-GPU rows longer.
 
 | Table (train / gen) | Case | GPUs | Command (from `atomrl/`) |
 |---|---|---|---|
@@ -109,9 +109,9 @@ From `atomrl/`. Every row also takes `--env ATOMRL_ATOM_PARALLEL_LAUNCH=1` and `
 | 1: BF16 / BF16 | Qwen3-30B-A3B 1-step off | 16 | `bash examples/run.sh B2-12P4 --site site.yaml --atom-src .. --steps 10 --override policy.training.megatron_cfg.moe_expert_placement=<counts.json> --override policy.training.megatron_cfg.moe_router_sorted_topk=true --env PYTORCH_ALLOC_CONF= --env PYTORCH_CUDA_ALLOC_CONF=` |
 | 1: BF16 / BF16 | Qwen3-8B on-policy | 8 | `bash examples/run.sh B4 --site site.yaml --atom-src .. --steps 10 --override policy.generation.atom_cfg.gpu_memory_utilization=0.68` |
 | 1: BF16 / BF16 | Qwen3-8B 1-step off | 8 | `bash examples/run.sh B3 --site site.yaml --atom-src .. --steps 10 --env PYTORCH_ALLOC_CONF= --env PYTORCH_CUDA_ALLOC_CONF=` |
-| 1: BF16 / BF16 | Qwen3-32B on-policy | 16 | `bash examples/run.sh Q32-ON --site site.yaml --atom-src .. --steps 10 --override policy.generation.atom_cfg.tensor_parallel_size=1` |
+| 1: BF16 / BF16 | Qwen3-32B on-policy | 16 | `bash examples/run.sh Q32-ON --site site.yaml --atom-src .. --steps 10` |
 | 1: BF16 / BF16 | Qwen3-32B 1-step off | 32 | `bash examples/run.sh Q32-OFF --site site.yaml --atom-src .. --steps 10 --env PYTORCH_ALLOC_CONF= --env PYTORCH_CUDA_ALLOC_CONF=` |
-| 1: BF16 / BF16 | Qwen3-235B-A22B on-policy | 64 | `bash examples/run.sh Q235-ON8 --site site.yaml --atom-src .. --steps 10 --override policy.generation.atom_cfg.gpu_memory_utilization=0.80 --override policy.generation.atom_cfg.tensor_parallel_size=4` |
+| 1: BF16 / BF16 | Qwen3-235B-A22B on-policy | 64 | `bash examples/run.sh Q235-ON8 --site site.yaml --atom-src .. --steps 10` |
 | 2: FP8 / FP8 | Qwen3-30B-A3B on-policy | 16 | `bash examples/run.sh F1 --site site.yaml --atom-src .. --steps 10 --override policy.training.megatron_cfg.moe_expert_placement=<counts.json> --override policy.training.megatron_cfg.moe_router_sorted_topk=true --override quantization.training.fp8=e4m3 --override quantization.training.fp8_recipe=tensorwise --override quantization.training.num_first_layers_in_bf16=1 --override quantization.training.num_last_layers_in_bf16=1 --override policy.training.megatron_cfg.moe_expert_probs_dtype=fp32 --override policy.generation.atom_cfg.gpu_memory_utilization=0.52 --env ATOMRL_TE_GROUPED_FP8_QUANT=1` |
 | 2: FP8 / FP8 | Qwen3-30B-A3B 1-step off | 16 | `bash examples/run.sh F2-12P4 --site site.yaml --atom-src .. --steps 10 --override policy.training.megatron_cfg.moe_expert_placement=<counts.json> --override policy.training.megatron_cfg.moe_router_sorted_topk=true --override quantization.training.fp8=e4m3 --override quantization.training.fp8_recipe=tensorwise --override quantization.training.num_first_layers_in_bf16=1 --override quantization.training.num_last_layers_in_bf16=1 --override policy.training.megatron_cfg.moe_expert_probs_dtype=fp32 --env PYTORCH_ALLOC_CONF= --env PYTORCH_CUDA_ALLOC_CONF= --env ATOMRL_TE_GROUPED_FP8_QUANT=1` |
 | 2: FP8 / FP8 | Qwen3-8B on-policy | 8 | `bash examples/run.sh F4 --site site.yaml --atom-src .. --steps 10 --override quantization.training.fp8=e4m3 --override quantization.training.fp8_recipe=tensorwise --override quantization.training.num_first_layers_in_bf16=1 --override quantization.training.num_last_layers_in_bf16=1 --override policy.generation.atom_cfg.gpu_memory_utilization=0.68 --env AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_BPRESHUFFLE=/opt/atomrl/ATOM/atomrl/examples/GRPOPerf/aiter/qwen3_dense_fp8block_tuned_gemm.csv` |
@@ -139,7 +139,7 @@ From `atomrl/`. Every row also takes `--env ATOMRL_ATOM_PARALLEL_LAUNCH=1` and `
 ### 4.4 Pitfalls
 
 - Pre-build the aiter kernels on the node's disk (`AITER_JIT_DIR`); a cold compile adds 35–40 s to a step.
-- Eight nodes need `NCCL_CROSS_NIC=0`. On the rail-only network every data-parallel group must have the same number of GPUs on each node; uneven splits fail with `status=12`.
+- Eight nodes need `NCCL_CROSS_NIC=0`; the eight-node entries set it. On the rail-only network every data-parallel group must have the same number of GPUs on each node; uneven splits fail with `status=12`.
 - The 400 Gb/s NICs work inside a container only with the host's matching `libionic` mounted.
 - Separated rows: `PYTORCH_ALLOC_CONF=` and `PYTORCH_CUDA_ALLOC_CONF=` (`expandable_segments` off); colocated rows set `PYTORCH_CUDA_ALLOC_CONF` empty as well.
 - One compile-cache directory per layout and quantization; after changing a tuned GEMM table, rebuild aiter's GEMM module.

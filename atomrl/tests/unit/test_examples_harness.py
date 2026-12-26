@@ -234,6 +234,29 @@ def test_every_example_builds_its_commands(ex, full: bool) -> None:
         )
 
 
+_GRPOPERF = [ex for ex in CATALOG.examples if ex.id.startswith("grpoperf-")]
+
+
+@pytest.mark.parametrize("ex", _GRPOPERF, ids=lambda e: e.id)
+def test_a_grpoperf_case_prepares_the_models_it_requires(ex) -> None:
+    models = {r.split("/")[1] for r in ex.requires if r.startswith("models/")}
+    listed = ex.prepare.split("--models", 1)[1].split("&&")[0].split()
+    assert models and models <= set(listed)
+    # prepare builds the data with this tokenizer, in the same call
+    assert "{data_root}/models/Qwen3-8B" in ex.prepare and "Qwen3-8B" in listed
+
+
+def test_eight_host_cases_keep_collectives_on_one_rail() -> None:
+    """The 400 Gb/s NICs reach only the NIC of the same index on another host."""
+    big = [ex for ex in _GRPOPERF if ex.nodes == 8]
+    assert big
+    runner = Runner(CATALOG, _site(8), Options(dry_run=True), None)
+    for ex in big:
+        image = runner.image(ex.image)
+        ctx = runner.context(ex, ex.smoke, image, "/data/logs/x.log", 10)
+        assert runner.env(ex, ex.smoke, image, ctx, 10)["NCCL_CROSS_NIC"] == "0", ex.id
+
+
 def test_dapo_command_carries_the_release_table_row() -> None:
     lines: list[str] = []
     Runner(CATALOG, _site(), Options(dry_run=True), None, echo=lines.append).run(

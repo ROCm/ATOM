@@ -101,7 +101,7 @@
 
 ### 4.2 命令
 
-在 `atomrl/` 下运行。每行还要加 `--env ATOMRL_ATOM_PARALLEL_LAUNCH=1` 和 `--env AITER_JIT_DIR=<预编译在节点盘上的 kernel>`。Qwen3-30B-A3B 各行要一个专家负载文件：先把这一行跑 1–2 步，加 `--override policy.training.megatron_cfg.moe_expert_load_dump=<counts.json>`。一行要 30–55 分钟，64 卡的行更久。PR 里 `Q235-ON8` 这一项写的还是生成 TP8；下面那个 `tensor_parallel_size=4` 的覆盖参数才是表 1 测的配置。
+在 `atomrl/` 下运行。每行还要加 `--env ATOMRL_ATOM_PARALLEL_LAUNCH=1` 和 `--env AITER_JIT_DIR=<预编译在节点盘上的 kernel>`。Qwen3-30B-A3B 各行要一个专家负载文件：先把这一行跑 1–2 步，加 `--override policy.training.megatron_cfg.moe_expert_load_dump=<counts.json>`。一行要 30–55 分钟，64 卡的行更久。
 
 | 表（训练 / 生成） | 用例 | 卡数 | 命令（在 `atomrl/` 下） |
 |---|---|---|---|
@@ -109,9 +109,9 @@
 | 1: BF16 / BF16 | Qwen3-30B-A3B 1-step off | 16 | `bash examples/run.sh B2-12P4 --site site.yaml --atom-src .. --steps 10 --override policy.training.megatron_cfg.moe_expert_placement=<counts.json> --override policy.training.megatron_cfg.moe_router_sorted_topk=true --env PYTORCH_ALLOC_CONF= --env PYTORCH_CUDA_ALLOC_CONF=` |
 | 1: BF16 / BF16 | Qwen3-8B on-policy | 8 | `bash examples/run.sh B4 --site site.yaml --atom-src .. --steps 10 --override policy.generation.atom_cfg.gpu_memory_utilization=0.68` |
 | 1: BF16 / BF16 | Qwen3-8B 1-step off | 8 | `bash examples/run.sh B3 --site site.yaml --atom-src .. --steps 10 --env PYTORCH_ALLOC_CONF= --env PYTORCH_CUDA_ALLOC_CONF=` |
-| 1: BF16 / BF16 | Qwen3-32B on-policy | 16 | `bash examples/run.sh Q32-ON --site site.yaml --atom-src .. --steps 10 --override policy.generation.atom_cfg.tensor_parallel_size=1` |
+| 1: BF16 / BF16 | Qwen3-32B on-policy | 16 | `bash examples/run.sh Q32-ON --site site.yaml --atom-src .. --steps 10` |
 | 1: BF16 / BF16 | Qwen3-32B 1-step off | 32 | `bash examples/run.sh Q32-OFF --site site.yaml --atom-src .. --steps 10 --env PYTORCH_ALLOC_CONF= --env PYTORCH_CUDA_ALLOC_CONF=` |
-| 1: BF16 / BF16 | Qwen3-235B-A22B on-policy | 64 | `bash examples/run.sh Q235-ON8 --site site.yaml --atom-src .. --steps 10 --override policy.generation.atom_cfg.gpu_memory_utilization=0.80 --override policy.generation.atom_cfg.tensor_parallel_size=4` |
+| 1: BF16 / BF16 | Qwen3-235B-A22B on-policy | 64 | `bash examples/run.sh Q235-ON8 --site site.yaml --atom-src .. --steps 10` |
 | 2: FP8 / FP8 | Qwen3-30B-A3B on-policy | 16 | `bash examples/run.sh F1 --site site.yaml --atom-src .. --steps 10 --override policy.training.megatron_cfg.moe_expert_placement=<counts.json> --override policy.training.megatron_cfg.moe_router_sorted_topk=true --override quantization.training.fp8=e4m3 --override quantization.training.fp8_recipe=tensorwise --override quantization.training.num_first_layers_in_bf16=1 --override quantization.training.num_last_layers_in_bf16=1 --override policy.training.megatron_cfg.moe_expert_probs_dtype=fp32 --override policy.generation.atom_cfg.gpu_memory_utilization=0.52 --env ATOMRL_TE_GROUPED_FP8_QUANT=1` |
 | 2: FP8 / FP8 | Qwen3-30B-A3B 1-step off | 16 | `bash examples/run.sh F2-12P4 --site site.yaml --atom-src .. --steps 10 --override policy.training.megatron_cfg.moe_expert_placement=<counts.json> --override policy.training.megatron_cfg.moe_router_sorted_topk=true --override quantization.training.fp8=e4m3 --override quantization.training.fp8_recipe=tensorwise --override quantization.training.num_first_layers_in_bf16=1 --override quantization.training.num_last_layers_in_bf16=1 --override policy.training.megatron_cfg.moe_expert_probs_dtype=fp32 --env PYTORCH_ALLOC_CONF= --env PYTORCH_CUDA_ALLOC_CONF= --env ATOMRL_TE_GROUPED_FP8_QUANT=1` |
 | 2: FP8 / FP8 | Qwen3-8B on-policy | 8 | `bash examples/run.sh F4 --site site.yaml --atom-src .. --steps 10 --override quantization.training.fp8=e4m3 --override quantization.training.fp8_recipe=tensorwise --override quantization.training.num_first_layers_in_bf16=1 --override quantization.training.num_last_layers_in_bf16=1 --override policy.generation.atom_cfg.gpu_memory_utilization=0.68 --env AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_BPRESHUFFLE=/opt/atomrl/ATOM/atomrl/examples/GRPOPerf/aiter/qwen3_dense_fp8block_tuned_gemm.csv` |
@@ -139,7 +139,7 @@
 ### 4.4 复现时的坑
 
 - aiter 的 kernel 要预编译到节点盘（`AITER_JIT_DIR`）；冷启动现场编译会让一步多 35–40 s。
-- 8 台要设 `NCCL_CROSS_NIC=0`。轨道式网络上，每个数据并行组在每台上的卡数必须相同；不对称分卡会报 `status=12`。
+- 8 台要设 `NCCL_CROSS_NIC=0`，8 台的条目已经设好。轨道式网络上，每个数据并行组在每台上的卡数必须相同；不对称分卡会报 `status=12`。
 - 400 Gb/s 网卡在容器里要挂宿主机配套版本的 `libionic` 才能用。
 - 训推分离的行：`PYTORCH_ALLOC_CONF=` 和 `PYTORCH_CUDA_ALLOC_CONF=`（关掉 `expandable_segments`）；共置的行也把 `PYTORCH_CUDA_ALLOC_CONF` 设空。
 - 每种布局 / 量化各用一个编译缓存目录；改了调优的 GEMM 表，要重编 aiter 的 GEMM 模块。

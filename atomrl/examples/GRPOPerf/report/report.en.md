@@ -23,7 +23,7 @@ On the GRPO performance cases defined by NeMo-RL v0.8 (Qwen3-30B-A3B, Qwen3-32B 
 
 - **Qwen3-30B-A3B and Qwen3-32B.** The four 32B rows use level-B kernel changes (same objective, a different numerical path; section 3.4). The counted runs of a row differ by up to 1.75%.
 - **1-step off.** Generation runs one step ahead of training on its own GPUs. On Qwen3-30B-A3B, with 12 training and 4 generation GPUs, 1-step off runs 16.3% above on-policy (3,163 against 2,720 tokens/s/GPU).
-- **Qwen3-235B-A22B on 64 GPUs.** 179 tokens/s/GPU with BF16 generation (training and generation colocated, generation at tensor parallelism 4) and 156 with MXFP8 generation (separated). Tensor parallelism 8 is about 8% faster but has a numerical issue, so it is not used (section 5).
+- **Qwen3-235B-A22B on 64 GPUs.** 179 tokens/s/GPU with BF16 generation (training and generation colocated, generation at tensor parallelism 4) and 156 with MXFP8 generation (separated, generation at tensor parallelism 8). For the colocated BF16 row, tensor parallelism 8 is about 8% faster but has a numerical issue, so that row does not use it (section 5).
 - **Correctness.** Every counted run passes the cases' correctness gate, and the training was checked in actual training runs: NeMo-RL's Llama-3.1-8B-Instruct example on AtomRL raises validation accuracy from 0.418 to 0.529 over its first 300 steps, and the Qwen3-8B and Qwen3-30B-A3B configurations of the tables, trained for 200 steps at a training learning rate, gain +0.052 to +0.065 in MATH-500 accuracy with every generation precision ([correctness.en.md](correctness.en.md)).
 - **Marked rows.** † marks the rows where no run passes the gate (Table 2, FP8 training; Qwen3-8B on-policy in Table 4); they give the mean of all runs as a performance reference only. The 235B cells of Tables 2 and 3 read n/a (generation numerics not sound). Reasons in section 4.
 
@@ -89,7 +89,7 @@ Throughput in tokens/s/GPU and step time in seconds, steps 3–8 of 10-step runs
 | Qwen3-32B (B) | 1-step off | 32 | 3,217 | 1,652 | 129.0 | 2 |
 | Qwen3-235B-A22B | on-policy | 64 | 5,498 | 179 | 249.8 | 2 |
 
-Qwen3-30B-A3B 1-step off: 12 training and 4 generation GPUs. Qwen3-235B-A22B: colocated layout, generation at tensor parallelism 4 (ATOM TP4 × 16); tensor parallelism 8 is about 8% faster but has a numerical issue, so it is not used. Reference row: Qwen3-235B-A22B on 32 GPUs, separated, 215 tokens/s/GPU and 415.7 s, an earlier measurement.
+Qwen3-30B-A3B 1-step off: 12 training and 4 generation GPUs. Qwen3-235B-A22B: colocated layout, generation at tensor parallelism 4 (ATOM TP4 × 16); in this layout tensor parallelism 8 is about 8% faster but has a numerical issue, so it is not used. Reference row: Qwen3-235B-A22B on 32 GPUs, separated, generation at tensor parallelism 8, 215 tokens/s/GPU and 415.7 s, an earlier measurement.
 
 ### 4.2 Table 2: FP8 training, FP8 generation
 
@@ -133,7 +133,7 @@ FP8 generation is ATOM's online quantization: per-token activation and per-chann
 | Qwen3-32B (B) | 1-step off | 32 | 3,214 | 1,664 | 128.0 | 2 |
 | Qwen3-235B-A22B | on-policy | 64 | 5,485 | 156 | 285.2 | 2 |
 
-MXFP8 generation keeps attention, `lm_head` and the MoE router in BF16, as NeMo-RL's MXFP8 recipe does; Qwen3-32B 1-step off also keeps its first 3 and last 12 layers in BF16, Qwen3-235B-A22B its first 3 and last 18. † Gate not passed: none of the four Qwen3-8B on-policy runs passes (single-token outliers from MXFP8's W8A8 numerics); the row is their mean, a performance reference only. Qwen3-30B-A3B 1-step off: 12 training and 4 generation GPUs. Qwen3-32B on-policy: level-B changes, including a tuned MXFP8 GEMM table. Qwen3-235B-A22B: separated layout (48 + 16 GPUs). Reference row: Qwen3-235B-A22B on 32 GPUs, 218 tokens/s/GPU and 409.0 s, an earlier measurement.
+MXFP8 generation keeps attention, `lm_head` and the MoE router in BF16, as NeMo-RL's MXFP8 recipe does; Qwen3-32B 1-step off also keeps its first 3 and last 12 layers in BF16, Qwen3-235B-A22B its first 3 and last 18. † Gate not passed: none of the four Qwen3-8B on-policy runs passes (single-token outliers from MXFP8's W8A8 numerics); the row is their mean, a performance reference only. Qwen3-30B-A3B 1-step off: 12 training and 4 generation GPUs. Qwen3-32B on-policy: level-B changes, including a tuned MXFP8 GEMM table. Qwen3-235B-A22B: separated layout (48 + 16 GPUs), generation at tensor parallelism 8. Reference row: Qwen3-235B-A22B on 32 GPUs, separated, generation at tensor parallelism 8, 218 tokens/s/GPU and 409.0 s, an earlier measurement.
 
 The Qwen3-30B-A3B rows of Tables 2–4 run slower than BF16 generation partly because they follow NeMo-RL's 30B MXFP8-generation recipes, which leave `force_on_policy_ratio` at its default (off) and compute the old log-probabilities in a separate forward pass, whereas its 30B BF16 recipes turn it on and take them from the training forward. NeMo-RL publishes no 30B recipe for block or per-channel FP8 generation, so AtomRL's FP8-generation rows use the MXFP8 recipes' settings.
 
@@ -141,7 +141,7 @@ The Qwen3-30B-A3B rows of Tables 2–4 run slower than BF16 generation partly be
 
 ## 5. Qwen3-235B-A22B on 64 GPUs
 
-- **Throughput.** The counted colocated BF16 runs (generation at tensor parallelism 4) reach 178.4–179.5 tokens/s/GPU (249.8 s a step), and the separated MXFP8 runs 155.9–156.5 (285.2 s a step). Table 1 counts tensor parallelism 4; tensor parallelism 8 is about 8% faster but has a numerical issue, so it is not used.
+- **Throughput.** The counted colocated BF16 runs (generation at tensor parallelism 4) reach 178.4–179.5 tokens/s/GPU (249.8 s a step), and the separated MXFP8 runs, which generate at tensor parallelism 8, 155.9–156.5 (285.2 s a step). Colocated with BF16 generation, tensor parallelism 8 is about 8% faster but has a numerical issue, so Table 1 counts tensor parallelism 4.
 - **32 against 64 GPUs.** With twice the GPUs, the 64-GPU step is 1.66 times faster than the 32-GPU reference (415.7 → 249.8 s; a different layout and earlier code), so per-GPU throughput goes from 215 to 179. The tables count the cases' 64 GPUs; the 32-GPU rows are kept as references.
 
 ## 6. How AtomRL gets there (qualitative)

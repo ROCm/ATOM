@@ -77,12 +77,9 @@ bash examples/run.sh <id or alias> --site <site.yaml> --atom-src .. --no-check \
 
 - Aliases: GRPOPerf's B1-B4, F1-F4, and its other layouts `B2-12P4`, `F2-12P4`,
   `B1-1N` (B1's colocated layout on one node, for training-side experiments);
-  Qwen3-32B `Q32-ON` (16 GPUs) and `Q32-OFF` (32 GPUs); Qwen3-235B-A22B `Q235-ON`
-  (32 GPUs colocated), `Q235-ON-SEP8` (64 GPUs separated) and `Q235-ON8` (64 GPUs
-  colocated); `-F8` / `-MX` variants for FP8 / MXFP8 generation.
-- The final tables run `Q32-ON` with generation at TP1
-  (`policy.generation.atom_cfg.tensor_parallel_size=1`) and `Q235-ON8` at TP4 with
-  `gpu_memory_utilization=0.80`; the entries' titles still give TP2 and TP8.
+  Qwen3-32B `Q32-ON` (16 GPUs) and `Q32-OFF` (32 GPUs); Qwen3-235B-A22B `Q235-ON-SEP`
+  (32 GPUs separated), `Q235-ON-SEP8` (64 GPUs separated) and `Q235-ON8` (64 GPUs
+  colocated); `-MX` variants for MXFP8 generation, `-F8` for FP8 (Qwen3-32B only).
 - Overrides are OmegaConf dotlist, no spaces in values; `{hosts[0].ip}` and
   `{rdma.interface}` expand from the site file ([site.example.yaml](../../../examples/site.example.yaml)).
 - Results land in `<results_dir>/<time>-<label>/<id>/trainer.log`.
@@ -111,7 +108,7 @@ bash examples/run.sh <id or alias> --site <site.yaml> --atom-src .. --no-check \
 - The eight 400 Gb/s NICs per node are rail-only: only same-index NICs reach each
   other. Every data-parallel group needs the same GPUs on each node (14 + 18 or
   18 + 14 splits fail with `status=12` at the first training collective), and eight
-  nodes need `NCCL_CROSS_NIC=0`. Inside a container the NICs work only with the
+  nodes need `NCCL_CROSS_NIC=0` (the eight-node entries set it). Inside a container the NICs work only with the
   host's matching `libionic` mounted; check `ibv_devices` in every container.
 - Pre-build aiter's kernels (`AITER_JIT_DIR` on the node's disk): a kernel compiled
   during the measured steps adds 35-40 s to that step. After changing a tuned GEMM

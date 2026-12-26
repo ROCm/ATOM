@@ -37,7 +37,7 @@ model, leave-one-out advantages and the Math-Verify reward; for the MoE the rout
 frozen, in fp64, and the permutes are fused (NeMo-RL's defaults). Training is BF16; FP8 rows quantize generation only (attention, router
 and `lm_head` stay BF16). F1 and F2 need ATOM's FP8 expert requantization in a weight
 sync. The check holds `perf/throughput` at step 8 within 10% of the case's default
-configuration (`examples.yaml`).
+configuration (`examples.yaml`); F1 and F2 only record it.
 
 Each case follows the NeMo-RL recipe in the table on two settings that change a step's
 work: whether the old log-probs come from the training forward
@@ -185,12 +185,16 @@ Which NIC goes into the site file's `rdma` section depends on how the trainers a
   (`hca: ionic`, `gid_index: 1`). Those are rail-only, a NIC reaches only the NIC of the
   same index on the other host, so the uneven split fails on them at the first training
   collective. Inside the container they also need the host's own `libionic` mounted over
-  the image's (`run_args` of the image in the site file).
+  the image's (`run_args` of the image in the site file). On eight hosts RCCL also needs
+  `NCCL_CROSS_NIC=0`, or a collective can pair NICs of different index; the eight-host
+  cases set it.
 
-The Qwen3-32B and Qwen3-235B-A22B cases on two to eight hosts were measured for the
-report and have not been run again on this version of the code.
+The Qwen3-32B (`Q32-*`) and Qwen3-235B-A22B (`Q235-*`) cases on two to eight hosts were
+measured for the report on earlier code. [examples.yaml](examples.yaml) lists them; their
+checks record the throughput without enforcing it.
 
-`prepare` downloads both models at the revisions DAPO's examples pin (the ones measured)
+`prepare` downloads the case's models at the revisions `DAPO/tools/prepare_data.py` pins
+(the ones measured; Qwen3-235B-A22B is 438 GB)
 and builds NeMo-RL's data with [prepare_data.py](prepare_data.py): OpenMathInstruct-2
 `train_1M` at a pinned revision, its 95/5 split (seed 42) and `cot.txt` prompt, 950,000 /
 50,000 rows. A case takes 30-55 minutes. Each run is judged like every other example (exit code,
@@ -260,8 +264,8 @@ The same algorithm and the same work per step; what differs is where things run.
   weights in flight (`in_flight_weight_updates`), so some of its trajectories mix two
   policies.
 - FP8 generation uses ATOM's `ptpc_fp8` (30B) and `per_block_fp8` (8B) where NeMo-RL uses
-  MXFP8, with the same layers kept in BF16; ATOM's weight sync cannot requantize MXFP8
-  experts.
+  MXFP8, with the same layers kept in BF16. The report's Table 4 has the same cases with
+  MXFP8 generation, which ATOM's weight sync requantizes too.
 - Gradients are reduced in FP32 (NeMo-RL: BF16).
 - Each row uses its fastest parallel configuration (in the table), not NeMo-RL's layout.
 - NeMo-RL validates every 10 steps; these runs do not, which does not change training.

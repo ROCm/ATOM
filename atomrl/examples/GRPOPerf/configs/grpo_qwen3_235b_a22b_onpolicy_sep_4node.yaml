@@ -2,12 +2,11 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 #
-# Q235-ON-SEP: Q235-ON (NeMo-RL v0.8's grpo-qwen3-235b-16n4g recipe on 32 GPUs) with the
-# rollout on GPUs of its own, still on-policy (each step generates with the weights the
-# previous one trained): Megatron PP2 x EP8 with the optimizer on the CPU on 087 + 043,
-# ATOM TP8 x 2 on 042 + 050, weights over RDMA. Colocated, an ATOM TP8 replica serves
-# eight actors, so the sync falls back to safetensors in each node's /dev/shm, where a
-# PP stage leaves only its own layers.
+# Q235-ON-SEP: NeMo-RL v0.8's grpo-qwen3-235b-16n4g recipe on 32 GPUs, half its count, with
+# the rollout on GPUs of its own, still on-policy (each step generates with the weights the
+# previous one trained): Megatron PP2 x EP8 with the optimizer on the CPU on the first two
+# hosts, ATOM TP8 x 2 on the other two, weights over RDMA. Colocated, 32 GPUs cannot hold
+# both sides: about 118 GB a GPU for training and 59 GB of generation weights.
 
 cluster:
   num_nodes: 4

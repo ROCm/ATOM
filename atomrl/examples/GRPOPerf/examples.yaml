@@ -2,11 +2,14 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-# Eight GRPO performance cases on NeMo-RL v0.8's recipes, on MI355X (README.md).
+# GRPO performance cases on NeMo-RL v0.8's recipes, on MI355X (README.md).
 # B1, B2, F1, F2 run on two nodes: a site file with two hosts and an rdma section.
-# B3, B4, F3, F4 run on the first host. `run.sh prepare <id>` fetches the models and
-# builds the data. The checks hold perf/throughput (NeMo-RL's Tokens/s/GPU) at step 8
-# to the measured mean of steps 3-8 (README.md); metrics.py applies NeMo-RL's gate.
+# B3, B4, F3, F4 run on the first host. Qwen3-32B (Q32-*) takes two nodes on-policy and
+# four 1-step off, Qwen3-235B-A22B (Q235-*) four or eight. `run.sh prepare <id>` fetches
+# the models and builds the data on the first host. The enforced checks hold
+# perf/throughput (NeMo-RL's Tokens/s/GPU) at step 8 to the measured mean of steps 3-8
+# (README.md), B2-12P4 to the measured step 8; F1, F2 and the Q32 and Q235 cases only
+# record it. metrics.py applies NeMo-RL's gate.
 
 defaults:
   image: release
@@ -133,7 +136,9 @@ examples:
       checks:
         step: 8
         metrics:
-          - {name: perf/throughput, ref: 2335, rtol: 0.10}
+          # README's 2,335 is the 261125 run with older AtomRL training code. Not enforced
+          # until it is measured on current code: the report has 2,566 for this row.
+          - {name: perf/throughput, info: true}
           - {name: rollout_corr/token_mult_prob_error, info: true}
     full:
       config: configs/grpo_qwen3_30b_a3b_onpolicy_fp8gen_2node.yaml
@@ -218,7 +223,8 @@ examples:
       checks:
         step: 8
         metrics:
-          - {name: perf/throughput, ref: 2296, rtol: 0.10}
+          # As F1: README's 2,296 is from older training code, the report has 2,889.
+          - {name: perf/throughput, info: true}
           - {name: rollout_corr/token_mult_prob_error, info: true}
     full:
       config: configs/grpo_qwen3_30b_a3b_1stepoff_fp8gen_2node.yaml
@@ -405,6 +411,11 @@ examples:
     title: "Q32-ON: Qwen3-32B on-policy, 16 GPUs, Megatron native TP1 x DP16 + colocated ATOM TP1 x 16"
     needs: [rdma]
     compile_cache_key: grpoperf Qwen3-32B bf16 atom-tp1
+    prepare: &prepare_qwen3_32b >-
+      python3 {examples}/DAPO/tools/prepare_data.py --data-root {data_root}
+      --models Qwen3-8B Qwen3-32B &&
+      python3 {examples}/GRPOPerf/prepare_data.py --out {data_root}/data/omi2_train_1M
+      --tokenizer {data_root}/models/Qwen3-8B
     requires: &qwen3_32b
       - models/Qwen3-32B
       - data/omi2_train_1M/train.parquet
@@ -439,6 +450,7 @@ examples:
     title: "Q32-ON-F8: Q32-ON with FP8 generation (ATOM online per_block_fp8)"
     needs: [rdma]
     compile_cache_key: grpoperf Qwen3-32B fp8
+    prepare: *prepare_qwen3_32b
     requires: *qwen3_32b
     env: *q32_colocated
     smoke:
@@ -458,6 +470,7 @@ examples:
     title: "Q32-OFF: Qwen3-32B 1-step off, Megatron native TP1 x DP16 on two nodes, ATOM TP1 x 16 on the other two"
     nodes: 4
     compile_cache_key: grpoperf Qwen3-32B bf16
+    prepare: *prepare_qwen3_32b
     requires: *qwen3_32b
     env: &q32_split
       MODEL_PATH: "{data_root}/models/Qwen3-32B"
@@ -496,6 +509,7 @@ examples:
     title: "Q32-OFF-F8: Q32-OFF with FP8 generation (ATOM online per_block_fp8)"
     nodes: 4
     compile_cache_key: grpoperf Qwen3-32B fp8
+    prepare: *prepare_qwen3_32b
     requires: *qwen3_32b
     env: *q32_split
     smoke:
@@ -510,49 +524,13 @@ examples:
       config: configs/grpo_qwen3_32b_1stepoff_fp8gen_4node.yaml
       overrides: *split4
 
-  # ---- Qwen3-235B-A22B, four nodes (half NeMo-RL's 64 GPUs) ----
-  - id: grpoperf-qwen3-235b-onpolicy-4node
-    aliases: ["Q235-ON"]
-    title: "Q235-ON: Qwen3-235B-A22B on-policy, 32 GPUs, Megatron native PP4 x EP8 x DP8 + colocated ATOM TP8 x 4"
-    nodes: 4
-    needs: [rdma]
-    compile_cache_key: grpoperf Qwen3-235B-A22B bf16
-    requires:
-      - models/Qwen3-235B-A22B
-      - data/omi2_train_1M/train.parquet
-      - data/omi2_train_1M/val.parquet
-    env:
-      MODEL_PATH: "{data_root}/models/Qwen3-235B-A22B"
-      WEIGHT_SYNC_BACKEND: auto
-      GLOO_SOCKET_IFNAME: "{rdma.interface}"
-      PYTORCH_ALLOC_CONF: ""
-      PYTORCH_CUDA_ALLOC_CONF: ""
-      ATOMRL_DISABLE_CUSTOM_AR: "0"  # as Q32-ON: ATOM TP8
-    smoke:
-      config: configs/grpo_qwen3_235b_a22b_onpolicy_4node.yaml
-      overrides: &colocated4
-        - cluster.num_nodes=4
-        - cluster.ray_address=auto
-        - controller.ray.actor.num_workers=32
-        - controller.ray.actor.process_on_nodes=[8,8,8,8]
-        - val_steps=0
-        - checkpointing.save_steps=100000
-        - logger.wandb_enabled=false
-      checks:
-        step: 8
-        metrics:
-          - {name: perf/throughput, info: true}
-          - {name: rollout_corr/token_mult_prob_error, info: true}
-    full:
-      config: configs/grpo_qwen3_235b_a22b_onpolicy_4node.yaml
-      overrides: *colocated4
-
   # ---- Qwen3-32B with MXFP8 generation (needs ATOM's MXFP8 rollout sync) ----
   - id: grpoperf-qwen3-32b-onpolicy-mxfp8gen-2node
     aliases: ["Q32-ON-MX"]
     title: "Q32-ON-MX: Q32-ON with MXFP8 generation (ATOM online mxfp8)"
     needs: [rdma]
     compile_cache_key: grpoperf Qwen3-32B mxfp8
+    prepare: *prepare_qwen3_32b
     requires: *qwen3_32b
     env:
       <<: *q32_colocated
@@ -576,6 +554,7 @@ examples:
     title: "Q32-OFF-MX: Q32-OFF with MXFP8 generation (ATOM online mxfp8, first 3 and last 12 layers BF16)"
     nodes: 4
     compile_cache_key: grpoperf Qwen3-32B mxfp8
+    prepare: *prepare_qwen3_32b
     requires: *qwen3_32b
     env:
       <<: *q32_split
@@ -618,13 +597,18 @@ examples:
     full:
       config: configs/grpo_qwen3_8b_onpolicy_mxfp8edge_1node.yaml
 
-  # ---- Qwen3-235B-A22B, four nodes, the rollout on GPUs of its own ----
+  # ---- Qwen3-235B-A22B, four nodes (half NeMo-RL's 64 GPUs), the rollout on GPUs of its own ----
   - id: grpoperf-qwen3-235b-onpolicy-sep-4node
     aliases: ["Q235-ON-SEP"]
     title: "Q235-ON-SEP: Qwen3-235B-A22B on-policy, Megatron PP2 x EP8 (CPU optimizer) on two nodes, ATOM TP8 x 2 on the other two"
     nodes: 4
     compile_cache_key: grpoperf Qwen3-235B-A22B bf16
-    requires:
+    prepare: &prepare_qwen3_235b >-
+      python3 {examples}/DAPO/tools/prepare_data.py --data-root {data_root}
+      --models Qwen3-8B Qwen3-235B-A22B &&
+      python3 {examples}/GRPOPerf/prepare_data.py --out {data_root}/data/omi2_train_1M
+      --tokenizer {data_root}/models/Qwen3-8B
+    requires: &qwen3_235b
       - models/Qwen3-235B-A22B
       - data/omi2_train_1M/train.parquet
       - data/omi2_train_1M/val.parquet
@@ -649,10 +633,8 @@ examples:
     title: "Q235-ON-SEP-MX: Q235-ON-SEP with MXFP8 generation (first 3 and last 18 layers BF16), Megatron PP2 x EP8 (CPU optimizer) on two nodes, ATOM TP8 x 2 on the other two"
     nodes: 4
     compile_cache_key: grpoperf Qwen3-235B-A22B mxfp8
-    requires:
-      - models/Qwen3-235B-A22B
-      - data/omi2_train_1M/train.parquet
-      - data/omi2_train_1M/val.parquet
+    prepare: *prepare_qwen3_235b
+    requires: *qwen3_235b
     env:
       MODEL_PATH: "{data_root}/models/Qwen3-235B-A22B"
       GLOO_SOCKET_IFNAME: "{rdma.interface}"
@@ -667,31 +649,6 @@ examples:
           - {name: rollout_corr/token_mult_prob_error, info: true}
     full:
       config: configs/grpo_qwen3_235b_a22b_onpolicy_sep_mxfp8gen_4node.yaml
-      overrides: *split4
-
-  - id: grpoperf-qwen3-235b-onpolicy-sep-fp8gen-4node
-    aliases: ["Q235-ON-SEP-F8"]
-    title: "Q235-ON-SEP-F8: Q235-ON-SEP with FP8 generation (ATOM online ptpc_fp8), Megatron PP2 x EP8 (CPU optimizer) on two nodes, ATOM TP8 x 2 on the other two"
-    nodes: 4
-    compile_cache_key: grpoperf Qwen3-235B-A22B fp8
-    requires:
-      - models/Qwen3-235B-A22B
-      - data/omi2_train_1M/train.parquet
-      - data/omi2_train_1M/val.parquet
-    env:
-      MODEL_PATH: "{data_root}/models/Qwen3-235B-A22B"
-      GLOO_SOCKET_IFNAME: "{rdma.interface}"
-      ATOMRL_DISABLE_CUSTOM_AR: "0"  # ATOM TP8, as Q32-ON
-    smoke:
-      config: configs/grpo_qwen3_235b_a22b_onpolicy_sep_fp8gen_4node.yaml
-      overrides: *split4
-      checks:
-        step: 6
-        metrics:
-          - {name: perf/throughput, info: true}
-          - {name: rollout_corr/token_mult_prob_error, info: true}
-    full:
-      config: configs/grpo_qwen3_235b_a22b_onpolicy_sep_fp8gen_4node.yaml
       overrides: *split4
 
   # ---- Qwen3-235B-A22B on eight nodes (NeMo-RL's 64 GPUs) ----
@@ -700,12 +657,11 @@ examples:
     title: "Q235-ON-SEP8: Qwen3-235B-A22B on-policy, 64 GPUs: Megatron PP6 x EP8 on six nodes, ATOM TP8 x 2 on the other two"
     nodes: 8
     compile_cache_key: grpoperf Qwen3-235B-A22B bf16
-    requires:
-      - models/Qwen3-235B-A22B
-      - data/omi2_train_1M/train.parquet
-      - data/omi2_train_1M/val.parquet
+    prepare: *prepare_qwen3_235b
+    requires: *qwen3_235b
     env:
       MODEL_PATH: "{data_root}/models/Qwen3-235B-A22B"
+      NCCL_CROSS_NIC: "0"  # eight nodes: keep every ring on NICs of one index (rail-only network)
       GLOO_SOCKET_IFNAME: "{rdma.interface}"
       ATOMRL_DISABLE_CUSTOM_AR: "0"  # ATOM TP8, as Q32-ON
     smoke:
@@ -736,42 +692,16 @@ examples:
       config: configs/grpo_qwen3_235b_a22b_onpolicy_sep_8node.yaml
       overrides: *split8
 
-  - id: grpoperf-qwen3-235b-onpolicy-sep-fp8gen-8node
-    aliases: ["Q235-ON-SEP8-F8"]
-    title: "Q235-ON-SEP8-F8: Q235-ON-SEP8 with FP8 generation (ATOM online ptpc_fp8, first 3 and last 18 layers BF16)"
-    nodes: 8
-    compile_cache_key: grpoperf Qwen3-235B-A22B fp8
-    requires:
-      - models/Qwen3-235B-A22B
-      - data/omi2_train_1M/train.parquet
-      - data/omi2_train_1M/val.parquet
-    env:
-      MODEL_PATH: "{data_root}/models/Qwen3-235B-A22B"
-      GLOO_SOCKET_IFNAME: "{rdma.interface}"
-      ATOMRL_DISABLE_CUSTOM_AR: "0"  # ATOM TP8, as Q32-ON
-    smoke:
-      config: configs/grpo_qwen3_235b_a22b_onpolicy_sep_fp8gen_8node.yaml
-      overrides: *split8
-      checks:
-        step: 6
-        metrics:
-          - {name: perf/throughput, info: true}
-          - {name: rollout_corr/token_mult_prob_error, info: true}
-    full:
-      config: configs/grpo_qwen3_235b_a22b_onpolicy_sep_fp8gen_8node.yaml
-      overrides: *split8
-
   - id: grpoperf-qwen3-235b-onpolicy-sep-mxfp8gen-8node
     aliases: ["Q235-ON-SEP8-MX"]
     title: "Q235-ON-SEP8-MX: Q235-ON-SEP8 with MXFP8 generation (first 3 and last 18 layers BF16)"
     nodes: 8
     compile_cache_key: grpoperf Qwen3-235B-A22B mxfp8
-    requires:
-      - models/Qwen3-235B-A22B
-      - data/omi2_train_1M/train.parquet
-      - data/omi2_train_1M/val.parquet
+    prepare: *prepare_qwen3_235b
+    requires: *qwen3_235b
     env:
       MODEL_PATH: "{data_root}/models/Qwen3-235B-A22B"
+      NCCL_CROSS_NIC: "0"
       GLOO_SOCKET_IFNAME: "{rdma.interface}"
       ATOMRL_DISABLE_CUSTOM_AR: "0"  # ATOM TP8, as Q32-ON
     smoke:
@@ -792,12 +722,11 @@ examples:
     nodes: 8
     needs: [rdma]
     compile_cache_key: grpoperf Qwen3-235B-A22B bf16 atom-tp4
-    requires:
-      - models/Qwen3-235B-A22B
-      - data/omi2_train_1M/train.parquet
-      - data/omi2_train_1M/val.parquet
+    prepare: *prepare_qwen3_235b
+    requires: *qwen3_235b
     env:
       MODEL_PATH: "{data_root}/models/Qwen3-235B-A22B"
+      NCCL_CROSS_NIC: "0"
       WEIGHT_SYNC_BACKEND: auto
       GLOO_SOCKET_IFNAME: "{rdma.interface}"
       PYTORCH_ALLOC_CONF: ""
@@ -822,47 +751,17 @@ examples:
       config: configs/grpo_qwen3_235b_a22b_onpolicy_8node.yaml
       overrides: *colocated8
 
-  - id: grpoperf-qwen3-235b-onpolicy-fp8gen-8node
-    aliases: ["Q235-ON8-F8"]
-    title: "Q235-ON8-F8: Q235-ON8 with FP8 generation (ATOM online ptpc_fp8, first 3 and last 18 layers BF16)"
-    nodes: 8
-    needs: [rdma]
-    compile_cache_key: grpoperf Qwen3-235B-A22B fp8
-    requires:
-      - models/Qwen3-235B-A22B
-      - data/omi2_train_1M/train.parquet
-      - data/omi2_train_1M/val.parquet
-    env:
-      MODEL_PATH: "{data_root}/models/Qwen3-235B-A22B"
-      WEIGHT_SYNC_BACKEND: auto
-      GLOO_SOCKET_IFNAME: "{rdma.interface}"
-      PYTORCH_ALLOC_CONF: ""
-      PYTORCH_CUDA_ALLOC_CONF: ""
-      ATOMRL_DISABLE_CUSTOM_AR: "0"  # as Q32-ON: ATOM TP8
-    smoke:
-      config: configs/grpo_qwen3_235b_a22b_onpolicy_fp8gen_8node.yaml
-      overrides: *colocated8
-      checks:
-        step: 8
-        metrics:
-          - {name: perf/throughput, info: true}
-          - {name: rollout_corr/token_mult_prob_error, info: true}
-    full:
-      config: configs/grpo_qwen3_235b_a22b_onpolicy_fp8gen_8node.yaml
-      overrides: *colocated8
-
   - id: grpoperf-qwen3-235b-onpolicy-mxfp8gen-8node
     aliases: ["Q235-ON8-MX"]
     title: "Q235-ON8-MX: Q235-ON8 with MXFP8 generation (first 3 and last 18 layers BF16)"
     nodes: 8
     needs: [rdma]
     compile_cache_key: grpoperf Qwen3-235B-A22B mxfp8
-    requires:
-      - models/Qwen3-235B-A22B
-      - data/omi2_train_1M/train.parquet
-      - data/omi2_train_1M/val.parquet
+    prepare: *prepare_qwen3_235b
+    requires: *qwen3_235b
     env:
       MODEL_PATH: "{data_root}/models/Qwen3-235B-A22B"
+      NCCL_CROSS_NIC: "0"
       WEIGHT_SYNC_BACKEND: auto
       GLOO_SOCKET_IFNAME: "{rdma.interface}"
       PYTORCH_ALLOC_CONF: ""

@@ -12,6 +12,8 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 SCRIPT = Path(__file__).parents[2] / "examples" / "DAPO" / "tools" / "prepare_data.py"
 
 
@@ -29,7 +31,11 @@ def test_model_revisions_are_immutable_commits():
 
     for model in prepare_data.MODELS.values():
         assert re.fullmatch(r"[0-9a-f]{40}", model.revision("hf"))
-        assert re.fullmatch(r"[0-9a-f]{40}", model.revision("modelscope"))
+        if model.modelscope_revision is None:  # never the repository's moving head
+            with pytest.raises(SystemExit, match="no pinned ModelScope revision"):
+                model.revision("modelscope")
+        else:
+            assert re.fullmatch(r"[0-9a-f]{40}", model.revision("modelscope"))
 
 
 def test_snapshot_download_uses_and_records_model_revision(tmp_path, monkeypatch):
