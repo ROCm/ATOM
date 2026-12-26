@@ -9,6 +9,7 @@ import functools
 import logging
 import threading
 import time
+from array import array
 from typing import Any
 
 from atom.kv_transfer.disaggregation.types import (
@@ -364,11 +365,13 @@ class LMCacheMPConnectorScheduler(ChunkedOffloadSchedulerBase):
         seq.offload_load_start_tokens = int(seq.num_cached_tokens)
         return operation
 
-    def _lookup_token_ids(self, seq: Any) -> list[int] | HashedPrompt:
+    def _lookup_token_ids(self, seq: Any) -> array | list[int] | HashedPrompt:
         end = self._lookup_len(seq)
         if getattr(self, "_use_chunk_hashes", False):
             return hashed_prompt(seq, self.chunk_size, end)
-        return list(seq.token_ids[:end])
+        # The slice is already a copy. An `array` stays one: LMCache packs it into
+        # its key without an int object per token.
+        return seq.token_ids[:end]
 
     def _transfer_tokens(self, seq: Any, end: int) -> ShippedTokens | HashedPrompt:
         if getattr(self, "_use_chunk_hashes", False):

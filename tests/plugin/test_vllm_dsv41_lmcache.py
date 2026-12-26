@@ -235,12 +235,15 @@ def _worker_tokens(request):
     metadata: the scheduler ships them incrementally (`ShippedTokens`), and a
     worker rebuilds the prefix (`WorkerTokens`)."""
     from atom.kv_transfer.offload.mp.metadata import MPOffloadMetadata
-    from atom.kv_transfer.offload.mp.token_shipping import WorkerTokens, token_list
+    from atom.kv_transfer.offload.mp.token_shipping import (
+        WorkerTokens,
+        transfer_tokens,
+    )
 
     step = MPOffloadMetadata()
     step.requests = [request]
     WorkerTokens().resolve(step)
-    return token_list(request.token_ids)
+    return list(transfer_tokens(request.token_ids))
 
 
 def _prompt(n, *, computed=None):

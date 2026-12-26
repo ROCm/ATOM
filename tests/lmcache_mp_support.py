@@ -21,7 +21,7 @@ from atom.kv_transfer.offload.mp import worker as mp_worker
 from atom.kv_transfer.offload.mp.token_shipping import (
     TokenShipper,
     WorkerTokens,
-    token_list,
+    transfer_tokens,
 )
 
 
@@ -114,10 +114,10 @@ def bare_mp_scheduler():
 
 
 def shipped_tokens(req):
-    """The token ids (a list) a worker hands the transfer for `req`: a
+    """The token ids, as a list, a worker hands the transfer for `req`: a
     request's first shipment carries its whole prefix (`WorkerTokens`)."""
     import copy
 
     meta = SimpleNamespace(requests=[copy.copy(req)])
     WorkerTokens().resolve(meta)
-    return token_list(meta.requests[0].token_ids)
+    return list(transfer_tokens(meta.requests[0].token_ids))

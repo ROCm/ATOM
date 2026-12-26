@@ -9,6 +9,7 @@ import functools
 import logging
 import threading
 import time
+from array import array
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -35,7 +36,7 @@ def _status_returns_tokens(adapter: Any) -> bool:
 
 
 def _prompt_tokens_and_hashes(
-    prompt: list[int] | HashedPrompt,
+    prompt: array | list[int] | HashedPrompt,
     *,
     end: int | None = None,
     chunk_size: int | None = None,
@@ -90,7 +91,7 @@ def _locked(method):
 
 @dataclass
 class _LookupState:
-    token_ids: list[int] | HashedPrompt
+    token_ids: array | list[int] | HashedPrompt
     hit: int | None = None
     retrieve_start: int | None = None
     retrieve_end: int | None = None
@@ -552,7 +553,7 @@ class _MPLookupClient(LookupClient):
 
     def _free_lookup_locks(
         self,
-        prompt: list[int] | HashedPrompt,
+        prompt: array | list[int] | HashedPrompt,
         *,
         start: int,
         end: int,
@@ -657,9 +658,7 @@ class _MPLookupClient(LookupClient):
             self._async_tokens.pop(lookup_id, None)
             self._answered_at.pop(lookup_id, None)
             async_hit = self._async_hits.pop(lookup_id, None)
-            stored = (
-                token_ids if isinstance(token_ids, HashedPrompt) else list(token_ids)
-            )
+            stored = token_ids if isinstance(token_ids, HashedPrompt) else token_ids[:]
             state = _LookupState(token_ids=stored)
             self._lookups[lookup_id] = state
             if async_hit is not None:

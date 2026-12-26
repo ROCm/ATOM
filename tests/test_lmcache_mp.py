@@ -50,7 +50,7 @@ from atom.kv_transfer.offload.mp import (
 from atom.kv_transfer.offload.mp import lookup as mp_lookup
 from atom.kv_transfer.offload.mp import scheduler as mp_scheduler
 from atom.kv_transfer.offload.mp import worker as mp_worker
-from atom.kv_transfer.offload.mp.token_shipping import token_list
+from atom.kv_transfer.offload.mp.token_shipping import transfer_tokens
 from atom.model_engine.sequence import SequenceStatus
 from tests.lmcache_mp_support import bare_mp_scheduler as _bare_mp_scheduler
 from tests.lmcache_mp_support import close_workers, cpu_step_events  # noqa: F401
@@ -2583,7 +2583,7 @@ def _send(worker, *reqs):
     meta.requests = list(reqs)
     sent = pickle.loads(pickle.dumps(meta))
     _start(worker, sent)
-    worker._received.extend(token_list(r.token_ids) for r in sent.requests)
+    worker._received.extend(transfer_tokens(r.token_ids) for r in sent.requests)
 
 
 def test_incremental_tokens_round_trip_through_the_worker_shell():
@@ -2610,8 +2610,8 @@ def test_incremental_tokens_round_trip_through_the_worker_shell():
         _send(shell, save)
     assert sizes == [256, 256, 0, 232]
     assert [len(t) for t in received] == [256, 512, 768, 512, 1000]
-    assert all(t == list(range(len(t))) for t in received)
-    assert all(type(t) is list for t in received)
+    assert all(list(t) == list(range(len(t))) for t in received)
+    assert all(type(t) is array.array for t in received)
     # Raw bytes on the wire, not a pickled list of ints.
     assert len(pickle.dumps(save.token_ids)) < 232 * 4 + 200
 
@@ -3205,11 +3205,11 @@ def test_the_vllm_plugin_path_resolves_shipped_tokens():
     seq = SimpleNamespace(id=9, token_ids=array.array("i", range(300)))
     save = sched._build_save_request(seq, 0, 256, None, [0], False)
     _send(worker, save)
-    assert received == [list(range(256))]
+    assert [list(t) for t in received] == [list(range(256))]
 
 
 def test_resolve_does_not_copy_the_prefix():
-    """`resolve` only extends the worker copy; the list is built where a
+    """`resolve` only extends the worker copy; the tokens are copied where a
     transfer is submitted, and the prefix it names survives later shipments."""
     import array
 
@@ -3223,5 +3223,5 @@ def test_resolve_does_not_copy_the_prefix():
     assert isinstance(first.token_ids, TokenPrefix) and len(first.token_ids) == 256
     later = SimpleNamespace(req_id=7, token_ids=sched._token_shipper.ship(seq, 600))
     worker._tokens.resolve(SimpleNamespace(requests=[later]))
-    assert token_list(first.token_ids) == list(range(256))
-    assert token_list(later.token_ids) == list(range(600))
+    assert list(transfer_tokens(first.token_ids)) == list(range(256))
+    assert list(transfer_tokens(later.token_ids)) == list(range(600))

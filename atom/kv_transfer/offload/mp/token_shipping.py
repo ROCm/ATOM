@@ -111,8 +111,8 @@ class WorkerTokens:
                     f"LMCache MP token copy for {req.req_id!r} holds "
                     f"{len(tokens)} tokens, the transfer needs {shipped.end}"
                 )
-            # No copy here: a rank builds the list only for a transfer it
-            # submits (`token_list`).
+            # No copy here: a rank copies the prefix only for a transfer it
+            # submits (`transfer_tokens`).
             req.token_ids = TokenPrefix(tokens, shipped.end)
 
 
@@ -133,17 +133,26 @@ class TokenPrefix:
     def __len__(self) -> int:
         return self._end
 
-    def tolist(self) -> list[int]:
-        return self._tokens[: self._end].tolist()
+    def toarray(self) -> array:
+        return self._tokens[: self._end]
 
 
-def token_list(token_ids: Any) -> list[int]:
-    """The list `AtomMPTransferSpec` takes: built once, where a transfer is
-    actually submitted."""
+def transfer_tokens(token_ids: Any) -> array | list[int]:
+    """The tokens `AtomMPTransferSpec` takes: copied once, where a transfer is
+    actually submitted. A shipped prefix stays an `array`, which LMCache packs
+    into its key without an int object per token."""
+    if isinstance(token_ids, TokenPrefix):
+        return token_ids.toarray()
     if isinstance(token_ids, list):
         return token_ids
     tolist = getattr(token_ids, "tolist", None)
     return tolist() if callable(tolist) else list(token_ids)
 
 
-__all__ = ["ShippedTokens", "TokenPrefix", "TokenShipper", "WorkerTokens", "token_list"]
+__all__ = [
+    "ShippedTokens",
+    "TokenPrefix",
+    "TokenShipper",
+    "WorkerTokens",
+    "transfer_tokens",
+]
