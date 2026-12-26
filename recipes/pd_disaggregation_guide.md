@@ -21,6 +21,54 @@ publishes its own completed KV; Decode waits for every stage, and source blocks
 remain pinned until all TP/PP readers finish. Existing topology/layout limits
 still apply. See [the implementation and CPU verification notes](../docs/pd_chunked_kv_transfer_zh.md).
 
+## A prefill whose decode never comes
+
+A finished prefill keeps its KV pages and its state slot until decode has read
+them. When the decode request is gone before it asks (its client or the router
+cancelled it), nothing reads them, and enough such requests leave a prefill rank
+no state slot to admit with. The producer therefore gives a source back when no
+consumer has asked for it for `unpulled_source_timeout_s` seconds (default
+`300`; `0` waits for ever), and at once when a write of it failed. Set it in the
+producer's Mooncake config: the top level of `--kv-transfer-config` when
+`kv_connector` is `mooncake`,
+
+```json
+{"kv_connector": "mooncake", "kv_role": "kv_producer", "unpulled_source_timeout_s": 60}
+```
+
+and the Mooncake entry of `connectors` under `multi`. The Mooncake connector
+reads its own entry only, so the key next to `connectors` is not read and the
+default stays in force:
+
+```json
+{"kv_connector": "multi", "connectors": [
+  {"kv_connector": "mooncake", "kv_role": "kv_producer", "unpulled_source_timeout_s": 60},
+  {"kv_connector": "mooncake_store"}
+]}
+```
+
+The other keys of each entry are left out here.
+
+A decode that asks for a source after it was given back fails its request: its
+write request is refused, decode aborts the request, and the prefill is lost.
+Without the bound a whole-prompt transfer is served however late decode asks,
+so keep the value above the longest time a request may wait between the end of
+its prefill and decode's write request. In the DeepSeek-V4.1-Flash P/D runs
+that wait is a second or two; once the load had started the longest were 18 s
+at concurrency 2048 and 24 s in a run whose prefill tier was degraded (in a
+run's first minute a few requests waited up to 73 s). A deployment whose
+decode takes minutes to reach a queued request (long generations at full
+decode concurrency) should raise it towards the router's request timeout, or
+set `0`. Past the bound the prefill rank is also no longer held back by
+decode: it has the slot of the request it gave back and admits the next one.
+
+`atom:requests_deferred_free` on the prefill counts the finished requests still
+waiting. The bound covers whole-prompt (non-chunked) transfers at PP=1: those
+of a prefill that does not hand off early (`ATOM_PD_EARLY_HANDOFF=0`, or a
+decode that cannot take it) and is not asked for chunked transfers. A chunked
+transfer gives its source back 60 s after it finished with no reader left, and
+a PP prefill is not covered.
+
 ## Decode admission
 
 Mooncake reserves D's destination KV blocks before P writes them, so a backlog
