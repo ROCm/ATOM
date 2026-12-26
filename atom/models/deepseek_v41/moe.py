@@ -73,6 +73,7 @@ class MoE(V4MoE):
         enable_eplb: bool = True,
     ):
         args = DeepseekV4Args.from_hf_config(config)
+        self._persistent_weights = None
         args.quant_config = quant_config
         args.moe_fp8_activations = True
         super().__init__(
@@ -189,13 +190,56 @@ class MoE(V4MoE):
         v41_record_tbo_expert_output(routed)
         return routed
 
+    def _use_persistent_shared(self, num_tokens: int) -> bool:
+        if (
+            not num_tokens
+            or self.tp_size != 1
+            or self.shared_experts is None
+            or torch.compiler.is_compiling()
+            or not self.experts.combine_accepts_shared(num_tokens)
+        ):
+            return False
+        from atom.models.deepseek_v41.persistent_shared import (
+            persistent_shared_supported,
+        )
+
+        return persistent_shared_supported(self.experts, self.shared_experts)
+
+    def single_stream_moe_forward(self, x, x_fp8=None, x_scale=None):
+        if not self._use_persistent_shared(x.shape[0]):
+            return super().single_stream_moe_forward(x, x_fp8, x_scale)
+        from atom.models.deepseek_v41.persistent_shared import (
+            build_persistent_shared,
+            prepare_weights,
+        )
+
+        if self._persistent_weights is None:
+            self._persistent_weights = prepare_weights(self.shared_experts)
+        if x_fp8 is None:
+            from atom.model_ops.blockscale import quantize_fp8
+
+            x_fp8, x_scale = quantize_fp8(x)
+        shared = build_persistent_shared(
+            x_fp8,
+            x_scale.view(torch.uint8),
+            self._persistent_weights,
+            fallback=lambda: self.shared_experts(x, x_fp8=x_fp8, x_scale=x_scale),
+        )
+        logits = self.experts._routing_logits(x, self.router_logits(x))
+        routed = self.experts.forward_impl(x, logits, shared_add=shared)
+        v41_record_tbo_expert_output(routed)
+        return routed
+
     def forward(self, hidden, hidden_fp8=None, hidden_scale=None):
         """``hidden_fp8`` / ``hidden_scale``: the MXFP8 pair of ``hidden`` that
         the FFN seam writes with the norm, for the shared expert in place of
         its own quantize launch; only where `takes_mxfp8_input` holds."""
         width = hidden.shape[-1]
         if hidden_fp8 is None:
-            return super().forward(hidden.reshape(-1, width)).view_as(hidden)
+            flat = hidden.reshape(-1, width)
+            if self._use_persistent_shared(flat.shape[0]):
+                return self.single_stream_moe_forward(flat).view_as(hidden)
+            return super().forward(flat).view_as(hidden)
         return self.single_stream_moe_forward(
             hidden.reshape(-1, width),
             hidden_fp8.reshape(-1, width),
