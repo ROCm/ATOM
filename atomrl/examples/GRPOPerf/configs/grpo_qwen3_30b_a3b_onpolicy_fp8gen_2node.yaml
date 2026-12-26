@@ -12,9 +12,9 @@
 
 # F1: B1 with FP8 generation (ATOM online quantization; attention, router and
 # lm_head stay BF16 as in NeMo-RL's MXFP8 recipes; training BF16; token-level IS
-# correction without truncation). ptpc_fp8 measured fastest; per_block_fp8 also
-# works, and so does mxfp8 (report: Table 4). Needs ATOM's FP8 expert
-# requantization. Change the format with
+# correction without truncation). ptpc_fp8 measured faster than
+# per_block_fp8; mxfp8 is as fast or slightly faster (report: Tables 3 and 4).
+# Needs ATOM's FP8 expert requantization. Change the format with
 #   policy.generation.atom_cfg.online_quant_config.global_quant_config=<format>
 #
 # B1: GRPO Qwen3-30B-A3B, on-policy, 16 GPUs on two nodes, colocated training + ATOM.

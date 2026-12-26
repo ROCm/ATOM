@@ -8,8 +8,9 @@ TE's ``GroupedLinear`` quantizes each expert's input (forward) and output
 gradient (backward) through ``tex.split_quantize``. Only delayed-scaling
 quantizers get a fused multi-tensor kernel there; under current (tensorwise)
 scaling every split runs ``zero_amax``, ``amax``, ``amax_final_reduce``,
-``compute_scale_from_amax`` and a cast on its own -- five launches per local
-expert per GEMM input, 26-46 us each on MI355X whatever the split's size.
+``compute_scale_from_amax`` and a cast on its own: five launches per local
+expert per GEMM input. A profile of training steps on MI355X shows 26-46 us for
+each launch, whatever the split's size; a call timed alone costs less.
 Qwen3-30B-A3B at EP8 (16 local experts) spends 12.9 s of a step's reference
 forward and 31.9 s of its update in them, more than its FP8 GEMMs save; at
 EP4 (32 local experts) about twice that.

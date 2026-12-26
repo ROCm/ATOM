@@ -63,7 +63,7 @@ NeMo-RL 的门槛看 `token_mult_prob_error`：所有回复 token 上 exp(|log p
 | Qwen3-235B-A22B 64 卡共置（表 1） | 一次在 `7ea1685430198132a97a887a0a236c9cc6eb9ca4`（tag [`grpoperf-final-235b-7ea168543`](https://github.com/xysheng-AMD/ATOM/tree/grpoperf-final-235b-7ea168543)），多一处修复，改的是共置同步时 rank 怎么接收权重；另一次在 `2504eeaf6`，没有这处修复，带未提交的诊断日志 |
 | Qwen3-235B-A22B 32 卡参考行 | `622080105266ed9d3fe497e6d100af73bfe9c19f`，更早的版本 |
 
-这几个提交都在第二个 tag 的历史里。四张表用到的每次运行（包括没有计入的）都在 [measured/report_runs.csv](../measured/report_runs.csv) 里，带提交号，由 `metrics.py` 从训练日志算出。
+这几个提交都在第二个 tag 的历史里。四张表用到的每次运行（包括没有计入的）都在 [measured/report_runs.csv](../measured/report_runs.csv) 里，带提交号，由 `metrics.py` 从训练日志算出。另有一次 `fin-t3-8b-on-r3` 在启动时卡住，没有跑出任何一步。
 
 每行的配置（并行布局、多少卡训练多少卡生成、专家摆放、融合算子）由自动策略搜索得到（[strategy_report.zh.md](strategy_report.zh.md)）。235B 的布局（专家并行是在数据并行组内部划分的，所以各因子乘起来不等于卡数）：
 

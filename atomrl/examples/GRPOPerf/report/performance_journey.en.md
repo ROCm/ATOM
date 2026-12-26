@@ -5,7 +5,7 @@
 
 ## 1. At a glance
 
-The starting point is the first configuration that ran NeMo-RL's recipe after the algorithm was aligned with NeMo-RL (same software, same code base, same seed for the 30B comparison). Earlier numbers are left out: before the alignment the runs did different work per step.
+The starting point is the first configuration that ran NeMo-RL's recipe after the algorithm was aligned with NeMo-RL (same software, same code base, same seed for the 30B comparison); for Qwen3-8B it is the search's tables of 3 December 2026, two runs each. Earlier numbers are left out: before the alignment the runs did different work per step.
 
 | Case (GPUs, generation) | Starting point: tokens/s/GPU | Final: tokens/s/GPU | Gain | Main levers |
 |---|---|---|---|---|
@@ -17,7 +17,7 @@ The starting point is the first configuration that ran NeMo-RL's recipe after th
 | Qwen3-32B 1-step off (32, MXFP8) | 819 | 1,664 | +103% | as BF16, plus a tuned MXFP8 GEMM table (level B) |
 | Qwen3-235B-A22B (32, BF16 / MXFP8) | 153 / 154 | 215 / 218 | +41% / +41% | weight export assembled only for the sender, the 400 Gb/s NICs |
 | Qwen3-235B-A22B (64, BF16) | 153, separated | 179, colocated | +17% | colocating training and generation on all 64 GPUs, made possible by rewriting the colocated weight receive |
-| Qwen3-8B (8, four rows) | — | 5,511–6,349 | ≤ +2.5% | no faster equivalent configuration; +2.5% on-policy from more KV-cache memory once a cache-pinning bug was fixed |
+| Qwen3-8B on-policy / 1-step off (8, BF16) | 5,376 / 6,252 | 5,511 / 6,349 | +2.5% / +1.6% | no faster equivalent configuration; on-policy more KV-cache memory once a cache-pinning bug was fixed, 1-step off `expandable_segments` off |
 
 - The 235B 32-GPU rows ran on half the case's 64 GPUs and are kept as references; the tables count the 64-GPU rows. The 64-GPU colocated layout generates at tensor parallelism 4; tensor parallelism 8 is about 8% faster but has a numerical issue, so it is not used.
 

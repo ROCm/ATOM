@@ -63,7 +63,7 @@ Because the gate looks at the median and at step 10, a passing run can still inc
 | Qwen3-235B-A22B on 64 GPUs, colocated (Table 1) | one run at `7ea1685430198132a97a887a0a236c9cc6eb9ca4` (tag [`grpoperf-final-235b-7ea168543`](https://github.com/xysheng-AMD/ATOM/tree/grpoperf-final-235b-7ea168543)), which adds a fix to how a rank receives the colocated weight sync; the other at `2504eeaf6`, without that fix and with uncommitted diagnostic logging |
 | Qwen3-235B-A22B on 32 GPUs, reference rows | `622080105266ed9d3fe497e6d100af73bfe9c19f`, an earlier version |
 
-All of them are in the history of the second tag. Every run behind the tables, counted or not, is in [measured/report_runs.csv](../measured/report_runs.csv) with its commit, computed by `metrics.py` from the trainer log.
+All of them are in the history of the second tag. Every run behind the tables, counted or not, is in [measured/report_runs.csv](../measured/report_runs.csv) with its commit, computed by `metrics.py` from the trainer log. One more, `fin-t3-8b-on-r3`, hung at start-up and logged no step.
 
 Each row's configuration (parallel layout, how many GPUs train and how many generate, expert placement, fused kernels) comes from an automated strategy search ([strategy_report.en.md](strategy_report.en.md)). The layouts for 235B (expert parallelism is formed inside the data-parallel groups, so the factors do not multiply to the GPU count):
 

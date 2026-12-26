@@ -11,7 +11,7 @@ With NeMo-RL v0.8's GRPO recipes fixed (algorithm, samples per step, lengths, st
 | Qwen3-30B-A3B on-policy (16, BF16) | 2,720, 154.3 | 2,543 | +7.0% |
 | Qwen3-30B-A3B 1-step off (16, BF16) | 3,163, 132.8 | 2,800 | +13.0% |
 | Qwen3-30B-A3B 1-step off (16, MXFP8) | 2,893, 144.9 | — | — |
-| Qwen3-8B on-policy / 1-step off (8, BF16) | 5,511, 156.3 / 6,349, 135.7 | — | +2.5% / +1.9% |
+| Qwen3-8B on-policy / 1-step off (8, BF16) | 5,511, 156.3 / 6,349, 135.7 | 5,376 / 6,252 | +2.5% / +1.6% |
 | Qwen3-32B on-policy (16, BF16) | 1,673, 255.1 | 1,002 | +67% |
 | Qwen3-32B 1-step off (32, BF16) | 1,652, 129.0 | 819 | +102% |
 | Qwen3-32B on-policy (16, MXFP8) | 1,802, 236.1 | 938 | +92% |
@@ -20,7 +20,7 @@ With NeMo-RL v0.8's GRPO recipes fixed (algorithm, samples per step, lengths, st
 | Qwen3-235B-A22B on-policy (64, MXFP8) | 156, 285.2 | — | — |
 | Qwen3-235B-A22B on-policy (32, BF16 / MXFP8), reference | 215 / 218 | 153 / 154 | +41% / +41% |
 
-- **Metric.** NeMo-RL v0.8's tokens/s/GPU (all tokens of a step / step time / all GPUs), steps 3–8 of 10-step runs, mean of the counted runs (two or more per row, except one for Qwen3-8B 1-step off with MXFP8 generation). The 30B starting point is the configuration right after the NeMo-RL alignment, on the same image, code base and seed; the 32B and 235B starting points are the first configurations that ran NeMo-RL's recipes (earlier code, 200 Gb/s networking), so their gains include the changes the search found in code. 8B had no faster equivalent configuration; its gains are the two settings in §2.
+- **Metric.** NeMo-RL v0.8's tokens/s/GPU (all tokens of a step / step time / all GPUs), steps 3–8 of 10-step runs, mean of the counted runs (two or more per row, except one for Qwen3-8B 1-step off with MXFP8 generation). The 30B starting point is the configuration right after the NeMo-RL alignment, on the same image, code base and seed; the 32B and 235B starting points are the first configurations that ran NeMo-RL's recipes (earlier code, 200 Gb/s networking), so their gains include the changes the search found in code. the 8B starting points are the search's tables of 3 December 2026 (two runs each). 8B had no faster equivalent configuration; its gains are the two settings in §2.
 - **Layouts.** The recipes fix the work per step; each row's parallel layout and GPU split were searched (§2).
 - **Correctness.** Algorithm, samples per step, lengths, staleness and number formats are unchanged. The passing 8B / 30B / 32B runs have gate medians of 1.013–1.074; with equal weights the reference and training forwards agree to −2.4e-9 in step-1 reference KL. Level-B kernel changes are marked. FP8 training (Table 2) and Qwen3-8B on-policy with MXFP8 generation have no passing run; they are listed with the mean of all runs, marked † (gate not passed), as a performance reference only. Trained for 200 steps at a training learning rate, the tables' Qwen3-8B and Qwen3-30B-A3B configurations gain +0.052 to +0.065 in MATH-500 accuracy with every generation precision.
 
