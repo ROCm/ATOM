@@ -75,6 +75,7 @@ NORM_ROPE_CASES = {
         "norm weight",
     ),
     "positions-rows": ({"positions": torch.zeros(2, TOKENS)}, "QSA positions must"),
+    "positions-3d": ({"positions": _positions()[None]}, "QSA positions must"),
     "positions-short": (
         {"positions": _positions(TOKENS - 1)},
         "positions are shorter",
@@ -113,6 +114,7 @@ DENSE_CASES = [
     "x-strided-dim",
     "weight-shape",
     "positions-rows",
+    "positions-3d",
     "positions-short",
 ]
 
@@ -199,6 +201,10 @@ def _prologue_cases(modules):
             {"q": torch.zeros(TOKENS, HEADS, DIM, dtype=bf16)},
             "q / k must be",
         ),
+        "k-not-2d": (
+            {"k": torch.zeros(TOKENS, KV_HEADS, DIM, dtype=bf16)},
+            "q / k must be",
+        ),
         "v-not-3d": ({"v": torch.zeros(TOKENS, DIM, dtype=bf16)}, "q / k must be"),
         "q-not-heads-times-dim": (
             {"q": torch.zeros(TOKENS, HEADS * DIM + 1, dtype=bf16)},
@@ -238,6 +244,14 @@ def _prologue_cases(modules):
                 "k_scale": None,
                 "v_cache": torch.zeros(PAGES, PAGE, KV_HEADS, DIM, dtype=bf16),
                 "v_scale": None,
+            },
+            "writes an FP8 K/V cache",
+        ),
+        # A BF16 K cache beside an FP8 V cache.
+        "bf16-k-cache": (
+            {
+                "k_cache": torch.zeros(PAGES, PAGE, KV_HEADS, DIM, dtype=bf16),
+                "k_scale": None,
             },
             "writes an FP8 K/V cache",
         ),
@@ -283,6 +297,7 @@ def _prologue_cases(modules):
             {"positions": torch.zeros(2, TOKENS)},
             "QSA positions must",
         ),
+        "positions-3d": ({"positions": _positions()[None]}, "QSA positions must"),
         "positions-short": (
             {"positions": _positions(TOKENS - 1)},
             "positions are shorter",
@@ -302,6 +317,7 @@ def _prologue_cases(modules):
 
 CASE_NAMES = [
     "q-not-2d",
+    "k-not-2d",
     "v-not-3d",
     "q-not-heads-times-dim",
     "k-heads",
@@ -312,6 +328,7 @@ CASE_NAMES = [
     "q-weight",
     "k-weight",
     "bf16-cache",
+    "bf16-k-cache",
     "bf16-v-cache",
     "cache-not-4d",
     "cache-dim",
@@ -320,6 +337,7 @@ CASE_NAMES = [
     "k-scale-shape",
     "v-scale-shape",
     "positions-rows",
+    "positions-3d",
     "positions-short",
     "v-cache-layout",
     "v-scale-layout",
