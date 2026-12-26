@@ -11,10 +11,12 @@ cannot run.
 
 import ast
 import queue
+import sys
 import threading
 import time
 import types
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 from unittest import mock
 
@@ -29,6 +31,7 @@ from atom.kv_transfer.disaggregation.types import ConnectorMetadata
 
 with atom_without_aiter() as load:
     moriio = load("atom.kv_transfer.disaggregation.moriio.moriio_connector")
+    moriio_common = load("atom.kv_transfer.disaggregation.moriio.moriio_common")
 
 ROOT = Path(__file__).resolve().parents[1]
 GDN_ATTN = ROOT / "atom/model_ops/attentions/gdn_attn.py"
@@ -463,7 +466,248 @@ def stage(conn, stages):
         conn.note_state_stages(stages)
 
 
-def registered_worker(transfer_slots: int, *, live: int = 6):
+@pytest.mark.parametrize(
+    "backend, mori_version",
+    [
+        (None, None),
+        ("rdma", "0.1.0"),
+        ("XGMI", "1.2.2"),
+        ("XGMI", "1.2.6.dev20261209"),
+        ("XGMI", "1.2.2+local"),
+    ],
+)
+def test_moriio_backend_selection(backend, mori_version):
+    group = types.SimpleNamespace(rank_in_group=0, world_size=1)
+    wrapper = mock.MagicMock()
+    backends = types.SimpleNamespace(RDMA=object(), XGMI=object())
+    rdma_config = mock.MagicMock()
+    options = {} if backend is None else {"moriio_backend": backend}
+    config = types.SimpleNamespace(kv_transfer_config=options, kv_cache_block_size=16)
+    with mock.patch.multiple(
+        moriio,
+        create=True,
+        get_tp_group=lambda: group,
+        get_dp_group=lambda: group,
+        get_ip=lambda: "127.0.0.1",
+        MoRIIOWrapper=lambda moriio_engine: wrapper,
+        mori=types.SimpleNamespace(__version__=mori_version),
+        BackendType=backends,
+        IOEngine=mock.MagicMock(),
+        IOEngineConfig=mock.MagicMock(),
+        RdmaBackendConfig=rdma_config,
+        PollCqMode=mock.MagicMock(),
+    ):
+        conn = moriio.MoRIIOConnector(config)
+    try:
+        if backend == "XGMI":
+            wrapper.set_backend_type.assert_called_once_with(backends.XGMI)
+            rdma_config.assert_not_called()
+        else:
+            wrapper.set_backend_type.assert_called_once_with(
+                backends.RDMA, rdma_config.return_value
+            )
+    finally:
+        conn._handshake_executor.shutdown(wait=True)
+        conn.zmq_context.term()
+
+
+@pytest.mark.parametrize("backend", ["tcp", "", None, 1])
+def test_moriio_backend_invalid_fails_before_engine_creation(backend):
+    group = types.SimpleNamespace(rank_in_group=0, world_size=1)
+    config = types.SimpleNamespace(kv_transfer_config={"moriio_backend": backend})
+    with mock.patch.multiple(
+        moriio,
+        create=True,
+        get_tp_group=lambda: group,
+        get_dp_group=lambda: group,
+        IOEngine=mock.MagicMock(),
+    ):
+        with pytest.raises(ValueError, match="moriio_backend"):
+            moriio.MoRIIOConnector(config)
+        moriio.IOEngine.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "version, has_xgmi",
+    [
+        ("0.1.0", True),
+        ("1.2.1", True),
+        ("1.2.2.dev1", True),
+        ("unknown", True),
+        (None, True),
+        ("1.2.2", False),
+    ],
+)
+def test_moriio_xgmi_requires_supported_mori(version, has_xgmi):
+    group = types.SimpleNamespace(rank_in_group=0, world_size=1)
+    config = types.SimpleNamespace(kv_transfer_config={"moriio_backend": "xgmi"})
+    with mock.patch.multiple(
+        moriio,
+        create=True,
+        get_tp_group=lambda: group,
+        get_dp_group=lambda: group,
+        mori=types.SimpleNamespace(__version__=version),
+        BackendType=types.SimpleNamespace(**({"XGMI": object()} if has_xgmi else {})),
+        IOEngine=mock.MagicMock(),
+    ):
+        with pytest.raises(RuntimeError, match=r"MORI >= 1\.2\.2"):
+            moriio.MoRIIOConnector(config)
+        moriio.IOEngine.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "local, remote, succeeds",
+    [
+        ("rdma", None, True),
+        ("rdma", "rdma", True),
+        ("xgmi", "xgmi", True),
+        ("rdma", "xgmi", False),
+        ("xgmi", "rdma", False),
+        ("xgmi", None, False),
+    ],
+)
+def test_moriio_handshake_validates_backend_before_registering(local, remote, succeeds):
+    conn = object.__new__(moriio.MoRIIOConnector)
+    conn.backend = local
+    conn.tp_rank = 0
+    conn.tp_size = 1
+    conn._handshake_timeout_s = 1
+    conn.moriio_wrapper = mock.MagicMock()
+    conn.moriio_wrapper.register_remote_engine.return_value = "peer"
+    conn.local_kv_cache_metadata = []
+    conn.remote_kv_cache_metadata = []
+    conn.layer_name_to_remote_kv_cache_metadata = {}
+    conn.remote_moriio_metadata = {}
+
+    fields = {"engine_id": "remote", "agent_metadata": b"agent"}
+    if remote is not None:
+        fields["backend"] = remote
+    sock = mock.MagicMock()
+    sock.recv_multipart.side_effect = [
+        [b"", moriio.msgspec.msgpack.encode(fields)],
+        [b"", moriio.msgpack.dumps({"layer": [b"desc"]})],
+    ]
+    context = mock.MagicMock()
+    context.__enter__.return_value = sock
+    with (
+        mock.patch.object(moriio, "_zmq_ctx", return_value=context),
+        mock.patch.dict(sys.modules, {moriio_common.__name__: moriio_common}),
+    ):
+        if succeeds:
+            assert conn._execute_handshake("127.0.0.1", 6301, 1, "remote") == {"peer"}
+            conn.moriio_wrapper.register_remote_engine.assert_called_once_with(b"agent")
+            assert conn.remote_moriio_metadata["remote"].backend == local
+        else:
+            with pytest.raises(ValueError, match="MORI-IO backend mismatch"):
+                conn._execute_handshake("127.0.0.1", 6301, 1, "remote")
+            conn.moriio_wrapper.register_remote_engine.assert_not_called()
+            assert conn.remote_moriio_metadata == {}
+            assert sock.recv_multipart.call_count == 1
+
+
+@pytest.mark.parametrize("first_port", [6301, 6302])
+def test_moriio_mismatched_consumer_does_not_affect_other_peers(first_port):
+    conn = object.__new__(moriio.MoRIIOConnector)
+    conn.backend = "xgmi"
+    conn.tp_rank = 0
+    conn.tp_size = 1
+    conn._handshake_timeout_s = 1
+    conn._handshake_lock = threading.RLock()
+    conn._write_handshakes = {}
+    conn._remote_agents = {}
+    conn.moriio_wrapper = mock.MagicMock()
+    conn.moriio_wrapper.register_remote_engine.return_value = "xgmi-agent"
+    conn.local_kv_cache_metadata = []
+    conn.remote_kv_cache_metadata = []
+    conn.layer_name_to_remote_kv_cache_metadata = {}
+    conn.remote_moriio_metadata = {}
+
+    sockets = {}
+    for port, backend in ((6301, "rdma"), (6302, "xgmi")):
+        sock = mock.MagicMock()
+        sock.recv_multipart.side_effect = [
+            [
+                b"",
+                moriio.msgspec.msgpack.encode(
+                    {
+                        "engine_id": str(port),
+                        "agent_metadata": b"agent",
+                        "backend": backend,
+                    }
+                ),
+            ],
+            [b"", moriio.msgpack.dumps({"layer": [b"desc"]})],
+        ]
+        context = mock.MagicMock()
+        context.__enter__.return_value = sock
+        sockets[f"tcp://127.0.0.1:{port}"] = context
+
+    requests = {
+        port: {"decode_host": "127.0.0.1", "decode_handshake_port": port}
+        for port in (6301, 6302)
+    }
+
+    def handshake(port):
+        request = requests[port]
+        result = conn._write_target_ready(request)
+        if result is None:
+            peer = conn._write_engine_id(request)
+            done, _ = wait([conn._write_handshakes[peer]], timeout=5)
+            assert done
+            result = conn._write_target_ready(request)
+        return result
+
+    with (
+        ThreadPoolExecutor(max_workers=1) as executor,
+        mock.patch.object(
+            moriio, "_zmq_ctx", side_effect=lambda _, path: sockets[path]
+        ),
+        mock.patch.dict(sys.modules, {moriio_common.__name__: moriio_common}),
+    ):
+        conn._handshake_executor = executor
+        assert handshake(first_port) is (first_port == 6302)
+        other_port = 6301 if first_port == 6302 else 6302
+        assert handshake(other_port) is (other_port == 6302)
+        assert handshake(6302) is True
+
+    assert conn._remote_agents == {"127.0.0.1:6302_dp0": {"xgmi-agent"}}
+    assert set(conn.remote_moriio_metadata) == {"127.0.0.1:6302_dp0"}
+    assert set(conn.layer_name_to_remote_kv_cache_metadata) == {"127.0.0.1:6302_dp0"}
+    conn.moriio_wrapper.register_remote_engine.assert_called_once_with(b"agent")
+    assert conn._write_handshakes == {}
+
+
+def test_moriio_region_metadata_advertises_backend():
+    conn = object.__new__(moriio.MoRIIOConnector)
+    conn.backend = "xgmi"
+    conn.is_producer = True
+    conn._verify_kv = False
+    conn.engine_id = "local"
+    conn.moriio_wrapper = mock.MagicMock()
+    conn.moriio_wrapper.get_agent_metadata.return_value = b"agent"
+    region = mock.MagicMock()
+    region.name = "page.0.kv"
+    region.chunks.return_value = [(1, 2)]
+    region.layout.return_value = ["page.0.kv", "page", 2, 2, False, 2]
+    page = types.SimpleNamespace(
+        region=types.SimpleNamespace(semantic_role="kv"),
+        view=types.SimpleNamespace(device=types.SimpleNamespace(index=0)),
+    )
+    tensors = types.SimpleNamespace(
+        block_regions=[page], pages=[page], swa_block_regions=[], slot_regions=[]
+    )
+    with mock.patch.object(moriio._Region, "of", return_value=region):
+        metadata = conn._register_regions(tensors)
+    assert metadata.backend == "xgmi"
+    assert (
+        moriio.msgspec.msgpack.decode(moriio.msgspec.msgpack.encode(metadata))[
+            "backend"
+        ]
+        == "xgmi"
+    )
+
+
+def registered_worker(transfer_slots: int, *, live: int = 6, backend: str = "rdma"):
     """The worker connector from its own `__init__` (RDMA engine, process groups
     and address faked), after `register_kv_caches` of one KDA layer holding
     `live + transfer_slots` state slots and one MLA layer."""
@@ -475,7 +719,11 @@ def registered_worker(transfer_slots: int, *, live: int = 6):
     wrapper.get_agent_metadata.return_value = b"agent"
     rdma = ("IOEngine", "IOEngineConfig", "RdmaBackendConfig", "PollCqMode")
     config = types.SimpleNamespace(
-        kv_transfer_config={"kv_role": "kv_producer", "moriio_mode": "write"},
+        kv_transfer_config={
+            "kv_role": "kv_producer",
+            "moriio_mode": "write",
+            "moriio_backend": backend,
+        },
         kv_cache_block_size=2,
         state_transfer_slots=transfer_slots,
     )
@@ -486,11 +734,14 @@ def registered_worker(transfer_slots: int, *, live: int = 6):
         get_dp_group=lambda: group,
         get_ip=lambda: "10.0.0.2",
         MoRIIOWrapper=lambda moriio_engine: wrapper,
+        mori=types.SimpleNamespace(__version__="1.2.2"),
         BackendType=mock.MagicMock(),
         **{name: mock.MagicMock() for name in rdma},
     ):
         conn = moriio.MoRIIOConnector(config)
-    conn._handshake_listener = lambda *args: None
+    conn._handshake_listener = lambda metadata, *_: setattr(
+        conn, "_advertised_metadata", metadata
+    )
     slots = live + transfer_slots
     state = types.SimpleNamespace(
         k_cache=torch.zeros((slots, 3, 8), dtype=torch.bfloat16),
@@ -510,6 +761,17 @@ def registered_worker(transfer_slots: int, *, live: int = 6):
     conn._handshake_executor.shutdown(wait=False)
     conn.zmq_context.term()
     return conn
+
+
+def test_moriio_per_layer_metadata_advertises_backend():
+    conn = registered_worker(0, backend="xgmi")
+    assert conn._advertised_metadata.backend == "xgmi"
+    assert (
+        moriio.msgspec.msgpack.decode(
+            moriio.msgspec.msgpack.encode(conn._advertised_metadata)
+        )["backend"]
+        == "xgmi"
+    )
 
 
 @pytest.mark.parametrize("transfer_slots", [0, 8])

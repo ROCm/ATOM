@@ -302,6 +302,7 @@ class WritePathTest(unittest.TestCase):
         conn = object.__new__(self.connector)
         names = [f"layer_{i}" for i in range(layers)]
         conn.is_producer = producer
+        conn.backend = "rdma"
         conn.transfer_mode = "write"
         conn.tp_rank = 1
         conn.tp_size = 8

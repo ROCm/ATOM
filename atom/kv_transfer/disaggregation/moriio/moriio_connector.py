@@ -4,8 +4,8 @@
 """
 Worker-side and scheduler-side KV cache connectors for disaggregated P/D.
 
-Uses RDMA-based zero-copy transfers via the MoRIIO library for efficient
-KV cache migration between producer (prefill) and consumer (decode) nodes.
+Uses the MORI-IO library for KV cache migration between producer (prefill)
+and consumer (decode) nodes, via RDMA or same-host XGMI.
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ import msgspec
 import numpy as np
 import zmq
 from aiter.dist.parallel_state import get_dp_group, get_tp_group
+from packaging.version import InvalidVersion, Version
 
 from atom.config import Config
 from atom.kv_transfer.disaggregation.base import (
@@ -64,6 +65,7 @@ from atom.utils import (
 from atom.utils.network import get_ip
 
 if _MORIIO_AVAILABLE:
+    import mori
     from mori.io import (
         BackendType,
         IOEngine,
@@ -71,6 +73,8 @@ if _MORIIO_AVAILABLE:
         PollCqMode,
         RdmaBackendConfig,
     )
+else:
+    mori = None
 
 logger = logging.getLogger("atom")
 
@@ -134,14 +138,14 @@ class MoRIIOConnector(KVConnectorBase):
     Each tensor-parallel worker instantiates one ``MoRIIOConnector``.  It is
     responsible for:
 
-    1. Registering local KV cache tensors for RDMA access.
+    1. Registering local KV cache tensors with the transfer backend.
     2. Performing handshakes with remote engines to exchange memory metadata.
     3. Moving KV cache blocks from the producer to the consumer, in one of two
        modes chosen by the consumer's ``moriio_mode``:
 
-       - ``read`` (default): the consumer pulls the KV with RDMA reads.
+       - ``read`` (default): the consumer pulls the KV with reads.
        - ``write``: the consumer sends the producer its block ids and the
-         producer pushes the KV with RDMA writes, then reports back.
+         producer pushes the KV with writes, then reports back.
 
     4. Tracking transfer completion and notifying the peer when done.
     5. Periodically pinging the proxy for service discovery.
@@ -154,6 +158,26 @@ class MoRIIOConnector(KVConnectorBase):
         self.dp_size = get_dp_group().world_size
 
         kv_transfer_config = config.kv_transfer_config
+        backend = kv_transfer_config.get("moriio_backend", "rdma")
+        if not isinstance(backend, str) or backend.lower() not in ("rdma", "xgmi"):
+            raise ValueError(
+                f"moriio_backend must be 'rdma' or 'xgmi', got {backend!r}"
+            )
+        self.backend = backend.lower()
+        if self.backend == "xgmi":
+            mori_version = getattr(mori, "__version__", None)
+            try:
+                installed_version = Version(mori_version)
+            except (InvalidVersion, TypeError) as exc:
+                raise RuntimeError(
+                    "moriio_backend='xgmi' requires MORI >= 1.2.2; "
+                    f"could not determine the loaded MORI version ({mori_version!r})"
+                ) from exc
+            if installed_version < Version("1.2.2") or not hasattr(BackendType, "XGMI"):
+                raise RuntimeError(
+                    "moriio_backend='xgmi' requires MORI >= 1.2.2 with "
+                    f"BackendType.XGMI; loaded MORI version is {mori_version!r}"
+                )
         self.local_ip = get_ip()
 
         self.is_producer = (
@@ -193,7 +217,7 @@ class MoRIIOConnector(KVConnectorBase):
         self.remote_moriio_metadata: dict[EngineId, MoRIIOAgentMetadata] = {}
         self.kv_caches_base_addr: dict[EngineId, list[int]] = {}
 
-        # RDMA engine and wrapper. The key is unique per process: MoRI keeps
+        # The key is unique per process: MoRI keeps
         # the queue pairs it built for a key, so a peer restarted under the
         # same key could not be reached again.
         self.moriio_engine = IOEngine(
@@ -203,32 +227,36 @@ class MoRIIOConnector(KVConnectorBase):
         )
         self.moriio_wrapper = MoRIIOWrapper(moriio_engine=self.moriio_engine)
 
-        qp_per_transfer = kv_transfer_config.get("qp_per_transfer", 4)
-        post_batch_size = kv_transfer_config.get("post_batch_size", -1)
-        num_worker_threads = kv_transfer_config.get("num_worker_threads", 4)
-        poll_mode = PollCqMode.POLLING
-        enable_notification = kv_transfer_config.get("enable_notification", False)
+        if self.backend == "xgmi":
+            logger.info("MORI-IO backend: XGMI, transfer_mode=%s", self.transfer_mode)
+            self.moriio_wrapper.set_backend_type(BackendType.XGMI)
+        else:
+            qp_per_transfer = kv_transfer_config.get("qp_per_transfer", 4)
+            post_batch_size = kv_transfer_config.get("post_batch_size", -1)
+            num_worker_threads = kv_transfer_config.get("num_worker_threads", 4)
+            poll_mode = PollCqMode.POLLING
+            enable_notification = kv_transfer_config.get("enable_notification", False)
 
-        rdma_cfg = RdmaBackendConfig(
-            qp_per_transfer,
-            post_batch_size,
-            num_worker_threads,
-            poll_mode,
-            enable_notification,
-        )
-        rdma_cfg.max_send_wr = kv_transfer_config.get("max_send_wr", 0)
-        rdma_cfg.max_cqe_num = kv_transfer_config.get("max_cqe_num", 0)
-        rdma_cfg.max_msg_sge = kv_transfer_config.get("max_msg_sge", 0)
-        logger.info(
-            "RdmaBackendConfig: qp_per_transfer=%d, workers=%d, "
-            "poll_mode=%s, notification=%s, transfer_mode=%s",
-            qp_per_transfer,
-            num_worker_threads,
-            poll_mode.name,
-            enable_notification,
-            self.transfer_mode,
-        )
-        self.moriio_wrapper.set_backend_type(BackendType.RDMA, rdma_cfg)
+            rdma_cfg = RdmaBackendConfig(
+                qp_per_transfer,
+                post_batch_size,
+                num_worker_threads,
+                poll_mode,
+                enable_notification,
+            )
+            rdma_cfg.max_send_wr = kv_transfer_config.get("max_send_wr", 0)
+            rdma_cfg.max_cqe_num = kv_transfer_config.get("max_cqe_num", 0)
+            rdma_cfg.max_msg_sge = kv_transfer_config.get("max_msg_sge", 0)
+            logger.info(
+                "RdmaBackendConfig: qp_per_transfer=%d, workers=%d, "
+                "poll_mode=%s, notification=%s, transfer_mode=%s",
+                qp_per_transfer,
+                num_worker_threads,
+                poll_mode.name,
+                enable_notification,
+                self.transfer_mode,
+            )
+            self.moriio_wrapper.set_backend_type(BackendType.RDMA, rdma_cfg)
 
         # Per-layer local metadata (populated in register_kv_caches)
         self.layer_name_to_local_kv_cache_metadata: dict[str, list[bytes]] = {}
@@ -415,7 +443,8 @@ class MoRIIOConnector(KVConnectorBase):
             self.layer_name_to_local_kv_cache_metadata[layer_name] = meta_list
 
         logger.info(
-            "RDMA chunked registration: %d K chunks + %d V chunks, " "%d blocks/chunk",
+            "MORI-IO chunked registration: %d K chunks + %d V chunks, "
+            "%d blocks/chunk",
             self.num_k_chunks,
             len(meta_list) - self.num_k_chunks,
             self.blocks_per_chunk,
@@ -429,7 +458,7 @@ class MoRIIOConnector(KVConnectorBase):
                     "tensors; use moriio_mode=write"
                 )
             logger.info(
-                "Registered %d per-request state tensors for RDMA: %d slots, "
+                "Registered %d per-request state tensors with MORI-IO: %d slots, "
                 "%d bytes per slot",
                 len(self._state_tensors),
                 self._num_state_slots,
@@ -448,6 +477,7 @@ class MoRIIOConnector(KVConnectorBase):
         metadata = MoRIIOAgentMetadata(
             engine_id=self.engine_id,
             agent_metadata=self.moriio_wrapper.get_agent_metadata(),
+            backend=self.backend,
             kv_caches_base_addr=None,
             num_blocks=self.num_blocks,
             block_len=self.block_len,
@@ -528,6 +558,7 @@ class MoRIIOConnector(KVConnectorBase):
         return MoRIIOAgentMetadata(
             engine_id=self.engine_id,
             agent_metadata=self.moriio_wrapper.get_agent_metadata(),
+            backend=self.backend,
             region_layout=json.dumps([r.layout() for r in regions]),
         )
 
@@ -1973,6 +2004,11 @@ class MoRIIOConnector(KVConnectorBase):
             metadata_bytes = received_frame[1]
             decoder = msgspec.msgpack.Decoder(MoRIIOAgentMetadata)
             metadata = decoder.decode(metadata_bytes)
+            if metadata.backend != self.backend:
+                raise ValueError(
+                    f"MORI-IO backend mismatch with {expected_engine_id}: "
+                    f"local={self.backend!r}, remote={metadata.backend!r}"
+                )
             got_metadata_time = time.perf_counter()
             logger.info(
                 "MoRIIO handshake: get metadata took: %s",
