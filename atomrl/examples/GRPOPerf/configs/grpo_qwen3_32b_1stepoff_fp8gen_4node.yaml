@@ -24,7 +24,7 @@
 #   force_on_policy_ratio.
 # Training: megatron_native TP=1, DP=16, BF16 gradient reduction, 16 of 64 layers recomputed, the reference
 # weights in host memory (NeMo-RL's layout is [2,1,1,1]; TP collectives are slow on MI355X).
-# Rollout: ATOM BF16, TP=1 x 16 replicas (NeMo-RL's [1,1]).
+# Rollout: ATOM block FP8, TP=1 x 16 replicas (NeMo-RL's [1,1]).
 
 cluster:
   num_nodes: 4

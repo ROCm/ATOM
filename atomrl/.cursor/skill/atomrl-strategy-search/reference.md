@@ -266,7 +266,8 @@ term, truncating prompts or responses, changing the batch or the staleness,
   (near-tied top-k choices differ). The KL term adds about 2%; freezing the router changes
   nothing measurable.
 - `ref_kl` at step 1, when the policy is still the reference, is the difference
-  between two forward paths: about 8e-5 on Qwen3-8B, 1.7e-3 on Qwen3-30B-A3B
+  between two forward paths: about -2.4e-9 with the training row order and the
+  sorted top-k. Without them it was 8e-5 on Qwen3-8B and 1.7e-3 on Qwen3-30B-A3B
   (routing flips).
 - `bypass_mode` changes the training semantics (level C); it is not a way to skip
   a forward.

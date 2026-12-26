@@ -101,7 +101,7 @@ Each row is the mean over steps 3–8 of its counted runs, the gate-passing ones
 
 ### 4.2 Commands
 
-From `atomrl/`. Every row also takes `--env ATOMRL_ATOM_PARALLEL_LAUNCH=1` and `--env AITER_JIT_DIR=<kernels pre-built on the node's disk>`. The Qwen3-30B-A3B rows need an expert-load file: run the row once for 1–2 steps with `--override policy.training.megatron_cfg.moe_expert_load_dump=<counts.json>`. A row takes 30–55 minutes; the 64-GPU rows longer.
+From `atomrl/`. Every row also takes `--env ATOMRL_ATOM_PARALLEL_LAUNCH=1` and `--env AITER_JIT_DIR=<kernels pre-built on the node's disk>`. The Qwen3-30B-A3B rows need an expert-load file: run the row once for 1–2 steps with `--override policy.training.megatron_cfg.moe_expert_load_dump=<counts.json>`. A row takes 30–55 minutes; the Qwen3-235B-A22B rows take longer, the 32-GPU ones over 70 minutes.
 
 The Table 4 commands for Qwen3-30B-A3B and Qwen3-8B switch the FP8 entries `F1`, `F2-12P4`, `F4` and `F3` to MXFP8 with an override. The harness clears ATOM's compile caches only when the entry changes to one with another cache key, so MXFP8 would start on graphs compiled for FP8 and fail during warmup. Before each of these four, and before an FP8 row that follows one, run `rm -rf /tmp/aiter_configs /tmp/atom_torch_compile_cache /tmp/torchinductor_root` in the example's container on every host.
 

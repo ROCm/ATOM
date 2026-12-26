@@ -101,7 +101,7 @@
 
 ### 4.2 命令
 
-在 `atomrl/` 下运行。每行还要加 `--env ATOMRL_ATOM_PARALLEL_LAUNCH=1` 和 `--env AITER_JIT_DIR=<预编译在节点盘上的 kernel>`。Qwen3-30B-A3B 各行要一个专家负载文件：先把这一行跑 1–2 步，加 `--override policy.training.megatron_cfg.moe_expert_load_dump=<counts.json>`。一行要 30–55 分钟，64 卡的行更久。
+在 `atomrl/` 下运行。每行还要加 `--env ATOMRL_ATOM_PARALLEL_LAUNCH=1` 和 `--env AITER_JIT_DIR=<预编译在节点盘上的 kernel>`。Qwen3-30B-A3B 各行要一个专家负载文件：先把这一行跑 1–2 步，加 `--override policy.training.megatron_cfg.moe_expert_load_dump=<counts.json>`。一行要 30–55 分钟；Qwen3-235B-A22B 的行更久，32 卡的要 70 分钟以上。
 
 表 4 里 Qwen3-30B-A3B 和 Qwen3-8B 的命令是用覆盖参数把 FP8 条目 `F1`、`F2-12P4`、`F4`、`F3` 换成 MXFP8。只有换到缓存键不同的条目时，`run.sh` 才会清 ATOM 的编译缓存，所以 MXFP8 会用到为 FP8 编译的图，在预热时失败。跑这四条之前，以及之后再跑 FP8 的行之前，先在每台主机的例子容器里执行 `rm -rf /tmp/aiter_configs /tmp/atom_torch_compile_cache /tmp/torchinductor_root`。
 

@@ -209,8 +209,9 @@ checks record the throughput without enforcing it.
 (the ones measured; Qwen3-235B-A22B is 438 GB)
 and builds NeMo-RL's data with [prepare_data.py](prepare_data.py): OpenMathInstruct-2
 `train_1M` at a pinned revision, its 95/5 split (seed 42) and `cot.txt` prompt, 950,000 /
-50,000 rows. A case takes 30-55 minutes. Each run is judged like every other example (exit code,
-final step, weight sync, the throughput check) and lands in
+50,000 rows. A case takes 30-55 minutes, the Qwen3-235B-A22B cases on four hosts over 70.
+Each run is judged like every other example (exit code, final step, weight sync, the
+throughput check) and lands in
 `atomrl/output/regression/<timestamp>-<label>/` with `summary.md` and the logs; `metrics.py`
 computes the table's columns and NeMo-RL's gate from a trainer log. For NeMo-RL's layouts add,
 for example, `--override policy.training.megatron_cfg.expert_model_parallel_size=16` to B1.

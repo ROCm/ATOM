@@ -125,7 +125,7 @@ bash examples/run.sh B2-12P4 --site site.yaml --atom-src .. --no-check
 
 `prepare` 按 `DAPO/tools/prepare_data.py` 固定的 revision 下载该场景要用的模型（就是测量用的版本；Qwen3-235B-A22B 有 438 GB），再用 [prepare_data.py](prepare_data.py)
 生成 NeMo-RL 的数据：OpenMathInstruct-2 `train_1M`（固定 revision），95/5 切分（seed 42）和 `cot.txt` 提示，95 万 / 5 万条。
-每个场景约 30–55 分钟。每次运行和其他例子一样判定（退出码、跑到最后一步、权重同步、吞吐检查），结果在 `atomrl/output/regression/<时间>-<label>/`（`summary.md` 和日志）；`metrics.py` 从训练日志算出表里各列和 NeMo-RL 的门槛。
+每个场景约 30–55 分钟，四机的 Qwen3-235B-A22B 场景要 70 分钟以上。每次运行和其他例子一样判定（退出码、跑到最后一步、权重同步、吞吐检查），结果在 `atomrl/output/regression/<时间>-<label>/`（`summary.md` 和日志）；`metrics.py` 从训练日志算出表里各列和 NeMo-RL 的门槛。
 要用 NeMo-RL 的布局，例如给 B1 加 `--override policy.training.megatron_cfg.expert_model_parallel_size=16`。
 
 数据是用 `rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261125`（`4ede265ad0f1`）、用 `--atom-src ..` 挂上这个 checkout 测的：F1、F2 要用它的 FP8 专家重新量化，镜像里的 ATOM 还没有。
