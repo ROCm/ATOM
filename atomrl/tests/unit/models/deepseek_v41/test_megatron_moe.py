@@ -165,17 +165,55 @@ def test_unnormalized_topk_weights_are_refused():
         moe_config(cfg, ep=1)
 
 
-@pytest.mark.parametrize("limit, clamp", [(10.0, 10.0), (0.0, None)])
-def test_a_swiglu_limit_of_zero_is_no_clamp(monkeypatch, limit, clamp):
-    """As in the reference; Megatron would clamp the experts' output to 0."""
+@pytest.fixture
+def plain_transformer_config(monkeypatch):
+    """Megatron's TransformerConfig as a namespace of what it is given."""
     module = types.ModuleType("megatron.core.transformer.transformer_config")
     module.TransformerConfig = types.SimpleNamespace
     for name in ("megatron", "megatron.core", "megatron.core.transformer"):
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
     monkeypatch.setitem(sys.modules, module.__name__, module)
+
+
+@pytest.mark.parametrize("limit, clamp", [(10.0, 10.0), (0.0, None)])
+def test_a_swiglu_limit_of_zero_is_no_clamp(plain_transformer_config, limit, clamp):
+    """As in the reference; Megatron would clamp the experts' output to 0."""
     cfg = dataclasses.replace(_config((600,)), swiglu_limit=limit)
 
     assert moe_config(cfg, ep=1).activation_func_clamp_value == clamp
+
+
+def test_the_experts_settings_reach_megatrons_config(plain_transformer_config):
+    """Each changes what the experts compute; without a GPU nothing else compares them."""
+    cfg = dataclasses.replace(
+        _config((600,)),
+        n_routed_experts=12,
+        n_activated_experts=3,
+        score_func="sigmoid",
+        route_scale=2.5,
+        moe_inter_dim=48,
+    )
+
+    built = moe_config(cfg, ep=4)
+
+    want = {
+        "hidden_size": cfg.dim,
+        "num_moe_experts": 12,
+        "moe_ffn_hidden_size": 48,
+        "moe_shared_expert_intermediate_size": 48,
+        "moe_router_topk": 3,
+        "moe_router_score_function": "sigmoid",
+        "moe_router_topk_scaling_factor": 2.5,
+        "moe_router_enable_expert_bias": True,
+        "moe_router_bias_update_rate": 0.0,
+        "moe_router_pre_softmax": True,
+        "moe_grouped_gemm": True,
+        "gated_linear_unit": True,
+        "activation_func": torch.nn.functional.silu,
+        "activation_func_clamp_shared_expert": True,
+        "expert_model_parallel_size": 4,
+    }
+    assert {name: getattr(built, name) for name in want} == want
 
 
 def test_routes_need_a_router_built_for_replay():
@@ -277,7 +315,11 @@ def megatron_stand_ins(monkeypatch):
     )
 
     def build_module(spec, config, layer_number, pg_collection):
-        assert spec["num_experts"] == config.num_moe_experts
+        assert spec == {
+            "use_te": True,
+            "num_experts": config.num_moe_experts,
+            "moe_grouped_gemm": True,
+        }
         return _Layer(config, layer_number, pg_collection)
 
     module("megatron.core.transformer.spec_utils", build_module=build_module)
