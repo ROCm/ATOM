@@ -11,6 +11,7 @@ clock.
 
 from __future__ import annotations
 
+from array import array
 from types import SimpleNamespace
 
 import pytest
@@ -18,10 +19,11 @@ import pytest
 from atom.kv_transfer.offload.mp import scheduler as mp_scheduler
 from atom.kv_transfer.offload.mp import transfer_thread
 from atom.kv_transfer.offload.mp import worker as mp_worker
+from atom.kv_transfer.offload.mp.metadata import MPReqMeta
 from atom.kv_transfer.offload.mp.token_shipping import (
+    TokenPrefix,
     TokenShipper,
     WorkerTokens,
-    transfer_tokens,
 )
 
 
@@ -120,4 +122,10 @@ def shipped_tokens(req):
 
     meta = SimpleNamespace(requests=[copy.copy(req)])
     WorkerTokens().resolve(meta)
-    return list(transfer_tokens(meta.requests[0].token_ids))
+    return list(meta.requests[0].token_ids.toarray())
+
+
+def worker_request(*, token_ids, **fields) -> MPReqMeta:
+    """A transfer as a worker submits it, its tokens resolved (`WorkerTokens`)."""
+    tokens = TokenPrefix(array("i", token_ids), len(token_ids))
+    return MPReqMeta(token_ids=tokens, **fields)

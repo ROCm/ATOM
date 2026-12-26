@@ -7,6 +7,7 @@ import copy
 import json
 import sys
 import types
+from array import array
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
@@ -24,7 +25,6 @@ from atom.kv_transfer.disaggregation.types import (
 )
 from atom.kv_transfer.offload.chunked_scheduler import DENSE_PAGE_SOURCE_SAFE_CHANNEL
 from atom.kv_transfer.offload.metadata import (
-    LMCacheReqMeta,
     LoadSpec,
     NativeStateTransfer,
     SaveSpec,
@@ -42,12 +42,14 @@ from atom.kv_transfer.offload.mp.native_state_worker import (
     NATIVE_STATE_MP_STORE_CHANNEL,
     NativeStateLMCacheMPConnector,
 )
+from atom.kv_transfer.offload.mp.token_shipping import TokenPrefix
 from atom.model_engine.arg_utils import (
     compose_kv_offload_config,
     kv_offload_connector_config,
 )
 from atom.model_engine.page_unit_checkpoint import PagedStateCheckpointSpec
 from atom.model_ops.attentions.deepseek_v4_replay import state_replay_tokens
+from tests.lmcache_mp_support import worker_request
 
 
 @dataclass
@@ -158,7 +160,7 @@ def page_worker():
 
 
 def request(*, loading=False, units=(0, 25, 31), generation=1, hbm=0):
-    return LMCacheReqMeta(
+    return worker_request(
         req_id=7,
         token_ids=list(range(16)),
         block_ids=[1, 2, 3, 4],
@@ -174,7 +176,7 @@ def request(*, loading=False, units=(0, 25, 31), generation=1, hbm=0):
 def test_dcp8_transfers_local_pages_with_the_full_native_image(loading):
     worker = _make_worker(dcp=8)
     req = request(loading=loading)
-    req.token_ids = list(range(128))
+    req.token_ids = TokenPrefix(array("i", range(128)), 128)
     req.native_state = replace(req.native_state, boundary_tokens=128)
     if loading:
         req.load_spec = LoadSpec(64, 128)

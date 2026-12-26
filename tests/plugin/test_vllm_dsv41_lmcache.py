@@ -7,6 +7,7 @@ decisions that keep a restored prefix and its state at one boundary, and the
 scheduler/connector fixes that a two-pass DSpark run depends on.
 """
 
+from array import array
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -231,19 +232,20 @@ def _v41_scheduler(cached):
 
 
 def _worker_tokens(request):
-    """The tokens a worker holds for `request` once it has resolved the step's
-    metadata: the scheduler ships them incrementally (`ShippedTokens`), and a
-    worker rebuilds the prefix (`WorkerTokens`)."""
+    """The tokens of the message a worker sends LMCache for `request`, which
+    must be an `array`: the scheduler ships them incrementally
+    (`ShippedTokens`), and a worker rebuilds the prefix (`WorkerTokens`)."""
     from atom.kv_transfer.offload.mp.metadata import MPOffloadMetadata
-    from atom.kv_transfer.offload.mp.token_shipping import (
-        WorkerTokens,
-        transfer_tokens,
-    )
+    from atom.kv_transfer.offload.mp.token_shipping import WorkerTokens
+    from atom.kv_transfer.offload.mp.worker import LMCacheMPConnector
 
     step = MPOffloadMetadata()
     step.requests = [request]
     WorkerTokens().resolve(step)
-    return list(transfer_tokens(request.token_ids))
+    worker = LMCacheMPConnector.__new__(LMCacheMPConnector)
+    tokens = worker._spec_prompt_fields(request, len(request.token_ids))["token_ids"]
+    assert isinstance(tokens, array)
+    return tokens.tolist()
 
 
 def _prompt(n, *, computed=None):

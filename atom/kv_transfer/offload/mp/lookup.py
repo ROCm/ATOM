@@ -238,8 +238,9 @@ class _MPLookupClient(LookupClient):
                 ):
                     break
                 lookup_id, tokens = self._offered.popitem(last=False)
-            # Outside the lock: copying a long prompt takes milliseconds, and
-            # `submit` re-checks whether admission took the request meanwhile.
+            # Outside the lock: `client_chunk_hashes` hashes the whole prompt
+            # here. `submit` re-checks whether admission took the request
+            # meanwhile.
             token_ids = tokens()
             if token_ids is None:
                 continue
