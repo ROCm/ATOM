@@ -733,11 +733,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # once the newer image it left is fresh in the Store, and have every holder
     # remove it (non-force). An image more than one of this engine's requests
     # resumed from (HBM restores plus Store loads) is a shared prefix and
-    # stays. For a namespace one engine owns: off with more than one DP rank;
-    # servers of one model and layout on one Store master share it undetected.
-    # Off by default.
+    # stays. For a namespace one engine owns: off with more than one DP rank
+    # (but see the next switch); servers of one model and layout on one Store
+    # master share it undetected. Off by default.
     "ATOM_STORE_STATE_DROP_SUPERSEDED": lambda: (
         os.getenv("ATOM_STORE_STATE_DROP_SUPERSEDED", "0") == "1"
+    ),
+    # With it, over several DP ranks too. Needs ATOM_DP_SESSION_AFFINITY, which
+    # keeps a conversation's turns on one rank: only an image that ranks share
+    # (a common system prompt, a turn that children on other ranks fork from)
+    # can go while another rank wants it, and costs it a recompute. Off by default.
+    "ATOM_STORE_STATE_DROP_SUPERSEDED_DP": lambda: _flag_env(
+        "ATOM_STORE_STATE_DROP_SUPERSEDED_DP"
+    ),
+    # Seconds a landed store or load shows that a newer image is still in the
+    # Store. 0: the index's own verified window, which a prompt-end image has
+    # outlived by the time a long answer ends and its request is released.
+    "ATOM_STORE_STATE_SUCCESSOR_FRESH_S": lambda: _nonnegative_int_env(
+        "ATOM_STORE_STATE_SUCCESSOR_FRESH_S", 0
     ),
     # Tokens kept between the prompt-end state checkpoint and the prompt end,
     # at least; the backend's own successor room still applies when it is

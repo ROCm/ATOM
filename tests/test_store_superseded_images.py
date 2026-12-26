@@ -85,6 +85,21 @@ def test_a_successor_known_only_by_membership_waits_for_its_store(monkeypatch):
     assert policy.take_removes() == [4]
 
 
+def test_a_successor_stored_before_a_long_answer_retires_at_release(monkeypatch):
+    """`ATOM_STORE_STATE_SUCCESSOR_FRESH_S`: a prompt-end image lands long before
+    its request is released, and may never be stored or loaded again."""
+    clock = [100.0]
+    monkeypatch.setattr(store_k3.time, "monotonic", lambda: clock[0])
+    for fresh_s, age, retired in ((0, 60, []), (600, 60, [4]), (600, 601, [])):
+        index = StateOffloadIndex(verified_for_s=5.0)
+        policy = index.retention = store_k3.SupersededImages(fresh_s)
+        index.note_stored(4)
+        index.note_stored(9)
+        clock[0] += age
+        index.on_release("r1", 4, (9,), _shared())
+        assert policy.take_removes() == retired
+
+
 def test_sharing_is_checked_again_when_a_deferred_retirement_comes_due():
     index, policy = _index()
     index.note_stored(4)
