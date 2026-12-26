@@ -54,10 +54,11 @@ repository root.
     `mhc_pre_dsv4(pre_mix=)`, which come with ROCm/aiter#10302 and
     ROCm/aiter#10303. With an older AITER they fail with a `TypeError`; the
     `unit-tests` example leaves them out.
-  - `test_megatron_moe_gpu.py` needs Megatron-Core with the DeepSeek-V4 source
-    patches (`lumen/examples/dsv4/PATCHES.md`) and skips itself without them.
-    `bash examples/run.sh unit-tests-dsv41-moe` patches a copy of the image's and
-    runs it.
+  - `test_megatron_moe_gpu.py` needs ROCm/Megatron-LM with the DeepSeek-V4 source
+    patches (`lumen/examples/dsv4/PATCHES.md`), as
+    `lumen/examples/dsv4/prepare_rocm_megatron.sh` clones and patches it, and skips
+    itself without them. The patches do not fit the image's `megatron-core` wheel.
+    `bash examples/run.sh unit-tests-dsv41-moe` prepares the tree and runs it.
 
   The SonicMoE, grouped-GEMM and dispatch-overlap files listed under
   "Running" work on the release image.

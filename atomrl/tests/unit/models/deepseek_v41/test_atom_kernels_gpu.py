@@ -58,7 +58,7 @@ def _block():
     block.hc_ffn_fn = nn.Parameter(_randn(mixes, HC * DIM, seed=4, scale=0.01))
     block.hc_ffn_scale = nn.Parameter(_randn(3, seed=5).abs() + 0.5)
     block.hc_ffn_base = nn.Parameter(_randn(mixes, seed=6, scale=0.2))
-    block.ffn_norm = RMSNorm(DIM, 1e-6).cuda()
+    block.ffn_norm = RMSNorm(DIM, 1e-6).cuda().bfloat16()  # as the model builds it
     with torch.no_grad():
         block.ffn_norm.weight.copy_(1 + _randn(DIM, seed=7, scale=0.1))
     return block
