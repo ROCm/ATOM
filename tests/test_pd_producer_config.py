@@ -16,6 +16,8 @@ from atom.kv_transfer.disaggregation.pd_producer import (
 )
 from atom.kv_transfer.disaggregation.staging_config import (
     kimi_mla_admitted,
+    kimi_mla_landing_configured,
+    mla_landing_configured,
     mla_rows_staged,
     mla_staging_reserve_bytes,
     staging_reserve_bytes,
@@ -211,11 +213,16 @@ def test_kimi_reserves_only_a_row_pool(monkeypatch):
 )
 def test_kimi_mla_rows_are_admitted_only_on_kimi_k3(monkeypatch, hf, admitted):
     monkeypatch.delenv("ATOM_PD_MLA_STAGING", raising=False)
+    monkeypatch.delenv("ATOM_PD_MLA_LANDING", raising=False)
     producer = _kimi_config(16, **hf)
     assert kimi_mla_admitted(producer) is admitted
     # One staging decision: the Kimi gate or plain MLA, never a second reserve.
     assert mla_rows_staged(producer) is admitted
     assert mla_staging_reserve_bytes(producer) == (128 << 20 if admitted else 0)
+    decode = _kimi_config(1, role="kv_consumer", dcp=8, **hf)
+    assert kimi_mla_landing_configured(decode) is admitted
+    # The plain MLA landing gate never takes a hybrid.
+    assert not mla_landing_configured(decode)
 
 
 def test_kimi_row_staging_needs_a_non_dcp_producer_and_its_switch(monkeypatch):
@@ -225,6 +232,15 @@ def test_kimi_row_staging_needs_a_non_dcp_producer_and_its_switch(monkeypatch):
     assert staging_reserve_bytes(_kimi_config(16, role="kv_consumer")) == 0
     monkeypatch.setenv("ATOM_PD_MLA_STAGING", "0")
     assert staging_reserve_bytes(_kimi_config(16)) == 0
+
+
+def test_kimi_landing_pool_needs_a_dcp_decode_and_its_switch(monkeypatch):
+    monkeypatch.delenv("ATOM_PD_MLA_LANDING", raising=False)
+    assert kimi_mla_landing_configured(_kimi_config(1, role="kv_consumer", dcp=8))
+    for other in (_kimi_config(1, role="kv_consumer"), _kimi_config(1, dcp=8)):
+        assert not kimi_mla_landing_configured(other)
+    monkeypatch.setenv("ATOM_PD_MLA_LANDING", "0")
+    assert not kimi_mla_landing_configured(_kimi_config(1, role="kv_consumer", dcp=8))
 
 
 def test_kv_staging_reserve_covers_the_connector_pool(monkeypatch):
