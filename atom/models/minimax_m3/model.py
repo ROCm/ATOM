@@ -2043,8 +2043,12 @@ class MiniMaxM3MoE(nn.Module):
         if mode == 2 and not self._sp_front_quant_ok():
             mode = 1
         if not comm.sp_moe_front_eligible(hidden_states, norm_weight):
-            normed, residual = comm.sp_fused_allreduce_rmsnorm(
-                hidden_states, residual, norm_weight, eps, True
+            from atom.model_ops.communication_op import (
+                tensor_model_parallel_sp_fused_allreduce_rmsnorm,
+            )
+
+            normed, residual = tensor_model_parallel_sp_fused_allreduce_rmsnorm(
+                hidden_states, residual, norm_weight, eps, gemma_norm=True
             )
             return self.forward(normed), residual
         ca = comm.ca_comm
