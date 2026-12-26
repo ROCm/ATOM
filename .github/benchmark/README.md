@@ -263,16 +263,20 @@ FP8 KV, FP4 index cache, DSpark K3, and TBO on prefill only. The weekly suite
 reuses the GLM AgentX AIPerf workload with **synthetic acceptance length 3.01**
 and evals disabled; its results measure performance, not accuracy.
 
-| Concurrency | P/D max-num-seqs | Decode graph sizes per DP rank | Cache-aware absolute / relative thresholds |
-| --- | --- | --- | --- |
-| 1, 2, 16 | 32 | 1..4 | 20 / 2.0 |
-| 32 | 64 | 1..8 | 20 / 2.0 |
-| 128 | 256 | 1..32 | 20 / 2.0 |
-| 192 | 384 | 1..48 | 20 / 2.0 |
-| 256 | 512 | 1..64 | 40 / 2.0 |
+| Concurrency | P/D max-num-seqs | Decode graph sizes per DP rank |
+| --- | --- | --- |
+| 1, 2, 16 | 32 | 1..4 |
+| 32 | 64 | 1..8 |
+| 128 | 256 | 1..32 |
+| 192 | 384 | 1..48 |
+| 256 | 512 | 1..64 |
 
-All seven cases use DP-aware `cache_aware` on both P and D, cache threshold 0.8,
-and eviction interval 300 seconds. TW uses P/D rank mapping `none`.
+All seven cases route DP-aware with `agentic` on P and `least_load` on D. Of the
+harness's cache-aware flags only the 300-second eviction interval reaches
+`agentic`; the cache-aware thresholds are not passed. Removing `prefill_policy`
+and `decode_policy` from the case restores `cache_aware` on both sides (cache
+threshold 0.8, absolute / relative balance thresholds 20 / 2.0, 40 / 2.0 at
+c256). TW uses P/D rank mapping `none`.
 Both KV connectors are plain Mooncake, without LMCache CPU/NVMe offload.
 The global slot floor of 32 retains four decode slots per DP rank for the
 lowest concurrency cases. GPU runs are needed to establish performance for

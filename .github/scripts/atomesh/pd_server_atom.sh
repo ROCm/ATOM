@@ -106,6 +106,8 @@ PREFILL_PORT="${PREFILL_PORT:-8010}"
 DECODE_PORT="${DECODE_PORT:-8020}"
 ROUTER_PORT="${ROUTER_PORT:-8000}"
 ROUTER_POLICY="${ROUTER_POLICY:-random}"
+ROUTER_PREFILL_POLICY="${ROUTER_PREFILL_POLICY:-}"
+ROUTER_DECODE_POLICY="${ROUTER_DECODE_POLICY:-}"
 ATOM_PD_RANK_MAPPING_POLICY="${ATOM_PD_RANK_MAPPING_POLICY:-none}"
 PROMETHEUS_PORT="${PROMETHEUS_PORT:-29100}"
 HANDSHAKE_PORT="${HANDSHAKE_PORT:-6301}"
@@ -2235,7 +2237,9 @@ start_router() {
     )
   fi
   local -a router_dp_aware_args=()
-  local -a router_prefill_policy_args=()
+  # A role policy the case names replaces only that role's harness default.
+  local prefill_policy="${ROUTER_PREFILL_POLICY:-}"
+  local decode_policy="${ROUTER_DECODE_POLICY:-}"
   if is_agentic_dpa; then
     # Respect explicit cache-aware routing for DPA workloads.
     if [[ "${router_policy}" != "cache_aware" ]]; then
@@ -2246,22 +2250,28 @@ start_router() {
     # Pin the session to one prefill. Decode keeps ROUTER_POLICY: a single
     # decode has nothing to stick, and --dp-aware is only for ranks that share
     # one endpoint.
-    router_prefill_policy_args=(--prefill-policy dp_sticky)
+    prefill_policy="${prefill_policy:-dp_sticky}"
   elif [[ "${#router_rank_mapping_args[@]}" -gt 0 ]]; then
     router_dp_aware_args=(--dp-aware)
   fi
   local -a router_policy_args=(--policy "${router_policy}")
   if [[ "${router_policy}" == "cache_aware" ]]; then
-    # Keep the InferenceX defaults, with a case-level absolute-load override.
-    router_policy_args+=(
-      --prefill-policy cache_aware --decode-policy cache_aware
-      --cache-threshold 0.8
-      --balance-abs-threshold "${ROUTER_BALANCE_ABS_THRESHOLD:-20}"
-      --balance-rel-threshold 2.0
-      --eviction-interval 300
-    )
+    prefill_policy="${prefill_policy:-cache_aware}"
+    decode_policy="${decode_policy:-cache_aware}"
+    # The eviction interval also feeds agentic; the thresholds only feed cache_aware.
+    router_policy_args+=(--eviction-interval 300)
+    if [[ "${prefill_policy}" == "cache_aware" || "${decode_policy}" == "cache_aware" ]]; then
+      # Keep the InferenceX defaults, with a case-level absolute-load override.
+      router_policy_args+=(
+        --cache-threshold 0.8
+        --balance-abs-threshold "${ROUTER_BALANCE_ABS_THRESHOLD:-20}"
+        --balance-rel-threshold 2.0
+      )
+    fi
     router_rank_mapping_args=(--atom-pd-rank-mapping-policy "${ATOM_PD_RANK_MAPPING_POLICY}")
   fi
+  [[ -n "${prefill_policy}" ]] && router_policy_args+=(--prefill-policy "${prefill_policy}")
+  [[ -n "${decode_policy}" ]] && router_policy_args+=(--decode-policy "${decode_policy}")
   local -a router_cmd=(
     "${mesh_binary}" launch
     --host 0.0.0.0
@@ -2270,7 +2280,6 @@ start_router() {
     "${prefill_args[@]}"
     "${decode_args[@]}"
     "${router_policy_args[@]}"
-    "${router_prefill_policy_args[@]}"
     "${router_rank_mapping_args[@]}"
     "${router_dp_aware_args[@]}"
     --backend atom
