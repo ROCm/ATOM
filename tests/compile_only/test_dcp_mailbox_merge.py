@@ -156,7 +156,8 @@ def test_a_failed_mapping_falls_back_once(monkeypatch):
 @pytest.mark.parametrize(
     "ranks, heads, dim, widest, sized",
     [
-        (4, 16, 256, 1024, 128),  # GLM-5.2 DCP4, 256 seqs x MTP3: 2^21 caps it
+        (4, 16, 256, 1024, 512),  # GLM-5.2 DCP4, 256 seqs x MTP3: its shape cap
+        (4, 16, 256, 448, 448),  # GLM-5.2 DCP4, C112 x MTP3: under it
         (4, 16, 256, 16, 16),
         (8, 12, 128, 80, 80),  # Kimi-K3 DCP8, 80 seqs: under the cap (170)
         (8, 12, 128, 2048, 170),
@@ -165,8 +166,8 @@ def test_a_failed_mapping_falls_back_once(monkeypatch):
 def test_the_workspace_is_sized_for_merges_the_mailbox_can_take(
     monkeypatch, ranks, heads, dim, widest, sized
 ):
-    """Merges over _MAILBOX_MAX_ELEMS take a2a, so the peer buffer stops there
-    instead of growing with max_num_seqs."""
+    """Merges over _MAILBOX_MAX_ELEMS (or the shape's measured token cap) take
+    a2a, so the peer buffer stops there instead of growing with max_num_seqs."""
     built = []
 
     class Workspace:

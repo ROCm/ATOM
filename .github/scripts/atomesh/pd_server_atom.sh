@@ -543,6 +543,13 @@ elif [[ "${SINGLE_NODE_PD}" == "1" ]]; then
   decode_ips+=("${IP_ARRAY[0]}")
   decode_ports+=("${DECODE_PORT}")
   decode_args+=(--decode "http://${IP_ARRAY[0]}:${DECODE_PORT}")
+  # ATOMESH_GRPC=1 (a case's common env): the router reaches both servers over
+  # atom.grpc.v1 on their HTTP port + 50, as recipes/DeepSeek-V4.1-Flash-PD-SA.md
+  # section 5.5. Single-node layout only.
+  if [[ -n "${ATOMESH_GRPC:-}" ]]; then
+    prefill_args=(--prefill "grpc://${IP_ARRAY[0]}:$((PREFILL_PORT + 50))")
+    decode_args=(--decode "grpc://${IP_ARRAY[0]}:$((DECODE_PORT + 50))")
+  fi
 elif [[ "${PACKED_NODES_PD}" == "1" ]]; then
   # PP size is not a top-level env var on this launcher; parse it from extra_args.
   _pp_from_args() {
@@ -2083,6 +2090,7 @@ start_prefill() {
     python3 -m atom.entrypoints.openai_server
     "${server_common[@]}"
     --server-port "${server_port}"
+    ${ATOMESH_GRPC:+--grpc-port $((server_port + 50))}
     "${prefill_parallel[@]}"
     --max-num-seqs "${MAX_NUM_SEQS}"
     --kv-transfer-config "${prefill_kv_transfer_config}"
@@ -2146,6 +2154,7 @@ start_decode() {
     python3 -m atom.entrypoints.openai_server
     "${server_common[@]}"
     --server-port "${server_port}"
+    ${ATOMESH_GRPC:+--grpc-port $((server_port + 50))}
     "${decode_parallel[@]}"
     --max-num-seqs "${decode_max_num_seqs}"
     "${decode_max_num_batched_tokens_args[@]}"
@@ -2202,6 +2211,7 @@ start_aggregated() {
     python3 -m atom.entrypoints.openai_server
     "${server_common[@]}"
     --server-port "${server_port}"
+    ${ATOMESH_GRPC:+--grpc-port $((server_port + 50))}
     "${decode_parallel[@]}"
     --max-num-seqs "${server_max_num_seqs}"
     "${server_max_num_batched_tokens_args[@]}"
@@ -2274,6 +2284,7 @@ start_router() {
     "${router_rank_mapping_args[@]}"
     "${router_dp_aware_args[@]}"
     --backend atom
+    ${ATOMESH_GRPC:+--model-path "${MODEL_PATH}" --fastokens-models '*' --prepare-workers 16}
     --log-level info
     --disable-circuit-breaker
     --prometheus-port "${PROMETHEUS_PORT}"

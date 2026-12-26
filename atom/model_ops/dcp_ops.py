@@ -999,6 +999,10 @@ _MAILBOX_LAUNCHES: dict = {}
 # combine's token tile steps from 4 to 8, and leads again from 384. 2^21 is
 # 128 tokens on GLM-5.2 and 170 on Kimi-K3.
 _MAILBOX_MAX_ELEMS = 1 << 21
+# Shapes (DCP ranks, heads a rank, head dim) measured to lead past that cap, and
+# the token count they lead up to: GLM-5.2 DCP4 through 512 tokens, a C128 x
+# MTP3 verify step. Kimi-K3 DCP8 stays under the element cap (it loses at 192).
+_MAILBOX_MAX_TOKENS_BY_SHAPE = {(4, 16, 256): 512}
 
 
 def _mailbox_key(cp_group, heads, dim):
@@ -1020,7 +1024,8 @@ def prepare_dcp_mailbox(cp_group, heads, dim, max_tokens) -> bool:
     memory sits outside torch's allocator, so it must exist before the KV
     cache is sized. Returns False on every rank, and the merge stays on
     all-to-all, when the peer memory cannot be allocated or mapped. ``max_tokens`` is
-    capped at the widest merge under ``_MAILBOX_MAX_ELEMS``: wider ones take
+    capped at the widest merge under ``_MAILBOX_MAX_ELEMS`` (or the shape's
+    ``_MAILBOX_MAX_TOKENS_BY_SHAPE`` entry): wider ones take
     all-to-all, so room for them would never be used.
     """
     key = _mailbox_key(cp_group, heads, dim)
@@ -1028,8 +1033,12 @@ def prepare_dcp_mailbox(cp_group, heads, dim, max_tokens) -> bool:
         return _MAILBOX_WORKSPACES[key] is not None
     _MAILBOX_WORKSPACES[key] = None
     # Same shapes on every rank, so every rank returns here alike.
+    shape = (cp_group.world_size, heads, dim)
     max_tokens = min(
-        max_tokens, _MAILBOX_MAX_ELEMS // (cp_group.world_size * heads * dim)
+        max_tokens,
+        _MAILBOX_MAX_TOKENS_BY_SHAPE.get(
+            shape, _MAILBOX_MAX_ELEMS // (cp_group.world_size * heads * dim)
+        ),
     )
     if max_tokens < 1:
         logger.warning(
