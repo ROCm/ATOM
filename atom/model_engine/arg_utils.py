@@ -525,7 +525,8 @@ class EngineArgs:
             "--dp-share-cache-lockstep",
             action="store_true",
             help="With --dp-load-balance share_cache, when the ranks load from "
-            "a Mooncake Store (kv_role offload or kv_both, alone or inside "
+            "a Mooncake Store or a UMBP server (umbp_pool with share_ratio 0) "
+            "(kv_role offload or kv_both, alone or inside "
             "multi) on an aggregated (non-P/D) engine, pick the rank where the "
             "request adds the least lockstep step time instead of the backlog "
             "rule: the rise of the busiest rank's reported prefill backlog by "
