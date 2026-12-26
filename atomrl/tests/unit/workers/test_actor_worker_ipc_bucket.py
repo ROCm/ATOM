@@ -71,6 +71,7 @@ def worker(monkeypatch):
     monkeypatch.setattr(torch.Tensor, "to", to)
     w = object.__new__(AtomActorWorker)
     w.rank = 0
+    w.world_size = 1
     w._peak_carry_alloc = 0.0
     w._peak_carry_reserved = 0.0
     w._engine = _StreamEngine(
@@ -87,10 +88,8 @@ def test_atom_bucket_floor_comes_from_the_engine_and_the_stream_is_sent_whole(
 ) -> None:
     """Sizing the bucket by scanning a one-shot export used to drain it, so the
     sync sent nothing ("ATOM online weight reload: weights=0")."""
-    worker.config = {
-        "policy": {"generation_backend": "atom", "model_name": "Qwen/Qwen3-8B"}
-    }
-    worker.update_weights_ipc_send()
+    worker.config = {}
+    worker.update_weights_ipc_send(is_atom=True)
     assert _Sender.captured == [
         "model.layers.0.self_attn.q_proj.weight",
         "model.norm.weight",
@@ -100,8 +99,8 @@ def test_atom_bucket_floor_comes_from_the_engine_and_the_stream_is_sent_whole(
 
 
 def test_vllm_needs_no_bucket_floor(worker) -> None:
-    worker.config = {"policy": {"generation_backend": "vllm"}}
-    worker.update_weights_ipc_send()
+    worker.config = {}
+    worker.update_weights_ipc_send(is_atom=False)
     assert _Sender.last_kwargs["min_bucket_bytes"] == 0
     assert worker._engine.asked == []
 
