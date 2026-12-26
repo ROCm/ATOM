@@ -2787,8 +2787,8 @@ class Config:
     dp_load_balance: str = "least_requests"
     # `share_cache` only: place by the lockstep step time a request adds
     # (`LockstepCostPlacement`) on an aggregated engine loading a Mooncake
-    # Store, instead of the backlog rule. Off by default; its costs were fitted
-    # on DeepSeek-V4.1-Flash DEP8.
+    # Store or a UMBP server, instead of the backlog rule. Off by default; its
+    # costs were fitted on DeepSeek-V4.1-Flash DEP8.
     dp_share_cache_lockstep: bool = False
     # MoE expert-parallel layout policy. When True, MoE EP computes ranks in the
     # flattened DP x TP device space (and shared-expert fusion is disabled,

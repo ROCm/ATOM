@@ -930,7 +930,7 @@ def test_share_cache_keeps_the_backlog_rule_on_pd_engines_only():
 
 def test_share_cache_uses_the_lockstep_rule_on_the_lockstep_tiers_only(caplog):
     """A Mooncake Store and a UMBP server take the lockstep rule. Another offload
-    tier keeps the backlog rule, and the flag says it had no effect."""
+    tier keeps the backlog rule. Where the flag has no effect, it says so."""
     store = {
         "kv_connector": "mooncake_store",
         "kv_role": "offload",
@@ -940,21 +940,24 @@ def test_share_cache_uses_the_lockstep_rule_on_the_lockstep_tiers_only(caplog):
         },
     }
 
-    def build(kv_transfer_config, lockstep=True):
+    def build(kv_transfer_config, lockstep=True, strategy="share_cache"):
+        caplog.clear()
         mgr = _bare_mgr(2)
         mgr.global_engine_count = 2
         mgr._dp_session_affinity_enabled = False
-        mgr._dp_lb_strategy = "share_cache"
+        mgr._dp_lb_strategy = strategy
         mgr._dp_lb_req_equiv = 384
         config = SimpleNamespace(
             offload_min_load_tokens=512,
-            dp_load_balance="share_cache",
+            dp_load_balance=strategy,
             dp_share_cache_lockstep=lockstep,
             enable_prefix_caching=True,
             kv_transfer_config=kv_transfer_config,
             parallel_config=SimpleNamespace(is_multinode_dp=False),
         )
-        return mgr._build_prefix_router(config).placement
+        mgr._prefix_router = mgr._build_prefix_router(config)
+        mgr._warn_unused_lockstep(config)
+        return getattr(mgr._prefix_router, "placement", None)
 
     umbp = {
         "kv_connector": "umbp_pool",
@@ -963,11 +966,14 @@ def test_share_cache_uses_the_lockstep_rule_on_the_lockstep_tiers_only(caplog):
     }
     assert isinstance(build(umbp), LockstepCostPlacement)
     assert "has no effect" not in caplog.text
+    assert build(umbp, strategy="least_requests") is None
+    assert "has no effect" in caplog.text
     for role in ("offload", "kv_both"):
         assert isinstance(build(dict(store, kv_role=role)), LockstepCostPlacement)
         # Off by default: the Store keeps the backlog rule.
         placement = build(dict(store, kv_role=role), lockstep=False)
         assert isinstance(placement, SharedWorkPlacement)
+        assert "has no effect" not in caplog.text
         assert placement.req_equiv == 384
         assert isinstance(
             build({"kv_connector": "multi", "connectors": [dict(store, kv_role=role)]}),

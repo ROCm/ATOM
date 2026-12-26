@@ -15,8 +15,8 @@ from atom.model_engine.dp_routing.prefix_spread import PrefixSpreadRouter
 # moves the same KV pages. Matched against
 # `OffloadTierProfile.loading_tiers`. The rule is opt-in
 # (`--dp-share-cache-lockstep`); other tiers (`lmcache_mp`, a pool the ranks
-# share such as `umbp_pool`, ...) have their own load bandwidth and HBM-hit
-# behaviour and always keep `SharedWorkPlacement`.
+# share such as `umbp_pool` with `share_ratio` above 0, ...) have their own load
+# bandwidth and HBM-hit behaviour and always keep `SharedWorkPlacement`.
 LOCKSTEP_TIERS = frozenset({"mooncake_store", "umbp_offload"})
 
 
