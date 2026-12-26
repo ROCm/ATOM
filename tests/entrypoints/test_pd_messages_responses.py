@@ -49,6 +49,10 @@ class _FinishedCollector:
 
 @pytest.fixture
 def server(monkeypatch):
+    return stub_engine(monkeypatch)
+
+
+def stub_engine(monkeypatch):
     """Stub the engine and record what each endpoint hands to it."""
     calls = SimpleNamespace(generate=[], setup=[], template="<rendered prompt>")
 

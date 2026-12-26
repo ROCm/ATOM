@@ -797,6 +797,20 @@ def framed_answer_format(parser_cls, schema, tools, tool_choice, channel):
 # Tool-call grammars that failed to compile, so a repeated tool list does not
 # rerun the all-rank preparation RPC to fail again.
 _uncompilable_tool_grammars: OrderedDict = OrderedDict()
+# Why tool calls were left free without trying the grammar, each logged once:
+# a deployment that cannot run it says so at its first tool request.
+_unconstrained_reasons: set = set()
+
+
+def _left_unconstrained(reason):
+    if reason in _unconstrained_reasons or len(_unconstrained_reasons) >= 64:
+        return
+    _unconstrained_reasons.add(reason)
+    logger.warning(
+        "ATOM_TOOL_CALL_GRAMMAR: tool calls left unconstrained: %s "
+        "(logged once per reason)",
+        reason,
+    )
 
 
 async def configure_tool_call_grammar(
@@ -823,11 +837,14 @@ async def configure_tool_call_grammar(
     output stays unconstrained. A grammar error during decoding fails the
     request like any structured-output error.
     """
-    if not tools or parser_cls is None or not structured_output.available():
+    if not tools or parser_cls is None:
         return False
     from atom.utils import envs
 
     if not envs.ATOM_TOOL_CALL_GRAMMAR:
+        return False
+    if not structured_output.available():
+        _left_unconstrained(structured_output.UNAVAILABLE)
         return False
     required_channel = sampling_params.required_channel
     reasoning_end = sampling_params.structured_reasoning_end
@@ -869,6 +886,8 @@ async def configure_tool_call_grammar(
                 _uncompilable_tool_grammars[fmt] = None
                 if len(_uncompilable_tool_grammars) > 128:
                     _uncompilable_tool_grammars.popitem(last=False)
+        else:  # refused before preparation: the deployment or the request
+            _left_unconstrained(str(exc))
         sampling_params.json_schema = None
         sampling_params.structured_tool_format = None
         sampling_params.structured_reasoning_end = reasoning_end

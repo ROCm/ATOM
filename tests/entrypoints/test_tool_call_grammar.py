@@ -755,6 +755,7 @@ def test_tiktoken_fingerprint_tracks_the_mapping_and_stops():
 def grammar_on(monkeypatch):
     monkeypatch.setenv("ATOM_TOOL_CALL_GRAMMAR", "1")
     validation._uncompilable_tool_grammars.clear()
+    validation._unconstrained_reasons.clear()
 
 
 def _params():
@@ -838,6 +839,32 @@ def test_requests_that_cannot_run_a_grammar_stay_unconstrained(
     assert not _configure(params, _recorder(calls), **kwargs)
     assert params.json_schema is None and params.required_channel == "held"
     assert not calls
+
+
+@pytest.mark.parametrize("case", ["p_d", "missing"])
+def test_a_deployment_that_cannot_hold_tool_calls_says_so_once(
+    case, grammar_on, monkeypatch, caplog
+):
+    kwargs = {}
+    if case == "p_d":
+        kwargs["config"] = NS(kv_transfer_config={"kv_connector": "moriio"})
+        reason = "without P/D"
+    else:
+        monkeypatch.setattr(validation.structured_output, "available", lambda: False)
+        reason = "structured output needs llguidance"
+    with caplog.at_level("WARNING", logger="atom"):
+        for _ in range(3):
+            assert not _configure(_params(), _recorder([]), **kwargs)
+    said = [r.getMessage() for r in caplog.records if reason in r.getMessage()]
+    assert len(said) == 1 and "ATOM_TOOL_CALL_GRAMMAR" in said[0]
+
+
+def test_nothing_is_logged_with_the_grammar_off(monkeypatch, caplog):
+    validation._unconstrained_reasons.clear()
+    monkeypatch.setattr(validation.structured_output, "available", lambda: False)
+    with caplog.at_level("WARNING", logger="atom"):
+        assert not _configure(_params(), _recorder([]))
+    assert not caplog.records
 
 
 @pytest.mark.parametrize("error", [ValueError, TimeoutError])
