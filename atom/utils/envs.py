@@ -1206,6 +1206,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SGLANG_REPLAYSSM_FUSED_FRONT": lambda: _flag_env(
         "ATOM_SGLANG_REPLAYSSM_FUSED_FRONT", "0"
     ),
+    # Spec decode: write the linear-attention spec masks, query start loc and
+    # accepted-count padding, and advance the ReplaySSM record cursor, in one
+    # launch instead of six (five without ReplaySSM). Same values. Read at
+    # builder construction.
+    "ATOM_GDN_FUSED_SPEC_TAIL": lambda: _flag_env("ATOM_GDN_FUSED_SPEC_TAIL"),
     # "fp32" | "fp16" | "bf16".  Storage dtype of the KDA temporal state pool,
     # whose per-token traffic dominates KDA decode; the recurrence itself
     # always accumulates in fp32.  fp16 over bf16 when narrowing: the state is

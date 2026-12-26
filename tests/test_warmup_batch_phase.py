@@ -506,7 +506,7 @@ def test_gdn_decode_before_state_allocation(
     builder = object.__new__(builder_type)
     builder.block_size = 16
     builder._dense_decode_metadata_read = builder._has_sparse_attention = False
-    builder.use_spec_decode = builder._has_state_fork = False
+    builder.use_spec_decode = builder._has_state_fork = builder._fused_spec_tail = False
     builder.replayssm = replayssm
     builder.model_runner = SimpleNamespace(
         config=SimpleNamespace(max_model_len=16), forward_vars={}
