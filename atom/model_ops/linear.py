@@ -400,6 +400,16 @@ else:
     gemm_a8w8_blockscale_triton = None
     gemm_a8w8_triton = None
 
+try:
+    # The per-token quant and a one-token GEMV in one launch (gfx942).
+    from aiter import (
+        gemm_a8w8_bpreshuffle_fused_quant,
+        gemm_a8w8_bpreshuffle_fused_quant_supported,
+    )
+except ImportError:
+    gemm_a8w8_bpreshuffle_fused_quant = None
+    gemm_a8w8_bpreshuffle_fused_quant_supported = None
+
 
 def use_mxfp4_preshuffle_triton_gemm(
     params_dtype: torch.dtype,
@@ -1773,6 +1783,25 @@ class LinearBase(nn.Module):
             envs.ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE
         )
 
+    def _takes_fused_quant_gemv(
+        self, x: torch.Tensor, x_scale: torch.Tensor | None, otype
+    ) -> bool:
+        """One unquantized token on a preshuffled per-channel FP8 weight: AITER
+        quantizes it and runs the GEMV in one launch, with the same x_q and
+        x_scale as `quant_func`."""
+        return (
+            x_scale is None
+            and x.dim() == 2
+            and x.shape[0] == 1
+            and otype == dtypes.bf16
+            and gemm_a8w8_bpreshuffle_fused_quant is not None
+            and self.quant_type.value == QuantType.per_Token.value
+            and self.bias is None
+            and getattr(self, "input_scale", None) is None
+            and getattr(self.weight, "is_shuffled", False)
+            and gemm_a8w8_bpreshuffle_fused_quant_supported(x, self.weight)
+        )
+
     @mark_trace
     def forward(
         self,
@@ -1823,6 +1852,8 @@ class LinearBase(nn.Module):
                 y = tgemm.mm(x, self.weight, self.bias, otype=otype)
             else:
                 y = tgemm.mm(x, self.weight, self.bias, otype=otype, out=out)
+        elif self._takes_fused_quant_gemv(x, x_scale, otype):
+            y = gemm_a8w8_bpreshuffle_fused_quant(x, self.weight, self.weight_scale)
         else:
             if x_scale is None:
                 quant_func = self.quant_func
