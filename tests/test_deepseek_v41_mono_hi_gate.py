@@ -26,7 +26,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 from aiter_stub import atom_without_aiter
 
-from atom.config import LoRAConfig
+from atom.model_ops.lora import LoRAConfig
 from atom.models.deepseek_v41.mono import hi_gate
 from atom.mono.runtime.consensus import MonoUnsupported
 from atom.utils import envs

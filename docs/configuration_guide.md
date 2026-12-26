@@ -399,7 +399,7 @@ Defined in `atom/sampling_params.py`. Passed per-request to control generation.
 
 ## LoRA adapters (`LoRAConfig`)
 
-DeepSeek-V4.1 only. `Config.lora_config` (a `LoRAConfig` or a dict of its fields; there is no CLI flag) gives an engine one set of adapters beside its base weights. They start at zero and are written by a weight sync, which then takes adapters alone: the base stays as loaded.
+DeepSeek-V4.1 only. `Config.lora_config` (an `atom.model_ops.lora.LoRAConfig` or a dict of its fields; there is no CLI flag) gives an engine one set of adapters beside its base weights. They start at zero and are written by a weight sync, which then takes adapters alone: the base stays as loaded.
 
 | Field | Default | Meaning |
 |---|---|---|
@@ -425,7 +425,7 @@ On gfx950, attention and shared-expert adapters run on AITER's low-rank GEMM (`f
 - no EPLB, and no data-parallel attention, DWDP or merged prefill-context group;
 - a rank's share of the experts' intermediate width, padded, is a multiple of 256 columns. V4.1-Flash's 2304 is, so use one rank or `--enable-expert-parallel`; split over 2, 4 or 8 TP ranks without expert parallelism it is not.
 
-It also needs an AITER whose `fused_moe` takes `pre_act_hook` and that has `moe_lora_expand` and `moe_lora_shrink`; without the last two the engine refuses `ffn.experts` at startup.
+It also needs an AITER whose `fused_moe` takes `pre_act_hook` and that has `moe_lora_expand` and `moe_lora_shrink`; without them the engine stops at startup with an `ImportError`.
 
 A layer that carries `ffn.experts` adapters runs them from startup, zeros included, so its base output comes from split-K kernels and may differ from an engine without adapters in the last bits.
 

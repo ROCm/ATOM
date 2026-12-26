@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """A fused MoE whose routed experts carry LoRA adapters (DeepSeek-V4.1's
 `attach_routed_expert_lora`), run around them.
@@ -28,32 +29,22 @@ import torch
 
 from atom.utils.forward_context import pass_scheduled_tokens_gpu
 
-# The ranks AITER's `moe_lora_expand` and `moe_lora_shrink` take
-RANKS = (16, 32, 64, 128)
-
 
 def unsupported_reason(rank: int) -> str | None:
-    """Why this process cannot run routed-expert adapters of ``rank``, or None."""
-    from aiter.jit.utils.chip_info import get_gfx_runtime
+    """Why AITER cannot run routed-expert adapters of ``rank`` here, or None."""
+    from aiter.ops.triton.moe.moe_lora import moe_lora_supported
 
-    try:
-        import aiter.ops.triton.moe.moe_lora  # noqa: F401
-    except ImportError as e:
-        return f"this AITER has no routed-expert adapters ({e})"
-    if get_gfx_runtime() != "gfx950":
-        return f"it runs on gfx950 only, not on {get_gfx_runtime()}"
-    if rank not in RANKS:
-        return f"its kernels take ranks {RANKS}, not {rank}"
-    return None
+    ok, why = moe_lora_supported(rank)
+    return None if ok else why
 
 
 def unsupported_experts(experts, config) -> str | None:
     """Why ``experts`` (a built `FusedMoE`) cannot run adapted under ``config``,
     or None. Only the path `fused_moe_with_adapters` replaces applies them, on
     rows no other rank sent, and an adapter slot is an expert's place at load.
-    Split-K's activation kernel writes stage 2's FP8 rows from interleaved
-    gate/up only, and its scales by a row stride that holds at multiples of 256
-    columns only."""
+    AITER says which widths its pre-activation hook takes."""
+    from aiter.fused_moe import pre_act_hook_supported
+
     method, parallel = experts.quant_method, experts.moe_parallel_config
     if not (
         getattr(method, "is_guinterleave", False)
@@ -82,10 +73,11 @@ def unsupported_experts(experts, config) -> str | None:
     if experts._comm_fused_moe is not None:
         return "the comm-fused MoE runs its experts"
     width = experts.w13_weight.shape[1] // 2
-    if width % 256:
+    ok, why = pre_act_hook_supported(width)
+    if not ok:
         return (
-            f"a rank's {width} intermediate columns are not a multiple of 256; "
-            f"with --enable-expert-parallel a rank holds its experts whole"
+            f"AITER's pre-activation hook does not take them: {why}; with "
+            f"--enable-expert-parallel a rank holds its experts whole"
         )
     return None
 

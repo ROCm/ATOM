@@ -18,13 +18,17 @@ import torch
 from aiter.dist.utils import get_distributed_init_method, update_environment_variables
 from torch import nn
 
-from atom.config import Config, local_device_index, set_current_atom_config
+from atom.config import (
+    Config,
+    local_device_index,
+    model_options,
+    set_current_atom_config,
+)
 from atom.distributed.pp_comm import init_pp_aware_dist_env
 from atom.distributed.simulated_tp import apply_simulated_tp, reject_simulated_tp
 from atom.distributed.ulysses_sp import check_aiter_sp_api, sp_is_enabled
 from atom.model_engine.tp_multinode import managed_store_client
 from atom.model_loader.loader import load_model
-from atom.model_ops.lora import carries_adapters
 from atom.models.registry import support_model_arch_dict
 from atom.spec_decode.factory import build_drafter
 from atom.utils import resolve_obj_by_qualname
@@ -156,8 +160,10 @@ def build_model(config: Config, model_class: type, device: torch.device) -> nn.M
         model = model_class(config)
     finally:
         torch.set_default_device(None)
-    if config.lora_config is not None and not carries_adapters(model):
-        raise ValueError(f"lora_config: {model_class.__name__} takes no LoRA adapters")
+    for option in model_options(config):
+        refusal = option.refusal(model)
+        if refusal is not None:
+            raise ValueError(refusal)
     return model
 
 

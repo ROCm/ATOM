@@ -8,7 +8,6 @@ import torch
 import torch.distributed as dist
 
 from atom.distributed.group_agreement import group_max_each
-from atom.model_ops.lora import carries_adapters
 from atom.process_env import expandable_segments
 from atom.rollout.weight_sync_record import is_calibrated
 from atom.utils.forward_context import reset_forward_context, set_kv_cache_data
@@ -64,12 +63,13 @@ def kv_release_refusal(runner) -> str | None:
 def weight_release_refusal(runner) -> str | None:
     """Why *runner* must refuse a weight release before it touches storage. A
     sleep that keeps the weights resident releases none."""
-    if sleep_keeps_memory_resident(runner) or not carries_adapters(runner.model):
+    partial = getattr(runner.model, "partial_sync", None)
+    if partial is None or sleep_keeps_memory_resident(runner):
         return None
     return (
-        "a weight sync of a model with LoRA adapters writes the adapters alone, so "
-        "its base has to stay as loaded. Keep the weights resident "
-        "(Config.sleep_keeps_memory_resident, with CUDA graphs)"
+        f"a weight sync writes this model's {partial.writes} alone, so the rest of "
+        f"it has to stay as loaded. Keep the weights resident "
+        f"(Config.sleep_keeps_memory_resident, with CUDA graphs)"
     )
 
 

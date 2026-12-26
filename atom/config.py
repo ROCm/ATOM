@@ -2119,44 +2119,23 @@ class DCPConfig:
         return cls(**cfg)
 
 
-@dataclass
-class LoRAConfig:
-    """Static LoRA adapters a model allocates beside its base weights.
+class ModelOption:
+    """A `Config` value only some models take. The engine names none of them:
+    it asks each what a compiled graph traces of it, and why the model it built
+    does not carry it."""
 
-    Each target projection gets a BF16 adapter, ``A`` [rank, in] and ``B``
-    [out, rank], that adds ``(alpha / rank) * (x Aᵀ) Bᵀ`` to its output. Both
-    start at zero, which adds nothing until a weight sync writes them, and a
-    sync then takes the adapters alone: the base stays as loaded. ``targets``
-    are the projections' checkpoint names relative to a layer (``attn.wq_b``);
-    None takes the model's defaults, which for DeepSeek-V4.1 leave out the
-    routed experts (``ffn.experts``). ``layers`` are the decoder layers that carry them, by index; None
-    is every layer, and a layer left out computes exactly as without
-    adapters. Only models that declare adapters take this (DeepSeek-V4.1)."""
+    def compile_factor(self):
+        """What of this option the compile hash takes."""
+        raise NotImplementedError
 
-    rank: int
-    alpha: float
-    targets: tuple[str, ...] | None = None
-    layers: tuple[int, ...] | None = None
+    def refusal(self, model: torch.nn.Module) -> str | None:
+        """Why ``model``, built under this option, does not take it, or None."""
+        raise NotImplementedError
 
-    def __post_init__(self):
-        self.rank = int(self.rank)
-        self.alpha = float(self.alpha)
-        if self.rank <= 0:
-            raise ValueError(f"lora_config.rank must be positive, got {self.rank}")
-        if self.targets is not None:
-            self.targets = tuple(self.targets)
-            if not self.targets:
-                raise ValueError("lora_config.targets must name at least one")
-        if self.layers is not None:
-            self.layers = tuple(sorted({int(i) for i in self.layers}))
-            if not self.layers or self.layers[0] < 0:
-                raise ValueError(
-                    f"lora_config.layers must name layers by index, got {self.layers}"
-                )
 
-    @property
-    def scale(self) -> float:
-        return self.alpha / self.rank
+def model_options(config) -> list[ModelOption]:
+    """The `ModelOption`s set on ``config``."""
+    return [value for value in vars(config).values() if isinstance(value, ModelOption)]
 
 
 def qrep_unsupported_reason(dcp_size: int, mxfp4_bmm: bool) -> str | None:
@@ -2731,9 +2710,9 @@ class Config:
     # will not get it back. That is why it is opt-in. No effect under
     # `enforce_eager`, where there are no graphs to keep valid.
     sleep_keeps_memory_resident: bool = False
-    # LoRA adapters on the base weights (`LoRAConfig`, or its fields as a
-    # dict); None serves the checkpoint alone.
-    lora_config: LoRAConfig | dict | None = None
+    # LoRA adapters on the base weights (`atom.model_ops.lora.LoRAConfig`, or
+    # its fields as a dict); None serves the checkpoint alone.
+    lora_config: ModelOption | dict | None = None
     hf_config: PretrainedConfig = field(init=False)
     generation_config: GenerationConfig = field(init=False)
     parallel_config: ParallelConfig = field(default_factory=ParallelConfig)
@@ -3461,10 +3440,10 @@ class Config:
             self.dcp_config = DCPConfig(**self.dcp_config.__dict__)
         else:
             raise TypeError("dcp_config must be DCPConfig or dict")
-        if isinstance(self.lora_config, dict):
-            self.lora_config = LoRAConfig(**self.lora_config)
-        elif not isinstance(self.lora_config, (LoRAConfig, type(None))):
-            raise TypeError("lora_config must be LoRAConfig, dict or None")
+        if self.lora_config is not None:
+            from atom.model_ops.lora import LoRAConfig  # it imports this module
+
+            self.lora_config = LoRAConfig.of(self.lora_config)
         # assert os.path.isdir(self.model)
 
         # The forced-acceptance schedule spends its whole budget on the first
@@ -4648,12 +4627,7 @@ class Config:
         # writes in both V4 and V4.1. Hash the same snapshot their caches use.
         if self.index_cache_layout is not None:
             factors.append(("index_cache_layout", self.index_cache_layout))
-        # A LoRA adapter on a linear a compiled region runs is traced with it:
-        # the rank sizes the factors the graph takes, and alpha / rank is a
-        # constant in it, so another adapter must not load this artifact.
-        lora = self.lora_config
-        if lora is not None:
-            factors.append(("lora", lora.rank, lora.alpha, lora.targets, lora.layers))
+        factors.extend(option.compile_factor() for option in model_options(self))
         # Vocab-embedding replication (ATOM_REPLICATE_VOCAB_EMBED) changes both the
         # embed weight shape ([vocab] vs [vocab/tp]) and the embed op (local
         # F.embedding vs masked-embedding + all-reduce), so it alters the compiled

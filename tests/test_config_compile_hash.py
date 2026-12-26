@@ -7,7 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from atom.config import Config, LoRAConfig
+from atom.config import Config
+from atom.model_ops.lora import LoRAConfig
 
 
 def _hash(**overrides):
@@ -32,7 +33,6 @@ def _hash(**overrides):
         "kv_cache_dtype": "fp8",
         "gpu_memory_utilization": 0.9,
         "speculative_config": None,
-        "lora_config": None,
     }
     fields.update(overrides)
     return Config.compute_hash(SimpleNamespace(**fields))

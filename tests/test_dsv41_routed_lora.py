@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """DeepSeek-V4.1's routed-expert adapters (`attach_routed_expert_lora`): where
 each expert's factors land on a rank, as its weights are held, and a weight
@@ -14,10 +15,15 @@ import torch
 from test_dsv41_lora import RANK, SCALE, _ints, _Runner, _sync, _v41_model
 from torch import nn
 
-from atom.config import LoRAConfig
 from atom.model_engine.collective_rpc import WeightReloadRefused
 from atom.model_ops import routed_expert_lora as rel
-from atom.model_ops.lora import ExpertLoRAFactor, carries_adapters, interleave_rows
+from atom.model_ops.lora import (
+    AdapterSync,
+    ExpertLoRAFactor,
+    LoRAConfig,
+    carries_adapters,
+    interleave_rows,
+)
 from atom.models.deepseek_v41 import lora as v41_lora
 
 EXPERTS, INTER, HIDDEN = 8, 64, 64
@@ -47,6 +53,7 @@ def _routed(model, *, ep_rank=0, ep_size=1, tp_rank=0, tp_size=1):
             owned[ep_rank * local : (ep_rank + 1) * local] = torch.arange(local)
             experts.expert_map = owned
         v41_lora.attach_routed_expert_lora(experts, RANK, SCALE)
+    model.partial_sync = AdapterSync()
     return model
 
 
@@ -171,21 +178,23 @@ def test_routed_experts_are_adapted_only_on_request_and_where_they_can_run(
         v41_lora.attach_adapters(_v41_model(), LoRAConfig(RANK, 1.0, targets=targets))
 
 
-def test_a_process_that_cannot_run_them_says_why(monkeypatch):
-    chip_info = ModuleType("aiter.jit.utils.chip_info")
-    chip_info.get_gfx_runtime = lambda: "gfx950"
-    monkeypatch.setitem(sys.modules, chip_info.__name__, chip_info)
+def test_aiter_says_why_it_cannot_run_them(monkeypatch):
+    ops = ModuleType("aiter.ops.triton.moe.moe_lora")
+    ops.moe_lora_supported = lambda rank: (rank == 16, "" if rank == 16 else "no")
     for name in ("", ".ops", ".ops.triton", ".ops.triton.moe"):
         monkeypatch.setitem(sys.modules, f"aiter{name}", ModuleType(f"aiter{name}"))
-    ops = "aiter.ops.triton.moe.moe_lora"
-    monkeypatch.setitem(sys.modules, ops, ModuleType(ops))
+    monkeypatch.setitem(sys.modules, ops.__name__, ops)
     assert rel.unsupported_reason(16) is None
-    assert "not 24" in rel.unsupported_reason(24)
-    assert "not 8" in rel.unsupported_reason(8)
-    chip_info.get_gfx_runtime = lambda: "gfx942"
-    assert "gfx950 only" in rel.unsupported_reason(16)
-    monkeypatch.setitem(sys.modules, ops, None)  # an AITER without them
-    assert "this AITER has no" in rel.unsupported_reason(16)
+    assert rel.unsupported_reason(24) == "no"
+
+
+@pytest.fixture
+def aiter_hook(monkeypatch):
+    """What AITER says of the widths its pre-activation hook takes."""
+    fused_moe = ModuleType("aiter.fused_moe")
+    fused_moe.pre_act_hook_supported = lambda width: (width == 2304, f"no {width}")
+    monkeypatch.setitem(sys.modules, "aiter", ModuleType("aiter"))
+    monkeypatch.setitem(sys.modules, "aiter.fused_moe", fused_moe)
 
 
 def _servable(width=2304):
@@ -227,10 +236,12 @@ def _servable(width=2304):
         ("experts._comm_fused_moe", object(), "comm-fused"),
         ("experts.quant_method.is_guinterleave", False, "MXFP8 activations"),
         ("experts.quant_method.fp8_activations", False, "MXFP8 activations"),
-        ("experts.w13_weight", torch.empty(1, 2 * 640, 1), "multiple of 256"),
+        ("experts.w13_weight", torch.empty(1, 2 * 640, 1), "no 640"),
     ],
 )
-def test_a_deployment_that_would_skip_or_misplace_them_is_refused(where, value, reason):
+def test_a_deployment_that_would_skip_or_misplace_them_is_refused(
+    aiter_hook, where, value, reason
+):
     experts, config = _servable()
     assert rel.unsupported_experts(experts, config) is None
     owner = {"experts": experts, "config": config}
@@ -242,7 +253,7 @@ def test_a_deployment_that_would_skip_or_misplace_them_is_refused(where, value, 
     assert reason in rel.unsupported_experts(experts, config)
 
 
-def test_experts_of_another_quant_method_are_refused():
+def test_experts_of_another_quant_method_are_refused(aiter_hook):
     experts, config = _servable()
     experts.quant_method = SimpleNamespace()
     assert "MXFP8 activations" in rel.unsupported_experts(experts, config)

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """V4.1's routed-expert adapters on AITER's kernels (GPU): a whole adapted MoE
 against the same arithmetic in torch over the dequantized weights."""
 

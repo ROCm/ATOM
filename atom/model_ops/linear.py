@@ -1794,7 +1794,8 @@ class LinearBase(nn.Module):
             "Linear out= requested but this quant path does not support it "
             f"(quant_type={self.quant_type})."
         )
-        handed = (x, x_scale)
+        hook = self.output_hook
+        handed = None if hook is None else (x, x_scale)
         # The per-token quant and the a8w8 GEMMs take rows: flatten the leading
         # dims here and restore them on the way out.
         lead = None
@@ -1960,8 +1961,8 @@ class LinearBase(nn.Module):
         if self.is_output_padded:
             # Drop the padded output rows
             y = y[..., : self._output_size_before_padding]
-        if self.output_hook is not None:
-            y = self.output_hook(self, y, *handed)
+        if hook is not None:
+            y = hook(self, y, *handed)
         if self.tp_dim == 1 and self.tp_size > 1 and self.reduce_results:
             y = tensor_model_parallel_all_reduce(y)
         if lead is not None:

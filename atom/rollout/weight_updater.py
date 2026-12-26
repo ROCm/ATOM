@@ -3,7 +3,6 @@
 
 import contextlib
 import logging
-import re
 from collections.abc import Callable, Iterable
 from functools import wraps
 
@@ -16,7 +15,6 @@ from atom.model_loader.weight_names import (
     shared_expert_slot_name,
 )
 from atom.model_ops.fused_moe.expert_layout import zero_unpacked_expert_padding
-from atom.model_ops.lora import ExpertLoRAFactor, LoRAFactor
 from atom.rollout.checkpoint_sync import CheckpointFormatSync
 from atom.rollout.reload_policy import (
     FP8_REQUANTISERS,
@@ -29,9 +27,6 @@ from atom.rollout.weight_bucket import bucket_entries, decode_bucket
 from atom.rollout.weight_sync_record import WeightSyncRecord
 
 logger = logging.getLogger("atom")
-
-# A dotted component that is a number, as a trainer numbers each expert.
-_NUMBERED = re.compile(r"\.(\d+)(?=\.)")
 
 # The fused buffers a routed-expert weight can land in, and the shard ids that
 # together make up one expert's slice of each. Re-establishing the layout works
@@ -297,45 +292,17 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
             shards = self._cached_packed_shards[atom_name] = tuple(found)
         return shards
 
-    def _resolve_adapter(
-        self, name: str, param_to_module: dict
-    ) -> tuple[LoRAFactor, object] | None:
-        """(factor, shard id) of the adapter factor *name* is written to:
-        directly, as one expert's of a stacked one, or as one shard of a factor
-        a packed projection's checkpoint parts share. None if it is none."""
-        target, shard_id = name, None
-        if name not in param_to_module:
-            resolved = self._resolve_expert_adapter(
-                name, param_to_module
-            ) or self._resolve_packed_name(name, param_to_module)
-            if resolved is None:
-                return None
-            target, shard_id = resolved[:2]
-        factor = param_to_module[target][0]
-        return (factor, shard_id) if isinstance(factor, LoRAFactor) else None
-
-    @staticmethod
-    def _resolve_expert_adapter(
-        name: str, param_to_module: dict
-    ) -> tuple[str, int] | None:
-        """(parameter name, expert id) of one expert's adapter factor, which a
-        trainer names ``<experts>.<e>.<factor>.weight`` and ATOM stacks as
-        ``<experts>.<factor>.weight`` (`ExpertLoRAFactor`); None otherwise."""
-        for index in _NUMBERED.finditer(name):
-            stacked = name[: index.start()] + name[index.end() :]
-            entry = param_to_module.get(stacked)
-            if entry is not None and isinstance(entry[0], ExpertLoRAFactor):
-                return stacked, int(index.group(1))
-        return None
-
-    def _apply_expert_adapter(self, name: str, tensor, param_to_module: dict) -> str:
-        resolved = self._resolve_expert_adapter(name, param_to_module)
-        if resolved is None:
+    def _apply_part(self, name: str, tensor, param_to_module: dict) -> str:
+        """A tensor that is one part of a parameter only the model's
+        ``partial_sync`` can name."""
+        partial = self._partial_sync()
+        part = None if partial is None else partial.part_of(name, param_to_module)
+        if part is None:
             return "skipped"
-        stacked, expert = resolved
-        module, param_name, param = param_to_module[stacked]
-        self._synced_by_module(module, param_name, tensor, expert)
-        self._sync.credit_part(param, expert, module.held)
+        whole, index, held = part
+        module, param_name, param = param_to_module[whole]
+        self._synced_by_module(module, param_name, tensor, index)
+        self._sync.credit_part(param, index, held)
         return "updated"
 
     def _names_a_shard_of_itself(self, name: str, param_to_module: dict) -> bool:
@@ -467,10 +434,10 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
     ) -> str:
         """A name that is not a parameter of the model as ATOM built it.
 
-        Either one expert of a fused MoE, one expert's adapter factor, or one
-        shard of a packed module.
+        Either one expert of a fused MoE, one part the model's ``partial_sync``
+        names, or one shard of a packed module.
         """
-        result = self._apply_expert_adapter(name, tensor, param_to_module)
+        result = self._apply_part(name, tensor, param_to_module)
         if result != "skipped":
             return result
         name = self._fused_shared_expert_name(name, param_to_module) or name
@@ -1261,7 +1228,7 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         param_to_module = self._get_param_to_module_mapping()
         named_tensors = list(named_tensors)
         with _refused_if_it_raises(self.label):
-            adapters_only = self._syncs_adapters_only()
+            partial = self._partial_sync()
             for name, tensor in named_tensors:
                 if name not in param_to_module and name.endswith("weight_scale_inv"):
                     raise ValueError(
@@ -1269,19 +1236,12 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
                         f"this model has no parameter for; send the weights "
                         f"unquantised, and ATOM requantises them"
                     )
-                if (
-                    adapters_only
-                    and self._resolve_adapter(name, param_to_module) is None
-                ):
-                    raise ValueError(
-                        f"{name} is no LoRA adapter of this model, which takes "
-                        f"its adapters alone in a sync: the base stays as loaded"
+                if partial is not None:
+                    why = partial.refusal(
+                        name, tensor.shape, param_to_module, self._resolve_packed_name
                     )
-                if adapters_only:
-                    factor, shard_id = self._resolve_adapter(name, param_to_module)
-                    why = factor.refusal(shard_id, tensor.shape)
                     if why is not None:
-                        raise ValueError(f"{name}: {why}")
+                        raise ValueError(why)
                 sync.take(name)
 
         updated = 0
@@ -1485,16 +1445,12 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         """The parameters the checkpoint wrote at load, the ones a trainer's
         checkpoint holds: one ATOM builds or derives itself is no trainer's to
         send. Every parameter if no checkpoint was read, as under a dummy load
-        or weights imported from another engine. A model that carries adapters
-        is synced through them alone, so its adapters."""
+        or weights imported from another engine. Of a model a sync writes in
+        part, that part."""
         model = self._sync_target_model()
-        if self._syncs_adapters_only():
-            return {
-                f"{prefix}.{name}": param
-                for prefix, module in model.named_modules()
-                if isinstance(module, LoRAFactor)
-                for name, param in module.named_parameters(recurse=False)
-            }
+        partial = self._partial_sync()
+        if partial is not None:
+            return partial.parameters(model)
         loaded = self._checkpoint_param_names
         if loaded is None:
             return dict(model.named_parameters())

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """LoRA adapters on ATOM's real linear modules and quantized inputs (GPU).
 
 The CPU tests (`tests/test_dsv41_lora.py`) check the arithmetic and the
@@ -78,6 +79,7 @@ def _factors(a, b):
     return SimpleNamespace(**factors, lora_scale=SCALE)
 
 
+@pytest.mark.arch("gfx950")
 @pytest.mark.parametrize("rows", [1, 7, 64, 300])
 @pytest.mark.parametrize("k", [320, 1280, 4096, 8192])
 @pytest.mark.parametrize("rank", [16, 32, 64, 128])
@@ -96,6 +98,7 @@ def test_the_kernels_add_what_torch_adds(rows, k, rank, mxfp8):
     _close(out, expected)
 
 
+@pytest.mark.arch("gfx950")
 @pytest.mark.parametrize("groups", [2, 8])
 def test_the_kernels_give_each_group_its_rows_of_b(groups):
     x, scale = quantize_fp8(_randn(ROWS, groups, 4096, seed=25).bfloat16())
@@ -111,6 +114,7 @@ def test_the_kernels_give_each_group_its_rows_of_b(groups):
     _close(out, expected)
 
 
+@pytest.mark.arch("gfx950")
 def test_a_zero_b_leaves_the_output_bit_for_bit_on_the_kernels():
     x, scale = quantize_fp8(_randn(ROWS, HIDDEN, seed=29).bfloat16())
     a = (_randn(RANK, HIDDEN, seed=30) / 70).bfloat16()
@@ -121,41 +125,38 @@ def test_a_zero_b_leaves_the_output_bit_for_bit_on_the_kernels():
     assert torch.equal(out.view(torch.int16), before.view(torch.int16))
 
 
-def test_a_rank_the_kernels_do_not_tile_is_computed_all_the_same():
-    values, scales = quantize_fp8(_randn(ROWS, Q_RANK, seed=32).bfloat16())
-    a = (_randn(8, Q_RANK, seed=33) / Q_RANK**0.5).bfloat16()
-    b = (_randn(64, 8, seed=34) * 0.01).bfloat16()
-    out = torch.zeros(ROWS, 64, dtype=torch.bfloat16, device="cuda")
-    assert not _on_gpu(_factors(a, b), out, values, scales)
-    linear = torch.nn.Module()
-    with torch.device("cuda"):
-        v41_lora.attach_lora(
-            linear, v41_lora._whole(8, Q_RANK), v41_lora._whole(64, 8), SCALE
-        )
-    _write(linear, a, b)
-    out = add_lora(linear, out, values, scales)
-    _close(out, _delta(dequantize_mxfp8(values, scales), a, b))
+@pytest.mark.parametrize(
+    "rank, k, mxfp8, dtype",
+    [
+        (8, Q_RANK, True, torch.bfloat16),
+        (RANK, 96, True, torch.bfloat16),
+        (RANK, Q_RANK, False, torch.float32),
+    ],
+    ids=["rank", "columns", "dtype"],
+)
+def test_what_the_kernels_do_not_take_is_computed_all_the_same(rank, k, mxfp8, dtype):
+    x = _randn(ROWS, k, seed=32).to(dtype)
+    x, scale = quantize_fp8(x) if mxfp8 else (x, None)
+    a = (_randn(rank, k, seed=33) / k**0.5).to(dtype)
+    b = (_randn(64, rank, seed=34) * 0.01).to(dtype)
+    out = torch.zeros(ROWS, 64, dtype=dtype, device="cuda")
+    assert not _on_gpu(_factors(a, b), out, x, scale)
+    assert not out.any()
+    expected = _delta(x if scale is None else dequantize_mxfp8(x, scale), a, b)
+    _close(add_lora(_factors(a, b), out, x, scale), expected)
 
 
-def test_a_scale_that_is_not_e8m0_is_declined_by_the_kernels():
+def test_a_scale_that_is_not_e8m0_is_refused():
     """A per-token FP32 scale [rows, 1] is four bytes a row, as many as an
-    E8M0 scale of 128 columns: the kernels must not read them as exponents.
-    They write nothing, and the torch path refuses the scale."""
+    E8M0 scale of 128 columns: it must not be read as exponents."""
     values = _randn(8, 128, seed=35).to(torch.float8_e4m3fn)
     scale = torch.ones(8, 1, device="cuda")
     a = (_randn(RANK, 128, seed=36) / 12).bfloat16()
     b = (_randn(64, RANK, seed=37) * 0.01).bfloat16()
     out = torch.zeros(8, 64, dtype=torch.bfloat16, device="cuda")
-    assert not _on_gpu(_factors(a, b), out, values, scale)
+    with pytest.raises(ValueError, match="scale"):
+        add_lora(_factors(a, b), out, values, scale)
     assert not out.any()
-    linear = torch.nn.Module()
-    with torch.device("cuda"):
-        v41_lora.attach_lora(
-            linear, v41_lora._whole(RANK, 128), v41_lora._whole(64, RANK), SCALE
-        )
-    _write(linear, a, b)
-    with pytest.raises(ValueError, match="no MXFP8 scale"):
-        add_lora(linear, out, values, scale)
 
 
 @pytest.mark.parametrize("cls", ["ColumnParallelLinear", "RowParallelLinear"])

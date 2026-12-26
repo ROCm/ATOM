@@ -8,7 +8,6 @@ formats a reload can rewrite."""
 import torch
 
 from atom.model_ops.fused_moe.expert_layout import is_expert_parallel
-from atom.model_ops.lora import carries_adapters
 from atom.rollout.checkpoint_sync import layout_refusal
 from atom.rollout.weight_sync_record import is_calibrated
 
@@ -146,22 +145,18 @@ class ReloadPolicyMixin:
                 unreloadable.append(f"{prefix}.{name}" if prefix else name)
         return unreloadable
 
-    def _syncs_adapters_only(self) -> bool:
-        """Whether this model carries LoRA adapters, which a sync then writes
-        alone: the base stays as loaded, in whatever format it has."""
-        model = self._sync_target_model()
-        # Asked on every batch of a sync, so the module walk is done once per
-        # model, keyed on it as `_get_param_to_module_mapping` is.
-        if getattr(self, "_adapters_only_of", (None,))[0] is not model:
-            self._adapters_only_of = (model, carries_adapters(model))
-        return self._adapters_only_of[1]
+    def _partial_sync(self):
+        """What a sync of this model writes, where that is only a part of it
+        and the rest stays as loaded, in whatever format it has (``partial_sync``
+        of the model, such as `atom.model_ops.lora.AdapterSync`); else None."""
+        return getattr(self._sync_target_model(), "partial_sync", None)
 
     def _reload_refusal(self) -> str | None:
         """Why this model's weights cannot be reloaded in place, if they cannot.
 
-        Asked before any sync writes, whatever carries it. A model that carries
-        adapters is synced through them alone, which write themselves; what
-        the base holds, or how its experts are placed, is no sync's to change.
+        Asked before any sync writes, whatever carries it. Of a model a sync
+        writes in part, that part writes itself; what the rest holds, or how
+        its experts are placed, is no sync's to change.
         """
         pcp = self.config.prefill_context_parallel_size
         if pcp > 1:
@@ -171,7 +166,7 @@ class ReloadPolicyMixin:
                 f"tensor by it as by a TP rank, so some workers would load "
                 f"another rank's shard"
             )
-        if self._syncs_adapters_only():
+        if self._partial_sync() is not None:
             return None
         model = self._sync_target_model()
         if self.attn_family.is_mla:
@@ -237,10 +232,11 @@ class ReloadPolicyMixin:
                 f"layers, so the checkpoint tensors of the other stages route "
                 f"to parameters this stage does not have"
             )
-        if self._syncs_adapters_only():
+        partial = self._partial_sync()
+        if partial is not None:
             return (
-                "the model carries LoRA adapters, which a sync writes alone: a "
-                "checkpoint-format sync rewrites the base, which stays as loaded"
+                f"a sync writes this model's {partial.writes} alone: a "
+                f"checkpoint-format sync rewrites the rest, which stays as loaded"
             )
         refusal = layout_refusal(self._sync_target_model())
         if refusal is not None:

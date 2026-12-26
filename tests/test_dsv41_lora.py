@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """LoRA adapters beside a model's base weights: the factors and their
 arithmetic, DeepSeek-V4.1's placement of them over TP, and a weight sync that
@@ -12,7 +13,7 @@ so every BF16 product and sum here is exact, and so is the reference.
 import inspect
 import sys
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -21,10 +22,10 @@ from aiter_stub import atom_without_aiter
 from conftest import atom_config_double
 from torch import nn
 
-from atom.config import LoRAConfig
 from atom.model_engine.collective_rpc import WeightReloadRefused
 from atom.model_loader import loading_core
 from atom.model_ops.lora import (
+    LoRAConfig,
     LoRAFactor,
     Placement,
     add_grouped_lora,
@@ -598,24 +599,35 @@ def test_attention_only_targets_leave_the_shared_expert_alone():
     assert model.layers[0].ffn.experts._shared_in_expert is shared
 
 
-def test_a_rank_the_kernels_do_not_take_is_warned_of_as_the_kernels_see_it(
+def test_adapters_the_kernel_does_not_take_are_warned_of_as_it_sees_them(
     monkeypatch,
 ):
     """`wqkv_a` and `gate_up` stack two adapters: their factors are twice the
-    rank, which is the rank the kernels are asked to take."""
+    rank, which is the rank AITER's op is asked about. Without a GPU no adapter
+    runs on it, and it is not asked."""
     logger = Mock()
     monkeypatch.setattr(v41_lora, "logger", logger)
+    v41_lora.attach_adapters(_v41_model(), LoRAConfig(128, 128.0))
+    logger.warning.assert_not_called()
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    op = ModuleType("aiter.ops.triton.gemm.fused.fused_gemm_lowrank_add")
+    op.fused_gemm_lowrank_add_supported = lambda rank, k, dtype: (
+        rank <= 128,
+        f"rank {rank}",
+    )
+    parts = op.__name__.split(".")
+    for n in range(1, len(parts)):
+        parent = ".".join(parts[:n])
+        monkeypatch.setitem(sys.modules, parent, ModuleType(parent))
+    monkeypatch.setitem(sys.modules, op.__name__, op)
     v41_lora.attach_adapters(_v41_model(), LoRAConfig(64, 64.0))
     logger.warning.assert_not_called()
     v41_lora.attach_adapters(_v41_model(), LoRAConfig(128, 128.0))
-    assert logger.warning.call_args.args[1] == "256"
+    assert logger.warning.call_args.args[1] == "rank 256"
     logger.reset_mock()
     attention = ("attn.wq_b", "attn.wo_a", "attn.wo_b")
     v41_lora.attach_adapters(_v41_model(), LoRAConfig(128, 128.0, targets=attention))
-    logger.warning.assert_not_called()
-    # a pair alone: only its stacked factors exist
-    pair = ("attn.wq_a", "attn.wkv")
-    v41_lora.attach_adapters(_v41_model(), LoRAConfig(8, 8.0, targets=pair))
     logger.warning.assert_not_called()
 
 
@@ -749,25 +761,6 @@ def test_a_checkpoint_format_sync_is_refused_on_a_model_with_adapters(monkeypatc
         runner._open_checkpoint_format_sync()
 
 
-def test_a_model_is_walked_for_adapters_once(monkeypatch):
-    """Every batch of a sync asks whether the model carries adapters; the
-    walk over its modules is done once per model."""
-    walks = []
-
-    def counted(model):
-        walks.append(model)
-        return carries_adapters(model)
-
-    monkeypatch.setattr(reload_policy, "carries_adapters", counted)
-    runner = _Runner(_adapted(_v41_model()))
-    for _ in range(3):
-        _sync(runner, _adapters())
-    assert len(walks) == 1
-    runner.model = _v41_model()
-    assert not runner._syncs_adapters_only()
-    assert len(walks) == 2
-
-
 def test_sleep_refuses_weights_an_adapter_sync_leaves_as_loaded(monkeypatch):
     """Before anything is released: a joint sleep keeps its KV cache too."""
     runner = _Runner(_adapted(_v41_model()))
@@ -795,9 +788,10 @@ def test_config_takes_lora_config_as_a_dict_of_its_fields():
     fixture = Path(__file__).parent / "models" / "deepseek_v41" / "fixtures"
     with atom_without_aiter() as load:
         config = load("atom.config")
+        lora_config = load("atom.model_ops.lora").LoRAConfig
         made = config.Config(
             str(fixture), enforce_eager=True, lora_config={"rank": 16, "alpha": 32}
         )
-        assert made.lora_config == config.LoRAConfig(rank=16, alpha=32)
+        assert made.lora_config == lora_config(rank=16, alpha=32)
         with pytest.raises(TypeError, match="lora_config must be"):
             config.Config(str(fixture), enforce_eager=True, lora_config=16)

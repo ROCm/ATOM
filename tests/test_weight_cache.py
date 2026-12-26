@@ -4927,7 +4927,6 @@ def write_process(monkeypatch, tmp_path):
         load_dummy=None,
         hf_config=SimpleNamespace(num_hidden_layers=3),
         speculative_config=None,
-        lora_config=None,
         master_addr="127.0.0.1",
         port=8006,
     )

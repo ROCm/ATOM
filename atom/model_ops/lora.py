@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """Static LoRA adapters beside a linear's base weights.
 
@@ -22,15 +23,77 @@ The factors and the torch path need neither AITER nor Triton; AITER's low-rank
 GEMM is imported where it is launched.
 """
 
+import re
 from dataclasses import dataclass
 
 import torch
 from torch import nn
 
-# What AITER's `fused_gemm_lowrank_add` takes: the factor ranks, and the step
-# of its input columns.
-KERNEL_RANKS = (16, 32, 64, 128)
-KERNEL_COLUMNS = 64
+from atom.config import ModelOption
+
+# A dotted component that is a number, as a trainer numbers each expert.
+_NUMBERED = re.compile(r"\.(\d+)(?=\.)")
+
+
+@dataclass
+class LoRAConfig(ModelOption):
+    """Static LoRA adapters a model allocates beside its base weights
+    (``Config.lora_config``).
+
+    Each target projection gets a BF16 adapter, ``A`` [rank, in] and ``B``
+    [out, rank], that adds ``(alpha / rank) * (x Aᵀ) Bᵀ`` to its output. Both
+    start at zero, which adds nothing until a weight sync writes them, and a
+    sync then takes the adapters alone: the base stays as loaded. ``targets``
+    are the projections' checkpoint names relative to a layer (``attn.wq_b``);
+    None takes the model's defaults, which for DeepSeek-V4.1 leave out the
+    routed experts (``ffn.experts``). ``layers`` are the decoder layers that
+    carry them, by index; None is every layer, and a layer left out computes
+    exactly as without adapters."""
+
+    rank: int
+    alpha: float
+    targets: tuple[str, ...] | None = None
+    layers: tuple[int, ...] | None = None
+
+    def __post_init__(self):
+        self.rank = int(self.rank)
+        self.alpha = float(self.alpha)
+        if self.rank <= 0:
+            raise ValueError(f"lora_config.rank must be positive, got {self.rank}")
+        if self.targets is not None:
+            self.targets = tuple(self.targets)
+            if not self.targets:
+                raise ValueError("lora_config.targets must name at least one")
+        if self.layers is not None:
+            self.layers = tuple(sorted({int(i) for i in self.layers}))
+            if not self.layers or self.layers[0] < 0:
+                raise ValueError(
+                    f"lora_config.layers must name layers by index, got {self.layers}"
+                )
+
+    @classmethod
+    def of(cls, value) -> "LoRAConfig":
+        """``value``, a `LoRAConfig` or a dict of its fields."""
+        if isinstance(value, dict):
+            return cls(**value)
+        if not isinstance(value, cls):
+            raise TypeError("lora_config must be LoRAConfig, dict or None")
+        return value
+
+    @property
+    def scale(self) -> float:
+        return self.alpha / self.rank
+
+    def compile_factor(self):
+        """An adapter on a linear a compiled region runs is traced with it: the
+        rank sizes the factors the graph takes, and alpha / rank is a constant
+        in it, so another adapter must not load this artifact."""
+        return ("lora", self.rank, self.alpha, self.targets, self.layers)
+
+    def refusal(self, model: nn.Module) -> str | None:
+        if carries_adapters(model):
+            return None
+        return f"lora_config: {type(model).__name__} takes no LoRA adapters"
 
 
 @dataclass(frozen=True)
@@ -222,6 +285,56 @@ def carries_adapters(model: nn.Module) -> bool:
     return any(isinstance(m, LoRAFactor) for m in model.modules())
 
 
+class AdapterSync:
+    """``partial_sync`` of a model with adapters: a weight sync writes them
+    alone, and the base stays as loaded. The weight updater, the reload policy
+    and a sleep ask it what a sync writes, and know no adapter themselves."""
+
+    writes = "LoRA adapters"
+
+    def part_of(self, name: str, param_to_module: dict) -> tuple | None:
+        """(parameter name, part, every part this rank holds) of a tensor that
+        is one part of a parameter: one expert's factor, which a trainer names
+        ``<experts>.<e>.<factor>.weight`` and `ExpertLoRAFactor` stacks as
+        ``<experts>.<factor>.weight``. None for any other name."""
+        for index in _NUMBERED.finditer(name):
+            stacked = name[: index.start()] + name[index.end() :]
+            entry = param_to_module.get(stacked)
+            if entry is not None and isinstance(entry[0], ExpertLoRAFactor):
+                return stacked, int(index.group(1)), entry[0].held
+        return None
+
+    def refusal(
+        self, name: str, shape, param_to_module: dict, resolve_packed
+    ) -> str | None:
+        """Why a sync cannot write a tensor of ``shape`` sent as ``name``, or
+        None. ``resolve_packed`` finds the factor two packed projections share,
+        and the shard ``name`` is of it."""
+        target, shard_id = name, None
+        if name not in param_to_module:
+            resolved = self.part_of(name, param_to_module) or resolve_packed(
+                name, param_to_module
+            )
+            target, shard_id = resolved[:2] if resolved is not None else (None, None)
+        factor = param_to_module[target][0] if target is not None else None
+        if not isinstance(factor, LoRAFactor):
+            return (
+                f"{name} is no LoRA adapter of this model, which takes its "
+                f"adapters alone in a sync: the base stays as loaded"
+            )
+        why = factor.refusal(shard_id, shape)
+        return None if why is None else f"{name}: {why}"
+
+    def parameters(self, model: nn.Module) -> dict[str, nn.Parameter]:
+        """What a full sync has to write: every factor of ``model``."""
+        return {
+            f"{prefix}.{name}": param
+            for prefix, module in model.named_modules()
+            if isinstance(module, LoRAFactor)
+            for name, param in module.named_parameters(recurse=False)
+        }
+
+
 def has_adapter(linear) -> bool:
     """Whether ``linear`` carries an adapter (`attach_lora`)."""
     return linear.output_hook is add_lora
@@ -248,27 +361,36 @@ def dequantize_mxfp8(
     return (blocks * torch.exp2(exponent).unsqueeze(-1)).flatten(-2).to(dtype)
 
 
+def torch_path_reasons(model: nn.Module) -> list[str]:
+    """Why AITER's low-rank GEMM does not run some of ``model``'s linears'
+    adapters here, which `add_lora` then computes through torch."""
+    from aiter.ops.triton.gemm.fused.fused_gemm_lowrank_add import (
+        fused_gemm_lowrank_add_supported,
+    )
+
+    shapes = {
+        tuple(m.lora_A.weight.shape)
+        for m in model.modules()
+        if getattr(m, "output_hook", None) is add_lora
+    }
+    asked = (fused_gemm_lowrank_add_supported(*s, torch.bfloat16) for s in shapes)
+    return sorted({why for ok, why in asked if not ok})
+
+
 def _on_gpu(linear, out, x, x_scale, groups=1) -> bool:
     """Apply ``linear``'s adapter to ``out`` [rows, N] in place with AITER's
     `fused_gemm_lowrank_add`. False, writing nothing, for what the op does not
     take, which `add_lora` then computes through torch."""
-    a = linear.lora_A.weight
-    rank, k = a.shape
-    if not x.is_cuda or rank not in KERNEL_RANKS or k % KERNEL_COLUMNS:
+    if not x.is_cuda:
         return False
-    if not out.is_contiguous():  # a padded shard's output, cut to its rows
-        return False
-    if x_scale is None:
-        if x.dtype != torch.bfloat16:
-            return False
-    elif x_scale.element_size() != 1 or x_scale.numel() * 32 != x.numel():
-        return False
-    from aiter.jit.utils.chip_info import get_gfx_runtime
     from aiter.ops.triton.gemm.fused.fused_gemm_lowrank_add import (
         fused_gemm_lowrank_add,
+        fused_gemm_lowrank_add_supported,
     )
 
-    if get_gfx_runtime() != "gfx950":
+    a = linear.lora_A.weight
+    rank, k = a.shape
+    if not fused_gemm_lowrank_add_supported(rank, k, x.dtype)[0]:
         return False
     fused_gemm_lowrank_add(
         x.reshape(-1, k),
@@ -276,7 +398,7 @@ def _on_gpu(linear, out, x, x_scale, groups=1) -> bool:
         linear.lora_B.weight,
         out,
         linear.lora_scale,
-        None if x_scale is None else x_scale.reshape(-1, k // 32),
+        None if x_scale is None else x_scale.reshape(-1, x_scale.shape[-1]),
         groups,
     )
     return True

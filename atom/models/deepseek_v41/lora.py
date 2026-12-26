@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """LoRA adapters on DeepSeek-V4.1's attention and shared expert
 (``Config.lora_config``; the factors and their arithmetic are
@@ -36,12 +37,13 @@ import torch
 
 from atom.config import get_current_atom_config
 from atom.model_ops.lora import (
-    KERNEL_RANKS,
+    AdapterSync,
     ExpertLoRAFactor,
     LoRAFactor,
     Placement,
     attach_lora,
     interleave_rows,
+    torch_path_reasons,
 )
 from atom.model_ops.routed_expert_lora import (
     install,
@@ -289,6 +291,7 @@ def attach_adapters(model, lora_config) -> None:
         # (AITER's shared_in), without its adapter: the MoE runs it itself.
         if moe.experts._shared_in_expert is not None:
             object.__setattr__(moe.experts, "_shared_in_expert", None)
+    model.partial_sync = AdapterSync()
     # A trainer's rank and alpha must be these: a sync of another rank is
     # refused by shape, another alpha would scale every update wrongly.
     logger.info(
@@ -299,18 +302,10 @@ def attach_adapters(model, lora_config) -> None:
         ", ".join(targets),
         "all" if lora_config.layers is None else ",".join(map(str, layers)),
     )
-    # a fused pair's GEMM stacks both adapters: its factors are twice the rank
-    fused = {target for pair in FUSED_TARGETS for target in pair}
-    ranks = {
-        lora_config.rank * (2 if t in fused else 1)
-        for t in targets
-        if t != ROUTED_EXPERTS
-    }
-    slow = sorted(ranks - set(KERNEL_RANKS))
+    slow = torch_path_reasons(model) if torch.cuda.is_available() else []
     if slow:
         logger.warning(
-            "LoRA factors of rank %s run through torch, a launch per op; the GPU "
-            "kernels take ranks %s",
-            ", ".join(map(str, slow)),
-            ", ".join(map(str, KERNEL_RANKS)),
+            "Some LoRA adapters run through torch, a launch per op, and not on "
+            "AITER's low-rank GEMM: %s",
+            "; ".join(slow),
         )
