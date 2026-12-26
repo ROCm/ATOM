@@ -82,7 +82,15 @@ def test_the_hyper_connection_seam_takes_atomrls_calls():
     ]
     assert sorted(map(len, owed)) == [0, 3]
     for extra in owed:
-        seam.bind(*range(n), **dict.fromkeys(keywords + extra))
+        bound = seam.bind(*range(n), **dict.fromkeys(keywords + extra))
+        assert list(bound.arguments)[:n] == [
+            "residual",
+            "pre_mix",
+            "hc_fn",
+            "hc_scale",
+            "hc_base",
+            "norm_weight",
+        ]
     # `_forward_seams` unpacks the outputs in this order
     assert (
         "(residual, normed_input, next_pre_mix, post_mix, combination)"
@@ -118,7 +126,10 @@ def test_the_sparse_attention_takes_atomrls_call():
 
 def test_a_moved_argument_does_not_bind():
     seam = _signature(ast.parse("def f(a, b, *, c, d=None): pass").body[0])
-    seam.bind(0, 1, c=2)
+    assert list(seam.bind(0, 1, c=2).arguments) == ["a", "b", "c"]
+    # two swapped arguments still bind, so the names are what shows it
+    swapped = _signature(ast.parse("def f(b, a, *, c, d=None): pass").body[0])
+    assert list(swapped.bind(0, 1, c=2).arguments) == ["b", "a", "c"]
     for args, kwargs in (((0,), {"c": 2}), ((0, 1), {}), ((0, 1), {"c": 2, "e": 3})):
         with pytest.raises(TypeError):
             seam.bind(*args, **kwargs)

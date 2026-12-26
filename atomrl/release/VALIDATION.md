@@ -282,8 +282,8 @@ All 16 pass, one run each, the ATOM examples without `--atom-src`.
 | SDDD Eagle3 smoke | PASS | loss 36.2, position 0: 12.3 | bounds 29–60, 10–20 | | 0.8 min |
 | Quick start, Qwen3-0.6B GRPO, one GPU | PASS | `grad_norm` 0 at step 2 (every sample wrong) | | | 13.8 min |
 
-The two unit-test examples ran again on this image on 2026-12-26, on one node, from later
-checkouts:
+On 2026-12-26 `unit-tests` ran again on this image, and `unit-tests-dsv41-moe` for the first
+time, on one node, from later checkouts:
 
 | Example | ATOM | Verdict | Result | Wall clock |
 |---|---|---|---|---|

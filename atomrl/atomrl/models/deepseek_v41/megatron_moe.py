@@ -252,7 +252,8 @@ def megatron_ffn(
     tfcfg, replicas: dict[int, ReplicaPlan] | None = None
 ) -> Callable[[LayerSpec], MegatronMoE]:
     """`DSV41Stage(ffn=...)`: every layer's MoE a `MegatronMoE`, built on the current device;
-    a layer in `replicas` (by layer index) gets that plan's replica slots."""
+    a layer in `replicas` (by layer index) gets that plan's replica slots. A caller that passes
+    `replicas` keeps the routed experts frozen: the copies are separate parameters."""
     replicas = replicas or {}
     return lambda spec: MegatronMoE(
         tfcfg, layer_number=spec.layer + 1, replicas=replicas.get(spec.layer)
