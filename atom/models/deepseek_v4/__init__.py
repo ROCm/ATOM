@@ -3920,6 +3920,18 @@ class Block(nn.Module):
             res_preshuffle=hc_state.res_preshuffle,
         )
 
+    def aux_hidden_state(self, state: HCState) -> torch.Tensor:
+        """The post-layer residual used for a target-layer tap, one row per token."""
+        if state.res_preshuffle:
+            raise ValueError("V4 layer taps do not support shuffled residuals")
+        residual = self.hc_post(
+            state.x_prev,
+            state.residual,
+            state.post_mix,
+            state.comb_mix,
+        )
+        return residual.mean(dim=1)
+
     def forward(
         self,
         hc_state: HCState,
@@ -4067,9 +4079,6 @@ class DeepseekV4Model(nn.Module):
         self.hc_eps = args.hc_eps
         self.hc_mult = args.hc_mult
         self._mhc_arch = get_gfx_runtime()
-        self.enable_res_preshuffle = hasattr(
-            aiter, "mhc_res_shuffle_enabled"
-        ) and aiter.mhc_res_shuffle_enabled(1, self._mhc_arch)
 
         # VocabParallelEmbedding shards along vocab dim. At TP=1 weight shape
         # equals nn.Embedding's [vocab_size, dim] so dummy state_dicts load
@@ -4100,6 +4109,13 @@ class DeepseekV4Model(nn.Module):
                 )
                 for layer_id in range(args.n_layers)
             ]
+        )
+        self._has_mhc_res_repeat = hasattr(aiter, "mhc_res_repeat")
+        self.uses_preshuffled_residuals = (
+            self._has_mhc_res_repeat
+            and self.layers[0]._mhc_fused_post_pre is not None
+            and hasattr(aiter, "mhc_res_shuffle_enabled")
+            and aiter.mhc_res_shuffle_enabled(1, self._mhc_arch)
         )
         self.norm = RMSNorm(args.dim, self.norm_eps)
         self.head = ParallelHead(args.vocab_size, args.dim, self.norm_eps, self.hc_eps)
@@ -4161,17 +4177,14 @@ class DeepseekV4Model(nn.Module):
         h = self.embed(input_ids)  # [num_tokens, dim]
         # Keep this static: concrete-M gating is handled inside AITER custom ops.
         # Checking h.size(0) here would specialize the compiled graph to warmup M.
-        res_preshuffle = self.enable_res_preshuffle and (
-            self.layers[0]._mhc_fused_post_pre is not None
-        )
-        if hasattr(aiter, "mhc_res_repeat"):
+        res_preshuffle = self.uses_preshuffled_residuals
+        if self._has_mhc_res_repeat:
             # Aiter writes either the ordinary repeated residual or the shuffled
             # gfx1250 layout directly, without materializing repeat + shuffle.
             h = aiter.mhc_res_repeat(h, self.hc_mult, res_preshuffle)
         else:
             # Older AITER versions only support the ordinary residual layout.
             h = h.unsqueeze(-2).repeat(1, self.hc_mult, 1)
-            res_preshuffle = False
         hc_state = HCState(
             residual=h,
             post_mix=None,
@@ -4350,18 +4363,52 @@ class DeepseekV4ForCausalLM(nn.Module):
                     h = h[:n_global]
         return h
 
-    def compute_logits(
-        self,
-        hidden_states: torch.Tensor,  # [num_tokens, hc, dim]  pre-hc_head residual
-    ) -> torch.Tensor:  # [bs, vocab]
-        # Reduce the final unshuffled residual, normalize, then project logits.
-        x = self.model.head.hc_head(
+    def get_hidden_state_prefill_exporter(self, config, prefill_token_graphs):
+        """Select the native V4 teacher's eager, whole-batch capture path."""
+        if config.enable_tbo or config.prefill_context_parallel_size > 1:
+            raise ValueError(
+                "Native V4 teacher export requires unsplit prefill rows: "
+                "disable TBO and use prefill_context_parallel_size=1"
+            )
+        if prefill_token_graphs:
+            raise ValueError(
+                "Native V4 teacher export requires live layer hooks: "
+                "disable prefill token graph replay"
+            )
+        if self.model.uses_preshuffled_residuals:
+            raise ValueError(
+                "Native V4 teacher export requires the ordinary mHC residual layout; "
+                "shuffled residuals are unsupported"
+            )
+        return self.prefill_for_hidden_state_export
+
+    def prefill_for_hidden_state_export(self, forward_model, input_ids, positions):
+        """Run the wrapper's prefill with live layer hooks, even after compile warmup."""
+        backbone = self.model
+        if backbone.do_not_compile:
+            raw = forward_model(input_ids, positions)
+        else:
+            backbone.do_not_compile = True
+            try:
+                raw = forward_model(input_ids, positions)
+            finally:
+                backbone.do_not_compile = False
+        return raw, self.export_last_hidden_states(raw)
+
+    def export_last_hidden_states(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Reduce the mHC streams to the per-token vector before final RMSNorm."""
+        return self.model.head.hc_head(
             hidden_states,
             self.model.hc_head_fn,
             self.model.hc_head_scale,
             self.model.hc_head_base,
         )
-        x = self.model.norm(x)
+
+    def compute_logits(
+        self,
+        hidden_states: torch.Tensor,  # [num_tokens, hc, dim]  pre-hc_head residual
+    ) -> torch.Tensor:  # [bs, vocab]
+        x = self.model.norm(self.export_last_hidden_states(hidden_states))
         return self.model.head.get_logits(x)
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:

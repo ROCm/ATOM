@@ -112,8 +112,8 @@ def _require_single_step_prefill(
     after the step's forward. So the step also has to be one forward of the
     whole batch through every layer, on this rank, in Python.
     """
-    batched_token_budget = engine_kwargs.get("max_num_batched_tokens", 0)
-    if batched_token_budget and batched_token_budget < max_seq_len:
+    batched_token_budget = engine_kwargs.get("max_num_batched_tokens")
+    if batched_token_budget is not None and batched_token_budget < max_seq_len:
         raise ValueError(
             f"max_num_batched_tokens={batched_token_budget} is below "
             f"max_seq_len={max_seq_len}: with chunked prefill off, ATOM drops a "
@@ -260,37 +260,75 @@ strict_engine_config = (sys.argv[10] if len(sys.argv) > 10 else "0") == "1"
 os.makedirs(hidden_dir, exist_ok=True)
 
 # ---- Extract weights from checkpoint (CPU only, before engine) ----
-hf_config = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
-hf_text = getattr(hf_config, "text_config", hf_config)
+from transformers import PretrainedConfig
+
+raw, _ = PretrainedConfig.get_config_dict(model_path)
+model_types = (raw.get("model_type"), (raw.get("text_config") or {}).get("model_type"))
+if any(t in ("deepseek_v41", "deepseek_v41_text") for t in model_types):
+    raise ValueError(
+        "The native V4.1 ATOM teacher cannot export per-token hidden states: "
+        "distillation requires auxiliary taps and the hc_head-reduced [T, D] "
+        "vector before final normalization."
+    )
+if "deepseek_v4" in model_types and not os.path.isdir(model_path):
+    from huggingface_hub import constants, snapshot_download
+
+    # Use one immutable snapshot for the engine, tokenizer, and teacher weights.
+    model_path = snapshot_download(
+        model_path, revision=raw["_commit_hash"], local_files_only=constants.HF_HUB_OFFLINE,
+        ignore_patterns=["original/*"],
+        allow_patterns=["*.safetensors", "*.json", "*.py", "*.model", "*.txt",
+                        "*.tiktoken", "*.jinja", "*.spm", "*.vocab", "*.bpe"],
+    )
+if "deepseek_v4" in model_types:
+    from atom.config import get_hf_config
+
+    hf_text = get_hf_config(
+        model_path, trust_remote_code=atom_extra.get("trust_remote_code", True)
+    )
+    if atom_extra.get("hf_overrides"):
+        hf_text.update(atom_extra["hf_overrides"])
+else:
+    hf_config = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
+    hf_text = getattr(hf_config, "text_config", hf_config)
 num_layers = hf_text.num_hidden_layers
 hidden_dim = hf_text.hidden_size
 norm_eps = getattr(hf_text, "rms_norm_eps", 1e-6)
 
-from safetensors.torch import load_file as st_load
-st_files = sorted(glob.glob(os.path.join(model_path, "*.safetensors")))
+if "deepseek_v4" in model_types:
+    from atom.model_loader.teacher_weights import load_native_v4_weights
 
-lm_head_weight = embed_weight = norm_weight = None
+    lm_head_weight, embed_weight, norm_weight = load_native_v4_weights(model_path)
+    # The colocated trainer's receiving ranks allocate BF16 for all three.
+    lm_head_weight = lm_head_weight.to(torch.bfloat16)
+    embed_weight = embed_weight.to(torch.bfloat16)
+    norm_weight = norm_weight.to(torch.bfloat16)
+else:
+    from safetensors.torch import load_file as st_load
+    st_files = sorted(glob.glob(os.path.join(model_path, "*.safetensors")))
 
-for sf in st_files:
-    tensors = st_load(sf, device="cpu")
-    for name, tensor in tensors.items():
-        if "lm_head" in name and "weight" in name and lm_head_weight is None:
-            lm_head_weight = tensor
-        if "embed_tokens" in name and "weight" in name and embed_weight is None:
-            embed_weight = tensor
-        if norm_weight is None and "norm.weight" in name and "layer" not in name:
-            if any(p in name for p in ["model.norm.weight",
-                                        "language_model.model.norm.weight"]):
-                norm_weight = tensor
-    del tensors
-    if all(w is not None for w in [lm_head_weight, embed_weight, norm_weight]):
-        break
+    lm_head_weight = embed_weight = norm_weight = None
 
-if lm_head_weight is None or embed_weight is None:
-    raise RuntimeError(
-        f"Could not find lm_head/embed_tokens weights in {model_path}. "
-        f"Searched {len(st_files)} safetensors files."
-    )
+    for sf in st_files:
+        tensors = st_load(sf, device="cpu")
+        for name, tensor in tensors.items():
+            if "lm_head" in name and "weight" in name and lm_head_weight is None:
+                lm_head_weight = tensor
+            if "embed_tokens" in name and "weight" in name and embed_weight is None:
+                embed_weight = tensor
+            if norm_weight is None and "norm.weight" in name and "layer" not in name:
+                if any(p in name for p in ["model.norm.weight",
+                                            "language_model.model.norm.weight"]):
+                    norm_weight = tensor
+        del tensors
+        if all(w is not None for w in [lm_head_weight, embed_weight, norm_weight]):
+            break
+
+    if lm_head_weight is None or embed_weight is None:
+        raise RuntimeError(
+            f"Could not find lm_head/embed_tokens weights in {model_path}. "
+            f"Searched {len(st_files)} safetensors files."
+        )
 
 torch.save(lm_head_weight, os.path.join(hidden_dir, "lm_head_weight.pt"))
 torch.save(embed_weight, os.path.join(hidden_dir, "embed_weight.pt"))
@@ -318,22 +356,37 @@ engine_kwargs = dict(
 for k, v in atom_extra.items():
     engine_kwargs[k] = v
 
+model_limit = engine_kwargs.get("max_model_len")
+if "deepseek_v4" in model_types:
+    # The trainer's longest example must fit both the engine context and
+    # a single prefill step. Only that many rows can enter the transfer store.
+    context_limit = getattr(hf_text, "max_position_embeddings", 8192)
+    if model_limit is not None:
+        context_limit = min(context_limit, model_limit)
+    if max_seq > context_limit:
+        raise ValueError(
+            f"V4 teacher max_seq_len={max_seq} exceeds engine context {context_limit}"
+        )
+    engine_kwargs.setdefault("enable_chunked_prefill", False)
+    engine_kwargs.setdefault("enable_prefix_caching", False)
+elif model_limit is not None:
+    max_seq = model_limit
+
 if strict_engine_config:
     from dataclasses import fields as _dc_fields
     from atom.config import Config as _AtomConfig
     from atomrl.engine.inference.atom_teacher_engine import (
         _reject_unknown_engine_settings,
-        _require_single_step_prefill,
     )
     _reject_unknown_engine_settings(
         engine_kwargs,
         {f.name for f in _dc_fields(_AtomConfig)}
         | {"data_parallel_size", "data_parallel_master_port"},
     )
+if strict_engine_config or "deepseek_v4" in model_types:
+    from atomrl.engine.inference.atom_teacher_engine import _require_single_step_prefill
     # Checked before the engine loads the model, which takes minutes.
-    _require_single_step_prefill(
-        engine_kwargs, engine_kwargs.get("max_model_len", max_seq)
-    )
+    _require_single_step_prefill(engine_kwargs, max_seq)
 
 logger.info("Creating AsyncLLMEngine: %s", engine_kwargs)
 engine = AsyncLLMEngine(model_path, **engine_kwargs)
@@ -351,8 +404,6 @@ else:
         "No aux layer ids configured; using the Eagle3 3-layer heuristic %s",
         aux_layer_ids,
     )
-
-max_seq = engine_kwargs.get("max_model_len", max_seq)
 
 mooncake_config = {
     # ATOM's runner imports this callable and builds its store with the rest

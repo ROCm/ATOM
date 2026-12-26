@@ -810,23 +810,10 @@ class DSparkProposer(Drafter):
         """
         # A target that bookkeeps its residual stream in a non-obvious way can
         # own the reconstruction itself; preferred, since it then changes in
-        # lockstep with that layer's forward(). Kimi-K3 does this.
+        # lockstep with that layer's forward(). Kimi-K3 and DeepSeek-V4 do this.
         own = getattr(block, "aux_hidden_state", None)
         if own is not None:
             return own(output)
-
-        # DeepSeek-V4: an HCState carrying the multi-hidden-connection residual
-        # [N, hc, dim]; the aux tensor is its mean over the hc axis.
-        if hasattr(output, "residual"):
-            residual = output.residual
-            if residual is None:
-                return None
-            x_prev = getattr(output, "x_prev", None)
-            post = getattr(output, "post_mix", None)
-            comb = getattr(output, "comb_mix", None)
-            if x_prev is not None and post is not None and comb is not None:
-                residual = block.hc_post(x_prev, residual, post, comb)
-            return residual.mean(dim=1)
 
         # A tuple means the layer carries residual bookkeeping we cannot
         # interpret from here -- which component is the residual stream, and

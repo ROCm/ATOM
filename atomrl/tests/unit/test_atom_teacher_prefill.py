@@ -7,8 +7,12 @@ from __future__ import annotations
 import dataclasses
 import importlib
 import inspect
+import json
+import os
 import re
 import socket
+import subprocess
+import sys
 
 import pytest
 import torch
@@ -24,6 +28,330 @@ from atomrl.engine.inference.atom_teacher_engine import (
 )
 from atomrl.transfer.eagle_mooncake_store import build_teacher_store
 from atomrl.transfer.mooncake_config import MooncakeConfig
+
+
+@pytest.mark.parametrize(
+    "layout, error",
+    [
+        ("native-indexed", None),
+        ("stale-index", "Native V4 shard extra.safetensors is missing norm.weight"),
+        ("native-unindexed", None),
+        ("native-missing-embed", "missing embed.weight"),
+        ("native-missing-norm", "missing norm.weight"),
+        ("hf", "missing head.weight"),
+        ("hf-qwen3", None),
+        ("hf-missing-norm", "missing head.weight"),
+        ("nested-norm", "does not load checkpoint shard shards/extra.safetensors"),
+        ("nested-layer", "does not load checkpoint shard shards/extra.safetensors"),
+    ],
+)
+def test_worker_exports_checkpoint_weights(tmp_path, layout, error):
+    from safetensors.torch import save_file
+
+    model_type = "qwen3" if layout == "hf-qwen3" else "deepseek_v4"
+    config = {
+        "model_type": model_type,
+        "num_hidden_layers": 4,
+        "hidden_size": 3,
+        "rms_norm_eps": 1e-6,
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    native = ("head.weight", "embed.weight", "norm.weight")
+    hf = ("lm_head.weight", "model.embed_tokens.weight", "model.norm.weight")
+    expected = [
+        torch.full((2, 3), 1.125, dtype=torch.float16),
+        torch.full((2, 3), -2.25, dtype=torch.float16),
+        torch.full((3,), 1.234567, dtype=torch.float32),
+    ]
+    names = hf if layout.startswith("hf") else native
+    tensors = dict(zip(names, expected))
+    if names == native:
+        tensors.update(
+            {"mtp.0." + key: torch.zeros_like(v) for key, v in zip(hf, expected)}
+        )
+    if layout.startswith("native-missing"):
+        key = "embed.weight" if layout == "native-missing-embed" else "norm.weight"
+        del tensors[key]
+    elif layout == "hf-missing-norm":
+        del tensors["model.norm.weight"]
+    first = "weights.safetensors"
+    if layout in ("native-indexed", "stale-index") or layout.startswith("nested-"):
+        second = "extra.safetensors"
+        if layout.startswith("nested-"):
+            (tmp_path / "shards").mkdir()
+            second = "shards/" + second
+        moved = (
+            {"layers.0.attn_norm.weight": torch.ones(3)}
+            if layout == "nested-layer"
+            else {"norm.weight": tensors.pop("norm.weight")}
+        )
+        weight_map = dict.fromkeys(tensors, first) | dict.fromkeys(moved, second)
+        if layout == "stale-index":
+            moved = {"other.weight": torch.ones(1)}
+        save_file(moved, tmp_path / second)
+        (tmp_path / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": weight_map})
+        )
+    save_file(tensors, tmp_path / first)
+
+    out = tmp_path / "teacher"
+    startup, marker, _ = _TEACHER_WORKER_SCRIPT.partition(
+        "# ---- Create AsyncLLMEngine"
+    )
+    assert marker
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            startup,
+            "-",
+            "-",
+            str(tmp_path),
+            "1",
+            str(out),
+            "1",
+            "8",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if error:
+        assert proc.returncode != 0 and error in proc.stderr
+        assert not list(out.glob("*.pt"))
+        return
+    assert proc.returncode == 0, proc.stderr
+    head = torch.load(out / "lm_head_weight.pt", weights_only=True)
+    embed = torch.load(out / "embed_weight.pt", weights_only=True)
+    norm = torch.load(out / "norm_weight.pt", weights_only=True)
+    assert norm["eps"] == 1e-6
+    for actual, reference in zip((head, embed, norm["weight"]), expected):
+        target = reference if model_type == "qwen3" else reference.bfloat16()
+        torch.testing.assert_close(actual, target)
+    if model_type == "qwen3":
+        return
+    # Check what the native model loader actually reads on a cold start.
+    from atom.model_loader.weight_iterator import safetensors_weights_iterator
+
+    engine_weights = dict(
+        safetensors_weights_iterator(str(tmp_path), wants=native.__contains__)
+    )
+    for name, exported in zip(native, (head, embed, norm["weight"])):
+        torch.testing.assert_close(exported, engine_weights[name].bfloat16())
+    if layout == "native-indexed":
+        torch.multiprocessing.spawn(
+            _check_colocated_v4_weights,
+            args=((tmp_path / "gloo").as_uri(), str(out)),
+            nprocs=2,
+        )
+
+
+def _check_colocated_v4_weights(rank, rendezvous, weights_dir):
+    from datetime import timedelta
+    from pathlib import Path
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from atomrl.trainer.spec_distill_trainer import SpecDistillTrainer
+
+    dist = torch.distributed
+    dist.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        world_size=2,
+        rank=rank,
+        timeout=timedelta(seconds=30),
+    )
+    try:
+        path = Path(weights_dir)
+        head = torch.load(path / "lm_head_weight.pt", weights_only=True)
+        embed = torch.load(path / "embed_weight.pt", weights_only=True)
+        packed_norm = torch.load(path / "norm_weight.pt", weights_only=True)
+        norm = packed_norm["weight"]
+        with patch.object(atom_teacher_engine, "AtomTeacherEngine") as engine:
+            teacher = engine.return_value
+            teacher.get_lm_head_weight.return_value = head
+            teacher.get_embed_weight.return_value = embed
+            teacher.get_norm_weight.return_value = norm, packed_norm["eps"]
+            trainer = SpecDistillTrainer.__new__(SpecDistillTrainer)
+            trainer._device = torch.device("cpu")
+            trainer._rank = rank
+            trainer._is_distributed = True
+            trainer.config = SimpleNamespace(
+                policy=SimpleNamespace(
+                    train_global_batch_size=1, max_total_sequence_length=4
+                )
+            )
+            trainer._setup_teacher_atom(
+                SimpleNamespace(gpu_ids=[0], tensor_parallel_size=1), "teacher"
+            )
+            for actual, expected in zip(
+                (trainer._lm_head_weight, trainer._embed_weight, trainer._norm_weight),
+                (head, embed, norm),
+            ):
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            assert trainer._norm_eps == packed_norm["eps"]
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize(
+    "settings, requested_len, error",
+    [
+        ({}, 8, None),
+        ({"max_model_len": None}, 8, None),
+        ({"hf_overrides": {"rms_norm_eps": 1e-3}}, 8, None),
+        (
+            {"hf_overrides": {"max_position_embeddings": 6}},
+            8,
+            "exceeds engine context 6",
+        ),
+        ({"max_num_batched_tokens": 0}, 8, "max_num_batched_tokens=0 is below"),
+        ({"max_model_len": 8, "max_num_batched_tokens": 8}, 8, None),
+        ({"max_model_len": 12, "max_num_batched_tokens": 10}, 8, None),
+        ({"max_model_len": 12, "max_num_batched_tokens": 7}, 8, "below max_seq_len=8"),
+        ({"max_model_len": 6}, 8, "max_seq_len=8 exceeds engine context 6"),
+        ({"max_model_len": 32}, 17, "max_seq_len=17 exceeds engine context 16"),
+        ({"max_model_len": None}, 17, "max_seq_len=17 exceeds engine context 16"),
+        (
+            {"enable_chunked_prefill": True},
+            8,
+            "enable_chunked_prefill must be false",
+        ),
+        ({"enable_prefix_caching": True}, 8, "enable_prefix_caching must be false"),
+    ],
+)
+def test_native_v4_hub_worker_pins_engine_to_exported_weights(
+    tmp_path, settings, requested_len, error
+):
+    from safetensors.torch import save_file
+
+    cache = tmp_path / "hub"
+    model = cache / "models--fixture--teacher"
+    a, b = "a" * 40, "b" * 40
+    for rev, value in [(a, 1.0), (b, 2.0)]:
+        snapshot = model / "snapshots" / rev
+        snapshot.mkdir(parents=True)
+        config = {
+            "model_type": "deepseek_v4",
+            "architectures": ["DeepseekV4ForCausalLM"],
+            "num_hidden_layers": 6,
+            "hidden_size": 1,
+            "max_position_embeddings": 16,
+            "rms_norm_eps": 1e-6,
+        }
+        (snapshot / "config.json").write_text(json.dumps(config))
+        save_file(
+            {
+                name: torch.tensor([value])
+                for name in ("head.weight", "embed.weight", "norm.weight")
+            },
+            snapshot / "model.safetensors",
+        )
+    ref = model / "refs" / "main"
+    ref.parent.mkdir()
+    ref.write_text(a)
+    out = tmp_path / "weights"
+    # Move the default branch after the real config read, before resolving
+    # shards. Check the engine path and the transfer config it receives.
+    startup, marker, _ = _TEACHER_WORKER_SCRIPT.partition("# ---- Signal ready ----")
+    assert marker
+    stub = """
+import json, os, sys, types
+from pathlib import Path
+from transformers import PretrainedConfig
+read = PretrainedConfig.get_config_dict
+def move(*args, **kw):
+    result = read(*args, **kw)
+    Path(os.environ["TEST_REF"]).write_text("b"*40)
+    return result
+PretrainedConfig.get_config_dict = move
+def engine(path, **kw):
+    assert Path(path).name == "a"*40 and not kw["enable_chunked_prefill"] and not kw["enable_prefix_caching"]
+    expected = json.loads(sys.argv[8])
+    assert ("max_model_len" in kw) == ("max_model_len" in expected)
+    assert kw.get("max_model_len") == expected.get("max_model_len")
+    assert kw["enforce_eager"]
+    def configure(taps, transfer):
+        assert transfer["max_seq_len"] == int(os.environ["TEST_TRANSFER_LEN"])
+    return types.SimpleNamespace(configure_hidden_states=configure)
+sys.modules["atom.rollout.async_engine"] = types.SimpleNamespace(AsyncLLMEngine=engine)
+"""
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            stub + startup,
+            "-",
+            "-",
+            "fixture/teacher",
+            "1",
+            str(out),
+            "1",
+            str(requested_len),
+            json.dumps(settings),
+        ],
+        env=dict(
+            os.environ,
+            HF_HUB_OFFLINE="1",
+            HF_HUB_CACHE=str(cache),
+            TRANSFORMERS_CACHE=str(cache),
+            TEST_REF=str(ref),
+            TEST_TRANSFER_LEN=str(requested_len),
+        ),
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if error:
+        assert proc.returncode != 0 and error in proc.stderr
+        return
+    assert proc.returncode == 0, proc.stderr
+    assert ref.read_text() == b
+    assert torch.load(out / "lm_head_weight.pt", weights_only=True).item() == 1.0
+    exported_norm = torch.load(out / "norm_weight.pt", weights_only=True)
+    assert exported_norm["eps"] == settings.get("hf_overrides", {}).get(
+        "rms_norm_eps", 1e-6
+    )
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"model_type": "deepseek_v41"},
+        {"model_type": "wrapper", "text_config": {"model_type": "deepseek_v41_text"}},
+    ],
+)
+def test_v41_teacher_refuses_before_loading_weights(tmp_path, config):
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    startup, marker, _ = _TEACHER_WORKER_SCRIPT.partition(
+        "# ---- Create AsyncLLMEngine"
+    )
+    assert marker
+    output = tmp_path / "weights"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            startup,
+            "-",
+            "-",
+            str(tmp_path),
+            "1",
+            str(output),
+            "1",
+            "8",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode != 0 and "hc_head-reduced [T, D]" in proc.stderr
+    assert not list(output.glob("*.pt"))
+
 
 _SINGLE_STEP = {
     "max_num_batched_tokens": 8192,
@@ -98,8 +426,8 @@ def test_worker_script_delegates_the_strict_checks_and_stays_prefill_only():
     assert "generate_tokens" not in _TEACHER_WORKER_SCRIPT
     # Keys keep the layout they have always had: prefix, request, row.
     assert 'f"{key_prefix}_{req_counter}_{i}"' in script
-    # Without configured layers the store sizes its own host buffer, as it
-    # always has for Eagle3, and the worker imports nothing from AtomRL.
+    # Only explicit tap counts need AtomRL's buffer-sizing helper. Other
+    # worker paths may import AtomRL conditionally during setup.
     assert '"host_buffer_size":' not in script
     unconditional = [
         line

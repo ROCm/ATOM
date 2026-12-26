@@ -236,6 +236,7 @@ class RLHFModelRunner(
     def _find_decoder_layers_for_capture(self):
         candidates = (
             ("model.layers", self.model, ("model", "layers")),
+            ("model.model.layers", self.model, ("model", "model", "layers")),
             (
                 "language_model.model.layers",
                 self.model,
@@ -260,7 +261,7 @@ class RLHFModelRunner(
 
     def _find_model_attr(self, name):
         """`name` on the model or a module it wraps (`.model`), or None."""
-        module = self.model
+        module = getattr(self.model, "_orig_mod", self.model)
         for _ in range(8):
             found = getattr(type(module), name, None)
             if found is not None:
@@ -271,9 +272,9 @@ class RLHFModelRunner(
             module = inner
         return None
 
-    def _register_hidden_state_hooks(self) -> bool:
+    def _register_hidden_state_hooks(self, *, force_hooks: bool = False) -> bool:
         self._hooked_layer_ids: set[int] = set()
-        if self._model_forward_accepts_capture_arg():
+        if not force_hooks and self._model_forward_accepts_capture_arg():
             return False
 
         layers = self._find_decoder_layers_for_capture()
@@ -362,6 +363,12 @@ class RLHFModelRunner(
                 f"{self.label}: hidden-state export reads every prefill row; "
                 "launch with --no-decoder-swa-bounded-replay"
             )
+        get_exporter = self._find_model_attr("get_hidden_state_prefill_exporter")
+        self._prefill_export = (
+            get_exporter(self.config, self.prefill_token_graphs())
+            if get_exporter is not None
+            else None
+        )
         self._aux_layer_ids = set(aux_layer_ids)
         self._mooncake_store = self._build_hidden_state_store(mooncake_config)
         self._extract_mode = True
@@ -369,7 +376,9 @@ class RLHFModelRunner(
         self._captured_last_hidden_states: torch.Tensor | None = None
         self._hook_capture_enabled = False
         self._hook_captured_hidden_states: dict[int, torch.Tensor] = {}
-        self._use_hook_capture = self._register_hidden_state_hooks()
+        self._use_hook_capture = self._register_hidden_state_hooks(
+            force_hooks=self._prefill_export is not None
+        )
         logger.info(
             f"{self.label}: hidden states extraction enabled, "
             f"aux_layers={sorted(self._aux_layer_ids)}, "
@@ -396,7 +405,15 @@ class RLHFModelRunner(
                     self._hook_captured_hidden_states = {}
                     self._hook_capture_enabled = True
                     try:
-                        hidden_states = self.model(input_ids, positions)
+                        if self._prefill_export is None:
+                            hidden_states = last_hidden = self.model(
+                                input_ids, positions
+                            )
+                        else:
+                            forward_model = getattr(self.model, "_orig_mod", self.model)
+                            hidden_states, last_hidden = self._prefill_export(
+                                forward_model, input_ids, positions
+                            )
                     finally:
                         self._hook_capture_enabled = False
                     captured = self._hook_captured_hidden_states
@@ -411,8 +428,9 @@ class RLHFModelRunner(
                     else:
                         hidden_states = result
                         captured = {}
+                    last_hidden = hidden_states
                 self._captured_hidden_states = captured
-                self._captured_last_hidden_states = hidden_states.detach()
+                self._captured_last_hidden_states = last_hidden.detach()
                 return hidden_states
 
         return super().run_model(input_ids, batch)
