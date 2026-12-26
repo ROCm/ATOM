@@ -9,6 +9,7 @@ that the original recipes used is not on this branch.
 
 import ctypes
 import os
+import re
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -202,7 +203,8 @@ class Harness:
         def write(target, srcs, dsts, sizes):
             self.writes.append((srcs, dsts, sizes))
             for src, dst, n in zip(srcs, dsts, sizes):
-                source = byte_view([c._kv_staging, *self.src_views], src, n)
+                staging = [] if c._kv_staging is None else [c._kv_staging]
+                source = byte_view([*staging, *self.src_views], src, n)
                 byte_view(destinations, dst, n).copy_(source)
             if self.device.type == "cuda":
                 torch.cuda.synchronize()
@@ -267,6 +269,137 @@ def test_full_transfer_matches_the_consumers_head(stage, rank, offer):
         assert [x["seq"] for x in h.ready] == list(range(len(h.ready)))
         h.recv.stage_done(21, h.pp_rank, 3, True, h.req["_landed_slots"])
         assert h.finished == [(21, False)]
+
+
+@pytest.mark.parametrize("offer", [True, False])
+def test_the_send_stats_count_slots_and_descriptors(offer, caplog):
+    """Each staging slot counts as landed, or staged with no landing offer; each
+    write counts its descriptors and bytes; then a [PD-SEND] line restarts them."""
+    h = Harness(SINGLE, 0, offer=offer)
+    assert h.send([3, 1, 2], [2, 0, 3])
+    stats = h.c._send_stats
+    landed, slots = len(h.ready), len(h.writes)
+    assert (landed > 0) == offer
+    assert stats.slots == {
+        "landed": landed,
+        "credit": 0,
+        "small": 0,
+        "unoffered": slots - landed,
+    }
+    # A landed slot is one descriptor; a staged one, one a destination page run.
+    descriptors = sum(len(srcs) for srcs, _, _ in h.writes)
+    assert stats.descriptors == {
+        "landed": landed,
+        "staged": descriptors - landed,
+        "slot": 0,
+        "pages": 0,
+    }
+    assert stats.bytes == sum(sum(sizes) for _, _, sizes in h.writes)
+    stats.transfer(True, False)
+    stats._since -= mc.SEND_STATS_INTERVAL_S
+    with caplog.at_level("INFO", logger="atom"):
+        h.c._log_send_stats()
+    assert re.search(
+        r"\[PD-SEND\] tp0 dp0 pp0 3\d\.\ds: 1 transfers \(0 failed, 0 direct\); "
+        rf"slots {landed} landed, {slots - landed} staged \(0 credit miss, 0 small, "
+        rf"{slots - landed} unoffered\); descriptors/s \d+ landed, \d+ staged, "
+        r"0 slot, 0 pages; \d+\.\d\d GB/s",
+        caplog.text,
+    ), caplog.text
+    assert stats.transfers == stats.bytes == 0  # counts restart after the line
+
+
+def test_the_send_stats_count_a_transfer_that_wrote_pages_direct():
+    """A write labelled "block" leaves the KV pool unstaged: its transfer's
+    write-done counts it direct, and the next transfer starts uncounted."""
+    c = object.__new__(mc.MooncakeConnector)
+    c.pp_rank = 0
+    c.transfer_engine = SimpleNamespace(batch_transfer_sync_write=lambda *a: 0)
+    c._send_transfer.direct = False
+    assert c._rdma_write("cpu:1", [16, 32], [64, 96], [8, 8], 21, "block")
+    c._notify_transfer_result({}, success=True)
+    c._send_transfer.direct = False
+    c._notify_transfer_result({}, success=False)
+    stats = c._send_stats
+    assert (stats.transfers, stats.failed, stats.direct) == (2, 1, 1)
+    assert stats.descriptors["pages"] == 2 and stats.bytes == 16
+
+
+def test_a_chunked_transfer_does_not_inherit_a_direct_count():
+    """A send worker whose last transfer wrote pages direct starts a chunked one
+    uncounted: its write-done does not count direct unless it writes some."""
+    c, state, req, _, _ = protocol.producer()
+    c._send_transfer.direct = True  # left by this worker's previous transfer
+    seen = []
+    c._notify_transfer_result.side_effect = lambda *a, **kw: seen.append(
+        c._send_transfer.direct
+    )
+    c._execute_chunked_transfer({**req, "prompt_digest": b"other"}, state)
+    assert seen == [False]
+
+
+def test_the_transfer_state_builds_the_send_stats_before_any_worker():
+    """Send workers would race to build them lazily (an unlocked
+    cached_property), so the transfer state, built by both producers, holds
+    them; the cached_property is left only to test stand-ins."""
+    c = object.__new__(mc.MooncakeConnector)
+    c.is_producer, c.is_consumer = True, False
+    c._init_transfer_state()
+    assert isinstance(vars(c).get("_send_stats"), mc._SendStats)
+
+
+@pytest.mark.parametrize("reason", ["credit", "small"])
+def test_the_send_stats_say_why_an_offered_slot_was_staged(reason, monkeypatch):
+    """With scatter paused the landing credits run out (credit miss); a
+    transfer of fewer than LANDING_MIN_SLOTS slots does not land (small)."""
+    h = Harness(SINGLE, 0, pump=reason == "small")
+    if reason == "small":
+        monkeypatch.setattr(mc, "LANDING_MIN_SLOTS", 1 << 20)
+    assert h.send([3, 1, 2], [2, 0, 3])
+    slots = h.c._send_stats.slots
+    staged = len(h.writes) - len(h.ready)
+    assert staged > 0
+    assert slots == {
+        "landed": len(h.ready),
+        "credit": staged if reason == "credit" else 0,
+        "small": staged if reason == "small" else 0,
+        "unoffered": 0,
+    }
+
+
+def test_the_write_listener_logs_a_window_and_skips_an_idle_one(monkeypatch, caplog):
+    """The listener's idle wake closes a window no write-done closed; a window
+    with nothing counted restarts without a line."""
+    c = Harness(SINGLE, 0).c
+    c._side_channel_port = 0
+    c._publish_listener_state = lambda exc=None: None
+
+    class Stop(Exception):
+        pass
+
+    polls = []
+
+    def poll(timeout):
+        if polls:
+            raise Stop
+        polls.append(timeout)
+        return 0
+
+    sock = SimpleNamespace(poll=poll)
+    monkeypatch.setattr(mc, "zmq_socket_ctx", lambda *a, **kw: nullcontext(sock))
+    stats = c._send_stats
+    stats.transfer(True, False)
+    stats._since -= mc.SEND_STATS_INTERVAL_S
+    with caplog.at_level("INFO", logger="atom"), pytest.raises(Stop):
+        c._write_listener()
+    assert caplog.text.count("[PD-SEND] tp0 dp0 pp0") == 1, caplog.text
+    assert stats.transfers == 0
+    stats._since -= mc.SEND_STATS_INTERVAL_S
+    since = stats._since
+    with caplog.at_level("INFO", logger="atom"):
+        c._log_send_stats()
+    assert caplog.text.count("[PD-SEND]") == 1  # idle: no line
+    assert stats._since > since  # but the window restarted
 
 
 def check_chunks_use_receive_global_page_offsets_and_sequences(rank, cached, device):

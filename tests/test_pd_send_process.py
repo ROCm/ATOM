@@ -12,6 +12,7 @@ import ctypes
 import importlib.machinery
 import multiprocessing
 import os
+import re
 import signal
 import socket
 import sys
@@ -269,6 +270,25 @@ def prepare(
         return trace(h, done)
 
     return go
+
+
+def test_send_stats_count_a_direct_transfer_then_a_staged_one(monkeypatch, caplog):
+    """One send worker runs a transfer that writes its pages direct, then one
+    that stages them: one direct transfer, and its write-done logs the line."""
+    h = Harness(SINGLE, 0, offer=False)
+    go = prepare(h, monkeypatch, child=False)
+    staging, h.c._kv_staging = h.c._kv_staging, None
+    go()
+    h.c._kv_staging = staging
+    h.c._send_stats._since -= mc.SEND_STATS_INTERVAL_S
+    with caplog.at_level("INFO", logger="atom"):
+        got = go()
+    assert [d["success"] for d in got["done"]] == [True, True]
+    assert re.search(
+        r"\[PD-SEND\] tp0 dp0 pp0 \S+: 2 transfers \(0 failed, 1 direct\); "
+        r"slots 0 landed, [1-9]\d* staged",
+        caplog.text,
+    ), caplog.text
 
 
 def full_transfer(h, monkeypatch, **kwargs):
