@@ -1306,11 +1306,10 @@ class Scheduler:
         # pads or verifies. Gating this on `use_spec` left EAGLE's middle
         # chunks without `next_token_ids`: compute_draft_kv returned without
         # writing draft KV, and the DP alignment pass kept its dummy anchor.
-        # DSpark drafts from aux hidden states and does not read the successor.
+        # A block drafter (DSpark, DFlash2) drafts from aux hidden states and
+        # does not read the successor.
         block_profile = resolve_block_drafter_profile(spec_config)
-        self.drafter_needs_next_token = has_spec and (
-            block_profile is None or block_profile.needs_next_token
-        )
+        self.drafter_needs_next_token = has_spec and block_profile is None
         pp_size = getattr(config, "pipeline_parallel_size", 1)
         # Positions past `len(seq)` each forward's draft round writes KV to.
         # Allocated before the forward, with the step's own blocks: see
