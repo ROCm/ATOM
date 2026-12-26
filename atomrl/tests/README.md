@@ -113,7 +113,9 @@ docker run --rm --init \
   bash -c 'cd /workspace/ATOM/atomrl && python -m pytest -q -p no:cacheprovider -rfE tests/unit'
 ```
 
-Replace `tests/unit` with another path to run a subset. The command above does
+On this image, `unit/models/deepseek_v41/` also needs the options that the
+`unit-tests` example passes (see "Environment"). Replace `tests/unit` with another
+path to run a subset. The command above does
 not set `HF_HUB_OFFLINE`, so the GRPO test can download its config when the
 container has network access (`--network=host`). Set `-e HF_HUB_OFFLINE=1` to
 force cache-only behaviour.
@@ -121,7 +123,9 @@ force cache-only behaviour.
 ## Running
 
 ```bash
-# All unit and integration tests (the same command examples/examples.yaml uses)
+# All unit and integration tests. On a GPU whose AITER lacks ROCm/aiter#10302 or
+# #10303, add the --rootdir, --ignore and --deselect options of the unit-tests
+# example (examples/examples.yaml).
 cd atomrl && python3 -m pytest tests/unit tests/integration -q -p no:cacheprovider -rfE
 
 # One file

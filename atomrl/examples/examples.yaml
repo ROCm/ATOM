@@ -32,6 +32,7 @@ examples:
     command: >-
       cd {atomrl} && PYTHONPATH={atomrl}:$PYTHONPATH
       python3 -m pytest tests/unit tests/integration -q -p no:cacheprovider -rfE
+      --rootdir={atomrl}
       --ignore=tests/unit/models/deepseek_v41/test_sparse_attention_kernel.py
       --ignore=tests/unit/models/deepseek_v41/test_mhc_kernel.py
       --deselect "tests/unit/models/deepseek_v41/test_model_gpu.py::test_the_model_on_a_gpu_is_the_one_on_the_cpu[SPARSE_ATTENTION_KERNEL]"

@@ -197,7 +197,10 @@ def test_the_routing_and_the_sparse_attention_select_through_ops_topk(
     with torch.no_grad():
         model(_ids(3))
 
-    assert calls
+    gates = [TINY["n_activated_experts"]] * TINY["n_layers"]
+    indexers = [TINY["index_topk"]] * len(TINY["index_source_layers"])
+    candidates = [TINY["candidate_topk_blocks"]]
+    assert sorted(calls) == sorted(gates + indexers + candidates)
 
 
 def test_chunking_the_queries_changes_no_logit(model, monkeypatch):
