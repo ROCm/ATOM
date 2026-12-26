@@ -487,6 +487,7 @@ def allocate(self, seq: Sequence):
    - `kv.claim(block_id)`: `ref_count += 1` if live, otherwise take it off the free list with its contents intact. Deliberately not `kv.allocate`, whose reset would drop the hash and destroy the entry for everyone else.
    - A hash evicted since the probe stops the claim there and lowers the cached count to what was claimed.
 2. The rest of the block table is fresh blocks (`_fresh_block`: `kv.pop()` then `kv.allocate()`), and `seq.num_cached_tokens` is the cached blocks times the hash block size.
+   - They go into the table in ascending id order (`_append_fresh_blocks`), not in the order the pool hands them out: the pool still hands out, and evicts, the same blocks in the same order; only which empty position each one takes changes. Pool order is vacant blocks lowest first and cached ones by release, and `deallocate` releases a table tail first, so a recycled request's blocks come back descending. A P/D transfer merges only blocks whose ids step by one on both ends (MoRIIO's `merge_contiguous_blocks`, Mooncake's `_block_runs`), so one end ascending where the other descends would move one segment per block and region.
 3. Full blocks are registered after their forward by `hash_blocks` (`kv.publish(block_id, h, token_ids)`), which also revokes another hash the block was still indexed under: indexed content never changes.
 
 **Per-request cache allocation (if `seq.has_per_req_cache`):**

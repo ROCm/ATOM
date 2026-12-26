@@ -342,6 +342,11 @@ class BlockManager:
         self._admission_walks: WeakKeyDictionary[Sequence, _PrefixWalk] = (
             WeakKeyDictionary()
         )
+        # The table position each leased block was claimed at (`_lease`). A
+        # lease reaches `free_leased_blocks` as a set of ids, which has no
+        # order of its own; this is the order it is released in. One entry a
+        # block id at most, rewritten by the block's next lease.
+        self._lease_positions: dict[int, int] = {}
 
         kv_events = getattr(config, "kv_events_config", None)
         self._events_enabled: bool = bool(kv_events and kv_events.enable)
@@ -881,6 +886,42 @@ class BlockManager:
         if self.swa is not None:
             self.swa.invalidate(block_id)
         return block_id
+
+    def _append_fresh_blocks(self, block_table, count: int) -> None:
+        """Append `count` fresh blocks (`_fresh_block`) to `block_table`, in
+        ascending id order.
+
+        The pool hands out the same blocks in the same order as before, one
+        `_fresh_block` each, so which blocks an admission takes and what that
+        evicts do not change; only the table position each one takes does,
+        and none of them holds anything yet: the forward writes a position's
+        KV into whichever block sits there.
+
+        Left in pool order, an admission's fresh ids run whichever way the
+        pool's internals hand them out: vacant blocks lowest id first, cached
+        ones in release order, and `deallocate` frees a table tail first, so a
+        finished request's blocks come back as a descending run (broken where
+        a prefix hit took one back). A P/D transfer pairs the producer's table
+        with the consumer's by position and merges only pairs whose ids step by
+        +1 on both ends (MoRIIO's `merge_contiguous_blocks`, Mooncake's
+        `_block_runs`), so once a pool has recycled, a run that ascends on one
+        end where it descends on the other moves as one transfer segment per
+        block and region. With both tables ascending, a transfer needs at most
+        `1 + gaps(src ids) + gaps(dst ids)` segments a region (registered
+        memory chunk boundaries apart), where `gaps` counts the breaks between
+        consecutive ids of a set; no order of the same blocks needs fewer than
+        `1 + max` of the two, so this is within a factor of two of the best.
+        """
+        fresh: list[int] = []
+        try:
+            for _ in range(count):
+                fresh.append(self._fresh_block())
+        finally:
+            # What was taken goes into the table even when a later block could
+            # not be, as one append per block left it, so `deallocate` frees it.
+            # `extend` adds past the end: the table keeps its `version`.
+            fresh.sort()
+            block_table.extend(fresh)
 
     def disown_claimed_prefix(self, seq: Sequence, keep_blocks: int = 0) -> bool:
         """Make this seq's claimed canonical prefix private, in place.
@@ -2582,9 +2623,9 @@ class BlockManager:
                 seq,
                 self._state_resume_hash(seq, seq.offload_joint.boundary_hash, hit_hash),
             )
-        self.kv.prepare(self.num_pool_blocks(len(seq)) - len(seq.block_table))
-        for _ in range(len(seq.block_table), self.num_pool_blocks(len(seq))):
-            seq.block_table.append(self._fresh_block())
+        fresh = self.num_pool_blocks(len(seq)) - len(seq.block_table)
+        self.kv.prepare(fresh)
+        self._append_fresh_blocks(seq.block_table, fresh)
         seq.num_cached_tokens = num_cached_blocks * hbs
 
         # Per-request cache: claim this seq's slot indices from the
@@ -4450,15 +4491,25 @@ class BlockManager:
                 "partial PAGE deallocation is unsupported for per-request "
                 "state without an explicit connector safety capability"
             )
-        table = set(seq.block_table)
-        unknown = set(protected_block_ids) - table
+        positions = {block_id: i for i, block_id in enumerate(seq.block_table)}
+        unknown = set(protected_block_ids) - positions.keys()
         if unknown:
             raise ValueError(
                 f"cannot lease blocks not owned by seq {seq.id}: {sorted(unknown)}"
             )
         for block_id in protected_block_ids:
-            self.kv.claim(block_id)
+            self._lease(block_id, positions[block_id])
         self.deallocate(seq)
+
+    def _lease(self, block_id: int, position: int) -> None:
+        """Take one lease share of `block_id`, which sits at `position` of its
+        request's table, for `free_leased_blocks` to give back.
+
+        A block that two leases hold has one position: a hashed block's content
+        fixes its place in the prompt, and an unhashed one has a single owner.
+        """
+        self.kv.claim(block_id)
+        self._lease_positions[block_id] = position
 
     def acquire_offload_prefix(
         self,
@@ -4517,7 +4568,7 @@ class BlockManager:
             block = self.kv.block(block_id)
             if block.hash != block_hash or block.token_bytes != token_ids.tobytes():
                 break
-            self.kv.claim(block_id)
+            self._lease(block_id, index)
             claimed.append(block_id)
             block_ids[index] = block_id
             available_end = (index + 1) * hbs
@@ -4536,8 +4587,16 @@ class BlockManager:
         exactly one of `take_source_safe_releases` / `reclaim_stale_leases` for
         one lease -- calling this twice for the same ID double-frees the block,
         same as calling `BlockPool.free` twice would.
+
+        The blocks go back deepest table position first (`_lease`), as
+        `deallocate` releases a table: the tail is the least reusable content,
+        so the pool spends it first. The connector hands the ids over as a set,
+        whose own order follows the ids rather than the table.
         """
-        self.kv.free_many(block_ids)
+        positions = self._lease_positions
+        self.kv.free_many(
+            sorted(block_ids, key=lambda b: (positions.get(b, -1), b), reverse=True)
+        )
 
     def _swa_gated_hit(
         self,
