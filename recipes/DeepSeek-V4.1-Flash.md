@@ -263,12 +263,24 @@ checkpoint with its dense linears stored as per-channel FP8.
   group32 GEMM query) and [#8178](https://github.com/ROCm/aiter/pull/8178)
   (the clamped per-channel FP8 MoE at this checkpoint's 576-wide TP4
   intermediate). The pin above has both.
+- **Prefill all-reduce.** `AITER_QUICK_REDUCE_QUANTIZATION=INT4` enables
+  AITER's lossy INT4 quick reduce for eligible prefill messages. Decode
+  messages in this recipe stay below the size threshold.
+
+  A separate TP4 benchmark used 16K chunks and had prefix cache hits.
+  At 32K, the estimated change in mean TTFT with INT4 versus the default
+  was -3.45% (95% CI: -9.08% to +2.18%). Excluding runs with high host
+  load changed that estimate to -5.4%. The filtered 8K result was within
+  measurement noise (-2.4%, 95% CI: -5.1% to +0.3%). The 64K estimate
+  (-5.55%) was based on only two service runs per setting. These figures
+  do not measure cold-cache TTFT for the 8K-chunk launch below.
 
 TP4 (add `--method dspark --num-speculative-tokens 5` for DSpark):
 
 ```bash
 HIP_VISIBLE_DEVICES=0,1,2,3 OMP_NUM_THREADS=4 \
 AITER_REUSE_IDENTICAL_COMM_GROUPS=1 HF_HUB_OFFLINE=1 \
+AITER_QUICK_REDUCE_QUANTIZATION=INT4 \
 python3 -m atom.entrypoints.openai_server \
   --model <FP4PTPC checkpoint> --trust-remote-code \
   --server-port 8000 -tp 4 \
