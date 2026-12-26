@@ -2,24 +2,23 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""The fused mHC kernels against the model's own `Block.hc_mixes`, `Block.hc_pre` and `_hc_post`
-(forward) and against the same arithmetic in float64 (gradients), at DeepSeek-V4.1's hc 4,
-20 Sinkhorn iterations and epsilons.
+"""The hyper-connections through AITER's `mhc_pre_dsv4` and `mhc_post_dsv4` against the model's own
+`Block.hc_mixes`, `Block.hc_pre` and `_hc_post` (forward) and against the same arithmetic in float64
+(gradients), at DeepSeek-V4.1's hc 4, 20 Sinkhorn iterations and epsilons.
 
-On a host without a GPU they run under Triton's interpreter (TRITON_INTERPRET=1)."""
+Without a GPU the ops are replaced by their contracts in the model's own arithmetic, which leaves
+what `lumen.kernels.dsv41.mhc` does around them."""
 
-import os
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
+from atomrl.lumen.kernels.dsv41.mhc import hc_mix_pre, hc_post
 from atomrl.models.deepseek_v41.model import Block, _hc_post
 
-triton = pytest.importorskip("triton")
-if not torch.cuda.is_available() and os.environ.get("TRITON_INTERPRET") != "1":
-    pytest.skip("needs a GPU, or TRITON_INTERPRET=1", allow_module_level=True)
-
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+OPS = "aiter.ops.triton.fusions.mhc"
 HC, ITERS, NORM_EPS, HC_EPS = 4, 20, 1e-20, 1e-6
 
 
@@ -35,6 +34,42 @@ def _inputs(b=2, s=37, d=512, seed=0, grads=False):
     for t in tensors[:2] + (tensors[2:] if grads else []):
         t.requires_grad_()
     return tensors
+
+
+@pytest.fixture(autouse=True)
+def ops_or_contracts(monkeypatch):
+    if DEVICE == "cuda":
+        return pytest.importorskip(OPS)
+
+    def flat32(*tensors):
+        assert all(t.is_contiguous() and t.dtype == torch.float32 for t in tensors)
+
+    def mhc_pre_dsv4(residual, fn, scale, base, *, pre_mix, **settings):
+        flat32(fn, scale, base, pre_mix)
+        assert residual.dim() == 3 and residual.is_contiguous()
+        assert settings == {
+            "rms_eps": NORM_EPS,
+            "hc_pre_eps": HC_EPS,
+            "hc_sinkhorn_eps": HC_EPS,
+            "sinkhorn_repeat": ITERS,
+        }
+        layer, pre, post, comb = (
+            t[0] for t in _reference(residual[None], pre_mix[None], fn, scale, base)
+        )
+        return post[..., None], comb, layer, pre
+
+    def mhc_post_dsv4(layer_input, residual, post_mix, comb_mix):
+        flat32(post_mix, comb_mix)
+        args = (layer_input, residual, post_mix, comb_mix)
+        return _hc_post(*(t[None] for t in args))[0]
+
+    module = ModuleType(OPS)
+    module.mhc_pre_dsv4, module.mhc_post_dsv4 = mhc_pre_dsv4, mhc_post_dsv4
+    names = OPS.split(".")
+    for n in range(1, len(names)):
+        name = ".".join(names[:n])
+        monkeypatch.setitem(sys.modules, name, ModuleType(name))
+    monkeypatch.setitem(sys.modules, OPS, module)
 
 
 def _reference(x, pre_mix, fn, scale, base):
@@ -82,8 +117,6 @@ def _assert_near(got, want, rtol, what):
 
 @pytest.mark.parametrize("d", [512, 5120])
 def test_mix_pre_forward_is_the_models(d):
-    from atomrl.lumen.kernels.dsv41.mhc import hc_mix_pre
-
     x, pre_mix, fn, scale, base = _inputs(d=d, s=37 if d == 512 else 9)
     with torch.no_grad():
         want = _reference(x, pre_mix, fn, scale, base)
@@ -98,8 +131,6 @@ def test_mix_pre_forward_is_the_models(d):
 
 @pytest.mark.parametrize("params", [False, True])
 def test_mix_pre_gradients_are_the_float64_ones(params):
-    from atomrl.lumen.kernels.dsv41.mhc import hc_mix_pre
-
     inputs = _inputs(grads=params)
     wanted = [t for t in inputs if t.requires_grad]
     g = torch.Generator().manual_seed(1)
@@ -115,8 +146,6 @@ def test_mix_pre_gradients_are_the_float64_ones(params):
 
 
 def test_mix_pre_takes_unused_outputs():
-    from atomrl.lumen.kernels.dsv41.mhc import hc_mix_pre
-
     x, pre_mix, fn, scale, base = _inputs()
     out, _, _, comb = hc_mix_pre(x, pre_mix, fn, scale, base, NORM_EPS, HC_EPS, ITERS)
     (out.float().sum() + comb.sum()).backward()
@@ -125,8 +154,6 @@ def test_mix_pre_takes_unused_outputs():
 
 @pytest.mark.parametrize("d", [1024, 5120])
 def test_post_is_the_models_and_its_gradients_the_float64_ones(d):
-    from atomrl.lumen.kernels.dsv41.mhc import hc_post
-
     g = torch.Generator().manual_seed(2)
     b, s = 2, 11
     x = torch.randn(b, s, d, generator=g).to(torch.bfloat16)
@@ -144,22 +171,3 @@ def test_post_is_the_models_and_its_gradients_the_float64_ones(d):
     got = _backward(hc_post(*inputs), dy, inputs)
     for name, gt, wt in zip(("dx", "dresidual", "dpost", "dcomb"), got, want):
         _assert_near(gt, wt, 1.6e-2 if gt.dtype == torch.bfloat16 else 1e-4, name)
-
-
-def test_shapes_the_kernels_would_read_out_of_bounds_are_refused():
-    from atomrl.lumen.kernels.dsv41 import mhc
-
-    x, pre_mix, fn, scale, base = _inputs(b=1, s=2, d=64)
-    settings = (NORM_EPS, HC_EPS, ITERS)
-    for bad_x, bad_fn in ((x[:, :, :2], fn), (x, fn[:12]), (x, fn[:, :-64])):
-        with pytest.raises(ValueError, match="hc_mix_pre takes hc 4"):
-            mhc.hc_mix_pre(bad_x, pre_mix, bad_fn, scale, base, *settings)
-    narrow = x[..., :40]
-    with pytest.raises(ValueError, match="D a multiple of 64, got 40"):
-        mhc.hc_mix_pre(narrow, pre_mix, fn[:, : HC * 40], scale, base, *settings)
-    post, comb = torch.ones(1, 2, HC), torch.ones(1, 2, HC, HC)
-    with pytest.raises(ValueError, match="hc_post takes hc 4"):
-        mhc.hc_post(x[:, :, 0], x[:, :, :2], post, comb)
-    wide = torch.zeros(1, 2, HC, 520)
-    with pytest.raises(ValueError, match="D a multiple of 512, got 520"):
-        mhc.hc_post(wide[:, :, 0], wide, post, comb)

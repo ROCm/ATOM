@@ -241,15 +241,15 @@ def _atom_mhc_seam():
     return pre_delayed, pack_mhc_fn
 
 
-# The sparse attention, forward and backward, runs as the fused Triton kernels of
-# `lumen.kernels.dsv41.sparse_attention` (P rounded to bf16 before P.V, as ATOM's kernel does) instead of this
-# module's fp32 gather. A log-prob forward still takes ATOM's kernel when `LOGPROB_ATTENTION` says
-# so.
+# The sparse attention, forward and backward, runs through AITER's fused kernels
+# (`lumen.kernels.dsv41.sparse_attention`; P rounded to bf16 before P.V, as ATOM's kernel does)
+# instead of this module's fp32 gather. A log-prob forward still takes ATOM's kernel when
+# `LOGPROB_ATTENTION` says so.
 SPARSE_ATTENTION_KERNEL = False
 
 # The hyper-connections (hc_pre with the mixes and Sinkhorn of the same residual, hc_post), forward
-# and backward, run as the fused Triton kernels of `lumen.kernels.dsv41.mhc` instead of ~100 small ops a call. A
-# log-prob forward through ATOM's seams (`LOGPROB_MHC`) is not affected.
+# and backward, run through AITER's fused kernels (`lumen.kernels.dsv41.mhc`) instead of ~100 small
+# ops a call. A log-prob forward through ATOM's seams (`LOGPROB_MHC`) is not affected.
 MHC_KERNEL = False
 
 

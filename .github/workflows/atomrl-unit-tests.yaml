@@ -171,13 +171,6 @@ jobs:
       - run: >-
           python -m pytest atomrl/tests/unit
           -m "not gpu and not multigpu" -q
-      - name: Run DeepSeek-V4.1's Triton kernels under the interpreter
-        env:
-          TRITON_INTERPRET: "1"
-        run: >-
-          python -m pytest -q
-          atomrl/tests/unit/models/deepseek_v41/test_mhc_kernel.py
-          atomrl/tests/unit/models/deepseek_v41/test_sparse_attention_kernel.py
 
   lumen-cpu:
     name: Lumen CPU (Python ${{ matrix.python-version }})
