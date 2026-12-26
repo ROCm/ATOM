@@ -1,28 +1,30 @@
 # SPDX-License-Identifier: MIT
-"""DeepSeek-V4.1 on the ATOM plugin, SGLang 0.5.23: copy an EXTEND's PAGE
+"""DeepSeek-V4.1 on the ATOM plugin, SGLang 1.0.0: copy an EXTEND's PAGE
 rows to the host right after SGLang allocated them.
 
-``ScheduleBatch.prepare_for_extend`` calls ``alloc_for_extend(self)``, which
-allocates the batch's KV pages and writes them into ``req_to_token`` on the
-scheduler's current stream (under overlap, the schedule stream, which does
-not wait for the forward stream). The wrapper calls the original unchanged
-and then queues `deepseek_v41_bridge.read_v41_extend_rows_at_alloc`: a D2H of
-those rows on the same stream, after that write (`ExtendRowRead`). The
-staging of the batch takes it instead of reading the rows back behind the
-step in flight. It changes no SGLang value: the tuple it returns is the
-original's.
+``ScheduleBatch.prepare_for_extend`` calls ``alloc_for_extend(self)``. On
+1.0.0 that helper lives in ``sglang.srt.mem_cache.allocation`` and is
+re-exported / used through ``schedule_batch``; the wrapper is installed on
+both names so either lookup sees it. It allocates the batch's KV pages and
+writes them into ``req_to_token`` on the scheduler's current stream (under
+overlap, the schedule stream, which does not wait for the forward stream).
+The wrapper calls the original unchanged and then queues
+`deepseek_v41_bridge.read_v41_extend_rows_at_alloc`: a D2H of those rows on
+the same stream, after that write (`ExtendRowRead`). The staging of the
+batch takes it instead of reading the rows back behind the step in flight.
+It changes no SGLang value: the tuple it returns is the original's.
 
 Switch: ``ATOM_SGLANG_V41_EXTEND_ROWS_AT_ALLOC=0`` (`deepseek_v41_envs`) keeps
 the read-back, which the staging takes anyway for a batch the copy does not
 match (a MIXED batch, one that never ran), so no code stays alive for the
-switch alone. Shape guard: ``schedule_batch.alloc_for_extend(batch)``
-returning ``(out_cache_loc, req_pool_indices_device, req_pool_indices_cpu)``;
-anything else keeps the read-back and logs why (the plugin runs on SGLang
-0.5.23 only: `sglang_version_guard` refuses any other at launch, before this
-installs). With radix cache on the copy is
-taken too: it holds a hit's prefix pages, which the allocation writes into the
-row with the extend's own, and a radix checkpoint of one of its rows after the
-copy refuses it (`ExtendRowRead.take`, the slot's `HostPageRows` generation).
+switch alone. Shape guard: ``allocation.alloc_for_extend(batch)`` returning
+``(out_cache_loc, req_pool_indices_device, req_pool_indices_cpu)``; anything
+else keeps the read-back and logs why (the plugin runs on SGLang 1.0.0 only:
+`sglang_version_guard` refuses any other at launch, before this installs).
+With radix cache on the copy is taken too: it holds a hit's prefix pages,
+which the allocation writes into the row with the extend's own, and a radix
+checkpoint of one of its rows after the copy refuses it
+(`ExtendRowRead.take`, the slot's `HostPageRows` generation).
 """
 
 from __future__ import annotations
@@ -43,10 +45,10 @@ logger = logging.getLogger("atom")
 _RETURN_NEEDLE = "return out_cache_loc, req_pool_indices_device, req_pool_indices_cpu"
 
 
-def _upstream_shape_error(schedule_batch) -> str | None:
-    function = getattr(schedule_batch, "alloc_for_extend", None)
+def _upstream_shape_error(allocation) -> str | None:
+    function = getattr(allocation, "alloc_for_extend", None)
     if function is None:
-        return "schedule_batch.alloc_for_extend is missing"
+        return "allocation.alloc_for_extend is missing"
     function = inspect.unwrap(function)
     if list(inspect.signature(function).parameters) != ["batch"]:
         return "alloc_for_extend no longer takes (batch)"
@@ -70,11 +72,12 @@ def install_v41_extend_rows_at_alloc_patch() -> bool:
         )
         return False
     from sglang.srt.managers import schedule_batch
+    from sglang.srt.mem_cache import allocation
 
-    original = schedule_batch.alloc_for_extend
+    original = allocation.alloc_for_extend
     if getattr(original, "_atom_v41_extend_rows", False):
         return True
-    reason = _upstream_shape_error(schedule_batch)
+    reason = _upstream_shape_error(allocation)
     if reason is not None:
         logger.warning(
             "ATOM DeepSeek-V4.1: EXTEND PAGE rows at allocation not installed "
@@ -93,10 +96,12 @@ def install_v41_extend_rows_at_alloc_patch() -> bool:
         return out
 
     alloc_for_extend._atom_v41_extend_rows = True
+    allocation.alloc_for_extend = alloc_for_extend
+    # prepare_for_extend resolves the name through schedule_batch's import.
     schedule_batch.alloc_for_extend = alloc_for_extend
     logger.info(
         "ATOM DeepSeek-V4.1: EXTEND PAGE rows copied at allocation (after "
-        "schedule_batch.alloc_for_extend; sglang %s)",
+        "allocation.alloc_for_extend; sglang %s)",
         sglang_version(),
     )
     return True

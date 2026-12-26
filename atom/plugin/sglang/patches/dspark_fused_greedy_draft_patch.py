@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
-"""DeepSeek-V4.1 DSpark on the ATOM plugin, SGLang 0.5.23: a greedy draft
+"""DeepSeek-V4.1 DSpark on the ATOM plugin, SGLang 1.0.0: a greedy draft
 (``SGLANG_DSPARK_USE_GREEDY_DRAFT=1``) folded into the draft CUDA graph runs
 ATOM's sharded fused Markov argmax instead of SGLang's Markov chain.
 
@@ -24,7 +24,7 @@ declines (`atom_v41_greedy_draft_block` returns None) run the original
 
 Shape guard: the sampler attributes this reads and the source shape of
 ``_markov_block`` / ``draft_markov_block``; where they differ, the original
-stays and one line logs why. The plugin runs on SGLang 0.5.23 only
+stays and one line logs why. The plugin runs on SGLang 1.0.0 only
 (`sglang_version_guard` refuses any other at launch, before this installs).
 """
 

@@ -145,8 +145,19 @@ def prepare_layer(
     """Allocate every layer once, then return this pool index's stable views."""
     global _LOGGED
     install_sglang_replayssm_commit()
-    # TARGET_VERIFY already called mamba2_layer_cache, which gets this index
-    # through mamba2_layer_index and performs the layer's HiCache wait.
+    # TARGET_VERIFY already called mamba2_layer_cache (0.5.x wait is inside
+    # mamba2_layer_index). On 1.0.0 that helper is gone, so wait here before
+    # indexing mamba_map; do not call mamba2_layer_index again.
+    if getattr(pool, "mamba2_layer_index", None) is None:
+        from atom.plugin.sglang.attention_backend.attention_gdn import (
+            _wait_hicache_mamba_layer,
+        )
+
+        _wait_hicache_mamba_layer(
+            pool,
+            layer_num,
+            token_to_kv_pool=getattr(pool, "token_to_kv_pool", None),
+        )
     layer_index = pool.mamba_map[layer_num]
     temporal = pool.mamba_pool.mamba_cache.temporal
     cache_len = _cache_len(max_query_len)
@@ -493,8 +504,13 @@ def _materialize_track_states(
         return
     pool = linear.req_to_token_pool
     # Keep each live accessor's HiCache wait before reading the shared storage.
+    from atom.plugin.sglang.attention_backend.attention_gdn import (
+        _mamba2_layer_index,
+    )
+
+    token_to_kv_pool = getattr(linear, "token_to_kv_pool", None)
     for layer_num in pool.mamba_map:
-        pool.mamba2_layer_index(layer_num)
+        _mamba2_layer_index(pool, layer_num, token_to_kv_pool=token_to_kv_pool)
     temporal = pool.mamba_pool.mamba_cache.temporal
     layers, slots = temporal.shape[:2]
     if temporal.shape[:2] != ring[0].shape[:2]:

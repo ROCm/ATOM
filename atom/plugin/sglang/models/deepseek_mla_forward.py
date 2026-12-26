@@ -65,7 +65,13 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
     per_tensor_quant_mla_fp8,
     per_token_group_quant_mla_deep_gemm_masked_fp8,
 )
-from sglang.srt.utils import bind_or_assign, get_bool_env_var
+from sglang.srt.utils import get_bool_env_var
+
+try:
+    # SGLang 1.0.0 moved bind_or_assign out of srt.utils.
+    from sglang.srt.models.utils import bind_or_assign
+except ImportError:  # pragma: no cover - 0.5.x
+    from sglang.srt.utils import bind_or_assign
 
 if TYPE_CHECKING:
     from atom.models.deepseek_v2 import DeepseekV2MLAAttention

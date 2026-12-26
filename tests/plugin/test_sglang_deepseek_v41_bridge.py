@@ -10,7 +10,7 @@ scheduled-batch protocol (block tables read off ``req_to_token`` at
 256-token pages, STATE slot == ``req_pool_idx``), and SGLang's KV pool is
 replaced by a proxy whose bytes are ATOM's CSA2 arena and whose size is priced
 from the V4.1 geometry. All of it runs here on CPU against a real
-``V41PoolGeometry`` and SGLang 0.5.23's own classes; the module skips without
+``V41PoolGeometry`` and SGLang 1.0.0's own classes; the module skips without
 SGLang (the bridge imports it). No checkpoint is read.
 """
 
@@ -22,7 +22,7 @@ import numpy as np
 import pytest
 import torch
 
-pytest.importorskip("sglang", reason="the bridge runs against SGLang 0.5.23")
+pytest.importorskip("sglang", reason="the bridge runs against SGLang 1.0.0")
 
 import sglang.srt.layers.attention.base_attn_backend
 import sglang.srt.mem_cache.base_swa_memory_pool
@@ -329,6 +329,9 @@ class TestLaunchContract:
         ("field", "value", "match"),
         [
             ("enable_dp_attention", True, "DP attention"),
+            ("attn_dp_size", 2, "DP attention"),
+            # 1.0.0 scale joiner: attn_dp_enabled with attn_dp_size still 1.
+            ("attn_dp_enabled", True, "DP attention"),
             ("dcp_size", 2, "decode context parallelism"),
             # SGLang would gather attention inputs the model does not read,
             # and align its graph buckets past the builder.
@@ -373,12 +376,12 @@ class TestLaunchContract:
             (v41_prefill_token_graph_patch, "install_v41_prefill_token_graph_patch"),
         ):
             monkeypatch.setattr(module, name, rewired)
-        # Deliberate mismatch: 0.5.22 is the previous pin and must be refused.
-        # The accept path is exercised right after with 0.5.23.
-        monkeypatch.setattr(sglang_version_guard, "sglang_version", lambda: "0.5.22")
-        with pytest.raises(ValueError, match=r"this SGLang \(sglang 0\.5\.22"):
-            bridge.install_deepseek_v41_proxy_pool_patch()
+        # Deliberate mismatch: 0.5.23 is the previous pin and must be refused.
+        # The accept path is exercised right after with 1.0.0.
         monkeypatch.setattr(sglang_version_guard, "sglang_version", lambda: "0.5.23")
+        with pytest.raises(ValueError, match=r"this SGLang \(sglang 0\.5\.23"):
+            bridge.install_deepseek_v41_proxy_pool_patch()
+        monkeypatch.setattr(sglang_version_guard, "sglang_version", lambda: "1.0.0")
         sglang_version_guard.refuse_unsupported_sglang()
 
     def test_moe_fields_are_where_sglang_publishes_them(self, real_sglang):
@@ -1037,40 +1040,46 @@ class TestExtendRowsAtAlloc:
 class TestExtendRowsAtAllocPatch:
     def test_wraps_alloc_for_extend_once_and_copies_after_it(self, monkeypatch):
         from sglang.srt.managers import schedule_batch
+        from sglang.srt.mem_cache import allocation
 
         from atom.plugin.sglang.patches import v41_extend_rows_at_alloc_patch as patch
 
-        assert patch._upstream_shape_error(schedule_batch) is None
+        assert patch._upstream_shape_error(allocation) is None
         calls = []
-        original = schedule_batch.alloc_for_extend
+        original = allocation.alloc_for_extend
 
         def fake_alloc(batch):
             calls.append("alloc")
             return "loc", "dev", "cpu"
 
         fake_alloc.__wrapped__ = original
-        monkeypatch.setattr(schedule_batch, "alloc_for_extend", fake_alloc)
+        monkeypatch.setattr(allocation, "alloc_for_extend", fake_alloc)
         monkeypatch.setattr(
             bridge,
             "read_v41_extend_rows_at_alloc",
             lambda batch, dev, cpu: calls.append(("read", batch, dev, cpu)),
         )
         assert patch.install_v41_extend_rows_at_alloc_patch()
-        wrapped = schedule_batch.alloc_for_extend
+        wrapped = allocation.alloc_for_extend
+        assert schedule_batch.alloc_for_extend is wrapped
         assert patch.install_v41_extend_rows_at_alloc_patch()
+        assert allocation.alloc_for_extend is wrapped
         assert schedule_batch.alloc_for_extend is wrapped
         assert wrapped("b") == ("loc", "dev", "cpu")
         assert calls == ["alloc", ("read", "b", "dev", "cpu")]
 
     def test_kill_switch_and_shape_guard(self, monkeypatch):
         from sglang.srt.managers import schedule_batch
+        from sglang.srt.mem_cache import allocation
 
         from atom.plugin.sglang.patches import v41_extend_rows_at_alloc_patch as patch
 
-        original = schedule_batch.alloc_for_extend
+        original_allocation = allocation.alloc_for_extend
+        original_schedule = schedule_batch.alloc_for_extend
         monkeypatch.setenv("ATOM_SGLANG_V41_EXTEND_ROWS_AT_ALLOC", "0")
         assert not patch.install_v41_extend_rows_at_alloc_patch()
-        assert schedule_batch.alloc_for_extend is original
+        assert allocation.alloc_for_extend is original_allocation
+        assert schedule_batch.alloc_for_extend is original_schedule
         monkeypatch.delenv("ATOM_SGLANG_V41_EXTEND_ROWS_AT_ALLOC")
 
         def returns_two(batch):
