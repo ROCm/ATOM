@@ -195,8 +195,8 @@ jobs:
       - name: Check vendored ext-proc protos
         run: python3 atom/mesh/proto/vendor_ext_proc.py --check
 
-      # Nothing else builds the optional ext-proc feature or its protox
-      # codegen; checking it, its tests included, keeps that path compiling.
+      # The optional ext-proc feature and its protox codegen. The next step runs
+      # ext_proc_tests; this check keeps every other test target compiling.
       - name: Check atomesh with ext-proc
         run: |
           set -euo pipefail
@@ -204,6 +204,16 @@ jobs:
             --manifest-path atom/mesh/Cargo.toml \
             --target-dir atom/mesh/mocker/target/mesh \
             --profile ci --features ext-proc --tests
+
+      # The ext-proc integration tests: the Envoy ext-proc service end to end,
+      # its prefill charge and release on the worker's load guard included.
+      - name: Run atomesh ext-proc tests
+        run: |
+          set -euo pipefail
+          cargo test \
+            --manifest-path atom/mesh/Cargo.toml \
+            --target-dir atom/mesh/mocker/target/mesh \
+            --profile ci --features ext-proc --test ext_proc_tests
 
       # The atomesh wheel is the router alone: every default feature but
       # `python`, the token bridge and its pyo3, so that it links no libpython
