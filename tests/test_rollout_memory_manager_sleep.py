@@ -69,6 +69,7 @@ class _Runner(MemoryManagerMixin, WeightUpdaterMixin):
         self.h2d_owner = PublicationOwner(self.device)
         self.label = "test"
         self.enforce_eager = enforce_eager
+        self.memory_plan = None  # ATOM_KV_MEMORY_PLAN off
         self.config = atom_config_double(
             num_kvcache_blocks=7,
             enforce_eager=enforce_eager,

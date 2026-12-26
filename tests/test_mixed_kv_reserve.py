@@ -1945,3 +1945,56 @@ def test_the_torch_cap_gets_the_profiled_activation_peak(monkeypatch, runner_mod
     monkeypatch.setenv("ATOM_TORCH_CAP_HEADROOM_GIB", "6")
     runner._cap_torch_allocator(5 << 30)
     assert seen == [(6.0, 12 << 30, 5 << 30)]
+
+
+def test_the_memory_plan_sizes_the_pool_and_reaches_the_settle_and_report(
+    monkeypatch, runner_module
+):
+    """`ATOM_KV_MEMORY_PLAN=1` through `get_num_blocks`: the plan replaces the
+    formula's budget, and the plan it saves is the one the settle checks and the
+    stage reports."""
+    import torch
+
+    from atom.model_engine.memory_plan import DeviceMemory, StageMemoryReport
+
+    gib = 1 << 30
+    runner, _ = _budgeted_runner(
+        monkeypatch,
+        runner_module,
+        paged_state=False,
+        daemon_extra_gib=0,
+        keeps_request_state=False,
+    )
+    runner.label, runner.rank = "stage0", 0
+    off = runner.get_num_blocks()["num_kvcache_blocks"]
+    runner.pool_plan = runner_module.PoolPlan.empty()
+    monkeypatch.setenv("ATOM_KV_MEMORY_PLAN", "1")
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    on = runner.get_num_blocks()["num_kvcache_blocks"]
+    plan = runner.memory_plan
+    # The 2 GiB the mixed step allocated outside torch on first use is the margin
+    # (the floor is 2 GiB too); no 2% share comes off the 180 GiB budget.
+    assert plan.total == 200 * gib and plan.margin == 2 * gib
+    assert plan.kv_bytes == runner.pool_plan.total_reserved_bytes == on * gib
+    assert on > off
+
+    runner.config.parallel_config = SimpleNamespace(
+        pipeline_parallel_rank=0, pp_stage_memory_addr=""
+    )
+    live = plan.planned_peak - plan.workspace - plan.non_torch
+    monkeypatch.setattr(
+        runner_module,
+        "read_device_memory",
+        lambda device: DeviceMemory(
+            total=200 * gib,
+            free=200 * gib - live - plan.non_torch,
+            reserved=live,
+            allocated=live,
+        ),
+    )
+    monkeypatch.setattr(runner_module, "graph_pool_free", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *a: None)
+    monkeypatch.setenv("ATOM_STAGE_MEMORY_SLACK_GIB", "0")
+    runner._settle_memory_plan("CUDA graph capture")
+    report = StageMemoryReport.from_wire(runner.memory_report())
+    assert report.planned_peak == plan.planned_peak and report.headroom == 0

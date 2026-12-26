@@ -104,6 +104,7 @@ def test_engine_push_loops_use_shared_interval(monkeypatch, kind, configured, in
             publish_kv_events=lambda: None,
             shutdown_kv_events=lambda: None,
             close_kv_connector=lambda: None,
+            stage_memory=None,  # ATOM_KV_MEMORY_PLAN off
             # Both loops park the window while the weights are offloaded,
             # which is the state this test drives them through.
             engine_stats=SimpleNamespace(note_idle=lambda _: None),

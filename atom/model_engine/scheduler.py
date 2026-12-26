@@ -80,6 +80,7 @@ from atom.model_engine.sequence import (
     new_token_ids,
     resumes_offload_prefill,
 )
+from atom.model_engine.stage_memory import stage_memory_gate
 from atom.model_engine.state_runtime import (
     DEFAULT_STATE_RUNTIME,
     StateMaintenanceOps,
@@ -1419,6 +1420,10 @@ class Scheduler:
         #   would write T0 into the state it hands off. Released when its
         #   output lands, on the next step or an idle flush (`owes_output`).
         self._inflight_token_block: set[int] = set()
+        # PP head under ATOM_KV_MEMORY_PLAN: while a stage rank's next step could
+        # pass its memory plan, admit nothing new (`stage_memory`), reopening as
+        # work drains. None elsewhere: no gate.
+        self.stage_memory = stage_memory_gate(config)
         # Seqs whose last chunk ended on a state-checkpoint rung not yet filed,
         # by that chunk's end; prefill skips them. Under PP the next chunk would
         # otherwise overwrite the state slot before it is filed under the rung's
@@ -2075,6 +2080,8 @@ class Scheduler:
             num_new_tokens = seq.num_tokens - start
             kind = ChunkKind.NEXT  # admitted (as FIRST) before it parked
         else:
+            if self._stage_memory_stops():
+                return AdmissionDecision(AdmissionAction.STOP)
             if needs_remote_load is None:
                 if seats_full:
                     # A connector query can pin remote KV, so leave it to
@@ -5843,6 +5850,9 @@ class Scheduler:
                 # early loads behind it can never fill every slot first.
                 state.skip(seq.id, "seq_slots")
                 break
+            if self._stage_memory_stops():
+                state.skip(seq.id, "stage_memory")
+                break
             hbm_probe, probed_tier_kv, detachable = self._admission_probe(seq)
             if detachable:
                 state.skip(seq.id, "detach_no_load")
@@ -6400,6 +6410,19 @@ class Scheduler:
             for i, req_id in enumerate(batch.req_ids):
                 if final[i]:
                     yield req_id
+
+    def _stage_memory_stops(self) -> bool:
+        """`stage_memory`: a stage rank over its plan stops admission while work
+        in flight can drain it (`StageMemoryGate.stops`)."""
+        if self.stage_memory is None:
+            return False
+        # A request parked on a KV load is admitted work too: it resumes past
+        # this check (`offload_resume`), so one parked counts as one running.
+        return self.stage_memory.stops(
+            bool(
+                self.running or self._inflight_token_block or self._num_parked_remote_kv
+            )
+        )
 
     def mark_pp_inflight(self, batch: ScheduledBatch) -> None:
         """Head: block re-scheduling of seqs whose token is now in flight.

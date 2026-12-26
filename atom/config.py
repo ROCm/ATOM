@@ -1214,6 +1214,10 @@ class ParallelConfig:
     """ZMQ endpoint where the head receives KV offload status: downstream stages'
     polls and, where stages push, every stage's load terminals. Senders PUSH;
     the head PULLs."""
+    pp_stage_memory_addr: str = ""
+    """ZMQ endpoint where the head's ``stage_memory`` gate receives every stage
+    rank's memory report. Populated by CoreManager for pp_size > 1 under
+    ``ATOM_KV_MEMORY_PLAN``."""
     data_parallel_master_port: int = 29500
     """Port of the data parallel master."""
 
