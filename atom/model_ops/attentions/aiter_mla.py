@@ -1350,9 +1350,13 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         sparse_decode: bool = False,
         is_cp_round_robin: bool = False,
         prefix: str = "",
+        build: bool = True,
     ):
         """Plan the persistent MLA kernel's work over the ``prefix`` buffers
-        (``ub{i}_`` for a micro-batch); return the plan's buffers by name."""
+        (``ub{i}_`` for a micro-batch); return the plan's buffers by name.
+        ``build=False`` returns the same buffers without planning into them,
+        and no ``sparse_dcp_decode_plan``, for a step on which nothing reads
+        the plan."""
         if self.kv_shuffled:
             return {}
         assert num_reject_tokens is None or num_reject_tokens.shape[0] >= bs, (
@@ -1396,7 +1400,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         use_sparse_meta = self.is_sparse and (max_q_len == 1 or sparse_decode)
         plan = (
             self._sparse_dcp_decode_plan(bs, self.persistent_num_heads, work_indptr)
-            if use_sparse_meta and max_q_len == 1 and not only_update
+            if build and use_sparse_meta and max_q_len == 1 and not only_update
             else None
         )
         if plan is not None:
@@ -1427,47 +1431,48 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         if plan is not None:
             cu_seqlens_q = var["sparse_cu_seqlens_q"].gpu[: bs + 1]
             kv_indptr_for_metadata = cu_seqlens_q
-        if only_update:
-            decode_update_mla_metadata_v1(
-                cu_seqlens_q,
-                kv_indptr_for_metadata,
-                kv_last_page_lens_for_metadata,
-                self.persistent_num_heads,
-                1,  # nhead_kv,
-                True,
-                work_meta_data,
-                work_info_set,
-                work_indptr,
-                reduce_indptr,
-                reduce_final_map,
-                reduce_partial_map,
-                page_size=self.block_size,
-                kv_granularity=max(self.block_size, 16),
-                max_seqlen_qo=max_q_len,
-                dtype_q=self.dtype_q,
-                dtype_kv=self.dtype_kv,
-                num_reject_tokens=num_reject_tokens,
-            )
-        else:
-            get_mla_metadata_v1(
-                cu_seqlens_q,
-                kv_indptr_for_metadata,
-                kv_last_page_lens_for_metadata,
-                self.persistent_num_heads,
-                1,  # nhead_kv,
-                True,
-                work_meta_data,
-                work_info_set,
-                work_indptr,
-                reduce_indptr,
-                reduce_final_map,
-                reduce_partial_map,
-                page_size=self.block_size,
-                dtype_q=self.dtype_q,
-                dtype_kv=self.dtype_kv,
-                is_cp_round_robin=is_cp_round_robin,
-                **split_params,
-            )
+        if build:
+            if only_update:
+                decode_update_mla_metadata_v1(
+                    cu_seqlens_q,
+                    kv_indptr_for_metadata,
+                    kv_last_page_lens_for_metadata,
+                    self.persistent_num_heads,
+                    1,  # nhead_kv,
+                    True,
+                    work_meta_data,
+                    work_info_set,
+                    work_indptr,
+                    reduce_indptr,
+                    reduce_final_map,
+                    reduce_partial_map,
+                    page_size=self.block_size,
+                    kv_granularity=max(self.block_size, 16),
+                    max_seqlen_qo=max_q_len,
+                    dtype_q=self.dtype_q,
+                    dtype_kv=self.dtype_kv,
+                    num_reject_tokens=num_reject_tokens,
+                )
+            else:
+                get_mla_metadata_v1(
+                    cu_seqlens_q,
+                    kv_indptr_for_metadata,
+                    kv_last_page_lens_for_metadata,
+                    self.persistent_num_heads,
+                    1,  # nhead_kv,
+                    True,
+                    work_meta_data,
+                    work_info_set,
+                    work_indptr,
+                    reduce_indptr,
+                    reduce_final_map,
+                    reduce_partial_map,
+                    page_size=self.block_size,
+                    dtype_q=self.dtype_q,
+                    dtype_kv=self.dtype_kv,
+                    is_cp_round_robin=is_cp_round_robin,
+                    **split_params,
+                )
         return {
             "work_meta_data": work_meta_data,
             "work_info_set": work_info_set,
@@ -1644,8 +1649,10 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             )
         if self.is_sparse:
             # The MTP draft's single sparse block reads sparse_kv_indptr, but it
-            # reuses the TARGET's work_info buffer, which was built dense. The
-            # incremental decode_update path cannot convert that dense work_info
+            # reuses the TARGET's work_info buffer, which holds the verify's
+            # dense plan, or no plan when no dense layer reads it
+            # (`_sparse_verify_reads_dense_plan`). Neither is a sparse plan, and
+            # the incremental decode_update path cannot convert a dense work_info
             # to sparse: it rebases each item's (dense) work_kv_len onto the new
             # sparse seq_kv_end, driving kv_start negative and kv_end past the
             # written sparse-index region -> illegal access. So do a FRESH sparse
@@ -4015,8 +4022,13 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
 
         is_sparse_mtp = self.is_sparse and max_seqlen_q > 1
         if is_sparse_mtp:
+            # The verify-width dense plan has a reader only where a dense MLA
+            # layer decodes on the persistent kernel
+            # (`_sparse_verify_reads_dense_plan`); otherwise its buffers are
+            # attached unplanned, saving a planner launch over the full
+            # context every verify step.
             ctx_mla_ps = self.set_mla_persistent_worker_buffers(
-                running_bs, max_seqlen_q
+                running_bs, max_seqlen_q, build=self._sparse_verify_reads_dense_plan
             )
             # Plan the sparse per-token work over the REAL tokens only, as the
             # cprr branch below does for its requests. This plan is not the
@@ -4074,15 +4086,36 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         )
         attn_metadata.mtp_index_rows = self._mtp_index_rows(attn_metadata.index_rows)
 
-    def _decode_runs_persistent(self) -> bool:
+    def _decode_runs_persistent(self, *, dense_layers_only: bool = False) -> bool:
         """Whether any MLA layer decodes on the persistent kernel over the
-        step's dense work plan (`MLAAttention.decode_is_persistent`)."""
+        step's dense work plan (`MLAAttention.decode_is_persistent`); with
+        ``dense_layers_only``, any such layer that is not sparse."""
         sfc = self.model_runner.config.compilation_config.static_forward_context
         return any(
             isinstance(impl := getattr(module, "impl", None), MLAAttention)
+            and not (dense_layers_only and impl.is_sparse_mla)
             and impl.decode_is_persistent()
             for module in sfc.values()
         )
+
+    @functools.cached_property
+    def _sparse_verify_reads_dense_plan(self) -> bool:
+        """Whether a sparse MTP verify step (`is_sparse` and max_seqlen_q > 1)
+        has a reader for the dense, verify-width work plan.
+
+        Only an MLA layer that is not sparse and decodes on the persistent
+        kernel reads it (`MLAAttention.decode_latent` picks between the
+        `work_` and `sparse_mtp_` buffers; a new reader of the dense plan there
+        must update this scan). A sparse layer at
+        max_seqlen_q > 1 reads the `sparse_mtp_` plan instead, and so does the
+        MTP drafter's step 0, which keeps the target's query width. The
+        draft's later steps do not inherit the plan either:
+        `prepare_mtp_decode` replans the same buffers from scratch
+        (`sparse_decode=True`) before they run. Every layer that runs a
+        forward is in `static_forward_context`, complete once the models are
+        built, so this is asked once, at the first verify capture or step;
+        both decide by it."""
+        return self._decode_runs_persistent(dense_layers_only=True)
 
     def _ubatch_decode_rows(self):
         return (*super()._ubatch_decode_rows(), "kv_last_page_lens")
@@ -4183,8 +4216,11 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
                 :scheduled_tokens
             ]
         if is_sparse_mtp:
-            # Two sets: normal for dense layers, sparse_mtp for sparse layers
-            ctx_mla_ps = self.set_mla_persistent_worker_buffers(bs, max_q_len)
+            # Two sets: sparse_mtp for sparse layers, and the dense set, planned
+            # only where a dense layer reads it, as `finish_decode` decides.
+            ctx_mla_ps = self.set_mla_persistent_worker_buffers(
+                bs, max_q_len, build=self._sparse_verify_reads_dense_plan
+            )
             ctx_mla_ps_sparse = self._set_mla_persistent_worker_buffers_sparse_mtp(
                 scheduled_tokens
             )

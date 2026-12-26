@@ -3333,7 +3333,8 @@ class MLAAttention(nn.Module):
 
             # Sparse layers in MTP verify use separate persistent metadata
             # (per-token, max_seqlen_qo=1) while dense layers use normal metadata
-            # (max_seqlen_qo=2).
+            # (max_seqlen_qo=2). At a sparse verify the builder plans the dense
+            # set only for the readers `_sparse_verify_reads_dense_plan` finds.
             is_sparse_mtp = self.is_sparse_mla and attn_metadata.max_seqlen_q > 1
 
             decode_work_buffers = None
