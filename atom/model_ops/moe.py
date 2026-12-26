@@ -1979,6 +1979,24 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
 
         self._process_weight_layout_after_loading(layer)
 
+    def _allow_flydsl_relayout(self, layer) -> bool:
+        """Whether AITER may IOD-place this layer's FlyDSL MXFP4 weights."""
+        from atom.model_ops.eplb_iod import allow_flydsl_relayout
+
+        config = get_current_atom_config()
+        eplb_cfg = getattr(config, "eplb_config", None)
+        return allow_flydsl_relayout(
+            use_triton_decode=self.use_triton_decode,
+            has_inplace_expert_reader=bool(
+                getattr(layer, "has_inplace_expert_reader", False)
+            ),
+            preload_mode=envs.ATOM_PRELOAD,
+            enable_rapidserve=bool(getattr(config, "enable_rapidserve", False)),
+            eplb_enable=bool(getattr(config, "eplb_enable", False)),
+            mori_v2=bool(envs.ATOM_MORI_V2),
+            eplb_use_async=bool(getattr(eplb_cfg, "use_async", False)),
+        )
+
     def _process_weight_layout_after_loading(self, layer) -> None:
         is_silu = (
             getattr(layer, "activation", ActivationType.Silu) == ActivationType.Silu
@@ -2206,47 +2224,68 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             return
 
         # ── C. FlyDSL fused_moe ───────────────────────────────────────────────
-        # shuffle weight (arch-aware: gfx1250 does the GUGU row interleave +
-        # WMMA tile shuffle internally, other archs use the lane-level path)
-        layer.w13_weight.data = moe_shuffle_weight(
+        # shuffle weight and scale together (arch-aware: gfx1250 does GUGU row
+        # interleave + WMMA tile shuffle and optional IOD placement via
+        # ROCm/aiter#8728's moe_shuffle_weight_scale; W13 is rebound before W2
+        # to release W13's original allocation).
+        from atom.model_ops.eplb_iod import (
+            is_iod_placed,
+            migration_maps,
+            shuffle_weight_scale,
+        )
+
+        allow_relayout = self.is_gfx1250 and self._allow_flydsl_relayout(layer)
+        w13_weight, w13_scale = shuffle_weight_scale(
             layer.w13_weight,
-            experts_cnt=self.num_experts,
+            layer.w13_weight_scale.reshape(-1, layer.w13_weight_scale.shape[-1]),
+            self.num_experts,
             is_guinterleave=self.is_guinterleave,
             gate_up=True,
+            allow_relayout=allow_relayout,
         )
-        layer.w2_weight.data = moe_shuffle_weight(
-            layer.w2_weight,
-            experts_cnt=self.num_experts,
-            is_guinterleave=self.is_guinterleave,
-            gate_up=False,
-        )
+        layer.w13_weight.data = w13_weight
         layer.w13_weight.is_shuffled = True
-        layer.w2_weight.is_shuffled = True
+        layer.w13_weight_scale = atom_parameter(w13_scale)
 
         # On gfx1250, GUGU interleaves stage1 bias rows to [g0, u0, g1, u1, ...].
         if self.is_gfx1250 and self.is_guinterleave and layer.w13_bias is not None:
             layer.w13_bias.data = interleave_gate_up_rows(layer.w13_bias.data)
 
-        # shuffle scale
-        w13_scale_2d = layer.w13_weight_scale.reshape(
-            -1, layer.w13_weight_scale.shape[-1]
-        )
-        w2_scale_2d = layer.w2_weight_scale.reshape(-1, layer.w2_weight_scale.shape[-1])
-
-        shuffled_w13_scale = moe_shuffle_scale(
-            w13_scale_2d,
-            self.num_experts,
-            is_guinterleave=self.is_guinterleave,
-            gate_up=True,
-        )
-        shuffled_w2_scale = moe_shuffle_scale(
-            w2_scale_2d,
+        w2_weight, w2_scale = shuffle_weight_scale(
+            layer.w2_weight,
+            layer.w2_weight_scale.reshape(-1, layer.w2_weight_scale.shape[-1]),
             self.num_experts,
             is_guinterleave=self.is_guinterleave,
             gate_up=False,
+            allow_relayout=allow_relayout,
         )
-        layer.w13_weight_scale = atom_parameter(shuffled_w13_scale)
-        layer.w2_weight_scale = atom_parameter(shuffled_w2_scale)
+        layer.w2_weight.data = w2_weight
+        layer.w2_weight.is_shuffled = True
+        layer.w2_weight_scale = atom_parameter(w2_scale)
+
+        if allow_relayout and getattr(get_current_atom_config(), "eplb_enable", False):
+            placed_pairs = [
+                (weight, scale)
+                for weight, scale in (
+                    (layer.w13_weight, layer.w13_weight_scale),
+                    (layer.w2_weight, layer.w2_weight_scale),
+                )
+                if is_iod_placed(weight)
+            ]
+            if placed_pairs:
+                from aiter.ops.flydsl import iod_locality
+
+                layer._eplb_iod_maps = {}
+                for weight, scale in placed_pairs:
+                    layer._eplb_iod_maps.update(
+                        migration_maps(iod_locality, weight, scale)
+                    )
+                logger.info(
+                    "EPLB IOD placed %d/%d stages experts=%d",
+                    len(placed_pairs),
+                    2,
+                    self.num_experts,
+                )
 
     def routed_expert_copies(self, layer: torch.nn.Module) -> dict[str, torch.Tensor]:
         """The routed experts' weights and scales the method reads from outside
