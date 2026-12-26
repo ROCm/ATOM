@@ -1503,6 +1503,25 @@ def _validate_geometry(
         )
 
 
+def _resolve_target_layer_ids(draft_config: Any, hf_config: Any) -> tuple[int, ...]:
+    """The configured taps, else the ones the draft checkpoint declares.
+
+    The taps belong to the draft: it was trained on those layers' hidden
+    states, and ATOM serves it with the checkpoint's list. Guessing them from
+    the policy's depth could silently feed the draft the wrong layers.
+    """
+    configured = _config_value(draft_config, "target_layer_ids", None)
+    if configured is None:
+        configured = _draft_field(hf_config, "dspark_target_layer_ids")
+    if not configured:
+        raise ValueError(
+            "draft checkpoint declares no target_layer_ids (top-level, "
+            "dspark_target_layer_ids or dflash_config.target_layer_ids); set "
+            "policy.draft.target_layer_ids to the policy layers it was trained on"
+        )
+    return tuple(int(value) for value in configured)
+
+
 def build_qwen3_dspark_trainer(
     policy_module: nn.Module,
     policy_config: Any,
@@ -1562,7 +1581,7 @@ def build_qwen3_dspark_trainer(
         model_name if is_local_checkpoint else checkpoint_path_resolver(model_name)
     )
     hf_config = config_loader(checkpoint_path)
-    target_layer_ids = tuple(int(value) for value in draft_config.target_layer_ids)
+    target_layer_ids = _resolve_target_layer_ids(draft_config, hf_config)
     _validate_geometry(hf_config, policy_config, target_layer_ids)
 
     head_dim = _config_value(

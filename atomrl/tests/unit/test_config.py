@@ -15,6 +15,7 @@ from atomrl.core.config import (
     ControllerConfig,
     DatasetConfig,
     DraftModelConfig,
+    DSparkLossConfig,
     EvalConfig,
     PolicyConfig,
     PolicyDraftConfig,
@@ -133,6 +134,87 @@ def test_policy_draft_defaults() -> None:
     assert draft.confidence_loss_alpha == 1.0
     assert draft.loss_decay_gamma == 4.0
     assert draft.share_policy_embed_and_head is True
+    # No model-specific taps: the builder takes the draft checkpoint's.
+    assert draft.target_layer_ids is None
+
+
+def test_policy_draft_and_spec_distill_share_the_dspark_loss_fields() -> None:
+    shared = {f.name for f in fields(DSparkLossConfig)}
+    assert shared == {
+        "ce_loss_alpha",
+        "l1_loss_alpha",
+        "confidence_loss_alpha",
+        "loss_decay_gamma",
+    }
+    for cls in (PolicyDraftConfig, SpecDistillConfig):
+        assert issubclass(cls, DSparkLossConfig)
+    # Each side keeps the default it had before the fields were shared.
+    spec, draft = SpecDistillConfig(), PolicyDraftConfig()
+    assert (spec.loss_decay_gamma, draft.loss_decay_gamma) == (7.0, 4.0)
+    for name in ("ce_loss_alpha", "l1_loss_alpha", "confidence_loss_alpha"):
+        assert getattr(spec, name) == getattr(draft, name)
+    assert (spec.anchor_num, draft.num_anchors) == (512, 32)
+
+
+def test_shared_dspark_loss_keys_stay_top_level_in_yaml(tmp_path: Path) -> None:
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        "algorithm:\n"
+        "  spec_distill:\n"
+        "    ce_loss_alpha: 0.2\n"
+        "    loss_decay_gamma: 3.0\n"
+        "    anchor_num: 64\n"
+        "policy:\n"
+        "  draft:\n"
+        "    confidence_loss_alpha: 0.5\n"
+        "    loss_decay_gamma: 2.0\n"
+        "    num_anchors: 16\n"
+    )
+    cfg = AtomRLConfig.from_yaml(path)
+    spec, draft = cfg.algorithm.spec_distill, cfg.policy.draft
+    assert (spec.ce_loss_alpha, spec.loss_decay_gamma, spec.anchor_num) == (
+        0.2,
+        3.0,
+        64,
+    )
+    assert (
+        draft.confidence_loss_alpha,
+        draft.loss_decay_gamma,
+        draft.num_anchors,
+    ) == (0.5, 2.0, 16)
+
+
+@pytest.mark.parametrize(
+    ("field_name", "value"),
+    [
+        ("ce_loss_alpha", -0.1),
+        ("l1_loss_alpha", -0.1),
+        ("confidence_loss_alpha", float("nan")),
+        ("loss_decay_gamma", 0.0),
+    ],
+)
+def test_spec_distill_rejects_invalid_dspark_loss_values(
+    field_name: str, value: float
+) -> None:
+    with pytest.raises(ValueError, match=f"algorithm.spec_distill.{field_name}"):
+        SpecDistillConfig(**{field_name: value})
+
+
+def test_policy_draft_rejects_empty_target_layer_ids() -> None:
+    PolicyDraftConfig(enabled=True, model_name="draft-model", target_layer_ids=None)
+    with pytest.raises(ValueError, match="target_layer_ids"):
+        PolicyDraftConfig(enabled=True, model_name="draft-model", target_layer_ids=[])
+
+
+def test_cotraining_examples_keep_their_explicit_taps_and_loss(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("ATOMRL_WEIGHT_SYNC_DIR", str(tmp_path))
+    for name in ("sync_dspark_bf16.yaml", "async_4plus4_dspark_bf16.yaml"):
+        draft = AtomRLConfig.from_yaml(SYNC_COTRAIN_CONFIG_DIR / name).policy.draft
+        assert draft.target_layer_ids == [1, 9, 17, 25, 33]
+        assert draft.loss_decay_gamma == 4.0
+        assert draft.num_anchors == 64
 
 
 def test_enabled_policy_draft_requires_sleep_mode() -> None:

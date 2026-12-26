@@ -780,7 +780,7 @@ def test_nested_dflash_config_taps_are_validated_against_the_policy_taps():
         _validate_geometry(_nested_draft_config(), policy_config, (1, 2))
 
 
-def _build_from_hf_config(monkeypatch, hf_config, factory=None):
+def _build_from_hf_config(monkeypatch, hf_config, factory=None, draft_config=None):
     monkeypatch.setattr(
         "huggingface_hub.snapshot_download", lambda **kwargs: "/snapshots/draft"
     )
@@ -798,7 +798,8 @@ def _build_from_hf_config(monkeypatch, hf_config, factory=None):
             rope_theta=10000,
             max_position_embeddings=64,
         ),
-        _draft_config(model_name="draft", target_layer_ids=[0, 2], num_anchors=2),
+        draft_config
+        or _draft_config(model_name="draft", target_layer_ids=[0, 2], num_anchors=2),
         total_steps=1,
         device=torch.device("cpu"),
         dtype=torch.float32,
@@ -835,6 +836,37 @@ def test_nested_dflash_config_mask_token_reaches_the_model(monkeypatch):
     assert trainer.mask_token_id == 10
     assert seen["mask_token_id"] == 10
     assert seen["markov_rank"] == 2
+
+
+def test_unset_taps_come_from_the_draft_checkpoint(monkeypatch):
+    seen = {}
+
+    def factory(**kwargs):
+        seen.update(kwargs)
+        return _Draft()
+
+    trainer = _build_from_hf_config(
+        monkeypatch,
+        _nested_draft_config(),
+        factory,
+        draft_config=_draft_config(
+            model_name="draft", target_layer_ids=None, num_anchors=2
+        ),
+    )
+
+    assert trainer.target_layer_ids == (0, 2)
+    assert seen["target_layer_ids"] == (0, 2)
+
+
+def test_unset_taps_need_a_checkpoint_that_declares_them(monkeypatch):
+    with pytest.raises(ValueError, match="policy.draft.target_layer_ids"):
+        _build_from_hf_config(
+            monkeypatch,
+            _nested_draft_config(dflash_config={"mask_token_id": 10}),
+            draft_config=_draft_config(
+                model_name="draft", target_layer_ids=None, num_anchors=2
+            ),
+        )
 
 
 def test_builder_refuses_a_draft_without_a_mask_token(monkeypatch):

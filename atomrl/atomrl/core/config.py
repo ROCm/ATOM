@@ -497,20 +497,54 @@ class GenerationConfig:
 
 
 @dataclass
-class PolicyDraftConfig:
+class DSparkLossConfig:
+    """DSpark draft loss weights, shared by ``policy.draft`` (online RL draft
+    co-training) and ``algorithm.spec_distill`` (offline distillation).
+
+    Both inherit these fields, so they stay top-level YAML keys on each side.
+    ``loss_decay_gamma`` is the one default the two sides set differently;
+    the anchor count is not here, because ``spec_distill.anchor_num`` also
+    sizes DFlash drafts while ``policy.draft.num_anchors`` only feeds DSpark.
+    """
+
+    ce_loss_alpha: float = 0.1
+    l1_loss_alpha: float = 0.9
+    confidence_loss_alpha: float = 1.0
+    loss_decay_gamma: float = 7.0
+
+    def _validate_dspark_loss(self, prefix: str) -> None:
+        gamma = self.loss_decay_gamma
+        if isinstance(gamma, bool) or not math.isfinite(gamma) or gamma <= 0:
+            raise ValueError(f"{prefix}.loss_decay_gamma must be positive")
+        for field_name in (
+            "ce_loss_alpha",
+            "l1_loss_alpha",
+            "confidence_loss_alpha",
+        ):
+            value = getattr(self, field_name)
+            if isinstance(value, bool) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"{prefix}.{field_name} cannot be negative")
+
+
+@dataclass
+class PolicyDraftConfig(DSparkLossConfig):
     """Online draft co-training configuration owned by the RL policy."""
 
     enabled: bool = False
     model_name: str | None = None
     speculator_type: str = "dspark"
-    target_layer_ids: list[int] = field(default_factory=lambda: [1, 9, 17, 25, 33])
+    # Policy layers whose hidden states feed the draft. None takes the taps
+    # the draft checkpoint was trained with (its dspark_target_layer_ids /
+    # dflash_config.target_layer_ids); a checkpoint that declares none needs
+    # them set here.
+    target_layer_ids: list[int] | None = None
     loss_weight: float = 1.0
     learning_rate: float = 1e-4
     weight_decay: float = 0.01
     num_anchors: int = 32
-    ce_loss_alpha: float = 0.1
-    l1_loss_alpha: float = 0.9
-    confidence_loss_alpha: float = 1.0
+    # Matches the Qwen3 DSpark model's own default (Qwen3DSparkModel's
+    # decay_gamma=4.0); offline distillation keeps 7.0. Smaller decays the
+    # per-position weight exp(-k / gamma) faster.
     loss_decay_gamma: float = 4.0
     share_policy_embed_and_head: bool = True
     # Refuse to train unless flex attention is compiled (otherwise the draft
@@ -528,7 +562,7 @@ class PolicyDraftConfig:
             raise ValueError(
                 "policy.draft.speculator_type must be 'dspark' in the first version"
             )
-        if (
+        if self.target_layer_ids is not None and (
             not self.target_layer_ids
             or any(
                 type(value) is not int or value < 0 for value in self.target_layer_ids
@@ -538,7 +572,7 @@ class PolicyDraftConfig:
             raise ValueError(
                 "policy.draft.target_layer_ids must be distinct non-negative integers"
             )
-        for field_name in ("loss_weight", "learning_rate", "loss_decay_gamma"):
+        for field_name in ("loss_weight", "learning_rate"):
             value = getattr(self, field_name)
             if isinstance(value, bool) or not math.isfinite(value) or value <= 0:
                 raise ValueError(f"policy.draft.{field_name} must be positive")
@@ -554,14 +588,7 @@ class PolicyDraftConfig:
             or self.num_anchors <= 0
         ):
             raise ValueError("policy.draft.num_anchors must be a positive integer")
-        for field_name in (
-            "ce_loss_alpha",
-            "l1_loss_alpha",
-            "confidence_loss_alpha",
-        ):
-            value = getattr(self, field_name)
-            if isinstance(value, bool) or not math.isfinite(value) or value < 0:
-                raise ValueError(f"policy.draft.{field_name} cannot be negative")
+        self._validate_dspark_loss("policy.draft")
         if not self.share_policy_embed_and_head:
             raise ValueError(
                 "policy.draft.share_policy_embed_and_head=false is not supported"
@@ -712,13 +739,16 @@ class OPDConfig:
 
 
 @dataclass
-class SpecDistillConfig:
-    """Speculative Decoding draft model distillation."""
+class SpecDistillConfig(DSparkLossConfig):
+    """Speculative Decoding draft model distillation.
+
+    The DSpark loss weights (and ``loss_decay_gamma``, which the DFlash and
+    Eagle3 ``ce_decay`` losses use too) come from ``DSparkLossConfig``.
+    """
 
     draft_type: str = "eagle3"
     loss_type: str = "forward_kl"
     position_decay: float = 0.8
-    loss_decay_gamma: float = 7.0
     num_target_layers: int = 1
     aux_hidden_state_layer_ids: list[int] | None = None
     anchor_num: int = 512
@@ -736,10 +766,6 @@ class SpecDistillConfig:
     # The launcher exports this file and passes its path; there is no default
     # location for the trainer to pick up a file from.
     teacher_weights_path: str = ""
-    # DSpark loss weights
-    ce_loss_alpha: float = 0.1
-    l1_loss_alpha: float = 0.9
-    confidence_loss_alpha: float = 1.0
 
     def __post_init__(self) -> None:
         if self.sequential_mode not in {None, "streaming_disaggregated"}:
@@ -747,6 +773,7 @@ class SpecDistillConfig:
                 f"Unsupported spec_distill.sequential_mode {self.sequential_mode!r}; "
                 "leave it unset or choose 'streaming_disaggregated'."
             )
+        self._validate_dspark_loss("algorithm.spec_distill")
 
 
 @dataclass
