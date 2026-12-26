@@ -1258,7 +1258,7 @@ class DSparkProposer(Drafter):
             forward_context,
             scheduled_tokens=scheduled_bs * query_rows,
             running_tokens=running_bs * query_rows,
-            # `running_bs` is `decide`'s reduction and `num_draft` config, so
+            # `running_bs` is `decide`'s reduction and `query_rows` config, so
             # every rank reaches this height on its own.
             running_tokens_are_unified=True,
             scheduled_tokens_gpu=self.runner.forward_vars["batch_info"].gpu[2:3],
