@@ -206,7 +206,9 @@ def _v41_scheduler(cached):
     ChunkedOffloadSchedulerBase.__init__(
         s,
         SimpleNamespace(
-            kv_cache_block_size=256, kv_transfer_config={"kv_role": "kv_both"}
+            kv_cache_block_size=256,
+            kv_transfer_config={"kv_role": "kv_both"},
+            offload_min_load_tokens=0,
         ),
         chunk_size=256,
         lookup_client=SimpleNamespace(
