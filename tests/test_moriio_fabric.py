@@ -263,6 +263,12 @@ class FabricPrimitivesAndConfigTest(unittest.TestCase):
                     make_config({"moriio_backend": "fabric", "kv_role": "kv_consumer"})
                 )
         for cfg in (prod_kv, {"kv_connector": "multi", "connectors": [prod_kv]}):
+            self.assertEqual(
+                KVConnectorFactory.topology_mha_page_region_restrictors(
+                    make_config(cfg)
+                ),
+                ("moriio_fabric",),
+            )
             with self.assertRaisesRegex(ValueError, "pipeline_parallel_size"):
                 KVConnectorFactory.validate_config(
                     make_config(cfg, pipeline_parallel_size=2)
