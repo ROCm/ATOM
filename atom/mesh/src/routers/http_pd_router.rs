@@ -80,6 +80,11 @@ pub struct PDRouter {
     /// the D leg at the same time as the P leg and send P's KV metadata as a
     /// late line.
     atom_pd_concurrent: bool,
+    /// `--pd-decode-after-prefill` (vLLM backend only): a push-KV pair's D leg
+    /// is sent after P's answer, not together with P's leg.
+    pd_decode_after_prefill: bool,
+    /// `--pd-decode-dp-ranks`: the router's own choice of D's DP engine for that leg.
+    decode_ranks: Option<Arc<DecodeRankLoad>>,
     /// Where the backend takes a `url@rank` worker's rank.
     rank_carrier: RankCarrier,
 }
@@ -92,6 +97,34 @@ fn body_carries_prompt_ids(body: &Value) -> bool {
     body.get("prompt_token_ids")
         .and_then(Value::as_array)
         .is_some_and(|ids| !ids.is_empty())
+}
+
+/// `--pd-decode-after-prefill` with vLLM: the prompt token ids P rendered, from its
+/// answer to `"return_token_ids": true`, or None when absent or unusable (D then
+/// renders the request itself, as without the carry).
+fn prefill_prompt_ids(body: &[u8]) -> Option<Value> {
+    let mut answer: Value = serde_json::from_slice(body).ok()?;
+    let ids = answer.as_object_mut()?.remove("prompt_token_ids")?;
+    ids.as_array()
+        .is_some_and(|a| !a.is_empty() && a.iter().all(Value::is_u64))
+        .then_some(ids)
+}
+
+/// Moves `ids` into the decode body's `kv_transfer_params.prompt_token_ids`
+/// (vLLM's PD format: D reuses them instead of rendering `messages`). Returns
+/// how many were carried; 0 leaves the body as it was.
+fn carry_decode_prompt_ids(decode_body: &mut Value, ids: Value) -> usize {
+    let n = ids.as_array().map_or(0, Vec::len);
+    match decode_body
+        .get_mut("kv_transfer_params")
+        .and_then(Value::as_object_mut)
+    {
+        Some(kv) if n > 0 => {
+            kv.insert("prompt_token_ids".to_string(), ids);
+            n
+        }
+        _ => 0,
+    }
 }
 
 /// One newline-terminated JSON line. Compact serde output escapes every
@@ -475,6 +508,165 @@ impl PrefillError {
     }
 }
 
+/// How long a decode server's DP size read by `--pd-decode-dp-ranks` stays fresh.
+const DECODE_DP_SIZE_RECHECK: Duration = Duration::from_secs(10);
+
+/// `--pd-decode-dp-ranks`: decode legs the router has open per DP engine of each
+/// decode server, to send the next one to the least. A leg counts from the moment
+/// the router opens it (just before sending it: D may still wait for admission or
+/// for the KV) until D's response ends or fails.
+struct DecodeRankLoad {
+    ranks: usize,
+    open: parking_lot::Mutex<HashMap<String, Vec<usize>>>,
+    /// Where the scan starts: ties rotate over the engines.
+    next: std::sync::atomic::AtomicUsize,
+    /// Each decode server's DP size as last read (vLLM `/metrics` engines). A server
+    /// whose size is not `ranks`, or cannot be read, gets no request.
+    dp_size: parking_lot::Mutex<HashMap<String, DecodeDpSize>>,
+}
+
+struct DecodeDpSize {
+    size: Result<usize, String>,
+    read_at: Instant,
+    rereading: bool,
+}
+
+/// One open decode leg on `rank` of the decode server `url`; dropping it closes it.
+struct DecodeRankGuard {
+    load: Arc<DecodeRankLoad>,
+    url: String,
+    rank: usize,
+}
+
+impl DecodeRankLoad {
+    fn new(ranks: usize) -> Self {
+        Self {
+            ranks,
+            open: parking_lot::Mutex::new(HashMap::new()),
+            next: std::sync::atomic::AtomicUsize::new(0),
+            dp_size: parking_lot::Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// `Ok` if `worker` runs exactly `ranks` DP engines. The size is read once,
+    /// then again in the background whenever it is older than
+    /// [`DECODE_DP_SIZE_RECHECK`] (a restarted decode server may have another).
+    async fn verify(self: &Arc<Self>, worker: &dyn Worker) -> Result<(), String> {
+        let url = worker.url().to_string();
+        let api_key = worker.api_key().clone();
+        let known = {
+            let mut sizes = self.dp_size.lock();
+            sizes.get_mut(&url).map(|entry| {
+                if entry.read_at.elapsed() >= DECODE_DP_SIZE_RECHECK && !entry.rereading {
+                    entry.rereading = true;
+                    let load = self.clone();
+                    let (url, api_key) = (url.clone(), api_key.clone());
+                    tokio::spawn(async move {
+                        let size = Self::read_dp_size(&url, api_key.as_deref()).await;
+                        load.record_dp_size(&url, size);
+                    });
+                }
+                entry.size.clone()
+            })
+        };
+        let size = match known {
+            Some(size) => size,
+            None => {
+                let size = Self::read_dp_size(&url, api_key.as_deref()).await;
+                self.record_dp_size(&url, size.clone());
+                size
+            }
+        };
+        match size {
+            Ok(size) if size == self.ranks => Ok(()),
+            Ok(size) => Err(format!(
+                "--pd-decode-dp-ranks {} but decode server {} runs {} DP engines",
+                self.ranks, url, size
+            )),
+            Err(error) => Err(format!(
+                "--pd-decode-dp-ranks {}: cannot read the DP size of decode server {}: {}",
+                self.ranks, url, error
+            )),
+        }
+    }
+
+    async fn read_dp_size(url: &str, api_key: Option<&str>) -> Result<usize, String> {
+        crate::core::steps::worker::local::get_dp_info(
+            url,
+            api_key,
+            None,
+            crate::core::backend_profile::DpSizeSource::VllmMetrics,
+        )
+        .await
+        .map(|info| info.dp_size)
+    }
+
+    fn record_dp_size(&self, url: &str, size: Result<usize, String>) {
+        let mut sizes = self.dp_size.lock();
+        let changed = sizes.get(url).is_none_or(|entry| entry.size != size);
+        if changed {
+            match &size {
+                Ok(n) if *n == self.ranks => info!(
+                    decode_url = url,
+                    dp_size = n,
+                    "decode server DP size matches --pd-decode-dp-ranks"
+                ),
+                Ok(n) => error!(
+                    decode_url = url,
+                    dp_size = n,
+                    ranks = self.ranks,
+                    "decode server DP size differs from --pd-decode-dp-ranks: its requests fail"
+                ),
+                Err(e) => error!(
+                    decode_url = url,
+                    error = %e,
+                    "cannot read the decode server's DP size for --pd-decode-dp-ranks: its requests fail"
+                ),
+            }
+        }
+        sizes.insert(
+            url.to_string(),
+            DecodeDpSize {
+                size,
+                read_at: Instant::now(),
+                rereading: false,
+            },
+        );
+    }
+
+    /// Opens a leg on the engine of `url` with the fewest open legs.
+    fn open(self: &Arc<Self>, url: &str) -> DecodeRankGuard {
+        let start = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % self.ranks;
+        let mut open = self.open.lock();
+        let legs = open
+            .entry(url.to_string())
+            .or_insert_with(|| vec![0; self.ranks]);
+        let rank = (0..self.ranks)
+            .map(|i| (start + i) % self.ranks)
+            .min_by_key(|&rank| legs[rank])
+            .unwrap_or(0);
+        legs[rank] += 1;
+        DecodeRankGuard {
+            load: self.clone(),
+            url: url.to_string(),
+            rank,
+        }
+    }
+
+    #[cfg(test)]
+    fn legs(&self, url: &str) -> Vec<usize> {
+        self.open.lock().get(url).cloned().unwrap_or_default()
+    }
+}
+
+impl Drop for DecodeRankGuard {
+    fn drop(&mut self) {
+        if let Some(legs) = self.load.open.lock().get_mut(&self.url) {
+            legs[self.rank] = legs[self.rank].saturating_sub(1);
+        }
+    }
+}
+
 /// A prefill leg running beside its decode: the spawned task and the failure
 /// it reports. A successful P reports nothing, so it never interrupts D.
 /// Cancel prefill on dispatch errors; successful streams can detach its drain.
@@ -523,6 +715,34 @@ impl PrefillTask {
             biased;
             Ok(error) = &mut self.failed => Err(error),
             value = fut => Ok(value),
+        }
+    }
+
+    /// Waits for P to end: its failure, or `Ok` once it succeeded (P answered
+    /// and drained). Afterwards `race` no longer sees a failure and `detach` /
+    /// `finish` have nothing to wait for.
+    async fn completion(&mut self) -> Result<(), PrefillError> {
+        let Some(handle) = self.handle.as_mut() else {
+            return Ok(());
+        };
+        let ended = tokio::select! {
+            biased;
+            Ok(error) = &mut self.failed => Err(error),
+            ended = handle => Ok(ended),
+        };
+        match ended {
+            Err(error) => Err(error),
+            Ok(joined) => {
+                self.handle = None;
+                if let Err(error) = joined {
+                    warn!(%error, "prefill task failed");
+                }
+                // A failure sent just before the task ended wins over its end.
+                match futures_util::FutureExt::now_or_never(&mut self.failed) {
+                    Some(Ok(error)) => Err(error),
+                    _ => Ok(()),
+                }
+            }
         }
     }
 
@@ -725,6 +945,11 @@ impl PDRouter {
             policies,
             adapter,
             atom_pd_concurrent: ctx.router_config.atom_pd_concurrent_dispatch(),
+            pd_decode_after_prefill: ctx.router_config.pd_decode_after_prefill_dispatch(),
+            decode_ranks: ctx
+                .router_config
+                .pd_decode_dp_ranks_dispatch()
+                .map(|ranks| Arc::new(DecodeRankLoad::new(ranks))),
             encode_timeout: ctx.router_config.mode.encode_timeout(),
             rank_carrier: ctx.backend_profile.rank,
         })
@@ -1358,8 +1583,8 @@ impl PDRouter {
     async fn dispatch_vllm_push_internal(
         &self,
         headers: Option<&HeaderMap>,
-        prefill_request_json: Value,
-        decode_request_json: Value,
+        mut prefill_request_json: Value,
+        mut decode_request_json: Value,
         context: PDRequestContext<'_>,
         placement: Arc<ReservedPair>,
         _start_time: Instant,
@@ -1374,11 +1599,29 @@ impl PDRouter {
             Err(response) => return response,
         };
 
+        // `--pd-decode-dp-ranks` must match D's DP size: refuse before P runs.
+        if let Some(load) = &self.decode_ranks {
+            if let Err(reason) = load.verify(decode.as_ref()).await {
+                error!(decode_url = %decode.url(), "{}", reason);
+                return error::service_unavailable("decode_dp_ranks_mismatch", reason);
+            }
+        }
+
         events::RequestPDSentEvent {
             prefill_url: prefill.url(),
             decode_url: decode.url(),
         }
         .emit();
+
+        // `--pd-decode-after-prefill`: D's leg is built after P answers, so P's
+        // rendered prompt ids can ride on it and D skips its own render.
+        let carry_ids = self.pd_decode_after_prefill;
+        if carry_ids {
+            if let Some(obj) = prefill_request_json.as_object_mut() {
+                obj.insert("return_token_ids".to_string(), Value::Bool(true));
+            }
+        }
+        let (ids_tx, mut ids_rx) = tokio::sync::oneshot::channel::<Value>();
 
         // Mooncake coordinates KV transfer out of band. Keep prefill owned until
         // decode succeeds, then allow its drain to complete independently.
@@ -1430,13 +1673,33 @@ impl PDRouter {
             );
             // Drain body so the connection can be reused. A 200 means P finished
             // (`max_tokens=1`) and its KV waits for D's pull, so a body-read
-            // error here does not fail the request.
-            if let Err(error) = res.drain().await {
+            // error here does not fail the request (D then renders on its own).
+            if carry_ids {
+                match res.bytes().await {
+                    Ok(body) => {
+                        if let Some(ids) = prefill_prompt_ids(&body) {
+                            let _ = ids_tx.send(ids);
+                        }
+                    }
+                    Err(error) => warn!(%error, "failed to read prefill response"),
+                }
+            } else if let Err(error) = res.drain().await {
                 warn!(%error, "failed to drain prefill response");
             }
             Ok(())
         };
         let mut prefill_task = PrefillTask::spawn(work, placement.canceled.subscribe());
+        if self.pd_decode_after_prefill {
+            // D's leg waits for P's answer: P has its KV ready and holds it for
+            // D's transfer, and a DP decode server picks its engine only now.
+            if let Err(failure) = prefill_task.completion().await {
+                return failure.into_response();
+            }
+            let carried = ids_rx.try_recv().map_or(0, |ids| {
+                carry_decode_prompt_ids(&mut decode_request_json, ids)
+            });
+            debug!(carried, "prompt token ids carried from prefill to decode");
+        }
 
         // D request: client sees the streamed (or buffered) response from D.
         let decode_post = match self
@@ -1453,6 +1716,24 @@ impl PDRouter {
             Ok(req) => req,
             Err(resp) => return resp,
         };
+        // `--pd-decode-dp-ranks`: D's engine, held open until D's response ends.
+        let decode_rank = self
+            .decode_ranks
+            .as_ref()
+            .map(|load| load.open(decode.url()));
+        let decode_post = match &decode_rank {
+            Some(leg) => decode_post.header(
+                super::ingress::DP_RANK_HEADER,
+                HeaderValue::from(leg.rank as u64),
+            ),
+            None => decode_post,
+        };
+        if self.pd_decode_after_prefill {
+            debug!(
+                decode_rank = ?decode_rank.as_ref().map(|leg| leg.rank),
+                "vLLM decode leg sent after prefill completed"
+            );
+        }
         let decode_result = match prefill_task
             .race(self.send_worker(decode_post, decode.clone(), headers))
             .await
@@ -1496,6 +1777,11 @@ impl PDRouter {
             // P keeps draining on its own; its failure still ends D's stream.
             // Execution leases can cancel P through the reservation's signal.
             let stream = abort_stream_on(res.bytes_stream(), prefill_task.detach());
+            // The decode engine's leg stays open while D streams.
+            let stream = stream.map(move |chunk| {
+                let _open = &decode_rank;
+                chunk
+            });
             self.create_streaming_response(
                 stream,
                 status,
@@ -3115,6 +3401,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prefill_task_completion_waits_for_success_or_failure() {
+        let (_cancel_tx, canceled) = tokio::sync::watch::channel(false);
+        // A prefill that succeeds after a while: completion waits for it, and a
+        // later race / detach sees no failure.
+        let started = Instant::now();
+        let mut task = PrefillTask::spawn(
+            async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Ok(())
+            },
+            canceled.clone(),
+        );
+        assert!(task.completion().await.is_ok());
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        assert_eq!(task.race(async { 7 }).await.unwrap(), 7);
+        let failure = task.detach();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), failure)
+                .await
+                .is_err(),
+            "a succeeded prefill must not report a failure"
+        );
+        // A failing prefill: completion returns its failure.
+        let mut task = PrefillTask::spawn(
+            async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                Err(PrefillError::transport("boom"))
+            },
+            canceled,
+        );
+        let error = task.completion().await.unwrap_err();
+        assert_eq!(error.status, StatusCode::BAD_GATEWAY);
+        assert!(error.message.contains("boom"));
+    }
+
+    #[test]
+    fn decode_rank_load_opens_the_least_loaded_engine_and_rotates_ties() {
+        let load = Arc::new(DecodeRankLoad::new(4));
+        // Empty: ties rotate over the engines.
+        let a = load.open("http://d");
+        let b = load.open("http://d");
+        let c = load.open("http://d");
+        assert_eq!((a.rank, b.rank, c.rank), (0, 1, 2));
+        assert_eq!(load.legs("http://d"), vec![1, 1, 1, 0]);
+        // The least loaded wins wherever the scan starts.
+        let d = load.open("http://d");
+        assert_eq!(d.rank, 3);
+        drop(b);
+        let e = load.open("http://d");
+        assert_eq!(e.rank, 1);
+        assert_eq!(load.legs("http://d"), vec![1, 1, 1, 1]);
+        // Servers are counted apart; closing every leg empties the counts.
+        let other = load.open("http://d2");
+        assert_eq!(load.legs("http://d2").iter().sum::<usize>(), 1);
+        drop((a, c, d, e, other));
+        assert_eq!(load.legs("http://d"), vec![0, 0, 0, 0]);
+        assert_eq!(load.legs("http://d2"), vec![0, 0, 0, 0]);
+    }
+
+    #[tokio::test]
+    async fn decode_rank_load_needs_the_decode_servers_dp_size() {
+        let load = Arc::new(DecodeRankLoad::new(4));
+        let worker = BasicWorkerBuilder::new("http://127.0.0.1:9").build();
+        // Nothing listens: the size cannot be read, so the request fails.
+        let error = load.verify(&worker).await.unwrap_err();
+        assert!(error.contains("cannot read the DP size"), "{error}");
+        // A size other than --pd-decode-dp-ranks fails; the same size passes.
+        load.record_dp_size("http://127.0.0.1:9", Ok(8));
+        let error = load.verify(&worker).await.unwrap_err();
+        assert!(error.contains("runs 8 DP engines"), "{error}");
+        load.record_dp_size("http://127.0.0.1:9", Ok(4));
+        assert!(load.verify(&worker).await.is_ok());
+    }
+
+    #[test]
+    fn pd_decode_after_prefill_is_off_by_default() {
+        assert!(!create_test_pd_router().pd_decode_after_prefill);
+        assert!(create_test_pd_router().decode_ranks.is_none());
+    }
+
+    #[tokio::test]
     async fn truncated_worker_body_is_failure_but_unread_body_is_neutral() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         for consume in [true, false] {
@@ -4337,6 +4704,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn prefill_prompt_ids_take_only_a_usable_list() {
+        let ids = |v: Value| prefill_prompt_ids(&serde_json::to_vec(&v).unwrap());
+        assert_eq!(
+            ids(json!({"id": "x", "prompt_token_ids": [0, 5, 129279], "choices": []})),
+            Some(json!([0, 5, 129279]))
+        );
+        assert_eq!(ids(json!({"choices": []})), None);
+        assert_eq!(ids(json!({"prompt_token_ids": null})), None);
+        assert_eq!(ids(json!({"prompt_token_ids": []})), None);
+        assert_eq!(ids(json!({"prompt_token_ids": [1, -2]})), None);
+        assert_eq!(ids(json!({"prompt_token_ids": [1, "2"]})), None);
+        assert_eq!(prefill_prompt_ids(b"not json"), None);
+    }
+
+    #[test]
+    fn carry_decode_prompt_ids_moves_them_into_kv_transfer_params() {
+        let mut body = json!({"messages": [], "kv_transfer_params": {"do_remote_prefill": true}});
+        assert_eq!(carry_decode_prompt_ids(&mut body, json!([1, 2, 3])), 3);
+        assert_eq!(
+            body["kv_transfer_params"]["prompt_token_ids"],
+            json!([1, 2, 3])
+        );
+        assert_eq!(body["kv_transfer_params"]["do_remote_prefill"], true);
+        // No kv_transfer_params object, or nothing to carry: the body is left as it was.
+        let mut plain = json!({"messages": []});
+        assert_eq!(carry_decode_prompt_ids(&mut plain, json!([1])), 0);
+        assert_eq!(plain, json!({"messages": []}));
+        let mut empty = json!({"kv_transfer_params": {}});
+        assert_eq!(carry_decode_prompt_ids(&mut empty, json!([])), 0);
+        assert_eq!(empty, json!({"kv_transfer_params": {}}));
+    }
+
     #[tokio::test]
     async fn late_kv_off_keeps_the_serial_relay() {
         let state: Shared = Default::default();
@@ -4381,6 +4781,8 @@ mod tests {
             adapter,
             encode_timeout: Duration::from_secs(1),
             atom_pd_concurrent: false,
+            pd_decode_after_prefill: false,
+            decode_ranks: None,
             rank_carrier: RankCarrier::Body,
         }
     }

@@ -449,6 +449,24 @@ pub struct CliArgs {
     #[arg(long, default_value_t = false, help_heading = "PD Disaggregation")]
     pub atom_pd_concurrent: bool,
 
+    /// vLLM-only: send a Mooncake / MoRI-IO WRITE decode leg once the prefill leg
+    /// has answered (P finished, its KV held for D) instead of together with it, so
+    /// a DP decode server picks its engine at prefill completion
+    #[arg(long, default_value_t = false, help_heading = "PD Disaggregation")]
+    pub pd_decode_after_prefill: bool,
+
+    /// With --pd-decode-after-prefill: the router picks the decode engine itself, among
+    /// this many DP engines of each decode server (vLLM `X-data-parallel-rank`), the one
+    /// with the fewest decode legs it has open there (sent -> response end); 0 = vLLM's own
+    /// DP load balancer. Must equal the decode server's DP size
+    #[arg(
+        long,
+        default_value_t = 0,
+        requires = "pd_decode_after_prefill",
+        help_heading = "PD Disaggregation"
+    )]
+    pub pd_decode_dp_ranks: usize,
+
     /// Timeout in seconds for worker startup and registration
     #[arg(long, default_value_t = 1800, help_heading = "PD Disaggregation")]
     pub worker_startup_timeout_secs: u64,
@@ -871,6 +889,8 @@ impl CliArgs {
             )
             .atom_pd_rank_mapping_policy(atom_pd_rank_mapping_policy)
             .atom_pd_concurrent(self.atom_pd_concurrent)
+            .pd_decode_after_prefill(self.pd_decode_after_prefill)
+            .pd_decode_dp_ranks(self.pd_decode_dp_ranks)
             .policy(policy)
             .session_affinity(session_affinity)
             .connection_mode(connection_mode)
@@ -1091,6 +1111,69 @@ mod tests {
         // The flag has no effect off the ATOM backend.
         let config = parse(&["atomesh", "--backend", "sglang", "--atom-pd-concurrent"]);
         assert!(config.atom_pd_concurrent && !config.atom_pd_concurrent_dispatch());
+    }
+
+    #[test]
+    fn pd_decode_after_prefill_flag_maps_to_router_config() {
+        let parse = |args: &[&str]| {
+            CliArgs::try_parse_from(args)
+                .unwrap()
+                .to_router_config(Vec::new())
+                .unwrap()
+        };
+        assert!(!parse(&["atomesh"]).pd_decode_after_prefill);
+        assert!(!CliArgs::default().pd_decode_after_prefill);
+        let config = parse(&["atomesh", "--backend", "vllm", "--pd-decode-after-prefill"]);
+        assert!(config.pd_decode_after_prefill && config.pd_decode_after_prefill_dispatch());
+        // The flag has no effect off the vLLM backend.
+        let config = parse(&[
+            "atomesh",
+            "--backend",
+            "sglang",
+            "--pd-decode-after-prefill",
+        ]);
+        assert!(config.pd_decode_after_prefill && !config.pd_decode_after_prefill_dispatch());
+    }
+
+    #[test]
+    fn pd_decode_dp_ranks_needs_decode_after_prefill() {
+        let parse = |args: &[&str]| {
+            CliArgs::try_parse_from(args).map(|cli| cli.to_router_config(Vec::new()).unwrap())
+        };
+        assert_eq!(
+            parse(&["atomesh"]).unwrap().pd_decode_dp_ranks_dispatch(),
+            None
+        );
+        assert!(parse(&["atomesh", "--pd-decode-dp-ranks", "8"]).is_err());
+        let config = parse(&[
+            "atomesh",
+            "--backend",
+            "vllm",
+            "--pd-decode-after-prefill",
+            "--pd-decode-dp-ranks",
+            "8",
+        ])
+        .unwrap();
+        assert_eq!(config.pd_decode_dp_ranks_dispatch(), Some(8));
+        let config = parse(&[
+            "atomesh",
+            "--backend",
+            "vllm",
+            "--pd-decode-after-prefill",
+            "--pd-decode-dp-ranks=0",
+        ])
+        .unwrap();
+        assert_eq!(config.pd_decode_dp_ranks_dispatch(), None);
+        let config = parse(&[
+            "atomesh",
+            "--backend",
+            "sglang",
+            "--pd-decode-after-prefill",
+            "--pd-decode-dp-ranks",
+            "8",
+        ])
+        .unwrap();
+        assert_eq!(config.pd_decode_dp_ranks_dispatch(), None);
     }
 
     #[test]
@@ -1629,6 +1712,8 @@ impl Default for CliArgs {
             encode_timeout_secs: 30,
             atom_pd_rank_mapping_policy: "none".to_string(),
             atom_pd_concurrent: false,
+            pd_decode_after_prefill: false,
+            pd_decode_dp_ranks: 0,
             worker_startup_timeout_secs: 1800,
             worker_startup_check_interval: 30,
             log_dir: None,
