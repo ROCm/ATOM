@@ -257,6 +257,10 @@ def test_pooled_key_norm_rope_store_matches_the_separate_kernels(
 
     layers = [layer(separate), layer(fused)]
     table = torch.randperm(pages, device="cuda").to(torch.int32)[None]
+    # The compressed rows a closing group has written so far.
+    written = torch.zeros(
+        pages * (PAGE_SIZE // COMPRESS_RATIO), device="cuda", dtype=torch.bool
+    )
     start = 0
     for count in (70, 3, 4, 1, 2500, 4, 1):
         context.is_prefill = count > 4
@@ -275,6 +279,7 @@ def test_pooled_key_norm_rope_store_matches_the_separate_kernels(
         requests[-2:] = -1
         compressed = torch.empty_like(slots)
         qsa.qsa_compressed_slots(slots, logical, COMPRESS_RATIO, compressed)
+        written[compressed[compressed >= 0]] = True
         metadata = SimpleNamespace(
             block_tables=table,
             token_to_req=requests,
@@ -292,7 +297,10 @@ def test_pooled_key_norm_rope_store_matches_the_separate_kernels(
             for layer in layers
         ]
         assert torch.equal(selected[0], selected[1]), f"{count} tokens at {start}"
-        _assert_norm_close(
-            layers[1].compressed_key_cache, layers[0].compressed_key_cache
-        )
+        # The share of rare elements is taken over the written rows only;
+        # the rows no group wrote are equal bit for bit.
+        got = layers[1].compressed_key_cache.flatten(0, 1)
+        want = layers[0].compressed_key_cache.flatten(0, 1)
+        assert torch.equal(_bits(got[~written]), _bits(want[~written]))
+        _assert_norm_close(got[written], want[written])
         start += count
