@@ -6,7 +6,6 @@
 # The original source code was licensed under the MIT license and included
 # the following copyright notice:
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
-# ruff: noqa: E501
 
 import torch
 
@@ -18,9 +17,26 @@ import triton.language as tl
 
 from .index import prepare_chunk_indices, prepare_chunk_offsets
 from .op import exp
-from .utils import use_cuda_graph
+from .utils import is_validated_amd_wave32, use_cuda_graph
 
 NUM_WARPS = [2, 4, 8, 16]
+
+_CDH_AUTOTUNE_CONFIGS = (
+    [
+        # Measured on gfx1201 (T=2048, H=32, K=V=128): nw=8 eliminates 52-408B
+        # VGPR scratch spill (VGPR 256 -> 216, Scr=0B, 1.69x speedup).
+        triton.Config({"BV": 64}, num_warps=8, num_stages=2),
+        triton.Config({"BV": 32}, num_warps=8, num_stages=2),
+        triton.Config({"BV": 64}, num_warps=8, num_stages=1),
+    ]
+    if is_validated_amd_wave32()
+    else [
+        triton.Config({"BV": BV}, num_warps=num_warps, num_stages=num_stages)
+        for num_warps in [2, 4]
+        for num_stages in [2, 3, 4]
+        for BV in [32, 64]
+    ]
+)
 
 
 @triton.heuristics(
@@ -34,12 +50,7 @@ NUM_WARPS = [2, 4, 8, 16]
     }
 )
 @triton.autotune(
-    configs=[
-        triton.Config({"BV": BV}, num_warps=num_warps, num_stages=num_stages)
-        for num_warps in [2, 4]
-        for num_stages in [2, 3, 4]
-        for BV in [32, 64]
-    ],
+    configs=_CDH_AUTOTUNE_CONFIGS,
     key=["H", "K", "V", "BT"],
     use_cuda_graph=use_cuda_graph,
 )

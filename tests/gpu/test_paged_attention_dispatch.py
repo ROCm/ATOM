@@ -2192,3 +2192,92 @@ def test_plans_past_4096_set_max_batch_size(monkeypatch, num_seqs):
         existing_plan=None,
     )
     assert seen.get("max_batch_size") == (num_seqs if num_seqs > 4096 else None)
+
+
+def test_triton_shuffle_pa_supports_decode_four_arch_and_guards(monkeypatch):
+    """Pin triton_shuffle_pa_supports_decode() arch whitelist and shape/layout guards."""
+    import torch
+    from aiter.jit.utils import chip_info
+
+    from atom.model_ops import base_attention as ba
+
+    k_cpu = torch.empty((2, 4, 32, 16, 8), dtype=torch.bfloat16)
+    v_cpu = torch.empty((2, 4, 2, 256, 8), dtype=torch.bfloat16)
+    monkeypatch.setattr(ba, "pa_decode_gluon_supports_arch", lambda: False)
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: "gfx1201")
+    assert ba.triton_shuffle_pa_supports_decode(k_cpu, v_cpu) is False
+
+    class _FakeCuda5D:
+        is_cuda = True
+
+        def __init__(self, shape, dtype=torch.bfloat16):
+            self.shape = shape
+            self.dtype = dtype
+
+        def dim(self):
+            return len(self.shape)
+
+    k_gpu = _FakeCuda5D((2, 4, 32, 16, 8))
+    v_gpu = _FakeCuda5D((2, 4, 2, 256, 8))
+    for arch, gluon, expect in [
+        ("gfx942", True, False),
+        ("gfx950", True, False),
+        ("gfx1250", False, False),
+        ("gfx1201", False, True),
+        ("gfx1100", False, False),
+    ]:
+        monkeypatch.setattr(ba, "pa_decode_gluon_supports_arch", lambda g=gluon: g)
+        monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda a=arch: a)
+        assert ba.triton_shuffle_pa_supports_decode(k_gpu, v_gpu) is expect
+
+    monkeypatch.setattr(ba, "pa_decode_gluon_supports_arch", lambda: False)
+    monkeypatch.setattr(chip_info, "get_gfx_runtime", lambda: "gfx1201")
+    # Non-power-of-two head_dim (D=192)
+    assert (
+        ba.triton_shuffle_pa_supports_decode(
+            _FakeCuda5D((2, 4, 24, 16, 8)), _FakeCuda5D((2, 4, 2, 192, 8))
+        )
+        is False
+    )
+    # block_size < 16 (BS=8) must fall back rather than raise inside kernel
+    assert (
+        ba.triton_shuffle_pa_supports_decode(
+            _FakeCuda5D((2, 4, 32, 8, 8)), _FakeCuda5D((2, 4, 1, 256, 8))
+        )
+        is False
+    )
+    # block_size not divisible by x_size (BS=16, x=32)
+    assert (
+        ba.triton_shuffle_pa_supports_decode(
+            _FakeCuda5D((2, 4, 8, 16, 32)), _FakeCuda5D((2, 4, 1, 256, 32))
+        )
+        is False
+    )
+    # Mismatched num_blocks or num_kv_heads
+    assert (
+        ba.triton_shuffle_pa_supports_decode(
+            _FakeCuda5D((2, 4, 32, 16, 8)), _FakeCuda5D((3, 4, 2, 256, 8))
+        )
+        is False
+    )
+    assert (
+        ba.triton_shuffle_pa_supports_decode(
+            _FakeCuda5D((2, 4, 32, 16, 8)), _FakeCuda5D((2, 2, 2, 256, 8))
+        )
+        is False
+    )
+    # Mismatched dtype, q_scale, or alibi_slopes
+    assert (
+        ba.triton_shuffle_pa_supports_decode(
+            k_gpu, _FakeCuda5D((2, 4, 2, 256, 8), dtype=torch.float16)
+        )
+        is False
+    )
+    assert (
+        ba.triton_shuffle_pa_supports_decode(k_gpu, v_gpu, q_scale=torch.ones(1))
+        is False
+    )
+    assert (
+        ba.triton_shuffle_pa_supports_decode(k_gpu, v_gpu, alibi_slopes=torch.ones(4))
+        is False
+    )

@@ -60,8 +60,33 @@ from atom.utils.decorators import mark_trace
 logger = logging.getLogger("atom")
 
 
+# Validated non-CDNA architectures without preshuffle ASM FP8 GEMM where
+# Triton gemm_a8w8 is the default FP8 linear backend.
+_TRITON_GEMM_DEFAULT_ARCHS = frozenset({"gfx1201"})
+_TRITON_GEMM_ARCH_DEFAULT: bool | None = None
+
+
+def _triton_gemm_default_for_arch() -> bool:
+    """Whether this GPU defaults to Triton GEMM when ATOM_USE_TRITON_GEMM is unset."""
+    global _TRITON_GEMM_ARCH_DEFAULT
+    if _TRITON_GEMM_ARCH_DEFAULT is None:
+        import subprocess
+
+        try:
+            from aiter.jit.utils.chip_info import get_gfx_runtime
+
+            _TRITON_GEMM_ARCH_DEFAULT = get_gfx_runtime() in _TRITON_GEMM_DEFAULT_ARCHS
+        except (ImportError, OSError, RuntimeError, subprocess.SubprocessError):
+            _TRITON_GEMM_ARCH_DEFAULT = False
+    return _TRITON_GEMM_ARCH_DEFAULT
+
+
 def use_triton_gemm() -> bool:
-    return envs.ATOM_USE_TRITON_GEMM
+    if envs.ATOM_USE_TRITON_GEMM:
+        return True
+    if envs.is_set("ATOM_USE_TRITON_GEMM"):
+        return False
+    return _triton_gemm_default_for_arch()
 
 
 def use_fp4_non_shuffle_triton_gemm() -> bool:

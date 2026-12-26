@@ -620,8 +620,9 @@ class RMSNormGated(nn.Module):
         self.activation = "silu"
         self.reset_parameters()
 
-        # Determine if we should use fused FP8 group quantization
+        # Determine if we should use fused FP8 quantization
         self.use_fused_fp8_quant = False
+        self.per_token_quant = False
         self.group_size_quant = 128  # Default quantization group size
         self.transpose_scale = False  # Whether to transpose scale output
         self.quant_config = quant_config
@@ -631,8 +632,16 @@ class RMSNormGated(nn.Module):
 
             quant_type = quant_config.quant_type
 
+            # Use fused Triton kernel for per-token FP8 quantization on validated RDNA4
+            if (
+                quant_type == QuantType.per_Token
+                and quant_config.quant_dtype == aiter.dtypes.fp8
+                and _is_rdna4_fused_norm_arch()
+            ):
+                self.use_fused_fp8_quant = True
+                self.per_token_quant = True
             # Use fused kernel for per-block quantization (per_1x128, per_1x32)
-            if quant_type in [QuantType.per_1x128, QuantType.per_1x32]:
+            elif quant_type in [QuantType.per_1x128, QuantType.per_1x32]:
                 self.use_fused_fp8_quant = True
                 # Extract group size from quant type
                 if quant_type == QuantType.per_1x128:
@@ -647,6 +656,10 @@ class RMSNormGated(nn.Module):
                 # Import kernel when needed
 
                 self.gated_rmsnorm_fp8_group_quant = gated_rmsnorm_fp8_group_quant
+
+        # Prime cached GPU arch probe outside forward() so the first
+        # torch.compile trace never invokes get_gfx_runtime() inside Dynamo.
+        _is_rdna4_fused_norm_arch()
 
     def reset_parameters(self):
         torch.nn.init.ones_(self.weight)
@@ -719,6 +732,21 @@ class RMSNormGated(nn.Module):
         Performs: out = quantize(rms_norm(x, weight, eps) * silu(z), group_size)
         """
         num_tokens, num_heads, head_dim = x.shape
+        if self.per_token_quant:
+            if (
+                z is not None
+                and x.is_cuda
+                and z.is_cuda
+                and z.shape == x.shape
+                and self.group_size is None
+                and self.norm_before_gate
+                and self.weight.numel() == head_dim
+                and (num_heads & (num_heads - 1)) == 0
+                and (head_dim & (head_dim - 1)) == 0
+                and num_heads * head_dim <= 8192
+            ):
+                return _triton_rmsnorm_gated_pt_fp8(x, z, self.weight, self.eps)
+            return self.forward_native(x, z)
         # Check kernel constraints
         if (
             self.group_size is not None
@@ -770,6 +798,24 @@ class RMSNormGated(nn.Module):
         # Use fused FP8 kernel if enabled
         if self.use_fused_fp8_quant:
             return self.forward_fused_fp8(x, z)
+        if (
+            _is_rdna4_fused_norm_arch()
+            and z is not None
+            and x.is_cuda
+            and z.is_cuda
+            and x.dim() == 3
+            and z.shape == x.shape
+            and self.group_size is None
+            and self.norm_before_gate
+        ):
+            _, num_heads, head_dim = x.shape
+            if (
+                self.weight.numel() == head_dim
+                and (num_heads & (num_heads - 1)) == 0
+                and (head_dim & (head_dim - 1)) == 0
+                and num_heads * head_dim <= 8192
+            ):
+                return (_triton_rmsnorm_gated_bf16(x, z, self.weight, self.eps), None)
 
         return self.forward_native(x, z)
 
@@ -832,7 +878,7 @@ def _gemma_rmsnorm_hip_supported() -> bool:
     Defaults to ``False`` (safe Triton fallback, with a one-time warning) when
     the GPU arch cannot be determined, matching ``_runs_on_gfx950``.
     """
-    global _GEMMA_RMSNORM_HIP_SUPPORTED
+    global _GEMMA_RMSNORM_HIP_SUPPORTED, _IS_RDNA4_FUSED_NORM_ARCH
     if _GEMMA_RMSNORM_HIP_SUPPORTED is not None:
         return _GEMMA_RMSNORM_HIP_SUPPORTED
     try:
@@ -847,8 +893,10 @@ def _gemma_rmsnorm_hip_supported() -> bool:
                 arch,
             )
             _GEMMA_RMSNORM_HIP_SUPPORTED = False
+            _IS_RDNA4_FUSED_NORM_ARCH = False
         else:
             _GEMMA_RMSNORM_HIP_SUPPORTED = not arch.startswith(("gfx11", "gfx120"))
+            _IS_RDNA4_FUSED_NORM_ARCH = arch in _RDNA4_FUSED_NORM_ARCHS
     except Exception as exc:  # noqa: BLE001
         logger.warning(
             "GemmaRMSNorm: get_gfx_runtime() failed (%s); falling back to "
@@ -857,6 +905,7 @@ def _gemma_rmsnorm_hip_supported() -> bool:
             exc,
         )
         _GEMMA_RMSNORM_HIP_SUPPORTED = False
+        _IS_RDNA4_FUSED_NORM_ARCH = False
     return _GEMMA_RMSNORM_HIP_SUPPORTED
 
 
@@ -1003,6 +1052,445 @@ def _triton_gemma_rmsnorm_res(
     return out, res_out
 
 
+# Validated RDNA4 architectures for fused per-token FP8 GemmaRMSNorm and
+# zero-copy strided RMSNormGated Triton kernels. Explicit whitelist keeps CDNA,
+# gfx1250, and unvalidated legacy RDNA (gfx11*) on existing upstream paths.
+_RDNA4_FUSED_NORM_ARCHS = frozenset({"gfx1201"})
+_IS_RDNA4_FUSED_NORM_ARCH: bool | None = None
+
+
+def _is_rdna4_fused_norm_arch() -> bool:
+    """Return True iff the live GPU is a validated RDNA4 arch (gfx1201)."""
+    global _IS_RDNA4_FUSED_NORM_ARCH
+    if _IS_RDNA4_FUSED_NORM_ARCH is None:
+        if _GEMMA_RMSNORM_HIP_SUPPORTED is None:
+            _gemma_rmsnorm_hip_supported()
+        if _IS_RDNA4_FUSED_NORM_ARCH is None:
+            import subprocess
+
+            try:
+                from aiter.jit.utils.chip_info import get_gfx_runtime
+
+                _IS_RDNA4_FUSED_NORM_ARCH = get_gfx_runtime() in _RDNA4_FUSED_NORM_ARCHS
+            except (ImportError, OSError, RuntimeError, subprocess.SubprocessError):
+                _IS_RDNA4_FUSED_NORM_ARCH = False
+    return _IS_RDNA4_FUSED_NORM_ARCH
+
+
+# Measured on AMD Radeon AI PRO R9700 (gfx1201, wave32):
+# - GemmaRMSNorm+PT-FP8 (M=16, N=4096): num_warps=4 gives 0B scratch and 1.58x
+#   speedup over 2-kernel BF16 norm + hip per-token quant.
+# - RMSNormGated (M=16, H=32, D=128): num_warps=4 gives 0B scratch and 2.55x
+#   speedup over strided z.contiguous() + forward_native.
+_GEMMA_RMSNORM_PT_FP8_NUM_WARPS: int = 4
+_RMSNORM_GATED_TRITON_NUM_WARPS: int = 4
+_FP8_DTYPE_MAX: float = float(torch.finfo(aiter.dtypes.fp8).max)
+_FP8_DTYPE_MIN: float = -_FP8_DTYPE_MAX
+
+
+@triton.jit
+def _gemma_rmsnorm_pt_fp8_triton_kernel(
+    x_ptr,
+    res_ptr,
+    w_ptr,
+    out_fp8_ptr,
+    out_scale_ptr,
+    out_bf16_ptr,
+    res_out_ptr,
+    x_row_stride,
+    res_row_stride,
+    fp8_row_stride,
+    bf16_row_stride,
+    res_out_row_stride,
+    N,
+    eps,
+    HAS_RESIDUAL: tl.constexpr,
+    WRITE_BF16: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+    FP8_MIN: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_N)
+    mask = cols < N
+    x = tl.load(x_ptr + row * x_row_stride + cols, mask=mask, other=0.0).to(tl.float32)
+    if HAS_RESIDUAL:
+        r = tl.load(res_ptr + row * res_row_stride + cols, mask=mask, other=0.0).to(
+            tl.float32
+        )
+        x = x + r
+        res_out = x.to(res_out_ptr.dtype.element_ty)
+        tl.store(
+            res_out_ptr + row * res_out_row_stride + cols,
+            res_out,
+            mask=mask,
+        )
+        if res_out_ptr.dtype.element_ty == tl.bfloat16:
+            x = res_out.to(tl.float32)
+    var = tl.sum(x * x, axis=0) / N
+    rstd = tl.rsqrt(var + eps)
+    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    y = x * rstd * (1.0 + w)
+    if WRITE_BF16:
+        tl.store(
+            out_bf16_ptr + row * bf16_row_stride + cols,
+            y.to(out_bf16_ptr.dtype.element_ty),
+            mask=mask,
+        )
+    amax = tl.max(tl.abs(y), axis=0)
+    scale = tl.maximum(amax, 1e-10) / FP8_MAX
+    y_fp8 = tl.clamp(y / scale, FP8_MIN, FP8_MAX).to(out_fp8_ptr.dtype.element_ty)
+    tl.store(out_fp8_ptr + row * fp8_row_stride + cols, y_fp8, mask=mask)
+    tl.store(out_scale_ptr + row, scale)
+
+
+def _triton_gemma_rmsnorm_pt_fp8_nores_fake(
+    x_2d: torch.Tensor, weight: torch.Tensor, eps: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    M, N = x_2d.shape
+    return (
+        torch.empty((M, N), dtype=aiter.dtypes.fp8, device=x_2d.device),
+        torch.empty((M, 1), dtype=torch.float32, device=x_2d.device),
+    )
+
+
+@torch_compile_guard(gen_fake=_triton_gemma_rmsnorm_pt_fp8_nores_fake)
+def _triton_gemma_rmsnorm_pt_fp8_nores(
+    x_2d: torch.Tensor, weight: torch.Tensor, eps: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if x_2d.stride(-1) != 1:
+        x_2d = x_2d.contiguous()
+    if weight.stride(-1) != 1:
+        weight = weight.contiguous()
+    M, N = x_2d.shape
+    out_fp8 = torch.empty((M, N), dtype=aiter.dtypes.fp8, device=x_2d.device)
+    out_scale = torch.empty((M, 1), dtype=torch.float32, device=x_2d.device)
+    if M == 0:
+        return out_fp8, out_scale
+    _gemma_rmsnorm_pt_fp8_triton_kernel[(M,)](
+        x_2d,
+        x_2d,
+        weight,
+        out_fp8,
+        out_scale,
+        x_2d,
+        x_2d,
+        x_2d.stride(0),
+        x_2d.stride(0),
+        out_fp8.stride(0),
+        x_2d.stride(0),
+        x_2d.stride(0),
+        N,
+        eps,
+        HAS_RESIDUAL=False,
+        WRITE_BF16=False,
+        BLOCK_N=max(16, triton.next_power_of_2(N)),
+        FP8_MAX=_FP8_DTYPE_MAX,
+        FP8_MIN=_FP8_DTYPE_MIN,
+        num_warps=_GEMMA_RMSNORM_PT_FP8_NUM_WARPS,
+    )
+    return out_fp8, out_scale
+
+
+def _triton_gemma_rmsnorm_pt_fp8_nores_bf16_fake(
+    x_2d: torch.Tensor, weight: torch.Tensor, eps: float
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    M, N = x_2d.shape
+    return (
+        torch.empty((M, N), dtype=aiter.dtypes.fp8, device=x_2d.device),
+        torch.empty((M, 1), dtype=torch.float32, device=x_2d.device),
+        torch.empty((M, N), dtype=x_2d.dtype, device=x_2d.device),
+    )
+
+
+@torch_compile_guard(gen_fake=_triton_gemma_rmsnorm_pt_fp8_nores_bf16_fake)
+def _triton_gemma_rmsnorm_pt_fp8_nores_bf16(
+    x_2d: torch.Tensor, weight: torch.Tensor, eps: float
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if x_2d.stride(-1) != 1:
+        x_2d = x_2d.contiguous()
+    if weight.stride(-1) != 1:
+        weight = weight.contiguous()
+    M, N = x_2d.shape
+    out_fp8 = torch.empty((M, N), dtype=aiter.dtypes.fp8, device=x_2d.device)
+    out_scale = torch.empty((M, 1), dtype=torch.float32, device=x_2d.device)
+    out_bf16 = torch.empty((M, N), dtype=x_2d.dtype, device=x_2d.device)
+    if M == 0:
+        return out_fp8, out_scale, out_bf16
+    _gemma_rmsnorm_pt_fp8_triton_kernel[(M,)](
+        x_2d,
+        x_2d,
+        weight,
+        out_fp8,
+        out_scale,
+        out_bf16,
+        x_2d,
+        x_2d.stride(0),
+        x_2d.stride(0),
+        out_fp8.stride(0),
+        out_bf16.stride(0),
+        x_2d.stride(0),
+        N,
+        eps,
+        HAS_RESIDUAL=False,
+        WRITE_BF16=True,
+        BLOCK_N=max(16, triton.next_power_of_2(N)),
+        FP8_MAX=_FP8_DTYPE_MAX,
+        FP8_MIN=_FP8_DTYPE_MIN,
+        num_warps=_GEMMA_RMSNORM_PT_FP8_NUM_WARPS,
+    )
+    return out_fp8, out_scale, out_bf16
+
+
+def _triton_gemma_rmsnorm_pt_fp8_res_fake(
+    x_2d: torch.Tensor, weight: torch.Tensor, residual_2d: torch.Tensor, eps: float
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    M, N = x_2d.shape
+    return (
+        torch.empty((M, N), dtype=aiter.dtypes.fp8, device=x_2d.device),
+        torch.empty((M, 1), dtype=torch.float32, device=x_2d.device),
+        torch.empty((M, N), dtype=x_2d.dtype, device=x_2d.device),
+    )
+
+
+@torch_compile_guard(gen_fake=_triton_gemma_rmsnorm_pt_fp8_res_fake)
+def _triton_gemma_rmsnorm_pt_fp8_res(
+    x_2d: torch.Tensor, weight: torch.Tensor, residual_2d: torch.Tensor, eps: float
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if x_2d.stride(-1) != 1:
+        x_2d = x_2d.contiguous()
+    if residual_2d.stride(-1) != 1:
+        residual_2d = residual_2d.contiguous()
+    if weight.stride(-1) != 1:
+        weight = weight.contiguous()
+    M, N = x_2d.shape
+    out_fp8 = torch.empty((M, N), dtype=aiter.dtypes.fp8, device=x_2d.device)
+    out_scale = torch.empty((M, 1), dtype=torch.float32, device=x_2d.device)
+    res_out = torch.empty((M, N), dtype=x_2d.dtype, device=x_2d.device)
+    if M == 0:
+        return out_fp8, out_scale, res_out
+    _gemma_rmsnorm_pt_fp8_triton_kernel[(M,)](
+        x_2d,
+        residual_2d,
+        weight,
+        out_fp8,
+        out_scale,
+        x_2d,
+        res_out,
+        x_2d.stride(0),
+        residual_2d.stride(0),
+        out_fp8.stride(0),
+        x_2d.stride(0),
+        res_out.stride(0),
+        N,
+        eps,
+        HAS_RESIDUAL=True,
+        WRITE_BF16=False,
+        BLOCK_N=max(16, triton.next_power_of_2(N)),
+        FP8_MAX=_FP8_DTYPE_MAX,
+        FP8_MIN=_FP8_DTYPE_MIN,
+        num_warps=_GEMMA_RMSNORM_PT_FP8_NUM_WARPS,
+    )
+    return out_fp8, out_scale, res_out
+
+
+def _triton_gemma_rmsnorm_pt_fp8_res_bf16_fake(
+    x_2d: torch.Tensor, weight: torch.Tensor, residual_2d: torch.Tensor, eps: float
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    M, N = x_2d.shape
+    return (
+        torch.empty((M, N), dtype=aiter.dtypes.fp8, device=x_2d.device),
+        torch.empty((M, 1), dtype=torch.float32, device=x_2d.device),
+        torch.empty((M, N), dtype=x_2d.dtype, device=x_2d.device),
+        torch.empty((M, N), dtype=x_2d.dtype, device=x_2d.device),
+    )
+
+
+@torch_compile_guard(gen_fake=_triton_gemma_rmsnorm_pt_fp8_res_bf16_fake)
+def _triton_gemma_rmsnorm_pt_fp8_res_bf16(
+    x_2d: torch.Tensor, weight: torch.Tensor, residual_2d: torch.Tensor, eps: float
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    if x_2d.stride(-1) != 1:
+        x_2d = x_2d.contiguous()
+    if residual_2d.stride(-1) != 1:
+        residual_2d = residual_2d.contiguous()
+    if weight.stride(-1) != 1:
+        weight = weight.contiguous()
+    M, N = x_2d.shape
+    out_fp8 = torch.empty((M, N), dtype=aiter.dtypes.fp8, device=x_2d.device)
+    out_scale = torch.empty((M, 1), dtype=torch.float32, device=x_2d.device)
+    out_bf16 = torch.empty((M, N), dtype=x_2d.dtype, device=x_2d.device)
+    res_out = torch.empty((M, N), dtype=x_2d.dtype, device=x_2d.device)
+    if M == 0:
+        return out_fp8, out_scale, out_bf16, res_out
+    _gemma_rmsnorm_pt_fp8_triton_kernel[(M,)](
+        x_2d,
+        residual_2d,
+        weight,
+        out_fp8,
+        out_scale,
+        out_bf16,
+        res_out,
+        x_2d.stride(0),
+        residual_2d.stride(0),
+        out_fp8.stride(0),
+        out_bf16.stride(0),
+        res_out.stride(0),
+        N,
+        eps,
+        HAS_RESIDUAL=True,
+        WRITE_BF16=True,
+        BLOCK_N=max(16, triton.next_power_of_2(N)),
+        FP8_MAX=_FP8_DTYPE_MAX,
+        FP8_MIN=_FP8_DTYPE_MIN,
+        num_warps=_GEMMA_RMSNORM_PT_FP8_NUM_WARPS,
+    )
+    return out_fp8, out_scale, out_bf16, res_out
+
+
+@triton.jit
+def _rmsnorm_gated_pt_fp8_triton_kernel(
+    x_ptr,
+    z_ptr,
+    w_ptr,
+    out_fp8_ptr,
+    out_scale_ptr,
+    x_stride_m,
+    x_stride_h,
+    z_stride_m,
+    z_stride_h,
+    fp8_stride_m,
+    eps,
+    NUM_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+    FP8_MIN: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    h = tl.arange(0, NUM_HEADS)[:, None].to(tl.int64)
+    d = tl.arange(0, HEAD_DIM)[None, :].to(tl.int64)
+    x = tl.load(x_ptr + row * x_stride_m + h * x_stride_h + d).to(tl.float32)
+    z = tl.load(z_ptr + row * z_stride_m + h * z_stride_h + d).to(tl.float32)
+    w = tl.load(w_ptr + d).to(tl.float32)
+    var = tl.sum(x * x, axis=1) / HEAD_DIM
+    rstd = tl.rsqrt(var + eps)[:, None]
+    y = x * rstd * w * (z * tl.sigmoid(z))
+    amax = tl.max(tl.abs(y))
+    scale = tl.maximum(amax, 1e-10) / FP8_MAX
+    q = tl.clamp(y / scale, FP8_MIN, FP8_MAX).to(out_fp8_ptr.dtype.element_ty)
+    tl.store(out_fp8_ptr + row * fp8_stride_m + h * HEAD_DIM + d, q)
+    tl.store(out_scale_ptr + row, scale)
+
+
+@triton.jit
+def _rmsnorm_gated_bf16_triton_kernel(
+    x_ptr,
+    z_ptr,
+    w_ptr,
+    out_ptr,
+    x_stride_m,
+    x_stride_h,
+    z_stride_m,
+    z_stride_h,
+    out_stride_m,
+    eps,
+    NUM_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    h = tl.arange(0, NUM_HEADS)[:, None].to(tl.int64)
+    d = tl.arange(0, HEAD_DIM)[None, :].to(tl.int64)
+    x = tl.load(x_ptr + row * x_stride_m + h * x_stride_h + d).to(tl.float32)
+    z = tl.load(z_ptr + row * z_stride_m + h * z_stride_h + d).to(tl.float32)
+    w = tl.load(w_ptr + d).to(tl.float32)
+    var = tl.sum(x * x, axis=1) / HEAD_DIM
+    rstd = tl.rsqrt(var + eps)[:, None]
+    y = x * rstd * w * (z * tl.sigmoid(z))
+    tl.store(
+        out_ptr + row * out_stride_m + h * HEAD_DIM + d,
+        y.to(out_ptr.dtype.element_ty),
+    )
+
+
+def _triton_rmsnorm_gated_pt_fp8_fake(
+    x: torch.Tensor, z: torch.Tensor, weight: torch.Tensor, eps: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    M, H, D = x.shape
+    return (
+        torch.empty((M, H * D), dtype=aiter.dtypes.fp8, device=x.device),
+        torch.empty((M, 1), dtype=torch.float32, device=x.device),
+    )
+
+
+@torch_compile_guard(gen_fake=_triton_rmsnorm_gated_pt_fp8_fake)
+def _triton_rmsnorm_gated_pt_fp8(
+    x: torch.Tensor, z: torch.Tensor, weight: torch.Tensor, eps: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    x_c = x if x.stride(-1) == 1 else x.contiguous()
+    z_c = z if z.stride(-1) == 1 else z.contiguous()
+    w_c = weight if weight.stride(-1) == 1 else weight.contiguous()
+    M, H, D = x_c.shape
+    out_fp8 = torch.empty((M, H * D), dtype=aiter.dtypes.fp8, device=x_c.device)
+    out_scale = torch.empty((M, 1), dtype=torch.float32, device=x_c.device)
+    if M == 0:
+        return out_fp8, out_scale
+    _rmsnorm_gated_pt_fp8_triton_kernel[(M,)](
+        x_c,
+        z_c,
+        w_c,
+        out_fp8,
+        out_scale,
+        x_c.stride(0),
+        x_c.stride(1),
+        z_c.stride(0),
+        z_c.stride(1),
+        out_fp8.stride(0),
+        eps,
+        NUM_HEADS=H,
+        HEAD_DIM=D,
+        FP8_MAX=_FP8_DTYPE_MAX,
+        FP8_MIN=_FP8_DTYPE_MIN,
+        num_warps=_RMSNORM_GATED_TRITON_NUM_WARPS,
+    )
+    return out_fp8, out_scale
+
+
+def _triton_rmsnorm_gated_bf16_fake(
+    x: torch.Tensor, z: torch.Tensor, weight: torch.Tensor, eps: float
+) -> torch.Tensor:
+    M, H, D = x.shape
+    return torch.empty((M, H * D), dtype=x.dtype, device=x.device)
+
+
+@torch_compile_guard(gen_fake=_triton_rmsnorm_gated_bf16_fake)
+def _triton_rmsnorm_gated_bf16(
+    x: torch.Tensor, z: torch.Tensor, weight: torch.Tensor, eps: float
+) -> torch.Tensor:
+    x_c = x if x.stride(-1) == 1 else x.contiguous()
+    z_c = z if z.stride(-1) == 1 else z.contiguous()
+    w_c = weight if weight.stride(-1) == 1 else weight.contiguous()
+    M, H, D = x_c.shape
+    out = torch.empty((M, H * D), dtype=x_c.dtype, device=x_c.device)
+    if M == 0:
+        return out
+    _rmsnorm_gated_bf16_triton_kernel[(M,)](
+        x_c,
+        z_c,
+        w_c,
+        out,
+        x_c.stride(0),
+        x_c.stride(1),
+        z_c.stride(0),
+        z_c.stride(1),
+        out.stride(0),
+        eps,
+        NUM_HEADS=H,
+        HEAD_DIM=D,
+        num_warps=_RMSNORM_GATED_TRITON_NUM_WARPS,
+    )
+    return out
+
+
 class GemmaRMSNorm(nn.Module):
     """RMS normalization for Gemma.
 
@@ -1042,9 +1530,13 @@ class GemmaRMSNorm(nn.Module):
             ):
                 self.use_fused_quant = True
                 self.mxfp8_quant = True
-            elif (
-                quant_config.quant_type == QuantType.per_Token
-                and envs.ATOM_FUSED_NORM_PER_TOKEN_QUANT
+            elif quant_config.quant_type == QuantType.per_Token and (
+                envs.ATOM_FUSED_NORM_PER_TOKEN_QUANT
+                or (
+                    not envs.is_set("ATOM_FUSED_NORM_PER_TOKEN_QUANT")
+                    and quant_config.quant_dtype == aiter.dtypes.fp8
+                    and _is_rdna4_fused_norm_arch()
+                )
             ):
                 self.use_fused_quant = True
                 self.per_token_quant = True
@@ -1085,6 +1577,7 @@ class GemmaRMSNorm(nn.Module):
         # torch.compile trace never invokes get_gfx_runtime() (which can shell
         # out) inside a Dynamo frame.
         _gemma_rmsnorm_hip_supported()
+        _is_rdna4_fused_norm_arch()
 
     @staticmethod
     def forward_static(
@@ -1139,6 +1632,48 @@ class GemmaRMSNorm(nn.Module):
             return out_fp8, out_scale, None
 
         if self.per_token_quant:
+            if _is_rdna4_fused_norm_arch() and x.shape[-1] <= 16384:
+                ori_shape = x.shape
+                x_2d = x.reshape(-1, ori_shape[-1])
+                if residual is not None:
+                    res_2d = residual.reshape(-1, ori_shape[-1])
+                    if self.write_bf16:
+                        out_fp8, out_scale, out_bf16, res_out = (
+                            _triton_gemma_rmsnorm_pt_fp8_res_bf16(
+                                x_2d, self.weight, res_2d, self.variance_epsilon
+                            )
+                        )
+                        return (
+                            out_fp8.view(ori_shape),
+                            out_scale,
+                            out_bf16.view(ori_shape),
+                            res_out.view(ori_shape),
+                        )
+                    out_fp8, out_scale, res_out = _triton_gemma_rmsnorm_pt_fp8_res(
+                        x_2d, self.weight, res_2d, self.variance_epsilon
+                    )
+                    return (
+                        out_fp8.view(ori_shape),
+                        out_scale,
+                        None,
+                        res_out.view(ori_shape),
+                    )
+                if self.write_bf16:
+                    out_fp8, out_scale, out_bf16 = (
+                        _triton_gemma_rmsnorm_pt_fp8_nores_bf16(
+                            x_2d, self.weight, self.variance_epsilon
+                        )
+                    )
+                    return (
+                        out_fp8.view(ori_shape),
+                        out_scale,
+                        out_bf16.view(ori_shape),
+                    )
+                out_fp8, out_scale = _triton_gemma_rmsnorm_pt_fp8_nores(
+                    x_2d, self.weight, self.variance_epsilon
+                )
+                return out_fp8.view(ori_shape), out_scale, None
+
             # No gemma_norm on aiter's rmsnorm_quant, so the norm and the quant
             # stay two kernels here -- the same two this path runs today. The
             # saving is on `_forward_fused_allreduce`, which has a one-kernel
