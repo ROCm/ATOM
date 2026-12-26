@@ -511,6 +511,9 @@ impl PrefillError {
 /// How long a decode server's DP size read by `--pd-decode-dp-ranks` stays fresh.
 const DECODE_DP_SIZE_RECHECK: Duration = Duration::from_secs(10);
 
+/// At most one WARN this often per decode server whose DP size re-reads fail.
+const DECODE_DP_SIZE_WARN_EVERY: Duration = Duration::from_secs(60);
+
 /// `--pd-decode-dp-ranks`: decode legs the router has open per DP engine of each
 /// decode server, to send the next one to the least. A leg counts from the moment
 /// the router opens it (just before sending it: D may still wait for admission or
@@ -521,7 +524,8 @@ struct DecodeRankLoad {
     /// Where the scan starts: ties rotate over the engines.
     next: std::sync::atomic::AtomicUsize,
     /// Each decode server's DP size as last read (vLLM `/metrics` engines). A server
-    /// whose size is not `ranks`, or cannot be read, gets no request.
+    /// whose size is not `ranks`, or was never read, gets no request; a failed
+    /// re-read keeps the size read before.
     dp_size: parking_lot::Mutex<HashMap<String, DecodeDpSize>>,
 }
 
@@ -529,6 +533,8 @@ struct DecodeDpSize {
     size: Result<usize, String>,
     read_at: Instant,
     rereading: bool,
+    /// When a failed re-read last logged its WARN.
+    warned_at: Option<Instant>,
 }
 
 /// One open decode leg on `rank` of the decode server `url`; dropping it closes it.
@@ -563,7 +569,7 @@ impl DecodeRankLoad {
                     let (url, api_key) = (url.clone(), api_key.clone());
                     tokio::spawn(async move {
                         let size = Self::read_dp_size(&url, api_key.as_deref()).await;
-                        load.record_dp_size(&url, size);
+                        let _ = load.record_dp_size(&url, size);
                     });
                 }
                 entry.size.clone()
@@ -573,8 +579,7 @@ impl DecodeRankLoad {
             Some(size) => size,
             None => {
                 let size = Self::read_dp_size(&url, api_key.as_deref()).await;
-                self.record_dp_size(&url, size.clone());
-                size
+                self.record_dp_size(&url, size)
             }
         };
         match size {
@@ -601,8 +606,33 @@ impl DecodeRankLoad {
         .map(|info| info.dp_size)
     }
 
-    fn record_dp_size(&self, url: &str, size: Result<usize, String>) {
+    /// Records a read of `url`'s DP size and returns the size its requests now
+    /// see. A failed read keeps the size read before (one unreadable `/metrics`,
+    /// e.g. while vLLM rearranges experts, does not fail the server's requests);
+    /// only a server whose size was never read fails them.
+    fn record_dp_size(&self, url: &str, size: Result<usize, String>) -> Result<usize, String> {
         let mut sizes = self.dp_size.lock();
+        let now = Instant::now();
+        if let (Err(e), Some(entry)) = (&size, sizes.get_mut(url)) {
+            if let Ok(kept) = entry.size {
+                if entry
+                    .warned_at
+                    .is_none_or(|at| now.duration_since(at) >= DECODE_DP_SIZE_WARN_EVERY)
+                {
+                    warn!(
+                        decode_url = url,
+                        error = %e,
+                        dp_size = kept,
+                        "cannot re-read the decode server's DP size for --pd-decode-dp-ranks: keeping the last size read"
+                    );
+                    entry.warned_at = Some(now);
+                }
+                entry.read_at = now;
+                entry.rereading = false;
+                return Ok(kept);
+            }
+        }
+        let warned_at = sizes.get(url).and_then(|entry| entry.warned_at);
         let changed = sizes.get(url).is_none_or(|entry| entry.size != size);
         if changed {
             match &size {
@@ -627,11 +657,13 @@ impl DecodeRankLoad {
         sizes.insert(
             url.to_string(),
             DecodeDpSize {
-                size,
-                read_at: Instant::now(),
+                size: size.clone(),
+                read_at: now,
                 rereading: false,
+                warned_at,
             },
         );
+        size
     }
 
     /// Opens a leg on the engine of `url` with the fewest open legs.
@@ -3468,11 +3500,71 @@ mod tests {
         let error = load.verify(&worker).await.unwrap_err();
         assert!(error.contains("cannot read the DP size"), "{error}");
         // A size other than --pd-decode-dp-ranks fails; the same size passes.
-        load.record_dp_size("http://127.0.0.1:9", Ok(8));
+        assert_eq!(load.record_dp_size("http://127.0.0.1:9", Ok(8)), Ok(8));
         let error = load.verify(&worker).await.unwrap_err();
         assert!(error.contains("runs 8 DP engines"), "{error}");
-        load.record_dp_size("http://127.0.0.1:9", Ok(4));
+        assert_eq!(load.record_dp_size("http://127.0.0.1:9", Ok(4)), Ok(4));
         assert!(load.verify(&worker).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn decode_rank_load_keeps_the_dp_size_when_a_reread_fails() {
+        // A decode server whose /metrics lists 4 engines until it stops answering.
+        let metrics_up = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let up = metrics_up.clone();
+        let backend = axum::Router::new().route(
+            "/metrics",
+            axum::routing::get(move || {
+                let up = up.clone();
+                async move {
+                    if !up.load(std::sync::atomic::Ordering::SeqCst) {
+                        return (StatusCode::SERVICE_UNAVAILABLE, String::new());
+                    }
+                    let mut body = "# TYPE vllm:engine_sleep_state gauge\n".to_string();
+                    for engine in 0..4 {
+                        body += &format!(
+                            "vllm:engine_sleep_state{{engine=\"{engine}\",model_name=\"m\",sleep_state=\"awake\"}} 1.0\n"
+                        );
+                    }
+                    (StatusCode::OK, body)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, backend).await.unwrap();
+        });
+        let load = Arc::new(DecodeRankLoad::new(4));
+        let worker = BasicWorkerBuilder::new(&url).build();
+        assert!(load.verify(&worker).await.is_ok());
+
+        // The size is due for its re-read and /metrics fails (as it can while vLLM
+        // rearranges experts): the re-read keeps 4 and its requests still pass.
+        metrics_up.store(false, std::sync::atomic::Ordering::SeqCst);
+        load.dp_size.lock().get_mut(&url).unwrap().read_at -= DECODE_DP_SIZE_RECHECK;
+        assert!(load.verify(&worker).await.is_ok());
+        let reread = tokio::time::timeout(Duration::from_secs(10), async {
+            while load.dp_size.lock()[&url].rereading {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        reread.await.expect("the background re-read ends");
+        let warned_at = {
+            let sizes = load.dp_size.lock();
+            assert_eq!(sizes[&url].size, Ok(4));
+            sizes[&url].warned_at.expect("the failed re-read warns")
+        };
+        assert!(load.verify(&worker).await.is_ok());
+        // A request's own failed read sees the kept size too; the WARN is not
+        // repeated within DECODE_DP_SIZE_WARN_EVERY.
+        assert_eq!(load.record_dp_size(&url, Err("unreadable".into())), Ok(4));
+        assert_eq!(load.dp_size.lock()[&url].warned_at, Some(warned_at));
+        // A good read still replaces the size.
+        assert_eq!(load.record_dp_size(&url, Ok(8)), Ok(8));
+        let error = load.verify(&worker).await.unwrap_err();
+        assert!(error.contains("runs 8 DP engines"), "{error}");
+        server.abort();
     }
 
     #[test]
