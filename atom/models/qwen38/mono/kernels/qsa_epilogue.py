@@ -6,6 +6,8 @@ import torch
 import triton
 import triton.language as tl
 
+from atom.model_ops.qwen4_exp.ops.qsa import _gemma_norm_mrope_head
+
 
 @triton.jit
 def _qsa_norm_rope_cache_kernel(
@@ -47,24 +49,10 @@ def _qsa_norm_rope_cache_kernel(
     else:
         src = K + token * KS + (head - QH) * D
         weight = KW
-    x = tl.load(src + d).to(tl.float32)
-    w = tl.load(weight + d).to(tl.float32) + 1.0
-    rstd = tl.rsqrt(tl.sum(x * x, 0) / D + EPS)
-    # Match DualRMSNorm before RoPE consumes BF16 values.
-    normed = (x * rstd * w).to(OQ.dtype.element_ty)
-    half = RD // 2
-    freq = d % half
-    axis = tl.where((freq % 3 == 1) & (freq < 3 * SH), 1, 0)
-    axis = tl.where((freq % 3 == 2) & (freq < 3 * SW), 2, axis)
-    pos = tl.load(POS + axis * PA + token * PS)
-    cos = tl.load(COS + pos * half + freq).to(normed.dtype).to(tl.float32)
-    sin = tl.load(SIN + pos * half + freq).to(normed.dtype).to(tl.float32)
-    paired = tl.where(d < half, d + half, d - half)
-    partner = tl.gather(normed, paired, axis=0).to(tl.float32)
-    partner = tl.where(d < half, -partner, partner)
-    xc = (normed.to(tl.float32) * cos).to(normed.dtype).to(tl.float32)
-    ys = (partner * sin).to(normed.dtype).to(tl.float32)
-    out = tl.where(d < RD, (xc + ys).to(normed.dtype), normed)
+    # DualRMSNorm's BF16 result, then the RoPE of `qsa_apply_mrope`.
+    out = _gemma_norm_mrope_head(
+        src, weight, EPS, COS, SIN, POS, PA, token * PS, d, D, RD, SH, SW
+    )
     if head < QH:
         tl.store(OQ + (token * QH + head) * D + d, out)
     else:
