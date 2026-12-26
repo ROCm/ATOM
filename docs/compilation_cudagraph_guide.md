@@ -279,7 +279,7 @@ The `VllmBackend.__call__` method orchestrates the piecewise compilation:
 
 ### Cache management
 
-The `CompilerManager` caches compiled graphs using a key of `(runtime_shape, graph_index, backend_name)`. The cache is stored in a Python file (`vllm_compile_cache.py`) at the local cache directory (`~/.cache/atom/torch_compile_cache/<hash>/rank_<i>/<prefix>/`).
+The `CompilerManager` caches compiled graphs using a key of `(runtime_shape, graph_index, backend_name)`. The cache is stored in a Python file (`vllm_compile_cache.py`) at the local cache directory (`~/.cache/atom/torch_compile_cache/<hash>/rank_<i>/<prefix>-<graph hash>/`). `<graph hash>` is the first 10 hex digits of an md5 over the traced graph's code and the dtype, shape, strides and device of its inputs as traced (a dynamic dim as its symbol) and of its `get_attr` tensors, so a flag that changes the traced graph (one the model reads from the environment while it is built or traced) gets its own entry instead of loading the artifact compiled for the other graph.
 
 On subsequent runs with the same model and configuration, compiled graphs are loaded from the cache, bypassing Inductor compilation entirely.
 
