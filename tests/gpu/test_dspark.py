@@ -1404,7 +1404,7 @@ def test_real_warmup_and_runtime_publish_model_query_rows(
         np.zeros(0, dtype=np.int32),
         np.zeros(0, dtype=np.int32),
     )
-    processor.bind_drafter_widths(proposer)
+    processor.draft_query_rows_per_seq = proposer.query_rows_per_seq
     proposer.runner.forward_vars["batch_info"] = processor.batch_info
 
     seen = {}

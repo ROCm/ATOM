@@ -20,41 +20,14 @@ class _Profile:
         return draft_tokens + self.query_bonus
 
 
-def test_bind_drafter_widths_reads_registered_query_rows():
-    with atom_under_stubs() as load:
-        processor_type = load("atom.model_engine.model_runner").tokenIDProcessor
-
-    processor = processor_type.__new__(processor_type)
-    drafter = SimpleNamespace(draft_tokens_per_seq=5, query_rows_per_seq=8)
-
-    processor.bind_drafter_widths(drafter)
-
-    assert processor.draft_tokens_per_seq == 5
-    assert processor.draft_query_rows_per_seq == 8
-
-
-def test_bind_drafter_widths_preserves_serial_drafter_query_rows():
-    with atom_under_stubs() as load:
-        processor_type = load("atom.model_engine.model_runner").tokenIDProcessor
-
-    processor = processor_type.__new__(processor_type)
-    serial = SimpleNamespace(draft_tokens_per_seq=5, query_rows_per_seq=1)
-
-    processor.bind_drafter_widths(serial)
-
-    assert processor.draft_tokens_per_seq == 5
-    assert processor.draft_query_rows_per_seq == 1
-
-
-def test_batch_info_publishes_query_rows_not_emitted_tokens():
+def test_batch_info_publishes_draft_query_rows():
     with atom_under_stubs() as load:
         processor_type = load("atom.model_engine.model_runner").tokenIDProcessor
 
     processor = processor_type.__new__(processor_type)
     processor.batch_info = SimpleNamespace(np=np.zeros(3, dtype=np.int32))
-    processor.bind_drafter_widths(
-        SimpleNamespace(draft_tokens_per_seq=7, query_rows_per_seq=8)
-    )
+    # DFlash2 at 7 drafts: the block's 8 query rows are the draft rows.
+    processor.draft_query_rows_per_seq = 8
     processor._stage_input_ids = lambda *_args: (np.zeros(4, dtype=np.int32), None)
     processor.is_deferred_out = False
     processor.runner = SimpleNamespace(h2d_groups=None)

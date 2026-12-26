@@ -67,7 +67,6 @@ def _cpu_token_processor(monkeypatch, batch, *, previous_rows=0):
     processor.is_deferred_out = True
     processor.is_pipeline_parallel = False
     processor.is_pd_producer = False
-    processor.draft_tokens_per_seq = K
     processor.draft_query_rows_per_seq = K
     processor.pre_num_decode_token_per_seq = K + 1
     processor.prev_batch = (

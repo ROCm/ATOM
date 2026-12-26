@@ -388,9 +388,7 @@ class tokenIDProcessor:
         # state rollback), though only the last one owns the drafter.
         self.use_spec = use_spec
         self.num_spec_tokens = num_spec_tokens
-        # Emitted draft width and model/query row width, set once the drafter
-        # is loaded. They differ only for capabilities such as DFlash2.
-        self.draft_tokens_per_seq = 0
+        # The drafter's `query_rows_per_seq`, set once it is loaded.
         self.draft_query_rows_per_seq = 0
         # Block-drafter warmup fabricates at least two requests, even when
         # the service admits only one. Real batches/graphs obey max_num_seqs.
@@ -748,11 +746,6 @@ class tokenIDProcessor:
         group.publish()
         return self.input_ids.gpu[:count]
 
-    def bind_drafter_widths(self, drafter) -> None:
-        """Bind emitted-token and model-row widths without conflating them."""
-        self.draft_tokens_per_seq = drafter.draft_tokens_per_seq
-        self.draft_query_rows_per_seq = drafter.query_rows_per_seq
-
     @h2d_producer("input_ids", runner="runner")
     def prepare_input_ids(
         self,
@@ -782,11 +775,10 @@ class tokenIDProcessor:
         (`take_deferred_spec_status`).
         """
         bs = batch.total_seqs_num
-        draft_query_rows = self.draft_query_rows_per_seq
         self.batch_info.np[:] = (
             bs,
             batch.total_tokens_num,
-            bs * draft_query_rows,
+            bs * self.draft_query_rows_per_seq,
         )
         input_ids, locs = self._stage_input_ids(batch, max_seqlen_q, publication_group)
         self.carries_over = locs is not None
@@ -1254,9 +1246,11 @@ class ModelRunner:
                     self.config.speculative_config.synthetic_acceptance_rates
                 )
             )
-            # Bind both widths: schedulers consume emitted S, while the draft
-            # model, collectives, and graph publications consume query rows Q.
-            self.tokenID_processor.bind_drafter_widths(self.drafter)
+            # A block drafter's query rows read the loaded draft model's
+            # window and the registered profile's bonus row.
+            self.tokenID_processor.draft_query_rows_per_seq = (
+                self.drafter.query_rows_per_seq
+            )
             # NOTE: aux-hidden-state capture is armed AFTER the optional TBO wrap
             # below, so the drafter's capture hook lands on the object whose
             # forward returns the final (concatenated) output. See arm_aux_capture.
