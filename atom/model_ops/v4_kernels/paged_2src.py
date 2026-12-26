@@ -48,6 +48,8 @@ Numerics: identical online-softmax + sink finalization to
 (then equivalent to a decode call with the same prefix indices).
 """
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
@@ -77,6 +79,8 @@ except ImportError:
 
 from aiter.jit.utils.chip_info import get_gfx, get_gfx_runtime
 from aiter.ops.triton.attention.pa_prefill_sparse import pa_prefill_sparse
+
+logger = logging.getLogger("atom")
 
 # Local head count the aiter asm fp8 prefill kernel ships for; anything else
 # raises there rather than dispatching, so we filter on it up front.
@@ -591,6 +595,77 @@ def _csa_num_splits(tokens: int, head_blocks: int, avg_keys: float) -> int:
     return next((s for s in _SPLIT_COUNTS if s <= min(want, cap)), 1)
 
 
+# On the 80-CU MI308X, aiter's two-source kernel beats the unsplit CSA kernel
+# for BF16 rows of 16 heads from 192 rows per call; fewer rows keep it.
+_AITER_CSA_MIN_ROWS = 192
+_aiter_csa_rows_ok: bool | None = None  # unknown until the first eligible call
+
+
+def _aiter_csa_rows(
+    q,
+    unified_kv,
+    kv_indices_prefix,
+    kv_indptr_prefix,
+    kv,
+    kv_indices_extend,
+    kv_indptr_extend,
+    attn_sink,
+    softmax_scale,
+    out,
+):
+    """Serve an unsplit CSA call with aiter's `pa_prefill_sparse` where it is
+    faster. Returns None when the call stays on the Triton kernel here.
+
+    The checks cover everything aiter validates, so a call the Triton kernel
+    would take never fails there; indices are already contiguous int32.
+    """
+    global _aiter_csa_rows_ok
+    T, H, D = q.shape
+    if not (
+        _aiter_csa_rows_ok is not False
+        and T >= _AITER_CSA_MIN_ROWS
+        and (H, D) == (16, 512)
+        and q.dtype == torch.bfloat16
+        and q.is_contiguous()
+        and out.is_contiguous()
+        and unified_kv.ndim == kv.ndim == 2
+        and unified_kv.shape[1] == kv.shape[1] == D
+        and unified_kv.stride(1) == kv.stride(1) == 1
+        and kv_indices_prefix.ndim == kv_indices_extend.ndim == 1
+        and kv_indptr_prefix.shape == kv_indptr_extend.shape == (T + 1,)
+        and attn_sink.shape == (H,)
+        and _cu_count() == 80
+        and get_gfx_runtime() == "gfx942"
+    ):
+        return None
+    try:
+        result = pa_prefill_sparse(
+            q,
+            unified_kv,
+            kv_indices_prefix,
+            kv_indptr_prefix,
+            kv,
+            kv_indices_extend,
+            kv_indptr_extend,
+            attn_sink,
+            softmax_scale,
+            has_invalid=True,
+            out=out,
+        )
+    except NotImplementedError as error:
+        # aiter before its gfx942 two-source branch rejects the second source.
+        _aiter_csa_rows_ok = False
+        logger.info("MI308X CSA rows keep the Triton kernel: %s", error)
+        return None
+    if _aiter_csa_rows_ok is None:
+        _aiter_csa_rows_ok = True
+        logger.info(
+            "MI308X CSA calls of %d+ rows use aiter pa_prefill_sparse",
+            _AITER_CSA_MIN_ROWS,
+        )
+    return result
+
+
 def _sparse_attn_v4_paged_2src_triton(
     q: torch.Tensor,
     unified_kv: torch.Tensor,
@@ -715,6 +790,20 @@ def _sparse_attn_v4_paged_2src_triton(
         )
         return out
     if use_csa_fast_kernel:
+        result = _aiter_csa_rows(
+            q,
+            unified_kv,
+            kv_indices_prefix,
+            kv_indptr_prefix,
+            kv,
+            kv_indices_extend,
+            kv_indptr_extend,
+            attn_sink,
+            softmax_scale,
+            out,
+        )
+        if result is not None:
+            return result
         _sparse_attn_v4_paged_2src_csa_kernel[(T, triton.cdiv(H, block_h))](
             q,
             unified_kv,
