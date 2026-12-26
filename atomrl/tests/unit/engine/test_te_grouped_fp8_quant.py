@@ -65,14 +65,36 @@ CASES = [
 ]
 
 
+def _assert_same_split(ref, out, rows, where):
+    """`out` is what TE made of the split: type, fields and bytes."""
+    assert type(out) is type(ref), where
+    assert out._fp8_dtype == ref._fp8_dtype, where
+    assert out._transpose_invalid == ref._transpose_invalid, where
+    for name in ("_data", "_transpose"):
+        a, b = getattr(ref, name), getattr(out, name)
+        assert (a is None) == (b is None), (where, name)
+        # equal shapes too, which is all there is to compare of an empty split
+        assert a is None or torch.equal(_bytes(a), _bytes(b)), (where, name)
+    if rows:
+        a, b = ref._scale_inv, out._scale_inv
+        assert torch.equal(a.view(torch.int32), b.view(torch.int32)), where
+    else:
+        # TE returns before it writes an empty split's scale_inv; here it is 1.
+        assert out._scale_inv.shape == ref._scale_inv.shape, where
+        assert out._scale_inv.item() == 1.0, where
+    a, b = ref.dequantize(), out.dequantize()
+    assert a.dtype == b.dtype and torch.equal(a, b), where
+
+
 @pytest.mark.parametrize("splits,k", CASES)
 @pytest.mark.parametrize("columnwise", [False, True])
 @pytest.mark.parametrize("fp8", [tex.DType.kFloat8E4M3, tex.DType.kFloat8E5M2])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-def test_matches_te_split_by_split(splits, k, columnwise, fp8, dtype):
+@pytest.mark.parametrize("internal", [False, True])
+def test_matches_te_split_by_split(splits, k, columnwise, fp8, dtype, internal):
     x = _input(splits, k, dtype)
-    ref_q = _quantizers(len(splits), fp8, columnwise)
-    new_q = _quantizers(len(splits), fp8, columnwise)
+    ref_q = _quantizers(len(splits), fp8, columnwise, internal=internal)
+    new_q = _quantizers(len(splits), fp8, columnwise, internal=internal)
     ref = tex.split_quantize(x, splits, ref_q)
     fused = gq._Fused(gq._TE())
     q0 = fused.plan(x, splits, new_q, {})
@@ -80,23 +102,14 @@ def test_matches_te_split_by_split(splits, k, columnwise, fp8, dtype):
     out = fused(x, splits, new_q, q0)
     assert len(out) == len(ref)
     for i, (a, b) in enumerate(zip(ref, out)):
-        if splits[i] == 0:
-            continue
-        assert torch.equal(_bytes(a._data), _bytes(b._data)), f"split {i} data"
-        assert torch.equal(
-            a._scale_inv.view(torch.int32), b._scale_inv.view(torch.int32)
-        ), i
+        assert (type(b).__name__ == "Float8TensorStorage") is internal
+        _assert_same_split(a, b, splits[i], f"split {i}")
+        if not splits[i]:
+            continue  # TE leaves the quantizer's amax and scale as they were
         assert torch.equal(
             ref_q[i].scale.view(torch.int32), new_q[i].scale.view(torch.int32)
         ), i
         assert torch.equal(ref_q[i].amax, new_q[i].amax), i
-        if columnwise:
-            assert torch.equal(
-                _bytes(a._transpose), _bytes(b._transpose)
-            ), f"split {i} transpose"
-        else:
-            assert b._transpose is None
-        assert torch.equal(a.dequantize(), b.dequantize()), i
 
 
 @pytest.mark.parametrize("pow2,eps", [(True, 0.0), (False, 1e-2), (True, 1e-2)])
@@ -109,22 +122,13 @@ def test_scale_options(pow2, eps):
     fused = gq._Fused(gq._TE())
     out = fused(x, splits, new_q, fused.plan(x, splits, new_q, {}))
     for i, (a, b) in enumerate(zip(ref, out)):
-        if splits[i]:
-            assert torch.equal(_bytes(a._data), _bytes(b._data)), i
-            assert torch.equal(_bytes(a._transpose), _bytes(b._transpose)), i
-            assert torch.equal(
-                a._scale_inv.view(torch.int32), b._scale_inv.view(torch.int32)
-            ), i
+        _assert_same_split(a, b, splits[i], f"split {i}")
 
 
-def test_internal_storage_and_fallbacks():
+def test_mixed_settings_existing_amax_and_cpu_offloading_stay_on_te():
     splits, k = [64, 32], 256
     x = _input(splits, k, torch.bfloat16)
     fused = gq._Fused(gq._TE())
-    qs = _quantizers(2, tex.DType.kFloat8E4M3, False, internal=True)
-    out = fused(x, splits, qs, fused.plan(x, splits, qs, {}))
-    assert all(type(o).__name__ == "Float8TensorStorage" for o in out)
-    # Mixed settings, use_existing_amax and CPU offloading stay on TE's path.
     mixed = _quantizers(1, tex.DType.kFloat8E4M3, False) + _quantizers(
         1, tex.DType.kFloat8E4M3, True
     )

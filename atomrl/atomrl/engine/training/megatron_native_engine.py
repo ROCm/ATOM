@@ -953,6 +953,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
             is_moe=self._is_moe,
             names={"moe_training"},
         )
+        _keep_te_rmsnorm_modules(self.module)
         if not bool(ec.get("build_optimizer", True)):
             self._ddp = None
             self.optimizer = None
@@ -993,7 +994,6 @@ class MegatronNativeEngine(MegatronBaseEngine):
             average_in_collective=True,
             bucket_size=(int(_bucket) if _bucket else None),
         )
-        _keep_te_rmsnorm_modules(self.module)
         self._ddp = DDP(config=tfcfg, ddp_config=ddp_cfg, module=self.module)
 
         opt_kwargs = {}

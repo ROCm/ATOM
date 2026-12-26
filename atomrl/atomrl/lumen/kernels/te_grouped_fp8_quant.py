@@ -21,7 +21,8 @@ when the quantizer asks for one. The scale follows TE's ``compute_scale_from_ama
 so the bytes match TE's split by split
 (``tests/unit/engine/test_te_grouped_fp8_quant.py``). A call it does not
 cover -- other quantizers, mixed settings, ``use_existing_amax``, amax
-reduction, CPU offloading -- goes to TE's own ``split_quantize``.
+reduction, CPU offloading, the FNUZ formats of MI300X (not compared with TE's
+bytes) -- goes to TE's own ``split_quantize``.
 
 Opt-in with ``ATOMRL_TE_GROUPED_FP8_QUANT=1``.
 """
@@ -109,14 +110,14 @@ if triton is not None:
         amax = tl.max(part, axis=0)
         # TE's compute_scale_from_amax (recipe_common.cuh), value_for_inf = FLT_MAX.
         a = tl.where(amax < epsilon, epsilon, amax)
-        nan = a != a  # noqa: PLR0124 - Triton has no portable isnan
-        unit = (a == float("inf")) | (a == 0.0) | nan
         scale = tl.math.div_rn(a * 0.0 + max_fp8, a)
         scale = tl.where(scale == float("inf"), 3.4028234663852886e38, scale)
         if FORCE_POW_2:
             bits = scale.to(tl.int32, bitcast=True) & -8388608  # 0xFF800000
             scale = bits.to(tl.float32, bitcast=True)
-        scale = tl.where(unit, 1.0, scale)
+        # 1.0 for a zero, infinite or NaN amax: a, a maximum of absolute values, is
+        # inside this range otherwise.
+        scale = tl.where((a > 0.0) & (a < float("inf")), scale, 1.0)
         if tile == 0:
             # The cast kernel's reciprocal, and the state TE leaves in the quantizer.
             tl.store(scale_inv_ptr + seg, tl.math.div_rn(scale * 0.0 + 1.0, scale))
@@ -148,9 +149,7 @@ if triton is not None:
 def _triton_fp8(torch_dtype: torch.dtype):
     return {
         torch.float8_e4m3fn: tl.float8e4nv,
-        torch.float8_e4m3fnuz: tl.float8e4b8,
         torch.float8_e5m2: tl.float8e5,
-        torch.float8_e5m2fnuz: tl.float8e5b16,
     }[torch_dtype]
 
 
@@ -236,6 +235,8 @@ class _Fused:
             ):
                 return None
         if not q0.rowwise_usage or te.non_tn_supported:
+            return None
+        if te.to_torch_fp8(q0.dtype) not in (torch.float8_e4m3fn, torch.float8_e5m2):
             return None
         if sum(split_sections) != tensor.shape[0]:
             return None
