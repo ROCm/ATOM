@@ -32,6 +32,7 @@ from atom.kv_transfer.offload.capabilities import (
 from atom.kv_transfer.offload.mp import deployment
 from atom.kv_transfer.offload.mp import scheduler as mp_scheduler
 from atom.kv_transfer.offload.mp import worker as mp_worker
+from atom.utils import envs
 
 
 def _has_per_request_state(kv_caches: Any) -> bool:
@@ -42,6 +43,18 @@ def _has_per_request_state(kv_caches: Any) -> bool:
     return any(
         getattr(value, "per_request_state", False) for value in kv_caches.values()
     )
+
+
+def _page_worker(config: Any) -> KVConnectorBase:
+    if envs.OFFLOAD_MP_OFF_STEP:
+        keep = envs.OFFLOAD_MP_KEEP_IPC_EVENTS
+        return mp_worker.LMCacheMPConnector(
+            config,
+            transfers_off_step=True,
+            reap_ipc_events=not keep,
+            keep_ipc_events=keep,
+        )
+    return mp_worker.LMCacheMPConnector(config)
 
 
 class LMCacheMPConnector(KVConnectorBase):
@@ -87,7 +100,7 @@ class LMCacheMPConnector(KVConnectorBase):
             # (`StateTransfer.replay`), a tier load's included, so PAGE alone
             # is all a load has to bring.
             transfer_tensors = transfer_tensors.without_slots()
-            impl = mp_worker.LMCacheMPConnector(self._config)
+            impl = _page_worker(self._config)
         elif _has_per_request_state(kv_caches):
             # Fork-slot GDN (pipeline parallelism, RapidServe) publishes no
             # checkpoint image. PAGE-only would restore full-attention KV
@@ -99,7 +112,7 @@ class LMCacheMPConnector(KVConnectorBase):
                 "without pipeline parallelism or RapidServe, or disable offload."
             )
         else:
-            impl = mp_worker.LMCacheMPConnector(self._config)
+            impl = _page_worker(self._config)
         impl.register_kv_caches(kv_caches, transfer_tensors, num_blocks)
         self._impl = impl
 

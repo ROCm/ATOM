@@ -290,3 +290,33 @@ def test_worker_takes_page_only_path_for_replayed_state(monkeypatch):
         {"state": state}, KVTransferTensors(state_backend=builder), 7
     )
     assert selected == ["page"]
+
+
+def test_off_step_switch_reaches_the_page_worker_through_registration(monkeypatch):
+    """OFFLOAD_MP_OFF_STEP builds the PAGE-only worker off the step with a
+    reaper, for the plain layout and the replayed-state one."""
+    from atom.kv_transfer.offload.mp import connector as mp_connector
+
+    built = []
+
+    class PageWorker:
+        def __init__(self, config, **kwargs):
+            built.append(kwargs)
+
+        def register_kv_caches(self, *_):
+            pass
+
+    monkeypatch.setattr(mp_connector.envs, "OFFLOAD_MP_OFF_STEP", True)
+    monkeypatch.setattr(mp_connector.envs, "OFFLOAD_MP_KEEP_IPC_EVENTS", 0)
+    monkeypatch.setattr(mp_worker, "LMCacheMPConnector", PageWorker)
+    LMCacheMPConnector(_config()).register_kv_caches({}, SimpleNamespace(), 7)
+    builder = SimpleNamespace(
+        state_transfer=lambda: SimpleNamespace(copies=False, replays=True),
+    )
+    LMCacheMPConnector(_config()).register_kv_caches(
+        {"state": SimpleNamespace(per_request_state=True)},
+        KVTransferTensors(state_backend=builder),
+        7,
+    )
+    expected = {"transfers_off_step": True, "reap_ipc_events": True}
+    assert [{k: kw.get(k) for k in expected} for kw in built] == [expected] * 2

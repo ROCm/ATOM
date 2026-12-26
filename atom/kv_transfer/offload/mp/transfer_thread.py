@@ -15,9 +15,11 @@ Two things never happen on this thread:
 - Dropping the last reference to an interprocess event. On ROCm that destroy
   waits for the process's GPU work and takes a device-wide lock, which would
   stall the forward thread's own event calls. Arguments of finished calls are
-  handed back through `take_spent` and dropped on the forward thread.
+  handed back through `take_spent` and dropped on the forward thread, or under
+  OFFLOAD_MP_OFF_STEP on an `_EventReaper` thread.
 
-Given a ``poll`` callable (the vLLM plugin's worker), the thread also polls
+Given a ``poll`` callable (the vLLM plugin's worker, and native ATOM's under
+OFFLOAD_MP_OFF_STEP), the thread also polls
 pending transfers: whenever its queue runs dry, when the forward thread asks
 (`look`, `fence`), and every `_IDLE_POLL_S` while transfers are in flight. An
 asked-for round runs after the submission in progress, whatever is still
@@ -27,8 +29,9 @@ forward thread milliseconds under its own launch pressure. A failed round stops
 the polling; the forward thread raises the failure on every step. A future a
 poll finished holds the server's imported IPC event, so it is handed back
 (`hand_back`) for the forward thread to drop once nothing else holds it
-(`take_returned`): LMCache keeps each future until its next submission, on this
-thread. Native ATOM polls on its forward thread.
+(`take_returned`), or to pass to the reaper or hold (OFFLOAD_MP_KEEP_IPC_EVENTS)
+under OFFLOAD_MP_OFF_STEP: LMCache keeps each future until its next submission,
+on this thread. Otherwise native ATOM polls on its forward thread.
 """
 
 from __future__ import annotations
@@ -100,9 +103,78 @@ class _ProducerFences:
         self._records[slot] += 1
         return event
 
-    def release_retired(self) -> None:
-        """Drop replaced events; pending transfers keep their own references."""
-        self._retired.clear()
+    def release_retired(self, drop: Callable[[list[Any]], None] | None = None) -> None:
+        """Drop replaced events whose last record has completed (destroying one
+        that has not waits for it); pending transfers keep their own references.
+        With ``drop``, hand them to it instead of dropping them here."""
+        if drop is None:
+            self._retired = [event for event in self._retired if not event.query()]
+            return
+        # One query per event: one completing between two scans would be in
+        # neither list and die here, on the forward thread.
+        pending, done = [], []
+        for event in self._retired:
+            (done if event.query() else pending).append(event)
+        event = None  # not left holding the last one handed to ``drop``
+        self._retired = pending
+        drop(done)
+
+
+class _EventReaper:
+    """Drops interprocess events (and objects holding them) on its own thread.
+
+    On ROCm, destroying an interprocess event unregisters its host signal:
+    that synchronizes every stream of the device, then takes about a
+    millisecond or more. torch releases the GIL around the destroy and kernel
+    launches go on, but the forward thread's own event records wait for it.
+    Callers hand over their last reference.
+    """
+
+    def __init__(self, name: str) -> None:
+        self._queue: queue.SimpleQueue = queue.SimpleQueue()
+        self._pending = 0
+        self._idle = threading.Condition()
+        self._thread = threading.Thread(target=self._run, name=name, daemon=True)
+        self._thread.start()
+
+    def drop(self, objects: list[Any]) -> None:
+        """Take ``objects`` (the caller's list, emptied) to drop here."""
+        if not objects:
+            return
+        batch = list(objects)
+        objects.clear()
+        with self._idle:
+            self._pending += 1
+        self._queue.put(batch)
+
+    def drain(self, timeout: float | None = None) -> bool:
+        with self._idle:
+            return self._idle.wait_for(lambda: self._pending == 0, timeout)
+
+    def close(self, timeout: float | None = None) -> bool:
+        if not self._thread.is_alive():
+            return True
+        self.drain(timeout)
+        self._queue.put(None)
+        self._thread.join(timeout)
+        return not self._thread.is_alive()
+
+    def _run(self) -> None:
+        while True:
+            batch = self._queue.get()
+            if batch is None:
+                return
+            try:
+                while batch:
+                    batch.pop()
+            except BaseException:
+                logger.warning("LMCache MP event reaper: a drop raised", exc_info=True)
+            finally:
+                batch = None
+                with self._idle:
+                    self._pending -= 1
+                    if not self._pending:
+                        self._idle.notify_all()
 
 
 class _TransferThread:
@@ -357,4 +429,4 @@ class _TransferThread:
                 self._idle.notify_all()
 
 
-__all__ = ["_FENCE_MAX_RECORDS", "_ProducerFences", "_TransferThread"]
+__all__ = ["_FENCE_MAX_RECORDS", "_EventReaper", "_ProducerFences", "_TransferThread"]
