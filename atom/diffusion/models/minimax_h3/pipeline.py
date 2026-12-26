@@ -69,6 +69,7 @@ from atom.diffusion.pipeline import (
     PipelineStage,
     StageParallelism,
 )
+from atom.utils import envs
 
 logger = logging.getLogger(__name__)
 
@@ -374,11 +375,18 @@ class PlanStage(PipelineStage):
         duration = float(target.get("duration_seconds", 5.0))
         fps = int(target.get("fps", 24))
         text_len = int(batch.require("prompt_embeds").shape[0])
+        frame_count = round(duration * fps)
+        if envs.ATOM_H3_SNAP_AUDIO_TO_FRAMES:
+            # Video snaps up to the 17n+5 lattice (5 s -> 124 frames); audio is
+            # sized from the duration. Snap that too, so a 5 s request carries
+            # the 124/24 s of audio the delivered clip holds (207 latents, the
+            # 414 audio tokens of VideoGenX's h3-v2 workload) instead of 200.
+            duration = align_frame_count(frame_count) / fps
 
         geometry = MiniMaxH3Geometry.resolve(
             height=height,
             width=width,
-            frame_count=round(duration * fps),
+            frame_count=frame_count,
             duration_seconds=duration,
             text_len=text_len,
         )
@@ -765,7 +773,18 @@ class PresentationStage(PipelineStage):
     def forward(self, batch: DiffusionBatch, config: DiffusionConfig):
         os.makedirs(config.output_dir, exist_ok=True)
         path = os.path.join(config.output_dir, f"{batch.job.job_id}.mp4")
-        write_video_with_audio(path, batch.require("frames"), batch.get("audio"))
+        target = batch.job.target or {}
+        # Per request first (the VideoGenX client sends both), then a
+        # server-wide default, then libx264's own.
+        preset = target.get("x264_preset") or envs.ATOM_DIFFUSION_X264_PRESET
+        crf = target.get("x264_crf", envs.ATOM_DIFFUSION_X264_CRF)
+        write_video_with_audio(
+            path,
+            batch.require("frames"),
+            batch.get("audio"),
+            x264_preset=preset or None,
+            x264_crf=int(crf) if crf not in (None, "") else None,
+        )
         batch.job.output_path = path
         return batch
 
@@ -812,6 +831,7 @@ class MiniMaxH3Pipeline(ComposedPipeline):
             enable_parallel_tiled_decode,
             load_checkpoint_vae,
             load_minimax_h3_dit_weights,
+            route_vae_attention_to_aiter,
         )
         from atom.diffusion.models.minimax_h3.dit import MiniMaxH3DiTModel
 
@@ -851,6 +871,8 @@ class MiniMaxH3Pipeline(ComposedPipeline):
             device=device,
             dtype=VIDEO_VAE_DECODE_DTYPE,
         )
+        if envs.ATOM_H3_VAE_AITER_ATTN:
+            route_vae_attention_to_aiter(video_vae)
         self.parallel_decode = enable_parallel_tiled_decode(
             video_vae,
             group=self.ulysses.group,
@@ -867,6 +889,17 @@ class MiniMaxH3Pipeline(ComposedPipeline):
             "audio_vae",
             load_checkpoint_vae(os.path.join(root, "audio_vae"), device=device),
         )
+        if envs.ATOM_H3_TEXT_ENCODER_RESIDENT:
+            # A 432 GB card holds DiT + encoder + VAEs with room to spare, so
+            # keep the encoder resident: no per-request upload, no pinned copy.
+            # encode_device stays None, which makes TextEncodingStage use the
+            # encoder where it is.
+            encoder = MiniMaxH3TextEncoder.from_pretrained(
+                os.path.join(root, "text_encoder"), device=device, dtype=torch.bfloat16
+            )
+            self.register_component("text_encoder", encoder)
+            logger.info("MiniMax-H3 text encoder resident on %s", device)
+            return
         # Staged on the host: it is used once per request and is the largest
         # single component, so co-residency with the DiT is what overflows the
         # card. TextEncodingStage swaps it in for the encode.

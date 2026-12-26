@@ -41,7 +41,9 @@ def frames_to_uint8(frames: torch.Tensor) -> np.ndarray:
 
     video = frames.detach().float().permute(1, 2, 3, 0)  # T,H,W,C
     video = (video.clamp(0.0, 1.0) * 255.0).round().clamp(0, 255)
-    return video.to(torch.uint8).cpu().numpy()
+    # Contiguous on the device first: the permuted (channel-first) layout would
+    # reach PyAV strided, and every from_ndarray would gather 3 MB per frame.
+    return video.to(torch.uint8).contiguous().cpu().numpy()
 
 
 def _audio_to_float32(waveform: torch.Tensor) -> np.ndarray:
@@ -67,21 +69,33 @@ def write_video_with_audio(
     *,
     fps: int = VIDEO_FPS,
     sample_rate: int = AUDIO_SAMPLE_RATE,
+    x264_preset: str | None = None,
+    x264_crf: float | None = None,
 ) -> str:
     """Write an H.264 + AAC MP4 and return the path.
 
     Requires PyAV. ffmpeg/ffprobe must also be importable by whatever validates
     the artefact afterwards -- the reference server rejects its own output if
     ffprobe is absent.
+
+    ``x264_preset`` / ``x264_crf`` default to libx264's own (medium, 23).
+    VideoGenX fixes ultrafast / CRF 18 and reads both back from x264's SEI
+    header, so a server that ignores them fails ``video.encoder_settings``.
     """
     import av
 
     video = frames_to_uint8(frames)
     num_frames, height, width, _ = video.shape
 
+    options: dict[str, str] = {}
+    if x264_preset:
+        options["preset"] = str(x264_preset)
+    if x264_crf is not None:
+        options["crf"] = str(x264_crf)
+
     container = av.open(path, mode="w")
     try:
-        vstream = container.add_stream("libx264", rate=fps)
+        vstream = container.add_stream("libx264", rate=fps, options=options or None)
         vstream.width = width
         vstream.height = height
         vstream.pix_fmt = "yuv420p"
@@ -115,12 +129,13 @@ def write_video_with_audio(
         container.close()
 
     logger.info(
-        "wrote %s (%d frames %dx%d @%dfps, audio=%s)",
+        "wrote %s (%d frames %dx%d @%dfps, audio=%s, x264=%s)",
         path,
         num_frames,
         width,
         height,
         fps,
         "yes" if audio is not None else "no",
+        options or "libx264 defaults",
     )
     return path

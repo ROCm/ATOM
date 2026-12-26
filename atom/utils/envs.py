@@ -2151,6 +2151,50 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # predict loads with it and check it against an LMCache MP server's chunk
     # at registration.
     "LMCACHE_CHUNK_SIZE": lambda: _int_env("LMCACHE_CHUNK_SIZE", 256),
+    # Diffusion serving (atom/diffusion). `/v1/videos` counts a request's
+    # num_inference_steps as denoising updates, as SGLang, vLLM-Omni and the
+    # VideoGenX client do, instead of sigma points.
+    "ATOM_DIFFUSION_STEPS_ARE_UPDATES": lambda: os.getenv(
+        "ATOM_DIFFUSION_STEPS_ARE_UPDATES", "0"
+    )
+    .strip()
+    .lower()
+    in ("1", "true", "yes", "on"),
+    # Server-wide x264 preset / CRF of a job's MP4; a request's own wins.
+    "ATOM_DIFFUSION_X264_PRESET": lambda: os.getenv("ATOM_DIFFUSION_X264_PRESET")
+    or None,
+    "ATOM_DIFFUSION_X264_CRF": lambda: os.getenv("ATOM_DIFFUSION_X264_CRF") or None,
+    # The diffusion model's packed varlen attention backend when none is given;
+    # process_env sets it for the workers from --attn-backend.
+    "ATOM_DIFFUSION_ATTN_BACKEND": lambda: os.getenv("ATOM_DIFFUSION_ATTN_BACKEND")
+    or None,
+    # The explicit gfx1250 attention backends (asm1250, flydsl): leave the
+    # trailing alignment segment out of the call, and give FlyDSL the packed-QKV
+    # views without a contiguous copy.
+    "ATOM_DIFFUSION_ATTN_PAD_DROP": lambda: os.getenv(
+        "ATOM_DIFFUSION_ATTN_PAD_DROP", "1"
+    )
+    == "1",
+    "ATOM_DIFFUSION_FLYDSL_STRIDED": lambda: os.getenv(
+        "ATOM_DIFFUSION_FLYDSL_STRIDED", "1"
+    )
+    == "1",
+    # MiniMax-H3 options, each off by default: audio sized from the snapped
+    # frame count; the denoise loop without a host sync per step; the DiT
+    # block's fused elementwise kernels (read once at import); the bundled
+    # video VAE's attention through aiter; the text encoder kept on the device.
+    "ATOM_H3_SNAP_AUDIO_TO_FRAMES": lambda: os.getenv(
+        "ATOM_H3_SNAP_AUDIO_TO_FRAMES", "0"
+    )
+    == "1",
+    "ATOM_H3_SYNC_FREE_LOOP": lambda: os.getenv("ATOM_H3_SYNC_FREE_LOOP", "0") == "1",
+    "ATOM_H3_FUSED_ELEMENTWISE": lambda: os.getenv("ATOM_H3_FUSED_ELEMENTWISE", "0")
+    == "1",
+    "ATOM_H3_VAE_AITER_ATTN": lambda: os.getenv("ATOM_H3_VAE_AITER_ATTN", "0") == "1",
+    "ATOM_H3_TEXT_ENCODER_RESIDENT": lambda: os.getenv(
+        "ATOM_H3_TEXT_ENCODER_RESIDENT", "0"
+    )
+    == "1",
 }
 
 

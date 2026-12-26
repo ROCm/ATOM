@@ -61,7 +61,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument(
         "--attn-backend",
-        choices=["asm", "triton", "sdpa"],
+        choices=["asm", "triton", "sdpa", "asm1250", "flydsl"],
         default=None,
         help="packed varlen attention kernel; triton reproduces the sglang "
         "reference bit-for-bit, asm is faster",
