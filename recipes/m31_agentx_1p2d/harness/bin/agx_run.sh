@@ -99,7 +99,12 @@ SNAP="${RUNS}/src/${TAG}-${STAMP}"
 JID="77${STAMP:6:8}"   # local job id: container names atomesh-<cell>-<JID>-<rank>
 LOG_ROOT="${RUN}/logs"
 mkdir -p "${RUN}" "${LOG_ROOT}" "${RUNS}/src"
-exec > >(tee -a "${RUN}/driver.log") 2>&1
+# A shared disk that refuses writes for minutes must not stop the run: tee would exit and the next echo would end
+# the script with SIGPIPE. Each line is retried for a minute, then dropped (LOG_TRIES tries, 5 s apart).
+exec > >(trap '' PIPE; set +e; while IFS= read -r l || [[ -n "${l}" ]]; do
+    for ((k = 0; k < ${LOG_TRIES:-12}; k++)); do printf '%s\n' "${l}" >> "${RUN}/driver.log" && break; sleep 5; done
+    for ((k = 0; k < ${LOG_TRIES:-12}; k++)); do printf '%s\n' "${l}" && break; sleep 5; done; l=
+  done 2> /dev/null) 2>&1
 say() { echo "[$(date -u +%H:%M:%S)] $*"; }
 say "run ${RUN} tag=${TAG} topo=${TOPO} nodes=${HOSTS[*]} conc=${CONC} mode=${MODE} image=${IMAGE}"
 
