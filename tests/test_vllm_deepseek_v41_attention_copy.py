@@ -52,7 +52,7 @@ CORE_PREPARE_DIGEST = "be867dc7c7620cf8"
 # capture break does not own those CSR buffers and uses ordinary fused dispatch.
 # Core's packed prefill takes the step's query tile (`BatchStep.query_tile`);
 # not ported on purpose: the plugin keeps the kernel's default tile.
-CORE_FORWARD_DIGEST = "7a3ab2ad993a1963"
+CORE_FORWARD_DIGEST = "5f6e16b7d4e5e8e4"
 
 
 @pytest.fixture
@@ -419,6 +419,7 @@ def _core_forward() -> str:
             "_zero_mxfp8",
             "_prepare_fused_attention",
             "_prepare_fused_attention_live",
+            "_fused_window",
             "_prepare_attention",
             "_prepare_attention_live",
             "_attention_inputs",
