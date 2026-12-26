@@ -2479,6 +2479,10 @@ class Scheduler:
             history_len=start,
             kind=ChunkKind.NEXT,
         )
+        # Both Phase 1 and its preview size here, so they agree on the cut.
+        cap = getattr(self.kv_connector, "cap_resumed_prefill_chunk", None)
+        if chunk and cap is not None:
+            chunk = cap(seq, start, chunk)
         return chunk if start + chunk > resume else 0
 
     def _resume_partial_prefills(

@@ -1524,6 +1524,46 @@ class TestSchedule:
         assert seq.num_cached_tokens == 6, "precondition: the load was applied"
         assert seq.prefix_cache_hit_tokens == 6
 
+    def test_a_resumed_handoff_prefill_stops_at_its_boundary(self, seq_factory):
+        """A hand-off admitted with less budget than the gap to its boundary
+        (8 of 12) resumes only up to it, and the pending-work probe sizes that
+        resumed chunk the same way, so a waiter that fits the rest of the
+        budget is admitted beside it."""
+
+        class _Connector(_ConnectorStub):
+            is_offload = True
+
+            def cap_resumed_prefill_chunk(self, seq, start, chunk):
+                return min(chunk, 12 - start) if seq is handoff else chunk
+
+            def should_park_partial_prefill_for_load(self, seq):
+                return False
+
+        sched = Scheduler(
+            MockConfig(
+                num_kvcache_blocks=100,
+                kv_cache_block_size=4,
+                max_num_batched_tokens=8,
+                enable_chunked_prefill=True,
+            )
+        )
+        sched.kv_connector = _Connector()
+        handoff = seq_factory(list(range(20)))
+        sched.add(handoff)
+        batch1, _ = sched.schedule()
+        assert list(batch1.num_scheduled_tokens) == [8]
+        _step(sched, batch1, [handoff.id])
+        assert handoff.is_partial_prefill and handoff.num_cached_tokens == 8
+
+        waiter = seq_factory(list(range(100, 104)))
+        sched.add(waiter)
+        assert sched._partial_prefill_chunks(8) == [(8, 4)]
+        probe = sched._probe_local_prefill_work(sched._prefill_limits())
+        assert probe[1:3] == (8, 1), "the waiter counts as admitted"
+        batch2, _ = sched.schedule()
+        assert list(batch2.req_ids) == [handoff.id, waiter.id]
+        assert list(batch2.num_scheduled_tokens) == [4, 4]
+
     def test_partial_prefill_ready_for_offload_load_moves_to_waiting(self):
         class _Connector(_ConnectorStub):
             def should_park_partial_prefill_for_load(self, seq):
