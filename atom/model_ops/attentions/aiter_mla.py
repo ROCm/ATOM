@@ -192,9 +192,15 @@ def sparse_dcp_decode_template_min_rows(support, heads, dtype_q, dtype_kv):
     rebuild plus split attention. A shared IndexShare layer, whose baseline is
     attention alone, loses 3.8-5.5 us at 16 BF16 rows and at most 0.8 us from
     32, so BF16 starts at 32; FP8 gains for both layer kinds from 16.
+
+    At 64 gathered heads (GLM-5.3 TP8 x DCP8 decode, 4 rows a request with
+    MTP k3) the whole-row template was measured from 64 rows up (64 / 104 /
+    152 rows: -0.57 / -1.23 / -1.02 ms a decode step), so it starts at 64.
     """
-    if support.arch != "gfx950" or heads not in (96, 128) or dtype_q != dtype_kv:
+    if support.arch != "gfx950" or heads not in (64, 96, 128) or dtype_q != dtype_kv:
         return None
+    if heads == 64:
+        return 64 if dtype_q in (torch.bfloat16, torch.float8_e4m3fn) else None
     return {torch.bfloat16: 32, torch.float8_e4m3fn: 16}.get(dtype_q)
 
 
