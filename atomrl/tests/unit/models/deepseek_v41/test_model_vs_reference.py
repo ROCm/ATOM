@@ -153,7 +153,9 @@ def _config(num_embeddings, **settings):
         engram_head_dim=t["engram_head_dim"],
         engram_pad_id=t["engram_pad_id"],
         engram_compressed_vocab_size=t["engram_compressed_vocab_size"],
-        engram_layers=((1, 0),),
+        engram_layers=tuple(
+            (layer, k) for k, layer in enumerate(t["engram_layer_ids"])
+        ),
         original_layer_ids=tuple(range(t["n_layers"])),
     )
 
@@ -196,9 +198,11 @@ def make_pair(reference, monkeypatch):
 
     def make(**settings):
         probe = engram_ref.EngramLayout.from_args(
-            reference.ModelArgs(**{**TINY, "engram_num_embeddings": (1,)})
+            reference.ModelArgs(**{**TINY, "engram_num_embeddings": (1,), **settings})
         )
-        rows = (sum(p for per_ngram in probe.primes[0] for p in per_ngram),)
+        rows = tuple(
+            sum(p for per_ngram in layer for p in per_ngram) for layer in probe.primes
+        )
         args = reference.ModelArgs(
             **{**TINY, "engram_num_embeddings": rows, **settings}
         )
@@ -256,6 +260,7 @@ def test_logits_match_the_reference_bit_for_bit(pair, seqlen):
         {"score_func": "sigmoid"},
         {"norm_topk_prob": False},
         {"swiglu_limit": 0.0},
+        {"swiglu_limit": 0.5},  # the activations of these weights reach it
     ],
     ids=lambda s: next(iter(s)) + "=" + str(next(iter(s.values()))),
 )
@@ -284,6 +289,34 @@ def test_engram_hashes_match_the_reference(pair):
     )
 
     assert torch.equal(ours.hasher(ids), ref.engram_hash(ids, 0))
+
+
+def test_two_engram_layers_each_read_their_own_hashes_and_table(make_pair):
+    """The release has two; their tables differ in size, and so do their hash ids."""
+    ref, ours = make_pair(engram_layer_ids=(1, 3))
+    ids = torch.randint(
+        0, TINY["vocab_size"], (2, SEQLEN), generator=torch.Generator().manual_seed(6)
+    )
+    hashes = ours.hasher(ids)
+    assert torch.equal(hashes, ref.engram_hash(ids, 0))
+    assert not torch.equal(hashes[:, :, 0], hashes[:, :, 1])
+    _same_logits(ref, ours, SEQLEN)
+
+    again = DSV41Model(
+        ours.cfg, token_map=ours.hasher.token_map, quant=ours.quant, recompute=True
+    )
+    again.load_state_dict(ours.state_dict())
+    grads = []
+    for model in (ours, again):
+        model(ids).logsumexp(-1).mean().backward()
+        grads.append(
+            {n: p.grad for n, p in model.named_parameters() if p.grad is not None}
+        )
+    plain, recomputed = grads
+    assert plain.keys() == recomputed.keys()
+    assert {"layers.1.engram.wkv.weight", "layers.3.engram.wkv.weight"} <= plain.keys()
+    for name, grad in plain.items():
+        assert torch.equal(recomputed[name], grad), name
 
 
 def test_backward_reaches_every_trainable_parameter_but_the_indexer(pair):

@@ -162,9 +162,9 @@ def _released_checkpoint(tmp_path, model, shards=_halves):
 ROWS = (600,)
 
 
-def _random_model():
+def _random_model(rows=ROWS, **settings):
     torch.manual_seed(0)
-    model = DSV41Model(_config(ROWS), token_map=torch.tensor(_token_map()))
+    model = DSV41Model(_config(rows, **settings), token_map=torch.tensor(_token_map()))
     with torch.no_grad():
         for t in model.state_dict().values():
             if t.dtype == torch.float8_e4m3fn:
@@ -196,23 +196,32 @@ def test_load_released_fills_every_tensor_with_the_dequantized_value(source):
 
 def test_a_slice_reads_its_layers_from_their_released_ids(source):
     model, expect, path = source
-    cfg = model.cfg.slice([0, 1, 2, 3, 4, 5])
+    cfg = model.cfg.slice([0, 1, 2, 4, 5, 6, 7])
     fresh = DSV41Model(cfg, token_map=torch.tensor(_token_map()))
 
     load_released(fresh, str(path))
 
-    assert (
-        checkpoint_name("layers.4.attn.wkv.weight", cfg.original_layer_ids)
-        == "layers.4.attn.wkv.weight"
-    )
-    assert torch.equal(
-        fresh.state_dict()["layers.3.attn.wq_a.weight"],
-        expect["layers.3.attn.wq_a.weight"],
-    )
-    assert torch.equal(
-        fresh.state_dict()["layers.5.ffn.gate.weight"],
-        expect["layers.5.ffn.gate.weight"],
-    )
+    for name in ("attn.wq_a.weight", "ffn.gate.weight"):
+        got = fresh.state_dict()[f"layers.3.{name}"]
+        assert torch.equal(got, expect[f"layers.4.{name}"])
+        assert not torch.equal(got, expect[f"layers.3.{name}"])
+
+
+def test_a_host_table_of_a_renumbered_layer_is_the_released_one(tmp_path):
+    """Layer 5 of the release is layer 4 of the slice, and has the second table."""
+    model = _random_model((600, 700), engram_layer_ids=(1, 5))
+    expect = _released_checkpoint(tmp_path, model)
+    cfg = model.cfg.slice([0, 1, 2, 4, 5, 6, 7])
+    fresh = DSV41Model(cfg, token_map=torch.tensor(_token_map()), engram_on_host=True)
+
+    report = load_released(fresh, str(tmp_path))
+
+    assert report["mapped"] == 2 and fresh.layers["4"].engram.hash_index == 1
+    for mine, released in (("1", "1"), ("4", "5")):
+        table = fresh.layers[mine].engram.embed
+        for kind in ("weight", "scale"):
+            want = expect[f"layers.{released}.engram.embed.{kind}"]
+            assert torch.equal(_bits(getattr(table, kind)), _bits(want))
 
 
 def test_checkpoint_name_maps_slice_positions_to_released_ids():

@@ -327,7 +327,7 @@ def _two_ranks(rank, port, replicated):
     dist.init_process_group("nccl", init_method=url, world_size=2, rank=rank)
     mpu.initialize_model_parallel(1, 1, expert_model_parallel_size=2)
     model_parallel_cuda_manual_seed(0)
-    cfg = _config((600,))
+    cfg = _config((600,), swiglu_limit=0.5)  # one that the activations reach
     torch.set_default_dtype(torch.bfloat16)
     reference = MoE(cfg).cuda()
     torch.set_default_dtype(torch.float32)

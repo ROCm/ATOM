@@ -21,7 +21,8 @@ release 镜像固定了 ROCm、PyTorch、AITER、ATOM、Megatron 和 vLLM 的版
 
 ## 示例清单
 
-截至 2026-11-26（`unit-tests` 和 `unit-tests-dsv41-moe` 为 2026-12-26），在上面的 release 镜像上。*validated*：在所列硬件上
+截至 2026-11-26（`unit-tests` 和 `unit-tests-dsv41-moe` 为 2026-12-26），在上面的 release 镜像上。`unit-tests` 运行时给了
+`--env MODEL_PATH=<本地 Qwen3-8B>`，其中一个集成测试需要它。*validated*：在所列硬件上
 按参考值通过。*长跑*：全尺寸运行，按需执行，尚无经 `run.sh` 记录的通过。
 
 <table>
