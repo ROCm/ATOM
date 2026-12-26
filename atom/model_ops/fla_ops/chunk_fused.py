@@ -63,6 +63,7 @@ NUM_WARPS = [2, 4]
         "USE_INITIAL_STATE": lambda args: args["h0"] is not None,
         "STORE_FINAL_STATE": lambda args: args["ht"] is not None,
         "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
+        "PRESCALE_B_A": lambda args: abs(args["scale"]) <= 1.0,
     }
 )
 @triton.autotune(
@@ -117,6 +118,7 @@ def chunk_fused_fwd_kernel_vk(
     USE_INITIAL_STATE: tl.constexpr,
     STORE_FINAL_STATE: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    PRESCALE_B_A: tl.constexpr,
 ):
     # Grid axes: (V-block, N * H)
     i_v, i_nh = tl.program_id(0), tl.program_id(1)
@@ -328,7 +330,10 @@ def chunk_fused_fwd_kernel_vk(
         )
 
         # Compose o_c: inter-chunk + intra-chunk causal, both scaled by 1/sqrt(K).
-        b_o = b_o * scale + tl.dot(b_A.to(b_u.dtype), b_u) * scale
+        if PRESCALE_B_A:
+            b_o = b_o * scale + tl.dot((b_A * scale).to(b_u.dtype), b_u)
+        else:
+            b_o = b_o * scale + tl.dot(b_A.to(b_u.dtype), b_u) * scale
 
         # Write the chunk's output to HBM.
         _p_o_0 = (i_t * BT) + tl.arange(0, BT)

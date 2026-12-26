@@ -35,6 +35,7 @@ BV128_CONFIGS = (
     {
         "USE_G": lambda args: args["g"] is not None,
         "IS_VARLEN": lambda args: args["cu_seqlens"] is not None,
+        "PRESCALE_B_A": lambda args: abs(args["scale"]) <= 1.0,
     }
 )
 @triton.autotune(
@@ -69,6 +70,7 @@ def chunk_fwd_kernel_o(
     BV: tl.constexpr,
     USE_G: tl.constexpr,
     IS_VARLEN: tl.constexpr,
+    PRESCALE_B_A: tl.constexpr,
     HEAD_MAJOR_VK: tl.constexpr = False,
     USE_EXP2: tl.constexpr = False,
 ):
@@ -172,7 +174,10 @@ def chunk_fwd_kernel_o(
 
     # to fix mma -> mma layout conversion
     # already solved by triton v3.2 or higher
-    b_o = b_o * scale + tl.dot(b_A.to(b_v.dtype), b_v) * scale
+    if PRESCALE_B_A:
+        b_o = b_o * scale + tl.dot((b_A * scale).to(b_v.dtype), b_v)
+    else:
+        b_o = b_o * scale + tl.dot(b_A.to(b_v.dtype), b_v) * scale
     _p_o_0 = (i_t * BT) + tl.arange(0, BT)
     _p_o_1 = (i_v * BV) + tl.arange(0, BV)
     tl.store(
