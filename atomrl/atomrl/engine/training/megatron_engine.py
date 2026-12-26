@@ -695,6 +695,7 @@ class MegatronEngine(BaseEngine):
             moe_ffn=moe_ffn,
             shared_expert_ffn=shared_ffn,
             shared_expert_gate=shared_gate,
+            tie_word_embeddings=bool(hf.get("tie_word_embeddings", False)),
         )
         # WrappedTorchNorm asserts `not config.sequence_parallel`, but the
         # assert is overly conservative: SP communication (all-gather /

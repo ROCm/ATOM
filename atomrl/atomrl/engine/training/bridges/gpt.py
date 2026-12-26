@@ -76,6 +76,7 @@ class GPTDims:
     moe_ffn: int = 0
     shared_expert_ffn: int = 0
     shared_expert_gate: bool = False
+    tie_word_embeddings: bool = False
 
 
 @dataclass
@@ -116,6 +117,7 @@ def build_moe_dims(hf_cfg: dict) -> GPTMoEDims:
         num_experts=int(num_experts),
         moe_ffn=int(moe_ffn),
         shared_ffn=shared_ffn,
+        tie_word_embeddings=bool(hf_cfg.get("tie_word_embeddings", False)),
     )
 
 
@@ -248,6 +250,30 @@ def megatron_to_hf(
 # ------------------------------------------------------------------ load
 
 
+def _lm_head(hf: dict, d: GPTDims) -> torch.Tensor:
+    """``lm_head.weight``, or the word embedding when a tied checkpoint omits it.
+
+    ``tie_word_embeddings`` checkpoints may or may not carry the head: Qwen3-0.6B and
+    1.7B do, Qwen3-4B does not. An untied checkpoint without it is broken, so raise
+    instead of training on the embedding as the output projection.
+    """
+    w = hf.get("lm_head.weight")
+    if w is not None:
+        return w
+    if not d.tie_word_embeddings:
+        raise KeyError(
+            "lm_head.weight is missing from the checkpoint; falling back to "
+            "model.embed_tokens.weight requires tie_word_embeddings=True in the "
+            "model config, which is false or unset"
+        )
+    if "model.embed_tokens.weight" not in hf:
+        raise KeyError(
+            "tie_word_embeddings is true but neither lm_head.weight nor "
+            "model.embed_tokens.weight is in the checkpoint"
+        )
+    return hf["model.embed_tokens.weight"]
+
+
 def hf_to_megatron(
     hf: dict[str, torch.Tensor],
     d: GPTDims,
@@ -288,7 +314,7 @@ def hf_to_megatron(
         m["embedding.word_embeddings.weight"] = hf["model.embed_tokens.weight"]
     if is_last_pp:
         m["decoder.final_layernorm.weight"] = hf["model.norm.weight"]
-        m["output_layer.weight"] = hf["lm_head.weight"]
+        m["output_layer.weight"] = _lm_head(hf, d)
 
     is_moe = d.num_experts > 0
     if is_moe:
@@ -391,7 +417,7 @@ def non_expert_hf_to_megatron(hf: dict, d: GPTMoEDims) -> dict[str, torch.Tensor
     m: dict[str, torch.Tensor] = {}
     m["embedding.word_embeddings.weight"] = hf["model.embed_tokens.weight"]
     m["decoder.final_layernorm.weight"] = hf["model.norm.weight"]
-    m["output_layer.weight"] = hf["lm_head.weight"]
+    m["output_layer.weight"] = _lm_head(hf, d)
     for i in range(d.num_layers):
         hp = f"model.layers.{i}."
         mp = f"decoder.layers.{i}."
