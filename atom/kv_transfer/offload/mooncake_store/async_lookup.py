@@ -289,6 +289,19 @@ class AsyncStoreLookup(LookupClient):
             f = self.pending.get(sid)
             return f is not None and not f.done()
 
+    def peek_hit(self, sid):
+        """Inspect an already answered tier query without consuming its lease."""
+        with self.lock:
+            future = self.pending.get(sid)
+            if (
+                future is None
+                or not future.done()
+                or future.cancelled()
+                or future.exception() is not None
+            ):
+                return 0
+            return int(future.result() or 0)
+
     def answered(self, sid):
         """Whether the lookup for `sid` has completed (read-only)."""
         with self.lock:

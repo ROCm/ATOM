@@ -1213,7 +1213,7 @@ def qsa_store_window_rows(
 ) -> None:
     """Store this step's raw index keys `values [rows, heads, dim]` into a
     windowed raw cache `[pages, rows_per_page, heads, dim]`
-    (`qsa_cache_rules.qsa_raw_rows`) in one launch: token `t` of page `p`
+    (`qsa_cache_rules.qsa_raw_rows_per_page`) in one launch: token `t` of page `p`
     (`slot_mapping`, on `page_size`-token pages) goes to row `t %
     rows_per_page` of page `p`, and of a request's rows in the step only its
     newest `rows_per_page` are written (rows of a request are contiguous)."""
@@ -1476,7 +1476,7 @@ def qsa_compress_groups(
 
     `page_size` is the tokens a page of the block table holds; it defaults to
     the raw cache's rows a page. A windowed raw cache (fewer rows a page,
-    `qsa_cache_rules.qsa_raw_rows`) keeps token `t` in row `t %
+    `qsa_cache_rules.qsa_raw_rows_per_page`) keeps token `t` in row `t %
     rows_per_page` and has not yet received this step's rows, so those are
     read from `step_raw_key` `[rows, 1, head_dim]` (the step's raw keys, row
     for row), the earlier steps' from the cache.
@@ -1978,7 +1978,8 @@ def _qsa_paged_mqa_logits_mfma_kernel(
     columns = col0 + tl.arange(0, BN)
     logical_page = columns // PAGE_SIZE
     page_offset = columns % PAGE_SIZE
-    page_ok = logical_page < PAGE_TABLE_WIDTH
+    # PAGE_TABLE_WIDTH is bucketed; mask the tail using the real score width.
+    page_ok = (columns < num_columns) & (logical_page < PAGE_TABLE_WIDTH)
     safe_page = tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1)
     active = visible > 0
     req_lo = tl.min(tl.where(active, safe_request, num_requests), axis=0)
@@ -2157,7 +2158,8 @@ def _qsa_paged_mqa_logits_stacked_kernel(
         columns = tile * BN + tl.arange(0, BN)
         logical_page = columns // PAGE_SIZE
         page_offset = columns % PAGE_SIZE
-        page_ok = logical_page < PAGE_TABLE_WIDTH
+        # PAGE_TABLE_WIDTH is bucketed; mask the tail using the real score width.
+        page_ok = (columns < num_columns) & (logical_page < PAGE_TABLE_WIDTH)
         safe_page = tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1)
         score = tl.zeros((BMT, BN), dtype=tl.float32)
         for req in range(req_lo, req_hi + 1):

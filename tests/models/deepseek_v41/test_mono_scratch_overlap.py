@@ -9,8 +9,9 @@ word, an index word) in K2a regions that stay in scratch as leftovers. A later
 launch's polled pairs (tagged words) over them would take a stale index word
 equal to the expected tag for the pair: a garbage column in the layer's output.
 ``layer_post.moe_base`` therefore places every build's K2b past the regions an
-indexer build of the same width has. The deployment's plan is the V4.1-Flash
-config's, TP8 and TP4, every width a layer kernel build is made at."""
+indexer build of the same width has. The plan is the CI deployment's
+(``ci_deploy``) over the V4.1-Flash config, TP8 and TP4, every width a layer
+kernel build is made at."""
 
 import re
 from pathlib import Path
@@ -18,6 +19,8 @@ from types import SimpleNamespace
 
 import pytest
 from aiter_stub import atom_without_aiter
+
+from . import ci_deploy
 
 FIXTURE = Path(__file__).parent / "fixtures"
 # i<kind><level>: the indexer's list regions (isel0, iblk1, ...), not its flags
@@ -34,22 +37,9 @@ def mono():
             k2=load("atom.models.deepseek_v41.mono.kernels.layer_post"),
             moe=load("atom.models.deepseek_v41.mono.kernels.moe"),
             layout=load("atom.mono.plan.layout"),
-            fp4=load("atom.model_ops.deepseek_v41.index_plane").FP4_MFMA,
+            fp4_mfma=load("atom.model_ops.deepseek_v41.index_plane").FP4_MFMA,
             config=load("atom.config").get_hf_config(str(FIXTURE)),
         )
-
-
-def _plan(m, tp):
-    deploy = m.bp.Deploy(
-        tp=tp,
-        kv_fp8=True,
-        index_fp4=True,
-        index_layout=m.fp4,
-        max_model_len=1 << 20,
-        aux_ids=tuple(m.config.dspark_target_layer_ids),
-        num_speculative_tokens=m.config.dspark_block_size,
-    )
-    return m.bp.of_target_config(m.config, deploy).with_scratch_placed()
 
 
 def _overlaps(m, plan, s, only_k2b):
@@ -96,7 +86,7 @@ def test_k2b_regions_lie_past_every_builds_plain_lists(mono, tp, s):
     """K2b's polled pairs (DY, dcon, dnf, ...) of any build never lie over the
     plain lists of an indexer build of the same width."""
     try:
-        plan = _plan(mono, tp)
+        plan = ci_deploy.plan(mono, {"tp": tp}, draft=False)
         hits = _overlaps(mono, plan, s, only_k2b=True)
     except AssertionError:
         pytest.skip(f"no TP{tp} plan at {s} rows")
@@ -110,7 +100,7 @@ def test_k2b_regions_lie_past_every_builds_plain_lists(mono, tp, s):
 )
 @pytest.mark.parametrize("tp", [8, 4])
 def test_no_region_lies_over_another_builds_plain_lists(mono, tp):
-    plan = _plan(mono, tp)
+    plan = ci_deploy.plan(mono, {"tp": tp}, draft=False)
     hits = []
     for s in WIDTHS:
         try:

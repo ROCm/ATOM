@@ -16,6 +16,7 @@ from qwen38_mono_helpers import _config_json, _fwd, _qsa
 from atom.models.qwen38.mono import config as mono_config
 from atom.models.qwen38.mono import dispatch, step_meta
 from atom.models.qwen38.mono.kernels.weights import aiter_moe
+from atom.models.qwen38.mono.kernels.weights.layer import MXLinear
 from atom.models.qwen38.mono.kernels.weights.source import (
     LayoutError,
     WeightSpec,
@@ -384,35 +385,65 @@ def test_draft_rows_must_be_consecutive_block_table_slots():
 def test_pools_refuse_another_layout_or_dtype():
     from atom.models.qwen38.mono.kernels.geometry import G
 
-    blocks, bs, rows = 3, 64, 16
+    blocks, bs, raw_rows_per_page = 3, 64, 16
     kv = torch.zeros(blocks, bs, 2, 256, dtype=torch.bfloat16)
-    raw = torch.zeros(blocks, rows, 1, 128, dtype=torch.bfloat16)
+    raw = torch.zeros(blocks, raw_rows_per_page, 1, 128, dtype=torch.bfloat16)
     cmp = torch.zeros(blocks, bs // 4, 1, 128, dtype=torch.bfloat16)
-    step_meta.QSAPools(G, kv, kv.clone(), raw, cmp, raw_rows=rows)
-    # The rows the kernels address (``Kernels.raw_rows``), not the environment: a raw cache of whole pages is not the
+    step_meta.QSAPools(G, kv, kv.clone(), raw, cmp, raw_rows_per_page=raw_rows_per_page)
+    # The rows the kernels address (``Kernels.raw_rows_per_page``), not the environment: a raw cache of whole pages is not the
     # windowed one they address, and the other way round.
     whole = torch.zeros(blocks, bs, 1, 128, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="index_raw"):
-        step_meta.QSAPools(G, kv, kv.clone(), whole, cmp, raw_rows=rows)
+        step_meta.QSAPools(
+            G, kv, kv.clone(), whole, cmp, raw_rows_per_page=raw_rows_per_page
+        )
     with pytest.raises(ValueError, match="index_raw"):
-        step_meta.QSAPools(G, kv, kv.clone(), raw, cmp, raw_rows=bs)
-    step_meta.QSAPools(G, kv, kv.clone(), whole, cmp, raw_rows=bs)
+        step_meta.QSAPools(G, kv, kv.clone(), raw, cmp, raw_rows_per_page=bs)
+    step_meta.QSAPools(G, kv, kv.clone(), whole, cmp, raw_rows_per_page=bs)
     fp8 = kv.to(torch.float8_e4m3fn)
     with pytest.raises(ValueError, match="fp32 k_scale"):
-        step_meta.QSAPools(G, fp8, fp8.clone(), raw, cmp, raw_rows=rows)
+        step_meta.QSAPools(
+            G, fp8, fp8.clone(), raw, cmp, raw_rows_per_page=raw_rows_per_page
+        )
     scale = torch.ones(blocks, bs, 2)
     step_meta.QSAPools(
-        G, fp8, fp8.clone(), raw, cmp, scale, scale.clone(), raw_rows=rows
+        G,
+        fp8,
+        fp8.clone(),
+        raw,
+        cmp,
+        scale,
+        scale.clone(),
+        raw_rows_per_page=raw_rows_per_page,
     )
     with pytest.raises(ValueError, match="index_cmp"):
         step_meta.QSAPools(
-            G, kv, kv.clone(), raw, cmp[:, :8].contiguous(), raw_rows=rows
+            G,
+            kv,
+            kv.clone(),
+            raw,
+            cmp[:, :8].contiguous(),
+            raw_rows_per_page=raw_rows_per_page,
         )
     rope = torch.zeros(blocks, bs, 1, 3, dtype=torch.int64)
-    step_meta.QSAPools(G, kv, kv.clone(), raw, cmp, rope_positions=rope, raw_rows=rows)
+    step_meta.QSAPools(
+        G,
+        kv,
+        kv.clone(),
+        raw,
+        cmp,
+        rope_positions=rope,
+        raw_rows_per_page=raw_rows_per_page,
+    )
     with pytest.raises(ValueError, match="rope_positions"):
         step_meta.QSAPools(
-            G, kv, kv.clone(), raw, cmp, rope_positions=rope.int(), raw_rows=rows
+            G,
+            kv,
+            kv.clone(),
+            raw,
+            cmp,
+            rope_positions=rope.int(),
+            raw_rows_per_page=raw_rows_per_page,
         )
     conv = torch.zeros(5, 6, G.conv_dim, dtype=torch.bfloat16)
     pools = step_meta.GDNPools(G.gdn, conv, torch.zeros(5, 48, 128, 128))
@@ -485,6 +516,265 @@ def test_expert_layout_checks_reject_dirty_padding(gate_up):
     scales[-1, -1] = 1
     with pytest.raises(LayoutError, match="padding"):
         check(scales, scale_spec)
+
+
+def _row_major_experts(slots, inter, hidden, gen):
+    """Random row-major MXFP4 experts: gate / up [slots, inter, hidden / 2] (codes [.., hidden / 32]), down [slots,
+    hidden, inter / 2] (codes [.., inter / 32]); every byte nonzero."""
+
+    def rnd(*shape):
+        return torch.randint(1, 255, shape, generator=gen, dtype=torch.uint8)
+
+    return {
+        "gate": (rnd(slots, inter, hidden // 2), rnd(slots, inter, hidden // 32)),
+        "up": (rnd(slots, inter, hidden // 2), rnd(slots, inter, hidden // 32)),
+        "down": (rnd(slots, hidden, inter // 2), rnd(slots, hidden, inter // 32)),
+    }
+
+
+def _held(m, slots, inter, hidden, atom, modes):
+    """``m`` as Mono reads it: ATOM's own tensors (``atom``: intermediate unpadded, gate rows then up rows, scale K
+    padded to 256 with E8M0 1.0, as aiter's gfx950 ``shuffle_weight`` / ``shuffle_scale`` without GU interleave:
+    ``GateMode.SEPARATED``) or Mono's own padded copy (``atom_experts``: ``GateMode.INTERLEAVE``). ``modes``: aiter's
+    ``GateMode``. -> {part: (w, s, n_stored, k_stored, gate_mode)}.
+    """
+    (g, gs), (u, us), (d, ds) = m["gate"], m["up"], m["down"]
+    if not atom:
+        mx = [
+            MXLinear(w.reshape(-1, w.shape[-1]), s.reshape(-1, s.shape[-1]))
+            for w, s in m.values()
+        ]
+        t = aiter_moe.atom_experts(*mx, slots, None)
+        p_ = aiter_moe.padded(inter)
+        return {
+            "gate_up": (t["w13"], t["w13_scale"], 2 * p_, hidden, modes.INTERLEAVE),
+            "down": (t["w2"], t["w2_scale"], hidden, p_, None),
+        }
+    ks2 = aiter_moe.scale_k_stored(inter)
+    s2 = torch.full((slots, hidden, ks2 // 32), 127, dtype=torch.uint8)
+    s2[:, :, : inter // 32] = ds
+    return {
+        "gate_up": (
+            aiter_moe.shuffle_weight(torch.cat((g, u), 1), False),
+            aiter_moe.shuffle_scale(
+                torch.cat((gs, us), 1).reshape(-1, hidden // 32), slots, False
+            ),
+            2 * inter,
+            hidden,
+            modes.SEPARATED,
+        ),
+        "down": (
+            aiter_moe.shuffle_weight(d, False),
+            aiter_moe.shuffle_scale(s2.reshape(-1, ks2 // 32), slots, False),
+            hidden,
+            inter,
+            None,
+        ),
+    }
+
+
+@pytest.fixture
+def gate_modes():
+    """aiter's ``GateMode``, which ``aiter_moe.expert_address`` imports when called; on the CPU job AITER's stand-in,
+    as ``moe_mod`` loads ``atom.model_ops.moe``."""
+    from aiter_stub import atom_without_aiter
+
+    with atom_without_aiter() as load:
+        yield load("aiter.ops.flydsl.moe_common").GateMode
+
+
+@pytest.mark.parametrize("atom", [True, False], ids=["atom_separated", "own_copy"])
+def test_expert_address_reads_every_used_unit_and_code(atom, gate_modes):
+    """``aiter_moe.expert_address``, the addressing ``LineMoE`` loads the experts through (``moe._w_issue``,
+    ``_s_issue``, ``_code``): for every slot, row group (gate_up: gate / up interleaved, ``2 j + half``), K step and
+    lane, the unit's 16 bytes and the code it names are the row-major expert's, in ATOM's own tensors (gate_up
+    ``GateMode.SEPARATED``; down K 640, its scale codes' K padded to 768) and in Mono's own padded copy
+    (``GateMode.INTERLEAVE``) alike. Also the dword sharing the line's gate_up issue relies on
+    (``shares_scale_dword``)."""
+    gen = torch.Generator().manual_seed(0)
+    slots, inter, hidden = 2, 640, 256
+    m = _row_major_experts(slots, inter, hidden, gen)
+    held = _held(m, slots, inter, hidden, atom, gate_modes)
+    lane = torch.arange(64)
+    row, kq = lane % 16, lane // 16
+    for part, (w, s, n_stored, k_stored, gate_mode) in held.items():
+        n, k = (2 * inter, hidden) if part == "gate_up" else (hidden, inter)
+        wb, sb = w.view(torch.uint8).reshape(-1), s.view(torch.uint8).reshape(-1)
+        # the slot strides the kernel uses (``moe._GPlan.s_bytes``: ``aiter_moe.scale_slot_bytes``)
+        w_slot = n_stored * k_stored // 2
+        s_slot = aiter_moe.scale_slot_bytes(n_stored, k_stored)
+        assert wb.numel() == slots * w_slot and sb.numel() == slots * s_slot
+        for rg in range(n // 16):
+            if (
+                part == "gate_up"
+            ):  # logical row group 2 j + half: rows 16 j .. of gate (0) or up (1)
+                src = m["up" if rg % 2 else "gate"]
+                rows = 16 * (rg // 2) + row
+            else:
+                src, rows = m["down"], 16 * rg + row
+            for st in range(k // 128):
+                unit, dword, byte = aiter_moe.expert_address(
+                    rg, st, n_stored, k_stored, gate_mode
+                )
+                cols = (128 * st + 32 * kq)[:, None] // 2 + torch.arange(16)
+                for e in range(slots):
+                    at = (
+                        e * w_slot + unit * 1024 + 16 * lane[:, None] + torch.arange(16)
+                    )
+                    assert torch.equal(wb[at], src[0][e, rows[:, None], cols]), (
+                        part,
+                        rg,
+                        st,
+                        e,
+                    )
+                    code = sb[e * s_slot + 4 * (dword + lane) + byte]
+                    assert torch.equal(code, src[1][e, rows, 4 * st + kq]), (
+                        part,
+                        rg,
+                        st,
+                        e,
+                    )
+                if rg % 2 == 0:
+                    pair = aiter_moe.expert_address(
+                        rg + 1, st, n_stored, k_stored, gate_mode
+                    )
+                    shared = pair[1] == dword
+                    assert shared == aiter_moe.shares_scale_dword(gate_mode), (
+                        part,
+                        rg,
+                        st,
+                    )
+
+
+@pytest.mark.parametrize(
+    "part, hidden",
+    [("gate_up", 256), ("gate_up", 384), ("down", 256)],
+    ids=["gate_up", "gate_up_k384", "down"],
+)
+def test_expert_layout_checks_of_atoms_own_tensors(part, hidden):
+    """Bind-time checks of ATOM's own experts with the params ``LineMoE`` binds them by (``Experts.weight_specs``):
+    gate_up ``GateMode.SEPARATED``, also with K = hidden a multiple of 128 but not of 256 (its scale codes' K padded to
+    512 by E8M0 1.0, ``k_weights``), down with K 640 weights and scale codes padded to 768: clean tensors pass, a
+    corrupted used unit or dirty weight padding fails."""
+    gen = torch.Generator().manual_seed(1)
+    slots, inter = 2, 640
+    gate_up = part == "gate_up"
+    n, k = (2 * inter, hidden) if gate_up else (hidden, inter)
+    ks = aiter_moe.scale_k_stored(k)
+    # the params ``Experts.weight_specs`` gives ATOM's own experts (``blocks.moe`` needs FlyDSL, not on the CPU job)
+    params = (("gate_up", gate_up), ("n", n), ("k", k))
+    if ks != k:
+        params += (("k_weights", k),)
+    w = torch.randint(1, 255, (slots, n, k // 2), generator=gen, dtype=torch.uint8)
+    s = torch.full((slots, n, ks // 32), 127, dtype=torch.uint8)
+    s[:, :, : k // 32] = torch.randint(
+        1, 255, (slots, n, k // 32), generator=gen, dtype=torch.uint8
+    )
+    w = aiter_moe.shuffle_weight(w, False)
+    s = aiter_moe.shuffle_scale(s.reshape(-1, ks // 32), slots, False)
+    params += (("experts", slots),)
+    w_spec = WeightSpec(
+        "w", "aiter.a8w4.moe", tuple(w.shape), (torch.uint8,), params=params
+    )
+    s_spec = WeightSpec(
+        "s", "aiter.e8m0.moe", tuple(s.shape), (torch.uint8,), params=params
+    )
+    check(w, w_spec)
+    check(s, s_spec)
+    w[-1, :16].zero_()  # a used unit of the last slot all zero
+    with pytest.raises(LayoutError):
+        check(w, w_spec)
+
+
+@pytest.fixture
+def moe_mod():
+    """``atom.model_ops.moe`` (its real ``Mxfp4MoEMethod``); on the CPU job, loaded against AITER's stand-ins, as
+    tests/test_mega_mxfp4_method.py does."""
+    from aiter_stub import atom_without_aiter
+
+    with atom_without_aiter() as load:
+        yield load("atom.model_ops.moe")
+
+
+_GEO = SimpleNamespace(experts=3, moe_inter=640, hidden=256)
+_ARGS = SimpleNamespace(w13="w13", s13="s13", w2="w2", s2="s2")
+
+
+def _atom_layer(moe_mod, cls=None, inter=640, **flags):
+    """A layer whose experts are ATOM's TP1 gfx950 ``Mxfp4MoEMethod`` tensors (E + 1 slots), the method built
+    without its constructor (``object.__new__``), its layout fields as on the FlyDSL path unless ``flags``.
+    """
+    method = object.__new__(cls or moe_mod.Mxfp4MoEMethod)
+    fields = {"is_gfx1250": False, "is_guinterleave": False, "use_triton": False}
+    for name, value in {**fields, **flags}.items():
+        setattr(method, name, value)
+    slots, hidden = _GEO.experts + 1, _GEO.hidden
+    ks2 = aiter_moe.scale_k_stored(inter)
+    moe = SimpleNamespace(
+        quant_method=method,
+        w13_weight=torch.zeros(slots, 2 * inter, hidden // 2, dtype=torch.uint8),
+        w13_weight_scale=torch.zeros(
+            slots * 2 * inter, hidden // 32, dtype=torch.uint8
+        ),
+        w2_weight=torch.zeros(slots, hidden, inter // 2, dtype=torch.uint8),
+        w2_weight_scale=torch.zeros(slots * hidden, ks2 // 32, dtype=torch.uint8),
+    )
+    moe.w13_weight.is_shuffled = True
+    moe.w2_weight.is_shuffled = True
+    return SimpleNamespace(mlp=SimpleNamespace(experts=moe))
+
+
+def _unshuffled(layer, weight):
+    delattr(getattr(layer.mlp.experts, weight), "is_shuffled")
+    return layer
+
+
+def _bf16_scales(layer):
+    s = layer.mlp.experts.w13_weight_scale
+    layer.mlp.experts.w13_weight_scale = torch.zeros(s.shape, dtype=torch.bfloat16)
+    return layer
+
+
+def _strided_scales(layer):
+    s = layer.mlp.experts.w2_weight_scale
+    layer.mlp.experts.w2_weight_scale = torch.zeros(s.shape[::-1], dtype=s.dtype).t()
+    return layer
+
+
+def test_native_experts_binds_atoms_mxfp4_method_tensors(moe_mod):
+    from atom.models.qwen38.mono.weights import native_experts
+
+    layer = _atom_layer(moe_mod)
+    bound, why = native_experts(layer, 0, _GEO, _ARGS)
+    assert why == "" and set(bound) == {"w13", "s13", "w2", "s2"}
+    assert bound["w13"].is_shuffled and bound["w2"].is_shuffled
+    # views: ATOM's own storage, no copy
+    moe = layer.mlp.experts
+    assert bound["w13"].data_ptr() == moe.w13_weight.data_ptr()
+    assert bound["s2"].data_ptr() == moe.w2_weight_scale.data_ptr()
+
+
+# one case per refusal clause of ``native_experts``, in its order (``why`` names the part before any ``:``)
+_REFUSED = {
+    "MegaMxfp4MoEMethod": lambda mod: _atom_layer(mod, cls=mod.MegaMxfp4MoEMethod),
+    "is_gfx1250": lambda mod: _atom_layer(mod, is_gfx1250=True),
+    "is_guinterleave": lambda mod: _atom_layer(mod, is_guinterleave=True),
+    "use_triton": lambda mod: _atom_layer(mod, use_triton=True),
+    "not shuffled:w13": lambda mod: _unshuffled(_atom_layer(mod), "w13_weight"),
+    "not shuffled:w2": lambda mod: _unshuffled(_atom_layer(mod), "w2_weight"),
+    "Mono reads": lambda mod: _atom_layer(mod, inter=768),
+    "not bytes": lambda mod: _bf16_scales(_atom_layer(mod)),
+    "not contiguous": lambda mod: _strided_scales(_atom_layer(mod)),
+}
+
+
+@pytest.mark.parametrize("reason", list(_REFUSED))
+def test_native_experts_refuses_each_layout_it_cannot_read(moe_mod, reason):
+    from atom.models.qwen38.mono.weights import native_experts
+
+    layer = _REFUSED[reason](moe_mod)
+    bound, why = native_experts(layer, 0, _GEO, _ARGS)
+    assert bound is None and reason.split(":")[0] in why, why
 
 
 # ------------------------------------------------------------------ the fallback draft's QSA attention path

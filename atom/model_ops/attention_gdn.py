@@ -18,6 +18,7 @@ from atom.model_ops.fla_ops import (
 )
 from atom.model_ops.fla_ops.replayssm import replayssm_gated_delta_rule
 from atom.model_ops.mamba_ops.causal_conv1d import (
+    GDNGating,
     _gdn_gate,
     causal_conv1d_fn,
     causal_conv1d_update,
@@ -148,6 +149,8 @@ class GatedDeltaNet(nn.Module):
         # Opt-in is only eligibility. The standalone cache builder resolves the
         # policy once with ReplaySSM, architecture and the actual state tensor.
         self.gdn_flydsl_policy = None
+        # ATOM_GDN_FUSED_GATE, read when the layer is built: see `forward`.
+        self.gdn_fused_gate = envs.ATOM_GDN_FUSED_GATE
 
     def rearrange_mixed_qkv(self, mixed_qkv):
         if mixed_qkv is None:
@@ -175,6 +178,7 @@ class GatedDeltaNet(nn.Module):
         gdn_metadata,
         num_accepted_tokens,
         use_replayssm,
+        gating=None,
     ):
         """Update speculative convolution state using the native cache layout."""
         spec_state_indices_tensor = gdn_metadata.spec_state_indices_tensor
@@ -209,6 +213,7 @@ class GatedDeltaNet(nn.Module):
                 else spec_state_indices_tensor.size(-1)
             ),
             validate_data=False,
+            gating=gating,
         )
 
     def forward(
@@ -296,15 +301,33 @@ class GatedDeltaNet(nn.Module):
         )
 
         # # 1.1: Process the multi-query part
+        # A pure speculative-decode step under ReplaySSM takes its gates from
+        # the conv launch (`causal_conv1d_update(gating=...)`, the SGLang
+        # plugin's fused front): one launch a layer fewer, same values, as
+        # both kernels compute the gates with `_gdn_gate`.
+        fused_gate = (
+            use_replayssm
+            and spec_sequence_masks is not None
+            and gdn_metadata.num_prefills == 0
+            and gdn_metadata.num_decodes == 0
+            and self.gdn_fused_gate
+        )
         if spec_sequence_masks is not None:
-            query_spec, key_spec, value_spec = self._spec_conv1d_update(
+            spec_conv = self._spec_conv1d_update(
                 mixed_qkv_spec,
                 conv_state,
                 conv_weights,
                 gdn_metadata,
                 num_accepted_tokens,
                 use_replayssm,
+                gating=(
+                    GDNGating(self.A_log, a, b, self.dt_bias) if fused_gate else None
+                ),
             )
+            if fused_gate:
+                query_spec, key_spec, value_spec, fused_g, fused_beta = spec_conv
+            else:
+                query_spec, key_spec, value_spec = spec_conv
             num_tokens_spec = query_spec.shape[0]
             query_spec = query_spec.view(1, num_tokens_spec, -1, self.head_k_dim)
             key_spec = key_spec.view(1, num_tokens_spec, -1, self.head_k_dim)
@@ -395,7 +418,12 @@ class GatedDeltaNet(nn.Module):
                 non_spec_state_indices_tensor,
             )
 
-        if use_lossy_gdn_decode or use_flydsl_decode:
+        if fused_gate:
+            g_spec = fused_g
+            beta_spec = fused_beta
+            g_non_spec = None
+            beta_non_spec = None
+        elif use_lossy_gdn_decode or use_flydsl_decode:
             g_spec = None
             beta_spec = None
             g_non_spec = None

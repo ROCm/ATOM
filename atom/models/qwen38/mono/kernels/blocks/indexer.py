@@ -17,8 +17,8 @@ score, equal scores to the lower block, in rank order. The incomplete block's to
 ``compress * cb .. L`` are implied by the position (the consumer appends them).
 
 The indexer also owns its three caches (Atom's, paged on the KV block table, ``kv_block`` tokens a
-page): it appends each step row's raw key to ``index_raw`` [pages, raw_rows, 1, head_dim] (a window
-of ``qsa_cache_rules.qsa_raw_rows`` rows a page, token ``t`` in row ``t % raw_rows``) (and at
+page): it appends each step row's raw key to ``index_raw`` [pages, raw_rows_per_page, 1, head_dim] (a window
+of ``qsa_cache_rules.qsa_raw_rows_per_page`` rows a page, token ``t`` in row ``t % raw_rows_per_page``) (and at
 the token's own slot its RoPE position ``L + rope_off[b] + rope_shift``, on all three MRoPE axes, to
 ``rope_positions`` [pages, kv_block, 1, 3] int64; a text-only pool has none, address 0) and the
 key of a block a row completes (``4 b + 3 == L``) to ``index_cmp`` [pages, kv_block / compress, 1,
@@ -185,8 +185,8 @@ class _Cfg:
     positions: str = "rope_positions"
     # the RoPE table's row ``i`` is position ``i + rope_shift`` (``recipe.rope_tables``)
     rope_shift: int = 0
-    # rows a page of ``index_raw`` keeps (``qsa_cache_rules.qsa_raw_rows``; 0: ``blk``): token ``t`` in row ``t % raw_rows``
-    raw_rows: int = 0
+    # rows a page of ``index_raw`` keeps (``qsa_cache_rules.qsa_raw_rows_per_page``; 0: ``blk``): token ``t`` in row ``t % raw_rows_per_page``
+    raw_rows_per_page: int = 0
 
     @property
     def rows(self) -> int:
@@ -395,7 +395,7 @@ def _cmp_addr(k, c: _Cfg, page, block, j):
 
 def _raw_addr(k, c: _Cfg, page, token, word):
     """64-bit address of i32 ``word`` of ``token``'s raw key."""
-    rows_per_page = c.raw_rows or c.blk
+    rows_per_page = c.raw_rows_per_page or c.blk
     row = fx.max(page, 0) * rows_per_page + token % rows_per_page
     return fx.Int64(k.args[c.raw]) + fx.Int64(row) * (DIM * 2) + fx.Int64(word * 4)
 
@@ -1051,13 +1051,16 @@ class Indexer(Block):
         k_norm: str = "self_attn.indexer.k_layernorm",
         kv_block: int = 0,
         rope_shift: int = 0,
-        raw_rows: int = 0,
+        *,
+        raw_rows_per_page: int,
     ):
         check_geometry(geo)
         self.geo = geo
         self.blk = kv_block  # tokens a page of the caches
         self.rope_shift = rope_shift
-        self.raw_rows = 0 if raw_rows in (0, kv_block) else raw_rows
+        self.raw_rows_per_page = (
+            0 if raw_rows_per_page in (0, kv_block) else raw_rows_per_page
+        )
         if not kv_block or self.blk % geo.compress:
             raise ValueError(
                 f"Indexer: kv_block {kv_block} must be a positive multiple of compress {geo.compress}"
@@ -1100,7 +1103,7 @@ class Indexer(Block):
             sel=self.sel.name,
             prefix=self.prefix,
             rope_shift=self.rope_shift,
-            raw_rows=self.raw_rows,
+            raw_rows_per_page=self.raw_rows_per_page,
             **self.names,
         )
         c = replace(c, spans=default_spans(sc, c.tiles))

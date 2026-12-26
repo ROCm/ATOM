@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 """The QSA raw index-key cache kept as a window of rows a page
-(`qsa_cache_rules.qsa_raw_rows`): the window store, the group pooling over a
+(`qsa_cache_rules.qsa_raw_rows_per_page`): the window store, the group pooling over a
 run of steps, and the indexer's token selection, each against a cache that
 keeps every token, bit for bit."""
 

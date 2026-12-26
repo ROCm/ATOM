@@ -15,7 +15,7 @@ import dataclasses
 import pytest
 import torch
 
-from atom.model_ops.qwen4_exp.qsa_cache_rules import qsa_raw_rows
+from atom.model_ops.qwen4_exp.qsa_cache_rules import qsa_raw_rows_per_page
 from atom.models.qwen38.mono import config as mono_config
 from atom.models.qwen38.mono.config import KV_BLOCK
 from atom.models.qwen38.mono.families import FP8BLOCK, QUARK
@@ -42,7 +42,7 @@ def _traced_accesses(monkeypatch, ssm_dtype, batch, replay, family=QUARK):
     monkeypatch.setattr(gdn, "store_state", store_state)
     geo = dataclasses.replace(G, ssm_dtype=ssm_dtype)
     sc = Scenario(batch, mono_config.SPEC)
-    # raw_rows: the QSA indexer's raw-key rows (``Kernels.raw_rows``); a delta
+    # raw_rows_per_page: the QSA indexer's raw-key rows (``Kernels.raw_rows_per_page``); a delta
     # program has no indexer and does not read it
     _, program = compose_layer(
         "delta",
@@ -50,7 +50,9 @@ def _traced_accesses(monkeypatch, ssm_dtype, batch, replay, family=QUARK):
         geo=geo,
         replay=replay,
         family=family,
-        raw_rows=qsa_raw_rows(KV_BLOCK, geo.index_compress, mono_config.SPEC - 1),
+        raw_rows_per_page=qsa_raw_rows_per_page(
+            KV_BLOCK, geo.index_compress, mono_config.SPEC - 1
+        ),
     )
     # What is traced is the question here, not whether the toolchain's build of
     # the shape fits its registers (the served builds' resource gate).

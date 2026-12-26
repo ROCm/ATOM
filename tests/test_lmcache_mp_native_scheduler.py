@@ -1160,7 +1160,7 @@ def test_engine_head_probe_keeps_a_woken_replay(monkeypatch):
         "_gated_hit",
         lambda _seq, compressed_hit, _hashes, **_kw: compressed_hit,
     )
-    assert engine._can_admit_head_prefill()
+    assert engine._can_admit_head_prefill(engine._prefill_limits())
     assert seq.replays_hit
     batch, scheduled = engine.schedule()
     assert scheduled[seq.id] is seq

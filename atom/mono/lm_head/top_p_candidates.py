@@ -251,10 +251,10 @@ def _put_list(ctx, a, at, entry, head):
     """Wave 0: its list (``entry`` a lane) and ``head`` (four words) into
     record ``at`` of region ``a``."""
     lo, hi = i64_words(entry)
-    ctx["mb"].put_words(a, at + 2 * ctx["lane"], [lo, hi])
+    ctx["mailbox"].put_words(a, at + 2 * ctx["lane"], [lo, hi])
     if ctx["lane"] == 0:
-        ctx["mb"].put_words(a, at + HEAD, head[:2])
-        ctx["mb"].put_words(a, at + HEAD + 2, head[2:])
+        ctx["mailbox"].put_words(a, at + HEAD, head[:2])
+        ctx["mailbox"].put_words(a, at + HEAD + 2, head[2:])
 
 
 @traced
@@ -266,7 +266,7 @@ def _await_logits(ctx, r, span):
     first, end = span
     lo = first * 8 // p.task_rows
     hi = (end * 8 - 1) // p.task_rows
-    ctx["mb"].poll(
+    ctx["mailbox"].poll(
         [(ctx["mtop"], va.task_pair(r, fx.min(lo + ctx["tid"], hi), p.tasks), 2)]
     )
     gpu.barrier()
@@ -336,7 +336,7 @@ def _poll_entry(ctx, region, slot, i, n):
     """This lane's entry of list i (record ``slot(i)`` of ``region``), empty
     past the ``n`` lists."""
     rec = slot(fx.min(i, fx.Int32(n - 1)))
-    w = ctx["mb"].poll([(region, rec + 2 * ctx["lane"], 2)])[0]
+    w = ctx["mailbox"].poll([(region, rec + 2 * ctx["lane"], 2)])[0]
     return (i < n).select(i64_of(w[0], w[1]), _empty())
 
 
@@ -349,7 +349,7 @@ def _rank_list(ctx, r, cr):
     n = p.helpers
 
     def slot(j):
-        return (r + p.rows * j) * REC
+        return (r + p.num_tokens * j) * REC
 
     if const_expr(n == 1):
         entry = _poll_entry(ctx, ctx["cand"], slot, fx.Int32(0), n)
@@ -359,7 +359,7 @@ def _rank_list(ctx, r, cr):
     if ctx["wave"] == 0:
         lane = ctx["lane"]
         live = lane < n
-        hw = ctx["mb"].poll(
+        hw = ctx["mailbox"].poll(
             [
                 (ctx["cand"], slot(fx.min(lane, fx.Int32(n - 1))) + HEAD + f, 2)
                 for f in (0, 2)
@@ -411,7 +411,9 @@ def _decide(ctx, r, cr, top_p_v):
         lane = ctx["lane"]
         live = lane < p.tp_size
         q = fx.min(lane, fx.Int32(p.tp_size - 1))
-        hw = ctx["mb"].poll([(ctx["candx"], slot(q) + HEAD + f, 2) for f in (0, 2)])
+        hw = ctx["mailbox"].poll(
+            [(ctx["candx"], slot(q) + HEAD + f, 2) for f in (0, 2)]
+        )
         top = live.select(hw[0][0], fx.Int32(-1))
         m = uniform(lane_max(top))
         mv = _value(m)
@@ -432,15 +434,16 @@ def _decide(ctx, r, cr, top_p_v):
         if decided:
             gid = fx.Int32(0x7FFFFFFF) - lo
             u0, u1 = race.philox(
-                (gid >> 1) | (r << race.counter_shift(p.vocab * p.tp_size)),
-                ctx["sample_tag"] ^ race.seed_words(p.seed)[1], race.seed_words(p.seed)[0],
-            )  # fmt: skip
+                (gid >> 1) | (r << race.counter_shift(p.vocab_shard_size * p.tp_size)),
+                ctx["sample_tag"] ^ race.seed_words(p.seed)[1],
+                race.seed_words(p.seed)[0],
+            )
             word = ((gid & 1) == 0).select(u0, u1)
             score = mass * hw_rcp(race.exp_var(word))
             g = i64_of(lo, order_key(score.bitcast(fx.Int32)) ^ fx.Int32(INT_MIN))
             win = lane_max_i64(kept.select(g, _empty()))
             if lane == 0:
-                ids = rsrc(ctx["args"]["ids"], p.rows * 4)
+                ids = rsrc(ctx["args"]["ids"], p.num_tokens * 4)
                 bo.buffer_store(fx.Int32(0x7FFFFFFF) - i64_words(win)[0], ids, r)
         if lane == 0:
             fx.ptr_store(decided.select(fx.Int32(1), fx.Int32(0)), lds + W_BC)
@@ -460,8 +463,8 @@ def sample_from_candidates(ctx, r, j, cr, top_p_v, span):
         ctx["stamp"]("rank_list")
         decided = _decide(ctx, r, cr, top_p_v)
         if ctx["tid"] == 0:
-            ctx["mb"].put(ctx["go"], r, decided.select(fx.Int32(1), fx.Int32(2)))
+            ctx["mailbox"].put(ctx["go"], r, decided.select(fx.Int32(1), fx.Int32(2)))
     # the lead's decision, read alike by the lead and its helpers
-    decided = ctx["mb"].poll([(ctx["go"], r, 1)])[0][0] == 1
+    decided = ctx["mailbox"].poll([(ctx["go"], r, 1)])[0][0] == 1
     ctx["stamp"]("decide")
     return decided

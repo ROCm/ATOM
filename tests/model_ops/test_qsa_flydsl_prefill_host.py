@@ -396,9 +396,9 @@ def test_forward_selects_into_the_kernel_buffer(modules, flydsl, monkeypatch, sh
 
 
 @pytest.mark.parametrize(
-    "raw_rows, windowed", [(64, False), (16, True), (None, False)], ids=str
+    "raw_rows_per_page, windowed", [(64, False), (16, True), (None, False)], ids=str
 )
-def test_bind_caches_decides_the_raw_window_once(modules, raw_rows, windowed):
+def test_bind_caches_decides_the_raw_window_once(modules, raw_rows_per_page, windowed):
     """`bind_caches` fixes the page size and whether the raw cache keeps a
     window (fewer rows than the page's tokens) for `_select_tokens`; unbound
     caches (`release_kv_pools`) reset both."""
@@ -407,13 +407,13 @@ def test_bind_caches_decides_the_raw_window_once(modules, raw_rows, windowed):
         indexer=SimpleNamespace(compress_ratio=4), rotary_emb=None, q_norm=None
     )
     caches = (None, None, None, None)
-    if raw_rows is not None:
+    if raw_rows_per_page is not None:
         caches = (
             torch.zeros(2, 64, 2, 8),
             torch.zeros(2, 64, 2, 8),
-            torch.zeros(2, raw_rows, 1, 128),
+            torch.zeros(2, raw_rows_per_page, 1, 128),
             torch.zeros(2, 16, 1, 128),
         )
     modules.qsa_attention.Qwen4ExpAttention.bind_caches(layer, *caches)
-    assert layer.cache_page_size == (0 if raw_rows is None else 64)
+    assert layer.cache_page_size == (0 if raw_rows_per_page is None else 64)
     assert layer.is_raw_key_windowed is windowed

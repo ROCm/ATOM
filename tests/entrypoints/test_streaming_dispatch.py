@@ -526,6 +526,133 @@ def test_merging_is_identical_to_unmerged_delivery():
         assert terminal == 1
 
 
+def test_a_collector_publishes_every_chunk_at_once_by_default():
+    collector = StreamOutputCollector("request-1")
+    for token in (1, 2, 3):
+        collector.put_nowait({"token_ids": [token], "text": str(token)})
+        assert _resolve(collector.get())["token_ids"] == [token]
+
+
+def test_stream_interval_publishes_the_first_chunk_at_once():
+    collector = StreamOutputCollector("request-1", stream_interval=4)
+    collector.put_nowait({"token_ids": [1], "text": "a"})
+
+    assert _resolve(collector.get())["token_ids"] == [1]
+
+
+def test_stream_interval_holds_later_chunks_until_it_is_reached_or_the_stream_ends():
+    collector = StreamOutputCollector("request-1", stream_interval=3)
+    collector.put_nowait({"token_ids": [1], "text": "a"})
+    _resolve(collector.get())
+
+    collector.put_nowait({"token_ids": [2], "text": "b"})
+    collector.put_nowait({"token_ids": [3], "text": "c"})
+    assert not collector._pending
+    collector.put_nowait({"token_ids": [4], "text": "d"})
+    chunk = _resolve(collector.get())
+    assert chunk["token_ids"] == [2, 3, 4]
+    assert chunk["text"] == "bcd"
+
+    collector.put_nowait({"token_ids": [5], "text": "e"})
+    assert not collector._pending
+    collector.put_nowait({"token_ids": [6], "text": "f", "finished": True})
+    chunk = _resolve(collector.get())
+    assert chunk["token_ids"] == [5, 6]
+    assert chunk["finished"] is True
+
+
+def test_stream_interval_counts_each_fanout_sibling_on_its_own():
+    collector = StreamOutputCollector("request-1", stream_interval=2)
+    collector.put_nowait((0, {"token_ids": [1], "text": "a"}))
+    collector.put_nowait((1, {"token_ids": [9], "text": "x"}))
+    assert [_resolve(collector.get())[0] for _ in range(2)] == [0, 1]
+
+    collector.put_nowait((0, {"token_ids": [2], "text": "b"}))
+    collector.put_nowait((1, {"token_ids": [8], "text": "y"}))
+    assert not collector._pending
+    collector.put_nowait((0, {"token_ids": [3], "text": "c"}))
+    tag, chunk = _resolve(collector.get())
+    assert (tag, chunk["token_ids"]) == (0, [2, 3])
+    assert not collector._pending
+
+
+def test_a_chunk_without_tokens_is_published_at_once_and_is_not_the_first_token():
+    collector = StreamOutputCollector("request-1", stream_interval=4)
+    collector.put_nowait({"token_ids": [], "text": ""})  # the role announcement
+    assert _resolve(collector.get())["token_ids"] == []
+
+    collector.put_nowait({"token_ids": [1], "text": "a"})
+    assert _resolve(collector.get())["token_ids"] == [1]  # still the first token
+    collector.put_nowait({"token_ids": [2], "text": "b"})
+    assert not collector._pending  # held from here on
+
+    collector.put_nowait({"token_ids": [], "text": ""})
+    assert _resolve(collector.get())["token_ids"] == [2]  # in order, nothing lost
+
+
+def test_a_final_chunk_without_tokens_publishes_what_is_held():
+    collector = StreamOutputCollector("request-1", stream_interval=4)
+    collector.put_nowait({"token_ids": [1], "text": "a"})
+    _resolve(collector.get())
+    collector.put_nowait({"token_ids": [2], "text": "b"})
+    assert not collector._pending
+
+    collector.put_nowait(
+        {"token_ids": [], "text": "", "finished": True, "finish_reason": "stop"}
+    )
+    chunk = _resolve(collector.get())
+    assert chunk["token_ids"] == [2]
+    assert chunk["finished"] is True
+
+
+def test_a_stream_that_goes_quiet_is_flushed_by_the_idle_timer():
+    async def run():
+        collector = StreamOutputCollector("request-1", stream_interval=20)
+        collector.put_nowait({"token_ids": [1], "text": "a"})
+        await collector.get()
+        collector.put_nowait({"token_ids": [2], "text": "b"})
+        collector.put_nowait({"token_ids": [3], "text": "c"})
+        assert not collector._pending
+        return collector, await asyncio.wait_for(collector.get(), WAIT_S)
+
+    collector, chunk = asyncio.run(run())
+    assert chunk["token_ids"] == [2, 3]
+    assert chunk["text"] == "bc"
+    assert not collector._unpublished and collector._idle_timer is None
+
+
+def test_the_idle_timer_flushes_every_fanout_sibling():
+    async def run():
+        collector = StreamOutputCollector("request-1", stream_interval=20)
+        for tag in (0, 1):
+            collector.put_nowait((tag, {"token_ids": [1], "text": "a"}))
+        for _ in range(2):
+            await collector.get()
+        for tag in (0, 1):
+            collector.put_nowait((tag, {"token_ids": [2], "text": "b"}))
+        assert not collector._pending
+        return [await asyncio.wait_for(collector.get(), WAIT_S) for _ in range(2)]
+
+    chunks = asyncio.run(run())
+    assert sorted((tag, chunk["token_ids"]) for tag, chunk in chunks) == [
+        (0, [2]),
+        (1, [2]),
+    ]
+
+
+def test_a_final_chunk_leaves_no_idle_timer_behind():
+    async def run():
+        collector = StreamOutputCollector("request-1", stream_interval=20)
+        collector.put_nowait({"token_ids": [1], "text": "a"})
+        await collector.get()
+        collector.put_nowait({"token_ids": [2], "text": "b"})
+        assert collector._idle_timer is not None
+        collector.put_nowait({"token_ids": [3], "text": "c", "finished": True})
+        return collector
+
+    assert asyncio.run(run())._idle_timer is None
+
+
 def test_a_step_is_delivered_in_a_single_loop_callback():
     """Splitting a step across callbacks lets the next step overtake its tail.
 

@@ -291,6 +291,24 @@ def test_n_above_1_answers_one_complete_per_sibling(serve):
     assert engine.io_processor.requests == {} and engine.aborted == []
 
 
+def test_n_above_1_completes_carry_each_sibling_s_cached_tokens(serve):
+    engine = FakeEngine()
+    add_request = engine.core_mgr.add_request
+
+    def answer(seqs):  # the engine reports a hit of its own with each sibling's output
+        add_request(seqs)
+        for hit, seq in enumerate(seqs, start=3):
+            seq.callback(RequestOutput(seq.id, [5], True, "eos", num_cached_tokens=hit))
+            engine.running.pop(seq.id, None)
+
+    engine.core_mgr.add_request = answer
+    sampling = pb.Sampling(n=2, temperature=1.0)
+    written = _generate(serve(engine), sampling=sampling)
+    assert [r.complete.index for r in written] == [0, 1]
+    assert [r.complete.cached_tokens for r in written] == [3, 4]
+    assert engine.io_processor.requests == {} and engine.aborted == []
+
+
 @pytest.mark.parametrize("stream", [False, True])
 def test_greedy_n_above_1_is_served_as_1_as_on_http(serve, stream):
     engine = FakeEngine([([5], "eos")])

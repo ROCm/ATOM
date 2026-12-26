@@ -55,10 +55,10 @@ def _flag_env(name: str, default: str = "0") -> bool:
     return bool(raw) and raw not in ("0", "false", "no", "off")
 
 
-def _optional_flag_env(name: str) -> bool | None:
-    """Unset or empty reads as None (the caller picks the default); a set value
-    is read as by `_flag_env`."""
-    if os.getenv(name, "").strip() == "":
+def _optional_flag_env(name: str, *, empty_is_unset: bool = True) -> bool | None:
+    """Use the caller's default (None) when unset or, by default, empty.
+    Interpret a set value with `_flag_env`."""
+    if name not in os.environ or (empty_is_unset and not os.environ[name].strip()):
         return None
     return _flag_env(name)
 
@@ -444,7 +444,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # every decode step pulls every peer's experts. Off: DWDP is for prefill.
     "ATOM_DWDP_AGGREGATED": lambda: os.getenv("ATOM_DWDP_AGGREGATED", "0") == "1",
     # Place a new agent session on the lightest DP rank, then keep every later
-    # request on that immutable cache owner. Existing sessions never spill;
+    # request on that cache owner. Existing sessions spill only when the KV
+    # connector sets session_migrate_margin (its ranks share a pool);
     # child correlation ids are independently load-placed rather than
     # inheriting their parent's owner.
     "ATOM_DP_SESSION_AFFINITY": lambda: (
@@ -1073,10 +1074,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # each at B=64, V=163840) that only an argmax ever reads. The fused path
     # keeps W2 bf16, adds the base logits in the GEMM epilogue and reduces to
     # ids in registers, so W2 is read exactly once per block position and no
-    # [B, V] intermediate exists. Covers both native DSpark block samplers,
-    # Kimi-K3 (r=256) and DeepSeek-V4 (r=512); the op is shape-generic and
-    # hands anything it cannot index back to the reference, but only K3 has
-    # been run on hardware.
+    # [B, V] intermediate exists. Used by the greedy blocks of the native
+    # DSpark drafts: Kimi-K3, DeepSeek-V4, DeepSeek-V4.1 and MiniMax-M3.1. The
+    # op is shape-generic and hands anything it cannot index back to the
+    # reference.
     # The bias GEMV moves from an fp32 matmul over an fp32 copy of W2 to bf16
     # MFMA with an fp32 accumulator. Every product is exact in fp32 either way,
     # so the result is equal to the reference up to accumulation order; whether
@@ -1094,8 +1095,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Under TP, "0" also turns off the sharded greedy block of both
     # DeepSeek-V4.1 and MiniMax-M3.1 (`_sharded_markov_sample` requires
     # `markov.fused_sample`): their greedy blocks all-gather the logits
-    # instead of exchanging each position's (max, id), and on DeepSeek-V4.1
-    # the sampled block gathers them too rather than keep the LM head sharded.
+    # instead of exchanging each position's (max, id), and their sampled
+    # blocks gather them too rather than keep the LM head sharded.
     "ATOM_DSPARK_FUSED_MARKOV_SAMPLE": lambda: (
         os.getenv("ATOM_DSPARK_FUSED_MARKOV_SAMPLE", "1") == "1"
     ),
@@ -1115,12 +1116,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_SPEC_LOSSLESS_SAMPLING": lambda: _flag_env("ATOM_SPEC_LOSSLESS_SAMPLING"),
     # Under ATOM_SPEC_LOSSLESS_SAMPLING, draft a small block by an exponential
     # race over the whole vocab (q dense) and verify it from that dense q,
-    # instead of the top-n draft. On by default wherever it applies (gfx950,
-    # RACE_ARCHS; a draft that keeps its LM head TP-sharded over vocab shards
-    # of at most 16160 ids, i.e. DSv4.1 at TP8 -- TP4 and TP2 use the top-n
-    # draft; no confidence scheduler); "0" keeps the top-n draft. Read when
-    # the drafter binds its target (DSparkLossless.bind_target, after load). See race_sample.py.
-    "ATOM_SPEC_LOSSLESS_RACE": lambda: _flag_env("ATOM_SPEC_LOSSLESS_RACE", "1"),
+    # instead of the top-n draft. Unset selects the qualified architectures.
+    # Zero or an empty value keeps top-n. The drafter checks the shard and scheduler
+    # when binding its target.
+    "ATOM_SPEC_LOSSLESS_RACE": lambda: _optional_flag_env(
+        "ATOM_SPEC_LOSSLESS_RACE", empty_is_unset=False
+    ),
     # The most rows a block races under ATOM_SPEC_LOSSLESS_RACE; a larger block
     # takes the top-n draft. Unset: race_sample.RACE_MAX_ROWS (16 rows,
     # measured on DSv4.1's 16160-id vocab shard at TP8, the widest shard the
@@ -1132,8 +1133,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 8-word record a row) cross the TP ranks by aiter's custom all-gather
     # wherever the TP group's communicator takes them, whatever
     # ATOM_USE_CUSTOM_ALL_GATHER says (race_sample.race_custom_gather). On by
-    # default; "0" sends them through RCCL. Read when the drafter binds its
-    # target.
+    # default; "0" sends them through RCCL. A block the fused V4.1 draft head
+    # races crosses the ranks inside that launch and reads neither. Read when
+    # the drafter binds its target.
     "ATOM_SPEC_LOSSLESS_RACE_CUSTOM_GATHER": lambda: _flag_env(
         "ATOM_SPEC_LOSSLESS_RACE_CUSTOM_GATHER", "1"
     ),
@@ -1165,6 +1167,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_ENABLE_GDN_DECODE_LOSSY_FAST": lambda: (
         os.getenv("ATOM_ENABLE_GDN_DECODE_LOSSY_FAST", "0").lower() == "1"
     ),
+    # Native GDN layer, pure speculative-decode step under ReplaySSM: compute
+    # the gates in the conv launch (`causal_conv1d_update(gating=...)`) rather
+    # than in a separate `fused_gdn_gating` launch. Same values; 0 restores
+    # the separate launch.
+    "ATOM_GDN_FUSED_GATE": lambda: _flag_env("ATOM_GDN_FUSED_GATE", "1"),
     # --- ReplaySSM (linear-attention state) ---
     # Cache the SSM *inputs* (k, u, g) instead of one full recurrent state per
     # speculative token.  The state pool stops scaling with the MTP window --
@@ -1420,7 +1427,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # target's are FP8 / FP4 (an FP8 draft KV lowers the acceptance length).
     "ATOM_QSA_DRAFT_KV_BF16": lambda: _flag_env("ATOM_QSA_DRAFT_KV_BF16", "1"),
     # Qwen QSA: rows a page of the raw index-key cache keeps
-    # (`qsa_cache_rules.qsa_raw_rows`). A raw key is read only to pool its
+    # (`qsa_cache_rules.qsa_raw_rows_per_page`). A raw key is read only to pool its
     # compression group, so a page keeps a window of this many rows (token t
     # in row t % window) instead of one row a token; 0 keeps every token.
     "ATOM_QSA_RAW_WINDOW": lambda: _int_env("ATOM_QSA_RAW_WINDOW", 16),
@@ -1455,6 +1462,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # SGLang / RTP-LLM plugins' graphs (no `in_hipgraph`) keep the five. 0
     # keeps the five-launch path everywhere.
     "ATOM_QWEN4_EXP_HC_MFMA": lambda: _flag_env("ATOM_QWEN4_EXP_HC_MFMA", "1"),
+    # Qwen3.8-Flash-Next MTP drafter at TP1 (non-PCP prefill): the first draft
+    # step writes every row's draft K/V and index keys and runs the selection,
+    # attention, MoE and head on each sequence's last row only (the only
+    # rows it samples). Same caches as the full pass, the same selection up
+    # to the index scorer's rounding; 0 runs
+    # the step on every row. TP>1 keeps
+    # the full step and its sequence parallelism (ATOM_QWEN4_EXP_SP_MIN_TOKENS).
+    "ATOM_QWEN4_EXP_MTP_PREFILL_LAST_ROWS": lambda: _flag_env(
+        "ATOM_QWEN4_EXP_MTP_PREFILL_LAST_ROWS", "1"
+    ),
     # Use gluon pa decode for some models
     "ATOM_USE_GLUON_PA_DECODE": lambda: (
         os.getenv("ATOM_USE_GLUON_PA_DECODE", "0") == "1"
@@ -1953,6 +1970,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # where Qwen Mono serves the deployment (`atom/models/qwen38/mono/ple.py`),
     # which ignores it.
     "ATOM_ENGRAM_UVA": lambda: os.getenv("ATOM_ENGRAM_UVA", "1") == "1",
+    # Opt in to ROCr IPC for the node's shared DP Engram tables.
+    "ATOM_ENGRAM_DP_IPC": lambda: _flag_env("ATOM_ENGRAM_DP_IPC"),
     # Where the compressed-vocab table is cached between runs. The table is
     # reproducible from the tokenizer, so this only trades startup time for
     # disk; point it at shared storage to let several servers build it once.

@@ -330,6 +330,19 @@ def scheduler(*, slots: int = 8, role: str = "kv_producer"):
     return moriio.MoRIIOConnectorScheduler(config)
 
 
+@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer", "kv_both"])
+def test_the_moriio_scheduler_takes_its_pd_admission_hooks_by_role(role):
+    """A MoRIIO prefill server walks past a head it cannot admit yet; a decode
+    (`kv_both` included) has its receives admitted while prefill is held."""
+    from atom.kv_transfer.disaggregation.blocked_head_walk import BlockedHeadWalk
+    from atom.kv_transfer.disaggregation.pd_admission import receives_remote_prefill
+
+    conn = scheduler(role=role)
+    producer = role == "kv_producer"
+    assert isinstance(conn.blocked_head_walk, BlockedHeadWalk) is producer
+    assert (conn.runs_no_prefill is receives_remote_prefill) is not producer
+
+
 @pytest.mark.parametrize("slots", [0, 8])
 def test_the_scheduler_decides_staging_once(slots):
     """`__init__` reads the runner's count and binds the staging snapshot only

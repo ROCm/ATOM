@@ -4,6 +4,7 @@
 """The `umbp_pool` connector provides the KV pool; the engine asks connectors
 for it before falling back to its own (atom/kv_transfer/pool)."""
 
+import time
 import types
 
 import pytest
@@ -11,13 +12,15 @@ import test_umbp_l1_pool as umbp_tests
 from conftest import MockConfig, _MockHFConfig
 from test_umbp_l1_pool import make_pool
 
+from atom.distributed.kv_events import BlockRemoved, BlockStored
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+from atom.kv_transfer.offload.tier import PoolSharing
 from atom.kv_transfer.pool.umbp import pool as umbp_pool
 from atom.kv_transfer.pool.umbp.connector import UmbpPoolConnectorScheduler
 from atom.kv_transfer.pool.umbp.pool import UmbpBlockPool
 from atom.kv_transfer.pool.umbp.report import kv_pool_report
 from atom.kv_transfer.pool.umbp.settings import UmbpPoolSettings
-from atom.model_engine.block_manager import BlockManager
+from atom.model_engine.block_manager import BlockManager, chained_block_hashes
 from atom.model_engine.block_pool import BlockPool
 from atom.model_engine.kv_block_pool import LocalPoolMemory, make_pool_memory
 
@@ -71,6 +74,22 @@ class TestSettings:
     def test_fetch_accepts_text(self):
         assert not UmbpPoolSettings.from_transfer_config(transfer(fetch="false")).fetch
 
+    def test_a_store_is_refused_with_fabric(self):
+        """The miss report reads a probe's count against one UMBP server. A
+        fabric group names no store, and so reports none and no miss."""
+        fabric = {"transport": "fabric", "node_id": "a", "group": "v41"}
+        with pytest.raises(ValueError, match="store='dram' is refused with transport"):
+            UmbpPoolSettings.from_transfer_config(transfer(store="DRAM", **fabric))
+        # Unset or empty, no store is named: fabric stands.
+        for extra in ({}, {"store": ""}):
+            settings = UmbpPoolSettings.from_transfer_config(
+                transfer(**fabric, **extra)
+            )
+            assert (settings.transport, settings.store) == ("fabric", "")
+        # One server: the store stands.
+        ipc = UmbpPoolSettings.from_transfer_config(transfer(store="dram"))
+        assert (ipc.transport, ipc.store) == ("ipc", "dram")
+
 
 class TestRegistry:
     def test_registered_under_its_name(self):
@@ -80,13 +99,13 @@ class TestRegistry:
         sharing = KVConnectorFactory.pool_sharing(
             config_with(transfer(session_migrate_margin=0.1))
         )
-        assert sharing == {"loads": True, "session_migrate_margin": 0.1}
+        assert sharing == PoolSharing(0.1, "session_migrate_margin", copies=True)
 
     def test_no_fetching_means_no_loads_and_no_moves(self):
         sharing = KVConnectorFactory.pool_sharing(
             config_with(transfer(fetch=False, session_migrate_margin=0.1))
         )
-        assert sharing == {"loads": False, "session_migrate_margin": None}
+        assert sharing == PoolSharing(None, "session_migrate_margin", copies=False)
 
     def test_found_inside_multi(self):
         cfg = {
@@ -96,7 +115,41 @@ class TestRegistry:
                 transfer(),
             ],
         }
-        assert KVConnectorFactory.pool_sharing(config_with(cfg))["loads"]
+        assert KVConnectorFactory.pool_sharing(config_with(cfg)).copies
+
+    def test_a_store_without_a_margin_leaves_routing_to_the_pool(self):
+        """A Store's hook answers None with no margin; the pool beside it in
+        a multi still sets the margin, and routing knows it came from the pool
+        (credited the whole history as a routing estimate, not a Store load)."""
+        store = {
+            "kv_connector": "mooncake_store",
+            "kv_role": "offload",
+            "mooncake_store.master": "10.0.0.1:50051",
+            "mooncake_store.metadata": "http://10.0.0.1:8080/metadata",
+            "mooncake_store.local_hostname": "10.0.0.2",
+        }
+        pool = transfer(session_migrate_margin=0.1)
+        config = config_with({"kv_connector": "multi", "connectors": [store, pool]})
+        # Copied between ranks: no tier to load the history from.
+        assert KVConnectorFactory.pool_sharing(config) == PoolSharing(
+            0.1, "session_migrate_margin", copies=True
+        )
+        # The margin may sit on the Store instead: the pool's own answer
+        # (no margin) does not compete with it, and the history loads from
+        # the Store's offload tier.
+        moving_store = {**store, "mooncake_store.session_migrate_margin": 0.2}
+        config = config_with(
+            {"kv_connector": "multi", "connectors": [transfer(), moving_store]}
+        )
+        sharing = KVConnectorFactory.pool_sharing(config)
+        assert sharing == PoolSharing(
+            0.2,
+            "mooncake_store.session_migrate_margin",
+            tier=KVConnectorFactory.offload_tier(config),
+        )
+        both = {"kv_connector": "multi", "connectors": [moving_store, pool]}
+        with pytest.raises(ValueError, match="both set session_migrate_margin"):
+            KVConnectorFactory.pool_sharing(config_with(both))
 
     def test_no_share_provides_and_shares_no_pool(self):
         config = config_with(transfer(share_ratio=0))
@@ -140,6 +193,21 @@ class TestRouterReport:
             "share_ratio": 0.5,
             "fetch": False,
         }
+
+    def test_reports_the_store_under_the_pools_when_the_connector_names_one(self):
+        """The server's backing store is the connector's `store` setting: the
+        report carries it only then, and nothing else is a store."""
+        assert "store" not in kv_pool_report(config_with(transfer(group="g")))
+        unnamed = config_with(transfer(group="g", store=""))
+        assert "store" not in kv_pool_report(unnamed)
+        report = kv_pool_report(config_with(transfer(group="g", store="DRAM")))
+        assert report["store"] == "dram"
+        settings = UmbpPoolSettings.from_transfer_config(transfer(store="dram"))
+        assert settings.store == "dram"
+        # Any other value is refused, "none" too: empty is what names no store.
+        for unknown in ("ssd", "none"):
+            with pytest.raises(ValueError, match="store"):
+                UmbpPoolSettings.from_transfer_config(transfer(store=unknown))
 
     def test_reports_the_group_the_pools_derive(self):
         config = self.keyed(transfer())
@@ -241,6 +309,115 @@ class TestProvidesThePool:
         assert make_pool_memory(None, 0, kv_connector=Provider()) == "theirs"
 
 
+class TestStoreMissesOnTheConnectorsPool:
+    """The miss report on the pool an engine runs: `BlockManager` over the
+    `UmbpBlockPool` the connector builds, whose L1 part `make_umbp_l1_pool`
+    sets up from the `store` setting. Only the connection to the UMBP server
+    is replaced (`_connect`), by the Python model of the service; the model
+    keeps no store, so what no pool of the group holds is a miss."""
+
+    NUM_BLOCKS = 32
+
+    @pytest.fixture
+    def rank(self, monkeypatch):
+        """`rank(dp_rank, kv_events=True, **extra)`: one engine rank's block
+        manager, its pool built by the connector, on one server model."""
+        client = umbp_tests.FakeL1()
+        hold, release, publish = umbp_tests.OPS
+        module = types.SimpleNamespace(
+            OP_HOLD=hold, OP_RELEASE=release, OP_PUBLISH=publish
+        )
+        monkeypatch.setattr(umbp_pool, "_connect", lambda settings: (module, client))
+
+        def build(dp_rank, kv_events=True, **extra):
+            config = MockConfig(
+                num_kvcache_blocks=self.NUM_BLOCKS,
+                kv_cache_block_size=4,
+                enable_prefix_caching=True,
+                kv_transfer_config=transfer(group="g", **extra),
+                hf_config=_MockHFConfig(["DeepseekV41ForCausalLM"]),
+                tensor_parallel_size=1,
+                parallel_config=types.SimpleNamespace(data_parallel_rank=dp_rank),
+                kv_events_config=types.SimpleNamespace(enable=kv_events),
+            )
+            connector = UmbpPoolConnectorScheduler(config)
+            # What the rank's runner does before its scheduler builds the
+            # pool (`UmbpPoolMemory.bind_layout`): attach the memory, bind it.
+            pool_id = umbp_pool.pool_id_for(config, connector.settings)
+            client.attach(
+                pool_id,
+                umbp_pool.share_group_for(config, connector.settings),
+                next(umbp_tests._next_device),
+                self.NUM_BLOCKS * umbp_tests.UNIT,
+            )
+            client.bind_layout(pool_id, self.NUM_BLOCKS, [(0, umbp_tests.UNIT)])
+            manager = BlockManager(config, kv_connector=connector)
+            assert isinstance(manager.kv, UmbpBlockPool)
+            return manager
+
+        return build
+
+    @staticmethod
+    def copy_in(manager, seq):
+        """Probe the group for `seq` on `manager`'s rank, wait out the copy."""
+        assert manager.shared_prefix_pending(seq)
+        deadline = time.monotonic() + 10
+        while manager.kv.fetch_pending(seq.id):
+            assert time.monotonic() < deadline, "background fetch never landed"
+            time.sleep(0.001)
+            manager.poll_shared_fetches()
+
+    def test_a_short_probe_is_one_cpu_removal_taken_off_the_pool(
+        self, rank, seq_factory
+    ):
+        """With `store: dram` and a prompt without media, the first block of a
+        probe that the group could not supply goes out as one `BlockRemoved`
+        on `CPU`, and the pool keeps no record of it. Without the setting the
+        same probe reports no miss."""
+        holder = rank(0, store="dram")
+        with_store, without = rank(1, store="dram"), rank(2)
+        assert with_store.kv.umbp.reports_misses
+        assert not without.kv.umbp.reports_misses
+        tokens = list(range(20))
+        computed = seq_factory(tokens)
+        holder.allocate(computed, 0)
+        holder.hash_blocks(computed, len(tokens))
+        umbp_tests.settle(holder.kv.umbp)
+
+        # Two more blocks than rank 0 holds: the probe stops at the sixth, and
+        # the seventh, the prompt's last, is never asked for.
+        longer = tokens + list(range(100, 108))
+        seq = seq_factory(longer)
+        self.copy_in(with_store, seq)
+        missed, copied = with_store._event_log
+        assert isinstance(missed, BlockRemoved) and isinstance(copied, BlockStored)
+        chain = chained_block_hashes(
+            seq.token_ids, with_store.hash_block_size, 0, 6, seq.cache_seed
+        )
+        assert (missed.medium, missed.block_hashes) == ("CPU", [chain[5]])
+        assert copied.block_hashes == chain[:5]
+        # Taken off the pool the connector built, both through it and inside.
+        assert with_store.kv.take_removals() == []
+        assert with_store.kv.umbp.take_removals() == []
+
+        self.copy_in(without, seq_factory(longer))
+        (only,) = without._event_log
+        assert isinstance(only, BlockStored) and only.block_hashes == chain[:5]
+
+    def test_with_kv_events_off_a_short_probe_is_dropped(self, rank, seq_factory):
+        """A store named while KV events are off: the miss has no stream to go
+        to. The probe does not raise, and the miss is not left on the pool."""
+        quiet = rank(0, kv_events=False, store="dram")
+        assert quiet._event_log is None and quiet.kv.umbp.reports_misses
+        # No pool holds anything: each probe stops at its first block.
+        for first_token in (0, 1000):
+            seq = seq_factory(list(range(first_token, first_token + 20)))
+            assert not quiet.shared_prefix_pending(seq)
+            assert quiet.kv.umbp.take_removals() == []
+        assert quiet.kv.take_removals() == []
+        assert quiet._event_log is None
+
+
 class TestRefusedAtStartup:
     def config(self, architectures, tp=1):
         return config_with(transfer(), architectures, tp)
@@ -255,6 +432,13 @@ class TestRefusedAtStartup:
 
     def test_deepseek_v41_under_dp_attention(self):
         UmbpPoolConnectorScheduler(self.config(["DeepseekV41ForCausalLM"]))
+
+    def test_a_store_under_a_fabric_group(self):
+        fabric = transfer(store="dram", transport="fabric", node_id="a", group="v41")
+        with pytest.raises(ValueError, match="refused with transport 'fabric'"):
+            UmbpPoolConnectorScheduler(config_with(fabric))
+        with pytest.raises(ValueError, match="refused with transport 'fabric'"):
+            kv_pool_report(config_with(fabric))
 
 
 class TestShareCacheRouting:

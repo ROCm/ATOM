@@ -75,9 +75,10 @@ bash examples/run.sh <id or alias> --site <site.yaml> --atom-src .. --no-check \
   size or ATOM checkout is loaded as is and fails (or misbehaves) in warmup. Give
   each its own `ATOM_TORCH_COMPILE_CACHE_ROOT`. A fresh cache costs about 2 minutes
   per replica on the first run.
-- Colocated ATOM with TP > 1: the custom all-reduce cannot IPC the sleep pool's
-  memory, and without it ATOM's custom all-gather asserts; run with
-  `--env ATOM_USE_CUSTOM_ALL_GATHER=0`.
+- For ATOM TP > 1 the Ray launcher disables custom all-reduce by default.
+  With custom all-reduce off, the default all-gather uses RCCL too.
+  An explicit `ATOM_USE_CUSTOM_ALL_GATHER` overrides the default. Older launchers
+  may need `--env ATOM_USE_CUSTOM_ALL_GATHER=0` with a sleeping replica.
 - 2048 samples not divisible by the trainer count skip row balancing silently.
 
 ## Candidate Priorities (GRPOPerf)

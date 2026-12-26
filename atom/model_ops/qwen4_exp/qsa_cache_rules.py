@@ -103,13 +103,13 @@ def qsa_page_segments(config) -> dict:
     }
     # A window of the raw index keys packs fewer rows into a page's blob.
     block = config.kv_cache_block_size
-    rows = qsa_raw_rows(
+    raw_rows_per_page = qsa_raw_rows_per_page(
         block,
         int(get_hf_text_config(config.hf_config).indexer_compress_ratio),
         (spec.num_speculative_tokens or 0) if spec is not None else 0,
     )
-    if rows != block:
-        segments["raw_rows"] = rows
+    if raw_rows_per_page != block:
+        segments["raw_rows_per_page"] = raw_rows_per_page
     return segments
 
 
@@ -136,7 +136,9 @@ def qsa_paged_layout_id(
     )
 
 
-def qsa_raw_rows(block_size: int, compress_ratio: int, num_spec: int = 0) -> int:
+def qsa_raw_rows_per_page(
+    block_size: int, compress_ratio: int, num_spec: int = 0
+) -> int:
     """Rows a page of `block_size` tokens keeps in the raw index-key cache
     (`ATOM_QSA_RAW_WINDOW`; 0, or a window of at least the page: every token).
 

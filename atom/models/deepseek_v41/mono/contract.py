@@ -495,11 +495,15 @@ def draft_head_regions(key: dh.DraftHeadBuild) -> list[RegionDecl]:
     flagged by the tail (HXR), each task's bests into this rank's MTOP and
     each rank's best into every rank's MRANK; ``gather_cols``: each rank's
     collapsed columns into every rank's CG by the tail, an exchange, or
-    (``layer_pushes``) by the last stage's K2 (``cg`` in ``k2_regions``)."""
+    (``layer_pushes``) by the last stage's K2 (``cg`` in ``k2_regions``);
+    ``race``: the rest of each record beside them, in MTOPR / MRANKR."""
     regions = [
         RegionDecl("mtop", P, "dh.task_push"),
         RegionDecl("mrank", P, "dh.rank_reduce"),
     ]
+    if key.race:
+        regions.append(RegionDecl("mtopr", P, "dh.task_push"))
+        regions.append(RegionDecl("mrankr", P, "dh.rank_reduce"))
     if key.from_state:
         regions.append(RegionDecl("hxr", P, "dh.tail"))
     if key.gather_cols and not key.layer_pushes:
@@ -565,7 +569,7 @@ def check_draft_head(keys: tuple) -> None:
     """``keys``: the draft head's build and (``layer_pushes``) its step's
     last stage's K2 build (``collapse_out``), whose CG pushes it lands."""
     key, last_post = keys
-    reader = (dh.build_draft_head(key), dh.ABI)
+    reader = (dh.build_draft_head(key), dh.abi_for(key))
     if last_post is None:
         check_traced(*reader, draft_head_regions(key), require_epoch=True)
         return
@@ -632,22 +636,34 @@ def width_jobs(plan: bp.StepPlan, s: int) -> list[tuple]:
     ctx = plan.draft_ctx_key(s)
     if ctx is not None:
         jobs.append((check_draft_ctx, (ctx, tap_writer(ctx.taps_from_peers))))
-    head = plan.draft_head_key(s)
-    if head is not None:
-        last = plan.stage_post_keys(s)[-1] if head.layer_pushes else None
-        jobs.append((check_draft_head, (head, last)))
+    for head in (plan.draft_head_key(s), plan.draft_head_key(s, race=True)):
+        if head is not None:
+            last = plan.stage_post_keys(s)[-1] if head.layer_pushes else None
+            jobs.append((check_draft_head, (head, last)))
     return jobs
 
 
 def deployed_jobs(config, sizes) -> list[tuple]:
     """``width_jobs`` of every deployment's target and DSpark draft plan
-    (``deployments``, ``build_plan.of_target_config`` / ``of_draft_config``)
+    (``deployments``, ``build_plan.of_target_config`` / ``of_draft_config``,
+    the draft's with its head's race builds, ``build_plan.race_head_keys``)
     at each width of ``sizes`` it runs, each build once; raises where a plan
     runs none of them, or a width it runs no build."""
     jobs = []
     for deploy in deployments(config):
         for of in (bp.of_target_config, bp.of_draft_config):
-            plan = of(config, deploy).with_scratch_placed()
+            plan = of(config, deploy)
+            if of is bp.of_draft_config:
+                # the head's race builds, which the plan holds only where this
+                # process arms the race (``bp._draft_race_keys``): checked
+                # whatever the environment
+                races = bp.race_head_keys(
+                    plan.draft_head_keys,
+                    deploy.confidence_schedule,
+                    deploy.num_speculative_tokens,
+                )
+                plan = replace(plan, draft_race_keys=races)
+            plan = plan.with_scratch_placed()
             widths = plan_widths(plan, sizes)
             if not widths:
                 raise RuntimeError(f"{of.__name__} {deploy}: runs no width of {sizes}")

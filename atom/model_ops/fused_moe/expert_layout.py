@@ -23,6 +23,16 @@ import torch
 _SHARD_ID_TO_SHARDED_DIM = {"w1": 0, "w2": 1, "w3": 0}
 
 
+def is_expert_parallel(module: torch.nn.Module) -> bool:
+    """Whether *module*'s experts are split over ranks or carry redundant
+    replicas, so that an expert id addresses a rank's local slots through
+    ``expert_map``. Asked of any module (False for one with no experts) by
+    every weight sync's refusals and the MoE's checkpoint-format refusal."""
+    return getattr(module, "expert_map", None) is not None or bool(
+        getattr(module, "num_redundant_experts", 0)
+    )
+
+
 class SharedExpertMode(Enum):
     NONE = auto()
     LEGACY_AITER = auto()

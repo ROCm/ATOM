@@ -95,6 +95,8 @@ class Image:
     build: str | None = None
     # Extra `docker run` arguments, e.g. to clear an entrypoint.
     run_args: tuple[str, ...] = ()
+    # Set when the local build uses a different tag than the published image.
+    build_ref: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -160,7 +162,15 @@ _CHECK_KEYS = {
     "step", "marker", "metrics", "forbid", "last_step", "weight_sync_buckets", "pytest"
 }  # fmt: skip
 _METRIC_KEYS = {f.name for f in dataclasses.fields(MetricCheck)}
-_IMAGE_KEYS = {"ref", "atomrl_mount", "atom_mount", "env", "build", "run_args"}
+_IMAGE_KEYS = {
+    "ref",
+    "atomrl_mount",
+    "atom_mount",
+    "env",
+    "build",
+    "build_ref",
+    "run_args",
+}
 NEEDS = {"atom_rdma", "rdma"}
 
 
@@ -305,6 +315,7 @@ def _image(where: str, key: str, data: dict) -> Image:
         atom_mount=data.get("atom_mount"),
         env=_str_env(where, data.get("env")),
         build=data.get("build"),
+        build_ref=data.get("build_ref"),
         run_args=tuple(str(a) for a in data.get("run_args") or ()),
     )
 

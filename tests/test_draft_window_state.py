@@ -406,6 +406,15 @@ def test_warmup_copies_one_image_onto_itself(monkeypatch):
 
 
 M31 = dw.DraftWindow(window=4096, read_page=16, lookahead=14, block_size=128)
+# The ring a P/D config that keeps the window as state gets: with the
+# late-anchor blocks past what a reader takes. Elsewhere the plain `M31`.
+M31_KEPT = dw.DraftWindow(
+    window=4096,
+    read_page=16,
+    lookahead=14,
+    block_size=128,
+    extra_blocks=dw.LATE_ANCHOR_BLOCKS,
+)
 
 
 def test_the_m31_ring():
@@ -654,8 +663,32 @@ def test_checkpoint_addresses_are_each_units_regions_by_address(
     assert (descriptor.numpy() == want).all()
 
 
+# Both sides of a P/D pair: each carries the late-anchor blocks.
+PD = (
+    {"kv_connector": "mooncake", "kv_role": "kv_producer"},
+    {"kv_connector": "mooncake", "kv_role": "kv_consumer"},
+    # A Mooncake decode on kv_both is a consumer by Mooncake's own rule.
+    {"kv_connector": "mooncake", "kv_role": "kv_both"},
+    # Spellings the factory accepts: classified by canonical name.
+    {"kv_connector": "Mooncake", "kv_role": "kv_consumer"},
+    {"kv_connector": " MOONCAKE ", "kv_role": "kv_producer"},
+    {  # a P/D producer beside an offload tier
+        "kv_connector": "multi",
+        "connectors": [
+            {"kv_connector": "Mooncake", "kv_role": "kv_producer"},
+            {"kv_connector": "mooncake_store", "kv_role": "kv_both"},
+        ],
+    },
+)
+
+
 def _config(
-    arch="DSparkMiniMaxDraftModel", window=4096, *, on=True, model_type="minimax_m3"
+    arch="DSparkMiniMaxDraftModel",
+    window=4096,
+    *,
+    on=True,
+    model_type="minimax_m3",
+    transfer=None,
 ):
     """An M3.1 TP1 config with a DSpark draft; ``on``: `draft_window_state`."""
     draft = SimpleNamespace(
@@ -666,9 +699,10 @@ def _config(
         speculative_config=spec,
         kv_cache_block_size=128,
         tensor_parallel_size=1,
+        enable_dp_attention=False,
         dspark=SimpleNamespace(draft_window_state=on),
         enable_rapidserve=False,
-        kv_transfer_config={},
+        kv_transfer_config=transfer or {},
         decode_context_parallel_size=1,
         hf_config=SimpleNamespace(
             architectures=["MiniMaxM3ForCausalLM"], model_type=model_type
@@ -681,9 +715,47 @@ def test_the_m31_draft_keeps_its_window_as_state_when_asked():
     assert dw.draft_window_refusal(_config()) is None
 
 
-def test_a_prefill_rebuilds_the_state_by_writing_the_ring():
-    assert state_rebuild(_config()).tokens == M31.ring_tokens
-    assert state_rebuild(_config(on=False)) is None
+@pytest.mark.parametrize("transfer", PD)
+def test_both_sides_of_a_pd_pair_carry_the_late_anchor_blocks(transfer):
+    assert dw.draft_window(_config(transfer=transfer)) == M31_KEPT
+
+
+@pytest.mark.parametrize(
+    "transfer",
+    [
+        None,  # standalone
+        {"kv_connector": "mooncake_store", "kv_role": "kv_both"},  # offload only
+    ],
+)
+def test_a_server_with_no_pd_peer_keeps_the_plain_ring(transfer):
+    assert dw.draft_window(_config(transfer=transfer)) == M31
+
+
+@pytest.mark.parametrize("transfer, ring", [(None, M31), (PD[0], M31_KEPT)])
+def test_a_prefill_rebuilds_the_state_by_writing_the_ring(transfer, ring):
+    assert state_rebuild(_config(transfer=transfer)).tokens == ring.ring_tokens
+    assert state_rebuild(_config(on=False, transfer=transfer)) is None
+
+
+@pytest.mark.parametrize(
+    "transfer, late",
+    [
+        ({"kv_connector": "mooncake", "kv_role": "kv_producer"}, 370),
+        ({"kv_connector": "mooncake"}, 370),  # default role: a producer
+        (PD[4], 370),  # a differently spelled producer
+        (PD[5], 370),  # a producer beside an offload tier
+        ({"kv_connector": "mooncake", "kv_role": "kv_consumer"}, 0),
+        ({"kv_connector": "mooncake", "kv_role": "kv_both"}, 0),  # a decode
+        (None, 0),  # standalone
+        ({"kv_connector": "mooncake_store", "kv_role": "kv_producer"}, 0),
+    ],
+)
+def test_only_a_pd_producer_gets_the_late_window(transfer, late):
+    """`state_rebuild` sets the late window (`late_anchor_tokens`) only where
+    late anchors are filed: a P/D producer. Its decode carries the same ring
+    (`extra_blocks`) and files none; an offload tier's kv_producer is no P/D
+    role."""
+    assert state_rebuild(_config(transfer=transfer)).late_anchor_tokens == late
 
 
 def test_a_resume_reads_back_the_window_of_a_rebuilt_state():
@@ -759,13 +831,15 @@ def test_a_real_config_carries_the_rings_rebuild_to_the_block_manager(monkeypatc
         speculative_config=spec,
         dspark=DSparkConfig(draft_window_state=on),
     )
+    # Standalone: the plain ring, no late-anchor blocks.
     ring = dw.DraftWindow(
         window=4096,
         read_page=16,
         lookahead=14,
         block_size=config.kv_cache_block_size,
-    ).ring_tokens
-    assert config.state_rebuild == (StateRebuild(ring, 4096) if on else None)
+    )
+    rebuild = StateRebuild(ring.ring_tokens, 4096, ring.late_anchor_tokens)
+    assert config.state_rebuild == (rebuild if on else None)
 
 
 @pytest.mark.parametrize("model_type", sorted(STATE_MODEL_TYPES))
@@ -888,6 +962,17 @@ def test_a_pd_tp_wider_than_the_drafts_kv_heads_is_refused(
     assert (
         refusal is not None and "replicates the draft's 4 KV heads" in refusal
     ) == refused
+
+
+@pytest.mark.parametrize("tp", [4, 8, 16])
+def test_a_pd_dep_decode_keeps_the_window_at_any_tp(tp):
+    """DP attention runs each engine at TP1 with every draft head, so a DEP8
+    decode takes the producer's ring whole; only `-tp` is still 8 when the
+    config is checked."""
+    config = _transferring(PRODUCER)
+    config.tensor_parallel_size = tp
+    config.enable_dp_attention = True
+    assert dw.draft_window_refusal(config) is None
 
 
 def test_the_config_refuses_a_window_it_cannot_keep_at_startup():

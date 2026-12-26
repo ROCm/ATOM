@@ -53,7 +53,6 @@ from atom.models.deepseek_v41.mono.kernels.attn_post import (
     attn_post_args,
     attn_post_context,
     attn_post_smem,
-    lds_union,
     run_attn_post,
     run_gates,
 )
@@ -95,6 +94,7 @@ from atom.mono.device.ops import (
     bf16_words,
     kernel_symbol,
     launcher,
+    lds_union,
     rsrc,
     traced,
     words4,
@@ -488,11 +488,16 @@ def collapse_loads(co, task, t, col):
     """Reduce task ``task``'s pair of token t at ``col``: its seam F slice's
     and its token's FFN gates' flags awaited, then its quad's residual
     streams and the token's mixes loaded (before the partials' wait: they
-    do not depend on it)."""
+    do not depend on it) at device scope: this launch's CTAs wrote them,
+    and a CU that read their lines earlier in the launch may hold them
+    stale (the default policy returns a CU's resident line)."""
     co["poll"]([(co["fsdone"], task, 1), (co["fgdone"], t, 1)])
     quad = col - col % 8
-    rw = [words4(co["res"], ((t * HC + h) * HIDDEN + quad) // 2) for h in range(HC)]
-    return rw, seam_mixes(co["post"], co["comb"], co["pre"], t)
+    rw = [
+        words4(co["res"], ((t * HC + h) * HIDDEN + quad) // 2, CM_DEV)
+        for h in range(HC)
+    ]
+    return rw, seam_mixes(co["post"], co["comb"], co["pre"], t, CM_DEV)
 
 
 @traced

@@ -4,7 +4,8 @@
 
 """A per-request state tier on the Mooncake Store: KV chunks plus checkpoint
 images of a copy-checkpointed state (Kimi-K3's KDA state), one image object
-per (PP stage, TP rank) and prefix hash, moved GPUDirect from an HBM lane.
+per (PP stage, TP rank) and prefix hash. TCP transfers use a pinned host
+lane; RDMA transfers use an HBM lane.
 
 The tier's worker and scheduler halves are the ones Kimi-K3 runs over LMCache
 (`hybrid.kimi_k3`), mixed in front of the Store's; only the codec is the
@@ -59,8 +60,8 @@ _RETENTION_CAP = 1 << 14
 _REMOVE_QUEUE_CAP = 4096
 
 
-class _DeviceBlob:
-    """A device tensor where `StagedTransfer` expects a MemoryObj."""
+class _StateBlob:
+    """A registered lane where `StagedTransfer` expects a MemoryObj."""
 
     def __init__(self, tensor: torch.Tensor) -> None:
         self.tensor = tensor
@@ -285,7 +286,8 @@ class StoreImageProbe:
 
 class StoreStateCodec:
     """`StateByteCodec`'s contract over the Store, which evicts on its own; a
-    lane that RDMA work may still reach is retired, as KV slots are quarantined."""
+    lane that pending transfers may still reach is retired, as KV slots are
+    quarantined."""
 
     _max_entries = None
 
@@ -300,6 +302,7 @@ class StoreStateCodec:
         group_prefix: str,
         device,
         lanes: int = STATE_LANES,
+        host_lanes: bool = False,
         on_unsettled_put: Callable[[str], None] | None = None,
         load_refusal: Callable[[], str | None] | None = None,
     ) -> None:
@@ -313,9 +316,19 @@ class StoreStateCodec:
         self._group_prefix = group_prefix
         self._on_unsettled_put = on_unsettled_put
         self._load_refusal = load_refusal
-        self._lanes = torch.empty(
-            (int(lanes), self.entry_bytes), dtype=torch.uint8, device=device
-        )
+        # TCP reads a device pointer in small synchronous copies on the default
+        # stream. Stage the whole image on the worker's copy stream instead.
+        shape = (int(lanes), self.entry_bytes)
+        if host_lanes and torch.device(device).type == "cuda":
+            try:
+                self._lanes = torch.empty(
+                    shape, dtype=torch.uint8, device="cpu", pin_memory=True
+                )
+            except RuntimeError:
+                logger.warning("Mooncake TCP state: using pageable host lanes")
+                self._lanes = torch.empty(shape, dtype=torch.uint8, device="cpu")
+        else:
+            self._lanes = torch.empty(shape, dtype=torch.uint8, device=device)
         client.register(self._lanes.data_ptr(), self._lanes.numel())
         self._free: queue.SimpleQueue[int] = queue.SimpleQueue()
         for lane in range(int(lanes)):
@@ -360,7 +373,7 @@ class StoreStateCodec:
         self._retire(
             lane,
             f"a transfer gave up after {seconds:.0f}s "
-            f"({store_client.describe(code)}) with RDMA work possibly posted",
+            f"({store_client.describe(code)}) with pending transfers possibly posted",
         )
         return False
 
@@ -400,7 +413,7 @@ class StoreStateCodec:
             # bytes would go out under this key, found by every instance.
             self._free.put(lane)
             return False
-        blob = _DeviceBlob(self._lanes[lane])
+        blob = _StateBlob(self._lanes[lane])
         try:
             self._staged.pack_units(self._backend, unit_ids, blob)
         except BaseException:
@@ -458,7 +471,7 @@ class StoreStateCodec:
             return False
         try:
             self._staged.unpack(
-                _DeviceBlob(self._lanes[lane]), self._backend.state_entry_views(slot)
+                _StateBlob(self._lanes[lane]), self._backend.state_entry_views(slot)
             )
         finally:
             # `unpack` synchronized, or drained the device before raising.
@@ -757,7 +770,7 @@ class MooncakeStoreStateConnector(
         key_prefix, group_prefix = state_key_prefixes(
             self._namespace, rank, world, layout_id
         )
-        # Never allocates: the lanes are on its device, so it packs in place.
+        # Pack/unpack still run on the model device for both transports.
         staged = StagedTransfer(device, staging_buffer_bytes=entry_bytes)
         return StoreStateCodec(
             backend,
@@ -767,6 +780,7 @@ class MooncakeStoreStateConnector(
             key_prefix=key_prefix,
             group_prefix=group_prefix,
             device=device,
+            host_lanes=self._store_cfg.protocol == "tcp",
             on_unsettled_put=self._distrust_store,
             load_refusal=lambda: self._load_refusal(self._client),
         )
@@ -787,6 +801,23 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
     _state_dispatched_at: float | None = None
     # ATOM_STORE_STATE_DROP_SUPERSEDED's policy (`bind_block_manager`).
     _superseded: SupersededImages | None = None
+
+    def can_partially_deallocate_state(self, seq) -> bool:
+        """A finished request's state slot is not a source of anything queued.
+
+        The Store's state images are read from the checkpoint coordinator's
+        PAGE units, pinned from the hand-out to the worker until its report; the
+        request's own slot is read only by the checkpoint copies the next
+        batches carry, which `BlockManager.deallocate_state` waits for. So the
+        slot can go back while the request's KV blocks wait for their save: a
+        save queue as long as the Store is slow would otherwise hold every slot.
+        """
+        manager = self._block_manager
+        return (
+            bool(getattr(seq, "has_per_req_cache", False))
+            and manager is not None
+            and manager.paged_state_checkpoints is not None
+        )
 
     def _save_stall_s(self) -> float:
         # Under the Store's own abandon window, not LMCache's pin timeout.
