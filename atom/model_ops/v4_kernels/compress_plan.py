@@ -75,7 +75,15 @@ def _prepare_key_rope_positions(plan_buffers, ratio, compress_buffer, count, pub
     if buffer is None:
         return None
     if count:
-        buffer.np[:count] = (compress_buffer.np[:count, 2] // ratio) * ratio
+        dst = buffer.np[:count]
+        pos = compress_buffer.np[:count, 2]
+        if ratio == 1:
+            dst[:] = pos
+        elif ratio > 0 and (ratio & (ratio - 1)) == 0:
+            dst[:] = pos
+            dst &= ~(ratio - 1)
+        else:
+            dst[:] = (pos // ratio) * ratio
     return publish(buffer, count)
 
 
@@ -320,6 +328,7 @@ def make_compress_plans(
     plan_rows = template.copy()
     plan_rows[:, 2] = positions
 
+    token_ends = None
     for ratio, is_overlap in unique_ratios_overlap:
         K = ratio * (2 if is_overlap else 1)
         # What the write plan retains. `K_pool` alone is the READ width: a fwd
@@ -334,10 +343,17 @@ def make_compress_plans(
         if ratio == 1 and write_from is None:
             compress_plan = plan_rows
         else:
-            compress_mask = (positions + 1) % ratio == 0
-            if write_from is not None:
-                # a group the cache already holds whole is not compressed again
-                compress_mask &= positions >= write_from[batch_ids]
+            if ratio == 1:
+                compress_mask = positions >= write_from[batch_ids]
+            else:
+                if ratio > 0 and (ratio & (ratio - 1)) == 0:
+                    mask_bits = ratio - 1
+                    compress_mask = (positions & mask_bits) == mask_bits
+                else:
+                    compress_mask = (positions + 1) % ratio == 0
+                if write_from is not None:
+                    # a group the cache already holds whole is not compressed again
+                    compress_mask &= positions >= write_from[batch_ids]
             compress_plan = plan_rows[compress_mask]
 
         # write: tokens whose absolute position falls in the per-seq
@@ -355,7 +371,8 @@ def make_compress_plans(
         if running_bs is not None and max_q_len <= K_pool_size:
             write_plan = plan_rows
         else:
-            token_ends = context_lens_cpu[batch_ids]
+            if token_ends is None:
+                token_ends = context_lens_cpu[batch_ids]
             write_plan = plan_rows[positions + K_pool_size >= token_ends]
 
         n_compress = int(compress_plan.shape[0])
