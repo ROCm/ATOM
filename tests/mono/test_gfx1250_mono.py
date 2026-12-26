@@ -760,8 +760,9 @@ def test_step_derived_forms(abi):
 def _shipped(monkeypatch, tp):
     """``abi`` and ``buffers`` of this package over its own prebuilt directory, at TP ``tp``."""
     pkg = "atom.models.deepseek_v41.mono.gfx1250"
-    _stub_config(monkeypatch, tp)
+    # before the stub: the package stays imported, and its config keeps the row limit of the TP it was imported under
     package = importlib.import_module(pkg)
+    _stub_config(monkeypatch, tp)
     for name in ("abi", "buffers"):
         path = os.path.join(os.path.dirname(ABI_PY), name + ".py")
         spec = importlib.util.spec_from_file_location(f"{pkg}.{name}", path)
