@@ -15,7 +15,8 @@ the reason; an explicit per-device node list overrides the lookup.
 
 Public entry points: :func:`numa_bind_to_node` and :func:`cap_worker_threads`,
 called once at worker start. The binding's knobs live in :mod:`atom.utils.envs`
-(``ATOM_NUMA_BIND``, ``ATOM_NUMA_NODE``). The thread cap runs whether or not
+(``ATOM_NUMA_BIND``, ``ATOM_NUMA_NODE``, ``ATOM_NUMA_BIND_L3``: one L3 domain of
+the node a GPU). The thread cap runs whether or not
 the worker is bound; the launcher's ``OMP_NUM_THREADS`` / ``MKL_NUM_THREADS``
 override it.
 """
@@ -34,6 +35,7 @@ from atom.utils.pci_topology import PCI_SYSFS_ROOT, gpu_pci_bdf
 logger = logging.getLogger("atom")
 
 TASKS_DIR = Path("/proc/self/task")
+CPU_SYSFS_ROOT = Path("/sys/devices/system/cpu")
 
 # ATen intra-op threads of a worker that shares its host with other ranks
 # (`cap_worker_threads`).
@@ -72,10 +74,52 @@ def pci_numa_node(bdf: str) -> int | None:
     return node if node >= 0 else None
 
 
+def _place_on_node(bdf: str) -> int:
+    """``bdf``'s place, by PCI address, among the PCI functions of its vendor
+    and class that sysfs puts on its NUMA node: the node's GPUs, numbered the
+    same in every process on the host, whatever its visible-device mask."""
+
+    def key(device: Path) -> tuple[str, ...]:
+        return tuple(
+            (device / name).read_text().strip()
+            for name in ("vendor", "class", "numa_node")
+        )
+
+    mine = key(PCI_SYSFS_ROOT / bdf)
+    peers = []
+    for device in PCI_SYSFS_ROOT.iterdir():
+        try:
+            if key(device) == mine:
+                peers.append(device.name)
+        except OSError:  # a function without these attributes is no GPU
+            continue
+    return sorted(peers).index(bdf)
+
+
+def _l3_domain(cpus: set[int], index: int) -> set[int]:
+    """The ``index``-th L3 domain among ``cpus`` (domains ordered by their
+    lowest CPU, ``index`` wrapping), its CPUs in ``cpus``; all of ``cpus``
+    where sysfs names no L3 (``cache/index3``, the L3 on x86)."""
+    domains: dict[int, set[int]] = {}
+    for cpu in cpus:
+        path = CPU_SYSFS_ROOT / f"cpu{cpu}" / "cache" / "index3" / "shared_cpu_list"
+        try:
+            key = min(_parse_cpulist(path.read_text()))
+        except (OSError, ValueError):
+            return cpus
+        domains.setdefault(key, set()).add(cpu)
+    return domains[sorted(domains)[index % len(domains)]]
+
+
+def _explicit_nodes() -> list[str]:
+    """The ``ATOM_NUMA_NODE`` list, one node a local GPU index; empty unset."""
+    return [x for x in envs.ATOM_NUMA_NODE.split(",") if x.strip() != ""]
+
+
 def _resolve_node(gpu_id: int) -> int | None:
     """Explicit ``ATOM_NUMA_NODE`` wins; else the node of the GPU's PCI
     address (``pci_numa_node``). None where the platform reports no node."""
-    explicit = [x for x in envs.ATOM_NUMA_NODE.split(",") if x.strip() != ""]
+    explicit = _explicit_nodes()
     if explicit:
         idx = gpu_id if gpu_id < len(explicit) else len(explicit) - 1
         return int(explicit[idx])
@@ -148,6 +192,12 @@ def numa_bind_to_node(gpu_id: int, label: str = "") -> None:
             raise RuntimeError(
                 f"NUMA node {node} has no CPUs allowed by the current affinity"
             )
+        if envs.ATOM_NUMA_BIND_L3 and _explicit_nodes():
+            # a GPU's place is counted on the node sysfs gives it, which an
+            # explicit ATOM_NUMA_NODE overrides: keep the whole node
+            logger.info(f"NUMA bind{tag}: ATOM_NUMA_NODE is set, so no L3 domain")
+        elif envs.ATOM_NUMA_BIND_L3:
+            cpus = _l3_domain(cpus, _place_on_node(gpu_pci_bdf(gpu_id)))
         bound, failed = _bind_threads(cpus)
         why = ", ".join(f"thread {tid}: {e}" for tid, e in sorted(failed.items()))
         if not bound:

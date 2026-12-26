@@ -38,6 +38,16 @@ def box(tmp_path, monkeypatch):
     for bus, node in NODE_OF_BUS.items():
         (pci / bdf(bus)).mkdir(parents=True)
         (pci / bdf(bus) / "numa_node").write_text(f"{node}\n")
+        (pci / bdf(bus) / "vendor").write_text("0x1002\n")
+        (pci / bdf(bus) / "class").write_text("0x120000\n")
+    # a NIC on node 0, first in PCI order: no GPU, so it takes no L3 place
+    (pci / bdf(0x01)).mkdir()
+    for name, value in (
+        ("numa_node", "0"),
+        ("vendor", "0x15b3"),
+        ("class", "0x020700"),
+    ):
+        (pci / bdf(0x01) / name).write_text(f"{value}\n")
     tasks = tmp_path / "task"
     for tid in TIDS:
         (tasks / str(tid)).mkdir(parents=True)
@@ -57,6 +67,7 @@ def box(tmp_path, monkeypatch):
     )
     monkeypatch.setenv("ATOM_NUMA_BIND", "1")
     monkeypatch.delenv("ATOM_NUMA_NODE", raising=False)
+    monkeypatch.delenv("ATOM_NUMA_BIND_L3", raising=False)  # the L3 cases set it
     state["pci"] = pci
     return state
 
@@ -185,3 +196,80 @@ def test_every_thread_refused_leaves_the_worker_unbound(box, monkeypatch, caplog
     assert preferred == []
     assert "NUMA bind (rank 0) failed for gpu 0, left unbound" in caplog.text
     assert all(f"thread {tid}: [Errno 1]" in caplog.text for tid in TIDS)
+
+
+def l3_domains(monkeypatch, tmp_path, width):
+    """L3 domains of ``width`` CPUs (CPUs 0-3 on node 0, 4-7 on node 1)."""
+    cpu_root = tmp_path / "cpu"
+    for cpu in range(8):
+        cache = cpu_root / f"cpu{cpu}" / "cache" / "index3"
+        cache.mkdir(parents=True)
+        first = cpu - cpu % width
+        cache.joinpath("shared_cpu_list").write_text(f"{first}-{first + width - 1}\n")
+    monkeypatch.setattr(numa_utils, "CPU_SYSFS_ROOT", cpu_root)
+    monkeypatch.setenv("ATOM_NUMA_BIND_L3", "1")
+
+
+@pytest.fixture
+def l3(box, monkeypatch, tmp_path):
+    """One CPU an L3 domain: as many domains as GPUs on each node."""
+    l3_domains(monkeypatch, tmp_path, 1)
+    return box
+
+
+def bound_cpus(box, gpu) -> set[int]:
+    box["bound"].clear()
+    numa_utils.numa_bind_to_node(gpu)
+    (cpus,) = {c for _, c in box["bound"]}
+    return set(cpus)
+
+
+def test_l3_gives_each_gpu_of_a_node_its_own_domain(l3):
+    """A node's GPUs take its domains in PCI order: node 0 holds buses 0x05,
+    0x15, 0x85, 0x95 (HIP ordinals 1, 3, 5, 7), node 1 buses 0x65, 0x75,
+    0xE5, 0xF5 (ordinals 2, 0, 6, 4). Counted over the host instead of the
+    node, bus 0x85 would be the fifth GPU and take CPU 0."""
+    node0 = {1: {0}, 3: {1}, 5: {2}, 7: {3}}
+    node1 = {2: {4}, 0: {5}, 6: {6}, 4: {7}}
+    want = node0 | node1
+    assert {gpu: bound_cpus(l3, gpu) for gpu in want} == want
+
+
+def test_without_the_switch_each_gpu_binds_its_whole_node(l3, monkeypatch):
+    """The same L3 caches, ATOM_NUMA_BIND_L3 unset: the node bind alone."""
+    monkeypatch.delenv("ATOM_NUMA_BIND_L3")
+    for gpu, bus in enumerate(HIP_BUSES):
+        assert bound_cpus(l3, gpu) == NODE_CPUS[NODE_OF_BUS[bus]]
+
+
+def test_l3_wraps_when_a_node_has_fewer_domains_than_gpus(box, monkeypatch, tmp_path):
+    l3_domains(monkeypatch, tmp_path, 2)  # two domains a node for its four GPUs
+    want = {1: {0, 1}, 3: {2, 3}, 5: {0, 1}, 7: {2, 3}}
+    assert {gpu: bound_cpus(box, gpu) for gpu in want} == want
+
+
+@pytest.mark.parametrize("visible", [[3], [5, 7], [7, 5]])
+def test_l3_place_ignores_the_visible_device_mask(l3, visible):
+    """Servers that share a node, each under its own mask, still take the
+    domains of their GPUs' PCI places: bus 0x15 (HIP 3) the second, 0x85 and
+    0x95 (HIP 5, 7) the third and fourth, in either mask order."""
+    l3["visible"] = visible
+    by_hip = {3: {1}, 5: {2}, 7: {3}}
+    got = [bound_cpus(l3, ordinal) for ordinal in range(len(visible))]
+    assert got == [by_hip[hip] for hip in visible]
+
+
+def test_l3_with_explicit_nodes_keeps_the_whole_node(l3, monkeypatch, caplog):
+    """ATOM_NUMA_NODE overrides the node sysfs gives, by which a place is
+    counted: the worker keeps its whole (explicit) node."""
+    l3["visible"] = [1, 2]  # buses 0x05 (node 0) and 0x65 (node 1)
+    monkeypatch.setenv("ATOM_NUMA_NODE", "0")
+    assert bound_cpus(l3, 1) == NODE_CPUS[0]
+    assert "ATOM_NUMA_NODE is set, so no L3 domain" in caplog.text
+
+
+def test_l3_without_sysfs_caches_keeps_the_whole_node(box, monkeypatch, tmp_path):
+    monkeypatch.setattr(numa_utils, "CPU_SYSFS_ROOT", tmp_path / "none")
+    monkeypatch.setenv("ATOM_NUMA_BIND_L3", "1")
+    numa_utils.numa_bind_to_node(1)
+    assert bound_node(box) == 0
