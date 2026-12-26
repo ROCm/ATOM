@@ -2,7 +2,8 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -78,7 +79,7 @@ def test_aux_count_counts_only_the_boundaries_this_stage_owns():
 
 
 @pytest.mark.parametrize("reduced", [False, True])
-def test_materialized_aux_state_reduces_only_a_partial_mlp_output(reduced):
+def test_materialized_aux_state_reduces_only_a_partial_mlp_output(monkeypatch, reduced):
     with atom_under_stubs() as load:
         utils = load("atom.models.utils")
 
@@ -88,11 +89,15 @@ def test_materialized_aux_state_reduces_only_a_partial_mlp_output(reduced):
         calls.append(value)
         return value * 4
 
+    # The TP all-reduce `materialize_aux_hidden_state` imports when it reduces.
+    communication_op = ModuleType("aiter.dist.communication_op")
+    communication_op.tensor_model_parallel_all_reduce = all_reduce
+    monkeypatch.setitem(sys.modules, "aiter.dist.communication_op", communication_op)
     mlp_output = torch.tensor([[1.0, 2.0]])
     residual = torch.tensor([[10.0, 20.0]])
 
     hidden = utils.materialize_aux_hidden_state(
-        mlp_output, residual, all_reduce if reduced else None
+        mlp_output, residual, reduce_results=reduced
     )
 
     torch.testing.assert_close(hidden, residual + mlp_output * (4 if reduced else 1))

@@ -310,13 +310,16 @@ def validate_aux_hidden_state_count(
 def materialize_aux_hidden_state(
     mlp_output: torch.Tensor,
     residual: torch.Tensor,
-    all_reduce: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    reduce_results: bool = False,
 ) -> torch.Tensor:
     """A layer's completed post-FFN residual stream from its ``(mlp_output,
-    residual)``. ``all_reduce`` where the MLP left a TP-partial output for the
-    next layer's fused all-reduce + norm to reduce."""
-    if all_reduce is not None:
-        mlp_output = all_reduce(mlp_output)
+    residual)``. ``reduce_results`` where the MLP left a TP-partial output
+    (built with ``reduce_results=False``) for the next layer's fused
+    all-reduce + norm to reduce: the TP all-reduce completes it here."""
+    if reduce_results:
+        from aiter.dist.communication_op import tensor_model_parallel_all_reduce
+
+        mlp_output = tensor_model_parallel_all_reduce(mlp_output)
     return residual + mlp_output
 
 

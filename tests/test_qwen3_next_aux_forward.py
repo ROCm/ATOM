@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import dis
 import sys
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import torch
 from aiter_stub import atom_under_stubs
@@ -135,11 +135,12 @@ def test_qwen35_keeps_its_fused_allreduce_aux_override(monkeypatch):
     with atom_under_stubs() as load:
         qwen35 = load("atom.models.qwen3_5")
     reduced = []
-    monkeypatch.setattr(
-        qwen35,
-        "tensor_model_parallel_all_reduce",
-        lambda value: reduced.append(value) or value * 2,
+    # The TP all-reduce `materialize_aux_hidden_state` imports when it reduces.
+    communication_op = ModuleType("aiter.dist.communication_op")
+    communication_op.tensor_model_parallel_all_reduce = (
+        lambda value: reduced.append(value) or value * 2
     )
+    monkeypatch.setitem(sys.modules, "aiter.dist.communication_op", communication_op)
     layer = qwen35.Qwen3_5DecoderLayer.__new__(qwen35.Qwen3_5DecoderLayer)
     layer.fuse_allreduce_norm = True
     mlp_output = torch.tensor([[1.0, 2.0]])

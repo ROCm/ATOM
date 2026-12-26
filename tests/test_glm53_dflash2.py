@@ -7,7 +7,8 @@
 from __future__ import annotations
 
 import re
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
@@ -94,7 +95,10 @@ def test_deepseek_layer_owns_exact_post_layer_materialization(monkeypatch, fused
         calls.append(value)
         return value * 4
 
-    monkeypatch.setattr(deepseek, "tensor_model_parallel_all_reduce", all_reduce)
+    # The TP all-reduce `materialize_aux_hidden_state` imports when it reduces.
+    communication_op = ModuleType("aiter.dist.communication_op")
+    communication_op.tensor_model_parallel_all_reduce = all_reduce
+    monkeypatch.setitem(sys.modules, "aiter.dist.communication_op", communication_op)
     layer = deepseek.DeepseekV2DecoderLayer.__new__(deepseek.DeepseekV2DecoderLayer)
     nn.Module.__init__(layer)
     layer.hidden_size = 2

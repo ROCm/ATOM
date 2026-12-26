@@ -2713,10 +2713,9 @@ class DeepseekV2DecoderLayer(nn.Module):
                 f"{getattr(mlp_output, 'shape', None)} and "
                 f"{getattr(residual, 'shape', None)}"
             )
-        all_reduce = (
-            tensor_model_parallel_all_reduce if self.fuse_ar_input_norm else None
+        return materialize_aux_hidden_state(
+            mlp_output, residual, reduce_results=self.fuse_ar_input_norm
         )
-        return materialize_aux_hidden_state(mlp_output, residual, all_reduce)
 
 
 def use_replicated_vocab_embed(config: PretrainedConfig) -> bool:
