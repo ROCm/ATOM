@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798218201623,
+  "lastUpdate": 1798304132154,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
@@ -8258,6 +8258,46 @@ window.BENCHMARK_DATA = {
             "value": 0.8901,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51812380480 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612251505 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.1433 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "Wang, Yiting",
+            "username": "yitingw1",
+            "email": "yitiwang@amd.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "0f8a5933f95740efbaa718ea64da328307176d42",
+          "message": "fix(plugin): do not hand vLLM's KV connector name to ATOM's connector registry (#4804)\n\n## Motivation\n\nA vLLM server with ATOM's plugin and `AtomLMCacheOffloadConnector` stops at startup:\n\n```\nValueError: kv_transfer_config has unknown KV connector 'AtomLMCacheOffloadConnector'; available: ['lmcache_mp', 'lmcache_offload', 'mooncake', ...]\n```\n\nThe plugin handed ATOM's `Config` the connector name from vLLM's namespace, and `Config` looks names up in ATOM's own connector registry. That registry does not know most of vLLM's names, and knows two (`LMCacheMPConnector`, `LMCacheConnectorV1`) as backends of its own. The lookups that raised:\n\n| Lookup | When it stops the server | Since |\n|---|---|---|\n| The compile cache key asks whether the MiniMax-M3 TP1 prefill path is on, for every model | TP1 with torch.compile (the default), unless `ATOM_M3_TP1_PREFILL=0` | #4069 |\n| The offload load threshold follows the connector | any TP, when `OFFLOAD_MIN_LOAD_TOKENS` is not set, as in the GLM-5.2 and GLM-5.3 LMCache recipes | #3097 |\n| DeepSeek-V4's bounded replay asks whether it can run beside the connector | prefix caching and `ATOM_DSV4_STATE_REPLAY=1` (off by default) | #2571 |\n\n## Technical Details\n\n- **One decision, at the plugin's config boundary.** `_vllm_kv_transfer_config` replaces the connector's name with `host_framework` and carries the rest, `kv_role` above all, as before. DeepSeek-V4.1 is still handed no transport, since its validator admits only a few of ATOM's own.\n- **The plugin registers that name** (`atom/plugin/host_framework.py`, imported by that translation) as a backend that is neither a P/D transport nor an offload tier and declares no capability. The shared factory is not touched, and outside the plugin the name stays unknown. Every reader gets an ordinary answer: no TP1 prefill producer, the default load threshold, no replay. Readers that only ask whether a transport or a producer is configured answer as before. Building it is refused.\n- **No plugin checks in the readers.** The one in MiniMax-M3's page-region check goes. The OPUS FP4 indexer keeps its own, which refuses every plugin route, with a connector or without; it now gives that message instead of \"unknown KV connector\".\n- **`LMCacheMPConnector` and `LMCacheConnectorV1`** no longer read as ATOM's `lmcache_mp` and `lmcache_offload`. The answers this changes are not reached under the vLLM plugin.\n- The plugin's own connector reads vLLM's config through `OffloadConfigShim` and does not see the new name. Outside plugin mode nothing changes.\n\n## Test Plan\n\n- `tests/test_plugin_kv_transfer_translation.py`: the translation drops only the name; a `Config` built through the plugin's builder, and its compile cache key, for three vLLM connectors and each role; no connector and DeepSeek-V4.1 stay without a transport.\n- `tests/test_kv_connector_factory_topology.py`: what the registry answers for the name, and that it cannot be built.\n- `tests/test_minimax_m3_tp1_prefill.py`: outside plugin mode an unknown name still raises, from `Config` itself when the load threshold is not set and from the compile cache key otherwise.\n- `tests/test_dsv4_state_replay.py`, `tests/test_minimax_m3_moriio_config.py` and, on a GPU, `tests/gpu/test_fp4_indexer_kv_transfer_gate.py`: the reader's answer for the name.\n- `tests/plugin/test_plugin_config_translation.py`, where vLLM is installed: the name the plugin's `Config` carries.\n\n```bash\npython -m pytest tests/test_plugin_kv_transfer_translation.py tests/test_kv_connector_factory_topology.py \\\n  tests/test_minimax_m3_tp1_prefill.py tests/test_dsv4_state_replay.py \\\n  tests/test_minimax_m3_moriio_config.py\n```",
+          "timestamp": "2026-12-26T11:03:14Z",
+          "url": "https://github.com/ROCm/ATOM/commit/0f8a5933f95740efbaa718ea64da328307176d42"
+        },
+        "date": 1798304131079,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOMesh::DeepSeek-R1-0528 accuracy (GSM8K)",
+            "value": 0.9431,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51973113636 | Threshold: 0.94 | Baseline: 0.9553 | BaselineModel: deepseek-ai/DeepSeek-R1-0528 | BaselineNote: CI measured FP8 baseline (GSM8K 3-shot flexible-extract) | Docker: rocm/atom-dev:nightly_202612261457 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.9393 | fewshot: 3 | Model: /models/deepseek-ai/DeepSeek-R1-0528"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b accuracy (GSM8K)",
+            "value": 0.8961,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51973113636 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612261457 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.166 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          },
+          {
+            "name": "ATOMesh::gpt-oss-120b-1p1d accuracy (GSM8K)",
+            "value": 0.8954,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/51973113636 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612261457 | GPU: AMD Instinct MI350X VF | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.1759 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
           }
         ]
       }
