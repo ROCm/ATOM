@@ -82,11 +82,44 @@ def test_runtime_decides_eplb_layout_before_allocating_layers(
             enable_decoder_swa_bounded_replay=requested,
             max_model_len=8192,
             online_quant_config=None,
+            lora_config=None,
             compilation_config=SimpleNamespace(static_forward_context={}),
         )
         model = runtime.DeepseekV41RuntimeModel(config)
         assert captured == [expected]
         assert model.eplb_layer_end == expected
+
+
+def test_the_runtime_model_attaches_its_adapters_before_it_is_loaded(monkeypatch):
+    from aiter_stub import atom_without_aiter
+
+    with atom_without_aiter() as load:
+        runtime = load("atom.models.deepseek_v41.runtime")
+
+    def construct_model(model, hf_config, **kwargs):
+        torch.nn.Module.__init__(model)
+        model.layers = torch.nn.ModuleList()
+
+    monkeypatch.setattr(runtime.DeepseekV41MultimodalModel, "__init__", construct_model)
+    monkeypatch.setattr(runtime, "_Backbone", lambda **kwargs: torch.nn.Identity())
+    attached = []
+    monkeypatch.setattr(
+        runtime, "attach_adapters", lambda *asked: attached.append(asked)
+    )
+    config = SimpleNamespace(
+        hf_config=SimpleNamespace(
+            num_hidden_layers=40,
+            kv_source_layer_ids=[2, 8, 14, 20],
+            engram_layer_ids=[1, 14],
+        ),
+        enable_decoder_swa_bounded_replay=False,
+        max_model_len=8192,
+        online_quant_config=None,
+        lora_config=object(),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+    )
+    model = runtime.DeepseekV41RuntimeModel(config)
+    assert attached == [(model, config.lora_config)]
 
 
 def test_mono_eplb_refusal_is_cpu_tested(monkeypatch):
@@ -240,6 +273,7 @@ def runtime_config(**overrides):
         "enable_rapidserve": False,
         "plugin_config": None,
         "online_quant_config": None,
+        "lora_config": None,
         "eplb_enable": False,
         "moe_backend": "standard",
         "kv_cache_dtype": "bf16",

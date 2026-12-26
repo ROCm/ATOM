@@ -162,6 +162,8 @@ def config_refusal(atom_config, dims) -> str | None:
             # a request's verify is all 6 rows: the confidence schedule and ragged verify give it fewer
             (not atom_config.dspark.confidence_schedule, "DSpark confidence schedule"),
             (not atom_config.dspark.ragged, "DSpark ragged verify"),
+            # the launch computes the adapted projections without their adapters
+            (atom_config.lora_config is None, "LoRA adapters"),
         ]
     )
     why = first_refusal(checks)

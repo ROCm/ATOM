@@ -143,6 +143,7 @@ def test_runtime_guard_with_live_steps_and_aux_hooks(
         hf_config=SimpleNamespace(hc_mult=4, hidden_size=8),
         max_model_len=32,
         online_quant_config=None,
+        lora_config=None,
         compilation_config=CompilationConfig(
             level=level,
             cudagraph_mode=CUDAGraphMode.FULL,

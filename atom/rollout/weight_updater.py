@@ -292,6 +292,19 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
             shards = self._cached_packed_shards[atom_name] = tuple(found)
         return shards
 
+    def _apply_part(self, name: str, tensor, param_to_module: dict) -> str:
+        """A tensor that is one part of a parameter only the model's
+        ``partial_sync`` can name."""
+        partial = self._partial_sync()
+        part = None if partial is None else partial.part_of(name, param_to_module)
+        if part is None:
+            return "skipped"
+        whole, index, held = part
+        module, param_name, param = param_to_module[whole]
+        self._synced_by_module(module, param_name, tensor, index)
+        self._sync.credit_part(param, index, held)
+        return "updated"
+
     def _names_a_shard_of_itself(self, name: str, param_to_module: dict) -> bool:
         resolved = self._resolve_packed_name(name, param_to_module)
         return resolved is not None and resolved[0] == name
@@ -421,8 +434,12 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
     ) -> str:
         """A name that is not a parameter of the model as ATOM built it.
 
-        Either one expert of a fused MoE, or one shard of a packed module.
+        Either one expert of a fused MoE, one part the model's ``partial_sync``
+        names, or one shard of a packed module.
         """
+        result = self._apply_part(name, tensor, param_to_module)
+        if result != "skipped":
+            return result
         name = self._fused_shared_expert_name(name, param_to_module) or name
         result = self._apply_expert_weight(name, tensor, param_to_module)
         if result == "skipped":
@@ -1211,13 +1228,20 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         param_to_module = self._get_param_to_module_mapping()
         named_tensors = list(named_tensors)
         with _refused_if_it_raises(self.label):
-            for name, _ in named_tensors:
+            partial = self._partial_sync()
+            for name, tensor in named_tensors:
                 if name not in param_to_module and name.endswith("weight_scale_inv"):
                     raise ValueError(
                         f"{name} is the scale of a prequantised weight, which "
                         f"this model has no parameter for; send the weights "
                         f"unquantised, and ATOM requantises them"
                     )
+                if partial is not None:
+                    why = partial.refusal(
+                        name, tensor.shape, param_to_module, self._resolve_packed_name
+                    )
+                    if why is not None:
+                        raise ValueError(why)
                 sync.take(name)
 
         updated = 0
@@ -1421,8 +1445,12 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         """The parameters the checkpoint wrote at load, the ones a trainer's
         checkpoint holds: one ATOM builds or derives itself is no trainer's to
         send. Every parameter if no checkpoint was read, as under a dummy load
-        or weights imported from another engine."""
+        or weights imported from another engine. Of a model a sync writes in
+        part, that part."""
         model = self._sync_target_model()
+        partial = self._partial_sync()
+        if partial is not None:
+            return partial.parameters(model)
         loaded = self._checkpoint_param_names
         if loaded is None:
             return dict(model.named_parameters())

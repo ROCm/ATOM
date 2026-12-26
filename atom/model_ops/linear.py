@@ -938,6 +938,9 @@ class LinearBase(nn.Module):
         self.quant_config = quant_config
         super().__init__()
         self.reduce_results = reduce_results
+        # `hook(self, y, x, x_scale) -> y`: adds to this rank's output before the
+        # reduction, given the input as the GEMM was (`atom.model_ops.lora`).
+        self.output_hook = None
         self.input_size = input_size
         self.output_size = (
             output_size if isinstance(output_size, int) else sum(output_size)
@@ -1792,6 +1795,8 @@ class LinearBase(nn.Module):
             "Linear out= requested but this quant path does not support it "
             f"(quant_type={self.quant_type})."
         )
+        hook = self.output_hook
+        handed = None if hook is None else (x, x_scale)
         # The per-token quant and the a8w8 GEMMs take rows: flatten the leading
         # dims here and restore them on the way out.
         lead = None
@@ -1957,6 +1962,8 @@ class LinearBase(nn.Module):
         if self.is_output_padded:
             # Drop the padded output rows
             y = y[..., : self._output_size_before_padding]
+        if hook is not None:
+            y = hook(self, y, *handed)
         if self.tp_dim == 1 and self.tp_size > 1 and self.reduce_results:
             y = tensor_model_parallel_all_reduce(y)
         if lead is not None:

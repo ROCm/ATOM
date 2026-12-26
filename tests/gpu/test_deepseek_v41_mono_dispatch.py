@@ -102,6 +102,7 @@ def _atom_config(**overrides):
             method="dspark", num_speculative_tokens=5
         ),
         "dspark": SimpleNamespace(confidence_schedule=False, ragged=False),
+        "lora_config": None,
         "hf_config": SimpleNamespace(**_HF),
         "max_model_len": 1 << 20,
     }
@@ -182,6 +183,8 @@ def test_per_request_verify_lengths_are_served(native, schedule, ragged):
             {"hf_config": _hf_with("fp4ptpc", True)},
             "FP4PTPC checkpoint's per-channel FP8 linears",
         ),
+        # the kernels compute the adapted projections without their adapters
+        ({"lora_config": SimpleNamespace(rank=16, alpha=32)}, "LoRA adapters"),
     ],
 )
 def test_unsupported_deployment_is_refused(native, overrides, reason):

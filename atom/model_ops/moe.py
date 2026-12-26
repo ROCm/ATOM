@@ -4032,7 +4032,8 @@ class FusedMoE(torch.nn.Module):
             tp_size, dp_size, atom_config
         )
         # The routed experts' pass the forward runs; DWDP rebinds it to run on
-        # the staged expert table (`fused_moe/dwdp.py`).
+        # the staged expert table (`fused_moe/dwdp.py`), routed-expert LoRA to
+        # run its adapters (`routed_expert_lora.py`).
         self.expert_pass = self._run_experts
         # Attached by `initialize_sp_mega_moe` under -sp --moe-backend mega.
         self.sp_mega_moe = None

@@ -62,6 +62,7 @@ from atom.model_ops.linear import (
     ReplicatedLinear,
     RowParallelLinear,
 )
+from atom.model_ops.lora import add_grouped_lora, has_adapter
 from atom.model_ops.utils import atom_parameter
 from atom.model_ops.v4_kernels import sparse_attn_v4_paged_2src
 from atom.utils import envs, forward_context
@@ -439,6 +440,11 @@ class Attention(nn.Module):
         not ship those symbols leaves them unset. Either case stays on the
         unfused path. The loader calls this hook; the parent block does not.
         """
+        if has_adapter(self.wo_a):
+            # its adapter adds to the BF16 output the epilogue would quantize
+            self._fuse_woa_quant = False
+            _log_woa_quant_path(False, "wo_a carries a LoRA adapter")
+            return
         if batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant_supported is None:
             self._fuse_woa_quant = False
             _log_woa_quant_path(False, "aiter has no fused epilogue")
@@ -488,6 +494,7 @@ class Attention(nn.Module):
                 rows, self.groups, self.o_rank, dtype=output.dtype, device=output.device
             )
             torch.bmm(x.transpose(0, 1), w.transpose(1, 2), out=y.transpose(0, 1))
+            add_grouped_lora(self.wo_a, y, x)
             return self.wo_b(y.view(*output.shape[:-2], -1))
         x_fp8, x_scale = inverse_rope_group_quant(
             output.reshape(rows, self.heads, self.head_dim),
@@ -521,6 +528,10 @@ class Attention(nn.Module):
             wo_a_ws,
             dtype=dtype,
         )
+        if has_adapter(self.wo_a):
+            add_grouped_lora(
+                self.wo_a, y.view(-1, self.groups, self.o_rank), x_fp8, x_scale
+            )
         return self.wo_b(y.view(*leading_shape, -1))
 
     def _use_fused_attention(self, activation, cache, rope):

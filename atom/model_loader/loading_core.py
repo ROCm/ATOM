@@ -537,9 +537,13 @@ def _report_coverage(
     # output buffers, weight_scale params merged from multiple checkpoint scales).
     # Heuristic: anything ending in `_shuffled`, `_packed`, etc. Conservative
     # default = report everything else.
+    # A parameter marked `zero_until_synced` is a weight sync's to write.
     suppressed_suffixes = ("_shuffled", "_packed", "_meta_for_quant")
     truly_unloaded = [
-        n for n in unloaded if not any(n.endswith(s) for s in suppressed_suffixes)
+        n
+        for n in unloaded
+        if not any(n.endswith(s) for s in suppressed_suffixes)
+        and not getattr(params_dict[n], "zero_until_synced", False)
     ]
     # Only report from rank 0 (other ranks have the same view).
     if truly_unloaded and is_rank0():
