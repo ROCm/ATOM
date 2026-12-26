@@ -146,6 +146,14 @@ def runtime(monkeypatch):
             )
             return max_tokens
 
+        def _route(self, run_tokens, max_tokens):
+            # MegaMoEBundlePlan.route_for: small-input up to 512 rows.
+            assert run_tokens <= max_tokens <= self.capacity
+            state.events.append(("route", self.rank, max_tokens))
+            if max_tokens <= 512 or not self.large_m_available:
+                return "small_m", 512
+            return "large_m", self.capacity
+
     def tbo_exclusive(fn, *args):
         state.events.append(("exclusive", state.manager.rank, state.ubatch))
         return fn(*args)
@@ -621,6 +629,28 @@ def test_decode_m_tile_reads_the_instance_a_forward_built(runtime):
         (LARGE_CAPACITY, 64, 64),
         (LARGE_CAPACITY, 200, 200),
     ]
+
+
+def test_slot_ordered_route_is_the_instances_large_input_route(runtime):
+    # EPLB slot_order asks whether a call of these rows a rank takes the
+    # large-input kernel; rows past the capacity ask at the capacity. Before
+    # any forward it answers None and builds nothing.
+    backend = _backend(_layer())
+
+    assert backend.slot_ordered_route(700) is None
+    assert runtime.events == []
+
+    runtime.forward(backend, _context(64))
+    assert backend.slot_ordered_route(384) is False
+    assert backend.slot_ordered_route(700) is True
+    assert backend.slot_ordered_route(10**6) is True
+    assert backend.slot_ordered_route(0) is None
+    assert _events(runtime, "route") == [384, 700, LARGE_CAPACITY]
+    # EPLB asks the layer's quant method, which hands it to its backend; a
+    # backend without the query answers None.
+    ask = moe.FusedMoEMethodBase.slot_ordered_route
+    assert ask(SimpleNamespace(fused_experts=backend), 700) is True
+    assert ask(SimpleNamespace(fused_experts=object()), 700) is None
 
 
 def test_decode_m_tile_reads_the_route_the_forward_fixed(runtime, monkeypatch):

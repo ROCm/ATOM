@@ -694,6 +694,13 @@ class FusedMoEMethodBase(QuantizeMethodBase):
             else experts.decode_m_tile(rows_per_rank, dp_size=dp_size)
         )
 
+    def slot_ordered_route(self, rows_per_rank: int) -> bool | None:
+        """Whether a call of ``rows_per_rank`` rows a rank runs a kernel that
+        takes this rank's experts in slot order (EPLB ``slot_order``), as the
+        ``fused_experts`` backend answers it; None: no such model."""
+        query = getattr(self.fused_experts, "slot_ordered_route", None)
+        return None if query is None else query(rows_per_rank)
+
     @abstractmethod
     def create_weights(
         self,

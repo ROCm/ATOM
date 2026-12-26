@@ -837,3 +837,19 @@ class MegaFusedExperts:
             return None
         mega = _MEGA_CACHE.get(_mega_cache_key(mtpr=route.mtpr, **route.key_args))
         return None if mega is None else mega.m_tile(rows_per_rank, rows_per_rank)
+
+    def slot_ordered_route(self, rows_per_rank: int) -> bool | None:
+        """Whether a call of ``rows_per_rank`` rows a rank (capped at the
+        capacity) takes ``MegaMoEV2``'s large-input route, whose dispatch
+        sends a destination's rows by their lowest local expert and whose
+        GEMM1 claims m-tiles in expert order: the kernel EPLB's
+        ``slot_order`` orders the slots for. Like `decode_m_tile`, None for
+        a non-positive row count or before the instance is built."""
+        route = self._route
+        if route is None or rows_per_rank <= 0:
+            return None
+        mega = _MEGA_CACHE.get(_mega_cache_key(mtpr=route.mtpr, **route.key_args))
+        if mega is None:
+            return None
+        rows = min(int(rows_per_rank), int(route.mtpr))
+        return mega._route(rows, rows)[0] == "large_m"
