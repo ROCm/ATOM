@@ -355,6 +355,7 @@ def test_the_rejection_sampler_owns_the_verify_scratch_and_warmup(
 
     sampler = rs_mod.RejectionSampler()
     monkeypatch.setattr(sparse_q_store, "NUM_Q_CANDIDATES", 8)
+    store = proposer(monkeypatch).lossless.q_store
     calls = []
     monkeypatch.setattr(rs_mod, "warmup_ratio_verify", lambda *a: calls.append(a))
     sampler.arm_ratio(
@@ -365,6 +366,7 @@ def test_the_rejection_sampler_owns_the_verify_scratch_and_warmup(
         "cpu",
         spec=rs_mod.RatioVerifySpec(block, True),
         vocab_shard_counts=vocab_shard_counts,
+        num_q_candidates=int(store.ids.shape[1]),
     )
     renorm = sampler._ratio_scratch.work.renorm
     assert renorm.row_max.shape[0] == MAX_BS * (MTP_K + 1)
