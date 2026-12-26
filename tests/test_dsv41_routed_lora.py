@@ -65,7 +65,8 @@ def _routed(model, **rank):
 
 def _sent(layers=1, experts=range(EXPERTS), seed=50):
     """What a trainer sends of the routed experts: each layer's shared factors
-    and every listed expert's own, under the names `factors()` gives them."""
+    and every listed expert's own, under the names
+    `attach_routed_expert_lora` documents."""
     sent = {}
     for layer in range(layers):
         p = f"layers.{layer}.ffn.experts"

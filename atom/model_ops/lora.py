@@ -117,12 +117,7 @@ class Placement:
     ranks: int = 1
 
     def piece(self, tensor: torch.Tensor) -> torch.Tensor:
-        """This rank's piece of ``tensor``, a whole sent tensor."""
-        if tuple(tensor.shape) != tuple(self.sent):
-            raise ValueError(
-                f"expected a {tuple(self.sent)} adapter tensor, got "
-                f"{tuple(tensor.shape)}"
-            )
+        """This rank's piece of ``tensor``, a whole tensor of shape ``sent``."""
         if self.split is None:
             return tensor
         size = self.sent[self.split] // self.ranks
@@ -183,11 +178,7 @@ class LoRAFactor(nn.Module):
     def sync_weight(self, param_name: str, tensor: torch.Tensor, shard_id=None) -> bool:
         """Write this rank's part of a sent factor in place (`WeightUpdaterMixin`
         waits for the factor's readers before a module writes)."""
-        why = (
-            f"takes 'weight', not {param_name!r}"
-            if param_name != "weight"
-            else self.refusal(shard_id, tensor.shape)
-        )
+        why = self.refusal(shard_id, tensor.shape)
         if why is not None:
             raise ValueError(f"an adapter factor: {why}")
         placement = self.placements[shard_id]
@@ -243,13 +234,9 @@ class ExpertLoRAFactor(LoRAFactor):
         return None
 
     def sync_weight(self, param_name: str, tensor: torch.Tensor, shard_id=None) -> bool:
-        why = (
-            f"takes 'weight', not {param_name!r}"
-            if param_name != "weight"
-            else self.refusal(shard_id, tensor.shape)
-        )
+        why = self.refusal(shard_id, tensor.shape)
         if why is not None:
-            raise ValueError(f"an expert's adapter factor {why}")
+            raise ValueError(f"an expert's adapter factor: {why}")
         slot = self.local.get(shard_id)
         if slot is not None:
             self.weight.data[slot].copy_(self._place(tensor))

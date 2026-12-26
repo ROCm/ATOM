@@ -2120,9 +2120,9 @@ class DCPConfig:
 
 
 class ModelOption:
-    """A `Config` value only some models take. The engine names none of them:
-    it asks each what a compiled graph traces of it, and why the model it built
-    does not carry it."""
+    """A `Config` value only some models take. Past `Config`, which has a field
+    for each, the engine names none of them: it asks each what a compiled graph
+    traces of it, and why the model it built does not carry it."""
 
     def compile_factor(self):
         """What of this option the compile hash takes."""
