@@ -7,7 +7,7 @@ and each failure's core error log) (455-CI-guide.md §5)."""
 import re
 from dataclasses import dataclass, field
 
-from ci455_data import LABEL
+from ci455_data import LABEL, shots_text
 
 # Lowlight thresholds (455-CI-guide.md §5.1).
 PERF_UP = 0.03  # throughput up by this much against the last success: progress
@@ -564,10 +564,29 @@ def _details(date, env, results, charts_dir, runs_dir, followups=None):
                     )
         aref = max((r.acc.prev_date for r in mine if r.acc.prev_date), default=None)
         avs = f"vs {aref}" if aref else "vs —"
+        shots = {r.name: r.acc.shots for r in mine if shots_text([r.acc.shots])}
+        same = shots_text(shots.values()) if len(set(shots.values())) == 1 else None
         out += [
             "",
-            f"### Accuracy (GSM8K, 3-shot) · {label}",
+            (
+                f"### Accuracy (GSM8K, {same}) · {label}"
+                if same
+                else f"### Accuracy (GSM8K) · {label}"
+            ),
             "",
+            *(
+                []
+                if same or not shots
+                else [
+                    "Few-shot (accuracy.csv `num_fewshot`): "
+                    + "; ".join(
+                        f"{n} for " + ", ".join(m for m in shots if shots[m] == n)
+                        for n in sorted(set(shots.values()), key=int)
+                    )
+                    + ".",
+                    "",
+                ]
+            ),
             f"| Model | flexible-extract | strict-match | {aref or '—'} | {avs} |",
             "|---|---|---|---|---|",
         ]
