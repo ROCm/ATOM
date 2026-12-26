@@ -86,6 +86,25 @@ def _mtp_experts_mxfp4(online_quant: bool) -> bool:
     return True
 
 
+def _check_mxfp4_expert_shard(experts) -> None:
+    """Refuse MXFP4 drafter experts whose tensor-parallel shard splits a block.
+
+    MXFP4 scales 32-column blocks of the down projection's input dim. A shard
+    that is not a multiple of 32 columns (640 / 8 = 80 at TP8) cuts a block
+    between ranks, and the gathered online quantization hands each rank an even
+    slice of the scale columns, which does not line up with its weight columns.
+    Expert parallelism and TP1 keep whole experts on a rank."""
+    if experts is None or experts.use_ep or experts.tp_size == 1:
+        return
+    shard = experts.intermediate_size_per_partition
+    if shard % 32:
+        raise ValueError(
+            "ATOM_QWEN38_MTP_EXPERTS_MXFP4=1 needs the drafter's expert shard "
+            f"to be a multiple of 32 columns; it is {shard} at TP{experts.tp_size}. "
+            "Unset ATOM_QWEN38_MTP_EXPERTS_MXFP4, or use expert parallelism."
+        )
+
+
 @functools.cache
 def _mxfp4_online_spec() -> LayerQuantConfig:
     from atom.quant_spec import get_quant_parser
@@ -226,6 +245,9 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
                 )
             ]
         )
+        if self.experts_mxfp4:
+            mlp = getattr(self.layers[0], "mlp", None)
+            _check_mxfp4_expert_shard(getattr(mlp, "experts", None))
         self.hyper_connection_mixer = Qwen4ExpHyperConnection(
             config.hidden_size,
             config.hc_count,

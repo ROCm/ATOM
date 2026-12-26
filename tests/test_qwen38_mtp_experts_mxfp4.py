@@ -170,6 +170,35 @@ def test_the_predictor_hands_its_draft_layer_the_applied_policy(
 
 
 @pytest.mark.parametrize(
+    "use_ep, tp, shard, refused",
+    [
+        (False, 8, 80, True),
+        (False, 16, 40, True),
+        (False, 4, 160, False),
+        (False, 2, 320, False),
+        (False, 1, 640, False),
+        (True, 1, 640, False),
+    ],
+)
+def test_mxfp4_experts_refuse_a_shard_that_splits_a_block(
+    impl, use_ep, tp, shard, refused
+):
+    """640 expert columns: TP8 / TP16 shards (80 / 40) cut a 32-column MXFP4
+    block between ranks and are refused; TP2 / TP4 and expert parallelism are
+    whole blocks."""
+    mtp, _ = impl
+    experts = SimpleNamespace(
+        use_ep=use_ep, tp_size=tp, intermediate_size_per_partition=shard
+    )
+    if refused:
+        with pytest.raises(ValueError, match="multiple of 32"):
+            mtp._check_mxfp4_expert_shard(experts)
+    else:
+        mtp._check_mxfp4_expert_shard(experts)
+    mtp._check_mxfp4_expert_shard(None)
+
+
+@pytest.mark.parametrize(
     "name, online",
     [
         (_EXPERTS, False),
