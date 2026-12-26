@@ -196,7 +196,7 @@ async fn tokenize(
         Err(error) => return (Err(error.to_string()), None, Some(Err(error.to_string()))),
     };
     let prepared = parsed.chat().map(|chat| {
-        let body = sent_chat_body(&sent, Some(MODEL), app)
+        let body = sent_chat_body(&sent, Some(MODEL), app, &Default::default())
             .map_err(|response| response.status().to_string())?;
         prepare_chat_with(
             Arc::new(chat.clone()),

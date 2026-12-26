@@ -133,12 +133,8 @@ impl AtomEngine for FakeAtom {
     }
 }
 
-/// A vLLM instance that answers HealthCheck and GetModelInfo. With `completes`, a Generate
-/// answers its Complete at once; else its call never opens.
-#[derive(Default)]
-struct FakeVllm {
-    completes: bool,
-}
+/// A vLLM instance that answers HealthCheck and GetModelInfo; a Generate call never opens.
+struct FakeVllm;
 
 #[tonic::async_trait]
 impl vllm::vllm_engine_server::VllmEngine for FakeVllm {
@@ -148,15 +144,7 @@ impl vllm::vllm_engine_server::VllmEngine for FakeVllm {
         &self,
         _: Request<vllm::GenerateRequest>,
     ) -> Result<Response<Self::GenerateStream>, Status> {
-        let complete = vllm::generate_response::Response::Complete(Default::default());
-        let complete = vllm::GenerateResponse {
-            response: Some(complete),
-        };
-        if !self.completes {
-            futures::future::pending::<()>().await;
-        }
-        let stream: VllmStream = Box::pin(futures::stream::iter([Ok(complete)]));
-        Ok(Response::new(stream))
+        futures::future::pending().await
     }
 
     async fn embed(
@@ -488,7 +476,7 @@ async fn a_worker_with_another_template_is_refused_until_the_model_s_last_worker
 
 /// A vLLM worker of `model`, which advertises no rendering, as its registration asks.
 async fn vllm_worker(model: &str) -> Value {
-    let service = vllm::vllm_engine_server::VllmEngineServer::new(FakeVllm::default());
+    let service = vllm::vllm_engine_server::VllmEngineServer::new(FakeVllm);
     let url = serve(Server::builder().add_service(service)).await;
     json!({ "url": url, "model_id": model })
 }
@@ -646,7 +634,7 @@ async fn the_routers_own_tokenizer_keeps_its_source_for_a_models_first_worker() 
 
 #[tokio::test]
 async fn a_vllm_worker_is_still_detected_as_vllm() {
-    let service = vllm::vllm_engine_server::VllmEngineServer::new(FakeVllm::default());
+    let service = vllm::vllm_engine_server::VllmEngineServer::new(FakeVllm);
     let url = serve(Server::builder().add_service(service)).await;
     let ctx = context();
     register(&ctx, json!({ "url": url })).await.unwrap();
@@ -661,7 +649,7 @@ async fn a_vllm_worker_is_still_detected_as_vllm() {
 /// leaves, as on main, so its next worker's chats need no reload.
 #[tokio::test]
 async fn a_model_without_a_rendering_keeps_its_tokenizer_when_its_last_worker_leaves() {
-    let service = vllm::vllm_engine_server::VllmEngineServer::new(FakeVllm::default());
+    let service = vllm::vllm_engine_server::VllmEngineServer::new(FakeVllm);
     let url = serve(Server::builder().add_service(service)).await;
     let ctx = context();
     register(&ctx, json!({ "url": url })).await.unwrap();
@@ -681,65 +669,22 @@ async fn a_model_without_a_rendering_keeps_its_tokenizer_when_its_last_worker_le
     );
 }
 
-/// A vLLM pair's dual dispatch ends P's load and prefill charge at P's Complete, while D's
-/// call has not even opened.
+/// Once a gRPC P/D router without `--backend vllm` is built, registration refuses a vLLM
+/// prefill (`/workers`), which that router could only pair by SGLang's bootstrap, rather
+/// than leaving each of its requests to fail.
 #[tokio::test]
-async fn a_vllm_pair_s_prefill_load_ends_at_p_s_complete() {
-    use crate::core::{worker::ConnectionMode, BasicWorkerBuilder, Worker, WorkerType};
-
-    let worker = |url: String, worker_type| -> Arc<dyn Worker> {
-        let builder = BasicWorkerBuilder::new(url)
-            .worker_type(worker_type)
-            .connection_mode(ConnectionMode::Grpc { port: None })
-            .runtime_type(RuntimeType::Vllm);
-        Arc::new(builder.build())
-    };
-    let server = |completes| {
-        let service = vllm::vllm_engine_server::VllmEngineServer::new(FakeVllm { completes });
-        serve(Server::builder().add_service(service))
-    };
-    let prefill = worker(
-        server(true).await,
-        WorkerType::Prefill {
-            bootstrap_port: None,
-        },
-    );
-    let decode = worker(server(false).await, WorkerType::Decode);
-    let plan = PlacementPlan::Pair {
-        prefill: prefill.clone(),
-        decode: decode.clone(),
-        prefill_policy: "rr",
-        decode_policy: "rr",
-        prefill_tokens: 7,
-        decode_tokens: None,
-    };
-    let body: GenerateBody = serde_json::from_value(json!({ "input_ids": [7, 8, 9] })).unwrap();
-    let mut payload = build_generate_payload("r".into(), &body, None, vec![7, 8, 9]);
-    let tokenizer = MockTokenizer::new();
-    let dispatch = DispatchContext {
-        tokenizer: &tokenizer,
-        headers: None,
-        model_id: None,
-        policies: None,
-    };
-    let loads = PlanLoads::reserve(&plan, None);
-    assert_eq!((prefill.load(), prefill.prefill_tokens()), (1, 7));
-    let engine = GrpcEngine::new();
-    let dispatching = engine.dispatch(&plan, loads, &mut payload, dispatch);
-    tokio::pin!(dispatching);
-    let released = async {
-        while prefill.load() > 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
-    tokio::select! {
-        _ = &mut dispatching => panic!("D's call never opens"),
-        released = tokio::time::timeout(Duration::from_secs(5), released) => {
-            released.expect("P's load ends at its Complete");
-        }
-    }
-    assert_eq!((prefill.load(), prefill.prefill_tokens()), (0, 0));
-    assert_eq!(decode.load(), 1);
+async fn a_late_vllm_prefill_is_refused_by_a_router_without_vllm_pairing() {
+    let ctx = context();
+    crate::routers::grpc::pd_router::GrpcPDRouter::new(&ctx)
+        .await
+        .map_err(|e| e.to_string())
+        .unwrap();
+    let service = vllm::vllm_engine_server::VllmEngineServer::new(FakeVllm);
+    let url = serve(Server::builder().add_service(service)).await;
+    let prefill = json!({ "url": url, "worker_type": "prefill", "bootstrap_port": 8998 });
+    let error = register(&ctx, prefill).await.unwrap_err();
+    assert!(error.contains("only with --backend vllm"), "{error}");
+    assert!(ctx.worker_registry.get_by_url(&url).is_none());
 }
 
 #[tokio::test]
@@ -913,7 +858,7 @@ async fn an_atom_grpc_worker_whose_kv_event_sources_do_not_read_still_registers(
 #[tokio::test]
 async fn a_vllm_grpc_worker_registers_and_is_not_followed() {
     // vLLM's gRPC service reports no KV event sources to the router.
-    let service = vllm::vllm_engine_server::VllmEngineServer::new(FakeVllm::default());
+    let service = vllm::vllm_engine_server::VllmEngineServer::new(FakeVllm);
     let url = serve(Server::builder().add_service(service)).await;
     let ctx = kv_events_context();
     register(&ctx, json!({ "url": url })).await.unwrap();

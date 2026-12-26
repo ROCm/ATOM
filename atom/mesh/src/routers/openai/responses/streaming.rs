@@ -698,7 +698,17 @@ async fn process_and_transform_sse_stream(
 
     let mut stream = body.into_data_stream();
 
-    while let Some(chunk_result) = stream.next().await {
+    loop {
+        // A client that left drops `rx`: return now, as a failed send does, not
+        // at the upstream's next chunk, so a paused upstream is released at once.
+        let chunk_result = tokio::select! {
+            biased;
+            () = tx.closed() => return Err("Client disconnected".to_string()),
+            next = stream.next() => match next {
+                Some(chunk_result) => chunk_result,
+                None => break,
+            },
+        };
         let chunk = chunk_result.map_err(|e| format!("Stream read error: {}", e))?;
 
         let event_str = String::from_utf8_lossy(&chunk);
@@ -914,5 +924,57 @@ impl StreamingResponseAccumulator {
             .output(output)
             .maybe_usage(usage)
             .build()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use axum::body::Body;
+    use bytes::Bytes;
+    use futures_util::StreamExt;
+    use serde_json::json;
+    use tokio_stream::wrappers::UnboundedReceiverStream;
+
+    use super::process_and_transform_sse_stream;
+    use crate::{protocols::responses::ResponsesRequest, routers::test_mocks};
+
+    /// The client leaving drops the upstream at once, though the upstream is
+    /// paused between chunks: a decode is not held until its next token.
+    #[tokio::test]
+    async fn client_leaving_drops_a_paused_upstream() {
+        let (up, up_rx) = tokio::sync::mpsc::unbounded_channel::<Result<Bytes, std::io::Error>>();
+        let body = Body::from_stream(UnboundedReceiverStream::new(up_rx));
+        let request: ResponsesRequest =
+            serde_json::from_value(json!({"model": "m", "input": "hi", "stream": true})).unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(process_and_transform_sse_stream(
+            body,
+            request,
+            test_mocks::storage::response_storage(),
+            test_mocks::storage::conversation_storage(),
+            test_mocks::storage::conversation_item_storage(),
+            tx,
+        ));
+        let chunk = json!({"id": "c", "object": "chat.completion.chunk", "created": 0, "model": "m",
+            "choices": [{"index": 0, "delta": {"content": "Hi"}, "finish_reason": null}]});
+        up.send(Ok(Bytes::from(format!("data: {chunk}\n\n"))))
+            .unwrap();
+        let mut events = UnboundedReceiverStream::new(rx);
+        for _ in 0..3 {
+            let event = tokio::time::timeout(Duration::from_secs(5), events.next()).await;
+            event
+                .expect("an event")
+                .expect("the stream is open")
+                .unwrap();
+        }
+        // The upstream pauses; the client leaves.
+        drop(events);
+        tokio::time::timeout(Duration::from_secs(5), up.closed())
+            .await
+            .expect("the paused upstream was not dropped");
+        let ended = tokio::time::timeout(Duration::from_secs(5), task).await;
+        assert!(ended.expect("the converter returned").unwrap().is_err());
     }
 }

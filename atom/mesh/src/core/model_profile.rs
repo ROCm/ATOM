@@ -47,7 +47,9 @@ pub(crate) const PROFILE_LABELS: [&str; 5] = [
     IMPLICIT_REASONING_OPENER_LABEL,
 ];
 
-/// What an ATOM gRPC worker takes: a chat's structured output, none of the rest.
+/// What an ATOM gRPC worker takes: a chat's structured output, none of the rest;
+/// `sampling_seed` stays `true` as on main (the seed is not forwarded, and not
+/// refused) until the follow-up decides.
 const ATOM_GRPC: Capabilities = Capabilities {
     media: false,
     message_tools: false,
@@ -55,6 +57,7 @@ const ATOM_GRPC: Capabilities = Capabilities {
     legacy_functions: false,
     responses_api: false,
     completion_logprobs: false,
+    sampling_seed: true,
     structured_output: true,
 };
 

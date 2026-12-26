@@ -31,6 +31,9 @@ pub(crate) struct Capabilities {
     pub responses_api: bool,
     /// A completion's logprobs; else it is answered without them.
     pub completion_logprobs: bool,
+    /// A sampling seed (a chat's `seed` or `sampling_seed`, a generate's `sampling_seed`); a
+    /// request with one is refused otherwise.
+    pub sampling_seed: bool,
     /// A chat's structured output (`StructuredOutput`), whose constraint the worker derives:
     /// the chat's `tools`, `tool_choice` and `thinking` are read as sent and its prompt
     /// renders with the kwargs the worker merges.
@@ -46,6 +49,7 @@ impl Default for Capabilities {
             legacy_functions: true,
             responses_api: true,
             completion_logprobs: true,
+            sampling_seed: true,
             structured_output: false,
         }
     }
@@ -62,6 +66,7 @@ impl Capabilities {
     /// what the workers refuse.
     pub(crate) fn reads_chat_as_sent(&self) -> bool {
         self.structured_output
+            || !self.sampling_seed
             || !self.message_tools
             || !self.legacy_functions
             || !self.namespaced_tools
@@ -94,6 +99,10 @@ impl Capabilities {
                  and `function_call`",
             ));
         }
+        // The deprecated `seed` as sent; the typed request reads it only under a lint.
+        if !self.sampling_seed && (body.sampling_seed.is_some() || sent_field("seed")) {
+            return Some(seed_refused());
+        }
         if !self.namespaced_tools && declares_namespaced_tools(sent) {
             return Some(error::bad_request(
                 "unsupported_namespaced_tools",
@@ -106,7 +115,11 @@ impl Capabilities {
 
     /// Why the workers cannot serve the `/generate` request `body`.
     pub(crate) fn refuse_generate(&self, body: &GenerateRequest) -> Option<Response> {
-        (!self.media && ParsedInference::generate_carries_media(body)).then(media_refused)
+        if !self.media && ParsedInference::generate_carries_media(body) {
+            return Some(media_refused());
+        }
+        let seed = body.sampling_params.as_ref().and_then(|p| p.sampling_seed);
+        (!self.sampling_seed && seed.is_some()).then(seed_refused)
     }
 
     /// Why the workers cannot serve a Responses request.
@@ -150,6 +163,69 @@ fn declares_message_tools(body: &ChatCompletionRequest, sent: Option<&Map<String
 fn media_refused() -> Response {
     error::bad_request(
         "unsupported_media",
-        "ATOM gRPC workers serve no image, video, audio or embedding input",
+        "the gRPC workers of this route take token ids alone: no image, video, audio or \
+         embedding input",
     )
+}
+
+/// The workers are sent no sampling seed, so the request would sample without it.
+fn seed_refused() -> Response {
+    error::bad_request(
+        "unsupported_seed",
+        "the gRPC workers of this route are sent no sampling seed (`seed`, `sampling_seed`)",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use http::StatusCode;
+    use serde_json::{json, Value};
+
+    use super::Capabilities;
+    use crate::protocols::{chat::ChatCompletionRequest, generate::GenerateRequest};
+
+    /// A route that sends no sampling seed refuses a chat's `seed` (read as sent, for
+    /// which it keeps the chat as sent) and `sampling_seed`, and a generate's
+    /// `sampling_seed`; by default none is refused.
+    #[test]
+    fn a_route_without_the_seed_refuses_one() {
+        let route = Capabilities {
+            sampling_seed: false,
+            ..Capabilities::default()
+        };
+        assert!(route.reads_chat_as_sent());
+        assert!(!Capabilities::default().reads_chat_as_sent());
+        let chat = |extra: Value| {
+            let mut body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}]});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            body
+        };
+        for (extra, seeded) in [
+            (json!({"seed": 7}), true),
+            (json!({"sampling_seed": 7}), true),
+            (json!({}), false),
+        ] {
+            let sent = chat(extra);
+            let typed: ChatCompletionRequest = serde_json::from_value(sent.clone()).unwrap();
+            let sent = sent.as_object();
+            let refused = route.refuse_chat(&typed, sent);
+            assert_eq!(
+                refused.map(|r| r.status()),
+                seeded.then_some(StatusCode::BAD_REQUEST)
+            );
+            assert!(Capabilities::default().refuse_chat(&typed, sent).is_none());
+        }
+        for (params, seeded) in [(json!({"sampling_seed": 7}), true), (json!({}), false)] {
+            let generate = json!({"text": "hi", "sampling_params": params});
+            let generate: GenerateRequest = serde_json::from_value(generate).unwrap();
+            let refused = route.refuse_generate(&generate);
+            assert_eq!(
+                refused.map(|r| r.status()),
+                seeded.then_some(StatusCode::BAD_REQUEST)
+            );
+            assert!(Capabilities::default().refuse_generate(&generate).is_none());
+        }
+    }
 }

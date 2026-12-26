@@ -96,13 +96,19 @@ impl<D: WorkerRegistrationData + WorkflowData> StepExecutor<D> for RegisterWorke
     }
 }
 
-/// Registers one instance's `workers` once their model admits each one's profile, under
+/// Registers one instance's `workers` once the router admits each
+/// ([`AppContext::worker_admission`]) and their model admits each one's profile, under
 /// the profiles' lock: of two workers starting together, one sets it and the other is
-/// compared.
+/// compared. The router's check is held until they are inserted, so a router
+/// that installs its check meanwhile reads them in the registry.
 fn register_workers(
     app_context: &AppContext,
     workers: &[Arc<dyn Worker>],
 ) -> Result<Vec<WorkerId>, String> {
+    let admission = app_context.worker_admission();
+    for worker in workers {
+        admission.admit(worker.as_ref())?;
+    }
     let mut profiles = app_context.model_profiles.lock();
     for worker in workers {
         profiles.admit(app_context, worker.as_ref())?;
@@ -117,5 +123,65 @@ fn register_workers(
         );
         worker_id
     };
-    Ok(workers.iter().map(register).collect())
+    let ids = workers.iter().map(register).collect();
+    drop(admission);
+    Ok(ids)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::Arc, thread, time::Duration};
+
+    use super::register_workers;
+    use crate::{
+        config::RouterConfig,
+        core::{BasicWorkerBuilder, Worker, WorkerType},
+        routers::test_mocks,
+    };
+
+    /// A router that installs its check while a registration is between that
+    /// check and the insert waits for the insert, then reads the worker: a
+    /// worker is either read by the router or checked by it, never inserted
+    /// unchecked after the router read the registry.
+    #[test]
+    fn a_router_installing_its_check_reads_a_registration_in_progress() {
+        let context =
+            test_mocks::app_context::app_context_with_router_config(RouterConfig::default());
+        let worker: Arc<dyn Worker> = Arc::new(
+            BasicWorkerBuilder::new("http://late:8000")
+                .worker_type(WorkerType::Decode)
+                .model_id("m")
+                .build(),
+        );
+        // Holds the registration below after the router's check, before the insert.
+        let profiles = context.model_profiles.lock();
+        let registration = thread::spawn({
+            let (context, worker) = (Arc::clone(&context), Arc::clone(&worker));
+            move || register_workers(&context, &[worker])
+        });
+        thread::sleep(Duration::from_millis(200));
+        let router = thread::spawn({
+            let context = Arc::clone(&context);
+            move || {
+                let refuse =
+                    Arc::new(|worker: &dyn Worker| Err(format!("refused {}", worker.url())));
+                context.set_worker_admission(refuse);
+                context.worker_registry.get_all_urls()
+            }
+        });
+        thread::sleep(Duration::from_millis(200));
+        assert!(
+            !router.is_finished(),
+            "the router read the registry mid-registration"
+        );
+        drop(profiles);
+        registration
+            .join()
+            .unwrap()
+            .expect("registered before the router's check");
+        let read = router.join().unwrap();
+        assert!(read.iter().any(|url| url.contains("late")), "{read:?}");
+        let later = context.admit_worker(worker.as_ref()).unwrap_err();
+        assert!(later.contains("refused"), "{later}");
+    }
 }

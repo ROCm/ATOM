@@ -10,7 +10,7 @@ use uuid::Uuid;
 use super::super::types::AdapterError;
 use super::{
     vllm::{inject_prefill, require_moriio_servable_request},
-    BackendAdapter, PairCtx, PdFlow, PdProfile,
+    BackendAdapter, PairCtx, PdFlow, PdProfile, PushPairPolicy,
 };
 use crate::config::VllmMoriioPeer;
 use crate::core::Worker;
@@ -80,6 +80,7 @@ impl BackendAdapter for VllmMoriioWriteAdapter {
         PdProfile {
             flow: PdFlow::Push,
             owns_worker_request_id: true,
+            push: PushPairPolicy::ABORT,
         }
     }
 

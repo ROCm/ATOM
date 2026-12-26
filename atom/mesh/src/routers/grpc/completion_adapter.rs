@@ -293,7 +293,18 @@ pub(crate) async fn wrap_streaming_generate_as_completion(
             tx.send(Ok(Bytes::from(payload))).is_ok()
         };
 
-        'outer: while let Some(chunk_res) = data_stream.next().await {
+        'outer: loop {
+            // A client that left drops `rx`: the upstream stream is dropped
+            // then, not at its next chunk, so a paused upstream (a decode
+            // between tokens) is released at once.
+            let chunk_res = tokio::select! {
+                biased;
+                () = tx.closed() => break,
+                next = data_stream.next() => match next {
+                    Some(chunk_res) => chunk_res,
+                    None => break,
+                },
+            };
             let chunk = match chunk_res {
                 Ok(b) => b,
                 Err(_) => break,

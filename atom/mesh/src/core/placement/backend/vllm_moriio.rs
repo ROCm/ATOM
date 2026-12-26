@@ -9,7 +9,7 @@ use super::super::types::AdapterError;
 use super::{
     prefill_kv,
     vllm::{inject_prefill, require_moriio_servable_request},
-    BackendAdapter, PairCtx, PdFlow, PdProfile,
+    BackendAdapter, PairCtx, PdFlow, PdProfile, PushPairPolicy,
 };
 use crate::core::Worker;
 
@@ -88,6 +88,7 @@ impl BackendAdapter for VllmMoriioAdapter {
         PdProfile {
             flow: PdFlow::PullAfterPrefill,
             owns_worker_request_id: true,
+            push: PushPairPolicy::ABORT,
         }
     }
 

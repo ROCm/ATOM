@@ -1122,6 +1122,38 @@ mod h_completion_adapter {
             .unwrap()
     }
 
+    /// The client leaving drops the upstream stream at once, though the
+    /// upstream is paused between chunks: a decode is not held until its next
+    /// token.
+    #[tokio::test]
+    async fn test_streaming_client_leaving_drops_a_paused_upstream() {
+        use futures::StreamExt;
+        let (tx, rx) =
+            tokio::sync::mpsc::unbounded_channel::<Result<bytes::Bytes, std::io::Error>>();
+        let upstream = Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "text/event-stream")
+            .body(Body::from_stream(
+                tokio_stream::wrappers::UnboundedReceiverStream::new(rx),
+            ))
+            .unwrap();
+        let resp = wrap_streaming_generate_as_completion(upstream, "m".into()).await;
+        let first = json!({"text": "Hi", "index": 0, "meta_info": {"finish_reason": null}});
+        tx.send(Ok(sse_event(&first.to_string()).into())).unwrap();
+        let mut body = resp.into_body().into_data_stream();
+        let chunk = tokio::time::timeout(std::time::Duration::from_secs(5), body.next())
+            .await
+            .expect("the first chunk")
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&chunk).contains("\"text\":\"Hi\""));
+        // The upstream pauses; the client leaves.
+        drop(body);
+        tokio::time::timeout(std::time::Duration::from_secs(5), tx.closed())
+            .await
+            .expect("the paused upstream was not dropped");
+    }
+
     #[tokio::test]
     async fn test_streaming_non_success_passthrough() {
         let upstream = Response::builder()
