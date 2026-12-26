@@ -22,7 +22,8 @@
 #
 # The objects moved here (ScheduledBatch, ScheduledBatchOutput, KVConnectorOutput)
 # are the same ones already pickled to broadcast to workers, so no bespoke wire
-# format is needed — pickle round-trips them verbatim.
+# format is needed — pickle round-trips them verbatim, except that a batch's
+# block tables cross the metadata fan-out as appends (`block_table_codec`).
 #
 # Bind/connect convention: the RECEIVER binds, the SENDER connects (PUSH/PULL,
 # so connect-before-bind is fine; ZMQ queues at the sender).
@@ -33,6 +34,11 @@ import threading
 from typing import Any
 
 import zmq
+
+from atom.model_engine.block_table_codec import (
+    BlockTableDeltaDecoder,
+    BlockTableDeltaEncoder,
+)
 
 logger = logging.getLogger("atom")
 
@@ -80,6 +86,9 @@ class PPStageTransport:
         self._token_send: zmq.Socket | None = None
         self._kv_status_recv: zmq.Socket | None = None
         self._kv_status_send: zmq.Socket | None = None
+        # Every stage reads the fan-out in order, so one encoder serves them all.
+        self._tables_out = BlockTableDeltaEncoder() if self.is_head else None
+        self._tables_in = None if self.is_head else BlockTableDeltaDecoder()
 
         if self.is_head:
             # One PUSH per downstream stage (metadata fan-out).
@@ -109,6 +118,9 @@ class PPStageTransport:
     # ---- head side ----------------------------------------------------------
     def send_metadata(self, batch: Any) -> None:
         """Head: broadcast the scheduled batch to every downstream stage."""
+        # A batch without requests (connector metadata only) leaves the codec alone.
+        if getattr(batch, "req_ids", None):
+            batch = self._tables_out.encode(batch)
         payload = pickle.dumps(batch)
         for sock in self._meta_send:
             sock.send(payload, copy=False)
@@ -143,7 +155,10 @@ class PPStageTransport:
         """Downstream: block for the head's scheduled batch."""
         if timeout_ms is not None and not self._meta_recv.poll(timeout_ms):
             return None
-        return pickle.loads(self._meta_recv.recv())
+        batch = pickle.loads(self._meta_recv.recv())
+        if getattr(batch, "req_ids", None):
+            batch = self._tables_in.decode(batch)
+        return batch
 
     def send_kv_status(self, output: Any) -> None:
         """Downstream: send KV offload completion status to the head."""
