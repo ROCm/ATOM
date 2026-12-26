@@ -25,9 +25,9 @@ from tests.unit.models.deepseek_v41.test_stage import _rows
 SPEC = LoRASpec(rank=4, alpha=8)
 
 
-def _model(quant=None, recompute=False, seed=0):
+def _model(quant=None, recompute=False, seed=0, **settings):
     m = DSV41Model(
-        _config(_rows()),
+        _config(_rows(), **settings),
         token_map=torch.tensor(_token_map()),
         quant=quant,
         recompute=recompute,

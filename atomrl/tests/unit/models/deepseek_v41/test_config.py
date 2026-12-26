@@ -39,7 +39,8 @@ def test_released_config_shapes(released):
         512,
         4,
     )
-    assert released.norm_eps == 1e-20
+    assert (released.candidate_topk_blocks, released.candidate_block_size) == (2048, 8)
+    assert (released.norm_eps, released.hc_eps) == (1e-20, 1e-6)
     assert released.engram_layers == ((1, 0), (14, 1))
 
 

@@ -15,6 +15,8 @@ from atomrl.models.deepseek_v41.model import Block
 
 from tests.unit.models.deepseek_v41.test_lora import _ids, _model
 
+NORM_EPS = 1e-2  # not the tiny config's, which is `hc_eps` too
+
 
 def _rms(x, weight, eps):
     dtype = x.dtype
@@ -85,7 +87,7 @@ def test_the_log_prob_forward_through_the_seams_is_the_reference_bit_for_bit(
     seams, monkeypatch
 ):
     calls, _ = seams
-    model, ids = _model(), _ids(3)
+    model, ids = _model(norm_eps=NORM_EPS), _ids(3)
     with torch.no_grad():
         monkeypatch.setattr(ops, "LOGPROB_MHC", "reference")
         with ops.forward_only(True):
@@ -146,7 +148,7 @@ def test_the_mhc_kernels_take_every_sublayer_forward_and_backward(monkeypatch):
     runs = []
     for on in (False, True):
         monkeypatch.setattr(ops, "MHC_KERNEL", on)
-        model = _model()
+        model = _model(norm_eps=NORM_EPS)
         out = model(ids)
         out.float().square().mean().backward()
         runs.append(

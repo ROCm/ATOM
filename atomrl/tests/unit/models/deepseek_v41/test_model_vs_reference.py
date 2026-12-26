@@ -268,6 +268,43 @@ def test_the_other_moe_settings_match_the_reference_too(make_pair, settings):
     _same_logits(*make_pair(**settings), SEQLEN)
 
 
+# `TINY` gives several settings one value, so a model that read one for another would still agree.
+APART = {
+    "dim": 128,
+    "moe_inter_dim": 96,
+    "n_heads": 6,
+    "n_routed_experts": 10,
+    "n_activated_experts": 3,
+    "q_lora_rank": 64,
+    "head_dim": 32,
+    "rope_head_dim": 16,
+    "norm_eps": 1e-2,
+    "o_groups": 3,
+    "o_lora_rank": 24,
+    "window_size": 9,
+    "original_seq_len": 48,
+    "index_n_heads": 5,
+    "index_head_dim": 160,
+    "index_topk": 5,
+    "candidate_topk_blocks": 3,
+    "candidate_block_size": 2,
+    "engram_max_ngram_size": 3,
+    "engram_n_heads": 2,
+    "engram_head_dim": 192,
+}
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [{"candidate_topk_blocks": 3}, {"norm_eps": 1e-2}, APART],
+    ids=["candidate_blocks", "norm_eps", "all"],
+)
+def test_settings_that_share_a_value_in_the_tiny_config_are_told_apart(
+    make_pair, settings
+):
+    _same_logits(*make_pair(**settings), SEQLEN)
+
+
 def test_the_head_applied_to_the_returned_hidden_states_gives_the_logits(pair):
     _, ours = pair
     ids = torch.randint(
