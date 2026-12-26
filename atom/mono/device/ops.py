@@ -354,10 +354,12 @@ def pin_v(v):
     """``v`` (a per-lane Int32) through an opaque move, here: the lane math built
     on it is computed at its use, where LLVM would otherwise hoist it out of a task
     loop or CSE it across stages into registers held for the whole kernel (spills,
-    and a kernel with scratch is refused: ``runtime.build_gate``)."""
+    and a kernel with scratch is refused: ``runtime.build_gate``). LLVM pads
+    nothing inside an asm string: the move may overwrite an MFMA's result (8 wait
+    states) or addend (3), so the string brings the 8 itself."""
     return fx.Int32(
         llvm.inline_asm(
-            T.i32, [fx.Int32(v).ir_value()], "v_mov_b32 $0, $1", "=v,v",
+            T.i32, [fx.Int32(v).ir_value()], "s_nop 7\n\tv_mov_b32 $0, $1", "=v,v",
             has_side_effects=True,
         )
     )  # fmt: skip
