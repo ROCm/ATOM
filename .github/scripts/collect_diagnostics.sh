@@ -85,4 +85,22 @@ for e in json.load(open(path)):
           f"{len(e['ranges'])} range(s) {spans}")
 PY
 done
+# Weights holding NaN/Inf, located at the first point that saw them
+# (load_weights, post_load_hooks, drafter_load, post_load, ...).
+for f in "$OUT"/nonfinite_*.json; do
+  [ -e "$f" ] || continue
+  case "$(basename "$f")" in
+    nonfinite_post_eval_*) [ "$TAG" = post_eval ] || continue ;;
+    *) [ "$TAG" = pre_eval ] || continue ;;
+  esac
+  python3 - "$f" <<'PY'
+import json, os, sys
+path = sys.argv[1]
+for e in json.load(open(path)):
+    spans = ", ".join(f"{s[2]}-{s[3]}" for s in e["spans"][:4])
+    print(f"::error title=NaN/Inf in weights ({os.path.basename(path)[10:-5]})::"
+          f"{e['name']} {e['dtype']} {e['shape']} nonfinite={e['nonfinite']} "
+          f"at {e['first_positions'][:3]} in {e['blocks']} block(s) {spans}")
+PY
+done
 exit 0
