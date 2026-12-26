@@ -497,7 +497,14 @@ def _queued_worker(tp_rank, tp_size, init_method, out_dir, call, widths):
         shard_size = vocab_size // tp_size
         vocab_start = tp_rank * shard_size
         work = poisoned_work(
-            max(widths), vocab_size, tp_size, dist.group.WORLD, tp_rank
+            max(widths),
+            vocab_size,
+            w1,
+            w2,
+            launches[0][0].dtype,
+            tp_size,
+            dist.group.WORLD,
+            tp_rank,
         )
         staged = []
         for num_tokens, (base, prev_ids, per_token) in zip(widths, launches):
@@ -654,8 +661,18 @@ def _draft_and_verify_worker(tp_rank, tp_size, init_method, out_dir, call):
         temperatures, top_k, top_p, q_row_base, seed = _on_dev(per_token)
         store = empty_store(2 * num_tokens + 2, NUM_Q_CANDIDATES)
         drafts = torch.empty(num_tokens, dtype=torch.int64, device=DEV)
-        work = poisoned_work(num_tokens, vocab_size, tp_size, dist.group.WORLD, tp_rank)
-        args = (base[:, shard].contiguous().to(DEV), *_on_dev(tables), drafts)
+        prev_ids, w1, w2 = _on_dev(tables)
+        work = poisoned_work(
+            num_tokens,
+            vocab_size,
+            w1,
+            w2,
+            base.dtype,
+            tp_size,
+            dist.group.WORLD,
+            tp_rank,
+        )
+        args = (base[:, shard].contiguous().to(DEV), prev_ids, w1, w2, drafts)
         args += (*store, q_row_base, 0, temperatures, top_k, top_p, seed, 0)
         dspark_markov_sample_tp(*args, *work, vocab_start, tp_rank)
         # bf16 through fp32 exactly: the gather of every rank's own shard
