@@ -312,6 +312,27 @@ def test_megatrons_stacked_shared_expert_gets_the_reference_adapters():
     assert torch.equal(fc2, merged_ref["w2.weight"])
 
 
+def test_attach_finds_the_shared_expert_megatron_stacks():
+    model = _model(QuantPoints.none())
+    layers = (3, 4)
+    for i in range(*layers):
+        old = model.layers[str(i)].ffn.shared_experts.w1.weight
+        inter, dim = old.shape
+        moe = nn.Module()
+        moe.layer = nn.Module()
+        moe.layer.shared_experts = shared = nn.Module()
+        shared.linear_fc1 = _TELinear(dim, 2 * inter, bias=False, dtype=old.dtype)
+        shared.linear_fc2 = _TELinear(inter, dim, bias=False, dtype=old.dtype)
+        model.layers[str(i)].ffn = moe
+    targets = tuple(t for t in TARGETS if t.startswith("ffn.shared_experts."))
+
+    lora.attach(model, LoRASpec(rank=4, alpha=4, targets=targets, layers=layers))
+
+    assert {n for n, _ in lora.adapters(model)} == {
+        f"layers.3.{t}.lora_{side}.weight" for t in targets for side in "AB"
+    }
+
+
 def test_targets_can_be_narrowed_to_the_attention():
     model = _model()
     lora.attach(model, LoRASpec(rank=4, alpha=4, targets=("attn.wq_b", "attn.wo_a")))
@@ -341,6 +362,9 @@ def test_the_spec_reads_the_engine_config():
         LoRASpec.from_config({"rank": 16, "targets": ["indexer.wq_b"]})
     with pytest.raises(ValueError, match="first, end"):
         LoRASpec.from_config({"rank": 16, "layers": [40, 20]})
+    # attached twice, its delta would be added twice and sent once
+    with pytest.raises(ValueError, match="name one twice"):
+        LoRASpec.from_config({"rank": 16, "targets": ["attn.wq_a", "attn.wq_a"]})
 
 
 LATE = LoRASpec(rank=4, alpha=8, layers=(4, 8))

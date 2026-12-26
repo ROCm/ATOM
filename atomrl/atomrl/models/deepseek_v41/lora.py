@@ -69,6 +69,8 @@ class LoRASpec:
             raise ValueError(
                 f"LoRA targets {unknown or '(none)'}: choose from {[*TARGETS, ROUTED_EXPERTS]}"
             )
+        if len(set(self.targets)) != len(self.targets):
+            raise ValueError(f"LoRA targets {list(self.targets)} name one twice")
         if ROUTED_EXPERTS in self.targets and self.merge:
             raise ValueError(
                 f"LoRA on {ROUTED_EXPERTS} needs merge: false -- a merged sync would requantize every "

@@ -21,8 +21,8 @@ images:
       TAG=atomrl:release-base OUT_TAG=atomrl:release bash atomrl/release/precompile_kernels.sh
 
 examples:
-  # Until the release AITER has ROCm/aiter#10302 and #10303, the GPU cases of
-  # tests/unit/models/deepseek_v41 fail on the release image (tests/README.md).
+  # The ignored and deselected cases need ROCm/aiter#10302 and #10303, which the
+  # release image's AITER does not have yet: drop these options when it does.
   - id: unit-tests
     title: "AtomRL unit tests (tests/unit, tests/integration), GPU tests included"
     tier: t0
@@ -32,9 +32,34 @@ examples:
     command: >-
       cd {atomrl} && PYTHONPATH={atomrl}:$PYTHONPATH
       python3 -m pytest tests/unit tests/integration -q -p no:cacheprovider -rfE
+      --ignore=tests/unit/models/deepseek_v41/test_sparse_attention_kernel.py
+      --ignore=tests/unit/models/deepseek_v41/test_mhc_kernel.py
+      --deselect "tests/unit/models/deepseek_v41/test_model_gpu.py::test_the_model_on_a_gpu_is_the_one_on_the_cpu[SPARSE_ATTENTION_KERNEL]"
+      --deselect "tests/unit/models/deepseek_v41/test_model_gpu.py::test_the_model_on_a_gpu_is_the_one_on_the_cpu[MHC_KERNEL]"
+      --deselect "tests/unit/models/deepseek_v41/test_model_gpu.py::test_the_model_on_a_gpu_is_the_one_on_the_cpu[SPARSE_ATTENTION_KERNEL+MHC_KERNEL+BF16_GEMM]"
     smoke:
       timeout_min: 120
       stall_min: 30
+      checks:
+        pytest: true
+        forbid: []
+        weight_sync_buckets: false
+        last_step: false
+
+  - id: unit-tests-dsv41-moe
+    title: "DeepSeek-V4.1's experts on the image's Megatron-Core with the DeepSeek-V4 source patches"
+    tier: t0
+    gpus_per_node: 2
+    log_mode: stdout
+    command: >-
+      cd {atomrl} && rm -rf /tmp/megatron-dsv4 && mkdir /tmp/megatron-dsv4 &&
+      python3 -c "import shutil, megatron.core as m;
+      shutil.copytree(m.__path__[0], '/tmp/megatron-dsv4/megatron/core')" &&
+      PYTHONPATH={atomrl} python3 lumen/examples/dsv4/patch_megatron_source.py /tmp/megatron-dsv4 &&
+      ATOMRL_REQUIRE_DSV4_MEGATRON=1 PYTHONPATH=/tmp/megatron-dsv4:{atomrl}:$PYTHONPATH
+      python3 -m pytest tests/unit/models/deepseek_v41/test_megatron_moe_gpu.py -q -p no:cacheprovider -rfE
+    smoke:
+      timeout_min: 20
       checks:
         pytest: true
         forbid: []

@@ -6,6 +6,7 @@
 expert replicas, LoRA on the routed experts, and a stage built with `megatron_ffn`. On two: EP 2
 against the reference MoE."""
 
+import os
 import socket
 
 import pytest
@@ -29,6 +30,11 @@ def _dsv4_megatron_missing() -> str | None:
         return "megatron-core without the DeepSeek-V4 patch"
     return None
 
+
+# Set by the example that runs this file (examples/examples.yaml, unit-tests-dsv41-moe): there a
+# missing patch is a failure and not a skip.
+if os.environ.get("ATOMRL_REQUIRE_DSV4_MEGATRON") and _dsv4_megatron_missing():
+    raise RuntimeError(_dsv4_megatron_missing())
 
 pytestmark = [
     pytest.mark.gpu,

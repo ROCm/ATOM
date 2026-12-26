@@ -242,12 +242,19 @@ pass yet.
       <td></td>
     </tr>
     <tr>
-      <td rowspan="2">Repository</td>
+      <td rowspan="3">Repository</td>
       <td>AtomRL unit tests in the release image</td>
       <td><code>unit-tests</code></td>
       <td>1×8</td>
       <td>validated</td>
       <td>5.0 min</td>
+    </tr>
+    <tr>
+      <td>DeepSeek-V4.1's experts on Megatron-Core with the DeepSeek-V4 patches</td>
+      <td><code>unit-tests-dsv41-moe</code></td>
+      <td>2 GPUs</td>
+      <td>not yet run</td>
+      <td></td>
     </tr>
     <tr>
       <td>GRPO on Qwen3-0.6B, one GPU (<a href="../configs/"><code>../configs/</code></a>)</td>

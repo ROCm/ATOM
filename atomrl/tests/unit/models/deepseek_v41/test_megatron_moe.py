@@ -17,6 +17,7 @@ from atomrl.models.deepseek_v41.expert_replicas import (
 )
 from atomrl.models.deepseek_v41.megatron_moe import (
     MegatronMoE,
+    megatron_ffn,
     moe_config,
     moe_keys,
     moe_state_from_reference,
@@ -233,7 +234,7 @@ class _Layer(nn.Module):
 
     def __init__(self, config, layer_number, pg_collection):
         super().__init__()
-        self.experts_built = config.num_moe_experts
+        self.number, self.experts_built = layer_number, config.num_moe_experts
         self.router = _Router(config, pg_collection, layer_number)
 
     def route(self, hidden):
@@ -319,6 +320,17 @@ def test_with_replicas_the_router_keeps_the_models_experts_and_the_layer_gets_th
         *_tied_routing(9), *copy_table(plan, device="cpu"), plan.n_physical
     )
     assert torch.equal(routing_map, want[0]) and torch.equal(probs, want[1])
+
+
+def test_a_stages_layers_get_their_own_number_and_replica_plan(megatron_stand_ins):
+    plan = plan_replicas([50, 1, 1, 1, 1, 1, 1, 1], ep=4, slots=1)
+    ffn = megatron_ffn(_TransformerConfig(), {7: plan})
+
+    plain, replicated = (ffn(types.SimpleNamespace(layer=i)) for i in (6, 7))
+
+    assert (plain.layer.number, plain.layer.experts_built) == (7, 8)
+    assert (replicated.layer.number, replicated.layer.experts_built) == (8, 12)
+    assert plain.hosted == () and replicated.hosted == plan.hosted[1]
 
 
 def _tied_routing(tokens):

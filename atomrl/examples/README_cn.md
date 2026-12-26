@@ -239,12 +239,19 @@ release 镜像固定了 ROCm、PyTorch、AITER、ATOM、Megatron 和 vLLM 的版
       <td></td>
     </tr>
     <tr>
-      <td rowspan="2">仓库</td>
+      <td rowspan="3">仓库</td>
       <td>release 镜像里的 AtomRL 单测</td>
       <td><code>unit-tests</code></td>
       <td>1×8</td>
       <td>validated</td>
       <td>5.0 分钟</td>
+    </tr>
+    <tr>
+      <td>DeepSeek-V4.1 的专家层，跑在打了 DeepSeek-V4 补丁的 Megatron-Core 上</td>
+      <td><code>unit-tests-dsv41-moe</code></td>
+      <td>2 卡</td>
+      <td>尚未运行</td>
+      <td></td>
     </tr>
     <tr>
       <td>Qwen3-0.6B GRPO，单卡（<a href="../configs/"><code>../configs/</code></a>）</td>

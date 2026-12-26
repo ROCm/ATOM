@@ -52,9 +52,12 @@ repository root.
   - `test_sparse_attention_kernel.py`, `test_mhc_kernel.py` and three cases of
     `test_model_gpu.py` call `sparse_mla_dsv4_train(query_chunk=)` and
     `mhc_pre_dsv4(pre_mix=)`, which come with ROCm/aiter#10302 and
-    ROCm/aiter#10303. With an older AITER they fail with a `TypeError`.
+    ROCm/aiter#10303. With an older AITER they fail with a `TypeError`; the
+    `unit-tests` example leaves them out.
   - `test_megatron_moe_gpu.py` needs Megatron-Core with the DeepSeek-V4 source
     patches (`lumen/examples/dsv4/PATCHES.md`) and skips itself without them.
+    `bash examples/run.sh unit-tests-dsv41-moe` patches a copy of the image's and
+    runs it.
 
   The SonicMoE, grouped-GEMM and dispatch-overlap files listed under
   "Running" work on the release image.
