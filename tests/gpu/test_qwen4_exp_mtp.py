@@ -205,6 +205,8 @@ def test_qsa_rope_cache_matches_implicit_positions(monkeypatch, qsa_rope, is_dra
             cache_page_size=block,
             is_raw_key_windowed=False,
             compressed_key_scale=None,
+            # What `bind_caches` sets over this BF16 compressed cache.
+            is_compressed_key_store_fused=indexer.is_norm_rope_fused,
             rope_position_cache=(
                 torch.zeros(pages, block, 1, 3, device=device, dtype=torch.int64)
                 if cached

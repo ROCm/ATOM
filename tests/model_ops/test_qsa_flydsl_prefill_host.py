@@ -287,7 +287,7 @@ def test_forward_selects_into_the_kernel_buffer(modules, flydsl, monkeypatch, sh
                 torch.arange(h.shape[0], dtype=torch.float32)[:, None],
                 None,
             ),
-            store_compressed_keys=lambda *args: None,
+            normalize_compressed_keys=lambda pooled, first: None,
         ),
         q_size=q_size,
         kv_size=kv_size,
@@ -305,6 +305,7 @@ def test_forward_selects_into_the_kernel_buffer(modules, flydsl, monkeypatch, sh
         o_proj=lambda x: x,
         _store_kv=lambda key, value, slots: None,
         is_gqa_prologue_fused=False,
+        is_compressed_key_store_fused=False,
         # Sequence-parallel rows exist only at TP > 1, which records nothing.
         may_take_region=not sharded,
     )
@@ -395,8 +396,11 @@ def test_bind_caches_decides_the_raw_window_once(modules, raw_rows_per_page, win
     """`bind_caches` fixes the page size and whether the raw cache keeps a
     window (fewer rows than the page's tokens) for `_select_tokens`; unbound
     caches (`release_kv_pools`) reset both."""
-    # No RoPE and BF16 caches: no fused GQA prologue.
-    layer = SimpleNamespace(indexer=SimpleNamespace(compress_ratio=4), rotary_emb=None)
+    # No RoPE and BF16 caches: no fused prologue.
+    layer = SimpleNamespace(
+        indexer=SimpleNamespace(compress_ratio=4, is_norm_rope_fused=False),
+        rotary_emb=None,
+    )
     caches = (None, None, None, None)
     if raw_rows_per_page is not None:
         caches = (

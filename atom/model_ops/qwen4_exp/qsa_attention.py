@@ -436,31 +436,20 @@ class Qwen4ExpIndexer(nn.Module):
         compressed_keys: torch.Tensor,
         first_rope_positions: torch.Tensor,
         cache: torch.Tensor,
-        scale: torch.Tensor | None,
         slots: torch.Tensor,
     ) -> None:
-        """`normalize_compressed_keys`, stored at `slots` of the compressed
-        key cache (`scale`: its FP8 / FP4 row scales, None for BF16). Into a
-        BF16 cache with `is_norm_rope_fused`, the norm, RoPE and store are
-        one launch."""
-        if scale is None and self.is_norm_rope_fused:
-            qsa_norm_rope_store_rows(
-                compressed_keys.view(-1, 1, self.index_head_dim),
-                self.k_layernorm.weight,
-                self.k_layernorm.variance_epsilon,
-                self.rotary_emb,
-                first_rope_positions.transpose(0, 1),
-                cache,
-                slots,
-            )
-            return
-        normalized = self.normalize_compressed_keys(
-            compressed_keys, first_rope_positions
+        """`normalize_compressed_keys`, stored at `slots` of the BF16
+        compressed key cache, in one launch. Only for an indexer with
+        `is_norm_rope_fused` (`Qwen4ExpAttention.is_compressed_key_store_fused`)."""
+        qsa_norm_rope_store_rows(
+            compressed_keys.view(-1, 1, self.index_head_dim),
+            self.k_layernorm.weight,
+            self.k_layernorm.variance_epsilon,
+            self.rotary_emb,
+            first_rope_positions.transpose(0, 1),
+            cache,
+            slots,
         )
-        if scale is None:
-            qsa_store_rows(cache, slots, normalized)
-        else:
-            qsa_store_quantized_rows(cache, scale, slots, normalized)
 
 
 class Qwen4ExpAttention(nn.Module):
@@ -584,8 +573,11 @@ class Qwen4ExpAttention(nn.Module):
         # directly, as main did (`records_token_graphs`).
         self.may_take_region = records_token_graphs(atom_config)
         # Set by `bind_caches`: a decode step runs its Q/K norm, RoPE and FP8
-        # K/V cache write as one launch (`_gqa_prologue`).
+        # K/V cache write as one launch (`_gqa_prologue`); the pooled keys'
+        # norm, RoPE and store into a BF16 compressed cache are one launch
+        # (`Qwen4ExpIndexer.store_compressed_keys`).
         self.is_gqa_prologue_fused = False
+        self.is_compressed_key_store_fused = False
 
     def bind_caches(
         self,
@@ -618,6 +610,9 @@ class Qwen4ExpAttention(nn.Module):
         self.compressed_key_scale = compressed_key_scale
         self.is_gqa_prologue_fused = qsa_gqa_prologue_supported(
             self.rotary_emb, k_scale_cache
+        )
+        self.is_compressed_key_store_fused = (
+            self.indexer.is_norm_rope_fused and compressed_key_scale is None
         )
 
     def _store_kv(self, key, value, slots) -> None:
@@ -717,13 +712,26 @@ class Qwen4ExpAttention(nn.Module):
                 page_size,
                 raw_key,
             )
-        self.indexer.store_compressed_keys(
-            pooled,
-            first_positions,
-            self.compressed_key_cache,
-            self.compressed_key_scale,
-            qsa.compressed_slot_mapping,
-        )
+        if self.is_compressed_key_store_fused:
+            self.indexer.store_compressed_keys(
+                pooled,
+                first_positions,
+                self.compressed_key_cache,
+                qsa.compressed_slot_mapping,
+            )
+        else:
+            normalized = self.indexer.normalize_compressed_keys(pooled, first_positions)
+            if self.compressed_key_scale is None:
+                qsa_store_rows(
+                    self.compressed_key_cache, qsa.compressed_slot_mapping, normalized
+                )
+            else:
+                qsa_store_quantized_rows(
+                    self.compressed_key_cache,
+                    self.compressed_key_scale,
+                    qsa.compressed_slot_mapping,
+                    normalized,
+                )
 
         allow_flydsl = get_forward_context().context.is_prefill
         if selected_rows is not None:

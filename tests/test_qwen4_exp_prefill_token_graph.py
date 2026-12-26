@@ -356,6 +356,7 @@ class _ForwardLayer:
         self.may_take_region = may_take_region
         self.cores = []
         self.direct = []
+        self.selected = []
 
     def qkv_proj(self, hidden_states):
         rows = hidden_states.shape[0]
@@ -387,6 +388,12 @@ class _ForwardLayer:
     ):
         self.direct.append((query, key, value, hidden_states, positions, rows))
         return torch.ones_like(query)
+
+    def _core_selected_rows(
+        self, query, key, value, hidden_states, positions, selected_rows
+    ):
+        self.selected.append((query, key, value, hidden_states, positions))
+        return torch.ones(selected_rows.shape[0], *query.shape[1:])
 
 
 def _qsa_forward_step(monkeypatch, m, step):
@@ -485,23 +492,25 @@ def test_a_qsa_layer_that_cannot_record_calls_its_core_directly(
 
 
 @pytest.mark.parametrize(
-    "rows, is_fused, is_prefill, asks",
+    "rows, is_fused, is_prefill, selected_rows, asks",
     [
-        (None, True, False, True),
-        (None, True, True, False),
-        ("shard", True, False, False),
-        (None, False, False, False),
+        (None, True, False, None, True),
+        (None, True, True, None, False),
+        ("shard", True, False, None, False),
+        (None, False, False, None, False),
+        (None, True, False, torch.tensor([7]), False),
     ],
-    ids=["fused", "fused-prefill", "row-cut", "never-fused"],
+    ids=["fused", "fused-prefill", "row-cut", "never-fused", "selected-rows"],
 )
 def test_a_fused_decode_prologue_hands_its_query_to_the_core(
-    monkeypatch, m, rows, is_fused, is_prefill, asks
+    monkeypatch, m, rows, is_fused, is_prefill, selected_rows, asks
 ):
     """When `_gqa_prologue` normed, rotated and stored a step (a decode with
     an FP8 KV cache), `forward` hands its query to `_core_rows` with no key,
     and runs neither the separate norm nor mRoPE. A prefill, a
-    sequence-parallel row cut and a layer `bind_caches` did not fuse never ask
-    for the prologue."""
+    sequence-parallel row cut, the MTP draft's `selected_rows` (whose core
+    stores the key) and a layer `bind_caches` did not fuse never ask for the
+    prologue."""
     _qsa_forward_step(monkeypatch, m, "eager")
     metadata = object()
     _step(monkeypatch, m, _prefill(8, is_prefill=is_prefill), qsa_metadata=metadata)
@@ -509,9 +518,16 @@ def test_a_fused_decode_prologue_hands_its_query_to_the_core(
     layer.is_gqa_prologue_fused = is_fused
     fused = torch.full((8, H, D), 3.0)
     asked = []
+    hidden, positions = torch.randn(8, 2 * D), torch.arange(8)
+    _, q_in, k_in, v_in = layer.qkv_proj(hidden).split(
+        [layer.q_size, layer.q_size, layer.kv_size, layer.kv_size], -1
+    )
 
-    def prologue(q, k, value, positions, qsa):
-        assert qsa is metadata
+    def prologue(q, k, value, prologue_positions, qsa):
+        assert qsa is metadata and prologue_positions is positions
+        # The projection's Q and K slices, and the value as heads.
+        assert torch.equal(q, q_in) and torch.equal(k, k_in)
+        assert torch.equal(value, v_in.view(8, 1, D))
         asked.append(q.shape[0])
         return fused
 
@@ -522,10 +538,16 @@ def test_a_fused_decode_prologue_hands_its_query_to_the_core(
     if asks:
         layer.qk_norm = separate
         monkeypatch.setattr(m.qsa, "qsa_apply_mrope", separate)
-    hidden, positions = torch.randn(8, 2 * D), torch.arange(8)
-    m.qsa.Qwen4ExpAttention.forward(layer, positions, hidden, rows=rows)
+    m.qsa.Qwen4ExpAttention.forward(
+        layer, positions, hidden, rows=rows, selected_rows=selected_rows
+    )
 
-    (core,) = layer.direct
+    if selected_rows is not None:
+        assert not layer.direct
+        (core,) = layer.selected
+    else:
+        assert not layer.selected
+        (core,) = layer.direct
     if asks:
         assert asked == [8]
         assert core[0] is fused and core[1] is None

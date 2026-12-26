@@ -234,6 +234,8 @@ def test_pooled_key_norm_rope_store_matches_the_separate_kernels(
     def layer(indexer):
         return SimpleNamespace(
             indexer=indexer,
+            # What `bind_caches` sets over a BF16 compressed cache.
+            is_compressed_key_store_fused=indexer.is_norm_rope_fused,
             raw_key_cache=torch.zeros(
                 pages, PAGE_SIZE, 1, INDEX_DIM, device="cuda", dtype=torch.bfloat16
             ),
@@ -258,7 +260,7 @@ def test_pooled_key_norm_rope_store_matches_the_separate_kernels(
     layers = [layer(separate), layer(fused)]
     table = torch.randperm(pages, device="cuda").to(torch.int32)[None]
     # The compressed rows a closing group has written so far.
-    written = torch.zeros(
+    ever_written = torch.zeros(
         pages * (PAGE_SIZE // COMPRESS_RATIO), device="cuda", dtype=torch.bool
     )
     start = 0
@@ -279,7 +281,10 @@ def test_pooled_key_norm_rope_store_matches_the_separate_kernels(
         requests[-2:] = -1
         compressed = torch.empty_like(slots)
         qsa.qsa_compressed_slots(slots, logical, COMPRESS_RATIO, compressed)
+        # The rows this step writes.
+        written = torch.zeros_like(ever_written)
         written[compressed[compressed >= 0]] = True
+        ever_written |= written
         metadata = SimpleNamespace(
             block_tables=table,
             token_to_req=requests,
@@ -297,10 +302,12 @@ def test_pooled_key_norm_rope_store_matches_the_separate_kernels(
             for layer in layers
         ]
         assert torch.equal(selected[0], selected[1]), f"{count} tokens at {start}"
-        # The share of rare elements is taken over the written rows only;
-        # the rows no group wrote are equal bit for bit.
+        # The share of rare elements is taken over the rows this step wrote
+        # (an earlier step's rows were checked at that step); the rows no
+        # group wrote are equal bit for bit.
         got = layers[1].compressed_key_cache.flatten(0, 1)
         want = layers[0].compressed_key_cache.flatten(0, 1)
-        assert torch.equal(_bits(got[~written]), _bits(want[~written]))
-        _assert_norm_close(got[written], want[written])
+        assert torch.equal(_bits(got[~ever_written]), _bits(want[~ever_written]))
+        if written.any():
+            _assert_norm_close(got[written], want[written])
         start += count

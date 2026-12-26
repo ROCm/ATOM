@@ -109,20 +109,23 @@ def _layer(qa, rope_parameters=MROPE):
     return qa.Qwen4ExpAttention(_config(rope_parameters), _atom_config())
 
 
-def _caches(modules, kv):
-    """`bind_caches` arguments for a `kv` ("bf16" or "fp8") K/V cache under a
-    BF16 index cache."""
+def _caches(modules, kv, index="bf16"):
+    """`bind_caches` arguments for a `kv` ("bf16" or "fp8") K/V cache under an
+    `index` ("bf16" or "fp8") compressed key cache."""
     shape = (2, 16, KV_HEADS, DIM)
     dtype = torch.bfloat16 if kv == "bf16" else modules.qsa.FP8_DTYPE
     k_cache, v_cache = torch.empty(shape, dtype=dtype), torch.empty(shape, dtype=dtype)
     raw = torch.empty(2, 16, 1, INDEX_DIM, dtype=torch.bfloat16)
-    compressed = torch.empty(2, 4, 1, INDEX_DIM, dtype=torch.bfloat16)
+    compressed = torch.zeros(2, 4, 1, INDEX_DIM, dtype=torch.bfloat16)
     scales = {}
     if kv == "fp8":
         scales = {
             "k_scale_cache": torch.ones(2, 16, KV_HEADS, dtype=torch.float32),
             "v_scale_cache": torch.ones(2, 16, KV_HEADS, dtype=torch.float32),
         }
+    if index == "fp8":
+        compressed = compressed.to(modules.qsa.FP8_DTYPE)
+        scales["compressed_key_scale"] = torch.ones(2, 4, 1, dtype=torch.float32)
     return (k_cache, v_cache, raw, compressed, None), scales
 
 
@@ -137,22 +140,43 @@ def test_bind_caches_fuses_the_attention_prologue_for_fp8_caches(
     MTP draft layer's) keeps the separate kernels."""
     layer = _layer(qa)
     assert layer.is_gqa_prologue_fused is False
+    assert layer.is_compressed_key_store_fused is False
     args, scales = _caches(modules, kv)
     layer.bind_caches(*args, **scales)
     assert layer.is_gqa_prologue_fused is supported
+    # The compressed cache is BF16 under either K/V cache.
+    assert layer.is_compressed_key_store_fused is True
+
+
+@pytest.mark.parametrize("index", ["bf16", "fp8"])
+def test_bind_caches_fuses_the_pooled_key_store_for_a_bf16_index_cache(
+    modules, qa, index
+):
+    """On only with a BF16 compressed key cache (no row scales bound)."""
+    layer = _layer(qa)
+    args, scales = _caches(modules, "fp8", index)
+    layer.bind_caches(*args, **scales)
+    assert layer.is_compressed_key_store_fused is (index == "bf16")
 
 
 def test_rebinding_follows_the_new_caches(modules, qa):
     """A rebind (the profiler's dummy caches, then the real ones; the
-    unbinding `bind_caches(None, ...)`) recomputes the flag."""
+    unbinding `bind_caches(None, ...)`; the MTP prefill's temporary rebind)
+    recomputes both flags."""
     layer = _layer(qa)
     args, scales = _caches(modules, "fp8")
     layer.bind_caches(*args, **scales)
     assert layer.is_gqa_prologue_fused is True
+    assert layer.is_compressed_key_store_fused is True
+    args, scales = _caches(modules, "fp8", "fp8")
+    layer.bind_caches(*args, **scales)
+    assert layer.is_gqa_prologue_fused is True
+    assert layer.is_compressed_key_store_fused is False
     layer.bind_caches(None, None, None, None, None)
     assert layer.is_gqa_prologue_fused is False
     layer.bind_caches(*_caches(modules, "bf16")[0])
     assert layer.is_gqa_prologue_fused is False
+    assert layer.is_compressed_key_store_fused is True
 
 
 @pytest.mark.parametrize(
@@ -173,6 +197,7 @@ def test_rope_other_than_interleaved_mrope_keeps_the_separate_kernels(
     args, scales = _caches(modules, "fp8")
     layer.bind_caches(*args, **scales)
     assert layer.is_gqa_prologue_fused is False
+    assert layer.is_compressed_key_store_fused is False
 
 
 @pytest.mark.parametrize("arch", ["gfx1250", "gfx942"])
@@ -185,6 +210,7 @@ def test_other_archs_keep_the_separate_kernels(modules, qa, monkeypatch, arch):
     args, scales = _caches(modules, "fp8")
     layer.bind_caches(*args, **scales)
     assert layer.is_gqa_prologue_fused is False
+    assert layer.is_compressed_key_store_fused is False
 
 
 def test_the_indexer_constructor_decides_its_fusion(qa):
@@ -195,6 +221,62 @@ def test_the_indexer_constructor_decides_its_fusion(qa):
     assert indexer.is_norm_rope_fused is True
     # No rotary embedding: nothing to fuse.
     assert not qa.Qwen4ExpIndexer(_config(), rotary_emb=None).is_norm_rope_fused
+
+
+@pytest.mark.parametrize("fused", [True, False], ids=["fused", "never-fused"])
+def test_project_qk_takes_the_entry_its_flag_names(qa, monkeypatch, fused):
+    """The real `project_qk`: an indexer with `is_norm_rope_fused` norms and
+    rotates its Q in `qsa_norm_rope` alone; one without runs the separate
+    `GemmaRMSNorm` and `qsa_apply_mrope`. Both hand back the raw K."""
+    q_width = INDEX_HEADS * INDEX_DIM
+    qk = torch.randn(TOKENS, q_width + INDEX_DIM).to(torch.bfloat16)
+    hidden = torch.zeros(TOKENS, 64, dtype=torch.bfloat16)
+    positions = torch.zeros(3, TOKENS, dtype=torch.long)
+    rope = object()
+    query = torch.ones(TOKENS, INDEX_HEADS, INDEX_DIM, dtype=torch.bfloat16)
+    calls = []
+
+    class _Norm:
+        weight = torch.ones(INDEX_DIM)
+        variance_epsilon = EPS
+
+        def __call__(self, x):
+            calls.append("norm")
+            assert torch.equal(x, qk[:, :q_width].reshape(-1, INDEX_DIM))
+            return x
+
+    norm = _Norm()
+
+    def norm_rope(x, weight, eps, rope_arg, positions_arg):
+        calls.append("norm_rope")
+        assert torch.equal(x, qk[:, :q_width].view(TOKENS, INDEX_HEADS, INDEX_DIM))
+        assert weight is norm.weight and eps == EPS
+        assert rope_arg is rope and positions_arg is positions
+        return query
+
+    def mrope(rope_arg, positions_arg, q):
+        calls.append("mrope")
+        assert rope_arg is rope and positions_arg is positions
+        assert q.shape == (TOKENS, INDEX_HEADS, INDEX_DIM)
+        return query, None
+
+    monkeypatch.setattr(qa, "qsa_norm_rope", norm_rope)
+    monkeypatch.setattr(qa, "qsa_apply_mrope", mrope)
+    indexer = SimpleNamespace(
+        index_qk_proj=lambda h, otype: qk,
+        index_n_heads=INDEX_HEADS,
+        index_kv_heads=1,
+        index_head_dim=INDEX_DIM,
+        is_norm_rope_fused=fused,
+        q_layernorm=norm,
+        rotary_emb=rope,
+    )
+
+    q, raw_key = qa.Qwen4ExpIndexer.project_qk(indexer, hidden, positions)
+
+    assert calls == (["norm_rope"] if fused else ["norm", "mrope"])
+    assert q is query
+    assert torch.equal(raw_key, qk[:, q_width:].reshape(-1, 1, INDEX_DIM))
 
 
 # ------------------------------------------------------------ the launch --
@@ -282,22 +364,23 @@ def test_the_prologue_runs_only_on_steps_with_qsa_metadata(
 # ---------------------------------------------- the compressed-key store --
 
 
-@pytest.mark.parametrize("index_cache", ["bf16", "fp8"])
+@pytest.mark.parametrize("index_cache", ["bf16", "fp8", "bf16-never-fused"])
 def test_pooled_keys_take_the_fused_store_only_into_a_bf16_cache(
     modules, qa, monkeypatch, index_cache
 ):
-    """The real `_select_tokens` and `store_compressed_keys`: pooled keys go
-    through `qsa_norm_rope_store_rows` into a BF16 compressed cache, but an
-    FP8 one (`--index-cache-dtype fp8`) keeps the separate norm + quantized
-    store, which also writes the per-row scales."""
+    """The real `bind_caches`, `_select_tokens` and `store_compressed_keys`:
+    pooled keys go through `qsa_norm_rope_store_rows` into a BF16 compressed
+    cache, but an FP8 one (`--index-cache-dtype fp8`) keeps the separate norm
+    + quantized store, which also writes the per-row scales, and an indexer
+    that never fuses (another GPU or RoPE) keeps the separate norm + BF16
+    store."""
     layer = _layer(qa)
     assert layer.indexer.is_norm_rope_fused is True
-    args, scales = _caches(modules, "fp8")
-    if index_cache == "fp8":
-        compressed = torch.zeros(2, 4, 1, INDEX_DIM).to(modules.qsa.FP8_DTYPE)
-        args = (*args[:3], compressed, None)
-        scales["compressed_key_scale"] = torch.ones(2, 4, 1, dtype=torch.float32)
+    if index_cache == "bf16-never-fused":
+        layer.indexer.is_norm_rope_fused = False
+    args, scales = _caches(modules, "fp8", index_cache.split("-")[0])
     layer.bind_caches(*args, **scales)
+    assert layer.is_compressed_key_store_fused is (index_cache == "bf16")
     _step(modules, qa, monkeypatch, "decode")
 
     calls = []
@@ -332,7 +415,13 @@ def test_pooled_keys_take_the_fused_store_only_into_a_bf16_cache(
     assert layer._select_tokens(hidden, positions, qsa) == "selected"
 
     names = [name for name, _, _ in calls]
-    stores = [(n, a, k) for n, a, k in calls if n not in ("store_rows", "select")]
+    # The compressed-key work: every call but the selection and the raw keys'
+    # store.
+    stores = [
+        (n, a, k)
+        for n, a, k in calls
+        if n != "select" and not (n == "store_rows" and a[0] is layer.raw_key_cache)
+    ]
     if index_cache == "bf16":
         assert names.count("norm_rope") == 1 and "normalize" not in names
         ((_, store_args, _),) = stores
@@ -347,9 +436,15 @@ def test_pooled_keys_take_the_fused_store_only_into_a_bf16_cache(
         assert slots is qsa.compressed_slot_mapping
         return
     assert "norm_rope" not in names
-    assert [n for n, _, _ in stores] == ["normalize", "store_quantized"]
-    cache, scale, slots, keys = stores[1][1]
+    if index_cache == "bf16-never-fused":
+        assert [n for n, _, _ in stores] == ["normalize", "store_rows"]
+        cache, slots, keys = stores[1][1]
+    else:
+        assert [n for n, _, _ in stores] == ["normalize", "store_quantized"]
+        cache, scale, slots, keys = stores[1][1]
+        assert scale is layer.compressed_key_scale
+    normalize_args = stores[0][1]
+    assert normalize_args[0] is pooled and normalize_args[1] is first_positions
     assert cache is layer.compressed_key_cache
-    assert scale is layer.compressed_key_scale
     assert slots is qsa.compressed_slot_mapping
     assert keys is normalized

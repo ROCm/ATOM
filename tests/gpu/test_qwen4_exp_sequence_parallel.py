@@ -61,6 +61,8 @@ def _indexer_layer(qsa_attention, device, pages, block, ratio):
         cache_page_size=block,
         is_raw_key_windowed=False,
         compressed_key_scale=None,
+        # What `bind_caches` sets over this BF16 compressed cache.
+        is_compressed_key_store_fused=indexer.is_norm_rope_fused,
         rope_position_cache=None,
     )
 
