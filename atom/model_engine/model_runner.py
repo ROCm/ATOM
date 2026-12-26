@@ -1048,6 +1048,12 @@ class ModelRunner:
     # past the target's launch (`prepare_model`).
     verify_head: VerifyHead | None = None
     spec_status_deferred = False
+    # ``StepOverrideModel`` state bound once at init; class defaults keep a runner built without ``__init__`` (tests)
+    # safe: no step override, no step preparation hook, no served step, no output settle.
+    _step_override = None
+    _prepare_step = None
+    _served = None
+    _settle_outputs = None
     # Last PP stage under the IPC boundary: return before the sampled ids
     # reach the host, once the stage loop asks (`set_pp_async_out`).
     _pp_last_async_out = False
@@ -1301,6 +1307,7 @@ class ModelRunner:
                 drafter,
                 metadata_builder=self.attn_metadata_builder,
             )
+        self._bind_step_override()
         self._bind_verify_head()
         self._init_dp_argmax_head()
         # A model that can run a whole decode step itself (sampling and
@@ -3654,6 +3661,17 @@ class ModelRunner:
         # The step's DP sync, identical on every rank, for readers after the
         # forward (the EPLB forward monitor: its prefill OR and token row).
         self.step_dp_sync = forward_mode.sync
+        # A model serving whole decode steps may prepare a decode step's inputs
+        # itself (no staging); prefills and dummy steps are never offered, and
+        # None keeps the production preparation below.
+        if (
+            not forward_mode.is_prefill
+            and self._prepare_step is not None
+            and not batch.is_dummy_run
+        ):
+            prepared = self._prepare_step(batch, forward_mode)
+            if prepared is not None:
+                return prepared
         token_group = self.h2d_groups["token_inputs"]
         spec_decode_indices = None
         temperatures, top_ks, top_ps, all_greedy, needs_independent_noise = (
@@ -4166,6 +4184,16 @@ class ModelRunner:
                 hidden_states = self.forward_vars["outputs"][:running_tokens]
 
         return hidden_states
+
+    def _bind_step_override(self) -> None:
+        """Bind a ``StepOverrideModel``'s runner and optional ``prepare_step`` hook once. The hook is kept only when
+        the model class overrides it; otherwise ``_prepare_step`` stays None (a class default keeps runners built
+        without ``__init__`` safe: no hook)."""
+        self._prepare_step = None
+        if isinstance(self.model, StepOverrideModel):
+            self.model.bind_runner(self)
+            if type(self.model).prepare_step is not StepOverrideModel.prepare_step:
+                self._prepare_step = self.model.prepare_step
 
     def _bind_verify_head(self) -> None:
         """The verify head (`VerifyHead`): the installed model's own
@@ -4860,7 +4888,11 @@ class ModelRunner:
             and not batch.is_dummy_run
             and not (will_align_draft and drafter.draft_kv_duplicates_propose)
         )
-        if run_compute_draft_kv:
+        served_drafts = (
+            self._served is not None
+            and getattr(self._served, "served_draft_ids", None) is not None
+        )
+        if run_compute_draft_kv and not served_drafts:
             drafter.compute_draft_kv(
                 get_forward_context().context.positions,
                 hidden_states,
@@ -5105,6 +5137,13 @@ class ModelRunner:
     ):
         """This step's drafts; a context-only producer only commits the target
         step and returns None."""
+        if (
+            self._served is not None
+            and getattr(self._served, "served_draft_ids", None) is not None
+        ):
+            # A served step that produced its next drafts itself (`StepOverrideModel`'s
+            # served handle): its result stands in for propose + prepare_draft_ids.
+            return self._served.served_draft_ids(batch.total_seqs_num)
         if self.drafter.context_kv_only:
             self._commit_target_step(batch, anchors)
             return None
