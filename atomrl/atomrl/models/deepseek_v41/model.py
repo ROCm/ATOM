@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: MIT
+# Copyright (c) 2023 DeepSeek
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
+#
+# Modified by Advanced Micro Devices, Inc.
+# Source: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/314113f8a7dadb388215396ba5fbee2c610a04d6/inference/model.py
 
 """DeepSeek-V4.1 text backbone as a trainable full-sequence PyTorch module.
 
@@ -807,8 +811,8 @@ class DSV41Stage(nn.Module):
     recompute alive at once (~86 GB at 16K positions on 8 layers). Parameter names keep the
     model's layer numbering, so a stage loads with `convert.load_released` as the whole model does.
 
-    `dtype` is what the release keeps in bf16 (most weights, norms, embedding); the fp32 tensors
-    (hc mixes, sinks, gate bias, ratio-2 compressor, head) are fp32 regardless.
+    Weights are in the release's dtypes: bf16, but for the hc mixes, sinks, gate bias, ratio-2
+    compressor and head, which are fp32.
 
     `ffn(spec)` builds each layer's MoE in place of the reference one (whose experts every rank
     would hold); `engram_on_host` keeps the Engram tables out of the module state, in host
@@ -824,7 +828,6 @@ class DSV41Stage(nn.Module):
         end: int | None = None,
         token_map: Tensor | None = None,
         quant: QuantPoints | None = None,
-        dtype: torch.dtype = torch.bfloat16,
         recompute: bool = False,
         ffn: Callable[[LayerSpec], nn.Module] | None = None,
         engram_on_host: bool = False,
@@ -860,7 +863,7 @@ class DSV41Stage(nn.Module):
                 raise ValueError("an engram model needs the compressed token map")
             self.hasher = EngramHasher(cfg, self.layout, token_map)
         previous = torch.get_default_dtype()
-        torch.set_default_dtype(dtype)
+        torch.set_default_dtype(torch.bfloat16)
         try:
             if self.pre_process:
                 self.embed = nn.Embedding(cfg.vocab_size, cfg.dim)
@@ -939,7 +942,6 @@ class DSV41Model(DSV41Stage):
         cfg: DSV41Config,
         token_map: Tensor | None = None,
         quant: QuantPoints | None = None,
-        dtype: torch.dtype = torch.bfloat16,
         recompute: bool = False,
         ffn: Callable[[LayerSpec], nn.Module] | None = None,
         engram_on_host: bool = False,
@@ -951,7 +953,6 @@ class DSV41Model(DSV41Stage):
             cfg.n_layers,
             token_map,
             quant,
-            dtype,
             recompute,
             ffn,
             engram_on_host,

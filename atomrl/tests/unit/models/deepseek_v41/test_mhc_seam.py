@@ -196,6 +196,30 @@ def test_the_packed_hc_fn_follows_the_weight(seams):
     assert len(packs) == first + 1
 
 
+def test_a_packed_hc_fn_goes_to_the_seam_with_its_flag(monkeypatch):
+    """As ATOM packs at the release's width: the seam takes the packed weight for the fp32 one."""
+    calls, fns = [], []
+    contract = _contract(calls)
+
+    def seam(residual, pre_mix, fn, *args, w_preshuffle_bf16, **kwargs):
+        fns.append((fn.dtype, w_preshuffle_bf16))
+        return contract(residual, pre_mix, fn.float(), *args, **kwargs)
+
+    monkeypatch.setattr(ops, "_atom_mhc_seam", lambda: (seam, lambda fn: fn.bfloat16()))
+    model, ids = _model(), _ids(8)
+    with torch.no_grad():
+        for block in model.layers.values():  # weights the packing keeps
+            for fn in (block.hc_attn_fn, block.hc_ffn_fn):
+                fn.copy_(fn.bfloat16())
+        with ops.forward_only(True):
+            want = model(ids)
+            monkeypatch.setattr(ops, "LOGPROB_MHC", "atom")
+            got = model(ids)
+
+    assert fns == [(torch.bfloat16, True)] * (2 * len(model.layers))
+    assert torch.equal(got, want)
+
+
 def test_a_weight_written_through_data_is_packed_again(seams):
     """As an optimizer writes one: neither its address nor its version tells."""
     _, packs = seams

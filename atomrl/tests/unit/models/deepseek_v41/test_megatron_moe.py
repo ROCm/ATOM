@@ -2,6 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
+import dataclasses
 import gc
 import types
 import weakref
@@ -11,6 +12,7 @@ import torch
 from atomrl.models.deepseek_v41.expert_replicas import copy_table, plan_replicas
 from atomrl.models.deepseek_v41.megatron_moe import (
     MegatronMoE,
+    moe_config,
     moe_keys,
     moe_state_from_reference,
     plan_layers,
@@ -149,6 +151,12 @@ def test_routes_drive_the_routers_replay_for_that_call_only():
         assert seen[1][0] is None
     finally:
         RouterReplay.clear_global_router_replay_instances()
+
+
+def test_unnormalized_topk_weights_are_refused():
+    cfg = dataclasses.replace(_config((600,)), norm_topk_prob=False)
+    with pytest.raises(ValueError, match="norm_topk_prob"):
+        moe_config(cfg, ep=1)
 
 
 def test_routes_need_a_router_built_for_replay():

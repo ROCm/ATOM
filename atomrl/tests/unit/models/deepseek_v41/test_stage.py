@@ -52,6 +52,14 @@ def _ids(seed):
     )
 
 
+def test_a_token_map_of_another_vocabulary_is_refused():
+    """One id fewer shifts every id after it, and their hashes read other table rows."""
+    size = TINY["engram_compressed_vocab_size"]
+    for ids in (size - 1, size + 1):
+        with pytest.raises(ValueError, match=f"has {ids} compressed ids"):
+            DSV41Model(_config(_rows()), token_map=torch.arange(200) % ids)
+
+
 def _grads(module):
     return {
         n: p.grad.clone() for n, p in module.named_parameters() if p.grad is not None

@@ -161,6 +161,9 @@ class DSV41Config:
             ),
             original_layer_ids=tuple(range(n)),
         )
+        gate_temp = t.get("gate_temp")
+        if gate_temp is not None and float(gate_temp) != 1.0:
+            raise ValueError(f"gate_temp {gate_temp} is not implemented, only 1")
         cfg.validate()
         return cfg
 
@@ -216,6 +219,10 @@ class DSV41Config:
             raise ValueError(
                 f"CSA2 compress ratios must be 0, 1 or 2, got {self.compress_ratios}"
             )
+        if self.n_shared_experts != 1:
+            raise ValueError(
+                f"V4.1 has one shared expert a layer, got {self.n_shared_experts}"
+            )
         for i in (*self.kv_source_layers, *self.index_source_layers):
             if not 0 <= i < self.n_layers or self.compress_ratios[i] == 0:
                 raise ValueError(
@@ -234,10 +241,6 @@ class DSV41Config:
                         f"layer {s.layer} (ratio {s.compress_ratio}) shares the {name} source "
                         f"layer {src} with ratio {self.compress_ratios[src]}"
                     )
-            if s.mode is AttnMode.REINDEX and s.kv_source is None:
-                raise ValueError(
-                    f"reindex layer {s.layer} has no index-key owner before it"
-                )
         cand = self.candidate_source_layer
         if cand >= 0 and (cand >= self.n_layers or cand not in self.kv_source_layers):
             raise ValueError(

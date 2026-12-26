@@ -10,7 +10,7 @@ starts at zero, so until the first update an adapted model computes what the bas
 for bit. The adapter reads what the base GEMM reads: where the base quantizes its input to FP8
 (``QLinear.act_fp8``), the adapter takes the same quantized input. That is what a rollout
 engine whose fused kernels hand the projection an MXFP8 input can give the adapter, and it
-makes a merged weight compute exactly what base and adapter do.
+makes a merged weight compute what base and adapter do, up to its BF16 rounding.
 
 Targets are named as in the released checkpoint, relative to a layer. ``attn.wo_a`` maps head
 group g through rows [g * o_lora_rank, (g + 1) * o_lora_rank) of its weight; its adapter splits
@@ -359,6 +359,11 @@ def _attach_routed(ffn: nn.Module, spec: LoRASpec, layer: str) -> None:
             f"layer {layer}: LoRA on {ROUTED_EXPERTS} does not take expert replicas"
         )
     w = experts.linear_fc1.weight0
+    if w.is_cuda and spec.rank % 8:
+        raise ValueError(
+            f"layer {layer}: LoRA on {ROUTED_EXPERTS} needs a rank that is a multiple of 8 on a GPU, "
+            f"got {spec.rank}: the grouped GEMM takes strides of 16 bytes"
+        )
     inter2, dim = w.shape
     RoutedExpertLoRA(
         ffn.n_local,

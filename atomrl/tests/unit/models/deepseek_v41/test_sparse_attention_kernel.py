@@ -32,7 +32,7 @@ def _inputs(case, dtype=torch.float32, b=2, s=5, h=4, n=24, t=40, d=32, seed=0):
         idx[:, :, 1::2] = idx[:, :, ::2]
     elif case == "empty-rows":
         idx[0, 1] = -1
-        idx[1, 4] = -1
+        idx[-1, 4] = -1
     elif case == "large-sink":
         sink = sink * 20
     elif case == "no-empty-slots":
@@ -66,6 +66,38 @@ def test_the_kernels_are_the_fp32_gather(case):
         torch.testing.assert_close(
             g, w, rtol=1e-4, atol=1e-5, msg=lambda m, name=name: f"{name}: {m}"
         )
+
+
+@pytest.mark.skipif(DEVICE == "cpu", reason="the interpreter has no bf16 dot")
+@pytest.mark.parametrize(
+    "shape",
+    [
+        pytest.param({}, id="small"),
+        pytest.param(
+            {"b": 2, "s": 32, "h": 64, "n": 700, "t": 640, "d": 512},
+            id="release-heads",
+        ),
+    ],
+)
+@pytest.mark.parametrize("case", ["random", "repeated", "empty-rows"])
+def test_bf16_inputs_cost_no_more_than_their_rounding(case, shape):
+    """The model's dtype. P and dS are rounded to bf16 before the dots, so the kernels are off the
+    fp32 gather of the same bf16 inputs by a few bf16 roundings (2^-9 each)."""
+    from atomrl.models.deepseek_v41.kernels.sparse_attention import sparse_attention
+
+    q, kv, sink, idx = _inputs(case, dtype=torch.bfloat16, **shape)
+    scale = q.size(-1) ** -0.5
+    dout = torch.randn(q.shape, generator=torch.Generator().manual_seed(1))
+    dout = dout.to(DEVICE, torch.bfloat16)
+    want, want_grads = _run(ops._sparse_attention, q, kv, sink, idx, scale, dout)
+    got, got_grads = _run(sparse_attention, q, kv, sink, idx, scale, dout)
+
+    for name, g, w in zip(
+        ("out", "dq", "dkv", "dsink"), (got, *got_grads), (want, *want_grads)
+    ):
+        assert g.dtype == w.dtype, name
+        error = (g.double() - w.double()).norm() / w.double().norm()
+        assert error < 1e-2, f"{name}: {error:.2e}"
 
 
 def test_a_row_with_no_slot_outputs_zero_and_passes_no_gradient():

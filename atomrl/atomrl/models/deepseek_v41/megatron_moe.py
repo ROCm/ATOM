@@ -43,6 +43,10 @@ def moe_config(
 ):
     """The TransformerConfig a V4.1 MoELayer is built from (only the MoE-relevant fields mean
     anything; the attention fields are placeholders Megatron's validation wants)."""
+    if not cfg.norm_topk_prob:
+        raise ValueError(
+            "norm_topk_prob false: Megatron's sqrtsoftplus router always normalizes the top-k weights"
+        )
     from megatron.core.transformer.transformer_config import TransformerConfig
 
     kwargs = {
@@ -61,8 +65,7 @@ def moe_config(
         "num_moe_experts": cfg.n_routed_experts,
         "moe_ffn_hidden_size": cfg.moe_inter_dim,
         "moe_router_topk": cfg.n_activated_experts,
-        "moe_shared_expert_intermediate_size": cfg.moe_inter_dim * cfg.n_shared_experts
-        or None,
+        "moe_shared_expert_intermediate_size": cfg.moe_inter_dim,
         "moe_router_pre_softmax": True,
         "moe_router_score_function": cfg.score_func,
         "moe_router_enable_expert_bias": True,

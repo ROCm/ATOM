@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: MIT
+# Copyright (c) 2023 DeepSeek
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
+#
+# Modified by Advanced Micro Devices, Inc.
+# Source: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/blob/314113f8a7dadb388215396ba5fbee2c610a04d6/inference/engram.py
 
 """Engram for training: the n-gram hash ids of a whole sequence, and the gated residual write.
 
@@ -128,11 +132,12 @@ class EngramHasher(nn.Module):
 
     def __init__(self, cfg: DSV41Config, layout: EngramLayout, token_map: Tensor):
         super().__init__()
-        if (
-            token_map.numel()
-            and int(token_map.max()) + 1 > cfg.engram_compressed_vocab_size
-        ):
-            raise ValueError("token map ids exceed engram_compressed_vocab_size")
+        size = int(token_map.max()) + 1
+        if size != cfg.engram_compressed_vocab_size:
+            raise ValueError(
+                f"the token map has {size} compressed ids, engram_compressed_vocab_size is "
+                f"{cfg.engram_compressed_vocab_size}: every hash would read other table rows"
+            )
         self.layout = layout
         flat = [
             [p for per_ngram in layer for p in per_ngram] for layer in layout.primes

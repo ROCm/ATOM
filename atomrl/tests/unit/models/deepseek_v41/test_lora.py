@@ -141,7 +141,8 @@ def test_each_merged_weight_computes_what_its_adapter_does():
 
 def test_where_the_base_takes_fp8_inputs_the_adapter_takes_the_same():
     """What a rollout engine whose fused kernels hand the projection an MXFP8 input can give
-    the adapter; it also makes a merged weight compute exactly what base and adapter do.
+    the adapter; it also makes a merged weight compute what base and adapter do, up to
+    its BF16 rounding.
     """
     g = torch.Generator().manual_seed(11)
     layer = ops.QLinear(64, 48, act_fp8=True, dtype=torch.bfloat16)
@@ -666,3 +667,21 @@ def test_a_buffer_that_does_not_fit_the_layout_is_refused() -> None:
     with pytest.raises(ValueError, match="layout"):
         lora.routed_expert_factors(mods, [(0, torch.cat([buffer, buffer[:1]]))])
     assert lora.routed_expert_buffer(torch.nn.Linear(2, 2)) == (None, [])
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="the grouped GEMM is the GPU's"
+)
+def test_the_grouped_gemm_is_the_loop_over_the_experts():
+    """With an expert that got no row, and offsets copied without blocking."""
+    splits = [40, 0, 7, 81]
+    g = torch.Generator().manual_seed(12)
+    x = torch.randn(sum(splits), 16, generator=g).to("cuda", torch.bfloat16)
+    w = torch.randn(len(splits), 16, 48, generator=g).to("cuda", torch.bfloat16)
+    offs = lora._segment_offsets(splits, x.device)
+
+    got = lora._segment_mm(x, w, splits, offs)
+
+    assert offs.tolist() == [40, 40, 47, 128] and got.dtype == torch.bfloat16
+    want = lora._segment_mm(x.double(), w.double(), splits, None)
+    torch.testing.assert_close(got.double(), want, rtol=2e-2, atol=2e-2)

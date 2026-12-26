@@ -169,8 +169,9 @@ def _attach_host_tables(model, ckpt_dir: str, index: dict[str, str]) -> int:
 @torch.no_grad()
 def load_released(model, ckpt_dir: str, device: str | torch.device = "cpu") -> dict:
     """Fill `model` from the released checkpoint at `ckpt_dir`; Engram tables kept on the host
-    are mapped from the file instead. Returns counts and the names it left unused (other layers,
-    other ranks' experts, MTP, vision). Raises if a model tensor has no source."""
+    are mapped from the file instead. Returns the numbers of tensors loaded, mapped and unused, and
+    the kinds skipped altogether (MTP, vision). Raises if a model tensor has no source.
+    """
     from safetensors import safe_open
 
     with open(os.path.join(ckpt_dir, "model.safetensors.index.json")) as f:

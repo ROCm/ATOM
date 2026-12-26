@@ -19,6 +19,9 @@ query's dq. Each (query, slot)'s kv gradient -- as key and as value, over all he
 to its own fp32 row; the rows are put in kv-row order by a stable sort of the slot indices and
 summed one kv row at a time in that order, so the result does not depend on scheduling.
 d(attn_sink) is summed over the queries outside the kernel.
+
+AITER has a training backward of the same attention for DSv4 (`sparse_attention_dsv4_bwd`), over one
+sequence, with the forward's log-sum-exp passed in; the two could be merged there.
 """
 
 import torch

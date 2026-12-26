@@ -19,6 +19,10 @@ LoRA), are reductions over the positions done in torch.
 
 hc_post: a program per position, forward and backward.
 
+AITER's DSv4 mHC does not fit here: `mhc_pre_dsv4` collapses the copies with the pre-mix of the
+same residual, where V4.1 collapses with the one the sublayer before computed, and its backward and
+that of `mhc_post_dsv4` recompute in torch. AITER's V4.1 seam (`mega_mhc`) has no backward.
+
 Every sum runs in fp32 in the reference's order where it has one (hc_pre over the copies,
 hc_post over the residual copies); outputs in x's dtype are rounded once.
 """

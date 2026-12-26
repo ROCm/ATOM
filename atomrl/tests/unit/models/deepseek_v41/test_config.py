@@ -101,6 +101,17 @@ def test_slice_refuses_to_drop_a_source_a_kept_layer_reads(released, keep):
         released.slice(keep)
 
 
+@pytest.mark.parametrize(
+    "field, value, message",
+    [("n_shared_experts", 2, "one shared expert"), ("gate_temp", 0.5, "gate_temp")],
+)
+def test_a_field_the_model_does_not_implement_is_refused(field, value, message):
+    text = {**json.loads(_CONFIG.read_text())["text_config"], field: value}
+
+    with pytest.raises(ValueError, match=message):
+        DSV41Config.from_hf(text)
+
+
 def test_a_layer_sharing_a_source_of_another_ratio_is_rejected(released):
     bad = dict(json.loads(_CONFIG.read_text())["text_config"])
     bad["compress_ratios"] = list(bad["compress_ratios"])
