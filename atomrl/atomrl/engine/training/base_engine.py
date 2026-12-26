@@ -114,8 +114,13 @@ class BaseEngine:
 
     def get_per_tensor_param(
         self,
+        **kwargs,
     ) -> tuple[Generator[tuple[str, torch.Tensor], None, None], dict | None]:
-        """Yield ``(name, tensor)`` pairs and an optional peft config dict."""
+        """Yield ``(name, tensor)`` pairs and an optional peft config dict.
+
+        Pipeline exporters can use sink_rank or consumer_ranks to avoid
+        forwarding stages to ranks that will only drain the iterator.
+        Other engines ignore these hints."""
         raise NotImplementedError
 
     _export_sizes: tuple[int, int] | None = None
