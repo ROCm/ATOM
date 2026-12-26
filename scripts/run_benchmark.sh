@@ -2,9 +2,15 @@
 # Performance benchmark for ATOM serving
 # Usage: bash run_benchmark.sh [MODEL] [PORT] [ISL] [OSL] [CONCURRENCY] [PROMPT_MULTIPLIER] [PROFILE]
 #
+# PROMPT_MULTIPLIER controls num_prompts = concurrency * multiplier.
+#   - Use 1 for latency / TTFT / TPOT SLAs (avoids queue inflation when np ≫ concurrency).
+#   - Use 2–10 for saturated throughput sweeps (default 10).
+# LATENCY_MODE=1 forces PROMPT_MULTIPLIER=1 when the 6th arg is omitted.
+#
 # Examples:
-#   bash run_benchmark.sh /data/DeepSeek-R1-0528 8000 1024 1024 128          # normal
-#   bash run_benchmark.sh /data/DeepSeek-R1-0528 8000 1024 1024 64 2 1       # profile trace (conc*1 requests)
+#   bash run_benchmark.sh /data/DeepSeek-R1-0528 8000 1024 1024 128          # throughput (x10)
+#   LATENCY_MODE=1 bash run_benchmark.sh /data/DeepSeek-R1-0528 8000 8192 2048 32  # TTFT-accurate
+#   bash run_benchmark.sh /data/DeepSeek-R1-0528 8000 1024 1024 64 2 1       # profile trace
 #   bash run_benchmark.sh /data/DeepSeek-R1-0528 8000 1024 8192 32
 
 set -euo pipefail
@@ -14,7 +20,12 @@ PORT="${2:-8000}"
 ISL="${3:-1024}"
 OSL="${4:-1024}"
 CONCURRENCY="${5:-128}"
-PROMPT_MULTIPLIER="${6:-10}"
+if [[ "${LATENCY_MODE:-0}" == "1" ]]; then
+  DEFAULT_MULTIPLIER=1
+else
+  DEFAULT_MULTIPLIER=10
+fi
+PROMPT_MULTIPLIER="${6:-$DEFAULT_MULTIPLIER}"
 PROFILE="${7:-0}"
 _n=$(( $# < 7 ? $# : 7 ))
 shift "$_n" 2>/dev/null || true
