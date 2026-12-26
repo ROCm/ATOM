@@ -23,7 +23,9 @@ on the next run without a rebuild.
 
 ## Catalog
 
-Status as of 2026-11-26, on the release image above. *Validated*: passes against its
+Status as of 2026-11-26 (`unit-tests` and `unit-tests-dsv41-moe`: 2026-12-26), on the
+release image above. `unit-tests` ran with `--env MODEL_PATH=<a local Qwen3-8B>`, which one
+of its integration tests needs. *Validated*: passes against its
 references on the hardware shown. *Long run*: full-size, run on request, no recorded
 pass yet.
 
@@ -242,12 +244,19 @@ pass yet.
       <td></td>
     </tr>
     <tr>
-      <td rowspan="2">Repository</td>
+      <td rowspan="3">Repository</td>
       <td>AtomRL unit tests in the release image</td>
       <td><code>unit-tests</code></td>
       <td>1×8</td>
       <td>validated</td>
-      <td>5.0 min</td>
+      <td>37.3 min</td>
+    </tr>
+    <tr>
+      <td>DeepSeek-V4.1's experts on Megatron-Core with the DeepSeek-V4 patches</td>
+      <td><code>unit-tests-dsv41-moe</code></td>
+      <td>2 GPUs</td>
+      <td>validated</td>
+      <td>1.3 min</td>
     </tr>
     <tr>
       <td>GRPO on Qwen3-0.6B, one GPU (<a href="../configs/"><code>../configs/</code></a>)</td>
@@ -278,7 +287,7 @@ bash examples/run.sh compare <results-A> <results-B>
 
 | Tier | Contents | Time | Default |
 |---|---|---|---|
-| t0 | unit tests | 5–30 min | yes |
+| t0 | unit tests | 5–40 min | yes |
 | t1 | one-node smokes | 1.5–2 h | yes |
 | t2 | two-node smokes | 1 h | when the site file names two hosts |
 | long | full-size runs, or any example with `--full` | hours to days | on request |

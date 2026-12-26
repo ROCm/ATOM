@@ -21,8 +21,9 @@ release 镜像固定了 ROCm、PyTorch、AITER、ATOM、Megatron 和 vLLM 的版
 
 ## 示例清单
 
-截至 2026-11-26，在上面的 release 镜像上。*validated*：在所列硬件上按参考值通过。*长跑*：全尺寸运行，
-按需执行，尚无经 `run.sh` 记录的通过。
+截至 2026-11-26（`unit-tests` 和 `unit-tests-dsv41-moe` 为 2026-12-26），在上面的 release 镜像上。`unit-tests` 运行时给了
+`--env MODEL_PATH=<本地 Qwen3-8B>`，其中一个集成测试需要它。*validated*：在所列硬件上
+按参考值通过。*长跑*：全尺寸运行，按需执行，尚无经 `run.sh` 记录的通过。
 
 <table>
   <thead>
@@ -239,12 +240,19 @@ release 镜像固定了 ROCm、PyTorch、AITER、ATOM、Megatron 和 vLLM 的版
       <td></td>
     </tr>
     <tr>
-      <td rowspan="2">仓库</td>
+      <td rowspan="3">仓库</td>
       <td>release 镜像里的 AtomRL 单测</td>
       <td><code>unit-tests</code></td>
       <td>1×8</td>
       <td>validated</td>
-      <td>5.0 分钟</td>
+      <td>37.3 分钟</td>
+    </tr>
+    <tr>
+      <td>DeepSeek-V4.1 的专家层，跑在打了 DeepSeek-V4 补丁的 Megatron-Core 上</td>
+      <td><code>unit-tests-dsv41-moe</code></td>
+      <td>2 卡</td>
+      <td>validated</td>
+      <td>1.3 分钟</td>
     </tr>
     <tr>
       <td>Qwen3-0.6B GRPO，单卡（<a href="../configs/"><code>../configs/</code></a>）</td>
@@ -273,7 +281,7 @@ bash examples/run.sh compare <结果 A> <结果 B>
 
 | 层级 | 内容 | 耗时 | 默认运行 |
 |---|---|---|---|
-| t0 | 单测 | 5–30 分钟 | 是 |
+| t0 | 单测 | 5–40 分钟 | 是 |
 | t1 | 单机 smoke | 1.5–2 小时 | 是 |
 | t2 | 两机 smoke | 1 小时 | 站点文件写了两台机器时 |
 | long | 全尺寸运行，或任意示例加 `--full` | 数小时到数天 | 按需 |

@@ -136,6 +136,21 @@ and does not copy MILES implementation code.
 The file headers reproduce the BSD-3-Clause conditions and disclaimer of the
 Megatron-LM notice.
 
+## DeepSeek-V4.1-Flash model code
+
+- Upstream: <https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash>
+- Revision: `314113f8a7dadb388215396ba5fbee2c610a04d6`
+- License: MIT
+- Copyright: `Copyright (c) 2023 DeepSeek`
+- Source: `inference/`, and the top-level `config.json`
+- Local files:
+  - `atomrl/atomrl/models/deepseek_v41/engram.py` (adapted)
+  - `atomrl/atomrl/models/deepseek_v41/model.py` (adapted)
+  - `atomrl/tests/unit/models/deepseek_v41/reference/` (test copy, with the
+    license text in `LICENSE`)
+  - `atomrl/tests/unit/models/deepseek_v41/fixtures/config.json` (test copy of
+    `config.json`)
+
 ## Lumen-RL plugin adapter updates
 
 - Upstream: <https://github.com/ZhangDanyang-AMD/Lumen-RL>
