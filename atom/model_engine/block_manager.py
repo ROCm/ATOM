@@ -882,6 +882,10 @@ class BlockManager:
             self.swa.invalidate(block_id)
         return block_id
 
+    def _require_page_unit(self) -> None:
+        if not self._ensure_page_units(1):
+            raise AssertionError("No PAGE unit available for a fresh KV block")
+
     def disown_claimed_prefix(self, seq: Sequence, keep_blocks: int = 0) -> bool:
         """Make this seq's claimed canonical prefix private, in place.
 
@@ -1765,7 +1769,7 @@ class BlockManager:
           block there is one more unit. A cached-free tail block is not:
           claiming it and allocating a fresh one cost the same unit.
         * When the boundary image is in HBM, `allocate` pins that image
-          (`begin_restore`) before `_fresh_block`. The hit checkpoint is not
+          (`begin_restore`) before allocating fresh blocks. The hit checkpoint is not
           the one pinned, and a tier load pins nothing in HBM at all.
 
         Demand is the probe's `num_new_blocks` plus the in-use tail, which is
@@ -2582,9 +2586,10 @@ class BlockManager:
                 seq,
                 self._state_resume_hash(seq, seq.offload_joint.boundary_hash, hit_hash),
             )
-        self.kv.prepare(self.num_pool_blocks(len(seq)) - len(seq.block_table))
-        for _ in range(len(seq.block_table), self.num_pool_blocks(len(seq))):
-            seq.block_table.append(self._fresh_block())
+        count = self.num_pool_blocks(len(seq)) - len(seq.block_table)
+        self.kv.prepare(count)
+        if count:
+            self.kv.append_fresh(seq.block_table, count, self._require_page_unit)
         seq.num_cached_tokens = num_cached_blocks * hbs
 
         # Per-request cache: claim this seq's slot indices from the
@@ -2766,7 +2771,7 @@ class BlockManager:
             # Neither tier can produce it. Reachable rather than defensive:
             # the tier's index is optimistic (`hashes` means "was stored once"),
             # and an HBM checkpoint can be unindexed between `can_allocate` and
-            # here by another seq's `_fresh_block` in the same pass. Disown the
+            # here by another seq's fresh allocation in the same pass. Disown the
             # boundary -- blocks stay claimed and the forward recomputes.
             self.state_gate_lost_boundary += 1
             return False

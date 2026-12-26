@@ -211,6 +211,74 @@ class TestDisownClaimedPrefix:
 
 
 class TestAllocateDeallocate:
+    @pytest.mark.parametrize("policy", ["lru", "slru"])
+    def test_fresh_suffix_uses_scalar_hooks_only_for_slru(
+        self, seq_factory, monkeypatch, policy
+    ):
+        from unittest.mock import patch
+
+        monkeypatch.setenv("ATOM_PREFIX_CACHE_POLICY", policy)
+        bm = BlockManager(MockConfig(num_kvcache_blocks=12, enable_prefix_caching=True))
+        pool = bm.kv
+        seq = seq_factory([44] * 40)
+        with (
+            patch.object(pool, "pop", wraps=pool.pop) as pop,
+            patch.object(pool, "allocate", wraps=pool.allocate) as allocate,
+        ):
+            assert bm.allocate(seq)
+        assert list(seq.block_table) == list(range(10))
+        assert pop.call_count == allocate.call_count == (10 if policy == "slru" else 0)
+        bm.deallocate(seq)
+
+    def test_fresh_suffix_preserves_pop_order_and_evictions(self, seq_factory):
+        bm = BlockManager(MockConfig(num_kvcache_blocks=12, enable_prefix_caching=True))
+        pool = bm.kv
+        order = [8, 3, 6, 9, 1, 7, 5, 2, 4, 0]
+        for i in order:
+            pool.allocate(i)
+            pool.publish(i, 100 + i, array.array("i", [i] * 4))
+            pool.free(i)
+
+        seq = seq_factory([44] * 40)
+        assert bm.allocate(seq)
+        # Vacant heap first, then cached victims in release order.
+        assert list(seq.block_table) == [10, 11, *order[:8]]
+        assert all(pool.lookup(100 + i) == -1 for i in order[:8])
+        assert pool.blocks_evicted == 8
+        assert all(pool.lookup(100 + i) == i for i in order[8:])
+        bm.deallocate(seq)
+        assert pool.num_free == 12
+
+    def test_fresh_failure_preserves_partial_table(self, seq_factory):
+        bm = BlockManager(MockConfig(num_kvcache_blocks=9))
+        seq = seq_factory([44] * 40)
+        with pytest.raises(AssertionError, match="No PAGE unit"):
+            bm.allocate(seq)
+        assert list(seq.block_table) == list(range(9))
+        bm.deallocate(seq)
+        assert bm.kv.num_free == 9
+
+    def test_fresh_allocation_preserves_custom_pool_hooks(self, seq_factory):
+        from atom.model_engine.block_pool import BlockPool
+
+        calls = []
+
+        class CustomPool(BlockPool):
+            def prepare(self, count):
+                calls.append(("prepare", count))
+
+            def allocate(self, block_id):
+                calls.append(("allocate", block_id))
+                return super().allocate(block_id)
+
+        connector = SimpleNamespace(
+            make_block_pool=lambda cfg, n, **kw: CustomPool(n, **kw)
+        )
+        bm = BlockManager(MockConfig(num_kvcache_blocks=12), kv_connector=connector)
+        seq = seq_factory([44] * 40)
+        assert bm.allocate(seq)
+        assert calls == [("prepare", 10)] + [("allocate", i) for i in range(10)]
+
     def test_allocate_populates_block_table(self, block_manager, seq_factory):
         seq = seq_factory([1, 2, 3, 4])
         block_manager.allocate(seq)
