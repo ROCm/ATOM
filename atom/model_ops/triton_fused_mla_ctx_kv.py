@@ -88,6 +88,8 @@ def _fused_mla_ctx_kv_kernel(
     IS_NEOX: tl.constexpr,
     APPLY_SCALE: tl.constexpr,
 ):
+    # FP32 as in eager Triton; under torch.compile Inductor passes FP64.
+    eps = tl.cast(eps, tl.float32)
     token = tl.program_id(0)
     slot = tl.load(slot_mapping_ptr + token).to(tl.int64)
     # slot < 0 marks a padded / non-owned row; concat_and_cache_mla returns

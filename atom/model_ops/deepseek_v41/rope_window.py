@@ -986,6 +986,9 @@ def _norm_rope_window_snapshot_kernel(
     `_mxfp8_quant_op`; the KV chain shares `_quantized_values` and `_store_ring`
     with the unfused attention path.
     """
+    # FP32 as in eager Triton; under torch.compile Inductor passes FP64.
+    eps_q = tl.cast(eps_q, tl.float32)
+    eps_kv = tl.cast(eps_kv, tl.float32)
     dim = tl.arange(0, D)
     activation = kv.dtype.element_ty
     token = tl.program_id(0).to(tl.int64)
@@ -1078,6 +1081,8 @@ def _norm_q_mxfp8(
     SPLIT_Q: tl.constexpr,
     Q_AMAX_FLOOR: tl.constexpr,
 ):
+    # FP32 as in eager Triton; under torch.compile Inductor passes FP64.
+    eps_q = tl.cast(eps_q, tl.float32)
     groups: tl.constexpr = BLOCK_KQ // 32
     cols = tl.arange(0, BLOCK_KQ)
     mask = cols < KQ

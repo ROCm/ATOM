@@ -573,6 +573,8 @@ def _fused_draft_kv_tail_kernel(
     # One program per output row. The grid is flat over (stage, token) in that
     # order, so `row` IS the stage-major output row: the transpose the cat used
     # to do is this indexing, and the store below needs no stride.
+    # FP32 as in eager Triton; under torch.compile Inductor passes FP64.
+    eps = tl.cast(eps, tl.float32)
     row = tl.program_id(0)
     stage = row // width
     token = row % width
