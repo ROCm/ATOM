@@ -15,6 +15,8 @@ import pytest
 
 from atom.kv_transfer.disaggregation.base import KVConnectorBase
 from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+from atom.kv_transfer.disaggregation.pd_producer import pd_roles
+from atom.plugin.host_framework import HOST_FRAMEWORK_CONNECTOR
 
 
 def _config(kv_transfer_config, *, hf_config=None):
@@ -46,6 +48,29 @@ def pool_backend(monkeypatch):
     }
     monkeypatch.setitem(KVConnectorFactory._registry, "pool_probe", entry)
     monkeypatch.setitem(KVConnectorFactory._aliases, "pool_probe", "pool_probe")
+
+
+@pytest.mark.parametrize("role", ["worker", "scheduler"])
+def test_a_host_frameworks_connector_declares_nothing_and_is_never_built(role):
+    """The registry answers as for a transport that is neither P/D nor an offload
+    tier; ATOM itself has no such connector to build."""
+    config = _config({"kv_connector": HOST_FRAMEWORK_CONNECTOR, "kv_role": "kv_both"})
+
+    assert _names(config) == [HOST_FRAMEWORK_CONNECTOR]
+    assert pd_roles(config) == (False, False)
+    assert not KVConnectorFactory.is_offload_backend(HOST_FRAMEWORK_CONNECTOR)
+    assert not KVConnectorFactory.reads_page_images(HOST_FRAMEWORK_CONNECTOR)
+    assert not KVConnectorFactory.topology_reads_block_regions(config)
+    assert not KVConnectorFactory.topology_region_readers_copy_whole_blocks(config)
+    assert KVConnectorFactory.pool_sharing(config) is None
+    assert not KVConnectorFactory.topology_uses_pd_staging(config.kv_transfer_config)
+    assert not KVConnectorFactory.topology_moves_nvfp4_pages(config)
+    assert not KVConnectorFactory.topology_moves_own_dtype_draft(config)
+    assert KVConnectorFactory.topology_mha_page_region_restrictors(config) == ()
+    assert KVConnectorFactory.kv_budget_reserve_bytes(config) == 0
+    assert not KVConnectorFactory.loads_early(config)
+    with pytest.raises(RuntimeError, match="the framework ATOM is plugged into"):
+        KVConnectorFactory.create_connector(config, role=role)
 
 
 @pytest.mark.parametrize("kv_transfer_config", [None, {}])

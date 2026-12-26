@@ -29,6 +29,7 @@ from atom.model_engine.scheduler import (
 from atom.model_engine.sequence import Replay, Sequence, SequenceStatus
 from atom.model_engine.state_runtime import StateRuntime, StateTransfer
 from atom.model_ops.attentions.deepseek_v4_replay import state_replay_tokens
+from atom.plugin.host_framework import HOST_FRAMEWORK_CONNECTOR
 
 BLOCK = 4
 REPLAY = 3 + 2 * 2
@@ -198,6 +199,7 @@ def test_a_dspark_draft_counts_as_one_more_layer(monkeypatch):
         # blocks it reads; LMCache MP offload alone is the one that knows.
         {"kv_transfer_config": {"kv_connector": "moriio", "kv_role": "kv_both"}},
         {"kv_transfer_config": {"kv_connector": "lmcache_offload"}},
+        {"kv_transfer_config": {"kv_connector": HOST_FRAMEWORK_CONNECTOR}},
         # P/D plus LMCache MP offload: the P/D leg's loads do not know either.
         {
             "kv_transfer_config": {

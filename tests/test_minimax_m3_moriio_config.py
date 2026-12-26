@@ -8,6 +8,7 @@ import pytest
 from transformers import PretrainedConfig
 
 from atom.models.minimax_m3.config import validate_runtime_config
+from atom.plugin.host_framework import HOST_FRAMEWORK_CONNECTOR
 
 
 def check(**kw):
@@ -49,6 +50,7 @@ def test_other_layouts_over_moriio_are_refused(kw, match):
         {"kv_transfer_config": None},
         {"kv_transfer_config": {}},
         {"kv_transfer_config": {"kv_connector": "mooncake"}},
+        {"kv_transfer_config": {"kv_connector": HOST_FRAMEWORK_CONNECTOR}},
     ],
 )
 def test_the_layout_is_only_held_to_moriio(kw):
@@ -72,15 +74,3 @@ def test_moriio_inside_multi_still_enforces_the_layout():
             kv_transfer_config=multi,
             speculative_config=SimpleNamespace(draft_kv_dtype="bf16"),
         )
-
-
-def test_plugin_mode_skips_moriio_check(monkeypatch):
-    from atom import config as config_module
-
-    monkeypatch.setattr(config_module, "is_plugin_mode", lambda: True)
-    check(kv_cache_dtype="auto", index_cache_dtype="auto")
-    check(
-        kv_cache_dtype="auto",
-        index_cache_dtype="auto",
-        kv_transfer_config={"kv_connector": "NixlConnector"},
-    )

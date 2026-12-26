@@ -13,14 +13,24 @@ with no `model_dump`, so the field-by-field branch is the one that runs, and
 its defaults alone -- a load-failure policy and an empty extra-config --
 produced a truthy dict for a configuration naming no connector at all.
 
-Executed by AST extraction so CPU CI collects it with no vLLM present.
+The connector's name is not carried: it is vLLM's.
+
+No vLLM here, so CPU CI collects it: the translation is executed by AST extraction,
+and `Config` built through the plugin with the one vLLM import stubbed.
 """
 
 import ast
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from transformers import PretrainedConfig
+
+from atom.kv_transfer.disaggregation.pd_producer import pd_roles
+from atom.kv_transfer.disaggregation.types import kv_config_has_producer
+from atom.kv_transfer.offload.config import DEFAULT_MIN_LOAD_TOKENS
+from atom.plugin.host_framework import HOST_FRAMEWORK_CONNECTOR
 
 SOURCE = Path(__file__).resolve().parents[1] / "atom/plugin/config.py"
 
@@ -82,31 +92,116 @@ def test_an_empty_connector_name_is_off(empty):
     )
 
 
-def test_a_configured_connector_is_carried_through():
-    """The field exists so a model's own gate can see the name and decide."""
-    translated = _translate()(
-        _vllm_config(
-            _PydanticDataclassLike(kv_connector="LMCacheMPConnector", kv_role="kv_both")
+@pytest.mark.parametrize(
+    "name", ["AtomLMCacheOffloadConnector", "LMCacheMPConnector", "NixlConnector"]
+)
+@pytest.mark.parametrize("shape", ["dataclass", "dict", "model_dump"])
+def test_a_connector_is_carried_through_without_its_name(name, shape):
+    """The name is the host framework's, one ATOM's registry does not know or
+    knows as a backend of its own; everything else in the config is carried."""
+    original = {
+        "kv_connector": name,
+        "kv_role": "kv_producer",
+        "kv_load_failure_policy": "recompute",
+        "kv_connector_extra_config": {"a": 1},
+    }
+    given = {
+        "dataclass": _PydanticDataclassLike(**original),
+        "dict": original,
+        "model_dump": SimpleNamespace(model_dump=lambda: original),
+    }[shape]
+    translated = _translate()(_vllm_config(given))
+    assert translated == {**original, "kv_connector": HOST_FRAMEWORK_CONNECTOR}
+    assert original["kv_connector"] == name
+
+
+def _plugin_config(monkeypatch, transfer, *, v41=False):
+    """The plugin's ATOM `Config` for a small TP1 model, built as it is under vLLM
+    but for the V4.1 bridge, which imports vLLM, and the quantization parser."""
+    from atom import config as config_module
+    from atom.plugin import config as plugin_config
+    from atom.plugin import prepare
+
+    hf = PretrainedConfig(
+        architectures=["Qwen3ForCausalLM"],
+        num_hidden_layers=2,
+        num_attention_heads=8,
+        num_key_value_heads=8,
+        hidden_size=64,
+        max_position_embeddings=4096,
+    )
+    hf.model_type = "qwen3"
+    monkeypatch.setattr(config_module, "get_hf_config", lambda *a, **kw: hf)
+    monkeypatch.setattr(config_module, "get_generation_config", lambda _: None)
+    quant = SimpleNamespace(exclude_layers=[], compute_hash=lambda: "")
+    monkeypatch.setattr(config_module, "QuantizationConfig", lambda *a, **kw: quant)
+    monkeypatch.setattr(prepare, "_CURRENT_FRAMEWORK", "vllm")
+    bridge = SimpleNamespace(
+        is_deepseek_v41_vllm_config=lambda _config: v41,
+        v41_kv_cache_dtype=lambda _config: "bf16",
+    )
+    monkeypatch.setitem(sys.modules, "atom.plugin.vllm.deepseek_v41_bridge", bridge)
+    parallel = config_module.ParallelConfig()
+    parallel.rank, parallel.tensor_parallel_size = 0, 1
+    parallel.enable_expert_parallel = False
+    return plugin_config._generate_atom_config_from_vllm_config(
+        SimpleNamespace(
+            model_config=SimpleNamespace(model="unused", max_model_len=4096),
+            scheduler_config=SimpleNamespace(
+                max_num_batched_tokens=4096, max_num_seqs=8
+            ),
+            cache_config=SimpleNamespace(
+                gpu_memory_utilization=0.5,
+                block_size=16,
+                num_gpu_blocks=1024,
+                cache_dtype="bf16",
+                enable_prefix_caching=True,
+            ),
+            parallel_config=parallel,
+            compilation_config=SimpleNamespace(mode=0),
+            quant_config=None,
+            kv_transfer_config=transfer,
         )
     )
-    assert translated["kv_connector"] == "LMCacheMPConnector"
-    assert translated["kv_role"] == "kv_both"
-    assert translated
 
 
-def test_a_dict_is_carried_through_and_copied():
-    original = {"kv_connector": "NixlConnector", "kv_role": "kv_producer"}
-    translated = _translate()(_vllm_config(original))
-    assert translated == original
-    translated["kv_connector"] = "mutated"
-    assert original["kv_connector"] == "NixlConnector"
+@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer", "kv_both"])
+@pytest.mark.parametrize(
+    "name", ["AtomLMCacheOffloadConnector", "LMCacheMPConnector", "MultiConnector"]
+)
+def test_the_registry_answers_for_a_vllm_connector_without_its_name(
+    monkeypatch, name, role
+):
+    """What `Config` and its compile cache key ask the registry at TP1, with the
+    load threshold left to the connector: an answer, and one of no transport of
+    ATOM's own. What only asks whether there is a transport, or a producer, is
+    answered from the rest of the config."""
+    from atom.model_ops.minimax_m3 import tp1_prefill
+
+    monkeypatch.delenv("OFFLOAD_MIN_LOAD_TOKENS", raising=False)
+    monkeypatch.setenv("ATOM_M3_TP1_PREFILL", "1")
+    monkeypatch.setattr(tp1_prefill, "kernels_available", lambda: True)
+    config = _plugin_config(
+        monkeypatch, _PydanticDataclassLike(kv_connector=name, kv_role=role)
+    )
+    assert config.offload_min_load_tokens == DEFAULT_MIN_LOAD_TOKENS
+    assert config.compute_hash()
+    assert not tp1_prefill.path_enabled(config)
+    assert pd_roles(config) == (False, False)
+    assert config.kv_transfer_config["kv_role"] == role
+    assert kv_config_has_producer(config.kv_transfer_config) is (role == "kv_producer")
 
 
-def test_model_dump_is_used_when_the_object_offers_one():
+def test_no_connector_and_v41_leave_the_config_without_a_transport(monkeypatch):
+    """V4.1's transport is the platform's to gate, by its vLLM name."""
+    assert _plugin_config(monkeypatch, None).kv_transfer_config == {}
+    given = _PydanticDataclassLike(kv_connector="LMCacheMPConnector", kv_role="kv_both")
+    assert _plugin_config(monkeypatch, given, v41=True).kv_transfer_config == {}
+
+
+def test_model_dump_naming_no_connector_is_off():
     """A newer pydantic would take this branch; it must honour the same rule."""
-    dumped = {"kv_connector": "MooncakeConnector", "kv_role": "kv_both"}
     translate = _translate()
-    assert translate(_vllm_config(SimpleNamespace(model_dump=lambda: dumped))) == dumped
     assert (
         translate(
             _vllm_config(

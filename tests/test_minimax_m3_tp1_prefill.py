@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from transformers import PretrainedConfig
 
 from atom.model_ops.minimax_m3 import tp1_prefill as T
 
@@ -59,6 +60,50 @@ def test_path_needs_the_switch_a_tp1_producer_and_the_ops(ops, monkeypatch, over
     monkeypatch.setenv("ATOM_M3_TP1_PREFILL", "1")
     monkeypatch.setattr(T, "kernels_available", lambda: False)
     assert not T.path_enabled(_deployment(**over))
+
+
+@pytest.mark.parametrize("min_load", [None, "256"])
+def test_an_unknown_connector_stops_config_or_else_its_compile_key(
+    monkeypatch, min_load
+):
+    """Any model at TP1, not only M3: the path is a factor of every key. The offload
+    load threshold, when not set, follows the connector, and refuses it first."""
+    from atom import config as config_module
+
+    hf = PretrainedConfig(
+        architectures=["Qwen3ForCausalLM"],
+        num_hidden_layers=2,
+        num_attention_heads=8,
+        num_key_value_heads=8,
+        hidden_size=64,
+        max_position_embeddings=4096,
+    )
+    hf.model_type = "qwen3"
+    monkeypatch.setattr(config_module, "get_hf_config", lambda *a, **kw: hf)
+    monkeypatch.setattr(config_module, "get_generation_config", lambda _: None)
+    monkeypatch.setattr(config_module, "QuantizationConfig", lambda *a, **kw: None)
+    monkeypatch.setenv("ATOM_M3_TP1_PREFILL", "1")
+
+    def build():
+        return config_module.Config(
+            model="unused-local-config",
+            enforce_eager=True,
+            compilation_config=config_module.CompilationConfig(
+                level=0, use_cudagraph=False
+            ),
+            kv_transfer_config={"kv_connector": "NoSuchConnector"},
+        )
+
+    unknown = pytest.raises(ValueError, match="unknown KV connector 'NoSuchConnector'")
+    if min_load is None:
+        monkeypatch.delenv("OFFLOAD_MIN_LOAD_TOKENS", raising=False)
+        with unknown:
+            build()
+    else:
+        monkeypatch.setenv("OFFLOAD_MIN_LOAD_TOKENS", min_load)
+        config = build()
+        with unknown:
+            config.compute_hash()
 
 
 @pytest.mark.parametrize(
