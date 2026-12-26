@@ -154,3 +154,58 @@ def test_rollout_opts_into_the_trainers_gdn_state_dtype(
     mgr = object.__new__(ATOMReplicaManager)
     mgr.model_name = "some/model"
     assert mgr._gdn_state_overrides() == expected
+
+
+@pytest.mark.parametrize(
+    "hosts, trainer, in_env, expected",
+    [
+        (["a"], "b", None, "1"),
+        (["a"], "b", "0", "0"),
+        (["a", "b"], "a", None, "1"),
+        (["a"], "a", None, None),
+        (["a", "b"], None, None, None),
+    ],
+)
+def test_replicas_synced_over_rdma_from_another_host_keep_userptr_memory(
+    monkeypatch, hosts, trainer, in_env, expected
+):
+    """At 0, ATOM's default for its GPU workers, RCCL cannot register their buffers with the NIC.
+
+    ``hosts`` are the replicas', ``trainer`` that of the rank that sends the weights over RDMA,
+    if one does.
+    """
+    name = "HSA_USERPTR_FOR_PAGED_MEM"
+    monkeypatch.delenv(name, raising=False)
+    if in_env is not None:
+        monkeypatch.setenv(name, in_env)
+    remote, ray = Mock(), ModuleType("ray")
+    ray.remote, ray.get = lambda cls: remote, lambda refs: refs
+    ray.get_runtime_context = lambda: SimpleNamespace(
+        get_job_id=lambda: "job", get_node_id=lambda: "a"
+    )
+    monkeypatch.setitem(sys.modules, "ray", ray)
+    monkeypatch.setitem(
+        sys.modules,
+        "ray.util.scheduling_strategies",
+        SimpleNamespace(NodeAffinitySchedulingStrategy=Mock()),
+    )
+    group = SimpleNamespace(
+        num_workers=len(hosts),
+        execute_all_sync=lambda method: [
+            {"node_id": host, "gpu_ids": [0]} for host in hosts
+        ],
+    )
+    sender = SimpleNamespace(
+        execute_rank_zero_sync=lambda method: {"node_id": trainer, "gpu_ids": [0]}
+    )
+    mgr = ATOMReplicaManager(
+        group, "test", {}, rdma_trainer=None if trainer is None else sender
+    )
+    monkeypatch.setattr(mgr, "_get_true_vocab_size", lambda: None)
+
+    mgr.create()
+
+    envs = [
+        call.kwargs["runtime_env"]["env_vars"] for call in remote.options.call_args_list
+    ]
+    assert [env.get(name) for env in envs] == [expected] * len(hosts)
