@@ -9,6 +9,7 @@ import functools
 import logging
 import threading
 import time
+from array import array
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -35,7 +36,7 @@ def _status_returns_tokens(adapter: Any) -> bool:
 
 
 def _prompt_tokens_and_hashes(
-    prompt: list[int] | HashedPrompt,
+    prompt: array | list[int] | HashedPrompt,
     *,
     end: int | None = None,
     chunk_size: int | None = None,
@@ -90,7 +91,7 @@ def _locked(method):
 
 @dataclass
 class _LookupState:
-    token_ids: list[int] | HashedPrompt
+    token_ids: array | list[int] | HashedPrompt
     hit: int | None = None
     retrieve_start: int | None = None
     retrieve_end: int | None = None
@@ -127,7 +128,7 @@ class _MPLookupClient(LookupClient):
         # lookup_id -> [request_id, prompt length, phase, future]
         self._async: dict[str, list] = {}
         # Prompts of submitted lookups not yet consumed, to free their locks.
-        self._async_tokens: dict[str, list[int]] = {}
+        self._async_tokens: dict[str, array | list[int] | HashedPrompt] = {}
         # Answered async hits. Kept here, not only in the adapter's result
         # cache, which `cleanup_lookup_result` clears by request ID.
         self._async_hits: dict[str, int] = {}
@@ -141,7 +142,9 @@ class _MPLookupClient(LookupClient):
         # Driver only: arrived requests whose lookup is not sent yet, in
         # arrival order. Each maps to a callable returning the prompt to look
         # up, or None once the request no longer wants a lookup.
-        self._offered: OrderedDict[str, Callable[[], list[int] | None]] = OrderedDict()
+        self._offered: OrderedDict[
+            str, Callable[[], array | list[int] | HashedPrompt | None]
+        ] = OrderedDict()
         # When each unconsumed async hit was answered (monotonic seconds).
         self._answered_at: dict[str, float] = {}
         self._max_unconsumed_hold_s = read_ttl_s * _UNCONSUMED_HOLD_TTL_FRACTION
@@ -190,7 +193,7 @@ class _MPLookupClient(LookupClient):
     def offer(
         self,
         lookup_id: str,
-        tokens: Callable[[], list[int] | None],
+        tokens: Callable[[], array | list[int] | HashedPrompt | None],
         request_configs: dict | None = None,
     ) -> bool:
         """Queue an arrived request's lookup for the driver. False if not queued."""
@@ -235,8 +238,9 @@ class _MPLookupClient(LookupClient):
                 ):
                     break
                 lookup_id, tokens = self._offered.popitem(last=False)
-            # Outside the lock: copying a long prompt takes milliseconds, and
-            # `submit` re-checks whether admission took the request meanwhile.
+            # Outside the lock: `client_chunk_hashes` hashes the whole prompt
+            # here. `submit` re-checks whether admission took the request
+            # meanwhile.
             token_ids = tokens()
             if token_ids is None:
                 continue
@@ -281,7 +285,7 @@ class _MPLookupClient(LookupClient):
     @_locked
     def submit(
         self,
-        token_ids: list[int],
+        token_ids: array | list[int] | HashedPrompt,
         lookup_id: str,
         request_configs: dict | None = None,
     ) -> bool:
@@ -552,7 +556,7 @@ class _MPLookupClient(LookupClient):
 
     def _free_lookup_locks(
         self,
-        prompt: list[int] | HashedPrompt,
+        prompt: array | list[int] | HashedPrompt,
         *,
         start: int,
         end: int,
@@ -609,7 +613,7 @@ class _MPLookupClient(LookupClient):
 
     def lookup(
         self,
-        token_ids: list[int],
+        token_ids: array | list[int] | HashedPrompt,
         lookup_id: str,
         request_configs: dict | None = None,
     ) -> int | None:
@@ -657,9 +661,7 @@ class _MPLookupClient(LookupClient):
             self._async_tokens.pop(lookup_id, None)
             self._answered_at.pop(lookup_id, None)
             async_hit = self._async_hits.pop(lookup_id, None)
-            stored = (
-                token_ids if isinstance(token_ids, HashedPrompt) else list(token_ids)
-            )
+            stored = token_ids if isinstance(token_ids, HashedPrompt) else token_ids[:]
             state = _LookupState(token_ids=stored)
             self._lookups[lookup_id] = state
             if async_hit is not None:

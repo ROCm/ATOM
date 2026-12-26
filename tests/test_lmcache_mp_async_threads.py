@@ -24,7 +24,6 @@ from wait_helpers import WAIT_S, wait_until
 from atom.kv_transfer.offload.chunked_scheduler import ChunkedOffloadSchedulerBase
 from atom.kv_transfer.offload.metadata import (
     LMCacheOffloadMetadata,
-    LMCacheReqMeta,
     SaveSpec,
 )
 from atom.kv_transfer.offload.mp import lookup as mp_lookup
@@ -33,7 +32,7 @@ from atom.kv_transfer.offload.mp import scheduler as mp_scheduler
 from atom.kv_transfer.offload.mp import worker as mp_worker
 from atom.kv_transfer.offload.mp.lookup_driver import _LockedAdapter
 from atom.model_engine.sequence import SequenceStatus
-from tests.lmcache_mp_support import bare_mp_scheduler
+from tests.lmcache_mp_support import bare_mp_scheduler, worker_request
 from tests.lmcache_mp_support import shipped_tokens as _shipped_tokens
 
 
@@ -453,7 +452,7 @@ class _RecordingAdapter(_WorkerAdapter):
 
 
 def _save(req_id, *, after_forward):
-    return LMCacheReqMeta(
+    return worker_request(
         req_id=req_id,
         token_ids=list(range(8)),
         block_ids=[10],
