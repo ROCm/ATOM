@@ -417,6 +417,8 @@ def test_output_capacity_follows_server_limit_and_warmup_floor(max_num_seqs):
             runner, 1024, use_spec=True, num_spec_tokens=5
         )
     request_capacity = max(max_num_seqs, 2)
+    assert processor.token_ids_cpu.capacity == request_capacity * 6
+    assert processor.logprobs_cpu.capacity is None
     assert processor._draft_token_ids_queue.capacity == request_capacity * 5
     assert processor.spec_status_queue.capacity == request_capacity * 2
     zeros.assert_called_once_with(
@@ -424,16 +426,6 @@ def test_output_capacity_follows_server_limit_and_warmup_floor(max_num_seqs):
     )
     assert processor.recv_draft_token_ids().size == 0
     assert processor.recv_spec_status() == (None, None)
-
-
-class _FakeGpuTensor:
-    """What send_to_cpu_async sees of a GPU tensor: `.to` makes a host copy."""
-
-    def __init__(self, values):
-        self.values = values
-
-    def to(self, device, non_blocking=False):
-        return self.values.clone()
 
 
 @pytest.fixture
@@ -465,51 +457,57 @@ def _record_alive_at(event, refs):
 def test_sampled_sources_are_held_until_recv_has_waited_on_copy_done(
     cpu_processor,
 ):
-    """The handle owns the GPU ids and logprobs until their copy is waited on."""
+    """The queues own the GPU ids and logprobs until each copy is waited on."""
     processor = cpu_processor
-    ids = _FakeGpuTensor(torch.tensor([3, 4], dtype=torch.int32))
-    logprobs = _FakeGpuTensor(torch.tensor([-0.5, -1.5]))
-    refs = [weakref.ref(ids), weakref.ref(logprobs)]
-    copy_done = mock.Mock()
-    seen = _record_alive_at(copy_done, refs)
+    ids = torch.tensor([3, 4], dtype=torch.int32)
+    logprobs = torch.tensor([-0.5, -1.5])
+    ids_ref, lp_ref = weakref.ref(ids), weakref.ref(logprobs)
     processor.send_to_cpu_async(
-        ids, processor.token_ids_cpu, mock.Mock(), copy_done, gpu_logprobs=logprobs
+        ids, processor.token_ids_cpu, mock.Mock(), gpu_logprobs=logprobs
     )
+    ids_seen = _record_alive_at(
+        processor.token_ids_cpu._pending[0].copy_done, [ids_ref]
+    )
+    lp_seen = _record_alive_at(processor.logprobs_cpu._pending[0].copy_done, [lp_ref])
     del ids, logprobs
-    assert all(ref() is not None for ref in refs)
+    assert ids_ref() is not None and lp_ref() is not None
 
     token_ids = processor.recv_async_output(processor.token_ids_cpu)
-    assert seen == [[True, True]]
-    assert all(ref() is None for ref in refs)
-    assert processor.token_ids_cpu == []
+    assert ids_seen == [[True]] and ids_ref() is None and lp_ref() is not None
+    assert not processor.token_ids_cpu
     assert token_ids.tolist() == [3, 4]
     assert processor.recv_logprobs().tolist() == [-0.5, -1.5]
+    assert lp_seen == [[True]] and lp_ref() is None
 
 
 def test_clean_waits_for_every_queued_copy_before_dropping_it(cpu_processor):
     processor = cpu_processor
-    ids = _FakeGpuTensor(torch.tensor([3, 4], dtype=torch.int32))
+    ids = torch.tensor([3, 4], dtype=torch.int32)
+    logprobs = torch.tensor([-0.5, -1.5])
     status = torch.tensor([[1, 1], [0, 0]], dtype=torch.int32)
     draft = torch.tensor([[7, 8], [9, 10]], dtype=torch.int32)
-    refs = [weakref.ref(t) for t in (ids, status, draft)]
-    copy_done = mock.Mock()
-    processor.send_to_cpu_async(ids, processor.token_ids_cpu, mock.Mock(), copy_done)
+    refs = [weakref.ref(t) for t in (ids, logprobs, status, draft)]
+    processor.send_to_cpu_async(
+        ids, processor.token_ids_cpu, mock.Mock(), gpu_logprobs=logprobs
+    )
     processor.spec_status_queue.send(status)
     processor.send_draft_token_ids_to_cpu(draft)
     events = [
-        copy_done,
+        processor.token_ids_cpu._pending[0].copy_done,
+        processor.logprobs_cpu._pending[0].copy_done,
         processor.spec_status_queue._pending[0].copy_done,
         processor._draft_token_ids_queue._pending[0].copy_done,
     ]
     seen = [_record_alive_at(event, refs) for event in events]
-    del ids, status, draft
+    del ids, logprobs, status, draft
 
     processor.clean()
     # Each copy is waited on exactly once, while its own source is held.
     for i, alive in enumerate(seen):
         assert len(alive) == 1 and alive[0][i]
     assert all(ref() is None for ref in refs)
-    assert processor.token_ids_cpu == []
+    assert not processor.token_ids_cpu
+    assert processor.recv_logprobs() is None
     assert processor.recv_spec_status() == (None, None)
     assert processor.recv_draft_token_ids().size == 0
 
@@ -563,20 +561,29 @@ def test_an_armed_runner_binds_the_draft_and_arms_the_ratio_verify(
     )
 
 
-def test_last_pp_stage_defers_ids_and_collects_them_in_order(monkeypatch):
+def test_last_pp_stage_defers_ids_and_collects_them_in_order(cpu_processor):
     """Over the IPC boundary the last stage returns PP_OUTPUT_PENDING first."""
-    done = SimpleNamespace(record=lambda: None, synchronize=lambda: None)
-    monkeypatch.setattr(runner_module.torch.cuda, "Event", lambda: done)
-    runner = SimpleNamespace(_pp_pending_out=[], structured_output=None)
+    forward_done = mock.Mock()
+    runner = SimpleNamespace(
+        _pp_pending_out=[],
+        structured_output=None,
+        tokenID_processor=cpu_processor,
+        forward_done_event=forward_done,
+    )
     defer = runner_module.ModelRunner._defer_pp_last_output
     for ids, tokens in (([7, 9], [11, 12]), ([8], [13])):
         pending = defer(runner, SimpleNamespace(req_ids=ids), torch.tensor(tokens))
         assert pending == runner_module.PP_OUTPUT_PENDING
+    assert forward_done.wait.call_args_list == [
+        mock.call(stream=cpu_processor.async_copy_stream),
+        mock.call(stream=cpu_processor.async_copy_stream),
+    ]
     first = runner_module.ModelRunner.pp_collect_output(runner)
     second = runner_module.ModelRunner.pp_collect_output(runner)
     assert (first.req_ids, first.token_ids) == ([7, 9], [(11,), (12,)])
     assert (second.req_ids, second.token_ids) == ([8], [(13,)])
     assert first.num_rejected.tolist() == [0, 0] and first.draft_token_ids is None
+    assert len(cpu_processor.token_ids_cpu._free) == 2
 
 
 @pytest.mark.parametrize("relay", [False, True])
@@ -762,48 +769,47 @@ def test_a_restore_after_a_post_forward_copy_does_not_wait_for_it():
     assert synced == [post]
 
 
-class _NoCopyTensor:
-    """A served step's output: already in host memory (its host mirror, readable once
-    `host_ready` completes). A D2H of it is a bug."""
-
-    def __init__(self, host_values):
-        self.host_ready = mock.Mock()
-        attach_host_mirror(self, host_values, self.host_ready)
-
-    def to(self, device, non_blocking=False):
-        raise AssertionError("a source in host memory must not be copied D2H")
-
-
 def test_a_source_in_host_memory_is_read_in_place_without_a_copy(cpu_processor):
     processor = cpu_processor
-    ids = _NoCopyTensor(torch.tensor([[5, 6], [7, 8]], dtype=torch.int32))
-    copy_done = mock.Mock()
-    processor.send_to_cpu_async(ids, processor.token_ids_cpu, mock.Mock(), copy_done)
+    ids = torch.zeros((2, 2), dtype=torch.int32)
+    host = torch.tensor([[5, 6], [7, 8]], dtype=torch.int32)
+    host_ready = mock.Mock()
+    ready = mock.Mock()
+    attach_host_mirror(ids, host, host_ready)
+    processor.send_to_cpu_async(ids, processor.token_ids_cpu, ready)
     assert len(processor.token_ids_cpu) == 1
+    ready.wait.assert_not_called()
     token_ids = processor.recv_async_output(processor.token_ids_cpu)
-    ids.host_ready.synchronize.assert_called_once()
-    copy_done.synchronize.assert_not_called()  # no copy was queued
+    host_ready.synchronize.assert_called_once()
+    host.fill_(0)
     assert token_ids.tolist() == [[5, 6], [7, 8]]
-    assert processor.token_ids_cpu == []
+    assert not processor.token_ids_cpu and not processor.token_ids_cpu._free
     assert processor.recv_logprobs() is None
 
 
 def test_a_logprob_request_keeps_its_d2h_even_from_a_host_source(cpu_processor):
     processor = cpu_processor
-    ids = _FakeGpuTensor(torch.tensor([3, 4], dtype=torch.int32))
-    ids.host_ready = mock.Mock()
+    ids = torch.tensor([3, 4], dtype=torch.int32)
+    host_ready = mock.Mock()
     attach_host_mirror(
-        ids, torch.tensor([9, 9], dtype=torch.int32), ids.host_ready
+        ids, torch.tensor([9, 9], dtype=torch.int32), host_ready
     )  # must be ignored
-    logprobs = _FakeGpuTensor(torch.tensor([-0.5, -1.5]))
-    copy_done = mock.Mock()
+    logprobs = torch.tensor([-0.5, -1.5])
+    ready = mock.Mock()
     processor.send_to_cpu_async(
-        ids, processor.token_ids_cpu, mock.Mock(), copy_done, gpu_logprobs=logprobs
+        ids, processor.token_ids_cpu, ready, gpu_logprobs=logprobs
     )
+    ids_done = processor.token_ids_cpu._pending[0].copy_done
+    lp_done = processor.logprobs_cpu._pending[0].copy_done
     assert processor.recv_async_output(processor.token_ids_cpu).tolist() == [3, 4]
-    copy_done.synchronize.assert_called_once()
-    ids.host_ready.synchronize.assert_not_called()
+    ids_done.synchronize.assert_called_once()
+    host_ready.synchronize.assert_not_called()
     assert processor.recv_logprobs().tolist() == [-0.5, -1.5]
+    lp_done.synchronize.assert_called_once()
+    assert ready.wait.call_args_list == [
+        mock.call(stream=processor.async_copy_stream),
+        mock.call(stream=processor.async_copy_stream),
+    ]
 
 
 def test_a_host_viewed_spec_status_is_received_from_host_memory(cpu_processor):
@@ -875,3 +881,127 @@ def test_shared_head_only_binds_picks_and_leaves_ratio_to_the_sampler(
     m.ModelRunner._bind_verify_head(runner)
     bind.assert_called_once_with(mock.ANY, 48)
     assert m.RejectionSampler.ids_agree(False, lossless) is agrees
+
+
+def test_batch_process_token_ids_1d_and_2d_sentinel_truncation():
+    fn = runner_module.tokenIDProcessor._batch_process_token_ids
+    for dtype in (torch.int32, torch.int64):
+        t1 = torch.tensor([101, -1, 5], dtype=dtype)
+        for src1 in (t1, t1.numpy()):
+            assert fn(src1) == [(101,), (-1,), (5,)]
+        t2 = torch.tensor(
+            [[10, -2, -1], [20, 21, 22], [-1, -1, -1], [30, -1, 99]], dtype=dtype
+        )
+        for src2 in (t2, t2.numpy()):
+            got = fn(src2)
+            assert got == [(10, -2), (20, 21, 22), (), (30,)]
+            assert all(
+                isinstance(t, tuple) and all(type(v) is int for v in t) for t in got
+            )
+        t3 = torch.tensor([[1, 2], [3, 4]], dtype=dtype)
+        assert fn(t3) == [(1, 2), (3, 4)] and fn(t3.numpy()) == [(1, 2), (3, 4)]
+    for shape, want in (((0,), []), ((0, 3), []), ((2, 0), [(), ()])):
+        assert fn(np.empty(shape, dtype=np.int32)) == want
+        assert fn(torch.empty(shape, dtype=torch.int32)) == want
+
+
+class _MustCopyToCpuTensor(torch.Tensor):
+    @classmethod
+    def __torch_function__(cls, func, types, args=(), kwargs=None):
+        if func is torch.Tensor.to:
+            return args[0].as_subclass(torch.Tensor).to(*args[1:], **(kwargs or {}))
+        raise AssertionError(f"undeferred path must call .to('cpu') before {func}")
+
+
+def test_prepare_sampled_ids_reuses_token_and_logprob_slots_and_handles_undeferred(
+    cpu_processor, monkeypatch
+):
+    proc = cpu_processor
+    proc.is_deferred_out = True
+    pinned, events = [], []
+    base_empty = torch.empty
+    monkeypatch.setattr(
+        torch,
+        "empty",
+        lambda *a, pin_memory=False, **kw: (
+            pinned.append(1) or base_empty(*a, **kw)
+            if pin_memory
+            else base_empty(*a, **kw)
+        ),
+    )
+    monkeypatch.setattr(
+        torch.cuda, "Event", lambda: events.append(mock.Mock()) or events[-1]
+    )
+    pack = runner_module.pack_token_logprobs
+
+    def batch(rids, lp=False):
+        return SimpleNamespace(
+            req_ids=rids, total_seqs_num=len(rids), return_logprobs=[lp] * len(rids)
+        )
+
+    lp0 = pack(
+        torch.tensor([[[-0.5], [-1.5], [-2.5]]]),
+        torch.empty((1, 3, 0), dtype=torch.int32),
+        torch.tensor([[1, 2, 3]], dtype=torch.int32),
+    )
+    ev0 = mock.Mock()
+    assert proc.prepare_sampled_ids(
+        batch([1], lp=True),
+        torch.tensor([[11, 12, -1]], dtype=torch.int32),
+        ev0,
+        lp0,
+    ) == ({}, None)
+    assert ev0.wait.call_args_list == [
+        mock.call(stream=proc.async_copy_stream),
+        mock.call(stream=proc.async_copy_stream),
+    ]
+    assert len(pinned) == 2 and len(events) == 2
+
+    # Step 1 grows logprobs width (k=0 -> k=1) and unpacks step 0 without aliasing.
+    lp1 = pack(
+        torch.tensor([[[-0.25, -1.0], [-0.5, -2.0], [-0.75, -3.0]]]),
+        torch.tensor([[[101], [102], [103]]], dtype=torch.int32),
+        torch.tensor([[1, 2, 3]], dtype=torch.int32),
+    )
+    out1, map1 = proc.prepare_sampled_ids(
+        batch([2], lp=True),
+        torch.tensor([[21, 22, 23]], dtype=torch.int32),
+        mock.Mock(),
+        lp1,
+    )
+    assert out1 == {1: (11, 12)} and map1 == {1: [(-0.5, 1), (-1.5, 2)]}
+    assert len(pinned) == 3 and len(events) == 2
+
+    # Step 2 exercises full capacity (4 * 3 = 12) without logprobs; Step 3 reuses slots.
+    out2, map2 = proc.prepare_sampled_ids(
+        batch([3, 4, 5, 6], lp=False),
+        torch.tensor(
+            [[31, -1, -1], [32, 33, -1], [34, 35, 36], [-1, -1, -1]], dtype=torch.int32
+        ),
+        mock.Mock(),
+        None,
+    )
+    assert out2 == {2: (21, 22, 23)} and map2 == {
+        2: [(-0.25, 1, 101, -1.0), (-0.5, 2, 102, -2.0), (-0.75, 3, 103, -3.0)]
+    }
+    out3, map3 = proc.prepare_sampled_ids(
+        batch([7], lp=True),
+        torch.tensor([[41, 42, -1]], dtype=torch.int32),
+        mock.Mock(),
+        lp0,
+    )
+    assert out3 == {3: (31,), 4: (32, 33), 5: (34, 35, 36), 6: ()} and map3 is None
+    assert len(pinned) == 3 and len(events) == 2
+    taken = proc.take_prev_output()
+    assert taken[0] == {7: (41, 42)} and taken[1] == {7: [(-0.5, 1), (-1.5, 2)]}
+
+    # Undeferred mode copies both ids and logprobs to CPU before host unpacking.
+    proc.is_deferred_out = False
+    dev_ids = torch.tensor([[7, -1, -1]], dtype=torch.int32).as_subclass(
+        _MustCopyToCpuTensor
+    )
+    dev_lp = lp0.clone().as_subclass(_MustCopyToCpuTensor)
+    u_ids, u_lp = proc.prepare_sampled_ids(
+        batch([9], lp=True), dev_ids, mock.Mock(), dev_lp
+    )
+    assert u_ids == {9: (7,)} and u_lp == {9: [(-0.5, 1)]}

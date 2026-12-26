@@ -38,32 +38,46 @@ def host_mirror(tensor) -> tuple[torch.Tensor, torch.cuda.Event] | None:
     return entry[1], entry[2]
 
 
+class _MirroredSlot:
+    __slots__ = ("host", "source")
+
+    def __init__(self, host, source: torch.Tensor):
+        self.host = host
+        self.source: torch.Tensor | None = source
+
+
 class _D2HSlot:
     def __init__(self, capacity: int, dtype: torch.dtype):
-        self.buffer = torch.empty(capacity, dtype=dtype, device="cpu", pin_memory=True)
-        self.buffer_array = self.buffer.numpy()
         self.copy_done = torch.cuda.Event()
-        self.shape = None
-        # (host_view, host_ready) when the source has a host mirror: no D2H copy is made.
         self.host = None
         # The tensor being copied, held until copy_done has been waited on.
         self.source: torch.Tensor | None = None
+        self._alloc(capacity, dtype)
+
+    def _alloc(self, capacity: int, dtype: torch.dtype) -> None:
+        self.capacity = capacity
+        self.dtype = dtype
+        self.buffer = torch.empty(capacity, dtype=dtype, device="cpu", pin_memory=True)
+        self.buffer_array = self.buffer.numpy()
+        self.shape = None
 
     def set_shape_from(self, source: torch.Tensor) -> None:
-        # Cache only the current views; changing batch size keeps the allocation.
-        if self.shape != source.shape:
-            self.shape = source.shape
+        # Cache the current views, growing only when count or dtype requires it.
+        if self.shape != source.shape or self.dtype != source.dtype:
             count = source.numel()
+            if self.dtype != source.dtype or self.capacity < count:
+                self._alloc(max(count, self.capacity, 1), source.dtype)
+            self.shape = source.shape
             self.tensor_view = self.buffer[:count].view(self.shape)
             self.array_view = self.buffer_array[:count].reshape(self.shape)
 
 
 class D2HQueue:
-    """Fixed-capacity slots, reused after their outputs have been received.
+    """Pinned host slots, reused after their outputs have been received.
 
-    Capacity counts tensor elements per slot. Only the owning runner thread
-    sends and receives. Subclasses customize _copy_output to detach their NumPy
-    outputs from pinned storage.
+    ``capacity`` bounds tensor elements per slot (``None`` grows slots on demand).
+    Only the owning runner thread sends and receives. Subclasses customize
+    _copy_output to detach their NumPy outputs from pinned storage.
 
     Each slot holds its source until the copy is known to have completed. The
     caching allocator does not see the side-stream read, so a source the caller
@@ -74,34 +88,45 @@ class D2HQueue:
     unchecked.
     """
 
-    def __init__(self, capacity: int, stream: torch.cuda.Stream):
+    def __init__(self, capacity: int | None, stream: torch.cuda.Stream):
         self.capacity = capacity
         self.stream = stream
         self._free: list[_D2HSlot] = []
-        self._pending: deque[_D2HSlot] = deque()
+        self._pending: deque[_D2HSlot | _MirroredSlot | None] = deque()
+
+    def __len__(self) -> int:
+        return len(self._pending)
+
+    def send_none(self) -> None:
+        """Queue an empty placeholder so optional transfers stay FIFO-aligned."""
+        self._pending.append(None)
 
     def send(
-        self, source: torch.Tensor, *, ready: torch.cuda.Event | None = None
+        self,
+        source: torch.Tensor,
+        *,
+        ready: torch.cuda.Event | None = None,
+        use_mirror: bool = True,
     ) -> torch.cuda.Event:
         """Enqueue a copy after ready, or after the caller's current stream;
         -> its ``copy_done``, valid until the copy is received: what a writer
         of ``source`` waits on where the source is a fixed address."""
-        if source.numel() > self.capacity:
+        if self.capacity is not None and source.numel() > self.capacity:
             raise ValueError(
                 f"D2H shape {tuple(source.shape)} exceeds capacity {self.capacity}"
             )
+        # Host mirror: read after its ready event with no D2H copy or slot allocation.
+        mirror = host_mirror(source) if use_mirror else None
+        if mirror is not None:
+            self._pending.append(_MirroredSlot(mirror, source))
+            return mirror[1]
         slot = self._free.pop() if self._free else None
-        if slot is None or slot.buffer.dtype != source.dtype:
-            slot = _D2HSlot(self.capacity, source.dtype)
+        if slot is None:
+            initial_cap = (
+                max(source.numel(), 1) if self.capacity is None else self.capacity
+            )
+            slot = _D2HSlot(initial_cap, source.dtype)
         slot.set_shape_from(source)
-        # Host mirror: read in place after its event, no D2H copy; the slot is still
-        # queued so results stay in FIFO order.
-        slot.host = host_mirror(source)
-        if slot.host is not None:
-            slot.source = source
-            self._pending.append(slot)
-            # no copy is enqueued: the mirror's own event is what the output waits on
-            return slot.host[1]
         producer = torch.cuda.current_stream() if ready is None else None
         with torch.cuda.stream(self.stream):
             if ready is None:
@@ -119,23 +144,27 @@ class D2HQueue:
         if not self._pending:
             return None
         slot = self._pending[0]
+        if slot is None:
+            self._pending.popleft()
+            return None
         output = self._read(slot)
         # The copy has completed; only now may the allocator reuse the source.
         slot.source = None
         self._pending.popleft()
-        self._free.append(slot)
+        if slot.host is None:
+            self._free.append(slot)
         return output
 
     def peek(self):
         """The oldest transfer's output, as ``receive`` returns it, left
         queued for the ``receive`` that consumes it."""
-        if not self._pending:
+        if not self._pending or self._pending[0] is None:
             return None
         return self._read(self._pending[0])
 
     def _read(self, slot):
         """``slot``'s output once it is readable: after the mirror's ready event for a
-        mirrored slot (read in place), after the copy event otherwise."""
+        mirrored slot, after the copy event otherwise."""
         if slot.host is not None:
             slot.host[1].synchronize()
             return self._copy_output(slot.host[0].numpy())
@@ -146,11 +175,15 @@ class D2HQueue:
         """Wait for every pending transfer, then drop its output and source."""
         while self._pending:
             slot = self._pending[0]
+            if slot is None:
+                self._pending.popleft()
+                continue
             # Mirrored slots have no copy in flight; wait on the mirror's ready event.
             (slot.copy_done if slot.host is None else slot.host[1]).synchronize()
             slot.source = None
             self._pending.popleft()
-            self._free.append(slot)
+            if slot.host is None:
+                self._free.append(slot)
 
     @staticmethod
     def _copy_output(array):
