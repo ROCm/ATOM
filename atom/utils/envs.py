@@ -740,9 +740,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("ATOM_STORE_STATE_DROP_SUPERSEDED", "0") == "1"
     ),
     # With it, over several DP ranks too. Needs ATOM_DP_SESSION_AFFINITY, which
-    # keeps a conversation's turns on one rank: only an image that ranks share
-    # (a common system prompt, a turn that children on other ranks fork from)
-    # can go while another rank wants it, and costs it a recompute. Off by default.
+    # keeps a conversation's turns on one rank when its requests carry a session
+    # id: then only an image that ranks share (a common system prompt, a turn
+    # that children on other ranks fork from) can go while another rank wants
+    # it. Without one, an image another rank would resume from can go too.
+    # Either costs that rank a recompute. Off by default.
     "ATOM_STORE_STATE_DROP_SUPERSEDED_DP": lambda: _flag_env(
         "ATOM_STORE_STATE_DROP_SUPERSEDED_DP"
     ),

@@ -1294,8 +1294,9 @@ class PagedStateCheckpointCoordinator:
         self.checkpoints_dropped = 0
         self.checkpoints_orphaned = 0
         # Per live request, by `id(seq)` like `_pending`: the image it resumed
-        # from (`begin_restore`) and the boundaries it stored
-        # (`take_checkpoint_ops`, `publish_midstep`). Taken by
+        # from (`begin_restore`) and the boundaries it queued for storing, or
+        # reached already stored or being stored (`take_checkpoint_ops`,
+        # `take_post_forward_ops`, `publish_midstep`). Taken by
         # `rerank_checkpoints`.
         self._resumed_from: dict[int, int] = {}
         self._stored_by: dict[int, list[int]] = {}

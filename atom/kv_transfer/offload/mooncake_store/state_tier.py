@@ -875,7 +875,8 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
                 # Every DP rank reads and writes the same image keys, and the
                 # policy sees only this engine's resumes: an image another
                 # rank resumes from would not count as shared. Session affinity
-                # leaves that to the images conversations share.
+                # leaves that to the images conversations share, and to
+                # conversations whose requests carry no session id.
                 logger.warning(
                     "Mooncake Store state tier: ATOM_STORE_STATE_DROP_SUPERSEDED "
                     "is off: %d DP ranks share the Store namespace, and the "
