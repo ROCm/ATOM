@@ -1948,6 +1948,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # PP stage boundary over HIP IPC (`pp_ipc.py`) on a MiniMax-M3 P/D prefill
     # producer at PP4 with one rank a stage on gfx950; 0 keeps NCCL everywhere.
     "ATOM_PP_IPC": lambda: os.getenv("ATOM_PP_IPC", "1") == "1",
+    # PP over the Mooncake Store with one rank a stage: the head also sends each
+    # batch's offload loads straight to the later stages, which start them on
+    # arrival instead of when their runner reaches the batch.
+    "ATOM_PP_STORE_LOAD_FANOUT": lambda: (
+        os.getenv("ATOM_PP_STORE_LOAD_FANOUT", "0") == "1"
+    ),
     # Engram: read the n-gram tables with a device kernel over UVA instead of
     # gathering them on the host. Each rank's shard stays in host memory,
     # page-locked (`engram.host_memory.pin_rows`), not copied to HBM; the

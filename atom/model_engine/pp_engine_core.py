@@ -21,6 +21,7 @@ from atom.kv_transfer.disaggregation.types import (
     KVConnectorOutput,
     connector_metadata_has_work,
 )
+from atom.kv_transfer.offload.pp_load_fanout import PPLoadFanout
 from atom.model_engine.engine_core import (
     HELD_POLL_S,
     EngineCore,
@@ -71,6 +72,21 @@ class PPEngineCoreProc(EngineCore):
         self._in_flight: deque = deque()
         # Stage load terminals land any time: the head also polls between launches.
         self._stages_push_load_terminals = stages_push_load_terminals(config)
+        # Each stage starts its share of a load as the head sends it.
+        self._pp_load_fanout = (
+            envs.ATOM_PP_STORE_LOAD_FANOUT and self._stages_push_load_terminals
+        )
+        if self.is_head and self._pp_load_fanout:
+            self.pp_transport.load_fanout = PPLoadFanout(
+                pc.pp_meta_addrs,
+                lambda: [entry[0] for entry in self._in_flight],
+                dp_rank=pc.data_parallel_rank,
+                engine_role=(
+                    ("decode" if config.disagg_is_decode else "prefill")
+                    if config.enable_rapidserve
+                    else "default"
+                ),
+            )
         self._pending_prefix_hash: deque = deque()
         bm = self.scheduler.block_manager
         # Deferring used to be off under SWA: the sliding window published its
@@ -534,6 +550,9 @@ class PPEngineCoreProc(EngineCore):
         async_last = getattr(self, "pp_last_async_out", False)
         if async_last:
             self.runner_mgr.call_func("set_pp_async_out", wait_out=True)
+        # Before any batch: a load the head sent ahead is then never started twice.
+        if self.kv_transfer_enabled and getattr(self, "_pp_load_fanout", False):
+            self.runner_mgr.call_func("start_pp_load_fanout", wait_out=True)
         unreported: deque = deque()
         try:
             while True:

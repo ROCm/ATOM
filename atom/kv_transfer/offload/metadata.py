@@ -262,6 +262,9 @@ class LMCacheOffloadMetadata(ConnectorMetadata):
         # Prefix hashes of superseded state images each holding worker removes
         # from the Store (`ATOM_STORE_STATE_DROP_SUPERSEDED`); no report back.
         self.state_removes: list[int] = []
+        # Loads the PP head also sent to the later stages ahead of this step
+        # (`pp_load_fanout`): a stage starts each from the first copy it gets.
+        self.fanned_out_loads: frozenset = frozenset()
 
     def add_request(self, meta: LMCacheReqMeta) -> None:
         self.requests.append(meta)

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Pipeline-parallel inter-stage CPU transport.
 #
-# Each PP stage runs as its own EngineCore process. Three control channels run
+# Each PP stage runs as its own EngineCore process. Four control channels run
 # over ZMQ (CPU); the hidden-state tensors themselves go GPU-to-GPU over NCCL
 # (see pp_comm.py), never here.
 #
@@ -19,6 +19,9 @@
 #                                                each downstream stage's poll,
 #                                                and where stages push, every
 #                                                stage's load terminals.
+#   loads      (head -> every downstream runner): a batch's offload loads, sent
+#                                                ahead of it (`PPLoadFanout`,
+#                                                ATOM_PP_STORE_LOAD_FANOUT).
 #
 # The objects moved here (ScheduledBatch, ScheduledBatchOutput, KVConnectorOutput)
 # are the same ones already pickled to broadcast to workers, so no bespoke wire
@@ -106,9 +109,14 @@ class PPStageTransport:
                 self._kv_status_send = self._ctx.socket(zmq.PUSH)
                 self._kv_status_send.connect(kv_status_addr)
 
+    # Head: sends each batch's offload loads ahead of it (`PPLoadFanout`).
+    load_fanout: Any = None
+
     # ---- head side ----------------------------------------------------------
     def send_metadata(self, batch: Any) -> None:
         """Head: broadcast the scheduled batch to every downstream stage."""
+        if self.load_fanout is not None:
+            self.load_fanout.publish(batch)
         payload = pickle.dumps(batch)
         for sock in self._meta_send:
             sock.send(payload, copy=False)
@@ -157,6 +165,8 @@ class PPStageTransport:
         self._token_send.send(pickle.dumps((tuple(req_ids), out)), copy=False)
 
     def close(self) -> None:
+        if self.load_fanout is not None:
+            self.load_fanout.close()
         for sock in self._meta_send:
             sock.close(linger=0)
         for sock in (

@@ -61,6 +61,7 @@ from atom.kv_transfer.disaggregation import (
     kv_config_has_producer,
 )
 from atom.kv_transfer.disaggregation.factory import warn_unsized_state_transfer_slots
+from atom.kv_transfer.offload.pp_load_fanout import PPLoadReceiver, load_fanout_addr
 from atom.metrics.gpu import GPUForwardMetrics, record_gpu_forward
 from atom.model_engine.capabilities import dp_lockstep, forward_dp_size
 from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
@@ -1058,6 +1059,8 @@ class ModelRunner:
     # (`_final_chunk_released`): a handed-off request's copy is relocated
     # just before that forward, and must still find its event.
     _final_chunk_ready: "dict[int, torch.cuda.Event] | None" = None
+    # A later PP stage on the Store, once its loop runs (`start_pp_load_fanout`).
+    _pp_load_fanout: PPLoadReceiver | None = None
     _final_chunk_released: "list[int] | tuple[()]" = ()
     _relocate_stream: "torch.cuda.Stream | None" = None
     _enforce_eager: bool = False
@@ -1636,6 +1639,9 @@ class ModelRunner:
         self.vision_embeddings.clear()
         if self.structured_compile_executor is not None:
             self.structured_compile_executor.shutdown(wait=True, cancel_futures=True)
+        fanout = self._pp_load_fanout
+        if fanout is not None:
+            fanout.close()  # first: it starts loads on the connector
         # 0. Join any offload connector's copy threads. Its ThreadPoolExecutors
         #    are non-daemon, so leaving them running wedges interpreter shutdown
         #    or races an in-flight copy against atexit. Must run BEFORE the KV
@@ -4998,6 +5004,22 @@ class ModelRunner:
             return None
         # None under enforce_eager: nothing was recorded.
         return self.req_graph
+
+    def start_pp_load_fanout(self) -> bool:
+        """The stage's engine loop runs: from now on the loads the PP head sends
+        ahead start here on arrival (`PPLoadReceiver`), and the connector's
+        per-step calls take the receiver's lock."""
+        pc = self.config.parallel_config
+        receiver = PPLoadReceiver(
+            load_fanout_addr(pc.pp_meta_addrs[pc.pipeline_parallel_rank]),
+            get_kvconnector().start_load_kv,
+        )
+        self.process_kvconnector_output = receiver.skipping_started(
+            self.process_kvconnector_output
+        )
+        self.async_proc_aggregation = receiver.locked(self.async_proc_aggregation)
+        self._pp_load_fanout = receiver
+        return True
 
     @torch.inference_mode()
     def process_kvconnector_output(self, connector_meta_output):
