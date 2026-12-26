@@ -438,7 +438,7 @@ port only atomesh can reach (see `docs/environment_variables.md`).
 | `POST` | `/flush_cache` | Flush cache across HTTP workers |
 | `GET` | `/get_loads` | Sample current worker loads |
 | `GET` | `/kv_events/sources` | With `--kv-events`: each followed worker rank's KV event stream and what it carried. A worker not followed, as with the engine's KV events off (`ATOM_KV_EVENTS_ENABLE`) or sources that cannot be read, has no row, as if not registered; the log says why |
-| `GET` | `/kv_storage/sources` | With `--kv-events`: each Mooncake Store the workers report offloading to and each store declared with `--kv-storage-source`, its readers, and each pool master's answer, asked meanwhile at `--mooncake-admin-port` or at the declared admin URL: tainted or not. Also whether the store's lookup breaker is open (`breaker_open`) and how long its last lookup took (`last_lookup_us`): `false` and `null` until a lookup, as at `--kv-storage-weight` 0 |
+| `GET` | `/kv_storage/sources` | With `--kv-events`: each Mooncake Store the workers report offloading to and each store declared with `--kv-storage-source`, its readers, and each pool master's answer, asked meanwhile at `--mooncake-admin-port` or at the declared admin URL: tainted or not. Also whether the store's lookup breaker is open (`breaker_open`) and how long its last lookup took (`last_lookup_us`): `false` and `null` until a lookup, as at `--kv-storage-weight` 0. Of a declared store also `rule_check`: its key rule against the block hashes its readers' engines publish, and the store asked for the blocks they stored |
 
 ## Load balancing
 
@@ -561,20 +561,57 @@ that cache the prefix of one group, as DeepSeek-V4.1 at TP1: such an engine writ
 object a block, under one prefix. An engine with a Store TP, a TP-sharded model or
 several prefix-cacheable groups loads a block only when every one of its prefixes holds
 it, and a rule names one: the router would count blocks that engine does not load.
-Nothing checks a declared rule against the engines: a wrong `seed`, `hash_algo` or
-`hash_block_size` shows as `miss` on every prompt. A request with a `cache_salt` is
-hashed by the engine with more than its tokens, and is asked by its tokens' keys, which
-the engine does not hold for it. A request that asks for prompt logprobs
-(`prompt_logprobs`, or `echo` with `logprobs` or `top_logprobs`) is served without the
-store, and is counted like any other. A worker that reads several stores, the one it
-reports and those declared that name it, is counted what the first of them that adds to
-its device gives it, in the order they are declared, as vLLM's `MultiConnector` loads
-from the first of its connectors with a hit: declare an engine's stores in its
+A request with a `cache_salt` is hashed by the engine with more than its tokens, and is
+asked by its tokens' keys, which the engine does not hold for it. A request that asks for
+prompt logprobs (`prompt_logprobs`, or `echo` with `logprobs` or `top_logprobs`) is served
+without the store, and is counted like any other. A worker that reads several stores, the
+one it reports and those declared that name it, is counted what the first of them that
+adds to its device gives it, in the order they are declared, as vLLM's `MultiConnector`
+loads from the first of its connectors with a hit: declare an engine's stores in its
 connectors' order. Where a store that could add gives no answer before one that adds,
 what the engine loads is not known and the request has no estimate. An engine may
 also let a short hit go: DeepSeek-V4.1's recomputes a hit, its device's and the store's
 together, that is no longer than the 128 tokens its sliding-window groups replay, and
 reports none of it cached, while the router counts that one block.
+
+A declared rule is held to the engines. The KV events of a prompt a reader's device
+takes in from its first token, computed or loaded from the store, carry the engine's own
+hashes of its blocks, and the router hashes the first four by the rule, with as many
+blocks more as hold the fourth's lookahead tokens. A reader whose
+engine hashed them otherwise, as with another `seed`, `hash_algo`, `hash_block_size` or
+`num_lookahead_tokens`, asks the store for other keys than the rule's: the store is not
+asked for it, and it counts as reading none, until a chain of its agrees again.
+`/kv_storage/sources` shows the store's `rule_check`: the chain starts that `agreed` and
+`disagreed`, one counted each time its batch is applied, a replayed one again, and the
+`disagreeing_readers`. Until a reader has taken in such a prompt its engine has told
+nothing, and the store is asked for it. A chain shorter than a hash block with its
+lookahead tokens tells nothing either.
+
+What a reader's engine told holds for one registration of the worker and one run of its
+stream. A worker removed, registered again or registered under another model starts as
+a reader that has told nothing, and the chains of the stream it had before count for
+nothing. So does a reader whose stream starts over, after lost batches, a lost
+connection or seqs that start again: its engine may be another, restarted at the same
+address, and the store is asked for it until that one starts a chain. Only the streams
+of the workers that read a declared store are read for chain starts.
+
+Hashes that agree say nothing of `key_prefix` or `block_size`, nor of the engines'
+writes reaching the store. So `rule_check.written` gives, as the endpoint is read, what
+the store's pools say of the first blocks of the chains the rule agreed with lately:
+16 chains at most, each from 5 s to 10 minutes after it first arrived, and none from a
+batch that was more than 10 minutes old as it arrived, as a replay's. Once 16 are kept a
+new chain takes the oldest one's place no sooner than a second after the last, so that
+under chain starts that never pause some are always old enough to ask for. A first
+stored block that comes in several stores, as one larger than the engine's blocks, is
+kept once the stores that continue the chain hold its tokens. Each pool is asked in
+requests of as many keys as a URL takes, each with a second to answer. Of the blocks
+asked for, `held` are those a pool holds, `missing` those every pool answered for and
+none holds, and `unanswered` those no pool that answered holds while a pool did not
+answer, all of them when none did: the store is not known to lack them. `asked` are
+those a pool answered for. `missing` growing with `agreed` while `held` stays at 0
+means the store does not hold what its readers take in: they write under another prefix
+or in blocks of another size, their writes fail, or they do not write. `written` is
+`null` with nothing to ask for.
 
 `prefix_hash` routes on exact request tokens. Messages and Responses have no
 registered token-routing template, so under `prefix_hash` they return

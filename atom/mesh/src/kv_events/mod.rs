@@ -10,5 +10,6 @@ pub mod rank_state;
 pub mod source;
 pub mod wire;
 
+pub use model::ChainWatch;
 pub use monitor::{KvEventMonitor, SourceStatus};
 pub use source::KvEventSource;

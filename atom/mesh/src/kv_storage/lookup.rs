@@ -126,7 +126,7 @@ impl Rule {
 
     /// Keys a request asks for at most: they go in its URL, about 4 KiB of them. vLLM's
     /// are twice as long as ATOM's, and longer with a long prefix.
-    fn batch_keys(&self) -> usize {
+    pub(super) fn batch_keys(&self) -> usize {
         match self {
             Self::Atom(_) => mooncake::BATCH_KEYS,
             Self::Vllm(rule) => {
@@ -304,9 +304,16 @@ mod tests {
     use serde_json::{json, Map};
 
     use super::*;
-    use crate::kv_storage::{
-        vllm_keys::VllmBlockRuleConfig, KeyRule, StorageBackend, StorageSourceConfig,
-        StorageSources,
+    use crate::{
+        kv_events::ChainWatch,
+        kv_storage::{
+            check::{
+                tests::{changed, published},
+                RuleCheck, Written,
+            },
+            vllm_keys::VllmBlockRuleConfig,
+            KeyRule, StorageBackend, StorageSourceConfig, StorageSources,
+        },
     };
 
     /// vLLM's connector's keys under `key_prefix`, of blocks of `block_size` tokens hashed
@@ -721,6 +728,263 @@ mod tests {
             assert_eq!(cached, [Some(32)], "{wide_first}");
             assert_eq!(wide.asked.load(Ordering::Relaxed), 0);
         }
+    }
+
+    /// A vLLM engine's rule of blocks of 16, hashed whole from seed "0".
+    fn rule_of_16() -> VllmBlockRule {
+        block_rule("m@tp_rank:0@pcp0@dcp0@pp_rank:0@group:0", 16, 16)
+    }
+
+    /// A store declared with `rule` to the workers of model `m`, its pools at `admins`.
+    fn declare(sources: &StorageSources, id: &str, rule: &VllmBlockRule, admins: &[&str]) {
+        let admins = admins.iter().map(|admin| admin.to_string()).collect();
+        sources.declare(&StorageSourceConfig {
+            id: id.into(),
+            model: "m".into(),
+            backend: StorageBackend::MooncakeAdmin(admins),
+            key_rule: KeyRule::VllmBlock(rule.clone()),
+            readers: vec!["http://*".into()],
+        });
+    }
+
+    fn now() -> f64 {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        now.unwrap().as_secs_f64()
+    }
+
+    /// A declared store is asked for the readers whose engines hash their blocks as its
+    /// rule does, and for those that have not told yet. One whose engine hashed a chain
+    /// otherwise asks the store for other keys: it is credited what its device holds.
+    #[tokio::test]
+    async fn a_declared_store_is_not_asked_for_a_reader_whose_engine_hashes_otherwise() {
+        let (a, b) = ("http://a:8000", "http://b:8000");
+        let prompt: Vec<u32> = (0..64).collect();
+        let rule = rule_of_16();
+        let (admin, asked) = counted_pool(rule.block_keys(&prompt, usize::MAX), false).await;
+        let sources = StorageSources::new(9003, Duration::from_secs(10), reqwest::Client::new());
+        declare(&sources, "p-store", &rule, &[&admin]);
+        sources.join(a, "m");
+        sources.join(b, "m");
+        // Neither engine has told: the store, which holds the prompt, is asked for both.
+        let cached = sources.cached_tokens(&prompt, &[(a, 0), (b, 16)]).await;
+        assert_eq!(cached, [Some(48), Some(48)]);
+        // a's engine starts a chain as the rule hashes it, b's from another seed.
+        let reseeded = changed(&rule, |rule| rule.seed = "1".into());
+        let told = |worker: &str, rule: &VllmBlockRule| {
+            let registration = sources.watches(worker).unwrap();
+            sources.chain_started(worker, registration, now(), &published(rule, &prompt, 16));
+        };
+        told(a, &rule);
+        told(b, &reseeded);
+        let cached = sources.cached_tokens(&prompt, &[(a, 0), (b, 16)]).await;
+        assert_eq!(cached, [Some(48), Some(16)]);
+        // For b alone the store is not asked at all.
+        let before = asked.load(Ordering::Relaxed);
+        assert_eq!(sources.cached_tokens(&prompt, &[(b, 16)]).await, [Some(16)]);
+        assert_eq!(asked.load(Ordering::Relaxed), before);
+        // b's engine hashes as the rule again.
+        told(b, &rule);
+        let cached = sources.cached_tokens(&prompt, &[(a, 0), (b, 16)]).await;
+        assert_eq!(cached, [Some(48), Some(48)]);
+        // A reader removed and registered again is held to the rule anew.
+        told(b, &reseeded);
+        assert_eq!(sources.cached_tokens(&prompt, &[(b, 16)]).await, [Some(16)]);
+        let before = sources.watches(b).unwrap();
+        sources.remove(b);
+        sources.join(b, "m");
+        assert_eq!(sources.cached_tokens(&prompt, &[(b, 16)]).await, [Some(48)]);
+        // A worker that has not joined the store tells nothing of it, nor does a chain of
+        // the stream b had before it was registered again.
+        sources.chain_started(
+            "http://c:8000",
+            1,
+            now(),
+            &published(&reseeded, &prompt, 16),
+        );
+        sources.chain_started(b, before, now(), &published(&reseeded, &prompt, 16));
+        assert_eq!(sources.cached_tokens(&prompt, &[(b, 16)]).await, [Some(48)]);
+        let checks = sources.status().await.remove(0).rule_check.unwrap();
+        assert_eq!((checks.agreed, checks.disagreed), (2, 2));
+        assert!(checks.disagreeing_readers.is_empty());
+    }
+
+    /// `/kv_storage/sources` shows a declared store's rule against its readers' chains, and
+    /// asks the store for the first block of each chain the rule agreed with, once the
+    /// block has had the time to arrive: a rule whose hashes agree may still name another
+    /// prefix than the engines write, and the engines' writes may fail.
+    #[tokio::test]
+    async fn a_declared_store_is_asked_for_the_blocks_its_readers_stored() {
+        let a = "http://a:8000";
+        let rule = rule_of_16();
+        let chain = |from: u32| -> Vec<u32> { (from..from + 32).collect() };
+        let holding = pool(rule.block_keys(&chain(0), 1), false).await;
+        let sources = StorageSources::new(9003, Duration::from_secs(10), reqwest::Client::new());
+        declare(&sources, "p-store", &rule, &[&holding]);
+        // Another prefix than the engines write under, and a pool that does not answer.
+        let other_group = "m@tp_rank:0@pcp0@dcp0@pp_rank:0@group:4";
+        let misnamed = changed(&rule, |rule| rule.key_prefix = other_group.into());
+        let empty = pool(Vec::new(), false).await;
+        declare(&sources, "misnamed", &misnamed, &[&empty]);
+        declare(&sources, "down", &rule, &["http://127.0.0.1:9"]);
+        sources.join(a, "m");
+        let checks = || async {
+            let shown = sources.status().await;
+            let check = |i: usize| shown[i].rule_check.clone().unwrap();
+            [check(0), check(1), check(2)]
+        };
+        assert_eq!(checks().await, <[RuleCheck; 3]>::default());
+
+        // Just stored, the blocks are not asked for yet.
+        let a_as = (a, sources.watches(a).unwrap());
+        sources.chain_started(a, a_as.1, now(), &published(&rule, &chain(500), 16));
+        let fresh = RuleCheck {
+            agreed: 1,
+            ..Default::default()
+        };
+        assert_eq!(checks().await, [fresh.clone(), fresh.clone(), fresh]);
+        // Two chains that arrived ten seconds ago: the pool holds the first block of one.
+        let ago = now() - 10.0;
+        sources.chain_started_at(ago, a_as, ago, &published(&rule, &chain(0), 16));
+        sources.chain_started_at(ago, a_as, ago, &published(&rule, &chain(1000), 16));
+        let [named, misnamed, down] = checks().await;
+        let written = |asked, held, missing, unanswered| {
+            Some(Written {
+                asked,
+                held,
+                missing,
+                unanswered,
+            })
+        };
+        assert_eq!((named.agreed, named.written), (3, written(2, 1, 1, 0)));
+        // The rule's hashes are the engine's, yet the store holds nothing under its prefix:
+        // its pool answered, and the blocks are missing.
+        assert_eq!(
+            (misnamed.agreed, misnamed.written),
+            (3, written(2, 0, 2, 0))
+        );
+        // A pool that does not answer says nothing of them: not known, which is not missing.
+        assert_eq!((down.agreed, down.written), (3, written(0, 0, 0, 2)));
+        // A reported store carries its engine's own check, and none of these.
+        let report = OffloadReport {
+            backend: "mooncake_store".into(),
+            masters: vec!["127.0.0.1:50051".into()],
+            namespace: "atomkv1-0123456789abcdef01234567".into(),
+            chunk_tokens: 16,
+            world: 1,
+            min_load_tokens: 16,
+            chain_check: keys::chain_check(16),
+        };
+        sources.add("http://r:8000", "m", &report);
+        let shown = serde_json::to_value(sources.status().await).unwrap();
+        assert!(shown[3].get("rule_check").is_none(), "{shown}");
+        assert_eq!(
+            shown[0]["rule_check"],
+            json!({"agreed": 3, "disagreed": 0, "disagreeing_readers": [],
+                   "written": {"asked": 2, "held": 1, "missing": 1, "unanswered": 0}})
+        );
+        // A first stored block that comes in two stores, its tokens in the second, is
+        // asked for as well: of a store declared with blocks of 32, the pool holds it.
+        let wide = changed(&rule, |rule| rule.block_size = 32);
+        let both = pool(wide.block_keys(&chain(2000), 1), false).await;
+        declare(&sources, "wide", &wide, &[&both]);
+        sources.join(a, "m");
+        let a_as = (a, sources.watches(a).unwrap());
+        let blocks = published(&rule, &chain(2000), 16);
+        assert!(sources.chain_started_at(ago, a_as, ago, &blocks[..1]));
+        let asked_for = || async {
+            let shown = sources.status().await;
+            shown[4].rule_check.clone().unwrap().written
+        };
+        assert_eq!(asked_for().await, None);
+        assert!(!sources.chain_continued_at(ago, a_as, &blocks[1..]));
+        assert_eq!(asked_for().await, written(1, 1, 0, 0));
+    }
+
+    /// The keys asked of a pool go in several requests where they are long, each with a
+    /// second to answer: one that hangs leaves what the pool answered for the others.
+    #[tokio::test]
+    async fn a_request_that_hangs_does_not_undo_what_the_pool_answers_of_the_others() {
+        let a = "http://a:8000";
+        // Keys of 265 bytes: 15 a request, so the 16 chains kept take two.
+        let rule = block_rule(&format!("{}@group:0", "m".repeat(192)), 16, 16);
+        assert_eq!(Rule::Vllm(rule.clone()).batch_keys(), 15);
+        // A pool that holds every key, and never answers a request for one key alone.
+        let answer = |Query(query): Query<HashMap<String, String>>| async move {
+            let keys: Vec<&str> = query["keys"].split(',').collect();
+            if keys.len() == 1 {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+            let held = |key: &&str| (key.to_string(), json!({"ok": true, "values": [{}]}));
+            let data: Map<String, serde_json::Value> = keys.iter().map(held).collect();
+            Json(json!({"success": true, "data": data}))
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let admin = format!("http://{}", listener.local_addr().unwrap());
+        let service = Router::new().route("/batch_query_keys", get(answer));
+        tokio::spawn(async move { axum::serve(listener, service).await });
+        let sources = StorageSources::new(9003, Duration::from_secs(10), reqwest::Client::new());
+        declare(&sources, "p-store", &rule, &[&admin]);
+        sources.join(a, "m");
+        let a_as = (a, sources.watches(a).unwrap());
+        let ago = now() - 10.0;
+        for chain in 0..16u32 {
+            let chain: Vec<u32> = (chain * 100..chain * 100 + 32).collect();
+            sources.chain_started_at(ago, a_as, ago, &published(&rule, &chain, 16));
+        }
+        let started = Instant::now();
+        let check = sources.status().await.remove(0).rule_check.unwrap();
+        let written = Written {
+            asked: 15,
+            held: 15,
+            missing: 0,
+            unanswered: 1,
+        };
+        assert_eq!(check.written, Some(written));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Each pool of a declared store has a second to say what it holds of the blocks its
+    /// readers stored: one that takes longer leaves the others' answers standing.
+    #[tokio::test]
+    async fn a_pool_that_hangs_does_not_undo_what_another_answers() {
+        let a = "http://a:8000";
+        let rule = rule_of_16();
+        let chain = |from: u32| -> Vec<u32> { (from..from + 32).collect() };
+        let holding = pool(rule.block_keys(&chain(0), 1), false).await;
+        let slow = Arc::new(Admin::default());
+        slow.delay_ms.store(3000, Ordering::Relaxed);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hanging = format!("http://{}", listener.local_addr().unwrap());
+        let service = Router::new()
+            .route("/batch_query_keys", get(answer))
+            .with_state(slow);
+        tokio::spawn(async move { axum::serve(listener, service).await });
+        let sources = StorageSources::new(9003, Duration::from_secs(10), reqwest::Client::new());
+        declare(&sources, "p-store", &rule, &[&hanging, &holding]);
+        sources.join(a, "m");
+        let a_as = (a, sources.watches(a).unwrap());
+        let ago = now() - 10.0;
+        sources.chain_started_at(ago, a_as, ago, &published(&rule, &chain(0), 16));
+        sources.chain_started_at(ago, a_as, ago, &published(&rule, &chain(1000), 16));
+        let started = Instant::now();
+        let check = sources.status().await.remove(0).rule_check.unwrap();
+        // The second chain's block is not known to be missing: the pool that hangs may hold it.
+        let written = Written {
+            asked: 2,
+            held: 1,
+            missing: 0,
+            unanswered: 1,
+        };
+        assert_eq!(check.written, Some(written));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     /// The admin service of a pool that holds `held`, and the taint key when `tainted`.

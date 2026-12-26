@@ -120,8 +120,9 @@ impl StepExecutor<LocalWorkerWorkflowData> for FollowKvEventsStep {
             };
             match source {
                 Some((&rank, source)) => {
-                    let pool = worker.worker_type().as_str();
-                    monitor.attach(worker.url(), worker.model_id(), pool, rank, source.clone());
+                    // The stores the rank reads first: a declared one is held to the
+                    // chains of the stream attached after, from its first batch on, and
+                    // the stream of a rank that reads none is not read for them.
                     if let Some(storage) = &app_context.kv_storage {
                         if let Some(offload) = &source.offload {
                             storage.add(worker.url(), worker.model_id(), offload);
@@ -130,6 +131,8 @@ impl StepExecutor<LocalWorkerWorkflowData> for FollowKvEventsStep {
                         let rank = worker.dp_rank().filter(|_| worker.is_dp_aware());
                         storage.join_rank(worker.url(), rank, worker.model_id());
                     }
+                    let pool = worker.worker_type().as_str();
+                    monitor.attach(worker.url(), worker.model_id(), pool, rank, source.clone());
                 }
                 None => warn!(
                     worker = worker.url(),
