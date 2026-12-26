@@ -256,6 +256,9 @@ def setup_weight_cache_rank_process(*, master_addr: str, master_port: str) -> No
     torch.distributed's rendezvous, as a model runner's."""
     os.environ["MASTER_ADDR"] = master_addr
     os.environ["MASTER_PORT"] = master_port
+    # Both initial loads and refills write weights for other processes, even
+    # when the daemon CLI did not inherit the server's ATOM_PRELOAD setting.
+    os.environ["ATOM_PRELOAD"] = "daemon"
 
 
 def setup_diffusion_worker_process(

@@ -11,6 +11,7 @@ import logging
 import numpy as np
 import torch
 
+from atom.model_ops.iod_placement import is_placed
 from atom.model_ops.linear import weight_is_stored_preshuffled
 from atom.models.deepseek_v41.mono.gfx1250.abi import dims as D
 from atom.mono.runtime.consensus import MonoUnsupported
@@ -50,6 +51,8 @@ def routed_experts(experts) -> dict[str, torch.Tensor]:
         raise MonoUnsupported(
             "single-launch step: routed experts not in the FlyDSL fused_moe GUGU layout"
         )
+    if is_placed(experts.w13_weight) or is_placed(experts.w2_weight):
+        raise MonoUnsupported("single-launch step cannot read IOD-placed MoE weights")
     out = {}
     for key, (name, shape) in ROUTED.items():
         t = getattr(experts, name).data.view(torch.uint8)

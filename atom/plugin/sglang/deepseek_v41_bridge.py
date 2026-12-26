@@ -766,6 +766,8 @@ def compact_v41_moe_buffers(model: Any, role: str = "target") -> int:
     the layer's current tensors, so it keeps none of the old ones alive."""
     import gc
 
+    from atom.model_ops.iod_placement import is_placed
+
     def stranded() -> int:
         stats = torch.cuda.memory_stats()
         return int(stats.get("inactive_split_bytes.all.current", 0))
@@ -777,6 +779,9 @@ def compact_v41_moe_buffers(model: Any, role: str = "target") -> int:
     for module in model.modules():
         if not isinstance(getattr(module, "w13_weight", None), torch.nn.Parameter):
             continue
+        # A new allocation would lose the placement of the original storage.
+        if any(is_placed(p) for p in module.parameters(recurse=False)):
+            raise RuntimeError("SGLang cannot compact IOD-placed MoE weights")
         for param in module.parameters(recurse=False):
             fresh = torch.empty_like(param.data)
             fresh.copy_(param.data)

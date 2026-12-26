@@ -96,17 +96,25 @@ def export_model_weight_handles(model: nn.Module) -> dict:
     Must be called from the process that allocated the weights (prefill),
     after load_model() completes.  Returns a dict {key: meta_dict}.
     """
+    from atom.model_ops.iod_placement import is_placed
+
+    def export(tensor: torch.Tensor) -> dict:
+        # CUDA IPC shares storage, not the producer's placement registry.
+        if is_placed(tensor):
+            raise RuntimeError("RapidServe cannot export IOD-placed MoE weights")
+        return _export_tensor(tensor)
+
     handles = {}
     # Parameters. remove_duplicate=False so a Parameter registered under multiple
     # names (e.g. e_score_correction_bias, shared by gate + experts) is exported
     # under EVERY name — otherwise the consumer only materializes one of the
     # aliased registrations and the other stays on meta.
     for name, param in model.named_parameters(remove_duplicate=False):
-        handles[f"__param__{name}"] = _export_tensor(param.data)
+        handles[f"__param__{name}"] = export(param)
     # Registered buffers (non-persistent included).
     for name, buf in model.named_buffers():
         if isinstance(buf, torch.Tensor) and buf.is_cuda and buf.numel() > 0:
-            handles[f"__buf__{name}"] = _export_tensor(buf)
+            handles[f"__buf__{name}"] = export(buf)
     # Plain tensor attributes set by process_weights_after_loading() — e.g. the
     # MLA absorbed W_K/W_V — which are neither Parameters nor registered buffers.
     for mod_name, mod in model.named_modules():
@@ -118,7 +126,7 @@ def export_model_weight_handles(model: nn.Module) -> dict:
                 and val.numel() > 0
             ):
                 key = f"{mod_name}.{attr}" if mod_name else attr
-                handles[f"__attr__{key}"] = _export_tensor(val)
+                handles[f"__attr__{key}"] = export(val)
 
     return handles
 

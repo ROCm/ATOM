@@ -226,6 +226,13 @@ python3 -m atom.entrypoints.openai_server \
 `--max-num-seqs` counts per DP rank. If the image's mori loads only
 `libamd_smi.so.<N>`, point `MORI_AMD_SMI_PATH` at it.
 
+For DEP4 with MXFP4 experts, AITER [#8728](https://github.com/ROCm/aiter/pull/8728)
+or newer enables IOD placement by default on gfx1250. Leave `AITER_IOD_PLACE`
+unset, including with DSpark. Look for `MXFP4 MoE: IOD placement W13=True W2=True`
+at load time (logged once per observed layout per worker). AITER can decline
+placement for an unsupported shape or page mapping. Set `AITER_IOD_PLACE=0`
+before starting the server to keep the ordinary shuffled layout.
+
 DP attention shares Engram tables through memfd by default. These tables
 remain userptr-backed and page migration can still evict GPU queues, even
 when other pinned host allocations use GTT. Set `ATOM_ENGRAM_DP_IPC=1` on

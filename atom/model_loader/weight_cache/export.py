@@ -44,6 +44,16 @@ _STATE = ("atom", "aiter")  # the packages whose globals process_snapshot covers
 DRAFT_PLACE = "<drafter>"
 
 
+def _check_ipc_layout(t: torch.Tensor) -> None:
+    # Both first export and checkpoint refill send bytes without the daemon's
+    # address-keyed placement record. A refill reuses the old export plan.
+    if t.is_cuda:
+        from atom.model_ops.iod_placement import is_placed
+
+        if is_placed(t):
+            raise RuntimeError("weight cache cannot export IOD-placed MoE weights")
+
+
 def snapshot(model: nn.Module, config=None) -> dict:
     """Everything loading can change in ``model``, with tensor contents
     (daemon only): what the walk exports, and fingerprints of the objects it
@@ -175,6 +185,7 @@ class _Exporter:
         return out
 
     def tensor(self, t: torch.Tensor) -> dict:
+        _check_ipc_layout(t)
         t = t.detach()
         if t.dtype == torch.int64 and 0 < t.numel() <= 1 << 16:
             self.int64s.append(t)
@@ -621,6 +632,7 @@ def _rewrite(meta: dict, t, make, where: str) -> int:
         return 0
     if t.is_meta:
         raise ValueError(f"{where}: nothing was loaded there")
+    _check_ipc_layout(t)
     held = make(meta)
     if isinstance(meta["storage"], str):
         # Servers have a host tensor by value: it cannot change under them.
