@@ -62,10 +62,11 @@ def _quant_config(config, online):
     )
 
 
-def _policy(impl, monkeypatch, flag, gfx, online=True):
+def _policy(impl, monkeypatch, flag, gfx, online=True, tp=1):
     mtp, config = impl
     monkeypatch.setenv("ATOM_QWEN38_MTP_EXPERTS_MXFP4", flag)
     monkeypatch.setattr(mtp, "get_gfx_runtime", lambda: gfx)
+    monkeypatch.setattr(mtp, "get_tensor_model_parallel_world_size", lambda: tp)
     quant = _quant_config(config, online)
     assert quant.online_quant is online
     # What Qwen4ExpMultiTokenPredictor builds for a BF16 MTP head.
@@ -75,19 +76,21 @@ def _policy(impl, monkeypatch, flag, gfx, online=True):
 
 
 @pytest.mark.parametrize(
-    "flag, gfx, online, mxfp4, warning",
+    "flag, gfx, online, tp, mxfp4, warning",
     [
-        ("0", "gfx950", True, False, None),
-        ("1", "gfx950", True, True, None),
-        ("1", "gfx942", True, False, "ignored on gfx942"),
-        ("1", "gfx950", False, False, "ignored without --online_quant_config"),
+        ("0", "gfx950", True, 1, False, None),
+        ("1", "gfx950", True, 1, True, None),
+        ("1", "gfx942", True, 1, False, "ignored on gfx942"),
+        ("1", "gfx950", False, 1, False, "ignored without --online_quant_config"),
+        ("1", "gfx950", True, 4, False, "ignored at TP4 (TP1 only)"),
+        ("1", "gfx950", True, 8, False, "ignored at TP8 (TP1 only)"),
     ],
 )
 def test_routed_experts_quantize_online(
-    impl, monkeypatch, caplog, flag, gfx, online, mxfp4, warning
+    impl, monkeypatch, caplog, flag, gfx, online, tp, mxfp4, warning
 ):
     with caplog.at_level(logging.WARNING, logger="atom"):
-        mtp, policy = _policy(impl, monkeypatch, flag, gfx, online)
+        mtp, policy = _policy(impl, monkeypatch, flag, gfx, online, tp)
     assert policy.experts_mxfp4 is mxfp4
     # The MoE layer asks with use_online_quant=True only when online quant is on.
     spec = policy.get_layer_quant_config(_EXPERTS, use_online_quant=online)
@@ -167,35 +170,6 @@ def test_the_predictor_hands_its_draft_layer_the_applied_policy(
     assert policy is predictor.fc_hidden.quant_config
     spec = policy.get_layer_quant_config(_EXPERTS, use_online_quant=online)
     assert (spec == mtp._mxfp4_online_spec()) is mxfp4
-
-
-@pytest.mark.parametrize(
-    "use_ep, tp, shard, refused",
-    [
-        (False, 8, 80, True),
-        (False, 16, 40, True),
-        (False, 4, 160, False),
-        (False, 2, 320, False),
-        (False, 1, 640, False),
-        (True, 1, 640, False),
-    ],
-)
-def test_mxfp4_experts_refuse_a_shard_that_splits_a_block(
-    impl, use_ep, tp, shard, refused
-):
-    """640 expert columns: TP8 / TP16 shards (80 / 40) cut a 32-column MXFP4
-    block between ranks and are refused; TP2 / TP4 and expert parallelism are
-    whole blocks."""
-    mtp, _ = impl
-    experts = SimpleNamespace(
-        use_ep=use_ep, tp_size=tp, intermediate_size_per_partition=shard
-    )
-    if refused:
-        with pytest.raises(ValueError, match="multiple of 32"):
-            mtp._check_mxfp4_expert_shard(experts)
-    else:
-        mtp._check_mxfp4_expert_shard(experts)
-    mtp._check_mxfp4_expert_shard(None)
 
 
 @pytest.mark.parametrize(

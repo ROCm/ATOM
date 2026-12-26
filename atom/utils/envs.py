@@ -1433,8 +1433,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_QSA_RAW_WINDOW": lambda: _int_env("ATOM_QSA_RAW_WINDOW", 16),
     # Qwen3.8-Flash-Next MTP: quantize the drafter's BF16 routed experts online
     # to MXFP4 at load (the target's MXFP4 MoE kernels). Draft precision only:
-    # the target and its output are unchanged. gfx950 with --online_quant_config
-    # only (ignored with a warning otherwise). Off by default.
+    # the target and its output are unchanged. gfx950, TP1, with
+    # --online_quant_config only (ignored with a warning otherwise). Off by default.
     "ATOM_QWEN38_MTP_EXPERTS_MXFP4": lambda: _flag_env(
         "ATOM_QWEN38_MTP_EXPERTS_MXFP4", "0"
     ),

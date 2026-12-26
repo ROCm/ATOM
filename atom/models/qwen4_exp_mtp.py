@@ -67,8 +67,8 @@ def _moe_needs_quantized_weights() -> bool:
 def _mtp_experts_mxfp4(online_quant: bool) -> bool:
     """``ATOM_QWEN38_MTP_EXPERTS_MXFP4=1`` on gfx950, whose MXFP4 MoE kernels the
     online-quantized experts run on, with ``--online_quant_config`` given (the
-    MoE layer quantizes at load only then). Otherwise the experts stay BF16,
-    with a warning when the switch is set."""
+    MoE layer quantizes at load only then), at TP1. Otherwise the experts stay
+    BF16, with a warning when the switch is set."""
     if not envs.ATOM_QWEN38_MTP_EXPERTS_MXFP4:
         return False
     gfx = get_gfx_runtime()
@@ -83,26 +83,17 @@ def _mtp_experts_mxfp4(online_quant: bool) -> bool:
             "MTP experts stay BF16"
         )
         return False
-    return True
-
-
-def _check_mxfp4_expert_shard(experts) -> None:
-    """Refuse MXFP4 drafter experts whose tensor-parallel shard splits a block.
-
-    MXFP4 scales 32-column blocks of the down projection's input dim. A shard
-    that is not a multiple of 32 columns (640 / 8 = 80 at TP8) cuts a block
-    between ranks, and the gathered online quantization hands each rank an even
-    slice of the scale columns, which does not line up with its weight columns.
-    Expert parallelism and TP1 keep whole experts on a rank."""
-    if experts is None or experts.use_ep or experts.tp_size == 1:
-        return
-    shard = experts.intermediate_size_per_partition
-    if shard % 32:
-        raise ValueError(
-            "ATOM_QWEN38_MTP_EXPERTS_MXFP4=1 needs the drafter's expert shard "
-            f"to be a multiple of 32 columns; it is {shard} at TP{experts.tp_size}. "
-            "Unset ATOM_QWEN38_MTP_EXPERTS_MXFP4, or use expert parallelism."
+    tp = get_tensor_model_parallel_world_size()
+    if tp != 1:
+        # Measured at TP1 only. At TP8 / TP16 the 640 expert columns shard to
+        # 80 / 40 a rank, which splits a 32-column MXFP4 block between ranks.
+        logger.warning(
+            "ATOM_QWEN38_MTP_EXPERTS_MXFP4 ignored at TP%d (TP1 only): "
+            "MTP experts stay BF16",
+            tp,
         )
+        return False
+    return True
 
 
 @functools.cache
@@ -245,9 +236,6 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
                 )
             ]
         )
-        if self.experts_mxfp4:
-            mlp = getattr(self.layers[0], "mlp", None)
-            _check_mxfp4_expert_shard(getattr(mlp, "experts", None))
         self.hyper_connection_mixer = Qwen4ExpHyperConnection(
             config.hidden_size,
             config.hc_count,

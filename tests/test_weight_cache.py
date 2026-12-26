@@ -964,13 +964,6 @@ def test_a_load_that_changes_the_environment_is_not_shared(monkeypatch):
     middle of loading: the daemon's load is unshippable instead (the daemon
     logs why and exits, the servers load from disk)."""
     monkeypatch.delenv("ATOM_TEST_LOAD_SET", raising=False)
-    # The snapshot walks every loaded ATOM module's globals. Once an earlier
-    # test in this process has imported atom.plugin.register (the plugin
-    # tests do), the walk reads its lazy model table, and reading it imports
-    # each model (MiniMax-M3's registers its mono kernels in
-    # atom.mono.runtime.kernels._BINDINGS) in the middle of the load. Load
-    # without that module: this test is about the environment alone.
-    monkeypatch.delitem(sys.modules, "atom.plugin.register", raising=False)
 
     def load(model):
         monkeypatch.setenv("ATOM_TEST_LOAD_SET", "1")  # as a lazy import may
