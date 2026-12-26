@@ -869,3 +869,9 @@ def test_mixed_few_shot_counts_are_named_per_model_not_as_one_count():
         in text
     )
     assert "3-shot" not in text
+
+
+def test_without_any_few_shot_count_the_gsm8k_heading_names_none():
+    text = report_md("2026-11-14", {}, [model("Alpha", **FLAT)], "c", "r")
+    assert "### Accuracy (GSM8K) · MLPerf Endpoint" in text
+    assert "Few-shot (" not in text and "-shot" not in text

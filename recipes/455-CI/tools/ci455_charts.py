@@ -365,6 +365,45 @@ def _percent_step(span):
     return 0.02 if span <= 0.12 else 0.05 if span <= 0.35 else 0.1
 
 
+def accuracy_shots(histories):
+    """(few-shot text of the subtitle, source text of the footnote) for every
+    run drawn. One count: as always. Several: the count is per run (a model
+    can change method within its history), so neither says one setup."""
+    counts = {h.shots for _, hist in histories for h in hist if shots_text([h.shots])}
+    if len(counts) <= 1:
+        shots = shots_text(counts) or "few-shot"
+        return shots, (
+            f"lm_eval gsm8k, {shots}, against the served model (the ATOM CI setup)."
+        )
+    shots = f"{shots_text(counts)} (per run, accuracy.csv num_fewshot)"
+    return shots, f"lm_eval gsm8k, {shots}, against the served model."
+
+
+def shots_by_run(hist):
+    """'3-shot to 12-05 · 5-shot from 12-09' when one model's runs changed
+    few-shot count; '' when they share one."""
+    spans = []  # [count, first date, last date] per stretch of one count
+    for h in hist:
+        if not shots_text([h.shots]):
+            continue
+        if spans and spans[-1][0] == h.shots:
+            spans[-1][2] = h.date
+        else:
+            spans.append([h.shots, h.date, h.date])
+    if len({c for c, _, _ in spans}) <= 1:
+        return ""
+    parts = []
+    for k, (c, first, last) in enumerate(spans):
+        if k == 0:
+            when = f"to {mmdd(last)}"
+        elif k == len(spans) - 1:
+            when = f"from {mmdd(first)}"
+        else:
+            when = f"{mmdd(first)} to {mmdd(last)}"
+        parts.append(f"{shots_text([c])} {when}")
+    return " · ".join(parts)
+
+
 def render_accuracy(histories, out, scenario_label, baselines=None, mock=False):
     """GSM8K by run, the dashboard's accuracy trend: one panel per model,
     two per row. `histories` is [(model name, [AccuracyPoint])], `baselines`
@@ -375,10 +414,7 @@ def render_accuracy(histories, out, scenario_label, baselines=None, mock=False):
     fig = _figure(H)
     days = sorted({h.date for _, hist in histories for h in hist})
     span = f"{mmdd(days[0])} → {mmdd(days[-1])}" if days else "no data yet"
-    counts = {h.shots for _, hist in histories for h in hist}
-    shots = shots_text(counts) or "few-shot"
-    if len({c for c in counts if shots_text([c])}) > 1:
-        shots += " by model"
+    shots, source = accuracy_shots(histories)
     _header(
         fig,
         H,
@@ -405,7 +441,14 @@ def render_accuracy(histories, out, scenario_label, baselines=None, mock=False):
             panel_h,
             row_h,
             name,
-            f"baseline {base:.4f}" if base is not None else "",
+            " · ".join(
+                t
+                for t in (
+                    f"baseline {base:.4f}" if base is not None else "",
+                    shots_by_run(hist),
+                )
+                if t
+            ),
         )
         if not hist:
             _no_data(ax)
@@ -475,7 +518,7 @@ def render_accuracy(histories, out, scenario_label, baselines=None, mock=False):
         H,
         foot_top,
         [
-            f"{SOURCE}: lm_eval gsm8k, {shots}, against the served model (the ATOM CI setup).",
+            f"{SOURCE}: {source}",
             "Score = exact_match, flexible-extract (the reported number) · strict-match shown for reference.",
         ],
     )
