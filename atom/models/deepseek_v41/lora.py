@@ -89,7 +89,7 @@ def lora_targets(lora_config) -> tuple[str, ...]:
 
 def lora_refusal(hf_config) -> str | None:
     """Why this checkpoint cannot take adapters, or None."""
-    if getattr(hf_config, "fp4ptpc", False):
+    if hf_config.fp4ptpc:
         return (
             "an FP4PTPC checkpoint: its attention projections read per-token "
             "FP8 and its shared expert is fused into the routed experts"
@@ -287,7 +287,7 @@ def attach_adapters(model, lora_config) -> None:
         )
         # MegaMoE would compute the shared expert inside the routed kernel
         # (AITER's shared_in), without its adapter: the MoE runs it itself.
-        if getattr(moe.experts, "_shared_in_expert", None) is not None:
+        if moe.experts._shared_in_expert is not None:
             object.__setattr__(moe.experts, "_shared_in_expert", None)
     # A trainer's rank and alpha must be these: a sync of another rank is
     # refused by shape, another alpha would scale every update wrongly.

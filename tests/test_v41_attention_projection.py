@@ -12,7 +12,7 @@ import pytest
 import torch
 from aiter_stub import atom_without_aiter
 
-from atom.model_ops.lora import add_grouped_lora, attach_lora
+from atom.model_ops.lora import add_grouped_lora, attach_lora, has_adapter
 from atom.models.deepseek_v41.lora import _whole
 
 
@@ -52,6 +52,7 @@ def test_attention_output_projection(fused_attention, fused_woa, leading_shape):
         "batched_gemm_a8w8_mxscale_bpreshuffle": plain,
         "batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant": fused,
         "add_grouped_lora": add_grouped_lora,
+        "has_adapter": has_adapter,
     }
     exec(  # noqa: S102 - execute production methods without GPU-only imports.
         compile(ast.Module(body=methods, type_ignores=[]), str(source), "exec"),

@@ -64,10 +64,7 @@ def kv_release_refusal(runner) -> str | None:
 def weight_release_refusal(runner) -> str | None:
     """Why *runner* must refuse a weight release before it touches storage. A
     sleep that keeps the weights resident releases none."""
-    model = getattr(runner, "model", None)
-    if model is None or sleep_keeps_memory_resident(runner):
-        return None
-    if not carries_adapters(model):
+    if sleep_keeps_memory_resident(runner) or not carries_adapters(runner.model):
         return None
     return (
         "a weight sync of a model with LoRA adapters writes the adapters alone, so "

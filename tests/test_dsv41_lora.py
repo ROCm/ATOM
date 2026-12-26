@@ -10,6 +10,7 @@ so every BF16 product and sum here is exact, and so is the reference.
 """
 
 import inspect
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -127,6 +128,49 @@ def test_a_linears_forward_adds_its_adapter_before_the_reduction(monkeypatch):
     want = x.double() @ w.double().t() + _delta(x, a, b)
     assert torch.equal(forward(layer, x).double(), want)
     assert torch.equal(reduced[-1].double(), want)
+
+
+def test_a_linears_forward_hands_its_adapter_the_mxfp8_pair(monkeypatch):
+    """The norm or activation before a V4.1 projection quantizes, so what the
+    layer is given is E4M3 values and one E8M0 scale per 32 columns."""
+    with atom_without_aiter() as load:
+        linear = load("atom.model_ops.linear")
+        blockscale = load("atom.model_ops.blockscale")
+    monkeypatch.setitem(sys.modules, "atom.model_ops.blockscale", blockscale)
+    monkeypatch.setattr(
+        blockscale,
+        "native_quant_linear",
+        lambda x, w, w_scale, *, x_scale, dtype, **_: (
+            dequantize_mxfp8(x, x_scale) @ w.t()
+        ).to(dtype),
+    )
+    layer = _Linear(64, 6)
+    for name, value in (
+        ("params_dtype", torch.float8_e4m3fn),
+        ("quant_type", linear.QuantType.per_1x32),
+        ("weight_scale", None),
+        ("bias", None),
+        ("is_output_padded", False),
+        ("tp_dim", 0),
+        ("reduce_results", False),
+        ("runs_bf16", False),
+        ("native_a8_group_rows", 32),
+    ):
+        setattr(layer, name, value)
+    layer.weight.data = w = _ints(6, 64, seed=24)
+    attach_lora(layer, v41_lora._whole(RANK, 64), v41_lora._whole(6, RANK), SCALE)
+    a, b = _ints(RANK, 64, seed=25), _ints(6, RANK, seed=26)
+    _write(layer.lora_A, a)
+    _write(layer.lora_B, b)
+    codes = _ints(TOKENS, 64, seed=27).to(torch.float8_e4m3fn)
+    scale = torch.tensor([[127, 128]] * TOKENS, dtype=torch.uint8)  # 1 and 2
+    x = dequantize_mxfp8(codes, scale)
+    assert not torch.equal(x, codes.to(x.dtype))
+
+    out = inspect.unwrap(linear.LinearBase.forward)(layer, codes, scale)
+
+    want = x.double() @ w.double().t() + _delta(x, a, b)
+    assert torch.equal(out.double(), want)
 
 
 def test_a_model_that_attaches_no_adapter_refuses_lora_config():

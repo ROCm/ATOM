@@ -528,9 +528,10 @@ class Attention(nn.Module):
             wo_a_ws,
             dtype=dtype,
         )
-        add_grouped_lora(
-            self.wo_a, y.view(-1, self.groups, self.o_rank), x_fp8, x_scale
-        )
+        if has_adapter(self.wo_a):
+            add_grouped_lora(
+                self.wo_a, y.view(-1, self.groups, self.o_rank), x_fp8, x_scale
+            )
         return self.wo_b(y.view(*leading_shape, -1))
 
     def _use_fused_attention(self, activation, cache, rope):

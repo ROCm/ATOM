@@ -169,7 +169,7 @@ def test_fp8_is_claimed_by_the_weights_not_by_the_helper():
     assert callable(bf16._is_fp8_param)
     assert "fp8_weight_update" not in bf16.get_worker_capabilities()["features"]
 
-    bf16.model = None  # nothing loaded: nothing claimed, and no raise
+    bf16.model = nn.Module()  # nothing loaded: nothing claimed
     assert "fp8_weight_update" not in bf16.get_worker_capabilities()["features"]
 
 
