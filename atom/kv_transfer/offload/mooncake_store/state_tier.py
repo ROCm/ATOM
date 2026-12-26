@@ -889,6 +889,15 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
                 self._superseded = index.retention = SupersededImages(
                     envs.ATOM_STORE_STATE_SUCCESSOR_FRESH_S
                 )
+                if dp_size > 1:
+                    logger.info(
+                        "Mooncake Store state tier: superseded state images are "
+                        "dropped over %d DP ranks; a conversation stays on one "
+                        "rank only if its requests carry X-Dynamo-Session-ID, "
+                        "X-Session-ID or X-Correlation-ID, and without one a turn "
+                        "may find its image removed, fail the load and recompute",
+                        dp_size,
+                    )
         if coordinator is None or index is None or not index.can_load:
             return
         hbs = block_manager.hash_block_size

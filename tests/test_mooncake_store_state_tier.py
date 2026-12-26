@@ -1495,10 +1495,16 @@ def test_superseded_images_stay_off_when_dp_ranks_share_the_store(
 
 
 @pytest.mark.parametrize(
-    "switch, affinity, on", [("1", "1", True), ("1", "0", False), ("0", "1", False)]
+    "ranks, switch, affinity, on",
+    [
+        (8, "1", "1", True),
+        (8, "1", "0", False),
+        (8, "0", "1", False),
+        (1, "1", "1", True),
+    ],
 )
 def test_dp_ranks_drop_superseded_images_only_with_session_affinity(
-    cluster, monkeypatch, caplog, switch, affinity, on
+    cluster, monkeypatch, caplog, ranks, switch, affinity, on
 ):
     monkeypatch.setenv("ATOM_STORE_STATE_DROP_SUPERSEDED", "1")
     monkeypatch.setenv("ATOM_STORE_STATE_DROP_SUPERSEDED_DP", switch)
@@ -1506,11 +1512,13 @@ def test_dp_ranks_drop_superseded_images_only_with_session_affinity(
     monkeypatch.setenv("ATOM_STORE_STATE_SUCCESSOR_FRESH_S", "600")
     scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config())
     try:
-        scheduler._config.parallel_config = SimpleNamespace(data_parallel_size=8)
-        with caplog.at_level("WARNING", logger="atom"):
+        scheduler._config.parallel_config = SimpleNamespace(data_parallel_size=ranks)
+        with caplog.at_level("INFO", logger="atom"):
             index = _bind_state(scheduler)
         assert (index.retention is not None) is on
         assert ("DP ranks share the Store namespace" in caplog.text) is not on
+        # The ranks' start-up line names the headers affinity needs.
+        assert ("X-Session-ID" in caplog.text) is (on and ranks > 1)
         if on:
             assert index.retention is scheduler._superseded
             assert index.retention._fresh_s == 600

@@ -1577,7 +1577,9 @@ class PagedStateCheckpointCoordinator:
     def rerank_checkpoints(self, seq: Sequence) -> tuple[int, tuple[int, ...]]:
         """Re-rank `seq`'s checkpoints as its blocks are released, and return
         `(resumed, stored)`: the HBM image it resumed from (-1 for none) and
-        the images it stored, those HBM has evicted since included.
+        the images it queued for storing, or reached already stored or being
+        stored. That is no sign that one landed: a store dropped since, or an
+        image HBM has evicted, is still listed.
 
         Those HBM still holds become as warm as its prefix. The image it resumed
         from is superseded, but is demoted only when a successor is restored
