@@ -300,29 +300,6 @@ class DFlash2Attention(nn.Module):
         )
         return linear_out(self.o_proj(output.flatten(1)))
 
-    def _write_kv(self, k, v, slots):
-        import aiter
-
-        if k.shape[0] != slots.numel():
-            raise ValueError(
-                "DFlash2 writes the KV of every context or block row: got "
-                f"{k.shape[0]} rows for {slots.numel()} slots"
-            )
-        k_cache, v_cache = self.kv.k_cache, self.kv.v_cache
-        if k_cache.dtype.itemsize == 1:
-            maximum = torch.finfo(k_cache.dtype).max
-            k, v = k.clamp(-maximum, maximum), v.clamp(-maximum, maximum)
-        aiter.reshape_and_cache_flash(
-            k.view(-1, self.num_kv_heads, self.head_dim),
-            v.view(-1, self.num_kv_heads, self.head_dim),
-            k_cache,
-            v_cache,
-            slots,
-            "fp8" if k_cache.dtype.itemsize == 1 else "auto",
-            self.kv.k_scale,
-            self.kv.v_scale,
-        )
-
     def norm_rope_write(
         self,
         q,

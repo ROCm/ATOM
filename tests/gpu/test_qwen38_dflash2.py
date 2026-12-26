@@ -151,27 +151,54 @@ def test_gpu_block_write_preserves_context_anchor_and_matches_reference(num_draf
         context_start + 1, seq_len, device=device, dtype=torch.int64
     )
 
+    block_q = torch.randn(query_rows, 2 * head_dim, device=device, dtype=torch.bfloat16)
+
+    # The block pass's write as serving runs it (`DFlash2Attention.forward`):
+    # q/k norm and RoPE fused with the cache write; unit norm weights and an
+    # identity rotation, so a row's K is its RMS-normalized self.
     attention = mod.DFlash2Attention.__new__(mod.DFlash2Attention)
     nn.Module.__init__(attention)
     attention.num_kv_heads = 1
     attention.head_dim = head_dim
     attention.block_size = query_rows
+    ones = torch.ones(head_dim, device=device, dtype=torch.bfloat16)
+    attention.q_norm = types.SimpleNamespace(weight=ones)
+    attention.k_norm = types.SimpleNamespace(weight=ones)
+    attention.qk_norm = types.SimpleNamespace(_eps=1e-6)
+    attention.rotary_emb = types.SimpleNamespace(
+        cos_cache=torch.ones(seq_len, head_dim // 2, device=device).bfloat16(),
+        sin_cache=torch.zeros(seq_len, head_dim // 2, device=device).bfloat16(),
+    )
     attention.kv = types.SimpleNamespace(
         k_cache=k_cache,
         v_cache=v_cache,
         k_scale=torch.ones(1, device=device),
         v_scale=torch.ones(1, device=device),
     )
-    attention._write_kv(block_k, block_v, block_positions)
+    # Pages in order: a position is its own slot.
+    query = attention.norm_rope_write(
+        block_q, block_k, block_v, 0, 1, block_positions, block_positions
+    ).view(query_rows, 2, head_dim)
+
+    def rms_normalized(x):
+        x = x.float().view(x.shape[0], -1, head_dim)
+        return (x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6)).flatten(1)
 
     assert torch.equal(k_cache[0, context_start], anchor_k)
     assert torch.equal(v_cache[0, context_start], anchor_v)
     flat_k = k_cache.flatten(0, 1)
     flat_v = v_cache.flatten(0, 1)
-    torch.testing.assert_close(flat_k[block_positions, 0], block_k)
-    torch.testing.assert_close(flat_v[block_positions, 0], block_v)
+    torch.testing.assert_close(
+        flat_k[block_positions, 0].float(),
+        rms_normalized(block_k),
+        rtol=1.6e-2,
+        atol=1.6e-2,
+    )
+    assert torch.equal(flat_v[block_positions, 0], block_v)
+    torch.testing.assert_close(
+        query.flatten(1).float(), rms_normalized(block_q), rtol=1.6e-2, atol=1.6e-2
+    )
 
-    query = torch.randn(query_rows, 2, head_dim, device=device, dtype=torch.bfloat16)
     actual = mod.dflash2_paged_block_attention(
         query,
         k_cache,
