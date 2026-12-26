@@ -52,6 +52,7 @@ examples:
   - id: unit-tests-dsv41-moe
     title: "DeepSeek-V4.1's experts on ROCm/Megatron-LM with the DeepSeek-V4 source patches"
     tier: t0
+    status: validated
     gpus_per_node: 2
     log_mode: stdout
     command: >-

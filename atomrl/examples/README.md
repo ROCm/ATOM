@@ -253,8 +253,8 @@ pass yet.
       <td>DeepSeek-V4.1's experts on Megatron-Core with the DeepSeek-V4 patches</td>
       <td><code>unit-tests-dsv41-moe</code></td>
       <td>2 GPUs</td>
-      <td>not yet run</td>
-      <td></td>
+      <td>validated</td>
+      <td>1.0 min</td>
     </tr>
     <tr>
       <td>GRPO on Qwen3-0.6B, one GPU (<a href="../configs/"><code>../configs/</code></a>)</td>
