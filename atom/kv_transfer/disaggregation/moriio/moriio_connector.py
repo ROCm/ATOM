@@ -920,10 +920,6 @@ class MoRIIOConnector(KVConnectorBase):
         self._verify_landed(req_id)
         self._verify_state_landed(req_id)
 
-    def _discard_failed_recv_verify(self, req_id: ReqId) -> None:
-        self._discard_write_verify(req_id)
-        self._discard_unawaited_write_digests(req_id)
-
     def _discard_unawaited_write_digests(self, req_id: ReqId) -> None:
         with self._write_reports_lock:
             self._write_state_digests.pop(req_id, None)
@@ -2243,7 +2239,8 @@ class MoRIIOConnector(KVConnectorBase):
             for req_id in done_recving:
                 self._verify_completed_recv(req_id)
             for req_id in failed_recving:
-                self._discard_failed_recv_verify(req_id)
+                self._discard_write_verify(req_id)
+                self._discard_unawaited_write_digests(req_id)
         with self._done_sending_lock:
             done_sending, self.done_sending = self.done_sending, set()
         if not self.is_producer:

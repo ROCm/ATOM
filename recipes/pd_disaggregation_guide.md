@@ -296,16 +296,16 @@ standalone MoRIIO over the scale-up fabric (`"moriio_backend": "fabric"`, equal
 TP on prefill and decode, and `"moriio_mode": "write"` on the consumer; RDMA
 MoRIIO and `multi` with MoRIIO are refused) are admitted, and `kv_role` must be
 explicit on both sides. Prefill and decode must run the same model and spec
-config: the handshaking peer (the consumer on Mooncake, the producer on MoRIIO
-fabric write mode via `MoRIIOFabricConnector._execute_handshake`) validates the
-peer's descriptor, vPOD, and PAGE/SLOT layout on first contact and caches an
+config (DSpark widens the rings): on Mooncake, the consumer validates the
+peer's PAGE/SLOT layout on first contact; on MoRIIO fabric write mode, the
+producer (`MoRIIOFabricConnector._execute_handshake`) validates the peer's
+descriptor, vPOD, and PAGE/SLOT layout on first contact and caches an
 incompatible or RDMA peer for `ATOM_MORIIO_HANDSHAKE_TIMEOUT_S` (default 300 s)
 so consecutive requests refuse without re-handshaking before anything is
 written, while a peer restarted with a fixed config on the same host:port can
-recover once the window expires (DSpark widens the rings). An RDMA producer
-facing a fabric consumer still handshakes, fails the write with a `ValueError`
-on missing RDMA descriptors, forgets the peer, and retries on subsequent
-requests.
+recover once the window expires. An RDMA producer facing a fabric consumer
+still handshakes, fails the write with a `ValueError` on missing RDMA
+descriptors, forgets the peer, and retries on subsequent requests.
 
 Both Mooncake and MoRIIO fabric consumers ask the producer to write only after
 their own device has finished everything already launched (all models): with

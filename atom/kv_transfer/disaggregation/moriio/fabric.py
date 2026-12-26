@@ -59,12 +59,12 @@ class FabricPoolMemory(KVPoolMemory):
                 "MoRIIO fabric: FabricPoolMemory supports only a single allocation"
             )
         started = time.perf_counter()
-        ptr, tensor = allocate_fabric_buffer(nbytes, device)
-        self.pool_range = (ptr, nbytes)
+        owner, tensor = allocate_fabric_buffer(nbytes, device)
+        self.pool_range = (owner.ptr, nbytes)
         logger.info(
             "MoRIIO fabric: KV pool %.2f GiB at %#x on %s (%.1f ms)",
             nbytes / (1 << 30),
-            ptr,
+            owner.ptr,
             device,
             (time.perf_counter() - started) * 1e3,
         )

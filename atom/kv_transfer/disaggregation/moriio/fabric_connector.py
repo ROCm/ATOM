@@ -46,7 +46,9 @@ from atom.kv_transfer.disaggregation.write_fence import record_stream_fence
 from atom.utils import envs
 
 if _MORIIO_AVAILABLE:
-    from atom.utils.mori_fabric import fabric_backend_config, wrap_device_ptr
+    from mori.io import BackendType, FabricBackendConfig
+
+    from atom.utils.mori_fabric import wrap_device_ptr
 
 logger = logging.getLogger("atom")
 
@@ -67,7 +69,7 @@ class MoRIIOFabricConnector(MoRIIOConnector):
         super().__init__(config)
         # Fabric pool layout: the one registered buffer's descriptor, its PAGE
         # and SLOT regions, and each region's offset in that buffer.
-        self._cuda_device: int = 0
+        self._cuda_device: int | None = None
         self._pool_memory = FabricPoolMemory()
         self._page_desc: bytes | None = None
         self._page_regions: list[_Region] = []
@@ -97,7 +99,7 @@ class MoRIIOFabricConnector(MoRIIOConnector):
         num_streams = int(kv_transfer_config.get("fabric_num_streams", 64))
         num_events = int(kv_transfer_config.get("fabric_num_events", 64))
         self.moriio_wrapper.set_backend_type(
-            *fabric_backend_config(num_streams, num_events)
+            BackendType.FABRIC, FabricBackendConfig(num_streams, num_events)
         )
         logger.info(
             "FabricBackendConfig: streams=%d, events=%d, transfer_mode=%s",
@@ -215,6 +217,14 @@ class MoRIIOFabricConnector(MoRIIOConnector):
         )
         self._start_handshake_listener(metadata)
 
+    def _require_cuda_device(self) -> int:
+        if self._cuda_device is None:
+            raise RuntimeError(
+                "MoRIIOFabricConnector: register_kv_caches must run before "
+                "fabric transfers"
+            )
+        return self._cuda_device
+
     def start_load_kv(self, metadata: ConnectorMetadata) -> None:
         """Start moving the KV of every pending receive request behind a step
         stream fence."""
@@ -228,7 +238,7 @@ class MoRIIOFabricConnector(MoRIIOConnector):
             self.request_id_to_transfer_id[req_id] = (
                 metadata.request_id_to_transfer_id.get(req_id, meta.transfer_id)
             )
-        fence = record_stream_fence(self._cuda_device)
+        fence = record_stream_fence(self._require_cuda_device())
         if not self._gated_recvs and fence.query():
             for req_id, meta in metadata.reqs_to_recv.items():
                 self._request_write(req_id, meta)
@@ -439,7 +449,7 @@ class MoRIIOFabricConnector(MoRIIOConnector):
             raise RuntimeError(
                 f"{engine_id}'s KV pool has no fabric handle{reason_suffix}"
             )
-        with torch.cuda.device(self._cuda_device):
+        with torch.cuda.device(self._require_cuda_device()):
             session = self.moriio_wrapper.build_session(local_mem, remote_mem)
         if session is None:
             raise RuntimeError(
