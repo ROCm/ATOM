@@ -289,3 +289,36 @@ def test_shots_text_names_one_count_or_all_of_them():
     assert shots_text(["5", "3", ""]) == "3- and 5-shot"
     assert shots_text(["5", "3", "4"]) == "3-, 4- and 5-shot"
     assert shots_text(["", "n/a"]) is None
+
+
+def test_perf_cells_read_the_speed_over_every_generated_token_from_the_note():
+    note = "every generated token: {} tok/s/GPU, TPOT p50 40.0 ms, reasoning 65.7% (tools/every_token.py)"
+    rows = [
+        {**perf_row("2026-11-07", 64, tput="80.14"), "note": note.format("284.31")},
+        {**perf_row("2026-11-14", 64, tput="92.59"), "note": note.format("292.18")},
+    ]
+    (cell,) = perf_cells(rows, "endpoint", "kimi-k3", "2026-11-14", concurrencies=(64,))
+    assert (cell.all_tokens, cell.prev_all_tokens, cell.by_all_tokens) == (
+        292.18,
+        284.31,
+        True,
+    )
+    assert round(cell.delta, 3) == 0.155  # the client's tps
+    assert round(cell.judged_delta, 3) == 0.028  # judged over every generated token
+
+
+def test_without_the_speed_in_both_sessions_a_change_is_judged_by_the_client_tps():
+    rows = [
+        perf_row("2026-11-07", 64, tput="80"),
+        {
+            **perf_row("2026-11-14", 64, tput="92"),
+            "note": "every generated token: 292.18 tok/s/GPU (tools/every_token.py)",
+        },
+    ]
+    (cell,) = perf_cells(rows, "endpoint", "kimi-k3", "2026-11-14", concurrencies=(64,))
+    assert (cell.all_tokens, cell.prev_all_tokens, cell.by_all_tokens) == (
+        292.18,
+        None,
+        False,
+    )
+    assert cell.judged_delta == cell.delta
