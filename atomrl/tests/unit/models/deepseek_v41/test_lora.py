@@ -312,18 +312,23 @@ def test_megatrons_stacked_shared_expert_gets_the_reference_adapters():
     assert torch.equal(fc2, merged_ref["w2.weight"])
 
 
-def test_attach_finds_the_shared_expert_megatron_stacks():
+def _model_with_stacked_shared_expert(layer):
+    """A model whose `layer` holds its shared expert the way Megatron's MoE layer does."""
     model = _model(QuantPoints.none())
+    old = model.layers[str(layer)].ffn.shared_experts.w1.weight
+    inter, dim = old.shape
+    moe = nn.Module()
+    moe.layer = nn.Module()
+    moe.layer.shared_experts = shared = nn.Module()
+    shared.linear_fc1 = _TELinear(dim, 2 * inter, bias=False, dtype=old.dtype)
+    shared.linear_fc2 = _TELinear(inter, dim, bias=False, dtype=old.dtype)
+    model.layers[str(layer)].ffn = moe
+    return model, shared
+
+
+def test_attach_finds_the_shared_expert_megatron_stacks():
     layers = (3, 4)
-    for i in range(*layers):
-        old = model.layers[str(i)].ffn.shared_experts.w1.weight
-        inter, dim = old.shape
-        moe = nn.Module()
-        moe.layer = nn.Module()
-        moe.layer.shared_experts = shared = nn.Module()
-        shared.linear_fc1 = _TELinear(dim, 2 * inter, bias=False, dtype=old.dtype)
-        shared.linear_fc2 = _TELinear(inter, dim, bias=False, dtype=old.dtype)
-        model.layers[str(i)].ffn = moe
+    model, _ = _model_with_stacked_shared_expert(3)
     targets = tuple(t for t in TARGETS if t.startswith("ffn.shared_experts."))
 
     lora.attach(model, LoRASpec(rank=4, alpha=4, targets=targets, layers=layers))
@@ -331,6 +336,30 @@ def test_attach_finds_the_shared_expert_megatron_stacks():
     assert {n for n, _ in lora.adapters(model)} == {
         f"layers.3.{t}.lora_{side}.weight" for t in targets for side in "AB"
     }
+
+
+@pytest.mark.parametrize("half", [0, 1], ids=["w1", "w3"])
+def test_one_half_of_the_stacked_shared_expert_can_be_adapted(half):
+    model, shared = _model_with_stacked_shared_expert(3)
+    target = f"ffn.shared_experts.{('w1', 'w3')[half]}"
+    fc1 = shared.linear_fc1
+    x = torch.randn(5, fc1.in_features, generator=torch.Generator().manual_seed(11)).to(
+        fc1.weight.dtype
+    )
+    before = fc1(x)[0].detach().chunk(2, dim=-1)
+
+    lora.attach(model, LoRASpec(rank=4, alpha=4, targets=(target,), layers=(3, 4)))
+    _randomize_b(fc1, 12)
+
+    assert {n for n, _ in lora.adapters(model)} == {
+        f"layers.3.{target}.lora_{side}.weight" for side in "AB"
+    }
+    after = fc1(x)[0].detach().chunk(2, dim=-1)
+    ((name, merged),) = lora.merged(model)
+    assert name.endswith("shared_experts.linear_fc1.weight")
+    for i, (old, new) in enumerate(zip(fc1.weight.chunk(2), merged.chunk(2))):
+        assert torch.equal(old, new) == (i != half)
+        assert torch.equal(before[i], after[i]) == (i != half)
 
 
 def test_targets_can_be_narrowed_to_the_attention():

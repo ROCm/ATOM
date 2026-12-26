@@ -251,7 +251,7 @@ release 镜像固定了 ROCm、PyTorch、AITER、ATOM、Megatron 和 vLLM 的版
       <td><code>unit-tests-dsv41-moe</code></td>
       <td>2 卡</td>
       <td>validated</td>
-      <td>1.0 分钟</td>
+      <td>1.3 分钟</td>
     </tr>
     <tr>
       <td>Qwen3-0.6B GRPO，单卡（<a href="../configs/"><code>../configs/</code></a>）</td>

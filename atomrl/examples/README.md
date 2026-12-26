@@ -255,7 +255,7 @@ pass yet.
       <td><code>unit-tests-dsv41-moe</code></td>
       <td>2 GPUs</td>
       <td>validated</td>
-      <td>1.0 min</td>
+      <td>1.3 min</td>
     </tr>
     <tr>
       <td>GRPO on Qwen3-0.6B, one GPU (<a href="../configs/"><code>../configs/</code></a>)</td>
