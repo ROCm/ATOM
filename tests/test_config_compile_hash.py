@@ -23,7 +23,7 @@ def _hash(**overrides):
         "enable_mixed_prefill_decode": False,
         "index_cache_dtype": None,
         "index_cache_layout": None,
-        "hf_config": SimpleNamespace(),
+        "hf_config": SimpleNamespace(model_type="llama"),
         "max_model_len": 4096,
         "max_num_seqs": 256,
         "max_num_batched_tokens": 16384,
@@ -39,6 +39,23 @@ def _hash(**overrides):
 
 def test_hash_is_stable():
     assert _hash() == _hash()
+
+
+def test_decode_woa_fp8_keys_the_compile_cache(monkeypatch, set_plugin_framework):
+    set_plugin_framework("atom")
+    model = SimpleNamespace(model_type="deepseek_v41_text")
+    monkeypatch.delenv("ATOM_DSV41_DECODE_WOA_FP8", raising=False)
+    default, other = _hash(hf_config=model), _hash()
+    tp8 = _hash(hf_config=model, tensor_parallel_size=8)
+    monkeypatch.setenv("ATOM_DSV41_DECODE_WOA_FP8", "1")
+    assert _hash(hf_config=model) != default
+    assert _hash(hf_config=model, tensor_parallel_size=8) == tp8
+    assert _hash() == other
+    set_plugin_framework("vllm")
+    assert _hash(hf_config=model) == default
+    set_plugin_framework("atom")
+    monkeypatch.setenv("ATOM_DSV41_DECODE_WOA_FP8", "0")
+    assert _hash(hf_config=model) == default
 
 
 def test_hash_changes_with_max_model_len():

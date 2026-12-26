@@ -4597,6 +4597,10 @@ class Config:
         )
         if muse_backend_factor is not None:
             factors.append(muse_backend_factor)
+
+        from atom.models.deepseek_v41.config import projection_compile_factors
+
+        factors.extend(projection_compile_factors(self))
         # The resolved layout changes traced Q-scale shapes and compressor
         # writes in both V4 and V4.1. Hash the same snapshot their caches use.
         if self.index_cache_layout is not None:

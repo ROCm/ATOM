@@ -237,6 +237,16 @@ def native(monkeypatch, aiter_shape):
     return mla_decode_layers.native_config(monkeypatch)
 
 
+@pytest.fixture
+def set_plugin_framework():
+    """Use the runtime setter and restore the previous framework after each test."""
+    from atom.plugin import prepare
+
+    previous = prepare._CURRENT_FRAMEWORK
+    yield prepare._set_framework_backbone
+    prepare._set_framework_backbone(previous)
+
+
 @pytest.fixture(autouse=True)
 def reset_sequence_counter():
     """Reset Sequence.counter before each test for predictable IDs."""

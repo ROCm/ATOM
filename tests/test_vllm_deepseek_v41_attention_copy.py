@@ -47,7 +47,9 @@ CORE_PREPARE_DIGEST = "be867dc7c7620cf8"
 # capture break does not own those CSR buffers and uses ordinary fused dispatch.
 # Core's packed prefill takes the step's query tile (`BatchStep.query_tile`);
 # not ported on purpose: the plugin keeps the kernel's default tile.
-CORE_FORWARD_DIGEST = "1d670ac5ec1fc919"
+# Only native ATOM enables the single-row wo_a GEMV. The plugin calls
+# _project_out without passing the optional step.
+CORE_FORWARD_DIGEST = "953c4d0b88020d5b"
 
 
 @pytest.fixture

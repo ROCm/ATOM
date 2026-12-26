@@ -353,6 +353,24 @@ def normalize_hf_config(raw: dict) -> DeepseekV41TextConfig:
     return config
 
 
+def decode_woa_fp8_enabled(tp_size: int) -> bool:
+    """Plugin steps can classify a one-token prompt as decode."""
+    from atom.plugin import is_plugin_mode
+    from atom.utils import envs
+
+    return tp_size == 4 and envs.ATOM_DSV41_DECODE_WOA_FP8 and not is_plugin_mode()
+
+
+def projection_compile_factors(config) -> tuple[str, ...]:
+    """Separate opt-in V4.1 TP4 projection graphs without changing other models' keys."""
+    model_type = config.hf_config.model_type
+    if model_type == "deepseek_v41_text" and decode_woa_fp8_enabled(
+        config.tensor_parallel_size
+    ):
+        return ("dsv41_decode_woa_fp8",)
+    return ()
+
+
 def validate_speculative_config(config):
     """Supported DSpark deployment; model math and shared scheduling stay separate."""
     speculative = config.speculative_config
