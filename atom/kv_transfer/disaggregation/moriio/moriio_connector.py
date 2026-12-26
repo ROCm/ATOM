@@ -357,9 +357,8 @@ class MoRIIOConnector(KVConnectorBase):
         storage only as ``transfer_tensors`` regions, and an MHA pool whose PAGE
         regions reach beyond its K and V (MiniMax-M3's fp8 scales and indexer
         keys) would lose the rest on the per-layer path; both are registered as
-        regions instead, see :meth:`_register_regions`. An
-        MLA or per-request-state pool with such a region is refused, see
-        :func:`_moves_as_regions`.
+        regions instead, see :meth:`_register_regions`. An MLA pool with such a
+        region is refused, see :func:`_moves_as_regions`.
         """
         self.kv_caches = kv_caches
         if _moves_as_regions(kv_caches, transfer_tensors):
@@ -484,6 +483,9 @@ class MoRIIOConnector(KVConnectorBase):
         cut into unit-aligned chunks under the ``ibv_reg_mr`` limit, so no unit
         straddles two registrations. The compressor-only staging pool is not
         registered: a full SLOT already carries the compressor state.
+
+        A hybrid (Qwen3.5) publishes regions for its paged layers only, so its
+        per-request state is registered beside them, as on the per-layer path.
         """
         tt = transfer_tensors
         if tt is None or not tt.block_regions:
@@ -517,18 +519,30 @@ class MoRIIOConnector(KVConnectorBase):
                 for ptr, size in region.chunks()
             ]
 
+        for layer_name, kv_cache in self.kv_caches.items():
+            if kv_cache.per_request_state:
+                self._register_state(layer_name, kv_cache)
+        state = self._state_tensors
+        if state:
+            self._locate_transfer_slots()
+
         self._regions = regions
         self.layer_name_to_local_kv_cache_metadata = local_meta
         logger.info(
-            "RDMA region registration: %d PAGE + %d SLOT regions, %d chunks",
+            "RDMA region registration: %d PAGE + %d SLOT regions, %d chunks, "
+            "%d per-request state tensors",
             len(tt.pages),
             len(tt.swa_block_regions),
             sum(len(meta) for meta in local_meta.values()),
+            len(state),
         )
         return MoRIIOAgentMetadata(
             engine_id=self.engine_id,
             agent_metadata=self.moriio_wrapper.get_agent_metadata(),
             region_layout=json.dumps([r.layout() for r in regions]),
+            state_descs={n: d for n, (d, _, _) in state.items()} or None,
+            state_slot_bytes={n: b for n, (_, b, _) in state.items()} or None,
+            num_state_slots=self._num_state_slots,
         )
 
     def _remote_regions(self, engine_id: EngineId) -> list[_Region]:
@@ -603,8 +617,14 @@ class MoRIIOConnector(KVConnectorBase):
         return plan
 
     def _write_regions(self, request: dict[str, Any], engine_id: EngineId) -> list[Any]:
-        """Push a request's PAGE blocks and SLOT units; return the statuses."""
+        """Push a request's PAGE blocks, SLOT units and per-request state."""
+        # Before any write, as in `_write_blocks`.
+        state_writes = self._state_writes(request, engine_id)
         plan = self._region_plan(request, engine_id)
+        plan += [
+            (session, [local_offset], [remote_offset], [size])
+            for session, size, local_offset, remote_offset in state_writes
+        ]
         statuses: list[Any] = []
         try:
             for session, l_offs, r_offs, sizes in plan:
@@ -908,7 +928,9 @@ class MoRIIOConnector(KVConnectorBase):
         dst_slot = int(getattr(meta, "local_slot_index", -1))
         remote_tp_size = int(meta.tp_size or 0) or self.tp_size
         if self._regions is not None:
-            has_slots = any(r.kind == "slot" for r in self._regions)
+            has_slots = bool(self._state_tensors) or any(
+                r.kind == "slot" for r in self._regions
+            )
             if remote_tp_size != self.tp_size or (
                 has_slots and (src_slot < 0 or dst_slot < 0)
             ):
@@ -2549,13 +2571,14 @@ def _moves_as_regions(kv_caches: dict[str, Any], transfer_tensors: Any) -> bool:
     The per-layer path moves each paged layer's K and V, and per-request state
     by slot, so a PAGE region that starts at no layer's K or V would be left
     behind. An all-MHA pool whose PAGE regions reach beyond its K and V (MiniMax-M3's
-    fp8 scale planes and indexer keys, say) therefore moves as regions. The decision
+    fp8 scale planes and indexer keys, say) therefore moves as regions, and so does
+    a hybrid's (Qwen3.5), whose per-request state still moves by slot. The decision
     is structural only: which fields and dtypes a model may run here is the model
     config's to admit, against the ``restricts_mha_page_regions`` flag this backend
     declares. A pool with no paged layers has only its regions.
 
-    Raises ``NotImplementedError`` when an MLA layer or per-request state sits beside
-    such a region: those move layer by layer, which carries only K and V.
+    Raises ``NotImplementedError`` when an MLA layer sits beside such a region: MLA
+    moves layer by layer, which carries only K and V.
     """
     paged = [c for c in kv_caches.values() if not c.per_request_state]
     if not paged:
@@ -2572,11 +2595,11 @@ def _moves_as_regions(kv_caches: dict[str, Any], transfer_tensors: Any) -> bool:
     ]
     if not unmoved:
         return False
-    if len(paged) != len(kv_caches) or any(c.v_cache is None for c in paged):
+    if any(c.v_cache is None for c in paged):
         raise NotImplementedError(
             f"MoRIIO cannot move {len(unmoved)} of this model's PAGE regions, "
-            f"e.g. {unmoved[0]}: a model with MLA layers or per-request state "
-            "moves layer by layer, which carries only K and V"
+            f"e.g. {unmoved[0]}: a model with MLA layers moves layer by layer, "
+            "which carries only K and V"
         )
     return True
 
