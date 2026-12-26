@@ -184,7 +184,11 @@ def test_legacy_sender_speaks_the_verl_protocol(tmp_path, no_cuda) -> None:
         double_buffer=False,
     )
     assert sender.bucket_size == 1 << 20
-    assert sender._control({}, is_last=False) == {"bucket_meta": {}, "is_last": False}
+    assert sender._control({}, is_last=False) == {
+        "bucket_meta": {},
+        "is_last": False,
+        "scope": "policy",
+    }
 
     ctx = zmq.Context.instance()
     seen: list = []
@@ -208,7 +212,7 @@ def test_legacy_sender_speaks_the_verl_protocol(tmp_path, no_cuda) -> None:
     asyncio.run(sender.async_send_weights(_weights(5)))
     thread.join(timeout=10)
     assert set(seen[0]) == {"name", "size"}
-    assert all(set(m) == {"bucket_meta", "is_last"} for m in seen[1:])
+    assert all(set(m) == {"bucket_meta", "is_last", "scope"} for m in seen[1:])
 
 
 # --- CUDA IPC across processes -------------------------------------------------

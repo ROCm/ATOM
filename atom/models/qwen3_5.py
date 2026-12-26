@@ -633,6 +633,7 @@ class Qwen3_5Model(Qwen3NextModel):
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
             ["hidden_states", "residual"], config.hidden_size
         )
+        self._dspark_aux_buffers: dict[int, torch.Tensor] = {}
 
         # The last layer's MoE output is still TP-partial when fused.
         self.norm = Qwen3_5RMSNorm(

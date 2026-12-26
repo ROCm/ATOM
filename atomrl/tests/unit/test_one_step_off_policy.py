@@ -6,11 +6,22 @@
 
 from __future__ import annotations
 
+import inspect
+import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+
+try:
+    import resource  # noqa: F401
+except ModuleNotFoundError:
+    sys.modules["resource"] = SimpleNamespace(
+        RUSAGE_SELF=0,
+        getrusage=lambda _: SimpleNamespace(ru_maxrss=0),
+    )
+
 from atomrl.core.config import AtomRLConfig
 from atomrl.trainer.one_step_off_policy import OneStepOffPolicyRollout
 from atomrl.trainer.rl_trainer import RLTrainer
@@ -91,6 +102,17 @@ def test_staleness_grows_while_the_rollout_weights_stay_put() -> None:
     assert _drive(pipeline, 4, sync=False) == [0, 1, 2, 3]
 
 
+def test_metrics_identify_the_exact_joint_rollout_version() -> None:
+    pipeline = OneStepOffPolicyRollout(lambda step: step, total_steps=1)
+    pipeline.submit(0, rollout_version=7)
+
+    _batch, _gen_s, metrics = pipeline.take(0, rollout_version=7)
+
+    assert metrics["async/rollout_weight_version"] == 7.0
+    assert metrics["async/joint_weight_version"] == 7.0
+    pipeline.close()
+
+
 def test_no_batch_is_generated_past_the_last_step() -> None:
     collected: list[int] = []
     pipeline = OneStepOffPolicyRollout(
@@ -132,6 +154,29 @@ def test_switch_is_off_by_default_and_set_from_the_command_line() -> None:
     assert cfg.controller.ray.one_step_off_policy is True
 
 
+def test_config_accepts_online_draft_on_one_step_four_plus_four() -> None:
+    cfg = AtomRLConfig()
+    cfg.policy.draft.enabled = True
+    cfg.policy.generation_backend = "atom"
+    cfg.policy.training_backend = "fsdp2"
+    cfg.controller.ray.enabled = True
+    cfg.controller.ray.one_step_off_policy = True
+    cfg.controller.ray.actor.num_workers = 4
+    cfg.controller.ray.rollout.num_workers = 4
+    cfg.policy.generation.atom_cfg.tensor_parallel_size = 1
+    cfg.policy.generation.atom_cfg.data_parallel_size = 1
+    cfg.policy.generation.vllm_cfg.enable_sleep_mode = False
+    cfg.weight_sync.backend = "shared_folder"
+    cfg.checkpointing.checkpoint_dir = ""
+    cfg.checkpointing.resume = False
+
+    cfg.__post_init__()
+
+    cfg.checkpointing.resume = True
+    with pytest.raises(ValueError, match="checkpoint/resume"):
+        cfg.__post_init__()
+
+
 def _trainer(
     *, enabled: bool, separated: bool = True, sleep: bool = False
 ) -> RLTrainer:
@@ -168,3 +213,11 @@ def test_layout_check_rejects_a_rollout_without_its_own_gpus(
 def test_layout_check_rejects_a_sleeping_rollout() -> None:
     with pytest.raises(ValueError, match="cannot sleep"):
         _trainer(enabled=True, sleep=True)._resolve_rollout_pipeline(True)
+
+
+def test_actor_workers_reserve_gpus_before_separated_rollout_workers() -> None:
+    source = inspect.getsource(RLTrainer._setup_ray_controller)
+
+    assert source.index("self._actor_wg.start()") < source.index(
+        "self._rollout_wg.start()"
+    )

@@ -219,6 +219,7 @@ class AsyncLLMEngine(LLMEngine):
         bucket_size_mb: int = 2048,
         num_gpus: int = 1,
         mode: str = "auto",
+        joint_draft_pending: bool = False,
     ):
         """Load weights into the engine.
 
@@ -228,6 +229,8 @@ class AsyncLLMEngine(LLMEngine):
             num_gpus: Total GPUs (TP * DP). Only used in IPC mode.
             mode: "ipc" for CUDA IPC, "shm" for shared memory,
                   "auto" to pick IPC when CUDA is available.
+            joint_draft_pending: The draft half of the same joint version
+                follows; the engine stays fenced until it commits.
         """
         import torch
 
@@ -235,10 +238,55 @@ class AsyncLLMEngine(LLMEngine):
             mode = "ipc" if torch.cuda.is_available() else "shm"
         if mode == "ipc":
             load_weights_via_ipc(
-                self.core_mgr, weights, bucket_size_mb, num_gpus=num_gpus
+                self.core_mgr,
+                weights,
+                bucket_size_mb,
+                num_gpus=num_gpus,
+                joint_draft_pending=joint_draft_pending,
             )
         else:
-            load_weights_via_shm(self.core_mgr, weights, bucket_size_mb)
+            load_weights_via_shm(
+                self.core_mgr,
+                weights,
+                bucket_size_mb,
+                joint_draft_pending=joint_draft_pending,
+            )
+
+    def load_draft_weights(
+        self,
+        weights,
+        *,
+        expected_names,
+        bucket_size_mb: int = 2048,
+        num_gpus: int = 1,
+        mode: str = "auto",
+    ):
+        """Load one complete Qwen3 DSpark private-weight manifest."""
+        import torch
+
+        if mode == "auto":
+            mode = "ipc" if torch.cuda.is_available() else "shm"
+        kwargs = {
+            "scope": "draft",
+            "expected_names": expected_names,
+        }
+        if mode == "ipc":
+            load_weights_via_ipc(
+                self.core_mgr,
+                weights,
+                bucket_size_mb,
+                num_gpus=num_gpus,
+                **kwargs,
+            )
+        elif mode == "shm":
+            load_weights_via_shm(
+                self.core_mgr,
+                weights,
+                bucket_size_mb,
+                **kwargs,
+            )
+        else:
+            raise ValueError(f"unsupported draft weight load mode {mode!r}")
 
     def configure_hidden_states(self, aux_layer_ids, mooncake_config):
         """Configure hidden states extraction on all model runners.

@@ -1,0 +1,10 @@
+logs/
+results/
+checkpoints/
+models/
+data/
+data_cached/
+wandb/
+.wandb/
+*.ckpt
+*.pt

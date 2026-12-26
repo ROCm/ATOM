@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+
+# Online draft co-training: one-step smoke runs of the matched AR and DSpark
+# arms. No training result is claimed here; see README.md for the data and
+# model preparation each arm needs.
+
+defaults:
+  tier: t2
+  status: unvalidated
+  log_mode: stdout
+  gpus_per_node: 8
+  requires: []
+  smoke:
+    steps: 1
+    timeout_min: 90
+    checks: {metrics: [], last_step: false, weight_sync_buckets: false}
+
+examples:
+  - id: rl-draft-cotraining-sync-ar
+    title: "Qwen3-8B BF16 synchronous GRPO baseline without a draft (autoregressive arm)"
+    command: >-
+      cd {atomrl} && DATA_ROOT={data_root}
+      bash examples/rl-draft-cotraining/scripts/run_benchmark.sh sync-ar smoke
+    notes: Needs the data and model layout from rl-draft-cotraining/README.md.
+
+  - id: rl-draft-cotraining-sync-dspark
+    title: "Qwen3-8B BF16 synchronous GRPO with online DSpark draft co-training"
+    command: >-
+      cd {atomrl} && DATA_ROOT={data_root}
+      bash examples/rl-draft-cotraining/scripts/run_benchmark.sh sync-dspark smoke
+    notes: Needs the data and model layout from rl-draft-cotraining/README.md.

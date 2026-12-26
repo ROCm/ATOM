@@ -577,7 +577,30 @@ class GDNStateMixin(PoolRowsMixin):
         # The KDA recurrence accumulates in fp32 whatever the pool stores, so
         # the KDA models pick their storage dtype; everyone else keeps the
         # state at the model dtype.
-        if getattr(self.model_runner.config.hf_config, "model_type", None) in (
+        config = self.model_runner.config
+        hf = config.hf_config
+        text_config = getattr(hf, "text_config", hf)
+        model_type = getattr(text_config, "model_type", None)
+        if model_type in ("qwen3_5_text", "qwen3_5_moe_text"):
+            requested = getattr(text_config, "mamba_ssm_dtype", None)
+            aliases = {
+                "float32": torch.float32,
+                "fp32": torch.float32,
+                "bfloat16": torch.bfloat16,
+                "bf16": torch.bfloat16,
+            }
+            if requested is None:
+                # No declared recurrence dtype: keep the state at the model
+                # dtype, as before this was configurable.
+                return (config.torch_dtype, config.torch_dtype)
+            temporal_dtype = aliases.get(str(requested).lower())
+            if temporal_dtype is None:
+                raise ValueError(
+                    f"mamba_ssm_dtype={requested!r} is not one of "
+                    f"{sorted(aliases)}."
+                )
+            return (config.torch_dtype, temporal_dtype)
+        if model_type in (
             "kimi_linear",
             "glm5_next_text",
         ):
@@ -588,10 +611,10 @@ class GDNStateMixin(PoolRowsMixin):
                     f"ATOM_GDN_SSM_DTYPE={requested!r} is not one of "
                     f"{sorted(_GDN_SSM_DTYPES)}."
                 )
-            return (self.model_runner.config.torch_dtype, temporal_dtype)
+            return (config.torch_dtype, temporal_dtype)
         return (
-            self.model_runner.config.torch_dtype,
-            self.model_runner.config.torch_dtype,
+            config.torch_dtype,
+            config.torch_dtype,
         )
 
     def _state_shape_for_runner(self) -> tuple[tuple[int, ...], tuple[int, ...]]:

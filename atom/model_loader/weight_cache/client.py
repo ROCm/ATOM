@@ -536,7 +536,9 @@ def load_drafter_from_cache(config, device, runner, target, *, rank: int):
         _agree(error, me.group)
         try:
             # Replaces what the daemon left out with the target's modules.
-            drafter.attach_to_target(target, set(draft["loaded"]))
+            loaded = set(draft["loaded"])
+            drafter.loaded_weight_names = frozenset(loaded)
+            drafter.attach_to_target(target, loaded)
             error = []
         except Exception as e:  # noqa: BLE001 - every rank must reach the agreement
             error = [f"attaching it to the target failed: {e!r}"]

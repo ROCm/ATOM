@@ -11,6 +11,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.nn.functional as F
+from atomrl.engine.training import packing
+from atomrl.engine.training.fsdp_backend import _install_packing_attention
 from atomrl.engine.training.packing import (
     PackingContext,
     clear_packing_context,
@@ -83,6 +85,39 @@ class TestPackSequences:
         packed = pack_sequences(input_ids, attn_mask)
         assert packed.input_ids.shape == (1, 5)
         assert packed.cu_seqlens.tolist() == [0, 5]
+
+
+def test_qwen35_gdn_packing_isolates_sequence_boundaries():
+    from transformers.models.qwen3_5.configuration_qwen3_5 import (
+        Qwen3_5TextConfig,
+    )
+    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5GatedDeltaNet
+
+    _install_packing_attention()
+    torch.manual_seed(7)
+    config = Qwen3_5TextConfig(
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        linear_key_head_dim=8,
+        linear_value_head_dim=8,
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        layer_types=["linear_attention"],
+    )
+    layer = Qwen3_5GatedDeltaNet(config, layer_idx=0).eval()
+    prefix = torch.randn(1, 5, config.hidden_size)
+    target = torch.randn(1, 7, config.hidden_size)
+    target_only = layer(target)
+    cu_seqlens = torch.tensor([0, 5, 12], dtype=torch.int32)
+
+    with PackingContext(cu_seqlens, max_seqlen=7):
+        packed = layer(torch.cat((prefix, target), dim=1))
+
+    torch.testing.assert_close(packed[:, 5:], target_only, rtol=1e-5, atol=1e-6)
 
 
 class TestPackedTokenLogProbs:
@@ -171,6 +206,79 @@ class TestPackedTokenLogProbs:
                 atol=1e-6,
                 msg=f"Sequence {i} log_probs mismatch",
             )
+
+    def test_vocab_mask_applies_without_full_consistency(self, monkeypatch):
+        monkeypatch.setenv("ATOMRL_CONSISTENT", "0")
+        monkeypatch.setenv("ATOMRL_TRAIN_VOCAB_MASK", "5")
+        packing.reset_env_cache()
+        try:
+            logits = torch.zeros(3, 8)
+            logits[:, 5:] = 20
+            ids = torch.tensor([0, 1, 2])
+            cu = torch.tensor([0, 3], dtype=torch.int32)
+
+            got = packed_token_log_probs(logits, ids, cu)
+            expected = torch.log_softmax(logits[:2, :5].float(), -1)[
+                torch.arange(2), ids[1:]
+            ]
+
+            torch.testing.assert_close(got, expected)
+        finally:
+            packing.reset_env_cache()
+
+    def test_vocab_mask_rejects_size_larger_than_logits(self, monkeypatch):
+        monkeypatch.setenv("ATOMRL_CONSISTENT", "0")
+        monkeypatch.setenv("ATOMRL_TRAIN_VOCAB_MASK", "9")
+        packing.reset_env_cache()
+        try:
+            with pytest.raises(ValueError, match="vocabulary"):
+                packed_token_log_probs(
+                    torch.zeros(3, 8),
+                    torch.tensor([0, 1, 2]),
+                    torch.tensor([0, 3], dtype=torch.int32),
+                )
+        finally:
+            packing.reset_env_cache()
+
+    def test_every_scoring_path_uses_the_rollout_vocabulary(self, monkeypatch):
+        """Packed, unpacked, score-centering and trainer paths agree under a mask."""
+        monkeypatch.setenv("ATOMRL_CONSISTENT", "0")
+        monkeypatch.setenv("ATOMRL_TRAIN_VOCAB_MASK", "5")
+        packing.reset_env_cache()
+        try:
+            from atomrl.trainer.rl_trainer import RLTrainer
+
+            torch.manual_seed(0)
+            logits = torch.randn(4, 8)
+            logits[:, 5:] = 20  # a padded tail that would dominate unmasked
+            ids = torch.tensor([0, 3, 2, 4])
+            cu = torch.tensor([0, 4], dtype=torch.int32)
+            expected = torch.log_softmax(logits[:3, :5].float(), -1)[
+                torch.arange(3), ids[1:]
+            ]
+
+            packed = packed_token_log_probs(logits, ids, cu)
+            unpacked = packing.sampled_token_log_probs(logits[:3], ids[1:])
+            trainer = RLTrainer._fused_token_log_probs(
+                logits.unsqueeze(0), ids.unsqueeze(0)
+            )[0]
+            centered, _ = packing.packed_selected_log_probs(
+                logits,
+                ids,
+                cu,
+                torch.zeros(3, 1, dtype=torch.long),
+                vocab_size=None,
+            )
+            paths = {
+                "packed": packed,
+                "unpacked": unpacked,
+                "trainer": trainer,
+                "score_centering": centered,
+            }
+            for name, got in paths.items():
+                torch.testing.assert_close(got.float(), expected, msg=name)
+        finally:
+            packing.reset_env_cache()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="fused path needs a GPU")

@@ -268,17 +268,44 @@ def test_update_weights_now_answers():
 
 _DIRECT_UPDATES = [
     ("update_weights", {"named_tensors": ["t"], "flush_cache": False}),
+    ("update_draft_weights", {"named_tensors": ["d"]}),
     ("update_weights_shm", {"shm_name": "s", "bucket_meta": {"w": 1}}),
+    (
+        "update_draft_weights_shm",
+        {
+            "shm_name": "s",
+            "bucket_meta": {"w": 1},
+            "expected_names": ["w"],
+        },
+    ),
     (
         "update_weights_ipc",
         {"ipc_handle": "h", "bucket_meta": {"w": 1}, "is_last": False},
+    ),
+    (
+        "update_draft_weights_ipc",
+        {
+            "ipc_handle": "h",
+            "bucket_meta": {"w": 1},
+            "is_last": False,
+            "expected_names": ["w"],
+        },
     ),
     ("receive_weights_rdma", {"group_name": "g", "version": 3}),
 ]
 _DIRECT_UPDATE_CALLS = {
     "update_weights": ("update_weights", (["t"], False)),
+    "update_draft_weights": ("update_draft_weights", (["d"], True)),
     "update_weights_shm": ("update_weights_from_shm", ("s", {"w": 1}, True)),
+    "update_draft_weights_shm": (
+        "update_draft_weights_from_shm",
+        ("s", {"w": 1}, True),
+    ),
     "update_weights_ipc": ("update_weights_from_ipc", ("h", {"w": 1}, False, None)),
+    "update_draft_weights_ipc": (
+        "update_draft_weights_from_ipc",
+        ("h", {"w": 1}, False, None),
+    ),
     "receive_weights_rdma": ("receive_weights_rdma", ("g", 3)),
 }
 
@@ -295,6 +322,8 @@ def test_a_direct_update_runs_on_every_rank(cmd, args):
     # By name: appended to the arguments, it reached whichever parameter came
     # last in each runner method.
     expected = {"require_full": False}
+    if cmd in ("update_draft_weights_shm", "update_draft_weights_ipc"):
+        expected["expected_names"] = ["w"]
     if cmd == "receive_weights_rdma":
         expected["committed_version"] = None
     assert payload.call_kwargs() == expected
@@ -305,8 +334,11 @@ def test_a_direct_update_runs_on_every_rank(cmd, args):
     ("cmd", "barrier"),
     [
         ("update_weights", False),
+        ("update_draft_weights", False),
         ("update_weights_shm", True),
+        ("update_draft_weights_shm", True),
         ("update_weights_ipc", True),
+        ("update_draft_weights_ipc", True),
         ("receive_weights_rdma", False),
     ],
 )
@@ -647,6 +679,7 @@ def test_weight_sync_status_explains_a_fence():
         "in_progress": True,
         "failure": None,
         "whole": True,
+        "inconsistent_scopes": [],
     }
 
 
@@ -785,6 +818,392 @@ def test_only_an_update_that_wrote_drops_the_prefix_cache(replies, drops):
     _process_one(h, out, _Engine(), "update_weights_ipc", _bucket("u1", True))
 
     assert bool(dropped) is drops
+
+
+def test_draft_buckets_use_global_fence_finish_and_failure_flow():
+    h, mgr, out = _handler(replies=_TWO_RANKS_OK)
+    engine = _Engine()
+    first = {
+        **_bucket("d1", False),
+        "expected_names": ["fc.weight", "norm.weight"],
+    }
+    _process_one(h, out, engine, "update_draft_weights_shm", first)
+    assert engine._weight_sync_fenced
+    assert not engine._rl_weights_inconsistent
+
+    _process_one(
+        h,
+        out,
+        engine,
+        "update_draft_weights_shm",
+        _bucket("d2", True),
+    )
+    assert engine._weight_sync_fenced, "completion still waits for FINISH"
+    _process_one(
+        h,
+        out,
+        engine,
+        "finish_weight_sync",
+        {"sync_id": "s1", "completed_request_id": "d2"},
+    )
+    assert not engine._weight_sync_fenced
+
+    mgr._replies = _ONE_RANK_FAILED
+    _process_one(
+        h,
+        out,
+        engine,
+        "update_draft_weights_ipc",
+        {**_bucket("d3", False, "s2"), "expected_names": ["fc.weight"]},
+    )
+    assert engine._weight_sync_fenced and engine._rl_weights_inconsistent
+
+
+def test_joint_policy_commit_keeps_engine_fenced_until_draft_commits():
+    """The policy half of a joint version must not unfence the engine: a draft
+    sync refused before it writes would otherwise serve the new target with
+    the old draft."""
+    h, mgr, out = _handler(replies=_TWO_RANKS_OK)
+    engine = _Engine()
+    _process_one(
+        h,
+        out,
+        engine,
+        "update_weights_shm",
+        {**_bucket("p1", True, "s1"), "joint_draft_pending": True},
+    )
+    _process_one(
+        h,
+        out,
+        engine,
+        "finish_weight_sync",
+        {"sync_id": "s1", "completed_request_id": "p1"},
+    )
+    assert engine._weight_sync_fenced, "draft half has not committed"
+    assert engine._rl_weights_inconsistent
+
+    # The draft sync is refused before writing anything: still fenced.
+    mgr._replies = _ONE_RANK_FAILED
+    _process_one(
+        h,
+        out,
+        engine,
+        "update_draft_weights_ipc",
+        {**_bucket("d1", False, "s2"), "expected_names": ["fc.weight"]},
+    )
+    assert engine._weight_sync_fenced
+
+    mgr._replies = _TWO_RANKS_OK
+    _process_one(
+        h,
+        out,
+        engine,
+        "update_draft_weights_shm",
+        {**_bucket("d2", True, "s3"), "expected_names": ["fc.weight"]},
+    )
+    _process_one(
+        h,
+        out,
+        engine,
+        "finish_weight_sync",
+        {"sync_id": "s3", "completed_request_id": "d2"},
+    )
+    assert not engine._weight_sync_fenced
+    assert not engine._rl_weights_inconsistent
+
+
+def test_joint_publication_is_refused_when_the_draft_cannot_be_reloaded():
+    """Arming the joint fence is only safe when a draft sync can lift it."""
+    from atom.model_engine.capabilities import DRAFT_WEIGHT_RELOAD_FEATURE
+
+    h, mgr, out = _handler(replies=_TWO_RANKS_OK)
+    h._runner_capabilities = {DRAFT_WEIGHT_RELOAD_FEATURE: "drafter is not Qwen3"}
+    engine = _Engine()
+
+    (reply,) = _process_one(
+        h,
+        out,
+        engine,
+        "update_weights_shm",
+        {**_bucket("p1", True, "s1"), "joint_draft_pending": True},
+    )
+
+    assert "joint" in reply["error"] and "not Qwen3" in reply["error"]
+    assert [call[0] for call in mgr.calls].count("update_weights_from_shm") == 0
+    assert not engine._weight_sync_fenced
+
+
+def test_a_plain_policy_sync_abandons_an_unfinished_joint_publication():
+    h, _mgr, out = _handler(replies=_TWO_RANKS_OK)
+    engine = _Engine()
+    _process_one(
+        h,
+        out,
+        engine,
+        "update_weights_shm",
+        {**_bucket("p1", True, "s1"), "joint_draft_pending": True},
+    )
+    _process_one(
+        h,
+        out,
+        engine,
+        "finish_weight_sync",
+        {"sync_id": "s1", "completed_request_id": "p1"},
+    )
+    assert engine._weight_sync_fenced, "the draft half has not arrived"
+
+    # The draft never comes (e.g. co-training was turned off); a plain policy
+    # sync must not leave the engine fenced for good.
+    _process_one(h, out, engine, "update_weights_shm", _bucket("p2", True, "s2"))
+    _process_one(
+        h,
+        out,
+        engine,
+        "finish_weight_sync",
+        {"sync_id": "s2", "completed_request_id": "p2"},
+    )
+
+    assert not engine._weight_sync_fenced
+    assert engine._rl_inconsistent_weight_scopes == set()
+
+
+def test_policy_only_sync_without_joint_flag_still_unfences():
+    h, _mgr, out = _handler(replies=_TWO_RANKS_OK)
+    engine = _Engine()
+    _process_one(h, out, engine, "update_weights_shm", _bucket("p1", True, "s1"))
+    _process_one(
+        h,
+        out,
+        engine,
+        "finish_weight_sync",
+        {"sync_id": "s1", "completed_request_id": "p1"},
+    )
+    assert not engine._weight_sync_fenced
+
+
+@pytest.mark.parametrize(
+    ("failed_cmd", "repair_cmd", "remaining", "final_cmd"),
+    [
+        (
+            "update_draft_weights",
+            "update_weights",
+            {"draft"},
+            "update_draft_weights",
+        ),
+        ("update_weights", "update_draft_weights", {"policy"}, "update_weights"),
+    ],
+)
+def test_a_full_sync_repairs_only_its_own_weight_scope(
+    failed_cmd, repair_cmd, remaining, final_cmd
+):
+    h, mgr, out = _handler(replies=_ONE_RANK_FAILED)
+    engine = _Engine()
+    engine._rl_inconsistent_weight_scopes = set()
+
+    _process_one(
+        h,
+        out,
+        engine,
+        failed_cmd,
+        {"sync_id": "s1", "request_id": "failed", "named_tensors": []},
+    )
+    assert engine._rl_inconsistent_weight_scopes == remaining
+    assert engine._weight_sync_fenced and engine._rl_weights_inconsistent
+
+    mgr._replies = _TWO_RANKS_OK
+    _process_one(
+        h,
+        out,
+        engine,
+        repair_cmd,
+        {"sync_id": "s2", "request_id": "repair", "named_tensors": []},
+    )
+    _process_one(
+        h,
+        out,
+        engine,
+        "finish_weight_sync",
+        {"sync_id": "s2", "completed_request_id": "repair"},
+    )
+    assert engine._rl_inconsistent_weight_scopes == remaining
+    assert engine._weight_sync_fenced and engine._rl_weights_inconsistent
+
+    _process_one(
+        h,
+        out,
+        engine,
+        final_cmd,
+        {"sync_id": "s3", "request_id": "final", "named_tensors": []},
+    )
+    _process_one(
+        h,
+        out,
+        engine,
+        "finish_weight_sync",
+        {"sync_id": "s3", "completed_request_id": "final"},
+    )
+    assert engine._rl_inconsistent_weight_scopes == set()
+    assert not engine._weight_sync_fenced
+    assert not engine._rl_weights_inconsistent
+
+
+def test_mixed_weight_scopes_cannot_continue_the_same_sync():
+    h, mgr, out = _handler(replies=_TWO_RANKS_OK)
+    engine = _Engine()
+    _process_one(
+        h,
+        out,
+        engine,
+        "update_draft_weights_shm",
+        {**_bucket("d1", False), "expected_names": ["fc.weight"]},
+    )
+    (reply,) = _process_one(
+        h,
+        out,
+        engine,
+        "update_weights_shm",
+        _bucket("p1", True),
+    )
+    assert "scope" in reply["error"] and "draft" in reply["error"]
+    assert [call[0] for call in mgr.calls].count("update_weights_from_shm") == 0
+    assert engine._weight_sync_fenced
+
+
+def test_malformed_scope_on_a_continuing_bucket_is_refused_not_raised():
+    h, _mgr, out = _handler(replies=_TWO_RANKS_OK)
+    engine = _Engine()
+    _process_one(h, out, engine, "update_weights_shm", _bucket("p1", False))
+
+    (reply,) = _process_one(
+        h,
+        out,
+        engine,
+        "update_weights_shm",
+        {**_bucket("p2", False), "scope": "bogus"},
+    )
+
+    assert "scope" in reply["error"]
+    assert engine._weight_sync_fenced
+
+
+@pytest.mark.parametrize(
+    ("cmd", "inconsistent", "require_full"),
+    [
+        ("update_weights", {"draft"}, False),
+        ("update_draft_weights", {"draft"}, True),
+        ("update_weights", {"policy"}, True),
+        ("update_draft_weights", {"policy"}, False),
+    ],
+)
+def test_require_full_is_routed_per_weight_scope(cmd, inconsistent, require_full):
+    h, mgr, out = _handler(replies=_TWO_RANKS_OK)
+    engine = _Engine()
+    engine._rl_inconsistent_weight_scopes = set(inconsistent)
+    engine._rl_weights_inconsistent = bool(inconsistent)
+    _process_one(
+        h,
+        out,
+        engine,
+        cmd,
+        {"sync_id": "s1", "request_id": "u1", "named_tensors": []},
+    )
+    assert _require_full(mgr.calls[0]) is require_full
+
+
+def test_legacy_policy_inconsistent_bool_still_requires_full():
+    h, mgr, out = _handler(replies=_TWO_RANKS_OK)
+    engine = _Engine()
+    engine._rl_weights_inconsistent = True
+    _process_one(
+        h,
+        out,
+        engine,
+        "update_weights",
+        {"sync_id": "s1", "request_id": "u1", "named_tensors": []},
+    )
+    assert _require_full(mgr.calls[0]) is True
+    assert engine._rl_inconsistent_weight_scopes == {"policy"}
+
+
+def test_explicit_draft_scope_routes_a_legacy_command_to_the_draft_updater():
+    h, mgr, out = _handler(replies=_TWO_RANKS_OK)
+    engine = _Engine()
+    engine._rl_inconsistent_weight_scopes = {"draft"}
+    engine._rl_weights_inconsistent = True
+    _process_one(
+        h,
+        out,
+        engine,
+        "update_weights",
+        {
+            "sync_id": "s1",
+            "request_id": "u1",
+            "scope": "draft",
+            "named_tensors": [],
+        },
+    )
+    assert mgr.calls[0][0] == "update_draft_weights"
+    assert _require_full(mgr.calls[0]) is True
+
+
+def test_invalid_explicit_weight_scope_is_refused_before_runners():
+    h, mgr, out = _handler(replies=_TWO_RANKS_OK)
+    (reply,) = _process_one(
+        h,
+        out,
+        _Engine(),
+        "update_weights",
+        {"sync_id": "s1", "scope": "both", "named_tensors": []},
+    )
+    assert "invalid weight scope" in reply["error"]
+    assert mgr.calls == []
+
+
+def test_weight_discard_marks_only_policy_inconsistent_and_keeps_draft_whole():
+    replies = [
+        RpcResult("u", rank, value={"weights_discarded": True}) for rank in (0, 1)
+    ]
+    h, _, out = _handler(replies=replies)
+    engine = _Engine()
+    engine._has_drafter = True
+    _process_one(h, out, engine, "release_memory", {"tags": ["weights"]})
+    assert engine._rl_inconsistent_weight_scopes == {"policy"}
+    assert "draft" not in engine._rl_inconsistent_weight_scopes
+    assert engine._rl_weights_inconsistent and engine._weight_sync_fenced
+
+
+def test_weight_sync_status_reports_inconsistent_scopes():
+    h, _, out = _handler()
+    engine = _Engine()
+    engine._rl_inconsistent_weight_scopes = {"policy", "draft"}
+    engine._rl_weights_inconsistent = True
+    (reply,) = _process_one(h, out, engine, "get_weight_sync_status", {})
+    assert reply["result"]["whole"] is False
+    assert reply["result"]["inconsistent_scopes"] == ["draft", "policy"]
+
+
+def test_complete_draft_sync_invalidates_prefix_and_kv_state():
+    dropped = []
+    scheduler = SimpleNamespace(
+        admission_closed=False,
+        block_manager=SimpleNamespace(clear_cache=lambda: dropped.append(True)),
+    )
+    mgr, out = _RunnerMgr(replies=_TWO_RANKS_OK), queue.Queue()
+    h = EngineUtilityHandler(mgr, out, label="test", scheduler=scheduler)
+    engine = _Engine()
+    prepared = []
+    engine.prepare_kv_change = lambda **kwargs: prepared.append(kwargs)
+
+    _process_one(
+        h,
+        out,
+        engine,
+        "update_draft_weights",
+        {"sync_id": "s1", "request_id": "d1", "named_tensors": []},
+    )
+
+    assert len(prepared) == 1
+    assert dropped == [True]
 
 
 def test_after_a_failed_sync_only_a_full_one_can_lift_the_fence():

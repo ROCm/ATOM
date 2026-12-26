@@ -120,6 +120,44 @@ def _dense_checkpoint(fill=1.0, names=None):
     return {f"attn.{n}.weight": full[f"attn.{n}.weight"] for n in names}
 
 
+def _merged_gdn_model():
+    proj = nn.Module()
+    proj.weight = _param(10, HIDDEN)
+
+    def weight_loader(param, loaded, shard_id):
+        offsets = {(0, 1, 2): 0, 3: 6, 4: 8, 5: 9}
+        start = offsets[shard_id]
+        param.data[start : start + loaded.shape[0]].copy_(loaded)
+
+    proj.weight_loader = weight_loader
+    linear_attn = nn.Module()
+    linear_attn.in_proj_qkvzba = proj
+    model = nn.Module()
+    model.linear_attn = linear_attn
+    model.packed_modules_mapping = {
+        "in_proj_qkv": ("in_proj_qkvzba", (0, 1, 2)),
+        "in_proj_z": ("in_proj_qkvzba", 3),
+        "in_proj_b": ("in_proj_qkvzba", 4),
+        "in_proj_a": ("in_proj_qkvzba", 5),
+        # A checkpoint may already carry the merged tensor. It is an
+        # alternative representation, not a fifth required shard.
+        "in_proj_qkvzba": ("in_proj_qkvzba", None),
+    }
+    return model
+
+
+def _merged_gdn_checkpoint():
+    return {
+        f"linear_attn.{name}.weight": torch.ones(rows, HIDDEN)
+        for name, rows in (
+            ("in_proj_qkv", 6),
+            ("in_proj_z", 2),
+            ("in_proj_b", 1),
+            ("in_proj_a", 1),
+        )
+    }
+
+
 def _moe_model():
     """A FusedMoE-shaped layer, reached through the model's expert mapping."""
 
@@ -250,6 +288,14 @@ def test_a_full_sync_completes_where_the_weights_are_not_whole(path):
     assert runner._sync is None
 
 
+def test_split_gdn_projections_complete_without_the_optional_merged_name():
+    runner = _Runner(_merged_gdn_model())
+
+    _sync(runner, "direct", [_merged_gdn_checkpoint()], require_full=True)
+
+    assert runner.model.linear_attn.in_proj_qkvzba.weight.eq(1.0).all()
+
+
 @pytest.mark.parametrize("path", PATHS)
 def test_a_partial_sync_cannot_make_the_weights_whole_again(path):
     """An SHM sync failed halfway; the next sent one tensor, its FINISH took
@@ -302,6 +348,21 @@ def test_a_parameter_no_checkpoint_holds_is_not_owed_by_a_full_sync(path, monkey
     assert runner._sync is None
     with pytest.raises(RuntimeError, match=r"not whole.*'attn\.qkv_proj\.weight'"):
         _sync(runner, path, [_dense_checkpoint(names=["o_proj"])], require_full=True)
+
+
+def test_an_explicit_static_prefix_is_not_owed_by_a_full_sync():
+    model = _dense_model()
+    model.visual = nn.Module()
+    model.visual.weight = _param(HIDDEN, HIDDEN)
+    runner = _Runner(
+        model,
+        _config(weight_update_static_prefixes=("visual.",)),
+    )
+
+    _sync(runner, "direct", [_dense_checkpoint()], require_full=True)
+
+    assert runner.model.attn.qkv_proj.weight.eq(1.0).all()
+    assert runner.model.visual.weight.eq(0.0).all()
 
 
 @pytest.mark.parametrize("inject", [True, False])

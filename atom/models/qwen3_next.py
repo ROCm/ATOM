@@ -903,6 +903,13 @@ class Qwen3NextDecoderLayer(nn.Module):
 
         return hidden_states, residual
 
+    @staticmethod
+    def aux_hidden_state(
+        output: tuple[torch.Tensor, torch.Tensor | None],
+    ) -> torch.Tensor:
+        hidden_states, residual = output
+        return hidden_states if residual is None else hidden_states + residual
+
 
 @token_graph
 @support_torch_compile
@@ -939,6 +946,15 @@ class Qwen3NextModel(nn.Module):
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
             ["hidden_states", "residual"], config.hidden_size
         )
+        self._dspark_aux_buffers: dict[int, torch.Tensor] = {}
+
+    def bind_dspark_aux_buffers(self, layer_ids, buffers) -> None:
+        if len(layer_ids) != len(buffers):
+            raise ValueError("DSpark layer ids and aux buffers must have equal length")
+        self._dspark_aux_buffers = {
+            int(layer_id): buffer
+            for layer_id, buffer in zip(layer_ids, buffers, strict=True)
+        }
 
     def get_input_embeddings(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -967,6 +983,10 @@ class Qwen3NextModel(nn.Module):
 
         for layer in self.layers[self.start_layer : self.end_layer]:
             hidden_states, residual = layer(positions, hidden_states, residual)
+            buffer = self._dspark_aux_buffers.get(int(layer.layer_idx))
+            if buffer is not None:
+                aux = hidden_states if residual is None else hidden_states + residual
+                buffer[: aux.shape[0]].copy_(aux)
 
         if not get_pp_group().is_last_rank:
             return IntermediateTensors(

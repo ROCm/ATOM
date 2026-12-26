@@ -12,10 +12,17 @@ import pytest
 from atomrl.core.config import (
     AlgorithmConfig,
     AtomRLConfig,
+    ControllerConfig,
     DatasetConfig,
     DraftModelConfig,
     EvalConfig,
+    PolicyConfig,
+    PolicyDraftConfig,
+    RayControllerConfig,
+    RayWorkerRoleConfig,
+    RolloutCorrectionConfig,
     SpecDistillConfig,
+    TrainingConfig,
     WeightSyncConfig,
 )
 from atomrl.core.config import MegatronConfig as CoreMegatronConfig
@@ -42,6 +49,7 @@ KIMI_K25_CONFIG_DIR = (
 )
 ACTOR_NODE_IPS = "192.0.2.10,192.0.2.11"
 ROLLOUT_NODE_IPS = "192.0.2.12"
+SYNC_COTRAIN_CONFIG_DIR = REPO_ROOT / "examples" / "rl-draft-cotraining" / "configs"
 
 
 @pytest.fixture(autouse=True)
@@ -79,6 +87,260 @@ def test_default_config() -> None:
     assert cfg.logger.wandb_enabled is False
     assert cfg.assembly.training_backend == "fsdp2"
     assert cfg.assembly.inference_backend == "atom"
+
+
+def test_training_sampled_logprob_vocab_size_defaults_to_auto() -> None:
+    assert TrainingConfig().sampled_logprob_vocab_size == 0
+
+
+@pytest.mark.parametrize("value", [-1, True, 1.5])
+def test_training_sampled_logprob_vocab_size_rejects_invalid_values(value) -> None:
+    with pytest.raises(ValueError, match="sampled_logprob_vocab_size"):
+        TrainingConfig(sampled_logprob_vocab_size=value)
+
+
+@pytest.mark.parametrize("value", [-1.0, float("nan"), float("inf")])
+def test_mismatch_abs_diff_abort_rejects_invalid_values(value) -> None:
+    with pytest.raises(ValueError, match="mismatch_abs_diff_abort"):
+        RolloutCorrectionConfig(mismatch_abs_diff_abort=value)
+
+
+@pytest.mark.parametrize("name", ["sync_ar_bf16.yaml", "sync_dspark_bf16.yaml"])
+def test_sync_cotraining_configs_enable_token_tis(name) -> None:
+    cfg = AtomRLConfig.from_yaml(SYNC_COTRAIN_CONFIG_DIR / name)
+    correction = cfg.quantization.rollout_correction
+
+    assert correction.enabled is False
+    assert correction.rollout_is == "token"
+    assert correction.rollout_is_threshold == "2.0"
+    assert correction.rollout_is_batch_normalize is False
+    assert correction.rollout_rs == ""
+    assert correction.bypass_mode is False
+
+
+def test_policy_draft_defaults() -> None:
+    draft = AtomRLConfig().policy.draft
+
+    assert draft.enabled is False
+    assert draft.model_name is None
+    assert draft.speculator_type == "dspark"
+    assert draft.loss_weight == 1.0
+    assert draft.learning_rate == 1.0e-4
+    assert draft.weight_decay == 0.01
+    assert draft.num_anchors == 32
+    assert draft.ce_loss_alpha == 0.1
+    assert draft.l1_loss_alpha == 0.9
+    assert draft.confidence_loss_alpha == 1.0
+    assert draft.loss_decay_gamma == 4.0
+    assert draft.share_policy_embed_and_head is True
+
+
+def test_enabled_policy_draft_requires_sleep_mode() -> None:
+    policy = PolicyConfig(
+        generation_backend="atom",
+        draft=PolicyDraftConfig(
+            enabled=True,
+            model_name="deepseek-ai/dspark_qwen3_8b_block7",
+        ),
+    )
+    policy.generation.vllm_cfg.enable_sleep_mode = False
+    with pytest.raises(ValueError, match="enable_sleep_mode=true.*sleep_level=2"):
+        AtomRLConfig(
+            controller=ControllerConfig(
+                ray=RayControllerConfig(
+                    enabled=True,
+                    actor=RayWorkerRoleConfig(num_workers=1),
+                )
+            ),
+            policy=policy,
+        )
+
+
+def test_enabled_policy_draft_requires_weight_sync() -> None:
+    policy = PolicyConfig(
+        generation_backend="atom",
+        draft=PolicyDraftConfig(
+            enabled=True,
+            model_name="deepseek-ai/dspark_qwen3_8b_block7",
+        ),
+    )
+    with pytest.raises(ValueError, match="weight_sync\\.enabled=true"):
+        AtomRLConfig(
+            controller=ControllerConfig(
+                ray=RayControllerConfig(
+                    enabled=True,
+                    actor=RayWorkerRoleConfig(num_workers=1),
+                )
+            ),
+            policy=policy,
+            weight_sync=WeightSyncConfig(enabled=False),
+        )
+
+
+def test_enabled_policy_draft_accepts_supported_sleep_mode() -> None:
+    config = AtomRLConfig(
+        controller=ControllerConfig(
+            ray=RayControllerConfig(
+                enabled=True,
+                actor=RayWorkerRoleConfig(num_workers=1),
+            ),
+        ),
+        policy=PolicyConfig(
+            generation_backend="atom",
+            draft=PolicyDraftConfig(
+                enabled=True,
+                model_name="deepseek-ai/dspark_qwen3_8b_block7",
+            ),
+        ),
+    )
+
+    assert config.policy.generation.vllm_cfg.enable_sleep_mode is True
+    assert config.policy.generation.vllm_cfg.sleep_level == 2
+
+
+def test_enabled_policy_draft_requires_ray_controller() -> None:
+    with pytest.raises(ValueError, match="controller\\.ray\\.enabled"):
+        AtomRLConfig(
+            policy=PolicyConfig(
+                generation_backend="atom",
+                draft=PolicyDraftConfig(
+                    enabled=True,
+                    model_name="deepseek-ai/dspark_qwen3_8b_block7",
+                ),
+            )
+        )
+
+
+@pytest.mark.parametrize("training_backend", ["megatron", "megatron_native"])
+def test_enabled_policy_draft_requires_fsdp2(training_backend: str) -> None:
+    with pytest.raises(ValueError, match="training_backend.*fsdp"):
+        AtomRLConfig(
+            controller=ControllerConfig(ray=RayControllerConfig(enabled=True)),
+            policy=PolicyConfig(
+                training_backend=training_backend,
+                generation_backend="atom",
+                draft=PolicyDraftConfig(
+                    enabled=True,
+                    model_name="deepseek-ai/dspark_qwen3_8b_block7",
+                ),
+            ),
+        )
+
+
+def test_enabled_policy_draft_requires_model_name() -> None:
+    with pytest.raises(ValueError, match="policy.draft.model_name"):
+        PolicyDraftConfig(enabled=True)
+
+
+def test_enabled_policy_draft_requires_atom_rollout() -> None:
+    with pytest.raises(ValueError, match="generation_backend.*atom"):
+        AtomRLConfig(
+            policy=PolicyConfig(
+                generation_backend="vllm",
+                draft=PolicyDraftConfig(
+                    enabled=True,
+                    model_name="deepseek-ai/dspark_qwen3_8b_block7",
+                ),
+            )
+        )
+
+
+def test_policy_draft_rejects_unsupported_speculator_type() -> None:
+    with pytest.raises(ValueError, match="speculator_type.*dspark"):
+        PolicyDraftConfig(
+            enabled=True,
+            model_name="draft-model",
+            speculator_type="eagle3",
+        )
+
+
+@pytest.mark.parametrize(
+    ("field_name", "value"),
+    [
+        ("loss_weight", 0.0),
+        ("learning_rate", 0.0),
+        ("weight_decay", -0.1),
+        ("num_anchors", 0),
+        ("ce_loss_alpha", -0.1),
+        ("l1_loss_alpha", -0.1),
+        ("confidence_loss_alpha", -0.1),
+        ("loss_decay_gamma", 0.0),
+    ],
+)
+def test_policy_draft_rejects_invalid_numeric_values(
+    field_name: str, value: float
+) -> None:
+    with pytest.raises(ValueError, match=field_name):
+        PolicyDraftConfig(
+            enabled=True,
+            model_name="draft-model",
+            **{field_name: value},
+        )
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    [
+        "loss_weight",
+        "learning_rate",
+        "weight_decay",
+        "loss_decay_gamma",
+        "ce_loss_alpha",
+        "l1_loss_alpha",
+        "confidence_loss_alpha",
+    ],
+)
+@pytest.mark.parametrize("value", [False, True])
+def test_policy_draft_rejects_bool_float_fields(field_name: str, value: bool) -> None:
+    with pytest.raises(ValueError, match=field_name):
+        PolicyDraftConfig(
+            enabled=True,
+            model_name="draft-model",
+            **{field_name: value},
+        )
+
+
+def test_policy_draft_rejects_unshared_policy_weights() -> None:
+    with pytest.raises(ValueError, match="share_policy_embed_and_head"):
+        PolicyDraftConfig(
+            enabled=True,
+            model_name="draft-model",
+            share_policy_embed_and_head=False,
+        )
+
+
+def test_disabled_policy_draft_ignores_inactive_values_when_loading_yaml(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "disabled-draft.yaml"
+    path.write_text("""
+policy:
+  generation_backend: vllm
+  draft:
+    enabled: false
+    speculator_type: eagle3
+    loss_weight: 0.0
+    learning_rate: 0.0
+    num_anchors: 0
+    ce_loss_alpha: -1.0
+    l1_loss_alpha: -1.0
+    confidence_loss_alpha: -1.0
+    loss_decay_gamma: 0.0
+    share_policy_embed_and_head: false
+""")
+
+    config = AtomRLConfig.from_yaml(path)
+
+    assert config.policy.draft.enabled is False
+    assert config.policy.draft.speculator_type == "eagle3"
+    assert config.policy.draft.share_policy_embed_and_head is False
+
+
+def test_existing_config_loads_with_policy_draft_disabled() -> None:
+    config = AtomRLConfig.from_yaml(GRPO_YAML)
+
+    assert config.policy.draft.enabled is False
+    assert config.policy.draft.model_name is None
 
 
 @pytest.mark.parametrize("config_type", [CoreTeacherConfig, TrainingTeacherConfig])

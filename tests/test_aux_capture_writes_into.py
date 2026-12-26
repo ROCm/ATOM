@@ -154,6 +154,41 @@ class _Target(nn.Module):
         self.layers = nn.ModuleList([nn.Identity()])
 
 
+class _NativeTarget(_Target):
+    def bind_dspark_aux_buffers(self, layer_ids, buffers):
+        self.bound_aux = (layer_ids, buffers)
+
+
+def test_native_target_receives_full_capture_buffers(monkeypatch):
+    spec = drafter_module.AuxCaptureSpec(
+        layer_ids=(0,),
+        hidden_size=4,
+        extract=lambda output, _module: output,
+    )
+    drafter = SimpleNamespace(
+        _aux_capture_spec=lambda: spec,
+        max_num_tokens=8,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        config=SimpleNamespace(
+            tensor_parallel_size=1,
+            enable_tbo=False,
+            enable_tbo_decode=False,
+        ),
+    )
+    monkeypatch.setattr(
+        drafter_module, "get_pp_group", lambda: SimpleNamespace(world_size=1)
+    )
+    target = _NativeTarget()
+
+    drafter_module.Drafter.arm_aux_capture(drafter, target)
+
+    layer_ids, buffers = target.bound_aux
+    assert layer_ids == (0,)
+    assert buffers == tuple(drafter._aux_buffers)
+    assert not target.layers[0]._forward_hooks
+
+
 def test_the_embedding_tap_of_a_writes_into_spec_is_copied(monkeypatch):
     """A `writes_into` spec with taps (-1, 0): the embedding tap takes its
     tensor verbatim (`_identity_extract` is not offered rows) and is copied;

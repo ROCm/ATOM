@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 
 # ATOM name -> DSparkModel name. Everything else (layers.*, markov_head.*,
 # confidence_head.*) is already identical on both sides.
-_RENAMES = {
+_KIMI_RENAMES = {
     "context_proj.weight": "fc.weight",
     "context_norm.weight": "hidden_norm.weight",
     "final_norm.weight": "norm.weight",
@@ -42,6 +42,15 @@ _RENAMES = {
 # target's. The export writes the embedding to match the reference draft's
 # layout, and no LM head.
 _DROP = {"embed_tokens.weight", "lm_head.weight"}
+
+
+def _renames_for_model(model: torch.nn.Module) -> dict[str, str]:
+    """Select the checkpoint contract by architecture, before strict coverage."""
+    from atomrl.models.qwen3_dspark import Qwen3DSparkModel
+
+    if isinstance(model, Qwen3DSparkModel):
+        return {}
+    return _KIMI_RENAMES
 
 
 def load_dspark_from_hf(model: torch.nn.Module, path: str) -> int:
@@ -62,12 +71,13 @@ def load_dspark_from_hf(model: torch.nn.Module, path: str) -> int:
 
     known = {name for name, _ in model.named_parameters()}
     known.update(name for name, _ in model.named_buffers())
+    renames = _renames_for_model(model)
     mapped: dict[str, torch.Tensor] = {}
     unknown: list[str] = []
     for key, tensor in raw.items():
         if key in _DROP:
             continue
-        target = _RENAMES.get(key, key)
+        target = renames.get(key, key)
         if target not in known:
             unknown.append(key)
             continue

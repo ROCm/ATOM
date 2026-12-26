@@ -13,6 +13,7 @@ import numpy as np
 
 from atom.model_engine.capabilities import (
     CHECKPOINT_FORMAT_WEIGHT_UPDATE_FEATURE,
+    DRAFT_WEIGHT_RELOAD_FEATURE,
     KV_RELEASE_FEATURE,
     RDMA_WEIGHT_RECEIVE_FEATURE,
     WEIGHT_RELEASE_FEATURE,
@@ -34,6 +35,11 @@ from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
+_WEIGHT_SCOPES = frozenset({"policy", "draft"})
+# Held in the engine's inconsistent-scope set between the policy and draft
+# commits of one joint version. Not a scope a caller can name.
+_JOINT_DRAFT_PENDING = "joint_draft_pending"
+
 
 # Commands whose senders never wait, so their handlers answer nothing and a
 # synchronous caller could only wait out its timeout on them.
@@ -43,8 +49,11 @@ FIRE_AND_FORGET_UTILITY_CMDS = frozenset(
 WEIGHT_UPDATE_UTILITY_CMDS = frozenset(
     {
         "update_weights",
+        "update_draft_weights",
         "update_weights_shm",
+        "update_draft_weights_shm",
         "update_weights_ipc",
+        "update_draft_weights_ipc",
         RECEIVE_WEIGHTS_RDMA_CMD,
     }
 )
@@ -243,8 +252,11 @@ class EngineUtilityHandler:
     # Utility command name  ->  handler method name
     _UTILITY_HANDLERS: ClassVar[dict[str, str]] = {
         "update_weights": "_handle_update_weights",
+        "update_draft_weights": "_handle_update_draft_weights",
         "update_weights_shm": "_handle_update_weights_shm",
+        "update_draft_weights_shm": "_handle_update_draft_weights_shm",
         "update_weights_ipc": "_handle_update_weights_ipc",
+        "update_draft_weights_ipc": "_handle_update_draft_weights_ipc",
         RECEIVE_WEIGHTS_RDMA_CMD: "_handle_receive_weights_rdma",
         DISCARD_WEIGHT_SYNC_CMD: "_handle_discard_failed_weight_sync",
         FINISH_WEIGHT_SYNC_CMD: "_handle_finish_weight_sync",
@@ -291,6 +303,7 @@ class EngineUtilityHandler:
         self._weight_sync_failure: str | None = None
         # The sync the last weight update belonged to; a new id starts a new one.
         self._sync_id: str | None = None
+        self._sync_scope: str | None = None
         # Request id of the complete update this engine applied, the only one
         # a FINISH may commit.
         self._awaiting_finish: str | None = None
@@ -300,11 +313,61 @@ class EngineUtilityHandler:
         # written nothing leaves the fence as it was.
         self._fenced_before_sync = False
         self._sync_wrote = False
+        # Whether the policy sync in progress is the first half of a joint
+        # target+draft version: its commit must leave the engine fenced until
+        # the draft half commits, or a refused draft sync would serve the new
+        # target with the old draft.
+        self._sync_joint_draft_pending = False
         # The (group, version) of the weight stream awaiting FINISH, and the
         # last version of each group FINISH committed, which the runners count
         # as used up; see RDMAWeightReceiverMixin.receive_weights_rdma.
         self._awaiting_finish_stream: tuple[str, int] | None = None
         self._committed_stream_versions: dict[str, int] = {}
+
+    @staticmethod
+    def _inconsistent_scopes(engine) -> set[str]:
+        """Return the authoritative set, importing the legacy bool once."""
+        scopes = getattr(engine, "_rl_inconsistent_weight_scopes", None)
+        if scopes is None:
+            scopes = {"policy"} if engine._rl_weights_inconsistent else set()
+            engine._rl_inconsistent_weight_scopes = scopes
+        elif engine._rl_weights_inconsistent and not scopes:
+            # Backward compatibility for callers/tests that still set only the
+            # historical boolean.
+            scopes.add("policy")
+        engine._rl_weights_inconsistent = bool(scopes)
+        return scopes
+
+    @classmethod
+    def _add_inconsistent_scope(cls, engine, scope: str | None) -> None:
+        if scope is None:
+            return
+        held = cls._inconsistent_scopes(engine)
+        held.add(scope)
+        engine._rl_weights_inconsistent = True
+
+    @classmethod
+    def _remove_inconsistent_scope(cls, engine, scope: str | None) -> set[str]:
+        held = cls._inconsistent_scopes(engine)
+        if scope is not None:
+            held.discard(scope)
+        engine._rl_weights_inconsistent = bool(held)
+        return held
+
+    @staticmethod
+    def _weight_scope(cmd: str, args: dict) -> str:
+        explicit = args.get("scope") if isinstance(args, dict) else None
+        if explicit is not None and explicit not in _WEIGHT_SCOPES:
+            raise ValueError(
+                f"invalid weight scope {explicit!r}; expected one of "
+                f"{sorted(_WEIGHT_SCOPES)}"
+            )
+        implied = "draft" if cmd.startswith("update_draft_") else "policy"
+        if implied == "draft" and explicit not in (None, "draft"):
+            raise ValueError(f"{cmd} has draft scope and cannot use scope={explicit!r}")
+        if cmd == RECEIVE_WEIGHTS_RDMA_CMD and explicit == "draft":
+            raise ValueError("draft-scoped RDMA weight receive is not supported")
+        return explicit or implied
 
     def runner_refusals(self) -> dict[str, str]:
         """Only refusals go into READY. An offer must never mask a peer's veto."""
@@ -365,6 +428,10 @@ class EngineUtilityHandler:
             return
         if cmd in WEIGHT_UPDATE_UTILITY_CMDS:
             starts_sync = not self._continues_weight_sync(cmd, args)
+            # A continuing bucket keeps its sync's scope. Its own `scope` field
+            # may be malformed (the refusal above is bypassed for it), and
+            # parsing it here would raise out of the engine core's busy loop.
+            scope = self._weight_scope(cmd, args) if starts_sync else self._sync_scope
             fenced = engine._weight_sync_fenced
             # Local success is not global success: another DP engine
             # can still fail this bucket. Stay fenced until CoreManager
@@ -372,11 +439,16 @@ class EngineUtilityHandler:
             self._awaiting_finish = None
             self._awaiting_finish_stream = None
             engine._weight_sync_fenced = True
-            if args.get("sync_id") != self._sync_id:
-                self._begin_weight_sync(args.get("sync_id"))
+            if starts_sync and (
+                args.get("sync_id") != self._sync_id or self._sync_scope is None
+            ):
+                self._begin_weight_sync(args.get("sync_id"), scope)
             if starts_sync:
                 self._fenced_before_sync = fenced
                 self._sync_wrote = False
+                self._sync_joint_draft_pending = scope == "policy" and bool(
+                    args.get("joint_draft_pending")
+                )
             self._weight_sync_in_progress = True
         if refusal is None:
             reply = self._execute_utility_command(cmd, args)
@@ -399,6 +471,8 @@ class EngineUtilityHandler:
                     # Resumed, they are allocated, not written: only a
                     # sync that rewrites every parameter makes them
                     # whole, and nothing serves before it.
+                    held = self._inconsistent_scopes(engine)
+                    held.add("policy")
                     engine._rl_weights_inconsistent = True
                     engine._weight_sync_fenced = True
                 if isinstance(reply, dict) and reply.get("error"):
@@ -433,7 +507,7 @@ class EngineUtilityHandler:
                     f"{reply['error']}"
                 )
             elif failed:
-                engine._rl_weights_inconsistent = True
+                self._add_inconsistent_scope(engine, self._sync_scope)
                 logger.error(
                     f"{self.label}: weight update failed; serving stays "
                     f"fenced until a complete sync succeeds: {reply['error']}"
@@ -459,7 +533,7 @@ class EngineUtilityHandler:
             self._weight_sync_failure = self._weight_sync_failure or str(
                 args.get("error") or args.get("failed_cmd") or "aborted"
             )
-            engine._rl_weights_inconsistent = True
+            self._add_inconsistent_scope(engine, self._sync_scope)
             engine._weight_sync_fenced = True
             logger.error(
                 f"{self.label}: global weight sync aborted; serving stays "
@@ -479,11 +553,38 @@ class EngineUtilityHandler:
                     group, version = self._awaiting_finish_stream
                     self._committed_stream_versions[group] = version
                     self._awaiting_finish_stream = None
-                engine._rl_weights_inconsistent = False
+                remaining = self._remove_inconsistent_scope(engine, self._sync_scope)
+                if self._sync_scope == "draft":
+                    remaining = self._remove_inconsistent_scope(
+                        engine, _JOINT_DRAFT_PENDING
+                    )
+                elif self._sync_joint_draft_pending:
+                    self._add_inconsistent_scope(engine, _JOINT_DRAFT_PENDING)
+                    remaining = self._inconsistent_scopes(engine)
+                else:
+                    # A plain policy sync abandons a joint publication whose
+                    # draft half never came; it must not stay fenced forever.
+                    # The engine carries no version: any draft-scope FINISH
+                    # also clears the marker, and the server's `proposed`
+                    # version check (ATOMRayServer) is what keeps a stale draft
+                    # from standing in for the awaited one.
+                    remaining = self._remove_inconsistent_scope(
+                        engine, _JOINT_DRAFT_PENDING
+                    )
+                self._sync_joint_draft_pending = False
                 # A sync confirms the writes. Only wake confirms that module
                 # hooks have rebound their storage and clears the sleep hold.
-                engine._weight_sync_fenced = False
-                logger.info(f"{self.label}: globally complete weight sync committed")
+                engine._weight_sync_fenced = bool(remaining)
+                self._sync_scope = None
+                if remaining:
+                    logger.warning(
+                        f"{self.label}: weight sync committed for one scope, "
+                        f"but serving stays fenced for {sorted(remaining)}"
+                    )
+                else:
+                    logger.info(
+                        f"{self.label}: globally complete weight sync committed"
+                    )
 
     def _continues_weight_sync(self, cmd: str, args) -> bool:
         """Whether *cmd* is a later bucket of the sync in progress."""
@@ -518,10 +619,30 @@ class EngineUtilityHandler:
         Decided before its first update, so a refusal writes nothing and
         fences nothing.
         """
-        if cmd not in WEIGHT_UPDATE_UTILITY_CMDS or self._continues_weight_sync(
-            cmd, args
-        ):
+        if cmd not in WEIGHT_UPDATE_UTILITY_CMDS:
             return None
+        try:
+            scope = self._weight_scope(cmd, args)
+        except ValueError as exc:
+            return str(exc)
+        if self._continues_weight_sync(cmd, args):
+            if scope != self._sync_scope:
+                return (
+                    f"weight sync {self._sync_id!r} began with "
+                    f"{self._sync_scope!r} scope and cannot continue with "
+                    f"{scope!r} scope"
+                )
+            return None
+        if (
+            scope == "policy"
+            and isinstance(args, dict)
+            and args.get("joint_draft_pending")
+        ):
+            draft_refusal = self._runner_capabilities.get(DRAFT_WEIGHT_RELOAD_FEATURE)
+            if draft_refusal is not None:
+                # The policy half would arm the joint fence, and only a draft
+                # sync that cannot happen here would lift it.
+                return f"cannot start a joint publication: {draft_refusal}"
         return self._runner_capabilities.get(weight_sync_feature(cmd, args))
 
     def _prepare_engine(self, engine, cmd: str, change: str | None, args) -> str | None:
@@ -775,14 +896,16 @@ class EngineUtilityHandler:
             )
         )
 
-    def _begin_weight_sync(self, sync_id: str | None) -> None:
+    def _begin_weight_sync(self, sync_id: str | None, scope: str) -> None:
         """Start *sync_id* from a clean slate.
 
         Its id is all that marks a sync's first update. Without one, the rest
         of a failed sync's buckets passed for a new sync and committed.
         """
         abandoned = self._weight_sync_in_progress
+        abandoned_scope = self._sync_scope
         self._sync_id = sync_id
+        self._sync_scope = scope
         self._weight_sync_failure = None
         if abandoned:
             # The previous sync stopped between buckets and was never aborted:
@@ -790,7 +913,7 @@ class EngineUtilityHandler:
             # and, if it wrote, the weights hold some of its writes and not
             # others. (A sync that failed is no longer in progress.)
             if self._sync_wrote:
-                self.engine._rl_weights_inconsistent = True
+                self._add_inconsistent_scope(self.engine, abandoned_scope)
             reply = self._discard_failed_update_on_every_rank(
                 "abandoned weight sync", _FAILED_SYNC_CLEANUP_TIMEOUT_S
             )
@@ -840,7 +963,8 @@ class EngineUtilityHandler:
             # The runners refuse to complete a partial sync where the weights
             # are not whole; see process_queue.
             kwargs={
-                "require_full": self.engine._rl_weights_inconsistent,
+                "require_full": self._sync_scope
+                in self._inconsistent_scopes(self.engine),
                 **(call_kwargs or {}),
             },
             barrier=barrier,
@@ -933,13 +1057,15 @@ class EngineUtilityHandler:
 
     def _handle_get_weight_sync_status(self, args: dict) -> dict:
         """Expose a stuck fence instead of making generation merely hang."""
+        inconsistent = sorted(self._inconsistent_scopes(self.engine))
         reply = {
             "cmd": "get_weight_sync_status",
             "result": {
                 "fenced": self.engine._weight_sync_fenced,
                 "in_progress": self._weight_sync_in_progress,
                 "failure": self._weight_sync_failure,
-                "whole": not self.engine._rl_weights_inconsistent,
+                "whole": not inconsistent,
+                "inconsistent_scopes": inconsistent,
             },
         }
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
@@ -947,9 +1073,26 @@ class EngineUtilityHandler:
 
     def _handle_update_weights(self, args: dict) -> dict:
         """Handle direct weight update command."""
+        method = (
+            "update_draft_weights"
+            if self._weight_scope("update_weights", args) == "draft"
+            else "update_weights"
+        )
         reply = self._update_on_every_rank(
             "update_weights",
-            "update_weights",
+            method,
+            args,
+            args.get("named_tensors", []),
+            args.get("flush_cache", True),
+        )
+        self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+        return reply
+
+    def _handle_update_draft_weights(self, args: dict) -> dict:
+        """Handle a complete direct Qwen3 DSpark private-weight update."""
+        reply = self._update_on_every_rank(
+            "update_draft_weights",
+            "update_draft_weights",
             args,
             args.get("named_tensors", []),
             args.get("flush_cache", True),
@@ -970,14 +1113,35 @@ class EngineUtilityHandler:
         After completion, a ``UTILITY_RESPONSE`` is pushed so the caller
         (LLMEngine) can synchronise.
         """
+        draft = self._weight_scope("update_weights_shm", args) == "draft"
+        expected = args.get("expected_names")
         reply = self._update_on_every_rank(
             "update_weights_shm",
-            "update_weights_from_shm",
+            "update_draft_weights_from_shm" if draft else "update_weights_from_shm",
             args,
             args.get("shm_name", ""),
             args.get("bucket_meta", {}),
             args.get("is_last", True),
             barrier=True,
+            call_kwargs=(
+                {"expected_names": expected} if draft and expected is not None else None
+            ),
+        )
+        self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+        return reply
+
+    def _handle_update_draft_weights_shm(self, args: dict) -> dict:
+        """Handle one shared-memory draft-weight bucket."""
+        expected = args.get("expected_names")
+        reply = self._update_on_every_rank(
+            "update_draft_weights_shm",
+            "update_draft_weights_from_shm",
+            args,
+            args.get("shm_name", ""),
+            args.get("bucket_meta", {}),
+            args.get("is_last", True),
+            barrier=True,
+            call_kwargs={"expected_names": expected} if expected is not None else None,
         )
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
         return reply
@@ -996,9 +1160,11 @@ class EngineUtilityHandler:
         ``is_checkpoint_format`` marks buckets that carry the checkpoint's own
         tensors (`atom.rollout.checkpoint_sync`).
         """
+        draft = self._weight_scope("update_weights_ipc", args) == "draft"
+        expected = args.get("expected_names")
         reply = self._update_on_every_rank(
             "update_weights_ipc",
-            "update_weights_from_ipc",
+            "update_draft_weights_from_ipc" if draft else "update_weights_from_ipc",
             args,
             args.get("ipc_handle"),
             args.get("bucket_meta", {}),
@@ -1010,8 +1176,29 @@ class EngineUtilityHandler:
             call_kwargs=(
                 {"is_checkpoint_format": True}
                 if is_checkpoint_format_update("update_weights_ipc", args)
-                else None
+                else (
+                    {"expected_names": expected}
+                    if draft and expected is not None
+                    else None
+                )
             ),
+        )
+        self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+        return reply
+
+    def _handle_update_draft_weights_ipc(self, args: dict) -> dict:
+        """Handle one CUDA-IPC draft-weight bucket."""
+        expected = args.get("expected_names")
+        reply = self._update_on_every_rank(
+            "update_draft_weights_ipc",
+            "update_draft_weights_from_ipc",
+            args,
+            args.get("ipc_handle"),
+            args.get("bucket_meta", {}),
+            args.get("is_last", True),
+            args.get("ipc_handles"),
+            barrier=True,
+            call_kwargs={"expected_names": expected} if expected is not None else None,
         )
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
         return reply

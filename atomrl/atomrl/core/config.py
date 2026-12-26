@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -457,6 +458,9 @@ class VLLMConfig:
 class TrainingConfig:
     megatron_cfg: MegatronConfig = field(default_factory=MegatronConfig)
     fsdp_cfg: dict | None = None
+    # Real tokenizer vocabulary used to normalize sampled-token log-probabilities.
+    # 0 means derive it from the policy tokenizer before workers are launched.
+    sampled_logprob_vocab_size: int = 0
     # Compute (forward/backward) dtype used by FSDP2 MixedPrecisionPolicy
     # param_dtype. The optimizer ALWAYS keeps FP32 master weights + Adam
     # moments regardless of this value, so small updates (lr ~1e-6) are not
@@ -469,6 +473,16 @@ class TrainingConfig:
     max_memory_fraction: float | None = None
 
     def __post_init__(self) -> None:
+        vocab_size = self.sampled_logprob_vocab_size
+        if (
+            isinstance(vocab_size, bool)
+            or not isinstance(vocab_size, int)
+            or vocab_size < 0
+        ):
+            raise ValueError(
+                "policy.training.sampled_logprob_vocab_size must be a "
+                "non-negative integer"
+            )
         frac = self.max_memory_fraction
         if frac is not None and not 0.0 < float(frac) <= 1.0:
             raise ValueError(
@@ -483,12 +497,85 @@ class GenerationConfig:
 
 
 @dataclass
+class PolicyDraftConfig:
+    """Online draft co-training configuration owned by the RL policy."""
+
+    enabled: bool = False
+    model_name: str | None = None
+    speculator_type: str = "dspark"
+    target_layer_ids: list[int] = field(default_factory=lambda: [1, 9, 17, 25, 33])
+    loss_weight: float = 1.0
+    learning_rate: float = 1e-4
+    weight_decay: float = 0.01
+    num_anchors: int = 32
+    ce_loss_alpha: float = 0.1
+    l1_loss_alpha: float = 0.9
+    confidence_loss_alpha: float = 1.0
+    loss_decay_gamma: float = 4.0
+    share_policy_embed_and_head: bool = True
+    # Refuse to train unless flex attention is compiled (otherwise the draft
+    # attention falls back to an eager path that is much slower).
+    require_compiled_flex: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.enabled:
+            return
+        if not self.model_name:
+            raise ValueError(
+                "policy.draft.model_name is required when policy.draft.enabled=true"
+            )
+        if self.speculator_type != "dspark":
+            raise ValueError(
+                "policy.draft.speculator_type must be 'dspark' in the first version"
+            )
+        if (
+            not self.target_layer_ids
+            or any(
+                type(value) is not int or value < 0 for value in self.target_layer_ids
+            )
+            or len(set(self.target_layer_ids)) != len(self.target_layer_ids)
+        ):
+            raise ValueError(
+                "policy.draft.target_layer_ids must be distinct non-negative integers"
+            )
+        for field_name in ("loss_weight", "learning_rate", "loss_decay_gamma"):
+            value = getattr(self, field_name)
+            if isinstance(value, bool) or not math.isfinite(value) or value <= 0:
+                raise ValueError(f"policy.draft.{field_name} must be positive")
+        if (
+            isinstance(self.weight_decay, bool)
+            or not math.isfinite(self.weight_decay)
+            or self.weight_decay < 0
+        ):
+            raise ValueError("policy.draft.weight_decay cannot be negative")
+        if (
+            isinstance(self.num_anchors, bool)
+            or not isinstance(self.num_anchors, int)
+            or self.num_anchors <= 0
+        ):
+            raise ValueError("policy.draft.num_anchors must be a positive integer")
+        for field_name in (
+            "ce_loss_alpha",
+            "l1_loss_alpha",
+            "confidence_loss_alpha",
+        ):
+            value = getattr(self, field_name)
+            if isinstance(value, bool) or not math.isfinite(value) or value < 0:
+                raise ValueError(f"policy.draft.{field_name} cannot be negative")
+        if not self.share_policy_embed_and_head:
+            raise ValueError(
+                "policy.draft.share_policy_embed_and_head=false is not supported"
+            )
+
+
+@dataclass
 class PolicyConfig:
     model_name: str = ""
     training_backend: str = TrainingBackend.FSDP2.value
     generation_backend: str = GenerationBackend.ATOM.value
     training: TrainingConfig = field(default_factory=TrainingConfig)
     generation: GenerationConfig = field(default_factory=GenerationConfig)
+    draft: PolicyDraftConfig = field(default_factory=PolicyDraftConfig)
     max_total_sequence_length: int = 4096
     max_response_length: int = 20480
     # Prompt tokens the rollout keeps; longer prompts are truncated. 0 keeps the
@@ -940,6 +1027,9 @@ class RolloutCorrectionConfig:
     enabled: bool = False
     method: str = "tis"
     clip: float = 1.5
+    # Abort after metric reduction when train/rollout mean absolute log-prob
+    # disagreement exceeds this value. 0 disables the guard.
+    mismatch_abs_diff_abort: float = 0.0
     # IS weights (verl rollout_corr_helper.py)
     rollout_is: str | None = ""  # "token" | "sequence" | "" | None
     # Thresholds are strings so that a single field can carry either a number
@@ -962,6 +1052,14 @@ class RolloutCorrectionConfig:
     loss_type: str = "ppo_clip"  # "ppo_clip" | "reinforce" (bypass mode only)
 
     def __post_init__(self) -> None:
+        if (
+            not math.isfinite(self.mismatch_abs_diff_abort)
+            or self.mismatch_abs_diff_abort < 0
+        ):
+            raise ValueError(
+                "rollout_correction.mismatch_abs_diff_abort must be finite "
+                "and non-negative"
+            )
         # Numbers from YAML reach the parsers as strings, which is what the
         # "lower_upper" and comma-separated forms need them to be.
         if not isinstance(self.rollout_is_threshold, str):
@@ -1205,6 +1303,25 @@ class WeightSyncConfig:
                 "policy.generation.vllm_cfg.quantization='fp8_per_block'"
             )
 
+    def validate_online_draft_transport(
+        self,
+        enabled: bool,
+        *,
+        separated_one_step: bool = False,
+    ) -> None:
+        """Allow shared-folder draft sync only for the separated one-step layout."""
+        if not enabled:
+            return
+        if self.backend == "shared_folder" and separated_one_step:
+            return
+        if self.backend != "auto":
+            raise ValueError(
+                "online draft co-training requires weight_sync.backend='auto' "
+                "for colocated CUDA IPC/SHM, or backend='shared_folder' for a "
+                "one-step separated rollout; "
+                f"got backend={self.backend!r}, separated_one_step={separated_one_step}"
+            )
+
 
 @dataclass
 class AsyncTrainingConfig:
@@ -1403,6 +1520,90 @@ class AtomRLConfig:
     val_batch_size: int = 16
 
     def __post_init__(self) -> None:
+        self.weight_sync.validate_online_draft_transport(
+            self.policy.draft.enabled,
+            separated_one_step=bool(
+                self.controller.ray.one_step_off_policy
+                and self.controller.ray.rollout.num_workers > 0
+            ),
+        )
+        if self.policy.draft.enabled and not self.weight_sync.enabled:
+            raise ValueError(
+                "policy.draft.enabled=true requires weight_sync.enabled=true"
+            )
+        if (
+            self.policy.draft.enabled
+            and self.policy.generation_backend.lower() != GenerationBackend.ATOM.value
+        ):
+            raise ValueError(
+                "policy.draft.enabled=true requires policy.generation_backend='atom'"
+            )
+        if self.policy.draft.enabled and not self.controller.ray.enabled:
+            raise ValueError(
+                "policy.draft.enabled=true requires controller.ray.enabled=true"
+            )
+        if self.policy.draft.enabled and self.policy.training_backend.lower() not in (
+            "fsdp",
+            "fsdp2",
+        ):
+            raise ValueError(
+                "policy.draft.enabled=true requires policy.training_backend='fsdp2'"
+            )
+        if self.policy.draft.enabled:
+            ray = self.controller.ray
+            if int(self.cluster.num_nodes) != 1:
+                raise ValueError(
+                    "online draft co-training supports one node only; "
+                    f"got cluster.num_nodes={self.cluster.num_nodes}"
+                )
+            if ray.fully_async.enabled:
+                raise ValueError(
+                    "online draft co-training does not support fully_async"
+                )
+            vllm_cfg = self.policy.generation.vllm_cfg
+            atom_cfg = self.policy.generation.atom_cfg
+            actor_workers = int(ray.actor.num_workers)
+            topology = (
+                actor_workers,
+                int(ray.rollout.num_workers),
+                int(atom_cfg.tensor_parallel_size),
+                int(atom_cfg.data_parallel_size),
+            )
+            if ray.one_step_off_policy:
+                if (
+                    topology != (4, 4, 1, 1)
+                    or self.weight_sync.backend != "shared_folder"
+                ):
+                    raise ValueError(
+                        "one-step online draft co-training currently requires "
+                        "4 trainer workers + 4 rollout workers, ATOM TP=1/DP=1, "
+                        "and weight_sync.backend='shared_folder'; "
+                        f"got topology={topology}, backend={self.weight_sync.backend!r}"
+                    )
+                if vllm_cfg.enable_sleep_mode:
+                    raise ValueError(
+                        "one-step online draft co-training requires "
+                        "enable_sleep_mode=false"
+                    )
+                if self.checkpointing.resume or bool(self.checkpointing.checkpoint_dir):
+                    raise ValueError(
+                        "one-step 4+4 online draft checkpoint/resume is not "
+                        "implemented yet; set checkpointing.resume=false and "
+                        "checkpointing.checkpoint_dir=''"
+                    )
+            else:
+                if actor_workers < 1 or topology[1:] != (0, 1, 1):
+                    raise ValueError(
+                        "synchronous online draft co-training requires one or more "
+                        "colocated actor/replicas with actor.num_workers>=1, "
+                        "rollout.num_workers=0, TP=1, "
+                        f"and DP=1; got {topology}"
+                    )
+                if not vllm_cfg.enable_sleep_mode or int(vllm_cfg.sleep_level) != 2:
+                    raise ValueError(
+                        "synchronous online draft co-training requires "
+                        "enable_sleep_mode=true and sleep_level=2"
+                    )
         # Fail-close unsupported R3 combinations at construction. Reuses the
         # single source of truth in ``r3_scope`` (imported directly, not via
         # ``atomrl.moe``, to avoid cycling through ``R3Manager``). Runs on

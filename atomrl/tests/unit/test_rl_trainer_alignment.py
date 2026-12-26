@@ -4,12 +4,10 @@
 
 from __future__ import annotations
 
-import ast
 import inspect
 import logging
 import math
 import sys
-import textwrap
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -26,6 +24,42 @@ except ModuleNotFoundError:
 from atomrl.trainer import rl_trainer
 from atomrl.trainer.option_paths import check_setup, refuse_unhonoured
 from atomrl.trainer.rl_trainer import RLTrainer
+
+
+@pytest.mark.parametrize(
+    ("backend", "expected_mask"), [("atom", 248077), ("vllm", 0), ("hf", 0)]
+)
+def test_configure_tokenizer_propagates_sampled_logprob_vocab(
+    monkeypatch: pytest.MonkeyPatch, backend: str, expected_mask: int
+) -> None:
+    from atomrl.engine.training import packing
+
+    class Tokenizer:
+        pad_token = None
+        pad_token_id = None
+        eos_token = "<eos>"
+        eos_token_id = 1
+        padding_side = "right"
+
+        def __len__(self):
+            return 248077
+
+    trainer = object.__new__(RLTrainer)
+    trainer._gen_backend = backend
+    trainer.config = SimpleNamespace(
+        policy=SimpleNamespace(training=SimpleNamespace(sampled_logprob_vocab_size=0))
+    )
+    monkeypatch.delenv("ATOMRL_TRAIN_VOCAB_MASK", raising=False)
+    packing.reset_env_cache()
+    try:
+        trainer._configure_tokenizer(Tokenizer())
+
+        assert trainer._tokenizer.pad_token == "<eos>"
+        assert trainer._tokenizer.padding_side == "left"
+        assert trainer.config.policy.training.sampled_logprob_vocab_size == 248077
+        assert packing._consistency_env() == (False, expected_mask)
+    finally:
+        packing.reset_env_cache()
 
 
 def _cleanup_trainer(**overrides) -> RLTrainer:
@@ -590,7 +624,10 @@ def test_ipc_sync_frees_the_export_before_waking_the_kv_cache(
     from atomrl.core.config import WeightSyncConfig
 
     fake_ray = ModuleType("ray")
-    fake_ray.wait = lambda pending, num_returns=1: ([pending[0]], pending[1:])
+    fake_ray.wait = lambda pending, num_returns=1, timeout=None: (
+        [pending[0]],
+        pending[1:],
+    )
     fake_ray.get = lambda ref: ref.value
     monkeypatch.setitem(sys.modules, "ray", fake_ray)
     calls: list = []
@@ -606,7 +643,12 @@ def test_ipc_sync_frees_the_export_before_waking_the_kv_cache(
         return [_Ref({"gather_s": 0.0})]
 
     server = SimpleNamespace(update_weights_from_ipc=SimpleNamespace(remote=recv))
-    stub = SimpleNamespace(
+
+    class _Trainer(RLTrainer):
+        _releases_memory_for_rollout = False
+
+    stub = object.__new__(_Trainer)
+    stub.__dict__.update(
         _ray_rollout_mgr=SimpleNamespace(
             num_replicas=1, servers=[server], tensor_parallel_size=2
         ),
@@ -614,6 +656,9 @@ def test_ipc_sync_frees_the_export_before_waking_the_kv_cache(
         _rollout_wg=None,
         _ray_use_atom=atom,
         _ray_use_vllm=not atom,
+        _rollout_weight_version=0,
+        _pending_rollout_weight_version=None,
+        _joint_weight_sync_fail_stop=False,
         _ray_vllm_engine=SimpleNamespace(
             enable_sleep=True,
             wake=lambda tags=None: calls.append(("wake", tuple(tags or ()))),
@@ -622,21 +667,21 @@ def test_ipc_sync_frees_the_export_before_waking_the_kv_cache(
         _release_actor_cached_memory=lambda before=None, release_runtime_caches=False: (
             calls.append(f"free:{before}")
         ),
-        _releases_memory_for_rollout=False,
         global_step=0,
         config=SimpleNamespace(
             weight_sync=WeightSyncConfig(),
             policy=SimpleNamespace(
+                draft=SimpleNamespace(enabled=False),
                 generation=SimpleNamespace(
                     vllm_cfg=SimpleNamespace(
                         update_weights_bucket_megabytes=512, use_shm=False
                     )
-                )
+                ),
             ),
         ),
     )
 
-    RLTrainer._sync_weights_ipc(stub)
+    stub._sync_weights_ipc()
 
     assert calls == [
         "free:weights",
@@ -679,7 +724,11 @@ def test_ipc_sync_refuses_fp8_quantize_on_the_safetensors_fallback() -> None:
         _actor_wg=SimpleNamespace(num_workers=8),
         _ray_use_atom=False,
         _rollout_wg=SimpleNamespace(),  # separated -> fallback
-        config=SimpleNamespace(weight_sync=WeightSyncConfig(fp8_quantize=True)),
+        _ray_vllm_engine=SimpleNamespace(enable_sleep=False),
+        config=SimpleNamespace(
+            weight_sync=WeightSyncConfig(fp8_quantize=True),
+            policy=SimpleNamespace(draft=SimpleNamespace(enabled=False)),
+        ),
     )
 
     with pytest.raises(RuntimeError, match="safetensors weight-sync fallback"):
@@ -790,6 +839,46 @@ def test_in_loss_rollout_is_is_refused_for_a_loss_that_ignores_it() -> None:
     )
     with pytest.raises(ValueError, match="GRPO or DAPO"):
         trainer.setup()
+
+
+def _sync_tis_trainer(*, calculate_log_probs: bool = True) -> RLTrainer:
+    from atomrl.core.config import AtomRLConfig
+
+    cfg = AtomRLConfig()
+    cfg.controller.ray.enabled = True
+    cfg.policy.training_backend = "fsdp2"
+    cfg.policy.generation_backend = "atom"
+    cfg.policy.generation.atom_cfg.transport = "ray_http"
+    cfg.policy.generation.vllm_cfg.calculate_log_probs = calculate_log_probs
+    cfg.quantization.rollout_correction.rollout_is = "token"
+    trainer = object.__new__(RLTrainer)
+    trainer.config = cfg
+    trainer._use_ray_controller = True
+    return trainer
+
+
+def test_sync_tis_accepts_ray_rollout_log_probs() -> None:
+    trainer = _sync_tis_trainer()
+    refuse_unhonoured(trainer.config, trainer._trainer_path)
+
+
+def test_sync_tis_refuses_missing_rollout_log_probs() -> None:
+    trainer = _sync_tis_trainer(calculate_log_probs=False)
+    with pytest.raises(ValueError, match="calculate_log_probs"):
+        refuse_unhonoured(trainer.config, trainer._trainer_path)
+
+
+def test_mismatch_guard_allows_missing_metric_and_boundary() -> None:
+    config = SimpleNamespace(mismatch_abs_diff_abort=0.02)
+    RLTrainer._enforce_mismatch_guard({}, config)
+    RLTrainer._enforce_mismatch_guard({"mismatch/abs_diff": 0.02}, config)
+
+
+@pytest.mark.parametrize("value", [0.020001, float("nan"), float("inf")])
+def test_mismatch_guard_rejects_threshold_and_nonfinite(value) -> None:
+    config = SimpleNamespace(mismatch_abs_diff_abort=0.02)
+    with pytest.raises(RuntimeError, match="mismatch/abs_diff"):
+        RLTrainer._enforce_mismatch_guard({"mismatch/abs_diff": value}, config)
 
 
 def test_force_on_policy_ratio_is_refused_off_the_ray_path() -> None:
@@ -1573,6 +1662,24 @@ def test_explicit_rdma_reaches_worker_launch(monkeypatch, role):
     monkeypatch.setattr(rl_trainer, "RayWorkerGroup", launch)
     monkeypatch.setattr(rl_trainer, "create_fused_worker_cls", lambda *a, **kw: object)
     monkeypatch.setattr(atom_ray_server, "ATOMReplicaManager", launch)
+
+    class _Tokenizer:
+        pad_token = "<pad>"
+        eos_token = "<eos>"
+        padding_side = "left"
+
+        def __len__(self):
+            return 8
+
+    # The controller reads the tokenizer's vocabulary before it launches the
+    # workers (they inherit the scoring mask through the environment).
+    import transformers
+
+    monkeypatch.setattr(
+        transformers.AutoTokenizer,
+        "from_pretrained",
+        lambda *a, **kw: _Tokenizer(),
+    )
     with pytest.raises(ReachedWorker):
         if role == "atom":
             trainer._actor_wg = object()

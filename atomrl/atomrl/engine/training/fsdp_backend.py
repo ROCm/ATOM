@@ -73,9 +73,13 @@ def _install_packing_attention() -> None:
     so the Lumen kernel becomes the non-packed fallback.
     """
     try:
-        from atomrl.engine.training.packing import patch_attention_for_packing
+        from atomrl.engine.training.packing import (
+            patch_attention_for_packing,
+            patch_qwen35_gdn_for_packing,
+        )
 
         patch_attention_for_packing()
+        patch_qwen35_gdn_for_packing()
     except (AttributeError, RuntimeError) as exc:
         logger.warning("Packing attention patch failed: %s", exc)
 
@@ -159,12 +163,14 @@ def _unify_param_dtype(model: nn.Module, torch_dtype: torch.dtype, rank: int) ->
 def _hf_load_overrides(model_name: str) -> dict[str, Any]:
     """Per-architecture `from_pretrained` kwargs, derived from the checkpoint config.
 
-    Two cases so far, both DeepSeek-V4:
+    Architecture-specific cases:
       * eager-only architectures, which reject the default `sdpa`;
       * natively FP8 block-quantized checkpoints. transformers would otherwise
         load them as FP8 parameters, and `FineGrainedFP8HfQuantizer.is_trainable`
         is False -- the actor would come up untrainable. `dequantize=True` folds
         the per-block scales in at load time and yields ordinary dense weights.
+      * Qwen3.8 conditional-generation checkpoints, whose RL policy is the
+        text-only causal LM under ``text_config``.
     """
     from transformers import AutoConfig
 
@@ -178,6 +184,8 @@ def _hf_load_overrides(model_name: str) -> dict[str, Any]:
         return overrides
 
     model_type = getattr(cfg, "model_type", "")
+    if model_type == "qwen3_5" and getattr(cfg, "text_config", None) is not None:
+        overrides["config"] = cfg.text_config
     if model_type in _EAGER_ONLY_MODEL_TYPES:
         overrides["attn_implementation"] = "eager"
     if model_type == "deepseek_v4":

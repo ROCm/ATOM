@@ -270,6 +270,7 @@ support_draft_model_arch_dict = {
     "K3DSparkGQAModel": "atom.models.kimi_k3_dspark_gqa.KimiK3DSparkGQA",
     "DFlash2DraftModel": "atom.models.muse_spark_dflash2.MuseSparkDFlash2",
     "K3DSparkGQASWAModel": "atom.models.kimi_k3_dspark_gqa.KimiK3DSparkGQASWA",
+    "Qwen3DSparkModel": "atom.models.qwen3_dspark.Qwen3DSpark",
 }
 
 
@@ -666,12 +667,32 @@ class Drafter(abc.ABC):
             )
             for lid in spec.layer_ids
         ]
-        install_aux_taps(
-            target_model,
-            spec,
-            own,
-            lambda lid: self._aux_buffers[spec.layer_ids.index(lid)],
+        native_bind = _descend_wrappers(
+            target_model, lambda m: getattr(m, "bind_dspark_aux_buffers", None)
         )
+        native_capture = (
+            native_bind is not None
+            and get_pp_group().world_size == 1
+            and int(getattr(self.config, "tensor_parallel_size", 1) or 1) == 1
+            and not bool(getattr(self.config, "enable_tbo", False))
+            and not bool(getattr(self.config, "enable_tbo_decode", False))
+        )
+        if native_capture and any(
+            lid < 0 or lid >= len(layers) for lid in spec.layer_ids
+        ):
+            # The native path writes decoder-layer outputs only: an embedding
+            # (-1) tap or an out-of-range id would leave a zero buffer for the
+            # draft to read. The hook path validates the ids and handles -1.
+            native_capture = False
+        if native_capture:
+            native_bind(tuple(spec.layer_ids), tuple(self._aux_buffers))
+        else:
+            install_aux_taps(
+                target_model,
+                spec,
+                own,
+                lambda lid: self._aux_buffers[spec.layer_ids.index(lid)],
+            )
         self._captures_aux = True
         # A target that runs some layers on a subset of rows moves those
         # layers' captures to their forward rows itself. The hooks above bind
@@ -682,7 +703,8 @@ class Drafter(abc.ABC):
         if rows_hook is not None:
             rows_hook(tuple(spec.layer_ids), tuple(self._aux_buffers))
         logger.info(
-            f"{type(self).__name__} aux capture on target layers: {spec.layer_ids}"
+            f"{type(self).__name__} aux capture on target layers: {spec.layer_ids} "
+            f"(native={native_capture})"
         )
 
     @property
@@ -768,7 +790,9 @@ class Drafter(abc.ABC):
             setattr(owner, attr, source)
 
     def load_model(self, target_model: nn.Module) -> None:
-        self.attach_to_target(target_model, self.load_weights())
+        loaded = self.load_weights()
+        self.loaded_weight_names = None if self.config.load_dummy else frozenset(loaded)
+        self.attach_to_target(target_model, loaded)
 
     def load_weights(self) -> set[str]:
         """Load the draft's own weights into ``self.model``; what it loaded."""

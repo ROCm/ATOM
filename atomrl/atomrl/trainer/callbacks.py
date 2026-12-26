@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import shutil
 import typing
@@ -197,20 +198,11 @@ class CheckpointCallback(Callback):
         ckpt_root = Path(self.checkpoint_dir)
         step_dir = ckpt_root / f"global_step_{global_step}"
         actor_dir = step_dir / "actor"
-        # See _prune_old_checkpoints above: free the old checkpoint before the
-        # new one is written so peak usage is one checkpoint, not two.
+        # Keep the previous committed checkpoint until this generation and its
+        # controller metadata have both published successfully.
         ckpt_root.mkdir(parents=True, exist_ok=True)
-        self._prune_old_ray_checkpoints(ckpt_root, keep=self.save_total_limit - 1)
-        # Actor shards live on the training node's local filesystem while this
-        # callback runs on the controller node. Prune on the owning node before
-        # writing so checkpoint peak usage never exceeds save_total_limit.
-        trainer._actor_wg.execute_all_sync(
-            "prune_checkpoints",
-            str(ckpt_root),
-            max(0, self.save_total_limit - 1),
-        )
         actor_dir.mkdir(parents=True, exist_ok=True)
-        trainer._actor_wg.execute_all_sync(
+        actor_checkpoint_manifest = trainer._actor_wg.execute_all_sync(
             "save_checkpoint", str(actor_dir), global_step=global_step
         )
         meta = {
@@ -218,11 +210,16 @@ class CheckpointCallback(Callback):
             "metrics": metrics,
             "algo": trainer.config.algorithm.name,
             "format": "verl_ray_sharded",
+            "rollout_weight_version": int(
+                getattr(trainer, "_rollout_weight_version", 0)
+            ),
+            "actor_checkpoint_manifest": actor_checkpoint_manifest,
         }
         self._manager.save(meta, step_dir / f"checkpoint_{global_step}.pt", global_step)
-        (ckpt_root / "latest_checkpointed_iteration.txt").write_text(
-            str(global_step), encoding="utf-8"
-        )
+        tracker = ckpt_root / "latest_checkpointed_iteration.txt"
+        tracker_tmp = tracker.with_name(f".{tracker.name}.tmp")
+        tracker_tmp.write_text(str(global_step), encoding="utf-8")
+        os.replace(tracker_tmp, tracker)
         logger.info(
             "Saved Ray checkpoint to %s (global_step=%d)", step_dir, global_step
         )

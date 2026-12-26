@@ -79,6 +79,8 @@ class OneStepOffPolicyRollout:
         metrics = {
             "async/staleness": float(step - self._pending_version),
             "async/trainer_wait_s": time.perf_counter() - started,
+            "async/rollout_weight_version": float(self._pending_version),
+            "async/joint_weight_version": float(self._pending_version),
         }
         if step + 1 < self._total_steps:
             self.submit(step + 1, rollout_version)
