@@ -20,12 +20,14 @@ from tests.block_table_churn import decode_churn, ids
 
 @pytest.fixture(autouse=True)
 def _plan_every_table(monkeypatch):
-    """These tables are small and often change most rows; plan them anyway
-    (`WHOLE_PREFIX_BYTES`, `PLAN_MAX_CHANGED_FRACTION`)."""
+    """These tables are small and often change most rows; plan them anyway."""
     from atom.utils import block_tables
 
     monkeypatch.setattr(block_tables, "WHOLE_PREFIX_BYTES", 0)
+    monkeypatch.setattr(block_tables, "LEGACY_WHOLE_PREFIX_BYTES", 0)
     monkeypatch.setattr(block_tables, "PLAN_MAX_CHANGED_FRACTION", 1.0)
+    monkeypatch.setattr(block_tables, "MIN_PLAN_SAVED_BYTES", 0)
+    monkeypatch.setattr(block_tables, "PLAN_BYTE_COST_FACTOR", 1.0)
 
 
 def _buffers(rows, columns, extra=2):
