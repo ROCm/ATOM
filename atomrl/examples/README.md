@@ -23,7 +23,8 @@ on the next run without a rebuild.
 
 ## Catalog
 
-Status as of 2026-11-26, on the release image above. *Validated*: passes against its
+Status as of 2026-11-26 (`unit-tests` and `unit-tests-dsv41-moe`: 2026-12-26), on the
+release image above. *Validated*: passes against its
 references on the hardware shown. *Long run*: full-size, run on request, no recorded
 pass yet.
 

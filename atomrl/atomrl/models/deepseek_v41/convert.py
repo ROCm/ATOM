@@ -296,8 +296,9 @@ def write_slice_checkpoint(src_dir: str, dst_dir: str, keep: list[int]) -> dict:
     """Write the released checkpoint of the stack `keep` to `dst_dir` in the released format
     (what ATOM loads): kept layers renamed to their new positions, other layers and the draft
     layers left out, everything else (embedding, head, vision) as it is. A shard none of whose
-    tensors changes name is symlinked, not copied -- for slice B that is the 98 GB Engram table
-    of layer 1. Other non-weight files (tokenizer, ...) are symlinked too."""
+    tensors changes name is symlinked, not copied -- for a slice that keeps layers 0 and 1 in
+    place that is the 98 GB Engram table of layer 1. Other non-weight files (tokenizer, ...) are
+    symlinked too."""
     from safetensors import safe_open
     from safetensors.torch import save_file
 

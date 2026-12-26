@@ -233,7 +233,8 @@ without GPUs on its Python 3.10 base, its MORI step, the same as on main,
 fails in pip's isolated build, and Accelerate 1.16, which AtomRL requires,
 does not install on Python 3.10.
 
-Every t0, t1 and t2 example on the release image has a run at `9afd8548` above.
+Every t0, t1 and t2 example on the release image has a run at `9afd8548` above,
+except `unit-tests-dsv41-moe`, which was added later.
 The four plugin examples of tier t1, which use their own images, and the long-tier
 examples were not run. The references come from
 the 261125 runs with AITER `c813348a`, and example 4's `k3_kl` has moved with
