@@ -13,6 +13,10 @@ from atom.model_ops.engram.device.gate import engram_post_wkv
 from atom.model_ops.linear import ReplicatedLinear
 from atom.model_ops.utils import atom_parameter
 
+# Steps of up to this many tokens split the replicated wkv rows across TP ranks.
+# At 64 tokens the all-gather already costs most of what the split saves.
+ROW_SHARD_MAX_TOKENS = 64
+
 
 class EngramOp(nn.Module):
     """One Engram module: gate a host-supplied memory read into the residual.
@@ -51,10 +55,39 @@ class EngramOp(nn.Module):
         self.register_buffer("gate_weight", None, persistent=False)
         self.k_weight = atom_parameter(torch.ones(hc_mult, hidden_size))
         self.q_weight = atom_parameter(torch.ones(hc_mult, hidden_size))
+        # not a registered submodule: the view shares `wkv`'s parameters
+        object.__setattr__(self, "_wkv_local", None)
 
     @property
     def key_rows(self) -> int:
         return self.hc_mult * self.hidden_size
+
+    def wkv_rows(self, rank: int, world: int) -> nn.Module | None:
+        """A layer computing rank `rank`'s 1/`world` of the wkv output rows on
+        `wkv`'s own weight, or None when the rows do not split on 32-row tiles.
+
+        Every rank holds the whole projection, so a small step need not read
+        it all: each rank computes its rows and an all-gather assembles them.
+        """
+        rows = self.wkv.weight.shape[0]
+        if world < 2 or rows % (32 * world):
+            return None
+        return self.wkv.make_row_view(rank * (rows // world), rows // world)
+
+    def _row_sharded_wkv(self, embeddings: torch.Tensor) -> torch.Tensor | None:
+        tokens = embeddings.numel() // self.engram_hidden_size
+        if self.wkv.tp_size < 2 or tokens > ROW_SHARD_MAX_TOKENS:
+            return None
+        if self._wkv_local is None:
+            local = self.wkv_rows(self.wkv.tp_rank, self.wkv.tp_size)
+            object.__setattr__(self, "_wkv_local", False if local is None else local)
+        if self._wkv_local is False:
+            return None
+        from aiter.dist.parallel_state import get_tp_group
+
+        return get_tp_group().all_gather(
+            self._wkv_local(embeddings), use_custom=True, dim=-1
+        )
 
     def forward(
         self,
@@ -87,7 +120,9 @@ class EngramOp(nn.Module):
                 f"hidden states cover {tuple(hidden_states.shape[:-2])} tokens "
                 f"but embeddings cover {tuple(embeddings.shape[:-1])}"
             )
-        kv = self.wkv(embeddings)
+        kv = self._row_sharded_wkv(embeddings)
+        if kv is None:
+            kv = self.wkv(embeddings)
         return engram_post_wkv(
             hidden_states, kv, self.gate_weight, token_mask, self.norm_eps
         )
@@ -95,6 +130,7 @@ class EngramOp(nn.Module):
     @torch.no_grad()
     def process_weights_after_loading(self):
         self.gate_weight = self.q_weight.float() * self.k_weight.float()
+        object.__setattr__(self, "_wkv_local", None)
 
     @torch.no_grad()
     def load_checkpoint_weights(
