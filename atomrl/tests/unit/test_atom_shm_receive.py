@@ -91,7 +91,7 @@ def test_shm_acknowledges_the_last_bucket_after_loading(
         "SharedMemory",
         lambda name: SimpleNamespace(buf=sender.numpy(), close=lambda: None),
     )
-    server = object.__new__(ATOMRayServer)
+    server = ATOMRayServer("model", {}, 0)
     server._get_zmq_handle = lambda: "ipc://test"
     server.engine = Engine()
     server._update_weights_from_shm_sync(VERSION)

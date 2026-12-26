@@ -121,13 +121,21 @@ def _count_index_drops(monkeypatch, sched):
     "cmd, args, change",
     [
         ("update_weights", {"sync_id": None}, "weights"),
-        ("update_draft_weights", {"sync_id": None}, "weights"),
+        ("update_weights", {"sync_id": None, "scope": "draft"}, "weights"),
         ("update_weights_shm", {"sync_id": None, "is_last": True}, "weights"),
-        ("update_draft_weights_shm", {"sync_id": None, "is_last": True}, "weights"),
+        (
+            "update_weights_shm",
+            {"sync_id": None, "is_last": True, "scope": "draft"},
+            "weights",
+        ),
         ("update_weights_ipc", {"sync_id": None}, "weights"),
-        ("update_draft_weights_ipc", {"sync_id": None}, "weights"),
+        ("update_weights_ipc", {"sync_id": None, "scope": "draft"}, "weights"),
         ("update_weights_shm", {"sync_id": None, "is_last": False}, None),
-        ("update_draft_weights_shm", {"sync_id": None, "is_last": False}, None),
+        (
+            "update_weights_shm",
+            {"sync_id": None, "is_last": False, "scope": "draft"},
+            None,
+        ),
         ("clear_kv_cache", {}, "kv"),
         ("release_memory", {"tags": ["weights", "kv_cache"]}, "kv"),
         ("release_memory", {}, "kv"),  # no tags: both, as the runner reads it

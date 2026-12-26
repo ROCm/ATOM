@@ -266,43 +266,60 @@ def test_update_weights_now_answers():
     assert body == {"cmd": "update_weights", "result": 4}
 
 
-_DIRECT_UPDATES = [
-    ("update_weights", {"named_tensors": ["t"], "flush_cache": False}),
-    ("update_draft_weights", {"named_tensors": ["d"]}),
-    ("update_weights_shm", {"shm_name": "s", "bucket_meta": {"w": 1}}),
-    (
-        "update_draft_weights_shm",
-        {
-            "shm_name": "s",
-            "bucket_meta": {"w": 1},
-            "expected_names": ["w"],
-        },
+def _draft(args):
+    """A draft update: the common command with ``scope="draft"``."""
+    return {**args, "scope": "draft"}
+
+
+# id -> (command, args). A draft case is the policy command plus a scope.
+_DIRECT_UPDATE_CASES = {
+    "update_weights": (
+        "update_weights",
+        {"named_tensors": ["t"], "flush_cache": False},
     ),
-    (
+    "draft-update_weights": ("update_weights", _draft({"named_tensors": ["d"]})),
+    "update_weights_shm": (
+        "update_weights_shm",
+        {"shm_name": "s", "bucket_meta": {"w": 1}},
+    ),
+    "draft-update_weights_shm": (
+        "update_weights_shm",
+        _draft({"shm_name": "s", "bucket_meta": {"w": 1}, "expected_names": ["w"]}),
+    ),
+    "update_weights_ipc": (
         "update_weights_ipc",
         {"ipc_handle": "h", "bucket_meta": {"w": 1}, "is_last": False},
     ),
-    (
-        "update_draft_weights_ipc",
-        {
-            "ipc_handle": "h",
-            "bucket_meta": {"w": 1},
-            "is_last": False,
-            "expected_names": ["w"],
-        },
+    "draft-update_weights_ipc": (
+        "update_weights_ipc",
+        _draft(
+            {
+                "ipc_handle": "h",
+                "bucket_meta": {"w": 1},
+                "is_last": False,
+                "expected_names": ["w"],
+            }
+        ),
     ),
-    ("receive_weights_rdma", {"group_name": "g", "version": 3}),
+    "receive_weights_rdma": (
+        "receive_weights_rdma",
+        {"group_name": "g", "version": 3},
+    ),
+}
+_DIRECT_UPDATES = [
+    pytest.param(cmd, args, id=case)
+    for case, (cmd, args) in _DIRECT_UPDATE_CASES.items()
 ]
 _DIRECT_UPDATE_CALLS = {
     "update_weights": ("update_weights", (["t"], False)),
-    "update_draft_weights": ("update_draft_weights", (["d"], True)),
+    "draft-update_weights": ("update_draft_weights", (["d"], True)),
     "update_weights_shm": ("update_weights_from_shm", ("s", {"w": 1}, True)),
-    "update_draft_weights_shm": (
+    "draft-update_weights_shm": (
         "update_draft_weights_from_shm",
         ("s", {"w": 1}, True),
     ),
     "update_weights_ipc": ("update_weights_from_ipc", ("h", {"w": 1}, False, None)),
-    "update_draft_weights_ipc": (
+    "draft-update_weights_ipc": (
         "update_draft_weights_from_ipc",
         ("h", {"w": 1}, False, None),
     ),
@@ -310,19 +327,20 @@ _DIRECT_UPDATE_CALLS = {
 }
 
 
-@pytest.mark.parametrize(("cmd", "args"), _DIRECT_UPDATES)
-def test_a_direct_update_runs_on_every_rank(cmd, args):
+@pytest.mark.parametrize("case", list(_DIRECT_UPDATE_CASES))
+def test_a_direct_update_runs_on_every_rank(case):
     """call_func waited on rank 0's answer alone, so every other rank's outcome
     went unheard."""
+    cmd, args = _DIRECT_UPDATE_CASES[case]
     h, mgr, out = _handler(replies=_counts(4, 4, 4))
     h._execute_utility_command(cmd, args)
 
     ((method, payload, _),) = mgr.calls
-    assert (method, payload.args) == _DIRECT_UPDATE_CALLS[cmd]
+    assert (method, payload.args) == _DIRECT_UPDATE_CALLS[case]
     # By name: appended to the arguments, it reached whichever parameter came
     # last in each runner method.
     expected = {"require_full": False}
-    if cmd in ("update_draft_weights_shm", "update_draft_weights_ipc"):
+    if case in ("draft-update_weights_shm", "draft-update_weights_ipc"):
         expected["expected_names"] = ["w"]
     if cmd == "receive_weights_rdma":
         expected["committed_version"] = None
@@ -331,23 +349,33 @@ def test_a_direct_update_runs_on_every_rank(cmd, args):
 
 
 @pytest.mark.parametrize(
-    ("cmd", "barrier"),
+    ("case", "barrier"),
     [
         ("update_weights", False),
-        ("update_draft_weights", False),
+        ("draft-update_weights", False),
         ("update_weights_shm", True),
-        ("update_draft_weights_shm", True),
+        ("draft-update_weights_shm", True),
         ("update_weights_ipc", True),
-        ("update_draft_weights_ipc", True),
+        ("draft-update_weights_ipc", True),
         ("receive_weights_rdma", False),
     ],
 )
-def test_the_shared_buffer_updates_keep_their_barrier(cmd, barrier):
+def test_the_shared_buffer_updates_keep_their_barrier(case, barrier):
     """Shared-buffer updates explicitly wait until every TP rank has read it."""
     h, mgr, _ = _handler(replies=_counts(4, 4))
-    h._execute_utility_command(cmd, dict(_DIRECT_UPDATES)[cmd])
+    h._execute_utility_command(*_DIRECT_UPDATE_CASES[case])
     ((_, payload, _),) = mgr.calls
     assert payload.barrier is barrier
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    ["update_draft_weights", "update_draft_weights_shm", "update_draft_weights_ipc"],
+)
+def test_there_is_no_separate_draft_update_command(cmd):
+    """``scope="draft"`` on the common commands is the only way to say draft."""
+    assert cmd not in engine_utility.WEIGHT_UPDATE_UTILITY_CMDS
+    assert cmd not in engine_utility.EngineUtilityHandler._UTILITY_HANDLERS
 
 
 @pytest.mark.parametrize(("cmd", "args"), _DIRECT_UPDATES)
@@ -827,7 +855,7 @@ def test_draft_buckets_use_global_fence_finish_and_failure_flow():
         **_bucket("d1", False),
         "expected_names": ["fc.weight", "norm.weight"],
     }
-    _process_one(h, out, engine, "update_draft_weights_shm", first)
+    _process_one(h, out, engine, "update_weights_shm", _draft(first))
     assert engine._weight_sync_fenced
     assert not engine._rl_weights_inconsistent
 
@@ -835,8 +863,8 @@ def test_draft_buckets_use_global_fence_finish_and_failure_flow():
         h,
         out,
         engine,
-        "update_draft_weights_shm",
-        _bucket("d2", True),
+        "update_weights_shm",
+        _draft(_bucket("d2", True)),
     )
     assert engine._weight_sync_fenced, "completion still waits for FINISH"
     _process_one(
@@ -853,8 +881,8 @@ def test_draft_buckets_use_global_fence_finish_and_failure_flow():
         h,
         out,
         engine,
-        "update_draft_weights_ipc",
-        {**_bucket("d3", False, "s2"), "expected_names": ["fc.weight"]},
+        "update_weights_ipc",
+        _draft({**_bucket("d3", False, "s2"), "expected_names": ["fc.weight"]}),
     )
     assert engine._weight_sync_fenced and engine._rl_weights_inconsistent
 
@@ -888,8 +916,8 @@ def test_joint_policy_commit_keeps_engine_fenced_until_draft_commits():
         h,
         out,
         engine,
-        "update_draft_weights_ipc",
-        {**_bucket("d1", False, "s2"), "expected_names": ["fc.weight"]},
+        "update_weights_ipc",
+        _draft({**_bucket("d1", False, "s2"), "expected_names": ["fc.weight"]}),
     )
     assert engine._weight_sync_fenced
 
@@ -898,8 +926,8 @@ def test_joint_policy_commit_keeps_engine_fenced_until_draft_commits():
         h,
         out,
         engine,
-        "update_draft_weights_shm",
-        {**_bucket("d2", True, "s3"), "expected_names": ["fc.weight"]},
+        "update_weights_shm",
+        _draft({**_bucket("d2", True, "s3"), "expected_names": ["fc.weight"]}),
     )
     _process_one(
         h,
@@ -982,19 +1010,14 @@ def test_policy_only_sync_without_joint_flag_still_unfences():
 
 
 @pytest.mark.parametrize(
-    ("failed_cmd", "repair_cmd", "remaining", "final_cmd"),
+    ("failed_scope", "repair_scope", "remaining", "final_scope"),
     [
-        (
-            "update_draft_weights",
-            "update_weights",
-            {"draft"},
-            "update_draft_weights",
-        ),
-        ("update_weights", "update_draft_weights", {"policy"}, "update_weights"),
+        ("draft", "policy", {"draft"}, "draft"),
+        ("policy", "draft", {"policy"}, "policy"),
     ],
 )
 def test_a_full_sync_repairs_only_its_own_weight_scope(
-    failed_cmd, repair_cmd, remaining, final_cmd
+    failed_scope, repair_scope, remaining, final_scope
 ):
     h, mgr, out = _handler(replies=_ONE_RANK_FAILED)
     engine = _Engine()
@@ -1004,8 +1027,13 @@ def test_a_full_sync_repairs_only_its_own_weight_scope(
         h,
         out,
         engine,
-        failed_cmd,
-        {"sync_id": "s1", "request_id": "failed", "named_tensors": []},
+        "update_weights",
+        {
+            "sync_id": "s1",
+            "request_id": "failed",
+            "named_tensors": [],
+            "scope": failed_scope,
+        },
     )
     assert engine._rl_inconsistent_weight_scopes == remaining
     assert engine._weight_sync_fenced and engine._rl_weights_inconsistent
@@ -1015,8 +1043,13 @@ def test_a_full_sync_repairs_only_its_own_weight_scope(
         h,
         out,
         engine,
-        repair_cmd,
-        {"sync_id": "s2", "request_id": "repair", "named_tensors": []},
+        "update_weights",
+        {
+            "sync_id": "s2",
+            "request_id": "repair",
+            "named_tensors": [],
+            "scope": repair_scope,
+        },
     )
     _process_one(
         h,
@@ -1032,8 +1065,13 @@ def test_a_full_sync_repairs_only_its_own_weight_scope(
         h,
         out,
         engine,
-        final_cmd,
-        {"sync_id": "s3", "request_id": "final", "named_tensors": []},
+        "update_weights",
+        {
+            "sync_id": "s3",
+            "request_id": "final",
+            "named_tensors": [],
+            "scope": final_scope,
+        },
     )
     _process_one(
         h,
@@ -1054,8 +1092,8 @@ def test_mixed_weight_scopes_cannot_continue_the_same_sync():
         h,
         out,
         engine,
-        "update_draft_weights_shm",
-        {**_bucket("d1", False), "expected_names": ["fc.weight"]},
+        "update_weights_shm",
+        _draft({**_bucket("d1", False), "expected_names": ["fc.weight"]}),
     )
     (reply,) = _process_one(
         h,
@@ -1087,15 +1125,15 @@ def test_malformed_scope_on_a_continuing_bucket_is_refused_not_raised():
 
 
 @pytest.mark.parametrize(
-    ("cmd", "inconsistent", "require_full"),
+    ("scope", "inconsistent", "require_full"),
     [
-        ("update_weights", {"draft"}, False),
-        ("update_draft_weights", {"draft"}, True),
-        ("update_weights", {"policy"}, True),
-        ("update_draft_weights", {"policy"}, False),
+        ("policy", {"draft"}, False),
+        ("draft", {"draft"}, True),
+        ("policy", {"policy"}, True),
+        ("draft", {"policy"}, False),
     ],
 )
-def test_require_full_is_routed_per_weight_scope(cmd, inconsistent, require_full):
+def test_require_full_is_routed_per_weight_scope(scope, inconsistent, require_full):
     h, mgr, out = _handler(replies=_TWO_RANKS_OK)
     engine = _Engine()
     engine._rl_inconsistent_weight_scopes = set(inconsistent)
@@ -1104,8 +1142,8 @@ def test_require_full_is_routed_per_weight_scope(cmd, inconsistent, require_full
         h,
         out,
         engine,
-        cmd,
-        {"sync_id": "s1", "request_id": "u1", "named_tensors": []},
+        "update_weights",
+        {"sync_id": "s1", "request_id": "u1", "named_tensors": [], "scope": scope},
     )
     assert _require_full(mgr.calls[0]) is require_full
 
@@ -1125,7 +1163,7 @@ def test_legacy_policy_inconsistent_bool_still_requires_full():
     assert engine._rl_inconsistent_weight_scopes == {"policy"}
 
 
-def test_explicit_draft_scope_routes_a_legacy_command_to_the_draft_updater():
+def test_draft_scope_routes_the_common_command_to_the_draft_updater():
     h, mgr, out = _handler(replies=_TWO_RANKS_OK)
     engine = _Engine()
     engine._rl_inconsistent_weight_scopes = {"draft"}
@@ -1144,6 +1182,20 @@ def test_explicit_draft_scope_routes_a_legacy_command_to_the_draft_updater():
     )
     assert mgr.calls[0][0] == "update_draft_weights"
     assert _require_full(mgr.calls[0]) is True
+
+
+def test_draft_scope_cannot_carry_a_checkpoint_format_bucket():
+    """Checkpoint-format buckets write the policy's own tensors only."""
+    h, mgr, out = _handler(replies=_TWO_RANKS_OK)
+    (reply,) = _process_one(
+        h,
+        out,
+        _Engine(),
+        "update_weights_ipc",
+        _draft({**_bucket("d1", True), "is_checkpoint_format": True}),
+    )
+    assert "checkpoint-format" in reply["error"]
+    assert mgr.calls == []
 
 
 def test_invalid_explicit_weight_scope_is_refused_before_runners():
@@ -1198,8 +1250,8 @@ def test_complete_draft_sync_invalidates_prefix_and_kv_state():
         h,
         out,
         engine,
-        "update_draft_weights",
-        {"sync_id": "s1", "request_id": "d1", "named_tensors": []},
+        "update_weights",
+        _draft({"sync_id": "s1", "request_id": "d1", "named_tensors": []}),
     )
 
     assert len(prepared) == 1

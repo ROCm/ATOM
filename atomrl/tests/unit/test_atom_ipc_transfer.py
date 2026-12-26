@@ -47,7 +47,7 @@ def test_actor_views_and_ack_order(monkeypatch):
             events.append(name)
         events.append("flushed")
 
-    server = object.__new__(ATOMRayServer)
+    server = ATOMRayServer("model", {}, 0)
     server.engine_kwargs = {"tensor_parallel_size": 2}
     server.engine = SimpleNamespace(load_weights=load)
     server._update_weights_from_ipc_sync(version=7)
@@ -82,7 +82,7 @@ def test_server_passes_the_joint_flag_to_the_engine_over_ipc(monkeypatch, cotrai
         seen.update(kwargs)
         list(weights)
 
-    server = object.__new__(ATOMRayServer)
+    server = ATOMRayServer("model", {}, 0)
     server.engine_kwargs = {"tensor_parallel_size": 1}
     server.draft_cotraining_enabled = cotraining
     server.engine = SimpleNamespace(load_weights=load)
@@ -115,7 +115,7 @@ def test_server_passes_the_joint_flag_to_the_engine_over_shm(monkeypatch, cotrai
     def load(weights, **kwargs):
         seen.update(kwargs)
 
-    server = object.__new__(ATOMRayServer)
+    server = ATOMRayServer("model", {}, 0)
     server.draft_cotraining_enabled = cotraining
     server.engine = SimpleNamespace(load_weights=load)
     server._get_zmq_handle = lambda: "ipc://unused"
@@ -164,7 +164,7 @@ def _receive(handle, world_size):
         with patch("torch.multiprocessing.reductions.reduce_tensor", lambda buf: buf):
             load_weights_via_ipc(core, weights, bucket_size_mb, num_gpus=num_gpus)
 
-    server = object.__new__(ATOMRayServer)
+    server = ATOMRayServer("model", {}, 0)
     server.engine_kwargs = {"tensor_parallel_size": world_size}
     server.engine = SimpleNamespace(load_weights=load)
     server._get_zmq_handle = lambda: handle

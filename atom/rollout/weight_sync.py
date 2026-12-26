@@ -16,10 +16,11 @@ from atom.model_engine.collective_rpc import DISCARD_WEIGHT_SYNC_CMD
 logger = logging.getLogger("atom")
 
 
-def _scoped_weight_command(base: str, scope: str) -> str:
+def _check_weight_scope(scope: str) -> None:
+    # A draft update is the common command with ``scope="draft"`` in every
+    # bucket; the engine routes it to the runners' draft updater.
     if scope not in {"policy", "draft"}:
         raise ValueError(f"invalid weight scope {scope!r}")
-    return f"update_draft_{base.removeprefix('update_')}" if scope == "draft" else base
 
 
 def _scope_metadata(
@@ -169,7 +170,8 @@ def load_weights_via_shm(
     started = False
     completed = False
     first_bucket = True
-    command = _scoped_weight_command("update_weights_shm", scope)
+    _check_weight_scope(scope)
+    command = "update_weights_shm"
     if scope == "draft" and expected_names is None:
         raise ValueError("draft SHM weight load requires expected_names")
     try:
@@ -355,7 +357,8 @@ def load_weights_via_ipc(
     started = False
     completed = False
     first_bucket = True
-    command = _scoped_weight_command("update_weights_ipc", scope)
+    _check_weight_scope(scope)
+    command = "update_weights_ipc"
     if scope == "draft" and expected_names is None:
         raise ValueError("draft IPC weight load requires expected_names")
     try:

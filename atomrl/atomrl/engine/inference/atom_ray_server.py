@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import gc
+import json
 import logging
 import os
 import socket
@@ -26,7 +27,7 @@ import time
 from collections import deque
 from multiprocessing import shared_memory
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from uuid import uuid4
 
 import torch
@@ -49,6 +50,13 @@ from atomrl.insight.api.launch import (
 from atomrl.utils.process_info import process_info
 
 logger = logging.getLogger(__name__)
+
+# Engine kwargs -> `build_speculative_config` arguments, as the ATOM CLI names them.
+_SPEC_DECODE_KWARGS = {
+    "spec_decode_kv_cache_dtype": "kv_cache_dtype",
+    "spec_decode_acceptance_rate": "synthetic_acceptance_rate",
+    "spec_decode_acceptance_length": "synthetic_acceptance_length",
+}
 
 # How often ATOM's engine cores push the snapshot get_metrics_statistics()
 # reads, so how much older than its read time a snapshot may be.
@@ -106,6 +114,10 @@ class ATOMRayServer:
         initial_weight_version = int(initial_weight_version)
         if initial_weight_version < 0:
             raise ValueError("initial_weight_version cannot be negative")
+        # Weight versions apply to every run, not only draft co-training: each
+        # IPC/SHM update must name its version, and one at or below the active
+        # version is rejected as stale (`_begin_weight_update`). A co-training
+        # run also rejects a skipped version and a draft without its target.
         self.target_version = initial_weight_version
         self.draft_version = initial_weight_version
         self.active_version = initial_weight_version
@@ -113,6 +125,14 @@ class ATOMRayServer:
         self._joint_update_in_progress = False
         self._joint_update_failed = False
         self._joint_fail_stop = False
+        # What this replica last released and has not woken. ATOM's engine
+        # cores keep their own `_is_rl_weights_offloaded` / `_is_rl_kv_offloaded`
+        # flags, but in the engine-core processes: reading them costs a utility
+        # round trip, too much for the per-request `_assert_generation_ready`,
+        # and a held engine would make generation wait rather than fail.
+        # They cannot tell a sleep that raised partway from one that never ran
+        # either (`_sleep_incomplete`), which is what makes a retried sleep or
+        # wake go only to the resources and replicas still missing.
         self._weights_residency_ready = True
         self._kv_residency_ready = True
         self._sleep_incomplete = False
@@ -147,37 +167,52 @@ class ATOMRayServer:
     def _normalize_speculative_config(
         kwargs: dict[str, Any],
         *,
-        speculative_config_cls=None,
+        build_speculative_config=None,
     ) -> None:
         """Translate CLI-style draft kwargs into ATOM's Config field.
 
         ``AsyncLLMEngine`` accepts only fields declared on :class:`atom.config.Config`;
         unlike the CLI parser, it does not translate ``method``/``draft_model``/
-        ``num_speculative_tokens`` itself.
+        ``num_speculative_tokens`` itself. The config is built by ATOM's own
+        ``build_speculative_config``, the one ``EngineArgs`` uses, so the
+        eagle3/mtp checks and the ``spec_decode_*`` flags apply here too.
         """
         method = kwargs.pop("method", None)
         draft_model = kwargs.pop("draft_model", None)
         num_speculative_tokens = kwargs.pop("num_speculative_tokens", None)
+        # None is the CLI's own default for each: unset, as if never given.
+        spec_flags = {
+            field: value
+            for key, field in _SPEC_DECODE_KWARGS.items()
+            if (value := kwargs.pop(key, None)) is not None
+        }
         if not method:
-            if draft_model is not None or num_speculative_tokens is not None:
+            if (
+                draft_model is not None
+                or num_speculative_tokens is not None
+                or spec_flags
+            ):
                 raise ValueError(
-                    "draft_model/num_speculative_tokens require a speculative method"
+                    "draft_model/num_speculative_tokens/spec_decode_* require a "
+                    "speculative method"
                 )
             return
         if "speculative_config" in kwargs:
             raise ValueError(
                 "set either speculative_config or method/draft_model, not both"
             )
+        # Stricter than the CLI, where zero tokens turns speculation off: an
+        # explicit method here is a request for a draft.
         if num_speculative_tokens is None or int(num_speculative_tokens) <= 0:
             raise ValueError("num_speculative_tokens must be positive")
-        if speculative_config_cls is None:
-            from atom.config import SpeculativeConfig
-
-            speculative_config_cls = SpeculativeConfig
-        kwargs["speculative_config"] = speculative_config_cls(
+        if build_speculative_config is None:
+            from atom.model_engine.arg_utils import build_speculative_config
+        kwargs["speculative_config"] = build_speculative_config(
+            model=str(kwargs["model"]),
             method=str(method),
-            model=str(draft_model or kwargs["model"]),
             num_speculative_tokens=int(num_speculative_tokens),
+            draft_model=None if draft_model is None else str(draft_model),
+            **spec_flags,
         )
 
     @staticmethod
@@ -323,29 +358,7 @@ class ATOMRayServer:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(None, self._get_mtp_statistics_sync)
 
-    def _ensure_joint_weight_state(self) -> None:
-        if not hasattr(self, "draft_cotraining_enabled"):
-            self.draft_cotraining_enabled = False
-        if not hasattr(self, "target_version"):
-            self.target_version = 0
-            self.draft_version = 0
-            self.active_version = 0
-            self._proposed_version = None
-            self._joint_update_in_progress = False
-            self._joint_update_failed = False
-            self._joint_fail_stop = False
-        if not hasattr(self, "_joint_fail_stop"):
-            self._joint_fail_stop = False
-        legacy_ready = bool(getattr(self, "_generation_residency_ready", True))
-        if not hasattr(self, "_weights_residency_ready"):
-            self._weights_residency_ready = legacy_ready
-        if not hasattr(self, "_kv_residency_ready"):
-            self._kv_residency_ready = legacy_ready
-        if not hasattr(self, "_sleep_incomplete"):
-            self._sleep_incomplete = False
-
     def get_joint_weight_status(self) -> dict[str, Any]:
-        self._ensure_joint_weight_state()
         return {
             "target_version": self.target_version,
             "draft_version": self.draft_version,
@@ -381,7 +394,6 @@ class ATOMRayServer:
         return True
 
     def _assert_generation_ready(self) -> None:
-        self._ensure_joint_weight_state()
         if self._sleep_incomplete or not (
             self._weights_residency_ready and self._kv_residency_ready
         ):
@@ -401,7 +413,8 @@ class ATOMRayServer:
             )
 
     def _begin_weight_update(self, scope: str, version: int) -> None:
-        self._ensure_joint_weight_state()
+        # Every run, co-training or not, versions its weights: a stale or
+        # repeated version is refused (see __init__).
         if self._joint_fail_stop:
             raise RuntimeError(
                 "joint weight sync is fail-stop; recreate the ATOM replica"
@@ -768,53 +781,43 @@ class ATOMRayServer:
         )
 
     async def update_weights_from_ipc(
-        self, use_shm: bool = False, version: int | None = None
+        self,
+        use_shm: bool = False,
+        version: int | None = None,
+        *,
+        scope: str = "policy",
     ) -> bool:
+        """Receive one versioned weight publication for *scope* over IPC/SHM."""
         if self.engine is None:
             raise RuntimeError(
                 "ATOMRayServer.launch() must be called before weight sync."
             )
+        if scope == "draft" and not self.draft_cotraining_enabled:
+            raise RuntimeError("draft weight sync is not enabled on this ATOM server")
         if version is None:
-            raise ValueError("version is required for ATOM weight sync")
-        self._begin_weight_update("policy", version)
+            raise ValueError(f"version is required for ATOM {scope} weight sync")
+        self._begin_weight_update(scope, version)
         try:
             session = getattr(self.engine, "weight_sync_session", None)
             with (session or self.engine.core_mgr.weight_sync_session)():
                 if use_shm:
-                    self._update_weights_from_shm_sync(version)
+                    self._update_weights_from_shm_sync(version, scope=scope)
                 else:
-                    self._update_weights_from_ipc_sync(version)
+                    self._update_weights_from_ipc_sync(version, scope=scope)
         except BaseException:
             self._fail_weight_update()
             raise
-        self._complete_weight_update("policy", version)
-        self._insight_boundary(BOUNDARY_WEIGHTS_LOADED)
+        self._complete_weight_update(scope, version)
+        if scope == "policy":
+            self._insight_boundary(BOUNDARY_WEIGHTS_LOADED)
         return True
 
     async def update_draft_weights_from_ipc(
         self, use_shm: bool = False, version: int | None = None
     ) -> bool:
-        if self.engine is None:
-            raise RuntimeError(
-                "ATOMRayServer.launch() must be called before weight sync."
-            )
-        if not self.draft_cotraining_enabled:
-            raise RuntimeError("draft weight sync is not enabled on this ATOM server")
-        if version is None:
-            raise ValueError("version is required for ATOM draft weight sync")
-        self._begin_weight_update("draft", version)
-        try:
-            session = getattr(self.engine, "weight_sync_session", None)
-            with (session or self.engine.core_mgr.weight_sync_session)():
-                if use_shm:
-                    self._update_weights_from_shm_sync(version, scope="draft")
-                else:
-                    self._update_weights_from_ipc_sync(version, scope="draft")
-        except BaseException:
-            self._fail_weight_update()
-            raise
-        self._complete_weight_update("draft", version)
-        return True
+        """The draft half of a joint version: ``update_weights_from_ipc``
+        with ``scope="draft"``, under the name the trainer calls."""
+        return await self.update_weights_from_ipc(use_shm, version, scope="draft")
 
     def _get_zmq_handle(self) -> str:
         replica_rank = os.environ.get("LUMEN_REPLICA_RANK", "0")
@@ -915,9 +918,7 @@ class ATOMRayServer:
                     bucket_size_mb=public_bucket_mb,
                     num_gpus=num_gpus,
                     mode="ipc",
-                    joint_draft_pending=getattr(
-                        self, "draft_cotraining_enabled", False
-                    ),
+                    joint_draft_pending=self.draft_cotraining_enabled,
                 )
             # The engine synchronously flushes the final bucket.
             socket.send(b"")
@@ -1008,7 +1009,7 @@ class ATOMRayServer:
             else:
                 extra = (
                     {"joint_draft_pending": True}
-                    if getattr(self, "draft_cotraining_enabled", False)
+                    if self.draft_cotraining_enabled
                     else {}
                 )
                 self.engine.load_weights(
@@ -1026,7 +1027,6 @@ class ATOMRayServer:
     async def sleep(self, level: int = 2) -> bool:
         if self.engine is None:
             raise RuntimeError("ATOMRayServer.launch() must be called first.")
-        self._ensure_joint_weight_state()
         effective_level = int(level)
         release_kv = effective_level >= 1
         release_weights = effective_level >= 2
@@ -1049,7 +1049,6 @@ class ATOMRayServer:
     async def wake_up(self, tags: list[str] | None = None) -> bool:
         if self.engine is None:
             raise RuntimeError("ATOMRayServer.launch() must be called first.")
-        self._ensure_joint_weight_state()
         # An empty list has always meant "everything", as it did before the
         # residency flags existed.
         requested = set(tags) if tags else {"weights", "kv_cache"}
@@ -1303,9 +1302,6 @@ class ATOMRayServer:
         if not self.draft_cotraining_enabled:
             raise RuntimeError("joint path reload requires online draft co-training")
 
-        import json
-        from pathlib import Path
-
         from safetensors.torch import load_file
 
         root = Path(version_dir).resolve()
@@ -1342,56 +1338,21 @@ class ATOMRayServer:
                 raise FileNotFoundError(
                     f"joint {scope} weight directory is missing: {directory}"
                 )
-            index_path = directory / "model.safetensors.index.json"
-            if index_path.is_file():
-                index = json.loads(index_path.read_text())
-                weight_map = index.get("weight_map")
-                if not isinstance(weight_map, dict):
-                    raise ValueError(f"invalid {scope} safetensors index")
-                indexed_names = tuple(weight_map)
-                filenames = sorted(set(weight_map.values()))
-            else:
-                filenames = sorted(
-                    path.name for path in directory.glob("*.safetensors")
-                )
-                indexed_names = None
-            if not filenames:
-                raise FileNotFoundError(f"no {scope} safetensors found in {directory}")
-            largest = 0
-            actual_names: list[str] = []
-            for filename in filenames:
-                if not isinstance(filename, str) or Path(filename).name != filename:
-                    raise ValueError(
-                        f"unsafe {scope} safetensors filename {filename!r}"
-                    )
-                shard_path = (directory / filename).resolve()
-                if not shard_path.is_relative_to(directory) or not shard_path.is_file():
-                    raise FileNotFoundError(
-                        f"joint {scope} safetensors shard is missing: {shard_path}"
-                    )
-                with open(shard_path, "rb") as weight_file:
-                    header_size = int.from_bytes(weight_file.read(8), "little")
-                    header = json.loads(weight_file.read(header_size))
-                for name, entry in header.items():
-                    if name != "__metadata__":
-                        actual_names.append(name)
-                        begin, end = entry["data_offsets"]
-                        largest = max(largest, int(end) - int(begin))
-            if indexed_names is not None and set(indexed_names) != set(actual_names):
-                raise ValueError(
-                    f"joint {scope} safetensors index does not match shard headers"
-                )
-            if set(actual_names) != set(expected):
+            layout = _read_safetensors_layout(directory, f"joint {scope}")
+            if set(layout.tensor_names) != set(expected):
                 raise ValueError(
                     f"joint {scope} tensor manifest mismatch: "
-                    f"expected={sorted(expected)!r}, actual={sorted(actual_names)!r}"
+                    f"expected={sorted(expected)!r}, "
+                    f"actual={sorted(layout.tensor_names)!r}"
                 )
-            return directory, filenames, tuple(expected), largest
+            return directory, layout.filenames, tuple(expected), layout.largest
 
         self._begin_weight_update("policy", version)
         try:
-            policy = inspect("policy")
-            draft = inspect("draft")
+            # Header reads touch every shard: keep them off the event loop.
+            policy, draft = await asyncio.to_thread(
+                lambda: (inspect("policy"), inspect("draft"))
+            )
 
             def weights(source):
                 directory, filenames, _expected, _largest = source
@@ -1435,35 +1396,12 @@ class ATOMRayServer:
                 "ATOMRayServer.launch() must be called before reload_weights_from_path()."
             )
 
-        import json
-
         from safetensors.torch import load_file
 
-        def read_weight_metadata() -> tuple[list[str], int]:
-            index_path = os.path.join(weight_dir, "model.safetensors.index.json")
-            if os.path.exists(index_path):
-                with open(index_path) as index_file:
-                    index = json.load(index_file)
-                filenames = sorted(set(index["weight_map"].values()))
-            else:
-                filenames = sorted(
-                    name
-                    for name in os.listdir(weight_dir)
-                    if name.endswith(".safetensors")
-                )
-
-            largest_tensor = 0
-            for filename in filenames:
-                with open(os.path.join(weight_dir, filename), "rb") as weight_file:
-                    header_size = int.from_bytes(weight_file.read(8), "little")
-                    header = json.loads(weight_file.read(header_size))
-                for key, entry in header.items():
-                    if key != "__metadata__":
-                        begin, end = entry["data_offsets"]
-                        largest_tensor = max(largest_tensor, end - begin)
-            return filenames, largest_tensor
-
-        files, largest = await asyncio.to_thread(read_weight_metadata)
+        layout = await asyncio.to_thread(
+            _read_safetensors_layout, Path(weight_dir), "reload"
+        )
+        files, largest = layout.filenames, layout.largest
 
         def weight_iter():
             for fname in files:
@@ -1494,6 +1432,57 @@ class ATOMRayServer:
         )
         self._insight_boundary(BOUNDARY_WEIGHTS_LOADED)
         return True
+
+
+class _SafetensorsLayout(NamedTuple):
+    filenames: list[str]
+    tensor_names: list[str]
+    # Bytes of the largest tensor: the smallest bucket that can carry it whole.
+    largest: int
+
+
+def _read_safetensors_layout(directory: Path, label: str) -> _SafetensorsLayout:
+    """Shard files, tensor names and largest tensor of a safetensors directory.
+
+    Reads only the shard headers. The shard list comes from the index when
+    there is one, which must then name exactly the tensors the shards hold;
+    a shard name must be a plain file inside *directory*.
+    """
+    index_path = directory / "model.safetensors.index.json"
+    if index_path.is_file():
+        weight_map = json.loads(index_path.read_text()).get("weight_map")
+        if not isinstance(weight_map, dict):
+            raise ValueError(f"invalid {label} safetensors index")
+        indexed_names = set(weight_map)
+        filenames = sorted(set(weight_map.values()))
+    else:
+        indexed_names = None
+        filenames = sorted(path.name for path in directory.glob("*.safetensors"))
+    if not filenames:
+        raise FileNotFoundError(f"no {label} safetensors found in {directory}")
+    largest = 0
+    tensor_names: list[str] = []
+    for filename in filenames:
+        if not isinstance(filename, str) or Path(filename).name != filename:
+            raise ValueError(f"unsafe {label} safetensors filename {filename!r}")
+        shard_path = (directory / filename).resolve()
+        if not shard_path.is_relative_to(directory.resolve()) or not (
+            shard_path.is_file()
+        ):
+            raise FileNotFoundError(
+                f"{label} safetensors shard is missing: {shard_path}"
+            )
+        with open(shard_path, "rb") as weight_file:
+            header_size = int.from_bytes(weight_file.read(8), "little")
+            header = json.loads(weight_file.read(header_size))
+        for name, entry in header.items():
+            if name != "__metadata__":
+                tensor_names.append(name)
+                begin, end = entry["data_offsets"]
+                largest = max(largest, int(end) - int(begin))
+    if indexed_names is not None and indexed_names != set(tensor_names):
+        raise ValueError(f"{label} safetensors index does not match shard headers")
+    return _SafetensorsLayout(filenames, tensor_names, largest)
 
 
 def _alignment_startup_dir() -> str:

@@ -28,6 +28,46 @@ from atom.utils import envs
 logger = logging.getLogger("atom")
 
 
+def build_speculative_config(
+    *,
+    model: str,
+    method: str | None,
+    num_speculative_tokens: int | None,
+    draft_model: str | None = None,
+    kv_cache_dtype: str | None = None,
+    synthetic_acceptance_rate: float | None = None,
+    synthetic_acceptance_length: float | None = None,
+) -> SpeculativeConfig | None:
+    """The ``SpeculativeConfig`` the draft flags describe, or None for none.
+
+    Shared by ``EngineArgs`` and by embedders that take the same flags as
+    engine kwargs (AtomRL's Ray rollout server), so both validate them alike.
+    No method, or no positive token count, means no speculation.
+    """
+    if not method or not num_speculative_tokens or num_speculative_tokens <= 0:
+        if kv_cache_dtype is not None:
+            raise ValueError(
+                "--spec-decode-kv-cache-dtype needs --method and "
+                "--num-speculative-tokens > 0."
+            )
+        return None
+    if method == "eagle3" and not draft_model:
+        raise ValueError("--draft-model is required when --method eagle3.")
+    if draft_model and method == "mtp":
+        raise ValueError(
+            "--draft-model is not supported with --method mtp: the MTP "
+            "draft is loaded from the target checkpoint."
+        )
+    return SpeculativeConfig(
+        method=method,
+        model=draft_model or model,
+        num_speculative_tokens=num_speculative_tokens,
+        kv_cache_dtype=kv_cache_dtype,
+        synthetic_acceptance_rate=synthetic_acceptance_rate,
+        synthetic_acceptance_length=synthetic_acceptance_length,
+    )
+
+
 def parse_size_list(size_str: str) -> list[int]:
     """Parse a string representation of a list into a Python list."""
     import ast
@@ -1127,39 +1167,15 @@ class EngineArgs:
                 else None
             ),
         )
-        if self.method and self.num_speculative_tokens > 0:
-            method = kwargs.pop("method")
-            num_spec_tokens = kwargs.pop("num_speculative_tokens")
-            draft_model = kwargs.pop("draft_model")
-            synthetic_acceptance_rate = kwargs.pop("spec_decode_acceptance_rate")
-            synthetic_acceptance_length = kwargs.pop("spec_decode_acceptance_length")
-            if method == "eagle3" and not draft_model:
-                raise ValueError("--draft-model is required when --method eagle3.")
-            if draft_model and method == "mtp":
-                raise ValueError(
-                    "--draft-model is not supported with --method mtp: the MTP "
-                    "draft is loaded from the target checkpoint."
-                )
-            kwargs["speculative_config"] = SpeculativeConfig(
-                method=method,
-                model=draft_model or self.model,
-                num_speculative_tokens=num_spec_tokens,
-                kv_cache_dtype=kwargs.pop("spec_decode_kv_cache_dtype"),
-                synthetic_acceptance_rate=synthetic_acceptance_rate,
-                synthetic_acceptance_length=synthetic_acceptance_length,
-            )
-        else:
-            kwargs.pop("method")
-            kwargs.pop("num_speculative_tokens")
-            kwargs.pop("draft_model")
-            kwargs.pop("spec_decode_acceptance_rate")
-            kwargs.pop("spec_decode_acceptance_length")
-            if kwargs.pop("spec_decode_kv_cache_dtype") is not None:
-                raise ValueError(
-                    "--spec-decode-kv-cache-dtype needs --method and "
-                    "--num-speculative-tokens > 0."
-                )
-            kwargs["speculative_config"] = None
+        kwargs["speculative_config"] = build_speculative_config(
+            model=self.model,
+            method=kwargs.pop("method"),
+            num_speculative_tokens=kwargs.pop("num_speculative_tokens"),
+            draft_model=kwargs.pop("draft_model"),
+            kv_cache_dtype=kwargs.pop("spec_decode_kv_cache_dtype"),
+            synthetic_acceptance_rate=kwargs.pop("spec_decode_acceptance_rate"),
+            synthetic_acceptance_length=kwargs.pop("spec_decode_acceptance_length"),
+        )
 
         # --enable-tbo [prefill|all] → enable_tbo + enable_tbo_decode
         tbo_mode = kwargs.pop("enable_tbo", None)

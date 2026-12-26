@@ -552,6 +552,50 @@ def test_stale_skipped_and_scope_order_versions_are_rejected():
         asyncio.run(server.update_weights_from_ipc(False, 1))
 
 
+def test_plain_runs_require_a_version_and_reject_a_repeat():
+    """Not only co-training: every ATOM weight sync is versioned."""
+    server = _server(joint=False)
+    with pytest.raises(ValueError, match="version is required"):
+        asyncio.run(server.update_weights_from_ipc(False, None))
+
+    asyncio.run(server.update_weights_from_ipc(False, 1))
+    # A plain run may skip versions; it may not go back or repeat one.
+    asyncio.run(server.update_weights_from_ipc(False, 3))
+    for stale in (3, 2):
+        with pytest.raises(RuntimeError, match="stale"):
+            asyncio.run(server.update_weights_from_ipc(False, stale))
+    assert server.get_joint_weight_status()["active_version"] == 3
+
+
+@pytest.mark.parametrize("entry", ["draft_method", "scope"])
+def test_draft_scope_needs_cotraining_on_both_entry_points(entry):
+    server = _server(joint=False)
+    call = (
+        server.update_draft_weights_from_ipc(False, 1)
+        if entry == "draft_method"
+        else server.update_weights_from_ipc(False, 1, scope="draft")
+    )
+    with pytest.raises(RuntimeError, match="draft weight sync is not enabled"):
+        asyncio.run(call)
+    assert server.get_joint_weight_status()["active_version"] == 0
+
+
+def test_draft_entry_point_is_the_scoped_policy_path():
+    server = _server(joint=True)
+    scopes = []
+    server._update_weights_from_ipc_sync = lambda version, scope="policy": (
+        scopes.append(scope)
+    )
+    asyncio.run(server.update_weights_from_ipc(False, 1))
+    asyncio.run(server.update_draft_weights_from_ipc(False, 1))
+    assert scopes == ["policy", "draft"]
+    assert server.get_joint_weight_status()["active_version"] == 1
+
+
+def test_joint_state_comes_from_the_constructor_only():
+    assert not hasattr(ATOMRayServer, "_ensure_joint_weight_state")
+
+
 @pytest.mark.parametrize("backend", ["rdma", "shared_folder"])
 def test_online_draft_rejects_unsupported_weight_transport(backend):
     with pytest.raises(ValueError, match="online draft"):
@@ -653,6 +697,98 @@ def test_server_joint_path_reload_commits_only_after_target_and_draft(tmp_path):
         ("draft", ("q_proj.weight",), ("q_proj.weight",)),
     ]
     assert server.get_joint_weight_status()["active_version"] == 1
+
+
+def _write_joint_snapshot(root: Path) -> None:
+    from safetensors.torch import save_file
+
+    (root / "policy").mkdir(parents=True)
+    (root / "draft").mkdir()
+    save_file({"model.weight": torch.ones(2)}, str(root / "policy/model.safetensors"))
+    save_file({"q_proj.weight": torch.ones(2)}, str(root / "draft/model.safetensors"))
+    (root / "manifest.json").write_text(
+        json.dumps(
+            {
+                "format_version": 1,
+                "joint_version": 1,
+                "policy": {"path": "policy", "tensor_names": ["model.weight"]},
+                "draft": {"path": "draft", "tensor_names": ["q_proj.weight"]},
+            }
+        )
+    )
+
+
+def test_joint_path_reload_reads_shard_headers_off_the_event_loop(
+    tmp_path, monkeypatch
+):
+    import threading
+
+    from atomrl.engine.inference import atom_ray_server
+
+    root = tmp_path / "version-1"
+    _write_joint_snapshot(root)
+    real = atom_ray_server._read_safetensors_layout
+    threads = []
+
+    def spy(directory, label):
+        threads.append(threading.current_thread())
+        return real(directory, label)
+
+    monkeypatch.setattr(atom_ray_server, "_read_safetensors_layout", spy)
+
+    class DiskEngine(_Engine):
+        def load_weights(self, weights, **_kwargs):
+            list(weights)
+
+        def load_draft_weights(self, weights, **_kwargs):
+            list(weights)
+
+    server = ATOMRayServer("model", {}, 0, draft_cotraining_enabled=True)
+    server.engine = DiskEngine()
+    asyncio.run(server.reload_joint_weights_from_path(str(root), version=1))
+
+    assert len(threads) == 2
+    assert all(thread is not threading.main_thread() for thread in threads)
+
+
+def test_safetensors_layout_is_shared_by_plain_and_joint_reload(tmp_path):
+    from atomrl.engine.inference.atom_ray_server import _read_safetensors_layout
+    from safetensors.torch import save_file
+
+    save_file(
+        {"a": torch.ones(4), "b": torch.ones(16)}, str(tmp_path / "x.safetensors")
+    )
+    save_file({"c": torch.ones(2)}, str(tmp_path / "y.safetensors"))
+    layout = _read_safetensors_layout(tmp_path, "reload")
+    assert layout.filenames == ["x.safetensors", "y.safetensors"]
+    assert sorted(layout.tensor_names) == ["a", "b", "c"]
+    assert layout.largest == 16 * 4
+
+    index = tmp_path / "model.safetensors.index.json"
+    index.write_text(json.dumps({"weight_map": {"a": "x.safetensors"}}))
+    with pytest.raises(ValueError, match="index does not match"):
+        _read_safetensors_layout(tmp_path, "reload")
+    index.write_text(json.dumps({"weight_map": {"a": "../x.safetensors"}}))
+    with pytest.raises(ValueError, match="unsafe"):
+        _read_safetensors_layout(tmp_path, "reload")
+
+
+def test_plain_path_reload_sizes_its_bucket_from_the_shared_layout(tmp_path):
+    from safetensors.torch import save_file
+
+    save_file({"w": torch.ones(2)}, str(tmp_path / "model.safetensors"))
+    seen = {}
+
+    class DiskEngine:
+        def load_weights(self, weights, **kwargs):
+            seen["names"] = [name for name, _ in weights]
+            seen.update(kwargs)
+
+    server = ATOMRayServer("model", {}, 0)
+    server.engine = DiskEngine()
+    asyncio.run(server.reload_weights_from_path(str(tmp_path)))
+
+    assert seen == {"names": ["w"], "bucket_size_mb": 2048, "mode": "shm"}
 
 
 def test_server_joint_path_reload_failure_fences_generation(tmp_path):

@@ -49,11 +49,8 @@ FIRE_AND_FORGET_UTILITY_CMDS = frozenset(
 WEIGHT_UPDATE_UTILITY_CMDS = frozenset(
     {
         "update_weights",
-        "update_draft_weights",
         "update_weights_shm",
-        "update_draft_weights_shm",
         "update_weights_ipc",
-        "update_draft_weights_ipc",
         RECEIVE_WEIGHTS_RDMA_CMD,
     }
 )
@@ -252,11 +249,8 @@ class EngineUtilityHandler:
     # Utility command name  ->  handler method name
     _UTILITY_HANDLERS: ClassVar[dict[str, str]] = {
         "update_weights": "_handle_update_weights",
-        "update_draft_weights": "_handle_update_draft_weights",
         "update_weights_shm": "_handle_update_weights_shm",
-        "update_draft_weights_shm": "_handle_update_draft_weights_shm",
         "update_weights_ipc": "_handle_update_weights_ipc",
-        "update_draft_weights_ipc": "_handle_update_draft_weights_ipc",
         RECEIVE_WEIGHTS_RDMA_CMD: "_handle_receive_weights_rdma",
         DISCARD_WEIGHT_SYNC_CMD: "_handle_discard_failed_weight_sync",
         FINISH_WEIGHT_SYNC_CMD: "_handle_finish_weight_sync",
@@ -356,18 +350,27 @@ class EngineUtilityHandler:
 
     @staticmethod
     def _weight_scope(cmd: str, args: dict) -> str:
-        explicit = args.get("scope") if isinstance(args, dict) else None
-        if explicit is not None and explicit not in _WEIGHT_SCOPES:
+        """The weights an update writes: ``scope`` on the common commands.
+
+        A draft update is the same ``update_weights*`` command with
+        ``scope="draft"``; there is no separate draft command.
+        """
+        scope = args.get("scope") if isinstance(args, dict) else None
+        if scope is None:
+            return "policy"
+        if scope not in _WEIGHT_SCOPES:
             raise ValueError(
-                f"invalid weight scope {explicit!r}; expected one of "
+                f"invalid weight scope {scope!r}; expected one of "
                 f"{sorted(_WEIGHT_SCOPES)}"
             )
-        implied = "draft" if cmd.startswith("update_draft_") else "policy"
-        if implied == "draft" and explicit not in (None, "draft"):
-            raise ValueError(f"{cmd} has draft scope and cannot use scope={explicit!r}")
-        if cmd == RECEIVE_WEIGHTS_RDMA_CMD and explicit == "draft":
-            raise ValueError("draft-scoped RDMA weight receive is not supported")
-        return explicit or implied
+        if scope == "draft":
+            if cmd == RECEIVE_WEIGHTS_RDMA_CMD:
+                raise ValueError("draft-scoped RDMA weight receive is not supported")
+            if is_checkpoint_format_update(cmd, args):
+                raise ValueError(
+                    "draft-scoped checkpoint-format weight update is not supported"
+                )
+        return scope
 
     def runner_refusals(self) -> dict[str, str]:
         """Only refusals go into READY. An offer must never mask a peer's veto."""
@@ -1088,18 +1091,6 @@ class EngineUtilityHandler:
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
         return reply
 
-    def _handle_update_draft_weights(self, args: dict) -> dict:
-        """Handle a complete direct Qwen3 DSpark private-weight update."""
-        reply = self._update_on_every_rank(
-            "update_draft_weights",
-            "update_draft_weights",
-            args,
-            args.get("named_tensors", []),
-            args.get("flush_cache", True),
-        )
-        self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
-        return reply
-
     def _handle_update_weights_shm(self, args: dict) -> dict:
         """Handle shared-memory weight update command.
 
@@ -1126,22 +1117,6 @@ class EngineUtilityHandler:
             call_kwargs=(
                 {"expected_names": expected} if draft and expected is not None else None
             ),
-        )
-        self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
-        return reply
-
-    def _handle_update_draft_weights_shm(self, args: dict) -> dict:
-        """Handle one shared-memory draft-weight bucket."""
-        expected = args.get("expected_names")
-        reply = self._update_on_every_rank(
-            "update_draft_weights_shm",
-            "update_draft_weights_from_shm",
-            args,
-            args.get("shm_name", ""),
-            args.get("bucket_meta", {}),
-            args.get("is_last", True),
-            barrier=True,
-            call_kwargs={"expected_names": expected} if expected is not None else None,
         )
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
         return reply
@@ -1173,6 +1148,7 @@ class EngineUtilityHandler:
             barrier=True,
             # Only a checkpoint-format bucket says so: a full-precision one
             # reaches the runners as before.
+            # A draft bucket is never checkpoint-format (`_weight_scope`).
             call_kwargs=(
                 {"is_checkpoint_format": True}
                 if is_checkpoint_format_update("update_weights_ipc", args)
@@ -1182,23 +1158,6 @@ class EngineUtilityHandler:
                     else None
                 )
             ),
-        )
-        self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
-        return reply
-
-    def _handle_update_draft_weights_ipc(self, args: dict) -> dict:
-        """Handle one CUDA-IPC draft-weight bucket."""
-        expected = args.get("expected_names")
-        reply = self._update_on_every_rank(
-            "update_draft_weights_ipc",
-            "update_draft_weights_from_ipc",
-            args,
-            args.get("ipc_handle"),
-            args.get("bucket_meta", {}),
-            args.get("is_last", True),
-            args.get("ipc_handles"),
-            barrier=True,
-            call_kwargs={"expected_names": expected} if expected is not None else None,
         )
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
         return reply

@@ -91,7 +91,8 @@ def test_async_engine_load_draft_weights_uses_scoped_shm_command_and_manifest():
     )
 
     command, metadata = engine.core_mgr.calls[0]
-    assert command == "update_draft_weights_shm"
+    # One command for both scopes; ``scope`` says which weights it writes.
+    assert command == "update_weights_shm"
     assert metadata["scope"] == "draft"
     assert metadata["expected_names"] == [name for name, _ in weights]
     assert metadata["is_last"] is True

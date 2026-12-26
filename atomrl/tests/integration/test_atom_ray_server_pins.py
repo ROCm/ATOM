@@ -17,9 +17,9 @@ once ATOM's own default (release) was measured to work: see
 from __future__ import annotations
 
 import inspect
-from dataclasses import dataclass
 from pathlib import Path
 
+import pytest
 from atomrl.engine.inference.atom_ray_server import ATOMRayServer
 
 
@@ -36,29 +36,79 @@ _RESOLVED_MODE = object()
 
 
 def test_legacy_draft_kwargs_become_atom_speculative_config() -> None:
-    @dataclass
-    class FakeSpeculativeConfig:
-        method: str
-        model: str
-        num_speculative_tokens: int
+    calls = []
+
+    def build(**kwargs):
+        calls.append(kwargs)
+        return "spec"
 
     kwargs = {
+        "model": "/models/Qwen3-8B-Base",
         "method": "dspark",
         "draft_model": "/models/dspark_qwen3_8b_block7",
         "num_speculative_tokens": 7,
+        "spec_decode_kv_cache_dtype": "bf16",
+        "spec_decode_acceptance_length": 3.5,
     }
 
-    ATOMRayServer._normalize_speculative_config(
-        kwargs, speculative_config_cls=FakeSpeculativeConfig
-    )
+    ATOMRayServer._normalize_speculative_config(kwargs, build_speculative_config=build)
 
-    assert kwargs == {
-        "speculative_config": FakeSpeculativeConfig(
-            method="dspark",
-            model="/models/dspark_qwen3_8b_block7",
-            num_speculative_tokens=7,
+    assert kwargs == {"model": "/models/Qwen3-8B-Base", "speculative_config": "spec"}
+    # ATOM's own builder gets every draft flag the CLI would give it.
+    assert calls == [
+        {
+            "model": "/models/Qwen3-8B-Base",
+            "method": "dspark",
+            "num_speculative_tokens": 7,
+            "draft_model": "/models/dspark_qwen3_8b_block7",
+            "kv_cache_dtype": "bf16",
+            "synthetic_acceptance_length": 3.5,
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"draft_model": "/d"},
+        {"num_speculative_tokens": 3},
+        {"spec_decode_kv_cache_dtype": "fp8"},
+    ],
+)
+def test_draft_flags_without_a_method_are_refused(kwargs) -> None:
+    with pytest.raises(ValueError, match="speculative method"):
+        ATOMRayServer._normalize_speculative_config(
+            {"model": "/m", **kwargs}, build_speculative_config=None
         )
+
+
+def test_unset_spec_decode_flags_need_no_method() -> None:
+    """None is the CLI default for each flag: a config may spell it out."""
+    kwargs = {
+        "model": "/m",
+        "spec_decode_kv_cache_dtype": None,
+        "spec_decode_acceptance_rate": None,
     }
+    ATOMRayServer._normalize_speculative_config(kwargs, build_speculative_config=None)
+    assert kwargs == {"model": "/m"}
+
+
+def test_atom_builder_validates_eagle3_and_mtp_for_the_server() -> None:
+    """The server shares EngineArgs' validation instead of its own subset."""
+    pytest.importorskip("atom.model_engine.arg_utils")
+    with pytest.raises(ValueError, match="--draft-model is required"):
+        ATOMRayServer._normalize_speculative_config(
+            {"model": "/m", "method": "eagle3", "num_speculative_tokens": 3}
+        )
+    with pytest.raises(ValueError, match="not supported with --method mtp"):
+        ATOMRayServer._normalize_speculative_config(
+            {
+                "model": "/m",
+                "method": "mtp",
+                "draft_model": "/d",
+                "num_speculative_tokens": 1,
+            }
+        )
 
 
 def test_no_sleep_pin_is_supplied() -> None:

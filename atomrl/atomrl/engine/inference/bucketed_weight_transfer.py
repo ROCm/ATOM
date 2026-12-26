@@ -145,10 +145,11 @@ async def ensure_async_iterator(iterable):
 def check_bucket_version(metadata: dict, expected_version: int | None) -> None:
     """Reject buckets that do not belong to the sync the receiver was told to expect.
 
-    Equality, not monotonicity: ``_sync_weights_ipc`` runs more than once per
-    ``global_step`` (main loop, the pre-rollout refresh when the engine was
-    sleeping, and the first sync after resume), so the same version
-    legitimately repeats. This mirrors the RDMA path's per-header check.
+    Equality only: every bucket must carry the version this sync was started
+    for, as the RDMA path checks each header. Ordering is the receiver's job,
+    not this check's: ``ATOMRayServer`` refuses a version at or below the one
+    it serves before the first bucket arrives, so a version never repeats
+    there.
 
     ``expected_version=None`` disables the check, which is what keeps senders
     that predate the version field working.
