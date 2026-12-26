@@ -12,8 +12,8 @@ from typing import ClassVar
 import numpy as np
 
 from atom.model_engine.capabilities import (
-    DRAFT_WEIGHT_RELOAD_FEATURE,
     CHECKPOINT_FORMAT_WEIGHT_UPDATE_FEATURE,
+    DRAFT_WEIGHT_RELOAD_FEATURE,
     KV_RELEASE_FEATURE,
     RDMA_WEIGHT_RECEIVE_FEATURE,
     WEIGHT_RELEASE_FEATURE,
