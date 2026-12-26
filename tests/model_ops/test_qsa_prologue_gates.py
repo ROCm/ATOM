@@ -213,9 +213,9 @@ def _qsa(modules):
 
 
 STEPS = {
-    # step: (is_prefill, has QSA metadata)
+    # step: (is_prefill, has QSA metadata); `forward` never asks on a prefill
+    # (`test_qsa_kv_store_guard.py`).
     "decode": (False, True),
-    "prefill": (True, True),
     # The profile run's forward.
     "no-qsa-metadata": (False, False),
 }
@@ -243,7 +243,7 @@ def _step(modules, qa, monkeypatch, step):
 
 
 @pytest.mark.parametrize("step", list(STEPS))
-def test_the_prologue_runs_only_on_decode_steps_with_qsa_metadata(
+def test_the_prologue_runs_only_on_steps_with_qsa_metadata(
     modules, qa, monkeypatch, launches, step
 ):
     layer = _layer(qa)
@@ -255,7 +255,9 @@ def test_the_prologue_runs_only_on_decode_steps_with_qsa_metadata(
     v = torch.zeros(TOKENS, KV_HEADS, DIM, dtype=torch.bfloat16)
     positions = torch.arange(TOKENS)
 
-    out = layer._gqa_prologue(q, k, v, positions, TOKENS)
+    qsa = qa.get_forward_context().attn_metadata.qsa_metadata
+
+    out = layer._gqa_prologue(q, k, v, positions, qsa)
 
     if step != "decode":
         assert out is None and not launches

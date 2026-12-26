@@ -813,9 +813,14 @@ class Qwen4ExpAttention(nn.Module):
         direct = selected_rows is None and not (
             self.may_take_region and takes_region(num_tokens)
         )
-        query = None
+        query = forward_context = None
         if self.is_gqa_prologue_fused and direct and rows is None:
-            query = self._gqa_prologue(q, k, value, positions, num_tokens)
+            # The step's context, read once here and handed to `_core_rows`.
+            forward_context = get_forward_context()
+            if not forward_context.context.is_prefill:
+                query = self._gqa_prologue(
+                    q, k, value, positions, forward_context.attn_metadata.qsa_metadata
+                )
         if query is not None:
             # The prologue wrote K / V to the cache, the only reader of a
             # decode step's normalized key: `_core_rows` stores nothing.
@@ -838,7 +843,7 @@ class Qwen4ExpAttention(nn.Module):
             num_tokens = selected_rows.shape[0]
         elif direct:
             attn_out = self._core_rows(
-                query, key, value, hidden_states, positions, rows
+                query, key, value, hidden_states, positions, rows, forward_context
             )
         elif rows is None:
             attn_out = _qsa_core_region(
@@ -855,15 +860,12 @@ class Qwen4ExpAttention(nn.Module):
         gated = sigmoid_mul(attn_out.reshape(num_tokens, -1), gate)
         return self.o_proj(gated)
 
-    def _gqa_prologue(self, q, k, value, positions, num_tokens):
+    def _gqa_prologue(self, q, k, value, positions, qsa):
         """On a layer with `is_gqa_prologue_fused` (an FP8 KV cache, gfx950),
         a decode step's Gemma RMSNorm of the Q / K heads, mRoPE and FP8 K/V
-        cache write in one launch: the rotated query, or None on a prefill
-        or profile step, where the separate kernels run."""
-        forward_context = get_forward_context()
-        if forward_context.context.is_prefill:
-            return None
-        qsa = forward_context.attn_metadata.qsa_metadata
+        cache write in one launch: the rotated query, or None on a profile
+        step (no `qsa` metadata), where the separate kernels run. `forward`
+        calls it on decode steps only."""
         if qsa is None:
             return None
         return qsa_gqa_prologue_fp8(
@@ -875,7 +877,7 @@ class Qwen4ExpAttention(nn.Module):
             self.q_norm.variance_epsilon,
             self.rotary_emb,
             positions,
-            qsa.for_tokens(num_tokens).slot_mapping,
+            qsa.for_tokens(q.shape[0]).slot_mapping,
             self.k_cache,
             self.k_scale_cache,
             self.v_cache,
@@ -900,11 +902,22 @@ class Qwen4ExpAttention(nn.Module):
             rows=rows,
         )
 
-    def _core_rows(self, query, key, value, hidden_states, positions, rows=None):
+    def _core_rows(
+        self,
+        query,
+        key,
+        value,
+        hidden_states,
+        positions,
+        rows=None,
+        forward_context=None,
+    ):
         """`_core` over rows its metadata covers, every one of them. `key`
-        None: `_gqa_prologue` already wrote K / V."""
+        None: `_gqa_prologue` already wrote K / V. `forward_context`: the
+        step's, where `forward` already read it."""
         num_tokens = hidden_states.shape[0]
-        forward_context = get_forward_context()
+        if forward_context is None:
+            forward_context = get_forward_context()
         qsa = forward_context.attn_metadata.qsa_metadata
         if qsa is None:
             attn_out = self._profile_attention(

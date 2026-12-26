@@ -375,7 +375,16 @@ class _ForwardLayer:
         self.cores.append((query, key, value, hidden_states, positions, rows))
         return torch.ones_like(query)
 
-    def _core_rows(self, query, key, value, hidden_states, positions, rows=None):
+    def _core_rows(
+        self,
+        query,
+        key,
+        value,
+        hidden_states,
+        positions,
+        rows=None,
+        forward_context=None,
+    ):
         self.direct.append((query, key, value, hidden_states, positions, rows))
         return torch.ones_like(query)
 
@@ -476,25 +485,34 @@ def test_a_qsa_layer_that_cannot_record_calls_its_core_directly(
 
 
 @pytest.mark.parametrize(
-    "rows, is_fused, asks",
-    [(None, True, True), ("shard", True, False), (None, False, False)],
-    ids=["fused", "row-cut", "never-fused"],
+    "rows, is_fused, is_prefill, asks",
+    [
+        (None, True, False, True),
+        (None, True, True, False),
+        ("shard", True, False, False),
+        (None, False, False, False),
+    ],
+    ids=["fused", "fused-prefill", "row-cut", "never-fused"],
 )
 def test_a_fused_decode_prologue_hands_its_query_to_the_core(
-    monkeypatch, m, rows, is_fused, asks
+    monkeypatch, m, rows, is_fused, is_prefill, asks
 ):
     """When `_gqa_prologue` normed, rotated and stored a step (a decode with
     an FP8 KV cache), `forward` hands its query to `_core_rows` with no key,
-    and runs neither the separate norm nor mRoPE. A sequence-parallel row cut,
-    and a layer `bind_caches` did not fuse, never ask for the prologue."""
+    and runs neither the separate norm nor mRoPE. A prefill, a
+    sequence-parallel row cut and a layer `bind_caches` did not fuse never ask
+    for the prologue."""
     _qsa_forward_step(monkeypatch, m, "eager")
+    metadata = object()
+    _step(monkeypatch, m, _prefill(8, is_prefill=is_prefill), qsa_metadata=metadata)
     layer = _ForwardLayer(may_take_region=False)
     layer.is_gqa_prologue_fused = is_fused
     fused = torch.full((8, H, D), 3.0)
     asked = []
 
-    def prologue(q, k, value, positions, num_tokens):
-        asked.append(num_tokens)
+    def prologue(q, k, value, positions, qsa):
+        assert qsa is metadata
+        asked.append(q.shape[0])
         return fused
 
     def separate(*args):

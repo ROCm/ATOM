@@ -216,6 +216,10 @@ def _prologue_cases(modules):
             {"q": torch.zeros(TOKENS, 2 * HEADS * DIM, dtype=bf16)[:, ::2]},
             "contiguous in the head dim",
         ),
+        "k-strided-dim": (
+            {"k": torch.zeros(TOKENS, 2 * KV_HEADS * DIM, dtype=bf16)[:, ::2]},
+            "contiguous in the head dim",
+        ),
         "v-strided-dim": (
             {"v": torch.zeros(TOKENS, KV_HEADS, 2 * DIM, dtype=bf16)[..., ::2]},
             "contiguous in the head dim",
@@ -303,6 +307,7 @@ CASE_NAMES = [
     "k-heads",
     "v-tokens",
     "q-strided-dim",
+    "k-strided-dim",
     "v-strided-dim",
     "q-weight",
     "k-weight",
