@@ -465,6 +465,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DP_IDLE_WHEN_BLOCKED": lambda: _optional_flag_env(
         "ATOM_DP_IDLE_WHEN_BLOCKED"
     ),
+    # 1: the engine queues a step's stream outputs for the output thread from
+    # inside postprocess, before it frees the finished requests' blocks
+    # (engine_core.StreamSender). Off until a same-node A/B shows a gain.
+    "ATOM_STREAM_BEFORE_FREE": lambda: _flag_env("ATOM_STREAM_BEFORE_FREE", "0"),
     # --- DP prefill cost balancing (DP attention with more than one rank) ---
     # Under DP attention every rank prefills in the same lockstep step and the
     # step lasts as long as the slowest rank. With the same token budget, a rank

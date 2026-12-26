@@ -114,6 +114,59 @@ def yield_gil() -> None:
     time.sleep(0)
 
 
+# How long `StreamSender` waits for the sender to take a finished step's
+# outputs. Past it the free goes ahead and the outputs follow it. A cap on
+# the engine thread's stall, not a measured value.
+STREAM_HANDOFF_TIMEOUT_S = 0.002
+
+
+class StreamSender:
+    """`stream_output_queue` under ATOM_STREAM_BEFORE_FREE: puts each step's
+    stream outputs straight on `output_queue` and lets the sender run.
+
+    `postprocess` queues a step's outputs and only then frees the blocks of the
+    requests that step finished, one `BlockPool.free_many` call a request whose
+    time grows with its block count. Parked in a local queue until
+    `postprocess` returned, a finished request's last chunk waited out its own
+    free. Here it is enqueued before the free, and the engine waits up to
+    `STREAM_HANDOFF_TIMEOUT_S` for the sender to take it; a sender still busy
+    past that sends it after the free. The socket send itself is not waited
+    for. Only the stream outputs move: the finished `Sequence`s are still
+    queued after `postprocess`, which mutates them, so scheduler state at the
+    next `schedule()` is unchanged.
+    """
+
+    __slots__ = ("output_queue",)
+
+    def __init__(self, output_queue):
+        self.output_queue = output_queue
+
+    def empty(self) -> bool:
+        # Nothing is parked: the engine's drains after `postprocess` find none.
+        return True
+
+    def put_nowait(self, stream_outputs) -> None:
+        self.output_queue.put_nowait(("STREAM", stream_outputs))
+        # A free follows only a step that finished something; a handoff on
+        # every decode step would cost tens of microseconds for nothing.
+        if any(output.finished for _, output in stream_outputs):
+            # One yield is a race: a sender not yet waiting for the GIL misses
+            # it and then sits a switch interval behind the free.
+            # FIFO, and the engine thread (blocked here) is the queue's producer:
+            # it is empty exactly when this message and those ahead of it are taken.
+            deadline = time.monotonic() + STREAM_HANDOFF_TIMEOUT_S
+            while self.output_queue.qsize() and time.monotonic() < deadline:
+                yield_gil()
+
+
+def stream_output_sink(output_queue):
+    """Where `postprocess` puts a step's stream outputs: a local queue the
+    engine drains after it returns, or `StreamSender`."""
+    if envs.ATOM_STREAM_BEFORE_FREE:
+        return StreamSender(output_queue)
+    return queue.Queue()
+
+
 # Upper bound on the drain that runs after the loop exits. A peer that died
 # mid-transfer leaves a completion that never arrives; exiting late beats
 # never exiting.
@@ -200,9 +253,8 @@ class EngineCore:
         self._wake_event = threading.Event()
         self.input_queue = queue.Queue[Sequence]()
         self.output_queue = queue.Queue[list[Sequence]]()
-        self.stream_output_queue = (
-            queue.Queue()
-        )  # Queue for streaming intermediate outputs
+        # Streaming intermediate outputs (`stream_output_sink`).
+        self.stream_output_queue = stream_output_sink(self.output_queue)
         # Queue for utility commands (processed in busy_loop to avoid thread contention)
         self.utility_queue = queue.Queue()
         self._has_pending_utility = (

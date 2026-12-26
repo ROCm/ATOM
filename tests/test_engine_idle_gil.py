@@ -10,13 +10,21 @@ request's last chunk -- otherwise waits out CPython's switch interval (5 ms).
 """
 
 import queue
+import threading
+import time
 from types import SimpleNamespace
 
 from aiter_stub import stubbed_aiter
+from conftest import MockConfig
+from test_dwdp import _engine_core, ec
+
+from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
+from atom.model_engine.sequence import Sequence
+from atom.sampling_params import SamplingParams
 
 with stubbed_aiter():
     from atom.model_engine import engine_core
-    from atom.model_engine.engine_core import EngineCore
+    from atom.model_engine.engine_core import EngineCore, StreamSender
 
 
 def _idle_engine(passes):
@@ -77,3 +85,166 @@ def test_postprocess_yields_after_queuing_its_outputs(monkeypatch):
     # The last chunk and the finished list are queued before the sender is
     # handed the GIL.
     assert events == ["STREAM", "finished", "yield"]
+
+
+def _output(finished):
+    return SimpleNamespace(finished=finished)
+
+
+def test_stream_sink_follows_the_switch(monkeypatch):
+    out = queue.Queue()
+    monkeypatch.delenv("ATOM_STREAM_BEFORE_FREE", raising=False)
+    assert type(engine_core.stream_output_sink(out)) is queue.Queue
+    monkeypatch.setenv("ATOM_STREAM_BEFORE_FREE", "1")
+    assert isinstance(engine_core.stream_output_sink(out), StreamSender)
+
+
+def test_stream_sender_does_not_yield_on_a_step_that_finished_nothing(
+    monkeypatch,
+):
+    # No free follows such a step: a handoff would be a GIL round trip for nothing.
+    yields = []
+    monkeypatch.setattr(engine_core, "yield_gil", lambda: yields.append(True))
+    out = queue.Queue()
+
+    StreamSender(out).put_nowait([(1, _output(False)), (2, _output(False))])
+
+    assert yields == []
+    assert out.get_nowait()[0] == "STREAM"
+
+
+def test_stream_sender_gives_up_on_a_sender_that_never_takes(monkeypatch):
+    # Nothing reads this queue: the free still goes ahead after a bounded wait.
+    monkeypatch.setattr(engine_core, "STREAM_HANDOFF_TIMEOUT_S", 0.05)
+    out = queue.Queue()
+    put = threading.Thread(
+        target=StreamSender(out).put_nowait,
+        args=([(1, _output(True))],),
+        daemon=True,
+    )
+    put.start()
+    put.join(timeout=5)
+
+    assert not put.is_alive()
+    assert out.qsize() == 1
+
+
+def _pool_state(kv):
+    return (
+        sorted(kv._free),
+        sorted(kv._used),
+        [(block.ref_count, block.hash) for block in kv.blocks],
+    )
+
+
+def _scheduler():
+    return Scheduler(
+        MockConfig(
+            kv_cache_block_size=4,
+            num_kvcache_blocks=64,
+            enable_prefix_caching=True,
+            max_num_batched_tokens=64,
+            max_model_len=64,
+        )
+    )
+
+
+def _run_turn(sched, finish):
+    """Prefill a 22-token prompt, decode two tokens, then sample EOS (2) in a
+    step handed to `finish(seqs, fwd_out, batch)`. Returns the seq."""
+    seq = Sequence(
+        list(range(10, 32)), 4, sampling_params=SamplingParams(max_tokens=16)
+    )
+    sched.add(seq)
+    for token in (40, 41):
+        batch, seqs = sched.schedule()
+        out = ScheduledBatchOutput([seq.id], [(token,)], None, None, None)
+        sched.postprocess(list(seqs.values()), out, batch=batch)
+    batch, seqs = sched.schedule()
+    finish(seqs, ScheduledBatchOutput([seq.id], [(2,)], None, None, None), batch)
+    return seq
+
+
+class _TakenQueue(queue.Queue):
+    """Records each item inside the locked dequeue, so a reader paused right
+    after `get()` cannot hide that it already took an item."""
+
+    def _init(self, maxsize):
+        super()._init(maxsize)
+        self.taken = []
+
+    def _get(self):
+        item = super()._get()
+        self.taken.append(item)
+        return item
+
+
+def test_finished_step_is_sent_before_its_blocks_are_freed(monkeypatch):
+    monkeypatch.setattr(engine_core, "STREAM_HANDOFF_TIMEOUT_S", 5.0)
+    sched = _scheduler()
+    output_queue = _TakenQueue()
+    core = EngineCore.__new__(EngineCore)
+    core._report_backlog = False
+    core.scheduler = sched
+    core.output_queue = output_queue
+    core.stream_output_queue = StreamSender(output_queue)
+    core.runner_mgr = None
+    core._release_request_resources = lambda seqs: None
+
+    def sender():
+        while output_queue.get() is not None:
+            time.sleep(0.01)  # a slow sender, paused right after each removal
+
+    reader = threading.Thread(target=sender, daemon=True)
+    reader.start()
+
+    seen_at_free = []
+    deallocate = sched.block_manager.deallocate
+
+    def recording_deallocate(seq):
+        seen_at_free.append(list(output_queue.taken))
+        deallocate(seq)
+
+    monkeypatch.setattr(sched.block_manager, "deallocate", recording_deallocate)
+    seq = _run_turn(
+        sched, lambda seqs, out, batch: core._postprocess(seqs.values(), out, batch)
+    )
+    output_queue.put(None)
+    reader.join(timeout=5)
+
+    # The sender already holds the terminal chunk when the free starts.
+    (before_free,) = seen_at_free
+    assert [item[0] for item in before_free] == ["STREAM"]
+    ((seq_id, output),) = before_free[0][1]
+    assert seq_id == seq.id and output.finished
+    # The finished seq itself still follows the free, which mutates it.
+    assert output_queue.taken[-2:] == [[seq], None]
+
+    # Same tokens and the same pool as the default path.
+    reference = _scheduler()
+    parked = queue.Queue()
+    _run_turn(
+        reference,
+        lambda seqs, out, batch: reference.postprocess(
+            list(seqs.values()), out, stream_output_queue=parked, batch=batch
+        ),
+    )
+    ((_, ref_output),) = parked.get_nowait()
+    assert (output.output_tokens, output.finish_reason) == (
+        ref_output.output_tokens,
+        ref_output.finish_reason,
+    )
+    assert _pool_state(sched.block_manager.kv) == _pool_state(
+        reference.block_manager.kv
+    )
+
+
+def test_engine_core_init_wires_the_switch(monkeypatch):
+    monkeypatch.setenv("ATOM_STREAM_BEFORE_FREE", "1")
+    core, _ = _engine_core(monkeypatch)
+    assert isinstance(core.stream_output_queue, ec.StreamSender)
+    assert core.stream_output_queue.output_queue is core.output_queue
+
+    monkeypatch.setenv("ATOM_STREAM_BEFORE_FREE", "0")
+    core, _ = _engine_core(monkeypatch)
+    assert type(core.stream_output_queue) is queue.Queue
