@@ -109,6 +109,7 @@ def producer(pp_rank=0, pp_size=1, num_tokens=10):
     c.transfer_engine = MemoryEngine()
     c._notify_transfer_result = MagicMock()
     c._cuda_device = 0
+    c._gather_slot = None  # No staged state slot: nothing to order.
     src = (ctypes.c_ubyte * 48)(*range(1, 49))
     dst = [(ctypes.c_ubyte * 48)() for _ in range(pp_size)]
     c.kv_caches_base_addr = [ctypes.addressof(src)]
