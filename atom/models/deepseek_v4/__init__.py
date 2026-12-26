@@ -68,7 +68,8 @@ from atom.model_loader.loader import WeightsMapper
 from atom.model_loader.weight_utils import local_model_dir, safetensors_weight_map
 
 # Side-effect import: registers `torch.ops.aiter.maybe_dual_stream_forward`
-# (shared with deepseek_v2) and `torch.ops.aiter.indexer_score_topk` (V4-only).
+# (shared with deepseek_v2), `torch.ops.aiter.maybe_dual_stream_forward_mxfp8`,
+# and `torch.ops.aiter.indexer_score_topk` (V4-only).
 # MoE.forward dispatches via the former so torch.compile/Dynamo treats stream
 # code as opaque; Indexer.forward_batched dispatches via the latter to hide
 # its dynamic-shape internals from Dynamo / fake-tensor mode.
@@ -3317,15 +3318,12 @@ class MoE(nn.Module):
         return self.gate(x)  # [num_tokens, n_routed_experts]
 
     def takes_mxfp8_input(self) -> bool:
-        """Whether ``single_stream_moe_forward`` can take the MXFP8 pair of its
-        rows for the shared expert: one that reads it
-        (`Expert.reads_mxfp8_input`), on the layer's own stream (the
-        dual-stream and comm-fused ops carry the BF16 rows alone)."""
+        """Whether this MoE layer can take the MXFP8 pair of its rows for the
+        shared expert: one that reads it (`Expert.reads_mxfp8_input`), on both
+        the single-stream and dual-stream/comm-fused paths."""
         return (
             self.shared_experts is not None
             and self.shared_experts.reads_mxfp8_input()
-            and not self._use_dual_stream
-            and not self._use_comm_fused_dispatch
         )
 
     def routed_with_shared_mxfp8(
@@ -3473,9 +3471,21 @@ class MoE(nn.Module):
             prefix=f"{self.prefix}.combine_outputs",
         )
 
+    def _shared_expert_forward(
+        self,
+        x: torch.Tensor,
+        x_fp8: torch.Tensor | None = None,
+        x_scale: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if x_fp8 is None:
+            return self.shared_experts.forward(x)
+        return self.shared_experts.forward(x, x_fp8=x_fp8, x_scale=x_scale)
+
     def dual_stream_moe_forward(
         self,
         x: torch.Tensor,  # [num_tokens, dim]
+        x_fp8: torch.Tensor | None = None,  # x's MXFP8 pair for the shared
+        x_scale: torch.Tensor | None = None,  # expert (`takes_mxfp8_input`)
     ) -> torch.Tensor:  # [num_tokens, dim]
         """Run shared_experts on `alt_stream` in parallel with routed_experts
         on the current stream, the routed chain captured first (as in V2 and
@@ -3483,9 +3493,19 @@ class MoE(nn.Module):
         alt_stream's completion before combining, unless the routed combine adds
         the shared output itself (`FusedMoE.combine_accepts_shared`): then only
         the combine waits for it.
+
+        When ``x_fp8`` / ``x_scale`` are supplied (written on ``routed_stream``
+        by the preceding FFN seam), ``alt_stream.wait_stream(routed_stream)``
+        orders the read after the write and ``record_stream(self.alt_stream)``
+        keeps both buffers alive on the caching allocator until ``alt_stream``
+        finishes reading them.
         """
         routed_stream = torch.cuda.current_stream(x.device)
         self.alt_stream.wait_stream(routed_stream)
+        if x_fp8 is not None:
+            assert x_scale is not None, "x_scale must accompany x_fp8"
+            x_fp8.record_stream(self.alt_stream)
+            x_scale.record_stream(self.alt_stream)
         if self.experts.combine_accepts_shared(x.shape[0]):
             # The router GEMM is issued on the routed stream BEFORE the shared
             # expert. Under graph replay the fork's first-captured branch keeps
@@ -3495,7 +3515,7 @@ class MoE(nn.Module):
             # per layer). Same kernels on the same inputs; only capture order.
             router_logits = self.router_logits(x)
             with torch.cuda.stream(self.alt_stream):
-                shared = self.shared_experts.forward(x)
+                shared = self._shared_expert_forward(x, x_fp8, x_scale)
                 shared_ready = torch.cuda.Event()
                 shared_ready.record(self.alt_stream)
             shared.record_stream(routed_stream)
@@ -3508,7 +3528,7 @@ class MoE(nn.Module):
         def produce_shared(output_rows):
             nonlocal shared_produced
             with torch.cuda.stream(self.alt_stream):
-                shared = self.shared_experts.forward(x)
+                shared = self._shared_expert_forward(x, x_fp8, x_scale)
                 if shared.shape[0] != output_rows:
                     padded = shared.new_zeros((output_rows, *shared.shape[1:]))
                     padded[: shared.shape[0]].copy_(shared)
@@ -3541,7 +3561,7 @@ class MoE(nn.Module):
                 )
             return routed
         with torch.cuda.stream(self.alt_stream):
-            shared = self.shared_experts.forward(x)
+            shared = self._shared_expert_forward(x, x_fp8, x_scale)
         routed_stream.wait_stream(self.alt_stream)
         return self.combine_outputs(
             routed, shared, prefix=f"{self.prefix}.combine_outputs"
@@ -3550,6 +3570,8 @@ class MoE(nn.Module):
     def forward(
         self,
         x: torch.Tensor,  # [num_tokens, dim]  hidden state (post ffn_norm)
+        x_fp8: torch.Tensor | None = None,  # x's MXFP8 pair for the shared
+        x_scale: torch.Tensor | None = None,  # expert (`takes_mxfp8_input`)
     ) -> torch.Tensor:  # [num_tokens, dim]
         # Hash-layer routing reads `input_ids` from forward_context.context
         # inside `_hash_topk` (FusedMoE.custom_routing_function callback);
@@ -3559,8 +3581,16 @@ class MoE(nn.Module):
         ), f"MoE expects 2D [num_tokens, {self.dim}], got {tuple(x.shape)}"
         if self._use_dual_stream or self._use_comm_fused_dispatch:
             # Keep stream and comm-fused dispatch opaque to torch.compile.
+            if x_fp8 is not None:
+                assert x_scale is not None, "x_scale must accompany x_fp8"
+                return torch.ops.aiter.maybe_dual_stream_forward_mxfp8(
+                    x,
+                    x_fp8.view(torch.uint8),
+                    x_scale.view(torch.uint8),
+                    self.prefix,
+                )
             return torch.ops.aiter.maybe_dual_stream_forward(x, self.prefix)
-        return self.single_stream_moe_forward(x)
+        return self.single_stream_moe_forward(x, x_fp8, x_scale)
 
 
 @dataclass
