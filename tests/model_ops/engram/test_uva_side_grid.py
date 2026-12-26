@@ -281,10 +281,23 @@ def test_the_vllm_fork_keeps_the_default_grid(streams, monkeypatch):
     # vLLM itself is not needed: without it the capture break is the identity
     with atom_without_aiter() as load:
         overrides = load("atom.plugin.vllm.v41_core_overrides")
-    s = _staging(32)
-    overrides._prefetch(s, 4)  # the undecorated fork the plugin installs
+    monkeypatch.setattr(staging_mod.torch.cuda, "Stream", lambda *args: Mock())
+    monkeypatch.setattr(staging_mod.torch.cuda, "Event", lambda *args: Mock())
+    monkeypatch.setattr(staging_mod, "UvaGather", lambda *args: Mock())
+    uva = SimpleNamespace(
+        host=_host(),
+        hash_tables=SimpleNamespace(ngram=3),
+        row_ids=torch.zeros(2, 4, dtype=torch.int64),
+    )
+    s = staging_mod.EngramStaging(uva)
+    s._snapshot = Mock()
+    s._advance_cursor = Mock()
+    s._prefetch = types.MethodType(overrides._prefetch, s)
+    overrides.VllmEngramStaging.start(s, 4)
     s.stream.wait_stream.assert_called_once_with(streams)
     assert _cap(s) == 0
+    for layer in s.host.layer_ids:
+        s.done[layer].record.assert_called_once_with(s.stream)
 
 
 # --- the TP reassembly: side-stream collective or the main stream -----------
@@ -330,3 +343,92 @@ def test_a_side_stream_staging_keeps_the_private_collective_default(
     s._init_collective()
     private_collective.assert_called_once()
     assert staging_mod.EngramStaging.__init__.__defaults__ == (True,)
+
+
+# --- per-layer done events: skipped inline, kept when forked -----------------
+
+
+def _staging_for_events(with_collective):
+    s = _staging(32)
+    s.lookup = torch.arange(2 * 4 * 3, dtype=torch.float32)
+    if with_collective:
+        s.collective = Mock()
+        s.gathered = torch.zeros(2 * 4 * 3, dtype=torch.float32)
+    return s
+
+
+@pytest.mark.parametrize(
+    "single, prefill, expect_inline",
+    [(False, False, True), (True, True, True), (False, True, False)],
+)
+@pytest.mark.parametrize("with_collective", [False, True])
+def test_per_layer_done_events_follow_inline_mode(
+    streams, monkeypatch, single, prefill, expect_inline, with_collective
+):
+    _context(monkeypatch, single=single, prefill=prefill)
+    s = _staging_for_events(with_collective)
+    s.start(4)
+    assert s._inline is expect_inline
+    if with_collective:
+        s.collective.all_gather_reg.assert_called_once()
+    else:
+        assert torch.equal(s.host.buffers[2].gpu, s._rows(4)[0])
+        assert torch.equal(s.host.buffers[5].gpu, s._rows(4)[1])
+    for layer in s.host.layer_ids:
+        if expect_inline:
+            s.done[layer].record.assert_not_called()
+        else:
+            s.done[layer].record.assert_called_once_with(s.stream)
+        s.consume(layer, 4)
+    if expect_inline:
+        s.stream.wait_stream.assert_not_called()
+        streams.wait_event.assert_not_called()
+        s.join()
+        streams.wait_stream.assert_not_called()
+    else:
+        s.stream.wait_stream.assert_called_once_with(streams)
+        assert [c.args[0] for c in streams.wait_event.call_args_list] == [
+            s.done[2],
+            s.done[5],
+        ]
+        s.join()
+        streams.wait_stream.assert_called_once_with(s.stream)
+        for layer in s.host.layer_ids:
+            s.done[layer].record.reset_mock()
+        s._lookup(4, streams)
+        for layer in s.host.layer_ids:
+            s.done[layer].record.assert_called_once_with(streams)
+
+
+def test_inline_tp_fallback_gathers_without_done_events(streams, monkeypatch):
+    _context(monkeypatch, single=False, prefill=False)
+    s = _staging_for_events(False)
+    gathered = torch.arange(24, dtype=torch.float32).view(4, 6)
+    s.host._tp_group = SimpleNamespace(all_gather=Mock(return_value=gathered))
+    s.host.embed_width = 6
+    s.host.buffers[2].gpu = torch.zeros(4, 6)
+    s.start(4)
+    assert s._inline
+    s.consume(2, 4)
+    s.done[2].record.assert_not_called()
+    streams.wait_event.assert_not_called()
+    s.host._tp_group.all_gather.assert_called_once()
+    assert torch.equal(s.host.buffers[2].gpu, gathered)
+
+
+def test_alternating_inline_and_forked_steps_toggle_done_events(streams, monkeypatch):
+    s = _staging_for_events(False)
+    _context(monkeypatch, single=False, prefill=False)
+    s.start(4)
+    s.consume(2, 4)
+    s.join()
+    s.done[2].record.assert_not_called()
+    streams.wait_event.assert_not_called()
+
+    _context(monkeypatch, single=False, prefill=True)
+    s.start(4)
+    s.consume(2, 4)
+    s.join()
+    s.done[2].record.assert_called_once_with(s.stream)
+    streams.wait_event.assert_called_once_with(s.done[2])
+    streams.wait_stream.assert_called_once_with(s.stream)
