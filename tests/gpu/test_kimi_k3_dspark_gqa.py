@@ -32,13 +32,15 @@ def test_gqa_draft_rope_is_the_drafts_own(monkeypatch):
     not the target's theta 50000 / x32. A wrong rope loads clean and only
     moves acceptance."""
     from atom.model_ops import layernorm, linear
+    from atom.models import dspark_gqa
     from atom.models import kimi_k3_dspark_gqa as mod
 
     group = types.SimpleNamespace(rank_in_group=0, world_size=1)
     monkeypatch.setattr(linear, "get_tp_group", lambda: group)
     monkeypatch.setattr(layernorm, "get_tensor_model_parallel_world_size", lambda: 1)
     calls = []
-    monkeypatch.setattr(mod, "get_rope", lambda *a, **k: calls.append((a, k)))
+    # The attention is the shared GQA backbone's, which builds the rope.
+    monkeypatch.setattr(dspark_gqa, "get_rope", lambda *a, **k: calls.append((a, k)))
 
     def rope_of(cfg):
         calls.clear()
@@ -80,10 +82,11 @@ def test_gqa_context_write_clamps_verify_rows_to_the_rope_cache(monkeypatch):
     the default `max_model_len`; they are roped at its last row, and the
     target's positions are left as they were."""
     from atom.models import kimi_k3_dspark_gqa as mod
+    from atom.models.dspark_draft import DSparkDraftModel
 
     seen = {}
     monkeypatch.setattr(
-        mod.DSparkDraftModel,
+        DSparkDraftModel,
         "write_context_kv",
         lambda self, taps, positions, slots=None, pcp_num_tokens=None: seen.update(
             taps=taps, positions=positions, pcp_num_tokens=pcp_num_tokens

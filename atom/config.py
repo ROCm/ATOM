@@ -1522,6 +1522,11 @@ def _validate_dspark_draft_compatibility(
                 f"the target {config_field} ({target_value})."
             )
 
+    # Layer outputs only: unlike the Kimi GQA drafts, a Qwen3 DSpark draft has
+    # no -1 (embedding) tap. Intended: the AtomRL co-trainer captures and
+    # accepts decoder-layer outputs only (`draft_trainer._validate_geometry`
+    # rejects ids < 0), so a -1 tap here would serve a feature the draft was
+    # never trained on. Lift both together if an embedding tap is wanted.
     target_layers = getattr(target_geometry, "num_hidden_layers", None)
     tap_ids = getattr(draft_config, "dspark_target_layer_ids", ())
     if target_layers is not None and any(

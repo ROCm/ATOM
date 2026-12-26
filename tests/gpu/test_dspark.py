@@ -2264,8 +2264,12 @@ def _non_mla_draft(monkeypatch, module, cls_name, *, dcp, max_model_len, block_s
             lambda: _DRAFT_TP,
             raising=False,
         )
+    # The GQA drafts build their rope in the shared backbone (`dspark_gqa`).
+    rope_owner = importlib.import_module(
+        "atom.models.dspark_gqa" if hasattr(mod, "DSparkGQADraft") else module
+    )
     monkeypatch.setattr(
-        mod,
+        rope_owner,
         "get_rope",
         lambda *a, **k: types.SimpleNamespace(cos_cache=torch.zeros(max_model_len, 1)),
     )
