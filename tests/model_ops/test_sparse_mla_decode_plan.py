@@ -418,16 +418,17 @@ def test_fewer_query_rows_rebuild_into_the_fallback_set(runtime, max_q):
     assert len(runtime["calls"]) == 2
 
 
+@pytest.mark.parametrize("head_split", [False, True])
 @pytest.mark.parametrize("max_q", [1, 8])
 def test_a_layer_whose_indexer_wrote_the_template_ranges_skips_the_patch(
-    runtime, monkeypatch, max_q
+    runtime, monkeypatch, max_q, head_split
 ):
     """`decode_template_target` names the work items the layer's decode
     patches; a launch that wrote their ranges marks the step (`mark_written`),
     and the decode takes the mark and reads the template as written. The next
     layer, unmarked, patches again."""
     monkeypatch.setattr(stub_work_plan, "WRITER_ACTIVE", False)
-    _, md, layer = setup(runtime, 16, max_q)
+    _, md, layer = setup(runtime, 16, max_q, head_split=head_split)
     patched = []
     patch = runtime["patch_work_kv_ranges"]
 
@@ -443,6 +444,7 @@ def test_a_layer_whose_indexer_wrote_the_template_ranges_skips_the_patch(
     info, items, groups = stub_work_plan.decode_template_target(md, 16)
     prefix = "sparse_mtp_" if max_q > 1 else ""
     assert info is getattr(md, f"{prefix}work_info_set")
+    assert (items, groups) == ((64, 4) if head_split else (16, 1))
     # what the decode patched: the template's items, its row groups
     ((patched_info, _, _, rows, *head_groups),) = patched
     assert patched_info is info and (rows, *(head_groups or [1])) == (items, groups)
