@@ -664,7 +664,6 @@ ABI_BLOCK = {
         "step": {
             "STOP_OFF": 128,
             "IXR_OFF": 17,
-            "plog_extra_by_rows": {"6": 3, "12": 5},
         },
         "tail": {"TAIL_N": 9},
     },
@@ -755,19 +754,71 @@ def test_constants_sections(abi):
 def test_step_derived_forms(abi):
     step = abi.K["step"]
     assert step.stop_off() == 128 and step.stop_off(6) == 128
-    assert step.plog_extra(12) == 5 and step.plog_extra("6") == 3
     assert step.IXR_OFF == 17
-    with pytest.raises(MonoUnsupported, match="plog_extra_by_rows"):
-        step.plog_extra(7)
-    # past the widest listed width (a TP8 table lists only 6 rows): its entry
-    assert step.plog_extra(96) == 5
 
 
-def test_step_plog_extra_single_width(tmp_path, monkeypatch):
-    block = json.loads(json.dumps(ABI_BLOCK))
-    block["kernels"]["step"]["plog_extra_by_rows"] = {"6": 3}
-    step = _load(tmp_path, monkeypatch, block).K["step"]
-    assert step.plog_extra(6) == 3 and step.plog_extra(48) == 3
+def _shipped(monkeypatch, tp):
+    """``abi`` and ``buffers`` of this package over its own prebuilt directory, at TP ``tp``."""
+    pkg = "atom.models.deepseek_v41.mono.gfx1250"
+    # before the stub: the package stays imported, and its config keeps the row limit of the TP it was imported under
+    package = importlib.import_module(pkg)
+    _stub_config(monkeypatch, tp)
+    for name in ("abi", "buffers"):
+        path = os.path.join(os.path.dirname(ABI_PY), name + ".py")
+        spec = importlib.util.spec_from_file_location(f"{pkg}.{name}", path)
+        mod = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, spec.name, mod)
+        # ``from <package> import abi`` reads the package's attribute first: this one, not an earlier test's
+        monkeypatch.setattr(package, name, mod, raising=False)
+        spec.loader.exec_module(mod)
+    return (sys.modules[f"{pkg}.{n}"] for n in ("abi", "buffers"))
+
+
+@pytest.mark.parametrize("tp", [4, 8])
+def test_shipped_scratch_holds_the_tag_words(monkeypatch, tp):
+    # the objects this package ships keep tag words behind qr8's rows: a buffer of the rows alone is written past its end
+    abi, buffers = _shipped(monkeypatch, tp)
+    attention = abi.K["attention"]
+    size = buffers.scratch_bytes(43)["qr8"]
+    assert size == attention.QR8_BYTES > abi.dims.T_MAX * attention.QL
+
+
+@pytest.mark.parametrize("tp", [4, 8])
+def test_shipped_size_table_covers_every_scratch_name(monkeypatch, tp):
+    abi, buffers = _shipped(monkeypatch, tp)
+    table = abi.constants()["scratch_bytes"]
+    for roles in ("FPTRS_ROLE", "ATAB_ROLE", "TPTRS_ROLE", "CTPTRS_ROLE", "LKEYS_ROLE"):
+        for name, role in getattr(buffers, roles).items():
+            if role == buffers.SCRATCH and name != "engemb":  # bound to the dummy
+                assert table[name] > 0, name
+    assert set(buffers.scratch_bytes(43)) == set(table) - set(buffers.TABLES_OWN)
+    assert set(buffers.TABLES_OWN) <= set(table)
+
+
+@pytest.mark.parametrize(
+    "drop, match",
+    [
+        (None, "no scratch_bytes table"),
+        ("plog", "no size for .'plog'."),  # a buffer the runner allocates
+        ("ilog", "no size for .'ilog'."),  # one the step tables allocate
+        ("cnt", "no size for .'cnt'."),
+    ],
+)
+def test_an_incomplete_size_table_is_refused(monkeypatch, drop, match):
+    abi, buffers = _shipped(monkeypatch, 4)
+    block = dict(abi.constants())
+    table = block.pop("scratch_bytes")
+    if drop:
+        block["scratch_bytes"] = {n: b for n, b in table.items() if n != drop}
+    monkeypatch.setattr(abi, "_C", block)
+    with pytest.raises(MonoUnsupported, match=match):
+        buffers.scratch_bytes(43)
+
+
+def test_a_size_table_of_another_layer_count_is_refused(monkeypatch):
+    _, buffers = _shipped(monkeypatch, 4)
+    with pytest.raises(MonoUnsupported, match="not for 42 layers"):
+        buffers.scratch_bytes(42)
 
 
 def test_missing_constant_refused(abi):
@@ -2230,7 +2281,7 @@ def test_the_runner_maps_its_peers_by_the_deployment(
         "buffers": types.SimpleNamespace(
             T_MAX=12,
             check_catalog=lambda k: [],
-            scratch_bytes=lambda k, layers: {"outh": 0},
+            scratch_bytes=lambda layers: {"outh": 0},
         ),
         "prebuilt_co": mock.Mock(),
         "xnack": mock.Mock(),

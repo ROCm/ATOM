@@ -150,15 +150,12 @@ class StepTables:
                 range(len(full) + len(cand))
             ), (full, cand)
             assert len(full) + len(cand) <= M.TK.MF_SLOTS, (full, cand)
-            self.isel = {i: z32((T + 1) * 512, -1) for i in self.selecting}
-            self.irow = {
-                i: z32((T + 1) * 512 * SELECTION_SLOT_WORDS) for i in self.selecting
-            }
-            self.ilog = torch.zeros((T + 1) * ILW, dtype=torch.float32, device=dev)
-            self.ibmax = torch.zeros(
-                (T + 1) * (ILW // 8), dtype=torch.float32, device=dev
-            )
-            self.icand = z32((T + 1) * 2048)
+            size = buffers.size_table(NL + NDR)  # bytes
+            self.isel = {i: z32(size["isel"] // 4, -1) for i in self.selecting}
+            self.irow = {i: z32(size["irow"] // 4) for i in self.selecting}
+            f32 = lambda n: torch.zeros(size[n] // 4, dtype=torch.float32, device=dev)
+            self.ilog, self.ibmax = f32("ilog"), f32("ibmax")
+            self.icand = z32(size["icand"] // 4)
             self.idx_w = {}
             for i in self.selecting:
                 ix = target[i].attn.indexer
@@ -358,7 +355,9 @@ class StepTables:
         self.ctx_src = ctx
         # (FP4 KV) the draft stages' window ring planes (data, scale): addresses, 0 on a BF16 pool (set_geometry)
         self.ctx_ring = {f"{p}{j}": 0 for p in ("wd", "ws") for j in range(NDR)}
-        self.ctxtab = torch.zeros(len(CX.CTPTRS), dtype=torch.int64, device=dev)
+        self.ctxtab = torch.zeros(
+            buffers.size_table(NL + NDR)["ctxtab"] // 8, dtype=torch.int64, device=dev
+        )
         src["ctxtab"] = self.ctxtab
         tsrc = dict(scratch)
         tsrc.update(

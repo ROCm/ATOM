@@ -9,7 +9,7 @@ head, sampling, verify, draft head, Markov) and the context-KV table (``draft_ct
 Each name is one of:
 
 - ``SCRATCH``: owned by the runner, allocated once at the widest step (``T_MAX`` rows), never read across steps but
-  through the kernel itself (``scratch_bytes`` gives their sizes);
+  through the kernel itself (their sizes are exported with the objects: ``size_table``);
 - ``PEER``: the TP group's receive buffers (``recv0..``: one a TP rank), the step epoch word (``tpep``) flips them, no host clear;
 - ``WEIGHT``: the model's tensors, or a layout the runner derives from them once (planes, head tiles, f32 norms);
 - ``STEP``: per-step inputs the runner refreshes before the launch (graph-static addresses): the step metadata
@@ -24,7 +24,7 @@ from them through ``StepTables.reg`` or registered there as a constant -- checke
 """
 
 from atom.models.deepseek_v41.mono.gfx1250.abi import TP
-from atom.models.deepseek_v41.mono.gfx1250.config import ROWS_PER_REQ
+from atom.mono.runtime.consensus import MonoUnsupported
 
 SCRATCH, PEER, WEIGHT, STEP, STATE, VALUE = (
     "scratch",
@@ -352,148 +352,38 @@ ILW = _abi.K["index_plan"].ILW
 BCOLS = ILW // 16  # block-table columns a request (16-token pages)
 
 
-def scratch_bytes(K, nlt: int) -> dict[str, int]:
-    """Bytes of every SCRATCH buffer at the widest step; ``K``: the kernel modules (attention, front,
-    moe, head, sample_common, step), as the runner imported them; ``nlt``: target + draft layers.
+# the SCRATCH buffers ``tables`` allocates itself: the context-KV pointer table and the indexer's, a selecting layer or shared
+TABLES_OWN = ("ctxtab", "isel", "irow", "ilog", "ibmax", "icand")
+
+
+def size_table(nlt: int) -> dict[str, int]:
+    """Bytes of every SCRATCH buffer at the widest step, and of the handoff counters (``cnt``), for ``nlt`` target + draft
+    layers: the table exported with the objects (``abi_constants.scratch_bytes``); refused when it cannot be used.
     """
-    S, FS, MS, HF = K["attention"], K["front"], K["moe"], K["head"]
-    M = K["step"]
-    T, H = T_MAX, FS.H
-    E, ES = K["engram"], M.ES
-    QV = (
-        S.QV_MAX
-    )  # (host allocation: the widest of the plan's LDS layouts at T_MAX, recorded at export)
-    G = FS.NG * FS.CL * FS.TG
-    IP = M.TK
-    level_stride = max(
-        -(-ILW // IP.SEG) * IP.KSEL,
-        -(-(ILW // 8) // IP.SEG) * IP.KBLK,
-    )
-    return {
-        # attention
-        "sel": T * 640 * 4,
-        "qkv_part": 2 * T * S.NQKV * 4,
-        "qkv": T * S.NQKV * 2,
-        "ss": nlt * S.SS_LAYER_F32 * 4,
-        "qr8": T * S.QL,
-        "qrs": T * S.QL // 32,
-        "kvn": T * S.KVD * 2,
-        "q": T * S.NQ * 2,
-        "apart": max(256, S.NCL_MAX * S.CL)
-        * QV
-        * S.HD
-        * 2,  # a slot a (row cluster, key segment)
-        "aml": max(256, S.NCL_MAX * S.CL) * QV * 2 * 4,
-        "o8": T * S.NQ,
-        "os_": T * S.NQ // 32,
-        "y8": T * S.NWOA,
-        "ys": T * S.NWOA // 32,
-        "ypart": 256 * T * 32 * 4,
-        "out": T * S.HID * 4,
-        "opart": 256 * T * 80 * 4,
-        "tpout": S.TP_ALLREDUCE_BYTES,  # (attention.tp_allreduce)
-        "x8": T * S.HID,
-        "xs": T * S.HID // 32 * 4,
-        # FFN front, MoE
-        "R": T * 4 * H * 2,
-        "y": T * H * 2,
-        "pre": T * 16,
-        "post": T * 16,
-        "comb": T * 64,
-        "Rout": T * 4 * H * 2,
-        "xn": T * H * 2,
-        "fx8": MS.X8_BYTES,
-        "fxs": MS.X8_SCALE_BYTES,
-        "part": G * 32 * 4,
-        "plog": G * FS.NE * 4
-        + M.plog_extra(T),  # + the plog regions that grow with the rows (step.plog_map)
-        "cand": G * FS.TOPK * 8,
-        "cands": G * FS.TOPK * 4,
-        "npre": T * 16,
-        "npost": T * 16,
-        "ncomb": T * 64,
-        "ids": T * FS.TOPK * 4,
-        "wts": T * FS.TOPK * 4,
-        "mout": MS.MOE_OUT_BYTES,  # the routed picks (bf16) then the shared expert's rows f32 (moe.moe_combine / dn_row)
-        "mid8": MS.MID8_BYTES,
-        "midc": MS.MIDC_BYTES,
-        "aRout": T * 4 * H * 2,
-        "axn": T * H * 2,
-        "anpre": T * 16,
-        "anpost": T * 16,
-        "ancomb": T * 64,
-        "tp2out": S.TP_ALLREDUCE_BYTES,
-        "cyc": 256 * 32 * 8 * 2,
-        "y1": T * H * 2,
-        "y2": T * H * 2,
-        "iq": T * 4096 * 2,
-        "iwp": 32 * T * 32 * 4,
-        "iq_out": T * 4096,
-        "iqs_out": T * 32 * 4,
-        "iw_out": T * 32 * 4,
-        "cpart": 8
-        * T
-        * 1024
-        * 4,  # the compressor's wkv_gate K-split partials (compressor.stage_cgemm)
-        # the selection tree (M.IDX_LEVELS levels): a level's lists of (value, index) pairs a row, a level-0 list per
-        # 8192 index rows of the bound (ILW), k a list -- 2048 for layer 20's candidate blocks (topk "blk": also
-        # its dummy-row store, row T, lands there), 512 otherwise
-        # (x 2: layer 20's top-512 and top-2048 block trees run side by side, the block lists past topk.NLMAX levels)
-        "ilvl": 2 * max(M.IDX_LEVELS, M.TK.NLMAX) * (T + 1) * level_stride * 8 + 64,
-        "aux8": T * 15360,
-        "auxs": T * 480,
-        "dR": T * 4 * H * 2,
-        "dy": T * H * 2,
-        "dpre": T * 16,
-        "dpost": T * 16,
-        "dcomb": T * 64,
-        "eng8": 2
-        * T
-        * E.EK,  # 2 slots x up to T rows (the wide entry A: engram._enga_share, slot stride 16 MT rows)
-        "engs": 2 * T * (E.EK // 32),
-        "engkv": 2 * T * E.EN * 2,  # (engentry) a slot an Engram layer
-        "engpart": 768 * 16 * 4,
-        "mroute": T * FS.TOPK * 4,
-        "mchist": M.MC_BYTES,  # (c1 layout + the 16-row layout)
-        "englook": ES.NSLOT * ES.LW * 8,  # an int64 record a slot
-        # step tail
-        "xh": HF.XH_BYTES,  # the bf16 rows, then the MXFP8 rows and their codes (front.xh_out)
-        "logits": T * HF.VR * 4,
-        "s0": T * 5 * 24,  # sample records
-        "s1": T * 5 * 256 * 4,
-        "s2": T * 5 * 256 * 4,
-        "s3": T * 5 * 20,
-        "prow": T * 8 * 4,
-        "sids": T * 4,
-        "outtok": T * 4,
-        "verdict": 3 * _D.MAX_REQ * 4,
-        "anc": _D.MAX_REQ * 4,
-        "dh": HF.XH_BYTES,
-        "dlog": T * HF.VR * 4,
-        "mids": TD_MAX * 4,
-        "mids64": TD_MAX * 8,
-        "tcom": (K["sample"].COM_EXIT + K["sample"].COM_NEXIT)
-        * 8,  # 288 words at MAX_REQ 8
-        **(
-            {"rks": 6 * 12 * (16384 + 64)} if _RKS_ON else {}
-        ),  # (router-union e) front.RKS_BYTES: the widest step's 72 task pairs x (RKS_UNIT + a 64 B ready-flag slot)
-        "outsl": 2 * _D.MAX_REQ * ROWS_PER_REQ * 4 + 2 * 3 * _D.MAX_REQ * 4,
-        "outh": 2 * _D.MAX_REQ * ROWS_PER_REQ * 4
-        + 2
-        * 3
-        * _D.MAX_REQ
-        * 4,  # (the runner replaces it with pinned host memory)  # sample.COM_*: the commit words, then the target launch's CTA exit stamps
-        "memb": TD_MAX * 256 * 2,
-        "mbest": TD_MAX * 8,
-        # context KV
-        "hpre": T * H * 2,
-        "hpref": T * H * 4,
-        "h8": T * H,
-        "hs": T * 160,
-        "kvp": 3 * T * 512 * 2,
-        # handoff counters, stamps
-        "cnt": (nlt * M.LCB // 4 + 64) * 4 + 1024,
-    }
+    block = _abi.constants()
+    table, plan = block.get("scratch_bytes"), block.get("plan") or {}
+    if not table:
+        raise MonoUnsupported(
+            "prebuilt objects: the manifest has no scratch_bytes table"
+        )
+    if nlt != plan.get("NL", 0) + plan.get("NDR", 0):
+        raise MonoUnsupported(
+            f"prebuilt objects: the scratch_bytes table is not for {nlt} layers"
+        )
+    roles = (FPTRS_ROLE, ATAB_ROLE, TPTRS_ROLE, CTPTRS_ROLE, LKEYS_ROLE)
+    need = {n for t in roles for n, r in t.items() if r == SCRATCH} | {"cnt"}
+    # (engemb: unused by the step, ``tables`` binds its dummy buffer)
+    missing = sorted(need - {"engemb"} - set(table))
+    if missing:
+        raise MonoUnsupported(
+            f"prebuilt objects: scratch_bytes has no size for {missing[:6]}"
+        )
+    return table
+
+
+def scratch_bytes(nlt: int) -> dict[str, int]:
+    """``size_table`` without the buffers ``tables`` allocates itself: what the runner allocates."""
+    return {n: b for n, b in size_table(nlt).items() if n not in TABLES_OWN}
 
 
 def check_catalog(K) -> list[str]:
