@@ -379,6 +379,19 @@ def validate_speculative_config(config):
         )
 
 
+def compile_factors(config) -> tuple[str, ...]:
+    """Keep V4.1 TP4 indexer artifacts separate when row splitting is enabled."""
+    from atom.utils import envs
+
+    if (
+        config.tensor_parallel_size == 4
+        and getattr(config.hf_config, "model_type", None) == "deepseek_v41_text"
+        and envs.ATOM_DSV41_PREFILL_INDEXER_TP
+    ):
+        return ("dsv41_prefill_indexer_tp",)
+    return ()
+
+
 def validate_runtime_config(config):
     """Gate unimplemented execution modes before weights or pools are loaded."""
     from atom.config import CUDAGraphMode
