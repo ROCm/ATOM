@@ -18,12 +18,14 @@ from atom.utils.h2d import PublicationOwner, RowPlan
 from tests.block_table_churn import decode_churn, ids
 
 
-@pytest.fixture(autouse=True)
-def _plan_every_table(monkeypatch):
+@pytest.fixture(autouse=True, params=["0", "1"], ids=["h2d", "zero_copy"])
+def _plan_every_table(monkeypatch, request):
     """These tables are small and often change most rows; plan them anyway
-    (`WHOLE_PREFIX_BYTES`, `PLAN_MAX_CHANGED_FRACTION`)."""
+    (`WHOLE_PREFIX_BYTES`, `PLAN_MAX_CHANGED_FRACTION`). Every test runs with
+    the packed upload and with ATOM_PACKED_H2D_ZEROCOPY."""
     from atom.utils import block_tables
 
+    monkeypatch.setenv("ATOM_PACKED_H2D_ZEROCOPY", request.param)
     monkeypatch.setattr(block_tables, "WHOLE_PREFIX_BYTES", 0)
     monkeypatch.setattr(block_tables, "PLAN_MAX_CHANGED_FRACTION", 1.0)
 
@@ -42,6 +44,9 @@ def _owner(table, others):
     members += [owner.bind(b, f"o{i}") for i, b in enumerate(others)]
     group = owner.group("step", members)
     assert group.use_packed() == "packed"
+    # As the runner: cover the create-time compile launch, which reads the
+    # header the first publish rewrites (on the host with zero copy).
+    owner.completion.record()
     return owner, group
 
 

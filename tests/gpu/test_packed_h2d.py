@@ -301,3 +301,67 @@ def test_word_copy_matches_the_bytes_at_any_alignment_and_count():
                 got = m.backing.cpu()[m.offset : m.offset + m.destination.numel()]
                 assert torch.equal(got[:n], m.source[:n])
                 assert (got[n:] == 0xAB).all()
+
+
+def test_zero_copy_scatter_reads_the_pinned_arena_and_matches_the_h2d_path(
+    monkeypatch,
+):
+    """ATOM_PACKED_H2D_ZEROCOPY=1: the scatter reads the pinned arena in place,
+    so there is no device arena and nothing is uploaded. Over many steps of changing
+    counts and bytes, with the GPU held back so each scatter runs long after
+    the host returned, its destinations equal the H2D path's byte for byte
+    (the owner's completion fences the arena's reuse, as it fences the H2D)."""
+    layouts = [
+        ((5, 3), torch.float32, "rows"),
+        ((1031,), torch.int64, "elements"),  # > 8 KiB: two programs
+        ((19,), torch.bool, "bytes"),
+        ((21,), torch.bfloat16, "bytes"),
+        ((3001,), torch.int32, "elements"),
+    ]
+    sides = []
+    for zero_copy in ("0", "1"):
+        monkeypatch.setenv("ATOM_PACKED_H2D_ZEROCOPY", zero_copy)
+        owner = PublicationOwner("cuda", torch.cuda.Event())
+        buffers = [
+            buffer(*shape, dtype=dtype, device="cuda") for shape, dtype, _ in layouts
+        ]
+        members = [
+            owner.bind(b, str(i), unit=unit)
+            for i, (b, (_, _, unit)) in enumerate(zip(buffers, layouts))
+        ]
+        group = owner.group("mixed", members)
+        assert group.use_packed() == "packed"
+        assert group._backend.zero_copy == (zero_copy == "1")
+        assert (group._backend.device is None) == (zero_copy == "1")
+        sides.append((owner, buffers, members, group, []))
+    generator = torch.Generator().manual_seed(0)
+    capacities = [m.capacity for m in sides[0][2]]
+    for _ in range(120):
+        draw = torch.randint(0, 4, (len(layouts),), generator=generator).tolist()
+        counts = [
+            None if d == 0 else int(torch.randint(0, c + 1, (1,), generator=generator))
+            for d, c in zip(draw, capacities)
+        ]
+        payload = [
+            torch.randint(
+                0,
+                256,
+                (b.cpu.numel() * b.cpu.element_size(),),
+                dtype=torch.uint8,
+                generator=generator,
+            )
+            for b in sides[0][1]
+        ]
+        for owner, buffers, _, group, seen in sides:
+            owner.begin()
+            for b, p in zip(buffers, payload):
+                b.cpu.view(torch.uint8).reshape(-1).copy_(p)
+            torch.cuda._sleep(500_000)
+            _publish(group, counts)
+            seen.append([b.gpu.view(torch.uint8).clone() for b in buffers])
+            owner.finish()
+    torch.cuda.synchronize()
+    h2d, zero = sides[0][4], sides[1][4]
+    for step, (a, b) in enumerate(zip(h2d, zero)):
+        for i, (x, y) in enumerate(zip(a, b)):
+            assert torch.equal(x, y), f"step {step} member {i}"
