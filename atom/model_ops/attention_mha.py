@@ -126,6 +126,33 @@ class PagedAttentionImpl(nn.Module):
 
         self.supports_quant_query_input = False
 
+    # Whether the attention builder bound this layer's KV to the SWA window
+    # pool (`swa_window_pool`): the layer then writes and reads its pages
+    # through `slot_mapping_swa` / `block_tables_swa`, which go through the
+    # runner's block -> window-page map. Every write below takes its slots from
+    # `_slot_mapping` and every read its pages from `_block_tables`.
+    swa_pool = False
+
+    def _slot_mapping(self, attn_metadata):
+        if not self.swa_pool:
+            return attn_metadata.slot_mapping
+        slots = attn_metadata.slot_mapping_swa
+        if slots is None:
+            # Metadata built without the window tables (a warmup forward):
+            # write nowhere, which the writers skip as -1.
+            return torch.full_like(attn_metadata.slot_mapping, -1)
+        return slots
+
+    def _block_tables(self, attn_metadata):
+        tables = attn_metadata.block_tables
+        if not self.swa_pool or tables is None:
+            return tables
+        window_tables = attn_metadata.block_tables_swa
+        if window_tables is None:
+            # Same warmup case: read the pool's scratch page.
+            return torch.zeros_like(tables)
+        return window_tables
+
     def process_weights_after_loading(self):
         if (
             use_pa_decode_bf16_asm()
@@ -326,7 +353,7 @@ class PagedAttentionImpl(nn.Module):
                     v_cache=v_cache_shuffle,
                     k_scale=k_scale,
                     v_scale=v_scale,
-                    slot_mapping=attn_metadata.slot_mapping,
+                    slot_mapping=self._slot_mapping(attn_metadata),
                     kv_cache_dtype=self.kv_cache_dtype,
                 )
                 q = q.view(-1, self.num_heads, self.head_dim)
@@ -358,7 +385,7 @@ class PagedAttentionImpl(nn.Module):
                     pos_ids=position,
                     k_cache=k_cache,
                     v_cache=v_cache_shuffle,
-                    slot_mapping=attn_metadata.slot_mapping,
+                    slot_mapping=self._slot_mapping(attn_metadata),
                     kv_cache_dtype=(
                         "auto" if self.kv_cache_dtype == "bf16" else self.kv_cache_dtype
                     ),
@@ -387,7 +414,7 @@ class PagedAttentionImpl(nn.Module):
                 v,
                 k_cache,
                 v_cache,
-                attn_metadata.slot_mapping,
+                self._slot_mapping(attn_metadata),
                 position,
                 self.rotary_emb.cos_cache,
                 self.rotary_emb.sin_cache,
@@ -422,7 +449,7 @@ class PagedAttentionImpl(nn.Module):
                     v_cache,
                     k_scale,
                     v_scale,
-                    attn_metadata.slot_mapping,
+                    self._slot_mapping(attn_metadata),
                     asm_layout=asm_layout,
                 )
             else:
@@ -431,7 +458,7 @@ class PagedAttentionImpl(nn.Module):
                     v,
                     k_cache,
                     v_cache,
-                    attn_metadata.slot_mapping,
+                    self._slot_mapping(attn_metadata),
                     kv_cache_dtype="auto",
                     k_scale=None,
                     v_scale=None,
@@ -493,7 +520,7 @@ class PagedAttentionImpl(nn.Module):
                 v_cache,
                 k_scale,
                 v_scale,
-                attn_metadata.slot_mapping,
+                self._slot_mapping(attn_metadata),
                 asm_layout=True,
             )
         else:
@@ -502,7 +529,7 @@ class PagedAttentionImpl(nn.Module):
                 v,
                 k_cache,
                 v_cache,
-                attn_metadata.slot_mapping,
+                self._slot_mapping(attn_metadata),
                 kv_cache_dtype="auto",
                 k_scale=None,
                 v_scale=None,
@@ -571,7 +598,7 @@ class PagedAttentionImpl(nn.Module):
             v_cache_gather = v_cache
             block_size = k_cache.shape[1]
 
-        block_tables = attn_metadata.block_tables
+        block_tables = self._block_tables(attn_metadata)
         per_token_quant = (
             self.kv_cache_dtype.startswith("fp8")
             and k_scale is not None
@@ -651,7 +678,7 @@ class PagedAttentionImpl(nn.Module):
                 q=q,
                 k_cache=k_cache,
                 v_cache=self._shuffle_v_for_flydsl(v_cache, k_cache),
-                block_tables=attn_metadata.block_tables,
+                block_tables=self._block_tables(attn_metadata),
                 context_lens=attn_metadata.context_lens,
                 max_seqlen_q=attn_metadata.max_seqlen_q,
                 max_context_partition_num=dense_decode_splits(
@@ -708,7 +735,7 @@ class PagedAttentionImpl(nn.Module):
             causal=True,
             alibi_slopes=None,
             window_size=sliding_window,
-            block_table=attn_metadata.block_tables,
+            block_table=self._block_tables(attn_metadata),
             softcap=0,
             q_descale=None,
             k_descale=self.kv_scale,
@@ -760,7 +787,7 @@ class PagedAttentionImpl(nn.Module):
             k_cache=k_cache,
             v_cache=self._shuffle_v_for_flydsl(v_cache, k_cache),
             context_lens=attn_metadata.context_lens,
-            block_tables=attn_metadata.block_tables,
+            block_tables=self._block_tables(attn_metadata),
             softmax_scale=self.scale,
             max_seqlen_q=attn_metadata.max_seqlen_q,
             max_context_partition_num=max_context_partition_num,
@@ -801,7 +828,7 @@ class PagedAttentionImpl(nn.Module):
             q=q,
             k_cache=k_cache,
             v_cache=v_cache,
-            block_tables=attn_metadata.block_tables,
+            block_tables=self._block_tables(attn_metadata),
             context_lens=attn_metadata.context_lens,
             k_scale=k_scale,
             v_scale=v_scale,
@@ -1097,7 +1124,7 @@ class PagedAttentionImpl(nn.Module):
             causal=True,
             alibi_slopes=None,
             window_size=sliding_window,
-            block_table=attn_metadata.block_tables,
+            block_table=self._block_tables(attn_metadata),
             softcap=0,
             q_descale=None,
             k_descale=self.kv_scale,

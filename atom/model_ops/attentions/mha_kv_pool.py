@@ -174,6 +174,22 @@ class ShuffleLayout:
         return None
 
 
+@dataclass(frozen=True)
+class SwaShuffleLayout(ShuffleLayout):
+    """The SHUFFLE cache of the sliding-window layers whose pages live in the SWA
+    window pool (`model_engine/swa_window_pool.py`).
+
+    The same bytes as `ShuffleLayout`; a different identity, so `KvGeometry` --
+    keyed by the layout -- gives these layers a pool of their own beside the
+    full-attention layers', and `swa_pool` tells the builder that pool is not
+    priced per scheduler block: it is a fixed-size STATE class addressed through
+    the runner's block -> page map.
+    """
+
+    tag = "-swa"
+    swa_pool = True
+
+
 class MhaKvPool:
     """`layers` MHA layers' worth of paged KV, sized and addressed.
 
