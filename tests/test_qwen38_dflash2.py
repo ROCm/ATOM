@@ -908,40 +908,121 @@ def test_context_projection_is_fc_then_norm_and_fans_out_to_all_layers():
     assert [write[0] for write in writes] == list(range(5))
 
 
-def test_attention_writes_every_row_of_the_current_query_block(monkeypatch):
-    mod = _dflash2()
-    import aiter
+def _kv_writing_attention(mod, monkeypatch, num_kv_heads=1, head_dim=2):
+    """A bound `DFlash2Attention` of 2 query heads whose fused KV write
+    (`dflash2_norm_rope_cache`) records its arguments: ``(attention, writes)``."""
+    writes = []
 
-    captured = {}
+    def norm_rope_cache(q, k, v, kv_stride_l, num_layers, positions, slots, *rest):
+        writes.append(
+            types.SimpleNamespace(
+                q=q,
+                k=k,
+                v=v,
+                kv_stride_l=kv_stride_l,
+                num_layers=num_layers,
+                positions=positions,
+                slots=slots,
+                k_weight=rest[1],
+                w_stride_l=rest[2],
+                cache_stride_l=rest[8],
+            )
+        )
+        return q
 
-    def cache(k, v, k_cache, v_cache, slots, *args):
-        captured["k"] = k.clone()
-        captured["v"] = v.clone()
-        captured["slots"] = slots.clone()
-
-    monkeypatch.setattr(aiter, "reshape_and_cache_flash", cache)
+    monkeypatch.setattr(mod, "dflash2_norm_rope_cache", norm_rope_cache)
     attention = mod.DFlash2Attention.__new__(mod.DFlash2Attention)
     nn.Module.__init__(attention)
-    attention.num_kv_heads = 1
-    attention.head_dim = 2
-    attention.block_size = 8
+    attention.num_heads = 2
+    attention.num_kv_heads = num_kv_heads
+    attention.head_dim = head_dim
+    attention.q_size = 2 * head_dim
+    attention.kv_size = num_kv_heads * head_dim
+    attention.q_norm = types.SimpleNamespace(weight=torch.ones(head_dim))
+    attention.k_norm = types.SimpleNamespace(weight=torch.ones(head_dim))
+    attention.qk_norm = types.SimpleNamespace(_eps=1e-6)
+    attention.rotary_emb = types.SimpleNamespace(
+        cos_cache=torch.ones(64, head_dim // 2),
+        sin_cache=torch.zeros(64, head_dim // 2),
+    )
     attention.kv = types.SimpleNamespace(
-        k_cache=torch.zeros(32, 1, 1, 2),
-        v_cache=torch.zeros(32, 1, 1, 2),
+        bound=True,
+        k_cache=torch.zeros(32, 1, num_kv_heads, head_dim),
+        v_cache=torch.zeros(32, 1, num_kv_heads, head_dim),
         k_scale=torch.ones(1),
         v_scale=torch.ones(1),
     )
-    k = torch.arange(32, dtype=torch.float32).view(16, 2)
-    v = k + 100
-    slots = torch.arange(16)
-    attention._write_kv(k, v, slots)
+    return attention, writes
 
-    torch.testing.assert_close(captured["k"].flatten(1), k)
-    torch.testing.assert_close(captured["v"].flatten(1), v)
-    torch.testing.assert_close(captured["slots"], slots)
+
+def test_attention_writes_every_row_of_the_current_query_block(monkeypatch):
+    """The block pass serving runs on a bound pool (`DFlash2Attention.forward`)
+    hands every query row's K and V to the fused write at that row's slot,
+    the step's slots past the block's rows left alone; a row count that is not
+    the slot count is refused before the launch."""
+    mod = _dflash2()
+    forward_context = _LOAD("atom.utils.forward_context")
+    attention, writes = _kv_writing_attention(mod, monkeypatch)
+    rows = 16
+    qkv = torch.arange(rows * 8, dtype=torch.float32).view(rows, 8)
+    q, k, v = qkv.split([4, 2, 2], dim=-1)
+    attention._qkv = lambda hidden_states: (q, k, v)
+    attention.block_attn = lambda query, *args: query
+    attention.o_proj = lambda output: output
+    slot_mapping = torch.arange(100, 100 + rows + 4)
+    metadata = types.SimpleNamespace(
+        slot_mapping=slot_mapping,
+        block_tables=torch.zeros(2, 1, dtype=torch.int32),
+        context_lens=torch.zeros(2, dtype=torch.int32),
+        cu_seqlens_q=torch.tensor([0, 8, rows], dtype=torch.int32),
+        max_seqlen_q=8,
+        max_seqlen_k=40,
+    )
+    monkeypatch.setattr(
+        forward_context,
+        "get_forward_context",
+        lambda: types.SimpleNamespace(attn_metadata=metadata),
+    )
+    positions = torch.arange(rows) + 30
+
+    attention(positions, torch.zeros(rows, 8))
+
+    (write,) = writes
+    assert write.q is q and write.k is k and write.v is v
+    assert (write.kv_stride_l, write.num_layers) == (0, 1)
+    assert torch.equal(write.positions, positions)
+    assert torch.equal(write.slots, slot_mapping[:rows])
+    assert write.k_weight is attention.k_norm.weight
 
     with pytest.raises(ValueError, match="16 rows for 14 slots"):
-        attention._write_kv(k, v, torch.arange(14))
+        attention.norm_rope_write(q, k, v, 0, 1, positions, torch.arange(14))
+    assert len(writes) == 1
+
+
+def test_context_rows_of_every_layer_go_to_one_fused_write(monkeypatch):
+    """The context pass (`write_context_rows`, which `DFlash2Model.
+    write_context_kv` runs once for every layer): each layer's K and V sit
+    side by side in ``kv``, so one write takes the first layer's at the
+    layers' stride, with no query and the layers' stacked k-norm weights."""
+    mod = _dflash2()
+    attention, writes = _kv_writing_attention(mod, monkeypatch)
+    rows, layers = 5, 3
+    kv = torch.arange(rows * layers * 4, dtype=torch.float32).view(rows, -1)
+    norm_weight = torch.ones(layers, 2)
+    positions, slots = torch.arange(rows), torch.arange(rows) + 10
+
+    attention.write_context_rows(kv, layers, positions, slots, norm_weight, 640)
+
+    (write,) = writes
+    assert write.q is None
+    assert torch.equal(write.k, kv[:, :2]) and torch.equal(write.v, kv[:, 2:4])
+    assert (write.kv_stride_l, write.num_layers) == (4, layers)
+    assert write.k_weight is norm_weight and write.w_stride_l == 2
+    assert write.cache_stride_l == 640
+    assert torch.equal(write.slots, slots)
+
+    with pytest.raises(ValueError, match="5 rows for 4 slots"):
+        attention.write_context_rows(kv, layers, positions, slots[:4])
 
 
 def test_context_kv_plan_needs_caches_at_one_stride_and_follows_the_binding():
