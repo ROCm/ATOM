@@ -118,6 +118,8 @@ class CheckpointCallback(Callback):
             "algo": trainer.config.algorithm.name,
         }
 
+        if getattr(trainer, "_prefilter", None) is not None:
+            state["greso"] = trainer._greso_state()
         model = getattr(trainer, "_actor_model", None) or getattr(
             trainer, "_draft_model", None
         )
@@ -219,6 +221,8 @@ class CheckpointCallback(Callback):
             "algo": trainer.config.algorithm.name,
             "format": "verl_ray_sharded",
         }
+        if getattr(trainer, "_prefilter", None) is not None:
+            meta["greso"] = trainer._greso_state()
         self._manager.save(meta, step_dir / f"checkpoint_{global_step}.pt", global_step)
         (ckpt_root / "latest_checkpointed_iteration.txt").write_text(
             str(global_step), encoding="utf-8"
