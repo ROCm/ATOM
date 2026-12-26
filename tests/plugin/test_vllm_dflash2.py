@@ -298,7 +298,7 @@ def test_plugin_admits_registered_profiles_and_constructs_upstream_draft(
 
 
 def test_actual_five_layer_wrapper_walk_and_full_state_loading(monkeypatch):
-    import atom.models.dflash2.model as native_dflash2
+    import atom.models.dflash2.layers as native_dflash2
     import atom.plugin.vllm.models.dflash2 as wrapper
 
     draft, target = _exact_dflash_configs()
@@ -443,7 +443,7 @@ def test_wrapper_conv_preserves_parameters_and_representative_weight_load():
 
 
 def test_plugin_routes_all_twenty_convolutions_through_atom_aiter_adapter(monkeypatch):
-    import atom.models.dflash2.model as native_dflash2
+    import atom.models.dflash2.layers as native_dflash2
 
     calls = []
 
@@ -470,7 +470,7 @@ def test_plugin_routes_all_twenty_convolutions_through_atom_aiter_adapter(monkey
 def test_upstream_vllm_grouped_conv_op_is_never_called(monkeypatch):
     import vllm.model_executor.models.qwen3_dflash2 as upstream
 
-    import atom.models.dflash2.model as native_dflash2
+    import atom.models.dflash2.layers as native_dflash2
 
     monkeypatch.setattr(
         upstream,
@@ -493,7 +493,7 @@ def test_upstream_vllm_grouped_conv_op_is_never_called(monkeypatch):
 def test_shared_conv_numerical_parity_with_upstream_cpu_reference(monkeypatch):
     from vllm.model_executor.models.qwen3_dflash2 import _grouped_conv
 
-    import atom.models.dflash2.model as native_dflash2
+    import atom.models.dflash2.layers as native_dflash2
 
     torch.manual_seed(7)
     x = torch.randn(16, 32, dtype=torch.bfloat16)
@@ -532,7 +532,7 @@ def test_wrapper_compute_candidates_and_selector_surfaces_are_unchanged():
 
 
 def test_fake_compile(monkeypatch):
-    import atom.models.dflash2.model as native_dflash2
+    import atom.models.dflash2.layers as native_dflash2
 
     monkeypatch.setattr(
         native_dflash2,

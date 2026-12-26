@@ -44,11 +44,8 @@ from atom.model_ops.linear import (
     RowParallelLinear,
 )
 from atom.models.deepseek_v2 import yarn_get_mscale
-from atom.models.dflash2.model import (
-    DFlash2DecoderLayer,
-    DFlash2GroupedConv,
-    DFlash2Model,
-)
+from atom.models.dflash2.layers import DFlash2DecoderLayer, DFlash2GroupedConv
+from atom.models.dflash2.model import DFlash2Model
 from atom.models.dspark_draft import (
     KVCacheBinding,
     draft_rope_kwargs,

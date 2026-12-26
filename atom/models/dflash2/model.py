@@ -10,23 +10,16 @@ from collections.abc import Iterable, Sequence
 from typing import ClassVar
 
 import torch
-from aiter.ops.triton.conv.block_local_dynamic_conv1d import (
-    block_local_dynamic_conv1d as dflash2_grouped_conv,
-)
-from aiter.ops.unified_attention import unified_attention
-from aiter.rotary_embedding import get_rope
 from torch import nn
 
 from atom.model_loader.loading_core import POST_LOAD_PARAM_SUFFIXES
 from atom.model_loader.weight_names import WeightsMapper
-from atom.model_ops.dflash2_kv_write import (
-    dflash2_norm_rope_cache,
-    layer_stride,
-    positions_in_range,
-)
-from atom.model_ops.layernorm import DualRMSNorm, RMSNorm
-from atom.model_ops.linear import QKVParallelLinear, ReplicatedLinear, RowParallelLinear
+from atom.model_ops.dflash2_kv_write import layer_stride, positions_in_range
+from atom.model_ops.layernorm import RMSNorm
+from atom.model_ops.linear import ReplicatedLinear
 from atom.model_ops.utils import atom_parameter
+from atom.models.dflash2.attention import DFlash2SlidingBlockAttention
+from atom.models.dflash2.layers import DFlash2DecoderLayer
 from atom.models.dflash2.selector import (
     DFlash2SamplingBinding,
     select_candidate_path,
@@ -35,77 +28,12 @@ from atom.models.dflash2.selector import (
 from atom.models.dspark_draft import (
     AllocationCap,
     DSparkDraftModel,
-    DSparkGQADecoderLayer,
-    KVCacheBinding,
     draft_quant_config,
-    draft_rope_kwargs,
     linear_out,
 )
-from atom.models.qwen3 import Qwen3MLP
 from atom.spec_decode import dflash2_contract
 from atom.spec_decode.draft_kv import DraftKvPoolSpec, draft_kv_dtype
 from atom.spec_decode.drafter import AuxCaptureSpec
-
-
-def dflash2_paged_block_attention(
-    query: torch.Tensor,
-    k_cache: torch.Tensor,
-    v_cache: torch.Tensor,
-    block_tables: torch.Tensor,
-    kv_lens: torch.Tensor,
-    query_start_loc: torch.Tensor,
-    max_query_len: int,
-    max_kv_len: int,
-    k_descale: torch.Tensor,
-    v_descale: torch.Tensor,
-    entry_tokens: int,
-    sliding_window: int,
-    *,
-    softmax_scale: float | None = None,
-    causal_block: bool = False,
-) -> torch.Tensor:
-    """Run DFlash2's uniform query block through AIter unified attention."""
-    batch = kv_lens.shape[0]
-    if query_start_loc.shape[0] != batch + 1 or query.shape[0] != (
-        batch * max_query_len
-    ):
-        raise ValueError(
-            "DFlash2 requires a uniform active query width represented by "
-            "query_start_loc and max_query_len"
-        )
-    if k_cache.shape[1] != entry_tokens or v_cache.shape[1] != entry_tokens:
-        raise ValueError(
-            f"DFlash2 expected {entry_tokens} cache rows per entry, got "
-            f"K={k_cache.shape[1]} and V={v_cache.shape[1]}"
-        )
-
-    if sliding_window > 0:
-        # Graph recording sees only the block. Keep the AIter KV split large
-        # enough for every replayed left window plus the live query block.
-        max_kv_len = max(max_kv_len, sliding_window + max_query_len - 1)
-    output = query.new_empty((*query.shape[:-1], v_cache.shape[-1]))
-    return unified_attention(
-        q=query,
-        k=k_cache,
-        v=v_cache,
-        out=output,
-        cu_seqlens_q=query_start_loc,
-        max_seqlen_q=max_query_len,
-        seqused_k=kv_lens,
-        max_seqlen_k=max_kv_len,
-        softmax_scale=(
-            query.shape[-1] ** -0.5 if softmax_scale is None else softmax_scale
-        ),
-        causal=True,
-        window_size=(sliding_window - 1, 0) if sliding_window > 0 else (-1, -1),
-        block_table=block_tables,
-        softcap=0.0,
-        q_descale=None,
-        k_descale=k_descale,
-        v_descale=v_descale,
-        equal_seqlen_q=True,
-        bidirectional_query_block=not causal_block,
-    )
 
 
 def target_aux_hidden_state(output, layer: nn.Module) -> torch.Tensor:
@@ -148,287 +76,6 @@ def normalize_dflash2_text_positions(positions: torch.Tensor) -> torch.Tensor:
     return positions if positions.ndim == 1 else positions[0]
 
 
-def convolve_dflash2_side(
-    conv: nn.Module, hidden_states: torch.Tensor, delta: torch.Tensor, side: int
-) -> torch.Tensor:
-    """One side of a DFlash2 grouped convolution, ``conv.base_kernel[side]``
-    plus ``delta``, in AIter's one-launch block-local op: the native module's
-    and the vLLM plugin's ``_convolve``."""
-    return dflash2_grouped_conv(
-        hidden_states,
-        delta,
-        conv.base_kernel[side],
-        conv.block_size,
-        conv.group_size,
-    )
-
-
-class DFlash2GroupedConv(nn.Module):
-    """Checkpoint-compatible dynamic two-tap convolution."""
-
-    def __init__(
-        self,
-        hidden_size: int,
-        *,
-        taps: int,
-        group_size: int,
-        block_size: int,
-        quant_config=None,
-        prefix: str = "",
-    ) -> None:
-        super().__init__()
-        if taps != 2:
-            raise ValueError(f"DFlash2 convolution kernel size must be 2, got {taps}")
-        if hidden_size % group_size:
-            raise ValueError(
-                f"conv_group_size={group_size} must divide hidden_size={hidden_size}"
-            )
-        self.block_size = block_size
-        self.group_size = group_size
-        self.num_groups = hidden_size // group_size
-        self.base_kernel = atom_parameter(torch.empty(2, taps, hidden_size))
-        self.kernel_projection = ReplicatedLinear(
-            hidden_size,
-            2 * taps * self.num_groups,
-            bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.kernel_projection",
-        )
-
-    _convolve = convolve_dflash2_side
-
-    def prepare(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        coefficients = linear_out(self.kernel_projection(hidden_states)).view(
-            hidden_states.shape[0], 2, 2, self.num_groups
-        )
-        return self._convolve(hidden_states, coefficients[:, 0], 0), coefficients[:, 1]
-
-    def finish(
-        self, hidden_states: torch.Tensor, coefficients: torch.Tensor
-    ) -> torch.Tensor:
-        return self._convolve(hidden_states, coefficients, 1)
-
-
-class DFlash2Attention(nn.Module):
-    """Qwen3 GQA projection/cache contract used by the DFlash2 block."""
-
-    def __init__(
-        self, config, layer_num: int, quant_config=None, prefix="", block_size=None
-    ):
-        super().__init__()
-        self.hidden_size = int(config.hidden_size)
-        self.total_num_heads = int(config.num_attention_heads)
-        self.total_num_kv_heads = int(config.num_key_value_heads)
-        self.block_size = int(block_size or config.dflash_config["block_size"])
-        self.head_dim = int(
-            getattr(
-                config,
-                "head_dim",
-                self.hidden_size // self.total_num_heads,
-            )
-        )
-        self.qkv_proj = QKVParallelLinear(
-            self.hidden_size,
-            self.head_dim,
-            self.total_num_heads,
-            self.total_num_kv_heads,
-            bias=bool(getattr(config, "attention_bias", False)),
-            quant_config=quant_config,
-            prefix=f"{prefix}.qkv_proj",
-        )
-        self.num_heads = self.qkv_proj.num_heads
-        self.num_kv_heads = self.qkv_proj.num_kv_heads
-        self.q_size = self.num_heads * self.head_dim
-        self.kv_size = self.num_kv_heads * self.head_dim
-        self.o_proj = RowParallelLinear(
-            self.total_num_heads * self.head_dim,
-            self.hidden_size,
-            bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.o_proj",
-        )
-        self.q_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
-        self.k_norm = RMSNorm(self.head_dim, eps=config.rms_norm_eps)
-        self.qk_norm = DualRMSNorm(
-            self.q_norm,
-            self.k_norm,
-            self.num_heads,
-            self.num_kv_heads,
-            self.head_dim,
-            prefix=f"{prefix}.qk_norm",
-        )
-        self.rotary_emb = get_rope(
-            self.head_dim,
-            rotary_dim=self.head_dim,
-            **draft_rope_kwargs(config, is_neox_style=True),
-        )
-        self.kv = KVCacheBinding(layer_num)
-        self.block_attn = None
-
-    def use_block_read(self, block_attn) -> None:
-        self.block_attn = block_attn
-        self.kv.check_cache = block_attn.check_cache
-
-    def _qkv(self, hidden_states):
-        qkv = linear_out(self.qkv_proj(hidden_states))
-        return qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-
-    def forward(self, positions, hidden_states):
-        from atom.utils.forward_context import get_forward_context
-
-        q, k, v = self._qkv(hidden_states)
-        if not self.kv.bound:
-            q, k = self.qk_norm(q, k)
-            q, k = self.rotary_emb(positions, q, k)
-            output = q.new_zeros((q.shape[0], self.num_heads * self.head_dim))
-            return linear_out(self.o_proj(output))
-        metadata = get_forward_context().attn_metadata
-        q = self.norm_rope_write(
-            q, k, v, 0, 1, positions, metadata.slot_mapping[: q.shape[0]]
-        )
-        output = self.block_attn(
-            q.view(-1, self.num_heads, self.head_dim),
-            self.kv.k_cache,
-            self.kv.v_cache,
-            metadata.block_tables,
-            metadata.context_lens[: metadata.block_tables.shape[0]],
-            metadata.cu_seqlens_q,
-            metadata.max_seqlen_q,
-            metadata.max_seqlen_k,
-            self.kv.k_scale,
-            self.kv.v_scale,
-        )
-        return linear_out(self.o_proj(output.flatten(1)))
-
-    def norm_rope_write(
-        self,
-        q,
-        k,
-        v,
-        kv_stride_l,
-        num_layers,
-        positions,
-        slots,
-        k_weight=None,
-        cache_stride_l=0,
-    ):
-        """q/k norm + RoPE and the K/V write of ``num_layers`` layers from
-        this one's (`dflash2_norm_rope_cache`); returns the query, if any."""
-        if k.shape[0] != slots.numel():
-            raise ValueError(
-                "DFlash2 writes the KV of every context or block row: got "
-                f"{k.shape[0]} rows for {slots.numel()} slots"
-            )
-        rope = self.rotary_emb
-        return dflash2_norm_rope_cache(
-            q,
-            k,
-            v,
-            kv_stride_l,
-            num_layers,
-            positions,
-            slots,
-            None if q is None else self.q_norm.weight,
-            self.k_norm.weight if k_weight is None else k_weight,
-            0 if k_weight is None else k_weight.stride(0),
-            self.qk_norm._eps,
-            rope.cos_cache.squeeze(-2).squeeze(-2),
-            rope.sin_cache.squeeze(-2).squeeze(-2),
-            self.kv.k_cache,
-            self.kv.v_cache,
-            cache_stride_l,
-            self.kv.k_scale,
-            self.kv.v_scale,
-        )
-
-    def write_context_kv(self, ctx_hidden, positions, slot_mapping):
-        from aiter.tuned_gemm import tgemm
-
-        kv = tgemm.mm(ctx_hidden, self.context_kv_weight(), None)
-        self.write_context_rows(kv, 1, positions, slot_mapping)
-
-    def context_kv_weight(self) -> torch.Tensor:
-        """The rows of the projection a context row's KV comes from."""
-        return self.qkv_proj.weight[self.q_size :]
-
-    def context_norm_weight(self) -> torch.Tensor:
-        return self.k_norm.weight
-
-    def write_context_rows(
-        self, kv, num_layers, positions, slots, norm_weight=None, cache_stride_l=0
-    ) -> None:
-        """Write ``num_layers`` layers' context KV, laid out side by side in
-        ``kv``, from this layer's cache at ``cache_stride_l``."""
-        self.norm_rope_write(
-            None,
-            kv[:, : self.kv_size],
-            kv[:, self.kv_size : 2 * self.kv_size],
-            2 * self.kv_size,
-            num_layers,
-            positions,
-            slots,
-            k_weight=norm_weight,
-            cache_stride_l=cache_stride_l,
-        )
-
-
-class DFlash2DecoderLayer(DSparkGQADecoderLayer):
-    def __init__(
-        self,
-        config,
-        layer_num: int,
-        quant_config=None,
-        prefix: str = "",
-        block_size=None,
-    ) -> None:
-        nn.Module.__init__(self)
-        self.self_attn = DFlash2Attention(
-            config,
-            layer_num,
-            quant_config,
-            prefix=f"{prefix}.self_attn",
-            block_size=block_size,
-        )
-        self.mlp = Qwen3MLP(
-            config.hidden_size,
-            config.intermediate_size,
-            config.hidden_act,
-            quant_config=quant_config,
-            prefix=f"{prefix}.mlp",
-        )
-        self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.post_attention_layernorm = RMSNorm(
-            config.hidden_size, eps=config.rms_norm_eps
-        )
-        conv = config.dflash_config
-        args = {
-            "hidden_size": int(config.hidden_size),
-            "taps": int(conv["conv_kernel_size"]),
-            "group_size": int(conv["conv_group_size"]),
-            "block_size": int(block_size or conv["block_size"]),
-            "quant_config": quant_config,
-        }
-        self.attention_conv = DFlash2GroupedConv(
-            **args, prefix=f"{prefix}.attention_conv"
-        )
-        self.mlp_conv = DFlash2GroupedConv(**args, prefix=f"{prefix}.mlp_conv")
-
-    def forward(self, positions, hidden_states, residual=None):
-        if residual is None:
-            residual = hidden_states
-            hidden_states = self.input_layernorm(hidden_states)
-        else:
-            hidden_states, residual = self.input_layernorm(hidden_states, residual)
-        hidden_states, coefficients = self.attention_conv.prepare(hidden_states)
-        hidden_states = self.self_attn(positions, hidden_states)
-        hidden_states = self.attention_conv.finish(hidden_states, coefficients)
-        hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
-        hidden_states, coefficients = self.mlp_conv.prepare(hidden_states)
-        hidden_states = self.mlp(hidden_states)
-        hidden_states = self.mlp_conv.finish(hidden_states, coefficients)
-        return hidden_states, residual
-
-
 class CandidateSelector(nn.Module):
     def __init__(
         self,
@@ -465,107 +112,6 @@ class CandidateSelector(nn.Module):
 def global_topk_candidates(lm_head, hidden_states, top_k: int):
     """Top-k from the TP-global vocabulary with only O(TP*K) communication."""
     return lm_head.global_topk_candidates(hidden_states, top_k)
-
-
-def dflash2_block_attention_mask(
-    query_positions: torch.Tensor,
-    key_positions: torch.Tensor,
-    *,
-    block_start: int,
-    block_size: int,
-    sliding_window: int,
-) -> torch.Tensor:
-    """Exact DFlash2 visibility: sliding context plus the whole draft block."""
-    queries = query_positions[:, None]
-    keys = key_positions[None, :]
-    block = (keys >= block_start) & (keys < block_start + block_size)
-    context = (keys < block_start) & (keys >= queries - sliding_window + 1)
-    return block | context
-
-
-def dflash2_masked_attention_reference(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    *,
-    query_positions: torch.Tensor,
-    key_positions: torch.Tensor,
-    block_start: int,
-    block_size: int,
-    sliding_window: int,
-) -> torch.Tensor:
-    """Small PyTorch reference for the per-query DFlash2 attention mask."""
-    mask = dflash2_block_attention_mask(
-        query_positions,
-        key_positions,
-        block_start=block_start,
-        block_size=block_size,
-        sliding_window=sliding_window,
-    )
-    scores = query.float() @ key.float().transpose(-1, -2)
-    scores.masked_fill_(~mask, float("-inf"))
-    return (scores.softmax(-1) @ value.float()).to(query.dtype)
-
-
-class _DFlash2SlidingBlockAttention:
-    """Host wrapper for ATOM's dynamic-width DFlash2 block read."""
-
-    def __init__(self, *args, sliding_window: int, **kwargs) -> None:
-        self.block_size = int(kwargs["block_rows"])
-        self.num_kv_heads = int(kwargs["num_kv_heads"])
-        self.head_size = int(kwargs["head_size"])
-        self.cache_block_size = int(kwargs["block_size"])
-        self.kv_dtype = kwargs["kv_dtype"]
-        self.sliding_window = int(sliding_window)
-        self.softmax_scale = float(kwargs["softmax_scale"])
-        self.causal_block = bool(kwargs.get("causal_block", False))
-
-    def check_cache(self, k_cache, v_cache) -> None:
-        built = (self.cache_block_size, self.num_kv_heads, self.head_size)
-        for name, cache in (("K", k_cache), ("V", v_cache)):
-            if (tuple(cache.shape[1:]), cache.dtype) != (built, self.kv_dtype):
-                raise ValueError(
-                    f"DFlash2 block attention was built for [entries, *{built}] "
-                    f"in {self.kv_dtype}, but is bound to a {name} cache of "
-                    f"{tuple(cache.shape)} in {cache.dtype}"
-                )
-
-    def __call__(
-        self,
-        q,
-        k_cache,
-        v_cache,
-        block_tables,
-        kv_lens,
-        query_start_loc,
-        max_query_len,
-        max_kv_len,
-        k_descale,
-        v_descale,
-    ):
-        batch = kv_lens.shape[0]
-        if max_query_len != self.block_size or q.shape[0] != batch * self.block_size:
-            raise ValueError(
-                f"DFlash2 attention needs uniform active width {self.block_size}, "
-                f"got max_query_len={max_query_len} and {q.shape[0]} rows for "
-                f"B={batch}"
-            )
-        return dflash2_paged_block_attention(
-            q,
-            k_cache,
-            v_cache,
-            block_tables,
-            kv_lens,
-            query_start_loc,
-            max_query_len,
-            max_kv_len,
-            k_descale,
-            v_descale,
-            self.cache_block_size,
-            self.sliding_window,
-            softmax_scale=self.softmax_scale,
-            causal_block=self.causal_block,
-        )
 
 
 class DFlash2Model(DSparkDraftModel):
@@ -646,7 +192,7 @@ class DFlash2Model(DSparkDraftModel):
             int(atom_config.max_num_seqs), torch.get_default_device()
         )
         attn = self.layers[0].self_attn
-        block_attn = _DFlash2SlidingBlockAttention(
+        block_attn = DFlash2SlidingBlockAttention(
             torch.get_default_device(),
             max_bs=int(atom_config.max_num_seqs),
             max_model_len=int(atom_config.max_model_len),
