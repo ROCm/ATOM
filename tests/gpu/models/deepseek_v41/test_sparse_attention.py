@@ -171,3 +171,78 @@ def test_csa_split_kv_matches_the_unsplit_kernel(monkeypatch, count):
     torch.testing.assert_close(split, whole, rtol=1 / 64, atol=2**-10)
     # A step with no tokens has no programs to split.
     assert real(0, 1, 640.0) == 1
+
+
+def test_csa_combine_dispatch_boundaries(monkeypatch):
+    from atom.model_ops.v4_kernels import paged_2src
+
+    choose = paged_2src._csa_combine_config
+    monkeypatch.setattr(paged_2src, "get_gfx", lambda: "gfx942")
+    monkeypatch.setattr(paged_2src, "_cu_count", lambda: 80)
+    for tokens in range(1, 9):
+        assert choose(tokens, 16, 20, torch.bfloat16, 512 * tokens, 128 * tokens) == (
+            1,
+            1,
+        )
+    default = (16, 2)
+    for args in (
+        (0, 16, 20, torch.bfloat16, 0, 0),
+        (9, 16, 20, torch.bfloat16, 9 * 512, 9 * 128),
+        (1, 8, 20, torch.bfloat16, 512, 128),
+        (1, 16, 10, torch.bfloat16, 512, 128),
+        (1, 16, 20, torch.float16, 512, 128),
+        (1, 16, 20, torch.bfloat16, 513, 128),
+        (1, 16, 20, torch.bfloat16, 512, 129),
+        (1, 16, 20, torch.bfloat16, 384, 256),
+    ):
+        assert choose(*args) == default
+    monkeypatch.setattr(paged_2src, "_cu_count", lambda: 304)
+    assert choose(1, 16, 20, torch.bfloat16, 512, 128) == default
+    monkeypatch.setattr(paged_2src, "_cu_count", lambda: 80)
+    monkeypatch.setattr(paged_2src, "get_gfx", lambda: "gfx950")
+    assert choose(1, 16, 20, torch.bfloat16, 512, 128) == default
+
+
+@pytest.mark.parametrize("tokens", [1, 4, 8, 9, 16])
+def test_csa_combine_keeps_the_split_output_bits(monkeypatch, tokens):
+    from atom.model_ops.v4_kernels import paged_2src
+
+    if paged_2src.get_gfx() != "gfx942" or paged_2src._cu_count() != 80:
+        pytest.skip("MI308X split-combine launch geometry")
+    torch.manual_seed(512)
+    query = torch.randn(tokens, 16, 512, dtype=torch.bfloat16, device="cuda")
+    sink = torch.randn(16, device="cuda", dtype=torch.float32)
+
+    def source(capacity):
+        pool = torch.randn(tokens * capacity, 512, dtype=query.dtype, device="cuda")
+        ids = torch.randperm(len(pool), dtype=torch.int32, device="cuda")
+        counts = torch.full((tokens,), capacity, dtype=torch.int32, device="cuda")
+        if tokens >= 4:
+            counts[0], counts[1], counts[2] = 0, 1, capacity - 1
+        ptr = torch.cat((counts.new_zeros(1), counts)).cumsum(0, dtype=torch.int32)
+        return pool, ids, ptr
+
+    calls = []
+    kernel = paged_2src._sparse_attn_v4_split_combine_kernel
+
+    class RecordCombine:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                calls.append((grid, kwargs["BLOCK_H"], kwargs["num_warps"]))
+                return kernel[grid](*args, **kwargs)
+
+            return launch
+
+    monkeypatch.setattr(
+        paged_2src, "_sparse_attn_v4_split_combine_kernel", RecordCombine()
+    )
+    args = (*source(512), *source(128), sink, 512**-0.5)
+    attend = paged_2src._sparse_attn_v4_paged_2src_triton
+    output = query.clone()
+    assert attend(output, *args, out=output) is output
+    monkeypatch.setattr(paged_2src, "_csa_combine_config", lambda *args: (16, 2))
+    reference = attend(query, *args)
+    default = ((tokens, 1, 8), 16, 2)
+    assert calls == [((tokens, 16, 8), 1, 1) if tokens <= 8 else default, default]
+    assert torch.isfinite(output).all()
+    assert torch.equal(output.view(torch.int16), reference.view(torch.int16))
