@@ -18,6 +18,7 @@ from atom.kv_transfer.disaggregation.types import (
     KVTransferRegion,
     SaveOperationId,
 )
+from atom.kv_transfer.offload._offload_common import ProducerFence
 from atom.kv_transfer.offload.hybrid.dsv4 import connector as connector_module
 from atom.kv_transfer.offload.hybrid.dsv4.codec import (
     HEADER_BYTES,
@@ -53,6 +54,15 @@ from atom.utils import envs
 
 _FINGERPRINT = bytes.fromhex("00112233445566778899aabbccddeeff")
 _PAYLOAD = b"\x07\x08\x09\xff"
+
+
+@pytest.fixture(autouse=True)
+def _transfers_find_the_forward_done(monkeypatch):
+    """No device here to record a fence on (`test_offload_load_fence.py` covers
+    it): every transfer finds the forwards before it finished."""
+    done = SimpleNamespace(record=lambda _stream: None, synchronize=lambda: None)
+    monkeypatch.setattr(torch.cuda, "Event", lambda *_, **__: done)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *_: object())
 
 
 def _completion_ids(output, channel: str, *, succeeded: bool) -> set:
@@ -477,6 +487,7 @@ def _worker(
     staging_slots: int = 1,
 ) -> LMCacheOffloadConnector:
     connector = LMCacheOffloadConnector.__new__(LMCacheOffloadConnector)
+    connector.producer_fence = ProducerFence()
     connector._lock = threading.Lock()
     connector._done_load = _OrderedSet(order, "done")
     connector._failed_load = _OrderedSet(order, "failed")

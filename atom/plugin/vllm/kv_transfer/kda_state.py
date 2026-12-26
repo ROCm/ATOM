@@ -77,6 +77,7 @@ from typing import Any
 
 import torch
 
+from atom.kv_transfer.offload._offload_common import wait_producer_fence
 from atom.model_engine.state_offload import StateOffloadIndex
 from atom.plugin.vllm.kv_transfer.boundary_planner import (
     NULL_BLOCK_ID,
@@ -395,9 +396,16 @@ class KdaStateTier:
             self._store_executor.submit(self._do_store, store, ready_event),
         )
 
-    def submit_load(self, load: KdaLoad) -> None:
+    def submit_load(self, load: KdaLoad, producer_event) -> None:
+        """Restore the boundary state named by *load* into its blocks.
+
+        ``producer_event`` is the event of the step's ``ProducerFence``: the
+        blocks' previous owner may still have a forward running that writes
+        them. None, when it could not be recorded, fails the load.
+        """
         self._track(
-            f"load:{load.req_id}", self._load_executor.submit(self._do_load, load)
+            f"load:{load.req_id}",
+            self._load_executor.submit(self._do_load, load, producer_event),
         )
 
     def _track(self, key: str, future) -> None:
@@ -440,14 +448,16 @@ class KdaStateTier:
             target = self._stored if ok else self._store_failed
             target[store.op_id] = target.get(store.op_id, 0) + 1
 
-    def _do_load(self, load: KdaLoad) -> None:
+    def _do_load(self, load: KdaLoad, producer_event) -> None:
         ok = False
         try:
             if load.block_ids and all(b > NULL_BLOCK_ID for b in load.block_ids):
+                wait_producer_fence(producer_event, "load")
                 ok = bool(self._codec.get(int(load.prefix_hash), load.block_ids))
         except Exception:  # a failed load is a normal path
             # LMCache's LRU can drop bytes under a hash the index still
-            # advertises. Retracting that claim is the scheduler's job; the
+            # advertises, or the fence is lost. Retracting that claim is the
+            # scheduler's job (after a lost fence it costs a store again); the
             # report below is what tells it to.
             logger.warning(
                 "KDA state offload: load of hash %d failed",
