@@ -250,7 +250,6 @@ def test_indexer_selection_with_a_window_matches_whole_pages(monkeypatch, is_dra
         lambda: SimpleNamespace(context=context),
     )
     layers = [SimpleNamespace(indexer=indexer, rotary_emb=None) for _ in range(2)]
-
     # Bound as the allocators bind them, so the window is the one
     # `bind_caches` decides.
     for layer, rows in zip(layers, (PAGE_SIZE, 16)):

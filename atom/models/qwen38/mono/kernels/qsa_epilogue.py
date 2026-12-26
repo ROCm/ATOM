@@ -6,7 +6,7 @@ import torch
 import triton
 import triton.language as tl
 
-from atom.model_ops.qwen4_exp.ops.qsa_prologue import _gemma_norm_mrope_head
+from atom.model_ops.qwen4_exp.ops.qsa import _gemma_norm_mrope_head
 
 
 @triton.jit
@@ -51,7 +51,7 @@ def _qsa_norm_rope_cache_kernel(
         weight = KW
     # DualRMSNorm's BF16 result, then the RoPE of `qsa_apply_mrope`.
     out = _gemma_norm_mrope_head(
-        src, weight, EPS, COS, SIN, POS + token * PS, PA, d, D, RD, SH, SW
+        src, weight, EPS, COS, SIN, POS, PA, token * PS, d, D, RD, SH, SW
     )
     if head < QH:
         tl.store(OQ + (token * QH + head) * D + d, out)

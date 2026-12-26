@@ -325,7 +325,9 @@ _KERNELS = {
 
 
 def _qsa_helper_runs(qsa, tokens, offset=0, device="cuda"):
-    """name -> (launcher attribute, run) over one QSA layer's helper calls,
+    """name -> (launcher module, launcher attribute, run) over one QSA
+    layer's helper calls (the fused prologues' launchers live in
+    `qsa_prologue`),
     with the shapes and strides the layer passes them at TP2. A run returns
     every tensor it writes; the caches are written into copies."""
     from atom.model_ops.qwen4_exp.ops import qsa_prologue as prologue
@@ -401,24 +403,33 @@ def _qsa_helper_runs(qsa, tokens, offset=0, device="cuda"):
 
     return {
         "mrope": (
+            qsa,
             "_qsa_mrope",
             lambda: list(qsa.qsa_apply_mrope(rope, positions, q, k)),
         ),
         "mrope_index_q": (
+            qsa,
             "_qsa_mrope",
             lambda: qsa.qsa_apply_mrope(rope, positions, index_q)[:1],
         ),
         "mrope_keys": (
+            qsa,
             "_qsa_mrope",
             lambda: qsa.qsa_apply_mrope(rope, first, pooled)[:1],
         ),
-        "store_raw": ("_qsa_store_rows", lambda: store(b.raw_cache, b.slots, raw_key)),
-        "store_raw_window": ("_qsa_store_window_rows", store_window),
+        "store_raw": (
+            qsa,
+            "_qsa_store_rows",
+            lambda: store(b.raw_cache, b.slots, raw_key),
+        ),
+        "store_raw_window": (qsa, "_qsa_store_window_rows", store_window),
         "store_compressed": (
+            qsa,
             "_qsa_store_rows",
             lambda: store(b.compressed_cache, b.compressed, pooled),
         ),
         "compress": (
+            qsa,
             "_qsa_compress_groups",
             lambda: list(
                 qsa.qsa_compress_groups(
@@ -427,6 +438,7 @@ def _qsa_helper_runs(qsa, tokens, offset=0, device="cuda"):
             ),
         ),
         "compress_windowed": (
+            qsa,
             "_qsa_compress_groups",
             lambda: list(
                 qsa.qsa_compress_groups(
@@ -442,6 +454,7 @@ def _qsa_helper_runs(qsa, tokens, offset=0, device="cuda"):
             ),
         ),
         "expand": (
+            qsa,
             "_expand_selected",
             lambda: [
                 qsa.qsa_expand_block_indices(
@@ -455,13 +468,14 @@ def _qsa_helper_runs(qsa, tokens, offset=0, device="cuda"):
                 )
             ],
         ),
-        "compressed_slots": ("_qsa_compressed_slots", compressed_slots),
+        "compressed_slots": (qsa, "_qsa_compressed_slots", compressed_slots),
         "norm_rope_index_q": (
+            prologue,
             "_qsa_norm_rope",
             lambda: [prologue.qsa_norm_rope(index_q, index_w, 1e-6, rope, positions)],
         ),
-        "norm_rope_keys": ("_qsa_norm_rope", norm_rope_keys),
-        "gqa_prologue_fp8": ("_qsa_gqa_prologue_fp8", gqa_prologue),
+        "norm_rope_keys": (prologue, "_qsa_norm_rope", norm_rope_keys),
+        "gqa_prologue_fp8": (prologue, "_qsa_gqa_prologue_fp8", gqa_prologue),
     }
 
 
@@ -469,11 +483,7 @@ def _qsa_helper_runs(qsa, tokens, offset=0, device="cuda"):
 @pytest.mark.parametrize("tokens", [2112, 1056, 2096, 16, 2111, 3, 1])
 @torch.inference_mode()
 def test_qsa_helpers_match_plain_triton_bitwise(qsa, tokens, offset):
-    from atom.model_ops.qwen4_exp.ops import qsa_prologue
-
-    for attr, run in _qsa_helper_runs(qsa, tokens, offset).values():
-        # The fused prologues' launchers live in `qsa_prologue`.
-        module = qsa if hasattr(qsa, attr) else qsa_prologue
+    for module, attr, run in _qsa_helper_runs(qsa, tokens, offset).values():
         _plain_vs_cached(run, (getattr(module, attr), getattr(module, _KERNELS[attr])))
 
 
@@ -482,10 +492,10 @@ def test_qsa_helpers_replay_in_a_cuda_graph(qsa):
     """mRoPE and the cache writes also run in the decode graph."""
     runs = _qsa_helper_runs(qsa, 16)
     names = ("mrope", "store_raw", "store_compressed")
-    ref = [t for name in names for t in runs[name][1]()]
+    ref = [t for name in names for t in runs[name][2]()]
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        out = [t for name in names for t in runs[name][1]()]
+        out = [t for name in names for t in runs[name][2]()]
     graph.replay()
     torch.cuda.synchronize()
     assert _bitwise_equal(out, ref)

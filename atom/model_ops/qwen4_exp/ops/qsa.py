@@ -565,6 +565,40 @@ def _rotate_mrope(x, y, cos, sin, dims, ROTARY_DIM: tl.constexpr):
 
 
 @triton.jit
+def _gemma_norm_mrope_head(
+    src,
+    weight_ptr,
+    eps,
+    cos_ptr,
+    sin_ptr,
+    positions_ptr,
+    pos_axis_stride,
+    token_offset,
+    dims,
+    HEAD_DIM: tl.constexpr,
+    ROTARY_DIM: tl.constexpr,
+    SECTION_H: tl.constexpr,
+    SECTION_W: tl.constexpr,
+):
+    """Gemma RMSNorm (`1 + weight`) of the head at `src`, rounded to its
+    dtype, then partial interleaved mRoPE at the token's positions: axis `a`
+    of the token at `positions_ptr + a * pos_axis_stride + token_offset`."""
+    dmask = dims < HEAD_DIM
+    x = tl.load(src + dims, mask=dmask, other=0.0).to(tl.float32)
+    w = tl.load(weight_ptr + dims, mask=dmask, other=0.0).to(tl.float32) + 1.0
+    rstd = tl.rsqrt(tl.sum(x * x, 0) / HEAD_DIM + eps)
+    normed = (x * rstd * w).to(src.dtype.element_ty)
+    half = ROTARY_DIM // 2
+    freq = dims % half
+    axis = _interleaved_mrope_axis(freq, SECTION_H, SECTION_W)
+    position = tl.load(positions_ptr + axis * pos_axis_stride + token_offset)
+    cos, sin = _mrope_cos_sin(cos_ptr, sin_ptr, position, freq, ROTARY_DIM, normed)
+    paired = tl.where(dims < half, dims + half, dims - half)
+    partner = tl.gather(normed, paired, axis=0).to(tl.float32)
+    return _rotate_mrope(normed, partner, cos, sin, dims, ROTARY_DIM)
+
+
+@triton.jit
 def _qsa_mrope_kernel(
     q_ptr,
     k_ptr,

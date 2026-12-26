@@ -13,7 +13,7 @@
   (`qsa_store_rows`).
 
 The expressions are those of the separate kernels (the shared `@triton.jit`
-pieces: `_gemma_norm_mrope_head`, also the mono fallback draft's
+pieces of `ops/qsa.py`: `_gemma_norm_mrope_head`, also the mono fallback draft's
 `qsa_norm_rope_cache`, over `_rotate_mrope` and `_store_fp8_row`); the norm's
 sum of squares is reduced in another order, so a rare element is one BF16
 step off. A head's RoPE partner is gathered from its normalized row. One
@@ -30,45 +30,10 @@ from atom.model_ops.qwen4_exp.ops.qsa import (
     _FMT_FP8,
     FP8_MAX,
     _cache_format,
-    _interleaved_mrope_axis,
-    _mrope_cos_sin,
-    _rotate_mrope,
+    _gemma_norm_mrope_head,
     _store_fp8_row,
     rope_axis_stride,
 )
-
-
-@triton.jit
-def _gemma_norm_mrope_head(
-    src,
-    weight_ptr,
-    eps,
-    cos_ptr,
-    sin_ptr,
-    token_positions_ptr,
-    pos_axis_stride,
-    dims,
-    HEAD_DIM: tl.constexpr,
-    ROTARY_DIM: tl.constexpr,
-    SECTION_H: tl.constexpr,
-    SECTION_W: tl.constexpr,
-):
-    """Gemma RMSNorm (`1 + weight`) of the head at `src`, rounded to its
-    dtype, then partial interleaved mRoPE at the token's positions
-    (`token_positions_ptr`, its T row; H / W rows `pos_axis_stride` apart)."""
-    dmask = dims < HEAD_DIM
-    x = tl.load(src + dims, mask=dmask, other=0.0).to(tl.float32)
-    w = tl.load(weight_ptr + dims, mask=dmask, other=0.0).to(tl.float32) + 1.0
-    rstd = tl.rsqrt(tl.sum(x * x, 0) / HEAD_DIM + eps)
-    normed = (x * rstd * w).to(src.dtype.element_ty)
-    half = ROTARY_DIM // 2
-    freq = dims % half
-    axis = _interleaved_mrope_axis(freq, SECTION_H, SECTION_W)
-    position = tl.load(token_positions_ptr + axis * pos_axis_stride)
-    cos, sin = _mrope_cos_sin(cos_ptr, sin_ptr, position, freq, ROTARY_DIM, normed)
-    paired = tl.where(dims < half, dims + half, dims - half)
-    partner = tl.gather(normed, paired, axis=0).to(tl.float32)
-    return _rotate_mrope(normed, partner, cos, sin, dims, ROTARY_DIM)
 
 
 @triton.jit
@@ -100,7 +65,6 @@ def _qsa_gqa_prologue_fp8_kernel(
     stride_scale_head,
     num_slots,
     Q_HEADS: tl.constexpr,
-    K_HEADS: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     ROTARY_DIM: tl.constexpr,
     SECTION_H: tl.constexpr,
@@ -125,8 +89,9 @@ def _qsa_gqa_prologue_fp8_kernel(
         eps,
         cos_ptr,
         sin_ptr,
-        pos_ptr + token * pos_token_stride,
+        pos_ptr,
         pos_axis_stride,
+        token * pos_token_stride,
         dims,
         HEAD_DIM,
         ROTARY_DIM,
@@ -218,8 +183,9 @@ def _qsa_norm_rope_kernel(
         eps,
         cos_ptr,
         sin_ptr,
-        pos_ptr + token * pos_token_stride,
+        pos_ptr,
         pos_axis_stride,
+        token * pos_token_stride,
         dims,
         HEAD_DIM,
         ROTARY_DIM,
@@ -403,8 +369,7 @@ def qsa_gqa_prologue_fp8(
     ):
         raise ValueError("the fused prologue writes an FP8 K/V cache")
     if (
-        k_cache.ndim != 4
-        or tuple(k_cache.shape[2:]) != (num_kv_heads, head_dim)
+        tuple(k_cache.shape[2:]) != (num_kv_heads, head_dim)
         or k_cache.stride(-1) != 1
         or v_cache.shape != k_cache.shape
     ):
@@ -458,7 +423,6 @@ def qsa_gqa_prologue_fp8(
         k_scale_slots.stride(1),
         k_cache_slots.shape[0],
         Q_HEADS=num_heads,
-        K_HEADS=num_kv_heads,
         HEAD_DIM=head_dim,
         ROTARY_DIM=rotary_emb.rotary_dim,
         SECTION_H=sections[1],
