@@ -4,6 +4,7 @@
 """CSA2 model projections; cache storage and sparse kernels have separate owners."""
 
 import logging
+from functools import cache
 
 import torch
 from aiter import QuantType
@@ -71,6 +72,20 @@ from .config import AttentionMode
 from .layers import converted_linear_config, native_quant_config
 
 logger = logging.getLogger("atom")
+
+
+@cache
+def _decode_query_window_backend():
+    """Load the optional FlyDSL operator once after the hardware gate."""
+    try:
+        from atom.model_ops.deepseek_v41.decode_query_window import decode_query_window
+    except ImportError as exc:
+        module = exc.name or ""
+        if module != "flydsl" and not module.startswith(("flydsl.", "aiter.")):
+            raise
+        logger.warning("DeepSeek-V4.1 decode query/window fusion is disabled: %s", exc)
+        return None
+    return decode_query_window
 
 
 def _live_step():
@@ -328,6 +343,7 @@ class Attention(nn.Module):
             config.num_attention_heads * self.head_dim,
             quant_config=converted_linear_config(config),
         )
+        self._decode_query_window_op = self._load_decode_query_window(config, tp_size)
         self.kv_norm = RMSNorm(self.head_dim, config.rms_norm_eps)
         # Both latents are slices of the one `wqkv_a` output and neither norm
         # reads the other's result, so they are one launch rather than two.
@@ -545,6 +561,129 @@ class Attention(nn.Module):
             )
         return self._fused_attention_support
 
+    def _load_decode_query_window(self, config, tp_size):
+        """Load the optional kernel for the MI308X layout it was tuned for."""
+        if not (
+            envs.ATOM_DSV41_DECODE_WQ_B_Q_KV
+            and tp_size == 4
+            and self.heads == 16
+            and self.head_dim == 512
+            and config.q_lora_rank == 1280
+            and self.wq_b.quant_type.value == QuantType.per_Token.value
+            and torch.cuda.is_available()
+        ):
+            return None
+        device = torch.cuda.get_device_properties(torch.cuda.current_device())
+        arch = getattr(device, "gcnArchName", "").split(":", 1)[0]
+        if arch != "gfx942" or device.multi_processor_count != 80:
+            return None
+        return _decode_query_window_backend()
+
+    def _try_decode_query_window(
+        self, q, kv, cache, step, rope
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+        """Run the single-row query/window kernel when the layout qualifies."""
+        norm = self.qk_norm
+        if not (
+            step.decode
+            and not step.tentative
+            and step.running_tokens == 1
+            and not cache.kv_fp8
+            and not cache.window_fp8
+            and not cache.packed
+            and isinstance(norm, DualRMSNormPerToken)
+            and norm.quant_dtype == torch.float8_e4m3fnuz
+            and norm.q_norm.eps == norm.k_norm.eps == 1e-20
+        ):
+            return None
+
+        # The kernel reads contiguous BF16 latents in 16-byte vectors.
+        if not (
+            rope.rope_dim == 64
+            and q.shape[-1] == q.numel() == 1280
+            and q.is_contiguous()
+            and q.storage_offset() % 8 == 0
+            and q.dtype == kv.dtype == torch.bfloat16
+            and kv.shape[-1] == kv.numel() == 512
+            and kv.is_contiguous()
+            and kv.storage_offset() % 8 == 0
+        ):
+            return None
+
+        positions = step.positions
+        cos, sin = rope.cos_cache, rope.sin_cache
+        # The launch reads one position and indexes 32 adjacent values per RoPE row.
+        if not (
+            positions.dtype == torch.int64
+            and positions.numel() > 0
+            and positions.is_contiguous()
+            and step.batch_ids.dtype == torch.int32
+            and step.batch_ids.numel() == 1
+            and step.cu_seqlens_q.dtype == torch.int32
+            and step.cu_seqlens_q.is_contiguous()
+            and step.cu_seqlens_q.numel() >= 2
+            and step.slots.dtype == torch.int32
+            and step.slots.is_contiguous()
+            and step.slots.numel() >= 1
+            and cos.dtype == sin.dtype == torch.bfloat16
+            and cos.ndim == 2
+            and cos.shape == sin.shape
+            and cos.shape[0] > 0
+            and cos.shape[1] == 32
+            and cos.is_contiguous()
+            and sin.is_contiguous()
+        ):
+            return None
+
+        q_weight, kv_weight = norm.q_norm.weight, norm.k_norm.weight
+        weight, scale = self.wq_b.weight, self.wq_b.weight_scale
+        if not (
+            q_weight is not None
+            and kv_weight is not None
+            and q_weight.dtype == kv_weight.dtype == torch.bfloat16
+            and q_weight.shape == (1280,)
+            and kv_weight.shape == (512,)
+            and q_weight.is_contiguous()
+            and kv_weight.is_contiguous()
+            and q_weight.storage_offset() % 8 == 0
+            and kv_weight.storage_offset() % 8 == 0
+            and self.wq_b.bias is None
+            and not self.wq_b.is_output_padded
+            and self.wq_b.native_a8_group_rows is None
+            and getattr(weight, "is_shuffled", False)
+            and weight.shape == (8192, 1280)
+            and weight.dtype == torch.float8_e4m3fnuz
+            and weight.is_contiguous()
+            and weight.storage_offset() % 16 == 0
+            and scale.dtype == torch.float32
+            and scale.numel() == 8192
+            and scale.is_contiguous()
+            and cache.pool.dtype == torch.bfloat16
+            and cache.pool.shape[-1] == 512
+            and cache.pool.is_contiguous()
+        ):
+            return None
+        window = cache.geometry.window(self.spec.layer_id, cache.num_pages)
+        if not window.ring_slots == window.ring_stride == window.run_rows == 128:
+            return None
+        return self._decode_query_window_op(
+            q=q,
+            weight=weight,
+            q_norm_weight=q_weight,
+            kv_norm_weight=kv_weight,
+            weight_scale=scale,
+            cos=cos,
+            sin=sin,
+            positions=positions,
+            kv=kv,
+            pool=cache.pool,
+            batches=step.batch_ids,
+            cu=step.cu_seqlens_q,
+            slots=step.slots,
+            ring_start=window.ring_start,
+            slot_rows=window.slot_rows,
+        )
+
     def _a8w4_fusions(self, hidden, cache, rope, queries):
         """Select the raw BF16-Q ASM path and its optional KV norm fusion."""
         if not (self._fused_a8w4 and cache.packed):
@@ -612,14 +751,12 @@ class Attention(nn.Module):
     def _fork_select(self, hidden, qr, qr_scale, cache, step, rope, *, compressed):
         """The scorer, and the compressor's join, wherever those two run.
 
-        Moving the indexer off the main stream buys nothing by itself; what it
-        buys is the other side, where the query projection and the fused
-        rope/window launch stop being in front of it. Where it is not forked,
-        the scorer runs on the main stream and its wait is that stream's join
-        with the compressor -- the same edge, drawn on one stream fewer.
+        On the separate path, the Indexer can overlap the query projection
+        and RoPE/window update. Fused decode produces the Indexer latent in
+        the query/window kernel, so that kernel runs before this fork.
 
-        Both waits are lines here: the projections cannot precede `qk_norm`,
-        the scorer cannot precede the compressor's index row.
+        In both paths the scorer waits for the compressor's index row.
+        Without a side stream the same wait runs on the main stream.
         """
         if self.indexer is not None:
             self._select(hidden, qr, qr_scale, cache, step, rope, compressed)
@@ -654,7 +791,20 @@ class Attention(nn.Module):
         # safe: the scorer reads the index plane, the compressor its arena.
         fused = self._use_fused_attention(hidden, cache, rope)
         fused_a8w4, norm_a8w4 = self._a8w4_fusions(hidden, cache, rope, queries)
-        if fused or norm_a8w4:
+        quantized_out = fused or fused_a8w4
+        # The Indexer forks after the query/window kernel produces its FP8 latent.
+        query_window = None
+        if (
+            not quantized_out
+            and queries is None
+            and self._decode_query_window_op is not None
+        ):
+            query_window = self._try_decode_query_window(
+                q_lora, kv_pre, cache, step, rope
+            )
+        if query_window is not None:
+            query, qr, qr_scale = query_window
+        elif fused or norm_a8w4:
             qr, qr_scale = self._prepare_fused_attention(
                 q_lora, kv_pre, cache, step, rope, a8w4=norm_a8w4
             )
@@ -666,20 +816,26 @@ class Attention(nn.Module):
         )
         if queries is not None:
             qr, qr_scale = queries.take(qr, qr_scale)
-        query = self.wq_b(qr, x_scale=qr_scale).unflatten(
-            -1, (self.heads, self.head_dim)
-        )
-        prepared = (
-            None
-            if fused or fused_a8w4
-            else self._prepare_attention(query, kv_normed, cache, step, rope, queries)
-        )
+        if query_window is None:
+            query = self.wq_b(qr, x_scale=qr_scale).unflatten(
+                -1, (self.heads, self.head_dim)
+            )
+            prepared = (
+                None
+                if quantized_out
+                else self._prepare_attention(
+                    query, kv_normed, cache, step, rope, queries
+                )
+            )
+        else:
+            # The BF16 ring already contains this step's KV row.
+            prepared = (False, None, None, None)
         # A forked compressor was already waited at the scorer; it is named
         # too because a TR recording holds every forked stream until it is
         # joined -- with or without a forked scorer (`ATOM_DSV41_SIDE_STREAMS`
         # 1 forks the compressor alone).
         join_stream(self.index_stream, self.compress_stream)
-        if fused or fused_a8w4:
+        if quantized_out:
             x_fp8, x_scale = self._fused_output_buffers(
                 query.shape[:-2].numel(), query.device
             )

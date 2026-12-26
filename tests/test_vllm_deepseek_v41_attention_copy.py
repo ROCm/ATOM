@@ -28,11 +28,13 @@ retrained into noise within a month.
 import ast
 import hashlib
 import pathlib
+import sys
 from types import MethodType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
+from aiter_stub import atom_under_stubs
 
 NEWLINE = chr(10)
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -47,7 +49,9 @@ CORE_PREPARE_DIGEST = "be867dc7c7620cf8"
 # capture break does not own those CSR buffers and uses ordinary fused dispatch.
 # Core's packed prefill takes the step's query tile (`BatchStep.query_tile`);
 # not ported on purpose: the plugin keeps the kernel's default tile.
-CORE_FORWARD_DIGEST = "1d670ac5ec1fc919"
+# The plugin uses the same decode query/window gate in _attend_block
+# and skips the second ring write when the kernel succeeds.
+CORE_FORWARD_DIGEST = "ab88e8f311112d9f"
 
 
 @pytest.fixture
@@ -200,6 +204,7 @@ def test_plugin_attend_block_restores_the_mx_scale(plugin_attention):
         project_qkv=Mock(return_value=(object(), object())),
         qk_norm=Mock(return_value=(object(), object(), object())),
         _fork_select=Mock(side_effect=ReachedSelection),
+        _decode_query_window_op=None,
     )
     cache = SimpleNamespace(current_step=object())
     with pytest.raises(ReachedSelection):
@@ -239,6 +244,7 @@ def test_plugin_quantized_qkv_preserves_bf16_auxiliary_readers(
         project_qkv=Mock(return_value=(object(), object())),
         qk_norm=Mock(return_value=(qr, qr_scale, kv)),
         _fork_select=Mock(side_effect=ReachedSelection),
+        _decode_query_window_op=None,
     )
     frozen_step, live_step, rope = object(), object(), object()
     cache = SimpleNamespace(current_step=live_step)
@@ -338,6 +344,7 @@ def test_core_fused_output_scale_crosses_break_without_copy(
         project_qkv=Mock(return_value=(hidden, kv)),
         _use_fused_attention=Mock(return_value=not a8w4),
         _a8w4_fusions=Mock(return_value=(a8w4, a8w4)),
+        _decode_query_window_op=None,
         _prepare_fused_attention=Mock(return_value=(hidden, None)),
         _fork_select=Mock(),
         wq_b=Mock(return_value=hidden),
@@ -520,6 +527,449 @@ def _undecorated(path, name, scope, class_name=None):
     return scope[name]
 
 
+@pytest.fixture
+def make_decode_query_window_attention(monkeypatch):
+    """Build the real layer with controlled device and optional kernel availability."""
+    with atom_under_stubs() as load, monkeypatch.context() as patch:
+        attention = load("atom.models.deepseek_v41.attention")
+        config_module = load("atom.models.deepseek_v41.config")
+        linear = load("atom.model_ops.linear")
+        layernorm = load("atom.model_ops.layernorm")
+        patch.setenv("ATOM_DSV41_A8W4_ATTN", "off")
+
+        class UnavailableBackend:
+            def __init__(self, error):
+                self.error = error
+
+            @property
+            def decode_query_window(self):
+                raise self.error
+
+        def make_layer(kernel, case="supported"):
+            flag = "ATOM_DSV41_DECODE_WQ_B_Q_KV"
+            if case == "flag-unset":
+                patch.delenv(flag, raising=False)
+            else:
+                patch.setenv(flag, "1")
+            tp_size = 8 if case == "wrong-tp" else 4
+            local_heads = 8 if case == "wrong-local-head-count" else 16
+            group = SimpleNamespace(rank_in_group=0, world_size=tp_size)
+            for module in (attention, linear):
+                patch.setattr(module, "get_tp_group", lambda: group)
+            patch.setattr(
+                layernorm, "get_tensor_model_parallel_world_size", lambda: tp_size
+            )
+            props = SimpleNamespace(
+                gcnArchName=(
+                    "gfx950:sramecc+:xnack-"
+                    if case == "wrong-architecture"
+                    else "gfx942:sramecc+:xnack-"
+                ),
+                multi_processor_count=120 if case == "wrong-cu-count" else 80,
+            )
+            patch.setattr(torch.cuda, "is_available", lambda: case != "no-device")
+            patch.setattr(torch.cuda, "current_device", lambda: 3)
+            get_properties = Mock(return_value=props)
+            patch.setattr(torch.cuda, "get_device_properties", get_properties)
+            module_name = "atom.model_ops.deepseek_v41.decode_query_window"
+            missing = {
+                "missing-flydsl": ModuleNotFoundError(
+                    "No module named 'flydsl'", name="flydsl"
+                ),
+                "missing-stream-helper": ImportError(
+                    "cannot import name 'current_stream_arg'",
+                    name="aiter.ops.flydsl.kernels.tensor_shim",
+                ),
+                "broken-provider": ModuleNotFoundError(
+                    "No module named 'atom.model_ops.internal_dependency'",
+                    name="atom.model_ops.internal_dependency",
+                ),
+            }.get(case)
+            provider = SimpleNamespace(decode_query_window=kernel)
+            patch.setitem(
+                sys.modules,
+                module_name,
+                UnavailableBackend(missing) if missing else provider,
+            )
+            config = SimpleNamespace(
+                head_dim=256 if case == "wrong-head-dim" else 512,
+                o_lora_rank=32,
+                num_attention_heads=local_heads * tp_size,
+                o_groups=8,
+                hidden_size=32,
+                q_lora_rank=1024 if case == "wrong-q-width" else 1280,
+                rms_norm_eps=1e-20,
+                fp4ptpc=case != "wrong-quantization",
+            )
+            spec = config_module.LayerAttentionSpec(
+                layer_id=0, ratio=0, mode=config_module.AttentionMode.WINDOW
+            )
+            layer = attention.Attention(config, spec)
+            if case in {
+                "supported",
+                "wrong-architecture",
+                "wrong-cu-count",
+                "missing-flydsl",
+                "missing-stream-helper",
+            }:
+                get_properties.assert_called_once_with(3)
+            else:
+                get_properties.assert_not_called()
+            return attention, layer
+
+        attention._decode_query_window_backend.cache_clear()
+        try:
+            yield patch, make_layer
+        finally:
+            attention._decode_query_window_backend.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "supported",
+        "flag-unset",
+        "wrong-tp",
+        "wrong-local-head-count",
+        "wrong-head-dim",
+        "wrong-q-width",
+        "wrong-quantization",
+        "no-device",
+        "wrong-architecture",
+        "wrong-cu-count",
+    ],
+)
+def test_decode_query_window_loads_only_when_supported(
+    make_decode_query_window_attention, case
+):
+    _, make_layer = make_decode_query_window_attention
+    kernel = Mock()
+    _, layer = make_layer(kernel, case)
+    assert layer._decode_query_window_op is (kernel if case == "supported" else None)
+
+
+@pytest.mark.parametrize(
+    "case, symbol",
+    [("missing-flydsl", "flydsl"), ("missing-stream-helper", "current_stream_arg")],
+)
+def test_decode_query_window_warns_once_when_backend_unavailable(
+    make_decode_query_window_attention, caplog, case, symbol
+):
+    _, make_layer = make_decode_query_window_attention
+    for _ in range(2):
+        _, layer = make_layer(Mock(), case)
+        assert layer._decode_query_window_op is None
+    warnings = [
+        message for message in caplog.messages if "fusion is disabled" in message
+    ]
+    assert len(warnings) == 1
+    assert symbol in warnings[0]
+
+
+def test_decode_query_window_propagates_unexpected_import_error(
+    make_decode_query_window_attention,
+):
+    _, make_layer = make_decode_query_window_attention
+    with pytest.raises(ModuleNotFoundError, match="internal_dependency"):
+        make_layer(Mock(), "broken-provider")
+
+
+def _load_decode_test_weights(layer, patch, case):
+    from atom.model_ops import linear, utils
+
+    # Exercise the real layout writer while replacing the AITER permutation.
+    patch.setattr(utils, "shuffle_weight", lambda weight, **kwargs: weight)
+    patch.setattr(linear, "use_triton_gemm", lambda: case == "unshuffled-weight")
+    patch.setattr(linear, "gemm_a8w8_triton", Mock())
+    dtype = torch.float8_e4m3fnuz
+    layer.weight.data = torch.empty((8192, 1280), dtype=dtype)
+    layer.weight.data.view(torch.uint8).zero_()
+    layer.weight_scale.data = torch.ones(8192, 1)
+    layer.process_weights_after_loading()
+
+    weight_layout = {
+        "weight-shape": lambda: layer.weight[:-1],
+        "weight-dtype": lambda: layer.weight.view(torch.int8),
+        "strided-weight": lambda: torch.empty((1280, 8192), dtype=dtype).T,
+        "misaligned-weight": lambda: torch.empty(8192 * 1280 + 1, dtype=dtype)[1:].view(
+            8192, 1280
+        ),
+    }.get(case)
+    if weight_layout is not None:
+        layer.weight.data = weight_layout()
+    scale_layout = {
+        "scale-count": lambda: layer.weight_scale[:-1],
+        "scale-dtype": lambda: layer.weight_scale.bfloat16(),
+        "strided-scale": lambda: torch.ones(8192, 2)[:, :1],
+    }.get(case)
+    if scale_layout is not None:
+        layer.weight_scale.data = scale_layout()
+
+
+@pytest.mark.parametrize("source", ["core", "plugin"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "decode",
+        "disabled",
+        "tentative",
+        "prefill",
+        "multiple-running-tokens",
+        "kv-fp8",
+        "window-fp8",
+        "packed",
+        "bounded-queries",
+        "misaligned-q",
+        "misaligned-kv",
+        "strided-q",
+        "strided-kv",
+        "eps",
+        "kv-weight",
+        "fp8-format",
+        "other-norm",
+        "unshuffled-weight",
+        "weight-shape",
+        "weight-dtype",
+        "strided-weight",
+        "misaligned-weight",
+        "scale-count",
+        "scale-dtype",
+        "strided-scale",
+        "pool-dtype",
+        "pool-width",
+        "strided-pool",
+        "position-dtype",
+        "empty-positions",
+        "strided-positions",
+        "batch-id-dtype",
+        "batch-id-count",
+        "short-cu-seqlens",
+        "strided-cu-seqlens",
+        "empty-slots",
+        "slot-dtype",
+        "rope-dtype",
+        "rope-dim",
+        "empty-rope-tables",
+        "mismatched-rope-tables",
+        "wrong-rope-width",
+        "ring-slots",
+        "ring-stride",
+        "ring-run-rows",
+    ],
+)
+def test_decode_query_window_dispatch(make_decode_query_window_attention, source, case):
+    """Run both forwards and check which implementation receives the step."""
+    patch, make_layer = make_decode_query_window_attention
+    hidden = torch.empty(1, 1, 32, dtype=torch.bfloat16)
+    latents = torch.zeros(1, 1, 1792, dtype=torch.bfloat16)
+    q_lora, kv_pre = latents.split((1280, 512), dim=-1)
+    if case == "misaligned-q":
+        q_lora = latents[..., 1:1281]
+    elif case == "misaligned-kv":
+        kv_pre = latents[..., 1279:1791]
+    elif case == "strided-q":
+        q_lora = torch.empty(1, 1, 2560, dtype=q_lora.dtype)[..., ::2]
+    elif case == "strided-kv":
+        kv_pre = torch.empty(1, 1, 1024, dtype=kv_pre.dtype)[..., ::2]
+    qr = torch.empty_like(q_lora, dtype=torch.float8_e4m3fnuz)
+    scale = torch.ones(1, 1, 1)
+    kv = torch.ones_like(kv_pre)
+    rotated = torch.ones(1, 1, 16, 512, dtype=torch.bfloat16)
+    kernel = Mock(return_value=(rotated, qr, scale))
+    attention, model = make_layer(
+        kernel, "flag-unset" if case == "disabled" else "supported"
+    )
+
+    # Keep the real norm weights and mock only the math launches on CPU.
+    model.q_norm.weight.data = torch.ones(1280, dtype=torch.bfloat16)
+    model.kv_norm.weight.data = torch.ones(
+        512, dtype=torch.float32 if case == "kv-weight" else torch.bfloat16
+    )
+    if case == "other-norm":
+        model.qk_norm = attention.DualRMSNormBF16(model.q_norm, model.kv_norm)
+    elif case == "fp8-format":
+        model.qk_norm.quant_dtype = torch.float8_e4m3fn
+    if case == "eps":
+        model.q_norm.eps = 1e-6
+    model.qk_norm._norm = Mock(return_value=(qr.view(1, 1280), scale.view(1, 1)))
+    _load_decode_test_weights(model.wq_b, patch, case)
+    model.wq_b.forward = Mock(return_value=torch.zeros_like(rotated).flatten(-2))
+    model.project_qkv = Mock(return_value=(q_lora, kv_pre))
+    model._fork_select = Mock()
+    model._project_out = Mock(side_effect=lambda output, *args: output)
+    patch.setattr(
+        attention.forward_context,
+        "get_forward_context",
+        lambda: SimpleNamespace(main_stream=None),
+    )
+
+    step = SimpleNamespace(
+        requests=[0],
+        decode=case != "prefill",
+        query_tile=32,
+        tentative=case == "tentative",
+        running_tokens=2 if case == "multiple-running-tokens" else 1,
+        positions=torch.tensor([127]),
+        batch_ids=torch.tensor([0], dtype=torch.int32),
+        cu_seqlens_q=torch.tensor([0, 1], dtype=torch.int32),
+        slots=torch.tensor([0], dtype=torch.int32),
+    )
+    rope = SimpleNamespace(
+        rope_dim=64,
+        cos_cache=torch.ones(128, 32, dtype=torch.bfloat16),
+        sin_cache=torch.zeros(128, 32, dtype=torch.bfloat16),
+    )
+    if case == "position-dtype":
+        step.positions = step.positions.int()
+    elif case == "empty-positions":
+        step.positions = step.positions[:0]
+    elif case == "strided-positions":
+        step.positions = torch.arange(4)[::2]
+    elif case == "batch-id-dtype":
+        step.batch_ids = step.batch_ids.long()
+    elif case == "batch-id-count":
+        step.batch_ids = step.batch_ids.repeat(2)
+    elif case == "short-cu-seqlens":
+        step.cu_seqlens_q = step.cu_seqlens_q[:1]
+    elif case == "strided-cu-seqlens":
+        step.cu_seqlens_q = torch.tensor([0, 0, 1, 0], dtype=torch.int32)[::2]
+    elif case == "empty-slots":
+        step.slots = step.slots[:0]
+    elif case == "slot-dtype":
+        step.slots = step.slots.long()
+    elif case == "rope-dtype":
+        rope.sin_cache = rope.sin_cache.float()
+    elif case == "rope-dim":
+        rope.rope_dim = 32
+    elif case == "empty-rope-tables":
+        rope.cos_cache = rope.cos_cache[:0]
+        rope.sin_cache = rope.sin_cache[:0]
+    elif case == "mismatched-rope-tables":
+        rope.sin_cache = rope.sin_cache[:-1]
+    elif case == "wrong-rope-width":
+        rope.cos_cache = torch.ones(128, 16, dtype=torch.bfloat16)
+        rope.sin_cache = torch.zeros_like(rope.cos_cache)
+    window = SimpleNamespace(
+        ring_start=0,
+        slot_rows=128,
+        ring_slots=256 if case == "ring-slots" else 128,
+        ring_stride=256 if case == "ring-stride" else 128,
+        run_rows=256 if case == "ring-run-rows" else 128,
+    )
+    indices = (0, 1, 2, 3)
+    queries = (
+        SimpleNamespace(
+            rows=torch.tensor([0]),
+            positions=step.positions,
+            take=lambda qr, scale: (qr, scale),
+            indices=Mock(return_value=indices),
+        )
+        if case == "bounded-queries"
+        else None
+    )
+    deferred = None if step.decode else kv
+    if case == "strided-pool":
+        pool = torch.empty(512, 128, dtype=torch.bfloat16).T
+    else:
+        dtype = torch.float32 if case == "pool-dtype" else torch.bfloat16
+        pool = torch.empty(128, 256 if case == "pool-width" else 512, dtype=dtype)
+    cache = SimpleNamespace(
+        current_step=step,
+        kv_fp8=case == "kv-fp8",
+        window_fp8=case == "window-fp8",
+        packed=case == "packed",
+        pool=pool,
+        geometry=SimpleNamespace(window=Mock(return_value=window)),
+        num_pages=1,
+        query_fp8=Mock(return_value=None),
+        rope_quant_window=Mock(return_value=(deferred, deferred)),
+        rotate_query=Mock(),
+        rope_positions=Mock(return_value=step.positions),
+        attention_indices=Mock(return_value=indices),
+        main_view=Mock(),
+        ring_view=Mock(),
+        write_window=Mock(),
+    )
+    kernels = {
+        name: Mock(side_effect=lambda q, *args, **kwargs: q)
+        for name in (
+            "sparse_attn_v4_paged_2src",
+            "sparse_attn_v41_paged_2src_bf16",
+            "packed_decode",
+            "packed_prefill",
+        )
+    }
+    if source == "core":
+        for name, attend in kernels.items():
+            patch.setattr(attention, name, attend)
+        model._attend = Mock(wraps=model._attend)
+        output = model(hidden, None, cache, step, rope, queries)
+        prepared = (False, None, deferred, deferred) if queries is None else None
+        assert model._attend.call_args.args[4] == prepared
+    else:
+        scope = {"torch": torch, "join_stream": attention.join_stream, **kernels}
+        patch.setattr(
+            type(model),
+            "_atom_v41_attend_block",
+            _undecorated(PLUGIN, "_attend_block", scope),
+            raising=False,
+        )
+        _undecorated(PLUGIN, "_attn_out_buffer", scope)
+        forward = _undecorated(PLUGIN, "_forward", scope)
+        output = forward(model, hidden, None, cache, object(), rope, queries)
+
+    expected_kernel = {
+        "kv-fp8": "sparse_attn_v41_paged_2src_bf16",
+        "packed": "packed_decode",
+    }.get(case, "sparse_attn_v4_paged_2src")
+    kernels[expected_kernel].assert_called_once()
+    # write_window(None) leaves the row previously written by the decode kernel.
+    cache.write_window.assert_called_once_with(model.spec.layer_id, deferred, step)
+    model._fork_select.assert_called_once()
+    actual_hidden, index_q, index_scale, actual_cache, actual_step, actual_rope = (
+        model._fork_select.call_args.args
+    )
+    assert (actual_hidden, actual_cache, actual_step, actual_rope) == (
+        hidden,
+        cache,
+        step,
+        rope,
+    )
+    assert model._fork_select.call_args.kwargs == {"compressed": False}
+    assert index_q.data_ptr() == qr.data_ptr()
+    assert index_scale.data_ptr() == scale.data_ptr()
+    if case == "decode":
+        kernel.assert_called_once_with(
+            q=q_lora,
+            weight=model.wq_b.weight,
+            q_norm_weight=model.q_norm.weight,
+            kv_norm_weight=model.kv_norm.weight,
+            weight_scale=model.wq_b.weight_scale,
+            cos=rope.cos_cache,
+            sin=rope.sin_cache,
+            positions=step.positions,
+            kv=kv_pre,
+            pool=cache.pool,
+            batches=step.batch_ids,
+            cu=step.cu_seqlens_q,
+            slots=step.slots,
+            ring_start=window.ring_start,
+            slot_rows=window.slot_rows,
+        )
+        model.qk_norm._norm.assert_not_called()
+        model.wq_b.forward.assert_not_called()
+        cache.rope_quant_window.assert_not_called()
+        assert torch.equal(output, rotated)
+    else:
+        kernel.assert_not_called()
+        model.qk_norm._norm.assert_called_once()
+        model.wq_b.forward.assert_called_once_with(index_q, x_scale=index_scale)
+        cache.rope_quant_window.assert_called_once()
+        assert torch.equal(
+            output, model.wq_b.forward.return_value.unflatten(-1, (16, 512))
+        )
+
+
 @pytest.mark.parametrize("native", [True, False])
 @pytest.mark.parametrize("decode", [False, True])
 @pytest.mark.parametrize("source", ["core", "plugin"])
@@ -591,6 +1041,7 @@ def test_fp8_kv_attends_with_a_bf16_query_where_aiter_has_no_mxfp8_attention(
         owner.__dict__.update(
             heads=heads,
             head_dim=dim,
+            _decode_query_window_op=None,
             index_stream=None,
             compress_stream=None,
             _fork_compress=Mock(return_value=False),
@@ -908,6 +1359,7 @@ def test_plugin_fused_region_writes_capture_buffers_and_orders_ring(
         softmax_scale=0.5,
         _fork_compress=Mock(return_value=True),
         project_qkv=Mock(return_value=(q, kv)),
+        _decode_query_window_op=None,
         qk_norm=Mock(side_effect=AssertionError("norm should be fused")),
         _fork_select=lambda *a, **k: events.append("select"),
         wq_b=lambda q, **k: q,

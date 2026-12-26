@@ -974,6 +974,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (row-reduction / GEMM order). On by default; 0 turns it off. Anything but
     # 0 / 1 raises.
     "ATOM_MONO_MLA_PREP": lambda: _strict_flag_env("ATOM_MONO_MLA_PREP", True),
+    "ATOM_DSV41_DECODE_WQ_B_Q_KV": lambda: _flag_env("ATOM_DSV41_DECODE_WQ_B_Q_KV"),
     # DeepSeek-V4.1: how many of an attention layer's branches leave the main
     # stream. 0 none; 1 the compressor, on the MoE's `alt_stream`, waited at
     # the scorer that first reads it; 2 the indexer as well, on one of its own.
