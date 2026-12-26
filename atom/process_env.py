@@ -280,6 +280,22 @@ def setup_sglang_plugin_process(gpu_archs: str | None) -> None:
         os.environ["GPU_ARCHS"] = gpu_archs
 
 
+def setup_pd_send_process(child_env: str) -> dict[str, str]:
+    """A P/D send process (``send_process.child_main``): ATOM_PD_SEND_CHILD_ENV's
+    ``KEY=VALUE,...`` for this process only, anything else refused. Returns it."""
+    applied = {}
+    for item in child_env.replace(",", " ").split():
+        key, sep, value = item.partition("=")
+        if not (sep and key.isidentifier()):
+            raise ValueError(
+                f"ATOM_PD_SEND_CHILD_ENV: {item!r} is not KEY=VALUE "
+                "(a value cannot hold ',' or spaces)"
+            )
+        applied[key] = value
+    os.environ.update(applied)
+    return applied
+
+
 def set_compile_cache_dirs(*, inductor_cache: str, triton_cache: str) -> None:
     """The one write outside an entrypoint, called only by
     ``compiler_inferface.InductorAdaptor.initialize_cache``: where Inductor and
