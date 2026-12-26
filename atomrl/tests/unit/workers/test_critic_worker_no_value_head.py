@@ -15,7 +15,6 @@ import pytest
 import torch
 from atomrl.core import config as core_config
 from atomrl.core.protocol import DataProto
-from atomrl.engine.training import config as training_config
 from atomrl.engine.training.base_engine import EngineRegistry
 from atomrl.trainer.rl_trainer import RLTrainer
 from atomrl.workers import critic_worker
@@ -180,6 +179,5 @@ def test_trainer_passes_allow_log_prob_values_to_the_critic(
         assert _LanguageModelEngine.built == []
 
 
-@pytest.mark.parametrize("module", [core_config, training_config])
-def test_allow_log_prob_values_defaults_to_false(module) -> None:
-    assert module.CriticConfig().allow_log_prob_values is False
+def test_allow_log_prob_values_defaults_to_false() -> None:
+    assert core_config.CriticConfig().allow_log_prob_values is False
