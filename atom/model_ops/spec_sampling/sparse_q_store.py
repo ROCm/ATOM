@@ -127,8 +127,9 @@ def load_q_candidate_row(q_store_ptrs, q_row, slot, thread_has_entries, ctx):
 
 def num_q_candidates_for(vocab_size: int) -> int:
     """Entries per stored q row for a draft over ``vocab_size`` ids:
-    `NUM_Q_CANDIDATES`, never more than the vocab. The store and the verify's
-    warmup both size by it."""
+    `NUM_Q_CANDIDATES`, never more than the vocab. DSpark's store and the
+    verify's scratch size by it; the verify's warmup takes the store's own
+    width (`RejectionSampler.arm_ratio`)."""
     return min(NUM_Q_CANDIDATES, vocab_size)
 
 
