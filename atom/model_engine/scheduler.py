@@ -35,7 +35,11 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 
-from atom.config import Config
+from atom.config import (
+    Config,
+    is_muse_dflash2_draft,
+    resolve_block_drafter_profile,
+)
 from atom.kv_transfer.disaggregation import KVConnectorOutput, kv_config_has_producer
 from atom.kv_transfer.disaggregation.pd_admission import PdAdmissionController
 from atom.kv_transfer.disaggregation.types import produced_no_handoff
@@ -1290,10 +1294,11 @@ class Scheduler:
         # connector's to say (`blocked_head_walk`); FIFO without its walk.
         if self.kv_connector is not None:
             self.blocked_head_walk = self.kv_connector.blocked_head_walk
-        has_spec = config.speculative_config is not None
+        spec_config = config.speculative_config
+        has_spec = spec_config is not None
         self.use_spec = has_spec and not is_pd_producer
         self.mtp_k: int = (
-            config.speculative_config.num_speculative_tokens if self.use_spec else 0
+            spec_config.num_speculative_tokens if self.use_spec else 0
         )  # type: ignore
         # Successor-token metadata belongs to the drafter, not to whether this
         # engine verifies drafts. A P/D producer keeps the drafter loaded and
@@ -1301,10 +1306,10 @@ class Scheduler:
         # pads or verifies. Gating this on `use_spec` left EAGLE's middle
         # chunks without `next_token_ids`: compute_draft_kv returned without
         # writing draft KV, and the DP alignment pass kept its dummy anchor.
-        # DSpark drafts from aux hidden states and does not read the successor.
-        self.drafter_needs_next_token = has_spec and not (
-            config.speculative_config.use_dspark()
-        )
+        # A block drafter (DSpark, DFlash2) drafts from aux hidden states and
+        # does not read the successor.
+        block_profile = resolve_block_drafter_profile(spec_config)
+        self.drafter_needs_next_token = has_spec and block_profile is None
         pp_size = getattr(config, "pipeline_parallel_size", 1)
         # Positions past `len(seq)` each forward's draft round writes KV to.
         # Allocated before the forward, with the step's own blocks: see
@@ -1312,14 +1317,11 @@ class Scheduler:
         # costs.
         self.draft_lookahead = draft_kv_lookahead(
             self.mtp_k,
-            block_drafter=(has_spec and config.speculative_config.use_dspark()),
+            profile=block_profile,
         )
-        if self.use_spec and "DFlash2DraftModel" in getattr(
-            getattr(config.speculative_config, "draft_model_hf_config", None),
-            "architectures",
-            (),
-        ):
-            # The block backbone writes the anchor as well as K predictions.
+        if self.use_spec and is_muse_dflash2_draft(config.speculative_config):
+            # Muse's block backbone writes the anchor as well as K predictions
+            # (native DFlash2's bonus row is in its profile's lookahead).
             self.draft_lookahead += 1
         self.block_manager.draft_lookahead = self.draft_lookahead
         self.is_deferred_out = defers_output(config)

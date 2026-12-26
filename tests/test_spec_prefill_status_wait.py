@@ -83,7 +83,7 @@ def _runner(runner_module, monkeypatch, batch, *, builder_defers=False):
     processor = object.__new__(runner_module.tokenIDProcessor)
     processor.runner = SimpleNamespace(h2d_groups=None)  # no publication registry
     processor.batch_info = SimpleNamespace(np=np.zeros(3, np.int32))
-    processor.draft_tokens_per_seq = 0
+    processor.draft_query_rows_per_seq = 0
     processor._stage_input_ids = lambda b, q, group: (
         "ids",
         None if b.has_prefill else carried,

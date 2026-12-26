@@ -17,6 +17,7 @@ from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_ops.attentions.mha_kv_pool import MhaKvPool
 from atom.model_ops.attentions.pool_layout.sub_pool_spec import Pool
 from atom.spec_decode import draft_window as dw
+from atom.spec_decode.block_drafter import DSPARK_BLOCK_DRAFTER
 from atom.spec_decode.draft_kv import DRAFT_KV_ROWS, DraftKvBuilder
 from atom.spec_decode.draft_window_state import DraftWindowStateBuilder
 
@@ -37,7 +38,9 @@ def _config(*, state=None, block=BLOCK, arch="DFlash2DraftModel", transfer=None)
         architectures=[arch], sliding_window=WINDOW_TOKENS, num_key_value_heads=8
     )
     spec = SimpleNamespace(
-        draft_model_hf_config=draft, num_speculative_tokens=SPEC_TOKENS
+        draft_model_hf_config=draft,
+        num_speculative_tokens=SPEC_TOKENS,
+        block_drafter_profile=DSPARK_BLOCK_DRAFTER,
     )
     return SimpleNamespace(
         speculative_config=spec,

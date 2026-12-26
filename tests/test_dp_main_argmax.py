@@ -21,6 +21,7 @@ import torch
 from aiter_stub import atom_without_aiter
 
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
+from atom.spec_decode.block_drafter import DSPARK_BLOCK_DRAFTER
 
 eh = None  # bound against the CPU stand-ins by `_modules`
 load_module = None  # imports against the same stand-ins
@@ -805,7 +806,9 @@ def test_maybe_warmup_calibrates_dp_heads_before_warmup(
             pipeline_parallel_size=1,
             speculative_config=(
                 types.SimpleNamespace(
-                    use_dspark=lambda: False, num_speculative_tokens=mtp_k
+                    use_dspark=lambda: False,
+                    num_speculative_tokens=mtp_k,
+                    block_drafter_profile=None,
                 )
                 if mtp_k
                 else None
@@ -917,6 +920,11 @@ def _probe_runner(mr, *, pp_size, spec_k, head, drafter):
             types.SimpleNamespace(
                 num_speculative_tokens=spec_k,
                 use_dspark=lambda: bool(drafter and drafter.is_block_drafter),
+                block_drafter_profile=(
+                    DSPARK_BLOCK_DRAFTER
+                    if drafter and drafter.is_block_drafter
+                    else None
+                ),
             )
             if spec_k
             else None
@@ -1076,7 +1084,7 @@ def test_mixed_profile_dp_probes_settle_through_batch_and_prepare_model(
 
     results = pp.run(stage_main)
     _assert_probes_settle(results, head, spec_k, bound)
-    lookahead = mp.draft_kv_lookahead(spec_k, block_drafter=True)
+    lookahead = mp.draft_kv_lookahead(spec_k, profile=DSPARK_BLOCK_DRAFTER)
     for settled in results:
         top = settled[0][0]
         for context, table in zip(top.context_lens, top.block_tables):

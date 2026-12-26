@@ -122,6 +122,11 @@ class DSparkProposer(Drafter):
     pass; the sequential dependency lives in the lightweight Markov head. The
     verify length defaults to the checkpoint's ``dspark_block_size`` and may be
     driven by a confidence schedule (variable-length, Level B) verification.
+
+    ``T`` below is the block's row count, ``query_rows_per_seq``: the block
+    queries and writes rows ``anchor + 1 .. anchor + T``. It equals the drafted
+    width ``draft_tokens_per_seq`` for DSpark (Muse's anchored block included);
+    native DFlash2's block starts at the bonus token, one row more.
     """
 
     #: The block pass with the greedy head, declared beside ``block`` only
@@ -200,13 +205,17 @@ class DSparkProposer(Drafter):
             and self._bound_draft_k_cache(forward_context) is not None
         )
 
+    def _make_lossless_state(self) -> DSparkLossless | None:
+        """Construct this block drafter's sampled-state flavor."""
+        return DSparkLossless.arm(self)
+
     def _arm_lossless_draft(self) -> DSparkLossless | None:
         """Allocates only; the runner binds the loaded draft model
         (`bind_target`, which allocates the sampled op's work for the head
         the draft shares) before any warmup or capture, since ``block``'s
         sampler branches on that binding in python and whichever side is
         bound is recorded."""
-        return DSparkLossless.arm(self)
+        return self._make_lossless_state()
 
     def _declare_draft_graphs(self):
         """The block pass, in whichever flavor this drafter is.
@@ -306,7 +315,7 @@ class DSparkProposer(Drafter):
             anchor_positions,
             scheduled_bs=running_bs,
             # Anchors at 0, so every row's context is exactly the block.
-            max_seqlen_k=1 + self.draft_tokens_per_seq,
+            max_seqlen_k=1 + self.query_rows_per_seq,
             stage=stage,
         )
 
@@ -393,20 +402,22 @@ class DSparkProposer(Drafter):
     def _init_draft_block_buffers(self) -> None:
         """Preallocate the block-pass metadata the separate-draft path rebinds."""
         max_bs = self.config.max_num_seqs
-        t = self.draft_tokens_per_seq
+        query_rows = self.query_rows_per_seq
         i64 = {"dtype": torch.int64, "device": self.device}
         i32 = {"dtype": torch.int32, "device": self.device}
         # Block absolute positions, [max_bs, T]; passed into forward_spec.
-        self._blk_positions = torch.zeros(max_bs, t, **i64)
+        self._blk_positions = torch.zeros(max_bs, query_rows, **i64)
         # Flat slot mapping for the block rows, [max_bs * T].
-        self._blk_slots = torch.zeros(max_bs * t, **i64)
+        self._blk_slots = torch.zeros(max_bs * query_rows, **i64)
         # Per-request KV length = anchor + 1 + T.
         self._blk_ctx_lens = torch.zeros(max_bs, **i32)
         # Every request contributes exactly T query rows, so cu_seqlens_q is a
         # constant ramp — build it once and only ever slice it.
-        self._blk_cu_seqlens_q = torch.arange(0, (max_bs + 1) * t, step=t, **i32)
+        self._blk_cu_seqlens_q = torch.arange(
+            0, (max_bs + 1) * query_rows, step=query_rows, **i32
+        )
         # Constant 1..T ramp used to expand anchors into block positions.
-        self._blk_offsets = torch.arange(1, t + 1, **i64)
+        self._blk_offsets = torch.arange(1, query_rows + 1, **i64)
         if self.model.block_attention_is_mla:
             # The MLA block plan's CSR. A draft that attends its block another
             # way builds what it reads itself: in `build_block_metadata` where
@@ -421,7 +432,7 @@ class DSparkProposer(Drafter):
             # max_model_len + T entries -- pad by max_bs * T so the unchecked
             # kv_indices_generate_triton write can never run past the buffer.
             self._blk_kv_indices = torch.zeros(
-                max_bs * (self.config.max_model_len + t), **i32
+                max_bs * (self.config.max_model_len + query_rows), **i32
             )
 
         self._blk_dtype_q = None
@@ -512,7 +523,7 @@ class DSparkProposer(Drafter):
             (rpm_sz, rpm_ty),
         ) = get_mla_metadata_info_v1(
             max_bs,
-            self.mtp_k,  # max_seqlen_qo = block width T
+            self.query_rows_per_seq,  # max_seqlen_qo = block width T
             self._blk_padded_heads,
             dtype_q,
             dtype_kv,
@@ -541,7 +552,7 @@ class DSparkProposer(Drafter):
         where the draft weights come from and how the target context reaches
         them (paged dual-source KV vs a private rolling window).
         """
-        return self.speculative_config.use_dspark_with_draft()
+        return self.speculative_config.use_block_drafter_with_draft()
 
     def _build_draft_model(self, model_class) -> nn.Module:
         if not self._with_draft:
@@ -564,7 +575,7 @@ class DSparkProposer(Drafter):
                 # a plain self.forward(...) with no other side effects.
                 getattr(model, "model", model).do_not_compile = True
                 logger.info("DSpark draft: torch.compile disabled by env.")
-            return model
+            return self._bind_drafter_widths(model)
 
         # Standalone draft: build from the DRAFT's own hf_config, exactly as
         # EagleProposer does for eagle3. Shallow-copy rather than deepcopy --
@@ -584,6 +595,7 @@ class DSparkProposer(Drafter):
         model = model_class(
             draft_atom_config,
             layer_offset=self.config.hf_config.num_hidden_layers,
+            **self._draft_model_kwargs(),
         )
         from atom.spec_decode.draft_kv import draft_kv_builder
 
@@ -596,6 +608,25 @@ class DSparkProposer(Drafter):
         if builder is not None:
             self.runner.draft_kv_builder = builder
         self._bind_kv_writers(builder, model)
+        return self._bind_drafter_widths(model)
+
+    def _draft_model_kwargs(self) -> dict:
+        return {}
+
+    def _bind_drafter_widths(self, model):
+        """Compute the model's immutable block geometry once at construction."""
+        window = getattr(model, "window_size", None)
+        if getattr(model, "draft_block_has_anchor", False):
+            # The block's first row is the anchor itself (Muse DFlash2): it
+            # drafts mtp_k proposals after it, uncapped by a window.
+            draft_tokens = self.mtp_k + 1
+        else:
+            draft_tokens = (
+                self.mtp_k if window is None else min(self.mtp_k, int(window))
+            )
+        profile = self.speculative_config.block_drafter_profile
+        self.draft_tokens_per_seq = draft_tokens
+        self.query_rows_per_seq = profile.query_rows(draft_tokens)
         return model
 
     def _bind_kv_writers(self, builder, model) -> None:
@@ -616,20 +647,6 @@ class DSparkProposer(Drafter):
             # ring's table, then prepares it like a pool's.
             self._write_context = self._write_window_state_context
             self._block_tables = self._window_state_block_tables
-
-    @property
-    def draft_tokens_per_seq(self) -> int:
-        """The whole block, in one pass -- capped at the rolling window, where
-        there is one, so the `[window ++ draft]` KV stays bounded.
-
-        The separate-draft flavor has no window to cap against: its context
-        lives in the paged pool addressed by absolute position, so what bounds
-        `[context ++ draft]` is the request's own length, not a ring.
-        """
-        window = getattr(self.model, "window_size", None)
-        if getattr(self.model, "draft_block_has_anchor", False):
-            return self.mtp_k + 1
-        return self.mtp_k if window is None else min(self.mtp_k, int(window))
 
     def _resolve_mtp_k(self) -> int:
         draft_cfg = self.speculative_config.draft_model_hf_config
@@ -754,7 +771,7 @@ class DSparkProposer(Drafter):
     def aux_capture_spec(cls, config) -> AuxCaptureSpec | None:
         """Default DSpark aux-capture spec, from config alone (None if no DSpark)."""
         spec_cfg = getattr(config, "speculative_config", None)
-        if spec_cfg is None or not spec_cfg.use_dspark():
+        if spec_cfg is None or spec_cfg.block_drafter_profile is None:
             return None
         draft_cfg = spec_cfg.draft_model_hf_config
         layer_ids = tuple(
@@ -1223,6 +1240,7 @@ class DSparkProposer(Drafter):
         # bidirectional, so every draft token depends on T. Acceptance rates and
         # confidence calibration are not comparable across K.
         num_draft = self.draft_tokens_per_seq
+        query_rows = self.query_rows_per_seq
         # The fabricated pad rows must not scatter their draft KV. Their ring
         # slot is the 0 `prepare_decode` fills that tail with, which is a real
         # position, so the write would land in another request's window. Here
@@ -1238,15 +1256,15 @@ class DSparkProposer(Drafter):
         context.is_prefill = False
         self._publish_draft_shape(
             forward_context,
-            scheduled_tokens=scheduled_bs * num_draft,
-            running_tokens=running_bs * num_draft,
-            # `running_bs` is `decide`'s reduction and `num_draft` config, so
+            scheduled_tokens=scheduled_bs * query_rows,
+            running_tokens=running_bs * query_rows,
+            # `running_bs` is `decide`'s reduction and `query_rows` config, so
             # every rank reaches this height on its own.
             running_tokens_are_unified=True,
             scheduled_tokens_gpu=self.runner.forward_vars["batch_info"].gpu[2:3],
         )
         label = pass_.label(scheduled_bs, running_bs)
-        with record_function(f"propose_dspark[{label} T={num_draft}]"):
+        with record_function(f"propose_dspark[{label} T={query_rows}]"):
             draft_token_ids, confidence = pass_.run(running_bs, **staged)
         draft_token_ids = draft_token_ids[:scheduled_bs, : self.mtp_k]
         # Confidence-scheduled verification. The hardware-aware prefix scheduler
@@ -1329,7 +1347,7 @@ class DSparkProposer(Drafter):
         replays a graph recorded on such a batch; a drafted block reaches the
         kernel eagerly at any `running_bs` the startup sweep did not capture.
         """
-        T = self.draft_tokens_per_seq
+        query_rows = self.query_rows_per_seq
         running_bs = anchor_positions.shape[0]
 
         # The block is bidirectional -- every draft position attends the whole
@@ -1346,7 +1364,9 @@ class DSparkProposer(Drafter):
             published, self._alloc_published = self._alloc_published, 0
             fv = self.runner.forward_vars
             block_tables = self._block_tables(running_bs)
-            slots = self._blk_slots[: running_bs * T].view(running_bs, T)
+            slots = self._blk_slots[: running_bs * query_rows].view(
+                running_bs, query_rows
+            )
             ctx_lens = self._blk_ctx_lens[:running_bs]
             # `stage_sampling` publishes one step's pages per propose, for the
             # scheduled requests in order.
@@ -1374,7 +1394,7 @@ class DSparkProposer(Drafter):
             attn_metadata.block_tables = block_tables
             attn_metadata.cu_seqlens_q = self._blk_cu_seqlens_q[: running_bs + 1]
             attn_metadata.context_lens = ctx_lens
-            attn_metadata.max_seqlen_q = T
+            attn_metadata.max_seqlen_q = query_rows
             attn_metadata.max_seqlen_k = max_seqlen_k
             return
 
@@ -1383,7 +1403,7 @@ class DSparkProposer(Drafter):
         block_positions = self._blk_positions[:running_bs]
         torch.add(
             anchor_positions.view(running_bs, 1),
-            self._blk_offsets.view(1, T),
+            self._blk_offsets.view(1, query_rows),
             out=block_positions,
         )
 
@@ -1414,7 +1434,9 @@ class DSparkProposer(Drafter):
             return
 
         block_tables = self._block_tables(running_bs)
-        slots = self._blk_slots[: running_bs * T].view(running_bs, T)  # stable
+        slots = self._blk_slots[: running_bs * query_rows].view(
+            running_bs, query_rows
+        )  # stable
         self._block_tail(
             attn_metadata,
             anchor_positions,
@@ -1441,7 +1463,7 @@ class DSparkProposer(Drafter):
         """`_build_paged_block_metadata` for a draft whose block reads a pool
         through `block_tables`. The window ring's replaces this at load
         (`_build_draft_model`, `_ring_block_tail`)."""
-        T = self.draft_tokens_per_seq
+        T = self.query_rows_per_seq
         block_size = self.runner.block_size
         running_bs = anchor_positions.shape[0]
         # Each request's KV spans [0, anchor] (context) ++ the T block rows.
@@ -1655,7 +1677,7 @@ class DSparkProposer(Drafter):
         the block reads and writes the requests' rings, not the table
         (`DraftRingKvBuilder.prepare_block`)."""
         del dtype_q
-        T = self.draft_tokens_per_seq
+        T = self.query_rows_per_seq
         running_bs = anchor_positions.shape[0]
         ctx_lens = self._blk_ctx_lens[:running_bs]
         ctx_lens.copy_(anchor_positions + (1 + T))
@@ -1687,7 +1709,7 @@ class DSparkProposer(Drafter):
         what lets the build borrow only the first column of the tail's block
         table.
         """
-        block = 1 + self.draft_tokens_per_seq
+        block = 1 + self.query_rows_per_seq
         if self._draft_is_dcp_sharded:
             block = (
                 block + self.dcp_world_size - 1 - self.dcp_rank
@@ -1735,7 +1757,7 @@ class DSparkProposer(Drafter):
         KV cache -- and now the same machinery: staged into fixed buffers,
         widened to the agreed batch, and replayed where a recording exists.
         """
-        T = self.draft_tokens_per_seq
+        query_rows = self.query_rows_per_seq
         context = forward_context.context
         running_bs = context.running_bs
         self._build_paged_block_metadata(
@@ -1745,7 +1767,7 @@ class DSparkProposer(Drafter):
             scheduled_bs=scheduled_bs,
             # Upper bound rather than a .max() host sync: every context_len is
             # at most the target pass's longest sequence plus the block.
-            max_seqlen_k=int(attn_metadata.max_seqlen_k) + T,
+            max_seqlen_k=int(attn_metadata.max_seqlen_k) + query_rows,
             stage=stage,
         )
 
@@ -1759,8 +1781,8 @@ class DSparkProposer(Drafter):
         context.is_prefill = False
         self._publish_draft_shape(
             forward_context,
-            scheduled_tokens=scheduled_bs * T,
-            running_tokens=running_bs * T,
+            scheduled_tokens=scheduled_bs * query_rows,
+            running_tokens=running_bs * query_rows,
             # `running_bs` is `decide`'s reduction and T is config, so every
             # rank reaches this height on its own, none has to discover it.
             running_tokens_are_unified=True,
@@ -1769,12 +1791,76 @@ class DSparkProposer(Drafter):
 
         # ---- 3. Block pass + Markov sampling ---------------------------------
         label = pass_.label(scheduled_bs, running_bs)
-        with record_function(f"propose_dspark[{label} T={T}]"):
+        with record_function(f"propose_dspark[{label} T={query_rows}]"):
             draft_token_ids, confidence = pass_.run(running_bs, **staged)
 
         if self.verify_scheduler is not None:
             if confidence is not None:
-                self._set_verify_lengths(confidence, attn_metadata, scheduled_bs, T)
+                self._set_verify_lengths(
+                    confidence, attn_metadata, scheduled_bs, self.draft_tokens_per_seq
+                )
             else:
                 self.verify_scheduler.set_last_ell(None)
         return draft_token_ids[:scheduled_bs, : self.mtp_k]
+
+
+class DFlash2Proposer(DSparkProposer):
+    """Native DFlash2 specialization of the shared block proposer."""
+
+    def _resolve_mtp_k(self) -> int:
+        return self.speculative_config.num_speculative_tokens
+
+    def _draft_model_kwargs(self) -> dict:
+        return {"target_config": self.config.hf_config}
+
+    def _build_draft_model(self, model_class) -> nn.Module:
+        from atom.spec_decode.dflash2_contract import resolve_dflash2_profile
+        from atom.utils import resolve_obj_by_qualname
+
+        profile = resolve_dflash2_profile(
+            self.speculative_config.draft_model_hf_config,
+            self.config.hf_config,
+        )
+        return super()._build_draft_model(resolve_obj_by_qualname(profile.model_class))
+
+    def load_weights(self) -> set[str]:
+        """Load the draft checkpoint; refuse one that misses a draft-owned
+        parameter (`DFlash2Model.check_checkpoint_coverage`) rather than serve
+        a draft with uninitialized weights. Not under ``load_dummy``, which
+        reads no checkpoint."""
+        # Before the load: post-load processing may add parameters no
+        # checkpoint names.
+        param_names = [name for name, _ in self.model.named_parameters()]
+        loaded = super().load_weights()
+        if not self.config.load_dummy:
+            self.model.check_checkpoint_coverage(param_names, loaded)
+        return loaded
+
+    def compute_draft_kv(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        next_token_ids: list[int] | None,
+    ) -> None:
+        from atom.models.dflash2.model import normalize_dflash2_text_positions
+
+        return super().compute_draft_kv(
+            normalize_dflash2_text_positions(positions),
+            hidden_states,
+            next_token_ids,
+        )
+
+    def _make_lossless_state(self):
+        from atom.spec_decode.dflash2_lossless import DFlash2Lossless
+
+        return DFlash2Lossless.arm(self)
+
+    def _block_head(
+        self, out, running_bs, *, anchor_ids, anchor_positions=None, **kwargs
+    ):
+        if anchor_positions is None:
+            raise RuntimeError("DFlash2 block sampling requires anchor positions.")
+        self.model.stage_dflash2_draw_counter_positions(
+            anchor_positions[:running_bs], self.draft_tokens_per_seq
+        )
+        return super()._block_head(out, running_bs, anchor_ids=anchor_ids, **kwargs)

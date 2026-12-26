@@ -216,7 +216,7 @@ def race_work(
 
 
 @triton.jit
-def _exp_var(word):
+def exp_var(word):
     """``atom.mono.device.race.exp_var(word, bits=32)`` of a Philox word, op
     for op: E = -log2 U (an exponential variable in log2 units), U = (k +
     1/2) 2^-32 for the whole word k, so E spans about 26 nats; the upper
@@ -236,13 +236,13 @@ def _exp_var(word):
 @triton.jit
 def _race_noise(seed, offsets):
     """-log2(E) of each id's noise at its int64 counter ``offsets``: E =
-    `_exp_var` of ``tl.randint(seed, offsets)``, the first word of
+    `exp_var` of ``tl.randint(seed, offsets)``, the first word of
     Philox4x32-10 at the counter's (low, high) words under the sign-extended
     int32 ``seed`` -- the fused draft head's (``draft_head.race_noise``), bit
     for bit. ``E ln 2`` is Exp(1), so
     ``-log E`` is a standard Gumbel up to the constant ``log ln 2``, which no
     race key's order sees."""
-    return -tl.log2(_exp_var(tl.randint(seed, offsets)))
+    return -tl.log2(exp_var(tl.randint(seed, offsets)))
 
 
 @triton.jit

@@ -3270,7 +3270,7 @@ def _spec_config(mtp_k):
     stream."""
     return SimpleNamespace(
         num_speculative_tokens=mtp_k,
-        use_dspark=lambda: False,
+        block_drafter_profile=None,
     )
 
 
@@ -3518,10 +3518,14 @@ class TestPreemptStripsExactlyThePlaceholders:
 
 
 class _DSparkSpecConfig:
-    """The two fields Scheduler reads off speculative_config, DSpark-shaped."""
+    """The fields Scheduler reads off speculative_config, DSpark-shaped."""
 
     def __init__(self, num_speculative_tokens: int):
         self.num_speculative_tokens = num_speculative_tokens
+        from atom.spec_decode.block_drafter import DSPARK_BLOCK_DRAFTER
+
+        self.block_drafter_profile = DSPARK_BLOCK_DRAFTER
+        self.draft_model_hf_config = None
 
     def use_dspark(self) -> bool:
         return True
@@ -3533,6 +3537,7 @@ class _EagleSpecConfig:
     def __init__(self, num_speculative_tokens: int):
         self.num_speculative_tokens = num_speculative_tokens
         self.method = "eagle"
+        self.block_drafter_profile = None
 
     def use_dspark(self) -> bool:
         return False

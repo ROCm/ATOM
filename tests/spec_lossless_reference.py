@@ -18,7 +18,7 @@ guards.
 from typing import NamedTuple
 
 import torch
-from philox_reference import philox
+from philox_reference import exp_var_of_word, philox
 from philox_reference import uniform_of_word as _unit
 from sharded_logits import all2all_logits
 
@@ -662,6 +662,19 @@ def philox_uniform(seed: int, offsets: torch.Tensor):
         (zero + (seed & _U32), zero + (seed >> 32)),
     )
     return _unit(first)
+
+
+def philox_exponential(seed: int, offsets: torch.Tensor):
+    """``race_sample.exp_var(tl.randint(seed, offsets))``: the exponential
+    variable, in log2 units, of the same first Philox word `philox_uniform`
+    reads (`exp_var_of_word`)."""
+    offsets = offsets.to(torch.int64)
+    zero = torch.zeros_like(offsets)
+    first, _, _, _ = philox(
+        (offsets & _U32, offsets >> 32, zero, zero),
+        (zero + (seed & _U32), zero + (seed >> 32)),
+    )
+    return exp_var_of_word(first)
 
 
 def raw_argmax(logits):

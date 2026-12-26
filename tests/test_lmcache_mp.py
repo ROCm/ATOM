@@ -52,6 +52,7 @@ from atom.kv_transfer.offload.mp import scheduler as mp_scheduler
 from atom.kv_transfer.offload.mp import worker as mp_worker
 from atom.kv_transfer.offload.mp.token_shipping import token_list
 from atom.model_engine.sequence import SequenceStatus
+from atom.spec_decode.block_drafter import DSPARK_BLOCK_DRAFTER
 from tests.lmcache_mp_support import bare_mp_scheduler as _bare_mp_scheduler
 from tests.lmcache_mp_support import close_workers, cpu_step_events  # noqa: F401
 from tests.lmcache_mp_support import settle as _settle
@@ -146,6 +147,7 @@ def _with_dspark_draft(config, arch):
         method="dspark",
         num_speculative_tokens=5,
         draft_kv_dtype="fp8",
+        block_drafter_profile=DSPARK_BLOCK_DRAFTER,
         draft_model_hf_config=SimpleNamespace(
             architectures=[arch],
             model_type="qwen3",

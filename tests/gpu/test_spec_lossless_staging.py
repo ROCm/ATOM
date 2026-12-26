@@ -97,6 +97,9 @@ def proposer(
     prop.metadata_buffers = {}
     prop.mtp_k = MTP_K
     prop.model = FakeDraftModel() if model is None else model
+    window = getattr(prop.model, "window_size", None)
+    prop.draft_tokens_per_seq = MTP_K if window is None else min(MTP_K, int(window))
+    prop.query_rows_per_seq = prop.draft_tokens_per_seq
     prop.lossless = dspark_lossless.DSparkLossless.arm(prop)
     if bind and prop.lossless is not None:
         prop.lossless.bind_target(target_vars(), prop)
@@ -352,6 +355,7 @@ def test_the_rejection_sampler_owns_the_verify_scratch_and_warmup(
 
     sampler = rs_mod.RejectionSampler()
     monkeypatch.setattr(sparse_q_store, "NUM_Q_CANDIDATES", 8)
+    store = proposer(monkeypatch).lossless.q_store
     calls = []
     monkeypatch.setattr(rs_mod, "warmup_ratio_verify", lambda *a: calls.append(a))
     sampler.arm_ratio(
@@ -362,6 +366,7 @@ def test_the_rejection_sampler_owns_the_verify_scratch_and_warmup(
         "cpu",
         spec=rs_mod.RatioVerifySpec(block, True),
         vocab_shard_counts=vocab_shard_counts,
+        num_q_candidates=int(store.ids.shape[1]),
     )
     renorm = sampler._ratio_scratch.work.renorm
     assert renorm.row_max.shape[0] == MAX_BS * (MTP_K + 1)

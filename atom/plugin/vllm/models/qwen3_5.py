@@ -1,4 +1,5 @@
 from collections.abc import Iterable
+from typing import ClassVar
 
 import torch
 from aiter.dist.parallel_state import get_tensor_model_parallel_rank
@@ -129,7 +130,7 @@ class Qwen3_5MoeForCausalLM(Qwen3_5MoeForCausalLMBase):
     dummy_inputs=Qwen3VLDummyInputsBuilder,
 )
 class Qwen3_5ForConditionalGeneration_(vLLMQwen3_5):
-    packed_modules_mapping = {
+    packed_modules_mapping: ClassVar[dict[str, object]] = {
         "q_proj": ("qkv_proj", "q"),
         "k_proj": ("qkv_proj", "k"),
         "v_proj": ("qkv_proj", "v"),
@@ -208,9 +209,15 @@ class Qwen3_5ForConditionalGeneration_(vLLMQwen3_5):
         )
         return loaded_weights_record
 
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        self.language_model.set_aux_hidden_state_layers(layers)
+
+    def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
+        return self.language_model.get_eagle3_aux_hidden_state_layers()
+
 
 class Qwen3_5MoeForConditionalGeneration_(vLLMQwen3_5Moe):
-    packed_modules_mapping = {
+    packed_modules_mapping: ClassVar[dict] = {
         "q_proj": ("qkv_proj", "q"),
         "k_proj": ("qkv_proj", "k"),
         "v_proj": ("qkv_proj", "v"),
@@ -321,6 +328,12 @@ class Qwen3_5MoeForConditionalGeneration_(vLLMQwen3_5Moe):
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         return self.language_model.get_expert_mapping()
 
+    def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
+        self.language_model.set_aux_hidden_state_layers(layers)
+
+    def get_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
+        return self.language_model.get_eagle3_aux_hidden_state_layers()
+
     def embed_multimodal(self, **kwargs):
         return super().embed_multimodal(**kwargs)
 
@@ -331,7 +344,7 @@ class Qwen3_5MoeForConditionalGeneration_(vLLMQwen3_5Moe):
     dummy_inputs=Qwen3VLDummyInputsBuilder,
 )
 class Qwen3_5ForConditionalGeneration(ATOMForConditionalGeneration, IsHybrid):
-    packed_modules_mapping = {
+    packed_modules_mapping: ClassVar[dict[str, object]] = {
         "q_proj": ("qkv_proj", "q"),
         "k_proj": ("qkv_proj", "k"),
         "v_proj": ("qkv_proj", "v"),

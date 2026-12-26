@@ -54,6 +54,27 @@ def uniform_of_word(word):
     return word.to(torch.int32).float() * scale
 
 
+def fma32(a, b, c):
+    """fp32 fma: the exact product in fp64, one rounding of the sum (a
+    double rounding off by an ulp at most once in ~2^29)."""
+    return (a.double() * b.double() + c.double()).float()
+
+
+def exp_var_of_word(word):
+    """``atom.mono.device.race.exp_var(word, bits=32)`` (the race draft's
+    `race_sample.exp_var`) from its spec, ``word`` int64 tensors of u32
+    words: E = -log2 U, U = (w + 1/2) 2^-32, the upper half from x = 1 - U by
+    its series below 2^-5."""
+    up = word >= (1 << 31)
+    x = (torch.where(up, _U32 - word, word).float() + 0.5) * 2.0**-32
+    lg = -torch.log2(torch.where(up, 1.0 - x, x))
+    f = lambda v: torch.full_like(x, v)
+    ser = fma32(
+        x, fma32(x, fma32(x, fma32(x, f(0.2), f(0.25)), f(1 / 3)), f(0.5)), f(1.0)
+    )
+    return torch.where(up & (x < 2.0**-5), x * ser * 1.4426950408889634, lg)
+
+
 def philox_word(step, purpose, c0, c1, stream):
     """The first word, as a numpy uint32 array, at key (``step``, ``purpose``)
     and counter (``c0``, ``c1``, the int64 ``stream``'s low word, its high

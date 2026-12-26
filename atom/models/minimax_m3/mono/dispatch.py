@@ -17,6 +17,7 @@ import logging
 
 import torch
 
+from atom.config import spec_uses_dflash2
 from atom.models.minimax_m3.mono.check import (
     forward_checked,
     forward_probed,
@@ -46,10 +47,9 @@ assert MONO_MAX_ROWS <= MAX_TOKENS
 
 
 def _uses_dspark(atom_config) -> bool:
-    use_dspark = getattr(
-        getattr(atom_config, "speculative_config", None), "use_dspark", None
-    )
-    return bool(use_dspark is not None and use_dspark())
+    spec = atom_config.speculative_config
+    profile = None if spec is None else spec.block_drafter_profile
+    return profile is not None and profile.lossless_flavor == "dspark"
 
 
 def _dspark_mode_supported(atom_config) -> bool:
@@ -85,6 +85,10 @@ def _config_refusal(atom_config) -> str | None:
         (
             _dspark_mode_supported(atom_config),
             "DSpark confidence schedule / ragged",
+        ),
+        (
+            not spec_uses_dflash2(atom_config.speculative_config),
+            "DFlash2 is not validated with MiniMax-M3 mono decode",
         ),
     ]
     return first_refusal(checks)

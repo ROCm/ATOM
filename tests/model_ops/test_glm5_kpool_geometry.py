@@ -63,6 +63,7 @@ def test_query_rows_map_for_one_request():
         (4, 2, 16),
         (4, 3, 16),
         (4, 6, 32),
+        (4, 7, 32),  # a DFlash2 block's seven proposals
     ],
 )
 def test_speculative_history_covers_live_rows(

@@ -14,6 +14,7 @@
 import contextlib
 import enum
 import importlib.util
+import logging
 import os
 import sys
 import types
@@ -21,6 +22,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+from aiter_stub import atom_under_stubs
 
 ATOM_ROOT = str(Path(__file__).resolve().parent.parent)
 
@@ -269,6 +271,145 @@ class TestGenericParser:
         assert result.global_spec.quant_dtype == FP8
         assert result.global_spec.is_dynamic is True
         assert result.global_spec.quant_method == "fbgemm_fp8"
+
+    def test_mxfp8_checkpoint_defers_nvfp4_expert_pattern_to_model(self):
+        result = GenericParser().parse(
+            {
+                "quant_method": "mxfp8",
+                "activation_scheme": "dynamic",
+                "weight_block_size": [1, 32],
+                "group_size": 16,
+                "moe_quant_algo": "NVFP4",
+                "moe_quant_format": "nvfp4-pack-quantized",
+            }
+        )
+
+        assert result.global_spec.quant_type == QuantType.per_1x32
+        assert result.global_spec.quant_dtype == FP8
+        assert result.layer_pattern_specs == []
+        assert result.routed_expert_spec == LayerQuantConfig(
+            quant_type=QuantType.per_1x32,
+            quant_dtype=NVFP4_DTYPE,
+            is_dynamic=True,
+            quant_method="modelopt",
+        )
+
+    def test_actual_minimax_models_drive_routed_expert_remapping(self):
+        with atom_under_stubs() as load:
+            minimax = load("atom.models.minimax_m3.model")
+        models = (
+            minimax.MiniMaxM3SparseForCausalLM,
+            minimax.MiniMaxM3SparseForConditionalGenerationTextOnly,
+        )
+        source = {
+            "quant_method": "mxfp8",
+            "activation_scheme": "dynamic",
+            "weight_block_size": [1, 32],
+            "moe_quant_algo": "NVFP4",
+            "moe_quant_format": "nvfp4-pack-quantized",
+        }
+        for model_cls in models:
+            qcfg = QuantizationConfig(
+                FakeHFConfig(torch_dtype=BF16, quantization_config=source),
+                online_quant_config={"global_quant_config": "mxfp4"},
+            )
+            qcfg.remap_layer_name(
+                FakeHFConfig(model_type="minimax_m3"),
+                model_class=model_cls,
+            )
+
+            assert model_cls.routed_expert_quant_pattern in dict(
+                qcfg.layer_pattern_specs
+            )
+            for prefix in ("model", "language_model.model"):
+                moe = f"{prefix}.layers.3.block_sparse_moe"
+                assert (
+                    qcfg.get_layer_quant_config(f"{moe}.experts").quant_dtype
+                    == NVFP4_DTYPE
+                )
+                assert (
+                    qcfg.get_layer_quant_config(f"{moe}.shared_experts").quant_dtype
+                    == FP8
+                )
+                assert (
+                    qcfg.get_layer_quant_config(f"{prefix}.layers.3.mlp").quant_dtype
+                    == FP8
+                )
+
+    def test_other_moe_quant_format_keeps_global_spec_for_experts(self):
+        result = GenericParser().parse(
+            {
+                "quant_method": "mxfp8",
+                "activation_scheme": "dynamic",
+                "weight_block_size": [1, 32],
+                "moe_quant_algo": "NVFP4",
+                "moe_quant_format": "int-quantized",
+            }
+        )
+
+        assert result.global_spec.quant_dtype == FP8
+        assert result.routed_expert_spec is None
+
+    @pytest.mark.parametrize("model_class", [None, type("NoExpertPattern", (), {})])
+    def test_model_without_routed_expert_pattern_keeps_global_spec(self, model_class):
+        # SGLang's prepare helpers and most models pass no pattern: their
+        # experts load with the global spec, as before the MoE spec was parsed.
+        qcfg = QuantizationConfig(
+            FakeHFConfig(
+                torch_dtype=BF16,
+                quantization_config={
+                    "quant_method": "mxfp8",
+                    "activation_scheme": "dynamic",
+                    "weight_block_size": [1, 32],
+                    "moe_quant_algo": "NVFP4",
+                    "moe_quant_format": "nvfp4-pack-quantized",
+                },
+            ),
+        )
+        qcfg.remap_layer_name(
+            FakeHFConfig(model_type="qwen3_moe"), model_class=model_class
+        )
+
+        assert qcfg.layer_pattern_specs == []
+        experts = "model.layers.3.mlp.experts"
+        assert qcfg.get_layer_quant_config(experts).quant_dtype == FP8
+
+    def test_unclaimed_routed_expert_spec_warns_once_naming_the_model(
+        self, monkeypatch, caplog
+    ):
+        monkeypatch.setattr(_m, "_UNCLAIMED_ROUTED_EXPERT_SPEC_WARNED", False)
+        source = {
+            "quant_method": "mxfp8",
+            "activation_scheme": "dynamic",
+            "weight_block_size": [1, 32],
+            "moe_quant_algo": "NVFP4",
+            "moe_quant_format": "nvfp4-pack-quantized",
+        }
+        no_pattern = type("NoExpertPattern", (), {})
+
+        def remap(model_class):
+            qcfg = QuantizationConfig(
+                FakeHFConfig(torch_dtype=BF16, quantization_config=source)
+            )
+            qcfg.remap_layer_name(
+                FakeHFConfig(model_type="qwen3_moe"), model_class=model_class
+            )
+            return qcfg
+
+        with caplog.at_level(logging.WARNING, logger="atom"):
+            # No class named (the SGLang helpers): the spec waits for a later
+            # remap that names one, silently.
+            assert remap(None).routed_expert_spec is not None
+            assert not caplog.records
+            # remap_layer_name runs more than once per process.
+            for _ in range(2):
+                assert remap(no_pattern).routed_expert_spec is None
+
+        warnings = [
+            r for r in caplog.records if "routed_expert_quant_pattern" in r.getMessage()
+        ]
+        assert len(warnings) == 1
+        assert "NoExpertPattern" in warnings[0].getMessage()
 
 
 # =========================================================================

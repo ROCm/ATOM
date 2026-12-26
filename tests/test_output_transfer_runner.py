@@ -55,7 +55,10 @@ def sampling_group(buffers):
 def test_postprocess_submits_prefill_or_final_broadcast_counts(
     monkeypatch, verified, pcp_size
 ):
-    """Packing must use the post-broadcast verdict, not stale local counts."""
+    """Packing must use the post-broadcast verdict, not stale local counts.
+
+    PCP ranks can each reach a different accept count; every rank takes rank
+    0's. TP ranks broadcast only the ids."""
     bs = 2
     verdict = torch.tensor([[1, 2], [4, 3], [91, 92]], dtype=torch.int32)
     broadcast_verdict = torch.tensor([[2, 1], [3, 4], [93, 94]], dtype=torch.int32)
@@ -73,19 +76,32 @@ def test_postprocess_submits_prefill_or_final_broadcast_counts(
         "get_forward_context",
         lambda: SimpleNamespace(spec_decode_metadata=spec),
     )
-    monkeypatch.setattr(
-        runner_module, "get_tp_group", lambda: SimpleNamespace(world_size=1)
-    )
+
+    def rank0_group(**fields):
+        def broadcast(value, src):
+            assert src == 0
+            if value is verdict:
+                return broadcast_verdict
+            return value
+
+        return SimpleNamespace(
+            broadcast=broadcast,
+            **fields,
+        )
+
+    tp_broadcasts = []
+
+    def tp_group():
+        group = rank0_group(world_size=2)
+        pcp_broadcast = group.broadcast
+        group.broadcast = lambda value, src: (
+            tp_broadcasts.append(value.numel()) or pcp_broadcast(value, src)
+        )
+        return group
+
+    monkeypatch.setattr(runner_module, "get_tp_group", tp_group)
     monkeypatch.setattr(runner_module, "get_pcp_world_size", lambda: pcp_size)
-    monkeypatch.setattr(
-        runner_module,
-        "get_pcp_group",
-        lambda: SimpleNamespace(
-            broadcast=lambda value, src: (
-                broadcast_verdict if value is verdict else value
-            )
-        ),
-    )
+    monkeypatch.setattr(runner_module, "get_pcp_group", rank0_group)
 
     class StatusSubmitted(Exception):
         pass
@@ -134,6 +150,12 @@ def test_postprocess_submits_prefill_or_final_broadcast_counts(
             hidden_states=None,
         )
     send_status.assert_called_once()
+    # One TP broadcast per verify step, the ids alone; the spec status is not
+    # broadcast over TP. An all-greedy prefill has none.
+    if verified:
+        assert tp_broadcasts == [sampled.numel()]
+    else:
+        assert tp_broadcasts == []
     counts = send_status.call_args.args[0]
     if verified:
         expected = broadcast_verdict if pcp_size > 1 else verdict
@@ -531,6 +553,7 @@ def test_an_armed_runner_binds_the_draft_and_arms_the_ratio_verify(
             ratio_spec=sys.modules[
                 runner_module.RejectionSampler.__module__
             ].RatioVerifySpec(block, True),
+            q_store=SimpleNamespace(ids=torch.zeros(5, 16, dtype=torch.int32)),
         )
         if armed
         else None
@@ -560,6 +583,7 @@ def test_an_armed_runner_binds_the_draft_and_arms_the_ratio_verify(
         "cpu",
         spec=lossless.ratio_spec,
         vocab_shard_counts=(1,),
+        num_q_candidates=16,
     )
 
 

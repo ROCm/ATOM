@@ -1034,8 +1034,8 @@ def embeddings_of(num_tokens):
 )
 def test_sp_forward_matches_the_tp_forward(sp, monkeypatch, num_tokens):
     """Dense, MoE through the regular-MoE fallback, dense; the DSpark taps (aux
-    layers 0 and 2) and a forward hook on layer 1 read the gathered states."""
-    models = replicas(("dense", "moe", "dense"), aux_layers=(0, 2))
+    boundaries 1 and 3) and a forward hook on layer 1 read gathered states."""
+    models = replicas(("dense", "moe", "dense"), aux_layers=(1, 3))
     hooked = [None] * WORLD
     for rank, m in enumerate(models):
         m.layers[1].register_forward_hook(
@@ -1048,10 +1048,18 @@ def test_sp_forward_matches_the_tp_forward(sp, monkeypatch, num_tokens):
     for rank, (h, aux) in enumerate(outputs):
         close(h, hidden)
         assert len(aux) == 2
-        torch.testing.assert_close(aux[0], embeddings, rtol=0, atol=0)
-        close(aux[1], after[1])
+        close(aux[0], after[0])
+        close(aux[1], after[2])
         assert isinstance(hooked[rank], sp.GatheredLayerOutput)
         close(hooked[rank][0], after[1])
+
+
+def test_sp_forward_refuses_a_step_that_missed_a_configured_aux_layer(sp, monkeypatch):
+    """Boundary 4 has no layer in a three-layer stack, so the step captures one
+    of its two configured states and must fail rather than hand the draft one."""
+    models = replicas(("dense", "moe", "dense"), aux_layers=(1, 4))
+    with pytest.raises(RuntimeError, match="captured 1 auxiliary states for 2"):
+        sp_forward(sp, monkeypatch, models, Ranks(), embeddings_of(70))
 
 
 def test_sp_forward_feeds_torchspecs_layer_hooks(sp, load, monkeypatch):

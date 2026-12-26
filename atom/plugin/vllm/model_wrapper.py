@@ -4,6 +4,7 @@
 import functools
 import importlib
 import logging
+import sys
 from collections.abc import Iterable
 
 import torch
@@ -42,6 +43,7 @@ from atom.plugin.config import (
 from atom.plugin.prepare import _set_framework_backbone
 
 logger = logging.getLogger("atom")
+
 
 # vLLM 0.29 resolves the MTP draft of DSA-family targets (``deepseek_v32``,
 # ``glm_moe_dsa``, i.e. DeepSeek-V3.2 and GLM-5.x) to "DeepseekV32MTPModel";
@@ -559,6 +561,7 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
             self.atom_config.hf_config,
             packed_modules_mapping=module_remapping,
             weights_mapper=weights_mapper,
+            model_class=model_cls,
         )
 
         # In ATOM, quant_exclude_name_mapping is used to translate the HF module names
@@ -664,6 +667,14 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
         if self.is_mtp or self.is_eagle3:
             # Mirror nested attributes required by vLLM speculative decoding.
             self._expose_spec_decode_attrs()
+        from atom.plugin.vllm.target_interface import install_target_interface
+
+        install_target_interface(
+            self,
+            vllm_config,
+            selected_model_arch=selected_model_arch,
+            main_model_arch=main_model_arch,
+        )
 
         # For sparse MLA, register the Indexer's DeepseekV32IndexerCache as
         # a virtual subclass of vLLM's AttentionLayerBase so vLLM can discover
@@ -929,15 +940,22 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
         the same prefix convention as other attention layers (the prefix
         parameter passed at construction, e.g. 'model.layers.0...k_cache').
         """
-        from atom.models.deepseek_v2 import DeepseekV32IndexerCache
+        deepseek_module = sys.modules.get("atom.models.deepseek_v2")
+        if deepseek_module is None:
+            return
+        DeepseekV32IndexerCache = getattr(
+            deepseek_module, "DeepseekV32IndexerCache", None
+        )
+        if DeepseekV32IndexerCache is None:
+            return
 
         # Find indexer cache instances. module.prefix is the ATOM-internal
         # prefix set during __init__ (e.g. "model.layers.0.self_attn.indexer.k_cache").
-        indexer_caches = []
-        for _name, module in self.model.named_modules():
-            if isinstance(module, DeepseekV32IndexerCache):
-                indexer_caches.append(module)
-
+        indexer_caches = [
+            module
+            for _name, module in self.model.named_modules()
+            if isinstance(module, DeepseekV32IndexerCache)
+        ]
         if not indexer_caches:
             return
 
@@ -1055,7 +1073,10 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
             return eagle_config.get("use_aux_hidden_state", True)
         return True
 
-    def _enable_eagle3_target_interface(self) -> None:
+    def _enable_eagle3_target_interface(
+        self,
+        default_aux_hidden_state_layers: Iterable[int] | None = None,
+    ) -> None:
         """Expose vLLM's SupportsEagle3 target surface by bridging to the inner
         ATOM model's server-mode aux_hidden_state interface.
         ATOM target models follow the server-mode convention, exposing
@@ -1068,7 +1089,7 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
             callable(getattr(model, "set_aux_hidden_state_layers", None))
             and callable(getattr(model, "get_eagle3_aux_hidden_state_layers", None))
         ):
-            raise RuntimeError(
+            raise TypeError(
                 f"Model {self.model_arch} cannot serve as an EAGLE3 target: it "
                 "does not expose the ATOM server-mode aux-hidden-state interface "
                 "(set_aux_hidden_state_layers / get_eagle3_aux_hidden_state_layers)."
@@ -1077,9 +1098,15 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
         self.has_own_lm_head = False
         self.has_own_embed_tokens = False
         self.set_aux_hidden_state_layers = model.set_aux_hidden_state_layers
-        self.get_eagle3_default_aux_hidden_state_layers = (
-            self._resolve_eagle3_aux_hidden_state_layers
-        )
+        if default_aux_hidden_state_layers is None:
+            self.get_eagle3_default_aux_hidden_state_layers = (
+                self._resolve_eagle3_aux_hidden_state_layers
+            )
+        else:
+            self.get_eagle3_default_aux_hidden_state_layers = functools.partial(
+                self._resolve_eagle3_aux_hidden_state_layers,
+                tuple(default_aux_hidden_state_layers),
+            )
         if self.is_dspark:
             # A DSpark draft has no output projection of its own and expects
             # the target's under the name vLLM uses. Nothing fails without it:
@@ -1088,7 +1115,10 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
 
             attach_v41_target_lm_head(self, model)
 
-    def _resolve_eagle3_aux_hidden_state_layers(self) -> tuple[int, ...]:
+    def _resolve_eagle3_aux_hidden_state_layers(
+        self,
+        default_aux_hidden_state_layers: tuple[int, ...] | None = None,
+    ) -> tuple[int, ...]:
         # Following ATOM server mode, perfer the draft's configured IDs that
         # are already resolved from the possibly nested eagle_config by ATOM's
         # SpeculativeConfig.__post_init__, and fall back to the target model's
@@ -1097,6 +1127,8 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
         aux_ids = list(getattr(spec_config, "eagle3_aux_layer_ids", None) or [])
         if aux_ids:
             return tuple(aux_ids)
+        if default_aux_hidden_state_layers is not None:
+            return default_aux_hidden_state_layers
         return tuple(self.model.get_eagle3_aux_hidden_state_layers())
 
     def _enable_eagle3_draft_interface(self) -> None:
@@ -1144,7 +1176,7 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
         **model_kwargs,
-    ) -> torch.Tensor | IntermediateTensors:
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         if not self.pp_group.is_first_rank:
             assert intermediate_tensors is not None
             input_ids = None

@@ -16,7 +16,7 @@ def setup_request():
     sched = Scheduler(
         MockConfig(
             speculative_config=SimpleNamespace(
-                num_speculative_tokens=5, use_dspark=lambda: False
+                num_speculative_tokens=5, block_drafter_profile=None
             ),
             num_kvcache_blocks=64,
         )
@@ -66,7 +66,7 @@ def test_preempt_middle_prefill_never_strips_prompt_tokens():
     sched = Scheduler(
         MockConfig(
             speculative_config=SimpleNamespace(
-                num_speculative_tokens=5, use_dspark=lambda: False
+                num_speculative_tokens=5, block_drafter_profile=None
             ),
             num_kvcache_blocks=64,
             max_num_batched_tokens=4,

@@ -343,11 +343,13 @@ def test_the_model_forward_calls_every_layer_as_main_does(monkeypatch, m):
 
     model.start_layer, model.end_layer = 0, 3
     model.layers = [layer, layer, layer]
-    model.aux_hidden_state_layers = (1,)
+    # Boundary 2 is the completed output of layer index 1, materialized as the
+    # all-reduced stream entering its successor (layer index 2).
+    model.aux_hidden_state_layers = (2,)
     model.norm = None
     model.get_input_embeddings = lambda ids: torch.zeros(ids.shape[0], 4)
     m.model.MiniMaxM3Model.forward(model, torch.zeros(5, dtype=torch.long), None)
-    assert calls == [(3, {}), (3, {"capture_aux": True}), (3, {})]
+    assert calls == [(3, {}), (3, {}), (3, {"capture_aux": True})]
 
 
 def test_the_decoder_layer_calls_its_attention_as_main_does(monkeypatch, m):

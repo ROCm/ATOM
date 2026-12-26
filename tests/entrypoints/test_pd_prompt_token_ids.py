@@ -1223,6 +1223,7 @@ def _intake(hf_config=None, *, num_draft_tokens=0, rapidserve=False):
             hf_config=hf_config or SimpleNamespace(),
             enable_dp_attention=False,
             enable_rapidserve=rapidserve,
+            speculative_config=None,
         ),
         num_speculative_tokens=num_draft_tokens,
         block_size=16,

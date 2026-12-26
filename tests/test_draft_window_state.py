@@ -19,6 +19,7 @@ from atom.model_ops.attentions.token_layout.batch_ids import build_query_layout
 from atom.model_ops.attentions.token_layout.decode import decode_positions
 from atom.model_ops.attentions.token_layout.prefill import prefill_positions
 from atom.spec_decode import draft_window as dw
+from atom.spec_decode.block_drafter import DSPARK_BLOCK_DRAFTER
 from atom.spec_decode.draft_kv import DRAFT_KV_ROWS
 from atom.spec_decode.draft_window import DraftWindow
 from atom.spec_decode.draft_window_state import (
@@ -694,7 +695,11 @@ def _config(
     draft = SimpleNamespace(
         architectures=[arch], sliding_window=window, num_key_value_heads=4
     )
-    spec = SimpleNamespace(draft_model_hf_config=draft, num_speculative_tokens=7)
+    spec = SimpleNamespace(
+        draft_model_hf_config=draft,
+        num_speculative_tokens=7,
+        block_drafter_profile=DSPARK_BLOCK_DRAFTER,
+    )
     return SimpleNamespace(
         speculative_config=spec,
         kv_cache_block_size=128,

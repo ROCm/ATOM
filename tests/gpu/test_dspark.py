@@ -946,9 +946,13 @@ def _proposer_with_graph_bs(
     )
     p.device = torch.device("cpu")
     p.mtp_k = mtp_k
+    p.draft_tokens_per_seq = min(mtp_k, window)
+    p.query_rows_per_seq = p.draft_tokens_per_seq
     p.lossless = None  # lossless sampling off: the greedy draft
     p.model = types.SimpleNamespace(
-        vocab_size=1024, window_size=window, supports_block_graph=True
+        vocab_size=1024,
+        window_size=window,
+        supports_block_graph=True,
     )
     p.runner = types.SimpleNamespace(
         capture_vote=lambda: None,
@@ -1371,6 +1375,79 @@ def test_the_warm_marks_its_context_as_a_draft(monkeypatch):
     p.runner.rank = 0
     p.warmup_draft_graphs(lambda bs: (fc.attn_metadata, fc.context))
     assert seen["is_draft"] is True
+
+
+@pytest.mark.parametrize("num_draft", [1, 3, 7])
+@pytest.mark.parametrize("includes_anchor", [False, True])
+def test_real_warmup_and_runtime_publish_model_query_rows(
+    monkeypatch, num_draft, includes_anchor
+):
+    from atom.model_engine.model_runner import tokenIDProcessor
+    from atom.utils import CpuGpuBuffer
+
+    proposer = _proposer_with_graph_bs(monkeypatch, mtp_k=num_draft)
+    query_rows = num_draft + int(includes_anchor)
+    # Query geometry is bound from the capability profile at construction.
+    proposer.query_rows_per_seq = query_rows
+
+    processor = object.__new__(tokenIDProcessor)
+    processor.runner = types.SimpleNamespace(h2d_groups=None)
+    processor.batch_info = CpuGpuBuffer(
+        3, dtype=torch.int32, device="cpu", pin_memory=False
+    )
+    processor.input_ids = types.SimpleNamespace(gpu=torch.zeros(8, dtype=torch.int32))
+    processor._stage_input_ids = lambda batch, max_q, group: (
+        processor.input_ids.gpu[: batch.total_tokens_num],
+        None,
+    )
+    processor.recv_spec_status = lambda: (
+        np.zeros(0, dtype=np.int32),
+        np.zeros(0, dtype=np.int32),
+    )
+    processor.draft_query_rows_per_seq = proposer.query_rows_per_seq
+    proposer.runner.forward_vars["batch_info"] = processor.batch_info
+
+    seen = {}
+    fc = _stub_forward_context(scheduled_bs=2, target_bs=2)
+
+    class _Inner:
+        @staticmethod
+        def __call__(ids, positions, width):
+            del positions, width
+            seen["model_rows"] = fc.context.running_tokens
+            seen["device_rows"] = int(fc.context.scheduled_tokens_gpu)
+            return ("normed", ids.shape[0])
+
+        @staticmethod
+        def head_and_sample(normed, batch, anchor_ids):
+            del normed, anchor_ids
+            return torch.zeros(batch, num_draft, dtype=torch.int32), None
+
+    _install_block_halves(proposer, _Inner())
+    monkeypatch.setenv("ATOM_DRAFT_CUDAGRAPH", "0")
+    monkeypatch.setattr(
+        "atom.spec_decode.dspark_proposer.get_forward_context", lambda: fc
+    )
+    proposer.runner.rank = 0
+    proposer.runner.capture_sizes = [2]
+
+    def build_context(*, bs):
+        batch = types.SimpleNamespace(
+            total_seqs_num=bs,
+            total_tokens_num=bs,
+            produces_output=lambda: False,
+        )
+        tokenIDProcessor.prepare_input_ids(processor, batch, query_rows, None)
+        processor.batch_info.copy_to_gpu(3)
+        return fc.attn_metadata, fc.context
+
+    proposer.warmup_draft_graphs(build_context)
+
+    assert processor.batch_info.np.tolist() == [2, 2, 2 * query_rows]
+    assert seen == {
+        "model_rows": 2 * query_rows,
+        "device_rows": 2 * query_rows,
+    }
 
 
 def test_the_pad_sentinel_lifts_off_a_row_that_becomes_real_again():
@@ -2295,7 +2372,10 @@ def _non_mla_draft(monkeypatch, module, cls_name, *, dcp, max_model_len, block_s
         decode_context_parallel_size=dcp,
         kv_cache_dtype="bf16",
         kv_transfer_config={},
-        speculative_config=types.SimpleNamespace(num_speculative_tokens=7),
+        speculative_config=types.SimpleNamespace(
+            num_speculative_tokens=7,
+            draft_kv_dtype="bf16",
+        ),
         # M3.1's constructor reads `atom_config.dspark` unconditionally
         # (`MiniMaxM3DSpark.emits_confidence`); the K3 GQA draft ignores it.
         dspark=types.SimpleNamespace(confidence_schedule=False),
@@ -2362,6 +2442,8 @@ def _paged_proposer(
     p._fused_meta = False  # the generic block metadata path
     p.device = torch.device("cpu")
     p.mtp_k = 7
+    p.draft_tokens_per_seq = 7
+    p.query_rows_per_seq = 7
     p.dcp_world_size = dcp
     p.dcp_rank = 0
     p.config = types.SimpleNamespace(
@@ -2634,6 +2716,8 @@ def _persistent_probe(monkeypatch, *, page_size, dcp_world_size, dcp_persistent)
     p._fused_meta = False  # the generic block metadata path
     p.device = torch.device("cpu")
     p.mtp_k = 7
+    p.draft_tokens_per_seq = 7
+    p.query_rows_per_seq = 7
     p.dcp_world_size = dcp_world_size
     p.config = types.SimpleNamespace(max_num_seqs=8)
     p._blk_ps_bufs = None
@@ -2651,7 +2735,7 @@ def _persistent_probe(monkeypatch, *, page_size, dcp_world_size, dcp_persistent)
                     mla_attn=types.SimpleNamespace(impl=impl)
                 )
             )
-        ]
+        ],
     )
     monkeypatch.setattr(envs, "ATOM_MLA_PAGE_SIZE", page_size, raising=False)
     monkeypatch.setattr(
@@ -2791,8 +2875,12 @@ def test_standalone_draft_is_built_with_its_own_kv_dtype_target_untouched(monkey
     p.speculative_config = types.SimpleNamespace(
         draft_model_hf_config=types.SimpleNamespace(),
         draft_kv_dtype="bf16",  # as `Config` resolved it, under an fp4 target
-        use_dspark_with_draft=lambda: True,
+        use_block_drafter_with_draft=lambda: True,
     )
+    from atom.spec_decode.block_drafter import DSPARK_BLOCK_DRAFTER
+
+    p.speculative_config.block_drafter_profile = DSPARK_BLOCK_DRAFTER
+    p.mtp_k = 3
     p.runner = types.SimpleNamespace()
     p.config = types.SimpleNamespace(
         kv_cache_dtype="fp4",
@@ -2832,10 +2920,13 @@ def test_dtype_q_follows_the_drafts_dtype_not_the_targets():
 def _dspark_proposer_config(**kwargs):
     """The config `DSparkProposer.aux_capture_spec` reads: a DSpark draft
     tapping target layers 7 and 11 of a 16-wide target."""
+    from atom.spec_decode.block_drafter import DSPARK_BLOCK_DRAFTER
+
     return types.SimpleNamespace(
         hf_config=types.SimpleNamespace(hidden_size=16),
         speculative_config=types.SimpleNamespace(
             use_dspark=lambda: True,
+            block_drafter_profile=DSPARK_BLOCK_DRAFTER,
             draft_model_hf_config=types.SimpleNamespace(
                 dspark_target_layer_ids=[7, 11]
             ),
@@ -3201,6 +3292,8 @@ def test_lossless_sampling_arms_on_the_built_gqa_draft(monkeypatch):
     p.runner = types.SimpleNamespace(rank=0)
     p.metadata_buffers = {}
     p.mtp_k = 7
+    p.draft_tokens_per_seq = 7
+    p.query_rows_per_seq = 7
     p.model = draft
 
     assert draft.supports_lossless_draft
@@ -3233,6 +3326,8 @@ def test_csr_buffers_are_allocated_only_for_mla_block_plans(module, cls_name, is
     )
     p.device = torch.device("cpu")
     p.mtp_k = 7
+    p.draft_tokens_per_seq = 7
+    p.query_rows_per_seq = 7
     p.model = types.SimpleNamespace(
         block_attention_is_mla=draft_cls.block_attention_is_mla,
         kv_pool_spec=draft_cls.kv_pool_spec,

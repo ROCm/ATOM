@@ -379,6 +379,7 @@ def _prepare_minimax_m3_config(atom_config: Any, model_arch: str) -> None:
         hf_config,
         packed_modules_mapping=model_cls.packed_modules_mapping,
         quant_exclude_name_mapping=getattr(model_cls, "quant_exclude_name_mapping", {}),
+        model_class=model_cls,
     )
 
 

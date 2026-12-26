@@ -16,6 +16,7 @@ from atom.model_engine.block_manager import (
 )
 from atom.model_engine.scheduler import Scheduler
 from atom.model_engine.sequence import Sequence, SequenceStatus, SequenceType
+from atom.spec_decode.block_drafter import DSPARK_BLOCK_DRAFTER
 
 
 def _decode(sched, seed):
@@ -186,7 +187,10 @@ def _crowded_decode_scheduler(width):
             enable_mixed_prefill_decode=True,
             speculative_config=(
                 SimpleNamespace(
-                    num_speculative_tokens=width - 1, use_dspark=lambda: True
+                    num_speculative_tokens=width - 1,
+                    use_dspark=lambda: True,
+                    block_drafter_profile=DSPARK_BLOCK_DRAFTER,
+                    draft_model_hf_config=None,
                 )
                 if width > 1
                 else None

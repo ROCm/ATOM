@@ -53,6 +53,7 @@ from atom.kv_transfer.offload.mooncake_store.layouts import (
 )
 from atom.model_engine import state_offload
 from atom.model_engine.per_request_state import holds_per_request_state
+from atom.spec_decode.block_drafter import DSPARK_BLOCK_DRAFTER
 
 RING_BLOCKS = 129  # a ring at block 16: ceil((2048 + 14) / 16)
 RING_ENTRY_BYTES = 81920
@@ -72,7 +73,9 @@ def _muse(ring=True, **fields):
             architectures=["MuseSparkForConditionalGeneration"],
         ),
         "speculative_config": SimpleNamespace(
-            draft_model_hf_config=draft, num_speculative_tokens=7
+            draft_model_hf_config=draft,
+            num_speculative_tokens=7,
+            block_drafter_profile=DSPARK_BLOCK_DRAFTER,
         ),
         "dspark": SimpleNamespace(draft_window_state=ring),
         "enable_rapidserve": False,

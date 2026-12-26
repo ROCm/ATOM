@@ -112,6 +112,7 @@ from atom.model_engine.arg_utils import (
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import Sequence, SequenceStatus
 from atom.sampling_params import SamplingParams
+from atom.spec_decode.block_drafter import DSPARK_BLOCK_DRAFTER
 
 MASTER = "10.0.0.1:26051"
 METADATA = "http://10.0.0.1:26080/metadata"
@@ -5504,7 +5505,9 @@ def test_m3_keeps_a_draft_window_in_its_own_store_namespace(monkeypatch, ring):
         architectures=["DSparkMiniMaxDraftModel"], sliding_window=4096
     )
     config.speculative_config = SimpleNamespace(
-        draft_model_hf_config=draft, num_speculative_tokens=7
+        draft_model_hf_config=draft,
+        num_speculative_tokens=7,
+        block_drafter_profile=DSPARK_BLOCK_DRAFTER,
     )
     config.kv_cache_block_size = 128
     config.dspark = SimpleNamespace(draft_window_state=ring)

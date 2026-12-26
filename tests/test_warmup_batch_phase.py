@@ -10,6 +10,8 @@ import pytest
 import torch
 from aiter_stub import atom_without_aiter
 
+from atom.spec_decode.block_drafter import DSPARK_BLOCK_DRAFTER
+
 
 @pytest.fixture(scope="module")
 def load():
@@ -98,7 +100,11 @@ def test_dp_decode_warmup_independent_of_mixed(
         parallel_config=SimpleNamespace(data_parallel_size=dp_size),
         pipeline_parallel_size=1,
         speculative_config=(
-            SimpleNamespace(use_dspark=lambda: True, num_speculative_tokens=width - 1)
+            SimpleNamespace(
+                use_dspark=lambda: True,
+                num_speculative_tokens=width - 1,
+                block_drafter_profile=DSPARK_BLOCK_DRAFTER,
+            )
             if width > 1
             else None
         ),
@@ -183,7 +189,11 @@ def test_default_warmup_runs_the_sharded_head_at_its_bound(
         enable_dwdp=False,
         pipeline_parallel_size=1,
         speculative_config=(
-            SimpleNamespace(use_dspark=lambda: False, num_speculative_tokens=mtp_k)
+            SimpleNamespace(
+                use_dspark=lambda: False,
+                num_speculative_tokens=mtp_k,
+                block_drafter_profile=None,
+            )
             if mtp_k
             else None
         ),
@@ -363,7 +373,9 @@ def test_every_stage_warms_up_on_the_rows_the_last_stage_does(
             max_num_batched_tokens=8192,
             enable_dp_attention=False,
             prefill_context_parallel_size=1,
-            speculative_config=SimpleNamespace(use_dspark=lambda: True),
+            speculative_config=SimpleNamespace(
+                block_drafter_profile=DSPARK_BLOCK_DRAFTER,
+            ),
             enable_dwdp=False,
             parallel_config=SimpleNamespace(data_parallel_size=1),
         )
@@ -399,7 +411,9 @@ def test_a_block_drafter_warms_up_on_no_more_sequences_than_a_step_holds(
         max_num_batched_tokens=16384,
         enable_dp_attention=False,
         prefill_context_parallel_size=1,
-        speculative_config=SimpleNamespace(use_dspark=lambda: True),
+        speculative_config=SimpleNamespace(
+            block_drafter_profile=DSPARK_BLOCK_DRAFTER,
+        ),
         enable_dwdp=False,
         parallel_config=SimpleNamespace(data_parallel_size=1),
     )

@@ -22,6 +22,7 @@ from atom.kv_transfer.disaggregation.types import KVConnectorOutput
 from atom.model_engine.prefill_delayer import PrefillDecision
 from atom.model_engine.scheduler import ScheduledBatchOutput, Scheduler
 from atom.model_engine.sequence import SequenceStatus
+from atom.spec_decode.block_drafter import DSPARK_BLOCK_DRAFTER
 
 
 @pytest.fixture
@@ -368,7 +369,10 @@ def test_decode_reserve_counts_the_draft_lookahead_once(
         chunked=chunked,
         num_kvcache_blocks=num_kvcache_blocks,
         speculative_config=SimpleNamespace(
-            num_speculative_tokens=3, use_dspark=lambda: True
+            num_speculative_tokens=3,
+            use_dspark=lambda: True,
+            block_drafter_profile=DSPARK_BLOCK_DRAFTER,
+            draft_model_hf_config=None,
         ),
         options={"enabled": True, "num_reserved_decode_tokens": 8},
     )
@@ -409,8 +413,23 @@ def test_decode_reserve_counts_the_draft_lookahead_once(
     "speculative_config, first_decode_tokens",
     [
         # T0 and 3 verify slots, then a 4-token reach for either drafter.
-        (SimpleNamespace(num_speculative_tokens=3, use_dspark=lambda: True), 8),
-        (SimpleNamespace(num_speculative_tokens=3, use_dspark=lambda: False), 8),
+        (
+            SimpleNamespace(
+                num_speculative_tokens=3,
+                use_dspark=lambda: True,
+                block_drafter_profile=DSPARK_BLOCK_DRAFTER,
+                draft_model_hf_config=None,
+            ),
+            8,
+        ),
+        (
+            SimpleNamespace(
+                num_speculative_tokens=3,
+                use_dspark=lambda: False,
+                block_drafter_profile=None,
+            ),
+            8,
+        ),
         # T0, then a 1-token reach.
         (None, 2),
     ],
@@ -723,7 +742,10 @@ def test_speculative_first_decode_uses_existing_lookahead(build, chunked):
     sched, request = build(
         chunked=chunked,
         speculative_config=SimpleNamespace(
-            num_speculative_tokens=3, use_dspark=lambda: True
+            num_speculative_tokens=3,
+            use_dspark=lambda: True,
+            block_drafter_profile=DSPARK_BLOCK_DRAFTER,
+            draft_model_hf_config=None,
         ),
     )
     a, b = request(), request()
@@ -1448,7 +1470,15 @@ def test_the_probes_take_what_phase_2_admits_on_a_decode(build, seq_factory, tri
         num_kvcache_blocks=rng.choice([17, 64]),
         prefix=rng.random() < 0.5,
         speculative_config=rng.choice(
-            [None, SimpleNamespace(num_speculative_tokens=3, use_dspark=lambda: True)]
+            [
+                None,
+                SimpleNamespace(
+                    num_speculative_tokens=3,
+                    use_dspark=lambda: True,
+                    block_drafter_profile=DSPARK_BLOCK_DRAFTER,
+                    draft_model_hf_config=None,
+                ),
+            ]
         ),
     )
     bm = sched.block_manager
@@ -1555,7 +1585,10 @@ def test_the_probes_leave_a_receives_lookahead_to_its_first_decode(
         num_kvcache_blocks=num_kvcache_blocks,
         max_num_batched_tokens=64,
         speculative_config=SimpleNamespace(
-            num_speculative_tokens=3, use_dspark=lambda: True
+            num_speculative_tokens=3,
+            use_dspark=lambda: True,
+            block_drafter_profile=DSPARK_BLOCK_DRAFTER,
+            draft_model_hf_config=None,
         ),
     )
     assert sched.block_manager.draft_lookahead_blocks(8) == 1

@@ -81,6 +81,7 @@ from atom.models.minimax_m3.mono.layout import (
 )
 from atom.models.minimax_m3.mono.layout import SCRATCH_BYTES as K4_SCRATCH_BYTES
 from atom.models.minimax_m3.mono.weights import DenseLayer, SparseMoeLayer
+from atom.models.utils import validate_aux_hidden_state_count
 from atom.mono.plan.execution import BLOCKS
 from atom.mono.runtime.aux_taps import bind_aux_taps
 from atom.mono.runtime.code_objects import COMPILED_CODE
@@ -391,10 +392,12 @@ class MonoDecodeRunner:
             self._write_aux(lw.layer_id - 1, self.h[: res.shape[0]])
             if lw.layer_id in aux_layers:
                 aux.append(self.h[: res.shape[0]].clone())
-        hidden = self.finish_step(res)
+        hidden = self.finish_step(res, aux_layers, aux)
+        if aux_layers:
+            validate_aux_hidden_state_count(aux, aux_layers, 0)  # mono refuses PP
         if self.timeline is not None:
             self.timeline.step_done(res.shape[0])
-        return (hidden, aux) if aux else hidden
+        return (hidden, aux) if aux_layers else hidden
 
     def run_dense_mono(
         self,
@@ -542,12 +545,20 @@ class MonoDecodeRunner:
         _run_compiled(launcher, *K4_ABI.pack(args), stream)
         return self.h_mids[(i + 1) % 2][:n]
 
-    def finish_step(self, res: torch.Tensor) -> torch.Tensor:
+    def finish_step(
+        self,
+        res: torch.Tensor,
+        aux_layers: tuple[int, ...] = (),
+        aux: list[torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         """The final norm (the mailboxes are cleared at the next step's start:
         ``StepMailboxes.begin_step``)."""
         ar = self.ars[len(self.sparse) % 2]
         hidden, residual = self.model.norm(ar[: res.shape[0]], res)
         self._write_aux(self.sparse[-1].layer_id, residual)
+        final_boundary = self.sparse[-1].layer_id + 1
+        if final_boundary in aux_layers:
+            aux.append(residual.clone())
         if self.debug and not torch.cuda.is_current_stream_capturing():
             self.raise_on_given_up_waits(res.shape[0])
         return hidden

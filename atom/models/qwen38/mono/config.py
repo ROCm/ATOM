@@ -21,6 +21,7 @@ import fnmatch
 
 import torch
 
+from atom.config import spec_uses_dflash2
 from atom.model_ops.qwen4_exp.qsa_cache_rules import (
     GDN_STATE_DTYPES,
     normalize_qsa_cache_formats,
@@ -352,6 +353,11 @@ def config_refusal(atom_config) -> str | None:
     """Why this deployment cannot run Qwen Mono, or ``None``."""
     if not envs.ATOM_MONO_ENABLE:
         return "ATOM_MONO_ENABLE is off"
+    if spec_uses_dflash2(atom_config.speculative_config):
+        return (
+            "DFlash2 requires the production Qwen3.5/Qwen3.8 layer ABI and "
+            "cannot run with the Qwen3.8 Mono program"
+        )
     return first_refusal(_deployment_checks(atom_config) + _switch_checks())
 
 

@@ -25,6 +25,7 @@ from atom.model_engine.mixed_profile import (
     mixed_profile_intermediate_shapes,
     mixed_profile_shapes,
 )
+from atom.spec_decode.block_drafter import DSPARK_BLOCK_DRAFTER
 
 
 @pytest.fixture
@@ -126,7 +127,12 @@ def test_pre_capture_warmup_keeps_cache_and_cleans_real_kv(
             max_num_seqs=512,
             max_model_len=1048576,
             speculative_config=(
-                SimpleNamespace(use_dspark=lambda: True) if speculative else None
+                SimpleNamespace(
+                    use_dspark=lambda: True,
+                    block_drafter_profile=DSPARK_BLOCK_DRAFTER,
+                )
+                if speculative
+                else None
             ),
         ),
         pool_plan=SimpleNamespace(paged_entries=54513),
@@ -316,7 +322,10 @@ def test_budget_and_serving_prime_the_same_sequence(
             enable_tbo_decode=False,
             parallel_config=SimpleNamespace(data_parallel_size=2),
             pipeline_parallel_size=1,
-            speculative_config=SimpleNamespace(use_dspark=lambda: True),
+            speculative_config=SimpleNamespace(
+                use_dspark=lambda: True,
+                block_drafter_profile=DSPARK_BLOCK_DRAFTER,
+            ),
         ),
         max_bs=max_seqs,
         block_size=64,
@@ -1013,7 +1022,9 @@ def test_mixed_profile_runs_the_pp_agreed_bound_probe_on_every_stage(
             pipeline_parallel_size=2,
             enable_tbo_decode=False,
             speculative_config=SimpleNamespace(
-                num_speculative_tokens=6, use_dspark=lambda: False
+                num_speculative_tokens=6,
+                use_dspark=lambda: False,
+                block_drafter_profile=None,
             ),
         ),
         device="cpu",
@@ -1083,7 +1094,10 @@ def test_profile_addresses_include_full_draft_lookahead(
         config=SimpleNamespace(
             max_model_len=max_len,
             max_num_seqs=8,
-            speculative_config=SimpleNamespace(use_dspark=lambda: block_drafter),
+            speculative_config=SimpleNamespace(
+                use_dspark=lambda: block_drafter,
+                block_drafter_profile=(DSPARK_BLOCK_DRAFTER if block_drafter else None),
+            ),
         ),
         block_size=64,
         drafter=SimpleNamespace(mtp_k=7),
@@ -1114,7 +1128,10 @@ def test_profile_prefill_does_not_claim_verification_output_width(decodes):
         config=SimpleNamespace(
             max_model_len=1048576,
             max_num_seqs=512,
-            speculative_config=SimpleNamespace(use_dspark=lambda: True),
+            speculative_config=SimpleNamespace(
+                use_dspark=lambda: True,
+                block_drafter_profile=DSPARK_BLOCK_DRAFTER,
+            ),
         ),
         block_size=64,
         drafter=SimpleNamespace(mtp_k=7),
@@ -1140,7 +1157,10 @@ def test_pure_decode_profile_preserves_full_k_through_postprocess(
     runner.config = SimpleNamespace(
         max_model_len=257,
         max_num_seqs=4,
-        speculative_config=SimpleNamespace(use_dspark=lambda: True),
+        speculative_config=SimpleNamespace(
+            use_dspark=lambda: True,
+            block_drafter_profile=DSPARK_BLOCK_DRAFTER,
+        ),
         parallel_config=SimpleNamespace(data_parallel_size=2),
         enable_tbo=False,
         enable_tbo_decode=False,
@@ -1329,7 +1349,10 @@ def test_long_context_work_is_bounded_without_reducing_query_shapes(
         config=SimpleNamespace(
             max_model_len=1048576,
             max_num_seqs=max_seqs,
-            speculative_config=SimpleNamespace(use_dspark=lambda: True),
+            speculative_config=SimpleNamespace(
+                use_dspark=lambda: True,
+                block_drafter_profile=DSPARK_BLOCK_DRAFTER,
+            ),
         ),
         block_size=256,
         drafter=SimpleNamespace(mtp_k=7),
@@ -1383,7 +1406,12 @@ def test_profile_budgets_live_and_retained_cache_and_releases_scratch(
         max_num_batched_tokens=token_budget * (1 if dp_attention else dp_size),
         max_model_len=16384,
         speculative_config=(
-            SimpleNamespace(use_dspark=lambda: True) if confidence else None
+            SimpleNamespace(
+                use_dspark=lambda: True,
+                block_drafter_profile=DSPARK_BLOCK_DRAFTER,
+            )
+            if confidence
+            else None
         ),
         enable_dp_attention=dp_attention,
         enable_tbo_decode=False,

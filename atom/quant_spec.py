@@ -303,6 +303,9 @@ class ParsedQuantConfig:
         default_factory=list
     )
     exclude_layers: list[str] = field(default_factory=list)
+    # Quantization declared for routed experts without assuming any model's
+    # module path. QuantizationConfig installs it after the model class is known.
+    routed_expert_spec: LayerQuantConfig | None = None
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -833,7 +836,18 @@ class GenericParser(QuantConfigParser):
             ),
         )
 
-        return ParsedQuantConfig(global_spec=global_spec, exclude_layers=exclude)
+        routed_expert_spec = None
+        moe_quant_algo = str(hf_quant_config.get("moe_quant_algo", "")).upper()
+        moe_quant_format = str(hf_quant_config.get("moe_quant_format", "")).lower()
+        # Any other MoE format keeps the global spec for the experts.
+        if moe_quant_algo == "NVFP4" and moe_quant_format == "nvfp4-pack-quantized":
+            routed_expert_spec = _build_modelopt_layer_spec("NVFP4", hf_quant_config)
+
+        return ParsedQuantConfig(
+            global_spec=global_spec,
+            exclude_layers=exclude,
+            routed_expert_spec=routed_expert_spec,
+        )
 
     def _infer_dtype(self, cfg: dict, config_str: str) -> Any:
         # Check explicit fields first

@@ -72,6 +72,7 @@ from atom.kv_transfer.offload.mooncake_store.layouts import (
 from atom.kv_transfer.offload.mooncake_store.pool import TransferSlotPool
 from atom.model_engine import state_offload
 from atom.model_engine.prefix_hash import chained_block_hashes
+from atom.spec_decode.block_drafter import DSPARK_BLOCK_DRAFTER
 
 UNIT = 24  # bytes of one PAGE unit
 UNITS = 8
@@ -1172,7 +1173,9 @@ def _m3_dspark(window_state):
     return {
         "hf_config": SimpleNamespace(num_hidden_layers=4, model_type="minimax_m3"),
         "speculative_config": SimpleNamespace(
-            draft_model_hf_config=draft, num_speculative_tokens=7
+            draft_model_hf_config=draft,
+            num_speculative_tokens=7,
+            block_drafter_profile=DSPARK_BLOCK_DRAFTER,
         ),
         "dspark": SimpleNamespace(draft_window_state=window_state),
     }

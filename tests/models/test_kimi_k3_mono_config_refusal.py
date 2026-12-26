@@ -34,6 +34,18 @@ from atom.models.kimi_k3.mono.config import (
 )
 from atom.mono.plan.execution import BLOCKS
 from atom.mono.runtime import deployment
+from atom.spec_decode.block_drafter import (
+    DFLASH2_BLOCK_DRAFTER,
+    DSPARK_BLOCK_DRAFTER,
+)
+
+
+def _block_profile(method):
+    return (
+        DSPARK_BLOCK_DRAFTER
+        if method == "dspark"
+        else DFLASH2_BLOCK_DRAFTER if method == "dflash" else None
+    )
 
 
 def _hf_config(**overrides):
@@ -82,7 +94,11 @@ def _atom_config(**hf_overrides):
             level=3,
             cudagraph_mode=SimpleNamespace(uses_tr_hybrid=lambda: False),
         ),
-        speculative_config=SimpleNamespace(method="dspark", num_speculative_tokens=3),
+        speculative_config=SimpleNamespace(
+            method="dspark",
+            num_speculative_tokens=3,
+            block_drafter_profile=DSPARK_BLOCK_DRAFTER,
+        ),
     )
 
 
@@ -261,7 +277,9 @@ def test_the_query_cap_bounds_the_speculative_width(servable, draft_tokens, refu
     assert k3_config.MAX_QLEN == 16
     atom_config = _atom_config()
     atom_config.speculative_config = SimpleNamespace(
-        method="dspark", num_speculative_tokens=draft_tokens
+        method="dspark",
+        num_speculative_tokens=draft_tokens,
+        block_drafter_profile=DSPARK_BLOCK_DRAFTER,
     )
     assert (config_refusal(atom_config) is not None) is refused
 
@@ -274,9 +292,26 @@ def test_both_k3_drafts_are_served(servable, arch):
     atom_config.speculative_config = SimpleNamespace(
         method="dspark",
         num_speculative_tokens=5,
+        block_drafter_profile=DSPARK_BLOCK_DRAFTER,
         draft_model_hf_config=SimpleNamespace(architectures=[arch]),
     )
     assert config_refusal(atom_config) is None
+
+
+@pytest.mark.parametrize(
+    ("method", "refusal"),
+    [("dspark", None), ("dflash", None), ("mtp", "not DSpark/DFlash2")],
+)
+def test_dspark_and_dflash2_drafters_are_served(servable, method, refusal):
+    # DFlash2 verifies the same uniform k + 1 rows a request as DSpark, and
+    # its Kimi taps go through the runner's `_write_aux` like DSpark's
+    atom_config = _atom_config()
+    atom_config.speculative_config = SimpleNamespace(
+        method=method,
+        num_speculative_tokens=7,
+        block_drafter_profile=_block_profile(method),
+    )
+    assert config_refusal(atom_config) == refusal
 
 
 def test_installer_keeps_a_model_without_a_layer_stack_on_native(monkeypatch, caplog):

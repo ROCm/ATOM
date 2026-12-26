@@ -160,8 +160,12 @@ def test_building_the_draft_binds_its_kv_writers(monkeypatch, proposer_module):
     p.speculative_config = SimpleNamespace(
         draft_model_hf_config=SimpleNamespace(),
         draft_kv_dtype="bf16",
-        use_dspark_with_draft=lambda: True,
+        use_block_drafter_with_draft=lambda: True,
     )
+    from atom.spec_decode.block_drafter import DSPARK_BLOCK_DRAFTER
+
+    p.speculative_config.block_drafter_profile = DSPARK_BLOCK_DRAFTER
+    p.mtp_k = 3
     p.runner = SimpleNamespace()
     p.config = SimpleNamespace(
         kv_cache_dtype="bf16",

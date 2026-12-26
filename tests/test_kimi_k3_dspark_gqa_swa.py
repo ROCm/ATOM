@@ -192,7 +192,7 @@ def test_the_swa_draft_sizes_its_ring_from_the_engine_config(monkeypatch):
         draft_model_hf_config=draft_hf,
         num_speculative_tokens=5,
         draft_kv_dtype="fp8",
-        use_dspark_with_draft=lambda: True,
+        use_block_drafter_with_draft=lambda: True,
     )
     engine = types.SimpleNamespace(
         speculative_config=spec,
@@ -225,6 +225,10 @@ def test_the_swa_draft_sizes_its_ring_from_the_engine_config(monkeypatch):
 
         p = proposer.DSparkProposer.__new__(proposer.DSparkProposer)
         p.speculative_config, p.config, p.runner = spec, engine, types.SimpleNamespace()
+        p.mtp_k = 5
+        p.speculative_config.block_drafter_profile = load(
+            "atom.spec_decode.block_drafter"
+        ).DSPARK_BLOCK_DRAFTER
         assert p._build_draft_model(build) is draft
     assert built["hf"] is draft_hf
     kw = built["kw"]

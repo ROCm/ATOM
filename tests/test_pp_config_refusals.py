@@ -14,7 +14,13 @@ from atom.models.registry import pp_speculative_methods
 
 
 def _cfg(pp=2, arch="KimiK3ForConditionalGeneration", method="dspark", **kw):
-    spec = SimpleNamespace(method=method, use_dspark=lambda: method == "dspark")
+    from atom.spec_decode.block_drafter import DSPARK_BLOCK_DRAFTER
+
+    spec = SimpleNamespace(
+        method=method,
+        use_dspark=lambda: method == "dspark",
+        block_drafter_profile=(DSPARK_BLOCK_DRAFTER if method == "dspark" else None),
+    )
     return SimpleNamespace(
         pipeline_parallel_size=pp,
         hf_config=SimpleNamespace(architectures=[arch]),
