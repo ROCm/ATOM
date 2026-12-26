@@ -417,6 +417,8 @@ DeepSeek-V4.1 only. `Config.lora_config` (an `atom.model_ops.lora.LoRAConfig` or
 
 On gfx950, attention and shared-expert adapters run on AITER's low-rank GEMM (`fused_gemm_lowrank_add`) at rank 16, 32, 64 or 128; at any other rank, and on other GPUs, they run through torch, a launch per operation. The two pairs hold both adapters in one factor, so theirs is twice `rank`: with every target, 16, 32 and 64 keep all of them on the kernels. Adapters turn off the monokernel decode paths, and FP4PTPC checkpoints are refused.
 
+On a GPU, any `lora_config` needs an AITER that has `fused_gemm_lowrank_add`, whatever the rank and the targets: the engine asks it at startup which adapters it runs, and stops with an `ImportError` without it.
+
 `ffn.experts` is refused at startup unless all of this holds:
 
 - gfx950;

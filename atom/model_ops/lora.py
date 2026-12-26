@@ -19,8 +19,9 @@ keeps their addresses. A trainer sends each factor whole under
 ``<projection>.lora_A.weight`` / ``.lora_B.weight``; the factor writes this
 rank's part of it (`LoRAFactor.sync_weight`), where its `Placement` says.
 
-The factors and the torch path need neither AITER nor Triton; AITER's low-rank
-GEMM is imported where it is launched.
+On a GPU, AITER's low-rank GEMM says which adapters it runs, so any adapter
+there needs an AITER that has it; the rest go through torch. The factors, a sync
+and the arithmetic on a CPU need neither AITER nor Triton.
 """
 
 import re
