@@ -297,6 +297,13 @@ def _external_module_attributes(name: str) -> dict[str, object]:
         "aiter.jit.utils.torch_guard": {
             "torch_compile_guard": _identity_decorator,
         },
+        # AITER's arch-family predicates, evaluated on the arch the test sets:
+        # a MagicMock answer would be truthy for every arch.
+        "aiter.jit.utils.build_targets": {
+            "is_gfx1250_family": lambda gfx: str(gfx).removesuffix("-strict")
+            == "gfx1250",
+        },
+        "aiter.jit.utils.asm_guard": {"is_gfx1250_asm_supported": lambda: True},
         "aiter.ops.flydsl.moe_common": {"GateMode": GateMode},
         "triton": {
             "jit": _triton_jit,

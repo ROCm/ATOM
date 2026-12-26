@@ -17,7 +17,26 @@ Example::
 `group`          share group; pools exchange blocks only within one. Derived
                  from the model and KV format when empty. Fabric requires an
                  explicit model/revision group and appends a KV-format digest.
-`fetch`          copy prefixes in from other ranks' pools. Default true.
+`fetch`          copy prefixes in from the group's pools or the store under
+                 them. Default true.
+`store`          the backing store the UMBP server keeps under its L1 pools:
+                 "dram" when it runs with `UMBP_L1_DRAM_STORE=1` (a Mori that
+                 includes ROCm/mori#1107, which adds that store; an older
+                 server keeps none) and writes what the pools hold to it
+                 (`UMBP_L1_DRAM_WRITE=publish`, or the write at eviction, on
+                 by default). The server's setting, repeated here because the
+                 engine cannot read it: the rank then reports the store in
+                 `/kv_event_sources`, and for a prompt without media reports
+                 as removed from the `CPU` medium the first block of a probe
+                 that no pool of its group could supply to it and the store
+                 did not report holding, so that a router can count what the
+                 store still holds. Empty (default): no store. Refused with
+                 `transport` "fabric": that report rests on one UMBP server
+                 counting the leading run of keys it could load for the rank;
+                 a probe across peered services is put together from several
+                 trays, and what its count covers there is not checked. The
+                 setting changes what the rank reports, not what its server
+                 stores or a fetch loads.
 `share_ratio`    fraction of the paged blocks UMBP manages and shares, in
                  [0, 1]. This process always allocates the pool; UMBP adopts
                  that fraction of its blocks and the rest stays private. 1
@@ -27,9 +46,9 @@ Example::
                  from, with the settings `chunk_tokens`, `load_pool_mib`,
                  `save_pool_mib`, `startup_timeout_ms`, `lookup_timeout_ms`
                  and `save_abandon_timeout_s`. A mode refuses the other's
-                 settings: `namespace`, `group`, `fetch`, `placement` and
-                 `session_migrate_margin` are the pool's; the ones above are
-                 the offload's.
+                 settings: `namespace`, `group`, `fetch`, `store`,
+                 `placement` and `session_migrate_margin` are the pool's;
+                 the ones above are the offload's.
 `placement`      below a share ratio of 1, where fresh content goes. "private"
                  (default): the private part first; content it is about to
                  lose moves into UMBP's part, where other ranks can load it.
@@ -45,9 +64,10 @@ Example::
 `node_id`        required for fabric, unique per tray/ATOM instance. Fabric
                  also requires an explicit `group` shared by compatible peers.
 `session_migrate_margin`
-                 with session affinity, move a session off a rank running this
-                 fraction of the mean more requests than the mean (its history
-                 follows through the shared pool). Unset (default): no moves.
+                 with session affinity, move a session off its owner once the
+                 owner runs `max(1, margin * mean)` requests above the per-rank
+                 mean and another rank is as far below it (its history follows
+                 through the shared pool). Unset (default): no moves.
 """
 
 from __future__ import annotations
@@ -62,7 +82,14 @@ CONNECTOR = "umbp_pool"
 # The backend share_ratio=0 runs as (registered with `internal_to`).
 OFFLOAD_CONNECTOR = "umbp_offload"
 # Settings that only the shared pool (share_ratio > 0) has a meaning for.
-_POOL_ONLY = ("namespace", "group", "fetch", "placement", "session_migrate_margin")
+_POOL_ONLY = (
+    "namespace",
+    "group",
+    "fetch",
+    "store",
+    "placement",
+    "session_migrate_margin",
+)
 # The offload's own settings (`atom.kv_transfer.offload.umbp_store.config`);
 # `address` is both modes'. Listed here so that importing this module does not
 # pull in the offload package.
@@ -126,11 +153,19 @@ class UmbpPoolSettings:
     namespace: str = "atom"
     group: str = ""
     fetch: bool = True
+    store: str = ""
     share_ratio: float = 1.0
     placement: str = "private"
     session_migrate_margin: float | None = None
     transport: str = "ipc"
     node_id: str = ""
+
+    @property
+    def has_store(self) -> bool:
+        """Whether the connector names a backing store under the pools: the
+        rank then reports it, and reports what its probes miss for prompts
+        without media."""
+        return bool(self.store)
 
     @classmethod
     def from_transfer_config(
@@ -163,6 +198,9 @@ class UmbpPoolSettings:
         fetch = extra.get("fetch", True)
         if isinstance(fetch, str):
             fetch = fetch.strip().lower() not in ("0", "false", "no", "off")
+        store = str(extra.get("store", "") or "").strip().lower()
+        if store not in ("", "dram"):
+            raise ValueError(f"umbp_pool store={store!r}: 'dram' or empty")
         transport = str(extra.get("transport", "ipc")).strip().lower()
         if transport not in ("ipc", "fabric"):
             raise ValueError("umbp_pool transport must be 'ipc' or 'fabric'")
@@ -173,14 +211,31 @@ class UmbpPoolSettings:
                 "umbp_pool fabric requires a unique 'node_id' and an explicit "
                 "'group' identifying the same model revision and KV format on peers"
             )
-        return cls(
+        settings = cls(
             address=address,
             namespace=str(extra.get("namespace", "atom") or "atom"),
             group=group,
             fetch=bool(fetch),
+            store=store,
             share_ratio=ratio,
             placement=placement,
             session_migrate_margin=margin,
             transport=transport,
             node_id=node_id,
         )
+        if settings.has_store and transport == "fabric":
+            # The miss report (`UmbpL1Pool.fetch_async`) rests on one UMBP
+            # server counting the leading run of keys it could load here: the
+            # first key it does not count is a block no pool of the group
+            # could supply to this rank and the store did not report holding.
+            # Across peered services the count is put together from several
+            # trays, and what it covers there is not checked.
+            raise ValueError(
+                f"umbp_pool store={store!r} is refused with transport 'fabric': "
+                "the rank would report blocks as gone from the store by a "
+                "probe's count, and what that count covers is checked for one "
+                "UMBP server ('ipc') only. Leave 'store' unset with fabric: the "
+                "setting changes what the rank reports, not what the server "
+                "stores"
+            )
+        return settings

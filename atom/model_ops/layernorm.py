@@ -17,6 +17,7 @@ from aiter import (
     rmsnorm2d_fwd_with_add,
 )
 from aiter.dist.parallel_state import get_tensor_model_parallel_world_size
+from aiter.jit.utils.build_targets import is_gfx1250_family
 from aiter.jit.utils.chip_info import get_gfx_runtime
 from aiter.jit.utils.torch_guard import torch_compile_guard
 from aiter.ops.fused_qk_rmsnorm_group_quant import (
@@ -334,6 +335,11 @@ class RMSNorm(nn.Module):
         # RMSNorm emits BF16 regardless, so nothing to realign.
         if self.use_fused_quant:
             self.online_quantize_activation()
+
+    def checkpoint_sync_refusal(self) -> str | None:
+        """`atom.rollout.checkpoint_sync`: the post-load hook realigns only the
+        activation quant scheme, nothing a sync writes."""
+        return None
 
     def online_quantize_activation(self):
         """Realign the fused RMSNorm activation quant scheme with online quant.
@@ -1471,7 +1477,7 @@ def fused_allreduce_gemma_rms_norm_mxfp8_supported(linear: nn.Module) -> bool:
     ``native_a8_group_rows`` only for native ``per_1x32`` E4M3FN and W4A8 FP4
     weights (never FNUZ), and the dtype check leaves out the FP4 ones."""
     return (
-        get_gfx_runtime() == "gfx1250"
+        is_gfx1250_family(get_gfx_runtime())
         and linear.native_a8_group_rows is not None
         and linear.params_dtype == torch.float8_e4m3fn
         and not linear.runs_bf16

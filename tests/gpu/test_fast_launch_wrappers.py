@@ -307,6 +307,7 @@ def _qsa_batch(tokens, context=8192, page=64, pool_pages=400, device="cuda"):
         compressed=torch.where((positions + 1) % 4 == 0, slots // 4, -1),
         seq_lens=torch.full((1,), context, dtype=torch.int32, device=device),
         raw_cache=_randn(pool_pages, page, 1, 128, seed=7, device=device),
+        window_cache=_randn(pool_pages, 16, 1, 128, seed=14, device=device),
         compressed_cache=_randn(pool_pages, page // 4, 1, 128, seed=8, device=device),
     )
 
@@ -314,6 +315,7 @@ def _qsa_batch(tokens, context=8192, page=64, pool_pages=400, device="cuda"):
 _KERNELS = {
     "_qsa_mrope": "_qsa_mrope_kernel",
     "_qsa_store_rows": "_qsa_store_rows_kernel",
+    "_qsa_store_window_rows": "_qsa_store_window_rows_kernel",
     "_qsa_compress_groups": "_qsa_compress_groups_kernel",
     "_expand_selected": "_expand_selected_groups",
     "_qsa_compressed_slots": "_qsa_compressed_slots_kernel",
@@ -348,6 +350,13 @@ def _qsa_helper_runs(qsa, tokens, offset=0, device="cuda"):
         qsa.qsa_store_rows(cache, slots, values)
         return [cache]
 
+    def store_window():
+        cache = b.window_cache.clone()
+        qsa.qsa_store_window_rows(
+            cache, b.slots, b.token_to_req, b.positions, 64, raw_key
+        )
+        return [cache]
+
     def compressed_slots():
         out = torch.empty(tokens, dtype=torch.int64, device=device)
         qsa.qsa_compressed_slots(b.slots, b.positions, 4, out)
@@ -367,6 +376,7 @@ def _qsa_helper_runs(qsa, tokens, offset=0, device="cuda"):
             lambda: qsa.qsa_apply_mrope(rope, first, pooled)[:1],
         ),
         "store_raw": ("_qsa_store_rows", lambda: store(b.raw_cache, b.slots, raw_key)),
+        "store_raw_window": ("_qsa_store_window_rows", store_window),
         "store_compressed": (
             "_qsa_store_rows",
             lambda: store(b.compressed_cache, b.compressed, pooled),
@@ -376,6 +386,21 @@ def _qsa_helper_runs(qsa, tokens, offset=0, device="cuda"):
             lambda: list(
                 qsa.qsa_compress_groups(
                     b.raw_cache, b.table, b.token_to_req, b.positions, b.compressed, 4
+                )
+            ),
+        ),
+        "compress_windowed": (
+            "_qsa_compress_groups",
+            lambda: list(
+                qsa.qsa_compress_groups(
+                    b.window_cache,
+                    b.table,
+                    b.token_to_req,
+                    b.positions,
+                    b.compressed,
+                    4,
+                    page_size=64,
+                    step_raw_key=raw_key,
                 )
             ),
         ),

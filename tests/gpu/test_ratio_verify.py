@@ -38,6 +38,7 @@ from spec_lossless_reference import (
     empty_store,
     first_token_law,
     forced_stop_reference,
+    markov_logits_reference,
     ratio_verify_reference,
     renormed_rows,
     sample,
@@ -133,6 +134,50 @@ def test_the_verify_takes_bf16_logits_only():
     assert supports_logits_dtype(torch.bfloat16)
     assert not supports_logits_dtype(torch.float32)
     assert not supports_logits_dtype(torch.float16)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_low_temperature_renorm_is_invariant_to_a_common_shift(dtype):
+    # One fp32 ULP at 13, a tie after rounding to bf16. The last row puts
+    # the two logits in different tiles, leaving the first tile nearly empty.
+    logits = torch.full((3, VOCAB_SIZE), -torch.inf, dtype=dtype, device=DEV)
+    logits[0, :2] = torch.tensor([13.0, 13.0 - 2**-20], device=DEV, dtype=dtype)
+    logits[1] = logits[0] - 1
+    logits[2, 0] = logits[0, 0]
+    logits[2, TILE] = logits[0, 1]
+    temps = torch.full((3,), 1e-6, device=DEV)
+    rows = renormed_rows(logits, temps)
+    centered = logits.double() - logits.amax(dim=1, keepdim=True).double()
+    expected = torch.softmax(centered / temps.double()[:, None], dim=1)
+    torch.testing.assert_close(rows.p_f, expected, rtol=2e-6, atol=0)
+    torch.testing.assert_close(
+        rows.p_f.sum(1), temps.double().new_ones(3), rtol=2e-6, atol=0
+    )
+    assert torch.equal(rows.inv[0], rows.inv[1])
+
+
+@pytest.mark.parametrize("block", [False, True])
+def test_low_temperature_ties_follow_the_reference_on_the_same_coins(block):
+    n = 64
+    logits = torch.full((n, VOCAB_SIZE), -torch.inf, dtype=torch.bfloat16, device=DEV)
+    logits[:, :2] = 13.0
+    temps = torch.full((n,), 1e-6, device=DEV)
+    drafts = torch.zeros(n, dtype=torch.int32, device=DEV)
+    proposal = torch.zeros(VOCAB_SIZE, device=DEV)
+    proposal[0], proposal[1] = 0.75, 0.25
+    q = draft_q(proposal, drafts)
+    args = verify_batch(drafts, 1, logits, temps)
+    step = 7
+    out, status = verify(q, step=step, block=block, **args)
+    ref, ref_status, undecided = ratio_verify_reference(
+        args, q, step, None, None, block, args["noise_stream_ids"]
+    )
+    decided = ~undecided
+    accepted = decided & (ref_status[0] == 1)
+    assert (decided & ~accepted).any()
+    assert (ref[accepted, 1] == 0).any() and (ref[accepted, 1] == 1).any()
+    assert torch.equal(status[:, decided], ref_status[:, decided])
+    assert torch.equal(out[decided], ref[decided])
 
 
 def test_the_emitted_token_follows_p_across_vocab_tiles():
@@ -785,11 +830,13 @@ def _groups_held(logits, top_ps, num_spec_steps):
 
 #: (drafts a request, q store entries; None the narrowest
 #: `STORE_NUM_Q_CANDIDATES` one) of the fp64 reference check: 5 slots a
-#: request; 70 and 128, past a wave's lanes of slots; and q store entry counts
-#: off the threads' multiples (`q_entries_per_thread_for`):
-#: under one entry a thread, and a last share running past the row.
+#: request, and MiniMax-M3.1's 8; 70 and 128, past a wave's lanes of slots;
+#: and q store entry counts off the threads' multiples
+#: (`q_entries_per_thread_for`): under one entry a thread, and a last share
+#: running past the row.
 _REFERENCE_SHAPES = {
     "s5": (4, None),
+    "s8": (7, None),
     "s70": (69, None),
     "s128": (127, None),
     "q100": (4, 100),
@@ -825,14 +872,16 @@ def _unreached(start, step, reached):
 #: one of an odd vocab whose last tile holds one id, their mass on as many
 #: ids as the one-group row has (`_DENSE_VOCAB`): a dense row that wide
 #: holds thousands of ids within the reference's rounding of a running sum
-#: (`_CUM_RTOL`), too many of its samples undecided to compare.
+#: (`_CUM_RTOL`), too many of its samples undecided to compare. And
+#: MiniMax-M3.1's vocab, on as many ids for the same reason.
 _REFERENCE_VOCABS = {
     "one-group": (_DENSE_VOCAB, None),
     "two-groups": (300000, _DENSE_VOCAB),
     "two-groups-odd": (_GROUP_IDS + 4097, _DENSE_VOCAB),
+    "m31": (200064, _DENSE_VOCAB),
 }
 #: Each logit dtype and filter at 5 slots (fp32 unfiltered: its floor counts
-#: are not built yet), the last two `_REFERENCE_VOCABS` rows included.
+#: are not built yet), the two-group `_REFERENCE_VOCABS` rows included.
 _S5_CELLS = [
     (False, torch.bfloat16),
     (True, torch.bfloat16),
@@ -841,20 +890,21 @@ _S5_CELLS = [
     (False, torch.float32),
 ]
 #: (shape, filtered, logit dtype, `_REFERENCE_VOCABS` rows) of the fp64
-#: reference check: every `_S5_CELLS` cell at every `_REFERENCE_VOCABS`
-#: rows, every other `_REFERENCE_SHAPES` shape at bf16 one group, and the
-#: odd vocab's two groups past a wave's lanes of slots and on a ragged
-#: store, filtered.
+#: reference check: every `_S5_CELLS` cell at one group and at two,
+#: MiniMax-M3.1's 8 slots at its vocab, every other `_REFERENCE_SHAPES` shape
+#: at bf16 one group, and the odd vocab's two groups past a wave's lanes of
+#: slots and on a ragged store, filtered.
 _REFERENCE_CELLS = (
     [
         ("s5", filtered, dtype, vocab_case)
-        for vocab_case in _REFERENCE_VOCABS
+        for vocab_case in ("one-group", "two-groups", "two-groups-odd")
         for filtered, dtype in _S5_CELLS
     ]
+    + [("s8", filtered, torch.bfloat16, "m31") for filtered in (False, True)]
     + [
         (shape, filtered, torch.bfloat16, "one-group")
         for shape in _REFERENCE_SHAPES
-        if shape != "s5"
+        if shape not in ("s5", "s8")
         for filtered in (False, True)
     ]
     + [
@@ -1166,15 +1216,8 @@ def test_a_chained_block_follows_the_autoregressive_target(num_q_candidates, blo
     base[:, ~live] = -30.0
     # The target near the draft (the draft's own logits given each previous
     # id, perturbed), so enough requests reach the last position.
-    _, draft_logits = sample(
-        base.expand(vocab_size, -1).contiguous(),
-        torch.arange(vocab_size, device=DEV),
-        w1,
-        w2,
-        empty_store(vocab_size, 1),
-        torch.arange(vocab_size, dtype=torch.int32, device=DEV),
-        0,
-        *draft_args(vocab_size),
+    draft_logits = markov_logits_reference(
+        base, torch.arange(vocab_size, device=DEV), w1, w2
     )
     table = draft_logits + torch.randn(vocab_size, vocab_size, device=DEV) * 0.5
     table[torch.rand(vocab_size, vocab_size, device=DEV) < 0.2] = float("-inf")
@@ -1733,12 +1776,14 @@ def _verify_requests(logits, temperatures, q_rows, drafts, at):
         temperatures[at],
         bonus=logits[at, num_spec_steps],
     )
-    noise = torch.arange(at.start, at.stop, dtype=torch.int64, device=DEV)
+    args["noise_stream_ids"] = torch.arange(
+        at.start, at.stop, dtype=torch.int64, device=DEV
+    )
     out, outcome = verify(
         q=draft_q(q_rows[at].reshape(-1, vocab_size), d),
         step=3,
         top_ps=0.95,
-        **dict(args, noise_stream_ids=noise),
+        **args,
     )
     return out, outcome[0]
 

@@ -25,6 +25,7 @@ from atom.models.deepseek_v41.mono.kernels import draft_ctx as dc
 from atom.models.deepseek_v41.mono.kernels import engram as eg
 from atom.models.deepseek_v41.mono.kernels import moe as k2b
 from atom.mono.lm_head import kernel as lk
+from atom.sampling_params import SAMPLER_EPS
 
 # DeepSeek-V4.1-Flash's config.json, committed with the V4.1 test fixtures.
 FLASH_CONFIG_DIR = Path(__file__).parents[3] / "models" / "deepseek_v41" / "fixtures"
@@ -156,6 +157,66 @@ def test_the_draft_last_stage_collapses_out_where_listed(flash_config, deploy):
     )
 
 
+def test_the_race_head_builds_are_the_heads_raced(flash_config, monkeypatch):
+    """Under the lossless race (``ATOM_SPEC_LOSSLESS_SAMPLING`` and
+    ``ATOM_SPEC_LOSSLESS_RACE``) the draft head's race builds are its head
+    builds up to the race's batch with ``race`` set, each in its step's
+    kernels; no race: none."""
+    deploy = bp.Deploy(tp=8, kv_fp8=True, embed_peer=True)
+    monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")
+    monkeypatch.setenv("ATOM_SPEC_LOSSLESS_RACE", "1")
+    monkeypatch.setenv("ATOM_SPEC_LOSSLESS_RACE_MAX_BS", "4")
+    plan = bp.of_draft_config(flash_config, deploy)
+    want = [
+        replace(key, race=True, greedy_eps=SAMPLER_EPS)
+        for key in plan.draft_head_keys
+        if key.requests <= 4
+    ]
+    assert list(plan.draft_race_keys) == want and want
+    for key in want:
+        s = key.requests * plan.block_rows
+        assert plan.draft_head_key(s, race=True) == key and key in plan.kernels(s)
+    assert plan.draft_head_key(5 * plan.block_rows, race=True) is None
+    monkeypatch.setenv("ATOM_SPEC_LOSSLESS_RACE", "0")
+    assert not bp.of_draft_config(flash_config, deploy).draft_race_keys
+    # the race defaults on: unset, the race head builds are planned
+    monkeypatch.delenv("ATOM_SPEC_LOSSLESS_RACE")
+    assert list(bp.of_draft_config(flash_config, deploy).draft_race_keys) == want
+
+
+@pytest.mark.parametrize("tp", [8, 4, 2])
+def test_the_race_head_builds_stop_at_the_shards_race_bound(
+    flash_config, monkeypatch, tp
+):
+    """Unset, ``ATOM_SPEC_LOSSLESS_RACE_MAX_BS`` is the race work's bound
+    (`race_sample.race_max_rows`, 16 rows): no race head build past it; and
+    none at all on a shard the race does not arm on (past
+    `targets.RACE_REF_SHARD` ids: TP4 and TP2)."""
+    rows = 16
+    monkeypatch.setenv("ATOM_SPEC_LOSSLESS_SAMPLING", "1")
+    monkeypatch.delenv("ATOM_SPEC_LOSSLESS_RACE", raising=False)
+    monkeypatch.delenv("ATOM_SPEC_LOSSLESS_RACE_MAX_BS", raising=False)
+    from atom.model_ops.spec_sampling.draft.race_sample import race_max_rows
+    from atom.model_ops.spec_sampling.targets import RACE_REF_SHARD
+
+    plan = bp.of_draft_config(
+        flash_config, bp.Deploy(tp=tp, kv_fp8=True, embed_peer=True)
+    )
+    assert plan.draft_head_keys
+    assert race_max_rows() == rows
+    if plan.draft_head_keys[0].vocab_shard_size > RACE_REF_SHARD:
+        assert tp < 8 and plan.draft_race_keys == ()
+        return
+    raced = [
+        replace(key, race=True, greedy_eps=SAMPLER_EPS)
+        for key in plan.draft_head_keys
+        if key.requests <= rows
+    ]
+    assert list(plan.draft_race_keys) == [k for k in raced if k.refusal() is None]
+    assert plan.draft_race_keys
+    assert max(key.requests for key in plan.draft_race_keys) <= rows
+
+
 def test_no_draft_head_no_collapse_out(flash_config):
     """Without the draft head's build at a request count (a runner that did
     not keep the head, ``DraftMonoRunner._keep_planned_head``) no step's last
@@ -261,9 +322,10 @@ def test_a_steps_kernels_are_every_build_its_forward_launches(flash_config, depl
     with a compressor in its launch (a step the compressor is not built for
     runs it apart), its K1 and K2 (K2a and K2b split); the column gathers,
     the compressor a ratio and the launches beside the layers that serve the
-    step (the Engram gate alone where a host layer projects) -- each once,
-    none None, and no build the step never launches: a fused layer's K1 or
-    K2 alone, a run layer's layer kernel build."""
+    step (the Engram gate alone where a host layer projects) but the LM
+    head, which gates its own builds -- each once, none None, and no build
+    the step never launches: a fused layer's K1 or K2 alone, a run layer's
+    layer kernel build."""
     draft = deploy in DRAFT_DEPLOYS
     of = bp.of_draft_config if draft else bp.of_target_config
     plan = of(flash_config, deploy).with_scratch_placed()
@@ -274,9 +336,12 @@ def test_a_steps_kernels_are_every_build_its_forward_launches(flash_config, depl
         want = {*plan.col_gathers(s).values()}
         want |= {plan.compress_key(s, ratio) for ratio, _ in plan.compress_eps}
         side = (
-            plan.lm_head_key(s), plan.engram_key(s), plan.engram_gate_key(s),
-            plan.draft_ctx_key(s), plan.draft_head_key(s),
-        )  # fmt: skip
+            plan.engram_key(s),
+            plan.engram_gate_key(s),
+            plan.draft_ctx_key(s),
+            plan.draft_head_key(s),
+            plan.draft_head_key(s, race=True),
+        )
         want |= {key for key in side if key is not None}
         for shape, key, post in zip(
             plan.layers, plan.layer_keys(s), plan.stage_post_keys(s)
@@ -318,22 +383,25 @@ def test_the_launches_beside_the_layers_come_from_the_config(flash_config):
     """The config's plan names the launches beside the layers where the
     deployment serves them, each a step's build where it serves the step:
     the LM head on whole verify requests (``num_speculative_tokens`` + 1
-    rows) with a drafter and no DP attention, the Engram gate where a layer
-    has one, the draft context write with DSpark taps, the draft head on
-    whole blocks at TP > 1; none in check mode."""
+    rows) with a drafter and no DP attention, its builds no step's (the head
+    gates them itself, ``MonoLmHead.prepare``), the Engram gate where a
+    layer has one, the draft context write with DSpark taps, the draft head
+    on whole blocks at TP > 1; none in check mode."""
     drafts = flash_config.dspark_block_size
     deploy = replace(TARGET_DEPLOYS[1], num_speculative_tokens=drafts)
     plan = bp.of_target_config(flash_config, deploy).with_scratch_placed()
     eps = float(flash_config.rms_norm_eps)
     rq = drafts + 1
     vocab = flash_config.vocab_size // deploy.tp
-    rows = lk.max_num_tokens_per_launch(plan.max_rows, deploy.tp, vocab)
-    assert [key.rows for key in plan.lm_head_keys] == [
-        s for s in range(rq, rows + 1, rq) if plan.lm_head_key(s) is not None
-    ]
-    assert plan.lm_head_keys and all(
+    rows = lk.max_num_tokens_per_launch(
+        plan.max_rows, deploy.tp, vocab, flash_config.hidden_size
+    )
+    widths = [key.num_tokens for key in plan.lm_head_keys]
+    assert widths and widths == list(range(rq, widths[-1] + 1, rq))
+    assert widths[-1] <= rows
+    assert all(
         (
-            k.vocab,
+            k.vocab_shard_size,
             k.hidden,
             k.tp_size,
             k.max_num_tokens,
@@ -344,7 +412,9 @@ def test_the_launches_beside_the_layers_come_from_the_config(flash_config):
         == (vocab, flash_config.hidden_size, deploy.tp, rows, eps, rq, True)
         for k in plan.lm_head_keys
     )
-    assert plan.lm_head_key(rq) in plan.kernels(rq) and plan.lm_head_key(rq + 1) is None
+    assert not any(
+        isinstance(key, lk.PicksBuild) for s in widths for key in plan.kernels(s)
+    )
     assert plan.engram_eps == eps and plan.draft_ctx_eps == (eps, eps)
     for s in (6, 12, 40):
         ctx = plan.draft_ctx_key(s)
@@ -367,17 +437,20 @@ def test_the_launches_beside_the_layers_come_from_the_config(flash_config):
     assert not check.lm_head_keys
     assert check.engram_eps is None and check.draft_ctx_eps is None
     side = {type(k) for s in (6, 12, 40) for k in check.kernels(s)}
-    assert not side & {lk.LmHeadBuild, eg.EngramBuild, dc.DraftCtxBuild}
+    assert not side & {lk.PicksBuild, eg.EngramBuild, dc.DraftCtxBuild}
     draft = bp.of_draft_config(flash_config, DRAFT_DEPLOYS[0]).with_scratch_placed()
     assert [key.requests for key in draft.draft_head_keys] == list(
         range(1, draft.max_rows // draft.block_rows + 1)
     )
     key = draft.draft_head_key(2 * draft.block_rows)
     assert key in draft.kernels(2 * draft.block_rows)
-    assert (key.vocab, key.hidden, key.rank_r, key.eps, key.confidence) == (
-        flash_config.vocab_size // 4, flash_config.hidden_size,
-        flash_config.dspark_markov_rank, eps, True,
-    )  # fmt: skip
+    assert (key.vocab_shard_size, key.hidden, key.rank_r, key.eps, key.confidence) == (
+        flash_config.vocab_size // 4,
+        flash_config.hidden_size,
+        flash_config.dspark_markov_rank,
+        eps,
+        True,
+    )
     assert draft.draft_head_key(2 * draft.block_rows + 1) is None
     assert not bp.of_draft_config(flash_config, DRAFT_DEPLOYS[1]).draft_head_keys
 
@@ -404,5 +477,8 @@ def test_the_contract_checks_every_deployed_width(flash_config):
     } <= checks  # fmt: skip
     readers = {check: key for check, key in jobs if isinstance(key, tuple)}
     assert all(len(key) == 2 for key in readers.values())
+    # the head's race builds too, whatever this process's environment arms
+    heads = [key[0] for check, key in jobs if check is contract.check_draft_head]
+    assert any(head.race for head in heads) and not all(head.race for head in heads)
     with pytest.raises(RuntimeError, match="runs no width"):
         contract.deployed_jobs(flash_config, [64])

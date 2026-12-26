@@ -506,22 +506,26 @@ RUN echo "========== [ATOM] LMCache HIP cuda_ops (${LMCACHE_TAG}, inprocess=${LM
     "${VENV_PYTHON}" -m pip install \
         --extra-index-url "${ROCM_INDEX_URL}" \
         -r requirements/common.txt \
-        cupy-rocm-7-0 && \
+        -r requirements/rocm_core.txt && \
     # common.txt pins prometheus_client<=0.24.1, downgrading ATOM's required
     # >=0.25; restore ATOM's pin (lmcache only uses it for optional metrics).
     "${VENV_PYTHON}" -m pip install "prometheus_client==0.25.0" && \
     # cufile-python (from common.txt) ships a top-level `tests` package that
     # shadows ATOM's tests/.
-    rm -rf "$("${VENV_PYTHON}" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/tests" && \
-    "${VENV_PYTHON}" -c "import torch; \
+    rm -rf "$("${VENV_PYTHON}" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')/tests"
+
+# Both LMCache wheels install into the same package. Check the installed
+# package with isolated Python so a source checkout cannot shadow it.
+RUN "${VENV_PYTHON}" -I -c "import torch; \
       torch.cuda.is_available = lambda: True; \
-      import lmcache, lmcache.cuda_ops; \
+      import lmcache, lmcache.cuda_ops, lmcache.lmcache_native; \
       from lmcache.integration.atom import AtomMPSchedulerAdapter, lmcache_chunk_hashes; \
       from lmcache.inprocess.v1.cache_engine import LMCacheEngineBuilder; \
       from lmcache.v1.memory_management import MemoryFormat; \
       from lmcache.inprocess.v1.lookup_client.factory import LookupClientFactory; \
       from lmcache.inprocess.v1.config import LMCacheEngineConfig; \
       from lmcache.inprocess.v1.metadata import LMCacheMetadata; \
+      from lmcache.v1.platform.devices.rocm import vmm_bindings; \
       assert AtomMPSchedulerAdapter.ACCEPTS_CALLER_CHUNK_HASHES; \
       assert 'rocm' in torch.__version__, torch.__version__; \
       assert lmcache.cuda_ops.__file__.endswith('.so'), lmcache.cuda_ops.__file__; \

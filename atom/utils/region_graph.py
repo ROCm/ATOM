@@ -47,6 +47,7 @@ from atom.utils import forward_context, weak_ref_tensor, weak_ref_tensors
 from atom.utils.graph_holders import register_graph_holder
 
 __all__ = [
+    "FixedGraph",
     "ReqGraph",
     "TokenGraph",
     "eager_region",
@@ -718,6 +719,48 @@ class ReqGraph(TokenGraph):
     _record = staticmethod(_record_whole)
     # Its own set, so request buckets stay out of `captured_sizes`.
     _live: ClassVar["weakref.WeakSet[ReqGraph]"] = weakref.WeakSet()
+
+
+class FixedGraph:
+    """Zero-argument CUDA graph per key, replaying fixed buffer addresses.
+
+    Unlike ``ReqGraph`` no input is staged or copied per replay: the recorded
+    callable reads buffers the step already writes in place (``forward_vars``
+    slices, the drafter's aux capture buffers), and a returned value is held
+    by the caller's persistent storage (for example ``IdVerifier``'s output
+    rows). Used for side-effecting passes such as the draft context-KV write
+    and for the verify head's pick/verify launch.
+    """
+
+    def __init__(self):
+        self._graphs: dict = {}
+        self._outputs: dict = {}
+        register_graph_holder(self)
+
+    def __contains__(self, key) -> bool:
+        return key in self._graphs
+
+    def keys(self):
+        return list(self._graphs)
+
+    def record(self, forward: Callable[[], Any], key):
+        graph = torch.cuda.CUDAGraph()
+        drain_nccl_works()
+        with _capture_whole(graph, graph_pool()):
+            output = forward()
+        self._graphs[key] = graph
+        self._outputs[key] = output
+        return output
+
+    def replay(self, key):
+        self._graphs[key].replay()
+        return self._outputs.get(key)
+
+    def release_graphs(self) -> int:
+        dropped = len(self._graphs)
+        self._graphs.clear()
+        self._outputs.clear()
+        return dropped
 
 
 def token_graph(cls: type | None = None, *, per_phase: bool = False):

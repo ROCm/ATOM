@@ -113,7 +113,7 @@ class DraftQStaging:
     @property
     def verify_races(self) -> bool:
         """Whether some request of the staged verify was raced: its race
-        verify runs (`DSparkLossless.after_ratio_verify`), else it launches
+        verify runs (`DSparkLossless.verify_inputs`), else it launches
         nothing."""
         return self._verify_races
 

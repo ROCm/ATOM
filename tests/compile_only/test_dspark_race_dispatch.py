@@ -13,7 +13,7 @@ import types
 import torch
 
 import atom.model_ops.spec_sampling.draft.dspark_markov_sample as dspark_markov_sample_mod
-from atom.model_ops.spec_sampling.draft.dspark_markov_sample import MarkovWork
+from atom.model_ops.spec_sampling.draft.markov_sample_launch import MarkovWork
 from atom.models.deepseek_v4_dspark import DSparkMarkovHead
 
 
@@ -39,6 +39,7 @@ def test_a_sampled_block_races_only_up_to_the_races_rows(monkeypatch):
         top_k=per_req,
         top_p=per_req,
         seed=None,
+        position_stride=max_bs * vocab_size,
         work=(None,) * len(MarkovWork._fields),
         race=race,
     )
@@ -49,7 +50,7 @@ def test_a_sampled_block_races_only_up_to_the_races_rows(monkeypatch):
     def race_sample_block(*args):
         # (base, anchors, w1, w2, out, store, q_row_base, temps, seed,
         #  position stride, race work, vocab start, TP group)
-        raced.append((args[0].shape[0], args[10], args[11], args[12]))
+        raced.append((args[0].shape[0], args[9], args[10], args[11], args[12]))
         args[4].copy_(args[1][:, None] + torch.arange(1, steps + 1))
 
     signature = inspect.signature(dspark_markov_sample_mod.dspark_markov_sample_tp)
@@ -68,5 +69,5 @@ def test_a_sampled_block_races_only_up_to_the_races_rows(monkeypatch):
             torch.randn(bs, steps, vocab_size // world), anchors, sampling, shard
         )
         assert torch.equal(drafts, anchors[:, None] + torch.arange(1, steps + 1))
-    assert raced == [(2, race, shard.vocab_start_idx, group)]
+    assert raced == [(2, max_bs * vocab_size, race, shard.vocab_start_idx, group)]
     assert top_n == [3] * steps

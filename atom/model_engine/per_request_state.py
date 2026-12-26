@@ -40,6 +40,11 @@ class StateRebuild:
 
     tokens: int
     resume_read_tokens: int
+    # How far past a prompt-end anchor a forward may run and still leave the
+    # anchor's state whole in the slot (`BlockManager.late_anchor_tokens`):
+    # rows the state keeps beyond what a resume from the anchor reads. 0: the
+    # anchor is taken only from a forward that ends on it.
+    late_anchor_tokens: int = 0
 
 
 @dataclass(frozen=True)

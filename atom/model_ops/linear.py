@@ -21,6 +21,7 @@ from aiter import (
 
 # import torch.distributed as dist
 from aiter.dist.parallel_state import get_tp_group
+from aiter.jit.utils.build_targets import is_gfx1250_family
 from aiter.jit.utils.torch_guard import torch_compile_guard
 from aiter.ops.quant import per_group_quant_hip
 from aiter.tuned_gemm import tgemm
@@ -86,7 +87,7 @@ def _mxfp4_n32k4_backend() -> bool:
         return False
     from aiter.jit.utils.chip_info import get_gfx_runtime
 
-    return get_gfx_runtime() == "gfx1250"
+    return is_gfx1250_family(get_gfx_runtime())
 
 
 def uses_mxfp4_n32k4_scale(layer: nn.Module) -> bool:
@@ -412,7 +413,7 @@ def use_mxfp4_preshuffle_triton_gemm(
         from aiter.jit.utils.chip_info import get_gfx_runtime
 
         arch = get_gfx_runtime()
-    return arch == "gfx1250" or (
+    return is_gfx1250_family(arch) or (
         use_triton_gemm() and gemm_afp4wfp4_preshuffle is not None
     )
 
@@ -874,7 +875,7 @@ def weight_is_stored_preshuffled(
         from aiter.jit.utils.chip_info import get_gfx
 
         gfx = get_gfx()
-        return gfx == "gfx1250" or (
+        return is_gfx1250_family(gfx) or (
             envs.ATOM_GROUP32_WEIGHT_PRESHUFFLE and gfx == "gfx950"
         )
     quant_value = quant_type.value
@@ -890,6 +891,15 @@ def weight_is_stored_preshuffled(
     if quant_value == QuantType.per_1x128.value:
         return envs.ATOM_FP8_BLOCKSCALE_WEIGHT_PRESHUFFLE or needs_preshuffled_weight
     return False
+
+
+def _needs_weight_shuffle(layer: "LinearBase") -> bool:
+    """Use the same 2D weight layout at load and after a checkpoint sync."""
+    return layer.weight.dim() == 2 and weight_is_stored_preshuffled(
+        layer.quant_type,
+        layer.params_dtype,
+        needs_preshuffled_weight=getattr(layer, "needs_preshuffled_weight", False),
+    )
 
 
 class LinearBase(nn.Module):
@@ -1589,20 +1599,11 @@ class LinearBase(nn.Module):
             if self.weight.dim() == 2 and not use_fp4_non_shuffle_triton_gemm():
                 shuffle_weights(self.weight)
             # self.weight_scale.data = fp4_utils.e8m0_shuffle(self.weight_scale.data)
-        else:
-            need_shuffle = weight_is_stored_preshuffled(
-                self.quant_type,
-                self.params_dtype,
-                needs_preshuffled_weight=getattr(
-                    self, "needs_preshuffled_weight", False
-                ),
-            )
-            if need_shuffle and self.weight.dim() == 2:
-                self.is_output_padded = self._maybe_pad_a8w8_preshuffle_output()
-                shuffle_weights(self.weight)
-            elif self._maybe_pad_unquantized_output():
-                self.is_output_padded = True
-                # self.weight_scale.data = fp4_utils.e8m0_shuffle(self.weight_scale.data)
+        elif _needs_weight_shuffle(self):
+            self.is_output_padded = self._maybe_pad_a8w8_preshuffle_output()
+            shuffle_weights(self.weight)
+        elif self._maybe_pad_unquantized_output():
+            self.is_output_padded = True
         # shuffle weight scale once so no reshuffling for every gemm
         self.fp4_n32k4_scale = False
         if self.quant_type.value == QuantType.per_1x32.value and (
@@ -1622,6 +1623,34 @@ class LinearBase(nn.Module):
                 if self.params_dtype == dtypes.fp4x2 and self.weight.dim() == 2:
                     check_mxfp4_preshuffle_k(getattr(self, "prefix", ""), self.weight)
                 self.weight_scale.data = fp4_utils.e8m0_shuffle(self.weight_scale.data)
+
+    def checkpoint_sync_refusal(self) -> str | None:
+        """`atom.rollout.checkpoint_sync`: why `finish_checkpoint_sync` cannot
+        restore the layout `process_weights_after_loading` gave this layer."""
+        if (
+            type(self).process_weights_after_loading
+            is not LinearBase.process_weights_after_loading
+        ):
+            return f"{type(self).__name__} post-processes its weights its own way"
+        if self.quant_config is not None and self.quant_config.online_quant:
+            return (
+                "quantized online at load, which a checkpoint-format sync does not redo"
+            )
+        if self.is_output_padded:
+            return "its output rows were padded at load"
+        if self.quant_type.value == QuantType.No.value:
+            return None
+        if self.quant_type.value != QuantType.per_1x128.value:
+            return f"{self.quant_type} weights are not restored by a checkpoint-format sync"
+        if self.need_normalize_e4m3fn_to_e4m3fnuz:
+            return "converted to e4m3fnuz at load, which doubles its scale"
+        return None
+
+    def finish_checkpoint_sync(self) -> None:
+        """`atom.rollout.checkpoint_sync`: the layout the load gave this
+        weight, from the same decision, over the row-major bytes a sync wrote."""
+        if self.weight.numel() and _needs_weight_shuffle(self):
+            shuffle_weights(self.weight)
 
     def _maybe_pad_unquantized_output(self) -> bool:
         """Zero-pad an unquantised 2D weight's output rows to a multiple of

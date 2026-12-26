@@ -1843,6 +1843,8 @@ class DeepseekV4Attention(nn.Module):
         # Cache the runtime architecture outside compiled code so _attn_post
         # can use static flags without tracing GPU detection.
         arch = get_gfx_runtime()
+        # Exact match: gfx1250-strict (A0) keeps the BF16 wo_a path validated
+        # there; the preshuffle/mxscale BMM is not verified on A0.
         self._is_gfx1250 = arch == "gfx1250"
         self._is_gfx950 = arch == "gfx950"
         self._is_preshuffle = (
@@ -1851,6 +1853,8 @@ class DeepseekV4Attention(nn.Module):
         # Flipped by process_weights_after_loading when wo_a is eligible for the
         # mxscale BMM; off means the BF16 grouped-LoRA path.
         self._wo_a_mxscale = False
+        # Set when an FP8 wo_a was dequantized to BF16 at load.
+        self._is_wo_a_dequantized = False
         self._wo_a_fp8_dtype: torch.dtype | None = None
         self._wo_a_w_fp8: torch.Tensor | None = None
         self._wo_a_w_scale: torch.Tensor | None = None
@@ -1954,6 +1958,32 @@ class DeepseekV4Attention(nn.Module):
                 gfx=arch,
             )
 
+    def checkpoint_sync_refusal(self) -> str | None:
+        """`atom.rollout.checkpoint_sync`: the wo_a forms a sync cannot
+        re-derive from the FP8 weight and scale it writes."""
+        if self._is_wo_a_dequantized:
+            return (
+                "wo_a was dequantized to BF16 at load, which has no FP8 weight to write"
+            )
+        if self._wo_a_mxscale and self._is_preshuffle:
+            return "wo_a is preshuffled for the gfx1250 BMM, which a sync does not redo"
+        return None
+
+    def finish_checkpoint_sync(self) -> None:
+        """`atom.rollout.checkpoint_sync`: the mxscale BMM's e8m0 scale, from the
+        scale a sync wrote, rewritten in place where a captured graph reads it."""
+        if not self._wo_a_mxscale:
+            return
+        scale = _wo_a_block_scale_to_e8m0(
+            self.wo_a.weight_scale.data, self.n_local_groups
+        )
+        if scale is None:
+            raise ValueError(
+                f"layer {self.layer_id}: the synced wo_a block scale is not a power "
+                f"of two, so it has no e8m0 form for the mxscale BMM"
+            )
+        self._wo_a_w_scale.copy_(scale)
+
     def process_weights_after_loading(self) -> None:
         """Prepare wo_a (FP8 + e8m0 block scale) for the grouped output LoRA.
 
@@ -2042,6 +2072,7 @@ class DeepseekV4Attention(nn.Module):
         # Replace the weight tensor with BF16, drop the scale param so future
         # loads / introspection don't try to use a stale FP8 scale.
         self.wo_a.weight = atom_parameter(bf16)
+        self._is_wo_a_dequantized = True
         try:
             delattr(self.wo_a, "weight_scale")
         except AttributeError:
@@ -3541,6 +3572,18 @@ class HCState:
     res_preshuffle: bool = False
 
 
+def _pack_mhc_fn(tensor: torch.Tensor) -> torch.Tensor:
+    return aiter.mhc_shuffle_fn(tensor.contiguous().float())
+
+
+def _sync_mhc_fn(fn: nn.Parameter, tensor: torch.Tensor) -> bool:
+    """Only a packed fn needs special handling. Keep its captured address."""
+    if fn.dtype != torch.int32:
+        return False
+    fn.data.copy_(_pack_mhc_fn(tensor.to(device=fn.device)))
+    return True
+
+
 class Block(nn.Module):
     """Transformer block with Manifold-Constrained Hyper-Connections (mHC).
 
@@ -3633,7 +3676,21 @@ class Block(nn.Module):
             if fn.dtype == torch.int32:
                 continue
             # Replace storage on the existing Parameter: retain no FP32 copy.
-            fn.data = aiter.mhc_shuffle_fn(fn.data.contiguous().float())
+            fn.data = _pack_mhc_fn(fn.data)
+
+    def checkpoint_sync_refusal(self) -> str | None:
+        """`atom.rollout.checkpoint_sync`: the packed mHC fn weights are
+        repacked as they arrive (`sync_weight`)."""
+        return None
+
+    def sync_weight(
+        self, param_name: str, tensor: torch.Tensor, shard_id: int | None = None
+    ) -> bool:
+        """`WeightUpdaterMixin`: an mHC fn packed at load is packed again,
+        into the storage it was packed into."""
+        if param_name not in ("hc_attn_fn", "hc_ffn_fn"):
+            return False
+        return _sync_mhc_fn(getattr(self, param_name), tensor)
 
     def hc_pre(
         self,
@@ -4066,9 +4123,21 @@ class DeepseekV4Model(nn.Module):
         ):
             return
         # Replace storage instead of keeping a second packed Parameter.
-        self.hc_head_fn.data = aiter.mhc_shuffle_fn(
-            self.hc_head_fn.data.contiguous().float()
-        )
+        self.hc_head_fn.data = _pack_mhc_fn(self.hc_head_fn.data)
+
+    def checkpoint_sync_refusal(self) -> str | None:
+        """`atom.rollout.checkpoint_sync`: the packed head fn is repacked as it
+        arrives (`sync_weight`)."""
+        return None
+
+    def sync_weight(
+        self, param_name: str, tensor: torch.Tensor, shard_id: int | None = None
+    ) -> bool:
+        """`WeightUpdaterMixin`: the head fn packed at load is packed again,
+        into the storage it was packed into."""
+        if param_name != "hc_head_fn":
+            return False
+        return _sync_mhc_fn(self.hc_head_fn, tensor)
 
     def forward(
         self,
