@@ -875,3 +875,26 @@ def test_without_any_few_shot_count_the_gsm8k_heading_names_none():
     text = report_md("2026-11-14", {}, [model("Alpha", **FLAT)], "c", "r")
     assert "### Accuracy (GSM8K) · MLPerf Endpoint" in text
     assert "Few-shot (" not in text and "-shot" not in text
+
+
+def r1(c4_all, c64_all, c4=(11.01, 8.29), c64=(92.59, 80.14)):
+    """DeepSeek R1: client tps that follows its outputs, every-token speed in the note."""
+    return model(
+        "Delta",
+        replace(pc(4, *c4), all_tokens=c4_all[0], prev_all_tokens=c4_all[1]),
+        replace(pc(64, *c64), all_tokens=c64_all[0], prev_all_tokens=c64_all[1]),
+        ac(0.95, 0.95),
+    )
+
+
+def test_a_client_tps_gain_with_a_flat_every_token_speed_is_no_news():
+    r = r1((29.34, 30.14), (292.18, 284.31))
+    assert highlights([r]) == [] and lowlights([r]) == []
+    row = summary_row(r, "2026-11-14", "2026-11-07")
+    assert row[2:5] == ["80.1", "92.6", "+2.8% (every generated token, client +15.5%)"]
+
+
+def test_an_every_token_drop_is_a_lowlight_named_by_its_measure():
+    r = r1((29.34, 30.14), (250.0, 284.31), c64=(92.59, 92.0))
+    (row,) = lowlights([r])
+    assert row[:2] == ["🔴 Delta", "speed over every generated token down 12.1%"]
