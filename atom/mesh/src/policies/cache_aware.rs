@@ -1080,8 +1080,12 @@ mod tests {
             // A loaded token weighing 1 is worth one on the device, and 0.5 half of it.
             ([60, 0], 9, true, 1.0, Some((1, 0.9, Some(0.9)))),
             ([60, 0], 9, true, 0.5, Some((0, 0.6, Some(0.6)))),
-            // A store that does not answer adds nothing, and leaves no estimate.
-            ([60, 0], 9, false, 1.0, Some((0, 0.6, None))),
+            // A store that does not answer adds nothing, and leaves no estimate of a worker
+            // it could add to: w1 with 55 on its device would load 40, from the chunk at 50.
+            ([55, 0], 9, false, 1.0, Some((0, 0.55, None))),
+            // Of w1 with 60, which would load nothing of it whatever it held, it says
+            // nothing, answered or not: the estimate is what the device holds.
+            ([60, 0], 9, false, 1.0, Some((0, 0.6, Some(0.6)))),
             // At most cache_threshold of the prompt, the tree places it.
             ([30, 0], 5, true, 1.0, None),
         ] {

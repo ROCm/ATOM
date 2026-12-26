@@ -8,7 +8,7 @@ use serde::{de::IgnoredAny, Deserialize};
 
 use super::keys::TAINT_KEY;
 
-/// Keys a request asks for at most, besides the taint key: they go in its URL.
+/// ATOM's keys a request asks for at most, besides the taint key: they go in its URL.
 pub(super) const BATCH_KEYS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,19 +40,26 @@ impl KeyState {
 }
 
 /// The state of each of `keys` in the pools whose admin services are `admins`, asked
-/// concurrently in batches, once every request has been answered or has failed: unknown
-/// only where no pool answered. A caller that stops waiting earlier gets no state at all.
-/// A pool that holds the taint key holds nothing, as the engine loads nothing from it:
-/// a key no other pool holds is absent. An answer that leaves the taint key out says
+/// concurrently in batches of `batch`, once every request has been answered or has
+/// failed: unknown only where no pool answered. A caller that stops waiting earlier gets
+/// no state at all. With `taint`, as for ATOM's keys, each batch asks for ATOM's taint key
+/// too: a pool that holds it holds nothing, as the engine loads nothing from it, so a key
+/// no other pool holds is absent, and an answer that leaves the taint key out says
 /// nothing.
 pub async fn query_pools(
     client: &reqwest::Client,
     admins: &[String],
     keys: &[String],
+    batch: usize,
+    taint: bool,
 ) -> Vec<KeyState> {
+    let batch = batch.max(1);
     let batches: Vec<Vec<String>> = keys
-        .chunks(BATCH_KEYS)
-        .map(|batch| batch.iter().cloned().chain([TAINT_KEY.into()]).collect())
+        .chunks(batch)
+        .map(|keys| {
+            let taint = taint.then(|| TAINT_KEY.into());
+            keys.iter().cloned().chain(taint).collect()
+        })
         .collect();
     let asked = admins.iter().flat_map(|admin| {
         let batches = batches.iter();
@@ -61,12 +68,20 @@ pub async fn query_pools(
     let answers = join_all(asked).await;
     let mut merged = vec![KeyState::Unknown; keys.len()];
     for pool in answers.chunks(batches.len().max(1)) {
-        let taint = |states: &Vec<KeyState>| states.last().is_some_and(|s| s.is_held());
-        let tainted = pool.iter().flatten().any(taint);
-        for (answer, first) in pool.iter().zip((0..).step_by(BATCH_KEYS)) {
-            let answered = answer.as_ref().ok().and_then(|s| s.split_last());
-            let Some((KeyState::Memory | KeyState::SsdOnly | KeyState::Absent, states)) = answered
-            else {
+        let held = |states: &Vec<KeyState>| states.last().is_some_and(|s| s.is_held());
+        let tainted = taint && pool.iter().flatten().any(held);
+        for (answer, first) in pool.iter().zip((0..).step_by(batch)) {
+            let answered = match answer {
+                Ok(states) if !taint => Some(&states[..]),
+                Ok(states) => match states.split_last() {
+                    Some((KeyState::Memory | KeyState::SsdOnly | KeyState::Absent, states)) => {
+                        Some(states)
+                    }
+                    _ => None,
+                },
+                Err(_) => None,
+            };
+            let Some(states) = answered else {
                 continue;
             };
             for (state, merged) in states.iter().zip(&mut merged[first..]) {
@@ -218,7 +233,7 @@ mod tests {
         ];
         let keys: Vec<String> = (0..70).map(key).collect();
         let client = reqwest::Client::new();
-        let got = query_pools(&client, &admins, &keys).await;
+        let got = query_pools(&client, &admins, &keys, BATCH_KEYS, true).await;
         let mut want = vec![Absent; 70];
         (want[0], want[1], want[2], want[65]) = (Memory, Memory, SsdOnly, Memory);
         assert_eq!(got, want);
@@ -227,8 +242,30 @@ mod tests {
             asked.sort();
             assert_eq!(asked, [7, 65]);
         }
-        let none = query_pools(&client, &[dead], &keys).await;
+        let none = query_pools(&client, &[dead], &keys, BATCH_KEYS, true).await;
         assert_eq!(none, vec![Unknown; 70]);
+    }
+
+    /// Without ATOM's taint key, as for a vLLM engine's keys: a pool that holds it still
+    /// holds its keys, and one that says nothing of it still answers.
+    #[tokio::test]
+    async fn keys_of_another_writer_are_asked_without_the_taint_key() {
+        let key = |i: usize| format!("k{i}");
+        use KeyState::*;
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let mut held: HashMap<String, KeyState> = [(0, Memory), (1, SsdOnly), (33, Memory)]
+            .map(|(i, state)| (key(i), state))
+            .into();
+        held.insert(TAINT_KEY.into(), Memory);
+        let admins = [admin(held, asked.clone()).await];
+        let keys: Vec<String> = (0..40).map(key).collect();
+        let got = query_pools(&reqwest::Client::new(), &admins, &keys, 32, false).await;
+        let mut want = vec![Absent; 40];
+        (want[0], want[1], want[33]) = (Memory, SsdOnly, Memory);
+        assert_eq!(got, want);
+        let mut asked = asked.lock().clone();
+        asked.sort();
+        assert_eq!(asked, [8, 32]);
     }
 
     #[test]
