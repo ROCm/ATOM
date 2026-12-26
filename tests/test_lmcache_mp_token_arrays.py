@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 
 """A request's `array` tokens reach LMCache's keys without becoming a list."""
 
@@ -100,7 +101,9 @@ for cls in (mp.AtomMPSchedulerAdapter, mp.AtomMPWorkerAdapter):
 
 def test_lmcaches_own_key_is_the_same_from_an_array_and_a_list():
     """The installed LMCache, not a double: equal keys, equal bytes on the wire.
-    In its own process, since other tests replace LMCache's modules."""
+    In its own process, since other tests replace LMCache's modules. The private
+    fields it sets and `_create_key` were checked against LMCache v0.6.0rc1, the
+    release image's (`LMCACHE_TAG` in docker/atom_release.dockerfile)."""
     pytest.importorskip("msgspec")
     done = subprocess.run(
         [sys.executable, "-c", _REAL_KEYS],

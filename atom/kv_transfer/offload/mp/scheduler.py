@@ -176,7 +176,7 @@ class LMCacheMPConnectorScheduler(ChunkedOffloadSchedulerBase):
                 **tier_lookup_kwargs(seq),
             )
 
-    def _offered_tokens(self, seq: Any) -> list[int] | None:
+    def _offered_tokens(self, seq: Any) -> array | list[int] | HashedPrompt | None:
         """The prompt to look up, or None once `seq` stopped waiting for one.
 
         Runs on the driver thread; reads only the request's own fields.
