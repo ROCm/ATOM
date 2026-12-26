@@ -935,6 +935,19 @@ MLA and MiniMax share the staging pool lifecycle, landing receiver and failure
 handling described above; the peer topology selects ownership and the region
 layout selects bytes.
 
+## Host waits on GPU work
+
+| Variable | Type | Default | Description |
+|----------|------|---------|-------------|
+| **ATOM_HIP_BLOCKING_SYNC** | bool | 0 | Model runner workers and P/D send processes ask HIP for `hipDeviceScheduleBlockingSync` on every visible device, so that a host wait on GPU work can sleep instead of spinning a core; it covers every wait in those processes (the relay, the KV send and save threads). Not a guarantee: a device that refuses the flag is logged and keeps spinning, and in a runner worker AITER has already opened the GPU on import when the call runs, so whether queues created before it honour the flag is not verified. |
+| **ATOM_HOST_WAIT_POLL_US** | int (µs) | 0 | `> 0`: background event waits (`atom/utils/host_wait.py`; today only the P/D send relay) poll `query()` with this many µs of sleep in between instead of calling `synchronize()`; `0`, negative or unset: `synchronize()`. A non-integer fails the first wait. The other KV send and save threads keep `synchronize()`. |
+
+Both are off by default: their effect on host CPU use and the wake-up latency
+they add (up to one poll interval; an interrupt wake for blocking sync) have
+not been measured on GPU. A same-node comparison of the waiting thread's CPU
+use and of time to first token with each switch on and off decides whether
+either becomes the default.
+
 ## P/D concurrent dispatch (late KV)
 
 | Variable | Type | Default | Description |

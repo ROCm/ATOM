@@ -118,3 +118,50 @@ def test_worker_start_caps_its_threads(monkeypatch):
             "w", None, 0, "x.Runner", 0, None, None, config, rpc_output_addr="ipc://x"
         )
     assert seen == [config]
+
+
+def test_worker_start_sets_the_blocking_sync_flag_before_its_runner(monkeypatch):
+    """`maybe_set_hip_blocking_sync` runs before the worker's GPU setup and its
+    runner (the rest of `AsyncIOProc.__init__` is cut off at the setup)."""
+    import atexit
+
+    class Stop(Exception):
+        pass
+
+    order = []
+
+    def setup(**kwargs):
+        order.append("setup")
+        raise Stop
+
+    monkeypatch.setattr(atom.utils, "enable_orphan_reaping", lambda: True)
+    for name in (
+        "worker_process_name",
+        "set_process_title",
+        "tune_gc",
+        "maybe_attach_gc_debug_callback",
+        "local_device_index",
+        "numa_bind_to_node",
+        "cap_worker_threads",
+        "init_exit_handler",
+        "PushSender",
+        "quick_reduce_int4",
+        "fly_ar_pull_default",
+    ):
+        monkeypatch.setattr(async_proc, name, lambda *a, **k: None)
+    monkeypatch.setattr(atexit, "register", lambda f: None)
+    monkeypatch.setattr(async_proc.MessageQueue, "create_from_handle", lambda *a: None)
+    monkeypatch.setattr(
+        async_proc, "maybe_set_hip_blocking_sync", lambda: order.append("flag")
+    )
+    monkeypatch.setattr(async_proc, "setup_model_runner_process", setup)
+    monkeypatch.setattr(
+        async_proc, "resolve_obj_by_qualname", lambda q: order.append("runner")
+    )
+    config = _config(tp=8)
+    config.master_addr, config.port, config.mono_poll_sleep_units = "x", 1, 0
+    with pytest.raises(Stop):
+        async_proc.AsyncIOProc(
+            "w", None, 0, "x.Runner", 0, None, None, config, rpc_output_addr="ipc://x"
+        )
+    assert order == ["flag", "setup"]

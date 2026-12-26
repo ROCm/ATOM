@@ -522,3 +522,26 @@ def test_otel_version_environment(monkeypatch):
     assert _get_envs().ATOM_TRACE_VERSION == "unknown"
     monkeypatch.setenv("ATOM_TRACE_VERSION", "build-test")
     assert _get_envs().ATOM_TRACE_VERSION == "build-test"
+
+
+_HOST_WAIT_KNOBS = [
+    ("ATOM_HIP_BLOCKING_SYNC", False),
+    ("ATOM_HOST_WAIT_POLL_US", 0),
+]
+
+
+@pytest.mark.parametrize(("name", "default"), _HOST_WAIT_KNOBS)
+def test_empty_host_wait_knob_reads_as_its_default(monkeypatch, name, default):
+    monkeypatch.setenv(name, "")
+    assert getattr(_get_envs(), name) == default
+
+
+def test_malformed_host_wait_poll_names_the_variable(monkeypatch):
+    monkeypatch.setenv("ATOM_HOST_WAIT_POLL_US", "500us")
+    with pytest.raises(ValueError, match="ATOM_HOST_WAIT_POLL_US"):
+        _ = _get_envs().ATOM_HOST_WAIT_POLL_US
+
+
+def test_host_wait_knobs_are_documented():
+    doc = (Path(__file__).parents[1] / "docs" / "environment_variables.md").read_text()
+    assert [name for name, _ in _HOST_WAIT_KNOBS if f"**{name}**" not in doc] == []
