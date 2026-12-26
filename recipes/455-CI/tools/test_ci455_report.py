@@ -1,5 +1,7 @@
 """Tests for the 455-CI report: lowlights, summary table, details (ci455_report.py)."""
 
+from dataclasses import replace
+
 from ci455_data import AccCell, PerfCell
 from ci455_report import (
     ModelResult,
@@ -842,3 +844,28 @@ def test_an_accuracy_only_session_reports_gsm8k_and_no_performance():
     assert "| 🔴 Bravo | GSM8K down 7.0 points to 88.0% |" in text
     assert "### Performance" not in text and "tok/s/GPU" not in text
     assert "perf-" not in text and "c/accuracy-8k1k.png" in text
+
+
+def test_the_gsm8k_heading_names_the_few_shot_count_when_all_models_share_it():
+    rows = [
+        model(n, **{**FLAT, "accuracy": replace(ac(0.95, 0.95), shots="5")})
+        for n in ("Alpha", "Bravo")
+    ]
+    text = report_md("2026-11-14", {}, rows, "c", "r")
+    assert "### Accuracy (GSM8K, 5-shot) · MLPerf Endpoint" in text
+    assert "Few-shot (" not in text
+
+
+def test_mixed_few_shot_counts_are_named_per_model_not_as_one_count():
+    rows = [
+        model("Alpha", **{**FLAT, "accuracy": replace(ac(0.95, 0.95), shots="3")}),
+        model("Bravo", **{**FLAT, "accuracy": replace(ac(0.95, 0.95), shots="5")}),
+        model("Charlie", **{**FLAT, "accuracy": replace(ac(0.95, 0.95), shots="5")}),
+    ]
+    text = report_md("2026-11-14", {}, rows, "c", "r")
+    assert "### Accuracy (GSM8K) · MLPerf Endpoint" in text
+    assert (
+        "Few-shot (accuracy.csv `num_fewshot`): 3 for Alpha; 5 for Bravo, Charlie."
+        in text
+    )
+    assert "3-shot" not in text

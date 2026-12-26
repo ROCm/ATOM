@@ -16,6 +16,7 @@ import math
 
 import endpoint_chart as ec  # sets the Agg backend and registers the fonts
 import matplotlib.pyplot as plt
+from ci455_data import shots_text
 from matplotlib.ticker import FuncFormatter, MultipleLocator
 
 PX = ec.PX
@@ -374,11 +375,15 @@ def render_accuracy(histories, out, scenario_label, baselines=None, mock=False):
     fig = _figure(H)
     days = sorted({h.date for _, hist in histories for h in hist})
     span = f"{mmdd(days[0])} → {mmdd(days[-1])}" if days else "no data yet"
+    counts = {h.shots for _, hist in histories for h in hist}
+    shots = shots_text(counts) or "few-shot"
+    if len({c for c in counts if shots_text([c])}) > 1:
+        shots += " by model"
     _header(
         fig,
         H,
         f"{scenario_label} models · GSM8K accuracy by run",
-        f"455-CI · MI455 (gfx1250) · lm_eval gsm8k, 3-shot · runs {span}",
+        f"455-CI · MI455 (gfx1250) · lm_eval gsm8k, {shots} · runs {span}",
         mock,
     )
     _legend(
@@ -470,7 +475,7 @@ def render_accuracy(histories, out, scenario_label, baselines=None, mock=False):
         H,
         foot_top,
         [
-            f"{SOURCE}: lm_eval gsm8k, 3-shot, against the served model (the ATOM CI setup).",
+            f"{SOURCE}: lm_eval gsm8k, {shots}, against the served model (the ATOM CI setup).",
             "Score = exact_match, flexible-extract (the reported number) · strict-match shown for reference.",
         ],
     )
