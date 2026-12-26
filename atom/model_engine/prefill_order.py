@@ -460,7 +460,7 @@ class ShortestFirstAdmission(ArrivalOrder):
         the partials would be left less than one aligned chunk unit. Probes
         without recording."""
         cap = self.reserve_tokens
-        slots = sched.max_num_seqs - len(sched.running)
+        slots = sched._admission_seat_cap()[0] - len(sched.running)
         if cap <= 0 or slots <= 0 or not sched.waiting:
             return 0
         need = 0
