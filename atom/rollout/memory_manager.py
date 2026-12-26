@@ -5,8 +5,12 @@ import logging
 import os
 
 import torch
+import torch.distributed as dist
 
-from atom.utils.forward_context import set_kv_cache_data
+from atom.distributed.group_agreement import group_max_each
+from atom.process_env import expandable_segments
+from atom.rollout.weight_sync_record import is_calibrated
+from atom.utils.forward_context import reset_forward_context, set_kv_cache_data
 from atom.utils.graph_holders import release_registered_graphs
 
 logger = logging.getLogger("atom")
@@ -23,13 +27,10 @@ _POOL_VIEW_ATTRS = (
     "k_scale",
     "v_scale",
     "index_cache",
+    "kv_cache_scale",
 )
 
 
-# Both of these take the runner rather than being methods on the mixin below,
-# because its methods are called unbound on stand-ins that provide only the
-# attributes they touch -- `tests/test_rollout_memory_manager.py` hands
-# `_release_kv_cache` a `SimpleNamespace`.
 def sleep_keeps_memory_resident(runner) -> bool:
     """Whether sleep should leave *runner*'s weights and KV pool allocated.
 
@@ -37,8 +38,7 @@ def sleep_keeps_memory_resident(runner) -> bool:
     reclaim, so it is opt-in (`Config.sleep_keeps_memory_resident`) rather
     than the default for every non-eager deployment. What it buys is that
     nothing a decode graph captured moves, so nothing has to be recaptured --
-    recapture is what faults under
-    PYTORCH_CUDA_ALLOC_CONF=expandable_segments.
+    recapture is what faults under expandable segments.
 
     Both reads go through `getattr`, and `enforce_eager` defaults to True,
     i.e. to releasing: a host that defines neither gets the behaviour every
@@ -49,6 +49,25 @@ def sleep_keeps_memory_resident(runner) -> bool:
     return bool(
         getattr(getattr(runner, "config", None), "sleep_keeps_memory_resident", False)
     )
+
+
+def kv_release_refusal(runner) -> str | None:
+    """Why this runner must refuse a KV release before it touches storage."""
+    if sleep_keeps_memory_resident(runner):
+        return None
+    if runner.config.kv_transfer_config:
+        return "a KV connector holds registrations for the pool"
+    return runner.attn_metadata_builder.kv_release_refusal
+
+
+def _world_cpu_group():
+    """The CPU group of every rank `allocate_kv_cache`'s barrier spans; None
+    for a single rank."""
+    if not (dist.is_initialized() and dist.get_world_size() > 1):
+        return None
+    from aiter.dist.parallel_state import get_world_group
+
+    return get_world_group().cpu_group
 
 
 def release_cudagraphs(runner) -> None:
@@ -97,6 +116,9 @@ def _release_draft_graphs(runner) -> bool:
     released = False
     for pass_ in getattr(drafter, "draft_graphs", None) or ():
         released |= bool(pass_.release_graphs())
+    release_context_kv = getattr(drafter, "release_context_kv_graphs", None)
+    if release_context_kv is not None:
+        released |= bool(release_context_kv())
     if released:
         logger.info(f"{runner.label}: draft CUDA graphs released for sleep")
     return released
@@ -104,10 +126,15 @@ def _release_draft_graphs(runner) -> bool:
 
 def _release_manual_graphs(runner) -> bool:
     """The whole-forward store a FULL capture fills: its request buckets
-    (`ReqGraph`, which holds the logits it recorded only weakly)."""
+    (`ReqGraph`, which holds the logits it recorded only weakly), and the
+    post-target verify-head graphs reading the same output buffer."""
+    released = False
+    lm_graphs = getattr(runner, "_lm_head_graphs", None)
+    if lm_graphs is not None and lm_graphs.keys():
+        released |= bool(lm_graphs.release_graphs())
     req_graph = runner.req_graph
     if req_graph is None or not req_graph.keys():
-        return False
+        return released
     runner._graphs_backup_keys = list(req_graph.keys())
     req_graph.release_graphs()
     return True
@@ -125,21 +152,18 @@ def _release_token_graphs(runner) -> bool:
 
 
 def _warn_if_recapture_will_fault(runner) -> None:
-    """Say so before the fault, not after.
+    """Warn before recapture can fail under `expandable_segments`.
 
-    `expandable_segments` is what makes a recapture fault, and
-    `sleep_keeps_memory_resident` is the way out -- but it is opt-in, so the
-    default configuration walks into it. The failure handler in
-    `_recapture_cudagraphs_if_needed` only gets to speak once the recapture has
-    already gone wrong, and by then it has pinned the runner to eager.
+    A single runner can fall back to eager execution. A distributed
+    recapture failure requires an engine restart.
     """
-    if "expandable_segments" not in os.environ.get("PYTORCH_CUDA_ALLOC_CONF", ""):
+    if not expandable_segments():
         return
     if getattr(getattr(runner, "config", None), "sleep_keeps_memory_resident", False):
         return
     logger.warning(
-        f"{runner.label}: released CUDA graphs for sleep with "
-        f"PYTORCH_CUDA_ALLOC_CONF=expandable_segments set. Recapture on wake "
+        f"{runner.label}: released CUDA graphs for sleep with the caching "
+        f"allocator on expandable_segments. Recapture on wake "
         f"is what faults under expandable segments; set "
         f"Config.sleep_keeps_memory_resident=True to keep the weights and the "
         f"KV pool -- and so the graphs -- valid across sleep instead."
@@ -152,18 +176,21 @@ class MemoryManagerMixin:
     Host class must provide:
       - self.model (nn.Module)
       - self.device (torch.device)
-      - self.config (Config) — with num_kvcache_blocks and
-        sleep_keeps_memory_resident
-      - self.kv_cache — KV cache tensor
+      - self.config (Config) — with num_kvcache_blocks, kv_transfer_config
+        and sleep_keeps_memory_resident
+      - self.attn_metadata_builder — owns any private pools in addition to
+        the optional shared paged tensor (self.kv_cache)
       - self.enforce_eager (bool)
       - self.label (str)
+      - self.h2d_owner — PublicationOwner for the current staging slot
       - self.tokenID_processor — tokenIDProcessor instance
       - self.req_graph — the decode `ReqGraph` (CUDA graph state)
-      - self.allocate_kv_cache(num_blocks) — method
+      - self.allocate_kv_cache(num_blocks, barrier=True) — method
       - self.capture_cudagraph() — method
       - self._cap_torch_allocator(primed_cache) — method, and
         self.primed_cache_bytes (the torch cap a failed recapture sets again)
       - self.get_num_blocks() — method
+      - self._params_a_full_sync_rewrites() — from WeightUpdaterMixin
 
     and calls ``_init_memory_manager()`` before any release.
 
@@ -173,22 +200,35 @@ class MemoryManagerMixin:
     reallocated (before the graphs are recaptured).
     """
 
+    # None once parameters and module-owned storage are both ready. An
+    # empty dict still owes the module hooks if a previous wake failed.
+    _released_weight_meta: dict[torch.nn.Parameter, torch.Size] | None = None
+
+    @property
+    def _weights_discarded(self) -> bool:
+        return self._released_weight_meta is not None
+
     def _init_memory_manager(self) -> None:
-        # Whether a release discarded the weights' contents and no resume has
-        # allocated them again.
-        self._weights_discarded = False
+        # Only a release that dropped the pool leaves work for a KV wake.
+        self._kv_cache_num_blocks: int | None = None
 
     def _weight_memory_modules(self):
         return (m for m in self.model.modules() if hasattr(m, "resume_weight_memory"))
 
     def clear_kv_cache(self) -> bool:
+        # A builder can own its pools without a shared paged buffer. Its
+        # state may need non-zero initial values, as after graph capture.
+        builder = self.attn_metadata_builder
+        private = builder.has_private_kv_pools
+        if private:
+            builder.clear_private_kv_pools()
         kv = self.kv_cache
         if kv is None:
             kv = getattr(self, "_kv_cache_backup", None)
-        if kv is None:
-            return True
-        kv.zero_()
-        torch.cuda.synchronize()
+        if kv is not None:
+            kv.zero_()
+        if kv is not None or private:
+            torch.cuda.synchronize()
         logger.debug(f"{self.label}: KV cache cleared")
         return True
 
@@ -197,6 +237,13 @@ class MemoryManagerMixin:
         discarded, which no resume brings back."""
         if tags is None:
             tags = ["weights", "kv_cache"]
+
+        # Registrations (including transfer callbacks) outlive the forward
+        # registry. Refuse before discarding even the weights on a joint release.
+        if "kv_cache" in tags:
+            reason = kv_release_refusal(self)
+            if reason is not None:
+                raise RuntimeError(f"cannot release KV memory: {reason}")
 
         # Synchronize ALL GPU streams before releasing memory to prevent
         # use-after-free: the tokenIDProcessor.async_copy_stream may have
@@ -209,11 +256,11 @@ class MemoryManagerMixin:
         if hasattr(self, "tokenID_processor"):
             self.tokenID_processor.clean()
 
-        if "weights" in tags:
-            self._release_weights()
-
         if "kv_cache" in tags:
             self._release_kv_cache()
+
+        if "weights" in tags:
+            self._release_weights()
 
         # Synchronize again and empty CUDA cache to return freed blocks
         torch.cuda.synchronize()
@@ -233,13 +280,48 @@ class MemoryManagerMixin:
         if tags is None:
             tags = ["weights", "kv_cache"]
 
-        if "weights" in tags:
-            self._resume_weights()
+        saved_blocks = self._kv_cache_num_blocks if "kv_cache" in tags else None
+        graphs_released = getattr(self, "_graphs_released_for_sleep", False)
+        resumed = False
+        try:
+            if "weights" in tags:
+                self._resume_weights()
+            if saved_blocks is not None:
+                self._resume_kv_cache(saved_blocks)
+            resumed = True
+        finally:
+            # One vote, including ranks that failed to restore weights or
+            # never released KV. Capture runs collective warmup forwards, so
+            # it must wait for every rank even when wake is split by tag.
+            pending = self._weights_discarded or (
+                "kv_cache" not in tags and self._kv_cache_num_blocks is not None
+            )
+            group = _world_cpu_group()
+            try:
+                failed, pending, recapture = group_max_each(
+                    (not resumed, pending, graphs_released), group
+                )
+            except BaseException:
+                if group is not None:
+                    # Peers may still be voting or already entering capture.
+                    logger.exception(
+                        f"{self.label}: wake vote failed. Restart the engine."
+                    )
+                    os._exit(1)
+                raise
+            if failed and saved_blocks is not None:
+                # Roll back even a partially published pool. A pool that
+                # never slept can still have live connector registrations.
+                self._drop_kv_cache()
+        if failed:
+            raise RuntimeError(f"{self.label}: wake failed on another rank")
+        if saved_blocks is not None:
+            self._kv_cache_num_blocks = None
 
-        if "kv_cache" in tags:
-            self._resume_kv_cache()
-
-        self._recapture_cudagraphs_if_needed()
+        if recapture and not pending:
+            self._recapture_cudagraphs_if_needed(
+                replace_live_graphs=not graphs_released
+            )
 
         logger.info(f"{self.label}: GPU memory resumed, tags={tags}")
         return True
@@ -256,17 +338,20 @@ class MemoryManagerMixin:
         # Release CUDA graphs first — they hold references to weight memory
         # and prevent freeing GPU memory.
         release_cudagraphs(self)
-        # Discard GPU weight data but keep shape/dtype metadata so that
-        # weight sync (SHM or IPC) can do param.data.copy_() later.
-        # The weights are always overwritten after resume, so offloading
-        # to CPU wastes RAM.
-        self._released_weight_meta = {}
-        for name, param in self.model.named_parameters():
-            self._released_weight_meta[name] = (param.shape, param.dtype)
+        # Keep what a full sync may leave unwritten, including calibrated
+        # scales. Graph warmup also needs integer indices before the sync.
+        params = self._params_a_full_sync_rewrites()
+        if self._released_weight_meta is None:
+            self._released_weight_meta = {}
+        for name, param in params.items():
+            if is_calibrated(name) or param.dtype == torch.int64:
+                continue
+            if param in self._released_weight_meta:
+                continue
+            self._released_weight_meta[param] = param.shape
             param.data = torch.empty(0, dtype=param.dtype, device="cpu")
         for module in self._weight_memory_modules():
             module.release_weight_memory()
-        self._weights_discarded = True
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
         logger.info(f"{self.label}: Weights discarded")
@@ -278,16 +363,13 @@ class MemoryManagerMixin:
             # Nothing was released, so there is nothing to restore -- and the
             # point of the option is that no parameter moves.
             return
-        if self._weights_discarded:
+        if self._released_weight_meta is not None:
             # Weights were discarded — allocate empty GPU tensors with the
             # correct shape so that weight sync (SHM or IPC) can copy_ into
             # them.  This avoids the CPU→GPU round-trip entirely.
-            for name, param in self.model.named_parameters():
-                if name in self._released_weight_meta:
-                    shape, dtype = self._released_weight_meta[name]
-                    param.data = torch.empty(shape, dtype=dtype, device=self.device)
-            self._weights_discarded = False
-            self._released_weight_meta = {}
+            for param, shape in list(self._released_weight_meta.items()):
+                param.data = torch.empty(shape, dtype=param.dtype, device=self.device)
+                del self._released_weight_meta[param]
             torch.cuda.synchronize()
             logger.info(f"{self.label}: Weight placeholders allocated on {self.device}")
         else:
@@ -297,21 +379,28 @@ class MemoryManagerMixin:
             logger.info(f"{self.label}: Weights restored to {self.device}")
         for module in self._weight_memory_modules():
             module.resume_weight_memory()
+        self._released_weight_meta = None
 
     def _release_kv_cache(self) -> None:
-        if not hasattr(self, "kv_cache") or self.kv_cache is None:
+        if (
+            self.kv_cache is None
+            and not self.attn_metadata_builder.has_private_kv_pools
+        ):
             return
         if sleep_keeps_memory_resident(self):
+            self.clear_kv_cache()
             logger.info(
                 f"{self.label}: sleep keeps the KV pool resident "
-                f"(Config.sleep_keeps_memory_resident); clear_kv_cache() still "
-                f"zeroes it"
+                f"(Config.sleep_keeps_memory_resident); contents cleared"
             )
             return
         # The graphs captured the base of the pool this is about to free.
         release_cudagraphs(self)
         self._kv_cache_num_blocks = self.config.num_kvcache_blocks
+        self._drop_kv_cache()
 
+    def _drop_kv_cache(self) -> None:
+        """Detach a sleeping pool or whatever a failed wake has published."""
         # Clear per-module KV cache views that share the underlying storage.
         # Without this, del self.kv_cache alone cannot free GPU memory.
         #
@@ -323,6 +412,10 @@ class MemoryManagerMixin:
         for model_obj in self._get_models_with_kv():
             for module in model_obj.modules():
                 for attr in _POOL_VIEW_ATTRS:
+                    # Derived properties (V4 Indexer.index_cache) read the
+                    # views we are detaching, and have no storage of their own.
+                    if isinstance(getattr(type(module), attr, None), property):
+                        continue
                     if isinstance(getattr(module, attr, None), torch.Tensor):
                         setattr(module, attr, None)
                 # `DeepseekV32IndexerCache` holds its slice in a one-element
@@ -341,23 +434,15 @@ class MemoryManagerMixin:
 
         # A builder's pools hold views of the same buffer, so dropping only the
         # runner's reference frees nothing.
-        for owner in (
-            getattr(self, "attn_metadata_builder", None),
-            getattr(self, "draft_kv_builder", None),
-        ):
-            if owner is not None:
-                owner.release_kv_pools()
+        self.attn_metadata_builder.release_kv_pools()
+        if hasattr(self, "draft_kv_builder"):
+            self.draft_kv_builder.release_kv_pools()
 
-        del self.kv_cache
         self.kv_cache = None
-        for attr in (
-            "mamba_k_cache",
-            "mamba_v_cache",
-            "kpool_tail_cache",
-            "_kv_cache_backup",
-        ):
-            if hasattr(self, attr) and getattr(self, attr) is not None:
-                delattr(self, attr)
+        # A builder may already have removed its own views (DeepSeek-V4).
+        for name in vars(self).pop("_per_req_state_names", ()):
+            vars(self).pop(name, None)
+        vars(self).pop("_kv_cache_backup", None)
         torch.cuda.empty_cache()
         logger.info(f"{self.label}: KV cache released (GPU memory freed)")
 
@@ -367,22 +452,7 @@ class MemoryManagerMixin:
             models.append(self.drafter.model)
         return models
 
-    def _resume_kv_cache(self) -> None:
-        # The matching half of the release guard: the pool was never freed, so
-        # there is nothing to re-allocate and rebind.
-        if (
-            sleep_keeps_memory_resident(self)
-            and getattr(self, "kv_cache", None) is not None
-        ):
-            return
-
-        if (
-            not hasattr(self, "_kv_cache_num_blocks")
-            or self._kv_cache_num_blocks is None
-        ):
-            logger.warning(f"{self.label}: No KV cache num_blocks to resume from")
-            return
-        saved_blocks = self._kv_cache_num_blocks
+    def _resume_kv_cache(self, saved_blocks: int) -> None:
         torch.cuda.empty_cache()
         # The size the pool slept at, not a fresh reading: `BlockManager`'s
         # `BlockPool` is sized in the engine process from the startup count and
@@ -393,16 +463,13 @@ class MemoryManagerMixin:
             f"{self.label}: re-allocating {saved_blocks} KV blocks "
             f"({free / (1 << 30):.2f}GB free of {total / (1 << 30):.2f}GB)"
         )
-        # After the allocation, which can now OOM: clearing it first would lose
-        # the only record of the size, and the next wake would then take the
-        # guard above and report success with no pool.
-        self.allocate_kv_cache(saved_blocks)
-        self._kv_cache_num_blocks = None
+        # resume_memory's vote replaces the barrier a failed rank would miss.
+        self.allocate_kv_cache(saved_blocks, barrier=False)
         logger.info(
             f"{self.label}: KV cache re-allocated and bound ({saved_blocks} blocks)"
         )
 
-    def _recapture_cudagraphs_if_needed(self) -> None:
+    def _recapture_cudagraphs_if_needed(self, *, replace_live_graphs=False) -> None:
         """Recapture CUDA graphs if they were released during sleep.
 
         CUDA graphs capture GPU memory addresses at capture time.  After
@@ -421,22 +488,50 @@ class MemoryManagerMixin:
         """
         if getattr(self, "enforce_eager", True):
             return
-        if not getattr(self, "_graphs_released_for_sleep", False):
-            return
-        # Only recapture if both weights and KV cache are on GPU
-        has_weights_on_gpu = any(p.is_cuda for p in self.model.parameters())
-        has_kv_cache = self.kv_cache is not None
-        if not has_weights_on_gpu or not has_kv_cache:
-            return
-        logger.info(f"{self.label}: Recapturing CUDA graphs after sleep/wake cycle")
         try:
+            if replace_live_graphs:
+                # A peer dropped its graphs before this rank failed to sleep.
+                release_cudagraphs(self)
+            elif not getattr(self, "_graphs_released_for_sleep", False):
+                return
+            # Only a successful wake clears the saved size, including for
+            # builder-owned pools with no shared paged buffer.
+            if self._kv_cache_num_blocks is not None or not any(
+                p.is_cuda for p in self.model.parameters()
+            ):
+                return
+            logger.info(f"{self.label}: Recapturing CUDA graphs after sleep/wake cycle")
             self.capture_cudagraph()
             self._graphs_released_for_sleep = False
             # Absent when only the token-graph store had anything in it.
             if hasattr(self, "_graphs_backup_keys"):
                 del self._graphs_backup_keys
             logger.info(f"{self.label}: CUDA graph recapture completed")
-        except Exception:
+        except BaseException as exc:
+            if _world_cpu_group() is not None:
+                # Peers can already be blocked in a capture collective. GPU
+                # cleanup can wait on that group too. Exit so the worker
+                # monitor marks the engine unhealthy and stops its workers.
+                logger.exception(
+                    f"{self.label}: distributed CUDA graph recapture failed. "
+                    "Restart the engine."
+                )
+                os._exit(1)
+            # A failed warmup can leave the active context holding KV views
+            # past the next sleep, even after the registry is cleared.
+            reset_forward_context()
+            if not isinstance(exc, Exception):
+                raise
+            if not self.h2d_owner.can_begin:
+                # An open or failed publication also blocks eager forwards.
+                raise RuntimeError(
+                    f"{self.label}: H2D publication incomplete after graph recapture. "
+                    "Restart the engine."
+                ) from exc
+            # A later warmup may fail after recording a draft or token bucket.
+            # Eager sleep would skip graph cleanup and free its captured pool.
+            release_cudagraphs(self)
+            self.attn_metadata_builder.reset_cache_after_capture()
             logger.exception(f"{self.label}: CUDA graph recapture failed")
             # The capture lifted the torch cap (ATOM_TORCH_CAP_HEADROOM_GIB);
             # eager serving must not run without it. Its primed cache, if any,
@@ -445,6 +540,16 @@ class MemoryManagerMixin:
             # Fall back to eager mode rather than crashing
             self.enforce_eager = True
             self.req_graph = None
+            # Drop any of the extra graph stores a partial capture published;
+            # `FixedGraph` is also a registered holder, cleared as a backstop.
+            lm_graphs = getattr(self, "_lm_head_graphs", None)
+            if lm_graphs is not None:
+                lm_graphs.release_graphs()
+            self._lm_head_graphs = None
+            drafter = getattr(self, "drafter", None)
+            release_context_kv = getattr(drafter, "release_context_kv_graphs", None)
+            if release_context_kv is not None:
+                release_context_kv()
             self._graphs_released_for_sleep = False
             if hasattr(self, "_graphs_backup_keys"):
                 del self._graphs_backup_keys

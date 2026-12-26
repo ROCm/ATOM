@@ -16,10 +16,8 @@ def test_glm52_pool_lookup_falls_back_to_sglang_attention_backend():
     aiter_mod.get_mla_metadata_info_v1 = lambda *args, **kwargs: None
     aiter_mod.get_mla_metadata_v1 = lambda *args, **kwargs: None
 
-    attention_utils_mod = ModuleType("sglang.srt.layers.attention.utils")
-    attention_utils_mod.create_flashinfer_kv_indices_triton = (
-        lambda *args, **kwargs: None
-    )
+    kv_indices_mod = ModuleType("sglang.kernels.ops.attention.kv_indices")
+    kv_indices_mod.create_flashinfer_kv_indices_triton = lambda *args, **kwargs: None
 
     token_pool = object()
     req_pool = object()
@@ -48,7 +46,10 @@ def test_glm52_pool_lookup_falls_back_to_sglang_attention_backend():
         "sglang.srt": _package("sglang.srt"),
         "sglang.srt.layers": _package("sglang.srt.layers"),
         "sglang.srt.layers.attention": _package("sglang.srt.layers.attention"),
-        "sglang.srt.layers.attention.utils": attention_utils_mod,
+        "sglang.kernels": _package("sglang.kernels"),
+        "sglang.kernels.ops": _package("sglang.kernels.ops"),
+        "sglang.kernels.ops.attention": _package("sglang.kernels.ops.attention"),
+        "sglang.kernels.ops.attention.kv_indices": kv_indices_mod,
         "sglang.srt.model_executor": _package("sglang.srt.model_executor"),
         "sglang.srt.model_executor.forward_context": forward_context_mod,
     }

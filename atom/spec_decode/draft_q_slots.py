@@ -94,6 +94,17 @@ class DraftQSlots:
             for i, slot in zip(keep, claimed):
                 out[i] = slot * q_rows
 
+    def expire(self, slots) -> None:
+        """Expire ``slots`` now, as `_claim` expires the stalest entry: each
+        slot's owner drops out of the map (its next verify gets the -1
+        sentinel) and the slot goes back on the free list. A slot no request
+        owns is left as it is."""
+        slots = set(slots)
+        if not slots:
+            return
+        owners = [req_id for req_id, slot in self._slot_of.items() if slot in slots]
+        self._free.extend(self._slot_of.pop(req_id) for req_id in owners)
+
     def _claim(self) -> int:
         if self._free:
             return self._free.pop()

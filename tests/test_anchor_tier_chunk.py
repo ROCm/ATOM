@@ -44,6 +44,23 @@ class TestAnchorOnTierChunk:
         third = sseq(PROMPT)
         assert aligned.can_allocate(third) == 8
 
+    def test_an_anchor_under_one_chunk_stays_on_its_hash_block(self):
+        """The tier has no whole chunk to restore it from, so flooring it to 0
+        would only take away its HBM reuse."""
+        from test_state_checkpoint import (
+            PROMPT,
+            demand_config,
+            make_block_manager,
+            run_prompt_on_the_ladder,
+        )
+        from test_state_checkpoint import stateful_seq as sseq
+
+        bm = make_block_manager(demand_config())
+        assert bm.align_anchor_to_tier_chunk(40)
+        seq = sseq(PROMPT)
+        run_prompt_on_the_ladder(bm, seq)
+        assert seq.checkpoint_end_pos == 36
+
     def test_only_a_coarser_multiple_of_the_hash_block_counts(self):
         from test_state_checkpoint import demand_config, make_block_manager
 

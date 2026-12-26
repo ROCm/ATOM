@@ -70,7 +70,7 @@ skipped after a failed prefill adds none.
 | `mesh_session_affinity_evicted_total` | Counter, bindings | `scope` | A sweep finds its table over `--session-affinity-max-entries`. |
 | `mesh_worker_decode_kv_tokens` | Gauge, tokens | `worker` (`url@rank`) | PD routers, whatever the decode policy: a decode worker's charge rises by the prompt tokens when the request is placed and falls when its decode response ends. Only requests the router tokenized add to it. gRPC PD tokenizes every request; HTTP PD tokenizes only when the prefill or the decode policy uses tokens (`least_load` does), so on HTTP with `round_robin` on both pools it stays 0. `least_load` ranks decode workers by it, first under `--least-load-order tokens` and among equal in-flight counts under `requests`, unless a request without a token count is in play (see [Branches](#branches)). |
 | `mesh_session_worker_change_total` | Counter, requests | `pool`, `reason`: `rebind`, `expired`, `rebalance`, `rank_mapping` | A `dp_sticky` session request is sent to a different worker (URL and DP rank) than the session's previous request (see [below](#worker-changes)). |
-| `mesh_session_rebalance_prompt_tokens_total` | Counter, tokens | `pool` | HTTP routers (like `mesh_session_worker_change_total`, it is counted at the policy's dispatch hook). Prompt tokens of `dp_sticky` session requests a load rebalance moved to another worker (`--dp-sticky-migrate-gap` in a decode or regular pool): the prefix the old worker's cache held, sent or recomputed again. Counted when the session's first request on its new worker is sent: a move whose request is never sent counts nothing only when the session is placed again first (a failure reported on its new worker, or under idx2idx a failed prefill); otherwise it counts, with that request's prompt tokens, when the session's next request is sent to its new worker. Only when the request carries tokens or routing text. |
+| `mesh_session_rebalance_prompt_tokens_total` | Counter, tokens | `pool` | HTTP routers (like `mesh_session_worker_change_total`, it is counted at the policy's dispatch hook). Prompt tokens of `dp_sticky` session requests a load rebalance moved to another worker (`--dp-sticky-migrate-gap` in a decode or regular pool): the moved request's prompt tokens, which can be fewer than the prefix left behind. Counted when the session's first request on its new worker is sent: a move whose request is never sent counts nothing only when the session is placed again first (a failure reported on its new worker, or under idx2idx a failed prefill); otherwise it counts, with that request's prompt tokens, when the session's next request is sent to its new worker. Only when the request carries tokens or routing text. |
 | `mesh_selected_dp_rank_total` | Counter, dispatches | `pool`, `worker` (base URL), `dp_rank` (rank or `none`) | The HTTP and gRPC routers send a request to a worker, after DP rank mapping (see [below](#dp-ranks)). |
 | `mesh_route_cache_tokens_total` | Counter, tokens | `pool` (`regular` or `prefill`), `kind`: `prompt`, `cached` | HTTP routers: the response reported cached tokens. gRPC routers: an ATOM worker's answer, which always reports them. Any policy (see [below](#router-estimate-and-engine-reported-cached-tokens)). |
 | `mesh_route_cache_estimate_tokens_total` | Counter, tokens | `pool`, `kind`: `prompt`, `estimated`, `actual` | The same, when the policy also estimated a hit on the worker the prompt ran on: `cache_aware` and `agentic`. |
@@ -111,6 +111,8 @@ Defaults are the CLI defaults.
 | | `relocate` | That ratio is at or below the threshold: the least-loaded worker, ties broken at random. Workers outside the candidates keep their matches in the tree. | ratio |
 | | `imbalanced` | The max minus min load exceeds `--balance-abs-threshold` (64) and the max exceeds `--balance-rel-threshold` (1.5) times the min: the least-loaded worker, without a tree lookup. | |
 | | `no_tree` | No tree for the model and pool: a random healthy worker. | |
+| | `kv_affinity` | With `--kv-events`: the worker with the largest match rate over the KV tiers (its device cache, and its store at `--kv-storage-weight` per token), above the threshold, then the least loaded, at equal load one at random. | ratio |
+| | `kv_shared` | The same, where that worker's match rate counts what its engine will copy in from the device pools of its share group, at `--kv-share-weight` per token (0 by default, so the branch appears only once the flag is set). | ratio |
 | `prefix_hash` | `ring_hit` | The hash ring owner of the first `--prefix-token-count` (256) tokens, when its load is at most `--prefix-hash-load-factor` (1.25) times the average load including this request. | |
 | | `load_balance_walk` | The owner is over that bound: the least-loaded worker within it, or the owner if none is. | |
 | | `fallback_least_load` | No ring, or the owner is not healthy: the least-loaded worker. | |
@@ -199,10 +201,24 @@ the least-loaded worker (`no_session`). Its branches:
   not count; one from an older placement on the worker the session is pinned to
   again does, and places it once more. Under `--atom-pd-rank-mapping-policy
   idx2idx`, a failed prefill also releases the decode pin, although the decode
-  was never sent. HTTP, PD and ext_proc routing report failures; gRPC does not.
-  For HTTP and PD routing a body that breaks after a successful status is not a
-  failure; ext_proc also reports an upstream reset or timeout after the response
-  started;
+  was never sent. HTTP, PD and ext_proc routing report failures. gRPC routing
+  reports a worker no connection can be made to and a worker's failure up to
+  its first answer; an ATOM prefill that answered its handoff early and then
+  fails is reported until its decode's first answer, after which its failure
+  ends the stream. With `--atom-grpc-session` an instance's Session that
+  ends fails every request open on it, and each it had not answered yet
+  releases its session's pin: an engine that dies shows that way. A vLLM or
+  SGLang worker fails a call by its gRPC status, SGLang also by an error
+  message. A status that stands for a server error (`UNKNOWN`,
+  `DEADLINE_EXCEEDED`, `UNIMPLEMENTED`, `INTERNAL`, `UNAVAILABLE`, `DATA_LOSS`)
+  and an error message that names no client error are failures; any other is
+  the request's own, answered 400 or with the status the message names: the
+  session stays, and of these answers only a 408 or 429 is retried, as over
+  HTTP. Of a vLLM or SGLang P/D pair, a leg whose call does not open is
+  reported, and what fails after it opened arrives in the stream. For HTTP and
+  PD routing a body that breaks after a successful status is not a failure, nor
+  for gRPC a stream that breaks after its first answer; ext_proc also reports
+  an upstream reset or timeout after the response started;
 - `expired`: the session was idle for more than `--session-affinity-ttl-secs`
   (120 minutes) and is placed again, still away from the workers it failed on
   since its last hit;
@@ -214,9 +230,22 @@ the least-loaded worker (`no_session`). Its branches:
   In a decode or regular pool, only with `--dp-sticky-migrate-gap` N (unset:
   off): the pinned worker carries at least N in-flight requests more than the
   least-loaded usable worker, so the session (`inherit` ones too) moves there.
-  `mesh_session_rebalance_prompt_tokens_total` counts the prompt tokens of the
-  moved requests, the prefix their old worker's cache held, when the moved
-  request is sent. A move whose request is never sent counts nothing only when
+  With `--dp-sticky-migrate-prefix-tokens` T, a session's N grows by one for
+  every T tokens of the prefix its worker caches, taken to be the longest
+  prompt the session has sent to that worker since it was placed there (a
+  shorter request does not lower it; a session placed again starts from the
+  request that is placed; a prompt that comes without tokens is sized from the
+  routing text at 4 bytes a token): the longer the prefix a move leaves
+  behind, the larger the difference the session stays through. The routing
+  text of `/v1/messages` and `/v1/responses` is the request's JSON with inline
+  media as it was sent, so base64 media is sized at 4 bytes a token too: an
+  inline image of 3 MB of base64 counts as about 750,000 tokens and adds 45 to
+  the gap at T = 16384 until the session is placed again. A chat completion
+  carries a short digest in place of each image or video.
+  `mesh_session_rebalance_prompt_tokens_total` counts the moved request's
+  prompt tokens when it is sent, which can be fewer than the prefix left
+  behind: a session that sent 8,000 tokens and moves on a 2,000-token request
+  adds 2,000. A move whose request is never sent counts nothing only when
   the session is placed again first: a failure reported on its new worker
   releases the binding as any failure does (and the session can go back to its
   old worker), as does a failed prefill under idx2idx. Otherwise (a failed
@@ -264,10 +293,10 @@ the decode's rank is unavailable; a remap therefore takes a health or
 membership change between planning and reservation. Two in-flight requests of
 one session also record `rank_mapping` without a remap when either of them
 rebinds the pin: the one dispatched second finds the reassignment taken. A
-session that moves leaves its KV cache on the old worker. The HTTP routers and the
-external-processing PD executor record it when they send the request, and
-external-processing single-worker routes when they hand the route to Envoy;
-gRPC routers do not.
+session that moves leaves its KV cache on the old worker. The HTTP and gRPC
+routers and the external-processing PD executor record it when they send the
+request, and external-processing single-worker routes when they hand the route
+to Envoy.
 
 ### DP ranks
 
@@ -307,10 +336,11 @@ match ratio only when it picked the worker holding the best match, which covers
 every `affinity` decision and any `relocate` that happened to pick it. With
 `--kv-events`, its `kv_affinity` decisions estimate the selection from the KV
 event index, short of the block of the prompt's last token, which the engine
-always computes. With `--kv-storage-weight`, they add what the engine will load
-from the Mooncake Store the worker reads, by ATOM's load rule. When that store
-does not answer, the match rate counts the device cache alone and the decision
-has no estimate. The
+always computes. `kv_shared` decisions add what the engine will copy in from
+the device pools of its share group, which it reports cached as well. With
+`--kv-storage-weight`, they add what the engine will load from the Mooncake
+Store the worker reads, by ATOM's load rule. When that store does not answer,
+the match rate leaves the store out and the decision has no estimate. The
 router drops the estimate when it sends the prompt to a different worker than
 the policy chose, because DP ranks keep separate KV caches; under
 `--atom-pd-rank-mapping-policy idx2idx` that takes a health or membership change
@@ -323,7 +353,8 @@ while the engine counts tokens in blocks, and the tree does not see engine
 eviction, chat templates or KV offload. `kv_affinity` counts tokens: the
 blocks the index matches, short of the last token's block, and with
 `--kv-storage-weight` what the engine will load from the store, over the
-prompt's tokens. It differs where the index is not the engine's cache at that
+prompt's tokens; `kv_shared` also counts what the engine will copy in from its
+share group. It differs where the index is not the engine's cache at that
 moment: batches not applied yet, blocks evicted since, and predictions for a
 worker without exact events. A positive error means the router overestimated; a
 negative one means the engine reused more than predicted.

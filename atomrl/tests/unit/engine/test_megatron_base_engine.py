@@ -1103,7 +1103,8 @@ def test_rdma_weight_sync_releases_cuda_cache_before_gather(monkeypatch) -> None
 
     class FakeEngine:
         @staticmethod
-        def get_per_tensor_param():
+        def get_per_tensor_param(*, sink_rank):
+            assert sink_rank == 0
             assert events == ["synchronize", "empty_cache"]
             return iter(()), None
 

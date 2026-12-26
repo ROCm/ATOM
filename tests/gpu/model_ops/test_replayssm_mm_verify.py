@@ -4,8 +4,8 @@
 """The gfx950 matrix-product ReplaySSM verify (route "mm", `_replayssm_mm3_fwd_kernel`)
 against the serial kernel it replaces.
 
-On the same step the checkpoint (flushing slots included) and the g records match the
-serial kernel bit for bit, the k records to one BF16 ulp, and outputs and u records
+On the same step the checkpoint (fp32 or BF16, flushing slots included) and the g
+records match the serial kernel bit for bit, the k records to one BF16 ulp, and outputs and u records
 agree at BF16 rounding. Every arm spies both kernels' launches, so each asserts which
 kernel ran. The route choice itself (`resolve_replayssm_route`) is pinned clause by
 clause on CPU in tests/model_ops/test_replayssm_launch_config.py."""
@@ -94,7 +94,8 @@ def _ran(launches, kernel):
     launches["serial"].clear()
 
 
-def test_auto_resolves_to_mm_on_the_measured_shape():
+@pytest.mark.parametrize("ckpt_dtype", [torch.float32, torch.bfloat16])
+def test_auto_resolves_to_mm_on_the_measured_shape(ckpt_dtype):
     state, _ = _step(2, [0, 5])
     route = replay.resolve_replayssm_route(
         "auto",
@@ -102,7 +103,7 @@ def test_auto_resolves_to_mm_on_the_measured_shape():
         num_v_heads=HV,
         head_k_dim=D,
         head_v_dim=D,
-        ckpt_dtype=state["ckpt"].dtype,
+        ckpt_dtype=ckpt_dtype,
         record_dtype=state["buf_k"].dtype,
         cache_len=CAP,
     )
@@ -118,8 +119,11 @@ def test_auto_resolves_to_mm_on_the_measured_shape():
         (34, [(3 * i) % 12 for i in range(34)]),
     ],
 )
-def test_mm_verify_matches_serial(n, cursors, launches):
+@pytest.mark.parametrize("ckpt_dtype", [torch.float32, torch.bfloat16])
+def test_mm_verify_matches_serial(n, cursors, ckpt_dtype, launches):
     state, inputs = _step(n, cursors)
+    # BF16: the state pool under mamba_ssm_dtype=bfloat16
+    state["ckpt"] = state["ckpt"].to(ckpt_dtype)
     o_ref, ref = _run(state, inputs, "serial")
     _ran(launches, "serial")
     o_mm, mm = _run(state, inputs, "mm")
@@ -150,13 +154,13 @@ def test_mm_route_runs_one_or_two_sequences_on_the_serial_kernel(n, cursors, lau
 
 @pytest.mark.parametrize(
     "change",
-    ["window5", "bf16_ckpt", "fp16_records", "fp32_records"],
+    ["window5", "fp16_ckpt", "fp16_records", "fp32_records"],
 )
 def test_unmeasured_shapes_resolve_off_mm_and_run_serial(change, launches):
     # the shapes valar-cop asked about, through the resolver into the real entry
     state, inputs = _step(4, [0, 1, 2, 3], window=5 if change == "window5" else 4)
-    if change == "bf16_ckpt":
-        state["ckpt"] = state["ckpt"].to(torch.bfloat16)
+    if change == "fp16_ckpt":
+        state["ckpt"] = state["ckpt"].to(torch.float16)
     if change.endswith("_records"):
         dtype = torch.float16 if change == "fp16_records" else torch.float32
         state["buf_k"], state["buf_u"] = (

@@ -19,15 +19,40 @@ import torch
 pytest.importorskip("lmcache", reason="real LMCache is required for lifecycle tests")
 
 from lmcache.v1 import memory_management
-from lmcache.v1.cache_engine import LMCacheEngineBuilder
-from lmcache.v1.config import LMCacheEngineConfig
 from lmcache.v1.memory_management import MemoryFormat, TensorMemoryObj
-from lmcache.v1.metadata import LMCacheMetadata
-from lmcache.v1.pin_monitor import PinMonitor
-from lmcache.v1.storage_backend.local_cpu_backend import LocalCPUBackend
 
 from atom.kv_transfer.offload import config as offcfg
+from atom.kv_transfer.offload._lmcache_compat import import_inprocess
 from atom.kv_transfer.offload._offload_common import build_offload_engine
+
+LMCacheEngineBuilder = import_inprocess(
+    "lmcache.v1.cache_engine",
+    "lmcache.inprocess.v1.cache_engine",
+    "LMCacheEngineBuilder",
+)
+LMCacheEngineConfig = import_inprocess(
+    "lmcache.v1.config",
+    "lmcache.inprocess.v1.config",
+    "LMCacheEngineConfig",
+)
+LMCacheMetadata = import_inprocess(
+    "lmcache.v1.metadata",
+    "lmcache.inprocess.v1.metadata",
+    "LMCacheMetadata",
+)
+LocalCPUBackend = import_inprocess(
+    "lmcache.v1.storage_backend.local_cpu_backend",
+    "lmcache.inprocess.v1.storage_backend.local_cpu_backend",
+    "LocalCPUBackend",
+)
+try:
+    PinMonitor = import_inprocess(
+        "lmcache.v1.pin_monitor",
+        "lmcache.inprocess.v1.pin_monitor",
+        "PinMonitor",
+    )
+except ModuleNotFoundError:
+    PinMonitor = None
 from atom.kv_transfer.offload.hybrid.dsv4.codec import (
     DSV4CheckpointHeader,
     DSV4CheckpointKey,
@@ -51,7 +76,7 @@ def cpu_backend(monkeypatch):
     monitor_config = LMCacheEngineConfig.from_defaults(
         local_cpu=True, cache_policy="LRU"
     )
-    monitor = PinMonitor.GetOrCreate(monitor_config)
+    monitor = PinMonitor.GetOrCreate(monitor_config) if PinMonitor is not None else None
 
     def allocate_arena(size, *args, **kwargs):
         arena = torch.empty(size, dtype=torch.uint8, device="cpu")
@@ -78,8 +103,9 @@ def cpu_backend(monkeypatch):
         assert backend.memory_allocator.pin_allocator.num_active_allocations == 0
         assert backend.memory_allocator.pin_allocator.total_allocated_size == 0
     assert sorted(freed) == sorted(arena.data_ptr() for arena in arenas)
-    assert monitor.get_monitored_count() == 0
-    PinMonitor.DestroyInstance()
+    if monitor is not None:
+        assert monitor.get_monitored_count() == 0
+        PinMonitor.DestroyInstance()
 
 
 def _allocate_state(backend, nbytes=1272):

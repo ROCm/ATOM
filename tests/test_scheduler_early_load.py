@@ -695,7 +695,7 @@ def test_early_loads_in_flight_do_not_use_up_the_probe_budget(monkeypatch, seq_f
         sched._early_load.entries[seq.id] = (seq, 0.0)
         sched.waiting.append(seq)
     sched.waiting.append(seq_factory(list(range(16))))  # a fifth, ready to admit
-    assert sched._can_admit_head_prefill()
+    assert sched._can_admit_head_prefill(sched._prefill_limits())
 
 
 # -- slots, age and failed loads -------------------------------------
@@ -971,6 +971,6 @@ def test_early_loads_in_flight_do_not_spend_the_lookup_bypass_budget(
     early = _parked(sched, seq_factory, sched._prefix_bypass_limit())
     ready = seq_factory(list(range(16)))
     sched.waiting.extend([waiter, *early, ready])
-    assert sched._can_admit_head_prefill()
+    assert sched._can_admit_head_prefill(sched._prefill_limits())
     _, scheduled = sched.schedule()
     assert list(scheduled) == [ready.id]

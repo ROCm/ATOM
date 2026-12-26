@@ -366,7 +366,12 @@ class ToolCallParser(ABC):
 
     @classmethod
     def tool_call_grammar(
-        cls, functions: list[dict], *, required: bool, starts_in_reasoning: bool
+        cls,
+        functions: list[dict],
+        *,
+        required: bool,
+        starts_in_reasoning: bool,
+        answer: str | None = None,
     ) -> str | None:
         """A Lark (llguidance) grammar for the rest of the assistant message
         that holds this format's calls to ``functions``; None leaves the output
@@ -374,10 +379,13 @@ class ToolCallParser(ABC):
 
         ``functions`` are the function objects the request lets the model
         call; ``required`` means it must call one; ``starts_in_reasoning``
-        says whether the prompt opened the reasoning channel. Applied to a chat
-        request that declares tools and no response format when
+        says whether the prompt opened the reasoning channel; ``answer``, if
+        given, is the Lark expression the answer text must match. Applied to a
+        chat request that declares tools and no response format when
         ATOM_TOOL_CALL_GRAMMAR=1 (`structured_output.validation.
-        configure_tool_call_grammar`). None for every format but Kimi-K3.
+        configure_tool_call_grammar`), and with ``answer`` to a response
+        format on a framed reasoning channel (`framed_answer_format`). None
+        for every format but Kimi-K3.
         """
         return None
 

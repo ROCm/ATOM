@@ -35,6 +35,7 @@ class _Parallel:
 
 class _Config:
     tp_world_size = 4
+    kv_transfer_config = None
     pipeline_parallel_size = 3
     prefill_context_parallel_size = 2
     kv_cache_dtype = "fp8"
@@ -74,6 +75,7 @@ class _Runner(CapabilityProviderMixin):
     # Inherited by every RLHFModelRunner, quantised or not.
     _is_fp8_param = staticmethod(WeightUpdaterMixin._is_fp8_param)
     _requantized_on_sync = WeightUpdaterMixin._requantized_on_sync
+    attn_metadata_builder = SimpleNamespace(kv_release_refusal=None)
 
     def __init__(self, rank=0, methods=(), fp8=False, vocab=0):
         self.rank = rank
@@ -88,6 +90,9 @@ class _Runner(CapabilityProviderMixin):
         return None
 
     def _rdma_receive_refusal(self):
+        return None
+
+    def _checkpoint_format_refusal(self):
         return None
 
 
@@ -192,6 +197,62 @@ def test_rdma_is_claimed_where_the_receiver_takes_a_stream():
     assert report["unavailable"]["rdma_weight_receive"] == "pipeline_parallel_size=2"
 
 
+def test_checkpoint_format_sync_is_claimed_where_the_runner_takes_one():
+    """The runner decides, and says why where it does not take one. A weight
+    release still asks for a full-precision reload: a checkpoint-format sync
+    alone does not let a sleep discard weights."""
+    runner = _Runner()
+    runner._reload_refusal = lambda: "unreloadable weights"
+    report = runner.get_worker_capabilities()
+    assert "checkpoint_format_weight_update" in report["features"]
+    assert report["unavailable"]["weight_release"] == "unreloadable weights"
+
+    runner._checkpoint_format_refusal = lambda: "pipeline_parallel_size=2"
+    report = runner.get_worker_capabilities()
+    assert "checkpoint_format_weight_update" not in report["features"]
+    assert (
+        report["unavailable"]["checkpoint_format_weight_update"]
+        == "pipeline_parallel_size=2"
+    )
+
+
+def test_a_worker_advertises_only_the_memory_sleep_can_free():
+    from aiter_stub import atom_without_aiter
+
+    with atom_without_aiter() as import_module:
+        backends = import_module("atom.model_ops.attentions.backends")
+        v41 = import_module("atom.model_ops.attentions.deepseek_v41.backend")
+    runner = _Runner()
+    report = runner.get_worker_capabilities()
+    assert {"kv_release", "weight_release"} <= set(report["features"])
+    runner._reload_refusal = lambda: "unreloadable weights"
+    runner.config.kv_transfer_config = {"kv_connector": "lmcache_mp"}
+    runner.config.sleep_keeps_memory_resident = True
+    runner.enforce_eager = True  # Eager mode overrides the residency option.
+    report = runner.get_worker_capabilities()
+    assert "kv_release" not in report["features"]
+    assert "KV connector" in report["unavailable"]["kv_release"]
+    assert "weight_release" not in report["features"]
+    assert report["unavailable"]["weight_release"] == "unreloadable weights"
+    runner.enforce_eager = False
+    report = runner.get_worker_capabilities()
+    assert report["unavailable"] == {"weight_reload": "unreloadable weights"}
+    assert not {"kv_release", "weight_release"}.intersection(report["features"])
+    runner.config.kv_transfer_config = None
+    runner.config.sleep_keeps_memory_resident = False
+
+    for builder, refused in (
+        (backends.CommonAttentionBuilder, False),
+        (v41.DeepseekV41MetadataBuilder, True),
+    ):
+        # Read off the class: constructing a builder needs a model runner.
+        refusal = builder.kv_release_refusal.fget(None)
+        runner.attn_metadata_builder = SimpleNamespace(kv_release_refusal=refusal)
+        report = runner.get_worker_capabilities()
+        assert ("kv_release" in report["unavailable"]) is refused
+        assert ("kv_release" in report["features"]) is not refused
+
+
 def test_the_report_is_plain_data():
     """It crosses the worker boundary, so it must not require both sides to
     share a class definition."""
@@ -202,24 +263,17 @@ def test_the_report_is_plain_data():
     assert pickle.loads(pickle.dumps(report)) == report
 
 
-def test_the_provider_is_mixed_into_the_rlhf_runner():
-    """Otherwise get_capabilities() reaches a runner that cannot answer."""
-    import ast
-    import pathlib
+def test_the_rollout_runner_requires_capability_discovery():
+    from aiter_stub import atom_without_aiter
+    from conftest import atom_config_double
 
-    src = (
-        pathlib.Path(__file__).resolve().parent.parent
-        / "atom"
-        / "rollout"
-        / "model_runner_ext.py"
-    ).read_text()
-    cls = next(
-        n
-        for n in ast.parse(src).body
-        if isinstance(n, ast.ClassDef) and n.name == "RLHFModelRunner"
-    )
-    bases = {b.id for b in cls.bases if isinstance(b, ast.Name)}
-    assert "CapabilityProviderMixin" in bases, f"bases are {bases}"
+    with atom_without_aiter() as load:
+        runner = load("atom.rollout").RLHFModelRunner
+        assert issubclass(
+            runner, load("atom.rollout.capabilities").CapabilityProviderMixin
+        )
+        with pytest.raises(ValueError, match="weight_sync_runner"):
+            runner(0, atom_config_double(weight_sync_runner=False))
 
 
 # ── parsing a report ───────────────────────────────────────────────────────

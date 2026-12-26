@@ -177,3 +177,70 @@ def test_late_draft_uploads_are_staged_by_prepare_model():
     assert not _attribute_calls(propose, "anchors_to_gpu")
     assert not _attribute_calls(propose, "copy_to_gpu")
     assert not _attribute_calls(compute_draft_kv, "anchors_to_gpu")
+
+
+def _model_call_lines(method: ast.FunctionDef, owner: str, attribute: str):
+    """Line numbers of ``self.<owner>.<attribute>(...)`` calls."""
+    return [
+        call.lineno
+        for call in _attribute_calls(method, attribute)
+        if ast.unparse(call.func) == f"self.{owner}.{attribute}"
+    ]
+
+
+def test_the_model_startup_hook_runs_after_capture_with_the_first_decode_batch():
+    """A step override prepares its launches once, after the captures and the cache
+    reset, from the first decode capture's metadata and its token count."""
+    method = _method("capture_cudagraph")
+    (startup,) = _attribute_calls(method, "startup")  # the one call, on the model below
+    assert ast.unparse(startup.func) == "self.model.startup"
+    assert [ast.unparse(arg) for arg in startup.args] == [
+        "input_ids[:startup_tokens]",
+        "startup_md",
+    ]
+    (reset,) = _model_call_lines(
+        method, "attn_metadata_builder", "reset_cache_after_capture"
+    )
+    assert reset < startup.lineno
+    # what it allocates is not counted as the graphs' memory
+    (measured,) = (
+        node
+        for node in ast.walk(method)
+        if isinstance(node, ast.Assign)
+        and ast.unparse(node.targets[0]) == "_alloc_bytes"
+    )
+    assert measured.lineno < startup.lineno
+    # guarded by an override being set and a decode batch having been captured
+    guard = next(
+        node
+        for node in ast.walk(method)
+        if isinstance(node, ast.If)
+        and any(child is startup for child in ast.walk(node))
+        and "_step_override" in ast.unparse(node.test)
+    )
+    assert "startup_batch is not None" in ast.unparse(guard.test)
+    # the batch is remembered from the first capture's build, before any capture runs
+    sources = ast.unparse(method)
+    assert "startup_batch = (attn_metadata, running_tokens)" in sources
+    assert sources.index("startup_batch = None") < sources.index(
+        "startup_batch = (attn_metadata, running_tokens)"
+    )
+
+
+def test_a_served_steps_spec_counts_share_the_status_mirror():
+    """The verdict's spec counts are a slice of the status the step wrote to host
+    memory: the slice attaches the status mirror's first two rows, so its transfer
+    skips the D2H copy."""
+    method = _method("postprocess")
+    (attach,) = (
+        call
+        for call in ast.walk(method)
+        if isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Name)
+        and call.func.id == "attach_host_mirror"
+    )
+    assert [ast.unparse(arg) for arg in attach.args] == [
+        "spec_counts",
+        "mirror[0][:2]",
+        "mirror[1]",
+    ]

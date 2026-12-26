@@ -6,6 +6,8 @@
 # De-inlined from atom-test.yaml / atomesh-accuracy-validation.yaml (identical
 # blocks). Inputs via env: ATOM_PYTHON_TAG (required), GITHUB_TOKEN (required);
 # S3_MAIN_MANIFEST_URL / API_URL / AITER_TEST_WORKFLOW_ID are overridable.
+# AITER_ROCM (e.g. 10.3) picks the manifest's wheel for that ROCm line; unset,
+# it follows the base image's com.amd.rocm.version label (7.x: default wheel).
 # Output: ${AITER_WHEEL_OUTPUT_DIR:-aiter-whl}/amd_aiter*.whl.
 set -euo pipefail
 : "${ATOM_PYTHON_TAG:?ATOM_PYTHON_TAG must be set}"
@@ -17,6 +19,21 @@ AUTH_HEADER="Authorization: token ${GITHUB_TOKEN}"
 AITER_TEST_WORKFLOW_ID="${AITER_TEST_WORKFLOW_ID:-179476100}"
 AITER_WHEEL_DOWNLOAD_MODE="${AITER_WHEEL_DOWNLOAD_MODE:-resolve}"
 AITER_WHEEL_OUTPUT_DIR="${AITER_WHEEL_OUTPUT_DIR:-aiter-whl}"
+AITER_ROCM="${AITER_ROCM:-}"
+BASE_IMAGE="${ATOM_BASE_IMAGE:-${ATOM_BASE_NIGHTLY_IMAGE:-}}"
+if [ "$AITER_WHEEL_DOWNLOAD_MODE" = resolve ] && [ -z "$AITER_ROCM" ] && [ -n "$BASE_IMAGE" ]; then
+  # An unlabeled image predates the label, so it is ROCm 7.
+  if ! base_rocm=$(timeout 120 docker buildx imagetools inspect "$BASE_IMAGE" \
+    --format '{{with .Image.Config.Labels}}{{index . "com.amd.rocm.version"}}{{end}}'); then
+    echo "ERROR: cannot read the ROCm label of ${BASE_IMAGE}; set AITER_ROCM to choose the wheel" >&2
+    exit 1
+  fi
+  echo "Base image ${BASE_IMAGE}: ROCm ${base_rocm:-unlabeled}"
+  case "$base_rocm" in
+    ""|7.*) ;;
+    *) AITER_ROCM=${base_rocm%.*} ;;
+  esac
+fi
 AITER_WHEEL_DOWNLOAD_MAX_ATTEMPTS="${AITER_WHEEL_DOWNLOAD_MAX_ATTEMPTS:-3}"
 AITER_WHEEL_RETRY_DELAY_SECONDS="${AITER_WHEEL_RETRY_DELAY_SECONDS:-30}"
 AITER_WHEEL_CURL_CONNECT_TIMEOUT_SECONDS="${AITER_WHEEL_CURL_CONNECT_TIMEOUT_SECONDS:-30}"
@@ -144,11 +161,13 @@ download_from_s3_manifest() {
   manifest_timestamp=$(jq -r '.timestamp // empty' "$manifest_file")
   manifest_commit=$(jq -r '.commit // empty' "$manifest_file")
 
-  wheel_name=$(jq -r ".wheels.${ATOM_PYTHON_TAG}.wheel_name // empty" "$manifest_file")
-  wheel_url=$(jq -r ".wheels.${ATOM_PYTHON_TAG}.wheel_url // empty" "$manifest_file")
+  local wheels=".wheels"
+  [ -n "$AITER_ROCM" ] && wheels=".rocm[\"${AITER_ROCM}\"]"
+  wheel_name=$(jq -r "${wheels}.${ATOM_PYTHON_TAG}.wheel_name // empty" "$manifest_file")
+  wheel_url=$(jq -r "${wheels}.${ATOM_PYTHON_TAG}.wheel_url // empty" "$manifest_file")
   if [ -n "$wheel_name" ] && [ -n "$wheel_url" ]; then
-    echo "Selected ${ATOM_PYTHON_TAG} wheel from versioned manifest"
-  else
+    echo "Selected ${ATOM_PYTHON_TAG} wheel from ${wheels} in the manifest"
+  elif [ -z "$AITER_ROCM" ]; then
     wheel_name=$(jq -r '.wheel_name // empty' "$manifest_file")
     wheel_url=$(jq -r '.wheel_url // empty' "$manifest_file")
     echo "Versioned manifest not available, using top-level wheel fields"
@@ -164,7 +183,10 @@ download_from_s3_manifest() {
     return 1
   fi
 
-  if find_latest_artifact; then
+  # The GitHub artifacts are ROCm 7.2 builds.
+  if [ -n "$AITER_ROCM" ]; then
+    :
+  elif find_latest_artifact; then
     if [ -n "$ARTIFACT_RUN_SHA" ] && [ "$manifest_commit" != "$ARTIFACT_RUN_SHA" ]; then
       if [ -n "$ARTIFACT_RUN_CREATED_AT" ] && [[ "$manifest_timestamp" < "$ARTIFACT_RUN_CREATED_AT" ]]; then
         echo "Manifest commit $manifest_commit is older than latest artifact run $ARTIFACT_RUN_ID ($ARTIFACT_RUN_SHA); treating manifest as stale"
@@ -267,6 +289,10 @@ case "$AITER_WHEEL_DOWNLOAD_MODE" in
     if download_from_s3_manifest; then
       echo "Using wheel from S3 main manifest"
     else
+      if [ -n "$AITER_ROCM" ]; then
+        echo "ERROR: no ROCm ${AITER_ROCM} wheel in the main manifest; the GitHub artifact is the ROCm 7.2 build" >&2
+        exit 1
+      fi
       echo "Main wheel manifest download failed, falling back to GitHub artifact"
       download_from_artifact
     fi

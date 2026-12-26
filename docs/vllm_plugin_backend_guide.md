@@ -299,6 +299,8 @@ vllm bench serve \
 
 If you want to collect profiles, add the recommended commands by vLLM with `--profiler-config "$profiler_config"`.
 
+The vLLM and SGLang plugin images are built on `rocm/atom-dev` and inherit its `ROCPROFILER_REGISTER_ENABLED=0`: start the server with `ROCPROFILER_REGISTER_ENABLED=1`, or the trace has no GPU kernels (ATOM does not warn in plugin mode).
+
 ```bash
 profiler_dir=./
 

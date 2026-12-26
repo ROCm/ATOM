@@ -5,6 +5,8 @@
 and the three places that spawn GPU workers, each driven with a fake process
 that records the environment at ``start()`` instead of spawning one."""
 
+import ctypes
+import multiprocessing
 import os
 import pickle
 import sys
@@ -26,20 +28,45 @@ from aiter_stub import stubbed_aiter
 with stubbed_aiter():
     import atom.model_engine.async_proc as async_proc_module
 
-VAR = "HSA_USERPTR_FOR_PAGED_MEM"
 SDMA_VAR = "HSA_ENABLE_SDMA_RECOMMENDED_ENG"
+USERPTR_VAR = "HSA_USERPTR_FOR_PAGED_MEM"
+SVM_VAR = "HSA_SVM_FOR_PAGED_MEM"
 # HIP's threshold for copying pageable host memory by registering its pages.
 XFER = "GPU_PINNED_MIN_XFER_SIZE"
 XFER_NEVER = str(4 * 1024 * 1024)
+# What rocprofiler-register sets through C setenv as HIP initializes.
+ROCPROF_VARS = ("ROCPROFILER_REGISTER_LIBRARY", "HSA_TOOLS_ROCPROFILER_V1_TOOLS")
+
+_libc = ctypes.CDLL(None)
+_libc.getenv.argtypes = [ctypes.c_char_p]
+_libc.getenv.restype = ctypes.c_char_p
+_libc.setenv.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
+
+
+def _c_getenv(name):
+    value = _libc.getenv(name.encode())
+    return None if value is None else value.decode()
+
+
+def _c_setenv(name, value):
+    # As rocprofiler-register sets them: os.environ never sees these.
+    assert _libc.setenv(name.encode(), value.encode(), 1) == 0
 
 
 @pytest.fixture(autouse=True)
 def _launcher_env(monkeypatch):
     # setenv first: delenv of a variable that is not set records nothing, so
     # a value the code under test writes would outlive the test.
-    for name in (VAR, XFER):
+    for name in (XFER, USERPTR_VAR, SVM_VAR):
         monkeypatch.setenv(name, "")
         monkeypatch.delenv(name)
+    # The API server opened the GPU (``import aiter``) before it spawns.
+    for name in ROCPROF_VARS:
+        _c_setenv(name, "librocprofiler-sdk.so.1")
+    yield
+    for name in ROCPROF_VARS:
+        os.environ.pop(name, None)
+        os.unsetenv(name)
 
 
 class _Recorder:
@@ -47,7 +74,6 @@ class _Recorder:
     variable as ``start()`` is called."""
 
     def __init__(self):
-        self.at_start = []
         self.xfer_at_start = []
         self.log_level_at_start = []
         self.sdma_at_start = []
@@ -60,10 +86,11 @@ class _Recorder:
             exitcode = None
 
             def start(self):
-                recorder.at_start.append(os.environ.get(VAR))
                 recorder.sdma_at_start.append(os.environ.get(SDMA_VAR))
                 recorder.xfer_at_start.append(os.environ.get(XFER))
                 recorder.log_level_at_start.append(os.environ.get("ATOM_LOG_LEVEL"))
+                assert os.environ[USERPTR_VAR] == os.environ[SVM_VAR] == "0"
+                assert [_c_getenv(name) for name in ROCPROF_VARS] == [None, None]
 
             def is_alive(self):
                 return True
@@ -77,13 +104,41 @@ class _Recorder:
 # -- gpu_worker_env -----------------------------------------------------
 
 
-def test_gpu_worker_env_defaults_to_gtt_backed_host_memory():
-    assert gpu_worker_env() == {VAR: "0", XFER: XFER_NEVER}
+def test_gpu_worker_env_stages_pageable_copies_and_selects_gtt():
+    assert gpu_worker_env() == {
+        XFER: XFER_NEVER,
+        USERPTR_VAR: "0",
+        SVM_VAR: "0",
+        **dict.fromkeys(ROCPROF_VARS),
+    }
 
 
-def test_gpu_worker_env_keeps_the_launchers_value(monkeypatch):
-    monkeypatch.setenv(VAR, "1")
-    assert gpu_worker_env() == {VAR: "1", XFER: XFER_NEVER}
+@pytest.mark.parametrize(
+    "userptr,svm,worker_userptr,worker_svm",
+    [
+        (None, None, "0", "0"),
+        (None, "0", None, "0"),
+        (None, "1", None, "1"),
+        ("0", None, "0", "0"),
+        ("0", "0", "0", "0"),
+        ("0", "1", "0", "1"),
+        ("1", None, "1", None),
+        ("1", "0", "1", "0"),
+        ("1", "1", "1", "1"),
+    ],
+)
+def test_gpu_worker_env_resolves_host_backing_as_a_pair(
+    monkeypatch, userptr, svm, worker_userptr, worker_svm
+):
+    if userptr is not None:
+        monkeypatch.setenv(USERPTR_VAR, userptr)
+    if svm is not None:
+        monkeypatch.setenv(SVM_VAR, svm)
+    with scoped_env(**gpu_worker_env()):
+        assert os.environ.get(USERPTR_VAR) == worker_userptr
+        assert os.environ.get(SVM_VAR) == worker_svm
+    assert os.environ.get(USERPTR_VAR) == userptr
+    assert os.environ.get(SVM_VAR) == svm
 
 
 def test_pageable_copy_env_stages_every_pageable_copy():
@@ -98,23 +153,45 @@ def test_pageable_copy_env_keeps_the_launchers_value(monkeypatch):
     assert gpu_worker_env()[XFER] == "1"
 
 
-def test_gpu_worker_env_scoped_around_a_spawn(monkeypatch):
+def test_gpu_worker_env_scoped_around_a_spawn():
     with scoped_env(**gpu_worker_env()):
-        assert os.environ[VAR] == "0"
-    assert VAR not in os.environ
-    monkeypatch.setenv(VAR, "1")
+        assert os.environ[XFER] == XFER_NEVER
+        assert os.environ[USERPTR_VAR] == os.environ[SVM_VAR] == "0"
+    assert XFER not in os.environ
+    assert USERPTR_VAR not in os.environ
+    assert SVM_VAR not in os.environ
+
+
+def _child_rocprofiler_env(queue):
+    queue.put([os.environ.get(name) for name in ROCPROF_VARS])
+
+
+def _spawned_child_rocprofiler_env():
+    ctx = multiprocessing.get_context("spawn")
+    queue = ctx.Queue()
+    proc = ctx.Process(target=_child_rocprofiler_env, args=(queue,))
+    proc.start()
+    env = queue.get(timeout=120)
+    proc.join(timeout=120)
+    assert proc.exitcode == 0
+    return env
+
+
+def test_gpu_worker_spawns_without_the_rocprofiler_registration():
+    # Set through C setenv, out of os.environ's sight, and still inherited.
+    assert not any(name in os.environ for name in ROCPROF_VARS)
+    assert all(_spawned_child_rocprofiler_env())
     with scoped_env(**gpu_worker_env()):
-        assert os.environ[VAR] == "1"
-    assert os.environ[VAR] == "1"
+        assert _spawned_child_rocprofiler_env() == [None, None]
+    # Put back on exit, as every scoped_env value is.
+    assert [_c_getenv(name) for name in ROCPROF_VARS] == ["librocprofiler-sdk.so.1"] * 2
 
 
 # -- AsyncIOProcManager --------------------------------------------------
 
 
 @pytest.mark.parametrize("dwdp,sdma", [(False, None), (True, "0")])
-def test_model_runner_workers_start_with_gtt_backed_host_memory(
-    monkeypatch, dwdp, sdma
-):
+def test_model_runner_workers_start_with_the_gpu_worker_env(monkeypatch, dwdp, sdma):
     """And, under DWDP, with ROCr's SDMA engine round-robin."""
     monkeypatch.delenv(SDMA_VAR, raising=False)
     recorder = _Recorder()
@@ -139,10 +216,8 @@ def test_model_runner_workers_start_with_gtt_backed_host_memory(
     config = SimpleNamespace(enable_dwdp=dwdp)
     manager = manager_cls(None, 2, "pkg.ModelRunner", config)
     try:
-        assert recorder.at_start == ["0", "0"]
         assert recorder.sdma_at_start == [sdma, sdma]
         assert recorder.xfer_at_start == [XFER_NEVER] * 2
-        assert VAR not in os.environ
         assert SDMA_VAR not in os.environ
         assert XFER not in os.environ
     finally:
@@ -153,7 +228,7 @@ def test_model_runner_workers_start_with_gtt_backed_host_memory(
 # -- tp_multinode, a worker node's TP ranks -------------------------------
 
 
-def test_a_worker_nodes_tp_ranks_start_with_gtt_backed_host_memory(monkeypatch):
+def test_a_worker_nodes_tp_ranks_start_with_the_gpu_worker_env(monkeypatch):
     import atom.config
 
     store = dist.TCPStore("127.0.0.1", 0, is_master=True)
@@ -184,16 +259,14 @@ def test_a_worker_nodes_tp_ranks_start_with_gtt_backed_host_memory(monkeypatch):
     )
     with stubbed_aiter():
         assert tp_multinode.serve_remote_tp_ranks(args) == 0
-    assert recorder.at_start == ["0"] * 4
     assert recorder.xfer_at_start == [XFER_NEVER] * 4
-    assert VAR not in os.environ
     assert XFER not in os.environ
 
 
 # -- the diffusion workers -------------------------------------------------
 
 
-def test_diffusion_workers_start_with_gtt_backed_host_memory(monkeypatch):
+def test_diffusion_workers_start_with_the_gpu_worker_env(monkeypatch):
     recorder = _Recorder()
     monkeypatch.setattr(core_manager.mp, "get_context", lambda method: recorder)
     config = DiffusionConfig(
@@ -213,8 +286,6 @@ def test_diffusion_workers_start_with_gtt_backed_host_memory(monkeypatch):
         for socket in [*manager._input_sockets, manager._output_socket]:
             socket.close(linger=0)
         manager.ctx.term()
-    assert recorder.at_start == ["0", "0"]
     assert recorder.xfer_at_start == [XFER_NEVER] * 2
     # the worker's log level still reaches it beside the GPU environment
     assert recorder.log_level_at_start == ["DEBUG", "DEBUG"]
-    assert VAR not in os.environ

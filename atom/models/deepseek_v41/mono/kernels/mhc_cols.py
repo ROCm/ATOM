@@ -27,13 +27,17 @@ class Seam:
     pre: object
 
 
-def seam_mixes(post, comb, pre, t) -> Seam:
+def seam_mixes(post, comb, pre, t, cache_modifier=0) -> Seam:
     """Row t's mixes from the [rows, HC] / [rows, HC, HC] / [rows, HC] fp32
-    buffers at ``post`` / ``comb`` / ``pre``."""
+    buffers at ``post`` / ``comb`` / ``pre``, loaded at cache policy
+    ``cache_modifier`` (``words4``'s)."""
     return Seam(
-        words4(post, t * HC).bitcast(fx.Float32),
-        [words4(comb, (t * HC + h) * HC).bitcast(fx.Float32) for h in range(HC)],
-        words4(pre, t * HC).bitcast(fx.Float32),
+        words4(post, t * HC, cache_modifier).bitcast(fx.Float32),
+        [
+            words4(comb, (t * HC + h) * HC, cache_modifier).bitcast(fx.Float32)
+            for h in range(HC)
+        ],
+        words4(pre, t * HC, cache_modifier).bitcast(fx.Float32),
     )
 
 

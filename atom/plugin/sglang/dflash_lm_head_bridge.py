@@ -82,7 +82,8 @@ def _dflash_across_ranks_configured() -> bool | None:
 def install_dflash_lm_head_patch() -> None:
     """Prefer ``lm_head.compute_argmax_token`` in DFLASH draft greedy sampling.
 
-    Idempotent, and a no-op when SGLang has no DFLASH worker (older releases).
+    Idempotent. SGLang 0.5.23 ships ``DFlashWorkerV2``; a missing module is an
+    import error, not a skipped patch.
 
     Raises ``RuntimeError`` when the method it patches has been renamed *and*
     the server is configured for DFLASH at TP>1 -- the one case where carrying
@@ -90,11 +91,7 @@ def install_dflash_lm_head_patch() -> None:
     gets a warning, because this patch is installed for the whole Qwen3.5
     family regardless of whether DFLASH is enabled.
     """
-    try:
-        from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
-    except ImportError:
-        logger.debug("SGLang has no DFLASH worker; skipping ATOM lm_head patch.")
-        return
+    from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
 
     if getattr(DFlashWorkerV2, _PATCH_FLAG, False):
         return

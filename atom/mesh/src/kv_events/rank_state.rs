@@ -59,6 +59,12 @@ impl RankState {
         self.trust
     }
 
+    /// Whether the holder keeps blocks of the engine's earlier run, or of an earlier
+    /// connection: it does until the next batch applied, which starts it over.
+    pub fn stale(&self) -> bool {
+        self.stale
+    }
+
     /// The socket lost its connection: an engine that restarted meanwhile may go on at the
     /// very seq that would follow, so the next batch starts the holder over, and batches
     /// may be lost until then.

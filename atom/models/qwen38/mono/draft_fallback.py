@@ -26,6 +26,7 @@ from atom.models.qwen38.mono.draft_experts import NativeExperts
 from atom.models.qwen38.mono.kernels import qsa_index
 from atom.models.qwen38.mono.kernels.qsa_epilogue import qsa_norm_rope_cache
 from atom.models.qwen38.mono.step_meta import draft_attention_fused
+from atom.models.qwen38.mono.weights import block_fp8_experts
 from atom.mono.runtime.consensus import MonoUnsupported
 from atom.utils.forward_context import get_forward_context
 
@@ -92,11 +93,16 @@ def _select(experts, mixed, logits):
 def prepare_experts(model) -> NativeExperts | None:
     """The one-row fallback's experts (``draft_experts.NativeExperts``), built and run once at startup, before warm-up
     and graph capture: their CK stages come from aiter's MoE configuration (checked by name) and load on first use, so
-    neither a changed configuration nor the load can surface in the middle of serving.
+    neither a changed configuration nor the load can surface in the middle of serving. None for the block-FP8
+    checkpoint's drafter experts, and for MXFP4 ones (``ATOM_QWEN38_MTP_EXPERTS_MXFP4``): their one-row fallback runs
+    ATOM's own MoE.
     """
     layer = model.layers[0]
     validate_layer(layer, getattr(model, "experts_mxfp4", False))
     ex = layer.mlp.experts
+    if block_fp8_experts(ex):
+        logger.info("Qwen mono fallback draft: block-FP8 experts on ATOM's MoE")
+        return None
     if ex.w13_weight.dtype != torch.bfloat16:
         # MXFP4 experts (ATOM_QWEN38_MTP_EXPERTS_MXFP4=1): every fallback draft
         # row runs ATOM's MoE; the mono draft program loads its own BF16 experts
@@ -197,10 +203,9 @@ def validate_layer(layer, experts_mxfp4=False):
     # ATOM_QWEN38_MTP_EXPERTS_MXFP4)
     quant = layer._attn_input_quant_dtype()
     w13, w2 = layer.mlp.experts.w13_weight, layer.mlp.experts.w2_weight
-    experts_ok = w13.dtype == w2.dtype and (
-        w13.dtype == torch.bfloat16 or experts_mxfp4
-    )
-    if quant is not None or not experts_ok:
+    bf16 = w13.dtype == w2.dtype == torch.bfloat16
+    mxfp4 = experts_mxfp4 and w13.dtype == w2.dtype
+    if quant is not None or not (bf16 or mxfp4 or block_fp8_experts(layer.mlp.experts)):
         raise MonoUnsupported(
             f"draft layer attention input {quant}, experts {w13.dtype} / {w2.dtype}"
         )

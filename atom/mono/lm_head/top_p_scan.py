@@ -219,7 +219,7 @@ def _put_l1(ctx):
     if pin_v(tid) < BINS:
         lds64 = fx.recast_iter(fx.Int64, ctx["lds"])
         lo, hi = _words(fx.ptr_load(lds64 + (S_H1 // 2 + tid)))
-        ctx["mb"].put_words(ctx["l1"], ctx["t"] * H1_ROW + tid * 2, [lo, hi])
+        ctx["mailbox"].put_words(ctx["l1"], ctx["t"] * H1_ROW + tid * 2, [lo, hi])
 
 
 @traced
@@ -231,10 +231,10 @@ def _combine_l1(ctx, r):
         if pin_v(tid) < BINS:
             lds64 = fx.recast_iter(fx.Int64, ctx["lds"])
             specs = [
-                (ctx["l1"], (r + p.rows * j) * H1_ROW + tid * 2, 2)
+                (ctx["l1"], (r + p.num_tokens * j) * H1_ROW + tid * 2, 2)
                 for j in range(1, p.helpers)
             ]
-            got = ctx["mb"].poll(specs)
+            got = ctx["mailbox"].poll(specs)
             s = fx.ptr_load(lds64 + (S_H1 // 2 + tid))
             for w in got:
                 s = s + _i64(w[0], w[1])
@@ -253,7 +253,7 @@ def _put_h1(ctx, r):
         lo, hi = _words(fx.ptr_load(lds64 + (S_H1 // 2 + tid)))
         at = (ctx["rank"] * p.max_num_tokens + r) * H1_ROW + tid * 2
         for dst in fan:
-            ctx["mb"].put_words(dst, at, [lo, hi])
+            ctx["mailbox"].put_words(dst, at, [lo, hi])
 
 
 @traced
@@ -273,7 +273,7 @@ def _gather(ctx, region, r, row_pairs, fields):
         at = (src * p.max_num_tokens + r) * row_pairs + e * 2 * fields
         for f in range_constexpr(fields):
             specs.append((region, at + f * 2, 2))
-    got = ctx["mb"].poll(specs)
+    got = ctx["mailbox"].poll(specs)
     s, g = fx.Int64(0), _i64(0, EMPTY_HI)
     for j in range_constexpr(n):
         w = got[j * fields]
@@ -341,9 +341,10 @@ def _candidates(ctx, w, gid0, b1, m, cr, r, seeds, best):
         gid0 = pin_v(gid0)  # computed here, not hoisted and held across the scan
         junk = fx.Int32(S_JUNK // 2) + (pin_v(ctx["tid"]) & 63)
         u0, u1 = race.philox(
-            (gid0 >> 1) | (r << race.counter_shift(p.vocab * p.tp_size)),
-            ctx["sample_tag"] ^ seeds[1], seeds[0],
-        )  # fmt: skip
+            (gid0 >> 1) | (r << race.counter_shift(p.vocab_shard_size * p.tp_size)),
+            ctx["sample_tag"] ^ seeds[1],
+            seeds[0],
+        )
         for h, (b, key, u) in enumerate(((b_lo, key_lo, u0), (b_hi, key_hi, u1))):
             q, v = _mass(b, m, cr, p.fix_log2)
             g = _score(v, u, gid0 + h)
@@ -406,8 +407,8 @@ def _put_l2(ctx):
         last = tid == BINS
         at = ctx["t"] * H2_ROW + last.select(fx.Int32(H2_ABOVE), e * 4)
         mass, best = _record_words(ctx, e, last)
-        ctx["mb"].put_words(ctx["l2"], at, mass)
-        ctx["mb"].put_words(ctx["l2"], at + 2, best)
+        ctx["mailbox"].put_words(ctx["l2"], at, mass)
+        ctx["mailbox"].put_words(ctx["l2"], at + 2, best)
 
 
 @traced
@@ -422,9 +423,9 @@ def _combine_l2(ctx, r):
             e = fx.min(tid, fx.Int32(BINS - 1))
             last = tid == BINS
             off = last.select(fx.Int32(H2_ABOVE), e * 4)
-            ats = [(r + p.rows * j) * H2_ROW + off for j in range(1, p.helpers)]
+            ats = [(r + p.num_tokens * j) * H2_ROW + off for j in range(1, p.helpers)]
             specs = [(ctx["l2"], at + f, 2) for at in ats for f in (0, 2)]
-            got = ctx["mb"].poll(specs)
+            got = ctx["mailbox"].poll(specs)
             # thread 256's "mass" pair is the best above B1 (``_record_words``)
             best_at = last.select(fx.Int32(S_GA // 2), S_G // 2 + e)
             mass = fx.ptr_load(lds64 + (S_H2 // 2 + e))
@@ -454,8 +455,8 @@ def _put_h2(ctx, r):
         )
         mass, best = _record_words(ctx, e, last)
         for dst in fan:
-            ctx["mb"].put_words(dst, at, mass)
-            ctx["mb"].put_words(dst, at + 2, best)
+            ctx["mailbox"].put_words(dst, at, mass)
+            ctx["mailbox"].put_words(dst, at + 2, best)
 
 
 @traced
@@ -475,7 +476,7 @@ def _level2(ctx, r):
         # the ranks' bests above B1: lane q < tp_size polls rank q's
         src = fx.min(lane, fx.Int32(p.tp_size - 1))
         at = (src * p.max_num_tokens + r) * H2_ROW + H2_ABOVE
-        wa = ctx["mb"].poll([(ctx["h2"], at, 2)])[0]
+        wa = ctx["mailbox"].poll([(ctx["h2"], at, 2)])[0]
         win = (lane < p.tp_size).select(_i64(wa[0], wa[1]), _i64(0, EMPTY_HI))
         cnt, bst = [], []
         for j in range_constexpr(4):
@@ -498,7 +499,7 @@ def _level2(ctx, r):
             above = above + cnt[j]
         lo, _hi = _words(lane_max_i64(win))
         if lane == 0:
-            ids = rsrc(ctx["args"]["ids"], p.rows * 4)
+            ids = rsrc(ctx["args"]["ids"], p.num_tokens * 4)
             bo.buffer_store(fx.Int32(0x7FFFFFFF) - lo, ids, r)
 
 
@@ -507,7 +508,7 @@ def _row_max(ctx, r):
     """Token r's largest bf16 logit over every rank (the ranks' greedy bests in
     MRANK, reduced alike in every thread), as f32."""
     p = ctx["key"]
-    got = ctx["mb"].poll(
+    got = ctx["mailbox"].poll(
         [
             (ctx["mrank"], va.rank_pair(src, r, p.max_num_tokens), 2)
             for src in range(p.tp_size)
@@ -530,7 +531,7 @@ def _lead(ctx, r, m, cr, top_p, span):
     _level1(ctx, r, top_p)
     b1 = fx.Int32(fx.ptr_load(ctx["lds"] + (S_BC + 2)))
     if ctx["tid"] == 0:
-        ctx["mb"].put(ctx["b1"], r, b1)
+        ctx["mailbox"].put(ctx["b1"], r, b1)
     _level2_scan(ctx, r, m, cr, b1, span)
     _combine_l2(ctx, r)
     _put_h2(ctx, r)
@@ -543,7 +544,7 @@ def _helper(ctx, r, m, cr, span):
     slice's level 2 to the lead."""
     _level1_scan(ctx, r, m, cr, span)
     _put_l1(ctx)
-    b1 = ctx["mb"].poll([(ctx["b1"], r, 1)])[0][0]
+    b1 = ctx["mailbox"].poll([(ctx["b1"], r, 1)])[0][0]
     _level2_scan(ctx, r, m, cr, b1, span)
     _put_l2(ctx)
 

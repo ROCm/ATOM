@@ -10,6 +10,7 @@ import inspect
 import sys
 import textwrap
 import types
+import weakref
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -30,6 +31,7 @@ from atom.kv_transfer.offload.hybrid.dsv4.codec import DSV4PageSlotCodec
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.page_unit_checkpoint import PagedStateCheckpointSpec
 from atom.model_engine.state_runtime import StateRuntime, StateTransfer
+from atom.model_ops.attentions.pool_layout.entry_arena import plan_field_planes
 from atom.model_ops.attentions.pool_layout.v4_pool_fields import (
     fp4_indexer_block_fields,
     fp8_indexer_block_fields,
@@ -735,26 +737,53 @@ def test_invalid_transfer_topology_fails_before_staging_allocation(
         uses_pd_staging(transfer_config)
 
 
-def _prepare_cpu_allocation(builder, row_widths, monkeypatch):
-    module_globals = builder.allocate_per_req_cache.__globals__
-
-    class _Arena:
-        entry_bytes = 64
-
-        def view(self, name):
-            return None
-
-    monkeypatch.setitem(
-        module_globals, "EntryMajorArena", lambda *args, **kwargs: object()
+def _cpu_pool_builder(builder_cls, *, kv_dtype="fp8", indexer_fp4=True, **kwargs):
+    """Use the transfer layout but size real compressor fields on a fresh runner."""
+    builder, geo, _, widths = _transfer_builder(
+        builder_cls, kv_dtype=kv_dtype, indexer_fp4=indexer_fp4, **kwargs
     )
-    monkeypatch.setitem(module_globals, "SplitEntryMajorArena", lambda arenas: _Arena())
-    builder._swa_dtype = torch.bfloat16
+    builder.block_ratio = 1
+    builder.num_layers = geo.num_layers
+    builder.hca_layers = [1]
+    builder.layer_id_to_csa_pos = {0: 0, 2: 1}
+    builder._swa_dtype = builder._classical_dtype
     builder._state_dtype = torch.float32
-    builder._field_window_layers = set()
-    builder._arena_planes = [[]]
-    builder.num_layers = 3
-    builder._plane_row_widths = lambda: row_widths
-    builder.model_runner.device = torch.device("cpu")
+    builder._field_window_layers = ()
+    builder._field_window_dtype = None
+    builder.csa_main_state_shape = (8, 2 * builder.head_dim)
+    builder.csa_idx_state_shape = (8, 2 * builder.index_head_dim)
+    builder.hca_main_state_shape = (128, builder.head_dim)
+    builder._arena_planes, rows = plan_field_planes(builder._state_fields(), widths)
+    builder.pool_geometry = UnifiedPoolGeometry(
+        geo.ratios,
+        geo.num_blocks,
+        geo.num_slots,
+        geo.ring_slots,
+        geo.block_size,
+        arena_rows=rows,
+        slot_align_rows=32,
+    )
+    builder._invalidate_pool_caches()
+    runner = builder.model_runner
+    runtime = runner.state_runtime
+    spec = replace(
+        runtime.checkpoint_spec,
+        slot_bytes=builder.pool_geometry.slot_bytes(sum(widths)),
+        image_bytes=builder.checkpoint_image_bytes(),
+    )
+    builder.model_runner = SimpleNamespace(
+        config=runner.config,
+        pool_plan=runner.pool_plan,
+        device=torch.device("cpu"),
+        state_runtime=replace(runtime, checkpoint_spec=spec),
+    )
+    return builder
+
+
+def _allocate_cpu_pools(builder, blocks):
+    runner = builder.model_runner
+    vars(runner).update(builder.allocate_kv_cache_tensors(blocks=blocks, buf=None))
+    vars(runner).update(builder.allocate_per_req_cache(runner.pool_plan.entries))
 
 
 @pytest.mark.parametrize(
@@ -767,21 +796,91 @@ def _prepare_cpu_allocation(builder, row_widths, monkeypatch):
 )
 def test_allocate_per_req_cache_sizes_pd_staging_for_transfer_topology(
     v4_builder_cls,
-    monkeypatch,
     transfer_config,
     expected_pool_size,
 ):
-    builder, _, _, row_widths = _transfer_builder(
+    builder = _cpu_pool_builder(
         v4_builder_cls,
         kv_dtype="bf16",
+        indexer_fp4=False,
         transfer_config=transfer_config,
     )
-    _prepare_cpu_allocation(builder, row_widths, monkeypatch)
+    _allocate_cpu_pools(builder, builder.num_blocks)
+    runner = builder.model_runner
 
-    allocated = builder.allocate_per_req_cache({STATE_SLOT_CLASS: 2})
+    assert runner.v4_state_pool_size == expected_pool_size
+    assert (
+        runner.v4_state_pool.nbytes
+        == expected_pool_size * runner.v4_state_arena.entry_bytes
+    )
 
-    assert allocated["v4_state_pool_size"] == expected_pool_size
-    assert allocated["v4_state_pool"].numel() == expected_pool_size * 16
+
+@pytest.mark.parametrize("indexer_fp4", [False, True])
+def test_release_private_pools_for_sleep(v4_builder_cls, indexer_fp4):
+    builder = _cpu_pool_builder(v4_builder_cls, indexer_fp4=indexer_fp4)
+    runner = builder.model_runner
+    before = set(vars(runner))
+    _allocate_cpu_pools(builder, builder.num_blocks)
+    assert builder.has_private_kv_pools
+    slots = [weakref.ref(view) for slot in builder._slot_views() for view in slot]
+    assert len(slots) == 2 * builder.num_state_slots
+    assert builder._page_unit_regions()[0][0] == runner.v4_kv_plane.data_ptr()
+
+    builder.release_kv_pools()
+    assert not builder.has_private_kv_pools
+    assert set(vars(runner)) == before
+    assert all(view() is None for view in slots)
+    assert not builder._page_unit_region_owners
+    assert builder._page_unit_region_cache is None
+    builder.release_kv_pools()  # close after sleep
+
+
+@pytest.mark.parametrize("indexer_fp4", [False, True])
+@pytest.mark.parametrize("error", [torch.OutOfMemoryError, KeyboardInterrupt])
+def test_failed_state_allocation_releases_indexer(
+    v4_builder_cls, monkeypatch, indexer_fp4, error
+):
+    builder = _cpu_pool_builder(v4_builder_cls, indexer_fp4=indexer_fp4)
+    runner = builder.model_runner
+    blocks = builder.num_blocks
+    vars(runner).update(builder.allocate_kv_cache_tensors(blocks=blocks, buf=None))
+    owners = [weakref.ref(pool) for pool, _ in builder._indexer_page_pools()]
+    assert not builder.has_private_kv_pools  # Not ready for reset.
+
+    def fail(*args, **kwargs):
+        raise error("state arena")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "zeros", fail)
+        with pytest.raises(error, match="state arena"):
+            builder.allocate_per_req_cache(runner.pool_plan.entries)
+    assert not builder.has_private_kv_pools
+    assert all(pool() is None for pool in owners)
+    _allocate_cpu_pools(builder, blocks)
+    builder.reset_cache_after_capture()
+    assert runner.v4_csa_idx_kv.shape[1] == blocks
+
+
+def test_failed_profile_state_allocation_raises_its_own_error(
+    v4_builder_cls, monkeypatch
+):
+    # The failed allocation already removed the indexer the profile published.
+    builder = _cpu_pool_builder(v4_builder_cls)
+    runner = builder.model_runner
+    before, plan = set(vars(runner)), runner.pool_plan
+    plan.with_paged_entries = lambda blocks: plan
+
+    def oom(entries):
+        raise torch.OutOfMemoryError("state arena")
+
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(builder, "_allocate_state_pools", oom)
+    with (
+        pytest.raises(torch.OutOfMemoryError, match="state arena"),
+        builder.temporary_profile_cache(builder.num_blocks),
+    ):
+        pass
+    assert set(vars(runner)) == before
 
 
 @pytest.fixture(scope="module")
@@ -1488,14 +1587,20 @@ def test_the_split_world_follows_the_run(
     role, wherever it is listed (a role on `multi` alone reaches no
     sub-connector, which runs as a producer). Reading the world is no collective: the
     startup gather is the builder's `__init__`'s (`_warm_split_gather`)."""
-    module = v4_builder_cls._indexer_qsplit_world_size.__globals__
-    monkeypatch.setitem(module, "get_tensor_model_parallel_world_size", lambda: 8)
+    # `tp_indexer_qsplit_world` imports the TP and PCP reads at call time.
     monkeypatch.setitem(
-        module,
-        "get_tp_group",
-        lambda: SimpleNamespace(rank_in_group=3, device_group="tp"),
+        sys.modules,
+        "aiter.dist.parallel_state",
+        SimpleNamespace(
+            get_tensor_model_parallel_world_size=lambda: 8,
+            get_tp_group=lambda: SimpleNamespace(rank_in_group=3, device_group="tp"),
+        ),
     )
-    monkeypatch.setitem(module, "get_pcp_world_size", lambda: 1)
+    monkeypatch.setitem(
+        sys.modules,
+        "atom.distributed.pcp_utils",
+        SimpleNamespace(get_pcp_world_size=lambda: 1),
+    )
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 8)
     gathers = []
     monkeypatch.setattr(

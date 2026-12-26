@@ -9,6 +9,7 @@ The host builds one only after it has registered that shard, which is why
 nothing here re-decides whether UVA is on.
 """
 
+import functools
 from contextlib import ExitStack
 from dataclasses import dataclass
 
@@ -34,7 +35,7 @@ class EngramUva:
     projection that consumes it is replicated.
     """
 
-    def __init__(self, host, num_hash_heads):
+    def __init__(self, host, num_hash_heads, side_stream_collective=True):
         self.host = host
         self.hash_tables = EngramHashTables.from_mapping(
             host.prefetcher._hash_mapping, host.device
@@ -57,7 +58,11 @@ class EngramUva:
             layer: UvaGather([host.prefetcher._tables[layer]], host.device)
             for layer in host.layer_ids
         }
-        self.overlap = EngramStaging(self) if envs.ATOM_ENGRAM_OVERLAP else None
+        self.overlap = (
+            EngramStaging(self, side_stream_collective)
+            if envs.ATOM_ENGRAM_OVERLAP
+            else None
+        )
 
     def _rows_from_host(self, requests, rows):
         """Hash on the host and stage the indices through pinned memory.
@@ -171,7 +176,9 @@ class EngramInputPreparer:
         self.mapping, self.host, self.resources = mapping, host, resources
 
     @classmethod
-    def from_checkpoint(cls, directory, config, max_tokens, device):
+    def from_checkpoint(
+        cls, directory, config, max_tokens, device, side_stream_collective=True
+    ):
         from transformers import AutoTokenizer
 
         from atom.model_loader.deepseek_v41 import engram_tables
@@ -198,7 +205,9 @@ class EngramInputPreparer:
                 engram_config.num_hash_heads,
                 engram_config.head_dim,
                 device,
-                device_lookup=EngramUva,
+                device_lookup=functools.partial(
+                    EngramUva, side_stream_collective=side_stream_collective
+                ),
             )
             resources.callback(host.shutdown)
             return cls(mapping, host, resources)

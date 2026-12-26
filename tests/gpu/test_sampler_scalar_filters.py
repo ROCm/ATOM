@@ -145,7 +145,7 @@ def test_runner_uniform_filters_reach_sampler_without_readback(
     )
     runner._gate_staging_reuse()
     group = runner.h2d_groups["token_inputs"]
-    temperatures, k, p, greedy, noise = runner.prepare_sample(batch, group)
+    temperatures, k, p, greedy, noise = runner.prepare_sample(batch, group, bs)
     group.publish()
     runner._mark_staging_h2d_enqueued()
     logits = torch.full((bs, 4096), -1000.0, device="cuda")

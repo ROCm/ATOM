@@ -38,8 +38,8 @@ export AITER_LOG_LEVEL=WARNING
 # are satisfied.
 export ATOM_AITER_FP8_PREFILL_ATTN=1
 
-# SGLang 0.5.22 launches prefill as breakable. This flag rewrites that backend
-# to the internal piecewise Inductor compiler and skips per-bucket CUDA Graph
+# This recipe launches prefill as breakable (--cuda-graph-backend-prefill below). This flag rewrites
+# that backend to the internal piecewise Inductor compiler and skips per-bucket CUDA Graph
 # capture, token padding, and static input staging.
 export ATOM_SGLANG_PREFILL_COMPILE_ONLY=1
 

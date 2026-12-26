@@ -130,7 +130,8 @@ Tips:
 - Under PCP, TBO uses a **request-boundary split** (each micro-batch is a whole
   subset of requests) instead of the token-midpoint split used without PCP.
 - `--torch-profiler-dir ./log` can be added to collect traces for performance
-  analysis.
+  analysis, with `ROCPROFILER_REGISTER_ENABLED=1`: the image sets 0, and at 0
+  the trace has no GPU kernels.
 
 ## Tuning for long sequences
 

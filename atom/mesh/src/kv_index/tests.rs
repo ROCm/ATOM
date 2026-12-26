@@ -13,7 +13,7 @@ use xxhash_rust::xxh3::xxh3_64_with_seed;
 use super::{
     hash,
     index::{HolderTable, Op, PrefixIndex},
-    match_lanes, HolderId, Lane, Partition, PrefixHash,
+    match_groups, match_lanes, Copies, HolderId, Lane, Partition, PrefixHash,
 };
 use crate::kv_events::{
     model::{DropReason, EngineHash, KvEvent, StoredBlock},
@@ -80,7 +80,8 @@ fn apply(
 
 /// Random stores, evictions anywhere in a chain and clears over three holders sharing
 /// prefixes; after every step each holder's match of every sequence equals the reference,
-/// and once every holder clears, the index is empty again.
+/// as does each group's, which some sequences reach only across its holders. Once every
+/// holder clears, the index is empty again.
 #[test]
 fn index_matches_the_naive_reference() {
     const HOLDERS: usize = 3;
@@ -101,7 +102,8 @@ fn index_matches_the_naive_reference() {
         // The token prefixes each holder holds.
         let mut held = vec![HashSet::<Vec<u32>>::new(); HOLDERS];
         let holders: Vec<HolderId> = (0..HOLDERS as u8).map(HolderId).collect();
-        let mut deepest = 0;
+        let groups = [0b011, 0b110, 0b111, 0b100];
+        let (mut deepest, mut across) = (0, 0);
         for _ in 0..2000 {
             let h = rng.below(HOLDERS);
             let seq = &seqs[rng.below(seqs.len())];
@@ -145,7 +147,8 @@ fn index_matches_the_naive_reference() {
             };
             apply(&index, &mut tables[h], holders[h], &event).unwrap();
             for seq in &seqs {
-                let found = index.find_matches(&hash::prefix_hashes(seq, bs as u32), &holders);
+                let prefix = hash::prefix_hashes(seq, bs as u32);
+                let found = index.find_matches(&prefix, &holders);
                 for (h, held) in held.iter().enumerate() {
                     let expected = (1..=BLOCKS)
                         .take_while(|&b| held.contains(&seq[..b * bs]))
@@ -153,9 +156,24 @@ fn index_matches_the_naive_reference() {
                     assert_eq!(found[h], expected as u32, "block size {bs}, holder {h}");
                     deepest = deepest.max(found[h]);
                 }
+                // From the first block and with no lane of its own, a group gets as far as
+                // the blocks any of its lanes holds in a row.
+                let asked: Vec<_> = groups.iter().map(|&lanes| (lanes, 0, 0)).collect();
+                let shared = index.find_shared(&prefix, &asked);
+                for (g, &lanes) in groups.iter().enumerate() {
+                    let members = || (0..HOLDERS).filter(|h| lanes >> h & 1 == 1);
+                    let expected = (1..=BLOCKS)
+                        .take_while(|&b| members().any(|h| held[h].contains(&seq[..b * bs])))
+                        .count();
+                    assert_eq!(
+                        shared[g], expected as u32,
+                        "block size {bs}, group {lanes:b}"
+                    );
+                    across += usize::from(members().all(|h| found[h] < shared[g]));
+                }
             }
         }
-        assert!(deepest > 1, "{deepest}");
+        assert!(deepest > 1 && across > 0, "{deepest}, {across}");
         let blocks: usize = held.iter().map(HashSet::len).sum();
         assert_eq!(index.stats().1 as usize, blocks);
         for (h, table) in tables.iter_mut().enumerate() {
@@ -389,6 +407,100 @@ async fn predictions_go_on_where_the_events_end() {
         .unzip();
     let want = [Some(16), Some(12), Some(8), Some(4)];
     assert_eq!(match_lanes(&seq, &events, &predicted), want);
+}
+
+/// A rank's engine copies in the blocks past its own that the other ranks of its group
+/// hold in a row, each rank walked in its own partition, and then finds its own blocks
+/// after them: what a peer holds past a gap, and what a rank without peers lacks, it
+/// computes.
+#[tokio::test]
+async fn a_rank_copies_the_run_its_peers_hold_past_its_own_blocks() {
+    let (ttl, runtime) = (Duration::from_secs(120), tokio::runtime::Handle::current());
+    let (fours, eights) = (
+        Partition::start(4, ttl, &runtime),
+        Partition::start(8, ttl, &runtime),
+    );
+    let status = Arc::new(Mutex::new(SourceStatus::default()));
+    let seq: Vec<u32> = (0..17).collect();
+    let store = |lane: Lane, block_size: u32, blocks: &[usize]| {
+        let prefix = hash::prefix_hashes(&seq[..16], block_size);
+        let mut ops = blocks.iter().map(|&b| Op::Store(prefix[b])).collect();
+        lane.0.index.apply(lane.1, &mut ops);
+        lane
+    };
+    let holders: Vec<_> = (0..4)
+        .map(|_| fours.hold(status.clone()).unwrap())
+        .collect();
+    // Of the four blocks, rank 0 holds the first two, rank 1 the first and the third,
+    // rank 2 the last one alone, and rank 3 the second alone.
+    let ranks: Vec<Lane> = (holders.iter().zip([&[0, 1][..], &[0, 2], &[3], &[1]]))
+        .map(|(holder, blocks)| store(holder.lane(), 4, blocks))
+        .collect();
+    let (held, lone) = (
+        eights.hold(status.clone()).unwrap(),
+        eights.hold(status.clone()).unwrap(),
+    );
+    let other = store(held.lane(), 8, &[0, 1]);
+    let copies = |peers: &[&Lane], own: &Lane, device| Copies {
+        partition: own.0.clone(),
+        peers: peers.iter().fold(0, |mask, peer| mask | peer.1.bit()),
+        own: own.1.bit(),
+        device,
+    };
+    let asked = [
+        // Rank 2, with nothing of the prompt's start, copies the three blocks ranks 0 and
+        // 1 hold between them in a row, and then finds its own fourth.
+        copies(&[&ranks[0], &ranks[1]], &ranks[2], 0),
+        // From rank 1 alone it copies the first: the third is past a gap, and one probe
+        // does not reach it, nor its own fourth.
+        copies(&[&ranks[1]], &ranks[2], 0),
+        // Rank 3 holds the second block and misses the first. Rank 1 gives it the first,
+        // its own second follows, and rank 1's third is not asked for again: peer blocks
+        // on either side of a block of its own do not make one run.
+        copies(&[&ranks[1]], &ranks[3], 0),
+        // Rank 0, with two blocks, copies rank 1's third; rank 2's fourth follows it only
+        // where rank 2 is a peer too.
+        copies(&[&ranks[1]], &ranks[0], 8),
+        copies(&[&ranks[1], &ranks[2]], &ranks[0], 8),
+        // Nothing to copy past its own blocks: what its device holds stands.
+        copies(&[&ranks[2]], &ranks[0], 8),
+        // A rank of the other partition, walked there in its blocks of 8.
+        copies(&[&other], &lone.lane(), 0),
+        // A rank whose device holds the whole prompt is asked nothing.
+        copies(&[&ranks[0]], &ranks[1], 16),
+    ];
+    assert_eq!(match_groups(&seq, &asked), [16, 4, 8, 12, 16, 8, 16, 16]);
+}
+
+/// A lane's id stays its holder's while anyone holds the holder: a rank that takes a lane
+/// meanwhile gets another, so a walk that keeps the holders of the ranks it reads never
+/// reads a later rank's blocks under an earlier rank's id.
+#[tokio::test]
+async fn a_lane_is_not_given_away_while_its_holder_is_held() {
+    let (ttl, runtime) = (Duration::from_secs(120), tokio::runtime::Handle::current());
+    let partition = Partition::start(4, ttl, &runtime);
+    let status = Arc::new(Mutex::new(SourceStatus::default()));
+    let donor = Arc::new(partition.hold(status.clone()).unwrap());
+    // What a walk keeps of a rank it reads.
+    let kept = donor.clone();
+    let id = kept.lane().1;
+    // The rank is detached: its subscription lets go of the holder.
+    drop(donor);
+    let next: Vec<_> = (0..63)
+        .map(|_| partition.hold(status.clone()).unwrap())
+        .collect();
+    assert!(next.iter().all(|holder| holder.lane().1 != id));
+    assert!(partition.hold(status.clone()).is_none());
+    // Once the walk is done, the writer frees the lane for the next rank.
+    drop(kept);
+    for _ in 0..500 {
+        if let Some(holder) = partition.hold(status.clone()) {
+            assert_eq!(holder.lane().1, id);
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the lane was never freed");
 }
 
 fn resident_bytes() -> u64 {

@@ -10,6 +10,7 @@ import asyncio
 import io
 import threading
 import time
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -213,6 +214,18 @@ def test_legacy_sender_speaks_the_verl_protocol(tmp_path, no_cuda) -> None:
 # --- CUDA IPC across processes -------------------------------------------------
 
 
+def test_direct_send_fences_weight_device_before_export(monkeypatch):
+    calls = []
+    sender = BucketedWeightSender("ipc://unused", bucket_size_mb=1)
+    sender.stats = {"sync_s": 0.0, "ack_s": 0.0}
+    sender.socket = Mock()
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda dev: calls.append(dev))
+    monkeypatch.setattr(bwt, "reduce_tensor", lambda t: calls.append("export"))
+    weight = torch.empty(1)
+    sender._direct_send_large_weight("a", weight)
+    assert calls == [weight.device, "export"]
+
+
 def _gpu_receiver(handle: str, syncs: int, out) -> None:
     torch.cuda.set_device(0)
     try:
@@ -236,6 +249,8 @@ def _gpu_receiver(handle: str, syncs: int, out) -> None:
 def _gpu_weights(seed: int) -> list[tuple[str, torch.Tensor]]:
     g = torch.Generator().manual_seed(seed)
     return [
+        ("first", torch.randn(700_000, generator=g)),
+        ("second", torch.randn(700_000, generator=g)),
         ("a", torch.randn(100_000, generator=g)),
         ("b", torch.randn(150_000, generator=g)),
         ("big", torch.randn(700_000, generator=g)),  # > 2 MB bucket: direct send
@@ -263,15 +278,27 @@ def test_cuda_ipc_two_syncs_with_direct_send(tmp_path, options) -> None:
     sender = BucketedWeightSender(handle, bucket_size_mb=2, **options)
     try:
         for seed in (10, 11):
-            weights = [(n, t.cuda()) for n, t in _gpu_weights(seed)]
-            asyncio.run(sender.async_send_weights(weights))
+            weights = _gpu_weights(seed)
+
+            stream = torch.cuda.Stream()
+
+            def produce(weights, stream):
+                for name, cpu in weights:
+                    if cpu.nbytes <= sender.bucket_size:
+                        yield name, cpu.cuda().neg_()
+                        continue
+                    with torch.cuda.stream(stream):
+                        gpu = cpu.cuda().neg_()
+                    yield name, gpu
+
+            asyncio.run(sender.async_send_weights(produce(weights, stream)))
             status, payload = out.get(timeout=60)
             assert status == "ok", payload
             got = torch.load(io.BytesIO(payload))
-            assert sender.stats["direct"] == 1
+            assert sender.stats["direct"] == 3
             assert sender.buffer is None
             for name, ref in weights:
-                assert torch.equal(got[name], ref.cpu()), name
+                assert torch.equal(got[name], -ref), name
     finally:
         proc.join(timeout=30)
     assert proc.exitcode == 0

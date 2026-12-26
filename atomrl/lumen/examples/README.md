@@ -193,7 +193,7 @@ These four runs need the `zhangdanyangamd/lumen:qwen3-30b-a3b-350x-pretrain26082
 image (Transformer Engine, Megatron-LM core_r0.17) with a mainline AITER and
 FlyDSL >= 0.5.0 mounted over it. `atomrl:lumen-latest` does not work for them.
 They also finished in `rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261125`, which
-already has the pinned AITER and FlyDSL 0.5.0 but needs `MEGATRON_ROOT`. The
+has AITER `c813348ad` and FlyDSL 0.5.0 but needs `MEGATRON_ROOT`. The
 exact setup is in
 [qwen3-30b-a3b, What the runs use](qwen3-30b-a3b/README.md#what-the-runs-use).
 

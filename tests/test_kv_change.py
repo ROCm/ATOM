@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""A command that zeroes, frees or reallocates the KV pool, or commits new
+"""A command that zeroes or frees the KV pool, or commits new
 weights, first preempts what is running and afterwards drops the prefix-cache
 index. Refused, it runs nothing and leaves what was running as it was.
 """
@@ -12,6 +12,7 @@ import queue
 import threading
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
@@ -43,6 +44,7 @@ from atom.model_engine.scheduler import (
     Scheduler,
 )
 from atom.model_engine.sequence import Sequence
+from atom.rollout.async_engine import AsyncLLMEngine
 from atom.sampling_params import SamplingParams
 
 
@@ -125,7 +127,7 @@ def _count_index_drops(monkeypatch, sched):
         ("clear_kv_cache", {}, "kv"),
         ("release_memory", {"tags": ["weights", "kv_cache"]}, "kv"),
         ("release_memory", {}, "kv"),  # no tags: both, as the runner reads it
-        ("resume_memory", {"tags": ["kv_cache"]}, "kv"),
+        ("resume_memory", {"tags": ["kv_cache"]}, None),
         ("release_memory", {"tags": ["weights"]}, None),
         ("start_profile", {}, None),
     ],
@@ -393,6 +395,7 @@ class _Runners:
         refusing=(),
         ranks=1,
         marked=True,
+        features=(),
     ):
         self.unavailable = unavailable or {}
         self.unasked = unasked
@@ -400,6 +403,7 @@ class _Runners:
         self.refusing = set(refusing)
         self.ranks = ranks
         self.marked = marked
+        self.features = features
         self.calls = []
 
     def utility_rpc(self, method, payload, timeout=300.0):
@@ -407,7 +411,9 @@ class _Runners:
             assert not self.unasked, "asked on a sync's path, not at startup"
             return [
                 RpcResult(
-                    payload.request_id, rank, value={"unavailable": self.unavailable}
+                    payload.request_id,
+                    rank,
+                    value={"features": self.features, "unavailable": self.unavailable},
                 )
                 for rank in range(self.ranks)
             ]
@@ -432,13 +438,18 @@ def _manager(engine_count):
     mgr = object.__new__(CoreManager)
     mgr.label = "test-mgr"
     mgr.control_sockets = [object() for _ in range(engine_count)]
+    mgr.pp_size = 1
     mgr._rpc_router = RpcResponseRouter()
     mgr._drain_lock = threading.Lock()
+    mgr._group_command_lock = threading.Lock()
+    mgr._engine_failed = threading.Event()
     mgr._weight_sync_lock = threading.RLock()
     mgr._weight_sync_context = threading.local()
     mgr._weight_sync_dispatch_token = object()
     mgr._rpc_ranks_per_engine = 1
     mgr._weight_syncs_unavailable = {}
+    mgr.max_pool_tokens = None
+    mgr._dp_session_affinity_enabled = False
     return mgr
 
 
@@ -447,33 +458,24 @@ def _wired(schedulers, runners=None):
     *schedulers*, each control message delivered and answered in order."""
     mgr = _manager(len(schedulers))
     engines = [_engine(sched) for sched in schedulers]
-    outs = [queue.Queue() for _ in schedulers]
     runners = runners or [_Runners() for _ in schedulers]
-    handlers = [
-        EngineUtilityHandler(
-            runner,
-            out,
-            label=f"dp{i}",
-            scheduler=sched,
-            # As EngineCore asks at startup.
-            unavailable=(
-                None
-                if runner.unasked
-                else ask_what_runners_cannot_take(runner, f"dp{i}")
-            ),
+    for engine, runner in zip(engines, runners):
+        engine.runner_mgr = runner
+        engine.output_queue = queue.Queue()
+        engine._init_utility_handler(
+            {} if runner.unasked else ask_what_runners_cannot_take(runner, engine.label)
         )
-        for i, (runner, out, sched) in enumerate(zip(runners, outs, schedulers))
-    ]
 
     def send(dp_rank, payload, copy=False):
         _, body = pickle.loads(payload)
         body = dict(body)
         pending = queue.Queue()
         pending.put_nowait((body.pop("cmd"), body))
-        engines[dp_rank]._has_pending_utility = True
-        handlers[dp_rank].process_queue(pending, engines[dp_rank])
-        while not outs[dp_rank].empty():
-            kind, reply = outs[dp_rank].get_nowait()
+        engine = engines[dp_rank]
+        engine._has_pending_utility = True
+        engine.utility_handler.process_queue(pending, engine)
+        while not engine.output_queue.empty():
+            kind, reply = engine.output_queue.get_nowait()
             if kind == "UTILITY_RESPONSE":
                 mgr._route_utility_response(dp_rank, reply)
 
@@ -483,6 +485,161 @@ def _wired(schedulers, runners=None):
 
 def _update(mgr):
     mgr.broadcast_utility_command_sync("update_weights", named_tensors=[], timeout=5)
+
+
+def test_kv_sleep_holds_reprefill_until_kv_wakes():
+    sched, seqs = _running(1)
+    mgr, (engine,) = _wired([sched])
+    send = mgr.broadcast_utility_command_sync
+    send("release_memory", tags=["kv_cache"])
+    assert engine._is_engine_held() and list(sched.waiting) == seqs
+    assert not engine._weight_sync_fenced
+
+    send("pause_generation")
+    send("resume_generation")
+    send("resume_memory", tags=["weights"])
+    _update(mgr)
+    assert engine._is_engine_held()
+
+    send("resume_memory", tags=["kv_cache"])
+    assert not engine._is_engine_held()
+    batch, active = sched.schedule()
+    assert batch.total_seqs_num_prefill == 1 and list(active.values()) == seqs
+
+
+def test_kv_wake_does_not_resume_weights_a_fence_or_a_pause():
+    mgr, (engine,) = _wired([_running(0)[0]])
+    send = mgr.broadcast_utility_command_sync
+    send("release_memory")  # both
+    send("resume_memory", tags=["kv_cache"])
+    assert engine._is_rl_weights_offloaded and engine._weight_sync_fenced
+    _update(mgr)
+    assert engine._is_rl_weights_offloaded and engine._is_engine_held()
+    send("pause_generation")
+    send("resume_memory")
+    assert engine._is_engine_held()
+    send("resume_generation")
+    assert not engine._is_engine_held()
+
+
+def test_partial_kv_release_and_failed_wake_hold_until_every_rank_resumes(monkeypatch):
+    runner = _Runners(ranks=2)
+    mgr, (engine,) = _wired([_running(1)[0]], [runner])
+    send = mgr.broadcast_utility_command_sync
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            runner,
+            "utility_rpc",
+            lambda method, payload, timeout: [
+                RpcResult(payload.request_id, 0, value=True),
+                RpcResult(payload.request_id, 1, error="failed"),
+            ],
+        )
+        for cmd in ("release_memory", "resume_memory"):
+            with pytest.raises(RuntimeError, match="TP rank 1"):
+                send(cmd, tags=["kv_cache"])
+            assert engine._is_engine_held()
+    send("resume_memory")
+    assert not engine._is_engine_held()
+
+
+def test_a_shared_cache_prefill_engine_releases_kv():
+    # An unrestricted runner can release even without scheduler.config.
+    runner = _Runners()
+    mgr, (engine,) = _wired([_running(0, PrefillScheduler)[0]], [runner])
+    mgr.broadcast_utility_command_sync("release_memory", tags=["kv_cache"])
+    assert [cmd for cmd, _ in runner.calls] == ["release_memory"]
+    assert engine._is_engine_held()
+
+
+@pytest.mark.parametrize("scheduler_cls", [Scheduler, PrefillScheduler])
+def test_a_kv_release_the_runners_rule_out_is_refused_without_preemption(scheduler_cls):
+    sched, seqs = _running(1 if scheduler_cls is Scheduler else 0, scheduler_cls)
+    runner = _Runners({"kv_release": "DeepSeek-V4.1's arena"})
+    rollout = AsyncLLMEngine.__new__(AsyncLLMEngine)
+    rollout.core_mgr, (engine,) = _wired([sched], [runner])
+
+    for level in (1, 2):
+        with pytest.raises(
+            RuntimeError, match="cannot release KV memory: DeepSeek-V4.1"
+        ):
+            rollout.sleep(level=level)
+    assert not runner.calls  # No earlier clear, nor a later weight release.
+    assert list(sched.running) == seqs and not engine._is_engine_held()
+    rollout.core_mgr.broadcast_utility_command_sync("release_memory", tags=["weights"])
+    assert [cmd for cmd, _ in runner.calls] == ["release_memory"]
+
+
+def test_prefill_refuses_weight_release_during_a_sync_without_scheduler_config():
+    scheduler, _ = _running(0, PrefillScheduler)
+    runner = _Runners()
+    mgr, (engine,) = _wired([scheduler], [runner])
+    with mgr.weight_sync_session():
+        _bucket(mgr, is_last=False)
+        with pytest.raises(RuntimeError, match="during a weight sync"):
+            mgr.broadcast_utility_command_sync("release_memory", tags=["weights"])
+        _bucket(mgr, is_last=True)
+    assert all(cmd != "release_memory" for cmd, _ in runner.calls)
+    assert not engine._is_engine_held()
+
+
+def test_resident_sleep_can_keep_weights_the_runners_cannot_reload():
+    runner = _Runners({"weight_reload": "unreloadable weights"}, features=())
+    rollout = AsyncLLMEngine.__new__(AsyncLLMEngine)
+    sched, seqs = _running(1)
+    rollout.core_mgr, (engine,) = _wired([sched], [runner])
+    rollout.core_mgr._record_ready_payload(engine._ready_payload())
+    rollout.sleep(level=2)
+    assert [cmd for cmd, _ in runner.calls] == ["release_memory"]
+    assert set(runner.calls[0][1].args[0]) == {"kv_cache", "weights"}
+    rollout.wake_up()
+    assert not engine._is_engine_held()
+    assert list(sched.schedule()[1].values()) == seqs
+
+
+@pytest.mark.parametrize("discard", [False, True])
+def test_missing_release_reply_fences_only_a_possible_discard(monkeypatch, discard):
+    sched, seqs = _running(1)
+    features = ("weight_reload", "weight_release") if discard else ("weight_reload",)
+    runner = _Runners(features=features)
+    mgr, (engine,) = _wired([sched], [runner])
+
+    def late(method, payload, timeout):
+        assert method == "release_memory"
+        return [RpcResult(payload.request_id, 0, error="late release")]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runner, "utility_rpc", late)
+        with pytest.raises(RuntimeError, match="late release"):
+            mgr.broadcast_utility_command_sync("release_memory")
+    assert engine._is_engine_held() and list(sched.waiting) == seqs
+    mgr.broadcast_utility_command_sync("resume_memory")
+    assert engine._is_engine_held() == engine._rl_weights_inconsistent == discard
+    if discard:
+        _update(mgr)
+    assert not engine._is_engine_held()
+    assert list(sched.schedule()[1].values()) == seqs
+
+
+@pytest.mark.parametrize("scheduler_cls", [Scheduler, PrefillScheduler])
+def test_weight_release_refusal_precedes_preemption(scheduler_cls):
+    sched, seqs = _running(1 if scheduler_cls is Scheduler else 0, scheduler_cls)
+    reason = "unreloadable weights"
+    runner = _Runners({"weight_reload": reason, "weight_release": reason})
+    rollout = AsyncLLMEngine.__new__(AsyncLLMEngine)
+    rollout.core_mgr, (engine,) = _wired([sched], [runner])
+    # Bypass the frontend pre-check. Each engine must still refuse locally.
+    for tags in (["weights"], ["kv_cache", "weights"], None):
+        with pytest.raises(RuntimeError, match="cannot reload"):
+            rollout.core_mgr.broadcast_utility_command_sync(
+                "release_memory", **({} if tags is None else {"tags": tags})
+            )
+    assert not runner.calls
+    assert list(sched.running) == seqs and not engine._is_engine_held()
+    assert not engine._weight_sync_fenced
+
+    rollout.sleep(level=1)
+    assert [cmd for cmd, _ in runner.calls] == ["release_memory"]
 
 
 def test_a_refused_update_fences_no_engine(monkeypatch):
@@ -533,31 +690,88 @@ def test_a_sync_the_runners_cannot_reload_is_refused_before_it_writes():
     assert [cmd for r in runners for cmd, _ in r.calls] == [DISCARD_WEIGHT_SYNC_CMD] * 2
 
 
-def test_a_reload_one_pipeline_stage_cannot_take_is_refused_before_the_head_writes():
-    """Each stage refused only what its own runners could not take, and the
-    head runs an update first, so it had written when a later stage refused."""
+def test_a_later_stage_can_veto_a_reload_or_sleep_before_the_head_runs():
     reason = "1 parameter(s) are held in a format a full-precision write cannot produce"
     schedulers = [_running(2)[0], _running(2)[0]]
-    runners = [_Runners(), _Runners({"weight_reload": reason})]
+    runners = [
+        _Runners(features=("weight_reload", "weight_release")),
+        _Runners({"weight_reload": reason, "weight_release": reason}),
+    ]
     mgr, engines = _wired(schedulers, runners)
     mgr.pp_size = 2
-    for runner in runners:  # as each stage's READY reports it
-        mgr._record_ready_payload({"weight_syncs_unavailable": runner.unavailable})
+    for engine in engines:
+        mgr._record_ready_payload(engine._ready_payload())
 
     with pytest.raises(RuntimeError, match="refused before any engine ran it"):
         _update(mgr)
 
+    rollout = AsyncLLMEngine.__new__(AsyncLLMEngine)
+    rollout.core_mgr = mgr
+    with pytest.raises(RuntimeError, match="before releasing anything"):
+        rollout.sleep(level=2)
+
     assert [runner.calls for runner in runners] == [[], []]
-    assert not any(e._weight_sync_fenced or e._rl_weights_inconsistent for e in engines)
+    assert not any(e._is_engine_held() or e._rl_weights_inconsistent for e in engines)
 
 
-def test_an_engine_says_what_its_runners_cannot_take_when_ready():
+def test_checkpoint_ipc_uses_its_own_capability_at_both_gates():
+    runner = _Runners({"weight_reload": "cannot requantize gate.tid2eid"})
+    mgr, (engine,) = _wired([_running(0)[0]], [runner])
+    mgr._record_ready_payload({"weight_syncs_unavailable": runner.unavailable})
+    with mgr.weight_sync_session():
+        for last in (False, True):
+            mgr.broadcast_utility_command_sync(
+                "update_weights_ipc", is_checkpoint_format=True, is_last=last, timeout=5
+            )
+        # A full-precision update asks for the full-precision reload, which
+        # the runners' report refuses: CoreManager refuses it before sending.
+        with pytest.raises(RuntimeError, match="gate.tid2eid"):
+            mgr.broadcast_utility_command_sync("update_weights_ipc", timeout=5)
+    assert [method for method, _ in runner.calls] == ["update_weights_from_ipc"] * 2
+    assert all(payload.kwargs["is_checkpoint_format"] for _, payload in runner.calls)
+    assert not (engine._weight_sync_fenced or engine._rl_weights_inconsistent)
+
+
+@pytest.mark.parametrize("ready", [True, False])
+def test_checkpoint_refusal_before_writing_at_manager_or_engine(ready):
+    runner = _Runners({"checkpoint_format_weight_update": "unsupported layout"})
+    mgr, (engine,) = _wired([_running(2)[0]], [runner])
+    if ready:
+        mgr._record_ready_payload({"weight_syncs_unavailable": runner.unavailable})
+    with pytest.raises(RuntimeError, match="unsupported layout"):
+        mgr.broadcast_utility_command_sync(
+            "update_weights_ipc", is_checkpoint_format=True, timeout=5
+        )
+    assert [cmd for cmd, _ in runner.calls] == (
+        [] if ready else [DISCARD_WEIGHT_SYNC_CMD]
+    )
+    assert len(engine.scheduler.running) == 2
+    assert not (engine._weight_sync_fenced or engine._rl_weights_inconsistent)
+
+
+@pytest.mark.parametrize("cmd", ["update_weights", "update_weights_shm"])
+def test_a_checkpoint_format_flag_on_another_update_is_not_read(cmd):
+    """Only an IPC bucket carries the checkpoint's own tensors: a direct or
+    SHM update with the flag is checked, and sent, as a full-precision one."""
+    runner = _Runners({"checkpoint_format_weight_update": "pipeline_parallel_size=2"})
+    mgr, (engine,) = _wired([_running(0)[0]], [runner])
+    mgr._record_ready_payload({"weight_syncs_unavailable": runner.unavailable})
+    mgr.broadcast_utility_command_sync(cmd, is_checkpoint_format=True, timeout=5)
+    ((_, payload),) = runner.calls
+    assert "is_checkpoint_format" not in payload.kwargs
+    assert not (engine._weight_sync_fenced or engine._rl_weights_inconsistent)
+
+
+def test_an_engine_says_what_a_prefix_resume_needs_when_ready():
+    """DP routing's process builds no BlockManager: the engine sends it."""
     core = object.__new__(EngineCore)
-    core.scheduler = None
-    core._weight_syncs_unavailable = {"weight_reload": "MLA"}
+    block_manager = SimpleNamespace(max_pool_tokens=64, prefix_resume="resume")
+    core.scheduler = SimpleNamespace(block_manager=block_manager)
+    core.utility_handler = EngineUtilityHandler(None, None)
 
     assert core._ready_payload() == {
-        "weight_syncs_unavailable": {"weight_reload": "MLA"}
+        "max_pool_tokens": 64,
+        "prefix_resume": "resume",
     }
 
 
@@ -679,7 +893,8 @@ class _Replies:
         self.mgr, self.engine_index = mgr, engine_index
 
     def put_nowait(self, item):
-        if item[0] == "UTILITY_RESPONSE":
+        # The output loop exits as soon as it sends SHUTDOWN.
+        if item[0] == "UTILITY_RESPONSE" and not self.mgr._engine_failed.is_set():
             self.mgr._route_utility_response(self.engine_index, item[1])
 
 
@@ -709,6 +924,12 @@ def _bucket(mgr, *, is_last):
     )
 
 
+def _stage_settled(mgr):
+    """Stage 1 replies before it records a command's effect. It runs commands
+    in order, so its reply to a later one means the earlier one is recorded."""
+    mgr._broadcast_and_wait("is_sleeping", 5, _ranks=[1])
+
+
 @contextlib.contextmanager
 def _pipeline(sched, *, stage_runs=True):
     """A PP=2 engine under a real CoreManager: the head's commands are run in
@@ -727,14 +948,16 @@ def _pipeline(sched, *, stage_runs=True):
         engine._pp_kv_aggregator = None
         engine._has_pending_utility = False
     head._in_flight = deque()
-    head._defer_prefix_hash = False
+    head._pending_prefix_hash = deque()
+    head._defer_prefix_hash = sched.block_manager.enable_prefix_caching
     head.runner_mgr = _StageRunners()
     head.output_queue = queue.Queue()
     head._poll_kv_transfer_progress = lambda: None
     head._poll_dynamic_chunking_calibration = lambda: None
     head._advance_idle_kv_transfer = lambda dispatch_new=True: None
-    head_out = queue.Queue()
-    head_handler = EngineUtilityHandler(_Runners(), head_out, scheduler=sched)
+    head.utility_handler = EngineUtilityHandler(
+        _Runners(), head.output_queue, scheduler=sched
+    )
     stage.runner_mgr = _StageRunners()
     stage.utility_handler = EngineUtilityHandler(
         stage.runner_mgr, _Replies(mgr, 1), label="stage1", scheduler=stage.scheduler
@@ -757,9 +980,9 @@ def _pipeline(sched, *, stage_runs=True):
         pending = queue.Queue()
         pending.put_nowait((cmd, body))
         head._has_pending_utility = True
-        head_handler.process_queue(pending, head)
-        while not head_out.empty():
-            kind, reply = head_out.get_nowait()
+        head.utility_handler.process_queue(pending, head)
+        while not head.output_queue.empty():
+            kind, reply = head.output_queue.get_nowait()
             if kind == "UTILITY_RESPONSE":
                 mgr._route_utility_response(0, reply)
 
@@ -782,7 +1005,8 @@ def _pipeline(sched, *, stage_runs=True):
         stop.set()
         if thread.is_alive():
             thread.join(timeout=5)
-    assert not errors
+    if errors:
+        raise errors[0]
 
 
 def _prefilling():
@@ -793,6 +1017,7 @@ def _prefilling():
             max_model_len=256,
             max_num_batched_tokens=16,
             pipeline_parallel_size=2,
+            enable_prefix_caching=True,
         )
     )
     sched.add(Sequence(list(range(10, 110)), 4, SamplingParams(max_tokens=4)))
@@ -803,7 +1028,8 @@ def test_the_pp_head_waits_for_middle_chunks_the_last_stage_has_not_run():
     """A middle chunk has no output, so only its ack shows the head that the
     last stage has run it. Retired on sending, the chunks left the head's
     pipeline looking empty while stage 1 had yet to run them."""
-    with _pipeline(_prefilling(), stage_runs=False) as (_, head, stage, wire):
+    sched = _prefilling()
+    with _pipeline(sched, stage_runs=False) as (mgr, head, stage, wire):
         head._pp_head_step()
         assert wire.metadata.qsize() == 2
 
@@ -811,8 +1037,18 @@ def test_the_pp_head_waits_for_middle_chunks_the_last_stage_has_not_run():
             head._drain_pipeline(time.monotonic() + 0.2)
 
         stage.run()
-        head._drain_pipeline(time.monotonic() + 5)
+        send = mgr.broadcast_utility_command_sync
+        send("release_memory", tags=["kv_cache"], timeout=5)
         assert not head._in_flight and wire.metadata.empty()
+        send("resume_memory", tags=["kv_cache"], timeout=5)
+
+        # The same sequence now owns a new block table. Filing its two old
+        # chunks here would give a follower 32 cached tokens after only 16.
+        batch, seqs = sched.schedule()
+        head._flush_pending_prefix_hashes()
+        sched.register_prefill_hashes(batch, seqs.values())
+        follower = Sequence(list(range(10, 50)), 4, SamplingParams(max_tokens=4))
+        assert sched.block_manager.can_allocate(follower) == 4
 
 
 def test_a_later_stage_fenced_by_a_sync_forwards_nothing():
@@ -840,6 +1076,8 @@ def test_a_pp_sync_empties_the_pipeline_before_the_later_stage_fences():
             _bucket(mgr, is_last=False)
             assert not head._in_flight
             assert stage._weight_sync_fenced
+            with pytest.raises(RuntimeError, match="during a weight sync"):
+                mgr.broadcast_utility_command_sync("release_memory")
             _bucket(mgr, is_last=True)
 
     assert not (head._weight_sync_fenced or stage._weight_sync_fenced)
@@ -851,15 +1089,184 @@ def test_a_pp_sync_empties_the_pipeline_before_the_later_stage_fences():
     ]
 
 
-def test_the_pp_head_empties_the_pipeline_before_a_kv_change():
+def test_pp_sleep_drains_the_pipeline_and_wake_reaches_all_stages_together():
     sched, _ = _running(2)
     with _pipeline(sched) as (mgr, head, stage, wire):
+        send = mgr.broadcast_utility_command_sync
         _launch(head, wire, req_id=7)
+        send("resume_memory", timeout=5)
+        assert "resume_memory" not in stage.received and head._in_flight
 
-        mgr.broadcast_utility_command_sync("clear_kv_cache", timeout=5)
-
+        send("release_memory", timeout=5)
         assert not head._in_flight and not sched.running
-        assert stage.received == ["clear_kv_cache"]
+        assert mgr._utility_phases("resume_memory", {}) == [range(2)]
+        send("resume_memory", tags=["kv_cache"], timeout=5)
+        assert head._is_rl_weights_offloaded
+        send("resume_memory", tags=["weights"], timeout=5)
+    assert stage.received.count("resume_memory") == 2
+    for engine in (head, stage):
+        assert not engine._is_rl_kv_offloaded and not engine._is_rl_weights_offloaded
+
+
+def test_pp_head_waits_for_downstream_wake_reply_before_restarting(monkeypatch):
+    sched, seqs = _running(1)
+    with _pipeline(sched) as (mgr, head, stage, _):
+        send = mgr.broadcast_utility_command_sync
+        send("release_memory", tags=["kv_cache"], timeout=5)
+
+        def late_reply(method, payload, timeout):
+            assert timeout > 0  # TP dispatch must still enqueue the vote.
+            return [RpcResult(payload.request_id, 0, error="late reply")]
+
+        with monkeypatch.context() as patch:
+            # The command arrives after the coordinator's wall-clock deadline.
+            patch.setattr(
+                "atom.model_engine.engine_utility.time",
+                SimpleNamespace(time=lambda: float("inf"), monotonic=time.monotonic),
+            )
+            patch.setattr(stage.runner_mgr, "utility_rpc", late_reply)
+            with pytest.raises(RuntimeError, match="late reply"):
+                send("resume_memory", tags=["kv_cache"], timeout=5)
+        # The head has a pending wake. A stale confirmation cannot finish it.
+        with pytest.raises(RuntimeError, match="no matching pipeline wake"):
+            mgr._broadcast_and_wait("finish_pp_wake", 5, _ranks=[0], wake_id="stale")
+        assert head._is_engine_held() and stage._is_engine_held()
+        send("resume_memory", tags=["kv_cache"], timeout=5)
+    assert not head._is_engine_held() and not stage._is_engine_held()
+    batch, active = sched.schedule()
+    assert batch.total_seqs_num_prefill == 1 and list(active.values()) == seqs
+
+
+@pytest.mark.parametrize("error", [RuntimeError, KeyboardInterrupt])
+def test_partial_pipeline_wake_send_stops_the_engine(monkeypatch, error):
+    with _pipeline(_running(1)[0]) as (mgr, head, stage, _):
+        call = mgr.broadcast_utility_command_sync
+        call("release_memory", tags=["kv_cache"])
+        send = mgr._send_control
+        stopped = []
+        reached = []
+        failure = error("stage unreachable")
+
+        def fail_after_head(rank, payload, copy=False):
+            _, args = pickle.loads(payload)
+            if args["cmd"] == "resume_memory":
+                if rank == 1:
+                    raise failure
+                reached.append(rank)
+            send(rank, payload, copy=copy)
+
+        monkeypatch.setattr(mgr, "_send_control", fail_after_head)
+        monkeypatch.setattr(mgr, "close", lambda: stopped.append(True))
+        with pytest.raises(error) as caught:
+            call("resume_memory", tags=["kv_cache"])
+        assert caught.value is failure and stopped == [True] and reached == [0]
+        assert head._is_engine_held() and stage._is_engine_held()
+        with pytest.raises(RuntimeError, match="restart the engine"):
+            call("resume_memory", tags=["kv_cache"])
+        assert "resume_memory" not in stage.received
+
+
+@pytest.mark.parametrize("error", [MemoryError, KeyboardInterrupt])
+def test_pipeline_wake_fails_if_a_stage_cannot_dispatch_to_workers(monkeypatch, error):
+    failure = error("worker queue unavailable")
+    stopped = []
+
+    def fail(method, payload, timeout):
+        assert method == "resume_memory"
+        raise failure
+
+    # The stage itself receives the command, but its workers never vote.
+    with pytest.raises(error) as caught, _pipeline(_running(1)[0]) as pipeline:
+        mgr, head, stage, _ = pipeline
+        send = mgr.broadcast_utility_command_sync
+        send("release_memory", tags=["kv_cache"], timeout=5)
+        monkeypatch.setattr(stage.runner_mgr, "utility_rpc", fail)
+        monkeypatch.setattr(stage, "_send_engine_dead", mgr._engine_failed.set)
+        monkeypatch.setattr(mgr, "close", lambda: stopped.append(True))
+        with pytest.raises(RuntimeError, match="restart the engine"):
+            send("resume_memory", timeout=5)
+        assert stopped == [True] and head._is_engine_held() and stage._is_engine_held()
+        with pytest.raises(RuntimeError, match="restart the engine"):
+            send("resume_memory", timeout=5)
+        assert stage.received.count("resume_memory") == 1
+    assert caught.value is failure
+
+
+def test_pp_sleep_and_wake_wait_for_the_previous_confirmation(monkeypatch):
+    sched, _ = _running(1)
+    with _pipeline(sched) as (mgr, head, stage, _):
+        send = mgr.broadcast_utility_command_sync
+        rollout = AsyncLLMEngine.__new__(AsyncLLMEngine)
+        rollout.core_mgr = mgr
+        rollout.config = sched.config
+        rollout.sleep(level=2)
+        assert stage.received == ["release_memory"]
+        broadcast = mgr._broadcast_and_wait
+        reached_finish, allow_finish = threading.Event(), threading.Event()
+
+        def delay_finish(cmd, *args, **kwargs):
+            if cmd == "finish_pp_wake" and not reached_finish.is_set():
+                reached_finish.set()
+                assert allow_finish.wait(timeout=5)
+            return broadcast(cmd, *args, **kwargs)
+
+        monkeypatch.setattr(mgr, "_broadcast_and_wait", delay_finish)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(send, "resume_memory", tags=["kv_cache"], timeout=5)
+            try:
+                assert reached_finish.wait(timeout=5)
+                sent = list(stage.received)
+                for cmd in ("release_memory", "resume_memory"):
+                    with pytest.raises(
+                        RuntimeError, match="previous pipeline sleep or wake"
+                    ):
+                        send(cmd, tags=["weights"], timeout=0.1)
+                assert stage.received == sent
+                assert head._is_rl_kv_offloaded
+                second = pool.submit(send, "resume_memory", tags=["weights"], timeout=5)
+            finally:
+                allow_finish.set()
+            first.result(timeout=5)
+            second.result(timeout=5)
+        _stage_settled(mgr)
+        for engine in (head, stage):
+            assert not engine._is_rl_kv_offloaded
+            assert not engine._is_rl_weights_offloaded
+            assert engine._is_engine_held()
+        # A complete weight sync lifts the remaining fence after level-2 sleep.
+        _bucket(mgr, is_last=True)
+        _stage_settled(mgr)
+        for engine in (head, stage):
+            assert not engine._is_engine_held()
+        assert sched.schedule()[0].total_seqs_num_prefill == 1
+
+
+def test_pp_wake_cannot_report_success_for_a_stage_still_asleep():
+    with _pipeline(_running(0)[0]) as (mgr, _, _, _):
+        mgr._broadcast_and_wait("release_memory", 5, _ranks=[1], tags=["kv_cache"])
+        with pytest.raises(RuntimeError, match="later stage is asleep"):
+            mgr.broadcast_utility_command_sync("resume_memory", timeout=5)
+
+
+def test_an_interrupt_while_dispatching_outside_a_pipeline_wake_propagates(monkeypatch):
+    runner = _Runners()
+    mgr, _ = _wired([_running(1)[0]], [runner])
+    failure = KeyboardInterrupt("interrupted while dispatching")
+
+    def fail(method, payload, timeout):
+        raise failure
+
+    monkeypatch.setattr(runner, "utility_rpc", fail)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        mgr.broadcast_utility_command_sync("release_memory", tags=["kv_cache"])
+    assert caught.value is failure
+
+
+def test_wake_reports_a_failed_worker_without_waiting_for_a_reply():
+    mgr = _manager(1)
+    mgr._send_control = lambda *_args, **_kwargs: mgr._engine_failed.set()
+    with pytest.raises(RuntimeError, match="worker stopped during memory wake"):
+        mgr.broadcast_utility_command_sync("resume_memory", timeout=5)
 
 
 def test_a_command_the_pp_head_refuses_reaches_no_later_stage():
@@ -881,19 +1288,21 @@ def test_a_command_the_pp_head_refuses_reaches_no_later_stage():
         )
 
 
-def test_a_pause_the_pp_head_refuses_reaches_no_later_stage():
-    """A later stage that paused would hold, and forward nothing the head sent."""
+@pytest.mark.parametrize(
+    "cmd,args",
+    [("pause_generation", {"mode": "keep"}), ("release_memory", {"tags": ["weights"]})],
+)
+def test_a_hold_the_pp_head_refuses_reaches_no_later_stage(cmd, args):
+    """A held later stage cannot forward the batch the head already sent."""
     sched, _ = _running(2)
     with _pipeline(sched, stage_runs=False) as (mgr, head, stage, wire):
         _launch(head, wire, req_id=7)
 
         with pytest.raises(RuntimeError, match="still in the pipeline"):
-            mgr.broadcast_utility_command_sync(
-                "pause_generation", mode="keep", timeout=1
-            )
+            mgr.broadcast_utility_command_sync(cmd, timeout=1, **args)
 
         assert stage.received == []
-        assert not (head._generation_paused or stage._generation_paused)
+        assert not head._is_engine_held() and not stage._is_engine_held()
 
 
 def test_a_command_that_leaves_weights_and_kv_alone_reaches_every_stage():

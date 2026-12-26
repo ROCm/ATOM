@@ -137,7 +137,7 @@ def test_image_sources_produce_the_same_image(tmp_path, source_kind, image_modul
     inputs = normalize_multimodal_data({"image": sources[source_kind]})
     media = load_multimodal_data(inputs, MediaLoader())
     loaded = media["image"][0]
-    # The decoded mode is kept: color conversion is the processor's.
+    # The loader keeps the decoded mode: color conversion comes later.
     assert loaded.mode == "RGBA"
     assert loaded.size == (2, 3)
     assert loaded.getpixel((0, 0)) == (10, 20, 30, 128)
@@ -440,3 +440,87 @@ def test_kimi_rendered_prompt_reports_required_conversation_before_loading():
             "prompt",
             {"image": "unused.png"},
         )
+
+
+def test_transparency_is_put_over_white():
+    """A transparent pixel whose color is gone (zero) is white, whether alpha
+    is a band or a palette's, an 8-bit gray or bilevel key: dropping the alpha
+    would show black. A kept color shows, as the references show it. A 16-bit
+    key is not one, as for the HF processors; an RGB image is handed on as is."""
+    from PIL import Image
+
+    from atom.multimodal.media.image import over_white
+
+    def page(mode, ground, ink, **info):
+        image = Image.new(mode, (8, 6), ground)
+        image.paste(ink, (2, 2, 6, 4))
+        image.info.update(info)
+        return image
+
+    def white(ink):
+        return page("RGB", (255, 255, 255), ink).tobytes()
+
+    red = (200, 30, 30)
+    rgba = page("RGBA", (0, 0, 0, 0), (*red, 255))
+    palette = page("P", 0, 1, transparency=0)
+    palette.putpalette([0, 0, 0, *red])
+    paletted = page("PA", (0, 0), (1, 255))
+    paletted.putpalette([0, 0, 0, *red])
+    for image, ink in (
+        (rgba, red),
+        (rgba.convert("RGBa"), red),
+        (palette, red),
+        (paletted, red),
+        (page("LA", (0, 0), (90, 255)), (90, 90, 90)),
+        (page("L", 0, 90, transparency=0), (90, 90, 90)),
+        (page("1", 0, 1, transparency=0), (255, 255, 255)),
+    ):
+        out = over_white(image)
+        assert (out.mode, out.tobytes()) == ("RGB", white(ink)), image.mode
+    # The color under the transparent pixels kept (not all zero): the alpha
+    # is dropped, as the reference processors do.
+    kept = page("RGBA", (200, 200, 200, 0), (*red, 255))
+    assert over_white(kept).tobytes() == kept.convert("RGB").tobytes()
+    # No pixel fully transparent: no color is gone, the alpha is dropped.
+    faint = page("RGBA", (0, 128, 255, 1), (*red, 255))
+    assert over_white(faint).tobytes() == faint.convert("RGB").tobytes()
+    keyed = page("P", 0, 1, transparency=0)
+    keyed.putpalette([90, 90, 90, *red])
+    assert over_white(keyed).tobytes() == keyed.convert("RGB").tobytes()
+    deep = page("I;16", 0, 0, transparency=0)
+    assert over_white(deep).tobytes() == deep.convert("RGB").tobytes()
+    rgb = page("RGB", 0, red)
+    assert over_white(rgb) is rgb
+
+
+def test_every_builder_but_kimi_reads_transparency_through_over_white(monkeypatch):
+    """Kimi-K3's processor composites over its own chessboard after its
+    resize; every other builder's processor would drop the alpha, so it is
+    handed the image through ``over_white`` (over white where the color under
+    the transparency is gone): a registered one, or Qwen's fallback."""
+    from PIL import Image
+
+    from atom.multimodal import processing, registry
+
+    seen = []
+
+    def builder(_config, _processor, _prompt, images, _kwargs, tools=None):
+        seen.extend(images)
+        return [], {}
+
+    monkeypatch.setattr(
+        processing, "get_multimodal_input_builder", lambda *_a, **_k: builder
+    )
+    clear = Image.new("RGBA", (4, 4), (0, 0, 0, 0))
+    architectures = [*registry._MULTIMODAL_ARCH_TO_INPUT_BUILDER, "Qwen9Unknown"]
+    for architecture in architectures:
+        prepare_multimodal_inputs(
+            config(architecture), None, chat({"type": "image"}), {"image": clear}
+        )
+    read = {a: (i.mode, i.getpixel((0, 0))) for a, i in zip(architectures, seen)}
+    assert read.pop("KimiK3ForConditionalGeneration") == ("RGBA", (0, 0, 0, 0))
+    assert set(read.values()) == {("RGB", (255, 255, 255))}
+    # A rendered prompt, which only the fallback takes, too.
+    seen.clear()
+    prepare_multimodal_inputs(config(), None, "<|image_pad|>", {"image": clear})
+    assert (seen[0].mode, seen[0].getpixel((0, 0))) == ("RGB", (255, 255, 255))

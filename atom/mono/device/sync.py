@@ -11,14 +11,14 @@ from dataclasses import dataclass, replace
 
 import flydsl.expr as fx
 from aiter.ops.flydsl.kernels import buffer_ops as bo
-from flydsl._mlir.dialects import llvm
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
 from atom.mono.device.ops import (
-    LaneAddr,
+    LaneTableAddr,
     ballot,
     bf16_pair,
+    keep_issued,
     memrealtime,
     rsrc,
     traced,
@@ -57,11 +57,9 @@ def _spin_first(load_all, pending, between):
     check stays out of the retry loop (a loop phi of a load still in flight
     waits for every load). -> (values, ``between()``'s result)."""
     v = load_all()
-    # side-effecting empty asm on both sides of ``between``: the scheduler
-    # moves no load across it (it hoisted the weights above the first pass)
-    llvm.InlineAsmOp(None, [], "", "", has_side_effects=True)
+    keep_issued()
     extra = between()
-    llvm.InlineAsmOp(None, [], "", "", has_side_effects=True)
+    keep_issued()
     if pending(v):
         v = _spin(load_all, pending)
     return v, extra
@@ -168,11 +166,11 @@ class Addr:
         return self.offset + nbytes
 
     def read_base(self):
-        """This address with a lane-table base (``LaneAddr``) read here into
-        SGPRs, before a branch whose accesses would otherwise read a table
+        """This address with a lane-table base (``LaneTableAddr``) read here
+        into SGPRs, before a branch whose accesses would otherwise read a table
         written over under the branch's partial exec mask (the mono LM
         head's fans)."""
-        if const_expr(isinstance(self.base, LaneAddr)):
+        if const_expr(isinstance(self.base, LaneTableAddr)):
             return replace(self, base=self.base.address())
         return self
 
@@ -283,6 +281,11 @@ class Mailbox:
     def _noted(self, a, kind):
         return _noted(a, kind, self.epoch is not None)
 
+    @staticmethod
+    def next_tag(count):
+        """Advance a launch count or tag, reserving zero for an empty mailbox."""
+        return (count & fx.Int32(0x7FFFFFFF)) + fx.Int32(1)
+
     @classmethod
     def of_launch(cls, tag, diag=None, region_ids=None) -> Mailbox:
         """The mailbox of a launch tagged ``tag`` (traced Int32, nonzero, a
@@ -341,25 +344,14 @@ class Mailbox:
         vals = [fx.Int32(word), fx.Int32(self.tag) | (code << 16)]
         self._store(a, _word(a, i, 1), fx.Vector.from_elements(vals, fx.Int32))
 
-    def spin(self, a, index, load_all, pending, between=None):
-        """Re-issue ``load_all`` until ``pending`` clears: a wait in region
-        ``a`` (its word ``index``), bounded and named in a debug build's
-        report like every pair's (``poll``). A wait on plain words (counts
-        that say themselves when they are in) comes this way too. With
-        ``between``: its loads issued after the first pass, before the first
-        check (``_spin_first``; a debug build issues them after the wait) ->
-        (values, its result)."""
-        if const_expr(between is not None and self.diag is None):
-            return _spin_first(load_all, pending, between)
+    def spin(self, a, index, load_all, pending):
+        """Re-issue ``load_all`` until ``pending`` clears. A debug build bounds
+        the wait and records region ``a`` and word ``index`` on expiry."""
         if const_expr(self.diag is None):
-            v = _spin(load_all, pending)
-        else:
-            rid = self.region_ids.get(a.region, -1)
-            # the record names the wait by the static tag (``static_tag``)
-            v = _spin_bounded(load_all, pending, self.diag, rid, index, self.static_tag)
-        if const_expr(between is not None):
-            return v, between()
-        return v
+            return _spin(load_all, pending)
+        rid = self.region_ids.get(a.region, -1)
+        # the record names the wait by the static tag (``static_tag``)
+        return _spin_bounded(load_all, pending, self.diag, rid, index, self.static_tag)
 
     def poll_coded(self, specs):
         """``poll`` of ``specs`` in one batch, pairs ``put_coded`` stored: stale
@@ -413,7 +405,8 @@ class Mailbox:
         All pairs are re-loaded together while any tag is stale, so a batch costs
         one round trip after its last producer lands. Returns the value words;
         with ``between`` (one batch) also its result, its loads issued after the
-        first pass (``spin``)."""
+        first pass and before its check (``_spin_first``). A debug build
+        issues them after the bounded wait."""
         assert between is None or 0 < len(specs) <= batch
         if const_expr(len(specs) == 0):
             return []
@@ -455,9 +448,12 @@ class Mailbox:
 
         first = specs[0][1]
         first = first.q * 2 if isinstance(first, Quad) else first
-        v = self.spin(specs[0][0], first, load_all, pending, between)
-        if const_expr(between is not None):
-            v, extra = v
+        if const_expr(between is not None and self.diag is None):
+            v, extra = _spin_first(load_all, pending, between)
+        else:
+            v = self.spin(specs[0][0], first, load_all, pending)
+            if const_expr(between is not None):
+                extra = between()
         outs, e = [], 0
         for _, _, n in specs:
             outs.append([v[e + 2 * q] for q in range(n)])
@@ -508,27 +504,36 @@ class Mailbox:
         v = self.spin(specs[0][0], specs[0][1], load_all, pending)
         return [(v[2 * k], v[2 * k + 1]) for k in range(len(specs))]
 
-    def each_lane_poll(self, a, index, live):
+    def each_lane_poll(self, a, index, live, pairs=1):
         """Up to a wave's lanes' worth of mailboxes awaited as one, for the
-        caller's own wait: each lane's pair ``index`` (traced, the lane's own)
-        of region ``a``, one load a lane, pending while a lane where ``live``
-        holds lacks this launch's tag (a ballot, so the wait is the wave's
-        whatever the count); a lane not ``live`` loads its pair, never waited
-        on. Nothing a mailbox stays in scalar registers, as ``poll``'s specs
-        do. -> ``(load_all, pending)``, the caller's to spin on: ``load_all()``
-        loads the lane's pair, ``pending(pair)`` says whether to load again."""
+        caller's own wait: each lane's ``pairs`` pairs (1 or 2) from pair
+        ``index`` (traced, the lane's own) of region ``a``, one load a lane,
+        pending while a lane where ``live`` holds lacks this launch's tag in
+        any of them (a ballot, so the wait is the wave's whatever the
+        count); a lane not ``live`` loads its pairs, never waited on.
+        Nothing a mailbox stays in scalar registers, as ``poll``'s specs do.
+        -> ``(load_all, pending)``, the caller's to spin on: ``load_all()``
+        loads the lane's pairs, ``pending(pairs)`` says whether to load
+        again."""
         base = self._noted(a, "poll")
-        at, cm, tag = _pair_word(a, index), a.cache_modifier, self.tag
+        at, cm, tag = _pair_word(a, index, pairs), a.cache_modifier, self.tag
 
         def load_all():
             return fx.Vector(
                 bo.buffer_load(
-                    rsrc(base), at, vec_width=2, dtype=T.i32, cache_modifier=cm
+                    rsrc(base),
+                    at,
+                    vec_width=2 * pairs,
+                    dtype=T.i32,
+                    cache_modifier=cm,
                 )
             )
 
         def pending(v):
-            return ballot((v[1] != tag) & live) != 0
+            stale = v[1] != tag
+            for e in range_constexpr(3, 2 * pairs, 2):
+                stale = stale | (v[e] != tag)
+            return ballot(stale & live) != 0
 
         return load_all, pending
 
@@ -544,3 +549,15 @@ def publish(put, a, i, v, who):
     gpu.barrier()
     if who:
         put(a, i, v)
+
+
+@traced
+def publish_all(put, destinations, index, value, leader):
+    """Drain stores once. Resolve each peer address with the full wave active
+    before narrowing EXEC to the publishing thread."""
+    vector_memory_landed()
+    gpu.barrier()
+    for destination in destinations:
+        address = destination.read_base()
+        if leader:
+            put(address, index, value)

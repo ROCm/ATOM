@@ -135,3 +135,15 @@ def test_sizes_must_be_positive():
         DraftQSlots(0, ROWS_PER_SLOT)
     with pytest.raises(ValueError):
         DraftQSlots(4, 0)
+
+
+def test_an_expired_slot_reads_the_sentinel_and_is_claimed_again():
+    """`expire` drops each slot's owner, which then reads -1, and frees the
+    slot for the next new request; other owners and unowned slots keep."""
+    s = DraftQSlots(3, ROWS_PER_SLOT)
+    a, b = bases(s, ["a", "b"], claim=True)
+    s.expire([a // ROWS_PER_SLOT, 2])
+    assert bases(s, ["a", "b"], claim=False) == [-1, b]
+    assert "a" not in s and len(s) == 1
+    bases(s, ["c", "d"], claim=True)
+    assert len(s) == 3 and "b" in s

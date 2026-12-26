@@ -543,7 +543,7 @@ pub const METRIC_INVENTORY: &[MetricSpec] = &[
     MetricSpec {
         name: names::SESSION_REBALANCE_PROMPT_TOKENS_TOTAL,
         kind: MetricKind::Counter,
-        help: "Prompt tokens of dp_sticky session requests moved by --dp-sticky-migrate-gap in a decode or regular pool, by pool, counted on HTTP routers when the moved request is sent: the prefix the old worker's cache held, sent or recomputed again. A prefill-pool rebalance does not add to it",
+        help: "Prompt tokens of dp_sticky session requests moved by --dp-sticky-migrate-gap in a decode or regular pool, by pool, counted on HTTP routers when the moved request is sent: the moved request's prompt tokens, which can be fewer than the prefix left behind. A prefill-pool rebalance does not add to it",
         status: MetricStatus::Active,
     },
     MetricSpec {

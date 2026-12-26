@@ -19,18 +19,14 @@ VLLM_MORI_LAUNCH_CONFIG_TOKEN_THRESHOLD = 4096
 def get_sglang_server_args():
     """Read SGLang operator ServerArgs (raw input record).
 
-    Prefer ``runtime_context.get_server_args()``. This is the operator's
-    *input*, not resolution-decided values. Fields known to diverge after
-    resolution include ``mem_fraction_static`` (``get_schedule()``),
+    ``runtime_context.get_server_args()`` is the operator's *input*, not
+    resolution-decided values. Fields known to diverge after resolution
+    include ``mem_fraction_static`` (``get_schedule()``),
     ``attention_backend`` (``get_exec().kernel``), ``max_running_requests``,
     and ``context_length``. Callers that need the in-effect value should
     read the corresponding namespace bag.
     """
-    try:
-        from sglang.srt.runtime_context import get_server_args
-    except ImportError:
-        # Only ≤0.5.18 lacks runtime_context.get_server_args.
-        from sglang.srt.server_args import get_global_server_args as get_server_args
+    from sglang.srt.runtime_context import get_server_args
 
     return get_server_args()
 

@@ -132,9 +132,13 @@ starts inside an inline reasoning block, it remains unconstrained until its
 configured end marker, also inside speculative prefixes: a marker that is one
 special token of the vocabulary ends reasoning as that token, and the reasoning
 may not spell it out as text; a marker that is text is recognized across
-alternative tokenizations. Otherwise JSON is constrained immediately. Framed/multiple-
-transition reasoning dialects such as Kimi-K3 are rejected before worker admission
-until their complete channel framing is supported. Target logits are masked before sampling. For speculative
+alternative tokenizations. Otherwise JSON is constrained immediately. On a
+framed reasoning dialect (Kimi-K3) the request's grammar is the tool parser's
+grammar of the whole message: reasoning stays free and the JSON must fill the
+response channel. A framed dialect whose parser declares no such grammar,
+`/v1/responses` (whose `text.format` does not reach the prompt) and the gRPC
+route behind the Rust frontend (which renders the reply with its frames) are
+rejected before worker admission. Target logits are masked before sampling. For speculative
 decoding each verification row uses the grammar state after its proposed draft
 prefix; rejected drafts never advance the committed state. The implementation
 bridges deferred output delivery with persistent request state and incremental
@@ -165,8 +169,11 @@ With a DSML parser, normal function tools can accompany Chat `response_format`
 or Responses `text.format`. The grammar admits the parser's canonical function
 envelope or a schema-conforming answer. Required/named choices select the tool
 branch; `tool_choice="none"` selects JSON text. Function-only turns have no
-response text to validate; subsequent text answers remain constrained. Other
-tool parser formats, pipeline parallelism, P/D handoff,
+response text to validate; subsequent text answers remain constrained. With the
+Kimi-K3 parser the same holds inside its channels: the response before calls
+may be empty, a reply without calls must be the JSON, and calls follow the K3
+tool-call grammar (which may admit an argument its schema forbids); strict
+function tools are rejected there on `/beta` (below). Other tool parser formats, pipeline parallelism, P/D handoff,
 multimodal input, custom stop strings, and `ignore_eos` remain unsupported with
 constraints. Synthetic forced acceptance is also rejected. No image
 implementation is included.
@@ -219,15 +226,63 @@ must distinguish enabled-request overhead from disabled-request regression and
 compare matching generated outputs. Production and broader-topology qualification
 remain separate tasks.
 
+## Tool parameter schemas
+
+The Python server's endpoints that take tools (Chat, Responses, Messages and
+the gRPC server's chat; not the atomesh Rust frontend) refuse with a 400 a
+function whose `parameters` reach a `$ref` naming a schema that recursion
+leaves without a finite value, by the rule of walle, the validator the Kimi
+Vendor Verifier checks servers against (`TraverseAndCheckRefs` and
+`checkRefTermination` in MoonshotAI/walle `validator.go` at `1c465b9`), and
+never more strictly: even where the parameters have a finite value, such as a
+loop behind an optional property. It applies on every model: it reads only the
+client's schema, whichever model serves the tool, and refuses no schema walle
+admits. Every `$ref` reached from the root through `properties` (unless
+`required` is an empty list; not a property named `$defs` or
+`additionalProperties`, which walle skips), `items` and `anyOf` branches
+(those that can end, or all when none can) must name a schema with a finite
+value, where a `type` besides `object` and `array` ends a schema whatever else
+it says, a `const` or `enum` ends one whose `$ref` and `anyOf` end, an object
+needs its required, declared properties, an array with a positive `minItems`
+its `items`, and of `anyOf` branches one must end; `allOf` and `oneOf` are
+neither walked nor read, as in walle, and `prefixItems` and
+`additionalProperties` are read only as the shape of a typeless schema. A
+typeless schema with `properties`, `required` or `additionalProperties` is
+read as an object, and one with `items`, `prefixItems`, `minItems` or
+`maxItems` as an array; where it has both, either reading that ends is enough
+(walle reads it as an object). Other contradictions are not refused. A `$ref`
+to an `$anchor`, through an array index or longer than 4 KiB is read as
+ending. A schema with a nested `$id` (which rebases its references), or nested
+past Python's recursion limit, is admitted, as is everything after the check
+has spent 16,384 units on a request's tools (a schema evaluated, a list entry
+read there, or a child taken by the walk that finds the refusal; the walk that
+collects each tool's `$ref`s reads each schema once and is not counted). On
+one core (EPYC 9575F) the check takes about 1.5 µs for a tool without `$ref`
+and 0.10 ms for a pydantic-style one with ten nullable `$ref`s to ten
+definitions (4.2 ms for 40 of them); about 160 such tools spend the budget, the
+worst case, at about 17 ms a request. The uncounted walk is linear in the
+request's size.
+
+Under `ATOM_TOOL_CALL_GRAMMAR=1`, a self-contradicting schema is held to
+walle's reading of it: an undeclared `required` name is not required where
+`additionalProperties: false` forbids it (and no `patternProperties` might
+allow it), and `enum` values that the `type` forbids are dropped (the `enum`
+too, if none is left). A lone `anyOf` branch beside annotations only is read
+as the schema itself, so the grammar holds a value to it. Neither the `enum`
+cut nor the `anyOf` collapse is made where a `$ref` points into that `enum`
+or `anyOf`, or below a nested `$id`, which rebases the refs under it.
+
 ## Strict function tools (beta)
 
 On `/beta/chat/completions`, a function with `"strict": true` has its
 arguments constrained by its `parameters` schema, with or without
-`response_format`. `/v1/chat/completions` keeps ignoring `strict`.
+`response_format`. It must be a top-level tool, where the reply's calls are
+parsed and the prompt shows it: one a message declares (Kimi-K3's dynamic
+tools) is refused with HTTP 400. `/v1/chat/completions` keeps ignoring `strict`.
 
 Strict tools are constrained decoding, so a request with them is refused with
-HTTP 400 wherever `response_format` is (see above): with a tool parser other
-than DSML, pipeline parallelism, P/D handoff, images, custom stop strings,
+HTTP 400 with any tool parser other than DSML (Kimi-K3's included), and
+wherever `response_format` is (see above): pipeline parallelism, P/D handoff, images, custom stop strings,
 `ignore_eos`, relaxed MTP, or logprobs under speculative decoding. Without
 `response_format`, the error starts with `strict function tools:`, so the
 client can tell which part of its request asked for the grammar.

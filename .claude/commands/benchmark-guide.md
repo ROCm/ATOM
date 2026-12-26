@@ -61,6 +61,7 @@ curl -X POST http://127.0.0.1:8000/start_profile
 curl -X POST http://127.0.0.1:8000/stop_profile
 ```
 
+- On ROCm 10.3 the `rocm/atom-dev` images set `ROCPROFILER_REGISTER_ENABLED=0`, under which a torch profiler trace has no GPU kernels: start the server with `ROCPROFILER_REGISTER_ENABLED=1` to profile.
 - Trace output directory: set via `ATOM_TORCH_PROFILER_DIR` env var
 - Detailed profiling: set `ATOM_PROFILER_MORE=1` (enables `record_shapes`, `with_stack`, `profile_memory`)
 - Offline profiling: `python -m atom.examples.profile_offline --model <model> --kv_cache_dtype fp8`

@@ -103,13 +103,10 @@ def _restore_kimi_k3_mem_fraction(owner: Any) -> None:
     explicit_mem_fraction = (getattr(server_args, "_raw_input", None) or {}).get(
         "mem_fraction_static"
     ) is not None
-    try:
-        # Must import ``envs`` (the Envs instance), not the environ module.
-        from sglang.srt.environ import envs
-    except ImportError:
-        honor_explicit = False
-    else:
-        honor_explicit = bool(envs.SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION.get())
+    # Must import ``envs`` (the Envs instance), not the environ module.
+    from sglang.srt.environ import envs
+
+    honor_explicit = bool(envs.SGLANG_AITER_HONOR_EXPLICIT_MEM_FRACTION.get())
 
     if explicit_mem_fraction and honor_explicit:
         # Upstream did not apply the 0.85 scale; do not divide it back out.

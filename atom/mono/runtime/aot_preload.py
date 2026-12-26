@@ -11,9 +11,9 @@ process holds only after that trace: minutes of the server's start.
 
 So the kernels go through aiter's FlyDSL AOT cache (``FlyDSLAotCache``): an
 entry is built once (trace, compile, ``export_to_c``) and a process loads its
-object without tracing. A rank's ``AotPreloader`` starts when the model is
-installed, before the warmup and the graph capture: child processes build
-the entries (``COMPILE_ONLY``, CPU placeholders, for the target
+object without tracing. The owning component starts its ``AotPreloader``
+at install or bind. Child processes build the entries
+(``COMPILE_ONLY``, CPU placeholders, for the target
 ``aiter.jit.utils.chip_info`` names: no GPU, and no GIL shared with the
 warmup) and hold each to the build gate, its verdict kept next to the entry
 under the entry's key; the rank's thread then loads the objects. Every child
@@ -22,10 +22,10 @@ shares first (an entry under construction is waited for on its file lock).
 No collective: under DP attention the ranks reach the runner's creation at
 different steps.
 
-The model supplies its kernels (``AotKernels``): the cache's name, sources
-and variables, a build key's entry key, builder, arguments and gate. Its
-``StepKernels`` takes the preloader: a step whose every key it holds past the
-gate is handed over, a refusal refuses the step, and a key it does not hold
+A preloader takes one ``AotKernels`` description or an ``AotFamily`` that
+selects it by key. The indexer uses one description and the LM head selects
+between picks and ratio. ``StepKernels`` uses a preloaded step if every key
+passes the gate. A refusal rejects the step. A missing key
 (another plan, a failed build, no verdict, a build past ``BUILD_TIMEOUT_S``)
 is built where the runner is created, as without it.
 """
@@ -78,6 +78,18 @@ class AotKernels:
     abi: Callable
     gate: Callable = elf_refusal
 
+    def for_key(self, key):
+        """A single cache serves every key in this job."""
+        return self
+
+
+@dataclass(frozen=True)
+class AotFamily:
+    """Select the cache for each key while sharing one build queue and worker budget."""
+
+    what: str
+    for_key: Callable[[object], AotKernels]
+
 
 def _aot_module(name: str):
     """aiter's FlyDSL AOT runtime module ``name`` (``aot_cache`` or
@@ -123,7 +135,7 @@ def launcher_for(spec: AotKernels, key, device: int):
     )
 
 
-def _spawn_build(spec: AotKernels, keys, device: int):
+def _spawn_build(spec: AotKernels | AotFamily, keys, device: int):
     """A child process building ``keys``' entries and gate verdicts (under
     ``COMPILE_ONLY``, on CPU placeholders), or raises where it cannot start.
     It exits 0 once every key has both, 3 where it would file them under
@@ -237,7 +249,7 @@ def _build_main(path: str) -> int:
     failed = 0
     for key in job["keys"]:
         try:
-            _build_one(spec, key, device, stream)
+            _build_one(spec.for_key(key), key, device, stream)
         except Exception:
             logger.exception("%s AOT build of %s failed", spec.what, key)
             failed += 1
@@ -262,11 +274,13 @@ class AotPreloader:
     rank and loaded by one background thread; ``StepKernels`` takes their
     launchers (``launchers``)."""
 
-    def __init__(self, spec: AotKernels, keys) -> None:
+    def __init__(self, spec: AotKernels | AotFamily, keys) -> None:
         self.spec, self.what = spec, spec.what
         self.keys = list(keys)
         self.device = torch.cuda.current_device()
-        self.handles = {key: launcher_for(spec, key, self.device) for key in self.keys}
+        self.handles = {
+            key: launcher_for(spec.for_key(key), key, self.device) for key in self.keys
+        }
         # key -> (gate refusal or None, kernel names), loaded keys only
         self.verdicts = {}
         self._done = threading.Event()
@@ -294,7 +308,7 @@ class AotPreloader:
         threading.Thread(
             target=self._work,
             args=(orders,),
-            name=f"{self.spec.name}-aot",
+            name=f"{self.what}-aot",
             daemon=True,
         ).start()
         return self
@@ -328,8 +342,9 @@ class AotPreloader:
             stream = torch.cuda.current_stream(self.device)
             for key in order:
                 try:
-                    path = _verdict_path(self.spec, key)
-                    args = (*self.spec.abi(key).zeros(), stream)
+                    spec = self.spec.for_key(key)
+                    path = _verdict_path(spec, key)
+                    args = (*spec.abi(key).zeros(), stream)
                     if path.exists() and _load(self.handles[key], args):
                         self.verdicts[key] = pickle.loads(path.read_bytes())
                 except Exception:

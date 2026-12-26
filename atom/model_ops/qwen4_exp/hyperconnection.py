@@ -192,21 +192,40 @@ class Qwen4ExpHyperConnection(nn.Module):
             hyper_input.dtype
         )
 
+    def _fused_parameters(self) -> list[nn.Parameter]:
+        parts = [self.input_mix_weight_down.weight]
+        if self.block_inject_weight is not None:
+            parts.append(self.block_inject_weight.weight)
+        return parts
+
+    def release_weight_memory(self) -> None:
+        # A row a full sync will not rewrite keeps the original storage.
+        if not any(p.numel() for p in self._fused_parameters()):
+            self.fused_w_cat = None
+
+    def resume_weight_memory(self) -> None:
+        if self.fused_w_cat is None:
+            self.process_weights_after_loading()
+        else:
+            # Sleep may have stopped after detaching only some parameters.
+            # Reconnect them without moving a live graph's weight.
+            self._bind_fused_rows(self.fused_rank)
+
+    def _bind_fused_rows(self, rank: int) -> None:
+        self.input_mix_weight_down.weight.data = self.fused_w_cat[:rank]
+        if self.block_inject_weight is not None:
+            self.block_inject_weight.weight.data = self.fused_w_cat[rank:]
+
     def process_weights_after_loading(self) -> None:
         """Concatenate `[down | inject]` into one GEMM weight.
 
         The source parameters become row views of it, so the weight is stored
         once and `mix` / `combine` (the MTP drafter's unfused path) still work.
         """
-        rank = self.input_mix_weight_down.weight.shape[0]
-        parts = [self.input_mix_weight_down.weight.data]
-        if self.block_inject_weight is not None:
-            parts.append(self.block_inject_weight.weight.data)
-        fused = torch.cat(parts, 0).contiguous()
-        self.input_mix_weight_down.weight.data = fused[:rank]
-        if self.block_inject_weight is not None:
-            self.block_inject_weight.weight.data = fused[rank:]
-        self.fused_w_cat = fused
+        parts = [p.data for p in self._fused_parameters()]
+        rank = parts[0].shape[0]
+        self.fused_w_cat = torch.cat(parts, 0).contiguous()
+        self._bind_fused_rows(rank)
         self.fused_rank = rank
         self._bind_route()
 

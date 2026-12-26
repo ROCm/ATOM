@@ -13,7 +13,6 @@ AITER build, and `loader.py` imports AITER at module level.
 
 import concurrent.futures
 import contextlib
-import ctypes
 import json
 import logging
 import os
@@ -33,6 +32,7 @@ from atom.model_loader.weight_names import (
     WeightsMapper,
 )
 from atom.utils import envs
+from atom.utils.omp_threads import one_omp_thread
 
 if TYPE_CHECKING:
     from atom.model_loader.online_quant_streaming import OnlineQuantStreamer
@@ -90,33 +90,13 @@ def verify_shard_files_present(model_name_or_path: str) -> None:
     )
 
 
-def _one_omp_thread() -> None:
-    """A loader thread's own OpenMP team: one thread (``omp_set_num_threads``
-    sets the calling thread's count only; torch's OpenMP runtime is loaded,
-    so resolve the symbol through torch's extension and its dependencies).
-
-    PyTorch can load its shared libraries with ``RTLD_LOCAL``. In that case
-    ``CDLL(None)`` cannot see ``omp_set_num_threads`` even though torch's own
-    OpenMP runtime is already loaded. Looking the symbol up from ``torch._C``
-    searches that extension's dependency graph and selects the same runtime
-    torch uses instead of loading a second OpenMP implementation.
-    """
-    # torch sets a thread's OpenMP count to the process default on that
-    # thread's first ATen call; run it now, or it overwrites the 1 set below.
-    torch.get_num_threads()
-    set_num_threads = ctypes.CDLL(torch._C.__file__).omp_set_num_threads
-    set_num_threads.argtypes = [ctypes.c_int]
-    set_num_threads.restype = None
-    set_num_threads(1)
-
-
 def _release_pinned_staging() -> None:
     """Return torch's unused cached pinned host blocks to the OS.
 
     `ExpertStagingPool` stages the batched MoE load in pinned host memory,
     which torch's caching host allocator keeps once the pool drops it, for the
-    life of the process. Pinned host memory is a KFD userptr range the kernel
-    may still migrate or reclaim, and each such event evicts all of this
+    life of the process. GTT-backed blocks consume the system-wide TTM
+    budget. With userptr backing, page migration can evict all of the
     process's GPU queues. Called once the whole load is written.
 
     `torch._C._host_emptyCache()` frees every unused cached pinned block in the
@@ -128,6 +108,119 @@ def _release_pinned_staging() -> None:
     if torch.cuda.is_available():
         torch.cuda.synchronize()
         torch._C._host_emptyCache()
+
+
+def benign_checkpoint_drop(*names: str) -> bool:
+    """Non-parameter metadata some checkpoints carry alongside weights."""
+    return any(
+        key in name
+        for name in names
+        for key in ("output_scale", "kv_scale", "inv_freq")
+    )
+
+
+def make_checkpoint_writer(
+    model: nn.Module,
+    hf_config: AutoConfig,
+    *,
+    submit: Callable[..., None],
+    staging_pool: ExpertStagingPool,
+    batching_enabled: bool,
+    default_weight_loader: Callable,
+    fuse_shared_expert: Callable[[str, str], bool],
+    spec_decode: bool = False,
+    prefix: str = "",
+    weights_mapper: WeightsMapper | None = None,
+    load_fused_expert_weights_fn=None,
+    batching_excluded: Callable[[nn.Parameter], bool] | None = None,
+    on_fused_param: Callable[[nn.Parameter], None] | None = None,
+) -> tuple[CheckpointNameRewriter, WeightDispatcher]:
+    """The checkpoint-name rewriter and the parameter dispatcher for `model`.
+
+    One construction for the initial load and for a checkpoint-format weight
+    sync (`atom.rollout.checkpoint_sync`), so a synced tensor lands in the
+    parameter, TP shard and expert slot the load put it in. The dispatcher's
+    `params_dict` is taken from the model as it is now.
+    """
+
+    def _n_routed_experts() -> int | None:
+        return (
+            getattr(hf_config, "n_routed_experts", None)
+            or getattr(hf_config, "num_local_experts", None)
+            or getattr(hf_config, "num_experts", None)
+        )
+
+    # Auto-detect weight mapper from model if not provided explicitly
+    if weights_mapper is None:
+        model_mapper = getattr(model, "hf_to_atom_mapper", None)
+        if isinstance(model_mapper, dict):
+            weights_mapper = WeightsMapper(orig_to_new_prefix=model_mapper)
+        elif isinstance(model_mapper, WeightsMapper):
+            weights_mapper = model_mapper
+
+    packed_modules_mapping = getattr(model, "packed_modules_mapping", {})
+    weights_mapping = getattr(model, "weights_mapping", {})
+    skip_weight_prefixes = getattr(model, "skip_weight_prefixes", [])
+    mtp_remap = getattr(model, "remap_mtp_weight_name", None)
+    # Models can also expose a `weights_mapper` (WeightsMapper instance) for
+    # precise prefix/suffix-anchored renames that the dumb substring-substitution
+    # `weights_mapping` dict cannot express safely. If both are set they are
+    # composed: weights_mapper applies first, then the legacy substring map.
+    if weights_mapper is None:
+        weights_mapper = getattr(model, "weights_mapper", None)
+    rewriter = CheckpointNameRewriter(
+        weights_mapper=weights_mapper,
+        weights_mapping=weights_mapping,
+        skip_weight_prefixes=skip_weight_prefixes,
+        mtp_remap=mtp_remap,
+        spec_decode=spec_decode,
+        num_hidden_layers=hf_config.num_hidden_layers,
+        n_routed_experts=_n_routed_experts(),
+        fuse_shared_expert=fuse_shared_expert,
+        # Stays False for models without the attribute (GLM4 etc.), so their
+        # fused-shared path is unchanged.
+        disable_fused_shared_loading=getattr(
+            model, "disable_fused_shared_loading", False
+        ),
+    )
+    # Pre-index expert_mapping by weight_name_part for O(1) lookup.
+    # Original code does O(N) scan of expert_mapping (768 entries) per tensor,
+    # causing ~19s of CPU time for 90k expert tensors. This reduces it to O(1).
+    has_expert_mapping = hasattr(model, "get_expert_mapping")
+    expert_index = {}  # {weight_name_part: (param_name_part, expert_id, shard_id)}
+    expert_weight_prefixes = []  # sorted longest-first for prefix matching
+    if has_expert_mapping:
+        for (
+            param_name_part,
+            weight_name_part,
+            expert_id,
+            shard_id,
+        ) in model.get_expert_mapping():
+            expert_index[weight_name_part] = (param_name_part, expert_id, shard_id)
+        # Sort by length descending so longer (more specific) prefixes match first
+        expert_weight_prefixes = sorted(expert_index.keys(), key=len, reverse=True)
+
+    dispatcher = WeightDispatcher(
+        model=model,
+        params_dict=dict(model.named_parameters()),
+        hf_config=hf_config,
+        prefix=prefix,
+        spec_decode=spec_decode,
+        submit=submit,
+        staging_pool=staging_pool,
+        batching_enabled=batching_enabled,
+        batching_excluded=batching_excluded,
+        default_weight_loader=default_weight_loader,
+        packed_modules_mapping=packed_modules_mapping,
+        expert_index=expert_index,
+        expert_weight_prefixes=expert_weight_prefixes,
+        has_expert_mapping=has_expert_mapping,
+        detect_fused_expert_fn=getattr(model, "detect_fused_expert_format", None),
+        get_fused_expert_mapping_fn=getattr(model, "get_fused_expert_mapping", None),
+        load_fused_expert_weights_fn=load_fused_expert_weights_fn,
+        on_fused_param=on_fused_param,
+    )
+    return rewriter, dispatcher
 
 
 def load_weights_into_model(
@@ -168,69 +261,6 @@ def load_weights_into_model(
     ``online_quant_streamer`` tracks module completion during loading.
     """
 
-    def _n_routed_experts() -> int | None:
-        return (
-            getattr(hf_config, "n_routed_experts", None)
-            or getattr(hf_config, "num_local_experts", None)
-            or getattr(hf_config, "num_experts", None)
-        )
-
-    # need to record the loaded weight name for vllm load check
-    # it is only used in plugin mode for vllm
-
-    # Auto-detect weight mapper from model if not provided explicitly
-    if weights_mapper is None:
-        model_mapper = getattr(model, "hf_to_atom_mapper", None)
-        if isinstance(model_mapper, dict):
-            weights_mapper = WeightsMapper(orig_to_new_prefix=model_mapper)
-        elif isinstance(model_mapper, WeightsMapper):
-            weights_mapper = model_mapper
-
-    packed_modules_mapping = getattr(model, "packed_modules_mapping", {})
-    weights_mapping = getattr(model, "weights_mapping", {})
-    skip_weight_prefixes = getattr(model, "skip_weight_prefixes", [])
-    mtp_remap = getattr(model, "remap_mtp_weight_name", None)
-    # Models can also expose a `weights_mapper` (WeightsMapper instance) for
-    # precise prefix/suffix-anchored renames that the dumb substring-substitution
-    # `weights_mapping` dict cannot express safely. If both are set they are
-    # composed: weights_mapper applies first, then the legacy substring map.
-    if weights_mapper is None:
-        weights_mapper = getattr(model, "weights_mapper", None)
-    rewriter = CheckpointNameRewriter(
-        weights_mapper=weights_mapper,
-        weights_mapping=weights_mapping,
-        skip_weight_prefixes=skip_weight_prefixes,
-        mtp_remap=mtp_remap,
-        spec_decode=spec_decode,
-        num_hidden_layers=hf_config.num_hidden_layers,
-        n_routed_experts=_n_routed_experts(),
-        fuse_shared_expert=fuse_shared_expert,
-        # Stays False for models without the attribute (GLM4 etc.), so their
-        # fused-shared path is unchanged.
-        disable_fused_shared_loading=getattr(
-            model, "disable_fused_shared_loading", False
-        ),
-    )
-    params_dict = dict(model.named_parameters())
-    if online_quant_streamer is not None:
-        online_quant_streamer.bind_params_dict(params_dict)
-    # Pre-index expert_mapping by weight_name_part for O(1) lookup.
-    # Original code does O(N) scan of expert_mapping (768 entries) per tensor,
-    # causing ~19s of CPU time for 90k expert tensors. This reduces it to O(1).
-    has_expert_mapping = hasattr(model, "get_expert_mapping")
-    expert_index = {}  # {weight_name_part: (param_name_part, expert_id, shard_id)}
-    expert_weight_prefixes = []  # sorted longest-first for prefix matching
-    if has_expert_mapping:
-        for (
-            param_name_part,
-            weight_name_part,
-            expert_id,
-            shard_id,
-        ) in model.get_expert_mapping():
-            expert_index[weight_name_part] = (param_name_part, expert_id, shard_id)
-        # Sort by length descending so longer (more specific) prefixes match first
-        expert_weight_prefixes = sorted(expert_index.keys(), key=len, reverse=True)
-
     # Get fused expert mapping from model if it provides one
     moe_module_cache: dict = {}
 
@@ -259,7 +289,7 @@ def load_weights_into_model(
     # prefetch).
     if num_threads > 1:
         executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=num_threads, initializer=_one_omp_thread
+            max_workers=num_threads, initializer=one_omp_thread
         )
     else:
         executor = None
@@ -281,12 +311,9 @@ def load_weights_into_model(
     if online_quant_streamer is not None:
         batching_excluded = online_quant_streamer.manages_param
 
-    dispatcher = WeightDispatcher(
-        model=model,
-        params_dict=params_dict,
-        hf_config=hf_config,
-        prefix=prefix,
-        spec_decode=spec_decode,
+    rewriter, dispatcher = make_checkpoint_writer(
+        model,
+        hf_config,
         submit=_submit,
         staging_pool=staging_pool,
         # The streamer and ExpertStagingPool own disjoint parameters. Streamed
@@ -298,12 +325,10 @@ def load_weights_into_model(
         batching_enabled=executor is not None,
         batching_excluded=batching_excluded,
         default_weight_loader=default_weight_loader,
-        packed_modules_mapping=packed_modules_mapping,
-        expert_index=expert_index,
-        expert_weight_prefixes=expert_weight_prefixes,
-        has_expert_mapping=has_expert_mapping,
-        detect_fused_expert_fn=getattr(model, "detect_fused_expert_format", None),
-        get_fused_expert_mapping_fn=getattr(model, "get_fused_expert_mapping", None),
+        fuse_shared_expert=fuse_shared_expert,
+        spec_decode=spec_decode,
+        prefix=prefix,
+        weights_mapper=weights_mapper,
         load_fused_expert_weights_fn=load_fused_expert_weights_fn,
         on_fused_param=(
             None
@@ -311,6 +336,9 @@ def load_weights_into_model(
             else online_quant_streamer.materialize_fused_param
         ),
     )
+    params_dict = dispatcher.params_dict
+    if online_quant_streamer is not None:
+        online_quant_streamer.bind_params_dict(params_dict)
 
     # Rewriting a name is the same question as "is this tensor wanted", and the
     # iterator asks it before materializing anything -- so answer it once and
@@ -411,6 +439,8 @@ def load_weights_into_model(
         # Only now, after the last group: `_load` runs once per group, and a
         # release there would just pin the next group's staging again.
         _release_pinned_staging()
+        # The parameters written: the plugin hosts' load check and the
+        # runner's `_checkpoint_param_names` read them.
         loaded_weights_record = dispatcher.loaded_weights_record
         dropped_ckpt_keys = dispatcher.dropped_ckpt_keys
         dtype_mismatches = dispatcher.dtype_mismatches
@@ -534,15 +564,10 @@ def _report_coverage(
     # so legitimate ckpt data was thrown away. Filter known-benign families
     # (output_scale, kv_scale, etc.) so the warning is signal, not noise.
     if dropped_ckpt_keys:
-        benign_substrings = (
-            "output_scale",
-            "kv_scale",
-            "inv_freq",
-        )
         actionable_drops = [
             (orig, mapped)
             for orig, mapped in dropped_ckpt_keys
-            if not any(s in orig or s in mapped for s in benign_substrings)
+            if not benign_checkpoint_drop(orig, mapped)
         ]
         if actionable_drops and is_rank0():
             sample = actionable_drops[:20]

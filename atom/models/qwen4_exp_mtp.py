@@ -28,6 +28,7 @@ from atom.models.qwen4_exp import (
 )
 from atom.quant_spec import LayerQuantConfig
 from atom.utils import envs
+from atom.utils.forward_context import get_forward_context
 
 
 def _mtp_weights_quantized(model: str) -> bool:
@@ -241,14 +242,17 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         inputs_embeds: torch.Tensor | None = None,
+        selected_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Large (prefill) extends shard the per-token norms, fc projections
-        and hyper-connections across TP ranks like the target model does."""
+        and hyper-connections across TP ranks like the target model does.
+        `selected_rows`: see `Qwen4ExpDecoderLayer._forward_unfused`; the
+        streams returned are the selected rows'."""
         n = hidden_states.shape[0]
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
         hidden_states = hidden_states.reshape(n, -1)
-        sp = _SequenceParallel.maybe(n)
+        sp = None if selected_rows is not None else _SequenceParallel.maybe(n)
         if sp is not None:
             inputs_embeds = sp.shard(inputs_embeds)
             hidden_states = sp.shard(hidden_states)
@@ -259,10 +263,13 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         hidden = hidden.view(rows, self.hc_count, self.hidden_size)
         hidden = (hidden + embedding[:, None, :]).flatten(1)
         if sp is None:
-            hidden = self.layers[0](positions, hidden, None)
+            hidden = self.layers[0](
+                positions, hidden, None, selected_rows=selected_rows
+            )
         else:
             hidden = sp.gather(self.layers[0](positions, hidden, None, sp=sp))
-        return hidden.view(n, self.hc_count, self.hidden_size)
+        out_rows = n if selected_rows is None else selected_rows.numel()
+        return hidden.view(out_rows, self.hc_count, self.hidden_size)
 
 
 class Qwen4ExpMTP(nn.Module):
@@ -271,6 +278,8 @@ class Qwen4ExpMTP(nn.Module):
     get_expert_mapping = Qwen4ExpForConditionalGeneration.get_expert_mapping
     draft_graph_supports_mrope = True
     reuse_draft_graph_step_buffers = True
+    # `forward_with_head`, `compute_draft_ids_from_head`, `forward_draft_kv`
+    draft_returns_head_input = True
 
     @staticmethod
     def draft_graph_hidden_state_shape(draft_hf) -> tuple[int, ...]:
@@ -285,6 +294,15 @@ class Qwen4ExpMTP(nn.Module):
         self.disable_fused_shared_loading = not self.fused_shared_experts
         self.lm_head = ParallelLMHead(
             self.config.vocab_size, self.config.hidden_size, prefix="lm_head"
+        )
+        # Whether a prefill's first draft step (and the draft-KV pass), given
+        # `selected_rows`, runs the attention onward on those rows only (see
+        # `forward_with_head`, `forward_draft_kv`). TP1 only: that path runs
+        # unsharded, so under TP it would give up the sequence parallelism of
+        # the fc projections and hyper-connections.
+        self.draft_prefill_attends_selected_rows_only = (
+            envs.ATOM_QWEN4_EXP_MTP_PREFILL_LAST_ROWS
+            and get_tensor_model_parallel_world_size() == 1
         )
 
     def remap_mtp_weight_name(self, name: str) -> str | None:
@@ -314,6 +332,56 @@ class Qwen4ExpMTP(nn.Module):
         **kwargs: object,
     ) -> torch.Tensor:
         return self.model(input_ids, positions, hidden_states, inputs_embeds)
+
+    def _attends_selected_rows_only(self) -> bool:
+        """Whether this forward runs the layer from the attention on over
+        `selected_rows` only: a prefill, with the construction-time claim."""
+        return (
+            self.draft_prefill_attends_selected_rows_only
+            and get_forward_context().context.is_prefill
+        )
+
+    def forward_with_head(
+        self, input_ids, positions, hidden_states, selected_rows=None, *, out=None
+    ):
+        """(state, head input) of a draft step (`EagleProposer`'s
+        `draft_returns_head_input`); with `selected_rows` (step 0) only those
+        rows'. On a prefill with `draft_prefill_attends_selected_rows_only`
+        every row writes its K/V and index keys and the rest of the layer runs
+        on the selected rows only; otherwise the step runs every row and the
+        selected rows are picked from its output. With `out`, the state is
+        written into it on every path and the state returned is `out`."""
+        if self._attends_selected_rows_only():
+            # Without `selected_rows` the layer runs every row, as below.
+            state = self.model(
+                input_ids, positions, hidden_states, selected_rows=selected_rows
+            )
+            if out is not None:
+                state = out.copy_(state)
+        else:
+            state = self.model(input_ids, positions, hidden_states)
+            if selected_rows is not None:
+                state = torch.index_select(state, 0, selected_rows, out=out)
+            elif out is not None:
+                state = out.copy_(state)
+        return state, self._head_input(state)
+
+    def forward_draft_kv(
+        self, input_ids, positions, hidden_states, selected_rows
+    ) -> None:
+        """The draft-KV pass (`EagleProposer.compute_draft_kv`): writes every
+        row's draft K/V and index keys and returns nothing, so no row is
+        picked and no head input is built. On a prefill with
+        `draft_prefill_attends_selected_rows_only` the rest of the layer runs
+        on `selected_rows` only; otherwise on every row."""
+        if self._attends_selected_rows_only():
+            self.model(input_ids, positions, hidden_states, selected_rows=selected_rows)
+        else:
+            self.model(input_ids, positions, hidden_states)
+
+    def compute_draft_ids_from_head(self, head_input, *, out):
+        """The draft ids of `forward_with_head`'s head input."""
+        return self.lm_head.compute_argmax_token(head_input, out=out)
 
     def _head_input(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.model.hyper_connection_mixer.mix(hidden_states.flatten(1))[0]

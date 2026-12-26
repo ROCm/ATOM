@@ -15,6 +15,7 @@ import pytest
 import torch
 from aiter_stub import atom_without_aiter
 
+from atom.model_engine.collective_rpc import RpcResult
 from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.mixed_profile import (
@@ -543,10 +544,11 @@ def test_a_capture_forgets_an_earlier_primed_cache(monkeypatch, runner_module):
     assert runner.primed_cache_bytes == 0
 
 
+@pytest.mark.parametrize("override", [False, True])
 @pytest.mark.parametrize("primed", [False, True])
 @pytest.mark.parametrize("diagnostics", [False, True])
 def test_capture_uses_priming_result_for_request_and_prefill_cache(
-    monkeypatch, runner_module, primed, diagnostics
+    monkeypatch, runner_module, primed, diagnostics, override
 ):
     from atom.distributed import indexer_cp
     from atom.model_engine.recapture import RunnerRecapture
@@ -574,13 +576,14 @@ def test_capture_uses_priming_result_for_request_and_prefill_cache(
         gpu_memory_utilization=0.9,
     )
     runner.forward_vars = {
-        "input_ids": SimpleNamespace(gpu=torch.zeros(1, dtype=torch.long)),
+        "input_ids": SimpleNamespace(gpu=torch.arange(7, 10)),
         "positions": SimpleNamespace(gpu=torch.zeros(1), np=np.zeros(1)),
         "outputs": torch.zeros(1),
     }
-    runner.model = lambda *args: torch.zeros(1)
+    runner.model = Mock(return_value=torch.zeros(1))
     runner.use_mrope = runner.mark_trace = False
     runner.verify_head = None
+    runner._step_override = object() if override else None
     runner.running_tokens_per_dp_rank = np.zeros(1, dtype=np.int32)
     runner.profiled_activation_bytes = 7
     runner._bucket_ubatches = lambda *args: None
@@ -595,9 +598,10 @@ def test_capture_uses_priming_result_for_request_and_prefill_cache(
     runner.warmup_kv_cache = Mock(side_effect=warm)
     runner._dspark_capture_q_buckets = lambda _: [1]
     runner.h2d_owner = Mock()
+    metadata = object()
     runner.attn_metadata_builder = SimpleNamespace(
         blank_cache_write_targets=lambda: None,
-        build_for_cudagraph_capture=lambda **kwargs: (None, SimpleNamespace()),
+        build_for_cudagraph_capture=lambda **kwargs: (metadata, SimpleNamespace()),
         publish_query_metadata=Mock(),
         supports_token_graph=False,
         reset_cache_after_capture=Mock(),
@@ -670,6 +674,14 @@ def test_capture_uses_priming_result_for_request_and_prefill_cache(
         if diagnostics
         else []
     )
+    # A step override prepares its launches from the captured decode batch.
+    if override:
+        runner.model.startup.assert_called_once()
+        tokens, startup_metadata = runner.model.startup.call_args.args
+        assert tokens.tolist() == [7]  # one request, one token of the buffer
+        assert startup_metadata is metadata
+    else:
+        runner.model.startup.assert_not_called()
     events.clear()
     region_graph.release_eager_cache()
     assert events == ["empty"]
@@ -694,46 +706,58 @@ def test_release_eager_cache_restores_nested_scope_on_error(monkeypatch, runner_
     assert empty.call_count == 3
 
 
+def _startup_runners(monkeypatch, core, eager):
+    calls = []
+    config = SimpleNamespace(
+        parallel_config=SimpleNamespace(control_address="unused", data_parallel_size=1),
+        tp_world_size=2,
+        pipeline_parallel_size=1,
+        pcp_group_size=1,
+        runner_qualname="unused",
+        is_multinode_tp=False,
+        enable_dynamic_chunking=False,
+        enforce_eager=eager,
+        disagg_is_decode=False,
+        weight_sync_runner=True,
+        kv_transfer_config=None,
+        prefill_admit_policy="interval",
+        enable_dwdp=False,
+    )
+
+    def call(name, *args, **kwargs):
+        calls.append(name)
+        assert kwargs == {"wait_out": True}
+        if name == "get_num_blocks":
+            return {"num_kvcache_blocks": 16, "state_runtime": {}}
+        if name == "capture_cudagraph":
+            return 0, [1], 0
+        return name != "warmup_kv_cache"  # False still completes the RPC.
+
+    runners = SimpleNamespace(call_func=call)
+    monkeypatch.setattr(core, "AsyncIOProcManager", lambda *a, **kw: runners)
+    monkeypatch.setattr(core.threading, "Thread", Mock())
+    monkeypatch.setattr(
+        core, "init_exit_handler", lambda obj: setattr(obj, "_finalizer", Mock())
+    )
+    monkeypatch.setattr(core, "StateRuntime", SimpleNamespace(from_wire=lambda _: None))
+    for name in (
+        "_init_data_parallel",
+        "_post_model_load_hook",
+        "_freeze_after_startup",
+    ):
+        monkeypatch.setattr(core.EngineCore, name, lambda *args: None)
+    monkeypatch.setattr(core, "Scheduler", Mock())
+    monkeypatch.setattr(core.tracing, "initialize", Mock())
+    return config, runners, calls
+
+
 @pytest.mark.parametrize("eager", [False, True])
 def test_engine_startup_runs_cache_hook_without_graphs(monkeypatch, caplog, eager):
     # Set, the torch cap warns where no capture will apply it.
     monkeypatch.setenv("ATOM_TORCH_CAP_HEADROOM_GIB", "6")
     with atom_without_aiter() as load:
         core = load("atom.model_engine.engine_core")
-        calls = []
-        config = SimpleNamespace(
-            parallel_config=SimpleNamespace(control_address="unused"),
-            tp_world_size=1,
-            pcp_group_size=1,
-            runner_qualname="unused",
-            is_multinode_tp=False,
-            enable_dynamic_chunking=False,
-            enforce_eager=eager,
-            disagg_is_decode=False,
-            weight_sync_runner=True,
-        )
-
-        def call(name, *args, **kwargs):
-            calls.append(name)
-            assert kwargs == {"wait_out": True}
-            if name == "get_num_blocks":
-                return {"num_kvcache_blocks": 16, "state_runtime": {}}
-            if name == "capture_cudagraph":
-                return 0, [1], 0
-            return name != "warmup_kv_cache"  # False still completes the RPC.
-
-        monkeypatch.setattr(
-            core, "AsyncIOProcManager", lambda *a, **kw: SimpleNamespace(call_func=call)
-        )
-        monkeypatch.setattr(core.threading, "Thread", Mock())
-        monkeypatch.setattr(
-            core, "init_exit_handler", lambda obj: setattr(obj, "_finalizer", Mock())
-        )
-        monkeypatch.setattr(
-            core, "StateRuntime", SimpleNamespace(from_wire=lambda _: None)
-        )
-        for name in ("_init_data_parallel", "_post_model_load_hook"):
-            monkeypatch.setattr(core.EngineCore, name, lambda *args: None)
+        config, _, calls = _startup_runners(monkeypatch, core, eager)
 
         class Initialized(Exception):
             pass
@@ -750,6 +774,34 @@ def test_engine_startup_runs_cache_hook_without_graphs(monkeypatch, caplog, eage
             "allocate_kv_cache",
             "warmup_kv_cache" if eager else "capture_cudagraph",
         ]
+
+
+def test_engine_startup_reports_a_weight_release_refusal(monkeypatch):
+    with atom_without_aiter() as load:
+        core = load("atom.model_engine.engine_core")
+        config, runners, _ = _startup_runners(monkeypatch, core, eager=False)
+        refusal = {"weight_release": "cannot rebuild these weights"}
+
+        def capabilities(method, payload, timeout):
+            assert method == "get_worker_capabilities"
+            return [
+                RpcResult(
+                    payload.request_id,
+                    0,
+                    value={"features": [], "unavailable": refusal},
+                ),
+                RpcResult(
+                    payload.request_id,
+                    1,
+                    value={"features": ["weight_release"], "unavailable": {}},
+                ),
+            ]
+
+        runners.utility_rpc = capabilities
+        engine = core.EngineCore(config, "unused", "unused")
+        kind, ready = engine.output_queue.get_nowait()
+        assert kind == "READY"
+        assert ready["weight_syncs_unavailable"] == refusal
 
 
 @pytest.mark.parametrize(
@@ -1129,7 +1181,7 @@ def test_pure_decode_profile_preserves_full_k_through_postprocess(
     runner._local_tbo_eligibility = lambda batch: (False, False, 0, 0)
     runner._producer_graph_shapes = lambda: None
     runner._cut_ubatches = lambda mode, batch: mode
-    runner.prepare_sample = lambda batch, group: (None, None, None, True, False)
+    runner.prepare_sample = lambda batch, group, *_: (None, None, None, True, False)
     runner.h2d_groups = {"token_inputs": Mock(), "spec_decode": Mock()}
     lengths = batch.num_scheduled_tokens
     cu = np.concatenate(([0], np.cumsum(lengths))).astype(np.int32)

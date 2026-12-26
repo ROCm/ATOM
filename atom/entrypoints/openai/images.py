@@ -13,10 +13,12 @@ import functools
 import http.client
 import io
 import ipaddress
+import re
 import socket
 import threading
 import time
 import urllib.request
+import uuid
 from base64 import b64decode
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
@@ -30,8 +32,9 @@ MAX_REQUEST_IMAGE_BYTES = 64 << 20
 # the byte limits and still decode to tens of GiB.
 MAX_REQUEST_PIXELS = 256 * 10**6
 MAX_IMAGES = 600
+# A longer side is scaled down to this, keeping the aspect ratio.
 MAX_SIDE = 8192
-# From this many images a request on, a side may be only half as long.
+# From this many images a request on, to half of it.
 MANY_IMAGES = 15
 MAX_SIDE_MANY = 4096
 DOWNLOAD_SECONDS = 60
@@ -43,27 +46,22 @@ NO_FILES_API = "file references are not supported: this server has no Files API"
 _IMAGE_PARTS = frozenset({"image_url", "image", "file"})
 
 
-def check_chat_images(
-    messages: Sequence[Any], *, tool_results: bool = False
-) -> list[Any]:
+def check_chat_images(messages: Sequence[Any]) -> list[Any]:
     """``messages`` with each image part in its ``image_url`` form, checked
     before anything is fetched.
 
     A ``file`` part carries an image as base64 ``file_data``; the
     processor-style ``{"type": "image", "image": source}`` part is a source
     like any other, so it cannot name a server path either. Images belong to
-    ``user`` messages, and with ``tool_results`` to ``tool`` messages too: the
-    Responses and Messages contracts take them there, chat's does not.
+    ``user`` messages and to ``tool`` results, on every endpoint.
     """
-    roles = ("user", "tool") if tool_results else ("user",)
-    where = "user messages and tool results" if tool_results else "user messages"
     checked, count = [], 0
     for message in messages:
         content = message.content
         if isinstance(content, list) and any(map(_is_image, content)):
-            if message.role not in roles:
+            if message.role not in ("user", "tool"):
                 raise ValueError(
-                    f"images are allowed in {where} only, "
+                    "images are allowed in user messages and tool results only, "
                     f"not in {message.role} messages"
                 )
             content = [_image_url_part(p) if _is_image(p) else p for p in content]
@@ -75,10 +73,85 @@ def check_chat_images(
     return checked
 
 
-def load_chat_images(messages: list[dict]) -> list[dict]:
+def tool_images_in_render_order(
+    messages: list[Any], render: Callable[[list], str]
+) -> list[Any]:
+    """``messages`` with the tool results moved among their own places into
+    the order ``render``, a chat template that sorts a turn's results into
+    call order (``template_sorts_tool_results``), shows them in, so the
+    images, bound in message order, meet their own results. Read from a
+    render with each tool result's content, and each imaged message's, a
+    marker. A move is kept only if the moved messages render the very same
+    text; images the template still places in another order than sent are
+    refused, not bound to the wrong messages.
+
+    Renders only when a turn (what follows one call-making assistant message)
+    holds an imaged tool result and another imaged message.
+    """
+
+    def imaged(m: Any) -> bool:
+        return isinstance(m.content, list) and any(map(_is_image, m.content))
+
+    turns, with_tool, turn = [], set(), -1
+    for m in messages:
+        if m.role == "assistant" and (m.model_extra or {}).get("tool_calls"):
+            turn = m
+        elif imaged(m):
+            turns.append(id(turn))
+            if m.role == "tool":
+                with_tool.add(id(turn))
+    if not any(turns.count(t) > 1 for t in with_tool):
+        return messages
+    at = [i for i, m in enumerate(messages) if m.role == "tool" or imaged(m)]
+    # cannot be in the request's own text; word characters only, so a
+    # template that escapes content still shows it
+    nonce = uuid.uuid4().hex
+
+    def marked(ms: list[Any], who: list[int]) -> str:
+        copy = list(ms)
+        for i, j in zip(at, who):
+            copy[i] = ms[i].model_copy(update={"content": f"{nonce}_{j}_"})
+        return render(copy)
+
+    text = marked(messages, list(range(len(at))))
+    places = [-1] * len(at)
+    for found in re.finditer(f"{nonce}_([0-9]+)_", text):  # one pass, not one a marker
+        j = int(found[1])
+        if places[j] < 0:
+            places[j] = found.start()
+    # An imaged message the template does not show leaves a placeholder count
+    # the builders refuse; a text-only one it does not show binds nothing.
+    if any(p < 0 and imaged(messages[i]) for p, i in zip(places, at)):
+        return messages
+    sent = [k for k, i in enumerate(at) if imaged(messages[i])]
+    if sent == sorted(sent, key=places.__getitem__):
+        return messages  # bound as sent, each image already meets its message
+    shown = [k for k, p in enumerate(places) if p >= 0]
+    tools = [k for k in shown if messages[at[k]].role == "tool"]
+    who = list(range(len(at)))
+    for k, j in zip(tools, sorted(tools, key=places.__getitem__)):
+        who[k] = j
+    out = list(messages)
+    for i, j in zip(at, who):
+        out[i] = messages[at[j]]
+    if who != list(range(len(at))) and marked(out, who) != text:
+        out, who = messages, list(range(len(at)))
+    bound = [j for i, j in zip(at, who) if imaged(out[i])]
+    if bound != sorted(bound, key=places.__getitem__):
+        raise ValueError(
+            "this model's chat template places these images in another order "
+            "than they were sent; send each turn's tool results in the order "
+            "of its calls, and images in user messages after them"
+        )
+    return out
+
+
+def load_chat_images(messages: list[dict], *, keep_alpha: bool = True) -> list[dict]:
     """``messages`` with each image part's source checked, fetched and
     decoded into an ``image`` part: the model's processor never reads a
-    client's source itself. Blocking: run off the event loop."""
+    client's source itself. Blocking: run off the event loop. Without
+    ``keep_alpha`` (a processor that drops it), a transparent image scaled
+    down goes through ``over_white`` first (registry.keeps_alpha)."""
     count = sum(
         _is_image(part)
         for message in messages
@@ -110,7 +183,7 @@ def load_chat_images(messages: list[dict]) -> list[dict]:
                 f"a request's images are limited to "
                 f"{MAX_REQUEST_IMAGE_BYTES >> 20} MiB together"
             )
-        return _decode(data, source.get("detail"), side, admit)
+        return _decode(data, source.get("detail"), side, admit, keep_alpha)
 
     loaded = []
     for message in messages:
@@ -257,18 +330,26 @@ def _shut(sock: socket.socket) -> None:
         pass  # closed already
 
 
-def _decode(data: bytes, detail: str | None, side: int, admit: Callable) -> Any:
-    """The image in its own mode, as the media loader returns one: color
-    conversion is the processor's, which may use the alpha channel."""
+def _decode(
+    data: bytes, detail: str | None, side: int, admit: Callable, keep_alpha: bool = True
+) -> Any:
+    """The image in its own mode, as the media loader returns one, unless it
+    is scaled: color conversion comes later (``over_white``, or Kimi-K3's
+    processor), which may use the alpha channel. A side longer than ``side``
+    is scaled down to it, keeping the aspect ratio; the image holds at most
+    ``side`` squared pixels, the most it held when such a side was refused."""
     from PIL import Image
 
+    from atom.multimodal.media.image import over_white, transparent
+
     many = f" from {MANY_IMAGES} images a request on" if side < MAX_SIDE else ""
+    too_large = f"an image is at most {side * side} pixels ({side}x{side}){many}"
     # Pillow fails on bad data with more than OSError (SyntaxError, IndexError,
     # struct.error, ...): any of it is the client's data, not a server error.
     try:
         image = Image.open(io.BytesIO(data))
     except Image.DecompressionBombError as exc:  # too large to even open
-        raise ValueError(f"images are limited to {side} px a side{many}") from exc
+        raise ValueError(too_large) from exc
     except Exception as exc:
         raise ValueError("invalid image data") from exc
     if image.format not in FORMATS:
@@ -276,11 +357,9 @@ def _decode(data: bytes, detail: str | None, side: int, admit: Callable) -> Any:
             f"unsupported image format {image.format}; "
             "supported: JPEG, PNG, GIF, WebP"
         )
-    if max(image.size) > side:
-        raise ValueError(
-            f"images are limited to {side} px a side{many}, "
-            f"got {image.size[0]}x{image.size[1]}"
-        )
+    width, height = image.size
+    if width * height > side * side:
+        raise ValueError(f"{too_large}, got {width}x{height} ({width * height})")
     admit(image)
     try:
         # Decode now, so bad data fails here rather than in the processor. An
@@ -288,10 +367,32 @@ def _decode(data: bytes, detail: str | None, side: int, admit: Callable) -> Any:
         image.load()
     except Exception as exc:
         raise ValueError("invalid image data") from exc
-    if detail == "low":
-        if image.mode.startswith("I;16"):
-            image = image.convert("I")  # Pillow resizes no 16-bit mode
-        image.thumbnail((LOW_DETAIL_SIDE, LOW_DETAIL_SIDE))
+    fit = LOW_DETAIL_SIDE if detail == "low" else side
+    if max(image.size) > fit:
+        # Pillow resizes no 16-bit mode, and `1` and `P` only by dropping
+        # rows: a scanned page's thin lines would vanish. A transparent color
+        # (a palette's, an 8-bit gray or bilevel key, and a 16-bit gray one
+        # for Kimi-K3, the one processor that applies it) becomes alpha first:
+        # scaled, the key would no longer match the pixels it marked. An RGB
+        # key, which no processor applies (Kimi-K3, HF), is dropped instead,
+        # and so is a 16-bit one for a processor that drops the alpha.
+        if not keep_alpha and transparent(image):
+            # The processor drops the alpha: scale what it reads unscaled
+            # (over_white decides on the source; premultiplied scaling turns
+            # a kept color to ink under thin rules, and can leave a color
+            # under a pixel it makes fully transparent).
+            image = over_white(image)
+        elif "transparency" in image.info and (
+            image.mode in ("1", "L", "P") or (keep_alpha and image.mode == "I;16")
+        ):
+            image = image.convert("RGBA")
+        if image.mode in ("1", "P") or image.mode.startswith("I;16"):
+            image = image.convert({"1": "L", "P": "RGB"}.get(image.mode, "I"))
+        # Alpha scales premultiplied, as a processor compositing it after its
+        # own resize reads it (Kimi-K3, over a chessboard).
+        image.thumbnail((fit, fit))
+        # A color key left (RGB, 16-bit) no longer marks the pixels it did.
+        image.info.pop("transparency", None)
     return image
 
 

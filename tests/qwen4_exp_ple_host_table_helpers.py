@@ -70,8 +70,12 @@ def _host(start=0, end=TABLE_ROWS, dtype=torch.bfloat16, device="cpu"):
 
 
 def _runner(model, device="cpu"):
-    runner = MemoryManagerMixin()
+    class _Runner(MemoryManagerMixin, WeightUpdaterMixin):
+        pass
+
+    runner = _Runner()
     runner._init_memory_manager()
+    runner._init_weight_updater()
     runner.model, runner.device, runner.label = model, torch.device(device), "ple"
     runner.enforce_eager = True
     return runner

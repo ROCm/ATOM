@@ -405,6 +405,17 @@ def test_strict_tool_schemas_keep_only_strict_functions():
         },
     ]
     assert strict_tool_schemas(tools) == {"weather": STRICT}
+    # A name a message declares again keeps its top-level schema, the one
+    # every prompt shows.
+    redeclared = {**STRICT, "properties": {"zip": {"type": "string"}}}
+    again = {
+        "type": "function",
+        "function": {
+            **_function()["function"],
+            "parameters": {**redeclared, "required": ["zip"]},
+        },
+    }
+    assert strict_tool_schemas([*tools, again]) == {"weather": STRICT}
 
 
 @pytest.mark.parametrize(

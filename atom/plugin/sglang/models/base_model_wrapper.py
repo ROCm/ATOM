@@ -10,6 +10,7 @@ To add a new model, add its architecture to ``MODEL_ARCH_SPECS`` in
 ``atom/plugin/sglang/runtime/model_arch.py``.
 """
 
+import functools
 import inspect
 import logging
 from collections.abc import Iterable
@@ -22,6 +23,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTe
 from sglang.srt.runtime_context import get_parallel
 from torch import nn
 
+from atom.plugin.sglang.patches.sglang_version_guard import missing_source_needles
 from atom.plugin.sglang.runtime import (
     MODEL_ARCH_SPECS,
     SGLangForwardBatchMetadata,
@@ -50,18 +52,61 @@ __all__ = [
 ]
 
 
-class _ComputeLogitsHeadAdapter(nn.Module):
-    """Expose ATOM `compute_logits` through SGLang's lm_head call contract."""
+class LogitsHeadAdapter:
+    """An ``lm_head`` that SGLang calls for the logits.
 
-    def __init__(self, model: nn.Module) -> None:
-        super().__init__()
-        self.model = model
+    SGLang's ``LogitsProcessor._compute_lm_head`` calls a head only if it has
+    ``set_lora`` and ``apply_lora``, its test for a LoRA-wrapped one. It multiplies the
+    weight of a plain head itself. ATOM applies no LoRA here, so both are no-ops.
+    """
 
     def set_lora(self, *args: Any, **kwargs: Any) -> None:
         return None
 
     def apply_lora(self, *args: Any, **kwargs: Any) -> None:
         return None
+
+
+# That rule in the source of ``_compute_lm_head``: its first test, and the call.
+_COMPUTE_LM_HEAD_NEEDLES = (
+    '\n        if hasattr(lm_head, "set_lora") and hasattr(lm_head, "apply_lora"):\n',
+    "\n            logits = lm_head(hidden_states)\n",
+)
+
+
+def _upstream_shape_error(logits_processor_cls: type) -> str | None:
+    """Why SGLang's source does not show the rule above, or None where it does."""
+    if not hasattr(logits_processor_cls, "_compute_lm_head"):
+        return "LogitsProcessor defines no _compute_lm_head"
+    missing = missing_source_needles(
+        logits_processor_cls._compute_lm_head, _COMPUTE_LM_HEAD_NEEDLES
+    )
+    if missing is None:
+        return "LogitsProcessor._compute_lm_head has no source"
+    if missing:
+        return f"LogitsProcessor._compute_lm_head no longer reads {missing}"
+    return None
+
+
+@functools.cache
+def sglang_calls_adapters(logits_processor_cls: type) -> bool:
+    """Whether SGLang's source still has the rule that ``LogitsHeadAdapter`` relies on.
+
+    An adapter that also has the head's ``weight`` must ask: under another rule SGLang
+    would multiply that weight without an error. Without a ``weight`` it would fail.
+    """
+    reason = _upstream_shape_error(logits_processor_cls)
+    if reason is not None:
+        logger.warning("SGLang keeps its own LM head projection: %s", reason)
+    return reason is None
+
+
+class _ComputeLogitsHeadAdapter(LogitsHeadAdapter, nn.Module):
+    """Expose ATOM `compute_logits` through SGLang's lm_head call contract."""
+
+    def __init__(self, model: nn.Module) -> None:
+        super().__init__()
+        self.model = model
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         logits = self.model.compute_logits(hidden_states)

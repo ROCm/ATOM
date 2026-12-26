@@ -12,7 +12,10 @@ from typing import ClassVar
 import numpy as np
 
 from atom.model_engine.capabilities import (
+    CHECKPOINT_FORMAT_WEIGHT_UPDATE_FEATURE,
+    KV_RELEASE_FEATURE,
     RDMA_WEIGHT_RECEIVE_FEATURE,
+    WEIGHT_RELEASE_FEATURE,
     WEIGHT_RELOAD_FEATURE,
 )
 from atom.model_engine.collective_rpc import (
@@ -75,9 +78,9 @@ def memory_tags(args) -> tuple[str, ...]:
 
 
 def kv_change(cmd: str, args) -> str | None:
-    """What *cmd* does to the KV pool: ``"weights"`` if it commits new weights
-    (the update's last step clears the KV cache), ``"kv"`` if it zeroes, frees
-    or reallocates the pool, ``None`` if neither."""
+    """What invalidates live KV: ``"weights"`` if *cmd* commits new weights
+    (the update's last step clears the KV cache), ``"kv"`` if it zeroes or
+    frees the pool, ``None`` if neither."""
     args = args if isinstance(args, dict) else {}
     if cmd in WEIGHT_UPDATE_UTILITY_CMDS:
         return "weights" if completes_weight_sync(cmd, args) else None
@@ -86,9 +89,10 @@ def kv_change(cmd: str, args) -> str | None:
     # The daemon wrote other values into the weights the runners map.
     if cmd == WEIGHTS_IN_USE_CMD and args.get("changed"):
         return "weights"
-    # A resume reallocates the pool too, so the block tables running sequences
-    # hold no longer point at their KV.
-    if cmd in ("release_memory", "resume_memory") and "kv_cache" in memory_tags(args):
+    # Only release invalidates live blocks. Wake rebuilds only a released
+    # pool, while scheduling is held. It must reach all PP stages together
+    # for the world vote, without waiting for the head to finish first.
+    if cmd == "release_memory" and "kv_cache" in memory_tags(args):
         return "kv"
     return None
 
@@ -104,6 +108,22 @@ def physical_block_count(tables: Iterable[BlockTable], num_blocks: int) -> int:
     for table in tables:
         seen[np.frombuffer(table, dtype=np.int32)] = True
     return int(seen.sum())
+
+
+def is_checkpoint_format_update(cmd: str, args: dict) -> bool:
+    """Whether *cmd* carries the checkpoint's own tensors: an IPC bucket sent
+    with ``is_checkpoint_format``. Other updates do not read the flag."""
+    return cmd == "update_weights_ipc" and bool(args.get("is_checkpoint_format"))
+
+
+def weight_sync_feature(cmd: str, args: dict) -> str:
+    """The capability the runners need to take the update *cmd*: an RDMA
+    stream, a checkpoint-format IPC bucket, or else a full-precision reload."""
+    if cmd == RECEIVE_WEIGHTS_RDMA_CMD:
+        return RDMA_WEIGHT_RECEIVE_FEATURE
+    if is_checkpoint_format_update(cmd, args):
+        return CHECKPOINT_FORMAT_WEIGHT_UPDATE_FEATURE
+    return WEIGHT_RELOAD_FEATURE
 
 
 def completes_weight_sync(cmd: str, args: dict) -> bool:
@@ -141,9 +161,13 @@ def _remaining_timeout(args: dict, default: float) -> float:
     return checked_timeout(args.get("timeout", default))
 
 
-def ask_what_runners_cannot_take(runner_mgr, label: str) -> dict[str, str]:
-    """The weight syncs *runner_mgr*'s runners cannot take, by feature, with
-    why. Raises if a runner cannot answer: no sync could drive that one."""
+def ask_what_runners_cannot_take(runner_mgr, label: str) -> dict[str, str | None]:
+    """Return the refusal for each reported feature, or None if offered.
+
+    Any refusal wins. A runner that keeps weights resident omits weight_release
+    from both lists. Retain explicit offers so a missing release reply fences
+    serving only when some runner could have discarded the weights.
+    """
     payload = RpcPayload(request_id=f"get_worker_capabilities-{uuid.uuid4().hex}")
     replies = runner_mgr.utility_rpc(
         "get_worker_capabilities", payload, timeout=_CAPABILITY_TIMEOUT_S
@@ -154,10 +178,12 @@ def ask_what_runners_cannot_take(runner_mgr, label: str) -> dict[str, str]:
             f"{label}: the runners could not say which weight syncs they take: "
             + "; ".join(f"TP rank {r.tp_rank}: {r.error}" for r in failed)
         )
-    unavailable: dict[str, str] = {}
+    reported: dict[str, str | None] = {}
     for reply in replies:
-        unavailable.update(reply.value.get("unavailable", {}))
-    return unavailable
+        for feature in reply.value["features"]:
+            reported.setdefault(feature, None)
+        reported.update(reply.value["unavailable"])
+    return reported
 
 
 def _wrote_nothing(reply) -> bool:
@@ -165,13 +191,12 @@ def _wrote_nothing(reply) -> bool:
     return isinstance(reply, dict) and reply.get("refused_before_writing") is True
 
 
-def _weights_discarded(reply) -> bool:
-    """Whether a release of the weights may have discarded them: unless the
-    reply says they were kept resident. It carries rank 0's answer, which is
-    every rank's: the ranks keep or discard by the same config, and a rank
-    that failed makes the reply an error."""
+def _weights_discarded(reply, reported) -> bool:
+    """A missing reply is unsafe unless no runner can discard weights."""
     result = reply.get("result") if isinstance(reply, dict) else None
-    return not (isinstance(result, dict) and result.get("weights_discarded") is False)
+    if isinstance(result, dict):
+        return result["weights_discarded"]
+    return not reported or WEIGHT_RELEASE_FEATURE in reported
 
 
 class _ReplyQueue:
@@ -225,6 +250,7 @@ class EngineUtilityHandler:
         FINISH_WEIGHT_SYNC_CMD: "_handle_finish_weight_sync",
         "get_weight_sync_status": "_handle_get_weight_sync_status",
         "release_memory": "_handle_release_memory",
+        "is_sleeping": "_handle_is_sleeping",
         "resume_memory": "_handle_resume_memory",
         "clear_kv_cache": "_handle_clear_kv_cache",
         RECAPTURE_CMD: "_handle_recapture",
@@ -250,7 +276,7 @@ class EngineUtilityHandler:
         output_queue,
         label: str = "Engine Core",
         scheduler=None,
-        unavailable: dict[str, str] | None = None,
+        runner_capabilities: dict[str, str | None] | None = None,
     ):
         self.runner_mgr = runner_mgr
         self.output_queue = _ReplyQueue(output_queue)
@@ -268,10 +294,7 @@ class EngineUtilityHandler:
         # Request id of the complete update this engine applied, the only one
         # a FINISH may commit.
         self._awaiting_finish: str | None = None
-        # What the runners cannot take, by feature, with why, as they said at
-        # startup (ask_what_runners_cannot_take); empty if they were not
-        # asked, and then they refuse before writing themselves.
-        self._unavailable = dict(unavailable or {})
+        self._runner_capabilities = runner_capabilities or {}
         # Whether the engine was fenced when the current sync began, and
         # whether any update of it may have written; a sync that fails having
         # written nothing leaves the fence as it was.
@@ -283,6 +306,14 @@ class EngineUtilityHandler:
         self._awaiting_finish_stream: tuple[str, int] | None = None
         self._committed_stream_versions: dict[str, int] = {}
 
+    def runner_refusals(self) -> dict[str, str]:
+        """Only refusals go into READY. An offer must never mask a peer's veto."""
+        return {
+            name: reason
+            for name, reason in self._runner_capabilities.items()
+            if reason is not None
+        }
+
     def process_queue(self, utility_queue, engine):
         """Drain *utility_queue*: a command an engine takes for its group is held
         (`hold_group_command`), every other one is dispatched (`dispatch_command`).
@@ -292,9 +323,8 @@ class EngineUtilityHandler:
         between the last empty get and a later clear lost its flag and sat
         unseen until another arrived. For a FINISH that cost a whole sync.
 
-        Memory residency stays on ``engine._is_rl_weights_offloaded``; weight
-        synchronization safety uses ``engine._weight_sync_fenced``. The busy
-        loop skips model execution while either is true.
+        Weight and KV residency hold scheduling independently of the weight
+        sync fence and an explicit generation pause.
 
         The fence goes up with a sync's first update and comes down at its
         FINISH. After a sync failed or was abandoned the weights are not whole
@@ -357,12 +387,15 @@ class EngineUtilityHandler:
             reply = self._refuse(cmd, args, refusal)
         # Track sleep/wake transitions
         if cmd == "release_memory":
+            # Even on error, a peer may already have released its pool.
+            if change == "kv":
+                engine._is_rl_kv_offloaded = True
             if "weights" in memory_tags(args):
                 # Some ranks may already have released their weights
                 # before a peer reports failure. Conservatively stop
                 # serving until an all-rank resume succeeds.
                 engine._is_rl_weights_offloaded = True
-                if _weights_discarded(reply):
+                if _weights_discarded(reply, self._runner_capabilities):
                     # Resumed, they are allocated, not written: only a
                     # sync that rewrites every parameter makes them
                     # whole, and nothing serves before it.
@@ -376,17 +409,11 @@ class EngineUtilityHandler:
                 else:
                     logger.info(f"{self.label}: engine entered sleep mode")
         elif cmd == "resume_memory":
-            if "weights" in memory_tags(args) and not (
-                isinstance(reply, dict) and reply.get("error")
-            ):
-                engine._is_rl_weights_offloaded = False
-                if engine._weight_sync_fenced:
-                    logger.warning(
-                        f"{self.label}: weights resumed, but serving "
-                        f"stays fenced until a complete sync succeeds"
-                    )
-                else:
-                    logger.info(f"{self.label}: engine exited sleep mode")
+            if not isinstance(reply, dict) or "error" in reply:
+                return
+            tags = memory_tags(args)
+            if not engine.defer_memory_wake(args, tags):
+                self.finish_memory_wake(engine, tags)
         elif cmd in WEIGHT_UPDATE_UTILITY_CMDS:
             failed = isinstance(reply, dict) and bool(reply.get("error"))
             self._sync_wrote = self._sync_wrote or not _wrote_nothing(reply)
@@ -453,12 +480,10 @@ class EngineUtilityHandler:
                     self._committed_stream_versions[group] = version
                     self._awaiting_finish_stream = None
                 engine._rl_weights_inconsistent = False
+                # A sync confirms the writes. Only wake confirms that module
+                # hooks have rebound their storage and clears the sleep hold.
                 engine._weight_sync_fenced = False
-                engine._is_rl_weights_offloaded = False
-                logger.info(
-                    f"{self.label}: globally complete weight sync "
-                    f"committed; engine exited sleep mode"
-                )
+                logger.info(f"{self.label}: globally complete weight sync committed")
 
     def _continues_weight_sync(self, cmd: str, args) -> bool:
         """Whether *cmd* is a later bucket of the sync in progress."""
@@ -497,9 +522,7 @@ class EngineUtilityHandler:
             cmd, args
         ):
             return None
-        if cmd == RECEIVE_WEIGHTS_RDMA_CMD:
-            return self._unavailable.get(RDMA_WEIGHT_RECEIVE_FEATURE)
-        return self._unavailable.get(WEIGHT_RELOAD_FEATURE)
+        return self._runner_capabilities.get(weight_sync_feature(cmd, args))
 
     def _prepare_engine(self, engine, cmd: str, change: str | None, args) -> str | None:
         """Ready *engine* for *cmd*; return why it cannot be, or None.
@@ -511,19 +534,42 @@ class EngineUtilityHandler:
         starts_sync = cmd in WEIGHT_UPDATE_UTILITY_CMDS and not (
             self._continues_weight_sync(cmd, args)
         )
-        if change is None and not starts_sync:
+        if cmd == "release_memory":
+            refusal = self._release_refusal(change, args)
+            if refusal is not None:
+                return refusal
+        drain_for_weights = starts_sync or (cmd == "release_memory" and change is None)
+        if change is None and not drain_for_weights:
             return None
         args = args if isinstance(args, dict) else {}
         deadline = time.monotonic() + min(
             _KV_QUIESCE_TIMEOUT_S, _remaining_timeout(args, _KV_QUIESCE_TIMEOUT_S)
         )
         try:
-            if starts_sync:
+            if drain_for_weights:
                 engine.prepare_weight_sync(deadline)
             if change is not None:
                 engine.prepare_kv_change(weights=change == "weights", deadline=deadline)
         except RuntimeError as exc:
             return str(exc)
+        return None
+
+    def _release_refusal(self, change: str | None, args) -> str | None:
+        """Why a ``release_memory`` with *args* must not free anything, if it
+        must not. Decided before preemption, so a refusal leaves serving as it
+        was."""
+        if self._weight_sync_in_progress:
+            # Earlier buckets still count toward a full sync even if their
+            # storage is discarded before the final bucket.
+            return "cannot release memory during a weight sync"
+        kv_refusal = self._runner_capabilities.get(KV_RELEASE_FEATURE)
+        if change == "kv" and kv_refusal is not None:
+            return f"cannot release KV memory: {kv_refusal}"
+        # Resumed, discarded weights are allocated, not written, and only a
+        # sync that rewrites every parameter lets the engine serve again.
+        weight_refusal = self._runner_capabilities.get(WEIGHT_RELEASE_FEATURE)
+        if "weights" in memory_tags(args) and weight_refusal is not None:
+            return f"cannot discard weights the runners cannot reload: {weight_refusal}"
         return None
 
     def _refuse(self, cmd: str, args, reason: str) -> dict:
@@ -946,6 +992,9 @@ class EngineUtilityHandler:
 
         When ``ipc_handles`` (per-GPU dict) is present, each ModelRunner
         opens only its own GPU's handle — always same-GPU IPC, safe on ROCm.
+
+        ``is_checkpoint_format`` marks buckets that carry the checkpoint's own
+        tensors (`atom.rollout.checkpoint_sync`).
         """
         reply = self._update_on_every_rank(
             "update_weights_ipc",
@@ -956,6 +1005,13 @@ class EngineUtilityHandler:
             args.get("is_last", True),
             args.get("ipc_handles"),
             barrier=True,
+            # Only a checkpoint-format bucket says so: a full-precision one
+            # reaches the runners as before.
+            call_kwargs=(
+                {"is_checkpoint_format": True}
+                if is_checkpoint_format_update("update_weights_ipc", args)
+                else None
+            ),
         )
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
         return reply
@@ -985,7 +1041,12 @@ class EngineUtilityHandler:
         return reply
 
     def _call_every_rank(
-        self, cmd: str, method: str, *call_args, timeout: float = 300.0
+        self,
+        cmd: str,
+        method: str,
+        *call_args,
+        timeout: float = 300.0,
+        stop_on_dispatch_failure: bool = False,
     ) -> tuple[list | None, dict | None]:
         """Run an EngineCore-owned worker operation on every TP rank, returning
         ``(replies, None)`` on success or ``(None, error_reply)`` on failure."""
@@ -995,7 +1056,15 @@ class EngineUtilityHandler:
         )
         try:
             replies = self.runner_mgr.utility_rpc(method, payload, timeout=timeout)
-        except Exception as exc:
+        except BaseException as exc:
+            if stop_on_dispatch_failure:
+                # A peer can already be in a collective this stage never
+                # enqueued. Report the failure before teardown waits for it.
+                # Late or failed worker replies arrive as RpcResults below.
+                self.engine._send_engine_dead()
+                raise
+            if not isinstance(exc, Exception):
+                raise
             logger.exception(f"{self.label}: {cmd} utility_rpc failed")
             return None, self._error_reply(cmd, exc)
         failed = [reply for reply in replies if not reply.ok]
@@ -1046,6 +1115,28 @@ class EngineUtilityHandler:
         self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
         return reply
 
+    def _handle_is_sleeping(self, args: dict) -> dict:
+        """Whether a memory release is holding scheduling on this engine."""
+        engine = self.engine
+        sleeping = engine._is_rl_weights_offloaded or engine._is_rl_kv_offloaded
+        reply = {"cmd": "is_sleeping", "result": sleeping}
+        self.output_queue.put_nowait(("UTILITY_RESPONSE", reply))
+        return reply
+
+    def finish_memory_wake(self, engine, tags: tuple[str, ...]) -> None:
+        """Lift only the holds for the resources confirmed to be back."""
+        if "kv_cache" in tags:
+            engine._is_rl_kv_offloaded = False
+        if "weights" in tags:
+            engine._is_rl_weights_offloaded = False
+            if engine._weight_sync_fenced:
+                logger.warning(
+                    f"{self.label}: weights resumed, but serving "
+                    f"stays fenced until a complete sync succeeds"
+                )
+            else:
+                logger.info(f"{self.label}: weights resumed")
+
     def _handle_resume_memory(self, args: dict) -> dict:
         """Handle memory resume command (wake up mode).
 
@@ -1059,6 +1150,7 @@ class EngineUtilityHandler:
             "resume_memory",
             tags,
             timeout=_remaining_timeout(args, 300.0),
+            stop_on_dispatch_failure=args.get("pp_wake", False),
         )
         if reply is None:
             if self._recapture.note_resume(replies):
@@ -1112,7 +1204,7 @@ class EngineUtilityHandler:
                     reply = {
                         "cmd": PAUSE_GENERATION_CMD,
                         "refused": "cannot drain: the engine is held (paused, weights "
-                        "offloaded, a weight sync)",
+                        "or KV offloaded, a weight sync)",
                     }
                 else:
                     engine.scheduler.admission_closed = True
@@ -1461,6 +1553,10 @@ class EngineUtilityHandler:
                     "kv_blocks_deferred_free": physical_block_count(
                         (seq.block_table for seq in deferred_free),
                         kv_pool.num_blocks,
+                    ),
+                    "state_slots_deferred_free": sum(
+                        len(getattr(seq, "state_slots", None) or ())
+                        for seq in deferred_free
                     ),
                 }
 

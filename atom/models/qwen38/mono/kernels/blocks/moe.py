@@ -31,7 +31,8 @@ dimension is every row of the chunk, and only the rows that picked the expert ke
 and store nothing), each with its own routing and union. The slots of a row are its ``top_k`` routed ranks, then the
 fixed experts ``shared`` (the fused shared expert, slot E of the tensors).
 
-The experts are Atom's tensors in aiter's A8W4 MoE layout, read **in place** (``Experts``;
+The experts are read **in place** (``Experts``): tensors in aiter's A8W4 MoE layout (the Quark checkpoint), or ATOM's
+block-FP8 ones in aiter's (16, 16) shuffle with fp32 128 x 128 block scales (``FP8BLK``;
 ``weights.source.bind`` checks the layout): one buffer resource per tensor, the expert's offset in
 the per-lane offset. Expert ids are clamped to the tensors' slots (a corrupt id reads a wrong expert, never out of
 bounds).
@@ -43,6 +44,7 @@ from types import SimpleNamespace
 
 import flydsl.expr as fx
 import torch
+from aiter.ops.flydsl.moe_common import GateMode
 from flydsl.expr import gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T
 
@@ -70,6 +72,12 @@ from atom.models.qwen38.mono.kernels.device.ops import (
 from atom.models.qwen38.mono.kernels.geometry import MoEGeometry
 from atom.models.qwen38.mono.kernels.program import PlanError, Region, Scenario, Stage
 from atom.models.qwen38.mono.kernels.target import MI355X
+from atom.models.qwen38.mono.kernels.weights.aiter_moe import (
+    expert_address,
+    scale_k_stored,
+    scale_slot_bytes,
+    separated_row_group,
+)
 
 WAVES = MI355X.waves
 THREADS = MI355X.threads
@@ -80,12 +88,30 @@ INT_MIN = -(2**31)
 # ------------------------------------------------------------------ specs
 
 
+MXFP4 = "mxfp4"  # aiter's A8W4 experts: MXFP4 weights, E8M0 codes per row and 32 K
+FP8BLK = "fp8blk"  # aiter's block-FP8 experts: E4M3 weights, an fp32 scale per 128 rows x 128 K
+BLK = 128  # the block-FP8 scale block (rows and K)
+ZERO_CODE = 127  # E8M0 code of 1.0: the block-FP8 weights' MFMA scale (the fp32 block scale multiplies after)
+BS_FLOOR = 2.0**-60  # the smallest block scale ``_mma`` divides by
+
+
 @dataclass(frozen=True)
 class Experts:
-    """Expert weights in aiter's A8W4 MoE layout, read in place: ``w`` [slots, n_stored,
-    k_stored / 2] (fp4x2) and ``s`` [slots * n_stored, k_stored / 32] (E8M0) pointer-table args.
-    ``n`` x ``k`` is the used weight of an expert (``gate_up``: 2 x inter rows, gate / up
-    interleaved per 16-row block; the padding is zero and never read)."""
+    """Expert weights read in place, in one of two aiter tensor formats (``fmt``) and, for gate_up, one of aiter's two
+    gate / up layouts (``gate_mode``, aiter's ``GateMode``):
+
+    - ``MXFP4``: aiter's A8W4 MoE layout, ``w`` [slots, n_stored, k_stored / 2] (fp4x2) and ``s`` [slots * n_stored,
+      ks_stored / 32] (E8M0; ``ks_stored``: ``aiter_moe.scale_k_stored``); gate_up either ``GateMode.INTERLEAVE``,
+      gate / up interleaved per 16-row block (Mono's own padded copy), or ``GateMode.SEPARATED``, ATOM's own gate
+      rows then up rows of ``n_stored / 2`` each (``aiter_moe.expert_address`` maps a unit's row group to its stored
+      one);
+    - ``FP8BLK``: ATOM's block-FP8 experts (``Fp8MoEMethod`` per_1x128), ``w`` [slots, n_stored, k_stored] E4M3 in
+      aiter's ``shuffle_weight(layout=(16, 16))`` (a 16 x 128 unit is 2 KiB, two 1 KiB halves of K 64: ``gemv``'s
+      MXFP8 A-operand units, read unchanged) and ``s`` [slots, n_stored / 128, k_stored / 128] fp32 (row-major); gate_up
+      ``GateMode.SEPARATED``: gate rows ``0 .. n / 2``, up rows ``n / 2 .. n``.
+
+    ``n`` x ``k`` is the used weight of an expert (``gate_up``: 2 x inter rows; the padding is zero and never read).
+    """
 
     w: str
     s: str
@@ -95,11 +121,48 @@ class Experts:
     n_stored: int
     k_stored: int
     gate_up: bool
+    fmt: str = MXFP4
+    # gate_up's layout (aiter's ``GateMode``); None for the down projection, which has no gate / up (aiter's
+    # ``moe_shuffle_weight`` ignores ``is_guinterleave`` without ``gate_up``: both layouts are the same bytes)
+    gate_mode: GateMode | None = None
 
     def __post_init__(self):
-        if self.n % 16 or self.k % 128 or self.n_stored % 32 or self.k_stored % 256:
+        if self.gate_up != (self.gate_mode is not None):
+            raise ValueError(f"{self}: gate_up takes a gate_mode, down none")
+        if self.gate_up and self.gate_mode not in (
+            GateMode.INTERLEAVE,
+            GateMode.SEPARATED,
+        ):
             raise ValueError(
-                f"{self}: n % 16, k % 128, n_stored % 32 and k_stored % 256 must be 0"
+                f"{self}: gate_up takes GateMode.INTERLEAVE or SEPARATED, the layouts the addressing reads"
+            )
+        sep = self.gate_mode == GateMode.SEPARATED
+        if self.fmt == FP8BLK:
+            if (
+                self.n != self.n_stored
+                or self.k != self.k_stored
+                or self.n % BLK
+                or self.k % BLK
+                or (self.gate_up and ((self.n // 2) % BLK or not sep))
+            ):
+                raise ValueError(
+                    f"{self}: block-FP8 experts are unpadded, n and k (and the gate / up halves) multiples of {BLK}, "
+                    "gate_up GateMode.SEPARATED"
+                )
+            return
+        if self.fmt != MXFP4:
+            raise ValueError(f"{self}: unknown expert format {self.fmt!r}")
+        if self.n % 16 or self.k % 128 or self.n_stored % 32 or self.k_stored % 128:
+            raise ValueError(
+                f"{self}: n % 16, k % 128, n_stored % 32 and k_stored % 128 must be 0"
+            )
+        if self.gate_up and not sep and self.k_stored % 256:
+            raise ValueError(
+                f"{self}: a GateMode.INTERLEAVE slot needs k_stored % 256 == 0"
+            )
+        if sep and self.n_stored % 64:
+            raise ValueError(
+                f"{self}: GateMode.SEPARATED halves need n_stored % 64 == 0 (halves of whole row-group pairs)"
             )
         if self.n > self.n_stored or self.k > self.k_stored:
             raise ValueError(
@@ -108,7 +171,14 @@ class Experts:
 
     @property
     def w_bytes(self) -> int:  # one expert's weights
+        if self.fmt == FP8BLK:
+            return self.n_stored * self.k_stored
         return self.n_stored * self.k_stored // 2
+
+    @property
+    def ks_stored(self) -> int:
+        """The scale codes' stored K (``aiter_moe.scale_k_stored``)."""
+        return scale_k_stored(self.k_stored)
 
     def weight_specs(self) -> tuple:
         from atom.models.qwen38.mono.kernels.weights.source import (
@@ -118,6 +188,26 @@ class Experts:
         )
 
         params = (("gate_up", self.gate_up), ("n", self.n), ("k", self.k))
+        if self.fmt == FP8BLK:
+            return (
+                WeightSpec(
+                    self.w,
+                    "aiter.fp8blk.moe",
+                    (self.slots, self.n_stored, self.k_stored),
+                    (torch.float8_e4m3fn,),
+                    attrs=(("is_shuffled", True),),
+                    params=params,
+                ),
+                WeightSpec(
+                    self.s,
+                    "f32.blk.moe",
+                    (self.slots, self.n_stored // BLK, self.k_stored // BLK),
+                    (torch.float32,),
+                    params=params,
+                ),
+            )
+        if self.ks_stored != self.k_stored:
+            params += (("k_weights", self.k_stored),)
         return (
             WeightSpec(
                 self.w,
@@ -130,7 +220,7 @@ class Experts:
             WeightSpec(
                 self.s,
                 "aiter.e8m0.moe",
-                (self.slots * self.n_stored, self.k_stored // 32),
+                (self.slots * self.n_stored, self.ks_stored // 32),
                 E8M0,
                 params=params + (("experts", self.slots),),
             ),
@@ -189,6 +279,14 @@ class _GPlan:
     lg_total: int
     rows_all: int = 0  # the step's rows (chunks of ``rows``; 0: one chunk)
     kind: str = "swiglu"  # linear._items' epilogue kind (gate_up)
+    wfmt: str = MXFP4  # the experts' format (``Experts.fmt``)
+    # gate_up's layout (``Experts.gate_mode``, aiter's ``GateMode``; None: down). ``GateMode.SEPARATED`` (FP8BLK, or
+    # ATOM's own MXFP4 tensors): the unit's row groups interleave the stored halves
+    gate_mode: GateMode | None = None
+
+    @property
+    def fp8(self):
+        return self.wfmt == FP8BLK
 
     @property
     def xk(
@@ -210,11 +308,15 @@ class _GPlan:
 
     @property
     def w_bytes(self):  # one expert's weights
+        if self.fp8:
+            return self.n_stored * self.k_stored
         return self.n_stored * self.k_stored // 2
 
     @property
     def s_bytes(self):  # one expert's scales
-        return self.n_stored * self.k_stored // 32
+        if self.fp8:
+            return (self.n_stored // BLK) * (self.k_stored // BLK) * 4
+        return scale_slot_bytes(self.n_stored, self.k_stored)
 
     @property
     def steps(self):  # stored K steps of an expert
@@ -498,25 +600,82 @@ def _tensor_rsrc(k, p):
     )
 
 
+def _phys_rg(p, rg):
+    """FP8BLK's block scales (``_bs_issue``; MXFP4 addresses go through ``aiter_moe.expert_address``): the stored
+    row group of the unit's row group ``rg``: itself for the down projection; in ``GateMode.SEPARATED`` halves
+    (FP8BLK gate_up) the units interleave them
+    (even: gate block ``rg / 2``, odd: up block ``rg / 2``): ``separated_row_group(rg, n_stored / 2)``. Ints,
+    tensors or traced values.
+    """
+    if p.gate_mode != GateMode.SEPARATED:
+        return rg
+    return separated_row_group(rg, p.n_stored // 2)
+
+
+def _addr(p, rg, st):
+    """(unit, lane 0's scale dword, code byte) of the unit's row group ``rg``, K step ``st`` in one expert slot:
+    ``aiter_moe.expert_address``, the one addressing the CPU tests check."""
+    return expert_address(rg, st, p.n_stored, p.k_stored, p.gate_mode)
+
+
 def _w_issue(p, r_w, e, rg, st, lane, valid, cm=gemv.CM_NT):
-    """The 16 B of expert ``e``'s weight unit (row group ``rg``, K step ``st``) of this lane (0 if
-    not valid)."""
-    return gemv.load_weight(
-        r_w, e * (p.w_bytes // 1024) + rg * p.steps + st, lane, valid, cm=cm
+    """This lane's part of expert ``e``'s weight unit (row group ``rg``, K step ``st``): MXFP4 16 B, FP8BLK 32 B (two
+    16 B loads, each instruction one contiguous 1 KiB); 0 if not valid."""
+    unit = _addr(p, rg, st)[0]
+    if p.fp8:
+        unit = e * (p.w_bytes // 2048) + unit
+        return gemv.load_weight(r_w, unit, lane, valid, fmt=gemv.MXFP8, cm=cm)
+    return gemv.load_weight(r_w, e * (p.w_bytes // 1024) + unit, lane, valid, cm=cm)
+
+
+def _bs_issue(p, r_s, e, rg, st):
+    """FP8BLK: the fp32 scale of expert ``e``'s (row group ``rg``, K step ``st``) block, every lane the same word (a
+    16-row group lies in one 128-row block)."""
+    off = (
+        e * (p.s_bytes // 4)
+        + (_phys_rg(p, rg) // (BLK // 16)) * (p.k_stored // BLK)
+        + st
     )
+    s = fx.Float32(bo.buffer_load(r_s, off, vec_width=1, dtype=T.f32, cache_modifier=0))
+    # ``_mma`` divides by it: an all-zero block's 0 would turn the chain into NaN
+    return fx.max(s, fx.Float32(BS_FLOOR))
 
 
-def _s_issue(p, r_s, e, rg, k1, lane):
-    """Expert ``e``'s scale dword of row-group pair ``rg // 2``, K-step pair ``k1`` of this lane:
-    codes of (rg pair, st pair) at byte ``2 (st % 2) + rg % 2``."""
-    off = e * (p.s_bytes // 4) + ((rg // 2) * (p.steps // 2) + k1) * 64 + lane
+def _mma(p, acc, w, ws, x, xs, prev=None):
+    """acc += one weight unit x the activation: MXFP4 (``ws`` its E8M0 dword code), or FP8BLK (``ws`` the block's
+    fp32 scale). FP8BLK chains keep ``acc`` in units of the current block's scale (``prev``: the chain's previous
+    block scale, None on its first unit, whose ``acc`` is 0): ``acc * prev / ws`` is the MFMA's accumulator, at
+    weight scale 1.0, and ``_mma_end`` multiplies the last scale back. Accumulating in place keeps the MFMA on its
+    own accumulator registers; a zero-accumulator MFMA plus ``acc += t * ws`` needs a second set (VGPR spills).
+    The ratio is a true division: ``prev * v_rcp(ws)`` spills at B2-B4 (LLVM keeps the raw intrinsic's operands
+    live across the chain), the IEEE divide does not."""
+    if not p.fp8:
+        return gemv.mfma_w4a8(acc, w, ws, x, xs)
+    if prev is not None:
+        r = prev / ws
+        acc = fx.Vector.from_elements([acc[c] * r for c in range(4)], fx.Float32)
+    return gemv.mfma_wxa8(acc, w, fx.Int32(ZERO_CODE), x, xs, gemv.MXFP8)
+
+
+def _mma_end(p, acc, ws):
+    """A finished ``_mma`` chain's sum (``ws``: its last unit's scale; MXFP4 chains are already the sum)."""
+    if not p.fp8:
+        return acc
+    return fx.Vector.from_elements([acc[c] * ws for c in range(4)], fx.Float32)
+
+
+def _s_issue(p, r_s, e, rg, st, lane):
+    """Expert ``e``'s scale dword of this lane holding the code of row group ``rg``, K step ``st`` (and of the K step
+    of the same pair; ``_code`` picks it): ``expert_address``."""
+    off = e * (p.s_bytes // 4) + _addr(p, rg, st)[1] + lane
     return fx.Int32(
         bo.buffer_load(r_s, off, vec_width=1, dtype=T.i32, cache_modifier=0)
     )
 
 
-def _code(dw, rg, st):
-    return dw >> ((st % 2) * 16 + (rg % 2) * 8)
+def _code(p, dw, rg, st):
+    """The E8M0 code of row group ``rg``, K step ``st`` in its scale dword ``dw`` (``_s_issue``), in the low byte."""
+    return dw >> (_addr(p, rg, st)[2] * 8)
 
 
 # ------------------------------------------------------------------ device: gate_up
@@ -979,11 +1138,15 @@ def moe_blocks(
     args: MoEArgs = _ARGS,
     knobs: dict | None = None,
     base: int = 0,
+    wfmt: str = MXFP4,
+    *,
+    gate_mode: GateMode,
 ) -> list[Block]:
     """The target's MoE: the Router's GEMV (from ``x_bf16``, BF16) -> ``moe_line.LineMoE`` (the routing selected in
     every line CTA from the Router's partials; gate_up with the fused shared expert, SwiGLU, down and the weighted
     combine into ``out.hc``; experts from ``x_mx``, MXFP8, the same rows). ``knobs``: ``router`` / ``line``
-    constructor knobs; the Router's and the line's CTAs from ``base``."""
+    constructor knobs; the Router's and the line's CTAs from ``base``; ``wfmt`` / ``gate_mode``: the experts' format
+    and gate / up layout (``Experts.fmt`` / ``Experts.gate_mode``)."""
     from atom.models.qwen38.mono.kernels.blocks.moe_line import LineMoE
 
     knobs = knobs or {}
@@ -1013,6 +1176,6 @@ def moe_blocks(
             router.source,
             out.hc,
             args,
-            **{"base": base, **knobs["line"]},
+            **{"base": base, **knobs["line"], "wfmt": wfmt, "gate_mode": gate_mode},
         ),
     ]

@@ -171,6 +171,17 @@ class VerifyPlan(NamedTuple):
     checked: bool
 
 
+class RatioVerifySpec(NamedTuple):
+    """The bound draft's acceptance rule and TP agreement for every step."""
+
+    block: bool
+    ids_agree: bool
+    # Conditional probabilities rounded to the device's fp32 values.
+    synthetic_rates: tuple[float, ...] | None = None
+    # Fixed at bind. Individual steps can still contain no raced requests.
+    race_armed: bool = False
+
+
 class RatioVerifyInputs(NamedTuple):
     """What a drafter hands one probability-ratio verify."""
 
@@ -206,7 +217,8 @@ class RatioVerifyInputs(NamedTuple):
     #: each draft position's conditional rate, fp32-rounded
     #: (`rejection_sampler.synthetic_cond_rates`), or None. The verify runs
     #: whole and only its accept decision follows them (module doc). The
-    #: verifier's, not the drafter's: `RejectionSampler` fills it in.
+    #: drafter supplies the same rates via `DSparkLossless.verify_inputs` to
+    #: both the logits and the fused head verify.
     synthetic_rates: tuple[float, ...] | None = None
 
 

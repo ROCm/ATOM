@@ -71,10 +71,11 @@ def pool_sharing(kv_transfer_config) -> dict[str, Any]:
     settings alone; nothing is built and mori is not imported."""
     settings = UmbpPoolSettings.from_transfer_config(kv_transfer_config)
     return {
-        "loads": settings.fetch,
+        "copies": settings.fetch,
         "session_migrate_margin": (
             settings.session_migrate_margin if settings.fetch else None
         ),
+        "margin_key": "session_migrate_margin",
     }
 
 

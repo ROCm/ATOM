@@ -144,6 +144,17 @@ with `enforce_eager=False` and `CompilationConfig(level=0, ...)`:
 - `cudagraph_mode=CUDAGraphMode.TR_HYBRID` records the forward as token
   graphs, attention running eagerly between their segments.
 
+A native prefill fuses the SWA window producer, with TP or DP attention and
+decoder bounded replay on or off, when it uses FP8 KV or A8W4 (FP4 KV)
+attention, TBO is off, no plugin serves it, it is not a disaggregated decode
+instance, and the GPU is gfx950 or gfx1250, where the fused kernels were
+measured. The RoPE/quantization kernels
+snapshot the SWA history into the step's staging source and commit the new ring
+rows themselves, so attention reads staging and no window write follows it.
+Under bounded replay the encoder layers and the forward's own rows are fused;
+the decoder tail, which records in a request graph, keeps the separate snapshot
+and the commit behind attention, as does every other configuration.
+
 Under either mode a decode forward runs the width the step declares --
 `running_bs` requests and `running_tokens` rows -- rather than the scheduled
 batch, because a replay runs the width it was captured at whatever the batch
@@ -303,12 +314,14 @@ These buffers are persistent execution memory, allocated in builder
 initialization before warmup and KV sizing. `ModelRunner.get_num_blocks()`
 subtracts peak/current PyTorch allocated bytes from the GPU budget, which
 already includes the device buffers and indptrs; pinned CPU memory is host
-memory. There is no second TBO-specific reservation. `release_kv_pools()`
-releases PAGE/STATE cache views, while these execution buffers remain resident
-across rollout sleep/wake, like the parent forward buffers and score workspace.
-Consequently sleep does not reclaim their VRAM; wake reuses the same buffers
-and allocates the saved KV pool size. Full execution-buffer reclamation would
-also require rebinding the runner's H2D publication and graph references.
+memory. There is no second TBO-specific reservation.
+
+DeepSeek-V4.1 refuses a rollout sleep that would free KV memory. Dropping
+the PAGE/STATE views with `release_kv_pools()` leaves the arena and the
+runner's execution buffers allocated. For KV-only sleep with CUDA graphs,
+set `Config.sleep_keeps_memory_resident=True` and keep `enforce_eager=False`.
+The pools stay allocated at the same addresses across sleep and wake, so
+this mode returns no KV memory to a colocated trainer.
 
 When the private Engram TP collective is unavailable, the TBO parent
 materializes one fallback gather per layer before launching workers; child

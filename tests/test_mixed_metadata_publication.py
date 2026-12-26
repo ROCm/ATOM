@@ -145,7 +145,12 @@ def test_prepare_model_publishes_decode_local_query_spans(monkeypatch, spec):
     runner._producer_graph_shapes = lambda: None
     runner._cut_ubatches = lambda mode, batch: mode
     runner._verify_spans = lambda batch: None
-    runner.prepare_sample = lambda batch, group: (None, None, None, True, False)
+    # the sampler stages at the padded batch the draft runs at (the race
+    # draft's host and device must take the same batch size)
+    sampled_at = []
+    runner.prepare_sample = lambda batch, group, running_bs: (
+        sampled_at.append(running_bs) or (None, None, None, True, False)
+    )
     runner.enforce_eager = True
     runner.graphs_off = True
     runner.capture_sizes_np = np.array([], dtype=np.int32)
@@ -192,6 +197,7 @@ def test_prepare_model_publishes_decode_local_query_spans(monkeypatch, spec):
     runner.h2d_owner.begin()
     model_runner.ModelRunner.prepare_model(runner, batch)
     assert calls == ["tokens", "attention"]
+    assert sampled_at == [mode.running_bs]
     ids = runner.forward_vars["batch_id_per_q_token"].gpu[
         : batch.total_tokens_num_decode
     ]

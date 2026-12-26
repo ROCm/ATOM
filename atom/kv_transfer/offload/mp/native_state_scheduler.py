@@ -211,14 +211,10 @@ class NativeStateLMCacheMPConnectorScheduler(LMCacheMPConnectorScheduler):
             seq._mp_checkpoint_hashes = chain
         return int(chain[count - 1])
 
-    def _lookup_token_ids(self, seq: Any) -> list[int]:
+    def _lookup_len(self, seq: Any) -> int:
         # Truncate the QUERY, not its answer: MP recurrent/window keys and read
         # locks belong to the requested endpoint. A full-prompt query followed
         # by rounding the result would pair the earlier KV with later state.
-        boundary = self._chunk_floor(max(0, int(seq.num_prompt_tokens) - 1))
-        return list(seq.token_ids[:boundary])
-
-    def _lookup_len(self, seq: Any) -> int:
         return self._chunk_floor(max(0, int(seq.num_prompt_tokens) - 1))
 
     def get_num_new_matched_tokens(self, seq: Any) -> tuple[int, bool]:

@@ -111,7 +111,7 @@ def _step(m, runner, group, tables):
         required_channel=None,
         block_tables=tables,
     )
-    m.runner.ModelRunner.prepare_sample(runner, batch, group)
+    m.runner.ModelRunner.prepare_sample(runner, batch, group, bs)
     return group.counts[group.indices["draft_alloc_pages"]]
 
 

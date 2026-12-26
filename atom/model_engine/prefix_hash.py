@@ -77,6 +77,27 @@ class ShippedChain(NamedTuple):
     hashes: array.array  # "Q"
 
 
+def chain_overlap_tokens(
+    old: ShippedChain | None, new: ShippedChain | None
+) -> int | None:
+    """Tokens two prompts' hash chains share from their start, or None when
+    either has no chain or their block sizes differ. A chained hash covers its
+    whole prefix, so the shared blocks are a prefix and bisect."""
+    if old is None or new is None:
+        return None
+    if old.hash_block_size != new.hash_block_size:
+        return None
+    a, b = old.hashes, new.hashes
+    lo, hi = 0, min(len(a), len(b))
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if a[mid - 1] == b[mid - 1]:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo * new.hash_block_size
+
+
 def ship_prompt_hash_chain(seq, hash_block_size: int, *, block_hashes=None) -> None:
     """Attach `seq`'s chain for `BlockManager._adopt_shipped_chain`.
 
@@ -113,7 +134,8 @@ def ship_prompt_hash_chain(seq, hash_block_size: int, *, block_hashes=None) -> N
 def take_shipped_chains(seqs) -> list | None:
     """`seqs`' shipped chains, detached for the ADD frame that carries them
     beside the seqs (a pickled `Sequence` drops its chain); None if none has
-    one. The frontend keeps no copy."""
+    one. The seqs keep none; session affinity's `SessionPolicy` may still
+    hold a session's last chain (bounded by its `CHAIN_BUDGET`)."""
     chains = [getattr(seq, "prompt_hash_chain", None) for seq in seqs]
     if not any(chains):
         return None

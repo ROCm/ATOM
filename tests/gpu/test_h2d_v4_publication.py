@@ -42,6 +42,7 @@ def v41_runner(monkeypatch, pp_size):
         runner.forward_vars[name] = CpuGpuBuffer(4, dtype=torch.int32, device="cuda")
     runner.tokenID_processor = SimpleNamespace()
     builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
+    builder._prefill_window_fusion = False
     builder.geometry = geometry
     builder.score_workspace = None
     builder.model_runner = runner
@@ -407,6 +408,7 @@ def test_dummy_storage_isolation_survives_shared_metadata():
     from tests.attentions.deepseek_v41.helpers import metadata_buffers
 
     builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
+    builder._prefill_window_fusion = False
     builder.geometry = V41PoolGeometry(1, ((0, 2),), 32, 4, 512, 32)
     builder.block_size, builder.device = 32, "cuda"
     builder.score_workspace = None

@@ -169,19 +169,24 @@ def test_sp_token_graphs_are_bucketed_by_step_rows(monkeypatch, load, model_runn
     model.model.__dict__["_token_graph"].release_graphs()
 
 
-def test_memory_guard_skips_a_bucket_any_pcp_rank_cannot_fit(monkeypatch, model_runner):
+@pytest.mark.parametrize("peer", ["get_dp_group", "get_tp_group", "get_pcp_group"])
+def test_memory_guard_skips_a_bucket_any_peer_cannot_fit(
+    monkeypatch, model_runner, peer
+):
     # A rank with ample free memory must still skip the bucket a peer skips,
     # or the peers' captured collectives pair mismatched buckets.
-    groups = {"get_dp_group": 1, "get_pcp_group": 4}
-    for name, size in groups.items():
-        group = SimpleNamespace(world_size=size, cpu_group=name)
+    for name in ("get_dp_group", "get_tp_group", "get_pcp_group"):
+        group = SimpleNamespace(world_size=4 if name == peer else 1, cpu_group=name)
         monkeypatch.setattr(model_runner, name, lambda group=group: group)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (40 << 30, 80 << 30))
     reduced = []
 
     def all_reduce(free, op, group):
+        # group_min reduces negated values with MAX.
+        assert op == torch.distributed.ReduceOp.MAX
+        assert free.item() == -(40 << 30)
         reduced.append(group)
-        free.fill_(5 << 30)
+        free.fill_(-(5 << 30))
 
     monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
     from atom.model_engine.recapture import RunnerRecapture
@@ -190,9 +195,11 @@ def test_memory_guard_skips_a_bucket_any_pcp_rank_cannot_fit(monkeypatch, model_
         rank=0,
         _recapture=RunnerRecapture(),
         config=SimpleNamespace(
-            parallel_config=SimpleNamespace(data_parallel_size=1),
+            parallel_config=SimpleNamespace(
+                data_parallel_size=model_runner.get_dp_group().world_size
+            ),
             hf_config=SimpleNamespace(hidden_size=6144),
         ),
     )
     assert model_runner.ModelRunner._skip_token_bucket(runner, 1024)
-    assert reduced == ["get_pcp_group"]
+    assert reduced == [peer]

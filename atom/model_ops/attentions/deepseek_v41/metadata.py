@@ -86,6 +86,11 @@ class BatchStep:
     # The serving cache binds the parent's; TBO gives each child its own.
     # Keep this across begin_forward: only its live views depend on the step.
     prefill_window_staging: torch.Tensor | None = None
+    # Prefill snapshots the SWA history and commits the new ring rows in the
+    # RoPE producer, so attention reads staging and no write follows it. Only
+    # `_prepare_step` sets it. A bounded-replay tail, whose layers
+    # record inside a request graph, is built apart and keeps the deferred commit.
+    prefill_window_fusion: bool = False
     # A bounded-replay forward's `ReplayPlan` (`models.deepseek_v41.
     # bounded_replay`): the rows its decoder ran on (`decoder_step`). None
     # where the forward did not replay.
@@ -113,6 +118,9 @@ class BatchStep:
     tentative: bool = False
     # A one-token prefill, parent or microbatch, must not select decode kernels.
     is_prefill: bool = False
+    # Queries per `packed_prefill` chunk of a step that prefills
+    # (`prefill_tile`), set by the metadata builder.
+    query_tile: int = 32
     # Where each request starts, on the host. Built for `prefill_positions`
     # anyway, and published so the state lifecycle compares against the same
     # array rather than walking the spans again per forward.

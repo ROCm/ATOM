@@ -227,7 +227,7 @@ def test_rapidserve_entries_gate_sources_on_the_selected_stream(prefill):
         torch.cuda._sleep(2_000_000)
         return buf.copy_to_gpu(), None, None, None, True, False
 
-    def postprocess(batch, temperatures, top_ks, top_ps, all_greedy, head, *args, **kw):
+    def postprocess(batch, sampling, head, hidden_states):
         return head.logits.clone()
 
     runner.prepare_model = prepare

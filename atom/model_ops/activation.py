@@ -52,9 +52,12 @@ def mxfp4_act_mul_quant_fuse(
         fused_reduce_act_mul_and_mxfp4_quant,
     )
 
-    (x, x_scale), _ = fused_reduce_act_mul_and_mxfp4_quant(x, "silu", shuffle=shuffle)
+    (x_fp4, x_scale), _ = fused_reduce_act_mul_and_mxfp4_quant(
+        x, "silu", shuffle=shuffle
+    )
 
-    return x, x_scale
+    # View AITER's packed bytes as the dtypes declared by the fake implementation.
+    return x_fp4.view(torch.float4_e2m1fn_x2), x_scale.view(torch.float8_e8m0fnu)
 
 
 @torch.compiler.assume_constant_result

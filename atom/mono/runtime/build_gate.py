@@ -10,15 +10,14 @@ A mono kernel needs every CTA resident at once, and one whose waves need
 scratch can be dispatched only in part (the scratch the runtime holds for the
 grid), its resident CTAs then waiting for ever on the rest. Its VGPRs also
 keep only their active lanes across a spill to scratch, so a lane table
-(``LaneAddr``) reloaded under a partial exec mask hands its readers another
+(``LaneTableAddr``) reloaded under a partial exec mask hands its readers another
 lane's garbage.
 
 ``elf_refusal`` is the verdict on a compile's code objects: None, or why it
 may not run. A launcher's or a build key's is ``code_objects``' (it reads
 the objects through FlyDSL): ``gate_refusal``, which ``StepKernels`` takes
 (a refused step takes its original path), and ``compile_gated``, which
-raises ``GateRefused`` (GLM-5.2's ops, whose runner takes it as a failed
-build)."""
+raises ``GateRefused`` so the binding code can decline an unsupported build."""
 
 from atom.mono.runtime.compile import kernel_name, scratch_bytes
 from atom.mono.runtime.consensus import MonoUnsupported

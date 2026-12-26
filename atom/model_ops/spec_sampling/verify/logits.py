@@ -37,7 +37,11 @@ The device helpers (`tile_vocab_shard_and_offset`, `tile_of_id`,
 `LogitShards`, a build constant.
 
 A kernel reads which token's logits a slot reads (`verify_token_index`,
-`slot_span_and_logits_base`), where one of its tiles lies (`tile_read`), a
+`slot_span_and_logits_base`); through a reader of the token's logits
+(`StepTokenLogits`, the step's, made by a stage's ``token_logits_of``,
+`step_token_logits`; the mono LM head's reads each shard off its TP rank),
+where one of its tiles lies (`tile_read`), a stored q's logits
+(`q_candidate_logit_where`) and one id's (`uniform_logit_where`); a
 CTA's read of a tile whole (`tile_words`), and a logit's bits, value and
 order key in its `layout.LogitFormat` (``fmt``, a build constant):
 `unpack_logit_bits`, `logit_bits_to_f32`, `logit_key`, `max_key`,
@@ -73,8 +77,13 @@ from atom.model_ops.spec_sampling.verify.layout import (
     logit_format,
 )
 from atom.mono.device.halves import ashr2, hi_u, lo_u, splat, sub2
+from atom.mono.device.hand_off import (
+    ACROSS_LAUNCHES,
+    HandOffAccess,
+    load_for,
+)
 from atom.mono.device.ops import ld_i32, rsrc, traced
-from atom.mono.device.pointers import raw
+from atom.mono.device.pointers import g_ld, raw
 
 
 class LogitShards(NamedTuple):
@@ -280,30 +289,129 @@ class TileRead(NamedTuple):
     vocab_shard_size: object
     #: The tile's first id in the vocab: id ``first + k`` at tile position k.
     first: object
+    #: The logits' writer as their loads read them (`load_words`): a launch
+    #: before the reader's, or a CTA of its own launch on this rank or a TP
+    #: peer.
+    access: HandOffAccess = ACROSS_LAUNCHES
 
 
-def tile_read(base, tile, geometry: LogitShards, vocab_shard_stride, vocab_size, fmt):
-    """`TileRead` of ``tile`` of the token whose first logit is at ``base``
-    (`slot_span_and_logits_base`), its logits ``geometry`` shards
-    ``vocab_shard_stride`` elements apart, of ``fmt``."""
-    shard, local, first = tile_vocab_shard_and_offset(tile, geometry)
-    if const_expr(geometry.num_vocab_shards == 1):
-        return TileRead(shard_resource(base, vocab_size, fmt), local, vocab_size, first)
-    shard_base = base + Int64(shard) * Int64(vocab_shard_stride) * fmt.bytes
-    size = geometry.vocab_shard_size
-    return TileRead(shard_resource(shard_base, size, fmt), local, size, first)
+class StepTokenLogits(NamedTuple):
+    """A token's logits in a step's ``(num_tokens, num_vocab_shards,
+    vocab_shard_size)`` logits, as a verify stage reads them (`tile_read`,
+    `q_candidate_logit_where`, `uniform_logit_where`): its first logit's address
+    (`token_logits_base`) and the elements from a shard to the next
+    (`vocab_shard_stride`, unread with one shard). Another reader of a
+    token's logits (the mono LM head's, each shard a TP rank's) answers the
+    same three reads."""
+
+    base: object
+    vocab_shard_stride: object
+
+    def tile_read(self, tile, geometry: LogitShards, vocab_size, fmt):
+        """`TileRead` of ``tile``, its logits ``geometry`` shards of
+        ``fmt``."""
+        shard, local, first = tile_vocab_shard_and_offset(tile, geometry)
+        if const_expr(geometry.num_vocab_shards == 1):
+            resource = shard_resource(self.base, vocab_size, fmt)
+            return TileRead(resource, local, vocab_size, first)
+        shard_base = (
+            self.base + Int64(shard) * Int64(self.vocab_shard_stride) * fmt.bytes
+        )
+        size = geometry.vocab_shard_size
+        return TileRead(shard_resource(shard_base, size, fmt), local, size, first)
+
+    def q_candidate_logit_where(
+        self, entry, token_id, in_count, geometry: LogitShards, fmt
+    ):
+        """A stored q's entry ``entry`` (a lane's own), its id ``token_id``:
+        its logit of ``fmt`` as f32 where ``in_count``; elsewhere 0. Read at
+        the id, the entry unread. One shard: through the token's resource,
+        an off lane's index past it (no access). More: at the lane's own
+        address (`logit_offset`), as a token's shards may lie further apart
+        than a resource reaches; an off lane reads the token's first
+        logit."""
+        if const_expr(geometry.num_vocab_shards > 1):
+            offset = logit_offset(token_id, geometry, self.vocab_shard_stride)
+            at = in_count.select(offset, Int64(0))
+            logit = Float32(
+                g_ld(self.base + at * fmt.bytes, logit_type(fmt), fmt.bytes)
+            )
+            return in_count.select(logit, Float32(0.0))
+        extent = geometry.vocab_size
+        logits = rsrc(self.base, extent * fmt.bytes)
+        return Float32(
+            bo.buffer_load(
+                logits,
+                in_count.select(token_id, extent),
+                vec_width=1,
+                dtype=logit_type(fmt),
+            )
+        )
+
+    def uniform_logit_where(self, token_id, is_read, geometry: LogitShards, fmt):
+        """A uniform ``token_id``'s logit of ``fmt`` as f32 where ``is_read``
+        (uniform), elsewhere 0 with no access: the load issued either way,
+        through a resource of no extent where not read."""
+        if const_expr(geometry.num_vocab_shards == 1):
+            at, index, extent = Int64(0), token_id, geometry.vocab_size * fmt.bytes
+        else:
+            at = logit_offset(token_id, geometry, self.vocab_shard_stride) * fmt.bytes
+            index, extent = Int32(0), fmt.bytes
+        logits = rsrc(self.base + at, is_read.select(Int64(extent), Int64(0)))
+        return Float32(
+            bo.buffer_load(logits, index, vec_width=1, dtype=logit_type(fmt))
+        )
 
 
-def load_words(resource, first, count: int, fmt: LogitFormat):
+def step_token_logits(base, args) -> StepTokenLogits:
+    """The reader of a token's logits in the step's logits, its first logit
+    at ``base`` (`token_logits_base`), ``args`` a verify kernel's arguments
+    by name: a stage's ``token_logits_of`` in the verify's own launches."""
+    return StepTokenLogits(base, args["vocab_shard_stride"])
+
+
+# Functions, not methods: a kernel's method call on a local inside a dynamic
+# if makes FlyDSL carry the local through the if as its state.
+def tile_read(token_logits, tile, geometry: LogitShards, vocab_size, fmt):
+    """`TileRead` of ``tile`` of a token's logits (``token_logits``, a
+    reader such as `StepTokenLogits`), ``geometry`` shards of ``fmt``."""
+    return token_logits.tile_read(tile, geometry, vocab_size, fmt)
+
+
+def q_candidate_logit_where(
+    token_logits, entry, token_id, in_count, geometry: LogitShards, fmt
+):
+    """A stored q's entry ``entry`` (a lane's own, its id ``token_id``): its
+    logit of a token's logits (``token_logits``) as f32 where ``in_count``,
+    elsewhere 0. By the entry or by the id, as the reader holds it."""
+    return token_logits.q_candidate_logit_where(
+        entry, token_id, in_count, geometry, fmt
+    )
+
+
+def uniform_logit_where(token_logits, token_id, is_read, geometry: LogitShards, fmt):
+    """A uniform ``token_id``'s logit of a token's logits (``token_logits``)
+    as f32 where ``is_read`` (uniform), elsewhere 0 with no access."""
+    return token_logits.uniform_logit_where(token_id, is_read, geometry, fmt)
+
+
+def load_words(
+    resource,
+    first,
+    count: int,
+    fmt: LogitFormat,
+    access: HandOffAccess = ACROSS_LAUNCHES,
+):
     """``count`` words (a multiple of 4) from id ``first`` (a word's first)
-    on, logits of ``fmt``, through the buffer resource ``resource``."""
+    on, logits of ``fmt``, through the buffer resource ``resource``, read
+    as their writer's ``access`` says (`TileRead.access`)."""
     words = []
     for h in range_constexpr(count // 4):
         if const_expr(fmt.bytes == 4):
             word_offset = first + 4 * h
         else:
             word_offset = first // 2 + 4 * h
-        v = fx.Vector(bo.buffer_load(resource, word_offset, vec_width=4, dtype=T.i32))
+        v = fx.Vector(load_for(access, resource, word_offset, 4))
         for e in range_constexpr(4):
             words.append(Int32(v[e]))
     return words
@@ -315,10 +423,14 @@ def tile_words(read: TileRead, tid, fmt: LogitFormat):
     tile position; ids past the shard read as 0 and are masked by their
     position (`ids_left_in_vocab_shard`)."""
     k0 = tid * IDS_PER_THREAD
-    return (
-        load_words(read.rsrc, read.local + k0, IDS_PER_THREAD // fmt.ids_per_word, fmt),
-        k0,
+    words = load_words(
+        read.rsrc,
+        read.local + k0,
+        IDS_PER_THREAD // fmt.ids_per_word,
+        fmt,
+        read.access,
     )
+    return words, k0
 
 
 def unpack_logit_bits(words, fmt: LogitFormat):

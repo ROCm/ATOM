@@ -1,0 +1,188 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""The single launch's decode round for V4.1's metadata builder (``model_hooks.DecodeRound``,
+``DeepseekV41MetadataBuilder.use_decode_round``): the hi path's device round (``round.device_round``) on the steps the
+single launch certainly serves.
+
+The launch derives every input that depends on the previous verdict from the step's positions on the device (the
+visible counts and the compress / write plans: the prep kernel; the window rows, key metadata and RoPE rows already
+were). So on a step the launch serves:
+
+- ``LEAN``: the builder skips the host's compress plans and step planners (nothing the launch runs reads them);
+- ``DEVICE`` (the same request as the served step before it, which left a verdict): the host lays the step out as if no
+  draft had been rejected, ``device_round.advance`` rewrites its positions from that verdict on the stream before any
+  reader, and the runner takes the previous status after the launch -- the host prepares the next step while the
+  current one runs (TileRT's host enqueueing ahead).
+
+"Certainly serves" is decided on the host before the layout, from the scheduler's batch (TP-uniform): the request
+shapes ``SingleStepModel.single_step_runner`` and ``StepInputs.precheck`` serve. A step decided here that the launch
+then declines raises (``SingleStepModel.step_override``): its layout has no plans for the production path.
+
+The launch reads Engram's staged rows: its runner stages them in full on its steps (``SingleStepRunner.launch``).
+"""
+
+from __future__ import annotations
+
+import torch
+
+from atom.model_engine.model_hooks import CaptureBatch, DecodeRound
+from atom.model_engine.token_constraints import has_constraints
+from atom.models.deepseek_v41.mono.gfx1250.config import MAX_REQUESTS, ROWS_PER_REQ
+from atom.models.deepseek_v41.mono.gfx1250.step_shape import step_shape_refusal
+from atom.utils.forward_context import RoundService
+
+
+class _Hook:
+    """What ``device_round`` reads of a hook: the launch serves every layer, from its own plans (``lean_host``);
+    ``pos``: each request's first position of the last served step (the runner's, written by its preparation).
+    """
+
+    lean_host = True
+    runs_every_layer = True
+    bmax = MAX_REQUESTS
+
+    def __init__(self, model) -> None:
+        self.model = model
+        self.split = {
+            n * ROWS_PER_REQ: (n, ROWS_PER_REQ) for n in range(1, MAX_REQUESTS + 1)
+        }
+
+    def ready(self, rows) -> bool:
+        """The launch serves ``rows``: its runner exists and the width is loaded. The runner is made at startup
+        (``SingleStepModel.startup``), never from here; without graph capture there is no startup, and
+        ``SingleStepModel.step_override`` makes it inside the first decode step's forward, which the round, finding no
+        runner, has laid out for the production path."""
+        return self.model.single_runner is not None and self.model.step_ready(rows)
+
+    @property
+    def served_widths(self) -> frozenset:
+        runner = self.model.single_runner
+        return frozenset() if runner is None else runner.served_widths
+
+    @property
+    def pos(self):
+        return self.model.single_runner.first_positions
+
+
+class SingleStepRound(DecodeRound):
+    def __init__(self, model, metadata_builder) -> None:
+        # (imported here: it imports Triton)
+        from atom.models.deepseek_v41.mono.round import device_round
+
+        self.model, self.builder = model, metadata_builder
+        self.hook = _Hook(model)
+        self.device = device_round.install(metadata_builder, self.hook)
+
+    def _serves(self, batch, max_q_len) -> bool:
+        """The batch is one the launch serves (``single_step_runner``'s and ``precheck``'s batch conditions)."""
+        if isinstance(batch, CaptureBatch):
+            # a graph capture records the production path
+            return False
+        if (
+            batch.is_dummy_run
+            or batch.total_seqs_num_prefill
+            or max_q_len != ROWS_PER_REQ
+            or has_constraints(batch)
+            or batch.any_logprobs
+            or batch.multimodal_data
+            or batch.replaying
+        ):
+            return False
+        # the step's shape is part of the decision here, before the layout: a device-round step the launch then declines
+        # cannot fall back (its layout has no plans for the production path: ``service`` raises). Declined here, the
+        # forward is no device-round step: the runner takes the previous verdict on the host and the production path runs.
+        if step_shape_refusal(batch, self.builder.cache.geometry.block_size):
+            return False
+        n = batch.total_seqs_num
+        # a batch between two graph capture sizes runs padded to the larger one, and the launch declines a padded step
+        # (``service``'s running_tokens check, here before the layout)
+        sizes = self.builder.model_runner.capture_sizes
+        if n not in sizes and n < max(sizes):
+            return False
+        return self.hook.ready(n * ROWS_PER_REQ)
+
+    def consumes_device_verdict(self, batch, max_seqlen_q) -> bool:
+        runner = self.model.single_runner
+        if runner is not None and batch.total_seqs_num_prefill:
+            # a prefilled request's drafts are the production drafter's. One preempted since the last launch is still in
+            # the kernel's q, of the drafts that launch made: its next verification must not read that
+            runner.forget_drafts(batch.req_ids[: batch.total_seqs_num_prefill])
+        if self.device is None:
+            return False
+        # every forward: the device round keeps its history of the requests it served
+        on = self.device.consumes(batch, max_seqlen_q)
+        if on and not self._serves(batch, max_seqlen_q):
+            state = self.device.state
+            state.on = state.first = False
+            state.advance_from = None
+            on = False
+        return on
+
+    def service(
+        self,
+        batch,
+        spans,
+        running_bs,
+        running_tokens,
+        *,
+        max_q_len,
+        decode,
+        tentative,
+        is_prefill,
+        resumes,
+        image_rows,
+    ) -> RoundService:
+        served = (
+            decode
+            and tentative
+            and not is_prefill
+            and not image_rows
+            and resumes is None
+            and running_tokens == running_bs * ROWS_PER_REQ
+            and len(spans) * ROWS_PER_REQ
+            == running_tokens  # (no cudagraph padding: a batch of 3 requests under capture sizes [1, 2, 4] runs as 4 -> running_tokens 24 while the launch reads 18 rows; step_override takes the production path then, so the round must not have laid the step out for the launch alone)
+            and self._serves(batch, max_q_len)
+        )
+        on = self.device is not None and self.device.state.on
+        if not served:
+            if on:
+                raise RuntimeError(
+                    "V4.1 single-launch step: a device-round step the launch does not serve"
+                )
+            return RoundService.NONE
+        return RoundService.DEVICE if on else RoundService.LEAN
+
+    def laid_out(self, metadata) -> None:
+        if self.device is not None:
+            # the launch's preparation advances the positions itself (the prep kernel adv) from the verdict it left
+            runner = self.model.single_runner
+            self.device.laid_out(
+                metadata, runner.advances if runner is not None else None
+            )
+
+    def committed(self, metadata, anchors) -> bool:
+        """The launch's verify committed the Engram cursors at ``anchors`` (the sample kernel ``commit``): only the
+        bookkeeping of ``cache.commit_tentative`` here, as the hi path's ``PostVerify.committed``. Any other step (anchors
+        not the launch's verdict, a launch that did not stage every request's candidates) -> ATOM's commit, which rewrites
+        the same rows where the kernel wrote them."""
+        runner = self.model.single_runner
+        if runner is not None:
+            # the step's output copies are queued now (ModelRunner's postprocess): the held draft launch after them, and after
+            # the previous draft ids' copy, whose buffer (mids64) it rewrites (ModelRunner's own wait comes after this hook)
+            self.builder.model_runner.tokenID_processor.await_draft_ids_copy(
+                torch.cuda.current_stream()
+            )
+            runner.launch_draft()
+        if self.device is not None:
+            self.device.committed(metadata, anchors)
+        if runner is None or not runner.committed_in_kernel(anchors):
+            return False
+        cache = metadata.cache
+        pending = cache.pending
+        if pending is None or not pending.staged_on_device:
+            return False
+        if pending.step is not metadata.step:
+            raise RuntimeError("Tentative state was not prepared for this step")
+        cache.pending = None
+        return True

@@ -13,6 +13,7 @@ import torch
 from aiter import ActivationType, QuantType, dtypes, get_hip_quant, topk_gating
 from aiter.dist.parallel_state import get_dp_group, get_pcp_group, get_tp_group
 from aiter.fused_moe import fused_moe
+from aiter.jit.utils.build_targets import is_gfx1250_family
 from aiter.jit.utils.chip_info import get_gfx
 from aiter.jit.utils.torch_guard import torch_compile_guard
 from aiter.ops.flydsl.moe_common import GateMode
@@ -61,6 +62,7 @@ from atom.model_ops.fused_moe.expert_layout import (
     expert_region,
     expert_shard_dim,
     expert_shard_view,
+    is_expert_parallel,
     physical_expert_id,
     shares_square_scale_block,
     zero_pad_tail,
@@ -570,6 +572,25 @@ def get_max_tokens_across_dispatchers(input: torch.Tensor) -> int:
     return input.item()
 
 
+def routing_folds_routed_scale(layer) -> bool:
+    """Whether the non-grouped sigmoid route folds ``routed_scaling_factor``
+    into the routing weights rather than leaving it to the model: when the
+    layer fuses its shared expert into the routed table, whether routing
+    appends the shared column itself (LEGACY_AITER) or the all2all dispatch
+    appends it later (LOCAL_REPLICA / EPLB_ROUTED). Decided once per layer at
+    construction (`FusedMoE.routing_folds_routed_scale`). Routing that appends
+    the shared column folds on `fuse_shared` alone; only the all2all route
+    (`_select_logical_all2all`) passes this flag. MiniMax-M3's block reads it
+    to skip its own scaling in `combine`. TP MegaMoE's `_topk_routes` always
+    folds the factor on its own.
+
+    Only meaningful for non-grouped sigmoid routing. It is also True on fused
+    layers that route otherwise (e.g. Qwen3-Next's softmax), where no route
+    uses it: non-grouped softmax never takes the factor, while grouped top-k and
+    ``sqrtsoftplus`` always fold it."""
+    return layer.num_fused_shared_experts > 0
+
+
 def _select_logical(
     layer: torch.nn.Module,
     x: torch.Tensor,
@@ -594,6 +615,35 @@ def _select_logical(
         num_fused_shared_experts=num_fused_shared_experts,
         fused_shared_experts_scoring_func=layer.shared_expert_scoring_func,
         routed_scaling_factor=layer.routed_scaling_factor,
+    )
+
+
+def _select_logical_all2all(
+    layer: torch.nn.Module,
+    x: torch.Tensor,
+    router_logits: torch.Tensor,
+    num_routing_experts: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`_select_logical` for a layer whose all2all dispatch appends the shared
+    column in `place_experts`: no shared column here, but the routed scale is
+    still folded. Kept apart so that no other route pays for the extra
+    argument on every call; keep the two argument lists in step."""
+    return FusedMoE.select_experts(
+        hidden_states=x,
+        router_logits=router_logits,
+        use_grouped_topk=layer.use_grouped_topk,
+        top_k=layer.top_k,
+        renormalize=layer.renormalize,
+        topk_group=layer.topk_group,
+        num_expert_group=layer.num_expert_group,
+        custom_routing_function=layer.custom_routing_function,
+        scoring_func=layer.scoring_func,
+        e_score_correction_bias=layer.e_score_correction_bias,
+        num_routing_experts=num_routing_experts,
+        num_fused_shared_experts=0,
+        fused_shared_experts_scoring_func=layer.shared_expert_scoring_func,
+        routed_scaling_factor=layer.routed_scaling_factor,
+        fold_routed_scale=layer.routing_folds_routed_scale,
     )
 
 
@@ -1650,7 +1700,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         self.static_input_scales = not quant_config.is_dynamic
         self.fp8_activations = moe.mxfp4_fp8_activations
         gfx = get_gfx()
-        self.is_gfx1250 = gfx == "gfx1250"
+        self.is_gfx1250 = is_gfx1250_family(gfx)
         # aiter's gfx1250 fused_moe rejects the separated gate/up layout for every
         # G1U1 MoE, so on gfx1250 GU interleave is required, not opt-in.
         self.is_guinterleave = (
@@ -2299,12 +2349,15 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
                 e_score_correction_bias=layer.e_score_correction_bias,
             )
         layout = layer.expert_layout
+        if layout.uses_all2all_fusion:
+            # The shared column comes in `place_experts`; the scale still folds.
+            return _select_logical_all2all(layer, x, router_logits, layout.num_routed)
         return _select_logical(
             layer,
             x,
             router_logits,
             layout.num_routed,
-            0 if layout.uses_all2all_fusion else layer.num_fused_shared_experts,
+            layer.num_fused_shared_experts,
         )
 
     def place_experts(
@@ -2898,54 +2951,25 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         self.use_triton_decode = False
 
     def allows_concurrent_shared_stream(self, layer: torch.nn.Module) -> bool:
-        return self.shared_stream_allowed(
-            self.moe,
-            layer,
-            model_dim=self.hidden_size,
-            inter_dim=self.intermediate_size,
-        )
-
-    @classmethod
-    def shared_stream_allowed(
-        cls, moe: FusedMoEConfig, layer: torch.nn.Module, *, model_dim, inter_dim
-    ) -> bool:
-        """``allows_concurrent_shared_stream`` of the Mega method on ``layer``,
-        also for experts that switch to it when they quantize online.
-
-        MegaMoEV2's fused small- and large-input kernels keep every CTA
-        resident and wait on the peer ranks; a shared-expert kernel holding
-        CUs on one rank next to them deadlocks the group (EP4 V4.1-Flash hung
-        in decode-graph warm-up and serving). Its staged route does not wait
-        so, and a layout AITER does not fuse takes only that one. The layout
-        is the one ``MegaFusedExperts`` builds its instances for."""
-        from atom.model_ops.fused_moe.flydsl_mega_experts import (
-            mega_act,
-            mega_builds_fused_route,
-            mega_swiglu_limit,
-        )
-
-        return not mega_builds_fused_route(
-            world_size=moe.ep_size,
-            model_dim=model_dim,
-            inter_dim=inter_dim,
-            experts=moe.num_experts,
-            topk=moe.experts_per_token,
-            quant=cls.mega_quant(moe),
-            swiglu_limit=mega_swiglu_limit(layer),
-            act=mega_act(layer),
-        )
-
-    def create_weights(self, layer: torch.nn.Module, *args, **kwargs):
-        from atom.model_ops.fused_moe.flydsl_mega_experts import register_mega_layer
-
-        # The large-input route gives each layer id its own protocol slot.
-        register_mega_layer(layer)
-        super().create_weights(layer, *args, **kwargs)
+        """Never: MegaMoEV2's fused small- and large-input kernels keep every
+        CTA resident and wait on the peer ranks; a shared-expert kernel
+        holding CUs on one rank next to them deadlocks the group (EP4
+        V4.1-Flash hung in decode-graph warm-up and serving)."""
+        return False
 
     def _process_weight_layout_after_loading(self, layer) -> None:
-        from atom.model_ops.fused_moe.flydsl_mega_experts import build_mega_weights
+        from atom.model_ops.fused_moe.flydsl_mega_experts import (
+            build_mega_weights,
+            check_mega_shared_expert,
+        )
 
         build_mega_weights(layer)
+        # The shared expert's weights are loaded by now (their own processing
+        # keeps their sizes and dtypes): AITER's limits decide whether the
+        # routed call computes it.
+        check_mega_shared_expert(
+            layer, model_dim=self.hidden_size, inter_dim=self.intermediate_size
+        )
 
         # Mega reads only _mega_* weights. Release the raw AITER weight copies
         # and skip the standard shuffle so both layouts are not retained.
@@ -3646,6 +3670,19 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         else:
             self._process_tensor_quant(layer)
 
+    def checkpoint_sync_refusal(self, layer: nn.Module) -> str | None:
+        """`atom.rollout.checkpoint_sync`: only the 128x128 block path keeps
+        its scales as loaded, leaving a layout `finish_checkpoint_sync` restores."""
+        if self.quant_type.value != QuantType.per_1x128.value:
+            return f"{self.quant_type} FP8 experts are not restored by a checkpoint-format sync"
+        if self.need_normalize_e4m3fn_to_e4m3fnuz:
+            return "converted to e4m3fnuz at load, which doubles their scales"
+        return None
+
+    def finish_checkpoint_sync(self, layer: nn.Module) -> None:
+        """The shuffle `_process_block_quant` gives a per_1x128 layer."""
+        shuffle_weights(layer.w13_weight, layer.w2_weight)
+
     def _process_block_quant(self, layer: nn.Module) -> None:
         assert self.quant_config.is_dynamic
         self._normalize_weights_and_scales(layer)
@@ -4066,6 +4103,7 @@ class FusedMoE(torch.nn.Module):
         )
         if self.moe_parallel_config.use_mori_kernels:
             refuse_unsupported_local_replica(self.expert_layout)
+        self.routing_folds_routed_scale = routing_folds_routed_scale(self)
         # Dispatch space: the id bound the kernels see, not the routed width.
         self.global_num_experts = self.expert_layout.num_physical
         self.num_redundant_experts = self.expert_layout.num_redundant
@@ -4267,13 +4305,23 @@ class FusedMoE(torch.nn.Module):
             # comm-fused runners consume the Aiter/FlyDSL layout, while the
             # Triton paths rewrite the same MXFP4 parameters incompatibly.
             self._comm_fused_moe.configure_quant_method(self.quant_method)
-        if self.expert_layout.uses_all2all_fusion and not isinstance(
-            self.quant_method, (Mxfp4MoEMethod, Nvfp4MoEMethod)
-        ):
-            raise NotImplementedError(
-                "Shared-expert fusion is only wired up for the MXFP4 MoE path, got "
-                f"{type(self.quant_method).__name__}"
-            )
+        if self.expert_layout.uses_all2all_fusion:
+            if not isinstance(self.quant_method, (Mxfp4MoEMethod, Nvfp4MoEMethod)):
+                raise NotImplementedError(
+                    "Shared-expert fusion is only wired up for the MXFP4 MoE path, "
+                    f"got {type(self.quant_method).__name__}"
+                )
+            # Only MXFP4 / NVFP4 (which always becomes MXFP4) reach here. Their
+            # route (`_select_logical_all2all`) scores no shared column, and
+            # `place_experts` appends it at a constant weight.
+            if self.shared_expert_scoring_func is not None:
+                raise NotImplementedError(
+                    "A gated shared expert (shared_expert_scoring_func="
+                    f"{self.shared_expert_scoring_func!r}) cannot be fused into "
+                    "the all2all dispatch: its gate would be dropped. Run "
+                    "without EPLB on the MoRI dispatch with "
+                    "ATOM_FUSE_SHARED_EXPERT=0 (the RCCL dispatch does not read it)."
+                )
 
         # Override weight padding alignment before create_weights consumes it.
         # Must happen here (pre-create_weights) — setting it on quant_method
@@ -4317,6 +4365,16 @@ class FusedMoE(torch.nn.Module):
             raise ValueError(f"Duplicate layer name: {prefix}")
         compilation_config.static_forward_context[prefix] = self
         self.layer_name = prefix
+        # Streaming workers can finish online quantization in a different order
+        # on each rank. Reserve peer-visible slots during model construction.
+        if (
+            isinstance(self.quant_method, MegaMxfp4MoEMethod)
+            or self._online_quant_method_cls() is MegaMxfp4MoEMethod
+        ):
+            from atom.model_ops.fused_moe.flydsl_mega_experts import register_mega_layer
+
+            register_mega_layer(self)
+
         # Interleave the synthetic logits across the token-shard (DP) axis only
         # when DP-attention actually shards tokens per DP group; otherwise every
         # device sees the same tokens and must share one table (dp_size=1).
@@ -4345,16 +4403,10 @@ class FusedMoE(torch.nn.Module):
     def allows_concurrent_shared_stream(self) -> bool:
         """Whether shared experts may run on a side stream next to these experts.
 
-        A model asks after it set the experts' ``swiglu_limit``, which decides
-        whether MegaMoE fuses them. Experts that quantize online into the Mega
-        method answer by it, not by the source method they hold until then."""
+        Experts that quantize online into the Mega method answer by it, not by
+        the source method they hold until then."""
         if self._online_quant_method_cls() is MegaMxfp4MoEMethod:
-            return MegaMxfp4MoEMethod.shared_stream_allowed(
-                self.moe_config,
-                self,
-                model_dim=self.hidden_size,
-                inter_dim=self.intermediate_size_per_partition,
-            )
+            return False
         return self.quant_method.allows_concurrent_shared_stream(self)
 
     def _online_quant_method_cls(self) -> type | None:
@@ -4406,6 +4458,36 @@ class FusedMoE(torch.nn.Module):
         if self.shared_expert_staging is not None:
             self.shared_expert_staging.fuse(self)
         self._validate_moe_backend()
+
+    def checkpoint_sync_refusal(self) -> str | None:
+        """`atom.rollout.checkpoint_sync`: what the expert layout at load
+        depends on that a sync does not redo."""
+        if is_expert_parallel(self):
+            return "expert-parallel or with redundant expert replicas"
+        if self.online_quant:
+            return (
+                "quantized online at load, which a checkpoint-format sync does not redo"
+            )
+        check = getattr(self.quant_method, "checkpoint_sync_refusal", None)
+        if not callable(check):
+            return f"{type(self.quant_method).__name__} experts have no checkpoint-format sync"
+        return check(self)
+
+    def prepare_checkpoint_sync(self) -> None:
+        """Restore the loaders lost when post-processing rewrapped the expert
+        parameters.
+
+        The shared gate bias also lives here but needs its default loader,
+        not the expert loader that requires a shard id.
+        """
+        for name, param in self.named_parameters(recurse=False):
+            if name.startswith(("w13_", "w2_")):
+                param.weight_loader = self.weight_loader
+
+    def finish_checkpoint_sync(self) -> None:
+        """`atom.rollout.checkpoint_sync`: the expert layout, once every
+        expert has been rewritten."""
+        self.quant_method.finish_checkpoint_sync(self)
 
     def _validate_moe_backend(self) -> None:
         config = get_current_atom_config()
@@ -6033,7 +6115,13 @@ class FusedMoE(torch.nn.Module):
         num_fused_shared_experts: int = 0,
         fused_shared_experts_scoring_func: str | None = None,
         routed_scaling_factor: float = 1.0,
+        fold_routed_scale: bool = False,
     ):
+        # fold_routed_scale (`routing_folds_routed_scale`, passed only by
+        # `_select_logical_all2all`): the non-grouped sigmoid route folds
+        # routed_scaling_factor even when the shared column is appended later
+        # by the dispatch. Grouped top-k always folds it and softmax never
+        # takes it, so neither reads this flag.
 
         # custom_routing_function takes precedence (e.g. DeepSeek-V4 hash routing
         # in the first 3 layers, where topk_ids are looked up from a per-token
@@ -6101,11 +6189,14 @@ class FusedMoE(torch.nn.Module):
                         device=router_logits.device,
                     )
 
-                # MiniMax-M3 applies the routed scale outside MoE when shared
-                # experts are not fused; DeepSeek-V4 folds it into routing.
+                # MiniMax-M3 applies the routed scale outside MoE unless its
+                # shared expert is fused (here or by the all2all dispatch:
+                # `routing_folds_routed_scale`); DeepSeek-V4 folds it into routing.
                 route_scale = (
                     routed_scaling_factor
-                    if fuse_shared or scoring_func == "sqrtsoftplus"
+                    if fuse_shared
+                    or fold_routed_scale
+                    or scoring_func == "sqrtsoftplus"
                     else 1.0
                 )
                 topk_gating(

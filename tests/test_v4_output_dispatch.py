@@ -25,6 +25,8 @@ def _dispatch(kind, kernel, gfx="gfx1250", **overrides):
         "torch": torch,
         "envs": SimpleNamespace(ATOM_FORCE_ATTN_TRITON=False),
         "get_gfx": lambda: gfx,
+        "is_gfx1250_family": lambda arch: arch.removesuffix("-strict") == "gfx1250",
+        "is_gfx1250_asm_supported": lambda: True,
         "_HAS_OPUS": False,
         "pa_prefill_sparse": kernel,
         "pa_sparse_prefill_opus": kernel,
@@ -110,27 +112,28 @@ def test_bf16_prefill_uses_independent_strides_when_query_differs(gfx):
     assert torch.all(parent[[0, -1]] == -99)
 
 
-def _decode_case(path, kernel):
+def _decode_case(path, kernel, **overrides):
     fp8 = path != "bf16"
     q = torch.zeros(
         3, 128 if path in ("hca", "prefill_asm") else 8, 512, dtype=torch.bfloat16
     )
-    run = _dispatch(
-        "decode",
-        kernel,
-        gfx="gfx950" if path == "bf16" else "gfx1250",
-        os=SimpleNamespace(environ={"ATOM_USE_TRITON_ATTN": "1"}),
-        envs=SimpleNamespace(ATOM_USE_V4_PREFILL_ASM_FOR_DECODE=path == "prefill_asm"),
-        hca_persist=SimpleNamespace(
+    names = {
+        "gfx": "gfx950" if path == "bf16" else "gfx1250",
+        "os": SimpleNamespace(environ={"ATOM_USE_TRITON_ATTN": "1"}),
+        "envs": SimpleNamespace(
+            ATOM_USE_V4_PREFILL_ASM_FOR_DECODE=path == "prefill_asm"
+        ),
+        "hca_persist": SimpleNamespace(
             wanted=lambda **kw: path == "hca",
             layout_ok=lambda *a: True,
             workspace_ready=lambda *a: True,
             hca_persist_decode=kernel,
         ),
-        _sparse_attn_v4_paged_decode_asm=kernel,
-        _sparse_attn_v4_paged_decode_triton=kernel,
-        _sparse_attn_v4_paged_decode_prefill_asm=kernel,
-    )
+        "_sparse_attn_v4_paged_decode_asm": kernel,
+        "_sparse_attn_v4_paged_decode_triton": kernel,
+        "_sparse_attn_v4_paged_decode_prefill_asm": kernel,
+    }
+    run = _dispatch("decode", kernel, **{**names, **overrides})
     kwargs = {}
     if fp8:
         kwargs = {
@@ -162,3 +165,26 @@ def test_decode_reuses_unpadded_bf16_output(path):
     assert calls == [out]
     torch.testing.assert_close(out, q + 1)
     assert torch.all(parent[[0, -1]] == -99)
+
+
+@pytest.mark.parametrize("gfx, asm_ok", [("gfx1250", True), ("gfx1250-strict", False)])
+def test_prefill_asm_decode_runs_only_where_gfx1250_asm_loads(gfx, asm_ok):
+    calls = []
+
+    def kernel(*args, **kwargs):
+        calls.append("fallback")
+        return torch.add(q, 1, out=kwargs["out"])
+
+    def prefill_asm(*args, **kwargs):
+        calls.append("prefill_asm")
+        return torch.add(q, 1, out=kwargs["out"])
+
+    run, q, kwargs = _decode_case(
+        "prefill_asm",
+        kernel,
+        gfx=gfx,
+        is_gfx1250_asm_supported=lambda: asm_ok,
+        _sparse_attn_v4_paged_decode_prefill_asm=prefill_asm,
+    )
+    run(None, *_args("decode", q)[1:], out=torch.empty_like(q), **kwargs)
+    assert calls == ["prefill_asm" if asm_ok else "fallback"]

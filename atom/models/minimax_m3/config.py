@@ -98,6 +98,40 @@ def _fp4_kv_refusal(config) -> str | None:
     return None
 
 
+def _mha_page_region_refusal(config) -> str | None:
+    """Why MiniMax-M3 cannot run over a transport declaring
+    ``restricts_mha_page_regions``, or None. Only fp8 KV with fp8 index keys and
+    no speculative draft has been validated on that path."""
+    from atom.config import is_plugin_mode
+    from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+
+    if (
+        is_plugin_mode()
+        or config.kv_cache_dtype in FP4_CACHE_DTYPES
+        or not config.kv_transfer_config
+    ):
+        # an FP4 KV keeps its own transport rules (`_fp4_kv_refusal`), and plugin
+        # mode runs the host framework's connector rather than ATOM's transports.
+        return None
+    restrictors = KVConnectorFactory.topology_mha_page_region_restrictors(config)
+    if not restrictors:
+        return None
+    who = ", ".join(restrictors)
+    if config.kv_cache_dtype != "fp8" or config.index_cache_dtype != "fp8":
+        return (
+            f"MiniMax-M3 over {who} (--kv-transfer-config): it runs with "
+            "--kv-cache-dtype fp8 and --index-cache-dtype fp8 only, got "
+            f"--kv-cache-dtype {config.kv_cache_dtype} and "
+            f"--index-cache-dtype {config.index_cache_dtype}"
+        )
+    if config.speculative_config is not None:
+        return (
+            f"MiniMax-M3 over {who} (--kv-transfer-config): it runs without a "
+            "speculative draft, which is not in the layout that was run"
+        )
+    return None
+
+
 def validate_runtime_config(config):
     """Refuse MiniMax-M3's FP4 caches (``--kv-cache-dtype fp4|nvfp4`` and
     ``--index-cache-dtype fp4|nvfp4``) where they cannot run, at startup rather
@@ -112,7 +146,14 @@ def validate_runtime_config(config):
       every attention layer an indexed sparse one (M3.1), a bf16 model, no sequence parallelism, no KV offload
       or ``--kv-transfer-config`` (an NVFP4 KV excepted where every transport, ``multi`` expanded, is
       registered with ``moves_nvfp4_pages``), and no speculative draft left with FP4 KV.
+
+    Over a transport declaring ``restricts_mha_page_regions`` (MoRIIO), only fp8 KV
+    with fp8 index keys and no speculative draft is admitted; any other layout is
+    refused at startup.
     """
+    why = _mha_page_region_refusal(config)
+    if why is not None:
+        raise ValueError(why)
     from atom.config import is_plugin_mode
 
     kv, index = config.kv_cache_dtype, config.index_cache_dtype

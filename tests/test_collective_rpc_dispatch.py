@@ -92,6 +92,9 @@ class _Engine:
     def prepare_weight_sync(self, deadline):
         pass
 
+    def defer_memory_wake(self, args, tags):
+        return False
+
     def prepare_kv_change(self, *, weights, deadline):
         pass
 

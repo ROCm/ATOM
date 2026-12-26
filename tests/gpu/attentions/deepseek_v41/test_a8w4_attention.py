@@ -437,21 +437,20 @@ def test_gfx950_preserves_requested_cache_and_attention(
 
 
 @pytest.mark.parametrize(
-    "cache_dtype,backend,norm_a8w4",
+    "cache_dtype,backend,norm_a8w4,fused",
     [
-        pytest.param("bf16", "bf16", False, marks=pytest.mark.arch("gfx950")),
-        pytest.param("fp8", "fp8", False, marks=pytest.mark.arch("gfx950")),
-        pytest.param("fp4", "bf16", False, marks=pytest.mark.arch("gfx950")),
-        pytest.param("fp4", "opus", False, marks=pytest.mark.arch("gfx950")),
-        pytest.param(
-            "fp4",
-            "asm",
-            False,
-            id="gfx1250-split-kv",
-            marks=pytest.mark.arch("gfx1250"),
-        ),
-        pytest.param(
-            "fp4", "asm", True, id="gfx1250-fused-kv", marks=pytest.mark.arch("gfx1250")
+        pytest.param("bf16", "bf16", False, False, marks=pytest.mark.arch("gfx950")),
+        pytest.param("fp4", "bf16", False, False, marks=pytest.mark.arch("gfx950")),
+        # `fused`: the quantized rows also replay the fused window producer.
+        *(
+            pytest.param(dtype, backend, norm, fused, id=f"{name}-{tag}", marks=arch)
+            for dtype, backend, norm, name, arch in (
+                ("fp8", "fp8", False, "fp8", pytest.mark.arch("gfx950")),
+                ("fp4", "opus", False, "opus", pytest.mark.arch("gfx950")),
+                ("fp4", "asm", False, "gfx1250-split-kv", pytest.mark.arch("gfx1250")),
+                ("fp4", "asm", True, "gfx1250-fused-kv", pytest.mark.arch("gfx1250")),
+            )
+            for fused, tag in ((False, "deferred"), (True, "fused"))
         ),
     ],
 )
@@ -464,6 +463,7 @@ def test_native_token_graph_replays_different_request_counts(
     norm_a8w4,
     capture_empty,
     side_stream,
+    fused,
     monkeypatch,
     single_rank,
 ):
@@ -515,7 +515,12 @@ def test_native_token_graph_replays_different_request_counts(
     ctx = SimpleNamespace(in_hipgraph=False, main_stream=torch.cuda.current_stream())
     monkeypatch.setattr(forward_context, "_forward_context", ctx)
 
-    def prepare(requests):
+    def ring_planes():
+        return (cache.pool,) if cache_dtype == "bf16" else cache.ring_view(0)
+
+    # `fused`: replays run the fused window producer; the eager forward each is
+    # checked against stays deferred, and both commit the same ring bytes.
+    def prepare(requests, fuse=fused):
         length = width // requests
         positions.copy_(
             torch.arange(ring, ring + length, device="cuda").repeat(requests)
@@ -538,12 +543,12 @@ def test_native_token_graph_replays_different_request_counts(
             is_prefill=True,
             swa_replay_start=floor[:requests],
             swa_cached_until=floor[:requests],
+            prefill_window_fusion=fuse,
         )
         cache._reserve_prefill_window(step)
         step.begin_forward()
         ctx.attn_metadata = SimpleNamespace(cache=cache, step=step, queries=None)
-        planes = (cache.pool,) if cache_dtype == "bf16" else cache.ring_view(0)
-        for dst, saved in zip(planes, history):
+        for dst, saved in zip(ring_planes(), history):
             dst.copy_(saved)
         return step
 
@@ -667,8 +672,11 @@ def test_native_token_graph_replays_different_request_counts(
             assert preparation_calls == ([False] if live_preparation else [])
             if fused_a8w4:
                 assert got.shape == (width, owner.groups, 8 * owner.head_dim)
-            prepare(requests)
+            committed = tuple(plane.clone() for plane in ring_planes())
+            prepare(requests, fuse=False)
             expected = forward(fresh_q, fresh_kv)
+            for actual, plane in zip(committed, ring_planes()):
+                assert torch.equal(actual, plane)
             torch.testing.assert_close(
                 got,
                 expected,

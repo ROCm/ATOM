@@ -703,6 +703,7 @@ def _v41_atom_config(**overrides):
         "compilation_config": SimpleNamespace(level=0, cudagraph_mode=mode),
         "kv_cache_dtype": "bf16",
         "index_cache_dtype": "fp8",
+        "index_cache_layout": None,
         "speculative_config": SimpleNamespace(
             method="dspark", num_speculative_tokens=5
         ),

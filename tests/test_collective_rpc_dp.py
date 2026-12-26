@@ -44,7 +44,8 @@ def _mgr(engine_count=2, tp=1, cls=CoreManager):
     mgr._weight_sync_lock = threading.RLock()
     mgr._weight_sync_context = threading.local()
     mgr._weight_sync_dispatch_token = object()
-    mgr._dp_sync_lock = threading.Lock()
+    mgr._group_command_lock = threading.Lock()
+    mgr.pp_size = 1
     mgr._rpc_ranks_per_engine = tp
     mgr._weight_syncs_unavailable = {}
     mgr.sent = []
@@ -334,7 +335,7 @@ def test_a_plain_utility_command_does_not_take_the_dp_sync_lock():
     mgr, _ = _syncing_mgr(2)
     mgr.answers.set()
 
-    with mgr._dp_sync_lock:  # a dp_sync command is in flight
+    with mgr._group_command_lock:  # a dp_sync command is in flight
         replies = mgr.broadcast_utility_command_sync("clear_kv_cache", timeout=5)
 
     assert len(replies) == 2

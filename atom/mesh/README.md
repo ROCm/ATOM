@@ -169,9 +169,9 @@ ATOM_MESH_BUILD=1 ATOM_MESH_FEATURES=ext-proc python -m pip install -e .
 ```
 
 `ATOM_MESH_FEATURES` accepts Cargo's comma- or space-separated feature list and
-defaults to empty. Both `docker/Dockerfile` and `docker/atom_release.dockerfile`
-accept `--build-arg ATOM_MESH_FEATURES=ext-proc` for the same opt-in. The build
-image must provide `protoc` either way, for `smg-grpc-client`.
+defaults to empty. `docker/atom_release.dockerfile` accepts
+`--build-arg ATOM_MESH_FEATURES=ext-proc` for the same opt-in. The build image
+must provide `protoc`, for `smg-grpc-client`.
 
 ## Usage
 
@@ -219,10 +219,13 @@ session to a DP worker, placing a new session on the worker with the fewest
 in-flight requests. `--dp-sticky-migrate-gap N` (unset: off) also moves an
 established session to the least-loaded worker once its own worker carries N
 or more in-flight requests more, at the cost of the prefix its old worker
-cached; see [session affinity](docs/metrics.md#session-affinity). A
-`dp_sticky` that a worker's `policy` label selects takes the gap only when the
-main `--policy` is `dp_sticky`; under another main policy it never moves
-sessions.
+cached; see [session affinity](docs/metrics.md#session-affinity). With
+`--dp-sticky-migrate-prefix-tokens T`, every T tokens of that prefix (the
+longest prompt the session has sent to its worker) raise the session's gap by
+one, so a long session stays through a load difference that moves a short
+one. A `dp_sticky` that a worker's `policy` label selects takes the gap and
+the prefix tokens only when the main `--policy` is `dp_sticky`; under another
+main policy it never moves sessions.
 
 ATOM workers need `--backend atom`, in regular mode as in PD mode. Without it
 the router keys an image chat as it would for SGLang: two chats that differ only
@@ -443,7 +446,7 @@ port only atomesh can reach (see `docs/environment_variables.md`).
 |--------|-------------|
 | `random` | Uniform random selection |
 | `round_robin` | Sequential rotation with atomic counters |
-| `cache_aware` | Prefix-tree matching for cache reuse, with configurable balance thresholds; with `--kv-events`, a request the router can tokenize goes by the blocks each worker's device cache holds, and with `--kv-storage-weight` by what its engine will load from the Mooncake Store it reads, at that weight per token, once one holds more of it than `cache_threshold`. Requests with media, imbalanced load and workers without indexed events stay on the tree |
+| `cache_aware` | Prefix-tree matching for cache reuse, with configurable balance thresholds; with `--kv-events`, a request the router can tokenize goes by the blocks each worker's device cache holds, by what its engine will copy in from the device pools of its share group (ATOM's `umbp_pool`) at `--kv-share-weight` per token (0 by default: share groups are not counted until the flag is set), and with `--kv-storage-weight` by what its engine will load from the Mooncake Store it reads, at that weight per token, once one holds more of it than `cache_threshold`. Requests with media, imbalanced load and workers without indexed events stay on the tree |
 | `power_of_two` | Chooses the lighter of two randomly sampled workers, by the load the monitor samples from each worker: `num_tokens` from `/get_load` for SGLang, `/metrics` requests for ATOM, and `/metrics` requests with the KV cache usage as a tie-break for vLLM, per `url@rank`. A worker whose read fails falls back, with its pair, to the router's in-flight request counts. A sampled request count (ATOM, vLLM) is held to at least the router's own in-flight requests on that worker, so between two reads, or while an engine hangs and keeps reporting its last value, a worker cannot read lighter than what this router has outstanding on it; vLLM's KV usage stays the tie-break of a load held up this way, and SGLang's token count is compared as sampled. The bound is this router's alone: with several routers in front of one pool a sample counts every router's requests and the floor only this one's. A sample is not aged either: a worker that drained since its read keeps the higher sample until the next read |
 | `prefix_hash` | Consistent prefix hashing |
 | `agentic` | Prefill and regular pools. Lowest prefill cost: queued prefill tokens, plus the prompt tokens the worker's GPU cache does not hold (from `--kv-events`, or a text tree for requests the index cannot match), plus `--agentic-request-token-equivalent` (512) per in-flight request. See [agentic routing](docs/agentic_cost.md) |

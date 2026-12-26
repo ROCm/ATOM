@@ -134,8 +134,10 @@ def test_gfx942_bound_does_not_change_other_architectures(replay, monkeypatch, g
 
 # --- route "mm": resolved once per record pool, then one check per call ----------
 
-# The measured shape: Qwen3.8 TP1 GDN, MTP 3, fp32 checkpoint, BF16 records,
-# the default 16-record ring.
+# The measured shape: GDN, MTP 3, 48 v-heads per rank, fp32 or BF16 checkpoint,
+# BF16 records, the default 16-record ring. Qwen3.8-Flash-Next TP1 (fp32 state,
+# or BF16 by --hf-overrides) and the Qwen3.5-architecture 27B models TP1
+# (Qwen3.5 / 3.6 / 3.8-27B: BF16 state, the model dtype) have it.
 _MM_SHAPE = {
     "max_query_len": 4,
     "num_v_heads": 48,
@@ -153,9 +155,10 @@ def _route(replay, monkeypatch, gfx="gfx950", route="auto", **change):
     return replay.resolve_replayssm_route(route, **{**_MM_SHAPE, **change})
 
 
-def test_auto_takes_mm_on_the_measured_gfx950_shape(replay, monkeypatch):
-    assert _route(replay, monkeypatch) == "mm"
-    assert _route(replay, monkeypatch, route="mm") == "mm"
+@pytest.mark.parametrize("ckpt_dtype", [torch.float32, torch.bfloat16])
+def test_auto_takes_mm_on_the_measured_gfx950_shape(replay, monkeypatch, ckpt_dtype):
+    assert _route(replay, monkeypatch, ckpt_dtype=ckpt_dtype) == "mm"
+    assert _route(replay, monkeypatch, route="mm", ckpt_dtype=ckpt_dtype) == "mm"
 
 
 def test_auto_mm_off_keeps_auto_but_honours_an_explicit_mm(replay, monkeypatch):
@@ -182,7 +185,7 @@ def test_auto_stays_auto_on_other_architectures(replay, monkeypatch, gfx):
         {"num_v_heads": 96},
         {"head_k_dim": 64},
         {"head_v_dim": 64},
-        {"ckpt_dtype": torch.bfloat16},
+        {"ckpt_dtype": torch.float16},
         {"record_dtype": torch.float16},
         {"record_dtype": torch.float32},
         {"cache_len": 8},
@@ -214,12 +217,16 @@ def test_unknown_route_is_rejected(replay, monkeypatch):
         # the checkpoint's mamba_ssm_dtype.
         ("qwen4_exp", "gfx950", {"mamba_ssm_dtype": "float32"}, 1, 16, "mm"),
         ("qwen4_exp", "gfx950", {}, 1, 16, "mm"),  # float32 is the default
-        ("qwen4_exp", "gfx950", {"mamba_ssm_dtype": "bfloat16"}, 1, 16, "auto"),
+        # a BF16 state (--hf-overrides '{"mamba_ssm_dtype": "bfloat16"}')
+        ("qwen4_exp", "gfx950", {"mamba_ssm_dtype": "bfloat16"}, 1, 16, "mm"),
         ("qwen4_exp", "gfx942", {"mamba_ssm_dtype": "float32"}, 1, 16, "auto"),
         ("qwen4_exp", "gfx950", {"mamba_ssm_dtype": "float32"}, 2, 16, "auto"),
         ("qwen4_exp", "gfx950", {"mamba_ssm_dtype": "float32"}, 1, 32, "auto"),
-        # The base GDN builder keeps the state at the model dtype (BF16).
-        ("gdn", "gfx950", {"model_type": "qwen3_next"}, 1, 16, "auto"),
+        # The base GDN builder keeps the state at the model dtype (BF16): at the
+        # measured shape (48 v-heads per rank here, Qwen3.5-27B TP1) that takes
+        # "mm" as well, off it (TP2: 24) it stays "auto"; KDA never does.
+        ("gdn", "gfx950", {"model_type": "qwen3_next"}, 1, 16, "mm"),
+        ("gdn", "gfx950", {"model_type": "qwen3_next"}, 2, 16, "auto"),
         ("gdn", "gfx950", {"model_type": "kimi_linear"}, 1, 16, "auto"),
     ],
 )

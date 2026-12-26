@@ -197,6 +197,25 @@ def test_mooncake_store_m3_reads_regions_dense_does_not():
     assert KVConnectorFactory.topology_region_readers_copy_whole_blocks(m3)
 
 
+def test_mha_page_region_restrictors_names_moriio_only():
+    """`restricts_mha_page_regions` on the registration: names MoRIIO whenever it is
+    among the configured transports (alone or inside `multi`), empty otherwise."""
+    moriio = {"kv_connector": "moriio"}
+    pd = {"kv_connector": "mooncake"}
+
+    def restrictors(kv_transfer_config):
+        return KVConnectorFactory.topology_mha_page_region_restrictors(
+            _config(kv_transfer_config)
+        )
+
+    assert restrictors(moriio) == ("moriio",)
+    assert restrictors({"kv_connector": "multi", "connectors": [moriio]}) == ("moriio",)
+    assert restrictors({"kv_connector": "multi", "connectors": [moriio, pd]}) == (
+        "moriio",
+    )
+    assert restrictors(pd) == () and restrictors({}) == ()
+
+
 def test_nvfp4_pages_move_only_where_every_transport_declares_it():
     """`moves_nvfp4_pages` on the registration: LMCache offload, Mooncake P/D and
     the Store, alone or in a `multi`; one other transport beside them says no."""

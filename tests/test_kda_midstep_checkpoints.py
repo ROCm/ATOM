@@ -12,11 +12,13 @@ index lists that build the call from the scheduler's reservations and what
 the forward writes from them.
 """
 
+import sys
 from types import SimpleNamespace
 
 import pytest
 import torch
 from aiter_stub import atom_without_aiter
+from test_kda_ckpt_split import kimi_builder
 from test_state_checkpoint import (
     BLOCK,
     PAGED_COPY_SPEC,
@@ -223,7 +225,18 @@ def test_builder_interval_matches_the_block_manager(interval, expected, k3_modul
     )
 
 
-def test_the_builder_hands_the_forward_its_rows(k3_modules):
+@pytest.fixture
+def heads(monkeypatch):
+    """The head re-run's layout: the builder plans no checkpoint split
+    (`test_kda_ckpt_split` covers the blocks it adds)."""
+    monkeypatch.setitem(
+        sys.modules,
+        "atom.model_ops.kimi_k3.kda_ckpt_split",
+        SimpleNamespace(plan_checkpoint_split=lambda targets, batch: None),
+    )
+
+
+def test_the_builder_hands_the_forward_its_rows(k3_modules, heads):
     """`kda_cu` joins the int32 query starts the KDA call is cut by."""
     K3 = k3_modules.builder
     from test_kda_layout_id import builder
@@ -241,6 +254,7 @@ def test_the_builder_hands_the_forward_its_rows(k3_modules):
     b.model_runner = builder(K3._KimiMLAGDNCommon).model_runner
     b.model_runner.mamba_k_cache = torch.empty(1, 64)
     b.device = "cpu"
+    b._kda_off_main = False  # the head re-run's layout
 
     got = b._checkpoint_targets(batch)
 
@@ -264,11 +278,13 @@ def test_the_builder_hands_the_forward_its_rows(k3_modules):
 
 @pytest.mark.parametrize("tokens", [8192, 32768])
 def test_checkpoint_metadata_transfers_only_small_descriptors(
-    tokens, monkeypatch, k3_modules
+    tokens, monkeypatch, k3_modules, heads
 ):
-    builder = SimpleNamespace(
+    builder = kimi_builder(
+        k3_modules.builder._KimiMLAGDNCommon,
         device="cpu",
         _midstep_targets=lambda batch, grid: [(0, 2, tokens - 512, 0, 0)],
+        _kda_off_main=False,
         ring_planner=None,
     )
     batch = SimpleNamespace(state_save_all=[[True]], num_scheduled_tokens=[tokens])
@@ -287,7 +303,7 @@ def test_checkpoint_metadata_transfers_only_small_descriptors(
 
 
 def test_finish_prefill_keeps_kda_targets_out_of_gdn_chunk_snapshots(
-    monkeypatch, k3_modules
+    monkeypatch, k3_modules, heads
 ):
     K3 = k3_modules.builder
     from test_kda_layout_id import builder
@@ -305,6 +321,7 @@ def test_finish_prefill_keeps_kda_targets_out_of_gdn_chunk_snapshots(
     b.model_runner = builder(K3._KimiMLAGDNCommon).model_runner
     b.model_runner.mamba_k_cache = torch.empty(1, 64)
     b.device = "cpu"
+    b._kda_off_main = False  # the head re-run's layout
     meta = SimpleNamespace(non_spec_query_start_loc=torch.tensor([0, 44]))
     b.prepare_gdn_metadata = lambda *a, **kw: meta
     monkeypatch.setattr(K3.AiterMLAMetadataBuilder, "finish_prefill", lambda *a: None)
@@ -318,6 +335,45 @@ def test_finish_prefill_keeps_kda_targets_out_of_gdn_chunk_snapshots(
     expected["kda_tokens"] = list(range(44)) + list(range(40))
     assert {k: v.tolist() for k, v in meta.ssm_checkpoints.items()} == expected
     assert not hasattr(meta, "ssm_chunk_offsets")
+
+
+@pytest.mark.parametrize(
+    "off_main, midstep, route",
+    [(False, True, "main"), (True, True, "split"), (True, False, "paged")],
+    ids=["glm-or-bf16-pool", "anchor", "no-checkpoint"],
+)
+def test_finish_prefill_hands_every_layer_the_steps_route(
+    off_main, midstep, route, monkeypatch, k3_modules
+):
+    """`finish_prefill` sets `kda_route` once a step: a prompt-end anchor on
+    Kimi's path is cut (split), a step without checkpoints runs paged."""
+    K3 = k3_modules.builder
+    from test_kda_layout_id import builder
+
+    bm = anchor_only_bm()
+    seq = admitted(bm, PROMPT)
+    if midstep:
+        bm.plan_midstep(seq, 0, 44)
+    batch = ScheduledBatch(
+        seqs={0: seq},
+        num_scheduled_tokens=[44],
+        total_tokens_num=44,
+        num_cached_tokens=[0],
+    )
+    b = object.__new__(K3.KimiAiterMLAGDNMetadataBuilder)
+    b.model_runner = builder(K3._KimiMLAGDNCommon).model_runner
+    b.model_runner.mamba_k_cache = torch.empty(1, 64)
+    b.device = "cpu"
+    b._kda_off_main = off_main
+    b._has_state_fork = False
+    meta = SimpleNamespace(non_spec_query_start_loc=torch.tensor([0, 44]))
+    b.prepare_gdn_metadata = lambda *a, **kw: meta
+    monkeypatch.setattr(K3.AiterMLAMetadataBuilder, "finish_prefill", lambda *a: None)
+    attn = SimpleNamespace()
+
+    b.finish_prefill(batch, attn, 1, 44)
+
+    assert attn.gdn_metadata.kda_route == route
 
 
 @pytest.fixture
@@ -437,6 +493,8 @@ def test_the_forward_writes_heads_ends_and_conv_windows(cpu_checkpoint_writer):
 def test_public_forward_reaches_the_prefill_and_checkpoint_writer(
     kind, monkeypatch, k3_modules, cpu_checkpoint_writer
 ):
+    """A step on main's route: the row conv, the gathered state and the head
+    re-run."""
     model = k3_modules.model
     layer = object.__new__(model.KimiKDAAttention)
     torch.nn.Module.__init__(layer)
@@ -487,6 +545,7 @@ def test_public_forward_reaches_the_prefill_and_checkpoint_writer(
         non_spec_state_indices_in_tensor=torch.tensor([2, 3]),
         non_spec_query_start_loc=cu,
         has_initial_state=torch.tensor([True, True]),
+        kda_route="main",
         ssm_checkpoints=ckpt,
         ssm_conv_state_len=3,
     )
@@ -510,9 +569,13 @@ def test_public_forward_reaches_the_prefill_and_checkpoint_writer(
     monkeypatch.setattr(
         torch.ops.aiter, "kda_attention_with_output", model.kda_attention_with_output
     )
-    monkeypatch.setattr(
-        model, "causal_conv1d_fn", lambda x, *a, **kw: x.T.split(2, dim=-1)
-    )
+    row_convs = []
+
+    def conv1d(x, *a, **kw):
+        row_convs.append(kw["cache_indices_in"])
+        return x.T.split(2, dim=-1)
+
+    monkeypatch.setattr(model, "causal_conv1d_fn", conv1d)
     monkeypatch.setattr(
         k3_modules.initial,
         "gather_kda_initial_state",
@@ -534,6 +597,7 @@ def test_public_forward_reaches_the_prefill_and_checkpoint_writer(
             layer, "_prefill_kda", lambda *a: pytest.fail("unneeded prefill wrapper")
         )
     output = layer.forward(torch.zeros(11, 2, dtype=torch.bfloat16))
+    assert [t.tolist() for t in row_convs] == [[2, 3]]
     assert len(calls) == 1
     q, initial, offsets = calls[0]
     selected = [*range(9), 4, 5, 6] if kind == "mixed" else list(range(9))
@@ -545,3 +609,185 @@ def test_public_forward_reaches_the_prefill_and_checkpoint_writer(
     torch.testing.assert_close(output, fused[:, :2], rtol=0, atol=0)
     torch.testing.assert_close(pool, expected_pool, rtol=0, atol=0)
     torch.testing.assert_close(conv, expected_conv, rtol=0, atol=0)
+
+
+def _off_main_layer(monkeypatch, k3_modules, route, ckpt):
+    """A KDA layer whose public forward sees a 2-request prefill step routed
+    ``route``: tile conv, no gather, no head re-run."""
+    model = k3_modules.model
+    layer = object.__new__(model.KimiKDAAttention)
+    torch.nn.Module.__init__(layer)
+    layer.layer_name, layer.layer_num = "layer_0", 0
+    layer.local_proj_size, layer.num_local_heads, layer.head_dim = 2, 1, 2
+    layer.fuse_f_a_quant, layer.activation, layer.conv_weight = False, "silu", None
+    layer.A_log = layer.dt_bias = None
+    layer._kda_gate_lower_bound = -5.0
+    fused = torch.arange(9 * 13, dtype=torch.float32).reshape(9, 13).bfloat16()[:, :11]
+    layer.in_proj = lambda x, **kw: fused
+    layer.f_b_proj = lambda x: x.new_zeros((len(x), 2))
+    layer.o_norm = lambda x, gate, **kw: x
+    layer.o_proj = lambda x: x
+    pool = torch.full((8, 1, 2, 2), -9.0)
+    conv_storage = torch.full((8, 5, 6), -5.0, dtype=torch.bfloat16)
+    cu = torch.tensor([0, 4, 9], dtype=torch.int32)
+    metadata = SimpleNamespace(
+        num_actual_tokens=9,
+        num_prefills=2,
+        num_decodes=0,
+        num_spec_decodes=0,
+        non_spec_state_indices_tensor=torch.tensor([0, 1]),
+        non_spec_state_indices_in_tensor=None,
+        non_spec_query_start_loc=cu,
+        has_initial_state=torch.tensor([True, False]),
+        kda_route=route,
+        ssm_checkpoints=ckpt,
+        ssm_conv_state_len=3,
+    )
+    context = SimpleNamespace(
+        tr_graph=None,
+        in_hipgraph=False,
+        attn_metadata=SimpleNamespace(kda_metadata=metadata),
+        kv_cache_data={"layer_0": SimpleNamespace(k_cache=conv_storage, v_cache=pool)},
+    )
+    monkeypatch.setattr(model, "get_forward_context", lambda: context)
+    monkeypatch.setattr(
+        model,
+        "get_current_atom_config",
+        lambda: SimpleNamespace(
+            compilation_config=SimpleNamespace(
+                static_forward_context={"layer_0": layer}
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        torch.ops.aiter, "kda_attention_with_output", model.kda_attention_with_output
+    )
+    layer._tile_conv = lambda x, *a, **kw: x.T.split(2, dim=-1)
+    monkeypatch.setattr(
+        model, "causal_conv1d_fn", lambda *a, **kw: pytest.fail("row conv")
+    )
+    monkeypatch.setattr(
+        k3_modules.initial,
+        "gather_kda_initial_state",
+        lambda *a: pytest.fail("an off-main step gathers no state"),
+    )
+    layer._run_kda = lambda *a: pytest.fail("an off-main step runs no head re-run")
+    return model, layer, pool, cu, fused
+
+
+def test_a_paged_step_hands_aiter_the_pool_and_gathers_nothing(monkeypatch, k3_modules):
+    """A step routed paged through the public forward: aiter's tile conv, then
+    aiter's recurrence on the pool's slots; no gather, no scatter, no head
+    re-run."""
+    _, layer, pool, cu, fused = _off_main_layer(monkeypatch, k3_modules, "paged", None)
+    calls = []
+
+    def chunk_kimi_delta_attn(**kw):
+        calls.append(kw)
+        kw["out"].copy_(kw["q"])
+        kw["state_cache"][kw["state_indices"]] = 1.0
+        return kw["out"], None
+
+    layer._chunk_kimi_delta_attn = chunk_kimi_delta_attn
+    output = layer.forward(torch.zeros(11, 2, dtype=torch.bfloat16))
+    [kw] = calls
+    assert kw["state_cache"] is pool and kw["initial_state"] is None
+    assert kw["state_indices"].tolist() == [0, 1]
+    assert kw["has_initial_state"].tolist() == [True, False]
+    assert kw["cu_seqlens"] is cu and not kw["output_final_state"]
+    torch.testing.assert_close(output, fused[:, :2], rtol=0, atol=0)
+    assert pool[:2].eq(1).all() and pool[2:].eq(-9).all()
+
+
+def test_a_split_step_hands_the_split_its_blocks_through_forward(
+    monkeypatch, k3_modules
+):
+    """``_forward_impl`` passes a split step's route to ``_settle_prefill``:
+    `run_checkpoint_split` gets the step's ``kda_split``, and the paged
+    FlashKDA call never runs."""
+    split = object()
+    model, layer, pool, _, fused = _off_main_layer(
+        monkeypatch, k3_modules, "split", {"kda_split": split}
+    )
+    layer._chunk_kimi_delta_attn = lambda **kw: pytest.fail("paged FlashKDA call")
+    calls = []
+
+    def run_checkpoint_split(owner, q, *args):
+        calls.append((owner, args[-1]))
+        return q.contiguous()
+
+    monkeypatch.setattr(model, "run_checkpoint_split", run_checkpoint_split)
+    output = layer.forward(torch.zeros(11, 2, dtype=torch.bfloat16))
+    assert calls == [(layer, split)]
+    torch.testing.assert_close(output, fused[:, :2], rtol=0, atol=0)
+    assert pool.eq(-9).all()
+
+
+@pytest.mark.parametrize(
+    "model_type, sparse, ssm_dtype, pp, off",
+    [
+        ("kimi_linear", True, torch.float32, 1, True),
+        ("kimi_linear", True, torch.bfloat16, 1, False),
+        ("kimi_linear", True, torch.float32, 8, False),
+        ("kimi_linear", False, torch.float32, 1, False),
+        ("glm5_next_text", True, torch.float32, 1, False),
+    ],
+    ids=["kimi-k3.1", "kimi-k3.1-bf16-pool", "kimi-k3.1-pp", "kimi-k3", "glm"],
+)
+def test_only_kimi_k31_on_an_fp32_pool_leaves_mains_path(
+    model_type, sparse, ssm_dtype, pp, off, k3_modules
+):
+    """Kimi-K3 (no DSA indexer) and GLM-5.3-Flash, whose KDA is the same
+    layer class, keep main's prefill: the builder never routes their steps to
+    the tile conv or the paged state. Neither does a pipeline stage (the P/D
+    prefill runs PP8 x TP1), where the new routes were never measured."""
+    K3 = k3_modules.builder._KimiMLAGDNCommon
+    builder = kimi_builder(
+        K3,
+        model_runner=SimpleNamespace(
+            hf_text_config=SimpleNamespace(model_type=model_type),
+            has_mla_indexer=sparse,
+            config=SimpleNamespace(pipeline_parallel_size=pp),
+        ),
+        _state_dtypes=lambda: (torch.bfloat16, ssm_dtype),
+        _has_state_fork=False,
+    )
+    assert builder._kda_off_main is off
+    meta = SimpleNamespace(ssm_checkpoints=None)
+    assert K3._kda_route(builder, meta) == ("paged" if off else "main")
+
+
+@pytest.mark.parametrize("route", ["main", "paged", "split"])
+def test_a_step_off_mains_route_runs_aiters_tile_conv(route, monkeypatch, k3_modules):
+    model = k3_modules.model
+    layer = object.__new__(model.KimiKDAAttention)
+    layer.local_proj_size, layer.activation, layer.conv_weight = 2, "silu", "w"
+    calls = []
+    layer._tile_conv = lambda *a, **kw: calls.append(("tile", a, kw)) or "qkv"
+    monkeypatch.setattr(
+        model,
+        "causal_conv1d_fn",
+        lambda *a, **kw: calls.append(("row", kw["cache_indices_in"])) or "qkv",
+    )
+    md = SimpleNamespace(
+        kda_route=route,
+        non_spec_query_start_loc="cu",
+        non_spec_state_indices_tensor="slots",
+        has_initial_state="has",
+    )
+    qkv = torch.zeros(3, 6)
+    assert layer._conv(qkv, md, "conv", "read", route != "main") == "qkv"
+    if route == "main":
+        assert calls == [("row", "read")]
+        return
+    [(kind, args, kw)] = calls
+    assert kind == "tile"
+    x, *rest = args
+    assert x.shape == (6, 3) and x.data_ptr() == qkv.data_ptr()
+    assert rest == ["w", None, "conv", "cu", 2, 2]
+    assert kw == {
+        "cache_indices": "slots",
+        "has_initial_state": "has",
+        "activation": "silu",
+        "metadata": md,
+    }

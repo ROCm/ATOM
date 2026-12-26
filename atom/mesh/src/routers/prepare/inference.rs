@@ -77,7 +77,8 @@ pub(crate) struct RoutingChat {
     pub messages: Vec<ChatMessage>,
     /// For ATOM backends: one digest of the chat up to and including its last
     /// media part, with whether each image's `detail` is `"low"`, the one value
-    /// that changes its pixels; it goes before the routing text and before the
+    /// whose pixels differ from the others' (every other value scales alike,
+    /// past the side limit only); it goes before the routing text and before the
     /// templated prompt. ATOM keys every KV block of a media prompt by its
     /// media's pixels and token positions, so two prompts that differ only in an
     /// image, in whether its `detail` is low or in the text before an image share
@@ -254,7 +255,8 @@ fn front_digest(request: &ChatCompletionRequest, digested: &[ChatMessage]) -> St
         .as_array_mut()
         .expect("media is a content part")
         .truncate(part + 1);
-    // Only `detail: "low"` changes an image's pixels; any other value leaves them.
+    // Only `detail: "low"` changes an image's pixels from the other values',
+    // which all scale alike (past the side limit only).
     let low_details: Vec<bool> = request
         .messages
         .iter()

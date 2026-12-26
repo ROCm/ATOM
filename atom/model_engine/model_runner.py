@@ -82,7 +82,11 @@ from atom.model_engine.model_setup import (
     init_model_env,
     load_weights,
 )
-from atom.model_engine.output_transfer import D2HQueue
+from atom.model_engine.output_transfer import (
+    D2HQueue,
+    attach_host_mirror,
+    host_mirror,
+)
 from atom.model_engine.page_unit_checkpoint import (
     PagedStateCheckpointSpec,
     published_page_unit_bytes,
@@ -141,13 +145,14 @@ from atom.model_ops.decode_input_ids import (
 )
 from atom.model_ops.embed_head import lm_head_vocab_shard_counts
 from atom.model_ops.eplb import (
+    close_eplb_manager,
     initialize_eplb_runtime,
     reset_eplb_placement,
     restore_eplb_placement,
     with_eplb_forward_monitor,
 )
 from atom.model_ops.indexer.schedule import skips_index_topk
-from atom.model_ops.rejection_sampler import RejectionSampler, VerifySampling
+from atom.model_ops.rejection_sampler import RejectionSampler, StepSampling
 from atom.model_ops.required_channel import DeviceChannel
 from atom.model_ops.sampler import sampler_from_config
 from atom.model_ops.verify_head import (
@@ -184,9 +189,10 @@ from atom.utils.forward_context import (
     set_forward_context,
     set_kv_cache_data,
 )
-from atom.utils.gc_utils import freeze_gc_heap
+from atom.utils.gc_utils import freeze_gc_heap, gc_paused
 from atom.utils.h2d import PublicationOwner, PublicationRegistry, h2d_producer
 from atom.utils.region_graph import (
+    FixedGraph,
     ReqGraph,
     TokenGraph,
     release_eager_cache,
@@ -231,6 +237,10 @@ MONO_VERIFY_HEAD = "atom.mono.lm_head.head.bind_verify_head"
 # The last PP stage's forward() result while its sampled ids are still being
 # copied to the host (`_defer_pp_last_output`).
 PP_OUTPUT_PENDING = "PP_OUTPUT_PENDING"
+# First checkpoint-descriptor slot of the post-forward state stores
+# (`_run_post_forward_state_stores`): clear of `build()`'s slot 0 and the
+# connectors' low-numbered restore slots.
+POST_FORWARD_DESCRIPTOR_BASE = 1 << 20
 
 
 def split_rows_graph_ladder(sizes, step: int, max_bs: int) -> list[int]:
@@ -295,10 +305,11 @@ def _tp_ids_need_broadcast(
     the ids feed the next forward (`_needs_id_sync`) and the ranks do not
     already hold the same ids. They do on an overridden step (``served``: its
     broadcast would also wait for the work it queued after them), on a verify
-    head's step that says so (``VerifyHead.ids_agree``: picked over every
-    rank's vocab shard alike), on an all-greedy step (`_greedy_ids_agree`) and
-    on a step whose rejection sampler says so (``sampler_ids_agree``, its
-    `RejectionSampler.ids_agree`, which a PCP / SP run never arms)."""
+    head's step that says so (``VerifyHead.ids_agree``: sharded picks or a
+    fused ratio verify with identical draft rows), on an all-greedy step
+    (`_greedy_ids_agree`) and on a step whose rejection sampler says so
+    (``sampler_ids_agree``, its `RejectionSampler.ids_agree`, which a PCP / SP
+    run never arms)."""
     ids_agree = (
         served
         or verify_ids_agree
@@ -380,11 +391,11 @@ class tokenIDProcessor:
 
         # Every D2H queued on this stream must keep its GPU source referenced
         # until the copy is known to have completed (its event waited on). The
-        # sources are fresh default-stream tensors and the caching allocator
-        # does not see the side-stream read: a dropped source goes to the next
-        # allocation, and a late copy then reads the next step's data. A source
-        # at a fixed address (a drafter's own buffer) its next writer waits on
-        # the copy's own event instead (`await_draft_ids_copy`).
+        # allocator does not see the side-stream read of fresh tensors.
+        # Eager verify heads reuse ids and status in place. Their status copy
+        # follows the ids on this stream, and the next output step receives
+        # it before run_lm_head (prepare_input_ids or take_deferred_spec_status).
+        # The drafter waits on its own copy event (await_draft_ids_copy).
         self.async_copy_stream = torch.cuda.Stream(runner.device)
         self.zero_spec_counts = torch.zeros(
             2 * self._output_request_capacity, dtype=torch.int32, device=device
@@ -399,6 +410,14 @@ class tokenIDProcessor:
         copy_done: torch.cuda.Event | None = None,
         gpu_logprobs: torch.Tensor | None = None,
     ):
+        mirror = host_mirror(gpu_tensor)
+        if mirror is not None and gpu_logprobs is None:
+            # A whole-step kernel (e.g. the gfx1250 single-launch decode step) can write its
+            # output ids straight to a host-visible mirror; read them in place once the
+            # mirror's event completes instead of issuing a device-to-host copy per step.
+            cpu_tensor_handle.append((*mirror, (gpu_tensor, None)))
+            self.logprobs_cpu.append(None)
+            return
         copy_done = copy_done or torch.cuda.Event()
         with torch.cuda.stream(self.async_copy_stream):
             data_ready.wait(stream=self.async_copy_stream)
@@ -409,8 +428,8 @@ class tokenIDProcessor:
                 else None
             )
             copy_done.record(self.async_copy_stream)
-        # The sampled ids and logprobs are fresh every step; the entry holds
-        # them until recv_async_output has waited on copy_done.
+        # Keep the sources alive until recv_async_output waits on copy_done.
+        # In-place reuse also needs the ordering described at async_copy_stream.
         cpu_tensor_handle.append((cpu_tensor, copy_done, (gpu_tensor, gpu_logprobs)))
         self.logprobs_cpu.append(cpu_logprobs)
 
@@ -1001,7 +1020,29 @@ def _any_greedy(batch: ScheduledBatch, all_greedy: bool) -> bool:
     return bool(is_greedy(temperatures).any())
 
 
+def _step_sampling(
+    batch: ScheduledBatch,
+    temperatures: torch.Tensor,
+    top_ks: int | torch.Tensor | None,
+    top_ps: float | torch.Tensor | None,
+    all_greedy: bool,
+    needs_independent_noise: bool,
+) -> StepSampling:
+    """The step's sampling (`prepare_sample`'s), made once a step for its
+    LM head and its postprocess."""
+    return StepSampling(
+        temperatures,
+        top_ks,
+        top_ps,
+        all_greedy,
+        _any_greedy(batch, all_greedy),
+        needs_independent_noise,
+    )
+
+
 class ModelRunner:
+    # Post-forward state stores issued so far: picks their descriptor slot.
+    _post_forward_steps = 0
     # The verify head (`_bind_verify_head`), None where the logits are the
     # head output; whether this step deferred the previous verify's status
     # past the target's launch (`prepare_model`).
@@ -1050,6 +1091,23 @@ class ModelRunner:
         set_graph_marker_enabled(self.mark_trace)
         set_current_atom_config(config)
         hf_config = config.hf_config
+        # Model-scoped aiter bf16 tuned-config resolution: no-op unless
+        # aiter/configs/model_configs/models/<family>/ exists.
+        try:
+            from atom.model_engine.aiter_model_scope import (
+                apply_model_scope as _apply_aiter_model_scope,
+            )
+
+            self._aiter_model_scope = _apply_aiter_model_scope(hf_config)
+        except Exception as _scope_exc:  # noqa: BLE001 - hook must not raise
+            logger.warning(
+                "[aiter-model-scope] hook failed (legacy tables kept): %s",
+                _scope_exc,
+            )
+            self._aiter_model_scope = {
+                "applied": False,
+                "reason": "hook_error",
+            }
         self.block_size = config.kv_cache_block_size
         self.kv_cache_dtype = config.kv_cache_dtype
         self._recapture = RunnerRecapture()
@@ -1600,15 +1658,18 @@ class ModelRunner:
         # and SP MegaMoE's runtime on the SP group; destroy_dist_env() destroys
         # both. A close error propagates once the rest of the teardown has run.
         try:
-            sp_mega_moe = getattr(self, "sp_mega_moe", None)
-            if sp_mega_moe is not None:
-                sp_mega_moe.close()
-            if envs.ATOM_MORI_V2:
-                from atom.model_ops.fused_moe.mori_v2_prepare_finalize import (
-                    close_mega_transports,
-                )
+            try:
+                sp_mega_moe = getattr(self, "sp_mega_moe", None)
+                if sp_mega_moe is not None:
+                    sp_mega_moe.close()
+                if envs.ATOM_MORI_V2:
+                    from atom.model_ops.fused_moe.mori_v2_prepare_finalize import (
+                        close_mega_transports,
+                    )
 
-                close_mega_transports()
+                    close_mega_transports()
+            finally:
+                close_eplb_manager()
         finally:
             # 1. Destroy distributed env (NCCL + CustomAllreduce + process groups)
             #    Must happen while ops module is still alive for CustomAllreduce
@@ -1618,14 +1679,8 @@ class ModelRunner:
             self.req_graph = None
             # 3. Release GPU tensors. `kv_cache` is the whole paged pool -- the
             # scales and any indexer cache are regions of it, not attributes.
-            for attr in (
-                "kv_cache",
-                "mamba_k_cache",
-                "mamba_v_cache",
-                "kpool_tail_cache",
-            ):
-                if hasattr(self, attr):
-                    delattr(self, attr)
+            for attr in ("kv_cache", *vars(self).pop("_per_req_state_names", ())):
+                vars(self).pop(attr, None)
             if hasattr(self, "model"):
                 del self.model
             if hasattr(self, "drafter"):
@@ -2075,7 +2130,7 @@ class ModelRunner:
                 int(self.drafter.model.vocab_size),
                 config.torch_dtype,
                 self.device,
-                block=lossless.block_verify,
+                spec=lossless.ratio_spec,
                 vocab_shard_counts=lm_head_vocab_shard_counts(self.model),
             )
         elif envs.ATOM_SPEC_LOSSLESS_SAMPLING:
@@ -2276,8 +2331,12 @@ class ModelRunner:
             spec.pool is Pool.STATE for spec in draft.sub_pool_specs()
         ):
             return None
+        # The target's SWA pool (Muse Spark's hybrid layout) is a STATE class too, but no request owns an
+        # entry of it (`_state_pool_names`).
+        from atom.model_engine.swa_window import SWA_POOL_CLASS
+
         if any(
-            spec.pool is Pool.STATE
+            spec.pool is Pool.STATE and spec.name != SWA_POOL_CLASS
             for spec in self.attn_metadata_builder.sub_pool_specs()
         ):
             raise RuntimeError(
@@ -2299,7 +2358,15 @@ class ModelRunner:
         refuses a model whose `model_type` is missing from the per-req-cache
         set, the other refuses P/D for it.
         """
-        return [s.name for s in self._sub_pool_specs() if s.pool is Pool.STATE]
+        # The hybrid-KV SWA pool (swa_window.SWA_POOL_CLASS) is sized as a STATE class but is not a per-request slot: requests do not own
+        # an entry of it, the scheduler's SwaWindowManager hands pages out (so no `per_req_cache_model_types` entry is wanted).
+        from atom.model_engine.swa_window import SWA_POOL_CLASS
+
+        return [
+            s.name
+            for s in self._sub_pool_specs()
+            if s.pool is Pool.STATE and s.name != SWA_POOL_CLASS
+        ]
 
     def _estimate_cudagraph_overhead(self):
         """Estimate GPU memory consumed by CUDA graph capture.
@@ -2733,6 +2800,25 @@ class ModelRunner:
         self._bind_state_transfer_slots(config)
         state_runtime = self._state_runtime_for_plan(plan)
         self.state_runtime = state_runtime
+        # The window checkpoint's geometry, sized from the declarations: the scheduler's BlockManager and this runner's builder both read it
+        from atom.model_engine.swa_window import SWA_POOL_CLASS
+
+        window_spec = (
+            self.attn_metadata_builder.swa_window_checkpoint_spec()
+            if plan.entries.get(SWA_POOL_CLASS)
+            and hasattr(self.attn_metadata_builder, "swa_window_checkpoint_spec")
+            else None
+        )
+        config.swa_window_checkpoint_spec = window_spec
+        if window_spec is not None:
+            logger.info(
+                "SWA window checkpoint: a %d-block window is %d B = %d units of %d B in the paged pool, layout=%s",
+                self.attn_metadata_builder.swa_window_blocks(),
+                window_spec.image_bytes,
+                window_spec.units_per_checkpoint,
+                window_spec.page_unit_bytes,
+                window_spec.layout_id,
+            )
         checkpoint_spec = state_runtime.checkpoint_spec
         if checkpoint_spec is not None:
             logger.info(
@@ -2824,6 +2910,9 @@ class ModelRunner:
             "pool_entries_per_req": dict(plan.entries_per_req),
             "state_transfer_slots": config.state_transfer_slots,
             "state_runtime": state_runtime.to_wire(),
+            "swa_window_checkpoint": (
+                None if window_spec is None else window_spec.to_wire()
+            ),
             "keeps_request_state": self._keeps_request_state(),
         }
 
@@ -2933,6 +3022,10 @@ class ModelRunner:
         dereferencing attributes nobody set.
         """
         pool, regions, builders = self._carve_paged_pool(blocks, buf=buf)
+        # A builder may retain its region before a later binding fails.
+        # Make the pool visible to wake rollback from the first binding.
+        if pool.numel():
+            self.kv_cache = pool
         for builder, region in zip(builders, regions):
             for name, value in builder.allocate_kv_cache_tensors(
                 blocks=blocks, buf=region
@@ -2958,8 +3051,13 @@ class ModelRunner:
         builders = [self.attn_metadata_builder]
         if self.state_builder is not self.attn_metadata_builder:
             builders.append(self.state_builder)
+        # Remember names only. Sleep must drop every published view, even
+        # if a later builder or the warmup fails during wake.
+        self._per_req_state_names = []
         for builder in builders:
             per_req_state = builder.allocate_per_req_cache(self.pool_plan.entries)
+            # An interrupt can land immediately after any setattr.
+            self._per_req_state_names.extend(per_req_state)
             for name, value in per_req_state.items():
                 setattr(self, name, value)
         # The pools are reachable through `self` only now, which is the
@@ -2967,7 +3065,9 @@ class ModelRunner:
         # moment before a request could. Only the owner warms its state copies.
         self.state_builder.warmup_per_req_cache()
 
-    def allocate_kv_cache(self, num_kvcache_blocks):
+    def allocate_kv_cache(self, num_kvcache_blocks, barrier: bool = True):
+        """``barrier`` False: the caller synchronizes the ranks itself, as a
+        rank that raises here never reaches the barrier."""
         pre_alloc = torch.cuda.memory_stats()["allocated_bytes.all.current"]
 
         config = self.config
@@ -2986,8 +3086,8 @@ class ModelRunner:
         # `aligned_index_dim` and the compact layer maps, setattr'd here so
         # their readers find them where they always have.
         pool = self._back_paged_pools(num_kvcache_blocks)
+        # `_back_paged_pools` already bound it as `self.kv_cache`.
         if pool.numel():
-            self.kv_cache = pool
             self._recapture.owns_shared_kv_pool = True
 
         self._allocate_per_req_state()
@@ -3088,12 +3188,14 @@ class ModelRunner:
                     f"diff={diff_pct:.1%}"
                 )
 
+        self._reserve_post_forward_descriptors()
         # Skip on single-rank: a world_size==1 barrier is a no-op but still
         # forces lazy NCCL communicator creation (CUDA-allocs its buffers),
         # which can OOM/fail on single-card runs. The process group stays
         # initialized so get_tp_group() and friends keep working.
         if (
-            torch.distributed.is_initialized()
+            barrier
+            and torch.distributed.is_initialized()
             and torch.distributed.get_world_size() > 1
         ):
             torch.distributed.barrier()
@@ -3394,7 +3496,7 @@ class ModelRunner:
 
     @h2d_producer("sampling")
     def prepare_sample(
-        self, batch: ScheduledBatch, publication_group
+        self, batch: ScheduledBatch, publication_group, running_bs: int
     ) -> tuple[
         torch.Tensor, int | torch.Tensor | None, float | torch.Tensor | None, bool, bool
     ]:
@@ -3510,9 +3612,13 @@ class ModelRunner:
                 drafts_verifiable=not batch.is_dummy_run
                 and not self._is_pure_middle_chunk(batch),
                 # Only a forward whose verify reads q looks it up: the gate
-                # `RejectionSampler.verify` asks `verify_inputs` under.
+                # `RejectionSampler.verify` and the verify head's ratio verify
+                # (`VerifyHead.verify_step`) ask `verify_inputs` under.
                 verifies=RejectionSampler.verifies_by_ratio(all_greedy, lossless)
                 and self._verifies_drafts(batch, batch.total_tokens_num_prefill > 0),
+                # The rows the step's draft block runs: the race draft races a
+                # block by it (`DraftQStaging.stage`).
+                running_bs=running_bs,
             )
         temperatures = temp_buffer.gpu[:bs]
 
@@ -3551,7 +3657,7 @@ class ModelRunner:
         token_group = self.h2d_groups["token_inputs"]
         spec_decode_indices = None
         temperatures, top_ks, top_ps, all_greedy, needs_independent_noise = (
-            self.prepare_sample(batch, token_group)
+            self.prepare_sample(batch, token_group, forward_mode.running_bs)
         )
         builder = self.attn_metadata_builder
         if batch.is_mixed:
@@ -3872,6 +3978,22 @@ class ModelRunner:
         if self.sp_mega_moe is not None:
             self.sp_mega_moe.before_step(sp_local_len(forward_mode.running_tokens))
 
+        # A model that runs whole decode steps (`StepOverrideModel`) is offered
+        # each one, whether a graph would replay it or it runs eagerly. Where it
+        # serves the step it ran target, sampling, verify and drafts: no hidden
+        # states, and postprocess reads its outputs. (A TR_HYBRID step replays
+        # its token graph.)
+        if (
+            self._step_override is not None
+            and not is_prefill
+            and not batch.is_dummy_run
+            and not self._tr_hybrid_active()
+        ):
+            with record_function(label):
+                self._served = self._step_override(input_ids, context.running_bs, batch)
+            if self._served is not None:
+                return None
+
         if not forward_mode.use_cudagraph:
             # prefill, or a decode no request graph serves (enforce_eager / DP
             # peer prefill / bs above the largest captured graph). Either may
@@ -4034,13 +4156,6 @@ class ModelRunner:
                     # (if any) already wrote its own buffers inside the forward.
                     return model_output[:running_tokens]
 
-                if self._step_override is not None:
-                    # The model ran the whole step (target, sampling, verify,
-                    # drafts): no hidden states; postprocess reads its outputs.
-                    self._served = self._step_override(input_ids, running_bs, batch)
-                    if self._served is not None:
-                        return None
-
                 self.req_graph.replay(
                     key=request_bucket(
                         running_bs, forward_context.attn_metadata.max_seqlen_q
@@ -4056,8 +4171,8 @@ class ModelRunner:
         """The verify head (`VerifyHead`): the installed model's own
         (`verify_head`) where it has one, else, for a drafted model whose
         logits are its LM head of the final tokens, the picks on that head: the
-        mono launch where every TP rank serves it (`atom.mono.lm_head`), ATOM's
-        Triton picks (`ArgmaxVerifyHead`) on the steps it does not."""
+        mono launch where every TP rank serves it (`atom.mono.lm_head`),
+        ATOM's Triton picks (`ArgmaxVerifyHead`) on the steps it does not."""
         self.verify_head = getattr(self.model, "verify_head", None)
         if self.verify_head is not None:
             return
@@ -4082,9 +4197,9 @@ class ModelRunner:
             lambda: self.forward_vars["input_ids"].gpu,
             max_num_tokens,
         )
-        # the launch's kernels (FlyDSL) loaded only where the deployment takes
-        # it: the same answer on every rank, so none enters the bind's
-        # collective alone
+        # Resolve the head lazily so fallback skips its FlyDSL imports.
+        # This local check assumes identical devices, masks and settings
+        # on every TP rank. Binding then agrees on the local build results.
         if mono_head_refusal(get_tp_group().world_size) is not None:
             self.verify_head = picks
             return
@@ -4225,53 +4340,116 @@ class ModelRunner:
         ``ATOM_DP_LM_HEAD_MODE=argmax``."""
         return self.model.compute_logits(hidden_states)
 
+    def _record_lm_head_graph(
+        self, rows: int, outputs: torch.Tensor, warmed, graphs=None
+    ) -> None:
+        """Record the verify head's pick/verify for ``rows`` model rows.
+
+        ``outputs`` is the forward's persistent output buffer; the graph reads
+        its leading ``rows`` slice and writes the verifier's persistent
+        ``out``/``spec_status`` buffers, so replay needs no input copy and the
+        returned ``VerifyOutput`` stays valid across replays. ``warmed`` is
+        the eager call the capture loop already made for this bucket: it
+        compiled the head's kernels and says whether the head serves this row
+        count. Recording then captures one head call on the capture stream,
+        and that capture call's ``VerifyOutput`` is what replay returns.
+        """
+        graphs = self._lm_head_graphs if graphs is None else graphs
+        head = self.verify_head
+        if graphs is None or head is None or rows in graphs:
+            return
+        if not getattr(head, "supports_lm_head_graph", False):
+            return
+        if warmed is None or outputs.shape[0] < rows:
+            return
+
+        def run_head(rows=rows):
+            return head.sample_token_ids(self.forward_vars["outputs"][:rows])
+
+        graphs.record(run_head, key=rows)
+
+    def _can_replay_lm_head(
+        self, hidden_states: torch.Tensor, all_greedy: bool
+    ) -> bool:
+        graphs = getattr(self, "_lm_head_graphs", None)
+        head = self.verify_head
+        if graphs is None or head is None or self.enforce_eager:
+            return False
+        # This round serves the greedy decode path only; sampled steps keep
+        # the eager head. Non-opt-in VerifyHead implementations never replay.
+        if not all_greedy or not getattr(head, "supports_lm_head_graph", False):
+            return False
+        rows = hidden_states.shape[0]
+        if rows not in graphs:
+            return False
+        ctx = get_forward_context().context
+        if ctx is None or ctx.is_prefill or ctx.is_draft:
+            return False
+        outputs = self.forward_vars["outputs"]
+        if hidden_states.dim() != 2 or hidden_states.shape[1] != outputs.shape[1]:
+            return False
+        return (
+            hidden_states.data_ptr() == outputs.data_ptr()
+            and hidden_states.is_contiguous()
+        )
+
     def run_lm_head(
-        self, batch: ScheduledBatch, hidden_states: torch.Tensor, all_greedy: bool
+        self,
+        batch: ScheduledBatch,
+        hidden_states: torch.Tensor,
+        sampling: StepSampling,
     ) -> LmHeadOutput:
         """The step's LM head, after the forward and outside its graph, on the
-        forward's stream: the verify head's verify where its ids stand for
-        the step, else the logits (or fp32 greedy ids on a decode the DP-sharded
-        head serves under `ATOM_DP_LM_HEAD_MODE=argmax`; neither on a step the
-        model ran whole, `_served`). A step that verifies by the probability
-        ratio (`RejectionSampler.verifies_by_ratio`) reads the logits."""
+        forward's stream: the verify head's verify where it stands for the
+        step (`VerifyHead.verify_step`), else the logits (or fp32 greedy ids on a
+        decode the DP-sharded head serves under `ATOM_DP_LM_HEAD_MODE=argmax`;
+        neither on a step the model ran whole, `_served`)."""
         if self._served is not None:
             return LmHeadOutput(None, None)
-        head = self.verify_head
-        if (
-            head is not None
-            and not RejectionSampler.verifies_by_ratio(
-                all_greedy, _draft_lossless(self)
-            )
-            and head.samples_step(
-                batch,
-                get_forward_context().spec_decode_metadata,
-                hidden_states.shape[0],
-            )
-        ):
-            verified = head.sample_token_ids(hidden_states)
+        if self.verify_head is not None:
+            if getattr(self, "_lm_head_graphs", None) is not None and getattr(
+                self.verify_head, "supports_lm_head_graph", False
+            ):
+                verified = self.verify_head.verify_step(
+                    batch,
+                    get_forward_context().spec_decode_metadata,
+                    hidden_states,
+                    sampling,
+                    _draft_lossless(self),
+                    replay=self._replay_lm_head_if_eligible,
+                )
+            else:
+                verified = self.verify_head.verify_step(
+                    batch,
+                    get_forward_context().spec_decode_metadata,
+                    hidden_states,
+                    sampling,
+                    _draft_lossless(self),
+                )
             if verified is not None:
                 return LmHeadOutput(verified, None)
         return LmHeadOutput(None, self.compute_logits(hidden_states))
+
+    def _replay_lm_head_if_eligible(
+        self, hidden_states: torch.Tensor, all_greedy: bool
+    ):
+        if self._can_replay_lm_head(hidden_states, all_greedy):
+            return self._lm_head_graphs.replay(hidden_states.shape[0])
+        return None
 
     @_profile_runner_stage
     def postprocess(
         self,
         batch: ScheduledBatch,
-        temperatures: torch.Tensor,
-        top_ks: int | torch.Tensor | None,
-        top_ps: float | torch.Tensor | None,
-        all_greedy: bool,
+        # the step's sampling (`_step_sampling`), its LM head's too
+        sampling: StepSampling,
         lm_head_output: LmHeadOutput,
         # the forward's (`run_model`): the drafter's input
         hidden_states: torch.Tensor | None,
-        needs_independent_noise: bool = False,
     ) -> ScheduledBatchOutput:
         spec_decode_metadata = get_forward_context().spec_decode_metadata
         bs = batch.total_seqs_num
         verified, logits = lm_head_output
-        any_greedy = _any_greedy(batch, all_greedy)
-        # Set where the rejection sampler's ids agree on every TP rank
-        # (`RejectionSampler.ids_agree`).
         sampler_ids_agree = False
         # Keep probability payloads available on every participating rank.
         need_logprobs = batch.any_logprobs
@@ -4298,12 +4476,12 @@ class ModelRunner:
             logits = logits[:bs]
             sampled_tokens = self.sampler(
                 logits,
-                temperatures,
-                top_ks,
-                top_ps,
-                all_greedy,
-                needs_independent_noise=needs_independent_noise,
-                any_greedy=any_greedy,
+                sampling.temperatures,
+                sampling.top_ks,
+                sampling.top_ps,
+                sampling.all_greedy,
+                needs_independent_noise=sampling.needs_independent_noise,
+                any_greedy=sampling.any_greedy,
             )
             # Prefill has zero bonus/rejection counts, in the same contiguous
             # layout as verification. Slice before reshaping to avoid row gaps.
@@ -4314,11 +4492,8 @@ class ModelRunner:
             # segment's last row.
             anchors = None
         elif verified is not None:
-            # The verify head picked every token and verified the drafts on them
-            # (`sample_token_ids`: greedy, or samples seeded alike on every
-            # rank), as the rejection sampler would. The next ids are gathered
-            # below from those ids (rank 0's where broadcast), as on the logits
-            # path.
+            # Both verify rules return ids and status for the scheduled requests.
+            # Where TP broadcasts ids, the next step uses rank 0's ids.
             sampled_tokens = verified.token_ids[:bs]
             spec_status = verified.spec_status[:, :bs]
             num_bonus_tokens, num_reject_tokens, anchors = spec_status
@@ -4331,22 +4506,20 @@ class ModelRunner:
             num_bonus_tokens, num_reject_tokens, anchors = spec_status
             next_token_locs = num_bonus_tokens
             spec_counts = spec_status[:2]
+            mirror = host_mirror(spec_status)
+            if mirror is not None:
+                # The step's spec counts also have a host mirror (see output_transfer);
+                # the slice shares it so the later transfer skips the D2H copy.
+                attach_host_mirror(spec_counts, mirror[0][:2], mirror[1])
         else:
             assert logits is not None
             sampler_ids_agree = RejectionSampler.ids_agree(
-                all_greedy, _draft_lossless(self)
+                sampling.all_greedy, _draft_lossless(self)
             )
             sampled_tokens, spec_status = self.rejection_sampler.verify(
                 spec_decode_metadata,
                 logits,
-                VerifySampling(
-                    temperatures,
-                    top_ks,
-                    top_ps,
-                    all_greedy,
-                    any_greedy,
-                    needs_independent_noise,
-                ),
+                sampling,
                 self.sampler,
                 _draft_lossless(self),
             )
@@ -4380,7 +4553,7 @@ class ModelRunner:
             has_drafter=hasattr(self, "drafter"),
             served=self._served is not None,
             verify_ids_agree=verified is not None and self.verify_head.ids_agree,
-            all_greedy=all_greedy,
+            all_greedy=sampling.all_greedy,
             spec_decode_metadata=spec_decode_metadata,
             sampler_ids_agree=sampler_ids_agree,
         ):
@@ -4536,6 +4709,47 @@ class ModelRunner:
             constraint_errors=errors,
         )
 
+    def _run_post_forward_state_stores(self, batch: ScheduledBatch) -> None:
+        """Copy the PAGE checkpoints this batch files after its forward
+        (`StateMaintenanceOps.post_forward_stores`): on the compute stream,
+        behind the forward and its draft KV writes, on every PP stage (each
+        copies the state it holds). A replayed token graph is behind it too:
+        the copy is an eager launch on the same stream."""
+        ops = batch.state_maintenance_ops
+        if ops is None or not ops.post_forward_stores:
+            return
+        owner = self.state_builder
+        # Descriptor staging of its own, not `build()`'s slot 0: uploaded after
+        # the forward, slot 0 would make the next step's pre-forward copies
+        # wait for this forward. Rotated, so a slot is reused only once its
+        # forward is behind the forward_vars gate (`_gate_staging_reuse`).
+        slots = self._post_forward_descriptor_slots()
+        slot = slots[self._post_forward_steps % len(slots)]
+        self._post_forward_steps += 1
+        owner.execute_paged_state_copies(
+            ops.post_forward_stores, (), descriptor_slot=slot
+        )
+
+    def _post_forward_descriptor_slots(self) -> list[int]:
+        """The descriptor slots post-forward stores rotate through: one per
+        forward_vars ring slot, at least two."""
+        count = max(2, len(self._fv_ring))
+        return [POST_FORWARD_DESCRIPTOR_BASE + i for i in range(count)]
+
+    def _reserve_post_forward_descriptors(self) -> None:
+        """Allocate the post-forward stores' pinned staging before serving
+        (allocating it synchronizes), where they can occur: PAGE checkpoints
+        and a late prompt-end anchor, which only a P/D producer files
+        (`StateRebuild.late_anchor_tokens`, as `BlockManager` reads it)."""
+        if self.state_runtime.checkpoint_spec is None:
+            return
+        rebuild = self.config.state_rebuild
+        if rebuild is None or not rebuild.late_anchor_tokens:
+            return
+        self.state_builder.reserve_checkpoint_descriptors(
+            self._post_forward_descriptor_slots()
+        )
+
     def _kv_after_forward(self) -> None:
         """Let the KV connector act behind this step's enqueued KV writes.
 
@@ -4652,6 +4866,7 @@ class ModelRunner:
                 hidden_states,
                 batch.next_token_ids,
             )
+        self._run_post_forward_state_stores(batch)
         # Every KV write of this forward is enqueued; sampling is not needed.
         self._kv_after_forward()
         if pp_non_last or self._is_pure_middle_chunk(batch):
@@ -4692,15 +4907,14 @@ class ModelRunner:
                 draft_token_ids=None,
             )
 
+        sampling = _step_sampling(
+            batch, temperatures, top_ks, top_ps, all_greedy, needs_independent_noise
+        )
         fwd_output = self.postprocess(
             batch,
-            temperatures,
-            top_ks,
-            top_ps,
-            all_greedy,
-            self.run_lm_head(batch, hidden_states, all_greedy),
+            sampling,
+            self.run_lm_head(batch, hidden_states, sampling),
             hidden_states,
-            needs_independent_noise=needs_independent_noise,
         )
 
         reset_forward_context()
@@ -5123,7 +5337,7 @@ class ModelRunner:
     def _skip_token_bucket(self, running_tokens: int) -> bool:
         """Whether to skip recording a token bucket of ``running_tokens`` rows.
 
-        Two guards, both DP-safe (the decision must be identical on every rank,
+        Two guards (the decision must be identical on every rank,
         else the ranks' capture loops record different buckets and a recorded
         collective couples mismatched running_tokens -> "batch_id_per_q_token
         len < T"):
@@ -5134,8 +5348,8 @@ class ModelRunner:
            fit in free GPU memory (adapts to GPU size / config, no hardcoded
            cap). DP amplifies the retained per-token footprint (MoE all_gather
            ~dp_size x tokens); scale the slope by dp**0.6 to match
-           _estimate_cudagraph_overhead. Free is min-reduced across the DP and
-           PCP groups so all ranks skip the same set.
+           _estimate_cudagraph_overhead. Even after a successful wake, TP
+           peers can have different amounts of memory left for capture.
         """
         dp_size = self.config.parallel_config.data_parallel_size
         if dp_size > 1 and hasattr(self, "drafter"):
@@ -5159,7 +5373,7 @@ class ModelRunner:
             slope *= float(dp_size) ** 0.6
         free = torch.cuda.mem_get_info()[0]
         self._recapture.voter.vote()
-        for group in (get_dp_group(), get_pcp_group()):
+        for group in (get_dp_group(), get_tp_group(), get_pcp_group()):
             if group.world_size > 1:
                 free = self._recapture.min_free_bytes(free, group.cpu_group)
         need = slope * running_tokens * 1.25 + (4 << 30)
@@ -5283,6 +5497,18 @@ class ModelRunner:
         # replays it (`ForwardMode.decide`). Token graphs have no such
         # recording: under TR_HYBRID a split decode runs eagerly.
         self.req_graph = ReqGraph()
+        # Post-target verify-head recordings, one per row bucket, reading the
+        # forward's output buffer and writing IdVerifier's persistent rows.
+        # Recorded into a local store and published only after every target
+        # bucket succeeds; sleep/wake recapture clears it on failure.
+        self._lm_head_graphs = None
+        verify_head = getattr(self, "verify_head", None)
+        lm_head_graphs = (
+            FixedGraph()
+            if verify_head is not None
+            and getattr(verify_head, "supports_lm_head_graph", False)
+            else None
+        )
         # Sleep/wake can leave the previous ladder behind. This empty store
         # cannot replay it; publish the new ladder only after recording.
         self.capture_sizes_np = np.asarray([0], dtype=np.int32)
@@ -5302,11 +5528,10 @@ class ModelRunner:
         def pause_gc():
             # No GC during capture: a finalizer's hipModuleUnload aborts it (HIP 900).
             gc.collect()
-            gc.disable()
             try:
-                yield
+                with gc_paused():
+                    yield
             finally:
-                gc.enable()
                 gc.collect()
 
         # Serving KV is already allocated. Prime before capture so request
@@ -5391,6 +5616,9 @@ class ModelRunner:
             # made by the drafter and ragged bucket builder.
             return self._build_capture(stage_and_build, *args, **kwargs)
 
+        # Remember the first decode capture batch's metadata: it is the sample input
+        # handed to the model's `startup` hook after capture (see below).
+        startup_batch = None
         with retain_eager_cache(cache_primed):
             # Entering `graph_capture()` agrees the custom all-reduce's capture path across
             # the ranks (a collective): a rank that failed in the setup above has said so.
@@ -5437,6 +5665,8 @@ class ModelRunner:
                         if supports_dynamic_q_len:
                             capture_kwargs["max_q_len"] = max_q_len
                         attn_metadata, context = build_capture(**capture_kwargs)
+                        if startup_batch is None:
+                            startup_batch = (attn_metadata, running_tokens)
                         if self.use_mrope:
                             mrope_positions = self._mrope_positions_view(running_tokens)
                             mrope_positions.copy_(
@@ -5453,6 +5683,12 @@ class ModelRunner:
                             in_hipgraph=True,
                         )
 
+                        # Warmup on the same capture stream (inside
+                        # graph_capture()) before req_graph.record: the FlyDSL
+                        # attention router allocates/grows its stream-keyed
+                        # split-KV partial workspace here, outside capture (a
+                        # cold capture would make the router decline with None
+                        # or RuntimeError; ATOM reports FlydslDeclined).
                         # The warmup runs the model's collectives: every rank is here.
                         self.capture_vote()
                         # Warmup
@@ -5465,10 +5701,16 @@ class ModelRunner:
                             input_ids[:running_tokens], model_positions
                         )
                         outputs[:running_tokens] = model_output
+                        head_warmed = None
                         if self.verify_head is not None:
                             # the head a step runs after this forward, warmed
-                            # with it: its kernels compile here, not mid-serving
-                            self.verify_head.sample_token_ids(outputs[:running_tokens])
+                            # with it: its kernels compile here, not mid-serving.
+                            # Its return tells the graph recording that the head
+                            # serves this bucket; capture then runs the head
+                            # once on the capture stream.
+                            # fmt: off
+                            head_warmed = self.verify_head.sample_token_ids(outputs[:running_tokens])
+                            # fmt: on
 
                         if tr_hybrid:
                             # TR_HYBRID: no manual whole-forward graph. The model's
@@ -5502,6 +5744,17 @@ class ModelRunner:
                             self.req_graph.record(
                                 full_forward, key=request_bucket(bs, max_q_len)
                             )
+                        if (
+                            not tr_hybrid
+                            and self.verify_head is not None
+                            and lm_head_graphs is not None
+                        ):
+                            self._record_lm_head_graph(
+                                running_tokens,
+                                outputs,
+                                head_warmed,
+                                graphs=lm_head_graphs,
+                            )
                         torch.cuda.synchronize()
                         # After the sync: the warmup forward's kernels must have
                         # completed before the window closes, or they spill into the
@@ -5514,6 +5767,11 @@ class ModelRunner:
                             f"capture_bs{bs}_q{max_q_len}",
                             write=False,
                         )
+                self._lm_head_graphs = (
+                    lm_head_graphs
+                    if lm_head_graphs is not None and lm_head_graphs.keys()
+                    else None
+                )
                 # Inside the `with`: graph_capture() arms the custom all-reduce for
                 # capture and pause_gc() keeps the collector from aborting one. The
                 # drafter gets the capture builder already bound to this backend's
@@ -5527,14 +5785,23 @@ class ModelRunner:
                         prof.step()
                         self._capture_trace_tag = None
 
+                    capture_context = (
+                        partial(build_capture, max_q_len=full_q_len)
+                        if supports_dynamic_q_len
+                        else build_capture
+                    )
                     self.drafter.warmup_draft_graphs(
-                        (
-                            partial(build_capture, max_q_len=full_q_len)
-                            if supports_dynamic_q_len
-                            else build_capture
-                        ),
+                        capture_context,
                         end_draft_trace if prof is not None else None,
                     )
+                    warmup_context_kv = getattr(
+                        self.drafter, "warmup_context_kv_graphs", None
+                    )
+                    if warmup_context_kv is not None:
+                        warmup_context_kv(
+                            capture_context,
+                            end_draft_trace if prof is not None else None,
+                        )
                     self._diag_point("capture_draft", write=False)
                 self._record_prefill_graphs()
                 self._diag_point("capture_prefill", write=False)
@@ -5588,6 +5855,13 @@ class ModelRunner:
                 _pool_bytes / (1 << 30),
                 _alloc_bytes / (1 << 30),
             )
+
+        # A model that serves whole decode steps through a step override (e.g. the gfx1250
+        # single-launch step) prepares its launches here, once, outside any graph capture
+        # and after the graphs' memory is counted: what it allocates is not theirs.
+        if self._step_override is not None and startup_batch is not None:
+            startup_md, startup_tokens = startup_batch
+            self.model.startup(input_ids[:startup_tokens], startup_md)
 
         sp_mega_moe = getattr(self, "sp_mega_moe", None)
         if sp_mega_moe is not None:
@@ -5955,12 +6229,12 @@ class RapidServeModelRunner(ModelRunner):
             }
         return super().get_num_blocks()
 
-    def allocate_kv_cache(self, num_kvcache_blocks):
+    def allocate_kv_cache(self, num_kvcache_blocks, barrier: bool = True):
         # Decode in disagg mode: kvcache is imported from prefill, not allocated.
         if self.config.disagg_is_decode:
             logger.info("decode skipping kv cache allocation")
             return True
-        return super().allocate_kv_cache(num_kvcache_blocks)
+        return super().allocate_kv_cache(num_kvcache_blocks, barrier=barrier)
 
     @_profile_runner_stage
     @torch.inference_mode()
@@ -5989,21 +6263,15 @@ class RapidServeModelRunner(ModelRunner):
             if self.spec_status_deferred:
                 self.tokenID_processor.take_deferred_spec_status()
             self._settle_target_pcp_split()
-            lm_head_output = self.run_lm_head(batch, hidden_states, all_greedy)
+            sampling = _step_sampling(
+                batch, temperatures, top_ks, top_ps, all_greedy, needs_independent_noise
+            )
+            lm_head_output = self.run_lm_head(batch, hidden_states, sampling)
         self._model_fwd_event.record(stream)
         torch.cuda.current_stream().wait_event(self._model_fwd_event)
 
         # postprocess (sampling + async CPU copy) always runs on default stream.
-        fwd_output = self.postprocess(
-            batch,
-            temperatures,
-            top_ks,
-            top_ps,
-            all_greedy,
-            lm_head_output,
-            hidden_states,
-            needs_independent_noise=needs_independent_noise,
-        )
+        fwd_output = self.postprocess(batch, sampling, lm_head_output, hidden_states)
 
         self._record_forward_vars_event()
         reset_forward_context()

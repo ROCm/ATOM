@@ -1437,6 +1437,7 @@ mod routed {
     use super::*;
     use crate::app_context::AppContext;
     use crate::core::{BasicWorkerBuilder, WorkerType};
+    use crate::policies::SessionAffinityPolicy;
     use crate::protocols::chat::ChatCompletionRequest;
     use crate::routers::grpc::{
         engine::atom::request::value, pd_router::GrpcPDRouter, router::GrpcRouter,
@@ -1782,14 +1783,27 @@ mod routed {
     /// A chat with a response_format for `m` through `router`, under way: both legs
     /// carry a StructuredOutput.
     fn structured_chat_through(router: &Arc<GrpcPDRouter>) -> JoinHandle<HttpResponse> {
+        structured_chat_in(router, None)
+    }
+
+    /// That chat in `session`, when one is given, which a policy reads from its header.
+    fn structured_chat_in(
+        router: &Arc<GrpcPDRouter>,
+        session: Option<&str>,
+    ) -> JoinHandle<HttpResponse> {
         let format = json!({"type": "json_schema", "json_schema": {"name": "a", "schema": {}}});
         let chat = json!({
             "model": "m", "messages": [{"role": "user", "content": "hi"}],
             "max_completion_tokens": 8, "response_format": format,
         });
         let chat: ChatCompletionRequest = serde_json::from_value(chat).unwrap();
+        let headers = session.map(|session| {
+            let mut headers = http::HeaderMap::new();
+            headers.insert("x-session-id", session.parse().unwrap());
+            headers
+        });
         let router = router.clone();
-        tokio::spawn(async move { router.route_chat(None, &chat, Some("m")).await })
+        tokio::spawn(async move { router.route_chat(headers.as_ref(), &chat, Some("m")).await })
     }
 
     /// That chat through a pair of `workers` over the Session. The router, and with it
@@ -2212,5 +2226,111 @@ mod routed {
             (StatusCode::OK, &json!([21, 22]))
         );
         assert_eq!((pw.load(), dw.load()), (0, 0));
+    }
+
+    /// The preparation is D's call: a session leaves the decode whose API process fails
+    /// it, as it leaves one that fails its request, and its prefill, which did not fail,
+    /// stays.
+    #[tokio::test]
+    async fn a_session_leaves_the_decode_whose_preparation_fails() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let _recorder = metrics::set_default_local_recorder(&recorder);
+        let (p_url, _, mut p_calls) = serve(r#"{"tp_size": 2, "kv_role": "kv_producer"}"#).await;
+        let (failing_url, failing_fake, mut failing_calls) = serve("{}").await;
+        let (serving_url, serving_fake, mut serving_calls) = serve("{}").await;
+        // The first decode's API process fails the preparation, once P has the request.
+        let hold = Arc::new(tokio::sync::Notify::new());
+        *failing_fake.hold.lock() = Some(hold.clone());
+        *failing_fake.failure.lock() = Some("the API process is gone".into());
+        let pw = worker(&p_url, PREFILL);
+        let failing = worker(&failing_url, WorkerType::Decode);
+        let serving = worker(&serving_url, WorkerType::Decode);
+        // A new session goes to the decode with the least load: the first.
+        serving.increment_load();
+        let context = test_mocks::app_context_with_hf_tokenizer("m");
+        let context = over_sessions(context, &[&pw, &failing, &serving]);
+        let policies = &context.policy_registry;
+        policies.set_prefill_policy(Arc::new(SessionAffinityPolicy::dp_sticky()));
+        policies.set_decode_policy(Arc::new(SessionAffinityPolicy::dp_sticky()));
+        let router = Arc::new(GrpcPDRouter::new(&context).await.unwrap());
+        let request = structured_chat_in(&router, Some("s"));
+
+        // The first attempt ends with the failed preparation: P's request is aborted.
+        let mut p_call = accept(&mut p_calls, PROTOCOL_VERSION).await;
+        let (first, _, _) = one_request(&mut p_call).await;
+        asked(&failing_fake, 1).await;
+        hold.notify_one();
+        let message = next(&mut p_call).await;
+        assert!(
+            matches!(&message.body, Body::Abort(abort) if abort.seq_ids == [first.seq_id]),
+            "{:?}",
+            message.body
+        );
+        // The retry's decode is the other one; its prefill is the session's still.
+        let (p_spec, _, _) = one_request(&mut p_call).await;
+        asked(&serving_fake, 1).await;
+        let params = json!({"remote_host": "10.0.0.1"});
+        p_call.outbound.send(handed_off(&p_spec, &params)).unwrap();
+        let mut d_call = accept(&mut serving_calls, PROTOCOL_VERSION).await;
+        let (d_spec, _, _) = one_request(&mut d_call).await;
+        let d_done = done(vec![(completion(d_spec.seq_id, "eos"), vec![21])]);
+        d_call.outbound.send(d_done).unwrap();
+        let (status, body) = respond(request).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        // The decode that failed was asked once and sent no request.
+        assert_eq!(failing_fake.asked.lock().len(), 1);
+        assert!(failing_calls.try_recv().is_err());
+        // The decode pool placed the session again after the failure, the prefill pool
+        // did not.
+        let rendered = handle.render();
+        let again = |pool: &str| format!(r#"pool="{pool}",policy="dp_sticky",branch="rebind""#);
+        let placed = format!("mesh_route_branch_total{{{}}} 1", again("decode"));
+        assert!(rendered.contains(&placed), "{rendered}");
+        assert!(!rendered.contains(&again("prefill")), "{rendered}");
+    }
+
+    /// An engine that dies shows over the Session as its Session ending: the session of
+    /// a request that waited on it is placed again, as when a call of its own fails.
+    #[tokio::test]
+    async fn a_session_leaves_the_worker_whose_session_ends_before_it_answers() {
+        let (ended_url, _, mut ended_calls) = serve("{}").await;
+        let (serving_url, _, mut serving_calls) = serve("{}").await;
+        let ended = worker(&ended_url, WorkerType::Regular);
+        let serving = worker(&serving_url, WorkerType::Regular);
+        // A new session goes to the worker with the least load: the first.
+        serving.increment_load();
+        let registry = test_mocks::tokenizer_registry_with("m");
+        let context = test_mocks::app_context_with_tokenizer_registry(registry);
+        let context = over_sessions(context, &[&ended, &serving]);
+        let policy = context
+            .policy_registry
+            .on_worker_added("m", Some("dp_sticky"));
+        assert_eq!(policy.name(), "dp_sticky");
+        let router = GrpcRouter::new(&context).await.unwrap();
+        let request = tokio::spawn(async move {
+            let mut headers = http::HeaderMap::new();
+            headers.insert("x-session-id", "s".parse().unwrap());
+            let body = json!({
+                "rid": "atom-req", "input_ids": [7, 8, 9], "stream": false,
+                "sampling_params": {"max_new_tokens": 8},
+            });
+            let body = serde_json::from_value(body).unwrap();
+            router
+                .route_generate(Some(&headers), &body, Some("m"))
+                .await
+        });
+
+        // The first worker's Session takes the request and ends before answering it.
+        let mut call = accept(&mut ended_calls, PROTOCOL_VERSION).await;
+        one_request(&mut call).await;
+        drop(call);
+        // The retry runs on the other worker.
+        let mut call = accept(&mut serving_calls, PROTOCOL_VERSION).await;
+        let (spec, _, _) = one_request(&mut call).await;
+        let answer = done(vec![(completion(spec.seq_id, "eos"), vec![21])]);
+        call.outbound.send(answer).unwrap();
+        let (status, body) = respond(request).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
     }
 }

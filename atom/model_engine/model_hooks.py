@@ -15,7 +15,14 @@ is the one model with a decode round.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 from atom.utils.forward_context import RoundService
+
+
+class CaptureBatch(SimpleNamespace):
+    """The synthetic batch a graph capture builds a step from: only the fields
+    the metadata builder reads, not a scheduler's batch."""
 
 
 class DecodeRound:

@@ -64,9 +64,9 @@ class RowSplit(NamedTuple):
     this rank scores `[first, end)` into its slot of `stride` rows at `slot`,
     and the `world` slots are all-gathered back in place, row i landing at
     row i (`qsplit_rows`). `group` names the ranks: "dcp" (GLM under DCP,
-    which all-gathers the keys) or "tp" (a TP-replicated indexer, V4 under
-    plain TP). Without a split, a world of one: every row, nothing to
-    gather.
+    which all-gathers the keys) or "tp" (a TP-replicated indexer: V4, and
+    the MLA builder's FP4 prefill, under plain TP). Without a split, a world
+    of one: every row, nothing to gather.
 
     `stripe`: the rows are dealt round-robin instead (`striped`), and the
     rows' metadata holds this rank's alone, `[first, end)` all of them."""

@@ -483,6 +483,268 @@ def test_config_defaults_and_shared_master():
     assert cfg.pool_of("rdma3") == StorePool(MASTER, METADATA)
 
 
+def test_a_session_migrate_margin_is_what_routing_may_move_sessions_on():
+    """Without one, the Store offers routing nothing, as before."""
+    from atom.kv_transfer.offload.mooncake_store.config import pool_sharing
+
+    assert parse_mooncake_store_config(_extra()).session_migrate_margin is None
+    assert pool_sharing(_extra()) is None
+    # Zero is a margin: a session moves once its rank is one request over.
+    assert pool_sharing(_extra(session_migrate_margin=0))["session_migrate_margin"] == 0
+    assert pool_sharing(_extra(session_migrate_margin=0.2)) == {
+        "session_migrate_margin": 0.2,
+        "margin_key": "mooncake_store.session_migrate_margin",
+    }
+    # Reached through the registry, as the CoreManager reads it: no copy
+    # between ranks, the history loads from the Store's offload tier.
+    from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+
+    store = {"kv_connector": "mooncake_store", "kv_role": "offload"}
+    config = with_min_load(
+        SimpleNamespace(
+            kv_transfer_config={**store, **_extra(session_migrate_margin=0.2)}
+        )
+    )
+    sharing = KVConnectorFactory.pool_sharing(config)
+    assert sharing.session_migrate_margin == 0.2
+    assert sharing.margin_key == "mooncake_store.session_migrate_margin"
+    assert not sharing.copies
+    assert sharing.tier == KVConnectorFactory.offload_tier(config)
+    assert sharing.tier.loads
+
+
+@pytest.mark.parametrize("margin", [None, 0.2])
+@pytest.mark.parametrize("affinity", [True, False])
+def test_a_moved_session_is_credited_through_the_store_tier(
+    monkeypatch, affinity, margin
+):
+    """The manager credits a moved session what the Store would load: its
+    load floor and chunk, from the same profile shared-prefix routing reads.
+    Without session affinity no session moves, so there is no move tier."""
+    from atom.config import KVEventsConfig
+
+    monkeypatch.setenv("ATOM_DP_SESSION_AFFINITY", "1" if affinity else "0")
+    from atom.model_engine.engine_core_mgr import CoreManager
+
+    kvc = {"kv_connector": "mooncake_store", "kv_role": "kv_both", **_extra()}
+    if margin is not None:
+        kvc["mooncake_store.session_migrate_margin"] = margin
+    mgr = CoreManager.__new__(CoreManager)
+    mgr._init_shared_state(
+        SimpleNamespace(
+            dp_load_balance="round_robin",
+            keep_finished_outputs=False,
+            asyncio_mode=False,
+            kv_events_config=KVEventsConfig(),
+            kv_transfer_config=kvc,
+            offload_min_load_tokens=512,
+            parallel_config=SimpleNamespace(is_multinode_dp=False),
+            enable_dwdp=False,
+        ),
+        label="test",
+        local_engine_count=0,
+    )
+    try:
+        # The class itself, so READY's prefix-owner warning reads it as such.
+        from atom.model_engine.dp_routing.policies import SessionPolicy
+
+        assert mgr._session_policy is SessionPolicy
+        if margin is None or not affinity:
+            # Sessions stay: no answer to move them by.
+            assert mgr._prefix_credit.move is None
+        else:
+            assert mgr._prefix_credit.move.margin_key == (
+                "mooncake_store.session_migrate_margin"
+            )
+            credit = mgr._move_credit
+            from atom.kv_transfer.offload.mooncake_store.config import (
+                store_chunk_tokens,
+            )
+
+            chunk = store_chunk_tokens(kvc)
+            # Under the floor (512): nothing loads, the new rank prefills it all.
+            assert credit(0, 256, 300) == 0
+            assert credit(0, 1000, 1100) == 1000 // chunk * chunk
+            # A history longer than the new prompt loads no more than the prompt.
+            assert credit(0, 5000, 1100) == credit(0, 1100, 1100)
+            # A warm new rank keeps its own prefix; the floor applies past it.
+            assert credit(256, 256, 300) == 256
+            assert credit(512, 1000, 1100) == 512
+    finally:
+        mgr.close()
+        mgr.ctx.term()
+
+
+@pytest.mark.parametrize("margin, moves", [(None, False), (0, True), (0.2, True)])
+def test_a_store_margin_of_zero_moves_sessions_too(monkeypatch, margin, moves):
+    """Through the manager's startup, 0 is a margin and not "unset": with loads
+    [2, 0] a session leaves rank 0."""
+    from atom.config import KVEventsConfig
+    from atom.model_engine.engine_core_mgr import CoreManager
+
+    monkeypatch.setenv("ATOM_DP_SESSION_AFFINITY", "1")
+    kvc = {"kv_connector": "mooncake_store", "kv_role": "kv_both", **_extra()}
+    if margin is not None:
+        kvc["mooncake_store.session_migrate_margin"] = margin
+    mgr = CoreManager.__new__(CoreManager)
+    mgr._init_shared_state(
+        SimpleNamespace(
+            dp_load_balance="least_tokens",
+            keep_finished_outputs=False,
+            asyncio_mode=False,
+            kv_events_config=KVEventsConfig(),
+            kv_transfer_config=kvc,
+            offload_min_load_tokens=512,
+            enable_dwdp=False,
+        ),
+        label="test",
+        local_engine_count=2,
+    )
+
+    def turn(seq_id, rank=None):
+        seq = SimpleNamespace(
+            id=seq_id,
+            num_prompt_tokens=1024,
+            dp_session_id="s",
+            dp_parent_session_id=None,
+            prompt_hash_chain=None,
+            cache_seed=-1,
+        )
+        with mgr._lb_lock:
+            route = mgr._select_dp_rank_for_seq_locked(seq, rank)
+            mgr._charge_seq_load_locked(seq, route.rank, credit=route.credit)
+        return route.rank
+
+    assert turn("s-0", rank=0) == 0
+    mgr._rank_reqs[:] = [2, 0]
+    assert turn("s-1") == (1 if moves else 0)
+
+
+@pytest.mark.parametrize("margin", [0.2, None])
+@pytest.mark.parametrize("beside_a_store", [False, True])
+def test_a_pool_copied_between_ranks_keeps_the_whole_history_credit(
+    monkeypatch, beside_a_store, margin
+):
+    """umbp_pool sets a margin but is no offload tier: routing credits a moved
+    session's whole history (an estimate: only blocks in the pool's shared
+    part copy), so no load floor or chunk bounds its credit, even
+    beside a Store (no margin of its own) whose tier routing could find.
+    Without a margin its answer still stands, but no session moves by it."""
+    from atom.config import KVEventsConfig
+    from atom.model_engine.engine_core_mgr import CoreManager
+
+    monkeypatch.setenv("ATOM_DP_SESSION_AFFINITY", "1")
+
+    kvc = {
+        "kv_connector": "umbp_pool",
+        "address": "unix:///tmp/umbp-test.sock",
+        "share_ratio": 0.5,
+    }
+    if margin is not None:
+        kvc["session_migrate_margin"] = margin
+    if beside_a_store:
+        store = {"kv_connector": "mooncake_store", "kv_role": "offload", **_extra()}
+        kvc = {"kv_connector": "multi", "connectors": [store, kvc]}
+    mgr = CoreManager.__new__(CoreManager)
+    mgr._init_shared_state(
+        SimpleNamespace(
+            dp_load_balance="round_robin",
+            keep_finished_outputs=False,
+            asyncio_mode=False,
+            kv_events_config=KVEventsConfig(),
+            kv_transfer_config=kvc,
+            offload_min_load_tokens=512,
+            parallel_config=SimpleNamespace(is_multinode_dp=False),
+            enable_dwdp=False,
+        ),
+        label="test",
+        local_engine_count=0,
+    )
+    try:
+        move = mgr._prefix_credit.move
+        assert (move is None) is (margin is None)
+        assert move is None or move.session_migrate_margin == margin
+        assert mgr._prefix_credit.move_tier is None
+    finally:
+        mgr.close()
+        mgr.ctx.term()
+
+
+@pytest.mark.parametrize("role", ["offload", "kv_both", "kv_producer"])
+def test_a_session_migrate_margin_needs_one_shared_pool(role):
+    """A session moved to a rank on another NIC's pool would find no history:
+    refused by `offload_tier`'s check, for a role that loads. A role that
+    does not ignores the margin, so its pools are not checked."""
+    from atom.kv_transfer.disaggregation.factory import KVConnectorFactory
+
+    def pool_sharing(extra):
+        kvc = {"kv_connector": "mooncake_store", "kv_role": role, **extra}
+        return KVConnectorFactory.pool_sharing(
+            with_min_load(SimpleNamespace(kv_transfer_config=kvc))
+        )
+
+    def pools(second_master):
+        return {
+            "rdma0": {"master": "10.0.0.1:26051", "metadata": METADATA},
+            "rdma1": {"master": second_master, "metadata": METADATA},
+        }
+
+    def extra(second_master):
+        return _extra(
+            master=None, metadata=None, protocol="rdma", pools=pools(second_master)
+        )
+
+    one, two = extra("10.0.0.1:26051"), extra("10.0.0.1:26151")
+    loads = role != "kv_producer"
+    # Per-NIC pools on one master still share it; without a margin nothing is asked.
+    moving_one = pool_sharing({**one, "mooncake_store.session_migrate_margin": 0.2})
+    assert (moving_one is not None) is loads
+    assert pool_sharing(two) is None
+    moving_two = {**two, "mooncake_store.session_migrate_margin": 0.2}
+    if loads:
+        with pytest.raises(ValueError, match="requires one shared Mooncake Store pool"):
+            pool_sharing(moving_two)
+    else:
+        assert pool_sharing(moving_two) is None
+
+
+@pytest.mark.parametrize(
+    "role, moves",
+    [
+        (None, True),  # kv_role defaults to offload
+        ("offload", True),
+        ("kv_both", True),
+        ("kv_producer", False),  # saves only: the new rank would not load
+        ("kv_consumer", False),  # loads only: the owner never saved the history
+    ],
+)
+def test_a_session_migrate_margin_needs_a_role_that_saves_and_loads(
+    role, moves, caplog
+):
+    """As `offload_tier`: only a role that both saves and loads offers routing
+    a pool to move sessions over. Another role's margin is ignored, with a
+    warning once that names the Store's key."""
+    from atom.kv_transfer.disaggregation import factory
+
+    factory._warn_unused_margin.cache_clear()
+    kvc = {"kv_connector": "mooncake_store", **_extra(session_migrate_margin=0.2)}
+    if role is not None:
+        kvc["kv_role"] = role
+    config = with_min_load(SimpleNamespace(kv_transfer_config=kvc))
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        sharing = factory.KVConnectorFactory.pool_sharing(config)
+        factory.KVConnectorFactory.pool_sharing(config)
+    assert (sharing is not None) is moves
+    warned = [
+        r
+        for r in caplog.records
+        if "mooncake_store.session_migrate_margin is ignored" in r.getMessage()
+    ]
+    assert len(warned) == int(not moves)
+    if moves:
+        assert sharing.session_migrate_margin == 0.2 and sharing.tier.loads
+
+
 def test_config_falls_back_to_the_top_level_dict_and_resolves_the_host(monkeypatch):
     monkeypatch.setenv("ATOM_HOST_IP", "10.9.9.9")
     cfg = parse_mooncake_store_config(
@@ -564,6 +826,11 @@ def test_config_takes_the_launcher_worker_config(launcher_json):
         ({"save_abandon_timeout_s": float("inf")}, "finite and > 0"),
         ({"save_abandon_timeout_s": "300"}, "number of seconds"),
         ({"rdma_devices": ["rdma0"]}, "comma-separated string"),
+        ({"session_migrate_margin": -0.1}, "finite and >= 0"),
+        ({"session_migrate_margin": float("inf")}, "finite and >= 0"),
+        ({"session_migrate_margin": float("nan")}, "finite and >= 0"),
+        ({"session_migrate_margin": "0.2"}, "must be a number"),
+        ({"session_migrate_margin": True}, "must be a number"),
     ],
 )
 def test_config_refuses_bad_settings(overrides, match):
@@ -3411,6 +3678,28 @@ def test_load_starts_at_the_hbm_frontier_and_honours_the_transfer_end(
     assert worker.get_finished().finished_loading == {request.load_operation}
 
 
+def test_a_failing_load_timing_stat_does_not_lose_the_terminal(
+    cluster, make_worker, monkeypatch, caplog
+):
+    worker, _ = make_worker()
+    request = _load_req(33, hbm=0, lmc=16, block_ids=[0, 1, 2, 3])
+    request._l1_submit_t, request._l1_start_t = 1.0, 2.0
+
+    def refuse(_seconds):
+        raise RuntimeError("stat sink failed")
+
+    monkeypatch.setattr(store_worker_mod._l1_stats.LOAD_QUEUE, "add", refuse)
+    with caplog.at_level(logging.DEBUG, logger="atom"):
+        worker._report_load_terminal(request, True)
+
+    assert worker.get_finished().finished_loading == {request.load_operation}
+    [record] = [
+        r for r in caplog.records if "load timing stats dropped" in r.getMessage()
+    ]
+    assert record.getMessage().startswith(worker.LABEL)
+    assert record.exc_info is not None and record.exc_info[0] is RuntimeError
+
+
 def test_load_with_nothing_to_load_is_done(cluster, make_worker):
     worker, gpu = make_worker()
     request = _load_req(32, hbm=16, lmc=16, block_ids=[0, 1, 2, 3])
@@ -4345,11 +4634,13 @@ def test_the_kv_budget_holds_back_the_transfer_pool_it_allocates(
     monkeypatch.delenv("OFFLOAD_GPU_STAGING_MAX_BYTES", raising=False)
     config = _config(extra=_extra(save_pool_mib=3, load_pool_mib=5))
     # Asked through the factory, before any connector exists, as the model
-    # runner sizes the KV cache: both regions and the base's alignment, and a
-    # staging buffer for each of the one save and one load thread.
+    # runner sizes the KV cache: a staging buffer for each of the one save and
+    # one load thread. The default TCP pool lives in host-pinned memory, so
+    # only the staging buffers come out of the HBM budget; its backing
+    # allocation is still pool_bytes (checked on registration below).
     reserve = KVConnectorFactory.kv_budget_reserve_bytes(config)
     pool_bytes = (3 + 5) * (1 << 20) + (2 << 20)
-    assert reserve == pool_bytes + 2 * (48 << 20)
+    assert reserve == 2 * (48 << 20)
     # Beside a P/D connector that reserves nothing, under `multi`, as
     # ATOM_KV_OFFLOAD composes it.
     multi = copy.copy(config)
@@ -4391,7 +4682,6 @@ def test_the_kv_budget_holds_back_a_staging_buffer_per_copy_thread(
     monkeypatch.setenv("OFFLOAD_GPU_STAGING_CHUNKS", "1000000")
     monkeypatch.delenv("OFFLOAD_GPU_STAGING_MAX_BYTES", raising=False)
     config = _registering_config()
-    pool_bytes = 2 * (1 << 20) + (2 << 20)
 
     def registered_buffer_bytes() -> int:
         worker = MooncakeStoreOffloadConnector(config)
@@ -4403,12 +4693,14 @@ def test_the_kv_budget_holds_back_a_staging_buffer_per_copy_thread(
             worker.close()
 
     reserve = KVConnectorFactory.kv_budget_reserve_bytes(config)
-    assert reserve == pool_bytes + 5 * (48 << 20)
+    # The default TCP pool is host-pinned, so the HBM budget holds back the
+    # staging buffers only; the pool's own backing lives in host RAM.
+    assert reserve == 5 * (48 << 20)
     assert registered_buffer_bytes() == 48 << 20
     # A bound set in the environment is the one held back. 128-byte chunks.
     monkeypatch.setenv("OFFLOAD_GPU_STAGING_MAX_BYTES", "1000")
     reserve = KVConnectorFactory.kv_budget_reserve_bytes(config)
-    assert reserve == pool_bytes + 5 * 1000
+    assert reserve == 5 * 1000
     assert registered_buffer_bytes() == 7 * 128
     # One that cannot hold a chunk refuses to start.
     monkeypatch.setenv("OFFLOAD_GPU_STAGING_MAX_BYTES", "100")
@@ -5308,8 +5600,10 @@ def test_scheduler_binds_the_cancelling_abort_only_for_such_a_connector(
         if flag is None
         else SimpleNamespace(
             cancels_undispatched_loads=flag,
-            # Keeps ATOM's own pool, as `KVConnectorSchedulerBase` does.
+            # Keeps ATOM's own pool and FIFO admission, as
+            # `KVConnectorSchedulerBase` does.
             make_block_pool=lambda *args, **kwargs: None,
+            blocked_head_walk=None,
         )
     )
     monkeypatch.setattr(fc, "get_kvconnector", lambda role, config: connector)

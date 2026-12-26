@@ -804,15 +804,18 @@ def test_m3_sleep_frees_the_pool_the_ctx_rope_plan_holds(monkeypatch):
     gc.collect()
     assert alive() is not None  # the plan holds the pool while awake
 
-    runner = types.SimpleNamespace(
+    class Runner(memory_manager.MemoryManagerMixin, types.SimpleNamespace):
+        pass
+
+    runner = Runner(
         kv_cache=torch.empty(1),
+        attn_metadata_builder=types.SimpleNamespace(release_kv_pools=lambda: None),
         config=types.SimpleNamespace(num_kvcache_blocks=7),
         model=torch.nn.Sequential(),
         drafter=types.SimpleNamespace(model=draft),
         label="test",
     )
-    runner._get_models_with_kv = lambda: [runner.model, runner.drafter.model]
-    memory_manager.MemoryManagerMixin._release_kv_cache(runner)
+    runner._release_kv_cache()
     gc.collect()
     assert alive() is None  # sleep freed it
     assert draft._ctx_rope is None

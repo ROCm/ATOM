@@ -3,21 +3,30 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """The one Qwen3.8-Flash-Next deployment Mono serves, and why any other is refused.
 
-Mono serves the full 48-layer Quark MXFP4 checkpoint at TP1 with MTP3 verify on MI355X: the target's 36 GDN and 12
-QSA decoder layers as one program a layer for verify steps of 1-4 requests x ``SPEC`` rows, and the BF16 MTP
-drafter's layer. ``config_refusal`` names the first condition a deployment misses. It is asked at the PLE table's
+Mono serves the full 48-layer Quark MXFP4 checkpoint, or the block-FP8 checkpoint (128x128 E4M3 routed experts) run
+with ATOM's online PTPC FP8 projections, at TP1 with MTP3 verify on MI355X: the target's 36 GDN and 12 QSA decoder
+layers as one program a layer for verify steps of 1-4 requests x ``SPEC`` rows, and the BF16 MTP drafter's layer.
+``checkpoint_family`` tells the two apart; the block-FP8 programs read ATOM's own shuffled expert tensors in place.
+``config_refusal`` names the first condition a deployment misses. It is asked at the PLE table's
 construction (``ple.make_host_embedding``) and at install (``dispatch.install_mono_decode``), both before any state
 is written; a refused deployment runs Native for the whole model.
 
 The GDN programs run the MTP verify ATOM picks: ReplaySSM (its default under MTP: one checkpoint a request plus
 ``(k, u, g)`` records) or the classic verify (``ATOM_ENABLE_REPLAYSSM=0``: the state snapshotted per verify row). The
-kernels assume an fp32 GDN state, FP8 K / V rows with fp32 scales on 64-token pages, BF16 index caches and BF16 draft
-caches.
+kernels assume an fp32 or BF16 GDN state (fp32 math), FP8 K / V rows with fp32 scales on 64-token pages, BF16 index
+caches and BF16 draft caches.
 """
+
+import fnmatch
 
 import torch
 
-from atom.model_ops.qwen4_exp.qsa_cache_rules import normalize_qsa_cache_formats
+from atom.model_ops.qwen4_exp.qsa_cache_rules import (
+    GDN_STATE_DTYPES,
+    normalize_qsa_cache_formats,
+)
+from atom.models.qwen4_exp_quant import Qwen4ExpQuantizationConfig
+from atom.models.qwen38.mono.families import FP8BLOCK, QUARK
 from atom.models.qwen38.mono.kernels.geometry import REPLAY_MAX
 from atom.mono.plan.shard import Shard
 from atom.mono.runtime.deployment import (
@@ -113,7 +122,10 @@ def _shape_checks(hf) -> list[tuple[bool, str]]:
         (getattr(hf, "ngram_size", None) == 3, "PLE ngram size"),
         (getattr(hf, "rms_norm_eps", None) == 1e-6, "RMS epsilon"),
         (getattr(hf, "hidden_act", None) == "silu", "hidden activation"),
-        (getattr(hf, "mamba_ssm_dtype", None) == "float32", "GDN state dtype"),
+        (
+            getattr(hf, "mamba_ssm_dtype", None) in GDN_STATE_DTYPES,
+            "GDN state dtype",
+        ),
         (getattr(hf, "norm_topk_prob", True) is True, "router renormalization"),
         (getattr(hf, "output_gate_type", None) == "sigmoid", "QSA output gate"),
     ]
@@ -139,6 +151,151 @@ def _quark_mxfp4(atom_config) -> bool:
     return {"*linear_attn.*", "*self_attn.*"} <= fp8 or (not fp8 and acts == "fp4")
 
 
+# the block-FP8 family's online PTPC targets and what must stay at the checkpoint's precision (``_fp8_block``):
+# the projections ``weights.load_layer`` quantizes (``weights.ONLINE_PTPC``) and the ones it reads as stored
+_GDN_PTPC = (
+    "linear_attn.in_proj_qkv",
+    "linear_attn.in_proj_z",
+    "linear_attn.out_proj",
+)
+_QSA_PTPC = (
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.o_proj",
+)
+_QSA_KEPT = ("self_attn.indexer.index_qk_proj",)
+_MOE_KEPT = (
+    "mlp.experts",
+    "mlp.shared_expert.gate_proj",
+    "mlp.shared_expert.up_proj",
+    "mlp.shared_expert.down_proj",
+)
+
+
+def _fp8_online_policy() -> list[tuple[str, str]]:
+    """(module, the online quant type ATOM must give it) for every projection Mono serves: each of the 48 target
+    layers (its GDN or QSA projections PTPC, its indexer and experts as stored) and the drafter (all as stored). Every
+    layer is listed: an exclusion naming one layer changes that layer's Native weights, and prefill (Native) and
+    verify (Mono) would then multiply by different ones."""
+    policy = []
+    for layer, kind in enumerate(LAYER_TYPES):
+        prefix = f"model.language_model.layers.{layer}."
+        if kind == "linear_attention":
+            ptpc, kept = _GDN_PTPC, _MOE_KEPT
+        else:
+            ptpc, kept = _QSA_PTPC, _QSA_KEPT + _MOE_KEPT
+        policy += [(prefix + n, "per_Token") for n in ptpc]
+        policy += [(prefix + n, "No") for n in kept]
+    policy += [(f"mtp.layers.0.{n}", "No") for n in _QSA_PTPC + _QSA_KEPT + _MOE_KEPT]
+    return policy
+
+
+# the fused modules Native builds from a checkpoint projection (``remap_layer_name`` rewrites the exclusions to them)
+_FUSED = {
+    "self_attn.q_proj": ("self_attn.qkv_proj",),
+    "self_attn.k_proj": ("self_attn.qkv_proj",),
+    "self_attn.v_proj": ("self_attn.qkv_proj",),
+    "linear_attn.in_proj_qkv": (
+        "linear_attn.in_proj_qkvz",
+        "linear_attn.in_proj_qkvzba",
+    ),
+    "linear_attn.in_proj_z": (
+        "linear_attn.in_proj_qkvz",
+        "linear_attn.in_proj_qkvzba",
+    ),
+    "mlp.shared_expert.gate_proj": ("mlp.shared_expert.gate_up_proj",),
+    "mlp.shared_expert.up_proj": ("mlp.shared_expert.gate_up_proj",),
+}
+_TARGET = "model.language_model."
+
+
+def _native_names(name: str, built: bool = False) -> list[str]:
+    """The modules Native may resolve ``name``'s policy under, spelled as Native's modules are (``model.layers.N``;
+    ``Qwen4ExpQuantizationConfig`` adds the checkpoint spelling to each query): the projection and its fused module.
+    ``built``: only the module Native builds (the fused one where there is one)."""
+    if name.startswith(_TARGET):
+        name = "model." + name[len(_TARGET) :]
+    head, _, module = name.partition(".layers.")
+    layer, _, proj = module.partition(".")
+    fused = [f"{head}.layers.{layer}.{f}" for f in _FUSED.get(proj, ())]
+    return (fused or [name]) if built else [name] + fused
+
+
+def _stored_unquantized(name: str, not_converted) -> bool:
+    """The checkpoint stores ``name`` (its own tensor, not a fused module's) unquantized: its
+    ``modules_to_not_convert`` names it or a module holding it."""
+    return any(
+        name == m or name.startswith(m + ".") or ("*" in m and fnmatch.fnmatch(name, m))
+        for m in not_converted
+    )
+
+
+def _fp8_block(atom_config) -> bool:
+    """The block-FP8 checkpoint (``Qwen/Qwen3.8-Flash-Next-FP8``: routed experts E4M3 with 128 x 128 fp32 block
+    scales, everything else BF16) served as ATOM's Native FP8 deployment runs it: ``--online_quant_config`` PTPC FP8
+    on the attention and GDN projections, and the experts, shared expert, indexer and drafter left as stored. The
+    quant types are compared by their aiter ``QuantType`` names: the check runs where aiter does not import (the
+    CPU test lane), and an unserved deployment never needs it."""
+
+    def kind(spec) -> str:
+        return spec.quant_type.name
+
+    base = atom_config.quant_config
+    if base.quant_method != "fp8":
+        return False
+    hf_quant = base.hf_quant_config or {}
+    if list(hf_quant.get("weight_block_size") or ()) != [128, 128]:
+        return False
+    if hf_quant.get("activation_scheme") != "dynamic" or hf_quant.get(
+        "weight_per_tensor"
+    ):
+        return False
+    if not base.online_quant:
+        return False
+    # Native's own resolution (exclusions under either spelling first, then the first ordered rule, then the global
+    # target), as its modules are built
+    quant = Qwen4ExpQuantizationConfig(base)
+    for layer in range(LAYERS):
+        experts = quant.get_layer_quant_config(
+            f"model.layers.{layer}.mlp.experts", check_children=True
+        )
+        if kind(experts) != "per_1x128":
+            return False
+    not_converted = list(
+        hf_quant.get("modules_to_not_convert") or hf_quant.get("ignored_layers") or ()
+    )
+    for name, want in _fp8_online_policy():
+        # Mono reads every projection but the routed experts from the checkpoint as BF16 (``weights.load_layer``):
+        # the checkpoint's own tensor stored unquantized, not a fused module Native finds excluded
+        if not name.endswith(".mlp.experts") and not _stored_unquantized(
+            name, not_converted
+        ):
+            return False
+        kept = want == "No"
+        # the online policy asked as Native's modules ask it, without ``check_children``: a linear
+        # (``online_quantize_weight``) and the routed experts' FusedMoE (``_online_quant``) alike count only an exclusion
+        # naming the module itself or a parent (the experts' source lookup above counts children; this one does not)
+        kinds = {
+            kind(quant.get_layer_quant_config(a, use_online_quant=True))
+            for a in _native_names(name, built=kept)
+        }
+        # Native keeps the module it builds (a fused one asks under its own name only) at source precision; a
+        # quantized projection must be quantized under every name it may be resolved by
+        if kinds != {want}:
+            return False
+    return True
+
+
+def checkpoint_family(atom_config) -> str | None:
+    """The served checkpoint family (``families.FAMILIES``), or None."""
+    if _quark_mxfp4(atom_config):
+        return QUARK
+    if _fp8_block(atom_config):
+        return FP8BLOCK
+    return None
+
+
 def _deployment_checks(atom_config) -> list[tuple[bool, str]]:
     """The checkpoint, parallelism, speculative decode and cache format Mono serves."""
     spec = getattr(atom_config, "speculative_config", None)
@@ -160,7 +317,16 @@ def _deployment_checks(atom_config) -> list[tuple[bool, str]]:
             atom_config.kv_cache_block_size == KV_BLOCK,
             f"KV block {atom_config.kv_cache_block_size}, not {KV_BLOCK}",
         ),
-        (_quark_mxfp4(atom_config), "not the Quark MXFP4 checkpoint"),
+        (
+            checkpoint_family(atom_config) is not None,
+            "neither the Quark MXFP4 checkpoint nor the block-FP8 one with online PTPC attention",
+        ),
+        (
+            envs.ATOM_PRELOAD == "off" or checkpoint_family(atom_config) != FP8BLOCK,
+            # the block-FP8 experts are extended in place (the shared expert's slot): the daemon would keep every
+            # mapped original as well
+            f"ATOM_PRELOAD={envs.ATOM_PRELOAD} with the block-FP8 checkpoint",
+        ),
         (atom_config.torch_dtype == torch.bfloat16, "activation dtype is not BF16"),
         *_shape_checks(atom_config.hf_config),
     ]
@@ -174,10 +340,6 @@ def _switch_checks() -> list[tuple[bool, str]]:
             envs.ATOM_ENABLE_REPLAYSSM is False
             or envs.ATOM_REPLAYSSM_CACHE_LEN <= REPLAY_MAX,
             f"ATOM_REPLAYSSM_CACHE_LEN={envs.ATOM_REPLAYSSM_CACHE_LEN} (Mono replays up to {REPLAY_MAX} records)",
-        ),
-        (
-            envs.ATOM_GDN_SSM_DTYPE == "fp32",
-            f"ATOM_GDN_SSM_DTYPE={envs.ATOM_GDN_SSM_DTYPE} (Mono keeps an fp32 GDN state)",
         ),
         (
             envs.ATOM_QSA_DRAFT_KV_BF16,

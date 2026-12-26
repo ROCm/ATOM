@@ -59,7 +59,7 @@ jobs:
     # credential checkout persists, and those pushes ride GITHUB_TOKEN on
     # purpose: a push made with GITHUB_TOKEN triggers no workflow events, so
     # creating the tag cannot fire this workflow's own `on: push: tags` and
-    # start a second two-flavor build of the same release. The 2026-09-22
+    # start a second build of the same release. The 2026-09-22
     # dispatch proved the hazard live: its tag push started run 35682961559.
     # An app token handed to checkout would both trigger events and carry the
     # app's name. The write permission the pushes need is granted here
@@ -228,9 +228,6 @@ jobs:
           } >> "${GITHUB_STEP_SUMMARY}"
 
   build:
-    # The called workflow checks the wheel set is complete before it creates
-    # the release, so there is nothing to verify afterwards here: a release
-    # carrying only some of its flavors can no longer come into being.
     name: Build and publish the wheels
     needs: prepare
     if: ${{ needs.prepare.outputs.should_run == 'true' }}
@@ -246,4 +243,3 @@ jobs:
       # The scheduled release is the one caller that does want to publish.
       release_type: release
       commit: ${{ needs.prepare.outputs.release_tag }}
-      flavors: both

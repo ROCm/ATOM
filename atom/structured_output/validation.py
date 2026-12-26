@@ -46,16 +46,17 @@ def schema_from_format(fmt, *, responses=False):
     schema = spec["schema"]
     from jsonschema import Draft202012Validator, SchemaError
 
+    from .schema import UnsupportedSchema, check_schema_safety
+
     try:
         # Regex syntax is checked by the bounded RE2 compiler below, not re.compile.
         Draft202012Validator.check_schema(schema, format_checker=None)
+        check_schema_safety(schema)
+        return json.dumps(schema, ensure_ascii=False)
     except SchemaError as exc:
         raise ValueError(f"Invalid JSON Schema: {exc.message}") from exc
-
-    from .schema import check_schema_safety
-
-    check_schema_safety(schema)
-    return json.dumps(schema, ensure_ascii=False)
+    except RecursionError as exc:  # the checks recurse per level of the schema
+        raise UnsupportedSchema("Unsupported JSON Schema: nested too deep") from exc
 
 
 def selected_tools(tools, tool_choice):
@@ -83,6 +84,8 @@ def structured_tool_format(parser_cls, tools, tool_choice, strict_schemas=None):
     from atom.entrypoints.openai.tool_parser.tool_parser import qualified_tool_name
 
     if parser_cls is None or not issubclass(parser_cls, DsmlParser):
+        if strict_schemas:  # a K3 response format with tools is served
+            raise ValueError("Strict function tools require a DSML tool parser")
         raise ValueError("Structured output with tools requires a DSML tool parser")
     chosen, required = selected_tools(tools, tool_choice)
     names = [qualified_tool_name(tool) for tool in chosen]
@@ -120,7 +123,9 @@ def strict_tool_schemas(tools):
     for tool in tools or ():
         parameters = strict_parameters(tool["function"])
         if parameters is not None:
-            schemas[qualified_tool_name(tool)] = parameters
+            # The first declaration of a name, the top-level one, is the one
+            # every prompt shows.
+            schemas.setdefault(qualified_tool_name(tool), parameters)
     return schemas
 
 
@@ -193,25 +198,41 @@ def strict_parameters(function):
     }
     if not isinstance(parameters, dict) or parameters.get("type") != "object":
         raise ValueError(f"{function['name']}: strict parameters must be an object")
-    text = json.dumps(parameters)
-    check = _checked_strict_parameters
-    if len(text) > _CACHED_SCHEMA_CHARS:
-        check = check.__wrapped__
-    return json.loads(check(function["name"], text))
+    from .schema import UnsupportedSchema
+
+    try:  # every step below walks the parameters a level at a time
+        text = json.dumps(parameters)
+        check = _checked_strict_parameters
+        if len(text) > _CACHED_SCHEMA_CHARS:
+            check = check.__wrapped__
+        return json.loads(check(function["name"], text))
+    except RecursionError as exc:
+        raise UnsupportedSchema(
+            f"{function['name']}: Unsupported JSON Schema: nested too deep"
+        ) from exc
 
 
 # An agent sends the same tools with every request, and the meta-schema check
 # costs milliseconds a tool: each distinct tool is checked once.
 _CACHED_SCHEMA_CHARS = 64 * 1024
-# The dialects a client names that read strict parameters the same way; the
-# check below is 2020-12's. OpenAI's zod helpers write draft-07.
-_STRICT_DIALECTS = frozenset(
+# The dialects a client names that read tool parameters the same way; the
+# checks below are 2020-12's. OpenAI's zod helpers write draft-07.
+_SAME_READING_DIALECTS = frozenset(
     {
         "http://json-schema.org/draft-07/schema",
         "https://json-schema.org/draft-07/schema",
         "https://json-schema.org/draft/2020-12/schema",
     }
 )
+
+
+def _without_dialect_tag(parameters: dict) -> dict:
+    """``parameters`` without a ``$schema`` naming a dialect that reads them
+    as 2020-12 does: nothing the checks or the grammar read differs."""
+    dialect = parameters.get("$schema")
+    if isinstance(dialect, str) and dialect.rstrip("#") in _SAME_READING_DIALECTS:
+        return {k: v for k, v in parameters.items() if k != "$schema"}
+    return parameters
 
 
 @lru_cache(maxsize=256)
@@ -225,9 +246,7 @@ def _checked_strict_parameters(name, text):
         parameters = canonical_defs(parameters)
     except ValueError as exc:
         raise ValueError(f"{name}: {exc}") from None
-    dialect = parameters.get("$schema")
-    if isinstance(dialect, str) and dialect.rstrip("#") in _STRICT_DIALECTS:
-        parameters = {k: v for k, v in parameters.items() if k != "$schema"}
+    parameters = _without_dialect_tag(parameters)
     # The grammar constrains each property; a keyword beside them would be
     # checked only after generation, too late for a 400.
     unconstrained = sorted(set(parameters) - _STRICT_ROOT_KEYS)
@@ -357,18 +376,26 @@ def _check_strict(name, schema, *, top=False):
             _check_strict(name, schema[key])
 
 
+def framed_reasoning(channel):
+    """Whether the answer has a channel of its own after reasoning (Kimi-K3),
+    rather than following one end marker."""
+    from atom.entrypoints.openai.reasoning_dialects import FALLBACK_DIALECT
+
+    dialect = channel.dialect or FALLBACK_DIALECT
+    return bool(dialect.content_framing) or len(dialect.end_markers) != 1
+
+
 def structured_reasoning_marker(channel, tokenizer):
     """Only suspend the JSON grammar when generation starts inside reasoning."""
     from atom.entrypoints.openai.reasoning_dialects import FALLBACK_DIALECT
 
-    dialect = channel.dialect or FALLBACK_DIALECT
-    if dialect.content_framing or len(dialect.end_markers) != 1:
+    if framed_reasoning(channel):
         raise ValueError(
             "Structured output does not yet support framed reasoning channels"
         )
     if not channel.starts_open:
         return ""
-    marker = dialect.think_end_marker
+    marker = (channel.dialect or FALLBACK_DIALECT).think_end_marker
     if not marker:
         raise ValueError(
             "Structured thinking requires an explicit reasoning end marker"
@@ -677,17 +704,23 @@ class WorkerGrammarPreflight:
 TOOL_CALL_GRAMMAR_SCHEMA = '{"x-atom": "tool-call-grammar"}'
 
 
-def tool_call_grammar_format(parser_cls, tools, tool_choice, starts_in_reasoning):
-    """The tool-call grammar the parser declares for this request, or None."""
-    if parser_cls is None or not tools or tool_choice == "none":
+def tool_call_grammar_format(
+    parser_cls, tools, tool_choice, starts_in_reasoning, answer=None
+):
+    """The tool-call grammar the parser declares for this request, or None.
+
+    With ``answer`` (a Lark expression), the grammar of the whole reply with
+    the answer held to it, whether or not the request lets the model call.
+    """
+    tools = tools if tool_choice != "none" else None
+    if parser_cls is None or not (tools or answer):
         return None
+    tools = tools or []
     if any(tool.get("type", "function") != "function" for tool in tools):
         return None  # only function tools have a parameter schema to hold to
     from atom.entrypoints.openai.tool_parser.tool_parser import qualified_tool_name
 
-    from .schema import check_schema_safety
-
-    chosen, required = selected_tools(tools, tool_choice)
+    chosen, required = selected_tools(tools, tool_choice) if tools else ([], False)
     functions = [tool.get("function", tool) for tool in chosen]
     if any(
         qualified_tool_name(tool) != function.get("name")
@@ -696,17 +729,69 @@ def tool_call_grammar_format(parser_cls, tools, tool_choice, starts_in_reasoning
         # The prompt shows a function's own name, not its namespace, so a call
         # cannot carry the qualified identity the request selects tools by.
         return None
-    for function in functions:
-        # The same checks a response schema passes (#2862): a schema llguidance
-        # would accept but cannot match within its budget fails the request at
-        # decode time, after the client has been told it succeeded.
-        check_schema_safety(function.get("parameters") or {})
-    grammar = parser_cls.tool_call_grammar(
-        functions, required=required, starts_in_reasoning=starts_in_reasoning
+    from .schema import (
+        UnsupportedSchema,
+        canonical_tool_parameters,
+        check_schema_safety,
     )
+
+    try:
+        for function in functions:
+            parameters = function.get("parameters") or {}
+            if not isinstance(parameters, dict):  # `true`, say: no object to read
+                raise UnsupportedSchema(
+                    "Unsupported tool parameters schema: not an object"
+                )
+            # The same checks a response schema passes (#2862): a schema
+            # llguidance would accept but cannot match within its budget fails
+            # the request at decode time, after the client was told it
+            # succeeded. They also refuse a keyword in a shape they or the
+            # grammar read it in by name.
+            check_schema_safety(_without_dialect_tag(parameters))
+        # Where the parameters contradict themselves, hold calls to walle's reading.
+        functions = [
+            {**f, "parameters": canonical_tool_parameters(f.get("parameters"))}
+            for f in functions
+        ]
+        grammar = parser_cls.tool_call_grammar(
+            functions,
+            required=required,
+            starts_in_reasoning=starts_in_reasoning,
+            answer=answer,
+        )
+    except RecursionError as exc:  # the walks recurse per level of the schema
+        raise UnsupportedSchema(
+            "Unsupported tool parameters schema: nested too deep"
+        ) from exc
     if grammar is None:
         return None
     return json.dumps({"kind": "lark", "grammar": grammar})
+
+
+def framed_answer_format(parser_cls, schema, tools, tool_choice, channel):
+    """The parser's grammar of a whole framed reply (Kimi-K3): reasoning
+    free, the response channel holding ``schema``'s JSON, calls as
+    :func:`tool_call_grammar_format` holds them."""
+    from .dsml_grammar import json_lexeme
+    from .schema import UnsupportedSchema, normalize_schema
+
+    # Normalized as `compile_json_schema` normalizes an answer of its own.
+    try:
+        answer = json_lexeme(normalize_schema(json.loads(schema)))
+    except RecursionError as exc:  # values checked through a ref to itself, say
+        raise UnsupportedSchema(
+            "Unsupported JSON Schema: it recurses past what can be read"
+        ) from exc
+    fmt = tool_call_grammar_format(
+        parser_cls, tools, tool_choice, channel.starts_open, answer
+    )
+    if fmt is None:
+        raise ValueError(
+            "Structured output on framed reasoning channels needs a tool-call "
+            "parser that declares their grammar (kimi_k3), and function tools "
+            "named as the prompt shows them"
+        )
+    return fmt
 
 
 # Tool-call grammars that failed to compile, so a repeated tool list does not
@@ -748,8 +833,13 @@ async def configure_tool_call_grammar(
     reasoning_end = sampling_params.structured_reasoning_end
     fmt = None
     try:
-        fmt = tool_call_grammar_format(
-            parser_cls, tools, tool_choice, bool(getattr(channel, "starts_open", False))
+        # Off the event loop: the client's schemas are walked and copied.
+        fmt = await asyncio.to_thread(
+            tool_call_grammar_format,
+            parser_cls,
+            tools,
+            tool_choice,
+            channel.starts_open,
         )
         if fmt is None or fmt in _uncompilable_tool_grammars:
             return False
@@ -804,7 +894,10 @@ async def configure_request(
     synthetic=False,
     strict_schemas=None,
     custom_stops=False,
+    all_tools=None,
 ):
+    """``all_tools``: every tool the request declares, its messages' too (a
+    chat's `request_tools`); a framed reply's grammar holds calls to them."""
     if schema is None and not strict_schemas:
         return
     validate_execution_options(
@@ -816,8 +909,23 @@ async def configure_request(
         synthetic=synthetic,
         custom_stops=custom_stops,
     )
-    tool_format = structured_tool_format(parser_cls, tools, tool_choice, strict_schemas)
-    reasoning_end = structured_reasoning_marker(channel, tokenizer)
+    if schema is not None and not strict_schemas and framed_reasoning(channel):
+        # The grammar spells the reasoning and response frames out itself. Off
+        # the event loop: the answer is normalized and the schemas walked.
+        tool_format = await asyncio.to_thread(
+            framed_answer_format,
+            parser_cls,
+            schema,
+            tools if all_tools is None else all_tools,
+            tool_choice,
+            channel,
+        )
+        reasoning_end = ""
+    else:
+        tool_format = structured_tool_format(
+            parser_cls, tools, tool_choice, strict_schemas
+        )
+        reasoning_end = structured_reasoning_marker(channel, tokenizer)
     sampling_params.json_schema = schema
     sampling_params.structured_tool_format = tool_format
     sampling_params.structured_reasoning_end = reasoning_end

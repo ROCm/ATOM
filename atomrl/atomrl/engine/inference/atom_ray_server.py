@@ -580,37 +580,6 @@ class ATOMRayServer:
             f"ipc:///tmp/lumen-colocate-zmq-{job_id}-replica-{replica_rank}-rank-0.sock"
         )
 
-    def _counts_are_exact(self) -> bool:
-        """Whether ATOM's per-bucket ``updated`` can be compared for equality.
-
-        Only on a BF16 rollout. With online quantization on, a fused parameter's
-        shards accumulate in a staging buffer and are requantized when the last
-        one arrives, so ATOM counts one update for the group and nothing for the
-        shards ahead of it -- a bucket that ends mid-group reports fewer updates
-        than it holds, with nothing wrong. See assert_bucket_fully_applied.
-        """
-        return not (self.engine_kwargs.get("online_quant_config") or {})
-
-    @staticmethod
-    def _bucket_meta(
-        raw_bucket_meta: dict[str, Any],
-    ) -> tuple[dict[str, dict[str, Any]], int]:
-        bucket_meta: dict[str, dict[str, Any]] = {}
-        used_bytes = 0
-        for name, meta in raw_bucket_meta.items():
-            shape = tuple(meta["shape"])
-            dtype = meta["dtype"]
-            offset = int(meta["offset"])
-            nbytes = int(dtype.itemsize * torch.Size(shape).numel())
-            bucket_meta[name] = {
-                "shape": shape,
-                "dtype": str(dtype),
-                "offset": offset,
-                "nbytes": nbytes,
-            }
-            used_bytes = max(used_bytes, offset + nbytes)
-        return bucket_meta, used_bytes
-
     def _update_weights_from_ipc_sync(self, version: int | None = None) -> None:
         from atom.rollout.weight_sync import rebuild_ipc_handle
         from atomrl.engine.inference.bucketed_weight_transfer import (
@@ -622,7 +591,6 @@ class ATOMRayServer:
         socket.setsockopt(zmq.LINGER, 0)
         socket.connect(self._get_zmq_handle())
 
-        per_gpu_buffers = None
         ipc_buffer = None
         try:
             comm_metadata = socket.recv_pyobj()
@@ -632,106 +600,57 @@ class ATOMRayServer:
             num_gpus = int(
                 self.engine_kwargs.get("tensor_parallel_size", 1) or 1
             ) * int(self.engine_kwargs.get("data_parallel_size", 1) or 1)
-            per_gpu_buffers = {
-                gpu_idx: torch.empty(
-                    bucket_size, dtype=torch.uint8, device=f"cuda:{gpu_idx}"
-                )
-                for gpu_idx in range(num_gpus)
-            }
             stats = {"buckets": 0, "weights": 0}
             first_metadata = socket.recv_pyobj()
             check_bucket_version(first_metadata, version)
-            first_used_bytes = self._bucket_meta(first_metadata["bucket_meta"])[1]
-            public_bucket_mb = max(
-                1,
-                (max(bucket_size, first_used_bytes) + (1 << 20) - 1) >> 20,
-            )
-            pending_ack = False
-            last_bucket_seen = False
-            shared_ipc_buffer = ipc_buffer
+            # Direct handles bypass the actor slot, but ATOM still repacks them.
+            # Allow a larger first tensor before the engine fixes its bucket size.
+            # For later tensors the ATOM sender sizes the slot to the largest weight.
+            for meta in first_metadata["bucket_meta"].values():
+                nbytes = meta["dtype"].itemsize * torch.Size(meta["shape"]).numel()
+                bucket_size = max(bucket_size, nbytes)
+            public_bucket_mb = max(1, (bucket_size + (1 << 20) - 1) >> 20)
 
-            def weights():
-                nonlocal bucket_size, pending_ack, last_bucket_seen, per_gpu_buffers
+            def weights(ipc_buffer):
                 metadata = first_metadata
                 while True:
-                    if pending_ack:
-                        socket.send(b"")
-                        pending_ack = False
-                    if metadata is None:
-                        metadata = socket.recv_pyobj()
-                    check_bucket_version(metadata, version)
-                    raw_bucket_meta = metadata["bucket_meta"]
-                    is_last = bool(metadata["is_last"])
-                    bucket_meta, used_bytes = self._bucket_meta(raw_bucket_meta)
+                    raw = metadata["bucket_meta"]
+                    direct = {}
+                    for name, meta in raw.items():
+                        if meta.get("handle") is not None:
+                            # The engine enqueues each copy before advancing this
+                            # iterator. Hold the imports until the read fence below.
+                            direct[name] = rebuild_ipc_handle(
+                                meta["handle"], device_id=0
+                            )
+                            yield name, direct[name]
+                            continue
+                        shape = torch.Size(meta["shape"])
+                        dtype = meta["dtype"]
+                        start = int(meta["offset"])
+                        end = start + dtype.itemsize * shape.numel()
+                        yield name, ipc_buffer[start:end].view(dtype).reshape(shape)
 
-                    direct_tensors = {
-                        name: rebuild_ipc_handle(meta["handle"], device_id=0)
-                        for name, meta in raw_bucket_meta.items()
-                        if meta.get("handle") is not None
-                    }
-                    if used_bytes > bucket_size:
-                        if stats["buckets"] > 0:
-                            raise RuntimeError(
-                                f"bucket needs {used_bytes} B but the staging buffer is "
-                                f"{bucket_size} B and ATOM's runner has already mapped it; "
-                                "the sender must size its bucket to the largest tensor "
-                                "(see AtomActorWorker.update_weights_ipc_send)"
-                            )
-                        del per_gpu_buffers
-                        bucket_size = used_bytes
-                        per_gpu_buffers = {
-                            gpu_idx: torch.empty(
-                                bucket_size,
-                                dtype=torch.uint8,
-                                device=f"cuda:{gpu_idx}",
-                            )
-                            for gpu_idx in range(num_gpus)
-                        }
-                    for gpu_idx, dst in per_gpu_buffers.items():
-                        for name, tensor in direct_tensors.items():
-                            meta = raw_bucket_meta[name]
-                            nbytes = (
-                                meta["dtype"].itemsize
-                                * torch.Size(meta["shape"]).numel()
-                            )
-                            offset = int(meta["offset"])
-                            dst[offset : offset + nbytes].copy_(
-                                tensor.contiguous().view(-1).view(torch.uint8),
-                                non_blocking=True,
-                            )
-                        if not direct_tensors:
-                            dst[:used_bytes].copy_(
-                                shared_ipc_buffer[:used_bytes], non_blocking=True
-                            )
-                        torch.cuda.synchronize(gpu_idx)
-                    source = per_gpu_buffers[0]
-                    for name, meta in raw_bucket_meta.items():
-                        nbytes = (
-                            meta["dtype"].itemsize * torch.Size(meta["shape"]).numel()
-                        )
-                        offset = int(meta["offset"])
-                        yield (
-                            name,
-                            source[offset : offset + nbytes]
-                            .view(meta["dtype"])
-                            .reshape(tuple(meta["shape"])),
-                        )
                     stats["buckets"] += 1
-                    stats["weights"] += len(bucket_meta)
-                    pending_ack = True
-                    if is_last:
-                        last_bucket_seen = True
+                    stats["weights"] += len(raw)
+                    if metadata["is_last"]:
                         return
-                    metadata = None
+                    # The engine packs each view asynchronously before asking
+                    # for the next one. Finish reads before the actor reuses
+                    # this slot, even if the engine's own bucket hasn't flushed.
+                    torch.cuda.synchronize(ipc_buffer.device)
+                    socket.send(b"")
+                    metadata = socket.recv_pyobj()
+                    check_bucket_version(metadata, version)
 
             self.engine.load_weights(
-                weights(),
+                weights(ipc_buffer),
                 bucket_size_mb=public_bucket_mb,
                 num_gpus=num_gpus,
                 mode="ipc",
             )
-            if pending_ack or last_bucket_seen:
-                socket.send(b"")
+            # The engine synchronously flushes the final bucket.
+            socket.send(b"")
             logger.info(
                 "ATOM online weight reload: buckets=%d weights=%d",
                 stats["buckets"],
@@ -740,7 +659,6 @@ class ATOMRayServer:
         finally:
             socket.close()
             ctx.term()
-            del per_gpu_buffers
             del ipc_buffer
             gc.collect()
             torch.cuda.ipc_collect()
@@ -784,7 +702,17 @@ class ATOMRayServer:
                     if metadata["is_last"]:
                         return
 
-            self.engine.load_weights(weights(), mode="shm")
+            # The sender grows the bucket to fit its largest tensor. ATOM
+            # repacks it in a second SHM segment sized in whole MiB.
+            bucket_bytes = int(comm_metadata.get("size", shm.buf.nbytes))
+            self.engine.load_weights(
+                weights(),
+                bucket_size_mb=(bucket_bytes + (1 << 20) - 1) >> 20,
+                mode="shm",
+            )
+            # The sender waits for a reply even on the final bucket. Only let
+            # it release the shared buffer after the engine has consumed it.
+            socket.send(b"")
         finally:
             if shm is not None:
                 shm.close()
@@ -903,16 +831,9 @@ class ATOMRayServer:
         saying so. Checked before the rendezvous because a missing device here
         would otherwise surface as all nine ranks hanging for the full timeout.
         """
-        from pathlib import Path
+        from atomrl.utils.ib_devices import require_rdma
 
-        uverbs = sorted(Path("/dev/infiniband").glob("uverbs*"))
-        if not uverbs or not (Path("/sys/class/infiniband") / hca).exists():
-            raise RuntimeError(
-                f"RDMA unavailable in ATOM rollout container: "
-                f"uverbs={[p.name for p in uverbs]}, hca={hca!r}"
-            )
-        if os.environ.get("NCCL_IB_DISABLE", "0") == "1":
-            raise RuntimeError("NCCL_IB_DISABLE=1 would force Socket transport")
+        uverbs = require_rdma(hca, "ATOM rollout container")
         return {
             "replica": self.replica_rank,
             "interface": interface,
@@ -1236,6 +1157,14 @@ class ATOMReplicaManager(EngineStatsPollMixin):
                 "disable_custom_all_reduce",
                 disable_custom_ar in ("1", "true", "True"),
             )
+            if atom_tp > 1:
+                # Forward the driver's choice even when custom all-reduce is on.
+                # Without its communicator, default to RCCL for all-gather too.
+                gather_key = "ATOM_USE_CUSTOM_ALL_GATHER"
+                if gather_key in os.environ:
+                    env_vars[gather_key] = os.environ[gather_key]
+                elif engine_kwargs["disable_custom_all_reduce"]:
+                    env_vars[gather_key] = "0"
 
             _dbg = os.environ.get("ATOMRL_DEBUG", "0") in ("1", "true", "True")
             if _dbg:
@@ -1279,17 +1208,31 @@ class ATOMReplicaManager(EngineStatsPollMixin):
             "0" if dynamo_required else "<inherited>",
             os.environ.get("TORCHDYNAMO_DISABLE", "<unset>"),
         )
-        for i, s in enumerate(self.servers):
-            ray.get(s.launch.remote())
-            logger.info(
-                "ATOMReplicaManager: replica %d/%d launched.", i + 1, num_replicas
-            )
+        self._launch_servers()
         logger.info(
             "ATOMReplicaManager: launched %d colocated rollout replicas (atom_tp=%d, workers=%d).",
             num_replicas,
             atom_tp,
             num_workers,
         )
+
+    def _launch_servers(self) -> None:
+        """Start every replica's engine, one after another unless
+        ``ATOMRL_ATOM_PARALLEL_LAUNCH=1``.
+
+        Each replica loads its own copy of the weights from local disk.
+        Serial launch trades startup time for lower peak resource use.
+        """
+        import ray
+
+        n = len(self.servers)
+        if os.environ.get("ATOMRL_ATOM_PARALLEL_LAUNCH", "0") == "1":
+            ray.get([s.launch.remote() for s in self.servers])
+            logger.info("ATOMReplicaManager: %d replicas launched together.", n)
+            return
+        for i, s in enumerate(self.servers):
+            ray.get(s.launch.remote())
+            logger.info("ATOMReplicaManager: replica %d/%d launched.", i + 1, n)
 
     def _torch_compile_enabled(self) -> bool:
         """True when the ATOM engine will run torch.compile (no-eager or level>0)."""
