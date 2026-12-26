@@ -770,6 +770,23 @@ def test_step_plog_extra_single_width(tmp_path, monkeypatch):
     assert step.plog_extra(6) == 3 and step.plog_extra(48) == 3
 
 
+@pytest.mark.parametrize("tp", [4, 8])
+def test_shipped_scratch_holds_the_tag_words(monkeypatch, tp):
+    # the objects this package ships keep tag words behind qr8's rows: a buffer of the rows alone is written past its end
+    pkg = "atom.models.deepseek_v41.mono.gfx1250"
+    _stub_config(monkeypatch, tp)
+    for name in ("abi", "buffers"):
+        path = os.path.join(os.path.dirname(ABI_PY), name + ".py")
+        spec = importlib.util.spec_from_file_location(f"{pkg}.{name}", path)
+        mod = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, spec.name, mod)
+        spec.loader.exec_module(mod)
+    abi, buffers = (sys.modules[f"{pkg}.{n}"] for n in ("abi", "buffers"))
+    attention = abi.K["attention"]
+    size = buffers.scratch_bytes(abi.K, 43)["qr8"]
+    assert size == attention.QR8_BYTES > abi.dims.T_MAX * attention.QL
+
+
 def test_missing_constant_refused(abi):
     with pytest.raises(MonoUnsupported, match=r"dims\.MISSING is not in the manifest"):
         _ = abi.dims.MISSING
