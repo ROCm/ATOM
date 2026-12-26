@@ -277,7 +277,7 @@ async fn register_mock_tokenizer(
     Ok(())
 }
 
-async fn initialize_workers(
+pub(crate) async fn initialize_workers(
     app_context: &Arc<mesh::app_context::AppContext>,
     config: &RouterConfig,
     expected_count: usize,
