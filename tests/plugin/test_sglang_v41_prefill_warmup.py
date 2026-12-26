@@ -207,7 +207,13 @@ def plugin_builder(monkeypatch):
     builder.max_bs = 8
     builder.max_num_batched_tokens = 16512
     owner = SimpleNamespace(begin=lambda: None, finish=lambda: None, fail=lambda: None)
-    builder.geometry = SimpleNamespace(window_size=128, speculative_tokens=0)
+    builder.geometry = SimpleNamespace(
+        window_size=128,
+        speculative_tokens=0,
+        index_fp4=False,
+        index_topk=512,
+        layer_ratios=(0, 1, 2),
+    )
     builder.cache = SimpleNamespace(
         backing=torch.empty(1, dtype=torch.uint8),
         geometry=builder.geometry,
@@ -220,7 +226,12 @@ def plugin_builder(monkeypatch):
     def native_prepare(self, batch, running_bs, running_tokens, **kwargs):
         # What native's builder would publish for this batch's decoder.
         prepared.append((batch, self._sglang_decoder_replays, kwargs))
-        return SimpleNamespace(cache=self.cache, dummy=False), torch.arange(
+        step = SimpleNamespace(
+            requests=[SimpleNamespace(end=end) for end in batch.context_lens],
+            indexer=None,
+            decoder=None,
+        )
+        return SimpleNamespace(cache=self.cache, dummy=False, step=step), torch.arange(
             running_tokens
         )
 
@@ -249,6 +260,7 @@ class TestThroughThePluginPrepare:
         assert kwargs == {"is_prefill": True, "engram_live": False}
         assert metadata.dummy and plugin_builder.inputs == [300]
         assert context.running_tokens == 300
+        assert metadata.step.indexer.max_end == 128
         # The per-step verdict is reset after the step.
         assert plugin_builder.builder._sglang_decoder_replays is True
 
