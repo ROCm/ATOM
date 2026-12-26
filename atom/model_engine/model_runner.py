@@ -376,9 +376,8 @@ class tokenIDProcessor:
             device=device,
             publication_group="input_ids",
         )
-        # [scheduled requests, scheduled target tokens, scheduled draft-model
-        # query rows]: each
-        # pass's real row count (its `Context.scheduled_tokens_gpu` is the
+        # [scheduled requests, scheduled tokens, scheduled draft query rows]:
+        # each pass's real row count (its `Context.scheduled_tokens_gpu` is the
         # entry). Not `cu_seqlens_q[-1]`: a token-graph bucket was recorded at
         # its own request count.
         self.batch_info = CpuGpuBuffer(
