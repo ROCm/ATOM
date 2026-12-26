@@ -7,13 +7,19 @@ native launch loads: the published Qwen3.8 pair through `get_hf_config`."""
 
 import copy
 import json
+import logging
 from types import SimpleNamespace
 
 import pytest
+from test_draft_kv_dtype import _config as _real_config
 
-from atom.config import Config, SpeculativeConfig, get_hf_config
+from atom.config import Config, SpeculativeConfig, get_hf_config, spec_uses_dflash2
 from atom.spec_decode.block_drafter import DFLASH2_BLOCK_DRAFTER, DSPARK_BLOCK_DRAFTER
-from atom.spec_decode.dflash2_contract import validate_dflash2_admission
+from atom.spec_decode.dflash2_contract import (
+    DFLASH2_PROFILES,
+    dflash2_max_proposals,
+    validate_dflash2_admission,
+)
 
 # `Qwen/Qwen3.8-27B`'s config.json, its vision tower left out.
 _QWEN38_TARGET = {
@@ -326,6 +332,31 @@ def test_dflash2_architecture_under_dspark_is_muse_spark_draft():
     assert not is_muse_dflash2_draft(spec)
     assert spec_uses_dflash2(spec)
     assert muse_dflash2_target_refusal(spec, qwen) is None
+
+
+def test_dflash2_up_to_its_published_ceiling_does_not_warn(
+    monkeypatch, caplog, tmp_path, qwen38_target
+):
+    """DSpark warns past its draft's training block; DFlash2 does not: a
+    profile publishes every width up to `dflash2_max_proposals`, and admission
+    refuses anything wider. Even a draft config that names a shorter training
+    block stays quiet."""
+    (profile,) = (p for p in DFLASH2_PROFILES if p.profile_id == "qwen38")
+    max_proposals = dflash2_max_proposals(profile)
+    draft = {**_QWEN38_DRAFT, "dspark_block_size": max_proposals - 1}
+    spec = SpeculativeConfig(
+        method="dflash",
+        model=_checkpoint(tmp_path / "draft", draft),
+        num_speculative_tokens=max_proposals,
+    )
+
+    with caplog.at_level(logging.WARNING, logger="atom"):
+        config = _real_config(
+            monkeypatch, hf_config=qwen38_target, speculative_config=spec
+        )
+
+    assert spec_uses_dflash2(config.speculative_config)
+    assert "training block size" not in caplog.text
 
 
 def test_plugin_mode_leaves_the_hosts_own_dflash_method(monkeypatch):

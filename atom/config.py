@@ -1415,30 +1415,6 @@ def _resolve_sequential_drafter_max_spec(
     return _SERIAL_MTP_DEFAULT_MAX_SPEC
 
 
-def _warn_past_dspark_training_block(
-    num_spec: int | None, draft_cfg, dflash2_geometry
-) -> None:
-    """Warn when a DSpark block drafter is asked for more proposals than its
-    training block (``dspark_block_size``) holds: accepted, but it accepts
-    fewer of them.
-
-    DFlash2 does not warn: a profile publishes every width up to
-    ``dflash2_max_proposals`` (Kimi's trains 5-token blocks and its model card
-    serves 8), and admission already refuses anything wider.
-    """
-    if dflash2_geometry is not None:
-        return
-    train_block = getattr(draft_cfg, "dspark_block_size", None)
-    if train_block and num_spec is not None and num_spec > train_block:
-        logger.warning(
-            "num_speculative_tokens=%d exceeds the DSpark draft's "
-            "training block size (%d): accepted, but expect a lower "
-            "accepted length.",
-            num_spec,
-            train_block,
-        )
-
-
 # Standalone DSpark draft architectures: their own checkpoint, normalized by
 # `_normalize_draft_dspark_config`. Inline drafts (V4-Pro-DSpark) are not
 # listed; they ship inside the target checkpoint and are told by
@@ -3934,6 +3910,7 @@ class Config:
                 # DSpark is a PARALLEL block drafter: all flavors
                 # (inline V4, standalone K3 / Qwen3 / ...) share this path with
                 # no per-model constants.
+                train_block = getattr(draft_cfg, "dspark_block_size", None)
                 if dflash2_geometry is not None:
                     from atom.spec_decode.dflash2_contract import dflash2_max_proposals
 
@@ -3955,7 +3932,22 @@ class Config:
                         getattr(draft_cfg, "sliding_window", None)
                         or _DSPARK_DEFAULT_ROLLING_WINDOW
                     )
-                _warn_past_dspark_training_block(num_spec, draft_cfg, dflash2_geometry)
+                # DFlash2 does not warn: a profile publishes every width up to
+                # `dflash2_max_proposals` (Kimi's trains 5-token blocks and its
+                # model card serves 8), and admission refuses anything wider.
+                if (
+                    dflash2_geometry is None
+                    and train_block
+                    and num_spec is not None
+                    and num_spec > train_block
+                ):
+                    logger.warning(
+                        "num_speculative_tokens=%d exceeds the DSpark draft's "
+                        "training block size (%d): accepted, but expect a lower "
+                        "accepted length.",
+                        num_spec,
+                        train_block,
+                    )
             if num_spec is None or num_spec < 1 or num_spec > max_spec:
                 raise ValueError(
                     f"num_speculative_tokens must be between 1 and {max_spec}, "

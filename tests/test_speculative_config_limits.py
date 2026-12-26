@@ -1,11 +1,10 @@
 import logging
 from types import SimpleNamespace
 
-from atom.config import (
-    _resolve_sequential_drafter_max_spec,
-    _warn_past_dspark_training_block,
-)
-from atom.spec_decode.dflash2_contract import DFLASH2_PROFILES, dflash2_max_proposals
+from test_draft_kv_dtype import _llama
+from transformers import PretrainedConfig
+
+from atom.config import SpeculativeConfig, _resolve_sequential_drafter_max_spec
 
 
 def _spec(method="mtp", **draft_attrs):
@@ -27,25 +26,29 @@ def test_checkpoint_declared_horizon_takes_precedence():
     assert _resolve_sequential_drafter_max_spec(_spec(max_speculative_tokens=12)) == 12
 
 
-def test_dspark_past_its_training_block_warns(caplog):
-    draft_cfg = SimpleNamespace(dspark_block_size=4)
+def _dspark_launch(monkeypatch, num_speculative_tokens):
+    """A real `Config` with a standalone DSpark draft trained on 4-token
+    blocks."""
+    draft = PretrainedConfig(
+        architectures=["DSparkMiniMaxDraftModel"],
+        model_type="minimax_m3",
+        dspark_target_layer_ids=[1, 2],
+        dspark_noise_token_id=0,
+        dspark_block_size=4,
+    )
+    spec = SpeculativeConfig(
+        method="dspark",
+        model="draft",
+        num_speculative_tokens=num_speculative_tokens,
+        draft_model_hf_config=draft,
+    )
+    return _llama(monkeypatch, speculative_config=spec)
+
+
+def test_dspark_past_its_training_block_warns(monkeypatch, caplog):
     with caplog.at_level(logging.WARNING, logger="atom"):
-        _warn_past_dspark_training_block(4, draft_cfg, None)
-    assert not caplog.records
+        _dspark_launch(monkeypatch, 4)
+    assert "training block size" not in caplog.text
     with caplog.at_level(logging.WARNING, logger="atom"):
-        _warn_past_dspark_training_block(7, draft_cfg, None)
+        _dspark_launch(monkeypatch, 7)
     assert "DSpark draft's training block size (4)" in caplog.text
-
-
-def test_dflash2_up_to_its_published_ceiling_does_not_warn(caplog):
-    # Kimi's DFlash2 trains 5-token blocks (4 proposals) and its model card
-    # serves the same weights at 8: 7 proposals is a published width.
-    (profile,) = (p for p in DFLASH2_PROFILES if p.profile_id == "kimi_k31_pro")
-    max_proposals = dflash2_max_proposals(profile)
-    assert max_proposals > profile.block_size - 1
-    geometry = SimpleNamespace(profile=profile, block_size=profile.block_size)
-    # Even a draft config that names its training block stays quiet.
-    draft_cfg = SimpleNamespace(dspark_block_size=profile.block_size - 1)
-    with caplog.at_level(logging.WARNING, logger="atom"):
-        _warn_past_dspark_training_block(max_proposals, draft_cfg, geometry)
-    assert not caplog.records
