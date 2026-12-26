@@ -122,17 +122,26 @@ def _phrase(cells, top, key, template, flag=perf_flag):
     if main and low and RANK[flag(key(low[0]))] <= RANK[flag(key(main[0]))]:
         low = []
     parts = [
-        template.format(subject="throughput", pct=f"{abs(key(c)) * 100:.1f}%")
+        template.format(subject=_measure(c), pct=f"{abs(key(c)) * 100:.1f}%")
         for c in main
     ]
     parts += [
         template.format(
-            subject=f"c{c.concurrency}" if main else f"c{c.concurrency} throughput",
+            subject=(
+                f"c{c.concurrency}"
+                if main and not c.by_all_tokens
+                else f"c{c.concurrency} {_measure(c)}"
+            ),
             pct=f"{abs(key(c)) * 100:.1f}%",
         )
         for c in low
     ]
     return ", ".join(parts)
+
+
+def _measure(c):
+    """What a performance change is a change of (guide §4.1)."""
+    return "speed over every generated token" if c.by_all_tokens else "throughput"
 
 
 def _news(results):
@@ -158,10 +167,12 @@ def _news(results):
             what = "all runs failed" if everything else f"{' and '.join(parts)} failed"
             items.append((0, r.slug, "❌", who, what, err))
             continue
-        down = [c for c in r.perf if perf_flag(c.delta) in ("⚠️", "🔴")]
+        down = [c for c in r.perf if perf_flag(c.judged_delta) in ("⚠️", "🔴")]
         if down:
-            icon = "🔴" if any(perf_flag(c.delta) == "🔴" for c in down) else "⚠️"
-            what = _phrase(down, top, lambda c: c.delta, "{subject} down {pct}")
+            icon = (
+                "🔴" if any(perf_flag(c.judged_delta) == "🔴" for c in down) else "⚠️"
+            )
+            what = _phrase(down, top, lambda c: c.judged_delta, "{subject} down {pct}")
             items.append((1 if icon == "🔴" else 2, r.slug, icon, who, what, None))
         flag = acc_flag(r.acc.delta)
         if flag:
@@ -178,9 +189,9 @@ def _news(results):
                     f"the known-good {score(r.baseline)}"
                 )
                 items.append((1 if flag == "🔴" else 2, r.slug, flag, who, what, None))
-        up = [c for c in r.perf if perf_flag(c.delta) == "🟢"]
+        up = [c for c in r.perf if perf_flag(c.judged_delta) == "🟢"]
         if up:
-            what = _phrase(up, top, lambda c: c.delta, "{subject} up {pct}")
+            what = _phrase(up, top, lambda c: c.judged_delta, "{subject} up {pct}")
             items.append((4, r.slug, "🟢", who, what, None))
         # Only what ran this session can have recovered: a model left untested
         # (say its machine went down, guide §3.6) has no rows and no news.
@@ -355,16 +366,8 @@ def summary_row(r, date, ref):
         if c.prev is None
         else num(c.prev) + (f" ({c.prev_date})" if c.prev_date != ref else "")
     )
-    if c.status == "fail":
-        now, delta = "N/A", "N/A"
-    elif c.value is None:
-        now, delta = "—", "—"
-    else:
-        now = num(c.value)
-        if c.delta is None:
-            delta = "first"
-        else:
-            delta = f"{perf_flag(c.delta)} {pct(c.delta)}".strip()
+    now = {"fail": "N/A"}.get(c.status, "—" if c.value is None else num(c.value))
+    delta = _perf_delta(c)
     share = target_share(c, r.targets.get(c.concurrency))
     prs = ", ".join(optimization_link(*o) for o in r.optimizations) or "—"
     return [r.name, LABEL[r.scenario], prev, now, delta, share, prs, _acc_delta(a)]
@@ -407,14 +410,21 @@ def _perf_value(c):
     )
 
 
-def _perf_delta(c, delta):
+def _perf_delta(c):
+    """The change cell of a performance point: judged over every generated
+    token when both sessions recorded it, with the client's change beside it."""
     if c.status == "fail":
         return "N/A"
     if c.value is None:
         return "—"
+    delta = c.judged_delta
     if delta is None:
         return "first"
-    return f"{perf_flag(delta)} {pct(delta)}".strip()
+    text = f"{perf_flag(delta)} {pct(delta)}".strip()
+    if c.by_all_tokens:
+        client = f", client {pct(c.delta)}" if c.delta is not None else ""
+        text += f" (every generated token{client})"
+    return text
 
 
 def _acc_value(a):
@@ -558,7 +568,7 @@ def _details(date, env, results, charts_dir, runs_dir, followups=None):
                     )
                     out.append(
                         f"| {r.name} | {c.parallel or '—'} | {c.concurrency} | {_perf_value(c)} | "
-                        f"{_vs(c, _perf_delta(c, c.delta), ref, c.delta)} | "
+                        f"{_vs(c, _perf_delta(c), ref, c.judged_delta)} | "
                         f"{target_share(c, r.targets.get(c.concurrency))} | {sv} | "
                         f"{_vs(c, sd, ref, c.delta_second)} |"
                     )

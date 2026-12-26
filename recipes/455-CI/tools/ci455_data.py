@@ -12,6 +12,7 @@ rerun appends rows: for a session and concurrency (perf) or a session
 """
 
 import csv
+import re
 from dataclasses import dataclass
 
 # Column order of the two history files (455-CI-guide.md §4.2 and §4.3).
@@ -90,10 +91,27 @@ class PerfCell:
     error: str
     gpus: int | None
     parallel: str = ""  # e.g. tp8dcp8, from the recipe's server command
+    # tok/s per GPU over every generated token, from the row's note (DeepSeek R1, guide §4.1)
+    all_tokens: float | None = None
+    prev_all_tokens: float | None = None
 
     @property
     def delta(self):
         return _ratio(self.value, self.prev)
+
+    @property
+    def by_all_tokens(self):
+        """Whether both sessions recorded the speed over every generated token."""
+        return self.all_tokens is not None and self.prev_all_tokens is not None
+
+    @property
+    def judged_delta(self):
+        """The change a regression or a gain is judged by: over every generated
+        token when both sessions recorded it (the client's tps follows the
+        outputs, guide §4.1), otherwise `delta`."""
+        if self.by_all_tokens:
+            return _ratio(self.all_tokens, self.prev_all_tokens)
+        return self.delta
 
     @property
     def delta_second(self):
@@ -158,6 +176,16 @@ def _ratio(now, then):
     return now / then - 1
 
 
+ALL_TOKENS = re.compile(r"every generated token: ([0-9.]+) tok/s/GPU")
+
+
+def _all_tokens(row):
+    """tok/s per GPU over every generated token, as tools/every_token.py
+    writes it into the row's note; None when the note has none."""
+    m = ALL_TOKENS.search((row or {}).get("note") or "")
+    return float(m.group(1)) if m else None
+
+
 def _rows_up_to(rows, scenario, model, date):
     return [
         r
@@ -209,6 +237,8 @@ def perf_cells(rows, scenario, model, date, concurrencies=CONCURRENCIES):
                 value=_number(now["tok_s_per_gpu"]) if status == "ok" else None,
                 second=_number(now.get(second)) if status == "ok" else None,
                 prev=_number(prev["tok_s_per_gpu"]) if prev else None,
+                all_tokens=_all_tokens(now) if status == "ok" else None,
+                prev_all_tokens=_all_tokens(prev) if prev else None,
                 prev_second=_number(prev.get(second)) if prev else None,
                 prev_date=prev["test_date"] if prev else None,
                 prev_failed=bool(earlier)
