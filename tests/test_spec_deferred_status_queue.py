@@ -125,7 +125,6 @@ def _processor() -> tokenIDProcessor:
         copy_to_gpu=mock.Mock(),
     )
     processor.batch_info = _batch_info()
-    processor.draft_tokens_per_seq = 0
     processor.draft_query_rows_per_seq = 0
     processor.recv_spec_status = mock.Mock(
         return_value=(
@@ -454,7 +453,6 @@ def _deferred_processor(cu_seqlens_q: np.ndarray, new_curr: list[int]):
         copy_to_gpu=mock.Mock(return_value=np.zeros(bs, dtype=np.int32)),
     )
     processor.batch_info = _batch_info()
-    processor.draft_tokens_per_seq = 3
     processor.draft_query_rows_per_seq = 3
     input_ids_group = _input_ids_group()
     processor.is_deferred_out = True

@@ -625,7 +625,6 @@ def _prepared_runner(runner_module, monkeypatch, sync):
     processor = object.__new__(runner_module.tokenIDProcessor)
     processor.runner = SimpleNamespace(h2d_groups=None)
     processor.batch_info = SimpleNamespace(np=np.zeros(3, np.int32))
-    processor.draft_tokens_per_seq = 0
     processor.draft_query_rows_per_seq = 0
     processor._stage_input_ids = lambda b, q, group: ("ids", carried)
     processor.recv_spec_status = lambda: tuple(a.copy() for a in status)

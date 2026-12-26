@@ -217,7 +217,6 @@ def _processor(runner_module):
     processor = object.__new__(runner_module.tokenIDProcessor)
     processor.runner = SimpleNamespace(h2d_groups=None)  # (no publication registry)
     processor.batch_info = SimpleNamespace(np=np.zeros(3, dtype=np.int32))
-    processor.draft_tokens_per_seq = 0
     processor.draft_query_rows_per_seq = 0
     processor._stage_input_ids = lambda batch, q, group: ("ids", None)
     processor.recv_spec_status = mock.Mock(
