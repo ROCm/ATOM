@@ -348,7 +348,7 @@ def _controller(monkeypatch, *, fail_draft: bool = False):
     trainer._joint_weight_sync_fail_stop_reason = ""
     trainer._joint_resume_refit_required = False
     trainer._last_weight_sync_metrics = {}
-    trainer._release_actor_cached_memory = lambda: events.append(
+    trainer._release_actor_cached_memory = lambda **_kw: events.append(
         ("release_actor_cache", None)
     )
     trainer._collect_rollout_batch = lambda *_: rollout.generate_tokens(

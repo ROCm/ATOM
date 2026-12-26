@@ -630,7 +630,9 @@ def test_lifecycle_helper_releases_actor_cache_before_rollout_and_sleeps_after()
             training_backend="fsdp2", draft=SimpleNamespace(enabled=True)
         )
     )
-    trainer._release_actor_cached_memory = lambda: events.append("release_actor_cache")
+    trainer._release_actor_cached_memory = lambda **_kw: events.append(
+        "release_actor_cache"
+    )
     trainer._collect_rollout_batch = lambda *_: events.append("rollout") or ("batch",)
     trainer._ray_vllm_engine = SimpleNamespace(sleep=lambda: events.append("sleep"))
 
@@ -646,7 +648,9 @@ def test_lifecycle_helper_does_not_return_to_training_when_sleep_fails():
             training_backend="fsdp2", draft=SimpleNamespace(enabled=True)
         )
     )
-    trainer._release_actor_cached_memory = lambda: events.append("release_actor_cache")
+    trainer._release_actor_cached_memory = lambda **_kw: events.append(
+        "release_actor_cache"
+    )
     trainer._collect_rollout_batch = lambda *_: events.append("rollout") or ("batch",)
 
     def failed_sleep():
@@ -670,7 +674,9 @@ def test_policy_only_rollout_does_not_add_actor_cache_release():
             training_backend="fsdp2", draft=SimpleNamespace(enabled=False)
         )
     )
-    trainer._release_actor_cached_memory = lambda: events.append("release_actor_cache")
+    trainer._release_actor_cached_memory = lambda **_kw: events.append(
+        "release_actor_cache"
+    )
     trainer._collect_rollout_batch = lambda *_: events.append("rollout") or ("batch",)
     trainer._ray_vllm_engine = SimpleNamespace(sleep=lambda: events.append("sleep"))
 

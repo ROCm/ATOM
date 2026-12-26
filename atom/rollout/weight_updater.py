@@ -309,6 +309,9 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         elif not isinstance(mapper, WeightsMapper):
             mapper = getattr(model, "weights_mapper", None)
         if mapper is not None:
+            # The loader treats a ``None`` here as "drop this tensor"; a refit
+            # must not drop silently, so the name is kept and an unknown one
+            # fails later as an unknown parameter. Do not "align" this.
             name = mapper._map_name(name) or name
         for source, target in getattr(model, "weights_mapping", {}).items():
             if source in name:

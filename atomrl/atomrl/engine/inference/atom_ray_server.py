@@ -992,7 +992,11 @@ class ATOMRayServer:
 
             # The sender grows the bucket to fit its largest tensor. ATOM
             # repacks it in a second SHM segment sized in whole MiB.
-            bucket_bytes = int(comm_metadata.get("size", shm.buf.nbytes))
+            bucket_bytes = (
+                int(comm_metadata["size"])
+                if "size" in comm_metadata
+                else shm.buf.nbytes
+            )
             bucket_size_mb = max(1, (bucket_bytes + (1 << 20) - 1) >> 20)
             if scope == "draft":
                 self.engine.load_draft_weights(
@@ -1002,13 +1006,13 @@ class ATOMRayServer:
                     mode="shm",
                 )
             else:
+                extra = (
+                    {"joint_draft_pending": True}
+                    if getattr(self, "draft_cotraining_enabled", False)
+                    else {}
+                )
                 self.engine.load_weights(
-                    weights(),
-                    bucket_size_mb=bucket_size_mb,
-                    mode="shm",
-                    joint_draft_pending=getattr(
-                        self, "draft_cotraining_enabled", False
-                    ),
+                    weights(), bucket_size_mb=bucket_size_mb, mode="shm", **extra
                 )
             # The sender waits for a reply even on the final bucket. Only let
             # it release the shared buffer after the engine has consumed it.

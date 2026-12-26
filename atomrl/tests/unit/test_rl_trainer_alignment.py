@@ -624,7 +624,10 @@ def test_ipc_sync_frees_the_export_before_waking_the_kv_cache(
     from atomrl.core.config import WeightSyncConfig
 
     fake_ray = ModuleType("ray")
-    fake_ray.wait = lambda pending, num_returns=1: ([pending[0]], pending[1:])
+    fake_ray.wait = lambda pending, num_returns=1, timeout=None: (
+        [pending[0]],
+        pending[1:],
+    )
     fake_ray.get = lambda ref: ref.value
     monkeypatch.setitem(sys.modules, "ray", fake_ray)
     calls: list = []
@@ -640,7 +643,12 @@ def test_ipc_sync_frees_the_export_before_waking_the_kv_cache(
         return [_Ref({"gather_s": 0.0})]
 
     server = SimpleNamespace(update_weights_from_ipc=SimpleNamespace(remote=recv))
-    stub = SimpleNamespace(
+
+    class _Trainer(RLTrainer):
+        _releases_memory_for_rollout = False
+
+    stub = object.__new__(_Trainer)
+    stub.__dict__.update(
         _ray_rollout_mgr=SimpleNamespace(
             num_replicas=1, servers=[server], tensor_parallel_size=2
         ),
@@ -648,6 +656,9 @@ def test_ipc_sync_frees_the_export_before_waking_the_kv_cache(
         _rollout_wg=None,
         _ray_use_atom=atom,
         _ray_use_vllm=not atom,
+        _rollout_weight_version=0,
+        _pending_rollout_weight_version=None,
+        _joint_weight_sync_fail_stop=False,
         _ray_vllm_engine=SimpleNamespace(
             enable_sleep=True,
             wake=lambda tags=None: calls.append(("wake", tuple(tags or ()))),
@@ -656,21 +667,21 @@ def test_ipc_sync_frees_the_export_before_waking_the_kv_cache(
         _release_actor_cached_memory=lambda before=None, release_runtime_caches=False: (
             calls.append(f"free:{before}")
         ),
-        _releases_memory_for_rollout=False,
         global_step=0,
         config=SimpleNamespace(
             weight_sync=WeightSyncConfig(),
             policy=SimpleNamespace(
+                draft=SimpleNamespace(enabled=False),
                 generation=SimpleNamespace(
                     vllm_cfg=SimpleNamespace(
                         update_weights_bucket_megabytes=512, use_shm=False
                     )
-                )
+                ),
             ),
         ),
     )
 
-    RLTrainer._sync_weights_ipc(stub)
+    stub._sync_weights_ipc()
 
     assert calls == [
         "free:weights",
@@ -1651,6 +1662,24 @@ def test_explicit_rdma_reaches_worker_launch(monkeypatch, role):
     monkeypatch.setattr(rl_trainer, "RayWorkerGroup", launch)
     monkeypatch.setattr(rl_trainer, "create_fused_worker_cls", lambda *a, **kw: object)
     monkeypatch.setattr(atom_ray_server, "ATOMReplicaManager", launch)
+
+    class _Tokenizer:
+        pad_token = "<pad>"
+        eos_token = "<eos>"
+        padding_side = "left"
+
+        def __len__(self):
+            return 8
+
+    # The controller reads the tokenizer's vocabulary before it launches the
+    # workers (they inherit the scoring mask through the environment).
+    import transformers
+
+    monkeypatch.setattr(
+        transformers.AutoTokenizer,
+        "from_pretrained",
+        lambda *a, **kw: _Tokenizer(),
+    )
     with pytest.raises(ReachedWorker):
         if role == "atom":
             trainer._actor_wg = object()

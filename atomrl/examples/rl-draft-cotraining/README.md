@@ -38,6 +38,12 @@ bash examples/rl-draft-cotraining/scripts/run_benchmark.sh async-ar smoke
 bash examples/rl-draft-cotraining/scripts/run_benchmark.sh async-dspark smoke
 ```
 
+All four arms run the rollout engine with `enforce_eager: true` (no CUDA-graph
+capture), so absolute throughput is below a tuned deployment; the arms are
+compared under identical settings. These configs are Qwen3-8B. The speedups in
+the accompanying blog post are for Qwen3.8-27B on a different host and are not
+reproduced by these configs.
+
 `prepare_data.sh` downloads revision-pinned Qwen3-8B and DSpark checkpoints,
 then prepares revision-pinned DAPO-Math-17k and AIME-2024 parquet files with
 prompts limited to 4,096 tokens.

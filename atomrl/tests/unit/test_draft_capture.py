@@ -255,6 +255,11 @@ class _StackedResidualLayer(nn.Module):
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return torch.stack((hidden_states + 1, hidden_states * 0 + 10), dim=0)
 
+    @staticmethod
+    def aux_hidden_state(output: torch.Tensor) -> torch.Tensor:
+        # What ``enable_atom_forward`` installs on every layer it patches.
+        return output[0] + output[1]
+
 
 def test_consistent_stacked_layer_output_captures_hidden_plus_residual() -> None:
     _, _, packed = _packed_inputs()

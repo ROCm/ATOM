@@ -30,6 +30,17 @@ esac
 
 : "${DATA_ROOT:?Set DATA_ROOT; credentials are never accepted as arguments}"
 
+# The asynchronous arms publish weights through a shared folder; fail here, not
+# after the model has loaded, when it is unset or not writable.
+if [[ "$ARM" == async-* ]]; then
+  : "${ATOMRL_WEIGHT_SYNC_DIR:?Set ATOMRL_WEIGHT_SYNC_DIR for the asynchronous arms}"
+  mkdir -p "$ATOMRL_WEIGHT_SYNC_DIR"
+  [[ -w "$ATOMRL_WEIGHT_SYNC_DIR" ]] || {
+    echo "ATOMRL_WEIGHT_SYNC_DIR is not writable: $ATOMRL_WEIGHT_SYNC_DIR" >&2
+    exit 2
+  }
+fi
+
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 BASE_RUN_ID="${STAMP}-${ARM}-${SCALE}"
 RUN_ID="$BASE_RUN_ID"

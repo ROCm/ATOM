@@ -107,6 +107,10 @@ class CapabilityProviderMixin:
         A joint (target + draft) publication starts with the policy half, so a
         rank that cannot take the draft half must refuse before the policy half
         arms the joint fence it could never lift.
+
+        Only ``WeightReloadRefused`` is a refusal. Anything else the probe raises
+        propagates and fails READY: this runs only when a drafter exists, where
+        a broken draft lookup is a launch error, not a capability to report.
         """
         probe = getattr(self, "_draft_model_for_update", None)
         if not callable(probe):

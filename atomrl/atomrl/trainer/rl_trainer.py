@@ -594,6 +594,13 @@ class RLTrainer:
     observer: Observer = NULL_OBSERVER
     launch_hook: LaunchHook = NULL_LAUNCH_HOOK
     _insight_sync_id: int = 0
+    # Weight-sync bookkeeping; class defaults so a trainer built without
+    # __init__ starts at version 0 with nothing pending.
+    _rollout_weight_version: int = 0
+    _pending_rollout_weight_version: int | None = None
+    _joint_weight_sync_fail_stop: bool = False
+    _ray_use_atom: bool = False
+    _gen_backend: str = ""
 
     def __init__(self, config: AtomRLConfig) -> None:
         self.config = config

@@ -295,7 +295,11 @@ class Qwen3DSpark(Qwen3DSparkBase):
     """Official Qwen3 DSpark checkpoint, including inference confidence."""
 
     supports_draft_weight_update = True
-    draft_weight_name_mapping: ClassVar[dict[str, str]] = {"norm.": "final_norm."}
+
+    def normalize_draft_weight_name(self, name: str) -> str:
+        """The trainer's name for a tensor, as the loader's ``weights_mapper``
+        would rename it (one declaration for the load and the live sync)."""
+        return self.weights_mapper._map_name(name) or name
 
     def __init__(self, atom_config, layer_offset: int = 0):
         super().__init__(atom_config, layer_offset)

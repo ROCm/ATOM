@@ -252,7 +252,7 @@ def test_atom_sender_uses_atom_tp1_endpoints_when_vllm_tp_is_larger(monkeypatch)
 
     class PolicyEngine:
         @staticmethod
-        def get_per_tensor_param(*, stack_experts, stage_on_gpu=False):
+        def get_per_tensor_param(*, stack_experts, stage_on_gpu=False, **_kw):
             assert stack_experts is True
             assert stage_on_gpu is False
             return iter([("a", tensor)]), None
@@ -273,7 +273,8 @@ def test_atom_sender_uses_atom_tp1_endpoints_when_vllm_tp_is_larger(monkeypatch)
     worker._peak_carry_alloc = 0.0
     worker._peak_carry_reserved = 0.0
 
-    worker.update_weights_ipc_send(version=2)
+    # The trainer passes the manager's TP and backend; a vLLM TP4 rollout.
+    worker.update_weights_ipc_send(version=2, rollout_tp=4, is_atom=False)
 
     assert handles[-1] == ("ipc:///tmp/lumen-colocate-zmq-job-replica-1-rank-3.sock")
 

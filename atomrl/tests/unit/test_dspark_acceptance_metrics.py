@@ -144,7 +144,7 @@ def _trainer(snapshots, events, *, draft_enabled=True):
     )
     trainer._ray_rollout_mgr = _SnapshotManager(snapshots, events)
     trainer._ray_vllm_engine = SimpleNamespace(sleep=lambda: events.append("sleep"))
-    trainer._release_actor_cached_memory = lambda: events.append("release")
+    trainer._release_actor_cached_memory = lambda **_kw: events.append("release")
     trainer._collect_rollout_batch = lambda step, _: (
         events.append(f"rollout:{step}") or (f"batch:{step}",)
     )

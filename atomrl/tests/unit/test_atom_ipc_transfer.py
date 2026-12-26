@@ -89,7 +89,7 @@ def test_server_passes_the_joint_flag_to_the_engine_over_ipc(monkeypatch, cotrai
 
     server._update_weights_from_ipc_sync(version=7)
 
-    assert seen["joint_draft_pending"] is cotraining
+    assert seen.get("joint_draft_pending", False) is cotraining
 
 
 @pytest.mark.parametrize("cotraining", [True, False])
@@ -122,7 +122,7 @@ def test_server_passes_the_joint_flag_to_the_engine_over_shm(monkeypatch, cotrai
 
     server._update_weights_from_shm_sync(version=7)
 
-    assert seen["joint_draft_pending"] is cotraining
+    assert seen.get("joint_draft_pending", False) is cotraining
     assert seen["mode"] == "shm"
 
 

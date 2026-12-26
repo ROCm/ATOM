@@ -1976,11 +1976,14 @@ class AtomActorWorker(BaseWorker):
             path / f"optim_parameter_state_world_size_{world}_rank_{rank}.pt",
             path / f"extra_state_world_size_{world}_rank_{rank}.pt",
         ]
+        # Only a co-training resume verifies these digests; hashing multi-GB
+        # policy and optimizer shards on every save of a plain run is a cost
+        # nothing reads back.
         policy_files = [
             {
                 "filename": item.name,
                 "size": item.stat().st_size,
-                "sha256": _sha256_file(item),
+                "sha256": _sha256_file(item) if draft_trainer is not None else None,
             }
             for item in policy_paths
             if item.is_file()
