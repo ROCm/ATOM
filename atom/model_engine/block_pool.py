@@ -98,6 +98,8 @@ class ReleaseOrder:
             self.size += 1
 
     def discard(self, block_id: int) -> None:
+        if block_id < 0 or block_id >= self.end:
+            return
         prev = self.prev
         before = prev[block_id]
         if before >= 0:
@@ -183,6 +185,13 @@ class BlockPool(KVBlockPool):
     spending the cached block first. Only that store reads the time, so it is
     taken only once a store is attached (`stamp_release`); otherwise it is 0.
 
+    Same-hash copies: with `dedupe` the older copy of a block that a recompute
+    (or a load) published again is freed at once if nobody holds it
+    (`publish`), and a block released while the index names its content
+    elsewhere, or no longer names it, goes to the vacant units, not to the
+    LRU: no prefix hit can reach either, and each would otherwise wait its
+    turn in the LRU holding a unit a cached block could use.
+
     `_cached` is a `ReleaseOrder` rather than a queue because `claim` takes a
     *named* block off the free list on every prefix hit: left in place, its
     entry would put the block back at its old position when it is freed again,
@@ -254,6 +263,14 @@ class BlockPool(KVBlockPool):
         self._used: set[int] = set()
         # Raw PAGE units reserved by multi-unit objects such as state checkpoints.
         self._raw_unit_owner: dict[int, tuple[Hashable, int]] = {}
+        # Same-hash copies: with `dedupe` the older copy of a block that a recompute (or a load) published again is freed at once if nobody holds it
+        # (`publish`), and a block released while the index names its content elsewhere, or no longer names it, goes to the vacant units, not to the LRU:
+        # no prefix hit can reach either, and each would otherwise wait its turn in the LRU holding a unit a cached block could use.
+        self.dedupe = False
+        self.dedupe_replaced = 0  # older free copies dropped by `publish`
+        self.dups_dropped = 0  # blocks released as non-canonical copies
+        self.blocks_allocated = 0  # fresh contents taken (`allocate`): the turnover of the cache (raw units included, see `raw_units_taken`)
+        self.raw_units_taken = 0  # ... of which raw PAGE units (state / window images)
         # Reusable content this pool destroyed, split by what destroyed it.
         # Both are evictions in the sense that a later prefix hit is now
         # impossible, and they read the same in a hit rate, but they want
@@ -432,6 +449,9 @@ class BlockPool(KVBlockPool):
             self.index_version += 1
             if self._on_remap is not None:
                 self._on_remap(h)
+            if self.dedupe and prev in self._free:
+                self._discard_free(prev)
+                self.dedupe_replaced += 1
 
     def clear_index(self) -> None:
         """Drop every content-hash entry, keeping blocks live sequences hold.
@@ -556,6 +576,7 @@ class BlockPool(KVBlockPool):
         block.reset()
         self._take_named(block_id)
         self._used.add(block_id)
+        self.blocks_allocated += 1
         return block
 
     def claim(self, block_id: int) -> Block:
@@ -589,6 +610,10 @@ class BlockPool(KVBlockPool):
         self._used.remove(block_id)
         self._free.add(block_id)
         if block.hash != -1:
+            if self.dedupe and self._hash_to_block_id.get(block.hash) != block_id:
+                self._discard_free(block_id)
+                self.dups_dropped += 1
+                return
             block_id = block.block_id  # the pool's own int; see `ReleaseOrder`
             stamp = self._stamp_release
             released = monotonic() if stamp else 0.0
@@ -614,6 +639,10 @@ class BlockPool(KVBlockPool):
             if protect:
                 self._trim_protected()
             return
+        self._push_vacant(block_id)
+
+    def _push_vacant(self, block_id: int) -> None:
+        """Put a unit that holds no content on the vacant heap."""
         heappush(self._vacant, block_id)
         # Stale entries are skipped, not removed, so the heap can outgrow the
         # pool under churn. Rebuilding costs one pass and buys at least
@@ -621,6 +650,17 @@ class BlockPool(KVBlockPool):
         if len(self._vacant) > 2 * self.num_blocks + 2:
             self._vacant = [b for b in self._free if self.blocks[b].hash == -1]
             heapify(self._vacant)
+
+    def _discard_free(self, block_id: int) -> None:
+        """Make a free block's unit vacant: its content is of no further use (a copy the index does not name)."""
+        block = self.blocks[block_id]
+        self._cached.discard(block_id)
+        if self.cache_policy == "slru":
+            self._protected.discard(block_id)
+        self._reused.discard(block_id)
+        block.hash = -1
+        block.token_bytes = b""
+        self._push_vacant(block_id)
 
     def free_many(self, block_ids: Iterable[int]) -> None:
         """`free` each of `block_ids`, in order, with the lookups hoisted.
@@ -636,6 +676,8 @@ class BlockPool(KVBlockPool):
         # publishes a raw id), so `block.hash == -1` already sends it to
         # `free`, which refuses it.
         slru = self.cache_policy == "slru"
+        dedupe = self.dedupe
+        index = self._hash_to_block_id
         unuse, add_free = self._used.remove, self._free.add
         cached = self._cached
         prev, nxt, end, times = cached.prev, cached.next, cached.end, cached.times
@@ -648,6 +690,7 @@ class BlockPool(KVBlockPool):
                     block.ref_count != 1
                     or block.hash == -1
                     or (slru and block_id in reused)
+                    or (dedupe and index.get(block.hash) != block_id)
                 ):
                     free(block_id)
                     continue
@@ -707,6 +750,7 @@ class BlockPool(KVBlockPool):
         for piece_index in range(count):
             block_id = self.pop()
             self.allocate(block_id)
+            self.raw_units_taken += 1
             self._raw_unit_owner[block_id] = (owner, piece_index)
             unit_ids.append(block_id)
         return unit_ids
@@ -936,6 +980,13 @@ class RetainingBlockPool(BlockPool):
         if self._retained_rank_of:
             self._drop_retained(block_id)
 
+    def _discard_free(self, block_id: int) -> None:
+        # `dedupe` frees a dead copy at once, a set-aside one among them: it
+        # leaves its bucket before its hash goes (`_unlist_aside` reads it)
+        if self._retained_rank_of:
+            self._drop_retained(block_id)
+        super()._discard_free(block_id)
+
     def publish(self, block_id: int, h: int, token_ids: array.array | bytes) -> None:
         """`BlockPool.publish`; a set-aside copy of `h` the index moves off is
         dead, and goes to the front of `_cached` (spent first)."""
@@ -1010,6 +1061,7 @@ class RetainingBlockPool(BlockPool):
         blocks, reused, free = self.blocks, self._reused, self.free
         indexed = self._hash_to_block_id.get
         slru = self.cache_policy == "slru"
+        dedupe = self.dedupe
         unuse, add_free = self._used.remove, self._free.add
         cached = self._cached
         prev, nxt, end, times = cached.prev, cached.next, cached.end, cached.times
@@ -1023,6 +1075,7 @@ class RetainingBlockPool(BlockPool):
                     block.ref_count != 1
                     or block.hash == -1
                     or (slru and block_id in reused)
+                    or (dedupe and indexed(block.hash) != block_id)
                     or (
                         retain
                         and block.hash in retain

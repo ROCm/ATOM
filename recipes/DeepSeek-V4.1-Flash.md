@@ -226,6 +226,11 @@ python3 -m atom.entrypoints.openai_server \
 `--max-num-seqs` counts per DP rank. If the image's mori loads only
 `libamd_smi.so.<N>`, point `MORI_AMD_SMI_PATH` at it.
 
+DP attention shares Engram tables through memfd by default. These tables
+remain userptr-backed and page migration can still evict GPU queues, even
+when other pinned host allocations use GTT. Set `ATOM_ENGRAM_DP_IPC=1` on
+every DP rank to opt into GTT-backed table sharing through ROCr IPC.
+
 Validation on MI455X, GSM8K 3-shot on the full test set (`lm_eval
 local-completions`, `num_concurrent=32`):
 
@@ -391,13 +396,12 @@ DSpark proposer of a served step
   shared experts' FP8 planes (~0.4 GB). With the full embedding table and the LM
   head copies, the tensors derived from the weights take 4.43 GiB at TP4 with BF16
   KV. All of it is allocated after the KV cache is sized, outside its budget.
-- **Host memory.** On a ROCm runtime older than 10.3, start ATOM with
-  `HSA_USERPTR_FOR_PAGED_MEM=0 HSA_SVM_FOR_PAGED_MEM=0`: without them,
-  migrations of paged host memory evicted the GPU queues on gfx1250 (stalls,
-  and hangs of the persistent kernel). ATOM sets neither. Leave them
-  unset on ROCm 10.3, whose ROCr loads no code object with the first at `0`
-  (seen on MI355X, see
-  [environment_variables.md](../docs/environment_variables.md)).
+- **Host memory.** ATOM defaults `HSA_USERPTR_FOR_PAGED_MEM` and
+  `HSA_SVM_FOR_PAGED_MEM` to `0` before spawning native GPU workers when
+  neither is set. Both settings select GTT for paged host allocations.
+  With userptr backing, page migration evicted GPU queues on
+  gfx1250 and could stall or hang the persistent kernel. See
+  [environment_variables.md](../docs/environment_variables.md).
 - **Steps it does not serve** take the production path. Top-k, a table or index
   bound and a request count between two capture sizes log why once per kind
   (`not served (...)`), a width without objects logs `no prebuilt objects`; the

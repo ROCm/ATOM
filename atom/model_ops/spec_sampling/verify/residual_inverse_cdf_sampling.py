@@ -49,7 +49,7 @@ from atom.model_ops.spec_sampling.verify.residual_mass import (
     readlane_f64,
     relu,
 )
-from atom.mono.device.lane_max import block_folds, lane_max, lane_min
+from atom.mono.device.lane_max import block_folds, intrinsic_lane_max, lane_min
 from atom.mono.device.ops import (
     block_excl_scan,
     hw_exp2,
@@ -69,7 +69,7 @@ def _block_min_first_max_last(first_last_ptr, first, last, lane, wave):
     ``last`` (`lane_max.block_folds`); ``first_last_ptr`` needs 2
     `cta_waves` words."""
     return block_folds(
-        [lane_min(first), lane_max(last)],
+        [lane_min(first), intrinsic_lane_max(last)],
         [fx.min, fx.max],
         lane,
         wave,
@@ -161,7 +161,7 @@ def _locate_tile(
     ]
     first = lane_min(fold_groups(fx.min, passed))
     with_mass = [(m > 0.0).select(t, Int32(-1)) for m, t in zip(masses, tiles)]
-    last = lane_max(fold_groups(fx.max, with_mass))
+    last = intrinsic_lane_max(fold_groups(fx.max, with_mass))
     tile = uniform(_inverse_cdf_id(first, last))
     mass_before_tile = Float64(0.0)
     if tile >= 0:
@@ -181,9 +181,10 @@ def _mark_q_candidates_in_tile_bitmap(
     shard's end is never read. An entry off the tile issues no atomic:
     same-word LDS atomics serialize."""
     tile_first, tile_ids = tile
+    entries_in_count = count - tid * q_entries_per_thread
     for k in range_constexpr(q_entries_per_thread):
         at = ids[k] - tile_first
-        if (tid * q_entries_per_thread + k < count) & (at >= 0) & (at < tile_ids):
+        if (entries_in_count > k) & (at >= 0) & (at < tile_ids):
             fx.llvm.atomic_or(
                 lds.candidate_bitmap.ptr + (at >> 5),
                 Int32(1) << (at & 31),
@@ -263,18 +264,13 @@ def _inverse_cdf_in_tile(lds, token_logits, tile, target_mass, q_candidates, ctx
     ids, one half word of the tile's bitmap. Its logits go out first; with
     ``mark_q_candidates`` every thread then marks its stored ``ids`` below
     ``count`` in the tile (`_mark_q_candidates_in_tile_bitmap`), one barrier
-    before the bitmap is read."""
-    token_logits_base, vocab_shard_stride, m, scale, floor_key = token_logits
+    before the bitmap is read. ``token_logits``: the token's logits (a
+    reader of `logits.StepTokenLogits`' methods), its raw max, scale and
+    floor key."""
+    token_logits, m, scale, floor_key = token_logits
     ids, count, mark_q_candidates = q_candidates
     tid, lane, wave, q_entries_per_thread, geometry, fmt = ctx
-    read = tile_read(
-        token_logits_base,
-        tile,
-        geometry,
-        vocab_shard_stride,
-        geometry.vocab_size,
-        fmt,
-    )
+    read = tile_read(token_logits, tile, geometry, geometry.vocab_size, fmt)
     packed_logits, k0 = tile_words(read, tid, fmt)
     first_id = read.first + k0
     if mark_q_candidates:
@@ -399,7 +395,7 @@ def sample_residual_or_bonus_token(
     else:
         sampled_id = _inverse_cdf_in_tile(
             lds,
-            (*token_logits, row_max, scale, floor_key),
+            (token_logits, row_max, scale, floor_key),
             tile,
             target_mass_off_q_candidates - mass_before_tile,
             (ids, count, mark_q_candidates),

@@ -30,6 +30,11 @@ REPLAY_PAGE_CODEC_ID = "v41-replay-page-v1"
 # Kimi-K3: dense KV chunks (MLA rows, K3.1's DSA index) plus KDA checkpoint
 # images (`mooncake_store.state_tier`), so its KV is never read without its state.
 KIMI_K3_CODEC_ID = "kimi-k3-dense-state-v1"
+# Muse Spark with its DFlash2 draft's window kept as per-request rings: the target's
+# complete PAGE regions without the draft's, and the ring as a state-tier image
+# (`mooncake_store.state_tier`). A paged-draft Muse stays on the dense codec, so
+# neither reads the other's objects.
+MUSE_STATE_CODEC_ID = "muse-page-regions-draft-ring-v1"
 
 CodecBuilder = Callable[[Any, Any, int | None, bool], Any]
 
@@ -102,11 +107,38 @@ def _kimi_k3_codec_id(_config: Any) -> str:
     return KIMI_K3_CODEC_ID
 
 
+def _muse_codec_id(_config: Any) -> str:
+    return MUSE_STATE_CODEC_ID
+
+
+def _build_muse(
+    _kv_caches: Any,
+    transfer_tensors: Any,
+    num_blocks: int | None,
+    _permit_per_request_state: bool,
+) -> Any:
+    """The target's PAGE regions with the draft's ring left to the state tier.
+
+    The layout is chosen only for a draft window kept as state, whose ring the
+    runner publishes as slot regions. Without them this server's draft is paged
+    (or the layout was forced): its PAGE regions would ride in these bytes under
+    the ring's codec id, so it is refused rather than stored.
+    """
+    if transfer_tensors is None or not getattr(transfer_tensors, "slot_regions", ()):
+        raise ValueError(
+            "the Muse layout stores a draft window kept as per-request state, "
+            "but this server publishes no ring"
+        )
+    return pure_page_codec(transfer_tensors.without_slots(), num_blocks)
+
+
 STORE_LAYOUTS: dict[str, StoreLayout] = {
     "dense": StoreLayout(_dense_codec_id, _build_dense),
     # The dense codec skips the KDA slots the K3 worker's state tier moves.
     "kimi_k3": StoreLayout(_kimi_k3_codec_id, _build_dense),
     "m3": StoreLayout(_m3_codec_id, _build_m3),
+    # Muse Spark's draft ring is the state tier's, as M3's draft window is.
+    "muse": StoreLayout(_muse_codec_id, _build_muse),
     "dsv41": StoreLayout(_replay_codec_id, _build_replay_pages),
 }
 
@@ -183,6 +215,7 @@ def check_store_engine(
 __all__ = [
     "DENSE_CODEC_ID",
     "KIMI_K3_CODEC_ID",
+    "MUSE_STATE_CODEC_ID",
     "REPLAY_PAGE_CODEC_ID",
     "STORE_LAYOUTS",
     "StoreLayout",

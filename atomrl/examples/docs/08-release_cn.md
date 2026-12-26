@@ -21,7 +21,7 @@ bash examples/run.sh prepare 1        # 模型与数据，只需一次（§8.4.3
 bash examples/run.sh 1                # 跑例子 1，并按 §8.5.1 自动判定
 ```
 
-这个镜像由本仓库构建（§8.4.2 是在本地构建同一个镜像的步骤）。换例子只改最后那个数字；`bash examples/run.sh suite --tier t1` 依次跑完全部八个。
+示例默认使用 261125。第 8.4.2 节还说明了如何用当前检出的代码和 261209b 的依赖（AITER 升至 `9afd8548`）在本地构建镜像。换例子只改最后那个数字。`bash examples/run.sh suite --tier t1` 依次跑完所有 t1 例子：八个 DAPO 例子、单节点 fully async 与 SDDD 冒烟、快速上手，以及各用自己镜像的插件例子；`bash examples/run.sh list` 列出每个例子的档位。
 `examples/run.sh` 是本仓库所有示例共用的启动器，完整说明见
 [harness/README.md](../harness/README.md)。
 
@@ -55,26 +55,33 @@ docker run --rm --entrypoint /bin/bash rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.
 ```
 
 `ATOM_COMMIT` 是构建该镜像时本仓库的提交。ATOM、AtomRL、Lumen 在 `/opt/atomrl/ATOM` 下，aiter 在
-`/opt/atomrl/aiter`；`run.sh` 把你的 checkout 挂到 `/opt/atomrl/ATOM/atomrl`。
+`/app/aiter-test`。
+`run.sh` 将本地的 `atomrl/` 挂载到 `/opt/atomrl/ATOM/atomrl`。
 
 §8.5.1 的参考值最初是在旧版 Lumen-RL release 镜像上测得。该私有镜像仅作为历史来源记录，
 不属于公开复现流程。
 
 ### 8.1.1 版本固定
 
-release 构建从当前 checkout 复制 ATOM、AtomRL 与 Lumen。AITER 和 MORI 则使用
-`release/versions.env` 中固定的官方 ROCm 仓库 commit。因此一个结果由镜像 digest
-和当前 checkout commit 共同确定；每次运行都会打印两者。
+默认使用 261125 镜像时，`run.sh` 挂载本地的 AtomRL 和其中的 Lumen。
+ATOM 来自镜像，可通过 `--atom-src` 指定其他检出版本。
 
-| 组件 | 仓库 | 分支 | Commit |
+新构建采用
+[`release/versions.env`](../../release/versions.env) 中固定的 261209b 依赖，其中 AITER
+升至 `9afd8548`（ROCm/aiter#9702），构建时就地更新底座镜像中的 AITER 检出。
+ATOM、AtomRL 和 Lumen 来自当前检出的代码，MORI 由底座镜像提供。
+
+**使用默认 261125 镜像时的组件来源**
+
+| 组件 | 仓库 | 来源 | 版本 |
 |---|---|---|---|
-| ATOM + AtomRL | 当前仓库 | 当前分支 | 你的 checkout |
-| Lumen | `atomrl/lumen` | 内置 | 当前 checkout |
+| ATOM | `ROCm/ATOM` | 261125 镜像内置 | `4f40b7e87` |
+| AtomRL | `atomrl/` | 本地挂载 | 当前 checkout |
+| Lumen | `atomrl/atomrl/lumen` | 随 AtomRL 挂载 | 当前 checkout |
 | AITER | `ROCm/aiter` | detached | `c813348adc36` |
 | MORI | `rocm/atom-dev:vllm-v0.31.0-nightly_20261119` | 已安装包 | `amd_mori_nightly 1.2.6.dev20261119` |
 
-两个外部依赖都会先按 SHA checkout，再初始化其 submodule。Docker build 参数可以显式
-覆盖仓库或 SHA；默认值不会跟随可变的 `main` 或 `HEAD`。
+两个镜像各自的测试范围和结果见[验证记录](../../release/VALIDATION.md)。
 
 ⚠️ **自行替换 ATOM 需要两项由 AtomRL 主动给出、而非从 ATOM 继承的设置**：
 
@@ -92,20 +99,20 @@ release 构建从当前 checkout 复制 ATOM、AtomRL 与 Lumen。AITER 和 MORI
   判断这个变量是否生效要看 `chi2_token`。ATOM 自身的修复尚未进入所钉的提交，进了即可去掉。
 
 两项对早于相应字段的 ATOM 构建都是空操作。
-具体的报错形态与原因见 [`release/versions.env`](../../release/versions.env) 的注释。
+`ATOM_FORCE_ATTN_TRITON` 的报错形态与原因见 [`release/VALIDATION.md`](../../release/VALIDATION.md)；
+`cudagraph_mode=FULL` 的失败见 [`atom_ray_server.py`](../../atomrl/engine/inference/atom_ray_server.py) 中 `_pin_cudagraph_mode` 的说明。
 
 sleep **不再钉**，跟随 ATOM 自己的默认，即释放 rollout 的权重、图和 KV 池。
 AtomRL 原先在这里强制 `sleep_keeps_memory_resident=true`，该 pin 已于 2026-09-16
 移除——它所防的那个故障已经不再复现。释放的代价是每步多一次图重捕获，约 1 秒（2–3%），
 不影响已发布的参考值。
 
-底座镜像是已发布的 `rocm/atom-dev:vllm-v0.31.0-nightly_20261119`，其中 PyTorch 为
+261125 使用的底座镜像为 `rocm/atom-dev:vllm-v0.31.0-nightly_20261119`，其中 PyTorch 为
 `2.10.0+rocm7.2.4`，vLLM 为
 `0.31.1.dev0+gdb9527a46.d20261119.rocm724`。验证过的附加版本为
 NVIDIA megatron-core `0.18.2`、ROCm Apex `daed8525`、ROCm
 TransformerEngine `6e541a10` 和 flash-attention `2.8.3`（CK，对着镜像的 torch 编译）。261125 上 base 自带的 Apex 1.10.0 挡住了 `daed8525`，
 实际 import 的是前者（[VALIDATION](../../release/VALIDATION.md)）。
-完整清单见 [`release/versions.env`](../../release/versions.env)。
 
 容器启动时会打印这四棵源码树各自的 HEAD。验证软件栈：
 
@@ -261,7 +268,7 @@ rocm-smi --showmeminfo vram | grep -i used      # 宿主机上直接可用
 docker pull rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261125
 ```
 
-`run.sh` 默认用的就是它。也可以从本仓库自行构建同一个镜像，下面就是全部步骤：
+本地构建使用当前检出的代码和 [`release/versions.env`](../../release/versions.env) 中固定的依赖，即 261209b 的依赖，其中 AITER 升至 `9afd8548`。
 
 ```bash
 git clone -b main https://github.com/ROCm/ATOM.git
@@ -394,9 +401,8 @@ atomrl/output/regression/<时间戳>-<id>/             # summary.json、summary.
 
 站点文件没有设置 `data_root` 时，取环境变量 `DATA_ROOT`。
 
-镜像里的其他源码树也是 editable 安装。`--atom-src` 会把一份 ATOM 挂到镜像里那份之上；
-但与 AtomRL 不同，ATOM、Lumen、aiter 正是参考值所固定的东西，换了之后的结果就不能再与
-§8.5.1 比较。
+启动器一起挂载 AtomRL 和其中的 Lumen，`--atomrl-src` 同时指定两者的源码。
+默认使用镜像中的 ATOM，传入 `--atom-src` 可以替换它。与 §8.5.1 对比时请记录各自的源码版本。
 
 ### 8.4.5 不用启动器的手工命令
 

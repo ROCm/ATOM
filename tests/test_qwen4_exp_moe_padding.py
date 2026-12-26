@@ -255,6 +255,8 @@ def test_bf16_mtp_loads_shared_slot_using_draft_policy(
     hf = SimpleNamespace(
         num_experts=routed, num_hidden_layers=48, hidden_size=hidden, vocab_size=32
     )
+    # The drafter reads the TP size for `draft_prefill_attends_selected_rows_only`; no TP group here.
+    monkeypatch.setattr(impl.mtp, "get_tensor_model_parallel_world_size", lambda: 1)
     model = impl.mtp.Qwen4ExpMTP(SimpleNamespace(hf_config=hf))
     assert model.fused_shared_experts == 1
     assert model.disable_fused_shared_loading is False

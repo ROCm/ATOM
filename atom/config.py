@@ -986,9 +986,9 @@ def _load_hf_config(model: str, trust_remote_code: bool) -> PretrainedConfig:
             hf_config.architectures = original_arch
         flatten_dsa_config(hf_config)
         # Propagate top-level token IDs if missing in text config
-        for field in ("bos_token_id", "eos_token_id", "pad_token_id"):
-            if getattr(hf_config, field, None) is None and field in config_dict:
-                setattr(hf_config, field, config_dict[field])
+        for token_key in ("bos_token_id", "eos_token_id", "pad_token_id"):
+            if getattr(hf_config, token_key, None) is None and token_key in config_dict:
+                setattr(hf_config, token_key, config_dict[token_key])
         if not hasattr(hf_config, "text_config"):
             hf_config.text_config = hf_config
         # Store full multimodal config (with vision_config) for vision encoder init
@@ -1029,9 +1029,9 @@ def _load_hf_config(model: str, trust_remote_code: bool) -> PretrainedConfig:
         # source-specific fields would be dropped. Re-inject them so V4-only
         # attrs (compress_ratios, num_hash_layers, hc_mult, swiglu_limit, ...)
         # remain accessible via getattr(hf_config, field) downstream.
-        for field, value in config_dict.items():
-            if not hasattr(hf_config, field):
-                setattr(hf_config, field, value)
+        for key, value in config_dict.items():
+            if not hasattr(hf_config, key):
+                setattr(hf_config, key, value)
         return hf_config
     try:
         hf_config = AutoConfig.from_pretrained(
@@ -1379,6 +1379,7 @@ _STANDALONE_DSPARK_ARCHS: frozenset[str] = frozenset(
         "DSparkMiniMaxDraftModel",
         "K3DSparkGQAModel",
         "K3DSparkGQASWAModel",
+        "DFlash2DraftModel",
     }
 )
 # Where the standalone drafts name each field ATOM reads, in lookup order:
@@ -1865,10 +1866,13 @@ class DSparkConfig:
         graphs at warmup). Without an explicit profile, use the synthetic stub.
       - calibration_profile: JSON file containing model/runtime-bound SPS and
         STS measurements. Takes precedence over automatic calibration.
-      - draft_window_state: keep a sliding-window draft's KV (MiniMax-M3.1's)
-        as one ring per request, held as per-request state, instead of pages
-        beside the target's (`atom/spec_decode/draft_window.py`). Both sides of
-        a P/D pair set it.
+      - draft_window_state: keep a sliding-window draft's KV (MiniMax-M3.1's,
+        Muse Spark's) as one ring per request, held as per-request state,
+        instead of pages beside the target's (`atom/spec_decode/draft_window.py`).
+        Both sides of a P/D pair set it. Unset, Muse Spark's draft keeps its ring
+        wherever nothing refuses it (P/D, LMCache and pipeline parallelism under
+        an offload tier do; the Mooncake Store moves the ring) and MiniMax-M3.1's
+        keeps pages; false keeps pages for either.
     """
 
     confidence_schedule: bool = False
@@ -1881,7 +1885,7 @@ class DSparkConfig:
     # Native V4.1 draft attention: fp8 reads MXFP8 windows with OPUS A8W8;
     # auto retains the existing BF16 path, independently of target CSA precision.
     draft_kv_dtype: str = "auto"
-    draft_window_state: bool = False
+    draft_window_state: bool | None = None
 
     def __post_init__(self):
         if self.draft_kv_dtype not in ("auto", "fp8"):
@@ -1942,6 +1946,15 @@ class DSparkConfig:
         return cls(**cfg)
 
 
+EPLB_COMMUNICATORS = (
+    "rccl",
+    "mori_io_fabric",
+    "mori_io_rdma",
+    "mori_cco",
+    "symm_mem",
+)
+
+
 @dataclass
 class EPLBConfig:
     """EPLB sub-config (vLLM-style: enable + config object)."""
@@ -1978,6 +1991,23 @@ class EPLBConfig:
     # the target's rebalance points; a permutation of the draft's experts over
     # its slots (the draft keeps no redundant slots).
     include_draft_layers: bool = False
+    # Expert weight migration transport backend:
+    #   "rccl"           -> torch.distributed batch_isend_irecv on a dedicated
+    #                       RCCL migration group (default, synchronous only)
+    #   "symm_mem"       -> automatic MoRI symmetric-memory selection:
+    #                       mori_cco -> mori_io_fabric -> mori_io_rdma
+    #   "mori_cco"       -> MoRI CCO symmetric window (DevCommHandle flat LSA VA
+    #                       batched Triton peer-pointer P2P copy, single LSA/fabric)
+    #   "mori_io_fabric" -> MoRIIO BackendType.FABRIC over fabric_alloc
+    #                       symmetric VMM buffers (intra-node & cross-node
+    #                       Helios scale-up fabric)
+    #   "mori_io_rdma"   -> MoRIIO BackendType.RDMA sender-push batch_write over
+    #                       a single pre-registered staging slab (IB/RoCE)
+    communicator: str = "rccl"
+    # Run expert weight transfers on a background thread/stream (one layer per
+    # step) and commit in-place on the main thread. Requires a non-RCCL
+    # communicator ('symm_mem', 'mori_cco', 'mori_io_fabric', or 'mori_io_rdma').
+    use_async: bool = False
 
     def __post_init__(self):
         self.load_window_size = int(self.load_window_size)
@@ -2026,6 +2056,20 @@ class EPLBConfig:
                 "eplb.include_draft_layers must be true or false, got "
                 f"{self.include_draft_layers!r}"
             )
+        self.communicator = str(self.communicator).lower().strip()
+        assert self.communicator in set(EPLB_COMMUNICATORS), (
+            f"eplb.communicator must be one of {EPLB_COMMUNICATORS}, "
+            f"got {self.communicator!r}"
+        )
+        if not isinstance(self.use_async, bool):
+            raise TypeError(
+                f"eplb.use_async must be true or false, got {self.use_async!r}"
+            )
+        assert not (self.use_async and self.communicator == "rccl"), (
+            "eplb.use_async=True cannot run with communicator='rccl' "
+            "(background RCCL P2P collides with forward collectives / HIP graphs); "
+            "use 'symm_mem', 'mori_cco', 'mori_io_fabric', or 'mori_io_rdma'."
+        )
 
     @classmethod
     def from_dict(cls, cfg: dict | None) -> "EPLBConfig":
@@ -2535,6 +2579,33 @@ def _dwdp_gfx() -> str:
     return get_gfx_runtime()
 
 
+def is_muse_spark_hf(hf_config) -> bool:
+    """Whether ``hf_config`` describes a Muse Spark model."""
+    return getattr(hf_config, "model_type", "") in (
+        "muse_spark",
+        "muse_spark_text",
+    ) or "MuseSparkForConditionalGeneration" in (
+        getattr(hf_config, "architectures", None) or ()
+    )
+
+
+def _muse_attn_backend_hash_factor(backend: str, hf_config):
+    """Compile-hash factor for ``Config.muse_attn_backend``.
+
+    Keyed for Muse Spark models (their attention path depends on it) and for
+    any explicit non-default backend; a non-Muse model on the default ``auto``
+    keeps its existing cache hash so unrelated compile caches do not invalidate."""
+    if backend == "auto":
+        if hf_config is None:
+            # Before hf_config is populated we cannot tell a non-Muse model
+            # apart from a Muse one: keep the factor rather than risk a stale
+            # non-Muse artefact for Muse.
+            return ("muse_attn_backend", backend)
+        if not is_muse_spark_hf(hf_config):
+            return None
+    return ("muse_attn_backend", backend)
+
+
 @dataclass
 class Config:
     model: str
@@ -2561,6 +2632,22 @@ class Config:
     # (models/deepseek_v41/bounded_replay.py). On by default;
     # --no-decoder-swa-bounded-replay turns it off. No effect on other models.
     enable_decoder_swa_bounded_replay: bool = True
+    # Muse Spark hybrid KV: the sliding-window layers keep only their window in a small second pool (atom/model_engine/swa_window.py).
+    # On by default where it applies (swa_hybrid_reason says why not); --no-muse-swa-hybrid-kv forces the single-pool layout.
+    muse_swa_hybrid_kv: bool = True
+    # Muse Spark gfx950 FP8 attention backend: "auto" (FlyDSL when available and eligible, else the Triton/Gluon path),
+    # "flydsl" (FlyDSL only) or "legacy" (Triton/Gluon path, A/B control).
+    muse_attn_backend: str = "auto"
+    # With that layout, the unified pool: the windows a finished request leaves for its conversation's next turn are kept as checkpoints in the paged
+    # pool (PAGE units that compete with the prefix cache's blocks in one LRU) instead of as retained tails the SWA pool is sized for; the SWA pool then
+    # only serves the running requests (model_engine/swa_window_checkpoint.py). On by default where the hybrid layout applies; --no-swa-window-checkpoint keeps retained tails.
+    swa_window_checkpoint: bool = True
+    # With that checkpoint and the Mooncake Store offload, the SWA tails the Store keeps beside the KV chunks are read out of the window images in the paged pool
+    # (kv_transfer/offload/muse_swa.py) instead of out of window pages the SWA pool keeps pinned for each save: the pool then reserves no holds. On with the
+    # checkpoint; --no-swa-tail-from-image keeps the held windows. No effect without --swa-window-checkpoint.
+    swa_tail_from_image: bool = True
+    # `PagedStateCheckpointSpec` of those checkpoints: the runner sizes it, `EngineCore` carries it to the scheduler (None: no checkpoints).
+    swa_window_checkpoint_spec: Any = None
     # The fewest rows the forward that finishes a prompt runs: one that resumes
     # closer to the prompt's end starts that much earlier, recomputing rows
     # the cache already holds (`BlockManager.replay_start`). Set by the model,
@@ -3491,6 +3578,11 @@ class Config:
         elif isinstance(self.kv_transfer_config, dict):
             _check_connector_settings(self.kv_transfer_config)
         self.dspark.validate_draft_window(self)
+        from atom.spec_decode.draft_window import ring_checkpoint_interval
+
+        self.state_checkpoint_interval_tokens = ring_checkpoint_interval(
+            self, self.state_checkpoint_interval_tokens
+        )
         # after the CLI's JSON string ("{}" when unset) is parsed: the string
         # itself is truthy
         self.mono_poll_sleep_units = _resolve_mono_poll_sleep_units(
@@ -3874,6 +3966,15 @@ class Config:
                 spec.draft_kv_dtype != self.kv_cache_dtype
                 and self.kv_transfer_config
                 and not (is_m3 and draft_owns_kv_pool(self) and draft_dtype_moves(self))
+                and not (
+                    "DFlash2DraftModel"
+                    in getattr(spec.draft_model_hf_config, "architectures", ())
+                    and self.kv_cache_dtype == "fp8"
+                    and spec.draft_kv_dtype == "bf16"
+                    and draft_owns_kv_pool(self)
+                    and self.kv_transfer_config.get("kv_connector") == "mooncake_store"
+                    and self.kv_transfer_config.get("kv_role") == "offload"
+                )
             ):
                 # Not verified: no other KV connector or offload path (save,
                 # restore, P/D transfer) has run with a draft whose dtype differs
@@ -4508,6 +4609,13 @@ class Config:
         # graphs (early + late layers) instead of one; both compile under the
         # `backbone` tag, so the flag must key the artifacts.
         factors.append(getattr(self, "enable_decoder_swa_bounded_replay", True))
+        factors.append(getattr(self, "muse_swa_hybrid_kv", True))
+        muse_backend_factor = _muse_attn_backend_hash_factor(
+            getattr(self, "muse_attn_backend", "auto"),
+            getattr(self, "hf_config", None),
+        )
+        if muse_backend_factor is not None:
+            factors.append(muse_backend_factor)
         # The resolved layout changes traced Q-scale shapes and compressor
         # writes in both V4 and V4.1. Hash the same snapshot their caches use.
         if self.index_cache_layout is not None:

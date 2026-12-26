@@ -34,7 +34,7 @@ def _decode(sched, seed):
     [
         "_local_prefill_pending_work",
         "_can_admit_head_prefill",
-        "_estimate_prefill_chunk_cost",
+        "_estimate_prefill_work",
         "_admission_probe",
     ],
 )
@@ -65,7 +65,7 @@ def test_schedule_passes_reserved_limits_to_every_prefill_probe(monkeypatch, pro
     monkeypatch.setattr(sched, probe, checked)
     if probe != "_admission_probe":
         sched._local_prefill_coalescing = probe == "_local_prefill_pending_work"
-        sched.cost_balance = probe == "_estimate_prefill_chunk_cost"
+        sched.cost_balance = probe == "_estimate_prefill_work"
         sched.prefill_delayer = SimpleNamespace(
             protects_decode=lambda count: False,
             max_queue_ms=None,
@@ -95,7 +95,7 @@ def test_all_prefill_probes_protect_decode_pages(prefix):
     assert sched.block_manager.can_allocate_memoized(waiting) == 0
     sched.block_manager.reserved_decode_blocks = limits.reserved_decode_blocks
     assert sched._probe_hbm_prefix(waiting).num_cached_blocks == -1
-    assert not sched._can_admit_head_prefill()
+    assert not sched._can_admit_head_prefill(sched._prefill_limits())
     assert sched._probe_local_prefill_work(limits) == (False, 0, 0, False)
     assert sched._estimate_prefill_chunk_cost(limits) == 0
     # The prefix walk may stay cached; reservation-sensitive fit must not.

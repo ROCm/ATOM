@@ -12,7 +12,9 @@ block, the arguments or a ``uniform()`` value).
 
 - ``lane_max``: an Int32 (signed), Uint32 or Float32 (``arith.maximumf``: a NaN
   anywhere is the result, -0 below +0).
-- ``lane_min``: the wave's minimum of an Int32, by ``lane_max``;
+- ``intrinsic_lane_max``: ``lane_max`` without the asm, a Uint32 over a
+  wave64 by ``ops.wave_prefix_dpp``.
+- ``lane_min``: the wave's minimum of an Int32, by ``intrinsic_lane_max``;
 - ``lane_amax``: a Float32 known to be +0 .. +inf or a NaN with its sign bit
   clear (an absolute value, a select of one and 0.0, a scale), reduced as the
   Int32 of its bits: on that range the integer order is the float order, so
@@ -55,6 +57,7 @@ from atom.mono.device.ops import (
     read_lane_i32,
     traced,
     wave_of,
+    wave_prefix_dpp,
     xred,
     xshfl,
 )
@@ -118,15 +121,50 @@ def _wave_max_u32(v, wave_size):
             T.i32, [as_ir_value(fx.Int32(v))], _UMAX_DPP_ASM, "=v,0"
         ).result
         return fx.Uint32(read_lane_i32(r, wave_size - 1))
+    return _rotated_max_u32(v, wave_size)
+
+
+def _rotated_max_u32(v, wave_size):
+    """The wave's max of a Uint32 on a wave32, ``_wave_max_u32``'s and
+    ``_intrinsic_wave_max_u32``'s: the row rotations with an unsigned max,
+    then the swap."""
     for r in _ROTATIONS:
         v = fx.max(v, fx.Uint32(dpp_i32(fx.Int32(v), _ROW_ROR + r)))
     return _across_rows(v, wave_size)
+
+
+def _umax_bits(a, b):
+    """The unsigned max of two Int32 bit patterns, as an Int32."""
+    return fx.Int32(fx.max(fx.Uint32(a), fx.Uint32(b)))
+
+
+def _intrinsic_wave_max_u32(v, wave_size):
+    """``_wave_max_u32`` without its asm: on a wave64 the inclusive prefix max
+    of the row shifts and row broadcasts (``ops.wave_prefix_dpp``; a lane
+    shifted in from outside its row reads 0, the identity) read off the
+    wave's last lane, on a wave32 `_rotated_max_u32`."""
+    if wave_size == WAVE64:
+        prefix = wave_prefix_dpp(fx.Int32(v), _umax_bits, wave_size)
+        return fx.Uint32(read_lane_i32(prefix, wave_size - 1))
+    return _rotated_max_u32(fx.Uint32(v), wave_size)
 
 
 def lane_max(v, width: int | None = None, wave_size: int | None = None):
     """Max of v over each aligned group of ``width`` lanes (a power of two,
     2 .. the wave, the wave by default), in every lane of the group. The
     whole wave only under wave-uniform control flow (see the module)."""
+    return _lane_max_by(_wave_max_u32, v, width, wave_size)
+
+
+def intrinsic_lane_max(v, width: int | None = None, wave_size: int | None = None):
+    """``lane_max`` without an asm: a Uint32 over the whole wave by
+    `_intrinsic_wave_max_u32`. Wave64 uses a DPP prefix reduction here.
+    `lane_max` retains the explicit wave reduction for its existing callers."""
+    return _lane_max_by(_intrinsic_wave_max_u32, v, width, wave_size)
+
+
+def _lane_max_by(wave_max_u32, v, width, wave_size):
+    """``lane_max`` with a Uint32 over the whole wave by ``wave_max_u32``."""
     wave_size = wave_of(wave_size)
     width = _group_width(width, wave_size)
     if width < wave_size:
@@ -134,14 +172,14 @@ def lane_max(v, width: int | None = None, wave_size: int | None = None):
     if isinstance(v, fx.Float32):
         return _wave_max_f32(v, wave_size)
     if isinstance(v, fx.Uint32):
-        return _wave_max_u32(v, wave_size)
+        return wave_max_u32(v, wave_size)
     return _wave_max_i32(fx.Int32(v), wave_size)
 
 
 def lane_min(v):
-    """The wave's minimum of an Int32: `lane_max` of its negation, negated
-    (one wave reduction)."""
-    return fx.Int32(0) - lane_max(fx.Int32(0) - v)
+    """The wave's minimum of an Int32: `intrinsic_lane_max` of its negation,
+    negated (one wave reduction)."""
+    return fx.Int32(0) - intrinsic_lane_max(fx.Int32(0) - v)
 
 
 def lane_amax(v, width: int | None = None, wave_size: int | None = None):

@@ -31,74 +31,184 @@ NUMA = "%s:" + str(1 << 25) + ":0"
 # per build: its builder, ABI, base key and one other value per field
 BUILDS = {
     "k1": (
-        k1.build_attn_pre, k1.ABI, k1.AttnPreBuild(tokens=12),
-        {"tokens": 24, "fold": False, "feeds_index": True, "index_fp4": True,
-         "aux": True, "tp": 2, "timeline": True, "diag_off": DIAG,
-         "tok_par": True, "normed_out": True, "kv_fp8": True,
-         "numa": NUMA % "lin", "shard": True, "embed_in": True, "tap_plane": 1},
+        k1.build_attn_pre,
+        k1.ABI,
+        k1.AttnPreBuild(tokens=12),
+        {
+            "tokens": 24,
+            "fold": False,
+            "feeds_index": True,
+            "index_fp4": True,
+            "aux": True,
+            "tp": 2,
+            "timeline": True,
+            "diag_off": DIAG,
+            "tok_par": True,
+            "normed_out": True,
+            "kv_fp8": True,
+            "numa": NUMA % "lin",
+            "shard": True,
+            "embed_in": True,
+            "tap_plane": 1,
+        },
     ),
     "k2a": (
-        k2a.build_attn_post, k2a.ABI, k2a.AttnPostBuild(tokens=12),
-        {"tokens": 24, "index_bound_max": 65536, "index_fp4": True, "index_mfma": True, "tp": 2,
-         "timeline": True, "diag_off": DIAG, "tok_par": True, "kv_fp8": True,
-         "numa": NUMA % "as", "attn_sel": False, "block_rows": 5,
-         "attn_mla_rowgroup": True, "ring_slots": 133},
+        k2a.build_attn_post,
+        k2a.ABI,
+        k2a.AttnPostBuild(tokens=12),
+        {
+            "tokens": 24,
+            "index_bound_max": 65536,
+            "index_fp4": True,
+            "index_mfma": True,
+            "tp": 2,
+            "timeline": True,
+            "diag_off": DIAG,
+            "tok_par": True,
+            "kv_fp8": True,
+            "numa": NUMA % "as",
+            "attn_sel": False,
+            "block_rows": 5,
+            "attn_mla_rowgroup": True,
+            "ring_slots": 133,
+        },
     ),
     "k2b": (
-        k2b.build_moe, k2b.ABI, MoeBuild(tokens=6, tp=1),
-        {"tokens": 12, "experts": 128, "topk": 3, "tp": 2, "timeline": True,
-         "diag_off": DIAG, "ug_groups": 1, "ep": 2, "dp_attention": True,
-         "numa": NUMA % "logit", "after_seam": True,
-         "own_routes": True},
+        k2b.build_moe,
+        k2b.ABI,
+        MoeBuild(tokens=6, tp=1),
+        {
+            "tokens": 12,
+            "experts": 128,
+            "topk": 3,
+            "tp": 2,
+            "timeline": True,
+            "diag_off": DIAG,
+            "ug_groups": 1,
+            "ep": 2,
+            "dp_attention": True,
+            "numa": NUMA % "logit",
+            "after_seam": True,
+            "own_routes": True,
+        },
     ),
     "k2": (
-        k2.build_layer_post, k2.ABI, k2.LayerPostBuild(tokens=12, tp=1),
-        {"tokens": 24, "index_bound_max": 65536, "index_fp4": True, "index_mfma": True, "experts": 128,
-         "topk": 3, "tp": 2, "timeline": True, "diag_off": DIAG, "ug_groups": 1,
-         "tok_par": True, "ep": 2, "moe_tp": 2, "kv_fp8": True,
-         "numa": NUMA % "as", "shard": True, "attn_sel": False,
-         "block_rows": 5,
-         "experts_mega": True, "attn_mla_rowgroup": True, "collapse_out": True,
-         "ring_slots": 133, "layout_index_bound": 1048576},
+        k2.build_layer_post,
+        k2.ABI,
+        k2.LayerPostBuild(tokens=12, tp=1),
+        {
+            "tokens": 24,
+            "index_bound_max": 65536,
+            "index_fp4": True,
+            "index_mfma": True,
+            "experts": 128,
+            "topk": 3,
+            "tp": 2,
+            "timeline": True,
+            "diag_off": DIAG,
+            "ug_groups": 1,
+            "tok_par": True,
+            "ep": 2,
+            "moe_tp": 2,
+            "kv_fp8": True,
+            "numa": NUMA % "as",
+            "shard": True,
+            "attn_sel": False,
+            "block_rows": 5,
+            "experts_mega": True,
+            "attn_mla_rowgroup": True,
+            "collapse_out": True,
+            "ring_slots": 133,
+            "layout_index_bound": 1048576,
+        },
     ),
     "cg": (
-        cg.build_col_gather, cg.ABI, cg.ColGatherBuild(rows=6),
+        cg.build_col_gather,
+        cg.ABI,
+        cg.ColGatherBuild(rows=6),
         {"rows": 12, "state": cg.State.SETTLE, "tp": 2, "taps": 2},
     ),
     "eg": (
-        eg.build_engram, eg.ABI, eg.EngramBuild(rows=6, tp=4, eps=1e-20),
+        eg.build_engram,
+        eg.ABI,
+        eg.EngramBuild(rows=6, tp=4, eps=1e-20),
         {"rows": 12, "tp": 2, "eps": 1e-6, "split": False, "mode": 2, "ctas": 128},
     ),
     "cp": (
-        cp.build_compress, cp.ABI,
+        cp.build_compress,
+        cp.ABI,
         cp.CompressBuild(
-            rows=6, ratio=2, eps=1e-6, k_eps=1e-6, page_rows=64, ring=7,
+            rows=6,
+            ratio=2,
+            eps=1e-6,
+            k_eps=1e-6,
+            page_rows=64,
+            ring=7,
             table_cols=8192,
         ),
-        {"rows": 12, "ratio": 1, "eps": 1e-5, "k_eps": 1e-5, "kv_fp8": True,
-         "timeline": True, "quarters": 2, "page_rows": 128, "ring": 6,
-         "table_cols": 4096},
+        {
+            "rows": 12,
+            "ratio": 1,
+            "eps": 1e-5,
+            "k_eps": 1e-5,
+            "kv_fp8": True,
+            "timeline": True,
+            "quarters": 2,
+            "page_rows": 128,
+            "ring": 6,
+            "table_cols": 4096,
+        },
     ),
     "dh": (
-        dh.build_draft_head, dh.ABI,
-        dh.DraftHeadBuild(requests=1, positions=5, vocab=2048, hidden=4096, rank_r=256),
-        {"requests": 2, "positions": 4, "vocab": 1024, "hidden": 2048,
-         "rank_r": 128, "tp": 2, "prefetch": 8, "from_state": True,
-         "gather_cols": True, "layer_pushes": True, "eps": 1e-5,
-         "confidence": True, "timeline": True, "ep": 2, "moe_tp": 2},
+        dh.build_draft_head,
+        # a race build takes the race's arguments too (``dh.RACE_ABI``)
+        dh.abi_for,
+        dh.DraftHeadBuild(
+            requests=1, positions=5, vocab_shard_size=2048, hidden=4096, rank_r=256
+        ),
+        {
+            "requests": 2,
+            "positions": 4,
+            "vocab_shard_size": 1024,
+            "hidden": 2048,
+            "rank_r": 128,
+            "tp": 2,
+            "prefetch": 8,
+            "from_state": True,
+            "reuse_weight": False,
+            "gather_cols": True,
+            "layer_pushes": True,
+            "eps": 1e-5,
+            "confidence": True,
+            "timeline": True,
+            "ep": 2,
+            "moe_tp": 2,
+            "race": True,
+            "greedy_eps": 1e-5,
+        },
     ),
     "dc": (
-        dc.build_draft_ctx, dc.ABI,
+        dc.build_draft_ctx,
+        dc.ABI,
         dc.DraftCtxBuild(rows=6, tp=8, mnorm_eps=1e-20, kv_eps=1e-20),
-        {"rows": 12, "tp": 4, "mnorm_eps": 1e-6, "kv_eps": 1e-6, "ep": 2,
-         "moe_tp": 2, "taps_from_peers": True},
+        {
+            "rows": 12,
+            "tp": 4,
+            "mnorm_eps": 1e-6,
+            "kv_eps": 1e-6,
+            "ep": 2,
+            "moe_tp": 2,
+            "taps_from_peers": True,
+        },
     ),
-}  # fmt: skip
+}
 CASES = [(b, f) for b, (_, _, _, other) in BUILDS.items() for f in sorted(other)]
 
 
 def _compile(build: str, key) -> None:
     builder, abi = BUILDS[build][:2]
+    if callable(abi):
+        abi = abi(key)
     with compile_only():
         builder(key)(*abi.zeros())
 
@@ -182,6 +292,9 @@ def test_one_field_changed_is_a_new_binary(cache, base_entries, build, name):
     if (build, name) == ("k1", "normed_out"):
         # an indexer layer's normed rows (``AttnPreBuild.normed_out``)
         base = dataclasses.replace(base, feeds_index=True)
+    if (build, name) == ("dh", "greedy_eps"):
+        # the greedy cut is the race's (`DraftHeadBuild.race`)
+        base = dataclasses.replace(base, race=True)
     if (build, name) == ("k1", "embed_in"):
         # layer 0 reads the embedding: it owes no post to fold
         base = dataclasses.replace(base, fold=False)
@@ -216,3 +329,67 @@ def test_moe_symbol_names_its_parallel_program(fields, tag):
     """A standalone K2b's symbol tells apart the programs its key does: the MoE
     TP under DP attention (``dtp``) is not the TP attention's (``tp``)."""
     assert MoeBuild(tokens=6, **fields).parallel == tag
+
+
+def test_a_head_task_is_one_race_tile():
+    """One task of the race head (one block) is one `race_sample` tile, where
+    the head draws `race_sample`'s ids bit for bit."""
+    from atom.model_ops.dspark_markov_stage1 import BLOCK_V
+
+    assert dh.RACE_TASK_ROWS == BLOCK_V
+
+
+def test_a_race_head_build_is_refused_where_it_cannot_race():
+    """A race build races one `race_sample` tile a task and sits outside DP
+    attention's layout: a shard of two blocks a task (DSv4.1 at TP2) and a DP
+    attention key are refused; the same keys without the race are not
+    refused for it. A K split the plain head takes, the race build does not."""
+    common = {"requests": 4, "positions": 5, "hidden": 4096, "rank_r": 256}
+    two_blocks = dict(vocab_shard_size=64640, tp=2, **common)
+    dp_attention = dict(vocab_shard_size=16160, tp=1, moe_tp=2, **common)
+    race_tp8 = dh.DraftHeadBuild(vocab_shard_size=16160, tp=8, race=True, **common)
+    assert race_tp8.blocks == 1 and race_tp8.refusal() is None
+    key = dh.DraftHeadBuild(race=True, **two_blocks)
+    assert key.blocks == 2
+    tile = "race: a task one race tile (race_sample's BLOCK_V = WAVES RG ids)"
+    assert key.refusal() == tile
+    assert dh.DraftHeadBuild(**two_blocks).refusal() is None
+    # DSv4.1 at TP8: its measured K split (``lm_head.tuning``) is the plain
+    # head's; a race build keeps a wave a row group, a task one tile
+    v41 = dict(two_blocks, vocab_shard_size=16160, tp=8, hidden=5120)
+    assert dh.DraftHeadBuild(**v41).k_split == 2
+    race_v41 = dh.DraftHeadBuild(race=True, **v41)
+    assert (race_v41.k_split, race_v41.task_rows) == (1, dh.RACE_TASK_ROWS)
+    assert race_v41.tasks == -(-16160 // dh.RACE_TASK_ROWS)
+    assert race_v41.refusal() is None
+    # ``race_reduce_rows`` publishes row r from CTA r: more rows than tasks (possible
+    # without ``from_state``, which refuses it itself) is refused
+    many_rows = dh.DraftHeadBuild(
+        requests=4, positions=5, vocab_shard_size=1024, hidden=256, rank_r=32, tp=2
+    )
+    assert many_rows.num_tokens > many_rows.tasks and many_rows.refusal() is None
+    assert (
+        dataclasses.replace(many_rows, race=True).refusal()
+        == "race: a row's record a CTA (``race_reduce_rows``)"
+    )
+    key = dh.DraftHeadBuild(race=True, **dp_attention)
+    assert key.peer.dp_attention
+    assert key.refusal() == "race: its records' rest past every tagged region, not DP's"
+    assert dh.DraftHeadBuild(**dp_attention).refusal() is None
+
+
+def test_a_race_head_holds_its_mailbox_contract():
+    """A race build's puts and polls are what `draft_head_regions` declares,
+    at DSv4.1's TP8 shard (the race's geometry: no K split)."""
+    from atom.models.deepseek_v41.mono import contract
+
+    key = dh.DraftHeadBuild(
+        requests=4,
+        positions=5,
+        vocab_shard_size=16160,
+        hidden=5120,
+        rank_r=256,
+        tp=8,
+        race=True,
+    )
+    contract.check_draft_head((key, None))

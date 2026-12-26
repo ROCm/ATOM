@@ -14,7 +14,7 @@
 # Starts from DAPO example 7 (dapo_qwen3moe_a3b_ray_megatron_verlref_4k_smoke.yaml:
 # megatron_native EP=8 with colocated rollout on one node) and spans it over two
 # nodes with the ATOM rollout, following NeMo-RL v0.8's grpo-qwen3-30ba3b-4n4g
-# recipe (the GB200 row with 16 GPUs):
+# recipe (16 GPUs):
 #   64 prompts x 32 generations = 2048 samples, one optimizer step per step,
 #   prompt + response <= 4096, T=1.0, top_p=1.0, Adam lr 3e-7 (50 warmup steps),
 #   wd 0.01, betas (0.9, 0.999), clip 1.0, symmetric PPO clip 0.2, no rollout IS

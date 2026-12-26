@@ -205,6 +205,7 @@ def test_tp2_large_batch_keeps_native_layers_and_mono_indexer(
     ids = torch.arange(rows)
     assert torch.equal(wrapped(ids, ids), ids + 1)
     assert raw.calls == [lazy.runner]
+
     layer._mono.ready.assert_not_called()
     layer._mono.runner.forward.assert_not_called()
     lazy.runner.begin_step.assert_called_once_with(rows, md.cache, md.step, "rows")
@@ -515,3 +516,32 @@ def test_dp_precompile_stops_at_dp_max_rows(monkeypatch):
         seen.clear()
         module.MonoIndexerModel(Model(), Model(), config(dp), key_plan(dp), object())
         assert seen == [[w for w in (6, 96, 192, 288, 384) if w <= widest]]
+
+
+def test_v41_picks_use_the_prepared_width_independently_of_the_layers(
+    dispatch_module, monkeypatch
+):
+    current = None
+    verify = dispatch_module.MonoVerifyHead(lambda: current)
+    hidden = torch.empty(12, 4)
+    assert verify.sample_token_ids(hidden) is None
+    current = SimpleNamespace(plan=SimpleNamespace(dp=1, max_rows=48), lm_head=None)
+    assert not verify.samples_top_p(12)
+
+    def layer_gate(*args, **kwargs):
+        pytest.fail("scheduled picks consulted the layer gate")
+
+    monkeypatch.setattr(dispatch_module, "step_supported", layer_gate)
+    prepared = set()
+    current.lm_head = SimpleNamespace(
+        serves=prepared.__contains__,
+        launch=lambda hidden: (
+            "picks" if hidden.is_contiguous() else pytest.fail("noncontiguous picks")
+        ),
+    )
+    assert verify.sample_token_ids(hidden) is None
+    prepared.add(12)
+    assert verify.sample_token_ids(hidden) == "picks"
+    assert verify.sample_token_ids(torch.empty(4, 12).T) == "picks"
+    assert verify.samples_top_p(12)
+    assert verify.sample_token_ids(hidden[:6]) is None

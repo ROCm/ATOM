@@ -267,28 +267,41 @@ def test_target_metadata_puts_match_the_reference_fill(prep_ops, batch):
 # The target and draft programs, at a small table width, with zero weights (what a step writes to the position cache
 # does not depend on them): each must leave the cache as ATOM's ``Qwen4ExpAttention._select_tokens`` would, i.e.
 # ``qsa_store_rows`` of ``canonical_rope_positions(positions)`` at the step's slots and nothing elsewhere.
+# The same step also runs on programs built for raw pages of every token (``ATOM_QSA_RAW_WINDOW=0``): the keys of the
+# groups the step completes, pooled from earlier tokens' distinct raw keys read back from a window that has wrapped
+# and holds a rejected draft's rows, must match theirs bitwise (the zero-centred key norm leaves them nonzero).
 
 BATCH, WIDTH, PAGES = 3, 16, 48
 TARGET_LAYER = 3  # a QSA layer
 UNWRITTEN = -7
+RAW_EARLIER = 7.0  # raw rows no step reads
+RAW_REJECTED = 50.0  # a rejected draft's raw rows (at and past the step's first row)
 # request 0 text, 1 an image request (its MRoPE offset), 2 padding (slots -1) over real pages
 CONTEXT, DELTA, PADDED = [130, 515, 300], [0, -300, 0], 2
 
 
 @pytest.fixture(scope="module")
 def programs():
-    """The target's QSA kernels and the drafter's, built for ``BATCH`` requests."""
+    """The target's QSA kernels and the drafter's, built for ``BATCH`` requests: with the default raw window, then
+    with raw pages of every token."""
     from atom.models.qwen38.mono import runner
     from atom.models.qwen38.mono.kernels.geometry import G
 
-    target = runner.Kernels("Qwen mono", ("qsa",), G)
-    target.build(BATCH, mono_config.SPEC, WIDTH)
-    draft = runner.Kernels("Qwen mono draft", ("mtp",), G)
-    for spec in (1, mono_config.SPEC):
-        draft.build(BATCH, spec, WIDTH)
+    def build():
+        target = runner.Kernels("Qwen mono", ("qsa",), G)
+        target.build(BATCH, mono_config.SPEC, WIDTH)
+        draft = runner.Kernels("Qwen mono draft", ("mtp",), G)
+        for spec in (1, mono_config.SPEC):
+            draft.build(BATCH, spec, WIDTH)
+        return target, draft
+
+    window = build()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("ATOM_QSA_RAW_WINDOW", "0")
+        full = build()
     # every weight arg's zeros: as large as the largest weight, the drafter's BF16 gate_up (routed + shared experts)
     zeros = torch.zeros((G.experts + 1) * 2 * G.moe_inter * G.hidden, dtype=torch.bfloat16, device="cuda")  # fmt: skip
-    return target, draft, zeros
+    return *window, zeros, *full
 
 
 def _zero_layer(programs, kernels, index, kind, spec):
@@ -301,17 +314,24 @@ def _zero_layer(programs, kernels, index, kind, spec):
     return layer
 
 
-def _pools(fp8, cached):
-    """A QSA layer's caches (``qsa_module``'s names); the position cache holds ``UNWRITTEN``."""
+def _pools(fp8, cached, raw):
+    """A QSA layer's caches (``qsa_module``'s names) over the raw cache ``raw``; the position cache holds
+    ``UNWRITTEN``."""
     kv = torch.zeros(PAGES, 64, 2, 256, device="cuda").to(
         torch.float8_e4m3fn if fp8 else torch.bfloat16
     )
     scale = torch.ones(PAGES, 64, 2, device="cuda") if fp8 else None
-    index = torch.zeros(PAGES, 64, 1, 128, dtype=torch.bfloat16, device="cuda")
+    compressed = torch.zeros(PAGES, 16, 1, 128, dtype=torch.bfloat16, device="cuda")
     rope = torch.full((PAGES, 64, 1, 3), UNWRITTEN, dtype=torch.int64, device="cuda")
-    return SimpleNamespace(k_cache=kv, v_cache=kv.clone(), k_scale_cache=scale, v_scale_cache=scale,
-                           raw_key_cache=index, compressed_key_cache=index[:, :16].contiguous(),
-                           rope_position_cache=rope if cached else None)  # fmt: skip
+    return SimpleNamespace(
+        k_cache=kv,
+        v_cache=kv.clone(),
+        k_scale_cache=scale,
+        v_scale_cache=scale,
+        raw_key_cache=raw,
+        compressed_key_cache=compressed,
+        rope_position_cache=rope if cached else None,
+    )
 
 
 def _addressing(spec):
@@ -324,6 +344,33 @@ def _addressing(spec):
     slots = table.long().gather(1, rows // 64) * 64 + rows % 64
     slots[PADDED], rows[PADDED] = -1, -1
     return table.cuda(), slots.reshape(-1).cuda(), rows.reshape(-1).cuda()
+
+
+def _earlier_raw(table, spec, raw_rows_per_page):
+    """The raw cache before the step (``raw_rows_per_page`` rows a page, token ``t`` in row ``t % raw_rows_per_page``): each request's
+    tokens before its step rows hold distinct keys (a window: its newest ``raw_rows_per_page`` of them), then a rejected
+    draft's ``RAW_REJECTED`` rows from its first step row on (in a window, over closed groups' rows); rows no step
+    reads ``RAW_EARLIER``."""
+    raw = torch.full(
+        (PAGES, raw_rows_per_page, 1, 128), RAW_EARLIER, dtype=torch.bfloat16
+    )
+    dims, table = torch.arange(128), table.cpu()
+    for b, context in enumerate(CONTEXT):
+        if b == PADDED:
+            continue
+        first = context - spec
+        for t in range(
+            0 if raw_rows_per_page == 64 else first - raw_rows_per_page, first + spec
+        ):
+            key = ((t * 37 + dims) % 61 - 30) / 16 if t < first else RAW_REJECTED
+            raw[table[b, t // 64], t % raw_rows_per_page, 0] = key
+    return raw.cuda()
+
+
+def _completed_keys(compressed, slots, rows):
+    """The ``index_cmp`` keys of the groups the step's rows complete (row ``4 g + 3``)."""
+    done = (slots >= 0) & (rows % 4 == 3)
+    return compressed[slots[done] // 64, rows[done] % 64 // 4]
 
 
 def _mrope(rows, shift):
@@ -345,24 +392,54 @@ def _atom_writes(cache, slots, positions):
 @pytest.mark.parametrize("cached", [True, False])
 def test_target_program_writes_the_rope_position_cache(programs, monkeypatch, cached):
     """``TargetRunner``'s verify step (``prep.VerifyPrep``'s ``rope_off``, then the QSA program); a text-only pool has
-    no position cache (the program writes nothing: address 0)."""
+    no position cache (the program writes nothing: address 0). Its raw-key window gives the keys raw pages of every
+    token give."""
+    pools, slots, rows, want = _target_step(programs[0], programs, monkeypatch, cached)
+    if cached:
+        assert torch.equal(pools.rope_position_cache, want)
+    assert torch.equal(pools.raw_key_cache, _window_writes(pools.before, slots, rows))
+    with monkeypatch.context() as mp:
+        mp.setenv("ATOM_QSA_RAW_WINDOW", "0")
+        full, *_ = _target_step(programs[3], programs, mp, cached)
+    _same_completed_keys(pools, full, slots, rows)
+
+
+def _same_completed_keys(window, full, slots, rows):
+    """The step's ``index_cmp`` over a raw window is the one over raw pages of every token, bitwise, and the keys of
+    the groups it completes are not zero (they pool earlier tokens' keys read back from the cache).
+    """
+    assert torch.equal(
+        window.compressed_key_cache.view(torch.int16),
+        full.compressed_key_cache.view(torch.int16),
+    )
+    keys = _completed_keys(window.compressed_key_cache, slots, rows)
+    if rows.numel() > BATCH:  # (one-row steps here complete none)
+        assert keys.numel() and keys.ne(0).any(-1).all()
+
+
+def _target_step(kernels, programs, monkeypatch, cached):
+    """``kernels``' verify step over ``_earlier_raw``: (pools, slots, rows, ATOM's position cache)."""
+    from atom.model_ops.qwen4_exp.qsa_cache_rules import qsa_raw_rows_per_page
     from atom.models.qwen38.mono import runner
     from atom.models.qwen38.mono.kernels.geometry import G
     from atom.models.qwen38.mono.kernels.prep import VerifyPrep
 
-    kernels, spec = programs[0], mono_config.SPEC
+    spec = mono_config.SPEC
     t = runner.TargetRunner.__new__(runner.TargetRunner)
     t.geo, t.kernels, t.ple_layers, t.prep = G, kernels, frozenset(), VerifyPrep(BATCH)
     t.layers = {TARGET_LAYER: _zero_layer(programs, kernels, TARGET_LAYER, "qsa", spec)}
     t.io = [torch.zeros(BATCH * spec, G.hc_width, dtype=torch.bfloat16, device="cuda") for _ in range(2)]  # fmt: skip
     kernels.io.update(x.data_ptr() for x in t.io)
-    pools = _pools(fp8=True, cached=cached)
+    table, slots, rows = _addressing(spec)
+    # Earlier steps' raw keys: the step's own (zero weights: zero keys) land only in its rows' window rows.
+    raw = _earlier_raw(table, spec, qsa_raw_rows_per_page(64, 4, spec - 1))
+    pools = _pools(fp8=True, cached=cached, raw=raw)
+    pools.before = raw.clone()
     t._gdn_layers, t._qsa_layers = {}, {TARGET_LAYER: pools}
     embedding = torch.zeros(8, G.hidden, dtype=torch.bfloat16, device="cuda")
     t.model = SimpleNamespace(model=SimpleNamespace(
         start_layer=TARGET_LAYER, end_layer=TARGET_LAYER + 1, hc_count=G.hc_count,
         config=SimpleNamespace(hidden_size=G.hidden), embed_tokens=SimpleNamespace(weight=embedding)))  # fmt: skip
-    table, slots, rows = _addressing(spec)
     positions = _mrope(rows, 0)
     fwd = _fwd(BATCH)
     fwd.kv_cache_data = {}
@@ -377,30 +454,55 @@ def test_target_program_writes_the_rope_position_cache(programs, monkeypatch, ca
     ids = torch.zeros(BATCH * spec, dtype=torch.int32, device="cuda")
     meta = t.step_meta(ids, positions, None, None)
     assert meta is not None
+    want = None
     if cached:
         want = _atom_writes(pools.rope_position_cache, slots, positions)
     t.forward(ids, meta)
     torch.cuda.synchronize()
-    if cached:
-        assert torch.equal(pools.rope_position_cache, want)
+    return pools, slots, rows, want
+
+
+def _window_writes(before, slots, rows):
+    """The raw cache ``before`` after a step of zero raw keys: token ``t`` of page ``p`` in row ``t % raw_rows_per_page`` of
+    ``p`` (``qsa_cache_rules.qsa_raw_rows_per_page``), padded rows nowhere.
+    """
+    raw_rows_per_page = before.shape[1]
+    want = before.clone().view(PAGES * raw_rows_per_page, 1, 128)
+    valid = slots >= 0
+    want[slots[valid] // 64 * raw_rows_per_page + rows[valid] % raw_rows_per_page] = 0
+    return want.view(PAGES, raw_rows_per_page, 1, 128)
 
 
 @pytest.mark.parametrize("spec", [1, mono_config.SPEC])
 def test_draft_program_writes_the_rope_position_cache(programs, monkeypatch, spec):
     """``DraftRunner.serve``'s step (``prep.draft_meta``'s ``rope_off``, then the MTP program; its RoPE table rows
-    start at position 1): ATOM's drafter positions are its cache rows + 1 (``EagleProposer``).
+    start at position 1): ATOM's drafter positions are its cache rows + 1 (``EagleProposer``). Its raw-key window
+    gives the keys raw pages of every token give.
     """
+    pools, slots, rows, want = _draft_step(programs[1], programs, monkeypatch, spec)
+    assert torch.equal(pools.rope_position_cache, want)
+    assert torch.equal(pools.raw_key_cache, _window_writes(pools.before, slots, rows))
+    with monkeypatch.context() as mp:
+        mp.setenv("ATOM_QSA_RAW_WINDOW", "0")
+        full, *_ = _draft_step(programs[4], programs, mp, spec)
+    _same_completed_keys(pools, full, slots, rows)
+
+
+def _draft_step(kernels, programs, monkeypatch, spec):
+    """``kernels``' draft step over ``_earlier_raw``: (pools, slots, rows, ATOM's position cache)."""
     from atom.model_ops.attentions.qwen4_exp_attn import Qwen4ExpQSAMetadata
+    from atom.model_ops.qwen4_exp.qsa_cache_rules import qsa_raw_rows_per_page
     from atom.models.qwen38.mono import draft_runner
     from atom.models.qwen38.mono.kernels.geometry import G
 
-    kernels = programs[1]
     d = draft_runner.DraftRunner.__new__(draft_runner.DraftRunner)
     d.geo, d.idx, d.kernels, d.checked = G, G.layers, kernels, set()
     d.layer = _zero_layer(programs, kernels, G.layers, "mtp", spec)
-    d.qsa = _pools(fp8=False, cached=True)
-    d.io = torch.zeros(BATCH, G.hc_width, dtype=torch.bfloat16, device="cuda")
     table, slots, rows = _addressing(spec)
+    raw = _earlier_raw(table, spec, qsa_raw_rows_per_page(64, 4, mono_config.SPEC - 1))
+    d.qsa = _pools(fp8=False, cached=True, raw=raw)
+    d.qsa.before = raw.clone()
+    d.io = torch.zeros(BATCH, G.hc_width, dtype=torch.bfloat16, device="cuda")
     positions = _mrope(rows, 1)
     qsa = Qwen4ExpQSAMetadata(
         table, slots, slots.clone(), torch.arange(BATCH, device="cuda").repeat_interleave(spec).int(), rows,
@@ -418,7 +520,7 @@ def test_draft_program_writes_the_rope_position_cache(programs, monkeypatch, spe
     with torch.inference_mode():  # (as ATOM's drafter runs)
         assert d.serve(model, positions, hidden, selected) is not None
     torch.cuda.synchronize()
-    assert torch.equal(d.qsa.rope_position_cache, want)
+    return d.qsa, slots, rows, want
 
 
 # ------------------------------------------------------------------ the PLE n-gram table in page-locked host memory

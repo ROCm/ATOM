@@ -23,7 +23,7 @@ def sample_slot(ctx):
     sampling, where the token samples within its top-p
     (``top_p_logits.samples_top_p``)."""
     p = ctx["key"]
-    r, j = ctx["t"] % p.rows, ctx["t"] // p.rows
+    r, j = ctx["t"] % p.num_tokens, ctx["t"] // p.num_tokens
     # the CTA's branch: one value for every thread
     t, top_p = (uniform_f32(v) for v in tl.row_sampling(ctx, r))
     if tl.samples_top_p(t, top_p, p.greedy_eps):

@@ -6,7 +6,7 @@ FlyDSL kernel of 1024-thread CTAs: from `markov_logits_and_tile_stats`' key
 and low planes and tile statistics, each token's q -- its top ids by bf16
 key, cut by the request's top-k and top-p -- stored (`SparseQStore`), and
 the token's draft sampled from exactly what was stored. Its host side, the
-forms a batch takes and their buffers, is in `dspark_markov_sample`
+forms a batch takes and their buffers, is in `markov_sample_launch`
 (`sample_args`).
 
 1. The token's max M, its lowest id, and ``Z = sum_t S_t exp2((m_t - M)
@@ -15,7 +15,8 @@ forms a batch takes and their buffers, is in `dspark_markov_sample`
    (`q_sample_device`).
 2. A deterministic token -- greedy, no store row, or M not finite -- drafts
    that id and, with a store row, stores the point mass on it.
-3. n = min(num_q_candidates, top-k, ids within `MAX_GAP` nats of M by key): the n largest
+3. n = min(num_q_candidates, top-k, ids within `q_sample_device.MAX_GAP`
+   nats of M by key): the n largest
    keys, equal keys lowest id first (`top_k_radix_select`), into slots in
    id order. A token of one CTA (``fused``) first selects its cap runs
    (`RUN_IDS` ids each) of the largest run maxima the same way
@@ -44,35 +45,47 @@ CTA a unit. A unit holds whole head blocks: it reads only its own
 statistics, and its waves' first pass counts under their blocks' maxima,
 before the token's is known (`top_k_radix_select.high_byte_cut` reads the
 counts under the token's). Each unit runs the first radix pass, then the
-second under the token's high digit, then stages its share of the n at its
-slots of the token with each entry's low half; steps 4 and 5 run over the n
-staged entries. In one launch (``split``) each unit reads every block's
+second under the token's high digit, then hands its share of the n over at
+its slots of the token with each entry's low half; steps 4 and 5 run over
+the n entries. In one launch (``split``) each unit reads every block's
 head of the token and merges them itself, the units hand each pass's
 histograms over as arrival-count words in the token's own buffer
-(`top_k_radix_select.hist_arrive`), and the CTA that stages the last unit
-(the token's counter) samples and zeroes the words.
+(`top_k_radix_select.hist_arrive`), each stages its entries as `sync.Mailbox`
+pairs of the launch's staging tag (the token's own, kept in its counter's
+line, `STAGING_TAG_WORD`), and the CTA that holds unit 0 samples the token
+from the n entries, each staged one polled by its own thread until it
+carries the tag (`token_entry`). Unit 0's entries are the token's first:
+where its own CTA holds it, that CTA, the sampler, keeps them in its threads
+and stages none (a rescue stages every unit it holds).
 
 A split CTA runs the units it holds (`queue.claim_unit`, the token's
 claim words, tag `CLAIMED`): its own, claimed past its first block's loads
-(`_heads_out`), unless another CTA claimed it first; then, as a rescue, any
+(`heads_out`), unless another CTA claimed it first; then, as a rescue, any
 unit whose words its first pass finds short and no CTA holding
 (`top_k_radix_select.arrived_unit_hists`), claimed and its first pass
 handed over before it waits again. So a CTA waits only on a unit some running CTA holds
 and puts each held unit's pass before its next wait: every wait ends
 whatever the GPU keeps resident, and a CTA whose unit was claimed from
-under it does nothing but finish. Each CTA adds its units and one
-`CTA_FINISH` to the token's counter once (`_finish`); the last to finish
-zeroes the counter and the claims, past every claim and read of them. A
-token not sampled waits on nothing: its CTAs give their claims back. On one
+under it does nothing but finish. The sampler's poll waits on entries
+alone, past its own wait on every unit's second pass: each unit's holder is
+then past its last wait and stages without another, so the poll ends too.
+Each CTA adds one to the token's counter once it is past every read of the
+token's words and its staging tag (`_finish`; the sampler's add issued past
+top-p, its return handed to every thread ahead of the q stores); the last
+to finish zeroes the counter, the claims and the arrival-count words
+and writes the tag back, every CTA past its reads of them: the sampler
+cannot zero the arrival-count words, a unit that stages no entry may
+still be reading them. A token not sampled waits on nothing and stages
+nothing: its CTAs give their claims back, its tag unmoved. On one
 GPU a batch whose units one launch cannot hold at once runs a CTA a token: its
 selection reads the run maxima and its candidate runs, not the whole plane,
 so a CTA holds any token: past `MAX_BLOCKS` head blocks (its build's
-``max_head_blocks``, `head_block_limit`) it merges its heads a wave's blocks a trip and reads its
-run maxima a segment a trip (`top_k_radix_select.PlaneSegments`), holding
-none of either. Over TP ranks each token is sampled on its owner
-rank, or on every rank for a batch the launch replicates, in
-`markov_sample_across_ranks`, which reads the fused form's pieces
-from here (`wave_head`, `lds_heads`, `selected_entry`, ...).
+``max_head_blocks``, `q_sample_device.head_block_limit`) it merges its heads
+a wave's blocks a trip and reads its run maxima a segment a trip
+(`top_k_radix_select.PlaneSegments`), holding none of either. Over TP ranks
+each token is sampled on its owner rank or, for a replicated launch, on
+every rank in `markov_sample_across_ranks`, through the same shared
+CTA-level steps (`q_sample_device`).
 
 The file runs past the 800-line soft ceiling: every launch form
 (`kernel_symbols.STAGES`) is one build of this one kernel, so its stages
@@ -83,8 +96,8 @@ import functools
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from aiter.ops.flydsl.kernels import buffer_ops as bo
-from flydsl.expr import const_expr, gpu, range_constexpr
+from flydsl._mlir.dialects import llvm
+from flydsl.expr import const_expr, gpu
 from flydsl.expr.typing import Float32, Int32, Int64, T
 
 from atom.model_ops.spec_sampling.draft.kernel_symbols import (
@@ -92,23 +105,31 @@ from atom.model_ops.spec_sampling.draft.kernel_symbols import (
     q_sample_symbol,
 )
 from atom.model_ops.spec_sampling.draft.markov_logits_and_tile_stats import (
-    MASKED_KEY,
     RUN_IDS,
-    STAT_WORDS,
 )
 from atom.model_ops.spec_sampling.draft.q_sample_device import (
     MASS_WORDS,
     MAX_BLOCKS,
     RACE_SLOTS,
-    block_head,
-    block_tiles,
+    clear_selection_lds,
+    clear_words,
+    entry_words,
+    fused_lds_share,
     head_block_tiles,
+    heads_out,
+    hist_copies,
     is_finite,
-    key16,
+    issue_top_p_limit,
+    lds_heads,
+    lowest_storable_key,
     merge_heads,
+    samples_token,
+    selected_entry,
     step_row_stores,
     store_point_mass,
     token_cap,
+    token_sampling_inputs,
+    token_stats,
     weigh_cut_store_and_sample,
 )
 from atom.model_ops.spec_sampling.draft.top_k_radix_select import (
@@ -116,8 +137,8 @@ from atom.model_ops.spec_sampling.draft.top_k_radix_select import (
     MIN_COPIES,
     PART_STRIDE,
     SPLIT_COPIES,
+    PlaneEntries,
     PlaneSegments,
-    RadixHist,
     arrived_rescued_hists,
     arrived_unit_hists,
     at_or_above,
@@ -136,6 +157,7 @@ from atom.model_ops.spec_sampling.draft.top_k_radix_select import (
     plane_words,
     radix_digit_of_rank,
     select_top_n,
+    selected_id,
     unit_counts_out,
     within,
     write_selected_slots,
@@ -146,38 +168,39 @@ from atom.model_ops.spec_sampling.draft.unit_plan import (
     THREADS,
     UNIT_HIST_WORDS,
 )
-from atom.model_ops.spec_sampling.hand_off import (
+from atom.mono.device.hand_off import (
     ACROSS_LAUNCHES,
-    WITHIN_LAUNCH,
-    HandOffAccess,
-    store_hand_off,
+    load_for,
+    store_for,
 )
-from atom.mono.device import target
 from atom.mono.device.ops import (
     launcher,
-    lds_bytes,
-    popcount,
     rsrc,
     traced,
     uniform,
     uniform_below,
+    uniform_f32,
     unlikely,
     vector_memory_landed,
     wave_of,
 )
-from atom.mono.device.pointers import ld_inv_i32
-from atom.mono.device.queue import claim_unit, word
-from atom.sampling_params import SAMPLER_EPS
+from atom.mono.device.pointers import g_ptr, ld_inv_i32
+from atom.mono.device.queue import claim_unit
+from atom.mono.device.sync import Mailbox, sreg
 
-#: How far below the token's max, in nats of l / T, a stored id may lie.
-MAX_GAP = 19.0
-#: A split launch's token counters: a word a token, each in its own 128-byte line.
+#: A split launch's token counters, the CTAs finished (`_finish`), each in
+#: its own 128-byte line with the token's staging tag (`STAGING_TAG_WORD`).
 COUNT_STRIDE = 32
-#: A split token counter's high half counts the CTAs finished, its low half
-#: the units staged: a CTA adds its units and one `CTA_FINISH`, once
-#: (`_finish`).
-_CTA_FINISH_SHIFT = 16
-CTA_FINISH = 1 << _CTA_FINISH_SHIFT
+#: `_add_to_counter`'s increment bound, every bit set: as an unsigned word
+#: past any count of a token's CTAs, so the increment never wraps.
+_COUNTER_INC_BOUND = -1
+#: The word of a split token's counter line that holds the tag its last
+#: sampled launch staged with (0 at allocation): this launch's is the next
+#: (`_staging_tag`), which the token's last CTA to finish writes back.
+STAGING_TAG_WORD = 1
+#: A staged entry's `Mailbox` pairs, one store: (global id, tag), (key << 16
+#: | low half, tag).
+PAIRS_PER_STAGED_ENTRY = 2
 #: The tag a split token's units are claimed with (`queue.claim_unit`): a
 #: constant, the token's last CTA to finish putting the words back to 0.
 CLAIMED = 1
@@ -186,7 +209,7 @@ TOKEN_CLAIM_WORDS = 2 * MAX_UNITS
 #: A split token's first claim word: past its counter's line and its units'
 #: `hist_arrive` words of the two passes.
 CLAIMS_WORD = COUNT_STRIDE + 2 * ARRIVAL_PASS_WORDS
-#: A split token's words (`dspark_markov_sample.QSampleWork.counts`): its
+#: A split token's words (`markov_sample_launch.QSampleWork.counts`): its
 #: counter's line, its units' `hist_arrive` words, its units' claims.
 ARRIVAL_TOKEN_WORDS = CLAIMS_WORD + TOKEN_CLAIM_WORDS
 # The words of a split CTA's LDS ``token_sync``: the token counter before
@@ -204,98 +227,100 @@ def fits_one_launch(num_units: int, num_head_blocks: int) -> bool:
     return num_units <= MAX_UNITS and num_head_blocks <= MAX_BLOCKS
 
 
-def head_block_limit(num_head_blocks: int) -> int:
-    """The least multiple of `MAX_BLOCKS` holding ``num_head_blocks``: a
-    ``fused`` build's ``max_head_blocks``."""
-    return max(MAX_BLOCKS, -(-num_head_blocks // MAX_BLOCKS) * MAX_BLOCKS)
+@traced
+def stage_out(words, tid, num_selected, first, mailbox, staging):
+    """A unit's first ``num_selected`` selected entries, thread j's ``words``
+    (`entry_words`) for j < num_selected, into the token's staging entries
+    ``staging`` (an `Addr`) at their slots of the token (from ``first``),
+    each as `PAIRS_PER_STAGED_ENTRY` pairs of ``mailbox``'s tag."""
+    if tid < num_selected:
+        _put_entry(mailbox, staging, first + tid, list(words))
+
+
+def _put_entry(mailbox, staging, entry_idx, words):
+    """Staging entry ``entry_idx`` of ``staging`` (an `Addr`), its ``words``
+    as `PAIRS_PER_STAGED_ENTRY` pairs of ``mailbox``'s tag. A function, not
+    a method: inside a traced ``if`` FlyDSL takes a method call's object for
+    state the body changes."""
+    mailbox.put_words(staging, PAIRS_PER_STAGED_ENTRY * entry_idx, words)
+
+
+def _staging_tag_word(counter):
+    """The word of a split token's counter line at device address ``counter``
+    that holds the tag its last sampled launch staged with
+    (`STAGING_TAG_WORD`), a vector load issued here and held unread: issued
+    ahead of the token's heads' loads (`heads_out`), its round trip runs under
+    theirs, and `_staging_tag` reads it past them. A load of memory that may
+    change stays in its block: its use is past blocks of several
+    predecessors (the heads' branch), which LLVM sinks no such load into."""
+    return load_for(
+        ACROSS_LAUNCHES, rsrc(counter, COUNT_STRIDE * 4), STAGING_TAG_WORD, 1
+    )
+
+
+def _staging_tag(tag_word):
+    """The tag this launch stages a split token's entries with
+    (`sync.Mailbox.of_launch`), from ``tag_word`` (`_staging_tag_word`): the
+    one after its last sampled launch's. Launches on a stream run one after
+    another and a token's staging entries are its own, so no entry an earlier
+    launch left carries it. Read here, before the CTA's add to the counter, so
+    before the last CTA to finish writes the tag back. Every lane read the one
+    word, so the tag is taken as a scalar (`uniform`): held through the
+    sampling to the write-back, it takes no VGPR across the sampling's
+    peak."""
+    return Mailbox.next_tag(uniform(tag_word))
 
 
 @traced
-def clear_words(ptr, num_words: int, tid):
-    """Zero ``num_words`` LDS words from ``ptr``, the CTA's threads striding."""
-    for i in range_constexpr(-(-num_words // THREADS)):
-        if tid + THREADS * i < num_words:
-            fx.ptr_store(Int32(0), ptr + (tid + THREADS * i))
-
-
-def _logit_low_half(low_plane, token_idx, plane_ids, local_id):
-    """The low half of the logit of the token's id ``local_id`` (of the plane)."""
-    low_plane_rsrc = rsrc(
-        low_plane + Int64(token_idx) * Int64(plane_ids) * 2, plane_ids * 2
-    )
-    halves_word = Int32(
-        bo.buffer_load(low_plane_rsrc, local_id >> 1, vec_width=1, dtype=T.i32)
-    )
-    return ((local_id & 1) == 0).select(
-        halves_word & 0xFFFF, (halves_word >> 16) & 0xFFFF
-    )
-
-
-def selected_entry(lds, tid, mine, low_plane_context):
-    """Thread ``tid``'s entry of the CTA's selection (LDS slot ``tid``;
-    ``mine``: it holds one): (global id, key, low half)."""
-    low_plane, token_idx, plane_ids, vocab_start = low_plane_context
-    global_id = fx.ptr_load(lds.ids.ptr + tid)
-    key = fx.ptr_load(lds.keys.ptr + tid)
-    low_half = _logit_low_half(
-        low_plane, token_idx, plane_ids, mine.select(global_id - vocab_start, 0)
-    )
-    return global_id, key, low_half
-
-
-@traced
-def stage_out(
-    lds,
-    tid,
-    taken,
-    first,
-    low_plane_context,
-    token_staging_rsrc,
-    access: HandOffAccess,
-):
-    """A unit's ``taken`` selected entries, its LDS slots, into the token's
-    staging entries ``token_staging_rsrc`` at their slots of the token (from
-    ``first``), a hand-off to ``access``'s reader: (global id, key << 16 |
-    low half) each."""
-    if tid < taken:
-        global_id, key, low_half = selected_entry(
-            lds, tid, tid < taken, low_plane_context
-        )
-        packed = fx.Vector.from_elements([global_id, (key << 16) | low_half], fx.Int32)
-        store_hand_off(access, packed, token_staging_rsrc, 2 * (first + tid))
-
-
-@traced
-def _finish(counter, num_units_held, slot, tid):
-    """This CTA's device-scope stores and reads done, then its one add to the
-    token counter ``counter``: its ``num_units_held`` units staged and one
-    `CTA_FINISH` -> the count before it, in every thread (through the LDS
-    word ``slot``)."""
-    vector_memory_landed()
-    gpu.barrier()
+def _add_to_counter(counter, tid):
+    """Thread 0's one add of one to the token counter at device address
+    ``counter``, nothing waiting on its return here -> the count before it
+    in thread 0 (poison in every other thread, never read), for
+    `_count_in_every_thread`. An increment (``atomicrmw uinc_wrap``, bound
+    `_COUNTER_INC_BOUND`), not an add: the AMDGPU atomic optimizer rewrites
+    an add of a uniform value at a uniform address into one lane's add and a
+    broadcast of its return, which waits for the add where it is issued; it
+    leaves an increment as it is, its return waited for at its first use."""
+    count_before = Int32(llvm.mlir_poison(T.i32))
     if tid == 0:
-        count_before = fx.llvm.atomic_add(
-            word(counter), num_units_held + CTA_FINISH, syncscope="agent"
+        count_before = Int32(
+            llvm.atomicrmw(
+                llvm.AtomicBinOp.uinc_wrap,
+                g_ptr(counter),
+                Int32(_COUNTER_INC_BOUND).ir_value(),
+                llvm.AtomicOrdering.monotonic,
+                syncscope="agent",
+            )
         )
+    return count_before
+
+
+@traced
+def _count_in_every_thread(count_before, slot, tid):
+    """Thread 0's ``count_before`` (`_add_to_counter`) in every thread,
+    through the LDS word ``slot``."""
+    if tid == 0:
         fx.ptr_store(Int32(count_before), slot)
     gpu.barrier()
     return uniform(fx.ptr_load(slot))
 
 
-def _is_sampler(count_before, num_units_held, num_units):
-    """Whether the CTA whose `_finish` read ``count_before`` staged the
-    token's last units: it samples the token and zeroes its `hist_arrive`
-    words, every holder past its reads of them."""
-    units_staged = count_before & (CTA_FINISH - 1)
-    return (num_units_held > 0) & (units_staged + num_units_held == num_units)
+@traced
+def _finish(counter, slot, tid):
+    """This CTA's device-scope stores and reads done, then its one add to the
+    token counter ``counter`` -> the count before it, in every thread
+    (through the LDS word ``slot``)."""
+    vector_memory_landed()
+    gpu.barrier()
+    return _count_in_every_thread(_add_to_counter(counter, tid), slot, tid)
 
 
 def _is_last_to_finish(count_before, num_units):
     """Whether the CTA whose `_finish` read ``count_before`` is the token's
-    last to finish: it zeroes the counter and the claims, every CTA past its
-    claim and reads of them, a CTA whose unit was claimed from under it among
-    them."""
-    return (count_before >> _CTA_FINISH_SHIFT) + 1 == num_units
+    last to finish (a CTA a unit): it zeroes the counter, the claims and the
+    `hist_arrive` words, every CTA past its claim and reads of them, a CTA
+    whose unit was claimed from under it among them."""
+    return count_before + 1 == num_units
 
 
 @traced
@@ -316,153 +341,54 @@ def _release_claim(claims, unit):
     """Unit ``unit``'s claim word back to 0, read next past the launch
     boundary (a plain store)."""
     zero = fx.Vector.from_elements([Int32(0), Int32(0)], fx.Int32)
-    bo.buffer_store(
-        zero,
-        rsrc(claims, TOKEN_CLAIM_WORDS * 4),
-        2 * unit,
-        cache_modifier=ACROSS_LAUNCHES.cache,
+    store_for(ACROSS_LAUNCHES, zero, rsrc(claims, TOKEN_CLAIM_WORDS * 4), 2 * unit)
+
+
+def _no_own_entries():
+    """`token_entry`'s ``own`` where the CTA holds none of the token's entries
+    in its threads: every entry it selected staged, or none selected."""
+    return Int32(0), (Int32(0), Int32(0))
+
+
+def _polled_words(mailbox, staging, tid, is_polled):
+    """The token's entry ``tid`` from the staging entries ``staging`` (an
+    `Addr`), polled where ``is_polled`` until both its pairs carry
+    ``mailbox``'s tag (`Mailbox.each_lane_poll`) -> its `entry_words`. A
+    function, not a method, for `_put_entry`'s reason: `token_entry` calls
+    it inside a traced ``if``."""
+    index = PAIRS_PER_STAGED_ENTRY * tid
+    load_all, pending = mailbox.each_lane_poll(
+        staging, index, is_polled, PAIRS_PER_STAGED_ENTRY
     )
-
-
-def staged_entry(token_staging_rsrc, tid, mine, access: HandOffAccess):
-    """Entry ``tid`` of the token's n from its staging entries
-    ``token_staging_rsrc`` (read as ``access`` says)."""
-    entry = fx.Vector(
-        bo.buffer_load(
-            token_staging_rsrc,
-            mine.select(2 * tid, 0),
-            vec_width=2,
-            dtype=T.i32,
-            cache_modifier=access.cache,
-        )
-    )
-    return entry[0], (entry[1] >> 16) & 0xFFFF, entry[1] & 0xFFFF
-
-
-def lowest_storable_key(max_logit, temperature):
-    """The least key in reach of a max ``max_logit``: never below a live key, so
-    -inf's (and NaN's) key is out of reach."""
-    return fx.max(
-        key16(max_logit - Float32(MAX_GAP) * temperature), Int32(MASKED_KEY + 1)
-    )
-
-
-def token_stats(stats, token_idx, num_local_tiles):
-    """The resource of the token's tile statistics on this rank (``[num_tokens,
-    num_local_tiles, STAT_WORDS]``)."""
-    words = num_local_tiles * STAT_WORDS
-    return rsrc(stats + Int64(token_idx) * Int64(words) * 4, words * 4)
+    entry = mailbox.spin(staging, index, load_all, pending)
+    return entry[0], entry[2]
 
 
 @traced
-def wave_head(stats_rsrc, block, num_local_tiles, temperature, lane, between=None):
-    """`block_head` of the rank's block ``block`` (wave uniform), ``between``
-    past its loads as `block_head` takes it."""
-    first_tile, num_tiles = block_tiles(num_local_tiles, block)
-    return block_head(
-        stats_rsrc, first_tile * STAT_WORDS, num_tiles, temperature, lane, between
-    )
+def token_entry(mailbox, staging, tid, num_selected, own):
+    """Entry ``tid`` of the token's n (``num_selected``) -> (global id, key,
+    low half). Of the sampler's own unit (``own``: (its entries, thread
+    tid's `entry_words`), `select_and_hand_off`'s; its slots the token's
+    first), thread tid's own words; any other polled by its thread alone
+    (`_polled_words`), so a wave of own entries reads no memory. The two
+    join where the poll's branch ends, not where the id is used: from there
+    a thread holds one entry. A thread past the n keeps its own words, an
+    entry of none of the n."""
+    num_own, words = own
+    is_polled = (tid < num_selected) & (tid >= num_own)
+    if is_polled:
+        words = _polled_words(mailbox, staging, tid, is_polled)
+    global_id, word = words
+    return global_id, (word >> 16) & 0xFFFF, word & 0xFFFF
 
 
 @traced
-def lds_head_out(head, heads, block):
-    """``head`` (`block_head`'s max, lowest id at it, Z) into block
-    ``block``'s quad of LDS ``heads`` (`lds_heads`)."""
-    max_logit, argmax, z = head
-    words = [max_logit.bitcast(Int32), argmax, z.bitcast(Int32), Int32(0)]
-    fx.ptr_store(fx.Vector.from_elements(words, fx.Int32), heads + 4 * block)
-
-
-def lds_heads(heads):
-    """`merge_heads`' reader of the blocks' heads at LDS ``heads``."""
-
-    def head_of(block):
-        head_words = fx.Vector(
-            fx.ptr_load(heads + 4 * block, result_type=fx.Vector.make_type(4, Int32))
-        )
-        return head_words[0], head_words[1], head_words[2]
-
-    return head_of
-
-
-@traced
-def _first_head_out(
-    stats_rsrc, num_local_tiles, num_blocks, temperature, heads, lane, wave, between
-):
-    """`_heads_out`' first block of the wave (block ``wave``), ``between``
-    past its loads (`block_head`): -> its Int64 result, 0 in a wave without
-    a block."""
-    between_result = Int64(0)
-    if wave < num_blocks:
-        head, between_result = wave_head(
-            stats_rsrc, wave, num_local_tiles, temperature, lane, between
-        )
-        if lane == 0:
-            lds_head_out(head, heads, wave)
-    return between_result
-
-
-@traced
-def _heads_out(
-    stats_rsrc,
-    num_local_tiles,
-    num_blocks,
-    temperature,
-    heads,
-    lane,
-    wave,
-    max_head_blocks: int = MAX_BLOCKS,
-    between=None,
-):
-    """Every block's head of the token, of the build's ``max_head_blocks``,
-    into LDS ``heads`` (`lds_heads`), wave w blocks w, w + waves, ... (waves
-    the `cta_waves`), for the caller's barrier. With ``between`` (a callable
-    returning an Int64): called past the loads of each wave's first block
-    (`_first_head_out`); -> its result, else None."""
-    waves = cta_waves()
-    between_result = None
-    for i in range_constexpr(max_head_blocks // waves):
-        block = wave + waves * i
-        if const_expr(i == 0 and between is not None):
-            between_result = _first_head_out(
-                stats_rsrc,
-                num_local_tiles,
-                num_blocks,
-                temperature,
-                heads,
-                lane,
-                wave,
-                between,
-            )
-        else:
-            if block < num_blocks:
-                head = wave_head(stats_rsrc, block, num_local_tiles, temperature, lane)
-                if lane == 0:
-                    lds_head_out(head, heads, block)
-    return between_result
-
-
-def hist_copies(lds_layout, most: int, fewest: int, lds_budget: int = 0) -> int:
-    """The histogram copies a stage counts into: ``most``, halved until
-    ``lds_layout(copies)`` fits ``lds_budget`` bytes (0: the target's LDS
-    of a CTA), not below ``fewest``."""
-    lds_budget = lds_budget or target.cta_lds_bytes()
-    copies = most
-    while lds_bytes(lds_layout(copies)) > lds_budget:
-        copies //= 2
-        assert copies >= fewest, "the stage's LDS does not fit the target"
-    return copies
-
-
-#: The CTAs of a ``fused`` build a CU holds at once, its LDS a share each: a
-#: CTA a token, its chain of passes and barriers one token's latency, so two
-#: tokens on a CU run each other's under it.
-FUSED_CTAS_PER_CU = 2
-#: A ``fused`` token's run maxima past `MAX_BLOCKS` head blocks a segment of
-#: this many keys a thread (`top_k_radix_select.PlaneSegments`): a segment a
-#: trip, its words the most a thread holds, so its registers those of the
-#: narrowest held build.
-FUSED_SEGMENT_KEYS = 16
+def _claim_own_unit(claims, unit, claimant):
+    """Claim during the head loads. An unsampled token releases the claim."""
+    previous = Int64(CLAIMED)
+    if claimant:
+        previous = claim_unit(claims, unit, CLAIMED)
+    return previous
 
 
 @functools.cache
@@ -475,10 +401,10 @@ def build_stage(
     """The launcher of ``stage`` (`STAGES`), int64 output ids where
     ``int64_out``, ``keys_per_thread`` keys a thread of its first pass (a
     ``split`` unit's shard of the key plane, a ``fused`` token's run maxima,
-    a segment's of them past `MAX_BLOCKS` head blocks). Its token has at
-    most ``max_head_blocks`` head blocks (`head_block_limit`), a ``split``
-    one `MAX_BLOCKS` (`fits_one_launch`); a ``fused`` token past them merges
-    its heads and reads its run maxima a segment a trip
+    a segment's of them past `MAX_BLOCKS` head blocks). Its token has at most
+    ``max_head_blocks`` head blocks (`q_sample_device.head_block_limit`), a
+    ``split`` one `MAX_BLOCKS` (`fits_one_launch`); a ``fused`` token past them
+    merges its heads and reads its run maxima a segment a trip
     (`top_k_radix_select.PlaneSegments`)."""
     assert stage in STAGES, stage
     assert keys_per_thread > 0 and keys_per_thread % 8 == 0, (stage, keys_per_thread)
@@ -487,7 +413,8 @@ def build_stage(
     blocks_per_unit = keys_per_thread // 8
     # the LDS a stage counts in: the radix passes' and top-p's histograms (a
     # split unit's two passes straight into their partial histograms), in
-    # as many copies as its share of the target's LDS holds (`hist_copies`)
+    # as many copies as its share of the target's LDS holds (`hist_copies`;
+    # a fused CTA's `fused_lds_share`)
     if stage == "split":
         most, fewest, lds_budget = SPLIT_COPIES, 1, 0
 
@@ -496,7 +423,7 @@ def build_stage(
 
     else:
         most, fewest = max_copies(), MIN_COPIES
-        lds_budget = target.cta_lds_bytes() // FUSED_CTAS_PER_CU
+        lds_budget = fused_lds_share()
         stage_hist_words = hist_words
     # a split launch's units' histogram rows (`kept_unit_hists`), the
     # passes' token sums and its units' counts at the cut
@@ -518,7 +445,7 @@ def build_stage(
             hist: fx.Array[Int32, stage_hist_words(copies), 16]
             mass: fx.Array[Int32, MASS_WORDS, 16]
             ids: fx.Array[Int32, THREADS, 16]
-            keys: fx.Array[Int32, THREADS, 16]
+            entries: fx.Array[Int32, THREADS, 16]
             sums: fx.Array[Int32, sums_words, 16]
             unit_counts: fx.Array[Int32, counts_words, 16]
             kept: fx.Array[Int32, kept_words, 16]
@@ -543,6 +470,7 @@ def build_stage(
         run_max_keys: Int64,
         shard_bits: Int32,
         staging: Int64,
+        staging_stride: Int32,
         counts: Int64,
         temperatures: Int64,
         top_k: Int64,
@@ -593,23 +521,16 @@ def build_stage(
                 tid,
             )
         q_base = ld_inv_i32(q_row_base + Int64(token_idx) * 4)
-        clear_words(lds.hist.ptr, stage_hist_words(copies), tid)
-        radix = RadixHist(lds.hist.ptr, copies)
-        clear_words(lds.mass.ptr, MASS_WORDS, tid)
+        radix = clear_selection_lds(lds, stage_hist_words(copies), copies, tid)
         if const_expr(stage == "split"):
             # the passes' token sums, added into as the units' words come in
             clear_words(lds.sums.ptr, 2 * UNIT_HIST_WORDS, tid)
 
         num_units = 1 << shard_bits
-        # a split token's staging entries
-        token_staging_rsrc = rsrc(
-            staging + Int64(token_idx) * Int64(num_q_candidates) * 8,
-            num_q_candidates * 8,
-        )
 
         cap = token_cap(top_k, token_idx, num_q_candidates)
         # 1. the token's head: every block of the token, a wave a block
-        # (`_heads_out`), merged by each CTA itself. A split unit's first
+        # (`heads_out`), merged by each CTA itself. A split unit's first
         # pass counts under its wave's block's max (`high_byte_cut`) while
         # the merge and the units' counts are in flight; a fused token's
         # under the token's, past the merge.
@@ -630,19 +551,13 @@ def build_stage(
             # the token's counter, its units' arrival-count words and claims
             counter = counts + Int64(token_idx) * (ARRIVAL_TOKEN_WORDS * 4)
             claims = counter + CLAIMS_WORD * 4
+            staging_tag_word = _staging_tag_word(counter)
 
             def claim_own_unit():
-                # this CTA's unit claimed past a block's loads, before the
-                # token is known sampled (its temperature): its round trip
-                # behind theirs, the claim word given back below where the
-                # token is not sampled
-                own_claim = Int64(CLAIMED)
-                if tid == 0:
-                    own_claim = claim_unit(claims, plane_shard, CLAIMED)
-                return own_claim
+                return _claim_own_unit(claims, plane_shard, tid == 0)
 
             between = claim_own_unit
-        own_claim = _heads_out(
+        own_claim = heads_out(
             stats_rsrc,
             num_local_tiles,
             num_token_blocks,
@@ -677,9 +592,9 @@ def build_stage(
                 return lowest_storable_key(max_logit_bits.bitcast(Float32), temperature)
 
             wave_reach = unit_wave_reach(plane_shard)
-        sampled = (q_base >= 0) & (temperature > Float32(SAMPLER_EPS))
+        sampled = samples_token(q_base, temperature)
 
-        low_plane_context = (low_plane, token_idx, plane_ids, vocab_start)
+        plane_entries = PlaneEntries(low_plane, token_idx, plane_ids, vocab_start)
         q_row_stores = (
             step_row_stores(
                 (q_ids, q_probs, q_meta, num_q_candidates),
@@ -691,10 +606,8 @@ def build_stage(
                 int64_out,
             ),
         )
-        sampling_inputs = (
-            ld_inv_i32(seed),
-            noise_offset + Int64(token_idx) * Int64(vocab_size),
-            top_p,
+        sampling_inputs = token_sampling_inputs(
+            seed, noise_offset, vocab_size, top_p, token_idx
         )
         finish_context = (lane, wave, lds, tid)
         if const_expr(stage == "fused"):
@@ -713,19 +626,21 @@ def build_stage(
                 reach = lowest_storable_key(max_logit, temperature)
                 high_pass(words, reach, radix, lane, tid)
                 run_context = (lane, wave, lds, keys_per_thread * tid)
-                num_runs = select_top_n(words, reach, cap, radix, run_context)
+                num_runs = select_top_n(words, reach, cap, radix, run_context, None)
                 # past the run plane's end where the thread holds no run:
                 # its keys read 0, below reach
                 run = (tid < num_runs).select(
-                    fx.ptr_load(lds.ids.ptr + tid), plane_ids // RUN_IDS
+                    selected_id(lds.ids.ptr, tid), plane_ids // RUN_IDS
                 )
                 run_words = plane_words(
                     key_plane, token_idx, plane_ids, Int32(0), RUN_IDS, run
                 )
                 high_pass(run_words, reach, radix, lane, tid)
                 id_context = (lane, wave, lds, vocab_start + run * RUN_IDS)
-                num_selected = select_top_n(run_words, reach, cap, radix, id_context)
-                entry = selected_entry(lds, tid, tid < num_selected, low_plane_context)
+                num_selected = select_top_n(
+                    run_words, reach, cap, radix, id_context, None
+                )
+                entry = selected_entry(lds, tid, tid < num_selected, plane_entries)
                 weigh_cut_store_and_sample(
                     entry,
                     num_selected,
@@ -743,12 +658,24 @@ def build_stage(
             # arrival-count words past the token's counter (`hist_arrive`),
             # each unit waiting on its bins' words themselves. A CTA runs the
             # units it holds (module doc): its own where its claim won, and
-            # any its first pass's wait finds no CTA holding. The CTA that
-            # stages the last unit runs steps 4 and 5 (or 2) and zeroes the
-            # words, every holder past its reads of them; the last to finish
-            # zeroes the counter and the claims.
+            # any its first pass's wait finds no CTA holding, and stages
+            # their entries as pairs of the launch's staging tag, but for
+            # unit 0's held by its own CTA, which keeps them in its threads.
+            # The CTA that holds unit 0 runs steps 4 and 5 (or 2) from the
+            # entries; the last to finish zeroes the words, the counter and
+            # the claims, and writes the tag back.
             heads = lds_heads(lds.heads.ptr)
             if sampled:
+                staging_tag = _staging_tag(staging_tag_word)
+                mailbox = Mailbox.of_launch(staging_tag)
+                staged_entries = sreg(
+                    staging
+                    + Int64(token_idx)
+                    * Int64(staging_stride)
+                    * (8 * PAIRS_PER_STAGED_ENTRY),
+                    0,
+                    "staging",
+                )
                 arrivals = counter + COUNT_STRIDE * 4
                 arrivals_rsrc = rsrc(arrivals, 2 * ARRIVAL_PASS_WORDS * 4)
                 second_pass_arrivals = arrivals + ARRIVAL_PASS_WORDS * 4
@@ -787,7 +714,9 @@ def build_stage(
                         wave,
                     )
 
-                def stage_unit(keys, unit, cut_info, publish_counts):
+                def select_unit(keys, unit, cut_info, publish_counts):
+                    # unit ``unit``'s share of the n into the CTA's selection
+                    # slots -> (its entries, its first slot of the token).
                     # ``publish_counts``: `write_selected_slots`' (None: the
                     # units' counts written ahead)
                     cut, need, _ = cut_info
@@ -800,25 +729,19 @@ def build_stage(
                     )
                     split = (publish_counts, num_units, unit)
                     taken, first_slot, _ = write_selected_slots(
-                        keys, cut, need, select_context, split
+                        keys, cut, need, select_context, plane_entries, split
                     )
-                    stage_out(
-                        lds,
-                        tid,
-                        taken,
-                        first_slot,
-                        low_plane_context,
-                        token_staging_rsrc,
-                        WITHIN_LAUNCH,
-                    )
+                    return taken, first_slot
 
-                def select_and_stage(
-                    token_max_logit, hand_over_second_pass, stage_units
+                def select_and_hand_off(
+                    token_max_logit, hand_over_second_pass, hand_off_units
                 ):
                     # past the first pass's wait: the second pass of the
                     # held units (``hand_over_second_pass``) and its wait, then
-                    # their staging (``stage_units``) -> n
+                    # their entries handed off (``hand_off_units``) -> (n, the
+                    # CTA's own entries, `token_entry`'s ``own``)
                     num_selected = Int32(0)
+                    own = _no_own_entries()
                     if is_finite(token_max_logit):
                         reach = lowest_storable_key(token_max_logit, temperature)
                         high_digit, high_need = high_byte_cut(sums, 1, reach, cap, lane)
@@ -840,8 +763,8 @@ def build_stage(
                         cut, need, low_digit, num_selected = low_byte_cut(
                             high_digit, high_need, low_got, low_total, reach, cap
                         )
-                        stage_units((cut, need, (high_digit, low_digit)))
-                    return num_selected
+                        own = hand_off_units((cut, need, (high_digit, low_digit)))
+                    return num_selected, own
 
                 def hand_over_own_second_pass(inside_of):
                     hand_over_pass(
@@ -853,14 +776,23 @@ def build_stage(
                         plane_shard,
                     )
 
-                def stage_own_unit(cut_info):
-                    # the units' counts in the LDS phase of its scans
-                    stage_unit(
+                def hand_off_own_unit(cut_info):
+                    # the units' counts in the LDS phase of its scans. Unit
+                    # 0's entries, the token's first slots, stay in its
+                    # threads for the sampler, this CTA (`token_entry`),
+                    # which stages none; any other unit's staged
+                    taken, first_slot = select_unit(
                         words,
                         plane_shard,
                         cut_info,
                         lambda: publish_unit_counts(cut_info[2]),
                     )
+                    own_words = entry_words(selected_entry(lds, tid))
+                    if plane_shard != 0:
+                        stage_out(
+                            own_words, tid, taken, first_slot, mailbox, staged_entries
+                        )
+                    return (plane_shard == 0).select(taken, Int32(0)), own_words
 
                 def rescue_and_select(token_max_logit, rescue_units):
                     # the cold path: each of ``rescue_units`` claimed and,
@@ -868,7 +800,7 @@ def build_stage(
                     # further wait;
                     # then every unit held (its keys read again: none held
                     # from the entry) through the second pass and the staging
-                    # -> (units held, n)
+                    # -> (the units held, a bit a unit; `select_and_hand_off`'s)
                     held_units = Int32(1) << plane_shard
                     pending = rescue_units
                     while pending != 0:
@@ -919,23 +851,36 @@ def build_stage(
 
                     def stage_held_units(cut_info):
                         # the units' counts once, ahead of every held unit's
-                        # staging (`each_held_unit`'s barrier past them)
+                        # staging (`each_held_unit`'s barrier past them); every
+                        # held unit's entries staged, unit 0's among them
                         publish_unit_counts(cut_info[2])
 
                         def stage_held_unit(unit):
-                            stage_unit(unit_keys(unit), unit, cut_info, None)
+                            taken, first_slot = select_unit(
+                                unit_keys(unit), unit, cut_info, None
+                            )
+                            stage_out(
+                                entry_words(selected_entry(lds, tid)),
+                                tid,
+                                taken,
+                                first_slot,
+                                mailbox,
+                                staged_entries,
+                            )
 
                         each_held_unit(stage_held_unit)
+                        return _no_own_entries()
 
-                    return popcount(held_units), select_and_stage(
+                    return held_units, select_and_hand_off(
                         token_max_logit, hand_over_held_second_pass, stage_held_units
                     )
 
-                num_units_held = Int32(0)
+                held_units = Int32(0)
                 num_selected = Int32(0)
+                own = _no_own_entries()
                 token_head = (Float32(0.0), Int32(0), Float32(0.0))
                 if uniform(fx.ptr_load(token_sync + _OWN_CLAIM_WORD)) != 0:
-                    num_units_held = Int32(1)
+                    held_units = Int32(1) << plane_shard
                     hand_over_pass(
                         words,
                         at_or_above(wave_reach),
@@ -959,59 +904,83 @@ def build_stage(
                     )
                     rescue_units = uniform(fx.ptr_load(rescue_units_word))
                     if unlikely(rescue_units != 0):
-                        num_units_held, num_selected = rescue_and_select(
+                        held_units, (num_selected, own) = rescue_and_select(
                             token_head[0], rescue_units
                         )
                     else:
-                        num_selected = select_and_stage(
-                            token_head[0], hand_over_own_second_pass, stage_own_unit
+                        num_selected, own = select_and_hand_off(
+                            token_head[0], hand_over_own_second_pass, hand_off_own_unit
                         )
-                count_before = _finish(
-                    counter, num_units_held, token_sync + _FINISH_WORD, tid
-                )
-                if _is_sampler(count_before, num_units_held, num_units):
-                    token_max_logit, token_argmax, token_z = token_head
-                    if is_finite(token_max_logit):
-                        staged = staged_entry(
-                            token_staging_rsrc,
-                            tid,
-                            tid < num_selected,
-                            WITHIN_LAUNCH,
-                        )
-                        weigh_cut_store_and_sample(
-                            staged,
-                            num_selected,
-                            (
-                                token_max_logit,
-                                token_z,
-                                temperature,
-                                token_argmax,
-                                q_base,
-                                token_idx,
+                token_max_logit, token_argmax, token_z = token_head
+                finish_word = token_sync + _FINISH_WORD
+                is_sampler = (held_units & 1) != 0
+                count_before = Int32(0)
+                if is_sampler & is_finite(token_max_logit):
+                    # the sampler, unit 0's holder, past its own wait on
+                    # every unit's second pass: each unit's holder, a
+                    # running CTA, has handed its second pass over, so its
+                    # own wait on them ends and it stages with no other --
+                    # this poll ends whatever the GPU keeps resident. The
+                    # token's top-p loaded as it starts, its round trip
+                    # under the poll's first wait.
+                    top_p_word = issue_top_p_limit(sampling_inputs, token_idx)
+                    selected = token_entry(
+                        mailbox, staged_entries, tid, num_selected, own
+                    )
+                    # no barrier ahead of the add: the CTA's reads of the
+                    # token's words and of its staging tag returned ahead of
+                    # its selection's barriers, and the staging entries the
+                    # poll reads are not written again in the launch. The
+                    # add issued past top-p (`between`'s first), not held
+                    # through top-p's registers; its return in every thread
+                    # past the race, ahead of the q stores (its second): no
+                    # wait on it past them
+                    count_before = weigh_cut_store_and_sample(
+                        selected,
+                        num_selected,
+                        (
+                            token_max_logit,
+                            token_z,
+                            temperature,
+                            token_argmax,
+                            q_base,
+                            token_idx,
+                        ),
+                        sampling_inputs,
+                        q_row_stores,
+                        int64_out,
+                        finish_context,
+                        between=(
+                            functools.partial(_add_to_counter, counter, tid),
+                            functools.partial(
+                                _count_in_every_thread, slot=finish_word, tid=tid
                             ),
-                            sampling_inputs,
-                            q_row_stores,
-                            int64_out,
-                            finish_context,
-                        )
-                    else:
+                        ),
+                        top_p_limit=uniform_f32(top_p_word),
+                    )
+                else:
+                    if is_sampler:
                         store_point_mass(
                             token_argmax, q_base, q_row_stores, int64_out, tid
                         )
-                    # past the sampling: nothing of the token waits on these
-                    clear_arrival_words(arrivals_rsrc, 2, num_units, lane, wave)
+                    count_before = _finish(counter, finish_word, tid)
                 if _is_last_to_finish(count_before, num_units):
-                    # the counter's and the claims' next reader the next
-                    # launch
+                    # every CTA of the token past its reads of the token's
+                    # words and of the staging tag (its add past them): the
+                    # counter, the tag, the arrival-count words and the
+                    # claims, each read next by the next launch. Not the
+                    # sampler's to zero the arrival-count words: the holder
+                    # of a unit that stages no entry may still be in its
+                    # wait on them as the sampler samples.
                     if tid == 0:
-                        bo.buffer_store(
-                            Int32(0),
-                            rsrc(counter, 4),
+                        store_for(
+                            ACROSS_LAUNCHES,
+                            fx.Vector.from_elements([Int32(0), staging_tag], fx.Int32),
+                            rsrc(counter, 8),
                             0,
-                            cache_modifier=ACROSS_LAUNCHES.cache,
                         )
-                    # a unit a lane of wave 0 (`MAX_UNITS` within a wave):
-                    # nothing held through the sampling for it
+                    clear_arrival_words(arrivals_rsrc, 2, num_units, lane, wave)
+                    # a unit a lane of wave 0 (`MAX_UNITS` within a wave)
                     if (wave == 0) & (lane < num_units):
                         _release_claim(claims, lane)
             else:
@@ -1040,6 +1009,7 @@ def build_stage(
         num_tokens: Int32,
         shard_bits: Int32,
         staging: Int64,
+        staging_stride: Int32,
         counts: Int64,
         temperatures: Int64,
         top_k: Int64,
@@ -1067,6 +1037,7 @@ def build_stage(
             run_max_keys,
             shard_bits,
             staging,
+            staging_stride,
             counts,
             temperatures,
             top_k,

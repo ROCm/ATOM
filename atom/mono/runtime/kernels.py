@@ -4,7 +4,7 @@
 """A mono build key's builder and argument list, bound once.
 
 Every mono kernel module keys its builds by a frozen dataclass (``AttnPreBuild``,
-``K2Build``, ``LmHeadBuild`` ...) and declares, on its builder, which key type it
+``K2Build``, ``PicksBuild`` ...) and declares, on its builder, which key type it
 builds and with which ``KernelAbi`` (``@builds(XxxBuild, ABI)``), or, for a key
 type whose builds take different arguments, the function of a key that names
 its ``KernelAbi`` (``@builds(K2Build, AbiOfKey(abi_for))``). From a key

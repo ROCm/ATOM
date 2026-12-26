@@ -14,7 +14,7 @@ git config --global --add safe.directory "$LUMEN_DIR" || true
 git config --global --add safe.directory "$AITER_DIR" || true
 git config --global --add safe.directory "$RL_ROOT/ATOM" || true
 
-cd "$AITER_DIR" && AITER_USE_SYSTEM_TRITON=1 python3 setup.py develop || pip install -e .
+cd "$AITER_DIR" && export AITER_USE_SYSTEM_TRITON=1 && { python3 setup.py develop || pip install -e .; }
 cd "$RL_ROOT/ATOM" && pip install --no-build-isolation -e . --no-deps
 LUMEN_BUILD_EXTENSIONS=1 pip install --no-build-isolation -e "$RL_ROOT/ATOM/atomrl"
 pip install "accelerate>=0.28" datasets "math_verify[antlr4_13_2]" \

@@ -84,6 +84,14 @@ def tensor_table(model_dir: str) -> dict[str, tuple]:
     return table
 
 
+def has_safetensors(model_dir: str) -> bool:
+    """Whether *model_dir* is a directory holding a shard `tensor_table` reads.
+    Lists the directory and reads its shard index, if any, to pick the shards
+    as `tensor_table` does; reads no shard header. A path that is not a
+    directory is not looked up on the hub."""
+    return os.path.isdir(model_dir) and bool(_weight_files(model_dir))
+
+
 def _read_shard(
     st_file: str, wants: Callable[[str], bool] | None
 ) -> Generator[tuple[str, torch.Tensor], None, None]:

@@ -155,22 +155,22 @@ def _postprocess(
     # (num_tokens, num_vocab_shards, vocab_shard_size), as the LM head lays
     # them (`ParallelLMHead.forward`): one shard, whole rows.
     logits = torch.zeros(4, 1, 8)
+    batch = SimpleNamespace(
+        total_seqs_num=bs,
+        return_logprobs=[False] * bs,
+        any_logprobs=False,
+        required_channel=None,
+        structured_requests=None,
+        num_spec_step=2,
+        temperatures=temperatures,
+    )
     with pytest.raises(_Reached):
         runner_module.ModelRunner.postprocess(
             runner,
-            SimpleNamespace(
-                total_seqs_num=bs,
-                return_logprobs=[False] * bs,
-                any_logprobs=False,
-                required_channel=None,
-                structured_requests=None,
-                num_spec_step=2,
-                temperatures=temperatures,
+            batch,
+            runner_module._step_sampling(
+                batch, temperatures, top_ks, top_ps, all_greedy, False
             ),
-            temperatures,
-            top_ks,
-            top_ps,
-            all_greedy,
             runner_module.LmHeadOutput(None, logits),
             hidden_states=None,
         )

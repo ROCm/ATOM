@@ -33,7 +33,7 @@ A unit runs a slot's tiles together: the slot's logits, max and its
 request's ``log2(e) / T`` read once, the coarse bins summed over the run in
 LDS and added once, the floor bin found once, and a run announced once (the
 slot's ``coarse_done`` and ``done`` raised by its tiles, the renorm's
-`top_k_top_p_renorm_from_tile_stats._queue_pending_slot` and
+`pending_floor_queue.store_pending_slot` and
 `pending_floor_queue.queue_if_pending_and_signal` having zeroed them); a
 fine run reads its slot's max, Z (its record's, `layout.PendingRecord`),
 filters and logits before it waits for the slot's coarse count to be whole.
@@ -65,17 +65,16 @@ import functools
 from typing import NamedTuple
 
 import flydsl.expr as fx
-from flydsl._mlir.dialects import llvm
 from flydsl.expr import gpu, range_constexpr
-from flydsl.expr.typing import Float32, Int32, Int64, as_ir_value
+from flydsl.expr.typing import Float32, Int32, Int64
 
-from atom.model_ops.spec_sampling.hand_off import ACROSS_LAUNCHES
 from atom.model_ops.spec_sampling.sampling_request import (
     exp2_scale,
     request_filter_words,
     request_span_words,
 )
 from atom.model_ops.spec_sampling.verify.floor_bin_counts import (
+    FINE_HIST_WORDS,
     HIST_WORDS,
     KEYS_PER_BIN,
     MAX_RUN_TILES,
@@ -93,6 +92,7 @@ from atom.model_ops.spec_sampling.verify.floor_bin_counts import (
     store_fine_counts,
     store_floor_bin,
     tile_below_bin,
+    zero_fine_hist,
     zero_hist,
 )
 from atom.model_ops.spec_sampling.verify.layout import (
@@ -102,6 +102,7 @@ from atom.model_ops.spec_sampling.verify.layout import (
     mass_frac_bits,
 )
 from atom.model_ops.spec_sampling.verify.logits import (
+    StepTokenLogits,
     max_key,
     slot_span_and_logits_base_from_words,
     tile_read,
@@ -127,13 +128,15 @@ from atom.model_ops.spec_sampling.verify.renorm.kernel_args import (
     HELPER_LOOP_ARGS,
     logits_args,
 )
+from atom.mono.device.hand_off import ACROSS_LAUNCHES
 from atom.mono.device.ops import (
+    dpp_pin_tid,
     keep_issued,
     ld_f32,
-    pin_tid,
     readlane,
     traced,
     uniform,
+    uniform_below,
     uniform_f32,
     vector_memory_landed,
     wave_of,
@@ -161,13 +164,19 @@ def helper_smem(wave_size: int):
     """A helper's LDS beside the renorm's own (`renorm_smem`), which its
     finish uses, on a target of ``wave_size`` lanes."""
 
-    @fx.struct
-    class HelperSmem:
-        #: A fine tile's ids a bin (`floor_bin_counts.HIST_WORDS`).
-        fine_counts: fx.Array[Int32, HIST_WORDS, 16]
+    # A CTA runs a coarse or a fine unit at a time, a barrier between their
+    # bins' last reads and the next unit's zeroing: their bins one place.
+    @fx.union
+    class FloorCounts:
+        #: A fine tile's ids a bin (`floor_bin_counts.FINE_HIST_WORDS`).
+        fine: fx.Array[Int32, FINE_HIST_WORDS, 16]
         #: A coarse run's ids and mass a bin, packed
         #: (`floor_bin_counts.coarse_bins`).
-        coarse_counts: fx.Array[Int64, HIST_WORDS, 16]
+        coarse: fx.Array[Int64, HIST_WORDS, 16]
+
+    @fx.struct
+    class HelperSmem:
+        counts: FloorCounts
         #: The floor bin's scans (`floor_bin_counts.reduce_scratch_words`).
         red: fx.Array[Int32, reduce_scratch_words(wave_size), 16]
         #: Each wave's p above the floor bin.
@@ -203,15 +212,16 @@ class HelperLds(NamedTuple):
 
 
 def helper_lds(sm) -> HelperLds:
-    """``sm``, a `helper_smem` allocated, as pointers."""
+    """``sm``, the storage of a `helper_smem` allocated, as pointers, each
+    array peeked alone: a struct holding a union (the bins) takes no peek."""
     return HelperLds(
-        sm.fine_counts.ptr,
-        sm.coarse_counts.ptr,
-        sm.red.ptr,
-        sm.above.ptr,
-        sm.flag.ptr,
-        sm.claim.ptr,
-        sm.unheld.ptr,
+        sm.counts.fine.peek().ptr,
+        sm.counts.coarse.peek().ptr,
+        sm.red.peek().ptr,
+        sm.above.peek().ptr,
+        sm.flag.peek().ptr,
+        sm.claim.peek().ptr,
+        sm.unheld.peek().ptr,
     )
 
 
@@ -232,10 +242,10 @@ class HelperBuild(NamedTuple):
 
 
 def _with_pinned_thread(build: HelperBuild) -> HelperBuild:
-    """``build`` with its thread pinned here (`ops.pin_tid`): the lane math
-    on it built where it is used, none hoisted out of the loop around it --
-    the floor units' and the chains' between them (`run_floor_units`)."""
-    return build._replace(tid=pin_tid(build.tid, THREADS))
+    """``build`` with its thread pinned here (`ops.dpp_pin_tid`): the lane
+    math on it built where it is used, none hoisted out of the loop around
+    it -- the floor units' and the chains' between them (`run_floor_units`)."""
+    return build._replace(tid=dpp_pin_tid(build.tid, THREADS))
 
 
 def tiles_per_unit(num_queued_slots, num_tiles, num_helpers):
@@ -263,11 +273,10 @@ def _group_reads(
     live)``, a tile past the run's ``num_run_tiles`` (not live) reading the
     run's last tile again."""
     reads = []
+    token_logits = StepTokenLogits(base, vocab_shard_stride)
     for g in range_constexpr(tiles_per_read_group):
         read_tile = tile + fx.min(tile_in_run + g, num_run_tiles - 1)
-        read = tile_read(
-            base, read_tile, build.geometry, vocab_shard_stride, vocab_size, build.fmt
-        )
+        read = tile_read(token_logits, read_tile, build.geometry, vocab_size, build.fmt)
         reads.append(
             (
                 read,
@@ -278,29 +287,6 @@ def _group_reads(
     # no tile's loads sunk into the branch that reads them (`tile_below_bin`'s)
     keep_issued()
     return reads
-
-
-def _issued_together(*values):
-    """``values``, each a load's per-lane word issued and not yet read, back
-    through one empty asm that takes them all, each output tied to its
-    input: every reader of any of them comes past the issue of every one,
-    one wait for them all -- a data dependence, which instruction selection
-    and the scheduler keep, a reverted schedule too, where a load's reader
-    could otherwise sit between two loads (the second's round trip after the
-    first's). Unlike `keep_issued`, a memory clobber no memory operation
-    crosses, it adds these data edges alone."""
-    operands = [as_ir_value(v) for v in values]
-    count = len(operands)
-    tied = llvm.inline_asm(
-        llvm.StructType.get_literal([v.type for v in operands]),
-        operands,
-        "",
-        ",".join(["=v"] * count + [str(i) for i in range(count)]),
-    )
-    return tuple(
-        type(v)(llvm.extractvalue(operand.type, tied, [i]))
-        for i, (v, operand) in enumerate(zip(values, operands))
-    )
 
 
 @traced
@@ -314,20 +300,15 @@ def _count_coarse_bins_for_slot(
     ``args``: `HELPER_COARSE_ARGS` by name (or more); ``claim``: thread 0's
     word before its swap (`queue.claim_unit`) and the launch's tag. The
     slot's request's span words, the slot's max and the request's
-    temperature are issued together (`_issued_together`)."""
+    temperature are issued before the histogram is zeroed."""
     claimed_before, launch_tag = claim
     tid = build.tid
     hist = lds.coarse_counts
     req_idx = slot // build.slots_per_req
-    issued = (
-        *request_span_words(args["cu_num_draft_tokens"], req_idx),
-        load_pending_f32(ACROSS_LAUNCHES, args["row_max_out"], slot),
-        ld_f32(args["temperatures"], req_idx),
-    )
-    # Zeroed before the tie: no reader of the words precedes these stores,
-    # so they issue under a round trip.
-    zero_hist(hist, tid, Int64(0))
-    below, end, row_max, temperature = _issued_together(*issued)
+    below, end = request_span_words(args["cu_num_draft_tokens"], req_idx)
+    row_max = load_pending_f32(ACROSS_LAUNCHES, args["row_max_out"], slot)
+    temperature = ld_f32(args["temperatures"], req_idx)
+    zero_hist(hist, tid)
     _, base = slot_span_and_logits_base_from_words(
         slot, (below, end), logits_args(args), build.slots_per_req, build.fmt
     )
@@ -420,7 +401,7 @@ def _count_fine_bins_for_slot(
     above it."""
     tid = build.tid
     lane = tid % wave_of(None)
-    wave = tid // wave_of(None)
+    wave = uniform_below(tid // wave_of(None), cta_waves(wave_of(None)))
     hist = lds.fine_counts
     coarse_bin = load_coarse_bin(slot, args["coarse_count"], args["coarse_mass"], tid)
     _, base = slot_span_and_logits_base_from_words(
@@ -473,7 +454,7 @@ def _count_fine_bins_for_slot(
                 args["vocab_size"],
             )
         ):
-            zero_hist(hist, tid, Int32(0))
+            zero_fine_hist(hist, tid)
             gpu.barrier()
             counted = live & ~tile_below_bin(tile_maxes[g], top, lo, build.fmt)
             fine_bins(
@@ -491,7 +472,11 @@ def _count_fine_bins_for_slot(
             )
             if live:
                 store_fine_counts(
-                    hist, lds.above, fine_out, first + tile_in_run + g, tid
+                    hist,
+                    lds.above,
+                    fine_out,
+                    first + tile_in_run + g,
+                    tid,
                 )
             # The counts and sums read before the next tile writes them.
             gpu.barrier()

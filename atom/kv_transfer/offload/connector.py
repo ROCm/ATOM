@@ -230,6 +230,10 @@ class LMCacheOffloadConnectorScheduler(KVConnectorSchedulerBase):
         if callable(callback):
             callback(scheduled_seqs, num_scheduled_tokens)
 
+    def peek_prefix_for_order(self, seq):
+        callback = getattr(self._impl, "peek_prefix_for_order", None)
+        return 0 if callback is None else callback(seq)
+
     def lookup_pending(self, seq) -> bool:
         return self._impl.lookup_pending(seq)
 

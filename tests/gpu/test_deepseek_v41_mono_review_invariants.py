@@ -193,9 +193,14 @@ def test_a_draft_head_past_the_lds_with_every_block_a_pass_builds_with_one():
     # TP 1 (DP attention), 10 requests of 5 rows: four blocks a pass leave no
     # K slicing in the LDS (refused before); one block a pass fits
     key = dh.DraftHeadBuild(
-        requests=10, positions=5, vocab=129280, hidden=dh.HIDDEN, rank_r=256, tp=1,
+        requests=10,
+        positions=5,
+        vocab_shard_size=129280,
+        hidden=dh.HIDDEN,
+        rank_r=256,
+        tp=1,
         from_state=True,
-    )  # fmt: skip
+    )
     assert dot.fused_blocks(key.blocks, key.chunks) > 1
     assert key.refusal() is None and key.fused == 1
     assert key.lds_words * 4 <= dot.LDS_BYTES

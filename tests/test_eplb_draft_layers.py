@@ -108,6 +108,8 @@ def _config(include_draft_layers):
             rebalance_layers_per_chunk=64,
             p2p_batch_chunk_size=32,
             include_draft_layers=include_draft_layers,
+            communicator="rccl",
+            use_async=False,
         ),
     )
 

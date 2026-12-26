@@ -27,10 +27,20 @@ def _visible_gpus() -> int:
         return 0
 
 
-def _run(*, nproc: int, port: str, prefetch: int | str, **topo: int) -> None:
+def _run(
+    *,
+    nproc: int,
+    port: str,
+    prefetch: int | str,
+    sink: bool = False,
+    consumers: str = "",
+    **topo: int,
+) -> None:
     env = dict(os.environ)
     env["ATOMRL_ROOT"] = str(REPO_ROOT)
     env["ATOMRL_SYNC_PREFETCH_MB"] = str(prefetch)
+    env["NATIVE_SINK"] = "1" if sink else "0"
+    env["NATIVE_CONSUMERS"] = consumers
     env["HIP_VISIBLE_DEVICES"] = os.environ.get(
         "HIP_VISIBLE_DEVICES",
         ",".join(str(i) for i in range(nproc)),
@@ -94,3 +104,36 @@ def test_moe_ep2_tp2(prefetch: int) -> None:
 @pytest.mark.parametrize("prefetch", [0, 1024, "mixed"])
 def test_moe_ep4_pp2(prefetch: int | str) -> None:
     _run(nproc=8, port="29705", prefetch=prefetch, tp=1, pp=2, ep=4, moe=1)
+
+
+@pytest.mark.multigpu
+@pytest.mark.skipif(_visible_gpus() < 4, reason="needs 4 GPUs for dense TP2 PP2")
+@pytest.mark.parametrize("prefetch", [0, 1024, "mixed"])
+def test_dense_tp2_pp2_to_one_sink(prefetch: int | str) -> None:
+    """The RDMA sender's export: rank 0 gets the whole model, bit for bit."""
+    _run(nproc=4, port="29706", prefetch=prefetch, sink=True, tp=2, pp=2, ep=1, moe=0)
+
+
+@pytest.mark.multigpu
+@pytest.mark.skipif(_visible_gpus() < 8, reason="needs 8 GPUs for MoE EP4 PP2")
+@pytest.mark.parametrize("prefetch", [0, 1024, "mixed"])
+def test_moe_ep4_pp2_to_one_sink(prefetch: int | str) -> None:
+    _run(nproc=8, port="29707", prefetch=prefetch, sink=True, tp=1, pp=2, ep=4, moe=1)
+
+
+@pytest.mark.multigpu
+@pytest.mark.skipif(_visible_gpus() < 8, reason="needs 8 GPUs for MoE EP4 PP2")
+@pytest.mark.parametrize("prefetch", [0, 1024, "mixed"])
+def test_moe_ep4_pp2_to_the_replicas_first_ranks(prefetch: int | str) -> None:
+    """ATOM TP4 x 2 next to these 8 actors: ranks 0 and 4 send, and are one PP
+    group; the other three groups keep their stages, bit for bit the same."""
+    _run(
+        nproc=8,
+        port="29708",
+        prefetch=prefetch,
+        consumers="0,4",
+        tp=1,
+        pp=2,
+        ep=4,
+        moe=1,
+    )

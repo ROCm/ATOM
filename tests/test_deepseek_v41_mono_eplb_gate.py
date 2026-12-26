@@ -9,6 +9,7 @@ import pytest
 import torch
 from aiter_stub import atom_without_aiter
 
+from atom.model_ops import eplb_comm
 from atom.models.deepseek_v41.config import AttentionMode
 from atom.models.deepseek_v41.mono.weights import LayerWeights
 
@@ -165,6 +166,9 @@ def test_runtime_rebalance_tells_listeners_each_committed_layer(monkeypatch, epl
         physical_to_logical_map=None,
     )
     manager._ep_group = object()
+    manager.target.communicator = eplb_comm.RcclEplbCommunicator(
+        groups=eplb_comm.EplbGroups(main=None, runtime=None), p2p_batch_chunk_size=32
+    )
     events = []
     monkeypatch.setattr(
         eplb,

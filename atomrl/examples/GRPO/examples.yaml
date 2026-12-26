@@ -91,8 +91,8 @@ examples:
       <<: *tp2_custom_ar
       BACKEND: atom
       ATOM_FORCE_ATTN_TRITON: "1"
-      # AtomRL turns ATOM's custom all-reduce off for TP > 1, and AITER c813348a's
-      # all-gather then asserts in the lm_head gather instead of using NCCL.
+      # Validated with ATOM's custom all-reduce on. AtomRL turns it off for
+      # TP > 1 by default.
       ATOMRL_DISABLE_CUSTOM_AR: "0"
     smoke:
       # The vLLM two-node config with the rollout on ATOM. No R3 (ATOM is

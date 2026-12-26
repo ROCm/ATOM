@@ -18,11 +18,10 @@ the inputs alone -- never from what the kernels stored:
   within its standard error, that of a dense-q torch reference of the race
   draft and the block rule (`_reference_chain`, its own random numbers).
 
-The TP ranks of the draft are emulated in one process (each rank's launch,
-the records concatenated as the all-gather would); so are the verify's,
-``tp_size`` of them (one or ``TP_SIZE``: each rank's vocab shard of the dense
-q and of the gathered logits, its records concatenated rank-major as the
-peer exchange lays them; the exchange itself is `test_race_verify_tp.py`'s).
+The draft ranks run in one process. The single-rank verify uses the
+production FlyDSL stages with local peer storage. The multi-shard statistical
+reference concatenates the Triton records in rank order. Real peer exchange
+and graph replay are exercised by `test_race_verify_tp.py`.
 Chi-square: bins expected below 5 pooled; a law holds where
 ``z = (chi2 - dof) / sqrt(2 dof) < 4``."""
 
@@ -38,19 +37,25 @@ from atom.model_ops.spec_sampling.draft.race_sample import (
     race_work,
 )
 from atom.model_ops.spec_sampling.sparse_q_store import SparseQStore
+from atom.model_ops.spec_sampling.targets import RACE_ARCHS
 from atom.model_ops.spec_sampling.verify.race_verify import (
     RaceVerifyWork,
-    race_verify_decide,
-    race_verify_pass,
+    race_verify_fixup,
 )
 from atom.model_ops.spec_sampling.verify.ratio_verify import (
     RatioVerifyInputs,
     ratio_verify,
     ratio_verify_scratch,
 )
+from gpu.race_oracle import (
+    OracleRaceWork,
+    oracle_race_decide,
+    oracle_race_pass,
+)
 
 Z_MAX = 4.0
 TP_SIZE = 2
+VERIFY_TP = [pytest.param(1, marks=pytest.mark.arch(*RACE_ARCHS)), TP_SIZE]
 
 
 def _z(counts, expected):
@@ -132,11 +137,11 @@ def _stack(drawn, field):
 def _verify(
     drawn, drafts, target, temps, step, block, top_k=None, top_p=None, tp_size=1
 ):
-    """`ratio_verify` on the raced positions' one-entry rows, then the race
-    verify from their dense q: ``(out, accepted)``. Over ``tp_size``
-    emulated TP ranks, each holding its vocab shard of the dense q (as
-    served: the shard of the gathered logits, the vocab offset, the records
-    gathered rank-major, then every rank deciding alike)."""
+    """Verify the sparse anchors and return the dense verdict and accepted count.
+
+    TP1 executes the FlyDSL product stages. With multiple emulated ranks the
+    Triton oracle concatenates records in rank order before deciding.
+    """
     steps = len(drawn)
     batch_size = temps.shape[0]
     vocab = target.shape[1]
@@ -181,7 +186,27 @@ def _verify(
             ),
             steps,
         )
-        work = RaceVerifyWork(batch_size * (steps + 1), steps, shard, DEV)
+        if tp_size == 1:
+            work = RaceVerifyWork(out.numel(), steps, shard, DEV, 0, 1)
+            work.open_peers(None)
+            race_verify_fixup(
+                out,
+                outcome,
+                logits,
+                batch["target_logits_indices"],
+                batch["bonus_logits_indices"],
+                scratch.work.renorm,
+                store,
+                race_row_base,
+                temps,
+                batch["noise_stream_ids"],
+                step,
+                block,
+                None,
+                work,
+            )
+            return out, outcome[0]
+        work = OracleRaceWork(batch_size * (steps + 1), steps, shard, DEV)
         ranks.append((out, outcome, scratch, store, work))
     # the race verify a rank at a time: every rank's pass, the records
     # gathered (rank-major, as the peer exchange lays them), then every
@@ -189,7 +214,7 @@ def _verify(
     records = []
     for r, (out, _, scratch, store, work) in enumerate(ranks):
         work.verifies += 1
-        rec = race_verify_pass(
+        rec = oracle_race_pass(
             out,
             logits,
             batch["target_logits_indices"],
@@ -208,7 +233,7 @@ def _verify(
         records.append(rec.clone())
     gathered = torch.cat(records, 0)
     for out, outcome, scratch, store, work in ranks:
-        race_verify_decide(
+        oracle_race_decide(
             gathered,
             out,
             outcome,
@@ -321,7 +346,7 @@ def test_race_at_a_low_temperature_draws_and_stores_its_q(temperature, gap):
     assert _z(counts, q * n) < Z_MAX
 
 
-@pytest.mark.parametrize("tp_size", [1, TP_SIZE])
+@pytest.mark.parametrize("tp_size", VERIFY_TP)
 @pytest.mark.parametrize("block", [False, True])
 @pytest.mark.parametrize(
     "temperature, gap",
@@ -364,7 +389,7 @@ def test_race_verify_at_a_low_temperature_emits_the_targets_p(
         assert 0 < float(accepted.float().mean()) < 1
 
 
-@pytest.mark.parametrize("tp_size", [1, TP_SIZE])
+@pytest.mark.parametrize("tp_size", VERIFY_TP)
 @pytest.mark.parametrize("block", [False, True])
 @pytest.mark.parametrize("top_k, top_p", [(-1, 1.0), (50, 0.8)])
 def test_race_verify_emits_the_targets_filtered_p_first(block, top_k, top_p, tp_size):
@@ -471,7 +496,7 @@ def _reference_chain(n, vocab, steps, seed, rng_seed, anchor=3, noise=0.5):
     return tau
 
 
-@pytest.mark.parametrize("tp_size", [1, TP_SIZE])
+@pytest.mark.parametrize("tp_size", VERIFY_TP)
 def test_race_chain_follows_the_target_and_the_block_rules_acceptance(tp_size):
     n, vocab, steps, seed = 30000, 1024, 3, 79
     table, out, accepted = _kernel_chain(n, vocab, steps, True, seed, tp_size=tp_size)
@@ -489,7 +514,7 @@ def test_race_chain_follows_the_target_and_the_block_rules_acceptance(tp_size):
     assert abs(float(got.mean()) - float(want.mean())) < Z_MAX * se
 
 
-@pytest.mark.parametrize("tp_size", [1, TP_SIZE])
+@pytest.mark.parametrize("tp_size", VERIFY_TP)
 def test_race_chain_follows_the_target_under_the_token_rule(tp_size):
     n, vocab, steps = 30000, 1024, 3
     table, out, accepted = _kernel_chain(n, vocab, steps, False, 83, tp_size=tp_size)

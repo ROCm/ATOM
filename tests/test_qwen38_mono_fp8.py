@@ -411,7 +411,7 @@ class _RowShuffle:
         return w.flip(0).contiguous()
 
 
-def test_the_shared_expert_becomes_slot_e_gate_then_up_and_atoms_params_views(
+def test_the_shared_expert_becomes_slot_e_separated_and_atoms_params_views(
     monkeypatch,
 ):
     torch.manual_seed(0)

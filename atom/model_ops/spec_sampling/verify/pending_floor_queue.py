@@ -82,22 +82,32 @@ from typing import NamedTuple
 
 import flydsl.expr as fx
 import torch
-from aiter.ops.flydsl.kernels import buffer_ops as bo
-from flydsl.expr import gpu
-from flydsl.expr.typing import Float32, Int32, Int64
+from flydsl.expr import const_expr, gpu
+from flydsl.expr.typing import Float32, Int32, Int64, T
 
-from atom.model_ops.spec_sampling.hand_off import (
+from atom.model_ops.spec_sampling.verify.layout import (
+    PENDING_RECORD_HEAD,
+    THREADS,
+    PendingRecord,
+    Region,
+    pending_record_words,
+    q_entries_per_thread_for,
+)
+from atom.mono.device.hand_off import (
     ACROSS_LAUNCHES,
     WITHIN_LAUNCH,
     HandOffAccess,
-    store_hand_off,
+    load_for,
+    load_hand_off,
+    load_hand_off_at,
+    load_word_run,
+    store_for,
+    word_runs,
+    words_as_f32,
 )
-from atom.model_ops.spec_sampling.verify.layout import Region
 from atom.mono.device.ops import (
     ballot,
     keep_issued,
-    ld_dev,
-    ld_f32,
     ld_i32,
     popcount,
     readlane,
@@ -109,7 +119,7 @@ from atom.mono.device.ops import (
     wave_prefix_dpp,
 )
 from atom.mono.device.pointers import g_ptr
-from atom.mono.device.queue import first_unheld, load_unit_claims, word
+from atom.mono.device.queue import first_unheld, load_unit_claims
 from atom.mono.device.sync import _spin
 from atom.mono.plan.layout import CACHE_LINE
 
@@ -234,45 +244,80 @@ def sync_sets(sync: FloorSync, taken: int) -> tuple[int, int]:
     return sync.words[taken].data_ptr(), sync.words[1 - taken].data_ptr()
 
 
-def _within_launch(access: HandOffAccess) -> bool:
-    """Whether a floor hand-off ``access`` is read by CTAs of its writer's
-    launch, else past a launch boundary; a floor's never crosses ranks."""
-    assert access in (WITHIN_LAUNCH, ACROSS_LAUNCHES), access
-    return access == WITHIN_LAUNCH
-
-
 # Functions, not methods: a kernel's method call on a local inside a dynamic
 # if makes FlyDSL carry the local through the if as its state.
 def load_pending_i32(access: HandOffAccess, ptr, i):
-    """Word ``i`` of a hand-off, read as ``access`` says: one another CTA of
-    the launch stored (`store_pending`) at device scope, past this XCD's L2,
-    which may hold the word from an earlier launch."""
-    if _within_launch(access):
-        return Int32(ld_dev(ptr, i))
-    return ld_i32(ptr, i)
+    """Word ``i`` of a pending hand-off at the reader's scope."""
+    return Int32(load_for(access, rsrc(ptr), i, 1))
 
 
 def load_pending_f32(access: HandOffAccess, ptr, i):
-    """`load_pending_i32` of an fp32 word."""
-    if _within_launch(access):
-        return Int32(ld_dev(ptr, i)).bitcast(Float32)
-    return ld_f32(ptr, i)
+    """Read one fp32 value at word index ``i``. In-launch reads load an i32 at
+    the reader's scope and bitcast it, preserving the stored bits."""
+    if access == ACROSS_LAUNCHES:
+        return Float32(load_for(access, rsrc(ptr), i, 1, dtype=T.f32))
+    return load_pending_i32(access, ptr, i).bitcast(Float32)
 
 
 def store_pending(access: HandOffAccess, v, ptr, i):
-    """Word ``i`` of a hand-off written as ``access`` says."""
-    if _within_launch(access):
-        store_hand_off(access, v, rsrc(ptr), i)
-    else:
-        bo.buffer_store(v, rsrc(ptr), i)
+    """Word ``i`` of a hand-off written as ``access`` says (``v`` a vector:
+    its words from ``i`` on)."""
+    store_for(access, v, rsrc(ptr), i)
 
 
-def _load_device_word(addr):
-    """The i32 at device address ``addr``, a relaxed agent-scope load: past
-    this XCD's L2, and never hoisted out of a retry loop."""
-    return fx.generic_load(
-        word(addr), memory_order=fx.AtomicOrdering.Monotonic, syncscope="agent"
+def _record_logits(ptr, at):
+    """The thread-independent byte address past the record header."""
+    return ptr + Int64(at + PENDING_RECORD_HEAD) * 4
+
+
+@traced
+def store_pending_slot(
+    slot,
+    m,
+    record: dict,
+    logits,
+    work,
+    num_q_candidates: int,
+    tid,
+    access,
+    queue_pending: bool,
+):
+    """Publish the slot maximum and record using the finish reader's
+    access. Only queued slots also initialize the coarse floor counters."""
+    at = slot * pending_record_words(num_q_candidates)
+    if tid == 0:
+        store_pending(access, m, work["row_max_out"], slot)
+        for field, v in record.items():
+            store_pending(access, v, work["pending_record"], at + field)
+        if const_expr(queue_pending):
+            store_pending(access, Int32(0), work["coarse_done"], slot)
+    logits_at = _record_logits(work["pending_record"], at)
+    first = tid * len(logits)
+    for e, width in word_runs(len(logits)):
+        if const_expr(width == 1):
+            store_pending(access, logits[e], logits_at, first + e)
+        else:
+            words = fx.Vector.from_elements(logits[e : e + width])
+            store_pending(access, words, logits_at, first + e)
+    if const_expr(queue_pending):
+        k = slot * THREADS + tid
+        store_pending(access, Int32(0), work["coarse_count"], k)
+        store_pending(access, Int32(0), work["coarse_mass"], 2 * k)
+        store_pending(access, Int32(0), work["coarse_mass"], 2 * k + 1)
+
+
+def load_pending_record(access: HandOffAccess, ptr, slot, num_q_candidates: int, tid):
+    """Read the record header and this thread's logits at the same scope."""
+    at = slot * pending_record_words(num_q_candidates)
+    head = {field: load_pending_i32(access, ptr, at + field) for field in PendingRecord}
+    q_entries_per_thread = q_entries_per_thread_for(num_q_candidates)
+    logits = load_word_run(
+        access,
+        rsrc(_record_logits(ptr, at)),
+        tid * q_entries_per_thread,
+        q_entries_per_thread,
     )
+    return head, words_as_f32(logits)
 
 
 def compiler_fence_after_wait():
@@ -364,9 +409,9 @@ def add_unfinished_slots(num_unfinished_slots, request, num_slots, tid, flag):
 def load_taken_count(sync):
     """The launch's take count (`TAKEN_COUNT_WORD` of the sync set at device
     address ``sync``): the tickets taken so far, every one of them a CTA's
-    running unit (`pending_floor_helper_ctas`). Read at device scope, issued
-    where called."""
-    return Int32(ld_dev(sync, TAKEN_COUNT_WORD))
+    running unit (`pending_floor_helper_ctas`). Read as a hand-off of the
+    launch (`WITHIN_LAUNCH`), issued where called."""
+    return Int32(load_hand_off(WITHIN_LAUNCH, rsrc(sync), TAKEN_COUNT_WORD, 1))
 
 
 @traced
@@ -405,7 +450,7 @@ def wait_for_count_or_unheld(addr, want, unit_claims, launch_tag, tickets, tid, 
         keep_issued()
         count = Int32(0)
         if tid == 0:
-            count = Int32(_load_device_word(addr))
+            count = load_hand_off_at(WITHIN_LAUNCH, addr)
         keep_issued()
         unheld = first_unheld(claims, launch_tag)
         if (unheld >= 0) & (first_unit + unheld >= num_own_units):
@@ -414,7 +459,7 @@ def wait_for_count_or_unheld(addr, want, unit_claims, launch_tag, tickets, tid, 
             )
         if tid == 0:
             if (unheld < 0) & (count < want):
-                _spin(lambda: Int32(_load_device_word(addr)), lambda c: c < want)
+                _spin(lambda: load_hand_off_at(WITHIN_LAUNCH, addr), lambda c: c < want)
             fx.ptr_store(unheld, flag)
     vector_memory_landed()
     gpu.barrier()
