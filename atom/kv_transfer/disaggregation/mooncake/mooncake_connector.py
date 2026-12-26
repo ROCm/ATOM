@@ -540,6 +540,11 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
         # for legacy relay. Chunked mode claims at allocation because the peer
         # can read after the first forward; it must not be preempted meanwhile.
         self._awaiting_send: set[str] = set()
+        # Finished, advertised (non-chunked, TP-TP) sources whose request was
+        # aborted before decode pulled them: shipped to the workers in the next
+        # metadata (`reqs_not_processed`), which retire the send once no write
+        # of it runs and report it in `finished_sending`.
+        self._aborted_sends: set[ReqId] = set()
         # Producer state each undispatched allocation replaced, by request id:
         # what `cancel_preadmission` restores.
         self._producer_admission_undo: dict[ReqId, tuple] = {}
@@ -673,6 +678,13 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
                 kv_transfer_params=req.kv_transfer_params,
                 local_swa_block_ids=_swa_ring_ids(req),
             )
+
+        aborted = self._aborted_sends
+        if aborted:
+            # After this step's saves: a worker applies `reqs_to_save` first,
+            # so an abort never precedes the source it retires.
+            meta.reqs_not_processed = aborted
+            self._aborted_sends = set()
 
         if self._reqs_need_recv or self._reqs_need_save:
             logger.debug(
@@ -963,6 +975,27 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
             self.is_producer and (seq.kv_transfer_params or {}).get("chunked_transfer")
         ):
             self.send_finished(seq.id)
+
+    def abort_advertised_send(self, seq: Sequence) -> bool:
+        """An abort reached a finished request whose source D may still read.
+
+        Its addresses are out (`request_finished`), so the claim cannot simply
+        drop: a write already running reads these blocks. The workers retire
+        the send once none of its writes runs, refuse later write requests,
+        and report it in `finished_sending`, which releases the blocks through
+        the normal path. A chunked source has its own terminal timeout, and a
+        PP stage takes its blocks from D's request, so both are left alone.
+        """
+        params = seq.kv_transfer_params or {}
+        if (
+            not self.is_producer
+            or self.pp_size != 1
+            or params.get("chunked_transfer")
+            or str(seq.id) not in self._awaiting_send
+        ):
+            return False
+        self._aborted_sends.add(seq.id)
+        return True
 
     def admission_ready(self, seq: Sequence) -> bool:
         params = seq.kv_transfer_params or {}
@@ -1270,6 +1303,27 @@ class MooncakeConnectorScheduler(KVConnectorSchedulerBase):
 # ===================================================================
 # MooncakeConnector — worker-side connector (runs inside each TP rank)
 # ===================================================================
+
+
+@dataclass
+class _UnpulledSends:
+    """A TP-TP producer's bookkeeping for `_expire_unpulled_sends`, all under
+    `_completed_prefills_lock`."""
+
+    # When each cached prefill last saw activity: cached, or a write exited.
+    idle_since: dict = field(default_factory=dict)
+    # Writes of each transfer running now.
+    active: dict = field(default_factory=dict)
+    # Cached prefills the scheduler's abort reached.
+    abort_requested: set = field(default_factory=set)
+    # Retired transfers, oldest first; their late write requests are refused.
+    retired: OrderedDict = field(default_factory=OrderedDict)
+    # A lower bound on min(idle_since): until it is a timeout old, no source
+    # can be due, so a sweep with no abort queued returns without a scan.
+    oldest: float = float("inf")
+    # ATOM_PD_SEND_TIMEOUT_S, read once when the worker starts; 0 = no idle
+    # expiry (an explicit abort still retires).
+    timeout: float = 0.0
 
 
 def _pack_unit_layout(pages) -> bytes | None:
@@ -1607,6 +1661,7 @@ class MooncakeConnector(KVConnectorBase):
         self._kv_ready_expired: dict[ReqId, None] = {}
         self._completed_prefills_lock = threading.Lock()
         self._completed_prefills_cv = threading.Condition(self._completed_prefills_lock)
+        self._unpulled = _UnpulledSends(timeout=envs.ATOM_PD_SEND_TIMEOUT_S)
         self._chunked_prefills: dict[ReqId, ChunkedPrefill] = {}
         self._chunked_local_ids: dict[ReqId, ReqId] = {}
         # Retired transfer id -> whether `pd_source_safe` was reported for it
@@ -2303,12 +2358,139 @@ class MooncakeConnector(KVConnectorBase):
         with self._completed_prefills_lock:
             self._completed_prefills.pop(transfer_id, None)
             self._kv_cache_ready_events.pop(transfer_id, None)
+            self._unpulled.idle_since.pop(transfer_id, None)
+            self._unpulled.abort_requested.discard(transfer_id)
 
     def cache_saved_prefills(self, entries: dict) -> None:
         """Keep saved prefills' blocks for the write listener to look up."""
+        now = time.monotonic()
         with self._completed_prefills_cv:
             self._completed_prefills.update(entries)
+            state = self._unpulled
+            for req_id in entries:
+                state.idle_since[req_id] = now
+            if entries:
+                state.oldest = min(state.oldest, now)
             self._completed_prefills_cv.notify_all()
+
+    def _begin_send(self, transfer_id: TransferId) -> bool:
+        """Count a write of ``transfer_id`` as running; False if it is retired."""
+        state = self._unpulled
+        with self._completed_prefills_lock:
+            if transfer_id in state.retired:
+                return False
+            state.active[transfer_id] = state.active.get(transfer_id, 0) + 1
+            return True
+
+    def _end_send(self, transfer_id: TransferId) -> None:
+        """A write of ``transfer_id`` exited; its source's idle clock restarts."""
+        state = self._unpulled
+        with self._completed_prefills_lock:
+            left = state.active.get(transfer_id, 0) - 1
+            if left > 0:
+                state.active[transfer_id] = left
+            else:
+                state.active.pop(transfer_id, None)
+            if transfer_id in state.idle_since:
+                now = time.monotonic()
+                state.idle_since[transfer_id] = now
+                state.oldest = min(state.oldest, now)
+
+    def _expire_unpulled_sends(self, now: float | None = None) -> list[TransferId]:
+        """Retire finished sources no write runs for: aborted ones at once, the
+        rest after ``ATOM_PD_SEND_TIMEOUT_S`` idle; report them as sent.
+
+        A non-chunked TP-TP source is otherwise released only by a successful
+        write. A decode that never sends its write request (its request ended
+        before the pull, or the router never reached it) or whose write failed
+        (decode went away mid-pull) would keep the scheduler's send claim, so
+        the blocks and state slot, for ever. Retiring refuses any later write
+        request, so decode fails that receive instead of reading reused pages.
+        Idle counts from the last write's exit. A write that succeeded left no
+        RDMA behind. One that failed may have: Mooncake gives up on a sync write
+        without cancelling what it posted (`_rdma_write`), and an abort retires
+        such a source at once. That late RDMA only reads the source, and lands
+        in the destination of a receive decode has already failed and holds
+        (``ATOM_PD_FAILED_WRITE_HOLD_S``), so no live request reads its bytes.
+
+        It runs every producer step and listener poll, so a call with no abort
+        queued and no source a timeout idle returns in O(1), before the lock
+        (`oldest`, and the timeout read once at start); only a call that may
+        retire something takes the lock and scans the sources. The unlocked
+        check reads a set's size and a float, each written under the lock: a
+        park or an abort it misses is seen by the next call (the next step or
+        listener poll), and `_abort_unpulled_sends` sweeps after its update in
+        the same thread.
+        """
+        if not self.is_producer or self.pp_size != 1:
+            return []
+        state = self._unpulled
+        timeout = state.timeout
+        if not state.abort_requested:
+            if timeout <= 0 or not state.idle_since:
+                return []
+            now = time.monotonic() if now is None else now
+            if now - state.oldest < timeout:
+                return []
+        now = time.monotonic() if now is None else now
+        expired: list[TransferId] = []
+        with self._completed_prefills_lock:
+            if not state.abort_requested and (
+                timeout <= 0 or now - state.oldest < timeout
+            ):
+                return []  # nothing aborted, and no source can be idle that long
+            oldest = float("inf")
+            for transfer_id, idle_since in list(state.idle_since.items()):
+                if transfer_id not in self._completed_prefills:
+                    del state.idle_since[transfer_id]
+                    state.abort_requested.discard(transfer_id)
+                    continue
+                if state.active.get(transfer_id):
+                    continue  # its write's exit restarts its clock (`_end_send`)
+                aborted = transfer_id in state.abort_requested
+                if not aborted and not (timeout > 0 and now - idle_since >= timeout):
+                    oldest = min(oldest, idle_since)
+                    continue
+                expired.append(transfer_id)
+                del state.idle_since[transfer_id]
+                state.abort_requested.discard(transfer_id)
+                self._completed_prefills.pop(transfer_id, None)
+                self._kv_cache_ready_events.pop(transfer_id, None)
+                state.retired[transfer_id] = None
+                if len(state.retired) > CHUNKED_RETIRED_TRANSFER_LIMIT:
+                    state.retired.popitem(last=False)
+                logger.warning(
+                    "[PRODUCER] Retiring the send of transfer_id=%s: %s; its "
+                    "source blocks and state slot return to the pool and a "
+                    "later write request for it is refused",
+                    transfer_id,
+                    (
+                        "its request was aborted before decode pulled it"
+                        if aborted
+                        else f"no write of it ran for {now - idle_since:.0f}s "
+                        "(ATOM_PD_SEND_TIMEOUT_S)"
+                    ),
+                )
+            state.oldest = oldest
+        if expired:
+            with self._transfer_refcount_lock:
+                for transfer_id in expired:
+                    self._transfer_refcount.pop(transfer_id, None)
+            with self._completion_lock:
+                for transfer_id in expired:
+                    self._mark_done_sending(transfer_id)
+        return expired
+
+    def _abort_unpulled_sends(self, req_ids) -> None:
+        """Sources the scheduler's abort reached after they were advertised
+        (`abort_advertised_send`): retired once no write of them runs, by this
+        sweep or a later one. The process that caches the saves owns them (a
+        send-process stage forwards this to its send process)."""
+        with self._completed_prefills_lock:
+            self._unpulled.abort_requested.update(
+                req_id for req_id in req_ids if req_id in self._completed_prefills
+            )
+        self._expire_unpulled_sends()
 
     def start_load_kv(self, metadata: ConnectorMetadata) -> None:
         """Initiate KV transfers for pending requests.
@@ -2421,6 +2603,10 @@ class MooncakeConnector(KVConnectorBase):
                     meta.local_slot_index,
                     req_id,
                 )
+            aborted = getattr(metadata, "reqs_not_processed", None)
+            if aborted and self.pp_size == 1:
+                # After this step's saves (above), so the source is known.
+                self._abort_unpulled_sends(aborted)
             self._dispatch_ready_chunked_requests()
             return
 
@@ -2914,6 +3100,8 @@ class MooncakeConnector(KVConnectorBase):
             # Also when prefill goes idle and records no new batch.
             with self._completed_prefills_lock:
                 self._drop_stale_kv_ready_events(time.monotonic())
+            # Before `done_sending` is read below, so a retirement reports now.
+            self._expire_unpulled_sends()
         self._dispatch_ready_chunked_requests()
         with self._completed_prefills_lock:
             source_completions = self._admission_results
@@ -3012,6 +3200,9 @@ class MooncakeConnector(KVConnectorBase):
                     # Expire queued lookups without depending on scheduler polling
                     # or another incoming message to wake this listener.
                     self._dispatch_ready_chunked_requests()
+                    # Likewise unpulled sources; a send process has no
+                    # `get_finished` of its own to run this.
+                    self._expire_unpulled_sends()
                     if not sock.poll(timeout=1000):
                         continue
                     parts = sock.recv_multipart()
@@ -3149,6 +3340,33 @@ class MooncakeConnector(KVConnectorBase):
     # -----------------------------------------------------------------
 
     def _execute_transfer(self, request_data: dict) -> None:
+        """Serve one write request, unless its source was retired.
+
+        TP-TP counts the write as running for `_expire_unpulled_sends`, from
+        before it looks the source up until it exits, on any outcome.
+        """
+        if self.pp_size != 1:
+            self._serve_transfer(request_data)
+            return
+        transfer_id = request_data.get("transfer_id", request_data.get("request_id"))
+        if not self._begin_send(transfer_id):
+            logger.warning(
+                "[PRODUCER] Refusing write request for req %s: transfer_id=%s "
+                "was retired (aborted or unpulled past ATOM_PD_SEND_TIMEOUT_S) "
+                "and its source blocks were freed",
+                request_data.get("request_id"),
+                transfer_id,
+            )
+            self._notify_transfer_result(
+                request_data, success=False, started_writes=False
+            )
+            return
+        try:
+            self._serve_transfer(request_data)
+        finally:
+            self._end_send(transfer_id)
+
+    def _serve_transfer(self, request_data: dict) -> None:
         """Compute offsets and perform RDMA write for a single request."""
         self._send_transfer.posted = False
         try:

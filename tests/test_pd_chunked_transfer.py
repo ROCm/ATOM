@@ -65,6 +65,7 @@ class MemoryEngine:
 
 def producer(pp_rank=0, pp_size=1, num_tokens=10):
     c = mc.MooncakeConnector.__new__(mc.MooncakeConnector)
+    c._unpulled = mc._UnpulledSends()
     c.is_producer = True
     c.tp_size = c.dcp_size = 1
     c.tp_rank = 0
@@ -311,6 +312,7 @@ def test_a_chunked_failure_after_a_posted_write_keeps_the_hold(monkeypatch):
 
 def consumer(expected=2):
     c = mc.MooncakeConnector.__new__(mc.MooncakeConnector)
+    c._unpulled = mc._UnpulledSends()
     c.is_producer = False
     c._cuda_device = 0
     c._kv_staging_reserve = 0
@@ -579,6 +581,7 @@ def test_source_release_requires_every_tp_rank_of_every_pp_stage():
         result = pp.ingest(rank, stage_out)
         assert bool(result.connector_completions) == (rank == 2)
     sched = mc.MooncakeConnectorScheduler.__new__(mc.MooncakeConnectorScheduler)
+    sched._aborted_sends = set()
     result = sched.process_pd_completions(result)
     assert result.finished_sending == {7}
     assert not result.connector_completions
@@ -586,6 +589,7 @@ def test_source_release_requires_every_tp_rank_of_every_pp_stage():
 
 def test_handoff_reaches_decode_scheduler_only_after_tp_quorum():
     sched = mc.MooncakeConnectorScheduler.__new__(mc.MooncakeConnectorScheduler)
+    sched._aborted_sends = set()
     seq = SimpleNamespace(kv_transfer_params={})
     sched._chunked_receiving = {21: seq}
     agg = KVOutputAggregator(2)
