@@ -244,7 +244,7 @@ A worker sends on its three output channels from its main thread (`PushSender`, 
 
 **Data-parallel variant** (`DPEngineCoreProc`):
 
-When `data_parallel_size > 1` (and not `--enable-dwdp`, whose engines each step on their own as a plain `EngineCore`), each EngineCore process is a `DPEngineCoreProc` that synchronizes with other DP ranks via `torch.distributed.all_reduce` on a Gloo process group. The `busy_loop()` override ensures all DP ranks stay in lockstep: a rank with no request runs a step with none (`dummy_execution()`) in the group's phase, to keep NCCL collectives synchronized.
+When `data_parallel_size > 1` (and not `--enable-dwdp`, whose engines each step on their own as a plain `EngineCore`), each EngineCore process is a `DPEngineCoreProc` that synchronizes with other DP ranks via `group_max_each` over the DP group's bound `/dev/shm` atomic ring (single-node) or 2-level `/dev/shm` + `TCP_NODELAY` leader mesh (multi-node) by default (`ATOM_DP_SYNC_BACKEND=auto`), with Gloo (`torch.distributed.all_reduce`) as fallback or opt-out. The `busy_loop()` override ensures all DP ranks stay in lockstep: a rank with no request runs a step with none (`dummy_execution()`) in the group's phase, to keep NCCL collectives synchronized.
 
 ### Collective worker RPC
 

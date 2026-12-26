@@ -49,6 +49,7 @@ from atom.distributed.pp_comm import (
     recv_intermediate_tensors,
 )
 from atom.distributed.pp_ipc import pp_ipc_enabled
+from atom.distributed.shm_dp_sync import close_all_dp_cpu_syncs
 from atom.distributed.ulysses_sp import (
     get_sp_world_size,
     local_num_kv_heads,
@@ -1674,6 +1675,7 @@ class ModelRunner:
             # 1. Destroy distributed env (NCCL + CustomAllreduce + process groups)
             #    Must happen while ops module is still alive for CustomAllreduce
             #    cleanup.
+            close_all_dp_cpu_syncs()
             destroy_dist_env()
             # 2. Release CUDA graphs
             self.req_graph = None

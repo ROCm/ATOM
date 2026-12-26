@@ -234,6 +234,16 @@ def _dp_sync_interval_env() -> int | None:
         return None
 
 
+def _dp_sync_backend_env() -> str:
+    raw = os.getenv("ATOM_DP_SYNC_BACKEND")
+    if raw is None or raw.strip() == "":
+        return "auto"
+    val = raw.strip().lower()
+    if val not in ("auto", "gloo"):
+        raise ValueError(f"ATOM_DP_SYNC_BACKEND must be 'auto' or 'gloo', got {raw!r}")
+    return val
+
+
 environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_DP_SESSION_PREFIX_OWNER_TOKENS": lambda: _nonnegative_int_env(
         "ATOM_DP_SESSION_PREFIX_OWNER_TOKENS", 0
@@ -1490,6 +1500,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # and once the group drains every rank still runs up to N-1 dummy rounds
     # before the next sync.
     "ATOM_DP_SYNC_INTERVAL": _dp_sync_interval_env,
+    # Transport for DP > 1 CPU collectives ("auto" = /dev/shm or 2-level hier, "gloo").
+    "ATOM_DP_SYNC_BACKEND": _dp_sync_backend_env,
     # Pure-DP LM head strategy (only active when the model TP group is size 1 and
     # the DP group is size > 1, i.e. pure DP attention on decode; every other
     # case — TP>1, DP off, prefill, ragged/draft rows, or a unified decode above

@@ -463,6 +463,11 @@ jobs:
           AITER_GIT_REF: ${{ inputs.aiter_commit }}
         run: bash .github/scripts/install_aiter_from_ref.sh
 
+      - name: Build ATOM C extensions in checkout
+        run: |
+          docker exec atom-regression bash -c \
+            "git config --global --add safe.directory /workspace && cd /workspace && SETUPTOOLS_SCM_PRETEND_VERSION_FOR_ATOM=0.0.0+bench.ci python3 setup.py build_ext --inplace -b /tmp/atom-build -t /tmp/atom-build"
+
       - name: Launch server
         env:
           SERVER_ARGS: ${{ matrix.cell.server_args }}
@@ -591,6 +596,7 @@ jobs:
       - name: Clean Up
         if: always()
         run: |
+          docker exec atom-regression bash -c "rm -f /workspace/atom/distributed/_shm_dp_sync*.so /workspace/atom/_version.py" 2>/dev/null || true
           docker stop atom-regression || true
           docker rm atom-regression || true
 
