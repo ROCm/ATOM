@@ -350,8 +350,8 @@ fn atom_format_names_map_to_atomeshs_parsers() {
     assert_eq!(think.as_deref(), Some("atom_markers:</think>"));
     let k3 = reasoning_parser("<|close|>think<|sep|>");
     assert_eq!(k3.as_deref(), Some("kimi_k3"));
-    // A closer atomesh names no parser for is read from the marker itself, not by the
-    // model name, whose MiniMax-M2 parser never sees M3.1's `</mm:think>`.
+    // A closer atomesh names no parser for is read from the marker itself. The worker
+    // configures that parser, so it is used before any model-name fallback.
     let m3 = reasoning_parser("</mm:think>");
     assert_eq!(m3.as_deref(), Some("atom_markers:</mm:think>"));
 }

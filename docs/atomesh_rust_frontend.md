@@ -123,7 +123,7 @@ the bottleneck.
   unset, not the typed request's `medium`). A
   tokenizer llm-tokenizer renders with a built-in encoder, whose `model_type`
   is none of these, is refused at registration. `src/reasoning` adds the `kimi_k3`
-  reasoning parser the `reasoning-parser` crate lacks.
+  and `minimax_m3` reasoning parsers the `reasoning-parser` crate lacks.
 
 ### Code
 
@@ -136,7 +136,7 @@ the bottleneck.
 | `atom/mesh/src/routers/atom_bridge/events.rs` | backend-neutral: `EventRegistry`, `SeqEventSource` (events -> `TokenChunk`), `Admission` |
 | `atom/mesh/src/routers/atom_bridge/py_bridge.rs` | `StepSink` (PyO3), `BridgeDispatcher`, what a request may carry (`BridgeRequest`) |
 | `atom/mesh/src/python.rs` | `launch_mesh(token_bridge=..., served_model_name=..., default_chat_template_kwargs=...)`, exports `StepSink` |
-| `atom/mesh/src/reasoning/` | reasoning parsers the `reasoning-parser` crate lacks (`kimi_k3`) |
+| `atom/mesh/src/reasoning/` | reasoning parsers the `reasoning-parser` crate lacks (`kimi_k3`, `minimax_m3`) |
 
 The router is the gRPC router's pipeline (`routers/grpc/pipeline.rs`) with
 its `Dispatcher` and planner injected, so prepare and render are the code the
