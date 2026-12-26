@@ -10,8 +10,9 @@
 # B4: Qwen3-8B GRPO on-policy, 8 GPUs. Megatron native TP1 x DP8 and 8 colocated
 # ATOM TP1 replicas, asleep while training; weights over CUDA IPC.
 # NeMo-RL v0.8 recipe: 64 prompts x 32 generations = 2048 samples per step, one
-# optimizer step, prompt + response <= 4096, T=1.0, Adam lr 3e-7 (50 warmup),
-# wd 0.01, betas (0.9, 0.999), clip 1.0, PPO clip 0.2. Deviations: README.md.
+# optimizer step, prompt + response <= 4096, T=1.0, Adam lr 3e-7 (the
+# recipe has 2 warmup steps, this case 50), wd 0.01, betas (0.9, 0.999), clip 1.0, PPO
+# clip 0.2. Deviations: README.md.
 
 cluster:
   num_nodes: 1

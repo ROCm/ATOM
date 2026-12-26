@@ -137,7 +137,7 @@ release 镜像固定了 ROCm、PyTorch、AITER、ATOM、Megatron 和 vLLM 的版
       <td></td>
     </tr>
     <tr>
-      <td rowspan="8"><a href="GRPOPerf/README_cn.md">GRPOPerf</a></td>
+      <td rowspan="8"><a href="GRPOPerf/README_cn.md">GRPOPerf</a><br>（<a href="GRPOPerf/report/report.zh.md">报告</a>）</td>
       <td>B1：Qwen3-30B-A3B on-policy，Megatron EP8 + 共置 ATOM</td>
       <td><code>grpoperf-qwen3moe-onpolicy-2node</code> (B1)</td>
       <td>2×8 MI355X</td>

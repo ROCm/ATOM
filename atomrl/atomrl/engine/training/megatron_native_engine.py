@@ -137,6 +137,66 @@ def _te_attention_kwargs(ec, spec) -> dict:
     return {"attention_backend": AttnBackend[name]}
 
 
+def _triton_rmsnorm_backward_only() -> None:
+    """Under ``NVTE_USE_RMSNORM_TRITON=1``, use TE's Triton RMSNorm in backward only.
+
+    ROCm TE's general RMSNorm kernel has no tuned variant for Qwen3-32B's hidden
+    5120: 0.88 ms per 8192 x 5120 backward on MI355X against Triton's 0.05 ms.
+    Swapping both directions made the 32B reference forward slower (31 -> 35 s)
+    although each forward kernel saves only 0.03 ms, so the forward stays on TE's
+    kernel; the fused norm + linear layers read the variable again in backward.
+    TE keys the Triton autotune on (n_rows, n_cols), and dynamic micro batches
+    give nearly every call a new n_rows, each re-running the config sweep (the
+    reference forward took 58 s); the kernels loop over the rows, so the width
+    picks the config and is the key here.
+    """
+    if os.environ.get("NVTE_USE_RMSNORM_TRITON", "0") != "1":
+        return
+    try:
+        import transformer_engine_torch as tex
+        from transformer_engine.pytorch.module import _common
+        from transformer_engine.pytorch.triton_kernels import rmsnorm
+    except ImportError as e:
+        logger.warning(
+            "NVTE_USE_RMSNORM_TRITON=1, but the installed TransformerEngine has no Triton "
+            "RMSNorm: %s",
+            e,
+        )
+        return
+    for name in (
+        "_rmsnorm_fwd_triton",
+        "_rmsnorm_bwd_triton",
+        "_rmsnorm_bwd_dg_reduce_triton",
+    ):
+        tuner = getattr(rmsnorm, name, None)
+        if tuner is not None and hasattr(tuner, "keys"):
+            tuner.keys = ["n_cols"]
+    choose = _common._get_normalization_func
+    if getattr(choose, "_atomrl_te_forward", False):
+        return
+
+    def te_forward(normalization, forward):
+        if forward and normalization == "RMSNorm":
+            return tex.rmsnorm_fwd
+        return choose(normalization, forward)
+
+    te_forward._atomrl_te_forward = True
+    _common._get_normalization_func = te_forward
+
+
+def _keep_te_rmsnorm_modules(module: torch.nn.Module) -> None:
+    """Leave standalone TE RMSNorm modules (Qwen3's per-head q / k norms) on TE.
+
+    TE has tuned kernels for their width, and these modules pick Triton for both
+    directions at construction under ``NVTE_USE_RMSNORM_TRITON=1``.
+    """
+    if os.environ.get("NVTE_USE_RMSNORM_TRITON", "0") != "1":
+        return
+    for m in module.modules():
+        if getattr(m, "use_rmsnorm_triton", False):
+            m.use_rmsnorm_triton = False
+
+
 def _allow_rocm_te_recipes() -> None:
     """Let Megatron's FP8 extra-state unpickler load ROCm TE's recipe objects.
 
@@ -468,10 +528,14 @@ class MegatronNativeEngine(MegatronBaseEngine):
         from atomrl.engine.training.megatron_te_gemm_compat import (
             install as install_te_gemm_compat,
         )
+        from atomrl.lumen.kernels.te_grouped_fp8_quant import (
+            install as install_grouped_fp8_quant,
+        )
 
         # No-op unless megatron-core and TransformerEngine disagree about the
         # general_gemm signature, which the MoE router path would otherwise hit.
         install_te_gemm_compat()
+        install_grouped_fp8_quant()
 
         ec = self.engine_config
         tp = int(ec.get("tensor_model_parallel_size", 1))
@@ -626,6 +690,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
             if self._r3_enabled:
                 moe_kwargs["moe_enable_routing_replay"] = True
 
+        _triton_rmsnorm_backward_only()
         attn_kwargs = _te_attention_kwargs(ec, self._spec)
 
         recompute_kwargs: dict = {}
@@ -893,6 +958,7 @@ class MegatronNativeEngine(MegatronBaseEngine):
             is_moe=self._is_moe,
             names={"moe_training"},
         )
+        _keep_te_rmsnorm_modules(self.module)
         if not bool(ec.get("build_optimizer", True)):
             self._ddp = None
             self.optimizer = None

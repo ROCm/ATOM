@@ -19,6 +19,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 from examples.harness import checks, cli, report
 from examples.harness.manifest import (
     ATOMRL_DIR,
@@ -217,8 +218,9 @@ def test_every_example_builds_its_commands(ex, full: bool) -> None:
     if full and ex.full is None:
         pytest.skip("no full variant")
     lines: list[str] = []
+    # Eight hosts: the largest GRPOPerf rows (Qwen3-235B-A22B on 64 GPUs) span eight nodes.
     runner = Runner(
-        CATALOG, _site(), Options(dry_run=True, full=full), None, echo=lines.append
+        CATALOG, _site(8), Options(dry_run=True, full=full), None, echo=lines.append
     )
     out = runner.run(ex)
     assert out.status == "SKIP" and out.reason == "dry run", out.reason
@@ -231,6 +233,48 @@ def test_every_example_builds_its_commands(ex, full: bool) -> None:
             and "RAY_ROLE=worker" in text
             and "RAY_ROLE=driver" in text
         )
+
+
+_GRPOPERF = [ex for ex in CATALOG.examples if ex.id.startswith("grpoperf-")]
+
+
+@pytest.mark.parametrize("ex", _GRPOPERF, ids=lambda e: e.id)
+def test_a_grpoperf_case_prepares_the_models_it_requires(ex) -> None:
+    models = {r.split("/")[1] for r in ex.requires if r.startswith("models/")}
+    listed = ex.prepare.split("--models", 1)[1].split("&&")[0].split()
+    assert models and models <= set(listed)
+    # prepare builds the data with this tokenizer, in the same call
+    assert "{data_root}/models/Qwen3-8B" in ex.prepare and "Qwen3-8B" in listed
+
+
+def test_eight_host_cases_keep_collectives_on_one_rail() -> None:
+    """The 400 Gb/s NICs reach only the NIC of the same index on another host."""
+    big = [ex for ex in _GRPOPERF if ex.nodes == 8]
+    assert big
+    runner = Runner(CATALOG, _site(8), Options(dry_run=True), None)
+    for ex in big:
+        image = runner.image(ex.image)
+        ctx = runner.context(ex, ex.smoke, image, "/data/logs/x.log", 10)
+        assert runner.env(ex, ex.smoke, image, ctx, 10)["NCCL_CROSS_NIC"] == "0", ex.id
+
+
+def test_cases_that_sync_between_hosts_over_rdma_keep_userptr_memory() -> None:
+    """At 0, ATOM's default for its model runners, RCCL cannot register its buffers with the NIC."""
+    runner = Runner(CATALOG, _site(8), Options(dry_run=True), None)
+    synced = set()
+    for ex in _GRPOPERF:
+        image = runner.image(ex.image)
+        ctx = runner.context(ex, ex.smoke, image, "/data/logs/x.log", 10)
+        config = yaml.safe_load((ATOMRL_DIR / ex.smoke.config).read_text())
+        backend = (config.get("weight_sync") or {}).get("backend")
+        if "weight_sync.backend=rdma" in ctx["overrides"]:
+            backend = "rdma"
+        if ex.nodes > 1 and backend == "rdma":
+            synced.add(ex.aliases[0])
+            env = runner.env(ex, ex.smoke, image, ctx, 10)
+            assert env.get("HSA_USERPTR_FOR_PAGED_MEM") == "1", ex.id
+    assert {"B2", "F2-12P4", "Q32-OFF-MX", "Q235-ON-SEP8-MX"} <= synced
+    assert "Q32-ON-MX" not in synced  # colocated: over CUDA IPC, on each host
 
 
 def test_dapo_command_carries_the_release_table_row() -> None:

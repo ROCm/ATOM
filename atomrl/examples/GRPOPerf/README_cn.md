@@ -1,8 +1,17 @@
-# GRPOPerf：在 MI355X 上跑 NeMo-RL v0.8 性能表的 GRPO 场景
+# GRPOPerf：在 MI355X 上跑 NeMo-RL v0.8 的 GRPO 性能场景
 
 用 AtomRL（Megatron native 训练 + ATOM 生成）在 2 x 8 MI355X 上跑
 按 NeMo-RL v0.8 配方的 8 个 GRPO 性能场景（Qwen3-30B-A3B 用 NeMo-RL 定义的场景，Qwen3-8B 用它 Qwen3-32B 配方的设置），
-指标按 NeMo-RL 的公式重算。[English](README.md)
+指标按 NeMo-RL 的公式重算；Qwen3-32B 和 Qwen3-235B-A22B 的更大场景（2 到 8 台主机）在 [examples.yaml](examples.yaml) 里。[English](README.md)
+
+**报告。** MI355X 上的最终测量（四种精度的完整四张表，Qwen3-8B 到 Qwen3-235B-A22B、8 到 64 卡）、
+方法和图，见 [report/report.zh.md](report/report.zh.md)（[English](report/report.en.md)）。
+从跑通到这次测量的每项优化和修掉的问题，带数据证据：[report/performance_journey.zh.md](report/performance_journey.zh.md)
+（[English](report/performance_journey.en.md)）；按训练策略搜索技能
+（[`.claude/skills/atomrl-strategy-search/`](../../.claude/skills/atomrl-strategy-search/SKILL.md)）的报告格式写的本次搜索，
+每行都有复现命令：[report/strategy_report.zh.md](report/strategy_report.zh.md)（[English](report/strategy_report.en.md)）。
+每次运行怎么检查（NeMo-RL 的 `token_mult_prob_error` 门槛）和收敛结果：[report/correctness.zh.md](report/correctness.zh.md)（[English](report/correctness.en.md)）。
+下面的结果是这个例子的第一次测量，早于报告里包含的那些加速。
 
 ## 例子
 
@@ -17,13 +26,15 @@
 | F3 | `grpoperf-qwen3-8b-1stepoff-fp8gen` | Qwen3-8B | 1-step off | 同 B3 | ATOM `per_block_fp8` | 1x8 |
 | F4 | `grpoperf-qwen3-8b-onpolicy-fp8gen` | Qwen3-8B | on-policy | 同 B4 | ATOM `per_block_fp8` | 1x8 |
 
-每个场景按 NeMo-RL 的工作量和 GRPO 算法跑 10 步：每步 64 个 prompt x 32 条 = 2048 条，prompt + 回复 ≤ 4096，数据 OpenMathInstruct-2，
+上表每个场景按 NeMo-RL 的工作量和 GRPO 算法跑 10 步：每步 64 个 prompt x 32 条 = 2048 条，prompt + 回复 ≤ 4096，数据 OpenMathInstruct-2，
 每批一次优化器步，Adam lr 3e-7、warmup 50 步、从 3e-8 起，对初始模型的 KL 0.01（k3），留一法优势，Math-Verify 奖励；MoE 的 router 冻结、用 fp64，专家重排用融合 kernel（都是 NeMo-RL 的默认设置）。
 训练 BF16；FP8 行只量化生成（注意力、路由、`lm_head` 保持 BF16）。F1、F2 依赖 ATOM 在权重同步时重新量化 FP8 专家。
-检查项要求第 8 步的 `perf/throughput` 在该场景默认配置结果（`examples.yaml`）的 10% 以内。
+检查项要求第 8 步的 `perf/throughput` 在该场景默认配置结果（`examples.yaml`）的 10% 以内；B2、F1、F2 和 `F2-12P4` 只记录，不判定。
+
+[examples.yaml](examples.yaml) 里更大的场景工作量不同。Qwen3-32B（`Q32-*`）和它的 NeMo-RL 配方一样 warmup 2 步；上面的 Qwen3-8B 场景用同一个配方，但跑的是 30B 配方的 50 步：前几步的学习率不同，每步的工作量相同。Qwen3-235B-A22B（`Q235-*`）每步 16 个 prompt x 32 条 = 512 条，prompt + 回复 ≤ 8192，lr 5e-7、warmup 2 步、从 5e-8 起。
 
 有两项设置会改变每步的工作量，每个场景都照表里的 NeMo-RL 配置：old log-prob 是否取自训练前向（`force_on_policy_ratio`），loss 是否带对 rollout 的重要性采样（IS）修正。
-NeMo-RL 没有 Qwen3-8B 的行，B3、B4、F3、F4 照它的 Qwen3-32B 配置。
+NeMo-RL 没有 Qwen3-8B 的配方，B3、B4、F3、F4 照它的 Qwen3-32B 配方。
 
 | # | NeMo-RL 配置 | old log-prob | IS 修正 | 训练之外的前向 |
 |---|---|---|---|---|
@@ -57,7 +68,6 @@ NeMo-RL 没有 Qwen3-8B 的行，B3、B4、F3、F4 照它的 Qwen3-32B 配置。
 - B1 每步：生成 71.1 s、参考模型前向 22.9 s、训练 64.9 s、权重同步 5.8 s；F1：生成 61.0 s、old log-prob 前向 23.3 s、参考模型前向 23.0 s、训练 65.6 s、权重同步 6.5 s。F2 的关键路径在训练端：old log-prob 前向 32.7 s、参考模型前向 32.2 s、训练 110.8 s、权重同步 6.9 s，生成（114.1 s）和它们重叠。B2 也是：参考模型前向 32.4 s、训练 111.2 s、权重同步 6.3 s，生成 128.4 s。
 - B3 两端差不多：生成 133.9 s，对参考模型前向 31.4 s、训练 101.2 s、权重同步 2.4 s。计入的运行取自同一配置 200 步运行的第 1–10 步（warmup 之后学习率不变，也不做验证、不存 checkpoint），这 10 步和单独跑 10 步相同。F3（B3 加 FP8 生成）两端同样差不多：生成 134.6 s，对参考模型前向 31.5 s、训练 100.8 s、权重同步 2.5 s，所以 FP8 生成缩短不了它的步时。
 - F4 每步：生成 86.1 s、参考模型前向 17.3 s、训练 51.0 s、权重同步 3.3 s。FP8 生成对 Qwen3-8B 只比 B4（87.4 s）快约 1 秒。
-- NeMo-RL 没有 Qwen3-8B 的数据（它的对应行是 Qwen3-32B）。
 - NeMo-RL 的 fp64 router 在这里让 Qwen3-30B-A3B 的训练多花约 11%：B1 的布局放到一台机器上（`B1-1N`，第 2–4 步），用它每步训练 106.4 s，换成 fp32 router 是 95.2 s，参考模型前向 40 s 对 36 s。
   KL 项约多 2%（去掉后 104 s）；冻结 router 对耗时没有可测出的影响。两者都按 NeMo-RL 的设置保留。
 - 有两处改动能把这部分开销大部分省回来。冻结的 router 不再计算 fp64 的权重梯度（autograd 本来就会把它丢掉），训练逐位不变，开 `freeze_moe_router` 时自动生效；上面的表是在它之前测的，它让 `B1-1N` 的训练快 3.2%。`policy.training.megatron_cfg.moe_expert_probs_dtype: fp32`（默认关）再让专家拿到 fp32 的路由概率，概率加权的 SwiGLU 和它的 backward 就不再在 fp64 里算；router 的 logits、softmax、top-k 仍是 fp64，和 NeMo-RL 的 fp64 加权相比，约 4e-6 的 bf16 激活差一个最低位。两项都开、每行跑两次 10 步：B1 2,640（+3.8%）、B2 2,976（+6.3%）、F1 2,437（+4.4%）、F2 2,421（+5.5%）tokens/s/GPU，每次都过门槛。
@@ -102,9 +112,20 @@ B2、F2 两行用条目 `B2-12P4`、`F2-12P4` 跑：12 张训练卡（8 + 4）�
 bash examples/run.sh B2-12P4 --site site.yaml --atom-src .. --no-check
 ```
 
-`prepare` 按 DAPO 例子固定的 revision 下载两个模型（就是测量用的版本），再用 [prepare_data.py](prepare_data.py)
+`prepare` 只在第一台主机上跑。两台及以上的场景，要在其余每台主机的相同路径上放同一份数据目录（模型和数据）。
+
+站点文件的 `rdma` 一节填哪种网卡，取决于训练卡怎么分到各主机：
+
+- `B2-12P4`、`F2-12P4` 一台放 8 张训练卡、另一台放 4 张，要用一张能连到对面所有 GPU 的网卡：这里是每台一张 200 Gb/s（`hca: mlx5_0`，`gid_index: 3`），30B 各行也是在它上面测的。
+- 每台训练卡数相同的场景可以用 8 张 400 Gb/s（`hca: ionic`，`gid_index: 1`）。这些网卡只和对面同编号的互通，所以不均分的布局在第一次训练集合通信时就会失败。容器里还要把主机自己的 `libionic` 挂到镜像的那一份上（站点文件里该镜像的 `run_args`）。8 台主机时 RCCL 还要设 `NCCL_CROSS_NIC=0`，否则集合通信可能把不同编号的网卡连在一起；8 台主机的场景已经设好。
+
+在主机之间用 RDMA 同步权重的场景都设了 `HSA_USERPTR_FOR_PAGED_MEM=1`：ATOM 给模型进程的默认值是 0，RCCL 就不能向网卡注册缓冲，第一次权重同步会失败。
+
+2 到 8 台主机的 Qwen3-32B（`Q32-*`）和 Qwen3-235B-A22B（`Q235-*`）场景是为报告在较早的代码上测的，列在 [examples.yaml](examples.yaml) 里；它们的检查只记录吞吐，不判定。
+
+`prepare` 按 `DAPO/tools/prepare_data.py` 固定的 revision 下载该场景要用的模型（就是测量用的版本；Qwen3-235B-A22B 有 438 GB），再用 [prepare_data.py](prepare_data.py)
 生成 NeMo-RL 的数据：OpenMathInstruct-2 `train_1M`（固定 revision），95/5 切分（seed 42）和 `cot.txt` 提示，95 万 / 5 万条。
-每个场景约 30–55 分钟。每次运行和其他例子一样判定（退出码、跑到最后一步、权重同步、吞吐检查），结果在 `atomrl/output/regression/<时间>-<label>/`（`summary.md` 和日志）；`metrics.py` 从训练日志算出表里各列和 NeMo-RL 的门槛。
+每个场景约 30–55 分钟，四机的 Qwen3-235B-A22B 场景要 70 分钟以上。每次运行和其他例子一样判定（退出码、跑到最后一步、权重同步、吞吐检查），结果在 `atomrl/output/regression/<时间>-<label>/`（`summary.md` 和日志）；`metrics.py` 从训练日志算出表里各列和 NeMo-RL 的门槛。
 要用 NeMo-RL 的布局，例如给 B1 加 `--override policy.training.megatron_cfg.expert_model_parallel_size=16`。
 
 数据是用 `rocm/atom-dev:atomrl-dapo-gfx950-rocm7.2.4-261125`（`4ede265ad0f1`）、用 `--atom-src ..` 挂上这个 checkout 测的：F1、F2 要用它的 FP8 专家重新量化，镜像里的 ATOM 还没有。
@@ -113,8 +134,8 @@ bash examples/run.sh B2-12P4 --site site.yaml --atom-src .. --no-check
 ## FP8 训练
 
 4 个 FP8 场景把训练也换成 FP8：TransformerEngine tensorwise current scaling、E4M3、首尾各一层保持 BF16，rollout 不变，配置同「例子」；
-261125 上每个场景一次运行（[measured/runs.csv](measured/runs.csv)）。NeMo-RL 的 FP8 行训练是 BF16，它的门槛是针对 BF16 训练定的，这里不适用，改为列出偏差数值。
-这组数据是在上面的 NeMo-RL GRPO 对齐之前测的（KL 为 0、组内均值 / std 优势、字符串匹配奖励），还没有用对齐后的代码重测。
+261125 上每个场景一次运行（[measured/runs.csv](measured/runs.csv)）。NeMo-RL 的 FP8 配方训练用 BF16，它的门槛是针对 BF16 训练定的，这里不适用，改为列出偏差数值。
+这组数据是在上面的 NeMo-RL GRPO 对齐之前测的（KL 为 0、组内均值 / std 优势、字符串匹配奖励）。对齐后的同样场景见[报告](report/report.zh.md)的表 2。
 
 | # | Tokens/s/GPU | 步时 (s) | 训练 (s) | 对 BF16 训练 | `k3_kl` | `token_mult_prob_error` 中位数 / 最后一步 |
 |---|---|---|---|---|---|---|
@@ -140,18 +161,18 @@ bash examples/run.sh F4 --site site.yaml --atom-src .. --no-check \
 
 ## 指标
 
-- Tokens/s/GPU = 一步的 token 数（prompt + 回复，2048 条全算）÷ 步时 ÷ 全部 GPU（含生成卡），AtomRL 日志里就是 `perf/throughput`。
+- Tokens/s/GPU = 一步的 token 数（prompt + 回复，样本全算）÷ 步时 ÷ 全部 GPU（含生成卡），AtomRL 日志里就是 `perf/throughput`。
   平均生成长度 = 平均回复 token 数。
 - 门槛：`token_mult_prob_error`（exp|生成 logprob − 训练 logprob| 的平均）10 步的中位数 < 1.1，且最后一步 < 1.1。
 
 ## 和 NeMo-RL 的差异
 
-算法相同，每步的工作量也相同；不同的只是东西放在哪里、怎么跑。
+算法相同，每步的工作量也相同；不同的只是东西放在哪里、怎么跑。第一条和第四条说的是 30B 和 8B，更大的场景写在括号里。
 
-- 参考模型的权重一直放在 GPU 上，参考前向时原地交换进去；NeMo-RL 把它放在主机内存里，每步拷进拷出。优化器也不 offload：MI355X 的显存放得下。
+- 参考模型的权重一直放在 GPU 上，参考前向时原地交换进去；NeMo-RL 把它放在主机内存里，每步拷进拷出。优化器也不 offload：MI355X 的显存放得下。（Qwen3-32B 和 NeMo-RL 一样把参考权重放在主机内存；四台主机的 Qwen3-235B-A22B 把优化器放在主机内存。）
 - 1-step off 在更新权重前等正在生成的那一批结束；NeMo-RL 在生成中途更新权重（`in_flight_weight_updates`），它有一部分轨迹混合了两个策略。
-- FP8 生成用 ATOM 的 `ptpc_fp8`（30B）和 `per_block_fp8`（8B），NeMo-RL 用 MXFP8，保持 BF16 的层相同；ATOM 的权重同步还不能把专家重新量化成 MXFP8。
-- 梯度规约用 FP32（NeMo-RL 用 BF16）。
+- FP8 生成用 ATOM 的 `ptpc_fp8`（30B）和 `per_block_fp8`（8B），NeMo-RL 用 MXFP8，保持 BF16 的层相同。报告的表 4 是同样的场景换成 MXFP8 生成，ATOM 的权重同步同样能重新量化。
+- 梯度规约用 FP32（NeMo-RL 用 BF16）。（Qwen3-32B 用 BF16。）
 - 每行用最快的并行配置（写在表里），不是 NeMo-RL 的布局。
 - NeMo-RL 每 10 步验证一次；这里不验证，不影响训练。
 - prompt 来自同一份数据、同样的切分和 seed，打乱的顺序不同。
