@@ -10,8 +10,9 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from aiter_stub import atom_without_aiter
 
-from atom.model_ops.lora import add_grouped_lora, attach_lora, has_adapter
+from atom.model_ops.lora import add_grouped_lora, attach_lora
 from atom.models.deepseek_v41.lora import _whole
 
 
@@ -111,26 +112,10 @@ def test_attention_output_projection(fused_attention, fused_woa, leading_shape):
     assert result is model.wo_b.return_value
 
 
-def _attention_methods(names, scope):
-    """`Attention`'s methods, compiled without its GPU-only imports."""
-    source = (
-        Path(__file__).resolve().parents[1] / "atom/models/deepseek_v41/attention.py"
-    )
-    cls = next(
-        node
-        for node in ast.parse(source.read_text()).body
-        if isinstance(node, ast.ClassDef) and node.name == "Attention"
-    )
-    body = [
-        node
-        for node in cls.body
-        if isinstance(node, ast.FunctionDef) and node.name in names
-    ]
-    assert {node.name for node in body} == set(names)
-    exec(  # noqa: S102 - execute production methods without GPU-only imports.
-        compile(ast.Module(body=body, type_ignores=[]), str(source), "exec"), scope
-    )
-    return scope
+@pytest.fixture
+def attention():
+    with atom_without_aiter() as load:
+        return load("atom.models.deepseek_v41.attention")
 
 
 GROUPS, O_RANK, WIDTH, LORA_RANK = 2, 64, 256, 4
@@ -154,7 +139,9 @@ def _grouped_delta(woa, x):
 
 
 @pytest.mark.parametrize("runs_bf16", [False, True])
-def test_an_adapted_wo_a_adds_its_delta_to_what_wo_b_reads(runs_bf16):
+def test_an_adapted_wo_a_adds_its_delta_to_what_wo_b_reads(
+    monkeypatch, attention, runs_bf16
+):
     """Both of `Attention`'s output paths, the FP8 GEMM's and the BF16 one's;
     small integers, so every product and sum is exact."""
     rows, heads = 3, 16
@@ -163,18 +150,17 @@ def test_an_adapted_wo_a_adds_its_delta_to_what_wo_b_reads(runs_bf16):
     base = torch.arange(rows * GROUPS * O_RANK).reshape(rows, GROUPS, O_RANK) % 7
     base = base.bfloat16()
     unit = torch.full((rows, GROUPS, WIDTH // 32), 127, dtype=torch.uint8)
-    scope = _attention_methods(
-        {"_project_out", "_project_quantized_out"},
-        {
-            "torch": torch,
-            "inverse_rope_group_quant": lambda *a, **k: (
-                x.to(torch.float8_e4m3fn),
-                unit,
-            ),
-            "batched_gemm_a8w8_mxscale_bpreshuffle": lambda *a, **k: base.clone(),
-            "add_grouped_lora": add_grouped_lora,
-        },
+    monkeypatch.setattr(
+        attention,
+        "inverse_rope_group_quant",
+        lambda *args, **kwargs: (x.to(torch.float8_e4m3fn), unit),
     )
+    monkeypatch.setattr(
+        attention,
+        "batched_gemm_a8w8_mxscale_bpreshuffle",
+        lambda *args, **kwargs: base.clone(),
+    )
+    methods = attention.Attention
     woa = _adapted_woa(
         runs_bf16=runs_bf16,
         weight=torch.zeros(GROUPS * O_RANK, WIDTH, dtype=torch.bfloat16),
@@ -189,10 +175,10 @@ def test_an_adapted_wo_a_adds_its_delta_to_what_wo_b_reads(runs_bf16):
         wo_a=woa,
         wo_b=Mock(),
     )
-    model._project_quantized_out = scope["_project_quantized_out"].__get__(model)
+    model._project_quantized_out = methods._project_quantized_out.__get__(model)
     rope = Mock(return_value=x.view(1, rows, heads, -1))
     output = torch.empty(1, rows, heads, model.head_dim, dtype=torch.bfloat16)
-    scope["_project_out"](model, output, rope, torch.arange(rows).view(1, rows))
+    methods._project_out(model, output, rope, torch.arange(rows).view(1, rows))
     delta = _grouped_delta(woa, x)
     assert delta.any()
     want = delta if runs_bf16 else base.double() + delta
@@ -200,15 +186,14 @@ def test_an_adapted_wo_a_adds_its_delta_to_what_wo_b_reads(runs_bf16):
     assert torch.equal(got.double(), want.reshape(1, rows, -1))
 
 
-def test_an_adapted_wo_a_keeps_off_the_epilogue_that_quantizes_its_output():
-    log, supported = Mock(), Mock(return_value=True)
-    scope = _attention_methods(
-        {"process_weights_after_loading"},
-        {
-            "has_adapter": has_adapter,
-            "_log_woa_quant_path": log,
-            "batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant_supported": supported,
-        },
+def test_an_adapted_wo_a_keeps_off_the_epilogue_that_quantizes_its_output(
+    monkeypatch, attention
+):
+    monkeypatch.setattr(attention, "_log_woa_quant_path", Mock())
+    monkeypatch.setattr(
+        attention,
+        "batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant_supported",
+        lambda *args: True,
     )
     fields = {
         "weight": torch.empty(GROUPS * O_RANK, WIDTH),
@@ -224,5 +209,5 @@ def test_an_adapted_wo_a_keeps_off_the_epilogue_that_quantizes_its_output():
             groups=GROUPS,
             o_rank=O_RANK,
         )
-        scope["process_weights_after_loading"](model)
+        attention.Attention.process_weights_after_loading(model)
         assert model._fuse_woa_quant is fused

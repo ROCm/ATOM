@@ -10,6 +10,7 @@ so every BF16 product and sum here is exact, and so is the reference.
 """
 
 import inspect
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -735,3 +736,24 @@ def test_sleep_refuses_weights_an_adapter_sync_leaves_as_loaded(monkeypatch):
     assert all(p.numel() for p in runner.model.parameters())
     runner.model = _v41_model()
     assert weight_release_refusal(runner) is None
+
+
+def test_a_sleep_that_keeps_the_weights_resident_takes_adapters():
+    """The remedy the refusal names."""
+    runner = _Runner(_adapted(_v41_model()))
+    assert "sleep_keeps_memory_resident" in weight_release_refusal(runner)
+    runner.enforce_eager = False
+    runner.config.sleep_keeps_memory_resident = True
+    assert weight_release_refusal(runner) is None
+
+
+def test_config_takes_lora_config_as_a_dict_of_its_fields():
+    fixture = Path(__file__).parent / "models" / "deepseek_v41" / "fixtures"
+    with atom_without_aiter() as load:
+        config = load("atom.config")
+        made = config.Config(
+            str(fixture), enforce_eager=True, lora_config={"rank": 16, "alpha": 32}
+        )
+        assert made.lora_config == config.LoRAConfig(rank=16, alpha=32)
+        with pytest.raises(TypeError, match="lora_config must be"):
+            config.Config(str(fixture), enforce_eager=True, lora_config=16)

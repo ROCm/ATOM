@@ -72,8 +72,7 @@ def weight_release_refusal(runner) -> str | None:
     return (
         "a weight sync of a model with LoRA adapters writes the adapters alone, so "
         "its base has to stay as loaded. Keep the weights resident "
-        "(Config.sleep_keeps_memory_resident, with CUDA graphs) or release only the "
-        "KV cache"
+        "(Config.sleep_keeps_memory_resident, with CUDA graphs)"
     )
 
 
