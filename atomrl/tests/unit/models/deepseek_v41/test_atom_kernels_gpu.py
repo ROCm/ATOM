@@ -7,6 +7,8 @@
 tests replace the kernels, so only these see a change of ATOM's names, arguments or outputs.
 """
 
+import importlib
+
 import pytest
 import torch
 from atomrl.models.deepseek_v41 import ops
@@ -21,13 +23,23 @@ pytestmark = [
 HC, DIM = 4, 5120
 
 
+def _import_atom(module):
+    """Skips for an AITER older than ATOM needs; a module ATOM no longer has is a failure."""
+    try:
+        importlib.import_module(module)
+    except ImportError as e:
+        if (e.name or "").split(".")[0] != "aiter":
+            raise
+        pytest.skip(f"{module} needs a newer AITER: {e}")
+
+
 def _randn(*shape, seed, scale=1.0):
     g = torch.Generator().manual_seed(seed)
     return (torch.randn(*shape, generator=g) * scale).cuda()
 
 
 def test_the_sparse_attention_through_atoms_kernel_is_the_models(monkeypatch):
-    pytest.importorskip("atom.model_ops.v4_kernels.paged_2src", exc_type=ImportError)
+    _import_atom("atom.model_ops.v4_kernels.paged_2src")
     b, s, h, d, rows, slots = 2, 24, 64, 512, 300, 96
     q = _randn(b, s, h, d, seed=0).bfloat16()
     kv = _randn(b, rows, d, seed=1).bfloat16()
@@ -67,9 +79,7 @@ def _block():
 def test_a_seam_through_atoms_kernel_is_the_models():
     """The owed post, the mixes of the new residual, its collapse with the carried pre-mix and the
     norm of the sublayer's input."""
-    pytest.importorskip(
-        "atom.model_ops.deepseek_v41.mhc_pre_delayed", exc_type=ImportError
-    )
+    _import_atom("atom.model_ops.deepseek_v41.mhc_pre_delayed")
     block = _block()
     params = (block.hc_ffn_fn, block.hc_ffn_scale, block.hc_ffn_base)
     residual = _randn(1, 12, HC, DIM, seed=8).bfloat16()

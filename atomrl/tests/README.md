@@ -54,6 +54,8 @@ repository root.
     `mhc_pre_dsv4(pre_mix=)`, which come with ROCm/aiter#10302 and
     ROCm/aiter#10303. With an older AITER they fail with a `TypeError`; the
     `unit-tests` example leaves them out.
+  - `test_atom_kernels_gpu.py` runs ATOM's own kernels and needs this checkout's
+    `atom`; the images' is older. The `unit-tests` example leaves it out.
   - `test_megatron_moe_gpu.py` needs ROCm/Megatron-LM with the DeepSeek-V4 source
     patches (`lumen/examples/dsv4/PATCHES.md`), as
     `lumen/examples/dsv4/prepare_rocm_megatron.sh` clones and patches it, and skips

@@ -21,8 +21,9 @@ images:
       TAG=atomrl:release-base OUT_TAG=atomrl:release bash atomrl/release/precompile_kernels.sh
 
 examples:
-  # The ignored and deselected cases need ROCm/aiter#10302 and #10303, which the
-  # release image's AITER does not have yet: drop these options when it does.
+  # Drop these options when the release image has what the left-out cases need:
+  # ROCm/aiter#10302 and #10303 in its AITER, and an ATOM with DeepSeek-V4.1's
+  # hyper-connection kernel for test_atom_kernels_gpu.py.
   - id: unit-tests
     title: "AtomRL unit tests (tests/unit, tests/integration), GPU tests included"
     tier: t0
@@ -35,6 +36,7 @@ examples:
       --rootdir={atomrl}
       --ignore=tests/unit/models/deepseek_v41/test_sparse_attention_kernel.py
       --ignore=tests/unit/models/deepseek_v41/test_mhc_kernel.py
+      --ignore=tests/unit/models/deepseek_v41/test_atom_kernels_gpu.py
       --deselect "tests/unit/models/deepseek_v41/test_model_gpu.py::test_the_model_on_a_gpu_is_the_one_on_the_cpu[SPARSE_ATTENTION_KERNEL]"
       --deselect "tests/unit/models/deepseek_v41/test_model_gpu.py::test_the_model_on_a_gpu_is_the_one_on_the_cpu[MHC_KERNEL]"
       --deselect "tests/unit/models/deepseek_v41/test_model_gpu.py::test_the_model_on_a_gpu_is_the_one_on_the_cpu[SPARSE_ATTENTION_KERNEL+MHC_KERNEL+BF16_GEMM]"
