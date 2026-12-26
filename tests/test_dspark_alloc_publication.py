@@ -80,8 +80,6 @@ def _setup(m):
     p.mtp_k = T  # `draft_tokens_per_seq`: no rolling window, so the whole width
     p.draft_tokens_per_seq = T
     p.query_rows_per_seq = T
-    p._block_shift = 0
-    p._block_write_rows = T
     p._blk_slots = torch.zeros(MAX_BS * T, dtype=torch.int64)
     p._blk_ctx_lens = torch.zeros(MAX_BS, dtype=torch.int32)
     p._blk_positions = torch.zeros(MAX_BS, T, dtype=torch.int64)

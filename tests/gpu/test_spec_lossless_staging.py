@@ -100,8 +100,6 @@ def proposer(
     window = getattr(prop.model, "window_size", None)
     prop.draft_tokens_per_seq = MTP_K if window is None else min(MTP_K, int(window))
     prop.query_rows_per_seq = prop.draft_tokens_per_seq
-    prop._block_shift = 0
-    prop._block_write_rows = prop.draft_tokens_per_seq
     prop.lossless = dspark_lossless.DSparkLossless.arm(prop)
     if bind and prop.lossless is not None:
         prop.lossless.bind_target(target_vars(), prop)
