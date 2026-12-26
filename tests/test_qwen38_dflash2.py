@@ -41,6 +41,14 @@ def _dflash2():
     return _LOAD("atom.models.dflash2.model")
 
 
+def _attention():
+    return _LOAD("atom.models.dflash2.attention")
+
+
+def _layers():
+    return _LOAD("atom.models.dflash2.layers")
+
+
 def _selector():
     return _LOAD("atom.models.dflash2.selector")
 
@@ -210,8 +218,9 @@ class _Projection(nn.Module):
         return hidden.new_zeros(hidden.shape[0], 4 * self.groups)
 
 
-def _conv(mod, hidden_size, block_size=8):
-    conv = mod.DFlash2GroupedConv.__new__(mod.DFlash2GroupedConv)
+def _conv(hidden_size, block_size=8):
+    layers = _layers()
+    conv = layers.DFlash2GroupedConv.__new__(layers.DFlash2GroupedConv)
     nn.Module.__init__(conv)
     conv.block_size = block_size
     conv.group_size = 2
@@ -224,6 +233,7 @@ def _conv(mod, hidden_size, block_size=8):
 @pytest.mark.parametrize("num_draft", [1, 3, 7])
 def test_native_backbone_uses_runtime_width(monkeypatch, num_draft):
     mod = _dflash2()
+    layers = _layers()
     calls = []
     block_size = num_draft + 1
 
@@ -231,7 +241,7 @@ def test_native_backbone_uses_runtime_width(monkeypatch, num_draft):
         calls.append((hidden.shape, block_size))
         return hidden
 
-    monkeypatch.setattr(mod, "dflash2_grouped_conv", fused_conv)
+    monkeypatch.setattr(layers, "dflash2_grouped_conv", fused_conv)
     model = mod.DFlash2Model.__new__(mod.DFlash2Model)
     nn.Module.__init__(model)
     model.noise_token_id = 99
@@ -247,13 +257,13 @@ def test_native_backbone_uses_runtime_width(monkeypatch, num_draft):
     model.rope_positions = lambda positions: positions
     model.layers = nn.ModuleList()
     for _ in range(5):
-        layer = mod.DFlash2DecoderLayer.__new__(mod.DFlash2DecoderLayer)
+        layer = layers.DFlash2DecoderLayer.__new__(layers.DFlash2DecoderLayer)
         nn.Module.__init__(layer)
         layer.input_layernorm = _IdentityNorm()
         layer.post_attention_layernorm = _IdentityNorm()
-        layer.attention_conv = _conv(mod, 4, block_size)
+        layer.attention_conv = _conv(4, block_size)
         layer.self_attn = _IdentityAttention()
-        layer.mlp_conv = _conv(mod, 4, block_size)
+        layer.mlp_conv = _conv(4, block_size)
         layer.mlp = nn.Identity()
         model.layers.append(layer)
     model.final_norm = _IdentityNorm()
@@ -457,7 +467,7 @@ def test_default_dspark_query_rows_remain_the_emitted_width(num_draft):
 
 
 def test_dflash2_attention_matches_explicit_per_query_sliding_reference():
-    mod = _dflash2()
+    mod = _attention()
     torch.manual_seed(17)
     query = torch.randn(8, 3)
     key = torch.randn(18, 3)
@@ -960,7 +970,7 @@ def test_attention_writes_every_row_of_the_current_query_block(monkeypatch):
     hands every query row's K and V to the fused write at that row's slot,
     the step's slots past the block's rows left alone; a row count that is not
     the slot count is refused before the launch."""
-    mod = _dflash2()
+    mod = _attention()
     forward_context = _LOAD("atom.utils.forward_context")
     attention, writes = _kv_writing_attention(mod, monkeypatch)
     rows = 16
@@ -1004,7 +1014,7 @@ def test_context_rows_of_every_layer_go_to_one_fused_write(monkeypatch):
     write_context_kv` runs once for every layer): each layer's K and V sit
     side by side in ``kv``, so one write takes the first layer's at the
     layers' stride, with no query and the layers' stacked k-norm weights."""
-    mod = _dflash2()
+    mod = _attention()
     attention, writes = _kv_writing_attention(mod, monkeypatch)
     rows, layers = 5, 3
     kv = torch.arange(rows * layers * 4, dtype=torch.float32).view(rows, -1)
@@ -1080,7 +1090,8 @@ def test_context_kv_plan_needs_caches_at_one_stride_and_follows_the_binding():
 
 
 def test_validated_architecture_fields_drive_layer_parameter_construction(monkeypatch):
-    mod = _dflash2()
+    attention = _attention()
+    layers = _layers()
     config = _draft_config()
     observed = {}
 
@@ -1113,21 +1124,21 @@ def test_validated_architecture_fields_drive_layer_parameter_construction(monkey
         def __init__(self, *_args, **_kwargs):
             super().__init__()
 
-    monkeypatch.setattr(mod, "QKVParallelLinear", _QKV)
-    monkeypatch.setattr(mod, "RowParallelLinear", _Linear)
-    monkeypatch.setattr(mod, "RMSNorm", _Norm)
-    monkeypatch.setattr(mod, "DualRMSNorm", _DualNorm)
+    monkeypatch.setattr(attention, "QKVParallelLinear", _QKV)
+    monkeypatch.setattr(attention, "RowParallelLinear", _Linear)
+    monkeypatch.setattr(attention, "RMSNorm", _Norm)
+    monkeypatch.setattr(attention, "DualRMSNorm", _DualNorm)
     monkeypatch.setattr(
-        mod,
+        attention,
         "get_rope",
         lambda *_args, **_kwargs: types.SimpleNamespace(),
     )
     monkeypatch.setattr(
-        mod,
+        attention,
         "KVCacheBinding",
         lambda layer_num: types.SimpleNamespace(layer_num=layer_num),
     )
-    mod.DFlash2Attention(config, 0)
+    attention.DFlash2Attention(config, 0)
 
     class _Attention(nn.Module):
         def __init__(self, *_args, **_kwargs):
@@ -1142,10 +1153,11 @@ def test_validated_architecture_fields_drive_layer_parameter_construction(monkey
         def __init__(self, **_kwargs):
             super().__init__()
 
-    monkeypatch.setattr(mod, "DFlash2Attention", _Attention)
-    monkeypatch.setattr(mod, "Qwen3MLP", _MLP)
-    monkeypatch.setattr(mod, "DFlash2GroupedConv", _Conv)
-    mod.DFlash2DecoderLayer(config, 0)
+    monkeypatch.setattr(layers, "RMSNorm", _Norm)
+    monkeypatch.setattr(layers, "DFlash2Attention", _Attention)
+    monkeypatch.setattr(layers, "Qwen3MLP", _MLP)
+    monkeypatch.setattr(layers, "DFlash2GroupedConv", _Conv)
+    layers.DFlash2DecoderLayer(config, 0)
 
     assert observed["attention_bias"] is False
     assert observed["mlp"] == (5120, 17408, "silu")

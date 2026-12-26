@@ -21,13 +21,17 @@ def _dflash2():
     return importlib.import_module("atom.models.dflash2.model")
 
 
+def _attention():
+    return importlib.import_module("atom.models.dflash2.attention")
+
+
 def _selector():
     return importlib.import_module("atom.models.dflash2.selector")
 
 
 @pytest.mark.parametrize("query_width", [2, 4, 8])
 def test_gpu_paged_attention_matches_reference(query_width):
-    mod = _dflash2()
+    mod = _attention()
     torch.manual_seed(29)
     device = "cuda"
     entry_tokens, context, window = 4, 10, 6
@@ -133,7 +137,7 @@ def test_gpu_selector_path_supports_strided_edge_scores():
 
 @pytest.mark.parametrize("num_draft", [1, 3, 7])
 def test_gpu_block_write_preserves_context_anchor_and_matches_reference(num_draft):
-    mod = _dflash2()
+    mod = _attention()
     torch.manual_seed(41 + num_draft)
     device = "cuda"
     query_rows, context_start = num_draft + 1, 2

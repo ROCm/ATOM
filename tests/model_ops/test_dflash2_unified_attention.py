@@ -11,7 +11,7 @@ from aiter_stub import atom_under_stubs
 
 def _dflash2():
     with atom_under_stubs() as load:
-        return load("atom.models.dflash2.model")
+        return load("atom.models.dflash2.attention")
 
 
 @pytest.mark.parametrize("sliding_window", [2048, 0])

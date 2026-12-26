@@ -23,7 +23,7 @@ from vllm.model_executor.models.qwen3_dflash2 import (
 )
 from vllm.model_executor.models.utils import maybe_prefix
 
-from atom.models.dflash2.model import convolve_dflash2_side
+from atom.models.dflash2.layers import convolve_dflash2_side
 from atom.spec_decode.dflash2_contract import (
     DRAFT_ARCHITECTURE,
     draft_modality_flags,

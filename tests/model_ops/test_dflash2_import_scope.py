@@ -29,6 +29,8 @@ sys.path.insert(0, str(Path.cwd() / "tests"))
 from aiter_stub import atom_under_stubs
 
 adapters = {
+    "atom.models.dflash2.attention",
+    "atom.models.dflash2.layers",
     "atom.models.dflash2.model",
 }
 real_import_module = importlib.import_module
