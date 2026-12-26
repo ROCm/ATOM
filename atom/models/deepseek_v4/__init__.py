@@ -65,7 +65,11 @@ from atom.distributed.pcp_utils import (
     pcp_round_robin_split,
 )
 from atom.model_loader.loader import WeightsMapper
-from atom.model_loader.weight_utils import local_model_dir, safetensors_weight_map
+from atom.model_loader.weight_utils import (
+    local_model_dir,
+    safetensors_header,
+    safetensors_weight_map,
+)
 
 # Side-effect import: registers `torch.ops.aiter.maybe_dual_stream_forward`
 # (shared with deepseek_v2) and `torch.ops.aiter.indexer_score_topk` (V4-only).
@@ -581,40 +585,32 @@ def _wo_a_is_bf16_on_disk(model_path):
     model_path = local_model_dir(model_path)
     if not model_path or not os.path.isdir(model_path):
         return False
-    # The shard index, or the shard headers of a snapshot that lacks it:
-    # answering "no" there would build FP8+scale params for a BF16 wo_a.
-    try:
-        wmap = safetensors_weight_map(model_path)
-    except Exception:  # noqa: BLE001 -- a probe: an unreadable checkpoint means "no"
-        return False
     probe = "layers.0.attn.wo_a.weight"
-    if probe not in wmap:
-        return False
-    scale_present_in_idx = "layers.0.attn.wo_a.scale" in wmap
-    # Even when listed in the index, the shard may not actually contain the
-    # scale (V4-Flash-FP8 had a stale index entry). Open the shard and verify.
+    scale = "layers.0.attn.wo_a.scale"
     try:
-        from safetensors import safe_open
-
-        with safe_open(os.path.join(model_path, wmap[probe]), framework="pt") as h:
-            w = h.get_slice(probe)
-            w_dtype = (
-                w.get_dtype() if hasattr(w, "get_dtype") else getattr(w, "dtype", None)
-            )
-            if w_dtype in (torch.bfloat16, "BF16"):
-                return True  # BF16 weight; no scale needed regardless of index
-            if not scale_present_in_idx:
-                return False
-            # `.keys()` is not redundant: safetensors' handle has no
-            # `__contains__`, so `not in h` would raise. noqa: SIM118
-            if "layers.0.attn.wo_a.scale" not in h.keys():  # noqa: SIM118
-                # Index lies. wo_a still FP8 but no scale → loader will fail
-                # anyway; safer to fall back to no_spec, although this case is
-                # unexpected.
-                return True
-    except Exception:  # noqa: BLE001 -- a probe: any unreadable shard means "no"
+        # The shard index, or the shard headers of a snapshot that lacks it:
+        # answering "no" there would build FP8+scale params for a BF16 wo_a.
+        wmap = safetensors_weight_map(model_path)
+        if probe not in wmap:
+            return False
+        # The weight's own shard says its dtype and whether the scale is
+        # stored beside it; the index may name a scale the shard does not hold
+        # (V4-Flash-FP8 had a stale index entry).
+        _, header = safetensors_header(os.path.join(model_path, wmap[probe]))
+        tag = str(header[probe]["dtype"]).upper()
+    # No checkpoint, or no such shard (`FileNotFoundError`); a corrupt index or
+    # shard header (`ValueError`); an index or header without the expected
+    # entries. A checkpoint that is there and fails to read (an I/O error on a
+    # network mount) is not "no": the rank it happens to would build FP8+scale
+    # params beside its peers' BF16, so that `OSError` is the caller's.
+    except (FileNotFoundError, ValueError, KeyError, TypeError):
         return False
-    return False
+    if tag == "BF16":
+        return True  # BF16 weight; no scale needed regardless of index
+    # The index lies: wo_a is still FP8, and the scale it lists is not in the
+    # shard. The loader will fail anyway; safer to fall back to no_spec,
+    # although this case is unexpected.
+    return scale in wmap and scale not in header
 
 
 def make_v4_quant_config(

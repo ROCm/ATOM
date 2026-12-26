@@ -298,13 +298,15 @@ def ckpt_has_tensor_suffix(model_path: str, suffix: str) -> bool:
 def _ckpt_tensor_names(model_dir: str, caller: str) -> list[str]:
     """Every tensor name of the checkpoint in `model_dir`
     (`safetensors_weight_map`: the shard index, else every shard's header),
-    or none, logged, when it cannot be read: these are probes."""
+    or none, logged, when there is none or it is malformed: these are probes.
+    An I/O error reading it is raised: a checkpoint that is there and fails to
+    read is not one without the tensor."""
     try:
         return list(safetensors_weight_map(model_dir))
-    # A missing or empty checkpoint, an unreadable file (`OSError`); a corrupt
-    # index or shard header (`ValueError`); an index without ``weight_map`` or
-    # not an object.
-    except (OSError, ValueError, KeyError, TypeError) as e:
+    # A missing or empty checkpoint (`FileNotFoundError`); a corrupt index or
+    # shard header (`ValueError`); an index without ``weight_map`` or not an
+    # object.
+    except (FileNotFoundError, ValueError, KeyError, TypeError) as e:
         logger.warning("%s: failed to read %s (%s)", caller, model_dir, e)
         return []
 
@@ -321,8 +323,9 @@ def ckpt_shared_expert_count(model_path: str | None) -> int:
     loading the wrong count.
 
     Used by SpeculativeConfig to synthesize n_shared_experts when the HF
-    config doesn't carry it. Non-local paths or unreadable indexes return 0
-    (leaving the field unset, safer than fabricating one).
+    config doesn't carry it. A non-local path, or a checkpoint that is missing
+    or malformed, returns 0 (leaving the field unset, safer than fabricating
+    one); an I/O error reading it is raised (`_ckpt_tensor_names`).
     """
     import re
 

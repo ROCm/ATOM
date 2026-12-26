@@ -174,7 +174,12 @@ def _count_dspark_stages(model_path, default: int = 0) -> int:
         return default
     try:
         weight_map = _ckpt_weight_map(model_path)
-    except Exception:  # noqa: BLE001 -- a probe: unreadable means "no"
+    # No checkpoint (`FileNotFoundError`); a corrupt index or shard header
+    # (`ValueError`); an index without ``weight_map`` or not an object. A
+    # checkpoint that is there and fails to read (an I/O error on a network
+    # mount) is not "no stage": the rank it happens to would build `default`
+    # stages beside its peers' N, so that `OSError` is the caller's.
+    except (FileNotFoundError, ValueError, KeyError, TypeError):
         return default
     stages = set()
     for name in weight_map:
