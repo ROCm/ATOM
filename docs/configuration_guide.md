@@ -403,7 +403,7 @@ DeepSeek-V4.1 only. `Config.lora_config` (a `LoRAConfig` or a dict of its fields
 
 | Field | Default | Meaning |
 |---|---|---|
-| `rank` | required | The adapters' rank. A sync of another rank is refused before it writes anything |
+| `rank` | required | The adapters' rank. A tensor of another rank is refused before anything of its update is written |
 | `alpha` | required | The output gains `alpha / rank * (x Aᵀ) Bᵀ`. It must be the trainer's: a sync does not carry it |
 | `targets` | `None` | Checkpoint names relative to a layer; `None` is every attention and shared-expert projection below |
 | `layers` | `None` | Indices of the decoder layers that carry adapters; `None` is every one |
@@ -419,11 +419,13 @@ Attention and shared-expert adapters run on GPU kernels at rank 16, 32, 64 or 12
 
 `ffn.experts` is refused at startup unless all of this holds:
 
-- gfx950, and an AITER whose `flydsl_moe_stage1` takes `pre_act_hook` ([ROCm/aiter#10291](https://github.com/ROCm/aiter/pull/10291));
+- gfx950;
 - rank 16, 32, 64 or 128;
 - the standard MoE backend with FlyDSL experts: no `--moe-backend mega`, no Triton MoE, no shared expert fused into the routed ones;
 - no EPLB, and no data-parallel attention, DWDP or merged prefill-context group;
 - a rank's share of the experts' intermediate width, padded, is a multiple of 256 columns. V4.1-Flash's 2304 is, so use one rank or `--enable-expert-parallel`; split over 2, 4 or 8 TP ranks without expert parallelism it is not.
+
+It also needs an AITER whose `flydsl_moe_stage1` takes `pre_act_hook` ([ROCm/aiter#10291](https://github.com/ROCm/aiter/pull/10291)); on an older one the first forward raises.
 
 A layer that carries `ffn.experts` adapters runs them from startup, zeros included, so its base output comes from split-K kernels and may differ from an engine without adapters in the last bits.
 

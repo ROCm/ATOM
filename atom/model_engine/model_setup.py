@@ -156,7 +156,7 @@ def build_model(config: Config, model_class: type, device: torch.device) -> nn.M
         model = model_class(config)
     finally:
         torch.set_default_device(None)
-    if getattr(config, "lora_config", None) is not None and not carries_adapters(model):
+    if config.lora_config is not None and not carries_adapters(model):
         raise ValueError(f"lora_config: {model_class.__name__} takes no LoRA adapters")
     return model
 

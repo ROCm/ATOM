@@ -305,7 +305,8 @@ Every update carries the id of the sync it belongs to: one per
 outside a session. A session whose update failed sends nothing more, and an
 engine refuses the remaining updates and the finish of a failed or aborted
 sync, so the rest of a failed sync cannot commit as a new one. Recovering takes
-a new sync that rewrites every parameter: once a sync has failed or been
+a new sync that rewrites every parameter -- every adapter, where the model
+carries LoRA adapters, which a sync writes alone: once a sync has failed or been
 abandoned between buckets, the runners refuse to complete one that leaves any
 parameter as it was. Weights may be resumed while fenced, since after
 ``sleep(level=2)`` only a resume gives released parameters storage again; the
@@ -319,7 +320,9 @@ any engine's runners cannot take before any engine runs it -- under PP, one
 stage's runners alone may be the ones that cannot. Such a sync -- a model a
 reload cannot rewrite in place, such as MLA, prefill context parallelism,
 expert-parallel or redundant-expert MoE, or weights in a format a
-full-precision write cannot produce -- writes nothing and fences nothing. The
+full-precision write cannot produce -- writes nothing and fences nothing. A
+model with LoRA adapters is synced through them, so what its base is does not
+matter: only prefill context parallelism refuses it. The
 engine and the runners refuse it too, before writing. A sync whose updates
 every rank refused before writing, or that never reached a rank, leaves the
 fence and the prefix cache as they were when the sync began. Weights a sleep

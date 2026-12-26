@@ -534,23 +534,16 @@ def _report_coverage(
     expected_param_names = {n for n in params_dict if kept is None or not kept(n)}
     unloaded = sorted(expected_param_names - loaded_param_names)
     # Filter known-OK skips: post-load-derived params (e.g. FusedMoE shuffle
-    # output buffers, weight_scale params merged from multiple checkpoint scales)
-    # and LoRA adapters, which start at zero and are written by a weight sync.
+    # output buffers, weight_scale params merged from multiple checkpoint scales).
     # Heuristic: anything ending in `_shuffled`, `_packed`, etc. Conservative
     # default = report everything else.
-    suppressed_suffixes = (
-        "_shuffled",
-        "_packed",
-        "_meta_for_quant",
-        ".lora_A.weight",
-        ".lora_B.weight",
-        ".lora_gate_up_A.weight",
-        ".lora_gate_up_B.weight",
-        ".lora_down_A.weight",
-        ".lora_down_B.weight",
-    )
+    # A parameter marked `zero_until_synced` is a weight sync's to write.
+    suppressed_suffixes = ("_shuffled", "_packed", "_meta_for_quant")
     truly_unloaded = [
-        n for n in unloaded if not any(n.endswith(s) for s in suppressed_suffixes)
+        n
+        for n in unloaded
+        if not any(n.endswith(s) for s in suppressed_suffixes)
+        and not getattr(params_dict[n], "zero_until_synced", False)
     ]
     # Only report from rank 0 (other ranks have the same view).
     if truly_unloaded and is_rank0():

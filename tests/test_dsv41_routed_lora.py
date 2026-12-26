@@ -7,6 +7,7 @@ sync that writes them by expert id."""
 
 import sys
 from types import ModuleType, SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -165,28 +166,19 @@ def test_routed_experts_are_adapted_only_on_request_and_where_they_can_run(
     assert v41_lora.ROUTED_EXPERTS not in v41_lora.lora_targets(LoRAConfig(RANK, 1.0))
     targets = (*v41_lora.TARGETS, *TARGETS)
     assert v41_lora.lora_targets(LoRAConfig(RANK, 1.0, targets=targets)) == targets
-    monkeypatch.setattr(rel, "unsupported_reason", lambda rank: f"no rank {rank}")
+    monkeypatch.setattr(v41_lora, "unsupported_reason", lambda rank: f"no rank {rank}")
     with pytest.raises(ValueError, match=f"cannot run here: no rank {RANK}"):
         v41_lora.attach_adapters(_v41_model(), LoRAConfig(RANK, 1.0, targets=targets))
 
 
 def test_a_process_that_cannot_run_them_says_why(monkeypatch):
-    def flydsl_moe_stage1(a, w1, k_batch=1, pre_act_hook=None): ...
-
-    def without_hook(a, w1, k_batch=1): ...
-
     chip_info = ModuleType("aiter.jit.utils.chip_info")
     chip_info.get_gfx_runtime = lambda: "gfx950"
-    kernels = ModuleType("aiter.ops.flydsl.moe_kernels")
-    kernels.flydsl_moe_stage1 = flydsl_moe_stage1
     monkeypatch.setitem(sys.modules, chip_info.__name__, chip_info)
-    monkeypatch.setitem(sys.modules, kernels.__name__, kernels)
     monkeypatch.setattr(rel, "triton", object())
     assert rel.unsupported_reason(16) is None
     assert "not 24" in rel.unsupported_reason(24)
     assert "not 8" in rel.unsupported_reason(8)
-    kernels.flydsl_moe_stage1 = without_hook
-    assert "pre_act_hook" in rel.unsupported_reason(16)
     chip_info.get_gfx_runtime = lambda: "gfx942"
     assert "gfx950 only" in rel.unsupported_reason(16)
     monkeypatch.setattr(rel, "triton", None)
@@ -254,11 +246,13 @@ def test_experts_of_another_quant_method_are_refused():
 
 
 def test_startup_asks_each_layer_and_refuses_with_its_name(monkeypatch):
-    monkeypatch.setattr(rel, "unsupported_reason", lambda rank: None)
+    monkeypatch.setattr(v41_lora, "unsupported_reason", lambda rank: None)
     monkeypatch.setattr(v41_lora, "get_current_atom_config", lambda: "the config")
     asked = []
     monkeypatch.setattr(
-        rel, "unsupported_experts", lambda experts, config: asked.append(config) or "no"
+        v41_lora,
+        "unsupported_experts",
+        lambda experts, config: asked.append(config) or "no",
     )
     with pytest.raises(ValueError, match="v41.layers.0 cannot run ffn.experts: no"):
         v41_lora.attach_adapters(_v41_model(), LoRAConfig(RANK, 1.0, targets=TARGETS))
@@ -370,12 +364,43 @@ def test_the_factors_are_stacked_once_per_layer():
         assert experts.lora_scale == SCALE
 
 
+@pytest.mark.parametrize("placed", [False, True])
+def test_the_layers_expert_pass_runs_its_adapters(monkeypatch, placed):
+    """`FusedMoE` runs its experts through ``expert_pass`` alone."""
+    experts = _routed(_v41_model(tp_size=1)).layers[0].ffn.experts
+    experts.quant_method = SimpleNamespace(
+        hidden_pad=0,
+        intermediate_pad=None,
+        place_experts=lambda layer, weights, ids: (weights + 1, ids + 1),
+    )
+    experts.expert_mask, experts.swiglu_limit = object(), 10.0
+    ran = Mock()
+    monkeypatch.setattr(rel, "fused_moe_with_adapters", ran)
+    monkeypatch.setattr(rel, "pass_scheduled_tokens_gpu", lambda rows: ("rows", rows))
+    x, weights, ids = torch.zeros(3, HIDDEN), torch.zeros(3, 2), torch.zeros(3, 2)
+    assert experts.expert_pass(x, weights, ids, placed=placed) is ran.return_value
+    args, kwargs = ran.call_args
+    moved = 0 if placed else 1
+    assert args[0] is experts and args[1] is x
+    assert torch.equal(args[2], weights + moved) and torch.equal(args[3], ids + moved)
+    assert kwargs == {
+        "expert_mask": experts.expert_mask,
+        "num_local_tokens": ("rows", 3),
+        "swiglu_limit": 10.0,
+        "hidden_pad": 0,
+        "intermediate_pad": 0,
+    }
+    for refused in ({"x_scale": x}, {"gathered": True}, {"shared_add": x}):
+        with pytest.raises(AssertionError):
+            experts.expert_pass(x, weights, ids, **refused)
+
+
 def test_no_sync_moves_a_layer_onto_another_path():
     """A captured graph replays the path it was captured on, so a layer runs its
     adapters from the start, zeros included, and no sync recaptures."""
     model = _routed(_v41_model(tp_size=1))
     experts = model.layers[0].ffn.experts
-    assert not rel.has_routed_adapters(_v41_model(tp_size=1).layers[0].ffn.experts)
+    adapted = experts.expert_pass
     runner = _Runner(model)
     runner.enforce_eager = False
     recaptured = []
@@ -384,5 +409,5 @@ def test_no_sync_moves_a_layer_onto_another_path():
     for sent in (None, _sent(), zero):
         if sent is not None:
             _sync(runner, sent, require_full=True)
-        assert rel.has_routed_adapters(experts)
+        assert experts.expert_pass is adapted
     assert not recaptured

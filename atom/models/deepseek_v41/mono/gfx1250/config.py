@@ -163,7 +163,7 @@ def config_refusal(atom_config, dims) -> str | None:
             (not atom_config.dspark.confidence_schedule, "DSpark confidence schedule"),
             (not atom_config.dspark.ragged, "DSpark ragged verify"),
             # the launch computes the adapted projections without their adapters
-            (getattr(atom_config, "lora_config", None) is None, "LoRA adapters"),
+            (atom_config.lora_config is None, "LoRA adapters"),
         ]
     )
     why = first_refusal(checks)

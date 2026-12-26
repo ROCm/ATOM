@@ -43,6 +43,11 @@ from atom.model_ops.lora import (
     attach_lora,
     interleave_rows,
 )
+from atom.model_ops.routed_expert_lora import (
+    install,
+    unsupported_experts,
+    unsupported_reason,
+)
 
 logger = logging.getLogger("atom")
 
@@ -232,6 +237,7 @@ def attach_routed_expert_lora(experts, rank: int, scale: float) -> None:
         local, num_global, rank, padded, (rank, full), down_a
     )
     experts.lora_scale = float(scale)
+    install(experts)
 
 
 def attach_adapters(model, lora_config) -> None:
@@ -242,11 +248,6 @@ def attach_adapters(model, lora_config) -> None:
         raise ValueError(f"lora_config: DeepSeek-V4.1 takes no adapters on {refusal}")
     targets = lora_targets(lora_config)
     if ROUTED_EXPERTS in targets:
-        from atom.model_ops.routed_expert_lora import (
-            unsupported_experts,
-            unsupported_reason,
-        )
-
         reason = unsupported_reason(lora_config.rank)
         if reason is not None:
             raise ValueError(
@@ -311,5 +312,5 @@ def attach_adapters(model, lora_config) -> None:
             "LoRA factors of rank %s run through torch, a launch per op; the GPU "
             "kernels take ranks %s",
             ", ".join(map(str, slow)),
-            ", ".join(map(str, KERNEL_RANKS)) or "none here (no Triton)",
+            ", ".join(map(str, KERNEL_RANKS)),
         )

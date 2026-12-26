@@ -9,16 +9,19 @@ The arithmetic is checked bit for bit: inputs and factors are small integers,
 so every BF16 product and sum here is exact, and so is the reference.
 """
 
+import inspect
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
+from aiter_stub import atom_without_aiter
 from conftest import atom_config_double
 from torch import nn
 
 from atom.config import LoRAConfig
 from atom.model_engine.collective_rpc import WeightReloadRefused
+from atom.model_loader import loading_core
 from atom.model_ops.lora import (
     LoRAFactor,
     Placement,
@@ -57,6 +60,7 @@ class _Linear(nn.Module):
         super().__init__()
         self.input_size, self.output_size = in_features, out_features
         self.tp_rank, self.tp_size = tp_rank, tp_size
+        self.output_hook = None
         for name, value in sizes.items():
             setattr(self, name, value)
         self.weight = nn.Parameter(
@@ -81,12 +85,95 @@ def test_an_unwritten_adapter_leaves_the_output_bit_for_bit():
     assert torch.equal(after.view(torch.int16), before.view(torch.int16))
 
 
-def test_a_linear_without_an_adapter_is_left_alone():
+def test_a_projection_without_an_adapter_is_left_alone():
     out = torch.randn(TOKENS, 6)
-    assert add_lora(_Linear(8, 6), out, torch.randn(TOKENS, 8)) is out
     assert add_grouped_lora(_Linear(8, 6), out, None) is out
-    # a test double answers every attribute; it carries no adapter for that
-    assert add_lora(Mock(), out, torch.randn(TOKENS, 8)) is out
+
+
+def test_a_linears_forward_adds_its_adapter_before_the_reduction(monkeypatch):
+    """`LinearBase.forward` itself, on a row-parallel BF16 layer: the partial
+    product goes into what the one all-reduce sums, off the input it was given."""
+    with atom_without_aiter() as load:
+        linear = load("atom.model_ops.linear")
+    reduced = []
+    monkeypatch.setattr(
+        linear,
+        "tensor_model_parallel_all_reduce",
+        lambda y: reduced.append(y.clone()) or y,
+    )
+    monkeypatch.setattr(
+        linear, "tgemm", SimpleNamespace(mm=lambda x, w, bias, otype: x @ w.t())
+    )
+    layer = _Linear(8, 6, tp_size=2)
+    for name, value in (
+        ("params_dtype", torch.bfloat16),
+        ("quant_type", linear.QuantType.No),
+        ("bias", None),
+        ("is_output_padded", False),
+        ("tp_dim", 1),
+        ("reduce_results", True),
+        ("runs_bf16", True),
+    ):
+        setattr(layer, name, value)
+    layer.weight.data = w = _ints(6, 8, seed=20)
+    forward = inspect.unwrap(linear.LinearBase.forward)
+    x = _ints(TOKENS, 8, seed=21)
+    assert torch.equal(forward(layer, x).double(), x.double() @ w.double().t())
+    attach_lora(layer, v41_lora._whole(RANK, 8), v41_lora._whole(6, RANK), SCALE)
+    a, b = _ints(RANK, 8, seed=22), _ints(6, RANK, seed=23)
+    _write(layer.lora_A, a)
+    _write(layer.lora_B, b)
+    want = x.double() @ w.double().t() + _delta(x, a, b)
+    assert torch.equal(forward(layer, x).double(), want)
+    assert torch.equal(reduced[-1].double(), want)
+
+
+def test_a_model_that_attaches_no_adapter_refuses_lora_config():
+    """Also what makes a V4.1 build that skipped `attach_adapters` fail."""
+    with atom_without_aiter() as load:
+        build_model = load("atom.model_engine.model_setup").build_model
+    config = atom_config_double(lora_config=LoRAConfig(RANK, 1.0))
+    cpu = torch.device("cpu")
+    with pytest.raises(ValueError, match="_Bare takes no LoRA adapters"):
+        build_model(config, type("_Bare", (_Linear,), {"__init__": _bare}), cpu)
+    adapted = build_model(config, lambda config: _adapted(_v41_model()), cpu)
+    assert carries_adapters(adapted)
+    build_model(atom_config_double(), lambda config: _Linear(8, 6), cpu)
+
+
+def _bare(self, config):
+    _Linear.__init__(self, 8, 6)
+
+
+def test_no_load_writes_an_adapter_nor_reports_it_missing(monkeypatch):
+    """A dummy load leaves adapters at zero, and a real one does not warn that
+    the checkpoint has none."""
+    with atom_without_aiter() as load:
+        load("atom.model_loader.loader").initialize_dummy_weights(
+            model := _adapted(_v41_model()), "xavier"
+        )
+    factors = [m.weight for m in model.modules() if isinstance(m, LoRAFactor)]
+    assert factors and not any(w.any() for w in factors)
+    assert model.layers[0].attn.wq_b.weight.any()
+    warned = Mock()
+    monkeypatch.setattr(loading_core, "logger", warned)
+    params = dict(model.named_parameters())
+    base = {n for n in params if ".lora_" not in n}
+
+    def report(loaded):
+        loading_core._report_coverage(
+            loaded_weights_record=loaded,
+            params_dict=params,
+            dropped_ckpt_keys=[],
+            prefix="",
+            is_rank0=lambda: True,
+            kept=None,
+        )
+
+    report(base)
+    warned.warning.assert_not_called()
+    report(base - {"layers.0.attn.wq_b.weight"})
+    warned.warning.assert_called_once()
 
 
 def test_the_adapter_adds_its_scaled_product():
@@ -471,7 +558,6 @@ def test_a_rank_the_kernels_do_not_take_is_warned_of_as_the_kernels_see_it(
 ):
     """`wqkv_a` and `gate_up` stack two adapters: their factors are twice the
     rank, which is the rank the kernels are asked to take."""
-    monkeypatch.setattr(v41_lora, "KERNEL_RANKS", (16, 32, 64, 128))
     logger = Mock()
     monkeypatch.setattr(v41_lora, "logger", logger)
     v41_lora.attach_adapters(_v41_model(), LoRAConfig(64, 64.0))

@@ -1316,6 +1316,7 @@ def _deployment(tp=4):
         index_cache_layout="natural",
         tensor_parallel_size=tp,
         dspark=types.SimpleNamespace(confidence_schedule=False, ragged=False),
+        lora_config=None,
     )
 
 
@@ -1361,6 +1362,7 @@ def test_bf16_kv_is_not_refused_for_max_num_seqs(cfg, monkeypatch, seqs):
             method="dspark", num_speculative_tokens=5
         ),
         dspark=types.SimpleNamespace(confidence_schedule=False, ragged=False),
+        lora_config=None,
         kv_cache_dtype="bf16",
         index_cache_dtype="fp4",
         index_cache_layout="natural",

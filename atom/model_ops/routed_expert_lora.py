@@ -21,12 +21,16 @@ layer's, so it is applied once per token. Like the base output it is added to,
 the result is this rank's experts' part, which the caller's all-reduce sums.
 
 Built for the configuration V4.1 runs: MXFP4 weights preshuffled with gate and
-up interleaved, MXFP8 activations, SwiGLU, no padding.
+up interleaved, MXFP8 activations, SwiGLU. Where the weights' widths are padded,
+the factors are zero in the padding.
 """
 
-import inspect
+import math
+from functools import partial
 
 import torch
+
+from atom.utils.forward_context import pass_scheduled_tokens_gpu
 
 try:
     import triton
@@ -51,15 +55,6 @@ def unsupported_reason(rank: int) -> str | None:
         return f"it runs on gfx950 only, not on {get_gfx_runtime()}"
     if rank not in RANKS:
         return f"its kernels take ranks {RANKS}, not {rank}"
-    try:
-        from aiter.ops.flydsl.moe_kernels import flydsl_moe_stage1
-    except ImportError as e:  # pragma: no cover - environment
-        return f"aiter's FlyDSL MoE kernels are not importable: {e}"
-    if "pre_act_hook" not in inspect.signature(flydsl_moe_stage1).parameters:
-        return (
-            "it needs an aiter whose flydsl_moe_stage1 takes pre_act_hook "
-            "(ROCm/aiter#10291)"
-        )
     return None
 
 
@@ -104,13 +99,6 @@ def unsupported_experts(experts, config) -> str | None:
             f"with --enable-expert-parallel a rank holds its experts whole"
         )
     return None
-
-
-def has_routed_adapters(experts) -> bool:
-    """Whether ``experts`` carry routed-expert adapters, which their MoE must
-    then run here. Asked of the layer, not of the values: a captured graph
-    replays the path it was captured on, so a sync must not change the path."""
-    return hasattr(experts, "lora_gate_up_A")
 
 
 def _rows(sorted_ids, sorted_expert_ids, num_valid, tokens, block_m):
@@ -331,6 +319,45 @@ def block_m_for(tokens: int) -> int:
     return 32 if tokens <= 2048 else 64
 
 
+def run_adapted_experts(
+    layer,
+    hidden_states: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    x_scale: torch.Tensor | None = None,
+    gathered: bool = False,
+    shared_add: torch.Tensor | None = None,
+    shared_ready=None,
+    placed: bool = False,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """``layer``'s `FusedMoE.expert_pass` once it carries adapters, whatever
+    their values: a captured graph replays the path it was captured on, so a
+    sync must not change it. `unsupported_experts` refused at startup what
+    would gather rows or have the experts add a shared output. ``out`` is an
+    offer of storage, not taken here."""
+    assert x_scale is None and shared_add is None and not gathered
+    method = layer.quant_method
+    if not placed:
+        topk_weights, topk_ids = method.place_experts(layer, topk_weights, topk_ids)
+    return fused_moe_with_adapters(
+        layer,
+        hidden_states,
+        topk_weights,
+        topk_ids,
+        expert_mask=layer.expert_mask,
+        num_local_tokens=pass_scheduled_tokens_gpu(topk_ids.shape[0]),
+        swiglu_limit=layer.swiglu_limit,
+        hidden_pad=method.hidden_pad,
+        intermediate_pad=method.intermediate_pad or 0,
+    )
+
+
+def install(experts) -> None:
+    """Have ``experts`` (a `FusedMoE` whose factors are attached) run them."""
+    experts.expert_pass = partial(run_adapted_experts, experts)
+
+
 def fused_moe_with_adapters(
     experts,
     x: torch.Tensor,
@@ -400,7 +427,7 @@ def fused_moe_with_adapters(
             experts.lora_down_A.weight,
             u,
             block_m,
-            swiglu_limit,
+            swiglu_limit or math.inf,  # 0 is no clamp, as stage 1 reads it
         )
 
     a2, a2_scale = flydsl_moe_stage1(

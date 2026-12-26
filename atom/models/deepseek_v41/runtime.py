@@ -276,9 +276,8 @@ class DeepseekV41RuntimeModel(DeepseekV41MultimodalModel):
         )
         # Before the load, which processes the weights knowing which
         # projections carry adapters (`Attention.process_weights_after_loading`).
-        lora_config = getattr(config, "lora_config", None)
-        if lora_config is not None:
-            attach_adapters(self, lora_config)
+        if config.lora_config is not None:
+            attach_adapters(self, config.lora_config)
         for i, layer in enumerate(self.layers):
             atom_config.compilation_config.static_forward_context[layer.layer_name] = (
                 layer,

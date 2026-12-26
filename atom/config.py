@@ -2126,9 +2126,10 @@ class LoRAConfig:
     Each target projection gets a BF16 adapter, ``A`` [rank, in] and ``B``
     [out, rank], that adds ``(alpha / rank) * (x Aᵀ) Bᵀ`` to its output. Both
     start at zero, which adds nothing until a weight sync writes them, and a
-    sync then takes the adapters alone: the base stays as loaded. ``targets`` are the projections' checkpoint names
-    relative to a layer (``attn.wq_b``); None takes every one the model can
-    adapt. ``layers`` are the decoder layers that carry them, by index; None
+    sync then takes the adapters alone: the base stays as loaded. ``targets``
+    are the projections' checkpoint names relative to a layer (``attn.wq_b``);
+    None takes the model's defaults, which for DeepSeek-V4.1 leave out the
+    routed experts (``ffn.experts``). ``layers`` are the decoder layers that carry them, by index; None
     is every layer, and a layer left out computes exactly as without
     adapters. Only models that declare adapters take this (DeepSeek-V4.1)."""
 
@@ -4650,7 +4651,7 @@ class Config:
         # A LoRA adapter on a linear a compiled region runs is traced with it:
         # the rank sizes the factors the graph takes, and alpha / rank is a
         # constant in it, so another adapter must not load this artifact.
-        lora = getattr(self, "lora_config", None)
+        lora = self.lora_config
         if lora is not None:
             factors.append(("lora", lora.rank, lora.alpha, lora.targets, lora.layers))
         # Vocab-embedding replication (ATOM_REPLICATE_VOCAB_EMBED) changes both the

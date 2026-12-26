@@ -7,9 +7,9 @@ A linear that carries an adapter holds two `LoRAFactor` submodules, ``lora_A``
 [rank, in] and ``lora_B`` [out, rank] as this rank holds them, and a float
 ``lora_scale``. Its output gains ``lora_scale * (x Aᵀ) Bᵀ`` (`add_lora`), read
 off the input its GEMM is handed: ``x``, or an MXFP8 pair dequantized. ATOM's
-linears add it in their forward, before a row-parallel one's all-reduce; a
-projection that runs its own GEMM over the weight calls `add_lora` or
-`add_grouped_lora` itself. The base weights are left as loaded, in whatever
+linears add it in their forward (`LinearBase.output_hook`), before a
+row-parallel one's all-reduce; a projection that runs its own GEMM over the
+weight calls `add_grouped_lora` itself. The base weights are left as loaded, in whatever
 format they have.
 
 The factors are BF16, allocated once and zero, so an adapted model computes
@@ -18,8 +18,8 @@ keeps their addresses. A trainer sends each factor whole under
 ``<projection>.lora_A.weight`` / ``.lora_B.weight``; the factor writes this
 rank's part of it (`LoRAFactor.sync_weight`), where its `Placement` says.
 
-Kept free of AITER so the factors and their arithmetic can be unit-tested on
-a CPU.
+The factors and the torch path need neither AITER nor Triton; the GPU kernels
+are imported where they are launched.
 """
 
 from dataclasses import dataclass
@@ -27,12 +27,8 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 
-try:
-    from atom.model_ops.lora_kernels import RANKS as KERNEL_RANKS
-    from atom.model_ops.lora_kernels import lora_apply
-except ImportError:  # no Triton: adapters run through torch
-    KERNEL_RANKS = ()
-    lora_apply = None
+# The factor ranks the GPU kernels take (`lora_kernels`).
+KERNEL_RANKS = (16, 32, 64, 128)
 
 
 @dataclass(frozen=True)
@@ -67,6 +63,12 @@ class Placement:
         return tensor.narrow(self.split, self.rank * size, size)
 
 
+def _factor_weight(*shape, dtype) -> nn.Parameter:
+    weight = nn.Parameter(torch.zeros(*shape, dtype=dtype), requires_grad=False)
+    weight.zero_until_synced = True  # no load writes it (`model_loader`)
+    return weight
+
+
 class LoRAFactor(nn.Module):
     """One factor of a linear's adapter, as this rank holds it.
 
@@ -94,9 +96,7 @@ class LoRAFactor(nn.Module):
                     f"overruns it"
                 )
         # Never trained here, whatever ATOM_REQUIRES_GRAD says of base weights.
-        self.weight = nn.Parameter(
-            torch.zeros(rows, cols, dtype=dtype), requires_grad=False
-        )
+        self.weight = _factor_weight(rows, cols, dtype=dtype)
         self.placements = dict(placements)
 
     def refusal(self, shard_id, shape) -> str | None:
@@ -156,9 +156,7 @@ class ExpertLoRAFactor(LoRAFactor):
         dtype=torch.bfloat16,
     ) -> None:
         nn.Module.__init__(self)
-        self.weight = nn.Parameter(
-            torch.zeros(len(local), rows, cols, dtype=dtype), requires_grad=False
-        )
+        self.weight = _factor_weight(len(local), rows, cols, dtype=dtype)
         self.local, self.num_global = dict(local), num_global
         self.sent, self._place = tuple(sent), place
 
@@ -214,6 +212,7 @@ def attach_lora(linear: nn.Module, lora_a: LoRAFactor, lora_b: LoRAFactor, scale
     linear.lora_A = lora_a
     linear.lora_B = lora_b
     linear.lora_scale = float(scale)
+    linear.output_hook = add_lora
 
 
 def carries_adapters(model: nn.Module) -> bool:
@@ -223,7 +222,7 @@ def carries_adapters(model: nn.Module) -> bool:
 
 def has_adapter(linear) -> bool:
     """Whether ``linear`` carries an adapter (`attach_lora`)."""
-    return isinstance(getattr(linear, "lora_A", None), LoRAFactor)
+    return linear.output_hook is add_lora
 
 
 def dequantize_mxfp8(
@@ -250,18 +249,18 @@ def dequantize_mxfp8(
 def _on_gpu(linear, out, x, x_scale, groups=1) -> bool:
     """Apply ``linear``'s adapter to ``out`` [rows, N] in place with the GPU
     kernels (`lora_kernels.lora_apply`); False where they do not take it."""
-    return (
-        lora_apply is not None
-        and x.is_cuda
-        and lora_apply(
-            x,
-            x_scale,
-            linear.lora_A.weight,
-            linear.lora_B.weight,
-            out,
-            linear.lora_scale,
-            groups,
-        )
+    if not x.is_cuda:
+        return False
+    from atom.model_ops.lora_kernels import lora_apply
+
+    return lora_apply(
+        x,
+        x_scale,
+        linear.lora_A.weight,
+        linear.lora_B.weight,
+        out,
+        linear.lora_scale,
+        groups,
     )
 
 
@@ -275,14 +274,12 @@ def _shrink(x, x_scale, a, dtype) -> torch.Tensor:
 
 def add_lora(linear: nn.Module, out: torch.Tensor, x, x_scale=None) -> torch.Tensor:
     """``out``, ``linear``'s output for ``x``, plus ``linear``'s adapter
-    ``lora_scale * (x Aᵀ) Bᵀ``; ``out`` as it is where ``linear`` has none.
+    ``lora_scale * (x Aᵀ) Bᵀ``: the `LinearBase.output_hook` of an adapted one.
 
     ``x_scale`` makes ``(x, x_scale)`` the MXFP8 pair the GEMM was handed. A
     row-parallel ``linear`` holds its rank's columns of ``A``, so this adds
     the rank's partial product, which the reduction of ``out`` sums.
     """
-    if not has_adapter(linear):
-        return out
     flat = out.reshape(-1, out.shape[-1])
     if not _on_gpu(linear, flat, x, x_scale):
         shrunk = _shrink(x, x_scale, linear.lora_A.weight, out.dtype)

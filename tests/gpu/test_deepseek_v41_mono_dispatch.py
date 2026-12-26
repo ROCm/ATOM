@@ -102,6 +102,7 @@ def _atom_config(**overrides):
             method="dspark", num_speculative_tokens=5
         ),
         "dspark": SimpleNamespace(confidence_schedule=False, ragged=False),
+        "lora_config": None,
         "hf_config": SimpleNamespace(**_HF),
         "max_model_len": 1 << 20,
     }

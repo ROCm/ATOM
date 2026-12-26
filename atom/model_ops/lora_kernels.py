@@ -18,7 +18,8 @@ import triton
 import triton.language as tl
 from aiter.jit.utils.torch_guard import torch_compile_guard
 
-RANKS = (16, 32, 64, 128)
+from atom.model_ops.lora import KERNEL_RANKS
+
 _BLOCK_K = 64
 # K blocks a shrink program walks at least, so a split does not cost more
 # than the launch it saves
@@ -130,13 +131,13 @@ def lora_apply(x, x_scale, a, b, out, scale, groups=1) -> bool:
     """``out`` [rows, N] (contiguous) ``+= scale * (x Aᵀ) Bᵀ`` in place, ``x``
     [rows, K] or its MXFP8 pair; with ``groups``, row r is group r % groups,
     which takes rows [g * N, (g + 1) * N) of ``b``. False, writing nothing,
-    for what these kernels do not take: a rank not in `RANKS`, a K the blocks
+    for what these kernels do not take: a rank not in `KERNEL_RANKS`, a K the blocks
     do not tile, factors that are not contiguous BF16, rows that are not
     unit-strided, a scale that is not one E8M0 byte per 32 values of ``x``."""
     rank, k = a.shape
     n = out.shape[-1]
     if (
-        rank not in RANKS
+        rank not in KERNEL_RANKS
         or k % _BLOCK_K
         or a.dtype != torch.bfloat16
         or b.dtype != torch.bfloat16

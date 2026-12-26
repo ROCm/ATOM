@@ -30,7 +30,6 @@ from torch import nn
 from atom.config import QuantizationConfig, get_current_atom_config
 from atom.model_ops.blockscale import dequantize_fp8_weight
 from atom.model_ops.communication_op import tensor_model_parallel_all_reduce
-from atom.model_ops.lora import add_lora
 from atom.model_ops.utils import (
     atom_parameter,
     normalize_e4m3fn_to_e4m3fnuz,
@@ -938,8 +937,9 @@ class LinearBase(nn.Module):
         self.quant_config = quant_config
         super().__init__()
         self.reduce_results = reduce_results
-        # Set with a LoRA adapter (`atom.model_ops.lora.attach_lora`).
-        self.lora_scale = None
+        # `hook(self, y, x, x_scale) -> y`: adds to this rank's output before the
+        # reduction, given the input as the GEMM was (`atom.model_ops.lora`).
+        self.output_hook = None
         self.input_size = input_size
         self.output_size = (
             output_size if isinstance(output_size, int) else sum(output_size)
@@ -1794,8 +1794,7 @@ class LinearBase(nn.Module):
             "Linear out= requested but this quant path does not support it "
             f"(quant_type={self.quant_type})."
         )
-        # An adapter reads the input as the GEMM is handed it.
-        lora_input = (x, x_scale)
+        handed = (x, x_scale)
         # The per-token quant and the a8w8 GEMMs take rows: flatten the leading
         # dims here and restore them on the way out.
         lead = None
@@ -1961,10 +1960,8 @@ class LinearBase(nn.Module):
         if self.is_output_padded:
             # Drop the padded output rows
             y = y[..., : self._output_size_before_padding]
-        if self.lora_scale is not None:
-            # Before the reduction: a row-parallel shard adds its partial
-            # product, which the one all-reduce sums with the base's.
-            y = add_lora(self, y, *lora_input)
+        if self.output_hook is not None:
+            y = self.output_hook(self, y, *handed)
         if self.tp_dim == 1 and self.tp_size > 1 and self.reduce_results:
             y = tensor_model_parallel_all_reduce(y)
         if lead is not None:

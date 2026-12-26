@@ -115,7 +115,7 @@ def config_refusal(atom_config, *, supported_dpa=SUPPORTED_DPA) -> str | None:
             (not hf.fp4ptpc, "an FP4PTPC checkpoint's per-channel FP8 linears"),
             # the kernels compute the adapted projections from the base weights
             # alone, never reading an adapter
-            (getattr(atom_config, "lora_config", None) is None, "LoRA adapters"),
+            (atom_config.lora_config is None, "LoRA adapters"),
             (
                 atom_config.kv_cache_dtype in ("bf16", "fp8"),
                 f"kv cache {atom_config.kv_cache_dtype}",

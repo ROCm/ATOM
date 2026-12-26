@@ -82,6 +82,7 @@ def test_runtime_decides_eplb_layout_before_allocating_layers(
             enable_decoder_swa_bounded_replay=requested,
             max_model_len=8192,
             online_quant_config=None,
+            lora_config=None,
             compilation_config=SimpleNamespace(static_forward_context={}),
         )
         model = runtime.DeepseekV41RuntimeModel(config)
@@ -240,6 +241,7 @@ def runtime_config(**overrides):
         "enable_rapidserve": False,
         "plugin_config": None,
         "online_quant_config": None,
+        "lora_config": None,
         "eplb_enable": False,
         "moe_backend": "standard",
         "kv_cache_dtype": "bf16",

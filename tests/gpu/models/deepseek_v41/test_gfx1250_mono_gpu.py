@@ -33,6 +33,7 @@ def atom_config(**overrides):
             synthetic_acceptance_rates=None,
         ),
         "dspark": SimpleNamespace(confidence_schedule=False, ragged=False),
+        "lora_config": None,
     }
     fields.update(overrides)
     return SimpleNamespace(**fields)

@@ -74,17 +74,18 @@ def _quantized(weight, gate_up):
     )
 
 
+@pytest.mark.arch("gfx950")
 @pytest.mark.parametrize("tokens", [1, 40, 2100])
 @pytest.mark.parametrize("ep", [False, True])
 @pytest.mark.parametrize("pad", [0, 24])
-def test_an_adapted_moe_adds_every_routes_deltas(tokens, ep, pad):
+@pytest.mark.parametrize("limit", [LIMIT, 0.0])
+def test_an_adapted_moe_adds_every_routes_deltas(tokens, ep, pad, limit):
     """``ep``: a rank that holds experts 4 to 7 of 8, and adds their part.
-    ``pad``: rows past the scheduled ones, as a captured graph has."""
+    ``pad``: rows past the scheduled ones, as a captured graph has.
+    ``limit``: 0 clamps nothing."""
     from atom.model_ops.blockscale import quantize_fp8
 
-    reason = rel.unsupported_reason(RANK)
-    if reason is not None:
-        pytest.skip(reason)
+    assert rel.unsupported_reason(RANK) is None
     local = range(4, 8) if ep else range(EXPERTS)
     held = len(local)
     w1, w1_scale, w1_values = _quantized(
@@ -124,7 +125,7 @@ def test_an_adapted_moe_adds_every_routes_deltas(tokens, ep, pad):
         ids,
         expert_mask=mask,
         num_local_tokens=scheduled if pad else None,
-        swiglu_limit=LIMIT,
+        swiglu_limit=limit,
     )[:tokens]
     x, weights, ids = x[:tokens], weights[:tokens], ids[:tokens]
 
@@ -137,7 +138,9 @@ def test_an_adapted_moe_adds_every_routes_deltas(tokens, ep, pad):
             if adapted:
                 low = x[token].float() @ gate_up_a.float().t()
                 gate_up = gate_up + SCALE * low @ gate_up_b[slot].float().t()
-            act = rel.swiglu(gate_up[:, :INTER], gate_up[:, INTER:], LIMIT)
+            act = rel.swiglu(
+                gate_up[:, :INTER], gate_up[:, INTER:], limit or float("inf")
+            )
             if not token.numel():
                 continue
             act_q = quantize_fp8(act.bfloat16(), dequantize=True).float()
