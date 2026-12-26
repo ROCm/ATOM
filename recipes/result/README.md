@@ -4,6 +4,7 @@ One file per test session, `<YYYYMMDD>-result.md`, named by the session date: Sa
 
 | Session | Scenario | Image | ATOM / aiter | Result |
 |---|---|---|---|---|
+| [2026-12-26](20261226-result.md) | MLPerf Endpoint + 8K/1K | `gfx1250-atom-ci455-20261226` | `9445c50cf` / `d6c9f04be` | 8/8 passed; the Kimi-K3 drop checked at fixed load, not a regression |
 | [2026-12-19](20261219-result.md) | MLPerf Endpoint + 8K/1K | `gfx1250-atom-ci455-20261219` | `09f0f52cc` / `1c7856f86` | 8/8 passed; the R1 and Qwen3.6 drops checked, not regressions |
 | [2026-12-16](20261216-result.md) | GSM8K only | `gfx1250-atom-ci455-20261216` | `cb55b491b` / `a99c3807c` | 8/8 passed |
 | [2026-12-12](20261212-result.md) | MLPerf Endpoint + 8K/1K | `gfx1250-atom-ci455-20261212` | `51ba0aa84` / `6bc089a6b` | 5/8 passed, ❌ 1, 🔴 1, ⚠️ 1 |

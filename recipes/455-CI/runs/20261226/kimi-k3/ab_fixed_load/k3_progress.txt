@@ -1,0 +1,33 @@
+2026-12-26 15:08:42 [k3ab old1219] queued: image rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261219, extra env 'none', trace=0; waiting for both trays free
+2026-12-26 15:09:55 [k3ab old1219] holders stopped; kfd procs node0=0 node1=0
+2026-12-26 15:10:06 [k3ab old1219] servers up/starting on 06 (ranks 0-3) + 07 (ranks 4-7): ATOM 09f0f52cc 0dirty aiter 1c7856f86 0dirty; client rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261226 (temperature patch: PATCH_OK ['"temperature": float(os.environ.get("BENCH_TEMPERATURE", "0.0")),'] BENCH_TEMPERATURE now None)
+2026-12-26 15:15:24 [k3ab old1219] server starting, 5 min; node0 last: [aiter] [pid=1059 pname=ModelRunner2/8] waiting for baton release at /tmp/aiter_configs/a8w8_bpreshuffle_tuned_gemm.csv.lock
+2026-12-26 15:20:49 [k3ab old1219] server starting, 10 min; node0 last: [aiter] FlyDSL AOT warm-up of aiter.aot.flydsl.call_replay gemm_a8w8_bpreshuffle 97e0ec9ea09b912272385e9e for gfx1250 cu_num=256: 5.7 s
+2026-12-26 15:26:05 [k3ab old1219] server starting, 16 min; node0 last: [aiter] [pid=1059 pname=ModelRunner2/8] waiting for baton release at /app/aiter/aiter/jit/build/lock_module_moe_asm
+2026-12-26 15:31:21 [k3ab old1219] server ready after 1278s
+2026-12-26 15:33:06 [k3ab old1219] w64 (c64 in24576 out1024 n64 seed100 T=1.0) rc=0 itl_p50=17.63 itl_mean=26.26 itl_p90=18.09 tpot_p50=26.28 tpot_mean=26.29 ttft_mean=29399 ms; out_tok/s=875.3 dur=74.9s in=1572864 out=65536
+2026-12-26 15:34:43 [k3ab old1219] d64s1 (c64 in24576 out1024 n64 seed1 T=1.0) rc=0 itl_p50=17.48 itl_mean=26.21 itl_p90=18.19 tpot_p50=26.22 tpot_mean=26.24 ttft_mean=29117 ms; out_tok/s=877.0 dur=74.7s in=1572864 out=65536
+2026-12-26 15:36:21 [k3ab old1219] d64s2 (c64 in24576 out1024 n64 seed2 T=1.0) rc=0 itl_p50=17.44 itl_mean=26.40 itl_p90=18.92 tpot_p50=26.41 tpot_mean=26.43 ttft_mean=29112 ms; out_tok/s=872.5 dur=75.1s in=1572864 out=65536
+2026-12-26 15:36:30 [k3ab old1219] pf1 (c1 in24576 out16 n4 seed3 T=0.0) rc=0 itl_p50=13.83 itl_mean=13.01 itl_p90=13.94 tpot_p50=13.88 tpot_mean=13.87 ttft_mean=680 ms; out_tok/s=18.0 dur=3.6s in=98304 out=64
+2026-12-26 15:36:30 [k3ab old1219] agentic c64 start (bench_cmd.sh of 12-26, warmup + 10 min)
+2026-12-26 15:54:44 [k3ab old1219] agentic c64 rc=0 n=661 dur=656.0s;   OSL per-turn mean (accuracy, all turns): 363.9 tokens over 661 turns (0 empty, 0 errored, 0 undecodable, 0 missing)
+2026-12-26 15:54:56 [k3ab old1219] servers stopped (docker rm -f k3ab-srv on both); kfd node0=0 node1=0
+2026-12-26 15:54:56 [k3ab old1219] DONE
+2026-12-26 15:55:03 [k3ab new1226] queued: image rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261226, extra env 'none', trace=0; waiting for both trays free
+2026-12-26 15:56:17 [k3ab new1226] holders stopped; kfd procs node0=0 node1=0
+2026-12-26 15:56:27 [k3ab new1226] servers up/starting on 06 (ranks 0-3) + 07 (ranks 4-7): ATOM 9445c50cf 0dirty aiter d6c9f04be 0dirty; client rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261226 (temperature patch: PATCH_OK ['"temperature": float(os.environ.get("BENCH_TEMPERATURE", "0.0")),'] BENCH_TEMPERATURE now None)
+2026-12-26 16:01:43 [k3ab new1226] server starting, 5 min; node0 last: [atom 08:00:33] Checkpoint prefetch finished: 96/96 shards in 90.2s
+2026-12-26 16:07:07 [k3ab new1226] server starting, 10 min; node0 last: [aiter] FlyDSL AOT warm-up of aiter.aot.flydsl.call_replay gemm_a8w8_bpreshuffle 97e0ec9ea09b912272385e9e for gfx1250 cu_num=256: 5.7 s
+2026-12-26 16:12:26 [k3ab new1226] server starting, 16 min; node0 last: [aiter] [pid=799 pname=ModelRunner1/8] waiting for baton release at /app/aiter/aiter/jit/build/lock_module_cache
+2026-12-26 16:14:39 [k3ab new1226] server ready after 1095s
+2026-12-26 16:16:24 [k3ab new1226] w64 (c64 in24576 out1024 n64 seed100 T=1.0) rc=0 itl_p50=17.15 itl_mean=26.12 itl_p90=18.04 tpot_p50=26.13 tpot_mean=26.15 ttft_mean=29505 ms; out_tok/s=876.7 dur=74.8s in=1572864 out=65536
+2026-12-26 16:18:01 [k3ab new1226] d64s1 (c64 in24576 out1024 n64 seed1 T=1.0) rc=0 itl_p50=17.15 itl_mean=25.92 itl_p90=17.51 tpot_p50=25.93 tpot_mean=25.95 ttft_mean=29312 ms; out_tok/s=879.9 dur=74.5s in=1572864 out=65536
+2026-12-26 16:19:39 [k3ab new1226] d64s2 (c64 in24576 out1024 n64 seed2 T=1.0) rc=0 itl_p50=17.37 itl_mean=26.28 itl_p90=18.39 tpot_p50=26.29 tpot_mean=26.31 ttft_mean=29339 ms; out_tok/s=872.9 dur=75.1s in=1572864 out=65536
+2026-12-26 16:19:47 [k3ab new1226] pf1 (c1 in24576 out16 n4 seed3 T=0.0) rc=0 itl_p50=13.73 itl_mean=12.91 itl_p90=13.92 tpot_p50=13.77 tpot_mean=13.77 ttft_mean=683 ms; out_tok/s=18.0 dur=3.6s in=98304 out=64
+2026-12-26 16:19:47 [k3ab new1226] agentic c64 start (bench_cmd.sh of 12-26, warmup + 10 min)
+2026-12-26 16:37:36 [k3ab new1226] agentic c64 rc=0 n=661 dur=659.9s;   OSL per-turn mean (accuracy, all turns): 353.2 tokens over 661 turns (0 empty, 0 errored, 0 undecodable, 0 missing)
+2026-12-26 16:37:46 [k3ab new1226] servers stopped (docker rm -f k3ab-srv on both); kfd node0=0 node1=0
+2026-12-26 16:37:46 [k3ab new1226] DONE
+held
+held
+2026-12-26 16:37:48 [k3ab queue] ALLDONE (holders restarted)
