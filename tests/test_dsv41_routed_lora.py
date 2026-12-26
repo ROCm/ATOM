@@ -175,14 +175,17 @@ def test_a_process_that_cannot_run_them_says_why(monkeypatch):
     chip_info = ModuleType("aiter.jit.utils.chip_info")
     chip_info.get_gfx_runtime = lambda: "gfx950"
     monkeypatch.setitem(sys.modules, chip_info.__name__, chip_info)
-    monkeypatch.setattr(rel, "triton", object())
+    for name in ("", ".ops", ".ops.triton", ".ops.triton.moe"):
+        monkeypatch.setitem(sys.modules, f"aiter{name}", ModuleType(f"aiter{name}"))
+    ops = "aiter.ops.triton.moe.moe_lora"
+    monkeypatch.setitem(sys.modules, ops, ModuleType(ops))
     assert rel.unsupported_reason(16) is None
     assert "not 24" in rel.unsupported_reason(24)
     assert "not 8" in rel.unsupported_reason(8)
     chip_info.get_gfx_runtime = lambda: "gfx942"
     assert "gfx950 only" in rel.unsupported_reason(16)
-    monkeypatch.setattr(rel, "triton", None)
-    assert "Triton" in rel.unsupported_reason(16)
+    monkeypatch.setitem(sys.modules, ops, None)  # an AITER without them
+    assert "this AITER has no" in rel.unsupported_reason(16)
 
 
 def _servable(width=2304):
@@ -274,10 +277,17 @@ def test_a_factor_of_the_layer_is_refused_before_a_write():
     assert not model.layers[0].ffn.experts.lora_down_A.weight.any()
 
 
+def _gate_up_columns(inter):
+    """The columns of stage 1's pre-activation row [2 * inter] with gate and up."""
+    k = torch.arange(inter)
+    gate = k // 16 * 32 + k % 16
+    return gate, gate + 16
+
+
 def test_interleaved_rows_of_b_land_on_the_columns_stage1_writes_gate_and_up_to():
     gate, up = _ints(64, RANK, seed=1), _ints(64, RANK, seed=2)
     held = interleave_rows(gate, up, 16)
-    gate_cols, up_cols = rel.gate_up_columns(64)
+    gate_cols, up_cols = _gate_up_columns(64)
     assert torch.equal(held[gate_cols], gate) and torch.equal(held[up_cols], up)
 
 
@@ -306,51 +316,137 @@ def _sorted(topk_ids, n_local, block_m):
     )
 
 
-def test_the_references_add_each_routes_low_rank_delta():
-    """Against each route computed alone: gate/up += t_tok B_e, then
-    u = w * act(gate/up) A'_e; routes to another rank's experts left alone."""
+def _act(gate_up, limit):
+    """AITER's clamped SwiGLU of pre-activation rows [..., 2 * inter]; 0: no clamp."""
+    limit = limit or float("inf")
+    gate_cols, up_cols = _gate_up_columns(gate_up.shape[-1] // 2)
+    gate = gate_up[..., gate_cols].float().clamp(max=limit)
+    up = gate_up[..., up_cols].float().clamp(-limit, limit)
+    return torch.nn.functional.silu(gate) * up
+
+
+@pytest.fixture
+def aiter_moe(monkeypatch):
+    """What `fused_moe_with_adapters` calls of AITER, on CPU: a `fused_moe` that
+    sorts the routes, hands its hook the gate/up and the routes and returns
+    ``base``; and the two adapter ops, by their docstrings."""
+    seen = SimpleNamespace(block_m=4)
+
+    def rows(sorted_ids, sorted_experts, num_valid, block_m, tokens):
+        n = int(num_valid[0])
+        ids, experts = sorted_ids[:n].long(), sorted_experts.long()
+        experts = experts.repeat_interleave(block_m)[:n]
+        keep = ids & 0xFFFFFF < tokens
+        return (ids & 0xFFFFFF)[keep], (ids >> 24)[keep], experts[keep], keep
+
+    def expand(t, b, gate_up, ids, experts, valid, block_m):
+        token, slot, e, _ = rows(ids, experts, valid, block_m, gate_up.shape[0])
+        delta = torch.einsum("pr,pnr->pn", t[token].float(), b[e].float())
+        gate_up[token, slot] = (gate_up[token, slot].float() + delta).bfloat16()
+
+    def shrink(gate_up, a, u, ids, experts, valid, weights, block_m, limit):
+        token, slot, e, keep = rows(ids, experts, valid, block_m, gate_up.shape[0])
+        low = torch.einsum(
+            "pk,prk->pr", _act(gate_up[token, slot], limit), a[e].float()
+        )
+        u[token, slot] = low * weights[: keep.numel()][keep][:, None]
+
+    def fused_moe(x, w1, w2, weights, ids, *, pre_act_hook, **kwargs):
+        seen.args, seen.kwargs = (x, w1, w2), kwargs
+        order, experts, valid = _sorted(ids, seen.local, seen.block_m)
+        token, slot = order.long() & 0xFFFFFF, order.long() >> 24
+        padded = torch.cat([weights, torch.zeros(1, weights.shape[1])])
+        held = padded[token, slot.clamp(max=weights.shape[1] - 1)]
+        pre_act_hook(
+            seen.gate_up,
+            SimpleNamespace(
+                sorted_token_ids=order,
+                sorted_expert_ids=experts,
+                num_valid_ids=valid,
+                sorted_weights=held,
+                block_m=seen.block_m,
+            ),
+        )
+        return seen.base.clone()
+
+    modules = {n: ModuleType(n) for n in ("aiter", "aiter.fused_moe", "aiter.ops")}
+    modules["aiter.ops.triton"] = ModuleType("aiter.ops.triton")
+    modules["aiter.ops.triton.moe"] = ModuleType("aiter.ops.triton.moe")
+    ops = ModuleType("aiter.ops.triton.moe.moe_lora")
+    ops.moe_lora_expand, ops.moe_lora_shrink = expand, shrink
+    modules[ops.__name__] = ops
+    modules["aiter"].ActivationType = SimpleNamespace(Silu="silu")
+    modules["aiter"].QuantType = SimpleNamespace(per_1x32="per_1x32")
+    modules["aiter.fused_moe"].fused_moe = fused_moe
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    return seen
+
+
+@pytest.mark.parametrize("limit", [1.5, 0.0])
+def test_the_hook_adds_each_routes_low_rank_deltas(aiter_moe, limit):
+    """Against each route computed alone: gate/up += scale x_t A B_e before the
+    activation, then out += scale * w * act(gate/up) A'_e B'. Routes to another
+    rank's experts add nothing here."""
     g = torch.Generator().manual_seed(0)
-    tokens, topk, n_local, inter, block_m = 5, 3, 4, 32, 4
-    topk_ids = torch.randint(0, 2 * n_local, (tokens, topk), generator=g)
-    sorted_ids, sorted_experts, num_valid = _sorted(topk_ids, n_local, block_m)
-    weights = torch.rand(sorted_ids.numel(), generator=g)
-    t = _ints(tokens, RANK, seed=3)
-    b = _ints(n_local, 2 * inter, RANK, seed=4)
-    a = _ints(n_local, RANK, inter, seed=5)
-    h0 = _ints(tokens, topk, 2 * inter, seed=6)
-    h = h0.clone()
-    rel.expand_reference(t, sorted_ids, sorted_experts, num_valid, b, h, block_m)
-    u = torch.zeros(tokens, topk, RANK)
-    rel.shrink_reference(
-        h,
-        sorted_ids,
-        sorted_experts,
-        num_valid,
-        weights,
-        a,
-        u,
-        block_m,
-        1.5,
+    tokens, topk, local, inter, dim = 5, 3, 4, 32, 64
+    ids = torch.randint(0, 2 * local, (tokens, topk), generator=g).int()
+    weights = torch.rand(tokens, topk, generator=g)
+    x = _ints(tokens, dim, seed=3)
+    up_a, up_b = _ints(RANK, dim, seed=4), _ints(local, 2 * inter, RANK, seed=5)
+    down_a, down_b = _ints(local, RANK, inter, seed=6), _ints(dim, RANK, seed=7)
+    before = _ints(tokens, topk, 2 * inter, seed=8)
+    aiter_moe.local, aiter_moe.gate_up = local, before.clone()
+    aiter_moe.base = _ints(tokens, dim, seed=9)
+    experts = SimpleNamespace(
+        w13_weight="w1",
+        w13_weight_scale="s1",
+        w2_weight="w2",
+        w2_weight_scale="s2",
+        lora_scale=SCALE,
+        lora_gate_up_A=SimpleNamespace(weight=up_a),
+        lora_gate_up_B=SimpleNamespace(weight=up_b),
+        lora_down_A=SimpleNamespace(weight=down_a),
+        lora_down_B=SimpleNamespace(weight=down_b),
     )
-    gate_cols, up_cols = rel.gate_up_columns(inter)
-    position = {int(i): p for p, i in enumerate(sorted_ids.tolist())}
+
+    out = rel.fused_moe_with_adapters(
+        experts,
+        x,
+        weights,
+        ids,
+        expert_mask="mask",
+        num_local_tokens="rows",
+        swiglu_limit=limit,
+        hidden_pad=1,
+        intermediate_pad=2,
+    )
+
+    want = aiter_moe.base.float()
     for tok in range(tokens):
         for slot in range(topk):
-            e = int(topk_ids[tok, slot])
-            if e >= n_local:
-                assert (
-                    torch.equal(h[tok, slot], h0[tok, slot]) and not u[tok, slot].any()
-                )
+            e = int(ids[tok, slot])
+            if e >= local:
                 continue
-            want_h = (h0[tok, slot].float() + t[tok].float() @ b[e].float().t()).to(
-                torch.bfloat16
-            )
-            assert torch.equal(h[tok, slot], want_h)
-            act = rel.swiglu(want_h[gate_cols], want_h[up_cols], 1.5).to(torch.bfloat16)
-            w = weights[position[(slot << 24) | tok]]
-            torch.testing.assert_close(
-                u[tok, slot], (act.float() @ a[e].float().t()) * w
-            )
+            low = SCALE * (x[tok].float() @ up_a.float().t())
+            gate_up = before[tok, slot].float() + low @ up_b[e].float().t()
+            low = _act(gate_up, limit) @ down_a[e].float().t() * weights[tok, slot]
+            want[tok] += SCALE * low @ down_b.float().t()
+    delta = want - aiter_moe.base.float()
+    assert (out.float() - want).norm() < 1e-2 * delta.norm()  # BF16's rounding
+    assert aiter_moe.args[1:] == ("w1", "w2") and aiter_moe.args[0] is x
+    assert aiter_moe.kwargs == {
+        "expert_mask": "mask",
+        "activation": "silu",
+        "quant_type": "per_1x32",
+        "w1_scale": "s1",
+        "w2_scale": "s2",
+        "num_local_tokens": "rows",
+        "hidden_pad": 1,
+        "intermediate_pad": 2,
+        "swiglu_limit": limit,
+        "gate_mode": "interleave",
+    }
 
 
 def test_the_factors_are_stacked_once_per_layer():

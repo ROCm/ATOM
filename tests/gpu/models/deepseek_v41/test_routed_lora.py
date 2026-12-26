@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""V4.1's routed-expert adapters on AITER's kernels (GPU): the two adapter
-kernels against their torch references, and a whole adapted MoE against the
-same arithmetic in torch over the dequantized weights."""
+"""V4.1's routed-expert adapters on AITER's kernels (GPU): a whole adapted MoE
+against the same arithmetic in torch over the dequantized weights."""
 
 from types import SimpleNamespace
 
@@ -28,31 +27,9 @@ def _routes(tokens, seed=1):
     return weights.float(), ids.int()
 
 
-@pytest.mark.parametrize("tokens", [1, 40, 2100])
-@pytest.mark.parametrize("rank", rel.RANKS)
-def test_the_kernels_compute_what_their_references_do(tokens, rank):
-    from aiter.fused_moe import moe_sorting
-
-    weights, ids = _routes(tokens)
-    block_m = rel.block_m_for(tokens)
-    sorted_ids, sorted_w, sorted_eids, num_valid, _ = moe_sorting(
-        ids, weights, EXPERTS, DIM, torch.bfloat16, block_m
-    )
-    t = _randn(tokens, rank, seed=2)
-    b = _randn(EXPERTS, 2 * INTER, rank, seed=3, scale=0.1)
-    a = _randn(EXPERTS, rank, INTER, seed=4, scale=0.1)
-    rows = (sorted_ids, sorted_eids, num_valid)
-    h = _randn(tokens, TOPK, 2 * INTER, seed=5)
-    want_h = h.clone()
-    rel.expand(t, *rows, b, h, block_m)
-    rel.expand_reference(t, *rows, b, want_h, block_m)
-    torch.testing.assert_close(h, want_h, rtol=2e-2, atol=2e-2)
-    u = torch.zeros(tokens, TOPK, rank, device="cuda")
-    want_u = u.clone()
-    rel.shrink(want_h, *rows, sorted_w, a, u, block_m, LIMIT)
-    rel.shrink_reference(want_h, *rows, sorted_w, a, want_u, block_m, LIMIT)
-    assert want_u.any()
-    torch.testing.assert_close(u, want_u, rtol=2e-2, atol=2e-2)
+def _swiglu(gate, up, limit):
+    gate = gate.float().clamp(max=limit)
+    return torch.nn.functional.silu(gate) * up.float().clamp(-limit, limit)
 
 
 def _quantized(weight, gate_up):
@@ -138,9 +115,7 @@ def test_an_adapted_moe_adds_every_routes_deltas(tokens, ep, pad, limit):
             if adapted:
                 low = x[token].float() @ gate_up_a.float().t()
                 gate_up = gate_up + SCALE * low @ gate_up_b[slot].float().t()
-            act = rel.swiglu(
-                gate_up[:, :INTER], gate_up[:, INTER:], limit or float("inf")
-            )
+            act = _swiglu(gate_up[:, :INTER], gate_up[:, INTER:], limit or float("inf"))
             if not token.numel():
                 continue
             act_q = quantize_fp8(act.bfloat16(), dequantize=True).float()

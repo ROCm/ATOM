@@ -18,8 +18,8 @@ keeps their addresses. A trainer sends each factor whole under
 ``<projection>.lora_A.weight`` / ``.lora_B.weight``; the factor writes this
 rank's part of it (`LoRAFactor.sync_weight`), where its `Placement` says.
 
-The factors and the torch path need neither AITER nor Triton; the GPU kernels
-are imported where they are launched.
+The factors and the torch path need neither AITER nor Triton; AITER's low-rank
+GEMM is imported where it is launched.
 """
 
 from dataclasses import dataclass
@@ -27,8 +27,10 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 
-# The factor ranks the GPU kernels take (`lora_kernels`).
+# What AITER's `fused_gemm_lowrank_add` takes: the factor ranks, and the step
+# of its input columns.
 KERNEL_RANKS = (16, 32, 64, 128)
+KERNEL_COLUMNS = 64
 
 
 @dataclass(frozen=True)
@@ -247,21 +249,37 @@ def dequantize_mxfp8(
 
 
 def _on_gpu(linear, out, x, x_scale, groups=1) -> bool:
-    """Apply ``linear``'s adapter to ``out`` [rows, N] in place with the GPU
-    kernels (`lora_kernels.lora_apply`); False where they do not take it."""
-    if not x.is_cuda:
+    """Apply ``linear``'s adapter to ``out`` [rows, N] in place with AITER's
+    `fused_gemm_lowrank_add`. False, writing nothing, for what the op does not
+    take, which `add_lora` then computes through torch."""
+    a = linear.lora_A.weight
+    rank, k = a.shape
+    if not x.is_cuda or rank not in KERNEL_RANKS or k % KERNEL_COLUMNS:
         return False
-    from atom.model_ops.lora_kernels import lora_apply
+    if not out.is_contiguous():  # a padded shard's output, cut to its rows
+        return False
+    if x_scale is None:
+        if x.dtype != torch.bfloat16:
+            return False
+    elif x_scale.element_size() != 1 or x_scale.numel() * 32 != x.numel():
+        return False
+    from aiter.jit.utils.chip_info import get_gfx_runtime
+    from aiter.ops.triton.gemm.fused.fused_gemm_lowrank_add import (
+        fused_gemm_lowrank_add,
+    )
 
-    return lora_apply(
-        x,
-        x_scale,
-        linear.lora_A.weight,
+    if get_gfx_runtime() != "gfx950":
+        return False
+    fused_gemm_lowrank_add(
+        x.reshape(-1, k),
+        a,
         linear.lora_B.weight,
         out,
         linear.lora_scale,
+        None if x_scale is None else x_scale.reshape(-1, k // 32),
         groups,
     )
+    return True
 
 
 def _shrink(x, x_scale, a, dtype) -> torch.Tensor:

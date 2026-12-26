@@ -415,7 +415,7 @@ DeepSeek-V4.1 only. `Config.lora_config` (a `LoRAConfig` or a dict of its fields
 
 `attn.wq_a` with `attn.wkv`, and shared `w1` with `w3`, are one GEMM each: name both or neither.
 
-Attention and shared-expert adapters run on GPU kernels at rank 16, 32, 64 or 128 and through torch, a launch per operation, at any other. The two pairs hold both adapters in one factor, so theirs is twice `rank`: with every target, 16, 32 and 64 keep all of them on the kernels. Adapters turn off the monokernel decode paths, and FP4PTPC checkpoints are refused.
+On gfx950, attention and shared-expert adapters run on AITER's low-rank GEMM (`fused_gemm_lowrank_add`) at rank 16, 32, 64 or 128; at any other rank, and on other GPUs, they run through torch, a launch per operation. The two pairs hold both adapters in one factor, so theirs is twice `rank`: with every target, 16, 32 and 64 keep all of them on the kernels. Adapters turn off the monokernel decode paths, and FP4PTPC checkpoints are refused.
 
 `ffn.experts` is refused at startup unless all of this holds:
 
@@ -425,7 +425,7 @@ Attention and shared-expert adapters run on GPU kernels at rank 16, 32, 64 or 12
 - no EPLB, and no data-parallel attention, DWDP or merged prefill-context group;
 - a rank's share of the experts' intermediate width, padded, is a multiple of 256 columns. V4.1-Flash's 2304 is, so use one rank or `--enable-expert-parallel`; split over 2, 4 or 8 TP ranks without expert parallelism it is not.
 
-It also needs an AITER whose `flydsl_moe_stage1` takes `pre_act_hook` ([ROCm/aiter#10291](https://github.com/ROCm/aiter/pull/10291)); on an older one the first forward raises.
+It also needs an AITER whose `fused_moe` takes `pre_act_hook` and that has `moe_lora_expand` and `moe_lora_shrink`; without the last two the engine refuses `ffn.experts` at startup.
 
 A layer that carries `ffn.experts` adapters runs them from startup, zeros included, so its base output comes from split-K kernels and may differ from an engine without adapters in the last bits.
 
