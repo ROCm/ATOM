@@ -119,7 +119,7 @@ FP8 training: E4M3 with per-tensor scaling, the first and last transformer layer
 
 FP8 generation is ATOM's online quantization: per-token activation and per-channel weight scales for Qwen3-30B-A3B, 128 × 128 blocks for Qwen3-8B and Qwen3-32B (with a tuned GEMM table, level B); attention, `lm_head` and the MoE router stay in BF16.
 
-**Why the 235B cells of Tables 2 and 3 read n/a.** With generation at tensor parallelism 8, Qwen3-235B-A22B's per-token, per-channel FP8 generation is not numerically sound: the gate value is not finite on some steps, and the average generated length grows to 6,795 tokens in Table 3, against 5,485 with MXFP8 generation on the same separated layout; Table 2's two runs average 5,507 and 6,565. It is no longer the same workload. A 64-GPU re-measurement at tensor parallelism 4 is pending.
+**Why the 235B cells of Tables 2 and 3 read n/a.** With generation at tensor parallelism 8, Qwen3-235B-A22B's per-token, per-channel FP8 generation is not numerically sound: the gate value is not finite on some steps, and the average generated length grows to 6,795 tokens in Table 3, against 5,485 with MXFP8 generation on the same separated layout; Table 2's two runs average 5,507 and 6,565. It is no longer the same workload. `run.sh` has no entry for this case: by default ATOM does not sync per-channel FP8 experts at a tensor parallelism above 1.
 
 ### 4.4 Table 4: BF16 training, MXFP8 generation
 

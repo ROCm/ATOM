@@ -29,7 +29,7 @@
 每个场景按 NeMo-RL 的工作量和 GRPO 算法跑 10 步：每步 64 个 prompt x 32 条 = 2048 条，prompt + 回复 ≤ 4096，数据 OpenMathInstruct-2，
 每批一次优化器步，Adam lr 3e-7、warmup 50 步、从 3e-8 起，对初始模型的 KL 0.01（k3），留一法优势，Math-Verify 奖励；MoE 的 router 冻结、用 fp64，专家重排用融合 kernel（都是 NeMo-RL 的默认设置）。
 训练 BF16；FP8 行只量化生成（注意力、路由、`lm_head` 保持 BF16）。F1、F2 依赖 ATOM 在权重同步时重新量化 FP8 专家。
-检查项要求第 8 步的 `perf/throughput` 在该场景默认配置结果（`examples.yaml`）的 10% 以内；F1、F2 只记录，不判定。
+检查项要求第 8 步的 `perf/throughput` 在该场景默认配置结果（`examples.yaml`）的 10% 以内；B2、F1、F2 和 `F2-12P4` 只记录，不判定。
 
 有两项设置会改变每步的工作量，每个场景都照表里的 NeMo-RL 配置：old log-prob 是否取自训练前向（`force_on_policy_ratio`），loss 是否带对 rollout 的重要性采样（IS）修正。
 NeMo-RL 没有 Qwen3-8B 的配方，B3、B4、F3、F4 照它的 Qwen3-32B 配方。

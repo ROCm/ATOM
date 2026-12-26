@@ -37,7 +37,7 @@ model, leave-one-out advantages and the Math-Verify reward; for the MoE the rout
 frozen, in fp64, and the permutes are fused (NeMo-RL's defaults). Training is BF16; FP8 rows quantize generation only (attention, router
 and `lm_head` stay BF16). F1 and F2 need ATOM's FP8 expert requantization in a weight
 sync. The check holds `perf/throughput` at step 8 within 10% of the case's default
-configuration (`examples.yaml`); F1 and F2 only record it.
+configuration (`examples.yaml`); B2, F1, F2 and `F2-12P4` only record it.
 
 Each case follows the NeMo-RL recipe in the table on two settings that change a step's
 work: whether the old log-probs come from the training forward

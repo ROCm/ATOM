@@ -79,7 +79,8 @@ bash examples/run.sh <id or alias> --site <site.yaml> --atom-src .. --no-check \
   `B1-1N` (B1's colocated layout on one node, for training-side experiments);
   Qwen3-32B `Q32-ON` (16 GPUs) and `Q32-OFF` (32 GPUs); Qwen3-235B-A22B `Q235-ON-SEP`
   (32 GPUs separated), `Q235-ON-SEP8` (64 GPUs separated) and `Q235-ON8` (64 GPUs
-  colocated); `-MX` variants for MXFP8 generation, `-F8` for FP8 (Qwen3-32B only).
+  colocated); `-MX` variants for MXFP8 generation (not `Q235-ON8`), `-F8` for
+  FP8 (Qwen3-32B only).
 - Overrides are OmegaConf dotlist, no spaces in values; `{hosts[0].ip}` and
   `{rdma.interface}` expand from the site file ([site.example.yaml](../../../examples/site.example.yaml)).
 - Results land in `<results_dir>/<time>-<label>/<id>/trainer.log`.

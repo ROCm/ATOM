@@ -25,7 +25,7 @@ $$
 
 **出处。** NeMo-RL v0.8.0 在策略损失里计算它（[`nemo_rl/algorithms/loss/loss_functions.py`](https://github.com/NVIDIA-NeMo/RL/blob/v0.8.0/nemo_rl/algorithms/loss/loss_functions.py) 的 `ClippedPGLossFn`）：`lp_error = abs(generation_logprobs - prev_logprobs)`，再对有效 token 取 `exp(lp_error)` 的平均，按全局 token 数归一化。它的 GRPO 指南（[`docs/guides/grpo.md`](https://github.com/NVIDIA-NeMo/RL/blob/v0.8.0/docs/guides/grpo.md#multiplicative-token-probability-error)）把它解释为采样 token 的平均乘性概率误差，用来“暴露推理后端和训练框架之间明显的采样错误或不一致”：训练中陡升到超过约 1–2%，通常是权重更新出了问题；尖峰很多，可能是推理框架或权重同步有 bug。
 
-**训练端取哪一遍前向。** NeMo-RL 的 `prev_logprobs` 来自训练前单独的一遍前向；配方设了 `force_on_policy_ratio: true` 时，改取训练前向本身（`prev_logprobs = curr_logprobs.detach()`）。NeMo-RL 的 BF16 配方设了它，MXFP8 生成的配方没设，所以要单独跑那一遍前向。这里每一行都按对应的 NeMo-RL 配方设置，比的是同一对量。
+**训练端取哪一遍前向。** NeMo-RL 的 `prev_logprobs` 来自训练前单独的一遍前向；配方设了 `force_on_policy_ratio: true` 时，改取训练前向本身（`prev_logprobs = curr_logprobs.detach()`）。NeMo-RL 的 Qwen3-30B-A3B MXFP8 生成配方没设它，要单独跑那一遍前向；这里用到的其他配方都设了。这里每一行都按对应的 NeMo-RL 配方设置，比的是同一对量。
 
 **AtomRL 的实现**是同一个公式，每步记为 `rollout_corr/token_mult_prob_error`：有单独的 old log-prob 前向时在 trainer 里算（[`atomrl/trainer/rl_trainer.py`](../../../atomrl/trainer/rl_trainer.py) 的 `_token_mult_prob_error`）；开 `force_on_policy_ratio` 时在训练前向里逐行累加，再除以全步 token 数（[`atomrl/engine/training/megatron_base_engine.py`](../../../atomrl/engine/training/megatron_base_engine.py) 的 `_row_policy_loss`）。
 
@@ -85,7 +85,7 @@ data["train/token_mult_prob_error"]["10"] < 1.1
 **没过门槛（†）和写 n/a 的格子，以及 235B 的生成张量并行。**
 
 - **Qwen3-235B-A22B 共置的生成张量并行**（表 1）：用张量并行 4。张量并行 8 快约 8%，但有一个生成端的数值问题，没有使用。
-- **Qwen3-235B-A22B 激活按 token、权重按通道的 FP8 生成**（表 2、表 3）：生成用张量并行 8 时，表 3 的两次运行都在第 5 步门槛和梯度范数同时变成非有限值（表 2 的两次在第 9、6 步），非有限的梯度照样被应用，权重坏掉。两行的平均回复长度 6,036 和 6,795 个 token（BF16 生成是 5,498），已经不是同样的工作量，写 n/a。用张量并行 4 重测 64 卡待确认。
+- **Qwen3-235B-A22B 激活按 token、权重按通道的 FP8 生成**（表 2、表 3）：生成用张量并行 8 时，表 3 的两次运行都在第 5 步门槛和梯度范数同时变成非有限值（表 2 的两次在第 9、6 步），非有限的梯度照样被应用，权重坏掉。两行的平均回复长度 6,036 和 6,795 个 token（BF16 生成是 5,498），已经不是同样的工作量，写 n/a。`run.sh` 没有这个场景：张量并行大于 1 时，ATOM 默认不同步按通道量化的 FP8 专家。
 - **Qwen3-8B on-policy 用 MXFP8 生成**（表 4）：个别 token（大多是数字）上，MXFP8 把另一个 token 给到了高概率，和 BF16 训练端不一致；离线把权重和激活都假量化后能复现，来自 W8A8 数值本身，不是 kernel 算错。4 次运行都没有通过门槛，数字照列并标 †。
 - **FP8 训练**（表 2）：训练端的数值变了，没有运行通过门槛，数字照列并标 †。
 

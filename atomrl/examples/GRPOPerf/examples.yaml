@@ -8,8 +8,8 @@
 # four 1-step off, Qwen3-235B-A22B (Q235-*) four or eight. `run.sh prepare <id>` fetches
 # the models and builds the data on the first host. The enforced checks hold
 # perf/throughput (NeMo-RL's Tokens/s/GPU) at step 8 to the measured mean of steps 3-8
-# (README.md), B2-12P4 to the measured step 8; F1, F2 and the Q32 and Q235 cases only
-# record it. metrics.py applies NeMo-RL's gate.
+# (README.md), B2-12P4 to the measured step 8; B2, F1, F2, F2-12P4 and the Q32 and Q235
+# cases only record it. metrics.py applies NeMo-RL's gate.
 
 defaults:
   image: release
@@ -109,8 +109,8 @@ examples:
       checks:
         step: 8
         metrics:
-          # NeMo-RL's own 8 + 8 split, kept for reference: the measured rows, with an
-          # enforced throughput, are the 12 + 4 layouts below (B2-12P4, F2-12P4).
+          # NeMo-RL's own 8 + 8 split, kept for reference: the measured rows are the
+          # 12 + 4 layouts below (B2-12P4, F2-12P4).
           - {name: perf/throughput, info: true}
           - {name: rollout_corr/token_mult_prob_error, info: true}
     full:
@@ -154,8 +154,8 @@ examples:
       checks:
         step: 8
         metrics:
-          # NeMo-RL's own 8 + 8 split, kept for reference: the measured rows, with an
-          # enforced throughput, are the 12 + 4 layouts below (B2-12P4, F2-12P4).
+          # NeMo-RL's own 8 + 8 split, kept for reference: the measured rows are the
+          # 12 + 4 layouts below (B2-12P4, F2-12P4).
           - {name: perf/throughput, info: true}
           - {name: rollout_corr/token_mult_prob_error, info: true}
     full:
@@ -749,32 +749,4 @@ examples:
           - {name: rollout_corr/token_mult_prob_error, info: true}
     full:
       config: configs/grpo_qwen3_235b_a22b_onpolicy_8node.yaml
-      overrides: *colocated8
-
-  - id: grpoperf-qwen3-235b-onpolicy-mxfp8gen-8node
-    aliases: ["Q235-ON8-MX"]
-    title: "Q235-ON8-MX: Q235-ON8 with MXFP8 generation (first 3 and last 18 layers BF16)"
-    nodes: 8
-    needs: [rdma]
-    compile_cache_key: grpoperf Qwen3-235B-A22B mxfp8
-    prepare: *prepare_qwen3_235b
-    requires: *qwen3_235b
-    env:
-      MODEL_PATH: "{data_root}/models/Qwen3-235B-A22B"
-      NCCL_CROSS_NIC: "0"
-      WEIGHT_SYNC_BACKEND: auto
-      GLOO_SOCKET_IFNAME: "{rdma.interface}"
-      PYTORCH_ALLOC_CONF: ""
-      PYTORCH_CUDA_ALLOC_CONF: ""
-      ATOMRL_DISABLE_CUSTOM_AR: "0"  # as Q32-ON: ATOM TP8
-    smoke:
-      config: configs/grpo_qwen3_235b_a22b_onpolicy_mxfp8gen_8node.yaml
-      overrides: *colocated8
-      checks:
-        step: 8
-        metrics:
-          - {name: perf/throughput, info: true}
-          - {name: rollout_corr/token_mult_prob_error, info: true}
-    full:
-      config: configs/grpo_qwen3_235b_a22b_onpolicy_mxfp8gen_8node.yaml
       overrides: *colocated8
