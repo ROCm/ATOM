@@ -5395,9 +5395,11 @@ class Scheduler:
         if self._muse_admission:
             self.admission_policy.note_fresh_admission(seq.id)
         self._early_load.note_prefill(seq.id)
-        # Else once its load settled: when it is scheduled again, or refused in
-        # `_park_ready_offload_partial_prefills`.
-        if not self._handoff_load_pending(seq):
+        # Else once its load settled: when it is scheduled again, or in
+        # `_settle_unloaded_handoff`.
+        if seq.handoff_accounted:
+            seq.handoff_accounted = False  # settled before a late load landed
+        elif not self._handoff_load_pending(seq):
             self._record_cache_reuse(seq)
             self._note_dp_reuse(seq)
         self._tick_cost += self._chunk_cost(seq.num_cached_tokens, chunk)
@@ -5497,6 +5499,15 @@ class Scheduler:
         """Whether `seq` prefills to a chunk boundary to park there for a load."""
         pending = getattr(self.kv_connector, "partial_prefill_load_pending", None)
         return pending is not None and pending(seq)
+
+    def _settle_unloaded_handoff(self, seq: Sequence) -> None:
+        """Record, once, the reuse of a `seq` that got no load at its chunk
+        boundary. The load can still start later while it stays pending."""
+        accounted = seq.handoff_accounted
+        seq.handoff_accounted = self._handoff_load_pending(seq)
+        if not accounted:
+            self._record_cache_reuse(seq, tier_loaded=False)
+            self._note_dp_reuse(seq)
 
     def _note_dp_reuse(self, seq: Sequence) -> None:
         """Report, once, how much of its prompt `seq` reused, if `share_cache`
@@ -7182,6 +7193,8 @@ class Scheduler:
         # without sampled output and requests without a stream queue.
         seq.leave_reason = reason
         if self.kv_connector is not None:
+            if self._handoff_load_pending(seq):
+                self._settle_unloaded_handoff(seq)
             if self.stages_state_on_finish:
                 # Before `request_finished`, which advertises the slot.
                 self._stage_state_for_send(seq)
@@ -7506,9 +7519,16 @@ class Scheduler:
             seq = self.running.popleft()
             pending = self._handoff_load_pending(seq)
             should_park = self.kv_connector.should_park_partial_prefill_for_load(seq)
-            if pending and not should_park and not self._handoff_load_pending(seq):
-                self._record_cache_reuse(seq, tier_loaded=False)
-                self._note_dp_reuse(seq)
+            # Refused, or past its boundary with no restore slot free.
+            if (
+                pending
+                and not should_park
+                and (
+                    not self._handoff_load_pending(seq)
+                    or seq.num_cached_tokens > seq.offload_handoff_boundary_tokens
+                )
+            ):
+                self._settle_unloaded_handoff(seq)
             if should_park:
                 if seq.is_partial_prefill:
                     seq.is_partial_prefill = False

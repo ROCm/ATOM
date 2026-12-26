@@ -4644,15 +4644,25 @@ def test_unaligned_hbm_handoff_prefills_boundary_then_emits_load():
     assert lookup.cleared == []
 
 
-@pytest.mark.parametrize("refused, reused, tier_hit", [(False, 32, 20), (True, 16, 0)])
-def test_an_unaligned_handoff_is_accounted_once(seq_factory, refused, reused, tier_hit):
+@pytest.mark.parametrize(
+    "outcome, reused, tier_hit",
+    [
+        ("loads", 32, 20),
+        ("refused", 16, 0),
+        ("no slot", 24, 0),
+        ("late", 24, 0),
+        ("ends", 40, 0),
+    ],
+)
+def test_an_unaligned_handoff_is_accounted_once(seq_factory, outcome, reused, tier_hit):
     """The request is scheduled twice, but counted and reported to the DP router
-    once, with what it reused after its load."""
+    once, with what it reused after its load. Without a restore slot at its
+    boundary, once it prefilled past there, or when it finishes."""
     engine = Scheduler(
         MockConfig(
             enable_prefix_caching=True,
             num_kvcache_blocks=64,
-            max_num_batched_tokens=256,
+            max_num_batched_tokens=8 if outcome in ("no slot", "late") else 256,
         )
     )
     tier = engine.kv_connector = _scheduler()
@@ -4665,27 +4675,49 @@ def test_an_unaligned_handoff_is_accounted_once(seq_factory, refused, reused, ti
         engine.postprocess(list(engine.running), output, batch=batch)
 
     # Leaves 12 tokens in the pool, off the chunk grid; the tier holds 32.
-    first = seq_factory(list(range(12)), sampling_params=SamplingParams(max_tokens=1))
+    one = SamplingParams(max_tokens=1)
+    first = seq_factory(list(range(12)), sampling_params=one)
     engine.add(first)
-    step(first)
+    while engine.waiting or engine.running:
+        step(first)
     engine.engine_stats = stats = EngineStats(enable_prefix_caching=True)
     tier._lookup_client = _LookupClient(hit=32)
-    seq = seq_factory(list(range(40)))
+    seq = seq_factory(list(range(40)), sampling_params=one)
     seq.dp_est_cached_tokens = 32
     engine.add(seq)
     step(seq)  # prefills [12, 16)
     assert engine.dp_reuse_reports == []
 
-    if refused:
-        tier._min_load_tokens = 40
-    else:
+    def load():
         batch, _ = engine.schedule()  # parks
         (load,) = batch.connector_meta_output.requests
         engine._update_from_kv_xfer_finished(
             KVConnectorOutput(finished_loading={load.load_operation})
         )
-    assert seq.id in engine.schedule()[1]
-    assert (stats.total_requests, stats.total_full_tokens) == (1, 40)
+        assert seq.id in engine.schedule()[1]
+
+    if outcome == "loads":
+        load()
+    elif outcome == "refused":
+        tier._min_load_tokens = 40
+        step(seq)
+    else:
+        park = tier.should_park_partial_prefill_for_load
+        tier.should_park_partial_prefill_for_load = lambda _: False
+        if outcome != "ends":
+            step(seq)  # prefills [16, 24)
+            assert engine.dp_reuse_reports == []
+        if outcome == "late":  # a slot frees after the reuse was recorded
+            engine._park_ready_offload_partial_prefills()
+            assert engine.dp_reuse_reports == [(seq.id, reused)]
+            tier.should_park_partial_prefill_for_load = park
+            load()
+        else:
+            while engine.running:
+                step(seq)
+    # Recorded when it finishes, its length has the output token.
+    full = 41 if outcome == "ends" else 40
+    assert (stats.total_requests, stats.total_full_tokens) == (1, full)
     assert (stats.total_cached_tokens, stats.total_offload_tokens) == (12, tier_hit)
     assert engine.dp_reuse_reports == [(seq.id, reused)]
 
