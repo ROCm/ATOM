@@ -163,6 +163,11 @@ def _prepare_deepseek_v41_config(atom_config: Any, model_arch: str) -> None:
 
 
 def _install_deepseek_v41_adapters(model: Any) -> None:
+    from atom.plugin.sglang.runtime.long_prefix_attention import (
+        install_long_prefix_attention,
+    )
+
+    install_long_prefix_attention()
     # A prefill finishing no prompt skips the decoder, as native's middle
     # chunk (`v41_chunk_finals`), and a later step computing every row of
     # such a request starts its decoder window where its rings hold rows
@@ -185,6 +190,9 @@ def _build_deepseek_v41_forward_metadata(
     metadata = getattr(forward_batch, GRAPH_METADATA_ATTR, None)
     if metadata is not None:
         return metadata
+    from atom.plugin.sglang.runtime.long_prefix_attention import mark_long_prefix_batch
+
+    mark_long_prefix_batch(forward_batch)
     return build_deepseek_v41_forward_metadata(forward_batch)
 
 
