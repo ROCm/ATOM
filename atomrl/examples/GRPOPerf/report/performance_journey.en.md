@@ -1,7 +1,7 @@
 # From first runs to the final measurement: what was optimized, what was fixed, and the evidence
 
 > AtomRL (Megatron-LM training, ATOM generation) on AMD Instinct MI355X, running the GRPO performance cases defined by NeMo-RL v0.8. [中文](performance_journey.zh.md). How every run was checked (NeMo-RL's metric and gate) and the convergence results: [correctness.en.md](correctness.en.md). The method is kept as an agent skill in this repository, [`atomrl/.claude/skills/atomrl-strategy-search/`](../../../.claude/skills/atomrl-strategy-search/SKILL.md) (§5).
-> Final numbers come from the final measurement (all rows on one frozen code version, two or more 10-step runs, steps 3-8, NeMo-RL's metric and correctness gate). Per-change numbers come from controlled comparisons recorded during the search: the same code base, differing only in that change. Only changes that keep NeMo-RL's algorithm, work per step and number formats count (level A); level-B kernel changes are marked; anything that changes the training semantics is reported separately and never counted.
+> Final numbers come from the final measurement (all rows except Qwen3-235B-A22B on one frozen code version, two or more 10-step runs, steps 3-8, NeMo-RL's metric and correctness gate). Per-change numbers come from controlled comparisons recorded during the search: the same code base, differing only in that change. Only changes that keep NeMo-RL's algorithm, work per step and number formats count (level A); level-B kernel changes are marked; anything that changes the training semantics is reported separately and never counted.
 
 ## 1. At a glance
 

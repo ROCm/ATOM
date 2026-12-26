@@ -89,6 +89,10 @@ examples:
     aliases: ["B2"]
     title: "B2: Qwen3-30B-A3B 1-step off, Megatron native EP8 on one node, ATOM TP1 x 8 on the other"
     compile_cache_key: grpoperf Qwen3-30B-A3B bf16
+    env:
+      # ATOM starts its model runners with this at 0 when it is unset (#4756), and RCCL
+      # then cannot register its buffers with the NIC: the first weight sync fails.
+      HSA_USERPTR_FOR_PAGED_MEM: "1"
     smoke:
       config: configs/grpo_qwen3_30b_a3b_1stepoff_2node.yaml
       overrides: &split
@@ -148,6 +152,8 @@ examples:
     aliases: ["F2"]
     title: "F2: B2 with FP8 generation (ATOM online ptpc_fp8)"
     compile_cache_key: grpoperf Qwen3-30B-A3B fp8
+    env:
+      HSA_USERPTR_FOR_PAGED_MEM: "1"  # as B2
     smoke:
       config: configs/grpo_qwen3_30b_a3b_1stepoff_fp8gen_2node.yaml
       overrides: *split
@@ -169,6 +175,7 @@ examples:
     compile_cache_key: grpoperf Qwen3-30B-A3B bf16
     env: &split_12p4_env
       GLOO_SOCKET_IFNAME: "{rdma.interface}"
+      HSA_USERPTR_FOR_PAGED_MEM: "1"  # as B2
       # With expandable_segments the trainers' released memory stays out of the device's
       # free pool (its used count held at the training peak while the trainers fell to
       # 108 GB); FP8 training then ran out of memory in step 5's log-prob pass. Off, the
@@ -200,12 +207,9 @@ examples:
         step: 8
         metrics:
           # Step 8 on the 261209b image with one 200G NIC per host, three runs: 3,408,
-          # 3,399 and 3,402 tokens/s/GPU (measured/runs.csv, b2-12p4-261209b-*). ATOM
-          # must include #3534: from #4336 until then its model runners started with
-          # HSA_USERPTR_FOR_PAGED_MEM=0, and RCCL could not register its buffers for the
-          # RDMA weight sync (the first two runs set the variable to 1). Results' 2,800
-          # is the 261125 run (b2-aligned), averaged over steps 3-8, with older AtomRL
-          # training code.
+          # 3,399 and 3,402 tokens/s/GPU (measured/runs.csv, b2-12p4-261209b-*). Results'
+          # 2,800 is the 261125 run (b2-aligned), averaged over steps 3-8, with older
+          # AtomRL training code.
           - {name: perf/throughput, ref: 3400, rtol: 0.10}
           - {name: rollout_corr/token_mult_prob_error, info: true}
     full:
@@ -475,6 +479,7 @@ examples:
     env: &q32_split
       MODEL_PATH: "{data_root}/models/Qwen3-32B"
       GLOO_SOCKET_IFNAME: "{rdma.interface}"
+      HSA_USERPTR_FOR_PAGED_MEM: "1"  # as B2
       NVTE_USE_RMSNORM_TRITON: "1"  # as Q32-ON
     smoke:
       config: configs/grpo_qwen3_32b_1stepoff_4node.yaml
@@ -553,7 +558,7 @@ examples:
     aliases: ["Q32-OFF-MX"]
     title: "Q32-OFF-MX: Q32-OFF with MXFP8 generation (ATOM online mxfp8, first 3 and last 12 layers BF16)"
     nodes: 4
-    compile_cache_key: grpoperf Qwen3-32B mxfp8
+    compile_cache_key: grpoperf Qwen3-32B mxfp8 edge-bf16
     prepare: *prepare_qwen3_32b
     requires: *qwen3_32b
     env:
@@ -615,6 +620,7 @@ examples:
     env:
       MODEL_PATH: "{data_root}/models/Qwen3-235B-A22B"
       GLOO_SOCKET_IFNAME: "{rdma.interface}"
+      HSA_USERPTR_FOR_PAGED_MEM: "1"  # as B2
       ATOMRL_DISABLE_CUSTOM_AR: "0"  # ATOM TP8, as Q32-ON
     smoke:
       config: configs/grpo_qwen3_235b_a22b_onpolicy_sep_4node.yaml
@@ -638,6 +644,7 @@ examples:
     env:
       MODEL_PATH: "{data_root}/models/Qwen3-235B-A22B"
       GLOO_SOCKET_IFNAME: "{rdma.interface}"
+      HSA_USERPTR_FOR_PAGED_MEM: "1"  # as B2
       ATOMRL_DISABLE_CUSTOM_AR: "0"  # ATOM TP8, as Q32-ON
     smoke:
       config: configs/grpo_qwen3_235b_a22b_onpolicy_sep_mxfp8gen_4node.yaml
@@ -663,6 +670,7 @@ examples:
       MODEL_PATH: "{data_root}/models/Qwen3-235B-A22B"
       NCCL_CROSS_NIC: "0"  # eight nodes: keep every ring on NICs of one index (rail-only network)
       GLOO_SOCKET_IFNAME: "{rdma.interface}"
+      HSA_USERPTR_FOR_PAGED_MEM: "1"  # as B2
       ATOMRL_DISABLE_CUSTOM_AR: "0"  # ATOM TP8, as Q32-ON
     smoke:
       config: configs/grpo_qwen3_235b_a22b_onpolicy_sep_8node.yaml
@@ -703,6 +711,7 @@ examples:
       MODEL_PATH: "{data_root}/models/Qwen3-235B-A22B"
       NCCL_CROSS_NIC: "0"
       GLOO_SOCKET_IFNAME: "{rdma.interface}"
+      HSA_USERPTR_FOR_PAGED_MEM: "1"  # as B2
       ATOMRL_DISABLE_CUSTOM_AR: "0"  # ATOM TP8, as Q32-ON
     smoke:
       config: configs/grpo_qwen3_235b_a22b_onpolicy_sep_mxfp8gen_8node.yaml

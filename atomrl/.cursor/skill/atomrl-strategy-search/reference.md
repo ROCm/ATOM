@@ -318,7 +318,7 @@ All four tables: [report.en.md](../../../examples/GRPOPerf/report/report.en.md);
 | ATOM rollout with EP | the weight reload refuses expert-parallel MoE layers |
 | ATOM `data_parallel_size > 1` | exclusive with the RDMA weight sync |
 | Qwen3-30B-A3B one-node colocated, `gpu_memory_utilization=0.75` | ATOM runs out of memory waking its KV cache after step 3; 0.65 works, with little margin once the actors also hold the reference weights (one run with a trainable router ran out at step 4) |
-| Megatron native FP8 training (TE `tensorwise`) | 30B grouped expert GEMMs slower than BF16 (no tuned hipBLASLt kernels); TE has no `blockwise` or `mxfp8` on ROCm. With the per-expert quantization in one launch still 3-7% slower than BF16 training, and no run passes the gate |
+| Megatron native FP8 training (TE `tensorwise`) | 30B grouped expert GEMMs slower than BF16 (no tuned hipBLASLt kernels); TE has no `blockwise` or `mxfp8` on ROCm. With the per-expert quantization in two launches still 3-7% slower than BF16 training, and no run passes the gate |
 | Expert all-to-all overlapped with compute (`overlap_moe_expert_parallel_comm`) | bit-identical, but two micro batches' activations stay alive: out of memory on the 30B rows |
 | Collective-library tuning for the expert all-to-all (7 settings) | within 1%; the loss was load imbalance, fixed by expert placement |
 | Uneven 1-step-off splits on the rail-only network (14 + 18, 18 + 14) | `status=12`; PXN lets the all-to-all through but not the data-parallel ring |

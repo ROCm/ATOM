@@ -7,7 +7,7 @@ B1,261125,b1-261125,0,16,3-8,3167.6,2581.8,162.5,69.5,23.7,0.0,63.4,5.7,1.0225,1
 B2,261125,b2-aligned,1,16,3-8,3168.8,2800.5,150.1,128.4,0.0,32.4,111.2,6.3,1.0222,1.023,1,aligned,layout B2-12P4
 B2,261209b,b2-12p4-261209b-r1,0,16,3-8,3163.6,3219.2,130.5,128.1,0.0,27.4,90.2,4.3,1.0223,1.0212,1,aligned,layout B2-12P4; 8-step run; ATOM from before #3534 under HSA_USERPTR_FOR_PAGED_MEM=1; one 200G NIC per host; baseline of the examples.yaml check (step 8: 3407.8)
 B2,261209b,b2-12p4-261209b-r2,0,16,3-8,3165.0,3214.4,130.7,128.5,0.0,27.5,90.5,4.0,1.0225,1.0272,1,aligned,layout B2-12P4; 8-step run; ATOM from before #3534 under HSA_USERPTR_FOR_PAGED_MEM=1; one 200G NIC per host; baseline of the examples.yaml check (step 8: 3399.2)
-B2,261209b,b2-12p4-261209b-r3,0,16,3-8,3163.5,3213.8,130.7,128.4,0.0,27.5,90.5,4.1,1.0221,1.0213,1,aligned,layout B2-12P4; 8-step run; ATOM from main with #3534 (variable not set); one 200G NIC per host; baseline of the examples.yaml check (step 8: 3401.6)
+B2,261209b,b2-12p4-261209b-r3,0,16,3-8,3163.5,3213.8,130.7,128.4,0.0,27.5,90.5,4.1,1.0221,1.0213,1,aligned,layout B2-12P4; 8-step run; ATOM from main with #3534 and before #4756 (variable not set; its default was then 1); one 200G NIC per host; baseline of the examples.yaml check (step 8: 3401.6)
 B2,261119,b2-mcore-full-r1,0,16,3-8,3169.2,2366.4,177.4,106.0,43.8,0.0,129.3,4.1,1.0224,1.0213,1,pre-alignment,before the NeMo-RL GRPO alignment
 B2,261119,b2-mcore-full-r2,0,16,3-8,3170.4,2360.3,178.0,92.8,43.6,0.0,130.0,4.1,1.0219,1.0209,1,pre-alignment,before the NeMo-RL GRPO alignment
 B2,261125,b2-261125,0,16,3-8,3166.0,2688.3,156.0,94.8,41.8,0.0,107.8,6.2,1.0222,1.0249,1,pre-alignment,before the NeMo-RL GRPO alignment

@@ -1,7 +1,7 @@
 # 从跑通到最终测量：做了哪些优化、修了哪些问题、数据证据
 
 > AtomRL（Megatron-LM 训练、ATOM 生成）在 AMD Instinct MI355X 上跑 NeMo-RL v0.8 定义的 GRPO 性能用例。[English](performance_journey.en.md)，逐节对应。每次运行怎么检查（NeMo-RL 的指标和门槛）和收敛结果：[correctness.zh.md](correctness.zh.md)。方法作为智能体技能放在本仓库里：[`atomrl/.claude/skills/atomrl-strategy-search/`](../../../.claude/skills/atomrl-strategy-search/SKILL.md)（第 5 节）。
-> 最终数字来自最终测量（同一个冻结代码版本，每行两次以上 10 步运行，取第 3–8 步，用 NeMo-RL 的口径和正确性门槛）。单项改动的数字来自搜索过程中的对照实验：同一份代码，只差这一项。只有保持 NeMo-RL 的算法、每步工作量和数值格式的改动才算（A 级）；B 级 kernel 改动单独标出；改变训练语义的改动单独报告，从不计入。
+> 最终数字来自最终测量（除 Qwen3-235B-A22B 外都用同一个冻结代码版本，每行两次以上 10 步运行，取第 3–8 步，用 NeMo-RL 的口径和正确性门槛）。单项改动的数字来自搜索过程中的对照实验：同一份代码，只差这一项。只有保持 NeMo-RL 的算法、每步工作量和数值格式的改动才算（A 级）；B 级 kernel 改动单独标出；改变训练语义的改动单独报告，从不计入。
 
 ## 1. 一览
 

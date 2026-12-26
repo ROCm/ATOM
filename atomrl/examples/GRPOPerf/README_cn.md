@@ -117,6 +117,8 @@ bash examples/run.sh B2-12P4 --site site.yaml --atom-src .. --no-check
 - `B2-12P4`、`F2-12P4` 一台放 8 张训练卡、另一台放 4 张，要用一张能连到对面所有 GPU 的网卡：这里是每台一张 200 Gb/s（`hca: mlx5_0`，`gid_index: 3`），30B 各行也是在它上面测的。
 - 每台训练卡数相同的场景可以用 8 张 400 Gb/s（`hca: ionic`，`gid_index: 1`）。这些网卡只和对面同编号的互通，所以不均分的布局在第一次训练集合通信时就会失败。容器里还要把主机自己的 `libionic` 挂到镜像的那一份上（站点文件里该镜像的 `run_args`）。8 台主机时 RCCL 还要设 `NCCL_CROSS_NIC=0`，否则集合通信可能把不同编号的网卡连在一起；8 台主机的场景已经设好。
 
+在主机之间用 RDMA 同步权重的场景都设了 `HSA_USERPTR_FOR_PAGED_MEM=1`：ATOM 给模型进程的默认值是 0，RCCL 就不能向网卡注册缓冲，第一次权重同步会失败。
+
 2 到 8 台主机的 Qwen3-32B（`Q32-*`）和 Qwen3-235B-A22B（`Q235-*`）场景是为报告在较早的代码上测的，列在 [examples.yaml](examples.yaml) 里；它们的检查只记录吞吐，不判定。
 
 `prepare` 按 `DAPO/tools/prepare_data.py` 固定的 revision 下载该场景要用的模型（就是测量用的版本；Qwen3-235B-A22B 有 438 GB），再用 [prepare_data.py](prepare_data.py)

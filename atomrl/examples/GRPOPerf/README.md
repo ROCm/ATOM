@@ -189,6 +189,10 @@ Which NIC goes into the site file's `rdma` section depends on how the trainers a
   `NCCL_CROSS_NIC=0`, or a collective can pair NICs of different index; the eight-host
   cases set it.
 
+The cases that sync weights between hosts over RDMA set `HSA_USERPTR_FOR_PAGED_MEM=1`:
+ATOM's default of 0 for its model runners keeps RCCL from registering its buffers with the
+NIC, and the first weight sync fails.
+
 The Qwen3-32B (`Q32-*`) and Qwen3-235B-A22B (`Q235-*`) cases on two to eight hosts were
 measured for the report on earlier code. [examples.yaml](examples.yaml) lists them; their
 checks record the throughput without enforcing it.

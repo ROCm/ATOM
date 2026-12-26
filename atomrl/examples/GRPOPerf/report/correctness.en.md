@@ -118,7 +118,7 @@ The gate shows that training and generation agree on every step; whether trainin
 
 **Reading it.** A single validation point (256 problems, one sample each) varies by about ±0.03, so the table averages over ranges of steps rather than single points. The validation length falls from 1,151 tokens at step 10 to 654–792 from step 20 on. The gate's median over all 1,200 AtomRL steps is 1.011.
 
-**Code.** Llama needed two additions to AtomRL's Megatron training engine, neither of which changes Qwen3: query/key layer norm only when the checkpoint has it (Llama has none), and Llama-3.1's RoPE scaling.
+**Code.** For this run AtomRL's Megatron training engine had two additions, neither of which changes Qwen3: query/key layer norm only when the checkpoint has it (Llama has none), and Llama-3.1's RoPE scaling. They are not in this repository, so the run cannot be repeated from it.
 
 ![Llama-3.1-8B-Instruct on AtomRL: validation accuracy and response length](charts/fig9_llama31_8b_validation.svg)
 

@@ -19,6 +19,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 from examples.harness import checks, cli, report
 from examples.harness.manifest import (
     ATOMRL_DIR,
@@ -255,6 +256,25 @@ def test_eight_host_cases_keep_collectives_on_one_rail() -> None:
         image = runner.image(ex.image)
         ctx = runner.context(ex, ex.smoke, image, "/data/logs/x.log", 10)
         assert runner.env(ex, ex.smoke, image, ctx, 10)["NCCL_CROSS_NIC"] == "0", ex.id
+
+
+def test_cases_that_sync_between_hosts_over_rdma_keep_userptr_memory() -> None:
+    """At 0, ATOM's default for its model runners, RCCL cannot register its buffers with the NIC."""
+    runner = Runner(CATALOG, _site(8), Options(dry_run=True), None)
+    synced = set()
+    for ex in _GRPOPERF:
+        image = runner.image(ex.image)
+        ctx = runner.context(ex, ex.smoke, image, "/data/logs/x.log", 10)
+        config = yaml.safe_load((ATOMRL_DIR / ex.smoke.config).read_text())
+        backend = (config.get("weight_sync") or {}).get("backend")
+        if "weight_sync.backend=rdma" in ctx["overrides"]:
+            backend = "rdma"
+        if ex.nodes > 1 and backend == "rdma":
+            synced.add(ex.aliases[0])
+            env = runner.env(ex, ex.smoke, image, ctx, 10)
+            assert env.get("HSA_USERPTR_FOR_PAGED_MEM") == "1", ex.id
+    assert {"B2", "F2-12P4", "Q32-OFF-MX", "Q235-ON-SEP8-MX"} <= synced
+    assert "Q32-ON-MX" not in synced  # colocated: over CUDA IPC, on each host
 
 
 def test_dapo_command_carries_the_release_table_row() -> None:

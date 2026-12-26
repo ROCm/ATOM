@@ -118,7 +118,7 @@ data["train/token_mult_prob_error"]["10"] < 1.1
 
 **怎么读。** 单个验证点（256 题、每题一个样本）上下浮动约 ±0.03，所以表里按步数区间取平均，不看单点。验证回答长度从第 10 步的 1,151 个 token 降到第 20 步以后的 654–792。AtomRL 全部 1,200 步的门槛中位数是 1.011。
 
-**代码。** 为跑 Llama，AtomRL 的 Megatron 训练引擎加了两处，都不影响 Qwen3：query/key 的 layer norm 只在检查点里有这组权重时才开（Llama 没有）；加上 Llama-3.1 的 RoPE 缩放。
+**代码。** 这次运行用的 AtomRL Megatron 训练引擎加了两处，都不影响 Qwen3：query/key 的 layer norm 只在检查点里有这组权重时才开（Llama 没有）；加上 Llama-3.1 的 RoPE 缩放。这两处不在本仓库里，所以用本仓库不能重复这次运行。
 
 ![Llama-3.1-8B-Instruct 在 AtomRL 上的验证准确率和回答长度](charts/fig9_llama31_8b_validation.svg)
 

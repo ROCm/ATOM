@@ -113,6 +113,7 @@
 | 1: BF16 / BF16 | Qwen3-8B 1-step off | 8 | `bash examples/run.sh B3 --site site.yaml --atom-src .. --steps 10 --env PYTORCH_ALLOC_CONF= --env PYTORCH_CUDA_ALLOC_CONF=` |
 | 1: BF16 / BF16 | Qwen3-32B on-policy | 16 | `bash examples/run.sh Q32-ON --site site.yaml --atom-src .. --steps 10` |
 | 1: BF16 / BF16 | Qwen3-32B 1-step off | 32 | `bash examples/run.sh Q32-OFF --site site.yaml --atom-src .. --steps 10 --env PYTORCH_ALLOC_CONF= --env PYTORCH_CUDA_ALLOC_CONF=` |
+| 1: BF16 / BF16 | Qwen3-235B-A22B on-policy（参考） | 32 | `bash examples/run.sh Q235-ON-SEP --site site.yaml --atom-src .. --steps 10` |
 | 1: BF16 / BF16 | Qwen3-235B-A22B on-policy | 64 | `bash examples/run.sh Q235-ON8 --site site.yaml --atom-src .. --steps 10` |
 | 2: FP8 / FP8 | Qwen3-30B-A3B on-policy | 16 | `bash examples/run.sh F1 --site site.yaml --atom-src .. --steps 10 --override policy.training.megatron_cfg.moe_expert_placement=<counts.json> --override policy.training.megatron_cfg.moe_router_sorted_topk=true --override quantization.training.fp8=e4m3 --override quantization.training.fp8_recipe=tensorwise --override quantization.training.num_first_layers_in_bf16=1 --override quantization.training.num_last_layers_in_bf16=1 --override policy.training.megatron_cfg.moe_expert_probs_dtype=fp32 --override policy.generation.atom_cfg.gpu_memory_utilization=0.52 --env ATOMRL_TE_GROUPED_FP8_QUANT=1` |
 | 2: FP8 / FP8 | Qwen3-30B-A3B 1-step off | 16 | `bash examples/run.sh F2-12P4 --site site.yaml --atom-src .. --steps 10 --override policy.training.megatron_cfg.moe_expert_placement=<counts.json> --override policy.training.megatron_cfg.moe_router_sorted_topk=true --override quantization.training.fp8=e4m3 --override quantization.training.fp8_recipe=tensorwise --override quantization.training.num_first_layers_in_bf16=1 --override quantization.training.num_last_layers_in_bf16=1 --override policy.training.megatron_cfg.moe_expert_probs_dtype=fp32 --env PYTORCH_ALLOC_CONF= --env PYTORCH_CUDA_ALLOC_CONF= --env ATOMRL_TE_GROUPED_FP8_QUANT=1` |
@@ -132,6 +133,7 @@
 | 4: BF16 / MXFP8 | Qwen3-8B 1-step off | 8 | `bash examples/run.sh F3 --site site.yaml --atom-src .. --steps 10 --override policy.generation.atom_cfg.online_quant_config.global_quant_config=mxfp8 --env PYTORCH_ALLOC_CONF= --env PYTORCH_CUDA_ALLOC_CONF=` |
 | 4: BF16 / MXFP8 | Qwen3-32B on-policy | 16 | `bash examples/run.sh Q32-ON-MX --site site.yaml --atom-src .. --steps 10` |
 | 4: BF16 / MXFP8 | Qwen3-32B 1-step off | 32 | `bash examples/run.sh Q32-OFF-MX --site site.yaml --atom-src .. --steps 10 --env PYTORCH_ALLOC_CONF= --env PYTORCH_CUDA_ALLOC_CONF=` |
+| 4: BF16 / MXFP8 | Qwen3-235B-A22B on-policy（参考） | 32 | `bash examples/run.sh Q235-ON-SEP-MX --site site.yaml --atom-src .. --steps 10` |
 | 4: BF16 / MXFP8 | Qwen3-235B-A22B on-policy | 64 | `bash examples/run.sh Q235-ON-SEP8-MX --site site.yaml --atom-src .. --steps 10 --env PYTORCH_ALLOC_CONF= --env PYTORCH_CUDA_ALLOC_CONF=` |
 
 ### 4.3 怎么判定

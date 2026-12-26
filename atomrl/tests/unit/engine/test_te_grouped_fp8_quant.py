@@ -65,8 +65,9 @@ CASES = [
 ]
 
 
-def _assert_same_split(ref, out, rows, where):
-    """`out` is what TE made of the split: type, fields and bytes."""
+def _assert_same_split(ref, out, rows, where, te_zero_inv):
+    """`out` is what TE made of the split: type, fields and bytes. TE returns before it writes an
+    empty split's scale_inv; here it is `te_zero_inv`, TE's for a split of zeros."""
     assert type(out) is type(ref), where
     assert out._fp8_dtype == ref._fp8_dtype, where
     assert out._transpose_invalid == ref._transpose_invalid, where
@@ -75,15 +76,17 @@ def _assert_same_split(ref, out, rows, where):
         assert (a is None) == (b is None), (where, name)
         # equal shapes too, which is all there is to compare of an empty split
         assert a is None or torch.equal(_bytes(a), _bytes(b)), (where, name)
-    if rows:
-        a, b = ref._scale_inv, out._scale_inv
-        assert torch.equal(a.view(torch.int32), b.view(torch.int32)), where
-    else:
-        # TE returns before it writes an empty split's scale_inv; here it is 1.
-        assert out._scale_inv.shape == ref._scale_inv.shape, where
-        assert out._scale_inv.item() == 1.0, where
+    assert out._scale_inv.shape == ref._scale_inv.shape, where
+    a, b = ref._scale_inv if rows else te_zero_inv, out._scale_inv
+    assert torch.equal(a.view(torch.int32), b.view(torch.int32)), where
     a, b = ref.dequantize(), out.dequantize()
     assert a.dtype == b.dtype and torch.equal(a, b), where
+
+
+def _te_zero_inv(k, dtype, quantizers):
+    """TE's scale_inv for one row of zeros; `quantizers` is a list of one."""
+    zeros = torch.zeros(1, k, device="cuda", dtype=dtype)
+    return tex.split_quantize(zeros, [1], quantizers)[0]._scale_inv
 
 
 @pytest.mark.parametrize("splits,k", CASES)
@@ -101,9 +104,10 @@ def test_matches_te_split_by_split(splits, k, columnwise, fp8, dtype, internal):
     assert q0 is not None
     out = fused(x, splits, new_q, q0)
     assert len(out) == len(ref)
+    zero_inv = _te_zero_inv(k, dtype, _quantizers(1, fp8, columnwise))
     for i, (a, b) in enumerate(zip(ref, out)):
         assert (type(b).__name__ == "Float8TensorStorage") is internal
-        _assert_same_split(a, b, splits[i], f"split {i}")
+        _assert_same_split(a, b, splits[i], f"split {i}", zero_inv)
         if not splits[i]:
             continue  # TE leaves the quantizer's amax and scale as they were
         assert torch.equal(
@@ -121,8 +125,13 @@ def test_scale_options(pow2, eps):
     ref = tex.split_quantize(x, splits, ref_q)
     fused = gq._Fused(gq._TE())
     out = fused(x, splits, new_q, fused.plan(x, splits, new_q, {}))
+    one_q = _quantizers(1, tex.DType.kFloat8E4M3, True, pow2, eps)
+    zero_inv = _te_zero_inv(k, torch.bfloat16, one_q)
+    assert (
+        eps == 0.0 or zero_inv.item() != 1.0
+    )  # an empty split follows amax_epsilon too
     for i, (a, b) in enumerate(zip(ref, out)):
-        _assert_same_split(a, b, splits[i], f"split {i}")
+        _assert_same_split(a, b, splits[i], f"split {i}", zero_inv)
 
 
 def test_mixed_settings_existing_amax_and_cpu_offloading_stay_on_te():
