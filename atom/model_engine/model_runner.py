@@ -61,6 +61,7 @@ from atom.kv_transfer.disaggregation import (
     kv_config_has_producer,
 )
 from atom.kv_transfer.disaggregation.factory import warn_unsized_state_transfer_slots
+from atom.metrics.dispatch import ForwardDispatchMetrics
 from atom.metrics.gpu import GPUForwardMetrics, record_gpu_forward
 from atom.model_engine.capabilities import dp_lockstep, forward_dp_size
 from atom.model_engine.dynamic_chunking_worker import DynamicChunkingWorker
@@ -1368,6 +1369,21 @@ class ModelRunner:
                     else "default"
                 ),
             )
+
+        # Graph-or-eager per real forward, counted on TP rank 0 only.
+        self.dispatch_metrics = (
+            ForwardDispatchMetrics(
+                dp_rank=config.parallel_config.data_parallel_rank,
+                pp_rank=config.parallel_config.pipeline_parallel_rank,
+                engine_role=(
+                    ("decode" if config.disagg_is_decode else "prefill")
+                    if config.enable_rapidserve
+                    else "default"
+                ),
+            )
+            if self.rank == 0
+            else None
+        )
 
     def _init_dp_argmax_head(self):
         """Under `ATOM_DP_LM_HEAD_MODE=argmax`, check for the model's one
@@ -3994,6 +4010,10 @@ class ModelRunner:
             if self._served is not None:
                 return None
 
+        # After the override: a step it served ran neither path, so it is
+        # left out.
+        self._record_target_dispatch(batch)
+
         if not forward_mode.use_cudagraph:
             # prefill, or a decode no request graph serves (enforce_eager / DP
             # peer prefill / bs above the largest captured graph). Either may
@@ -4166,6 +4186,22 @@ class ModelRunner:
                 hidden_states = self.forward_vars["outputs"][:running_tokens]
 
         return hidden_states
+
+    def _record_target_dispatch(self, batch) -> None:
+        """Count a real target forward of the current step in
+        `dispatch_metrics` (TP rank 0)."""
+        # Read like `gpu_forward_metrics`: set after the initialization
+        # warmup, and absent on a runner built without `__init__`.
+        dispatch_metrics = getattr(self, "dispatch_metrics", None)
+        if dispatch_metrics is None or batch is None or batch.is_dummy_run:
+            return
+        context = get_forward_context().context
+        if context.scheduled_bs > 0:
+            dispatch_metrics.record(
+                "target",
+                context.is_prefill,
+                context.forward_mode.replays_graph(self._tr_hybrid_active()),
+            )
 
     def _bind_verify_head(self) -> None:
         """The verify head (`VerifyHead`): the installed model's own
@@ -5183,6 +5219,21 @@ class ModelRunner:
         # the pass rewrites the buffers the previous step's draft ids may
         # still be read from; a forward later, that copy is long done
         self.tokenID_processor.await_draft_ids_copy(torch.cuda.current_stream())
+        dispatch_metrics = getattr(self, "dispatch_metrics", None)
+        if (
+            dispatch_metrics is not None
+            and not align_only
+            and not batch.is_dummy_run
+            and batch.req_ids
+            # the whole-step override already drafted; `propose` returns them
+            and getattr(self, "_served", None) is None
+        ):
+            # Read before `propose`, which retargets the context to the block.
+            dispatch_metrics.record(
+                "draft",
+                forward_context.context.is_prefill,
+                self.drafter.draft_replays(forward_context.context.running_bs),
+            )
         draft_token = self.drafter.propose(
             target_token_ids=input_ids,
             target_positions=positions,
