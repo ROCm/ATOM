@@ -534,6 +534,7 @@ class EagleProposer(Drafter):
         positions,
         last_token_indices,
         num_reject_tokens,
+        positions_out=None,
     ):
         """Rewrite the target's attn_metadata to one row per sequence.
 
@@ -546,6 +547,11 @@ class EagleProposer(Drafter):
         ``prepare_mtp_decode`` still wants) and the per-sequence positions. Every
         buffer below is installed, so the loop reads it back from there rather
         than holding a second name for it.
+
+        ``positions_out``: where 1-D positions are selected to (the mid-step's
+        staged buffer, which the stage after step 0 then has nothing to copy
+        into); None allocates, as warmup needs, whose ``positions`` already is
+        that buffer.
         """
         fc = get_forward_context()
         attn_metadata, context = fc.attn_metadata, fc.context
@@ -602,7 +608,9 @@ class EagleProposer(Drafter):
             # Their WRITES are neutralized below.
             kv_indptr[1 : scheduled_bs + 1] -= torch.cumsum(num_reject_tokens, dim=0)
         if positions.ndim == 1:
-            positions = torch.index_select(positions, 0, last_token_indices)
+            positions = torch.index_select(
+                positions, 0, last_token_indices, out=positions_out
+            )
         else:
             # MRoPE positions keep the token axis last (e.g.
             # [3, num_tokens] for Qwen3.5), so select columns
@@ -900,6 +908,13 @@ class EagleProposer(Drafter):
                                 positions,
                                 last_token_indices,
                                 num_reject_tokens,
+                                # Straight into the pass's buffer: the stage
+                                # below skips a source that already is it.
+                                positions_out=(
+                                    self.step.buffer("positions", running_bs)
+                                    if self.step is not None
+                                    else None
+                                ),
                             )
                             # From here the loop owns the pass's positions buffer.
                             # `prepare_mtp_decode` derives each step's SWA extents
@@ -920,11 +935,12 @@ class EagleProposer(Drafter):
                         )
                         builder = self.runner.attn_metadata_builder
                         if has_flat_kv and "slot_mapping" not in workinfos:
-                            # MLA/MHA path: slot derived from flat kv_indices. Both,
-                            # and the slot_mapping written below, are the ones
-                            # `_enter_decode_metadata` installed -- no backend
-                            # returns them, so this branch is exactly the case where
-                            # `attn_metadata` still holds them.
+                            # MLA under DCP: the one flat-KV builder that returns
+                            # no slots (the others hand theirs back, -1 on a pad
+                            # row, `prepare_mtp_decode`'s contract). Derived from
+                            # the flat kv_indices; both, and the slot_mapping
+                            # written below, are the ones `_enter_decode_metadata`
+                            # installed.
                             raw_slots = attn_metadata.kv_indices[
                                 attn_metadata.kv_indptr[1 : running_bs + 1] - 1
                             ]
@@ -943,17 +959,12 @@ class EagleProposer(Drafter):
                                 )
                             else:
                                 attn_metadata.slot_mapping[:] = raw_slots
-                        # A pad row's slot is some real sequence's, and the draft
-                        # writes KV through it. -1 is this path's existing "skip"
-                        # sentinel (the DCP branch above emits it too), and the aiter
-                        # cache kernels honour it.
-                        #
-                        # Outside the branch above: a backend that RETURNS a
-                        # slot_mapping computed it over `running_bs` rows too, so
-                        # leaving this inside was how those pad rows kept a live
-                        # slot.
-                        if running_bs > scheduled_bs:
-                            attn_metadata.slot_mapping[scheduled_bs:] = -1
+                            # A pad row's slot is some real sequence's, and the
+                            # draft writes KV through it. -1 is this path's
+                            # existing "skip" sentinel (the DCP branch above emits
+                            # it too), and the aiter cache kernels honour it.
+                            if running_bs > scheduled_bs:
+                                attn_metadata.slot_mapping[scheduled_bs:] = -1
 
                         input_ids = next_input_ids
                         hidden_states = sample_hidden_states

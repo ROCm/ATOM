@@ -1,0 +1,93 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
+"""An MLA mid-step's draft KV write slots in one launch
+(`mla_draft_kv_write_slots`) against the eager derivation it replaced in
+`EagleProposer._propose`: each real row's slot is the last entry of its flat
+`kv_indices` range, a pad row's -1."""
+
+import pytest
+import torch
+from aiter.ops.triton.utils import fast_launch
+
+from atom.utils import block_convert
+from atom.utils.block_convert import (
+    _mla_draft_kv_write_slots_kernel,
+    mla_draft_kv_write_slots,
+)
+
+UNTOUCHED = 12345
+
+
+def _batch(num_real_rows: int, num_rows: int, seed: int):
+    """Flat-KV metadata of a padded batch: real rows with 1-9 tokens each,
+    pad rows with none. Slots are far from any index, so an index read as a
+    slot is never right."""
+    gen = torch.Generator().manual_seed(seed)
+    num_tokens = torch.zeros(num_rows, dtype=torch.int32)
+    num_tokens[:num_real_rows] = torch.randint(1, 10, (num_real_rows,), generator=gen)
+    kv_indptr = torch.zeros(num_rows + 1, dtype=torch.int32)
+    kv_indptr[1:] = num_tokens.cumsum(0)
+    total = int(kv_indptr[-1])
+    kv_indices = (torch.randperm(total + 8, generator=gen) + 1_000_000).to(torch.int32)
+    return kv_indices.cuda(), kv_indptr.cuda()
+
+
+def _torch_slots(kv_indices, kv_indptr, slot_mapping, num_real_rows, num_rows):
+    """The eager derivation and the pad-row blanking the launch stands for."""
+    slot_mapping[:num_rows] = kv_indices[kv_indptr[1 : num_rows + 1] - 1]
+    if num_rows > num_real_rows:
+        slot_mapping[num_real_rows:num_rows] = -1
+
+
+def _compiled(kernel) -> int:
+    return sum(len(c[0]) for c in kernel.device_caches.values())
+
+
+@pytest.mark.parametrize(
+    "num_real_rows, num_rows",
+    [(1, 1), (3, 4), (16, 16), (250, 256), (255, 257), (290, 300), (513, 600)],
+)
+def test_slots_match_the_torch_derivation(num_real_rows, num_rows):
+    """Padded and unpadded batches, across one or several 256-row programs;
+    the slots are int64, so a pad row's -1 must be sign-extended."""
+    kv_indices, kv_indptr = _batch(num_real_rows, num_rows, num_rows)
+    # Longer than the batch: rows past `num_rows` stay as they are.
+    buffer = torch.full((num_rows + 7,), UNTOUCHED, dtype=torch.int64, device="cuda")
+    expected = buffer.clone()
+    _torch_slots(kv_indices, kv_indptr, expected, num_real_rows, num_rows)
+
+    out = mla_draft_kv_write_slots(
+        kv_indices, kv_indptr, buffer[:num_rows], num_real_rows
+    )
+
+    assert out.data_ptr() == buffer.data_ptr()
+    torch.testing.assert_close(buffer, expected, atol=0, rtol=0)
+    assert (buffer[num_real_rows:num_rows] == -1).all()
+    assert (buffer[num_rows:] == UNTOUCHED).all()
+
+
+def test_slots_launch_through_fast_launch_and_compile_once():
+    """Neither row count is specialized and the grid is an integer: a serving
+    step that brings a new batch size compiles nothing, and a launch whose
+    key it has seen skips Triton's dispatch."""
+    kv_indices, kv_indptr = _batch(300, 320, 0)
+    slot_mapping = torch.empty(320, dtype=torch.int64, device="cuda")
+    block_convert._mla_draft_kv_write_slots_launch.clear()
+    with fast_launch.recording() as first:
+        mla_draft_kv_write_slots(kv_indices, kv_indptr, slot_mapping[:3], 2)
+    assert [name for name, _ in first] == ["_mla_draft_kv_write_slots_kernel"]
+    compiled = _compiled(_mla_draft_kv_write_slots_kernel)
+    # 1, multiples of 16 and the rest: each a key of its own.
+    for num_real_rows, num_rows in ((1, 1), (15, 16), (16, 17), (32, 32), (300, 320)):
+        mla_draft_kv_write_slots(
+            kv_indices, kv_indptr, slot_mapping[:num_rows], num_real_rows
+        )
+    with fast_launch.recording() as again:
+        for num_real_rows, num_rows in ((2, 3), (7, 19), (31, 33), (250, 301)):
+            mla_draft_kv_write_slots(
+                kv_indices, kv_indptr, slot_mapping[:num_rows], num_real_rows
+            )
+    torch.cuda.synchronize()
+    assert again == []
+    assert _compiled(_mla_draft_kv_write_slots_kernel) == compiled

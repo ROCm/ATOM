@@ -157,6 +157,11 @@ def _mtp_prepare_decode_metadata_kernel(
         ).to(tl.int64)
         slot = tl.where(scheduled, phys_block * block_size + within_block, -1)
         tl.store(slot_mapping_ptr + seq, slot, mask=mask)
+    else:
+        # A dummy run reads nothing and writes no KV: every row's slot is -1.
+        seq = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        no_write = tl.full((BLOCK,), -1, tl.int64)
+        tl.store(slot_mapping_ptr + seq, no_write, mask=seq < bs)
 
 
 @triton.jit
@@ -1237,7 +1242,8 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
 
             slot = block_tables[seq, (ctx-1)//B] * B + (ctx-1) % B,   B = block_size
 
-        Returned under ``slot_mapping`` so EagleProposer skips its token-granular
+        Returned under ``slot_mapping``, -1 on every row from ``bs`` on (on
+        every row of a dummy run), so EagleProposer skips its token-granular
         (MLA physical block_size==1) flat-kv slot derivation, which would yield
         a bare block id for ``B > 1``.
 
@@ -1256,8 +1262,8 @@ class AiterAttentionMetadataBuilder(CommonAttentionBuilder):
             positions_out = positions
         if last_token_indices is None:
             last_token_indices = slot_mapping
-        # A warmup skips the draft attention, so keep this launch as a no-op:
-        # its fabricated context_lens can point past block_tables.
+        # A warmup skips the draft attention, so this launch only blanks the
+        # slots: its fabricated context_lens can point past block_tables.
         skip_update = get_forward_context().context.is_dummy_run
         _mtp_prepare_decode_metadata_kernel[(max(1, triton.cdiv(running_bs, 128)),)](
             context_lens,

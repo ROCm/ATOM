@@ -276,6 +276,69 @@ def mtp_prepare_decode_mla_kernel(
         tl.store(context_lens_ptr + offs, ctx + 1, mask=mask_bs)
 
 
+_DRAFT_KV_WRITE_SLOTS_BLOCK = 256
+
+
+# Both row counts are mask bounds only, so one compile serves them all: a
+# specialization per value (1, multiples of 16) would compile on the first
+# serving step that brings a new one.
+@triton.jit(do_not_specialize=["num_rows", "num_real_rows"])
+def _mla_draft_kv_write_slots_kernel(
+    kv_indices_ptr,
+    kv_indptr_ptr,
+    out_ptr,
+    num_rows,
+    num_real_rows,
+    BLOCK: tl.constexpr,
+):
+    """``out[r] = kv_indices[kv_indptr[r + 1] - 1]`` for a real row, -1 (no KV
+    write) for a pad row from ``num_real_rows`` on."""
+    rows = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    live = rows < num_rows
+    real = live & (rows < num_real_rows)
+    end = tl.load(kv_indptr_ptr + 1 + rows, mask=real, other=1)
+    slot = tl.load(kv_indices_ptr + (end - 1), mask=real, other=-1)
+    tl.store(out_ptr + rows, slot, mask=live)
+
+
+# Once a mid-step: a key compiled before skips Triton's per-call dispatch.
+_mla_draft_kv_write_slots_launch = fast_launch(
+    _mla_draft_kv_write_slots_kernel, by_specialization=True
+)
+
+
+def mla_draft_kv_write_slots(
+    kv_indices: torch.Tensor,
+    kv_indptr: torch.Tensor,
+    out: torch.Tensor,
+    num_rows: int,
+) -> torch.Tensor:
+    """KV slot of each row's newest token, written to `out`: the last entry of
+    the row's `kv_indices` range, `kv_indices[kv_indptr[row + 1] - 1]`, as a
+    page-size-1 MLA cache addresses tokens. Rows from `num_rows` on are
+    padding and get -1, which the cache kernels skip.
+
+    `draft_kv_write_slots` (GDN, MHA) reads the slot off `context_lens` and
+    the block table instead; here that is not the same slot: the drafter
+    rebases `kv_indptr` by each sequence's rejected tokens and leaves
+    `context_lens` at the verify window's end.
+
+    On the GPU one launch; elsewhere (CPU tests) the same arithmetic in torch.
+    """
+    rows = out.shape[0]
+    if out.is_cuda:
+        if rows:
+            block = _DRAFT_KV_WRITE_SLOTS_BLOCK
+            _mla_draft_kv_write_slots_launch[((rows + block - 1) // block,)](
+                kv_indices, kv_indptr, out, rows, num_rows, BLOCK=block
+            )
+    else:
+        ends = kv_indptr[1 : num_rows + 1].to(torch.int64) - 1
+        out[:num_rows] = kv_indices[ends].to(out.dtype)
+        out[num_rows:] = -1
+    return out
+
+
 @triton.jit(do_not_specialize=["n_slots", "n_iota"])
 def decompose_slots_kernel(
     slots_ptr,

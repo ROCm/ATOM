@@ -157,7 +157,10 @@ def _sharing_proposer(m, mtp, *, mtp_k=2):
     )
     p.aux_for = lambda hidden: None
     p._publish_draft_shape = lambda *args, **kwargs: None
-    p._enter_decode_metadata = lambda bs, running_bs, positions, *_: (1, positions)
+    p._enter_decode_metadata = lambda bs, running_bs, positions, *_, **__: (
+        1,
+        positions,
+    )
     p._advance_decode_metadata = lambda *args, **kwargs: {}
     return p
 

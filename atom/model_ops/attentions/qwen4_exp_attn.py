@@ -931,6 +931,10 @@ class Qwen4ExpMetadataBuilder(GDNAttentionMetadataBuilder):
         slots = var["slot_mapping"].gpu[:running_bs]
         if getattr(self, "qsa_arena", None) is None:
             # Allocation profiling runs all draft steps before the pools exist.
+            # A pad row still writes nowhere, as `qsa_draft_decode_metadata`
+            # leaves it below.
+            if running_bs > bs:
+                slots[bs:] = -1
             return {
                 "slot_mapping": slots,
                 "qsa_metadata": None,
