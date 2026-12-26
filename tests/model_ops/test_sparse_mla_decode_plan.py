@@ -456,6 +456,27 @@ def test_a_layer_whose_indexer_wrote_the_template_ranges_skips_the_patch(
     assert len(patched) == 2
 
 
+@pytest.mark.parametrize("max_q", [1, 8])
+def test_the_template_target_covers_what_a_split_decode_patches(
+    runtime, monkeypatch, max_q
+):
+    """Under the decode head split (8 rows of 96 heads: 48 rows of 16) the
+    target names the split's items and groups, not a row's one: a launch that
+    wrote 8 of 48 ranges and marked the step would leave 40 stale."""
+    monkeypatch.setattr(stub_work_plan, "WRITER_ACTIVE", False)
+    _, md, layer = setup(runtime, 8, max_q, heads=96, head_split=True)
+    patched = []
+    patch = runtime["patch_work_kv_ranges"]
+    runtime["patch_work_kv_ranges"] = lambda *a: patched.append(a) or patch(*a)
+    selection(md, 8, 1)
+    q, kv = torch.randn(8, 96, 8).bfloat16(), torch.randn(97, 1, 8).bfloat16()
+    layer._forward_decode(q, kv, md, return_lse=True)
+    info, items, groups = stub_work_plan.decode_template_target(md, 8)
+    assert (items, groups) == (48, 6)
+    ((patched_info, _, _, rows, head_groups),) = patched
+    assert patched_info is info and (rows, head_groups) == (items, groups)
+
+
 def test_no_decode_looks_for_the_mark_before_a_launch_has_set_one(runtime, monkeypatch):
     """Without a writer in the process the decode patches and never calls
     `take_written`: no host work on the default path."""

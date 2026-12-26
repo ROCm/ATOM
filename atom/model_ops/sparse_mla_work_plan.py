@@ -45,15 +45,19 @@ def decode_template_target(attn_metadata, rows: int):
     """``(work_info_set, items, groups)`` of the whole-row sparse DCP decode
     template a ``rows``-row decode step's layer patches
     (`MLAAttention._sparse_dcp_decode_work_buffers`): ``items`` work items,
-    ``groups`` consecutive ones a query row (one item a row here: ``rows``,
-    1). None without a template over exactly ``rows`` rows (the layer then
-    rebuilds, or patches a template over fewer rows). For a kernel that writes
-    the same ranges in place of `patch_work_kv_ranges`, then `mark_written`."""
+    ``groups`` consecutive ones a query row: ``rows`` and 1, under the decode
+    head split (the plan's ``DecodeHeadSplit``) ``rows * split.groups`` and
+    ``split.groups``, what the layer's own patch covers. None without a
+    template over exactly ``rows`` rows (the layer then rebuilds, or patches a
+    template over fewer rows). For a kernel that writes the same ranges in
+    place of `patch_work_kv_ranges`, then `mark_written`."""
     plan = attn_metadata.sparse_dcp_decode_plan
     if plan is None or plan[0] != rows:
         return None
     prefix = "sparse_mtp_" if attn_metadata.max_seqlen_q > 1 else ""
-    return getattr(attn_metadata, f"{prefix}work_info_set"), rows, 1
+    split = plan[5]
+    groups = 1 if split is None else split.groups
+    return getattr(attn_metadata, f"{prefix}work_info_set"), rows * groups, groups
 
 
 def mark_written(attn_metadata) -> None:
