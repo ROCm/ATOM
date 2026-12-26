@@ -46,7 +46,7 @@ Environment variables used by the final configurations:
 | `NVTE_USE_RMSNORM_TRITON=1` | TE's Triton RMSNorm for the backward only (level B). ROCm TE's untuned backward for hidden 5120 took 0.88 ms against 0.05 ms; look for TE's "Falling back to general normalization kernel" warning on a new model |
 | `ATOMRL_ATOM_PARALLEL_LAUNCH=1` | Generation replicas start in parallel (Qwen3-8B's eight: 330 -> 60 s); the step is unchanged |
 | `ATOMRL_DISABLE_CUSTOM_AR=0` | Colocated ATOM with TP > 1 (see Pitfalls) |
-| `ATOMRL_TE_GROUPED_FP8_QUANT=1` | FP8 training: one launch quantizes every local expert's input, bit-identical to TE's per-expert path |
+| `ATOMRL_TE_GROUPED_FP8_QUANT=1` | FP8 training: two launches quantize every local expert's input, instead of five per expert; bit-identical to TE's path |
 | `AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_BPRESHUFFLE`, `AITER_CONFIG_GEMM_A8W8_BLOCKSCALE_MXSCALE_BPRESHUFFLE` | Tuned GEMM tables for block-FP8 / MXFP8 generation (`examples/GRPOPerf/aiter/`), level B |
 | `AITER_JIT_DIR` | aiter kernels pre-built on the node's disk |
 | `PYTORCH_ALLOC_CONF=`, `PYTORCH_CUDA_ALLOC_CONF=` | `expandable_segments` off: colocated rows need it, separated rows gain from it |

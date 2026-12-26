@@ -42,8 +42,8 @@ configuration (`examples.yaml`).
 Each case follows the NeMo-RL recipe in the table on two settings that change a step's
 work: whether the old log-probs come from the training forward
 (`force_on_policy_ratio`) and whether the loss carries importance-sampling correction
-against the rollout. NeMo-RL has no Qwen3-8B rows; B3, B4, F3 and F4 follow its Qwen3-32B
-recipes.
+against the rollout. NeMo-RL has no Qwen3-8B recipe; B3, B4, F3 and F4 follow its
+Qwen3-32B recipes.
 
 | # | NeMo-RL recipe | Old log-probs | IS correction | Forwards besides training |
 |---|---|---|---|---|
@@ -94,7 +94,6 @@ work per step: generation, the forwards in the table above, and training.
   shorten its step.
 - F4's step is 86.1 s of generation, 17.3 s of reference forward, 51.0 s of training and
   3.3 s of weight sync. FP8 generation saves Qwen3-8B about a second against B4 (87.4 s).
-- NeMo-RL has no Qwen3-8B rows (its rows are Qwen3-32B).
 - NeMo-RL's fp64 router costs Qwen3-30B-A3B about 11% of its training time here: B1's
   layout on one node (`B1-1N`, steps 2-4) trains in 106.4 s a step with it and 95.2 s with
   an fp32 router, and its reference forward takes 40 s against 36 s. The KL term adds about
@@ -174,6 +173,23 @@ replicas on the second node's other GPUs; the other rows are the cases as they a
 bash examples/run.sh B2-12P4 --site site.yaml --atom-src .. --no-check
 ```
 
+`prepare` runs on the first host only. For the cases on two or more hosts, put the same
+data root (models and data) at the same path on every other host too.
+
+Which NIC goes into the site file's `rdma` section depends on how the trainers are split:
+
+- `B2-12P4` and `F2-12P4` put 8 trainers on one host and 4 on the other. They need a NIC
+  that reaches every GPU of the other host: one 200 Gb/s NIC per host here
+  (`hca: mlx5_0`, `gid_index: 3`), which is also what the 30B rows were measured on.
+- Cases with the same number of trainers on every host can use the eight 400 Gb/s NICs
+  (`hca: ionic`, `gid_index: 1`). Those are rail-only, a NIC reaches only the NIC of the
+  same index on the other host, so the uneven split fails on them at the first training
+  collective. Inside the container they also need the host's own `libionic` mounted over
+  the image's (`run_args` of the image in the site file).
+
+The Qwen3-32B and Qwen3-235B-A22B cases on two to eight hosts were measured for the
+report and have not been run again on this version of the code.
+
 `prepare` downloads both models at the revisions DAPO's examples pin (the ones measured)
 and builds NeMo-RL's data with [prepare_data.py](prepare_data.py): OpenMathInstruct-2
 `train_1M` at a pinned revision, its 95/5 split (seed 42) and `cot.txt` prompt, 950,000 /
@@ -194,7 +210,7 @@ effect, and a sleeping colocated ATOM then keeps its memory.
 The four FP8 cases with training in FP8 as well: TransformerEngine tensorwise current
 scaling, E4M3, first and last layer in BF16, the rollout unchanged, each in its
 configuration from Examples; one run each on 261125
-([measured/runs.csv](measured/runs.csv)). NeMo-RL's FP8 rows train in BF16, so its gate,
+([measured/runs.csv](measured/runs.csv)). NeMo-RL's FP8 recipes train in BF16, so its gate,
 written for a BF16 trainer, does not apply; the mismatch is reported instead. These runs
 predate the NeMo-RL GRPO above (KL 0, group mean/std advantages, string-match reward)
 and have not been repeated on it.

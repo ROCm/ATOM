@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-# The eight cases of NeMo-RL v0.8's performance table on MI355X (README.md).
+# Eight GRPO performance cases on NeMo-RL v0.8's recipes, on MI355X (README.md).
 # B1, B2, F1, F2 run on two nodes: a site file with two hosts and an rdma section.
 # B3, B4, F3, F4 run on the first host. `run.sh prepare <id>` fetches the models and
 # builds the data. The checks hold perf/throughput (NeMo-RL's Tokens/s/GPU) at step 8
@@ -416,8 +416,8 @@ examples:
       # As B1: a sleeping colocated ATOM must return its memory.
       PYTORCH_ALLOC_CONF: ""
       PYTORCH_CUDA_ALLOC_CONF: ""
-      # AtomRL turns ATOM's custom all-reduce off for TP > 1, and AITER's all-gather
-      # then asserts in the lm_head gather (as GRPO's grpo-qwen3moe-atom-2node).
+      # Measured with ATOM's custom all-reduce on. AtomRL turns it off for TP > 1 by
+      # default; at TP1 this changes nothing.
       ATOMRL_DISABLE_CUSTOM_AR: "0"
       # ROCm TE has no tuned RMSNorm kernel for hidden 5120 (0.88 ms per 8192-token
       # backward); the engine uses TE's Triton one for the backward only.
