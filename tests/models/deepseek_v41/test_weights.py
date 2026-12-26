@@ -22,9 +22,11 @@ from atom.models.deepseek_v41.weights import (
     WeightSpec,
     build_weight_manifest,
     checkpoint_schema,
+    draft_linears_converted,
+    resolve_fp4ptpc_draft,
 )
 
-from .reference import FIXTURES, fp4ptpc_config
+from .reference import FIXTURES, FP4PTPC_QUANTIZATION, fp4ptpc_config
 
 
 @pytest.fixture(scope="module")
@@ -573,3 +575,141 @@ def test_real_engram_native_rows(schema):
                 )
             assert torch.equal(actual, torch.stack(expected)), layer
             assert table._tensor.device.type == "cpu"
+
+
+def test_converted_draft_schema_follows_the_checkpoint():
+    """A checkpoint that converted the draft's linears too (`fp4ptpc_draft`) has
+    them per-channel; everything else, `wo_a` and the backbone included, is as
+    the published conversion."""
+    config = fp4ptpc_config()
+    assert config.fp4ptpc_draft is False
+    published = checkpoint_schema(config)
+    config.fp4ptpc_draft = True
+    converted = checkpoint_schema(config)
+    assert len(converted) == len(published)
+    draft_linears = (
+        "mtp.0.attn.wq_a",
+        "mtp.0.attn.wkv",
+        "mtp.0.attn.wq_b",
+        "mtp.0.attn.wo_b",
+        "mtp.0.ffn.shared_experts.w1",
+        "mtp.0.ffn.shared_experts.w2",
+        "mtp.0.main_proj",
+    )
+    for name in draft_linears:
+        weight, scale = converted[name + ".weight"], converted[name + ".weight_scale"]
+        assert weight.dtype == "F8_E4M3" and weight.block is None
+        assert scale.dtype == "F32" and scale.shape == (weight.shape[0], 1)
+        assert name + ".scale" not in converted
+        assert published[name + ".scale"].dtype == "F8_E8M0"
+    assert converted["mtp.0.attn.wo_a.scale"].dtype == "F8_E8M0"
+    assert all(
+        converted[name] == spec
+        for name, spec in published.items()
+        if not name.startswith("mtp.")
+    )
+    # A native checkpoint ignores the field.
+    native = get_hf_config(str(FIXTURES))
+    native.fp4ptpc_draft = True
+    assert checkpoint_schema(native) == checkpoint_schema(get_hf_config(str(FIXTURES)))
+
+
+def test_draft_linears_converted_reads_the_checkpoint(tmp_path):
+    native = tmp_path / "native"
+    converted = tmp_path / "converted"
+    for directory, scale in ((native, "scale"), (converted, "weight_scale")):
+        directory.mkdir()
+        _checkpoint(
+            directory,
+            {
+                "layers.0.attn.wkv.weight_scale": torch.ones(512, 1),
+                f"mtp.0.attn.wkv.{scale}": torch.ones(512, 1),
+            },
+        )
+    assert not draft_linears_converted(native)
+    assert draft_linears_converted(converted)
+    assert not draft_linears_converted(tmp_path / "not-a-directory")
+    # `get_hf_config` records it on an FP4PTPC checkpoint's text config.
+    raw = json.loads((FIXTURES / "config.json").read_text())
+    for directory in (native, converted):
+        (directory / "config.json").write_text(
+            json.dumps({**raw, "quantization_config": FP4PTPC_QUANTIZATION})
+        )
+    assert get_hf_config(str(native)).fp4ptpc_draft is False
+    assert get_hf_config(str(converted)).fp4ptpc_draft is True
+
+
+def test_draft_linears_converted_resolves_a_hub_id(tmp_path, monkeypatch):
+    """A hub id reads its snapshot in the hub cache; one not downloaded yet
+    cannot tell (None)."""
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    _checkpoint(snapshot, {"mtp.0.attn.wkv.weight_scale": torch.ones(512, 1)})
+    resolved = []
+
+    def snapshot_download(repo_id, **kwargs):
+        resolved.append((repo_id, kwargs.get("local_files_only")))
+        return str(snapshot)
+
+    monkeypatch.setattr(weight_utils, "snapshot_download", snapshot_download)
+    assert draft_linears_converted("org/converted")
+    assert resolved == [("org/converted", True)]
+
+    def not_downloaded(repo_id, **kwargs):
+        raise FileNotFoundError(repo_id)
+
+    monkeypatch.setattr(weight_utils, "snapshot_download", not_downloaded)
+    assert draft_linears_converted("org/converted") is None
+
+
+def test_a_config_only_snapshot_defers_the_draft_format(tmp_path, monkeypatch):
+    """Reading a hub id's config fetches `config.json` into its snapshot before
+    any weight. The probe cannot tell from that (None), the config still
+    loads, and the format is asked again where it is used, once the weights
+    are there: the checkpoint schema the Engram reader opens, and the draft."""
+    from atom.model_loader import deepseek_v41 as loader
+
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    raw = json.loads((FIXTURES / "config.json").read_text())
+    (snapshot / "config.json").write_text(
+        json.dumps({**raw, "quantization_config": FP4PTPC_QUANTIZATION})
+    )
+    monkeypatch.setattr(
+        weight_utils, "snapshot_download", lambda repo_id, **kwargs: str(snapshot)
+    )
+    assert draft_linears_converted(snapshot) is None
+    assert draft_linears_converted("org/converted") is None
+    config = get_hf_config(str(snapshot))
+    assert config.fp4ptpc_draft is None
+    # Still unknown: read as the published conversion, and left unknown.
+    assert not resolve_fp4ptpc_draft(config, "org/converted")
+    assert config.fp4ptpc_draft is None
+
+    # The weights arrive, the draft's linears converted too.
+    _checkpoint(snapshot, {"mtp.0.attn.wkv.weight_scale": torch.ones(512, 1)})
+    assert resolve_fp4ptpc_draft(config, "org/converted")
+    assert config.fp4ptpc_draft is True
+
+    schemas = []
+
+    class Reader:
+        def __init__(self, directory, schema):
+            schemas.append(schema)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def engram_tables(self, config):
+            return {}
+
+    monkeypatch.setattr(loader, "CheckpointReader", Reader)
+    config.fp4ptpc_draft = None
+    with loader.engram_tables(snapshot, config):
+        pass
+    assert config.fp4ptpc_draft is True
+    assert "mtp.0.attn.wkv.weight_scale" in schemas[0]
+    assert "mtp.0.attn.wkv.scale" not in schemas[0]

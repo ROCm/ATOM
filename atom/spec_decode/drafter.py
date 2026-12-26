@@ -781,10 +781,16 @@ class Drafter(abc.ABC):
         # than by one method probe.
         spec = self.speculative_config
         standalone_ckpt = spec.standalone_checkpoint()
+        hf_config = spec.draft_model_hf_config
+        # A draft whose checkpoint config is not the one its loader reads
+        # (V4.1 DSpark: its own routed experts) adapts it; others load it as is.
+        weight_load_config = getattr(self.model, "weight_load_config", None)
+        if weight_load_config is not None:
+            hf_config = weight_load_config(hf_config)
         return load_model(
             self.model,
             spec.model if standalone_ckpt else self.config.model,
-            spec.draft_model_hf_config,
+            hf_config,
             self.config.load_dummy,
             not standalone_ckpt,
         )
