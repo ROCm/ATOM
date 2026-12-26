@@ -33,7 +33,7 @@ logger = logging.getLogger("atom")
 _DEFAULT_BACKEND = "moriio"
 
 # Backends with a remote peer. The rest of the registry is local storage.
-PD_TRANSFER_BACKENDS = frozenset({"moriio", "mooncake"})
+PD_TRANSFER_BACKENDS = frozenset({"moriio", "moriio_fabric", "mooncake"})
 
 # An offload tier's roles that both save and load, so the DP ranks load from
 # it what another rank saved.
@@ -196,6 +196,9 @@ class KVConnectorFactory:
     # Backends no configuration names: canonical name -> the backend that
     # resolves to it (`internal_to`).
     _internal: ClassVar[dict[str, str]] = {}
+    # Engine-level config validators ("module:function" taking the leaf's
+    # `Config`), run before model weights load (`validate_config`).
+    _validators: ClassVar[dict[str, str]] = {}
 
     @classmethod
     def register(
@@ -227,6 +230,7 @@ class KVConnectorFactory:
         scheduler_class_for: str | None = None,
         resolve_backend: str | None = None,
         internal_to: str | None = None,
+        validate_config: str | None = None,
     ) -> None:
         """Register a KV connector backend.
 
@@ -287,6 +291,10 @@ class KVConnectorFactory:
             internal_to: Name of the backend that resolves to this one, for a
                 backend a configuration never names: it has no alias, so
                 `canonical_name` refuses it and points at that backend.
+            validate_config: ``"module:function"`` called with each configured
+                leaf's engine ``Config`` from ``Config.__post_init__``
+                (`validate_config`), refusing unsupported topologies before
+                model weights load.
         """
         cls._registry[name] = {
             "worker_module": worker_module,
@@ -339,6 +347,8 @@ class KVConnectorFactory:
             cls._classes_for[name] = (worker_class_for, scheduler_class_for)
         if resolve_backend:
             cls._resolvers[name] = resolve_backend
+        if validate_config:
+            cls._validators[name] = validate_config
 
     @classmethod
     def canonical_name(cls, value: object, *, path: str = "kv_transfer_config") -> str:
@@ -400,6 +410,22 @@ class KVConnectorFactory:
             path=path,
         )
         return cls.resolve_backend(name, kv_transfer_config)
+
+    @classmethod
+    def validate_config(cls, config: Any) -> None:
+        """Run any registered config validator on each configured leaf backend."""
+        kv_cfg = getattr(config, "kv_transfer_config", None)
+        if not isinstance(kv_cfg, dict) or not kv_cfg:
+            return
+        try:
+            cls.canonical_name(kv_cfg.get("kv_connector", _DEFAULT_BACKEND))
+        except ValueError:
+            return
+        for name, leaf_config in cls.leaf_connectors(config) or ():
+            target = cls._validators.get(name)
+            if target is not None:
+                module, attr = target.split(":", 1)
+                getattr(importlib.import_module(module), attr)(leaf_config)
 
     @classmethod
     def pool_sharing(cls, config: Any) -> PoolSharing | None:
@@ -914,6 +940,20 @@ KVConnectorFactory.register(
     # Moves an MHA pool's extra PAGE regions structurally (`_moves_as_regions`);
     # models whose config narrows that path to validated layouts check this flag.
     restricts_mha_page_regions=True,
+    resolve_backend="atom.kv_transfer.disaggregation.moriio.settings:resolve_backend",
+)
+
+KVConnectorFactory.register(
+    "moriio_fabric",
+    worker_module="atom.kv_transfer.disaggregation.moriio.fabric_connector",
+    worker_class="MoRIIOFabricConnector",
+    scheduler_module="atom.kv_transfer.disaggregation.moriio.moriio_connector",
+    scheduler_class="MoRIIOConnectorScheduler",
+    internal_to="moriio",
+    restricts_mha_page_regions=True,
+    validate_config=(
+        "atom.kv_transfer.disaggregation.moriio.settings:validate_fabric_config"
+    ),
 )
 
 KVConnectorFactory.register(

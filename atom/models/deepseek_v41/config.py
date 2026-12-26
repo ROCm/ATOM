@@ -379,6 +379,10 @@ def validate_speculative_config(config):
         )
 
 
+# P/D transports that move DeepSeek-V4.1's live STATE slot alongside its PAGEs.
+V41_PD_CONNECTORS = frozenset({"mooncake", "moriio_fabric"})
+
+
 def validate_runtime_config(config):
     """Gate unimplemented execution modes before weights or pools are loaded."""
     from atom.config import CUDAGraphMode
@@ -427,16 +431,20 @@ def validate_runtime_config(config):
             # `lmcache_mp` checkpoints STATE through the backend's PAGE-backed
             # copies; Mooncake P/D moves whole PAGE units plus the request's one
             # STATE slot (`get_kv_transfer_tensors`), and the Mooncake Store
-            # restores PAGE bytes and rebuilds the state by replay. MoRI-IO and
-            # in-process offload read SLOT codecs this runtime does not publish.
+            # restores PAGE bytes and rebuilds the state by replay. MoRI-IO over
+            # RDMA and in-process offload read SLOT codecs this runtime does not
+            # publish.
             # P/D with CPU offload composes one Mooncake leg and one offload tier.
             # A shared UMBP L1 pool (`umbp_pool`) moves PAGEs and replays STATE,
             # like the Store; it provides the pool, so it stands alone. The UMBP
             # offload tier (`umbp_offload`, which `umbp_pool` at share_ratio 0
             # resolves to) stores PAGEs like the Store and likewise stands alone.
+            # MoRIIO with `moriio_backend` fabric moves the PAGE units and the
+            # STATE slot in one batch, like Mooncake; it also provides the pool.
             (
                 "KV transfer other than lmcache_mp, mooncake_store, mooncake, "
-                "umbp_pool (multi: mooncake plus one offload tier)"
+                "umbp_pool or moriio with moriio_backend fabric (multi: "
+                "mooncake plus one offload tier)"
             ),
             names is None
             or any(
@@ -447,6 +455,7 @@ def validate_runtime_config(config):
                     "mooncake_store",
                     "umbp_offload",
                     "umbp_pool",
+                    "moriio_fabric",
                 )
                 for name in names
             )
@@ -457,13 +466,13 @@ def validate_runtime_config(config):
             ),
         ),
         (
-            # Mooncake defaults a missing role to producer, but producer
-            # detection (`kv_config_has_producer`) reads only an explicit one:
-            # an implicit producer would keep deferred output and decode T0
-            # into the slot before handing it over.
-            "Mooncake P/D without an explicit kv_role",
+            # Mooncake and MoRIIO default a missing role to producer, but
+            # producer detection (`kv_config_has_producer`) reads only an
+            # explicit one: an implicit producer would keep deferred output and
+            # decode T0 into the slot before handing it over.
+            "Mooncake or MoRIIO P/D without an explicit kv_role",
             any(
-                name == "mooncake"
+                name in V41_PD_CONNECTORS
                 and leaf.kv_transfer_config.get("kv_role")
                 not in ("kv_producer", "kv_consumer")
                 for name, leaf in leaves or ()

@@ -374,6 +374,44 @@ def test_mp_store_and_mooncake_are_the_kv_transfers_admitted():
             validate_runtime_config(
                 runtime_config(kv_transfer_config={"kv_connector": connector})
             )
+    # MoRIIO is admitted standalone with `moriio_backend` fabric, an explicit
+    # `kv_role`, and consumer `moriio_mode` `write`; RDMA MoRIIO, consumer
+    # `read` mode, and `multi` with MoRIIO stay refused.
+    fab = {"kv_connector": "moriio", "moriio_backend": "fabric"}
+    cons = {**fab, "kv_role": "kv_consumer"}
+    validate_runtime_config(
+        runtime_config(kv_transfer_config={**fab, "kv_role": "kv_producer"})
+    )
+    validate_runtime_config(
+        runtime_config(kv_transfer_config={**cons, "moriio_mode": "write"})
+    )
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("ATOM_MORIIO_MODE", "write")
+        validate_runtime_config(runtime_config(kv_transfer_config=cons))
+        mp.setenv("ATOM_MORIIO_MODE", "read")
+        with pytest.raises(ValueError, match="moriio_mode='write'"):
+            validate_runtime_config(
+                runtime_config(kv_transfer_config={**cons, "moriio_mode": "write"})
+            )
+    with pytest.MonkeyPatch.context() as mp:
+        mp.delenv("ATOM_MORIIO_MODE", raising=False)
+        for bad_cfg, pattern in (
+            (cons, "moriio_mode='write'"),
+            ({**cons, "moriio_mode": "read"}, "moriio_mode='write'"),
+            (fab, "without an explicit kv_role"),
+            (
+                {
+                    "kv_connector": "multi",
+                    "connectors": [
+                        {**fab, "kv_role": "kv_producer"},
+                        {"kv_connector": "lmcache_mp"},
+                    ],
+                },
+                "multi: mooncake plus one offload tier",
+            ),
+        ):
+            with pytest.raises(ValueError, match=pattern):
+                validate_runtime_config(runtime_config(kv_transfer_config=bad_cfg))
     # `multi` is admitted only as mooncake plus one offload tier.
     with pytest.raises(ValueError, match="multi: mooncake plus one offload tier"):
         validate_runtime_config(

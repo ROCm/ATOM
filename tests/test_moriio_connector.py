@@ -198,7 +198,10 @@ class ConnectorSourceTest(unittest.TestCase):
         # Consumer reports feed the same verify pass as finished reads.
         self.assertLess(
             body.index("self._collect_write_reports("),
-            body.index("self._verify_landed(req_id)"),
+            body.index("self._verify_completed_recv(req_id)"),
+        )
+        self.assertIn(
+            "self._verify_landed(req_id)", self.segment("_verify_completed_recv")
         )
 
     def test_start_load_kv_never_waits_for_a_handshake(self):
@@ -260,12 +263,29 @@ class ConnectorSourceTest(unittest.TestCase):
         self.assertIn("raise ValueError", check[:200])
 
     def test_env_vars_are_defined_and_documented(self):
-        self.assertNotIn("os.environ", self.source)
+        moriio_dir = COMMON.parent
+        moriio_source = "".join(
+            p.read_text()
+            for p in (
+                moriio_dir / "moriio_connector.py",
+                COMMON,
+                moriio_dir / "settings.py",
+                moriio_dir / "fabric.py",
+                moriio_dir / "fabric_connector.py",
+            )
+        )
+        self.assertNotIn("os.environ", moriio_source)
         defined = (ROOT / "atom/utils/envs.py").read_text()
         documented = (ROOT / "docs/environment_variables.md").read_text()
-        for suffix in ("MODE", "HANDSHAKE_TIMEOUT_S", "WRITE_TIMEOUT_S", "VERIFY"):
+        for suffix in (
+            "MODE",
+            "HANDSHAKE_TIMEOUT_S",
+            "WRITE_TIMEOUT_S",
+            "VERIFY",
+            "TRANSFER_STATS",
+        ):
             name = f"ATOM_MORIIO_{suffix}"
-            self.assertIn(f"envs.{name}", self.source)
+            self.assertIn(f"envs.{name}", moriio_source)
             self.assertIn(f'"{name}"', defined)
             self.assertIn(f"**{name}**", documented)
 
@@ -280,7 +300,8 @@ class ConnectorSourceTest(unittest.TestCase):
         # Digesting under the wrapper lock would serialise the step loop
         # against every in-flight transfer.
         self.assertIn("if self._verify_kv:", body)
-        self.assertIn("_verify_landed", body)
+        self.assertIn("_verify_completed_recv", body)
+        self.assertIn("_verify_landed", self.segment("_verify_completed_recv"))
 
     def test_verify_failure_is_reported_as_an_error(self):
         body = self.segment("_verify_landed")
@@ -588,7 +609,7 @@ class RegionPlanTest(unittest.TestCase):
     def test_rejects_a_different_region_unit(self):
         other = self.Region("page.0.kv", "page", 0, 80, 20, False, 40)
         with self.assertRaises(ValueError):
-            self.make([other, self.local[1]])._remote_regions("decode")
+            self.make([other, self.local[1]])._remote_regions("decode", self.local)
 
     def test_of_keeps_each_unit_inside_one_chunk(self):
         import types

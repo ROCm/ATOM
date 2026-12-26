@@ -18,14 +18,7 @@ from typing import Optional
 
 import msgspec
 
-from atom.kv_transfer.disaggregation.utils import (  # noqa: F401
-    MAX_RDMA_CHUNK_BYTES,
-    chunk_tensor_for_rdma,
-)
-
 logger = logging.getLogger("atom")
-
-_chunk_tensor_for_rdma = chunk_tensor_for_rdma
 
 # ---------------------------------------------------------------------------
 # MoRIIO availability check
@@ -71,6 +64,11 @@ class MoRIIOAgentMetadata(
     # Region-mode layout (JSON list of [name, kind, unit_bytes, total_bytes,
     # reverse_indexed, chunk_bytes]), or None for per-layer registration.
     region_layout: str | None = None
+    # Fabric pool layout (``moriio_backend`` ``fabric``): the packed descriptor
+    # of the one buffer holding every PAGE and SLOT region (``region_layout``
+    # lists them), and each region's offset in that buffer.
+    page_desc: bytes | None = None
+    page_offsets: list[int] | None = None
 
 
 # ---------------------------------------------------------------------------
