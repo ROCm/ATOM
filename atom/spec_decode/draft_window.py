@@ -178,11 +178,11 @@ class DraftWindow:
 def windowed_draft(config: Any) -> DraftWindow | None:
     """`config`'s draft window when its draft reads a sliding window, whether or
     not it is kept as per-request state (`draft_window`); None otherwise."""
+    from atom.config import spec_uses_dflash2
     from atom.plugin import is_plugin_mode
 
     spec = config.speculative_config
-    if is_plugin_mode() or spec is None or getattr(spec, "method", None) == "dflash":
-        # Native DFlash2 shares Muse's architecture name but reads no ring.
+    if is_plugin_mode() or spec is None:
         return None
     # The draft's architecture is the gate: every one in the table is DSpark.
     draft = spec.draft_model_hf_config
@@ -191,6 +191,9 @@ def windowed_draft(config: Any) -> DraftWindow | None:
     page = _WINDOW_READ_PAGES.get(arch)
     window = int(getattr(draft, "sliding_window", None) or 0)
     if page is None or window <= 0:
+        return None
+    if spec_uses_dflash2(spec):
+        # Native DFlash2 shares Muse's architecture name but reads no ring.
         return None
     return DraftWindow(
         window=window,

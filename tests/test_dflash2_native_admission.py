@@ -191,7 +191,7 @@ def test_speculative_config_preserves_native_dflash2_without_dspark_rewrite():
         architectures=["DFlash2DraftModel"],
         dflash_config=dflash.copy(),
     )
-    SpeculativeConfig.hf_config_override(hf, model_path=None, method="dflash")
+    SpeculativeConfig.hf_config_override(hf, model_path=None, is_dflash2=True)
     assert hf.architectures == ["DFlash2DraftModel"]
     assert hf.dflash_config == dflash
     assert hf.dspark_target_layer_ids == dflash["target_layer_ids"]
@@ -307,7 +307,7 @@ def test_dflash2_architecture_under_dspark_is_muse_spark_draft():
             "mask_token_id": 248070,
         },
     )
-    SpeculativeConfig.hf_config_override(hf, model_path=None, method="dspark")
+    SpeculativeConfig.hf_config_override(hf, model_path=None)
     assert hf.dspark_with_draft
 
     spec = SpeculativeConfig.__new__(SpeculativeConfig)

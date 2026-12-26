@@ -20,6 +20,7 @@ from atom.model_ops.attentions.pool_layout.sub_pool_spec import (
     page_pool,
     state_pool,
 )
+from atom.spec_decode.block_drafter import DSPARK_BLOCK_DRAFTER
 from atom.spec_decode.draft_kv import DRAFT_KV_ROWS
 from atom.spec_decode.draft_window import draft_window
 from atom.spec_decode.draft_window_state import (
@@ -53,7 +54,9 @@ def _config(*, window_state=False):
     )
     return SimpleNamespace(
         speculative_config=SimpleNamespace(
-            draft_model_hf_config=draft, num_speculative_tokens=2
+            draft_model_hf_config=draft,
+            num_speculative_tokens=2,
+            block_drafter_profile=DSPARK_BLOCK_DRAFTER,
         ),
         dspark=SimpleNamespace(draft_window_state=window_state),
         kv_cache_block_size=BLOCK,

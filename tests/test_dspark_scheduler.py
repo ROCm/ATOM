@@ -64,7 +64,11 @@ def test_scheduler_reads_registered_block_drafter_lookahead(profile, expected):
     spec = type(
         "SpecConfig",
         (),
-        {"num_speculative_tokens": 7, "block_drafter_profile": profile},
+        {
+            "num_speculative_tokens": 7,
+            "block_drafter_profile": profile,
+            "draft_model_hf_config": None,
+        },
     )()
 
     scheduler = Scheduler(MockConfig(speculative_config=spec, num_kvcache_blocks=64))

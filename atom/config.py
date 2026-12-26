@@ -1485,14 +1485,14 @@ def spec_uses_block_drafter(speculative_config: Any) -> bool:
 def is_muse_dflash2_draft(speculative_config: Any) -> bool:
     """Whether the draft is Muse-Spark-Open's DFlash2 (--method dspark), which
     shares its architecture name with the native DFlash2 drafter (--method
-    dflash, `spec_uses_dflash2`)."""
-    if (
-        speculative_config is None
-        or getattr(speculative_config, "method", None) == "dflash"
+    dflash, `spec_uses_dflash2`). Muse's is a DSpark block drafter, so a
+    drafter without a block profile is never it."""
+    if not spec_uses_block_drafter(speculative_config) or spec_uses_dflash2(
+        speculative_config
     ):
         return False
-    draft = getattr(speculative_config, "draft_model_hf_config", None)
-    return "DFlash2DraftModel" in (getattr(draft, "architectures", None) or ())
+    draft = speculative_config.draft_model_hf_config
+    return DFLASH2_ARCHITECTURE in (getattr(draft, "architectures", None) or ())
 
 
 def muse_dflash2_target_refusal(speculative_config: Any, hf_config: Any) -> str | None:
@@ -1502,7 +1502,7 @@ def muse_dflash2_target_refusal(speculative_config: Any, hf_config: Any) -> str 
     if not is_muse_dflash2_draft(speculative_config) or is_muse_spark_hf(hf_config):
         return None
     return (
-        "a DFlash2DraftModel draft under --method "
+        f"a {DFLASH2_ARCHITECTURE} draft under --method "
         f"{speculative_config.method} is Muse-Spark-Open's and needs a Muse "
         "Spark target; serve native DFlash2 with --method dflash."
     )
@@ -1870,17 +1870,18 @@ class SpeculativeConfig:
                 self.draft_model_hf_config, "quantization_config", None
             ):
                 self.draft_model_hf_config.quantization_config = root_qc
-        self.hf_config_override(
-            self.draft_model_hf_config, self.model, method=self.method
-        )
         architectures = tuple(
             getattr(self.draft_model_hf_config, "architectures", ()) or ()
         )
         # The architecture name is shared: under --method dspark it is the
         # Muse-Spark-Open DFlash2 draft (a standalone DSpark draft), under
-        # --method dflash the native DFlash2 drafter.
+        # --method dflash the native DFlash2 drafter. Decided here once; the
+        # rest of ATOM reads the registered profile (`spec_uses_dflash2`).
         is_dflash2 = self.method == "dflash" and architectures == (
             DFLASH2_ARCHITECTURE,
+        )
+        self.hf_config_override(
+            self.draft_model_hf_config, self.model, is_dflash2=is_dflash2
         )
         if self.method == "dflash" and not is_dflash2 and not is_plugin_mode():
             # In a plugin the host owns its own "dflash" (vLLM's DFlash v1);
@@ -1923,13 +1924,13 @@ class SpeculativeConfig:
         hf_config: PretrainedConfig,
         model_path: str | None = None,
         *,
-        method: str | None = None,
+        is_dflash2: bool = False,
     ) -> None:
         # Eagle3 architecture mapping (architecture-level, not model_type)
         arch = (getattr(hf_config, "architectures", None) or [""])[0]
-        # Native DFlash2 only under --method dflash; otherwise the same name is
-        # Muse-Spark-Open's DFlash2, normalized as a standalone DSpark draft.
-        if arch == DFLASH2_ARCHITECTURE and method == "dflash":
+        # Native DFlash2 (decided by `__post_init__`); otherwise the same name
+        # is Muse-Spark-Open's DFlash2, normalized as a standalone DSpark draft.
+        if is_dflash2:
             _normalize_dflash2_config(hf_config)
             return
         # The Kimi-K3 DSpark GQA draft (a SpecForge DFlash checkpoint).
