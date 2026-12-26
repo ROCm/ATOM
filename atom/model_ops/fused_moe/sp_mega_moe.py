@@ -29,8 +29,10 @@ MAX_LOCAL_TOKENS = 8192
 # AITER compares int32 launch epochs wrap-safe; reset well before they wrap.
 RESET_LAUNCHES = 1 << 30
 SP_CONFIG = {"comm_mode": "ag_rs", "comm_dtype": "fp8"}
-# bf16 collectives, as the NCCL reduce-scatter / all-reduce they replace.
-SP_PREFILL_CONFIG = {"comm_mode": "ag_rs", "comm_dtype": "bf16", "act_dtype": "fp4"}
+# MXFP8 reduce-scatter partials (as SP_CONFIG): half the bytes of bf16, whose
+# reduce-scatter bounds the kernel at prefill sizes (TP4, 4096 tokens: 760 ->
+# 650 us a layer); GSM8K within run-to-run noise of bf16.
+SP_PREFILL_CONFIG = {"comm_mode": "ag_rs", "comm_dtype": "fp8", "act_dtype": "fp4"}
 TP_CONFIG = {
     "comm_mode": "ar",
     "comm_dtype": "bf16",
