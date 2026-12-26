@@ -979,7 +979,7 @@ def mask_empty_dcp_lse(
 # LSEs straight into the owner's IPC-mapped, sentinel-filled mailbox, then
 # polls its own heads and combines them. It replaces pack -> all_to_all_single
 # -> combine. Decode only: its peer buffer is sized for the widest decode step,
-# capped at the widest merge under _MAILBOX_MAX_ELEMS, and its launch epoch
+# capped at the widest merge _mailbox_token_cap allows, and its launch epoch
 # lives on each rank, so every rank must launch it the same number of times in
 # the same order -- which a DCP group's lock-step decode does, since every
 # condition below reads only shapes, dtype and capture state. Only
@@ -999,6 +999,21 @@ _MAILBOX_LAUNCHES: dict = {}
 # combine's token tile steps from 4 to 8, and leads again from 384. 2^21 is
 # 128 tokens on GLM-5.2 and 170 on Kimi-K3.
 _MAILBOX_MAX_ELEMS = 1 << 21
+# Both geometries above lead through 160 tokens, and so does GLM-5.3 DCP8
+# (8 x 256): at 152 verify rows (38 sequences x MTP3) the mailbox makes a
+# decode step 0.41 ms faster than all-to-all. So merges up to 160 tokens take
+# the mailbox whenever one token is at most 2^14 elements, past 2^21 if need be.
+_MAILBOX_MIN_TOKENS = 160
+_MAILBOX_MIN_TOKENS_TOKEN_ELEMS = 1 << 14
+
+
+def _mailbox_token_cap(token_elems: int) -> int:
+    """The most tokens a merge of ``token_elems`` elements a token may hold to
+    take the mailbox."""
+    cap = _MAILBOX_MAX_ELEMS // token_elems
+    if token_elems <= _MAILBOX_MIN_TOKENS_TOKEN_ELEMS:
+        cap = max(cap, _MAILBOX_MIN_TOKENS)
+    return cap
 
 
 def _mailbox_key(cp_group, heads, dim):
@@ -1020,7 +1035,7 @@ def prepare_dcp_mailbox(cp_group, heads, dim, max_tokens) -> bool:
     memory sits outside torch's allocator, so it must exist before the KV
     cache is sized. Returns False on every rank, and the merge stays on
     all-to-all, when the peer memory cannot be allocated or mapped. ``max_tokens`` is
-    capped at the widest merge under ``_MAILBOX_MAX_ELEMS``: wider ones take
+    capped at the widest merge ``_mailbox_token_cap`` allows: wider ones take
     all-to-all, so room for them would never be used.
     """
     key = _mailbox_key(cp_group, heads, dim)
@@ -1028,9 +1043,7 @@ def prepare_dcp_mailbox(cp_group, heads, dim, max_tokens) -> bool:
         return _MAILBOX_WORKSPACES[key] is not None
     _MAILBOX_WORKSPACES[key] = None
     # Same shapes on every rank, so every rank returns here alike.
-    max_tokens = min(
-        max_tokens, _MAILBOX_MAX_ELEMS // (cp_group.world_size * heads * dim)
-    )
+    max_tokens = min(max_tokens, _mailbox_token_cap(cp_group.world_size * heads * dim))
     if max_tokens < 1:
         logger.warning(
             "DCP mailbox: one token of %d heads x %d already exceeds %d elements; "
@@ -1078,7 +1091,7 @@ def _dcp_mailbox_merge(cp_attn_out, cp_attn_lse, cp_group, owned_counts, quant_d
     if (
         ws is None
         or tokens == 0
-        or tokens > ws.max_tokens  # capped at _MAILBOX_MAX_ELEMS
+        or tokens > ws.max_tokens  # capped by _mailbox_token_cap
         or cp_attn_out.dtype != torch.bfloat16
     ):
         return None
