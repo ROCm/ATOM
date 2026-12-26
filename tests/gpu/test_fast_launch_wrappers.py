@@ -328,6 +328,8 @@ def _qsa_helper_runs(qsa, tokens, offset=0, device="cuda"):
     """name -> (launcher attribute, run) over one QSA layer's helper calls,
     with the shapes and strides the layer passes them at TP2. A run returns
     every tensor it writes; the caches are written into copies."""
+    from atom.model_ops.qwen4_exp.ops import qsa_prologue as prologue
+
     b = _qsa_batch(tokens, device=device)
     rope = _rope(device)
     qkvg = _randn(tokens, 2 * 3072 + 512, offset=offset, seed=9, device=device)
@@ -364,8 +366,8 @@ def _qsa_helper_runs(qsa, tokens, offset=0, device="cuda"):
 
     def norm_rope_keys():
         cache = b.compressed_cache.clone()
-        qsa.qsa_norm_rope(
-            pooled, index_w, 1e-6, rope, first, cache=cache, slots=b.compressed
+        prologue.qsa_norm_rope_store_rows(
+            pooled, index_w, 1e-6, rope, first, cache, b.compressed
         )
         return [cache]
 
@@ -378,14 +380,13 @@ def _qsa_helper_runs(qsa, tokens, offset=0, device="cuda"):
             torch.zeros(400, 64, 1, dim, dtype=dtype, device=device),
             torch.zeros(400, 64, 1, *tail, dtype=scale_dtype, device=device),
         ]
-        query = qsa.qsa_gqa_prologue_fp8(
+        query = prologue.qsa_gqa_prologue_fp8(
             qkvg[:, 3072:6144],
             qkvg[:, 6144:6400],
             qkvg[:, 6400:6656].view(tokens, 1, 256),
             norm_w,
             norm_w,
             1e-6,
-            True,
             rope,
             positions,
             b.slots,
@@ -457,7 +458,7 @@ def _qsa_helper_runs(qsa, tokens, offset=0, device="cuda"):
         "compressed_slots": ("_qsa_compressed_slots", compressed_slots),
         "norm_rope_index_q": (
             "_qsa_norm_rope",
-            lambda: [qsa.qsa_norm_rope(index_q, index_w, 1e-6, rope, positions)],
+            lambda: [prologue.qsa_norm_rope(index_q, index_w, 1e-6, rope, positions)],
         ),
         "norm_rope_keys": ("_qsa_norm_rope", norm_rope_keys),
         "gqa_prologue_fp8": ("_qsa_gqa_prologue_fp8", gqa_prologue),
@@ -468,8 +469,12 @@ def _qsa_helper_runs(qsa, tokens, offset=0, device="cuda"):
 @pytest.mark.parametrize("tokens", [2112, 1056, 2096, 16, 2111, 3, 1])
 @torch.inference_mode()
 def test_qsa_helpers_match_plain_triton_bitwise(qsa, tokens, offset):
+    from atom.model_ops.qwen4_exp.ops import qsa_prologue
+
     for attr, run in _qsa_helper_runs(qsa, tokens, offset).values():
-        _plain_vs_cached(run, (getattr(qsa, attr), getattr(qsa, _KERNELS[attr])))
+        # The fused prologues' launchers live in `qsa_prologue`.
+        module = qsa if hasattr(qsa, attr) else qsa_prologue
+        _plain_vs_cached(run, (getattr(module, attr), getattr(module, _KERNELS[attr])))
 
 
 @torch.inference_mode()

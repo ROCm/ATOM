@@ -4,7 +4,8 @@
 """The QSA prologues in one launch, each against the separate kernels it
 replaces: the attention's Q/K norm + mRoPE + FP8 K/V cache write
 (`qsa_gqa_prologue_fp8`), and the indexer's Q and pooled-key norm + mRoPE
-(+ store) (`qsa_norm_rope`) through `Qwen4ExpAttention._select_tokens`.
+(+ store) (`qsa_norm_rope`, `qsa_norm_rope_store_rows`) through
+`Qwen4ExpAttention._select_tokens`.
 
 The norms sum their squares in another order than the separate norm kernel,
 so a rare element lands one BF16 step away (about 2e-6 of the elements of a
@@ -18,7 +19,7 @@ import torch
 
 from atom.model_ops.layernorm import DualRMSNorm, GemmaRMSNorm
 from atom.model_ops.qwen4_exp import qsa_attention
-from atom.model_ops.qwen4_exp.ops import qsa
+from atom.model_ops.qwen4_exp.ops import qsa, qsa_prologue
 
 # The fusions run on gfx950 only (`qsa_prologue_arch_supported`).
 pytestmark = pytest.mark.arch("gfx950")
@@ -92,10 +93,20 @@ def _assert_norm_close(got, want):
     assert ((got - want).abs() <= step)[differ].all()
 
 
-def _assert_fp8_keys_close(cache, scale, want_cache, want_scale):
-    """FP8 key rows of keys that may differ by `_assert_norm_close`: rare bytes
-    differ, and a dequantized element by at most one FP8 step (an eighth of
-    its row's largest)."""
+def _assert_fp8_keys_close(cache, scale, want_cache, want_scale, slots):
+    """FP8 key rows of keys that may differ by `_assert_norm_close`: rare
+    bytes of the written rows differ (the share taken over those rows only),
+    and a dequantized element by at most one FP8 step (an eighth of its
+    row's largest). The rows no slot writes are equal bit for bit."""
+    written = slots[slots >= 0]
+    others = torch.ones(cache.shape[0] * cache.shape[1], dtype=torch.bool)
+    others[written.cpu()] = False
+    others = others.to(cache.device)
+    for got, want in ((cache, want_cache), (scale, want_scale)):
+        got, want = got.flatten(0, 1), want.flatten(0, 1)
+        assert torch.equal(_bits(got[others]), _bits(want[others]))
+    cache, want_cache = cache.flatten(0, 1)[written], want_cache.flatten(0, 1)[written]
+    scale, want_scale = scale.flatten(0, 1)[written], want_scale.flatten(0, 1)[written]
     assert (_bits(cache) != _bits(want_cache)).float().mean().item() <= RARE
     assert (_bits(scale) != _bits(want_scale)).float().mean().item() <= RARE
     got = cache.float() * scale[..., None]
@@ -129,7 +140,7 @@ def test_gqa_prologue_matches_norm_rope_and_fp8_store(
     slots[1 + tokens // 2 :: 5] = -1
     k_cache, k_scale = _fp8_caches(pages, kv_heads)
     v_cache, v_scale = _fp8_caches(pages, kv_heads)
-    assert qsa.qsa_gqa_prologue_supported(rope, k_cache, k_scale, q_norm)
+    assert qsa_prologue.qsa_gqa_prologue_supported(rope, k_scale)
 
     want_k, want_k_scale = k_cache.clone(), k_scale.clone()
     want_v, want_v_scale = v_cache.clone(), v_scale.clone()
@@ -144,14 +155,13 @@ def test_gqa_prologue_matches_norm_rope_and_fp8_store(
         want_k, want_k_scale, slots, want_key, want_v, want_v_scale, value
     )
 
-    query = qsa.qsa_gqa_prologue_fp8(
+    query = qsa_prologue.qsa_gqa_prologue_fp8(
         q,
         k,
         value,
         q_norm.weight,
         k_norm.weight,
-        qk_norm._eps,
-        qk_norm.add_unit_offset,
+        q_norm.variance_epsilon,
         rope,
         positions,
         slots,
@@ -161,19 +171,10 @@ def test_gqa_prologue_matches_norm_rope_and_fp8_store(
         v_scale,
     )
     _assert_norm_close(query, want_query)
-    _assert_fp8_keys_close(k_cache, k_scale, want_k, want_k_scale)
+    _assert_fp8_keys_close(k_cache, k_scale, want_k, want_k_scale, slots)
     # V is stored as it comes, without a norm.
     assert torch.equal(_bits(v_cache), _bits(want_v))
     assert torch.equal(_bits(v_scale), _bits(want_v_scale))
-
-
-def test_gqa_prologue_serves_only_an_fp8_cache():
-    rope = _rope(HEAD_DIM)
-    norm = _norm(HEAD_DIM, 1)
-    k_cache, k_scale = _fp8_caches(2, 1)
-    bf16 = torch.zeros(2, PAGE_SIZE, 1, HEAD_DIM, dtype=torch.bfloat16, device="cuda")
-    assert qsa.qsa_gqa_prologue_supported(rope, k_cache, k_scale, norm)
-    assert not qsa.qsa_gqa_prologue_supported(rope, bf16, None, norm)
 
 
 def _indexer():
@@ -188,7 +189,7 @@ def _indexer():
     indexer.k_layernorm = _norm(INDEX_DIM, 4)
     # The packed projection output is the hidden state itself.
     indexer.index_qk_proj = lambda hidden, otype: hidden
-    assert qsa.qsa_norm_rope_supported(rope)
+    assert qsa_prologue.qsa_norm_rope_supported(rope)
     return indexer
 
 
@@ -200,9 +201,9 @@ def test_indexer_query_norm_rope_matches_the_separate_kernels(tokens, multimodal
     indexer = _indexer()
     hidden = torch.randn(tokens, 5 * INDEX_DIM, device="cuda", dtype=torch.bfloat16)
     positions = _positions(tokens, multimodal)
-    indexer.fused_norm_rope = False
+    indexer.is_norm_rope_fused = False
     want_q, want_k = indexer.project_qk(hidden, positions)
-    indexer.fused_norm_rope = True
+    indexer.is_norm_rope_fused = True
     got_q, got_k = indexer.project_qk(hidden, positions)
     _assert_norm_close(got_q, want_q)
     # The raw K goes on unchanged.
@@ -220,9 +221,9 @@ def test_pooled_key_norm_rope_store_matches_the_separate_kernels(
     torch.manual_seed(2026)
     pages = 96
     separate = _indexer()
-    separate.fused_norm_rope = False
+    separate.is_norm_rope_fused = False
     fused = copy.copy(separate)
-    fused.fused_norm_rope = True
+    fused.is_norm_rope_fused = True
     context = SimpleNamespace(is_draft=is_draft, is_prefill=True)
     monkeypatch.setattr(
         qsa_attention,

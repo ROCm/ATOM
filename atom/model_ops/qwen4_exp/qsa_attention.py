@@ -65,10 +65,6 @@ from atom.model_ops.qwen4_exp.ops.qsa import (
     qsa_cache_row_layout,
     qsa_compress_groups,
     qsa_expand_block_indices,
-    qsa_gqa_prologue_fp8,
-    qsa_gqa_prologue_supported,
-    qsa_norm_rope,
-    qsa_norm_rope_supported,
     qsa_select_paged_groups,
     qsa_select_paged_tokens,
     qsa_selection_widths,
@@ -76,6 +72,13 @@ from atom.model_ops.qwen4_exp.ops.qsa import (
     qsa_store_quantized_rows,
     qsa_store_rows,
     qsa_store_window_rows,
+)
+from atom.model_ops.qwen4_exp.ops.qsa_prologue import (
+    qsa_gqa_prologue_fp8,
+    qsa_gqa_prologue_supported,
+    qsa_norm_rope,
+    qsa_norm_rope_store_rows,
+    qsa_norm_rope_supported,
 )
 from atom.model_ops.qwen4_exp.qsa_cache_rules import (
     QSA_ROWS,
@@ -375,13 +378,10 @@ class Qwen4ExpIndexer(nn.Module):
         )
         self.q_layernorm = GemmaRMSNorm(self.index_head_dim, eps=eps)
         self.k_layernorm = GemmaRMSNorm(self.index_head_dim, eps=eps)
-        # Norm + RoPE of the index Q, and of the pooled keys with their cache
-        # store, in one launch each (`qsa_norm_rope`).
-        self.fused_norm_rope = (
-            envs.ATOM_QSA_INDEXER_NORM_ROPE
-            and rotary_emb is not None
-            and qsa_norm_rope_supported(rotary_emb)
-        )
+        # Norm + RoPE of the index Q, and of the pooled keys with their store
+        # into a BF16 compressed cache, in one launch each (`qsa_norm_rope`,
+        # `qsa_norm_rope_store_rows`), on every step.
+        self.is_norm_rope_fused = qsa_norm_rope_supported(rotary_emb)
 
     def project_qk(
         self,
@@ -398,7 +398,7 @@ class Qwen4ExpIndexer(nn.Module):
             ),
             dim=-1,
         )
-        if self.fused_norm_rope:
+        if self.is_norm_rope_fused:
             q = qsa_norm_rope(
                 q_raw.view(-1, self.index_n_heads, self.index_head_dim),
                 self.q_layernorm.weight,
@@ -430,6 +430,37 @@ class Qwen4ExpIndexer(nn.Module):
         keys = self.k_layernorm(keys).view(-1, 1, self.index_head_dim)
         keys, _ = qsa_apply_mrope(self.rotary_emb, positions, keys)
         return keys
+
+    def store_compressed_keys(
+        self,
+        compressed_keys: torch.Tensor,
+        first_rope_positions: torch.Tensor,
+        cache: torch.Tensor,
+        scale: torch.Tensor | None,
+        slots: torch.Tensor,
+    ) -> None:
+        """`normalize_compressed_keys`, stored at `slots` of the compressed
+        key cache (`scale`: its FP8 / FP4 row scales, None for BF16). Into a
+        BF16 cache with `is_norm_rope_fused`, the norm, RoPE and store are
+        one launch."""
+        if scale is None and self.is_norm_rope_fused:
+            qsa_norm_rope_store_rows(
+                compressed_keys.view(-1, 1, self.index_head_dim),
+                self.k_layernorm.weight,
+                self.k_layernorm.variance_epsilon,
+                self.rotary_emb,
+                first_rope_positions.transpose(0, 1),
+                cache,
+                slots,
+            )
+            return
+        normalized = self.normalize_compressed_keys(
+            compressed_keys, first_rope_positions
+        )
+        if scale is None:
+            qsa_store_rows(cache, slots, normalized)
+        else:
+            qsa_store_quantized_rows(cache, scale, slots, normalized)
 
 
 class Qwen4ExpAttention(nn.Module):
@@ -554,7 +585,7 @@ class Qwen4ExpAttention(nn.Module):
         self.may_take_region = records_token_graphs(atom_config)
         # Set by `bind_caches`: a decode step runs its Q/K norm, RoPE and FP8
         # K/V cache write as one launch (`_gqa_prologue`).
-        self.fused_gqa_prologue = False
+        self.is_gqa_prologue_fused = False
 
     def bind_caches(
         self,
@@ -585,11 +616,8 @@ class Qwen4ExpAttention(nn.Module):
         self.k_scale_cache = k_scale_cache
         self.v_scale_cache = v_scale_cache
         self.compressed_key_scale = compressed_key_scale
-        self.fused_gqa_prologue = (
-            envs.ATOM_QSA_GQA_PROLOGUE
-            and qsa_gqa_prologue_supported(
-                self.rotary_emb, k_cache, k_scale_cache, self.q_norm
-            )
+        self.is_gqa_prologue_fused = qsa_gqa_prologue_supported(
+            self.rotary_emb, k_scale_cache
         )
 
     def _store_kv(self, key, value, slots) -> None:
@@ -689,31 +717,13 @@ class Qwen4ExpAttention(nn.Module):
                 page_size,
                 raw_key,
             )
-        if self.compressed_key_scale is None and self.indexer.fused_norm_rope:
-            # Norm, RoPE at each group's first position, and the store into
-            # the BF16 compressed cache, in one launch.
-            qsa_norm_rope(
-                pooled.view(-1, 1, self.indexer.index_head_dim),
-                self.indexer.k_layernorm.weight,
-                self.indexer.k_layernorm.variance_epsilon,
-                self.indexer.rotary_emb,
-                first_positions.transpose(0, 1),
-                cache=self.compressed_key_cache,
-                slots=qsa.compressed_slot_mapping,
-            )
-        else:
-            normalized = self.indexer.normalize_compressed_keys(pooled, first_positions)
-            if self.compressed_key_scale is None:
-                qsa_store_rows(
-                    self.compressed_key_cache, qsa.compressed_slot_mapping, normalized
-                )
-            else:
-                qsa_store_quantized_rows(
-                    self.compressed_key_cache,
-                    self.compressed_key_scale,
-                    qsa.compressed_slot_mapping,
-                    normalized,
-                )
+        self.indexer.store_compressed_keys(
+            pooled,
+            first_positions,
+            self.compressed_key_cache,
+            self.compressed_key_scale,
+            qsa.compressed_slot_mapping,
+        )
 
         allow_flydsl = get_forward_context().context.is_prefill
         if selected_rows is not None:
@@ -804,12 +814,11 @@ class Qwen4ExpAttention(nn.Module):
             self.may_take_region and takes_region(num_tokens)
         )
         query = None
-        if direct and rows is None:
+        if self.is_gqa_prologue_fused and direct and rows is None:
             query = self._gqa_prologue(q, k, value, positions, num_tokens)
-        kv_stored = query is not None
-        if kv_stored:
+        if query is not None:
             # The prologue wrote K / V to the cache, the only reader of a
-            # decode step's normalized key.
+            # decode step's normalized key: `_core_rows` stores nothing.
             key = None
         else:
             # Normalization and cache writes accept packed token strides without copies.
@@ -829,7 +838,7 @@ class Qwen4ExpAttention(nn.Module):
             num_tokens = selected_rows.shape[0]
         elif direct:
             attn_out = self._core_rows(
-                query, key, value, hidden_states, positions, rows, kv_stored
+                query, key, value, hidden_states, positions, rows
             )
         elif rows is None:
             attn_out = _qsa_core_region(
@@ -847,15 +856,15 @@ class Qwen4ExpAttention(nn.Module):
         return self.o_proj(gated)
 
     def _gqa_prologue(self, q, k, value, positions, num_tokens):
-        """A decode step's Gemma RMSNorm of the Q / K heads, mRoPE and FP8 K/V
-        cache write in one launch (`fused_gqa_prologue`, an FP8 KV cache):
-        the rotated query, or None where the separate kernels run."""
-        if not self.fused_gqa_prologue:
-            return None
+        """On a layer with `is_gqa_prologue_fused` (an FP8 KV cache, gfx950),
+        a decode step's Gemma RMSNorm of the Q / K heads, mRoPE and FP8 K/V
+        cache write in one launch: the rotated query, or None on a prefill
+        or profile step, where the separate kernels run."""
         forward_context = get_forward_context()
-        metadata = forward_context.attn_metadata
-        qsa = None if metadata is None else metadata.qsa_metadata
-        if qsa is None or forward_context.context.is_prefill:
+        if forward_context.context.is_prefill:
+            return None
+        qsa = forward_context.attn_metadata.qsa_metadata
+        if qsa is None:
             return None
         return qsa_gqa_prologue_fp8(
             q,
@@ -863,8 +872,7 @@ class Qwen4ExpAttention(nn.Module):
             value,
             self.q_norm.weight,
             self.k_norm.weight,
-            self.qk_norm._eps,
-            self.qk_norm.add_unit_offset,
+            self.q_norm.variance_epsilon,
             self.rotary_emb,
             positions,
             qsa.for_tokens(num_tokens).slot_mapping,
@@ -892,11 +900,9 @@ class Qwen4ExpAttention(nn.Module):
             rows=rows,
         )
 
-    def _core_rows(
-        self, query, key, value, hidden_states, positions, rows=None, kv_stored=False
-    ):
-        """`_core` over rows its metadata covers, every one of them.
-        `kv_stored`: `_gqa_prologue` already wrote K / V (`key` is None)."""
+    def _core_rows(self, query, key, value, hidden_states, positions, rows=None):
+        """`_core` over rows its metadata covers, every one of them. `key`
+        None: `_gqa_prologue` already wrote K / V."""
         num_tokens = hidden_states.shape[0]
         forward_context = get_forward_context()
         qsa = forward_context.attn_metadata.qsa_metadata
@@ -906,7 +912,7 @@ class Qwen4ExpAttention(nn.Module):
             )
         else:
             qsa = qsa.for_tokens(num_tokens)
-            if not kv_stored:
+            if key is not None:
                 self._store_kv(key, value, qsa.slot_mapping)
             plan = out = None
             if forward_context.context.is_prefill:

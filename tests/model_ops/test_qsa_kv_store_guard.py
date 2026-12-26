@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 ATOM Project Contributors
 """Who writes a QSA layer's K / V cache: the real `forward`, `_gqa_prologue`
 and `_core_rows` on a stand-in layer. A fused FP8 decode step's prologue
 already wrote K / V, so `_core_rows` must not store them again (with the
@@ -27,12 +28,8 @@ def modules():
         )
 
 
-class _QKNorm:
-    _eps = 1e-6
-    add_unit_offset = True
-
-    def __call__(self, q, k):
-        return q, k
+def _qk_norm(q, k):
+    return q, k
 
 
 def _qsa(modules):
@@ -48,7 +45,7 @@ def _qsa(modules):
 
 
 STEPS = {
-    # step: (is_prefill, fused_gqa_prologue, stores in `_core_rows`)
+    # step: (is_prefill, is_gqa_prologue_fused, stores in `_core_rows`)
     "fp8-decode-fused": (False, True, False),
     "fp8-prefill": (True, True, True),
     "bf16-decode": (False, False, True),
@@ -94,7 +91,7 @@ def test_core_rows_stores_kv_unless_the_prologue_did(modules, monkeypatch, step)
     }.items():
         monkeypatch.setattr(qa, name, value)
 
-    norm = SimpleNamespace(weight=torch.ones(DIM))
+    norm = SimpleNamespace(weight=torch.ones(DIM), variance_epsilon=1e-6)
     layer = SimpleNamespace(
         q_size=Q_SIZE,
         kv_size=KV_SIZE,
@@ -102,9 +99,9 @@ def test_core_rows_stores_kv_unless_the_prologue_did(modules, monkeypatch, step)
         num_kv_heads=KV_HEADS,
         head_dim=DIM,
         may_take_region=False,
-        fused_gqa_prologue=fused,
+        is_gqa_prologue_fused=fused,
         qkv_proj=lambda h: qkv,
-        qk_norm=_QKNorm(),
+        qk_norm=_qk_norm,
         q_norm=norm,
         k_norm=norm,
         rotary_emb=None,

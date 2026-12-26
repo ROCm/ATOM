@@ -44,7 +44,9 @@ def _indexer_layer(qsa_attention, device, pages, block, ratio):
     indexer.index_n_heads, indexer.index_kv_heads, indexer.index_head_dim = 4, 1, 128
     indexer.token_topk, indexer.compress_ratio = 2048, ratio
     indexer.rotary_emb = qsa_attention.build_qwen4_exp_rope(config, 128).to(device)
-    indexer.fused_norm_rope = qsa_attention.qsa_norm_rope_supported(indexer.rotary_emb)
+    indexer.is_norm_rope_fused = qsa_attention.qsa_norm_rope_supported(
+        indexer.rotary_emb
+    )
     indexer.q_layernorm = GemmaRMSNorm(128).to(device=device, dtype=torch.bfloat16)
     indexer.k_layernorm = GemmaRMSNorm(128).to(device=device, dtype=torch.bfloat16)
     indexer.index_qk_proj = lambda hidden, otype: hidden

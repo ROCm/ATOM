@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""The input checks of the fused QSA prologue wrappers, `qsa_norm_rope` and
-`qsa_gqa_prologue_fp8`: each malformed input is refused with its own
-ValueError before any launch. Runs on the CPU job against the AITER and Triton
-stand-ins (the launch itself is never reached on a refused input)."""
+# Copyright (c) 2026 ATOM Project Contributors
+"""The input checks of the fused QSA prologue wrappers, `qsa_norm_rope`,
+`qsa_norm_rope_store_rows` and `qsa_gqa_prologue_fp8`: each malformed input
+is refused with its own ValueError before any launch. Runs on the CPU job
+against the AITER and Triton stand-ins (the launch itself is never reached on
+a refused input)."""
 
 from types import SimpleNamespace
 
@@ -16,9 +18,18 @@ PAGES, PAGE = 2, 16
 
 
 @pytest.fixture(scope="module")
-def qsa():
+def modules():
     with atom_without_aiter() as load:
-        yield load("atom.model_ops.qwen4_exp.ops.qsa")
+        yield SimpleNamespace(
+            qsa=load("atom.model_ops.qwen4_exp.ops.qsa"),
+            prologue=load("atom.model_ops.qwen4_exp.ops.qsa_prologue"),
+        )
+
+
+@pytest.fixture
+def qsa(modules):
+    """The module under test, `qsa_prologue`."""
+    return modules.prologue
 
 
 def _rope():
@@ -68,7 +79,6 @@ NORM_ROPE_CASES = {
         {"positions": _positions(TOKENS - 1)},
         "positions are shorter",
     ),
-    "store-no-slots": ({"slots": None}, "slot for every row"),
     "store-short-slots": ({"slots": torch.arange(TOKENS - 1)}, "slot for every row"),
     "cache-not-4d": (
         {"cache": torch.zeros(PAGES * PAGE, HEADS, DIM, dtype=torch.bfloat16)},
@@ -97,10 +107,20 @@ NORM_ROPE_CASES = {
 }
 
 
+# The cases of the dense `qsa_norm_rope`, which takes no cache or slots.
+DENSE_CASES = [
+    "x-not-3d",
+    "x-strided-dim",
+    "weight-shape",
+    "positions-rows",
+    "positions-short",
+]
+
+
 def test_norm_rope_accepts_the_reference_inputs(qsa, monkeypatch):
     launches = []
     monkeypatch.setattr(qsa, "_qsa_norm_rope", _Launcher(launches))
-    assert qsa.qsa_norm_rope(**_norm_rope_args(qsa)) is None
+    assert qsa.qsa_norm_rope_store_rows(**_norm_rope_args(qsa)) is None
     args = _norm_rope_args(qsa)
     del args["cache"], args["slots"]
     assert qsa.qsa_norm_rope(**args).shape == (TOKENS, HEADS, DIM)
@@ -108,11 +128,24 @@ def test_norm_rope_accepts_the_reference_inputs(qsa, monkeypatch):
 
 
 @pytest.mark.parametrize("case", list(NORM_ROPE_CASES))
+def test_norm_rope_store_rows_refuses_before_launching(qsa, monkeypatch, case):
+    override, message = NORM_ROPE_CASES[case]
+    launches = []
+    monkeypatch.setattr(qsa, "_qsa_norm_rope", _Launcher(launches))
+    args = _norm_rope_args(qsa)
+    args.update(override)
+    with pytest.raises(ValueError, match=message):
+        qsa.qsa_norm_rope_store_rows(**args)
+    assert not launches
+
+
+@pytest.mark.parametrize("case", DENSE_CASES)
 def test_norm_rope_refuses_before_launching(qsa, monkeypatch, case):
     override, message = NORM_ROPE_CASES[case]
     launches = []
     monkeypatch.setattr(qsa, "_qsa_norm_rope", _Launcher(launches))
     args = _norm_rope_args(qsa)
+    del args["cache"], args["slots"]
     args.update(override)
     with pytest.raises(ValueError, match=message):
         qsa.qsa_norm_rope(**args)
@@ -132,11 +165,11 @@ class _Launcher:
         return lambda *args, **kwargs: self.launches.append(grid)
 
 
-def _fp8(qsa, *shape):
-    return torch.zeros(*shape).to(qsa.FP8_DTYPE)
+def _fp8(modules, *shape):
+    return torch.zeros(*shape).to(modules.qsa.FP8_DTYPE)
 
 
-def _prologue_args(qsa):
+def _prologue_args(modules):
     """An FP8 decode step that passes every check: q / k / v sliced from one
     packed projection output, as `forward` hands them over."""
     qkv = torch.zeros(TOKENS, 2 * HEADS * DIM + 2 * KV_HEADS * DIM)
@@ -149,18 +182,17 @@ def _prologue_args(qsa):
         "q_weight": torch.zeros(DIM, dtype=torch.bfloat16),
         "k_weight": torch.zeros(DIM, dtype=torch.bfloat16),
         "eps": 1e-6,
-        "add_unit_offset": True,
         "rotary_emb": _rope(),
         "positions": _positions(),
         "slots": torch.arange(TOKENS),
-        "k_cache": _fp8(qsa, PAGES, PAGE, KV_HEADS, DIM),
+        "k_cache": _fp8(modules, PAGES, PAGE, KV_HEADS, DIM),
         "k_scale": torch.zeros(PAGES, PAGE, KV_HEADS),
-        "v_cache": _fp8(qsa, PAGES, PAGE, KV_HEADS, DIM),
+        "v_cache": _fp8(modules, PAGES, PAGE, KV_HEADS, DIM),
         "v_scale": torch.zeros(PAGES, PAGE, KV_HEADS),
     }
 
 
-def _prologue_cases(qsa):
+def _prologue_cases(modules):
     bf16 = torch.bfloat16
     return {
         "q-not-2d": (
@@ -205,26 +237,34 @@ def _prologue_cases(qsa):
             },
             "writes an FP8 K/V cache",
         ),
+        # An FP8 K cache beside a BF16 V cache.
+        "bf16-v-cache": (
+            {
+                "v_cache": torch.zeros(PAGES, PAGE, KV_HEADS, DIM, dtype=bf16),
+                "v_scale": None,
+            },
+            "writes an FP8 K/V cache",
+        ),
         "cache-not-4d": (
             {
-                "k_cache": _fp8(qsa, PAGES * PAGE, KV_HEADS, DIM),
-                "v_cache": _fp8(qsa, PAGES * PAGE, KV_HEADS, DIM),
+                "k_cache": _fp8(modules, PAGES * PAGE, KV_HEADS, DIM),
+                "v_cache": _fp8(modules, PAGES * PAGE, KV_HEADS, DIM),
             },
             "K/V caches must be",
         ),
         "cache-dim": (
             {
-                "k_cache": _fp8(qsa, PAGES, PAGE, KV_HEADS, DIM + 1),
-                "v_cache": _fp8(qsa, PAGES, PAGE, KV_HEADS, DIM + 1),
+                "k_cache": _fp8(modules, PAGES, PAGE, KV_HEADS, DIM + 1),
+                "v_cache": _fp8(modules, PAGES, PAGE, KV_HEADS, DIM + 1),
             },
             "K/V caches must be",
         ),
         "cache-strided-dim": (
-            {"k_cache": _fp8(qsa, PAGES, PAGE, KV_HEADS, 2 * DIM)[..., ::2]},
+            {"k_cache": _fp8(modules, PAGES, PAGE, KV_HEADS, 2 * DIM)[..., ::2]},
             "K/V caches must be",
         ),
         "v-cache-shape": (
-            {"v_cache": _fp8(qsa, PAGES + 1, PAGE, KV_HEADS, DIM)},
+            {"v_cache": _fp8(modules, PAGES + 1, PAGE, KV_HEADS, DIM)},
             "K/V caches must be",
         ),
         "k-scale-shape": (
@@ -245,7 +285,7 @@ def _prologue_cases(qsa):
         ),
         # Same shapes, another page stride: the kernel addresses V with K's.
         "v-cache-layout": (
-            {"v_cache": _fp8(qsa, PAGES, PAGE, KV_HEADS, 2 * DIM)[..., :DIM]},
+            {"v_cache": _fp8(modules, PAGES, PAGE, KV_HEADS, 2 * DIM)[..., :DIM]},
             "share a layout",
         ),
         "v-scale-layout": (
@@ -267,6 +307,7 @@ CASE_NAMES = [
     "q-weight",
     "k-weight",
     "bf16-cache",
+    "bf16-v-cache",
     "cache-not-4d",
     "cache-dim",
     "cache-strided-dim",
@@ -281,21 +322,21 @@ CASE_NAMES = [
 ]
 
 
-def test_prologue_accepts_the_reference_inputs(qsa, monkeypatch):
+def test_prologue_accepts_the_reference_inputs(modules, qsa, monkeypatch):
     launches = []
     monkeypatch.setattr(qsa, "_qsa_gqa_prologue_fp8", _Launcher(launches))
-    out = qsa.qsa_gqa_prologue_fp8(**_prologue_args(qsa))
+    out = qsa.qsa_gqa_prologue_fp8(**_prologue_args(modules))
     assert out.shape == (TOKENS, HEADS, DIM)
     assert launches == [(TOKENS, HEADS + KV_HEADS)]
-    assert sorted(_prologue_cases(qsa)) == sorted(CASE_NAMES)
+    assert sorted(_prologue_cases(modules)) == sorted(CASE_NAMES)
 
 
 @pytest.mark.parametrize("case", CASE_NAMES)
-def test_prologue_refuses_before_launching(qsa, monkeypatch, case):
-    override, message = _prologue_cases(qsa)[case]
+def test_prologue_refuses_before_launching(modules, qsa, monkeypatch, case):
+    override, message = _prologue_cases(modules)[case]
     launches = []
     monkeypatch.setattr(qsa, "_qsa_gqa_prologue_fp8", _Launcher(launches))
-    args = _prologue_args(qsa)
+    args = _prologue_args(modules)
     args.update(override)
     with pytest.raises(ValueError, match=message):
         qsa.qsa_gqa_prologue_fp8(**args)

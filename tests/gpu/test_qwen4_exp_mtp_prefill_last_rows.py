@@ -63,7 +63,9 @@ def _attention(qkv_weight, caches):
     indexer.index_head_dim, indexer.token_topk = INDEX_HEAD_DIM, 2048
     indexer.compress_ratio = RATIO
     indexer.rotary_emb = _rope(INDEX_HEAD_DIM)
-    indexer.fused_norm_rope = qsa_attention.qsa_norm_rope_supported(indexer.rotary_emb)
+    indexer.is_norm_rope_fused = qsa_attention.qsa_norm_rope_supported(
+        indexer.rotary_emb
+    )
     for name in ("q_layernorm", "k_layernorm"):
         norm = GemmaRMSNorm(INDEX_HEAD_DIM).to(device=DEVICE, dtype=torch.bfloat16)
         setattr(indexer, name, norm)
@@ -80,7 +82,6 @@ def _attention(qkv_weight, caches):
     norms = [
         GemmaRMSNorm(HEAD_DIM).to(device=DEVICE, dtype=torch.bfloat16) for _ in range(2)
     ]
-    layer.q_norm, layer.k_norm = norms
     layer.qk_norm = DualRMSNorm(*norms, HEADS, 1, HEAD_DIM, prefix="qk_norm")
     layer.rotary_emb = _rope(HEAD_DIM)
     layer._unit_scale = torch.ones(1, dtype=torch.float32, device=DEVICE)

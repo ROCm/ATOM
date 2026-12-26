@@ -181,7 +181,7 @@ def test_qsa_rope_cache_matches_implicit_positions(monkeypatch, qsa_rope, is_dra
     indexer.index_n_heads, indexer.index_kv_heads, indexer.index_head_dim = 4, 1, 128
     indexer.token_topk, indexer.compress_ratio = 2048, ratio
     indexer.rotary_emb = qsa_rope
-    indexer.fused_norm_rope = qsa_attention.qsa_norm_rope_supported(qsa_rope)
+    indexer.is_norm_rope_fused = qsa_attention.qsa_norm_rope_supported(qsa_rope)
     indexer.q_layernorm = GemmaRMSNorm(128).to(device=device, dtype=torch.bfloat16)
     indexer.k_layernorm = GemmaRMSNorm(128).to(device=device, dtype=torch.bfloat16)
     # Supply packed projection output; exercise the real norm/RoPE/cache/selection.

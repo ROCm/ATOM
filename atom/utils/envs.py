@@ -1431,14 +1431,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # compression group, so a page keeps a window of this many rows (token t
     # in row t % window) instead of one row a token; 0 keeps every token.
     "ATOM_QSA_RAW_WINDOW": lambda: _int_env("ATOM_QSA_RAW_WINDOW", 16),
-    # Qwen QSA decode with an FP8 KV cache: the Gemma RMSNorm of the Q / K
-    # heads, mRoPE and the FP8 K/V cache write in one launch
-    # (`qsa_gqa_prologue_fp8`) instead of three.
-    "ATOM_QSA_GQA_PROLOGUE": lambda: _flag_env("ATOM_QSA_GQA_PROLOGUE", "1"),
-    # Qwen QSA indexer: the Gemma RMSNorm + mRoPE of the index Q, and of the
-    # pooled keys with their store into the BF16 compressed key cache, in one
-    # launch each (`qsa_norm_rope`).
-    "ATOM_QSA_INDEXER_NORM_ROPE": lambda: _flag_env("ATOM_QSA_INDEXER_NORM_ROPE", "1"),
     # Qwen3.8-Flash-Next under TP: forwards with at least this many tokens
     # (eager prefill) keep the hyper-connection residual streams token-sharded
     # across the TP ranks (reduce-scatter + all-gather instead of all-reduce),

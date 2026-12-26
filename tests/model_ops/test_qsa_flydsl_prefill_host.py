@@ -287,8 +287,7 @@ def test_forward_selects_into_the_kernel_buffer(modules, flydsl, monkeypatch, sh
                 torch.arange(h.shape[0], dtype=torch.float32)[:, None],
                 None,
             ),
-            normalize_compressed_keys=lambda pooled, first: None,
-            fused_norm_rope=False,
+            store_compressed_keys=lambda *args: None,
         ),
         q_size=q_size,
         kv_size=kv_size,
@@ -305,17 +304,11 @@ def test_forward_selects_into_the_kernel_buffer(modules, flydsl, monkeypatch, sh
         qk_norm=lambda q, k: (q, k),
         o_proj=lambda x: x,
         _store_kv=lambda key, value, slots: None,
-        fused_gqa_prologue=False,
+        is_gqa_prologue_fused=False,
         # Sequence-parallel rows exist only at TP > 1, which records nothing.
         may_take_region=not sharded,
     )
-    for name in (
-        "_core",
-        "_core_rows",
-        "_gqa_prologue",
-        "_select_tokens",
-        "_flydsl_attention",
-    ):
+    for name in ("_core", "_core_rows", "_select_tokens", "_flydsl_attention"):
         setattr(layer, name, getattr(qa.Qwen4ExpAttention, name).__get__(layer))
 
     def native(*args, **kwargs):
@@ -402,10 +395,8 @@ def test_bind_caches_decides_the_raw_window_once(modules, raw_rows_per_page, win
     """`bind_caches` fixes the page size and whether the raw cache keeps a
     window (fewer rows than the page's tokens) for `_select_tokens`; unbound
     caches (`release_kv_pools`) reset both."""
-    # BF16 caches: no fused GQA prologue, whatever the norm and RoPE.
-    layer = SimpleNamespace(
-        indexer=SimpleNamespace(compress_ratio=4), rotary_emb=None, q_norm=None
-    )
+    # No RoPE and BF16 caches: no fused GQA prologue.
+    layer = SimpleNamespace(indexer=SimpleNamespace(compress_ratio=4), rotary_emb=None)
     caches = (None, None, None, None)
     if raw_rows_per_page is not None:
         caches = (

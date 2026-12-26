@@ -350,6 +350,7 @@ class _ForwardLayer:
     num_heads, num_kv_heads, head_dim = H, 1, D
     q_size, kv_size = H * D, D
     rotary_emb = None
+    is_gqa_prologue_fused = False
 
     def __init__(self, may_take_region=True):
         self.may_take_region = may_take_region
@@ -374,15 +375,8 @@ class _ForwardLayer:
         self.cores.append((query, key, value, hidden_states, positions, rows))
         return torch.ones_like(query)
 
-    def _gqa_prologue(self, q, k, value, positions, num_tokens):
-        return None
-
-    def _core_rows(
-        self, query, key, value, hidden_states, positions, rows=None, kv_stored=False
-    ):
-        self.direct.append(
-            (query, key, value, hidden_states, positions, rows, kv_stored)
-        )
+    def _core_rows(self, query, key, value, hidden_states, positions, rows=None):
+        self.direct.append((query, key, value, hidden_states, positions, rows))
         return torch.ones_like(query)
 
 
@@ -481,14 +475,21 @@ def test_a_qsa_layer_that_cannot_record_calls_its_core_directly(
     assert torch.equal(out, torch.ones(8, H * D))
 
 
-@pytest.mark.parametrize("rows", [None, "shard"])
-def test_a_fused_decode_prologue_hands_its_query_to_the_core(monkeypatch, m, rows):
+@pytest.mark.parametrize(
+    "rows, is_fused, asks",
+    [(None, True, True), ("shard", True, False), (None, False, False)],
+    ids=["fused", "row-cut", "never-fused"],
+)
+def test_a_fused_decode_prologue_hands_its_query_to_the_core(
+    monkeypatch, m, rows, is_fused, asks
+):
     """When `_gqa_prologue` normed, rotated and stored a step (a decode with
-    an FP8 KV cache), `forward` hands its query to `_core_rows` with no key
-    and `kv_stored`, and runs neither the separate norm nor mRoPE. A
-    sequence-parallel row cut never asks for the prologue."""
+    an FP8 KV cache), `forward` hands its query to `_core_rows` with no key,
+    and runs neither the separate norm nor mRoPE. A sequence-parallel row cut,
+    and a layer `bind_caches` did not fuse, never ask for the prologue."""
     _qsa_forward_step(monkeypatch, m, "eager")
     layer = _ForwardLayer(may_take_region=False)
+    layer.is_gqa_prologue_fused = is_fused
     fused = torch.full((8, H, D), 3.0)
     asked = []
 
@@ -500,19 +501,19 @@ def test_a_fused_decode_prologue_hands_its_query_to_the_core(monkeypatch, m, row
         raise AssertionError("the separate norm / mRoPE ran")
 
     layer._gqa_prologue = prologue
-    if rows is None:
+    if asks:
         layer.qk_norm = separate
         monkeypatch.setattr(m.qsa, "qsa_apply_mrope", separate)
     hidden, positions = torch.randn(8, 2 * D), torch.arange(8)
     m.qsa.Qwen4ExpAttention.forward(layer, positions, hidden, rows=rows)
 
     (core,) = layer.direct
-    if rows is None:
+    if asks:
         assert asked == [8]
-        assert core[0] is fused and core[1] is None and core[6] is True
+        assert core[0] is fused and core[1] is None
     else:
         assert not asked
-        assert core[1] is not None and core[6] is False
+        assert core[1] is not None
     assert core[2].shape == (8, 1, D)
 
 
