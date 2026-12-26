@@ -10,7 +10,6 @@ from aiter import topk_select
 from aiter.dist.parallel_state import get_tp_group
 from torch import nn
 
-from atom.model_ops.spec_sampling.sparse_q_store import num_q_candidates_for
 from atom.model_ops.spec_sampling.verify.ratio_verify import (
     RatioVerifySpec,
     ratio_verify,
@@ -174,7 +173,8 @@ class RejectionSampler(nn.Module):
         device,
         spec: RatioVerifySpec,
         vocab_shard_counts: tuple[int, ...] = (1,),
-        num_q_candidates: int | None = None,
+        *,
+        num_q_candidates: int,
     ) -> None:
         """Arm the probability-ratio verify for up to ``max_bs`` requests of
         ``num_spec_steps`` drafts over ``vocab_size`` ids, a token's logits
@@ -183,10 +183,11 @@ class RejectionSampler(nn.Module):
         allocate its scratch before the KV cache is sized, so the budget and
         the profiling run see it and no verify allocates, and compile every
         build a verify of ``logits_dtype`` at the store's ``num_q_candidates``
-        can launch: its q rows' width, which keys the chain's builds (None:
-        DSpark's, `num_q_candidates_for`; DFlash2 stores its selector's
-        top-k). `warmup_ratio_verify` builds each filter variant and vocab
-        shard count, the statistics at every share. The draft's ``spec`` fixes the
+        can launch: its q rows' width, which keys the chain's builds, read
+        from the draft's q store, the one place that sizes it (DSpark's
+        `num_q_candidates_for`, DFlash2's selector top-k).
+        `warmup_ratio_verify` builds each filter variant and vocab shard
+        count, the statistics at every share. The draft's ``spec`` fixes the
         rule and conditional acceptance rates for warmup and serving. No warmup
         or capture forward verifies, so without this the first sampled verify
         would compile.
@@ -195,8 +196,6 @@ class RejectionSampler(nn.Module):
         self._ratio_scratch = ratio_verify_scratch(
             max_bs, num_spec_steps, vocab_size, device, vocab_shard_counts
         )
-        if num_q_candidates is None:
-            num_q_candidates = num_q_candidates_for(vocab_size)
         warmup_ratio_verify(
             num_spec_steps,
             vocab_size,
