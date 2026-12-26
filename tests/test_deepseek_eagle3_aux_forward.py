@@ -6,7 +6,8 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 
 import torch
 from aiter_stub import atom_under_stubs
@@ -35,7 +36,10 @@ def test_deepseek_target_aux_taps_feed_eagle3_draft_forward(
         reduced.append(value.clone())
         return value + 1000
 
-    monkeypatch.setattr(deepseek, "tensor_model_parallel_all_reduce", all_reduce)
+    # The TP all-reduce `materialize_aux_hidden_state` imports when it reduces.
+    communication_op = ModuleType("aiter.dist.communication_op")
+    communication_op.tensor_model_parallel_all_reduce = all_reduce
+    monkeypatch.setitem(sys.modules, "aiter.dist.communication_op", communication_op)
     monkeypatch.setattr(
         deepseek,
         "get_pp_group",
