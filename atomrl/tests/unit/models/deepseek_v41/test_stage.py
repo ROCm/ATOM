@@ -390,3 +390,21 @@ def test_release_quantization_takes_fp8_inputs_exactly_where_the_release_stores_
     assert any("shared_experts" in n for n in act) and any(
         ".experts.0.w2" in n for n in act
     )
+
+
+def test_a_forward_in_inference_mode_does_not_break_the_training_after_it(model):
+    """The rotary table and the E2M1 grid outlive the forward that made them, and autograd refuses
+    an inference tensor."""
+    model_module._freqs_cis_on.cache_clear()
+    ops._e2m1_grid.cache_clear()
+    ids = _ids(5)
+    with torch.inference_mode():
+        model(ids)
+    attn = next(iter(model.layers.values())).attn
+    kept = attn.freqs(SEQLEN, ids.device)
+
+    _backward(model(ids), 6)
+
+    assert attn.freqs(SEQLEN, ids.device) is kept
+    assert not kept.is_inference()
+    assert not any(t.is_inference() for t in ops._e2m1_grid(ids.device))

@@ -42,6 +42,11 @@ def test_the_plan_evens_the_ranks_and_fills_every_slot(slots):
         assert phys[0] == (e // 48) * (48 + slots) + e % 48  # its own slot first
 
 
+def test_a_slot_left_over_takes_the_ranks_own_least_busy_expert():
+    plan = plan_replicas([90, 1, 2, 3, 40, 1, 2, 3], ep=2, slots=2)
+    assert plan.hosted[1] == (0, 5)  # expert 0's replica, then its own least busy
+
+
 def test_eight_slots_bring_the_busiest_rank_near_the_mean():
     counts = _skewed_counts()
     after = _rank_load(counts, plan_replicas(counts, ep=8, slots=8))

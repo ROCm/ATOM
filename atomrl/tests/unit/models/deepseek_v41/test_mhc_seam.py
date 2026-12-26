@@ -5,6 +5,8 @@
 """The log-prob forward through ATOM's delayed-mHC seams (`ops.LOGPROB_MHC`), on the tiny config,
 on CPU: the seam is replaced by its contract in this model's own arithmetic."""
 
+import weakref
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -198,14 +200,19 @@ def test_the_packed_hc_fn_follows_the_weight(seams):
 
 def test_a_packed_hc_fn_goes_to_the_seam_with_its_flag(monkeypatch):
     """As ATOM packs at the release's width: the seam takes the packed weight for the fp32 one."""
-    calls, fns = [], []
+    calls, fns, packed = [], [], []
     contract = _contract(calls)
+
+    def pack(fn):
+        out = fn.bfloat16()
+        packed.append(weakref.ref(out))
+        return out
 
     def seam(residual, pre_mix, fn, *args, w_preshuffle_bf16, **kwargs):
         fns.append((fn.dtype, w_preshuffle_bf16))
         return contract(residual, pre_mix, fn.float(), *args, **kwargs)
 
-    monkeypatch.setattr(ops, "_atom_mhc_seam", lambda: (seam, lambda fn: fn.bfloat16()))
+    monkeypatch.setattr(ops, "_atom_mhc_seam", lambda: (seam, pack))
     model, ids = _model(), _ids(8)
     with torch.no_grad():
         for block in model.layers.values():  # weights the packing keeps
@@ -218,6 +225,8 @@ def test_a_packed_hc_fn_goes_to_the_seam_with_its_flag(monkeypatch):
 
     assert fns == [(torch.bfloat16, True)] * (2 * len(model.layers))
     assert torch.equal(got, want)
+    # no copy of a weight outlives the forward-only block
+    assert len(packed) == 2 * len(model.layers) and not any(r() for r in packed)
 
 
 def test_a_weight_written_through_data_is_packed_again(seams):

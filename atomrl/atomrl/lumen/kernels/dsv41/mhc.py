@@ -98,9 +98,9 @@ def _mix_pre_fwd_kernel(
 
 
 @triton.jit
-def _mix_offsets(rows, HC: tl.constexpr):
-    """Each block of positions' pre, post and comb columns of a [.., MIX] row: [BM, HC] twice and
-    [BM, HC, HC], with the masks to load them."""
+def _mix_offsets(HC: tl.constexpr):
+    """The pre, post and comb columns of a [.., MIX] row, to broadcast over a block of positions:
+    [1, HC] twice and [1, HC, HC]."""
     c = tl.arange(0, HC)
     ij = c[None, :, None] * HC + c[None, None, :]
     return c[None, :], HC + c[None, :], 2 * HC + ij
@@ -108,7 +108,7 @@ def _mix_offsets(rows, HC: tl.constexpr):
 
 @triton.jit
 def _load_mixes(ptr, rows, rmask, MIX: tl.constexpr, HC: tl.constexpr):
-    o_pre, o_post, o_comb = _mix_offsets(rows, HC)
+    o_pre, o_post, o_comb = _mix_offsets(HC)
     m_pre = tl.load(ptr + rows[:, None] * MIX + o_pre, mask=rmask[:, None], other=0.0)
     m_post = tl.load(ptr + rows[:, None] * MIX + o_post, mask=rmask[:, None], other=0.0)
     m_comb = tl.load(
@@ -178,7 +178,7 @@ def _split_fwd_kernel(
     m_pre = m_pre * rs[:, None]
     m_post = m_post * rs[:, None]
     m_comb = m_comb * rs[:, None, None]
-    o_pre, o_post, o_comb = _mix_offsets(rows, HC)
+    o_pre, o_post, o_comb = _mix_offsets(HC)
     tl.store(mix_ptr + rows[:, None] * MIX + o_pre, m_pre, mask=rmask[:, None])
     tl.store(mix_ptr + rows[:, None] * MIX + o_post, m_post, mask=rmask[:, None])
     tl.store(
@@ -445,10 +445,6 @@ def _splits(d, bd, splits):
     raise ValueError(f"hc_mix_pre takes D a multiple of {bd}, got {d}")
 
 
-def _grad_or_zeros(grad, like):
-    return torch.zeros_like(like) if grad is None else grad.float().contiguous()
-
-
 class _MixPre(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, pre_mix, fn, scale, base, norm_eps, hc_eps, iters):
@@ -523,18 +519,8 @@ class _MixPre(torch.autograd.Function):
         x, pre_mix, fn, scale, base, mixes, rs = ctx.saved_tensors
         b, s, hc, d = x.shape
         n, mix = mixes.shape
-        like = pre_mix
-        dpre, dpost = _grad_or_zeros(dpre, like), _grad_or_zeros(dpost, like)
-        dcomb = (
-            torch.zeros(b, s, hc, hc, device=x.device)
-            if dcomb is None
-            else dcomb.float().contiguous()
-        )
-        dout = (
-            torch.zeros(b, s, d, device=x.device, dtype=x.dtype)
-            if dout is None
-            else dout.contiguous()
-        )
+        dpre, dpost, dcomb = (g.float().contiguous() for g in (dpre, dpost, dcomb))
+        dout = dout.contiguous()
         dmix = torch.empty_like(mixes)
         dz = torch.empty_like(mixes)
         bm, warps = SPLIT_CONFIG

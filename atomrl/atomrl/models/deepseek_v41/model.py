@@ -89,7 +89,6 @@ class RMSNorm(nn.Module):
         return (self.weight * x).to(dtype)
 
 
-@lru_cache(8)
 def precompute_freqs_cis(
     dim, seqlen, original_seq_len, base, factor, beta_fast, beta_slow
 ) -> Tensor:
@@ -112,6 +111,15 @@ def precompute_freqs_cis(
         freqs = freqs / factor * (1 - smooth) + freqs * smooth
     freqs = torch.outer(torch.arange(seqlen), freqs)
     return torch.polar(torch.ones_like(freqs), freqs)
+
+
+@lru_cache(8)
+def _freqs_cis_on(device: torch.device, *args) -> Tensor:
+    """`precompute_freqs_cis(*args)` kept on `device`, so that a forward copies nothing from host
+    memory."""
+    # an inference tensor could not be used by a later forward that autograd records
+    with torch.inference_mode(False):
+        return precompute_freqs_cis(*args).to(device)
 
 
 def rotate(
@@ -363,7 +371,7 @@ class Attention(nn.Module):
 
     def freqs(self, seqlen: int, device) -> Tensor:
         dim, orig, theta, factor, bf, bs = self._rope
-        return precompute_freqs_cis(dim, seqlen, orig, theta, factor, bf, bs).to(device)
+        return _freqs_cis_on(device, dim, seqlen, orig, theta, factor, bf, bs)
 
     def forward(self, x: Tensor, shared: SharedAttention) -> Tensor:
         bsz, seqlen, _ = x.size()
@@ -543,8 +551,6 @@ class Block(nn.Module):
         self.hc_ffn_base = nn.Parameter(torch.empty(mix_hc, dtype=torch.float32))
         self.hc_attn_scale = nn.Parameter(torch.empty(3, dtype=torch.float32))
         self.hc_ffn_scale = nn.Parameter(torch.empty(3, dtype=torch.float32))
-        # side -> (what the weight was packed at, the seam's packed hc_fn)
-        self._hc_packed: dict[str, tuple] = {}
 
     def hc_mixes(self, x: Tensor, fn: Tensor, scale: Tensor, base: Tensor):
         x = x.flatten(2).float()
@@ -642,13 +648,10 @@ class Block(nn.Module):
         comb)`, with the post `owed` by the sublayer before folded in first."""
         seam, pack = ops._atom_mhc_seam()
         fn = getattr(self, f"hc_{side}_fn")
-        # An optimizer may write the weight through `.data`, which leaves its version as it was.
-        key = (fn.data_ptr(), fn._version, ops.FORWARD_ONLY_ENTRIES)
-        cached = self._hc_packed.get(side)
-        if cached is None or cached[0] != key:
-            cached = (key, pack(fn.detach().contiguous()))
-            self._hc_packed[side] = cached
-        packed = cached[1]
+        key = (id(self), side, fn._version)
+        if key not in ops.FORWARD_ONLY_CACHE:
+            ops.FORWARD_ONLY_CACHE[key] = pack(fn.detach().contiguous())
+        packed = ops.FORWARD_ONLY_CACHE[key]
         return seam(
             residual,
             pre_mix,
@@ -722,13 +725,10 @@ class _Unpack(torch.autograd.Function):
         return h, packed[..., -width:].contiguous().view(torch.float32).squeeze(-1)
 
     @staticmethod
-    def backward(ctx, grad_h: Tensor | None, grad_pre: Tensor | None):
-        device = (grad_h if grad_h is not None else grad_pre).device
-        out = torch.zeros(ctx.shape, dtype=ctx.dtype, device=device)
-        if grad_h is not None:
-            out[..., : -ctx.width] = grad_h
-        if grad_pre is not None:
-            out[..., -ctx.width :] = grad_pre.float().unsqueeze(-1).view(ctx.dtype)
+    def backward(ctx, grad_h: Tensor, grad_pre: Tensor):
+        out = grad_h.new_empty(ctx.shape, dtype=ctx.dtype)
+        out[..., : -ctx.width] = grad_h
+        out[..., -ctx.width :] = grad_pre.float().unsqueeze(-1).view(ctx.dtype)
         return out
 
 

@@ -2,8 +2,9 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""`MegatronMoE` on Megatron's own MoE layer, on one GPU: replayed routes (R3), expert replicas, and
-LoRA on the routed experts."""
+"""`MegatronMoE` on Megatron's own MoE layer. On one GPU: the router's ties, replayed routes (R3),
+expert replicas, LoRA on the routed experts, and a stage built with `megatron_ffn`. On two: EP 2
+against the reference MoE."""
 
 import socket
 
@@ -104,6 +105,93 @@ def test_replaying_the_picked_experts_reproduces_the_forward_and_other_experts_d
         assert not torch.equal(others, natural)
     finally:
         RouterReplay.clear_global_router_replay_instances()
+
+
+def test_the_router_gives_tied_scores_to_the_lowest_experts(one_rank, monkeypatch):
+    from megatron.core.transformer.moe.router_replay import (
+        RouterReplay,
+        RouterReplayAction,
+    )
+
+    topk = torch.topk
+
+    def last_first(input, k, dim=-1, largest=True, sorted=True):
+        # a torch.topk that breaks ties the other way: which way torch goes is unspecified
+        values, indices = topk(input.flip(dim), k, dim=dim, largest=largest)
+        return torch.return_types.topk((values, input.size(dim) - 1 - indices))
+
+    RouterReplay.clear_global_router_replay_instances()
+    try:
+        cfg, moe = _moe(
+            moe_enable_routing_replay=True, freeze_e_score_correction_bias=True
+        )
+        with torch.no_grad():
+            moe.layer.router.weight.zero_()  # every expert scores the same
+        replay = moe.layer.router.router_replay
+        replay.router_replay_action = RouterReplayAction.RECORD
+        monkeypatch.setattr(torch, "topk", last_first)
+        with torch.no_grad():
+            moe(_x(cfg, tokens=16))
+        picked = replay.recorded_topk_idx.sort(-1).values
+        lowest = torch.arange(cfg.n_activated_experts, device="cuda")
+        assert torch.equal(picked, lowest.expand_as(picked))
+    finally:
+        RouterReplay.clear_global_router_replay_instances()
+
+
+def test_a_stage_of_megatron_moes_takes_adapters_on_both_kinds_of_expert(one_rank):
+    from atomrl.models.deepseek_v41 import lora
+    from atomrl.models.deepseek_v41.megatron_moe import (
+        MegatronMoE,
+        megatron_ffn,
+        moe_config,
+    )
+    from atomrl.models.deepseek_v41.model import DSV41Stage
+
+    from tests.unit.models.deepseek_v41.test_model_vs_reference import (
+        _config,
+        _token_map,
+    )
+    from tests.unit.models.deepseek_v41.test_stage import _rows
+
+    cfg = _config(_rows())
+    tfcfg = moe_config(
+        cfg,
+        ep=1,
+        deterministic_mode=True,
+        gradient_accumulation_fusion=False,
+        perform_initialization=True,
+    )
+    last = cfg.n_layers - 1
+    token_map = torch.tensor(_token_map())
+    stage = DSV41Stage(cfg, token_map=token_map, ffn=megatron_ffn(tfcfg)).to("cuda")
+    assert all(isinstance(b.ffn, MegatronMoE) for b in stage.layers.values())
+    shared = tuple(f"ffn.shared_experts.{w}" for w in ("w1", "w2", "w3"))
+    spec = lora.LoRASpec(
+        rank=8,
+        alpha=16,
+        targets=(*shared, lora.ROUTED_EXPERTS),
+        layers=(last, last + 1),
+        merge=False,
+    )
+
+    lora.attach(stage, spec)
+
+    moe = stage.layers[str(last)].ffn
+    fc1 = moe.layer.shared_experts.linear_fc1
+    assert moe.layer.experts.lora.prefix == f"layers.{last}.ffn.experts"
+    g = torch.Generator().manual_seed(5)
+    x = _x(cfg)
+    with torch.no_grad():
+        before = moe(x)
+        b = fc1.lora_w1.lora_B.weight
+        b.copy_(0.05 * torch.randn(b.shape, generator=g))
+        assert not torch.equal(moe(x), before)  # the adapter is in the forward
+    moe(x).float().sum().backward()
+    trained = {n for n, p in stage.named_parameters() if p.grad is not None}
+    assert trained and all(".lora" in n for n in trained)
+    assert any("shared_experts" in n for n in trained)
+    assert any(".experts." in n for n in trained)
 
 
 def _moe(replicas=None, **overrides):

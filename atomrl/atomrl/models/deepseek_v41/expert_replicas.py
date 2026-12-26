@@ -69,8 +69,8 @@ def plan_replicas(counts, ep: int, slots: int) -> ReplicaPlan:
     over all ranks: again and again, the busiest copy on the busiest rank gets one more copy on the
     least busy rank that has a free slot and no copy of it, an expert's tokens split evenly over
     its copies. It stops at the first one that has no rank to go to or would not lower the busiest
-    rank's load, though another expert might. A slot left over takes the least busy expert of its
-    rank's own, so every slot holds some expert's weights."""
+    rank's load, though another expert might. The slots left over take the least busy
+    experts of their rank's own, so every slot holds some expert's weights."""
     counts = [
         float(c) for c in (counts.tolist() if hasattr(counts, "tolist") else counts)
     ]
@@ -103,8 +103,8 @@ def plan_replicas(counts, ep: int, slots: int) -> ReplicaPlan:
         hosted[target].append(e)
     for r in range(ep):
         own = sorted(range(r * n_local, (r + 1) * n_local), key=lambda e: counts[e])
-        while len(hosted[r]) < slots:
-            hosted[r].append(own[len(hosted[r]) % n_local])
+        left = slots - len(hosted[r])
+        hosted[r] += [own[i % n_local] for i in range(left)]
     return ReplicaPlan(n, ep, slots, tuple(tuple(h) for h in hosted))
 
 

@@ -13,6 +13,7 @@ quantization as fake quantization with a straight-through gradient.
 from __future__ import annotations
 
 import contextlib
+from functools import lru_cache
 
 import torch
 from torch import Tensor
@@ -51,10 +52,18 @@ def fp8_fake_quant(x: Tensor, block_size: int = 32, pow2_scale: bool = True) -> 
     return (q * scale).flatten(-2).to(x.dtype)
 
 
+@lru_cache(8)
+def _e2m1_grid(device: torch.device) -> tuple[Tensor, Tensor]:
+    """The non-negative E2M1 values and the midpoints between them, on `device`."""
+    # an inference tensor could not be used by a later forward that autograd records
+    with torch.inference_mode(False):
+        grid = torch.tensor(_E2M1_GRID, dtype=torch.float32, device=device)
+        return grid, (grid[1:] + grid[:-1]) / 2
+
+
 def round_e2m1(x: Tensor) -> Tensor:
     """Round fp32 values already inside [-6, 6] to the nearest E2M1 value, ties to even."""
-    grid = torch.tensor(_E2M1_GRID, dtype=torch.float32, device=x.device)
-    mids = (grid[1:] + grid[:-1]) / 2
+    grid, mids = _e2m1_grid(x.device)
     a = x.abs()
     idx = torch.bucketize(a, mids)  # a == mids[k] lands on k, i.e. rounds down
     at_tie = a == mids[idx.clamp(max=mids.numel() - 1)]
@@ -210,8 +219,9 @@ def linear_f32(x: Tensor, weight: Tensor) -> Tensor:
 # checkpoint it runs without autograd too, and its backward recomputes with this one.
 LOGPROB_ATTENTION = "reference"
 _FORWARD_ONLY = False
-# How many `forward_only(True)` were entered: no weight changes inside one.
-FORWARD_ONLY_ENTRIES = 0
+# What the current `forward_only` block keeps between its forwards (the packed hc_fn weights); it is
+# dropped when the block ends.
+FORWARD_ONLY_CACHE: dict = {}
 
 # "atom" runs a log-prob forward's hyper-connection seams (the owed post, the mixes and Sinkhorn,
 # the collapse with the carried pre-mix and the sublayer's input RMSNorm) as ATOM's delayed-mHC
@@ -246,13 +256,13 @@ MHC_KERNEL = False
 @contextlib.contextmanager
 def forward_only(enabled: bool):
     """What runs inside computes a result nothing differentiates (the model is in eval mode)."""
-    global _FORWARD_ONLY, FORWARD_ONLY_ENTRIES
-    previous, _FORWARD_ONLY = _FORWARD_ONLY, enabled
-    FORWARD_ONLY_ENTRIES += enabled
+    global _FORWARD_ONLY, FORWARD_ONLY_CACHE
+    previous = _FORWARD_ONLY, FORWARD_ONLY_CACHE
+    _FORWARD_ONLY, FORWARD_ONLY_CACHE = enabled, {}
     try:
         yield
     finally:
-        _FORWARD_ONLY = previous
+        _FORWARD_ONLY, FORWARD_ONLY_CACHE = previous
 
 
 def _atom_sparse_attention_kernel():
