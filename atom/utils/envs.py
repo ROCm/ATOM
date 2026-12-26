@@ -1490,6 +1490,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # and once the group drains every rank still runs up to N-1 dummy rounds
     # before the next sync.
     "ATOM_DP_SYNC_INTERVAL": _dp_sync_interval_env,
+    # DP-attention lockstep guard (off: unchanged). A group prefill tick on
+    # which no rank ran a prefill is not followed by another, so the group
+    # cannot idle every tick waiting for a prefill no rank admits.
+    "ATOM_DP_ROBUST": lambda: (
+        os.getenv("ATOM_DP_ROBUST", "0").lower() in ("1", "true")
+    ),
     # Pure-DP LM head strategy (only active when the model TP group is size 1 and
     # the DP group is size > 1, i.e. pure DP attention on decode; every other
     # case — TP>1, DP off, prefill, ragged/draft rows, or a unified decode above

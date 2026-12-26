@@ -8,6 +8,7 @@ sum (dp_size=1), and inject extra ranks explicitly where alignment matters.
 No GPU / real distributed group needed.
 """
 
+import logging
 from types import SimpleNamespace
 from unittest import mock
 
@@ -1076,3 +1077,71 @@ def test_engine_core_passes_the_ramp_env_to_the_delayer(monkeypatch, raw, armed)
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+class TestDpRobustCompanyTick:
+    """ATOM_DP_ROBUST: a group prefill tick that ran no prefill is not repeated."""
+
+    def _decide(self, d, prefill_ran, kv_high=True):
+        # A peer reports a prefill of 100 tokens, below the fill target: a HOLD,
+        # or a must-fire FIRE when it is KV-high; slot 7 says whether a rank ran
+        # a prefill forward on the previous tick.
+        slots = {0: 1, 1: 100, 3: int(kv_high), 7: int(prefill_ran)}
+        with mock.patch("torch.distributed.all_reduce", _add_rank(slots)):
+            return d.should_allow_prefill(
+                prefillable=False,
+                pending_tokens=0,
+                running_decode_batch=64,
+                prefill_budget=MAX_BATCHED,
+                free_slots=1,
+                probe=lambda: PrefillProbe(True, 0, 0, False),
+                read_kv_usage=lambda: 0.5,
+            )
+
+    @pytest.mark.parametrize("robust", [False, True])
+    def test_no_second_group_tick_without_a_prefill(self, monkeypatch, robust):
+        monkeypatch.setenv("ATOM_DP_ROBUST", "1" if robust else "0")
+        d = make_delayer(dp_size=2)
+        skip_first(d)
+        first = self._decide(d, prefill_ran=True)
+        assert first.allow and first.prefillable_ranks == 1
+        second = self._decide(d, prefill_ran=False)
+        assert second.prefillable_ranks == (0 if robust else 1)
+        # The tick after the empty one may be a group tick again.
+        assert self._decide(d, prefill_ran=False).prefillable_ranks == 1
+
+    def test_a_tick_that_ran_a_prefill_may_be_followed(self, monkeypatch):
+        monkeypatch.setenv("ATOM_DP_ROBUST", "1")
+        d = make_delayer(dp_size=2)
+        skip_first(d)
+        for _ in range(3):
+            assert self._decide(d, prefill_ran=True).prefillable_ranks == 1
+
+    def test_an_empty_group_tick_still_allows_the_next_prefill(self, monkeypatch):
+        """After an empty group tick a prefill may still be admitted; only
+        decode-only ranks stop yielding for it."""
+        monkeypatch.setenv("ATOM_DP_ROBUST", "1")
+        d = make_delayer(dp_size=2)
+        skip_first(d)
+        assert self._decide(d, prefill_ran=True).prefillable_ranks == 1
+        # Slot 7 reports that group tick: it ran no prefill.
+        after = self._decide(d, prefill_ran=False)
+        assert after.allow and after.prefillable_ranks == 0
+
+    def test_a_hold_is_no_group_tick(self, monkeypatch):
+        """A HOLD runs no prefill, so the FIRE after it still counts the
+        prefillable peer, though slot 7 is 0."""
+        monkeypatch.setenv("ATOM_DP_ROBUST", "1")
+        d = make_delayer(dp_size=2, ttft_max_ticks=1000)
+        skip_first(d)
+        hold = self._decide(d, prefill_ran=True, kv_high=False)
+        assert not hold.allow and hold.prefillable_ranks == 1
+        fire = self._decide(d, prefill_ran=False)
+        assert fire.allow and fire.prefillable_ranks == 1
+
+    @pytest.mark.parametrize("robust", [False, True])
+    def test_the_delayer_logs_the_flag(self, monkeypatch, caplog, robust):
+        monkeypatch.setenv("ATOM_DP_ROBUST", "1" if robust else "0")
+        with caplog.at_level(logging.INFO, logger="atom.model_engine.prefill_delayer"):
+            make_delayer(dp_size=2)
+        assert f"dp_robust={robust}" in caplog.text
