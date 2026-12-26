@@ -362,6 +362,11 @@ def test_the_spec_reads_the_engine_config():
         LoRASpec.from_config({"rank": 16, "targets": ["indexer.wq_b"]})
     with pytest.raises(ValueError, match="first, end"):
         LoRASpec.from_config({"rank": 16, "layers": [40, 20]})
+    # an empty list is a mistake, not the default
+    with pytest.raises(ValueError, match="none"):
+        LoRASpec.from_config({"rank": 16, "targets": []})
+    with pytest.raises(ValueError, match="first, end"):
+        LoRASpec.from_config({"rank": 16, "layers": []})
     # attached twice, its delta would be added twice and sent once
     with pytest.raises(ValueError, match="name one twice"):
         LoRASpec.from_config({"rank": 16, "targets": ["attn.wq_a", "attn.wq_a"]})

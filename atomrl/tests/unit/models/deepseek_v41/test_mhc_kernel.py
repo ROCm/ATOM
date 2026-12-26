@@ -9,6 +9,7 @@
 Without a GPU the ops are replaced by their contracts in the model's own arithmetic, which leaves
 what `lumen.kernels.dsv41.mhc` does around them."""
 
+import importlib
 import sys
 from types import ModuleType, SimpleNamespace
 
@@ -39,7 +40,7 @@ def _inputs(b=2, s=37, d=512, seed=0, grads=False):
 @pytest.fixture(autouse=True)
 def ops_or_contracts(monkeypatch):
     if DEVICE == "cuda":
-        return pytest.importorskip(OPS)
+        return importlib.import_module(OPS)
 
     def flat32(*tensors):
         assert all(t.is_contiguous() and t.dtype == torch.float32 for t in tensors)

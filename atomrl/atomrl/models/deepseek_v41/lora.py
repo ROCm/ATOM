@@ -95,14 +95,13 @@ class LoRASpec:
         """None when LoRA is off: no config, or rank 0."""
         if not cfg or not int(cfg.get("rank", 0)):
             return None
-        targets = tuple(cfg.get("targets") or TARGETS)
-        layers = tuple(int(x) for x in cfg["layers"]) if cfg.get("layers") else None
+        targets, layers = cfg.get("targets"), cfg.get("layers")
         return cls(
             int(cfg["rank"]),
             float(cfg.get("alpha", cfg["rank"])),
-            targets,
+            TARGETS if targets is None else tuple(targets),
             bool(cfg.get("merge", True)),
-            layers,
+            None if layers is None else tuple(int(x) for x in layers),
         )
 
 

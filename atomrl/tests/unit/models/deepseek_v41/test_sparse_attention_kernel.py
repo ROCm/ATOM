@@ -9,6 +9,7 @@ with no slot, and the sink.
 Without a GPU the op is replaced by its contract (one pool of kv rows, no batch) in torch, which
 leaves what `lumen.kernels.dsv41.sparse_attention` does around it."""
 
+import importlib
 import sys
 from types import ModuleType
 
@@ -25,7 +26,7 @@ OP = "aiter.ops.triton.attention.sparse_mla_dsv4_train"
 @pytest.fixture(autouse=True)
 def op(monkeypatch):
     if DEVICE == "cuda":
-        return pytest.importorskip(OP)
+        return importlib.import_module(OP)
     module = ModuleType(OP)
     module.calls = []
 
