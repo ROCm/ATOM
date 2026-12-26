@@ -43,7 +43,6 @@ def test_dflash2_block_profile_owns_scheduler_geometry():
 
     assert profile.query_rows(7) == 8
     assert profile.lookahead(7) == 8
-    assert not profile.needs_next_token
     assert profile.text_only
     assert profile.lossless_flavor == "dflash2"
 
@@ -53,7 +52,6 @@ def test_dspark_block_profile_preserves_existing_geometry():
 
     assert profile.query_rows(7) == 7
     assert profile.lookahead(7) == 7
-    assert not profile.needs_next_token
     assert not profile.text_only
     assert profile.lossless_flavor == "dspark"
 

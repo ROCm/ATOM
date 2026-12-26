@@ -14,7 +14,6 @@ class BlockDrafterProfile:
     """Static geometry and behavior of one block-drafter flavor."""
 
     query_row_bonus: int
-    needs_next_token: bool
     text_only: bool
     lossless_flavor: str
     proposer_class: str
@@ -29,7 +28,6 @@ class BlockDrafterProfile:
 
 DSPARK_BLOCK_DRAFTER = BlockDrafterProfile(
     query_row_bonus=0,
-    needs_next_token=False,
     text_only=False,
     lossless_flavor="dspark",
     proposer_class="atom.spec_decode.dspark_proposer.DSparkProposer",
@@ -37,7 +35,6 @@ DSPARK_BLOCK_DRAFTER = BlockDrafterProfile(
 
 DFLASH2_BLOCK_DRAFTER = BlockDrafterProfile(
     query_row_bonus=1,
-    needs_next_token=False,
     text_only=True,
     lossless_flavor="dflash2",
     proposer_class="atom.spec_decode.dspark_proposer.DFlash2Proposer",
