@@ -253,7 +253,8 @@ class TestTheEndpointUsesIt:
         p_to_router = inspect.getsource(api_server._nonstream_response)
         assert p_to_router.count("StreamingResponse(") == 1
         src = src.replace(p_to_router, "")
-        total = src.count("StreamingResponse(")
+        # Calls, not the class statement of the response that closes them.
+        total = len(re.findall(r"(?<!class )\b\w*StreamingResponse\(", src))
         wrapped = len(re.findall(r"StreamingResponse\(\s*_client_stream\(", src))
         assert total == 4, f"the endpoint count changed ({total}); check this test"
         assert wrapped == total, (
