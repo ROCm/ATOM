@@ -30,7 +30,7 @@ Same method as `runs/20261212/kimi-k3/repro.md`, with the guide §3.7 warm pass:
 | c64 output tok/s | 874.8 (872.5–877.0) | 876.4 (872.9–879.9) | +0.2% |
 | c1 24K prefill mean TTFT (ms) | 680 | 683 | +0.4% |
 
-Run-to-run range within one image: up to 1.3% (ITL p50, 20261226). Warm passes: ITL p50 17.63 (20261219) and 17.15 ms (20261226).
+Run-to-run range within one image: ITL p50 up to 1.3% (20261226: 17.15 / 17.37 ms); mean TTFT 0.02% (20261219: 29,117 / 29,112 ms) and 0.09% (20261226: 29,312 / 29,339 ms), so the +0.7% TTFT is above its run-to-run range: the new image may prefill up to about 1% slower (the c1 24K prefill probe: +0.4%), far from the −9.0% of the agentic c64. Warm passes: ITL p50 17.63 (20261219) and 17.15 ms (20261226).
 
 ## Agentic c64 (recipe `bench_cmd.sh`)
 | Run | Image | Turns | OSL per turn (client) | tok/s/GPU (tps ÷ 8) | TPOT p50 |
