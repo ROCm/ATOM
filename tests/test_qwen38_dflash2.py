@@ -1011,9 +1011,10 @@ def test_attention_writes_every_row_of_the_current_query_block(monkeypatch):
 
 def test_context_rows_of_every_layer_go_to_one_fused_write(monkeypatch):
     """The context pass (`write_context_rows`, which `DFlash2Model.
-    write_context_kv` runs once for every layer): each layer's K and V sit
-    side by side in ``kv``, so one write takes the first layer's at the
-    layers' stride, with no query and the layers' stacked k-norm weights."""
+    write_context_kv`'s fused plan runs once for all its layers): each
+    layer's K and V sit side by side in ``kv``, so one write takes the first
+    layer's at the layers' stride, with no query and the layers' stacked
+    k-norm weights."""
     mod = _attention()
     attention, writes = _kv_writing_attention(mod, monkeypatch)
     rows, layers = 5, 3
