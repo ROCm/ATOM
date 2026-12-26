@@ -1017,6 +1017,16 @@ def test_decode_radix_tracking_copies_ple_once_at_last_gdn_layer_in_both_branche
         sys.modules, "atom.model_ops.fla_ops.gdn_prefill_front", stub_front
     )
 
+    stub_fused = ModuleType("atom.model_ops.fla_ops.gdn_fused_decode")
+    stub_fused.can_replay = lambda *a, **kw: False
+    stub_fused.in_proj_rows = lambda *a, **kw: None
+    stub_fused.try_fused_decode = lambda *a, **kw: False
+    stub_fused.try_fused_verify = lambda *a, **kw: False
+    stub_fused.warn_unused = lambda **kw: None
+    monkeypatch.setitem(
+        sys.modules, "atom.model_ops.fla_ops.gdn_fused_decode", stub_fused
+    )
+
     sys.modules["atom.model_ops.fla_ops.replayssm"].replayssm_gated_delta_rule = (
         lambda *a, **kw: None
     )

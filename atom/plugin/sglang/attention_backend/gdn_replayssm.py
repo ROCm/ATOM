@@ -52,6 +52,7 @@ class ReplaySSMRuntime:
         self.ckpt_dtype: torch.dtype | None = None
         self.cache_len = 0
         self.max_query_len = 0
+        self.vk_checkpoint = False
         self.engaged = False
         self.layer_major_bufs: tuple[torch.Tensor, ...] | None = None
         self.checked_temporal: torch.Tensor | None = None
@@ -65,6 +66,7 @@ class ReplaySSMRuntime:
         self.ckpt_dtype = None
         self.cache_len = 0
         self.max_query_len = 0
+        self.vk_checkpoint = False
         self.engaged = False
         self.layer_major_bufs = None
         self.checked_temporal = None
@@ -87,8 +89,8 @@ def reset_replay_runtime_for_tests() -> None:
 def replayssm_enabled() -> bool:
     """Match Native: on for speculative serving unless the env forces it off.
 
-    ``ATOM_ENABLE_REPLAYSSM=0`` runs the batched verify path, which writes
-    every step's state into ``intermediate_ssm``.
+    ``ATOM_ENABLE_REPLAYSSM=0`` runs the batched verify path or aiter's fused
+    verify writing every step's state into ``intermediate_ssm``.
     ``ATOM_ENABLE_REPLAYSSM=1`` forces the ring even without server args
     (tests). Unset follows the server's speculative steps or algorithm
     (MTP, DFLASH, ...).
@@ -121,7 +123,15 @@ def _server_is_speculative() -> bool:
     return algo is not None and str(algo).upper() not in ("", "NONE")
 
 
-def _cache_len(max_query_len: int) -> int:
+def server_draft_tokens() -> int | None:
+    """The verify window SGLang resolved, which the launch command may leave out;
+    None without speculation."""
+    from sglang.srt.runtime_context import max_speculative_num_draft_tokens
+
+    return max_speculative_num_draft_tokens()
+
+
+def record_capacity(max_query_len: int) -> int:
     requested = int(envs.ATOM_REPLAYSSM_CACHE_LEN)
     needed = 2 * max_query_len
     cache_len = max(requested, needed)
@@ -141,17 +151,23 @@ def prepare_layer(
     head_v_dim: int,
     max_query_len: int,
     activation: torch.Tensor,
+    vk_checkpoint: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, str]:
-    """Allocate every layer once, then return this pool index's stable views."""
+    """Allocate every layer once, then return this pool index's stable views.
+
+    ``vk_checkpoint``: the pool stores ``[HV, V, K]`` and aiter's fused verify runs.
+    """
     global _LOGGED
     install_sglang_replayssm_commit()
     # TARGET_VERIFY already called mamba2_layer_cache, which gets this index
     # through mamba2_layer_index and performs the layer's HiCache wait.
     layer_index = pool.mamba_map[layer_num]
     temporal = pool.mamba_pool.mamba_cache.temporal
-    cache_len = _cache_len(max_query_len)
+    cache_len = record_capacity(max_query_len)
     if _RUNTIME.write_pos is not None and (
-        _RUNTIME.max_query_len != max_query_len or _RUNTIME.cache_len != cache_len
+        _RUNTIME.max_query_len != max_query_len
+        or _RUNTIME.cache_len != cache_len
+        or _RUNTIME.vk_checkpoint != vk_checkpoint
     ):
         raise RuntimeError(
             "ReplaySSM verify window or ring layout changed after allocation."
@@ -173,18 +189,22 @@ def prepare_layer(
                 )
             device, dtype = temporal.device, activation.dtype
             # Resolved before allocating, so a refused route leaves no ring.
-            route = resolve_replayssm_route(
-                envs.ATOM_REPLAYSSM_ROUTE,
-                max_query_len=max_query_len,
-                num_v_heads=num_v_heads,
-                head_k_dim=head_k_dim,
-                head_v_dim=head_v_dim,
-                ckpt_dtype=temporal.dtype,
-                record_dtype=dtype,
-                cache_len=cache_len,
-                # No SGLang serving run has been measured on "mm" yet: `auto`
-                # keeps the per-step choice; ATOM_REPLAYSSM_ROUTE=mm opts in.
-                auto_mm=False,
+            route = (
+                "aiter fused"  # not a Triton route: the Triton verify does not run
+                if vk_checkpoint
+                else resolve_replayssm_route(
+                    envs.ATOM_REPLAYSSM_ROUTE,
+                    max_query_len=max_query_len,
+                    num_v_heads=num_v_heads,
+                    head_k_dim=head_k_dim,
+                    head_v_dim=head_v_dim,
+                    ckpt_dtype=temporal.dtype,
+                    record_dtype=dtype,
+                    cache_len=cache_len,
+                    # No SGLang serving run has been measured on "mm" yet: `auto`
+                    # keeps the per-step choice; ATOM_REPLAYSSM_ROUTE=mm opts in.
+                    auto_mm=False,
+                )
             )
             _RUNTIME.write_pos = torch.zeros(slots, dtype=torch.int32, device=device)
             _RUNTIME.layer_major_bufs = (
@@ -200,6 +220,7 @@ def prepare_layer(
             _RUNTIME.ckpt_dtype = temporal.dtype
             _RUNTIME.cache_len = cache_len
             _RUNTIME.max_query_len = max_query_len
+            _RUNTIME.vk_checkpoint = vk_checkpoint
             _RUNTIME.engaged = True
             if not _LOGGED:
                 _LOGGED = True
@@ -504,10 +525,15 @@ def _materialize_track_states(
     # Preserve them: adding a later layer's base must not turn -1 into a slot.
     src = torch.where(slot_idx >= 0, base + slot_idx, -1).flatten()
     dst = torch.where(track_idx >= 0, base + track_idx, -1).flatten()
+    buf_k, buf_u, buf_g = ring[:3]
+    if _RUNTIME.vk_checkpoint:
+        # The state is a sum of k u^T, so its transpose is the same sum with the
+        # two record buffers swapped.
+        buf_k, buf_u = buf_u, buf_k
     replayssm_materialize(
         *(
             tensor.view(layers * slots, *tensor.shape[2:])
-            for tensor in (temporal, *ring[:3])
+            for tensor in (temporal, buf_k, buf_u, buf_g)
         ),
         _RUNTIME.write_pos.repeat(layers),
         src,

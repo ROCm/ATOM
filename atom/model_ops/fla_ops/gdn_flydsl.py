@@ -58,8 +58,9 @@ def select_policy(*, allowed, replayssm, lossy_decode, state, activation_dtype):
     # Read both switches before any gate, so an invalid value always raises.
     prefill_backend, decode_backend = backend("prefill"), backend("decode")
     prefill_wanted = prefill_backend != "triton"
-    # ReplaySSM kernels address a contiguous KV pool. Do not reinterpret it as
-    # VK even when K == V makes the shape identical; keep decode original.
+    # The Triton ReplaySSM kernels, which `replayssm` stands for, address a
+    # contiguous KV pool. Do not reinterpret it as VK even when K == V makes the
+    # shape identical; keep decode original.
     decode_wanted = (
         not replayssm
         and decode_backend != "triton"
