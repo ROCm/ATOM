@@ -30,6 +30,7 @@ def _dsv4_megatron_missing() -> str | None:
 
 
 pytestmark = [
+    pytest.mark.gpu,
     pytest.mark.skipif(
         not torch.cuda.is_available(), reason="builds Megatron's MoE on a GPU"
     ),
@@ -214,3 +215,68 @@ def test_routed_expert_lora_computes_what_the_merged_experts_do(one_rank):
         experts.lora.fc2_lora_b,
     ):
         assert p.grad is not None and p.grad.abs().sum() > 0
+
+
+def _two_ranks(rank, port, replicated):
+    """One EP rank: `MegatronMoE` over its half of the experts against the reference MoE."""
+    import torch.distributed as dist
+    from atomrl.models.deepseek_v41.expert_replicas import plan_replicas
+    from atomrl.models.deepseek_v41.megatron_moe import MegatronMoE, moe_config
+    from atomrl.models.deepseek_v41.model import MoE
+    from megatron.core import parallel_state as mpu
+    from megatron.core.tensor_parallel import model_parallel_cuda_manual_seed
+
+    from tests.unit.models.deepseek_v41.test_model_vs_reference import _config
+
+    torch.cuda.set_device(rank)
+    url = f"tcp://127.0.0.1:{port}"
+    dist.init_process_group("nccl", init_method=url, world_size=2, rank=rank)
+    mpu.initialize_model_parallel(1, 1, expert_model_parallel_size=2)
+    model_parallel_cuda_manual_seed(0)
+    cfg = _config((600,))
+    torch.set_default_dtype(torch.bfloat16)
+    reference = MoE(cfg).cuda()
+    torch.set_default_dtype(torch.float32)
+    g = torch.Generator().manual_seed(3)
+    with torch.no_grad():
+        for p in reference.parameters():
+            p.copy_(0.1 * torch.randn(p.shape, generator=g))
+        reference.gate.bias.zero_()
+    # expert 0 is busy, so the other rank hosts its replica, and rank 0 one of rank 1's
+    plan = plan_replicas([90, 1, 1, 1, 40, 1, 1, 1], ep=2, slots=1)
+    assert plan.hosted[1] == (0,)
+    moe = MegatronMoE(
+        moe_config(
+            cfg,
+            ep=2,
+            deterministic_mode=True,
+            gradient_accumulation_fusion=False,
+            perform_initialization=True,
+        ),
+        layer_number=3,
+        replicas=plan if replicated else None,
+    )
+    state = reference.state_dict()
+    with torch.no_grad():
+        for name, p in moe.layer.named_parameters():
+            p.copy_(torch.cat([state[n] for n in moe.reference_names(name)]))
+        moe.layer.router.expert_bias.zero_()
+    # every rank its own rows
+    g = torch.Generator().manual_seed(7 + rank)
+    x = torch.randn(1, 256, cfg.dim, generator=g).to("cuda", torch.bfloat16)
+    want, want_grad = _forward_backward(reference, x)
+    got, got_grad = _forward_backward(moe, x)
+    assert _relative(got, want) < 1e-2, _relative(got, want)
+    assert _relative(got_grad, want_grad) < 1e-2, _relative(got_grad, want_grad)
+    mpu.destroy_model_parallel()
+    dist.destroy_process_group()
+
+
+@pytest.mark.multigpu
+@pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs 2 GPUs for EP=2")
+@pytest.mark.parametrize("replicated", [False, True], ids=["plain", "replicas"])
+def test_two_expert_parallel_ranks_compute_what_the_reference_does(replicated):
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    torch.multiprocessing.spawn(_two_ranks, args=(port, replicated), nprocs=2)

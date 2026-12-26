@@ -460,6 +460,16 @@ def test_the_routed_experts_are_adapted_only_on_request_and_never_merged():
         lora.attach(_model(), ROUTED)
 
 
+def test_a_rank_of_zero_and_expert_replicas_are_refused():
+    with pytest.raises(ValueError, match="rank must be positive"):
+        LoRASpec(rank=0, alpha=8)
+    stage = nn.Module()
+    stage.ffn = _MegatronMoE()
+    stage.ffn.hosted = (1,)
+    with pytest.raises(ValueError, match="does not take expert replicas"):
+        lora._attach_routed(stage.ffn, ROUTED, "5")
+
+
 def test_routed_expert_adapters_start_as_a_no_op():
     plain, stage = _MegatronMoE(), _stage()
     x, splits, probs = _routed_rows()
@@ -669,6 +679,7 @@ def test_a_buffer_that_does_not_fit_the_layout_is_refused() -> None:
     assert lora.routed_expert_buffer(torch.nn.Linear(2, 2)) == (None, [])
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(
     not torch.cuda.is_available(), reason="the grouped GEMM is the GPU's"
 )

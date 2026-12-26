@@ -16,7 +16,10 @@ from atomrl.models.deepseek_v41.model import QuantPoints
 
 from tests.unit.models.deepseek_v41.test_lora import _ids, _model
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+pytestmark = [
+    pytest.mark.gpu,
+    pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU"),
+]
 
 SWITCHES = ("SPARSE_ATTENTION_KERNEL", "MHC_KERNEL", "BF16_GEMM")
 

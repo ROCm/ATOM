@@ -4,6 +4,7 @@
 
 import dataclasses
 import gc
+import sys
 import types
 import weakref
 
@@ -157,6 +158,19 @@ def test_unnormalized_topk_weights_are_refused():
     cfg = dataclasses.replace(_config((600,)), norm_topk_prob=False)
     with pytest.raises(ValueError, match="norm_topk_prob"):
         moe_config(cfg, ep=1)
+
+
+@pytest.mark.parametrize("limit, clamp", [(10.0, 10.0), (0.0, None)])
+def test_a_swiglu_limit_of_zero_is_no_clamp(monkeypatch, limit, clamp):
+    """As in the reference; Megatron would clamp the experts' output to 0."""
+    module = types.ModuleType("megatron.core.transformer.transformer_config")
+    module.TransformerConfig = types.SimpleNamespace
+    for name in ("megatron", "megatron.core", "megatron.core.transformer"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    cfg = dataclasses.replace(_config((600,)), swiglu_limit=limit)
+
+    assert moe_config(cfg, ep=1).activation_func_clamp_value == clamp
 
 
 def test_routes_need_a_router_built_for_replay():

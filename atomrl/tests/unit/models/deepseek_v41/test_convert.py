@@ -22,7 +22,7 @@ from atomrl.models.deepseek_v41.megatron_moe import (
     moe_state_from_reference,
 )
 from atomrl.models.deepseek_v41.model import DSV41Model, MoE
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 from torch import nn
 
 from tests.unit.models.deepseek_v41.test_model_vs_reference import (
@@ -523,3 +523,18 @@ def test_a_replica_loads_the_expert_it_hosts_even_one_the_rank_holds(source):
                 _bits(fc2),
                 _bits(expect[f"{prefix}experts.{e}.w2.weight"].to(fc2.dtype)),
             )
+
+
+def test_a_tensor_stored_otherwise_than_the_model_keeps_it_is_refused(source):
+    model, _, path = source
+    index = json.loads((path / "model.safetensors.index.json").read_text())
+    for name, change, error in (
+        ("norm.weight", lambda t: t[:-1], ValueError),
+        ("layers.1.engram.embed.weight", lambda t: t.float(), TypeError),
+    ):
+        file = path / index["weight_map"][name]
+        tensors = load_file(str(file))
+        save_file({**tensors, name: change(tensors[name]).contiguous()}, str(file))
+        with pytest.raises(error, match=name):
+            load_released(model, str(path))
+        save_file(tensors, str(file))

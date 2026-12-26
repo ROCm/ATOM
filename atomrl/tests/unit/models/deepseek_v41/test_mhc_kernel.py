@@ -144,3 +144,22 @@ def test_post_is_the_models_and_its_gradients_the_float64_ones(d):
     got = _backward(hc_post(*inputs), dy, inputs)
     for name, gt, wt in zip(("dx", "dresidual", "dpost", "dcomb"), got, want):
         _assert_near(gt, wt, 1.6e-2 if gt.dtype == torch.bfloat16 else 1e-4, name)
+
+
+def test_shapes_the_kernels_would_read_out_of_bounds_are_refused():
+    from atomrl.models.deepseek_v41.kernels import mhc
+
+    x, pre_mix, fn, scale, base = _inputs(b=1, s=2, d=64)
+    settings = (NORM_EPS, HC_EPS, ITERS)
+    for bad_x, bad_fn in ((x[:, :, :2], fn), (x, fn[:12]), (x, fn[:, :-64])):
+        with pytest.raises(ValueError, match="hc_mix_pre takes hc 4"):
+            mhc.hc_mix_pre(bad_x, pre_mix, bad_fn, scale, base, *settings)
+    narrow = x[..., :40]
+    with pytest.raises(ValueError, match="D a multiple of 64, got 40"):
+        mhc.hc_mix_pre(narrow, pre_mix, fn[:, : HC * 40], scale, base, *settings)
+    post, comb = torch.ones(1, 2, HC), torch.ones(1, 2, HC, HC)
+    with pytest.raises(ValueError, match="hc_post takes hc 4"):
+        mhc.hc_post(x[:, :, 0], x[:, :, :2], post, comb)
+    wide = torch.zeros(1, 2, HC, 520)
+    with pytest.raises(ValueError, match="D a multiple of 512, got 520"):
+        mhc.hc_post(wide[:, :, 0], wide, post, comb)

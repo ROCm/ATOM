@@ -68,6 +68,7 @@ def test_the_kernels_are_the_fp32_gather(case):
         )
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(DEVICE == "cpu", reason="the interpreter has no bf16 dot")
 @pytest.mark.parametrize(
     "shape",
@@ -162,3 +163,18 @@ def test_the_sorted_kv_gradient_is_deterministic_across_query_chunks(monkeypatch
         grads.append(dkv)
     assert torch.equal(grads[0], grads[1])
     torch.testing.assert_close(grads[2], grads[0], rtol=1e-5, atol=1e-6)
+
+
+def test_shapes_the_kernels_would_read_out_of_bounds_are_refused():
+    from atomrl.models.deepseek_v41.kernels.sparse_attention import sparse_attention
+
+    q, kv, sink, idx = _inputs("random")
+    for args, message in (
+        ((q, kv[:1], sink, idx), "kv .* does not match q"),
+        ((q, kv[..., :16], sink, idx), "kv .* does not match q"),
+        ((q, kv, sink, idx[:, :4]), "topk_idxs .* does not match q"),
+        ((q, kv, sink[:3], idx), "one logit per head"),
+        ((q[..., :24], kv[..., :24], sink, idx), "not a power of two"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            sparse_attention(*args, 0.17)

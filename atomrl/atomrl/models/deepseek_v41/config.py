@@ -231,8 +231,14 @@ class DSV41Config:
         for s in self.layer_specs():
             if not s.compress_ratio:
                 continue
-            for name, src in (("KV", s.kv_source), ("index", s.index_source)):
+            for name, src in (
+                ("KV", s.kv_source),
+                ("index", s.index_source),
+                ("candidate", s.candidate_source),
+            ):
                 if src is None:
+                    if name == "candidate":  # not every layer obeys one
+                        continue
                     raise ValueError(
                         f"layer {s.layer} compresses but no {name} source precedes it"
                     )

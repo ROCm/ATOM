@@ -2,6 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
+import dataclasses
 import json
 from pathlib import Path
 
@@ -110,6 +111,48 @@ def test_a_field_the_model_does_not_implement_is_refused(field, value, message):
 
     with pytest.raises(ValueError, match=message):
         DSV41Config.from_hf(text)
+
+
+def _changed(released, **fields):
+    cfg = dataclasses.replace(released, **fields)
+    cfg.validate()
+
+
+@pytest.mark.parametrize(
+    "fields, message",
+    [
+        ({"compress_ratios": (0,) * 39}, "39 compress ratios for 40 layers"),
+        ({"compress_ratios": (0, 3) + (0,) * 38}, "must be 0, 1 or 2"),
+        ({"kv_source_layers": (0, 20)}, "source layer 0 must be a compressing layer"),
+        ({"index_source_layers": (8, 14, 20, 24, 28, 32, 36)}, "not an index source"),
+        ({"candidate_source_layer": 24}, "candidate source 24 must be a KV source"),
+        (
+            {"kv_source_layers": (8, 14, 20), "index_source_layers": (8, 14, 20)},
+            "layer 2 compresses but no KV source precedes it",
+        ),
+    ],
+)
+def test_layer_roles_that_do_not_fit_together_are_refused(released, fields, message):
+    with pytest.raises(ValueError, match=message):
+        _changed(released, **fields)
+
+
+def test_a_candidate_source_of_another_ratio_is_refused(released):
+    """Its blocks count positions of its own ratio."""
+    ratios = list(released.compress_ratios)
+    ratios[36:] = [2] * 4
+    with pytest.raises(ValueError, match="shares the candidate source layer 20"):
+        _changed(
+            released,
+            compress_ratios=tuple(ratios),
+            kv_source_layers=(*released.kv_source_layers, 36),
+        )
+
+
+@pytest.mark.parametrize("keep", [[], [1, 0], [0, 0], [0, 40]])
+def test_a_slice_is_ascending_positions_of_the_stack(released, keep):
+    with pytest.raises(ValueError, match="ascending positions"):
+        released.slice(keep)
 
 
 def test_a_layer_sharing_a_source_of_another_ratio_is_rejected(released):

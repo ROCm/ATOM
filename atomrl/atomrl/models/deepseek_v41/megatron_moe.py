@@ -56,7 +56,10 @@ def moe_config(
         "ffn_hidden_size": cfg.moe_inter_dim,
         "gated_linear_unit": True,
         "activation_func": F.silu,
-        "activation_func_clamp_value": float(cfg.swiglu_limit),
+        # Megatron clamps to any value it is given, 0 included; here 0 is no clamp
+        "activation_func_clamp_value": (
+            float(cfg.swiglu_limit) if cfg.swiglu_limit > 0 else None
+        ),
         "activation_func_clamp_shared_expert": True,
         "add_bias_linear": False,
         "bias_activation_fusion": False,

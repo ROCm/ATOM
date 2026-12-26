@@ -122,3 +122,8 @@ def test_a_moe_over_the_replicas_is_the_moe_over_the_experts():
     torch.testing.assert_close(got, want, rtol=1e-12, atol=1e-12)
     torch.testing.assert_close(got_dx, want_dx, rtol=1e-12, atol=1e-12)
     torch.testing.assert_close(got_dp, want_dp, rtol=1e-12, atol=1e-12)
+
+
+def test_experts_that_do_not_split_over_the_ranks_are_refused():
+    with pytest.raises(ValueError, match="6 experts do not split over EP 4"):
+        plan_replicas([1] * 6, ep=4, slots=1)

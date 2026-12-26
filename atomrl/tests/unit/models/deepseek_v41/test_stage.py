@@ -13,7 +13,7 @@ import pytest
 import torch
 from atomrl.models.deepseek_v41 import model as model_module
 from atomrl.models.deepseek_v41 import ops
-from atomrl.models.deepseek_v41.engram import EngramLayout
+from atomrl.models.deepseek_v41.engram import EngramLayout, EngramTable
 from atomrl.models.deepseek_v41.model import (
     DSV41Model,
     DSV41Stage,
@@ -333,6 +333,34 @@ def test_a_stage_holds_only_its_layers_under_their_model_numbers(model):
 def test_a_split_inside_a_sharing_group_is_refused(model):
     with pytest.raises(ValueError, match="layer 3 takes its kv_source from layer 2"):
         DSV41Stage(model.cfg, 3, 8)
+
+
+def test_a_stage_outside_the_model_or_without_its_token_map_is_refused(model):
+    for start, end in ((-1, 4), (4, 4), (0, 9)):
+        with pytest.raises(ValueError, match="is not inside 8 layers"):
+            DSV41Stage(model.cfg, start, end)
+    with pytest.raises(ValueError, match="needs the compressed token map"):
+        DSV41Stage(model.cfg, 0, 4)
+
+
+def test_a_host_engram_table_is_attached_once_with_the_released_dtypes():
+    table = EngramTable(4, 32, on_host=True)
+    weight = torch.zeros(4, 32, dtype=torch.float8_e4m3fn)
+    scale = torch.zeros(4, 1, dtype=torch.uint8).view(torch.float8_e8m0fnu)
+    with pytest.raises(RuntimeError, match="never attached"):
+        table(torch.tensor([0]))
+    for bad in ((weight[:3], scale), (weight.float(), scale), (weight, scale[:3])):
+        with pytest.raises(ValueError, match="engram table wants"):
+            table.attach(*bad)
+    table.attach(weight, scale)
+    assert table(torch.tensor([1])).shape == (1, 32)
+    with pytest.raises(RuntimeError, match="loads through the state dict"):
+        EngramTable(4, 32).attach(weight, scale)
+
+
+def test_a_stream_dtype_that_cannot_carry_the_pre_mix_is_refused():
+    with pytest.raises(TypeError, match="cannot carry an fp32 pre_mix"):
+        unpack_stream(torch.zeros(1, 2, 4, 9, dtype=torch.float64))
 
 
 def test_a_later_stage_needs_the_stream(model):
