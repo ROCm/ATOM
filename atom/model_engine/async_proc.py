@@ -16,15 +16,17 @@ This module provides:
 
 import logging
 import multiprocessing
+import os
 import pickle
 import queue
+import sys
 import threading
 import time
 import weakref
 from contextlib import nullcontext
 from dataclasses import dataclass
 from threading import Thread
-from typing import ClassVar
+from typing import ClassVar, NoReturn
 
 import zmq
 import zmq.asyncio
@@ -58,6 +60,7 @@ from atom.utils import (
     get_open_zmq_ipc_path,
     init_exit_handler,
     make_zmq_socket,
+    received_exit_signal,
     resolve_obj_by_qualname,
     set_process_title,
     shutdown_all_processes,
@@ -221,13 +224,60 @@ class AsyncIOProc:
         )
         runner_class = resolve_obj_by_qualname(runner_qualname)
         self.runners: list[object] = []
-        self.runners = [runner_class(rank, *args, **kwargs)]
-        if side_kv_addr is not None:
-            self._kv_meta_lock = threading.Lock()
-            threading.Thread(
-                target=self.recv_side_kv, args=(side_kv_addr,), daemon=True
-            ).start()
-        self.busy_loop()
+        try:
+            self.runners = [runner_class(rank, *args, **kwargs)]
+            if side_kv_addr is not None:
+                self._kv_meta_lock = threading.Lock()
+                threading.Thread(
+                    target=self.recv_side_kv, args=(side_kv_addr,), daemon=True
+                ).start()
+            self.busy_loop()
+        except Exception:
+            if self._told_to_exit():
+                raise  # the shutdown's: its teardown has run
+            self._exit_after_failure()
+
+    def _told_to_exit(self) -> bool:
+        """Whether this rank was told to exit, and its teardown has run inside
+        what it was doing: by SIGTERM, whose handler runs it in the middle of
+        the build or of a call, which may then raise against what it freed; or
+        by the `exit` call, whose `ModelRunner.exit` raises a close error once
+        the rest of its teardown has run.
+
+        Neither is read from this worker's own `still_running`: once the
+        runner is built the process's SIGTERM handler is the runner's
+        (`init_exit_handler`, the last one installed), and both it and the
+        `exit` call run the runner's `exit`, not this worker's."""
+        return received_exit_signal() or any(
+            not getattr(runner, "still_running", True) for runner in self.runners
+        )
+
+    def _exit_after_failure(self) -> NoReturn:
+        """End this process now, from the `except` that caught the failure:
+        this rank's runner failed to build, or one of its calls raised, and
+        the other ranks know nothing of it.
+
+        The manager stops the launch once a rank's process has ended
+        (`AsyncIOProcManager.monitor_procs`); nothing else tells it of a
+        failure here. Left to the interpreter's exit, the process does not
+        end: the exit first runs the runner's teardown (`init_exit_handler`),
+        and `destroy_dist_env()` there waits for every other rank before it
+        frees what they share -- ranks that are not tearing down, since
+        nothing failed on them. They wait in turn for this rank in their next
+        collective, and the server neither comes up nor stops. So there is no
+        teardown: the process ends, the manager stops the other ranks, and the
+        kernel releases what this one held."""
+        # Whatever the report does: a log stream that cannot be written (its
+        # pipe's reader gone, a full disk, an I/O error on its mount) raises
+        # from the flush, and that must not put the process back on the exit
+        # this method is here to avoid.
+        try:
+            logger.exception(f"{self.label}: failed, exiting without teardown.")
+            logging.shutdown()
+            sys.stdout.flush()
+            sys.stderr.flush()
+        finally:
+            os._exit(1)
 
     def exit(self):
         if not getattr(self, "still_running", True):
