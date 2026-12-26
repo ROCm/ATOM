@@ -1,6 +1,6 @@
 {
  "image": "rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261226",
- "digest": null,
+ "digest": "sha256:c80e3e1a532028b8cf114a63f78c1249c881eb951c9cca1dfb68e7cef6044cf4",
  "base_image": "rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261219",
  "atom": {
   "commit": "9445c50cf2cec6447fdb68e840515c7d793370f8",
