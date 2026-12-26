@@ -29,33 +29,14 @@ from typing import Any
 import numpy as np
 import torch
 
+from atom.kv_transfer.disaggregation.moriio.moriio_common import _MORIIO_AVAILABLE
 from atom.kv_transfer.disaggregation.sharded_transfer import coalesce_contiguous
 from atom.model_engine.kv_block_pool import KVPoolMemory
 
+if _MORIIO_AVAILABLE:
+    from atom.utils.mori_fabric import allocate_fabric_buffer
+
 logger = logging.getLogger("atom")
-
-
-class _FabricBuffer:
-    """Owns one allocation; torch keeps it alive for as long as the tensor."""
-
-    def __init__(self, ptr: int, nbytes: int, free_fn: Any):
-        self._ptr = ptr
-        self._free_fn = free_fn
-        self.__cuda_array_interface__ = {
-            "shape": (nbytes,),
-            "typestr": "|u1",
-            "data": (ptr, False),
-            "version": 3,
-            "strides": None,
-        }
-
-    def __del__(self) -> None:
-        if self._ptr:
-            ptr, self._ptr = self._ptr, 0
-            try:
-                self._free_fn(ptr)
-            except Exception:
-                logger.exception("Failed to free fabric buffer at %#x", ptr)
 
 
 class FabricPoolMemory(KVPoolMemory):
@@ -77,30 +58,14 @@ class FabricPoolMemory(KVPoolMemory):
             raise RuntimeError(
                 "MoRIIO fabric: FabricPoolMemory supports only a single allocation"
             )
-        from mori.io import fabric_alloc, fabric_free
-
-        device = torch.device(device)
-        index = (
-            device.index if device.index is not None else torch.cuda.current_device()
-        )
         started = time.perf_counter()
-        with torch.cuda.device(index):
-            ptr = fabric_alloc(nbytes, index)
-            if not ptr:
-                raise RuntimeError(
-                    f"mori fabric_alloc failed for {nbytes} B on device {index}: the "
-                    "device cannot create fabric-exportable memory"
-                )
-            tensor = torch.as_tensor(
-                _FabricBuffer(ptr, nbytes, fabric_free), device=device
-            )
-            tensor.zero_()
+        ptr, tensor = allocate_fabric_buffer(nbytes, device)
         self.pool_range = (ptr, nbytes)
         logger.info(
-            "MoRIIO fabric: KV pool %.2f GiB at %#x on device %d (%.1f ms)",
+            "MoRIIO fabric: KV pool %.2f GiB at %#x on %s (%.1f ms)",
             nbytes / (1 << 30),
             ptr,
-            index,
+            device,
             (time.perf_counter() - started) * 1e3,
         )
         return tensor

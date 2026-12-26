@@ -167,7 +167,7 @@ class MoRIIOConnector(KVConnectorBase):
         )
         # Sets `state_transfer_slots` (the runner, after sizing the pools).
         self._config = config
-        self.transfer_mode = self._transfer_mode_from(kv_transfer_config)
+        self.transfer_mode = resolve_moriio_mode(kv_transfer_config)
         if (
             self.transfer_mode == "write"
             and not self.is_producer
@@ -683,13 +683,6 @@ class MoRIIOConnector(KVConnectorBase):
             )
             self._num_state_slots = num_slots
             self._state_tensors[name] = (desc, slot_bytes, tensor)
-
-    @staticmethod
-    def _transfer_mode_from(
-        kv_transfer_config: dict, env_mode: str | None = None
-    ) -> str:
-        """``"read"`` or ``"write"``: which side posts the RDMA verbs."""
-        return resolve_moriio_mode(kv_transfer_config, env_mode=env_mode)
 
     @staticmethod
     def _engine_name_with_dp(engine_name: str, dp_rank: int) -> str:
@@ -1804,7 +1797,9 @@ class MoRIIOConnector(KVConnectorBase):
             if not future.done():
                 return None
             # Dropped either way: success is recorded in _remote_agents, and a
-            # failure should be retried by the next request, not cached.
+            # failure is retried by the next request on base RDMA (subclasses
+            # such as MoRIIOFabricConnector may cache incompatible peers for
+            # self._handshake_timeout_s).
             del self._write_handshakes[engine_id]
             try:
                 self._remote_agents[engine_id] = future.result()

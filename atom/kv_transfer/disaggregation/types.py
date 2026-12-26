@@ -459,9 +459,6 @@ class KVTransferTensors:
     # (`SwaWindowExport`, bound by the worker to its tail codec). Untyped to keep this module free of model-engine imports; None elsewhere. Appended
     # for positional compatibility.
     window_export: object | None = None
-    # Optional tensor views aliasing each region in `slot_regions`, one per
-    # slot region, for connectors that inspect slot bytes directly.
-    slot_tensor_views: list[Any] = field(default_factory=list)
     # Scheduler blocks the PAGE regions are addressed in. `init=False` because
     # a backend cannot answer it: `req.block_ids` is the scheduler's id space,
     # and a backend counts in its own page -- a different unit even where it is
@@ -490,7 +487,6 @@ class KVTransferTensors:
         pages = copy(self)
         pages.num_slots = 0
         pages.slot_regions = []
-        pages.slot_tensor_views = []
         return pages
 
     def merge_pages_and_slot_regions(self, other: KVTransferTensors) -> None:
@@ -507,7 +503,6 @@ class KVTransferTensors:
             self.slot_region_consumer_indices = other.slot_region_consumer_indices
             self.slot_region_tp_segments = other.slot_region_tp_segments
             self.slot_region_tp_replicated = other.slot_region_tp_replicated
-            self.slot_tensor_views = list(other.slot_tensor_views)
         if not other.pages:
             return
         self.pages.extend(other.pages)

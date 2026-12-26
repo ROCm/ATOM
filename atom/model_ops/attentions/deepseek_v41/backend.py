@@ -672,7 +672,6 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
                 if p_d
                 else []
             ),
-            slot_tensor_views=([state for _, state in states] if p_d else []),
             num_slots=self.cache.num_slots if p_d else 0,
             tp_replication_factor=tp_size,
             native_state_tp_replication_factor=tp_size,

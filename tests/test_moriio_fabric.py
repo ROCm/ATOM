@@ -14,7 +14,7 @@ from __future__ import annotations
 import collections
 import json
 import os
-import pathlib
+import subprocess
 import sys
 import threading
 import time
@@ -132,8 +132,10 @@ def build_worker(
         mock.patch.multiple(
             fabric_connector,
             create=True,
-            BackendType=SimpleNamespace(FABRIC="FABRIC", RDMA="RDMA"),
-            FabricBackendConfig=lambda s, e: ("fabric_cfg", s, e),
+            fabric_backend_config=lambda s, e: ("FABRIC", ("fabric_cfg", s, e)),
+            wrap_device_ptr=lambda ptr, nbytes, dev, **kw: torch.zeros(
+                nbytes, dtype=torch.uint8
+            ),
         ),
     ):
         conn = cls(config)
@@ -172,27 +174,42 @@ class FabricPrimitivesAndConfigTest(unittest.TestCase):
         r = msgspec_roundtrip(MoRIIOAgentMetadata(engine_id="e", agent_metadata=b"a"))
         self.assertEqual((r.page_desc, r.page_offsets), (None, None))
 
-        freed = []
-        ok_buf = fabric._FabricBuffer(0x5678, 64, freed.append)
-        ok_buf.__del__()
-        ok_buf.__del__()
-        self.assertEqual(freed, [0x5678])
-
-        def failing_free(_ptr):
-            raise RuntimeError("free failed")
-
-        with self.assertLogs("atom", "ERROR") as logs:
-            buf = fabric._FabricBuffer(0x1234, 64, failing_free)
-            del buf
-        self.assertIn("Failed to free fabric buffer at 0x1234", logs.output[0])
-
     def test_factory_resolution_topology_and_consumer_mode_validation(self):
-        # moriio.settings is pure Python and must not import mori.io/torch/numpy.
-        settings_text = pathlib.Path(moriio_settings.__file__).read_text(
-            encoding="utf-8"
+        # Importing moriio.settings and resolving moriio configs loads no mori.
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        script = (
+            "import sys; "
+            "from atom.kv_transfer.disaggregation.moriio import settings; "
+            "from atom.kv_transfer.disaggregation.factory import KVConnectorFactory; "
+            "assert settings.resolve_backend({}) == 'moriio'; "
+            "assert KVConnectorFactory.connector_name({'kv_connector': 'moriio'})"
+            " == 'moriio'; "
+            "assert not any(m == 'mori' or m.startswith('mori.') for m in sys.modules)"
         )
-        for heavy in ("import mori", "import torch", "import numpy", "import msgspec"):
-            self.assertNotIn(heavy, settings_text)
+        probe = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+
+        # resolve_moriio_mode defaults to read and env overrides config.
+        self.assertEqual(moriio_settings.resolve_moriio_mode({}, env_mode=""), "read")
+        self.assertEqual(
+            moriio_settings.resolve_moriio_mode({"moriio_mode": "WRITE"}, env_mode=""),
+            "write",
+        )
+        self.assertEqual(
+            moriio_settings.resolve_moriio_mode(
+                {"moriio_mode": "write"}, env_mode="read"
+            ),
+            "read",
+        )
+        with self.assertRaisesRegex(ValueError, "must be 'read' or 'write'"):
+            moriio_settings.resolve_moriio_mode({"moriio_mode": "push"}, env_mode="")
+
         self.assertIn("moriio_fabric", PD_TRANSFER_BACKENDS)
         for cfg, want in (
             ({}, "moriio"),
@@ -220,8 +237,8 @@ class FabricPrimitivesAndConfigTest(unittest.TestCase):
             "sequence_parallel_size",
         ):
             with self.assertRaisesRegex(ValueError, bad_field):
-                KVConnectorFactory.create_connector(
-                    make_config(prod_kv, **{bad_field: 2}), role="scheduler"
+                KVConnectorFactory.validate_config(
+                    make_config(prod_kv, **{bad_field: 2})
                 )
 
         with mock.patch.dict(os.environ, {}, clear=False):
@@ -298,6 +315,8 @@ class FabricPrimitivesAndConfigTest(unittest.TestCase):
         )
         self.assertEqual(attrs, (False, True, True, False))
         fake_io = types.ModuleType("mori.io")
+        fake_io.BackendType = SimpleNamespace(FABRIC="FABRIC")
+        fake_io.FabricBackendConfig = lambda s, e: ("fabric_cfg", s, e)
         fake_mori = types.ModuleType("mori")
         fake_mori.io = fake_io
         buf = torch.ones(16, dtype=torch.uint8)
@@ -318,27 +337,55 @@ class FabricPrimitivesAndConfigTest(unittest.TestCase):
             ),
             mock.patch.object(torch, "as_tensor", side_effect=fake_as_tensor),
         ):
-            self.assertIs(memory.allocate(16, "cuda:2"), buf)
+            sys.modules.pop("atom.utils.mori_fabric", None)
+            from atom.utils import mori_fabric
+
             self.assertEqual(
-                (int(buf.sum()), calls, dev_ctxs, memory.pool_range),
-                (0, [(16, 2)], [2], (0x4000, 16)),
+                mori_fabric.fabric_backend_config(32, 16),
+                ("FABRIC", ("fabric_cfg", 32, 16)),
             )
-            iface, dev_str = seen_iface[0]
-            self.assertEqual(
-                (
-                    iface["shape"],
-                    iface["typestr"],
-                    iface["data"],
-                    iface["version"],
-                    dev_str,
-                ),
-                ((16,), "|u1", (0x4000, False), 3, "cuda:2"),
-            )
-            with self.assertRaisesRegex(RuntimeError, "single allocation"):
-                memory.allocate(16, "cuda:2")
-            fake_io.fabric_alloc = lambda n, d: 0
-            with self.assertRaisesRegex(RuntimeError, "fabric_alloc failed"):
-                fabric.FabricPoolMemory().allocate(16, "cuda:2")
+            freed = []
+            ok_buf = mori_fabric.ExternalPtrOwner(0x5678, 64, freed.append)
+            ok_buf.release()
+            ok_buf.release()
+            self.assertEqual(freed, [0x5678])
+
+            with self.assertLogs("atom", "ERROR") as logs:
+                bad_owner = mori_fabric.ExternalPtrOwner(
+                    0x1234, 64, mock.Mock(side_effect=RuntimeError("free failed"))
+                )
+                del bad_owner
+            self.assertIn("Failed to free fabric buffer at 0x1234", logs.output[0])
+
+            with mock.patch.object(
+                fabric,
+                "allocate_fabric_buffer",
+                mori_fabric.allocate_fabric_buffer,
+                create=True,
+            ):
+                self.assertIs(memory.allocate(16, "cuda:2"), buf)
+                self.assertEqual(
+                    (int(buf.sum()), calls, dev_ctxs, memory.pool_range),
+                    (0, [(16, 2)], [2], (0x4000, 16)),
+                )
+                iface, dev_str = seen_iface[0]
+                self.assertEqual(
+                    (
+                        iface["shape"],
+                        iface["typestr"],
+                        iface["data"],
+                        iface["version"],
+                        dev_str,
+                    ),
+                    ((16,), "|u1", (0x4000, False), 3, "cuda:2"),
+                )
+                with self.assertRaisesRegex(RuntimeError, "single allocation"):
+                    memory.allocate(16, "cuda:2")
+                with self.assertRaisesRegex(ValueError, "indexed device"):
+                    fabric.FabricPoolMemory().allocate(16, "cuda")
+                mori_fabric.fabric_alloc = lambda n, d: 0
+                with self.assertRaisesRegex(RuntimeError, "fabric_alloc failed"):
+                    fabric.FabricPoolMemory().allocate(16, "cuda:2")
 
     def test_record_stream_fence_records_on_device_current_stream(self):
         recorded = []
@@ -492,7 +539,7 @@ class FabricBatchAndSlotTest(unittest.TestCase):
             )
 
         # Consumer destination block 11 (>= producer's 8) and slot 5 (>= 4)
-        # catch any swap of self._page_regions and remote regions in _write_pages.
+        # catch any swap of self._page_regions and remote regions in _write_blocks.
         consumer, _, _ = self.make_conn(producer=False, with_slot=True)
         consumer._request_write(
             "d1", self.recv_meta([11], [2], local_slot_index=5, remote_slot_index=3)
@@ -790,30 +837,16 @@ class FabricBatchAndSlotTest(unittest.TestCase):
                 (transfer.num_slots, sum(r.unit_bytes for r in transfer.slot_regions)),
                 (4, geo.state_bytes),
             )
-            self.assertEqual(
-                len(transfer.slot_tensor_views), len(transfer.slot_regions)
-            )
-            for region, view, (_, state) in zip(
-                transfer.slot_regions, transfer.slot_tensor_views, cache.state_regions
-            ):
+            for region, (_, state) in zip(transfer.slot_regions, cache.state_regions):
                 self.assertFalse(region.reverse_indexed)
-                self.assertEqual(view.data_ptr(), state.data_ptr())
                 for slot in range(4):
-                    self.assertEqual(region.unit_addr(slot), view[slot].data_ptr())
-            # without_slots clears slot_tensor_views; merge_pages_and_slot_regions copies them.
-            stripped = transfer.without_slots()
-            self.assertEqual(
-                (stripped.slot_regions, stripped.slot_tensor_views), ([], [])
-            )
-            merged = KVTransferTensors(pages=list(transfer.pages))
-            merged.merge_pages_and_slot_regions(transfer)
-            self.assertEqual(merged.slot_tensor_views, transfer.slot_tensor_views)
+                    self.assertEqual(region.unit_addr(slot), state[slot].data_ptr())
 
         # RDMA moriio and lmcache_mp do not get V4.1 slot_regions published.
         for cfg in ({"kv_connector": "moriio"}, {"kv_connector": "lmcache_mp"}):
             builder.model_runner.config.kv_transfer_config = cfg
             tt = builder.get_kv_transfer_tensors()
-            self.assertEqual((tt.slot_regions, tt.slot_tensor_views), ([], []))
+            self.assertEqual(tt.slot_regions, [])
 
 
 class ConnectorBehaviourWiringTest(unittest.TestCase):
@@ -830,11 +863,6 @@ class ConnectorBehaviourWiringTest(unittest.TestCase):
             "fabric_num_streams": 32,
             "fabric_num_events": 16,
         }
-        with self.assertRaisesRegex(ValueError, "pipeline_parallel_size"):
-            KVConnectorFactory.create_connector(
-                make_config(fab_kv, pipeline_parallel_size=2), role="worker"
-            )
-
         reg_calls = []
         expected_desc = packed_desc(b"\x05" * 64, 12)
         with mock.patch.dict(os.environ, {"ATOM_MORIIO_TRANSFER_STATS": "1"}):
@@ -852,15 +880,22 @@ class ConnectorBehaviourWiringTest(unittest.TestCase):
         self.assertEqual(conn._gated_recvs, collections.deque())
 
         p_view = SimpleNamespace(device=SimpleNamespace(type="cuda", index=2))
-        s_view = SimpleNamespace(device=SimpleNamespace(type="cuda", index=2))
         p0 = PageRegion(
             region=KVTransferRegion(0x1040, 128, 16, semantic_role="k"), view=p_view
         )
         s0 = KVTransferRegion(0x1200, 200, 50, semantic_role="state")
-        tt = KVTransferTensors(
-            pages=[p0], slot_regions=[s0], slot_tensor_views=[s_view]
-        )
-        conn.register_kv_caches({}, transfer_tensors=tt, num_blocks=8)
+        tt = KVTransferTensors(pages=[p0], slot_regions=[s0])
+        wrapped_slots = []
+
+        def fake_wrap(ptr, nbytes, dev):
+            wrapped_slots.append((ptr, nbytes, dev.index))
+            return torch.arange(nbytes, dtype=torch.uint8)
+
+        conn._verify_kv = True
+        with mock.patch.object(
+            fabric_connector, "wrap_device_ptr", side_effect=fake_wrap, create=True
+        ):
+            conn.register_kv_caches({}, transfer_tensors=tt, num_blocks=8)
         self.assertEqual(
             (conn._cuda_device, reg_calls, conn._page_offsets, conn._has_fabric_slots),
             (2, [(0x1040, 648, 2)], [0, 448], True),
@@ -870,24 +905,21 @@ class ConnectorBehaviourWiringTest(unittest.TestCase):
                 [r.kind for r in conn._page_regions],
                 conn.started_meta.page_desc,
                 conn.started_meta.page_offsets,
-                conn._slot_views,
+                wrapped_slots,
+                [tuple(v.shape) for v in conn._slot_views],
             ),
-            (["page", "slot"], expected_desc, [0, 448], [s_view]),
+            (["page", "slot"], expected_desc, [0, 448], [(0x1200, 200, 2)], [(4, 50)]),
         )
-        # pool_range on _pool_memory is enforced by _register_pages.
+        # Verify off skips building slot views.
+        conn._verify_kv = False
+        conn.register_kv_caches({}, transfer_tensors=tt, num_blocks=8)
+        self.assertEqual(conn._slot_views, [])
+
+        # pool_range on _pool_memory is enforced by register_kv_caches.
         conn._pool_memory.pool_range = (0x2000, 0x1000)
         with self.assertRaisesRegex(RuntimeError, "not all inside the fabric KV pool"):
-            conn._register_pages({}, tt, 8)
+            conn.register_kv_caches({}, tt, 8)
         conn._pool_memory.pool_range = None
-
-        # ATOM_MORIIO_VERIFY disables itself with a warning when slot views are absent.
-        conn._verify_kv = True
-        with self.assertLogs("atom", "WARNING") as wlogs:
-            conn._register_pages(
-                {}, KVTransferTensors(pages=[p0], slot_regions=[s0]), 8
-            )
-        self.assertFalse(conn._verify_kv)
-        self.assertIn("without views; off", wlogs.output[0])
 
         for bad_kv_caches, bad_tt, pattern in (
             ({}, KVTransferTensors(), "publishes none"),
@@ -911,7 +943,7 @@ class ConnectorBehaviourWiringTest(unittest.TestCase):
             ),
         ):
             with self.assertRaisesRegex(NotImplementedError, pattern):
-                conn._register_pages(bad_kv_caches, bad_tt, 8)
+                conn.register_kv_caches(bad_kv_caches, bad_tt, 8)
         for bad_handle, reason, expected_substr in (
             (b"\x00" * 64, "vmm export failed", "vmm export failed"),
             (b"", "", "no fabric handle"),
@@ -920,7 +952,7 @@ class ConnectorBehaviourWiringTest(unittest.TestCase):
                 lambda b, sz, d, h=bad_handle, r=reason: packed_desc(h, -1, r)
             )
             with self.assertRaisesRegex(RuntimeError, expected_substr):
-                conn._register_pages({}, tt, 8)
+                conn.register_kv_caches({}, tt, 8)
 
         rdma_kv = {
             "kv_connector": "moriio",

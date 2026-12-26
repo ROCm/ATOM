@@ -4,8 +4,8 @@
 
 """Lightweight settings and config validators for the MoRIIO KV connector.
 
-Kept free of ``mori.io``, ``torch``, ``numpy``, and ``msgspec`` imports so
-config construction and topology queries never load native HIP/RDMA libraries.
+Kept free of ``mori`` imports so config construction and topology queries never
+load the native ``mori`` library.
 """
 
 from __future__ import annotations

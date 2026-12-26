@@ -298,9 +298,14 @@ MoRIIO and `multi` with MoRIIO are refused) are admitted, and `kv_role` must be
 explicit on both sides. Prefill and decode must run the same model and spec
 config: the handshaking peer (the consumer on Mooncake, the producer on MoRIIO
 fabric write mode via `MoRIIOFabricConnector._execute_handshake`) validates the
-peer's descriptor, vPOD, and PAGE/SLOT layout on first contact and records an
-incompatible or RDMA peer so later requests are refused without re-handshaking,
-before anything is written (DSpark widens the rings).
+peer's descriptor, vPOD, and PAGE/SLOT layout on first contact and caches an
+incompatible or RDMA peer for `ATOM_MORIIO_HANDSHAKE_TIMEOUT_S` (default 300 s)
+so consecutive requests refuse without re-handshaking before anything is
+written, while a peer restarted with a fixed config on the same host:port can
+recover once the window expires (DSpark widens the rings). An RDMA producer
+facing a fabric consumer still handshakes, fails the write with a `ValueError`
+on missing RDMA descriptors, forgets the peer, and retries on subsequent
+requests.
 
 Both Mooncake and MoRIIO fabric consumers ask the producer to write only after
 their own device has finished everything already launched (all models): with
@@ -321,9 +326,13 @@ Validated 1P1D setups:
   DeepSeek-V4.1-Flash-1017, bf16 KV, fp4 index, decoder and encoder SWA bounded
   replay on, DSpark 5.
 - **MoRIIO fabric (UALoE):** two MI455X nodes, each side one DEP4 instance
-  (TP1 DP4 EP4, `--enable-dp-attention --enable-expert-parallel`),
-  DeepSeek-V4.1-Flash, fp4 KV, fp4 index, decoder and encoder SWA bounded
-  replay on, GSM8K 3-shot 0.9128 strict / 0.9136 flexible. Producer uses
+  (TP1 DP4 EP4, `-tp 4 --enable-dp-attention --enable-expert-parallel`),
+  DeepSeek-V4.1-Flash, fp4 KV, fp4 index, CUDA graphs (`--level 0` with
+  `--cudagraph-capture-sizes`), `ATOM_MORI_V2=1`, DSpark 5 (`--method dspark
+  --num-speculative-tokens 5`), `ATOM_ENGRAM_UVA=0` (uses host Engram gather to
+  skip memfd page-locking during accuracy validation; not required by MoRIIO
+  fabric), decoder and encoder SWA bounded replay on, GSM8K 3-shot 0.9227
+  strict / 0.9227 flexible (± 0.0074). Producer uses
   `{"kv_role": "kv_producer", "kv_connector": "moriio", "moriio_backend": "fabric", "handshake_port": 7301}`
   and consumer uses
   `{"kv_role": "kv_consumer", "kv_connector": "moriio", "moriio_backend": "fabric", "moriio_mode": "write", "handshake_port": 7301}`.

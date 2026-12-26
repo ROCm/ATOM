@@ -11,7 +11,6 @@ Registered as an internal backend resolved from ``moriio`` when
 
 from __future__ import annotations
 
-import contextlib
 import json
 import logging
 import time
@@ -47,7 +46,7 @@ from atom.kv_transfer.disaggregation.write_fence import record_stream_fence
 from atom.utils import envs
 
 if _MORIIO_AVAILABLE:
-    from mori.io import BackendType, FabricBackendConfig
+    from atom.utils.mori_fabric import fabric_backend_config, wrap_device_ptr
 
 logger = logging.getLogger("atom")
 
@@ -68,13 +67,13 @@ class MoRIIOFabricConnector(MoRIIOConnector):
         super().__init__(config)
         # Fabric pool layout: the one registered buffer's descriptor, its PAGE
         # and SLOT regions, and each region's offset in that buffer.
-        self._cuda_device: int | None = None
+        self._cuda_device: int = 0
         self._pool_memory = FabricPoolMemory()
         self._page_desc: bytes | None = None
         self._page_regions: list[_Region] = []
         self._page_offsets: list[int] = []
         self._page_views: list[Any] = []
-        self._slot_views: list[Any] | None = None
+        self._slot_views: list[Any] = []
         self._has_fabric_slots: bool = False
         self._page_sessions: dict[EngineId, tuple[Any, list[_Region], list[int]]] = {}
         # Peers refused at handshake time (mismatched layout, RDMA peer,
@@ -98,7 +97,7 @@ class MoRIIOFabricConnector(MoRIIOConnector):
         num_streams = int(kv_transfer_config.get("fabric_num_streams", 64))
         num_events = int(kv_transfer_config.get("fabric_num_events", 64))
         self.moriio_wrapper.set_backend_type(
-            BackendType.FABRIC, FabricBackendConfig(num_streams, num_events)
+            *fabric_backend_config(num_streams, num_events)
         )
         logger.info(
             "FabricBackendConfig: streams=%d, events=%d, transfer_mode=%s",
@@ -117,15 +116,6 @@ class MoRIIOFabricConnector(MoRIIOConnector):
         transfer_tensors: Any = None,
         num_blocks: int | None = None,
     ) -> None:
-        self.kv_caches = kv_caches
-        self._register_pages(kv_caches, transfer_tensors, num_blocks)
-
-    def _register_pages(
-        self,
-        kv_caches: dict[str, Any],
-        transfer_tensors: Any,
-        num_blocks: int | None,
-    ) -> None:
         """Register every PAGE and SLOT region as one fabric buffer and start
         the listener.
 
@@ -135,6 +125,7 @@ class MoRIIOFabricConnector(MoRIIOConnector):
         handshake. mori maps a peer's whole allocation per registered
         descriptor, so one descriptor keeps it to one mapping per peer.
         """
+        self.kv_caches = kv_caches
         tt = transfer_tensors
         pages = list(tt.pages) if tt is not None else []
         if not pages:
@@ -159,9 +150,9 @@ class MoRIIOFabricConnector(MoRIIOConnector):
             [(r.base_addr, r.total_bytes) for r in regions + slots],
             self._pool_memory.pool_range,
         )
-        self._cuda_device = pages[0].view.device.index
-        device_id = -1 if self._cuda_device is None else self._cuda_device
-        desc = self.moriio_wrapper.register_local_buffer(base, size, device_id)
+        device = pages[0].view.device
+        self._cuda_device = int(device.index)
+        desc = self.moriio_wrapper.register_local_buffer(base, size, self._cuda_device)
         mem = self.moriio_wrapper.get_unpack_memory_metadata(desc)
         if not mem.fabric_handle:
             reason_suffix = f" ({mem.fabric_reason})" if mem.fabric_reason else ""
@@ -187,14 +178,16 @@ class MoRIIOFabricConnector(MoRIIOConnector):
         self._page_offsets = [int(r.base_addr) - base for r in regions + slots]
         self._has_fabric_slots = bool(slots)
         self._page_views = [page.view for page in pages]
-        if slots:
-            slot_views = list(tt.slot_tensor_views)
-            self._slot_views = slot_views if len(slot_views) == len(slots) else None
-        else:
-            self._slot_views = []
-        if self._verify_kv and self._has_fabric_slots and self._slot_views is None:
-            logger.warning("ATOM_MORIIO_VERIFY: SLOT regions without views; off")
-            self._verify_kv = False
+        self._slot_views = (
+            [
+                wrap_device_ptr(int(r.base_addr), int(r.total_bytes), device).view(
+                    -1, int(r.unit_bytes)
+                )
+                for r in slots
+            ]
+            if self._verify_kv and slots
+            else []
+        )
         self.num_blocks = int(tt.num_blocks if num_blocks is None else num_blocks)
         self.block_len = self.kv_cache_block_size
         logger.info(
@@ -298,7 +291,57 @@ class MoRIIOFabricConnector(MoRIIOConnector):
         self._verify_page_dst.pop(req_id, None)
 
     def _verify_completed_recv(self, req_id: ReqId) -> None:
-        self._verify_page_landed(req_id)
+        """Compare destination PAGE blocks and SLOT bytes with the producer's
+        source digests."""
+        entry = self._verify_page_dst.pop(req_id, None)
+        with self._write_reports_lock:
+            source = self._write_page_digests.pop(req_id, None)
+        if entry is None:
+            return
+        if source is None:
+            logger.error(
+                "[moriio-verify] req %s: the producer sent no fabric digests", req_id
+            )
+            return
+        dst, dst_slot = entry
+        landed = self._region_digests(dst, dst_slot)
+        if len(landed) != len(source):
+            logger.error(
+                "[moriio-verify] req %s: producer sent %d fabric region digests, "
+                "expected %d (%d blocks, slot %d) -- decode will attend over KV "
+                "or state that is not the prompt's",
+                req_id,
+                len(source),
+                len(landed),
+                len(dst),
+                dst_slot,
+            )
+            return
+        differ = [i for i, (a, b) in enumerate(zip(landed, source)) if a != b]
+        if differ:
+            logger.error(
+                "[moriio-verify] req %s: %d of %d fabric regions (%d blocks, "
+                "slot %d) differ from the producer's (first %s: %d, producer "
+                "%d) -- decode will attend over KV or state that is not the "
+                "prompt's",
+                req_id,
+                len(differ),
+                len(landed),
+                len(dst),
+                dst_slot,
+                self._page_regions[differ[0]].name,
+                landed[differ[0]],
+                source[differ[0]],
+            )
+        else:
+            logger.info(
+                "[moriio-verify] req %s: all %d fabric regions (%d blocks, "
+                "slot %d) match the producer",
+                req_id,
+                len(landed),
+                len(dst),
+                dst_slot,
+            )
 
     def _discard_unawaited_write_digests(self, req_id: ReqId) -> None:
         with self._write_reports_lock:
@@ -396,12 +439,7 @@ class MoRIIOFabricConnector(MoRIIOConnector):
             raise RuntimeError(
                 f"{engine_id}'s KV pool has no fabric handle{reason_suffix}"
             )
-        device_ctx = (
-            torch.cuda.device(self._cuda_device)
-            if self._cuda_device is not None
-            else contextlib.nullcontext()
-        )
-        with device_ctx:
+        with torch.cuda.device(self._cuda_device):
             session = self.moriio_wrapper.build_session(local_mem, remote_mem)
         if session is None:
             raise RuntimeError(
@@ -426,20 +464,12 @@ class MoRIIOFabricConnector(MoRIIOConnector):
         return entry
 
     def _write_blocks(self, request: dict[str, Any], engine_id: str) -> list[Any]:
+        """Push every PAGE region's source blocks (and every SLOT region's
+        source slot) into the consumer's, as one batch."""
         dst = [int(b) for b in request["dst_block_ids"]]
         src = [int(b) for b in request["src_block_ids"]]
         self._source_covers(f"transfer {request['transfer_id']}", dst, src)
-        return self._write_pages(request, engine_id, src[: len(dst)], dst)
-
-    def _write_pages(
-        self,
-        request: dict[str, Any],
-        engine_id: str,
-        src: list[int],
-        dst: list[int],
-    ) -> list[Any]:
-        """Push every PAGE region's source blocks (and every SLOT region's
-        source slot) into the consumer's, as one batch."""
+        src = src[: len(dst)]
         decode_tp_size = int(request.get("decode_tp_size") or 0)
         if decode_tp_size != self.tp_size:
             raise ValueError(
@@ -539,61 +569,7 @@ class MoRIIOFabricConnector(MoRIIOConnector):
                 )
         return torch.stack(sums).tolist()
 
-    def _verify_page_landed(self, req_id: ReqId) -> None:
-        """Compare destination PAGE blocks and SLOT bytes with the producer's
-        source digests."""
-        entry = self._verify_page_dst.pop(req_id, None)
-        with self._write_reports_lock:
-            source = self._write_page_digests.pop(req_id, None)
-        if entry is None:
-            return
-        if source is None:
-            logger.error(
-                "[moriio-verify] req %s: the producer sent no fabric digests", req_id
-            )
-            return
-        dst, dst_slot = entry
-        landed = self._region_digests(dst, dst_slot)
-        if len(landed) != len(source):
-            logger.error(
-                "[moriio-verify] req %s: producer sent %d fabric region digests, "
-                "expected %d (%d blocks, slot %d) -- decode will attend over KV "
-                "or state that is not the prompt's",
-                req_id,
-                len(source),
-                len(landed),
-                len(dst),
-                dst_slot,
-            )
-            return
-        differ = [i for i, (a, b) in enumerate(zip(landed, source)) if a != b]
-        if differ:
-            logger.error(
-                "[moriio-verify] req %s: %d of %d fabric regions (%d blocks, "
-                "slot %d) differ from the producer's (first %s: %d, producer "
-                "%d) -- decode will attend over KV or state that is not the "
-                "prompt's",
-                req_id,
-                len(differ),
-                len(landed),
-                len(dst),
-                dst_slot,
-                self._page_regions[differ[0]].name,
-                landed[differ[0]],
-                source[differ[0]],
-            )
-        else:
-            logger.info(
-                "[moriio-verify] req %s: all %d fabric regions (%d blocks, "
-                "slot %d) match the producer",
-                req_id,
-                len(landed),
-                len(dst),
-                dst_slot,
-            )
-
     def _forget_peer_sessions(self, engine_id: EngineId) -> None:
-        self._incompatible_peers.pop(engine_id, None)
         page_session = self._page_sessions.pop(engine_id, None)
         if page_session is not None:
             self._retired_sessions.append(page_session[0])
