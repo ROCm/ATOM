@@ -641,9 +641,13 @@ class _GroupedView(_Grouped):
         return _ViewOf.apply(x, self.weight0), None
 
 
-def test_routed_expert_deltas_train_through_a_grouped_linear_that_returns_a_view():
+@pytest.mark.parametrize("trained_input", [True, False])
+def test_routed_expert_deltas_train_through_a_grouped_linear_that_returns_a_view(
+    trained_input,
+):
     """TE's grouped linear returns its output as a view made inside a custom Function, which autograd
     will not modify in place while it records: the deltas go in out of place there, with the same values.
+    In the lowest layer with adapters nothing below is trained, so the view itself needs no gradient.
     """
     stage = _stage()
     experts, ad = stage.ffn.layer.experts, stage.ffn.layer.experts.lora
@@ -652,9 +656,12 @@ def test_routed_expert_deltas_train_through_a_grouped_linear_that_returns_a_view
         ad.fc1_lora_b.normal_(generator=g)
         ad.fc2_lora_b.normal_(generator=g)
     x, splits, probs = _routed_rows(splits=(9,))
-    x.requires_grad_(True)
+    for name in ("linear_fc1", "linear_fc2"):
+        getattr(experts, name).requires_grad_(False)
+    x.requires_grad_(trained_input)
+    trained = (ad.fc1_lora_b, ad.fc2_lora_b, *([x] if trained_input else []))
     want = experts(x, splits, probs)
-    grads = torch.autograd.grad(want.sum(), (x, ad.fc1_lora_b, ad.fc2_lora_b))
+    grads = torch.autograd.grad(want.sum(), trained)
     for name in ("linear_fc1", "linear_fc2"):
         lin = getattr(experts, name)
         view = _GroupedView(1, lin.weight0.shape[1], lin.weight0.shape[0])
@@ -664,9 +671,7 @@ def test_routed_expert_deltas_train_through_a_grouped_linear_that_returns_a_view
 
     got = experts(x, splits, probs)
     torch.testing.assert_close(got, want, rtol=0, atol=0)
-    for a, b in zip(
-        torch.autograd.grad(got.sum(), (x, ad.fc1_lora_b, ad.fc2_lora_b)), grads
-    ):
+    for a, b in zip(torch.autograd.grad(got.sum(), trained), grads):
         torch.testing.assert_close(a, b, rtol=1e-12, atol=1e-12)
 
 

@@ -230,10 +230,11 @@ def _segment_offsets(splits, device) -> Tensor | None:
 
 
 def _in_place(out: Tensor) -> bool:
-    """Whether a delta may go into `out` in place: not while autograd records `out` as a view a
-    custom Function returned (TE's grouped linear returns one), which it refuses to modify in place.
+    """Whether a delta may go into `out` in place: not while autograd records and `out` is a view.
+    TE's grouped linear returns one from a custom Function, and with a frozen base under a frozen
+    input the view needs no gradient itself, but the delta does; autograd refuses both in place.
     """
-    return not (torch.is_grad_enabled() and out.requires_grad and out._is_view())
+    return not (torch.is_grad_enabled() and out._is_view())
 
 
 def _segment_mm(x: Tensor, w: Tensor, splits, offs: Tensor | None) -> Tensor:
