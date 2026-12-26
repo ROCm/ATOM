@@ -247,7 +247,7 @@ pass yet.
       <td><code>unit-tests</code></td>
       <td>1×8</td>
       <td>validated</td>
-      <td>5.0 min</td>
+      <td>37.3 min</td>
     </tr>
     <tr>
       <td>DeepSeek-V4.1's experts on Megatron-Core with the DeepSeek-V4 patches</td>
@@ -285,7 +285,7 @@ bash examples/run.sh compare <results-A> <results-B>
 
 | Tier | Contents | Time | Default |
 |---|---|---|---|
-| t0 | unit tests | 5–30 min | yes |
+| t0 | unit tests | 5–40 min | yes |
 | t1 | one-node smokes | 1.5–2 h | yes |
 | t2 | two-node smokes | 1 h | when the site file names two hosts |
 | long | full-size runs, or any example with `--full` | hours to days | on request |
