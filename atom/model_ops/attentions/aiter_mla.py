@@ -22,6 +22,7 @@ from aiter.ops.attention import (
 )
 
 from atom.config import kv_cache_torch_dtype
+from atom.distributed.dcp_layout import dcp_padded_shard_size
 from atom.distributed.dcp_utils import (
     NONPS_MAX_Q_ROWS,
     get_dcp_rank,
@@ -873,6 +874,35 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             )
             mla_metadata["sparse_kv_last_page_lens"].np[:] = 1
             mla_metadata["sparse_kv_last_page_lens"].copy_to_gpu()
+            if self.dcp_world_size > 1:
+                # A DCP prefill's per-key indexer metadata: an entry per
+                # committed key of the step, past `upload_numpy`'s pageable
+                # limit from 128K keys for the gather index (from about 87K
+                # at DCP2 for the slot list, a shard's read slots on top).
+                # Sized for one request at the model length: a step of
+                # several cached requests whose keys together pass it
+                # regrows them by design (`_dcp_prefill_staging`, doubling),
+                # rather than pin a multiple of the model length on every
+                # rank.
+                num_keys = config.max_model_len
+                mla_metadata["dcp_gather_index"] = CpuGpuBuffer(num_keys, **i32_kwargs)
+                if self._indexer_fp4:
+                    # Each key's staging slot and its shard's read slot.
+                    shard_size = dcp_padded_shard_size(
+                        num_keys,
+                        self.dcp_world_size,
+                        self.cp_kv_cache_interleave_size,
+                    )
+                    mla_metadata["dcp_indexer_fp4_slots"] = CpuGpuBuffer(
+                        num_keys + shard_size, **i32_kwargs
+                    )
+                    # Each request's row of the staged keys' block tables, at
+                    # the block tables' width: past the pageable limit from
+                    # a few requests at a long model length. As big as
+                    # `block_tables`, so no step regrows it.
+                    mla_metadata["dcp_indexer_fp4_block_tables"] = CpuGpuBuffer(
+                        self.max_bs, self.block_table_cols, **i32_kwargs
+                    )
             self._sparse_kv_indices_gpu = torch.empty(
                 self.max_num_batched_tokens * self.index_topk_out,
                 dtype=torch.int32,
@@ -1170,6 +1200,14 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             work = self._sparse_prefill_work_info(tokens)
             for name, (size, _) in zip(PERSISTENT_WORK_BUFFERS, work):
                 shapes[f"sparse_prefill_{name}"] = size
+        for name in (
+            "dcp_gather_index",
+            "dcp_indexer_fp4_slots",
+            "dcp_indexer_fp4_block_tables",
+        ):
+            if name in var:
+                # A micro-batch's keys or requests, at most the step's.
+                shapes[name] = tuple(var[name].cpu.shape)
         return shapes
 
     @property
@@ -2227,11 +2265,12 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
             attn_metadata.dcp_indexer_local_total,
             attn_metadata.dcp_indexer_local_cu_seqlens,
             attn_metadata.dcp_indexer_gather_index,
-        ) = self._dcp_gathers([(0, bs)], cu_pad, g_cu)[0]
+        ) = self._dcp_gathers([(0, bs)], cu_pad, g_cu, prefix)[0]
         if self._indexer_fp4:
             self._build_dcp_indexer_fp4_prefill_meta(
                 attn_metadata,
                 bs,
+                prefix,
                 lpad,
                 cu_pad,
                 g_cu,
@@ -2244,6 +2283,7 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         self,
         attn_metadata,
         bs: int,
+        prefix: str,
         lpad,
         cu_pad,
         g_cu,
@@ -2278,9 +2318,12 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         )
         # Upload both slot lists together; derive the layout-specific metadata
         # once per forward, rather than rebuilding it in every layer.
-        slots = upload_numpy(
-            np.concatenate([read, stage]).astype(np.int32), self.device
-        )
+        num_read_slots = len(read)
+        num_slots = num_read_slots + len(stage)
+        staged = self._dcp_prefill_staging(f"{prefix}dcp_indexer_fp4_slots", num_slots)
+        staged.np[:num_read_slots] = read
+        staged.np[num_read_slots:num_slots] = stage
+        slots = staged.copy_to_gpu(num_slots)
         lut = getattr(self, "_fp4_scale_row_lut", None)
         if lut is not None:
             parts = decompose_slots_triton(slots, 0, block, lut)[:3]
@@ -2309,12 +2352,11 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
         # The block tables' own width: the scorer specializes on this table's
         # stride, so the DCP and non-DCP prefills share one variant.
         cols = np.arange(self.block_table_cols, dtype=np.int64)
-        staged_tables = np.where(
+        tables = self._dcp_prefill_staging(f"{prefix}dcp_indexer_fp4_block_tables", bs)
+        tables.np[:bs] = np.where(
             cols < pages[:, None], first_page[:bs, None] + cols, 0
-        ).astype(np.int32)
-        attn_metadata.dcp_indexer_fp4_block_tables = upload_numpy(
-            staged_tables, self.device
         )
+        attn_metadata.dcp_indexer_fp4_block_tables = tables.copy_to_gpu(bs)
 
     def _sparse_selected_counts(self, seq_lens):
         """How many KV entries the indexer actually selects for each row.
@@ -3364,12 +3406,13 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
     def _dcp_shard_lengths(self, attn_metadata, bs, prefix):
         """Each request's committed keys (`g_cu`, `g_lens`) and its shard,
         padded to the interleave super-block (`lpad`, cumulated `cu_pad`)."""
-        W, S = self.dcp_world_size, self.cp_kv_cache_interleave_size
         var = self.model_runner.forward_vars
         committed = "cu_seqlens_k" if attn_metadata.has_cached else "cu_seqlens_q"
         g_cu = var[prefix + committed].np[: bs + 1].astype(np.int64)
         g_lens = g_cu[1:] - g_cu[:bs]
-        lpad = ((g_lens + S * W - 1) // (S * W)) * S
+        lpad = dcp_padded_shard_size(
+            g_lens, self.dcp_world_size, self.cp_kv_cache_interleave_size
+        )
         cu_pad = np.zeros(bs + 1, dtype=np.int64)
         np.cumsum(lpad, out=cu_pad[1:])
         return g_cu, g_lens, lpad, cu_pad
@@ -3377,19 +3420,68 @@ class AiterMLAMetadataBuilder(CommonAttentionBuilder):
     def _dcp_pass_gathers(self, attn_metadata, bs, prefix, passes):
         """The FP8 prefill's DCP key gather, a pass at a time (`ConcatPass.dcp`)."""
         g_cu, _, _, cu_pad = self._dcp_shard_lengths(attn_metadata, bs, prefix)
-        return self._dcp_gathers([(p.first, p.end) for p in passes], cu_pad, g_cu)
+        return self._dcp_gathers(
+            [(p.first, p.end) for p in passes], cu_pad, g_cu, prefix
+        )
 
-    def _dcp_gathers(self, ranges, cu_pad, g_cu):
-        """`dcp_gather_index` per request range, uploaded."""
+    def _dcp_gathers(self, ranges, cu_pad, g_cu, prefix):
+        """`dcp_gather_index` per request range, uploaded: the ranges' gather
+        indices end to end in one copy from the ``prefix`` set's buffer."""
         W, S = self.dcp_world_size, self.cp_kv_cache_interleave_size
+        gathers = dcp_gather_index(ranges, g_cu, cu_pad, W, S)
+        ends = np.cumsum([0] + [len(g.gather_index) for g in gathers]).tolist()
+        num_keys = ends[-1]
+        staged = self._dcp_prefill_staging(f"{prefix}dcp_gather_index", num_keys)
+        for g, lo, hi in zip(gathers, ends[:-1], ends[1:]):
+            staged.np[lo:hi] = g.gather_index
+        index = staged.copy_to_gpu(num_keys)
         return [
             DcpGather(
                 g.local_total,
                 upload_numpy(g.local_cu.astype(np.int32), self.device),
-                upload_numpy(g.gather_index.astype(np.int32), self.device),
+                index[lo:hi],
             )
-            for g in dcp_gather_index(ranges, g_cu, cu_pad, W, S)
+            for g, lo, hi in zip(gathers, ends[:-1], ends[1:])
         ]
+
+    def _dcp_prefill_staging(self, name: str, num_rows: int) -> CpuGpuBuffer:
+        """The ``name`` buffer of `forward_vars`, claimed for its first
+        `num_rows` rows this forward. Sized at construction: the per-key
+        buffers for one request at the model length, the staged block tables
+        for `max_bs` requests. A step that needs more rows regrows it, to at
+        least twice its rows, rather than pin a fresh block every step as
+        `upload_numpy` would. A regrown buffer keeps the original's device and
+        host pinning, as `CpuGpuBuffer.clone` does; a step of several cached
+        requests reaches the regrow in normal serving.
+
+        These buffers are not bound to a publication group, so nothing here
+        waits before the caller rewrites the host rows. They rely on
+        `ModelRunner._gate_staging_reuse` instead: they are written and
+        copied only by `_finish_prefill_batch`, inside `prepare_model`, after
+        that gate has waited out the previous forward's staging copies on
+        this slot and before `_mark_staging_h2d_enqueued` records this
+        forward's. Binding them would not fit: a bound buffer's storage is
+        fixed from before the first forward, and these regrow."""
+        var = self.model_runner.forward_vars
+        buf = var[name]
+        capacity = buf.cpu.shape[0]
+        if num_rows > capacity:
+            capacity = max(num_rows, 2 * capacity)
+            logger.info(
+                "DCP prefill staging %s: %d rows past its %d, regrown to %d",
+                name,
+                num_rows,
+                buf.cpu.shape[0],
+                capacity,
+            )
+            buf = var[name] = CpuGpuBuffer(
+                capacity,
+                *buf.cpu.shape[1:],
+                dtype=buf.cpu.dtype,
+                device=buf.gpu.device,
+                pin_memory=buf.cpu.is_pinned(),
+            )
+        return buf
 
     def _publishes_decode_index_rows(self) -> bool:
         """Whether a decode step publishes its index rows (`IndexRows`): every

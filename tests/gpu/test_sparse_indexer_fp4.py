@@ -16,7 +16,7 @@ exactly what the writer produced, so a disagreement is a layout bug, not
 rounding.
 """
 
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import numpy as np
 import pytest
@@ -548,14 +548,25 @@ def test_builder_publishes_the_staging_indices_it_derives(device):
     # The MLA builder imports triton at module scope.
     from atom.model_ops.attentions import aiter_mla
 
-    build = aiter_mla.AiterMLAMetadataBuilder._build_dcp_indexer_fp4_prefill_meta
+    cls = aiter_mla.AiterMLAMetadataBuilder
+    build = cls._build_dcp_indexer_fp4_prefill_meta
     block, bs, per_seq = 64, 2, 6
+    # One-row staging buffers, so the step regrows them.
+    var = {
+        "dcp_indexer_fp4_slots": aiter_mla.CpuGpuBuffer(
+            1, dtype=torch.int32, device=torch.device(device)
+        ),
+        "dcp_indexer_fp4_block_tables": aiter_mla.CpuGpuBuffer(
+            1, per_seq, dtype=torch.int32, device=torch.device(device)
+        ),
+    }
     builder = SimpleNamespace(
-        model_runner=SimpleNamespace(block_size=block),
+        model_runner=SimpleNamespace(block_size=block, forward_vars=var),
         device=torch.device(device),
         max_bs=4,
         block_table_cols=per_seq,
     )
+    builder._dcp_prefill_staging = MethodType(cls._dcp_prefill_staging, builder)
     if device == "cuda":
         rows = torch.arange(block, dtype=torch.int32, device=device)
         builder._fp4_scale_row_lut = fp4_index_scale_rows(rows, block)
@@ -565,7 +576,9 @@ def test_builder_publishes_the_staging_indices_it_derives(device):
     g_cu = np.concatenate([[0], np.cumsum(g_lens)]).astype(np.int64)
     table = np.array([[7, 3, 0, 0], [11, 2, 9, 0]], dtype=np.int32)
     meta = SimpleNamespace()
-    build(builder, meta, bs, lpad, cu_pad, g_cu, g_lens, table, layout="preshuffle")
+    build(builder, meta, bs, "", lpad, cu_pad, g_cu, g_lens, table, layout="preshuffle")
+    assert var["dcp_indexer_fp4_slots"].cpu.shape[0] == 450  # 200 read + 250 stage
+    assert tuple(var["dcp_indexer_fp4_block_tables"].cpu.shape) == (2, per_seq)
 
     read = torch.tensor(
         [7 * block + j for j in range(block)]
@@ -587,6 +600,114 @@ def test_builder_publishes_the_staging_indices_it_derives(device):
     assert meta.dcp_indexer_fp4_stage_pages == 5
     tables = meta.dcp_indexer_fp4_block_tables.cpu()
     assert tables.tolist() == [[0, 1, 0, 0, 0, 0], [2, 3, 4, 0, 0, 0]]
+
+
+@gfx950
+def test_dcp_prefill_stages_each_micro_batch_from_its_own_buffers(monkeypatch):
+    """The real builder under DCP with TBO: its constructor sizes the DCP
+    prefill's staging buffers, the step's and each micro-batch's ``ub{i}_``
+    copy, and two prefills through `prepare_prefill` fill them in place --
+    every set's gather index, staging slots and staged block tables out of
+    that set's own buffer, none regrown, none bound to a publication group."""
+    from atom.distributed.dcp_layout import dcp_padded_shard_size
+    from atom.model_ops.attentions import aiter_mla
+    from atom.model_ops.indexer.workspace import dcp_gather_index
+    from atom.utils.tbo import cut_prefill_ubatches
+    from gpu.test_h2d_attention_publication import (
+        decode_batch,
+        finish,
+        make_runner,
+        publish_query_prefix,
+    )
+
+    monkeypatch.setenv("ATOM_DCP_SPARSE_PREFILL", "q")
+    monkeypatch.setattr(aiter_mla, "get_mla_metadata_v1", lambda *a, **kw: None)
+    world = 2
+    runner, builder = make_runner(
+        monkeypatch, "mla", dcp=world, sparse=True, fp4=True, tbo=True
+    )
+    var = runner.forward_vars
+    block, cols = runner.block_size, builder.block_table_cols
+    interleave = builder.cp_kv_cache_interleave_size
+    # One request's keys at the model length, its shard's read slots on top,
+    # and a staged table row for each request the step can run.
+    num_keys = runner.config.max_model_len
+    shapes = {
+        "dcp_gather_index": (num_keys,),
+        "dcp_indexer_fp4_slots": (
+            num_keys + dcp_padded_shard_size(num_keys, world, interleave),
+        ),
+        "dcp_indexer_fp4_block_tables": (runner.max_bs, cols),
+    }
+    prefixes = ("", "ub0_", "ub1_")
+    homes = {p + name: var[p + name] for p in prefixes for name in shapes}
+    for p in prefixes:
+        for name, shape in shapes.items():
+            buf = homes[p + name]
+            assert tuple(buf.cpu.shape) == shape, p + name
+            assert buf._publication is None, p + name
+    assert len({id(buf) for buf in homes.values()}) == len(homes)
+
+    for counts in ([20, 12], [9, 30, 17]):
+        counts = np.asarray(counts, dtype=np.int32)
+        bs, tokens = len(counts), int(counts.sum())
+        batch = decode_batch(bs)
+        batch.total_seqs_num_decode = batch.total_tokens_num_decode = 0
+        batch.total_seqs_num_prefill = bs
+        batch.total_tokens_num_prefill = batch.total_tokens_num = tokens
+        batch.num_scheduled_tokens = counts
+        batch.context_lens = counts.copy()
+        batch.num_cached_tokens = [0] * bs
+        batch.last_block_num_tokens = ((counts - 1) % 16 + 1).tolist()
+        runner._advance_forward_vars()
+        runner._gate_staging_reuse()
+        publish_query_prefix(builder, batch, bs, tokens)
+        slices = cut_prefill_ubatches(bs, counts, tokens)
+        md, _ = builder.prepare_prefill(batch, bs, tokens, ubatch_slices=slices)
+        finish(runner)
+        torch.cuda.synchronize()
+        sets = [("", md, bs)] + [
+            (f"ub{i}_", ub_md, ub.request_slice.stop - ub.request_slice.start)
+            for i, (ub, ub_md) in enumerate(zip(slices, md.ubatches, strict=True))
+        ]
+        for p, meta, n in sets:
+            # The set's committed keys, as its own host mirrors hold them: a
+            # micro-batch resuming a cut request has a cached prefix.
+            committed = "cu_seqlens_k" if meta.has_cached else "cu_seqlens_q"
+            g_cu = var[p + committed].np[: n + 1].astype(np.int64)
+            g_lens = np.diff(g_cu)
+            lpad = dcp_padded_shard_size(g_lens, world, interleave)
+            cu_pad = np.r_[0, lpad.cumsum()]
+            gather = dcp_gather_index([(0, n)], g_cu, cu_pad, world, interleave)[0]
+            index = meta.dcp_indexer_gather_index
+            assert index.data_ptr() == homes[p + "dcp_gather_index"].gpu.data_ptr()
+            assert index.cpu().tolist() == gather.gather_index.tolist(), p
+            # Each request's keys staged from a page of its own.
+            pages = -(-g_lens // block)
+            first = np.r_[0, pages.cumsum()]
+            stage = np.repeat(first[:-1] * block - g_cu[:-1], g_lens) + np.arange(
+                g_cu[-1]
+            )
+            slots = homes[p + "dcp_indexer_fp4_slots"].gpu
+            n_read = int(cu_pad[-1])
+            assert (
+                slots[n_read : n_read + len(stage)].cpu().tolist() == stage.tolist()
+            ), p
+            staged = (
+                meta.dcp_indexer_fp4_stage_page.long() * block
+                + meta.dcp_indexer_fp4_stage_row.long()
+            )
+            assert staged.cpu().tolist() == stage.tolist(), p
+            # The staged block tables, at the block tables' width.
+            tables = meta.dcp_indexer_fp4_block_tables
+            home = homes[p + "dcp_indexer_fp4_block_tables"]
+            assert tables.data_ptr() == home.gpu.data_ptr(), p
+            assert tables.cpu().tolist() == [
+                [int(first[r]) + c if c < pages[r] else 0 for c in range(cols)]
+                for r in range(n)
+            ], p
+        for name, buf in homes.items():
+            assert var[name] is buf, name
 
 
 def _assert_picks(got, want, ends, topk):
