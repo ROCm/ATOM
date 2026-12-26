@@ -192,6 +192,7 @@ class TestUndeferredSpecPlaceholders:
                 speculative_config=SimpleNamespace(
                     num_speculative_tokens=self.mtp_k,
                     block_drafter_profile=DSPARK_BLOCK_DRAFTER,
+                    draft_model_hf_config=None,
                 ),
                 num_kvcache_blocks=64,
             )

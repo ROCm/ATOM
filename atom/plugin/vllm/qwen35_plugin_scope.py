@@ -29,10 +29,9 @@ def use_qwen35_vllm_attention_patch() -> bool:
     atom_config = maybe_get_current_atom_config()
     if atom_config is None:  # not an ATOM-configured model
         return False
-    plugin_config = getattr(atom_config, "plugin_config", None)
-    if not getattr(plugin_config, "is_vllm", False):
+    if not getattr(atom_config.plugin_config, "is_vllm", False):
         return False
-    hf_config = getattr(atom_config, "hf_config", None)
+    hf_config = atom_config.hf_config
     archs = getattr(hf_config, "architectures", None) or []
     qwen35_archs = {
         "Qwen3_5MoeForConditionalGeneration",

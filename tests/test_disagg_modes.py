@@ -53,6 +53,7 @@ def test_decode_handoff_builds_full_mtp_window(seq_factory):
     class SpecConfig:
         num_speculative_tokens = 3
         block_drafter_profile = DSPARK_BLOCK_DRAFTER
+        draft_model_hf_config = None
 
     from atom.model_engine.scheduler import DecodeScheduler
 

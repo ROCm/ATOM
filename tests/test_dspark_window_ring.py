@@ -98,11 +98,14 @@ def _config(arch="K3DSparkGQASWAModel", target="kimi_linear", tp=8, k=4, state=F
         head_dim=64,
         sliding_window=2048,
     )
+    from atom.spec_decode.block_drafter import DSPARK_BLOCK_DRAFTER
+
     spec = types.SimpleNamespace(
         method="dspark",
         draft_model_hf_config=hf,
         num_speculative_tokens=k,
         draft_kv_dtype="fp8",
+        block_drafter_profile=DSPARK_BLOCK_DRAFTER,
     )
     return types.SimpleNamespace(
         speculative_config=spec,

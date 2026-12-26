@@ -43,6 +43,7 @@ def scheduler(
                 num_speculative_tokens=width - 1,
                 use_dspark=lambda: True,
                 block_drafter_profile=DSPARK_BLOCK_DRAFTER,
+                draft_model_hf_config=None,
             )
             if width > 1
             else None
