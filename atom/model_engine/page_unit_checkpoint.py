@@ -1577,16 +1577,18 @@ class PagedStateCheckpointCoordinator:
     def rerank_checkpoints(self, seq: Sequence) -> tuple[int, tuple[int, ...]]:
         """Re-rank `seq`'s checkpoints as its blocks are released, and return
         `(resumed, stored)`: the HBM image it resumed from (-1 for none) and
-        the images it left that HBM still holds.
+        the images it stored, those HBM has evicted since included.
 
-        Its stored images become as warm as its prefix. The image it resumed
+        Those HBM still holds become as warm as its prefix. The image it resumed
         from is superseded, but is demoted only when a successor is restored
         (`begin_restore`): the next turn falls back to it when its prompt end
         lands inside the successor's anchor block.
         """
         resumed = self._resumed_from.pop(id(seq), -1)
-        stored = [h for h in self._stored_by.pop(id(seq), ()) if self.store.contains(h)]
+        stored = self._stored_by.pop(id(seq), ())
         for h in stored:
+            if not self.store.contains(h):
+                continue
             self.store.touch(h)
             if resumed != -1 and h != resumed:
                 self.store.set_predecessor(h, resumed)

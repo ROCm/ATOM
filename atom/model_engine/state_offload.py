@@ -373,7 +373,8 @@ class StateOffloadIndex:
 
     def on_release(self, req_id, resumed: int, stored, is_shared) -> None:
         """`req_id`'s blocks are released: `resumed` is the HBM image it
-        resumed from (-1 for none), `stored` the images it left in HBM, and
+        resumed from (-1 for none), `stored` the images of its prompt it stored
+        (HBM may have evicted some; a decode boundary's is not one), and
         `is_shared(h)` whether HBM saw `h` restored by more than one request.
         Passed on to the tier's retention policy, if it has one."""
         if self.retention is not None:

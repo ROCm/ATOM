@@ -1494,6 +1494,43 @@ def test_superseded_images_stay_off_when_dp_ranks_share_the_store(
         scheduler.close()
 
 
+@pytest.mark.parametrize(
+    "switch, affinity, on", [("1", "1", True), ("1", "0", False), ("0", "1", False)]
+)
+def test_dp_ranks_drop_superseded_images_only_with_session_affinity(
+    cluster, monkeypatch, caplog, switch, affinity, on
+):
+    monkeypatch.setenv("ATOM_STORE_STATE_DROP_SUPERSEDED", "1")
+    monkeypatch.setenv("ATOM_STORE_STATE_DROP_SUPERSEDED_DP", switch)
+    monkeypatch.setenv("ATOM_DP_SESSION_AFFINITY", affinity)
+    monkeypatch.setenv("ATOM_STORE_STATE_SUCCESSOR_FRESH_S", "600")
+    scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config())
+    try:
+        scheduler._config.parallel_config = SimpleNamespace(data_parallel_size=8)
+        with caplog.at_level("WARNING", logger="atom"):
+            index = _bind_state(scheduler)
+        assert (index.retention is not None) is on
+        assert ("DP ranks share the Store namespace" in caplog.text) is not on
+        if on:
+            assert index.retention is scheduler._superseded
+            assert index.retention._fresh_s == 600
+    finally:
+        scheduler.close()
+
+
+@pytest.mark.parametrize("ranks", [1, 8])
+def test_the_dp_switch_alone_turns_nothing_on(cluster, monkeypatch, ranks):
+    monkeypatch.delenv("ATOM_STORE_STATE_DROP_SUPERSEDED", raising=False)
+    monkeypatch.setenv("ATOM_STORE_STATE_DROP_SUPERSEDED_DP", "1")
+    monkeypatch.setenv("ATOM_DP_SESSION_AFFINITY", "1")
+    scheduler = store_k3.MooncakeStoreStateScheduler(_k3_config())
+    try:
+        scheduler._config.parallel_config = SimpleNamespace(data_parallel_size=ranks)
+        assert _bind_state(scheduler).retention is None
+    finally:
+        scheduler.close()
+
+
 def test_retention_counters_reach_the_stats_lines(k3_worker, caplog, monkeypatch):
     import logging
 

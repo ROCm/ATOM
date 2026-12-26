@@ -1492,6 +1492,66 @@ class TestPagedCopyCheckpoint:
         assert not index.could_serve(h1)
         assert policy.take_removes() == [h1]
 
+    def _resumed_under_retention(self):
+        """A request that resumed from HBM image `h1`, which the Store has too,
+        under the Store's retention policy: `(bm, index, policy, seq, h1)`."""
+        from atom.kv_transfer.offload.mooncake_store.state_tier import (
+            SupersededImages,
+        )
+
+        bm = make_block_manager(paged_copy_config(), state_runtime=PAGED_COPY_RUNTIME)
+        first = self._admitted(bm)
+        bm.hash_blocks(first, bm.checkpoint_limit(first) - first.num_cached_tokens)
+        h1 = boundary_hash(bm, first)
+        bm.take_state_maintenance_ops()
+        bm.complete_previous_state_batch()
+        index = StateOffloadIndex(verified_for_s=5.0)
+        policy = index.retention = SupersededImages()
+        index.note_stored(h1)
+        bm.state_offload = index
+        seq = stateful_seq(list(range(48)))
+        bm.allocate(seq, bm.can_allocate(seq))
+        bm.take_state_maintenance_ops()
+        bm.complete_previous_state_batch()
+        return bm, index, policy, seq, h1
+
+    def test_an_image_hbm_evicted_still_supersedes_its_predecessor(self):
+        """What the Store holds decides, not what HBM still does at release."""
+        bm, index, policy, seq, h1 = self._resumed_under_retention()
+        bm.hash_blocks(seq, bm.checkpoint_limit(seq) - seq.num_cached_tokens)
+        h2 = boundary_hash(bm, seq)
+        bm.take_state_maintenance_ops()
+        bm.complete_previous_state_batch()
+        index.note_stored(h2)
+        bm.paged_state_checkpoints.unindex(h2)
+        assert not bm.paged_state_checkpoints.contains(h2)
+        bm.deallocate(seq)
+        assert policy.take_removes() == [h1] and not index.could_serve(h1)
+
+    def test_a_decode_boundary_image_supersedes_nothing(self):
+        """It is keyed over sampled tokens. A next turn that carries another
+        answer, or the prompt sent again, still resumes from the prompt's own."""
+        bm, index, policy, seq, h1 = self._resumed_under_retention()
+        decode_image = 987654321
+        assert decode_image not in bm.full_prompt_chain(seq)
+        index.note_stored(decode_image)
+        bm.paged_state_checkpoints._stored_by[id(seq)] = [decode_image]
+        bm.deallocate(seq)
+        assert index.could_serve(h1) and policy.take_removes() == []
+
+    def test_a_release_without_retention_reads_no_prompt_chain(self, monkeypatch):
+        """With ATOM_STORE_STATE_DROP_SUPERSEDED off a release does no more
+        than before the policy existed."""
+        bm, index, _policy, seq, _h1 = self._resumed_under_retention()
+        index.retention = None
+        bm.hash_blocks(seq, bm.checkpoint_limit(seq) - seq.num_cached_tokens)
+        bm.take_state_maintenance_ops()
+        bm.complete_previous_state_batch()
+        monkeypatch.setattr(bm, "full_prompt_chain", lambda seq: pytest.fail("read"))
+        monkeypatch.setattr(index, "on_release", lambda *a: pytest.fail("called"))
+        bm.deallocate(seq)
+        assert index.hashes
+
     def test_a_joint_retreat_to_hbm_counts_its_restore_for_retention(self):
         """`retreat_joint_to_hbm` -> `_bind_existing_slot` -> `on_restore`:
         a request that falls back to its HBM hit resumed from that image."""
@@ -1603,6 +1663,8 @@ class TestPagedCopyCheckpoint:
     class _TierIndex:
         """The engine-side index, reduced to what `_attach_state_slots` reads."""
 
+        retention = None
+
         def __init__(self, *hashes):
             self.hashes = set(hashes)
             self.pending_loads = {}
@@ -1612,9 +1674,6 @@ class TestPagedCopyCheckpoint:
             return h in self.hashes
 
         def want_touch(self, h):
-            pass
-
-        def on_release(self, req_id, resumed, stored, is_shared):
             pass
 
         def on_restore(self, h):
@@ -5257,6 +5316,8 @@ class TestPagedAllocateAimsTheStateLegAtTheJointBoundary:
     """
 
     class _TierIndex:
+        retention = None
+
         def __init__(self, *hashes):
             self.hashes = set(hashes)
             self.pending_loads = {}
@@ -5268,9 +5329,6 @@ class TestPagedAllocateAimsTheStateLegAtTheJointBoundary:
             return self.can_load and h in self.hashes
 
         def want_touch(self, h):
-            pass
-
-        def on_release(self, req_id, resumed, stored, is_shared):
             pass
 
         def on_restore(self, h):

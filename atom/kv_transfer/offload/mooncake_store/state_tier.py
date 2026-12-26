@@ -88,21 +88,23 @@ class SupersededImages:
     on the engine's `StateOffloadIndex` (`StateOffloadIndex.retention`).
 
     A request that resumed from image H (an HBM checkpoint, or a Store load
-    that landed for it) and left newer images makes H superseded: the next
-    turn of its conversation resumes from one of those, and H only holds Store
-    capacity the KV chunks could use. H is retired -- dropped from the index,
-    kept out of discovery, and removed (non-force) by every holder -- once a
-    successor is fresh in the Store: its store or a load of it landed within
-    the index's verified window (touch verdicts are not evidence: an
-    unanswered touch reads as present). Until then H stays the fallback, so a
-    resume always has one of the two. An image more than one request resumed
-    from -- HBM restores (`restored`) and Store loads (`load_landed`) counted
-    together, as they happen -- is a shared prefix and stays; that is checked again when a
-    deferred retirement comes due. An image stored again is live again: its
-    unsent removal and any pending retirement of it are dropped.
+    that landed for it) and stored newer images of its prompt makes H
+    superseded: the next turn of its conversation resumes from one of those,
+    and H only holds Store capacity the KV chunks could use. H is retired --
+    dropped from the index, kept out of discovery, and removed (non-force) by
+    every holder -- once a successor is fresh in the Store: its store or a load
+    of it landed within `fresh_s` seconds, or with 0 the index's verified window
+    (touch verdicts are not evidence: an unanswered touch reads as present).
+    Until then H stays the fallback, so a resume always has one of the two. An
+    image more than one request resumed from -- HBM restores (`restored`) and
+    Store loads (`load_landed`) counted together, as they happen -- is a shared
+    prefix and stays; that is checked again when a deferred retirement comes
+    due. An image stored again is live again: its unsent removal and any pending
+    retirement of it are dropped.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, fresh_s: float = 0.0) -> None:
+        self._fresh_s = fresh_s
         self._resumed_from: OrderedDict = OrderedDict()
         # image -> requests that resumed from it (HBM restores + Store loads).
         self._uses: OrderedDict[int, int] = OrderedDict()
@@ -187,7 +189,7 @@ class SupersededImages:
         # Still indexed too: a failed load or a negative touch since the
         # evidence has taken it out, and it is no fallback then.
         at = self._fresh.get(h)
-        window = index.verified_for_s
+        window = self._fresh_s or index.verified_for_s
         return (
             at is not None
             and window > 0
@@ -866,19 +868,27 @@ class MooncakeStoreStateScheduler(KimiK3StateScheduling, MooncakeStoreOffloadSch
             and index.can_store
         ):
             dp_size = self._config.parallel_config.data_parallel_size
-            if dp_size > 1:
+            if dp_size > 1 and not (
+                envs.ATOM_STORE_STATE_DROP_SUPERSEDED_DP
+                and envs.ATOM_DP_SESSION_AFFINITY
+            ):
                 # Every DP rank reads and writes the same image keys, and the
                 # policy sees only this engine's resumes: an image another
-                # rank resumes from would not count as shared.
+                # rank resumes from would not count as shared. Session affinity
+                # leaves that to the images conversations share.
                 logger.warning(
                     "Mooncake Store state tier: ATOM_STORE_STATE_DROP_SUPERSEDED "
                     "is off: %d DP ranks share the Store namespace, and the "
-                    "policy counts only this engine's resumes",
+                    "policy counts only this engine's resumes; "
+                    "ATOM_STORE_STATE_DROP_SUPERSEDED_DP=1 with "
+                    "ATOM_DP_SESSION_AFFINITY=1 turns it on",
                     dp_size,
                 )
             else:
                 # A producer stores without loading: retention needs no probe.
-                self._superseded = index.retention = SupersededImages()
+                self._superseded = index.retention = SupersededImages(
+                    envs.ATOM_STORE_STATE_SUCCESSOR_FRESH_S
+                )
         if coordinator is None or index is None or not index.can_load:
             return
         hbs = block_manager.hash_block_size

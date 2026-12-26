@@ -582,7 +582,9 @@ reverse).
   state image a request resumed from, once its newer image is fresh in the
   Store and no other request of this engine resumed from it; every holding
   worker removes its part, non-force). The use counts are this engine's own, so
-  the switch is off with more than one DP rank; several servers of the same
+  the switch is off with more than one DP rank, unless
+  `ATOM_STORE_STATE_DROP_SUPERSEDED_DP=1` and `ATOM_DP_SESSION_AFFINITY=1` say
+  that a conversation stays on one; several servers of the same
   model and layout on one Store master share the namespace too, and nothing
   detects that. A request that waits for KV
   blocks after its lookup outlives it, so for a hit more than a second old
@@ -1805,7 +1807,9 @@ Connector-specific tuning (env):
 | `OFFLOAD_COMMITTED_SIDECAR_CAPACITY` | 65536 | Positive integer bound for scheduler-session AOS1 commit discovery. Oldest commits are evicted first. |
 | `ATOM_STORE_ASYNC_RENEW` | 0 | Mooncake Store only: renew a load's read leases on the bounded renewal executor instead of blocking the scheduler. A finished renewal, a timeout, an error, a cancelled renewal, a rejected submission (full executor) or a renewal still stuck from an earlier load all dispatch the get as the synchronous path does; a renewal already queued behind a hung RPC stays parked until its own 1 s timeout. A state tier (Kimi-K3) keeps it off, with a warning: a parked renewal would hold the KV leg while the state leg lands. |
 | `ATOM_STORE_COEVICT_ORPHANS` | 0 | Mooncake Store only: lookups probe without a lease, lease only the hit's chunks, and remove the rank objects past a truncated hit once its hole was seen 35 s (see the lookup bullet). Needs the `batch_probe_key` and `batch_remove` bindings. |
-| `ATOM_STORE_STATE_DROP_SUPERSEDED` | 0 | Mooncake Store state tier only: retire and remove (non-force) the state image a request resumed from once its newer image is fresh in the Store; shared prefixes stay. Off with more than one DP rank on the namespace. Servers of the same model and layout on one Store master share the namespace too, and nothing detects that. |
+| `ATOM_STORE_STATE_DROP_SUPERSEDED` | 0 | Mooncake Store state tier only: retire and remove (non-force) the state image a request resumed from once a newer image of its prompt is fresh in the Store; shared prefixes stay. Off with more than one DP rank on the namespace, unless the next switch is on. Servers of the same model and layout on one Store master share the namespace too, and nothing detects that. |
+| `ATOM_STORE_STATE_DROP_SUPERSEDED_DP` | 0 | The above over several DP ranks too, with `ATOM_DP_SESSION_AFFINITY=1`. An image another rank still wants may go; its load then fails and the request recomputes. |
+| `ATOM_STORE_STATE_SUCCESSOR_FRESH_S` | 0 | Seconds a landed store or load shows that the newer image is in the Store; 0 is the index's verified window. |
 | `OFFLOAD_PROFILE` | 0 | Emit `[OFFLOAD-SAVE-PROF]` / `[OFFLOAD-LOAD-PROF]` records with transfer counts, fast-path evidence, and outer store/retrieve wall time. |
 
 Pinned-host asynchronous copies and one batched PAGE block-ID upload per

@@ -4700,11 +4700,15 @@ class BlockManager:
         if self.paged_state_checkpoints is not None:
             self.paged_state_checkpoints.forget_pending(seq)
             resumed, stored = self.paged_state_checkpoints.rerank_checkpoints(seq)
-            if self.state_offload is not None:
-                self.state_offload.on_release(
+            index = self.state_offload
+            if index is not None and index.retention is not None:
+                # Prompt images only: a decode boundary's prefix holds sampled
+                # tokens, which the next turn need not repeat.
+                prompt = set(self.full_prompt_chain(seq)) if stored else ()
+                index.on_release(
                     seq.id,
                     resumed,
-                    stored,
+                    tuple(h for h in stored if h in prompt),
                     self.paged_state_checkpoints.restored_more_than_once,
                 )
         # A midstep reservation is the same intent one step earlier: a slot
