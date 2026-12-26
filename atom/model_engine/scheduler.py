@@ -5340,8 +5340,9 @@ class Scheduler:
             chunk > 0
         ), f"chunk must be positive: {chunk=}, {num_new_tokens=}, {budget_remaining=}"
 
-    def _record_cache_reuse(self, seq: Sequence) -> None:
-        """Account local prefix reuse at prefill or first PD decode admission."""
+    def _record_cache_reuse(self, seq: Sequence, tier_loaded: bool = True) -> None:
+        """Account local prefix reuse at prefill or first PD decode admission.
+        Without `tier_loaded`, what `seq` holds past its HBM hit was computed."""
         if self.engine_stats.cache_enabled:
             # Hit counts are in hash blocks — one block_table entry spans
             # `block_size * dcp_world_size` tokens — so scaling by block_size
@@ -5371,7 +5372,7 @@ class Scheduler:
                 else max(seq.num_cached_tokens, seq.replay_until)
             )
             hbm_cached_tokens = min(cached_tokens, wanted_tokens)
-            offload_tokens = cached_tokens - hbm_cached_tokens
+            offload_tokens = cached_tokens - hbm_cached_tokens if tier_loaded else 0
             self.engine_stats.update_cache(
                 hbm_cached_tokens,
                 seq.num_tokens,
@@ -5394,8 +5395,11 @@ class Scheduler:
         if self._muse_admission:
             self.admission_policy.note_fresh_admission(seq.id)
         self._early_load.note_prefill(seq.id)
-        self._record_cache_reuse(seq)
-        self._note_dp_reuse(seq)
+        # Else once its load settled: when it is scheduled again, or refused in
+        # `_park_ready_offload_partial_prefills`.
+        if not self._handoff_load_pending(seq):
+            self._record_cache_reuse(seq)
+            self._note_dp_reuse(seq)
         self._tick_cost += self._chunk_cost(seq.num_cached_tokens, chunk)
         num_batched_tokens += chunk
         # Admitted: its walked-past window ends.
@@ -5488,6 +5492,11 @@ class Scheduler:
             seq.id,
         )
         return bool(self.block_manager.cancel_state_load(seq))
+
+    def _handoff_load_pending(self, seq: Sequence) -> bool:
+        """Whether `seq` prefills to a chunk boundary to park there for a load."""
+        pending = getattr(self.kv_connector, "partial_prefill_load_pending", None)
+        return pending is not None and pending(seq)
 
     def _note_dp_reuse(self, seq: Sequence) -> None:
         """Report, once, how much of its prompt `seq` reused, if `share_cache`
@@ -7495,7 +7504,11 @@ class Scheduler:
         keep_running: deque[Sequence] = deque()
         while self.running:
             seq = self.running.popleft()
+            pending = self._handoff_load_pending(seq)
             should_park = self.kv_connector.should_park_partial_prefill_for_load(seq)
+            if pending and not should_park and not self._handoff_load_pending(seq):
+                self._record_cache_reuse(seq, tier_loaded=False)
+                self._note_dp_reuse(seq)
             if should_park:
                 if seq.is_partial_prefill:
                     seq.is_partial_prefill = False

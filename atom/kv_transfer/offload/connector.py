@@ -352,6 +352,10 @@ class LMCacheOffloadConnectorScheduler(KVConnectorSchedulerBase):
         callback = getattr(self._impl, "adjust_prefill_chunk_after_alloc", None)
         return callback(seq, chunk) if callback is not None else chunk
 
+    def partial_prefill_load_pending(self, seq) -> bool:
+        callback = getattr(self._impl, "partial_prefill_load_pending", None)
+        return callback(seq) if callback is not None else False
+
     def should_park_partial_prefill_for_load(self, seq) -> bool:
         callback = getattr(self._impl, "should_park_partial_prefill_for_load", None)
         return callback(seq) if callback is not None else False
