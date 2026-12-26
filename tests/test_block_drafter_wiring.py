@@ -10,7 +10,6 @@ from aiter_stub import atom_under_stubs
 
 class _Profile:
     proposer_class = "atom.spec_decode.dspark_proposer.DFlash2Proposer"
-    starts_at_bonus = True
 
     def __init__(self, query_bonus=1):
         self.query_bonus = query_bonus
@@ -82,7 +81,7 @@ def test_factory_selects_profile_registered_proposer_class():
         assert factory.drafter_class(config) is proposer.DFlash2Proposer
 
 
-def test_proposer_block_shift_comes_from_registered_profile():
+def test_proposer_query_rows_come_from_registered_profile():
     with atom_under_stubs() as load:
         proposer_type = load("atom.spec_decode.dspark_proposer").DSparkProposer
 
@@ -94,6 +93,6 @@ def test_proposer_block_shift_comes_from_registered_profile():
     model = SimpleNamespace(window_size=None)
     proposer._bind_drafter_widths(model)
 
-    assert proposer._block_shift == 1
-    assert proposer._block_write_rows == 8
+    assert proposer.draft_tokens_per_seq == 7
     assert proposer.query_rows_per_seq == 8
+    assert profile.calls == [7]

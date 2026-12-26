@@ -948,8 +948,6 @@ def _proposer_with_graph_bs(
     p.mtp_k = mtp_k
     p.draft_tokens_per_seq = min(mtp_k, window)
     p.query_rows_per_seq = p.draft_tokens_per_seq
-    p._block_shift = 0
-    p._block_write_rows = p.draft_tokens_per_seq
     p.lossless = None  # lossless sampling off: the greedy draft
     p.model = types.SimpleNamespace(
         vocab_size=1024,
@@ -2446,8 +2444,6 @@ def _paged_proposer(
     p.mtp_k = 7
     p.draft_tokens_per_seq = 7
     p.query_rows_per_seq = 7
-    p._block_shift = 0
-    p._block_write_rows = 7
     p.dcp_world_size = dcp
     p.dcp_rank = 0
     p.config = types.SimpleNamespace(
@@ -2722,8 +2718,6 @@ def _persistent_probe(monkeypatch, *, page_size, dcp_world_size, dcp_persistent)
     p.mtp_k = 7
     p.draft_tokens_per_seq = 7
     p.query_rows_per_seq = 7
-    p._block_shift = 0
-    p._block_write_rows = 7
     p.dcp_world_size = dcp_world_size
     p.config = types.SimpleNamespace(max_num_seqs=8)
     p._blk_ps_bufs = None
@@ -3300,8 +3294,6 @@ def test_lossless_sampling_arms_on_the_built_gqa_draft(monkeypatch):
     p.mtp_k = 7
     p.draft_tokens_per_seq = 7
     p.query_rows_per_seq = 7
-    p._block_shift = 0
-    p._block_write_rows = 7
     p.model = draft
 
     assert draft.supports_lossless_draft
@@ -3336,8 +3328,6 @@ def test_csr_buffers_are_allocated_only_for_mla_block_plans(module, cls_name, is
     p.mtp_k = 7
     p.draft_tokens_per_seq = 7
     p.query_rows_per_seq = 7
-    p._block_shift = 0
-    p._block_write_rows = 7
     p.model = types.SimpleNamespace(
         block_attention_is_mla=draft_cls.block_attention_is_mla,
         kv_pool_spec=draft_cls.kv_pool_spec,

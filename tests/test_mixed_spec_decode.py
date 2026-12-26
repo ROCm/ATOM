@@ -256,8 +256,6 @@ def test_prefill_confidence_cannot_change_decode_budget_or_request_mapping(
     drafter.mtp_k = draft_width
     drafter.draft_tokens_per_seq = draft_width
     drafter.query_rows_per_seq = draft_width
-    drafter._block_shift = 0
-    drafter._block_write_rows = draft_width
     drafter._captures_aux = True
     drafter.speculative_config = SimpleNamespace(
         use_block_drafter_with_draft=lambda: with_draft
@@ -321,8 +319,6 @@ def test_separate_draft_handles_optional_confidence(scheduler_enabled, has_confi
     drafter.mtp_k = 3
     drafter.draft_tokens_per_seq = 3
     drafter.query_rows_per_seq = 3
-    drafter._block_shift = 0
-    drafter._block_write_rows = 3
     drafter.model = SimpleNamespace()
     drafter.runner = SimpleNamespace(
         forward_vars={"batch_info": SimpleNamespace(gpu=torch.zeros(3))}
