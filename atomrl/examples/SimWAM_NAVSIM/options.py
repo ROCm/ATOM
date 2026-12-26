@@ -62,10 +62,18 @@ INEXACT = (
     "batched_logp_nograd",
     "prefill_graph",
     "xattn_kv",
+    "aiter_rmsnorm",
+)
+# AITER Triton kernels, in no preset until their GPU checks are done
+KERNELS = (
+    "exact_gate",  # bit-identical
+    "triton_rope",
+    "triton_rmsnorm_bwd",  # needs aiter#8979
+    "fused_ln_modulate",  # needs aiter#8980
 )
 # checks the lean attention, the no-grad graphs and the training graphs against eager on every call
 DEBUG = ("verify",)
-PATCHES = EXACT + INEXACT + DEBUG
+PATCHES = EXACT + INEXACT + KERNELS + DEBUG
 
 PDM_WORKERS = 8
 
