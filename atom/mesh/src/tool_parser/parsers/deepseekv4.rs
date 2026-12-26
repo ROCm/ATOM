@@ -199,6 +199,20 @@ impl DsmlParser {
         serde_json::to_string(&Value::Object(params)).unwrap_or_else(|_| "{}".to_string())
     }
 
+    /// Take the buffer as normal text, without stray DSML end tokens.
+    fn take_text_buffer(&mut self) -> String {
+        let mut normal_text = std::mem::take(&mut self.buffer);
+        for end_token in [
+            self.block_close.as_str(),
+            &self.invoke_end_tag,
+            &self.parameter_end_tag,
+            EOS_TOKEN,
+        ] {
+            normal_text = normal_text.replace(end_token, "");
+        }
+        normal_text
+    }
+
     /// Parse a single complete invoke block into a ToolCall
     fn parse_invoke(&self, name: &str, content: &str) -> ToolCall {
         let arguments = self.parse_parameters_from_dsml(content, false);
@@ -283,17 +297,8 @@ impl ToolParser for DsmlParser {
         });
 
         if !has_dsml && !has_partial_prefix {
-            let mut normal_text = std::mem::take(&mut self.buffer);
-            for end_token in [
-                self.block_close.as_str(),
-                &self.invoke_end_tag,
-                &self.parameter_end_tag,
-                EOS_TOKEN,
-            ] {
-                normal_text = normal_text.replace(end_token, "");
-            }
             return Ok(StreamingParseResult {
-                normal_text,
+                normal_text: self.take_text_buffer(),
                 calls: vec![],
             });
         }
@@ -493,6 +498,14 @@ impl ToolParser for DsmlParser {
 
     fn get_unstreamed_tool_args(&self) -> Option<Vec<ToolCallItem>> {
         helpers::get_unstreamed_args(&self.prev_tool_call_arr, &self.streamed_args_for_tool)
+    }
+
+    fn take_held_text(&mut self) -> String {
+        // Without the DSML sentinel the buffer is text held for a possible partial tag.
+        if self.buffer.contains("<｜DSML｜") {
+            return String::new();
+        }
+        self.take_text_buffer()
     }
 
     fn reset(&mut self) {

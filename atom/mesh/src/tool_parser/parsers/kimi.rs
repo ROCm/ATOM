@@ -773,6 +773,29 @@ mod k3 {
             self.tools_open_re.is_match(text)
         }
 
+        fn take_held_text(&mut self) -> String {
+            // The content `extract_response_content` holds for a possible partial
+            // marker; none once a `tools` or response-close marker bounds it.
+            let body_start = self
+                .response_open_re
+                .find(&self.buffer)
+                .map_or(0, |m| m.end());
+            if self
+                .tools_open_re
+                .find_at(&self.buffer, body_start)
+                .is_some()
+                || self
+                    .response_close_re
+                    .find_at(&self.buffer, body_start)
+                    .is_some()
+            {
+                return String::new();
+            }
+            let held = self.buffer[self.sent_content_idx.max(body_start)..].to_string();
+            self.sent_content_idx = self.buffer.len();
+            held
+        }
+
         fn reset(&mut self) {
             self.buffer.clear();
             self.sent_content_idx = 0;
