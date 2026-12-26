@@ -163,6 +163,7 @@ class _Fused:
         self._slots: list[list] = []
         self._next = 0
         self._pointers: dict[tuple[int, ...], tuple[torch.Tensor, torch.Tensor]] = {}
+        self._said = False
 
     def _upload(self, values: list[int], dev) -> torch.Tensor:
         """``values`` as an int32 device tensor, through reused pinned buffers.
@@ -206,19 +207,31 @@ class _Fused:
             self._pointers[key] = hit
         return hit
 
+    def left_to_te(self, why: str) -> None:
+        """Say once that the switch is on and a call does not take the fused path."""
+        if not self._said:
+            self._said = True
+            logger.warning(
+                "%s=1, but TransformerEngine quantizes this call itself: %s. Later calls "
+                "it handles are not reported.",
+                ENV,
+                why,
+            )
+
     def plan(self, tensor, split_sections, quantizers, kwargs):
+        """The first quantizer when the fused path covers the call, or None."""
         te = self.te
         if kwargs.get("disable_bulk_allocation"):
-            return None
+            return self.left_to_te("CPU offloading")
         if not split_sections or len(quantizers) != len(split_sections):
-            return None
+            return self.left_to_te("no split, or not one quantizer a split")
         if tensor.dim() != 2 or not tensor.is_cuda:
-            return None
+            return self.left_to_te("not a 2-D tensor on the GPU")
         if tensor.dtype not in (torch.bfloat16, torch.float16, torch.float32):
-            return None
+            return self.left_to_te(f"input {tensor.dtype}")
         q0 = quantizers[0]
         if type(q0) is not te.CurrentScaling:
-            return None
+            return self.left_to_te(f"{type(q0).__name__} is not FP8 current scaling")
         for q in quantizers:
             if (
                 type(q) is not te.CurrentScaling
@@ -233,13 +246,17 @@ class _Fused:
                 or q.columnwise_usage != q0.columnwise_usage
                 or q.internal != q0.internal
             ):
-                return None
+                return self.left_to_te(
+                    "a quantizer unlike the others, with a given or reduced amax, or with "
+                    "state that is not fp32"
+                )
         if not q0.rowwise_usage or te.non_tn_supported:
-            return None
-        if te.to_torch_fp8(q0.dtype) not in (torch.float8_e4m3fn, torch.float8_e5m2):
-            return None
+            return self.left_to_te("no rowwise data, or a GEMM that needs no transpose")
+        fp8 = te.to_torch_fp8(q0.dtype)
+        if fp8 not in (torch.float8_e4m3fn, torch.float8_e5m2):
+            return self.left_to_te(f"{fp8}, whose bytes were not compared with its own")
         if sum(split_sections) != tensor.shape[0]:
-            return None
+            return self.left_to_te("splits that do not cover the rows")
         return q0
 
     def __call__(self, tensor, split_sections, quantizers, q0):
@@ -353,11 +370,10 @@ class _TexProxy:
         return getattr(self._real, name)
 
     def split_quantize(self, tensor, split_sections, quantizer_list, *args, **kwargs):
-        q0 = (
-            None
-            if args
-            else self._fused.plan(tensor, split_sections, quantizer_list, kwargs)
-        )
+        if args:
+            q0 = self._fused.left_to_te("positional options")
+        else:
+            q0 = self._fused.plan(tensor, split_sections, quantizer_list, kwargs)
         if q0 is None:
             return self._real.split_quantize(
                 tensor, split_sections, quantizer_list, *args, **kwargs
@@ -370,7 +386,10 @@ def install() -> bool:
 
     Returns True when the patch is in place. No-op unless ``ATOMRL_TE_GROUPED_FP8_QUANT=1``.
     """
-    if os.environ.get(ENV, "0") != "1" or triton is None:
+    if os.environ.get(ENV, "0") != "1":
+        return False
+    if triton is None:
+        logger.warning("%s=1, but Triton is not installed", ENV)
         return False
     try:
         from transformer_engine.pytorch.module import grouped_linear
@@ -383,6 +402,8 @@ def install() -> bool:
         return True
     grouped_linear.tex = _TexProxy(grouped_linear.tex, _Fused(te))
     logger.info(
-        "GroupedLinear FP8 current-scaling quantize: fused across splits (%s=1)", ENV
+        "GroupedLinear FP8 current-scaling quantize: fused across splits where the "
+        "kernels cover the call (%s=1)",
+        ENV,
     )
     return True

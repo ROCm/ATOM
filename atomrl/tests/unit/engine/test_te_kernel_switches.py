@@ -104,6 +104,44 @@ def test_a_te_without_a_grouped_linear_is_left_alone_with_a_warning(
     assert gq.ENV in caplog.text
 
 
+def test_a_missing_triton_is_reported(grouped_linear, monkeypatch, caplog):
+    monkeypatch.setattr(gq, "triton", None)
+    monkeypatch.delenv(gq.ENV, raising=False)
+    assert gq.install() is False and not caplog.records
+    monkeypatch.setenv(gq.ENV, "1")
+    assert gq.install() is False
+    assert f"{gq.ENV}=1" in caplog.text and "Triton" in caplog.text
+
+
+def test_the_first_call_left_to_te_is_reported_with_its_reason(
+    grouped_linear, monkeypatch, caplog
+):
+    """On MI300X no call is fused, and nothing else would say so."""
+    monkeypatch.setenv(gq.ENV, "1")
+    gq.install()
+    caplog.clear()
+    tex = grouped_linear.tex
+    fnuz = [_Quantizer(dtype=torch.float8_e4m3fnuz) for _ in range(2)]
+    for _ in range(3):
+        assert tex.split_quantize(_tensor(), [2, 4], fnuz) == "TE"
+    assert tex.split_quantize(_tensor(), [2, 4], fnuz, "an option") == "TE"
+    (record,) = caplog.records
+    assert record.levelname == "WARNING"
+    assert gq.ENV in record.getMessage() and "float8_e4m3fnuz" in record.getMessage()
+
+
+def test_a_te_without_triton_rmsnorm_is_reported(monkeypatch, caplog):
+    monkeypatch.setitem(sys.modules, "transformer_engine_torch", None)
+    monkeypatch.delenv("NVTE_USE_RMSNORM_TRITON", raising=False)
+    native._triton_rmsnorm_backward_only()
+    assert not caplog.records
+    monkeypatch.setenv("NVTE_USE_RMSNORM_TRITON", "1")
+    native._triton_rmsnorm_backward_only()
+    (record,) = caplog.records
+    assert record.levelname == "WARNING"
+    assert "NVTE_USE_RMSNORM_TRITON=1" in record.getMessage()
+
+
 def test_a_plain_current_scaling_call_is_fused():
     first = _Quantizer()
     fused = gq._Fused(_te())

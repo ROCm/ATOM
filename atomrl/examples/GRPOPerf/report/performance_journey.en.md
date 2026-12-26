@@ -75,7 +75,7 @@ NeMo-RL's own defaults, matched and not counted as optimizations: BF16 gradient 
 | 4. RDMA preflight failure with the 400 Gb/s NICs | the check required an exact NIC name while the collective library matches by prefix | select NICs with the library's syntax |
 | 5. Harness reused containers without comparing mounts | runs meant for 400 Gb/s actually ran over 200 Gb/s | compare mounts before reuse; those numbers discarded and re-measured |
 | 6. Stale compile cache after switching quantization | a block-FP8 run picked up the previous MXFP8 run's compiled graphs | one cache directory per layout / quantization |
-| 7. A tuned GEMM table needs its runtime module rebuilt | kernels missing from the compiled registry | rebuild that one module (71 s) into its own directory |
+| 7. The tuned block-FP8 GEMM table needs its runtime module rebuilt | kernels missing from the compiled registry | rebuild that one module (71 s) into its own directory; the MXFP8 table needs none, its kernels are FlyDSL ones that AITER compiles when it uses them |
 | 8. 64 GPUs crossed network rails | a small all-gather paired NICs of different index across the eight nodes | `NCCL_CROSS_NIC=0` |
 | 9. 8B KV-cache wake-up out of memory at 0.68 | a dozen cached 1-2 MiB rotary tables pinned whole 9 GiB segments, 29-48 GiB a GPU | clear that cache before handing memory back (adopted above) |
 | 10. ~40 s stalls in 8B on-policy | first written up as KV-cache preemption; actually a kernel compiled on the fly in a cold container (37.6 s) | pre-build the kernels on the node's disk; stalls gone |

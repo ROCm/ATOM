@@ -112,8 +112,9 @@ bash examples/run.sh <id or alias> --site <site.yaml> --atom-src .. --no-check \
   nodes need `NCCL_CROSS_NIC=0` (the eight-node entries set it). Inside a container the NICs work only with the
   host's matching `libionic` mounted; check `ibv_devices` in every container.
 - Pre-build aiter's kernels (`AITER_JIT_DIR` on the node's disk): a kernel compiled
-  during the measured steps adds 35-40 s to that step. After changing a tuned GEMM
-  table, rebuild that one GEMM module into its own directory.
+  during the measured steps adds 35-40 s to that step. After changing the tuned
+  block-FP8 GEMM table, rebuild that one GEMM module into its own directory (the MXFP8
+  table needs no rebuild).
 - Size a colocated KV cache by the GPU with the least free memory at wake-up, over
   full 10-step runs: free memory differs between ranks (235B at 0.80 once had
   69.8 GB free on one GPU against about 70-72 GB needed).

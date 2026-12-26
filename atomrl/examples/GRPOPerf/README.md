@@ -3,7 +3,8 @@
 Eight GRPO performance cases on NeMo-RL v0.8's recipes (Qwen3-30B-A3B as NeMo-RL defines
 them, Qwen3-8B on its Qwen3-32B recipe settings),
 run with AtomRL (Megatron native training, ATOM rollout) on 2 x 8 MI355X, with the
-metrics recomputed by NeMo-RL's formula. [中文](README_cn.md)
+metrics recomputed by NeMo-RL's formula; larger cases for Qwen3-32B and Qwen3-235B-A22B on
+two to eight hosts are in [examples.yaml](examples.yaml). [中文](README_cn.md)
 
 **Report.** The final measurement on MI355X, with all four precision tables
 (Qwen3-8B to Qwen3-235B-A22B on 8 to 64 GPUs), the method and the charts, is in
@@ -30,7 +31,7 @@ The Results below are this example's first measurement, before the speedups the 
 | F3 | `grpoperf-qwen3-8b-1stepoff-fp8gen` | Qwen3-8B | 1-step off | as B3 | ATOM `per_block_fp8` | 1x8 |
 | F4 | `grpoperf-qwen3-8b-onpolicy-fp8gen` | Qwen3-8B | on-policy | as B4 | ATOM `per_block_fp8` | 1x8 |
 
-Every case runs NeMo-RL's workload and GRPO for 10 steps: 64 prompts x 32 generations =
+Every case above runs NeMo-RL's workload and GRPO for 10 steps: 64 prompts x 32 generations =
 2048 samples per step, prompt + response <= 4096, OpenMathInstruct-2, one optimizer step
 per batch, Adam lr 3e-7 with 50 warmup steps from 3e-8, KL 0.01 (k3) to the initial
 model, leave-one-out advantages and the Math-Verify reward; for the MoE the router stays
@@ -38,6 +39,13 @@ frozen, in fp64, and the permutes are fused (NeMo-RL's defaults). Training is BF
 and `lm_head` stay BF16). F1 and F2 need ATOM's FP8 expert requantization in a weight
 sync. The check holds `perf/throughput` at step 8 within 10% of the case's default
 configuration (`examples.yaml`); B2, F1, F2 and `F2-12P4` only record it.
+
+The larger cases in [examples.yaml](examples.yaml) differ in the workload. Qwen3-32B
+(`Q32-*`) has 2 warmup steps, as its NeMo-RL recipe does. The Qwen3-8B cases above follow
+the same recipe but run 50, the 30B recipe's value: the learning rate differs in the first steps,
+the work of a step does not. Qwen3-235B-A22B (`Q235-*`) trains on 16 prompts x 32
+generations = 512 samples per step, prompt + response <= 8192, lr 5e-7 with 2 warmup steps
+from 5e-8.
 
 Each case follows the NeMo-RL recipe in the table on two settings that change a step's
 work: whether the old log-probs come from the training forward
@@ -220,8 +228,8 @@ scaling, E4M3, first and last layer in BF16, the rollout unchanged, each in its
 configuration from Examples; one run each on 261125
 ([measured/runs.csv](measured/runs.csv)). NeMo-RL's FP8 recipes train in BF16, so its gate,
 written for a BF16 trainer, does not apply; the mismatch is reported instead. These runs
-predate the NeMo-RL GRPO above (KL 0, group mean/std advantages, string-match reward)
-and have not been repeated on it.
+predate the NeMo-RL GRPO above (KL 0, group mean/std advantages, string-match reward).
+Table 2 of [the report](report/report.en.md) has the same cases measured on it.
 
 | # | Tokens/s/GPU | Step (s) | Train (s) | vs BF16 training | `k3_kl` | `token_mult_prob_error` median / last |
 |---|---|---|---|---|---|---|
@@ -251,7 +259,7 @@ bash examples/run.sh F4 --site site.yaml --atom-src .. --no-check \
 
 ## Metrics
 
-- Tokens/s/GPU = tokens of a step (prompt + response, all 2048 samples) / step time /
+- Tokens/s/GPU = tokens of a step (prompt + response, every sample) / step time /
   every GPU of the run, rollout GPUs included; AtomRL logs it as `perf/throughput`.
   G-Avg seq len = mean response tokens.
 - Gate: `token_mult_prob_error` (mean exp|rollout logprob - train logprob|) has a
@@ -259,18 +267,21 @@ bash examples/run.sh F4 --site site.yaml --atom-src .. --no-check \
 
 ## Differences from NeMo-RL
 
-The same algorithm and the same work per step; what differs is where things run.
+The same algorithm and the same work per step; what differs is where things run. The first
+and the fourth point are about the 30B and 8B cases; the larger ones follow in brackets.
 
 - The reference weights stay on the GPU and are exchanged in place for the reference
   forward; NeMo-RL keeps them on the host and copies them in and out every step. The
-  optimizer is not offloaded either: MI355X has the memory for both.
+  optimizer is not offloaded either: MI355X has the memory for both. (Qwen3-32B keeps the
+  reference weights on the host, as NeMo-RL does; Qwen3-235B-A22B on four hosts keeps the
+  optimizer there.)
 - 1-step off waits for the in-flight batch before the weight update; NeMo-RL updates the
   weights in flight (`in_flight_weight_updates`), so some of its trajectories mix two
   policies.
 - FP8 generation uses ATOM's `ptpc_fp8` (30B) and `per_block_fp8` (8B) where NeMo-RL uses
   MXFP8, with the same layers kept in BF16. The report's Table 4 has the same cases with
   MXFP8 generation, which ATOM's weight sync requantizes too.
-- Gradients are reduced in FP32 (NeMo-RL: BF16).
+- Gradients are reduced in FP32 (NeMo-RL: BF16). (Qwen3-32B: BF16.)
 - Each row uses its fastest parallel configuration (in the table), not NeMo-RL's layout.
 - NeMo-RL validates every 10 steps; these runs do not, which does not change training.
 - The prompts come from the same data, split and seed, in a different shuffle order.

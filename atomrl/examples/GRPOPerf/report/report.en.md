@@ -29,7 +29,7 @@ On the GRPO performance cases defined by NeMo-RL v0.8 (Qwen3-30B-A3B, Qwen3-32B 
 
 ## 2. Cases and setup
 
-**Recipes.** Each row uses NeMo-RL v0.8's recipe for the case (NeMo-RL defines no Qwen3-8B case; the Qwen3-8B rows use its Qwen3-32B recipe settings):
+**Recipes.** Each row uses NeMo-RL v0.8's recipe for the case (NeMo-RL defines no Qwen3-8B case; the Qwen3-8B rows use its Qwen3-32B recipe settings, but 50 learning-rate warmup steps where that recipe has 2):
 
 | Model | Type | Samples per step (generation and training batch) | Max sequence length | GPUs |
 |---|---|---|---|---|
@@ -56,14 +56,21 @@ Because the gate looks at the median and at step 10, a passing run can still inc
 
 ### 3.3 Code and configurations
 
-All rows except Qwen3-235B-A22B come from one frozen code version. The separated 64-GPU 235B rows run the same code with their own configurations; the colocated 64-GPU row (Table 1) also changes how the colocated weight sync is received. The 32-GPU 235B rows are earlier measurements, kept as references.
+| Rows | Commit |
+|---|---|
+| Qwen3-8B, Qwen3-30B-A3B, Qwen3-32B, all four tables | `6aa6c25eac4ce57882829ff94f5d1b78f853f640` (tag [`grpoperf-final-6aa6c25ea`](https://github.com/xysheng-AMD/ATOM/tree/grpoperf-final-6aa6c25ea)) |
+| Qwen3-235B-A22B on 64 GPUs, separated (Tables 2–4) | `2504eeaf6760576d8287fec4e93c7e3be05c563b`: the same code with their configurations added |
+| Qwen3-235B-A22B on 64 GPUs, colocated (Table 1) | one run at `7ea1685430198132a97a887a0a236c9cc6eb9ca4` (tag [`grpoperf-final-235b-7ea168543`](https://github.com/xysheng-AMD/ATOM/tree/grpoperf-final-235b-7ea168543)), which adds a fix to how a rank receives the colocated weight sync; the other at `2504eeaf6`, without that fix and with uncommitted diagnostic logging |
+| Qwen3-235B-A22B on 32 GPUs, reference rows | `622080105266ed9d3fe497e6d100af73bfe9c19f`, an earlier version |
+
+All of them are in the history of the second tag. Every run behind the tables, counted or not, is in [measured/report_runs.csv](../measured/report_runs.csv) with its commit, computed by `metrics.py` from the trainer log.
 
 Each row's configuration (parallel layout, how many GPUs train and how many generate, expert placement, fused kernels) comes from an automated strategy search ([strategy_report.en.md](strategy_report.en.md)). The layouts for 235B (expert parallelism is formed inside the data-parallel groups, so the factors do not multiply to the GPU count):
 
 - colocated (Table 1): all 64 GPUs train (Megatron PP4 × EP8 × DP16, optimizer on the GPU) and generate (ATOM TP4 × 16), weights synced through GPU IPC within each node;
 - separated (Tables 2–4): 48 GPUs train (PP6 × EP8, optimizer on the GPU) and 16 generate (ATOM TP8 × 2), weights synced over RDMA.
 
-The code is public in [ROCm/ATOM pull request #3937](https://github.com/ROCm/ATOM/pull/3937), with each case runnable from `atomrl/examples/GRPOPerf/`.
+[ROCm/ATOM pull request #3937](https://github.com/ROCm/ATOM/pull/3937) has the same changes on a newer main, with later commits; it is not the code that was measured.
 
 ### 3.4 Which changes count
 

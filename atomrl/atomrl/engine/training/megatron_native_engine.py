@@ -156,7 +156,12 @@ def _triton_rmsnorm_backward_only() -> None:
         import transformer_engine_torch as tex
         from transformer_engine.pytorch.module import _common
         from transformer_engine.pytorch.triton_kernels import rmsnorm
-    except ImportError:
+    except ImportError as e:
+        logger.warning(
+            "NVTE_USE_RMSNORM_TRITON=1, but the installed TransformerEngine has no Triton "
+            "RMSNorm: %s",
+            e,
+        )
         return
     for name in (
         "_rmsnorm_fwd_triton",

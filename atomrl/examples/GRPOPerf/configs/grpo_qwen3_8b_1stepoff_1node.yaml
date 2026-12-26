@@ -13,8 +13,9 @@
 # NeMo-RL's layout [2,1,1,1]: policy.training.megatron_cfg.tensor_model_parallel_size=2
 # policy.training.megatron_cfg.sequence_parallel=true (about half the throughput).
 # NeMo-RL v0.8 recipe: 64 prompts x 32 generations = 2048 samples per step, one
-# optimizer step, prompt + response <= 4096, T=1.0, Adam lr 3e-7 (50 warmup),
-# wd 0.01, betas (0.9, 0.999), clip 1.0, PPO clip 0.2. Deviations: README.md.
+# optimizer step, prompt + response <= 4096, T=1.0, Adam lr 3e-7 (the
+# recipe has 2 warmup steps, this case 50), wd 0.01, betas (0.9, 0.999), clip 1.0, PPO
+# clip 0.2. Deviations: README.md.
 
 cluster:
   num_nodes: 1

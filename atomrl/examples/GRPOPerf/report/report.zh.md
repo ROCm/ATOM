@@ -29,7 +29,7 @@
 
 ## 2. 用例和环境
 
-**配方**。每一行用 NeMo-RL v0.8 对应用例的配方（NeMo-RL 没有定义 Qwen3-8B 用例，Qwen3-8B 的行用它 Qwen3-32B 配方的设置）：
+**配方**。每一行用 NeMo-RL v0.8 对应用例的配方（NeMo-RL 没有定义 Qwen3-8B 用例，Qwen3-8B 的行用它 Qwen3-32B 配方的设置，只有学习率 warmup 是 50 步，配方是 2 步）：
 
 | 模型 | 类型 | 每步样本数（生成和训练的批） | 最大序列长度 | 卡数 |
 |---|---|---|---|---|
@@ -56,14 +56,21 @@ NeMo-RL 的门槛看 `token_mult_prob_error`：所有回复 token 上 exp(|log p
 
 ### 3.3 代码和配置
 
-除 Qwen3-235B-A22B 以外的各行都来自同一个冻结的代码版本。64 卡 235B 的分离布局各行用同一份代码加各自的配置；64 卡共置那行（表 1）另外改了共置权重同步的接收方式。32 卡的 235B 各行是更早的测量，作参考保留。
+| 行 | 提交 |
+|---|---|
+| Qwen3-8B、Qwen3-30B-A3B、Qwen3-32B，四张表全部 | `6aa6c25eac4ce57882829ff94f5d1b78f853f640`（tag [`grpoperf-final-6aa6c25ea`](https://github.com/xysheng-AMD/ATOM/tree/grpoperf-final-6aa6c25ea)） |
+| Qwen3-235B-A22B 64 卡分离（表 2–4） | `2504eeaf6760576d8287fec4e93c7e3be05c563b`：同一份代码，加上它们的配置 |
+| Qwen3-235B-A22B 64 卡共置（表 1） | 一次在 `7ea1685430198132a97a887a0a236c9cc6eb9ca4`（tag [`grpoperf-final-235b-7ea168543`](https://github.com/xysheng-AMD/ATOM/tree/grpoperf-final-235b-7ea168543)），多一处修复，改的是共置同步时 rank 怎么接收权重；另一次在 `2504eeaf6`，没有这处修复，带未提交的诊断日志 |
+| Qwen3-235B-A22B 32 卡参考行 | `622080105266ed9d3fe497e6d100af73bfe9c19f`，更早的版本 |
+
+这几个提交都在第二个 tag 的历史里。四张表用到的每次运行（包括没有计入的）都在 [measured/report_runs.csv](../measured/report_runs.csv) 里，带提交号，由 `metrics.py` 从训练日志算出。
 
 每行的配置（并行布局、多少卡训练多少卡生成、专家摆放、融合算子）由自动策略搜索得到（[strategy_report.zh.md](strategy_report.zh.md)）。235B 的布局（专家并行是在数据并行组内部划分的，所以各因子乘起来不等于卡数）：
 
 - 共置（表 1）：64 卡都训练（Megatron PP4 × EP8 × DP16，优化器在 GPU 上），也都生成（ATOM TP4 × 16），权重在节点内走 GPU IPC 同步；
 - 分离（表 2–4）：48 卡训练（PP6 × EP8，优化器在 GPU 上），16 卡生成（ATOM TP8 × 2），权重走 RDMA 同步。
 
-代码在 [ROCm/ATOM PR #3937](https://github.com/ROCm/ATOM/pull/3937) 公开，用例在 `atomrl/examples/GRPOPerf/` 里可以直接运行。
+[ROCm/ATOM PR #3937](https://github.com/ROCm/ATOM/pull/3937) 是同样的改动放到更新的 main 上，另有后续提交，不是测量用的那份代码。
 
 ### 3.4 哪些改动计入
 
