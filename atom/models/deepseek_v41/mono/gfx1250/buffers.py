@@ -375,7 +375,7 @@ def scratch_bytes(K, nlt: int) -> dict[str, int]:
         "qkv_part": 2 * T * S.NQKV * 4,
         "qkv": T * S.NQKV * 2,
         "ss": nlt * S.SS_LAYER_F32 * 4,
-        "qr8": T * S.QL,
+        "qr8": S.QR8_BYTES,  # T_MAX rows and the block's tag words behind them
         "qrs": T * S.QL // 32,
         "kvn": T * S.KVD * 2,
         "q": T * S.NQ * 2,
