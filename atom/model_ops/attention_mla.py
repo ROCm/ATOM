@@ -71,6 +71,7 @@ from atom.distributed.pcp_utils import (
     pcp_allgather_rerange_many,
     pcp_is_enabled,
 )
+from atom.model_ops import sparse_mla_work_plan
 from atom.model_ops.attentions.sparse_mla_head_groups import (
     PERSISTENT_WORK_BUFFERS,
     sparse_prefill_kv_granularity,
@@ -84,7 +85,7 @@ from atom.model_ops.indexer.schedule import skips_index_topk
 from atom.model_ops.layernorm import RMSNorm
 from atom.model_ops.linear import use_triton_gemm
 from atom.model_ops.mla_fused.q_out_writer import select_decode_q_writer
-from atom.model_ops.sparse_mla_work_plan import patch_work_kv_ranges
+from atom.model_ops.sparse_mla_work_plan import patch_work_kv_ranges, take_written
 from atom.model_ops.triton_fused_mla_ctx_kv import fused_mla_ctx_norm_rope_cache
 from atom.model_ops.triton_fused_qkv_quant import (
     fused_kv_per_tensor_quant,
@@ -3122,7 +3123,12 @@ class MLAAttention(nn.Module):
                 self._template_geometry_checked = True
             if rows <= q.shape[0]:
                 # Shared layers read the preceding owner's indptr; patch anyway.
-                patch_work_kv_ranges(buffers[2], buffers[1], kvptr, rows)
+                # A layer whose indexer wrote the ranges (`take_written`) skips
+                # it; nothing looks before a launch has (`WRITER_ACTIVE`).
+                if not (
+                    sparse_mla_work_plan.WRITER_ACTIVE and take_written(attn_metadata)
+                ):
+                    patch_work_kv_ranges(buffers[2], buffers[1], kvptr, rows)
                 return buffers
             # An unpadded drafter holds fewer rows than the template: rebuild
             # into the step's fallback set and keep the template for later layers.

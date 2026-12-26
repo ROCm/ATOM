@@ -648,8 +648,11 @@ shared IndexShare layer at most 0.8 us slower
 ([#3622](https://github.com/ROCm/ATOM/pull/3622)). Fewer rows, other widths (64
 included), dtypes and arches keep the rebuild. The template uses nonempty
 placeholders and one item per workgroup, then each layer patches its current
-rank-local KV ranges. Shared IndexShare layers read the preceding owner's
-selection. Unqualified steps keep the existing rebuild path.
+rank-local KV ranges, unless its DSA indexer launch already wrote them and
+marked the step (`sparse_mla_work_plan.decode_template_target` /
+`mark_written`, a hook for out-of-tree indexer kernels; nothing in ATOM marks a
+step). Shared IndexShare layers read the preceding owner's selection.
+Unqualified steps keep the existing rebuild path.
 
 Reuse is limited to 256 query rows and the exact geometry's workgroup capacity;
 the backing buffers cover the configured query-width range, including

@@ -19,6 +19,7 @@ with atom_under_stubs() as load:
     stub_aiter_mla = load("atom.model_ops.attentions.aiter_mla")
     stub_attention_mla = load("atom.model_ops.attention_mla")
     stub_dcp_ops = load("atom.model_ops.dcp_ops")
+    stub_work_plan = load("atom.model_ops.sparse_mla_work_plan")
 
 WORK = (
     "work_meta_data",
@@ -145,6 +146,8 @@ def runtime():
         get_mla_metadata_info_v1=sizes,
         decode_update_mla_metadata_v1=planner,
         patch_work_kv_ranges=patch,
+        take_written=stub_work_plan.take_written,
+        sparse_mla_work_plan=stub_work_plan,
         mla_decode_fwd=launch,
         calls=calls,
     )
@@ -341,6 +344,68 @@ def test_fewer_query_rows_rebuild_into_the_fallback_set(runtime, max_q):
     )
     torch.testing.assert_close(lse[live], expected_lse[live])
     assert len(runtime["calls"]) == 2
+
+
+@pytest.mark.parametrize("max_q", [1, 8])
+def test_a_layer_whose_indexer_wrote_the_template_ranges_skips_the_patch(
+    runtime, monkeypatch, max_q
+):
+    """`decode_template_target` names the work items the layer's decode
+    patches; a launch that wrote their ranges marks the step (`mark_written`),
+    and the decode takes the mark and reads the template as written. The next
+    layer, unmarked, patches again."""
+    monkeypatch.setattr(stub_work_plan, "WRITER_ACTIVE", False)
+    _, md, layer = setup(runtime, 16, max_q)
+    patched = []
+    patch = runtime["patch_work_kv_ranges"]
+
+    def spy(info, *args):
+        patched.append((info, *args))
+        patch(info, *args)
+
+    runtime["patch_work_kv_ranges"] = spy
+    live = selection(md, 16, 1) > 0
+    q, kv = torch.randn(16, 64, 8).bfloat16(), torch.randn(97, 1, 8).bfloat16()
+    expected, _ = reference(q, kv, md, 4, layer.scale)
+    layer._forward_decode(q, kv, md, return_lse=True)
+    info, items, groups = stub_work_plan.decode_template_target(md, 16)
+    prefix = "sparse_mtp_" if max_q > 1 else ""
+    assert info is getattr(md, f"{prefix}work_info_set")
+    # what the decode patched: the template's items, its row groups
+    ((patched_info, _, _, rows, *head_groups),) = patched
+    assert patched_info is info and (rows, *(head_groups or [1])) == (items, groups)
+    stub_work_plan.mark_written(md)
+    out, _ = layer._forward_decode(q, kv, md, return_lse=True)
+    assert len(patched) == 1 and stub_work_plan.WRITTEN not in md.__dict__
+    torch.testing.assert_close(
+        out[live], expected[live].bfloat16(), atol=0.016, rtol=0.01
+    )
+    layer._forward_decode(q, kv, md, return_lse=True)
+    assert len(patched) == 2
+
+
+def test_no_decode_looks_for_the_mark_before_a_launch_has_set_one(runtime, monkeypatch):
+    """Without a writer in the process the decode patches and never calls
+    `take_written`: no host work on the default path."""
+    monkeypatch.setattr(stub_work_plan, "WRITER_ACTIVE", False)
+    _, md, layer = setup(runtime, 16, 1)
+    taken = []
+    runtime["take_written"] = lambda md: taken.append(md) or False
+    selection(md, 16, 1)
+    q, kv = torch.randn(16, 64, 8).bfloat16(), torch.randn(97, 1, 8).bfloat16()
+    layer._forward_decode(q, kv, md, return_lse=True)
+    assert taken == [] and len(runtime["calls"]) == 1
+    stub_work_plan.mark_written(md)
+    assert stub_work_plan.take_written(md) and stub_work_plan.WRITER_ACTIVE
+
+
+def test_no_template_target_where_the_decode_patches_none(runtime):
+    _, md, _ = setup(runtime, 16, 1)
+    # a template over another row count: the decode rebuilds or falls back
+    assert stub_work_plan.decode_template_target(md, 12) is None
+    md.sparse_dcp_decode_plan = None
+    assert stub_work_plan.decode_template_target(md, 16) is None
+    assert not stub_work_plan.take_written(md)
 
 
 @pytest.mark.parametrize("change", ["heads", "q_dtype", "kv_dtype"])
