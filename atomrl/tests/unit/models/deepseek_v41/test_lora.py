@@ -435,7 +435,7 @@ class _MegatronMoE(nn.Module):
         super().__init__()
         self.layer = nn.Module()
         self.layer.experts = _Experts(n_local, dim, inter, seed)
-        self.n_local, self.ep_rank = n_local, ep_rank
+        self.n_local, self.ep_rank, self.hosted = n_local, ep_rank, ()
 
 
 def _stage(**kw):
@@ -668,6 +668,36 @@ def test_routed_expert_deltas_train_through_a_grouped_linear_that_returns_a_view
         torch.autograd.grad(got.sum(), (x, ad.fc1_lora_b, ad.fc2_lora_b)), grads
     ):
         torch.testing.assert_close(a, b, rtol=1e-12, atol=1e-12)
+
+
+def test_the_ranks_buffers_give_every_expert_its_own_factors_back():
+    """What a weight sync sends of two EP ranks, by global expert index."""
+    stages = [_stage(ep_rank=rank, seed=rank) for rank in range(2)]
+    g = torch.Generator().manual_seed(14)
+    want = {}
+    for stage in stages:
+        module = stage.ffn.layer.experts.lora
+        with torch.no_grad():
+            for p in module.parameters():
+                p.copy_(torch.randn(p.shape, generator=g))
+        want.update(module.factors()[2:])
+    buffers = [(r, lora.routed_expert_buffer(s)[0]) for r, s in enumerate(stages)]
+    mods = lora.routed_expert_buffer(stages[0])[1]
+
+    got = lora.routed_expert_factors(mods, buffers)
+
+    assert len(got) == len(want) == 2 * 2 * 3
+    for name, tensor in got:
+        assert torch.equal(tensor, want[name]), name
+    shared = lora.routed_shared_factors(mods)
+    assert [name.rsplit(".", 2)[1] for name, _ in shared] == [
+        "lora_gate_up_A",
+        "lora_down_B",
+    ]
+    for (_, tensor), (_, own) in zip(
+        shared, stages[0].ffn.layer.experts.lora.factors()
+    ):
+        assert torch.equal(tensor, own)
 
 
 def test_a_buffer_that_does_not_fit_the_layout_is_refused() -> None:

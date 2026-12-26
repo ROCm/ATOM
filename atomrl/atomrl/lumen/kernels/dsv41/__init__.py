@@ -2,4 +2,4 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""Fused kernels for the DeepSeek-V4.1 trainer."""
+"""DeepSeek-V4.1 training kernels, forward and backward."""

@@ -43,31 +43,64 @@ def test_pow2_ceil_keeps_powers_of_two_and_rounds_others_up():
     assert ops.pow2_ceil(x).tolist() == [0.25, 1.0, 2.0, 4.0, 2.0**-20, 2.0**-19]
 
 
-@pytest.mark.parametrize("pow2", [True, False])
-def test_fp8_fake_quant_is_idempotent_and_bounded(pow2):
-    torch.manual_seed(0)
-    x = torch.randn(4, 64) * 3
-    once = ops.fp8_fake_quant(x, 32, pow2)
-
-    assert torch.equal(ops.fp8_fake_quant(once, 32, pow2), once)
-    amax = x.unflatten(-1, (-1, 32)).abs().amax(-1, keepdim=True)
-    err = (once - x).unflatten(-1, (-1, 32)).abs()
-    assert (
-        err <= amax / 448 * 2 * 16
-    ).all()  # E4M3 keeps 3 mantissa bits; generous bound
+def _nearest(v: float, mantissa_bits: int, min_exponent: int) -> float:
+    """`v` rounded to a float format of so many mantissa bits, ties to even."""
+    if v == 0:
+        return 0.0
+    exponent = max(math.floor(math.log2(abs(v))), min_exponent)
+    step = 2.0 ** (exponent - mantissa_bits)
+    return round(v / step) * step
 
 
-@pytest.mark.parametrize("fmt,block", [("e8m0", 32), ("e4m3", 16)])
-def test_fp4_fake_quant_lands_on_scaled_grid_and_is_idempotent(fmt, block):
-    torch.manual_seed(0)
-    x = torch.randn(3, 64, dtype=torch.float32)
-    once = ops.fp4_fake_quant(x, block, fmt)
+def _quantized(x, block, top, scale_of, mantissa_bits, min_exponent):
+    """Each block over its scale, rounded and clamped to `top`, in float64 and one value at a time."""
+    out = []
+    for group in x.double().reshape(-1, block).tolist():
+        scale = scale_of(max(abs(v) for v in group))
+        for v in group:
+            q = _nearest(max(-top, min(top, v / scale)), mantissa_bits, min_exponent)
+            out.append(q * scale)
+    return torch.tensor(out, dtype=torch.float64).view(x.shape)
 
-    assert torch.equal(ops.fp4_fake_quant(once, block, fmt), once)
-    assert once.unflatten(-1, (-1, block)).unique(dim=-1).numel() > 0
-    # every group holds at most 15 distinct values (signed E2M1 grid)
-    for g in once.unflatten(-1, (-1, block)).reshape(-1, block):
-        assert g.unique().numel() <= 15
+
+def _next_power(v: float) -> float:
+    return 2.0 ** math.ceil(math.log2(v))
+
+
+def _values(seed):
+    """Blocks of ordinary values, of tiny ones (the scale's floor) and one of zeros."""
+    x = 3 * torch.randn(4, 64, generator=torch.Generator().manual_seed(seed))
+    x[1] *= 1e-7
+    x[2, :32] = 0
+    return x
+
+
+def test_fp8_fake_quant_scales_each_block_by_a_power_of_two():
+    x = _values(0)
+    want = _quantized(x, 32, 448, lambda m: _next_power(max(m, 1e-4) / 448), 3, -6)
+    got = ops.fp8_fake_quant(x, 32, True)
+    assert torch.equal(got.double(), want)
+
+    exact = _quantized(x, 32, 448, lambda m: max(m, 1e-4) / 448, 3, -6)
+    unrounded = ops.fp8_fake_quant(x, 32, False)
+    torch.testing.assert_close(unrounded.double(), exact, rtol=1e-5, atol=0)
+    assert not torch.allclose(want, exact, rtol=1e-3)
+
+
+def test_fp4_fake_quant_takes_the_scale_format_asked_for():
+    x = _values(1)
+    floor = 6 * 2.0**-126
+    power = _quantized(x, 16, 6, lambda m: _next_power(max(m, floor) / 6), 1, 0)
+    assert torch.equal(ops.fp4_fake_quant(x, 16, "e8m0").double(), power)
+
+    e4m3 = _quantized(
+        x, 16, 6, lambda m: _nearest(max(m, 6 * 2.0**-9) / 6, 3, -6), 1, 0
+    )
+    got = ops.fp4_fake_quant(x, 16, "e4m3").double()
+    torch.testing.assert_close(got, e4m3, rtol=1e-6, atol=0)
+    assert not torch.allclose(power, e4m3, rtol=1e-3)
+    with pytest.raises(ValueError, match="unknown FP4 scale format"):
+        ops.fp4_fake_quant(x, 16, "e5m2")
 
 
 def _dense_reference(q, kv, sink, idxs, scale):
@@ -219,7 +252,7 @@ def test_the_triton_kernels_take_the_sparse_attention_once_on(
 ):
     """...all of it but a log-prob forward that ATOM's kernel takes: an update's forward under a
     reentrant checkpoint (no autograd) and its recompute must run the same attention."""
-    from atomrl.models.deepseek_v41.kernels import sparse_attention as kernels
+    from atomrl.lumen.kernels.dsv41 import sparse_attention as kernels
 
     calls = []
     monkeypatch.setattr(ops, "SPARSE_ATTENTION_KERNEL", True)

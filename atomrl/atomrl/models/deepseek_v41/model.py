@@ -584,7 +584,7 @@ class Block(nn.Module):
             getattr(self, f"hc_{side}_{k}") for k in ("fn", "scale", "base")
         )
         if ops.MHC_KERNEL:
-            from atomrl.models.deepseek_v41.kernels import mhc
+            from atomrl.lumen.kernels.dsv41 import mhc
 
             return mhc.hc_mix_pre(
                 x,
@@ -602,7 +602,7 @@ class Block(nn.Module):
 
     def _post(self, x: Tensor, residual: Tensor, post: Tensor, comb: Tensor) -> Tensor:
         if ops.MHC_KERNEL:
-            from atomrl.models.deepseek_v41.kernels import mhc
+            from atomrl.lumen.kernels.dsv41 import mhc
 
             return mhc.hc_post(x, residual, post, comb)
         return self.hc_post(x, residual, post, comb)

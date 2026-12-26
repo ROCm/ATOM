@@ -282,3 +282,42 @@ def test_quantization_points_can_be_switched_off(pair):
     # random weights make the top-k choices fragile, so only "it changes and stays finite" holds
     assert not torch.equal(a, b)
     assert torch.isfinite(b).all()
+
+
+def test_the_compressed_token_map_is_the_reference_one(reference):
+    """Over tokens that differ in case, accent and white space, and half a UTF-8 character."""
+    from atomrl.models.deepseek_v41.engram import build_compressed_token_map
+    from tokenizers import Tokenizer, decoders, models
+
+    # as a byte-level BPE writes them: Ġ a space, Ċ a newline, "Ã©" é, "Ã" its first byte
+    tokens = [
+        "a",
+        "A",
+        "Ġa",
+        "ĠA",
+        "Ã©",
+        "e",
+        "E",
+        "Ġ",
+        "ĠĠ",
+        "Ċ",
+        "Ã",
+        "Â",
+        "ab",
+        "Ab",
+    ]
+    backend = Tokenizer(models.WordLevel({t: i for i, t in enumerate(tokens)}, "a"))
+    backend.decoder = decoders.ByteLevel()
+
+    class Tok:
+        backend_tokenizer = backend
+
+        def __len__(self):
+            return len(tokens)
+
+    lookup, size = build_compressed_token_map(Tok())
+    assert (lookup, size) == sys.modules["engram"].build_compressed_token_map(Tok())
+    ids = dict(zip(tokens, lookup))
+    assert ids["a"] == ids["A"] == ids["Ġa"] and ids["Ã©"] == ids["e"] == ids["E"]
+    assert ids["Ġ"] == ids["ĠĠ"] == ids["Ċ"] and ids["Ã"] != ids["Â"]
+    assert size == max(lookup) + 1 < len(tokens)

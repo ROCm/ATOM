@@ -267,6 +267,7 @@ class _EPMoE(nn.Module):
         self.ep_rank, self.n_local = ep_rank, local_experts(
             cfg.n_routed_experts, ep_size
         )
+        self.hosted = ()
         self.layer = nn.Module()
         like = moe_state_from_reference(
             MoE(cfg).state_dict(),

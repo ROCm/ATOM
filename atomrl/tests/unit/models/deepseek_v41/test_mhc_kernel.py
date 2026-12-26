@@ -82,7 +82,7 @@ def _assert_near(got, want, rtol, what):
 
 @pytest.mark.parametrize("d", [512, 5120])
 def test_mix_pre_forward_is_the_models(d):
-    from atomrl.models.deepseek_v41.kernels.mhc import hc_mix_pre
+    from atomrl.lumen.kernels.dsv41.mhc import hc_mix_pre
 
     x, pre_mix, fn, scale, base = _inputs(d=d, s=37 if d == 512 else 9)
     with torch.no_grad():
@@ -98,7 +98,7 @@ def test_mix_pre_forward_is_the_models(d):
 
 @pytest.mark.parametrize("params", [False, True])
 def test_mix_pre_gradients_are_the_float64_ones(params):
-    from atomrl.models.deepseek_v41.kernels.mhc import hc_mix_pre
+    from atomrl.lumen.kernels.dsv41.mhc import hc_mix_pre
 
     inputs = _inputs(grads=params)
     wanted = [t for t in inputs if t.requires_grad]
@@ -115,7 +115,7 @@ def test_mix_pre_gradients_are_the_float64_ones(params):
 
 
 def test_mix_pre_takes_unused_outputs():
-    from atomrl.models.deepseek_v41.kernels.mhc import hc_mix_pre
+    from atomrl.lumen.kernels.dsv41.mhc import hc_mix_pre
 
     x, pre_mix, fn, scale, base = _inputs()
     out, _, _, comb = hc_mix_pre(x, pre_mix, fn, scale, base, NORM_EPS, HC_EPS, ITERS)
@@ -125,7 +125,7 @@ def test_mix_pre_takes_unused_outputs():
 
 @pytest.mark.parametrize("d", [1024, 5120])
 def test_post_is_the_models_and_its_gradients_the_float64_ones(d):
-    from atomrl.models.deepseek_v41.kernels.mhc import hc_post
+    from atomrl.lumen.kernels.dsv41.mhc import hc_post
 
     g = torch.Generator().manual_seed(2)
     b, s = 2, 11
@@ -147,7 +147,7 @@ def test_post_is_the_models_and_its_gradients_the_float64_ones(d):
 
 
 def test_shapes_the_kernels_would_read_out_of_bounds_are_refused():
-    from atomrl.models.deepseek_v41.kernels import mhc
+    from atomrl.lumen.kernels.dsv41 import mhc
 
     x, pre_mix, fn, scale, base = _inputs(b=1, s=2, d=64)
     settings = (NORM_EPS, HC_EPS, ITERS)

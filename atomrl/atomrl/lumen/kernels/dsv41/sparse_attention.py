@@ -20,8 +20,10 @@ to its own fp32 row; the rows are put in kv-row order by a stable sort of the sl
 summed one kv row at a time in that order, so the result does not depend on scheduling.
 d(attn_sink) is summed over the queries outside the kernel.
 
-AITER has a training backward of the same attention for DSv4 (`sparse_attention_dsv4_bwd`), over one
-sequence, with the forward's log-sum-exp passed in; the two could be merged there.
+DSv4 trains through AITER's `sparse_mla_dsv4_train` (`kernels.dsv4.sparse_mla`), the same attention.
+Its backward holds every query's [slots, D] fp32 rows at once -- 21 GB at 16K queries and 640 slots
+of 512 -- and sums d(attn_sink) with atomics. This one takes `DKV_QUERY_CHUNK` queries at a time and
+every sum in a fixed order.
 """
 
 import torch

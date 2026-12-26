@@ -68,8 +68,9 @@ def plan_replicas(counts, ep: int, slots: int) -> ReplicaPlan:
     """Fill `slots` replica slots a rank from `counts` [experts], one layer's tokens per expert
     over all ranks: again and again, the busiest copy on the busiest rank gets one more copy on the
     least busy rank that has a free slot and no copy of it, an expert's tokens split evenly over
-    its copies. A slot left over (nothing more to gain) takes the least busy expert of its rank's
-    own, so every slot holds some expert's weights."""
+    its copies. It stops at the first one that has no rank to go to or would not lower the busiest
+    rank's load, though another expert might. A slot left over takes the least busy expert of its
+    rank's own, so every slot holds some expert's weights."""
     counts = [
         float(c) for c in (counts.tolist() if hasattr(counts, "tolist") else counts)
     ]

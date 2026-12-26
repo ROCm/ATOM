@@ -240,12 +240,11 @@ class MegatronMoE(nn.Module):
     def reference_names(self, key: str) -> list[str]:
         """What `convert.load_released` reads for this module's state `key`, relative to where
         the reference `MoE` sits."""
-        hosted = getattr(self, "hosted", ())
         return reference_names(
             key.removeprefix("layer."),
             ep_rank=self.ep_rank,
             n_local=self.n_local,
-            hosted=hosted,
+            hosted=self.hosted,
         )
 
 

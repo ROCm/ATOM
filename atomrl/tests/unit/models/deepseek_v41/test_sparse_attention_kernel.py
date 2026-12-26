@@ -54,7 +54,7 @@ def _run(fn, q, kv, sink, idx, scale, dout):
     "case", ["random", "repeated", "empty-rows", "large-sink", "no-empty-slots"]
 )
 def test_the_kernels_are_the_fp32_gather(case):
-    from atomrl.models.deepseek_v41.kernels.sparse_attention import sparse_attention
+    from atomrl.lumen.kernels.dsv41.sparse_attention import sparse_attention
 
     q, kv, sink, idx = _inputs(case)
     dout = torch.randn(q.shape, generator=torch.Generator().manual_seed(1)).to(DEVICE)
@@ -84,7 +84,7 @@ def test_the_kernels_are_the_fp32_gather(case):
 def test_bf16_inputs_cost_no_more_than_their_rounding(case, shape):
     """The model's dtype. P and dS are rounded to bf16 before the dots, so the kernels are off the
     fp32 gather of the same bf16 inputs by a few bf16 roundings (2^-9 each)."""
-    from atomrl.models.deepseek_v41.kernels.sparse_attention import sparse_attention
+    from atomrl.lumen.kernels.dsv41.sparse_attention import sparse_attention
 
     q, kv, sink, idx = _inputs(case, dtype=torch.bfloat16, **shape)
     scale = q.size(-1) ** -0.5
@@ -102,7 +102,7 @@ def test_bf16_inputs_cost_no_more_than_their_rounding(case, shape):
 
 
 def test_a_row_with_no_slot_outputs_zero_and_passes_no_gradient():
-    from atomrl.models.deepseek_v41.kernels.sparse_attention import sparse_attention
+    from atomrl.lumen.kernels.dsv41.sparse_attention import sparse_attention
 
     q, kv, sink, idx = _inputs("empty-rows")
     out = sparse_attention(q, kv, sink, idx, 0.17)
@@ -124,7 +124,7 @@ def test_a_row_with_no_slot_outputs_zero_and_passes_no_gradient():
 def test_the_sorted_kv_gradient_holds_for_every_parts_layout(
     monkeypatch, config, heads
 ):
-    from atomrl.models.deepseek_v41.kernels import sparse_attention as kernels
+    from atomrl.lumen.kernels.dsv41 import sparse_attention as kernels
 
     monkeypatch.setattr(kernels, "PARTS_CONFIG", config)
     q, kv, sink, idx = _inputs("repeated", h=heads)
@@ -138,7 +138,7 @@ def test_the_sorted_kv_gradient_holds_for_every_parts_layout(
 
 
 def test_bf16_parts_round_each_slot_once(monkeypatch):
-    from atomrl.models.deepseek_v41.kernels import sparse_attention as kernels
+    from atomrl.lumen.kernels.dsv41 import sparse_attention as kernels
 
     monkeypatch.setattr(kernels, "PARTS_DTYPE", torch.bfloat16)
     q, kv, sink, idx = _inputs("repeated")
@@ -152,7 +152,7 @@ def test_bf16_parts_round_each_slot_once(monkeypatch):
 def test_the_sorted_kv_gradient_is_deterministic_across_query_chunks(monkeypatch):
     """Summed a kv row at a time in a fixed order, chunk after chunk: two runs agree bit for bit,
     and chunking the queries changes nothing but the rounding."""
-    from atomrl.models.deepseek_v41.kernels import sparse_attention as kernels
+    from atomrl.lumen.kernels.dsv41 import sparse_attention as kernels
 
     q, kv, sink, idx = _inputs("repeated")
     dout = torch.randn(q.shape, generator=torch.Generator().manual_seed(1)).to(DEVICE)
@@ -166,7 +166,7 @@ def test_the_sorted_kv_gradient_is_deterministic_across_query_chunks(monkeypatch
 
 
 def test_shapes_the_kernels_would_read_out_of_bounds_are_refused():
-    from atomrl.models.deepseek_v41.kernels.sparse_attention import sparse_attention
+    from atomrl.lumen.kernels.dsv41.sparse_attention import sparse_attention
 
     q, kv, sink, idx = _inputs("random")
     for args, message in (

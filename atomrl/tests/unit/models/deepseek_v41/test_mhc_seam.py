@@ -115,8 +115,8 @@ def test_only_a_forward_nothing_differentiates_takes_the_seams(
 
 
 def _kernels(monkeypatch, calls):
-    """`kernels.mhc` replaced by its contract in this model's own arithmetic."""
-    from atomrl.models.deepseek_v41.kernels import mhc
+    """`lumen.kernels.dsv41.mhc` replaced by its contract in this model's own arithmetic."""
+    from atomrl.lumen.kernels.dsv41 import mhc
 
     def mix_pre(x, pre_mix, fn, scale, base, norm_eps, hc_eps, iters):
         calls.append("mix_pre")

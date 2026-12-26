@@ -354,7 +354,7 @@ def _attach_routed(ffn: nn.Module, spec: LoRASpec, layer: str) -> None:
         raise ValueError(
             f"layer {layer}: LoRA on {ROUTED_EXPERTS} needs the Megatron MoE (megatron_moe.MegatronMoE)"
         )
-    if getattr(ffn, "hosted", ()):
+    if ffn.hosted:
         raise ValueError(
             f"layer {layer}: LoRA on {ROUTED_EXPERTS} does not take expert replicas"
         )

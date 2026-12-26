@@ -126,9 +126,7 @@ class EngramLayout:
 class EngramHasher(nn.Module):
     """input_ids [B, L] -> hash ids [B, L, n_layout_layers, (max_ngram - 1) * n_heads], each
     position hashed with the max_ngram - 1 tokens before it; look-back stops at the sequence
-    start and at masked-out (image) tokens."""
-
-    DEAD = -1
+    start."""
 
     def __init__(self, cfg: DSV41Config, layout: EngramLayout, token_map: Tensor):
         super().__init__()
@@ -155,17 +153,14 @@ class EngramHasher(nn.Module):
         self.pad_id = int(token_map[cfg.engram_pad_id])
 
     @torch.no_grad()
-    def forward(self, input_ids: Tensor, token_mask: Tensor | None = None) -> Tensor:
+    def forward(self, input_ids: Tensor) -> Tensor:
         batch, seqlen = input_ids.shape
         compressed = self.token_map[input_ids]
-        if token_mask is not None:
-            compressed = torch.where(token_mask, compressed, self.DEAD)
         positions = torch.arange(seqlen, device=input_ids.device).expand(batch, seqlen)
-        tokens, blocked = [], torch.zeros_like(positions, dtype=torch.bool)
+        tokens = []
         for shift in range(self.layout.max_ngram_size):
             source = compressed.gather(1, (positions - shift).clamp_min(0))
-            blocked = blocked | (positions < shift) | (source == self.DEAD)
-            tokens.append(torch.where(blocked, self.pad_id, source))
+            tokens.append(torch.where(positions < shift, self.pad_id, source))
         tokens = torch.stack(tokens, dim=-1)
         products = tokens.unsqueeze(2) * self.multipliers
         rolling, hashes = products[..., 0], []
@@ -253,9 +248,7 @@ class Engram(nn.Module):
         self.q_weight = nn.Parameter(torch.ones(cfg.hc_mult, cfg.dim))
         self.k_weight = nn.Parameter(torch.ones(cfg.hc_mult, cfg.dim))
 
-    def forward(
-        self, x: Tensor, hash_ids: Tensor, token_mask: Tensor | None = None
-    ) -> Tensor:
+    def forward(self, x: Tensor, hash_ids: Tensor) -> Tensor:
         kv = self.wkv(self.embed(hash_ids).flatten(-2))
         key, value = kv.split([self.hc_mult * self.dim, self.dim], dim=-1)
         key = key.float().unflatten(-1, (self.hc_mult, self.dim))
@@ -268,6 +261,4 @@ class Engram(nn.Module):
         gate = torch.sigmoid(
             torch.copysign(dot.abs().clamp_min(self.clamp_value).sqrt(), dot)
         )
-        if token_mask is not None:
-            gate = gate.masked_fill(~token_mask.unsqueeze(-1), 0)
         return (h + gate.unsqueeze(-1) * value.float().unsqueeze(-2)).to(x.dtype)

@@ -2,7 +2,7 @@
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 # Copyright (c) 2026 ATOM Project Contributors
 
-"""Draft model architectures for speculative decoding distillation."""
+"""Draft models for speculative decoding distillation, and the trainable DeepSeek-V4.1 model."""
 
 from __future__ import annotations
 
