@@ -27,6 +27,9 @@ fused attention writes the inverse-rotated MXFP8 (1x32) input directly.
 On the unfused path, AITER's `inverse_rope_group_quant` performs that step
 against the BF16 RoPE table. Both feed the existing preshuffled grouped
 `wo_a` GEMM, including its fused output quantization when supported.
+Where `wo_a` runs in BF16 (no group32 FP8 GEMM), the inverse RoPE runs in
+place and `wo_a` is one bmm; on the 80-CU MI308X one decode row does both in
+a single AITER launch (`inverse_rope_group_gemv`).
 Delayed mHC uses AITER stages.
 
 Native group32 FP8 linears need an AITER build with
