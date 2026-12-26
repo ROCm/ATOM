@@ -73,8 +73,9 @@ def _builder(
         layer_ratios=(ratio,),
         index_topk=4,
     )
-    builder = VllmDeepseekV41MetadataBuilder.__new__(VllmDeepseekV41MetadataBuilder)
-    builder._prefill_window_fusion = False
+    from tests.attentions.deepseek_v41.helpers import metadata_builder
+
+    builder = metadata_builder(VllmDeepseekV41MetadataBuilder)
     builder.geometry = geometry
     builder.cache = (
         PagedAttentionCache(

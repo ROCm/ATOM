@@ -28,8 +28,9 @@ def _cache(small_config, dtype, **kwargs):
 
 
 def _builder(cache):
-    builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
-    builder._prefill_window_fusion = False
+    from tests.attentions.deepseek_v41.helpers import metadata_builder
+
+    builder = metadata_builder(DeepseekV41MetadataBuilder)
     builder.cache = cache
     builder.device = "cpu"
     return builder

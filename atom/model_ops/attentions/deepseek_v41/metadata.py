@@ -86,6 +86,9 @@ class BatchStep:
     # The serving cache binds the parent's; TBO gives each child its own.
     # Keep this across begin_forward: only its live views depend on the step.
     prefill_window_staging: torch.Tensor | None = None
+    # Layers below this record at token width (bounded replay's early layers);
+    # the independently shaped decoder tail keeps zero.
+    bounded_producer_end: int = 0
     # Prefill snapshots the SWA history and commits the new ring rows in the
     # RoPE producer, so attention reads staging and no write follows it. Only
     # `_prepare_step` sets it. A bounded-replay tail, whose layers

@@ -66,8 +66,9 @@ def make_builder(device, kv_dtype="bf16"):
         kv_dtype=kv_dtype,
     )
     cache = PagedAttentionCache(geo, 8, 4, device, max_tokens=32)
-    builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
-    builder._prefill_window_fusion = False
+    from tests.attentions.deepseek_v41.helpers import metadata_builder
+
+    builder = metadata_builder(DeepseekV41MetadataBuilder)
     builder.device, builder.geometry, builder.block_size = device, geo, 32
     builder.cache = cache
     builder.model_runner = SimpleNamespace(
@@ -367,8 +368,9 @@ def test_parent_engram_join_runs_when_a_microbatch_fails():
             events.append("join")
 
     parent = SimpleNamespace(engram_embeddings=Rows())
-    builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
-    builder._prefill_window_fusion = False
+    from tests.attentions.deepseek_v41.helpers import metadata_builder
+
+    builder = metadata_builder(DeepseekV41MetadataBuilder)
     with (
         pytest.raises(RuntimeError, match="failed child"),
         builder.ubatch_forward(parent),
@@ -1168,12 +1170,15 @@ def test_fp4_page_budget_includes_persistent_microbatch_metadata(monkeypatch, kv
     hf = normalize_hf_config(json.loads(fixture.read_text()))
     runner = SimpleNamespace(
         block_size=256,
+        enforce_eager=False,
+        warmup_max_tokens=lambda: 16,
         forward_vars=metadata_buffers(2, 16, 8, "cpu"),
         config=SimpleNamespace(
             hf_config=hf,
             speculative_config=None,
             plugin_config=None,
             disagg_is_decode=False,
+            enable_dp_attention=False,
             kv_cache_dtype=kv_dtype,
             index_cache_dtype="fp4",
             index_cache_layout="preshuffle",

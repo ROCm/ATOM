@@ -306,10 +306,10 @@ def test_a_replayed_history_marks_image_positions_dead(image):
     from atom.model_ops.attentions.deepseek_v41.backend import (
         DeepseekV41MetadataBuilder,
     )
+    from tests.attentions.deepseek_v41.helpers import metadata_builder
     from tests.model_ops.engram.test_hash_bounds import build, tiny_config
 
-    builder = DeepseekV41MetadataBuilder.__new__(DeepseekV41MetadataBuilder)
-    builder._prefill_window_fusion = False
+    builder = metadata_builder(DeepseekV41MetadataBuilder)
     mapping = build(tiny_config())
     builder.engram = SimpleNamespace(mapping=mapping)
     builder.geometry = SimpleNamespace(history_size=mapping.config.max_ngram_size - 1)

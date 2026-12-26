@@ -987,9 +987,7 @@ def test_a_recapture_votes_before_every_pass_that_runs_collectives(
 
     # The token graphs: the same, a vote before each of a bucket's two passes.
     world = _World()
-    monkeypatch.setattr(
-        model_runner, "envs", SimpleNamespace(ATOM_TOKEN_GRAPH_SIZES=(64, 32))
-    )
+    monkeypatch.setenv("ATOM_TOKEN_GRAPH_SIZES", "64,32")
     runner = _prefill_runner(
         model_runner, monkeypatch, group=world.group, agree=world.group_agree
     )

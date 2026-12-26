@@ -5,7 +5,7 @@
 
 import logging
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
@@ -14,6 +14,7 @@ import torch
 
 from atom.model_engine.kv_block import STATE_SLOT_CLASS
 from atom.model_engine.model_hooks import CaptureBatch, DecodeRound
+from atom.model_engine.prefill_delayer import decode_yields_to_group_prefill
 from atom.model_engine.state_runtime import StateTransfer
 from atom.model_loader.weight_utils import local_model_dir
 from atom.model_ops.attentions.backends import (
@@ -42,6 +43,7 @@ from atom.model_ops.v4_kernels import make_compress_plans
 from atom.models.deepseek_v41.bounded_replay import (
     ReplayPlan,
     decoder_replay_unsupported,
+    late_layer_start,
     lay_out_tail,
     tail_spans,
     tail_width,
@@ -54,10 +56,11 @@ from atom.utils.forward_context import (
     Context,
     RoundService,
 )
+from atom.utils.region_graph import prefill_token_graph_sizes
 from atom.utils.tbo import NUM_TBO_UBATCHES
 
 from .a8w4_attention import configured_a8w4_attention
-from .cache import PagedAttentionCache
+from .cache import PagedAttentionCache, zero_floor_resume
 from .checkpoints import StateCopies
 from .metadata import (
     RequestSpan,
@@ -242,6 +245,35 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             and _gfx_runtime() in _WINDOW_FUSION_ARCHES
             and (fp8 or configured_a8w4_attention(model_runner.config, self.device))
         )
+        # With decoder bounded replay on, the layers before the last KV source
+        # record their window preparation in the prefill token graph, on the
+        # fusion's eligibility and on gfx950 only, the one generation it was
+        # measured on; their MLA and the decoder tail stay as they are.
+        config = model_runner.config
+        self._bounded_producer_buckets = (
+            prefill_token_graph_sizes(model_runner.warmup_max_tokens())
+            if self._prefill_window_fusion
+            and _gfx_runtime() == "gfx950"
+            and self._decoder_replays
+            and not model_runner.enforce_eager
+            # V4.1 refuses data parallel without DP attention at startup
+            # (`deepseek_v41/config.py`), so several ranks are DP attention.
+            # A rank that decodes beside a peer's prefill would replay the
+            # captured preparation over decode rows and write wrong cache
+            # state; the scheduler's own yield rule says when none does.
+            and (
+                config.parallel_config.data_parallel_size == 1
+                or decode_yields_to_group_prefill(config)
+            )
+            else frozenset()
+        )
+        self._bounded_producer_end = (
+            late_layer_start(self.config) - 1 if self._bounded_producer_buckets else 0
+        )
+        if self._bounded_producer_end:
+            model_runner.forward_vars.update(
+                self._prefill_replay_buffers(self.max_bs, self.device)
+            )
         # Prefill TBO microbatches publish their steps into `ub{i}_` copies of
         # the step buffers, owned by the runner like every other builder's
         # (V4, MLA, MHA): one set per microbatch. Reuse is fenced twice. The
@@ -432,6 +464,41 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             key_rope.copy_to_gpu()
             buffers[names["key_rope"]] = key_rope
         return buffers
+
+    @staticmethod
+    def _prefill_replay_buffers(max_bs, device):
+        """Fixed replay boundaries, published with the step before any layer."""
+        return {
+            name: CpuGpuBuffer(
+                max_bs,
+                dtype=torch.int32,
+                device=device,
+                pin_memory=torch.device(device).type != "cpu",
+                publication_group="v41_step",
+            )
+            for name in ("v41_prefill_floor", "v41_prefill_cached_until")
+        }
+
+    def _stage_prefill_replay_layout(
+        self, floors, cached_until, running_bs, *, publication_group=None
+    ):
+        """Pad both boundaries at stable addresses through one step publication.
+
+        The bounds follow `zero_floor_resume`, as on every other path."""
+        if cached_until is not None and zero_floor_resume(floors):
+            cached_until = np.zeros_like(cached_until)
+        return tuple(
+            self._stage(
+                name,
+                np.empty(0, np.int32) if values is None else values,
+                running_bs,
+                publication_group=publication_group,
+            )
+            for name, values in (
+                ("v41_prefill_floor", floors),
+                ("v41_prefill_cached_until", cached_until),
+            )
+        )
 
     @staticmethod
     def _engram_rows_buffer(max_num_batched_tokens, device):
@@ -849,12 +916,25 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         )
         # The step's one upload, after everything below is staged into it.
         group = self._step_group("step_metadata")
-        # Published in span order, including the private dummy slots used at
-        # startup.
+        bounded_end = 0
+        if is_prefill and self._in_bounded_bucket(running_tokens):
+            bounded_end = self._bounded_producer_end
+        # One layout for every request composition in this token bucket: the
+        # padded request metadata fixes the history/current boundary and the
+        # scale-plane base. The compressor and scheduler plans keep running_bs,
+        # and the early query producer already staged this prefix width.
+        query_metadata_bs = (
+            self.query_metadata_bs(running_bs, running_tokens, is_prefill=True)
+            if bounded_end
+            else running_bs
+        )
+        # A recorded bucket's target reads one slot per attention row, DSpark
+        # one per padded request: both views come from the same fixed-address
+        # table. Every other step lays out running_bs rows, as on main.
         state_slot_out = self._populate_state_slot_mappings(
             SimpleNamespace(state_slots_committed=[span.slot for span in spans]),
             len(spans),
-            running_bs,
+            max(query_metadata_bs, running_bs) if bounded_end else running_bs,
             publication_group=group,
         )
         # One plan per ratio for the whole batch, into the fixed-address
@@ -894,7 +974,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             tentative=verifying,
             is_prefill=is_prefill,
             buffers=self.model_runner.forward_vars,
-            running_bs=running_bs,
+            running_bs=query_metadata_bs,
             running_tokens=running_tokens,
             max_q_len=max_q_len,
             state_slot_out=state_slot_out,
@@ -911,7 +991,16 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             start_histories=histories,
             publication_group=group,
             query_prefix_ready=True,
+            published_bounds=(
+                self._stage_prefill_replay_layout(
+                    floors, cached_until, query_metadata_bs, publication_group=group
+                )
+                if bounded_end
+                else None
+            ),
         )
+        if bounded_end:
+            step.bounded_producer_end = bounded_end
         step.prefill_window_fusion = self._prefill_window_fusion and is_prefill
         step.request_resumes = resumes
         if not step.decode:
@@ -939,6 +1028,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             cache,
             step,
             rows,
+            state_slot_out=state_slot_out[:running_bs] if bounded_end else step.slots,
             dummy=batch.is_dummy_run,
             token_mask=token_mask,
             served_by_round=service,
@@ -1095,6 +1185,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         step,
         rows,
         *,
+        state_slot_out,
         dummy,
         token_mask,
         image_mask=None,
@@ -1112,7 +1203,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         metadata.block_table_rows = rows
         # A bounded replay's `QueryRows`, while a layer runs on some rows only
         metadata.queries = None
-        metadata.state_slot_out = step.slots
+        metadata.state_slot_out = state_slot_out
         metadata.dummy = dummy
         metadata.token_mask = token_mask
         metadata.image_mask = image_mask
@@ -1165,6 +1256,16 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
                 )
                 histories[k] = mapping.advance_history(None, compressed)[0]
         return resumes, floors, cached, histories
+
+    def _in_bounded_bucket(self, running_tokens):
+        """Whether a prefill of this many tokens replays a recorded bucket of the
+        bounded-replay capture: the one place that decides it."""
+        return running_tokens in self._bounded_producer_buckets
+
+    def query_metadata_bs(self, running_bs, running_tokens, *, is_prefill=False):
+        if is_prefill and self._in_bounded_bucket(running_tokens):
+            return min(self.max_bs, running_tokens)
+        return running_bs
 
     def query_lengths(self, batch, is_prefill, running_tokens):
         # A step lays out its scheduled spans alone (`_prepare`), a prefill
@@ -1373,6 +1474,7 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             metadata.cache,
             step,
             metadata.block_table_rows[rs],
+            state_slot_out=step.slots,
             dummy=metadata.dummy,
             token_mask=metadata.token_mask[ts],
             image_mask=(
@@ -1662,6 +1764,22 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             if n <= self.max_bs and n * window <= self.max_num_batched_tokens
         )
 
+    @contextmanager
+    def token_graph_recording(self):
+        # Captured segments and eager callbacks retain their operands on replay.
+        # Live decode and the decoder's independently recorded tail can use the
+        # original dispatch as soon as all early token buckets are recorded.
+        with ExitStack() as restore:
+            if self._bounded_producer_end:
+                from atom.models.deepseek_v41.attention import Attention
+
+                for layer in self.model_runner.model.modules():
+                    if isinstance(layer, Attention) and (
+                        layer.spec.layer_id < self._bounded_producer_end
+                    ):
+                        layer.bind_prefill_graph_preparation(restore)
+            yield
+
     def build_for_token_graph_capture(self, tokens):
         """A prefill of ``tokens`` rows for recording that token-graph bucket:
         final requests from position 0 of one window each (the last takes the
@@ -1709,7 +1827,9 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
             is_final_chunk=None if finishing else (False,) * count,
             replaying={},
         )
-        self.publish_query_metadata(np.asarray(lengths, np.int32), count, tokens)
+        self.publish_query_metadata(
+            np.asarray(lengths, np.int32), count, tokens, is_prefill=True
+        )
         metadata, positions = self._prepare(
             batch, count, tokens, is_prefill=True, engram_live=False
         )

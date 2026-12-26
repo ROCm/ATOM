@@ -478,6 +478,37 @@ class TestGroupPrefillTick:
         assert batch.total_tokens_num_prefill == 8 * len(prefills)
         assert batch.total_tokens_num_decode == len(decodes)
 
+    @pytest.mark.parametrize("rapidserve", [False, True])
+    @pytest.mark.parametrize("delayer_env", ["1", "0"])
+    @pytest.mark.parametrize("mixed", [False, True])
+    def test_decode_yield_rule_is_the_scheduler_and_engine_halves(
+        self, monkeypatch, mixed, delayer_env, rapidserve
+    ):
+        """DeepSeek V4.1 captures bounded-prefill preparation under DP attention
+        only if a decode-only rank never shares a prefill replay: the whole rule
+        the scheduler (separate phases) and the engine (a delayer) each take a
+        half of from `prefill_delayer`."""
+        from atom.model_engine.prefill_delayer import (
+            decode_yields_to_group_prefill,
+            phases_are_separate,
+            prefill_delayer_enabled,
+        )
+
+        monkeypatch.setenv("ATOM_ENABLE_PREFILL_DELAYER", delayer_env)
+        config = MockConfig(
+            enable_mixed_prefill_decode=mixed,
+            enable_rapidserve=rapidserve,
+            parallel_config=SimpleNamespace(data_parallel_size=2),
+        )
+        sched = Scheduler(config, prefill_token_graphs=True)
+        assert sched._yields_decode_to_group_prefill is phases_are_separate(config)
+        assert prefill_delayer_enabled(config) is (
+            delayer_env == "1" and not rapidserve
+        )
+        assert decode_yields_to_group_prefill(config) is (
+            not mixed and delayer_env == "1" and not rapidserve
+        )
+
 
 # ── add / extend / query ───────────────────────────────────────────────────
 

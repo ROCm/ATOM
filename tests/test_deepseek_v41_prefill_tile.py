@@ -51,7 +51,7 @@ def test_builder_hands_the_tile_to_its_prefill_tail_and_ubatch_steps(monkeypatch
             index_topk=4,
         )
         cls = backend.DeepseekV41MetadataBuilder
-        builder = cls.__new__(cls)
+        builder = helpers.metadata_builder(cls)
         builder.device, builder.geometry, builder.block_size = "cpu", geo, 32
         builder.cache = cache_module.PagedAttentionCache(
             geo, 8, 4, "cpu", max_tokens=tokens
@@ -59,7 +59,6 @@ def test_builder_hands_the_tile_to_its_prefill_tail_and_ubatch_steps(monkeypatch
         builder.max_bs, builder.max_num_batched_tokens = 4, tokens
         builder.engram = None
         builder._decoder_replays = True
-        builder._prefill_window_fusion = False
         buffers = helpers.metadata_buffers(4, tokens, 4, "cpu", geo)
         builder.model_runner = SimpleNamespace(forward_vars=buffers)
         buffers.update(

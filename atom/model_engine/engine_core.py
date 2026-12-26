@@ -377,13 +377,13 @@ class EngineCore:
         logger.info(f"{self.label}: EngineCore fully initialized and ready")
 
     def _init_prefill_delayer(self, config: Config, cpu_group=None):
-        if (
-            not envs.ATOM_ENABLE_PREFILL_DELAYER
-            or config.enable_rapidserve
-            or self.scheduler is None
-        ):
+        from atom.model_engine.prefill_delayer import (
+            PrefillDelayer,
+            prefill_delayer_enabled,
+        )
+
+        if not prefill_delayer_enabled(config) or self.scheduler is None:
             return
-        from atom.model_engine.prefill_delayer import PrefillDelayer
 
         self.scheduler.set_prefill_delayer(
             PrefillDelayer(
