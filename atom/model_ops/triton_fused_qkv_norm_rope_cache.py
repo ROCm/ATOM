@@ -647,7 +647,10 @@ def uniform_layer_step(tensors) -> int | None:
     (and they are all set); else None. One storage: the plan keeps only the
     first tensor, so another layer's own allocation could be freed under it
     (and any two allocations are one uniform distance apart). One shape: a
-    multi-layer launch takes every layer's extent from the first's."""
+    multi-layer launch takes every layer's extent from the first's. The step
+    is negative for layers bound last first; the multi-layer kernels add
+    ``layer * step`` (int64, signed) to the first layer's pointer, so they
+    take it as it is."""
     if any(t is None for t in tensors):
         return None
     t0 = tensors[0]

@@ -356,7 +356,6 @@ class DFlash2Model(DSparkDraftModel):
             plan = None
             if (
                 stride is not None
-                and stride >= 0
                 and stride == uniform_layer_step([a.kv.v_cache for a in attns])
                 and all(a.kv.k_scale is attns[0].kv.k_scale for a in attns)
                 and all(a.kv.v_scale is attns[0].kv.v_scale for a in attns)

@@ -723,7 +723,7 @@ def test_uniform_layer_step_needs_one_pool_and_one_fixed_step():
     pool = torch.zeros(4, 3, 5)
     assert step([pool[i] for i in range(4)]) == 15
     assert step([pool[0]]) == 0
-    assert step([pool[3], pool[2]]) == -15  # the caller refuses a negative step
+    assert step([pool[3], pool[2]]) == -15  # bound last first: the kernels take it
     assert step([pool[0], pool[1], pool[3]]) is None  # uneven
     assert step([pool[0], pool[1, :2]]) is None  # another shape
     assert step([pool[0], pool[1].view(torch.int32)]) is None  # another dtype
