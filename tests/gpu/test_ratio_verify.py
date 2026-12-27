@@ -830,11 +830,13 @@ def _groups_held(logits, top_ps, num_spec_steps):
 
 #: (drafts a request, q store entries; None the narrowest
 #: `STORE_NUM_Q_CANDIDATES` one) of the fp64 reference check: 5 slots a
-#: request; 70 and 128, past a wave's lanes of slots; and q store entry counts
-#: off the threads' multiples (`q_entries_per_thread_for`):
-#: under one entry a thread, and a last share running past the row.
+#: request, and MiniMax-M3.1's 8; 70 and 128, past a wave's lanes of slots;
+#: and q store entry counts off the threads' multiples
+#: (`q_entries_per_thread_for`): under one entry a thread, and a last share
+#: running past the row.
 _REFERENCE_SHAPES = {
     "s5": (4, None),
+    "s8": (7, None),
     "s70": (69, None),
     "s128": (127, None),
     "q100": (4, 100),
@@ -870,14 +872,16 @@ def _unreached(start, step, reached):
 #: one of an odd vocab whose last tile holds one id, their mass on as many
 #: ids as the one-group row has (`_DENSE_VOCAB`): a dense row that wide
 #: holds thousands of ids within the reference's rounding of a running sum
-#: (`_CUM_RTOL`), too many of its samples undecided to compare.
+#: (`_CUM_RTOL`), too many of its samples undecided to compare. And
+#: MiniMax-M3.1's vocab, on as many ids for the same reason.
 _REFERENCE_VOCABS = {
     "one-group": (_DENSE_VOCAB, None),
     "two-groups": (300000, _DENSE_VOCAB),
     "two-groups-odd": (_GROUP_IDS + 4097, _DENSE_VOCAB),
+    "m31": (200064, _DENSE_VOCAB),
 }
 #: Each logit dtype and filter at 5 slots (fp32 unfiltered: its floor counts
-#: are not built yet), the last two `_REFERENCE_VOCABS` rows included.
+#: are not built yet), the two-group `_REFERENCE_VOCABS` rows included.
 _S5_CELLS = [
     (False, torch.bfloat16),
     (True, torch.bfloat16),
@@ -886,20 +890,21 @@ _S5_CELLS = [
     (False, torch.float32),
 ]
 #: (shape, filtered, logit dtype, `_REFERENCE_VOCABS` rows) of the fp64
-#: reference check: every `_S5_CELLS` cell at every `_REFERENCE_VOCABS`
-#: rows, every other `_REFERENCE_SHAPES` shape at bf16 one group, and the
-#: odd vocab's two groups past a wave's lanes of slots and on a ragged
-#: store, filtered.
+#: reference check: every `_S5_CELLS` cell at one group and at two,
+#: MiniMax-M3.1's 8 slots at its vocab, every other `_REFERENCE_SHAPES` shape
+#: at bf16 one group, and the odd vocab's two groups past a wave's lanes of
+#: slots and on a ragged store, filtered.
 _REFERENCE_CELLS = (
     [
         ("s5", filtered, dtype, vocab_case)
-        for vocab_case in _REFERENCE_VOCABS
+        for vocab_case in ("one-group", "two-groups", "two-groups-odd")
         for filtered, dtype in _S5_CELLS
     ]
+    + [("s8", filtered, torch.bfloat16, "m31") for filtered in (False, True)]
     + [
         (shape, filtered, torch.bfloat16, "one-group")
         for shape in _REFERENCE_SHAPES
-        if shape != "s5"
+        if shape not in ("s5", "s8")
         for filtered in (False, True)
     ]
     + [

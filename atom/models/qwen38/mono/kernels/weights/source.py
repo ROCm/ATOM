@@ -116,8 +116,8 @@ def _a8w4_moe(t, spec):
     e, n, kb = spec.shape
     params = dict(spec.params)
     # ATOM's own tensors keep K % 128: a stored K that is not a multiple of 256 has its scale codes' K padded past the
-    # weights (``aiter_moe.scale_k_stored``), so their spec carries ``k_weights`` (``Experts.weight_specs``), gate-then-up
-    # halves included
+    # weights (``aiter_moe.scale_k_stored``), so their spec carries ``k_weights`` (``Experts.weight_specs``),
+    # ``GateMode.SEPARATED`` gate_up included
     k_align = 128 if "k_weights" in params else 256
     if n % 32 or (kb * 2) % k_align:
         raise LayoutError(

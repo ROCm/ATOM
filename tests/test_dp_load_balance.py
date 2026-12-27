@@ -18,7 +18,9 @@ import pytest
 from conftest import atom_config_double, with_min_load
 from wait_helpers import WAIT_S
 
+from atom.kv_transfer.offload.tier import OffloadTierProfile, PoolSharing
 from atom.model_engine.dp_routing.backlog import BacklogLedger
+from atom.model_engine.dp_routing.policies import PrefixCredit
 from atom.model_engine.engine_core_mgr import (
     DP_LB_STRATEGIES,
     CoreManager,
@@ -41,6 +43,7 @@ class _FakeSeq:
         self.id = seq_id
         self.num_prompt_tokens = num_prompt_tokens
         self.prompt_hash_chain = None
+        self.cache_seed = -1
         self.dp_session_id = dp_session_id
         self.dp_parent_session_id = dp_parent_session_id
         if data_parallel_rank is not None:
@@ -713,6 +716,20 @@ def _chain_seq(seq_id, tokens, first_block=0, session=None, hbs=128):
     seq = _FakeSeq(seq_id, num_prompt_tokens=tokens, dp_session_id=session)
     blocks = array.array("Q", range(first_block, first_block + tokens // hbs))
     seq.prompt_hash_chain = ShippedChain(hbs, 0, tokens, 0, blocks)
+    return seq
+
+
+def _hashed_seq(seq_id, tokens, cache_seed=-1, session=None, hbs=128):
+    """A request whose chain the frontend's own hashing ships."""
+    import array
+
+    from atom.model_engine.prefix_hash import ship_prompt_hash_chain
+
+    seq = _FakeSeq(seq_id, num_prompt_tokens=tokens, dp_session_id=session)
+    seq.token_ids = array.array("q", range(tokens))
+    seq.cache_seed = cache_seed
+    ship_prompt_hash_chain(seq, hbs)
+    assert len(seq.prompt_hash_chain.hashes) == tokens // hbs
     return seq
 
 
@@ -1560,6 +1577,12 @@ def _store_tier():
     return KVConnectorFactory.offload_tier(config)
 
 
+def _moves(tier=None, key="mooncake_store.session_migrate_margin"):
+    """A `PoolSharing` with a margin set, as `CoreManager` keeps it: a Store's
+    with its `tier`, a copied pool's without."""
+    return PoolSharing(0.25, key, tier=tier)
+
+
 def _resume(
     interval, *, needs=True, tail=0, backoff=128, grid=256, replay=0, kv_only=False
 ):
@@ -1586,30 +1609,72 @@ def _moved_charge(tier, resume, history, extended):
     return mgr._seq_load[seq.id][2]
 
 
-@pytest.mark.parametrize(
-    "resume,queued",
-    [
-        # No state: the whole hit loads.
-        (_resume(0, needs=False), 256),
-        # A replayed state: the load, less the replay below it (`replay_start`).
-        (_resume(0, needs=False, replay=128), 384),
-        # Rebuilt on a fresh slot `tail` tokens before the prompt's end, floored
-        # to the chunk (`_rebuild_boundary`): 8448 - 128 -> 8192, - 512 -> 7936.
-        (_resume(0, tail=128), 256),
-        (_resume(0, tail=512), 512),
-        # Checkpointing off: the connector refuses the KV-only load, and the
-        # destination prefills everything.
-        (_resume(0), 8448),
-        # On: the producer's prompt-end anchor, a hash block below its last
-        # full one, floored to the chunk.
-        (_resume(8192), 512),
-        (_resume(-1), 512),
-    ],
-)
+_RESTORABLE_STORE_CASES = [
+    # No state: the whole hit loads.
+    (_resume(0, needs=False), 256),
+    # A replayed state: the load, less the replay below it (`replay_start`).
+    (_resume(0, needs=False, replay=128), 384),
+    # Rebuilt on a fresh slot `tail` tokens before the prompt's end, floored
+    # to the chunk (`_rebuild_boundary`): 8448 - 128 -> 8192, - 512 -> 7936.
+    (_resume(0, tail=128), 256),
+    (_resume(0, tail=512), 512),
+    # Checkpointing off: the connector refuses the KV-only load, and the
+    # destination prefills everything.
+    (_resume(0), 8448),
+    # On: the producer's prompt-end anchor, a hash block below its last
+    # full one, floored to the chunk.
+    (_resume(8192), 512),
+    (_resume(-1), 512),
+]
+
+
+@pytest.mark.parametrize("resume,queued", _RESTORABLE_STORE_CASES)
 def test_a_store_hit_is_credited_only_up_to_a_restorable_state(resume, queued):
     """An unchanged 8192-token history extended to 8448 on a cold rank is
     queued what the destination will prefill."""
     assert _moved_charge(_store_tier(), resume, 8192, 8448) == queued
+
+
+@pytest.mark.parametrize("resume,queued", _RESTORABLE_STORE_CASES)
+def test_a_moved_session_is_credited_only_up_to_a_restorable_state(resume, queued):
+    """The same continuation as a session moved off its crowded owner by a
+    Store's `session_migrate_margin` is queued the same: the move tier is
+    narrowed by READY, which here arrives after the session policy is built."""
+    mgr = _make_mgr(2, session_affinity=True)
+    mgr._prefix_credit = PrefixCredit(move=_moves(_store_tier()))
+    (owner,) = _route(mgr, [_chain_seq(1, 8192, session="s")])
+    for _rank in range(2):
+        mgr._record_ready_payload({"prefix_resume": resume})
+    mgr._rank_reqs = [12 if r == owner else 0 for r in range(2)]
+    seq = _chain_seq(2, 8448, session="s")
+    assert _route(mgr, [seq]) == [1 - owner]
+    assert mgr._dp_route_counters["affinity_spill_total"] == 1
+    assert mgr._seq_load[seq.id][2] == queued
+
+
+@pytest.mark.parametrize(
+    "resume,warns",
+    [
+        # Anchors on a 128 grid, rungs every 8064 tokens: neither on the
+        # Store's 256-token chunks, so no state image is ever stored there.
+        (_resume(8064, backoff=128, grid=128), True),
+        (_resume(8192), False),
+        # Rebuilt on the load: still credited up to the rebuild.
+        (_resume(8064, tail=128, backoff=128, grid=128), False),
+        # Nothing credited at all: `PrefixCredit.narrowed` says so instead.
+        (_resume(0), False),
+    ],
+)
+def test_session_moves_warn_at_startup_when_no_store_load_can_restore_the_state(
+    caplog, resume, warns
+):
+    mgr = _make_mgr(2, session_affinity=True)
+    key = "mooncake_store.session_migrate_margin"
+    mgr._prefix_credit = PrefixCredit(move=_moves(_store_tier(), key))
+    with caplog.at_level("WARNING", logger="atom"):
+        mgr._record_ready_payload({"prefix_resume": resume})
+    lines = [r.getMessage() for r in caplog.records]
+    assert sum(f"Session moves ({key})" in line for line in lines) == int(warns)
 
 
 def test_a_replayed_store_hit_at_the_minimum_load_is_loaded_as_the_scheduler_does():
@@ -1658,6 +1723,22 @@ _LOCAL_CREDIT_CASES = [
     # An anchor under one step of its grid stays on its hash block.
     (_resume(8192, grid=16384), 8064),
 ]
+
+
+@pytest.mark.parametrize("resume,credit", _LOCAL_CREDIT_CASES)
+def test_a_session_moved_over_a_copied_pool_is_credited_what_a_resume_restores(
+    resume, credit
+):
+    """No offload tier (umbp_pool): the moved session's matching history is
+    credited as a rank's own prefix, up to where a resume restores it."""
+    mgr = _make_mgr(2, session_affinity=True)
+    mgr._prefix_credit = PrefixCredit(move=_moves())
+    (owner,) = _route(mgr, [_chain_seq(1, 8192, session="s")])
+    mgr._record_ready_payload({"prefix_resume": resume})
+    mgr._rank_reqs = [12 if r == owner else 0 for r in range(2)]
+    seq = _chain_seq(2, 8448, session="s")
+    assert _route(mgr, [seq]) == [1 - owner]
+    assert mgr._seq_load[seq.id][2] == 8448 - credit
 
 
 @pytest.mark.parametrize("resume,credit", _LOCAL_CREDIT_CASES)
@@ -2896,7 +2977,7 @@ def test_a_pool_sharing_margin_lets_sessions_move():
     plain = _make_mgr(4, session_affinity=True)
     assert plain._get_dp_policy().rank_reqs is None
     shared = _make_mgr(4, session_affinity=True)
-    shared._session_migrate_margin = 0.25
+    shared._prefix_credit = PrefixCredit(move=_moves())
     policy = shared._get_dp_policy()
     assert policy.margin == 0.25
     assert policy.rank_reqs() is shared._rank_reqs
@@ -2911,7 +2992,7 @@ def _session_on_rank(mgr, session, reqs):
 
 def test_a_crowded_rank_moves_its_session_to_the_emptiest_over_a_shared_pool():
     mgr = _make_mgr(4, session_affinity=True)
-    mgr._session_migrate_margin = 0.25
+    mgr._prefix_credit = PrefixCredit(move=_moves())
     owner = _session_on_rank(
         mgr,
         "s",
@@ -2926,9 +3007,286 @@ def test_a_crowded_rank_moves_its_session_to_the_emptiest_over_a_shared_pool():
     assert _route(mgr, [_FakeSeq("s-2", dp_session_id="s")]) == [emptiest]
 
 
+# A Store tier: 512-token load floor, 256-token chunks.
+_MOVE_STORE = OffloadTierProfile(
+    loads=True,
+    min_load_tokens=512,
+    load_chunk_tokens=256,
+    lowers_hbm_hit_to_chunk=True,
+)
+
+
+@pytest.mark.parametrize(
+    "tier, history, prompt, charged",
+    [
+        # A pool copied between ranks: routing credits the whole history.
+        (None, 256, 300, 44),
+        # An offload tier loads only past its floor (512) in whole chunks (256).
+        ("store", 256, 300, 300),
+        ("store", 1000, 1100, 1100 - 768),
+        # A compacted context with no hash chains to show what of the
+        # history survived: none of it is credited.
+        ("store", 2000, 1000, 1000),
+        (None, 2000, 1000, 1000),
+        # The same prompt again: the tier serves it less one token (767),
+        # floored to a chunk.
+        ("store", 768, 768, 256),
+    ],
+)
+def test_a_moved_session_is_charged_the_prefill_its_new_rank_runs(
+    tier, history, prompt, charged
+):
+    mgr = _make_mgr(4, session_affinity=True)
+    mgr._prefix_credit = PrefixCredit(move=_moves())
+    if tier:
+        # As `KVConnectorFactory.pool_sharing` reads it for a Store that set
+        # the margin.
+        mgr._prefix_credit = PrefixCredit(move=_moves(_MOVE_STORE))
+    (owner,) = _route(mgr, [_FakeSeq("s-0", history, dp_session_id="s")])
+    emptiest = (owner + 1) % 4
+    mgr._rank_reqs = [
+        12 if r == owner else (0 if r == emptiest else 4) for r in range(4)
+    ]
+    queued = mgr._rank_tokens[emptiest]
+    assert _route(mgr, [_FakeSeq("s-1", prompt, dp_session_id="s")]) == [emptiest]
+    assert mgr._rank_tokens[emptiest] - queued == charged
+
+
+@pytest.mark.parametrize(
+    "tier, history, prompt, rewritten, charged",
+    [
+        # Compacted, keeping the old prompt's start: 896 tokens (7 blocks of
+        # 128) match, of which the Store loads 768 (3 chunks of 256).
+        ("store", 2000, 1000, False, 1000 - 768),
+        # Compacted, its first block rewritten: no chunk matches.
+        ("store", 2000, 1000, True, 1000),
+        # Grown, but its start rewritten: none of the history is reused.
+        ("store", 1000, 1100, True, 1100),
+        ("store", 1000, 1100, False, 1100 - 768),
+        # A copied pool is credited the matching blocks, no chunk or floor.
+        (None, 2000, 1000, False, 1000 - 896),
+        (None, 2000, 1000, True, 1000),
+    ],
+)
+def test_a_moved_session_is_credited_the_history_its_prompt_still_starts_with(
+    tier, history, prompt, rewritten, charged
+):
+    mgr = _make_mgr(4, session_affinity=True)
+    mgr._prefix_credit = PrefixCredit(move=_moves())
+    if tier:
+        mgr._prefix_credit = PrefixCredit(move=_moves(_MOVE_STORE))
+    (owner,) = _route(mgr, [_chain_seq("s-0", history, session="s")])
+    emptiest = (owner + 1) % 4
+    mgr._rank_reqs = [
+        12 if r == owner else (0 if r == emptiest else 4) for r in range(4)
+    ]
+    queued = mgr._rank_tokens[emptiest]
+    turn = _chain_seq("s-1", prompt, first_block=10**6 if rewritten else 0, session="s")
+    assert _route(mgr, [turn]) == [emptiest]
+    assert mgr._rank_tokens[emptiest] - queued == charged
+
+
+@pytest.mark.parametrize("margin", [None, 0.25])
+@pytest.mark.parametrize(
+    "chained, rewritten, prompt, charged",
+    [
+        # Grown on its owner: only the growth, as by length.
+        (True, False, 2500, 500),
+        (False, False, 2500, 500),
+        # Compacted, keeping the start: 896 tokens (7 blocks) still cached.
+        (True, False, 1000, 1000 - 896),
+        # Compacted, its first block rewritten: nothing is reused.
+        (True, True, 1000, 1000),
+        # Compacted with no chain to show what survived: charged in full.
+        (False, False, 1000, 1000),
+        # Grown, its start rewritten: nothing is reused.
+        (True, True, 2500, 2500),
+    ],
+)
+def test_a_session_on_its_owner_is_credited_the_history_it_reuses(
+    margin, chained, rewritten, prompt, charged
+):
+    """With or without a margin, a later turn that stays on its owner is
+    credited the part of the previous prompt it still starts with."""
+    mgr = _make_mgr(4, session_affinity=True)
+    if margin is not None:
+        mgr._prefix_credit = PrefixCredit(move=_moves())
+
+    def turn(seq_id, tokens, first_block=0):
+        if chained:
+            return _chain_seq(seq_id, tokens, first_block=first_block, session="s")
+        return _FakeSeq(seq_id, tokens, dp_session_id="s")
+
+    (owner,) = _route(mgr, [turn("s-0", 2000)])
+    queued = mgr._rank_tokens[owner]
+    later = turn("s-1", prompt, first_block=10**6 if rewritten else 0)
+    assert _route(mgr, [later]) == [owner]
+    assert mgr._dp_route_counters["affinity_owner_hit_total"] == 1
+    assert mgr._rank_tokens[owner] - queued == charged
+
+
+@pytest.mark.parametrize("rewritten, charged", [(False, 1000 - 896), (True, 1000)])
+def test_a_session_pinned_to_its_owner_is_credited_the_history_it_reuses(
+    rewritten, charged
+):
+    """An explicit rank that is the session's owner reuses its history the
+    same way as an owner hit."""
+    mgr = _make_mgr(4, session_affinity=True)
+    first = _chain_seq("s-0", 2000, session="s")
+    first.data_parallel_rank = 1
+    assert _route(mgr, [first]) == [1]
+    queued = mgr._rank_tokens[1]
+    later = _chain_seq("s-1", 1000, first_block=10**6 if rewritten else 0, session="s")
+    later.data_parallel_rank = 1
+    assert _route(mgr, [later]) == [1]
+    assert mgr._rank_tokens[1] - queued == charged
+
+
+def test_session_chains_stay_within_their_budget(monkeypatch):
+    """The sessions' kept chains are bounded; the oldest session's goes
+    first, and a session without one is credited as if it had no chain."""
+    from atom.model_engine.dp_routing.policies import SessionPolicy
+
+    entry = SessionPolicy.CHAIN_ENTRY_COST
+    monkeypatch.setattr(SessionPolicy, "CHAIN_BUDGET", 2 * (8 + entry))
+    mgr = _make_mgr(4, session_affinity=True)
+    mgr._prefix_credit = PrefixCredit(move=_moves())
+    for session in ("a", "b", "c"):
+        _route(mgr, [_chain_seq(f"{session}-0", 8 * 128, session=session)])
+    policy = mgr._get_dp_policy()
+    assert list(policy.chains) == ["b", "c"]
+    assert policy.chain_cost == 2 * (8 + entry)
+    _route(mgr, [_chain_seq("b-1", 4 * 128, session="b")])
+    assert list(policy.chains) == ["c", "b"]
+    assert policy.chain_cost == 8 + 4 + 2 * entry
+    mgr.reset_dp_router()
+    assert not policy.chains and policy.chain_cost == 0
+
+
+def test_the_chain_budget_counts_each_kept_chain(monkeypatch):
+    """A short chain costs mostly the objects that keep it: many one-block
+    sessions stay within the budget too."""
+    from atom.model_engine.dp_routing.policies import SessionPolicy
+
+    entry = SessionPolicy.CHAIN_ENTRY_COST
+    monkeypatch.setattr(SessionPolicy, "CHAIN_BUDGET", 10 * (1 + entry))
+    mgr = _make_mgr(4, session_affinity=True)
+    for i in range(50):
+        _route(mgr, [_hashed_seq(f"{i}-0", 128, session=f"one-{i}")])
+    policy = mgr._get_dp_policy()
+    assert list(policy.chains) == [f"one-{i}" for i in range(40, 50)]
+
+
+def test_an_empty_chain_is_not_kept():
+    """A prompt under one hash block has a chain of no hashes: nothing to
+    match a later turn with."""
+    mgr = _make_mgr(4, session_affinity=True)
+    for i in range(50):
+        _route(mgr, [_hashed_seq(f"{i}-0", 100, session=f"short-{i}")])
+    policy = mgr._get_dp_policy()
+    assert not policy.chains and policy.chain_cost == 0
+    # It also replaces the session's longer chain.
+    _route(mgr, [_hashed_seq("s-0", 1024, session="s")])
+    assert list(policy.chains) == ["s"]
+    _route(mgr, [_hashed_seq("s-1", 100, session="s")])
+    assert not policy.chains and policy.chain_cost == 0
+
+
+@pytest.mark.parametrize(
+    "history, old_seed, seed, charged",
+    [
+        (1024, 7, 7, 1152 - 1024),
+        (1024, 7, 8, 1152),
+        # An image added to, or dropped from, a text session.
+        (1024, -1, 8, 1152),
+        (1024, 7, -1, 1152),
+        # Under one hash block: no chain is kept, the seed still is.
+        (100, 7, 7, 1152 - 100),
+        (100, 7, 8, 1152),
+    ],
+)
+@pytest.mark.parametrize("chain_kept", [True, False])
+@pytest.mark.parametrize("moved", [False, True])
+def test_a_session_whose_media_changed_is_credited_no_history(
+    monkeypatch, moved, chain_kept, history, old_seed, seed, charged
+):
+    """Another image keeps the placeholder tokens but changes the cache seed,
+    which every block hash covers: the old blocks cannot be reused, on the
+    owner or on the rank the session moves to, whether or not the budget still
+    keeps the old chain."""
+    from atom.model_engine.dp_routing.policies import SessionPolicy
+
+    if not chain_kept:
+        monkeypatch.setattr(SessionPolicy, "CHAIN_BUDGET", 0)
+    mgr = _make_mgr(4, session_affinity=True)
+    mgr._prefix_credit = PrefixCredit(move=_moves())
+    (owner,) = _route(mgr, [_hashed_seq("s-0", history, old_seed, session="s")])
+    rank = owner
+    if moved:
+        rank = (owner + 1) % 4
+        mgr._rank_reqs = [
+            12 if r == owner else (0 if r == rank else 4) for r in range(4)
+        ]
+    queued = mgr._rank_tokens[rank]
+    assert _route(mgr, [_hashed_seq("s-1", 1152, seed, session="s")]) == [rank]
+    assert mgr._rank_tokens[rank] - queued == charged
+
+
+def test_the_kept_media_history_is_bounded(monkeypatch):
+    """Sessions with media that never return must not pile up. The oldest one
+    past the bound loses its history, not its owner: returning as text it is
+    not credited the media prompt."""
+    from atom.model_engine.dp_routing.policies import SessionPolicy
+
+    monkeypatch.setattr(SessionPolicy, "MAX_MEDIA_SESSIONS", 8)
+    mgr = _make_mgr(4, session_affinity=True)
+    owners = [
+        _route(mgr, [_hashed_seq(f"{i}-0", 1024, 7, session=f"m-{i}")])[0]
+        for i in range(50)
+    ]
+    policy = mgr._get_dp_policy()
+    kept = [f"m-{i}" for i in range(42, 50)]
+    assert list(policy.seeds) == list(policy.chains) == list(policy.prompts) == kept
+    assert len(policy.owners) == 50
+
+    def charged(i, cache_seed):
+        queued = mgr._rank_tokens[owners[i]]
+        turn = _hashed_seq(f"{i}-1", 1152, cache_seed, session=f"m-{i}")
+        assert _route(mgr, [turn]) == [owners[i]]
+        return mgr._rank_tokens[owners[i]] - queued
+
+    assert charged(42, 7) == 1152 - 1024  # kept, and now the newest
+    assert charged(0, -1) == 1152  # evicted, back as text
+    assert charged(1, 7) == 1152  # evicted, the same media again
+    # The least recently charged went for it: m-43, not m-42.
+    assert list(policy.seeds) == kept[2:] + ["m-42", "m-1"]
+
+
+def test_a_session_that_dropped_its_media_is_credited_again():
+    """The first text turn after an image reuses nothing; the next one reuses
+    that text turn."""
+    mgr = _make_mgr(4, session_affinity=True)
+    (owner,) = _route(mgr, [_hashed_seq("s-0", 1024, 7, session="s")])
+    for i, charged in enumerate((1152, 128), start=1):
+        queued = mgr._rank_tokens[owner]
+        turn = _hashed_seq(f"s-{i}", 1024 + 128 * i, session="s")
+        assert _route(mgr, [turn]) == [owner]
+        assert mgr._rank_tokens[owner] - queued == charged
+
+
+def test_chain_overlap_needs_chains_hashed_alike():
+    from atom.model_engine.prefix_hash import chain_overlap_tokens
+
+    a = _chain_seq(1, 1024).prompt_hash_chain
+    assert chain_overlap_tokens(a, _chain_seq(2, 512).prompt_hash_chain) == 512
+    assert chain_overlap_tokens(a, None) is None
+    coarser = _chain_seq(3, 1024, hbs=64).prompt_hash_chain
+    assert chain_overlap_tokens(a, coarser) is None
+
+
 def test_a_session_stays_while_its_rank_is_within_the_margin():
     mgr = _make_mgr(4, session_affinity=True)
-    mgr._session_migrate_margin = 0.25
+    mgr._prefix_credit = PrefixCredit(move=_moves())
     # Over the mean, but by less than the margin.
     owner = _session_on_rank(mgr, "s", lambda o: [6 if r == o else 5 for r in range(4)])
     assert _route(mgr, [_FakeSeq("s-1", dp_session_id="s")]) == [owner]
@@ -2937,7 +3295,7 @@ def test_a_session_stays_while_its_rank_is_within_the_margin():
 
 def test_a_session_stays_when_no_rank_is_much_emptier():
     mgr = _make_mgr(4, session_affinity=True)
-    mgr._session_migrate_margin = 0.25
+    mgr._prefix_credit = PrefixCredit(move=_moves())
     # The owner is past the margin, but no rank is that far below the mean.
     owner = _session_on_rank(
         mgr, "s", lambda o: [20 if r == o else 10 for r in range(4)]
