@@ -582,9 +582,10 @@ reverse).
   and the state tier's retired images (`ATOM_STORE_STATE_DROP_SUPERSEDED`: a
   state image a request resumed from, once its newer image is fresh in the
   Store and no other request of this engine resumed from it; every holding
-  worker removes its part, non-force, once and about 11 s later: until then
-  that request usually still holds its own read lease on the image, and the
-  Store would refuse; a refusal after it is another reader's lease, and the
+  worker removes its part, non-force, once and about 11 s later: until then a
+  read lease may be on the image, that request's own if it ran under 10 s or the
+  next turn's when its lookup asked for the image and its load retired it, and
+  the Store would refuse; a refusal after it is another reader's lease, and the
   image stays for the Store's eviction). The use counts are this engine's own, so
   the switch is off with more than one DP rank, unless
   `ATOM_STORE_STATE_DROP_SUPERSEDED_DP=1` and `ATOM_DP_SESSION_AFFINITY=1` say

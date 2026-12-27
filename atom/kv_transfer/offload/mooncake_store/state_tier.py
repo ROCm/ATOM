@@ -531,9 +531,10 @@ class StoreStateCodec:
     def remove_many(self, hashes) -> list[int]:
         """Remove this worker's part of each superseded image in one batched
         call, non-force: a key under a read lease stays for the Store's own
-        eviction. That lease is usually the releasing request's own, so the
-        caller sends this once, after it (`_REMOVE_DELAY_S`); one refused then
-        is another reader's. Per hash 0 (removed) or the Store's negative code."""
+        eviction. The request that retires the image may have left one on it
+        (`_remove_states`), so the caller sends this once, after that is over
+        (`_REMOVE_DELAY_S`); one refused then is another reader's. Per hash 0
+        (removed) or the Store's negative code."""
         return self._client.remove_many([self.key(h) for h in hashes], force=False)
 
     def close(self) -> None:
@@ -707,9 +708,11 @@ class MooncakeStoreStateConnector(
     def _remove_states(self, metadata) -> None:
         """The step's superseded images, queued for the remove thread: a Store
         remove is a master round trip with no timeout. Each goes out once,
-        `_REMOVE_DELAY_S` from now: the releasing request usually still holds
-        its own read lease on the image, and the Store would refuse. Best
-        effort; a refusal or failure leaves the image to the Store's eviction."""
+        `_REMOVE_DELAY_S` from now. Until then the image may be under a read
+        lease, and the Store would refuse: the releasing request's own if it ran
+        under 10 s, or the next turn's, whose lookup asked for the image too and
+        whose load of the newer one retired it. Best effort; a refusal or
+        failure leaves the image to the Store's eviction."""
         removes = metadata.state_removes
         stores = metadata.state_stores
         if self._state_tier is None or not (removes or self._remove_queue):
