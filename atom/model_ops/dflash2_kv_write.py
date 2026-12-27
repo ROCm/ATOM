@@ -290,27 +290,6 @@ def dflash2_mla_rows(
     return q_out
 
 
-def layer_stride(tensors) -> int:
-    """The element stride from each tensor to the next, if one fixed stride
-    holds all of them (same dtype, shape and strides); else -1."""
-    first = tensors[0]
-    if len(tensors) == 1:
-        return 0
-    size = first.element_size()
-    step = tensors[1].data_ptr() - first.data_ptr()
-    if step % size:
-        return -1
-    for i, t in enumerate(tensors):
-        if (
-            t.dtype != first.dtype
-            or t.shape != first.shape
-            or t.stride() != first.stride()
-            or t.data_ptr() - first.data_ptr() != i * step
-        ):
-            return -1
-    return step // size
-
-
 def dflash2_norm_rope_cache(
     q: torch.Tensor | None,  # [T, NQ * D] (row stride free) or None
     k: torch.Tensor,  # [T, NKV * D] of the first layer (row stride free)

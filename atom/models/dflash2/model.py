@@ -14,9 +14,10 @@ from torch import nn
 
 from atom.model_loader.loading_core import unloaded_param_names
 from atom.model_loader.weight_names import WeightsMapper
-from atom.model_ops.dflash2_kv_write import layer_stride, positions_in_range
+from atom.model_ops.dflash2_kv_write import positions_in_range
 from atom.model_ops.layernorm import RMSNorm
 from atom.model_ops.linear import ReplicatedLinear
+from atom.model_ops.triton_fused_qkv_norm_rope_cache import uniform_layer_step
 from atom.model_ops.utils import atom_parameter
 from atom.models.dflash2.attention import DFlash2SlidingBlockAttention
 from atom.models.dflash2.layers import DFlash2DecoderLayer
@@ -337,7 +338,8 @@ class DFlash2Model(DSparkDraftModel):
         """``(every layer's `context_kv_weight` as one weight, the layers'
         `context_norm_weight` stacked, element stride between layers'
         caches)``, so one GEMM and one `write_context_rows` write every
-        layer's context K/V; None where the caches are not at one fixed stride.
+        layer's context K/V; None where the caches are not one pool's at one
+        fixed stride (`uniform_layer_step`).
 
         Built eagerly, outside capture, once per cache binding;
         `process_weights_after_loading` drops it, since the weight is a copy."""
@@ -350,11 +352,12 @@ class DFlash2Model(DSparkDraftModel):
         if self._ctx_kv is None or self._ctx_kv[0] != binding:
             if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
                 return None
-            stride = layer_stride([a.kv.k_cache for a in attns])
+            stride = uniform_layer_step([a.kv.k_cache for a in attns])
             plan = None
             if (
-                stride >= 0
-                and stride == layer_stride([a.kv.v_cache for a in attns])
+                stride is not None
+                and stride >= 0
+                and stride == uniform_layer_step([a.kv.v_cache for a in attns])
                 and all(a.kv.k_scale is attns[0].kv.k_scale for a in attns)
                 and all(a.kv.v_scale is attns[0].kv.v_scale for a in attns)
             ):

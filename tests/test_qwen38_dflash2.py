@@ -965,6 +965,46 @@ def test_context_kv_plan_needs_caches_at_one_stride_and_follows_the_binding():
     assert m._context_kv_plan() is None
 
 
+def test_context_kv_plan_feeds_the_one_fused_write(monkeypatch):
+    """`DFlash2Model._context_kv_plan` over layers bound to one pool hands
+    `write_context_rows` one launch for every layer: the pool's layer stride
+    and the layers' k-norm weights stacked one row a layer."""
+    mod = _attention()
+    layers, hidden = 3, 4
+    attns = []
+    for i in range(layers):
+        attention, writes = _kv_writing_attention(mod, monkeypatch)
+        attention.qkv_proj = types.SimpleNamespace(
+            weight=torch.full((attention.q_size + 2 * attention.kv_size, hidden), i)
+        )
+        attention.k_norm.weight = torch.full((attention.head_dim,), float(i))
+        attns.append(attention)
+    pool = torch.zeros(layers, 2, 32, 1, 1, attns[0].head_dim)
+    scale = attns[0].kv.k_scale
+    for i, attention in enumerate(attns):
+        attention.kv.k_cache, attention.kv.v_cache = pool[i, 0], pool[i, 1]
+        attention.kv.k_scale = attention.kv.v_scale = scale
+    m = _dflash2().DFlash2Model.__new__(_dflash2().DFlash2Model)
+    nn.Module.__init__(m)
+    m.layers = [types.SimpleNamespace(self_attn=a) for a in attns]
+
+    weight, norm_weight, cache_stride_l = m._context_kv_plan()
+    rows = 5
+    kv = torch.zeros(rows, weight.shape[0])
+    positions, slots = torch.arange(rows), torch.arange(rows) + 7
+    attns[0].write_context_rows(
+        kv, layers, positions, slots, norm_weight, cache_stride_l
+    )
+
+    (write,) = writes
+    assert cache_stride_l == pool.stride(0)
+    assert write.cache_stride_l == pool.stride(0)
+    assert (write.kv_stride_l, write.num_layers) == (2 * attns[0].kv_size, layers)
+    assert write.k_weight is norm_weight and write.w_stride_l == attns[0].head_dim
+    assert norm_weight[:, 0].tolist() == list(range(layers))
+    assert torch.equal(write.slots, slots)
+
+
 def test_validated_architecture_fields_drive_layer_parameter_construction(monkeypatch):
     attention = _attention()
     layers = _layers()
