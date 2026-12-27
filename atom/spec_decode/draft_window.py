@@ -184,7 +184,7 @@ def _window_architecture(spec: Any) -> str | None:
     (`is_muse_dflash2_draft`)."""
     from atom.config import is_muse_dflash2_draft
 
-    architectures = spec.draft_model_hf_config.architectures or ()
+    architectures = getattr(spec.draft_model_hf_config, "architectures", None) or ()
     arch = architectures[0] if architectures else None
     if arch == DFLASH2_ARCHITECTURE and not is_muse_dflash2_draft(spec):
         return None
