@@ -73,16 +73,21 @@ def _config(index_kpool: int = 4) -> Glm5NextConfig:
     return Glm5NextConfig(text_config=_text_config_dict(index_kpool))
 
 
+def _dflash_spec(draft_architecture: str) -> SimpleNamespace:
+    """A ``--method dflash`` config: vLLM's own DFlash draft or ATOM's DFlash2."""
+    return SimpleNamespace(
+        method="dflash",
+        draft_model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=[draft_architecture])
+        ),
+    )
+
+
 def _vllm_config(
     cfg,
     *,
-    tp=8,
-    pp=1,
     pcp=1,
     dcp=1,
-    ep=False,
-    dbo=False,
-    mixed=False,
     spec=None,
     block_size=1024,
     prefix_caching=False,
@@ -92,14 +97,10 @@ def _vllm_config(
     return SimpleNamespace(
         model_config=SimpleNamespace(hf_config=cfg, dtype=torch.bfloat16),
         parallel_config=SimpleNamespace(
-            tensor_parallel_size=tp,
-            pipeline_parallel_size=pp,
+            tensor_parallel_size=8,
             prefill_context_parallel_size=pcp,
             decode_context_parallel_size=dcp,
-            enable_expert_parallel=ep,
-            enable_dbo=dbo,
         ),
-        scheduler_config=SimpleNamespace(enable_mixed_prefill_decode=mixed),
         cache_config=SimpleNamespace(
             mamba_cache_dtype="auto",
             block_size=block_size,
@@ -197,8 +198,10 @@ def test_kda_layer_count_matches_the_shipped_split():
     [
         ({"pcp": 2}, "PCP"),
         ({"dcp": 2}, "DCP"),
-        ({"spec": object()}, "speculative decoding"),
+        ({"spec": SimpleNamespace(method="eagle3")}, "speculative decoding"),
+        ({"spec": _dflash_spec("DFlashDraftModel")}, "speculative decoding"),
     ],
+    ids=["pcp", "dcp", "eagle3", "vllm-dflash"],
 )
 def test_unsupported_features_are_refused(kwargs, expected):
     """Plugin mode never runs Config.__post_init__, so these guards would
@@ -209,49 +212,15 @@ def test_unsupported_features_are_refused(kwargs, expected):
         _check_unsupported(_vllm_config(_config(index_kpool=1), **kwargs))
 
 
-def test_dflash_is_admitted_only_on_the_glm_tp4_state_safe_surface():
+@pytest.mark.parametrize(
+    "spec",
+    [SimpleNamespace(method="mtp"), _dflash_spec("DFlash2DraftModel")],
+    ids=["mtp", "dflash2"],
+)
+def test_mtp_and_a_dflash2_draft_are_admitted(spec):
     from atom.plugin.vllm.models.glm5_next import _check_unsupported
 
-    dflash = SimpleNamespace(method="dflash")
-    _check_unsupported(_vllm_config(_config(index_kpool=1), tp=4, spec=dflash))
-
-    for kwargs, message in (
-        ({"tp": 8}, "TP4"),
-        ({"pp": 2}, "PP"),
-        ({"pcp": 2}, "PCP"),
-        ({"dcp": 2}, "DCP"),
-        ({"ep": True}, "expert parallel"),
-        ({"dbo": True}, "TBO"),
-        ({"mixed": True}, "mixed prefill/decode"),
-        ({"kv_transfer": SimpleNamespace()}, "KV transfer"),
-    ):
-        with pytest.raises(ValueError, match=message):
-            options = {"tp": 4, **kwargs}
-            _check_unsupported(
-                _vllm_config(
-                    _config(index_kpool=1),
-                    spec=dflash,
-                    **options,
-                )
-            )
-
-
-def test_mtp_remains_admitted_and_other_speculators_remain_refused():
-    from atom.plugin.vllm.models.glm5_next import _check_unsupported
-
-    _check_unsupported(
-        _vllm_config(
-            _config(index_kpool=1),
-            spec=SimpleNamespace(method="mtp"),
-        )
-    )
-    with pytest.raises(ValueError, match="speculative decoding method"):
-        _check_unsupported(
-            _vllm_config(
-                _config(index_kpool=1),
-                spec=SimpleNamespace(method="eagle3"),
-            )
-        )
+    _check_unsupported(_vllm_config(_config(index_kpool=1), spec=spec))
 
 
 def test_kpool_runs_when_the_pool_size_divides_the_block_size(monkeypatch):

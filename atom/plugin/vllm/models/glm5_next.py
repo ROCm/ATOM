@@ -42,6 +42,7 @@ from atom.models.glm5_next import (
 )
 from atom.models.glm5_next_mtp import Glm5NextMTP
 from atom.models.kimi_k3 import _text_config
+from atom.plugin.vllm.dflash2_target import is_dflash2_speculative_config
 from atom.plugin.vllm.model_wrapper import ATOMMoEForCausalLM
 from atom.plugin.vllm.models.kimi_k3 import KimiKDAAttentionVllm
 
@@ -94,8 +95,8 @@ def _check_unsupported(vllm_config: VllmConfig) -> None:
     DCP sizes are never forwarded into it, so that guard always sees 1 and would
     admit both. KV transfer is refused because this plugin path does not
     implement it for the pooled indexer, and speculative decoding other than
-    the checkpoint's own MTP layer is untested. An unsupported combination
-    would otherwise start and produce wrong output.
+    the checkpoint's own MTP layer or a DFlash2 draft is untested. An
+    unsupported combination would otherwise start and produce wrong output.
     """
     unsupported = []
     parallel = vllm_config.parallel_config
@@ -105,7 +106,11 @@ def _check_unsupported(vllm_config: VllmConfig) -> None:
         unsupported.append("DCP")
     speculative = vllm_config.speculative_config
     method = getattr(speculative, "method", None)
-    if speculative is not None and method not in ("mtp", "dflash"):
+    if (
+        speculative is not None
+        and method != "mtp"
+        and not is_dflash2_speculative_config(speculative)
+    ):
         unsupported.append(f"speculative decoding method {method!r}")
     if unsupported:
         raise ValueError(

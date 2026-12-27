@@ -154,3 +154,29 @@ def test_text_only_contract_rejects_remote_prefill_media():
             multimodal_data=None,
             media_on_prefill=True,
         )
+
+
+@pytest.mark.parametrize(
+    ("method", "draft_architecture", "is_dflash2"),
+    [
+        ("dflash", "DFlash2DraftModel", True),
+        ("dflash", "DFlashDraftModel", False),
+        ("eagle3", "DFlash2DraftModel", False),
+    ],
+    ids=["dflash2", "vllm-dflash", "other-method"],
+)
+def test_the_matcher_claims_only_a_dflash2_draft_under_dflash(
+    method, draft_architecture, is_dflash2
+):
+    """vLLM's own DFlash draft shares ``--method dflash``; the GLM-5.3-Flash
+    plugin admits a ``dflash`` draft only through this matcher."""
+    from atom.plugin.vllm.dflash2_target import is_dflash2_speculative_config
+
+    speculative_config = SimpleNamespace(
+        method=method,
+        draft_model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=[draft_architecture])
+        ),
+    )
+
+    assert is_dflash2_speculative_config(speculative_config) is is_dflash2
