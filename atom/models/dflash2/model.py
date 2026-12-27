@@ -155,7 +155,6 @@ class DFlash2Model(DSparkDraftModel):
         self.hidden_size = self.profile.hidden_size
         self.noise_token_id = self.profile.mask_token_id
         self.target_layer_ids = self.profile.target_layer_ids
-        self.max_block_size = self.profile.block_size
         self.block_size = 1 + int(atom_config.speculative_config.num_speculative_tokens)
         self.fc = ReplicatedLinear(
             self.profile.tap_width,
