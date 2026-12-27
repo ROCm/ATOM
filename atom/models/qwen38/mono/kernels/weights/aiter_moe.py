@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
-"""aiter's A8W4 MoE expert layout (gfx950), as Atom holds its MXFP4 experts in memory.
+"""aiter's A8W4 MoE expert layout (gfx950): Mono's own padded, gate / up interleaved copy of the experts, and
+ATOM's own MXFP4 experts as Mono reads them in place (``expert_address``).
 
-Atom's ``Mxfp4MoEMethod`` (``atom/model_ops/moe.py``) with MXFP8 activations
-(``is_guinterleave``) creates, per layer, zero-filled tensors with the intermediate ``I``
-padded to ``P`` (a multiple of 256) and every expert ``e`` (a fused shared expert is the
-last slot):
+The padded, interleaved layout is the one ATOM's ``Mxfp4MoEMethod`` (``atom/model_ops/moe.py``) holds only with
+``is_guinterleave`` (MXFP8 activations, ``ATOM_MOE_GU_ITLV`` or gfx1250); on gfx950 with neither, ATOM keeps the
+intermediate unpadded and gate / up as two halves (``gate_then_up_row_group``). The interleaved layout creates, per layer,
+zero-filled tensors with the intermediate ``I`` padded to ``P`` (a multiple of 256) and every expert ``e`` (a fused
+shared expert is the last slot):
 
 - ``w13`` [E, 2 P, H / 2]: gate rows at ``0 .. I``, up rows at ``P .. P + I``;
 - ``w13_scale`` [E, 2 P, H / 32] (E8M0, zeros in the padding);
@@ -36,6 +38,58 @@ from atom.models.qwen38.mono.kernels.weights.layer import MXLinear
 
 PAD_ALIGN = 256  # Atom pads the intermediate (and hidden) to a multiple of 256
 FP4X2 = getattr(torch, "float4_e2m1fn_x2", torch.uint8)
+
+
+SCALE_K_ALIGN = (
+    256  # aiter's ``shuffle_scale`` pads the scale codes' K / 32 to a multiple of 8
+)
+
+
+def scale_k_stored(k_stored: int) -> int:
+    """The scale codes' stored K of a slot whose weights store K ``k_stored``: rounded up to ``SCALE_K_ALIGN``
+    (aiter's ``shuffle_scale``; not ``padded``, ATOM's intermediate padding). The one rule for the codes' slot
+    stride (``scale_slot_bytes``) and their K-step pairs (``expert_address``)."""
+    return -(-k_stored // SCALE_K_ALIGN) * SCALE_K_ALIGN
+
+
+def scale_slot_bytes(n_stored: int, k_stored: int) -> int:
+    """One expert slot's E8M0 scale codes in bytes (one a row and 32 K of ``scale_k_stored``)."""
+    return n_stored * scale_k_stored(k_stored) // 32
+
+
+def gate_then_up_row_group(rg, rows_per_half: int):
+    """The stored row group of logical row group ``rg`` (gate / up interleaved: ``2 j + half``) in gate-then-up
+    halves of ``rows_per_half`` rows each: ``half x rows_per_half / 16 + j``. Ints, tensors or traced values.
+    """
+    return (rg % 2) * (rows_per_half // 16) + rg // 2
+
+
+def expert_address(rg, st, n_stored: int, k_stored: int, is_gate_then_up: bool):
+    """Where one expert slot holds the weight unit and the scale code of its row group ``rg`` (gate_up: gate / up
+    interleaved, ``2 j + half``) and K step ``st``, in aiter's A8W4 layout: -> (``unit``, ``dword``, ``byte``).
+
+    - ``unit``: the 16 x 128 weight unit's index in the slot (1 KiB units; block-FP8's 2 KiB units alike);
+    - ``dword``: lane 0's scale dword in the slot's codes (lane ``l``: ``dword + l``); a slot holds
+      ``scale_k_stored(k_stored) / 256`` K-step pairs per row-group pair;
+    - ``byte``: the code's byte in that dword.
+
+    ``is_gate_then_up``: gate_up stored as two halves of ``n_stored / 2`` rows (ATOM's own tensors), row group ``rg``
+    at ``gate_then_up_row_group``; then the dword's other row group is a row group of the same half, not the paired
+    gate / up one (``shares_scale_dword``). ``n_stored`` / ``k_stored``: the slot's stored rows and K. Ints, tensors
+    or traced values (``LineMoE``'s issue helpers, ``moe._w_issue`` / ``_s_issue`` / ``_code``, call it).
+    """
+    prg = gate_then_up_row_group(rg, n_stored // 2) if is_gate_then_up else rg
+    unit = prg * (k_stored // 128) + st
+    dword = ((prg // 2) * (scale_k_stored(k_stored) // 256) + st // 2) * 64
+    byte = 2 * (st % 2) + prg % 2
+    return unit, dword, byte
+
+
+def shares_scale_dword(is_gate_then_up: bool) -> bool:
+    """Whether row groups ``2 j`` and ``2 j + 1`` (a gate / up pair) read one scale dword (``expert_address``): in the
+    interleaved layout; not in gate-then-up halves, where they lie ``n_stored / 32`` row groups apart.
+    """
+    return not is_gate_then_up
 
 
 def padded(n: int) -> int:

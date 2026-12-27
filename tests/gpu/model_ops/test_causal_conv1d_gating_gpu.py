@@ -6,9 +6,6 @@
 import pytest
 import torch
 
-if not torch.cuda.is_available():
-    pytest.skip("needs a GPU", allow_module_level=True)
-
 from atom.model_ops.attention_gdn import fused_gdn_gating
 from atom.model_ops.mamba_ops.causal_conv1d import GDNGating, causal_conv1d_update
 

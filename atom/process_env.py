@@ -47,6 +47,9 @@ _METRICS_DIR_ENV = "PROMETHEUS_MULTIPROC_DIR"
 # Whether ROCr takes the driver's recommended SDMA engine for a GPU-to-GPU
 # copy, read once, as a process opens the GPU (``gpu_worker_env``).
 _SDMA_ENGINE_ENV = "HSA_ENABLE_SDMA_RECOMMENDED_ENG"
+# ROCr reads these together as the worker opens the GPU.
+_USERPTR_FOR_PAGED_MEM_ENV = "HSA_USERPTR_FOR_PAGED_MEM"
+_SVM_FOR_PAGED_MEM_ENV = "HSA_SVM_FOR_PAGED_MEM"
 # The size, in MiB, from which HIP copies between pageable host memory and a
 # GPU (either direction) by registering the caller's own pages rather than
 # through its staging buffer, read once, as a process opens the GPU
@@ -148,7 +151,8 @@ def gpu_worker_env(*, dwdp: bool = False) -> dict[str, str]:
     ``scoped_env`` around its spawn: values its interpreter reads as it
     starts -- AITER opens the GPU on import, before the worker's own setup
     (``setup_model_runner_process``, ``setup_diffusion_worker_process``):
-    ``pageable_copy_env``, and under DWDP the SDMA engine choice below.
+    ``pageable_copy_env``, the two ROCr switches that select driver-owned GTT
+    for pinned allocations, and under DWDP the SDMA engine choice below.
 
     Under DWDP (``dwdp``), ``HSA_ENABLE_SDMA_RECOMMENDED_ENG=0`` unless the
     launcher set it: with the driver's per-pair recommended engine, a GPU
@@ -156,6 +160,17 @@ def gpu_worker_env(*, dwdp: bool = False) -> dict[str, str]:
     engine; ROCr's own round-robin spreads them. Only GPU-to-GPU copies are
     affected."""
     env = pageable_copy_env()
+    userptr = os.environ.get(_USERPTR_FOR_PAGED_MEM_ENV)
+    svm = os.environ.get(_SVM_FOR_PAGED_MEM_ENV)
+    # Select GTT by default and when the launcher only disables userptr.
+    # With an explicit SVM setting alone, keep ROCr's userptr default:
+    # injecting userptr=0 can select SVM pointers that KFD rejects for AQL.
+    if svm is None and userptr in (None, "0"):
+        userptr = svm = "0"
+    if userptr is not None:
+        env[_USERPTR_FOR_PAGED_MEM_ENV] = userptr
+    if svm is not None:
+        env[_SVM_FOR_PAGED_MEM_ENV] = svm
     if dwdp:
         env[_SDMA_ENGINE_ENV] = os.environ.get(_SDMA_ENGINE_ENV, "0")
     return env

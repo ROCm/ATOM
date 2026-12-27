@@ -24,7 +24,8 @@ from atom.spec_decode.dspark_verify import VerifyScheduler
 from atom.utils import envs
 from atom.utils.block_convert import kv_indices_generate_triton
 from atom.utils.block_tables import block_table_state
-from atom.utils.forward_context import get_forward_context
+from atom.utils.forward_context import get_forward_context, set_forward_context
+from atom.utils.region_graph import FixedGraph
 
 logger = logging.getLogger("atom")
 
@@ -68,6 +69,49 @@ def _stage_anchors_kernel(
         i < scheduled_bs,
         vocab_max,
     )
+
+
+@triton.jit(do_not_specialize=["scheduled_bs", "entry_tokens", "ncols", "pad_ctx_len"])
+def _stage_block_kernel(
+    slots_out,  # [running_bs, T] int64
+    ctx_lens_out,  # [running_bs] int32
+    block_positions,  # [running_bs, T] int64, already anchor + 1..T
+    anchor_positions,  # [running_bs] int64, padded (pad rows anchor at 0)
+    block_tables,  # [running_bs, ncols] page ids
+    scheduled_bs,
+    entry_tokens,
+    ncols,
+    pad_ctx_len,
+    T: tl.constexpr,
+):
+    """The paged block's device-side staging after the position ramp, in one
+    launch: every block row's slot from the page table, and each request's
+    context length. Rows past `scheduled_bs` (the padded batch) get the
+    warmup-shaped tail: slot -1, `pad_ctx_len`.
+
+    Pure integer arithmetic -- bit-identical to the torch chain it replaces
+    (`div` / `gather` / `remainder` / `mul` / `add` / `masked_fill` / `copy_`,
+    plus the tail `fill_`s), but ~a dozen eager launches become one.
+    """
+    i = tl.program_id(0)
+    real = i < scheduled_bs
+    anchor = tl.load(anchor_positions + i)
+    if real:
+        # Each request's KV spans [0, anchor] (context) ++ the T block rows.
+        tl.store(ctx_lens_out + i, (anchor + (1 + T)).to(tl.int32))
+    else:
+        tl.store(ctx_lens_out + i, pad_ctx_len)
+    base = i * T
+    for t in tl.static_range(T):
+        pos = tl.load(block_positions + base + t)
+        page = pos // entry_tokens
+        in_table = real & (page < ncols)
+        # Positions the table cannot address are dropped, not clamped: the
+        # clamp only keeps the gather in bounds (see `_block_page_idx`).
+        page = tl.minimum(page, ncols - 1)
+        entry = tl.load(block_tables + i * ncols + page)
+        slot = entry.to(tl.int64) * entry_tokens + (pos % entry_tokens)
+        tl.store(slots_out + base + t, tl.where(in_table, slot, -1))
 
 
 class DSparkProposer(Drafter):
@@ -124,6 +168,9 @@ class DSparkProposer(Drafter):
         # published (0: none); consumed, and reset, by the fused branch of
         # `_build_paged_block_metadata`.
         self._alloc_published = 0
+        # Per-request-bucket recordings of the post-target context-KV write;
+        # None until `warmup_context_kv_graphs` runs for a capable model.
+        self._context_kv_graphs: FixedGraph | None = None
 
     def stage_sampling(self, batch, bs: int, group) -> None:
         """A fused-metadata draft's allocated pages: each request's block-table
@@ -346,7 +393,7 @@ class DSparkProposer(Drafter):
     def _init_draft_block_buffers(self) -> None:
         """Preallocate the block-pass metadata the separate-draft path rebinds."""
         max_bs = self.config.max_num_seqs
-        t = self.mtp_k
+        t = self.draft_tokens_per_seq
         i64 = {"dtype": torch.int64, "device": self.device}
         i32 = {"dtype": torch.int32, "device": self.device}
         # Block absolute positions, [max_bs, T]; passed into forward_spec.
@@ -580,6 +627,8 @@ class DSparkProposer(Drafter):
         `[context ++ draft]` is the request's own length, not a ring.
         """
         window = getattr(self.model, "window_size", None)
+        if getattr(self.model, "draft_block_has_anchor", False):
+            return self.mtp_k + 1
         return self.mtp_k if window is None else min(self.mtp_k, int(window))
 
     def _resolve_mtp_k(self) -> int:
@@ -841,6 +890,9 @@ class DSparkProposer(Drafter):
         metadata = get_forward_context().attn_metadata
         if metadata is not None and metadata.served_by_round:
             return
+        graphs = getattr(self, "_context_kv_graphs", None)
+        if graphs is not None and self._replay_context_kv(positions, hidden_states):
+            return
         forward_context = get_forward_context()
         num_rows = positions.shape[0]
         n = hidden_states.shape[0]
@@ -859,6 +911,180 @@ class DSparkProposer(Drafter):
         if taps is None:
             return
         self._write_context(taps, positions, kw, forward_context, n)
+
+    def _context_kv_graph_capable(self) -> bool:
+        """Whether this drafter's context-KV write is a fixed-shape pass the
+        capture can record and replay (Muse DFlash2 on either context-writer
+        path the target actually uses)."""
+        model = getattr(self, "model", None)
+        if (
+            model is None
+            or not getattr(self, "_with_draft", False)
+            or not getattr(model, "supports_context_kv_graph", False)
+        ):
+            return False
+        if (
+            not getattr(self, "_captures_aux", False)
+            or getattr(self, "_relayed_aux", None) is not None
+        ):
+            return False
+        config = getattr(self, "config", None)
+        runner = getattr(self, "runner", None)
+        if (
+            config is None
+            or runner is None
+            or getattr(config, "pipeline_parallel_size", 1) != 1
+        ):
+            return False
+        spec = getattr(model, "kv_pool_spec", None)
+        if spec is not None and spec.needs_own_ctx_slots(config):
+            return False
+        write = getattr(self, "_write_context", None)
+        func = getattr(write, "__func__", None)
+        if func is DSparkProposer._write_pooled_context:
+            return True
+        if func is DSparkProposer._write_window_state_context:
+            # Muse c28's production layout (dspark-window-v1) writes its
+            # context rows at `draft_ring_slots`, staged by
+            # DraftWindowStateBuilder before every step.
+            fv = getattr(runner, "forward_vars", None)
+            return fv is not None and "draft_ring_slots" in fv
+        return False
+
+    def _replay_context_kv(
+        self, positions: torch.Tensor, hidden_states: torch.Tensor
+    ) -> bool:
+        graphs = getattr(self, "_context_kv_graphs", None)
+        runner = getattr(self, "runner", None)
+        if (
+            graphs is None
+            or runner is None
+            or getattr(runner, "enforce_eager", False)
+            or not self._context_kv_graph_capable()
+        ):
+            return False
+        fp = get_forward_context()
+        context = fp.context
+        metadata = fp.attn_metadata
+        if (
+            context is None
+            or metadata is None
+            or context.is_prefill
+            or context.is_dummy_run
+            or getattr(metadata, "served_by_round", False)
+        ):
+            return False
+        n = positions.shape[0]
+        full_q = self.draft_tokens_per_seq
+        if n == 0 or n % full_q or hidden_states.shape[0] != n:
+            return False
+        if pcp_aux_rows(n) is not None:
+            return False
+        bs = n // full_q
+        if bs not in graphs:
+            return False
+        fv = runner.forward_vars
+        if (
+            positions.data_ptr() != fv["positions"].gpu.data_ptr()
+            or hidden_states.data_ptr() != fv["outputs"].data_ptr()
+        ):
+            return False
+        func = getattr(getattr(self, "_write_context", None), "__func__", None)
+        if func is DSparkProposer._write_window_state_context:
+            ring = fv.get("draft_ring_slots")
+            if ring is None or ring.gpu.shape[0] < n:
+                return False
+        else:
+            sm = getattr(metadata, "slot_mapping", None)
+            if sm is None or sm.data_ptr() != fv["slot_mapping"].gpu.data_ptr():
+                return False
+        graphs.replay(key=bs)
+        return True
+
+    def warmup_context_kv_graphs(self, build_context, end_trace=None) -> None:
+        """Warm and record the decode-shape `write_context_kv` per request
+        bucket, alongside the target's request graphs.
+
+        Called inside ``graph_capture()`` after ``allocate_kv_cache``. For the
+        pooled writer the capture builder's synthetic metadata publishes
+        PAD_SLOT_ID (-1) in ``slot_mapping``; for the window-state writer
+        (Muse c28's policy) ``draft_ring_slots`` is filled with -1 before the
+        warm-up and recording. Both aim every cache store at nowhere. The
+        recorded graph bakes the fixed addresses of the forward_vars
+        position/slot buffers and of the drafter's aux capture buffers; a real
+        step stages into those same buffers before replaying the target graph.
+        All buckets record into a local store, published only once every
+        bucket succeeds.
+        """
+        self._context_kv_graphs = None
+        if not self._context_kv_graph_capable() or not envs.ATOM_DRAFT_CUDAGRAPH:
+            return
+        runner = self.runner
+        sizes = sorted(getattr(runner, "capture_sizes", ()))
+        if not sizes:
+            return
+        full_q = self.draft_tokens_per_seq
+        window_state = (
+            getattr(self._write_context, "__func__", None)
+            is DSparkProposer._write_window_state_context
+        )
+        graphs = FixedGraph()
+        try:
+            for bs in sizes:
+                attn_metadata, context = build_context(bs=bs)
+                tokens = bs * full_q
+                if context.running_tokens != tokens:
+                    continue
+                context.is_prefill = False
+                context.is_draft = False
+                context.is_dummy_run = False
+                context.running_tokens_are_unified = True
+                runner.running_tokens_per_dp_rank.fill(tokens)
+                set_forward_context(
+                    attn_metadata=attn_metadata,
+                    atom_config=self.config,
+                    context=context,
+                    running_tokens_per_dp_rank=runner.running_tokens_per_dp_rank,
+                    in_hipgraph=True,
+                )
+                # Synthetic taps must be finite; the target hook overwrites them
+                # inside the target graph on every real step.
+                for buf in aux_blocks(self):
+                    buf[:tokens].zero_()
+
+                def run_kv(attn_metadata=attn_metadata, tokens=tokens):
+                    fp = get_forward_context()
+                    taps = [b[:tokens] for b in aux_blocks(self)]
+                    positions = fp.context.positions[:tokens]
+                    if window_state:
+                        slot_mapping = self.runner.forward_vars["draft_ring_slots"].gpu[
+                            :tokens
+                        ]
+                    else:
+                        sm = getattr(attn_metadata, "slot_mapping", None)
+                        slot_mapping = sm[:tokens] if sm is not None else None
+                    self.model.write_context_kv(taps, positions, slot_mapping)
+
+                if window_state:
+                    runner.forward_vars["draft_ring_slots"].gpu[:tokens].fill_(-1)
+                run_kv()
+                if window_state:
+                    runner.forward_vars["draft_ring_slots"].gpu[:tokens].fill_(-1)
+                graphs.record(run_kv, key=bs)
+                if end_trace is not None:
+                    end_trace(f"draft_context_kv_bs_{bs}")
+        except Exception:
+            graphs.release_graphs()
+            raise
+        self._context_kv_graphs = graphs
+
+    def release_context_kv_graphs(self) -> int:
+        graphs = getattr(self, "_context_kv_graphs", None)
+        if graphs is None:
+            return 0
+        dropped = graphs.release_graphs()
+        self._context_kv_graphs = None
+        return dropped
 
     def _write_window_state_context(
         self, taps, positions, kw, forward_context, n
@@ -1220,9 +1446,10 @@ class DSparkProposer(Drafter):
         running_bs = anchor_positions.shape[0]
         # Each request's KV spans [0, anchor] (context) ++ the T block rows.
         ctx_lens = self._blk_ctx_lens[:running_bs]  # stable
-        global_lens = anchor_positions + (1 + T)
         entry_tokens = self._draft_entry_tokens
+        use_triton = False
         if self._draft_is_dcp_sharded:
+            global_lens = anchor_positions + (1 + T)
             # DCP shards KV token-wise round-robin: one block table entry covers
             # block_size*dcp_world_size GLOBAL tokens, and rank r holds the
             # positions p with p % dcp_world_size == r, packed densely into its
@@ -1255,23 +1482,45 @@ class DSparkProposer(Drafter):
                     rounding_mode="floor",
                 )
             )
-        else:
+        elif (
+            slots.is_cuda
+            and ctx_lens.is_cuda
+            and block_positions.is_cuda
+            and anchor_positions.is_cuda
+            and block_tables.is_cuda
+        ):
             # Unfiltered: this rank holds the whole token axis, so `ctx_lens`
             # is the global length. slot = page_id * entry_tokens +
             # offset_in_entry, derived on-device from the block table so there
-            # is no host sync.
+            # is no host sync. One launch covers the pad tail too (slot -1 and
+            # the warmup-shaped `_paged_pad_ctx_len`), replacing the torch
+            # elementwise/gather chain this used to run each step.
+            use_triton = True
+            _stage_block_kernel[(running_bs,)](
+                slots,
+                ctx_lens,
+                block_positions,
+                anchor_positions,
+                block_tables,
+                scheduled_bs,
+                entry_tokens,
+                block_tables.shape[1],
+                int(self._paged_pad_ctx_len),
+                T=T,
+                num_warps=1,
+            )
+        else:
+            global_lens = anchor_positions + (1 + T)
             page_idx, in_table = self._block_page_idx(
                 block_positions, entry_tokens, block_tables
             )
             slots.copy_(torch.gather(block_tables, 1, page_idx))
             slots.mul_(entry_tokens)
             slots.add_(torch.remainder(block_positions, entry_tokens))
-            # Positions the table cannot address are dropped, not clamped --
-            # see `_block_page_idx`.
             slots.masked_fill_(~in_table, -1)
             ctx_lens.copy_(global_lens)
 
-        if running_bs > scheduled_bs:
+        if running_bs > scheduled_bs and (self._draft_is_dcp_sharded or not use_triton):
             # See the docstring for why this tail reads a page rather than
             # nothing.
             slots[scheduled_bs:].fill_(-1)
@@ -1528,4 +1777,4 @@ class DSparkProposer(Drafter):
                 self._set_verify_lengths(confidence, attn_metadata, scheduled_bs, T)
             else:
                 self.verify_scheduler.set_last_ell(None)
-        return draft_token_ids[:scheduled_bs, :T]
+        return draft_token_ids[:scheduled_bs, : self.mtp_k]

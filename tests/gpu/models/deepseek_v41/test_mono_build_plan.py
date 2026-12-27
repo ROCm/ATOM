@@ -261,9 +261,10 @@ def test_a_steps_kernels_are_every_build_its_forward_launches(flash_config, depl
     with a compressor in its launch (a step the compressor is not built for
     runs it apart), its K1 and K2 (K2a and K2b split); the column gathers,
     the compressor a ratio and the launches beside the layers that serve the
-    step (the Engram gate alone where a host layer projects) -- each once,
-    none None, and no build the step never launches: a fused layer's K1 or
-    K2 alone, a run layer's layer kernel build."""
+    step (the Engram gate alone where a host layer projects) but the LM
+    head, which gates its own builds -- each once, none None, and no build
+    the step never launches: a fused layer's K1 or K2 alone, a run layer's
+    layer kernel build."""
     draft = deploy in DRAFT_DEPLOYS
     of = bp.of_draft_config if draft else bp.of_target_config
     plan = of(flash_config, deploy).with_scratch_placed()
@@ -274,9 +275,11 @@ def test_a_steps_kernels_are_every_build_its_forward_launches(flash_config, depl
         want = {*plan.col_gathers(s).values()}
         want |= {plan.compress_key(s, ratio) for ratio, _ in plan.compress_eps}
         side = (
-            plan.lm_head_key(s), plan.engram_key(s), plan.engram_gate_key(s),
-            plan.draft_ctx_key(s), plan.draft_head_key(s),
-        )  # fmt: skip
+            plan.engram_key(s),
+            plan.engram_gate_key(s),
+            plan.draft_ctx_key(s),
+            plan.draft_head_key(s),
+        )
         want |= {key for key in side if key is not None}
         for shape, key, post in zip(
             plan.layers, plan.layer_keys(s), plan.stage_post_keys(s)
@@ -318,22 +321,25 @@ def test_the_launches_beside_the_layers_come_from_the_config(flash_config):
     """The config's plan names the launches beside the layers where the
     deployment serves them, each a step's build where it serves the step:
     the LM head on whole verify requests (``num_speculative_tokens`` + 1
-    rows) with a drafter and no DP attention, the Engram gate where a layer
-    has one, the draft context write with DSpark taps, the draft head on
-    whole blocks at TP > 1; none in check mode."""
+    rows) with a drafter and no DP attention, its builds no step's (the head
+    gates them itself, ``MonoLmHead.prepare``), the Engram gate where a
+    layer has one, the draft context write with DSpark taps, the draft head
+    on whole blocks at TP > 1; none in check mode."""
     drafts = flash_config.dspark_block_size
     deploy = replace(TARGET_DEPLOYS[1], num_speculative_tokens=drafts)
     plan = bp.of_target_config(flash_config, deploy).with_scratch_placed()
     eps = float(flash_config.rms_norm_eps)
     rq = drafts + 1
     vocab = flash_config.vocab_size // deploy.tp
-    rows = lk.max_num_tokens_per_launch(plan.max_rows, deploy.tp, vocab)
-    assert [key.rows for key in plan.lm_head_keys] == [
-        s for s in range(rq, rows + 1, rq) if plan.lm_head_key(s) is not None
-    ]
-    assert plan.lm_head_keys and all(
+    rows = lk.max_num_tokens_per_launch(
+        plan.max_rows, deploy.tp, vocab, flash_config.hidden_size
+    )
+    widths = [key.num_tokens for key in plan.lm_head_keys]
+    assert widths and widths == list(range(rq, widths[-1] + 1, rq))
+    assert widths[-1] <= rows
+    assert all(
         (
-            k.vocab,
+            k.vocab_shard_size,
             k.hidden,
             k.tp_size,
             k.max_num_tokens,
@@ -344,7 +350,9 @@ def test_the_launches_beside_the_layers_come_from_the_config(flash_config):
         == (vocab, flash_config.hidden_size, deploy.tp, rows, eps, rq, True)
         for k in plan.lm_head_keys
     )
-    assert plan.lm_head_key(rq) in plan.kernels(rq) and plan.lm_head_key(rq + 1) is None
+    assert not any(
+        isinstance(key, lk.PicksBuild) for s in widths for key in plan.kernels(s)
+    )
     assert plan.engram_eps == eps and plan.draft_ctx_eps == (eps, eps)
     for s in (6, 12, 40):
         ctx = plan.draft_ctx_key(s)
@@ -367,17 +375,20 @@ def test_the_launches_beside_the_layers_come_from_the_config(flash_config):
     assert not check.lm_head_keys
     assert check.engram_eps is None and check.draft_ctx_eps is None
     side = {type(k) for s in (6, 12, 40) for k in check.kernels(s)}
-    assert not side & {lk.LmHeadBuild, eg.EngramBuild, dc.DraftCtxBuild}
+    assert not side & {lk.PicksBuild, eg.EngramBuild, dc.DraftCtxBuild}
     draft = bp.of_draft_config(flash_config, DRAFT_DEPLOYS[0]).with_scratch_placed()
     assert [key.requests for key in draft.draft_head_keys] == list(
         range(1, draft.max_rows // draft.block_rows + 1)
     )
     key = draft.draft_head_key(2 * draft.block_rows)
     assert key in draft.kernels(2 * draft.block_rows)
-    assert (key.vocab, key.hidden, key.rank_r, key.eps, key.confidence) == (
-        flash_config.vocab_size // 4, flash_config.hidden_size,
-        flash_config.dspark_markov_rank, eps, True,
-    )  # fmt: skip
+    assert (key.vocab_shard_size, key.hidden, key.rank_r, key.eps, key.confidence) == (
+        flash_config.vocab_size // 4,
+        flash_config.hidden_size,
+        flash_config.dspark_markov_rank,
+        eps,
+        True,
+    )
     assert draft.draft_head_key(2 * draft.block_rows + 1) is None
     assert not bp.of_draft_config(flash_config, DRAFT_DEPLOYS[1]).draft_head_keys
 

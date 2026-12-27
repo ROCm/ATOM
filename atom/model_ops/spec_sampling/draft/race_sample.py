@@ -3,12 +3,13 @@
 # Copyright (c) 2026 ATOM Project Contributors
 """The race draft: a lossless DSpark Markov block sampled with no selection.
 
-On by default under ``ATOM_SPEC_LOSSLESS_SAMPLING`` on gfx950 (`RACE_ARCHS`)
-where the draft keeps its LM head TP-sharded over vocab shards of at most
-`RACE_REF_SHARD` (16160) ids, i.e. DeepSeek-V4.1 at TP8; at TP4 and TP2 the
-top-n draft runs (`race_enabled`; ``ATOM_SPEC_LOSSLESS_RACE=0`` keeps
-`dspark_markov_sample`'s top-n q, which also drafts every block the race
-does not take). Only blocks of up to `race_max_rows` rows race: past it the
+The default targets are ``DEFAULT_RACE_ARCHS``. gfx1250 needs an explicit
+opt-in. ``race_disabled_reason`` handles the deployment switch, while
+``race_plan.race_unsupported_reason`` checks sharding and hardware. V4.1
+meets the ``RACE_REF_SHARD`` limit at TP8. At TP2 or TP4, or with
+``ATOM_SPEC_LOSSLESS_RACE=0``, the draft uses top-n sampling.
+
+Only blocks of up to `race_max_rows` rows race: past it the
 dense logits it writes and the verify reads cost more than the selection
 they save, and the block takes the top-n draft. Which blocks race is one
 predicate of the block's ``running_bs`` over one bound
@@ -64,6 +65,7 @@ from atom.model_ops.dspark_markov_stage1 import (
     markov_logits_tile_of,
 )
 from atom.model_ops.packed_argmax import EMPTY_K, pack_max_id, unpack_id
+from atom.model_ops.spec_sampling.targets import DEFAULT_RACE_ARCHS
 from atom.sampling_params import SAMPLER_EPS
 from atom.utils import envs
 
@@ -87,25 +89,32 @@ _NO_ID = tl.constexpr(2147483647)
 #: 64 rows 228 / 385 -- past 16 rows the race's launch tiles grow and its dense
 #: logits (written, then read by the verify) outweigh the selection they save.
 RACE_MAX_ROWS = 16
-#: The vocab shard `RACE_MAX_ROWS` was measured on: DSv4.1's 129280 ids at TP8.
-RACE_REF_SHARD = 16160
-
-#: The GPUs the race draft was validated on (served correctness and timing,
-#: MI355X). Its kernels are no arch-specific code, but its verify spins on
-#: system-scope flags in a peer buffer no other GPU has run; elsewhere the
-#: top-n draft runs (`DSparkLossless.race_unsupported_reason`).
-RACE_ARCHS = ("gfx950",)
 
 
-def race_enabled() -> bool:
-    return envs.ATOM_SPEC_LOSSLESS_RACE
+def race_disabled_reason(arch: str | None) -> str | None:
+    """Explain the deployment switch independently of shape eligibility."""
+    enabled = envs.ATOM_SPEC_LOSSLESS_RACE
+    if enabled is None:
+        if arch in DEFAULT_RACE_ARCHS:
+            return None
+        defaults = ", ".join(DEFAULT_RACE_ARCHS)
+        return (
+            f"Race defaults to {defaults}. "
+            f"Set ATOM_SPEC_LOSSLESS_RACE=1 to enable it on {arch}"
+        )
+    return None if enabled else "ATOM_SPEC_LOSSLESS_RACE is disabled"
+
+
+def race_enabled(arch: str | None) -> bool:
+    """Whether ``race_disabled_reason`` returns None for this architecture."""
+    return race_disabled_reason(arch) is None
 
 
 def race_max_rows() -> int:
     """The most rows a block races: ``ATOM_SPEC_LOSSLESS_RACE_MAX_BS`` where
     set, else `RACE_MAX_ROWS`, measured on the `RACE_REF_SHARD`-id shard. The
     race arms only on shards no wider than that
-    (`DSparkLossless.race_unsupported_reason`), so the bound needs no
+    (`race_plan.race_unsupported_reason`), so the bound needs no
     scaling by shard width. A bound only: every request is verified by the
     draft that drew it, so it moves speed, not the distribution."""
     rows = envs.ATOM_SPEC_LOSSLESS_RACE_MAX_BS

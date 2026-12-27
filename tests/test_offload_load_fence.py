@@ -57,8 +57,6 @@ from atom.kv_transfer.offload.mooncake_store.worker import (
 from atom.kv_transfer.offload.umbp_store.worker import UMBPStoreOffloadConnector
 from atom.plugin.vllm.kv_transfer.kda_state import KdaLoad, KdaStateTier
 
-ONE_FENCE_TWO_LOADS = ["record", "submit", "submit"]
-
 
 class _Event:
     def __init__(self, gpu: PendingForward) -> None:
@@ -89,7 +87,7 @@ class PendingForward:
         self.events: list[_Event] = []
         self.log: list[str] = []
         self.writes: list = []
-        # What broke the contract; every test asserts it stays empty.
+        # What broke the contract; empty when nothing did.
         self.misuse: list[str] = []
         self.fail_records = 0
         self.fail_waits = False
@@ -191,9 +189,7 @@ def _kv_load(req_id, block):
     )
 
 
-def _path(
-    worker, gpu, metadata, *, ids, writes, dispatch, lanes=1, close=None, unpinned=()
-):
+def _path(worker, gpu, metadata, *, ids, writes, lanes=1, close=None, unpinned=()):
     return SimpleNamespace(
         lanes=lanes,
         worker=worker,
@@ -201,7 +197,6 @@ def _path(
         metadata=metadata,
         ids=set(ids),
         writes=set(writes),
-        dispatch=dispatch,
         close=close or worker.close,
         unpinned=set(unpinned),
     )
@@ -225,7 +220,6 @@ def _kv(gpu, cls):
         metadata,
         ids=[r.load_operation for r in metadata.requests],
         writes=[("kv", (10, 11)), ("kv", (20, 21))],
-        dispatch=ONE_FENCE_TWO_LOADS,
         unpinned=["r1", "r2"],
     )
 
@@ -246,7 +240,6 @@ def _state(gpu, cls):
         metadata,
         ids=["r1", "r2"],
         writes=[("state", 3), ("state", 5)],
-        dispatch=ONE_FENCE_TWO_LOADS,
     )
 
 
@@ -261,7 +254,6 @@ def _joint(gpu, cls):
         metadata,
         ids=[metadata.requests[0].load_operation],
         writes=[("state", 3), ("kv", (10, 11))],
-        dispatch=ONE_FENCE_TWO_LOADS,
         lanes=2,
         unpinned=["r1"],
     )
@@ -300,7 +292,6 @@ def _dsv4(gpu, *, page=False, slot=False):
         metadata,
         ids=[23, 24],
         writes=[("kv", (20, 21))] * page + [("slot", 3)] * slot,
-        dispatch=ONE_FENCE_TWO_LOADS,
         close=close,
         unpinned=["23", "24"],
     )
@@ -349,8 +340,8 @@ def test_a_load_writes_nothing_until_the_forwards_before_it_finish(path):
     assert _finished(path) == (path.ids, set())
     assert set(gpu.writes) == path.writes and gpu.misuse == []
     # Recorded once, before the loads were handed over.
-    assert [e for e in gpu.log if e in ("record", "submit")] == path.dispatch
-    assert len(gpu.events) == 1
+    dispatched = [e for e in gpu.log if e in ("record", "submit")]
+    assert dispatched == ["record", "submit", "submit"] and len(gpu.events) == 1
 
 
 @pytest.mark.parametrize("broken", ["record", "wait"])
@@ -603,7 +594,7 @@ def plugin_connector(monkeypatch):
 
 def _plugin(cls, gpu, tier):
     """The connector over its dense worker, and a step of it: `kda_loads`, and
-    with them one KV load."""
+    optionally KV loads."""
     connector = object.__new__(cls)
     connector._worker = _dense(gpu, DenseOffloadConnector)
     connector._kda_tier = tier

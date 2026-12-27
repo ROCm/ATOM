@@ -668,7 +668,7 @@ def test_rocr_is_only_the_copy_already_loaded(monkeypatch):
     not initialized lists no agents), registration goes through HIP."""
     from atom.model_ops.engram import host_memory
 
-    monkeypatch.setattr(host_memory, "_mapped_libraries", lambda prefix: [])
+    monkeypatch.setattr(host_memory.hip_runtime, "mapped_libraries", lambda prefix: [])
 
     def no_load(path):
         raise AssertionError(f"loaded {path}")
@@ -1235,7 +1235,7 @@ class OverlapRefusingCudart:
 
 
 class FakeHip:
-    """`hipGetLastError` over a cudart's sticky error: returns and resets it."""
+    """`hipGetLastError` over a cudart's last error: returns and resets it."""
 
     def __init__(self, cudart=None):
         self.cudart = cudart
@@ -1250,13 +1250,13 @@ class FakeHip:
 
 
 def test_a_refused_registration_clears_the_hip_error(monkeypatch):
-    """The refusal is also HIP's sticky last error; left there, torch raises
+    """The refusal is also HIP's last error; left there, torch raises
     it at the next kernel launch, in the host path the refusal falls back to."""
     from atom.model_ops.engram import host_memory
 
     cudart = OverlapRefusingCudart()
     hip = FakeHip(cudart)
-    monkeypatch.setattr(host_memory, "_hip_runtime", lambda: hip)
+    monkeypatch.setattr(host_memory.hip_runtime, "hip_runtime", lambda: hip)
     _buf, lo = anonymous_pages(4)
     cudart.ranges[lo] = lo + host_memory._PAGE  # held by someone else
     assert (
@@ -1272,7 +1272,7 @@ def test_failed_hip_allocations_and_frees_clear_the_hip_error(monkeypatch):
     from atom.model_ops.engram import host_memory as hm
 
     hip = FakeHip()
-    monkeypatch.setattr(hm, "_hip_runtime", lambda: hip)
+    monkeypatch.setattr(hm.hip_runtime, "hip_runtime", lambda: hip)
     libc = SimpleNamespace(prctl=lambda op, *rest: 0)
     fake = SimpleNamespace(
         hipHostMalloc=lambda ptr, nbytes, flags: 2,  # hipErrorOutOfMemory
@@ -1299,13 +1299,15 @@ def test_the_hip_runtime_is_the_one_torch_loaded(monkeypatch):
     )
     opened = []
     monkeypatch.setattr(hm.torch.version, "hip", "7.0", raising=False)
-    monkeypatch.setattr(hm, "open", lambda path, *a: io.StringIO(maps), raising=False)
+    monkeypatch.setattr(
+        hm.hip_runtime, "open", lambda path, *a: io.StringIO(maps), raising=False
+    )
     monkeypatch.setattr(hm.ctypes, "CDLL", lambda path, *a, **k: opened.append(path))
-    hm._hip_runtime.cache_clear()
+    hm.hip_runtime.hip_runtime.cache_clear()
     try:
-        hm._hip_runtime()
+        hm.hip_runtime.hip_runtime()
     finally:
-        hm._hip_runtime.cache_clear()
+        hm.hip_runtime.hip_runtime.cache_clear()
     assert opened == [loaded]
 
 
@@ -1313,15 +1315,15 @@ def test_without_a_hip_runtime_there_is_no_allocator(monkeypatch):
     from atom.model_ops.engram import host_memory as hm
 
     monkeypatch.setattr(hm.torch.version, "hip", None, raising=False)
-    hm._hip_runtime.cache_clear()
+    hm.hip_runtime.hip_runtime.cache_clear()
     try:
-        assert hm._hip_runtime() is None
+        assert hm.hip_runtime.hip_runtime() is None
     finally:
-        hm._hip_runtime.cache_clear()
+        hm.hip_runtime.hip_runtime.cache_clear()
 
 
 def test_a_device_address_of_page_locked_memory(monkeypatch):
-    """`device_address` asks the runtime that page-locks (`_hip_runtime`): a byte of a range at its offset from the
+    """`device_address` asks the runtime that page-locks (`hip_runtime.hip_runtime`): a byte of a range at its offset from the
     range's device base. Without one it raises, or (`identity_without_hip`: the PLE table's copies,
     ``qwen38.mono.ple``) gives the host address back; a refused range raises."""
     from atom.model_ops.engram import host_memory as hm
@@ -1496,13 +1498,8 @@ def test_tp_shards_are_not_shared(monkeypatch):
 
 
 class FakeNodeShare:
-    """A `NodeShare` without a process group. Its first `all_gather` (the
-    ranks' `/proc` domains) answers `domains` (a peer's, by rank; this rank's
-    own by default), the second `handles` (a peer's ROCr IPC handle of its
-    node's tables; None by default, no IPC: the memfd segments), the third
-    `peers` (a peer's `(pid, fd)` segment), each with this rank's input in its
-    own slot; `agree` answers its input, except on its `refuse_agreement`-th
-    call (a peer's refusal)."""
+    """Return peers' domains, IPC handles when enabled, and memfd segments.
+    Peers follow this rank's IPC setting. `agree` can model a peer refusal."""
 
     def __init__(
         self, rank=0, peers=None, domains=None, refuse_agreement=None, handles=None
@@ -1519,8 +1516,11 @@ class FakeNodeShare:
     def all_gather(self, value):
         self.gathers += 1
         if self.gathers == 1:
-            answer = {r: self.domains.get(r, value) for r in self.peers}
-        elif self.gathers == 2:
+            domain, self.ipc_enabled = value
+            answer = {
+                r: (self.domains.get(r, domain), self.ipc_enabled) for r in self.peers
+            }
+        elif self.gathers == 2 and self.ipc_enabled:
             answer = {r: self.handles.get(r) for r in self.peers}
         else:
             answer = self.peers
@@ -1569,6 +1569,7 @@ def record_mappings(monkeypatch):
 def shared_cudart(monkeypatch):
     """The memfd segments' runtime: registration through `FakeCudart`, and no
     ROCr IPC handle on this rank, whatever this machine has."""
+    monkeypatch.delenv("ATOM_ENGRAM_DP_IPC", raising=False)
     cudart = FakeCudart()
     monkeypatch.setattr(torch.cuda, "cudart", lambda: cudart)
     monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
@@ -1579,6 +1580,9 @@ def shared_cudart(monkeypatch):
 def test_a_shared_copy_holds_the_sources_each_on_its_own_page(
     monkeypatch, shared_cudart
 ):
+    monkeypatch.setattr(
+        _host_memory, "_shared_ipc", lambda *args: pytest.fail("IPC needs opt-in")
+    )
     opened = record_mappings(monkeypatch)
     sources = shared_sources()
     views = _host_memory.pin_rows(sources, share=FakeNodeShare())
@@ -1602,6 +1606,7 @@ HANDLE = bytes(range(32))
 def ipc(monkeypatch):
     """ROCr IPC as a GTT buffer's would answer: this rank's handle `HANDLE`,
     a peer's attach at a device address, recorded with every detach."""
+    monkeypatch.setenv("ATOM_ENGRAM_DP_IPC", "1")
     calls = {"attach": [], "detach": [], "device_bytes": []}
     allocator = FakeHostAllocator()
     monkeypatch.setattr(_host_memory, "_host_allocator", lambda: allocator)
@@ -1679,6 +1684,7 @@ def test_a_node_without_a_handle_sends_every_rank_to_the_memfd_segments(
     or a rank cannot fill or attach the buffer (its refusal at the agreement):
     every rank, on every node, takes the memfd segments, and a buffer this
     rank allocated to export goes back at once."""
+    monkeypatch.setenv("ATOM_ENGRAM_DP_IPC", "1")
     allocator = FakeHostAllocator()
     monkeypatch.setattr(_host_memory, "_host_allocator", lambda: allocator)
     monkeypatch.setattr(_host_memory, "_ipc_export", lambda ptr, nbytes: HANDLE)
@@ -1699,6 +1705,18 @@ def test_a_node_without_a_handle_sends_every_rank_to_the_memfd_segments(
     del view, views
     gc.collect()
     assert opened[0].base is None
+
+
+def test_a_peer_without_ipc_opt_in_keeps_the_group_on_memfd(monkeypatch):
+    monkeypatch.setenv("ATOM_ENGRAM_DP_IPC", "1")
+    monkeypatch.setattr(
+        _host_memory, "_shared_ipc", lambda *args: pytest.fail("a peer opted out")
+    )
+    expected = object()
+    monkeypatch.setattr(_host_memory, "_stitched_copy", lambda *args: expected)
+    share = FakeNodeShare(rank=0, peers={1: None})
+    monkeypatch.setattr(share, "all_gather", lambda local: [local, (local[0], False)])
+    assert _host_memory.pin_rows(shared_sources(), share=share) is expected
 
 
 def test_segment_bounds_cut_at_pages_and_cover_the_layout():
@@ -1859,8 +1877,8 @@ def _fill_from_file_mapped_sources(tmp_path, share):
 def test_the_ipc_owner_drops_the_checkpoint_pages_it_fills_from(
     monkeypatch, ipc, tmp_path
 ):
-    """The node's first rank fills the whole layout itself on the default
-    route, and drops each source's pages as it copies them."""
+    """With IPC enabled, the owner fills the whole layout and drops each
+    source's pages as it copies them."""
     share = FakeNodeShare(rank=0, peers={1: None})
     views = _fill_from_file_mapped_sources(tmp_path, share)
     assert ipc["attach"] == [] and len(ipc["allocator"].live) == 1

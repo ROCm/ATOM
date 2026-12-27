@@ -50,6 +50,7 @@ from atom.model_ops.qwen4_exp.qsa_cache_rules import (
     qsa_cache_formats,
     qsa_caches_rope_positions,
     qsa_paged_layout_id,
+    qsa_raw_rows_per_page,
 )
 from atom.model_ops.qwen4_exp.qsa_kv_transfer import (
     check_kv_transfer,
@@ -449,7 +450,13 @@ class Qwen4ExpMetadataBuilder(GDNAttentionMetadataBuilder):
                 EntryField(
                     f"index_raw{sfx}",
                     layers,
-                    (block, 1, self._index_head_dim),
+                    (
+                        qsa_raw_rows_per_page(
+                            block, self._compress_ratio, self.num_spec
+                        ),
+                        1,
+                        self._index_head_dim,
+                    ),
                     torch.bfloat16,
                 ),
                 EntryField(

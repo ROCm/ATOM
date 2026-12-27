@@ -27,6 +27,8 @@ with stubbed_aiter():
     import atom.model_engine.async_proc as async_proc_module
 
 SDMA_VAR = "HSA_ENABLE_SDMA_RECOMMENDED_ENG"
+USERPTR_VAR = "HSA_USERPTR_FOR_PAGED_MEM"
+SVM_VAR = "HSA_SVM_FOR_PAGED_MEM"
 # HIP's threshold for copying pageable host memory by registering its pages.
 XFER = "GPU_PINNED_MIN_XFER_SIZE"
 XFER_NEVER = str(4 * 1024 * 1024)
@@ -36,8 +38,9 @@ XFER_NEVER = str(4 * 1024 * 1024)
 def _launcher_env(monkeypatch):
     # setenv first: delenv of a variable that is not set records nothing, so
     # a value the code under test writes would outlive the test.
-    monkeypatch.setenv(XFER, "")
-    monkeypatch.delenv(XFER)
+    for name in (XFER, USERPTR_VAR, SVM_VAR):
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
 
 
 class _Recorder:
@@ -60,6 +63,7 @@ class _Recorder:
                 recorder.sdma_at_start.append(os.environ.get(SDMA_VAR))
                 recorder.xfer_at_start.append(os.environ.get(XFER))
                 recorder.log_level_at_start.append(os.environ.get("ATOM_LOG_LEVEL"))
+                assert os.environ[USERPTR_VAR] == os.environ[SVM_VAR] == "0"
 
             def is_alive(self):
                 return True
@@ -73,8 +77,36 @@ class _Recorder:
 # -- gpu_worker_env -----------------------------------------------------
 
 
-def test_gpu_worker_env_stages_pageable_copies():
-    assert gpu_worker_env() == {XFER: XFER_NEVER}
+def test_gpu_worker_env_stages_pageable_copies_and_selects_gtt():
+    assert gpu_worker_env() == {XFER: XFER_NEVER, USERPTR_VAR: "0", SVM_VAR: "0"}
+
+
+@pytest.mark.parametrize(
+    "userptr,svm,worker_userptr,worker_svm",
+    [
+        (None, None, "0", "0"),
+        (None, "0", None, "0"),
+        (None, "1", None, "1"),
+        ("0", None, "0", "0"),
+        ("0", "0", "0", "0"),
+        ("0", "1", "0", "1"),
+        ("1", None, "1", None),
+        ("1", "0", "1", "0"),
+        ("1", "1", "1", "1"),
+    ],
+)
+def test_gpu_worker_env_resolves_host_backing_as_a_pair(
+    monkeypatch, userptr, svm, worker_userptr, worker_svm
+):
+    if userptr is not None:
+        monkeypatch.setenv(USERPTR_VAR, userptr)
+    if svm is not None:
+        monkeypatch.setenv(SVM_VAR, svm)
+    with scoped_env(**gpu_worker_env()):
+        assert os.environ.get(USERPTR_VAR) == worker_userptr
+        assert os.environ.get(SVM_VAR) == worker_svm
+    assert os.environ.get(USERPTR_VAR) == userptr
+    assert os.environ.get(SVM_VAR) == svm
 
 
 def test_pageable_copy_env_stages_every_pageable_copy():
@@ -92,7 +124,10 @@ def test_pageable_copy_env_keeps_the_launchers_value(monkeypatch):
 def test_gpu_worker_env_scoped_around_a_spawn():
     with scoped_env(**gpu_worker_env()):
         assert os.environ[XFER] == XFER_NEVER
+        assert os.environ[USERPTR_VAR] == os.environ[SVM_VAR] == "0"
     assert XFER not in os.environ
+    assert USERPTR_VAR not in os.environ
+    assert SVM_VAR not in os.environ
 
 
 # -- AsyncIOProcManager --------------------------------------------------

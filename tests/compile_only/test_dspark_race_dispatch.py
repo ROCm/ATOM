@@ -13,7 +13,7 @@ import types
 import torch
 
 import atom.model_ops.spec_sampling.draft.dspark_markov_sample as dspark_markov_sample_mod
-from atom.model_ops.spec_sampling.draft.dspark_markov_sample import MarkovWork
+from atom.model_ops.spec_sampling.draft.markov_sample_launch import MarkovWork
 from atom.models.deepseek_v4_dspark import DSparkMarkovHead
 
 

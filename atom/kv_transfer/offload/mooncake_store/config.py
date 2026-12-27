@@ -195,7 +195,23 @@ def store_state_tier(config: Any) -> bool:
 
 def store_worker_class(config: Any) -> type:
     """The Store's worker connector class for `config`: the state tier's for a
-    layout whose state the Store keeps."""
+    layout whose state the Store keeps. Muse Spark's hybrid KV layout
+    (`model_engine/swa_window.py`) has its own, which also move the SWA tails
+    (`offload/muse_swa.py`), with the state tier's where the Store keeps the
+    draft's rings."""
+    from atom.model_engine.swa_window import swa_hybrid_enabled
+
+    if swa_hybrid_enabled(config):
+        from atom.kv_transfer.offload.muse_swa import (
+            MuseSwaMooncakeConnector,
+            MuseSwaStateConnector,
+        )
+
+        return (
+            MuseSwaStateConnector
+            if store_state_tier(config)
+            else MuseSwaMooncakeConnector
+        )
     if store_state_tier(config):
         from atom.kv_transfer.offload.mooncake_store.state_tier import (
             MooncakeStoreStateConnector,
@@ -211,6 +227,15 @@ def store_worker_class(config: Any) -> type:
 
 def store_scheduler_class(config: Any) -> type:
     """The Store's scheduler connector class for `config`, as `store_worker_class`."""
+    from atom.model_engine.swa_window import swa_hybrid_enabled
+
+    if swa_hybrid_enabled(config):
+        from atom.kv_transfer.offload.muse_swa import (
+            MuseSwaScheduler,
+            MuseSwaStateScheduler,
+        )
+
+        return MuseSwaStateScheduler if store_state_tier(config) else MuseSwaScheduler
     if store_state_tier(config):
         from atom.kv_transfer.offload.mooncake_store.state_tier import (
             MooncakeStoreStateScheduler,
@@ -225,20 +250,21 @@ def store_scheduler_class(config: Any) -> type:
 
 
 def check_engine_compatibility(cfg: MooncakeStoreOffloadConfig, config: Any) -> None:
-    """Accept dense, M3 PAGE, V4.1 replay PAGEs and Kimi-K3; refuse other
-    layouts and DCP.
+    """Accept dense, M3 PAGE, V4.1 replay PAGEs, Kimi-K3 and Muse Spark's draft
+    ring; refuse other layouts and DCP.
 
     M3 uses complete PAGE regions, including its NSA index cache. V4.1's PAGE
     regions are stored the same way and its request state is rebuilt by replay.
     That V4.1 on the Store needs bounded replay is the model's own runtime gate
     (`deepseek_v41.config.validate_runtime_config`). Kimi-K3 stores its KDA
-    state images beside its dense KV (`mooncake_store.state_tier`). Other hybrid
+    state images beside its dense KV (`mooncake_store.state_tier`), and so does
+    a Muse Spark draft ring beside the target's PAGEs. Other hybrid
     layouts need a state tier this connector does not carry. A DCP rank's pages
     cover a virtual block that the chunk keys do not name.
 
     Raises:
-        ValueError: The model is not dense, M3, V4.1 or Kimi-K3, DCP > 1, or
-            the chunk is not a whole number of KV blocks.
+        ValueError: The model is not one of dense, M3, V4.1, Kimi-K3 or Muse
+            Spark, DCP > 1, or the chunk is not a whole number of KV blocks.
     """
     require_mooncake_layout(offcfg.select_offload_layout(config))
     check_store_engine(

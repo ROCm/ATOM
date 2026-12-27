@@ -910,6 +910,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         input_ids: torch.Tensor | None,
         pending: tuple[torch.Tensor, torch.Tensor] | None = None,
         sp: "_SequenceParallel | None" = None,
+        selected_rows: torch.Tensor | None = None,
     ):
         """Fused: returns `(streams, pending)` where `pending` is this layer's
         MLP combine, deferred into the next hyper-connection. Unfused: returns
@@ -920,7 +921,10 @@ class Qwen4ExpDecoderLayer(nn.Module):
         are all-gathered and the sub-layer partial sums reduce-scattered
         (together the same traffic as the all-reduce they replace)."""
         if not self.fused_hc:
-            return self._forward_unfused(positions, hidden_states, input_ids, sp)
+            return self._forward_unfused(
+                positions, hidden_states, input_ids, sp, selected_rows=selected_rows
+            )
+        assert selected_rows is None, "selected_rows runs on the unfused (MTP) layer"
         if self.ple is not None:
             assert sp is None, "the PLE layer needs the full token range"
             if pending is not None:
@@ -1018,9 +1022,13 @@ class Qwen4ExpDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         input_ids: torch.Tensor | None,
         sp: _SequenceParallel | None = None,
+        selected_rows: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """The MTP drafter's layer. With `sp` the streams are token-sharded as
-        in `forward`."""
+        in `forward`. With `selected_rows` (a draft prefill's first step)
+        every row writes its K/V and index keys, and the attention onward
+        runs on the selected rows only: the streams returned are those rows'."""
+        assert selected_rows is None or (sp is None and self.ple is None)
         if self.ple is not None:
             assert sp is None, "the PLE layer needs the full token range"
             ple_metadata = get_forward_context().attn_metadata.ple_metadata
@@ -1058,13 +1066,18 @@ class Qwen4ExpDecoderLayer(nn.Module):
         if sp is not None:
             mixed = sp.gather(mixed)
         if self.layer_type == "linear_attention":
+            assert selected_rows is None
             sub_output = self.linear_attn(mixed)
         else:
-            sub_output = self.self_attn(positions, mixed, rows=sp)
+            sub_output = self.self_attn(
+                positions, mixed, rows=sp, selected_rows=selected_rows
+            )
         if sp is not None:
             sub_output = sp.scatter(sub_output)
         elif self.tp_size > 1:
             sub_output = tensor_model_parallel_all_reduce(sub_output)
+        if selected_rows is not None:
+            residual = tuple(r.index_select(0, selected_rows) for r in residual)
         hidden_states = self.attn_hyper_connection.combine(sub_output, residual)
 
         mixed, residual = self.mlp_hyper_connection.mix(hidden_states)

@@ -59,7 +59,8 @@ QSA_LINEARS = (
 )
 FP8_ROWS = {"weight_format": "mxfp8", "row_scale": True}
 # ATOM Qwen's QSA caches (``--kv_cache_dtype fp8 --block-size 64``): fp8 K / V rows with fp32 (token, head) scales,
-# bf16 index caches, pages of 64 tokens; the drafter's caches are bf16 on pages of ``MTP_KV_BLOCK`` tokens
+# bf16 index caches, pages of 64 tokens (the raw index keys a window of ``raw_rows_per_page`` rows a page); the drafter's
+# caches are bf16 on pages of ``MTP_KV_BLOCK`` tokens
 QSA_KV = {"fp8": True, "fp8_row": True, "kv_block": 64}
 MTP_KV_BLOCK = 64
 # the next layer's attention-HC down weight (``attn_hc.dw``, ~6.5 MB) touched into the Infinity Cache from this
@@ -116,16 +117,32 @@ def _hc_in(which: str, src, ch: Channels, geo: Geometry, knobs: dict) -> HCIn:
     return HCIn(name, src, geo.hc, out, inj, hc_names(which), bf16_out=bf, **kw)
 
 
-def _experts_fmt(family: str) -> str:
+def experts_fmt(family: str, wfmt: str | None = None) -> str:
+    """The target experts' format (``moe.MXFP4`` / ``MXFP4_ATOM`` / ``FP8BLK``; ``LineMoE``'s ``wfmt``) of
+    ``family``'s programs: ``wfmt`` if given (one the family's experts can be held in), else the family's default
+    (Quark: Mono's own copy).
+    """
     from atom.models.qwen38.mono.kernels.blocks import moe
 
-    return moe.FP8BLK if family == FP8BLOCK else moe.MXFP4
+    allowed = (moe.FP8BLK,) if family == FP8BLOCK else (moe.MXFP4, moe.MXFP4_ATOM)
+    if wfmt is None:
+        return allowed[0]
+    if wfmt not in allowed:
+        raise ValueError(f"Qwen Mono {family}: expert format {wfmt!r} not in {allowed}")
+    return wfmt
 
 
-def mlp_blocks(ch: Channels, geo: Geometry, knobs: dict, family: str = QUARK) -> list:
+def mlp_blocks(
+    ch: Channels,
+    geo: Geometry,
+    knobs: dict,
+    family: str = QUARK,
+    wfmt: str | None = None,
+) -> list:
     """The MLP half: h1 -> the MLP HC -> MoE (router, gathered gate_up with the fused shared
     expert, gathered down + weighted combine into the streams) -> ``h_out``. The router's select
-    stage is left out (the gathered stages select from its partials). ``family``: the experts' format.
+    stage is left out (the gathered stages select from its partials). ``family`` / ``wfmt``: the experts' format
+    (``experts_fmt``).
     """
     moe_knobs = dict(knobs.get("moe", {}))
     moe_knobs["router"] = {"select": False, **moe_knobs.get("router", {})}
@@ -138,13 +155,17 @@ def mlp_blocks(ch: Channels, geo: Geometry, knobs: dict, family: str = QUARK) ->
         combine,
         knobs=moe_knobs,
         base=knobs.get("moe_base", 0),
-        wfmt=_experts_fmt(family),
+        wfmt=experts_fmt(family, wfmt),
     )
     return [_hc_in("mlp", ch.h1, ch, geo, knobs)] + moe
 
 
 def delta_blocks(
-    geo: Geometry = G, knobs: dict | None = None, replay: int = 0, family: str = QUARK
+    geo: Geometry = G,
+    knobs: dict | None = None,
+    replay: int = 0,
+    family: str = QUARK,
+    wfmt: str | None = None,
 ) -> list:
     """GDN and MoE (after Native PLE on the PLE layer). ``replay``: the ReplaySSM record capacity (0: classic
     verify)."""
@@ -177,7 +198,7 @@ def delta_blocks(
             HCWrite(geo.hc_count, ch.inj_a, publish=ch.h1, arg="h_in"),
             **_fp8(knobs.get("out_proj", {})),
         ),
-    ] + mlp_blocks(ch, geo, knobs, family)
+    ] + mlp_blocks(ch, geo, knobs, family, wfmt)
 
 
 def qsa_blocks(
@@ -185,8 +206,12 @@ def qsa_blocks(
     knobs: dict | None = None,
     table_width: int = 2048,
     family: str = QUARK,
+    wfmt: str | None = None,
+    *,
+    raw_rows_per_page: int,
 ) -> list:
-    """A QSA (sparse attention + MoE) layer; ``table_width``: block-table entries per request (the context bucket).
+    """A QSA (sparse attention + MoE) layer; ``table_width``: block-table entries per request (the context bucket);
+    ``raw_rows_per_page``: the rows a page of the raw index-key cache keeps (``compose_layer``).
     q / k / v are the FP8 rows Linear (``qkv``); ATOM keeps ``indexer.index_qk_proj`` bf16 (its online PTPC excludes
     ``*indexer*``), so the index projection is its own bf16 x bf16 Linear on the mixed row's BF16 channel.
     """
@@ -198,8 +223,16 @@ def qsa_blocks(
     ch = Channels(geo)
     tw = {"table_width": table_width}
     kv = QSA_KV
-    knobs = {**knobs, "qk": {**kv, **knobs.get("qk", {})}, "sa": {**kv, **knobs.get("sa", {})},
-             "idx": {"kv_block": kv["kv_block"], **knobs.get("idx", {})}}  # fmt: skip
+    knobs = {
+        **knobs,
+        "qk": {**kv, **knobs.get("qk", {})},
+        "sa": {**kv, **knobs.get("sa", {})},
+        "idx": {
+            "kv_block": kv["kv_block"],
+            "raw_rows_per_page": raw_rows_per_page,
+            **knobs.get("idx", {}),
+        },
+    }
     pw = 2 * geo.q_width + 2 * geo.kv_width
     proj = Channel("proj", pw, Fmt.BF16)
     iqk = Channel("iqk", (geo.index_heads + 1) * geo.index_dim, Fmt.BF16)
@@ -250,11 +283,18 @@ def qsa_blocks(
             HCWrite(geo.hc_count, ch.inj_a, arg="h_in", publish=ch.h1),
             **_fp8(knobs.get("o_proj", {})),
         ),
-    ] + mlp_blocks(ch, geo, knobs, family)
+    ] + mlp_blocks(ch, geo, knobs, family, wfmt)
 
 
-def mtp_bf16_blocks(geo: Geometry = G, knobs: dict | None = None, table_width: int = 2048, batch: int = 1,
-                    spec: int = 1) -> list:  # fmt: skip
+def mtp_bf16_blocks(
+    geo: Geometry = G,
+    knobs: dict | None = None,
+    table_width: int = 2048,
+    batch: int = 1,
+    spec: int = 1,
+    *,
+    raw_rows_per_page: int,
+) -> list:
     """The MTP drafter's layer as ATOM keeps it (``mtp.*`` outside the online PTPC quantization): every projection
     bf16 x bf16 (``Linear(weight_format="bf16")`` on the mixed rows' BF16 channels), the attention's output a BF16
     channel, bf16 K / V and index caches on pages of ``MTP_KV_BLOCK`` tokens, the router's select stage, then the bf16
@@ -263,6 +303,7 @@ def mtp_bf16_blocks(geo: Geometry = G, knobs: dict | None = None, table_width: i
     ``spec`` > 1 (the drafter's first step, ATOM's ``selected_rows``): the attention on every row of the step (their
     K / V and index keys cached), then each request's selected row (the int32 arg ``sel`` [batch], rows of the step:
     ``SelectRow``) through the MLP half, planned for ``batch`` rows (``AtRows``): ``h_out`` holds those rows.
+    ``raw_rows_per_page``: the rows a page of the raw index-key cache keeps (``compose_layer``).
     """
     from atom.models.qwen38.mono.kernels.blocks.indexer import Indexer
     from atom.models.qwen38.mono.kernels.blocks.moe import Router
@@ -299,16 +340,46 @@ def mtp_bf16_blocks(geo: Geometry = G, knobs: dict | None = None, table_width: i
         mlp = [AtRows(b, Scenario(batch, 1)) for b in mlp]
     return [
         _hc_in("attn", "h_in", ch, geo, knobs),
-        Linear("qkv_idx", QSA_LINEARS, ch.xab, pw, BF16Out(ch.qsa_proj), **{**bf, **knobs.get("qkv_idx", {})}),
+        Linear(
+            "qkv_idx",
+            QSA_LINEARS,
+            ch.xab,
+            pw,
+            BF16Out(ch.qsa_proj),
+            **{**bf, **knobs.get("qkv_idx", {})},
+        ),
         QKNormRope(geo.attn, proj=ch.qsa_proj.name, proj_width=pw, kv_block=kvb, **tw),
-        Indexer(geo.indexer, iqk=ch.qsa_proj.name, iqk_width=pw, col=icol, rope="idx_rope", kv_block=kvb,
-                rope_shift=ROPE_OFFSET["mtp"], **tw),
-        SparseAttnCore(geo.attn, geo.indexer, proj=ch.qsa_proj.name, out=attn, proj_width=pw, kv_block=kvb, **tw),
-        Linear("o_proj", ("self_attn.o_proj",), attn, geo.hidden,
-               HCWrite(geo.hc_count, ch.inj_a, arg="h_in", publish=ch.h1), **{**bf, **knobs.get("o_proj", {})}),
+        Indexer(
+            geo.indexer,
+            iqk=ch.qsa_proj.name,
+            iqk_width=pw,
+            col=icol,
+            rope="idx_rope",
+            kv_block=kvb,
+            rope_shift=ROPE_OFFSET["mtp"],
+            raw_rows_per_page=raw_rows_per_page,
+            **tw,
+        ),
+        SparseAttnCore(
+            geo.attn,
+            geo.indexer,
+            proj=ch.qsa_proj.name,
+            out=attn,
+            proj_width=pw,
+            kv_block=kvb,
+            **tw,
+        ),
+        Linear(
+            "o_proj",
+            ("self_attn.o_proj",),
+            attn,
+            geo.hidden,
+            HCWrite(geo.hc_count, ch.inj_a, arg="h_in", publish=ch.h1),
+            **{**bf, **knobs.get("o_proj", {})},
+        ),
         *tail,
         *mlp,
-    ]  # fmt: skip
+    ]
 
 
 def rope_tables(blocks, packed: dict, kind: str) -> dict:
@@ -380,11 +451,17 @@ def compose_layer(
     table_width: int = 2048,
     family: str = QUARK,
     replay: int = 0,
+    wfmt: str | None = None,
+    *,
+    raw_rows_per_page: int,
 ):
     """The one way to build a Flash layer program: the recipe of ``kind`` ("delta" | "qsa" | "mtp": the drafter's,
     named as the qsa program) with the scenario's schedule (``schedules.KNOBS``) -> (blocks, Program).
     ``table_width``: QSA's block-table bucket; ``family``: the checkpoint family (``FAMILIES``: the experts' format;
-    the drafter's layer is BF16 in both); ``replay``: the GDN verify's ReplaySSM record capacity (0: classic).
+    the drafter's layer is BF16 in both); ``replay``: the GDN verify's ReplaySSM record capacity (0: classic);
+    ``wfmt``: the target experts' format where the family holds more than one (``experts_fmt``; None: its default).
+    ``raw_rows_per_page``: the rows a page of the raw index-key cache keeps, which the QSA and drafter ``Indexer`` address
+    (``Kernels.raw_rows_per_page``: the one count, which ``QSAPools`` also checks the bound caches against).
     """
     from atom.models.qwen38.mono.kernels import schedules
     from atom.models.qwen38.mono.kernels.blocks.prefetch import Prefetch
@@ -401,11 +478,20 @@ def compose_layer(
     if kind in QSA_KINDS:
         kind = "qsa"  # one program name: the MTP layer differs in its bound weights, caches and RoPE tables
     if mtp:
-        blocks = mtp_bf16_blocks(geo, knobs, table_width, batch=sc.batch, spec=sc.spec)
+        blocks = mtp_bf16_blocks(
+            geo,
+            knobs,
+            table_width,
+            batch=sc.batch,
+            spec=sc.spec,
+            raw_rows_per_page=raw_rows_per_page,
+        )
     elif kind == "qsa":
-        blocks = qsa_blocks(geo, knobs, table_width, family)
+        blocks = qsa_blocks(
+            geo, knobs, table_width, family, wfmt, raw_rows_per_page=raw_rows_per_page
+        )
     elif kind == "delta":
-        blocks = delta_blocks(geo, knobs, replay, family)
+        blocks = delta_blocks(geo, knobs, replay, family, wfmt)
     else:
         raise ValueError(f"unknown Flash layer kind {kind!r}")
     sched = schedule(knobs)
