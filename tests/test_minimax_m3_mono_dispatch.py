@@ -271,14 +271,17 @@ def test_batches_and_foreign_inputs_take_the_original_path(monkeypatch):
 
 
 def test_speculative_decoding_is_not_refused(native):
-    cfg = _atom_config(speculative_config=SimpleNamespace(block_drafter_profile=None))
+    spec = SimpleNamespace(block_drafter_profile=None, use_dspark=lambda: False)
+    cfg = _atom_config(speculative_config=spec)
     assert dispatch._config_refusal(cfg) is None
 
 
 def test_fixed_dspark_is_not_refused(native):
     from atom.spec_decode.block_drafter import DSPARK_BLOCK_DRAFTER
 
-    spec = SimpleNamespace(block_drafter_profile=DSPARK_BLOCK_DRAFTER)
+    spec = SimpleNamespace(
+        block_drafter_profile=DSPARK_BLOCK_DRAFTER, use_dspark=lambda: True
+    )
     cfg = _atom_config(speculative_config=spec)
     assert dispatch._config_refusal(cfg) is None
 
@@ -287,7 +290,9 @@ def test_fixed_dspark_is_not_refused(native):
 def test_ragged_dspark_is_refused(native, mode):
     from atom.spec_decode.block_drafter import DSPARK_BLOCK_DRAFTER
 
-    spec = SimpleNamespace(block_drafter_profile=DSPARK_BLOCK_DRAFTER)
+    spec = SimpleNamespace(
+        block_drafter_profile=DSPARK_BLOCK_DRAFTER, use_dspark=lambda: True
+    )
     dspark = SimpleNamespace(confidence_schedule=False, ragged=False)
     setattr(dspark, mode, True)
     cfg = _atom_config(speculative_config=spec, dspark=dspark)

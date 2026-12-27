@@ -42,6 +42,10 @@ from atom.quant_spec import (
     LayerQuantConfig,
     get_quant_parser,
 )
+from atom.spec_decode.block_drafter import (
+    DFLASH2_BLOCK_DRAFTER,
+    DSPARK_BLOCK_DRAFTER,
+)
 from atom.spec_decode.dflash2_contract import DRAFT_ARCHITECTURE as DFLASH2_ARCHITECTURE
 from atom.spec_decode.dflash2_contract import (
     DFlash2Geometry,
@@ -1486,8 +1490,7 @@ def muse_dflash2_target_refusal(speculative_config: Any, hf_config: Any) -> str 
 
 def spec_uses_dflash2(speculative_config: Any) -> bool:
     """Whether the configured speculative drafter is DFlash2."""
-    profile = resolve_block_drafter_profile(speculative_config)
-    return profile is not None and profile.lossless_flavor == "dflash2"
+    return resolve_block_drafter_profile(speculative_config) is DFLASH2_BLOCK_DRAFTER
 
 
 def _standalone_dspark_field(hf_config: PretrainedConfig, field: str):
@@ -1866,11 +1869,6 @@ class SpeculativeConfig:
                 "--method dflash requires draft architecture "
                 f"{DFLASH2_ARCHITECTURE}, got {architectures}."
             )
-        from atom.spec_decode.block_drafter import (
-            DFLASH2_BLOCK_DRAFTER,
-            DSPARK_BLOCK_DRAFTER,
-        )
-
         if is_dflash2:
             self.block_drafter_profile = DFLASH2_BLOCK_DRAFTER
         elif self.use_dspark():

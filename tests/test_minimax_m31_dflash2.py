@@ -241,7 +241,9 @@ def test_minimax_mono_refuses_dflash_without_affecting_ordinary_serving(monkeypa
     assert dispatch._config_refusal(config(None)) is None
     from atom.spec_decode.block_drafter import DFLASH2_BLOCK_DRAFTER
 
-    dflash = SimpleNamespace(block_drafter_profile=DFLASH2_BLOCK_DRAFTER)
+    dflash = SimpleNamespace(
+        block_drafter_profile=DFLASH2_BLOCK_DRAFTER, use_dspark=lambda: False
+    )
     assert "DFlash2" in dispatch._config_refusal(config(dflash))
 
 

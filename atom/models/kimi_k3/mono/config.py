@@ -43,6 +43,7 @@ from atom.mono.runtime.deployment import (
     first_refusal,
     resident_grid_refusals,
 )
+from atom.spec_decode.block_drafter import DFLASH2_BLOCK_DRAFTER, DSPARK_BLOCK_DRAFTER
 from atom.utils import envs
 
 # ---------------------------------------------------------------- model widths
@@ -219,9 +220,13 @@ def config_refusal(atom_config) -> str | None:
     hf = getattr(atom_config.hf_config, "text_config", atom_config.hf_config)
     linear = getattr(hf, "linear_attn_config", None) or {}
     spec = atom_config.speculative_config
-    profile = None if spec is None else spec.block_drafter_profile
-    block_flavor = getattr(profile, "lossless_flavor", None)
-    supported_block_drafter = spec is None or block_flavor in {"dspark", "dflash2"}
+    if spec is None:
+        supported_block_drafter = True
+    else:
+        profile = spec.block_drafter_profile
+        supported_block_drafter = (
+            profile is DSPARK_BLOCK_DRAFTER or profile is DFLASH2_BLOCK_DRAFTER
+        )
     checks = [(envs.ATOM_MONO_ENABLE, "switched off")]
     # `refuse_tr_hybrid` is left at its default True, which refuses
     # TR_HYBRID. That is NOT what a CLI launch gets: `EngineArgs.cudagraph_mode`

@@ -48,8 +48,7 @@ assert MONO_MAX_ROWS <= MAX_TOKENS
 
 def _uses_dspark(atom_config) -> bool:
     spec = atom_config.speculative_config
-    profile = None if spec is None else spec.block_drafter_profile
-    return profile is not None and profile.lossless_flavor == "dspark"
+    return spec is not None and spec.use_dspark()
 
 
 def _dspark_mode_supported(atom_config) -> bool:
