@@ -2983,8 +2983,25 @@ class ModelRunner:
             self.kv_cache = pool
             # PD-Decode benchmark (ATOM_PD_FAKE_KV): the blocks a fake prefill never writes hold whatever the allocator
             # left there (the profile run's activations); "zero" makes them all-zero KV and index keys instead.
-            if os.environ.get("ATOM_PD_FAKE_KV_INIT") == "zero" and buf is None:
+            init = os.environ.get("ATOM_PD_FAKE_KV_INIT", "") if buf is None else ""
+            if init == "zero":
                 pool.zero_()
+            elif init == "rand":
+                # bytes 0x20-0x3F with a random sign bit: small finite numbers whatever the region's format (FP8 e4m3
+                # 2^-3..~1, FP4 any nibble, E8M0 scales tiny, BF16 halves small), all distinct, no NaN or Inf
+                flat = pool.view(torch.uint8).view(-1)
+                gen = torch.Generator(device=flat.device).manual_seed(1234 + self.rank)
+                for i in range(0, flat.numel(), 1 << 30):
+                    part = flat[i : i + (1 << 30)]
+                    r = torch.randint(
+                        0,
+                        64,
+                        part.shape,
+                        dtype=torch.uint8,
+                        device=flat.device,
+                        generator=gen,
+                    )
+                    part.copy_((r & 0x1F) | 0x20 | ((r & 0x20) << 2))
         for builder, region in zip(builders, regions):
             for name, value in builder.allocate_kv_cache_tensors(
                 blocks=blocks, buf=region
