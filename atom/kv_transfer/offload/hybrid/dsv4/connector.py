@@ -1400,15 +1400,7 @@ class DSV4OffloadConnector(OffloadWorkerMixin, KVConnectorBase):
                 loaded = False
             else:
                 # One wait covers both writes: the PAGE blocks and the SLOT.
-                t_fence0 = time.perf_counter()
                 wait_producer_fence(producer_event, "load")
-                if self._profile_enabled():
-                    logger.info(
-                        "[OFFLOAD-LOAD-PROF] rank=%s req=%s fence_ms=%.2f",
-                        getattr(self, "_rank", "?"),
-                        req.req_id,
-                        (time.perf_counter() - t_fence0) * 1000,
-                    )
                 loaded = self._load_page(req)
                 if loaded:
                     loaded = self._load_slot(req, slot_reservation)

@@ -1328,11 +1328,12 @@ The default is two rows: one step's SLOT loads, which hold theirs from dispatch
 until the last of them lands, the wait for the
 [producer fence](#producer-fence-for-loads) included, plus one other holder -- a
 save, or the next step's loads. They still run out when a step brings SLOT loads
-and saves, or several saves, or when a load outlasts the next step. More rows let more save snapshots coexist, but memory grows linearly with
-the full request-state slot (26 MiB a row per rank on V4-Pro). The model runner
-holds the rows back from the KV budget (`kv_budget_reserve_bytes`), but not the
-PAGE staging buffers. If no row is free, save still stores PAGE but does not
-commit that SLOT boundary; load fails before touching PAGE and recomputes.
+and saves, or several saves, or when a load outlasts the next step. More rows
+let more save snapshots coexist, but memory grows linearly with the full
+request-state slot (26 MiB a row per rank on V4-Pro). The model runner holds the
+rows back from the KV budget (`kv_budget_reserve_bytes`), but not the PAGE
+staging buffers. If no row is free, save still stores PAGE but does not commit
+that SLOT boundary; load fails before touching PAGE and recomputes.
 
 Worker save admission is separately bounded before operation metadata, a SLOT
 snapshot, or executor submission is retained:
@@ -1535,10 +1536,10 @@ backend, whose KV loads run the dense connector.
   forward too; a step with no scheduled tokens has none. The runner
   thread never waits. One wait ahead of the whole load keeps it simple; the
   price is that it does not overlap the tier read. `fence_ms` in
-  `[OFFLOAD-LOAD-PROF]` is that wait. A DSV4 SLOT load holds its staging row
-  through the wait. One row is still correct: a SLOT load that finds it taken
-  recomputes, and a save goes on without its sidecar. The second row, the
-  default, only makes that rarer.
+  `[OFFLOAD-LOAD-PROF]` is the wait of a dense load. A DSV4 SLOT load holds its
+  staging row through the wait. One row is still correct: a SLOT load that finds
+  it taken recomputes, and a save goes on without its sidecar. The second row,
+  the default, only makes that rarer.
 - **Failure.** A load whose wait raises reports `failed_loading` and its request
   recomputes (under vLLM with `kv_load_failure_policy` `recompute`; its default,
   `fail`, ends the request with an error). An event that cannot be recorded fails
@@ -2087,10 +2088,9 @@ a durable backend flush. PAGE transfer diagnostics remain opt-in with
 `OFFLOAD_PROFILE=1` via `[OFFLOAD-SAVE-PROF]` and `[OFFLOAD-LOAD-PROF]`.
 These records report payload/group counts, whether batched IDs and asynchronous
 host copies actually ran, and outer store/retrieve wall time; a dense load's also
-its wait for the [producer fence](#producer-fence-for-loads), `fence_ms`. DSV4
-logs that wait on an `[OFFLOAD-LOAD-PROF]` line of its own (`rank`, `req`,
-`fence_ms`), ahead of the load's PAGE line. Other connector phase and GPU-event
-timings are not collected.
+its wait for the [producer fence](#producer-fence-for-loads), `fence_ms`. Other
+connector phase and GPU-event timings are not collected.
+
 Common diagnostics:
 
 - **No PAGE+SLOT registration line:** the model did not expose DSV4

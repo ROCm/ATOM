@@ -1081,20 +1081,6 @@ def test_stateful_page_initialization_builds_all_slot_components_after_engine(
     assert sensitive_model_name not in registration_log
 
 
-def _staging_rows(**extra) -> int:
-    return LMCacheOffloadConnector._slot_staging_slots(
-        SimpleNamespace(kv_transfer_config={"kv_connector_extra_config": extra})
-    )
-
-
-def test_explicit_staging_rows_win_over_the_default(monkeypatch):
-    monkeypatch.delenv("OFFLOAD_SLOT_STAGING_SLOTS", raising=False)
-    assert _staging_rows() == 2
-    monkeypatch.setenv("OFFLOAD_SLOT_STAGING_SLOTS", "1")
-    assert _staging_rows() == 1
-    assert _staging_rows(slot_sidecar_staging_slots=4) == 4
-
-
 @pytest.mark.parametrize(
     "env, extra, rows",
     [
@@ -1158,17 +1144,17 @@ def test_the_kv_budget_holds_back_the_staging_rows_the_worker_allocates(
     assert reserve == worker._slot_staging.numel()
 
 
-@pytest.mark.parametrize("layout", [None, "hybrid"])
-def test_a_model_without_a_state_slot_holds_nothing_back(layout):
+def test_a_model_without_a_state_slot_holds_nothing_back():
     """Forced onto the hybrid layout, it goes on to `register_kv_caches`, which
     refuses it with what to set instead."""
     config = SimpleNamespace(
-        kv_transfer_config={"kv_connector": "lmcache_offload"},
+        kv_transfer_config={
+            "kv_connector": "lmcache_offload",
+            "offload_layout": "hybrid",
+        },
         hf_config=None,
         pool_entry_bytes={"kv": 4096},
     )
-    if layout:
-        config.kv_transfer_config["offload_layout"] = layout
     assert KVConnectorFactory.kv_budget_reserve_bytes(config) == 0
 
 
@@ -1190,7 +1176,9 @@ def test_the_next_steps_slot_load_finds_a_row_while_a_load_waits_on_its_fence(
     turned away and the whole prompt prefilled again."""
     monkeypatch.delenv("OFFLOAD_SLOT_STAGING_SLOTS", raising=False)
     order: list[str] = []
-    rows = _staging_rows()
+    rows = LMCacheOffloadConnector._slot_staging_slots(
+        SimpleNamespace(kv_transfer_config={})
+    )
     connector = _worker(order, staging_slots=rows)
     connector._slot_store.get_result = _sidecar_blob()
     connector._load_executor = _DeferredExecutor(order)

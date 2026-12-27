@@ -540,9 +540,10 @@ the race raises `SLOT snapshot was not acquired successfully`, and a failed
 sidecar is **not retried** — `_sidecar_save_candidate` skips any boundary already
 in `_failed_sidecar_saves`.
 
-At c=256 with one row, the default at the time, **26% of sidecar saves failed**. With 4 rows, **1.5%**.
-Each row costs `slot_bytes` = 27,142,400 B ≈ 25.9 MiB, so the two rows past the
-default are ~52 MiB per rank — negligible against the KV pool.
+At c=256 with one row, the default at the time, **26% of sidecar saves failed**.
+With 4 rows, **1.5%**. Each row costs `slot_bytes` = 27,142,400 B ≈ 25.9 MiB, so
+the two rows past the default are ~52 MiB per rank — negligible against the KV
+pool.
 
 Set it in both places; the code reads the config key first and falls back to the
 environment:
