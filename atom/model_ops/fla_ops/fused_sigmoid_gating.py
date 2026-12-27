@@ -97,7 +97,7 @@ def fused_sigmoid_gating_delta_rule_update_kernel(
         p_a = a + bos * stride_a_token + i_hv
         p_dt_bias = dt_bias + i_hv
     else:
-        p_a = a + (bos * HV + i_hv) * K + o_k
+        p_a = a + bos * stride_a_token + i_hv * K + o_k
         p_dt_bias = dt_bias + i_hv * K + o_k
 
     p_b = b + bos * stride_b_token + i_hv
@@ -284,6 +284,12 @@ def fused_sigmoid_gating_delta_rule_update(
             and ssm_state_indices_in.shape == ssm_state_indices.shape
             and ssm_state_indices_in.stride() == ssm_state_indices.stride()
         ), "ssm_state_indices_in must match ssm_state_indices in shape and stride"
+
+    # Column views need no copy when each token's head/channel row is dense.
+    if a.stride(-1) != 1 or (is_kda and a.stride(-2) != K):
+        a = a.contiguous()
+    if b.stride(-1) != 1:
+        b = b.contiguous()
 
     grid = (NK, NV, N * HV)
     fused_sigmoid_gating_delta_rule_update_kernel[grid](
