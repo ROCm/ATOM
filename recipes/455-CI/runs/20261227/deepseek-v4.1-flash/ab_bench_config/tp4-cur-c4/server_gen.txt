@@ -1,0 +1,2 @@
+window 13:08:20 .. 13:18:23 UTC, 59 stats lines from 1 engines
+server generated tok/s/GPU 203.79, prompt tok/s/GPU 596.03

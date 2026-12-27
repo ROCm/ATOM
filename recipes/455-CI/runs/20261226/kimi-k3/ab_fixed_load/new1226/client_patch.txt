@@ -1,0 +1,1 @@
+PATCH_OK ['"temperature": float(os.environ.get("BENCH_TEMPERATURE", "0.0")),'] BENCH_TEMPERATURE now None

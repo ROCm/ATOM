@@ -1,0 +1,16 @@
+{
+ "image": "rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261226",
+ "digest": "sha256:c80e3e1a532028b8cf114a63f78c1249c881eb951c9cca1dfb68e7cef6044cf4",
+ "base_image": "rocm/fw-bringup-mlperf:gfx1250-atom-ci455-20261219",
+ "atom": {
+  "commit": "9445c50cf2cec6447fdb68e840515c7d793370f8",
+  "date": "2026-12-26",
+  "title": "fix(region_graph): pause GC while a graph is recorded (#4836)"
+ },
+ "aiter": {
+  "commit": "d6c9f04bed231c9df7c9abe04413d5975d995858",
+  "date": "2026-12-26",
+  "title": "[GEMM] gfx1250-strict: route the fp32-scale block-scale bpreshuffle GEMM to Triton (#9854)"
+ },
+ "dependency_changes": []
+}

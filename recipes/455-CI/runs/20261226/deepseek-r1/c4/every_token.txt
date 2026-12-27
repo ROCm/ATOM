@@ -1,0 +1,3 @@
+samples 150 (0 failed left out), generated tokens per turn 522.9, reasoning share 59.4%, over 668 s
+generated tok/s/GPU 29.34 (answer only 11.92), TPOT p50 20.0 ms
+every generated token: 29.34 tok/s/GPU, TPOT p50 20.0 ms, reasoning 59.4% (tools/every_token.py)
