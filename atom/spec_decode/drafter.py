@@ -757,7 +757,7 @@ class Drafter(abc.ABC):
         owner: nn.Module,
         attr: str,
         source: nn.Module,
-        loaded: LoadedWeightsRecord,
+        loaded: set[str],
         param_key: str,
         label: str,
     ):
@@ -794,10 +794,10 @@ class Drafter(abc.ABC):
             not standalone_ckpt,
         )
 
-    def attach_to_target(
-        self, target_model: nn.Module, loaded: LoadedWeightsRecord
-    ) -> None:
-        """Share with the loaded target what the draft did not load itself."""
+    def attach_to_target(self, target_model: nn.Module, loaded: set[str]) -> None:
+        """Share with the loaded target what the draft did not load itself:
+        ``loaded`` names the parameters the draft's load wrote (its
+        `LoadedWeightsRecord`, or the names the weight cache kept of it)."""
         spec = self.speculative_config
         if spec.method == "eagle3":
             logger.info(
