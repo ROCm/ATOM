@@ -3,6 +3,7 @@
 
 import functools
 import math
+import os
 
 import numpy as np
 import torch
@@ -132,8 +133,15 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
             problems.append("no PAGE checkpoints (RapidServe)")
         if self.slots_per_req() != 1:
             problems.append(f"{self.slots_per_req()} state slots per request")
-        if cfg.pipeline_parallel_size != 1 and not (
-            backend == "mooncake" and disaggregated_kv_role(cfg) == "kv_producer"
+        # ATOM_BENCH_DSPARK_RING_PP=1 (benchmark only): a PP prefill stage's draft
+        # cost without a P/D producer; the ring's checkpoint/restore and verify
+        # paths under PP are not covered there.
+        if (
+            cfg.pipeline_parallel_size != 1
+            and not (
+                backend == "mooncake" and disaggregated_kv_role(cfg) == "kv_producer"
+            )
+            and os.environ.get("ATOM_BENCH_DSPARK_RING_PP", "0") != "1"
         ):
             problems.append(f"PP {cfg.pipeline_parallel_size} without a P/D producer")
         if cfg.prefill_context_parallel_size != 1:
