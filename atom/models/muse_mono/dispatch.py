@@ -17,9 +17,9 @@ def install_mono_decode(model, atom_config, drafter, *, metadata_builder=None):
     if not envs.ATOM_MONO_ENABLE:
         logger.info("Muse mono decode off: ATOM_MONO_ENABLE=0")
         return model
-    if sys.version_info[:2] != (3, 12) or platform.machine() != "x86_64":
+    if sys.version_info < (3, 10) or platform.machine() != "x86_64":
         logger.info(
-            "Muse mono decode off: prebuilt runtime requires Python 3.12 x86_64"
+            "Muse mono decode off: prebuilt runtime requires Python >= 3.10 x86_64"
         )
         return model
     from atom.models.muse_mono._dispatch import install_mono_decode as _install

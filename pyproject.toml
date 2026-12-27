@@ -66,6 +66,7 @@ atom = [
     # Prebuilt step code objects and their index.
     "models/**/prebuilt/*.json",
     "models/**/prebuilt/*.co",
+    "models/muse_mono/_muse_mono_rt.abi3.so",
 ]
 
 [project.entry-points."vllm.platform_plugins"]
