@@ -393,3 +393,36 @@ def test_plugin_mode_leaves_the_hosts_own_dflash_method(monkeypatch):
         draft_model_hf_config=hf,
     )
     assert spec.block_drafter_profile is None
+
+
+def test_plugin_mode_gives_a_dflash2_draft_the_dflash2_profile(monkeypatch, tmp_path):
+    """In a plugin, the DFlash2 draft under "dflash" gets the native DFlash2
+    profile, not Muse's, the same draft the vLLM plugin's matcher
+    (`is_dflash2_speculative_config`) claims; under "dspark" it stays
+    Muse-Spark-Open's draft."""
+    import atom.config as config_mod
+    from atom.config import is_muse_dflash2_draft
+    from atom.plugin.vllm.dflash2_target import is_dflash2_speculative_config
+
+    monkeypatch.setattr(config_mod, "is_plugin_mode", lambda: True)
+    draft_path = _checkpoint(tmp_path / "draft", _QWEN38_DRAFT)
+
+    spec = SpeculativeConfig(
+        method="dflash", model=draft_path, num_speculative_tokens=7
+    )
+    assert spec.block_drafter_profile is DFLASH2_BLOCK_DRAFTER
+    assert spec_uses_dflash2(spec)
+    assert not is_muse_dflash2_draft(spec)
+    # The plugin reads vLLM's speculative config, whose draft is the same one.
+    vllm_spec = SimpleNamespace(
+        method=spec.method,
+        draft_model_config=SimpleNamespace(hf_config=spec.draft_model_hf_config),
+    )
+    assert is_dflash2_speculative_config(vllm_spec)
+
+    muse = SpeculativeConfig(
+        method="dspark", model=draft_path, num_speculative_tokens=7
+    )
+    assert muse.block_drafter_profile is DSPARK_BLOCK_DRAFTER
+    assert is_muse_dflash2_draft(muse)
+    assert not spec_uses_dflash2(muse)
