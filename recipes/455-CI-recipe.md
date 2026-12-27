@@ -23,7 +23,7 @@
 
 ### MLPerf Endpoint 的 bench（所有模型共用）
 
-四个模型都跑 MLPerf Endpoints 的 agentic 测试：同一个 client 版本（[`mlcommons/endpoints`](https://github.com/mlcommons/endpoints) @ `4b385eb`，不改代码）、同一份数据集、同一个配置模板和 warmup。各模型那一节只给三个值：
+四个模型都跑 MLPerf Endpoints 的 agentic 测试：同一个 client 版本（[`mlcommons/endpoints`](https://github.com/mlcommons/endpoints) @ `4b385eb`，不改代码）、同一份数据集、同一个配置模板和 warmup。各模型那一节只给三个值（DeepSeek-V4.1-Flash 另外设两个采样变量 `TOP_P`、`MODEL_PARAMS_EXTRA`，见它那一节）：
 
 - `SERVED_NAME`：请求里的模型名，也就是 server 的 `--served-model-name`，没设就是 `--model`；
 - `TOKENIZER`：client 所在宿主机上这个模型的目录，也就是挂进容器、成为 `/models/...` 的那个目录；
@@ -502,7 +502,7 @@ PYTHONPATH=/tmp/infx/patch HF_HUB_OFFLINE=0 python3 -m lm_eval --model local-cha
 
 按通用约定的 MLPerf Endpoint 命令：`SERVED_NAME=/models/DeepSeek-V4.1-Flash`，`TOKENIZER=<宿主机上的模型目录>/DeepSeek-V4.1-Flash`，`SERVER=127.0.0.1:8000`。c4 和 c64 的 server 不同（见上），bench 命令相同。
 
-**2026-12-27 起采样参数用 V4.1 的官方 DSV4 配置**：即 client 自带的 `examples/10_Agentic_Inference/dsv4_agentic_benchmark.yaml`（ruleset `mlperf-endpoints-v1.0-2026-10-C1-A`）的 `model_params`。3,043 tok/s/GPU 的目标值所在的镜像 `gfx1250-atom-dsv41-pd-20261119`，其 `run_ep.py` 也用这组参数。跑通用 bench 之前先设：
+**2026-12-27 起采样参数用 V4.1 的官方 DSV4 配置**：即 client 自带的 `examples/10_Agentic_Inference/dsv4_agentic_benchmark.yaml`（ruleset `mlperf-endpoints-v1.0-2026-10-C1-A`）的 `model_params`。3,043 tok/s/GPU 的目标值所在的镜像 `gfx1250-atom-dsv41-pd-20261119` 也用这组参数：`/app/endpoints-recipe-dsv41/run_ep.py:35` 拿 client（`d3c57f2`）的这个 yaml 做配置，`mkcfg.py:12` 只改其中的模型名和 tokenizer，那个 yaml 第 12–19 行就是下面这组采样参数（`README_hyi4752.md:79-80` 也写明了）。跑通用 bench 之前先设：
 
 ```bash
 TOP_P=0.95
@@ -512,7 +512,7 @@ MODEL_PARAMS_EXTRA='  top_k: 0
     reasoning_effort: max'
 ```
 
-这组参数只随 bench 请求下发，不改 server 命令，所以 GSM8K 不受影响。它会改变负载：`reasoning_effort: max` 让每轮输出接近翻倍，10 分钟内完成的轮数变少，prefill 的工作量下降，吞吐因此上升，单个 token 的速度并没有变快。2026-12-27 在 e15-07 上用 20261226 镜像做了对比，每组都重启 server，数据在 `runs/20261227/deepseek-v4.1-flash/ab_bench_config/`：
+跑完 V4.1 的 bench 后 `unset TOP_P MODEL_PARAMS_EXTRA`（或在子 shell 里设、在同一个子 shell 里跑），别的模型不能带着它们跑。这组参数只随 bench 请求下发，不改 server 命令，所以 GSM8K 不受影响。它会改变负载：`reasoning_effort: max` 让每轮输出接近翻倍，10 分钟内完成的轮数变少，prefill 的工作量下降，吞吐因此上升，单个 token 的速度并没有变快。2026-12-27 在 e15-07 上用 20261226 镜像做了对比，每组都重启 server，数据在 `runs/20261227/deepseek-v4.1-flash/ab_bench_config/`：
 
 | Run | Point | Sampling | Client tok/s/GPU | Server generated tok/s/GPU | Output tokens per turn | Turns in 10 min | TPOT p50 (ms) | Inline accuracy |
 |---|---|---|---|---|---|---|---|---|
@@ -522,7 +522,7 @@ MODEL_PARAMS_EXTRA='  top_k: 0
 | tp4-cur-c4 | c4 TP4 | recipe (old) | 218.98 | 203.79 | 471.8 | 1120 | 1.471 | 0.5356 |
 | tp4-off-c4 | c4 TP4 | official | 244.73 | 239.03 | 809.0 | 737 | 1.521 | 0.5224 |
 
-官方配置下 c64 两次的均值是 3,001.82 tok/s/GPU，达到 3,043 的 98.6%；两次相差 0.5%。和旧配置比：client 吞吐 +25.1%，server 自己统计的生成吞吐 +29.0%，每轮输出 +90.5%，完成轮数 −33.1%，TPOT p50 +3.5%。c4 是 244.73 tok/s/GPU（+11.8%，达到 228 的 107.3%），TPOT p50 +3.4%。server 统计的生成量和 client 一起上升，说明不是计数口径的差别。
+官方配置下 c64 两次的均值是 3,001.82 tok/s/GPU，达到 3,043 的 98.6%；两次相差 0.5%。和旧配置比：client 吞吐 +25.1%，server 自己统计的生成吞吐 +29.0%，每轮输出 +90.5%，完成轮数 −33.1%，TPOT p50 +3.5%。c4 是 244.73 tok/s/GPU（+11.8%），TPOT p50 +3.4%；c4 的目标 228 是 2026-11-25 用旧采样测的（`perf_target.csv`），不和新序列比。server 统计的生成量和 client 一起上升，说明不是计数口径的差别。
 
 按新参数测出的数从 2026-12-27 起是一个新序列，不和之前的 V4.1 数直接比。
 

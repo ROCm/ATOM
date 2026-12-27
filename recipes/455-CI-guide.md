@@ -254,7 +254,7 @@ python3 tuned_table_diff.py /tmp/aiter-tables "$(aiter_of "$PREV/image.json")" "
 
 - server 和 bench 命令一律取自 `455-CI-recipe.md`。GSM8K 用 §3.3 的统一命令；某个模型需要不同参数时，写进 recipe，以 recipe 为准。
 - 只替换和机器相关的部分（模型路径、端口、节点地址、结果目录），不改参数。要调参数，先改 recipe 再测，并在报告里注明。
-- **同一个场景的性能命令，所有模型都一样**，只有模型不同，这样不同模型、不同场次之间才能比。两个场景的命令都写在 recipe 的"通用约定"里：MLPerf Endpoint 的四个模型都跑 MLPerf Endpoints 的 agentic 测试，client 固定在同一个 commit，各模型只给模型名、tokenizer 目录和 server 地址；8K/1K 各模型只给 `MODEL_PATH` 和端口。精度命令可以按模型不同。
+- **同一个场景的性能命令，所有模型都一样**，只有模型不同，这样不同模型、不同场次之间才能比。例外：DeepSeek-V4.1-Flash 从 2026-12-27 起按它的官方 DSV4 client 配置采样（recipe 它那一节），它的数从这天起是新序列。两个场景的命令都写在 recipe 的"通用约定"里：MLPerf Endpoint 的四个模型都跑 MLPerf Endpoints 的 agentic 测试，client 固定在同一个 commit，各模型只给模型名、tokenizer 目录和 server 地址；8K/1K 各模型只给 `MODEL_PATH` 和端口。精度命令可以按模型不同。
 - 实际执行的命令（变量展开后）存成 `server_cmd.sh`、`gsm8k_cmd.sh`、`bench_cmd.sh`，跟结果一起提交。提交前把内网地址和 token 换成占位符：455-CI 分支在公开仓库里。
 - recipe 里没有某个模型时，该模型记 N/A，error 写"recipe 缺失"。
 
