@@ -540,7 +540,6 @@ def _arm_lossless(monkeypatch, model):
 def test_lossless_gate_accepts_generic_minimax_profile_capability(monkeypatch):
     class GenericMiniMaxDFlash:
         supports_lossless_draft = True
-        supports_dflash2_lossless = True
         candidate_selector = SimpleNamespace(top_k=32)
 
         def bind_dflash2_sampling(self, binding):
@@ -557,7 +556,6 @@ def test_lossless_gate_accepts_selector_submodule(monkeypatch):
 
     class ModuleDFlash(torch.nn.Module):
         supports_lossless_draft = True
-        supports_dflash2_lossless = True
 
         def __init__(self):
             super().__init__()

@@ -120,7 +120,6 @@ class DFlash2Model(DSparkDraftModel):
     block_attention_is_mla = False
     kv_pool_spec = DraftKvPoolSpec()
     supports_lossless_draft = True
-    supports_dflash2_lossless = True
     lossless_block_verify = False
     dflash2_sampling: DFlash2SamplingBinding | None = None
     # `_context_kv_plan`'s (cache binding, plan or None); None until built.

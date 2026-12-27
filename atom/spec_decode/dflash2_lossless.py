@@ -5,7 +5,6 @@
 """Lossless sparse-q runtime state for native DFlash2."""
 
 import logging
-from typing import Protocol, runtime_checkable
 
 import numpy as np
 import torch
@@ -23,17 +22,6 @@ from atom.utils import envs
 logger = logging.getLogger("atom")
 
 
-@runtime_checkable
-class DFlash2LosslessModel(Protocol):
-    """Structural capability required by the DFlash2 sparse-q runtime."""
-
-    supports_lossless_draft: bool
-    supports_dflash2_lossless: bool
-    candidate_selector: object
-
-    def bind_dflash2_sampling(self, binding: DFlash2SamplingBinding) -> None: ...
-
-
 class DFlash2Lossless(DSparkLossless):
     """DFlash2's selector state over DSpark's request-keyed q lifecycle."""
 
@@ -47,10 +35,6 @@ class DFlash2Lossless(DSparkLossless):
         (`SpeculativeConfig.synthetic_forces_greedy`), and with relaxed MTP."""
         if not envs.ATOM_SPEC_LOSSLESS_SAMPLING:
             return None
-        if not drafter.model.supports_dflash2_lossless:
-            raise AssertionError(
-                "DFlash2Lossless requires the native DFlash2 lossless capability"
-            )
         if drafter.speculative_config.synthetic_acceptance_rates is not None:
             raise ValueError(
                 "DFlash2 lossless sampling and synthetic acceptance are "

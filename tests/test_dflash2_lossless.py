@@ -150,7 +150,6 @@ def _arm(monkeypatch, *, torch_dtype=torch.bfloat16, arch="gfx950"):
         mtp_k=7,
         model=SimpleNamespace(
             supports_lossless_draft=True,
-            supports_dflash2_lossless=True,
             candidate_selector=SimpleNamespace(top_k=16),
         ),
         device=torch.device("cpu"),
