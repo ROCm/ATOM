@@ -1,66 +1,8 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798390242227,
+  "lastUpdate": 1798396299711,
   "repoUrl": "https://github.com/ROCm/ATOM",
   "entries": {
     "Benchmark": [
-      {
-        "commit": {
-          "author": {
-            "name": "Pleaplusone",
-            "username": "ganyi1996ppo",
-            "email": "ygan@amd.com"
-          },
-          "committer": {
-            "name": "GitHub",
-            "username": "web-flow",
-            "email": "noreply@github.com"
-          },
-          "id": "30ef37fc923f45657825197b5e2103a7fbcd275c",
-          "message": "[MiniMax-M3] Decode GEMM inputs quantized upstream: attention writes o_proj's MXFP8 input, AR + norm writes QKV's (#4227)\n\n## What\n\nMiniMax-M3 decode: the dense GEMMs' MXFP8 activation is quantized\n**upstream**, inside the kernels that produce it. The GEMMs are aiter's\nordinary `gemm_a8w8_blockscale` mxscale path on its existing tuned rows.\nThere is no ATOM-side GEMM code any more.\n\n- **o_proj** (from #3806, no flag): taken where it was measured: gfx950\nwith an aiter whose `sparse_pa_nvfp4_decode` takes `quant_out`\n(aiter#8575, merged 2026-11-30 and in aiter main; feature-detected, so\nan older aiter keeps the bf16 hand-off), TP4, an E4M3FN MXFP8 o_proj,\nNVFP4 KV, no indexer CP / TR_HYBRID / Ulysses. On pure-decode steps of\n`attn_qout.ROWS` (8-128) rows, the sparse NVFP4 decode attention writes\no_proj's E4M3 codes and row-major E8M0 scales\n(`sparse_pa_nvfp4_decode(quant_out=...)`), and `attn_qout.oproj_input`\nhands them to the o_proj (`x_scale=`). Every other step (prefill, pad\nrows, rows outside 8-128) quantizes the bf16 output with the same bytes.\n`atom/model_ops/attention_mha.py`,\n`atom/model_ops/minimax_m3/attn_qout.py`,\n`MiniMaxM3SparseAttention._attn_qout`.\n- **QKV** (from #4234): on gfx950 TP4, `MiniMaxM3DecoderLayer` asks the\npull AR + Gemma RMSNorm for per_1x32 E4M3FN codes plus row-major E8M0\nscales (aiter#9260, **`AITER_FLY_AR_PULL_MXFP8=1`**). `qkv_front` parks\na pre-quantized input as it is. Both norms stay bf16 under TBO. The gate\nis `fused_ar_mxfp8_served()` / `_aiter_pull_mxfp8()` in `layernorm.py`.\n#4229 landed those helpers on main; this PR now uses main's copy (merged\nfrom main, no duplicate). With the flag off, or on an aiter without\n#9260, the bf16 norm and qkv path run as before. The dense layers'\ngate/up norm stays bf16 on gfx950, because only the QKV fold was\nmeasured there.\n- The previous ATOM-side MXFP8 decode linear in this PR (its own\nquantizer and op, weight-scale copy and sleep hooks) is removed. The\nGEMM is now whichever kernel the tuned CSV picks.\n\nSupersedes #3806 and #4234.\n\n## Notes\n- The compile-cache hash (`Config.compute_hash`) carries whether the\no_proj hand-off is available (TP4 and the aiter kernel), the pull MXFP8\nflag, and `enable_tbo`.\n- A parked-row mismatch on a non-empty step raises: the attention\nskipped its bf16 write, so quantizing that output would give garbage.\n- The o_proj hand-off also requires E4M3FN o_proj weights.\n- The hand-off is decided in `post_load`\n(`MiniMaxM3SparseAttention._attn_qout` sets `attn_qout`), never in the\ntraced forward: aiter's arch probe is not traceable by Dynamo.\n\n## Flags\n- `AITER_FLY_AR_PULL_MXFP8=1` (aiter#9260 ≥ b88ebac3f): AR + norm writes\nQKV's MXFP8 input.\n\n## aiter requirements\n- o_proj hand-off: aiter#8575 (`sparse_pa_nvfp4_decode(quant_out=...)`),\nalready in aiter main.\n- QKV fold: aiter#9260 plus `AITER_FLY_AR_PULL_MXFP8=1`. Without it, the\nbf16 norm runs.\n\n## Why the o_proj hand-off has no flag\nOp-level timing on MI355X under CUDA-graph replay, with 1 kv head x 16 q\nheads and k7 decode rows 8..128 in steps of 8, at ctx 8k / 32k / 128k.\nIt compares `sparse_pa_nvfp4_decode(quant_out=...)` against bf16\nattention plus `quantize_fp8`; the o_proj GEMM is the same tuned row\neither way. The fused path is 1.4-2.1 us faster per layer at every\npoint, and its codes and scales are byte-identical. So `attn_qout.ROWS`\nis the kernel's whole range, 8-128.\n\n## Test\n- CPU (aiter stand-ins): `tests/test_minimax_m3_attn_qout.py\ntests/test_minimax_m3_mxfp8_fused_ar.py\ntests/test_minimax_m3_qkv_chain.py\ntests/model_ops/test_native_1x32_scale.py`: 118 passed, 4 skipped. A\ntrial merge of origin/main + #3512 + #4189 + #4229 + this PR has no\nconflicts and passes 189, with tp_mega included.\n- GPU host (MI355X, real aiter): those files plus\n`tests/test_minimax_m3_attn_qout_gpu.py`: 129 passed. The attn_qout\nconsumer tests now carry real tensors. With a usable aiter,\n`oproj_input` dispatches through its torch custom op, and the earlier\nstring stand-ins failed there (they fail on #3806 alone as well).\n- #4234's numbers, measured by T27 with the QKV fold on its stack: B=8\n11.37 → 11.18 ms, B=16 15.12 → 14.95 ms.\n\n## Pending\n- [ ] Combined e2e A/B on stack5 (`AITER_FLY_AR_PULL_MXFP8=1` off vs on,\naiter#9260 ≥ b88ebac3f), B=1/8/16/64.\n- [x] GSM8K, TP4 NVFP4-KV, 1319 problems, 5-shot: this PR (d36bd0a23)\nflexible 0.9492 / strict 0.9143 vs main 6e752ba08 0.9431 / 0.8878.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\n---------\n\nCo-authored-by: ganyi1996ppo <ganyi1996ppo@users.noreply.github.com>\nCo-authored-by: Claude <noreply@anthropic.com>",
-          "timestamp": "2026-12-05T14:32:03Z",
-          "url": "https://github.com/ROCm/ATOM/commit/30ef37fc923f45657825197b5e2103a7fbcd275c"
-        },
-        "date": 1796492913927,
-        "tool": "customBiggerIsBetter",
-        "benches": [
-          {
-            "name": "ATOM-SGLang::MI308 DeepSeek-V4-Flash accuracy (GSM8K)",
-            "value": 0.9515,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47539767018 | Threshold: 0.94 | BaselineModel: sgl-project/DeepSeek-V4-Flash-FP8 | BaselineNote: MI308 SGLang DeepSeek-V4-Flash uses the FP8 weight checkpoint with a BF16 KV cache because AITER DSV4 FP8 KV decode kernels are unavailable on gfx942; refresh baseline after nightly measurements land. | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261205 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 7.2.4 | strict-match: 0.9522 | fewshot: 5 | Model: /models/sgl-project/DeepSeek-V4-Flash-FP8"
-          },
-          {
-            "name": "ATOM-SGLang::MI308 Qwen3.5-35B-A3B-FP8 TP1 accuracy (GSM8K)",
-            "value": 0.8029,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47539767018 | Threshold: 0.76 | BaselineModel: Qwen/Qwen3.5-35B-A3B-FP8 | BaselineNote: Threshold aligned with the SGLANG accuracy validation workflow target for gsm8k. | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261205 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 7.2.4 | strict-match: 0.7885 | fewshot: 3 | Model: /models/Qwen/Qwen3.5-35B-A3B-FP8"
-          },
-          {
-            "name": "ATOM-SGLang::MI308 Qwen3.5-35B-A3B-PTPC-FP8 TP1 accuracy (GSM8K)",
-            "value": 0.8211,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47539767018 | Threshold: 0.76 | BaselineModel: amd/Qwen3.5-35B-A3B-PTPC-FP8 | BaselineNote: Threshold aligned with the SGLANG accuracy validation workflow target for gsm8k. | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261205 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 7.2.4 | strict-match: 0.8036 | fewshot: 3 | Model: /models/amd/Qwen3.5-35B-A3B-PTPC-FP8"
-          },
-          {
-            "name": "ATOM-SGLang::MI308 Qwen3.5-397B-A17B-FP8 TP4 accuracy (GSM8K)",
-            "value": 0.8673,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47539767018 | Threshold: 0.83 | BaselineModel: Qwen/Qwen3.5-397B-A17B-FP8 | BaselineNote: Threshold aligned with the SGLANG accuracy validation workflow target for gsm8k. | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261205 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 7.2.4 | strict-match: 0.8499 | fewshot: 3 | Model: /models/Qwen/Qwen3.5-397B-A17B-FP8"
-          },
-          {
-            "name": "ATOM-SGLang::MI308 Qwen3.5-397B-A17B-FP8 TP8 accuracy (GSM8K)",
-            "value": 0.8764,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47539767018 | Threshold: 0.83 | BaselineModel: Qwen/Qwen3.5-397B-A17B-FP8 | BaselineNote: Threshold aligned with the SGLANG accuracy validation workflow target for gsm8k. | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261205 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 7.2.4 | strict-match: 0.8635 | fewshot: 3 | Model: /models/Qwen/Qwen3.5-397B-A17B-FP8"
-          },
-          {
-            "name": "ATOM-SGLang::MI308 Qwen3.8-Flash-Next-FP8 TP2 accuracy (GSM8K)",
-            "value": 0.975,
-            "unit": "score",
-            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/47539767018 | Threshold: 0.96 | Baseline: 0.9757 | BaselineModel: Qwen/Qwen3.8-Flash-Next-FP8 | BaselineNote: MI308 SGLang-ATOM Qwen3.8-Flash-Next TP2+EP on gfx942 192 GiB. Same 5-shot chat GSM8K bar as the MI355 Flash entry; BF16 KV and page-size 64 are required. | Docker: rocm/atom-dev:sglang-v0.5.22-nightly_20261205 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 7.2.4 | strict-match: 0.9697 | fewshot: 5 | Model: /models/Qwen/Qwen3.8-Flash-Next-FP8"
-          }
-        ]
-      },
       {
         "commit": {
           "author": {
@@ -226354,6 +226296,64 @@ window.BENCHMARK_DATA = {
             "value": 0.8931,
             "unit": "score",
             "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52135142454 | Threshold: 0.87 | Baseline: 0.9 | BaselineModel: openai/gpt-oss-120b | BaselineNote: No public GSM8K baseline available | Docker: rocm/atom-dev:nightly_202612271442 | GPU: AMD Instinct MI355X | VRAM: 288GB | ROCm: 10.3.0 | strict-match: 0.1433 | fewshot: 3 | Model: /models/openai/gpt-oss-120b"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "honglie",
+            "username": "yhl-amd",
+            "email": "hyi@amd.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "98ef826b8b77b60bfc7497d4d612b0507c1143c8",
+          "message": "feat(muse_mono): add prebuilt gfx950 mono decode StepOverrideModel (#4855)\n\nExtend `StepOverrideModel` with runner binding, optional step\npreparation, and optional served draft-id handoff, and register a\nprebuilt `StepOverrideModel` runtime for\n`MuseSparkForConditionalGeneration` under `atom/models/muse_mono/`\n(`gfx950`, `x86_64` Linux, Python 3.12).\n\n- `atom/mono/runtime/step_override.py`,\n`atom/model_engine/model_runner.py`: add model-agnostic\n`bind_runner(runner)`, optional `prepare_step(batch, forward_mode)`\n(bound once at init only when overridden by a subclass), and optional\n`served_draft_ids(bs)` on served step handles.\n- `atom/models/registry.py`, `docs/environment_variables.md`: register\n`MuseSparkForConditionalGeneration` in `mono_decode_installers` and list\nMuse Spark under `ATOM_MONO_ENABLE`.\n- `atom/models/muse_mono/dispatch.py`: check `ATOM_MONO_ENABLE`, Python\n3.12, and `x86_64` before delegating to\n`atom.models.muse_mono._dispatch.install_mono_decode`.\n- `atom/models/muse_mono/`: prebuilt `StepOverrideModel` wrapper,\nmodel-owned `verify_head`, host step runtime, and GPU code-object\nmodules (no runtime method replacement on ATOM objects).\n- `tests/test_step_override.py`,\n`tests/test_muse_mono_dispatch_gate.py`: CPU unit tests for the\n`StepOverrideModel` contract methods and the Muse dispatch gate.",
+          "timestamp": "2026-12-27T02:39:38Z",
+          "url": "https://github.com/ROCm/ATOM/commit/98ef826b8b77b60bfc7497d4d612b0507c1143c8"
+        },
+        "date": 1798396298504,
+        "tool": "customBiggerIsBetter",
+        "benches": [
+          {
+            "name": "ATOM-SGLang::MI308 DeepSeek-V4-Flash accuracy (GSM8K)",
+            "value": 0.9545,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52134592917 | Threshold: 0.94 | BaselineModel: sgl-project/DeepSeek-V4-Flash-FP8 | BaselineNote: MI308 SGLang DeepSeek-V4-Flash uses the FP8 weight checkpoint with a BF16 KV cache because AITER DSV4 FP8 KV decode kernels are unavailable on gfx942; refresh baseline after nightly measurements land. | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261227 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | strict-match: 0.9545 | fewshot: 5 | Model: /models/sgl-project/DeepSeek-V4-Flash-FP8"
+          },
+          {
+            "name": "ATOM-SGLang::MI308 Qwen3.5-35B-A3B-FP8 TP1 accuracy (GSM8K)",
+            "value": 0.8173,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52134592917 | Threshold: 0.76 | BaselineModel: Qwen/Qwen3.5-35B-A3B-FP8 | BaselineNote: Threshold aligned with the SGLANG accuracy validation workflow target for gsm8k. | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261227 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | strict-match: 0.7976 | fewshot: 3 | Model: /models/Qwen/Qwen3.5-35B-A3B-FP8"
+          },
+          {
+            "name": "ATOM-SGLang::MI308 Qwen3.5-35B-A3B-PTPC-FP8 TP1 accuracy (GSM8K)",
+            "value": 0.8347,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52134592917 | Threshold: 0.76 | BaselineModel: amd/Qwen3.5-35B-A3B-PTPC-FP8 | BaselineNote: Threshold aligned with the SGLANG accuracy validation workflow target for gsm8k. | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261227 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | strict-match: 0.818 | fewshot: 3 | Model: /models/amd/Qwen3.5-35B-A3B-PTPC-FP8"
+          },
+          {
+            "name": "ATOM-SGLang::MI308 Qwen3.5-397B-A17B-FP8 TP4 accuracy (GSM8K)",
+            "value": 0.8673,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52134592917 | Threshold: 0.83 | BaselineModel: Qwen/Qwen3.5-397B-A17B-FP8 | BaselineNote: Threshold aligned with the SGLANG accuracy validation workflow target for gsm8k. | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261227 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | strict-match: 0.856 | fewshot: 3 | Model: /models/Qwen/Qwen3.5-397B-A17B-FP8"
+          },
+          {
+            "name": "ATOM-SGLang::MI308 Qwen3.5-397B-A17B-FP8 TP8 accuracy (GSM8K)",
+            "value": 0.8696,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52134592917 | Threshold: 0.83 | BaselineModel: Qwen/Qwen3.5-397B-A17B-FP8 | BaselineNote: Threshold aligned with the SGLANG accuracy validation workflow target for gsm8k. | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261227 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | strict-match: 0.8567 | fewshot: 3 | Model: /models/Qwen/Qwen3.5-397B-A17B-FP8"
+          },
+          {
+            "name": "ATOM-SGLang::MI308 Qwen3.8-Flash-Next-FP8 TP2 accuracy (GSM8K)",
+            "value": 0.975,
+            "unit": "score",
+            "extra": "Run: https://github.com/ROCm/ATOM/actions/runs/52134592917 | Threshold: 0.96 | Baseline: 0.9757 | BaselineModel: Qwen/Qwen3.8-Flash-Next-FP8 | BaselineNote: MI308 SGLang-ATOM Qwen3.8-Flash-Next TP2+EP on gfx942 192 GiB. Same 5-shot chat GSM8K bar as the MI355 Flash entry; BF16 KV and page-size 64 are required. | Docker: rocm/atom-dev:sglang-v0.5.23-nightly_20261227 | GPU: AMD Instinct MI308X | VRAM: 192GB | ROCm: 10.3.0 | strict-match: 0.9727 | fewshot: 5 | Model: /models/Qwen/Qwen3.8-Flash-Next-FP8"
           }
         ]
       }
