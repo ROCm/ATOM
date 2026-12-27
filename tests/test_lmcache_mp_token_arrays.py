@@ -102,7 +102,6 @@ def test_lmcaches_own_key_is_the_same_from_an_array_and_a_list():
     In its own process, since other tests replace LMCache's modules. The private
     fields it sets and `_create_key` were checked against LMCache v0.6.0rc1, the
     release image's (`LMCACHE_TAG` in docker/atom_release.dockerfile)."""
-    pytest.importorskip("msgspec")
     done = subprocess.run(
         [sys.executable, "-c", _REAL_KEYS],
         check=False,
