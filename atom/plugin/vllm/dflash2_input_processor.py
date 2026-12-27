@@ -49,21 +49,35 @@ def validate_dflash2_prompt(speculative_config, prompt) -> None:
 
 
 def apply_vllm_dflash2_input_processor_patch() -> bool:
-    """Install the admission guard on vLLM's frontend input processor."""
+    """Arm the admission guard on each vLLM input processor serving DFlash2.
+
+    The plugin registers before vLLM has a config, so the speculative config
+    is read where vLLM builds its input processor: one serving a DFlash2 draft
+    gets the guard in front of its ``process_inputs``, any other keeps vLLM's
+    own method, untouched on every request.
+    """
     from vllm.exceptions import VLLMValidationError
     from vllm.v1.engine.input_processor import InputProcessor
 
-    original = InputProcessor.process_inputs
-    if getattr(original, _PATCH_MARKER, False):
+    original_init = InputProcessor.__init__
+    if getattr(original_init, _PATCH_MARKER, False):
         return False
 
-    def process_inputs(self, request_id, prompt, *args, **kwargs):
-        try:
-            validate_dflash2_prompt(self.speculative_config, prompt)
-        except ValueError as exc:
-            raise VLLMValidationError(str(exc)) from None
-        return original(self, request_id, prompt, *args, **kwargs)
+    def __init__(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        if not is_dflash2_speculative_config(self.speculative_config):
+            return
+        process_inputs = self.process_inputs
 
-    setattr(process_inputs, _PATCH_MARKER, True)
-    InputProcessor.process_inputs = process_inputs
+        def guarded_process_inputs(request_id, prompt, *args, **kwargs):
+            try:
+                validate_dflash2_prompt(self.speculative_config, prompt)
+            except ValueError as exc:
+                raise VLLMValidationError(str(exc)) from None
+            return process_inputs(request_id, prompt, *args, **kwargs)
+
+        self.process_inputs = guarded_process_inputs
+
+    setattr(__init__, _PATCH_MARKER, True)
+    InputProcessor.__init__ = __init__
     return True
