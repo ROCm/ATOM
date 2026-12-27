@@ -43,7 +43,7 @@ curl -fsSL -o $CLIENT/data/mlperf_agentic_inference_dataset.jsonl \
 echo "1beb24c882122df96571cf11b390acbea388944038bc55c78b891475459014ae  $CLIENT/data/mlperf_agentic_inference_dataset.jsonl" | sha256sum -c -
 ```
 
-每个并发先 warmup，再正式测 10 分钟。warmup 用另一组 seed：C < 16 时 2C 条轨迹，否则 C 条，第一个 user 跑完就停。正式测试 613 条轨迹，发 10 分钟请求，整轮最长 4 小时。采样参数所有模型都一样：temperature 1.0、top_p 1.0、每轮最多生成 8192 个 token。
+每个并发先 warmup，再正式测 10 分钟。warmup 用另一组 seed：C < 16 时 2C 条轨迹，否则 C 条，第一个 user 跑完就停。正式测试 613 条轨迹，发 10 分钟请求，整轮最长 4 小时。采样参数除 DeepSeek-V4.1-Flash 外都一样：temperature 1.0、top_p 1.0、每轮最多生成 8192 个 token。DeepSeek-V4.1-Flash 从 2026-12-27 起用 client 自带的官方 DSV4 配置，在它那一节设 `TOP_P` 和 `MODEL_PARAMS_EXTRA`；其他模型不设，生成的 yaml 和原来一样。
 
 ```bash
 # point_yaml <name> <并发> <轨迹数> <warmup|run> <report_dir>
@@ -56,9 +56,10 @@ model_params:
   name: "$SERVED_NAME"
   tokenizer_name: "$TOKENIZER"
   temperature: 1.0
-  top_p: 1.0
+  top_p: ${TOP_P:-1.0}
   max_new_tokens: 8192
-  streaming: "on"
+  streaming: "on"${MODEL_PARAMS_EXTRA:+
+$MODEL_PARAMS_EXTRA}
 datasets:
   - name: agentic_combined
     type: performance
@@ -106,7 +107,7 @@ run_point $RESULT_DIR/run.yaml > $RESULT_DIR/bench.log 2>&1
 
 - 结果在 `$RESULT_DIR/report/performance/result_summary.json`（指南 §4.1），inline 精度在 `$RESULT_DIR/report/scores.json`。
 - server 的上下文上限要够。按 4 个字符一个 token 估，数据集里每个对话的第一条请求就有约 3.7 万 token（system prompt 加 62 个工具定义），中位数约 4.3 万，最长约 17 万。上限更短的模型，超长的请求会失败，按指南 §4.1 把失败数写进 `note`。
-- 配置模板取自 Kimi-K3 的 MLPerf 复现手册，去掉了 `submission_ref`（client 只拿它做提交校验，以及在没写模型名时补上模型名，不影响测试），加了整轮 4 小时的上限。MLPerf 给每个模型的官方 yaml 里采样参数各不相同，这里统一用一组。
+- 配置模板取自 Kimi-K3 的 MLPerf 复现手册，去掉了 `submission_ref`（client 只拿它做提交校验，以及在没写模型名时补上模型名，不影响测试），加了整轮 4 小时的上限。MLPerf 给每个模型的官方 yaml 里采样参数各不相同，这里统一用一组；DeepSeek-V4.1-Flash 例外，用它的官方 yaml 的采样参数（见那一节）。
 
 ### 8K/1K 的 bench（所有模型共用）
 
@@ -500,6 +501,30 @@ PYTHONPATH=/tmp/infx/patch HF_HUB_OFFLINE=0 python3 -m lm_eval --model local-cha
 ### bench
 
 按通用约定的 MLPerf Endpoint 命令：`SERVED_NAME=/models/DeepSeek-V4.1-Flash`，`TOKENIZER=<宿主机上的模型目录>/DeepSeek-V4.1-Flash`，`SERVER=127.0.0.1:8000`。c4 和 c64 的 server 不同（见上），bench 命令相同。
+
+**2026-12-27 起采样参数用 V4.1 的官方 DSV4 配置**：即 client 自带的 `examples/10_Agentic_Inference/dsv4_agentic_benchmark.yaml`（ruleset `mlperf-endpoints-v1.0-2026-10-C1-A`）的 `model_params`。3,043 tok/s/GPU 的目标值所在的镜像 `gfx1250-atom-dsv41-pd-20261119`，其 `run_ep.py` 也用这组参数。跑通用 bench 之前先设：
+
+```bash
+TOP_P=0.95
+MODEL_PARAMS_EXTRA='  top_k: 0
+  chat_template_kwargs:
+    thinking: true
+    reasoning_effort: max'
+```
+
+这组参数只随 bench 请求下发，不改 server 命令，所以 GSM8K 不受影响。它会改变负载：`reasoning_effort: max` 让每轮输出接近翻倍，10 分钟内完成的轮数变少，prefill 的工作量下降，吞吐因此上升，单个 token 的速度并没有变快。2026-12-27 在 e15-07 上用 20261226 镜像做了对比，每组都重启 server，数据在 `runs/20261227/deepseek-v4.1-flash/ab_bench_config/`：
+
+| Run | Point | Sampling | Client tok/s/GPU | Server generated tok/s/GPU | Output tokens per turn | Turns in 10 min | TPOT p50 (ms) | Inline accuracy |
+|---|---|---|---|---|---|---|---|---|
+| cur-a-c64 | c64 DEP4 | recipe (old) | 2399.44 | 2262.62 | 510.0 | 11459 | 2.127 | 0.5544 |
+| off-a-c64 | c64 DEP4 | official | 2994.71 | 2912.04 | 964.1 | 7692 | 2.198 | 0.5385 |
+| off-b-c64 | c64 DEP4 | official | 3008.94 | 2927.29 | 978.5 | 7636 | 2.205 | 0.5452 |
+| tp4-cur-c4 | c4 TP4 | recipe (old) | 218.98 | 203.79 | 471.8 | 1120 | 1.471 | 0.5356 |
+| tp4-off-c4 | c4 TP4 | official | 244.73 | 239.03 | 809.0 | 737 | 1.521 | 0.5224 |
+
+官方配置下 c64 两次的均值是 3,001.83 tok/s/GPU，达到 3,043 的 98.6%；两次相差 0.5%。和旧配置比：client 吞吐 +25.1%，server 自己统计的生成吞吐 +29.0%，每轮输出 +90.5%，完成轮数 −33.1%，TPOT p50 +3.5%。c4 是 244.73 tok/s/GPU（+11.8%，达到 228 的 107.3%），TPOT p50 +3.4%。server 统计的生成量和 client 一起上升，说明不是计数口径的差别。
+
+按新参数测出的数从 2026-12-27 起是一个新序列，不和之前的 V4.1 数直接比。
 
 ### 参考值
 
