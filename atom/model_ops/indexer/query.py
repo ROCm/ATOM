@@ -21,7 +21,7 @@ from atom.model_ops.v4_kernels import scale_indexer_weights
 
 from .layout import MFMA, NATURAL, PRESHUFFLE
 
-_FLYDSL_QUERY_QUANT = os.getenv("ATOM_FLYDSL_ROWWISE_FP8") == "1"
+_FLYDSL_QUERY_QUANT = os.getenv("ATOM_FLYDSL_ROWWISE_FP8", "1") == "1"
 
 
 def quantize_query(
