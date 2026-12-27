@@ -313,3 +313,53 @@ def test_kimi_attention_softmax_scale_carries_the_yarn_mscale(
     # The rest of what `DFlash2Model` reads off it: one latent KV head.
     assert (attn.num_heads, attn.num_kv_heads, attn.head_dim) == (12, 1, 576)
     assert isinstance(attn.rotary_emb, nn.Module)
+
+
+def test_kimi_decoder_layer_differs_from_dflash2_only_in_its_attention(
+    monkeypatch,
+):
+    with atom_under_stubs() as load:
+        kimi = load("atom.models.kimi_k3_dflash2")
+        layers = load("atom.models.dflash2.layers")
+    built = []
+
+    class _Part(nn.Module):
+        def __init__(self, *args, **kwargs):
+            super().__init__()
+            self.args, self.kwargs = args, kwargs
+
+    class _GQA(_Part):
+        pass
+
+    class _MLA(_Part):
+        pass
+
+    for name in ("RMSNorm", "Qwen3MLP", "DFlash2GroupedConv"):
+        monkeypatch.setattr(layers, name, _Part)
+    monkeypatch.setattr(layers, "DFlash2Attention", _GQA)
+    monkeypatch.setattr(kimi, "KimiDFlash2MLAAttention", _MLA)
+    draft = _published_config()
+    atom_config._normalize_dflash2_config(draft)
+
+    for layer_class in (layers.DFlash2DecoderLayer, kimi.KimiDFlash2DecoderLayer):
+        built.append(layer_class(draft, 3, "quant", prefix="layers.3", block_size=8))
+    gqa, mla = built
+
+    assert kimi.KimiDFlash2DecoderLayer.__init__ is layers.DFlash2DecoderLayer.__init__
+    assert kimi.KimiDFlash2DecoderLayer.forward is layers.DFlash2DecoderLayer.forward
+    assert list(dict(gqa.named_children())) == list(dict(mla.named_children()))
+    for name, part in gqa.named_children():
+        if name != "self_attn":
+            other = getattr(mla, name)
+            assert (type(other), other.args, other.kwargs) == (
+                type(part),
+                part.args,
+                part.kwargs,
+            )
+    assert type(gqa.self_attn) is _GQA
+    assert gqa.self_attn.args == (draft, 3, "quant")
+    assert gqa.self_attn.kwargs == {"prefix": "layers.3.self_attn", "block_size": 8}
+    # MLA is unquantized and takes no block width.
+    assert type(mla.self_attn) is _MLA
+    assert mla.self_attn.args == (draft, 3)
+    assert mla.self_attn.kwargs == {"prefix": "layers.3.self_attn"}

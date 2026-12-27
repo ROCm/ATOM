@@ -44,7 +44,7 @@ from atom.model_ops.linear import (
     RowParallelLinear,
 )
 from atom.models.deepseek_v2 import yarn_get_mscale
-from atom.models.dflash2.layers import DFlash2DecoderLayer, DFlash2GroupedConv
+from atom.models.dflash2.layers import DFlash2DecoderLayer
 from atom.models.dflash2.model import DFlash2Model
 from atom.models.dspark_draft import (
     KVCacheBinding,
@@ -52,7 +52,6 @@ from atom.models.dspark_draft import (
     linear_out,
 )
 from atom.models.kimi_k3_dspark_gqa import successor_aux_extract
-from atom.models.qwen3 import Qwen3MLP
 from atom.models.utils import is_neox_rope_style
 
 
@@ -271,46 +270,20 @@ class KimiDFlash2MLAAttention(nn.Module):
 class KimiDFlash2DecoderLayer(DFlash2DecoderLayer):
     """`DFlash2DecoderLayer` with MLA attention; same forward."""
 
-    def __init__(
-        self,
-        config,
-        layer_num: int,
-        quant_config=None,
-        prefix: str = "",
-        block_size=None,
-    ) -> None:
-        nn.Module.__init__(self)
-        self.self_attn = KimiDFlash2MLAAttention(
-            config, layer_num, prefix=f"{prefix}.self_attn"
-        )
-        self.mlp = Qwen3MLP(
-            config.hidden_size,
-            config.intermediate_size,
-            config.hidden_act,
-            quant_config=quant_config,
-            prefix=f"{prefix}.mlp",
-        )
-        self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.post_attention_layernorm = RMSNorm(
-            config.hidden_size, eps=config.rms_norm_eps
-        )
-        conv = config.dflash_config
-        args = {
-            "hidden_size": int(config.hidden_size),
-            "taps": int(conv["conv_kernel_size"]),
-            "group_size": int(conv["conv_group_size"]),
-            "block_size": int(block_size or conv["block_size"]),
-            "quant_config": quant_config,
-        }
-        self.attention_conv = DFlash2GroupedConv(
-            **args, prefix=f"{prefix}.attention_conv"
-        )
-        self.mlp_conv = DFlash2GroupedConv(**args, prefix=f"{prefix}.mlp_conv")
+    @classmethod
+    def build_attention(
+        cls, config, layer_num: int, quant_config, *, prefix: str, block_size
+    ) -> nn.Module:
+        """`KimiDFlash2MLAAttention`: unquantized, and the block width is the
+        reader's alone."""
+        del quant_config, block_size
+        return KimiDFlash2MLAAttention(config, layer_num, prefix=prefix)
 
 
 class KimiK3DFlash2(DFlash2Model):
-    """The Kimi-K3.1-Pro DFlash2 draft (`DFlash2Model` builds it for an MLA
-    config)."""
+    """The Kimi-K3.1-Pro DFlash2 draft: `DFlash2Model` on
+    `KimiDFlash2DecoderLayer`, with the MLA checkpoint's packed projections
+    and Kimi's successor-layer taps."""
 
     decoder_layer_class = KimiDFlash2DecoderLayer
 

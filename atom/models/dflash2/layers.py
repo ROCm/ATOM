@@ -92,7 +92,7 @@ class DFlash2DecoderLayer(DSparkGQADecoderLayer):
         block_size=None,
     ) -> None:
         nn.Module.__init__(self)
-        self.self_attn = DFlash2Attention(
+        self.self_attn = self.build_attention(
             config,
             layer_num,
             quant_config,
@@ -122,6 +122,20 @@ class DFlash2DecoderLayer(DSparkGQADecoderLayer):
             **args, prefix=f"{prefix}.attention_conv"
         )
         self.mlp_conv = DFlash2GroupedConv(**args, prefix=f"{prefix}.mlp_conv")
+
+    @classmethod
+    def build_attention(
+        cls, config, layer_num: int, quant_config, *, prefix: str, block_size
+    ) -> nn.Module:
+        """The layer's attention, the one part a DFlash2 variant replaces
+        (`KimiDFlash2DecoderLayer`'s MLA)."""
+        return DFlash2Attention(
+            config,
+            layer_num,
+            quant_config,
+            prefix=prefix,
+            block_size=block_size,
+        )
 
     def forward(self, positions, hidden_states, residual=None):
         if residual is None:
