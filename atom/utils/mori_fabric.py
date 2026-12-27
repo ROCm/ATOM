@@ -25,10 +25,19 @@ class ExternalPtrOwner:
         ptr: int,
         nbytes: int,
         free_fn: Callable[[int], None] | None = None,
+        *,
+        keepalive: Any = None,
     ) -> None:
+        self.ptr = 0
+        self._free_fn: Callable[[int], None] | None = None
+        self._keepalive: Any = None
+        size = int(nbytes)
+        if size < 0:
+            raise ValueError(f"Buffer size must be non-negative, got {size}")
         self.ptr = int(ptr)
-        self.nbytes = int(nbytes)
+        self.nbytes = size
         self._free_fn = free_fn
+        self._keepalive = keepalive
         self.__cuda_array_interface__ = {
             "shape": (self.nbytes,),
             "typestr": "|u1",
@@ -40,6 +49,7 @@ class ExternalPtrOwner:
     def release(self) -> None:
         fn = self._free_fn
         self._free_fn = None
+        self._keepalive = None
         if fn is not None and self.ptr:
             ptr, self.ptr = self.ptr, 0
             try:
@@ -51,22 +61,20 @@ class ExternalPtrOwner:
         self.release()
 
 
-def _wrap_owner(owner: ExternalPtrOwner, device: Any) -> torch.Tensor:
+def _require_cuda_device(device: Any) -> torch.device:
     dev = torch.device(device)
     if dev.type != "cuda" or dev.index is None:
-        owner.release()
         raise ValueError(f"Expected an indexed CUDA device, got {device!r}")
-    try:
-        with torch.cuda.device(dev.index):
-            tensor = torch.as_tensor(owner, device=dev)
-        if owner.nbytes > 0 and tensor.data_ptr() != owner.ptr:
-            raise RuntimeError(
-                f"Wrapping device pointer {owner.ptr:#x} copied instead of "
-                f"aliasing ({tensor.data_ptr():#x} != {owner.ptr:#x})"
-            )
-    except BaseException:
-        owner.release()
-        raise
+    return dev
+
+
+def _wrap_owner(owner: ExternalPtrOwner, dev: torch.device) -> torch.Tensor:
+    tensor = torch.as_tensor(owner, device=dev)
+    if owner.nbytes > 0 and tensor.data_ptr() != owner.ptr:
+        raise RuntimeError(
+            f"Wrapping device pointer {owner.ptr:#x} copied instead of "
+            f"aliasing ({tensor.data_ptr():#x} != {owner.ptr:#x})"
+        )
     return tensor
 
 
@@ -75,30 +83,33 @@ def wrap_device_ptr(
     nbytes: int,
     device: Any,
     *,
-    free_fn: Callable[[int], None] | None = None,
+    keepalive: Any = None,
 ) -> torch.Tensor:
-    """Alias a raw CUDA device pointer as a 1-D ``uint8`` tensor on ``device``."""
-    return _wrap_owner(ExternalPtrOwner(ptr, nbytes, free_fn=free_fn), device)
+    """Alias a raw CUDA device pointer as a non-owning 1-D ``uint8`` tensor."""
+    dev = _require_cuda_device(device)
+    owner = ExternalPtrOwner(ptr, nbytes, keepalive=keepalive)
+    with torch.cuda.device(dev.index):
+        return _wrap_owner(owner, dev)
 
 
 def allocate_fabric_buffer(
     nbytes: int, device: Any
 ) -> tuple[ExternalPtrOwner, torch.Tensor]:
     """Allocate a zeroed, fabric-exportable GPU buffer via ``mori.io.fabric_alloc``."""
-    dev = torch.device(device)
-    if dev.type != "cuda" or dev.index is None:
-        raise ValueError(
-            f"fabric_alloc requires an indexed CUDA device, got {device!r}"
-        )
+    size = int(nbytes)
+    if size <= 0:
+        raise ValueError(f"fabric_alloc requires a positive size, got {size}")
+    dev = _require_cuda_device(device)
     index = dev.index
     with torch.cuda.device(index):
-        ptr = fabric_alloc(nbytes, index)
+        ptr = fabric_alloc(size, index)
         if not ptr:
             raise RuntimeError(
-                f"mori fabric_alloc failed for {nbytes} B on device {index}: the "
-                "device cannot create fabric-exportable memory"
+                f"mori fabric_alloc failed for {size} B on device {index} "
+                "(out of memory, invalid size, or device cannot export fabric "
+                "memory; see MoRI logs)"
             )
-        owner = ExternalPtrOwner(ptr, nbytes, free_fn=fabric_free)
+        owner = ExternalPtrOwner(ptr, size, free_fn=fabric_free)
         try:
             tensor = _wrap_owner(owner, dev)
             tensor.zero_()

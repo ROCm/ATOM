@@ -448,15 +448,9 @@ def validate_runtime_config(config):
             ),
             names is None
             or any(
-                name
-                not in (
-                    "lmcache_mp",
-                    "mooncake",
-                    "mooncake_store",
-                    "umbp_offload",
-                    "umbp_pool",
-                    "moriio_fabric",
-                )
+                name not in V41_PD_CONNECTORS
+                and name
+                not in ("lmcache_mp", "mooncake_store", "umbp_offload", "umbp_pool")
                 for name in names
             )
             or (

@@ -20,7 +20,7 @@ DEFAULT_KV_ROLE = "kv_producer"
 
 
 def resolve_moriio_mode(
-    kv_transfer_config: Mapping[str, Any] | None,
+    kv_transfer_config: Mapping[str, Any],
     env_mode: str | None = None,
 ) -> str:
     """``"read"`` or ``"write"``: which side posts the transfer verbs.
@@ -30,28 +30,27 @@ def resolve_moriio_mode(
     """
     if env_mode is None:
         env_mode = envs.ATOM_MORIIO_MODE
-    mode = env_mode or (kv_transfer_config or {}).get("moriio_mode", "read")
+    mode = env_mode or kv_transfer_config.get("moriio_mode", "read")
     mode = str(mode).lower()
     if mode not in ("read", "write"):
         raise ValueError(f"moriio_mode must be 'read' or 'write', got {mode!r}")
     return mode
 
 
-def resolve_backend(kv_transfer_config: Mapping[str, Any] | None) -> str:
+def resolve_backend(kv_transfer_config: Mapping[str, Any]) -> str:
     """The backend this ``moriio`` config runs (``KVConnectorFactory``'s
     ``resolve_backend`` hook): ``"moriio_fabric"`` when ``moriio_backend`` is
     ``"fabric"``, else ``"moriio"``.
     """
-    cfg = kv_transfer_config or {}
-    raw = cfg.get("moriio_backend", "rdma")
+    raw = kv_transfer_config.get("moriio_backend", "rdma")
     backend = str(raw).lower()
     if backend not in ("rdma", "fabric"):
         raise ValueError(f"moriio_backend must be 'rdma' or 'fabric', got {raw!r}")
     if backend == "rdma":
         return "moriio"
     if (
-        cfg.get("kv_role", DEFAULT_KV_ROLE) != "kv_producer"
-        and resolve_moriio_mode(cfg) != "write"
+        kv_transfer_config.get("kv_role", DEFAULT_KV_ROLE) != "kv_producer"
+        and resolve_moriio_mode(kv_transfer_config) != "write"
     ):
         raise ValueError(
             "moriio_backend fabric consumer requires moriio_mode='write' "

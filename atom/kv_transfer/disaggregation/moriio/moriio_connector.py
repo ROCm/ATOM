@@ -540,10 +540,17 @@ class MoRIIOConnector(KVConnectorBase):
         )
 
     def _remote_regions(
-        self, engine_id: EngineId, local: list[_Region]
+        self,
+        engine_id: EngineId,
+        local: list[_Region],
+        remote_meta: MoRIIOAgentMetadata | None = None,
     ) -> list[_Region]:
         """The peer's regions, checked against ``local``."""
-        meta = self.remote_moriio_metadata[engine_id]
+        meta = (
+            remote_meta
+            if remote_meta is not None
+            else self.remote_moriio_metadata[engine_id]
+        )
         if not meta.region_layout:
             raise ValueError(
                 f"{engine_id} registered per-layer KV caches but this rank "

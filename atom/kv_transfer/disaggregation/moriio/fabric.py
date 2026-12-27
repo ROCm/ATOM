@@ -94,13 +94,6 @@ def pool_span(
     return base, end - base
 
 
-def repeated_blocks(block_ids: list[int]) -> list[int]:
-    """The block ids that appear more than once, sorted."""
-    return sorted(
-        block_id for block_id, count in Counter(block_ids).items() if count > 1
-    )
-
-
 def _flush_page_run(
     page_local_bases: list[int],
     page_remote_bases: list[int],
@@ -167,9 +160,10 @@ def build_page_batch(
     push from ``local_block_ids`` into ``remote_block_ids``, with adjacent
     segments contiguous on both ends merged.
 
-    Block runs are coalesced once and broadcast across forward PAGE regions in
-    NumPy so per-request host work stays O(regions + blocks) rather than a
-    Python O(regions * blocks) loop. A ``slot`` region moves its one unit from
+    Block runs are coalesced once (O(blocks)) and broadcast across forward PAGE
+    regions in NumPy so the Python loop stays O(regions) and segment expansion
+    runs vectorized (O(regions * runs)) rather than in a Python
+    O(regions * blocks) loop. A ``slot`` region moves its one unit from
     ``local_slot`` to ``remote_slot``; ``_Region.offset`` refuses ``-1``.
     """
     if len(local_block_ids) != len(remote_block_ids):
@@ -178,7 +172,11 @@ def build_page_batch(
             f"({len(remote_block_ids)}) must have equal length"
         )
     if len(set(remote_block_ids)) != len(remote_block_ids):
-        repeated = repeated_blocks(remote_block_ids)
+        repeated = sorted(
+            block_id
+            for block_id, count in Counter(remote_block_ids).items()
+            if count > 1
+        )
         raise ValueError(
             f"remote blocks {repeated[:8]} appear more than once among the "
             f"{len(remote_block_ids)} a fabric batch writes; its copies run "
@@ -233,15 +231,22 @@ def build_page_batch(
             remote_parts,
             size_parts,
         )
+        if local.reverse or peer.reverse:
+            raise ValueError(
+                f"region {local.name}: build_page_batch supports forward PAGE "
+                "regions only"
+            )
         if num_blocks:
             local_limit = local.total // local.unit
             if local_min < 0 or local_max >= local_limit:
-                bad = next(b for b in local_block_ids if not 0 <= b < local_limit)
-                local.offset(bad)
+                for b in local_block_ids:
+                    if not 0 <= b < local_limit:
+                        local.offset(b)
             peer_limit = peer.total // peer.unit
             if remote_min < 0 or remote_max >= peer_limit:
-                bad = next(b for b in remote_block_ids if not 0 <= b < peer_limit)
-                peer.offset(bad)
+                for b in remote_block_ids:
+                    if not 0 <= b < peer_limit:
+                        peer.offset(b)
         page_local_bases.append(local_base)
         page_remote_bases.append(remote_base)
         page_units.append(local.unit)

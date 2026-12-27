@@ -1317,6 +1317,9 @@ def test_a_transport_only_memory_gives_way_to_the_pool_provider():
     assert alone.transport_only
     worker = _worker([_TransportOnlyMemory(), _PoolProvider()])
     assert not worker.kv_pool_memory(None, 0).transport_only
+    assert not _worker([_PoolProvider(), _TransportOnlyMemory()]).kv_pool_memory(
+        None, 0
+    ).transport_only
     with pytest.raises(ValueError, match="at most one"):
         _worker([_TransportOnlyMemory(), _TransportOnlyMemory()]).kv_pool_memory(
             None, 0

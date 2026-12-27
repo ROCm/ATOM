@@ -182,9 +182,12 @@ class MoRIIOFabricConnector(MoRIIOConnector):
         self._page_views = [page.view for page in pages]
         self._slot_views = (
             [
-                wrap_device_ptr(int(r.base_addr), int(r.total_bytes), device).view(
-                    -1, int(r.unit_bytes)
-                )
+                wrap_device_ptr(
+                    int(r.base_addr),
+                    int(r.total_bytes),
+                    device,
+                    keepalive=pages[0].view,
+                ).view(-1, int(r.unit_bytes))
                 for r in slots
             ]
             if self._verify_kv and slots
@@ -234,11 +237,11 @@ class MoRIIOFabricConnector(MoRIIOConnector):
         if not metadata.reqs_to_recv:
             return
         logger.debug("Starting KV load for %d requests", len(metadata.reqs_to_recv))
+        fence = record_stream_fence(self._require_cuda_device())
         for req_id, meta in metadata.reqs_to_recv.items():
             self.request_id_to_transfer_id[req_id] = (
                 metadata.request_id_to_transfer_id.get(req_id, meta.transfer_id)
             )
-        fence = record_stream_fence(self._require_cuda_device())
         if not self._gated_recvs and fence.query():
             for req_id, meta in metadata.reqs_to_recv.items():
                 self._request_write(req_id, meta)
@@ -307,6 +310,11 @@ class MoRIIOFabricConnector(MoRIIOConnector):
         with self._write_reports_lock:
             source = self._write_page_digests.pop(req_id, None)
         if entry is None:
+            logger.error(
+                "[moriio-verify] req %s: missing recorded fabric destination for "
+                "completed recv",
+                req_id,
+            )
             return
         if source is None:
             logger.error(
@@ -375,12 +383,13 @@ class MoRIIOFabricConnector(MoRIIOConnector):
         )
         try:
             self._get_or_build_page_session(expected_engine_id)
-        except (ValueError, RuntimeError) as exc:
+        except BaseException as exc:
             with self._handshake_lock:
-                self._incompatible_peers[expected_engine_id] = (
-                    str(exc),
-                    time.monotonic() + self._handshake_timeout_s,
-                )
+                if isinstance(exc, (ValueError, RuntimeError)):
+                    self._incompatible_peers[expected_engine_id] = (
+                        str(exc),
+                        time.monotonic() + self._handshake_timeout_s,
+                    )
                 self.remote_moriio_metadata.pop(expected_engine_id, None)
                 self.layer_name_to_remote_kv_cache_metadata.pop(
                     expected_engine_id, None
@@ -394,14 +403,16 @@ class MoRIIOFabricConnector(MoRIIOConnector):
         engine_id = self._write_engine_id(request)
         reason: str | None = None
         with self._handshake_lock:
+            now = time.monotonic()
+            expired = [
+                eid for eid, (_, exp) in self._incompatible_peers.items() if exp <= now
+            ]
+            for eid in expired:
+                self._incompatible_peers.pop(eid, None)
             if engine_id not in self._write_handshakes:
                 entry = self._incompatible_peers.get(engine_id)
                 if entry is not None:
-                    cached_reason, expires_at = entry
-                    if time.monotonic() < expires_at:
-                        reason = cached_reason
-                    else:
-                        self._incompatible_peers.pop(engine_id, None)
+                    reason = entry[0]
             if reason is None:
                 return super()._write_target_ready(request)
         logger.error(
@@ -428,7 +439,9 @@ class MoRIIOFabricConnector(MoRIIOConnector):
                 f"{engine_id} advertised no PAGE layout; both ends need "
                 "moriio_backend fabric"
             )
-        regions = self._remote_regions(engine_id, self._page_regions)
+        regions = self._remote_regions(
+            engine_id, self._page_regions, remote_meta=remote
+        )
         if len(remote.page_offsets) != len(regions):
             raise ValueError(
                 f"{engine_id} advertised {len(remote.page_offsets)} page_offsets "
@@ -452,17 +465,23 @@ class MoRIIOFabricConnector(MoRIIOConnector):
         with torch.cuda.device(self._require_cuda_device()):
             session = self.moriio_wrapper.build_session(local_mem, remote_mem)
         if session is None:
+            r_vpod = (
+                f"{remote_mem.vpod_ppod_id}/{remote_mem.vpod_id}"
+                if remote_mem.vpod_ppod_id
+                else remote_mem.vpod_id
+            )
+            l_vpod = (
+                f"{local_mem.vpod_ppod_id}/{local_mem.vpod_id}"
+                if local_mem.vpod_ppod_id
+                else local_mem.vpod_id
+            )
             raise RuntimeError(
                 f"no FABRIC session to {engine_id} "
-                f"(vPOD {remote_mem.vpod_id}, ours {local_mem.vpod_id}): "
+                f"(vPOD {r_vpod}, ours {l_vpod}): "
                 "the peer is outside this vPOD or its pool cannot be imported"
             )
         entry = (session, regions, list(remote.page_offsets))
         with self._handshake_lock:
-            existing = self._page_sessions.get(engine_id)
-            if existing is not None:
-                self._retired_sessions.append(session)
-                return existing
             self._page_sessions[engine_id] = entry
         num_pages = sum(1 for r in regions if r.kind == "page")
         logger.info(
@@ -540,6 +559,8 @@ class MoRIIOFabricConnector(MoRIIOConnector):
                     stats.posted_at - request["_accepted_at"],
                 )
         super()._finish_write(request, ok)
+        if not self._sending_writes and self._retired_sessions:
+            self._retired_sessions.clear()
 
     def _log_transfer_stats(
         self,
@@ -583,3 +604,29 @@ class MoRIIOFabricConnector(MoRIIOConnector):
         page_session = self._page_sessions.pop(engine_id, None)
         if page_session is not None:
             self._retired_sessions.append(page_session[0])
+
+    def close(self) -> None:
+        """Synchronize GPU work and release fabric sessions and registrations
+        before the KV pool's ``fabric_free`` runs on teardown."""
+        self._gated_recvs.clear()
+        self._handshake_executor.shutdown(wait=True, cancel_futures=True)
+        if self._cuda_device is not None:
+            try:
+                torch.cuda.synchronize(self._cuda_device)
+            except Exception:
+                logger.exception(
+                    "MoRIIO fabric: device %d sync failed during close",
+                    self._cuda_device,
+                )
+        with self._handshake_lock:
+            self._page_sessions.clear()
+            self._retired_sessions.clear()
+        for desc in self.moriio_wrapper.local_memory_descs:
+            try:
+                self.moriio_engine.deregister_memory(desc)
+            except Exception:
+                logger.exception("MoRIIO fabric: deregister_memory failed during close")
+        self.moriio_wrapper.local_memory_descs.clear()
+        self.moriio_wrapper.shutdown()
+        self._slot_views.clear()
+        self._page_views.clear()

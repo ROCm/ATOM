@@ -652,10 +652,8 @@ class DeepseekV41MetadataBuilder(CommonAttentionBuilder):
         states = self.cache.state_regions
         # MoRIIO is admitted only with `moriio_backend` fabric (`moriio_fabric`),
         # which moves these in the PAGE batch.
-        p_d = any(
-            name in V41_PD_CONNECTORS
-            for name, _ in (KVConnectorFactory.leaf_connectors(runner.config) or [])
-        )
+        leaves = KVConnectorFactory.leaf_connectors(runner.config) or ()
+        p_d = not V41_PD_CONNECTORS.isdisjoint(name for name, _ in leaves)
         return KVTransferTensors(
             pages=pages,
             # `lmcache_mp` moves STATE through `execute_paged_state_copies`.
