@@ -9,7 +9,6 @@ import functools
 import logging
 import threading
 import time
-from array import array
 from typing import Any
 
 from atom.kv_transfer.disaggregation.types import (
@@ -36,7 +35,11 @@ from atom.kv_transfer.offload.mp.deployment import (
     _mp_session_id,
     _validate_mp_config,
 )
-from atom.kv_transfer.offload.mp.lookup import _DEFAULT_READ_TTL_S, _MPLookupClient
+from atom.kv_transfer.offload.mp.lookup import (
+    _DEFAULT_READ_TTL_S,
+    PromptTokens,
+    _MPLookupClient,
+)
 from atom.kv_transfer.offload.mp.lookup_driver import _LockedAdapter
 from atom.kv_transfer.offload.mp.metadata import MPOffloadMetadata, MPReqMeta
 from atom.kv_transfer.offload.mp.token_shipping import ShippedTokens, TokenShipper
@@ -176,7 +179,7 @@ class LMCacheMPConnectorScheduler(ChunkedOffloadSchedulerBase):
                 **tier_lookup_kwargs(seq),
             )
 
-    def _offered_tokens(self, seq: Any) -> array | list[int] | HashedPrompt | None:
+    def _offered_tokens(self, seq: Any) -> PromptTokens | None:
         """The prompt to look up, or None once `seq` stopped waiting for one.
 
         Runs on the driver thread; reads only the request's own fields.
@@ -365,7 +368,7 @@ class LMCacheMPConnectorScheduler(ChunkedOffloadSchedulerBase):
         seq.offload_load_start_tokens = int(seq.num_cached_tokens)
         return operation
 
-    def _lookup_token_ids(self, seq: Any) -> array | list[int] | HashedPrompt:
+    def _lookup_token_ids(self, seq: Any) -> PromptTokens:
         end = self._lookup_len(seq)
         if getattr(self, "_use_chunk_hashes", False):
             return hashed_prompt(seq, self.chunk_size, end)

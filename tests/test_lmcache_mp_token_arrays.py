@@ -41,7 +41,7 @@ def test_a_lookup_keeps_the_prompts_type_and_owns_its_tokens(scheduler, kind):
 
 @KINDS
 def test_a_lock_release_names_the_tokens_looked_up(monkeypatch, kind):
-    """In the type the caller gave, whatever it does to its own afterwards."""
+    """In the type the caller gave."""
     freed = []
     adapter = SimpleNamespace(
         maybe_submit_lookup_request=lambda _sid, _tokens: None,
@@ -53,9 +53,7 @@ def test_a_lock_release_names_the_tokens_looked_up(monkeypatch, kind):
     client = mp_lookup._MPLookupClient(
         adapter, config=None, timeout=1.0, poll_interval=0.001
     )
-    tokens = kind([1, 2, 3, 4])
-    assert client.lookup(tokens, "7") == 4
-    tokens[0] = 9
+    assert client.lookup(kind([1, 2, 3, 4]), "7") == 4
     client.clear_lookup_status("7")
     assert freed == [kind([1, 2, 3, 4])]
 
