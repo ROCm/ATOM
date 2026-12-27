@@ -11,6 +11,7 @@ import logging
 from types import SimpleNamespace
 
 import pytest
+import torch
 from test_draft_kv_dtype import _config as _real_config
 
 from atom.config import Config, SpeculativeConfig, get_hf_config, spec_uses_dflash2
@@ -23,6 +24,7 @@ from atom.spec_decode.dflash2_contract import (
     dflash2_max_proposals,
     validate_dflash2_admission,
 )
+from tests.dflash2_profile_fixtures import dflash2_profile_configs
 
 # `Qwen/Qwen3.8-27B`'s config.json, its vision tower left out.
 _QWEN38_TARGET = {
@@ -124,14 +126,34 @@ def _checkpoint(path, config_dict):
     return str(path)
 
 
-def _config(speculative_config, hf_config):
+def _config(speculative_config, hf_config, torch_dtype=torch.bfloat16):
     """A `Config` holding what `_dflash2_admission` reads, the CLI defaults
     for the rest."""
     config = Config.__new__(Config)
     config.speculative_config = speculative_config
     config.hf_config = hf_config
     config.kv_transfer_config = {}
+    config.torch_dtype = torch_dtype
     return config
+
+
+@pytest.mark.parametrize("torch_dtype", [torch.bfloat16, torch.float16])
+def test_native_admission_holds_glm53_flash_to_a_bf16_target(torch_dtype):
+    # Config hands admission the dtype the target runs in; GLM-5.3-Flash's
+    # profile reads its taps as bf16, with no per-step check.
+    draft, target = dflash2_profile_configs("glm53_flash")
+    spec = SimpleNamespace(
+        draft_model_hf_config=draft,
+        num_speculative_tokens=3,
+        draft_is_multimodal=False,
+    )
+    config = _config(spec, target, torch_dtype)
+    config.tensor_parallel_size = 4
+    if torch_dtype is torch.float16:
+        with pytest.raises(ValueError, match="requires a torch.bfloat16 target"):
+            config._dflash2_admission()
+    else:
+        assert config._dflash2_admission().profile_id == "glm53_flash"
 
 
 @pytest.fixture
