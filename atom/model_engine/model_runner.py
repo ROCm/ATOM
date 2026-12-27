@@ -1640,8 +1640,7 @@ class ModelRunner:
         #    Their ThreadPoolExecutors are non-daemon, so leaving them running
         #    wedges interpreter shutdown or races an in-flight copy against
         #    atexit. Must run BEFORE the KV pool is dropped and before the dist
-        #    env goes away. Guarded: connectors without teardown hooks (e.g.
-        #    RDMA moriio, mooncake) do not define close().
+        #    env goes away. Guarded: not every connector defines close().
         connector = get_kvconnector()
         close = getattr(connector, "close", None) if connector is not None else None
         if callable(close):
