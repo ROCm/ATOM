@@ -59,6 +59,22 @@ def test_dspark_block_profile_preserves_existing_geometry():
     assert not profile.text_only
 
 
+@pytest.mark.parametrize(
+    "profile",
+    [DSPARK_BLOCK_DRAFTER, MUSE_DFLASH2_BLOCK_DRAFTER, DFLASH2_BLOCK_DRAFTER],
+)
+def test_a_registered_profile_survives_the_worker_pickle_as_itself(profile):
+    """Readers tell a drafter's kind by identity (`spec_uses_dflash2`,
+    `is_muse_dflash2_draft`), and a spawned worker's config is unpickled: the
+    profile must come back as the registered instance, not an equal copy."""
+    import copy
+    import pickle
+
+    spec = SimpleNamespace(block_drafter_profile=profile)
+    assert pickle.loads(pickle.dumps(spec)).block_drafter_profile is profile
+    assert copy.deepcopy(profile) is profile
+
+
 def test_muse_dflash2_block_profile_counts_its_anchor_row():
     """Muse's block stages DSpark's rows, its anchor's among them
     (`_bind_drafter_widths` drafts `mtp_k + 1`), and reserves one lookahead

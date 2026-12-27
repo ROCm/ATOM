@@ -23,6 +23,14 @@ class BlockDrafterProfile:
     # the block drafts every speculative token after it, uncapped by a window.
     draft_block_has_anchor: bool = False
 
+    def __reduce__(self) -> str:
+        """Pickled by its module-level name, so a spawned worker's config holds
+        the registered instance itself and identity still tells its kind."""
+        for name, value in globals().items():
+            if value is self:
+                return name
+        raise TypeError("only a registered BlockDrafterProfile is pickled")
+
     def query_rows(self, draft_tokens: int) -> int:
         return max(0, int(draft_tokens)) + self.query_row_bonus
 
