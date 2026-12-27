@@ -884,7 +884,6 @@ class MuseSparkDFlash2(DSparkDraftModel):
         # draft linear its exclude list misses.
         quant_config = draft_quant_config(config, draft="Muse-Spark-Open DFlash2")
 
-        self.draft_block_has_anchor = True
         self.config = config
         self.vocab_size = int(config.vocab_size)
         self.hidden_size = config.hidden_size
