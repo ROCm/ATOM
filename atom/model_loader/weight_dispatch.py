@@ -46,12 +46,13 @@ logger = logging.getLogger("atom")
 class LoadedWeightsRecord(set):
     """The parameter names a load wrote, and the shards it left out.
 
-    ``missing_shards`` maps a packed parameter (`packed_modules_mapping`)
-    that the checkpoint wrote shard by shard to the shard ids no tensor
-    supplied. A parameter is in it only while a shard is missing: never once
-    every shard arrived, or a tensor wrote it whole (already fused, loaded
-    without a shard id), nor a routed expert's parameter, nor one written by
-    any other path. `loading_core.unloaded_param_names` reports both."""
+    ``missing_shards`` maps a packed parameter's weight
+    (`packed_modules_mapping`) that the checkpoint wrote shard by shard to
+    the shard ids no tensor supplied. A parameter is in it only while a shard
+    is missing: never once every shard arrived, or a tensor wrote it whole
+    (already fused, loaded without a shard id), nor a routed expert's
+    parameter, nor a scale or bias, nor one written by any other path.
+    `loading_core.unloaded_param_names` reports both."""
 
     def __init__(self, names=()):
         super().__init__(names)
@@ -478,8 +479,13 @@ class WeightDispatcher:
         checkpoint name into it (the first rule matching that name, as
         `_route_packed` picks), among the ones its module has a slot for
         (`_shard_slots`). Empty for a routed expert's parameter, which a rank
-        under expert parallelism loads only some experts of."""
-        if any(marker in param_name for marker in _ROUTED_EXPERT_MARKERS):
+        under expert parallelism loads only some experts of, and for any
+        parameter but a weight: a scale ships only for the shards that are
+        quantized (DeepSeek-V3.2's and GLM-5's FP8 ``indexer.wk`` beside the
+        BF16 ``weights_proj``, both in ``indexer.wk_weights_proj``)."""
+        if param_name.rpartition(".")[2] != "weight" or any(
+            marker in param_name for marker in _ROUTED_EXPERT_MARKERS
+        ):
             return frozenset()
         expected = set()
         for source, target in self.packed_modules_mapping.items():

@@ -9,8 +9,9 @@ A packed parameter (`packed_modules_mapping`: ``q_proj`` / ``k_proj`` /
 checkpoint without one layer's ``k_proj`` loaded without a word (#4861).
 `unloaded_param_names` now names such a parameter with its missing shards;
 the loader only warns about it. A tensor that writes the parameter whole, a
-module with no slot for a shard, and routed MoE experts (which an
-expert-parallel rank loads only some of) are never reported.
+module with no slot for a shard, a scale shipped only for the quantized
+shards, and routed MoE experts (which an expert-parallel rank loads only some
+of) are never reported.
 
 Synthetic models only: `loading_core` and `weight_dispatch` import no AITER.
 """
@@ -287,6 +288,53 @@ def test_a_missing_shard_the_module_has_a_slot_for_is_named(monkeypatch):
 
     assert unloaded_param_names(_param_names(model), loaded) == [
         "layers.1.self_attn.qkv_proj.weight (shard index_k missing)"
+    ]
+
+
+class _PartlyQuantizedModel(nn.Module):
+    """DeepSeek-V3.2's ``indexer.wk_weights_proj``: an FP8 ``wk`` ships a
+    scale, the BF16 ``weights_proj`` beside it none."""
+
+    packed_modules_mapping: ClassVar[dict] = {
+        "indexer.wk": ("indexer.wk_weights_proj", 0),
+        "indexer.weights_proj": ("indexer.wk_weights_proj", 1),
+    }
+
+    def __init__(self):
+        super().__init__()
+        self.layers = nn.ModuleList([nn.Module()])
+        self.layers[0].indexer = nn.Module()
+        _packed_parameter(self.layers[0].indexer, "wk_weights_proj", 2)
+        linear = self.layers[0].indexer.wk_weights_proj
+        linear.weight_scale = nn.Parameter(torch.zeros(1, HIDDEN_SIZE))
+        linear.weight_scale.weight_loader = lambda param, tensor, shard_id=None: None
+
+
+def test_a_scale_shipped_for_some_shards_only_is_not_reported(monkeypatch):
+    model = _PartlyQuantizedModel()
+    checkpoint = [
+        (f"layers.0.indexer.{name}", torch.ones(1, 2))
+        for name in ("wk.weight", "wk.weight_scale", "weights_proj.weight")
+    ]
+
+    loaded, coverage = _load(model, checkpoint, monkeypatch)
+
+    assert loaded == set(_param_names(model))
+    assert loaded.missing_shards == {}
+    assert coverage is None
+
+
+def test_a_missing_weight_shard_beside_a_scale_is_named(monkeypatch):
+    model = _PartlyQuantizedModel()
+    checkpoint = [
+        (f"layers.0.indexer.{name}", torch.ones(1, 2))
+        for name in ("wk.weight", "wk.weight_scale")
+    ]
+
+    loaded, _coverage = _load(model, checkpoint, monkeypatch)
+
+    assert unloaded_param_names(_param_names(model), loaded) == [
+        "layers.0.indexer.wk_weights_proj.weight (shard 1 missing)"
     ]
 
 

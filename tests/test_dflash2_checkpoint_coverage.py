@@ -5,7 +5,8 @@
 """A DFlash2 draft checkpoint must supply every draft-owned parameter.
 
 The loader only warns about a parameter no checkpoint tensor wrote, or a
-packed one it wrote only some shards of (`loading_core._report_coverage`); `DFlash2Proposer.load_weights` refuses it
+packed one it wrote only some shards of (`loading_core._report_coverage`);
+`DFlash2Proposer.load_weights` refuses it
 (`DFlash2Model.check_checkpoint_coverage`), for every shipped profile. Both
 take the parameters from `loading_core.unloaded_param_names`.
 """
