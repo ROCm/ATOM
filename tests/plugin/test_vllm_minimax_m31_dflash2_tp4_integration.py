@@ -22,26 +22,21 @@ from __future__ import annotations
 
 import json
 import os
-import signal
-import subprocess
 import sys
-from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 
 import pytest
-import requests
 
 from tests.plugin.dflash2_tp4_helpers import (
-    accepted_per_position,
     accepted_values,
     assert_semantic_state,
+    assert_spec_decode_metrics,
     completion,
     free_port,
     gfx950_tp4_available,
-    metric_sum,
+    server,
     speculative_config,
-    wait_ready,
 )
 
 _OPT_IN = os.getenv("ATOM_RUN_MINIMAX_M31_DFLASH2_TP4_INTEGRATION") == "1"
@@ -56,6 +51,12 @@ _VLLM_DRAFT_KV_DTYPE = {
     "fp8": "fp8",
 }.get(_DRAFT_KV_DTYPE)
 _TIMEOUT = int(os.getenv("ATOM_MINIMAX_M31_DFLASH2_TIMEOUT", "2400"))
+_SERVER_ENV: dict[str, str] = {
+    "AITER_QUICK_REDUCE_QUANTIZATION": "INT4",
+    "ATOM_FORCE_ATTN_TRITON": "1",
+    "ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4": "1",
+    "ATOM_MONO_ENABLE": "0",
+}
 
 
 _ENABLED = (
@@ -139,41 +140,6 @@ def _common_command(port: int) -> list[str]:
     ]
 
 
-@contextmanager
-def _server(command: list[str], log_path: Path):
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    server_env = {
-        **os.environ,
-        "AITER_LOG_LEVEL": "WARNING",
-        "AITER_QUICK_REDUCE_QUANTIZATION": "INT4",
-        "ATOM_FORCE_ATTN_TRITON": "1",
-        "ATOM_FUSE_MXFP8_SHARED_INTO_MXFP4": "1",
-        "ATOM_MONO_ENABLE": "0",
-        "VLLM_USE_V2_MODEL_RUNNER": "1",
-    }
-    server_env.pop("ATOM_DISABLE_VLLM_PLUGIN", None)
-    with log_path.open("wb") as log:
-        process = subprocess.Popen(
-            command,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            env=server_env,
-            start_new_session=True,
-        )
-    try:
-        port = int(command[command.index("--port") + 1])
-        wait_ready(process, f"http://127.0.0.1:{port}", log_path, timeout=_TIMEOUT)
-        yield f"http://127.0.0.1:{port}"
-    finally:
-        if process.poll() is None:
-            os.killpg(process.pid, signal.SIGTERM)
-            try:
-                process.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait(timeout=30)
-
-
 def test_real_tp4_minimax_capture_verify_commit_relocate_and_restore(tmp_path):
     from transformers import AutoConfig, AutoTokenizer
 
@@ -222,7 +188,9 @@ def test_real_tp4_minimax_capture_verify_commit_relocate_and_restore(tmp_path):
     second_prompt = prefix + "\nCompute 41 * 23."
     tokenizer = AutoTokenizer.from_pretrained(_TARGET, trust_remote_code=True)
 
-    with _server(_common_command(reference_port), reference_log) as reference_url:
+    with server(
+        _common_command(reference_port), reference_log, _SERVER_ENV, timeout=_TIMEOUT
+    ) as reference_url:
         reference_first = _completion(reference_url, first_prompt)
         reference_second = _completion(reference_url, second_prompt)
         completion_ids = tokenizer.encode(
@@ -244,7 +212,7 @@ def test_real_tp4_minimax_capture_verify_commit_relocate_and_restore(tmp_path):
         "--speculative-config",
         json.dumps(speculative, separators=(",", ":")),
     ]
-    with _server(command, dflash_log) as base_url:
+    with server(command, dflash_log, _SERVER_ENV, timeout=_TIMEOUT) as base_url:
         first = _completion(base_url, first_prompt)
         second = _completion(base_url, second_prompt)
         next_step = _completion(base_url, committed_prompt, max_tokens=8)
@@ -264,41 +232,12 @@ def test_real_tp4_minimax_capture_verify_commit_relocate_and_restore(tmp_path):
             )
             assert "4" in sampled["choices"][0]["text"]
 
-        metrics_response = requests.get(f"{base_url}/metrics", timeout=30)
-        metrics_response.raise_for_status()
-        metrics = metrics_response.text
-        num_drafts = metric_sum(metrics, "vllm:spec_decode_num_drafts")
-        draft_tokens = metric_sum(metrics, "vllm:spec_decode_num_draft_tokens")
-        accepted_tokens = metric_sum(metrics, "vllm:spec_decode_num_accepted_tokens")
-        prefix_hits = metric_sum(metrics, "vllm:prefix_cache_hits")
-        assert num_drafts is not None and num_drafts > 1
-        assert draft_tokens is not None and draft_tokens >= num_drafts * _WIDTH
-        assert accepted_tokens is not None
-        assert prefix_hits is not None and prefix_hits > 0
-
-        if _ACCEPTED == "real":
-            assert 0 < accepted_tokens <= draft_tokens
-            print(
-                json.dumps(
-                    {
-                        "width": _WIDTH,
-                        "draft_kv_dtype": _DRAFT_KV_DTYPE,
-                        "num_drafts": num_drafts,
-                        "draft_tokens": draft_tokens,
-                        "accepted_tokens": accepted_tokens,
-                        "acceptance_rate": accepted_tokens / draft_tokens,
-                    },
-                    sort_keys=True,
-                )
-            )
-        else:
-            expected = int(_ACCEPTED)
-            assert accepted_tokens == pytest.approx(num_drafts * expected)
-            per_position = accepted_per_position(metrics)
-            assert set(range(_WIDTH)) <= set(per_position)
-            for position in range(_WIDTH):
-                expected_count = num_drafts if position < expected else 0
-                assert per_position[position] == pytest.approx(expected_count)
+        assert_spec_decode_metrics(
+            base_url,
+            width=_WIDTH,
+            draft_kv_dtype=_DRAFT_KV_DTYPE,
+            accepted=_ACCEPTED,
+        )
 
     log = dflash_log.read_text(encoding="utf-8", errors="replace")
     assert (

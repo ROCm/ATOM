@@ -4,10 +4,15 @@
 
 """Shared helpers for the real gfx950 TP4 DFlash2 vLLM plugin gates."""
 
+import json
+import os
 import re
+import signal
 import socket
 import subprocess
 import time
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -51,6 +56,46 @@ def wait_ready(
     raise TimeoutError(f"vLLM was not ready after {timeout}s; log={log_path}")
 
 
+@contextmanager
+def server(
+    command: list[str],
+    log_path: Path,
+    extra_env: Mapping[str, str],
+    *,
+    timeout: int,
+) -> Iterator[str]:
+    """Run ``vllm serve`` with the ATOM plugin on and yield its base URL once
+    healthy; the whole process group is stopped on exit."""
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    server_env = {
+        **os.environ,
+        "AITER_LOG_LEVEL": "WARNING",
+        "VLLM_USE_V2_MODEL_RUNNER": "1",
+        **extra_env,
+    }
+    server_env.pop("ATOM_DISABLE_VLLM_PLUGIN", None)
+    with log_path.open("wb") as log:
+        process = subprocess.Popen(
+            command,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            env=server_env,
+            start_new_session=True,
+        )
+    try:
+        port = int(command[command.index("--port") + 1])
+        wait_ready(process, f"http://127.0.0.1:{port}", log_path, timeout=timeout)
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGTERM)
+            try:
+                process.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait(timeout=30)
+
+
 def metric_sum(metrics: str, name: str) -> float | None:
     pattern = (
         rf"^{re.escape(name)}(?:_total)?(?:\{{[^}}]*\}})?" r"\s+([0-9eE+.\-]+)\s*$"
@@ -73,6 +118,49 @@ def accepted_per_position(metrics: str) -> dict[int, float]:
             index = int(position.group(1))
             result[index] = result.get(index, 0.0) + float(match.group(2))
     return result
+
+
+def assert_spec_decode_metrics(
+    base_url: str, *, width: int, draft_kv_dtype: str, accepted: str
+) -> None:
+    """The server drafted, hit the prefix cache and accepted what it should:
+    with real acceptance some of its draft tokens, with synthetic acceptance
+    exactly ``accepted`` a draft, at the first ``accepted`` positions."""
+    response = requests.get(f"{base_url}/metrics", timeout=30)
+    response.raise_for_status()
+    metrics = response.text
+    num_drafts = metric_sum(metrics, "vllm:spec_decode_num_drafts")
+    draft_tokens = metric_sum(metrics, "vllm:spec_decode_num_draft_tokens")
+    accepted_tokens = metric_sum(metrics, "vllm:spec_decode_num_accepted_tokens")
+    prefix_hits = metric_sum(metrics, "vllm:prefix_cache_hits")
+    assert num_drafts is not None and num_drafts > 1
+    assert draft_tokens is not None and draft_tokens >= num_drafts * width
+    assert accepted_tokens is not None
+    assert prefix_hits is not None and prefix_hits > 0
+
+    if accepted == "real":
+        assert 0 < accepted_tokens <= draft_tokens
+        print(
+            json.dumps(
+                {
+                    "width": width,
+                    "draft_kv_dtype": draft_kv_dtype,
+                    "num_drafts": num_drafts,
+                    "draft_tokens": draft_tokens,
+                    "accepted_tokens": accepted_tokens,
+                    "acceptance_rate": accepted_tokens / draft_tokens,
+                },
+                sort_keys=True,
+            )
+        )
+        return
+    expected = int(accepted)
+    assert accepted_tokens == pytest.approx(num_drafts * expected)
+    per_position = accepted_per_position(metrics)
+    assert set(range(width)) <= set(per_position)
+    for position in range(width):
+        expected_count = num_drafts if position < expected else 0
+        assert per_position[position] == pytest.approx(expected_count)
 
 
 def assert_semantic_state(actual: dict, reference: dict) -> None:

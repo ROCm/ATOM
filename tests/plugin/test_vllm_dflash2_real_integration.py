@@ -5,23 +5,18 @@
 """Real pinned-vLLM DFlash2 integration; opt in on a large gfx950 GPU."""
 
 import os
-import socket
 import sys
 import time
 
 import pytest
 import torch
 
+from tests.plugin.dflash2_tp4_helpers import free_port
+
 pytestmark = pytest.mark.skipif(
     os.getenv("ATOM_RUN_VLLM_DFLASH2_REAL_INTEGRATION") != "1",
     reason="set ATOM_RUN_VLLM_DFLASH2_REAL_INTEGRATION=1 on gfx950",
 )
-
-
-def _free_tcp_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
 
 
 @pytest.fixture
@@ -124,7 +119,7 @@ def test_real_pinned_vllm_worker_constructs_loads_and_profiles(
         init_distributed_environment(
             world_size=1,
             rank=0,
-            distributed_init_method=f"tcp://127.0.0.1:{_free_tcp_port()}",
+            distributed_init_method=f"tcp://127.0.0.1:{free_port()}",
             local_rank=0,
             backend="nccl",
         )
