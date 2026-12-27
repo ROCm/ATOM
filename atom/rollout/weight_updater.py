@@ -1549,13 +1549,20 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
             ]
         sync = self._open_sync()
         with _refused_if_it_raises(self.label):
-            for name, _ in named_tensors:
+            partial = self._partial_sync()
+            for name, tensor in named_tensors:
                 if name not in param_to_module and name.endswith("weight_scale_inv"):
                     raise ValueError(
                         f"{name} is the scale of a prequantised weight, which "
                         f"this model has no parameter for; send the weights "
                         f"unquantised, and ATOM requantises them"
                     )
+                if partial is not None:
+                    why = partial.refusal(
+                        name, tensor.shape, param_to_module, self._resolve_packed_name
+                    )
+                    if why is not None:
+                        raise ValueError(why)
                 sync.take(name)
 
         updated = 0
@@ -1764,10 +1771,14 @@ class WeightUpdaterMixin(ReloadPolicyMixin):
         """The parameters the checkpoint wrote at load, the ones a trainer's
         checkpoint holds: one ATOM builds or derives itself is no trainer's to
         send. Every parameter if no checkpoint was read, as under a dummy load
-        or weights imported from another engine."""
+        or weights imported from another engine. Of a model a sync writes in
+        part, that part."""
         model = self._sync_target_model()
         if self._weight_update_scope == "draft":
             return self._draft_private_manifest()
+        partial = self._partial_sync()
+        if partial is not None:
+            return partial.parameters(model)
         loaded = self._checkpoint_param_names
         if loaded is None:
             params = dict(model.named_parameters())
