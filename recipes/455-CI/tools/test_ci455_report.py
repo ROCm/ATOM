@@ -898,3 +898,18 @@ def test_an_every_token_drop_is_a_lowlight_named_by_its_measure():
     r = r1((29.34, 30.14), (250.0, 284.31), c64=(92.59, 92.0))
     (row,) = lowlights([r])
     assert row[:2] == ["🔴 Delta", "speed over every generated token down 12.1%"]
+
+
+def test_a_low_concurrency_judged_by_another_measure_names_it():
+    # c64 over every generated token (down 4%), c4 by the client tps (down 12%, worse): c4 says it is throughput
+    r = model(
+        "Delta",
+        pc(4, 88.0, 100.0),
+        replace(pc(64, 92.0, 92.0), all_tokens=96.0, prev_all_tokens=100.0),
+        ac(0.95, 0.95),
+    )
+    (row,) = lowlights([r])
+    assert row[:2] == [
+        "🔴 Delta",
+        "speed over every generated token down 4.0%, c4 throughput down 12.0%",
+    ]

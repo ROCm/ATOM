@@ -115,8 +115,10 @@ RANK = {"": 0, "🟢": 0, "⚠️": 1, "🔴": 2}
 
 def _phrase(cells, top, key, template, flag=perf_flag):
     """`template` (with {subject} and {pct}) for the headline concurrency
-    (c64), whose subject is plain "throughput". The low concurrency is
-    mentioned only when c64 has nothing to say, or when it is worse."""
+    (c64), whose subject is its measure: "throughput", or "speed over every
+    generated token" when both sessions recorded it (`_measure`). The low
+    concurrency is mentioned only when c64 has nothing to say, or when it is
+    worse; it names its measure when it is not the headline's."""
     main = [c for c in cells if c is top]
     low = [c for c in cells if c is not top]
     if main and low and RANK[flag(key(low[0]))] <= RANK[flag(key(main[0]))]:
@@ -129,7 +131,7 @@ def _phrase(cells, top, key, template, flag=perf_flag):
         template.format(
             subject=(
                 f"c{c.concurrency}"
-                if main and not c.by_all_tokens
+                if main and c.by_all_tokens == main[0].by_all_tokens
                 else f"c{c.concurrency} {_measure(c)}"
             ),
             pct=f"{abs(key(c)) * 100:.1f}%",
