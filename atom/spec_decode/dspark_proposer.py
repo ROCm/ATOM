@@ -1824,10 +1824,10 @@ class DFlash2Proposer(DSparkProposer):
         return super()._build_draft_model(resolve_obj_by_qualname(profile.model_class))
 
     def load_weights(self) -> set[str]:
-        """Load the draft checkpoint; refuse one that misses a draft-owned
-        parameter (`DFlash2Model.check_checkpoint_coverage`) rather than serve
-        a draft with uninitialized weights. Not under ``load_dummy``, which
-        reads no checkpoint."""
+        """Load the draft checkpoint; refuse one that loaded no tensor into a
+        draft-owned parameter (`DFlash2Model.check_checkpoint_coverage`)
+        rather than serve a draft with uninitialized weights. Not under
+        ``load_dummy``, which reads no checkpoint."""
         # Before the load: post-load processing may add parameters no
         # checkpoint names.
         param_names = [name for name, _ in self.model.named_parameters()]

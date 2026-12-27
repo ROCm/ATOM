@@ -510,6 +510,22 @@ def load_weights_into_model(
     return loaded_weights_record
 
 
+def unloaded_param_names(
+    expected_param_names: Iterable[str], loaded_param_names: set[str]
+) -> list[str]:
+    """The parameters among `expected_param_names` that no checkpoint tensor
+    wrote, sorted: the loader's coverage check (`_report_coverage` warns about
+    them, a DFlash2 draft refuses them). Both sets name a parameter as the
+    model does, so a packed parameter counts as loaded once any of its shards
+    is. Known-OK skips are left out: a parameter derived after the load,
+    anything ending in one of `POST_LOAD_PARAM_SUFFIXES`."""
+    return sorted(
+        name
+        for name in set(expected_param_names) - loaded_param_names
+        if not name.endswith(POST_LOAD_PARAM_SUFFIXES)
+    )
+
+
 def _report_coverage(
     *,
     loaded_weights_record: set[str],
@@ -537,11 +553,7 @@ def _report_coverage(
         n.removeprefix(prefix) if prefix else n for n in loaded_weights_record
     }
     expected_param_names = {n for n in params_dict if kept is None or not kept(n)}
-    unloaded = sorted(expected_param_names - loaded_param_names)
-    # Filter known-OK skips: post-load-derived params. Heuristic: anything
-    # ending in one of `POST_LOAD_PARAM_SUFFIXES`. Conservative default =
-    # report everything else.
-    truly_unloaded = [n for n in unloaded if not n.endswith(POST_LOAD_PARAM_SUFFIXES)]
+    truly_unloaded = unloaded_param_names(expected_param_names, loaded_param_names)
     # Only report from rank 0 (other ranks have the same view).
     if truly_unloaded and is_rank0():
         sample = truly_unloaded[:20]

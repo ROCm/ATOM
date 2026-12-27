@@ -12,7 +12,7 @@ from typing import ClassVar
 import torch
 from torch import nn
 
-from atom.model_loader.loading_core import POST_LOAD_PARAM_SUFFIXES
+from atom.model_loader.loading_core import unloaded_param_names
 from atom.model_loader.weight_names import WeightsMapper
 from atom.model_ops.dflash2_kv_write import layer_stride, positions_in_range
 from atom.model_ops.layernorm import RMSNorm
@@ -272,33 +272,32 @@ class DFlash2Model(DSparkDraftModel):
     def check_checkpoint_coverage(
         self, param_names: Iterable[str], loaded: set[str]
     ) -> None:
-        """Refuse a draft checkpoint that left one of the draft's own
-        parameters unwritten.
+        """Refuse a draft checkpoint that loaded no tensor into one of the
+        draft's own parameters.
 
         ``param_names`` are the draft's parameters before the load, ``loaded``
         the ones the load wrote (`Drafter.load_weights`), both as the model
-        names them (``qkv_proj``, not the checkpoint's ``q_proj``). The loader
-        only warns about such a gap (`loading_core._report_coverage`) and the
-        parameter keeps its uninitialized storage, so the draft would serve
-        proposals from it. Not the checkpoint's to supply: what the draft
-        shares with its target (`skip_weight_prefixes`, bound by
-        `share_with_target`) and what is derived after the load
-        (`POST_LOAD_PARAM_SUFFIXES`). A packed parameter counts as loaded once
-        any of its shards is.
+        names them (``qkv_proj``, not the checkpoint's ``q_proj``). Which of
+        them went unwritten is the loader's coverage check
+        (`loading_core.unloaded_param_names`), which elsewhere only warns
+        (`_report_coverage`); here the parameter would keep its uninitialized
+        storage and the draft would serve proposals from it. Not the
+        checkpoint's to supply: what the draft shares with its target
+        (`skip_weight_prefixes`, bound by `share_with_target`). The check is
+        per parameter: a packed parameter one of whose shards loaded passes,
+        even if another shard is missing.
         """
         shared = tuple(self.skip_weight_prefixes)
-        missing = [
+        unloaded = [
             name
-            for name in param_names
-            if name not in loaded
-            and not name.startswith(shared)
-            and not name.endswith(POST_LOAD_PARAM_SUFFIXES)
+            for name in unloaded_param_names(param_names, loaded)
+            if not name.startswith(shared)
         ]
-        if missing:
+        if unloaded:
             raise ValueError(
-                f"DFlash2 profile {self.profile.profile_id!r}: the draft "
-                f"checkpoint does not supply {len(missing)} of the draft's own "
-                f"parameters; first missing: {', '.join(missing[:8])}"
+                f"DFlash2 profile {self.profile.profile_id!r}: no draft "
+                f"checkpoint tensor loaded into {len(unloaded)} of the draft's "
+                f"own parameters; first unloaded: {', '.join(unloaded[:8])}"
             )
 
     def project_context(self, taps: Sequence[torch.Tensor]) -> torch.Tensor:

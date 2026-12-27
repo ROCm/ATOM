@@ -6,7 +6,8 @@
 
 The loader only warns about a parameter no checkpoint tensor wrote
 (`loading_core._report_coverage`); `DFlash2Proposer.load_weights` refuses it
-(`DFlash2Model.check_checkpoint_coverage`), for every shipped profile.
+(`DFlash2Model.check_checkpoint_coverage`), for every shipped profile. Both
+take the parameters from `loading_core.unloaded_param_names`.
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ def modules():
             proposer=load("atom.spec_decode.dspark_proposer"),
             dflash2=load("atom.models.dflash2.model"),
             kimi=load("atom.models.kimi_k3_dflash2"),
+            loading_core=load("atom.model_loader.loading_core"),
         )
 
 
@@ -148,3 +150,42 @@ def test_shared_and_post_load_parameters_are_not_the_checkpoints(modules):
         model.check_checkpoint_coverage(
             [name for name, _ in model.named_parameters()], loaded
         )
+
+
+@pytest.mark.parametrize("profile_id", PROFILE_IDS)
+def test_refusal_names_the_parameters_the_loader_warns_about(
+    modules, monkeypatch, profile_id
+):
+    """One coverage check: the names `_report_coverage` warns about during the
+    load are `unloaded_param_names`'s, and those are what the DFlash2 draft
+    refuses, the post-load exemption included."""
+    profile = _profile(profile_id)
+    model, checkpoint = synthetic_draft_checkpoint(
+        _model_class(modules, profile), profile
+    )
+    # One draft-owned parameter goes unloaded; a post-load one is exempt.
+    dropped = "hidden_norm.weight"
+    model.fc.weight_shuffled = nn.Parameter(torch.zeros(2))
+    param_names = [name for name, _ in model.named_parameters()]
+    warnings = []
+    monkeypatch.setattr(
+        modules.loading_core.logger,
+        "warning",
+        lambda message, *args: warnings.append((message, args)),
+    )
+
+    loaded = load_draft_checkpoint(
+        model, [(name, tensor) for name, tensor in checkpoint if name != dropped]
+    )
+
+    unloaded = modules.loading_core.unloaded_param_names(param_names, loaded)
+    assert unloaded == [dropped]
+    (coverage_args,) = [
+        args
+        for message, args in warnings
+        if message.startswith("load_model: %d/%d model parameters")
+    ]
+    assert coverage_args[-1] == unloaded
+    with pytest.raises(ValueError) as refusal:
+        model.check_checkpoint_coverage(param_names, loaded)
+    assert f"first unloaded: {', '.join(unloaded)}" in str(refusal.value)
