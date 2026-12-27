@@ -155,6 +155,8 @@ class Qwen3NextMLP(nn.Module):
             )
         self.act_fn = SiluAndMul()
         self.expert_gate = expert_gate
+        # False when the next norm folds the TP all-reduce in.
+        self.reduce_results = reduce_results
 
     def forward(self, x):
         gate_up = self.gate_up_proj(x)
@@ -903,12 +905,23 @@ class Qwen3NextDecoderLayer(nn.Module):
 
         return hidden_states, residual
 
-    @staticmethod
     def aux_hidden_state(
-        output: tuple[torch.Tensor, torch.Tensor | None],
+        self, output: tuple[torch.Tensor, torch.Tensor | None]
     ) -> torch.Tensor:
+        """This layer's output as a draft reads it: the residual stream after
+        the layer, ``hidden + residual``.
+
+        With all-reduce + RMSNorm fusion the MLP skips its all-reduce and the
+        next norm performs it, so ``hidden`` is TP-partial here. Reduce it
+        first: one all-reduce per tapped layer per target forward, paid only
+        when a drafter taps this layer.
+        """
         hidden_states, residual = output
-        return hidden_states if residual is None else hidden_states + residual
+        if residual is None:
+            return hidden_states
+        if get_tensor_model_parallel_world_size() > 1 and not self.mlp.reduce_results:
+            hidden_states = tensor_model_parallel_all_reduce(hidden_states)
+        return hidden_states + residual
 
 
 @token_graph
