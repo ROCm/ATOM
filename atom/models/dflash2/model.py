@@ -214,27 +214,6 @@ class DFlash2Model(DSparkDraftModel):
             int(atom_config.max_model_len), self.block_size, self._rope_max_row + 1
         )
 
-    def prepare_paged_block(
-        self,
-        attn_metadata,
-        block_tables,
-        block_positions,
-        slots,
-        ctx_lens,
-        allocated_pages,
-        scheduled_bs,
-        entry_tokens,
-    ) -> None:
-        del attn_metadata, block_tables
-        allocation = self._alloc_cap.apply(
-            allocated_pages,
-            scheduled_bs,
-            block_positions,
-            slots,
-            entry_tokens,
-        )
-        torch.minimum(ctx_lens, allocation, out=ctx_lens)
-
     def _target_aux_extract(self, target_layers, layer_ids):
         for layer_id in layer_ids:
             layer = target_layers[layer_id]

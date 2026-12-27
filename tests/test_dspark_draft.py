@@ -8,7 +8,8 @@
 - MiniMax-M3.1 DSpark's block-row tables, with one or several KV heads a
   rank, and the KV heads a rank holds at each TP
 - `DSparkDraftModel`'s default target sharing, block sampling, block
-  backbone and context-KV fan-out, and the draft layers' slot hand-off
+  backbone, paged block allocation cap and context-KV fan-out, and the draft
+  layers' slot hand-off
 - `draft_rope_kwargs`, the drafts' shared rope arguments, and the Kimi-K3 MLA
   draft's
 
@@ -66,6 +67,37 @@ def test_allocation_cap_masks_writes_past_each_rows_allocation(host_staging, uni
     alloc = cap.apply([0], 1, pos[:1], slots, unit)
     assert alloc.tolist() == [unit]
     assert slots.tolist() == [[30, 31, -1]]
+
+
+def test_default_prepare_paged_block_caps_the_block_at_the_allocation(
+    host_staging,
+):
+    """With an `_alloc_cap` (Kimi-K3 DSpark GQA, Muse, native DFlash2), the
+    base's `prepare_paged_block` drops the block's writes past each row's
+    allocation and caps `ctx_lens` at it; without one it leaves both alone."""
+    import torch
+
+    from atom.models.dspark_draft import AllocationCap
+
+    unit, T = 128, 3
+    pos = torch.tensor([[unit - 2, unit - 1, unit], [5, 6, 7], [1, 2, 3]])
+
+    def run(draft):
+        slots = torch.tensor([[10, 11, 12], [20, 21, 22], [-1, -1, -1]])
+        ctx = torch.tensor([unit + 1, 8, 1 + T], dtype=torch.int32)
+        draft.prepare_paged_block(None, None, pos, slots, ctx, [1, 2], 2, unit)
+        return slots.tolist(), ctx.tolist()
+
+    draft = _stub_draft()
+    assert run(draft) == (
+        [[10, 11, 12], [20, 21, 22], [-1, -1, -1]],
+        [unit + 1, 8, 1 + T],
+    )
+    draft._alloc_cap = AllocationCap(4, "cpu")
+    assert run(draft) == (
+        [[10, 11, -1], [20, 21, 22], [-1, -1, -1]],
+        [unit, 8, 1 + T],
+    )
 
 
 @pytest.mark.parametrize("heads", [1, 2, 4])
