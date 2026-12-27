@@ -971,7 +971,9 @@ def _kda_layer(model, calls, fused=False):
     w_in = torch.randn(4 * width + KDA_HEADS + KDA_DIM, HIDDEN)
     w_f, w_o = torch.randn(width, KDA_DIM), torch.randn(HIDDEN, width)
 
-    def run_kda(q, k, v, gate, beta, initial, cu_seqlens, final_state):
+    def run_kda(
+        q, k, v, gate, beta, initial, cu_seqlens, final_state, cu_seqlens_cpu=None
+    ):
         arguments = _logged(
             q=q,
             k=k,
@@ -1335,6 +1337,7 @@ def test_a_prefills_conv_map_spans_the_rows_the_step_runs(monkeypatch):
         total_tokens_num=5,
         total_tokens_num_decode=0,
         total_tokens_num_prefill=5,
+        num_scheduled_tokens=[3, 2],
     )
     # Published out to a padding request (`stage_prefill`).
     attn_metadata = SimpleNamespace(

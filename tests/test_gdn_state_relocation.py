@@ -737,3 +737,32 @@ def test_no_slot_regions_still_skips():
         )
         is True
     )
+
+
+@pytest.mark.parametrize(
+    "slots", [[3], [0, 2], [2, -1], [-1, 5], [-1, -1], [4, 4], [0, -1], []]
+)
+@pytest.mark.parametrize("no_wait", ["0", "1"])
+def test_a_prefill_parks_the_cursors_of_its_live_slots_only(
+    slots, no_wait, monkeypatch
+):
+    """A PAD entry (-1) parks no slot, whether some, all or none are live."""
+    monkeypatch.setenv("ATOM_GDN_PREFILL_NO_WAIT", no_wait)
+    cursor = torch.tensor([7, -1, 0, 3, 5, 9], dtype=torch.int32)
+    expected = cursor.clone()
+    for slot in slots:
+        if slot >= 0:
+            expected[slot] = -1
+    builder = SimpleNamespace(
+        non_spec_state_indices_tensor=SimpleNamespace(
+            gpu=torch.tensor([*slots, 1], dtype=torch.int32)
+        ),
+        model_runner=SimpleNamespace(replayssm_write_pos=cursor),
+        replayssm_cache_len=8,
+        replayssm_route=None,
+        replayssm_max_query_len=1,
+    )
+    GDNStateMixin._attach_replayssm(
+        builder, SimpleNamespace(), len(slots), is_prefill=True
+    )
+    assert torch.equal(cursor, expected)

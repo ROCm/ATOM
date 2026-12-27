@@ -1223,6 +1223,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # accepted-count padding, and advance the ReplaySSM record cursor, in one
     # launch instead of six. Same values. Read at builder construction.
     "ATOM_GDN_FUSED_SPEC_TAIL": lambda: _flag_env("ATOM_GDN_FUSED_SPEC_TAIL"),
+    # A linear-attention prefill's metadata is prepared without reading anything
+    # back from the device: replay cursors are parked by a scatter minimum
+    # instead of a masked index, checkpoint targets go up from pinned memory,
+    # and the KDA kernel wrapper gets the sequence bounds from the host. Same
+    # results. Off by default.
+    "ATOM_GDN_PREFILL_NO_WAIT": lambda: _flag_env("ATOM_GDN_PREFILL_NO_WAIT", "0"),
     # "fp32" | "fp16" | "bf16".  Storage dtype of the KDA temporal state pool,
     # whose per-token traffic dominates KDA decode; the recurrence itself
     # always accumulates in fp32.  fp16 over bf16 when narrowing: the state is

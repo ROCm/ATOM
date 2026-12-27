@@ -229,7 +229,7 @@ def call_builder(k3, targets, batch, monkeypatch, off_main=True):
     transfers, make_tensor = [], torch.tensor
 
     def record(values, **kwargs):
-        if "device" in kwargs:
+        if "device" in kwargs or "pin_memory" in kwargs:
             transfers.append(len(values))
         return make_tensor(values, **kwargs)
 

@@ -7,6 +7,7 @@ import logging
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
+from itertools import accumulate
 from typing import TYPE_CHECKING, ClassVar
 
 import numpy as np
@@ -149,6 +150,10 @@ class GDNAttentionMetadata:
     non_spec_query_start_loc: torch.Tensor | None = (
         None  # shape: [batch - num_spec_decodes + 1,]
     )
+    # A prefill's `non_spec_query_start_loc` on the host, for a kernel wrapper
+    # that plans from it: reading the device copy waits for all queued work.
+    # None unless ATOM_GDN_PREFILL_NO_WAIT is on.
+    non_spec_query_start_loc_cpu: torch.Tensor | None = None
 
     spec_state_indices_tensor: torch.Tensor | None = None  # shape: [batch, num_spec]
     # Optional read-side mapping: a state fork's source in column 0 (or, in the
@@ -1681,6 +1686,7 @@ class GDNStateMixin(PoolRowsMixin):
         if is_prefill:
             query_start_loc = query_start_loc[: num_prefills + 1]
         nums_dict, batch_ptr, token_chunk_offset_ptr = None, None, None
+        query_start_loc_cpu = None
 
         def state_indices(buffer):
             # The slots went up with the attention metadata
@@ -1702,6 +1708,11 @@ class GDNStateMixin(PoolRowsMixin):
             )
             spec_query_start_loc = None
             non_spec_query_start_loc = query_start_loc
+            if is_prefill and envs.ATOM_GDN_PREFILL_NO_WAIT:
+                query_start_loc_cpu = torch.tensor(
+                    [0, *accumulate(batch.num_scheduled_tokens[:num_prefills])],
+                    dtype=torch.int32,
+                )
             num_accepted_tokens = None
             spec_sequence_masks = None
             num_spec_decodes = 0
@@ -1788,6 +1799,7 @@ class GDNStateMixin(PoolRowsMixin):
             has_initial_state=has_initial_state,
             spec_query_start_loc=spec_query_start_loc,
             non_spec_query_start_loc=non_spec_query_start_loc,
+            non_spec_query_start_loc_cpu=query_start_loc_cpu,
             spec_state_indices_tensor=spec_state_indices_tensor,
             spec_state_indices_in_tensor=spec_state_indices_in_tensor,
             non_spec_state_indices_tensor=non_spec_state_indices_tensor,
@@ -1848,8 +1860,20 @@ class GDNStateMixin(PoolRowsMixin):
             # leave stale tail entries in the slice -- and a stale tail from a
             # decode step is PAD_SLOT_ID. index_fill_ would read that as "from
             # the end" and park a live, unrelated slot's cursor.
-            live = slot_idx[slot_idx >= 0].to(torch.int64)
-            write_pos.index_fill_(0, live, -1)
+            if not envs.ATOM_GDN_PREFILL_NO_WAIT:
+                live = slot_idx[slot_idx >= 0].to(torch.int64)
+                write_pos.index_fill_(0, live, -1)
+                return
+            # A minimum, not a masked index: the mask's row count would have to
+            # come back to the host, which waits for everything queued before
+            # it. -1 is the smallest cursor there is; a PAD minimizes slot 0
+            # with a value that changes nothing.
+            parked = torch.where(
+                slot_idx >= 0, -1, torch.iinfo(write_pos.dtype).max
+            ).to(write_pos.dtype)
+            write_pos.scatter_reduce_(
+                0, slot_idx.clamp(min=0).to(torch.int64), parked, reduce="amin"
+            )
             return
 
         if self._fork_slots:

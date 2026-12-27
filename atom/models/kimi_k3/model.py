@@ -1791,6 +1791,7 @@ class KimiKDAAttention(nn.Module):
         initial_state: torch.Tensor | None,
         cu_seqlens: torch.Tensor | None,
         output_final_state: bool,
+        cu_seqlens_cpu: torch.Tensor | None = None,
     ):
         return self._chunk_kda(
             q,
@@ -1801,6 +1802,7 @@ class KimiKDAAttention(nn.Module):
             initial_state=initial_state,
             cu_seqlens=cu_seqlens,
             output_final_state=output_final_state,
+            cu_seqlens_cpu=cu_seqlens_cpu,
         )
 
     def _chunk_kda(
@@ -1870,6 +1872,7 @@ class KimiKDAAttention(nn.Module):
             state_cache=ssm_state,
             state_indices=kda_metadata.non_spec_state_indices_tensor,
             has_initial_state=kda_metadata.has_initial_state,
+            cu_seqlens_cpu=getattr(kda_metadata, "non_spec_query_start_loc_cpu", None),
         )
         return out
 
@@ -1972,7 +1975,17 @@ class KimiKDAAttention(nn.Module):
             )
         else:
             kda_out, last_state = self._run_kda(
-                q, k, v, gate, beta, initial, query_start_loc, True
+                q,
+                k,
+                v,
+                gate,
+                beta,
+                initial,
+                query_start_loc,
+                True,
+                cu_seqlens_cpu=getattr(
+                    kda_metadata, "non_spec_query_start_loc_cpu", None
+                ),
             )
             head_states = last_state
         if route == "main":

@@ -598,11 +598,16 @@ class _KimiMLAGDNCommon(PageUnitGeometryMixin, GDNStateMixin):
             if split is not None:
                 rows.update(split.values)
         # One small metadata transfer; token-sized ranges are built on the device.
-        packed = torch.tensor(
-            [value for values in rows.values() for value in values],
-            dtype=torch.int32,
-            device=self.device,
-        )
+        flat = [value for values in rows.values() for value in values]
+        if envs.ATOM_GDN_PREFILL_NO_WAIT:
+            # Pinned: a pageable H2D waits for the stream.
+            packed = torch.tensor(
+                flat,
+                dtype=torch.int32,
+                pin_memory=torch.device(self.device).type == "cuda",
+            ).to(self.device, non_blocking=True)
+        else:
+            packed = torch.tensor(flat, dtype=torch.int32, device=self.device)
         result, offset = {}, 0
         for name, values in rows.items():
             result[name] = packed[offset : offset + len(values)]

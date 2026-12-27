@@ -583,7 +583,7 @@ def test_public_forward_reaches_the_prefill_and_checkpoint_writer(
     )
     calls = []
 
-    def run(q, k, v, gate, beta, initial, offsets, final):
+    def run(q, k, v, gate, beta, initial, offsets, final, cu_seqlens_cpu=None):
         calls.append((q.clone(), initial.clone(), offsets.clone()))
         assert final
         assert len(initial) + 1 == offsets.numel()
