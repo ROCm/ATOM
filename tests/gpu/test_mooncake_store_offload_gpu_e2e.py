@@ -232,6 +232,8 @@ def test_kv_round_trip_through_the_store(monkeypatch, layout, dwdp):
         )
         if layout == "m3":
             assert isinstance(worker._codec, DSV4PageSlotCodec)
+        # RDMA copies in place in HBM slots; TCP's slots are in host memory.
+        assert worker._in_place is bool(_RDMA_DEVICE)
         for cache in all_caches.values():
             for tensor in vars(cache).values():
                 if isinstance(tensor, torch.Tensor) and tensor.numel():

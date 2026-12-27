@@ -787,6 +787,11 @@ keeps the forward's stream unless `ATOM_STORE_SIDE_STREAM_COPY=1` opts it in,
 with a warning; `0` keeps M3.1-Flash there too. Aggregated DWDP, which also
 decodes, every other deployment and UMBP stay on the forward's stream.
 
+Over TCP a dense model that opts in gives up the kernels that pack into and
+unpack from the pinned host slots directly, several windows ahead: they run on
+the forward's stream only. Its copies are staged instead, with a wait per
+window. M3.1-Flash never uses those kernels.
+
 For a `--enable-dwdp` P/D prefill instance we recommend setting
 `OFFLOAD_COPY_WORKERS=2`, `OFFLOAD_LOAD_WORKERS=4` and
 `mooncake_store.load_pool_mib` 8192 explicitly; nothing sets them for you.
@@ -1124,7 +1129,8 @@ Runs in each TP-rank worker. It does the actual byte movement.
 - **`start_load_kv(metadata)`** — enqueues each load on `_load_executor` and each
   save on `_save_executor`. One CUDA event per step (`ProducerFence`), recorded on
   the dispatching stream, goes to every load and save of that step that needs it
-  (`producer_event`); a Store or UMBP KV load does not. A dense save thread waits for
+  (`producer_event`); a KV load that unpacks on the forward's stream (UMBP, and a
+  Store off side streams) does not. A dense save thread waits for
   it on the host before it reads KV, and forwards it through
   `engine.store(producer_event=...)` so `batched_from_gpu` orders its pack stream
   after the producing forward too. The load thread waits for it before it writes

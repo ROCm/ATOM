@@ -68,7 +68,7 @@ class Aggregate:
 # Engine process: a request's time in the parked-for-load state (park -> resume).
 PARKED = Aggregate("park")
 # TP worker processes (rank 0 logs): submit -> load thread starts; the thread's work; thread end -> completion
-# reported (unpacks run on the forward stream); submit -> completion reported.
+# reported; submit -> completion reported.
 LOAD_QUEUE = Aggregate("load_queue")
 LOAD_WORK = Aggregate("load_work")
 LOAD_TAIL = Aggregate("load_tail")

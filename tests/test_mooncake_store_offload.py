@@ -5160,6 +5160,29 @@ def _side_stream(worker):
     worker.STAGES_ON_FORWARD_STREAM = False
 
 
+@pytest.mark.parametrize("side", [False, True])
+def test_side_streams_never_unpack_host_slots_directly(
+    cluster, one_rank, monkeypatch, side
+):
+    """Over TCP a kernel may unpack a pinned host slot straight into KV blocks.
+    It takes no event, so only the forward's stream orders it."""
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_stream", object)
+    monkeypatch.setattr(
+        DenseKVByteCodec, "has_fused_chunk_major_staging", property(lambda _self: True)
+    )
+    worker = MooncakeStoreOffloadConnector(_registering_config())
+    if side:
+        _side_stream(worker)
+    try:
+        worker.register_kv_caches(_kv_caches(), num_blocks=8)
+        assert worker._pool.PINNED_HOST
+        assert worker._host_unpack is (not side)
+        assert (worker._load_reaper is None) is side
+    finally:
+        worker.close()
+
+
 def _dispatch_loads(worker, loads):
     metadata = LMCacheOffloadMetadata()
     for load in loads:

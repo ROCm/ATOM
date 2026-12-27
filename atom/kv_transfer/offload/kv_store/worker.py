@@ -674,6 +674,7 @@ class KVStoreOffloadConnector(DenseOffloadConnector):
         # kernel can read them directly (one launch per window, no GPU staging),
         # and every GPU access is on the forward's stream, so a load need not
         # wait for its unpacks: the forward enqueued after them sees the bytes.
+        # Never on side streams: this unpack takes no event.
         self._host_unpack = bool(
             pool.PINNED_HOST
             and self._forward_stream is not None
