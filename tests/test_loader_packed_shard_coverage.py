@@ -291,6 +291,48 @@ def test_a_missing_shard_the_module_has_a_slot_for_is_named(monkeypatch):
     ]
 
 
+class _SharedExpertGateModel(nn.Module):
+    """Qwen3.5's router rules: ``shared_expert_gate`` packs into ``gate``, a
+    name ``gate_up_proj`` contains too; no rule routes a checkpoint tensor
+    from ``shared_expert_gate`` into ``gate_up_proj``. The router's shard ids
+    are named here so that one wrongly expected would show."""
+
+    packed_modules_mapping: ClassVar[dict] = {
+        "gate_proj": ("gate_up_proj", 0),
+        "up_proj": ("gate_up_proj", 1),
+        ".gate.": (".gate.", "routed"),
+        "shared_expert_gate": ("gate", "shared"),
+    }
+
+    def __init__(self):
+        super().__init__()
+        self.layers = nn.ModuleList([nn.Module()])
+        self.layers[0].mlp = nn.Module()
+        _packed_parameter(self.layers[0].mlp, "gate", 2)
+        _packed_parameter(self.layers[0].mlp, "gate_up_proj", 2)
+
+
+def test_a_rule_routing_into_another_parameter_is_not_expected(monkeypatch):
+    model = _SharedExpertGateModel()
+    checkpoint = [
+        (f"layers.0.mlp.{name}.weight", torch.ones(1, 2))
+        for name in ("gate", "shared_expert_gate", "gate_proj", "up_proj")
+    ]
+
+    loaded, coverage = _load(model, checkpoint, monkeypatch)
+
+    assert loaded == set(_param_names(model))
+    assert loaded.missing_shards == {}
+    assert coverage is None
+
+    without_shared = [(n, t) for n, t in checkpoint if "shared" not in n]
+    loaded, _coverage = _load(_SharedExpertGateModel(), without_shared, monkeypatch)
+
+    assert unloaded_param_names(_param_names(model), loaded) == [
+        "layers.0.mlp.gate.weight (shard shared missing)"
+    ]
+
+
 class _PartlyQuantizedModel(nn.Module):
     """DeepSeek-V3.2's ``indexer.wk_weights_proj``: an FP8 ``wk`` ships a
     scale, the BF16 ``weights_proj`` beside it none."""
