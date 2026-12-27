@@ -63,6 +63,9 @@ class DFlash2Profile:
     # The widest block the checkpoint is published to serve; 0 is its
     # configured `block_size`.
     max_block_size: int = 0
+    # The model dtype the target's taps must carry, or None for any. The
+    # taps are read without a per-step check, so admission refuses another.
+    target_dtype: torch.dtype | None = None
 
     @property
     def target_architectures(self) -> tuple[str, ...]:
@@ -185,6 +188,8 @@ DFLASH2_PROFILES = (
         validated_tensor_parallel_sizes=(4,),
         allow_expert_parallel=False,
         allow_decode_context_parallel=False,
+        # The draft was trained on the bf16 mHC residual.
+        target_dtype=torch.bfloat16,
     ),
     DFlash2Profile(
         profile_id="glm53",
@@ -464,10 +469,24 @@ def validate_dflash2_admission(
     kv_transfer_config: object | None = None,
     draft_uses_mrope: bool = False,
     draft_is_multimodal: bool = False,
+    target_dtype: torch.dtype | None = None,
 ) -> DFlash2Profile:
     """Validate DFlash2 before framework model weights or caches are allocated:
-    the published profile the pair resolves to, on a deployment it serves."""
+    the published profile the pair resolves to, on a deployment it serves.
+
+    `target_dtype` is the dtype the target model runs in. A caller that leaves
+    it None checks the profile's `target_dtype` where it arms the taps (the
+    vLLM plugin's target, through `set_aux_hidden_state_layers`)."""
     profile = resolve_dflash2_profile(draft_config, target_config)
+    if (
+        profile.target_dtype is not None
+        and target_dtype is not None
+        and target_dtype != profile.target_dtype
+    ):
+        raise ValueError(
+            f"DFlash2 profile {profile.profile_id!r} requires a "
+            f"{profile.target_dtype} target, got {target_dtype}"
+        )
     proposal_count = int(num_speculative_tokens)
     if not 1 <= proposal_count <= dflash2_max_proposals(profile):
         raise ValueError(

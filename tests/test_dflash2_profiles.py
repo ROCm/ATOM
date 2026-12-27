@@ -8,6 +8,7 @@ from dataclasses import FrozenInstanceError
 from itertools import pairwise
 
 import pytest
+import torch
 
 from atom.spec_decode.dflash2_contract import (
     DFLASH2_PROFILES,
@@ -52,6 +53,22 @@ def test_profiles_name_family_neutral_draft_model_classes():
         for name, path in model_classes.items()
         if name != "kimi_k31_pro"
     )
+
+
+@pytest.mark.parametrize("profile_id", PROFILE_CASES)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, None])
+def test_admission_holds_a_target_to_its_profiles_tap_dtype(profile_id, dtype):
+    # GLM-5.3-Flash's taps are read with no per-step check, so admission
+    # refuses a target that would not carry the bf16 mHC residual its draft
+    # was trained on; every other profile, and a caller that checks the taps
+    # where it arms them (None), take any dtype.
+    draft, target = dflash2_profile_configs(profile_id)
+    if profile_id == "glm53_flash" and dtype is torch.float16:
+        with pytest.raises(ValueError, match="requires a torch.bfloat16 target"):
+            validate_dflash2_admission(draft, target, 3, target_dtype=dtype)
+        return
+    admitted = validate_dflash2_admission(draft, target, 3, target_dtype=dtype)
+    assert admitted.profile_id == profile_id
 
 
 @pytest.mark.parametrize("profile_id", PROFILE_CASES)
