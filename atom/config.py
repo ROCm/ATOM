@@ -1430,7 +1430,7 @@ _STANDALONE_DSPARK_ARCHS: frozenset[str] = frozenset(
         "DSparkMiniMaxDraftModel",
         "K3DSparkGQAModel",
         "K3DSparkGQASWAModel",
-        "DFlash2DraftModel",
+        DFLASH2_ARCHITECTURE,
     }
 )
 # Where the standalone drafts name each field ATOM reads, in lookup order:
