@@ -3224,6 +3224,9 @@ def test_non_mla_block_drafts_skip_the_csr_and_the_mla_plan(
         max_model_len=2 * block_size,
         block_size=block_size,
     )
+    # What `DSparkProposer.__init__` asks of the built draft: its constructor
+    # holds the allocation cap the block's `prepare_paged_block` reads.
+    draft.check_alloc_cap()
     p, _, _ = _paged_proposer(
         monkeypatch,
         max_model_len=2 * block_size,

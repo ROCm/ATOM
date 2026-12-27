@@ -714,8 +714,12 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         self.lm_head = None
 
         # `prepare_paged_block`'s buffers, sized here and allocated on its
-        # first call.
+        # first call; its per-request allocation is built here, as every
+        # non-MLA draft's must be (`check_alloc_cap`).
         self.max_num_seqs = atom_config.max_num_seqs
+        self._alloc_cap = AllocationCap(
+            int(atom_config.max_num_seqs), torch.get_default_device()
+        )
         self._bt16 = None
         # `_context_kv_weight`, built on first use (after the weights load)
         self._ctx_kv = None
@@ -877,7 +881,6 @@ class MiniMaxM3DSpark(DSparkDraftModel):
         """The first call is the warmup, ahead of any capture: these addresses
         are the ones every recording bakes in."""
         max_bs = self.max_num_seqs
-        self._alloc_cap = AllocationCap(max_bs, device)
         # One row of slack past the last request: `_window_rows` reads every
         # row as a P-wide window of this buffer.
         self._bt16_flat = torch.zeros(

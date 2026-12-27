@@ -125,9 +125,10 @@ def test_minimax_m31_dspark_caps_the_rows_but_not_ctx_lens(host_staging, heads):
     md = types.SimpleNamespace()
     block_tables = torch.tensor([[3, 0], [4, 5], [0, 0]], dtype=torch.int32)
     with atom_without_aiter() as load:
-        MiniMaxM3DSpark = load("atom.models.minimax_m3.dspark").MiniMaxM3DSpark
-        draft = MiniMaxM3DSpark.__new__(MiniMaxM3DSpark)
+        m3_dspark = load("atom.models.minimax_m3.dspark")
+        draft = m3_dspark.MiniMaxM3DSpark.__new__(m3_dspark.MiniMaxM3DSpark)
         draft.max_num_seqs, draft._bt16 = 4, None
+        draft._alloc_cap = m3_dspark.AllocationCap(4, "cpu")
         draft.sliding_window = 0
         draft.kv_heads_per_rank = heads
         draft.prepare_paged_block(md, block_tables, pos, slots, ctx, [1, 2], 2, 128)
@@ -192,6 +193,7 @@ def test_minimax_m31_dspark_rows_per_kv_head(host_staging, window, heads):
     def run(heads):
         draft = m3_dspark.MiniMaxM3DSpark.__new__(m3_dspark.MiniMaxM3DSpark)
         draft.max_num_seqs, draft._bt16 = 4, None
+        draft._alloc_cap = m3_dspark.AllocationCap(4, "cpu")
         draft.sliding_window = window
         draft.kv_heads_per_rank = heads
         pos = torch.tensor([[126, 127, 128], [5, 6, 7], [1, 2, 3]])
