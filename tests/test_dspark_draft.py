@@ -22,6 +22,7 @@ import types
 
 import pytest
 from aiter_stub import atom_without_aiter
+from dspark_backbone_stubs import backbone_stub
 
 
 @pytest.fixture
@@ -386,48 +387,6 @@ def _old_gqa_block_backbone(self, input_ids, positions, num_draft):
     return hidden
 
 
-def _backbone_stub(rope_positions, ops, hidden=8, vocab=13, n_layers=3):
-    """A `DSparkDraftModel` on small random modules that log every call, in
-    order, with copies of what each was handed."""
-    import torch
-
-    from atom.models.dspark_draft import DSparkDraftModel
-
-    def snap(t):
-        return None if t is None else t.clone()
-
-    class _Embed(torch.nn.Embedding):
-        def forward(self, ids):
-            ops.append(("embed", snap(ids)))
-            return super().forward(ids)
-
-    class _Layer(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.proj = torch.nn.Linear(hidden, hidden)
-
-        def forward(self, positions, hidden_states, residual):
-            ops.append(("layer", snap(positions), snap(hidden_states), snap(residual)))
-            residual = hidden_states if residual is None else hidden_states + residual
-            rope = positions[:, None].float().cos()
-            return self.proj(residual) * rope, residual
-
-    class _Norm(torch.nn.Module):
-        def forward(self, hidden_states, residual):
-            ops.append(("final_norm", snap(hidden_states), snap(residual)))
-            x = hidden_states + residual
-            return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6), x
-
-    attrs = {} if rope_positions is None else {"rope_positions": rope_positions}
-    draft = type("StubDraft", (DSparkDraftModel,), attrs)()
-    draft.noise_token_id = vocab - 1
-    draft._rope_max_row = 29
-    draft.embed_tokens = _Embed(vocab, hidden)
-    draft.layers = torch.nn.ModuleList(_Layer() for _ in range(n_layers))
-    draft.final_norm = _Norm()
-    return draft
-
-
 def _clamp_at_the_rope_row(self, positions):
     return positions.clamp(max=self._rope_max_row)
 
@@ -435,12 +394,12 @@ def _clamp_at_the_rope_row(self, positions):
 def check_the_default_block_backbone(rope_positions, old_body):
     """Op for op and bit for bit: the same calls on the same inputs in the same
     order, and the same output, as the per-draft body it replaces. The draft
-    is `_backbone_stub` with `rope_positions` as its hook (None: no hook)."""
+    is `backbone_stub` with `rope_positions` as its hook (None: no hook)."""
     import torch
 
     torch.manual_seed(0)
     ops = []
-    draft = _backbone_stub(rope_positions, ops)
+    draft = backbone_stub(rope_positions, ops)
     bs, T = 3, 4
     input_ids = torch.randint(0, 12, (bs,))
     positions = torch.randint(0, 40, (bs * T,))
