@@ -4,8 +4,13 @@
 
 """gfx950 benchmark for fused DFlash2 KV materialization versus ATOM/AIter ops.
 
-Run this entrypoint on gfx950; it prints one JSON line per cell. The checked-in
-result is `dflash2_kv_write_gfx950.md` with its raw `dflash2_kv_write_gfx950.jsonl`.
+Usage, on gfx950::
+
+    python benchmarks/dflash2_kv_write.py --warmup 50 --iterations 200
+    python benchmarks/dflash2_kv_write.py --list   # the cells, without timing
+
+It prints one JSON line per cell. The checked-in result is
+`dflash2_kv_write_gfx950.md` with its raw `dflash2_kv_write_gfx950.jsonl`.
 """
 
 from __future__ import annotations
