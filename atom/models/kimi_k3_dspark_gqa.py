@@ -319,6 +319,8 @@ class KimiK3DSparkGQA(DSparkDraftModel):
     # The base `_sample_block` hands the binding to the head's `sample_block`,
     # so `DSparkProposer` may arm lossless speculative sampling here.
     supports_lossless_draft = True
+    # Sampled drafts verify as one block (SA golden curve probabilistic-block; opt/ALGATE REPORT section 1).
+    lossless_block_verify = True
     decoder_layer_cls = KimiK3DSparkGQADecoderLayer
 
     packed_modules_mapping: ClassVar[dict[str, tuple]] = {
