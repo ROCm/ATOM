@@ -912,9 +912,10 @@ class DSparkDraftModel(nn.Module):
         By default, the standalone drafts' block: ``[anchor, MASK, ...]`` of
         width T embedded, every layer over ``rope_positions(positions)`` (the
         ``[B*T]`` form), then ``final_norm``. Returns ``[B*T, hidden]``, flat,
-        which is what the LM head takes. A flavor whose block differs (V4,
-        V4.1) overrides this; DFlash2 widens it by the anchor's row through
-        ``embed_block`` and drops that row from what this returns.
+        which is what the LM head takes, T = ``num_draft`` the block's width,
+        the anchor's row among them. A flavor whose block differs (V4, V4.1)
+        overrides this; DFlash2 runs it over its ``block_size`` rows and drops
+        the anchor's row, which drafts nothing there, from what it returns.
 
         T positions in, T draft tokens out, the convention vLLM and SGLang use.
         (dflash.py's standalone ``spec_generate`` demo slices
@@ -954,11 +955,12 @@ class DSparkDraftModel(nn.Module):
         `MiniMaxM3DSpark.build_block_metadata`)."""
         raise NotImplementedError(type(self).__name__)
 
-    def embed_block(self, input_ids: torch.Tensor, num_draft: int) -> torch.Tensor:
+    def embed_block(self, input_ids: torch.Tensor, block_width: int) -> torch.Tensor:
         """The default ``block_backbone``'s embedded block: ``[anchor, MASK,
-        ...]`` of width ``num_draft`` per request, ``[B*T, hidden]``."""
+        ...]``, ``block_width`` rows per request, the anchor's included,
+        ``[B * block_width, hidden]``."""
         bs = input_ids.shape[0]
-        draft_ids = input_ids.new_full((bs, num_draft), self.noise_token_id)
+        draft_ids = input_ids.new_full((bs, block_width), self.noise_token_id)
         draft_ids[:, 0] = input_ids
         return self.embed_tokens(draft_ids.view(-1))
 
