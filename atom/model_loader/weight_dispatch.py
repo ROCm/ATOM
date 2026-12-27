@@ -36,8 +36,13 @@ _PLAIN_FLOAT_DTYPES = frozenset({torch.float32, torch.bfloat16, torch.float16})
 # Where a load leaves a parameter's (runtime name, checkpoint name), for its
 # messages: no part of the weights.
 LOAD_NAMES_ATTR = "_atom_load_names"
-# A routed MoE expert's tensors and parameters: the packed rules leave them to
-# the expert paths.
+# A routed MoE expert's checkpoint tensors: the packed rules leave them to the
+# expert paths (`WeightDispatcher._packed_targets`). Module-name substrings, as
+# the model's expert mapping cannot say it: the packed rules run first, before
+# any expert path; `get_expert_mapping` names checkpoint name parts
+# (``experts.0.gate_proj.``), not every expert tensor, and the models without
+# it (the merged path, `extract_expert_target_and_id`; the fused-expert format,
+# told only from the first stacked tensor) route expert tensors too.
 _ROUTED_EXPERT_MARKERS = ("mlp.experts.", "ffn.experts.", "block_sparse_moe.experts.")
 
 logger = logging.getLogger("atom")
@@ -237,46 +242,49 @@ class WeightDispatcher:
         it, with nothing to write: the search stops there rather than falling
         through to the expert paths, which is what the original `break` did.
         """
-        for k in self.packed_modules_mapping:
-            # We handle the experts below in expert_params_mapping
-            if (
-                any(marker in name for marker in _ROUTED_EXPERT_MARKERS)
-                and name not in self.params_dict
-            ):
+        targets = self._packed_targets(name)
+        if targets is None:
+            return None
+        writes, dropped = [], []
+        for param_name, shard_id in targets:
+            # FIXME output_scale has a value, so accuracy is incorrect. this should be loaded and used in llfp4.
+            if "output_scale" in param_name:
                 continue
-            if k not in name:
-                continue
-            packed_value = self.packed_modules_mapping[k]
-            writes, dropped = [], []
-            # Handle both tuple (fuse parameter) and list (shard parameter)
-            if isinstance(packed_value, list):
-                # Checkpoint has fused weight, split into separate params
-                for shard_idx, target_name in enumerate(packed_value):
-                    param_name = name.replace(k, target_name)
-                    if "output_scale" in param_name:
-                        continue
-                    param = self._find_parameter(param_name)
-                    if param is None:
-                        dropped.append(param_name)
-                    else:
-                        writes.append(
-                            Write(param_name, param, "packed", shard_id=shard_idx)
-                        )
+            param = self._find_parameter(param_name)
+            if param is None:
+                dropped.append(param_name)
             else:
-                # Checkpoint has separate weights, load into fused param
-                v, shard_id = packed_value
-                param_name = name.replace(k, v)
-                # FIXME output_scale has a value, so accuracy is incorrect. this should be loaded and used in llfp4.
-                if "output_scale" not in param_name:
-                    param = self._find_parameter(param_name)
-                    if param is None:
-                        dropped.append(param_name)
-                    else:
-                        writes.append(
-                            Write(param_name, param, "packed", shard_id=shard_id)
-                        )
-            return Route(writes=tuple(writes), dropped=tuple(dropped))
-        return None
+                writes.append(Write(param_name, param, "packed", shard_id=shard_id))
+        return Route(writes=tuple(writes), dropped=tuple(dropped))
+
+    def _packed_targets(self, name: str) -> tuple[tuple[str, Any], ...] | None:
+        """The ``(parameter name, shard id)`` pairs the packed rule claiming
+        the checkpoint tensor *name* routes it to, or None where no rule
+        claims it: the first `packed_modules_mapping` key in *name*, none for a
+        routed expert's tensor that is not itself a parameter (the expert
+        paths load those, `_ROUTED_EXPERT_MARKERS`). A tuple rule packs the
+        tensor into one parameter as its shard; a list rule splits a fused
+        tensor into one parameter a shard. The one routing decision of the
+        packed rules: `_route_packed` writes it, `_expected_shards` inverts
+        it."""
+        if (
+            any(marker in name for marker in _ROUTED_EXPERT_MARKERS)
+            and name not in self.params_dict
+        ):
+            return None
+        rule = next((k for k in self.packed_modules_mapping if k in name), None)
+        if rule is None:
+            return None
+        packed_value = self.packed_modules_mapping[rule]
+        if isinstance(packed_value, list):
+            # Checkpoint has fused weight, split into separate params
+            return tuple(
+                (name.replace(rule, target_name), shard_idx)
+                for shard_idx, target_name in enumerate(packed_value)
+            )
+        # Checkpoint has separate weights, load into fused param
+        target_name, shard_id = packed_value
+        return ((name.replace(rule, target_name), shard_id),)
 
     # ── expert paths ──────────────────────────────────────────────────────
 
@@ -476,16 +484,13 @@ class WeightDispatcher:
     def _expected_shards(self, param_name: str) -> frozenset:
         """The shard ids a checkpoint that ships `param_name` shard by shard
         must supply: those of the `packed_modules_mapping` rules that route a
-        checkpoint name into it (the first rule matching that name, as
-        `_route_packed` picks), among the ones its module has a slot for
-        (`_shard_slots`). Empty for a routed expert's parameter, which a rank
-        under expert parallelism loads only some experts of, and for any
-        parameter but a weight: a scale ships only for the shards that are
-        quantized (DeepSeek-V3.2's and GLM-5's FP8 ``indexer.wk`` beside the
-        BF16 ``weights_proj``, both in ``indexer.wk_weights_proj``)."""
-        if param_name.rpartition(".")[2] != "weight" or any(
-            marker in param_name for marker in _ROUTED_EXPERT_MARKERS
-        ):
+        checkpoint name into it (`_packed_targets`, the routing itself, so
+        never a routed expert's tensor), among the ones its module has a slot
+        for (`_shard_slots`). Empty for any parameter but a weight: a scale
+        ships only for the shards that are quantized (DeepSeek-V3.2's and
+        GLM-5's FP8 ``indexer.wk`` beside the BF16 ``weights_proj``, both in
+        ``indexer.wk_weights_proj``)."""
+        if param_name.rpartition(".")[2] != "weight":
             return frozenset()
         expected = set()
         for source, target in self.packed_modules_mapping.items():
@@ -495,13 +500,7 @@ class WeightDispatcher:
             if shard_id is None or target_name not in param_name:
                 continue
             ckpt_name = param_name.replace(target_name, source)
-            first_rule = next(
-                (k for k in self.packed_modules_mapping if k in ckpt_name), None
-            )
-            if (
-                first_rule == source
-                and ckpt_name.replace(source, target_name) == param_name
-            ):
+            if (param_name, shard_id) in (self._packed_targets(ckpt_name) or ()):
                 expected |= _shard_ids(shard_id)
         try:
             module = self.model.get_submodule(param_name.rpartition(".")[0])
