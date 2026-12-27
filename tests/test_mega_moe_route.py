@@ -216,7 +216,10 @@ def runtime(monkeypatch):
             global_num_experts=experts,
         )
 
-    stub_module("aiter", ActivationType=SimpleNamespace(Silu="silu", Swiglu="swiglu"))
+    stub_module(
+        "aiter",
+        ActivationType=SimpleNamespace(Silu="silu", Swiglu="swiglu", Situv2="situv2"),
+    )
 
     state.run = run
     state.forward = forward
@@ -664,3 +667,53 @@ def test_a_moe_method_asks_its_fused_experts_for_the_decode_tile(runtime):
     runtime.forward(method.fused_experts, _context(64))
     assert method.decode_m_tile(64, dp_size=8) == 64
     assert _events(runtime, "m_tile") == [(LARGE_CAPACITY, 64, 64)]
+
+
+def _call(backend, rows, **kwargs):
+    """One call of ``backend`` on ``rows`` rows, rank 0 of 8."""
+    return backend(
+        hidden_states=torch.zeros(rows, 8, dtype=torch.bfloat16),
+        topk_weights=torch.ones(rows, 6, dtype=torch.float32),
+        topk_ids=torch.zeros(rows, 6, dtype=torch.int64),
+        global_num_experts=384,
+        **kwargs,
+    )
+
+
+def test_situv2_experts_build_with_their_betas(runtime):
+    # Kimi-K3's SiTUv2 experts: the instance is built with act "situv2" and the
+    # layer's betas; a SiLU layer passes no betas (the upstream build).
+    layer = _layer()
+    layer.activation = "situv2"
+    layer.activation_situ_beta, layer.activation_situ_linear_beta = 4, 25
+    runtime.forward_context.context = _context(64)
+    _call(_backend(layer), 64, activation="situv2")
+    runtime.forward(_backend(_layer(layer_id=1)), _context(64))
+
+    situ, silu = (m.kwargs for m in mega._MEGA_CACHE.values())
+    assert (situ["act"], situ["situ_beta"], situ["situ_linear_beta"]) == (
+        "situv2",
+        4.0,
+        25.0,
+    )
+    assert silu["act"] == "silu" and "situ_beta" not in silu
+
+
+def test_k3_row_tail_runs_a_ranks_own_rows(runtime, monkeypatch):
+    # ATOM_MEGA_ROW_TAIL (DCP8 attention, EP8 MegaMoE): each rank sends its own
+    # rows of a TP step, so the capacity is ceil(capacity / 8) as a power of
+    # two and the route is picked by local_rows (the same on every rank), not
+    # by the step's rows.
+    monkeypatch.setenv("ATOM_MEGA_ROW_TAIL", "1")
+    backend = mega.MegaFusedExperts(runtime.layer, model_dim=8, inter_dim=8, mtpr=3000)
+    runtime.forward_context.context = _context(512)
+    _call(backend, 64, local_rows=64)
+
+    assert _built(runtime) == [512]
+    assert _events(runtime, "hint") == [64]
+    # A call outside the row tail would have its routed sum added once per rank.
+    with pytest.raises(RuntimeError, match="row tail"):
+        _call(backend, 64)
+    monkeypatch.delenv("ATOM_MEGA_ROW_TAIL")
+    with pytest.raises(RuntimeError, match="row tail"):
+        _call(_backend(runtime.layer), 64, local_rows=64)

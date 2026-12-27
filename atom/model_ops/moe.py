@@ -2977,6 +2977,9 @@ class MegaMxfp4MoEMethod(Mxfp4MoEMethod):
         layer.w2_weight.data = torch.empty(
             0, dtype=layer.w2_weight.dtype, device=layer.w2_weight.device
         )
+        if envs.ATOM_MEGA_FREE_RAW_SCALES:
+            for scale in (layer.w13_weight_scale, layer.w2_weight_scale):
+                scale.data = torch.empty(0, dtype=scale.dtype, device=scale.device)
         logger.info("Prepared MegaMoE weights for fused MoE layer")
 
     def routed_expert_copies(self, layer: torch.nn.Module) -> dict[str, torch.Tensor]:

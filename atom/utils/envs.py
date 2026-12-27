@@ -660,6 +660,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "ATOM_MEGA_MOE_QUANT": lambda: os.getenv("ATOM_MEGA_MOE_QUANT", "auto")
     .strip()
     .lower(),
+    # Kimi-K3.1 decode hybrid: EP MegaMoE with one DP rank under TP attention.
+    # Every call comes from the plugin's K3 row tail with each rank's own rows
+    # (MegaFusedExperts' local_rows); any other call raises.
+    "ATOM_MEGA_ROW_TAIL": lambda: os.getenv("ATOM_MEGA_ROW_TAIL", "0") == "1",
+    # Free the raw MXFP4 weight scales once MegaMoE built its own copies (the
+    # raw weights are freed always): HBM for KV.
+    "ATOM_MEGA_FREE_RAW_SCALES": lambda: (
+        os.getenv("ATOM_MEGA_FREE_RAW_SCALES", "0") == "1"
+    ),
     "ATOM_MLA_PAGE_SIZE": lambda: int(os.getenv("ATOM_MLA_PAGE_SIZE", "1")),
     # Match SGLang's gfx950 prefill fast path, with or without a cached prefix:
     # cast Q/K/V to FP8 and use AITER's head-dim-256 per-tensor FMHA kernel.

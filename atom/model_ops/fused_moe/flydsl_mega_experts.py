@@ -51,6 +51,7 @@ from typing import NamedTuple
 import torch
 
 from atom.plugin import is_plugin_mode
+from atom.utils import envs
 
 logger = logging.getLogger("atom")
 
@@ -98,11 +99,15 @@ def mega_swiglu_limit(layer) -> float:
 
 def mega_act(layer) -> str:
     """The GEMM1 activation a Mega instance for ``layer`` is built with:
-    ``"swigluoai"`` for SwiGLU-OAI experts, else ``"silu"``."""
+    ``"swigluoai"`` for SwiGLU-OAI experts, ``"situv2"`` for SiTUv2 ones
+    (Kimi-K3), else ``"silu"``."""
     from aiter import ActivationType
 
-    if getattr(layer, "activation", None) == ActivationType.Swiglu:
+    activation = getattr(layer, "activation", None)
+    if activation == ActivationType.Swiglu:
         return "swigluoai"
+    if activation == ActivationType.Situv2:
+        return "situv2"
     return "silu"
 
 
@@ -390,8 +395,11 @@ def mega_route(
     act: str = "silu",
     combine_wire: str = "auto",
     quant: str = "a8w4",
+    row_tail: bool = False,
 ) -> MegaRoute:
-    """Build ``layer``'s instance and fix its route."""
+    """Build ``layer``'s instance and fix its route. ``row_tail``
+    (ATOM_MEGA_ROW_TAIL): each rank sends only its own rows of a TP step,
+    ceil(mtpr / world) of them, so the capacity is that, a power of two."""
     from aiter.dist.parallel_state import get_ep_group
 
     if not hasattr(layer, "_mega_w1"):
@@ -402,6 +410,8 @@ def mega_route(
     # what initializes the mori symmetric shmem heap.
     am = get_ep_group().device_communicator.all2all_manager
     rank, world = int(am.rank), int(am.world_size)
+    if row_tail:
+        mtpr = 1 << (-(-mtpr // world) - 1).bit_length()
     key_args = {
         "rank": rank,
         "world_size": world,
@@ -414,6 +424,13 @@ def mega_route(
         "act": act,
         "combine_wire": combine_wire,
     }
+    if act == "situv2":
+        # The layer's betas; a SiTUv2 layer without them raises (AITER's
+        # defaults would change its numerics silently).
+        key_args["situ"] = (
+            float(layer.activation_situ_beta),
+            float(layer.activation_situ_linear_beta),
+        )
     # Built at the first forward, whatever it is (prefill, profiling): the
     # construction has symmetric allocations and barriers, so every rank must
     # build it in the same call.
@@ -522,8 +539,9 @@ def _mega_cache_key(
     swiglu_limit,
     act="silu",
     combine_wire="auto",
+    situ=None,
 ):
-    # act, swiglu_limit and combine_wire belong in the key: aiter bakes the
+    # act (with SiTUv2's betas), swiglu_limit and combine_wire belong in the key: aiter bakes the
     # activation and its clamp into the GEMM1 kernel at trace time (gemm_util.py
     # `if self._swiglu_limit <= 0`) and the wire into the routes it builds, so
     # two layers that differ in any cannot share one instance. Without them in
@@ -541,6 +559,7 @@ def _mega_cache_key(
         swiglu_limit,
         act,
         combine_wire,
+        situ,
     )
 
 
@@ -557,6 +576,7 @@ def get_or_build_mega_moe(
     swiglu_limit,
     act="silu",
     combine_wire="auto",
+    situ=None,
     w1,
     w1_scale,
     w2,
@@ -574,6 +594,7 @@ def get_or_build_mega_moe(
         swiglu_limit=swiglu_limit,
         act=act,
         combine_wire=combine_wire,
+        situ=situ,
     )
     m = _MEGA_CACHE.get(key)
     if m is None:
@@ -606,6 +627,12 @@ def get_or_build_mega_moe(
                 act=act,
                 large_m_state_slots=_mega_layer_slots(),
                 combine_wire=combine_wire,
+                # SiTUv2's (beta, linear_beta), only for SiTUv2.
+                **(
+                    {}
+                    if situ is None
+                    else {"situ_beta": situ[0], "situ_linear_beta": situ[1]}
+                ),
             )
         _MEGA_CACHE[key] = m
         if rank == 0:
@@ -643,10 +670,12 @@ def run_mega_moe(
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
     route: MegaRoute,
+    local_rows: int | None = None,
 ) -> torch.Tensor:
     """Replace EP experts with MegaMoEV2. x: [tokens, model_dim] bf16 (this rank's
     local tokens, pre-dispatch). topk_ids: global (physical) expert ids. Returns
-    [tokens, model_dim] bf16. ``route``: the layer's `mega_route`."""
+    [tokens, model_dim] bf16. ``route``: the layer's `mega_route`.
+    ``local_rows``: a K3 row-tail call's rows a rank, the same on every rank."""
     mtpr = route.mtpr
 
     run_tokens = int(x.shape[0])
@@ -668,10 +697,14 @@ def run_mega_moe(
     from atom.utils.forward_context import get_forward_context
     from atom.utils.tbo.ubatching import tbo_active, tbo_exclusive
 
-    max_tokens = _max_tokens_hint(
-        get_forward_context(),
-        mtpr=mtpr,
-        pcp_merge=layer.moe_parallel_config.pcp_merge,
+    max_tokens = (
+        _max_tokens_hint(
+            get_forward_context(),
+            mtpr=mtpr,
+            pcp_merge=layer.moe_parallel_config.pcp_merge,
+        )
+        if local_rows is None
+        else local_rows
     )
     if mega.large_m_available:
         # The weights are bound above; select this layer's protocol slot.
@@ -758,6 +791,7 @@ class MegaFusedExperts:
         self._mtpr = mtpr
         self._quant = quant
         self._route: MegaRoute | None = None
+        self._row_tail = envs.ATOM_MEGA_ROW_TAIL
 
     def __call__(
         self,
@@ -772,9 +806,20 @@ class MegaFusedExperts:
         apply_router_weight_on_input: bool = False,
         expert_map: torch.Tensor | None = None,
         x_scale: torch.Tensor | None = None,
+        local_rows: int | None = None,
         **_ignored,
     ) -> torch.Tensor:
         from aiter import ActivationType
+
+        if (local_rows is not None) != self._row_tail:
+            # One DP rank: every rank holds the same rows outside the row tail,
+            # so the TP reduce after the experts would add each routed sum once
+            # per rank.
+            raise RuntimeError(
+                "MegaMoE under TP attention (ATOM_MEGA_ROW_TAIL=1) runs only on "
+                "the Kimi-K3 row tail's local_rows, and local_rows only there "
+                f"(local_rows={local_rows}, ATOM_MEGA_ROW_TAIL={int(self._row_tail)})"
+            )
 
         # The method declares no routed-rows wire: MegaMoE quantizes bf16 rows.
         assert x_scale is None, "MegaMoE takes bf16 rows, not pre-quantized ones"
@@ -782,10 +827,11 @@ class MegaFusedExperts:
             raise NotImplementedError(
                 "mega does not support apply_router_weight_on_input=True"
             )
-        acts = {ActivationType.Silu: "silu", ActivationType.Swiglu: "swigluoai"}
+        acts = (ActivationType.Silu, ActivationType.Swiglu, ActivationType.Situv2)
         if activation is not None and activation not in acts:
             raise NotImplementedError(
-                f"mega runs SiLU or SwiGLU-OAI gating; got activation={activation}"
+                "mega runs SiLU, SwiGLU-OAI or SiTUv2 gating; "
+                f"got activation={activation}"
             )
         # w1/w2 are the emptied AITER staging buffers -- mega reads layer._mega_*.
         # expert_map is intentionally unused: Mega consumes backend dispatch ids,
@@ -815,9 +861,15 @@ class MegaFusedExperts:
                 act=mega_act(self._layer),
                 combine_wire=mega_combine_wire(self._layer),
                 quant=self._quant,
+                row_tail=self._row_tail,
             )
         return run_mega_moe(
-            self._layer, hidden_states, topk_weights, topk_ids, route=route
+            self._layer,
+            hidden_states,
+            topk_weights,
+            topk_ids,
+            route=route,
+            **({} if local_rows is None else {"local_rows": local_rows}),
         )
 
     def decode_m_tile(self, rows_per_rank: int, *, dp_size: int) -> int | None:

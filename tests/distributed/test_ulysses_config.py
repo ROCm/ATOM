@@ -159,6 +159,19 @@ def test_mega_moe_backend_needs_distinct_rows_per_expert_parallel_rank(
         Config._init_moe_backend(config)
 
 
+def test_mega_moe_under_tp_attention_on_the_k3_row_tail(monkeypatch):
+    # ATOM_MEGA_ROW_TAIL: the Kimi-K3 row tail hands each rank its own rows
+    # (the DCP8 + EP8 decode hybrid); MegaFusedExperts refuses any other call.
+    monkeypatch.setenv("ATOM_MEGA_ROW_TAIL", "1")
+    config = atom_config_double(
+        moe_backend="mega",
+        enable_expert_parallel=True,
+        tensor_parallel_size=8,
+        enable_dp_attention=False,
+    )
+    Config._init_moe_backend(config)
+
+
 def test_minimax_m3_serves_text_only_under_sp():
     config = atom_config_double(
         sequence_parallel_size=4,

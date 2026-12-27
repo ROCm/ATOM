@@ -3236,8 +3236,13 @@ class Config:
             )
         # MegaMoE returns each rank the full routed sum of its own rows. Under TP
         # attention every rank holds the same rows, and the MoE's TP all-reduce
-        # would add that sum once per rank.
-        if self.tensor_parallel_size > 1 and not self.enable_dp_attention:
+        # would add that sum once per rank. ATOM_MEGA_ROW_TAIL: the Kimi-K3 row
+        # tail hands each rank its own rows; run_mega_moe raises on any other call.
+        if (
+            self.tensor_parallel_size > 1
+            and not self.enable_dp_attention
+            and not envs.ATOM_MEGA_ROW_TAIL
+        ):
             raise ValueError(
                 "moe_backend='mega' needs distinct rows on each expert-parallel "
                 "rank; pass --enable-dp-attention with -tp > 1"
