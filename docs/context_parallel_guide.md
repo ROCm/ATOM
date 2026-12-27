@@ -717,8 +717,10 @@ DCP composes with **MTP** (`--method mtp`) on dense MLA and sparse / DSA,
 so decode runs with query length `q > 1`. That is where DCP's round-robin
 sharding starts to matter: whenever such a decode is **causal**, its mask has
 to be expressed on global token positions rather than rank-local ones. MTP is
-causal and needs that treatment; DSpark and DFlash profiles declare their
-block-attention and state-synchronization requirements explicitly.
+causal and needs that treatment. DSpark's draft block is bidirectional and
+skips it. The Kimi-K3.1-Pro DFlash2 draft keeps its KV in a pool of its own
+outside the DCP group (`DFlash2Model.kv_pool_spec`), so its block-causal draft
+attention never reads the round-robin-sharded target pool.
 
 ### MTP (dense MLA and sparse / DSA)
 

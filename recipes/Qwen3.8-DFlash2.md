@@ -165,10 +165,6 @@ active` confirms that the lossless verifier ran. The vLLM path exposes its
 SpecDecoding metrics; confirm nonzero proposed and accepted drafts and its mean
 acceptance length there.
 
-A sampled native validation run with the public Qwen3.8 target and DFlash2
-checkpoint recorded 292 accepted drafts from 1,981 proposals (14.74% overall)
-and an average 2.0318 committed tokens per forward at `S=7`.
-
 Through the vLLM plugin at `S=3` (TP1, gsm8k 5-shot, greedy, bf16 KV cache),
 three runs on MI350X recorded 0.8736 overall acceptance and per-position
 0.941-0.942, 0.875 and 0.803-0.804, with gsm8k flexible-extract 0.725-0.729.
