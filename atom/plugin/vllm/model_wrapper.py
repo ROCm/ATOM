@@ -45,7 +45,6 @@ from atom.plugin.vllm.eagle3_aux_layers import resolve_eagle3_aux_hidden_state_l
 
 logger = logging.getLogger("atom")
 
-
 # vLLM 0.29 resolves the MTP draft of DSA-family targets (``deepseek_v32``,
 # ``glm_moe_dsa``, i.e. DeepSeek-V3.2 and GLM-5.x) to "DeepseekV32MTPModel";
 # 0.28 called the very same draft block "DeepSeekMTPModel". Both names map onto
@@ -1171,7 +1170,7 @@ class ATOMModelBase(nn.Module, VllmModel, SupportsQuant, SupportsPP):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
         **model_kwargs,
-    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+    ) -> torch.Tensor | IntermediateTensors:
         if not self.pp_group.is_first_rank:
             assert intermediate_tensors is not None
             input_ids = None

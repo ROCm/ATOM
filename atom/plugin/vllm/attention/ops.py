@@ -1,3 +1,5 @@
+from typing import Optional
+
 import torch
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 
@@ -17,13 +19,13 @@ def _get_layer_context(layer_name: str):
 
 def atom_vllm_mha_attention_fake(
     query: torch.Tensor,
-    key: torch.Tensor | None,
-    value: torch.Tensor | None,
+    key: Optional[torch.Tensor],
+    value: Optional[torch.Tensor],
     kv_cache: torch.Tensor,
     layer_name: str,
-    positions: torch.Tensor | None = None,
-    q_scale: torch.Tensor | None = None,
-    qkv: torch.Tensor | None = None,
+    positions: Optional[torch.Tensor] = None,
+    q_scale: Optional[torch.Tensor] = None,
+    qkv: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     return torch.empty_like(query).contiguous()
 
@@ -35,13 +37,13 @@ def atom_vllm_mha_attention_fake(
 )
 def atom_vllm_mha_attention(
     query: torch.Tensor,
-    key: torch.Tensor | None,
-    value: torch.Tensor | None,
+    key: Optional[torch.Tensor],
+    value: Optional[torch.Tensor],
     kv_cache: torch.Tensor,
     layer_name: str,
-    positions: torch.Tensor | None = None,
-    q_scale: torch.Tensor | None = None,
-    qkv: torch.Tensor | None = None,
+    positions: Optional[torch.Tensor] = None,
+    q_scale: Optional[torch.Tensor] = None,
+    qkv: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     layer, attn_metadata, _ = _get_layer_context(layer_name)
     return layer.forward_impl(
