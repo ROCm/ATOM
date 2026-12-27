@@ -367,15 +367,17 @@ def _percent_step(span):
 
 def accuracy_shots(histories):
     """(few-shot text of the subtitle, source text of the footnote) for every
-    run drawn. One count: as always. Several: the count is per run (a model
-    can change method within its history), so neither says one setup."""
+    run drawn. Only an all-3-shot chart is the ATOM CI setup (local-completions
+    3-shot, 455-CI-guide.md §3.3); several counts are per run (a model can
+    change method within its history)."""
     counts = {h.shots for _, hist in histories for h in hist if shots_text([h.shots])}
-    if len(counts) <= 1:
-        shots = shots_text(counts) or "few-shot"
-        return shots, (
-            f"lm_eval gsm8k, {shots}, against the served model (the ATOM CI setup)."
+    if counts == {"3"}:
+        return "3-shot", (
+            "lm_eval gsm8k, 3-shot, against the served model (the ATOM CI setup)."
         )
-    shots = f"{shots_text(counts)} (per run, accuracy.csv num_fewshot)"
+    shots = shots_text(counts) or "few-shot"
+    if len(counts) > 1:
+        shots += " (per run, accuracy.csv num_fewshot)"
     return shots, f"lm_eval gsm8k, {shots}, against the served model."
 
 

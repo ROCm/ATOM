@@ -78,6 +78,14 @@ def test_one_few_shot_count_keeps_the_ci_setup_text_and_no_panel_label():
     assert shots_by_run(hist) == ""
 
 
+def test_one_count_other_than_3_is_not_called_the_ci_setup():
+    hist = [AccuracyPoint("2026-12-09", 0.97, 0.97, "5")]
+    assert accuracy_shots([("A", hist)]) == (
+        "5-shot",
+        "lm_eval gsm8k, 5-shot, against the served model.",
+    )
+
+
 def test_mixed_few_shot_counts_are_per_run_and_a_switch_is_dated_on_its_panel():
     switched = [
         AccuracyPoint("2026-11-28", 0.92, 0.92, "3"),
