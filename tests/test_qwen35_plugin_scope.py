@@ -51,7 +51,7 @@ def test_scope_matches_only_35b_a3b(monkeypatch, atom_config, expected):
     monkeypatch.setattr(
         qwen35_plugin_scope, "maybe_get_current_atom_config", lambda: atom_config
     )
-    assert qwen35_plugin_scope.use_qwen35_vllm_attention_patch() is expected
+    assert qwen35_plugin_scope.is_qwen35_35b_a3b_vllm_plugin_model() is expected
 
 
 def test_scope_is_off_without_a_current_config(monkeypatch):
@@ -64,7 +64,7 @@ def test_scope_is_off_without_a_current_config(monkeypatch):
     assert atom.config.maybe_get_current_atom_config() is None
     with pytest.raises(AssertionError):
         atom.config.get_current_atom_config()
-    assert qwen35_plugin_scope.use_qwen35_vllm_attention_patch() is False
+    assert qwen35_plugin_scope.is_qwen35_35b_a3b_vllm_plugin_model() is False
 
 
 def test_config_accessors_read_the_vllm_forward_context_first(monkeypatch):
@@ -114,7 +114,7 @@ def test_attention_new_patch_routes_only_supported_qwen35(monkeypatch):
     enabled = True
     monkeypatch.setattr(
         patch,
-        "use_qwen35_vllm_attention_patch",
+        "is_qwen35_35b_a3b_vllm_plugin_model",
         lambda: enabled,
     )
     patch.apply_qwen35_vllm_attention_patch()
