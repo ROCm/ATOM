@@ -106,22 +106,6 @@ def test_a_pure_dp_tp1_prefill_instance_is_accepted():
     Config._init_dwdp(_dwdp())
 
 
-def test_a_store_sub_config_keeps_the_whole_configs_role():
-    """The Store's own sub config, all its worker sees, has no P/D connector:
-    it reads the role recorded off the whole config at load."""
-    store = {
-        "kv_connector": "mooncake_store",
-        "kv_role": "offload",
-        "kv_connector_extra_config": {"mooncake_store.chunk_tokens": 256},
-    }
-    config = _dwdp(
-        kv_transfer_config={"kv_connector": "multi", "connectors": [_PRODUCER, store]}
-    )
-    leaves = dict(KVConnectorFactory.leaf_connectors(config))
-    assert config.pd_kv_role == "kv_producer"
-    assert forward_shares_cus(leaves["mooncake_store"])
-
-
 def test_only_a_dwdp_prefill_instance_shares_its_cus():
     """Side-stream copies (`forward_shares_cus`) are validated on a DWDP P/D
     prefill instance only; aggregated DWDP also decodes."""

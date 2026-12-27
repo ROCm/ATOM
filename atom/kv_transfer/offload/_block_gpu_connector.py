@@ -449,7 +449,7 @@ class BlockGPUConnector:
         return state
 
     @staticmethod
-    def _wait_for_save_source(state, producer_event) -> None:
+    def _wait_for_producer(state, producer_event) -> None:
         """Order the actual pack stream after the KV producer stream (a save),
         or after the forwards that may still use the destination blocks (a
         load's fence, `batched_to_gpu`).
@@ -955,7 +955,7 @@ class BlockGPUConnector:
             if producer_event is not None:
                 # First pack-stream work of this transfer: the block-ID upload
                 # below and every stage-A pack inherit the dependency.
-                self._wait_for_save_source(state, producer_event)
+                self._wait_for_producer(state, producer_event)
                 stats["producer_fenced"] = 1
             pack_stage, block_id_owner, prepared_ids_active = (
                 self._prepare_block_id_stage(
@@ -1010,7 +1010,7 @@ class BlockGPUConnector:
             self._record_transfer_shape(stats, groups)
             if producer_event is not None:
                 # Before the block-ID upload and every KV write on this stream.
-                self._wait_for_save_source(state, producer_event)
+                self._wait_for_producer(state, producer_event)
             pack_stage, block_id_owner, prepared_ids_active = (
                 self._prepare_block_id_stage(
                     state, groups, "chunk_major_device_buffer_to_gpu"

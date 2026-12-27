@@ -1572,9 +1572,7 @@ backend, whose KV loads run the dense connector.
   wait belongs on the host: a `wait_event` left pending on a side stream can
   deadlock with it. The in-process LMCache paths cannot rule such a kernel out,
   so they always wait on the host. A Mooncake Store on side streams waits on the
-  GPU (below): it gets side streams only where the deployment allows them
-  (`forward_shares_cus`) and the model was run with them, or where the operator
-  opted in (`ATOM_STORE_SIDE_STREAM_COPY=1`) and was warned it can hang.
+  GPU instead; the Mooncake Store section says where it may.
 - **Not fenced here.** Mooncake Store and `umbp_offload` KV loads unpack on the
   forward's stream, which orders them. So does Muse Spark's SWA tail load, or it
   starts once the last unpack of the request's KV has run there. A Mooncake

@@ -548,7 +548,9 @@ def test_a_lost_producer_fence_rejects_the_saves_but_not_an_empty_load(monkeypat
         worker.close()
 
 
-def test_block_gpu_connector_waits_on_actual_pack_stream_without_host_sync():
+@pytest.mark.parametrize("transfer", ["batched_from_gpu", "batched_to_gpu"])
+def test_block_gpu_connector_waits_on_actual_pack_stream_without_host_sync(transfer):
+    """A pack waits before it reads a block, an unpack before it writes one."""
     trace = []
     stats = {}
     producer_event = SimpleNamespace(
@@ -574,19 +576,14 @@ def test_block_gpu_connector_waits_on_actual_pack_stream_without_host_sync():
         ("pipeline", None)
     )
 
-    connector.batched_from_gpu(
-        [object()],
-        [0],
-        [8],
-        producer_event=producer_event,
-    )
+    getattr(connector, transfer)([object()], [0], [8], producer_event=producer_event)
 
     assert trace == [
         ("wait", producer_event),
         ("block_ids", None),
         ("pipeline", None),
     ]
-    assert stats["producer_fenced"] == 1
+    assert stats == ({"producer_fenced": 1} if transfer == "batched_from_gpu" else {})
 
 
 def test_block_gpu_connector_producer_event_is_keyword_only():
@@ -601,7 +598,7 @@ def test_block_gpu_connector_refuses_producer_fence_without_pack_stream():
     )
     state = SimpleNamespace(pack_stream=None, copy_stream=None)
     with pytest.raises(RuntimeError, match="pack stream"):
-        BlockGPUConnector._wait_for_save_source(state, producer_event)
+        BlockGPUConnector._wait_for_producer(state, producer_event)
 
 
 @pytest.mark.parametrize("outcome", ["exception", "miss"])

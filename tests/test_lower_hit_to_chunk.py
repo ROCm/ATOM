@@ -237,5 +237,5 @@ def test_a_pack_always_waits_on_the_producer_device_side():
 
     waited = []
     state = SimpleNamespace(pack_stream=SimpleNamespace(wait_event=waited.append))
-    BlockGPUConnector._wait_for_save_source(state, "event")
+    BlockGPUConnector._wait_for_producer(state, "event")
     assert waited == ["event"]

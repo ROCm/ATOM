@@ -79,19 +79,14 @@ def forward_pulls_peer_weights(config) -> bool:
     return config.enable_dwdp
 
 
-def dwdp_prefill(config) -> bool:
-    """Whether this engine is a DWDP P/D prefill instance (`kv_producer`), not
-    an aggregated one (ATOM_DWDP_AGGREGATED), which also decodes."""
-    return config.enable_dwdp and config.pd_kv_role == "kv_producer"
-
-
 def forward_shares_cus(config) -> bool:
     """Whether the deployment lets kernels on another stream run beside the
     forward: a DWDP P/D prefill instance, which keeps mono, a persistent
-    kernel, off (it needs DP = 1). Aggregated DWDP, which also decodes, is not
-    validated. It does not vouch for the model (`side_copies_validated`):
-    another model's forward may still need every CU co-resident."""
-    return dwdp_prefill(config)
+    kernel, off (it needs DP = 1). Aggregated DWDP (ATOM_DWDP_AGGREGATED), which
+    also decodes, is not validated. It does not vouch for the model
+    (`side_copies_validated`): another model's forward may still need every CU
+    co-resident."""
+    return config.enable_dwdp and config.pd_kv_role == "kv_producer"
 
 
 def side_copies_validated(config) -> bool:

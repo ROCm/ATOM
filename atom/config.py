@@ -3012,13 +3012,6 @@ class Config:
             # warning would name is the clock, which is equally silent.
             self.throughput_log_interval_steps = 0
             return
-        # Shared with the P/D classifier rather than re-derived here. It walks
-        # a MultiConnector's nested entries (a prefill node carries `kv_role`
-        # one level down with nothing at the top) and tolerates any shape,
-        # which this blob needs: it is user-supplied CLI JSON, and raising
-        # would take the server down at construction. It also keys on the
-        # connector name, because an offload tier legally takes `kv_producer`
-        # and `kv_consumer` while running the loop that counts.
         kv_role = self.pd_kv_role
         if self.pipeline_parallel_size > 1:
             reason = (

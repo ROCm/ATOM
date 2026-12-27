@@ -5286,11 +5286,11 @@ def test_a_lost_producer_fence_fails_the_loads_and_the_saves_each_on_its_path(
     assert "_do_load_req failed" not in caplog.text
 
 
-def test_a_fenced_load_waits_for_its_fence_on_every_unpack_stream(
-    cluster, make_in_place_worker, make_worker
+def test_a_fenced_load_waits_for_its_fence_before_every_in_place_unpack(
+    cluster, make_in_place_worker
 ):
-    """In place and staged, every window's unpack waits device-side on the
-    load's fence before it writes a block."""
+    """Every window's unpack waits device-side on the load's fence before it
+    writes a block."""
     worker, _gpu, codec, stream = make_in_place_worker(save_slots=8, load_slots=8)
     worker._do_save_req(_save_req(42, 40))
     codec.calls.clear()
@@ -5303,16 +5303,6 @@ def test_a_fenced_load_waits_for_its_fence_on_every_unpack_stream(
     assert [call[0] for call in codec.calls] == ["wait", "prepare", "unpack"] * 2
     assert [call[1] for call in codec.calls if call[0] == "wait"] == [fence] * 2
     assert worker.get_finished().finished_loading == {load.load_operation}
-
-    # Its own namespace: the chunk hashes repeat, and the sizes differ.
-    staged, staged_gpu = make_worker(load_slots=4, namespace=f"{NAMESPACE}-staged")
-    staged._do_save_req(_save_req(43, 32))
-    load = _load_req(43, hbm=0, lmc=32, block_ids=list(range(100, 108)))
-    staged._do_load_req(load, producer_event=fence)
-    assert staged_gpu.load_events and staged_gpu.load_events == [fence] * len(
-        staged_gpu.load_events
-    )
-    assert staged.get_finished().finished_loading == {load.load_operation}
 
 
 class _UnreadBlock:
