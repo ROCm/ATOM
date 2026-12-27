@@ -193,14 +193,10 @@ class DFlash2Model(DSparkDraftModel):
         )
         attn = self.layers[0].self_attn
         block_attn = DFlash2SlidingBlockAttention(
-            torch.get_default_device(),
-            max_bs=int(atom_config.max_num_seqs),
-            max_model_len=int(atom_config.max_model_len),
-            num_heads=attn.num_heads,
-            num_kv_heads=attn.num_kv_heads,
             block_rows=self.block_size,
+            num_kv_heads=attn.num_kv_heads,
             head_size=attn.head_dim,
-            block_size=int(self.kv_pool_spec.entry_tokens(atom_config)),
+            cache_block_size=int(self.kv_pool_spec.entry_tokens(atom_config)),
             kv_dtype=draft_kv_dtype(atom_config),
             softmax_scale=attn.softmax_scale,
             sliding_window=self.profile.sliding_window,

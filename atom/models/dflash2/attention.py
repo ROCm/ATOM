@@ -289,15 +289,26 @@ def dflash2_masked_attention_reference(
 class DFlash2SlidingBlockAttention:
     """Host wrapper for ATOM's dynamic-width DFlash2 block read."""
 
-    def __init__(self, *args, sliding_window: int, **kwargs) -> None:
-        self.block_size = int(kwargs["block_rows"])
-        self.num_kv_heads = int(kwargs["num_kv_heads"])
-        self.head_size = int(kwargs["head_size"])
-        self.cache_block_size = int(kwargs["block_size"])
-        self.kv_dtype = kwargs["kv_dtype"]
+    def __init__(
+        self,
+        *,
+        block_rows: int,
+        num_kv_heads: int,
+        head_size: int,
+        cache_block_size: int,
+        kv_dtype: torch.dtype,
+        sliding_window: int,
+        softmax_scale: float,
+        causal_block: bool,
+    ) -> None:
+        self.block_size = int(block_rows)
+        self.num_kv_heads = int(num_kv_heads)
+        self.head_size = int(head_size)
+        self.cache_block_size = int(cache_block_size)
+        self.kv_dtype = kv_dtype
         self.sliding_window = int(sliding_window)
-        self.softmax_scale = float(kwargs["softmax_scale"])
-        self.causal_block = bool(kwargs.get("causal_block", False))
+        self.softmax_scale = float(softmax_scale)
+        self.causal_block = bool(causal_block)
 
     def check_cache(self, k_cache, v_cache) -> None:
         built = (self.cache_block_size, self.num_kv_heads, self.head_size)

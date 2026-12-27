@@ -1169,6 +1169,34 @@ def test_validated_architecture_fields_drive_layer_parameter_construction(monkey
     assert observed["norm_eps"] == [1e-6, 1e-6, 1e-6, 1e-6]
 
 
+def test_block_reader_is_built_from_the_parameters_it_reads():
+    """`DFlash2SlidingBlockAttention` declares what `DFlash2Model` hands it:
+    no device or serving bounds, no query head count."""
+    attention = _attention()
+    kwargs = {
+        "block_rows": 8,
+        "num_kv_heads": 1,
+        "head_size": 128,
+        "cache_block_size": 256,
+        "kv_dtype": torch.bfloat16,
+        "sliding_window": 2048,
+        "softmax_scale": 128**-0.5,
+        "causal_block": True,
+    }
+    reader = attention.DFlash2SlidingBlockAttention(**kwargs)
+    assert (reader.block_size, reader.cache_block_size) == (8, 256)
+    assert (reader.num_kv_heads, reader.head_size) == (1, 128)
+    assert reader.kv_dtype is torch.bfloat16
+    assert (reader.sliding_window, reader.causal_block) == (2048, True)
+    assert reader.softmax_scale == 128**-0.5
+
+    with pytest.raises(TypeError):
+        attention.DFlash2SlidingBlockAttention(torch.device("cpu"), **kwargs)
+    for extra in ({"max_bs": 4}, {"max_model_len": 64}, {"num_heads": 8}):
+        with pytest.raises(TypeError):
+            attention.DFlash2SlidingBlockAttention(**kwargs, **extra)
+
+
 def test_draft_kv_pool_geometry_and_allocation_masking():
     mod = _dflash2()
     config = types.SimpleNamespace(
