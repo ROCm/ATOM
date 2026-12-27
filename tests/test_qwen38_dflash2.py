@@ -14,6 +14,7 @@ import types
 import pytest
 import torch
 from aiter_stub import atom_without_aiter
+from test_dspark_draft import _backbone_stub
 from torch import nn
 
 from tests.dflash2_profile_fixtures import (
@@ -289,6 +290,60 @@ def test_native_backbone_uses_runtime_width(monkeypatch, num_draft):
     assert all(call == (torch.Size([2 * block_size, 4]), block_size) for call in calls)
     assert head_hidden.shape == (2 * num_draft, 4)
     assert selector_hidden.shape == (2, num_draft, 4)
+
+
+def _old_dflash2_block_backbone(self, input_ids, positions, num_draft):
+    """`DFlash2Model.block_backbone` as it was before it ran the base's block
+    (its `num_draft` check aside)."""
+    batch = input_ids.shape[0]
+    block_positions = positions.view(batch, self.block_size).flatten()
+    block_ids = input_ids.new_full((batch, self.block_size), self.noise_token_id)
+    block_ids[:, 0] = input_ids
+    hidden = self.embed_tokens(block_ids.flatten())
+    residual = None
+    rope_positions = self.rope_positions(block_positions)
+    for layer in self.layers:
+        hidden, residual = layer(rope_positions, hidden, residual)
+    hidden, _ = self.final_norm(hidden, residual)
+    proposal_hidden = hidden.view(batch, self.block_size, -1)[:, 1:]
+    return proposal_hidden.flatten(0, 1), proposal_hidden
+
+
+@pytest.mark.parametrize("num_draft", [1, 3, 7])
+def test_backbone_is_its_old_body_on_the_base_block(num_draft):
+    """Op for op and bit for bit: `DFlash2Model.block_backbone`, the base's
+    block widened by `embed_block`, makes the same calls on the same inputs in
+    the same order, and returns the same, as the body it replaces."""
+    mod = _dflash2()
+    torch.manual_seed(0)
+    ops = []
+    stub = _backbone_stub(None, ops)
+    model = mod.DFlash2Model.__new__(mod.DFlash2Model)
+    nn.Module.__init__(model)
+    model.noise_token_id = stub.noise_token_id
+    model.block_size = num_draft + 1
+    model._rope_max_row = 63
+    model.embed_tokens = stub.embed_tokens
+    model.layers = stub.layers
+    model.final_norm = stub.final_norm
+    batch = 3
+    input_ids = torch.randint(0, 12, (batch,))
+    positions = torch.randint(0, 40, (batch * model.block_size,))
+    given = positions.clone()
+
+    with torch.no_grad():
+        out = model.block_backbone(input_ids, positions, num_draft)
+        new_ops, ops[:] = list(ops), []
+        expected = _old_dflash2_block_backbone(model, input_ids, positions, num_draft)
+
+    assert len(out) == len(expected) == 2
+    for got, want in zip(out, expected):
+        assert torch.equal(got, want)
+    assert [op[0] for op in new_ops] == [op[0] for op in ops]
+    for new, old in zip(new_ops, ops):
+        for a, b in zip(new[1:], old[1:]):
+            assert (a is None and b is None) or torch.equal(a, b), new[0]
+    assert torch.equal(positions, given)
 
 
 @pytest.mark.parametrize("num_draft", [1, 3, 7])

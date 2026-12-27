@@ -895,7 +895,8 @@ class DSparkDraftModel(nn.Module):
         width T embedded, every layer over ``rope_positions(positions)`` (the
         ``[B*T]`` form), then ``final_norm``. Returns ``[B*T, hidden]``, flat,
         which is what the LM head takes. A flavor whose block differs (V4,
-        V4.1) overrides this.
+        V4.1) overrides this; DFlash2 widens it by the anchor's row through
+        ``embed_block`` and drops that row from what this returns.
 
         T positions in, T draft tokens out, the convention vLLM and SGLang use.
         (dflash.py's standalone ``spec_generate`` demo slices

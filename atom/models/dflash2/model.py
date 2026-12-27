@@ -404,7 +404,17 @@ class DFlash2Model(DSparkDraftModel):
             out=binding.draw_counter_positions[:batch],
         )
 
+    def embed_block(self, input_ids, num_draft):
+        """The default ``block_backbone``'s embedded block, one row wider than
+        the base's: ``[anchor, MASK, ...]`` with ``num_draft`` MASK rows after
+        the anchor, ``[B * (1 + num_draft), hidden]``. The anchor's row
+        proposes nothing; ``block_backbone`` drops it."""
+        return super().embed_block(input_ids, 1 + num_draft)
+
     def block_backbone(self, input_ids, positions, num_draft):
+        """The base's block over ``block_size`` rows (``embed_block``), less
+        the anchor's: ``(proposal hidden [B * num_draft, hidden], the same as
+        [B, num_draft, hidden])`` for the head and the candidate selector."""
         if num_draft != self.block_size - 1:
             raise ValueError(
                 f"DFlash2 active block expects {self.block_size - 1} proposals, "
@@ -412,14 +422,7 @@ class DFlash2Model(DSparkDraftModel):
             )
         batch = input_ids.shape[0]
         block_positions = positions.view(batch, self.block_size).flatten()
-        block_ids = input_ids.new_full((batch, self.block_size), self.noise_token_id)
-        block_ids[:, 0] = input_ids
-        hidden = self.embed_tokens(block_ids.flatten())
-        residual = None
-        rope_positions = self.rope_positions(block_positions)
-        for layer in self.layers:
-            hidden, residual = layer(rope_positions, hidden, residual)
-        hidden, _ = self.final_norm(hidden, residual)
+        hidden = super().block_backbone(input_ids, block_positions, num_draft)
         proposal_hidden = hidden.view(batch, self.block_size, -1)[:, 1:]
         return proposal_hidden.flatten(0, 1), proposal_hidden
 
