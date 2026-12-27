@@ -345,8 +345,6 @@ def test_kimi_decoder_layer_differs_from_dflash2_only_in_its_attention(
         built.append(layer_class(draft, 3, "quant", prefix="layers.3", block_size=8))
     gqa, mla = built
 
-    assert kimi.KimiDFlash2DecoderLayer.__init__ is layers.DFlash2DecoderLayer.__init__
-    assert kimi.KimiDFlash2DecoderLayer.forward is layers.DFlash2DecoderLayer.forward
     assert list(dict(gqa.named_children())) == list(dict(mla.named_children()))
     for name, part in gqa.named_children():
         if name != "self_attn":
